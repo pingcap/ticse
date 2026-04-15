@@ -279,6 +279,16 @@ impl PackedExportContext {
     ) -> Result<ExportTableRows, String> {
         scan_export_table_rows(self.kv_scanner(), self.keyspace_id, self.read_ts, table).await
     }
+
+    /// Build one resolved table into the current in-memory Iceberg-facing batch
+    /// seam by reusing this context's owned row scan path.
+    pub async fn build_iceberg_table_batch(
+        &self,
+        table: &ResolvedExportTable,
+    ) -> Result<IcebergTableBatch, String> {
+        let rows = self.scan_export_table_rows(table).await?;
+        crate::packed_to_iceberg::build_iceberg_table_batch(table, rows)
+    }
 }
 
 /// Resolve user-selected tables by scanning TiDB meta inside one snapshot.
@@ -932,6 +942,19 @@ mod tests {
         pairs
     }
 
+    fn table_supports_iceberg_batch(table: &TableInfo) -> bool {
+        ExportRowSchema::new(table)
+            .and_then(|schema| {
+                schema
+                    .columns
+                    .iter()
+                    .map(iceberg_field_from_column)
+                    .collect::<Result<Vec<_>, _>>()
+                    .map(|_| ())
+            })
+            .is_ok()
+    }
+
     fn test_index_column(offset: isize, name: &str) -> IndexColumn {
         IndexColumn {
             name: CiStr {
@@ -1315,6 +1338,110 @@ mod tests {
     }
 
     #[test]
+    fn playground_build_iceberg_table_batch_from_packed_export_context() {
+        let read_ts = TimeStamp::new(1);
+        let table_id = 42;
+        let export_table = TableInfo {
+            id: table_id,
+            pk_is_handle: true,
+            ..test_named_table(
+                table_id,
+                "Orders",
+                vec![
+                    test_column(
+                        1,
+                        0,
+                        "id",
+                        FieldTypeTp::LongLong,
+                        (FieldTypeFlag::PRIMARY_KEY | FieldTypeFlag::NOT_NULL).bits(),
+                    ),
+                    test_column(2, 1, "name", FieldTypeTp::VarChar, 0),
+                ],
+            )
+        };
+        let db = test_db(7, "Analytics", vec![export_table]);
+        let (engine, applier_tx) = new_test_engine_api_v2();
+        let mut export_row_key = ApiV2::get_keyspace_prefix_by_id(KEYSPACE_ID);
+        append_row_key(&mut export_row_key, table_id, 7).unwrap();
+        let export_row_value = encode_row(
+            &mut EvalContext::default(),
+            vec![Datum::Bytes(b"alice".to_vec())],
+            &[2],
+        )
+        .unwrap();
+
+        let mut wb = WriteBatch::default();
+        wb.reset(1);
+        let user_meta = UserMeta::new(read_ts.into_inner(), 1).to_array();
+        for (key, value) in schema_pairs(KEYSPACE_ID, &[db]) {
+            wb.put(WRITE_CF, &key, &value, 0, &user_meta, 1);
+        }
+        wb.put(
+            WRITE_CF,
+            &export_row_key,
+            &export_row_value,
+            0,
+            &user_meta,
+            1,
+        );
+        write_data(wb, &applier_tx);
+
+        let shard = engine.get_shard(1).unwrap();
+        let meta = ShardMeta::new(1, &shard.new_snap_access().display());
+        let dfs: Arc<dyn Dfs> = Arc::new(InMemFs::new());
+        let txn_chunk_manager = TxnChunkManager::new(
+            vec![],
+            dfs.clone(),
+            BlockCache::None,
+            None,
+            with_pool_size(1),
+            TxnChunkManagerConfig::default(),
+        );
+        let scanner = SnapshotKvScanner::new(
+            read_ts,
+            engine.clone(),
+            vec![meta],
+            new_default_snapshot_read_ctx(dfs, MasterKey::new(&[7u8; 32]), txn_chunk_manager),
+        );
+        let ctx = PackedExportContext {
+            keyspace_id: KEYSPACE_ID,
+            read_ts,
+            scanner: Arc::new(scanner),
+        };
+
+        let resolved = block_on(
+            ctx.load_resolved_export_tables(&[ExportTableTarget::new("analytics", "orders")]),
+        )
+        .unwrap();
+        let batch = block_on(ctx.build_iceberg_table_batch(&resolved[0])).unwrap();
+
+        assert_eq!(batch.database_name, "Analytics");
+        assert_eq!(batch.table_name, "Orders");
+        assert_eq!(
+            batch.fields,
+            vec![
+                IcebergField {
+                    name: "id".to_owned(),
+                    nullable: false,
+                    data_type: IcebergPrimitiveType::Long,
+                },
+                IcebergField {
+                    name: "name".to_owned(),
+                    nullable: true,
+                    data_type: IcebergPrimitiveType::String,
+                },
+            ]
+        );
+        assert_eq!(
+            batch.rows,
+            vec![vec![
+                Some(IcebergValue::Long(7)),
+                Some(IcebergValue::String("alice".to_owned())),
+            ]],
+        );
+    }
+
+    #[test]
     #[ignore = "requires local MinIO real packed backup"]
     fn playground_load_resolved_export_tables_from_real_packed_export_context() {
         test_util::init_log_for_test();
@@ -1412,6 +1539,68 @@ mod tests {
         assert_eq!(resolved[0].database_name, *database_name);
         assert_eq!(resolved[0].table_info.name.o, *table_name);
         assert!(!rows.column_names.is_empty());
+    }
+
+    #[test]
+    #[ignore = "requires local MinIO real packed backup"]
+    fn playground_build_iceberg_table_batch_from_real_packed_export_context() {
+        test_util::init_log_for_test();
+
+        let object_key = env::var("NATIVE_BR_REAL_PACKED_META_OBJECT_KEY").unwrap_or_else(|_| {
+            "tpcc300/7628844331459966093/_meta/20261504/070237.meta".to_owned()
+        });
+        let dfs = new_dfs_from_config(DFSConfig {
+            prefix: env::var("NATIVE_BR_REAL_PACKED_META_PREFIX").unwrap_or_default(),
+            s3_endpoint: env::var("NATIVE_BR_REAL_PACKED_META_ENDPOINT")
+                .unwrap_or_else(|_| "http://localhost:9000".to_owned()),
+            s3_key_id: env::var("NATIVE_BR_REAL_PACKED_META_ACCESS_KEY")
+                .unwrap_or_else(|_| "minioadmin".to_owned()),
+            s3_secret_key: env::var("NATIVE_BR_REAL_PACKED_META_SECRET_KEY")
+                .unwrap_or_else(|_| "minioadmin".to_owned()),
+            s3_bucket: env::var("NATIVE_BR_REAL_PACKED_META_BUCKET")
+                .unwrap_or_else(|_| "backups".to_owned()),
+            s3_region: env::var("NATIVE_BR_REAL_PACKED_META_REGION")
+                .unwrap_or_else(|_| "local".to_owned()),
+            ..Default::default()
+        });
+        let packed = get_packed_backup_meta_by_object_key(dfs.as_ref(), &object_key).unwrap();
+        let ctx = PackedExportContext::from_packed_backup(&packed, dfs, MasterKey::new(&[7u8; 32]));
+        let dbs = block_on(load_schema(
+            ctx.kv_scanner(),
+            &ApiV2::get_keyspace_prefix_by_id(ctx.keyspace_id()),
+            ctx.read_ts(),
+        ))
+        .unwrap();
+        let (database_name, table_name) = dbs
+            .iter()
+            .flat_map(|db| {
+                db.tables
+                    .iter()
+                    .filter(|table| table_supports_iceberg_batch(table))
+                    .map(move |table| (&db.name.o, &table.name.o))
+            })
+            .find(|(_, table_name)| table_name.eq_ignore_ascii_case("warehouse"))
+            .or_else(|| {
+                dbs.iter().find_map(|db| {
+                    db.tables
+                        .iter()
+                        .find(|table| table_supports_iceberg_batch(table))
+                        .map(|table| (&db.name.o, &table.name.o))
+                })
+            })
+            .unwrap();
+        let resolved = block_on(ctx.load_resolved_export_tables(&[ExportTableTarget::new(
+            database_name.clone(),
+            table_name.clone(),
+        )]))
+        .unwrap();
+        let batch = block_on(ctx.build_iceberg_table_batch(&resolved[0])).unwrap();
+
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(batch.database_name, *database_name);
+        assert_eq!(batch.table_name, *table_name);
+        assert!(!batch.fields.is_empty());
+        assert!(batch.rows.iter().all(|row| row.len() == batch.fields.len()));
     }
 
     #[test]
