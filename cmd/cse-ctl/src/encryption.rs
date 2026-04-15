@@ -1227,6 +1227,18 @@ mod tests {
     }
 
     #[test]
+    fn test_parse_encryption_context_rejects_empty_input() {
+        assert_eq!(
+            parse_encryption_context("").unwrap_err(),
+            "--encryption-context must not be empty"
+        );
+        assert_eq!(
+            parse_encryption_context("   ").unwrap_err(),
+            "--encryption-context must not be empty"
+        );
+    }
+
+    #[test]
     fn test_parse_encryption_context_rejects_invalid_input() {
         let err = parse_encryption_context(r#"{"k1":"v1""#).unwrap_err();
         assert!(err.contains("JSON object"));
