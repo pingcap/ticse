@@ -41,6 +41,7 @@ use tidb_query_datatype::{
 };
 use tikv_util::codec::BytesSlice;
 use txn_types::TimeStamp;
+use url::Url;
 
 use crate::snapshot_reader::{
     SnapshotKvScanner, new_default_snapshot_read_ctx, new_default_snapshot_txn_chunk_manager,
@@ -129,6 +130,22 @@ pub struct IcebergDataFileFacts {
     pub row_count: usize,
 }
 
+/// Minimal Iceberg-facing file format marker for the first metadata seam above
+/// `IcebergDataFileFacts`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum IcebergDataFileFormat {
+    Parquet,
+}
+
+/// Minimal Iceberg-facing description of one persisted data file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IcebergDataFileDescriptor {
+    pub location: String,
+    pub file_format: IcebergDataFileFormat,
+    pub file_size_bytes: u64,
+    pub record_count: u64,
+}
+
 impl IcebergTableBatch {
     /// Encode this batch into one parquet data file payload, ready for a later
     /// DFS/object-store write seam.
@@ -149,6 +166,41 @@ impl IcebergParquetBytes {
         object_key: impl Into<String>,
     ) -> Result<IcebergDataFileFacts, String> {
         write_iceberg_parquet_bytes_to_object_key(self, dfs, object_key.into()).await
+    }
+}
+
+impl IcebergDataFileFacts {
+    /// Promote these persisted object facts into the first metadata-facing
+    /// Iceberg data-file description once a fully qualified file location is
+    /// known.
+    pub fn describe_at_location(
+        &self,
+        location: impl Into<String>,
+    ) -> Result<IcebergDataFileDescriptor, String> {
+        let location = location.into();
+        if location.is_empty() {
+            return Err("iceberg data file location cannot be empty".to_owned());
+        }
+        let record_count = u64::try_from(self.row_count).map_err(|e| {
+            format!(
+                "failed to report iceberg record count for {}: {e}",
+                self.object_key
+            )
+        })?;
+        Ok(IcebergDataFileDescriptor {
+            location,
+            file_format: IcebergDataFileFormat::Parquet,
+            file_size_bytes: self.file_size_bytes,
+            record_count,
+        })
+    }
+
+    /// Convenience for the current S3/MinIO-backed DFS path: build the first
+    /// Iceberg-style file descriptor from the DFS bucket plus the persisted
+    /// object key.
+    pub fn describe_for_s3_dfs(&self, dfs: &dyn Dfs) -> Result<IcebergDataFileDescriptor, String> {
+        let location = iceberg_s3_location(&dfs.get_storage_name(), &self.object_key)?;
+        self.describe_at_location(location)
     }
 }
 
@@ -640,6 +692,39 @@ async fn write_iceberg_parquet_bytes_to_object_key(
         file_size_bytes,
         row_count: parquet.row_count,
     })
+}
+
+fn iceberg_s3_location(storage_name: &str, object_key: &str) -> Result<String, String> {
+    if storage_name.is_empty() {
+        return Err("cannot build s3 iceberg location without DFS storage name".to_owned());
+    }
+    if object_key.is_empty() {
+        return Err("cannot build s3 iceberg location with empty object key".to_owned());
+    }
+    if object_key.starts_with('/') || object_key.ends_with('/') {
+        return Err(format!(
+            "cannot build s3 iceberg location from non-relative object key {object_key}"
+        ));
+    }
+    if object_key.split('/').any(|segment| segment.is_empty()) {
+        return Err(format!(
+            "cannot build s3 iceberg location from non-normalized object key {object_key}"
+        ));
+    }
+
+    let mut url = Url::parse(&format!("s3://{storage_name}/")).map_err(|e| {
+        format!("failed to start s3 iceberg location for bucket {storage_name}: {e}")
+    })?;
+    {
+        let mut segments = url.path_segments_mut().map_err(|_| {
+            format!("failed to start s3 iceberg location for bucket {storage_name}")
+        })?;
+        segments.clear();
+        for segment in object_key.split('/') {
+            segments.push(segment);
+        }
+    }
+    Ok(url.to_string())
 }
 
 fn parquet_schema_from_iceberg_fields(
@@ -1143,16 +1228,22 @@ mod tests {
 
     struct MockObjectDfs {
         runtime: tokio::runtime::Runtime,
+        storage_name: String,
         objects: Mutex<HashMap<String, Bytes>>,
     }
 
     impl MockObjectDfs {
         fn new() -> Self {
+            Self::with_storage_name("mock-bucket")
+        }
+
+        fn with_storage_name(storage_name: &str) -> Self {
             Self {
                 runtime: tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
                     .unwrap(),
+                storage_name: storage_name.to_owned(),
                 objects: Mutex::new(HashMap::new()),
             }
         }
@@ -1192,6 +1283,10 @@ mod tests {
 
         fn get_prefix(&self) -> String {
             String::new()
+        }
+
+        fn get_storage_name(&self) -> String {
+            self.storage_name.clone()
         }
 
         async fn get_object(
@@ -2050,6 +2145,73 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires local MinIO real packed backup"]
+    fn playground_describe_iceberg_data_file_for_s3_dfs_from_real_packed_backup() {
+        test_util::init_log_for_test();
+
+        let dfs = real_packed_meta_dfs();
+        let packed =
+            get_packed_backup_meta_by_object_key(dfs.as_ref(), &real_packed_meta_object_key())
+                .unwrap();
+        let ctx = PackedExportContext::from_packed_backup(
+            &packed,
+            dfs.clone(),
+            MasterKey::new(&[7u8; 32]),
+        );
+        let dbs = block_on(load_schema(
+            ctx.kv_scanner(),
+            &ApiV2::get_keyspace_prefix_by_id(ctx.keyspace_id()),
+            ctx.read_ts(),
+        ))
+        .unwrap();
+        let (database_name, table_name) = dbs
+            .iter()
+            .flat_map(|db| {
+                db.tables
+                    .iter()
+                    .filter(|table| table_supports_iceberg_batch(table))
+                    .map(move |table| (&db.name.o, &table.name.o))
+            })
+            .find(|(_, table_name)| table_name.eq_ignore_ascii_case("warehouse"))
+            .or_else(|| {
+                dbs.iter().find_map(|db| {
+                    db.tables
+                        .iter()
+                        .find(|table| table_supports_iceberg_batch(table))
+                        .map(|table| (&db.name.o, &table.name.o))
+                })
+            })
+            .unwrap();
+        let resolved = block_on(ctx.load_resolved_export_tables(&[ExportTableTarget::new(
+            database_name.clone(),
+            table_name.clone(),
+        )]))
+        .unwrap();
+        let batch = block_on(ctx.build_iceberg_table_batch(&resolved[0])).unwrap();
+        let parquet = batch.encode_parquet_bytes().unwrap();
+        let object_key = format!(
+            "tmp/packed-to-iceberg/{}/{}/{}.parquet",
+            packed.keyspace_id, resolved[0].database_id, resolved[0].table_info.id,
+        );
+        let facts = dfs
+            .get_runtime()
+            .block_on(parquet.write_to_object_key(dfs.as_ref(), object_key.clone()))
+            .unwrap();
+
+        let descriptor = facts.describe_for_s3_dfs(dfs.as_ref()).unwrap();
+
+        assert_eq!(
+            descriptor,
+            IcebergDataFileDescriptor {
+                location: format!("s3://{}/{}", dfs.get_storage_name(), object_key),
+                file_format: IcebergDataFileFormat::Parquet,
+                file_size_bytes: parquet.bytes.len() as u64,
+                record_count: parquet.row_count as u64,
+            }
+        );
+    }
+
+    #[test]
     fn playground_build_iceberg_table_batch_from_export_rows() {
         let resolved = ResolvedExportTable {
             database_id: 7,
@@ -2199,6 +2361,46 @@ mod tests {
         assert_eq!(facts.file_size_bytes, parquet.bytes.len() as u64);
         assert_eq!(facts.row_count, parquet.row_count);
         assert_eq!(stored, parquet.bytes);
+    }
+
+    #[test]
+    fn playground_describe_iceberg_data_file_for_s3_dfs() {
+        let facts = IcebergDataFileFacts {
+            object_key: "tmp/packed to iceberg/analytics/orders.parquet".to_owned(),
+            file_size_bytes: 517,
+            row_count: 2,
+        };
+        let dfs = MockObjectDfs::new();
+
+        let descriptor = facts.describe_for_s3_dfs(&dfs).unwrap();
+
+        assert_eq!(
+            descriptor,
+            IcebergDataFileDescriptor {
+                location: "s3://mock-bucket/tmp/packed%20to%20iceberg/analytics/orders.parquet"
+                    .to_owned(),
+                file_format: IcebergDataFileFormat::Parquet,
+                file_size_bytes: 517,
+                record_count: 2,
+            }
+        );
+    }
+
+    #[test]
+    fn describe_iceberg_data_file_for_s3_dfs_rejects_missing_storage_name() {
+        let facts = IcebergDataFileFacts {
+            object_key: "tmp/packed-to-iceberg/orders.parquet".to_owned(),
+            file_size_bytes: 517,
+            row_count: 2,
+        };
+        let err = facts
+            .describe_for_s3_dfs(&MockObjectDfs::with_storage_name(""))
+            .unwrap_err();
+
+        assert_eq!(
+            err,
+            "cannot build s3 iceberg location without DFS storage name"
+        );
     }
 
     #[test]

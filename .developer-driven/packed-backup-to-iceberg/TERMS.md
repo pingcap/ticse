@@ -42,3 +42,6 @@ Iceberg Parquet Bytes
 
 Iceberg Data File Facts
 `Iceberg Parquet Bytes` 落至某 `Object Key` 之后所回之最少事实：object_key、file_size_bytes、row_count。此物尚非 Iceberg manifest entry，然后者可据此续成。
+
+Iceberg Data File Descriptor
+由 `Iceberg Data File Facts` 更进一步，写成 metadata-facing 之单文件描写：location、file_format、file_size_bytes、record_count。今轮于 MinIO/S3 先成 `s3://bucket/key` 之形，俾后续 manifest/table metadata 可据之而进。
