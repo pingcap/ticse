@@ -33,6 +33,7 @@ use ::memory_profile::{
     AUTO_DUMP_METRIC_COMPONENT_CLOUD_WORKER, MemoryProfileAutoDumpConfig, spawn_auto_dump_observer,
 };
 use ::native_br::{backup::BackupConfig, restore::RestoreConfig};
+use cloud_server::fatal;
 use dashmap::DashMap;
 use kvengine::{
     context::{IaCtx, new_meta_file_cache},
@@ -59,7 +60,7 @@ pub use schema_manager::{
 };
 use security::{SecurityConfig, SecurityManager};
 pub use server::get_cop_req_tag;
-use slog_global::{error, info, warn};
+use slog_global::{crit, error, info, warn};
 use tikv::config::MemoryConfig;
 use tikv_util::{
     config::{AbsoluteOrPercentSize, ReadableDuration, ReadableSize},
@@ -238,7 +239,10 @@ fn start_server_impl(
     incoming.set_nodelay(true);
 
     let security_mgr = pd.get_security_mgr();
-    let master_key = dfs.get_runtime().block_on(config.security.new_master_key());
+    let master_key = dfs
+        .get_runtime()
+        .block_on(config.security.new_master_key())
+        .unwrap_or_else(|e| fatal!("failed to decrypt master key: {}", e));
     let is_load_data_worker = std::env::var(LOAD_DATA_WORKER_ENV).is_ok();
     let mut worker_scaler_opt: Option<WorkerScaler> = None;
     let cluster_id = pd.get_cluster_id().unwrap();
@@ -293,6 +297,7 @@ fn start_server_impl(
         pd.clone(),
         dfs.clone(),
         native_br_data_dir,
+        master_key.clone(),
         config.clone(),
     ));
     spawn_br_background_worker(br_manager.clone(), config_file_path);
