@@ -46,13 +46,13 @@ impl RfstoreConfigManager {
 
 impl ConfigManager for RfstoreConfigManager {
     fn dispatch(&mut self, change: ConfigChange) -> online_config::Result<()> {
-        let new_limit = match change.get("txn_file_lock_active_resolve") {
+        let new_concurrency = match change.get("txn_file_lock_active_resolve") {
             Some(ConfigValue::Module(active_resolve_change)) => {
                 active_resolve_change.get("concurrency").map(usize::from)
             }
             _ => None,
         };
-        if new_limit == Some(0) {
+        if new_concurrency == Some(0) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "raftstore.txn-file-lock-active-resolve.concurrency should be >= 1",
@@ -86,8 +86,8 @@ impl ConfigManager for RfstoreConfigManager {
         }
 
         self.config.update(|c| c.update(change.clone()))?;
-        if let Some(new_limit) = new_limit {
-            self.txn_file_limiter.update_limit(new_limit);
+        if let Some(new_concurrency) = new_concurrency {
+            self.txn_file_limiter.update_concurrency(new_concurrency);
         }
         Ok(())
     }
@@ -112,13 +112,13 @@ mod tests {
     }
 
     fn build_manager(
-        initial_limit: usize,
+        initial_concurrency: usize,
     ) -> (RfstoreConfigManager, TxnFileLockResolveLimiter, FuturePool) {
         let mut config = Config::default();
-        config.txn_file_lock_active_resolve.concurrency = initial_limit;
+        config.txn_file_lock_active_resolve.concurrency = initial_concurrency;
         let (io_worker_sender, _io_worker_receiver) = mpsc::unbounded();
         let apply_pool = build_apply_pool("rfstore-config-manager-test");
-        let limiter = TxnFileLockResolveLimiter::new(initial_limit);
+        let limiter = TxnFileLockResolveLimiter::new(initial_concurrency);
         let manager = RfstoreConfigManager::new(
             Arc::new(VersionTrack::new(config)),
             io_worker_sender,
@@ -148,7 +148,7 @@ mod tests {
                 .concurrency,
             1
         );
-        assert_eq!(limiter.configured_limit(), 1);
+        assert_eq!(limiter.configured_concurrency(), 1);
 
         apply_pool.shutdown();
     }
@@ -173,7 +173,7 @@ mod tests {
                 .concurrency,
             4
         );
-        assert_eq!(limiter.configured_limit(), 4);
+        assert_eq!(limiter.configured_concurrency(), 4);
         assert_eq!(limiter.available_permits(), 4);
 
         apply_pool.shutdown();
@@ -195,7 +195,7 @@ mod tests {
 
         assert_eq!(manager.get_config().apply_batch_system.pool_size, 1);
         assert_eq!(apply_pool.get_pool_size(), 1);
-        assert_eq!(limiter.configured_limit(), 3);
+        assert_eq!(limiter.configured_concurrency(), 3);
 
         apply_pool.shutdown();
     }

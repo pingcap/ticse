@@ -69,7 +69,7 @@ struct SchedulerState {
 
 #[derive(Debug)]
 struct LimiterState {
-    configured_limit: usize,
+    configured_concurrency: usize,
     shrink_debt: usize,
 }
 
@@ -80,7 +80,8 @@ pub struct TxnFileLockResolveLimiter {
     state: Arc<Mutex<LimiterState>>,
 }
 
-/// A permit wrapper that retires permits when a limit decrease is pending.
+/// A permit wrapper that retires permits when a concurrency decrease is
+/// pending.
 #[must_use]
 pub struct TxnFileLockResolvePermit {
     permit: Option<OwnedSemaphorePermit>,
@@ -207,13 +208,16 @@ impl SchedulerState {
 }
 
 impl TxnFileLockResolveLimiter {
-    pub fn new(limit: usize) -> Self {
-        assert!(limit >= 1, "txn file lock resolve concurrency must be >= 1");
-        TXN_FILE_ACTIVE_RESOLVE_CONCURRENCY_LIMIT.set(limit as i64);
+    pub fn new(concurrency: usize) -> Self {
+        assert!(
+            concurrency >= 1,
+            "txn file lock resolve concurrency must be >= 1"
+        );
+        TXN_FILE_ACTIVE_RESOLVE_CONCURRENCY_LIMIT.set(concurrency as i64);
         Self {
-            semaphore: Arc::new(Semaphore::new(limit)),
+            semaphore: Arc::new(Semaphore::new(concurrency)),
             state: Arc::new(Mutex::new(LimiterState {
-                configured_limit: limit,
+                configured_concurrency: concurrency,
                 shrink_debt: 0,
             })),
         }
@@ -227,17 +231,17 @@ impl TxnFileLockResolveLimiter {
         })
     }
 
-    pub fn update_limit(&self, new_limit: usize) {
+    pub fn update_concurrency(&self, new_concurrency: usize) {
         assert!(
-            new_limit >= 1,
+            new_concurrency >= 1,
             "txn file lock resolve concurrency must be >= 1"
         );
 
         let mut state = self.state.lock().unwrap();
-        let old_limit = state.configured_limit;
-        match new_limit.cmp(&old_limit) {
+        let old_concurrency = state.configured_concurrency;
+        match new_concurrency.cmp(&old_concurrency) {
             Ordering::Greater => {
-                let mut delta = new_limit - old_limit;
+                let mut delta = new_concurrency - old_concurrency;
                 let canceled_debt = delta.min(state.shrink_debt);
                 state.shrink_debt -= canceled_debt;
                 delta -= canceled_debt;
@@ -246,7 +250,7 @@ impl TxnFileLockResolveLimiter {
                 }
             }
             Ordering::Less => {
-                let mut delta = old_limit - new_limit;
+                let mut delta = old_concurrency - new_concurrency;
                 while delta > 0 {
                     match self.semaphore.clone().try_acquire_owned() {
                         Ok(permit) => {
@@ -261,13 +265,13 @@ impl TxnFileLockResolveLimiter {
             Ordering::Equal => {}
         }
 
-        state.configured_limit = new_limit;
-        TXN_FILE_ACTIVE_RESOLVE_CONCURRENCY_LIMIT.set(new_limit as i64);
+        state.configured_concurrency = new_concurrency;
+        TXN_FILE_ACTIVE_RESOLVE_CONCURRENCY_LIMIT.set(new_concurrency as i64);
     }
 
     #[cfg(any(test, feature = "testexport"))]
-    pub fn configured_limit(&self) -> usize {
-        self.state.lock().unwrap().configured_limit
+    pub fn configured_concurrency(&self) -> usize {
+        self.state.lock().unwrap().configured_concurrency
     }
 
     #[cfg(any(test, feature = "testexport"))]
@@ -298,7 +302,7 @@ mod tests {
     fn state_snapshot(limiter: &TxnFileLockResolveLimiter) -> (usize, usize, usize) {
         let state = limiter.state.lock().unwrap();
         (
-            state.configured_limit,
+            state.configured_concurrency,
             state.shrink_debt,
             limiter.semaphore.available_permits(),
         )
@@ -470,27 +474,27 @@ mod tests {
     }
 
     #[test]
-    fn test_limiter_increase_adds_permits() {
+    fn test_limiter_concurrency_increase_adds_permits() {
         let limiter = TxnFileLockResolveLimiter::new(1);
-        limiter.update_limit(4);
+        limiter.update_concurrency(4);
         assert_eq!(state_snapshot(&limiter), (4, 0, 4));
     }
 
     #[test]
-    fn test_limiter_decrease_retires_idle_permits_immediately() {
+    fn test_limiter_concurrency_decrease_retires_idle_permits_immediately() {
         let limiter = TxnFileLockResolveLimiter::new(4);
-        limiter.update_limit(1);
+        limiter.update_concurrency(1);
         assert_eq!(state_snapshot(&limiter), (1, 0, 1));
     }
 
     #[test]
-    fn test_limiter_decrease_under_load_uses_shrink_debt() {
+    fn test_limiter_concurrency_decrease_under_load_uses_shrink_debt() {
         let limiter = TxnFileLockResolveLimiter::new(4);
         let permit_1 = acquire_permit(&limiter);
         let permit_2 = acquire_permit(&limiter);
         let permit_3 = acquire_permit(&limiter);
 
-        limiter.update_limit(1);
+        limiter.update_concurrency(1);
         assert_eq!(state_snapshot(&limiter), (1, 2, 0));
 
         drop(permit_1);
@@ -504,17 +508,17 @@ mod tests {
     }
 
     #[test]
-    fn test_limiter_increase_cancels_shrink_debt_before_adding_permits() {
+    fn test_limiter_concurrency_increase_cancels_shrink_debt_before_adding_permits() {
         let limiter = TxnFileLockResolveLimiter::new(4);
         let permit_1 = acquire_permit(&limiter);
         let permit_2 = acquire_permit(&limiter);
         let permit_3 = acquire_permit(&limiter);
         let permit_4 = acquire_permit(&limiter);
 
-        limiter.update_limit(1);
+        limiter.update_concurrency(1);
         assert_eq!(state_snapshot(&limiter), (1, 3, 0));
 
-        limiter.update_limit(3);
+        limiter.update_concurrency(3);
         assert_eq!(state_snapshot(&limiter), (3, 1, 0));
 
         drop(permit_1);
@@ -531,20 +535,20 @@ mod tests {
     }
 
     #[test]
-    fn test_limiter_repeated_updates_preserve_exact_target() {
+    fn test_limiter_repeated_concurrency_updates_preserve_exact_target() {
         let limiter = TxnFileLockResolveLimiter::new(2);
         let permit = acquire_permit(&limiter);
 
-        limiter.update_limit(5);
+        limiter.update_concurrency(5);
         assert_eq!(state_snapshot(&limiter), (5, 0, 4));
 
-        limiter.update_limit(1);
+        limiter.update_concurrency(1);
         assert_eq!(state_snapshot(&limiter), (1, 0, 0));
 
         drop(permit);
         assert_eq!(state_snapshot(&limiter), (1, 0, 1));
 
-        limiter.update_limit(3);
+        limiter.update_concurrency(3);
         assert_eq!(state_snapshot(&limiter), (3, 0, 3));
     }
 }
