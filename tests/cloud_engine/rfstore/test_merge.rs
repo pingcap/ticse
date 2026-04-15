@@ -28,7 +28,6 @@ use txn_types::Key;
 
 #[test]
 fn test_node_merge_with_slow_learner() {
-    test_util::init_log_for_test();
     let mut cluster = new_node_cluster(1, 2);
     configure_for_merge(&mut cluster);
     cluster.cfg.raft_store.raft_log_gc_size_limit = Some(ReadableSize(256));
@@ -250,7 +249,6 @@ fn test_node_check_merged_message() {
 // FIXME: after cherry-pick https://github.com/tikv/tikv/pull/15934
 #[ignore]
 fn test_node_gc_uninitialized_peer_after_merge() {
-    test_util::init_log_for_test();
     let mut cluster = new_node_cluster(1, 4);
     configure_for_merge(&mut cluster);
     ignore_merge_target_integrity(&mut cluster);
@@ -457,7 +455,6 @@ fn test_node_merge_dist_isolation() {
 /// way behind others so others have to send it a snapshot.
 #[test]
 fn test_node_merge_brain_split() {
-    test_util::init_log_for_test();
     let mut cluster = new_node_cluster(1, 3);
     configure_for_merge(&mut cluster);
     ignore_merge_target_integrity(&mut cluster);
@@ -1024,7 +1021,6 @@ fn test_merge_remove_target_peer_isolated() {
 /// is to ensure asserts in code can tolerate the change.
 #[test]
 fn test_merge_snapshot_demote() {
-    test_util::init_log_for_test();
     let mut cluster = new_node_cluster(1, 4);
     configure_for_merge(&mut cluster);
     cluster.cfg.raft_store.raft_log_gc_tick_interval = ReadableDuration::millis(20);
@@ -1088,7 +1084,6 @@ fn test_merge_snapshot_demote() {
 /// before it's ever scheduled.
 #[test]
 fn test_node_merge_long_isolated() {
-    test_util::init_log_for_test();
     let mut cluster = new_node_cluster(1, 3);
     configure_for_merge(&mut cluster);
     ignore_merge_target_integrity(&mut cluster);

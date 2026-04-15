@@ -18,8 +18,6 @@ use crate::cases::i_to_key;
 // This test mirrors the failpoints/test_node_async_fetch test.
 #[test]
 fn test_node_async_fetch() {
-    test_util::init_log_for_test();
-
     let nodes = crate::cases::alloc_node_id_vec(3);
     let stopped_node_id = nodes[0];
 
@@ -98,8 +96,6 @@ fn test_node_async_fetch() {
 
 #[test]
 fn test_persist_delay_block_log_compaction() {
-    test_util::init_log_for_test();
-
     let nodes = crate::cases::alloc_node_id_vec(3);
     let mut cluster = ServerCluster::new(nodes.clone(), |_, conf: &mut TikvConfig| {
         conf.raft_store.raft_log_gc_count_limit = Some(100000);
@@ -187,8 +183,6 @@ fn test_persist_delay_block_log_compaction() {
 
 #[test]
 fn test_rfstore_async_io_apply_without_leader_persist() {
-    test_util::init_log_for_test();
-
     let nodes = crate::cases::alloc_node_id_vec(3);
     let mut cluster = ServerCluster::new(nodes.clone(), |_, conf: &mut TikvConfig| {
         conf.raft_store.raft_log_gc_count_limit = Some(100000);

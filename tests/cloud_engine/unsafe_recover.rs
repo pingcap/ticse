@@ -10,7 +10,6 @@ use kvengine::ShardStats;
 use pd_client::PdClient;
 use rstest::rstest;
 use test_cloud_server::{ServerCluster, alloc_node_id_vec, must_wait};
-use test_util::init_log_for_test;
 use tikv_util::{codec::bytes::encode_bytes, info};
 
 use crate::generate_keyspace_key;
@@ -19,8 +18,6 @@ use crate::generate_keyspace_key;
 #[case(false)]
 #[case::encryption(true)]
 fn test_unsafe_recover(#[case] encryption: bool) {
-    init_log_for_test();
-
     let keyspace_id = 42;
 
     let nodes = alloc_node_id_vec(3);

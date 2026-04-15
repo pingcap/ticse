@@ -60,7 +60,6 @@ fn wait_for_lock_wait_info_entry(
 
 #[test]
 fn test_pes_acquire_lock_single_new_key_then_commit() {
-    test_util::init_log_for_test();
     for pipelined in [true, false] {
         let mut cluster = ServerCluster::new(alloc_node_id_vec(1), |_, cfg| {
             cfg.pessimistic_txn.pipelined = pipelined;
@@ -129,7 +128,6 @@ fn test_pes_acquire_lock_single_new_key_then_commit() {
 
 #[test]
 fn test_pes_acquire_lock_key_locked_wait_and_write_conflict_after_release() {
-    test_util::init_log_for_test();
     for pipelined in [true, false] {
         let mut cluster = ServerCluster::new(alloc_node_id_vec(1), |_, cfg| {
             cfg.pessimistic_txn.pipelined = pipelined;
@@ -227,7 +225,6 @@ fn test_pes_acquire_lock_key_locked_wait_and_write_conflict_after_release() {
 
 #[test]
 fn test_pes_acquire_lock_key_locked_wait_and_timeout() {
-    test_util::init_log_for_test();
     for pipelined in [true, false] {
         let mut cluster = ServerCluster::new(alloc_node_id_vec(1), |_, cfg| {
             cfg.pessimistic_txn.pipelined = pipelined;
@@ -313,7 +310,6 @@ fn test_pes_acquire_lock_key_locked_wait_and_timeout() {
 
 #[test]
 fn test_pes_rollback_after_lock_and_prewrite() {
-    test_util::init_log_for_test();
     for pipelined in [true, false] {
         let mut cluster = ServerCluster::new(alloc_node_id_vec(1), |_, cfg| {
             cfg.pessimistic_txn.pipelined = pipelined;
