@@ -2,10 +2,19 @@
 
 #![cfg_attr(not(test), allow(dead_code))]
 
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
 use api_version::{ApiV2, KvFormat};
+use async_trait::async_trait;
+use bytes::Bytes;
+use cloud_encryption::MasterKey;
 use collections::HashSet;
+use engine_traits::GetObjectOptions;
+use kvengine::{
+    ShardMeta,
+    dfs::{self, Dfs, FileType, Options},
+};
+use kvenginepb::PackedBackup;
 use schema::{
     KvScanner, load_schema,
     schema::{ColumnInfo, DbInfo, TableInfo, convert_column_infos_to_tipb},
@@ -23,6 +32,10 @@ use tidb_query_datatype::{
 };
 use tikv_util::codec::BytesSlice;
 use txn_types::TimeStamp;
+
+use crate::snapshot_reader::{
+    SnapshotKvScanner, new_default_snapshot_read_ctx, new_default_snapshot_txn_chunk_manager,
+};
 
 /// A user-facing `database.table` selector for export.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -88,6 +101,176 @@ pub struct IcebergTableBatch {
     pub table_name: String,
     pub fields: Vec<IcebergField>,
     pub rows: Vec<Vec<Option<IcebergValue>>>,
+}
+
+/// The export-facing offline snapshot context built directly from one packed
+/// backup.
+///
+/// This keeps the current export seam narrow: callers hand over an already
+/// loaded [`PackedBackup`], then reuse the resulting `keyspace_id`, `read_ts`,
+/// and `KvScanner` without assembling a `SnapshotKvScanner` by hand.
+#[derive(Clone)]
+pub struct PackedExportContext {
+    keyspace_id: u32,
+    read_ts: TimeStamp,
+    scanner: Arc<SnapshotKvScanner>,
+}
+
+#[derive(Clone)]
+struct PackedContentDfs {
+    // Packed meta already records each content object's absolute key. Some real
+    // packed backups still carry a historical leading `backup/` segment there,
+    // so read paths try both the recorded key and the stripped variant.
+    inner: Arc<dyn Dfs>,
+    file_keys: Arc<HashMap<(u64, FileType), String>>,
+}
+
+impl PackedContentDfs {
+    fn from_packed_backup(inner: Arc<dyn Dfs>, packed: &PackedBackup) -> Self {
+        let file_keys = packed
+            .content_file_refs
+            .iter()
+            .filter_map(|file| {
+                FileType::from_u8(file.file_type as u8)
+                    .map(|file_type| ((file.file_id, file_type), file.file_abs_path.clone()))
+            })
+            .collect();
+        Self {
+            inner,
+            file_keys: Arc::new(file_keys),
+        }
+    }
+
+    fn object_keys(&self, file_id: u64, file_type: FileType) -> Vec<String> {
+        let key = self
+            .file_keys
+            .get(&(file_id, file_type))
+            .cloned()
+            .unwrap_or_else(|| self.inner.file_key(file_id, file_type));
+        let mut keys = vec![key.clone()];
+        if let Some(stripped) = key.strip_prefix("backup/") {
+            keys.push(stripped.to_owned());
+        }
+        keys
+    }
+}
+
+#[async_trait]
+impl Dfs for PackedContentDfs {
+    async fn exists(&self, file_id: u64, opts: Options) -> dfs::Result<bool> {
+        for key in self.object_keys(file_id, opts.file_type) {
+            if self.inner.exist(key.clone(), key).await? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    async fn size(&self, file_id: u64, opts: Options) -> dfs::Result<u64> {
+        let mut last_err = None;
+        for key in self.object_keys(file_id, opts.file_type) {
+            match self.inner.object_size(key.clone(), key).await {
+                Ok(size) => return Ok(size),
+                Err(err) => last_err = Some(err),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| dfs::Error::Other("missing packed file key".to_owned())))
+    }
+
+    async fn read_file(&self, file_id: u64, opts: Options) -> dfs::Result<Bytes> {
+        let mut last_err = None;
+        for key in self.object_keys(file_id, opts.file_type) {
+            match self
+                .inner
+                .get_object(key.clone(), key, GetObjectOptions::default())
+                .await
+            {
+                Ok(data) => return Ok(data),
+                Err(err) => last_err = Some(err),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| dfs::Error::Other("missing packed file key".to_owned())))
+    }
+
+    async fn create(&self, file_id: u64, data: Bytes, opts: Options) -> dfs::Result<()> {
+        self.inner.create(file_id, data, opts).await
+    }
+
+    async fn remove(&self, file_id: u64, file_len: Option<u64>, opts: Options) {
+        self.inner.remove(file_id, file_len, opts).await;
+    }
+
+    async fn permanently_remove(&self, file_id: u64, opts: Options) -> dfs::Result<()> {
+        self.inner.permanently_remove(file_id, opts).await
+    }
+
+    fn get_runtime(&self) -> &tokio::runtime::Runtime {
+        self.inner.get_runtime()
+    }
+
+    fn get_prefix(&self) -> String {
+        self.inner.get_prefix()
+    }
+
+    fn get_storage_name(&self) -> String {
+        self.inner.get_storage_name()
+    }
+
+    fn file_key(&self, file_id: u64, file_type: FileType) -> String {
+        self.object_keys(file_id, file_type)
+            .into_iter()
+            .next()
+            .unwrap()
+    }
+}
+
+impl PackedExportContext {
+    /// Build the export context from one already-loaded packed backup.
+    pub fn from_packed_backup(
+        packed: &PackedBackup,
+        dfs: Arc<dyn Dfs>,
+        master_key: MasterKey,
+    ) -> Self {
+        let read_ts = TimeStamp::new(packed.backup_ts);
+        let dfs: Arc<dyn Dfs> = Arc::new(PackedContentDfs::from_packed_backup(dfs, packed));
+        let txn_chunk_manager = new_default_snapshot_txn_chunk_manager(dfs.clone());
+        let snap_ctx = new_default_snapshot_read_ctx(dfs, master_key, txn_chunk_manager);
+        let metas = packed
+            .shards
+            .iter()
+            .map(|shard| ShardMeta::new(0, shard))
+            .collect();
+        let scanner = Arc::new(SnapshotKvScanner::without_engine(read_ts, metas, snap_ctx));
+        Self {
+            keyspace_id: packed.keyspace_id,
+            read_ts,
+            scanner,
+        }
+    }
+
+    pub fn keyspace_id(&self) -> u32 {
+        self.keyspace_id
+    }
+
+    pub fn read_ts(&self) -> TimeStamp {
+        self.read_ts
+    }
+
+    /// Borrow the packed backup as the `KvScanner` expected by schema/table
+    /// export helpers.
+    pub fn kv_scanner(&self) -> Arc<dyn KvScanner> {
+        self.scanner.clone()
+    }
+
+    /// Resolve caller-selected `database.table` names inside this packed
+    /// snapshot.
+    pub async fn load_resolved_export_tables(
+        &self,
+        targets: &[ExportTableTarget],
+    ) -> Result<Vec<ResolvedExportTable>, String> {
+        load_resolved_export_tables(self.kv_scanner(), self.keyspace_id, self.read_ts, targets)
+            .await
+    }
 }
 
 /// Resolve user-selected tables by scanning TiDB meta inside one snapshot.
@@ -498,18 +681,23 @@ fn is_textual_column(column: &ColumnInfo) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::{
+        collections::HashMap,
+        env,
+        sync::{Arc, Mutex},
+    };
 
     use async_trait::async_trait;
     use cloud_encryption::MasterKey;
     use futures::executor::block_on;
     use kvengine::{
         ShardMeta, UserMeta, WRITE_CF, WriteBatch,
-        dfs::{Dfs, InMemFs},
+        dfs::{DFSConfig, Dfs, InMemFs, new_dfs_from_config},
         table::sstable::BlockCache,
         test_engine::{ApplyTask, KEYSPACE_ID, new_test_engine_api_v2},
         txn_chunk_manager::{TxnChunkManager, TxnChunkManagerConfig, with_pool_size},
     };
+    use kvenginepb::ChangeSet;
     use schema::schema::{CiStr, FieldType, IndexColumn, IndexInfo, TableInfo};
     use tidb_query_datatype::codec::{
         Datum, datum,
@@ -521,7 +709,10 @@ mod tests {
     };
 
     use super::*;
-    use crate::snapshot_reader::{SnapshotKvScanner, new_default_snapshot_read_ctx};
+    use crate::{
+        archive::get_packed_backup_meta_by_object_key,
+        snapshot_reader::{SnapshotKvScanner, new_default_snapshot_read_ctx},
+    };
 
     fn test_column(id: i64, offset: i64, name: &str, tp: FieldTypeTp, flag: u32) -> ColumnInfo {
         ColumnInfo {
@@ -566,6 +757,19 @@ mod tests {
         }
     }
 
+    fn test_packed_shard(shard_id: u64, start: Vec<u8>, end: Vec<u8>) -> ChangeSet {
+        let mut shard = ChangeSet::new();
+        shard.shard_id = shard_id;
+        shard.shard_ver = 1;
+        shard.sequence = 1;
+        let snap = shard.mut_snapshot();
+        snap.set_outer_start(start);
+        snap.set_outer_end(end);
+        snap.inner_key_off = ApiV2::get_keyspace_prefix_by_id(KEYSPACE_ID).len() as u32;
+        snap.mut_properties().shard_id = shard_id;
+        shard
+    }
+
     fn test_named_table(id: i64, name: &str, columns: Vec<ColumnInfo>) -> TableInfo {
         TableInfo {
             id,
@@ -581,6 +785,87 @@ mod tests {
 
     struct MockKvScanner {
         pairs: Vec<(Vec<u8>, Vec<u8>)>,
+    }
+
+    struct MockObjectDfs {
+        runtime: tokio::runtime::Runtime,
+        objects: Mutex<HashMap<String, Bytes>>,
+    }
+
+    impl MockObjectDfs {
+        fn new() -> Self {
+            Self {
+                runtime: tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap(),
+                objects: Mutex::new(HashMap::new()),
+            }
+        }
+
+        fn insert_object(&self, key: &str, data: Bytes) {
+            self.objects.lock().unwrap().insert(key.to_owned(), data);
+        }
+    }
+
+    #[async_trait]
+    impl Dfs for MockObjectDfs {
+        async fn exists(&self, _file_id: u64, _opts: Options) -> dfs::Result<bool> {
+            Err(dfs::Error::Other("unsupported".to_owned()))
+        }
+
+        async fn size(&self, _file_id: u64, _opts: Options) -> dfs::Result<u64> {
+            Err(dfs::Error::Other("unsupported".to_owned()))
+        }
+
+        async fn read_file(&self, _file_id: u64, _opts: Options) -> dfs::Result<Bytes> {
+            Err(dfs::Error::Other("unsupported".to_owned()))
+        }
+
+        async fn create(&self, _file_id: u64, _data: Bytes, _opts: Options) -> dfs::Result<()> {
+            Err(dfs::Error::Other("unsupported".to_owned()))
+        }
+
+        async fn remove(&self, _file_id: u64, _file_len: Option<u64>, _opts: Options) {}
+
+        async fn permanently_remove(&self, _file_id: u64, _opts: Options) -> dfs::Result<()> {
+            Ok(())
+        }
+
+        fn get_runtime(&self) -> &tokio::runtime::Runtime {
+            &self.runtime
+        }
+
+        fn get_prefix(&self) -> String {
+            String::new()
+        }
+
+        async fn get_object(
+            &self,
+            key: String,
+            _file_name: String,
+            _opts: GetObjectOptions,
+        ) -> dfs::Result<Bytes> {
+            self.objects
+                .lock()
+                .unwrap()
+                .get(&key)
+                .cloned()
+                .ok_or_else(|| dfs::Error::NoSuchKey(format!("file {key} not exist,")))
+        }
+
+        async fn exist(&self, key: String, _file_name: String) -> dfs::Result<bool> {
+            Ok(self.objects.lock().unwrap().contains_key(&key))
+        }
+
+        async fn object_size(&self, key: String, _file_name: String) -> dfs::Result<u64> {
+            self.objects
+                .lock()
+                .unwrap()
+                .get(&key)
+                .map(|data| data.len() as u64)
+                .ok_or_else(|| dfs::Error::NoSuchKey(format!("file {key} not exist,")))
+        }
     }
 
     #[async_trait]
@@ -777,6 +1062,58 @@ mod tests {
     }
 
     #[test]
+    fn packed_export_context_uses_packed_backup_snapshot_scanner() {
+        let keyspace_start = ApiV2::get_keyspace_prefix_by_id(KEYSPACE_ID);
+        let mut mid = keyspace_start.clone();
+        mid.extend_from_slice(b"m");
+        let keyspace_end = ApiV2::get_keyspace_end_by_id(KEYSPACE_ID);
+        let mut packed = PackedBackup::new();
+        packed.keyspace_id = KEYSPACE_ID;
+        packed.backup_ts = 123;
+        packed
+            .shards
+            .push(test_packed_shard(11, keyspace_start.clone(), mid.clone()));
+        packed
+            .shards
+            .push(test_packed_shard(12, mid.clone(), keyspace_end.clone()));
+
+        let dfs: Arc<dyn Dfs> = Arc::new(InMemFs::new());
+        let ctx = PackedExportContext::from_packed_backup(&packed, dfs, MasterKey::new(&[7u8; 32]));
+
+        assert_eq!(ctx.keyspace_id(), KEYSPACE_ID);
+        assert_eq!(ctx.read_ts(), TimeStamp::new(123));
+        assert_eq!(ctx.scanner.shard_count(&keyspace_start, &keyspace_end), 2);
+    }
+
+    #[test]
+    fn packed_content_dfs_reads_file_refs_after_stripping_backup_prefix() {
+        let object_key = "tpcc300/7628844331459966093/75/06763e214b4c001f.sst";
+        let inner = Arc::new(MockObjectDfs::new());
+        inner.insert_object(object_key, Bytes::from_static(b"packed-data"));
+
+        let mut packed = PackedBackup::new();
+        let mut file_ref = kvenginepb::FileRef::new();
+        file_ref.file_id = 7;
+        file_ref.file_type = FileType::Sst as u32;
+        file_ref.file_abs_path = format!("backup/{object_key}");
+        packed.content_file_refs.push(file_ref);
+
+        let dfs = PackedContentDfs::from_packed_backup(inner.clone(), &packed);
+        let data = inner
+            .get_runtime()
+            .block_on(dfs.read_file(
+                7,
+                Options {
+                    file_type: FileType::Sst,
+                    ..Default::default()
+                },
+            ))
+            .unwrap();
+
+        assert_eq!(data, Bytes::from_static(b"packed-data"));
+    }
+
+    #[test]
     fn playground_scan_table_row_key_range_from_snapshot() {
         let table_id = 42;
         let other_table_id = 43;
@@ -967,6 +1304,50 @@ mod tests {
             rows.rows,
             vec![vec![Some("7".to_owned()), Some("alice".to_owned())]],
         );
+    }
+
+    #[test]
+    #[ignore = "requires local MinIO real packed backup"]
+    fn playground_load_resolved_export_tables_from_real_packed_export_context() {
+        test_util::init_log_for_test();
+
+        let object_key = env::var("NATIVE_BR_REAL_PACKED_META_OBJECT_KEY").unwrap_or_else(|_| {
+            "tpcc300/7628844331459966093/_meta/20261504/070237.meta".to_owned()
+        });
+        let dfs = new_dfs_from_config(DFSConfig {
+            prefix: env::var("NATIVE_BR_REAL_PACKED_META_PREFIX").unwrap_or_default(),
+            s3_endpoint: env::var("NATIVE_BR_REAL_PACKED_META_ENDPOINT")
+                .unwrap_or_else(|_| "http://localhost:9000".to_owned()),
+            s3_key_id: env::var("NATIVE_BR_REAL_PACKED_META_ACCESS_KEY")
+                .unwrap_or_else(|_| "minioadmin".to_owned()),
+            s3_secret_key: env::var("NATIVE_BR_REAL_PACKED_META_SECRET_KEY")
+                .unwrap_or_else(|_| "minioadmin".to_owned()),
+            s3_bucket: env::var("NATIVE_BR_REAL_PACKED_META_BUCKET")
+                .unwrap_or_else(|_| "backups".to_owned()),
+            s3_region: env::var("NATIVE_BR_REAL_PACKED_META_REGION")
+                .unwrap_or_else(|_| "local".to_owned()),
+            ..Default::default()
+        });
+        let packed = get_packed_backup_meta_by_object_key(dfs.as_ref(), &object_key).unwrap();
+        let ctx = PackedExportContext::from_packed_backup(&packed, dfs, MasterKey::new(&[7u8; 32]));
+
+        let dbs = block_on(load_schema(
+            ctx.kv_scanner(),
+            &ApiV2::get_keyspace_prefix_by_id(ctx.keyspace_id()),
+            ctx.read_ts(),
+        ))
+        .unwrap();
+        let db = dbs.iter().find(|db| !db.tables.is_empty()).unwrap();
+        let table = &db.tables[0];
+        let resolved = block_on(ctx.load_resolved_export_tables(&[ExportTableTarget::new(
+            db.name.o.clone(),
+            table.name.o.clone(),
+        )]))
+        .unwrap();
+
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved[0].database_name, db.name.o);
+        assert_eq!(resolved[0].table_info.name.o, table.name.o);
     }
 
     #[test]

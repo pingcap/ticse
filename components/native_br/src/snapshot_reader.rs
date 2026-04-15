@@ -14,10 +14,26 @@ use kvengine::{
         fts::{FtsCache, FtsDeltaCache},
         sstable::BlockCache,
     },
-    txn_chunk_manager::TxnChunkManager,
+    txn_chunk_manager::{TxnChunkManager, TxnChunkManagerConfig, with_pool_size},
 };
 use schema::KvScanner;
 use txn_types::{KvPair, TimeStamp};
+
+/// Build the default txn chunk manager used by offline snapshot scans.
+///
+/// Export/schema reads only need a small background worker pool for optional
+/// txn chunk loading, so this helper keeps the default construction in one
+/// place.
+pub fn new_default_snapshot_txn_chunk_manager(dfs: Arc<dyn Dfs>) -> TxnChunkManager {
+    TxnChunkManager::new(
+        vec![],
+        dfs,
+        BlockCache::None,
+        None,
+        with_pool_size(1),
+        TxnChunkManagerConfig::default(),
+    )
+}
 
 /// Build the default snapshot read context for offline shard scans.
 ///
@@ -55,16 +71,26 @@ pub fn new_default_snapshot_read_ctx(
 #[derive(Clone)]
 pub struct SnapshotKvScanner {
     read_ts: TimeStamp,
-    kv: Engine,
+    kv: Option<Engine>,
     snap_ctx: SnapCtx,
     metas: Arc<Vec<ShardMeta>>,
     snap_cache: Arc<Mutex<Option<SnapAccess>>>,
 }
 
 impl SnapshotKvScanner {
-    pub fn new(
+    pub fn new(read_ts: TimeStamp, kv: Engine, metas: Vec<ShardMeta>, snap_ctx: SnapCtx) -> Self {
+        Self::new_inner(read_ts, Some(kv), metas, snap_ctx)
+    }
+
+    /// Build a scanner that materializes shard snapshots directly from change
+    /// sets, without requiring a pre-opened kvengine.
+    pub fn without_engine(read_ts: TimeStamp, metas: Vec<ShardMeta>, snap_ctx: SnapCtx) -> Self {
+        Self::new_inner(read_ts, None, metas, snap_ctx)
+    }
+
+    fn new_inner(
         read_ts: TimeStamp,
-        kv: Engine,
+        kv: Option<Engine>,
         mut metas: Vec<ShardMeta>,
         snap_ctx: SnapCtx,
     ) -> Self {
@@ -144,16 +170,16 @@ impl SnapshotKvScanner {
     }
 
     fn get_snap(&self, meta: &ShardMeta) -> Result<SnapAccess, String> {
-        if let Some(shard) = self.kv.get_shard(meta.id) {
+        if let Some(kv) = &self.kv
+            && let Some(shard) = kv.get_shard(meta.id)
+        {
             let mut snap = shard.new_snap_access();
             if snap.has_unloaded_tables() {
-                self.kv
-                    .load_unloaded_tables(snap.get_id(), snap.get_version(), false)
+                kv.load_unloaded_tables(snap.get_id(), snap.get_version(), false)
                     .map_err(|e| {
                         format!("failed to load deferred tables for shard {}: {e}", meta.id)
                     })?;
-                snap = self
-                    .kv
+                snap = kv
                     .get_snap_access(meta.id)
                     .ok_or_else(|| format!("shard {} disappeared after loading tables", meta.id))?;
             }
