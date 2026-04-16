@@ -923,12 +923,13 @@ Specific cautions:
   `TxnFileCommand::process_prewrite` check; preserve same-`start_ts` merge/update
   semantics and never block cleanup commands for existing txn-file locks.
 - rfstore now schedules txn-file active resolve only from the leader
-  split-check tick, using preprocessed `ShardMeta` and the preprocessed region
+  maintenance tick, using preprocessed `ShardMeta` and the preprocessed region
   start key as synthetic routing metadata; split rejection paths must stay
   side-effect free.
-- cloud_server's active txn-file resolver now does client initialization and
-  concurrency waiting asynchronously behind a separate in-runtime admission
-  bound; only attempts that reach `mark_started()` may enter cooldown.
+- cloud_server's active txn-file resolver runs attempts behind a separate
+  in-runtime admission bound plus the shared concurrency limiter; admission
+  overflow drops the task before start, and exiting attempts return the region
+  to `Ready` immediately.
   Keep txn-file prewrite flow-controlled, and keep rollback /
   check-txn-status / resolve-lock / resolve-lock-lite cleanup paths unblocked
   for existing txn-file locks.
