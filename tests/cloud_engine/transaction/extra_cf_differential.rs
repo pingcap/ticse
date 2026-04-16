@@ -14,8 +14,7 @@ use test_cloud_server::{
 };
 #[cfg(any(test, feature = "testexport"))]
 use tikv::storage::config::{
-    current_extra_cf_pruning_enabled, extra_cf_shadow_validate_enabled,
-    set_current_extra_cf_pruning_enabled, set_extra_cf_shadow_validate_for_tests,
+    current_extra_cf_scan_mode, set_current_extra_cf_scan_mode, ExtraCfScanMode,
 };
 use tikv_util::config::ReadableDuration;
 use txn_types::TimeStamp;
@@ -52,32 +51,20 @@ struct ScenarioRecord {
 }
 
 struct ExtraCfModeGuard {
-    prev_enabled: bool,
-    #[cfg(any(test, feature = "testexport"))]
-    prev_shadow: bool,
+    prev_mode: ExtraCfScanMode,
 }
 
 impl ExtraCfModeGuard {
-    fn new(enabled: bool) -> Self {
-        let prev_enabled = current_extra_cf_pruning_enabled();
-        set_current_extra_cf_pruning_enabled(enabled);
-        #[cfg(any(test, feature = "testexport"))]
-        let prev_shadow = extra_cf_shadow_validate_enabled();
-        #[cfg(any(test, feature = "testexport"))]
-        set_extra_cf_shadow_validate_for_tests(false);
-        Self {
-            prev_enabled,
-            #[cfg(any(test, feature = "testexport"))]
-            prev_shadow,
-        }
+    fn new(mode: ExtraCfScanMode) -> Self {
+        let prev_mode = current_extra_cf_scan_mode();
+        set_current_extra_cf_scan_mode(mode);
+        Self { prev_mode }
     }
 }
 
 impl Drop for ExtraCfModeGuard {
     fn drop(&mut self) {
-        set_current_extra_cf_pruning_enabled(self.prev_enabled);
-        #[cfg(any(test, feature = "testexport"))]
-        set_extra_cf_shadow_validate_for_tests(self.prev_shadow);
+        set_current_extra_cf_scan_mode(self.prev_mode);
     }
 }
 
@@ -104,12 +91,7 @@ fn test_extra_cf_transaction_semantics_match_between_modes() {
         EXTRA_CF_TXN_DEFAULT_ROUNDS,
     ) {
         let seed = round_seed_rng.next_u64();
-        let legacy = run_seeded_scenarios(&nodes, seed, false);
-        let pruned = run_seeded_scenarios(&nodes, seed, true);
-        assert_eq!(
-            legacy, pruned,
-            "extra cf differential mismatch for seed {seed:#x}\nlegacy={legacy:#?}\npruned={pruned:#?}"
-        );
+        run_seeded_scenarios(&nodes, seed);
         completed_rounds += 1;
 
         let elapsed = start.elapsed();
@@ -129,8 +111,8 @@ fn test_extra_cf_transaction_semantics_match_between_modes() {
     );
 }
 
-fn run_seeded_scenarios(nodes: &[u16], seed: u64, pruning_enabled: bool) -> Vec<ScenarioRecord> {
-    let _guard = ExtraCfModeGuard::new(pruning_enabled);
+fn run_seeded_scenarios(nodes: &[u16], seed: u64) -> Vec<ScenarioRecord> {
+    let _guard = ExtraCfModeGuard::new(ExtraCfScanMode::Both);
     let mut cluster = ServerCluster::new(nodes.to_vec(), |_, cfg| {
         cfg.storage.check_backup_ts = false;
     });
@@ -456,5 +438,7 @@ fn rng_from_seed(seed: u64) -> XorShiftRng {
 }
 
 fn seeded_key(rng: &mut XorShiftRng, label: &str, idx: usize) -> Vec<u8> {
-    format!("x123extra_cf_diff_{}_{}_{}", label, idx, rng.next_u32()).into_bytes()
+    let mut key = i_to_key(0)[..4].to_vec();
+    key.extend(format!("ecfd_{}_{}_{}", label, idx, rng.next_u32()).as_bytes());
+    key
 }

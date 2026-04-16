@@ -8,10 +8,8 @@ use kvproto::errorpb::{self, EpochNotMatch, StaleCommand};
 use raftstore::store::TxnExt;
 use txn_types::{Key, Lock, OldValue, TimeStamp, Value, Write, WriteType};
 
-#[cfg(any(test, feature = "testexport"))]
-use crate::storage::config::extra_cf_shadow_validate_enabled;
 use crate::storage::{
-    config::current_extra_cf_pruning_enabled,
+    config::{current_extra_cf_scan_mode, ExtraCfScanMode},
     kv::Error as KvError,
     mvcc::{
         metrics::{
@@ -78,13 +76,26 @@ struct ScanParams {
 pub struct CloudReader {
     snapshot: kvengine::SnapAccess,
     fill_cache: bool,
-    extra_cf_pruning_enabled: bool,
+    extra_cf_scan_mode: ExtraCfScanMode,
     pub statistics: tikv_kv::Statistics,
 }
 
 impl CloudReader {
     pub fn new(snapshot: kvengine::SnapAccess, fill_cache: bool) -> Self {
-        Self::new_with_pruning_enabled(snapshot, fill_cache, current_extra_cf_pruning_enabled())
+        Self::new_with_scan_mode(snapshot, fill_cache, current_extra_cf_scan_mode())
+    }
+
+    pub fn new_with_scan_mode(
+        snapshot: kvengine::SnapAccess,
+        fill_cache: bool,
+        extra_cf_scan_mode: ExtraCfScanMode,
+    ) -> Self {
+        Self {
+            snapshot,
+            fill_cache,
+            extra_cf_scan_mode,
+            statistics: tikv_kv::Statistics::default(),
+        }
     }
 
     pub fn new_with_pruning_enabled(
@@ -92,11 +103,83 @@ impl CloudReader {
         fill_cache: bool,
         extra_cf_pruning_enabled: bool,
     ) -> Self {
-        Self {
-            snapshot,
-            fill_cache,
-            extra_cf_pruning_enabled,
-            statistics: tikv_kv::Statistics::default(),
+        let mode = if extra_cf_pruning_enabled {
+            ExtraCfScanMode::Pruned
+        } else {
+            ExtraCfScanMode::Legacy
+        };
+        Self::new_with_scan_mode(snapshot, fill_cache, mode)
+    }
+
+    fn extra_cf_mode_label(mode: ExtraCfScanMode) -> &'static str {
+        match mode {
+            ExtraCfScanMode::Legacy => "legacy",
+            ExtraCfScanMode::Pruned => "pruned",
+            ExtraCfScanMode::Both => "both",
+        }
+    }
+
+    fn compare_both_mode_results(
+        strategy: &str,
+        full: Option<UserMeta>,
+        pruned: Option<UserMeta>,
+    ) -> Option<UserMeta> {
+        match (full, pruned) {
+            (None, None) => None,
+            (Some(full_um), Some(pruned_um))
+                if full_um.is_rollback() && pruned_um.is_rollback() =>
+            {
+                if full_um.start_ts != pruned_um.start_ts {
+                    panic!(
+                        "EXTRA_CF both-mode mismatch ({strategy}): legacy rollback start_ts {} != pruned rollback start_ts {}",
+                        full_um.start_ts, pruned_um.start_ts,
+                    );
+                }
+                Some(pruned_um)
+            }
+            (Some(full_um), Some(pruned_um))
+                if full_um.is_rollback() != pruned_um.is_rollback() =>
+            {
+                Some(pruned_um)
+            }
+            (Some(full_um), Some(pruned_um)) => {
+                if full_um.start_ts != pruned_um.start_ts
+                    || full_um.commit_ts != pruned_um.commit_ts
+                {
+                    panic!(
+                        "EXTRA_CF both-mode mismatch ({strategy}): legacy write conflict {:?} != pruned write conflict {:?}",
+                        full_um, pruned_um,
+                    );
+                }
+                Some(pruned_um)
+            }
+            (full, pruned) => {
+                panic!(
+                    "EXTRA_CF both-mode mismatch ({strategy}): legacy={:?}, pruned={:?}",
+                    full, pruned,
+                );
+            }
+        }
+    }
+
+    fn run_extra_cf_conflict_scan(
+        &mut self,
+        key: &Key,
+        params: &ScanParams,
+        strategy: &str,
+    ) -> Result<Option<UserMeta>> {
+        match self.extra_cf_scan_mode {
+            ExtraCfScanMode::Legacy => {
+                self.scan_extra_cf_for_write_conflict_full(key, params, true)
+            }
+            ExtraCfScanMode::Pruned => {
+                self.scan_extra_cf_for_write_conflict_pruned(key, params, true)
+            }
+            ExtraCfScanMode::Both => {
+                let full = self.scan_extra_cf_for_write_conflict_full(key, params, true)?;
+                let pruned = self.scan_extra_cf_for_write_conflict_pruned(key, params, true)?;
+                Ok(Self::compare_both_mode_results(strategy, full, pruned))
+            }
         }
     }
 
@@ -307,52 +390,18 @@ impl CloudReader {
         max_allowed_write: TimeStamp,
     ) -> Result<Option<UserMeta>> {
         if let Some(user_meta) = self.check_self_rollback(key, start_ts)? {
-            Self::observe_extra_cf_conflict_check(
-                if self.extra_cf_pruning_enabled {
-                    "pruned"
-                } else {
-                    "legacy"
-                },
-                "two_step",
-                "self_rollback",
-            );
+            let mode = Self::extra_cf_mode_label(self.extra_cf_scan_mode);
+            Self::observe_extra_cf_conflict_check(mode, "two_step", "self_rollback");
             return Ok(Some(user_meta));
         }
 
-        let mode = if self.extra_cf_pruning_enabled {
-            "pruned"
-        } else {
-            "legacy"
-        };
         let params = ScanParams {
             pruning_threshold: max_allowed_write,
             conflict_threshold: max_allowed_write,
             detect_self_rollback: None,
         };
-        let result = if self.extra_cf_pruning_enabled {
-            self.scan_extra_cf_for_write_conflict_pruned(key, &params, true)?
-        } else {
-            self.scan_extra_cf_for_write_conflict_full(key, &params, true)?
-        };
-
-        #[cfg(any(test, feature = "testexport"))]
-        if extra_cf_shadow_validate_enabled() {
-            let full = self.scan_extra_cf_for_write_conflict_full(key, &params, false)?;
-            let pruned = self.scan_extra_cf_for_write_conflict_pruned(key, &params, false)?;
-            if pruned.is_none() && full.is_some() {
-                panic!(
-                    "EXTRA_CF shadow validation found false negative: pruned={:?}, full={:?}",
-                    pruned, full
-                );
-            }
-            if pruned.is_some() && full.is_none() {
-                warn!(
-                    "EXTRA_CF shadow validation found false positive: pruned={:?}, full={:?}",
-                    pruned, full
-                );
-            }
-        }
-
+        let result = self.run_extra_cf_conflict_scan(key, &params, "two_step")?;
+        let mode = Self::extra_cf_mode_label(self.extra_cf_scan_mode);
         Self::observe_extra_cf_conflict_check(
             mode,
             "two_step",
@@ -378,45 +427,19 @@ impl CloudReader {
         max_allowed_write: TimeStamp,
     ) -> Result<Option<UserMeta>> {
         let pruning_threshold = start_ts.prev();
-        let mode = if self.extra_cf_pruning_enabled {
-            "pruned"
-        } else {
-            "legacy"
-        };
         let params = ScanParams {
             pruning_threshold,
             conflict_threshold: max_allowed_write,
             detect_self_rollback: Some(start_ts),
         };
-        let result = if self.extra_cf_pruning_enabled {
-            self.scan_extra_cf_for_write_conflict_pruned(key, &params, true)?
-        } else {
-            self.scan_extra_cf_for_write_conflict_full(key, &params, true)?
-        };
-
-        #[cfg(any(test, feature = "testexport"))]
-        if extra_cf_shadow_validate_enabled() {
-            let full = self.scan_extra_cf_for_write_conflict_full(key, &params, false)?;
-            let pruned = self.scan_extra_cf_for_write_conflict_pruned(key, &params, false)?;
-            if pruned.is_none() && full.is_some() {
-                panic!(
-                    "EXTRA_CF unified shadow validation found false negative: pruned={:?}, full={:?}",
-                    pruned, full
-                );
-            }
-            if pruned.is_some() && full.is_none() {
-                warn!(
-                    "EXTRA_CF unified shadow validation found false positive: pruned={:?}, full={:?}",
-                    pruned, full
-                );
-            }
-        }
+        let result = self.run_extra_cf_conflict_scan(key, &params, "unified")?;
 
         let outcome = match &result {
             Some(um) if um.is_rollback() => "self_rollback",
             Some(_) => "write_conflict",
             None => "no_conflict",
         };
+        let mode = Self::extra_cf_mode_label(self.extra_cf_scan_mode);
         Self::observe_extra_cf_conflict_check(mode, "unified", outcome);
         Ok(result)
     }
@@ -441,13 +464,8 @@ impl CloudReader {
         Ok(user_meta.is_rollback().then_some(user_meta))
     }
 
-    /// Reference implementation: scan the full EXTRA_CF key history without
-    /// dataset pruning. Kept explicit for future shadow validation and
-    /// fallback.
-    ///
-    /// Note: uses `SnapAccess::new_iterator` (outer-key API), so `key()` and
-    /// `starts_with` operate on outer keys directly — unlike `_pruned` which
-    /// operates on inner keys via the lower-level `table::Iterator`.
+    /// Legacy implementation: scan EXTRA_CF via the normal high-level snapshot
+    /// iterator path, i.e. the same path used when `extra_cf_scan_mode=legacy`.
     fn scan_extra_cf_for_write_conflict_full(
         &mut self,
         key: &Key,
@@ -456,7 +474,6 @@ impl CloudReader {
     ) -> Result<Option<UserMeta>> {
         let raw_key = key.to_raw()?;
         let conflict_threshold = params.conflict_threshold.into_inner();
-        // High-level iterator: keys are outer keys (no inner-key prefix).
         let mut extra_iter =
             self.snapshot
                 .new_iterator(EXTRA_CF, false, false, None, self.fill_cache);
@@ -476,8 +493,6 @@ impl CloudReader {
                 );
             }
 
-            // High-level iterator exposes `meta()` directly; equivalent to
-            // `value().is_deleted()` in the low-level table::Iterator API.
             if kvengine::table::is_deleted(extra_iter.meta()) {
                 extra_iter.next();
                 continue;

@@ -12,7 +12,7 @@ use tikv_kv::Engine;
 use tikv_util::config::{ReadableDuration, ReadableSize};
 
 use crate::storage::{
-    config::{set_current_extra_cf_pruning_enabled, ExtraCfScanMode},
+    config::{set_current_extra_cf_scan_mode, ExtraCfScanMode},
     lock_manager::LockManager,
     TxnScheduler,
 };
@@ -91,7 +91,7 @@ impl<E: Engine, L: LockManager> ConfigManager for StorageConfigManger<E, L> {
         }
         if let Some(v) = change.remove("extra_cf_scan_mode") {
             let mode: ExtraCfScanMode = String::from(v).try_into()?;
-            set_current_extra_cf_pruning_enabled(matches!(mode, ExtraCfScanMode::Pruned));
+            set_current_extra_cf_scan_mode(mode);
         }
 
         Ok(())
@@ -102,7 +102,9 @@ impl<E: Engine, L: LockManager> ConfigManager for StorageConfigManger<E, L> {
 mod tests {
     use super::*;
     use crate::storage::{
-        config::{current_extra_cf_pruning_enabled, set_current_extra_cf_pruning_enabled, Config},
+        config::{
+            current_extra_cf_scan_mode, set_current_extra_cf_scan_mode, Config, ExtraCfScanMode,
+        },
         lock_manager::MockLockManager,
         TestStorageBuilderApiV1,
     };
@@ -120,8 +122,8 @@ mod tests {
             false,
         );
 
-        set_current_extra_cf_pruning_enabled(false);
-        assert!(!current_extra_cf_pruning_enabled());
+        set_current_extra_cf_scan_mode(ExtraCfScanMode::Legacy);
+        assert_eq!(current_extra_cf_scan_mode(), ExtraCfScanMode::Legacy);
 
         let mut change = ConfigChange::default();
         change.insert(
@@ -129,7 +131,15 @@ mod tests {
             ConfigValue::String("pruned".to_owned()),
         );
         mgr.dispatch(change).unwrap();
-        assert!(current_extra_cf_pruning_enabled());
+        assert_eq!(current_extra_cf_scan_mode(), ExtraCfScanMode::Pruned);
+
+        let mut change = ConfigChange::default();
+        change.insert(
+            "extra_cf_scan_mode".to_owned(),
+            ConfigValue::String("both".to_owned()),
+        );
+        mgr.dispatch(change).unwrap();
+        assert_eq!(current_extra_cf_scan_mode(), ExtraCfScanMode::Both);
 
         let mut change = ConfigChange::default();
         change.insert(
@@ -137,6 +147,6 @@ mod tests {
             ConfigValue::String("legacy".to_owned()),
         );
         mgr.dispatch(change).unwrap();
-        assert!(!current_extra_cf_pruning_enabled());
+        assert_eq!(current_extra_cf_scan_mode(), ExtraCfScanMode::Legacy);
     }
 }

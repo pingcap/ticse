@@ -7,7 +7,7 @@ use std::{
     cmp::max,
     convert::TryFrom,
     error::Error,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicU8, Ordering},
 };
 
 use engine_rocks::raw::{Cache, LRUCacheOptions, MemoryAllocator};
@@ -55,12 +55,16 @@ pub const HARD_STORE_MEM_LIMIT_RATE: f64 = 0.2;
 const DEFAULT_TXN_STATUS_CACHE_CAPACITY: usize = 40_000 * 128;
 
 const DEFAULT_ACTION_ON_INVALID_MAX_TS_UPDATE: &str = "panic";
+#[cfg(any(test, feature = "testexport"))]
+const DEFAULT_EXTRA_CF_SCAN_MODE: &str = "both";
+#[cfg(not(any(test, feature = "testexport")))]
 const DEFAULT_EXTRA_CF_SCAN_MODE: &str = "pruned";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExtraCfScanMode {
     Legacy = 0,
     Pruned = 1,
+    Both = 2,
 }
 
 impl ExtraCfScanMode {
@@ -68,6 +72,16 @@ impl ExtraCfScanMode {
         match self {
             Self::Legacy => "legacy",
             Self::Pruned => "pruned",
+            Self::Both => "both",
+        }
+    }
+
+    fn from_u8(value: u8) -> Self {
+        match value {
+            0 => Self::Legacy,
+            1 => Self::Pruned,
+            2 => Self::Both,
+            _ => panic!("invalid extra cf scan mode runtime value: {}", value),
         }
     }
 }
@@ -79,8 +93,9 @@ impl TryFrom<&str> for ExtraCfScanMode {
         match value {
             "legacy" => Ok(Self::Legacy),
             "pruned" => Ok(Self::Pruned),
+            "both" => Ok(Self::Both),
             _ => Err(format!(
-                "storage.extra-cf-scan-mode must be either \"legacy\" or \"pruned\", got {value}"
+                "storage.extra-cf-scan-mode must be one of \"legacy\", \"pruned\", or \"both\", got {value}"
             )
             .into()),
         }
@@ -95,27 +110,17 @@ impl TryFrom<String> for ExtraCfScanMode {
     }
 }
 
-static EXTRA_CF_PRUNING_ENABLED_RUNTIME: AtomicBool = AtomicBool::new(true);
-
 #[cfg(any(test, feature = "testexport"))]
-static EXTRA_CF_SHADOW_VALIDATE_RUNTIME: AtomicBool = AtomicBool::new(false);
+static EXTRA_CF_SCAN_MODE_RUNTIME: AtomicU8 = AtomicU8::new(ExtraCfScanMode::Both as u8);
+#[cfg(not(any(test, feature = "testexport")))]
+static EXTRA_CF_SCAN_MODE_RUNTIME: AtomicU8 = AtomicU8::new(ExtraCfScanMode::Pruned as u8);
 
-pub fn current_extra_cf_pruning_enabled() -> bool {
-    EXTRA_CF_PRUNING_ENABLED_RUNTIME.load(Ordering::Acquire)
+pub fn current_extra_cf_scan_mode() -> ExtraCfScanMode {
+    ExtraCfScanMode::from_u8(EXTRA_CF_SCAN_MODE_RUNTIME.load(Ordering::Acquire))
 }
 
-pub fn set_current_extra_cf_pruning_enabled(enabled: bool) {
-    EXTRA_CF_PRUNING_ENABLED_RUNTIME.store(enabled, Ordering::Release);
-}
-
-#[cfg(any(test, feature = "testexport"))]
-pub fn extra_cf_shadow_validate_enabled() -> bool {
-    EXTRA_CF_SHADOW_VALIDATE_RUNTIME.load(Ordering::Acquire)
-}
-
-#[cfg(any(test, feature = "testexport"))]
-pub fn set_extra_cf_shadow_validate_for_tests(enabled: bool) {
-    EXTRA_CF_SHADOW_VALIDATE_RUNTIME.store(enabled, Ordering::Release);
+pub fn set_current_extra_cf_scan_mode(mode: ExtraCfScanMode) {
+    EXTRA_CF_SCAN_MODE_RUNTIME.store(mode as u8, Ordering::Release);
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, OnlineConfig)]
@@ -637,8 +642,9 @@ mod tests {
     #[test]
     fn test_validate_storage_config() {
         let mut cfg = Config::default();
-        assert_eq!(cfg.extra_cf_scan_mode, "pruned");
-        assert!(cfg.extra_cf_pruning_enabled());
+        assert_eq!(cfg.extra_cf_scan_mode, DEFAULT_EXTRA_CF_SCAN_MODE);
+        assert_eq!(cfg.extra_cf_scan_mode(), ExtraCfScanMode::Both);
+        assert!(!cfg.extra_cf_pruning_enabled());
         cfg.validate().unwrap();
 
         let max_pool_size = std::cmp::max(4, SysQuota::cpu_cores_quota() as usize);
@@ -659,8 +665,20 @@ mod tests {
         cfg.extra_cf_scan_mode = "pruned".to_owned();
         cfg.validate().unwrap();
 
+        cfg.scheduler_worker_pool_size = max_pool_size;
+        cfg.extra_cf_scan_mode = "both".to_owned();
+        cfg.validate().unwrap();
+
         cfg.extra_cf_scan_mode = "invalid".to_owned();
         cfg.validate().unwrap_err();
+    }
+
+    #[test]
+    fn test_extra_cf_scan_mode_both_is_not_pruned_only() {
+        let mut cfg = Config::default();
+        cfg.extra_cf_scan_mode = "both".to_owned();
+        assert_eq!(cfg.extra_cf_scan_mode(), ExtraCfScanMode::Both);
+        assert!(!cfg.extra_cf_pruning_enabled());
     }
 
     #[test]
