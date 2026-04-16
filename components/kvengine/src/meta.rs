@@ -205,13 +205,6 @@ impl ShardMeta {
         );
     }
 
-    fn current_txn_file_lock_count(&self) -> usize {
-        self.current_txn_file_refs
-            .values()
-            .filter(|txn_file_ref| txn_file_ref.is_locked())
-            .count()
-    }
-
     fn build_txn_file_locks(&self) -> TxnFileLocks {
         let locks = self
             .current_txn_file_refs
