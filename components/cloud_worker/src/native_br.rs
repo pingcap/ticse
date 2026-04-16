@@ -748,7 +748,9 @@ pub(crate) struct BrContext {
     pub data_dir: PathBuf,
     pub dfs: Arc<dyn Dfs>,
     pub runtime: Arc<AsyncSafeRuntime>,
-    pub master_key: MasterKey,
+    // Keep the worker-owned master key tied to the BR context lifetime even
+    // though the current restore flow does not read it directly yet.
+    _master_key: MasterKey,
     pub restore_tasks: RwLock<TasksMap>,
     pub keyspace_tasks: RwLock<KeyspacesMap>,
     pub backup_worker: BackupWorker,
@@ -1289,7 +1291,7 @@ impl NativeBrManager {
             dfs,
             data_dir,
             runtime,
-            master_key,
+            _master_key: master_key,
             restore_tasks: Default::default(),
             keyspace_tasks: Default::default(),
             backup_worker,
@@ -3403,6 +3405,13 @@ pub mod v1x {
     }
 }
 
+#[cfg(test)]
+impl BrContext {
+    fn master_key(&self) -> &MasterKey {
+        &self._master_key
+    }
+}
+
 #[cfg(any(test, feature = "testexport"))]
 pub mod test_utils {
     use std::sync::Arc;
@@ -3974,7 +3983,7 @@ mod tests {
             Config::default(),
         );
 
-        assert_eq!(manager.context.master_key.export(), master_key.export());
+        assert_eq!(manager.context.master_key().export(), master_key.export());
     }
     fn new_test_br_manager(restore_task_ttl: &str) -> (NativeBrManager, tempfile::TempDir) {
         let thread_pool = Arc::new(AsyncSafeRuntime::new(

@@ -14,7 +14,7 @@ dashmap = { workspace = true }
 derive_more = { workspace = true }
 fxhash = { workspace = true }
 hmac = "0.10.1"
-kvenginepb = { workspace = true, default-features = false }
+kvenginepb = { workspace = true }
 kvproto = { workspace = true }
 openssl = { workspace = true }
 protobuf = { workspace = true }
