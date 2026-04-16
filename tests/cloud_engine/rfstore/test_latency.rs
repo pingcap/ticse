@@ -85,6 +85,7 @@ fn test_latency_inspect() {
         let msg = StoreMsg::LatencyInspect {
             factor,
             send_time: Instant::now(),
+            ttl: std::time::Duration::from_millis(500),
             inspector,
         };
         match factor {

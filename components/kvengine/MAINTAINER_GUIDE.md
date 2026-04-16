@@ -280,7 +280,11 @@ Side effects of switching:
 ### 6.4 TxnFileRef Handling During Write
 
 - Txn file refs are stored in the `TXN_FILE_REF` property.
-- Write path loads txn files via TxnChunkManager.
+- Live rfstore apply can attach a prepared `TxnFile` directly to the
+  `WriteBatch`; `Engine::write()` rebases it to the final `SnapVersion` and
+  consumes it without another `TxnChunkManager` lookup.
+- Recovery, native BR, merged-engine replay, and direct callers can still fall
+  back to loading txn files via `TxnChunkManager`.
 - Locks are merged into shard state; commit entries go into memtables.
 - `TxnFileLocks` stores `start_ts -> lock_value_prefix` so shard metadata keeps
   only the lock payload prefix and avoids duplicating full user keys.
@@ -942,11 +946,21 @@ Invariants:
 - Manages local or in-memory storage of txn chunks.
 - Loads txn chunks from DFS when not cached locally.
 - Maintains a GC worker when chunks are in-memory.
+- `Shard.unapplied_pending_files` tracks not-yet-applied txn-file chunk ids by
+  raft log sequence while rfstore is waiting for async preparation or apply.
 
 Why:
 
 - Lock data is transient and does not need full SST semantics;
 - Separate management allows specialized retention policies.
+
+Cleanup rules that matter to correctness:
+
+- Normal apply progress can clean txn-file pending records by watermark because
+  the applier has already proven older log indexes are obsolete.
+- When an entire applier lifetime is abandoned (for example re-registration
+  after snapshot reset), rfstore may bulk-remove all txn-file pending records
+  for that old lifetime.
 
 ### 21.4 Lock Reads
 

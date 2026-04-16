@@ -5,8 +5,10 @@ use std::{collections::HashSet, thread, time::Duration};
 use kvengine::{
     ShardMeta,
     table::{
+        InnerKey,
         file::InMemFile,
         schema_file::{Schema, SchemaBuf, SchemaFile, build_schema_file},
+        txn_file::{TxnCtx, TxnFile, TxnFileId},
     },
 };
 use kvenginepb::TxnFileRef;
@@ -221,7 +223,7 @@ fn test_peer_fsm_create() {
 
 #[test]
 fn test_validate_raft_msg() {
-    test_util::init_log_for_test();
+    ::test_util::init_log_for_test();
     let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
 
     let my_store_id = fsm.peer.peer.get_store_id();
@@ -264,7 +266,7 @@ fn test_validate_raft_msg() {
 
 #[test]
 fn test_check_msg() {
-    test_util::init_log_for_test();
+    ::test_util::init_log_for_test();
     let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
 
     let mut raft_msg = RaftMessage::default();
@@ -288,7 +290,7 @@ fn test_check_msg() {
 
 #[test]
 fn test_pre_propose_raft_command() {
-    test_util::init_log_for_test();
+    ::test_util::init_log_for_test();
     let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
 
     let my_store_id = fsm.peer.peer.get_store_id();
@@ -477,7 +479,7 @@ fn test_pre_propose_raft_command() {
 
 #[test]
 fn test_propose_raft_command() {
-    test_util::init_log_for_test();
+    ::test_util::init_log_for_test();
     let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
 
     // Test that a Raft command proposal will fail if the peer is pending removal.
@@ -523,7 +525,7 @@ impl tikv_util::worker::Runnable for TestPdRunner {
 
 #[test]
 fn test_half_split_region() {
-    test_util::init_log_for_test();
+    ::test_util::init_log_for_test();
 
     let mut pd_worker = LazyWorker::new("test-pd-worker");
     let pd_scheduler = pd_worker.scheduler();
@@ -705,7 +707,7 @@ fn test_half_split_region() {
 
 #[test]
 fn test_maintenance_tick_active_resolve_schedules_only_old_locks_and_uses_region_start_key() {
-    test_util::init_log_for_test();
+    ::test_util::init_log_for_test();
     let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
     let (resolve_scheduler, mut resolve_receiver) = install_resolve_scheduler(&mut raft_ctx);
     let base_meta = fsm.peer.get_store().shard_meta.as_ref().unwrap().clone();
@@ -745,7 +747,7 @@ fn test_maintenance_tick_active_resolve_schedules_only_old_locks_and_uses_region
 
 #[test]
 fn test_maintenance_tick_active_resolve_runs_in_import_mode_and_supports_empty_start_key() {
-    test_util::init_log_for_test();
+    ::test_util::init_log_for_test();
     let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
     let (resolve_scheduler, mut resolve_receiver) = install_resolve_scheduler(&mut raft_ctx);
     let base_meta = fsm.peer.get_store().shard_meta.as_ref().unwrap().clone();
@@ -781,7 +783,7 @@ fn test_maintenance_tick_active_resolve_runs_in_import_mode_and_supports_empty_s
 
 #[test]
 fn test_maintenance_tick_active_resolve_skips_without_eligible_work() {
-    test_util::init_log_for_test();
+    ::test_util::init_log_for_test();
     let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
     let (_resolve_scheduler, mut resolve_receiver) = install_resolve_scheduler(&mut raft_ctx);
     let base_meta = fsm.peer.get_store().shard_meta.as_ref().unwrap().clone();
@@ -838,7 +840,7 @@ fn test_maintenance_tick_active_resolve_skips_without_eligible_work() {
 
 #[test]
 fn test_maintenance_tick_active_resolve_retries_after_region_returns_to_ready() {
-    test_util::init_log_for_test();
+    ::test_util::init_log_for_test();
     let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
     let (resolve_scheduler, mut resolve_receiver) = install_resolve_scheduler(&mut raft_ctx);
     let base_meta = fsm.peer.get_store().shard_meta.as_ref().unwrap().clone();
@@ -890,7 +892,7 @@ fn test_maintenance_tick_active_resolve_retries_after_region_returns_to_ready() 
 
 #[test]
 fn test_follower_maintenance_tick_still_emits_apply_maintenance_without_active_resolve() {
-    test_util::init_log_for_test();
+    ::test_util::init_log_for_test();
     let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
     let (_resolve_scheduler, mut resolve_receiver) = install_resolve_scheduler(&mut raft_ctx);
     let base_meta = fsm.peer.get_store().shard_meta.as_ref().unwrap().clone();
@@ -925,7 +927,7 @@ fn test_follower_maintenance_tick_still_emits_apply_maintenance_without_active_r
 
 #[test]
 fn test_validate_split_region() {
-    test_util::init_log_for_test();
+    ::test_util::init_log_for_test();
     let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
     let base_meta = fsm.peer.get_store().shard_meta.as_ref().unwrap().clone();
     let valid_epoch = fsm.peer.region().get_region_epoch().clone();
@@ -996,21 +998,6 @@ fn test_validate_split_region() {
             &base_meta,
             old_start_ts,
             make_txn_file_lock(old_start_ts),
-        );
-
-        let mut handler = PeerMsgHandler::new(&mut fsm, &mut raft_ctx);
-        let res = handler.validate_split_region(&valid_epoch, &valid_split_keys);
-        assert!(
-            matches!(res, Err(Error::KeyErrors(_))),
-            "unexpected result: {:?}",
-            res
-        );
-        let mut handler = PeerMsgHandler::new(&mut fsm, &mut raft_ctx);
-        let res = handler.validate_split_region(&valid_epoch, &valid_split_keys);
-        assert!(
-            matches!(res, Err(Error::KeyErrors(_))),
-            "unexpected result: {:?}",
-            res
         );
 
         let mut handler = PeerMsgHandler::new(&mut fsm, &mut raft_ctx);
@@ -1117,7 +1104,7 @@ fn test_on_delete_prefix(
     #[case] expected_proposal: bool,
     #[case] cb_factory: fn() -> Callback,
 ) {
-    test_util::init_log_for_test();
+    ::test_util::init_log_for_test();
 
     let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
 
@@ -1158,7 +1145,7 @@ fn test_on_manual_major_compact(
     #[case] expected_proposal: bool,
     #[case] cb_factory: fn() -> Callback,
 ) {
-    test_util::init_log_for_test();
+    ::test_util::init_log_for_test();
     let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
 
     // Set the peer's raft role
@@ -1195,7 +1182,7 @@ fn test_on_update_schema_file(
     #[case] stale_file_ver: bool,
     #[case] expected_proposal: bool,
 ) {
-    test_util::init_log_for_test();
+    ::test_util::init_log_for_test();
     let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
     let schema_file_ver = 10;
     let schema_restore_ver = 100;
@@ -1256,7 +1243,7 @@ fn test_on_check_leader(
     #[case] version_mismatch: bool,
     #[case] cb_factory: fn() -> Callback,
 ) {
-    test_util::init_log_for_test();
+    ::test_util::init_log_for_test();
     let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
     let mut shard_ver = fsm.peer.region().get_region_epoch().version;
     if version_mismatch {
@@ -1288,7 +1275,7 @@ fn test_on_ingest_files(
     #[case] shard_version_mismatch: bool,
     #[case] cb_factory: fn() -> Callback,
 ) {
-    test_util::init_log_for_test();
+    ::test_util::init_log_for_test();
     let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
 
     fsm.peer.raft_group.raft.state = role;
@@ -1350,7 +1337,7 @@ fn test_on_restore_shard(
     #[case] expect_proposal: bool,
     #[case] cb_factory: fn() -> Callback,
 ) {
-    test_util::init_log_for_test();
+    ::test_util::init_log_for_test();
     let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
     fsm.peer.raft_group.raft.state = role;
 
@@ -1399,7 +1386,7 @@ fn test_on_restore_shard(
 
 #[test]
 fn test_preprocess_restore_shard_respects_scene() {
-    test_util::init_log_for_test();
+    ::test_util::init_log_for_test();
     set_properties(Some(GroupProperties::default()));
 
     let cases = [
@@ -1539,7 +1526,7 @@ fn test_is_merge_target_region_stale(
     #[case] local_state_info: Option<(PeerState, u64)>, // peer_state, epoch version
     #[case] expected_is_stale: bool,
 ) {
-    test_util::init_log_for_test();
+    ::test_util::init_log_for_test();
     let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
     let target_peer_id = 1001;
     let store_id = fsm.peer.get_store().store_id;
@@ -1584,17 +1571,44 @@ fn test_is_merge_target_region_stale(
 #[case::mismatch(true)]
 #[case::correct(false)]
 fn test_on_prepared_txn_file(#[case] mismatch: bool) {
-    test_util::init_log_for_test();
+    ::test_util::init_log_for_test();
     let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
     let mut peer_id = fsm.peer.peer.get_id();
+    let apply_generation = 7;
     if mismatch {
         peer_id += 1;
     }
+    let txn_file = TxnFile::new(
+        TxnFileId::new(1, 1, 123),
+        vec![],
+        TxnCtx::new(
+            vec![].into(),
+            vec![].into(),
+            123,
+            InnerKey::from_inner_buf(b"a"),
+            InnerKey::from_inner_buf(b"z"),
+        ),
+    )
+    .unwrap();
 
     let mut handler = PeerMsgHandler::new(&mut fsm, &mut raft_ctx);
-    handler.on_prepared_txn_file(123, peer_id);
-    let pushed = !raft_ctx.apply_msgs.msgs.is_empty();
-    assert_eq!(pushed, !mismatch);
+    handler.on_prepared_txn_file(123, peer_id, apply_generation, txn_file.clone());
+    if mismatch {
+        assert!(raft_ctx.apply_msgs.msgs.is_empty());
+    } else {
+        match raft_ctx.apply_msgs.msgs.pop() {
+            Some(ApplyMsg::ResumeTxnFile {
+                commit_index,
+                apply_generation: resumed_generation,
+                txn_file: resumed_txn_file,
+            }) => {
+                assert_eq!(commit_index, 123);
+                assert_eq!(resumed_generation, apply_generation);
+                assert_eq!(resumed_txn_file.start_ts(), txn_file.start_ts());
+            }
+            other => panic!("unexpected apply msg: {:?}", other),
+        }
+    }
     // Mark shutdown to avoid panic on CmdEpochChecker drop.
     set_properties(Some(GroupProperties::default()));
     mark_shutdown();
@@ -1606,7 +1620,7 @@ fn test_on_prepared_txn_file(#[case] mismatch: bool) {
 #[case::commit_not_sibling(AdminCmdType::CommitMerge, false)]
 #[case::commit_not_same_stores(AdminCmdType::CommitMerge, true)]
 fn test_check_merge_proposal(#[case] cmd_type: AdminCmdType, #[case] is_sibling: bool) {
-    test_util::init_log_for_test();
+    ::test_util::init_log_for_test();
     let (mut fsm, mut raft_ctx, _tmp) = build_test_env(TestConfig::default());
 
     let mut fsm_region = fsm.peer.region().clone();

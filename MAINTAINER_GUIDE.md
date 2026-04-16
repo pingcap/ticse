@@ -920,8 +920,11 @@ Specific cautions:
 - native_br backup metadata format changes must preserve backward compatibility.
 - cloud_worker runtime changes can alter load-shedding behavior.
 - txn-file admission is split between a scheduler fast path and an authoritative
-  `TxnFileCommand::process_prewrite` check; preserve same-`start_ts` merge/update
-  semantics and never block cleanup commands for existing txn-file locks.
+  `TxnFileCommand::process_prewrite` check; preserve same-`start_ts`
+  merge/update semantics, keep txn-file prewrite flow-controlled, and keep
+  rollback /
+  check-txn-status / resolve-lock / resolve-lock-lite cleanup paths
+  unblocked for existing txn-file locks.
 - rfstore now schedules txn-file active resolve only from the leader
   maintenance tick, using preprocessed `ShardMeta` and the preprocessed region
   start key as synthetic routing metadata; split rejection paths must stay
@@ -930,9 +933,10 @@ Specific cautions:
   in-runtime admission bound plus the shared concurrency limiter; admission
   overflow drops the task before start, and exiting attempts return the region
   to `Ready` immediately.
-  Keep txn-file prewrite flow-controlled, and keep rollback /
-  check-txn-status / resolve-lock / resolve-lock-lite cleanup paths unblocked
-  for existing txn-file locks.
+- Async txn-file preparation belongs to an applier lifetime, not just to a
+  `(peer_id, log_index)` pair. Snapshot-reset re-registration bumps an
+  in-memory `apply_generation`, and stale-result validation must stay on the
+  applier thread rather than the peer thread.
 
 Testing guidance:
 - Prefer targeted tests in tests/cloud_engine or tests/cloud_engine_failpoints.
