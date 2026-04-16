@@ -509,6 +509,8 @@ pub(crate) struct Peer {
 
     /// preprocessed_index is used to avoid duplicated preprocess execution.
     pub(crate) preprocessed_index: u64,
+    /// Runtime-only token identifying the current in-memory applier lifetime.
+    pub(crate) apply_generation: u64,
 
     /// Indexes and term to trigger TiFlash acquiring latest snapshot after
     /// "restore_shard".
@@ -690,6 +692,7 @@ impl Peer {
             pending_snapshot_acks: HashMap::default(),
             wait_snapshot_ack_timeout,
             preprocessed_index: 0,
+            apply_generation: 0,
             learner_skip_idx: 0,
             pending_truncate: None,
             leader_lease: Lease::new(
@@ -2066,14 +2069,18 @@ impl Peer {
             self.report_commit_log_duration(pre_commit_index, &ctx.raft_metrics);
         }
 
-        let store = self.mut_store();
-        let is_snapshot_ready = store
+        let is_snapshot_ready = self
+            .get_store()
             .restored_snapshot
             .as_ref()
             .map(|(_, number)| *number == ready_number)
             .unwrap_or_default();
         if is_snapshot_ready {
-            let change_set = store.restored_snapshot.take().unwrap().0;
+            let change_set = self.mut_store().restored_snapshot.take().unwrap().0;
+            self.apply_generation = self
+                .apply_generation
+                .checked_add(1)
+                .unwrap_or_else(|| panic!("{} apply_generation overflow", self.tag()));
             let reg = MsgRegistration::new(self);
             ctx.apply_msgs.msgs.push(ApplyMsg::Registration(reg));
             ctx.apply_msgs.msgs.push(ApplyMsg::PrepareChangeSet {
@@ -2992,22 +2999,11 @@ impl PreprocessRef<'_> {
         self.mut_shard_meta()
             .merge_txn_file_ref(&txn_file_ref, entry.index);
 
-        let Some(kv) = ctx.kv() else {
-            // kv is none, we don't need to load txn file.
+        if ctx.kv().is_none() {
+            // Restore and merged-engine preprocess intentionally skip online
+            // txn-file preparation because kvengine is unavailable here.
             return Ok(());
         };
-        let chunk_manager = kv.get_txn_chunk_manager();
-        #[allow(unused_mut)] // Make clippy happy when failpoint disabled
-        let mut all_chunks_exist = chunk_manager.all_chunks_exists(txn_file_ref.get_chunk_ids());
-        (|| {
-            fail_point!("skip_check_txn_file_exists_when_preprocess", |_| {
-                all_chunks_exist = false;
-            })
-        })();
-        if all_chunks_exist {
-            return Ok(());
-        }
-
         ctx.apply_msgs.msgs.push(ApplyMsg::PrepareTxnFile {
             txn_file_ref,
             commit_index: entry.index,
@@ -4925,10 +4921,16 @@ impl<'a> PreprocessContext<'a> {
                     commit_index,
                 })
             }
-            PeerMsg::PrepareTxnFileResult { entry_index, .. } => self
-                .apply_msgs
-                .msgs
-                .push(ApplyMsg::ResumeTxnFile(entry_index)),
+            PeerMsg::PrepareTxnFileResult {
+                entry_index,
+                apply_generation,
+                txn_file,
+                ..
+            } => self.apply_msgs.msgs.push(ApplyMsg::ResumeTxnFile {
+                commit_index: entry_index,
+                apply_generation,
+                txn_file,
+            }),
             _ => {}
         }
     }
@@ -4951,6 +4953,9 @@ where
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+
+    use kvengine::table::{InnerKey, TxnCtx, TxnFile, TxnFileId};
     use kvenginepb::{IngestFiles, TableCreate};
     use kvproto::metapb::Region;
 
@@ -4974,6 +4979,21 @@ mod tests {
         ingest_files
     }
 
+    fn new_test_txn_file(start_ts: u64) -> TxnFile {
+        TxnFile::new(
+            TxnFileId::new(1, 1, start_ts),
+            vec![],
+            TxnCtx::new(
+                vec![].into(),
+                vec![].into(),
+                start_ts,
+                InnerKey::from_inner_buf(b"a"),
+                InnerKey::from_inner_buf(b"z"),
+            ),
+        )
+        .unwrap()
+    }
+
     #[test]
     fn test_check_ingest_files_bounds_ok() {
         let region = region_with_range(b"k10", b"k20");
@@ -4988,5 +5008,46 @@ mod tests {
         let err =
             check_ingest_files_bounds(&ingest_files, &region, |key| key.to_vec()).unwrap_err();
         assert!(matches!(err, Error::KeyNotInRegion(_, _)));
+    }
+
+    #[test]
+    fn test_build_prepared_msg_for_replication_preserves_apply_generation() {
+        let (engines, _tmp_dir) = crate::store::tests::new_test_engines();
+        let mut raft_wb = rfengine::WriteBatch::new();
+        let mut remove_dependents = vec![];
+        let mut apply_msgs = ApplyMsgs::default();
+        let cfg = Config::default();
+        let mut destroying = HashSet::default();
+        let txn_file = new_test_txn_file(9);
+
+        let mut ctx = PreprocessContext {
+            store_id: 1,
+            raft: &engines.raft,
+            raft_wb: &mut raft_wb,
+            remove_dependents: &mut remove_dependents,
+            apply_msgs: &mut apply_msgs,
+            cfg: &cfg,
+            destroying: &mut destroying,
+            scene: PreprocessScene::MergedEngine { router: None },
+        };
+        ctx.build_prepared_msg_for_replication(Box::new(PeerMsg::PrepareTxnFileResult {
+            entry_index: 123,
+            peer_id: 1,
+            apply_generation: 7,
+            txn_file: txn_file.clone(),
+        }));
+
+        match ctx.apply_msgs.msgs.pop() {
+            Some(ApplyMsg::ResumeTxnFile {
+                commit_index,
+                apply_generation,
+                txn_file: resumed_txn_file,
+            }) => {
+                assert_eq!(commit_index, 123);
+                assert_eq!(apply_generation, 7);
+                assert_eq!(resumed_txn_file.start_ts(), txn_file.start_ts());
+            }
+            other => panic!("unexpected apply msg: {:?}", other),
+        }
     }
 }

@@ -255,6 +255,42 @@ impl TxnFile {
         }
     }
 
+    /// Clones this txn file with a rebuilt transaction context derived from the
+    /// given reference while reusing the already-loaded chunk handles.
+    pub fn clone_with_ref(&self, txn_file_ref: &kvenginepb::TxnFileRef) -> Result<Self> {
+        if txn_file_ref.start_ts != self.start_ts() {
+            return Err(Error::Other(format!(
+                "txn file start_ts changed: {} -> {}",
+                self.start_ts(),
+                txn_file_ref.start_ts
+            )));
+        }
+        if txn_file_ref.shard_ver != self.shard_ver() {
+            return Err(Error::Other(format!(
+                "txn file shard_ver changed: {} -> {}",
+                self.shard_ver(),
+                txn_file_ref.shard_ver
+            )));
+        }
+        if !self
+            .chunks
+            .iter()
+            .map(|chunk| chunk.id())
+            .eq(txn_file_ref.chunk_ids.iter().copied())
+        {
+            return Err(Error::Other(format!(
+                "txn file chunk_ids changed: {:?} -> {:?}",
+                self.chunk_ids(),
+                txn_file_ref.get_chunk_ids()
+            )));
+        }
+        Self::new(
+            self.id,
+            self.chunks.clone(),
+            TxnCtx::from_txn_file_ref(txn_file_ref),
+        )
+    }
+
     pub fn get_lock_val_prefix(&self) -> &[u8] {
         self.txn_ctx.lock_val_prefix.chunk()
     }
@@ -2007,6 +2043,7 @@ mod tests {
 
     use bstr::ByteSlice;
     use cloud_encryption::EncryptionKey;
+    use kvenginepb::TxnFileRef;
     use proptest::prelude::*;
     use rand::prelude::*;
     use rstest::rstest;
@@ -2235,6 +2272,42 @@ mod tests {
 
     fn build_txn_chunk(start: usize, end: usize, id: u64) -> TxnChunk {
         build_txn_chunk_ext(start, end, id, |_| OP_PUT, None, BLOCK_SIZE_DEF)
+    }
+
+    fn new_clone_with_ref_test_txn_file() -> TxnFile {
+        let id = TxnFileId::new(10, 1, 3);
+        let txn_ctx = TxnCtx::new(
+            UserMeta::new(3, 5).to_array().to_vec().into(),
+            Default::default(),
+            3,
+            InnerKey::from_inner_buf(b""),
+            InnerKey::from_inner_buf(GLOBAL_SHARD_END_KEY),
+        );
+        TxnFile::new(
+            id,
+            vec![
+                build_txn_chunk(0, 100, 1),
+                build_txn_chunk(100, 200, 2),
+                build_txn_chunk(200, 300, 3),
+            ],
+            txn_ctx,
+        )
+        .unwrap()
+    }
+
+    fn new_clone_with_ref_test_ref(
+        start_ts: u64,
+        shard_ver: u64,
+        chunk_ids: Vec<u64>,
+    ) -> TxnFileRef {
+        let mut txn_file_ref = TxnFileRef::new();
+        txn_file_ref.set_start_ts(start_ts);
+        txn_file_ref.set_shard_ver(shard_ver);
+        txn_file_ref.set_chunk_ids(chunk_ids);
+        txn_file_ref.set_user_meta(UserMeta::new(start_ts, 8).to_array().to_vec());
+        txn_file_ref.set_inner_lower_bound(vec![]);
+        txn_file_ref.set_inner_upper_bound(GLOBAL_SHARD_END_KEY.to_vec());
+        txn_file_ref
     }
 
     fn build_txn_chunk_ext<F>(
@@ -2573,6 +2646,33 @@ mod tests {
             );
             let txn_file = TxnFile::new(id, chunks.clone(), txn_ctx).unwrap();
             assert_eq!(txn_file.size(), txn_file_size);
+        }
+    }
+
+    #[test]
+    fn test_txn_file_clone_with_ref_rejects_mismatched_ref_metadata() {
+        let cases = [
+            (
+                "start_ts",
+                new_clone_with_ref_test_ref(4, 1, vec![1, 2, 3]),
+                "start_ts changed",
+            ),
+            (
+                "shard_ver",
+                new_clone_with_ref_test_ref(3, 2, vec![1, 2, 3]),
+                "shard_ver changed",
+            ),
+            (
+                "chunk_ids",
+                new_clone_with_ref_test_ref(3, 1, vec![2, 1, 3]),
+                "chunk_ids changed",
+            ),
+        ];
+
+        for (case, txn_file_ref, expected_err) in cases {
+            let txn_file = new_clone_with_ref_test_txn_file();
+            let err = txn_file.clone_with_ref(&txn_file_ref).unwrap_err();
+            assert!(err.to_string().contains(expected_err), "{}: {}", case, err);
         }
     }
 
