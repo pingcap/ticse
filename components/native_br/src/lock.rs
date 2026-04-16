@@ -234,16 +234,6 @@ impl LockResolver {
                     Self::commit_lock(&self.tag, &mut mvcc_txn, key, &lock, commit_ts.into())?;
                     resolved.total_resolved_locks += 1;
                 } else {
-                    txn_info!(trace_event::types::Category::WriteDetails,
-                        "native_br resolve_lock rolling back transaction";
-                        "key" => %key,
-                        "start_ts" => lock.ts,
-                        "lock_type" => ?lock.lock_type,
-                        "ttl" => lock.ttl,
-                        "for_update_ts" => lock.for_update_ts,
-                        "use_async_commit" => lock.use_async_commit,
-                        "min_commit_ts" => lock.min_commit_ts,
-                    );
                     Self::rollback(&self.tag, &mut mvcc_txn, key, &lock)?;
                     resolved.total_resolved_locks += 1;
                     let ts = lock.ts.into_inner();
@@ -279,6 +269,16 @@ impl LockResolver {
         lock: &Lock,
         commit_ts: TimeStamp,
     ) -> Result<()> {
+        if commit_ts < lock.min_commit_ts {
+            return Err(box_err!(
+                "{} trying to commit with smaller commit_ts than min_commit_ts, key {:?}, lock {:?}, commit_ts {:?}, min_commit_ts {:?}",
+                tag,
+                key,
+                lock,
+                commit_ts,
+                lock.min_commit_ts
+            ));
+        }
         txn_info!(trace_event::types::Category::WriteDetails,
             "native_br resolve_lock committing transaction";
             "key" => %key,
@@ -290,17 +290,7 @@ impl LockResolver {
             "use_async_commit" => lock.use_async_commit,
             "min_commit_ts" => lock.min_commit_ts,
         );
-        info!("{} commit_lock", tag; "key" => ?key, "lock" => ?lock, "commit_ts" => ?commit_ts);
-        if commit_ts < lock.min_commit_ts {
-            return Err(box_err!(
-                "{} trying to commit with smaller commit_ts than min_commit_ts, key {:?}, lock {:?}, commit_ts {:?}, min_commit_ts {:?}",
-                tag,
-                key,
-                lock,
-                commit_ts,
-                lock.min_commit_ts
-            ));
-        }
+        info!("{} commit_lock", tag; "key" => ?key, "commit_ts" => ?commit_ts);
 
         let write = txn_types::Write::new(
             WriteType::from_lock_type(lock.lock_type).unwrap(),
@@ -322,7 +312,17 @@ impl LockResolver {
     }
 
     fn rollback(tag: &str, txn: &mut MvccTxn, key: Key, lock: &Lock) -> Result<()> {
-        info!("{} rollback", tag; "key" => ?key, "lock" => ?lock);
+        txn_info!(trace_event::types::Category::WriteDetails,
+            "native_br resolve_lock rolling back transaction";
+            "key" => %key,
+            "start_ts" => lock.ts,
+            "lock_type" => ?lock.lock_type,
+            "ttl" => lock.ttl,
+            "for_update_ts" => lock.for_update_ts,
+            "use_async_commit" => lock.use_async_commit,
+            "min_commit_ts" => lock.min_commit_ts,
+        );
+        info!("{} rollback", tag; "key" => ?key);
         txn.unlock_key(
             key,
             true,              // unused
@@ -405,16 +405,6 @@ impl LockResolver {
             let txn_file_ref = if commit_ts > 0 {
                 self.commit_txn_file_lock(&snap, lock_txn_file, &lock, commit_ts.into())?
             } else {
-                txn_info!(trace_event::types::Category::WriteDetails,
-                    "native_br resolve_lock rolling back txn file transaction";
-                    "start_ts" => lock.ts,
-                    "lock_type" => ?lock.lock_type,
-                    "ttl" => lock.ttl,
-                    "for_update_ts" => lock.for_update_ts,
-                    "use_async_commit" => lock.use_async_commit,
-                    "min_commit_ts" => lock.min_commit_ts,
-                    "lock_txn_file" => ?lock_txn_file,
-                );
                 let ts = lock.ts.into_inner();
                 resolved.update_resolved_ts(ts);
                 self.rollback_txn_file_lock(&snap, lock_txn_file, &lock)?
@@ -432,6 +422,15 @@ impl LockResolver {
         lock: &Lock,
         commit_ts: TimeStamp,
     ) -> Result<kvenginepb::TxnFileRef> {
+        if commit_ts < lock.min_commit_ts {
+            return Err(box_err!(
+                "{} trying to commit with smaller commit_ts than min_commit_ts, lock {:?}, commit_ts {:?}, min_commit_ts {:?}",
+                self.tag,
+                lock,
+                commit_ts,
+                lock.min_commit_ts
+            ));
+        }
         txn_info!(trace_event::types::Category::WriteDetails,
             "native_br resolve_lock committing txn file transaction";
             "start_ts" => lock.ts,
@@ -445,17 +444,7 @@ impl LockResolver {
         );
         info!("{} commit_txn_file_lock", self.tag;
             "lock_txn_file" => ?lock_txn_file,
-            "lock" => ?lock,
             "commit_ts" => ?commit_ts);
-        if commit_ts < lock.min_commit_ts {
-            return Err(box_err!(
-                "{} trying to commit with smaller commit_ts than min_commit_ts, lock {:?}, commit_ts {:?}, min_commit_ts {:?}",
-                self.tag,
-                lock,
-                commit_ts,
-                lock.min_commit_ts
-            ));
-        }
         self.build_txn_file_ref(snap, lock_txn_file, lock, commit_ts)
     }
 
@@ -465,9 +454,18 @@ impl LockResolver {
         lock_txn_file: &kvengine::table::TxnFile,
         lock: &Lock,
     ) -> Result<kvenginepb::TxnFileRef> {
-        info!("{} rollback_txn_file_lock", self.tag;
+        txn_info!(trace_event::types::Category::WriteDetails,
+            "native_br resolve_lock rolling back txn file transaction";
+            "start_ts" => lock.ts,
+            "lock_type" => ?lock.lock_type,
+            "ttl" => lock.ttl,
+            "for_update_ts" => lock.for_update_ts,
+            "use_async_commit" => lock.use_async_commit,
+            "min_commit_ts" => lock.min_commit_ts,
             "lock_txn_file" => ?lock_txn_file,
-            "lock" => ?lock);
+        );
+        info!("{} rollback_txn_file_lock", self.tag;
+            "lock_txn_file" => ?lock_txn_file);
         self.build_txn_file_ref(snap, lock_txn_file, lock, TimeStamp::zero())
     }
 
