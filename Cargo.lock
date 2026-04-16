@@ -1930,6 +1930,7 @@ dependencies = [
  "strum 0.27.2",
  "tencentcloud",
  "thiserror 1.0.44",
+ "tikv_util",
  "tokio",
  "workspace-hack",
  "zeroize",

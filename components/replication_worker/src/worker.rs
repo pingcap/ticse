@@ -51,7 +51,7 @@ use rfstore::store::{ApplyContext, GcRunner};
 use security::{HttpClient, SecurityConfig};
 use serde_json::{Value, json};
 use tikv_util::{
-    box_err, box_try, codec, debug, error,
+    AsyncSafeRuntime, box_err, box_try, codec, debug, error,
     future::paired_future_callback,
     info,
     mpsc::{Receiver, SendError, Sender},
@@ -120,7 +120,7 @@ pub struct ReplicationWorker {
     grpc_server: Option<grpcio::Server>,
     health_service: Option<HealthService>,
     kube_api: Option<Arc<KubeApi>>,
-    runtime: Arc<tokio::runtime::Runtime>,
+    runtime: Arc<AsyncSafeRuntime>,
     gc_worker: Option<worker::Worker>,
     safepoint_mgr: Option<ServiceSafepointManager>,
 
@@ -179,7 +179,7 @@ impl ReplicationWorker {
         data_dir: String,
         security: SecurityConfig,
         config: ReplicationWorkerConfig,
-        runtime: Arc<tokio::runtime::Runtime>,
+        runtime: Arc<AsyncSafeRuntime>,
     ) -> Result<Self> {
         let data_dir = PathBuf::from(data_dir);
         let merged_engine_dir = data_dir.join("merged_engine");
