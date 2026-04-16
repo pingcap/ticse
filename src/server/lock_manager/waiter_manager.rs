@@ -1074,6 +1074,59 @@ pub mod tests {
         assert!(wait_for_entries.is_empty());
     }
 
+    #[test]
+    fn test_wait_table_update_shared_waiter_when_lock_ts_is_unchanged() {
+        let waiter_count = Arc::new(AtomicUsize::new(0));
+        let mut wait_table = WaitTable::new(Arc::clone(&waiter_count));
+
+        let waiter_ts = TimeStamp::new(10);
+        let lock_ts = TimeStamp::new(20);
+        let token = LockWaitToken(Some(1));
+        let (mut waiter, ..) = new_test_waiter(waiter_ts, lock_ts, 20);
+        waiter
+            .wait_info
+            .lock_info
+            .set_lock_type(kvproto::kvrpcpb::Op::SharedLock);
+        waiter.wait_info.lock_info.set_lock_ttl(1000);
+        wait_table.add_waiter(token, waiter);
+        assert_eq!(waiter_count.fetch_add(1, Ordering::SeqCst), 0);
+
+        let mut updated_lock_info = LockInfo::default();
+        updated_lock_info.set_key(b"foo".to_vec());
+        updated_lock_info.set_lock_version(lock_ts.into_inner());
+        updated_lock_info.set_primary_lock(b"bar".to_vec());
+        updated_lock_info.set_lock_ttl(2000);
+        updated_lock_info.set_txn_size(16);
+        updated_lock_info.set_lock_type(kvproto::kvrpcpb::Op::SharedLock);
+
+        let updated_wait_info = KeyLockWaitInfo {
+            key: Key::from_raw(b"foo"),
+            lock_digest: LockDigest {
+                ts: lock_ts,
+                hash: 20,
+            },
+            lock_info: updated_lock_info.clone(),
+        };
+        let event = UpdateWaitForEvent {
+            token,
+            start_ts: waiter_ts,
+            is_first_lock: false,
+            wait_info: updated_wait_info,
+        };
+
+        let (previous_wait_info, _diag_ctx) = wait_table
+            .update_waiter(&event, Instant::now())
+            .expect("shared waiter should refresh even when lock ts is unchanged");
+        assert_eq!(previous_wait_info.lock_info.get_lock_ttl(), 1000);
+
+        let waiter = wait_table.waiter_pool.get(&token).unwrap();
+        assert_eq!(waiter.wait_info.lock_info.get_lock_ttl(), 2000);
+        assert_eq!(
+            waiter.wait_info.lock_info.get_lock_type(),
+            kvproto::kvrpcpb::Op::SharedLock
+        );
+    }
+
     fn start_waiter_manager(
         wait_for_lock_timeout: u64,
         wake_up_delay_duration: u64,

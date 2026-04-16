@@ -11,6 +11,7 @@ mod old_value;
 mod optimistic_2pc;
 mod pessimistic;
 mod resolve_lock;
+mod shared_lock_matrix;
 mod shared_lock_scan;
 mod txn;
 mod txn_file;
