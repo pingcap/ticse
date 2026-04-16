@@ -771,6 +771,8 @@ async fn request_snapshot_from_leader(
             Ok((resp, cache_valid, server_supports_snap_cache)) => {
                 if server_supports_snap_cache {
                     snap_cache_capable_stores.insert(store_id, ());
+                } else if snap_cache_supported {
+                    snap_cache_capable_stores.remove(&store_id);
                 }
                 let snap_data = if cache_valid { cache_resp } else { resp };
                 let mut delegate_resp = DelegateResponse::default();
