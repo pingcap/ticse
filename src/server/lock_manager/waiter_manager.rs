@@ -126,6 +126,7 @@ pub enum Task {
         events: Vec<UpdateWaitForEvent>,
     },
     Dump {
+        filter: Option<Box<dyn Fn(&WaitForEntry) -> bool + Send>>,
         cb: Callback,
     },
     Deadlock {
@@ -365,7 +366,10 @@ impl WaitTable {
         self.take_waiter(token)
     }
 
-    fn to_wait_for_entries(&self) -> Vec<WaitForEntry> {
+    fn to_wait_for_entries(
+        &self,
+        filter: Option<Box<dyn Fn(&WaitForEntry) -> bool + Send>>,
+    ) -> Vec<WaitForEntry> {
         self.waiter_pool
             .values()
             .map(|waiter| {
@@ -377,6 +381,7 @@ impl WaitTable {
                 wait_for_entry.set_resource_group_tag(waiter.diag_ctx.resource_group_tag.clone());
                 wait_for_entry
             })
+            .filter(|entry| filter.as_ref().map(|f| f(entry)).unwrap_or(true))
             .collect()
     }
 }
@@ -438,8 +443,12 @@ impl Scheduler {
         self.notify_scheduler(Task::UpdateWaitFor { events });
     }
 
-    pub fn dump_wait_table(&self, cb: Callback) -> bool {
-        self.notify_scheduler(Task::Dump { cb })
+    pub fn dump_wait_table(
+        &self,
+        filter: Option<Box<dyn Fn(&WaitForEntry) -> bool + Send>>,
+        cb: Callback,
+    ) -> bool {
+        self.notify_scheduler(Task::Dump { filter, cb })
     }
 
     pub fn deadlock(
@@ -551,8 +560,8 @@ impl WaiterManager {
         }
     }
 
-    fn handle_dump(&self, cb: Callback) {
-        cb(self.wait_table.borrow().to_wait_for_entries());
+    fn handle_dump(&self, filter: Option<Box<dyn Fn(&WaitForEntry) -> bool + Send>>, cb: Callback) {
+        cb(self.wait_table.borrow().to_wait_for_entries(filter));
     }
 
     fn handle_deadlock(
@@ -620,8 +629,8 @@ impl FutureRunnable<Task> for WaiterManager {
                 self.handle_update_wait_for(events);
                 TASK_COUNTER_METRICS.update_wait_for.inc();
             }
-            Task::Dump { cb } => {
-                self.handle_dump(cb);
+            Task::Dump { filter, cb } => {
+                self.handle_dump(filter, cb);
                 TASK_COUNTER_METRICS.dump.inc();
             }
             Task::Deadlock {
@@ -999,7 +1008,7 @@ pub mod tests {
     #[test]
     fn test_wait_table_to_wait_for_entries() {
         let mut wait_table = WaitTable::new(Arc::new(AtomicUsize::new(0)));
-        assert!(wait_table.to_wait_for_entries().is_empty());
+        assert!(wait_table.to_wait_for_entries(None).is_empty());
 
         for i in 1..5 {
             for j in 0..i {
@@ -1010,7 +1019,7 @@ pub mod tests {
             }
         }
 
-        let mut wait_for_enties = wait_table.to_wait_for_entries();
+        let mut wait_for_enties = wait_table.to_wait_for_entries(None);
         wait_for_enties.sort_by_key(|e| e.txn);
         wait_for_enties.reverse();
         for i in 1..5 {
@@ -1022,6 +1031,17 @@ pub mod tests {
             }
         }
         assert!(wait_for_enties.is_empty());
+
+        // Test filtering.
+        let mut wait_for_entries =
+            wait_table.to_wait_for_entries(Some(Box::new(|e| e.get_txn() < 20)));
+        wait_for_entries.sort_by_key(|e| e.txn);
+        wait_for_entries.reverse();
+        let e = wait_for_entries.pop().unwrap();
+        assert_eq!(e.get_txn(), 10);
+        assert_eq!(e.get_wait_for_txn(), 1);
+        assert_eq!(e.get_key_hash(), 0);
+        assert!(wait_for_entries.is_empty());
     }
 
     fn start_waiter_manager(

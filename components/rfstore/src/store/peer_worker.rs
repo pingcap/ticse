@@ -1014,6 +1014,11 @@ impl IoWorker {
         let mut after_write = timer;
         if !self.wb.is_empty() {
             let wb = mem::take(&mut self.wb);
+            fail_point!(
+                "rfstore_before_save_on_store_1",
+                self.engine.get_engine_id() == 1,
+                |_| {}
+            );
             let write_size = self.engine.persist(wb).unwrap();
             after_write = StdInstant::now();
             let write_raft_db_dur = after_write.saturating_duration_since(timer);

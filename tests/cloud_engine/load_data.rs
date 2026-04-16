@@ -28,7 +28,7 @@ use test_cloud_server::{
 };
 use tidb_query_datatype::codec::table;
 use tikv::config::TikvConfig;
-use tikv_util::{codec::bytes::encode_bytes, info};
+use tikv_util::{AsyncSafeRuntime, codec::bytes::encode_bytes, info};
 
 use crate::alloc_node_id_vec;
 
@@ -41,7 +41,6 @@ const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[test]
 fn test_load_data() {
-    test_util::init_log_for_test();
     let base_dir = tempfile::Builder::new()
         .prefix("test_load_data")
         .tempdir()
@@ -61,14 +60,14 @@ fn test_load_data() {
         ..Default::default()
     };
 
-    let runtime = Arc::new(
+    let runtime = Arc::new(AsyncSafeRuntime::new(
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(4)
             .thread_name("load_data_worker")
             .enable_all()
             .build()
             .unwrap(),
-    );
+    ));
     let node_ids = alloc_node_id_vec(3);
     let mut cluster = ServerCluster::new(node_ids.clone(), |_, conf: &mut TikvConfig| {
         conf.dfs = dfs_conf.clone();
@@ -114,7 +113,7 @@ fn test_load_data() {
         dir: load_data_dir,
         dfs,
         pd: pd_client,
-        runtime,
+        runtime: runtime.clone(),
         master_key,
     };
 
@@ -208,7 +207,6 @@ fn test_load_data() {
 
 #[test]
 fn test_ingest_files_key_not_in_region() {
-    test_util::init_log_for_test();
     let node_ids = alloc_node_id_vec(1);
     let mut cluster = ServerCluster::new(node_ids, |_, _conf: &mut TikvConfig| {});
     cluster.wait_region_replicated(&[], 1);

@@ -147,10 +147,14 @@ fn test_random_all_impl(use_builtin_dfs: bool) {
 
     // Start workloads & schedulers.
     let running = Running::new_start();
+    // Region move/merge depends on stable quorum. Pause those schedulers while a
+    // store is being restarted to avoid false positives from transient loss of a
+    // voter during the restart window.
+    let schedule_lock = Arc::new(RwLock::new(()));
     let mut handles = vec![
-        spawn_merge(cluster.new_scheduler(), true),
+        spawn_merge(cluster.new_scheduler(), true, schedule_lock.clone()),
         spawn_transfer(cluster.new_scheduler()),
-        spawn_move(cluster.new_scheduler(), Arc::new(RwLock::new(()))),
+        spawn_move(cluster.new_scheduler(), schedule_lock.clone()),
     ];
 
     if !use_builtin_dfs {
@@ -289,6 +293,7 @@ fn test_random_all_impl(use_builtin_dfs: bool) {
                     ..Default::default()
                 }),
                 keyspace_manager.clone(),
+                switches.txn_file_pessimistic,
                 TIMEOUT,
             ));
         }
@@ -304,7 +309,12 @@ fn test_random_all_impl(use_builtin_dfs: bool) {
         // Restart nodes.
         // Always force stop when OSS chaos is enabled. Otherwise, it would take too
         // long to stop compact worker.
-        random_node_restart(&mut cluster, |_, _| {}, switches.enable_oss_chaos);
+        random_node_restart_with_schedule_lock(
+            &mut cluster,
+            Some(schedule_lock.as_ref()),
+            |_, _| {},
+            switches.enable_oss_chaos,
+        );
     }
 
     // Finish.
@@ -690,6 +700,7 @@ pub(crate) struct Switches {
     pub enable_rfengine_cache: bool,
     pub enable_blob: bool,
     pub restore_lower_memory: bool,
+    pub txn_file_pessimistic: bool,
 }
 
 impl Switches {
@@ -702,6 +713,7 @@ impl Switches {
         let enable_rfengine_cache = env_switch_opt("ENABLE_RFENGINE_CACHE", 0);
         let enable_blob = env_switch_opt("ENABLE_BLOB", 1);
         let lower_memory = rng.gen_bool(0.5);
+        let txn_file_pessimistic = env_switch_opt("TXN_FILE_PESSIMISTIC", 0);
 
         Self {
             ia_table_ratio,
@@ -711,6 +723,7 @@ impl Switches {
             enable_rfengine_cache,
             enable_blob,
             restore_lower_memory: lower_memory,
+            txn_file_pessimistic,
         }
     }
 }

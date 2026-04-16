@@ -13,6 +13,7 @@ use api_version::ApiV2;
 use bstr::ByteSlice;
 use bytes::BytesMut;
 use futures::executor::block_on;
+use hyper::Method;
 use kvengine::dfs;
 use kvproto::{metapb, pdpb};
 use pd_client::{
@@ -40,9 +41,18 @@ use crate::{
     try_wait, try_wait_result, try_wait_result_async,
 };
 
+fn tikv_worker_shutdown_test_options() -> TikvWorkerOptions {
+    TikvWorkerOptions {
+        // The register thread loops forever and is unrelated to the runtime-drop
+        // regression under test here. Disable it so shutdown only exercises the
+        // worker runtime ownership path we care about.
+        register: false,
+        ..Default::default()
+    }
+}
+
 #[test]
 fn it_works() {
-    test_util::init_log_for_test();
     let node_ids = alloc_node_id_vec(3);
     let mut cluster = ServerCluster::new(node_ids.clone(), |_, _| {});
     let stores = cluster.get_stores();
@@ -112,7 +122,6 @@ fn it_works() {
 
 #[test]
 fn test_node_id_allocator_rejects_busy_tikv_worker_port() {
-    test_util::init_log_for_test();
     let (node_id, _worker_listener) = (0u16..4000)
         .find_map(|node_id| {
             let worker_listener = TcpListener::bind(("127.0.0.1", 17000 + node_id)).ok()?;
@@ -129,7 +138,6 @@ fn test_node_id_allocator_rejects_busy_tikv_worker_port() {
 #[case(false)]
 #[case::async_commit(true)]
 fn test_client_basic(#[case] async_commit: bool) {
-    test_util::init_log_for_test();
     let node_ids = alloc_node_id_vec(3);
     let mut cluster = ServerCluster::new(node_ids.clone(), |_, _| {});
     let stores = cluster.get_stores();
@@ -151,7 +159,6 @@ fn test_client_basic(#[case] async_commit: bool) {
 
 #[test]
 fn test_default_keyspace() {
-    test_util::init_log_for_test();
     let node_ids = alloc_node_id_vec(3);
     let mut cluster = ServerCluster::new(node_ids.clone(), |_, _| {});
     let mut client = cluster.new_client();
@@ -163,7 +170,6 @@ fn test_default_keyspace() {
 
 #[test]
 fn test_split_regions() {
-    test_util::init_log_for_test();
     let mut cluster = ServerCluster::new(alloc_node_id_vec(3), |_, _| {});
     cluster.wait_region_replicated(&[], 3);
     let pd_client = cluster.get_pd_client();
@@ -253,7 +259,6 @@ fn test_split_regions() {
 // https://github.com/tidbcloud/cloud-storage-engine/pull/933.
 #[test]
 fn test_client_split_region() {
-    test_util::init_log_for_test();
     let mut cluster = ServerCluster::new(alloc_node_id_vec(3), |_, _| {});
     cluster.wait_region_replicated(&[], 3);
     let mut client = cluster.new_client();
@@ -279,7 +284,6 @@ fn test_client_split_region() {
 
 #[test]
 fn test_txn_client() {
-    test_util::init_log_for_test();
     let node_ids = alloc_node_id_vec(3);
     let pd_wrapper = PdWrapper::new_test(1, &SecurityConfig::default(), None);
     let mut cluster = ServerClusterBuilder::new(node_ids, |_, conf| {
@@ -391,8 +395,6 @@ fn test_txn_client() {
 // when put store.
 #[test]
 fn test_on_real_pd() {
-    test_util::init_log_for_test();
-
     let pd_addrs = match std::env::var("PD_ADDRS") {
         Ok(s) => s.split(',').map(|s| s.to_owned()).collect(),
         Err(_) => {
@@ -456,8 +458,6 @@ fn test_on_real_pd() {
 // when put store.
 #[test]
 fn test_pd_control() {
-    test_util::init_log_for_test();
-
     let pd_addrs = match std::env::var("PD_ADDRS") {
         Ok(s) => s.split(',').map(|s| s.to_owned()).collect(),
         Err(_) => {
@@ -676,8 +676,6 @@ fn test_pd_control() {
 
 #[test]
 fn test_tikv_worker() {
-    test_util::init_log_for_test();
-
     let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test");
 
     let node_ids = alloc_node_id_vec(3);
@@ -755,8 +753,115 @@ fn test_tikv_worker() {
 }
 
 #[test]
-fn test_builtin_dfs() {
+fn test_tikv_worker_shutdown_without_encryption_requests() {
     test_util::init_log_for_test();
+
+    let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test_worker_shutdown_without_encryption");
+    let node_ids = alloc_node_id_vec(1);
+    let pd_wrapper = PdWrapper::new_test(1, &SecurityConfig::default(), None);
+    let mut cluster = ServerClusterBuilder::new(node_ids, |_, conf| {
+        conf.dfs = dfs_config.clone();
+    })
+    .pd(pd_wrapper)
+    .build();
+    cluster.start_tikv_workers(alloc_node_id_vec(1), tikv_worker_shutdown_test_options());
+
+    let rt = Runtime::new().unwrap();
+    rt.block_on(cluster.tikv_workers_must_healthy(Duration::from_secs(10)));
+
+    // No CMEK APIs are touched here. The worker still constructs
+    // `EncryptionKeyManager` during startup, so shutdown exercises the bug path
+    // we care about without relying on any encryption request.
+    cluster.stop_tikv_workers();
+    cluster.stop();
+    oss.shutdown();
+}
+
+#[test]
+fn test_tikv_worker_shutdown_with_register_enabled() {
+    test_util::init_log_for_test();
+
+    let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test_worker_shutdown_with_register");
+    let node_ids = alloc_node_id_vec(1);
+    let pd_wrapper = PdWrapper::new_test(1, &SecurityConfig::default(), None);
+    let mut cluster = ServerClusterBuilder::new(node_ids, |_, conf| {
+        conf.dfs = dfs_config.clone();
+    })
+    .pd(pd_wrapper)
+    .build();
+    cluster.start_tikv_workers(alloc_node_id_vec(1), TikvWorkerOptions::default());
+
+    let rt = Runtime::new().unwrap();
+    rt.block_on(cluster.tikv_workers_must_healthy(Duration::from_secs(10)));
+
+    // Validate the default lifecycle as well: `register=true` should not leave
+    // the remote-compactor registration thread running after shutdown starts.
+    cluster.stop_tikv_workers();
+    cluster.stop();
+    oss.shutdown();
+}
+
+#[test]
+fn test_tikv_worker_shutdown_with_inflight_request() {
+    test_util::init_log_for_test();
+
+    let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test_worker_shutdown_inflight_request");
+    let node_ids = alloc_node_id_vec(1);
+    let pd_wrapper = PdWrapper::new_test(1, &SecurityConfig::default(), None);
+    let mut cluster = ServerClusterBuilder::new(node_ids, |_, conf| {
+        conf.dfs = dfs_config.clone();
+    })
+    .pd(pd_wrapper)
+    .build();
+    cluster.start_tikv_workers(alloc_node_id_vec(1), tikv_worker_shutdown_test_options());
+
+    let rt = Runtime::new().unwrap();
+    rt.block_on(cluster.tikv_workers_must_healthy(Duration::from_secs(10)));
+
+    let endpoint = cluster.tikv_worker_endpoints().pop().unwrap();
+    let cli = RestfulClient::new(
+        "tikv-worker-debug-load-data-sleep",
+        vec![endpoint],
+        Arc::new(SecurityManager::default()),
+    )
+    .unwrap();
+    let req_handle = std::thread::spawn(move || {
+        let rt = Runtime::new().unwrap();
+        rt.block_on(async move {
+            match tokio::time::timeout(
+                Duration::from_secs(15),
+                cli.request("debug/load-data-sleep", Method::GET, None),
+            )
+            .await
+            {
+                Ok(Ok(_)) => Ok(()),
+                Ok(Err(err)) => {
+                    info!(
+                        "debug load-data sleep request finished with error during shutdown: {:?}",
+                        err
+                    );
+                    Ok(())
+                }
+                Err(_) => Err("debug load-data sleep request timed out during shutdown".to_owned()),
+            }
+        })
+    });
+
+    // Give Hyper time to dispatch the request onto the worker thread pool so
+    // `LoadDataManager` still owns the worker runtime when shutdown begins.
+    std::thread::sleep(Duration::from_secs(1));
+    cluster.stop_tikv_workers();
+    req_handle
+        .join()
+        .unwrap()
+        .unwrap_or_else(|err| panic!("{err}"));
+
+    cluster.stop();
+    oss.shutdown();
+}
+
+#[test]
+fn test_builtin_dfs() {
     let node_ids = alloc_node_id_vec(6);
     let cluster = ServerCluster::new(node_ids.clone(), |_, conf| {
         conf.dfs.s3_endpoint = "local".to_string();
@@ -840,7 +945,6 @@ fn test_builtin_dfs() {
 
 #[test]
 fn test_builtin_dfs_create_excludes_learner() {
-    test_util::init_log_for_test();
     let node_ids = alloc_node_id_vec(6);
     let mut cluster = ServerCluster::new(node_ids, |_, conf| {
         conf.dfs.s3_endpoint = "local".to_string();

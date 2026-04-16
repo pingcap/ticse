@@ -40,6 +40,7 @@ use crossbeam::utils::CachePadded;
 use engine_traits::{CF_DEFAULT, CF_LOCK, CF_WRITE};
 use futures::{StreamExt, compat::Future01CompatExt};
 use kvproto::{
+    deadlock::WaitForEntry,
     kvrpcpb::{self, CommandPri, Context, DiskFullOpt, ExtraOp},
     pdpb::QueryKind,
 };
@@ -70,7 +71,7 @@ use tracker::{
     GLOBAL_TRACKERS, TrackedFuture, TrackerToken, get_tls_trace_ctx, get_tls_tracker_token,
     set_tls_trace_ctx, set_tls_tracker_token,
 };
-use txn_types::TimeStamp;
+use txn_types::{Key, TimeStamp};
 
 use crate::{
     command_process_read, command_process_write,
@@ -545,8 +546,12 @@ impl<L: LockManager> SchedulerInner<L> {
         Ok(None)
     }
 
-    fn dump_wait_for_entries(&self, cb: waiter_manager::Callback) {
-        self.lock_mgr.dump_wait_for_entries(cb);
+    fn dump_wait_for_entries(
+        &self,
+        filter: Option<Box<dyn Fn(&WaitForEntry) -> bool + Send>>,
+        cb: waiter_manager::Callback,
+    ) {
+        self.lock_mgr.dump_wait_for_entries(filter, cb);
     }
 
     fn scale_pool_size(&self, pool_size: usize) {
@@ -578,6 +583,20 @@ pub struct Scheduler<E: Engine, L: LockManager> {
 unsafe impl<E: Engine, L: LockManager> Send for Scheduler<E, L> {}
 
 impl<E: Engine, L: LockManager> Scheduler<E, L> {
+    fn mark_txn_file_pessimistic_locks_deleted(
+        start_ts: TimeStamp,
+        pessimistic_locks: &mut raftstore::store::PeerPessimisticLocks,
+    ) -> Vec<Key> {
+        let mut removed_pessimistic_locks = vec![];
+        for (key, (lock, deleted)) in &mut *pessimistic_locks {
+            if lock.start_ts == start_ts && !*deleted {
+                removed_pessimistic_locks.push(key.clone());
+                *deleted = true;
+            }
+        }
+        removed_pessimistic_locks
+    }
+
     /// Creates a scheduler.
     pub(in crate::storage) fn new<R: FlowStatsReporter>(
         engine: E,
@@ -663,8 +682,12 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         }
     }
 
-    pub fn dump_wait_for_entries(&self, cb: waiter_manager::Callback) {
-        self.inner.dump_wait_for_entries(cb);
+    pub fn dump_wait_for_entries(
+        &self,
+        filter: Option<Box<dyn Fn(&WaitForEntry) -> bool + Send>>,
+        cb: waiter_manager::Callback,
+    ) {
+        self.inner.dump_wait_for_entries(filter, cb);
     }
 
     pub fn scale_pool_size(&self, pool_size: usize) {
@@ -1801,7 +1824,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                     // If there is a leader or region change, removing the locks is unnecessary.
                     if locks.term == term && locks.version == version && !locks.is_empty() =>
                 {
-                    to_be_write
+                    let mut removed_pessimistic_locks = to_be_write
                         .modifies
                         .iter()
                         .filter_map(|write| match write {
@@ -1815,7 +1838,19 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                             }
                             _ => None,
                         })
-                        .collect::<Vec<_>>()
+                        .collect::<Vec<_>>();
+                    if let Some(txn_file) = to_be_write.txn_file.as_ref()
+                        && txn_types::Lock::parse(txn_file.txn_file_ref.get_lock_val_prefix())
+                            .is_ok_and(|lock| !lock.for_update_ts.is_zero())
+                    {
+                        removed_pessimistic_locks.extend(
+                            Self::mark_txn_file_pessimistic_locks_deleted(
+                                txn_file.txn_file_ref.start_ts.into(),
+                                locks,
+                            ),
+                        );
+                    }
+                    removed_pessimistic_locks
                 }
                 _ => vec![],
             };
@@ -2196,17 +2231,23 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                         let snap = snapshot.get_kvengine_snap().unwrap();
                         let max_txn_file_locks_per_region =
                             sched.get_max_txn_file_locks_per_region();
-                        if let Command::Prewrite(req) = &cmd
-                            && req.mutations.is_empty()
-                            && let Some(err) = txn_file::reject_new_txn_file_prewrite_by_lock_limit(
-                                req.start_ts.into_inner(),
+                        // reject txn-file prewrite request is the region has too many txn-file
+                        // locks.
+                        if matches!(&cmd, Command::Prewrite(_) | Command::PrewritePessimistic(_)) {
+                            let start_ts = match &cmd {
+                                Command::Prewrite(r) => r.start_ts,
+                                Command::PrewritePessimistic(r) => r.start_ts,
+                                _ => unreachable!(),
+                            };
+                            if let Some(err) = txn_file::reject_new_txn_file_prewrite_by_lock_limit(
+                                start_ts.into_inner(),
                                 region_id,
                                 snap.get_lock_txn_files(),
                                 max_txn_file_locks_per_region,
-                            )
-                        {
-                            Self::finish_txn_file_cmd_with_err(cid, tag, callback, err);
-                            return;
+                            ) {
+                                Self::finish_txn_file_cmd_with_err(cid, tag, callback, err);
+                                return;
+                            }
                         }
                         let chunks_id = txn_file::command_chunks_to_load(&cmd);
                         if !chunks_id.is_empty() && !manager.all_chunks_exists(chunks_id) {

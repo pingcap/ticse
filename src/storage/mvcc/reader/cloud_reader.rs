@@ -7,7 +7,7 @@ use txn_types::{Key, Lock, OldValue, TimeStamp, Value, Write, WriteType};
 use crate::storage::mvcc::{Result, TxnCommitRecord, metrics::EXTRA_CF_SCAN_ITERATIONS};
 
 pub struct CloudReader {
-    snapshot: kvengine::SnapAccess,
+    pub(crate) snapshot: kvengine::SnapAccess,
     fill_cache: bool,
     pub statistics: tikv_kv::Statistics,
     /// Cached EXTRA_CF iterator for reuse across multiple conflict checks
@@ -115,9 +115,19 @@ impl CloudReader {
         start_ts: Option<TimeStamp>,
         max_allowed_write: Option<TimeStamp>,
     ) -> Result<Option<UserMeta>> {
+        let raw_key = key.to_raw()?;
+        self.find_extra_cf_conflict_record_with_raw_key(&raw_key, start_ts, max_allowed_write)
+    }
+
+    pub fn find_extra_cf_conflict_record_with_raw_key(
+        &mut self,
+        raw_key: &[u8],
+        start_ts: Option<TimeStamp>,
+        max_allowed_write: Option<TimeStamp>,
+    ) -> Result<Option<UserMeta>> {
         match (start_ts, max_allowed_write) {
-            (Some(start_ts), None) => self.check_self_rollback(key, start_ts),
-            _ => self.scan_extra_cf_for_write_conflict(key, start_ts, max_allowed_write),
+            (Some(start_ts), None) => self.check_self_rollback(raw_key, start_ts),
+            _ => self.scan_extra_cf_for_write_conflict(raw_key, start_ts, max_allowed_write),
         }
     }
 
@@ -151,27 +161,28 @@ impl CloudReader {
     }
 
     /// Check for self-rollback using point lookup optimization.
-    fn check_self_rollback(&mut self, key: &Key, start_ts: TimeStamp) -> Result<Option<UserMeta>> {
-        let raw_key = key.to_raw()?;
-        Ok(self.lookup_extra_user_meta(&raw_key, start_ts))
+    fn check_self_rollback(
+        &mut self,
+        raw_key: &[u8],
+        start_ts: TimeStamp,
+    ) -> Result<Option<UserMeta>> {
+        Ok(self.lookup_extra_user_meta(raw_key, start_ts))
     }
 
     /// Scan EXTRA_CF for write conflicts.
     /// Returns immediately upon finding the first conflict.
     fn scan_extra_cf_for_write_conflict(
         &mut self,
-        key: &Key,
+        raw_key: &[u8],
         start_ts: Option<TimeStamp>,
         max_allowed_write: Option<TimeStamp>,
     ) -> Result<Option<UserMeta>> {
-        let raw_key = key.to_raw()?;
-
         // Try to reuse cached iterator, otherwise create new one
         let mut extra_iter = self.cached_extra_cf_iter.take().unwrap_or_else(|| {
             self.snapshot
                 .new_iterator(EXTRA_CF, false, false, None, self.fill_cache)
         });
-        extra_iter.seek(&raw_key);
+        extra_iter.seek(raw_key);
 
         let mut iterations = 0usize;
         // Raw keys can interleave in the EXTRA CF.
@@ -179,7 +190,7 @@ impl CloudReader {
         // TODO: due to raw_key interleaving, the scan may face critical performance
         // degradation in extreme cases, e.g., a lot of keys share the same
         // prefix. We rely on the fix of the interleaving issue to solve this problem.
-        while extra_iter.valid() && extra_iter.key().starts_with(&raw_key) {
+        while extra_iter.valid() && extra_iter.key().starts_with(raw_key) {
             if extra_iter.key().len() == raw_key.len() + 8 {
                 let um = UserMeta::from_slice(extra_iter.user_meta());
                 let record_start_ts = TimeStamp::new(um.start_ts);
@@ -219,7 +230,15 @@ impl CloudReader {
     // instead.
     pub fn get_extra(&mut self, key: &Key, start_ts: TimeStamp) -> Option<(TimeStamp, Write)> {
         let raw_key = key.to_raw().unwrap();
-        let user_meta = self.lookup_extra_user_meta(&raw_key, start_ts)?;
+        self.get_extra_with_raw_key(&raw_key, start_ts)
+    }
+
+    pub fn get_extra_with_raw_key(
+        &mut self,
+        raw_key: &[u8],
+        start_ts: TimeStamp,
+    ) -> Option<(TimeStamp, Write)> {
+        let user_meta = self.lookup_extra_user_meta(raw_key, start_ts)?;
         Some(if user_meta.is_rollback() {
             (start_ts, Write::new(WriteType::Rollback, start_ts, None))
         } else {
@@ -232,7 +251,11 @@ impl CloudReader {
 
     pub fn load_lock(&mut self, key: &Key) -> Result<Option<Lock>> {
         let raw_key = key.to_raw().unwrap();
-        let item = self.snapshot.get(LOCK_CF, &raw_key, 0);
+        self.load_lock_with_raw_key(&raw_key)
+    }
+
+    pub fn load_lock_with_raw_key(&mut self, raw_key: &[u8]) -> Result<Option<Lock>> {
+        let item = self.snapshot.get(LOCK_CF, raw_key, 0);
         self.statistics.lock.get += 1;
         self.statistics.lock.flow_stats.read_keys += 1;
         self.statistics.lock.flow_stats.read_bytes += item.value_len();
@@ -316,7 +339,16 @@ impl CloudReader {
         ts: TimeStamp,
     ) -> Result<Option<(TimeStamp, Write)>> {
         let raw_key = key.to_raw()?;
-        let item = self.snapshot.get(WRITE_CF, &raw_key, ts.into_inner()).await;
+        self.seek_write_with_raw_key(&raw_key, ts).await
+    }
+
+    #[maybe_async::both]
+    pub async fn seek_write_with_raw_key(
+        &mut self,
+        raw_key: &[u8],
+        ts: TimeStamp,
+    ) -> Result<Option<(TimeStamp, Write)>> {
+        let item = self.snapshot.get(WRITE_CF, raw_key, ts.into_inner()).await;
         self.statistics.write.seek += 1;
         self.statistics.write.flow_stats.read_keys += 1;
         self.statistics.write.flow_stats.read_bytes += raw_key.len() + item.value_len();
@@ -428,9 +460,20 @@ impl CloudReader {
         ts: TimeStamp,
     ) -> Result<Option<(TimeStamp, Write)>> {
         let raw_key = key.to_raw()?;
+        self.get_newer_with_raw_key(&raw_key, ts).await
+    }
+
+    /// Returns an arbitrary write that is newer than `ts`, or None if no such
+    /// write exists.
+    #[maybe_async::both]
+    pub async fn get_newer_with_raw_key(
+        &mut self,
+        raw_key: &[u8],
+        ts: TimeStamp,
+    ) -> Result<Option<(TimeStamp, Write)>> {
         let item = self
             .snapshot
-            .get_newer(WRITE_CF, &raw_key, ts.into_inner())
+            .get_newer(WRITE_CF, raw_key, ts.into_inner())
             .await;
         if item.user_meta_len() > 0 {
             let user_meta = UserMeta::from_slice(item.user_meta());
