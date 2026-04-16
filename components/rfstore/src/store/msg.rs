@@ -255,6 +255,10 @@ pub enum StoreMsg {
     LatencyInspect {
         factor: InspectFactor,
         send_time: Instant,
+        // Maximum allowed delay between dispatch and actual execution in
+        // DiskCheckRunner. Stale inspect tasks are dropped instead of
+        // reporting a late callback.
+        ttl: Duration,
         inspector: LatencyInspector,
     },
     Stop,

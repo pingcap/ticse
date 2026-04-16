@@ -27,7 +27,7 @@ use load_data::{
     },
 };
 use pd_client::PdClient;
-use tikv_util::{debug, error, info, sys::thread::StdThreadBuildWrapper, warn};
+use tikv_util::{AsyncSafeRuntime, debug, error, info, sys::thread::StdThreadBuildWrapper, warn};
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
 use crate::{
@@ -338,7 +338,7 @@ impl LoadDataManager {
         pd: Arc<dyn PdClient>,
         dir: PathBuf,
         dfs: Arc<dyn dfs::Dfs>,
-        runtime: Arc<tokio::runtime::Runtime>,
+        runtime: Arc<AsyncSafeRuntime>,
         master_key: MasterKey,
         worker_scaler: Option<WorkerScaler>,
         worker_scaler_conf: WorkerScalerConfig,
