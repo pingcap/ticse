@@ -10,9 +10,8 @@ Read this first, then use `tmp/shared_lock_progress.md` for the full log and
 
 - Repo: `/home/ywxk/src/cloud-storage-engine`
 - Branch: `cfzjywxk/shared_lock`
-- `HEAD` now contains the review-regression fix commit on
-  `cfzjywxk/shared_lock`:
-  - `050fb0327` `storage: fix shared-lock review regressions`
+- `HEAD` now contains the parser/API hardening follow-up on top of the Phase
+  8 test expansion.
 - Remote backup branch:
   - `origin/cfzjywxk/shared_lock`
 - `dev` still points at:
@@ -32,6 +31,26 @@ Read this first, then use `tmp/shared_lock_progress.md` for the full log and
   docs.
 - The accepted review-regression fixes are also committed locally:
   - `050fb0327` `storage: fix shared-lock review regressions`
+- Phase 8 command-matrix test expansion is now committed locally:
+  - `14b79374b` `tests: expand shared-lock command matrix coverage`
+  - direct cloud-engine KV-RPC tests now cover shared-lock prewrite rejection,
+    cleanup, pessimistic rollback, resolve-lock pending-holder preservation,
+    txn-heartbeat primary-mismatch, and check-secondary-locks invalid-target
+    rejection
+  - shared wait-manager coverage now includes a unit test for refreshing a
+    shared waiter when the shared-lock wrapper changes but the lock ts stays
+    unchanged
+- The parser/API hardening follow-up is now committed locally:
+  - adds `txn_types::parse_non_shared_lock(...)` as the explicit public parser
+    for invariant-based non-shared lock bytes
+  - makes low-level `Lock::parse(...)` / `SharedLocks::parse(...)` internal to
+    `txn_types`
+  - updates parser-sensitive lock-CF readers / scanners / diagnostics to use
+    `parse_lock(...)` or `parse_non_shared_lock(...)`
+  - keeps txn-file transactions non-shared while making txn-file
+    conflict/read paths tolerate shared-lock wrappers from other transactions
+  - removes the last non-test direct `Lock::parse(...)` call sites outside
+    `txn_types`
 
 ## What Is Already Implemented
 
@@ -77,8 +96,9 @@ Read this first, then use `tmp/shared_lock_progress.md` for the full log and
   - native-BR notes documenting:
     - why `shared_lock_lifecycle` stays sticky until the batch flushes
     - why shared-wrapper cleanup counts per holder in `locks_cnt`
-    - why txn-file shared locks remain out of scope at the raw
-      `Lock::parse(...)` site
+    - why shared-lock txn-file lifecycle remains out of scope even though
+      txn-file conflict/read paths now tolerate shared-lock wrappers from
+      other transactions in `LOCK_CF`
 - Post-Phase-6 defensive follow-up on the current worktree includes:
   - command-level rejection for shared-lock prewrite with async-commit or 1PC
   - regression coverage that valid shared-lock pessimistic prewrite marks
@@ -98,12 +118,21 @@ Read this first, then use `tmp/shared_lock_progress.md` for the full log and
     cloud engine rejects fair locking
   - code comments at version-1 compact-commit builder / decoder sites for the
     no-rolling-upgrade-use requirement
+- The parser/API hardening follow-up on this branch now includes:
+  - `txn_types::parse_non_shared_lock(...)` as the explicit public parser for
+    invariant-based non-shared lock bytes
+  - internalized low-level `Lock::parse(...)` / `SharedLocks::parse(...)` so
+    new non-test callers must go through the shared-lock-aware APIs
+  - shared-lock-aware parsing for parser-sensitive lock-CF readers, scanners,
+    diagnostics, and txn-file conflict/read paths
+  - removal of the last non-test direct `Lock::parse(...)` call sites outside
+    `txn_types`
 
 ## Settled Phase 3 Design
 
 These points are the current design, not open questions:
 
-- Keep txn-file support out of scope.
+- Keep shared-lock txn-file lifecycle support out of scope.
 - Keep `allow_lock_with_conflict` unsupported on cloud engine.
 - Do not involve fair-locking or resumed pessimistic-lock handling in the
   current shared-lock backport scope.
@@ -149,6 +178,12 @@ generic "txn modifies" escape hatch.
   this shape, and 1PC remains rejected too.
 - Shared-lock transactions must not use fair locking /
   `allow_lock_with_conflict`.
+- Shared-lock keys must stay secondary-only and must not be chosen as
+  transaction primaries.
+- Txn-file transactions must remain non-shared. Shared-lock state must not be
+  encoded into txn-file lock prefixes or committed via txn-file metadata.
+  Read/conflict paths must still tolerate shared-lock wrappers from other
+  transactions in `LOCK_CF`.
 - Shared-lock traffic must not be used during rolling upgrade. A
   cluster-version / feature-gate mechanism must keep it disabled until every
   store is upgraded and can decode the new shared-lock-related log shapes.
@@ -205,10 +240,13 @@ generic "txn modifies" escape hatch.
 - `cargo test -p tikv test_waiter_notify --lib -- --nocapture`
 - `cargo test --package tests --test cloud_engine --features testexport test_cloud_store_shared_lock_wrapper_is_read_compatible -- --nocapture`
 - `cargo test --package tests --test cloud_engine --features testexport test_cloud_delta_scanner_skips_shared_lock_wrapper -- --nocapture`
+- `cargo test --package txn_types --lib parse_non_shared_lock -- --nocapture`
+- `cargo test --package kvengine --lib test_txn_file -- --nocapture`
+- `cargo test --package tests --test cloud_engine --features testexport delta_scanner -- --nocapture`
 - `make format`
 - `make clippy`
 
-These all passed on the current review-regression worktree.
+These all passed on the current branch state.
 
 ## Fresh Session Start Order
 
@@ -221,8 +259,8 @@ These all passed on the current review-regression worktree.
 4. Treat Phase 5 / Phase 6 as done unless a new apply/recovery bug is found.
 5. Treat Phase 7 and review-regression fixes as committed locally on
    `cfzjywxk/shared_lock`.
-6. If work continues, start from Phase 8 / additional cloud-only test coverage
-   and cleanup.
+6. If work continues, start from E2E validation, performance comparison, and
+   production feature-gate / rollout wiring.
 
 ## Upstream Files Referenced For Phase 7
 

@@ -1868,7 +1868,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                         })
                         .collect::<Vec<_>>();
                     if let Some(txn_file) = to_be_write.txn_file.as_ref()
-                        && txn_types::Lock::parse(txn_file.txn_file_ref.get_lock_val_prefix())
+                        && txn_types::parse_non_shared_lock(txn_file.txn_file_ref.get_lock_val_prefix())
                             .is_ok_and(|lock| !lock.for_update_ts.is_zero())
                     {
                         removed_pessimistic_locks.extend(

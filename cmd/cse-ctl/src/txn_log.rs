@@ -12,7 +12,6 @@ use native_br::{
 use raft_proto::eraftpb::{Entry, EntryType};
 use rfstore::store::{PeerTag, RegionIdVer, rlog};
 use security::SecurityConfig;
-use txn_types::Lock;
 
 #[derive(Args)]
 pub struct ShowTxnLogArgs {
@@ -180,7 +179,7 @@ fn parse_txn_log(tag: PeerTag, filter: &dyn LogFilter, entries: &[Entry]) -> Vec
         if let Some(cl) = rlog::get_custom_log(&req) {
             match cl.get_type() {
                 rlog::CustomRaftLogType::Prewrite => cl.iterate_lock(|k, v| {
-                    let mut lock = Lock::parse(v).unwrap();
+                    let mut lock = txn_types::parse_non_shared_lock(v).unwrap();
                     lock.short_value.take();
                     if filter.filter(k, lock.ts.into_inner()) {
                         txn_logs.push(format!(
@@ -193,7 +192,7 @@ fn parse_txn_log(tag: PeerTag, filter: &dyn LogFilter, entries: &[Entry]) -> Vec
                     }
                 }),
                 rlog::CustomRaftLogType::PessimisticLock => cl.iterate_lock(|k, v| {
-                    let lock = Lock::parse(v).unwrap();
+                    let lock = txn_types::parse_non_shared_lock(v).unwrap();
                     if filter.filter(k, lock.ts.into_inner()) {
                         txn_logs.push(format!(
                             "{} pessimistic_lock log_idx:{} key:{} lock:{:?}",

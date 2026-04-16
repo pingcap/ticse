@@ -10,14 +10,19 @@ Last updated: 2026-04-16
   - `/home/ywxk/src/tidb`
   - `/home/ywxk/src/client-go`
   - `/home/ywxk/src/kvproto`
-- This backport currently treats txn-file-related shared-lock work as out of
-  scope.
+- This backport keeps shared-lock txn-file lifecycle support out of scope.
+  Txn-file conflict/read paths still need to tolerate shared-lock wrappers
+  written by other transactions in `LOCK_CF`.
 - `allow_lock_with_conflict` remains unsupported in cloud engine.
 - Non-negotiable shared-lock assumptions:
   - shared-lock transactions must not use async commit; the command path
     rejects this shape, and 1PC remains rejected too
   - shared-lock transactions must not use fair locking /
     `allow_lock_with_conflict`
+  - shared-lock keys must stay secondary-only; do not choose a shared-lock key
+    as the transaction primary key
+  - txn-file transactions must remain non-shared; do not encode shared-lock
+    state into txn-file lock prefixes or commit it via txn-file metadata
   - shared-lock traffic must remain disabled during rolling upgrade; the
     cluster-version / feature-gate mechanism may only enable it after every
     store is upgraded
@@ -56,7 +61,7 @@ Last updated: 2026-04-16
     shared-lock-related custom-log payloads survive WAL rotation and replay
   - Phase 6 audit conclusion: no direct `rfengine` code changes are needed for
     this backport
-- Post-Phase-6 defensive follow-up is now applied on the worktree:
+- Post-Phase-6 defensive follow-up is committed locally:
   - shared-lock prewrite now has explicit command-level rejection for
     async-commit and 1PC
   - valid shared-lock pessimistic prewrite is covered to ensure it sets
@@ -90,9 +95,9 @@ Last updated: 2026-04-16
       the whole in-memory batch after seeing shared-lock work
     - native-BR note documenting that `locks_cnt` counts shared holders, not
       just physical `LOCK_CF` keys
-    - explicit txn-file note that shared-lock txn-file parsing stays out of
-      scope unless the raw `Lock::parse(...)` site is upgraded to
-      `parse_lock(...)` + `Either` dispatch
+    - explicit txn-file note that shared-lock txn-file lifecycle stays out of
+      scope even though txn-file conflict/read paths now tolerate
+      shared-lock wrappers from other transactions in `LOCK_CF`
 - The accepted code-review regressions are fixed and committed locally:
   - commit: `050fb0327`
   - message: `storage: fix shared-lock review regressions`
@@ -103,8 +108,40 @@ Last updated: 2026-04-16
     `min_commit_ts` validation
   - legacy waiter updates avoid unnecessary deadlock re-detection because cloud
     engine rejects fair locking
-- The next substantive work, if any, is Phase 8 / additional cloud-only test
-  coverage and cleanup.
+- Phase 8 transaction-command matrix coverage is now committed locally:
+  - commit: `14b79374b`
+  - message: `tests: expand shared-lock command matrix coverage`
+  - added direct cloud-engine KV-RPC tests for shared-lock command behavior
+    that was still only covered at lower layers
+  - new cloud tests now cover:
+    - prewrite rejection for shared-lock async-commit / 1PC requests
+    - cleanup removing only the matching shared holder
+    - pessimistic rollback removing only the matching shared holder
+    - resolve-lock preserving a pending shared holder after another holder
+      commits
+    - txn-heartbeat rejecting a shared-lock key as invalid primary
+    - check-secondary-locks rejecting the invalid shared-lock target shape
+  - shared wait-manager refresh coverage now includes the
+    `waiter_manager.rs::test_wait_table_update_shared_waiter_when_lock_ts_is_unchanged`
+    unit test for shared wait-info updates when the lock ts stays the same
+- The shared-lock parser/API hardening follow-up is now committed locally on
+  top of Phase 8:
+  - `txn_types::parse_non_shared_lock(...)` is the explicit public parser for
+    invariant-based non-shared lock bytes
+  - low-level `Lock::parse(...)` / `SharedLocks::parse(...)` are now internal
+    to `txn_types`, so future non-test callers cannot accidentally bypass the
+    shared-lock-aware parsing APIs
+  - txn-file conflict/read paths now tolerate shared-lock wrappers from other
+    transactions while still enforcing the invariant that txn-file
+    transactions themselves remain non-shared
+  - parser-sensitive lock-CF readers / scanners / diagnostics now use either
+    `parse_lock(...)` or `parse_non_shared_lock(...)` based on their invariant
+  - there are no remaining non-test direct `Lock::parse(...)` call sites
+    outside `txn_types`, and `Lock::parse_ts()` is gone from the external API
+- The core cloud-engine shared-lock backport is now code-complete under the
+  agreed invariants. Remaining work, if any, is E2E validation, performance
+  comparison, and production feature-gate / rollout wiring rather than more
+  MVCC behavior backporting.
 
 ## Fresh Session TL;DR
 
@@ -142,6 +179,10 @@ Last updated: 2026-04-16
   - shared-lock transactions do not use async commit
   - shared-lock transactions do not use fair locking /
     `allow_lock_with_conflict`
+  - shared-lock keys stay secondary-only and are not chosen as transaction
+    primaries
+  - txn-file transactions remain non-shared; shared-lock state is not encoded
+    into txn-file lock prefixes or committed through txn-file metadata
   - shared-lock traffic stays behind the feature gate until rolling upgrade is
     complete and all stores can decode the new shared-lock-related log shapes
 - Fair-locking / `allow_lock_with_conflict` / resumed pessimistic-lock handling
@@ -149,14 +190,28 @@ Last updated: 2026-04-16
 - For cloud engine, treat `src/storage/mvcc/reader/cloud_reader.rs` as the
   only supported transaction-status / commit-record lookup path. The non-cloud
   reader / overlapped-write path is deprecated code for this fork.
+- The parser/API hardening follow-up now narrows the public parse surface:
+  - `parse_lock(...)` is the shared-lock-aware public parser for lock-CF bytes
+  - `parse_non_shared_lock(...)` is the explicit invariant-based public parser
+    when shared-lock wrappers are impossible by design
+  - low-level `Lock::parse(...)` / `SharedLocks::parse(...)` stay inside
+    `txn_types`
+  - non-test callers outside `txn_types` no longer use `Lock::parse(...)`
+    directly, and `Lock::parse_ts()` no longer has external callers
 - Current targeted tests, restart/recovery coverage, `make format`, and
   `make clippy` all pass on the current worktree state, including the latest
-  shared-lock defensive-follow-up tests.
+  parser-hardening tests.
 
 ## Current Checkpoint
 
 - Current working branch: `cfzjywxk/shared_lock`
-- Current HEAD / review-regression fix: `050fb0327`
+- Current HEAD contains the parser/API hardening follow-up on top of the
+  Phase 8 test expansion.
+- Current Phase 8 commit: `14b79374b`
+  - message: `tests: expand shared-lock command matrix coverage`
+- Current max-lock-ts compatibility fix: `ba90ccfac`
+  - message: `txn_types, kvengine: preserve max_lock_ts for shared lock SSTs`
+- Previous review-regression fix: `050fb0327`
   - message: `storage: fix shared-lock review regressions`
 - Current Phase 4 commit: `7f73a6f30`
   - message: `storage: backport shared lock phase 4 wait semantics`
@@ -174,17 +229,20 @@ Last updated: 2026-04-16
   behavior matrix and the remaining future-risk boundaries.
 - Phase 5 / Phase 6 are complete on this branch.
 - Phase 7 secondary consumers are complete on this branch.
-- If we continue the backport, the next substantive work is Phase 8 /
-  additional cloud-only test coverage and cleanup.
+- If we continue, the next substantive work is E2E validation, performance
+  comparison, and production feature-gate / rollout wiring.
 
 ## Next Agent Start Here
 
 Before changing code, keep these boundaries in mind:
 
-- Do not revisit txn-file compatibility.
+- Do not revisit shared-lock txn-file lifecycle support.
 - Do not allow shared-lock transactions to use async commit.
 - Do not enable `allow_lock_with_conflict`.
 - Do not enable fair locking for shared-lock transactions.
+- Do not choose a shared-lock key as the transaction primary key.
+- Do not encode shared-lock state into txn-file lock prefixes or txn-file
+  commits.
 - Do not enable shared-lock traffic during rolling upgrade; keep it behind the
   feature gate until all stores are upgraded.
 - Do not migrate upstream RocksDB/raftstore/raftstore-v2-only tests.
@@ -233,6 +291,9 @@ Recommended validation if Phase 5 / 6 are revisited:
 - `cargo test -p tikv test_shared_lock_acquire_on_shrink_only_wrapper_returns_locked --lib -- --nocapture`
 - `cargo test -p tikv test_waiter_notify --lib -- --nocapture`
 - `cargo test --package tests --test cloud_engine --features testexport test_cloud_store_shared_lock_wrapper_is_read_compatible -- --nocapture`
+- `cargo test --package txn_types --lib parse_non_shared_lock -- --nocapture`
+- `cargo test --package kvengine --lib test_txn_file -- --nocapture`
+- `cargo test --package tests --test cloud_engine --features testexport delta_scanner -- --nocapture`
 - `cargo test --package tests --test cloud_engine --features testexport test_cloud_delta_scanner_skips_shared_lock_wrapper -- --nocapture`
 - `cargo test -p cloud_server test_non_shared_commit_keeps_compact_commit_log -- --nocapture`
 - `cargo test -p cloud_server test_stale_pessimistic_commit_uses_versioned_commit_log -- --nocapture`

@@ -306,7 +306,7 @@ impl Lock {
         size
     }
 
-    pub fn parse(mut b: &[u8]) -> Result<Lock> {
+    fn parse(mut b: &[u8]) -> Result<Lock> {
         let (lock_type, primary, ts) = Lock::parse_header(&mut b)?;
         assert!(
             lock_type != LockType::Shared,
@@ -420,11 +420,6 @@ impl Lock {
         let primary = bytes::decode_compact_bytes(b)?;
         let ts = number::decode_var_u64(b)?.into();
         Ok((lock_type, primary, ts))
-    }
-
-    pub fn parse_ts(mut b: &[u8]) -> Option<u64> {
-        let (_, _, ts) = Lock::parse_header(&mut b).ok()?;
-        Some(ts.into_inner())
     }
 
     pub fn into_lock_info(self, raw_key: Vec<u8>) -> LockInfo {
@@ -629,6 +624,22 @@ pub fn parse_lock(b: &[u8]) -> Result<LockOrSharedLocks> {
     }
 }
 
+/// Parses lock-CF bytes that are expected to contain one ordinary non-shared
+/// lock.
+///
+/// Use this only at call sites with a documented invariant that shared-lock
+/// wrappers cannot appear, such as txn-file lock prefixes, transaction
+/// primaries, or legacy non-shared raft-log payloads.
+pub fn parse_non_shared_lock(b: &[u8]) -> Result<Lock> {
+    match decode_lock_type(b)? {
+        LockType::Shared => Err(ErrorInner::InvalidOperation(
+            "expected non-shared lock bytes, got shared-lock wrapper".to_owned(),
+        )
+        .into()),
+        _ => Lock::parse(b),
+    }
+}
+
 pub fn check_ts_conflict(
     lock_or_shared_locks: Cow<'_, LockOrSharedLocks>,
     key: &Key,
@@ -675,7 +686,7 @@ impl SharedLocks {
         self
     }
 
-    pub fn parse(mut b: &[u8]) -> Result<Self> {
+    fn parse(mut b: &[u8]) -> Result<Self> {
         if b.is_empty() {
             return Err(Error::from(ErrorInner::BadFormatLock));
         }
@@ -1289,6 +1300,26 @@ mod tests {
         assert_eq!(lock_info.get_lock_type(), Op::SharedLock);
         assert_eq!(lock_info.get_key(), b"k");
         assert_eq!(lock_info.get_shared_lock_infos().len(), 2);
+    }
+
+    #[test]
+    fn test_parse_non_shared_lock_rejects_shared_locks() {
+        let lock = Lock::new(
+            LockType::Lock,
+            b"pk".to_vec(),
+            10.into(),
+            100,
+            None,
+            TimeStamp::zero(),
+            0,
+            TimeStamp::zero(),
+        );
+        assert_eq!(parse_non_shared_lock(&lock.to_bytes()).unwrap(), lock);
+
+        let mut shared_locks = SharedLocks::new();
+        shared_locks.insert_lock(lock).unwrap();
+        let err = parse_non_shared_lock(&shared_locks.to_bytes()).unwrap_err();
+        assert!(err.to_string().contains("expected non-shared lock bytes"));
     }
 
     #[test]

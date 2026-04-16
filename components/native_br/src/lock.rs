@@ -398,8 +398,8 @@ impl LockResolver {
             // ever supported, this raw parse site must be upgraded to
             // `parse_lock` + `Either` dispatch before such data can be safely
             // replayed here.
-            let lock =
-                Lock::parse(lock_txn_file.get_lock_val_prefix()).map_err(|err| -> Error {
+            let lock = txn_types::parse_non_shared_lock(lock_txn_file.get_lock_val_prefix())
+                .map_err(|err| -> Error {
                     box_err!(
                         "{} parse lock error: shard_id {}, lock_txn_file {:?}, err {:?}",
                         self.tag,
