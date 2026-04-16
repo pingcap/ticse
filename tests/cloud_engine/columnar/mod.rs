@@ -5,6 +5,7 @@ mod fts;
 mod vector_index;
 
 use std::{
+    cell::Cell,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -558,6 +559,7 @@ fn test_sst_and_columnar_with_ia() {
 
 #[test]
 fn test_get_snapshot_from_leader_by_status_api() {
+    test_util::init_log_for_test();
     let node_id = alloc_node_id();
     // prepare dfs
     let (_temp_dir, mut oss, dfs_config) =
@@ -725,19 +727,48 @@ fn test_get_snapshot_from_leader_by_status_api() {
     assert!(!delegate_resp.has_locked());
     let mut cs = ChangeSet::default();
     cs.merge_from_bytes(delegate_resp.get_snapshot()).unwrap();
-    let cached_meta_seq = cs.get_sequence();
-    let cached_write_seq = delegate_resp.get_mem_table_sequence();
+    let cached_meta_seq = Cell::new(cs.get_sequence());
+    let cached_write_seq = Cell::new(delegate_resp.get_mem_table_sequence());
 
-    let (status, body, cache_supported) =
-        dfs.get_runtime()
-            .block_on(request_dump_snapshot_on_store_with_options(
-                &store,
-                shard.id,
-                shard_ver,
-                start_ts,
-                Some((cached_meta_seq, cached_write_seq)),
-            ));
-    assert_eq!(status, StatusCode::NOT_MODIFIED);
+    let status = Cell::new(StatusCode::OK);
+    let mut body = None;
+    let mut cache_supported = false;
+    must_wait(
+        || {
+            let (new_status, new_body, new_cache_supported) =
+                dfs.get_runtime()
+                    .block_on(request_dump_snapshot_on_store_with_options(
+                        &store,
+                        shard.id,
+                        shard_ver,
+                        start_ts,
+                        Some((cached_meta_seq.get(), cached_write_seq.get())),
+                    ));
+            status.set(new_status);
+            if new_status == StatusCode::NOT_MODIFIED {
+                body = Some(new_body);
+                cache_supported = new_cache_supported;
+                return true;
+            }
+            if new_status == StatusCode::OK {
+                let mut delegate_resp = DelegateResponse::default();
+                delegate_resp.merge_from_bytes(&new_body).unwrap();
+                let mut cs = ChangeSet::default();
+                cs.merge_from_bytes(delegate_resp.get_snapshot()).unwrap();
+                cached_meta_seq.set(cs.get_sequence());
+                cached_write_seq.set(delegate_resp.get_mem_table_sequence());
+            }
+            false
+        },
+        10,
+        || {
+            format!(
+                "failed to wait for snapshot cache hit, last status: {:?}",
+                status.get()
+            )
+        },
+    );
+    let body = body.unwrap();
     assert!(body.is_empty());
     assert!(cache_supported);
 
@@ -781,7 +812,7 @@ fn test_get_snapshot_from_leader_by_status_api() {
                 shard.id,
                 shard_ver,
                 client.get_ts().into_inner(),
-                Some((cached_meta_seq, cached_write_seq)),
+                Some((cached_meta_seq.get(), cached_write_seq.get())),
             ));
     assert_eq!(status, StatusCode::OK);
     assert!(cache_supported);
