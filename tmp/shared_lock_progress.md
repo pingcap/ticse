@@ -117,6 +117,9 @@ Last updated: 2026-04-15
   - shared-lock rollout therefore depends on a cluster-version / feature-gate
     mechanism and must stay disabled until every store in the cluster is
     upgraded
+  - inline code comments now mark the version-1 compact-commit builder /
+    decoder sites so this constraint is visible without reading only the handoff
+    notes
 - Fair-locking / `allow_lock_with_conflict` / resumed pessimistic-lock handling
   remains out of scope on cloud engine.
 - For cloud engine, treat `src/storage/mvcc/reader/cloud_reader.rs` as the

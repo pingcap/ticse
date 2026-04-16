@@ -141,6 +141,10 @@ pub async fn acquire_pessimistic_lock<S: Snapshot>(
                     )
                     .await;
                 }
+                if shared_locks.is_shrink_only() {
+                    let lock_info = shared_locks.into_lock_info(key.into_raw()?);
+                    return Err(ErrorInner::KeyIsLocked(lock_info).into());
+                }
                 current_shared_locks = Some(shared_locks);
             }
         }
@@ -546,6 +550,8 @@ pub mod tests {
     use kvproto::kvrpcpb::Context;
     #[cfg(test)]
     use kvproto::kvrpcpb::PrewriteRequestPessimisticAction::*;
+    #[cfg(test)]
+    use tikv_kv::Modify;
     use txn_types::{Lock, TimeStamp};
 
     use super::*;
@@ -869,6 +875,43 @@ pub mod tests {
         assert_eq!(lock.for_update_ts, for_update_ts.into());
         assert_eq!(lock.lock_type, LockType::Pessimistic);
         lock
+    }
+
+    #[cfg(test)]
+    fn write_shared_locks<E: Engine>(
+        engine: &E,
+        key: &[u8],
+        primary: &[u8],
+        holders: &[(u64, u64)],
+        shrink_only: bool,
+    ) {
+        let mut shared_locks = txn_types::SharedLocks::new();
+        for (start_ts, for_update_ts) in holders {
+            shared_locks
+                .insert_lock(txn_types::Lock::new(
+                    txn_types::LockType::Pessimistic,
+                    primary.to_vec(),
+                    (*start_ts).into(),
+                    3000,
+                    None,
+                    (*for_update_ts).into(),
+                    1,
+                    TimeStamp::zero(),
+                ))
+                .unwrap();
+        }
+        if shrink_only {
+            shared_locks.set_shrink_only();
+        }
+        write(
+            engine,
+            &Context::default(),
+            WriteData::from_modifies(vec![Modify::Put(
+                engine_traits::CF_LOCK,
+                Key::from_raw(key),
+                shared_locks.to_bytes(),
+            )]),
+        );
     }
 
     #[test]
@@ -2045,5 +2088,36 @@ pub mod tests {
         must_pessimistic_locked(&mut engine, b"k1", 10, 50);
         must_pessimistic_rollback(&mut engine, b"k1", 10, 50);
         must_unlocked(&mut engine, b"k1");
+    }
+
+    #[test]
+    fn test_shared_lock_acquire_on_shrink_only_wrapper_returns_locked() {
+        let mut engine = TestEngineBuilder::new().build().unwrap();
+        let key = b"k-shared-shrink-only";
+        write_shared_locks(&engine, key, b"primary", &[(10, 15)], true);
+
+        let snapshot = engine.snapshot(Default::default()).unwrap();
+        let start_ts: TimeStamp = 20.into();
+        let cm = ConcurrencyManager::new(start_ts);
+        let mut txn = MvccTxn::new(start_ts, cm);
+        let mut reader = SnapshotReader::new(start_ts, snapshot, true);
+        let err = acquire_pessimistic_lock(
+            &mut txn,
+            &mut reader,
+            Key::from_raw(key),
+            b"primary-2",
+            false,
+            3000,
+            20.into(),
+            false,
+            false,
+            TimeStamp::zero(),
+            false,
+            false,
+            false,
+            true,
+        )
+        .unwrap_err();
+        assert!(matches!(err, MvccError(box ErrorInner::KeyIsLocked(_))));
     }
 }

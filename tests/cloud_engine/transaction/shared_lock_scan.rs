@@ -14,11 +14,16 @@ use kvengine::{
 };
 use kvenginepb::{ChangeSet as PbChangeSet, Properties, Snapshot};
 use kvproto::kvrpcpb::Op;
+use rfstore::store::RegionSnapshot;
 use security::SecurityManager;
 use tempfile::TempDir;
-use tikv::storage::mvcc::CloudReader;
+use tikv::storage::{
+    mvcc::CloudReader,
+    txn::{CloudDeltaScanner, CloudStore, Store, TxnEntryScanner},
+};
+use tikv_kv::Statistics;
 use tikv_util::Either;
-use txn_types::{Key, Lock, LockType, SharedLocks, TimeStamp};
+use txn_types::{Key, Lock, LockType, SharedLocks, TimeStamp, TsSet};
 
 struct EmptyMetaIter {
     engine_id: u64,
@@ -239,4 +244,56 @@ fn test_cloud_reader_scan_lock_limit_counts_shared_holders() {
         Either::Right(shared_locks) => assert_eq!(shared_locks.len(), 2),
         Either::Left(lock) => panic!("expected shared locks, got {:?}", lock),
     }
+}
+
+#[test]
+fn test_cloud_store_shared_lock_wrapper_is_read_compatible() {
+    let (engine, _tmp_dir) = open_test_engine();
+    let shard_id = 1;
+    engine
+        .ingest(
+            kvengine::ChangeSet::new(make_single_shard_changeset(shard_id, 1)),
+            true,
+        )
+        .unwrap();
+
+    let raw_key = b"k_shared_cloud_store".to_vec();
+    let shared_locks = make_shared_locks(&[5, 7]);
+    write_lock_values(
+        &engine,
+        shard_id,
+        &[(raw_key.clone(), shared_locks.to_bytes())],
+    );
+
+    let snapshot = engine.get_snap_access(shard_id).unwrap();
+    let region_snapshot = RegionSnapshot::from_snapshot(snapshot, None, None);
+    let store = CloudStore::new(region_snapshot, u64::MAX, TsSet::Empty, false);
+
+    let mut statistics = Statistics::default();
+    let value = store
+        .get(&Key::from_raw(&raw_key), &mut statistics)
+        .unwrap();
+    assert_eq!(value, None);
+    store.check_locks_in_range(&[], &[0xFF]).unwrap();
+}
+
+#[test]
+fn test_cloud_delta_scanner_skips_shared_lock_wrapper() {
+    let (engine, _tmp_dir) = open_test_engine();
+    let shard_id = 1;
+    engine
+        .ingest(
+            kvengine::ChangeSet::new(make_single_shard_changeset(shard_id, 1)),
+            true,
+        )
+        .unwrap();
+
+    let raw_key = b"k_shared_delta".to_vec();
+    let shared_locks = make_shared_locks(&[11, 12]);
+    write_lock_values(&engine, shard_id, &[(raw_key, shared_locks.to_bytes())]);
+
+    let snapshot = engine.get_snap_access(shard_id).unwrap();
+    let mut scanner = CloudDeltaScanner::new(snapshot, 0, None, None, false);
+    scanner.init().unwrap();
+    assert!(scanner.next_entry().unwrap().is_none());
 }

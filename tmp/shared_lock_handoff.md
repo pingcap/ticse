@@ -137,6 +137,9 @@ generic "txn modifies" escape hatch.
 - The versioned compact `Commit` payload is not safe for mixed-version peers.
   Shared-lock rollout therefore depends on a cluster-version / feature-gate
   mechanism and must stay disabled until the cluster upgrade is complete.
+- The code now also carries inline comments at the version-1 compact-commit
+  builder / decoder sites to reinforce that rolling upgrade remains unsupported
+  until the feature gate is allowed to turn on cluster-wide.
 - Shared lock lifecycle is holder-based:
   - commit or rollback only the holder for the current `start_ts`
   - keep the remaining holders on the key

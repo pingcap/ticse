@@ -575,11 +575,12 @@ impl WaiterManager {
                 continue;
             }
 
-            if let Some((previous_wait_info, diag_ctx)) = previous_wait_info {
-                self.detector_scheduler
-                    .clean_up_wait_for(event.start_ts, previous_wait_info);
-                self.detector_scheduler
-                    .detect(event.start_ts, event.wait_info, diag_ctx);
+            if let Some((_previous_wait_info, _diag_ctx)) = previous_wait_info {
+                // Cloud engine currently rejects allow_lock_with_conflict, so
+                // all surviving waiters here are legacy waiters. Upstream only
+                // re-runs deadlock detection for resumable waiters whose
+                // wait-for edges can change after an update, so skip the
+                // cleanup/re-detect churn in this fork.
             }
         }
     }
