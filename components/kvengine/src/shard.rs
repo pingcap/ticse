@@ -2264,19 +2264,40 @@ impl Shard {
         self.is_active() && self.get_initial_flushed()
     }
 
+    pub(crate) fn slice_lock_txn_files_for_child(
+        &self,
+        parent_lock_txn_files: &[TxnFile],
+    ) -> (Vec<TxnFile>, Vec<TxnFileRef>) {
+        let mut child_lock_txn_files = Vec::new();
+        let mut child_lock_refs = Vec::new();
+        for txn_file in parent_lock_txn_files {
+            if let Some(child_file) = txn_file.slice_file_for_child(
+                self.id,
+                self.ver,
+                self.inner_start(),
+                self.inner_end(),
+            ) {
+                child_lock_refs.push(child_file.to_txn_file_ref(None).unwrap());
+                child_lock_txn_files.push(child_file);
+                continue;
+            }
+            if let Some(child_ref) =
+                txn_file.slice_for_child(self.ver, self.inner_start(), self.inner_end())
+            {
+                child_lock_refs.push(child_ref);
+            }
+        }
+        (child_lock_txn_files, child_lock_refs)
+    }
+
     pub fn add_parent_data(&self, parent: Arc<Shard>) {
         let shard_data = self.get_data();
         let parent_data = parent.get_data();
 
         let mem_tbls = self.split_mem_tables(&parent_data.mem_tbls);
-        let lock_txn_files = parent_data
-            .lock_txn_files
-            .iter()
-            .filter_map(|txn_file| {
-                txn_file.slice_for_child(self.id, self.ver, self.inner_start(), self.inner_end())
-            })
-            .collect::<Vec<_>>();
-        self.rewrite_lock_txn_file_refs(&lock_txn_files);
+        let (lock_txn_files, lock_txn_file_refs) =
+            self.slice_lock_txn_files_for_child(&parent_data.lock_txn_files);
+        self.rewrite_lock_txn_file_refs(&lock_txn_file_refs);
         self.rewrite_split_mem_table_properties(&mem_tbls);
         let mem_tbl_vers: Vec<SnapVersion> =
             mem_tbls.iter().map(|tbl| tbl.get_snap_version()).collect();
@@ -2326,12 +2347,11 @@ impl Shard {
         }
     }
 
-    pub(crate) fn rewrite_lock_txn_file_refs(&self, lock_txn_files: &[TxnFile]) {
+    pub(crate) fn rewrite_lock_txn_file_refs(&self, lock_txn_file_refs: &[TxnFileRef]) {
         let prop = self.get_property(TXN_FILE_REF);
         let had_prop = prop.is_some();
         let mut prop = TxnFileRefPropertyHelper::from_property(prop).unwrap();
-        prop.add_split_cleanup_tombstones(lock_txn_files);
-        prop.rewrite_lock_txn_file_refs(lock_txn_files);
+        prop.rewrite_lock_txn_file_refs(lock_txn_file_refs);
         let prop = prop.marshall();
         if had_prop || !prop.is_empty() {
             self.set_property(TXN_FILE_REF, &prop);

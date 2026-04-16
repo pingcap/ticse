@@ -450,41 +450,44 @@ impl TxnFileRefPropertyHelper {
         self.txn_file_refs.set_txn_file_refs(refs.into());
     }
 
-    pub fn add_split_cleanup_tombstones(&mut self, lock_txn_files: &[TxnFile]) {
-        let live_start_tss = lock_txn_files
+    // Replace the lock-side `TXN_FILE_REF` entries with the child refs that were
+    // already prepared by split/recovery.
+    //
+    // `child_lock_refs` may contain either live lock refs or split-cleanup
+    // tombstones. Tombstones for real txn-files are decided earlier when
+    // `TxnFile::slice_for_child` sees that the child range overlaps the parent
+    // txn-file but contains no KV in that narrowed range.
+    //
+    // The remaining version-0 check is only for preprocess-only placeholders that
+    // came from `current_txn_file_refs`. Those refs never had a runtime child file,
+    // so if split/recovery did not provide a replacement for them, we must emit a
+    // tombstone here to clean the inherited placeholder deterministically.
+    pub fn rewrite_lock_txn_file_refs(&mut self, child_lock_refs: &[TxnFileRef]) {
+        let mut rewritten_refs = BTreeMap::new();
+        let mut replacement_lock_refs = child_lock_refs
             .iter()
-            .map(|txn_file| txn_file.start_ts())
-            .collect::<BTreeSet<_>>();
-        let mut refs = self.txn_file_refs.take_txn_file_refs().into_vec();
-        let mut tombstone_start_tss = refs
-            .iter()
-            .filter_map(|r| r.is_split_cleanup_tombstone().then_some(r.start_ts))
-            .collect::<BTreeSet<_>>();
-        let new_tombstones = refs
-            .iter()
-            .filter(|r| {
-                r.is_locked()
-                    && r.get_version() == 0
-                    && !live_start_tss.contains(&r.start_ts)
-                    && tombstone_start_tss.insert(r.start_ts)
-            })
-            .map(|r| new_split_cleanup_tombstone(r.start_ts, r.get_shard_ver()))
-            .collect::<Vec<_>>();
-        refs.extend(new_tombstones);
-        refs.sort_unstable_by_key(|r| r.start_ts);
-        self.txn_file_refs.set_txn_file_refs(refs.into());
-    }
-
-    pub fn rewrite_lock_txn_file_refs(&mut self, lock_txn_files: &[TxnFile]) {
-        let mut refs = self.txn_file_refs.take_txn_file_refs().into_vec();
-        refs.retain(|r| !r.is_locked());
-        refs.extend(
-            lock_txn_files
-                .iter()
-                .filter_map(|txn_file| txn_file.to_txn_file_ref(None)),
-        );
-        refs.sort_unstable_by_key(|r| r.start_ts);
-        self.txn_file_refs.set_txn_file_refs(refs.into());
+            .cloned()
+            .map(|txn_file_ref| (txn_file_ref.start_ts, txn_file_ref))
+            .collect::<BTreeMap<_, _>>();
+        for txn_file_ref in self.txn_file_refs.take_txn_file_refs().into_vec() {
+            if txn_file_ref.is_locked() {
+                if txn_file_ref.get_version() == 0 {
+                    replacement_lock_refs
+                        .entry(txn_file_ref.start_ts)
+                        .or_insert_with(|| {
+                            new_split_cleanup_tombstone(
+                                txn_file_ref.start_ts,
+                                txn_file_ref.get_shard_ver(),
+                            )
+                        });
+                }
+                continue;
+            }
+            rewritten_refs.insert(txn_file_ref.start_ts, txn_file_ref);
+        }
+        rewritten_refs.extend(replacement_lock_refs);
+        self.txn_file_refs
+            .set_txn_file_refs(rewritten_refs.into_values().collect::<Vec<_>>().into());
     }
 
     pub fn clear_split_cleanup_tombstones(&mut self) -> BTreeSet<u64> {
@@ -539,7 +542,7 @@ impl TxnFileRefPropertyHelper {
     }
 }
 
-fn new_split_cleanup_tombstone(start_ts: u64, shard_ver: u64) -> TxnFileRef {
+pub(crate) fn new_split_cleanup_tombstone(start_ts: u64, shard_ver: u64) -> TxnFileRef {
     let mut tombstone = TxnFileRef::new();
     tombstone.set_start_ts(start_ts);
     tombstone.set_shard_ver(shard_ver);
@@ -894,6 +897,7 @@ mod tests {
         let mut lock_ref = TxnFileRef::new();
         lock_ref.set_start_ts(10);
         lock_ref.set_lock_val_prefix(b"lock".to_vec());
+        lock_ref.set_version(7);
         lock_ref.set_chunk_ids(vec![11]);
         lock_ref.set_inner_lower_bound(b"a".to_vec());
         lock_ref.set_inner_upper_bound(b"z".to_vec());
@@ -927,7 +931,7 @@ mod tests {
     }
 
     #[test]
-    fn test_txn_file_ref_property_helper_add_split_cleanup_tombstones() {
+    fn test_txn_file_ref_property_helper_rewrite_lock_refs_adds_split_cleanup_tombstones() {
         let kb = KeyBuilder::new(0, "");
         let mut txn_file_refs = kvenginepb::TxnFileRefs::new();
         txn_file_refs
@@ -938,7 +942,6 @@ mod tests {
             .push(build_commit_ref(&kb, 100, 200, 20));
         let mut helper = TxnFileRefPropertyHelper { txn_file_refs };
 
-        helper.add_split_cleanup_tombstones(&[]);
         helper.rewrite_lock_txn_file_refs(&[]);
 
         let refs = helper.txn_file_refs.get_txn_file_refs();
@@ -952,7 +955,29 @@ mod tests {
     }
 
     #[test]
-    fn test_txn_file_ref_property_helper_add_split_cleanup_tombstones_only_for_version_zero() {
+    fn test_txn_file_ref_property_helper_rewrite_lock_refs_keeps_precomputed_tombstones() {
+        let kb = KeyBuilder::new(0, "");
+        let mut txn_file_refs = kvenginepb::TxnFileRefs::new();
+        txn_file_refs
+            .mut_txn_file_refs()
+            .push(build_lock_ref(&kb, 100, 200, 10));
+        txn_file_refs
+            .mut_txn_file_refs()
+            .push(build_commit_ref(&kb, 100, 200, 20));
+        let mut helper = TxnFileRefPropertyHelper { txn_file_refs };
+
+        helper.rewrite_lock_txn_file_refs(&[build_split_cleanup_tombstone_ref(10)]);
+
+        let refs = helper.txn_file_refs.get_txn_file_refs();
+        assert_eq!(refs.len(), 2);
+        assert!(refs[0].is_split_cleanup_tombstone());
+        assert_eq!(refs[0].get_start_ts(), 10);
+        assert_eq!(refs[1].get_start_ts(), 20);
+        assert!(refs[1].is_commit_or_rollback());
+    }
+
+    #[test]
+    fn test_txn_file_ref_property_helper_rewrite_lock_refs_drops_persisted_locks() {
         let kb = KeyBuilder::new(0, "");
         let mut lock_ref = build_lock_ref(&kb, 100, 200, 10);
         lock_ref.set_version(7);
@@ -960,13 +985,10 @@ mod tests {
         txn_file_refs.mut_txn_file_refs().push(lock_ref);
         let mut helper = TxnFileRefPropertyHelper { txn_file_refs };
 
-        helper.add_split_cleanup_tombstones(&[]);
+        helper.rewrite_lock_txn_file_refs(&[]);
 
         let refs = helper.txn_file_refs.get_txn_file_refs();
-        assert_eq!(refs.len(), 1);
-        assert_eq!(refs[0].get_start_ts(), 10);
-        assert!(refs[0].is_locked());
-        assert!(!refs[0].is_split_cleanup_tombstone());
+        assert!(refs.is_empty());
     }
 
     #[test]

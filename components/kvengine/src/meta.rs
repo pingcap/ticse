@@ -118,7 +118,6 @@ impl fmt::Display for ShardMeta {
             .field("columnar_l2_snap_version", &self.columnar_l2_snap_version)
             .field("current_txn_file_refs", &self.current_txn_file_refs.len())
             .field("txn_file_ref_seq", &self.txn_file_ref_seq)
-            .field("txn_file_locks", &self.current_txn_file_lock_count())
             .finish()
     }
 }
