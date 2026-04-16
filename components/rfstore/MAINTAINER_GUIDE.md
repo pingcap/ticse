@@ -617,8 +617,7 @@ Interaction with split and merge.
 - Split request paths stay side-effect free for active resolve: they still deny
   split immediately and `validate_split_region` still returns `KeyErrors`.
 - Active-resolve config now lives under the
-  `txn_file_lock_active_resolve` submodule with `threshold`,
-  `concurrency`, and `rate_limit`.
+  `txn_file_lock_active_resolve` submodule with `threshold` and `concurrency`.
 - A threshold value of `0` disables active resolve entirely; non-zero means
   active resolve is enabled online without restarting the worker.
 - Execution concurrency is controlled by
@@ -628,8 +627,6 @@ Interaction with split and merge.
 - There is no post-attempt cooldown. Once an attempt exits, the region returns
   to `Ready` immediately and may be retried on the next maintenance tick if the
   lock is still present and still old enough.
-- `txn_file_lock_active_resolve.rate_limit` is kept only as a deprecated,
-  ignored compatibility field for static and online config.
 - Concurrency decreases do not cancel already running tasks. A shared semaphore
   retires idle permits immediately and records shrink debt for permits that must
   be retired when current tasks finish.
@@ -1007,8 +1004,6 @@ Split and merge behavior.
 - `txn_file_lock_active_resolve.concurrency` caps how many active resolve tasks
   may execute concurrently on one store; the default is `4` and it is online
   configurable with validation `>= 1`.
-- `txn_file_lock_active_resolve.rate_limit` is deprecated and ignored. It is
-  kept only for compatibility with existing config snapshots and online updates.
 
 Peer idling.
 - `peer_idle_duration` determines when peers move to the idle worker.

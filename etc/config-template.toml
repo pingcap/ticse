@@ -511,10 +511,6 @@
 ## Maximum concurrent active-resolve tasks on this store.
 # concurrency = 4
 
-## Minimum interval between completed resolve attempts for the same region. Set
-## to "0s" to disable cooldown while keeping active resolve enabled.
-# rate-limit = "10s"
-
 [coprocessor]
 ## When it is set to `true`, TiKV will try to split a Region with table prefix if that Region
 ## crosses tables.
