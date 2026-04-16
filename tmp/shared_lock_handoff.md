@@ -1,6 +1,6 @@
 # Shared Lock Handoff
 
-Last updated: 2026-04-15
+Last updated: 2026-04-16
 
 This file is the short restart note for a fresh Codex or Claude session.
 Read this first, then use `tmp/shared_lock_progress.md` for the full log and
@@ -10,8 +10,9 @@ Read this first, then use `tmp/shared_lock_progress.md` for the full log and
 
 - Repo: `/home/ywxk/src/cloud-storage-engine`
 - Branch: `cfzjywxk/shared_lock`
-- `HEAD` now contains the Phase 7 secondary-consumer commit on
-  `cfzjywxk/shared_lock`.
+- `HEAD` now contains the review-regression fix commit on
+  `cfzjywxk/shared_lock`:
+  - `050fb0327` `storage: fix shared-lock review regressions`
 - Remote backup branch:
   - `origin/cfzjywxk/shared_lock`
 - `dev` still points at:
@@ -29,6 +30,8 @@ Read this first, then use `tmp/shared_lock_progress.md` for the full log and
 - Phase 7 secondary-consumer work is now finished on this branch together with
   the follow-up review polish for cloud-only `native_br` comments and handoff
   docs.
+- The accepted review-regression fixes are also committed locally:
+  - `050fb0327` `storage: fix shared-lock review regressions`
 
 ## What Is Already Implemented
 
@@ -85,6 +88,16 @@ Read this first, then use `tmp/shared_lock_progress.md` for the full log and
   - targeted command/apply/cloud tests covering `CheckSecondaryLocks`,
     `TxnHeartBeat`, cleanup, pessimistic rollback, shared-lock custom-log
     replay, and mixed delete-primary + shared-secondary commit/resolve flows
+- Review-regression fix `050fb0327` includes:
+  - shared-lock-aware parsing for CloudStore point gets and range lock scans
+  - CloudDeltaScanner filtering for shared-lock wrappers
+  - shrink-only rejection when a new holder tries to join a draining shared
+    lock wrapper
+  - common backup-ts / `min_commit_ts` validation for shared-lock commits
+  - no extra deadlock re-detection churn for legacy waiter updates, because
+    cloud engine rejects fair locking
+  - code comments at version-1 compact-commit builder / decoder sites for the
+    no-rolling-upgrade-use requirement
 
 ## Settled Phase 3 Design
 
@@ -129,6 +142,16 @@ Current naming / ownership expectation:
 
 These types are intentionally tied to the shared-lock feature. They are not a
 generic "txn modifies" escape hatch.
+
+## Non-Negotiable Assumptions
+
+- Shared-lock transactions must not use async commit; the command path rejects
+  this shape, and 1PC remains rejected too.
+- Shared-lock transactions must not use fair locking /
+  `allow_lock_with_conflict`.
+- Shared-lock traffic must not be used during rolling upgrade. A
+  cluster-version / feature-gate mechanism must keep it disabled until every
+  store is upgraded and can decode the new shared-lock-related log shapes.
 
 ## Important Semantic Notes
 
@@ -177,10 +200,15 @@ generic "txn modifies" escape hatch.
 - `cargo test -p resolved_ts shared_lock --lib -- --nocapture`
 - `cargo test -p cdc shared_lock --lib -- --nocapture`
 - `cargo test --package tests --test cloud_engine --features testexport test_restore_keyspace_with_resolve_locks -- --nocapture`
+- `cargo test -p tikv test_shared_lock_commit_respects_min_commit_ts --lib -- --nocapture`
+- `cargo test -p tikv test_shared_lock_acquire_on_shrink_only_wrapper_returns_locked --lib -- --nocapture`
+- `cargo test -p tikv test_waiter_notify --lib -- --nocapture`
+- `cargo test --package tests --test cloud_engine --features testexport test_cloud_store_shared_lock_wrapper_is_read_compatible -- --nocapture`
+- `cargo test --package tests --test cloud_engine --features testexport test_cloud_delta_scanner_skips_shared_lock_wrapper -- --nocapture`
 - `make format`
 - `make clippy`
 
-These all passed on the current Phase 7 worktree.
+These all passed on the current review-regression worktree.
 
 ## Fresh Session Start Order
 
@@ -191,8 +219,8 @@ These all passed on the current Phase 7 worktree.
 2. Run `git status --short`.
 3. Start from `cfzjywxk/shared_lock` / `origin/cfzjywxk/shared_lock`.
 4. Treat Phase 5 / Phase 6 as done unless a new apply/recovery bug is found.
-5. Treat Phase 7 as committed on `cfzjywxk/shared_lock` once the latest local
-   commit is pushed.
+5. Treat Phase 7 and review-regression fixes as committed locally on
+   `cfzjywxk/shared_lock`.
 6. If work continues, start from Phase 8 / additional cloud-only test coverage
    and cleanup.
 

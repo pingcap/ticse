@@ -1,6 +1,6 @@
 # Shared Lock Backport Progress
 
-Last updated: 2026-04-15
+Last updated: 2026-04-16
 
 ## Scope Decisions
 
@@ -13,6 +13,14 @@ Last updated: 2026-04-15
 - This backport currently treats txn-file-related shared-lock work as out of
   scope.
 - `allow_lock_with_conflict` remains unsupported in cloud engine.
+- Non-negotiable shared-lock assumptions:
+  - shared-lock transactions must not use async commit; the command path
+    rejects this shape, and 1PC remains rejected too
+  - shared-lock transactions must not use fair locking /
+    `allow_lock_with_conflict`
+  - shared-lock traffic must remain disabled during rolling upgrade; the
+    cluster-version / feature-gate mechanism may only enable it after every
+    store is upgraded
 
 ## Current Status
 
@@ -85,6 +93,16 @@ Last updated: 2026-04-15
     - explicit txn-file note that shared-lock txn-file parsing stays out of
       scope unless the raw `Lock::parse(...)` site is upgraded to
       `parse_lock(...)` + `Either` dispatch
+- The accepted code-review regressions are fixed and committed locally:
+  - commit: `050fb0327`
+  - message: `storage: fix shared-lock review regressions`
+  - CloudStore point/range reads now use shared-lock-aware lock parsing
+  - CloudDeltaScanner skips shared-lock wrappers
+  - new shared-lock holders are rejected on shrink-only wrappers
+  - shared-lock commits now pass through the common backup-ts /
+    `min_commit_ts` validation
+  - legacy waiter updates avoid unnecessary deadlock re-detection because cloud
+    engine rejects fair locking
 - The next substantive work, if any, is Phase 8 / additional cloud-only test
   coverage and cleanup.
 
@@ -120,6 +138,12 @@ Last updated: 2026-04-15
   - inline code comments now mark the version-1 compact-commit builder /
     decoder sites so this constraint is visible without reading only the handoff
     notes
+- Non-negotiable assumptions for this branch:
+  - shared-lock transactions do not use async commit
+  - shared-lock transactions do not use fair locking /
+    `allow_lock_with_conflict`
+  - shared-lock traffic stays behind the feature gate until rolling upgrade is
+    complete and all stores can decode the new shared-lock-related log shapes
 - Fair-locking / `allow_lock_with_conflict` / resumed pessimistic-lock handling
   remains out of scope on cloud engine.
 - For cloud engine, treat `src/storage/mvcc/reader/cloud_reader.rs` as the
@@ -132,6 +156,8 @@ Last updated: 2026-04-15
 ## Current Checkpoint
 
 - Current working branch: `cfzjywxk/shared_lock`
+- Current HEAD / review-regression fix: `050fb0327`
+  - message: `storage: fix shared-lock review regressions`
 - Current Phase 4 commit: `7f73a6f30`
   - message: `storage: backport shared lock phase 4 wait semantics`
 - Previous Phase 3 commit: `1b39e4d81`
@@ -147,15 +173,20 @@ Last updated: 2026-04-15
 - `tmp/shared_lock_behavior_matrix.md` records the current upstream-vs-cloud
   behavior matrix and the remaining future-risk boundaries.
 - Phase 5 / Phase 6 are complete on this branch.
-- If we continue the backport, the next substantive work is Phase 7 / secondary
-  consumers.
+- Phase 7 secondary consumers are complete on this branch.
+- If we continue the backport, the next substantive work is Phase 8 /
+  additional cloud-only test coverage and cleanup.
 
 ## Next Agent Start Here
 
 Before changing code, keep these boundaries in mind:
 
 - Do not revisit txn-file compatibility.
+- Do not allow shared-lock transactions to use async commit.
 - Do not enable `allow_lock_with_conflict`.
+- Do not enable fair locking for shared-lock transactions.
+- Do not enable shared-lock traffic during rolling upgrade; keep it behind the
+  feature gate until all stores are upgraded.
 - Do not migrate upstream RocksDB/raftstore/raftstore-v2-only tests.
 - Do not redo the cloud apply/custom-log fallback from Phase 3. That part is
   already implemented in the current worktree.
@@ -198,6 +229,11 @@ Recommended validation if Phase 5 / 6 are revisited:
 
 ## Recent Validation
 
+- `cargo test -p tikv test_shared_lock_commit_respects_min_commit_ts --lib -- --nocapture`
+- `cargo test -p tikv test_shared_lock_acquire_on_shrink_only_wrapper_returns_locked --lib -- --nocapture`
+- `cargo test -p tikv test_waiter_notify --lib -- --nocapture`
+- `cargo test --package tests --test cloud_engine --features testexport test_cloud_store_shared_lock_wrapper_is_read_compatible -- --nocapture`
+- `cargo test --package tests --test cloud_engine --features testexport test_cloud_delta_scanner_skips_shared_lock_wrapper -- --nocapture`
 - `cargo test -p cloud_server test_non_shared_commit_keeps_compact_commit_log -- --nocapture`
 - `cargo test -p cloud_server test_stale_pessimistic_commit_uses_versioned_commit_log -- --nocapture`
 - `cargo test -p cloud_server test_mixed_commit_with_stale_pessimistic_lock_uses_versioned_commit_log -- --nocapture`
