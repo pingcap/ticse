@@ -81,15 +81,16 @@ fn test_gc_safe_point_passing_to_compaction() {
         assert_eq!(gc_state.gc_safe_point, gc_safe_point.into());
     }
 
-    // Wait for store tick to update the GC safe poitns.
-    std::thread::sleep(
-        cluster
-            .get_node_config(node_ids[0])
-            .raft_store
-            .raft_base_tick_interval
-            .0
-            * 2,
-    );
+    let gc_state_propagation_wait = cluster
+        .get_node_config(node_ids[0])
+        .raft_store
+        .raft_base_tick_interval
+        .0
+        * 2;
+
+    // Wait for the first store tick to start WatchGCStates and load its initial
+    // snapshot into kvengine's GC-state cache.
+    std::thread::sleep(gc_state_propagation_wait);
 
     fail::cfg("trigger_major_compaction_no_skip_on_empty", "return").unwrap();
 
@@ -143,6 +144,24 @@ fn test_gc_safe_point_passing_to_compaction() {
         &node_ids,
         ks3_region,
         10007,
+        Duration::from_secs(5),
+    );
+
+    // Advance one keyspace again after the watcher is already established, and
+    // verify a later compaction uses the incrementally updated GC safe point.
+    let watched_keyspace_id = keyspace_ids[0];
+    block_on(pd_client.advance_txn_safe_point(watched_keyspace_id, 10010.into())).unwrap();
+    block_on(pd_client.advance_gc_safe_point(watched_keyspace_id, 10009.into())).unwrap();
+
+    // Wait for the active watch stream to observe the incremental update.
+    std::thread::sleep(gc_state_propagation_wait);
+
+    request_major_compaction(&runtime, &pd_client, watched_keyspace_id);
+    wait_max_used_gc_safe_point(
+        &cluster,
+        &node_ids,
+        ks1_region,
+        10009,
         Duration::from_secs(5),
     );
 

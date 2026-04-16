@@ -1772,7 +1772,7 @@ mod tests {
     }
 
     #[test]
-    fn test_decode_watch_gc_states_response_preserves_gc_barriers() {
+    fn test_decode_watch_gc_states_response() {
         let mut resp = new_watch_gc_states_response();
         let gc_states =
             decode_watch_gc_states_response(&mut resp, false, Instant::now_coarse()).unwrap();
@@ -1784,10 +1784,7 @@ mod tests {
         assert_eq!(gc_barriers[0].barrier_id, "barrier-1");
         assert_eq!(gc_barriers[0].barrier_ts, 39.into());
         assert_eq!(gc_barriers[0].ttl, Some(Duration::from_secs(60)));
-    }
 
-    #[test]
-    fn test_decode_watch_gc_states_response_excludes_gc_barriers() {
         let mut resp = new_watch_gc_states_response();
         let gc_states =
             decode_watch_gc_states_response(&mut resp, true, Instant::now_coarse()).unwrap();
