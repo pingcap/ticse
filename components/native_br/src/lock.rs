@@ -15,7 +15,7 @@ use tikv::storage::{
     kv::WriteData,
     mvcc::{CloudReader, Key, MvccTxn, TxnCommitRecord, WriteType},
 };
-use tikv_util::{box_err, debug, info, txn_info, warn};
+use tikv_util::{box_err, debug, info, warn};
 use tokio::sync::{Mutex, OwnedMutexGuard, RwLock};
 use txn_types::{Lock, LockType, ReqType, TimeStamp};
 
@@ -279,8 +279,7 @@ impl LockResolver {
                 lock.min_commit_ts
             ));
         }
-        txn_info!(trace_event::types::Category::WriteDetails,
-            "native_br resolve_lock committing transaction";
+        info!("native_br resolve_lock committing transaction";
             "key" => %key,
             "start_ts" => lock.ts,
             "commit_ts" => commit_ts,
@@ -312,8 +311,7 @@ impl LockResolver {
     }
 
     fn rollback(tag: &str, txn: &mut MvccTxn, key: Key, lock: &Lock) -> Result<()> {
-        txn_info!(trace_event::types::Category::WriteDetails,
-            "native_br resolve_lock rolling back transaction";
+        info!("native_br resolve_lock rolling back transaction";
             "key" => %key,
             "start_ts" => lock.ts,
             "lock_type" => ?lock.lock_type,
@@ -431,8 +429,7 @@ impl LockResolver {
                 lock.min_commit_ts
             ));
         }
-        txn_info!(trace_event::types::Category::WriteDetails,
-            "native_br resolve_lock committing txn file transaction";
+        info!("native_br resolve_lock committing txn file transaction";
             "start_ts" => lock.ts,
             "commit_ts" => commit_ts,
             "lock_type" => ?lock.lock_type,
@@ -454,8 +451,7 @@ impl LockResolver {
         lock_txn_file: &kvengine::table::TxnFile,
         lock: &Lock,
     ) -> Result<kvenginepb::TxnFileRef> {
-        txn_info!(trace_event::types::Category::WriteDetails,
-            "native_br resolve_lock rolling back txn file transaction";
+        info!("native_br resolve_lock rolling back txn file transaction";
             "start_ts" => lock.ts,
             "lock_type" => ?lock.lock_type,
             "ttl" => lock.ttl,
