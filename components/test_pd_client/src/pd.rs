@@ -2589,6 +2589,31 @@ pub trait KeyspaceInfoProvider: Send + Sync {
 mod tests {
     use super::*;
 
+    fn test_gc_barrier(id: &str) -> txn_types::GcBarrier {
+        txn_types::GcBarrier::new(
+            id.to_owned(),
+            25.into(),
+            Some(Duration::from_secs(60)),
+            Instant::now_coarse(),
+        )
+    }
+
+    fn find_gc_state(gc_states: &[GcState], keyspace_id: u32) -> &GcState {
+        gc_states
+            .iter()
+            .find(|gc_state| gc_state.keyspace_id == keyspace_id)
+            .unwrap()
+    }
+
+    async fn recv_watch_gc_states(
+        rx: &mut tokio::sync::mpsc::UnboundedReceiver<Vec<GcState>>,
+    ) -> Vec<GcState> {
+        tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("watch gc states timeout")
+            .expect("watch gc states stream closed")
+    }
+
     #[test]
     fn test_scan_regions() {
         let mut cluster = PdCluster::new(1);
@@ -2840,5 +2865,113 @@ mod tests {
                 .gc_safe_point,
             30.into()
         );
+    }
+
+    #[tokio::test]
+    async fn test_watch_gc_states_reports_gc_barrier_changes() {
+        let pd_client = Arc::new(TestPdClient::new(1, false));
+        pd_client.set_bootstrap(true);
+
+        {
+            let mut cluster = pd_client.cluster.wl();
+            cluster
+                .advance_txn_safe_point(NULL_KEYSPACE_ID, 30.into())
+                .unwrap();
+            cluster
+                .advance_gc_safe_point(NULL_KEYSPACE_ID, 20.into())
+                .unwrap();
+            cluster.mut_gc_state(NULL_KEYSPACE_ID).unwrap().gc_barriers =
+                Some(vec![test_gc_barrier("barrier-1")]);
+        }
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let watch_client = Arc::clone(&pd_client);
+        let watch_task = tokio::spawn(async move {
+            watch_client
+                .watch_gc_states(
+                    false,
+                    false,
+                    Arc::new(move |gc_states| {
+                        assert!(tx.send(gc_states).is_ok());
+                    }),
+                )
+                .await
+                .unwrap();
+        });
+
+        let initial_gc_states = recv_watch_gc_states(&mut rx).await;
+        let initial_gc_state = find_gc_state(&initial_gc_states, NULL_KEYSPACE_ID);
+        assert_eq!(
+            initial_gc_state.gc_barriers.as_ref().unwrap()[0].barrier_id,
+            "barrier-1"
+        );
+
+        {
+            let mut cluster = pd_client.cluster.wl();
+            cluster.mut_gc_state(NULL_KEYSPACE_ID).unwrap().gc_barriers =
+                Some(vec![test_gc_barrier("barrier-2")]);
+        }
+
+        let updated_gc_states = recv_watch_gc_states(&mut rx).await;
+        let updated_gc_state = find_gc_state(&updated_gc_states, NULL_KEYSPACE_ID);
+        assert_eq!(
+            updated_gc_state.gc_barriers.as_ref().unwrap()[0].barrier_id,
+            "barrier-2"
+        );
+
+        watch_task.abort();
+        let _ = watch_task.await;
+    }
+
+    #[tokio::test]
+    async fn test_watch_gc_states_excludes_gc_barriers() {
+        let pd_client = Arc::new(TestPdClient::new(1, false));
+        pd_client.set_bootstrap(true);
+
+        {
+            let mut cluster = pd_client.cluster.wl();
+            cluster
+                .advance_txn_safe_point(NULL_KEYSPACE_ID, 30.into())
+                .unwrap();
+            cluster
+                .advance_gc_safe_point(NULL_KEYSPACE_ID, 20.into())
+                .unwrap();
+            cluster.mut_gc_state(NULL_KEYSPACE_ID).unwrap().gc_barriers =
+                Some(vec![test_gc_barrier("barrier-1")]);
+        }
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let watch_client = Arc::clone(&pd_client);
+        let watch_task = tokio::spawn(async move {
+            watch_client
+                .watch_gc_states(
+                    false,
+                    true,
+                    Arc::new(move |gc_states| {
+                        assert!(tx.send(gc_states).is_ok());
+                    }),
+                )
+                .await
+                .unwrap();
+        });
+
+        let initial_gc_states = recv_watch_gc_states(&mut rx).await;
+        let initial_gc_state = find_gc_state(&initial_gc_states, NULL_KEYSPACE_ID);
+        assert!(initial_gc_state.gc_barriers.is_none());
+
+        {
+            let mut cluster = pd_client.cluster.wl();
+            cluster.mut_gc_state(NULL_KEYSPACE_ID).unwrap().gc_barriers =
+                Some(vec![test_gc_barrier("barrier-2")]);
+        }
+
+        assert!(
+            tokio::time::timeout(GC_STATE_WATCH_POLL_INTERVAL * 3, rx.recv())
+                .await
+                .is_err()
+        );
+
+        watch_task.abort();
+        let _ = watch_task.await;
     }
 }

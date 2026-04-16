@@ -408,19 +408,9 @@ impl RpcClient {
     ) -> Result<()> {
         while let Some(result) = stream.next().await {
             let mut resp = result?;
-            check_resp_header(resp.get_header())?;
             let fetch_time = Instant::now_coarse();
-            let gc_states = resp
-                .take_gc_states()
-                .into_iter()
-                .map(|gc_state| {
-                    if exclude_gc_barriers {
-                        txn_types::GcState::from_pb_no_gc_barrier(gc_state, fetch_time)
-                    } else {
-                        txn_types::GcState::from_pb(gc_state, fetch_time)
-                    }
-                })
-                .collect::<Vec<_>>();
+            let gc_states =
+                decode_watch_gc_states_response(&mut resp, exclude_gc_barriers, fetch_time)?;
             if !gc_states.is_empty() {
                 on_update(gc_states);
             }
@@ -493,6 +483,25 @@ impl fmt::Debug for RpcClient {
             .field("leader", &self.get_leader())
             .finish()
     }
+}
+
+fn decode_watch_gc_states_response(
+    resp: &mut WatchGcStatesResponse,
+    exclude_gc_barriers: bool,
+    fetch_time: Instant,
+) -> Result<Vec<txn_types::GcState>> {
+    check_resp_header(resp.get_header())?;
+    Ok(resp
+        .take_gc_states()
+        .into_iter()
+        .map(|gc_state| {
+            if exclude_gc_barriers {
+                txn_types::GcState::from_pb_no_gc_barrier(gc_state, fetch_time)
+            } else {
+                txn_types::GcState::from_pb(gc_state, fetch_time)
+            }
+        })
+        .collect())
 }
 
 #[async_trait]
@@ -1736,5 +1745,55 @@ impl PdClient for RpcClient {
     /// Note: BucketStat.meta.sizes is empty.
     fn get_buckets(&self, region_id: u64) -> Option<BucketStat> {
         block_on(self.get_buckets_async(region_id)).unwrap()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use txn_types::NULL_KEYSPACE_ID;
+
+    use super::*;
+
+    fn new_watch_gc_states_response() -> WatchGcStatesResponse {
+        let mut resp = WatchGcStatesResponse::default();
+        let mut gc_state = pdpb::GcState::default();
+        gc_state.set_is_keyspace_level_gc(false);
+        gc_state.set_gc_safe_point(42);
+        gc_state.set_txn_safe_point(40);
+
+        let mut gc_barrier = pdpb::GcBarrierInfo::default();
+        gc_barrier.set_barrier_id("barrier-1".to_owned());
+        gc_barrier.set_barrier_ts(39);
+        gc_barrier.set_ttl_seconds(60);
+        gc_state.set_gc_barriers(vec![gc_barrier].into());
+
+        resp.set_gc_states(vec![gc_state].into());
+        resp
+    }
+
+    #[test]
+    fn test_decode_watch_gc_states_response_preserves_gc_barriers() {
+        let mut resp = new_watch_gc_states_response();
+        let gc_states =
+            decode_watch_gc_states_response(&mut resp, false, Instant::now_coarse()).unwrap();
+        assert_eq!(gc_states.len(), 1);
+        let gc_state = &gc_states[0];
+        assert_eq!(gc_state.keyspace_id, NULL_KEYSPACE_ID);
+        let gc_barriers = gc_state.gc_barriers.as_ref().unwrap();
+        assert_eq!(gc_barriers.len(), 1);
+        assert_eq!(gc_barriers[0].barrier_id, "barrier-1");
+        assert_eq!(gc_barriers[0].barrier_ts, 39.into());
+        assert_eq!(gc_barriers[0].ttl, Some(Duration::from_secs(60)));
+    }
+
+    #[test]
+    fn test_decode_watch_gc_states_response_excludes_gc_barriers() {
+        let mut resp = new_watch_gc_states_response();
+        let gc_states =
+            decode_watch_gc_states_response(&mut resp, true, Instant::now_coarse()).unwrap();
+        assert_eq!(gc_states.len(), 1);
+        let gc_state = &gc_states[0];
+        assert_eq!(gc_state.keyspace_id, NULL_KEYSPACE_ID);
+        assert!(gc_state.gc_barriers.is_none());
     }
 }
