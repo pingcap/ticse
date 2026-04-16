@@ -430,7 +430,7 @@ impl LockResolver {
         txn_file_ref.set_start_ts(user_meta.start_ts);
 
         txn_file_ref.set_chunk_ids(lock_txn_file.chunk_ids());
-        txn_file_ref.set_inner_upper_bound(lock_txn_file.lower_bound().to_vec());
+        txn_file_ref.set_inner_lower_bound(lock_txn_file.lower_bound().to_vec());
         txn_file_ref.set_inner_upper_bound(lock_txn_file.upper_bound().to_vec());
         Ok(txn_file_ref)
     }
