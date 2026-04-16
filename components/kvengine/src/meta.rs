@@ -84,7 +84,7 @@ pub struct ShardMeta {
     /// Recover process:
     ///
     /// * On restart: recover from shard after kvengine is recovered. See
-    ///   `ShardMeta::recover_txn_file_locks_from_kv`.
+    ///   `ShardMeta::recover_current_txn_file_refs_from_kv`.
     ///
     /// * On restore from snapshot: replay raft logs from snapshot index
     ///   (instead of meta.seq). See `PeerStorage::restore_snapshot`.
@@ -92,7 +92,10 @@ pub struct ShardMeta {
     /// * On restore from backup: replay raft logs from applied index (instead
     ///   of preprocessed index). See `BackupCluster::preprocess_shard`.
     pub(crate) current_txn_file_refs: BTreeMap<u64 /* start_ts */, TxnFileRef>,
-    pub(crate) txn_file_locks: TxnFileLocks,
+    /// Monotonic log index of the latest logical txn-file-ref update. This can
+    /// be ahead of `data_sequence` while preprocess-only lock refs or predicted
+    /// commit/rollback refs still live only in memory.
+    pub(crate) txn_file_ref_seq: u64,
 }
 
 impl fmt::Display for ShardMeta {
@@ -114,7 +117,8 @@ impl fmt::Display for ShardMeta {
             .field("vector_indexes", &self.vector_indexes.len())
             .field("columnar_l2_snap_version", &self.columnar_l2_snap_version)
             .field("current_txn_file_refs", &self.current_txn_file_refs.len())
-            .field("txn_file_locks", &self.txn_file_locks.len())
+            .field("txn_file_ref_seq", &self.txn_file_ref_seq)
+            .field("txn_file_locks", &self.current_txn_file_lock_count())
             .finish()
     }
 }
@@ -193,16 +197,23 @@ impl ShardMeta {
             TxnFileRefPropertyHelper::from_property(self.properties.get(TXN_FILE_REF))
                 .unwrap()
                 .into_txn_file_ref_map();
-        self.rebuild_txn_file_locks(self.data_sequence);
+        self.txn_file_ref_seq = self.data_sequence;
 
         debug!(
             "{} rebuild_txn_file_locks_from_properties: {}",
             self.tag(),
-            self.txn_file_locks
+            self.txn_file_locks()
         );
     }
 
-    fn rebuild_txn_file_locks(&mut self, seq: u64) {
+    fn current_txn_file_lock_count(&self) -> usize {
+        self.current_txn_file_refs
+            .values()
+            .filter(|txn_file_ref| txn_file_ref.is_locked())
+            .count()
+    }
+
+    fn build_txn_file_locks(&self) -> TxnFileLocks {
         let locks = self
             .current_txn_file_refs
             .values()
@@ -214,7 +225,7 @@ impl ShardMeta {
                 )
             })
             .collect();
-        self.txn_file_locks = TxnFileLocks::with_seq(seq, locks);
+        TxnFileLocks::with_seq(self.txn_file_ref_seq, locks)
     }
 
     pub fn recover_current_txn_file_refs_from_kv(&mut self, kv: &Engine) {
@@ -887,6 +898,7 @@ impl ShardMeta {
         new_meta.range = self.range.clone();
         new_meta.properties.complement_merge(old_props);
         new_meta.current_txn_file_refs = current_txn_file_refs;
+        new_meta.txn_file_ref_seq = self.txn_file_ref_seq;
         // self.data_sequence may be advanced on raft log gc tick.
         new_meta.data_sequence = std::cmp::max(new_meta.data_sequence, self.data_sequence);
         new_meta.max_ts = std::cmp::max(new_meta.max_ts, self.max_ts);
@@ -1111,7 +1123,7 @@ impl ShardMeta {
             }
         }
         self.current_txn_file_refs = current_txn_file_refs;
-        self.rebuild_txn_file_locks(self.txn_file_locks.seq().max(self.seq));
+        self.txn_file_ref_seq = self.txn_file_ref_seq.max(self.seq);
     }
 
     fn apply_restore_shard(&mut self, cs: &pb::ChangeSet) {
@@ -1981,7 +1993,7 @@ impl ShardMeta {
 
     pub fn merge_txn_file_ref(&mut self, wb_ref: &TxnFileRef, log_index: u64) {
         let tag = self.tag();
-        let current_seq = self.txn_file_locks.seq();
+        let current_seq = self.txn_file_ref_seq;
 
         debug_assert!(
             current_seq < log_index,
@@ -2014,20 +2026,22 @@ impl ShardMeta {
                 self.current_txn_file_refs.keys().collect::<Vec<_>>()
             );
         }
-        self.rebuild_txn_file_locks(log_index);
+        self.txn_file_ref_seq = log_index;
         debug!("{} ShardMeta merge txn file ref", tag;
             "wb_ref" => ?wb_ref,
             "log_index" => log_index,
             "current_txn_file_refs" => self.current_txn_file_refs.len(),
-            "locks" => %self.txn_file_locks);
+            "locks" => %self.txn_file_locks());
     }
 
     pub fn has_txn_file_locks(&self) -> bool {
-        !self.txn_file_locks.is_empty()
+        self.current_txn_file_refs
+            .values()
+            .any(|txn_file_ref| txn_file_ref.is_locked())
     }
 
-    pub fn txn_file_locks(&self) -> &TxnFileLocks {
-        &self.txn_file_locks
+    pub fn txn_file_locks(&self) -> TxnFileLocks {
+        self.build_txn_file_locks()
     }
 
     pub fn recover_current_txn_file_refs_from_shard(&mut self, shard: &Shard) {
@@ -2035,10 +2049,10 @@ impl ShardMeta {
             TxnFileRefPropertyHelper::from_property(shard.get_property(TXN_FILE_REF))
                 .unwrap()
                 .into_txn_file_ref_map();
-        self.rebuild_txn_file_locks(shard.get_write_sequence());
+        self.txn_file_ref_seq = shard.get_write_sequence();
         debug!("{} recover current txn file refs from shard", self.tag();
             "current_txn_file_refs" => self.current_txn_file_refs.len(),
-            "locks" => ?self.txn_file_locks);
+            "locks" => ?self.txn_file_locks());
     }
 
     pub fn collect_files_for_storage_class(
@@ -2623,8 +2637,8 @@ mod tests {
         assert!(meta.current_txn_file_refs.get(&30).unwrap().is_locked());
         assert!(meta.current_txn_file_refs.get(&40).unwrap().is_locked());
         assert!(meta.current_txn_file_refs.get(&50).unwrap().is_locked());
-        assert_eq!(meta.txn_file_locks.seq(), 9);
-        assert_eq!(meta.txn_file_locks.len(), 3);
+        assert_eq!(meta.txn_file_locks().seq(), 9);
+        assert_eq!(meta.txn_file_locks().len(), 3);
     }
 
     #[test]
@@ -2645,6 +2659,8 @@ mod tests {
             meta.current_txn_file_refs.get(&30).unwrap().get_version(),
             0
         );
+        assert_eq!(meta.txn_file_locks().seq(), 13);
+        assert_eq!(meta.txn_file_locks().len(), 1);
     }
 
     #[test]
@@ -2673,7 +2689,7 @@ mod tests {
             meta.current_txn_file_refs.get(&20).unwrap().get_version(),
             111
         );
-        assert_eq!(meta.txn_file_locks.len(), 0);
+        assert_eq!(meta.txn_file_locks().len(), 0);
     }
 
     #[test]
@@ -2729,8 +2745,8 @@ mod tests {
         );
         assert_eq!(meta.current_txn_file_refs.get(&30), None);
         assert!(meta.current_txn_file_refs.get(&40).unwrap().is_locked());
-        assert_eq!(meta.txn_file_locks.seq(), 9);
-        assert_eq!(meta.txn_file_locks.len(), 1);
+        assert_eq!(meta.txn_file_locks().seq(), 9);
+        assert_eq!(meta.txn_file_locks().len(), 1);
 
         let mut persisted_txn_file_refs = pb::TxnFileRefs::new();
         persisted_txn_file_refs

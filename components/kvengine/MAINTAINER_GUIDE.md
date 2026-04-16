@@ -281,8 +281,9 @@ Side effects of switching:
 
 - Txn file refs are stored in the `TXN_FILE_REF` property.
 - Write path loads txn files via TxnChunkManager.
-- `ShardMeta` keeps a deterministic `current_txn_file_refs` map and derives the
-  live lock cache from it.
+- `ShardMeta` keeps a deterministic `current_txn_file_refs` map plus a
+  `txn_file_ref_seq` watermark, and derives the live lock view from them on
+  demand.
 - Split preprocess only carries coarse txn-file bounds plus `chunk_ids`; kvengine
   apply/recovery must load runtime txn files and rewrite child `TXN_FILE_REF`
   after filtering empty or out-of-range chunks.

@@ -617,6 +617,167 @@ fn test_txn_file_split_merge() {
     oss.shutdown();
 }
 
+#[test]
+fn test_txn_file_split_with_live_locks_then_commit() {
+    test_util::init_log_for_test();
+    let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test");
+
+    let node_ids = alloc_node_id_vec(NODES_COUNT);
+    let pd_wrapper = PdWrapper::new_test(1, &SecurityConfig::default(), None);
+    let mut cluster = ServerClusterBuilder::new(node_ids, |_, conf| {
+        conf.dfs = dfs_config.clone();
+    })
+    .pd(pd_wrapper)
+    .build();
+    cluster.start_tikv_workers(alloc_node_id_vec(1), TikvWorkerOptions::default());
+    cluster.wait_region_replicated(&[], 3);
+
+    let gen_key = generate_keyspace_key(KEYSPACE_ID);
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let _enter = rt.enter();
+
+    let mut client = cluster.new_client_opt(ClusterClientOptions {
+        txn_file_max_chunk_size: Some(1024),
+        ..Default::default()
+    });
+    let txn_file_helper = client.txn_file_helper();
+    client.split_keyspace(KEYSPACE_ID);
+    clear_ref_store_range(&mut client, &gen_key, 0..100);
+
+    let (muts, txn_muts) = make_txn_mutations(
+        "split_commit_",
+        0,
+        100,
+        &gen_key,
+        |_| kvrpcpb::Op::Put,
+        TxnWriteMethod::FileBased,
+        txn_file_helper,
+    );
+    let start_ts = client.get_ts();
+    client
+        .kv_prewrite(txn_muts.primary(), None, txn_muts.clone(), start_ts)
+        .unwrap();
+
+    let left_key = gen_key(0);
+    let right_key = gen_key(99);
+    assert_eq!(
+        client.get_region_id(&left_key),
+        client.get_region_id(&right_key)
+    );
+
+    let split_key = split_between_adjacent_keys(&gen_key, 49);
+    client.try_split(&split_key, 5).unwrap();
+    wait_for_region_split(&mut client, &left_key, &right_key, 5);
+
+    let status = client
+        .kv_check_txn_status(
+            &txn_muts.primary(),
+            start_ts,
+            start_ts,
+            start_ts,
+            false,
+            false,
+            false,
+            true,
+        )
+        .unwrap();
+    assert!(!status.has_error(), "resp {:?}", status);
+    assert_eq!(status.get_lock_info().lock_version, start_ts.into_inner());
+
+    let commit_ts = client.get_ts();
+    client
+        .kv_commit(txn_muts, start_ts, commit_ts, false)
+        .unwrap();
+    client.put_kv_in_ref_store(muts);
+    client.verify_data_with_ref_store();
+
+    cluster.stop();
+    oss.shutdown();
+}
+
+#[test]
+fn test_txn_file_pd_split_with_live_locks_then_resolve_rollback() {
+    test_util::init_log_for_test();
+    let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test");
+
+    let node_ids = alloc_node_id_vec(NODES_COUNT);
+    let pd_wrapper = PdWrapper::new_test(1, &SecurityConfig::default(), None);
+    let mut cluster = ServerClusterBuilder::new(node_ids, |_, conf| {
+        conf.dfs = dfs_config.clone();
+    })
+    .pd(pd_wrapper)
+    .build();
+    cluster.start_tikv_workers(alloc_node_id_vec(1), TikvWorkerOptions::default());
+    cluster.wait_region_replicated(&[], 3);
+
+    let gen_key = generate_keyspace_key(KEYSPACE_ID);
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let _enter = rt.enter();
+
+    let mut client = cluster.new_client_opt(ClusterClientOptions {
+        txn_file_max_chunk_size: Some(1024),
+        ..Default::default()
+    });
+    let txn_file_helper = client.txn_file_helper();
+    client.split_keyspace(KEYSPACE_ID);
+    clear_ref_store_range(&mut client, &gen_key, 100..200);
+
+    let (muts, txn_muts) = make_txn_mutations(
+        "split_resolve_",
+        100,
+        200,
+        &gen_key,
+        |_| kvrpcpb::Op::Put,
+        TxnWriteMethod::FileBased,
+        txn_file_helper,
+    );
+    let start_ts = client.get_ts();
+    client
+        .kv_prewrite(txn_muts.primary(), None, txn_muts.clone(), start_ts)
+        .unwrap();
+
+    let left_key = gen_key(100);
+    let right_key = gen_key(199);
+    assert_eq!(
+        client.get_region_id(&left_key),
+        client.get_region_id(&right_key)
+    );
+
+    let split_key = split_between_adjacent_keys(&gen_key, 149);
+    client.try_split_by_pd(&split_key, 5).unwrap();
+    wait_for_region_split(&mut client, &left_key, &right_key, 5);
+
+    let status = client
+        .kv_check_txn_status(
+            &txn_muts.primary(),
+            start_ts,
+            start_ts,
+            start_ts,
+            false,
+            false,
+            false,
+            true,
+        )
+        .unwrap();
+    assert!(!status.has_error(), "resp {:?}", status);
+    assert_eq!(status.get_lock_info().lock_version, start_ts.into_inner());
+
+    client
+        .kv_resolve_lock_for_mutations(start_ts.into_inner(), None, muts.clone(), true)
+        .unwrap();
+    let commit_ts = client.get_ts();
+    let err = client
+        .kv_commit(txn_muts, start_ts, commit_ts, false)
+        .unwrap_err();
+    expect_err_msg(&err, "TxnLockNotFound");
+    client.verify_data_with_ref_store();
+
+    cluster.stop();
+    oss.shutdown();
+}
+
 // Tests for abnormal processes.
 #[rstest]
 #[case::txn_file_small(10, true)]
@@ -1638,6 +1799,46 @@ where
     ))
     .unwrap();
     (mutations, txn_muts)
+}
+
+fn split_between_adjacent_keys<KeyF>(gen_key: &KeyF, left_key_idx: usize) -> Vec<u8>
+where
+    KeyF: Fn(usize) -> Vec<u8>,
+{
+    let mut split_key = gen_key(left_key_idx);
+    split_key.push(0);
+    split_key
+}
+
+fn wait_for_region_split(
+    client: &mut ClusterClient,
+    left_key: &[u8],
+    right_key: &[u8],
+    timeout_secs: usize,
+) {
+    let ok = try_wait(
+        || {
+            client.clear_region_cache();
+            client.get_region_id(left_key) != client.get_region_id(right_key)
+        },
+        timeout_secs,
+    );
+    assert!(
+        ok,
+        "split did not take effect for keys {:?} and {:?}",
+        left_key, right_key
+    );
+}
+
+fn clear_ref_store_range<KeyF>(client: &mut ClusterClient, gen_key: &KeyF, range: Range<usize>)
+where
+    KeyF: Fn(usize) -> Vec<u8>,
+{
+    let guard = client.ref_store();
+    let mut ref_store = guard.lock().unwrap();
+    for i in range {
+        ref_store.del_kv(gen_key(i));
+    }
 }
 
 fn prepare_region_ctx(
