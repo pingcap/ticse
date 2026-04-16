@@ -1,5 +1,6 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
+mod test_pd_worker;
 mod test_peer_fsm;
 mod test_startup_batch;
 
@@ -32,7 +33,7 @@ use crate::{
 
 // Creates new engines (`kvengine` and `rf_engine`) for use in tests.
 pub(crate) fn new_test_engines() -> (Engines, TempDir) {
-    let tmp_dir = test_util::temp_dir("test_node_", true);
+    let tmp_dir = ::test_util::temp_dir("test_node_", true);
     let data_dir = tmp_dir.path();
 
     let mut rfengine_cfg = RfEngineConfig::default();

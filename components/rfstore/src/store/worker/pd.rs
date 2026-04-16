@@ -58,7 +58,7 @@ use schema::schema::StorageClass;
 use tikv_util::{
     GLOBAL_SERVER_READINESS,
     codec::bytes::decode_bytes,
-    debug, error, info,
+    debug, defer, error, info,
     metrics::ThreadInfoStatistics,
     store::QueryStats,
     sys::{SysQuota, disk, thread::StdThreadBuildWrapper},
@@ -817,6 +817,7 @@ pub struct PdRunner {
     fallback_to_legacy_gc_api: Arc<AtomicBool>,
     fallback_to_legacy_gc_api_start_time: Arc<std::sync::atomic::AtomicU64>,
     legacy_gc_api_watch_started: Arc<AtomicBool>,
+    update_gc_safe_point_in_progress: Arc<AtomicBool>,
 
     stats_monitor: StatsMonitor<WrappedScheduler>,
     health_reporter: RfStoreReporter,
@@ -922,6 +923,7 @@ impl PdRunner {
             fallback_to_legacy_gc_api: Arc::new(AtomicBool::new(false)),
             fallback_to_legacy_gc_api_start_time: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             legacy_gc_api_watch_started: Arc::new(AtomicBool::new(false)),
+            update_gc_safe_point_in_progress: Arc::new(AtomicBool::new(false)),
 
             stats_monitor,
             health_reporter,
@@ -1868,8 +1870,18 @@ impl PdRunner {
     }
 
     fn handle_update_gc_safe_point_with_cluster_gc_states(&mut self) {
+        // Avoid multiple concurrent updating process when PD responses slowly.
+        if self
+            .update_gc_safe_point_in_progress
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return;
+        }
+
         let pd_client = self.pd_client.clone();
         let kv = self.kv.clone();
+        let update_gc_safe_point_in_progress_flag = self.update_gc_safe_point_in_progress.clone();
         let fallback_to_legacy_gc_api = self.fallback_to_legacy_gc_api.clone();
         let fallback_to_legacy_gc_api_start_time =
             self.fallback_to_legacy_gc_api_start_time.clone();
@@ -1877,6 +1889,7 @@ impl PdRunner {
         let background_remote = self.background_worker_remote.clone();
         let enable_safe_point_v2 = self.enable_safe_point_v2;
         let f = async move {
+            defer!(update_gc_safe_point_in_progress_flag.store(false, Ordering::SeqCst));
             match pd_client.get_all_keyspaces_gc_states().await {
                 Ok(cluster_gc_states) => {
                     if let Some(gc_safe_point) = cluster_gc_states
@@ -2044,6 +2057,7 @@ impl PdRunner {
             flush_store_inspect_slow_score_metrics(factor, score);
         }
         let id = slow_score_tick_result.tick_id;
+        let ttl = slow_score_tick_result.timeout_threshold;
         let scheduler = self.scheduler.clone();
 
         let inspector = {
@@ -2103,6 +2117,7 @@ impl PdRunner {
         let msg = StoreMsg::LatencyInspect {
             factor,
             send_time: TiInstant::now(),
+            ttl,
             inspector,
         };
         self.router.send_store(msg);

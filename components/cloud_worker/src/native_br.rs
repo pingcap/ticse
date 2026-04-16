@@ -17,6 +17,7 @@ use std::{
 };
 
 use chrono::{DateTime, NaiveDateTime, TimeZone, Utc};
+use cloud_encryption::MasterKey;
 use http::{Method, StatusCode, request::Parts};
 use hyper::{Body, Response};
 use kvengine::dfs::Dfs;
@@ -37,7 +38,7 @@ use pd_client::{PdClient, pd_control::PdControl};
 use serde::Deserialize;
 use tikv::storage::mvcc::TimeStamp;
 use tikv_util::{
-    HandyRwLock,
+    AsyncSafeRuntime, HandyRwLock,
     config::{AbsoluteOrPercentSize, ReadableDuration, ReadableSize},
     debug, error,
     errors::Context as _,
@@ -46,7 +47,6 @@ use tikv_util::{
     time::Instant,
     warn,
 };
-use tokio::runtime::Runtime;
 
 use crate::{
     Config,
@@ -747,7 +747,8 @@ pub(crate) struct BrContext {
     pub pd_client: Arc<dyn PdClient>,
     pub data_dir: PathBuf,
     pub dfs: Arc<dyn Dfs>,
-    pub runtime: Arc<Runtime>,
+    pub runtime: Arc<AsyncSafeRuntime>,
+    pub master_key: MasterKey,
     pub restore_tasks: RwLock<TasksMap>,
     pub keyspace_tasks: RwLock<KeyspacesMap>,
     pub backup_worker: BackupWorker,
@@ -919,6 +920,7 @@ impl BrContext {
             self.pd_client.clone(),
             &self.runtime,
             truncate_ts,
+            Some(self.master_key.clone()),
             progress_reporter,
             self.object_cache.clone(),
             self.limiter.clone(),
@@ -1227,10 +1229,11 @@ pub(crate) struct NativeBrManager {
 
 impl NativeBrManager {
     pub(crate) fn new(
-        runtime: Arc<Runtime>,
+        runtime: Arc<AsyncSafeRuntime>,
         pd_client: Arc<dyn PdClient>,
         dfs: Arc<dyn Dfs>,
         data_dir: PathBuf,
+        master_key: MasterKey,
         config: Config,
     ) -> Self {
         let backup_config = config.to_backup_config();
@@ -1287,6 +1290,7 @@ impl NativeBrManager {
             dfs,
             data_dir,
             runtime,
+            master_key,
             restore_tasks: Default::default(),
             keyspace_tasks: Default::default(),
             backup_worker,
@@ -2059,6 +2063,7 @@ pub mod v1x {
                         Some(pd_control),
                         &br_cx.runtime,
                         truncate_ts.map(|v| v.into_inner()),
+                        Some(br_cx.master_key.clone()),
                         reporter,
                         br_cx.object_cache.clone(),
                         br_cx.limiter.clone(),
@@ -3947,15 +3952,42 @@ mod tests {
         .unwrap_err();
     }
 
-    fn new_test_br_manager(restore_task_ttl: &str) -> (NativeBrManager, tempfile::TempDir) {
-        let thread_pool = Arc::new(
+    #[test]
+    fn test_native_br_manager_stores_master_key_in_context() {
+        let thread_pool = Arc::new(AsyncSafeRuntime::new(
             tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .worker_threads(1)
                 .thread_name("br_manager_test")
                 .build()
                 .unwrap(),
+        ));
+        let file_data = "abcdefgh".to_string().into_bytes();
+        let dfs = Arc::new(new_test_s3fs(&file_data));
+        let temp_dir = tempfile::tempdir().unwrap();
+        let master_key = MasterKey::new(&[9; 32]);
+
+        let manager = NativeBrManager::new(
+            thread_pool,
+            Arc::new(MockPdClient {}),
+            dfs,
+            temp_dir.path().to_path_buf(),
+            master_key.clone(),
+            Config::default(),
         );
+
+        assert_eq!(manager.context.master_key.export(), master_key.export());
+    }
+
+    fn new_test_br_manager(restore_task_ttl: &str) -> (NativeBrManager, tempfile::TempDir) {
+        let thread_pool = Arc::new(AsyncSafeRuntime::new(
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .worker_threads(1)
+                .thread_name("br_manager_test")
+                .build()
+                .unwrap(),
+        ));
 
         let file_data = "abcdefgh".to_string().into_bytes();
         let dfs = Arc::new(new_test_s3fs(&file_data));
@@ -3967,6 +3999,7 @@ mod tests {
                 Arc::new(MockPdClient {}),
                 dfs,
                 temp_dir.path().to_path_buf(),
+                MasterKey::new(&[1; 32]),
                 Config {
                     native_br: NativeBrConfig {
                         restore_task_ttl: ReadableDuration::from_str(restore_task_ttl).unwrap(),

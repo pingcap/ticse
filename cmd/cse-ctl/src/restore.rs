@@ -256,6 +256,7 @@ fn execute_restore_keyspace_impl(
         pd_client,
         &runtime,
         args.truncate_ts,
+        None,
         reporter,
         None,
         limiter,

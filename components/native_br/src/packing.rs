@@ -9,6 +9,7 @@ use std::{
 };
 
 use chrono::Utc;
+use cloud_encryption::MasterKey;
 use futures::{TryStreamExt, stream::FuturesUnordered};
 use kvengine::{
     IdAllocator, TXN_FILE_REF,
@@ -257,6 +258,7 @@ impl PackContext {
             load_all_tables: false,
             override_dfs: Some(Arc::clone(&overlay_fs) as Arc<dyn Dfs>),
             offline_packing: env.offline,
+            master_key: None,
         };
         let cluster = maybe_block_in_place(|| BackupCluster::new_opt(opt))?;
 
@@ -485,6 +487,7 @@ pub struct RestorePackEnv<'a> {
     pub restore_config: RestoreConfig,
     pub data_dir: &'a Path,
     pub truncate_ts: Option<u64>,
+    pub master_key: Option<MasterKey>,
 }
 
 impl RestorePackEnv<'_> {
@@ -505,6 +508,7 @@ impl RestorePackEnv<'_> {
             self.restore_config.clone(),
             self.target_keyspace,
             self.truncate_ts.unwrap_or(packed.backup_ts),
+            self.master_key.clone(),
         )?;
 
         restore_keyspace::prepare_and_restore_cluster(

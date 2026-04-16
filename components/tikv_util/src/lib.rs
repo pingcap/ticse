@@ -809,6 +809,42 @@ impl ServerReadiness {
     }
 }
 
+/// Owns a Tokio runtime whose final drop may happen under async-held state.
+///
+/// When that happens, dropping the runtime inline would panic in Tokio because
+/// runtime shutdown may block. Consume it with `shutdown_background()` instead.
+pub struct AsyncSafeRuntime(Option<tokio::runtime::Runtime>);
+
+impl AsyncSafeRuntime {
+    pub fn new(runtime: tokio::runtime::Runtime) -> Self {
+        Self(Some(runtime))
+    }
+
+    pub fn shutdown_background(mut self) {
+        if let Some(runtime) = self.0.take() {
+            runtime.shutdown_background();
+        }
+    }
+}
+
+impl Deref for AsyncSafeRuntime {
+    type Target = tokio::runtime::Runtime;
+
+    fn deref(&self) -> &Self::Target {
+        self.0
+            .as_ref()
+            .expect("async-safe runtime should exist before drop")
+    }
+}
+
+impl Drop for AsyncSafeRuntime {
+    fn drop(&mut self) {
+        if let Some(runtime) = self.0.take() {
+            runtime.shutdown_background();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::{

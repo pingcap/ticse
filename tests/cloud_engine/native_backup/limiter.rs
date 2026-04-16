@@ -151,6 +151,7 @@ fn test_restore_keyspace_throughput_limit() {
             None,
             &runtime,
             None,
+            None,
             reporter.clone(),
             None,
             Some(limiter),
