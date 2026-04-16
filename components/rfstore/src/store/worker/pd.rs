@@ -313,9 +313,6 @@ fn default_collect_tick_interval() -> Duration {
     DEFAULT_COLLECT_TICK_INTERVAL
 }
 
-/// Max limitation of delayed store_heartbeat.
-const STORE_HEARTBEAT_DELAY_LIMIT: u64 = 5 * 60;
-
 /// Determines the minimal interval for latency inspection ticks based on raft
 /// and kvdb inspection intervals.
 ///
@@ -789,7 +786,6 @@ pub struct PdRunner {
     region_buckets: HashMap<u64, ReportBucket>,
     store_stat: StoreStat,
     store_map: HashMap<u64, bool>,
-    store_heartbeat_interval: Duration,
     is_hb_receiver_scheduled: bool,
     // Records the boot time.
     start_ts: UnixSecs,
@@ -888,7 +884,6 @@ impl PdRunner {
             cluster_id,
             pd_client,
             router,
-            store_heartbeat_interval,
             is_hb_receiver_scheduled: false,
             region_peers: HashMap::default(),
             region_map: Default::default(),
@@ -1233,7 +1228,7 @@ impl PdRunner {
     fn handle_store_heartbeat(
         &mut self,
         mut stats: pdpb::StoreStats,
-        store_info: Option<StoreInfo>,
+        store_info: StoreInfo,
         _send_detailed_report: bool,
     ) {
         let mut report_peers = HashMap::default();
@@ -1264,19 +1259,7 @@ impl PdRunner {
 
         stats = collect_report_read_peer_stats(HOTSPOT_REPORT_CAPACITY, report_peers, stats);
 
-        let (capacity, used_size, available) = if store_info.is_some() {
-            match collect_engine_size(store_info.as_ref()) {
-                Some((capacity, used_size, available)) => (capacity, used_size, available),
-                None => return,
-            }
-        } else {
-            // Use last recorded statistics to report.
-            (
-                self.store_stat.engine_last_capacity_size,
-                self.store_stat.engine_last_used_size,
-                self.store_stat.engine_last_available_size,
-            )
-        };
+        let (capacity, used_size, available) = collect_engine_size();
         if available == 0 {
             warn!("no available space");
         }
@@ -1322,14 +1305,7 @@ impl PdRunner {
         self.store_stat.region_bytes_read.flush();
         self.store_stat.region_keys_read.flush();
 
-        let mut dfs_measure = None;
-        if let Some(store_info) = store_info {
-            // Update the timestap for reporting heratbeat.
-            // If `store_info` is None, the given Task::StoreHeartbeat should be a fake
-            // heartbeat to PD, we won't update the last_report_ts to avoid incorrectly
-            // marking current TiKV node in normal state.
-            self.store_stat.last_report_ts = UnixSecs::now();
-
+        let dfs_measure = {
             let dfs_meter = store_info.rf_engine.dfs_stats().clone();
             let measure = dfs_meter.measure();
             let mut rf_dfs_stat = DfsStatItem::default();
@@ -1339,8 +1315,8 @@ impl PdRunner {
             rf_dfs_stat.set_write_requests(measure.request_count);
             rf_dfs_stat.set_written_bytes(measure.uploaded_bytes);
             stats.mut_dfs().push(rf_dfs_stat);
-            dfs_measure = Some(measure);
-        }
+            measure
+        };
 
         // Set slow score for this node.
         stats.set_slow_score(self.health_reporter.get_disk_slow_score() as u64);
@@ -1359,9 +1335,7 @@ impl PdRunner {
         let f = async move {
             match resp.await {
                 Ok(_resp) => {
-                    if let Some(dfs_measure) = dfs_measure {
-                        dfs_measure.acknowledge();
-                    }
+                    dfs_measure.acknowledge();
 
                     // TODO(x): UpdateReplicationMode
                     // TODO(x): support recovery plan.
@@ -1380,36 +1354,6 @@ impl PdRunner {
             }
         };
         self.remote.spawn(f);
-    }
-
-    /// Force to send a special heartbeat to pd when current store is hung on
-    /// some special circumstances, i.e. disk busy, handler busy and others.
-    fn handle_fake_store_heartbeat(&mut self) {
-        let mut stats = pdpb::StoreStats::default();
-        stats.set_store_id(self.store_id);
-        stats.set_region_count(self.region_peers.len() as u32);
-        stats.set_start_time(self.start_ts.into_inner() as u32);
-
-        // This calling means that the current node cannot report heartbeat in normaly
-        // scheduler. That is, the current node must in `busy` state.
-        stats.set_is_busy(true);
-
-        // We do not need to report store_info, so we just set `None` here.
-        self.handle_store_heartbeat(stats, None, false);
-        warn!("scheduling store_heartbeat timeout, force report store slow score to pd.";
-            "store_id" => self.store_id,
-        );
-    }
-
-    fn is_store_heartbeat_delayed(&self) -> bool {
-        let now = UnixSecs::now();
-        let interval_second = now.into_inner() - self.store_stat.last_report_ts.into_inner();
-        // Only if the `last_report_ts`, that is, the last timestamp of
-        // store_heartbeat, exceeds the interval of store heartbaet but less than
-        // the given limitation, will it trigger a report of fake heartbeat to
-        // make the statistics of slowness percepted by PD timely.
-        (interval_second > self.store_heartbeat_interval.as_secs())
-            && (interval_second <= STORE_HEARTBEAT_DELAY_LIMIT)
     }
 
     fn handle_report_batch_split(&self, regions: Vec<metapb::Region>) {
@@ -1965,29 +1909,19 @@ impl PdRunner {
 
         let inspector = {
             match factor {
-                InspectFactor::RaftDisk => {
-                    // If the last slow_score already reached abnormal state and was delayed for
-                    // reporting by `store-heartbeat` to PD, we should report it here manually as
-                    // a FAKE `store-heartbeat`.
-                    if slow_score_tick_result.should_force_report_slow_store
-                        && self.is_store_heartbeat_delayed()
-                    {
-                        self.handle_fake_store_heartbeat();
-                    }
-                    LatencyInspector::new(
-                        id,
-                        Box::new(move |id, duration| {
-                            flush_store_inspect_disk_duration_metrics(factor, duration.clone());
-                            if let Err(e) = scheduler.schedule(PdTask::UpdateSlowScore {
-                                id,
-                                factor,
-                                duration,
-                            }) {
-                                warn!("schedule pd task failed"; "err" => ?e);
-                            }
-                        }),
-                    )
-                }
+                InspectFactor::RaftDisk => LatencyInspector::new(
+                    id,
+                    Box::new(move |id, duration| {
+                        flush_store_inspect_disk_duration_metrics(factor, duration.clone());
+                        if let Err(e) = scheduler.schedule(PdTask::UpdateSlowScore {
+                            id,
+                            factor,
+                            duration,
+                        }) {
+                            warn!("schedule pd task failed"; "err" => ?e);
+                        }
+                    }),
+                ),
                 InspectFactor::KvDisk => LatencyInspector::new(
                     id,
                     Box::new(move |id, duration| {
@@ -2146,7 +2080,7 @@ impl Runnable for PdRunner {
                 stats,
                 store_info,
                 send_detailed_report,
-            } => self.handle_store_heartbeat(stats, Some(store_info), send_detailed_report),
+            } => self.handle_store_heartbeat(stats, store_info, send_detailed_report),
             PdTask::ReportBatchSplit { regions } => self.handle_report_batch_split(regions),
             PdTask::ValidatePeer { region, peer } => self.handle_validate_peer(region, peer),
             PdTask::ReadStats { read_stats } => self.handle_read_stats(read_stats),
@@ -2230,13 +2164,12 @@ fn calculate_region_cpu_records(
     }
 }
 
-fn collect_engine_size(store_info: Option<&StoreInfo>) -> Option<(u64, u64, u64)> {
-    debug_assert!(store_info.is_some());
-    Some((
+fn collect_engine_size() -> (u64, u64, u64) {
+    (
         disk::get_disk_capacity(),
         disk::get_disk_used_size(),
         disk::get_disk_available_size(),
-    ))
+    )
 }
 
 fn new_change_peer_request(change_type: ConfChangeType, peer: metapb::Peer) -> AdminRequest {
