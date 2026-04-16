@@ -458,10 +458,12 @@ impl TxnFileRefPropertyHelper {
     // `TxnFile::slice_for_child` sees that the child range overlaps the parent
     // txn-file but contains no KV in that narrowed range.
     //
-    // The remaining version-0 check is only for preprocess-only placeholders that
-    // came from `current_txn_file_refs`. Those refs never had a runtime child file,
-    // so if split/recovery did not provide a replacement for them, we must emit a
-    // tombstone here to clean the inherited placeholder deterministically.
+    // Any inherited child lock ref without a replacement is stale for this child.
+    // It may be a preprocess-only placeholder from `current_txn_file_refs`, or a
+    // ref whose narrowed child bounds ended up containing no real KV after we
+    // loaded the parent runtime txn-file. In both cases we keep a cleanup
+    // tombstone so later reconciliation can drop the stale inherited entry
+    // deterministically.
     pub fn rewrite_lock_txn_file_refs(&mut self, child_lock_refs: &[TxnFileRef]) {
         let mut rewritten_refs = BTreeMap::new();
         let mut replacement_lock_refs = child_lock_refs
@@ -471,16 +473,14 @@ impl TxnFileRefPropertyHelper {
             .collect::<BTreeMap<_, _>>();
         for txn_file_ref in self.txn_file_refs.take_txn_file_refs().into_vec() {
             if txn_file_ref.is_locked() {
-                if txn_file_ref.get_version() == 0 {
-                    replacement_lock_refs
-                        .entry(txn_file_ref.start_ts)
-                        .or_insert_with(|| {
-                            new_split_cleanup_tombstone(
-                                txn_file_ref.start_ts,
-                                txn_file_ref.get_shard_ver(),
-                            )
-                        });
-                }
+                replacement_lock_refs
+                    .entry(txn_file_ref.start_ts)
+                    .or_insert_with(|| {
+                        new_split_cleanup_tombstone(
+                            txn_file_ref.start_ts,
+                            txn_file_ref.get_shard_ver(),
+                        )
+                    });
                 continue;
             }
             rewritten_refs.insert(txn_file_ref.start_ts, txn_file_ref);
@@ -916,9 +916,11 @@ mod tests {
         helper.rewrite_lock_txn_file_refs(&[]);
 
         let refs = helper.txn_file_refs.get_txn_file_refs();
-        assert_eq!(refs.len(), 1);
-        assert_eq!(refs[0].get_start_ts(), 20);
-        assert!(refs[0].is_commit_or_rollback());
+        assert_eq!(refs.len(), 2);
+        assert_eq!(refs[0].get_start_ts(), 10);
+        assert!(refs[0].is_split_cleanup_tombstone());
+        assert_eq!(refs[1].get_start_ts(), 20);
+        assert!(refs[1].is_commit_or_rollback());
     }
 
     #[test]
@@ -977,7 +979,7 @@ mod tests {
     }
 
     #[test]
-    fn test_txn_file_ref_property_helper_rewrite_lock_refs_drops_persisted_locks() {
+    fn test_txn_file_ref_property_helper_rewrite_lock_refs_tombstones_missing_locks() {
         let kb = KeyBuilder::new(0, "");
         let mut lock_ref = build_lock_ref(&kb, 100, 200, 10);
         lock_ref.set_version(7);
@@ -988,7 +990,9 @@ mod tests {
         helper.rewrite_lock_txn_file_refs(&[]);
 
         let refs = helper.txn_file_refs.get_txn_file_refs();
-        assert!(refs.is_empty());
+        assert_eq!(refs.len(), 1);
+        assert_eq!(refs[0].get_start_ts(), 10);
+        assert!(refs[0].is_split_cleanup_tombstone());
     }
 
     #[test]
