@@ -66,6 +66,7 @@ failpoints = [
     "tikv/failpoints",
     "pd_client/failpoints",
     "tikv_util/failpoints",
+    "rfstore/failpoints",
     "native_br/failpoints",
     "rfengine/failpoints",
     "merged_engine/failpoints",
