@@ -989,37 +989,11 @@ fn test_validate_split_region() {
     }
 
     // ─────────────────────────────────────────────────────────────────────────────
-    // SCENARIO: Old transaction file lock => returns `Error::KeyErrors`
+    // SCENARIO: Transaction file lock => returns `Error::KeyErrors`
     // ─────────────────────────────────────────────────────────────────────────────
     {
-        let old_start_ts = TimeStamp::compose(TimeStamp::physical_now() - 5_000, 0);
-        set_txn_file_lock(
-            &mut fsm,
-            &base_meta,
-            old_start_ts,
-            make_txn_file_lock(old_start_ts),
-        );
-
-        let mut handler = PeerMsgHandler::new(&mut fsm, &mut raft_ctx);
-        let res = handler.validate_split_region(&valid_epoch, &valid_split_keys);
-        assert!(
-            matches!(res, Err(Error::KeyErrors(_))),
-            "unexpected result: {:?}",
-            res
-        );
-    }
-
-    // ─────────────────────────────────────────────────────────────────────────────
-    // SCENARIO: Young txn file lock => returns `Error::KeyErrors`
-    // ─────────────────────────────────────────────────────────────────────────────
-    {
-        let young_start_ts = TimeStamp::compose(TimeStamp::physical_now(), 0);
-        set_txn_file_lock(
-            &mut fsm,
-            &base_meta,
-            young_start_ts,
-            make_txn_file_lock(young_start_ts),
-        );
+        let start_ts = TimeStamp::compose(TimeStamp::physical_now(), 0);
+        set_txn_file_lock(&mut fsm, &base_meta, start_ts, make_txn_file_lock(start_ts));
 
         let mut handler = PeerMsgHandler::new(&mut fsm, &mut raft_ctx);
         let res = handler.validate_split_region(&valid_epoch, &valid_split_keys);
