@@ -628,15 +628,35 @@ This flow is easy to break if ordering is not respected.
 Preprocess phase.
 - `preprocess_txn_file_ref` validates shard version against `ShardMeta`.
 - The txn file ref is merged into shard metadata at the log index.
-- If txn chunks already exist locally, no apply blocking is needed.
-- If chunks are missing, `ApplyMsg::PrepareTxnFile` is scheduled.
+- In the online raftstore scene, `ApplyMsg::PrepareTxnFile` is always scheduled.
+- Restore and merged-engine scenes still skip online preparation and rely on
+  kvengine fallback during replay.
 
 Apply phase.
 - The applier pauses the apply queue at the entry index for txn file refs.
-- `handle_prepare_txn_file` prepares txn chunks via `txn_chunk_manager`.
-- `PeerMsg::PrepareTxnFileResult` resumes apply with `ApplyMsg::ResumeTxnFile`.
+- The applier records GC protection for txn chunks before dispatching the
+  txn-chunk worker, so re-registration and destroy cleanup can always observe
+  and clear that state.
+- `handle_prepare_txn_file` prepares txn chunks and materializes a full
+  `TxnFile` on the txn-chunk worker pool.
+- `PeerMsg::PrepareTxnFileResult` and `ApplyMsg::ResumeTxnFile` carry an
+  in-memory `apply_generation` token in addition to peer/log identity.
+- Snapshot-ready re-registration bumps `Peer.apply_generation` before
+  enqueuing `ApplyMsg::Registration`, so async txn-file results from the old
+  applier lifetime can be identified later.
+- Generation validation happens only in the applier. Peer FSM still checks
+  `peer_id`, but it must not reject results by generation because the old
+  applier stays current until registration is actually applied.
+- The applier keeps prepared txn files ordered by raft log index and prunes
+  stale entries on snapshot jumps.
+- Re-registration and destroy may bulk-drop the old lifetime's txn-file
+  pending-file tracking, while a stale same-peer cross-generation result only
+  removes pending-file tracking for its exact log index.
+- After generation matches, missing pause entries are still treated as logic
+  bugs; `pick_unpause()` must continue to succeed for same-generation results.
 - `exec_txn_file_ref` writes metadata for primary keys into `EXTRA_CF`.
-- It also sets `TXN_FILE_REF` property in the write batch for kvengine.
+- It only attaches the prepared `TxnFile` when the entry reaches the real
+  write path, then sets `TXN_FILE_REF` for kvengine.
 
 Interaction with split and merge.
 - Splits are rejected when `ShardMeta` reports txn file locks.
