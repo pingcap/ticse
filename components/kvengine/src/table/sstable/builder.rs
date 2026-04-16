@@ -324,9 +324,11 @@ impl Builder {
             }
         }
         if self.is_lock_cf && !val.get_value().is_empty() {
-            if let Some(ts) = decode_lock_max_ts(val.get_value())
-                .map_err(|err| Error::Other(format!("failed to decode lock max ts: {err}")))?
-            {
+            // Lock-CF files in generic engine tests may contain arbitrary bytes
+            // rather than MVCC lock encodings. Preserve the historical
+            // parse_ts-based behavior here: ignore malformed lock payloads when
+            // collecting the optional max_lock_ts SST property.
+            if let Ok(Some(ts)) = decode_lock_max_ts(val.get_value()) {
                 let ts = ts.into_inner();
                 if self.max_lock_ts < ts {
                     self.max_lock_ts = ts;
@@ -1493,6 +1495,18 @@ mod tests {
 
         assert_eq!(result.smallest, b"key1");
         assert_eq!(result.biggest, b"key3");
+    }
+
+    #[test]
+    fn test_lock_cf_max_lock_ts_ignores_invalid_lock_bytes() {
+        let mut builder = create_test_builder();
+        builder.set_is_lock_cf();
+        let value = Value::new_with_meta_version(0, 1, 0, b"not-a-lock");
+        builder
+            .add(InnerKey::from_inner_buf(b"key"), &value, None)
+            .unwrap();
+
+        assert_eq!(builder.max_lock_ts, 0);
     }
 
     #[test]
