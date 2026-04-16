@@ -19,7 +19,7 @@ use test_cloud_server::{
     ServerClusterBuilder, alloc_node_id_vec, keyspace::make_row_key, must_wait_result,
     oss::prepare_dfs, ticdc::KeyspaceTestService,
 };
-use test_util::{alloc_port, init_log_for_test};
+use test_util::alloc_port;
 use tikv::config::TikvConfig;
 use tikv_util::{codec::bytes::encode_bytes, config::ReadableDuration};
 
@@ -28,8 +28,6 @@ const TABLE_ID: i64 = 42;
 
 #[test]
 fn test_replication_worker_lazy_register_loads_shard_and_cleans_merge_source_delegate() {
-    init_log_for_test();
-
     let (_tmp_dir, mut oss, dfs_config) =
         prepare_dfs("test_replication_worker_lazy_register_load_shard_");
 

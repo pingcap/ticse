@@ -2,6 +2,7 @@
 
 mod test_conf_change;
 mod test_joint_consensus;
+mod test_latency;
 mod test_lease_read;
 mod test_merge;
 mod test_prevote;
