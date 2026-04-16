@@ -1,6 +1,6 @@
 // Copyright 2016 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{borrow::Cow, mem::size_of};
+use std::{borrow::Cow, convert::TryFrom, mem::size_of};
 
 use bitflags::bitflags;
 use byteorder::ReadBytesExt;
@@ -565,6 +565,14 @@ fn decode_compact_bytes_slice<'a>(b: &mut &'a [u8]) -> Result<&'a [u8]> {
     Ok(decoded)
 }
 
+fn decode_shared_lock_holder_count(remaining: &[u8], len: u64) -> Result<usize> {
+    let len = usize::try_from(len).map_err(|_| Error::from(ErrorInner::BadFormatLock))?;
+    if len > remaining.len() {
+        return Err(Error::from(ErrorInner::BadFormatLock));
+    }
+    Ok(len)
+}
+
 pub fn decode_lock_start_ts(b: &[u8]) -> Result<TimeStamp> {
     match decode_lock_type(b)? {
         LockType::Shared => Err(Error::from(ErrorInner::BadFormatLock)),
@@ -590,7 +598,7 @@ fn decode_shared_lock_max_ts(mut b: &[u8]) -> Result<Option<TimeStamp>> {
                 let _ = SharedLocksFlags::from_bits(flags_byte).ok_or(ErrorInner::BadFormatLock)?;
             }
             SHARED_LOCK_TXNS_INFO_PREFIX => {
-                let len = number::decode_var_u64(&mut b)?;
+                let len = decode_shared_lock_holder_count(b, number::decode_var_u64(&mut b)?)?;
                 for _ in 0..len {
                     let lock_bytes = decode_compact_bytes_slice(&mut b)?;
                     let lock_ts = decode_lock_start_ts(lock_bytes)?;
@@ -706,8 +714,8 @@ impl SharedLocks {
                         SharedLocksFlags::from_bits(flags_byte).ok_or(ErrorInner::BadFormatLock)?;
                 }
                 SHARED_LOCK_TXNS_INFO_PREFIX => {
-                    let len = number::decode_var_u64(&mut b)? as usize;
-                    segments.reserve(len + 1);
+                    let len = decode_shared_lock_holder_count(b, number::decode_var_u64(&mut b)?)?;
+                    segments.reserve(len);
                     for _ in 0..len {
                         let lock_bytes = bytes::decode_compact_bytes(&mut b)?;
                         let lock_ts = decode_lock_start_ts(&lock_bytes)?;
@@ -1300,6 +1308,14 @@ mod tests {
         assert_eq!(lock_info.get_lock_type(), Op::SharedLock);
         assert_eq!(lock_info.get_key(), b"k");
         assert_eq!(lock_info.get_shared_lock_infos().len(), 2);
+    }
+
+    #[test]
+    fn test_parse_shared_locks_rejects_holder_count_larger_than_remaining_bytes() {
+        let mut encoded = vec![LockType::Shared.to_u8(), SHARED_LOCK_TXNS_INFO_PREFIX];
+        encoded.encode_var_u64(u64::MAX).unwrap();
+        parse_lock(&encoded).unwrap_err();
+        decode_lock_max_ts(&encoded).unwrap_err();
     }
 
     #[test]
