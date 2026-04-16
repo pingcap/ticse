@@ -556,14 +556,69 @@ pub fn decode_lock_type(b: &[u8]) -> Result<LockType> {
     LockType::from_u8(b[0]).ok_or_else(|| Error::from(ErrorInner::BadFormatLock))
 }
 
+fn decode_compact_bytes_slice<'a>(b: &mut &'a [u8]) -> Result<&'a [u8]> {
+    let len = number::decode_var_i64(b)?;
+    if len < 0 {
+        return Err(Error::from(ErrorInner::BadFormatLock));
+    }
+    let len = len as usize;
+    if b.len() < len {
+        return Err(Error::from(ErrorInner::BadFormatLock));
+    }
+    let (decoded, rest) = b.split_at(len);
+    *b = rest;
+    Ok(decoded)
+}
+
 pub fn decode_lock_start_ts(b: &[u8]) -> Result<TimeStamp> {
     match decode_lock_type(b)? {
         LockType::Shared => Err(Error::from(ErrorInner::BadFormatLock)),
         _ => {
             let mut b = &b[1..];
-            let _ = bytes::decode_compact_bytes(&mut b)?;
+            let _ = decode_compact_bytes_slice(&mut b)?;
             Ok(number::decode_var_u64(&mut b)?.into())
         }
+    }
+}
+
+fn decode_shared_lock_max_ts(mut b: &[u8]) -> Result<Option<TimeStamp>> {
+    let lock_type = LockType::from_u8(b.read_u8()?).ok_or(ErrorInner::BadFormatLock)?;
+    if lock_type != LockType::Shared {
+        return Err(Error::from(ErrorInner::BadFormatLock));
+    }
+
+    let mut max_ts = None;
+    while !b.is_empty() {
+        match b.read_u8()? {
+            SHARED_LOCK_FLAGS_PREFIX => {
+                let flags_byte = b.read_u8()?;
+                let _ = SharedLocksFlags::from_bits(flags_byte).ok_or(ErrorInner::BadFormatLock)?;
+            }
+            SHARED_LOCK_TXNS_INFO_PREFIX => {
+                let len = number::decode_var_u64(&mut b)?;
+                for _ in 0..len {
+                    let lock_bytes = decode_compact_bytes_slice(&mut b)?;
+                    let lock_ts = decode_lock_start_ts(lock_bytes)?;
+                    if max_ts.is_none_or(|max_ts| max_ts < lock_ts) {
+                        max_ts = Some(lock_ts);
+                    }
+                }
+            }
+            _ => break,
+        }
+    }
+
+    Ok(max_ts)
+}
+
+/// Decodes the maximum lock holder start timestamp from lock-CF bytes.
+///
+/// For a `SharedLocks` wrapper, this returns the maximum start timestamp among
+/// all holders. An empty shared-lock wrapper returns `None`.
+pub fn decode_lock_max_ts(b: &[u8]) -> Result<Option<TimeStamp>> {
+    match decode_lock_type(b)? {
+        LockType::Shared => decode_shared_lock_max_ts(b),
+        _ => decode_lock_start_ts(b).map(Some),
     }
 }
 
@@ -1234,6 +1289,49 @@ mod tests {
         assert_eq!(lock_info.get_lock_type(), Op::SharedLock);
         assert_eq!(lock_info.get_key(), b"k");
         assert_eq!(lock_info.get_shared_lock_infos().len(), 2);
+    }
+
+    #[test]
+    fn test_decode_lock_max_ts() {
+        let lock = Lock::new(
+            LockType::Put,
+            b"pk".to_vec(),
+            10.into(),
+            100,
+            None,
+            TimeStamp::zero(),
+            0,
+            TimeStamp::zero(),
+        );
+        assert_eq!(
+            decode_lock_max_ts(&lock.to_bytes()).unwrap(),
+            Some(10.into())
+        );
+
+        let mut shared_locks = SharedLocks::new();
+        for ts in [20_u64, 40, 30] {
+            shared_locks
+                .insert_lock(Lock::new(
+                    LockType::Lock,
+                    format!("pk-{ts}").into_bytes(),
+                    ts.into(),
+                    100,
+                    None,
+                    TimeStamp::zero(),
+                    0,
+                    TimeStamp::zero(),
+                ))
+                .unwrap();
+        }
+        assert_eq!(
+            decode_lock_max_ts(&shared_locks.to_bytes()).unwrap(),
+            Some(40.into())
+        );
+
+        assert_eq!(
+            decode_lock_max_ts(&SharedLocks::new().to_bytes()).unwrap(),
+            None
+        );
     }
 
     #[test]

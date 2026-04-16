@@ -144,21 +144,26 @@ fn new_lock_cf_table(
     builder.set_is_lock_cf();
     for i in begin..end {
         let key = engine.key_builder.i_to_inner_key(i);
-        let val = if del {
-            table::Value::new_with_meta_version(BIT_DELETE, version, 0, &[])
+        let lock_value = if del {
+            None
         } else {
-            let lock = Lock::new(
-                txn_types::LockType::Put,
-                key.to_vec(),
-                version.into(),
-                3,
-                Some(key.to_vec()),
-                version.into(),
-                100,
-                (version + 1).into(),
-            );
-            let value = lock.to_bytes();
-            table::Value::new_with_meta_version(0, version, 0, &value)
+            Some(
+                Lock::new(
+                    txn_types::LockType::Put,
+                    key.to_vec(),
+                    version.into(),
+                    3,
+                    Some(key.to_vec()),
+                    version.into(),
+                    100,
+                    (version + 1).into(),
+                )
+                .to_bytes(),
+            )
+        };
+        let val = match lock_value.as_ref() {
+            Some(lock_value) => table::Value::new_with_meta_version(0, version, 0, lock_value),
+            None => table::Value::new_with_meta_version(BIT_DELETE, version, 0, &[]),
         };
         builder.add(key.as_ref(), &val, None).unwrap();
     }

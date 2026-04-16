@@ -6,7 +6,7 @@ use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, BufMut};
 use cloud_encryption::EncryptionKey;
 use farmhash;
-use txn_types::Lock;
+use txn_types::decode_lock_max_ts;
 use xorf::BinaryFuse8;
 
 use super::super::table::Value;
@@ -323,8 +323,11 @@ impl Builder {
                 }
             }
         }
-        if self.is_lock_cf {
-            if let Some(ts) = Lock::parse_ts(val.get_value()) {
+        if self.is_lock_cf && !val.get_value().is_empty() {
+            if let Some(ts) = decode_lock_max_ts(val.get_value())
+                .map_err(|err| Error::Other(format!("failed to decode lock max ts: {err}")))?
+            {
+                let ts = ts.into_inner();
                 if self.max_lock_ts < ts {
                     self.max_lock_ts = ts;
                 }
@@ -953,6 +956,8 @@ pub(crate) fn key_diff_idx(k1: &[u8], k2: &[u8]) -> usize {
 
 #[cfg(test)]
 mod tests {
+    use txn_types::{Lock, LockType, SharedLocks, TimeStamp};
+
     use super::*;
     use crate::table::BIT_BLOB_REF;
 
@@ -1488,6 +1493,35 @@ mod tests {
 
         assert_eq!(result.smallest, b"key1");
         assert_eq!(result.biggest, b"key3");
+    }
+
+    #[test]
+    fn test_lock_cf_max_lock_ts_counts_shared_lock_holders() {
+        let mut shared_locks = SharedLocks::new();
+        for ts in [20_u64, 40, 30] {
+            shared_locks
+                .insert_lock(Lock::new(
+                    LockType::Lock,
+                    format!("pk-{ts}").into_bytes(),
+                    ts.into(),
+                    100,
+                    None,
+                    TimeStamp::zero(),
+                    0,
+                    TimeStamp::zero(),
+                ))
+                .unwrap();
+        }
+
+        let mut builder = create_test_builder();
+        builder.set_is_lock_cf();
+        let shared_lock_bytes = shared_locks.to_bytes();
+        let value = Value::new_with_meta_version(0, 1, 0, &shared_lock_bytes);
+        builder
+            .add(InnerKey::from_inner_buf(b"key"), &value, None)
+            .unwrap();
+
+        assert_eq!(builder.max_lock_ts, 40);
     }
 
     #[test]
