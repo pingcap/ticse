@@ -988,25 +988,10 @@ fn test_restore_keyspace_with_resolve_locks(#[case] async_commit: bool) {
         client.set_async_commit();
     }
     client.split_keyspace(keyspace_id);
-    let write_method = if async_commit {
-        TxnWriteMethod::Normal
-    } else {
-        TxnWriteMethod::FileBased
-    };
 
     // Import data
     let i_to_key = gen_keyspace_key(keyspace_id);
-    client
-        .try_put_kv(
-            0..200,
-            &i_to_key,
-            i_to_val(BASIC_DATA_LEN),
-            MutateOptions {
-                write_method,
-                ..Default::default()
-            },
-        )
-        .unwrap();
+    client.put_kv(0..200, &i_to_key, i_to_val(BASIC_DATA_LEN));
     // Delete data without committing secondary keys, to simulate the case that if
     // we don't resolve locks during restoration, the secondary keys will be rolled
     // back unexpectedly after deletion of primary key is compacted.
@@ -1022,7 +1007,6 @@ fn test_restore_keyspace_with_resolve_locks(#[case] async_commit: bool) {
                 &i_to_key,
                 MutateOptions {
                     commit_action,
-                    write_method,
                     ..Default::default()
                 },
             )
