@@ -263,6 +263,21 @@ impl IcebergTableBatch {
     ) -> Result<IcebergTableMetadataArtifact, String> {
         build_initial_iceberg_table_metadata_artifact(self, table_location.into())
     }
+
+    /// Publish this batch as one brand-new Iceberg table to the current
+    /// S3/MinIO-backed DFS, returning the final metadata file facts a reader
+    /// can start from.
+    ///
+    /// The caller chooses only the table root object key under the DFS bucket;
+    /// this seam owns fresh field-id normalization, parquet naming, manifest
+    /// materialization, and final metadata JSON publication.
+    pub async fn publish_initial_table_to_s3_dfs(
+        &self,
+        dfs: &dyn Dfs,
+        table_object_key: impl Into<String>,
+    ) -> Result<IcebergMetadataFileFacts, String> {
+        publish_initial_iceberg_table_to_s3_dfs(self, dfs, table_object_key.into()).await
+    }
 }
 
 impl IcebergParquetBytes {
@@ -850,6 +865,27 @@ async fn write_iceberg_parquet_bytes_to_object_key(
     })
 }
 
+async fn publish_initial_iceberg_table_to_s3_dfs(
+    batch: &IcebergTableBatch,
+    dfs: &dyn Dfs,
+    table_object_key: String,
+) -> Result<IcebergMetadataFileFacts, String> {
+    let fresh = batch.with_fresh_field_ids()?;
+    let table_location = iceberg_s3_location(&dfs.get_storage_name(), &table_object_key)?;
+    let data_location = iceberg_initial_data_location(&table_location)?;
+    let data_object_key = iceberg_s3_object_key(&dfs.get_storage_name(), &data_location)?;
+    let parquet = fresh.encode_parquet_bytes()?;
+    let parquet_facts = parquet.write_to_object_key(dfs, data_object_key).await?;
+    let descriptor = parquet_facts.describe_at_location(data_location)?;
+    let artifact = fresh.build_initial_table_metadata_artifact(table_location)?;
+    let appended = artifact.with_initial_append_snapshot(&descriptor)?;
+
+    appended
+        .write_initial_snapshot_manifests_for_s3_dfs(dfs, &descriptor)
+        .await?;
+    appended.write_initial_metadata_for_s3_dfs(dfs).await
+}
+
 fn iceberg_s3_location(storage_name: &str, object_key: &str) -> Result<String, String> {
     if storage_name.is_empty() {
         return Err("cannot build s3 iceberg location without DFS storage name".to_owned());
@@ -1267,49 +1303,64 @@ where
     Ok((bytes, value))
 }
 
-fn iceberg_initial_metadata_location(table_location: &str) -> Result<String, String> {
-    iceberg_metadata_child_location(
+fn iceberg_initial_data_location(table_location: &str) -> Result<String, String> {
+    iceberg_table_child_location(
         table_location,
+        "data",
+        &format!("00000-{}.parquet", Uuid::new_v4()),
+    )
+}
+
+fn iceberg_initial_metadata_location(table_location: &str) -> Result<String, String> {
+    iceberg_table_child_location(
+        table_location,
+        "metadata",
         &format!("00000-{}.metadata.json", Uuid::new_v4()),
     )
 }
 
 fn iceberg_initial_manifest_location(table_location: &str) -> Result<String, String> {
-    iceberg_metadata_child_location(table_location, &format!("{}-m0.avro", Uuid::new_v4()))
+    iceberg_table_child_location(
+        table_location,
+        "metadata",
+        &format!("{}-m0.avro", Uuid::new_v4()),
+    )
 }
 
 fn iceberg_initial_manifest_list_location(
     table_location: &str,
     snapshot_id: i64,
 ) -> Result<String, String> {
-    iceberg_metadata_child_location(
+    iceberg_table_child_location(
         table_location,
+        "metadata",
         &format!("snap-{snapshot_id}-1-{}.avro", Uuid::new_v4()),
     )
 }
 
-fn iceberg_metadata_child_location(
+fn iceberg_table_child_location(
     table_location: &str,
+    child_dir: &str,
     file_name: &str,
 ) -> Result<String, String> {
     let mut url = Url::parse(table_location)
         .map_err(|e| format!("failed to parse iceberg table location {table_location}: {e}"))?;
     let path_segments = url.path_segments().ok_or_else(|| {
         format!(
-            "cannot derive iceberg metadata location from non-hierarchical table location {table_location}"
+            "cannot derive iceberg child location from non-hierarchical table location {table_location}"
         )
     })?;
     let segments = path_segments.collect::<Vec<_>>();
     if segments.is_empty() || segments.iter().any(|segment| segment.is_empty()) {
         return Err(format!(
-            "cannot derive iceberg metadata location from non-normalized table location {table_location}"
+            "cannot derive iceberg child location from non-normalized table location {table_location}"
         ));
     }
     {
         let mut path = url.path_segments_mut().map_err(|_| {
-            format!("cannot derive iceberg metadata location from table location {table_location}")
+            format!("cannot derive iceberg child location from table location {table_location}")
         })?;
-        path.pop_if_empty().push("metadata").push(file_name);
+        path.pop_if_empty().push(child_dir).push(file_name);
     }
     Ok(url.to_string())
 }
@@ -3834,6 +3885,127 @@ mod tests {
             format!("s3://{}/{}", dfs.get_storage_name(), facts.object_key)
         );
         assert_eq!(facts.file_size_bytes, artifact.json_bytes.len() as u64);
+    }
+
+    #[test]
+    fn playground_publish_initial_iceberg_table_to_s3_dfs() {
+        let batch = IcebergTableBatch {
+            database_name: "Analytics".to_owned(),
+            table_name: "Orders".to_owned(),
+            fields: vec![
+                IcebergField {
+                    field_id: 101,
+                    name: "id".to_owned(),
+                    nullable: false,
+                    data_type: IcebergPrimitiveType::Long,
+                },
+                IcebergField {
+                    field_id: 205,
+                    name: "name".to_owned(),
+                    nullable: true,
+                    data_type: IcebergPrimitiveType::String,
+                },
+            ],
+            rows: vec![
+                vec![
+                    Some(IcebergValue::Long(7)),
+                    Some(IcebergValue::String("alice".to_owned())),
+                ],
+                vec![Some(IcebergValue::Long(8)), None],
+            ],
+        };
+        let dfs = MockObjectDfs::new();
+
+        let facts =
+            block_on(batch.publish_initial_table_to_s3_dfs(&dfs, "warehouse/analytics/orders"))
+                .unwrap();
+        let metadata_bytes = block_on(dfs.get_object(
+            facts.object_key.clone(),
+            facts.object_key.clone(),
+            GetObjectOptions::default(),
+        ))
+        .unwrap();
+        let metadata = serde_json::from_slice::<IcebergSpecTableMetadata>(&metadata_bytes).unwrap();
+        let snapshot = metadata.current_snapshot().unwrap();
+        let manifest_list_object_key =
+            iceberg_s3_object_key(&dfs.get_storage_name(), snapshot.manifest_list()).unwrap();
+        let manifest_list_bytes = block_on(dfs.get_object(
+            manifest_list_object_key.clone(),
+            manifest_list_object_key.clone(),
+            GetObjectOptions::default(),
+        ))
+        .unwrap();
+        let default_spec_id = metadata.default_partition_spec_id();
+        let partition_type = metadata
+            .default_partition_spec()
+            .partition_type(metadata.current_schema())
+            .unwrap();
+        let manifest_list = IcebergSpecManifestList::parse_with_version(
+            &manifest_list_bytes,
+            metadata.format_version(),
+            move |spec_id| {
+                if spec_id == default_spec_id {
+                    Ok(Some(partition_type.clone()))
+                } else {
+                    Ok(None)
+                }
+            },
+        )
+        .unwrap();
+        let manifest_location = manifest_list
+            .entries()
+            .first()
+            .unwrap()
+            .manifest_path
+            .clone();
+        let manifest_object_key =
+            iceberg_s3_object_key(&dfs.get_storage_name(), &manifest_location).unwrap();
+        let manifest_bytes = block_on(dfs.get_object(
+            manifest_object_key.clone(),
+            manifest_object_key.clone(),
+            GetObjectOptions::default(),
+        ))
+        .unwrap();
+        let manifest = IcebergSpecManifest::parse_avro(&manifest_bytes).unwrap();
+        let manifest_entry = manifest.entries().first().unwrap();
+        let parquet_object_key =
+            iceberg_s3_object_key(&dfs.get_storage_name(), &manifest_entry.file_path()).unwrap();
+        let parquet_bytes = block_on(dfs.get_object(
+            parquet_object_key.clone(),
+            parquet_object_key.clone(),
+            GetObjectOptions::default(),
+        ))
+        .unwrap();
+        let parquet_reader = SerializedFileReader::new(parquet_bytes).unwrap();
+        let parquet_fields = parquet_reader
+            .metadata()
+            .file_metadata()
+            .schema()
+            .get_fields();
+
+        assert!(
+            facts
+                .object_key
+                .starts_with("warehouse/analytics/orders/metadata/00000-")
+        );
+        assert!(facts.object_key.ends_with(".metadata.json"));
+        assert_eq!(
+            facts.metadata_location,
+            format!("s3://mock-bucket/{}", facts.object_key)
+        );
+        assert_eq!(metadata.current_schema().highest_field_id(), 2);
+        assert!(metadata.current_schema().field_by_id(101).is_none());
+        assert_eq!(manifest_list.entries().len(), 1);
+        assert_eq!(manifest.entries().len(), 1);
+        assert!(parquet_object_key.starts_with("warehouse/analytics/orders/data/00000-"));
+        assert!(parquet_object_key.ends_with(".parquet"));
+        assert_eq!(parquet_reader.metadata().file_metadata().num_rows(), 2);
+        assert_eq!(parquet_fields[0].get_basic_info().id(), 1);
+        assert_eq!(parquet_fields[1].get_basic_info().id(), 2);
+        assert_eq!(
+            manifest_entry.file_path(),
+            format!("s3://mock-bucket/{parquet_object_key}")
+        );
     }
 
     #[test]
