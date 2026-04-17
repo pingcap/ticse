@@ -245,26 +245,8 @@ impl LockResolver {
         commit_ts: TimeStamp,
     ) -> Result<()> {
         info!("{} commit_lock", tag; "key" => ?key, "lock" => ?lock, "commit_ts" => ?commit_ts);
-        if commit_ts < lock.min_commit_ts {
-            return Err(box_err!(
-                "{} trying to commit with smaller commit_ts than min_commit_ts, key {:?}, lock {:?}, commit_ts {:?}, min_commit_ts {:?}",
-                tag,
-                key,
-                lock,
-                commit_ts,
-                lock.min_commit_ts
-            ));
-        }
-
-        let write = txn_types::Write::new(
-            WriteType::from_lock_type(lock.lock_type).ok_or_else(|| -> Error {
-                box_err!("{} commit_lock: invalid lock: {:?}", tag, lock)
-            })?,
-            lock.ts,
-            None,
-        )
-        .set_last_change(lock.last_change_ts, lock.versions_to_last_change)
-        .set_txn_source(lock.txn_source);
+        Self::validate_restore_commit_ts(tag, key.as_encoded(), lock, commit_ts)?;
+        let write = Self::build_write_for_restore_commit(tag, &key, lock, commit_ts);
 
         txn.put_write(key.clone(), commit_ts, write.as_ref().to_bytes());
         // `unlock_key` only used to build resolve locks requests, and then will be
@@ -388,15 +370,8 @@ impl LockResolver {
             "lock_txn_file" => ?lock_txn_file,
             "lock" => ?lock,
             "commit_ts" => ?commit_ts);
-        if commit_ts < lock.min_commit_ts {
-            return Err(box_err!(
-                "{} trying to commit with smaller commit_ts than min_commit_ts, lock {:?}, commit_ts {:?}, min_commit_ts {:?}",
-                self.tag,
-                lock,
-                commit_ts,
-                lock.min_commit_ts
-            ));
-        }
+        let key = &lock_txn_file.lower_bound()[..];
+        Self::validate_restore_commit_ts(&self.tag, key, lock, commit_ts)?;
         self.build_txn_file_ref(snap, lock_txn_file, lock, commit_ts)
     }
 
@@ -434,12 +409,81 @@ impl LockResolver {
         txn_file_ref.set_inner_upper_bound(lock_txn_file.upper_bound().to_vec());
         Ok(txn_file_ref)
     }
+
+    fn validate_restore_commit_ts(
+        tag: &str,
+        key: &[u8],
+        lock: &Lock,
+        commit_ts: TimeStamp,
+    ) -> Result<()> {
+        if commit_ts <= lock.ts {
+            return Err(box_err!(
+                "{} trying to restore committed lock with non-increasing commit_ts, key {:?}, lock {:?}, commit_ts {:?}",
+                tag,
+                log_wrappers::Value::key(key),
+                lock,
+                commit_ts
+            ));
+        }
+        if commit_ts < lock.min_commit_ts {
+            return Err(box_err!(
+                "{} trying to commit with smaller commit_ts than min_commit_ts, key {:?}, lock {:?}, commit_ts {:?}, min_commit_ts {:?}",
+                tag,
+                log_wrappers::Value::key(key),
+                lock,
+                commit_ts,
+                lock.min_commit_ts
+            ));
+        }
+        Ok(())
+    }
+
+    // Restore caches transaction outcome by start_ts, then materializes each
+    // committed lock with the same per-lock rule as the online commit process,
+    // i.e. `commit()` in `src/storage/txn/actions/commit.rs`. That includes
+    // mapping a committed leftover pessimistic lock to `WriteType::Lock`.
+    fn build_write_for_restore_commit(
+        tag: &str,
+        key: &Key,
+        lock: &Lock,
+        commit_ts: TimeStamp,
+    ) -> txn_types::Write {
+        let mut lock_type = lock.lock_type;
+        if lock_type == LockType::Pessimistic {
+            warn!(
+                "commit a pessimistic lock with Lock type";
+                "tag" => tag,
+                "key" => %key,
+                "start_ts" => lock.ts,
+                "commit_ts" => commit_ts,
+                "lock" => ?lock,
+            );
+            lock_type = LockType::Lock;
+        }
+
+        let mut write =
+            txn_types::Write::new(WriteType::from_lock_type(lock_type).unwrap(), lock.ts, None)
+                .set_last_change(lock.last_change_ts, lock.versions_to_last_change)
+                .set_txn_source(lock.txn_source);
+
+        for ts in &lock.rollback_ts {
+            if *ts == commit_ts {
+                write = write.set_overlapped_rollback(true, None);
+                break;
+            }
+        }
+
+        write
+    }
 }
 
 #[derive(Clone)]
 struct TxnStatus {
     en: kvengine::Engine,
     shards: Arc<Vec<RawRegion>>,
+    // Cache transaction outcome by start_ts on purpose. The cached value is only the
+    // txn-wide commit/rollback result; the final committed write shape is decided per
+    // lock when restore materializes that outcome.
     txns: Arc<DashMap<u64 /* txn_id */, Arc<RwLock<Option<u64 /* commit_id */>>>>>,
     apply_locks: ApplyLocks,
 }
@@ -585,5 +629,101 @@ impl ApplyLocks {
         let lock = inner.entry(shard_id).or_default().clone();
         drop(inner);
         lock.lock_owned().await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_build_write_for_restore_commit_preserves_online_metadata() {
+        let start_ts = TimeStamp::new(10);
+        let commit_ts = TimeStamp::new(20);
+        let last_change_ts = TimeStamp::new(7);
+        let lock = Lock::new(
+            LockType::Pessimistic,
+            b"pk".to_vec(),
+            start_ts,
+            42,
+            Some(b"short-value".to_vec()),
+            TimeStamp::new(12),
+            3,
+            TimeStamp::new(11),
+        )
+        .with_rollback_ts(vec![TimeStamp::new(8), commit_ts])
+        .set_last_change(last_change_ts, 5)
+        .set_txn_source(99);
+
+        let write = LockResolver::build_write_for_restore_commit(
+            "test",
+            &Key::from_raw(b"k"),
+            &lock,
+            commit_ts,
+        );
+
+        assert_eq!(write.write_type, WriteType::Lock);
+        assert_eq!(write.start_ts, start_ts);
+        assert!(write.short_value.is_none());
+        assert!(write.has_overlapped_rollback);
+        assert_eq!(write.gc_fence, None);
+        assert_eq!(write.last_change_ts, last_change_ts);
+        assert_eq!(write.versions_to_last_change, 5);
+        assert_eq!(write.txn_source, 99);
+    }
+
+    #[test]
+    fn test_build_write_for_restore_commit_maps_lock_types() {
+        let start_ts = TimeStamp::new(10);
+        let commit_ts = TimeStamp::new(20);
+        for (lock_type, expected) in [
+            (LockType::Put, WriteType::Put),
+            (LockType::Delete, WriteType::Delete),
+            (LockType::Lock, WriteType::Lock),
+            (LockType::Pessimistic, WriteType::Lock),
+        ] {
+            let lock = Lock::new(
+                lock_type,
+                b"pk".to_vec(),
+                start_ts,
+                0,
+                None,
+                TimeStamp::zero(),
+                0,
+                TimeStamp::new(11),
+            );
+            let write = LockResolver::build_write_for_restore_commit(
+                "test",
+                &Key::from_raw(b"k"),
+                &lock,
+                commit_ts,
+            );
+            assert_eq!(write.write_type, expected, "lock_type {:?}", lock_type);
+        }
+    }
+
+    #[test]
+    fn test_validate_restore_commit_ts_rejects_invalid_commit_ts() {
+        let lock = Lock::new(
+            LockType::Put,
+            b"pk".to_vec(),
+            TimeStamp::new(10),
+            0,
+            None,
+            TimeStamp::zero(),
+            0,
+            TimeStamp::new(15),
+        );
+
+        let err = LockResolver::validate_restore_commit_ts("test", b"k", &lock, TimeStamp::new(10))
+            .unwrap_err();
+        assert!(err.to_string().contains("non-increasing commit_ts"));
+
+        let err = LockResolver::validate_restore_commit_ts("test", b"k", &lock, TimeStamp::new(14))
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("smaller commit_ts than min_commit_ts")
+        );
     }
 }
