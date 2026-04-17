@@ -2125,6 +2125,105 @@ mod tests {
         PackedExportContext::from_packed_backup(&packed, dfs, MasterKey::new(&[7u8; 32]))
     }
 
+    fn duckdb_bin_path() -> String {
+        env::var("NATIVE_BR_DUCKDB_BIN").unwrap_or_else(|_| "/workspace/ext-bin/duckdb".to_owned())
+    }
+
+    fn duckdb_s3_endpoint() -> (String, bool) {
+        let endpoint = env::var("NATIVE_BR_REAL_PACKED_META_ENDPOINT")
+            .unwrap_or_else(|_| "http://localhost:9000".to_owned());
+        let use_ssl = endpoint.starts_with("https://");
+        let stripped = endpoint
+            .trim_start_matches("http://")
+            .trim_start_matches("https://")
+            .to_owned();
+        (stripped, use_ssl)
+    }
+
+    fn duckdb_count_rows_from_iceberg_metadata_location(metadata_location: &str) -> u64 {
+        let (endpoint, use_ssl) = duckdb_s3_endpoint();
+        let sql = format!(
+            "INSTALL httpfs; \
+             LOAD httpfs; \
+             INSTALL iceberg; \
+             LOAD iceberg; \
+             SET s3_endpoint='{endpoint}'; \
+             SET s3_access_key_id='{access_key}'; \
+             SET s3_secret_access_key='{secret_key}'; \
+             SET s3_region='{region}'; \
+             SET s3_url_style='path'; \
+             SET s3_use_ssl={use_ssl}; \
+             SELECT count(*) FROM iceberg_scan('{metadata_location}');",
+            access_key = env::var("NATIVE_BR_REAL_PACKED_META_ACCESS_KEY")
+                .unwrap_or_else(|_| "minioadmin".to_owned()),
+            secret_key = env::var("NATIVE_BR_REAL_PACKED_META_SECRET_KEY")
+                .unwrap_or_else(|_| "minioadmin".to_owned()),
+            region = env::var("NATIVE_BR_REAL_PACKED_META_REGION")
+                .unwrap_or_else(|_| "local".to_owned()),
+        );
+        let output = std::process::Command::new(duckdb_bin_path())
+            .args(["-csv", "-noheader", "-c", &sql])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "duckdb failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap()
+    }
+
+    fn real_non_empty_iceberg_export(
+        ctx: &PackedExportContext,
+    ) -> (ResolvedExportTable, IcebergTableBatch) {
+        let dbs = block_on(load_schema(
+            ctx.kv_scanner(),
+            &ApiV2::get_keyspace_prefix_by_id(ctx.keyspace_id()),
+            ctx.read_ts(),
+        ))
+        .unwrap();
+        let mut targets: Vec<(String, String)> = dbs
+            .iter()
+            .flat_map(|db| {
+                db.tables
+                    .iter()
+                    .filter(|table| table_supports_iceberg_batch(table))
+                    .map(move |table| (db.name.o.clone(), table.name.o.clone()))
+            })
+            .collect();
+        targets.sort_by_key(|(database_name, table_name)| {
+            (
+                !database_name.to_ascii_lowercase().contains("tpcc"),
+                !table_name.eq_ignore_ascii_case("warehouse"),
+                database_name.clone(),
+                table_name.clone(),
+            )
+        });
+        let mut empty_targets = Vec::new();
+        for (database_name, table_name) in targets {
+            let resolved = block_on(ctx.load_resolved_export_tables(&[ExportTableTarget::new(
+                database_name.clone(),
+                table_name.clone(),
+            )]))
+            .unwrap();
+            let table = resolved.into_iter().next().unwrap();
+            let batch = block_on(ctx.build_iceberg_table_batch(&table)).unwrap();
+            if !batch.rows.is_empty() {
+                return (table, batch);
+            }
+            empty_targets.push(format!("{database_name}.{table_name}"));
+        }
+        panic!(
+            "no non-empty Iceberg-supported table in real packed backup; checked {}",
+            empty_targets.join(", ")
+        );
+    }
+
     fn test_index_column(offset: isize, name: &str) -> IndexColumn {
         IndexColumn {
             name: CiStr {
@@ -3885,6 +3984,41 @@ mod tests {
             format!("s3://{}/{}", dfs.get_storage_name(), facts.object_key)
         );
         assert_eq!(facts.file_size_bytes, artifact.json_bytes.len() as u64);
+    }
+
+    #[test]
+    #[ignore = "requires local MinIO real packed backup plus DuckDB"]
+    fn playground_duckdb_reads_published_metadata_location_from_real_packed_backup() {
+        test_util::init_log_for_test();
+
+        let dfs = real_packed_meta_dfs();
+        let packed =
+            get_packed_backup_meta_by_object_key(dfs.as_ref(), &real_packed_meta_object_key())
+                .unwrap();
+        let ctx = PackedExportContext::from_packed_backup(
+            &packed,
+            dfs.clone(),
+            MasterKey::new(&[7u8; 32]),
+        );
+        let (table, batch) = real_non_empty_iceberg_export(&ctx);
+        let table_object_key = format!(
+            "tmp/packed-to-iceberg/{}/{}/{}",
+            packed.keyspace_id, table.database_id, table.table_info.id,
+        );
+        let facts = dfs
+            .get_runtime()
+            .block_on(batch.publish_initial_table_to_s3_dfs(dfs.as_ref(), table_object_key))
+            .unwrap();
+        let duckdb_row_count =
+            duckdb_count_rows_from_iceberg_metadata_location(&facts.metadata_location);
+
+        assert_eq!(
+            duckdb_row_count,
+            batch.rows.len() as u64,
+            "duckdb count mismatch for {}.{}",
+            table.database_name,
+            table.table_info.name.o,
+        );
     }
 
     #[test]
