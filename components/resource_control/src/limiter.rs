@@ -125,6 +125,23 @@ impl ReadLimiter {
         self.cpu_throttle_manager.read().unwrap().is_some()
     }
 
+    pub fn is_low_priority_dag_cpu_throttle_enabled(&self) -> bool {
+        self.cpu_throttle_manager
+            .read()
+            .unwrap()
+            .as_ref()
+            .map(|manager| manager.is_low_priority_dag_cpu_throttle_enabled())
+            .unwrap_or(false)
+    }
+
+    pub fn cpu_throttle_refill_interval(&self) -> Option<Duration> {
+        self.cpu_throttle_manager
+            .read()
+            .unwrap()
+            .as_ref()
+            .map(|manager| Duration::from_millis(manager.refill_interval_ms().max(1)))
+    }
+
     pub fn set_service_limit_fetcher(&self, fetcher: Arc<ServiceLimitFetcher>) {
         let mut guard = self.service_limit_fetcher.write().unwrap();
         *guard = Some(fetcher);
@@ -160,7 +177,9 @@ impl ReadLimiter {
                     0, // interval_allocation_limit (0 = disabled)
                 )),
                 keyspace_bucket: None,
+                low_priority_bucket: None,
                 keyspace_inflight_allocated_us: None,
+                low_priority_allocated_us: std::sync::atomic::AtomicU64::new(0),
                 is_burst: std::sync::atomic::AtomicBool::new(false),
                 request_deadline,
                 skip_throttle: true,
@@ -173,6 +192,20 @@ impl ReadLimiter {
                 last_dynamic_burst_log: Arc::new(RwLock::new(Instant::now())),
                 last_periodic_allocation_log: Arc::new(RwLock::new(Instant::now())),
             })
+        }
+    }
+
+    pub fn try_allocate_low_priority_dag_cpu(
+        &self,
+        keyspace_id: u32,
+        estimated_cpu_us: u64,
+        request_deadline: Instant,
+    ) -> Result<crate::CpuTokenHandle, ThrottleError> {
+        let guard = self.cpu_throttle_manager.read().unwrap();
+        if let Some(ref manager) = *guard {
+            manager.try_allocate_low_priority_dag(keyspace_id, estimated_cpu_us, request_deadline)
+        } else {
+            self.try_allocate_cpu(keyspace_id, estimated_cpu_us, request_deadline)
         }
     }
 
