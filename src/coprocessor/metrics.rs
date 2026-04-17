@@ -210,13 +210,6 @@ lazy_static! {
         exponential_buckets(0.0005, 2.0, 20).unwrap()
     )
     .unwrap();
-    pub static ref COPR_REMOTE_LAZY_SHOULD_OFFLOAD_COUNTER: IntCounterVec =
-        register_int_counter_vec!(
-            "tikv_coprocessor_remote_lazy_should_offload_total",
-            "Total number of lazy remote should_offload checks",
-            &["result"]
-        )
-        .unwrap();
     pub static ref COPR_REMOTE_PROCESSED_SIZE: IntCounter = register_int_counter!(
         "tikv_coprocessor_remote_processed_size",
         "Total size of remote coprocessor processed data",

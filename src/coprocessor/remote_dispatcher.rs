@@ -28,8 +28,8 @@ use crate::{
     coprocessor::{
         metrics::{
             COPR_REMOTE_DAG_ESTIMATE_BLOCKS_HISTOGRAM, COPR_REMOTE_LAZY_AVG_DURATION_HISTOGRAM,
-            COPR_REMOTE_LAZY_AVG_SIZE_HISTOGRAM, COPR_REMOTE_LAZY_SHOULD_OFFLOAD_COUNTER,
-            COPR_REMOTE_OFFLOAD_DECISION_COUNTER, COPR_REMOTE_PROCESSED_SIZE,
+            COPR_REMOTE_LAZY_AVG_SIZE_HISTOGRAM, COPR_REMOTE_OFFLOAD_DECISION_COUNTER,
+            COPR_REMOTE_PROCESSED_SIZE,
         },
         Error, ReqContext, RequestHandler, Result, MEMTRACE_ROOT, REQ_TYPE_DAG,
     },
@@ -286,7 +286,6 @@ impl RemoteContext {
         if let Some(stats) = self.lazy_remote_patterns.get(pattern) {
             stats.should_offload_decision(self.cop_min_blocks_size, self.cop_min_process_duration)
         } else {
-            observe_lazy_should_offload(false);
             LazyShouldOffloadDecision::NoHistory
         }
     }
@@ -423,13 +422,6 @@ fn is_index_full_scan(dag: &DagRequest) -> bool {
 fn observe_remote_offload_decision(decision: &str, reason: &str) {
     COPR_REMOTE_OFFLOAD_DECISION_COUNTER
         .with_label_values(&[decision, reason])
-        .inc();
-}
-
-#[inline]
-fn observe_lazy_should_offload(should_offload: bool) {
-    COPR_REMOTE_LAZY_SHOULD_OFFLOAD_COUNTER
-        .with_label_values(&[if should_offload { "true" } else { "false" }])
         .inc();
 }
 
@@ -701,20 +693,16 @@ impl RemotePatternStats {
         threshold_size: usize,
         threshold_dur: Duration,
     ) -> LazyShouldOffloadDecision {
-        let should_offload = if self.process_stats.len() < 2 {
-            observe_lazy_should_offload(false);
+        if self.process_stats.len() < 2 {
             return LazyShouldOffloadDecision::NoHistory;
-        } else {
-            let sum_size: usize = self.process_stats.iter().map(|x| x.size).sum();
-            let avg_size = sum_size / self.process_stats.len();
-            let sum_duration: Duration = self.process_stats.iter().map(|stat| stat.duration).sum();
-            let avg_duration = sum_duration / self.process_stats.len() as u32;
-            COPR_REMOTE_LAZY_AVG_SIZE_HISTOGRAM.observe(avg_size as f64);
-            COPR_REMOTE_LAZY_AVG_DURATION_HISTOGRAM.observe(avg_duration.as_secs_f64());
-            avg_size > threshold_size || avg_duration > threshold_dur
-        };
-        observe_lazy_should_offload(should_offload);
-        if should_offload {
+        }
+        let sum_size: usize = self.process_stats.iter().map(|x| x.size).sum();
+        let avg_size = sum_size / self.process_stats.len();
+        let sum_duration: Duration = self.process_stats.iter().map(|stat| stat.duration).sum();
+        let avg_duration = sum_duration / self.process_stats.len() as u32;
+        COPR_REMOTE_LAZY_AVG_SIZE_HISTOGRAM.observe(avg_size as f64);
+        COPR_REMOTE_LAZY_AVG_DURATION_HISTOGRAM.observe(avg_duration.as_secs_f64());
+        if avg_size > threshold_size || avg_duration > threshold_dur {
             LazyShouldOffloadDecision::Offload
         } else {
             LazyShouldOffloadDecision::BelowThreshold
@@ -1309,14 +1297,8 @@ mod tests {
     }
 
     #[test]
-    fn test_remote_pattern_should_offload_metrics() {
+    fn test_remote_pattern_should_offload_avg_histograms() {
         let mut stats = RemotePatternStats::default();
-        let false_before = COPR_REMOTE_LAZY_SHOULD_OFFLOAD_COUNTER
-            .with_label_values(&["false"])
-            .get();
-        let true_before = COPR_REMOTE_LAZY_SHOULD_OFFLOAD_COUNTER
-            .with_label_values(&["true"])
-            .get();
         let avg_size_count_before = COPR_REMOTE_LAZY_AVG_SIZE_HISTOGRAM.get_sample_count();
         let avg_dur_count_before = COPR_REMOTE_LAZY_AVG_DURATION_HISTOGRAM.get_sample_count();
 
@@ -1325,52 +1307,11 @@ mod tests {
         stats.push(101, Duration::from_millis(1));
         assert!(stats.should_offload(100, Duration::from_secs(1)));
 
-        let false_after = COPR_REMOTE_LAZY_SHOULD_OFFLOAD_COUNTER
-            .with_label_values(&["false"])
-            .get();
-        let true_after = COPR_REMOTE_LAZY_SHOULD_OFFLOAD_COUNTER
-            .with_label_values(&["true"])
-            .get();
         let avg_size_count_after = COPR_REMOTE_LAZY_AVG_SIZE_HISTOGRAM.get_sample_count();
         let avg_dur_count_after = COPR_REMOTE_LAZY_AVG_DURATION_HISTOGRAM.get_sample_count();
 
-        assert_eq!(false_after, false_before + 1);
-        assert_eq!(true_after, true_before + 1);
         assert_eq!(avg_size_count_after, avg_size_count_before + 1);
         assert_eq!(avg_dur_count_after, avg_dur_count_before + 1);
-    }
-
-    #[test]
-    fn test_remote_context_should_offload_without_history_counts_false() {
-        let false_before = COPR_REMOTE_LAZY_SHOULD_OFFLOAD_COUNTER
-            .with_label_values(&["false"])
-            .get();
-        let true_before = COPR_REMOTE_LAZY_SHOULD_OFFLOAD_COUNTER
-            .with_label_values(&["true"])
-            .get();
-        let runtime = tokio::runtime::Runtime::new().unwrap();
-        let remote_ctx = RemoteContext::new(
-            "http://remote-worker".to_string(),
-            "http://cop-worker".to_string(),
-            100,
-            1,
-            Duration::from_secs(1),
-            Arc::new(security::SecurityManager::default()),
-            runtime.handle().clone(),
-            "".to_string(),
-        )
-        .unwrap();
-
-        assert!(!remote_ctx.should_offload("no-history-pattern"));
-
-        let false_after = COPR_REMOTE_LAZY_SHOULD_OFFLOAD_COUNTER
-            .with_label_values(&["false"])
-            .get();
-        let true_after = COPR_REMOTE_LAZY_SHOULD_OFFLOAD_COUNTER
-            .with_label_values(&["true"])
-            .get();
-        assert_eq!(false_after, false_before + 1);
-        assert_eq!(true_after, true_before);
     }
 
     fn new_table_scan_executor(tbl_id: i64, col_ids: Vec<i64>) -> tipb::Executor {
