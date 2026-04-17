@@ -108,6 +108,15 @@ impl ReadSubscriberData {
                 );
             }
 
+            if old_cpu.low_priority_dag_global_enabled != new_cpu.low_priority_dag_global_enabled
+                || old_cpu.low_priority_dag_global_ratio != new_cpu.low_priority_dag_global_ratio
+            {
+                manager.update_low_priority_dag_settings(
+                    new_cpu.low_priority_dag_global_enabled,
+                    new_cpu.low_priority_dag_global_ratio,
+                );
+            }
+
             if old_cpu.enable_fair_allocation != new_cpu.enable_fair_allocation
                 || old_cpu.fair_allocation_threshold != new_cpu.fair_allocation_threshold
             {
