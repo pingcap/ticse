@@ -570,7 +570,8 @@ fn test_cdc_stale_epoch_after_region_ready_impl<F: KvFormat>() {
     // Like `test_cdc_not_leader`, avoid the left-most pre-split region. This
     // case wants a region that is already ready so a zero epoch is rejected as
     // stale, not one that is still finishing leader election after bootstrap.
-    let region_id = suite.cluster.get_region(b"xkey1").id;
+    let (region, _) = must_get_stable_region_and_leader(&mut suite, b"xkey1");
+    let region_id = region.get_id();
     let req = suite.new_changedata_request(region_id);
     let (mut req_tx, event_feed_wrap, receive_event) =
         new_event_feed(suite.get_region_cdc_client(region_id));
@@ -604,7 +605,16 @@ fn test_cdc_stale_epoch_after_region_ready_impl<F: KvFormat>() {
         other => panic!("unknown event {:?}", other),
     }
 
+    // The zero-epoch request only proves CDC can reject stale epochs. Bootstrap
+    // may still be finishing replica changes and can move leadership after that
+    // response is returned. Reconnect through the current stable leader before
+    // retrying with the real epoch, otherwise the old stream can race into a
+    // transient `NotLeader`.
+    let (stable_region, _) = must_get_stable_region_and_leader(&mut suite, b"xkey1");
+    assert_eq!(stable_region.get_id(), region_id);
     req.set_region_epoch(suite.get_context(region_id).take_region_epoch());
+    let (mut req_tx, resp_rx) = suite.get_region_cdc_client(region_id).event_feed().unwrap();
+    let _resp_rx = event_feed_wrap.replace(Some(resp_rx));
     block_on(req_tx.send((req, WriteFlags::default()))).unwrap();
     // Must receive epoch not match error.
     let mut events = receive_event(false).events.to_vec();
