@@ -720,6 +720,11 @@ fn iceberg_primitive_type(column: &ColumnInfo) -> Result<IcebergPrimitiveType, S
             | FieldTypeTp::LongLong
             | FieldTypeTp::Year,
         ) => Ok(IcebergPrimitiveType::Long),
+        Some(FieldTypeTp::NewDecimal) => {
+            // Preserve TiDB DECIMAL text exactly until this seam grows a real
+            // Iceberg decimal primitive.
+            Ok(IcebergPrimitiveType::String)
+        }
         Some(FieldTypeTp::VarChar | FieldTypeTp::VarString | FieldTypeTp::String)
             if column.field_type.collate != "binary" =>
         {
@@ -2094,6 +2099,21 @@ mod tests {
             .is_ok()
     }
 
+    fn is_tpcc_business_table_name(table_name: &str) -> bool {
+        matches!(
+            table_name.to_ascii_lowercase().as_str(),
+            "warehouse"
+                | "district"
+                | "customer"
+                | "history"
+                | "new_order"
+                | "orders"
+                | "order_line"
+                | "stock"
+                | "item"
+        )
+    }
+
     fn real_packed_meta_object_key() -> String {
         env::var("NATIVE_BR_REAL_PACKED_META_OBJECT_KEY").unwrap_or_else(|_| {
             "backup/tpcc300/7628844331459966093/_meta/20261504/070237.meta".to_owned()
@@ -2198,7 +2218,7 @@ mod tests {
             .collect();
         targets.sort_by_key(|(database_name, table_name)| {
             (
-                !database_name.to_ascii_lowercase().contains("tpcc"),
+                !is_tpcc_business_table_name(table_name),
                 !table_name.eq_ignore_ascii_case("warehouse"),
                 database_name.clone(),
                 table_name.clone(),
@@ -3047,7 +3067,8 @@ mod tests {
                             FieldTypeTp::LongLong,
                             (FieldTypeFlag::PRIMARY_KEY | FieldTypeFlag::NOT_NULL).bits(),
                         ),
-                        test_column(2, 1, "name", FieldTypeTp::VarChar, 0),
+                        test_column(2, 1, "tax", FieldTypeTp::NewDecimal, 0),
+                        test_column(3, 2, "name", FieldTypeTp::VarChar, 0),
                     ],
                 )
             },
@@ -3055,8 +3076,12 @@ mod tests {
         let batch = build_iceberg_table_batch(
             &resolved,
             ExportTableRows {
-                column_names: vec!["id".to_owned(), "name".to_owned()],
-                rows: vec![vec![Some("7".to_owned()), Some("alice".to_owned())]],
+                column_names: vec!["id".to_owned(), "tax".to_owned(), "name".to_owned()],
+                rows: vec![vec![
+                    Some("7".to_owned()),
+                    Some("0.0725".to_owned()),
+                    Some("alice".to_owned()),
+                ]],
             },
         )
         .unwrap();
@@ -3074,6 +3099,12 @@ mod tests {
                 },
                 IcebergField {
                     field_id: 2,
+                    name: "tax".to_owned(),
+                    nullable: true,
+                    data_type: IcebergPrimitiveType::String,
+                },
+                IcebergField {
+                    field_id: 3,
                     name: "name".to_owned(),
                     nullable: true,
                     data_type: IcebergPrimitiveType::String,
@@ -3084,6 +3115,7 @@ mod tests {
             batch.rows,
             vec![vec![
                 Some(IcebergValue::Long(7)),
+                Some(IcebergValue::String("0.0725".to_owned())),
                 Some(IcebergValue::String("alice".to_owned())),
             ]],
         );
@@ -4001,6 +4033,12 @@ mod tests {
             MasterKey::new(&[7u8; 32]),
         );
         let (table, batch) = real_non_empty_iceberg_export(&ctx);
+        assert!(
+            is_tpcc_business_table_name(&table.table_info.name.o),
+            "expected a tpcc business table, got {}.{} instead",
+            table.database_name,
+            table.table_info.name.o,
+        );
         let table_object_key = format!(
             "tmp/packed-to-iceberg/{}/{}/{}",
             packed.keyspace_id, table.database_id, table.table_info.id,
