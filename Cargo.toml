@@ -595,7 +595,7 @@ paste = { version = "1.0.15", default-features = true }
 pdqselect = { version = "0.1", default-features = true }
 pin-project = { version = "1.0", default-features = true }
 pnet_datalink = { version = "0.23", default-features = true }
-pprof = { version = "0.14", default-features = false, features = [
+pprof = { version = "0.15", default-features = false, features = [
     "flamegraph",
     "frame-pointer",
     "protobuf-codec",

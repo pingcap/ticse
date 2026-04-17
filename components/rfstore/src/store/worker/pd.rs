@@ -2011,6 +2011,7 @@ impl PdRunner {
             flush_store_inspect_slow_score_metrics(factor, score);
         }
         let id = slow_score_tick_result.tick_id;
+        let ttl = slow_score_tick_result.timeout_threshold;
         let scheduler = self.scheduler.clone();
 
         let inspector = {
@@ -2070,6 +2071,7 @@ impl PdRunner {
         let msg = StoreMsg::LatencyInspect {
             factor,
             send_time: TiInstant::now(),
+            ttl,
             inspector,
         };
         self.router.send_store(msg);
