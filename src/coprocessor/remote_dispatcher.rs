@@ -681,12 +681,6 @@ impl RemotePatternStats {
         }
     }
 
-    #[cfg(test)]
-    fn should_offload(&self, threshold_size: usize, threshold_dur: Duration) -> bool {
-        self.should_offload_decision(threshold_size, threshold_dur)
-            .should_offload()
-    }
-
     fn should_offload_decision(
         &self,
         threshold_size: usize,
