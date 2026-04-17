@@ -915,8 +915,7 @@ impl<E: Engine> Endpoint<E> {
                         ));
                     }
                 }
-            } else {
-                // No runtime token checking - use existing path
+            } else if cpu_token_handle.is_some() {
                 if let Some(semaphore) = &semaphore {
                     CpuObserveFuture::new(limit_concurrency(
                         handle_request_future,
@@ -927,6 +926,13 @@ impl<E: Engine> Endpoint<E> {
                 } else {
                     CpuObserveFuture::new(handle_request_future).await
                 }
+            } else {
+                let deadline_res = if let Some(semaphore) = &semaphore {
+                    limit_concurrency(handle_request_future, semaphore, LIGHT_TASK_THRESHOLD).await
+                } else {
+                    handle_request_future.await
+                };
+                (Duration::ZERO, deadline_res)
             };
 
         // Step 3: Record actual CPU usage using the accurate thread-level measurement
@@ -1240,6 +1246,7 @@ impl<E: Engine> Endpoint<E> {
         peer: &Option<String>,
     ) -> impl Future<Output = Vec<coppb::StoreBatchTaskResponse>> {
         let mut batch_futs = Vec::with_capacity(req.tasks.len());
+        let previous_tracker = get_tls_tracker_token();
         let batch_reqs: Vec<(coppb::Request, u64)> = req
             .take_tasks()
             .iter_mut()
@@ -1262,18 +1269,20 @@ impl<E: Engine> Endpoint<E> {
                 RequestType::Unknown,
                 cur_req.start_ts,
             );
-            let mut response = coppb::StoreBatchTaskResponse::new();
-            response.set_task_id(task_id);
-            match self.parse_request_and_check_memory_locks(
+            let cur_tracker = GLOBAL_TRACKERS.insert(::tracker::Tracker::new(request_info));
+            set_tls_tracker_token(cur_tracker);
+            let parse_result = self.parse_request_and_check_memory_locks(
                 cur_req,
                 peer.clone(),
                 false,
                 self.max_resp_size.load(Ordering::Relaxed),
-            ) {
+            );
+            let mut response = coppb::StoreBatchTaskResponse::new();
+            response.set_task_id(task_id);
+            match parse_result {
                 Ok(r) => {
-                    let cur_tracker = GLOBAL_TRACKERS.insert(::tracker::Tracker::new(request_info));
-                    set_tls_tracker_token(cur_tracker);
                     let fut = self.handle_unary_request(r);
+                    set_tls_tracker_token(previous_tracker);
                     let fut = async move {
                         let res = fut.await;
                         match res {
@@ -1304,10 +1313,14 @@ impl<E: Engine> Endpoint<E> {
 
                     batch_futs.push(future::Either::Left(fut));
                 }
-                Err(e) => batch_futs.push(future::Either::Right(async move {
-                    make_error_batch_response(&mut response, e);
-                    response
-                })),
+                Err(e) => {
+                    set_tls_tracker_token(previous_tracker);
+                    GLOBAL_TRACKERS.remove(cur_tracker);
+                    batch_futs.push(future::Either::Right(async move {
+                        make_error_batch_response(&mut response, e);
+                        response
+                    }));
+                }
             }
         }
         stream::FuturesOrdered::from_iter(batch_futs).collect()
