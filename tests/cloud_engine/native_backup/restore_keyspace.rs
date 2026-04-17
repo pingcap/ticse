@@ -72,8 +72,7 @@ use crate::{
     native_backup::DummyStepReporter,
     new_security_config,
     transaction::helper::{
-        must_unlocked, must_written_with_properties, new_lock_mutation,
-        new_shared_lock_mutation,
+        must_unlocked, must_written_with_properties, new_lock_mutation, new_shared_lock_mutation,
     },
     wait_for_keyspace_stats,
 };
