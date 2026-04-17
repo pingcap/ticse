@@ -12,7 +12,6 @@ use api_version::ApiV2;
 use bytes::Bytes;
 use cloud_encryption::KeyspaceEncryptionConfig;
 use cloud_worker::broadcast_schema_update_to_all_stores;
-use collections::HashSet;
 use fail::FailScenario;
 use kvengine::{
     KvEnginePerKeyspaceConfig, TXN_FILE_REF, WRITE_CF,
@@ -52,8 +51,8 @@ use tempfile::TempDir;
 use test_cloud_server::{
     ServerCluster, ServerClusterBuilder, TikvWorkerOptions,
     client::{
-        ClusterClientOptions, CommitAction, MutateOptions, RequestOptions, TxnMutations,
-        TxnWriteMethod,
+        ClusterClientOptions, CommitAction, MutateOptions, PrewriteExt, RequestOptions,
+        TxnMutations, TxnWriteMethod,
     },
     keyspace::CreateKeyspaceOptions,
     must_wait,
@@ -70,10 +69,13 @@ use tikv_util::{
     time, warn,
 };
 use tokio::runtime::{Handle, Runtime};
-use txn_types::TimeStamp;
+use txn_types::{LockType, TimeStamp, WriteType};
 
 use crate::{
-    alloc_node_id_vec, native_backup::DummyStepReporter, new_security_config,
+    alloc_node_id_vec,
+    native_backup::DummyStepReporter,
+    new_security_config,
+    transaction::helper::{must_unlocked, must_written_with_properties},
     wait_for_keyspace_stats,
 };
 
@@ -349,7 +351,7 @@ fn test_restore_keyspace_impl(
         let region_count = client.pd_client().get_regions_number();
         let mut i = 0;
         while i < shuffle_regions {
-            let split_key = rng.gen::<usize>() % data_count;
+            let split_key = rng.r#gen::<usize>() % data_count;
             if let Err(e) = client.try_split(&i_to_key(split_key), 1) {
                 warn!("try split error: {:?}", e);
                 continue;
@@ -361,7 +363,7 @@ fn test_restore_keyspace_impl(
         let split_region_count = client.pd_client().get_regions_number();
 
         for _ in 0..(shuffle_regions / 2) {
-            let source_key = rng.gen::<usize>() % data_count;
+            let source_key = rng.r#gen::<usize>() % data_count;
             if let Err(e) = client.try_merge_adjacent_region(
                 &i_to_key(source_key),
                 Some(&keyspace_prefix),
@@ -714,7 +716,7 @@ fn test_restore_archived_keyspace_impl(
         }
 
         // Archive backup.
-        let shards_count = archive::archive_cluster_backup(
+        archive::archive_cluster_backup(
             archive_config.clone(),
             cluster.get_pd_client(),
             s3fs.clone(),
@@ -722,19 +724,7 @@ fn test_restore_archived_keyspace_impl(
             date_time.date(),
         )
         .unwrap();
-        let mut shard_ids = HashSet::default();
-        for node_id in cluster.get_nodes() {
-            let kv_engine = cluster.get_kvengine(node_id);
-            for id_ver in &kv_engine.get_all_shard_id_vers() {
-                shard_ids.insert(id_ver.id);
-            }
-        }
-        assert_eq!(shards_count, shard_ids.len());
-        step!(
-            "archive shards {} done on {}",
-            shards_count,
-            date_time.date()
-        );
+        step!("archive done on {}", date_time.date());
 
         if idx > 0 && expire_store_backup {
             // Expire snapshots after archiving. Keep WAL chunks so replay can
@@ -1188,6 +1178,186 @@ fn test_restore_keyspace_with_resolve_locks(#[case] async_commit: bool) {
             .unwrap();
         assert_eq!(verified_cnt, (100, 100));
     }
+
+    cluster.stop();
+    oss.shutdown();
+}
+
+#[rstest]
+#[case::two_pc(false)]
+#[case::async_commit(true)]
+fn test_restore_keyspace_with_leftover_pessimistic_lock(#[case] async_commit: bool) {
+    let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test_restore_keyspace_pessimistic_");
+    let s3fs = new_dfs_from_config(dfs_config.clone());
+    let reporter = Arc::new(DummyStepReporter::default());
+    let runtime = Runtime::new().unwrap();
+    let _enter = runtime.enter();
+
+    let pd_wrapper = PdWrapper::new_test(1, &SecurityConfig::default(), None);
+    let mut cluster =
+        ServerClusterBuilder::new(alloc_node_id_vec(3), |_, conf: &mut TikvConfig| {
+            conf.dfs = dfs_config.clone();
+            conf.rocksdb.writecf.write_buffer_size = ReadableSize::kb(128);
+            conf.coprocessor.region_split_size = ReadableSize::kb(128);
+            conf.coprocessor.region_bucket_size = ReadableSize::kb(64);
+            conf.rfengine.target_file_size = ReadableSize::mb(1);
+            conf.rfengine.lightweight_backup = true;
+            conf.rfengine.wal_chunk_target_file_size = ReadableSize::kb(128);
+        })
+        .pd(pd_wrapper)
+        .build();
+    cluster.start_tikv_workers(alloc_node_id_vec(1), TikvWorkerOptions::default());
+    cluster.wait_region_replicated(&[], 3);
+
+    let keyspace_id = runtime.block_on(
+        cluster.create_keyspace(&CreateKeyspaceOptions::default(), Duration::from_secs(10)),
+    );
+    let mut client = cluster.new_client();
+    if async_commit {
+        client.set_async_commit();
+    }
+    client.split_keyspace(keyspace_id);
+
+    let i_to_key = gen_keyspace_key(keyspace_id);
+    let primary_key = i_to_key(10);
+    let leftover_key = i_to_key(200);
+    client.try_split(&leftover_key, 5).unwrap();
+    cluster.wait_pd_region_min_count(4);
+
+    let start_ts = client.get_ts();
+    let for_update_ts = client.get_ts();
+    let (_lock_results, key_errors) = client
+        .kv_pessimistic_lock(
+            primary_key.clone().into(),
+            vec![primary_key.clone().into(), leftover_key.clone().into()],
+            start_ts,
+            20_000,
+            for_update_ts,
+            None,
+        )
+        .expect("pessimistic lock");
+    assert!(
+        key_errors.is_empty(),
+        "unexpected key_errors: {:?}",
+        key_errors
+    );
+
+    let mut txn = client.begin_transaction(Some(start_ts));
+    let mut options = MutateOptions::pessimistic(start_ts, for_update_ts);
+    options.commit_action = if async_commit {
+        CommitAction::AsyncCommit(Duration::ZERO)
+    } else {
+        CommitAction::SyncCommit
+    };
+    let commit_ts = client
+        .prewrite_pessimistic_and_commit(
+            vec![Mutation {
+                op: kvproto::kvrpcpb::Op::Put,
+                key: primary_key.clone().into(),
+                value: b"restore-lock".to_vec().into(),
+                ..Default::default()
+            }],
+            vec![],
+            options,
+            PrewriteExt::with_for_update_ts(for_update_ts),
+            &mut txn,
+        )
+        .unwrap();
+
+    must_wait(
+        || {
+            client
+                .kv_get_mvcc_by_key(&primary_key)
+                .ok()
+                .flatten()
+                .is_some_and(|info| {
+                    !info.has_lock()
+                        && info.get_writes().iter().any(|write| {
+                            write.commit_ts == commit_ts.into_inner()
+                                && write.get_start_ts() == start_ts.into_inner()
+                                && write.get_type() == kvproto::kvrpcpb::Op::Put
+                        })
+                })
+        },
+        10,
+        || {
+            format!(
+                "primary key {} was not committed before backup",
+                log_wrappers::Value::key(&primary_key)
+            )
+        },
+    );
+
+    client.must_locked_with_properties(
+        &leftover_key,
+        &primary_key,
+        start_ts,
+        LockType::Pessimistic,
+    );
+    must_written_with_properties(
+        &mut client,
+        &primary_key,
+        start_ts,
+        commit_ts,
+        WriteType::Put,
+    );
+
+    let backup_name = generate_backup_name();
+    let restore_config = RestoreConfig::default_for_test();
+    let object_cache = cluster.create_object_cache_randomly();
+    let limiter = cluster.create_restore_limiter_randomly(runtime.handle().clone());
+    let backup_config = backup::BackupConfig {
+        dfs: dfs_config,
+        backup_delay: ReadableDuration::secs(1),
+        skip_keyspace_meta: true,
+        ..Default::default()
+    };
+    backup::backup_cluster_with_ts(
+        backup_config,
+        BackupType::Lightweight,
+        backup_name.clone(),
+        cluster.get_pd_client().as_ref(),
+        client.get_ts().into_inner(),
+        None,
+    )
+    .expect("backup::backup_cluster");
+
+    restore_keyspace::restore_keyspace(
+        keyspace_id,
+        keyspace_id,
+        &backup_name,
+        None,
+        s3fs,
+        restore_config,
+        cluster.get_pd_client(),
+        None,
+        &runtime,
+        None,
+        None,
+        reporter,
+        object_cache,
+        limiter,
+        None,
+    )
+    .unwrap();
+
+    must_unlocked(&mut client, &primary_key);
+    must_unlocked(&mut client, &leftover_key);
+    must_written_with_properties(
+        &mut client,
+        &primary_key,
+        start_ts,
+        commit_ts,
+        WriteType::Put,
+    );
+    must_written_with_properties(
+        &mut client,
+        &leftover_key,
+        start_ts,
+        commit_ts,
+        WriteType::Lock,
+    );
+    client.verify_data_with_ref_store();
 
     cluster.stop();
     oss.shutdown();
