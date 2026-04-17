@@ -4734,6 +4734,29 @@ def CoprocessorDetail() -> RowPanel:
             metric="tikv_coprocessor_mem_lock_check_duration_seconds",
         ),
     )
+    layout.row(
+        [
+            graph_panel(
+                title="Remote Offload Decisions",
+                description=(
+                    "Final routing decisions in try_remote_dag_handler. "
+                    "decision: local|offload; reason: final blocking/pass reason. "
+                    "Use this panel for end-result attribution."
+                ),
+                yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "tikv_coprocessor_remote_offload_decision_total",
+                            by_labels=["decision", "reason"],
+                        ),
+                        legend_format="{{decision}}-{{reason}}",
+                        additional_groupby=True,
+                    ),
+                ],
+            ),
+        ]
+    )
     return layout.row_panel
 
 
