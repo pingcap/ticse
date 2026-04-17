@@ -51,3 +51,6 @@ Field ID Drift
 
 Iceberg Table Metadata Artifact
 新建 Iceberg 表时所生之第一份 metadata 真物；今轮所指，乃官方 `TableMetadata` 与其对应 JSON bytes，尚未写入 `metadata/` object key，然已可作后续 manifest、snapshot、与 DFS 落盘之根。
+
+Iceberg Metadata File Facts
+`Iceberg Table Metadata Artifact` 真写入 `metadata/00000-<uuid>.metadata.json` 之后，所回之最少事实：`object_key`、`metadata_location`、`file_size_bytes`。前者供 DFS/object-store 续用，次者供 Iceberg reader/catalog 指向此首份 metadata。
