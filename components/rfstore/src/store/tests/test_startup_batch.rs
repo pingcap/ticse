@@ -48,7 +48,7 @@ impl Drop for ReadinessGuard {
 
 #[test]
 fn test_startup_batch_activates_and_advances_on_connected() {
-    test_util::init_log_for_test();
+    ::test_util::init_log_for_test();
     set_properties(Some(GroupProperties::default()));
     let _readiness_guard = ReadinessGuard::capture();
     GLOBAL_SERVER_READINESS
@@ -207,7 +207,7 @@ fn test_startup_batch_activates_and_advances_on_connected() {
 
 #[test]
 fn test_startup_batch_final_batch_waits_for_peer_activation_before_ready() {
-    test_util::init_log_for_test();
+    ::test_util::init_log_for_test();
     set_properties(Some(GroupProperties::default()));
     let _readiness_guard = ReadinessGuard::capture();
     GLOBAL_SERVER_READINESS

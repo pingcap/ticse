@@ -924,6 +924,10 @@ Specific cautions:
   semantics, keep txn-file prewrite flow-controlled, and keep rollback /
   check-txn-status / resolve-lock / resolve-lock-lite cleanup paths
   unblocked for existing txn-file locks.
+- Async txn-file preparation belongs to an applier lifetime, not just to a
+  `(peer_id, log_index)` pair. Snapshot-reset re-registration bumps an
+  in-memory `apply_generation`, and stale-result validation must stay on the
+  applier thread rather than the peer thread.
 
 Testing guidance:
 - Prefer targeted tests in tests/cloud_engine or tests/cloud_engine_failpoints.
