@@ -178,6 +178,8 @@ where
                         }
                         #[cfg(debug_assertions)]
                         "/debug/sleep" => handle_sleep(ctx).await,
+                        #[cfg(debug_assertions)]
+                        "/debug/load-data-sleep" => handle_load_data_sleep(ctx).await,
                         native_br::BACKUPS_API_PATH => {
                             native_br::handle_backup(ctx.br_manager.clone(), req).await
                         }
@@ -346,6 +348,19 @@ async fn handle_sleep(_ctx: Arc<Context>) -> hyper::Result<hyper::Response<hyper
     std::thread::sleep(Duration::from_secs(5));
     info!("sleep done");
     http_response!(http::StatusCode::OK, "OK")
+}
+
+#[cfg(debug_assertions)]
+async fn handle_load_data_sleep(ctx: Arc<Context>) -> hyper::Result<hyper::Response<hyper::Body>> {
+    let load_data_manager = ctx.load_manager.clone();
+    spawn_and_await(ctx.thread_pool.clone(), async move {
+        info!("sleep for 5 seconds on load-data worker runtime");
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        drop(load_data_manager);
+        info!("load-data worker runtime sleep done");
+        http_response!(http::StatusCode::OK, "OK")
+    })
+    .await
 }
 
 /// Ref: https://docs.pingcap.com/tidb/stable/tidb-configuration-file/#copr-req-timeout-new-in-v750
