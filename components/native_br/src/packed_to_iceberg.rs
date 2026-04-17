@@ -156,6 +156,37 @@ pub struct IcebergDataFileDescriptor {
 }
 
 impl IcebergTableBatch {
+    /// Reassign this batch's field ids to the canonical numbering used when an
+    /// Iceberg library creates a brand-new table from scratch.
+    ///
+    /// Today this export seam only emits top-level primitive columns, so the
+    /// canonical numbering is simply the table column order starting at 1.
+    /// Callers that need Parquet bytes and new-table metadata to agree should
+    /// run this once, then reuse the returned batch for both paths.
+    pub fn with_fresh_field_ids(&self) -> Result<Self, String> {
+        Ok(Self {
+            database_name: self.database_name.clone(),
+            table_name: self.table_name.clone(),
+            fields: self
+                .fields
+                .iter()
+                .enumerate()
+                .map(|(field_idx, field)| {
+                    Ok(IcebergField {
+                        field_id: i32::try_from(field_idx + 1).map_err(|e| {
+                            format!(
+                                "too many iceberg fields in {}.{} to assign fresh ids: {e}",
+                                self.database_name, self.table_name
+                            )
+                        })?,
+                        ..field.clone()
+                    })
+                })
+                .collect::<Result<Vec<_>, String>>()?,
+            rows: self.rows.clone(),
+        })
+    }
+
     /// Convert the current batch columns into an official Iceberg schema.
     pub fn to_iceberg_schema(&self) -> Result<IcebergSpecSchema, String> {
         iceberg_spec_schema_from_fields(&self.fields)
@@ -2157,22 +2188,43 @@ mod tests {
         )]))
         .unwrap();
         let batch = block_on(ctx.build_iceberg_table_batch(&resolved[0])).unwrap();
-        let parquet = batch.encode_parquet_bytes().unwrap();
+        let fresh = batch.with_fresh_field_ids().unwrap();
+        let parquet = fresh.encode_parquet_bytes().unwrap();
         let reader = SerializedFileReader::new(parquet.bytes.clone()).unwrap();
         let schema_fields = reader.metadata().file_metadata().schema().get_fields();
+        let metadata = IcebergSpecTableMetadataBuilder::from_table_creation(
+            fresh
+                .to_iceberg_table_creation(format!(
+                    "s3://mock-bucket/warehouse/{}/{}",
+                    fresh.database_name.to_lowercase(),
+                    fresh.table_name.to_lowercase(),
+                ))
+                .unwrap(),
+        )
+        .unwrap()
+        .build()
+        .unwrap()
+        .metadata;
 
         assert_eq!(resolved.len(), 1);
-        assert_eq!(batch.database_name, *database_name);
-        assert_eq!(batch.table_name, *table_name);
+        assert_eq!(fresh.database_name, *database_name);
+        assert_eq!(fresh.table_name, *table_name);
         assert_eq!(
             reader.metadata().file_metadata().num_rows(),
             i64::try_from(parquet.row_count).unwrap()
         );
-        assert_eq!(schema_fields.len(), batch.fields.len());
-        assert_eq!(
-            schema_fields[0].get_basic_info().id(),
-            batch.fields[0].field_id
-        );
+        assert_eq!(schema_fields.len(), fresh.fields.len());
+        for (parquet_field, field) in schema_fields.iter().zip(fresh.fields.iter()) {
+            assert_eq!(parquet_field.get_basic_info().id(), field.field_id);
+            assert_eq!(
+                metadata
+                    .current_schema()
+                    .field_by_id(field.field_id)
+                    .unwrap()
+                    .name,
+                field.name
+            );
+        }
     }
 
     #[test]
@@ -2460,7 +2512,7 @@ mod tests {
     }
 
     #[test]
-    fn playground_iceberg_table_creation_freezes_batch_field_ids_before_metadata_builder() {
+    fn playground_fresh_iceberg_field_ids_match_parquet_and_new_table_metadata() {
         let batch = IcebergTableBatch {
             database_name: "Analytics".to_owned(),
             table_name: "Orders".to_owned(),
@@ -2482,26 +2534,52 @@ mod tests {
         };
         let table_location = "s3://mock-bucket/warehouse/analytics/orders".to_owned();
 
-        let creation = batch
-            .to_iceberg_table_creation(table_location.clone())
-            .unwrap();
+        let drifted_metadata = IcebergSpecTableMetadataBuilder::from_table_creation(
+            batch
+                .to_iceberg_table_creation(table_location.clone())
+                .unwrap(),
+        )
+        .unwrap()
+        .build()
+        .unwrap()
+        .metadata;
+        assert!(drifted_metadata.current_schema().field_by_id(101).is_none());
 
-        assert_eq!(creation.location.as_deref(), Some(table_location.as_str()));
-        assert_eq!(creation.schema.field_by_id(101).unwrap().name, "id");
-        assert_eq!(creation.schema.field_by_id(205).unwrap().name, "name");
+        let fresh = batch.with_fresh_field_ids().unwrap();
+        let parquet = fresh.encode_parquet_bytes().unwrap();
+        let parquet_reader = SerializedFileReader::new(parquet.bytes.clone()).unwrap();
+        let parquet_fields = parquet_reader
+            .metadata()
+            .file_metadata()
+            .schema()
+            .get_fields();
+        let metadata = IcebergSpecTableMetadataBuilder::from_table_creation(
+            fresh
+                .to_iceberg_table_creation(table_location.clone())
+                .unwrap(),
+        )
+        .unwrap()
+        .build()
+        .unwrap()
+        .metadata;
 
-        let metadata = IcebergSpecTableMetadataBuilder::from_table_creation(creation)
-            .unwrap()
-            .build()
-            .unwrap()
-            .metadata;
-
-        assert!(metadata.current_schema().field_by_id(101).is_none());
+        assert_eq!(fresh.fields[0].field_id, 1);
+        assert_eq!(fresh.fields[1].field_id, 2);
+        assert_eq!(
+            parquet_fields[0].get_basic_info().id(),
+            fresh.fields[0].field_id
+        );
+        assert_eq!(
+            parquet_fields[1].get_basic_info().id(),
+            fresh.fields[1].field_id
+        );
         assert_eq!(metadata.current_schema().field_by_id(1).unwrap().name, "id");
         assert_eq!(
             metadata.current_schema().field_by_id(2).unwrap().name,
             "name"
         );
+        assert_eq!(metadata.current_schema().highest_field_id(), 2);
+        assert_eq!(metadata.location(), table_location.as_str());
     }
 
     #[test]
