@@ -401,6 +401,8 @@ message MasterKey {
   string endpoint = 4;
   // The encrypted master key.
   bytes ciphertext = 5;
+  // The KMS encryption context, if applicable.
+  map<string, string> encryption_context = 6;
 }
 
 // Describes a data key that is used to encrypt user data. The data key itself
