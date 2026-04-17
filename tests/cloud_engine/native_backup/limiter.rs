@@ -136,6 +136,7 @@ fn test_restore_keyspace_throughput_limit() {
                     &config,
                     cluster.get_pure_pd_client(),
                     runtime.handle().clone(),
+                    0,
                 )
                 .expect("create ThroughputLimiter"),
             )
@@ -150,6 +151,7 @@ fn test_restore_keyspace_throughput_limit() {
             cluster.get_pd_client(),
             None,
             &runtime,
+            None,
             None,
             reporter.clone(),
             None,

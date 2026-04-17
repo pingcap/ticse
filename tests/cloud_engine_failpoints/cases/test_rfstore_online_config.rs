@@ -43,7 +43,8 @@ fn test_rfstore_online_config() {
     );
     let master_key = dfs
         .get_runtime()
-        .block_on(test_cfg.security.new_master_key());
+        .block_on(test_cfg.security.new_master_key())
+        .unwrap_or_else(|e| panic!("failed to decrypt test master key: {}", e));
     let security_manager = Arc::new(SecurityManager::new(&test_cfg.security).unwrap());
     let cfg = Config {
         tikv: test_cfg,
