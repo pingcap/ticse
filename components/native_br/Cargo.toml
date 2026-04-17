@@ -32,7 +32,7 @@ hex = { workspace = true }
 http = { workspace = true }
 hyper = { workspace = true }
 
-iceberg = { workspace = true }
+iceberg = { workspace = true, features = ["storage-memory"] }
 itertools = { workspace = true }
 kvengine = { workspace = true }
 kvenginepb = { workspace = true }

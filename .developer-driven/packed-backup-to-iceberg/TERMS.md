@@ -57,3 +57,6 @@ Iceberg Metadata File Facts
 
 Initial Append Snapshot
 新表之第一条 snapshot 边：以 `Append` 之义，把一份已写成之 `Iceberg Data File Descriptor` 挂到 table metadata 的 `current_snapshot` / `refs.main` 上，并预留一处 manifest list location。今轮先使 metadata 不复“空表”，而真正 manifest list avro 仍待后续续成。
+
+Iceberg Snapshot Manifest Facts
+把一条既有 snapshot 真落实为可追之 manifest artifacts 之后，所回之最少事实：manifest object key/location/size，与 manifest-list object key/location/size。reader 由 metadata 中之 `manifest_list` 入门，可循此再达首份 manifest 与其所列 data file。

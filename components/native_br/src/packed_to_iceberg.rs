@@ -17,12 +17,19 @@ use collections::HashSet;
 use engine_traits::GetObjectOptions;
 use iceberg::{
     TableCreation,
+    io::FileIOBuilder as IcebergFileIOBuilder,
     spec::{
         DataContentType as IcebergSpecDataContentType, DataFile as IcebergSpecDataFile,
         DataFileBuilder as IcebergSpecDataFileBuilder, DataFileFormat as IcebergSpecDataFileFormat,
-        MAIN_BRANCH as ICEBERG_MAIN_BRANCH, NestedField as IcebergSpecNestedField,
-        Operation as IcebergSpecOperation, PrimitiveType as IcebergSpecPrimitiveType,
-        Schema as IcebergSpecSchema, Snapshot as IcebergSpecSnapshot, Struct as IcebergSpecStruct,
+        FormatVersion as IcebergSpecFormatVersion, MAIN_BRANCH as ICEBERG_MAIN_BRANCH,
+        Manifest as IcebergSpecManifest, ManifestContentType as IcebergSpecManifestContentType,
+        ManifestEntry as IcebergSpecManifestEntry,
+        ManifestListWriter as IcebergSpecManifestListWriter,
+        ManifestMetadata as IcebergSpecManifestMetadata,
+        ManifestStatus as IcebergSpecManifestStatus, ManifestWriter as IcebergSpecManifestWriter,
+        NestedField as IcebergSpecNestedField, Operation as IcebergSpecOperation,
+        PrimitiveType as IcebergSpecPrimitiveType, Schema as IcebergSpecSchema,
+        Snapshot as IcebergSpecSnapshot, Struct as IcebergSpecStruct,
         Summary as IcebergSpecSummary, TableMetadata as IcebergSpecTableMetadata,
         TableMetadataBuilder as IcebergSpecTableMetadataBuilder, Type as IcebergSpecType,
     },
@@ -181,6 +188,18 @@ pub struct IcebergMetadataFileFacts {
     pub file_size_bytes: u64,
 }
 
+/// Minimal persisted-file facts returned after writing the first manifest file
+/// plus its manifest-list companion for one snapshot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IcebergSnapshotManifestFacts {
+    pub manifest_object_key: String,
+    pub manifest_location: String,
+    pub manifest_file_size_bytes: u64,
+    pub manifest_list_object_key: String,
+    pub manifest_list_location: String,
+    pub manifest_list_file_size_bytes: u64,
+}
+
 impl IcebergTableBatch {
     /// Reassign this batch's field ids to the canonical numbering used when an
     /// Iceberg library creates a brand-new table from scratch.
@@ -285,6 +304,16 @@ impl IcebergTableMetadataArtifact {
         dfs: &dyn Dfs,
     ) -> Result<IcebergMetadataFileFacts, String> {
         write_initial_iceberg_table_metadata_artifact_for_s3_dfs(self, dfs).await
+    }
+
+    /// Write the first manifest file and manifest-list avro for this table's
+    /// current snapshot to the current S3/MinIO-backed DFS.
+    pub async fn write_initial_snapshot_manifests_for_s3_dfs(
+        &self,
+        dfs: &dyn Dfs,
+        added_data_file: &IcebergDataFileDescriptor,
+    ) -> Result<IcebergSnapshotManifestFacts, String> {
+        write_initial_iceberg_snapshot_manifests_for_s3_dfs(self, dfs, added_data_file).await
     }
 }
 
@@ -1054,11 +1083,199 @@ async fn write_initial_iceberg_table_metadata_artifact_for_s3_dfs(
     })
 }
 
+async fn write_initial_iceberg_snapshot_manifests_for_s3_dfs(
+    artifact: &IcebergTableMetadataArtifact,
+    dfs: &dyn Dfs,
+    added_data_file: &IcebergDataFileDescriptor,
+) -> Result<IcebergSnapshotManifestFacts, String> {
+    let snapshot = artifact.metadata.current_snapshot().ok_or_else(|| {
+        format!(
+            "iceberg table metadata at {} has no current snapshot to materialize",
+            artifact.metadata.location()
+        )
+    })?;
+    let manifest_location = iceberg_initial_manifest_location(artifact.metadata.location())?;
+    let (manifest_bytes, manifest_file) = encode_initial_iceberg_manifest_avro_bytes(
+        &artifact.metadata,
+        snapshot,
+        &manifest_location,
+        added_data_file,
+    )
+    .await?;
+    let manifest_object_key = iceberg_s3_object_key(&dfs.get_storage_name(), &manifest_location)?;
+    dfs.put_object(
+        manifest_object_key.clone(),
+        manifest_bytes.clone(),
+        manifest_object_key.clone(),
+    )
+    .await
+    .map_err(|e| format!("failed to write iceberg manifest object {manifest_object_key}: {e}"))?;
+
+    let manifest_list_location = snapshot.manifest_list().to_owned();
+    let manifest_list_bytes = encode_initial_iceberg_manifest_list_avro_bytes(
+        &artifact.metadata,
+        snapshot,
+        manifest_file,
+    )
+    .await?;
+    let manifest_list_object_key =
+        iceberg_s3_object_key(&dfs.get_storage_name(), &manifest_list_location)?;
+    dfs.put_object(
+        manifest_list_object_key.clone(),
+        manifest_list_bytes.clone(),
+        manifest_list_object_key.clone(),
+    )
+    .await
+    .map_err(|e| {
+        format!("failed to write iceberg manifest list object {manifest_list_object_key}: {e}")
+    })?;
+
+    Ok(IcebergSnapshotManifestFacts {
+        manifest_object_key,
+        manifest_location,
+        manifest_file_size_bytes: u64::try_from(manifest_bytes.len()).map_err(|e| {
+            format!(
+                "failed to report size for iceberg manifest object {}: {e}",
+                artifact.metadata.location()
+            )
+        })?,
+        manifest_list_object_key,
+        manifest_list_location,
+        manifest_list_file_size_bytes: u64::try_from(manifest_list_bytes.len()).map_err(|e| {
+            format!(
+                "failed to report size for iceberg manifest list object {}: {e}",
+                artifact.metadata.location()
+            )
+        })?,
+    })
+}
+
+async fn encode_initial_iceberg_manifest_avro_bytes(
+    metadata: &IcebergSpecTableMetadata,
+    snapshot: &IcebergSpecSnapshot,
+    manifest_location: &str,
+    added_data_file: &IcebergDataFileDescriptor,
+) -> Result<(Bytes, iceberg::spec::ManifestFile), String> {
+    let staged = with_staged_iceberg_output("manifest.avro", |output| async move {
+        let entry_builder = IcebergSpecManifestEntry::builder()
+            .status(IcebergSpecManifestStatus::Added)
+            .data_file(added_data_file.to_iceberg_data_file()?);
+        let entry = match metadata.format_version() {
+            IcebergSpecFormatVersion::V1 => {
+                entry_builder.snapshot_id(snapshot.snapshot_id()).build()
+            }
+            IcebergSpecFormatVersion::V2 => entry_builder.build(),
+        };
+        let manifest = IcebergSpecManifest::new(
+            IcebergSpecManifestMetadata::builder()
+                .schema(metadata.current_schema().clone())
+                .schema_id(metadata.current_schema_id())
+                .format_version(metadata.format_version())
+                .partition_spec(metadata.default_partition_spec().as_ref().clone())
+                .content(IcebergSpecManifestContentType::Data)
+                .build(),
+            vec![entry],
+        );
+        let mut manifest_file =
+            IcebergSpecManifestWriter::new(output, snapshot.snapshot_id(), vec![])
+                .write(manifest)
+                .await
+                .map_err(|e| {
+                    format!(
+                        "failed to stage iceberg manifest for snapshot {} at {}: {e}",
+                        snapshot.snapshot_id(),
+                        manifest_location
+                    )
+                })?;
+        manifest_file.manifest_path = manifest_location.to_owned();
+        Ok(manifest_file)
+    })
+    .await?;
+    Ok(staged)
+}
+
+async fn encode_initial_iceberg_manifest_list_avro_bytes(
+    metadata: &IcebergSpecTableMetadata,
+    snapshot: &IcebergSpecSnapshot,
+    manifest_file: iceberg::spec::ManifestFile,
+) -> Result<Bytes, String> {
+    with_staged_iceberg_output("manifest-list.avro", |output| async move {
+        let mut writer = match metadata.format_version() {
+            IcebergSpecFormatVersion::V1 => IcebergSpecManifestListWriter::v1(
+                output,
+                snapshot.snapshot_id(),
+                snapshot.parent_snapshot_id(),
+            ),
+            IcebergSpecFormatVersion::V2 => IcebergSpecManifestListWriter::v2(
+                output,
+                snapshot.snapshot_id(),
+                snapshot.parent_snapshot_id(),
+                snapshot.sequence_number(),
+            ),
+        };
+        writer
+            .add_manifests(std::iter::once(manifest_file))
+            .map_err(|e| {
+                format!(
+                    "failed to stage iceberg manifest list for snapshot {} at {}: {e}",
+                    snapshot.snapshot_id(),
+                    snapshot.manifest_list(),
+                )
+            })?;
+        writer.close().await.map_err(|e| {
+            format!(
+                "failed to finalize iceberg manifest list for snapshot {} at {}: {e}",
+                snapshot.snapshot_id(),
+                snapshot.manifest_list(),
+            )
+        })?;
+        Ok(())
+    })
+    .await
+    .map(|(bytes, ())| bytes)
+}
+
+async fn with_staged_iceberg_output<T, F, Fut>(
+    file_name: &str,
+    build: F,
+) -> Result<(Bytes, T), String>
+where
+    F: FnOnce(iceberg::io::OutputFile) -> Fut,
+    Fut: std::future::Future<Output = Result<T, String>>,
+{
+    let staged_location = format!(
+        "memory:///packed-to-iceberg/{}/{}",
+        Uuid::new_v4(),
+        file_name
+    );
+    let file_io = IcebergFileIOBuilder::new("memory")
+        .build()
+        .map_err(|e| format!("failed to build in-memory iceberg file io for avro staging: {e}"))?;
+    let value =
+        build(file_io.new_output(&staged_location).map_err(|e| {
+            format!("failed to open iceberg staging output {staged_location}: {e}")
+        })?)
+        .await?;
+    let bytes = file_io
+        .new_input(&staged_location)
+        .map_err(|e| format!("failed to reopen iceberg staging output {staged_location}: {e}"))?
+        .read()
+        .await
+        .map_err(|e| {
+            format!("failed to read staged iceberg avro bytes from {staged_location}: {e}")
+        })?;
+    Ok((bytes, value))
+}
+
 fn iceberg_initial_metadata_location(table_location: &str) -> Result<String, String> {
     iceberg_metadata_child_location(
         table_location,
         &format!("00000-{}.metadata.json", Uuid::new_v4()),
     )
+}
+
+fn iceberg_initial_manifest_location(table_location: &str) -> Result<String, String> {
+    iceberg_metadata_child_location(table_location, &format!("{}-m0.avro", Uuid::new_v4()))
 }
 
 fn iceberg_initial_manifest_list_location(
@@ -1550,8 +1767,9 @@ mod tests {
     use futures::executor::block_on;
     use iceberg::spec::{
         DataContentType as IcebergSpecDataContentType, DataFileFormat as IcebergSpecDataFileFormat,
-        MAIN_BRANCH as ICEBERG_MAIN_BRANCH, Operation as IcebergSpecOperation,
-        PrimitiveType as IcebergSpecPrimitiveType, TableMetadata as IcebergSpecTableMetadata,
+        MAIN_BRANCH as ICEBERG_MAIN_BRANCH, ManifestList as IcebergSpecManifestList,
+        Operation as IcebergSpecOperation, PrimitiveType as IcebergSpecPrimitiveType,
+        TableMetadata as IcebergSpecTableMetadata,
         TableMetadataBuilder as IcebergSpecTableMetadataBuilder, Type as IcebergSpecType,
     };
     use kvengine::{
@@ -3109,6 +3327,260 @@ mod tests {
             format!("s3://mock-bucket/{}", facts.object_key)
         );
         assert_eq!(facts.file_size_bytes, artifact.json_bytes.len() as u64);
+    }
+
+    #[test]
+    fn playground_write_initial_iceberg_snapshot_manifests_for_s3_dfs() {
+        let batch = IcebergTableBatch {
+            database_name: "Analytics".to_owned(),
+            table_name: "Orders".to_owned(),
+            fields: vec![
+                IcebergField {
+                    field_id: 101,
+                    name: "id".to_owned(),
+                    nullable: false,
+                    data_type: IcebergPrimitiveType::Long,
+                },
+                IcebergField {
+                    field_id: 205,
+                    name: "name".to_owned(),
+                    nullable: true,
+                    data_type: IcebergPrimitiveType::String,
+                },
+            ],
+            rows: vec![
+                vec![
+                    Some(IcebergValue::Long(7)),
+                    Some(IcebergValue::String("alice".to_owned())),
+                ],
+                vec![Some(IcebergValue::Long(8)), None],
+            ],
+        };
+        let descriptor = IcebergDataFileFacts {
+            object_key: "warehouse/analytics/orders/data/00000.parquet".to_owned(),
+            file_size_bytes: 517,
+            row_count: 2,
+        }
+        .describe_at_location("s3://mock-bucket/warehouse/analytics/orders/data/00000.parquet")
+        .unwrap();
+        let appended = batch
+            .build_initial_table_metadata_artifact(
+                "s3://mock-bucket/warehouse/analytics/orders".to_owned(),
+            )
+            .unwrap()
+            .with_initial_append_snapshot(&descriptor)
+            .unwrap();
+        let dfs = MockObjectDfs::new();
+
+        let facts =
+            block_on(appended.write_initial_snapshot_manifests_for_s3_dfs(&dfs, &descriptor))
+                .unwrap();
+        let manifest_list_bytes = block_on(dfs.get_object(
+            facts.manifest_list_object_key.clone(),
+            facts.manifest_list_object_key.clone(),
+            GetObjectOptions::default(),
+        ))
+        .unwrap();
+        let manifest_bytes = block_on(dfs.get_object(
+            facts.manifest_object_key.clone(),
+            facts.manifest_object_key.clone(),
+            GetObjectOptions::default(),
+        ))
+        .unwrap();
+        let snapshot = appended.metadata.current_snapshot().unwrap();
+        let default_spec_id = appended.metadata.default_partition_spec_id();
+        let partition_type = appended
+            .metadata
+            .default_partition_spec()
+            .partition_type(appended.metadata.current_schema())
+            .unwrap();
+        let manifest_list = IcebergSpecManifestList::parse_with_version(
+            &manifest_list_bytes,
+            appended.metadata.format_version(),
+            move |spec_id| {
+                if spec_id == default_spec_id {
+                    Ok(Some(partition_type.clone()))
+                } else {
+                    Ok(None)
+                }
+            },
+        )
+        .unwrap();
+        let manifest = IcebergSpecManifest::parse_avro(&manifest_bytes).unwrap();
+        let manifest_list_entry = manifest_list.entries().first().unwrap();
+        let manifest_entry = manifest.entries().first().unwrap();
+
+        assert_eq!(facts.manifest_list_location, snapshot.manifest_list());
+        assert_eq!(
+            facts.manifest_list_file_size_bytes,
+            manifest_list_bytes.len() as u64
+        );
+        assert_eq!(facts.manifest_file_size_bytes, manifest_bytes.len() as u64);
+        assert!(
+            facts
+                .manifest_object_key
+                .starts_with("warehouse/analytics/orders/metadata/")
+        );
+        assert!(facts.manifest_object_key.ends_with("-m0.avro"));
+        assert_eq!(manifest_list.entries().len(), 1);
+        assert_eq!(manifest_list_entry.manifest_path, facts.manifest_location);
+        assert_eq!(
+            manifest_list_entry.added_snapshot_id,
+            snapshot.snapshot_id()
+        );
+        assert_eq!(
+            manifest_list_entry.sequence_number,
+            snapshot.sequence_number()
+        );
+        assert_eq!(
+            manifest_list_entry.min_sequence_number,
+            snapshot.sequence_number()
+        );
+        assert_eq!(manifest_list_entry.added_files_count, Some(1));
+        assert_eq!(
+            manifest_list_entry.added_rows_count,
+            Some(descriptor.record_count)
+        );
+        assert_eq!(manifest.entries().len(), 1);
+        assert_eq!(manifest_entry.status(), IcebergSpecManifestStatus::Added);
+        assert_eq!(manifest_entry.file_path(), descriptor.location);
+        assert_eq!(
+            manifest_entry.file_size_in_bytes(),
+            descriptor.file_size_bytes
+        );
+        assert_eq!(manifest_entry.record_count(), descriptor.record_count);
+        assert_eq!(
+            manifest_entry.file_format(),
+            IcebergSpecDataFileFormat::Parquet
+        );
+        assert!(manifest_entry.data_file().partition().fields().is_empty());
+    }
+
+    #[test]
+    #[ignore = "requires local MinIO real packed backup"]
+    fn playground_write_initial_iceberg_snapshot_manifests_for_s3_dfs_from_real_packed_backup() {
+        test_util::init_log_for_test();
+
+        let dfs = real_packed_meta_dfs();
+        let packed =
+            get_packed_backup_meta_by_object_key(dfs.as_ref(), &real_packed_meta_object_key())
+                .unwrap();
+        let ctx = PackedExportContext::from_packed_backup(
+            &packed,
+            dfs.clone(),
+            MasterKey::new(&[7u8; 32]),
+        );
+        let dbs = block_on(load_schema(
+            ctx.kv_scanner(),
+            &ApiV2::get_keyspace_prefix_by_id(ctx.keyspace_id()),
+            ctx.read_ts(),
+        ))
+        .unwrap();
+        let (database_name, table_name) = dbs
+            .iter()
+            .flat_map(|db| {
+                db.tables
+                    .iter()
+                    .filter(|table| table_supports_iceberg_batch(table))
+                    .map(move |table| (&db.name.o, &table.name.o))
+            })
+            .find(|(_, table_name)| table_name.eq_ignore_ascii_case("warehouse"))
+            .or_else(|| {
+                dbs.iter().find_map(|db| {
+                    db.tables
+                        .iter()
+                        .find(|table| table_supports_iceberg_batch(table))
+                        .map(|table| (&db.name.o, &table.name.o))
+                })
+            })
+            .unwrap();
+        let resolved = block_on(ctx.load_resolved_export_tables(&[ExportTableTarget::new(
+            database_name.clone(),
+            table_name.clone(),
+        )]))
+        .unwrap();
+        let batch = block_on(ctx.build_iceberg_table_batch(&resolved[0])).unwrap();
+        let parquet = batch.encode_parquet_bytes().unwrap();
+        let table_object_key = format!(
+            "tmp/packed-to-iceberg/{}/{}/{}",
+            packed.keyspace_id, resolved[0].database_id, resolved[0].table_info.id,
+        );
+        let parquet_object_key =
+            format!("{table_object_key}/data/00000-{}.parquet", Uuid::new_v4());
+        let parquet_facts = dfs
+            .get_runtime()
+            .block_on(parquet.write_to_object_key(dfs.as_ref(), parquet_object_key))
+            .unwrap();
+        let descriptor = parquet_facts.describe_for_s3_dfs(dfs.as_ref()).unwrap();
+        let appended = batch
+            .build_initial_table_metadata_artifact(format!(
+                "s3://{}/{}",
+                dfs.get_storage_name(),
+                table_object_key,
+            ))
+            .unwrap()
+            .with_initial_append_snapshot(&descriptor)
+            .unwrap();
+
+        let facts = dfs
+            .get_runtime()
+            .block_on(
+                appended.write_initial_snapshot_manifests_for_s3_dfs(dfs.as_ref(), &descriptor),
+            )
+            .unwrap();
+        let manifest_list_bytes = dfs
+            .get_runtime()
+            .block_on(dfs.get_object(
+                facts.manifest_list_object_key.clone(),
+                facts.manifest_list_object_key.clone(),
+                GetObjectOptions::default(),
+            ))
+            .unwrap();
+        let manifest_bytes = dfs
+            .get_runtime()
+            .block_on(dfs.get_object(
+                facts.manifest_object_key.clone(),
+                facts.manifest_object_key.clone(),
+                GetObjectOptions::default(),
+            ))
+            .unwrap();
+        let snapshot = appended.metadata.current_snapshot().unwrap();
+        let default_spec_id = appended.metadata.default_partition_spec_id();
+        let partition_type = appended
+            .metadata
+            .default_partition_spec()
+            .partition_type(appended.metadata.current_schema())
+            .unwrap();
+        let manifest_list = IcebergSpecManifestList::parse_with_version(
+            &manifest_list_bytes,
+            appended.metadata.format_version(),
+            move |spec_id| {
+                if spec_id == default_spec_id {
+                    Ok(Some(partition_type.clone()))
+                } else {
+                    Ok(None)
+                }
+            },
+        )
+        .unwrap();
+        let manifest = IcebergSpecManifest::parse_avro(&manifest_bytes).unwrap();
+        let manifest_list_entry = manifest_list.entries().first().unwrap();
+        let manifest_entry = manifest.entries().first().unwrap();
+
+        assert_eq!(facts.manifest_list_location, snapshot.manifest_list());
+        assert_eq!(manifest_list.entries().len(), 1);
+        assert_eq!(manifest.entries().len(), 1);
+        assert_eq!(manifest_list_entry.manifest_path, facts.manifest_location);
+        assert_eq!(
+            manifest_list_entry.added_snapshot_id,
+            snapshot.snapshot_id()
+        );
+        assert_eq!(manifest_entry.file_path(), descriptor.location);
+        assert_eq!(manifest_entry.record_count(), descriptor.record_count);
+        assert_eq!(
+            manifest_entry.file_format(),
+            IcebergSpecDataFileFormat::Parquet
+        );
     }
 
     #[test]
