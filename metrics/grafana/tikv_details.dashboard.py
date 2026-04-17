@@ -4755,65 +4755,6 @@ def CoprocessorDetail() -> RowPanel:
                     ),
                 ],
             ),
-            graph_panel(
-                title="Lazy Should Offload Checks",
-                description=(
-                    "Output of lazy pattern should_offload() pre-check only. "
-                    "result: true|false from lazy history/threshold logic. "
-                    "This is not the final offload result."
-                ),
-                yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
-                targets=[
-                    target(
-                        expr=expr_sum_rate(
-                            "tikv_coprocessor_remote_lazy_should_offload_total",
-                            by_labels=["result"],
-                        ),
-                        legend_format="{{result}}",
-                        additional_groupby=True,
-                    ),
-                ],
-            ),
-        ]
-    )
-    layout.row(
-        [
-            heatmap_panel(
-                title="Lazy Remote Processed Size",
-                description="Processed size distribution for lazy remote pattern",
-                yaxis=yaxis(format=UNITS.BYTES_IEC),
-                metric="tikv_coprocessor_remote_lazy_processed_size_bytes_bucket",
-            ),
-            heatmap_panel(
-                title="Lazy Remote Processed Duration",
-                description="Processed duration distribution for lazy remote pattern",
-                yaxis=yaxis(format=UNITS.SECONDS),
-                metric="tikv_coprocessor_remote_lazy_processed_duration_seconds_bucket",
-            ),
-        ]
-    )
-    layout.row(
-        [
-            graph_panel_histogram_quantiles(
-                title="Lazy Remote Window Avg Size",
-                description=(
-                    "Sliding-window average processed size used by lazy "
-                    "should_offload decision"
-                ),
-                yaxes=yaxes(left_format=UNITS.BYTES_IEC),
-                metric="tikv_coprocessor_remote_lazy_avg_size_bytes",
-                hide_count=True,
-            ),
-            graph_panel_histogram_quantiles(
-                title="Lazy Remote Window Avg Duration",
-                description=(
-                    "Sliding-window average processed duration used by lazy "
-                    "should_offload decision"
-                ),
-                yaxes=yaxes(left_format=UNITS.SECONDS),
-                metric="tikv_coprocessor_remote_lazy_avg_duration_seconds",
-                hide_count=True,
-            ),
         ]
     )
     return layout.row_panel
