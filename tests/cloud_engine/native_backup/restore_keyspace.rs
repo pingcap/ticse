@@ -1059,22 +1059,24 @@ fn test_restore_keyspace_with_resolve_locks(#[case] async_commit: bool) {
     // Perform backup.
     let backup_ts = client.get_ts().into_inner();
     let snapshot_backup_name = generate_backup_name();
-    let backup_config = backup::BackupConfig {
-        dfs: dfs_config,
-        backup_delay: ReadableDuration::secs(1),
-        skip_keyspace_meta: true,
-        ..Default::default()
-    };
-    let (_, backup_meta) = backup::backup_cluster_with_ts(
-        backup_config,
-        BackupType::Lightweight,
-        snapshot_backup_name.clone(),
-        cluster.get_pd_client().as_ref(),
-        backup_ts,
-        None,
-    )
-    .expect("backup::backup_cluster");
-    info!("backup_cluster result: {:?}", backup_meta);
+    {
+        let backup_config = backup::BackupConfig {
+            dfs: dfs_config,
+            backup_delay: ReadableDuration::secs(1),
+            skip_keyspace_meta: true,
+            ..Default::default()
+        };
+        let (_, backup_meta) = backup::backup_cluster_with_ts(
+            backup_config,
+            BackupType::Lightweight,
+            snapshot_backup_name.clone(),
+            cluster.get_pd_client().as_ref(),
+            backup_ts,
+            None,
+        )
+        .expect("backup::backup_cluster");
+        info!("backup_cluster result: {:?}", backup_meta);
+    }
 
     let restore_config = RestoreConfig::default_for_test();
     let object_cache = cluster.create_object_cache_randomly();
