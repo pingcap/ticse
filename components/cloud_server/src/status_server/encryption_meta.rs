@@ -1,6 +1,6 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::sync::Arc;
+use std::{collections::BTreeMap, sync::Arc};
 
 use hyper::StatusCode;
 use pd_client::PdClient;
@@ -29,6 +29,8 @@ pub enum EncryptionMetaGenMode {
         region: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         endpoint: Option<String>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        encryption_context: BTreeMap<String, String>,
     },
 }
 
@@ -181,6 +183,7 @@ pub async fn derive_enable_cmek(
     vendor: String,
     region: Option<String>,
     endpoint: Option<String>,
+    encryption_context: BTreeMap<String, String>,
     encryption_key_manager: &cloud_encryption::EncryptionKeyManager,
     pd_client: &Arc<dyn PdClient>,
 ) -> Result<DeriveResult, DeriveError> {
@@ -192,13 +195,13 @@ pub async fn derive_enable_cmek(
     }
 
     // Build encryption config
-    let encryption_cfg = cloud_encryption::KeyspaceEncryptionConfig {
-        enabled: true,
-        cmek_id: Some(cmek_id),
-        vendor: Some(vendor),
+    let encryption_cfg = cloud_encryption::KeyspaceEncryptionConfig::enabled(
+        Some(cmek_id),
+        Some(vendor),
         region,
         endpoint,
-    };
+        encryption_context,
+    );
 
     let file_id = pd_client
         .batch_get_tso(1)

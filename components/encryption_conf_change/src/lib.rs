@@ -3,7 +3,7 @@
 mod metrics;
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     error::Error as StdError,
     fmt,
     sync::{
@@ -349,18 +349,6 @@ impl EncryptionConfChangeManager {
         let meta = self.load_keyspace_meta_from_pd(keyspace_id)?;
         let config = meta.get_config();
 
-        if let Some(invalid_key) = config.keys().find(|k| {
-            k.starts_with("encryption_meta_")
-                && k.as_str() != KEYSPACE_CONFIG_ENCRYPTION_META_CURRENT_FILE_ID
-                && k.as_str() != KEYSPACE_CONFIG_ENCRYPTION_META_NEXT_FILE_ID
-                && k.as_str() != KEYSPACE_CONFIG_ENCRYPTION_META_JOB_OWNER_STORE_ID
-        }) {
-            return Err(EncryptionConfChangeError::failed(format!(
-                "invalid legacy key in PD keyspace config: {}",
-                invalid_key
-            )));
-        }
-
         let current_file_id =
             parse_keyspace_config_u64(config, KEYSPACE_CONFIG_ENCRYPTION_META_CURRENT_FILE_ID)?
                 .unwrap_or(0);
@@ -372,9 +360,17 @@ impl EncryptionConfChangeManager {
             next_file_id,
         })?;
 
-        let encryption_config = config
-            .get(KEYSPACE_CONFIG_ENCRYPTION)
-            .and_then(|s| serde_json::from_str::<KeyspaceEncryptionConfig>(s).ok());
+        let encryption_config = match config.get(KEYSPACE_CONFIG_ENCRYPTION) {
+            None => None,
+            Some(value) => Some(
+                KeyspaceEncryptionConfig::from_pd_config_value(value).map_err(|err| {
+                    EncryptionConfChangeError::failed(format!(
+                        "invalid PD keyspace encryption config JSON for keyspace {}: {}",
+                        keyspace_id, err
+                    ))
+                })?,
+            ),
+        };
 
         let encryption_meta_job_owner_store_id =
             parse_keyspace_config_u64(config, KEYSPACE_CONFIG_ENCRYPTION_META_JOB_OWNER_STORE_ID)?
@@ -628,10 +624,12 @@ impl EncryptionConfChangeManager {
             vendor,
             region,
             endpoint,
+            encryption_context,
         } = mode
         {
-            let encryption_cfg = build_enable_cmek_config(cmek_id, vendor, region, endpoint);
-            let encryption_json = serde_json::to_string(&encryption_cfg).map_err(|e| {
+            let encryption_cfg =
+                build_enable_cmek_config(cmek_id, vendor, region, endpoint, encryption_context);
+            let encryption_json = encryption_cfg.to_pd_config_value().map_err(|e| {
                 EncryptionConfChangeError::failed(format!(
                     "failed to serialize encryption config: {}",
                     e
@@ -673,10 +671,12 @@ impl EncryptionConfChangeManager {
             vendor,
             region,
             endpoint,
+            encryption_context,
         } = &mode
         {
             if let Some(current_cfg) = status.encryption_config.as_ref() {
-                let requested_cfg = build_enable_cmek_config(cmek_id, vendor, region, endpoint);
+                let requested_cfg =
+                    build_enable_cmek_config(cmek_id, vendor, region, endpoint, encryption_context);
                 if cmek_configs_match(current_cfg, &requested_cfg) {
                     let file_id = if pd_before.next_file_id != 0 {
                         pd_before.next_file_id
@@ -1380,14 +1380,15 @@ fn build_enable_cmek_config(
     vendor: &str,
     region: &Option<String>,
     endpoint: &Option<String>,
+    encryption_context: &BTreeMap<String, String>,
 ) -> KeyspaceEncryptionConfig {
-    KeyspaceEncryptionConfig {
-        enabled: true,
-        cmek_id: Some(cmek_id.to_owned()),
-        vendor: Some(vendor.to_owned()),
-        region: region.clone(),
-        endpoint: endpoint.clone(),
-    }
+    KeyspaceEncryptionConfig::enabled(
+        Some(cmek_id.to_owned()),
+        Some(vendor.to_owned()),
+        region.clone(),
+        endpoint.clone(),
+        encryption_context.clone(),
+    )
 }
 
 fn cmek_configs_match(lhs: &KeyspaceEncryptionConfig, rhs: &KeyspaceEncryptionConfig) -> bool {
@@ -1396,6 +1397,7 @@ fn cmek_configs_match(lhs: &KeyspaceEncryptionConfig, rhs: &KeyspaceEncryptionCo
         && lhs.vendor == rhs.vendor
         && lhs.region == rhs.region
         && lhs.endpoint == rhs.endpoint
+        && lhs.encryption_context == rhs.encryption_context
 }
 
 fn build_ids_config(state: PdEncryptionMetaState) -> HashMap<String, Option<String>> {
@@ -1477,6 +1479,8 @@ pub enum EncryptionMetaGenMode {
         region: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         endpoint: Option<String>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        encryption_context: BTreeMap<String, String>,
     },
 }
 
@@ -1895,6 +1899,7 @@ mod tests {
                     vendor: Some("test".to_owned()),
                     region: Some("us-west-2".to_owned()),
                     endpoint: None,
+                    encryption_context: BTreeMap::new(),
                 }),
                 owner_store_id: Some(7),
             });
@@ -1933,6 +1938,7 @@ mod tests {
                     vendor: Some("test".to_owned()),
                     region: Some("us-west-2".to_owned()),
                     endpoint: Some("kms-endpoint".to_owned()),
+                    encryption_context: BTreeMap::new(),
                 }),
                 owner_store_id: Some(5),
             });
@@ -1946,6 +1952,7 @@ mod tests {
                         vendor: "test".to_owned(),
                         region: Some("us-west-2".to_owned()),
                         endpoint: Some("kms-endpoint".to_owned()),
+                        encryption_context: BTreeMap::new(),
                     },
                 })
                 .await
@@ -1974,6 +1981,7 @@ mod tests {
                     vendor: Some("test".to_owned()),
                     region: Some("us-west-2".to_owned()),
                     endpoint: None,
+                    encryption_context: BTreeMap::new(),
                 }),
                 owner_store_id: Some(8),
             });
@@ -1987,6 +1995,7 @@ mod tests {
                         vendor: "test".to_owned(),
                         region: Some("us-west-2".to_owned()),
                         endpoint: None,
+                        encryption_context: BTreeMap::new(),
                     },
                 })
                 .await
