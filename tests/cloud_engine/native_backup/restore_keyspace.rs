@@ -64,7 +64,9 @@ use tokio::runtime::{Handle, Runtime};
 use txn_types::{LockType, TimeStamp, WriteType};
 
 use crate::{
-    alloc_node_id_vec, create_keyspace_meta, native_backup::DummyStepReporter, new_security_config,
+    alloc_node_id_vec, create_keyspace_meta,
+    native_backup::DummyStepReporter,
+    new_security_config,
     transaction::{must_locked_with_properties, must_unlocked, must_written_with_properties},
     wait_for_keyspace_stats,
 };

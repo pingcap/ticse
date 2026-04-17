@@ -14,9 +14,8 @@ mod txn;
 mod txn_file;
 mod write_conflict;
 
-pub(crate) use helper::{must_locked_with_properties, must_unlocked, must_written_with_properties};
-
 use bytes::Bytes;
+pub(crate) use helper::{must_locked_with_properties, must_unlocked, must_written_with_properties};
 use kvproto::{kvrpcpb, kvrpcpb::WriteConflictReason};
 use test_cloud_server::{
     client::{Error, RequestOptions, TxnMutations},

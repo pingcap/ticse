@@ -318,6 +318,7 @@ impl PackContext {
         let lock_resolver = LockResolver::new(
             self.cluster.tag(),
             self.cluster.get_kvengine(),
+            self.cluster_backup.backup_ts,
             1024,
             self.cluster.get_shard_meta_getter(),
         );
