@@ -10,6 +10,15 @@ use bytes::Bytes;
 use cloud_encryption::MasterKey;
 use collections::HashSet;
 use engine_traits::GetObjectOptions;
+use iceberg::{
+    TableCreation,
+    spec::{
+        DataContentType as IcebergSpecDataContentType, DataFile as IcebergSpecDataFile,
+        DataFileBuilder as IcebergSpecDataFileBuilder, DataFileFormat as IcebergSpecDataFileFormat,
+        NestedField as IcebergSpecNestedField, PrimitiveType as IcebergSpecPrimitiveType,
+        Schema as IcebergSpecSchema, Struct as IcebergSpecStruct, Type as IcebergSpecType,
+    },
+};
 use kvengine::{
     ShardMeta,
     dfs::{self, Dfs, FileType, Options},
@@ -83,7 +92,7 @@ pub struct ExportTableRows {
 }
 
 /// A minimal Iceberg-facing primitive type for the first in-memory batch seam.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IcebergPrimitiveType {
     Long,
     String,
@@ -132,7 +141,7 @@ pub struct IcebergDataFileFacts {
 
 /// Minimal Iceberg-facing file format marker for the first metadata seam above
 /// `IcebergDataFileFacts`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IcebergDataFileFormat {
     Parquet,
 }
@@ -147,6 +156,20 @@ pub struct IcebergDataFileDescriptor {
 }
 
 impl IcebergTableBatch {
+    /// Convert the current batch columns into an official Iceberg schema.
+    pub fn to_iceberg_schema(&self) -> Result<IcebergSpecSchema, String> {
+        iceberg_spec_schema_from_fields(&self.fields)
+    }
+
+    /// Assemble the official Iceberg table-creation input for this table once
+    /// the caller has chosen the table root location.
+    pub fn to_iceberg_table_creation(
+        &self,
+        table_location: impl Into<String>,
+    ) -> Result<TableCreation, String> {
+        iceberg_table_creation_from_batch(self, table_location.into())
+    }
+
     /// Encode this batch into one parquet data file payload, ready for a later
     /// DFS/object-store write seam.
     pub fn encode_parquet_bytes(&self) -> Result<IcebergParquetBytes, String> {
@@ -201,6 +224,14 @@ impl IcebergDataFileFacts {
     pub fn describe_for_s3_dfs(&self, dfs: &dyn Dfs) -> Result<IcebergDataFileDescriptor, String> {
         let location = iceberg_s3_location(&dfs.get_storage_name(), &self.object_key)?;
         self.describe_at_location(location)
+    }
+}
+
+impl IcebergDataFileDescriptor {
+    /// Convert this unpartitioned file descriptor into the official Iceberg
+    /// `DataFile` shape expected by manifest writers and table transactions.
+    pub fn to_iceberg_data_file(&self) -> Result<IcebergSpecDataFile, String> {
+        iceberg_spec_data_file_from_descriptor(self)
     }
 }
 
@@ -727,6 +758,69 @@ fn iceberg_s3_location(storage_name: &str, object_key: &str) -> Result<String, S
     Ok(url.to_string())
 }
 
+fn iceberg_spec_schema_from_fields(fields: &[IcebergField]) -> Result<IcebergSpecSchema, String> {
+    let iceberg_fields = fields
+        .iter()
+        .map(iceberg_spec_field_from_field)
+        .map(Arc::new)
+        .collect::<Vec<_>>();
+    IcebergSpecSchema::builder()
+        .with_fields(iceberg_fields)
+        .build()
+        .map_err(|e| format!("failed to build iceberg schema: {e}"))
+}
+
+fn iceberg_table_creation_from_batch(
+    batch: &IcebergTableBatch,
+    table_location: String,
+) -> Result<TableCreation, String> {
+    if table_location.is_empty() {
+        return Err("iceberg table location cannot be empty".to_owned());
+    }
+    Ok(TableCreation::builder()
+        .name(batch.table_name.clone())
+        .location(table_location)
+        .schema(batch.to_iceberg_schema()?)
+        .build())
+}
+
+fn iceberg_spec_field_from_field(field: &IcebergField) -> IcebergSpecNestedField {
+    let field_type = IcebergSpecType::Primitive(match field.data_type {
+        IcebergPrimitiveType::Long => IcebergSpecPrimitiveType::Long,
+        IcebergPrimitiveType::String => IcebergSpecPrimitiveType::String,
+    });
+    if field.nullable {
+        IcebergSpecNestedField::optional(field.field_id, &field.name, field_type)
+    } else {
+        IcebergSpecNestedField::required(field.field_id, &field.name, field_type)
+    }
+}
+
+fn iceberg_spec_data_file_from_descriptor(
+    descriptor: &IcebergDataFileDescriptor,
+) -> Result<IcebergSpecDataFile, String> {
+    IcebergSpecDataFileBuilder::default()
+        .content(IcebergSpecDataContentType::Data)
+        .file_path(descriptor.location.clone())
+        .file_format(iceberg_spec_data_file_format(descriptor.file_format))
+        .partition(IcebergSpecStruct::empty())
+        .record_count(descriptor.record_count)
+        .file_size_in_bytes(descriptor.file_size_bytes)
+        .build()
+        .map_err(|e| {
+            format!(
+                "failed to build iceberg data file for {}: {e}",
+                descriptor.location
+            )
+        })
+}
+
+fn iceberg_spec_data_file_format(file_format: IcebergDataFileFormat) -> IcebergSpecDataFileFormat {
+    match file_format {
+        IcebergDataFileFormat::Parquet => IcebergSpecDataFileFormat::Parquet,
+    }
+}
+
 fn parquet_schema_from_iceberg_fields(
     fields: &[IcebergField],
 ) -> Result<Arc<ParquetSchemaType>, String> {
@@ -1125,6 +1219,11 @@ mod tests {
     use async_trait::async_trait;
     use cloud_encryption::MasterKey;
     use futures::executor::block_on;
+    use iceberg::spec::{
+        DataContentType as IcebergSpecDataContentType, DataFileFormat as IcebergSpecDataFileFormat,
+        PrimitiveType as IcebergSpecPrimitiveType,
+        TableMetadataBuilder as IcebergSpecTableMetadataBuilder, Type as IcebergSpecType,
+    };
     use kvengine::{
         ShardMeta, UserMeta, WRITE_CF, WriteBatch,
         dfs::{DFSConfig, Dfs, InMemFs, new_dfs_from_config},
@@ -2320,6 +2419,92 @@ mod tests {
     }
 
     #[test]
+    fn iceberg_table_batch_converts_to_official_schema() {
+        let batch = IcebergTableBatch {
+            database_name: "Analytics".to_owned(),
+            table_name: "Orders".to_owned(),
+            fields: vec![
+                IcebergField {
+                    field_id: 1,
+                    name: "id".to_owned(),
+                    nullable: false,
+                    data_type: IcebergPrimitiveType::Long,
+                },
+                IcebergField {
+                    field_id: 2,
+                    name: "name".to_owned(),
+                    nullable: true,
+                    data_type: IcebergPrimitiveType::String,
+                },
+            ],
+            rows: vec![],
+        };
+
+        let schema = batch.to_iceberg_schema().unwrap();
+        let id = schema.field_by_id(1).unwrap();
+        let name = schema.field_by_id(2).unwrap();
+
+        assert_eq!(schema.highest_field_id(), 2);
+        assert_eq!(id.name, "id");
+        assert!(id.required);
+        assert_eq!(
+            id.field_type.as_ref(),
+            &IcebergSpecType::Primitive(IcebergSpecPrimitiveType::Long)
+        );
+        assert_eq!(name.name, "name");
+        assert!(!name.required);
+        assert_eq!(
+            name.field_type.as_ref(),
+            &IcebergSpecType::Primitive(IcebergSpecPrimitiveType::String)
+        );
+    }
+
+    #[test]
+    fn playground_iceberg_table_creation_freezes_batch_field_ids_before_metadata_builder() {
+        let batch = IcebergTableBatch {
+            database_name: "Analytics".to_owned(),
+            table_name: "Orders".to_owned(),
+            fields: vec![
+                IcebergField {
+                    field_id: 101,
+                    name: "id".to_owned(),
+                    nullable: false,
+                    data_type: IcebergPrimitiveType::Long,
+                },
+                IcebergField {
+                    field_id: 205,
+                    name: "name".to_owned(),
+                    nullable: true,
+                    data_type: IcebergPrimitiveType::String,
+                },
+            ],
+            rows: vec![],
+        };
+        let table_location = "s3://mock-bucket/warehouse/analytics/orders".to_owned();
+
+        let creation = batch
+            .to_iceberg_table_creation(table_location.clone())
+            .unwrap();
+
+        assert_eq!(creation.location.as_deref(), Some(table_location.as_str()));
+        assert_eq!(creation.schema.field_by_id(101).unwrap().name, "id");
+        assert_eq!(creation.schema.field_by_id(205).unwrap().name, "name");
+
+        let metadata = IcebergSpecTableMetadataBuilder::from_table_creation(creation)
+            .unwrap()
+            .build()
+            .unwrap()
+            .metadata;
+
+        assert!(metadata.current_schema().field_by_id(101).is_none());
+        assert_eq!(metadata.current_schema().field_by_id(1).unwrap().name, "id");
+        assert_eq!(
+            metadata.current_schema().field_by_id(2).unwrap().name,
+            "name"
+        );
+    }
+
+    #[test]
     fn playground_write_iceberg_parquet_bytes_to_object_key() {
         let batch = IcebergTableBatch {
             database_name: "Analytics".to_owned(),
@@ -2384,6 +2569,25 @@ mod tests {
                 record_count: 2,
             }
         );
+    }
+
+    #[test]
+    fn iceberg_data_file_descriptor_converts_to_official_data_file() {
+        let descriptor = IcebergDataFileDescriptor {
+            location: "s3://mock-bucket/tmp/packed-to-iceberg/orders.parquet".to_owned(),
+            file_format: IcebergDataFileFormat::Parquet,
+            file_size_bytes: 517,
+            record_count: 2,
+        };
+
+        let data_file = descriptor.to_iceberg_data_file().unwrap();
+
+        assert_eq!(data_file.content_type(), IcebergSpecDataContentType::Data);
+        assert_eq!(data_file.file_path(), descriptor.location);
+        assert_eq!(data_file.file_format(), IcebergSpecDataFileFormat::Parquet);
+        assert_eq!(data_file.file_size_in_bytes(), 517);
+        assert_eq!(data_file.record_count(), 2);
+        assert!(data_file.partition().fields().is_empty());
     }
 
     #[test]

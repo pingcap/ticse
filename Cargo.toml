@@ -486,7 +486,7 @@ charabia = { version = "0.9.6", features = [
     "turkish",
     "vietnamese",
 ], default-features = false }
-chrono = { version = "0.4", default-features = true }
+chrono = { version = "=0.4.39", default-features = true }
 chrono-tz = { version = "0.5.1", default-features = true }
 clara_fts = { path = "components/clara_fts", default-features = true }
 colored = { version = "2.0", default-features = true }
@@ -696,7 +696,7 @@ tikv-jemallocator = { version = "0.6.0", features = [
     "unprefixed_malloc_on_supported_platforms",
 ], default-features = true }
 time = { version = "0.1", default-features = true }
-tokio = { version = "=1.26.0", features = [
+tokio = { version = "=1.27.0", features = [
     "fs",
     "full",
     "macros",
@@ -731,6 +731,9 @@ xorf = { git = "https://github.com/youjiali1995/xorf", branch = "0.8.0-custom-se
 ], default-features = true }
 zipf = { version = "7.0", default-features = true }
 zstd-sys = { version = "2.0.9", default-features = true }
+
+parquet = { version = "53.4.0", features = ["async"] }
+iceberg = { version = "0.4.0", default-features = false, features = ["tokio"] }
 
 [profile.dev.package.grpcio-sys]
 debug = false

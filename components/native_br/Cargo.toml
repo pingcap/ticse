@@ -31,6 +31,8 @@ grpcio = { workspace = true }
 hex = { workspace = true }
 http = { workspace = true }
 hyper = { workspace = true }
+
+iceberg = { workspace = true }
 itertools = { workspace = true }
 kvengine = { workspace = true }
 kvenginepb = { workspace = true }
@@ -70,7 +72,6 @@ txn_types = { workspace = true }
 url = { workspace = true }
 uuid = { workspace = true }
 workspace-hack = { version = "0.1", path = "../../workspace-hack" }
-
 [dev-dependencies]
 proptest = { workspace = true }
 rand = { workspace = true }

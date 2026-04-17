@@ -16,18 +16,22 @@ publish = false
 [dependencies]
 ahash = { version = "0.8" }
 aho-corasick = { version = "1" }
+arrayvec = { version = "0.7", default-features = false, features = ["std"] }
 base64 = { version = "0.21", features = ["alloc"] }
 bytes = { version = "1", features = ["serde"] }
 chrono = { version = "0.4", features = ["serde"] }
 clap-7b89eefb6aaa9bf3 = { package = "clap", version = "3", features = ["derive"] }
 clap-f595c2ba2a3f28df = { package = "clap", version = "2" }
+concurrent-queue = { version = "2" }
+crossbeam-epoch = { version = "0.9" }
 crossbeam-queue = { version = "0.3" }
 crossbeam-utils = { version = "0.8" }
 data-encoding = { version = "2" }
 deranged = { version = "0.4", default-features = false, features = ["powerfmt", "serde", "std"] }
 digest = { version = "0.10", features = ["mac", "std"] }
 either = { version = "1", features = ["use_std"] }
-flate2 = { version = "1", features = ["zlib", "zlib-rs"] }
+event-listener = { version = "5" }
+flate2 = { version = "1", features = ["zlib"] }
 futures = { version = "0.3", features = ["compat", "thread-pool"] }
 futures-channel = { version = "0.3", features = ["sink"] }
 futures-core = { version = "0.3" }
@@ -49,10 +53,12 @@ lazy_static = { version = "1", default-features = false, features = ["spin_no_st
 libc = { version = "0.2", features = ["extra_traits", "use_std"] }
 lindera-dictionary = { git = "https://github.com/breezewish/lindera", branch = "v0.43.1-tokio-1.24", default-features = false, features = ["build_rs", "compress"] }
 log = { version = "0.4", default-features = false, features = ["max_level_trace", "release_max_level_debug", "std"] }
+lz4_flex = { version = "0.11", default-features = false, features = ["frame"] }
 memchr = { version = "2", features = ["use_std"] }
 multimap = { version = "0.8" }
 nom = { version = "7" }
 num = { version = "0.4" }
+num-bigint = { version = "0.4", features = ["serde"] }
 num-integer = { version = "0.1", features = ["i128"] }
 num-iter = { version = "0.1", default-features = false, features = ["i128", "std"] }
 num-rational = { version = "0.4", default-features = false, features = ["num-bigint-std", "std"] }
@@ -70,10 +76,12 @@ regex-automata-c65f7effa3be6d31 = { package = "regex-automata", version = "0.1" 
 regex-syntax = { version = "0.8" }
 reqwest = { version = "0.11", features = ["blocking", "json", "rustls-tls", "stream"] }
 rustls = { version = "0.21" }
-serde = { version = "1", features = ["alloc", "derive"] }
+serde = { version = "1", features = ["alloc", "derive", "rc"] }
+serde_core = { version = "1", default-features = false, features = ["alloc", "rc", "result", "std"] }
 serde_json = { version = "1", features = ["alloc", "preserve_order"] }
 slog = { version = "2", features = ["max_level_trace", "release_max_level_debug"] }
 smallvec = { version = "1", default-features = false, features = ["union"] }
+static_assertions = { version = "1", default-features = false, features = ["nightly"] }
 strum = { version = "0.27", features = ["derive"] }
 tikv-jemalloc-ctl = { version = "0.6", features = ["stats", "use_std"] }
 tikv-jemalloc-sys = { version = "0.6", features = ["profiling", "stats", "unprefixed_malloc_on_supported_platforms"] }
@@ -89,25 +97,29 @@ tracing-core = { version = "0.1" }
 unicode-bidi = { version = "0.3" }
 unicode-normalization = { version = "0.1" }
 url = { version = "2", features = ["serde"] }
-uuid = { version = "1", features = ["serde", "v4"] }
+uuid = { version = "1", features = ["serde", "v4", "v7"] }
 zstd-sys = { version = "2", features = ["experimental", "std"] }
 
 [build-dependencies]
 ahash = { version = "0.8" }
 aho-corasick = { version = "1" }
+arrayvec = { version = "0.7", default-features = false, features = ["std"] }
 base64 = { version = "0.21", features = ["alloc"] }
 bytes = { version = "1", features = ["serde"] }
 cc = { version = "1", default-features = false, features = ["parallel"] }
 chrono = { version = "0.4", features = ["serde"] }
 clap-7b89eefb6aaa9bf3 = { package = "clap", version = "3", features = ["derive"] }
 clap-f595c2ba2a3f28df = { package = "clap", version = "2" }
+concurrent-queue = { version = "2" }
+crossbeam-epoch = { version = "0.9" }
 crossbeam-queue = { version = "0.3" }
 crossbeam-utils = { version = "0.8" }
 data-encoding = { version = "2" }
 deranged = { version = "0.4", default-features = false, features = ["powerfmt", "serde", "std"] }
 digest = { version = "0.10", features = ["mac", "std"] }
 either = { version = "1", features = ["use_std"] }
-flate2 = { version = "1", features = ["zlib", "zlib-rs"] }
+event-listener = { version = "5" }
+flate2 = { version = "1", features = ["zlib"] }
 futures = { version = "0.3", features = ["compat", "thread-pool"] }
 futures-channel = { version = "0.3", features = ["sink"] }
 futures-core = { version = "0.3" }
@@ -130,10 +142,12 @@ lazy_static = { version = "1", default-features = false, features = ["spin_no_st
 libc = { version = "0.2", features = ["extra_traits", "use_std"] }
 lindera-dictionary = { git = "https://github.com/breezewish/lindera", branch = "v0.43.1-tokio-1.24", default-features = false, features = ["build_rs", "compress"] }
 log = { version = "0.4", default-features = false, features = ["max_level_trace", "release_max_level_debug", "std"] }
+lz4_flex = { version = "0.11", default-features = false, features = ["frame"] }
 memchr = { version = "2", features = ["use_std"] }
 multimap = { version = "0.8" }
 nom = { version = "7" }
 num = { version = "0.4" }
+num-bigint = { version = "0.4", features = ["serde"] }
 num-integer = { version = "0.1", features = ["i128"] }
 num-iter = { version = "0.1", default-features = false, features = ["i128", "std"] }
 num-rational = { version = "0.4", default-features = false, features = ["num-bigint-std", "std"] }
@@ -153,10 +167,12 @@ regex-automata-c65f7effa3be6d31 = { package = "regex-automata", version = "0.1" 
 regex-syntax = { version = "0.8" }
 reqwest = { version = "0.11", features = ["blocking", "json", "rustls-tls", "stream"] }
 rustls = { version = "0.21" }
-serde = { version = "1", features = ["alloc", "derive"] }
+serde = { version = "1", features = ["alloc", "derive", "rc"] }
+serde_core = { version = "1", default-features = false, features = ["alloc", "rc", "result", "std"] }
 serde_json = { version = "1", features = ["alloc", "preserve_order"] }
 slog = { version = "2", features = ["max_level_trace", "release_max_level_debug"] }
 smallvec = { version = "1", default-features = false, features = ["union"] }
+static_assertions = { version = "1", default-features = false, features = ["nightly"] }
 strum = { version = "0.27", features = ["derive"] }
 syn-dff4ba8e3ae991db = { package = "syn", version = "1", features = ["extra-traits", "fold", "full", "visit", "visit-mut"] }
 syn-f595c2ba2a3f28df = { package = "syn", version = "2", features = ["extra-traits", "full", "visit", "visit-mut"] }
@@ -174,7 +190,7 @@ tracing-core = { version = "0.1" }
 unicode-bidi = { version = "0.3" }
 unicode-normalization = { version = "0.1" }
 url = { version = "2", features = ["serde"] }
-uuid = { version = "1", features = ["serde", "v4"] }
+uuid = { version = "1", features = ["serde", "v4", "v7"] }
 zstd-sys = { version = "2", features = ["experimental", "std"] }
 
 ### END HAKARI SECTION

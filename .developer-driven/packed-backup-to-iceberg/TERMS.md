@@ -45,3 +45,6 @@ Iceberg Data File Facts
 
 Iceberg Data File Descriptor
 由 `Iceberg Data File Facts` 更进一步，写成 metadata-facing 之单文件描写：location、file_format、file_size_bytes、record_count。今轮于 MinIO/S3 先成 `s3://bucket/key` 之形，俾后续 manifest/table metadata 可据之而进。
+
+Field ID Drift
+由一份既定 schema 再入某些 Iceberg metadata builder 时，field id 可能被重排为新序。若 parquet/data-file 一侧已认旧 id，而 table metadata 一侧忽然改号，则后续 metadata artifact 便会内外不协。故在真正落 table metadata 之前，须先明定 id 之唯一法统。
