@@ -2,7 +2,12 @@
 
 #![cfg_attr(not(test), allow(dead_code))]
 
-use std::{collections::HashMap, io::Cursor, sync::Arc};
+use std::{
+    collections::HashMap,
+    io::Cursor,
+    sync::Arc,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 use api_version::{ApiV2, KvFormat};
 use async_trait::async_trait;
@@ -15,9 +20,10 @@ use iceberg::{
     spec::{
         DataContentType as IcebergSpecDataContentType, DataFile as IcebergSpecDataFile,
         DataFileBuilder as IcebergSpecDataFileBuilder, DataFileFormat as IcebergSpecDataFileFormat,
-        NestedField as IcebergSpecNestedField, PrimitiveType as IcebergSpecPrimitiveType,
-        Schema as IcebergSpecSchema, Struct as IcebergSpecStruct,
-        TableMetadata as IcebergSpecTableMetadata,
+        MAIN_BRANCH as ICEBERG_MAIN_BRANCH, NestedField as IcebergSpecNestedField,
+        Operation as IcebergSpecOperation, PrimitiveType as IcebergSpecPrimitiveType,
+        Schema as IcebergSpecSchema, Snapshot as IcebergSpecSnapshot, Struct as IcebergSpecStruct,
+        Summary as IcebergSpecSummary, TableMetadata as IcebergSpecTableMetadata,
         TableMetadataBuilder as IcebergSpecTableMetadataBuilder, Type as IcebergSpecType,
     },
 };
@@ -260,6 +266,15 @@ impl IcebergTableMetadataArtifact {
     /// root location.
     pub fn allocate_initial_metadata_location(&self) -> Result<String, String> {
         iceberg_initial_metadata_location(self.metadata.location())
+    }
+
+    /// Add the first append snapshot edge to this brand-new table metadata,
+    /// pointing at one already-written data file.
+    pub fn with_initial_append_snapshot(
+        &self,
+        added_data_file: &IcebergDataFileDescriptor,
+    ) -> Result<Self, String> {
+        append_initial_snapshot_to_iceberg_table_metadata_artifact(self, added_data_file)
     }
 
     /// Write the first table metadata JSON to the current S3/MinIO-backed DFS,
@@ -940,6 +955,82 @@ fn build_initial_iceberg_table_metadata_artifact(
     })
 }
 
+fn append_initial_snapshot_to_iceberg_table_metadata_artifact(
+    artifact: &IcebergTableMetadataArtifact,
+    added_data_file: &IcebergDataFileDescriptor,
+) -> Result<IcebergTableMetadataArtifact, String> {
+    if artifact.metadata.current_snapshot_id().is_some() || !artifact.metadata.history().is_empty()
+    {
+        return Err(format!(
+            "iceberg table metadata at {} already has snapshot history",
+            artifact.metadata.location()
+        ));
+    }
+
+    let metadata = artifact
+        .metadata
+        .clone()
+        .into_builder(None)
+        .set_branch_snapshot(
+            iceberg_initial_append_snapshot(&artifact.metadata, added_data_file)?,
+            ICEBERG_MAIN_BRANCH,
+        )
+        .map_err(|e| {
+            format!(
+                "failed to add initial iceberg append snapshot for {}: {e}",
+                artifact.metadata.location()
+            )
+        })?
+        .build()
+        .map(|result| result.metadata)
+        .map_err(|e| {
+            format!(
+                "failed to finalize initial iceberg append snapshot for {}: {e}",
+                artifact.metadata.location()
+            )
+        })?;
+    let json_bytes = serde_json::to_vec(&metadata).map_err(|e| {
+        format!(
+            "failed to serialize iceberg table metadata with initial snapshot for {}: {e}",
+            artifact.metadata.location()
+        )
+    })?;
+    Ok(IcebergTableMetadataArtifact {
+        metadata,
+        json_bytes: Bytes::from(json_bytes),
+    })
+}
+
+fn iceberg_initial_append_snapshot(
+    metadata: &IcebergSpecTableMetadata,
+    added_data_file: &IcebergDataFileDescriptor,
+) -> Result<IcebergSpecSnapshot, String> {
+    let snapshot_id = fresh_iceberg_snapshot_id();
+    let timestamp_ms = current_unix_timestamp_ms()?;
+    let manifest_list = iceberg_initial_manifest_list_location(metadata.location(), snapshot_id)?;
+    Ok(IcebergSpecSnapshot::builder()
+        .with_snapshot_id(snapshot_id)
+        .with_sequence_number(metadata.next_sequence_number())
+        .with_timestamp_ms(timestamp_ms)
+        .with_manifest_list(manifest_list)
+        .with_summary(IcebergSpecSummary {
+            operation: IcebergSpecOperation::Append,
+            additional_properties: HashMap::from([
+                ("added-data-files".to_owned(), "1".to_owned()),
+                (
+                    "added-records".to_owned(),
+                    added_data_file.record_count.to_string(),
+                ),
+                (
+                    "added-files-size".to_owned(),
+                    added_data_file.file_size_bytes.to_string(),
+                ),
+            ]),
+        })
+        .with_schema_id(metadata.current_schema_id())
+        .build())
+}
+
 async fn write_initial_iceberg_table_metadata_artifact_for_s3_dfs(
     artifact: &IcebergTableMetadataArtifact,
     dfs: &dyn Dfs,
@@ -964,6 +1055,26 @@ async fn write_initial_iceberg_table_metadata_artifact_for_s3_dfs(
 }
 
 fn iceberg_initial_metadata_location(table_location: &str) -> Result<String, String> {
+    iceberg_metadata_child_location(
+        table_location,
+        &format!("00000-{}.metadata.json", Uuid::new_v4()),
+    )
+}
+
+fn iceberg_initial_manifest_list_location(
+    table_location: &str,
+    snapshot_id: i64,
+) -> Result<String, String> {
+    iceberg_metadata_child_location(
+        table_location,
+        &format!("snap-{snapshot_id}-1-{}.avro", Uuid::new_v4()),
+    )
+}
+
+fn iceberg_metadata_child_location(
+    table_location: &str,
+    file_name: &str,
+) -> Result<String, String> {
     let mut url = Url::parse(table_location)
         .map_err(|e| format!("failed to parse iceberg table location {table_location}: {e}"))?;
     let path_segments = url.path_segments().ok_or_else(|| {
@@ -977,14 +1088,29 @@ fn iceberg_initial_metadata_location(table_location: &str) -> Result<String, Str
             "cannot derive iceberg metadata location from non-normalized table location {table_location}"
         ));
     }
-    let file_name = format!("00000-{}.metadata.json", Uuid::new_v4());
     {
         let mut path = url.path_segments_mut().map_err(|_| {
             format!("cannot derive iceberg metadata location from table location {table_location}")
         })?;
-        path.pop_if_empty().push("metadata").push(&file_name);
+        path.pop_if_empty().push("metadata").push(file_name);
     }
     Ok(url.to_string())
+}
+
+fn current_unix_timestamp_ms() -> Result<i64, String> {
+    i64::try_from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|e| format!("system clock drifted before unix epoch: {e}"))?
+            .as_millis(),
+    )
+    .map_err(|e| format!("current unix timestamp exceeded i64 milliseconds: {e}"))
+}
+
+fn fresh_iceberg_snapshot_id() -> i64 {
+    let mut snapshot_bytes = [0u8; 8];
+    snapshot_bytes.copy_from_slice(&Uuid::new_v4().as_bytes()[..8]);
+    i64::from_be_bytes(snapshot_bytes) & i64::MAX
 }
 
 fn iceberg_spec_field_from_field(field: &IcebergField) -> IcebergSpecNestedField {
@@ -1424,6 +1550,7 @@ mod tests {
     use futures::executor::block_on;
     use iceberg::spec::{
         DataContentType as IcebergSpecDataContentType, DataFileFormat as IcebergSpecDataFileFormat,
+        MAIN_BRANCH as ICEBERG_MAIN_BRANCH, Operation as IcebergSpecOperation,
         PrimitiveType as IcebergSpecPrimitiveType, TableMetadata as IcebergSpecTableMetadata,
         TableMetadataBuilder as IcebergSpecTableMetadataBuilder, Type as IcebergSpecType,
     };
@@ -2822,6 +2949,105 @@ mod tests {
     }
 
     #[test]
+    fn playground_add_initial_append_snapshot_to_iceberg_table_metadata_artifact() {
+        let batch = IcebergTableBatch {
+            database_name: "Analytics".to_owned(),
+            table_name: "Orders".to_owned(),
+            fields: vec![
+                IcebergField {
+                    field_id: 101,
+                    name: "id".to_owned(),
+                    nullable: false,
+                    data_type: IcebergPrimitiveType::Long,
+                },
+                IcebergField {
+                    field_id: 205,
+                    name: "name".to_owned(),
+                    nullable: true,
+                    data_type: IcebergPrimitiveType::String,
+                },
+            ],
+            rows: vec![
+                vec![
+                    Some(IcebergValue::Long(7)),
+                    Some(IcebergValue::String("alice".to_owned())),
+                ],
+                vec![Some(IcebergValue::Long(8)), None],
+            ],
+        };
+        let artifact = batch
+            .build_initial_table_metadata_artifact(
+                "s3://mock-bucket/warehouse/analytics/orders".to_owned(),
+            )
+            .unwrap();
+        let descriptor = IcebergDataFileFacts {
+            object_key: "warehouse/analytics/orders/data/00000.parquet".to_owned(),
+            file_size_bytes: 517,
+            row_count: 2,
+        }
+        .describe_at_location("s3://mock-bucket/warehouse/analytics/orders/data/00000.parquet")
+        .unwrap();
+
+        let appended = artifact.with_initial_append_snapshot(&descriptor).unwrap();
+        let parsed =
+            serde_json::from_slice::<IcebergSpecTableMetadata>(&appended.json_bytes).unwrap();
+        let snapshot = appended.metadata.current_snapshot().unwrap();
+        let manifest_file_name = snapshot.manifest_list().rsplit('/').next().unwrap();
+
+        assert_eq!(appended.metadata, parsed);
+        assert_eq!(
+            appended.metadata.current_snapshot_id(),
+            Some(snapshot.snapshot_id())
+        );
+        assert_eq!(appended.metadata.history().len(), 1);
+        assert_eq!(
+            appended
+                .metadata
+                .snapshot_for_ref(ICEBERG_MAIN_BRANCH)
+                .unwrap()
+                .snapshot_id(),
+            snapshot.snapshot_id()
+        );
+        assert_eq!(snapshot.sequence_number(), 1);
+        assert_eq!(
+            snapshot.schema_id(),
+            Some(appended.metadata.current_schema_id())
+        );
+        assert_eq!(snapshot.summary().operation, IcebergSpecOperation::Append);
+        assert_eq!(
+            snapshot
+                .summary()
+                .additional_properties
+                .get("added-data-files")
+                .unwrap(),
+            "1"
+        );
+        assert_eq!(
+            snapshot
+                .summary()
+                .additional_properties
+                .get("added-records")
+                .unwrap(),
+            "2"
+        );
+        assert_eq!(
+            snapshot
+                .summary()
+                .additional_properties
+                .get("added-files-size")
+                .unwrap(),
+            "517"
+        );
+        assert!(
+            snapshot
+                .manifest_list()
+                .starts_with("s3://mock-bucket/warehouse/analytics/orders/metadata/snap-")
+        );
+        assert!(manifest_file_name.starts_with(&format!("snap-{}-1-", snapshot.snapshot_id())));
+        assert!(manifest_file_name.ends_with(".avro"));
+    }
+
+    #[test]
     fn playground_write_initial_iceberg_table_metadata_for_s3_dfs() {
         let batch = IcebergTableBatch {
             database_name: "Analytics".to_owned(),
@@ -2948,6 +3174,107 @@ mod tests {
                 field.name
             );
         }
+    }
+
+    #[test]
+    #[ignore = "requires local MinIO real packed backup"]
+    fn playground_write_initial_append_snapshot_metadata_for_s3_dfs_from_real_packed_backup() {
+        test_util::init_log_for_test();
+
+        let dfs = real_packed_meta_dfs();
+        let packed =
+            get_packed_backup_meta_by_object_key(dfs.as_ref(), &real_packed_meta_object_key())
+                .unwrap();
+        let ctx = PackedExportContext::from_packed_backup(
+            &packed,
+            dfs.clone(),
+            MasterKey::new(&[7u8; 32]),
+        );
+        let dbs = block_on(load_schema(
+            ctx.kv_scanner(),
+            &ApiV2::get_keyspace_prefix_by_id(ctx.keyspace_id()),
+            ctx.read_ts(),
+        ))
+        .unwrap();
+        let (database_name, table_name) = dbs
+            .iter()
+            .flat_map(|db| {
+                db.tables
+                    .iter()
+                    .filter(|table| table_supports_iceberg_batch(table))
+                    .map(move |table| (&db.name.o, &table.name.o))
+            })
+            .find(|(_, table_name)| table_name.eq_ignore_ascii_case("warehouse"))
+            .or_else(|| {
+                dbs.iter().find_map(|db| {
+                    db.tables
+                        .iter()
+                        .find(|table| table_supports_iceberg_batch(table))
+                        .map(|table| (&db.name.o, &table.name.o))
+                })
+            })
+            .unwrap();
+        let resolved = block_on(ctx.load_resolved_export_tables(&[ExportTableTarget::new(
+            database_name.clone(),
+            table_name.clone(),
+        )]))
+        .unwrap();
+        let batch = block_on(ctx.build_iceberg_table_batch(&resolved[0])).unwrap();
+        let fresh = batch.with_fresh_field_ids().unwrap();
+        let parquet = fresh.encode_parquet_bytes().unwrap();
+        let table_object_key = format!(
+            "tmp/packed-to-iceberg/{}/{}/{}",
+            packed.keyspace_id, resolved[0].database_id, resolved[0].table_info.id,
+        );
+        let parquet_object_key =
+            format!("{table_object_key}/data/00000-{}.parquet", Uuid::new_v4());
+        let parquet_facts = dfs
+            .get_runtime()
+            .block_on(parquet.write_to_object_key(dfs.as_ref(), parquet_object_key))
+            .unwrap();
+        let descriptor = parquet_facts.describe_for_s3_dfs(dfs.as_ref()).unwrap();
+        let artifact = batch
+            .build_initial_table_metadata_artifact(format!(
+                "s3://{}/{}",
+                dfs.get_storage_name(),
+                table_object_key,
+            ))
+            .unwrap();
+        let appended = artifact.with_initial_append_snapshot(&descriptor).unwrap();
+
+        let facts = dfs
+            .get_runtime()
+            .block_on(appended.write_initial_metadata_for_s3_dfs(dfs.as_ref()))
+            .unwrap();
+        let stored = dfs
+            .get_runtime()
+            .block_on(dfs.get_object(
+                facts.object_key.clone(),
+                facts.object_key.clone(),
+                GetObjectOptions::default(),
+            ))
+            .unwrap();
+        let parsed = serde_json::from_slice::<IcebergSpecTableMetadata>(&stored).unwrap();
+        let snapshot = parsed.current_snapshot().unwrap();
+
+        assert_eq!(stored, appended.json_bytes);
+        assert_eq!(
+            parsed.current_snapshot_id(),
+            appended.metadata.current_snapshot_id()
+        );
+        assert_eq!(snapshot.summary().operation, IcebergSpecOperation::Append);
+        assert_eq!(
+            snapshot
+                .summary()
+                .additional_properties
+                .get("added-records")
+                .unwrap(),
+            &descriptor.record_count.to_string()
+        );
+        assert!(snapshot.manifest_list().starts_with(&format!(
+            "s3://{}/{table_object_key}/metadata/snap-",
+            dfs.get_storage_name()
+        )));
     }
 
     #[test]

@@ -54,3 +54,6 @@ Iceberg Table Metadata Artifact
 
 Iceberg Metadata File Facts
 `Iceberg Table Metadata Artifact` 真写入 `metadata/00000-<uuid>.metadata.json` 之后，所回之最少事实：`object_key`、`metadata_location`、`file_size_bytes`。前者供 DFS/object-store 续用，次者供 Iceberg reader/catalog 指向此首份 metadata。
+
+Initial Append Snapshot
+新表之第一条 snapshot 边：以 `Append` 之义，把一份已写成之 `Iceberg Data File Descriptor` 挂到 table metadata 的 `current_snapshot` / `refs.main` 上，并预留一处 manifest list location。今轮先使 metadata 不复“空表”，而真正 manifest list avro 仍待后续续成。
