@@ -27,11 +27,11 @@ use fslock;
 use security::SecurityManager;
 use slog_global::info;
 use tikv_util::{
-    HandyRwLock, box_err, mpsc, rolling_retriever::RollingRetriever, spawn_anonymous_thread_with,
-    sys::thread::StdThreadBuildWrapper, time::Instant,
+    HandyRwLock, box_err, mpsc, spawn_anonymous_thread_with, sys::thread::StdThreadBuildWrapper,
+    time::Instant,
 };
 use txn_chunk_manager::with_pool_size;
-use txn_types::ClusterGcStates;
+use txn_types::GcState;
 
 use crate::{
     apply::ChangeSet,
@@ -199,12 +199,7 @@ impl Engine {
             shutting_down: AtomicBool::new(false),
             fallback_to_legacy_gc_api: AtomicBool::new(false),
             ks_safepoint_v2: ks_gc_sp_map,
-            cluster_gc_states: RollingRetriever::new_with(|| {
-                Arc::new(ClusterGcStates::new(
-                    HashMap::default(),
-                    tikv_util::time::Instant::now(),
-                ))
-            }),
+            gc_states_cache: DashMap::new(),
             master_key,
             txn_chunk_mgr,
             ia_ctx,
@@ -480,7 +475,7 @@ pub struct EngineCore {
     pub(crate) fallback_to_legacy_gc_api: AtomicBool,
     #[deprecated(note = "Legacy code kept for fallback.")]
     pub(crate) ks_safepoint_v2: Option<Arc<DashMap<u32, u64>>>,
-    pub(crate) cluster_gc_states: RollingRetriever<Arc<ClusterGcStates>>,
+    pub(crate) gc_states_cache: DashMap<u32, GcState>,
     pub(crate) master_key: MasterKey,
     pub(crate) txn_chunk_mgr: TxnChunkManager,
     pub(crate) ia_ctx: IaCtx,

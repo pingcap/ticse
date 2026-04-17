@@ -5,7 +5,7 @@ use std::{
     fmt::{self, Display, Formatter},
     mem,
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicBool, Ordering},
         mpsc,
         mpsc::{Sender, SyncSender},
@@ -70,7 +70,7 @@ use tikv_util::{
     warn,
     worker::{Runnable, Scheduler},
 };
-use txn_types::{ClusterGcStates, GcState, Key, NULL_KEYSPACE_ID};
+use txn_types::{GcState, Key, NULL_KEYSPACE_ID};
 use yatp::Remote;
 
 use crate::{
@@ -818,7 +818,7 @@ pub struct PdRunner {
     enable_safe_point_v2: bool,
     fallback_to_legacy_gc_api: Arc<AtomicBool>,
     fallback_to_legacy_gc_api_start_time: Arc<std::sync::atomic::AtomicU64>,
-    cluster_gc_states_watch_started: Arc<AtomicBool>,
+    gc_states_watch_started: Arc<AtomicBool>,
     legacy_gc_api_watch_started: Arc<AtomicBool>,
 
     stats_monitor: StatsMonitor<WrappedScheduler>,
@@ -924,7 +924,7 @@ impl PdRunner {
             enable_safe_point_v2,
             fallback_to_legacy_gc_api: Arc::new(AtomicBool::new(false)),
             fallback_to_legacy_gc_api_start_time: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-            cluster_gc_states_watch_started: Arc::new(AtomicBool::new(false)),
+            gc_states_watch_started: Arc::new(AtomicBool::new(false)),
             legacy_gc_api_watch_started: Arc::new(AtomicBool::new(false)),
 
             stats_monitor,
@@ -1891,11 +1891,8 @@ impl PdRunner {
             .await;
     }
 
-    fn handle_update_gc_safe_point_with_cluster_gc_states(&mut self) {
-        if self
-            .cluster_gc_states_watch_started
-            .swap(true, Ordering::AcqRel)
-        {
+    fn ensure_gc_states_watch_started(&mut self) {
+        if self.gc_states_watch_started.swap(true, Ordering::AcqRel) {
             return;
         }
 
@@ -1904,26 +1901,17 @@ impl PdRunner {
         let fallback_to_legacy_gc_api = self.fallback_to_legacy_gc_api.clone();
         let fallback_to_legacy_gc_api_start_time =
             self.fallback_to_legacy_gc_api_start_time.clone();
-        let cluster_gc_states_watch_started = self.cluster_gc_states_watch_started.clone();
+        let gc_states_watch_started = self.gc_states_watch_started.clone();
         let legacy_gc_api_watch_started = self.legacy_gc_api_watch_started.clone();
         let background_remote = self.background_worker_remote.clone();
         let enable_safe_point_v2 = self.enable_safe_point_v2;
         let f = async move {
-            let current_gc_states = Arc::new(Mutex::new(HashMap::<u32, GcState>::default()));
             let on_update = {
                 let kv = kv.clone();
-                let current_gc_states = current_gc_states.clone();
                 Arc::new(move |gc_states: Vec<GcState>| {
-                    let cluster_gc_states = {
-                        let mut current_gc_states = current_gc_states.lock().unwrap();
-                        for gc_state in gc_states {
-                            current_gc_states.insert(gc_state.keyspace_id, gc_state);
-                        }
-                        ClusterGcStates::new(current_gc_states.clone(), TiInstant::now_coarse())
-                    };
-                    if let Some(gc_safe_point) = cluster_gc_states
-                        .keyspace_gc_states
-                        .get(&NULL_KEYSPACE_ID)
+                    if let Some(gc_safe_point) = gc_states
+                        .iter()
+                        .find(|gc_state| gc_state.keyspace_id == NULL_KEYSPACE_ID)
                         .map(|s| s.gc_safe_point)
                     {
                         raftstore::store::metrics::AUTO_GC_SAFE_POINT_GAUGE
@@ -1931,28 +1919,18 @@ impl PdRunner {
                     }
                     debug!(
                         "updating gc_safe_point (keyspace, gc_safe_point)";
-                        "keyspace_gc_safe_points" => ?cluster_gc_states
-                            .keyspace_gc_states
+                        "keyspace_gc_safe_points" => ?gc_states
                             .iter()
                             // Do not print null keyspace as it's actually never used in next gen.
-                            .filter(|(id, _)| **id != NULL_KEYSPACE_ID)
-                            .map(|(k, v)| (*k, v.gc_safe_point))
+                            .filter(|gc_state| gc_state.keyspace_id != NULL_KEYSPACE_ID)
+                            .map(|gc_state| (gc_state.keyspace_id, gc_state.gc_safe_point))
                             .collect::<Vec<_>>(),
                     );
-                    kv.update_cluster_gc_states_cache(cluster_gc_states);
+                    kv.update_gc_states_cache(gc_states);
                 }) as Arc<dyn Fn(Vec<GcState>) + Send + Sync>
             };
 
             loop {
-                {
-                    let mut current_gc_states = current_gc_states.lock().unwrap();
-                    current_gc_states.clear();
-                }
-                kv.update_cluster_gc_states_cache(ClusterGcStates::new(
-                    HashMap::default(),
-                    TiInstant::now_coarse(),
-                ));
-
                 match pd_client
                     .watch_gc_states(false, true, on_update.clone())
                     .await
@@ -1993,7 +1971,7 @@ impl PdRunner {
                     }
                 }
             }
-            cluster_gc_states_watch_started.store(false, Ordering::Release);
+            gc_states_watch_started.store(false, Ordering::Release);
         };
         self.background_worker_remote.spawn(f);
     }
@@ -2017,13 +1995,13 @@ impl PdRunner {
                 self.fallback_to_legacy_gc_api
                     .store(false, Ordering::Release);
                 info!("retry accessing GC states API of PD");
-                self.handle_update_gc_safe_point_with_cluster_gc_states();
+                self.ensure_gc_states_watch_started();
                 return;
             }
             #[allow(deprecated)]
             self.handle_update_safe_ts();
         } else {
-            self.handle_update_gc_safe_point_with_cluster_gc_states();
+            self.ensure_gc_states_watch_started();
         }
     }
 

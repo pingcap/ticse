@@ -821,9 +821,13 @@ impl ServerCluster {
 
     pub async fn update_gc_states_immediately(&self) -> std::result::Result<(), Error> {
         let cluster_gc_states = self.get_pd_client().get_all_keyspaces_gc_states().await?;
+        let gc_states = cluster_gc_states
+            .keyspace_gc_states
+            .into_values()
+            .collect::<Vec<_>>();
         for node_id in self.get_nodes() {
-            self.get_kvengine(node_id)
-                .update_cluster_gc_states_cache(cluster_gc_states.clone());
+            let kvengine = self.get_kvengine(node_id);
+            kvengine.update_gc_states_cache(gc_states.clone());
         }
         Ok(())
     }

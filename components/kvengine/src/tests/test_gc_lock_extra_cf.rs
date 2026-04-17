@@ -1,10 +1,10 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{collections::HashMap, sync::Arc, thread, time::Duration};
+use std::{sync::Arc, thread, time::Duration};
 
 use bytes::Bytes;
 use tikv_util::time::Instant;
-use txn_types::{ClusterGcStates, GcState, Lock, TimeStamp};
+use txn_types::{GcState, Lock, TimeStamp};
 
 use crate::{
     EXTRA_CF, LOCK_CF, WriteBatch, dfs,
@@ -72,19 +72,14 @@ fn test_gc_lock_extra_cf() {
     // update gc safe point, the lock file should be in pending gc state, the extra
     // cf should be removed.
     let now = Instant::now();
-    let mut cluster_gc_states = ClusterGcStates::new(HashMap::default(), now);
-    cluster_gc_states.keyspace_gc_states.insert(
+    engine.update_gc_states_cache(vec![GcState::new(
         shard.range.keyspace_id,
-        GcState::new(
-            shard.range.keyspace_id,
-            true,
-            gc_safepoint,
-            gc_safepoint,
-            Some(vec![]),
-            now,
-        ),
-    );
-    engine.update_cluster_gc_states_cache(cluster_gc_states);
+        true,
+        gc_safepoint,
+        gc_safepoint,
+        Some(vec![]),
+        now,
+    )]);
     let gc_safe_point = engine
         .get_gc_safe_point(shard.range.keyspace_id)
         .into_inner();

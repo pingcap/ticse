@@ -8,7 +8,7 @@ mod test_ia_file;
 mod test_storage_class;
 mod test_txn_file;
 
-use std::{collections::HashMap, iter::Iterator, rc::Rc, sync::Arc, thread, time::Duration, vec};
+use std::{iter::Iterator, rc::Rc, sync::Arc, thread, time::Duration, vec};
 
 use bytes::{Buf, Bytes};
 use cloud_encryption::{EncryptionKey, MasterKey};
@@ -16,7 +16,7 @@ use dashmap::DashMap;
 use rand::prelude::*;
 use rstest::rstest;
 use tikv_util::{mpsc, time::Instant};
-use txn_types::{ClusterGcStates, DEFAULT_KEYSPACE_ID, GcState, NULL_KEYSPACE_ID};
+use txn_types::{DEFAULT_KEYSPACE_ID, GcState, NULL_KEYSPACE_ID};
 
 pub use crate::test_engine::*;
 use crate::{
@@ -232,9 +232,7 @@ fn test_get_gc_safe_point_handles_keyspace_level_and_unified_gc() {
     engine.update_managed_safe_ts(90);
 
     let now = Instant::now();
-    let mut cluster_gc_states = ClusterGcStates::new(HashMap::default(), now);
-    cluster_gc_states.keyspace_gc_states.insert(
-        NULL_KEYSPACE_ID,
+    engine.update_gc_states_cache(vec![
         GcState::new(
             NULL_KEYSPACE_ID,
             false,
@@ -243,16 +241,9 @@ fn test_get_gc_safe_point_handles_keyspace_level_and_unified_gc() {
             Some(vec![]),
             now,
         ),
-    );
-    cluster_gc_states.keyspace_gc_states.insert(
-        1,
         GcState::new(1, true, 101.into(), 101.into(), Some(vec![]), now),
-    );
-    cluster_gc_states.keyspace_gc_states.insert(
-        2,
         GcState::new(2, false, 102.into(), 102.into(), Some(vec![]), now),
-    );
-    engine.update_cluster_gc_states_cache(cluster_gc_states);
+    ]);
 
     assert_eq!(engine.get_gc_safe_point(NULL_KEYSPACE_ID).into_inner(), 100);
     assert_eq!(
@@ -301,9 +292,7 @@ fn test_get_gc_safe_point_handles_missing_null_keyspace_state() {
     engine.update_managed_safe_ts(90);
 
     let now = Instant::now();
-    let mut cluster_gc_states = ClusterGcStates::new(HashMap::default(), now);
-    cluster_gc_states.keyspace_gc_states.insert(
-        DEFAULT_KEYSPACE_ID,
+    engine.update_gc_states_cache(vec![
         GcState::new(
             DEFAULT_KEYSPACE_ID,
             false,
@@ -312,16 +301,9 @@ fn test_get_gc_safe_point_handles_missing_null_keyspace_state() {
             Some(vec![]),
             now,
         ),
-    );
-    cluster_gc_states.keyspace_gc_states.insert(
-        2,
         GcState::new(2, false, 102.into(), 102.into(), Some(vec![]), now),
-    );
-    cluster_gc_states.keyspace_gc_states.insert(
-        3,
         GcState::new(3, true, 103.into(), 103.into(), Some(vec![]), now),
-    );
-    engine.update_cluster_gc_states_cache(cluster_gc_states);
+    ]);
 
     assert_eq!(
         engine.get_gc_safe_point(DEFAULT_KEYSPACE_ID).into_inner(),
@@ -330,6 +312,39 @@ fn test_get_gc_safe_point_handles_missing_null_keyspace_state() {
     assert_eq!(engine.get_gc_safe_point(2).into_inner(), 102);
     assert_eq!(engine.get_gc_safe_point(3).into_inner(), 103);
     assert_eq!(engine.get_gc_safe_point(8).into_inner(), 0);
+}
+
+#[test]
+fn test_update_gc_states_cache_upserts_without_replacing_existing_keyspaces() {
+    ::test_util::init_log_for_test();
+    let (engine, _) = new_test_engine();
+
+    let now = Instant::now();
+    engine.update_gc_states_cache(vec![
+        GcState::new(
+            NULL_KEYSPACE_ID,
+            false,
+            100.into(),
+            100.into(),
+            Some(vec![]),
+            now,
+        ),
+        GcState::new(1, true, 101.into(), 101.into(), Some(vec![]), now),
+        GcState::new(2, true, 102.into(), 102.into(), Some(vec![]), now),
+    ]);
+
+    engine.update_gc_states_cache(vec![GcState::new(
+        1,
+        true,
+        111.into(),
+        111.into(),
+        Some(vec![]),
+        Instant::now(),
+    )]);
+
+    assert_eq!(engine.get_gc_safe_point(NULL_KEYSPACE_ID).into_inner(), 100);
+    assert_eq!(engine.get_gc_safe_point(1).into_inner(), 111);
+    assert_eq!(engine.get_gc_safe_point(2).into_inner(), 102);
 }
 
 // This test case construct a LSM tree and trigger a particular compaction to
@@ -372,19 +387,14 @@ fn test_lost_tombstone_issue() {
     *guard = Some(pri);
     drop(guard);
     let now = Instant::now();
-    let mut cluster_gc_states = ClusterGcStates::new(HashMap::default(), now);
-    cluster_gc_states.keyspace_gc_states.insert(
+    engine.update_gc_states_cache(vec![GcState::new(
         NULL_KEYSPACE_ID,
-        GcState::new(
-            NULL_KEYSPACE_ID,
-            false,
-            104.into(),
-            104.into(),
-            Some(vec![]),
-            now,
-        ),
-    );
-    engine.update_cluster_gc_states_cache(cluster_gc_states);
+        false,
+        104.into(),
+        104.into(),
+        Some(vec![]),
+        now,
+    )]);
     engine.trigger_compact(IdVer::new(1, 1));
     thread::sleep(Duration::from_secs(1));
     check_get(50, 100, 104, &[0], &engine, false, None, 0);

@@ -76,8 +76,8 @@ impl EngineCore {
 
         use collections::HashSet;
         use dashmap::DashMap;
-        use tikv_util::{mpsc, rolling_retriever::RollingRetriever};
-        use txn_types::ClusterGcStates;
+        use tikv_util::mpsc;
+        use txn_types::GcState;
 
         // Simplest possible IdAllocator for testing
         struct TestIdAllocator;
@@ -161,12 +161,7 @@ impl EngineCore {
             shutting_down: std::sync::atomic::AtomicBool::new(false),
             fallback_to_legacy_gc_api: std::sync::atomic::AtomicBool::new(false),
             ks_safepoint_v2: None,
-            cluster_gc_states: RollingRetriever::new_with(|| {
-                Arc::new(ClusterGcStates::new(
-                    HashMap::default(),
-                    Instant::now_coarse(),
-                ))
-            }),
+            gc_states_cache: DashMap::<u32, GcState>::new(),
             master_key: test_master_key,
             txn_chunk_mgr: txn_chunk_manager::TxnChunkManager::new(
                 local_dirs_clone.iter().map(|dir| dir.join("txn")).collect(),

@@ -43,7 +43,7 @@ use tikv_util::{
     sys::thread::ThreadBuildWrapper, time::Instant,
 };
 use tokio::sync::mpsc;
-use txn_types::{ClusterGcStates, TimeStamp};
+use txn_types::{GcState, TimeStamp};
 
 use crate::{
     EXTRA_CF,
@@ -920,7 +920,7 @@ impl Engine {
         }
     }
 
-    pub fn update_cluster_gc_states_cache(&self, gc_states: ClusterGcStates) {
+    pub fn update_gc_states_cache(&self, gc_states: impl IntoIterator<Item = GcState>) {
         // Check if there's still any keyspaces configured to use unified GC. If any,
         // print a warning log.
         // There are two ways to GC for a keyspace: keyspace level GC and unified GC,
@@ -932,24 +932,19 @@ impl Engine {
         //   which the keyspace_id == 0. For this keyspace, it may be configured using
         //   unified GC by default, and the user might not actually use this keyspace.
         //   Therefore, we do not log it.
-        let mut unified_gc_keyspaces = gc_states
-            .keyspace_gc_states
-            .iter()
-            .filter_map(|(&id, s)| {
-                if id != txn_types::NULL_KEYSPACE_ID
-                    && id != txn_types::DEFAULT_KEYSPACE_ID
-                    && !s.is_keyspace_level_gc
-                {
-                    Some(id)
-                } else {
-                    None
-                }
-            })
-            .peekable();
-        if unified_gc_keyspaces.peek().is_some() {
-            warn!("some keyspaces are still using unified GC"; "keyspace_ids" => ?unified_gc_keyspaces.collect::<Vec<_>>());
+        let mut unified_gc_keyspaces = Vec::new();
+        for gc_state in gc_states {
+            if gc_state.keyspace_id != txn_types::NULL_KEYSPACE_ID
+                && gc_state.keyspace_id != txn_types::DEFAULT_KEYSPACE_ID
+                && !gc_state.is_keyspace_level_gc
+            {
+                unified_gc_keyspaces.push(gc_state.keyspace_id);
+            }
+            self.gc_states_cache.insert(gc_state.keyspace_id, gc_state);
         }
-        self.cluster_gc_states.put(Arc::new(gc_states));
+        if !unified_gc_keyspaces.is_empty() {
+            warn!("some updated keyspaces are still using unified GC"; "keyspace_ids" => ?unified_gc_keyspaces);
+        }
     }
 
     pub fn get_gc_safe_point(&self, keyspace_id: u32) -> TimeStamp {
@@ -957,32 +952,28 @@ impl Engine {
             #[allow(deprecated)]
             return self.get_keyspace_gc_safepoint_v2(keyspace_id).into();
         }
-        self.get_gc_safe_point_from_cluster_gc_states(keyspace_id)
+        self.get_gc_safe_point_from_gc_states_cache(keyspace_id)
             .unwrap_or_default()
     }
 
-    fn get_gc_safe_point_from_cluster_gc_states(&self, keyspace_id: u32) -> Option<TimeStamp> {
-        let gc_states = self.cluster_gc_states.get_cloned();
-        if gc_states.keyspace_gc_states.is_empty() {
-            return None;
-        }
+    fn get_gc_safe_point_from_gc_states_cache(&self, keyspace_id: u32) -> Option<TimeStamp> {
+        let null_keyspace_gc_safe_point = self
+            .gc_states_cache
+            .get(&txn_types::NULL_KEYSPACE_ID)
+            .map(|gc_state| gc_state.gc_safe_point);
 
-        let null_keyspace_gc_state = gc_states
-            .keyspace_gc_states
-            .get(&txn_types::NULL_KEYSPACE_ID);
-        gc_states
-            .keyspace_gc_states
+        self.gc_states_cache
             .get(&keyspace_id)
             .map(|gc_state| {
                 if keyspace_id != txn_types::NULL_KEYSPACE_ID && !gc_state.is_keyspace_level_gc {
-                    null_keyspace_gc_state.unwrap_or(gc_state).gc_safe_point
+                    null_keyspace_gc_safe_point.unwrap_or(gc_state.gc_safe_point)
                 } else {
                     gc_state.gc_safe_point
                 }
             })
-            .or_else(|| {
+            .or({
                 if keyspace_id == txn_types::DEFAULT_KEYSPACE_ID {
-                    null_keyspace_gc_state.map(|gc_state| gc_state.gc_safe_point)
+                    null_keyspace_gc_safe_point
                 } else {
                     None
                 }
