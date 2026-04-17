@@ -198,9 +198,9 @@ pub fn jeprof_heap_profile(path: &str) -> Result<Vec<u8>, String> {
     jeprof
         .stdin
         .take()
-        .unwrap()
+        .expect("stdin should be piped")
         .write_all(include_bytes!("jeprof.in"))
-        .unwrap();
+        .map_err(|e| format!("write to jeprof stdin fail: {}", e))?;
     let output = jeprof
         .wait_with_output()
         .map_err(|e| format!("jeprof: {}", e))?;
