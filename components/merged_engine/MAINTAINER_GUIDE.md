@@ -132,6 +132,10 @@
 - Some apply flows require interleaving region-level messages (e.g. merges).
 - The router delivers these messages asynchronously.
 - Buffering avoids deadlocks when another region's messages arrive first.
+- Shared rfstore prepared-message types now also carry txn-file
+  `apply_generation`; merged_engine threads that field through unchanged even
+  though its appliers are currently long-lived, which keeps replay/test paths
+  aligned with online rfstore semantics.
 
 ### Persisting Raft state
 - Each region's raft state is updated as entries are processed.
@@ -165,6 +169,12 @@
 ## Recovery flows
 ### Recovery from backup
 - Used when the manifest has no stored progress (fresh or wiped state).
+- Bootstrap treats the local merged rfengine as disposable input:
+  - If `<local_dir>/merged` exists, it is reset before opening rfengine to avoid
+    stale peers from previous runs (see issue #4818).
+  - The first observed stale directory is preserved as `<local_dir>/merged.stale`
+    for troubleshooting. If `merged.stale` already exists, we keep it and
+    remove the current `merged` directory.
 - The latest backup meta is fetched from object storage.
 - Per-store rfengine instances are restored from snapshot + WAL chunks.
 - For each region:

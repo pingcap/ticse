@@ -22,6 +22,7 @@ collections = { workspace = true }
 concurrency_manager = { workspace = true }
 crc32c = { workspace = true }
 crossbeam = { workspace = true }
+crossbeam-skiplist = { workspace = true }
 dashmap = { workspace = true }
 derivative = { workspace = true }
 dyn-clone = { workspace = true }
@@ -41,6 +42,7 @@ kvenginepb = { workspace = true }
 kvproto = { workspace = true }
 lazy_static = { workspace = true }
 log_wrappers = { workspace = true }
+maybe-async = { workspace = true }
 memory_trace_macros = { workspace = true }
 online_config = { workspace = true }
 papaya = { workspace = true }

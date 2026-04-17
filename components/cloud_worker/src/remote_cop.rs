@@ -15,9 +15,14 @@ use kvproto::{
     tikvpb::{Tikv, TikvClient, create_tikv},
 };
 use tikv::coprocessor::{
-    REQ_TYPE_ANALYZE, REQ_TYPE_CHECKSUM, REQ_TYPE_DAG, parse_request_and_handle_remote_cop,
+    REQ_TYPE_ANALYZE, REQ_TYPE_CHECKSUM, REQ_TYPE_DAG, REQ_TYPE_DB9_DAG,
+    parse_request_and_handle_remote_cop,
 };
-use tikv_util::{info, thd_name, time::Instant, warn};
+use tikv_util::{defer, info, thd_name, time::Instant, warn};
+use tracker::{
+    GLOBAL_TRACKERS, RequestInfo, RequestType, TrackedFuture, clear_tls_tracker_token,
+    set_tls_tracker_token,
+};
 
 use crate::{
     metrics::REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC,
@@ -160,15 +165,28 @@ impl Tikv for CopService {
             .map_err(|e| tikv::coprocessor::Error::Other(format!("{:?}", e)))?;
             let snapshot = rfstore::store::RegionSnapshot::from_snapshot(snap_access, None, None);
 
+            let tracker = GLOBAL_TRACKERS.insert(tracker::Tracker::new(RequestInfo::new(
+                req.get_context(),
+                RequestType::Unknown,
+                req.start_ts,
+            )));
+            set_tls_tracker_token(tracker);
+            defer! {{
+                clear_tls_tracker_token();
+                GLOBAL_TRACKERS.remove(tracker);
+            }};
             let process_start = Instant::now_coarse();
-            let result = parse_request_and_handle_remote_cop(
-                req,
-                peer,
-                max_handle_duration,
-                max_resp_size,
-                quota_limiter.clone(),
-                snapshot,
-            )
+            let result = TrackedFuture::new(async move {
+                parse_request_and_handle_remote_cop(
+                    req,
+                    peer,
+                    max_handle_duration,
+                    max_resp_size,
+                    quota_limiter.clone(),
+                    snapshot,
+                )
+                .await
+            })
             .await;
             drop(mem_limiter_guard);
 
@@ -255,7 +273,8 @@ pub struct BlackListConfig {
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq, Debug, Default)]
 #[serde(default, rename_all = "kebab-case")]
 pub struct BlackListConfigWithReqTypes {
-    /// Rejected keyspace IDs for DAG remote coprocessor requests.
+    /// Rejected keyspace IDs for DAG-style remote coprocessor requests,
+    /// including DB9 DAG.
     pub remote_cop: BlackListConfig,
     /// Rejected keyspace IDs for remote analyze requests.
     pub analyze: BlackListConfig,
@@ -275,7 +294,7 @@ impl BlackListConfigWithReqTypes {
     /// keyspace.
     pub fn contains_keyspace_id(&self, req_type: i64, keyspace_id: u32) -> bool {
         let keyspace_ids = match req_type {
-            REQ_TYPE_DAG => &self.remote_cop.keyspace_ids,
+            REQ_TYPE_DAG | REQ_TYPE_DB9_DAG => &self.remote_cop.keyspace_ids,
             REQ_TYPE_ANALYZE => &self.analyze.keyspace_ids,
             REQ_TYPE_CHECKSUM => &self.checksum.keyspace_ids,
             _ => return false,
@@ -308,10 +327,12 @@ mod tests {
         };
 
         assert!(black_list.contains_keyspace_id(REQ_TYPE_DAG, 1));
+        assert!(black_list.contains_keyspace_id(REQ_TYPE_DB9_DAG, 1));
         assert!(black_list.contains_keyspace_id(REQ_TYPE_ANALYZE, 2));
         assert!(black_list.contains_keyspace_id(REQ_TYPE_CHECKSUM, 3));
 
         assert!(!black_list.contains_keyspace_id(REQ_TYPE_DAG, 2));
+        assert!(!black_list.contains_keyspace_id(REQ_TYPE_DB9_DAG, 2));
         assert!(!black_list.contains_keyspace_id(REQ_TYPE_ANALYZE, 3));
         assert!(!black_list.contains_keyspace_id(REQ_TYPE_CHECKSUM, 1));
         assert!(!black_list.contains_keyspace_id(0, 1));
@@ -329,6 +350,9 @@ mod tests {
         req.set_tp(REQ_TYPE_DAG);
         req.mut_context().keyspace_id = 7;
 
+        assert!(black_list.rejects_request(&req));
+
+        req.set_tp(REQ_TYPE_DB9_DAG);
         assert!(black_list.rejects_request(&req));
 
         req.mut_context().keyspace_id = 8;

@@ -23,6 +23,7 @@ TEST_DURATION=120 # seconds
 
 USE_TIFLASH=1
 GLOBAL_TXN_FILE=1
+TXN_FILE_PESSIMISTIC=0
 USE_REMOTE_COP=1
 
 TPC_WORKLOAD=1
@@ -77,6 +78,10 @@ while [ $# -gt 0 ]; do
         ;;
     --no-txn-file)
         GLOBAL_TXN_FILE=0
+        ;;
+    --txn-file-pessimistic)
+        TXN_FILE_PESSIMISTIC="$2"
+        shift
         ;;
     --no-remote-cop)
         USE_REMOTE_COP=0
@@ -169,6 +174,7 @@ export MEMORY_PROFILE
 
 export USE_TIFLASH
 export GLOBAL_TXN_FILE
+export TXN_FILE_PESSIMISTIC
 export USE_REMOTE_COP
 
 export TPC_WORKLOAD

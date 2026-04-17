@@ -197,6 +197,7 @@ impl PdMocker for Service {
             query_stats: req.get_query_stats().clone(),
             approximate_size: req.get_approximate_size(),
             approximate_keys: req.get_approximate_keys(),
+            approximate_kv_size: req.get_approximate_kv_size(),
             last_report_ts: UnixSecs::from(req.get_interval().get_start_timestamp()),
             cpu_usage: req.get_cpu_usage(),
             ..Default::default()
@@ -276,10 +277,11 @@ impl PdMocker for Service {
     }
 
     fn ask_batch_split(&self, req: &AskBatchSplitRequest) -> Option<Result<AskBatchSplitResponse>> {
-        let resp = match block_on(
-            self.inner
-                .ask_batch_split(req.get_region().clone(), req.get_split_count() as usize),
-        ) {
+        let resp = match block_on(self.inner.ask_batch_split(
+            req.get_region().clone(),
+            req.get_split_count() as usize,
+            req.get_reason(),
+        )) {
             Ok(mut resp) => {
                 resp.set_header(self.header());
                 resp

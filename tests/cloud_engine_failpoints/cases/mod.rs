@@ -4,7 +4,9 @@ use api_version::ApiV2;
 use rand::Rng;
 use security::SecurityConfig;
 
+mod gc;
 mod test_async_fetch;
+mod test_async_io;
 mod test_busy_apply_peers;
 mod test_cdc;
 mod test_compaction;
@@ -13,6 +15,8 @@ mod test_load_data;
 mod test_merge;
 mod test_native_br;
 mod test_rfengine;
+mod test_rfstore_online_config;
+mod test_split_region;
 mod test_transaction;
 mod test_trim_over_bound;
 

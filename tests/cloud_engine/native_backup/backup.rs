@@ -148,8 +148,6 @@ fn restore_cluster(
 
 #[test]
 fn test_native_lightweight_backup() {
-    test_util::init_log_for_test();
-
     let base_dir = tempfile::Builder::new()
         .prefix("test_restore_cluster")
         .tempdir()
@@ -189,7 +187,6 @@ fn test_native_lightweight_backup() {
 
 #[test]
 fn test_periodic_backup() {
-    test_util::init_log_for_test();
     const KEYSPACE_ID: u32 = 1;
     const DATA_LEN: usize = 10;
     const VALUE_SIZE: usize = 64;
@@ -265,7 +262,9 @@ fn test_periodic_backup() {
         dfs.clone(),
         RestoreConfig::default(),
         pd_client,
+        None,
         &runtime,
+        None,
         None,
         reporter,
         object_cache,
@@ -288,7 +287,6 @@ fn test_periodic_backup() {
 
 #[test]
 fn test_batch_backup() {
-    test_util::init_log_for_test();
     const KEYSPACE_ID: u32 = 1;
     const DATA_LEN: usize = 10;
     const VALUE_SIZE: usize = 64;
@@ -372,7 +370,9 @@ fn test_batch_backup() {
         dfs.clone(),
         RestoreConfig::default(),
         pd_client,
+        None,
         &runtime,
+        None,
         None,
         reporter,
         object_cache,
@@ -394,7 +394,6 @@ fn test_batch_backup() {
 
 #[test]
 fn test_backup_worker_stop() {
-    test_util::init_log_for_test();
     const KEYSPACE_ID: u32 = 1;
 
     let (_temp_dir, mut oss, dfs_config) = prepare_dfs("t_");

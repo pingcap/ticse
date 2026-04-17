@@ -18,8 +18,7 @@ use test_cloud_server::{
     keyspace::{ClusterKeyspaceClient, KeyspaceManager, make_row_key},
     load_data::{build, cleanup, init_task, put_chunks},
 };
-use tikv_util::{info, time::Instant};
-use tokio::runtime::Runtime;
+use tikv_util::{AsyncSafeRuntime, info, time::Instant};
 
 use crate::{
     LOAD_DATA_COUNTER, TABLE_COUNTER, generate_random_string, i_to_key, remaining_timeout,
@@ -40,16 +39,16 @@ pub(crate) fn spawn_load_data(
 ) -> JoinHandle<()> {
     std::thread::spawn(move || {
         let mut rng = rand::thread_rng();
-        let runtime = Arc::new(
+        let runtime = Arc::new(AsyncSafeRuntime::new(
             tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(4)
                 .enable_all()
                 .thread_name("load-data")
                 .build()
                 .unwrap(),
-        );
+        ));
         let dfs = kvengine::dfs::new_dfs_from_config(dfs_conf);
-        let master_key = runtime.block_on(security_config.new_master_key());
+        let master_key = runtime.block_on(security_config.new_master_key()).unwrap();
 
         let start_time = Instant::now();
         let mut last_time = start_time;
@@ -93,7 +92,7 @@ fn do_load_data(
     table_id: i64,
     pd_client: Arc<dyn PdClient>,
     client: &mut ClusterKeyspaceClient,
-    runtime: Arc<Runtime>,
+    runtime: Arc<AsyncSafeRuntime>,
     dfs: Arc<dyn dfs::Dfs>,
     keyspace_manager: &KeyspaceManager,
     rng: &mut ThreadRng,

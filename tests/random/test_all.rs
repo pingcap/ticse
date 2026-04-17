@@ -147,10 +147,14 @@ fn test_random_all_impl(use_builtin_dfs: bool) {
 
     // Start workloads & schedulers.
     let running = Running::new_start();
+    // Region move/merge depends on stable quorum. Pause those schedulers while a
+    // store is being restarted to avoid false positives from transient loss of a
+    // voter during the restart window.
+    let schedule_lock = Arc::new(RwLock::new(()));
     let mut handles = vec![
-        spawn_merge(cluster.new_scheduler(), true),
+        spawn_merge(cluster.new_scheduler(), true, schedule_lock.clone()),
         spawn_transfer(cluster.new_scheduler()),
-        spawn_move(cluster.new_scheduler(), Arc::new(RwLock::new(()))),
+        spawn_move(cluster.new_scheduler(), schedule_lock.clone()),
     ];
 
     if !use_builtin_dfs {
@@ -199,6 +203,7 @@ fn test_random_all_impl(use_builtin_dfs: bool) {
         for _ in 0..RESTORE_CONCURRENCY {
             handles.push(spawn_restore_keyspace(
                 cluster.get_pd_client(),
+                None,
                 runtime.block_on(cluster.new_keyspace_client()),
                 restore_config.clone(),
                 keyspace_manager.clone(),
@@ -288,6 +293,7 @@ fn test_random_all_impl(use_builtin_dfs: bool) {
                     ..Default::default()
                 }),
                 keyspace_manager.clone(),
+                switches.txn_file_pessimistic,
                 TIMEOUT,
             ));
         }
@@ -303,7 +309,12 @@ fn test_random_all_impl(use_builtin_dfs: bool) {
         // Restart nodes.
         // Always force stop when OSS chaos is enabled. Otherwise, it would take too
         // long to stop compact worker.
-        random_node_restart(&mut cluster, |_, _| {}, switches.enable_oss_chaos);
+        random_node_restart_with_schedule_lock(
+            &mut cluster,
+            Some(schedule_lock.as_ref()),
+            |_, _| {},
+            switches.enable_oss_chaos,
+        );
     }
 
     // Finish.
@@ -502,7 +513,7 @@ fn prepare_cluster(
         }
 
         conf.storage.flow_control.enable = true;
-        conf.storage.flow_control.min_region_speed_limit = ReadableSize(16);
+        conf.storage.flow_control.min_region_speed_limit = ReadableSize::kb(16);
         conf.storage.flow_control.max_region_speed_limit = ReadableSize::mb(1);
         conf.storage.scheduler_worker_pool_size = cpu_cores;
         conf.storage.check_backup_ts = switches.txn_check_backup_ts;
@@ -689,6 +700,7 @@ pub(crate) struct Switches {
     pub enable_rfengine_cache: bool,
     pub enable_blob: bool,
     pub restore_lower_memory: bool,
+    pub txn_file_pessimistic: bool,
 }
 
 impl Switches {
@@ -701,6 +713,7 @@ impl Switches {
         let enable_rfengine_cache = env_switch_opt("ENABLE_RFENGINE_CACHE", 0);
         let enable_blob = env_switch_opt("ENABLE_BLOB", 1);
         let lower_memory = rng.gen_bool(0.5);
+        let txn_file_pessimistic = env_switch_opt("TXN_FILE_PESSIMISTIC", 0);
 
         Self {
             ia_table_ratio,
@@ -710,6 +723,7 @@ impl Switches {
             enable_rfengine_cache,
             enable_blob,
             restore_lower_memory: lower_memory,
+            txn_file_pessimistic,
         }
     }
 }

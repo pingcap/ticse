@@ -29,8 +29,6 @@ fn gen_keyspace_key(keyspace_id: u32) -> impl Fn(usize) -> Vec<u8> {
 
 #[test]
 fn test_restore_keyspace_throughput_limit() {
-    test_util::init_log_for_test();
-
     const NODES_COUNT: usize = 4;
     const KEYSPACE_ID: u32 = 1;
 
@@ -41,7 +39,10 @@ fn test_restore_keyspace_throughput_limit() {
     // compression ratio is low, so the estimated size should be close to raw size.
     const BACKUP_KEYS: usize = 1024;
     const TARGET_RESTORED_BYTES: u64 = (BACKUP_KEYS * VALUE_SIZE * REPLICAS_NUM) as u64;
-    const EXTRA_KEYS: usize = 5 * 1024; // ~5 MiB
+    // This test validates restore-size accounting, not restore stress behavior.
+    // Keep enough post-backup delta to force a real restore, but avoid pushing
+    // the double-restore path over the CI nextest timeout.
+    const EXTRA_KEYS: usize = 2 * 1024; // ~2 MiB
 
     let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test_restore_keyspace_throughput_limit_");
     let s3fs = new_dfs_from_config(dfs_config.clone());
@@ -106,7 +107,8 @@ fn test_restore_keyspace_throughput_limit() {
     )
     .expect("backup::backup_cluster_with_ts");
 
-    // Write extra 5MiB x 2 data (10MiB in a batch will exceed raft entry limit).
+    // Write extra 2MiB x 2 data. Two batches keep each request comfortably
+    // below the raft entry limit while still forcing restore to rewrite data.
     client.put_kv(0..EXTRA_KEYS, &gen_key, |_| crate::random_value(VALUE_SIZE));
     client.put_kv(EXTRA_KEYS..EXTRA_KEYS * 2, &gen_key, |_| {
         crate::random_value(VALUE_SIZE)
@@ -146,7 +148,9 @@ fn test_restore_keyspace_throughput_limit() {
             s3fs.clone(),
             restore_config.clone(),
             cluster.get_pd_client(),
+            None,
             &runtime,
+            None,
             None,
             reporter.clone(),
             None,

@@ -164,10 +164,10 @@ Why:
   in WriteBatch and is rewritten to SnapVersion.
 - `UserMeta` encodes (start_ts, commit_ts).
 - Extra CF stores auxiliary transaction status keys and other side data.
-- Extra CF txn-status key writer defaults to legacy
-  `raw_key + BigEndian(start_ts.reverse_bits())`.
-- During format transition, readers must stay compatible with both legacy and
-  TiKV-style descending timestamp suffixes.
+- Extra CF txn-status key writer uses TiKV-style descending timestamp encoding
+  `raw_key + BigEndian(!start_ts)`.
+- Readers remain backward-compatible with the legacy `reverse_bits` format
+  for historical data written before the encoding switch.
 - Value includes meta, user_meta_len, version, user_meta, and value bytes.
 
 Why:
@@ -280,7 +280,11 @@ Side effects of switching:
 ### 6.4 TxnFileRef Handling During Write
 
 - Txn file refs are stored in the `TXN_FILE_REF` property.
-- Write path loads txn files via TxnChunkManager.
+- Live rfstore apply can attach a prepared `TxnFile` directly to the
+  `WriteBatch`; `Engine::write()` rebases it to the final `SnapVersion` and
+  consumes it without another `TxnChunkManager` lookup.
+- Recovery, native BR, merged-engine replay, and direct callers can still fall
+  back to loading txn files via `TxnChunkManager`.
 - Locks are merged into shard state; commit entries go into memtables.
 
 Why:
@@ -930,11 +934,21 @@ Invariants:
 - Manages local or in-memory storage of txn chunks.
 - Loads txn chunks from DFS when not cached locally.
 - Maintains a GC worker when chunks are in-memory.
+- `Shard.unapplied_pending_files` tracks not-yet-applied txn-file chunk ids by
+  raft log sequence while rfstore is waiting for async preparation or apply.
 
 Why:
 
 - Lock data is transient and does not need full SST semantics;
 - Separate management allows specialized retention policies.
+
+Cleanup rules that matter to correctness:
+
+- Normal apply progress can clean txn-file pending records by watermark because
+  the applier has already proven older log indexes are obsolete.
+- When an entire applier lifetime is abandoned (for example re-registration
+  after snapshot reset), rfstore may bulk-remove all txn-file pending records
+  for that old lifetime.
 
 ### 21.4 Lock Reads
 

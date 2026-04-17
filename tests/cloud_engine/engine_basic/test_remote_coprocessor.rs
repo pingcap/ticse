@@ -32,7 +32,7 @@ use test_cloud_server::{
     ServerCluster, ServerClusterBuilder, TikvWorkerOptions,
     client::{ClusterClient, ClusterClientOptions, TxnMutations, TxnWriteMethod},
     oss::{ObjectStorageService, prepare_dfs},
-    util::Mutation,
+    util::{Mutation, request_major_compaction},
 };
 use test_coprocessor::{
     Column, ColumnBuilder, DagChunkSpliter, DagSelect, TYPE_LONG, TYPE_VAR_CHAR, Table,
@@ -52,8 +52,9 @@ use tikv_util::{
     quota_limiter::QuotaLimiter,
 };
 use tipb::{Chunk, Executor, Expr, ExprType, ScalarFuncSig};
+use tracker::{GLOBAL_TRACKERS, RequestInfo, RequestType, TrackedFuture, set_tls_tracker_token};
 
-use crate::{alloc_node_id, alloc_node_id_vec, request_major_compaction, wait_for_keyspace_stats};
+use crate::{alloc_node_id, alloc_node_id_vec, wait_for_keyspace_stats};
 
 const FLAG_IGNORE_TRUNCATE: u64 = 1;
 const FLAG_TRUNCATE_AS_WARNING: u64 = 1 << 1;
@@ -128,8 +129,6 @@ fn check_chunk_datum_count(chunks: &[Chunk], datum_limit: usize) {
 #[case(false)]
 #[case::ia(true)]
 fn test_basic(#[case] enable_ia: bool) {
-    test_util::init_log_for_test();
-
     let product = ProductTable::new();
     let mut dag_test = DagTest::new(&product);
     dag_test.setup_ia(enable_ia);
@@ -145,7 +144,6 @@ fn test_basic(#[case] enable_ia: bool) {
 #[case(false)]
 #[case::ia(true)]
 fn test_analyze(#[case] enable_ia: bool) {
-    test_util::init_log_for_test();
     let product = ProductTable::new();
     let mut dag_test = DagTest::new(&product);
     dag_test.setup_ia(enable_ia);
@@ -186,8 +184,6 @@ fn test_analyze(#[case] enable_ia: bool) {
 #[case(false)]
 #[case::ia(true)]
 fn test_checksum(#[case] enable_ia: bool) {
-    test_util::init_log_for_test();
-
     let product = ProductTable::new();
     let mut dag_test = DagTest::new(&product);
     dag_test.setup_ia(enable_ia);
@@ -222,8 +218,6 @@ fn test_checksum(#[case] enable_ia: bool) {
 #[case(false)]
 #[case::ia(true)]
 fn test_stack_guard(#[case] enable_ia: bool) {
-    test_util::init_log_for_test();
-
     let rows = vec![
         (1, Some("v:0"), 1),
         (2, Some("v:4"), 1),
@@ -269,8 +263,6 @@ fn test_stack_guard(#[case] enable_ia: bool) {
 #[case::txn_file(true, false)]
 #[case::txn_file_ia(true, true)]
 fn test_select_all_scan(#[case] use_txn_file: bool, #[case] enable_ia: bool) {
-    test_util::init_log_for_test();
-
     let make_row = |i| -> (i64, Option<String>, i64) {
         let id = i;
         let name = format!("v:{i}");
@@ -320,6 +312,26 @@ fn test_select_all_scan(#[case] use_txn_file: bool, #[case] enable_ia: bool) {
         Ok(resp) => resp,
         Err(e) => panic!("{}", e),
     };
+    let scan_detail_v2 = cop_resp.get_exec_details_v2().get_scan_detail_v2();
+    assert!(scan_detail_v2.get_processed_versions() > 0);
+    assert!(scan_detail_v2.get_total_versions() >= scan_detail_v2.get_processed_versions());
+    assert!(scan_detail_v2.get_processed_versions_size() > 0);
+    assert!(scan_detail_v2.get_total_versions_size() > 0);
+    if enable_ia {
+        assert!(scan_detail_v2.get_ia_remote_read_segment_count() > 0);
+        assert!(scan_detail_v2.get_ia_remote_read_segment_bytes() > 0);
+        assert!(scan_detail_v2.get_ia_remote_read_segment_nanos() > 0);
+        assert!(
+            scan_detail_v2.get_ia_remote_read_segment_count()
+                + scan_detail_v2.get_ia_cache_hit_count()
+                > 0
+        );
+    } else {
+        assert_eq!(scan_detail_v2.get_ia_remote_read_segment_count(), 0);
+        assert_eq!(scan_detail_v2.get_ia_remote_read_segment_bytes(), 0);
+        assert_eq!(scan_detail_v2.get_ia_remote_read_segment_nanos(), 0);
+        assert_eq!(scan_detail_v2.get_ia_cache_hit_count(), 0);
+    }
 
     let mut resp = tipb::SelectResponse::default();
     resp.merge_from_bytes(cop_resp.get_data()).unwrap();
@@ -351,8 +363,6 @@ fn test_select_all_scan(#[case] use_txn_file: bool, #[case] enable_ia: bool) {
 #[case(false)]
 #[case::ia(true)]
 fn test_batch_row_limit(#[case] enable_ia: bool) {
-    test_util::init_log_for_test();
-
     let rows = vec![
         (1, Some("name:0"), 2),
         (2, Some("name:4"), 3),
@@ -396,8 +406,6 @@ fn test_batch_row_limit(#[case] enable_ia: bool) {
 #[case(false)]
 #[case::ia(true)]
 fn test_group_by(#[case] enable_ia: bool) {
-    test_util::init_log_for_test();
-
     let rows = vec![
         (1, Some("name:0"), 2),
         (2, Some("name:2"), 3),
@@ -439,8 +447,6 @@ fn test_group_by(#[case] enable_ia: bool) {
 #[case(false)]
 #[case::ia(true)]
 fn test_aggr_count(#[case] enable_ia: bool) {
-    test_util::init_log_for_test();
-
     let rows = vec![
         (1, Some("name:0"), 2),
         (2, Some("name:3"), 3),
@@ -525,8 +531,6 @@ fn test_aggr_count(#[case] enable_ia: bool) {
 #[case(false)]
 #[case::ia(true)]
 fn test_aggr_first(#[case] enable_ia: bool) {
-    test_util::init_log_for_test();
-
     let rows = vec![
         (1, Some("name:0"), 2),
         (2, Some("name:3"), 3),
@@ -616,8 +620,6 @@ fn test_aggr_first(#[case] enable_ia: bool) {
 #[case(false)]
 #[case::ia(true)]
 fn test_aggr_avg(#[case] enable_ia: bool) {
-    test_util::init_log_for_test();
-
     let rows = vec![
         (1, Some("name:0"), 2),
         (2, Some("name:3"), 3),
@@ -684,8 +686,6 @@ fn test_aggr_avg(#[case] enable_ia: bool) {
 #[case(false)]
 #[case::ia(true)]
 fn test_aggr_sum(#[case] enable_ia: bool) {
-    test_util::init_log_for_test();
-
     let rows = vec![
         (1, Some("name:0"), 2),
         (2, Some("name:3"), 3),
@@ -734,8 +734,6 @@ fn test_aggr_sum(#[case] enable_ia: bool) {
 #[case(false)]
 #[case::ia(true)]
 fn test_aggr_extra(#[case] enable_ia: bool) {
-    test_util::init_log_for_test();
-
     let rows = vec![
         (1, Some("name:0"), 2),
         (2, Some("name:3"), 3),
@@ -839,8 +837,6 @@ fn test_aggr_extra(#[case] enable_ia: bool) {
 #[case(false)]
 #[case::ia(true)]
 fn test_aggr_bit_ops(#[case] enable_ia: bool) {
-    test_util::init_log_for_test();
-
     let rows = vec![
         (1, Some("name:0"), 2),
         (2, Some("name:3"), 3),
@@ -935,8 +931,6 @@ fn test_aggr_bit_ops(#[case] enable_ia: bool) {
 #[case(false)]
 #[case::ia(true)]
 fn test_order_by_column(#[case] enable_ia: bool) {
-    test_util::init_log_for_test();
-
     let rows = vec![
         (1, Some("name:0"), 2),
         (2, Some("name:3"), 3),
@@ -988,8 +982,6 @@ fn test_order_by_column(#[case] enable_ia: bool) {
 #[case(false)]
 #[case::ia(true)]
 fn test_limit(#[case] enable_ia: bool) {
-    test_util::init_log_for_test();
-
     let mut rows = vec![
         (1, Some("name:0"), 2),
         (2, Some("name:3"), 3),
@@ -1031,8 +1023,6 @@ fn test_limit(#[case] enable_ia: bool) {
 #[case(false)]
 #[case::ia(true)]
 fn test_reverse(#[case] enable_ia: bool) {
-    test_util::init_log_for_test();
-
     let mut rows = vec![
         (1, Some("name:0"), 2),
         (2, Some("name:3"), 3),
@@ -1078,8 +1068,6 @@ fn test_reverse(#[case] enable_ia: bool) {
 #[case(false)]
 #[case::ia(true)]
 fn test_limit_oom(#[case] enable_ia: bool) {
-    test_util::init_log_for_test();
-
     let rows = vec![
         (1, Some("name:0"), 2),
         (2, Some("name:3"), 3),
@@ -1116,8 +1104,6 @@ fn test_limit_oom(#[case] enable_ia: bool) {
 #[case(false)]
 #[case::ia(true)]
 fn test_order_by_pk_with_select_from_index(#[case] enable_ia: bool) {
-    test_util::init_log_for_test();
-
     let mut rows = vec![
         (1008, Some("name:100"), 2),
         (1007, Some("name:103"), 3),
@@ -1179,8 +1165,6 @@ fn test_order_by_pk_with_select_from_index(#[case] enable_ia: bool) {
 #[case(false)]
 #[case::ia(true)]
 fn test_index(#[case] enable_ia: bool) {
-    test_util::init_log_for_test();
-
     let rows = vec![
         (1, Some("name:0"), 2),
         (2, Some("name:3"), 3),
@@ -1216,8 +1200,6 @@ fn test_index(#[case] enable_ia: bool) {
 #[case(false)]
 #[case::ia(true)]
 fn test_index_reverse_limit(#[case] enable_ia: bool) {
-    test_util::init_log_for_test();
-
     let mut rows = vec![
         (1, Some("name:0"), 2),
         (2, Some("name:3"), 3),
@@ -1259,8 +1241,6 @@ fn test_index_reverse_limit(#[case] enable_ia: bool) {
 #[case(false)]
 #[case::ia(true)]
 fn test_index_group_by(#[case] enable_ia: bool) {
-    test_util::init_log_for_test();
-
     let rows = vec![
         (1, Some("name:0"), 2),
         (2, Some("name:2"), 3),
@@ -1302,8 +1282,6 @@ fn test_index_group_by(#[case] enable_ia: bool) {
 #[case(false)]
 #[case::ia(true)]
 fn test_index_aggr_count(#[case] enable_ia: bool) {
-    test_util::init_log_for_test();
-
     let rows = vec![
         (1, Some("name:0"), 2),
         (2, Some("name:3"), 3),
@@ -1401,8 +1379,6 @@ fn test_index_aggr_count(#[case] enable_ia: bool) {
 #[case(false)]
 #[case::ia(true)]
 fn test_index_aggr_first(#[case] enable_ia: bool) {
-    test_util::init_log_for_test();
-
     let rows = vec![
         (1, Some("name:0"), 2),
         (2, Some("name:3"), 3),
@@ -1457,8 +1433,6 @@ fn test_index_aggr_first(#[case] enable_ia: bool) {
 #[case(false)]
 #[case::ia(true)]
 fn test_index_aggr_avg(#[case] enable_ia: bool) {
-    test_util::init_log_for_test();
-
     let rows = vec![
         (1, Some("name:0"), 2),
         (2, Some("name:3"), 3),
@@ -1526,8 +1500,6 @@ fn test_index_aggr_avg(#[case] enable_ia: bool) {
 #[case(false)]
 #[case::ia(true)]
 fn test_index_aggr_sum(#[case] enable_ia: bool) {
-    test_util::init_log_for_test();
-
     let rows = vec![
         (1, Some("name:0"), 2),
         (2, Some("name:3"), 3),
@@ -1987,7 +1959,6 @@ fn test_output_counts(#[case] enable_ia: bool) {
 
 #[test]
 fn test_memory_limiter() {
-    test_util::init_log_for_test();
     let product = ProductTable::new();
     let mut dag_test = DagTest::new(&product);
     dag_test.insert_rows(1001);
@@ -2048,7 +2019,6 @@ fn test_memory_limiter() {
 
 #[test]
 fn test_deadline() {
-    test_util::init_log_for_test();
     let product = ProductTable::new();
     let mut dag_test = DagTest::new(&product);
     dag_test.insert_rows(10000);
@@ -2211,6 +2181,7 @@ impl<'a> Insert<'a> {
         };
         let txn_muts = block_on(TxnMutations::build(
             mutations,
+            vec![],
             write_method,
             self.client.txn_file_helper(),
         ))
@@ -2389,7 +2360,7 @@ impl<'a> Txn<'a> {
     fn prewrite_execute(&self, dml: &mut Dml<'a>, row_cache: RowCache<'_>) -> Vec<Mutation> {
         match dml {
             Dml::Ins(inserter) => match inserter.prewrite(self.start_ts, row_cache) {
-                TxnMutations::Muts { muts } => muts,
+                TxnMutations::Muts { muts, .. } => muts,
                 TxnMutations::Chunks { .. } => unreachable!(),
             },
             Dml::Del(deleter) => deleter.prewrite(self.start_ts, row_cache),
@@ -2724,41 +2695,52 @@ impl<'a> DagTest<'a> {
         req.mut_context().set_api_version(ApiVersion::V2);
         let tag = cloud_worker::get_cop_req_tag(&req);
         let f = tikv_util::init_task_local(async {
-            let (snap_access, mem_limiter_guard) = SnapAccess::construct_snapshot(
-                &tag,
-                &self.snap_ctx,
-                &snapshot.memtable_rows,
-                &snapshot.cs,
-                self.mem_limiter.clone(),
-            )
-            .await
-            .map_err(|e| CopError::Other(format!("Failed to construct snapshot: {}", e)))?;
-
-            if self.snap_ctx.ia_ctx.is_enabled() {
-                tikv::coprocessor::prefetch_ia_remote_segments(
+            let tracker = GLOBAL_TRACKERS.insert(tracker::Tracker::new(RequestInfo::new(
+                req.get_context(),
+                RequestType::Unknown,
+                req.start_ts,
+            )));
+            set_tls_tracker_token(tracker);
+            let res = TrackedFuture::new(async move {
+                let (snap_access, mem_limiter_guard) = SnapAccess::construct_snapshot(
                     &tag,
                     &self.snap_ctx,
-                    &snap_access,
-                    req.get_ranges(),
-                    Deadline::from_now(Duration::from_secs(60)),
+                    &snapshot.memtable_rows,
+                    &snapshot.cs,
+                    self.mem_limiter.clone(),
                 )
                 .await
-                .unwrap();
-            }
+                .map_err(|e| CopError::Other(format!("Failed to construct snapshot: {}", e)))?;
 
-            let snap = RegionSnapshot::from_snapshot(snap_access, None, None);
+                if self.snap_ctx.ia_ctx.is_enabled() {
+                    tikv::coprocessor::prefetch_ia_remote_segments(
+                        &tag,
+                        &self.snap_ctx,
+                        &snap_access,
+                        req.get_ranges(),
+                        Deadline::from_now(Duration::from_secs(60)),
+                    )
+                    .await
+                    .unwrap();
+                }
 
-            let res = tikv::coprocessor::parse_request_and_handle_remote_cop::<RegionSnapshot>(
-                req,
-                None,
-                self.max_handle_duration,
-                u64::MAX,
-                quota_limiter,
-                snap,
-            )
+                let snap = RegionSnapshot::from_snapshot(snap_access, None, None);
+
+                let res = tikv::coprocessor::parse_request_and_handle_remote_cop::<RegionSnapshot>(
+                    req,
+                    None,
+                    self.max_handle_duration,
+                    u64::MAX,
+                    quota_limiter,
+                    snap,
+                )
+                .await;
+                drop(mem_limiter_guard);
+                res.map(|mut data| data.consume())
+            })
             .await;
-            drop(mem_limiter_guard);
-            res.map(|mut data| data.consume())
+            GLOBAL_TRACKERS.remove(tracker);
+            res
         });
         self.ctx.rt.block_on(f)
     }
@@ -2879,7 +2861,6 @@ fn init_with_data<'a>(
     rows: &[(i64, Option<&str>, i64)],
     enable_ia: bool,
 ) -> DagTest<'a> {
-    test_util::init_log_for_test();
     let mut dag_test = DagTest::new(tbl);
     dag_test.setup_ia(enable_ia);
     dag_test.insert_and_commit(rows);
