@@ -26,7 +26,7 @@ use tidb_query_datatype::{
     expr::{EvalConfig, EvalContext, EvalWarnings},
 };
 use tikv_util::{
-    Either,
+    error, Either,
     Either::{Left, Right},
 };
 use tipb::{FieldType, IndexLookUp, TableScan};
@@ -114,19 +114,33 @@ where
     table_scan_exec_summary: [ExecSummary; 1],
 }
 
+pub struct BuildIndexLookUpExecutorOptions<Src, Accessor> {
+    pub config: Arc<EvalConfig>,
+    pub src: Src,
+    pub index_lookup: IndexLookUp,
+    pub tbl_scan: TableScan,
+    pub accessor: Option<Accessor>,
+    pub intermediate_channel_index: usize,
+    pub table_scan_child_index: usize,
+}
+
 #[inline]
 pub fn build_index_lookup_executor<
     S: Storage + 'static,
     Handle: RowHandle + 'static,
     F: KvFormat,
+    Src: BatchExecutor<StorageStats = S::Statistics> + 'static,
+    Accessor: RegionStorageAccessor<Storage = S> + 'static,
 >(
-    config: Arc<EvalConfig>,
-    src: impl BatchExecutor<StorageStats = S::Statistics> + 'static,
-    mut index_lookup: IndexLookUp,
-    table_scan: TableScan,
-    accessor: Option<impl RegionStorageAccessor<Storage = S> + 'static>,
-    intermediate_channel_index: usize,
-    table_scan_child_index: usize,
+    BuildIndexLookUpExecutorOptions {
+        config,
+        src,
+        mut index_lookup,
+        tbl_scan,
+        accessor,
+        intermediate_channel_index,
+        table_scan_child_index,
+    }: BuildIndexLookUpExecutorOptions<Src, Accessor>,
 ) -> Result<impl BatchExecutor<StorageStats = S::Statistics>> {
     if index_lookup.get_keep_order() {
         return Err(other_err!(
@@ -146,7 +160,7 @@ pub fn build_index_lookup_executor<
         .map(|&offset| src_schema[offset].clone())
         .collect();
 
-    let table_id = table_scan.get_table_id();
+    let table_id = tbl_scan.get_table_id();
     let table_task_iter_builder = if let Some(acc) = accessor {
         let keyspace_id = match acc.get_key_space_id() {
             id @ Some(_) => id,
@@ -175,7 +189,9 @@ pub fn build_index_lookup_executor<
     Ok(BatchIndexLookUpExecutor::<_, _, _, F>::new(
         config,
         src,
-        TableScanParams { table_scan },
+        TableScanParams {
+            table_scan: tbl_scan,
+        },
         table_task_iter_builder,
         intermediate_channel_index,
         table_scan_child_index,
@@ -665,6 +681,8 @@ where
 
 pub struct TableTask<S> {
     storage: S,
+    // key ranges for the table scan
+    // The `KeyRange.start` and `KeyRange.end` are raw keys without MVCC encoding.
     key_ranges: Vec<KeyRange>,
 }
 
@@ -753,19 +771,17 @@ where
                 )?
             }
 
-            let mut result_handles = Vec::with_capacity(logical_rows_len);
-            for (logical_row_index, &physical_row_index) in result.logical_rows.iter().enumerate() {
-                let handle = KvFormatHandle::new(
-                    keyspace_id,
-                    Handle::from_lazy_batch_column_vec(
-                        ctx,
-                        &result.physical_columns,
-                        physical_row_index,
-                        &index_layout.handle_offsets,
-                        &index_layout.handle_types,
-                    )?,
-                );
-                result_handles.push(handle);
+            let result_handles: Vec<_> = Handle::from_lazy_batch_column_vec(
+                &mut result.physical_columns,
+                result.logical_rows.as_slice(),
+                &index_layout.handle_offsets,
+                &index_layout.handle_types,
+            )?
+            .into_iter()
+            .map(|h| KvFormatHandle::new(keyspace_id, h))
+            .collect();
+
+            for logical_row_index in 0..result_handles.len() {
                 orders.push((result_index, logical_row_index));
             }
             handles.push(result_handles);
@@ -929,7 +945,19 @@ where
             // handle this case, just use the region end as the end of the key range to
             // avoid error.
             if !Self::is_key_before_or_eq_region_end(key_range.get_end(), end_exclusive) {
-                key_range.end = end_exclusive.to_vec();
+                let end_exclusive = Key::from_encoded(end_exclusive.to_vec());
+                match end_exclusive.to_raw() {
+                    Ok(end_key) => {
+                        key_range.end = end_key;
+                    }
+                    Err(err) => {
+                        // Set `region` to None to avoid generating a table task.
+                        // The related rows will be looked up on the TiDB side.
+                        region = None;
+                        error!("failed to decode region end key"; "end_key" => ?end_exclusive, "error" => ?err);
+                        debug_assert!(false, "region end should always be in MVCC format");
+                    }
+                }
             }
         }
 
@@ -1331,7 +1359,9 @@ pub mod tests {
         let mut expected_ranges = vec![make_scan_key_range(13, 15)];
         // The end key of the range should be the region end because the point range end
         // of handle 14 exceeds the region.
-        expected_ranges.last_mut().unwrap().end = region.get_end_key().to_vec();
+        expected_ranges.last_mut().unwrap().end = Key::from_encoded(region.get_end_key().to_vec())
+            .to_raw()
+            .unwrap();
         assert_eq!(task.storage, MockStorage(region, expected_ranges.clone()));
         assert_eq!(task.key_ranges, expected_ranges);
         assert_eq!(iter.cursor_in_handle_orders, 5);
@@ -1355,7 +1385,11 @@ pub mod tests {
         let mut expected_range = make_scan_key_range(15, 16);
         // The end key of the range should be the region end because the point range end
         // of handle 15 exceeds the region.
-        expected_range.set_end(region.get_end_key().to_vec());
+        expected_range.set_end(
+            Key::from_encoded(region.get_end_key().to_vec())
+                .to_raw()
+                .unwrap(),
+        );
         let expected_ranges = vec![expected_range];
         assert_eq!(task.storage, MockStorage(region, expected_ranges.clone()));
         assert_eq!(task.key_ranges, expected_ranges.clone());

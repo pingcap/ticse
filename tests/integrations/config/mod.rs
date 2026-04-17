@@ -97,6 +97,7 @@ fn test_serde_custom_tikv_config() {
         concurrent_send_snap_limit: 4,
         concurrent_recv_snap_limit: 4,
         grpc_compression_type: GrpcCompressionType::Gzip,
+        raft_client_grpc_compression_type: GrpcCompressionType::None,
         grpc_concurrency: 123,
         grpc_concurrent_stream: 1_234,
         grpc_memory_pool_quota: ReadableSize(123_456),
@@ -129,6 +130,7 @@ fn test_serde_custom_tikv_config() {
         simplify_metrics: false,
         push_metrics_addr: String::default(),
         push_metrics_interval: ReadableDuration::secs(10),
+        ..Default::default()
     };
     value.readpool = ReadPoolConfig {
         unified: UnifiedReadPoolConfig {
@@ -815,7 +817,9 @@ fn test_serde_custom_tikv_config() {
         wait_for_lock_timeout: ReadableDuration::millis(10),
         wake_up_delay_duration: ReadableDuration::millis(100),
         pipelined: false,
-        in_memory: false,
+        in_memory: true,
+        in_memory_peer_size_limit: ReadableSize::kb(512),
+        in_memory_instance_size_limit: ReadableSize::mb(100),
     };
     value.cdc = CdcConfig {
         min_ts_interval: ReadableDuration::secs(4),

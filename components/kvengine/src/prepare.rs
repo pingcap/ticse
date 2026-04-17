@@ -14,6 +14,7 @@ use std::{
     },
 };
 
+use api_version::ApiV2;
 use bytes::{Buf, Bytes};
 use cloud_encryption::EncryptionKey;
 use dashmap::mapref::entry::Entry;
@@ -179,6 +180,7 @@ impl EngineCore {
                 snap.get_properties(),
                 self.encryption_key_manager.clone(),
                 &self.master_key,
+                ApiV2::get_u32_keyspace_id_by_key(snap.get_outer_start()),
             );
 
             let sc = StorageClass::unmarshal(
@@ -619,6 +621,8 @@ impl EngineCore {
                     .table_ctx(id, "write_local_file.sync_tmp")?;
             }
         }
+
+        fail_point!("before_rename_tmp_to_sst");
         let rename_time = Instant::now_coarse();
         std::fs::rename(tmp_file_name, file_path).table_ctx(id, "write_local_file.rename")?;
         let end_time = Instant::now_coarse();

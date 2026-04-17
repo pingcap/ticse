@@ -36,7 +36,7 @@ pub struct Config {
 
     /// Target file size for wal chunk files.
     ///
-    /// Default: "128MB"
+    /// Default: "64MB"
     pub wal_chunk_target_file_size: ReadableSize,
 
     /// Open RfEngine in cli mode used by tools. Skip serde for this field to
@@ -96,6 +96,23 @@ pub struct Config {
 
     /// The number of bytes per second to compact WAL files.
     pub compact_bytes_per_sec: ReadableSize,
+
+    /// The max gap between now and last WAL chunk updated.
+    /// If `None`, will only flush chunks to S3 when the size limit reached or
+    /// shutting down.
+    pub max_wal_chunk_gap_duration: Option<ReadableDuration>,
+    /// modified by test only, skip serde to avoid misconfiguration.
+    #[serde(skip)]
+    pub(crate) max_batch_size: ReadableSize,
+
+    /// When set, will keep at least one rotation was executed and its snapshot
+    /// was uploaded to DFS every specified duration.
+    ///
+    /// This can prevent archiving lightweight backups failed due to the latter
+    /// references to an expired snapshot.
+    ///
+    /// Default: None
+    pub force_rotate_interval: Option<ReadableDuration>,
 }
 
 #[allow(deprecated)]
@@ -118,6 +135,9 @@ impl Default for Config {
             rlog_soft_memory_limit: ReadableSize::gb(4),
             rlog_file_size: ReadableSize::mb(256),
             compact_bytes_per_sec: ReadableSize::mb(200),
+            max_wal_chunk_gap_duration: None,
+            max_batch_size: ReadableSize::mb(256),
+            force_rotate_interval: None,
         }
     }
 }

@@ -12,14 +12,16 @@ use kvengine::dfs::Dfs;
 use kvproto::metapb;
 use online_config::{ConfigManager, ConfigValue};
 use raftstore::coprocessor::CoprocessorHost;
-use rfstore::store::{RaftBatchSystem, StoreMeta};
+use rfstore::store::{config_manager::RfstoreConfigManager, RaftBatchSystem, StoreMeta};
 use security::SecurityManager;
 use sst_importer::SstImporter;
 use test_cloud_server::new_test_config;
 use test_pd_client::TestPdClient;
-use test_rfstore::{create_test_engine, ChannelTransport, SimulateTransport, TempDirFs};
+use test_rfstore::{
+    create_test_engine, new_node_cluster, ChannelTransport, SimulateTransport, TempDirFs,
+};
 use tikv_util::{
-    config::VersionTrack,
+    config::{ReadableDuration, VersionTrack},
     worker::{Builder as WorkerBuilder, LazyWorker},
 };
 
@@ -116,9 +118,7 @@ fn test_rfstore_online_config() {
     ] {
         // update `raft_worker_max_batch_size` or `io_worker_min_write_duration`
         // should trigger both update even if it's not useful in raft worker.
-        let mut change = HashMap::new();
-        change.insert(cfg.0.to_string(), cfg.1);
-        rfstore_cfg_mgr.dispatch(change).unwrap();
+        update_config(&mut rfstore_cfg_mgr, cfg.0, cfg.1);
         raft_receiver
             .recv_timeout(Duration::from_millis(100))
             .unwrap();
@@ -127,5 +127,122 @@ fn test_rfstore_online_config() {
             .unwrap();
     }
 
+    // test change apply pool size
+    let apply_pool = rfstore_cfg_mgr.apply_pool();
+    for size in [1, 2, 1, 2] {
+        // NOTE: the origin input `apply_pool_size` is converted to
+        // `apply_batch_system.pool_size` in function `serde_to_online_config`
+        let apply_batch_change = [("pool_size".to_string(), ConfigValue::Usize(size))].into();
+        update_config(
+            &mut rfstore_cfg_mgr,
+            "apply_batch_system",
+            ConfigValue::Module(apply_batch_change),
+        );
+        assert_eq!(apply_pool.get_pool_size(), size);
+    }
+
     // TODO: test more configs here.
+}
+
+fn test_change_ticker_interval(
+    rfstore_cfg_mgr: &mut RfstoreConfigManager,
+    fp: &str,
+    cfg_name: &str,
+    default_dur: Duration,
+) {
+    let (notify_sender, notify_receiver) = tikv_util::mpsc::bounded(1);
+    fail::cfg_callback(fp, move || {
+        // only cache 1 message.
+        let _ = notify_sender.try_send(());
+    })
+    .unwrap();
+    // empty the channel.
+    _ = notify_receiver.try_recv();
+    notify_receiver.recv_timeout(default_dur * 2).unwrap();
+
+    // change the heartbeat interval to a very large value, should not receive
+    // messge again.
+    update_config(rfstore_cfg_mgr, cfg_name, ConfigValue::Duration(100000));
+    // wait 1 more tick interval to ensure the tick interal is updated.
+    _ = notify_receiver.recv_timeout(default_dur * 2);
+    // wait a longer time but should still receive no notification.
+    notify_receiver.recv_timeout(default_dur * 5).unwrap_err();
+    // reset the config to a short duration.
+    update_config(
+        rfstore_cfg_mgr,
+        cfg_name,
+        ConfigValue::Duration(default_dur.as_millis() as u64),
+    );
+    // the notification should also reset.
+    notify_receiver.recv_timeout(default_dur * 2).unwrap();
+    fail::remove(fp);
+}
+
+fn update_config(cfg_mgr: &mut RfstoreConfigManager, key: &str, val: ConfigValue) {
+    let changes = [(key.to_string(), val)].into();
+    cfg_mgr.dispatch(changes).unwrap();
+}
+
+#[test]
+fn test_rfstore_change_tick_interval() {
+    let mut cluster = new_node_cluster(0, 1);
+    cluster.cfg.raft_store.maintenance_tick_interval = ReadableDuration::millis(200);
+    cluster.cfg.raft_store.peer_long_check_interval = ReadableDuration::millis(200);
+    cluster.cfg.raft_store.update_gc_safe_point_interval = ReadableDuration::millis(200);
+    cluster.cfg.raft_store.local_file_gc_tick_interval = ReadableDuration::millis(200);
+    cluster.cfg.raft_store.local_file_gc_timeout = ReadableDuration::millis(500);
+    cluster.run();
+
+    let rfstore_cfg_mgr = cluster.mut_rfstore_config_manager(1).unwrap();
+    // test change raft ticker interval.
+    test_change_ticker_interval(
+        rfstore_cfg_mgr,
+        "on_split_region_check_tick",
+        "split_region_check_tick_interval",
+        Duration::from_millis(100),
+    );
+    test_change_ticker_interval(
+        rfstore_cfg_mgr,
+        "on_pd_heartbeat_tick",
+        "pd_heartbeat_tick_interval",
+        Duration::from_millis(100),
+    );
+    test_change_ticker_interval(
+        rfstore_cfg_mgr,
+        "on_maintenance_tick",
+        "maintenance_tick_interval",
+        Duration::from_millis(200),
+    );
+    test_change_ticker_interval(
+        rfstore_cfg_mgr,
+        "on_raft_log_gc_tick",
+        "raft_log_gc_tick_interval",
+        Duration::from_millis(100),
+    );
+    test_change_ticker_interval(
+        rfstore_cfg_mgr,
+        "on_check_long_tick",
+        "peer_long_check_interval",
+        Duration::from_millis(200),
+    );
+
+    // test change store ticker interval.
+    test_change_ticker_interval(
+        rfstore_cfg_mgr,
+        "on_store_pd_heartbeat_tick",
+        "pd_store_heartbeat_tick_interval",
+        Duration::from_millis(100),
+    );
+    test_change_ticker_interval(
+        rfstore_cfg_mgr,
+        "on_update_gc_safe_point",
+        "update_gc_safe_point_interval",
+        Duration::from_millis(200),
+    );
+    test_change_ticker_interval(
+        rfstore_cfg_mgr,
+        "on_local_file_gc",
+        "local_file_gc_tick_interval",
+        Duration::from_millis(200),
+    );
 }

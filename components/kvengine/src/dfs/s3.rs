@@ -4,14 +4,17 @@ use std::{
     convert::TryFrom,
     fmt::{Debug, Formatter},
     ops::{Deref, DerefMut},
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     time::Duration,
 };
 
 use async_trait::async_trait;
 use bstr::ByteSlice;
 use bytes::{BufMut, Bytes, BytesMut};
-use engine_traits::{GetObjectOptions, ListObjectContent, ObjectStorage};
+use engine_traits::{GetObjectOptions, ListObjectContent, ObjectCacheWithHook, ObjectStorage};
 use fail::fail_point;
 use farmhash::fingerprint64;
 use futures::StreamExt;
@@ -117,6 +120,14 @@ impl S3Fs {
             )),
         }
     }
+
+    /// Set whether to move removed files to STANDARD_IA storage class.
+    /// If false, removed files will keep their current storage class.
+    pub fn set_removed_files_to_ia(&self, removed_files_to_ia: bool) {
+        self.core
+            .removed_files_to_ia
+            .store(removed_files_to_ia, Ordering::Relaxed);
+    }
 }
 
 impl Deref for S3Fs {
@@ -133,11 +144,14 @@ pub struct S3FsCore {
     region: Region,
     bucket: String,
     prefix: String,
-    runtime: Arc<tokio::runtime::Runtime>,
+    runtime: Option<Arc<tokio::runtime::Runtime>>,
     virtual_host: bool,
     // `rusoto` uses https by default, but cse uses http as default protocol.
     // this marker indicates the original endpoint has no protocol hence http should be used.
     use_http: bool,
+    // Whether to move removed files to STANDARD_IA storage class.
+    // If false, removed files will keep their current storage class.
+    removed_files_to_ia: AtomicBool,
 }
 
 impl S3FsCore {
@@ -228,9 +242,10 @@ impl S3FsCore {
             region,
             bucket,
             prefix,
-            runtime,
+            runtime: Some(runtime),
             virtual_host,
             use_http,
+            removed_files_to_ia: AtomicBool::new(false),
         }
     }
 
@@ -401,6 +416,17 @@ impl S3FsCore {
         Some((file_id, file_type))
     }
 
+    /// Check if HTTP status code is retryable.
+    /// Alibaba Cloud OSS retryable errors:
+    /// - 429 Too Many Requests: QPS limit exceeded
+    /// - 500 Internal Server Error: service busy or internal error
+    /// - 503 Service Unavailable: bandwidth limit or QPS limit
+    /// The 500 and 503 errors are covered by `is_server_error()`.
+    /// Ref: https://www.alibabacloud.com/help/zh/oss/support/429-error
+    fn is_retryable_status(status: StatusCode) -> bool {
+        status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS
+    }
+
     fn is_err_retryable<T>(&self, rustoto_err: &RusotoError<T>) -> bool {
         match rustoto_err {
             RusotoError::Service(_) => true,
@@ -409,7 +435,7 @@ impl S3FsCore {
             RusotoError::Credentials(cred) => cred.message.contains("Timeout"),
             RusotoError::Validation(_) => false,
             RusotoError::ParseError(_) => false,
-            RusotoError::Unknown(resp) => resp.status.is_server_error(),
+            RusotoError::Unknown(resp) => Self::is_retryable_status(resp.status),
             RusotoError::Blocking => false,
         }
     }
@@ -796,6 +822,28 @@ impl S3FsCore {
         Ok(writer.into_inner().freeze())
     }
 
+    pub async fn get_object_with_cache(
+        &self,
+        key: String,
+        file_name: String,
+        opts: GetObjectOptions,
+        cache_with_hook: Option<&ObjectCacheWithHook>,
+    ) -> crate::dfs::Result<Bytes> {
+        match cache_with_hook {
+            Some(cache_with_hook) => {
+                let ObjectCacheWithHook { cache, hook } = cache_with_hook;
+                let with = async {
+                    match self.get_object(key.clone(), file_name, opts).await {
+                        Ok(data) => hook.invoke(data).map_err(|e| Error::Hook(e)),
+                        Err(err) => Err(err),
+                    }
+                };
+                cache.get_or_insert_async(&key, with).await
+            }
+            None => self.get_object(key, file_name, opts).await,
+        }
+    }
+
     pub async fn get_object_to_writer<W, F>(
         &self,
         key: String,
@@ -1123,7 +1171,7 @@ impl S3FsCore {
                 }
             }
             if let Err(err) = self.dispatch(req, CopyObjectError::from_response).await {
-                if retry_cnt < MAX_RETRY_COUNT {
+                if self.is_err_retryable(&err) && retry_cnt < MAX_RETRY_COUNT {
                     KVENGINE_DFS_RETRY_COUNTER
                         .copy
                         .get(MetricsFileType::from(file_type))
@@ -1136,14 +1184,13 @@ impl S3FsCore {
                     );
                     tokio::time::sleep(Duration::from_millis(retry_sleep)).await;
                     continue;
-                } else {
-                    let err_msg = format!(
-                        "failed to copy file {} from {}, reach max retry count {}, err {:?}",
-                        target_key, source_key, MAX_RETRY_COUNT, err,
-                    );
-                    error!("{}", err_msg);
-                    return Err(dfs::Error::S3(err_msg));
                 }
+                let err_msg = format!(
+                    "failed to copy file {} from {}, err {:?}",
+                    target_key, source_key, err,
+                );
+                error!("{}", err_msg);
+                return Err(dfs::Error::S3(err_msg));
             }
 
             let duration = start_time.saturating_elapsed();
@@ -1180,6 +1227,11 @@ impl S3FsCore {
 
     /// Choose proper storage class for removed files.
     pub fn choose_storage_class_for_removed_files(&self, file_len: Option<u64>) -> &'static str {
+        // If removed_files_to_ia is disabled, keep the current storage class (use
+        // default).
+        if !self.removed_files_to_ia.load(Ordering::Relaxed) {
+            return STORAGE_CLASS_DEFAULT;
+        }
         // STORAGE_CLASS_STANDARD_IA is more cost efficient than STORAGE_CLASS_STANDARD
         // for NOT small files.
         if file_len.is_some() && file_len.unwrap() > SMALL_FILE_THRESHOLD_BYTES {
@@ -1205,6 +1257,14 @@ impl S3FsCore {
             "vec"
         } else {
             "unknown"
+        }
+    }
+}
+
+impl Drop for S3FsCore {
+    fn drop(&mut self) {
+        if let Some(runtime) = self.runtime.take() {
+            std::thread::spawn(move || drop(runtime));
         }
     }
 }
@@ -1260,29 +1320,35 @@ impl ObjectStorage for S3Fs {
     fn get_objects(
         &self,
         keys: Vec<(String, GetObjectOptions)>,
+        cache: Option<&ObjectCacheWithHook>,
     ) -> Result<Vec<(String, Bytes)>, String> {
-        let get_object = |key: String, opts: GetObjectOptions| {
-            let full_key = format!("{}/{}", self.prefix, key);
-            let fs = self.clone();
-            async move {
-                match fs.get_object(full_key, key.clone(), opts).await {
-                    Ok(data) => Ok((key, data)),
-                    Err(err) => Err(format!("get {} failed {:?}", &key, err)),
+        let get_object =
+            |key: String, opts: GetObjectOptions, cache: Option<&ObjectCacheWithHook>| {
+                let full_key = format!("{}/{}", self.prefix, key);
+                let fs = self.clone();
+                let cache = cache.cloned();
+                async move {
+                    match fs
+                        .get_object_with_cache(full_key, key.clone(), opts, cache.as_ref())
+                        .await
+                    {
+                        Ok(data) => Ok((key, data)),
+                        Err(err) => Err(format!("get {} failed {:?}", &key, err)),
+                    }
                 }
-            }
-        };
+            };
 
         let runtime = self.get_runtime();
         if keys.len() == 1 {
             let mut keys = keys;
             let (key, opts) = keys.pop().unwrap();
-            let res = runtime.block_on(get_object(key, opts))?;
+            let res = runtime.block_on(get_object(key, opts, cache))?;
             return Ok(vec![res]);
         }
 
         let mut join_set = tokio::task::JoinSet::new();
         for (key, opts) in keys {
-            join_set.spawn_on(get_object(key, opts), runtime.handle());
+            join_set.spawn_on(get_object(key, opts, cache), runtime.handle());
         }
 
         runtime.block_on(async move {
@@ -1391,7 +1457,7 @@ impl Dfs for S3Fs {
     }
 
     fn get_runtime(&self) -> &Runtime {
-        &self.runtime
+        self.runtime.as_deref().unwrap()
     }
 
     async fn size(&self, file_id: u64, opts: Options) -> crate::dfs::Result<u64> {
@@ -1727,7 +1793,7 @@ mod tests {
                 }
             }
         };
-        s3fs.runtime.spawn(f_exists_before);
+        s3fs.get_runtime().spawn(f_exists_before);
         assert!(!rx_exists_before.recv().unwrap());
 
         // Test size before create - should return error
@@ -1743,7 +1809,7 @@ mod tests {
                 }
             }
         };
-        s3fs.runtime.spawn(f_size_before);
+        s3fs.get_runtime().spawn(f_size_before);
         assert!(rx_size_before.recv().unwrap());
 
         let fs = s3fs.clone();
@@ -1764,7 +1830,7 @@ mod tests {
                 }
             }
         };
-        s3fs.runtime.spawn(f_create);
+        s3fs.get_runtime().spawn(f_create);
         assert!(rx.recv().unwrap());
 
         // Test exists after create
@@ -1781,7 +1847,7 @@ mod tests {
                 }
             }
         };
-        s3fs.runtime.spawn(f_exists_after);
+        s3fs.get_runtime().spawn(f_exists_after);
         assert!(rx_exists_after.recv().unwrap());
 
         // Test size after create
@@ -1798,7 +1864,7 @@ mod tests {
                 }
             }
         };
-        s3fs.runtime.spawn(f_size_after);
+        s3fs.get_runtime().spawn(f_size_after);
         let (success, size) = rx_size_after.recv().unwrap();
         assert!(success);
         assert_eq!(size, expected_size);
@@ -1822,7 +1888,7 @@ mod tests {
                 }
             }
         };
-        s3fs.runtime.spawn(f);
+        s3fs.get_runtime().spawn(f);
         assert!(rx.recv().unwrap());
         let data = std::fs::read(&local_file).unwrap();
         assert_eq!(&data, &file_data);
@@ -1837,7 +1903,7 @@ mod tests {
             fs.remove(file_id, None, Options::default()).await;
             tx.send(true).unwrap();
         };
-        s3fs.runtime.spawn(f);
+        s3fs.get_runtime().spawn(f);
         assert!(rx.recv().unwrap());
         let _ = fs::remove_file(local_file);
     }
@@ -1866,7 +1932,7 @@ mod tests {
                 }
             }
         };
-        s3fs.runtime.spawn(f);
+        s3fs.get_runtime().spawn(f);
         assert!(rx.recv().unwrap());
         let fs = s3fs.clone();
         let (tx, rx) = tikv_util::mpsc::bounded(1);
@@ -1886,7 +1952,7 @@ mod tests {
                 }
             }
         };
-        s3fs.runtime.spawn(f);
+        s3fs.get_runtime().spawn(f);
         assert!(rx.recv().unwrap());
         let data = std::fs::read(&local_file).unwrap();
         assert_eq!(&data, &file_data);
@@ -1901,7 +1967,7 @@ mod tests {
             fs.remove(1234, None, opts).await;
             tx.send(true).unwrap();
         };
-        s3fs.runtime.spawn(f);
+        s3fs.get_runtime().spawn(f);
         assert!(rx.recv().unwrap());
         let _ = fs::remove_file(local_file);
     }
@@ -1978,5 +2044,39 @@ mod tests {
             tagging_deleted.tag_set.tag,
             Tagging::from_url_encoded("deleted=true").tag_set.tag
         );
+    }
+
+    fn make_unknown_error<T>(status: StatusCode) -> RusotoError<T> {
+        RusotoError::Unknown(BufferedHttpResponse {
+            status,
+            body: bytes::Bytes::new(),
+            headers: Default::default(),
+        })
+    }
+
+    #[test]
+    fn test_is_err_retryable_too_many_requests() {
+        let s3fs = new_test_s3fs(b"test");
+
+        // HTTP 429 (Too Many Requests) should be retryable.
+        let err = make_unknown_error::<rusoto_s3::GetObjectError>(StatusCode::TOO_MANY_REQUESTS);
+        assert!(s3fs.is_err_retryable(&err));
+
+        // HTTP 500 (Internal Server Error) should be retryable.
+        let err =
+            make_unknown_error::<rusoto_s3::GetObjectError>(StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(s3fs.is_err_retryable(&err));
+
+        // HTTP 503 (Service Unavailable) should be retryable.
+        let err = make_unknown_error::<rusoto_s3::GetObjectError>(StatusCode::SERVICE_UNAVAILABLE);
+        assert!(s3fs.is_err_retryable(&err));
+
+        // HTTP 404 (Not Found) should NOT be retryable.
+        let err = make_unknown_error::<rusoto_s3::GetObjectError>(StatusCode::NOT_FOUND);
+        assert!(!s3fs.is_err_retryable(&err));
+
+        // HTTP 400 (Bad Request) should NOT be retryable.
+        let err = make_unknown_error::<rusoto_s3::GetObjectError>(StatusCode::BAD_REQUEST);
+        assert!(!s3fs.is_err_retryable(&err));
     }
 }

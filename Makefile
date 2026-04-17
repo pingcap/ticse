@@ -135,14 +135,35 @@ BIN_PATH = $(CURDIR)/bin
 CARGO_TARGET_DIR ?= $(CURDIR)/target
 
 # Build-time environment, captured for reporting by the application binary
-BUILD_INFO_GIT_FALLBACK := "Unknown (no git or not git repo)"
+BUILD_INFO_GIT_FALLBACK := "Unknown"
 BUILD_INFO_RUSTC_FALLBACK := "Unknown"
 export TIKV_ENABLE_FEATURES := ${ENABLE_FEATURES}
 export TIKV_BUILD_RUSTC_VERSION := $(shell rustc --version 2> /dev/null || echo ${BUILD_INFO_RUSTC_FALLBACK})
 export TIKV_BUILD_RUSTC_TARGET := $(shell rustc -vV | awk '/host/ { print $$2 }')
 export TIKV_BUILD_GIT_HASH ?= $(shell git rev-parse HEAD 2> /dev/null || echo ${BUILD_INFO_GIT_FALLBACK})
-export TIKV_BUILD_GIT_TAG ?= $(shell git describe --tag || echo ${BUILD_INFO_GIT_FALLBACK})
-export TIKV_BUILD_GIT_BRANCH ?= $(shell git rev-parse --abbrev-ref HEAD 2> /dev/null || echo ${BUILD_INFO_GIT_FALLBACK})
+# Replaces all invalid '/' and '_' in the branch name, following https://semver.org/.
+export TIKV_BUILD_GIT_BRANCH ?= $(shell git rev-parse --abbrev-ref HEAD 2> /dev/null | tr '/' '.' | tr '_' '-' || echo ${BUILD_INFO_GIT_FALLBACK})
+
+# Get cargo package version.
+PKG_VERSION := $(shell cargo pkgid | sed 's/.*\#//' | sed 's/.*@//')
+# Set TIKV_BUILD_GIT_TAG to git tag.
+HAS_GIT_TAG := $(shell git describe --tags --abbrev=0 >/dev/null 2>&1; echo $$?)
+ifeq ($(HAS_GIT_TAG),0)
+# When a git tag exists:
+# - If the branch starts with 'release', such as `release-8.5.4`, use the tagging version.
+# - If the branch does NOT start with 'release', fall back to output the branch name.
+#
+# Sanitize TIKV_BUILD_GIT_BRANCH: keep only characters valid in semver build metadata
+# (alphanumeric, hyphen, and dot)
+export TIKV_BUILD_GIT_TAG ?= $(shell \
+if echo ${TIKV_BUILD_GIT_BRANCH} | grep -q '^release'; then \
+	git describe --tags --abbrev=0 | sed 's/^v//' 2> /dev/null; \
+else \
+	echo ${PKG_VERSION}\+branch-`echo ${TIKV_BUILD_GIT_BRANCH} | sed 's/[^0-9A-Za-z.-]/-/g' | sed 's/^-*//; s/-*$$//'`; \
+fi)
+# If not in a git repository, fall back to the version in Cargo.toml.
+export TIKV_BUILD_GIT_TAG ?= ${PKG_VERSION}
+endif
 
 export DOCKER_IMAGE_NAME ?= "pingcap/tikv"
 export DOCKER_IMAGE_TAG ?= "latest"
@@ -166,8 +187,8 @@ endif
 # Almost all the rules in this Makefile are PHONY
 # Declaring a rule as PHONY could improve correctness
 # But probably instead just improves performance by a little bit
-.PHONY: audit clippy format pre-format pre-clippy pre-audit unset-override pre-test
-.PHONY: all build clean dev check-udeps doc error-code fuzz run test
+.PHONY: audit clippy format pre-format pre-clippy pre-audit unset-override pre-test print-build-info
+.PHONY: all build stress-test clean dev check-udeps doc error-code fuzz run test
 .PHONY: docker docker-tag docker-tag-with-git-hash docker-tag-with-git-tag
 .PHONY: ctl dist_artifacts dist_tarballs x-build-dist
 .PHONY: build_dist_release dist_release dist_unportable_release
@@ -294,6 +315,11 @@ dist_tarballs: docker
 	docker save pingcap/tikv | gzip > dist/tikv-docker.tar.gz
 	docker rm tikv-binary-extraction-dummy
 
+print-build-info:
+	@echo "TIKV_BUILD_GIT_HASH: ${TIKV_BUILD_GIT_HASH}"
+	@echo "TIKV_BUILD_GIT_BRANCH: ${TIKV_BUILD_GIT_BRANCH}"
+	@echo "TIKV_BUILD_GIT_TAG: ${TIKV_BUILD_GIT_TAG}"
+
 # Create tags of the docker images
 docker-tag: docker-tag-with-git-hash docker-tag-with-git-tag
 
@@ -344,7 +370,7 @@ pre-format: unset-override
 
 format: pre-format
 	@cargo fmt
-	@cargo sort -w >/dev/null 
+	@cargo sort -w >/dev/null
 
 doc:
 	@cargo doc --workspace --document-private-items \
@@ -476,7 +502,7 @@ test-cloud-engine: pre-test
 		-p native_br -p load_data -p cloud_encryption \
 		-p cloud_server -p pd_client -p api_version \
 		-p concurrency_manager -p cdc \
-		-p trace_event
+		-p trace_event -p txn_types \
 		--tests
 
 test-cloud-engine-integration: pre-test
@@ -487,3 +513,7 @@ test-cloud-engine-integration: pre-test
 test-cloud-engine-integration-with-nextest:
 	cargo nextest run -P ci -p tests --test cloud_engine --test cloud_engine_failpoints --test cloud_integrations -j 2
 
+# Build stress test with failpoints enabled.
+# Run with: ./scripts/stress-test [args]
+stress-test:
+	FAIL_POINT=1 cargo test -p tests --test stress --features "failpoints,testexport" --no-run

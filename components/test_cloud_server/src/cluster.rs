@@ -15,6 +15,7 @@ use causal_ts::CausalTsProviderImpl;
 use cloud_server::{RaftKv, TikvServer};
 use cloud_worker::{local_gc::LocalGcConfig, native_br::NativeBrConfig, CloudWorker};
 use dashmap::DashMap;
+use engine_traits::ObjectCache;
 use futures::{executor::block_on, future::try_join_all};
 use grpcio::{Channel, ChannelBuilder, EnvBuilder, Environment};
 use health_controller::space_usage::reset_update_storage_stats_interval;
@@ -34,6 +35,7 @@ use kvproto::{
     raft_cmdpb::{RaftCmdRequest, RaftCmdResponse, RaftRequestHeader},
 };
 use log_wrappers::Value;
+use native_br::limiter::{RateLimitConfig, ThroughputLimiter};
 use pd_client::{check_regions_boundary, pd_control, PdClient};
 use rfstore::{
     store::{cmd_resp::message_error, Callback, CustomBuilder},
@@ -290,6 +292,10 @@ impl ServerCluster {
         &self.confs
     }
 
+    pub fn get_any_node_config(&self) -> Option<&TikvConfig> {
+        self.confs.values().next()
+    }
+
     pub fn update_node_config(&mut self, node_id: u16, conf: TikvConfig) {
         self.confs.insert(node_id, conf);
     }
@@ -510,6 +516,40 @@ impl ServerCluster {
         );
     }
 
+    pub fn wait_keys_split(&self, key1: &[u8], key2: &[u8]) {
+        for _ in 0..10 {
+            let r1 = self.pd_client.get_region(&encode_bytes(key1)).unwrap();
+            let r2 = self.pd_client.get_region(&encode_bytes(key2)).unwrap();
+            if r1.id != r2.id {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        panic!(
+            "key {} and {} expected to be split into different regions but didn't. all regions: {:?}",
+            Value::key(key1),
+            Value::key(key2),
+            self.pd_client.get_all_regions()
+        );
+    }
+
+    pub fn wait_keys_merged(&self, key1: &[u8], key2: &[u8]) {
+        for _ in 0..100 {
+            let r1 = self.pd_client.get_region(&encode_bytes(key1)).unwrap();
+            let r2 = self.pd_client.get_region(&encode_bytes(key2)).unwrap();
+            if r1.id == r2.id {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        panic!(
+            "key {} and {} expected to be merged into the same region but didn't. all regions: {:?}",
+            Value::key(key1),
+            Value::key(key2),
+            self.pd_client.get_all_regions()
+        );
+    }
+
     pub fn evict_peer(&mut self, peer_id: u64) {
         let (peer_state, old_store_id) = self
             .servers
@@ -577,7 +617,7 @@ impl ServerCluster {
         panic!("kvengine is not empty");
     }
 
-    fn get_server_node_id(&self, store_id: u64) -> Option<u16> {
+    pub fn get_server_node_id(&self, store_id: u64) -> Option<u16> {
         for (node_id, server) in &self.servers {
             if server.get_store_id() == store_id {
                 return Some(*node_id);
@@ -1168,6 +1208,105 @@ impl ServerCluster {
             .find(|s| s.get_store_id() == store_id)
             .and_then(|s| s.get_causal_ts_provider())
     }
+
+    /// Get the current leader of a region.
+    pub fn leader_of_region(&self, region_id: u64) -> Option<Peer> {
+        block_on(self.pd_client.get_region_leader_by_id(region_id))
+            .ok()
+            .flatten()
+            .map(|(_, leader)| leader)
+    }
+
+    /// Transfer leader to the specified peer.
+    pub fn transfer_leader(&self, region_id: u64, peer: Peer) {
+        self.pd_client
+            .transfer_leader(region_id, peer.clone(), vec![]);
+        self.pd_client.region_leader_must_be(region_id, peer);
+    }
+
+    /// Wait until the specified peer becomes the leader of the region.
+    pub fn wait_leader(&self, region_id: u64, peer: Peer, timeout: Duration) -> bool {
+        try_wait(
+            || {
+                self.leader_of_region(region_id)
+                    .map_or(false, |leader| leader.get_id() == peer.get_id())
+            },
+            timeout.as_secs() as usize,
+        )
+    }
+
+    /// Get a peer that is not the current leader.
+    pub fn get_other_peer(&self, region_id: u64) -> Option<Peer> {
+        let (region, leader) = block_on(self.pd_client.get_region_leader_by_id(region_id))
+            .ok()
+            .flatten()?;
+        region
+            .get_peers()
+            .iter()
+            .find(|p| p.get_id() != leader.get_id())
+            .cloned()
+    }
+
+    pub fn create_object_cache_randomly(&self) -> Option<ObjectCache> {
+        use rand::prelude::*;
+        let factor = *[0, 4, 32, 128].choose(&mut thread_rng()).unwrap();
+        (factor > 0).then(|| {
+            // Ignore the "cache_for_decompressed_wal_chunks" for simplicity.
+            let compressed_wal_chunk_size = self
+                .get_any_node_config()
+                .unwrap()
+                .rfengine
+                .wal_chunk_target_file_size
+                .0
+                / 3;
+            ObjectCache::new(
+                compressed_wal_chunk_size * factor,
+                compressed_wal_chunk_size,
+            )
+        })
+    }
+
+    pub fn create_restore_limiter_randomly(
+        &self,
+        runtime: tokio::runtime::Handle,
+    ) -> Option<Arc<ThroughputLimiter>> {
+        use rand::prelude::*;
+        let max_throughput_mb = *[0u64, 4, 32].choose(&mut thread_rng()).unwrap();
+        (max_throughput_mb > 0).then(|| {
+            let max_throughput = ReadableSize::mb(max_throughput_mb);
+            let config = RateLimitConfig {
+                enable: true,
+                max_throughput,
+                calibrate_restore_size_threshold: ReadableSize(max_throughput.0 / 16),
+                store_req_timeout: ReadableDuration::secs(3), /* Small timeout to cover error
+                                                               * tolerance. */
+                store_cache_ttl: ReadableDuration::secs(5),
+            };
+            let limiter = ThroughputLimiter::new(&config, self.get_pure_pd_client(), runtime, 0)
+                .expect("create ThroughputLimiter failed");
+            Arc::new(limiter)
+        })
+    }
+}
+
+#[cfg(feature = "testexport")]
+impl ServerCluster {
+    /// Get TxnExt for a region from the leader node.
+    /// Used for testing in-memory pessimistic locks.
+    pub fn get_txn_ext(&self, region_id: u64) -> Option<std::sync::Arc<raftstore::store::TxnExt>> {
+        // Find the leader store
+        let leader = self.leader_of_region(region_id)?;
+        let store_id = leader.get_store_id();
+
+        // Find the server for this store
+        let server = self
+            .servers
+            .values()
+            .find(|s| s.get_store_id() == store_id)?;
+
+        // Get TxnExt from the server
+        server.get_txn_ext(region_id)
+    }
 }
 
 impl Drop for ServerCluster {
@@ -1351,6 +1490,7 @@ pub fn new_test_config(
     config.rocksdb.max_background_jobs = 2;
     config.rocksdb.max_sub_compactions = 1;
     config.rfengine.target_file_size = ReadableSize::kb(128);
+    config.rfengine.wal_chunk_target_file_size = ReadableSize::kb(16);
     config.rfengine.wal_sync_dir = format!("{}/{}/wal", base_dir.to_str().unwrap(), node_id);
     config.rfengine.wal_secondary_dir = format!("{}/{}/wal2", base_dir.to_str().unwrap(), node_id);
     config.kvengine.block_cache_type = BlockCacheType::Quick;
@@ -1871,7 +2011,8 @@ impl RegionShardStats {
             if stats.total_size != first_stats.total_size
                 || stats.mem_table_count != first_stats.mem_table_count
                 || stats.mem_table_size != first_stats.mem_table_size
-                || stats.entries != first_stats.entries
+                || stats.cf_entries.iter().sum::<usize>()
+                    != first_stats.cf_entries.iter().sum::<usize>()
                 || stats.l0_table_count != first_stats.l0_table_count
                 || stats.ver != first_stats.ver
             {

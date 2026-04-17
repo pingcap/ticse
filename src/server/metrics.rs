@@ -64,6 +64,7 @@ make_auto_flush_static_metric! {
         read_index,
         check_leader,
         batch_commands,
+        get_health_feedback,
     }
 
     pub label_enum GcCommandKind {
@@ -106,6 +107,11 @@ make_auto_flush_static_metric! {
         // This duration **begins** after the send_wait finishes and continues as the
         // message is sent over the network, **ends** when the target peer receives it.
         // This metric is reported by the receiver, so it is named receive delay.
+        receive_delay,
+    }
+
+    pub label_enum BatchCommandsDurationKind {
+        post_send,
         receive_delay,
     }
 
@@ -152,6 +158,10 @@ make_auto_flush_static_metric! {
 
     pub struct RaftMessageDurationVec: LocalHistogram {
         "type" => RaftMessageDurationKind,
+    }
+
+    pub struct BatchCommandsDurationVec: LocalHistogram {
+        "type" => BatchCommandsDurationKind,
     }
 }
 
@@ -246,6 +256,31 @@ lazy_static! {
         exponential_buckets(5e-5, 2.0, 22).unwrap() // 50us ~ 104s
     )
     .unwrap();
+    pub static ref GRPC_BATCH_COMMANDS_WAIT_HISTOGRAM: Histogram = register_histogram!(
+        "tikv_grpc_batch_commands_wait_duration_seconds",
+        "Bucketed histogram of grpc server batch commands waiting duration",
+        exponential_buckets(5e-5, 2.0, 22).unwrap() // 50us ~ 104s
+    )
+    .unwrap();
+    pub static ref GRPC_BATCH_COMMANDS_INCOMING_REQUEST_COUNTER_VEC: IntCounterVec = register_int_counter_vec!(
+        "tikv_grpc_batch_commands_incoming_request_total",
+        "Total number of incoming inner requests in batch commands.",
+        &["source", "conn"]
+    )
+    .unwrap();
+    pub static ref GRPC_BATCH_COMMANDS_OUTGOING_REQUEST_COUNTER_VEC: IntCounterVec = register_int_counter_vec!(
+        "tikv_grpc_batch_commands_outgoing_request_total",
+        "Total number of outgoing inner requests in batch commands.",
+        &["source", "conn"]
+    )
+    .unwrap();
+    pub static ref GRPC_BATCH_COMMANDS_DURATION_HISTOGRAM_VEC: HistogramVec = register_histogram_vec!(
+        "tikv_grpc_batch_commands_duration_seconds",
+        "Bucketed histogram of grpc server batch commands durations, partitioned by timing type",
+        &["type"],
+        exponential_buckets(5e-5, 2.0, 22).unwrap() // 50us ~ 104s
+    )
+    .unwrap();
     pub static ref SERVER_INFO_GAUGE_VEC: IntGaugeVec = register_int_gauge_vec!(
         "tikv_server_info",
         "Indicate the tikv server info, and the value is the server startup timestamp(s).",
@@ -279,6 +314,14 @@ lazy_static! {
             &["source"]
         )
         .unwrap();
+    pub static ref GRPC_COMPRESSION_TYPE_FOR_MSG: IntGauge = register_int_gauge!(
+        "tikv_grpc_compression_type_for_msg",
+        "Grpc compression type for sendind/recving msgs",
+    ).unwrap();
+    pub static ref GRPC_COMPRESSION_TYPE_FOR_RAFT: IntGauge = register_int_gauge!(
+        "tikv_grpc_compression_type_for_raft",
+        "Grpc compression type for raft logs replication",
+    ).unwrap();
 }
 
 lazy_static! {
@@ -305,6 +348,10 @@ lazy_static! {
     pub static ref REPLICA_READ_LOCK_CHECK_HISTOGRAM_VEC_STATIC: ReplicaReadLockCheckHistogramVec = auto_flush_from!(
         REPLICA_READ_LOCK_CHECK_HISTOGRAM_VEC,
         ReplicaReadLockCheckHistogramVec
+    );
+    pub static ref GRPC_BATCH_COMMANDS_DURATION_HISTOGRAM_STATIC: BatchCommandsDurationVec = auto_flush_from!(
+        GRPC_BATCH_COMMANDS_DURATION_HISTOGRAM_VEC,
+        BatchCommandsDurationVec
     );
     pub static ref SNAP_LIMIT_TRANSPORT_BYTES_COUNTER_STATIC: SnapLimitTransportBytesVec = auto_flush_from!(
         SNAP_LIMIT_TRANSPORT_BYTES_COUNTER,
@@ -497,6 +544,14 @@ make_auto_flush_static_metric! {
     pub label_enum RequestTypeKind {
         write,
         snapshot,
+        // exclude those handled by raftstore
+        snapshot_local_read,
+        // If async snapshot is involved with read index request(due to lease
+        // expire or explicitly specified), the async snapshot duration will
+        // include the duration before raft leader proposes it (snapshot_read_index_propose_wait)
+        // and the time used for checking quorum (snapshot_read_index_confirm).
+        snapshot_read_index_propose_wait,
+        snapshot_read_index_confirm,
     }
 
     pub struct AsyncRequestsCounterVec: LocalIntCounter {

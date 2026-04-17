@@ -393,7 +393,7 @@ impl L0Builder {
         Ok(())
     }
 
-    pub fn finish(&mut self) -> (L0Create, Bytes) {
+    pub fn finish(&mut self) -> Result<(L0Create, Bytes)> {
         let mut estimated_size = 0;
         for builder in &self.builders {
             estimated_size += builder.estimated_size();
@@ -404,7 +404,7 @@ impl L0Builder {
             let offset = buf.len() as u32;
             offsets.push(offset);
             if !builder.is_empty() {
-                builder.finish(offset, &mut buf);
+                builder.finish(offset, &mut buf)?;
             }
         }
         for offset in offsets {
@@ -415,7 +415,7 @@ impl L0Builder {
         buf.put_u32_le(MAGIC_NUMBER);
         let (smallest, biggest) = self.smallest_biggest();
         let l0_create = new_l0_create_pb(self.fid, smallest, biggest, buf.len() as u32);
-        (l0_create, buf.into())
+        Ok((l0_create, buf.into()))
     }
 
     fn smallest_biggest(&self) -> (Vec<u8>, Vec<u8>) {
@@ -471,7 +471,7 @@ mod tests {
         assert!(!builder.is_empty()); // Ensure the builder is not empty after adding an entry
 
         // Test finishing the L0Builder and creating an L0Table
-        let (l0_create, bytes) = builder.finish();
+        let (l0_create, bytes) = builder.finish().unwrap();
 
         // Ensure the created L0Table has the expected properties
         assert_eq!(l0_create.get_id(), 1); // Check the ID of the created L0Table

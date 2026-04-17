@@ -34,7 +34,7 @@ use kvproto::{
     metapb,
     metapb::Region,
     pdpb,
-    pdpb::{DfsStatItem, Peers, SyncRegionResponse},
+    pdpb::{DfsStatItem, Peers, SplitReason, SyncRegionResponse},
     raft_cmdpb::{
         AdminCmdType, AdminRequest, ChangePeerRequest, ChangePeerV2Request, RaftCmdRequest,
         SplitRequest,
@@ -72,7 +72,7 @@ use crate::{
     store::{
         encode_split_flag_encryption_metas, raw_end_key, raw_start_key, util::KeysInfoFormatter,
         Callback, CasualMessage, Config as RfStoreConfig, CpuUtilCollector, PeerMsg, PeerTag,
-        RegionIdVer, RegionMap, StoreInfo, StoreMsg,
+        RegionIdVer, RegionMap, SplitValidator, StoreInfo, StoreMsg,
     },
     RaftRouter, RaftStoreRouter,
 };
@@ -128,6 +128,7 @@ pub enum PdTask {
         // If true, right Region derives origin region_id.
         right_derive: bool,
         callback: Callback,
+        reason: SplitReason,
     },
     Heartbeat(HeartbeatTask),
     StoreHeartbeat {
@@ -206,10 +207,11 @@ impl Display for PdTask {
             ),
             PdTask::Heartbeat(ref hb_task) => write!(
                 f,
-                "heartbeat for region {:?}, leader {}, replication status {:?}",
+                "heartbeat for region {:?}, leader {}, replication status {:?}, bucket stat {:?}",
                 hb_task.region,
                 hb_task.peer.get_id(),
-                hb_task.replication_status
+                hb_task.replication_status,
+                hb_task.bucket_stat,
             ),
             PdTask::StoreHeartbeat { ref stats, .. } => {
                 write!(f, "store heartbeat stats: {:?}", stats)
@@ -311,9 +313,6 @@ fn default_collect_tick_interval() -> Duration {
     });
     DEFAULT_COLLECT_TICK_INTERVAL
 }
-
-/// Max limitation of delayed store_heartbeat.
-const STORE_HEARTBEAT_DELAY_LIMIT: u64 = 5 * 60;
 
 /// Determines the minimal interval for latency inspection ticks based on raft
 /// and kvdb inspection intervals.
@@ -788,7 +787,6 @@ pub struct PdRunner {
     region_buckets: HashMap<u64, ReportBucket>,
     store_stat: StoreStat,
     store_map: HashMap<u64, bool>,
-    store_heartbeat_interval: Duration,
     is_hb_receiver_scheduled: bool,
     // Records the boot time.
     start_ts: UnixSecs,
@@ -811,6 +809,8 @@ pub struct PdRunner {
     stats_monitor: StatsMonitor<WrappedScheduler>,
     health_reporter: RfStoreReporter,
     _health_controller: HealthController,
+
+    split_validator: SplitValidator,
 }
 
 const HOTSPOT_KEY_RATE_THRESHOLD: u64 = 128;
@@ -857,6 +857,8 @@ impl PdRunner {
         health_controller: HealthController,
     ) -> PdRunner {
         let cluster_id = pd_client.get_cluster_id().unwrap();
+        // Initialize the `StoreStat` with the sepecified inpsecting threshold for CPU
+        // usage, which is used to lower down the bias when updating `SlowScore`.
         let mut store_stat = StoreStat::default();
         store_stat.set_cpu_quota(SysQuota::cpu_cores_quota(), cfg.inspect_cpu_util_thd);
 
@@ -885,12 +887,11 @@ impl PdRunner {
             cluster_id,
             pd_client,
             router,
-            store_heartbeat_interval,
             is_hb_receiver_scheduled: false,
             region_peers: HashMap::default(),
             region_map: Default::default(),
             region_buckets: HashMap::default(),
-            store_stat: StoreStat::default(),
+            store_stat, // Use the initialized one.
             store_map: HashMap::default(),
             start_ts: UnixSecs::now(),
             scheduler,
@@ -904,6 +905,8 @@ impl PdRunner {
             stats_monitor,
             health_reporter,
             _health_controller: health_controller,
+
+            split_validator: SplitValidator::new(),
         }
     }
 
@@ -919,18 +922,23 @@ impl PdRunner {
         router: RaftRouter,
         _scheduler: Scheduler<PdTask>,
         pd_client: Arc<dyn PdClient>,
+        split_validator: SplitValidator,
         mut region: metapb::Region,
         split_keys: Vec<Vec<u8>>,
         peer: metapb::Peer,
         right_derive: bool,
         callback: Callback,
         task: String,
+        reason: SplitReason,
         remote: Remote<yatp::task::future::TaskCell>,
         dfs: Arc<dyn kvengine::dfs::Dfs>,
     ) {
         if split_keys.is_empty() {
             info!("empty split key, skip ask batch split";
                 "region" => tag);
+            return;
+        }
+        if reason != SplitReason::Admin && split_validator.is_disabled(region.get_id()) {
             return;
         }
         let mut encryption_cfgs = vec![];
@@ -990,7 +998,7 @@ impl PdRunner {
             }
         }
 
-        let resp = pd_client.ask_batch_split(region.clone(), split_keys.len());
+        let resp = pd_client.ask_batch_split(region.clone(), split_keys.len(), reason);
         let f = async move {
             let ids = match resp.await {
                 Ok(mut resp) => resp.take_ids().into(),
@@ -1009,7 +1017,10 @@ impl PdRunner {
                 {
                     Ok(metas) => metas,
                     Err(e) => {
-                        warn!("failed to prepare/persist CMEK encryption metas"; "err" => ?e);
+                        warn!(
+                            "failed to prepare/persist CMEK encryption metas";
+                            "err" => format_args!("{:#}", e),
+                        );
                         return;
                     }
                 };
@@ -1041,6 +1052,7 @@ impl PdRunner {
         peer: metapb::Peer,
         mut region_stat: RegionStat,
         replication_status: Option<RegionReplicationStatus>,
+        bucket_meta: Option<metapb::BucketMeta>,
     ) {
         self.store_stat
             .region_bytes_written
@@ -1131,6 +1143,7 @@ impl PdRunner {
             peer,
             region_stat,
             replication_status,
+            bucket_meta,
         );
         let f = async move {
             if let Err(e) = resp.await {
@@ -1225,7 +1238,7 @@ impl PdRunner {
     fn handle_store_heartbeat(
         &mut self,
         mut stats: pdpb::StoreStats,
-        store_info: Option<StoreInfo>,
+        store_info: StoreInfo,
         _send_detailed_report: bool,
     ) {
         let mut report_peers = HashMap::default();
@@ -1256,19 +1269,7 @@ impl PdRunner {
 
         stats = collect_report_read_peer_stats(HOTSPOT_REPORT_CAPACITY, report_peers, stats);
 
-        let (capacity, used_size, available) = if store_info.is_some() {
-            match collect_engine_size(store_info.as_ref()) {
-                Some((capacity, used_size, available)) => (capacity, used_size, available),
-                None => return,
-            }
-        } else {
-            // Use last recorded statistics to report.
-            (
-                self.store_stat.engine_last_capacity_size,
-                self.store_stat.engine_last_used_size,
-                self.store_stat.engine_last_available_size,
-            )
-        };
+        let (capacity, used_size, available) = collect_engine_size();
         if available == 0 {
             warn!("no available space");
         }
@@ -1314,14 +1315,7 @@ impl PdRunner {
         self.store_stat.region_bytes_read.flush();
         self.store_stat.region_keys_read.flush();
 
-        let mut dfs_measure = None;
-        if let Some(store_info) = store_info {
-            // Update the timestap for reporting heratbeat.
-            // If `store_info` is None, the given Task::StoreHeartbeat should be a fake
-            // heartbeat to PD, we won't update the last_report_ts to avoid incorrectly
-            // marking current TiKV node in normal state.
-            self.store_stat.last_report_ts = UnixSecs::now();
-
+        let dfs_measure = {
             let dfs_meter = store_info.rf_engine.dfs_stats().clone();
             let measure = dfs_meter.measure();
             let mut rf_dfs_stat = DfsStatItem::default();
@@ -1331,8 +1325,8 @@ impl PdRunner {
             rf_dfs_stat.set_write_requests(measure.request_count);
             rf_dfs_stat.set_written_bytes(measure.uploaded_bytes);
             stats.mut_dfs().push(rf_dfs_stat);
-            dfs_measure = Some(measure);
-        }
+            measure
+        };
 
         // Set slow score for this node.
         stats.set_slow_score(self.health_reporter.get_disk_slow_score() as u64);
@@ -1351,9 +1345,7 @@ impl PdRunner {
         let f = async move {
             match resp.await {
                 Ok(_resp) => {
-                    if let Some(dfs_measure) = dfs_measure {
-                        dfs_measure.acknowledge();
-                    }
+                    dfs_measure.acknowledge();
 
                     // TODO(x): UpdateReplicationMode
                     // TODO(x): support recovery plan.
@@ -1372,36 +1364,6 @@ impl PdRunner {
             }
         };
         self.remote.spawn(f);
-    }
-
-    /// Force to send a special heartbeat to pd when current store is hung on
-    /// some special circumstances, i.e. disk busy, handler busy and others.
-    fn handle_fake_store_heartbeat(&mut self) {
-        let mut stats = pdpb::StoreStats::default();
-        stats.set_store_id(self.store_id);
-        stats.set_region_count(self.region_peers.len() as u32);
-        stats.set_start_time(self.start_ts.into_inner() as u32);
-
-        // This calling means that the current node cannot report heartbeat in normaly
-        // scheduler. That is, the current node must in `busy` state.
-        stats.set_is_busy(true);
-
-        // We do not need to report store_info, so we just set `None` here.
-        self.handle_store_heartbeat(stats, None, false);
-        warn!("scheduling store_heartbeat timeout, force report store slow score to pd.";
-            "store_id" => self.store_id,
-        );
-    }
-
-    fn is_store_heartbeat_delayed(&self) -> bool {
-        let now = UnixSecs::now();
-        let interval_second = now.into_inner() - self.store_stat.last_report_ts.into_inner();
-        // Only if the `last_report_ts`, that is, the last timestamp of
-        // store_heartbeat, exceeds the interval of store heartbaet but less than
-        // the given limitation, will it trigger a report of fake heartbeat to
-        // make the statistics of slowness percepted by PD timely.
-        (interval_second > self.store_heartbeat_interval.as_secs())
-            && (interval_second <= STORE_HEARTBEAT_DELAY_LIMIT)
     }
 
     fn handle_report_batch_split(&self, regions: Vec<metapb::Region>) {
@@ -1488,13 +1450,22 @@ impl PdRunner {
     fn schedule_heartbeat_receiver(&mut self) {
         let router = self.router.clone();
         let store_id = self.store_id;
+        let split_validator = self.split_validator.clone();
 
         let fut = self.pd_client
-            .handle_region_heartbeat_response(store_id, Box::new(move |mut resp: pdpb::RegionHeartbeatResponse| {
+            .handle_region_heartbeat_response(store_id, Box::new(move |mut resp| {
                 let region_id = resp.get_region_id();
                 let epoch = resp.take_region_epoch();
                 let peer = resp.take_target_peer();
                 let tag = PeerTag::new(store_id, RegionIdVer::new(region_id, epoch.version));
+
+                if resp.has_change_split() {
+                    if resp.get_change_split().get_auto_split_enabled() {
+                        split_validator.enable(region_id);
+                    } else {
+                        split_validator.disable(region_id);
+                    }
+                }
 
                 if resp.has_change_peer() {
                     PD_HEARTBEAT_COUNTER_VEC
@@ -1952,33 +1923,24 @@ impl PdRunner {
             flush_store_inspect_slow_score_metrics(factor, score);
         }
         let id = slow_score_tick_result.tick_id;
+        let ttl = slow_score_tick_result.timeout_threshold;
         let scheduler = self.scheduler.clone();
 
         let inspector = {
             match factor {
-                InspectFactor::RaftDisk => {
-                    // If the last slow_score already reached abnormal state and was delayed for
-                    // reporting by `store-heartbeat` to PD, we should report it here manually as
-                    // a FAKE `store-heartbeat`.
-                    if slow_score_tick_result.should_force_report_slow_store
-                        && self.is_store_heartbeat_delayed()
-                    {
-                        self.handle_fake_store_heartbeat();
-                    }
-                    LatencyInspector::new(
-                        id,
-                        Box::new(move |id, duration| {
-                            flush_store_inspect_disk_duration_metrics(factor, duration.clone());
-                            if let Err(e) = scheduler.schedule(PdTask::UpdateSlowScore {
-                                id,
-                                factor,
-                                duration,
-                            }) {
-                                warn!("schedule pd task failed"; "err" => ?e);
-                            }
-                        }),
-                    )
-                }
+                InspectFactor::RaftDisk => LatencyInspector::new(
+                    id,
+                    Box::new(move |id, duration| {
+                        flush_store_inspect_disk_duration_metrics(factor, duration.clone());
+                        if let Err(e) = scheduler.schedule(PdTask::UpdateSlowScore {
+                            id,
+                            factor,
+                            duration,
+                        }) {
+                            warn!("schedule pd task failed"; "err" => ?e);
+                        }
+                    }),
+                ),
                 InspectFactor::KvDisk => LatencyInspector::new(
                     id,
                     Box::new(move |id, duration| {
@@ -2011,6 +1973,7 @@ impl PdRunner {
         let msg = StoreMsg::LatencyInspect {
             factor,
             send_time: TiInstant::now(),
+            ttl,
             inspector,
         };
         self.router.send_store(msg);
@@ -2034,17 +1997,20 @@ impl Runnable for PdRunner {
                 peer,
                 right_derive,
                 callback,
+                reason,
             } => Self::handle_ask_batch_split(
                 self.peer_tag(&region),
                 self.router.clone(),
                 self.scheduler.clone(),
                 self.pd_client.clone(),
+                self.split_validator.clone(),
                 region,
                 split_keys,
                 peer,
                 right_derive,
                 callback,
                 String::from("batch_split"),
+                reason,
                 self.remote.clone(),
                 self.kv.fs.clone(),
             ),
@@ -2102,6 +2068,10 @@ impl Runnable for PdRunner {
                         query_stats.0,
                     )
                 };
+                let bucket_meta = hb_task
+                    .bucket_stat
+                    .as_ref()
+                    .map(|stat| -> metapb::BucketMeta { stat.meta.as_ref().into() });
                 self.handle_heartbeat(
                     hb_task.term,
                     hb_task.region,
@@ -2122,6 +2092,7 @@ impl Runnable for PdRunner {
                         cpu_usage: 0,
                     },
                     hb_task.replication_status,
+                    bucket_meta,
                 );
                 if let Some(bucket_stat) = hb_task.bucket_stat {
                     self.handle_report_region_buckets(bucket_stat);
@@ -2131,7 +2102,7 @@ impl Runnable for PdRunner {
                 stats,
                 store_info,
                 send_detailed_report,
-            } => self.handle_store_heartbeat(stats, Some(store_info), send_detailed_report),
+            } => self.handle_store_heartbeat(stats, store_info, send_detailed_report),
             PdTask::ReportBatchSplit { regions } => self.handle_report_batch_split(regions),
             PdTask::ValidatePeer { region, peer } => self.handle_validate_peer(region, peer),
             PdTask::ReadStats { read_stats } => self.handle_read_stats(read_stats),
@@ -2215,13 +2186,12 @@ fn calculate_region_cpu_records(
     }
 }
 
-fn collect_engine_size(store_info: Option<&StoreInfo>) -> Option<(u64, u64, u64)> {
-    debug_assert!(store_info.is_some());
-    Some((
+fn collect_engine_size() -> (u64, u64, u64) {
+    (
         disk::get_disk_capacity(),
         disk::get_disk_used_size(),
         disk::get_disk_available_size(),
-    ))
+    )
 }
 
 fn new_change_peer_request(change_type: ConfChangeType, peer: metapb::Peer) -> AdminRequest {
@@ -2383,7 +2353,7 @@ pub async fn prepare_and_persist_encryption_metas(
     pd: &Arc<dyn PdClient>,
     dfs: Arc<dyn kvengine::dfs::Dfs>,
     encryption_cfgs: &Vec<(u32, KeyspaceEncryptionConfig)>,
-) -> Result<Vec<kvenginepb::EncryptionMeta>, String> {
+) -> Result<Vec<kvenginepb::EncryptionMeta>> {
     if encryption_cfgs.is_empty() {
         return Ok(Vec::new());
     }
@@ -2397,7 +2367,7 @@ pub async fn prepare_and_persist_encryption_metas(
     let tso = match pd.batch_get_tso(count as u32).await {
         Ok(tso) => tso,
         Err(e) => {
-            return Err(format!("failed to get tso for encryption keys: {}", e));
+            return Err(anyhow::Error::new(e)).context("failed to get tso for encryption keys");
         }
     };
     let first_file_id = tso.into_inner() - count as u64 + 1;
@@ -2417,30 +2387,27 @@ pub async fn prepare_and_persist_encryption_metas(
         let file_id = meta.current.as_ref().unwrap().get_file_id();
         let dfs_clone = dfs.clone();
         let content = meta.write_to_bytes().unwrap();
-        let res = rt.spawn(async move { dfs_clone.create(file_id, content.into(), opts).await });
-        match res.await {
-            Ok(Ok(())) => info!(
-                "persisted CMEK encryption meta file in S3";
-                "file_id" => file_id,
-                "content" => format!("{:#?}", meta),
-            ),
-            Ok(Err(e)) => {
-                return Err(format!("failed to create file in S3: {}", e));
-            }
-            Err(e) => {
-                return Err(format!("failed Tokio join error when writing to S3: {}", e));
-            }
-        }
+        rt.spawn(async move { dfs_clone.create(file_id, content.into(), opts).await })
+            .await
+            .context("tokio join error when writing to S3")?
+            .context("failed to create file in S3")?;
+        info!(
+            "persisted CMEK encryption meta file in S3";
+            "file_id" => file_id,
+            "content" => format!("{:#?}", meta),
+        )
     }
     Ok(encryption_metas)
 }
+
+use anyhow::{Context, Result};
 
 pub async fn build_encryption_meta(
     keyspace_id: u32,
     file_id: u64,
     cfg: &KeyspaceEncryptionConfig,
     rt: &tokio::runtime::Runtime,
-) -> Result<kvenginepb::EncryptionMeta, String> {
+) -> Result<kvenginepb::EncryptionMeta> {
     let master_key_config = MasterKeyConfig {
         key_id: cfg.cmek_id.clone().unwrap_or_default(),
         vendor: cfg.vendor.clone().unwrap_or_default(),
@@ -2449,51 +2416,43 @@ pub async fn build_encryption_meta(
         cipher_text: "".into(),
     };
     let cfg = master_key_config.clone();
-    let res = rt
+
+    let (master_key, encrypted_master_key) = rt
         .spawn(async move { cfg.generate_new_master_key().await })
-        .await;
-    match res {
-        Ok(Ok((master_key, encrypted_master_key))) => {
-            info!(
-                "generated CMEK master key for keyspace";
-                "keyspace_id" => keyspace_id,
-            );
+        .await
+        .context("tokio join error during master key generation")?
+        .with_context(|| format!("failed to generate master key, keyspace_id={}", keyspace_id))?;
 
-            let data_key = master_key.generate_encryption_key();
-            let encrypted_data_key = data_key.export();
-            let data_key_id = data_key.get_key_id();
+    info!(
+        "generated CMEK master key for keyspace";
+        "keyspace_id" => keyspace_id,
+    );
 
-            let mut meta = kvenginepb::EncryptionMeta::default();
-            meta.keyspace_id = keyspace_id;
-            // Current encryption epoch
-            meta.mut_current().set_file_id(file_id);
-            meta.mut_current().set_data_key_id(data_key_id);
-            meta.mut_current()
-                .set_created_at(tikv_util::time::UnixSecs::now().into_inner());
-            // Master key
-            let mut master_key = kvenginepb::MasterKey::default();
-            master_key.set_cmek_id(master_key_config.key_id.clone());
-            master_key.set_vendor(master_key_config.vendor.clone());
-            master_key.set_region(master_key_config.region.clone());
-            master_key.set_endpoint(master_key_config.endpoint.clone());
-            master_key.set_ciphertext(encrypted_master_key.to_vec());
-            meta.set_master_key(master_key);
-            // Data key map.
-            let mut data_key = kvenginepb::DataKey::new();
-            data_key.set_ciphertext(encrypted_data_key);
-            meta.mut_data_keys().insert(data_key_id, data_key);
+    let data_key = master_key.generate_encryption_key();
+    let encrypted_data_key = data_key.export();
+    let data_key_id = data_key.get_key_id();
 
-            Ok(meta)
-        }
-        Ok(Err(e)) => Err(format!(
-            "failed to generate master key, keyspace_id={} {}",
-            keyspace_id, e
-        )),
-        Err(e) => Err(format!(
-            "tokio join error during master key generation: {}",
-            e
-        )),
-    }
+    let mut meta = kvenginepb::EncryptionMeta::default();
+    meta.keyspace_id = keyspace_id;
+    // Current encryption epoch
+    meta.mut_current().set_file_id(file_id);
+    meta.mut_current().set_data_key_id(data_key_id);
+    meta.mut_current()
+        .set_created_at(tikv_util::time::UnixSecs::now().into_inner());
+    // Master key
+    let mut master_key = kvenginepb::MasterKey::default();
+    master_key.set_cmek_id(master_key_config.key_id.clone());
+    master_key.set_vendor(master_key_config.vendor.clone());
+    master_key.set_region(master_key_config.region.clone());
+    master_key.set_endpoint(master_key_config.endpoint.clone());
+    master_key.set_ciphertext(encrypted_master_key.to_vec());
+    meta.set_master_key(master_key);
+    // Data key map.
+    let mut data_key = kvenginepb::DataKey::new();
+    data_key.set_ciphertext(encrypted_data_key);
+    meta.mut_data_keys().insert(data_key_id, data_key);
+
+    Ok(meta)
 }
 
 #[cfg(test)]

@@ -275,6 +275,9 @@ impl CacheFs {
             // In case the CacheFS exceeds its capacity, we explicitly sync it when new
             // entry is added.
             self.cache.sync();
+            // Report after sync so pending evictions are applied and weighted_size is
+            // accurate.
+            KVENGINE_CACHEFS_USAGE_GAUGE.set(self.cache.weighted_size() as i64);
             KVENGINE_CACHEFS_REQ_COUNTER_VEC
                 .with_label_values(&["miss"])
                 .inc();
@@ -571,6 +574,8 @@ pub enum Error {
     TxnChunkNotExists(u64),
     #[error("S3 error {0}")]
     S3(String),
+    #[error("Hook error {0}")]
+    Hook(String),
     #[error("Other error {0}")]
     Other(String),
     #[error("The specified key {0} does not exist.")]

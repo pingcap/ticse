@@ -650,7 +650,7 @@ impl ReplicationWorker {
                 stats.approximate_keys = 1000000;
                 stats.approximate_size = 100 * 1024 * 1024;
                 let res = rep_pd_cli
-                    .region_heartbeat(1, region, leader, stats, None)
+                    .region_heartbeat(1, region, leader, stats, None, None)
                     .await;
                 if let Err(err) = res {
                     if kv.get_keyspace_shards(keyspace_id).is_none() {
@@ -784,13 +784,14 @@ impl ReplicationWorker {
             complete_wal_chunks: true,
             fetch_wal_timeout: FETCH_WAL_TIMEOUT,
             cache_dir: None,
+            wal_chunks_cache: None,
         };
         let tag = format!("{}:{}", store_id, epoch_id);
         // there is no online chunk for this epoch.
         let (chunks, ..) =
             collect_wal_chunks_with_retry(&tag, &collect_ctx, epoch_id, epoch_id + 1, 0)
                 .map_err(|e| Error::from(e))?;
-        let mut wal_data = assemble_wal_chunks(chunks)?;
+        let mut wal_data = assemble_wal_chunks(chunks, false)?;
         wal_data.freeze();
         let end_off = wal_data.len() as u64;
         let remained_wal_data = wal_data.range_reader(start_off, end_off)?;
@@ -833,7 +834,7 @@ impl ReplicationWorker {
         stats.approximate_kv_size = 100 * 1024 * 1024;
         stats.approximate_keys = 1000000;
         stats.approximate_size = 100 * 1024 * 1024;
-        let resp = rep_pd_cli.region_heartbeat(1, region, leader, stats, None);
+        let resp = rep_pd_cli.region_heartbeat(1, region, leader, stats, None, None);
         tokio::spawn(async move {
             if let Err(err) = resp.await {
                 warn!("region heartbeat failed"; "err" => ?err);

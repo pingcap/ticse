@@ -191,6 +191,7 @@ pub(crate) fn execute_check_table(args: CheckTableArgs) {
         false,
         None,
         true,
+        None,
     )
     .unwrap();
     let check_table_ts = if config.timestamp > 0 {

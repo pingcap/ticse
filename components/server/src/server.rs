@@ -765,7 +765,10 @@ where
 
         // Start resource metering.
         let (recorder_notifier, collector_reg_handle, resource_tag_factory, recorder_worker) =
-            resource_metering::init_recorder(self.config.resource_metering.precision.as_millis());
+            resource_metering::init_recorder(
+                self.config.resource_metering.precision.as_millis(),
+                self.config.resource_metering.enable_network_io_collection,
+            );
         self.to_stop.push(recorder_worker);
         let (reporter_notifier, data_sink_reg_handle, reporter_worker) =
             resource_metering::init_reporter(
@@ -815,7 +818,6 @@ where
             pd_sender.clone(),
             resource_tag_factory.clone(),
             Arc::clone(&self.quota_limiter),
-            self.pd_client.feature_gate().clone(),
             self.causal_ts_provider.clone(),
         )
         .unwrap_or_else(|e| fatal!("failed to create raft storage: {}", e));
@@ -865,20 +867,16 @@ where
             cop_read_pools.handle()
         };
 
-        let mut unified_read_pool_scale_receiver = None;
         if self.config.readpool.is_unified_pool_enabled() {
-            let (unified_read_pool_scale_notifier, rx) = mpsc::sync_channel(10);
             cfg_controller.register(
                 tikv::config::Module::Readpool,
                 Box::new(ReadPoolConfigManager::new(
                     unified_read_pool.as_ref().unwrap().handle(),
-                    unified_read_pool_scale_notifier,
                     &self.background_worker,
                     self.config.readpool.unified.max_thread_count,
                     self.config.readpool.unified.auto_adjust_pool_size,
                 )),
             );
-            unified_read_pool_scale_receiver = Some(rx);
         }
 
         // Register cdc.
@@ -1078,7 +1076,7 @@ where
             split_config_manager,
             self.config.server.grpc_concurrency,
             self.config.readpool.unified.max_thread_count,
-            unified_read_pool_scale_receiver,
+            None,
         );
 
         // `ConsistencyCheckObserver` must be registered before `Node::start`.

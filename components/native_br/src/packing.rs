@@ -1,7 +1,7 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     fmt::Display,
     path::{Path, PathBuf},
     sync::Arc,
@@ -9,6 +9,7 @@ use std::{
 };
 
 use chrono::Utc;
+use engine_traits::ObjectCache;
 use futures::{stream::FuturesUnordered, TryStreamExt};
 use kvengine::{
     dfs::{DFSConfig, Dfs, FileType, OverlaidFs, S3Fs},
@@ -25,7 +26,7 @@ use rfenginepb::ClusterBackupMeta;
 use rfstore::store::PdIdAllocator;
 use security::SecurityConfig;
 use tempdir::TempDir;
-use tikv_util::{box_err, box_try, info, warn};
+use tikv_util::{box_err, box_try, config::ReadableSize, info, warn};
 use tokio::runtime::RuntimeFlavor;
 use uuid::Uuid;
 
@@ -35,6 +36,7 @@ use crate::{
     backup::packed_backup_prefixed,
     common::{create_pd_client, PACKED_META_NAME_FORMAT},
     error::Error,
+    limiter::{ByteLimiter, ThroughputLimiter, TABLE_SIZE_MULTIPLIER},
     lock::LockResolver,
     restore::RestoreConfig,
     restore_keyspace::{
@@ -45,6 +47,48 @@ use crate::{
 };
 
 const WORKING_PATH_PREFIX: &str = "pack";
+
+const DEFAULT_UNKNOWN_FILE_SIZE_BYTES: u64 = 1024 * 1024; // 1MiB
+
+fn build_file_size_map(packed: &PackedBackup) -> HashMap<u64, u64> {
+    let mut sizes = HashMap::new();
+    for cs in packed.get_shards() {
+        if !cs.has_snapshot() {
+            continue;
+        }
+        let snap = cs.get_snapshot();
+
+        for l0 in snap.get_l0_creates() {
+            sizes.insert(l0.id, l0.size as u64);
+        }
+        for table in snap.get_table_creates() {
+            let size = (table.meta_offset as f64 * TABLE_SIZE_MULTIPLIER) as u64;
+            if size > 0 {
+                sizes.insert(table.id, size);
+            }
+        }
+        for blob in snap.get_blob_creates() {
+            let size = blob.meta_offset as u64;
+            if size > 0 {
+                sizes.insert(blob.id, size);
+            }
+        }
+        for col in snap.get_columnar_creates() {
+            let size = (col.meta_offset as f64 * TABLE_SIZE_MULTIPLIER) as u64;
+            if size > 0 {
+                sizes.insert(col.id, size);
+            }
+        }
+
+        // TODO: Schema and TxnChunk files are not rate-limited because their
+        // actual size is unknown here (txn_chunk_max_size is a
+        // TiDB-side config, and querying S3 for the size requires a
+        // size-by-key API that DFS doesn't support yet). To fix, either
+        // add a DFS::size_by_key() method, or store chunk size in
+        // the backup metadata.
+    }
+    sizes
+}
 
 pub struct PackContext {
     dfs: Arc<OverlaidFs>,
@@ -101,7 +145,7 @@ pub fn pack_backup_with_cfg(
         .enable_all()
         .build()
         .unwrap();
-    let mut ctx = PackContext::create_from_config(&cfg)?;
+    let mut ctx = PackContext::create_from_config(&cfg, None)?;
     ctx.set_reporter(reporter);
 
     let (path, content) = runtime.block_on(ctx.execute(&cfg.backup_name))?;
@@ -122,6 +166,7 @@ pub struct PackEnv {
 
     pub restore_conf: RestoreConfig,
     pub reporter: Arc<dyn ReportPackBackupStepTrait>,
+    pub object_cache: Option<ObjectCache>,
 }
 
 pub fn maybe_block_in_place<T>(f: impl FnOnce() -> T) -> T {
@@ -151,7 +196,10 @@ impl PackContext {
         )
     }
 
-    pub fn create_from_config(config: &PackConfig) -> Result<Self> {
+    pub fn create_from_config(
+        config: &PackConfig,
+        object_cache: Option<ObjectCache>,
+    ) -> Result<Self> {
         let dfs = Arc::new(S3Fs::new_from_config(config.dfs.clone()));
         let hnd = dfs.get_runtime().handle();
 
@@ -213,6 +261,7 @@ impl PackContext {
             _temp_dir,
             restore_conf,
             reporter: Arc::new(NoopReporter),
+            object_cache,
         };
         Self::create_from_env(env, backup_meta, archive_reader, keyspace_meta)
     }
@@ -254,6 +303,7 @@ impl PackContext {
             load_all_tables: false,
             override_dfs: Some(Arc::clone(&overlay_fs) as Arc<dyn Dfs>),
             offline_packing: env.offline,
+            object_cache: env.object_cache,
         };
         let cluster = maybe_block_in_place(|| BackupCluster::new_opt(opt))?;
 
@@ -384,6 +434,8 @@ pub struct MigratePackEnv {
     dfs: Arc<S3Fs>,
     packed: PackedBackup,
     exotic_path: String,
+    limiter: Option<Arc<ByteLimiter>>,
+    file_sizes: HashMap<u64, u64>,
 }
 
 impl MigratePackEnv {
@@ -433,22 +485,65 @@ impl MigratePackEnv {
         // Don't reconfigurate the client but directly call `copy-object` to verify the
         // origin meta is accessible from this context.
         s3fs.raw_copy_object(exotic_path, &tmp, None, None).await?;
-        let packed_bytes = s3fs
-            .get_object(tmp.clone(), format!("temp({uuid})"), Default::default())
-            .await?;
-        let mut packed = PackedBackup::new();
-        box_try!(packed.merge_from_bytes(&packed_bytes));
 
-        // NOTE: actually, the tmp object won't be deleted but just tagged.
-        // Perhaps a lifecycle rule at the whole `tmp` prefix is fine enough...
+        let result = s3fs
+            .get_object(tmp.clone(), format!("temp({uuid})"), Default::default())
+            .await
+            .map_err(Error::from)
+            .and_then(|packed_bytes| {
+                let mut packed = PackedBackup::new();
+                packed
+                    .merge_from_bytes(&packed_bytes)
+                    .map(|_| packed)
+                    .map_err(|e| box_err!(e))
+            });
+
         if let Err(err) = s3fs.delete_object(tmp, format!("temp({uuid})")).await {
             warn!("failed to delete tempfile during loading exotic packed backup."; "err" => ?err);
         }
+
+        let packed = result?;
+        let file_sizes = build_file_size_map(&packed);
         Ok(Self {
             dfs: s3fs,
             packed,
             exotic_path: exotic_path.to_owned(),
+            limiter: None,
+            file_sizes,
         })
+    }
+
+    pub fn with_rate_limit(
+        mut self,
+        max_throughput: ReadableSize,
+        source: &'static str,
+        request_id: u64,
+    ) -> Self {
+        self.limiter = (max_throughput.0 > 0)
+            .then(|| Arc::new(ByteLimiter::new(max_throughput.0, source, request_id)));
+        self
+    }
+
+    /// Sets an externally-created ByteLimiter (e.g. one sharing a global token
+    /// bucket).
+    pub fn with_byte_limiter(mut self, limiter: Arc<ByteLimiter>) -> Self {
+        self.limiter = Some(limiter);
+        self
+    }
+
+    pub fn limiter(&self) -> Option<Arc<ByteLimiter>> {
+        self.limiter.clone()
+    }
+
+    pub fn estimate_file_size(&self, file: &FileRef) -> u64 {
+        self.file_sizes
+            .get(&file.file_id)
+            .copied()
+            .unwrap_or(DEFAULT_UNKNOWN_FILE_SIZE_BYTES)
+    }
+
+    pub fn estimated_total_file_size(&self) -> u64 {
+        self.file_sizes.values().sum()
     }
 }
 
@@ -457,9 +552,11 @@ pub struct RestorePackEnv<'a> {
     pub pd_client: Arc<dyn PdClient>,
     pub pd_control: Option<PdControl>,
     pub target_keyspace: u32,
-    pub reporter: &'a dyn ReportRestoreStepTrait,
+    pub reporter: Arc<dyn ReportRestoreStepTrait>,
     pub restore_config: RestoreConfig,
     pub data_dir: &'a Path,
+    pub truncate_ts: Option<u64>,
+    pub limiter: Option<Arc<ThroughputLimiter>>,
 }
 
 impl<'a> RestorePackEnv<'a> {
@@ -479,15 +576,17 @@ impl<'a> RestorePackEnv<'a> {
             self.dfs.clone(),
             self.restore_config.clone(),
             self.target_keyspace,
-            packed.backup_ts,
+            self.truncate_ts.unwrap_or(packed.backup_ts),
         )?;
 
-        restore_keyspace::prepare_and_restore_cluster(
+        let restored = restore_keyspace::prepare_and_restore_cluster(
             &mut cluster,
-            RestoreConfig::default(),
+            self.restore_config.clone(),
             self.dfs.get_runtime(),
-            self.reporter,
-        )
+            &self.reporter,
+            &self.limiter,
+        )?;
+        Ok(restored)
     }
 }
 
@@ -600,7 +699,12 @@ impl CopyPackedRun {
             );
             let target_key = self.prefixed(file_key);
             let mut new_file = file.clone();
+            let file_size = self.menv.estimate_file_size(file);
+            let limiter = self.menv.limiter();
             futures.push(async move {
+                if let Some(limiter) = limiter.as_ref() {
+                    limiter.consume(file_size).await;
+                }
                 self.menv
                     .dfs
                     .raw_copy_object(&source_key, &target_key, None, None)
@@ -772,6 +876,7 @@ impl UnpackRun {
                 self.menv.packed.content_bucket,
                 file.get_file_abs_path()
             );
+            let file_size = self.menv.estimate_file_size(file);
             let new_id = if file.file_type == FileType::Blob as u32 {
                 file.file_id
             } else {
@@ -785,7 +890,11 @@ impl UnpackRun {
                 })?,
             );
             let dfs = self.menv.dfs.as_ref();
+            let limiter = self.menv.limiter();
             futures.push(async move {
+                if let Some(limiter) = limiter.as_ref() {
+                    limiter.consume(file_size).await;
+                }
                 dfs.raw_copy_object(&source_key, &target_key, None, None)
                     .await?;
                 Result::Ok(())
@@ -937,9 +1046,10 @@ pub mod offline_pd {
             let now = TimeStamp::compose(TimeStamp::physical_now(), 0);
             let mut last_tso = self.last_tso.lock().unwrap();
             if now > *last_tso {
-                *last_tso = (last_tso.into_inner() + count as u64).into();
-            } else {
+                // Fast-forward tso when phsyical tso advanced.
                 *last_tso = (now.into_inner() + count as u64).into();
+            } else {
+                *last_tso = (last_tso.into_inner() + count as u64).into();
             }
             future::ok(*last_tso).boxed()
         }

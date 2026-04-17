@@ -16,6 +16,15 @@ make_auto_flush_static_metric! {
     pub struct RaftEntryFetches : LocalIntCounter {
         "type" => RaftEntryFetchKind,
     }
+
+    pub label_enum RaftEntryCryptType {
+        encrypt,
+        decrypt,
+    }
+
+    pub struct RaftEntryCryptDurationHistogram : LocalHistogram {
+        "type" => RaftEntryCryptType,
+    }
 }
 
 make_static_metric! {
@@ -113,6 +122,14 @@ lazy_static! {
             exponential_buckets(0.0005, 2.0, 21).unwrap()  // 500us ~ 8.7m
         ).unwrap();
 
+    pub static ref RAFT_ENTRY_CRYPT_DURATION_VEC: HistogramVec = register_histogram_vec!(
+        "rfstore_raft_entry_crypt_duration_seconds",
+        "Bucketed histogram of raft entry encryption/decryption duration.",
+        &["type"],
+        exponential_buckets(0.00001, 2.0, 26).unwrap()
+    ).unwrap();
+    pub static ref RAFT_ENTRY_CRYPT_DURATION: RaftEntryCryptDurationHistogram =
+        auto_flush_from!(RAFT_ENTRY_CRYPT_DURATION_VEC, RaftEntryCryptDurationHistogram);
 
     pub static ref STORE_BUSY_ON_APPLY_REGIONS_GAUGE_VEC: StoreBusyOnApplyRegionsGaugeVec =
         register_static_int_gauge_vec!(
@@ -130,9 +147,51 @@ lazy_static! {
             &["type"]
         ).unwrap();
 
+    pub static ref STORE_RAFT_APPLY_AHEAD_PERSIST_HISTOGRAM: Histogram = register_histogram!(
+        "tikv_raft_apply_ahead_of_persist",
+        "Histogram of the raft log lag between persisted index and applied index",
+        exponential_buckets(1.0, 2.0, 20).unwrap()
+    ).unwrap();
+
+    pub static ref STORE_RAFT_ENABLE_UNPERSISTED_APPLY_GAUGE: IntGauge = register_int_gauge!(
+        "tikv_raft_enable_unpersisted_apply_regions",
+        "The number of regions that enable apply unpersisted raft log."
+    ).unwrap();
+
     pub static ref LOCK_CACHE_LEN: IntGauge =
         register_int_gauge!("rfstore_lock_cache_len", "The length of lock cache").unwrap();
     pub static ref LOCK_CACHE_CAPCITY: IntGauge =
         register_int_gauge!("rfstore_lock_cache_capacity", "The capacity of lock cache").unwrap();
 
+    pub static ref APPLY_HANDLE_BATCH_COUNT_HISTOGRAM: Histogram =
+        register_histogram!(
+            "tikv_rfstore_apply_handle_msgs_batch_number",
+            "The number of apply batch handled in one apply futher.",
+            exponential_buckets(1.0, 2.0, 10).unwrap()
+        ).unwrap();
+
+    pub static ref APPLY_POLL_DURATION_HISTOGRAM: Histogram =
+        register_histogram!(
+            "tikv_rfstore_apply_running_duration_secs",
+            "Bucketed histogram of apply future running time duration.",
+            exponential_buckets(0.00001, 2.0, 26).unwrap()
+        ).unwrap();
+
+    pub static ref INGEST_TRIGGER_COMPACTION_COUNTER: IntCounter = register_int_counter!(
+        "tikv_ingest_trigger_compaction_total",
+        "Counter for how many times ingest triggered a new major compaction due to L0 overlap"
+    )
+    .unwrap();
+
+    pub static ref INGEST_WAIT_COMPACTION_COUNTER: IntCounter = register_int_counter!(
+        "tikv_ingest_wait_compaction_total",
+        "Counter for how many times ingest had to wait for an ongoing compaction"
+    )
+    .unwrap();
+
+    pub static ref INGEST_COMPACTION_PROPOSAL_FAILED_COUNTER: IntCounter = register_int_counter!(
+        "tikv_ingest_compaction_proposal_failed_total",
+        "Counter for how many times manual major compaction proposal failed for ingest"
+    )
+    .unwrap();
 }

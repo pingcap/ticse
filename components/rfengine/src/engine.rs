@@ -10,17 +10,20 @@ use std::{
     os::unix::fs::{FileExt, MetadataExt},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicI64, AtomicU32, AtomicU64, Ordering},
         Arc, Mutex, RwLock,
     },
     thread::JoinHandle,
+    time::Duration,
 };
 
 use arc_swap::ArcSwap;
 use bytes::{Buf, Bytes};
+use chrono::Utc;
 use dashmap::mapref::one::Ref;
 use engine_traits::{GetObjectOptions, ObjectStorage};
 use file_system::{open_direct_file, IoRateLimitMode, IoRateLimiter};
+use futures::{Future, FutureExt};
 use kvengine::dfs::DFSConfig;
 use kvproto::raft_serverpb::{self, StoreIdent};
 use protobuf::Message;
@@ -190,6 +193,12 @@ pub struct RfEngineCore {
     /// DFS statistics collected by DFS worker.
     pub(crate) dfs_statistics: Arc<DfsMeter>,
 
+    pub(crate) dfs_worker_healthy: Healthy,
+
+    /// unix mill of last rotate.
+    pub(crate) last_rotate_time: Arc<AtomicI64>,
+    pub(crate) force_rotation_interval: Option<Duration>,
+
     _lock: fslock::LockFile, // hold lock to avoid release
 }
 
@@ -241,26 +250,16 @@ impl RfEngineCore {
         } else {
             WriterType::Sync
         };
-        let compression_threshold = cfg.batch_compression_threshold.0 as usize;
-        let writer = WalWriter::new(
-            wal_dir,
-            wal_size as usize,
-            compression_threshold,
-            compacted_epoch.clone(),
-            writer_type,
-            cfg.write_throttle_duration.0,
-        );
+        let writer = WalWriter::new(wal_dir, cfg, compacted_epoch.clone(), writer_type);
         let writer_ext = if cfg.wal_secondary_dir.is_empty() {
             WalWriterExt::SingleWriter(writer)
         } else {
             let wal_secondary_dir = PathBuf::from(&cfg.wal_secondary_dir);
             let secondary_writer = WalWriter::new(
                 &wal_secondary_dir,
-                wal_size as usize,
-                compression_threshold,
+                cfg,
                 compacted_epoch.clone(),
                 writer_type,
-                cfg.write_throttle_duration.0,
             );
             WalWriterExt::DoubleWriter(DoubleWriter::new(
                 writer,
@@ -286,6 +285,9 @@ impl RfEngineCore {
             in_mem_rlog_epoch_count: in_mem_rlog_epoch_count as u32,
             _lock: lock,
             dfs_statistics: Arc::default(),
+            dfs_worker_healthy: dfs_worker_healthy.clone(),
+            last_rotate_time: Arc::new(AtomicI64::new(now_unix_millis())),
+            force_rotation_interval: cfg.force_rotate_interval.map(|v| v.0),
         };
         let async_offset = en.load(&manifest)?;
         if cfg.cli_mode {
@@ -293,14 +295,8 @@ impl RfEngineCore {
         }
         {
             let async_wal_writer = if en.is_async_wal_enabled() {
-                let mut async_wal_writer = WalWriter::new(
-                    dir,
-                    wal_size as usize,
-                    compression_threshold,
-                    compacted_epoch.clone(),
-                    WriterType::Async,
-                    cfg.write_throttle_duration.0,
-                );
+                let mut async_wal_writer =
+                    WalWriter::new(dir, cfg, compacted_epoch.clone(), WriterType::Async);
                 async_wal_writer.open_file(manifest.epoch_id + 1, async_offset)?;
                 Some(async_wal_writer)
             } else {
@@ -328,6 +324,7 @@ impl RfEngineCore {
                         cfg.rlog_cache_capacity.0 as usize,
                         cfg.rlog_cache_size_threshold.0 as usize,
                         cfg.dfs_worker_memory_limit.as_memory_size() as usize,
+                        cfg.max_wal_chunk_gap_duration,
                     ))
                 }
             } else {
@@ -431,12 +428,22 @@ impl RfEngineCore {
         let wb = Arc::new(wb.into_vector());
         let mut writer = self.writer.lock().unwrap();
         let old_file_off = writer.get_file_off();
-        let (epoch_id, file_off, rotated) = writer.write_batch(wb.clone())?;
+
+        let last_rotation = self.last_rotate_time.load(Ordering::SeqCst);
+        let last_rotation_gap =
+            Duration::from_millis(now_unix_millis().saturating_sub(last_rotation) as u64);
+        let need_rotate = self
+            .force_rotation_interval
+            .is_some_and(|interval| self.lightweight && last_rotation_gap > interval);
+        let (epoch_id, file_off, rotated) = writer.write_batch(wb.clone(), need_rotate)?;
         if rotated {
+            self.last_rotate_time
+                .store(now_unix_millis(), Ordering::SeqCst);
             self.current_epoch_id.store(epoch_id, Ordering::SeqCst);
             if let Err(e) = self.task_sender.send(ServiceTask::Rotate {
                 epoch_id: epoch_id - 1, // the epoch of the old raft log
                 cache_wb_for_compact: true,
+                require_snapshot: need_rotate,
             }) {
                 warn!("send service rotate task failed: {:?}", e);
             }
@@ -445,10 +452,14 @@ impl RfEngineCore {
             warn!("send service write task failed: {:?}", e);
         }
         ENGINE_PERSIST_DURATION_HISTOGRAM.observe(timer.saturating_elapsed_secs());
-        if rotated {
-            return Ok(file_off as usize);
-        }
-        Ok(file_off.saturating_sub(old_file_off) as usize)
+
+        let write_size = if rotated {
+            file_off
+        } else {
+            file_off.saturating_sub(old_file_off)
+        } as usize;
+
+        Ok(write_size)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -981,8 +992,15 @@ impl RfEngineCore {
     }
 
     // Upload latest wal chunk to object storage
-    pub fn upload_wal_chunk(&self) {
-        self.task_sender.send(ServiceTask::Upload).unwrap();
+    pub fn upload_wal_chunk(&self) -> impl Future<Output = ()> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.task_sender.send(ServiceTask::Upload(tx)).unwrap();
+        rx.map(|_| ())
+    }
+
+    pub fn dfs_worker_is_healthy(&self) -> bool {
+        self.dfs_worker_healthy
+            .is_healthy(self.current_epoch_id.load(Ordering::SeqCst))
     }
 
     pub fn dump_wal_chunk(
@@ -1118,7 +1136,7 @@ fn restore_all_raft_logs(
     let raft_file_key = snapshot_rlog
         .unwrap_or_else(|| store_raft_log_file_key(store_id, store_meta.get_manifest().epoch_id));
     let raft_file = object_storage
-        .get_objects(vec![(raft_file_key, GetObjectOptions::default())])
+        .get_objects(vec![(raft_file_key, GetObjectOptions::default())], None)
         .unwrap();
     let (_, rlog_data) = raft_file.first().unwrap();
     restore_all_raft_logs_with_snap_rlog_file(None, store_meta, dir, rlog_data)
@@ -1189,7 +1207,7 @@ fn restore_keyspace_raft_logs(
         end_off: None,
     };
     let raft_meta_data = object_storage
-        .get_objects(vec![(raft_file_key.clone(), option)])
+        .get_objects(vec![(raft_file_key.clone(), option)], None)
         .unwrap();
     let (_, rlog_meta_data) = raft_meta_data.first().unwrap();
     let mut raft_meta = StoreRaftLogBackupMeta::default();
@@ -1213,7 +1231,7 @@ fn restore_keyspace_raft_logs(
         end_off: Some(raft_files.last().unwrap().end_off),
     };
     let keyspace_raft_data = object_storage
-        .get_objects(vec![(raft_file_key, option)])
+        .get_objects(vec![(raft_file_key, option)], None)
         .unwrap();
     let (_, keyspace_raft_data) = keyspace_raft_data.first().unwrap();
     let mut cur_offset = 0;
@@ -1353,7 +1371,7 @@ pub fn restore(
                 )
             })
             .collect();
-        let mut objects = object_storage.get_objects(keys).unwrap();
+        let mut objects = object_storage.get_objects(keys, None).unwrap();
         objects.sort_by(|(a, _), (b, _)| a.cmp(b));
         let wal_path = wal_file_name(dir, store_meta.get_manifest().epoch_id + 1);
         let file = OpenOptions::new().write(true).open(wal_path).unwrap();
@@ -1736,9 +1754,21 @@ impl Display for PeerTag {
     }
 }
 
+fn now_unix_millis() -> i64 {
+    fail::fail_point!("rfengine::now_unix_millis", |v| {
+        v.expect("rfengine::now_unix_millis requires a return value")
+            .parse::<i64>()
+            .expect("rfengine::now_unix_millis return value must be an integer")
+    });
+    Utc::now().naive_utc().timestamp_millis()
+}
+
 #[cfg(test)]
 mod tests {
-    use std::{collections::HashMap, fs::OpenOptions, os::unix::prelude::FileExt, time::Duration};
+    use std::{
+        collections::HashMap, fs::OpenOptions, os::unix::prelude::FileExt, sync::atomic::Ordering,
+        time::Duration,
+    };
 
     use ::test_util::eventually;
     use eraftpb::EntryType;

@@ -10,6 +10,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+use api_version::ApiV2;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use cloud_encryption::{EncryptionKey, KEY_TYPE_AES_256_CTR_LEGACY};
 use kvenginepb as pb;
@@ -43,7 +44,7 @@ use crate::{
         table,
         vector_index::VectorItemsReader,
         AsyncMergeIterator, BoundedDataSet, ConstraintChecker, DataBound, InnerKey,
-        Iterator as TableIterator, SkipOpTxnFileIterator, TxnFile, TxnFileIterator,
+        Iterator as TableIterator, OwnedInnerKey, SkipOpTxnFileIterator, TxnFile, TxnFileIterator,
     },
     txn_chunk_manager::TxnChunkManager,
     *,
@@ -107,6 +108,15 @@ pub struct AccessPath {
     pub ln: u8,
 }
 
+/// Resolved file IDs derived from an access path.
+#[derive(Default, Debug, Clone, Copy)]
+pub struct AccessDetails {
+    /// L0 file ID, if the access path hit an L0 table.
+    pub l0_file_id: Option<u64>,
+    /// Ln file ID, if the access path hit a level table.
+    pub ln_file_id: Option<u64>,
+}
+
 #[derive(Clone)]
 pub struct SnapAccess {
     pub core: Arc<SnapAccessCore>,
@@ -139,6 +149,16 @@ impl SnapAccess {
         let core =
             Arc::new(SnapAccessCore::from_change_set(tag, ctx, change_set, mem_tbls, true).await?);
         Ok(Self { core })
+    }
+
+    /// Returns resolved access details for an access path.
+    ///
+    /// This is a best-effort mapping based on the recorded access path counts
+    /// and current shard metadata. It can return `None` for a level if the
+    /// corresponding table is no longer found.
+    pub fn get_access_details(&self, cf: usize, key: &[u8], access: &AccessPath) -> AccessDetails {
+        self.core
+            .get_access_details(cf, InnerKey::from_outer_key(key), access)
     }
 
     pub async fn construct_snapshot<'a>(
@@ -175,6 +195,7 @@ impl SnapAccess {
             snap.get_properties(),
             ctx.encryption_key_manager.clone(),
             &ctx.master_key,
+            ApiV2::get_u32_keyspace_id_by_key(snap.get_outer_start()),
         );
 
         let shard_id = change_set.shard_id;
@@ -378,6 +399,52 @@ impl SnapAccessCore {
     ) -> Result<Self> {
         let shard = Shard::from_change_set(tag, ctx, change_set, mem_tbls, ignore_lock).await?;
         Ok(Self::new(&shard))
+    }
+
+    /// Resolves access details using the current shard metadata.
+    ///
+    /// The L0 file is selected as the Nth matching L0 table (by key range),
+    /// where N is `access.l0`. The Ln file is selected from the Nth level
+    /// (by order in `levels`), if that level contains the key.
+    pub fn get_access_details(
+        &self,
+        cf: usize,
+        inner_key: InnerKey<'_>,
+        access: &AccessPath,
+    ) -> AccessDetails {
+        let mut details = AccessDetails::default();
+        let l0_checked = usize::from(access.l0);
+        if l0_checked > 0 {
+            let mut checked = 0;
+            for l0 in &self.data.l0_tbls {
+                if let Some(tbl) = &l0.get_cf(cf) {
+                    if inner_key < tbl.smallest() || tbl.biggest() < inner_key {
+                        continue;
+                    }
+                    checked += 1;
+                    if checked == l0_checked {
+                        details.l0_file_id = Some(l0.id());
+                        break;
+                    }
+                }
+            }
+        }
+
+        let ln_checked = usize::from(access.ln);
+        if ln_checked > 0 {
+            let scf = self.data.get_cf(cf);
+            let mut checked = 0;
+            for lh in &scf.levels {
+                checked += 1;
+                if checked == ln_checked {
+                    if let Some(tbl) = lh.get_table(inner_key) {
+                        details.ln_file_id = Some(tbl.id());
+                    }
+                    break;
+                }
+            }
+        }
+        details
     }
 
     #[maybe_async::both]
@@ -835,6 +902,10 @@ impl SnapAccessCore {
 
     pub fn get_inner_end(&self) -> InnerKey<'_> {
         self.data.inner_end()
+    }
+
+    pub fn clone_start_key(&self) -> Bytes {
+        self.data.outer_start.clone()
     }
 
     pub fn clone_end_key(&self) -> Bytes {
@@ -1678,7 +1749,7 @@ pub struct Iterator {
     pub(crate) inner: Box<dyn table::Iterator>,
     blob_prefetcher: Option<BlobPrefetcher>,
     data: ShardData,
-    range: Option<(Bytes, Bytes)>, // [outer_lower_bound, outer_upper_bound)
+    range: Option<(OwnedInnerKey, OwnedInnerKey)>, // [inner_lower_bound, inner_upper_bound)
 }
 
 impl Iterator {
@@ -1772,16 +1843,60 @@ impl Iterator {
     pub async fn seek(&mut self, key: &[u8]) {
         let timer = Instant::now();
 
+        let (inner_lower_bound, inner_upper_bound) = self.current_inner_range_owned();
         if key.len() <= self.data.inner_key_off {
             self.inner.rewind().await;
         } else {
             self.inner.seek(InnerKey::from_outer_key(key)).await;
         }
+        self.clamp_cursor_to_bounds(inner_lower_bound.as_ref(), inner_upper_bound.as_ref())
+            .await;
         self.parse_item().await;
 
         ENGINE_SEEK_DURATION_STATIC
             .seek
             .observe(duration_to_sec(timer.saturating_elapsed()));
+    }
+
+    fn current_inner_range(&self) -> (InnerKey<'_>, InnerKey<'_>) {
+        if let Some((inner_lower, inner_upper)) = &self.range {
+            (inner_lower.as_ref(), inner_upper.as_ref())
+        } else {
+            (self.data.inner_start(), self.data.inner_end())
+        }
+    }
+
+    fn current_inner_range_owned(&self) -> (OwnedInnerKey, OwnedInnerKey) {
+        if let Some((inner_lower, inner_upper)) = &self.range {
+            (inner_lower.clone(), inner_upper.clone())
+        } else {
+            (self.data.inner_start().into(), self.data.inner_end().into())
+        }
+    }
+
+    #[maybe_async::both]
+    async fn clamp_cursor_to_bounds(
+        &mut self,
+        inner_lower_bound: InnerKey<'_>,
+        inner_upper_bound: InnerKey<'_>,
+    ) {
+        // The upper bound is exclusive.
+        if self.inner.valid() && self.inner.key() == inner_upper_bound {
+            next!(self.inner).await;
+        }
+        if !self.inner.valid() {
+            return;
+        }
+        if self.reversed {
+            if self.inner.key() >= inner_upper_bound {
+                self.inner.seek(inner_upper_bound).await;
+                if self.inner.valid() && self.inner.key() == inner_upper_bound {
+                    next!(self.inner).await;
+                }
+            }
+        } else if self.inner.key() < inner_lower_bound {
+            self.inner.seek(inner_lower_bound).await;
+        }
     }
 
     // rewind would rewind the iterator cursor all the way to zero-th position,
@@ -1792,19 +1907,10 @@ impl Iterator {
     pub async fn rewind(&mut self) {
         let timer = Instant::now();
 
+        let (inner_lower_bound, inner_upper_bound) = self.current_inner_range_owned();
         self.inner.rewind().await;
-        if self.inner.valid() {
-            if self.reversed {
-                if self.inner.key() >= self.data.inner_end() {
-                    self.inner.seek(self.data.inner_end()).await;
-                    if self.inner.key() == self.data.inner_end() {
-                        next!(self.inner).await;
-                    }
-                }
-            } else if self.inner.key() < self.data.inner_start() {
-                self.inner.seek(self.data.inner_start()).await
-            }
-        }
+        self.clamp_cursor_to_bounds(inner_lower_bound.as_ref(), inner_upper_bound.as_ref())
+            .await;
         self.parse_item().await;
 
         ENGINE_SEEK_DURATION_STATIC
@@ -1829,8 +1935,18 @@ impl Iterator {
         outer_lower_bound_include: Bytes,
         outer_upper_bound_exclude: Bytes,
     ) -> bool {
-        let inner_lower_bound = InnerKey::from_outer_key(&outer_lower_bound_include);
-        let inner_upper_bound = InnerKey::from_outer_end_key(&outer_upper_bound_exclude);
+        // Restrict the iterator range to the snapshot bounds, it's important to
+        // ensure the iterator is within the snapshot range.
+        let (snapshot_lower_bound, snapshot_upper_bound) =
+            (self.data.range.inner_start(), self.data.range.inner_end());
+        let inner_lower_bound = std::cmp::max(
+            snapshot_lower_bound,
+            InnerKey::from_outer_key(&outer_lower_bound_include),
+        );
+        let inner_upper_bound = std::cmp::min(
+            snapshot_upper_bound,
+            InnerKey::from_outer_end_key(&outer_upper_bound_exclude),
+        );
         let mut seeked = false;
         // reset monotonic range can be optimized to avoid seek.
         if self.is_reset_monotonic_range(inner_lower_bound, inner_upper_bound) {
@@ -1869,7 +1985,7 @@ impl Iterator {
             }
             seeked = true;
         }
-        self.range = Some((outer_lower_bound_include, outer_upper_bound_exclude));
+        self.range = Some((inner_lower_bound.into(), inner_upper_bound.into()));
         self.parse_item().await;
         seeked
     }
@@ -1879,11 +1995,11 @@ impl Iterator {
         inner_lower_bound: InnerKey<'_>,
         inner_upper_bound: InnerKey<'_>,
     ) -> bool {
-        if let Some((outer_old_lower, outer_old_upper)) = &self.range {
+        if let Some((inner_old_lower, inner_old_upper)) = &self.range {
             if self.reversed {
-                inner_upper_bound <= InnerKey::from_outer_key(outer_old_lower)
+                inner_upper_bound <= inner_old_lower.as_ref()
             } else {
-                InnerKey::from_outer_end_key(outer_old_upper) <= inner_lower_bound
+                inner_old_upper.as_ref() <= inner_lower_bound
             }
         } else {
             false
@@ -1891,21 +2007,11 @@ impl Iterator {
     }
 
     pub(crate) fn is_inner_key_over_bound(&self) -> bool {
-        if let Some((outer_lower, outer_upper)) = &self.range {
-            if self.inner.valid() {
-                if self.reversed {
-                    self.inner.key() < InnerKey::from_outer_key(outer_lower)
-                } else {
-                    self.inner.key() >= InnerKey::from_outer_end_key(outer_upper)
-                }
-            } else {
-                true
-            }
-        } else if self.reversed {
-            self.inner.key() < self.data.inner_start()
-        } else {
-            self.inner.key() >= self.data.inner_end()
+        if !self.inner.valid() {
+            return true;
         }
+        let (inner_lower_bound, inner_upper_bound) = self.current_inner_range();
+        self.inner.key() < inner_lower_bound || self.inner.key() >= inner_upper_bound
     }
 }
 
@@ -2189,6 +2295,7 @@ mod tests {
                 cloud_encryption::current_data_key_from_encryption_meta_bytes(
                     enc_key_mgr.clone(),
                     &m.write_to_bytes().unwrap(),
+                    None,
                 ).ok()
             });
 

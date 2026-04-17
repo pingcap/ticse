@@ -54,6 +54,7 @@ use raftstore::{
     coprocessor::{Config as CopConfig, RegionInfoAccessor},
     store::{CompactionGuardGeneratorFactory, Config as RaftstoreConfig, SplitConfig},
 };
+use resource_control::Config as ResourceControlConfig;
 use resource_metering::Config as ResourceMeteringConfig;
 use rfengine::RfEngineConfig;
 use rfstore::store::Config as RfStoreConfig;
@@ -66,7 +67,7 @@ use serde_json::{to_value, Map, Value};
 use tikv_util::{
     config::{self, LogFormat, ReadableDuration, ReadableSize, TomlWriter, GIB, MIB},
     logger::{get_level_by_string, get_string_by_level, set_log_level, set_txn_info_logging},
-    sys::SysQuota,
+    sys::{register_memory_usage_throttling_level, SysQuota},
     time::duration_to_sec,
     yatp_pool,
 };
@@ -89,6 +90,9 @@ pub const DEFAULT_ROCKSDB_SUB_DIR: &str = "db";
 pub const BLOCK_CACHE_RATE: f64 = 0.35;
 /// By default, TiKV will try to limit memory usage to 75% of system memory.
 pub const MEMORY_USAGE_LIMIT_RATE: f64 = 0.75;
+/// By default, TiKV will try to throttle to avoid memory usage reaching 90% of
+/// system memory.
+pub const MEMORY_USAGE_THROTTLING_RATE: f64 = 0.9;
 
 /// Min block cache shard's size. If a shard is too small, the index/filter data
 /// may not fit one shard
@@ -3084,6 +3088,9 @@ pub struct TikvConfig {
     #[online_config(submodule)]
     pub overload: OverloadConfig,
 
+    #[online_config(submodule)]
+    pub resource_control: ResourceControlConfig,
+
     #[online_config(skip)]
     pub causal_ts: CausalTsConfig,
 }
@@ -3134,6 +3141,7 @@ impl Default for TikvConfig {
             backup_stream: BackupStreamConfig::default(),
             dfs: DFSConfig::default(),
             overload: OverloadConfig::default(),
+            resource_control: ResourceControlConfig::default(),
             causal_ts: CausalTsConfig::default(),
         }
     }
@@ -3354,16 +3362,18 @@ impl TikvConfig {
         fill_cf_opts!(self.rocksdb.lockcf, flow_control_cfg);
         fill_cf_opts!(self.rocksdb.raftcf, flow_control_cfg);
 
+        let mut total_mem_quota = SysQuota::memory_limit_in_bytes();
         if let Some(memory_usage_limit) = self.memory_usage_limit {
-            let total = SysQuota::memory_limit_in_bytes();
-            if memory_usage_limit.0 > total {
+            if memory_usage_limit.0 > total_mem_quota {
                 // Explicitly exceeds system memory capacity is not allowed.
                 return Err(format!(
                     "memory_usage_limit is greater than system memory capacity {}",
-                    total
+                    total_mem_quota
                 )
                 .into());
             }
+            // Uses the manually set memory usage limit as the total memory quota.
+            total_mem_quota = memory_usage_limit.0;
         } else {
             // Adjust `memory_usage_limit` if necessary.
             if self.storage.block_cache.shared {
@@ -3382,6 +3392,10 @@ impl TikvConfig {
                 self.memory_usage_limit = Some(ReadableSize(limit));
             }
         }
+        // Registers the whole throttling level for global memory usage.
+        register_memory_usage_throttling_level(
+            (MEMORY_USAGE_THROTTLING_RATE * total_mem_quota as f64) as u64,
+        );
 
         let mut limit = self.memory_usage_limit.unwrap();
         let total = ReadableSize(SysQuota::memory_limit_in_bytes());
@@ -4159,6 +4173,7 @@ pub enum Module {
     ResolvedTs,
     ResourceMetering,
     Overload,
+    ResourceControl,
     BackupStream,
     Quota,
     Log,
@@ -4190,6 +4205,7 @@ impl From<&str> for Module {
             "resolved_ts" => Module::ResolvedTs,
             "resource_metering" => Module::ResourceMetering,
             "overload" => Module::Overload,
+            "resource_control" => Module::ResourceControl,
             "quota" => Module::Quota,
             "log" => Module::Log,
             "memory" => Module::Memory,

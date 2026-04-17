@@ -1,0 +1,74 @@
+#!/usr/bin/env bash
+# Run stress test with automatic recompilation.
+# All arguments are passed to the test binary as test options.
+#
+# Usage:
+#   ./scripts/stress-test                                    # run with defaults
+#   ./scripts/stress-test --duration=30 --threads=1 --key_range=1000
+
+set -euo pipefail
+
+print_help() {
+    cat <<'EOF'
+stress-test options:
+Usage: ./scripts/stress-test [options]
+
+Options:
+  -h, --help                      Show this help
+  --no-fault                      Disable blackbox fault injection
+  --duration=SECS                 Total test duration, seconds (default: 300)
+  --threads=N                     Worker threads (default: 4)
+  --key_range=N                   Keys per thread (default: 1000000)
+  --value_size=BYTES              Value size, bytes (default: 1024)
+  --ops_per_refstore_sync=N       Ops per RefStore WAL sync (default: 1000)
+  --write_batch_min=N             Min KV pairs per write batch (default: 50)
+  --write_batch_max=N             Max KV pairs per write batch (default: 100)
+  --min_blackbox_interval=SECS    Min crash interval, seconds (default: 5)
+  --max_blackbox_interval=SECS    Max crash interval, seconds (default: 15)
+  --dfs_gc_interval=SECS          DFS GC interval, seconds (default: 10, 0 disables)
+  --dfs_gc_start_time_safe_interval=SECS  DFS GC start time safe interval, seconds (default: 10)
+  --dfs_gc_lifetime=SECS          DFS GC lifetime for permanent deletion, seconds (default: 20, 0 disables)
+  --local_file_gc_interval=SECS   Local file GC tick interval, seconds (default: 10)
+  --local_file_gc_timeout=SECS    Local file GC age threshold, seconds (default: 10)
+  --base_dir=PATH                 Base directory for stress data (default: /tmp/stress_test)
+  --init_seed=N                   Seed for reproducible runs
+
+Examples:
+  # Blackbox: 30s crash test with 1 thread and small key range
+  ./scripts/stress-test --duration=30 --threads=1 --key_range=100
+  # No-fault: 30s write-only test without crash injection
+  ./scripts/stress-test --no-fault --duration=30
+
+EOF
+}
+
+BASE_DIR="/tmp/stress_test"
+for arg in "$@"; do
+    case "$arg" in
+        -h|--help)
+            print_help
+            exit 0
+            ;;
+        --base_dir=*)
+            BASE_DIR="${arg#*=}"
+            ;;
+    esac
+done
+
+# Run from the Makefile environment to inherit all build variables
+MAKEFILE_RUN=${MAKEFILE_RUN:-""}
+if [[ -z $MAKEFILE_RUN ]] ; then
+    COMMAND="$0 $*" exec make run
+fi
+
+export RUST_BACKTRACE=1
+export FAIL_POINT=1
+
+cargo test -p tests --test stress --features "failpoints,testexport" -- --nocapture "$@"
+
+REPORT_FILE="$BASE_DIR/test_report.txt"
+if [[ -f "$REPORT_FILE" ]]; then
+    echo ""
+    echo "=== Test Report ==="
+    cat "$REPORT_FILE"
+fi

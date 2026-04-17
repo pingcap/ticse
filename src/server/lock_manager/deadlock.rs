@@ -114,7 +114,7 @@ impl Locks {
 pub struct DetectTable {
     /// Keeps the DAG of wait-for-lock. Every edge from `txn_ts` to `lock_ts`
     /// has a survival time -- `ttl`. When checking the deadlock, if the ttl
-    /// has elpased, the corresponding edge will be removed.
+    /// has elapsed, the corresponding edge will be removed.
     /// `last_detect_time` is the start time of the edge. `Detect` requests will
     /// refresh it.
     // txn_ts => (lock_ts => Locks)
@@ -1059,7 +1059,7 @@ impl Deadlock for Service {
         sink: UnarySink<WaitForEntriesResponse>,
     ) {
         let (cb, f) = paired_future_callback();
-        if !self.waiter_mgr_scheduler.dump_wait_table(cb) {
+        if !self.waiter_mgr_scheduler.dump_wait_table(None, cb) {
             let status = RpcStatus::with_message(
                 RpcStatusCode::RESOURCE_EXHAUSTED,
                 "waiter manager has stopped".to_owned(),

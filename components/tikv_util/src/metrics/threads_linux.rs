@@ -7,6 +7,7 @@ use std::{
 };
 
 use collections::HashMap;
+use procfs::process::Task;
 use procinfo::pid;
 use prometheus::{
     self,
@@ -28,10 +29,13 @@ pub fn monitor_threads<S: Into<String>>(namespace: S) -> Result<()> {
 
 struct Metrics {
     cpu_totals: GaugeVec,
+    cpu_detail_totals: GaugeVec,
     io_totals: GaugeVec,
     threads_state: IntGaugeVec,
     voluntary_ctxt_switches: IntGaugeVec,
     nonvoluntary_ctxt_switches: IntGaugeVec,
+    sched_runtime_totals: GaugeVec,
+    sched_timeslices: IntGaugeVec,
 }
 
 impl Metrics {
@@ -45,6 +49,15 @@ impl Metrics {
             )
             .namespace(ns.clone()),
             &["name", "tid"],
+        )
+        .unwrap();
+        let cpu_detail_totals = GaugeVec::new(
+            Opts::new(
+                "thread_cpu_detail_seconds_total",
+                "Thread CPU split by kind (user, sys, run_queue_wait, blkio_wait).",
+            )
+            .namespace(ns.clone()),
+            &["name", "tid", "kind"],
         )
         .unwrap();
         let threads_state = IntGaugeVec::new(
@@ -74,36 +87,64 @@ impl Metrics {
                 "thread_nonvoluntary_context_switches",
                 "Number of thread nonvoluntary context switches.",
             )
-            .namespace(ns),
+            .namespace(ns.clone()),
+            &["name", "tid"],
+        )
+        .unwrap();
+
+        let sched_runtime_totals = GaugeVec::new(
+            Opts::new(
+                "thread_sched_runtime_seconds_total",
+                "Total scheduled runtime reported by schedstat (seconds).",
+            )
+            .namespace(ns.clone()),
+            &["name", "tid"],
+        )
+        .unwrap();
+        let sched_timeslices = IntGaugeVec::new(
+            Opts::new(
+                "thread_sched_timeslices_total",
+                "Number of timeslices run by threads reported by schedstat.",
+            )
+            .namespace(ns.clone()),
             &["name", "tid"],
         )
         .unwrap();
 
         Metrics {
             cpu_totals,
+            cpu_detail_totals,
             io_totals,
             threads_state,
             voluntary_ctxt_switches,
             nonvoluntary_ctxt_switches,
+            sched_runtime_totals,
+            sched_timeslices,
         }
     }
 
     fn descs(&self) -> Vec<Desc> {
         let mut descs: Vec<Desc> = vec![];
         descs.extend(self.cpu_totals.desc().into_iter().cloned());
+        descs.extend(self.cpu_detail_totals.desc().into_iter().cloned());
         descs.extend(self.threads_state.desc().into_iter().cloned());
         descs.extend(self.io_totals.desc().into_iter().cloned());
         descs.extend(self.voluntary_ctxt_switches.desc().into_iter().cloned());
         descs.extend(self.nonvoluntary_ctxt_switches.desc().into_iter().cloned());
+        descs.extend(self.sched_runtime_totals.desc().into_iter().cloned());
+        descs.extend(self.sched_timeslices.desc().into_iter().cloned());
         descs
     }
 
     fn reset(&mut self) {
         self.cpu_totals.reset();
+        self.cpu_detail_totals.reset();
         self.threads_state.reset();
         self.io_totals.reset();
         self.voluntary_ctxt_switches.reset();
         self.nonvoluntary_ctxt_switches.reset();
+        self.sched_runtime_totals.reset();
+        self.sched_timeslices.reset();
     }
 }
 
@@ -144,11 +185,14 @@ impl Collector for ThreadsCollector {
         if updated {
             metrics.reset();
         }
+        let ticks_per_sec = thread::ticks_per_second() as f64;
         for tid in tids {
             let tid = *tid;
             if let Ok(stat) = thread::full_thread_stat(self.pid, tid) {
                 // Threads CPU time.
-                let total = thread::linux::cpu_total(&stat);
+                let user_seconds = stat.utime as f64 / ticks_per_sec;
+                let sys_seconds = stat.stime as f64 / ticks_per_sec;
+                let total = user_seconds + sys_seconds;
                 // sanitize thread name before push metrics.
                 let name = if let Some(thread_name) = THREAD_NAME_HASHMAP.lock().unwrap().get(&tid)
                 {
@@ -161,6 +205,14 @@ impl Collector for ThreadsCollector {
                     .get_metric_with_label_values(&[&name, &format!("{}", tid)])
                     .unwrap();
                 cpu_total.set(total);
+
+                for (kind, value) in [("user", user_seconds), ("sys", sys_seconds)] {
+                    metrics
+                        .cpu_detail_totals
+                        .get_metric_with_label_values(&[&name, &format!("{}", tid), kind])
+                        .unwrap()
+                        .set(value);
+                }
 
                 // Threads states.
                 let state = metrics
@@ -186,6 +238,44 @@ impl Collector for ThreadsCollector {
                     write_total.set(write_bytes as f64);
                 }
 
+                // Block IO delay accounting (centiseconds -> seconds).
+                let blkio_delay = stat.delayacct_blkio_ticks as f64 / ticks_per_sec;
+                metrics
+                    .cpu_detail_totals
+                    .get_metric_with_label_values(&[&name, &format!("{}", tid), "blkio_wait"])
+                    .unwrap()
+                    .set(blkio_delay);
+
+                // Scheduler statistics: runtime, run delay, timeslices.
+                if let Ok(task) = Task::new(self.pid, tid) {
+                    if let Ok(schedstat) = task.schedstat() {
+                        let exec_seconds = schedstat.sum_exec_runtime as f64 / 1e9;
+                        let run_delay_seconds = schedstat.run_delay as f64 / 1e9;
+
+                        let sched_runtime = metrics
+                            .sched_runtime_totals
+                            .get_metric_with_label_values(&[&name, &format!("{}", tid)])
+                            .unwrap();
+                        sched_runtime.set(exec_seconds);
+
+                        metrics
+                            .cpu_detail_totals
+                            .get_metric_with_label_values(&[
+                                &name,
+                                &format!("{}", tid),
+                                "run_queue_wait",
+                            ])
+                            .unwrap()
+                            .set(run_delay_seconds);
+
+                        let sched_timeslices = metrics
+                            .sched_timeslices
+                            .get_metric_with_label_values(&[&name, &format!("{}", tid)])
+                            .unwrap();
+                        sched_timeslices.set(schedstat.pcount as i64);
+                    }
+                }
+
                 if let Ok(status) = pid::status_task(self.pid, tid) {
                     // Thread voluntary context switches.
                     let voluntary_ctxt_switches = status.voluntary_ctxt_switches;
@@ -206,10 +296,13 @@ impl Collector for ThreadsCollector {
             }
         }
         let mut mfs = metrics.cpu_totals.collect();
+        mfs.extend(metrics.cpu_detail_totals.collect());
         mfs.extend(metrics.threads_state.collect());
         mfs.extend(metrics.io_totals.collect());
         mfs.extend(metrics.voluntary_ctxt_switches.collect());
         mfs.extend(metrics.nonvoluntary_ctxt_switches.collect());
+        mfs.extend(metrics.sched_runtime_totals.collect());
+        mfs.extend(metrics.sched_timeslices.collect());
         mfs
     }
 }

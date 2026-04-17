@@ -32,7 +32,7 @@ use crate::{
     metrics::ENGINE_COMPACT_CACHE_WAL_SKIPPED_COUNTER,
     write_batch::{PeerBatch, WriteBatch},
     writer::WalWriter,
-    BackupTask, DfsMeter, Error,
+    BackupTask, DfsMeter, Error, NotifyOnDrop,
 };
 
 // the maximum number of WriteBatch cached in memory for compact.
@@ -58,13 +58,15 @@ pub(crate) enum ServiceTask {
         epoch_id: u32,
         // Whether to cache new WriteBatch in memory for compaction.
         cache_wb_for_compact: bool,
+        // Whether forcing compact_worker to generate a snapshot to DFS.
+        require_snapshot: bool,
     },
     Write {
         wb: Arc<Vec<PeerBatch>>,
     },
     Backup(BackupTask),
     Truncates(Vec<Vec<RaftLogBlock>>),
-    Upload,
+    Upload(NotifyOnDrop),
     Close {
         force: bool,
     },
@@ -78,7 +80,7 @@ impl fmt::Debug for ServiceTask {
             ServiceTask::Write { .. } => write!(f, "ServiceTask::Write"),
             ServiceTask::Backup(_) => write!(f, "ServiceTask::Backup"),
             ServiceTask::Truncates(_) => write!(f, "ServiceTask::Truncates"),
-            ServiceTask::Upload => write!(f, "ServiceTask::Upload"),
+            ServiceTask::Upload(_) => write!(f, "ServiceTask::Upload"),
             ServiceTask::Close { force } => write!(f, "ServiceTask::Close({})", force),
         }
     }
@@ -219,12 +221,13 @@ impl ServiceWorker {
                 ServiceTask::Rotate {
                     epoch_id,
                     cache_wb_for_compact,
+                    require_snapshot,
                 } => {
-                    self.handle_rotate(epoch_id, cache_wb_for_compact);
+                    self.handle_rotate(epoch_id, cache_wb_for_compact, require_snapshot);
                 }
                 ServiceTask::Truncates(truncates) => drop(truncates),
-                ServiceTask::Upload => {
-                    self.handle_flush();
+                ServiceTask::Upload(sender) => {
+                    self.handle_flush(sender);
                 }
                 ServiceTask::Close { force } => {
                     self.handle_close(force);
@@ -245,7 +248,7 @@ impl ServiceWorker {
     fn handle_write(&mut self, wb: Vec<PeerBatch>) {
         if let Some(wal_writer) = &mut self.async_wal_writer {
             let old_file_off = wal_writer.file_off;
-            let (epoch_id, file_off, rotated) = wal_writer.write_batch(&wb).unwrap();
+            let (epoch_id, file_off, rotated) = wal_writer.write_batch(&wb, false).unwrap();
             if rotated {
                 // When rotated, the old file is already synced.
                 self.bytes_since_last_sync = 0;
@@ -337,19 +340,19 @@ impl ServiceWorker {
         }
     }
 
-    fn handle_flush(&mut self) {
+    fn handle_flush(&mut self, sender: NotifyOnDrop) {
         if self.is_lightweight_enabled() {
             // Send flush task to object storage worker.
             self.dfs_worker_handle
                 .as_ref()
                 .unwrap()
                 .task_sender
-                .send(ObjectStorageTask::Flush)
+                .send(ObjectStorageTask::Flush(sender))
                 .unwrap();
         }
     }
 
-    fn handle_rotate(&mut self, epoch_id: u32, cache_wb: bool) {
+    fn handle_rotate(&mut self, epoch_id: u32, cache_wb: bool, require_snapshot: bool) {
         if let Some(writer) = self.async_wal_writer.as_mut() {
             debug_assert_eq!(writer.epoch_id, epoch_id);
             let file_off = writer.file_off;
@@ -368,6 +371,7 @@ impl ServiceWorker {
             .send(CompactTask::Compact {
                 epoch_id,
                 compact_wb: self.compact_wb.take(),
+                require_snapshot,
             })
             .unwrap();
         let can_cache =
@@ -393,7 +397,8 @@ impl ServiceWorker {
         {
             // If force close, we skip flushing wal chunk and close task thread.
             if !force {
-                task_sender.send(ObjectStorageTask::Flush).unwrap();
+                let (tx, _) = tokio::sync::oneshot::channel();
+                task_sender.send(ObjectStorageTask::Flush(tx)).unwrap();
             }
             task_sender.send(ObjectStorageTask::Close).unwrap();
             handle.join().unwrap();

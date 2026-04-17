@@ -5,16 +5,16 @@ use std::{convert::TryFrom, iter, sync::Arc};
 use api_version::KvFormat;
 use fail::fail_point;
 use itertools::Itertools;
-use kvproto::coprocessor::KeyRange;
+use kvproto::{coprocessor::KeyRange, kvrpcpb};
 use protobuf::Message;
 use tidb_query_common::{
-    execute_stats::ExecSummary,
+    execute_stats::{BatchExecType, ExecSummary},
     metrics::*,
     storage::{IntervalRange, RegionStorageAccessor, Storage},
     Result,
 };
 use tidb_query_datatype::{
-    codec::table::IntHandle,
+    codec::table::{CommonHandle, IntHandle},
     expr::{EvalConfig, EvalContext, EvalWarnings},
     EvalType, FieldTypeAccessor,
 };
@@ -42,7 +42,10 @@ const BATCH_INITIAL_SIZE: usize = 32;
 // benchmarks.
 pub use tidb_query_expr::types::BATCH_MAX_SIZE;
 
-use crate::{index_lookup_executor::build_index_lookup_executor, interface::BatchExecuteResult};
+use crate::{
+    index_lookup_executor::{build_index_lookup_executor, BuildIndexLookUpExecutorOptions},
+    interface::BatchExecuteResult,
+};
 
 // TODO: Maybe there can be some better strategy. Needs benchmarks and tunes.
 const BATCH_GROW_FACTOR: usize = 2;
@@ -52,6 +55,88 @@ struct IntermediateOutputChannel {
     encode_type: EncodeType,
     output_offsets: Vec<u32>,
     schema: Vec<FieldType>,
+}
+
+#[derive(Default)]
+struct StreamingRuStats {
+    executor_inputs: kvrpcpb::ExecutorInputs,
+    executor_iterations: u64,
+}
+
+fn collect_executor_inputs_from_stats(
+    exec_stats: &ExecuteStats,
+    dest: &mut kvrpcpb::ExecutorInputs,
+) {
+    for (i, summary) in exec_stats.summary_per_executor.iter().enumerate() {
+        let rows = summary.num_produced_rows as u64;
+        if let Some(tp) = exec_stats.executor_types.get(i) {
+            match tp {
+                BatchExecType::IndexScan => {
+                    dest.set_tikv_coprocessor_executor_work_total_batch_index_scan(
+                        dest.get_tikv_coprocessor_executor_work_total_batch_index_scan() + rows,
+                    );
+                }
+                BatchExecType::TableScan => {
+                    dest.set_tikv_coprocessor_executor_work_total_batch_table_scan(
+                        dest.get_tikv_coprocessor_executor_work_total_batch_table_scan() + rows,
+                    );
+                }
+                BatchExecType::Selection => {
+                    dest.set_tikv_coprocessor_executor_work_total_batch_selection(
+                        dest.get_tikv_coprocessor_executor_work_total_batch_selection() + rows,
+                    );
+                }
+                BatchExecType::TopN => {
+                    dest.set_tikv_coprocessor_executor_work_total_batch_top_n(
+                        dest.get_tikv_coprocessor_executor_work_total_batch_top_n() + rows,
+                    );
+                }
+                BatchExecType::Limit => {
+                    dest.set_tikv_coprocessor_executor_work_total_batch_limit(
+                        dest.get_tikv_coprocessor_executor_work_total_batch_limit() + rows,
+                    );
+                }
+                BatchExecType::SimpleAggr => {
+                    dest.set_tikv_coprocessor_executor_work_total_batch_simple_aggr(
+                        dest.get_tikv_coprocessor_executor_work_total_batch_simple_aggr() + rows,
+                    );
+                }
+                BatchExecType::FastHashAggr => {
+                    dest.set_tikv_coprocessor_executor_work_total_batch_fast_hash_aggr(
+                        dest.get_tikv_coprocessor_executor_work_total_batch_fast_hash_aggr() + rows,
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+fn collect_executor_iterations_from_stats(exec_stats: &ExecuteStats) -> u64 {
+    exec_stats
+        .summary_per_executor
+        .iter()
+        .map(|summary| summary.num_iterations as u64)
+        .sum()
+}
+
+impl StreamingRuStats {
+    fn from_exec_stats(exec_stats: &ExecuteStats) -> Self {
+        let mut executor_inputs = kvrpcpb::ExecutorInputs::new();
+        collect_executor_inputs_from_stats(exec_stats, &mut executor_inputs);
+        let executor_iterations = collect_executor_iterations_from_stats(exec_stats);
+
+        Self {
+            executor_inputs,
+            executor_iterations,
+        }
+    }
+
+    fn write_to_ru_v2(self, ru_v2: &mut kvrpcpb::Ruv2, resp_bytes: u64) {
+        ru_v2.set_coprocessor_response_bytes(resp_bytes);
+        ru_v2.set_coprocessor_executor_iterations(self.executor_iterations);
+        ru_v2.set_executor_inputs(self.executor_inputs);
+    }
 }
 
 pub struct BatchExecutorsRunner<SS> {
@@ -103,6 +188,9 @@ pub struct BatchExecutorsRunner<SS> {
     /// It is None when BatchExecutorsRunner is created
     /// and will be set to Some by the inner code by demand
     reserved_intermediate_results: Option<Vec<Vec<BatchExecuteResult>>>,
+
+    /// Streaming RUV2 stats captured before `exec_stats` is cleared.
+    last_streaming_ru_stats: Option<StreamingRuStats>,
 }
 
 // We assign a dummy type `()` so that we can omit the type when calling
@@ -213,6 +301,43 @@ fn is_arrow_encodable<'a>(mut schema: impl Iterator<Item = &'a FieldType>) -> bo
     schema.all(|schema| EvalType::try_from(schema.as_accessor().tp()).is_ok())
 }
 
+#[inline]
+fn is_executor_under_parent_tp<'a>(
+    under_tp: ExecType,
+    mut executor: &'a tipb::Executor,
+    mut executor_index: usize,
+    mut left_executors: &'a [tipb::Executor],
+) -> Result<bool> {
+    while !left_executors.is_empty() {
+        let mut parent_idx = executor.get_parent_idx() as usize;
+        if parent_idx > 0 {
+            // parent_idx > 0 indicates the parent id is explicitly specified,
+            // otherwise `parent_idx == 0` means to use the next executor as parent.
+            if parent_idx <= executor_index || parent_idx > left_executors.len() + executor_index {
+                return Err(other_err!(
+                    "invalid parent index: {}, for executor with index: {}, executors len: {}",
+                    parent_idx,
+                    executor_index,
+                    left_executors.len() + executor_index + 1
+                ));
+            }
+
+            // set the parent index to the index in left_executors
+            parent_idx = parent_idx - executor_index - 1;
+        }
+
+        let parent = &left_executors[parent_idx];
+        if parent.get_tp() == under_tp {
+            return Ok(true);
+        }
+
+        executor = parent;
+        executor_index += parent_idx + 1;
+        left_executors = &left_executors[parent_idx + 1..];
+    }
+    Ok(false)
+}
+
 #[allow(clippy::explicit_counter_loop)]
 pub fn build_executors<S: Storage + 'static, F: KvFormat>(
     executor_descriptors: Vec<tipb::Executor>,
@@ -222,7 +347,10 @@ pub fn build_executors<S: Storage + 'static, F: KvFormat>(
     ranges: Vec<KeyRange>,
     config: Arc<EvalConfig>,
     snap: Option<kvengine::SnapAccess>,
-) -> Result<Box<dyn BatchExecutor<StorageStats = S::Statistics>>> {
+) -> Result<(
+    Box<dyn BatchExecutor<StorageStats = S::Statistics>>,
+    Vec<BatchExecType>,
+)> {
     let executors_len = executor_descriptors.len();
     let mut executor_descriptors = executor_descriptors.into_iter();
     let mut first_ed = executor_descriptors
@@ -230,6 +358,7 @@ pub fn build_executors<S: Storage + 'static, F: KvFormat>(
         .ok_or_else(|| other_err!("No executors"))?;
 
     let mut summary_slot_index = 0;
+    let mut exec_types = Vec::with_capacity(executors_len);
     // Limit executor use this flag to check if its src is table/index scan.
     // Performance enhancement for plan like: limit 1 -> table/index scan.
     let mut is_src_scan_executor = true;
@@ -238,6 +367,7 @@ pub fn build_executors<S: Storage + 'static, F: KvFormat>(
     {
         ExecType::TypeTableScan => {
             EXECUTOR_COUNT_METRICS.batch_table_scan.inc();
+            exec_types.push(BatchExecType::TableScan);
 
             let table_scan = first_ed.take_tbl_scan();
 
@@ -254,10 +384,22 @@ pub fn build_executors<S: Storage + 'static, F: KvFormat>(
         }
         ExecType::TypeIndexScan => {
             EXECUTOR_COUNT_METRICS.batch_index_scan.inc();
+            exec_types.push(BatchExecType::IndexScan);
 
             let mut descriptor = first_ed.take_idx_scan();
             let columns_info = descriptor.take_columns().into();
             let primary_column_ids_len = descriptor.take_primary_column_ids().len();
+            // If the table has a common handle and the index scan is under the
+            // IndexLookUp, we need to fill extra_common_handle_keys in the
+            // BatchExecuteResult which can be used by IndexLookUp.
+            let fill_extra_common_handles = primary_column_ids_len > 0
+                && is_executor_under_parent_tp(
+                    ExecType::TypeIndexLookUp,
+                    &first_ed,
+                    0,
+                    executor_descriptors.as_slice(),
+                )?;
+
             Box::new(
                 BatchIndexScanExecutor::<_, F>::new(
                     storage,
@@ -267,6 +409,7 @@ pub fn build_executors<S: Storage + 'static, F: KvFormat>(
                     primary_column_ids_len,
                     descriptor.get_desc(),
                     descriptor.get_unique(),
+                    fill_extra_common_handles,
                 )?
                 .collect_summary(summary_slot_index),
             )
@@ -292,6 +435,12 @@ pub fn build_executors<S: Storage + 'static, F: KvFormat>(
             if children.is_empty() {
                 children.reserve(next_parent_index - summary_slot_index);
             }
+            // Record the child executor type (e.g., TableScan child of IndexLookUp).
+            exec_types.push(match item.1.get_tp() {
+                ExecType::TypeTableScan => BatchExecType::TableScan,
+                ExecType::TypeIndexScan => BatchExecType::IndexScan,
+                _ => BatchExecType::Unknown,
+            });
             children.push(item);
             continue;
         }
@@ -301,6 +450,7 @@ pub fn build_executors<S: Storage + 'static, F: KvFormat>(
         executor = match ed.get_tp() {
             ExecType::TypeSelection => {
                 EXECUTOR_COUNT_METRICS.batch_selection.inc();
+                exec_types.push(BatchExecType::Selection);
 
                 Box::new(
                     BatchSelectionExecutor::new(
@@ -313,6 +463,7 @@ pub fn build_executors<S: Storage + 'static, F: KvFormat>(
             }
             ExecType::TypeProjection => {
                 EXECUTOR_COUNT_METRICS.batch_projection.inc();
+                exec_types.push(BatchExecType::Projection);
 
                 Box::new(
                     BatchProjectionExecutor::new(
@@ -327,6 +478,7 @@ pub fn build_executors<S: Storage + 'static, F: KvFormat>(
                 if ed.get_aggregation().get_group_by().is_empty() =>
             {
                 EXECUTOR_COUNT_METRICS.batch_simple_aggr.inc();
+                exec_types.push(BatchExecType::SimpleAggr);
 
                 Box::new(
                     BatchSimpleAggregationExecutor::new(
@@ -340,6 +492,7 @@ pub fn build_executors<S: Storage + 'static, F: KvFormat>(
             ExecType::TypeAggregation => {
                 if BatchFastHashAggregationExecutor::check_supported(ed.get_aggregation()).is_ok() {
                     EXECUTOR_COUNT_METRICS.batch_fast_hash_aggr.inc();
+                    exec_types.push(BatchExecType::FastHashAggr);
 
                     Box::new(
                         BatchFastHashAggregationExecutor::new(
@@ -352,6 +505,7 @@ pub fn build_executors<S: Storage + 'static, F: KvFormat>(
                     )
                 } else {
                     EXECUTOR_COUNT_METRICS.batch_slow_hash_aggr.inc();
+                    exec_types.push(BatchExecType::SlowHashAggr);
 
                     Box::new(
                         BatchSlowHashAggregationExecutor::new(
@@ -366,6 +520,7 @@ pub fn build_executors<S: Storage + 'static, F: KvFormat>(
             }
             ExecType::TypeStreamAgg => {
                 EXECUTOR_COUNT_METRICS.batch_stream_aggr.inc();
+                exec_types.push(BatchExecType::StreamAggr);
 
                 Box::new(
                     BatchStreamAggregationExecutor::new(
@@ -379,6 +534,7 @@ pub fn build_executors<S: Storage + 'static, F: KvFormat>(
             }
             ExecType::TypeLimit => {
                 EXECUTOR_COUNT_METRICS.batch_limit.inc();
+                exec_types.push(BatchExecType::Limit);
 
                 let mut d = ed.take_limit();
 
@@ -416,6 +572,7 @@ pub fn build_executors<S: Storage + 'static, F: KvFormat>(
             }
             ExecType::TypeTopN => {
                 EXECUTOR_COUNT_METRICS.batch_top_n.inc();
+                exec_types.push(BatchExecType::TopN);
 
                 let mut d = ed.take_top_n();
                 let order_bys = d.get_order_by().len();
@@ -458,6 +615,7 @@ pub fn build_executors<S: Storage + 'static, F: KvFormat>(
             }
             ExecType::TypeIndexLookUp => {
                 EXECUTOR_COUNT_METRICS.batch_index_lookup.inc();
+                exec_types.push(BatchExecType::IndexLookUp);
                 if children.len() != 1 {
                     return Err(other_err!(
                         "IndexLookUp should have one child executor, but got {}",
@@ -490,19 +648,25 @@ pub fn build_executors<S: Storage + 'static, F: KvFormat>(
                 }
 
                 let tbl_scan = child.take_tbl_scan();
-                if !tbl_scan.get_primary_column_ids().is_empty() {
-                    return Err(other_err!("Common handle is not supported in index lookup"));
+                let is_common_handle = !tbl_scan.get_primary_column_ids().is_empty();
+                let options = BuildIndexLookUpExecutorOptions {
+                    config: config.clone(),
+                    src: executor,
+                    index_lookup: ed.take_index_lookup(),
+                    tbl_scan,
+                    accessor: extra_storage_accessor.clone(),
+                    intermediate_channel_index: channel_ids[0],
+                    table_scan_child_index: summary_slot_index - 1,
+                };
+
+                if is_common_handle {
+                    let e = build_index_lookup_executor::<_, CommonHandle, F, _, _>(options)?
+                        .collect_summary(summary_slot_index);
+                    Box::new(e)
                 } else {
-                    let e = build_index_lookup_executor::<_, IntHandle, F>(
-                        config.clone(),
-                        executor,
-                        ed.take_index_lookup(),
-                        tbl_scan,
-                        extra_storage_accessor.clone(),
-                        channel_ids[0],
-                        summary_slot_index - 1,
-                    )?;
-                    Box::new(e.collect_summary(summary_slot_index))
+                    let e = build_index_lookup_executor::<_, IntHandle, F, _, _>(options)?
+                        .collect_summary(summary_slot_index);
+                    Box::new(e)
                 }
             }
             _ => {
@@ -539,7 +703,7 @@ pub fn build_executors<S: Storage + 'static, F: KvFormat>(
         is_src_scan_executor = false;
     }
 
-    Ok(executor)
+    Ok((executor, exec_types))
 }
 
 impl<SS: 'static> BatchExecutorsRunner<SS> {
@@ -561,7 +725,7 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
         config.paging_size = paging_size;
         let config = Arc::new(config);
         let intermediate_output_descriptors = req.take_intermediate_output_channels();
-        let out_most_executor = build_executors::<_, F>(
+        let (out_most_executor, executor_types) = build_executors::<_, F>(
             req.take_executors().into(),
             &intermediate_output_descriptors,
             storage,
@@ -597,7 +761,8 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
 
         let output_offsets = req.take_output_offsets();
         let encode_type = get_encode_type_with_check(out_most_executor.schema(), &output_offsets)?;
-        let exec_stats = ExecuteStats::new(executors_len);
+        let mut exec_stats = ExecuteStats::new(executors_len);
+        exec_stats.executor_types = executor_types;
         let intermediate_channels = if !intermediate_output_descriptors.is_empty() {
             let mut channels = Vec::with_capacity(intermediate_output_descriptors.len());
             for (idx, mut ch) in intermediate_output_descriptors.into_iter().enumerate() {
@@ -641,6 +806,7 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
             quota_limiter,
             intermediate_channels,
             reserved_intermediate_results: None,
+            last_streaming_ru_stats: None,
         })
     }
 
@@ -851,6 +1017,28 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
         }
     }
 
+    pub fn collect_executor_inputs(&self, dest: &mut kvrpcpb::ExecutorInputs) {
+        collect_executor_inputs_from_stats(&self.exec_stats, dest);
+    }
+
+    pub fn collect_executor_iterations(&self) -> u64 {
+        collect_executor_iterations_from_stats(&self.exec_stats)
+    }
+
+    pub fn take_streaming_ru_v2_metrics(
+        &mut self,
+        ru_v2: &mut kvrpcpb::Ruv2,
+        resp_bytes: u64,
+    ) -> bool {
+        match self.last_streaming_ru_stats.take() {
+            Some(stats) => {
+                stats.write_to_ru_v2(ru_v2, resp_bytes);
+                true
+            }
+            None => false,
+        }
+    }
+
     #[inline]
     fn consume_and_encode_intermediate_results(
         &mut self,
@@ -959,6 +1147,7 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
     ) -> Result<StreamResponse> {
         self.out_most_executor
             .collect_exec_stats(&mut self.exec_stats);
+        self.last_streaming_ru_stats = Some(StreamingRuStats::from_exec_stats(&self.exec_stats));
 
         let mut s_resp = StreamResponse::default();
         s_resp.set_data(box_try!(chunk.write_to_bytes()));
@@ -1280,6 +1469,35 @@ mod tests {
     }
 
     #[test]
+    fn test_streaming_ru_stats_survive_exec_stats_clear() {
+        let mut runner = build_simple_runner_for_test();
+        runner.exec_stats.summary_per_executor[0] = ExecSummary {
+            time_processed_ns: 0,
+            num_produced_rows: 7,
+            num_iterations: 3,
+        };
+        runner.exec_stats.executor_types = vec![BatchExecType::TableScan];
+
+        let _ = runner
+            .make_stream_response(Chunk::default(), EvalWarnings::default())
+            .unwrap();
+
+        assert_eq!(runner.collect_executor_iterations(), 0);
+
+        let mut ru_v2 = kvrpcpb::Ruv2::default();
+        assert!(runner.take_streaming_ru_v2_metrics(&mut ru_v2, 123));
+        assert_eq!(ru_v2.get_coprocessor_response_bytes(), 123);
+        assert_eq!(ru_v2.get_coprocessor_executor_iterations(), 3);
+        assert_eq!(
+            ru_v2
+                .get_executor_inputs()
+                .get_tikv_coprocessor_executor_work_total_batch_table_scan(),
+            7
+        );
+        assert!(!runner.take_streaming_ru_v2_metrics(&mut ru_v2, 123));
+    }
+
+    #[test]
     fn test_build_index_lookup_executors() {
         let index_columns = vec![
             column_with_type(2, FieldTypeTp::String),
@@ -1331,7 +1549,7 @@ mod tests {
             descriptors: Vec<Executor>,
             intermediate_output_channels: &[tipb::IntermediateOutputChannel],
         ) -> Result<Box<dyn BatchExecutor<StorageStats = ()>>> {
-            build_executors::<_, ApiV1>(
+            let (executor, _types) = build_executors::<_, ApiV1>(
                 descriptors,
                 intermediate_output_channels,
                 MockStorage(Region::default(), vec![]),
@@ -1339,7 +1557,8 @@ mod tests {
                 vec![],
                 Arc::new(cfg.clone()),
                 None,
-            )
+            )?;
+            Ok(executor)
         }
 
         let mut executor =
@@ -2114,6 +2333,84 @@ mod tests {
             chunks[2].clone(),
             &field_types,
             encode_type,
+        );
+    }
+
+    #[test]
+    fn test_is_executor_under_parent_tp() {
+        fn new_executor(tp: ExecType, parent_idx: u32) -> Executor {
+            let mut exec = Executor::default();
+            exec.set_tp(tp);
+            exec.set_parent_idx(parent_idx);
+            exec
+        }
+
+        let executors = vec![
+            new_executor(ExecType::TypeIndexScan, 0),
+            new_executor(ExecType::TypeSelection, 0),
+            new_executor(ExecType::TypeLimit, 5),
+            new_executor(ExecType::TypeTableScan, 0),
+            new_executor(ExecType::TypeAggregation, 0),
+            new_executor(ExecType::TypeIndexLookUp, 0),
+            new_executor(ExecType::TypeLimit, 0),
+        ];
+
+        let test_executor_with_index = |idx: usize, expect: bool| {
+            assert_eq!(
+                expect,
+                is_executor_under_parent_tp(
+                    ExecType::TypeIndexLookUp,
+                    &executors[idx],
+                    idx,
+                    &executors[idx + 1..]
+                )
+                .unwrap()
+            )
+        };
+
+        test_executor_with_index(0, true);
+        test_executor_with_index(1, true);
+        test_executor_with_index(2, true);
+        test_executor_with_index(3, true);
+        test_executor_with_index(4, true);
+        test_executor_with_index(5, false);
+        test_executor_with_index(6, false);
+
+        // invalid case 1
+        let executors = vec![
+            new_executor(ExecType::TypeIndexScan, 2),
+            new_executor(ExecType::TypeSelection, 0),
+        ];
+        let err = is_executor_under_parent_tp(
+            ExecType::TypeIndexLookUp,
+            &executors[0],
+            0,
+            &executors[1..],
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("invalid parent index: 2, for executor with index: 0, executors len: 2")
+        );
+
+        // invalid case 2
+        let executors = vec![
+            new_executor(ExecType::TypeIndexScan, 0),
+            new_executor(ExecType::TypeSelection, 0),
+            new_executor(ExecType::TypeLimit, 0),
+            new_executor(ExecType::TypeTableScan, 3),
+            new_executor(ExecType::TypeIndexLookUp, 0),
+        ];
+        let err = is_executor_under_parent_tp(
+            ExecType::TypeIndexLookUp,
+            &executors[0],
+            0,
+            &executors[1..],
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("invalid parent index: 3, for executor with index: 3, executors len: 5")
         );
     }
 }

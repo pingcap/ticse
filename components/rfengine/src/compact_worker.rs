@@ -33,6 +33,7 @@ use rfenginepb::{
 use slog_global::*;
 use tikv_util::{
     backoff,
+    errors::Context as _,
     mpsc::{Receiver, Sender},
     sys::thread::StdThreadBuildWrapper,
     time::Instant,
@@ -156,7 +157,8 @@ impl CompactWorker {
                 CompactTask::Compact {
                     epoch_id,
                     compact_wb,
-                } => self.handle_compact(epoch_id, compact_wb),
+                    require_snapshot: take_snapshot,
+                } => self.handle_compact(epoch_id, compact_wb, take_snapshot),
                 CompactTask::HeavyBackup(task) => self.handle_heavy_backup(task),
                 CompactTask::Snapshot => {
                     self.handle_snapshot();
@@ -212,7 +214,12 @@ impl CompactWorker {
         }
     }
 
-    fn handle_compact(&mut self, epoch_id: u32, compact_wb: Option<WriteBatch>) {
+    fn handle_compact(
+        &mut self,
+        epoch_id: u32,
+        compact_wb: Option<WriteBatch>,
+        take_snapshot: bool,
+    ) {
         info!("handle compact {}", epoch_id);
         let has_wb = compact_wb.is_some();
         if let Err(err) = self.compact(epoch_id, compact_wb) {
@@ -228,7 +235,7 @@ impl CompactWorker {
             self.pending_compact_wb_count.fetch_sub(1, Ordering::SeqCst);
         }
 
-        if self.manifest.should_snapshot() {
+        if self.manifest.should_snapshot() || take_snapshot {
             self.handle_snapshot();
         }
     }
@@ -326,9 +333,13 @@ impl CompactWorker {
             change_set.mut_peers().push(peer_meta_pb);
         }
         self.sync_files();
-        let _ = file_system::sync_dir(self.dir.as_path());
 
+        fail::fail_point!("rfengine::compact_before_sync_dir");
+
+        file_system::sync_dir(self.dir.as_path()).ctx("compact_sync_dir")?;
         self.manifest.handle_compaction(change_set)?;
+
+        fail::fail_point!("rfengine::compact_after_manifest_persist");
 
         // Update the peer_rlog_files that is shared with rfengine core.
         self.peer_rlog_files
@@ -1041,6 +1052,9 @@ pub(crate) enum CompactTask {
         epoch_id: u32,
         // cache write batch for compact.
         compact_wb: Option<WriteBatch>,
+        // Normally, a snapshot will be taken and uploaded to DFS every `EPOCH_SNAPSHOT_LEN`
+        // epoches. When this set, will upload a snapshot immediately.
+        require_snapshot: bool,
     },
     HeavyBackup(BackupTask),
     Close,
@@ -1559,15 +1573,14 @@ mod tests {
 
         // 3. open RfEngine with restored dir.
         let wal_size = 4 * 1024 * 1024;
-        let cfg = RfEngineConfig::new(wal_size);
+        let mut cfg = RfEngineConfig::new(wal_size);
+        cfg.batch_compression_threshold = tikv_util::config::ReadableSize(1024);
         // Hack wal file to let RfEngine::open pass.
         let mut wal_writer = WalWriter::new(
             tmp_path2,
-            wal_size,
-            1024,
+            &cfg,
             AtomicU32::new(cs.epoch_id + 1).into(),
             WriterType::Sync,
-            cfg.write_throttle_duration.0,
         );
         wal_writer.open_file(cs.epoch_id + 1, 0).unwrap();
         // checksum inner should succeeds.

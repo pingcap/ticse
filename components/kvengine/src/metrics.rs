@@ -35,14 +35,14 @@ pub fn flush_engine_properties(kv_engine: &Engine, _name: &str) {
         partial_ln_count,
         cf_level_files: cf_level_num_files,
         cf_level_sizes: cf_level_total_sizes,
-        index_size,
+        cf_index_sizes,
         in_mem_index_size: _, // Exported by PdRunner::handle_store_heartbeat
-        filter_size,
+        cf_filter_sizes,
         in_mem_filter_size: _, // Exported by PdRunner::handle_store_heartbeat
-        open_files,
+        cf_open_files,
         max_ts,
-        entries,
-        old_entries,
+        cf_entries,
+        cf_old_entries,
         tombs,
         kv_size,
         txn_file_locks,
@@ -89,12 +89,24 @@ pub fn flush_engine_properties(kv_engine: &Engine, _name: &str) {
                 .set(*total_size as i64);
         }
     }
-    ENGINE_INDEX_SIZE.set(index_size as i64);
-    ENGINE_FILTER_SIZE.set(filter_size as i64);
-    ENGINE_OPEN_FILES.set(open_files);
+    for cf in 0..NUM_CFS {
+        ENGINE_INDEX_SIZE
+            .with_label_values(&[CF_NAMES[cf]])
+            .set(cf_index_sizes[cf] as i64);
+        ENGINE_FILTER_SIZE
+            .with_label_values(&[CF_NAMES[cf]])
+            .set(cf_filter_sizes[cf] as i64);
+        ENGINE_OPEN_FILES
+            .with_label_values(&[CF_NAMES[cf]])
+            .set(cf_open_files[cf]);
+        ENGINE_ENTRIES
+            .with_label_values(&[CF_NAMES[cf]])
+            .set(cf_entries[cf] as i64);
+        ENGINE_OLD_ENTRIES
+            .with_label_values(&[CF_NAMES[cf]])
+            .set(cf_old_entries[cf] as i64);
+    }
     ENGINE_MAX_TS.set(max_ts as i64);
-    ENGINE_ENTRIES.set(entries as i64);
-    ENGINE_OLD_ENTRIES.set(old_entries as i64);
     ENGINE_TOMBSTONES.set(tombs as i64);
     ENGINE_KV_SIZE.set(kv_size as i64);
     ENGINE_TXN_FILE_LOCKS.set(txn_file_locks as i64);
@@ -155,6 +167,15 @@ make_auto_flush_static_metric! {
     }
     pub struct SeekDurationVec: LocalHistogram {
         "type" => SeekType,
+    }
+
+    pub label_enum SSTCryptType {
+        encrypt_data_blocks,
+        decrypt_data_block,
+    }
+
+    pub struct SSTCryptDurationVec: LocalHistogram {
+        "type" => SSTCryptType,
     }
 }
 
@@ -258,24 +279,40 @@ lazy_static! {
         &["cf", "level"]
     )
     .unwrap();
-    pub static ref ENGINE_INDEX_SIZE: IntGauge =
-        register_int_gauge!("kv_engine_index_size_bytes", "Total index size in bytes",).unwrap();
-    pub static ref ENGINE_FILTER_SIZE: IntGauge =
-        register_int_gauge!("kv_engine_filter_size_bytes", "Total filter size in bytes",).unwrap();
+    pub static ref ENGINE_INDEX_SIZE: IntGaugeVec = register_int_gauge_vec!(
+        "kv_engine_index_size_bytes",
+        "Total index size in bytes",
+        &["cf"],
+    )
+    .unwrap();
+    pub static ref ENGINE_FILTER_SIZE: IntGaugeVec = register_int_gauge_vec!(
+        "kv_engine_filter_size_bytes",
+        "Total filter size in bytes",
+        &["cf"],
+    )
+    .unwrap();
     pub static ref ENGINE_MAX_TS: IntGauge = register_int_gauge!(
         "kv_engine_max_ts",
         "Maximum timestamp for PiTR completion check",
     )
     .unwrap();
-    pub static ref ENGINE_ENTRIES: IntGauge =
-        register_int_gauge!("kv_engine_entries", "Total number of entries in the engine",).unwrap();
-    pub static ref ENGINE_OLD_ENTRIES: IntGauge = register_int_gauge!(
-        "kv_engine_old_entries",
-        "Number of old entries in the engine",
+    pub static ref ENGINE_ENTRIES: IntGaugeVec = register_int_gauge_vec!(
+        "kv_engine_entries",
+        "Total number of entries in the engine",
+        &["cf"],
     )
     .unwrap();
-    pub static ref ENGINE_TOMBSTONES: IntGauge =
-        register_int_gauge!("kv_engine_tombstones", "Number of tombstones in the engine",).unwrap();
+    pub static ref ENGINE_OLD_ENTRIES: IntGaugeVec = register_int_gauge_vec!(
+        "kv_engine_old_entries",
+        "Number of old entries in the engine",
+        &["cf"],
+    )
+    .unwrap();
+    pub static ref ENGINE_TOMBSTONES: IntGauge = register_int_gauge!(
+        "kv_engine_tombstones",
+        "Number of tombstones of Write CF in the engine",
+    )
+    .unwrap();
     pub static ref ENGINE_KV_SIZE: IntGauge =
         register_int_gauge!("kv_engine_kv_size_bytes", "Total KV size in bytes",).unwrap();
     pub static ref ENGINE_TXN_FILE_LOCKS: IntGauge = register_int_gauge!(
@@ -356,8 +393,12 @@ lazy_static! {
         &["level"]
     )
     .unwrap();
-    pub static ref ENGINE_OPEN_FILES: IntGauge =
-        register_int_gauge!("kv_engine_open_files", "kv engine open files",).unwrap();
+    pub static ref ENGINE_OPEN_FILES: IntGaugeVec = register_int_gauge_vec!(
+        "kv_engine_open_files",
+        "kv engine open files",
+        &["cf"],
+    )
+    .unwrap();
     pub static ref ENGINE_LOAD_TABLE_FILES_ERROR: IntCounterVec = register_int_counter_vec!(
         "kv_engine_load_table_files_error",
         "Total number of kv engine load table files error",
@@ -467,6 +508,16 @@ lazy_static! {
         "kv_engine_prepare_use_local_file",
         "Total number local file hit during preparing changeset"
     ).unwrap();
+
+    pub static ref ENGINE_SST_CRYPT_DURATION_VEC: HistogramVec = register_histogram_vec!(
+        "kv_engine_sst_crypt_duration_seconds",
+        "Bucketed histogram of KV Engine SST encryption/decryption duration",
+        &["type"],
+        exponential_buckets(0.00005, 1.8, 26).unwrap()
+    ).unwrap();
+
+    pub static ref ENGINE_SST_CRYPT_DURATION_STATIC: SSTCryptDurationVec =
+        auto_flush_from!(ENGINE_SST_CRYPT_DURATION_VEC, SSTCryptDurationVec);
 }
 
 pub(crate) fn elapsed_secs(t: Instant) -> f64 {

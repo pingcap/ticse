@@ -25,19 +25,24 @@ use native_br::{
     backup_worker,
     backup_worker::BackupWorker,
     common::get_all_incremental_backups,
-    restore,
+    restore, restore_keyspace,
     restore_keyspace::{
-        restore_keyspace_with_cfg, ReportRestoreStepTrait, RestoreStep, RestoredKeyspace,
+        restore_keyspace_with_cfg, ObjectCache, ReportRestoreStepTrait, RestoreStep,
+        RestoredKeyspace,
     },
 };
 use pd_client::{pd_control::PdControl, PdClient};
 use serde::Deserialize;
 use tikv::storage::mvcc::TimeStamp;
 use tikv_util::{
-    config::ReadableDuration, debug, error, errors::Context as _, info, time::Instant, warn,
-    HandyRwLock,
+    config::{AbsoluteOrPercentSize, ReadableDuration, ReadableSize},
+    debug, error,
+    errors::Context as _,
+    info,
+    sys::SysQuota,
+    time::{Instant, Limiter},
+    warn, AsyncSafeRuntime, HandyRwLock,
 };
-use tokio::runtime::Runtime;
 
 use crate::{
     common::{get_param, make_json_response, make_response},
@@ -287,12 +292,15 @@ pub(crate) async fn handle_restore_keyspace(
                 "{} request to PUT restore_keyspace, restore_id {}, backup {:?}",
                 keyspace_tag, restore_id, backup
             );
+            let max_throughput = get_param::<ReadableSize>(&query_pairs, "max_throughput")
+                .unwrap_or(ReadableSize(0));
             match manager.restore_keyspace(
                 restore_id,
                 source_keyspace,
                 target_keyspace.clone(),
                 backup.clone(),
                 restore_type,
+                max_throughput,
             ) {
                 Ok(true) => {
                     info!(
@@ -639,6 +647,7 @@ impl RestoreProgressReporter {
             RestoreStep::SplitRegions => (55, "split regions"),
             RestoreStep::AlignRegions => (60, "align regions"),
             RestoreStep::RestoreSnapshotsToServers => (65, "restore snapshots to servers"),
+            RestoreStep::RestoreSnapshotsFinished => (85, "restore snapshots finished"),
             RestoreStep::RetainSstFiles => (85, "retain files"),
             RestoreStep::Finalize => (90, "finalize"), // Wait for ClusterCR become normal.
         }
@@ -672,15 +681,114 @@ pub(crate) struct BrContext {
     pub pd_client: Arc<dyn PdClient>,
     pub data_dir: PathBuf,
     pub s3fs: Arc<S3Fs>,
-    pub runtime: Arc<Runtime>,
+    // Native BR restore tasks run on detached std::threads. Keep an owned
+    // runtime ref so the worker thread pool is not shut down while they still
+    // call `block_on` / `spawn` through this context.
+    pub runtime: Arc<AsyncSafeRuntime>,
     pub restore_tasks: RwLock<TasksMap>,
     pub keyspace_tasks: RwLock<KeyspacesMap>,
     pub backup_worker: BackupWorker,
 
     pub v1x_tasks: RwLock<HashMap<u64, v1x::Task>>,
+    // This was used in cloud-engine.
+    // It may be useful in the future.
+    #[allow(dead_code)]
+    restore_concurrency: usize,
+    object_cache: Option<ObjectCache>,
+    /// Global/shared rate limiter token bucket for native_br operations.
+    ///
+    /// Selection rules (mutually exclusive, NOT hierarchical):
+    /// - If per-request `max_throughput > 0`, the request uses an independent
+    ///   token bucket (does not consume this global bucket).
+    /// - If per-request `max_throughput == 0`, the request follows this global
+    ///   shared bucket (if enabled).
+    ///
+    /// Speed is set to `f64::INFINITY` when disabled (zero overhead).
+    global_limiter: Limiter,
 }
 
 impl BrContext {
+    fn make_byte_limiter(
+        &self,
+        max_throughput: ReadableSize,
+        source: &'static str,
+        request_id: u64,
+    ) -> Option<native_br::limiter::ByteLimiter> {
+        if max_throughput.0 > 0 {
+            info!(
+                "native_br: create per-request {} limiter: {:.1} MiB/s, request_id: {}",
+                source,
+                max_throughput.as_mb_f64(),
+                request_id,
+            );
+            Some(native_br::limiter::ByteLimiter::new(
+                max_throughput.0,
+                source,
+                request_id,
+            ))
+        } else {
+            let speed = self.global_limiter.speed_limit();
+            if speed.is_finite() {
+                info!(
+                    "native_br: create shared {} limiter: {:.1} MiB/s, request_id: {}",
+                    source,
+                    speed / (1024.0 * 1024.0),
+                    request_id,
+                );
+                Some(native_br::limiter::ByteLimiter::from_limiter(
+                    self.global_limiter.clone(),
+                    source,
+                    request_id,
+                ))
+            } else {
+                None
+            }
+        }
+    }
+
+    fn make_throughput_limiter(
+        &self,
+        rate_cfg: &native_br::limiter::RateLimitConfig,
+        max_throughput: ReadableSize,
+        request_id: u64,
+    ) -> Option<Arc<native_br::limiter::ThroughputLimiter>> {
+        let byte_limiter = self.make_byte_limiter(max_throughput, "restore", request_id)?;
+        match native_br::limiter::ThroughputLimiter::with_byte_limiter(
+            byte_limiter,
+            rate_cfg,
+            self.pd_client.clone(),
+            self.runtime.handle().clone(),
+        ) {
+            Ok(limiter) => Some(Arc::new(limiter)),
+            Err(e) => {
+                error!("native_br: failed to create throughput limiter: {:?}", e);
+                None
+            }
+        }
+    }
+
+    fn update_global_limiter(&self, rate_cfg: &native_br::limiter::RateLimitConfig) {
+        let new_speed = if rate_cfg.enable && rate_cfg.max_throughput.0 > 0 {
+            rate_cfg.max_throughput.0 as f64
+        } else {
+            if rate_cfg.enable && rate_cfg.max_throughput.0 == 0 {
+                warn!(
+                    "native_br: restore_rate_limit.enable=true but max_throughput=0, treating as disabled"
+                );
+            }
+            f64::INFINITY
+        };
+        let old_speed = self.global_limiter.speed_limit();
+        if new_speed != old_speed {
+            info!(
+                "native_br: update global rate limiter: {:.1} -> {:.1} MiB/s",
+                old_speed / (1024.0 * 1024.0),
+                new_speed / (1024.0 * 1024.0),
+            );
+            self.global_limiter.set_speed_limit(new_speed);
+        }
+    }
+
     // Return false if the state is falling back.
     fn change_restore_state(
         &self,
@@ -761,6 +869,8 @@ impl BrContext {
         restore_source: RestoreSource,
         restore_type: RestoreType,
         progress_reporter: Arc<RestoreProgressReporter>,
+        max_throughput: ReadableSize,
+        restore_id: u64,
     ) -> Result<RestoredKeyspace> {
         // Instant backup must be performed before every restore.
         // Otherwise the data from previous backup to now will be lost, and can not be
@@ -794,6 +904,12 @@ impl BrContext {
             ),
         };
 
+        let limiter = self.make_throughput_limiter(
+            &config.native_br.restore_rate_limit,
+            max_throughput,
+            restore_id,
+        );
+
         Ok(restore_keyspace_with_cfg(
             config.to_restore_config(),
             keyspace_name,
@@ -805,6 +921,8 @@ impl BrContext {
             &self.runtime,
             truncate_ts,
             progress_reporter,
+            self.object_cache.clone(),
+            limiter,
         )?)
     }
 
@@ -816,6 +934,7 @@ impl BrContext {
         target_keyspace_name: String,
         restore_source: RestoreSource,
         restore_type: RestoreType,
+        max_throughput: ReadableSize,
     ) -> Result<()> {
         let ob_start_time = Instant::now();
 
@@ -838,6 +957,8 @@ impl BrContext {
             restore_source,
             restore_type,
             progress_reporter.clone(),
+            max_throughput,
+            restore_id,
         ) {
             Ok(ret) => {
                 NATIVE_BR_COUNTER_VEC
@@ -989,6 +1110,8 @@ pub struct NativeBrConfig {
     pub instant_backup_timeout: ReadableDuration,
     /// Interval for periodic backup. `0s` to disable periodic backup.
     pub backup_interval: ReadableDuration,
+    /// Interval for gathering backup requests as a batch.
+    pub backup_batch_interval: ReadableDuration,
     /// Delay before perform backup. Also used as the switch for passing
     /// `backup_ts` to rfengine during backup.
     pub backup_delay: ReadableDuration,
@@ -1004,8 +1127,24 @@ pub struct NativeBrConfig {
     /// restore.
     pub restore_tolerate_err: bool,
 
+    pub restore_store_concurrency: usize,
+    pub restore_concurrency_per_core: f64,
+    pub restore_object_cache_capacity: AbsoluteOrPercentSize,
+    pub restore_cache_for_decompressed_wal_chunks: bool,
+    pub wal_chunk_target_file_size: ReadableSize,
+
     /// See `RestoreConfig::lower_memory`.
     pub lower_memory: bool,
+
+    /// Default/global rate limit shared across all native_br operations
+    /// (restore/copy/unpack).
+    ///
+    /// Selection rules (mutually exclusive, NOT hierarchical):
+    /// - If per-request `max_throughput > 0`, the request uses an independent
+    ///   token bucket (does not consume this global bucket).
+    /// - If per-request `max_throughput == 0`, the request follows this global
+    ///   shared bucket (if enabled).
+    pub restore_rate_limit: native_br::limiter::RateLimitConfig,
 }
 
 impl Default for NativeBrConfig {
@@ -1020,6 +1159,7 @@ impl Default for NativeBrConfig {
             restore_coarse_split_regions_factor: 64,
             instant_backup_timeout: backup_worker::DEFAULT_TIMEOUT_INSTANT_BACKUP,
             backup_interval: ReadableDuration::ZERO,
+            backup_batch_interval: ReadableDuration::secs(5),
             backup_delay: ReadableDuration::ZERO,
             backup_ts_wait_timeout: backup::BACKUP_TS_WAIT_TIMEOUT_DEFAULT,
             backup_ts_ttl: backup::BACKUP_TS_TTL_DEFAULT,
@@ -1027,7 +1167,13 @@ impl Default for NativeBrConfig {
             backup_skip_keyspace_meta: false,
             backup_tolerate_err: false,
             restore_tolerate_err: false,
+            restore_store_concurrency: restore_keyspace::RESTORE_RFENGINE_CONCURRENCY,
+            restore_concurrency_per_core: 1.0,
+            restore_object_cache_capacity: 0.into(),
+            restore_cache_for_decompressed_wal_chunks: false,
+            wal_chunk_target_file_size: ReadableSize::mb(64),
             lower_memory: false,
+            restore_rate_limit: native_br::limiter::RateLimitConfig::default(),
         }
     }
 }
@@ -1043,6 +1189,14 @@ impl NativeBrConfig {
 
         Ok(())
     }
+
+    fn object_cache_average_item_size(&self) -> u64 {
+        if self.restore_cache_for_decompressed_wal_chunks {
+            self.wal_chunk_target_file_size.0
+        } else {
+            self.wal_chunk_target_file_size.0 / 3
+        }
+    }
 }
 
 pub(crate) struct NativeBrManager {
@@ -1052,7 +1206,7 @@ pub(crate) struct NativeBrManager {
 
 impl NativeBrManager {
     pub(crate) fn new(
-        runtime: Arc<Runtime>,
+        runtime: Arc<AsyncSafeRuntime>,
         pd_client: Arc<dyn PdClient>,
         s3fs: Arc<S3Fs>,
         data_dir: PathBuf,
@@ -1063,7 +1217,42 @@ impl NativeBrManager {
             backup_config,
             pd_client.clone(),
             config.native_br.backup_interval.0,
+            config.native_br.backup_batch_interval.0,
         );
+        let restore_concurrency = std::cmp::max(
+            (SysQuota::cpu_cores_quota() * config.native_br.restore_concurrency_per_core) as usize,
+            2,
+        );
+        info!(
+            "native_br: restore concurrency limit: {}",
+            restore_concurrency
+        );
+        let object_cache_capacity = config
+            .native_br
+            .restore_object_cache_capacity
+            .as_memory_size();
+        let object_cache = (object_cache_capacity > 0).then(|| {
+            info!("native_br: create object cache"; "capacity" => object_cache_capacity);
+            ObjectCache::new(
+                object_cache_capacity,
+                config.native_br.object_cache_average_item_size(),
+            )
+        });
+        let global_limiter = {
+            let rate_cfg = &config.native_br.restore_rate_limit;
+            let speed = if rate_cfg.enable && rate_cfg.max_throughput.0 > 0 {
+                info!(
+                    "native_br: global rate limiter enabled: {:.1} MiB/s",
+                    rate_cfg.max_throughput.as_mb_f64()
+                );
+                rate_cfg.max_throughput.0 as f64
+            } else {
+                f64::INFINITY
+            };
+            <Limiter>::builder(speed)
+                .refill(Duration::from_millis(10))
+                .build()
+        };
         let mut context = BrContext {
             pd_client,
             s3fs,
@@ -1074,6 +1263,9 @@ impl NativeBrManager {
             backup_worker,
 
             v1x_tasks: Default::default(),
+            restore_concurrency,
+            object_cache,
+            global_limiter,
         };
         if let Err(err) = context.init() {
             warn!("BR context init failed: {:?}", err);
@@ -1091,6 +1283,8 @@ impl NativeBrManager {
                 "Update native br config from {:?} to {:?}",
                 ori_config.native_br, config
             );
+            self.context
+                .update_global_limiter(&config.restore_rate_limit);
             ori_config.native_br = config;
         }
     }
@@ -1125,6 +1319,7 @@ impl NativeBrManager {
         target_keyspace_name: String,
         restore_source: RestoreSource,
         restore_type: RestoreType,
+        max_throughput: ReadableSize,
     ) -> Result<bool> {
         if self.get_not_final_task_count() >= MAX_RESTORE_CONCURRENCY {
             return Err(Error::ReachConcurrencyLimit(MAX_RESTORE_CONCURRENCY));
@@ -1148,6 +1343,7 @@ impl NativeBrManager {
                     target_keyspace_name,
                     restore_source,
                     restore_type,
+                    max_throughput,
                 )
             });
             Ok(true)
@@ -1269,7 +1465,7 @@ pub mod v1x {
     use kvengine::dfs::{DFSConfig, S3Fs};
     use native_br::{
         backup::IncrementalBackupFile,
-        common::get_all_incremental_backups,
+        common::{get_all_incremental_backups, send_request_to_store},
         packing::{
             offline_pd::OfflinePd, CopyPackedRun, CopyStep, MigratePackEnv, PackBackupStep,
             PackConfig, PackContext, ReportCopyStepTrait, ReportPackBackupStepTrait,
@@ -1277,7 +1473,7 @@ pub mod v1x {
         },
         restore_keyspace::{self, load_norm_backup_meta, ReportRestoreStepTrait, RestoreStep},
     };
-    use pd_client::pd_control::PdControl;
+    use pd_client::{pd_control::PdControl, PdClient};
     use serde::{
         de::{
             value::{MapDeserializer, StrDeserializer},
@@ -1287,7 +1483,7 @@ pub mod v1x {
     };
     use serde_json::json;
     use tikv::storage::mvcc::TimeStamp;
-    use tikv_util::{defer, info, warn, HandyRwLock};
+    use tikv_util::{box_err, config::ReadableSize, defer, info, warn, HandyRwLock};
     use tokio::task::spawn_blocking;
 
     use crate::{
@@ -1572,6 +1768,14 @@ pub mod v1x {
         pub keyspaces: Vec<KeyspaceBackupInfo>,
     }
 
+    #[derive(Debug, Default, Serialize, Deserialize)]
+    pub struct FlushResult {}
+
+    #[derive(Debug, Serialize, Deserialize)]
+    pub struct CreateLightweightBackupResponse {
+        pub backup_name: String,
+    }
+
     #[derive(Serialize, Deserialize, Clone, Debug)]
     #[serde(tag = "state")]
     pub enum TaskState {
@@ -1672,7 +1876,7 @@ pub mod v1x {
         }
     }
 
-    #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+    #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
     #[serde(tag = "type")]
     pub enum TaskRequest {
         PackBackup(CreatePackBackupRequest),
@@ -1720,6 +1924,10 @@ pub mod v1x {
                 reporter.report_step(CopyStep::FetchMeta);
                 let mig_env =
                     MigratePackEnv::load_exotic(Arc::clone(&s3fs), &req.exotic_backup).await?;
+                let mig_env = match br_cx.make_byte_limiter(req.max_throughput, "copy", req.id) {
+                    Some(bl) => mig_env.with_byte_limiter(Arc::new(bl)),
+                    None => mig_env,
+                };
                 let mut copy_run = CopyPackedRun::new(mig_env, &req.copy_to, reporter.clone());
                 let res = copy_run.execute().await?;
                 Result::Ok(res)
@@ -1743,6 +1951,10 @@ pub mod v1x {
                     .map(|t| TimeStamp::compose(t.naive_utc().timestamp_millis() as _, 0));
 
                 let mig_env = MigratePackEnv::load_exotic(s3fs.clone(), &req.exotic_backup).await?;
+                let mig_env = match br_cx.make_byte_limiter(req.max_throughput, "unpack", req.id) {
+                    Some(bl) => mig_env.with_byte_limiter(Arc::new(bl)),
+                    None => mig_env,
+                };
                 let packed_keyspace_id = mig_env.get_packed_backup().keyspace_id;
                 let packed_keyspace_name = mig_env.get_packed_backup().keyspace_name.clone();
                 let packed_cluster_id = mig_env.get_packed_backup().cluster_id;
@@ -1761,6 +1973,11 @@ pub mod v1x {
                     cx: br_cx.clone(),
                     id: req.id,
                 });
+                let limiter = br_cx.make_throughput_limiter(
+                    &cfg.native_br.restore_rate_limit,
+                    req.max_throughput,
+                    req.id,
+                );
                 let mut run = UnpackRun::new(mig_env, pd_cli.clone(), reporter.clone());
                 let target = run.execute().await?;
                 let mut restore_cfg = cfg.to_restore_config();
@@ -1775,6 +1992,7 @@ pub mod v1x {
                     .backup_worker
                     .instant_backup_with_retry(cfg.native_br.instant_backup_timeout.0)
                     .await?;
+                let object_cache = br_cx.object_cache.clone();
                 let restored = spawn_blocking(move || {
                     restore_keyspace::restore_keyspace(
                         packed_keyspace_id,
@@ -1786,8 +2004,10 @@ pub mod v1x {
                         pd_cli,
                         Some(pd_control),
                         &br_cx.runtime,
-                        None,
+                        truncate_ts.map(|v| v.into_inner()),
                         reporter,
+                        object_cache,
+                        limiter,
                     )
                 })
                 .await
@@ -1812,6 +2032,7 @@ pub mod v1x {
         async fn run_create_pack_backup(br: Arc<NativeBrManager>, req: CreatePackBackupRequest) {
             let cfg = br.config.rl().clone();
             let br_cx = &br.context;
+            let obj_cache = br_cx.object_cache.clone();
             let mut pcfg = PackConfig::default();
             pcfg.offline = true;
             pcfg.dfs = cfg.dfs;
@@ -1831,10 +2052,11 @@ pub mod v1x {
                 // NOTE: `create_from_config` cannot be asyncrhonous because it create a runtime
                 // internally... (Somehow it is terrifying to bind a tokio runtime to every S3
                 // client...)
-                let mut ctx =
-                    tokio::task::spawn_blocking(move || PackContext::create_from_config(&pcfg2))
-                        .await
-                        .unwrap()?;
+                let mut ctx = tokio::task::spawn_blocking(move || {
+                    PackContext::create_from_config(&pcfg2, obj_cache)
+                })
+                .await
+                .unwrap()?;
                 ctx.set_reporter(Arc::new(reporter));
                 let (path, meta) = ctx
                     .execute(
@@ -1922,7 +2144,12 @@ pub mod v1x {
         ForPointInTimeRestore { point_in_time: DateTime<Utc> },
     }
 
-    #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+    #[derive(Deserialize)]
+    struct QueryExoticBackupRequest {
+        exotic_backup: String,
+    }
+
+    #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
     pub struct CreateRestorePackedBackupRequest {
         #[serde(with = "serde_with::rust::display_fromstr")]
         id: u64,
@@ -1932,9 +2159,17 @@ pub mod v1x {
         keyspace: String,
         #[serde(default)]
         point_in_time: Option<DateTime<Utc>>,
+        /// Max throughput for the restore process, e.g. "500MiB".
+        ///
+        /// - `0` (default): follow the global shared `restore_rate_limit`
+        ///   config (if enabled).
+        /// - `>0`: use an independent token bucket for this request (does not
+        ///   consume the global bucket).
+        #[serde(default)]
+        max_throughput: ReadableSize,
     }
 
-    #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+    #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
     pub struct CreateCopyBackupRequest {
         #[serde(with = "serde_with::rust::display_fromstr")]
         id: u64,
@@ -1947,6 +2182,14 @@ pub mod v1x {
         exotic_backup: String,
         /// Copy the backup to the specified prefix.
         copy_to: String,
+        /// Max throughput for the copy process, e.g. "500MiB".
+        ///
+        /// - `0` (default): follow the global shared `restore_rate_limit`
+        ///   config (if enabled).
+        /// - `>0`: use an independent token bucket for this request (does not
+        ///   consume the global bucket).
+        #[serde(default)]
+        max_throughput: ReadableSize,
     }
 
     #[derive(Serialize, Debug, Deserialize)]
@@ -1959,6 +2202,14 @@ pub mod v1x {
         pub engine_size: u64,
         pub keyspace_size: u64,
         pub path: String,
+    }
+
+    #[derive(Serialize, Debug, Deserialize)]
+    pub struct ExoticBackupInfo {
+        #[serde(flatten)]
+        pub base: PackedBackupView,
+        pub backup_time: String,
+        pub backup_size: u64,
     }
 
     #[derive(Serialize, Debug, Deserialize)]
@@ -2257,6 +2508,15 @@ pub mod v1x {
                 }
                 _ => method_not_allowed(&ctx),
             },
+            [.., "exotic_backup"] => match method {
+                Method::GET => {
+                    let res = handle_query_exotic_backup(ctx)
+                        .await
+                        .json_with_status(StatusCode::OK);
+                    (res, "x_query_exotic_backup")
+                }
+                _ => method_not_allowed(&ctx),
+            },
             [.., "backups"] => match method {
                 Method::GET => {
                     let res = handle_list_backup(ctx)
@@ -2264,6 +2524,22 @@ pub mod v1x {
                         .json_with_status(StatusCode::OK);
                     (res, "x_list_backup")
                 }
+                _ => method_not_allowed(&ctx),
+            },
+            [.., "cluster", "flush_wal"] => match method {
+                Method::POST => (
+                    handle_flush_wal(ctx).await.json_with_status(StatusCode::OK),
+                    "x_flush_wal",
+                ),
+                _ => method_not_allowed(&ctx),
+            },
+            [.., "cluster", "lightweight_backup"] => match method {
+                Method::POST => (
+                    handle_create_lightweight_backup(ctx)
+                        .await
+                        .json_with_status(StatusCode::OK),
+                    "x_create_lightweight_backup",
+                ),
                 _ => method_not_allowed(&ctx),
             },
             _ => not_found(&ctx),
@@ -2483,6 +2759,97 @@ pub mod v1x {
         })
     }
 
+    async fn flush_all_wal(pdc: &Arc<dyn PdClient>) -> Result<()> {
+        let mut stores = pdc.get_all_stores(true)?;
+        stores.retain(|store| {
+            let is_tiflash = store
+                .get_labels()
+                .iter()
+                .any(|label| label.get_key() == "engine" && label.get_value().contains("tiflash"));
+            !is_tiflash
+        });
+
+        let sec = pdc.get_security_mgr();
+        let client = sec.http_client(hyper::Client::builder())?;
+        let mut store_requests = vec![];
+        for store in stores {
+            let sec = sec.clone();
+            let client = client.clone();
+            store_requests.push(async move {
+                let req = {
+                    let uri = sec
+                        .build_uri(format!("{}/rfengine/flush_wal", &store.status_address))
+                        .unwrap();
+                    Request::post(uri).body(Body::empty())
+                }?;
+                let (status_code, _) = send_request_to_store(
+                    req,
+                    &store,
+                    &client,
+                    std::time::Duration::from_secs(600),
+                )
+                .await?;
+                if !status_code.is_success() {
+                    warn!("backup v1x: flush store failed."; "status_code" => %status_code, "store_id" => store.id);
+                    return Err(Error::Other(box_err!(
+                        "store {} failed to flush wal; perhaps its dfs worker isn't healthy",
+                        store.id
+                    )));
+                }
+                Ok(())
+            });
+        }
+        futures::future::try_join_all(store_requests).await?;
+        Ok(())
+    }
+
+    async fn handle_create_lightweight_backup(
+        cx: HttpRequestContext,
+    ) -> HttpResult<CreateLightweightBackupResponse> {
+        // "Instant backup" in native-br is a lightweight backup.
+        let timeout = cx.br.config.rl().native_br.instant_backup_timeout.0;
+        let bk = cx
+            .br
+            .context
+            .backup_worker
+            .instant_backup_with_retry(timeout)
+            .await?;
+        flush_all_wal(&cx.br.context.pd_client).await?;
+        Ok(CreateLightweightBackupResponse {
+            backup_name: bk.name().to_owned(),
+        })
+    }
+
+    async fn handle_flush_wal(cx: HttpRequestContext) -> HttpResult<FlushResult> {
+        flush_all_wal(&cx.br.context.pd_client).await?;
+        Ok(FlushResult::default())
+    }
+
+    async fn handle_query_exotic_backup(ctx: HttpRequestContext) -> HttpResult<ExoticBackupInfo> {
+        let req: QueryExoticBackupRequest = ctx.query_params()?;
+        if req.exotic_backup.is_empty() {
+            return Err(Error::CheckError("exotic_backup path cannot be empty".to_string()).into());
+        }
+        let s3fs = ctx.br.context.s3fs.clone();
+        let env = MigratePackEnv::load_exotic(s3fs, &req.exotic_backup).await?;
+        let meta = env.get_packed_backup();
+        let backup_size = env.estimated_total_file_size();
+        Ok(ExoticBackupInfo {
+            base: PackedBackupView {
+                cluster_id: meta.cluster_id,
+                backup_ts: meta.backup_ts,
+                safe_ts: meta.safe_ts,
+                keyspace_name: meta.get_keyspace_name().to_string(),
+                resolved_ts: meta.resolved_ts,
+                engine_size: meta.engine_size,
+                keyspace_size: meta.keyspace_size,
+                path: req.exotic_backup,
+            },
+            backup_time: ts_to_datetime(meta.backup_ts).to_rfc3339(),
+            backup_size,
+        })
+    }
+
     async fn fetch_backup_details(s3fs: &Arc<S3Fs>, backup_name: &str) -> Result<BackupDetails> {
         let (backup_meta, _) = load_norm_backup_meta(s3fs, backup_name).await?;
 
@@ -2525,6 +2892,7 @@ pub mod test_utils {
     use tikv_util::box_try;
 
     use crate::native_br::{
+        v1x::{CreateLightweightBackupResponse, FlushResult},
         BackupItem, ListBackupResponse, RestoreProgressResponse, JSON_TIME_FORMAT,
     };
 
@@ -2786,6 +3154,26 @@ pub mod test_utils {
                     .await
             ))
         }
+
+        pub fn flush_wals(&self) -> HttpResult<FlushResult> {
+            futures::executor::block_on(async {
+                Ok(box_try!(
+                    self.inner
+                        .post("api/v1/x/cluster/flush_wal", &DummyRequest {})
+                        .await
+                ))
+            })
+        }
+
+        pub fn create_lightweight_backup(&self) -> HttpResult<CreateLightweightBackupResponse> {
+            futures::executor::block_on(async {
+                Ok(box_try!(
+                    self.inner
+                        .post("api/v1/x/cluster/lightweight_backup", &DummyRequest {})
+                        .await
+                ))
+            })
+        }
     }
 }
 
@@ -2852,14 +3240,14 @@ mod tests {
     }
 
     fn new_test_br_manager(restore_task_ttl: &str) -> (NativeBrManager, tempfile::TempDir) {
-        let thread_pool = Arc::new(
+        let thread_pool = Arc::new(AsyncSafeRuntime::new(
             tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .worker_threads(1)
                 .thread_name("br_manager_test")
                 .build()
                 .unwrap(),
-        );
+        ));
 
         let file_data = "abcdefgh".to_string().into_bytes();
         let s3fs = Arc::new(new_test_s3fs(&file_data));

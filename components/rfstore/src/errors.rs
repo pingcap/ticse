@@ -49,6 +49,9 @@ pub enum Error {
     #[error("{0} peer in merging mode, can't do proposal")]
     ProposalInMergingMode(u64),
 
+    #[error("{0} peer is pending PrepareMerge, waiting for in-flight writes to complete")]
+    PendingPrepareMerge(u64),
+
     #[error("read index not ready, reason {}, region {}", .reason, .region_id)]
     ReadIndexNotReady {
         reason: &'static str,
@@ -308,6 +311,7 @@ impl ErrorCodeExt for Error {
             Error::RegionNotInitialized(_) => error_code::raftstore::REGION_NOT_INITIALIZED,
             Error::KeyNotInRegion(..) => error_code::raftstore::KEY_NOT_IN_REGION,
             Error::ProposalInMergingMode(..) => error_code::raftstore::PROPOSAL_IN_MERGING_MODE,
+            Error::PendingPrepareMerge(..) => error_code::raftstore::PROPOSAL_IN_MERGING_MODE,
             Error::Io(_) => error_code::raftstore::IO,
             Error::Engine(e) => e.error_code(),
             Error::Protobuf(_) => error_code::raftstore::PROTOBUF,

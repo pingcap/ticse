@@ -4,13 +4,15 @@ use std::{
     cell::RefCell,
     cmp,
     collections::VecDeque,
+    mem,
     sync::{atomic::Ordering, Arc},
-    time::{Duration, Instant},
+    time::{Duration, Instant as StdInstant},
 };
 
+use api_version::ApiV2;
 use bitflags::bitflags;
 use bytes::{Buf, BufMut};
-use cloud_encryption::EncryptionKey;
+use cloud_encryption::{current_data_key_from_encryption_meta_bytes, EncryptionKey};
 use collections::{HashMap, HashSet};
 use crossbeam::atomic::AtomicCell;
 use error_code::ErrorCodeExt;
@@ -31,6 +33,7 @@ use kvproto::{
     raft_serverpb::{ExtraMessage, ExtraMessageType, MergeState, PeerState, RaftMessage},
     *,
 };
+use parking_lot::RwLockUpgradableReadGuard;
 use pd_client::{new_bucket_write_stats, simple_merge_bucket_write_stats, BucketMeta, BucketStat};
 use protobuf::Message;
 use raft::{
@@ -51,7 +54,7 @@ use raftstore::{
             admin_cmd_epoch_lookup, is_epoch_stale, is_initial_msg, AdminCmdEpochState,
             ChangePeerI, ConfChangeKind, Lease, LeaseState,
         },
-        RegionReadProgress, TxnExt,
+        LocksStatus, RegionReadProgress, TxnExt,
     },
 };
 use rfengine::KV_ENGINE_META_KEY;
@@ -59,24 +62,36 @@ use tikv_util::{
     box_err,
     codec::bytes::decode_bytes,
     debug, error, info,
-    time::{duration_to_sec, monotonic_raw_now, InstantExt},
+    time::{duration_to_sec, monotonic_raw_now, Instant, InstantExt},
     warn,
     worker::Scheduler,
     Either,
 };
 use time::Timespec;
 use trace_event::types::TraceContext;
-use txn_types::Key;
+use tracker::GLOBAL_TRACKERS;
+use txn_types::{Key, WriteBatchFlags};
 use uuid::Uuid;
 
 use super::*;
-use crate::{errors::*, RaftRouter};
+use crate::{
+    errors::*,
+    store::metrics::{RAFT_ENTRY_CRYPT_DURATION, STORE_RAFT_ENABLE_UNPERSISTED_APPLY_GAUGE},
+    RaftRouter,
+};
 
 const SHRINK_CACHE_CAPACITY: usize = 64;
 const MAX_COMMITTED_SIZE_PER_READY: u64 = 16 * 1024 * 1024;
 pub(crate) const SPLIT_FLAG_ENCRYPTION_METAS: u64 = 0x02;
 pub(crate) const PENDING_CONF_CHANGE_ERR_MSG: &str = "pending conf change";
 const REGION_READ_PROGRESS_CAP: usize = 128;
+pub(crate) const WAIT_SNAPSHOT_ACK_TICKS: u32 = 60;
+
+/// Context used to identify a TransferLeader command reply message.
+/// When pessimistic locks are proposed before leader transfer, the follow-up
+/// TransferLeader message uses this context to indicate it's a reply to the
+/// initial request.
+pub const TRANSFER_LEADER_COMMAND_REPLY_CTX: &[u8] = &[1];
 
 /// The returned states of the peer after checking whether it is stale
 #[derive(Debug, PartialEq, Eq)]
@@ -110,6 +125,15 @@ pub(crate) struct ProposalQueue {
 }
 
 impl ProposalQueue {
+    /// Find the trackers of given index.
+    /// Caller should check if term is matched before using trackers.
+    pub fn find_trackers(&self, index: u64) -> Option<(u64, &[TimeTracker])> {
+        self.queue
+            .binary_search_by_key(&index, |p: &Proposal| p.index)
+            .ok()
+            .map(|i| (self.queue[i].term, self.queue[i].cb.write_trackers()))
+    }
+
     fn find_propose_time(&self, term: u64, index: u64) -> Option<Timespec> {
         self.queue
             .binary_search_by_key(&(term, index), |p: &Proposal| (p.term, p.index))
@@ -232,7 +256,7 @@ impl ProposalContext {
 
 /// `ConsistencyState` is used for consistency check.
 pub struct ConsistencyState {
-    pub last_check_time: Instant,
+    pub last_check_time: StdInstant,
     // (computed_result_or_to_be_verified, index, hash)
     pub index: u64,
     pub context: Vec<u8>,
@@ -438,15 +462,40 @@ pub(crate) struct Peer {
     pub(crate) peer: metapb::Peer,
     /// The Raft state machine of this Peer.
     pub(crate) raft_group: raft::RawNode<PeerStorage>,
+    /// The online configurable Raft configurations
+    raft_max_inflight_msgs: usize,
     /// The cache of meta information for Region's other Peers.
     peer_cache: RefCell<HashMap<u64, metapb::Peer>>,
     /// Record the last instant of each peer's heartbeat response.
-    pub(crate) peer_heartbeats: HashMap<u64, Instant>,
+    pub(crate) peer_heartbeats: HashMap<u64, StdInstant>,
 
     pub(crate) proposals: ProposalQueue,
     pub(crate) pending_reads: ReadIndexQueue,
 
     pub(crate) pending_apply_results: Vec<MsgApplyResult>,
+
+    // =====================================================================
+    // Configurations for "early-apply" feature.
+    // =====================================================================
+    pub max_apply_unpersisted_log_limit: u64,
+    /// A flag used to track whether `max_apply_unpersisted_log_limit` is set
+    /// to the Peer in raft-rs. We need this flag to handle the metrics
+    /// `RAFT_ENABLE_UNPERSISTED_APPLY_GAUGE` correctly because raft-rs can
+    /// reset `max_apply_unpersisted_log_limit` to 0 when it demotes from
+    /// leader.
+    enable_apply_unpersisted_log_state: bool,
+    /// The minimum raft index after which apply unpersisted raft log can be
+    /// enabled. We force disable apply unpersisted raft log in following 2
+    /// situation:
+    /// 1) Raft term changes. In this case, the min index is set to the current
+    ///    last index. This is to let apply unpersisted log only happen within
+    ///    the same term so it's easier to if any applied but not persisted logs
+    ///    has changed in which case we should just panic to avoid data
+    ///    inconsistency.
+    /// 2) Propose PrepareMerge. In this case, the min index is set to that raft
+    ///    log's index. This is to make online unsafe recovery easier when
+    ///    region state is PrepareMerge.
+    pub min_safe_index_for_unpersisted_apply: u64,
 
     /// Index of last scheduled committed raft log.
     pub(crate) last_applying_idx: u64,
@@ -456,8 +505,22 @@ pub(crate) struct Peer {
     pub(crate) last_committed_split_idx: u64,
     /// The index of last sent snapshot
     last_sent_snapshot_idx: u64,
+    /// Track snapshots we have sent but not yet acknowledged by the follower.
+    /// peer_id -> (snapshot_index, sent_at).
+    pending_snapshot_acks: HashMap<u64, (u64, Instant)>,
+    /// Timeout duration to wait for snapshot ack from follower.
+    wait_snapshot_ack_timeout: Duration,
+
     /// preprocessed_index is used to avoid duplicated preprocess execution.
     pub(crate) preprocessed_index: u64,
+
+    /// The last raft log index of an in-flight `ENCRYPTION_META_KEY` property
+    /// update proposed by this peer.
+    ///
+    /// Used to serialize encryption meta changes at the proposal stage by
+    /// requiring the previous change to be applied before allowing a new
+    /// proposal.
+    pub(crate) pending_encryption_meta_change: Option<u64>,
 
     /// Indexes and term to trigger TiFlash acquiring latest snapshot after
     /// "restore_shard".
@@ -480,14 +543,14 @@ pub(crate) struct Peer {
 
     /// Record the instants of peers being added into the configuration.
     /// Remove them after they are not pending any more.
-    pub peers_start_pending_time: Vec<(u64, Instant)>,
+    pub peers_start_pending_time: Vec<(u64, StdInstant)>,
 
     /// A inaccurate cache about which peer is marked as down.
     pub(crate) down_peer_ids: Vec<u64>,
 
     pub(crate) need_campaign: bool,
 
-    leader_missing_time: Option<Instant>,
+    leader_missing_time: Option<StdInstant>,
     leader_lease: Lease,
 
     pub(crate) peer_stat: PeerStat,
@@ -515,6 +578,16 @@ pub(crate) struct Peer {
     /// `test_node_merge_write_data_to_source_region_after_merging`
     /// The peers who want to rollback merge.
     pub want_rollback_merge_peers: HashSet<u64>,
+
+    /// The apply index fence for in-memory pessimistic locks during region
+    /// merge. When non-zero, PrepareMerge is pending and waiting for
+    /// `applied_index` to reach this value. This ensures that all in-flight
+    /// writes are applied and locks marked as "deleted" are actually
+    /// removed before we take the lock snapshot for merge. While this fence
+    /// is active, no new write commands should be proposed.
+    pub prepare_merge_fence: u64,
+    /// Pending PrepareMerge request waiting for the fence condition to be met.
+    pub pending_prepare_merge: Option<RaftCmdRequest>,
 
     /// The known newest conf version and its corresponding peer list
     /// Send to these peers to check whether itself is stale.
@@ -562,21 +635,21 @@ impl Peer {
         let first = ps.first_index();
         let truncated = ps.truncated_index();
         let truncated_term = ps.truncated_term();
-        let last = ps.last_index();
+        let last_index = ps.last_index();
         let last_term = ps.last_term();
-        let commit = ps.commit_index();
+        let committed_index = ps.commit_index();
 
         let applied_index = ps.applied_index();
         info!(
-            "{} new peer storage first:{} truncated:{} trunc_term:{} last:{}, last_term:{}, applied: {}, commit: {}",
+            "{} new peer storage first:{} truncated:{} trunc_term:{} last_index:{}, last_term:{}, applied_index: {}, committed_index: {}",
             ps.tag(),
             first,
             truncated,
             truncated_term,
-            last,
+            last_index,
             last_term,
             applied_index,
-            commit,
+            committed_index,
         );
 
         let raft_cfg = raft::Config {
@@ -592,6 +665,9 @@ impl Peer {
             skip_bcast_commit: true,
             pre_vote: cfg.prevote,
             max_committed_size_per_ready: MAX_COMMITTED_SIZE_PER_READY,
+            // always disable applying unpersisted log at initialization,
+            // will enable it after applying to the current last_index.
+            max_apply_unpersisted_log_limit: 0,
             ..Default::default()
         };
 
@@ -599,10 +675,12 @@ impl Peer {
         let logger = slog_global::get_global().new(slog::o!("region" => region_tag));
         let encryption_key = ps.get_encryption_key();
         let raft_group = RawNode::new(&raft_cfg, ps, &logger)?;
+        let wait_snapshot_ack_timeout = cfg.raft_base_tick_interval.0 * WAIT_SNAPSHOT_ACK_TICKS;
         let mut peer = Peer {
             peer,
             region_id: region.get_id(),
             raft_group,
+            raft_max_inflight_msgs: cfg.raft_max_inflight_msgs,
             proposals: ProposalQueue::default(),
             pending_reads: Default::default(),
             pending_apply_results: Default::default(),
@@ -613,12 +691,18 @@ impl Peer {
             pending_remove: false,
             delay_destroy: false,
             delay_destroy_merged_target: None,
-            leader_missing_time: Some(Instant::now()),
+            leader_missing_time: Some(StdInstant::now()),
+            max_apply_unpersisted_log_limit: cfg.max_apply_unpersisted_log_limit,
+            enable_apply_unpersisted_log_state: false,
+            min_safe_index_for_unpersisted_apply: last_index,
             last_applying_idx: applied_index,
             last_urgent_proposal_idx: u64::MAX,
             last_committed_split_idx: 0,
             last_sent_snapshot_idx: 0,
+            pending_snapshot_acks: HashMap::default(),
+            wait_snapshot_ack_timeout,
             preprocessed_index: 0,
+            pending_encryption_meta_change: None,
             learner_skip_idx: 0,
             pending_truncate: None,
             leader_lease: Lease::new(
@@ -635,6 +719,8 @@ impl Peer {
             bucket_version: 0,
             pending_merge_state: None,
             want_rollback_merge_peers: Default::default(),
+            prepare_merge_fence: 0,
+            pending_prepare_merge: None,
             check_stale_conf_ver: 0,
             check_stale_peers: vec![],
             encryption_key,
@@ -730,7 +816,7 @@ impl Peer {
         raft_wb: &mut rfengine::WriteBatch,
         merged_target: Option<Region>,
     ) -> Result<()> {
-        let t = Instant::now();
+        let t = StdInstant::now();
 
         let mut region = self.get_preprocessed_region().clone();
         info!(
@@ -826,6 +912,11 @@ impl Peer {
             self.mut_store().preprocessed_region = None;
         }
         self.mut_store().set_region(region.clone());
+        {
+            let mut pessimistic_locks = self.txn_ext.pessimistic_locks.write();
+            pessimistic_locks.term = self.term();
+            pessimistic_locks.version = self.region().get_region_epoch().get_version();
+        }
         let progress = ReadProgress::region(region);
         // Always update read delegate's region to avoid stale region info after a
         // follower becoming a leader.
@@ -947,6 +1038,8 @@ impl Peer {
                     self.last_sent_snapshot_idx = snap_index;
                 }
                 let to_peer_id = msg.get_to_peer().get_id();
+                self.pending_snapshot_acks
+                    .insert(to_peer_id, (snap_index, Instant::now_coarse()));
                 let pr = self.raft_group.raft.prs().get(to_peer_id).unwrap();
                 let store = self.get_store();
                 let truncated_idx = store.truncated_index();
@@ -1013,15 +1106,12 @@ impl Peer {
                 // unreachable store
                 self.raft_group.report_unreachable(to_peer_id);
                 if msg_type == eraftpb::MessageType::MsgSnapshot {
+                    self.pending_snapshot_acks.remove(&to_peer_id);
                     self.raft_group
                         .report_snapshot(to_peer_id, SnapshotStatus::Failure);
                 }
                 ctx.raft_metrics.send_message.add(msg_type, false);
             } else {
-                if msg_type == MessageType::MsgSnapshot {
-                    self.raft_group
-                        .report_snapshot(to_peer_id, SnapshotStatus::Finish);
-                }
                 ctx.raft_metrics.send_message.add(msg_type, true);
             }
         }
@@ -1087,8 +1177,9 @@ impl Peer {
             self.peer.get_store_id() == 3 && self.region_id == 1,
             |_| Ok(())
         );
+        self.maybe_report_snapshot(&m);
         if self.is_leader() && m.get_from() != raft::INVALID_ID {
-            self.peer_heartbeats.insert(m.get_from(), Instant::now());
+            self.peer_heartbeats.insert(m.get_from(), StdInstant::now());
             // As the leader we know we are not missing.
             self.leader_missing_time.take();
         } else if m.get_from() == self.leader_id() {
@@ -1126,8 +1217,113 @@ impl Peer {
                 }
             }
         }
+        let pre_commit_index = self.raft_group.raft.raft_log.committed;
         self.raft_group.step(m)?;
+        self.report_commit_log_duration(pre_commit_index, &ctx.raft_metrics);
         Ok(())
+    }
+
+    // Waterfall metrics: record the timestamp when raft entries persistence is
+    // reported to raft state machine.
+    pub fn report_persist_log_duration(&self, pre_persist_index: u64, metrics: &RaftMetrics) {
+        if !metrics.waterfall_metrics || self.proposals.is_empty() {
+            return;
+        }
+        let now = StdInstant::now();
+        for index in pre_persist_index + 1..=self.raft_group.raft.raft_log.persisted {
+            if let Some((term, trackers)) = self.proposals.find_trackers(index) {
+                if self
+                    .get_store()
+                    .term(index)
+                    .map(|t| t == term)
+                    .unwrap_or(false)
+                {
+                    for tracker in trackers {
+                        tracker.observe(now, &metrics.wf_persist_log, |t| {
+                            &mut t.metrics.wf_persist_log_nanos
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // Waterfall metrics: record the timestamp when raft entries are committed.
+    pub fn report_commit_log_duration(&self, pre_commit_index: u64, metrics: &RaftMetrics) {
+        if !metrics.waterfall_metrics || self.proposals.is_empty() {
+            return;
+        }
+        let now = StdInstant::now();
+        for index in pre_commit_index + 1..=self.raft_group.raft.raft_log.committed {
+            if let Some((term, trackers)) = self.proposals.find_trackers(index) {
+                if self
+                    .get_store()
+                    .term(index)
+                    .map(|t| t == term)
+                    .unwrap_or(false)
+                {
+                    let commit_persisted = index <= self.raft_group.raft.raft_log.persisted;
+                    let hist = if commit_persisted {
+                        &metrics.wf_commit_log
+                    } else {
+                        &metrics.wf_commit_not_persist_log
+                    };
+                    for tracker in trackers {
+                        tracker.observe(now, hist, |t| {
+                            t.metrics.commit_not_persisted = !commit_persisted;
+                            &mut t.metrics.wf_commit_log_nanos
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    fn maybe_report_snapshot(&mut self, m: &eraftpb::Message) {
+        if self.pending_snapshot_acks.is_empty()
+            || !self.is_leader()
+            || m.get_msg_type() != MessageType::MsgAppendResponse
+        {
+            return;
+        }
+        let from = m.get_from();
+        let Some(&(snap_index, _)) = self.pending_snapshot_acks.get(&from) else {
+            return;
+        };
+        if (m.get_term(), m.get_index()) < (self.term(), snap_index) {
+            // stale message
+            return;
+        }
+        let status = if m.get_reject() {
+            SnapshotStatus::Failure
+        } else {
+            SnapshotStatus::Finish
+        };
+        self.pending_snapshot_acks.remove(&from);
+        self.raft_group.report_snapshot(from, status);
+        info!("{} snapshot {:?} from peer {}", self.tag(), status, from);
+    }
+
+    /// Report snapshot failure if follower never acknowledges within timeout.
+    pub(crate) fn check_snapshot_ack_timeout(&mut self) {
+        if self.pending_snapshot_acks.is_empty() {
+            return;
+        }
+        let now = Instant::now_coarse();
+        let expired_peers: Vec<u64> = self
+            .pending_snapshot_acks
+            .iter()
+            .filter_map(|(&peer_id, &(_, sent_at))| {
+                (now.saturating_duration_since(sent_at) > self.wait_snapshot_ack_timeout)
+                    .then_some(peer_id)
+            })
+            .collect();
+        for peer_id in expired_peers {
+            self.pending_snapshot_acks.remove(&peer_id);
+            self.raft_group
+                .report_snapshot(peer_id, SnapshotStatus::Failure);
+            info!("{} snapshot timeout for peer {}", self.tag(), peer_id);
+        }
     }
 
     /// Checks and updates `peer_heartbeats` for the peer.
@@ -1147,7 +1343,7 @@ impl Peer {
         for peer in region.get_peers() {
             self.peer_heartbeats
                 .entry(peer.get_id())
-                .or_insert_with(Instant::now);
+                .or_insert_with(StdInstant::now);
         }
     }
 
@@ -1208,7 +1404,7 @@ impl Peer {
                         .iter()
                         .any(|&(pid, _)| pid == id)
                     {
-                        let now = Instant::now();
+                        let now = StdInstant::now();
                         self.peers_start_pending_time.push((id, now));
                         debug!(
                             "peer start pending";
@@ -1287,13 +1483,13 @@ impl Peer {
         // longer than it should be.
         match self.leader_missing_time {
             None => {
-                self.leader_missing_time = Instant::now().into();
+                self.leader_missing_time = StdInstant::now().into();
                 StaleState::Valid
             }
             Some(instant) if instant.saturating_elapsed() >= cfg.max_leader_missing_duration.0 => {
                 // Resets the `leader_missing_time` to avoid sending the same tasks to
                 // PD worker continuously during the leader missing timeout.
-                self.leader_missing_time = Instant::now().into();
+                self.leader_missing_time = StdInstant::now().into();
                 StaleState::ToValidate
             }
             Some(instant)
@@ -1402,10 +1598,16 @@ impl Peer {
                     // A more recent read may happen on the old leader. So max ts should
                     // be updated after a peer becomes leader.
                     self.require_updating_max_ts(&ctx.global.pd_scheduler);
-                    self.heartbeat_pd(ctx);
+                    // Activate in-memory pessimistic locks so the scheduler can write
+                    // pessimistic locks to this peer's lock table.
+                    self.activate_in_memory_pessimistic_locks();
+                    self.heartbeat_pd(ctx, true);
                 }
                 StateRole::Follower => {
                     self.leader_lease.expire();
+                    // Clear in-memory pessimistic locks when losing leadership to prevent
+                    // stale locks from being retained.
+                    self.clear_in_memory_pessimistic_locks();
                     PdRunner::set_storage_size_metric(
                         self.region_id,
                         rfengine::get_region_keyspace_id_u32(self.region()),
@@ -1418,6 +1620,10 @@ impl Peer {
                     );
                 }
                 _ => {}
+            }
+            if ss.raft_state != StateRole::Leader {
+                self.pending_snapshot_acks.clear();
+                self.pending_encryption_meta_change = None;
             }
 
             self.notify_role_changed(&ctx.global.pd_scheduler, ss.raft_state);
@@ -1457,6 +1663,10 @@ impl Peer {
 
         self.read_progress
             .update_leader_info(leader_id, term, self.region());
+
+        // TODO: Set last_index as the min_index may not be correct on follower,
+        // need to further consider a better solution.
+        self.disable_apply_unpersisted_log(self.raft_group.raft.raft_log.last_index());
     }
 
     pub fn insert_peer_cache(&mut self, peer: metapb::Peer) {
@@ -1487,12 +1697,12 @@ impl Peer {
         None
     }
 
-    pub fn update_buckets(&mut self, ctx: &RaftContext) {
+    pub fn update_buckets(&mut self, ctx: &RaftContext) -> bool {
         if !ctx.cfg.enable_region_bucket {
-            return;
+            return false;
         }
         if !self.has_applied_to_current_term() {
-            return;
+            return false;
         }
         if let Some(shard) = ctx.global.engines.kv.get_shard(self.region_id) {
             // Update the buckets whenever the shard meta sequence change, so the bucket
@@ -1501,7 +1711,7 @@ impl Peer {
             if meta_sequence == self.last_bucket_update_meta_sequence {
                 debug!("{} update_buckets:skip", self.tag();
                     "last_bucket_update_meta_sequence" => self.last_bucket_update_meta_sequence);
-                return;
+                return false;
             }
             self.last_bucket_update_meta_sequence = meta_sequence;
             let mut bucket_size = ctx.cfg.region_bucket_size.0;
@@ -1530,7 +1740,7 @@ impl Peer {
                 if old_buckets.meta.keys == bucket_keys {
                     // Skip update if the keys are same.
                     info!("{} skip update buckets for same keys", self.tag());
-                    return;
+                    return false;
                 }
             }
             let mut bucket_meta = BucketMeta::new(self.region(), bucket_keys, bucket_size);
@@ -1552,10 +1762,13 @@ impl Peer {
                 ));
             }
         }
+        true
     }
 
-    pub fn heartbeat_pd(&mut self, ctx: &RaftContext) {
-        self.update_buckets(ctx);
+    pub fn heartbeat_pd(&mut self, ctx: &RaftContext, enable_update_buckets: bool) {
+        if enable_update_buckets {
+            self.update_buckets(ctx);
+        }
         let bucket_stat = self.buckets.as_mut().map(|buckets| {
             let stats =
                 std::mem::replace(&mut buckets.stats, new_bucket_write_stats(&buckets.meta));
@@ -1676,6 +1889,27 @@ impl Peer {
         if !ready.messages().is_empty() {
             assert!(self.is_leader());
             let raft_msgs = self.build_raft_messages(ctx, ready.take_messages());
+
+            // Waterfall metrics: record the timestamp when raft entries are sent to other
+            // peers.
+            let now = StdInstant::now();
+            for index in raft_msgs
+                .iter()
+                .flat_map(|msg| msg.get_message().get_entries())
+                .map(|e| e.get_index())
+            {
+                if !ctx.raft_metrics.waterfall_metrics {
+                    break;
+                }
+                if let Some((_, trackers)) = self.proposals.find_trackers(index) {
+                    for tracker in trackers {
+                        tracker.observe(now, &ctx.raft_metrics.wf_send_proposal, |t| {
+                            &mut t.metrics.wf_send_proposal_nanos
+                        });
+                    }
+                }
+            }
+
             self.send_raft_messages(ctx, raft_msgs);
         }
 
@@ -1683,6 +1917,25 @@ impl Peer {
 
         let new_role = ready.ss().map(|ss| ss.raft_state);
         self.handle_raft_committed_entries(ctx, ready.take_committed_entries(), new_role);
+
+        // Waterfall metrics: record the timestamp when raft entries are sent to
+        // IoWorker's queue.
+        let mut trackers = vec![];
+        if ctx.raft_metrics.waterfall_metrics {
+            let now = StdInstant::now();
+            for entry in ready.entries() {
+                if let Some((term, times)) = self.proposals.find_trackers(entry.get_index()) {
+                    if entry.term == term {
+                        for tracker in times {
+                            trackers.push(*tracker);
+                            tracker.observe(now, &ctx.raft_metrics.wf_send_to_queue, |t| {
+                                &mut t.metrics.wf_send_to_queue_nanos
+                            });
+                        }
+                    }
+                }
+            }
+        }
         let last_preprocessed_index = self.last_applying_idx;
         if let Some(snap_res) =
             self.mut_store()
@@ -1713,9 +1966,11 @@ impl Peer {
                 return;
             }
         }
+        ctx.raft_wb_entry_trackers.push(trackers);
+
         if let Some(ss) = ready.ss() {
             if ss.raft_state == raft::StateRole::Leader {
-                self.heartbeat_pd(ctx)
+                self.heartbeat_pd(ctx, true)
             }
         }
         let mut persist_messages = self.build_raft_messages(ctx, ready.take_persisted_messages());
@@ -1831,13 +2086,16 @@ impl Peer {
         } else {
             vec![]
         };
-        let apply_msg = ApplyMsg::Apply(MsgApply {
-            term: self.term(),
-            entries: committed_entries,
-            new_role,
-            cbs,
-            bucket_meta: self.buckets.as_ref().map(|b| b.meta.clone()),
-        });
+        let apply_msg = ApplyMsg::Apply {
+            start: StdInstant::now(),
+            apply: MsgApply {
+                term: self.term(),
+                entries: committed_entries,
+                new_role,
+                cbs,
+                bucket_meta: self.buckets.as_ref().map(|b| b.meta.clone()),
+            },
+        };
         ctx.apply_msgs.msgs.push(apply_msg);
         fail_point!("after_send_to_apply_1003", self.peer_id() == 1003, |_| {});
     }
@@ -2021,34 +2279,86 @@ impl<'a> PreprocessRef<'a> {
             }
             return Ok(());
         }
+        if cs.get_property_key() == ENCRYPTION_META_KEY && cs.get_property_value().is_empty() {
+            warn!(
+                "[CMEK] preprocess change set: empty encryption meta is invalid";
+                "region" => tag,
+                "seq" => entry.index,
+            );
+            return Err(Error::Other(box_err!(
+                "preprocess change set: empty encryption meta is invalid, region_id {}, seq {}",
+                region_id,
+                entry.index
+            )));
+        }
         if cs.has_restore_shard() {
             self.preprocess_restore_shard(ctx, entry, &mut cs);
         }
-        let shard_meta = self.mut_shard_meta();
-        shard_meta.apply_change_set(&cs);
-        info!(
-            "shard meta apply change set {:?}", &cs;
-            "region" => tag,
-            "max_ts" => shard_meta.max_ts,
-        );
-        // During the cs process of updating the storage class property, we instantly
-        // reload all the existing files `reload_snap`.
-        // After cs of updating the storage class property, the new files of other cs
-        // will be directly loaded according to the target storage class
-        // `shard_use_ia` and applied normally.
-        let reload_snap =
-            if !cs.get_property_key().is_empty() && cs.get_property_key() == STORAGE_CLASS_KEY {
+        let (reload_snap, shard_use_ia) = {
+            let shard_meta = self.mut_shard_meta();
+            shard_meta.apply_change_set(&cs);
+            info!(
+                "shard meta apply change set {:?}", &cs;
+                "region" => tag,
+                "max_ts" => shard_meta.max_ts,
+            );
+            // During the cs process of updating the storage class property, we instantly
+            // reload all the existing files `reload_snap`.
+            // After cs of updating the storage class property, the new files of other cs
+            // will be directly loaded according to the target storage class
+            // `shard_use_ia` and applied normally.
+            let reload_snap = if !cs.get_property_key().is_empty()
+                && cs.get_property_key() == STORAGE_CLASS_KEY
+            {
                 shard_meta.collect_files_for_storage_class(&cs)
             } else {
                 None
             };
-        let shard_use_ia = shard_meta.use_ia();
-        ctx.raft_wb.set_state(
-            peer_id,
-            region_id,
-            KV_ENGINE_META_KEY,
-            &shard_meta.marshal(),
-        );
+            let shard_use_ia = shard_meta.use_ia();
+            ctx.raft_wb.set_state(
+                peer_id,
+                region_id,
+                KV_ENGINE_META_KEY,
+                &shard_meta.marshal(),
+            );
+            (reload_snap, shard_use_ia)
+        };
+        // If encryption meta is updated, update the in-memory encryption key
+        // immediately at the preprocess stage.
+        if !cs.get_property_key().is_empty() && cs.get_property_key() == ENCRYPTION_META_KEY {
+            if let Some(kv) = ctx.kv {
+                let meta_bytes = cs.get_property_value();
+                debug_assert!(
+                    !meta_bytes.is_empty(),
+                    "empty encryption meta should have been rejected at preprocess stage"
+                );
+                let keyspace_id = self.shard_meta().range.keyspace_id;
+                match current_data_key_from_encryption_meta_bytes(
+                    kv.get_encryption_key_manager(),
+                    meta_bytes,
+                    Some(keyspace_id),
+                ) {
+                    Ok(key) => {
+                        let data_key_id = key.get_key_id();
+                        *self.encryption_key = Some(key);
+                        info!(
+                            "[CMEK] preprocess change set: encryption_key updated";
+                            "region" => tag,
+                            "seq" => entry.index,
+                            "data_key_id" => data_key_id,
+                        );
+                    }
+                    Err(e) => {
+                        warn!(
+                            "[CMEK] preprocess change set: failed to update encryption_key from encryption meta, keep previous";
+                            "region" => tag,
+                            "seq" => entry.index,
+                            "err" => ?e,
+                        );
+                    }
+                }
+            }
+        }
         if cs.has_initial_flush() || cs.has_snapshot() || cs.has_restore_shard() {
             if let Some(parent_id) = opt_parent_id {
                 ctx.add_remove_dependent(parent_id, self.region_id());
@@ -2102,10 +2412,13 @@ impl<'a> PreprocessRef<'a> {
         // Peer's encryption_key should be updated when branching with encryption
         // enabled.
         if let Some(en) = ctx.kv {
+            let keyspace_id =
+                ApiV2::get_u32_keyspace_id_by_key(snap.get_outer_start()).unwrap_or_default();
             let encryption_key = encryption_key_from_shard_properties(
                 snap.get_properties(),
                 en.get_encryption_key_manager(),
                 &en.get_master_key(),
+                Some(keyspace_id),
             );
             *self.encryption_key = encryption_key;
         }
@@ -2292,6 +2605,7 @@ impl<'a> PreprocessRef<'a> {
                 &new_meta.get_properties_pb(),
                 en.get_encryption_key_manager(),
                 &en.get_master_key(),
+                Some(new_meta.range.keyspace_id),
             );
             *self.encryption_key = encryption_key;
         }
@@ -2603,6 +2917,12 @@ impl Peer {
         let applied_index_term = apply_state.applied_index_term;
         self.raft_group.advance_apply_to(applied_index);
 
+        if let Some(pending_idx) = self.pending_encryption_meta_change {
+            if applied_index >= pending_idx {
+                self.pending_encryption_meta_change = None;
+            }
+        }
+
         self.truncate_pending_raft_log(ctx, applied_index);
 
         self.cmd_epoch_checker.advance_apply(
@@ -2639,6 +2959,64 @@ impl Peer {
             let progress = ReadProgress::applied_index_term(applied_index_term);
             let mut reader = ctx.global.readers.get_mut(&self.region_id).unwrap();
             self.maybe_update_read_progress(reader.value_mut(), progress);
+            self.maybe_update_apply_unpersisted_log_state(applied_index);
+        }
+
+        // If a merge fence is satisfied, retry the pending PrepareMerge.
+        // Keep the fence until the retry is attempted in Store FSM to prevent write
+        // proposals from slipping in between "fence met" and "retry".
+        if self.is_leader()
+            && self.prepare_merge_fence > 0
+            && applied_index >= self.prepare_merge_fence
+        {
+            if let Some(req) = self.pending_prepare_merge.take() {
+                // Normally we shouldn't see MergingRegion here; pending_prepare_merge is set
+                // before we propose locks. Defensively revert it (like TiKV's
+                // post_propose_fail) if we're not actually merging.
+                let is_merging = self.is_merging()
+                    || self
+                        .cmd_epoch_checker
+                        .last_cmd_index(AdminCmdType::PrepareMerge)
+                        .is_some();
+                if !is_merging {
+                    let mut pessimistic_locks = self.txn_ext.pessimistic_locks.write();
+                    if pessimistic_locks.status == LocksStatus::MergingRegion {
+                        warn!(
+                            "pessimistic locks status left in MergingRegion while retrying pending PrepareMerge, reverting to Normal";
+                            "region_id" => self.region_id,
+                            "fence" => self.prepare_merge_fence,
+                            "applied_index" => applied_index,
+                        );
+                        pessimistic_locks.status = LocksStatus::Normal;
+                    }
+                }
+                info!(
+                    "merge fence condition met, retrying PrepareMerge";
+                    "region_id" => self.region_id,
+                    "fence" => self.prepare_merge_fence,
+                    "applied_index" => applied_index,
+                );
+                // Route through Store FSM to run merge prechecks that require StoreMeta.
+                // Use direct send to detect a disconnected Store FSM; otherwise the
+                // merge fence could block the region indefinitely.
+                let msg = StoreMsg::PrepareMerge {
+                    region_id: self.region_id,
+                    req,
+                    callback: Callback::None,
+                };
+                if let Err(err) = ctx.global.router.store_sender.send(msg) {
+                    // Store FSM is gone; treat this internal retry as failed and unblock.
+                    error!(
+                        "failed to route PrepareMerge retry to Store FSM, clearing merge fence";
+                        "region_id" => self.region_id,
+                        "fence" => self.prepare_merge_fence,
+                        "applied_index" => applied_index,
+                        "err" => ?err,
+                    );
+                    self.prepare_merge_fence = 0;
+                    self.pending_prepare_merge = None;
+                }
+            }
         }
     }
 
@@ -2655,7 +3033,14 @@ impl Peer {
             "peer_id" => self.peer.get_id(),
         );
         RAFT_READ_INDEX_PENDING_COUNT.sub(read.cmds().len() as i64);
+        let time = monotonic_raw_now();
         for (req, cb, mut read_index) in read.take_cmds().drain(..) {
+            cb.read_tracker().map(|tracker| {
+                GLOBAL_TRACKERS.with_tracker(tracker, |t| {
+                    t.metrics.read_index_confirm_wait_nanos =
+                        (time - read.propose_time).to_std().unwrap().as_nanos() as u64;
+                })
+            });
             // leader reports key is locked
             if let Some(locked) = read.locked.take() {
                 let mut response = raft_cmdpb::Response::default();
@@ -2931,6 +3316,7 @@ impl Peer {
         } else {
             Some(req.get_admin_request().get_cmd_type())
         };
+        let is_encryption_meta_change = Self::is_encryption_meta_change_request(&req);
         let is_urgent = is_request_urgent(&req);
 
         let policy = self.inspect(&req);
@@ -2956,12 +3342,14 @@ impl Peer {
             Err(e) => {
                 cmd_resp::bind_error(&mut err_resp, e);
                 cb.invoke_with_response(err_resp);
+                self.post_propose_fail(req_admin_cmd_type);
                 false
             }
             Ok(Either::Right(idx)) => {
                 if !cb.is_none() {
                     self.cmd_epoch_checker.attach_to_conflict_cmd(idx, cb);
                 }
+                self.post_propose_fail(req_admin_cmd_type);
                 false
             }
             Ok(Either::Left(idx)) => {
@@ -2979,6 +3367,9 @@ impl Peer {
                     // possible.
                     self.raft_group.skip_bcast_commit(false);
                 }
+                if is_encryption_meta_change {
+                    self.pending_encryption_meta_change = Some(idx);
+                }
                 let p = Proposal {
                     is_conf_change: req_admin_cmd_type == Some(AdminCmdType::ChangePeer)
                         || req_admin_cmd_type == Some(AdminCmdType::ChangePeerV2),
@@ -2994,9 +3385,33 @@ impl Peer {
                         .post_propose(cmd_type, idx, self.term());
                 }
                 self.push_proposal(ctx, p);
+                if req_admin_cmd_type == Some(AdminCmdType::PrepareMerge) {
+                    self.disable_apply_unpersisted_log(idx);
+                }
                 true
             }
         }
+    }
+
+    pub(crate) fn is_encryption_meta_change_request(req: &RaftCmdRequest) -> bool {
+        if !req.has_custom_request() {
+            return false;
+        }
+        let custom_req = req.get_custom_request();
+        let data = custom_req.get_data();
+        if data.is_empty() || !rlog::is_engine_meta_log(data) {
+            return false;
+        }
+
+        let custom_log = CustomRaftLog::new_from_data(data);
+        if custom_log.get_type() != CustomRaftLogType::EngineMeta {
+            return false;
+        }
+        let cs = match custom_log.get_change_set() {
+            Ok(cs) => cs,
+            Err(_) => return false,
+        };
+        !cs.get_property_key().is_empty() && cs.get_property_key() == ENCRYPTION_META_KEY
     }
 
     fn push_proposal(&mut self, ctx: &mut RaftContext, mut p: Proposal) {
@@ -3148,6 +3563,31 @@ impl Peer {
         );
 
         self.raft_group.transfer_leader(peer.get_id());
+    }
+
+    /// Sends MsgTransferLeader back to leader after applying a TransferLeader
+    /// admin command (AdminCmdType::TransferLeader).
+    ///
+    /// This is different from `execute_transfer_leader()` which responds to
+    /// the pre-transfer MsgTransferLeader (a raft message, not a raft log).
+    ///
+    /// The TransferLeader command path is used when there are in-memory
+    /// pessimistic locks that need to be persisted before leader transfer.
+    /// The command goes through raft log replication, acting as a "fence" to
+    /// ensure all preceding entries (including the locks) are committed.
+    ///
+    /// The message includes TRANSFER_LEADER_COMMAND_REPLY_CTX so the leader
+    /// can distinguish this from a regular pre-transfer ACK and know it's
+    /// safe to proceed with the actual leadership transfer.
+    pub(crate) fn ack_transfer_leader_msg(&mut self) {
+        let mut msg = eraftpb::Message::new();
+        msg.set_from(self.peer_id());
+        msg.set_to(self.leader_id());
+        msg.set_msg_type(eraftpb::MessageType::MsgTransferLeader);
+        msg.set_index(self.get_store().applied_index());
+        msg.set_log_term(self.term());
+        msg.set_context(bytes::Bytes::from_static(TRANSFER_LEADER_COMMAND_REPLY_CTX));
+        self.raft_group.raft.msgs.push(msg);
     }
 
     fn pre_transfer_leader(&mut self, peer: &metapb::Peer) -> bool {
@@ -3462,7 +3902,34 @@ impl Peer {
         Ok((min_m, min_c))
     }
 
-    fn pre_propose_prepare_merge(&self, req: &mut RaftCmdRequest) -> Result<()> {
+    fn pre_propose_prepare_merge(
+        &mut self,
+        raft_ctx: &mut RaftContext,
+        req: &mut RaftCmdRequest,
+    ) -> Result<()> {
+        // Existing fence: require applied_index catch up before retrying PrepareMerge.
+        if self.prepare_merge_fence > 0 {
+            let applied_index = self.get_store().applied_index();
+            if applied_index >= self.prepare_merge_fence {
+                self.prepare_merge_fence = 0;
+                self.pending_prepare_merge = None;
+                // Reset lock status so subsequent merge attempt can proceed.
+                let mut pessimistic_locks = self.txn_ext.pessimistic_locks.write();
+                if pessimistic_locks.status == LocksStatus::MergingRegion {
+                    pessimistic_locks.status = LocksStatus::Normal;
+                }
+            } else {
+                self.pending_prepare_merge = Some(mem::take(req));
+                info!(
+                    "reject PrepareMerge because applied_index has not reached prepare_merge_fence";
+                    "region_id" => self.region_id,
+                    "applied_index" => applied_index,
+                    "prepare_merge_fence" => self.prepare_merge_fence
+                );
+                return Err(Error::PendingPrepareMerge(self.region_id));
+            }
+        }
+
         let last_index = self.raft_group.raft.raft_log.last_index();
         let (min_matched, min_committed) = self.get_min_progress()?;
         if last_index != min_matched {
@@ -3474,6 +3941,38 @@ impl Peer {
                 self.last_sent_snapshot_idx
             ));
         }
+
+        // If in-memory locks exist and in-flight writes are pending, set a fence and
+        // wait.
+        {
+            let pessimistic_locks = self.txn_ext.pessimistic_locks.read();
+            if !pessimistic_locks.is_empty() {
+                if pessimistic_locks.status != LocksStatus::Normal {
+                    return Err(box_err!(
+                        "pessimistic locks status is {:?}, skip merging.",
+                        pessimistic_locks.status
+                    ));
+                }
+                let applied_index = self.get_store().applied_index();
+                if applied_index < last_index {
+                    drop(pessimistic_locks);
+                    self.prepare_merge_fence = last_index;
+                    self.pending_prepare_merge = Some(mem::take(req));
+                    info!(
+                        "start rejecting new proposals before prepare merge";
+                        "region_id" => self.region_id,
+                        "prepare_merge_fence" => last_index
+                    );
+                    return Err(Error::PendingPrepareMerge(self.region_id));
+                }
+            }
+        }
+
+        // Propose in-memory pessimistic locks before PrepareMerge.
+        // The entry size limit is 90% of raft_entry_max_size.
+        let entry_size_limit = raft_ctx.cfg.raft_entry_max_size.0 as usize * 9 / 10;
+        self.propose_locks_before_prepare_merge(raft_ctx, entry_size_limit)?;
+
         req.mut_admin_request()
             .mut_prepare_merge()
             .set_min_index(min_matched + 1);
@@ -3481,7 +3980,7 @@ impl Peer {
     }
 
     fn pre_propose(
-        &self,
+        &mut self,
         raft_ctx: &mut RaftContext,
         req: &mut RaftCmdRequest,
     ) -> Result<ProposalContext> {
@@ -3511,7 +4010,7 @@ impl Peer {
                     ctx.insert(ProposalContext::PRE_PROCESS);
                 }
                 AdminCmdType::PrepareMerge => {
-                    self.pre_propose_prepare_merge(req)?;
+                    self.pre_propose_prepare_merge(raft_ctx, req)?;
                     ctx.insert(ProposalContext::PRE_PROCESS);
                 }
                 AdminCmdType::CommitMerge | AdminCmdType::RollbackMerge => {
@@ -3535,6 +4034,28 @@ impl Peer {
         raft_ctx: &mut RaftContext,
         mut req: RaftCmdRequest,
     ) -> Result<Either<u64, u64>> {
+        if Self::is_encryption_meta_change_request(&req) {
+            if !self.has_applied_to_current_term() {
+                return Err(box_err!(
+                    "{} peer has not applied to current term, applied_term {}, current_term {}",
+                    self.tag(),
+                    self.get_store().applied_index_term(),
+                    self.term()
+                ));
+            }
+            if let Some(pending_idx) = self.pending_encryption_meta_change {
+                let applied_idx = self.get_store().applied_index();
+                if applied_idx < pending_idx {
+                    return Err(box_err!(
+                        "{} pending encryption meta change, applied_index {}, pending_index {}",
+                        self.tag(),
+                        applied_idx,
+                        pending_idx
+                    ));
+                }
+            }
+        }
+
         if self.pending_merge_state.is_some() {
             if req.has_admin_request() {
                 if req.get_admin_request().get_cmd_type() != AdminCmdType::RollbackMerge {
@@ -3549,6 +4070,28 @@ impl Peer {
                 if !cs.has_initial_flush() {
                     return Err(Error::ProposalInMergingMode(self.region_id));
                 }
+            }
+        }
+
+        if self.prepare_merge_fence > 0 {
+            let is_prepare_merge = req.has_admin_request()
+                && req.get_admin_request().get_cmd_type() == AdminCmdType::PrepareMerge;
+            // Allow EngineMeta(initial_flush) so shards can finish initialization (avoids
+            // snapshot deadlock) while we're waiting for the merge fence to be met.
+            let is_engine_meta_initial_flush =
+                req.has_custom_request() && !req.get_custom_request().get_data().is_empty() && {
+                    let custom_log =
+                        CustomRaftLog::new_from_data(req.get_custom_request().get_data());
+                    custom_log.get_type() == CustomRaftLogType::EngineMeta
+                        && custom_log
+                            .get_change_set()
+                            .map(|cs| cs.has_initial_flush())
+                            .unwrap_or(false)
+                };
+            // Reject new write proposals until we retry PrepareMerge, otherwise writes may
+            // slip in between "fence met" and "retry".
+            if !is_prepare_merge && !is_engine_meta_initial_flush {
+                return Err(Error::ProposalInMergingMode(self.region_id));
             }
         }
 
@@ -3579,13 +4122,15 @@ impl Peer {
         let ctx = match self.pre_propose(raft_ctx, &mut req) {
             Ok(ctx) => ctx,
             Err(e) => {
-                warn!(
-                    "skip proposal";
-                    "tag" => self.tag(),
-                    "peer_id" => self.peer.get_id(),
-                    "err" => ?e,
-                    "error_code" => %e.error_code(),
-                );
+                if !matches!(e, Error::PendingPrepareMerge(_)) {
+                    warn!(
+                        "skip proposal";
+                        "tag" => self.tag(),
+                        "peer_id" => self.peer.get_id(),
+                        "err" => ?e,
+                        "error_code" => %e.error_code(),
+                    );
+                }
                 return Err(e);
             }
         };
@@ -3595,10 +4140,17 @@ impl Peer {
             let buf = &mut self.encryption_buf;
             buf.truncate(0);
             req.write_to_vec(buf)?;
+
+            let timer = tikv_util::time::Instant::now_coarse();
             let mut data =
                 Vec::with_capacity(4 + buf.len() + encryption_key.encryption_block_size());
             data.put_u32(encryption_key.encryption_header());
             encryption_key.encrypt(buf, self.region_id, propose_index as u32, &mut data);
+            if !encryption_key.is_noop() {
+                RAFT_ENTRY_CRYPT_DURATION
+                    .encrypt
+                    .observe(timer.saturating_elapsed().as_secs_f64());
+            }
             data
         } else {
             req.write_to_bytes()?
@@ -3616,6 +4168,11 @@ impl Peer {
                 entry_size: data.len() as u64,
             });
         }
+        fail_point!("raft_propose_pause");
+        fail_point!("raft_propose", |_| Err(Error::NotLeader(
+            self.region_id,
+            None
+        )));
         self.raft_group.propose(ctx.to_vec(), data)?;
         if self.next_proposal_index() == propose_index {
             // The message is dropped silently, this usually due to leader absence
@@ -3625,6 +4182,19 @@ impl Peer {
         Ok(Either::Left(propose_index))
     }
 
+    /// Responds to a pre-transfer MsgTransferLeader from the leader.
+    ///
+    /// This handles the initial "pre-transfer" phase where the leader checks
+    /// if this follower is ready to become the new leader. The response
+    /// includes the follower's applied_index so the leader can verify the
+    /// follower has caught up sufficiently.
+    ///
+    /// Note: MsgTransferLeader is a raft message exchanged directly between
+    /// peers, NOT a raft log entry. It does not go through raft replication
+    /// or apply.
+    ///
+    /// This is different from `ack_transfer_leader_msg()` which responds to
+    /// AdminCmdType::TransferLeader (a raft command that goes through the log).
     pub(crate) fn execute_transfer_leader(
         &mut self,
         _ctx: &mut RaftContext,
@@ -3896,6 +4466,233 @@ impl Peer {
     pub fn needs_update_last_leader_committed_idx(&self) -> bool {
         self.busy_on_apply.is_some() && self.last_leader_committed_idx.is_none()
     }
+
+    /// Activates in-memory pessimistic locks when this peer becomes leader.
+    ///
+    /// Sets the lock table status to `Normal` and updates the term and version
+    /// to match the current peer state, enabling the scheduler to write
+    /// pessimistic locks to this peer's in-memory lock table.
+    fn activate_in_memory_pessimistic_locks(&mut self) {
+        fail_point!("activate_in_memory_pessimistic_locks");
+        // Clear any pending merge fence when becoming leader.
+        // The new leader starts fresh and any previous merge attempt is abandoned.
+        self.prepare_merge_fence = 0;
+        self.pending_prepare_merge = None;
+        {
+            let mut pessimistic_locks = self.txn_ext.pessimistic_locks.write();
+            if pessimistic_locks.status == LocksStatus::MergingRegion {
+                pessimistic_locks.status = LocksStatus::Normal;
+            }
+        }
+
+        let mut pessimistic_locks = self.txn_ext.pessimistic_locks.write();
+        pessimistic_locks.status = LocksStatus::Normal;
+        pessimistic_locks.term = self.term();
+        pessimistic_locks.version = self.region().get_region_epoch().get_version();
+    }
+
+    /// Clears in-memory pessimistic locks when this peer loses leadership.
+    ///
+    /// Sets the lock table status to `NotLeader`, clears all locks, and updates
+    /// the term and version. This ensures stale locks are not retained when
+    /// the peer is no longer the leader.
+    fn clear_in_memory_pessimistic_locks(&mut self) {
+        fail_point!("clear_in_memory_pessimistic_locks");
+        // Clear any pending merge fence when losing leadership.
+        // The merge cannot proceed without leadership.
+        self.prepare_merge_fence = 0;
+        self.pending_prepare_merge = None;
+        let mut pessimistic_locks = self.txn_ext.pessimistic_locks.write();
+        pessimistic_locks.status = LocksStatus::NotLeader;
+        pessimistic_locks.clear();
+        pessimistic_locks.term = self.term();
+        pessimistic_locks.version = self.region().get_region_epoch().get_version();
+    }
+
+    /// Proposes in-memory pessimistic locks before PrepareMerge.
+    ///
+    /// This ensures locks are persisted before the merge completes. The locks
+    /// will also be carried in CommitMerge to the target region.
+    /// Sets the lock table status to `MergingRegion`.
+    fn propose_locks_before_prepare_merge(
+        &mut self,
+        raft_ctx: &mut RaftContext,
+        size_limit: usize,
+    ) -> Result<()> {
+        fail_point!("before_propose_locks_before_prepare_merge", |_| Ok(()));
+        let pessimistic_locks = self.txn_ext.pessimistic_locks.upgradable_read();
+        if pessimistic_locks.is_empty() {
+            let mut pessimistic_locks = RwLockUpgradableReadGuard::upgrade(pessimistic_locks);
+            pessimistic_locks.status = LocksStatus::MergingRegion;
+            return Ok(());
+        }
+
+        // Check that locks are in Normal status - if not, the locks might be
+        // transferring, so we should reject the merge.
+        if pessimistic_locks.status != LocksStatus::Normal {
+            return Err(box_err!(
+                "pessimistic locks status is {:?}, skip merging.",
+                pessimistic_locks.status
+            ));
+        }
+
+        // Check the size to avoid CommitMerge exceeding the size limit of a raft entry.
+        // This check is approximate - we'll check again with protobuf encoding.
+        if pessimistic_locks.memory_size > size_limit {
+            return Err(box_err!(
+                "pessimistic locks size {} exceed size limit {}, skip merging.",
+                pessimistic_locks.memory_size,
+                size_limit
+            ));
+        }
+
+        // Build the lock proposal command using CustomBuilder format.
+        // Include ALL locks including deleted ones, because merge should include
+        // all locks that the source region has.
+        let mut builder = CustomBuilder::new();
+        builder.set_type(CustomRaftLogType::PessimisticLock);
+        let mut lock_count = 0;
+        for (key, (lock, _deleted)) in &*pessimistic_locks {
+            // Note: append_lock expects raw key (not encoded key).
+            let raw_key = key.to_raw().unwrap();
+            builder.append_lock(&raw_key, &lock.to_lock().to_bytes());
+            lock_count += 1;
+        }
+
+        let mut cmd = RaftCmdRequest::default();
+        cmd.set_custom_request(builder.build());
+        cmd.mut_header().set_region_id(self.region_id);
+        cmd.mut_header()
+            .set_region_epoch(self.region().get_region_epoch().clone());
+        cmd.mut_header().set_peer(self.peer.clone());
+
+        let proposal_size = cmd.compute_size();
+        if proposal_size as usize > size_limit {
+            return Err(box_err!(
+                "pessimistic locks size {} exceed size limit {}, skip merging.",
+                proposal_size,
+                size_limit
+            ));
+        }
+
+        let mut pessimistic_locks = RwLockUpgradableReadGuard::upgrade(pessimistic_locks);
+        pessimistic_locks.status = LocksStatus::MergingRegion;
+        drop(pessimistic_locks);
+
+        debug!(
+            "propose pessimistic locks before prepare merge";
+            "region_id" => self.region_id,
+            "lock_count" => lock_count,
+        );
+
+        // Propose the locks - errors will be handled by the caller which will
+        // call post_propose_fail to reset the status.
+        self.propose_normal(raft_ctx, cmd)?;
+        Ok(())
+    }
+
+    /// Handles failure after proposing PrepareMerge.
+    ///
+    /// If the PrepareMerge proposal failed, we need to reset the lock status
+    /// from `MergingRegion` back to `Normal` if we're not actually merging.
+    pub(crate) fn post_propose_fail(&mut self, req_admin_cmd_type: Option<AdminCmdType>) {
+        if req_admin_cmd_type == Some(AdminCmdType::PrepareMerge) {
+            // If we just failed to propose PrepareMerge, the pessimistic locks status
+            // may have become MergingRegion incorrectly. Revert it unless we're
+            // actually in a merge.
+            let is_merging = self.is_merging()
+                || self
+                    .cmd_epoch_checker
+                    .last_cmd_index(AdminCmdType::PrepareMerge)
+                    .is_some();
+            if !is_merging {
+                let mut pessimistic_locks = self.txn_ext.pessimistic_locks.write();
+                if pessimistic_locks.status == LocksStatus::MergingRegion {
+                    pessimistic_locks.status = LocksStatus::Normal;
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub fn maybe_update_apply_unpersisted_log_state(&mut self, applied_index: u64) {
+        if self.min_safe_index_for_unpersisted_apply > 0
+            && self.min_safe_index_for_unpersisted_apply <= applied_index
+        {
+            if self.max_apply_unpersisted_log_limit > 0
+                && self
+                    .raft_group
+                    .raft
+                    .raft_log
+                    .max_apply_unpersisted_log_limit
+                    == 0
+            {
+                STORE_RAFT_ENABLE_UNPERSISTED_APPLY_GAUGE.inc();
+                self.enable_apply_unpersisted_log_state = true;
+            }
+            self.raft_group
+                .raft
+                .set_max_apply_unpersisted_log_limit(self.max_apply_unpersisted_log_limit);
+            self.min_safe_index_for_unpersisted_apply = 0;
+        }
+    }
+
+    #[inline]
+    pub fn disable_apply_unpersisted_log(&mut self, min_enable_index: u64) {
+        self.min_safe_index_for_unpersisted_apply =
+            std::cmp::max(self.min_safe_index_for_unpersisted_apply, min_enable_index);
+        if self
+            .raft_group
+            .raft
+            .raft_log
+            .max_apply_unpersisted_log_limit
+            > 0
+        {
+            self.raft_group.raft.set_max_apply_unpersisted_log_limit(0);
+        }
+        // NOTE: `max_apply_unpersisted_log_limit` can be reset in raft-rs when leader
+        // demote to follower, in this case, we should still decrease the
+        // metrics counter.
+        if self.enable_apply_unpersisted_log_state {
+            self.enable_apply_unpersisted_log_state = false;
+            STORE_RAFT_ENABLE_UNPERSISTED_APPLY_GAUGE.dec();
+        }
+    }
+
+    #[allow(unused)]
+    // TODO: support dynamic configuration changes.
+    pub fn adjust_cfg_if_changed(&mut self, ctx: &RaftContext) {
+        let raft_max_inflight_msgs = ctx.cfg.raft_max_inflight_msgs;
+        if self.is_leader() && (raft_max_inflight_msgs != self.raft_max_inflight_msgs) {
+            let peers: Vec<_> = self.region().get_peers().into();
+            for p in peers {
+                if p != self.peer {
+                    self.raft_group
+                        .raft
+                        .adjust_max_inflight_msgs(p.get_id(), raft_max_inflight_msgs);
+                }
+            }
+            self.raft_max_inflight_msgs = raft_max_inflight_msgs;
+        }
+        self.raft_group.raft.r.max_msg_size = ctx.cfg.raft_max_size_per_msg.0;
+        self.max_apply_unpersisted_log_limit = ctx.cfg.max_apply_unpersisted_log_limit;
+        if self
+            .raft_group
+            .raft
+            .raft_log
+            .max_apply_unpersisted_log_limit
+            != self.max_apply_unpersisted_log_limit
+        {
+            if self.max_apply_unpersisted_log_limit == 0 {
+                self.disable_apply_unpersisted_log(0);
+            } else if self.is_leader() {
+                // Currently only enable unpersisted apply on leader.
+                self.maybe_update_apply_unpersisted_log_state(
+                    self.raft_group.raft.raft_log.applied,
+                );
+            }
+        }
+    }
 }
 
 /// `RequestPolicy` decides how we handle a request.
@@ -3925,6 +4722,11 @@ pub trait RequestInspector {
                 return RequestPolicy::ProposeConfChange;
             }
             if get_transfer_leader_cmd(req).is_some() {
+                let flags = WriteBatchFlags::from_bits_truncate(req.get_header().get_flags());
+                if flags.contains(WriteBatchFlags::TRANSFER_LEADER_PROPOSAL) {
+                    // TransferLeader as a raft proposal (used as fence for in-memory locks).
+                    return RequestPolicy::ProposeNormal;
+                }
                 return RequestPolicy::ProposeTransferLeader;
             }
             return RequestPolicy::ProposeNormal;
@@ -3932,6 +4734,7 @@ pub trait RequestInspector {
         if req.has_custom_request() {
             return RequestPolicy::ProposeNormal;
         }
+
         if req.get_header().get_read_quorum() {
             return RequestPolicy::ReadIndex;
         }
@@ -4249,7 +5052,10 @@ impl<'a> PreprocessContext<'a> {
     }
 
     pub fn build_apply_msg_for_replication(&mut self, entries: Vec<Entry>) {
-        let msg = ApplyMsg::Apply(MsgApply::new_for_replication(entries));
+        let msg = ApplyMsg::Apply {
+            start: StdInstant::now(),
+            apply: MsgApply::new_for_replication(entries),
+        };
         self.apply_msgs.msgs.push(msg);
     }
 

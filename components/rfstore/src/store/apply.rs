@@ -7,14 +7,14 @@ use std::{
     fmt::{self, Debug, Formatter},
     mem,
     ops::RangeBounds,
-    sync::{atomic::AtomicU64, Arc, Mutex},
+    sync::Arc,
     time::Duration,
     vec::Drain,
 };
 
 use api_version::{api_v2::is_whole_keyspace_range, ApiV2};
 use bytes::{Buf, Bytes};
-use cloud_encryption::EncryptionKey;
+use cloud_encryption::{current_data_key_from_encryption_meta_bytes, EncryptionKey};
 use engine_traits::{CF_LOCK, CF_WRITE};
 use fail::fail_point;
 use kvengine::{
@@ -55,6 +55,7 @@ use raftstore::{
     },
 };
 use rand::Rng;
+use rfengine::get_region_keyspace_id_u32;
 use tikv_alloc::TraceEvent;
 use tikv_util::{
     box_err, debug, error, info,
@@ -62,10 +63,11 @@ use tikv_util::{
     spawn_anonymous_thread_with,
     store::{find_peer, find_peer_mut, remove_peer},
     sys::thread::StdThreadBuildWrapper,
-    time::{duration_to_sec, Instant},
+    time::{duration_to_sec, Instant, InstantExt},
     txn_debug, warn,
 };
 use time::Timespec;
+use tracker::GLOBAL_TRACKERS;
 use txn_types::{Key, LockType, Write, WriteType};
 
 use self::memory::MEMTRACE_APPLYS;
@@ -75,7 +77,10 @@ use crate::{
     store::{
         apply::memtrace::ApplyMemoryTrace,
         cmd_resp::{bind_term, err_resp},
-        metrics::{LOCK_CACHE_CAPCITY, LOCK_CACHE_LEN, STORE_PROPOSE_SWITCH_MEM_TABLE_COUNTER},
+        metrics::{
+            APPLY_HANDLE_BATCH_COUNT_HISTOGRAM, APPLY_POLL_DURATION_HISTOGRAM, LOCK_CACHE_CAPCITY,
+            LOCK_CACHE_LEN, STORE_PROPOSE_SWITCH_MEM_TABLE_COUNTER,
+        },
     },
     RaftRouter, RaftStoreRouter,
 };
@@ -201,6 +206,12 @@ pub enum ExecResult {
     RestoreShard {
         cs: kvenginepb::ChangeSet,
     },
+    TransferLeader {
+        term: u64,
+    },
+    SyncEncryptionMeta {
+        region_id: u64,
+    },
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -240,14 +251,6 @@ impl ApplyMsgs {
             _ => None,
         }
     }
-}
-
-pub(crate) struct ApplyBatch {
-    pub(crate) applier: Arc<Mutex<Applier>>,
-    pub(crate) msgs: Vec<ApplyMsg>,
-    pub(crate) applying_cnt: Arc<AtomicU64>,
-    pub(crate) send_time: Instant,
-    pub(crate) estimated_size: usize,
 }
 
 /// The Applier of a Region which is responsible for handling committed
@@ -744,7 +747,7 @@ impl Applier {
             AdminCmdType::ChangePeer => self.exec_change_peer(ctx, request),
             AdminCmdType::ChangePeerV2 => self.exec_change_peer_v2(ctx, request),
             AdminCmdType::BatchSplit => self.exec_split(ctx, request),
-            AdminCmdType::TransferLeader => Err(box_err!("transfer leader won't exec")),
+            AdminCmdType::TransferLeader => self.exec_transfer_leader(request, ctx.exec_log_term),
             AdminCmdType::PrepareMerge => self.exec_prepare_merge(ctx),
             AdminCmdType::RollbackMerge => self.exec_rollback_merge(ctx, req.get_admin_request()),
             AdminCmdType::CommitMerge => self.exec_commit_merge(ctx, req.get_admin_request()),
@@ -804,6 +807,7 @@ impl Applier {
             "log" => format!("{}", cl)
         );
         let timer = Instant::now();
+        let mut sync_encryption_meta = false;
         match cl.get_type() {
             CustomRaftLogType::Prewrite => cl.iterate_lock(|k, v| {
                 wb.put(mvcc::LOCK_CF, k, v, 0, &[], 0);
@@ -850,6 +854,20 @@ impl Applier {
                     if cs.shard_ver == current_ver {
                         if is_property_change_set(&cs) {
                             wb.set_property(cs.get_property_key(), cs.get_property_value());
+                            if cs.get_property_key() == ENCRYPTION_META_KEY {
+                                self.encryption_key = current_data_key_from_encryption_meta_bytes(
+                                    ctx.engine.get_encryption_key_manager(),
+                                    cs.get_property_value(),
+                                    get_region_keyspace_id_u32(&self.region),
+                                )
+                                .ok();
+                                info!(
+                                    "{} exec custom log: encryption_key updated after sync",
+                                    self.tag();
+                                    "log_index" => log_index,
+                                );
+                                sync_encryption_meta = true;
+                            }
                         }
                         if cs.has_major_compaction()
                             && cs.get_major_compaction().get_update_inner_key_offset()
@@ -913,14 +931,20 @@ impl Applier {
         mem_states.update(mem_table_size, unpersisted_props_size);
         self.maybe_propose_switch_mem_table(ctx, timer);
         let elapsed = timer.saturating_elapsed_secs();
-        ctx.apply_time.observe(elapsed); // waterfall
         STORE_APPLY_LOG_HISTOGRAM.observe(elapsed);
         // self.metrics.written_bytes += wb.estimated_size() as u64;
         // self.metrics.written_keys += wb.num_entries() as u64;
         let mut resp = RaftCmdResponse::default();
         let header = RaftResponseHeader::default();
         resp.set_header(header);
-        Ok((resp, ApplyResult::None, kv_requests))
+        let apply_result = if sync_encryption_meta {
+            ApplyResult::Res(ExecResult::SyncEncryptionMeta {
+                region_id: self.region_id(),
+            })
+        } else {
+            ApplyResult::None
+        };
+        Ok((resp, apply_result, kv_requests))
     }
 
     /// Applies raft command.
@@ -1007,6 +1031,11 @@ impl Applier {
                     self.region = region.clone();
                 }
                 ExecResult::RestoreShard { .. } => unreachable!(),
+                ExecResult::TransferLeader { .. } => {
+                    // TransferLeader doesn't modify region state.
+                    // It's handled by store_fsm to send ack message.
+                }
+                ExecResult::SyncEncryptionMeta { .. } => {}
             }
         }
         // TODO: if we have exec_result, maybe we should return this callback too. Outer
@@ -1021,6 +1050,10 @@ impl Applier {
         }
 
         if let Some(cmd_cb) = cmd_cb {
+            let now = std::time::Instant::now();
+            for tracker in cmd_cb.write_trackers() {
+                tracker.observe(now, &ctx.apply_time, |t| &mut t.metrics.apply_time_nanos);
+            }
             cmd_cb.invoke_with_response(response);
         }
     }
@@ -1191,6 +1224,24 @@ impl Applier {
         ))
     }
 
+    fn exec_transfer_leader(
+        &self,
+        request: &AdminRequest,
+        term: u64,
+    ) -> Result<(AdminResponse, ApplyResult)> {
+        let resp = AdminResponse::default();
+        let peer = request.get_transfer_leader().get_peer();
+        // Only execute TransferLeader if the expected new leader is self.
+        // This produces ExecResult::TransferLeader which triggers
+        // ack_transfer_leader_msg on the follower that will become the new
+        // leader.
+        if peer.get_id() == self.id() {
+            Ok((resp, ApplyResult::Res(ExecResult::TransferLeader { term })))
+        } else {
+            Ok((resp, ApplyResult::None))
+        }
+    }
+
     fn handle_raft_entry_conf_change(
         &mut self,
         ctx: &mut ApplyContext,
@@ -1260,6 +1311,7 @@ impl Applier {
                 properties,
                 ctx.engine.get_encryption_key_manager(),
                 &ctx.engine.get_master_key(),
+                get_region_keyspace_id_u32(&self.region),
             )
         } else {
             None
@@ -1648,6 +1700,7 @@ impl Applier {
                 snap.get_properties(),
                 ctx.engine.get_encryption_key_manager(),
                 &ctx.engine.get_master_key(),
+                ApiV2::get_u32_keyspace_id_by_key(snap.get_outer_start()),
             );
             self.region.mut_region_epoch().set_version(cs.shard_ver + 1);
             exec_results.push_back(ExecResult::RestoreShard { cs });
@@ -2099,7 +2152,19 @@ impl Applier {
         }
 
         match msg {
-            ApplyMsg::Apply(apply) => {
+            ApplyMsg::Apply { start, apply } => {
+                let apply_wait = start.saturating_elapsed();
+                ctx.apply_wait.observe(apply_wait.as_secs_f64());
+                for tracker in apply
+                    .cbs
+                    .iter()
+                    .flat_map(|p| p.cb.write_trackers())
+                    .flat_map(|ts| ts.as_tracker_token())
+                {
+                    GLOBAL_TRACKERS.with_tracker(tracker, |t| {
+                        t.metrics.apply_wait_nanos = apply_wait.as_nanos() as u64;
+                    });
+                }
                 self.handle_apply(ctx, apply);
             }
             ApplyMsg::Registration(reg) => {
@@ -2717,6 +2782,10 @@ pub struct ApplyContext {
     wb: RefCell<WriteBatch>,
     pub(crate) apply_wait: LocalHistogram,
     pub(crate) apply_time: LocalHistogram,
+    pub(crate) fut_handle_batch_count: LocalHistogram,
+    pub(crate) future_exec_dur: LocalHistogram,
+    // a counter used for flushing local metrics.
+    pub(crate) handle_counter: u64,
     pub(crate) observer: Option<Box<dyn ApplyObserver>>,
     pub(crate) coprocessor_host: Option<CoprocessorHost<kvengine::Engine>>,
     pub(crate) cmd_batch: Vec<CmdBatch>,
@@ -2736,6 +2805,9 @@ impl ApplyContext {
             wb: RefCell::new(WriteBatch::default()),
             apply_wait: APPLY_TASK_WAIT_TIME_HISTOGRAM.local(),
             apply_time: APPLY_TIME_HISTOGRAM.local(),
+            fut_handle_batch_count: APPLY_HANDLE_BATCH_COUNT_HISTOGRAM.local(),
+            future_exec_dur: APPLY_POLL_DURATION_HISTOGRAM.local(),
+            handle_counter: 0,
             observer: None,
             coprocessor_host,
             cmd_batch: vec![],
@@ -2776,6 +2848,17 @@ impl ApplyContext {
             if let Err(err) = router.peer_sender.send((region_id, msg)) {
                 warn!("send apply result error {:?}", err);
             }
+        }
+    }
+
+    pub(crate) fn maybe_flush_metrics(&mut self) {
+        self.handle_counter += 1;
+        if self.handle_counter >= 128 {
+            self.handle_counter = 0;
+            self.apply_wait.flush();
+            self.apply_time.flush();
+            self.fut_handle_batch_count.flush();
+            self.future_exec_dur.flush();
         }
     }
 }
