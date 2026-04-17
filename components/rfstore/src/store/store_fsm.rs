@@ -91,6 +91,7 @@ struct Workers {
     gc_worker: LazyWorker<GcTask>,
     schema_worker: LazyWorker<SchemaTask>,
     read_worker: tikv_util::worker::Worker,
+    disk_check_dispatch_worker: tikv_util::worker::Worker,
     coprocessor_host: CoprocessorHost,
 }
 
@@ -171,6 +172,9 @@ impl RaftBatchSystem {
             .unwrap();
         }
         // Create schedulers for inspecting latency jitters of disk I/O operations.
+        let disk_check_dispatch_worker = Builder::new("disk_check_dispatcher")
+            .thread_count(1)
+            .create();
         let mut disk_check_schedulers = HashMap::new();
         {
             // Inspect disks of rfengine.
@@ -183,7 +187,7 @@ impl RaftBatchSystem {
                 DiskCheckRunner::new(rfdb_dir.unwrap().to_path_buf())
             };
             let disk_check_scheduler =
-                background_worker.start("raft-disk-check-worker", disk_check_runner);
+                disk_check_dispatch_worker.start("raft-disk-check-worker", disk_check_runner);
             disk_check_schedulers.insert(InspectFactor::RaftDisk as u8, disk_check_scheduler);
             // Inspect kvengine disks that are not on rfengine mounts.
             let independent_kvdb_dirs = kvdb_dirs
@@ -199,7 +203,7 @@ impl RaftBatchSystem {
             if !independent_kvdb_dirs.is_empty() {
                 let disk_check_runner = DiskCheckRunner::new_multi(independent_kvdb_dirs);
                 let disk_check_scheduler =
-                    background_worker.start("kvdb-disk-check-worker", disk_check_runner);
+                    disk_check_dispatch_worker.start("kvdb-disk-check-worker", disk_check_runner);
                 disk_check_schedulers.insert(InspectFactor::KvDisk as u8, disk_check_scheduler);
             }
         }
@@ -240,6 +244,7 @@ impl RaftBatchSystem {
             gc_worker,
             schema_worker,
             read_worker,
+            disk_check_dispatch_worker,
             coprocessor_host: coprocessor_host.clone(),
         };
         let pd_scheduler = workers.pd_worker.scheduler();
@@ -297,6 +302,7 @@ impl RaftBatchSystem {
             workers.pd_worker.scheduler(),
             concurrency_manager,
             workers.pd_worker.remote(),
+            background_worker.remote(),
             ctx.engines.kv.clone(),
             raft_cpu_util_collector,
             resource_controller.get_transfer_leader_limiter().unwrap(),
@@ -430,6 +436,7 @@ impl RaftBatchSystem {
         workers.pd_worker.stop();
         workers.schema_worker.stop();
         workers.read_worker.stop();
+        workers.disk_check_dispatch_worker.stop();
         fail_point!("after_shutdown_apply");
         workers.coprocessor_host.shutdown();
     }
@@ -1329,14 +1336,17 @@ impl<'a> StoreMsgHandler<'a> {
             StoreMsg::LatencyInspect {
                 factor,
                 send_time,
+                ttl,
                 mut inspector,
             } => {
-                inspector.record_wait_duration(send_time.saturating_elapsed());
+                let elapsed = send_time.saturating_elapsed();
+                inspector.record_wait_duration(elapsed);
                 // Send LatencyInspector to disk_check_scheduler to inspect latency.
                 if let Some(scheduler) = self.ctx.global.disk_check_schedulers.get(&(factor as u8))
                 {
                     if let Err(e) = scheduler.schedule(DiskCheckTask::InspectLatency {
                         start_ts: Instant::now(),
+                        ttl: ttl.saturating_sub(elapsed),
                         inspector,
                     }) {
                         warn!(

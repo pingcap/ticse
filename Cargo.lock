@@ -1592,7 +1592,7 @@ dependencies = [
  "pd_client",
  "prometheus",
  "prometheus-static-metric",
- "protobuf",
+ "protobuf 2.8.0",
  "raft",
  "raftstore",
  "resolved_ts",
@@ -1686,7 +1686,7 @@ dependencies = [
  "kvproto",
  "native_br",
  "pd_client",
- "protobuf",
+ "protobuf 2.8.0",
  "schema",
  "security",
  "serde",
@@ -1898,7 +1898,7 @@ dependencies = [
  "lazy_static",
  "openssl",
  "prometheus",
- "protobuf",
+ "protobuf 2.8.0",
  "thiserror 1.0.44",
  "tikv_util",
  "url",
@@ -1921,7 +1921,7 @@ dependencies = [
  "kvenginepb",
  "kvproto",
  "openssl",
- "protobuf",
+ "protobuf 2.8.0",
  "rand 0.8.5",
  "serde",
  "serde_derive",
@@ -1930,6 +1930,7 @@ dependencies = [
  "strum 0.27.2",
  "tencentcloud",
  "thiserror 1.0.44",
+ "tikv_util",
  "tokio",
  "workspace-hack",
  "zeroize",
@@ -1995,7 +1996,7 @@ dependencies = [
  "prometheus",
  "prometheus-static-metric",
  "promptly",
- "protobuf",
+ "protobuf 2.8.0",
  "raft",
  "raftstore",
  "rand 0.8.5",
@@ -2079,7 +2080,7 @@ dependencies = [
  "pd_client",
  "prometheus",
  "prometheus-static-metric",
- "protobuf",
+ "protobuf 2.8.0",
  "quick_cache",
  "rand 0.8.5",
  "replication_worker",
@@ -2128,7 +2129,7 @@ dependencies = [
  "error_code",
  "libc 0.2.174",
  "panic_hook",
- "protobuf",
+ "protobuf 2.8.0",
  "rand 0.8.5",
  "static_assertions",
  "thiserror 1.0.44",
@@ -2559,7 +2560,7 @@ dependencies = [
  "log_wrappers",
  "native_br",
  "pd_client",
- "protobuf",
+ "protobuf 2.8.0",
  "raft-proto",
  "rfengine",
  "rfenginepb",
@@ -3108,7 +3109,7 @@ dependencies = [
  "online_config",
  "openssl",
  "prometheus",
- "protobuf",
+ "protobuf 2.8.0",
  "rand 0.8.5",
  "serde",
  "serde_derive",
@@ -3137,7 +3138,7 @@ dependencies = [
  "file_system",
  "kvproto",
  "openssl",
- "protobuf",
+ "protobuf 2.8.0",
  "rust-ini",
  "slog",
  "slog-global",
@@ -3166,7 +3167,7 @@ dependencies = [
  "online_config",
  "prometheus",
  "prometheus-static-metric",
- "protobuf",
+ "protobuf 2.8.0",
  "raft",
  "rand 0.8.5",
  "regex",
@@ -3197,7 +3198,7 @@ dependencies = [
  "file_system",
  "kvproto",
  "log_wrappers",
- "protobuf",
+ "protobuf 2.8.0",
  "quick_cache",
  "raft",
  "serde",
@@ -3397,7 +3398,7 @@ dependencies = [
  "matches",
  "openssl",
  "prometheus",
- "protobuf",
+ "protobuf 2.8.0",
  "rand 0.8.5",
  "rust-ini",
  "slog",
@@ -3439,7 +3440,7 @@ dependencies = [
  "matches",
  "nix 0.24.3",
  "once_cell",
- "protobuf",
+ "protobuf 2.8.0",
  "rust-ini",
  "signal-hook",
  "slog",
@@ -4057,7 +4058,7 @@ dependencies = [
  "libc 0.2.174",
  "log",
  "parking_lot 0.11.1",
- "protobuf",
+ "protobuf 2.8.0",
 ]
 
 [[package]]
@@ -4066,7 +4067,7 @@ version = "0.10.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ed97a17310fd00ff4109357584a00244e2a785d05b7ee0ef4d1e8fb1d84266df"
 dependencies = [
- "protobuf",
+ "protobuf 2.8.0",
 ]
 
 [[package]]
@@ -4079,7 +4080,7 @@ dependencies = [
  "futures-util",
  "grpcio",
  "log",
- "protobuf",
+ "protobuf 2.8.0",
 ]
 
 [[package]]
@@ -5061,7 +5062,7 @@ dependencies = [
  "prometheus",
  "prometheus-static-metric",
  "proptest",
- "protobuf",
+ "protobuf 2.8.0",
  "quick-xml 0.23.1",
  "quick_cache",
  "rand 0.8.5",
@@ -5109,7 +5110,7 @@ dependencies = [
 name = "kvenginepb"
 version = "0.0.1"
 dependencies = [
- "protobuf",
+ "protobuf 2.8.0",
  "protobuf-codegen-pure",
  "workspace-hack",
 ]
@@ -5122,7 +5123,7 @@ dependencies = [
  "bytes",
  "futures 0.3.28",
  "grpcio",
- "protobuf",
+ "protobuf 2.8.0",
  "protobuf-build",
  "raft-proto",
 ]
@@ -5504,7 +5505,7 @@ dependencies = [
  "pd_client",
  "prometheus",
  "proptest",
- "protobuf",
+ "protobuf 2.8.0",
  "rand 0.8.5",
  "rfengine",
  "rfstore",
@@ -5544,7 +5545,7 @@ name = "log_wrappers"
 version = "0.0.1"
 dependencies = [
  "hex 0.4.3",
- "protobuf",
+ "protobuf 2.8.0",
  "slog",
  "slog-term",
  "tikv_alloc",
@@ -5771,7 +5772,7 @@ dependencies = [
  "native_br",
  "pd_client",
  "prometheus",
- "protobuf",
+ "protobuf 2.8.0",
  "raft",
  "raft-proto",
  "raftstore",
@@ -6033,7 +6034,7 @@ dependencies = [
  "pd_client",
  "prometheus",
  "proptest",
- "protobuf",
+ "protobuf 2.8.0",
  "raft",
  "rand 0.8.5",
  "regex",
@@ -6963,9 +6964,9 @@ checksum = "439ee305def115ba05938db6eb1644ff94165c5ab5e9420d1c1bcedbba909391"
 
 [[package]]
 name = "pprof"
-version = "0.14.0"
+version = "0.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ebbe2f8898beba44815fdc9e5a4ae9c929e21c5dc29b0c774a15555f7f58d6d0"
+checksum = "38a01da47675efa7673b032bf8efd8214f1917d89685e07e395ab125ea42b187"
 dependencies = [
  "aligned-vec",
  "backtrace",
@@ -6976,13 +6977,13 @@ dependencies = [
  "log",
  "nix 0.26.4",
  "once_cell",
- "parking_lot 0.12.5",
- "protobuf",
- "protobuf-codegen-pure",
+ "protobuf 3.7.2",
+ "protobuf-codegen 3.7.2",
  "smallvec",
+ "spin 0.10.0",
  "symbolic-demangle",
  "tempfile",
- "thiserror 1.0.44",
+ "thiserror 2.0.17",
 ]
 
 [[package]]
@@ -7143,7 +7144,7 @@ dependencies = [
  "libc 0.2.174",
  "memchr",
  "parking_lot 0.11.1",
- "protobuf",
+ "protobuf 2.8.0",
  "reqwest",
  "thiserror 1.0.44",
 ]
@@ -7353,6 +7354,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "protobuf"
+version = "3.7.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d65a1d4ddae7d8b5de68153b48f6aa3bba8cb002b243dbdbc55a5afbc98f99f4"
+dependencies = [
+ "once_cell",
+ "protobuf-support",
+ "thiserror 1.0.44",
+]
+
+[[package]]
 name = "protobuf-build"
 version = "0.15.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7360,8 +7372,8 @@ checksum = "c852d9625b912c3e50480cdc701f60f49890b5d7ad46198dd583600f15e7c6ec"
 dependencies = [
  "bitflags 1.3.2",
  "grpcio-compiler",
- "protobuf",
- "protobuf-codegen",
+ "protobuf 2.8.0",
+ "protobuf-codegen 2.8.0",
  "protobuf-src",
  "regex",
 ]
@@ -7372,7 +7384,22 @@ version = "2.8.0"
 source = "git+https://github.com/pingcap/rust-protobuf?branch=v2.8#de31a47f395c2f46dbfea2545517ea1b27ad0096"
 dependencies = [
  "heck 0.3.1",
- "protobuf",
+ "protobuf 2.8.0",
+]
+
+[[package]]
+name = "protobuf-codegen"
+version = "3.7.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5d3976825c0014bbd2f3b34f0001876604fe87e0c86cd8fa54251530f1544ace"
+dependencies = [
+ "anyhow",
+ "once_cell",
+ "protobuf 3.7.2",
+ "protobuf-parse",
+ "regex",
+ "tempfile",
+ "thiserror 1.0.44",
 ]
 
 [[package]]
@@ -7381,8 +7408,24 @@ version = "2.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "00993dc5fbbfcf9d8a005f6b6c29fd29fd6d86deba3ae3f41fd20c624c414616"
 dependencies = [
- "protobuf",
- "protobuf-codegen",
+ "protobuf 2.8.0",
+ "protobuf-codegen 2.8.0",
+]
+
+[[package]]
+name = "protobuf-parse"
+version = "3.7.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b4aeaa1f2460f1d348eeaeed86aea999ce98c1bded6f089ff8514c9d9dbdc973"
+dependencies = [
+ "anyhow",
+ "indexmap 2.10.0",
+ "log",
+ "protobuf 3.7.2",
+ "protobuf-support",
+ "tempfile",
+ "thiserror 1.0.44",
+ "which",
 ]
 
 [[package]]
@@ -7392,6 +7435,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c7ac8852baeb3cc6fb83b93646fb93c0ffe5d14bf138c945ceb4b9948ee0e3c1"
 dependencies = [
  "autotools",
+]
+
+[[package]]
+name = "protobuf-support"
+version = "3.7.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3e36c2f31e0a47f9280fb347ef5e461ffcd2c52dd520d8e216b52f93b0b0d7d6"
+dependencies = [
+ "thiserror 1.0.44",
 ]
 
 [[package]]
@@ -7473,7 +7525,7 @@ dependencies = [
  "bytes",
  "fxhash",
  "getset",
- "protobuf",
+ "protobuf 2.8.0",
  "raft-proto",
  "rand 0.8.5",
  "slog",
@@ -7486,7 +7538,7 @@ version = "0.7.0"
 source = "git+https://github.com/tikv/raft-rs?branch=master#0d01b20312f74889a5e44ad4180aade5da2f16fa"
 dependencies = [
  "bytes",
- "protobuf",
+ "protobuf 2.8.0",
  "protobuf-build",
 ]
 
@@ -7533,7 +7585,7 @@ dependencies = [
  "pd_client",
  "prometheus",
  "prometheus-static-metric",
- "protobuf",
+ "protobuf 2.8.0",
  "raft",
  "raft-proto",
  "rand 0.8.5",
@@ -7895,7 +7947,7 @@ dependencies = [
  "pd_client",
  "prometheus",
  "prometheus-static-metric",
- "protobuf",
+ "protobuf 2.8.0",
  "raft",
  "raftstore",
  "resolved_ts",
@@ -7989,7 +8041,7 @@ dependencies = [
  "online_config",
  "pd_client",
  "prometheus",
- "protobuf",
+ "protobuf 2.8.0",
  "raft",
  "raftstore",
  "rfstore",
@@ -8098,7 +8150,7 @@ dependencies = [
  "papaya",
  "prometheus",
  "prometheus-static-metric",
- "protobuf",
+ "protobuf 2.8.0",
  "quick_cache",
  "raft",
  "raft-proto",
@@ -8126,7 +8178,7 @@ dependencies = [
 name = "rfenginepb"
 version = "0.1.0"
 dependencies = [
- "protobuf",
+ "protobuf 2.8.0",
  "protobuf-codegen-pure",
  "workspace-hack",
 ]
@@ -8174,7 +8226,7 @@ dependencies = [
  "pin-project",
  "prometheus",
  "prometheus-static-metric",
- "protobuf",
+ "protobuf 2.8.0",
  "raft",
  "raft-proto",
  "raftstore",
@@ -9333,6 +9385,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6980e8d7511241f8acf4aebddbb1ff938df5eebe98691418c4468d0b72a96a67"
 
 [[package]]
+name = "spin"
+version = "0.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d5fe4ccb98d9c292d56fec89a5e07da7fc4cf0dc11e156b41793132775d3e591"
+dependencies = [
+ "lock_api",
+]
+
+[[package]]
 name = "spki"
 version = "0.5.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -10007,7 +10068,7 @@ dependencies = [
  "nix 0.24.3",
  "parking_lot 0.12.5",
  "pd_client",
- "protobuf",
+ "protobuf 2.8.0",
  "quick-xml 0.23.1",
  "raftstore",
  "rand 0.8.5",
@@ -10056,7 +10117,7 @@ dependencies = [
  "engine_rocks",
  "futures 0.3.28",
  "kvproto",
- "protobuf",
+ "protobuf 2.8.0",
  "resource_metering",
  "security",
  "test_storage",
@@ -10135,7 +10196,7 @@ dependencies = [
  "lazy_static",
  "log_wrappers",
  "pd_client",
- "protobuf",
+ "protobuf 2.8.0",
  "raft",
  "raftstore",
  "rand 0.8.5",
@@ -10270,7 +10331,7 @@ dependencies = [
  "procinfo",
  "profiler",
  "proptest",
- "protobuf",
+ "protobuf 2.8.0",
  "raft",
  "raft-proto",
  "raftstore",
@@ -10469,7 +10530,7 @@ dependencies = [
  "num-derive",
  "num-traits",
  "ordered-float 2.10.0",
- "protobuf",
+ "protobuf 2.8.0",
  "regex",
  "serde",
  "serde_json",
@@ -10503,7 +10564,7 @@ dependencies = [
  "kvproto",
  "log_wrappers",
  "match-template",
- "protobuf",
+ "protobuf 2.8.0",
  "slog",
  "slog-global",
  "smallvec",
@@ -10541,7 +10602,7 @@ dependencies = [
  "openssl",
  "panic_hook",
  "profiler",
- "protobuf",
+ "protobuf 2.8.0",
  "rand 0.8.5",
  "regex",
  "safemem",
@@ -10641,7 +10702,7 @@ dependencies = [
  "procinfo",
  "prometheus",
  "prometheus-static-metric",
- "protobuf",
+ "protobuf 2.8.0",
  "quick_cache",
  "raft",
  "raftstore",
@@ -10891,7 +10952,7 @@ dependencies = [
  "procinfo",
  "prometheus",
  "prometheus-static-metric",
- "protobuf",
+ "protobuf 2.8.0",
  "rand 0.8.5",
  "regex",
  "serde",
@@ -10995,7 +11056,7 @@ source = "git+https://github.com/pingcap/tipb.git#9fd33ded6f2c94633e601104cde26f
 dependencies = [
  "futures 0.3.28",
  "grpcio",
- "protobuf",
+ "protobuf 2.8.0",
  "protobuf-build",
 ]
 
@@ -12321,7 +12382,7 @@ dependencies = [
  "phf_shared 0.11.3",
  "proc-macro2",
  "prost 0.11.9",
- "protobuf",
+ "protobuf 2.8.0",
  "protobuf-build",
  "rand 0.8.5",
  "rand_core 0.6.2",
