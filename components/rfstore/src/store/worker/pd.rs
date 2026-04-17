@@ -52,6 +52,7 @@ use pd_client::{BucketStat, PdClient, RegionStat, merge_bucket_stats, metrics::*
 use prometheus::local::LocalHistogram;
 use raft::{StateRole, eraftpb::ConfChangeType};
 use raftstore::store::{ReadStats, TxnExt, WriteStats, util, util::ConfChangeKind};
+use rand::Rng;
 use resource_control::TransferLeaderLimiter;
 use resource_metering::{Collector, RawRecords};
 use schema::schema::StorageClass;
@@ -82,6 +83,7 @@ use crate::{
 };
 
 type RecordPairVec = Vec<pdpb::RecordPair>;
+const WATCH_GC_STATES_RETRY_BACKOFF_UPPER_BOUND_MILLIS: u64 = 60_000;
 
 #[derive(Clone)]
 pub struct FlowStatsReporter {
@@ -1869,6 +1871,26 @@ impl PdRunner {
         self.remote.spawn(f);
     }
 
+    async fn backoff_on_watch_gc_state_retry(error: Option<pd_client::Error>) {
+        #[allow(unused_mut)]
+        let mut delay = Duration::from_millis(
+            rand::thread_rng().gen_range(0..=WATCH_GC_STATES_RETRY_BACKOFF_UPPER_BOUND_MILLIS),
+        );
+
+        (|| {
+            fail_point!("watch_gc_states_backoff_delay", |value| {
+                let millis = value.unwrap_or_default().parse::<u64>().unwrap();
+                delay = Duration::from_millis(millis);
+            });
+        })();
+
+        info!("watch gc states backoff on retry"; "delay" => ?delay, "error" => ?error);
+        let _ = GLOBAL_TIMER_HANDLE
+            .delay(std::time::Instant::now() + delay)
+            .compat()
+            .await;
+    }
+
     fn handle_update_gc_safe_point_with_cluster_gc_states(&mut self) {
         if self
             .cluster_gc_states_watch_started
@@ -1964,17 +1986,10 @@ impl PdRunner {
                         break;
                     }
                     Err(err) => {
-                        warn!(
-                            "watch gc states stream failed, will retry";
-                            "err" => ?err,
-                        );
-                        let _ = GLOBAL_TIMER_HANDLE
-                            .delay(std::time::Instant::now() + Duration::from_secs(1))
-                            .compat()
-                            .await;
+                        Self::backoff_on_watch_gc_state_retry(Some(err)).await;
                     }
                     Ok(()) => {
-                        debug!("watch gc states stream done, reconnect");
+                        Self::backoff_on_watch_gc_state_retry(None).await;
                     }
                 }
             }

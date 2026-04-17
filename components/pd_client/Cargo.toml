@@ -27,6 +27,7 @@ log = { workspace = true }
 log_wrappers = { workspace = true }
 prometheus = { workspace = true }
 prometheus-static-metric = { workspace = true }
+rand = { workspace = true }
 regex = { workspace = true }
 security = { workspace = true }
 semver = { workspace = true }
@@ -46,4 +47,3 @@ workspace-hack = { version = "0.1", path = "../../workspace-hack" }
 yatp = { workspace = true }
 
 [dev-dependencies]
-rand = { workspace = true }

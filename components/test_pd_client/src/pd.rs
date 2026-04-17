@@ -1207,6 +1207,7 @@ pub struct TestPdClient {
     trigger_tso_failure: AtomicBool,
     feature_gate: FeatureGate,
     trigger_leader_info_loss: AtomicBool,
+    watch_gc_states_disconnect_count: AtomicUsize,
     keyspace_encryption: RwLock<HashMap<u32, KeyspaceEncryptionConfig>>,
 }
 
@@ -1231,6 +1232,7 @@ impl TestPdClient {
             tso: AtomicU64::new(1),
             trigger_tso_failure: AtomicBool::new(false),
             trigger_leader_info_loss: AtomicBool::new(false),
+            watch_gc_states_disconnect_count: AtomicUsize::new(0),
             feature_gate,
             keyspace_encryption: Default::default(),
         }
@@ -1661,6 +1663,12 @@ impl TestPdClient {
 
     pub fn trigger_leader_info_loss(&self) {
         self.trigger_leader_info_loss.store(true, Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    fn trigger_watch_gc_states_disconnect(&self, count: usize) {
+        self.watch_gc_states_disconnect_count
+            .store(count, Ordering::SeqCst);
     }
 
     pub fn shutdown_store(&self, store_id: u64) {
@@ -2233,6 +2241,16 @@ impl PdClient for TestPdClient {
             collect_current_gc_states_for_watch(&cluster, exclude_gc_barriers)
         };
 
+        if self
+            .watch_gc_states_disconnect_count
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |count| {
+                count.checked_sub(1)
+            })
+            .is_ok()
+        {
+            return Err(Error::ChannelDrop);
+        }
+
         loop {
             let _ = GLOBAL_TIMER_HANDLE
                 .delay(std::time::Instant::now() + GC_STATE_WATCH_POLL_INTERVAL)
@@ -2258,7 +2276,6 @@ impl PdClient for TestPdClient {
             last_gc_states = current_gc_states;
         }
     }
-
     fn get_store_stats_async(&self, store_id: u64) -> BoxFuture<'_, Result<pdpb::StoreStats>> {
         let cluster = self.cluster.rl();
         let stats = cluster.store_stats.get(&store_id);
@@ -2589,6 +2606,18 @@ pub trait KeyspaceInfoProvider: Send + Sync {
 mod tests {
     use super::*;
 
+    struct MockKeyspaceInfoProvider(HashMap<u32, KeyspaceInfo>);
+
+    impl KeyspaceInfoProvider for MockKeyspaceInfoProvider {
+        fn get_all_keyspaces(&self) -> HashMap<u32, KeyspaceInfo> {
+            self.0.clone()
+        }
+
+        fn get_keyspace_info(&self, keyspace_id: u32) -> Option<KeyspaceInfo> {
+            self.0.get(&keyspace_id).cloned()
+        }
+    }
+
     fn test_gc_barrier(id: &str) -> txn_types::GcBarrier {
         txn_types::GcBarrier::new(
             id.to_owned(),
@@ -2731,17 +2760,6 @@ mod tests {
 
     #[tokio::test]
     async fn test_gc_states() {
-        struct MockKeyspaceInfoProvider(HashMap<u32, KeyspaceInfo>);
-        impl KeyspaceInfoProvider for MockKeyspaceInfoProvider {
-            fn get_all_keyspaces(&self) -> HashMap<u32, KeyspaceInfo> {
-                self.0.clone()
-            }
-
-            fn get_keyspace_info(&self, keyspace_id: u32) -> Option<KeyspaceInfo> {
-                self.0.get(&keyspace_id).cloned()
-            }
-        }
-
         let keyspaces = MockKeyspaceInfoProvider(
             vec![
                 KeyspaceInfo {
@@ -2921,6 +2939,69 @@ mod tests {
 
         watch_task.abort();
         let _ = watch_task.await;
+    }
+
+    #[tokio::test]
+    async fn test_watch_gc_states_reloads_latest_snapshot_after_disconnect() {
+        let pd_client = Arc::new(TestPdClient::new(1, false));
+        pd_client.set_bootstrap(true);
+        pd_client.set_keyspace_info_provider(Some(Arc::new(MockKeyspaceInfoProvider(
+            vec![KeyspaceInfo {
+                id: 1,
+                name: "k1".to_string(),
+                keyspace_level_gc_enabled: true,
+                is_active: true,
+            }]
+            .into_iter()
+            .map(|k| (k.id, k))
+            .collect(),
+        ))));
+
+        {
+            let mut cluster = pd_client.cluster.wl();
+            cluster.advance_txn_safe_point(1, 30.into()).unwrap();
+            cluster.advance_gc_safe_point(1, 20.into()).unwrap();
+        }
+        pd_client.trigger_watch_gc_states_disconnect(1);
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let watch_client = Arc::clone(&pd_client);
+        let watch_task = tokio::spawn(async move {
+            let on_update = Arc::new(move |gc_states| {
+                assert!(tx.send(gc_states).is_ok());
+            });
+
+            assert!(
+                watch_client
+                    .watch_gc_states(false, true, on_update.clone())
+                    .await
+                    .is_err()
+            );
+
+            {
+                let mut cluster = watch_client.cluster.wl();
+                cluster.advance_txn_safe_point(1, 40.into()).unwrap();
+                cluster.advance_gc_safe_point(1, 35.into()).unwrap();
+            }
+
+            watch_client.trigger_watch_gc_states_disconnect(1);
+            assert!(
+                watch_client
+                    .watch_gc_states(false, true, on_update)
+                    .await
+                    .is_err()
+            );
+        });
+
+        let initial_gc_states = recv_watch_gc_states(&mut rx).await;
+        let initial_gc_state = find_gc_state(&initial_gc_states, 1);
+        assert_eq!(initial_gc_state.gc_safe_point, 20.into());
+
+        let reloaded_gc_states = recv_watch_gc_states(&mut rx).await;
+        let reloaded_gc_state = find_gc_state(&reloaded_gc_states, 1);
+        assert_eq!(reloaded_gc_state.gc_safe_point, 35.into());
+
+        watch_task.await.unwrap();
     }
 
     #[tokio::test]
