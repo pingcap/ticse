@@ -134,6 +134,14 @@ impl ReadLimiter {
             .unwrap_or(false)
     }
 
+    pub fn cpu_throttle_refill_interval(&self) -> Option<Duration> {
+        self.cpu_throttle_manager
+            .read()
+            .unwrap()
+            .as_ref()
+            .map(|manager| Duration::from_millis(manager.refill_interval_ms().max(1)))
+    }
+
     pub fn set_service_limit_fetcher(&self, fetcher: Arc<ServiceLimitFetcher>) {
         let mut guard = self.service_limit_fetcher.write().unwrap();
         *guard = Some(fetcher);
