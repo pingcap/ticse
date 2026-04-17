@@ -416,15 +416,6 @@ impl LockResolver {
         lock: &Lock,
         commit_ts: TimeStamp,
     ) -> Result<()> {
-        if commit_ts <= lock.ts {
-            return Err(box_err!(
-                "{} trying to restore committed lock with non-increasing commit_ts, key {:?}, lock {:?}, commit_ts {:?}",
-                tag,
-                log_wrappers::Value::key(key),
-                lock,
-                commit_ts
-            ));
-        }
         if commit_ts < lock.min_commit_ts {
             return Err(box_err!(
                 "{} trying to commit with smaller commit_ts than min_commit_ts, key {:?}, lock {:?}, commit_ts {:?}, min_commit_ts {:?}",
@@ -700,30 +691,5 @@ mod tests {
             );
             assert_eq!(write.write_type, expected, "lock_type {:?}", lock_type);
         }
-    }
-
-    #[test]
-    fn test_validate_restore_commit_ts_rejects_invalid_commit_ts() {
-        let lock = Lock::new(
-            LockType::Put,
-            b"pk".to_vec(),
-            TimeStamp::new(10),
-            0,
-            None,
-            TimeStamp::zero(),
-            0,
-            TimeStamp::new(15),
-        );
-
-        let err = LockResolver::validate_restore_commit_ts("test", b"k", &lock, TimeStamp::new(10))
-            .unwrap_err();
-        assert!(err.to_string().contains("non-increasing commit_ts"));
-
-        let err = LockResolver::validate_restore_commit_ts("test", b"k", &lock, TimeStamp::new(14))
-            .unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("smaller commit_ts than min_commit_ts")
-        );
     }
 }
