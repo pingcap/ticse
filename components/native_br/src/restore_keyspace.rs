@@ -1840,10 +1840,20 @@ impl BackupCluster {
                     }
                 }
             }
-            files.extend(shard.meta.all_files().iter().map(|(&id, fm)| TableFile {
-                id,
-                ftype: fm.file_type,
-                shard_id: shard.region_id,
+            files.extend(shard.meta.all_files().iter().map(|(&id, fm)| {
+                let size = if fm.file_type == FileType::Blob {
+                    fm.table_meta_off as u64
+                } else if fm.l0_size > 0 {
+                    fm.l0_size as u64
+                } else {
+                    (fm.table_meta_off as f64 * crate::limiter::TABLE_SIZE_MULTIPLIER) as u64
+                };
+                TableFile {
+                    id,
+                    ftype: fm.file_type,
+                    shard_id: shard.region_id,
+                    size,
+                }
             }));
             files.extend(
                 shard
@@ -1854,6 +1864,7 @@ impl BackupCluster {
                         id,
                         ftype: FileType::TxnChunk,
                         shard_id: shard.region_id,
+                        size: 0,
                     }),
             );
             if shard.meta.schema.is_valid() {
@@ -1861,14 +1872,19 @@ impl BackupCluster {
                     id: shard.meta.schema.file_id(),
                     ftype: FileType::Schema,
                     shard_id: shard.region_id,
+                    size: 0,
                 });
             }
             for vec_idx in &shard.meta.vector_indexes {
                 for idx_file in vec_idx.get_files() {
+                    let size = (idx_file.get_meta_offset() as f64
+                        * crate::limiter::TABLE_SIZE_MULTIPLIER)
+                        as u64;
                     files.push(TableFile {
                         id: idx_file.get_id(),
                         ftype: FileType::VectorIndex,
                         shard_id: shard.region_id,
+                        size,
                     });
                 }
             }
@@ -1883,6 +1899,7 @@ impl BackupCluster {
                     id,
                     ftype: FileType::TxnChunk,
                     shard_id: 0,
+                    size: 0,
                 }),
         );
         files
