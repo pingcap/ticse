@@ -48,3 +48,6 @@ Iceberg Data File Descriptor
 
 Field ID Drift
 由一份既定 schema 再入某些 Iceberg metadata builder 时，field id 可能被重排为新序。若 parquet/data-file 一侧已认旧 id，而 table metadata 一侧忽然改号，则后续 metadata artifact 便会内外不协。故在真正落 table metadata 之前，须先明定 id 之唯一法统。
+
+Iceberg Table Metadata Artifact
+新建 Iceberg 表时所生之第一份 metadata 真物；今轮所指，乃官方 `TableMetadata` 与其对应 JSON bytes，尚未写入 `metadata/` object key，然已可作后续 manifest、snapshot、与 DFS 落盘之根。

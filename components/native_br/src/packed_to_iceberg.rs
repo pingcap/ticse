@@ -16,7 +16,9 @@ use iceberg::{
         DataContentType as IcebergSpecDataContentType, DataFile as IcebergSpecDataFile,
         DataFileBuilder as IcebergSpecDataFileBuilder, DataFileFormat as IcebergSpecDataFileFormat,
         NestedField as IcebergSpecNestedField, PrimitiveType as IcebergSpecPrimitiveType,
-        Schema as IcebergSpecSchema, Struct as IcebergSpecStruct, Type as IcebergSpecType,
+        Schema as IcebergSpecSchema, Struct as IcebergSpecStruct,
+        TableMetadata as IcebergSpecTableMetadata,
+        TableMetadataBuilder as IcebergSpecTableMetadataBuilder, Type as IcebergSpecType,
     },
 };
 use kvengine::{
@@ -155,6 +157,14 @@ pub struct IcebergDataFileDescriptor {
     pub record_count: u64,
 }
 
+/// The first serialized Iceberg table metadata artifact for one brand-new
+/// table: the official metadata struct plus its JSON payload.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IcebergTableMetadataArtifact {
+    pub metadata: IcebergSpecTableMetadata,
+    pub json_bytes: Bytes,
+}
+
 impl IcebergTableBatch {
     /// Reassign this batch's field ids to the canonical numbering used when an
     /// Iceberg library creates a brand-new table from scratch.
@@ -205,6 +215,18 @@ impl IcebergTableBatch {
     /// DFS/object-store write seam.
     pub fn encode_parquet_bytes(&self) -> Result<IcebergParquetBytes, String> {
         encode_iceberg_parquet_bytes(self)
+    }
+
+    /// Build the first Iceberg table metadata artifact for a brand-new table.
+    ///
+    /// This path normalizes field ids through `with_fresh_field_ids()` before
+    /// invoking Iceberg's new-table metadata builder, so the JSON artifact uses
+    /// the same fresh-id authority as the matching parquet path.
+    pub fn build_initial_table_metadata_artifact(
+        &self,
+        table_location: impl Into<String>,
+    ) -> Result<IcebergTableMetadataArtifact, String> {
+        build_initial_iceberg_table_metadata_artifact(self, table_location.into())
     }
 }
 
@@ -815,6 +837,48 @@ fn iceberg_table_creation_from_batch(
         .build())
 }
 
+fn iceberg_spec_table_metadata_from_batch(
+    batch: &IcebergTableBatch,
+    table_location: String,
+) -> Result<IcebergSpecTableMetadata, String> {
+    IcebergSpecTableMetadataBuilder::from_table_creation(iceberg_table_creation_from_batch(
+        batch,
+        table_location,
+    )?)
+    .map_err(|e| {
+        format!(
+            "failed to start iceberg table metadata builder for {}.{}: {e}",
+            batch.database_name, batch.table_name
+        )
+    })?
+    .build()
+    .map(|result| result.metadata)
+    .map_err(|e| {
+        format!(
+            "failed to build iceberg table metadata for {}.{}: {e}",
+            batch.database_name, batch.table_name
+        )
+    })
+}
+
+fn build_initial_iceberg_table_metadata_artifact(
+    batch: &IcebergTableBatch,
+    table_location: String,
+) -> Result<IcebergTableMetadataArtifact, String> {
+    let fresh = batch.with_fresh_field_ids()?;
+    let metadata = iceberg_spec_table_metadata_from_batch(&fresh, table_location)?;
+    let json_bytes = serde_json::to_vec(&metadata).map_err(|e| {
+        format!(
+            "failed to serialize iceberg table metadata for {}.{}: {e}",
+            batch.database_name, batch.table_name
+        )
+    })?;
+    Ok(IcebergTableMetadataArtifact {
+        metadata,
+        json_bytes: Bytes::from(json_bytes),
+    })
+}
+
 fn iceberg_spec_field_from_field(field: &IcebergField) -> IcebergSpecNestedField {
     let field_type = IcebergSpecType::Primitive(match field.data_type {
         IcebergPrimitiveType::Long => IcebergSpecPrimitiveType::Long,
@@ -1252,7 +1316,7 @@ mod tests {
     use futures::executor::block_on;
     use iceberg::spec::{
         DataContentType as IcebergSpecDataContentType, DataFileFormat as IcebergSpecDataFileFormat,
-        PrimitiveType as IcebergSpecPrimitiveType,
+        PrimitiveType as IcebergSpecPrimitiveType, TableMetadata as IcebergSpecTableMetadata,
         TableMetadataBuilder as IcebergSpecTableMetadataBuilder, Type as IcebergSpecType,
     };
     use kvengine::{
@@ -2580,6 +2644,138 @@ mod tests {
         );
         assert_eq!(metadata.current_schema().highest_field_id(), 2);
         assert_eq!(metadata.location(), table_location.as_str());
+    }
+
+    #[test]
+    fn playground_build_initial_iceberg_table_metadata_artifact() {
+        let batch = IcebergTableBatch {
+            database_name: "Analytics".to_owned(),
+            table_name: "Orders".to_owned(),
+            fields: vec![
+                IcebergField {
+                    field_id: 101,
+                    name: "id".to_owned(),
+                    nullable: false,
+                    data_type: IcebergPrimitiveType::Long,
+                },
+                IcebergField {
+                    field_id: 205,
+                    name: "name".to_owned(),
+                    nullable: true,
+                    data_type: IcebergPrimitiveType::String,
+                },
+            ],
+            rows: vec![vec![
+                Some(IcebergValue::Long(7)),
+                Some(IcebergValue::String("alice".to_owned())),
+            ]],
+        };
+        let table_location = "s3://mock-bucket/warehouse/analytics/orders".to_owned();
+
+        let artifact = batch
+            .build_initial_table_metadata_artifact(table_location.clone())
+            .unwrap();
+        let parsed =
+            serde_json::from_slice::<IcebergSpecTableMetadata>(&artifact.json_bytes).unwrap();
+        let metadata_json =
+            serde_json::from_slice::<serde_json::Value>(&artifact.json_bytes).unwrap();
+
+        assert_eq!(artifact.metadata, parsed);
+        assert!(
+            artifact
+                .metadata
+                .current_schema()
+                .field_by_id(101)
+                .is_none()
+        );
+        assert_eq!(
+            artifact
+                .metadata
+                .current_schema()
+                .field_by_id(1)
+                .unwrap()
+                .name,
+            "id"
+        );
+        assert_eq!(
+            artifact
+                .metadata
+                .current_schema()
+                .field_by_id(2)
+                .unwrap()
+                .name,
+            "name"
+        );
+        assert_eq!(artifact.metadata.current_schema().highest_field_id(), 2);
+        assert_eq!(artifact.metadata.location(), table_location.as_str());
+        assert_eq!(metadata_json["format-version"], 2);
+        assert_eq!(metadata_json["location"], table_location);
+        assert_eq!(metadata_json["last-column-id"], 2);
+    }
+
+    #[test]
+    #[ignore = "requires local MinIO real packed backup"]
+    fn playground_build_initial_iceberg_table_metadata_artifact_from_real_packed_export_context() {
+        test_util::init_log_for_test();
+
+        let ctx = real_packed_export_context();
+        let dbs = block_on(load_schema(
+            ctx.kv_scanner(),
+            &ApiV2::get_keyspace_prefix_by_id(ctx.keyspace_id()),
+            ctx.read_ts(),
+        ))
+        .unwrap();
+        let (database_name, table_name) = dbs
+            .iter()
+            .flat_map(|db| {
+                db.tables
+                    .iter()
+                    .filter(|table| table_supports_iceberg_batch(table))
+                    .map(move |table| (&db.name.o, &table.name.o))
+            })
+            .find(|(_, table_name)| table_name.eq_ignore_ascii_case("warehouse"))
+            .or_else(|| {
+                dbs.iter().find_map(|db| {
+                    db.tables
+                        .iter()
+                        .find(|table| table_supports_iceberg_batch(table))
+                        .map(|table| (&db.name.o, &table.name.o))
+                })
+            })
+            .unwrap();
+        let resolved = block_on(ctx.load_resolved_export_tables(&[ExportTableTarget::new(
+            database_name.clone(),
+            table_name.clone(),
+        )]))
+        .unwrap();
+        let batch = block_on(ctx.build_iceberg_table_batch(&resolved[0])).unwrap();
+        let fresh = batch.with_fresh_field_ids().unwrap();
+        let artifact = batch
+            .build_initial_table_metadata_artifact(format!(
+                "s3://mock-bucket/warehouse/{}/{}",
+                batch.database_name.to_lowercase(),
+                batch.table_name.to_lowercase(),
+            ))
+            .unwrap();
+        let parsed =
+            serde_json::from_slice::<IcebergSpecTableMetadata>(&artifact.json_bytes).unwrap();
+
+        assert_eq!(artifact.metadata, parsed);
+        assert_eq!(
+            artifact.metadata.current_schema().highest_field_id(),
+            fresh.fields.len() as i32
+        );
+        for field in &fresh.fields {
+            assert_eq!(
+                artifact
+                    .metadata
+                    .current_schema()
+                    .field_by_id(field.field_id)
+                    .unwrap()
+                    .name,
+                field.name
+            );
+        }
     }
 
     #[test]
