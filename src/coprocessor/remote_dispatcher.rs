@@ -281,6 +281,32 @@ impl RemoteContext {
         self.should_offload_decision(pattern).should_offload()
     }
 
+    /// Offload decision tree for a DAG request. Every terminal branch
+    /// records a `tikv_coprocessor_remote_offload_decision_total{decision,
+    /// reason}` sample so operators can attribute local/offload ratios to
+    /// the specific gate.
+    ///
+    /// ```text
+    /// [DAG Request]
+    ///     |
+    ///     v
+    /// [try_remote_dag_handler]                              -> decision_total{decision,reason}
+    ///     |
+    ///     +-- missing remote_ctx/snapshot/worker/not_dag -> local, reason=no_*/not_dag
+    ///     |
+    ///     +-- has lazy_pattern?
+    ///     |     yes: check lazy.should_offload()
+    ///     |          |
+    ///     |          +-- no history ------------------- -> local, reason=lazy_no_history
+    ///     |          +-- avg below threshold ---------- -> local, reason=lazy_below_threshold
+    ///     |          +-- avg over threshold ----------- -> continue
+    ///     |     no:  if has_limit ---------------------> local, reason=not_lazy_pattern
+    ///     |          else ---------------------------- -> continue
+    ///     |
+    ///     +-- index small paging ----------------------> local, reason=index_small_paging_skip
+    ///     +-- blocks estimate too small ---------------> local, reason=blocks_too_small
+    ///     +-- all gates passed ------------------------> offload, reason=offload
+    /// ```
     fn should_offload_decision(&self, pattern: &str) -> LazyShouldOffloadDecision {
         if let Some(stats) = self.lazy_remote_patterns.get(pattern) {
             stats.should_offload_decision(self.cop_min_blocks_size, self.cop_min_process_duration)
