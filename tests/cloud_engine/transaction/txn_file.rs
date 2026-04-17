@@ -53,7 +53,6 @@ const KEYSPACE_ID: u32 = 10;
 
 #[test]
 fn test_txn_file_commands() {
-    test_util::init_log_for_test();
     let mut cluster = ServerCluster::new(alloc_node_id_vec(3), |_, _| {});
     cluster.wait_region_replicated(&[], 3);
     let dfs = cluster.get_dfs().unwrap();
@@ -281,8 +280,6 @@ fn test_txn_file_commands() {
 
 #[test]
 fn test_txn_file_pessimistic_commit_cleans_in_memory_locks() {
-    test_util::init_log_for_test();
-
     let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test");
     let pd_wrapper = PdWrapper::new_test(1, &SecurityConfig::default(), None);
     let mut cluster = ServerClusterBuilder::new(alloc_node_id_vec(1), |_, conf| {
@@ -377,7 +374,6 @@ fn test_txn_file_basic(
     #[case] enable_encryption: bool,
     #[case] is_pessimistic: bool,
 ) {
-    test_util::init_log_for_test();
     let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test");
 
     let node_ids = alloc_node_id_vec(NODES_COUNT);
@@ -527,7 +523,6 @@ fn test_txn_file_basic(
 
 #[test]
 fn test_txn_file_split_merge() {
-    test_util::init_log_for_test();
     let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test");
 
     let node_ids = alloc_node_id_vec(NODES_COUNT);
@@ -716,7 +711,6 @@ fn test_txn_file_split_merge() {
 #[case::txn_file_large(100, true)]
 #[case::normal_large(100, false)]
 fn test_txn_file_abnormal(#[case] data_count: usize, #[case] use_txn_file: bool) {
-    test_util::init_log_for_test();
     let write_method = if use_txn_file {
         TxnWriteMethod::FileBased
     } else {
@@ -1099,8 +1093,6 @@ fn test_txn_file_abnormal_pessimistic(
     #[case] data_count: usize,
     #[case] write_method: TxnWriteMethod,
 ) {
-    test_util::init_log_for_test();
-
     let is_txn_file = write_method == TxnWriteMethod::FileBased;
     let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test");
 
@@ -1569,7 +1561,6 @@ fn test_txn_file_abnormal_pessimistic(
 
 #[test]
 fn test_txn_file_move_down() {
-    test_util::init_log_for_test();
     let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test");
     let node_ids = alloc_node_id_vec(NODES_COUNT);
     let first_node = node_ids[0];
@@ -1629,8 +1620,6 @@ fn test_txn_file_move_down() {
 
 #[test]
 fn test_txn_file_lock_limit_rejects_new_prewrite() {
-    test_util::init_log_for_test();
-
     let mut cluster = ServerCluster::new(alloc_node_id_vec(1), |_, conf| {
         conf.storage.max_txn_file_locks_per_region = 1;
     });
@@ -1752,8 +1741,6 @@ fn test_txn_file_lock_limit_rejects_new_prewrite() {
 
 #[test]
 fn test_txn_file_lock_limit_online_config() {
-    test_util::init_log_for_test();
-
     let node_ids = alloc_node_id_vec(1);
     let node_id = node_ids[0];
     let mut cluster = ServerCluster::new(node_ids, |_, conf| {
@@ -1876,8 +1863,6 @@ fn test_txn_file_lock_limit_online_config() {
 
 #[test]
 fn test_txn_file_lock_limit_concurrent_prewrite() {
-    test_util::init_log_for_test();
-
     let mut cluster = ServerCluster::new(alloc_node_id_vec(1), |_, conf| {
         conf.storage.max_txn_file_locks_per_region = 1;
         conf.storage.scheduler_worker_pool_size = 4;
@@ -1992,8 +1977,6 @@ fn test_txn_file_lock_limit_concurrent_prewrite() {
 
 #[test]
 fn test_txn_file_merge() {
-    test_util::init_log_for_test();
-
     let cases = vec![
         vec![1..2, 3..5, 0..1, 2..3],
         vec![1..3, 2..4, 3..5, 0..2],
@@ -2009,7 +1992,6 @@ fn test_txn_file_merge() {
 
 #[test]
 fn test_txn_file_lock_limit_merge_same_start_ts() {
-    test_util::init_log_for_test();
     test_txn_file_merge_impl(vec![0..1, 1..2, 2..3, 3..4, 4..5], Some(1));
 }
 
@@ -2108,7 +2090,6 @@ fn test_txn_file_merge_impl(
 // See https://github.com/tidbcloud/cloud-storage-engine/issues/1800.
 #[test]
 fn test_commit_primary_region() {
-    test_util::init_log_for_test();
     let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test");
 
     let node_ids = alloc_node_id_vec(NODES_COUNT);

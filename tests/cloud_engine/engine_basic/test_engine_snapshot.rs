@@ -11,7 +11,6 @@ use tikv_util::{codec::bytes::encode_bytes, store::find_peer};
 
 #[test]
 fn test_extra_snapshot_override() {
-    test_util::init_log_for_test();
     let node_ids = alloc_node_id_vec(3);
 
     let cluster = ServerCluster::new(node_ids.clone(), |_, _| {});

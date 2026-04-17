@@ -21,8 +21,6 @@ const NODES_SIZE: usize = 1;
 
 #[test]
 fn test_write_sst() {
-    test_util::init_log_for_test();
-
     let base_dir = tempfile::Builder::new()
         .prefix("test_write_sst")
         .tempdir()

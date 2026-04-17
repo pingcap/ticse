@@ -84,4 +84,4 @@ For non-refactor tasks:
 ## Tips
 
 - Many integration tests spin up in-process clusters and an object-store mock; keep files/ports under temp dirs.
-- For panic debugging, set `LOG_FILE=/tmp/test.log` to capture logs (panic hook may exit via `_exit(1)`).
+- For panic debugging, set `CI=1 LOG_FILE=/tmp/test.log` to capture logs (panic hook may exit via `_exit(1)`).
