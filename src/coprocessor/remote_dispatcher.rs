@@ -27,11 +27,9 @@ use txn_types::{TimeStamp, TsSet};
 use crate::{
     coprocessor::{
         metrics::{
-            COPR_REMOTE_BLOCKS_ESTIMATED_SIZE_HISTOGRAM,
-            COPR_REMOTE_BLOCKS_THRESHOLD_SIZE_HISTOGRAM, COPR_REMOTE_DAG_ESTIMATE_BLOCKS_HISTOGRAM,
-            COPR_REMOTE_LAZY_AVG_DURATION_HISTOGRAM, COPR_REMOTE_LAZY_AVG_SIZE_HISTOGRAM,
-            COPR_REMOTE_LAZY_SHOULD_OFFLOAD_COUNTER, COPR_REMOTE_OFFLOAD_DECISION_COUNTER,
-            COPR_REMOTE_PROCESSED_SIZE,
+            COPR_REMOTE_DAG_ESTIMATE_BLOCKS_HISTOGRAM, COPR_REMOTE_LAZY_AVG_DURATION_HISTOGRAM,
+            COPR_REMOTE_LAZY_AVG_SIZE_HISTOGRAM, COPR_REMOTE_LAZY_SHOULD_OFFLOAD_COUNTER,
+            COPR_REMOTE_OFFLOAD_DECISION_COUNTER, COPR_REMOTE_PROCESSED_SIZE,
         },
         Error, ReqContext, RequestHandler, Result, MEMTRACE_ROOT, REQ_TYPE_DAG,
     },
@@ -370,8 +368,6 @@ pub(crate) fn try_remote_dag_handler(
     };
     let min_blocks_size =
         calc_min_blocks_size(req_ctx.txn_start_ts, remote_ctx.cop_min_blocks_size);
-    COPR_REMOTE_BLOCKS_ESTIMATED_SIZE_HISTOGRAM.observe(blocks_size as f64);
-    COPR_REMOTE_BLOCKS_THRESHOLD_SIZE_HISTOGRAM.observe(min_blocks_size as f64);
     if blocks_size < min_blocks_size {
         observe_remote_offload_decision(OFFLOAD_DECISION_LOCAL, OFFLOAD_REASON_BLOCKS_TOO_SMALL);
         return None;
@@ -1233,8 +1229,6 @@ mod tests {
         let reason_before = COPR_REMOTE_OFFLOAD_DECISION_COUNTER
             .with_label_values(&[OFFLOAD_DECISION_LOCAL, OFFLOAD_REASON_BLOCKS_TOO_SMALL])
             .get();
-        let estimated_before = COPR_REMOTE_BLOCKS_ESTIMATED_SIZE_HISTOGRAM.get_sample_count();
-        let threshold_before = COPR_REMOTE_BLOCKS_THRESHOLD_SIZE_HISTOGRAM.get_sample_count();
         let dag_estimated_before = COPR_REMOTE_DAG_ESTIMATE_BLOCKS_HISTOGRAM.get_sample_count();
 
         let req_ctx = req_ctx_with_lazy_pattern(Some("lazy-pattern".to_string()));
@@ -1271,14 +1265,10 @@ mod tests {
         let reason_after = COPR_REMOTE_OFFLOAD_DECISION_COUNTER
             .with_label_values(&[OFFLOAD_DECISION_LOCAL, OFFLOAD_REASON_BLOCKS_TOO_SMALL])
             .get();
-        let estimated_after = COPR_REMOTE_BLOCKS_ESTIMATED_SIZE_HISTOGRAM.get_sample_count();
-        let threshold_after = COPR_REMOTE_BLOCKS_THRESHOLD_SIZE_HISTOGRAM.get_sample_count();
         let dag_estimated_after = COPR_REMOTE_DAG_ESTIMATE_BLOCKS_HISTOGRAM.get_sample_count();
 
         assert_eq!(reason_after, reason_before + 1);
-        assert!(estimated_after > estimated_before);
-        assert!(threshold_after > threshold_before);
-        assert!(dag_estimated_after >= dag_estimated_before);
+        assert_eq!(dag_estimated_after, dag_estimated_before);
     }
 
     #[test]
@@ -1286,8 +1276,6 @@ mod tests {
         let reason_before = COPR_REMOTE_OFFLOAD_DECISION_COUNTER
             .with_label_values(&[OFFLOAD_DECISION_OFFLOAD, OFFLOAD_REASON_OFFLOAD])
             .get();
-        let estimated_before = COPR_REMOTE_BLOCKS_ESTIMATED_SIZE_HISTOGRAM.get_sample_count();
-        let threshold_before = COPR_REMOTE_BLOCKS_THRESHOLD_SIZE_HISTOGRAM.get_sample_count();
         let dag_estimated_before = COPR_REMOTE_DAG_ESTIMATE_BLOCKS_HISTOGRAM.get_sample_count();
 
         let req_ctx = req_ctx_with_lazy_pattern(None);
@@ -1314,13 +1302,9 @@ mod tests {
         let reason_after = COPR_REMOTE_OFFLOAD_DECISION_COUNTER
             .with_label_values(&[OFFLOAD_DECISION_OFFLOAD, OFFLOAD_REASON_OFFLOAD])
             .get();
-        let estimated_after = COPR_REMOTE_BLOCKS_ESTIMATED_SIZE_HISTOGRAM.get_sample_count();
-        let threshold_after = COPR_REMOTE_BLOCKS_THRESHOLD_SIZE_HISTOGRAM.get_sample_count();
         let dag_estimated_after = COPR_REMOTE_DAG_ESTIMATE_BLOCKS_HISTOGRAM.get_sample_count();
 
         assert_eq!(reason_after, reason_before + 1);
-        assert!(estimated_after > estimated_before);
-        assert!(threshold_after > threshold_before);
         assert!(dag_estimated_after > dag_estimated_before);
     }
 

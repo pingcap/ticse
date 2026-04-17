@@ -4778,24 +4778,6 @@ def CoprocessorDetail() -> RowPanel:
     )
     layout.row(
         [
-            graph_panel_histogram_quantiles(
-                title="Remote Blocks Estimated Size",
-                description="Estimated block size distribution for remote offload",
-                yaxes=yaxes(left_format=UNITS.BYTES_IEC),
-                metric="tikv_coprocessor_remote_blocks_estimated_size_bytes",
-                hide_count=True,
-            ),
-            graph_panel_histogram_quantiles(
-                title="Remote Blocks Threshold Size",
-                description="Threshold block size distribution for remote offload",
-                yaxes=yaxes(left_format=UNITS.BYTES_IEC),
-                metric="tikv_coprocessor_remote_blocks_threshold_size_bytes",
-                hide_count=True,
-            ),
-        ]
-    )
-    layout.row(
-        [
             heatmap_panel(
                 title="Lazy Remote Processed Size",
                 description="Processed size distribution for lazy remote pattern",

@@ -186,18 +186,6 @@ lazy_static! {
         &["decision", "reason"]
     )
     .unwrap();
-    pub static ref COPR_REMOTE_BLOCKS_ESTIMATED_SIZE_HISTOGRAM: Histogram = register_histogram!(
-        "tikv_coprocessor_remote_blocks_estimated_size_bytes",
-        "Bucketed histogram of estimated blocks size for remote offload",
-        exponential_buckets(1024.0, 2.0, 20).unwrap()
-    )
-    .unwrap();
-    pub static ref COPR_REMOTE_BLOCKS_THRESHOLD_SIZE_HISTOGRAM: Histogram = register_histogram!(
-        "tikv_coprocessor_remote_blocks_threshold_size_bytes",
-        "Bucketed histogram of threshold blocks size for remote offload",
-        exponential_buckets(1024.0, 2.0, 20).unwrap()
-    )
-    .unwrap();
     pub static ref COPR_REMOTE_LAZY_PROCESSED_SIZE_HISTOGRAM: Histogram = register_histogram!(
         "tikv_coprocessor_remote_lazy_processed_size_bytes",
         "Bucketed histogram of processed size for lazy remote pattern",
