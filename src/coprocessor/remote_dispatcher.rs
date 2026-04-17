@@ -27,8 +27,7 @@ use txn_types::{TimeStamp, TsSet};
 use crate::{
     coprocessor::{
         metrics::{
-            COPR_REMOTE_DAG_ESTIMATE_BLOCKS_HISTOGRAM, COPR_REMOTE_LAZY_AVG_DURATION_HISTOGRAM,
-            COPR_REMOTE_LAZY_AVG_SIZE_HISTOGRAM, COPR_REMOTE_OFFLOAD_DECISION_COUNTER,
+            COPR_REMOTE_DAG_ESTIMATE_BLOCKS_HISTOGRAM, COPR_REMOTE_OFFLOAD_DECISION_COUNTER,
             COPR_REMOTE_PROCESSED_SIZE,
         },
         Error, ReqContext, RequestHandler, Result, MEMTRACE_ROOT, REQ_TYPE_DAG,
@@ -700,8 +699,6 @@ impl RemotePatternStats {
         let avg_size = sum_size / self.process_stats.len();
         let sum_duration: Duration = self.process_stats.iter().map(|stat| stat.duration).sum();
         let avg_duration = sum_duration / self.process_stats.len() as u32;
-        COPR_REMOTE_LAZY_AVG_SIZE_HISTOGRAM.observe(avg_size as f64);
-        COPR_REMOTE_LAZY_AVG_DURATION_HISTOGRAM.observe(avg_duration.as_secs_f64());
         if avg_size > threshold_size || avg_duration > threshold_dur {
             LazyShouldOffloadDecision::Offload
         } else {
@@ -1294,24 +1291,6 @@ mod tests {
 
         assert_eq!(reason_after, reason_before + 1);
         assert!(dag_estimated_after > dag_estimated_before);
-    }
-
-    #[test]
-    fn test_remote_pattern_should_offload_avg_histograms() {
-        let mut stats = RemotePatternStats::default();
-        let avg_size_count_before = COPR_REMOTE_LAZY_AVG_SIZE_HISTOGRAM.get_sample_count();
-        let avg_dur_count_before = COPR_REMOTE_LAZY_AVG_DURATION_HISTOGRAM.get_sample_count();
-
-        assert!(!stats.should_offload(100, Duration::from_millis(10)));
-        stats.push(101, Duration::from_millis(1));
-        stats.push(101, Duration::from_millis(1));
-        assert!(stats.should_offload(100, Duration::from_secs(1)));
-
-        let avg_size_count_after = COPR_REMOTE_LAZY_AVG_SIZE_HISTOGRAM.get_sample_count();
-        let avg_dur_count_after = COPR_REMOTE_LAZY_AVG_DURATION_HISTOGRAM.get_sample_count();
-
-        assert_eq!(avg_size_count_after, avg_size_count_before + 1);
-        assert_eq!(avg_dur_count_after, avg_dur_count_before + 1);
     }
 
     fn new_table_scan_executor(tbl_id: i64, col_ids: Vec<i64>) -> tipb::Executor {

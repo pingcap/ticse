@@ -198,18 +198,6 @@ lazy_static! {
         exponential_buckets(0.0005, 2.0, 20).unwrap()
     )
     .unwrap();
-    pub static ref COPR_REMOTE_LAZY_AVG_SIZE_HISTOGRAM: Histogram = register_histogram!(
-        "tikv_coprocessor_remote_lazy_avg_size_bytes",
-        "Bucketed histogram of sliding-window average processed size used by lazy remote offload decision",
-        exponential_buckets(1024.0, 2.0, 20).unwrap()
-    )
-    .unwrap();
-    pub static ref COPR_REMOTE_LAZY_AVG_DURATION_HISTOGRAM: Histogram = register_histogram!(
-        "tikv_coprocessor_remote_lazy_avg_duration_seconds",
-        "Bucketed histogram of sliding-window average processed duration used by lazy remote offload decision",
-        exponential_buckets(0.0005, 2.0, 20).unwrap()
-    )
-    .unwrap();
     pub static ref COPR_REMOTE_PROCESSED_SIZE: IntCounter = register_int_counter!(
         "tikv_coprocessor_remote_processed_size",
         "Total size of remote coprocessor processed data",
