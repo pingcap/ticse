@@ -1347,6 +1347,17 @@
 ## Used as initial token allocation for each request.
 # estimated-cpu-per-request-us = 1000
 
+## Enable the low-priority DAG global CPU bucket.
+## When enabled, local unary/batch DAG requests with low priority share one
+## node-local CPU budget in addition to their real keyspace quota.
+## Hot update supported.
+# low-priority-dag-global-enabled = false
+
+## The fraction of the global read CPU budget reserved for low-priority DAG.
+## Range: [0.0, 1.0]. 0 is equivalent to disabling the low-priority bucket.
+## Hot update supported.
+# low-priority-dag-global-ratio = 0.6
+
 ## Keyspace-specific estimated CPU time per request in microseconds.
 ## When adaptive estimation is enabled, these values are used as initial estimates.
 ## Format: "keyspace_id:cpu_us,..."
