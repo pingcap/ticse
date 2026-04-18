@@ -3,29 +3,108 @@
 set -euo pipefail
 root_dir=$(realpath "$(dirname "$(realpath "$0")")/..")
 
-# Use host network to avoid DNS issues in restricted environments.
-docker build --network host -t tikv-dashboard-gen -f - . <<EOF
-FROM pyfound/black:23.11.0
+select_python() {
+    if [[ -n "${PYTHON:-}" ]]; then
+        if "$PYTHON" - <<'PY'
+import sys
 
-RUN pip install isort==5.13.2 grafanalib==v0.7.0
+raise SystemExit(0 if sys.version_info >= (3, 10) else 1)
+PY
+        then
+            echo "$PYTHON"
+            return
+        fi
 
-CMD ["bash"]
-EOF
+        echo "error: PYTHON=$PYTHON is too old; Python 3.10+ is required" >&2
+        return 1
+    fi
 
-docker run \
-    --rm \
-    -v "$root_dir/metrics:/metrics" \
-    -e PYTHONDONTWRITEBYTECODE=1 \
-    tikv-dashboard-gen \
-    bash -c "
-        set -euo pipefail
-        isort --profile black /metrics/grafana/*.py
-        black /metrics/grafana/*.py
-        for dashboard in /metrics/grafana/*.dashboard.py; do
-            name=\$(basename \$dashboard .dashboard.py)
-            generate-dashboard \
-                -o /metrics/grafana/\$name.json \
-                /metrics/grafana/\$name.dashboard.py
-            sha256sum ./metrics/grafana/\$name.json > /metrics/grafana/\$name.json.sha256
-        done
-    "
+    for candidate in python3.12 python3.11 python3.10 python3; do
+        if ! command -v "$candidate" >/dev/null 2>&1; then
+            continue
+        fi
+
+        candidate_path=$(command -v "$candidate")
+        if "$candidate_path" - <<'PY'
+import sys
+
+raise SystemExit(0 if sys.version_info >= (3, 10) else 1)
+PY
+        then
+            echo "$candidate_path"
+            return
+        fi
+    done
+
+    echo "error: Python 3.10+ is required to generate Grafana dashboards" >&2
+    return 1
+}
+
+python_bin=$(select_python)
+python_version=$("$python_bin" - <<'PY'
+import sys
+
+print(f"{sys.version_info.major}.{sys.version_info.minor}")
+PY
+)
+deps_dir=${TIKV_DASHBOARD_GEN_DEPS_DIR:-${TMPDIR:-/tmp}/tikv-dashboard-gen-py$python_version}
+
+ensure_python_deps() {
+    if PYTHONPATH="$deps_dir${PYTHONPATH:+:$PYTHONPATH}" "$python_bin" - <<'PY'
+import importlib
+from importlib.metadata import PackageNotFoundError, version
+
+required = {
+    "black": "23.11.0",
+    "grafanalib": "0.7.0",
+    "isort": "5.13.2",
+}
+
+for package, expected_version in required.items():
+    try:
+        actual_version = version(package)
+    except PackageNotFoundError:
+        raise SystemExit(1)
+
+    if actual_version != expected_version:
+        raise SystemExit(1)
+
+    importlib.import_module(package)
+PY
+    then
+        return
+    fi
+
+    tmp_dir=$(mktemp -d "${deps_dir}.tmp.XXXXXX")
+    if ! "$python_bin" -m pip install --target "$tmp_dir" \
+        black==23.11.0 \
+        grafanalib==0.7.0 \
+        isort==5.13.2; then
+        rm -rf "$tmp_dir"
+        return 1
+    fi
+    rm -rf "$deps_dir"
+    mv "$tmp_dir" "$deps_dir"
+}
+
+ensure_python_deps
+
+export PYTHONDONTWRITEBYTECODE=1
+export PYTHONPATH="$deps_dir${PYTHONPATH:+:$PYTHONPATH}"
+
+cd "$root_dir"
+
+"$python_bin" -m isort --profile black metrics/grafana/*.py
+"$python_bin" -m black metrics/grafana/*.py
+
+for dashboard in metrics/grafana/*.dashboard.py; do
+    name=$(basename "$dashboard" .dashboard.py)
+    "$python_bin" - "$dashboard" "metrics/grafana/$name.json" <<'PY'
+import sys
+
+from grafanalib._gen import generate_dashboard
+
+raise SystemExit(generate_dashboard(["-o", sys.argv[2], sys.argv[1]]))
+PY
+    sha256sum "./metrics/grafana/$name.json" > "metrics/grafana/$name.json.sha256"
+done
