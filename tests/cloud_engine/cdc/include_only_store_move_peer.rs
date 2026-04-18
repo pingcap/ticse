@@ -125,7 +125,7 @@ fn test_replication_worker_include_only_store_move_peer() {
             |i| format!("value-a-{i:08}").into_bytes(),
         ))
         .unwrap();
-    let mut regions_a = scan_table_regions_upstream(&mut client, keyspace_a_id, table_a_id);
+    let mut regions_a = scan_keyspace_regions_upstream(&mut client, keyspace_a_id);
     assert_regions_on_store_group(&regions_a, &group0_store_ids);
     move_regions_to_group(
         &cluster,
@@ -134,9 +134,10 @@ fn test_replication_worker_include_only_store_move_peer() {
         &group1_store_ids,
         group1_leader_store_id,
     );
-    regions_a = scan_table_regions_upstream(&mut client, keyspace_a_id, table_a_id);
+    regions_a = scan_keyspace_regions_upstream(&mut client, keyspace_a_id);
     assert_regions_on_store_group(&regions_a, &group1_store_ids);
     let expected_versions_a = region_versions(&regions_a);
+    let expected_region_ids_a = expected_versions_a.keys().copied().collect::<BTreeSet<_>>();
 
     take_lightweight_backup(&backup_rt, &dfs_config, cluster.get_pure_pd_client());
 
@@ -184,7 +185,7 @@ fn test_replication_worker_include_only_store_move_peer() {
         }
     });
 
-    assert_downstream_shards_absent(&rep_kv, &expected_versions_a.keys().copied().collect());
+    assert_downstream_shards_absent(&rep_kv, &expected_region_ids_a);
     wait_keyspace_shard_metas_ready(&scheduler, keyspace_a_id, &expected_versions_a);
     let keyspace_a_svc = KeyspaceTestService::new(
         keyspace_a_id,
@@ -207,7 +208,7 @@ fn test_replication_worker_include_only_store_move_peer() {
             |i| format!("value-b-{i:08}").into_bytes(),
         ))
         .unwrap();
-    let mut regions_b = scan_table_regions_upstream(&mut client, keyspace_b_id, table_b_id);
+    let mut regions_b = scan_keyspace_regions_upstream(&mut client, keyspace_b_id);
     assert_regions_on_store_group(&regions_b, &group0_store_ids);
     move_regions_to_group(
         &cluster,
@@ -216,11 +217,12 @@ fn test_replication_worker_include_only_store_move_peer() {
         &group1_store_ids,
         group1_leader_store_id,
     );
-    regions_b = scan_table_regions_upstream(&mut client, keyspace_b_id, table_b_id);
+    regions_b = scan_keyspace_regions_upstream(&mut client, keyspace_b_id);
     assert_regions_on_store_group(&regions_b, &group1_store_ids);
     let expected_versions_b = region_versions(&regions_b);
+    let expected_region_ids_b = expected_versions_b.keys().copied().collect::<BTreeSet<_>>();
 
-    assert_downstream_shards_absent(&rep_kv, &expected_versions_b.keys().copied().collect());
+    assert_downstream_shards_absent(&rep_kv, &expected_region_ids_b);
     wait_keyspace_shard_metas_ready(&scheduler, keyspace_b_id, &expected_versions_b);
     let keyspace_b_svc = KeyspaceTestService::new(
         keyspace_b_id,
@@ -289,14 +291,20 @@ fn split_table_rows(
     }
 }
 
-fn scan_table_regions_upstream(
-    client: &mut ClusterClient,
-    keyspace_id: u32,
-    table_id: i64,
-) -> Vec<RawRegion> {
-    let start = make_row_key(keyspace_id, table_id, b"");
-    let end = make_row_key(keyspace_id, table_id + 1, b"");
-    client.scan_regions(&start, &end).unwrap()
+fn scan_keyspace_regions_upstream(client: &mut ClusterClient, keyspace_id: u32) -> Vec<RawRegion> {
+    let (start, end) = ApiV2::get_keyspace_range_by_id(keyspace_id);
+    let mut regions = vec![];
+    let start_region = client.get_region_by_key(&start);
+    if end.is_empty() || start_region.raw_start() < end.as_slice() {
+        regions.push(start_region);
+    }
+    for region in client.scan_regions(&start, &end).unwrap() {
+        if regions.last().map(|prev| prev.id) == Some(region.id) {
+            continue;
+        }
+        regions.push(region);
+    }
+    regions
 }
 
 fn assert_regions_on_store_group(regions: &[RawRegion], expected_store_ids: &[u64]) {
@@ -371,24 +379,32 @@ fn wait_keyspace_shard_metas_ready(
                 .iter()
                 .map(|(&region_id, meta)| (region_id, meta.ver))
                 .collect::<BTreeMap<_, _>>();
-            let mismatches = expected_versions
+            if actual_versions == *expected_versions {
+                return Ok(());
+            }
+
+            let missing = expected_versions
                 .iter()
                 .filter_map(|(&region_id, &expected_ver)| {
-                    let actual_ver = actual_versions.get(&region_id).copied();
-                    (actual_ver != Some(expected_ver)).then_some((
-                        region_id,
-                        expected_ver,
-                        actual_ver,
-                    ))
+                    (!actual_versions.contains_key(&region_id)).then_some((region_id, expected_ver))
                 })
                 .collect::<Vec<_>>();
-            if !mismatches.is_empty() {
-                return Err(format!(
-                    "keyspace {} shard metas missing/mismatched for table-range shards: {:?}, all metas: {:?}",
-                    keyspace_id, mismatches, actual_versions
-                ));
-            }
-            Ok(())
+            let unexpected = actual_versions
+                .keys()
+                .filter(|region_id| !expected_versions.contains_key(region_id))
+                .copied()
+                .collect::<Vec<_>>();
+            let differing = expected_versions
+                .iter()
+                .filter_map(|(&region_id, &expected_ver)| {
+                    let actual_ver = actual_versions.get(&region_id).copied()?;
+                    (actual_ver != expected_ver).then_some((region_id, expected_ver, actual_ver))
+                })
+                .collect::<Vec<_>>();
+            Err(format!(
+                "keyspace {} shard metas mismatch for whole-keyspace regions: missing {:?}, unexpected {:?}, differing {:?}, actual {:?}",
+                keyspace_id, missing, unexpected, differing, actual_versions
+            ))
         },
         WAIT_SECS,
         || format!("wait keyspace {} shard metas ready", keyspace_id),
@@ -516,7 +532,7 @@ fn assert_shard_stats_eventually_match(
             Ok(())
         },
         WAIT_SECS,
-        || "wait table-range shard stats to match".to_owned(),
+        || "wait whole-keyspace shard stats to match".to_owned(),
     );
 }
 
