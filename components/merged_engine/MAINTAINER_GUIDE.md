@@ -41,23 +41,29 @@
   shards are not loaded.
 
 ### Manifest
-- Persists store progress, keyspace states, and uncommitted entries.
+- Persists store progress, keyspace states, uncommitted entries, and deferred
+  split-child records.
 - Stores `synced_target_ts` so WAL target selection can continue correctly.
 - Uses a checksum to guard against partial writes.
 - `uncommitted_entries` allows recovery of in-flight logs after restart.
 
-### PendingRegionBootstrap
-- Caches live-bootstrap state for regions first seen from WAL instead of backup.
-- Holds region state, raft state, truncated index, shard meta, and copied
-  peer-state KV pairs until merged_engine can install synthetic peer metadata.
-- Exists because include-only store filtering can expose region WAL before the
-  batch that carries enough metadata to create merged-store peer state.
+### Replay-local bootstrap state
+- `InstallableRegionBootstrap` caches live-bootstrap state for ordinary
+  first-seen peers that may be installed directly from origin WAL.
+- `DeferredSplitRegion` marks split-created children whose replay must wait for
+  parent-authored merged bootstrap written by split preprocessing.
+- The split/deferred classification is sticky until merged bootstrap exists or
+  the region is dropped, even if later WAL decodes to parentless shard meta.
 
 ### Manifest persistence timing
 - `update_wal` mutates progress in memory but does not persist the manifest.
 - The manifest is persisted at the end of `sync_merged` after apply completes.
 - A crash before `sync_merged` simply discards in-memory WAL progress and
   triggers a fresh fetch on restart, which is safe.
+- Deferred split-child state is the exception to "process-local only":
+  checkpoints may advance store progress past child WAL before parent replay has
+  installed the child, so the manifest persists a small deferred record for
+  restart safety.
 
 ### Preprocessor
 - Rewrites Raft entries so region metadata matches the merged store.
@@ -83,10 +89,14 @@
 - For each region in the batch:
   - If the region is tombstone or uninitialized, it is skipped.
   - A new `RegionProgress` is created when the region is first seen, but only
-    after merged_engine has enough metadata to install live bootstrap state.
+    after merged_engine has enough metadata to either install live bootstrap or
+    classify the region as a deferred split child.
   - First-seen batches that contain only partial metadata are deferred instead
     of treated as fatal; the store progress still advances and later batches can
     complete the bootstrap.
+  - Split-created children are detected from the first usable shard meta whose
+    `parent.id != region_id`; they buffer WAL immediately but do not retain the
+    origin bootstrap payload for installation.
   - The log entry is inserted or updated in the region's `entries` map.
   - The entry counter may advance the region commit index.
 
@@ -117,6 +127,8 @@
 ### Region processing loop
 - Updated regions are placed in a queue and processed iteratively.
 - Regions may be postponed when merge dependencies are not ready.
+- Deferred split children are also postponed until merged rfengine already
+  contains bootstrap written by parent split preprocessing.
 - Postponed regions are re-queued to the next sync cycle.
 
 ### Preprocessing and admin commands
@@ -207,6 +219,9 @@
 - `RegionProgress` is rebuilt from raft state and uncommitted entries.
 - If commit index exceeds synced index, the missing entries are fetched so that
   `sync_merged` can continue safely.
+- Deferred split-child records are restored only for regions that are still not
+  installed in merged rfengine; stale records are ignored when installed-peer
+  recovery already reconstructed the region.
 - Tombstone regions are recorded for destruction during startup.
 
 ### Why uncommitted entries are persisted

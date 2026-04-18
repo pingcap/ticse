@@ -526,6 +526,9 @@ Why this matters:
 
 Splits and merges are coordinated through Raft proposals.
 rfstore tracks dependents to prevent unsafe truncation or destruction.
+merged_engine must also respect split ordering during replay: a split-created
+child may not enter replay from origin WAL alone and must wait until parent
+split preprocessing has written the child's merged bootstrap.
 
 Why dependents are necessary:
 - After a split, the parent log must be retained until child data is safe.
@@ -613,7 +616,8 @@ Mental model:
 Key design choices:
 - RegionProgress tracks log entries and commit index via counters.
 - Commit advances when the same log index appears across stores (quorum).
-- Manifest persists uncommitted entries to survive crashes.
+- Manifest persists uncommitted entries and deferred split-child records to
+  survive crashes without losing replay ordering.
 
 Why this design exists:
 - CDC requires a unified view of committed data.
