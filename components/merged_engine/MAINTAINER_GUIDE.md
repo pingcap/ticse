@@ -229,6 +229,12 @@
     respects `raft.has_dependents`.
 - Shard metas are built by iterating snapshots via the recover handler.
 - Tombstone regions are skipped at load time and destroyed later.
+- Runtime shard loading and `load_keyspace_shard_metas*` re-check each
+  persisted shard meta against the latest persisted `RegionLocalState` in
+  merged rfengine and exclude `delay_destroy_regions`.
+- This runtime filter intentionally does not rely on `RegionInfoAccessor`:
+  that observer cache can lag or temporarily miss regions during split/merge,
+  while the shard-meta APIs must not drop a freshly-persisted shard.
 - Meta packer exposes a compact keeper; replication_worker can pause compaction
   during shard preparation to avoid races with load.
 

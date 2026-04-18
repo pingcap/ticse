@@ -293,16 +293,16 @@ fn split_table_rows(
 
 fn scan_keyspace_regions_upstream(client: &mut ClusterClient, keyspace_id: u32) -> Vec<RawRegion> {
     let (start, end) = ApiV2::get_keyspace_range_by_id(keyspace_id);
+    client.clear_region_cache();
+
     let mut regions = vec![];
-    let start_region = client.get_region_by_key(&start);
-    if end.is_empty() || start_region.raw_start() < end.as_slice() {
-        regions.push(start_region);
-    }
-    for region in client.scan_regions(&start, &end).unwrap() {
-        if regions.last().map(|prev| prev.id) == Some(region.id) {
-            continue;
+    let first_region = client.get_region_by_key(&start);
+    if end.is_empty() || first_region.raw_start.as_slice() < end.as_slice() {
+        let scan_start = first_region.raw_end.clone();
+        regions.push(first_region);
+        if end.is_empty() || scan_start.as_slice() < end.as_slice() {
+            regions.extend(client.scan_regions(scan_start.as_slice(), &end).unwrap());
         }
-        regions.push(region);
     }
     regions
 }
@@ -455,9 +455,13 @@ fn collect_upstream_shard_stats(
     cluster: &ServerCluster,
     regions: &[RawRegion],
 ) -> std::result::Result<BTreeMap<u64, StableShardStats>, String> {
+    let pd_client = cluster.get_pd_client();
     let mut stats = BTreeMap::new();
     for region in regions {
-        let leader_store_id = region.get_leader().get_store_id();
+        let (_, leader) = block_on(pd_client.get_region_leader_by_id(region.id))
+            .map_err(|err| format!("get region {} leader failed: {:?}", region.id, err))?
+            .ok_or_else(|| format!("region {} missing leader", region.id))?;
+        let leader_store_id = leader.get_store_id();
         let Some(node_id) = cluster.get_server_node_id(leader_store_id) else {
             return Err(format!(
                 "leader store {} for region {} is not running",

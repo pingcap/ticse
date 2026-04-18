@@ -21,7 +21,10 @@ use std::{
     time::Duration,
 };
 
-use api_version::ApiV2;
+use api_version::{
+    ApiV2,
+    api_v2::{DEFAULT_KEYSPACE_ID, KEYSPACE_PREFIX_LEN},
+};
 use bytes::{Buf, BufMut, Bytes};
 use cloud_encryption::MasterKey;
 use collections::{HashMap, HashMapExt, HashSet};
@@ -71,7 +74,8 @@ use rfstore::{
         AffectMemtable, Applier, ApplyContext, ApplyMsgs, MetaChangeListener, PdIdAllocator,
         PeerMsg, PeerTag, PreprocessContext, PreprocessRef, PreprocessResult, PreprocessScene,
         RAFT_INIT_LOG_INDEX, RecoverHandler, RegionIdVer, StoreMsg, get_preprocess_cmd,
-        is_region_initialized, load_engine_meta_from_wb, load_last_raft_state_from_wb, rlog,
+        is_region_initialized, load_engine_meta_from_wb, load_last_peer_state,
+        load_last_raft_state_from_wb, rlog,
         state::{RaftApplyState, RaftState},
         write_engine_meta,
     },
@@ -81,6 +85,7 @@ use serde_derive::{Deserialize, Serialize};
 use tikv::config::TikvConfig;
 use tikv_util::{
     box_err, box_try,
+    codec::bytes::decode_bytes,
     config::{AbsoluteOrPercentSize, ReadableDuration, ReadableSize},
     debug, error, info, mpsc,
     time::Instant,
@@ -917,14 +922,42 @@ impl MergedEngine {
         Ok(metas)
     }
 
-    pub fn load_all_shards(&self, keyspace_states: &HashMap<u32, Bytes>) -> Result<()> {
-        Self::load_all_shards_impl(
+    fn load_runtime_all_shard_metas(
+        &self,
+        keyspace_states: &HashMap<u32, Bytes>,
+    ) -> Result<(StdHashMap<u64 /* region_id */, ShardMeta>, RecoverHandler)> {
+        let mut recoverer = self.recover_handler.clone();
+        let mut metas = Self::load_all_shard_metas_impl(
             &self.ctx,
-            &self.kv,
-            self.recover_handler.clone(),
+            &mut recoverer,
             keyspace_states,
-            None,
-        )
+            Some(&self.delay_destroy_regions),
+        )?;
+        self.filter_runtime_shard_metas(keyspace_states, &mut metas)?;
+        Ok((metas, recoverer))
+    }
+
+    fn load_runtime_pinned_shard_metas(
+        &self,
+        keyspace_states: &HashMap<u32, Bytes>,
+        pinned_shard_policy: &dyn PinnedShardPolicy,
+    ) -> Result<(StdHashMap<u64 /* region_id */, ShardMeta>, RecoverHandler)> {
+        let mut recoverer = self.recover_handler.clone();
+        let mut metas = Self::load_pinned_shard_metas_impl(
+            &self.ctx,
+            &mut recoverer,
+            keyspace_states,
+            Some(&self.delay_destroy_regions),
+            pinned_shard_policy,
+        )?;
+        self.filter_runtime_shard_metas(keyspace_states, &mut metas)?;
+        Ok((metas, recoverer))
+    }
+
+    pub fn load_all_shards(&self, keyspace_states: &HashMap<u32, Bytes>) -> Result<()> {
+        let (metas, recoverer) = self.load_runtime_all_shard_metas(keyspace_states)?;
+        self.kv.load_shards(metas, recoverer, None)?;
+        Ok(())
     }
 
     pub fn load_pinned_shards(&self, keyspace_states: &HashMap<u32, Bytes>) -> Result<()> {
@@ -934,14 +967,10 @@ impl MergedEngine {
         else {
             return Ok(());
         };
-        Self::load_pinned_shards_impl(
-            &self.ctx,
-            &self.kv,
-            self.recover_handler.clone(),
-            keyspace_states,
-            None,
-            policy.as_ref(),
-        )
+        let (metas, recoverer) =
+            self.load_runtime_pinned_shard_metas(keyspace_states, policy.as_ref())?;
+        self.kv.load_shards(metas, recoverer, None)?;
+        Ok(())
     }
 
     pub fn load_shards_for_load_mode(&self, keyspace_states: &HashMap<u32, Bytes>) -> Result<()> {
@@ -994,8 +1023,8 @@ impl MergedEngine {
     ) -> Result<StdHashMap<u64 /* region_id */, ShardMeta>> {
         let mut states = HashMap::with_capacity(1);
         states.insert(keyspace_id, Bytes::new());
-        let mut recoverer = self.recover_handler.clone();
-        Self::load_all_shard_metas_impl(&self.ctx, &mut recoverer, &states, None)
+        let (metas, _) = self.load_runtime_all_shard_metas(&states)?;
+        Ok(metas)
     }
 
     pub fn load_keyspace_pinned_shard_metas(
@@ -1005,14 +1034,8 @@ impl MergedEngine {
     ) -> Result<StdHashMap<u64 /* region_id */, ShardMeta>> {
         let mut states = HashMap::with_capacity(1);
         states.insert(keyspace_id, Bytes::new());
-        let mut recoverer = self.recover_handler.clone();
-        Self::load_pinned_shard_metas_impl(
-            &self.ctx,
-            &mut recoverer,
-            &states,
-            None,
-            pinned_shard_policy,
-        )
+        let (metas, _) = self.load_runtime_pinned_shard_metas(&states, pinned_shard_policy)?;
+        Ok(metas)
     }
 
     pub fn load_keyspace_shard_metas_for_load_mode(
@@ -2427,25 +2450,6 @@ impl MergedEngine {
             .handle_apply_msgs_for_replication(applier, ctx.apply_ctx);
     }
 
-    fn flush_sync_region_wb(
-        &self,
-        ctx: &mut SyncRegionsContext<'_>,
-        merged_wb: &mut rfengine::WriteBatch,
-        merged_wb_estimated_size: &mut usize,
-    ) {
-        if ctx.raft_wb.is_empty() {
-            return;
-        }
-        let wb = mem::take(ctx.raft_wb);
-        ctx.raft.apply(&wb);
-        *merged_wb_estimated_size += wb.estimated_size();
-        merged_wb.merge_write_batch(wb);
-        if *merged_wb_estimated_size > self.ctx.config.raft_write_batch_size.0 as usize {
-            ctx.raft.persist(mem::take(merged_wb)).expect("raft write");
-            *merged_wb_estimated_size = 0;
-        }
-    }
-
     fn insert_pending_region_bootstrap(
         &mut self,
         region_id: u64,
@@ -2508,6 +2512,63 @@ impl MergedEngine {
         progress.update_commit_index(bootstrap.raft_state.get_commit());
         progress.update_last_index(bootstrap.raft_state.get_last_index());
         Ok(true)
+    }
+}
+
+// Helpers:
+impl MergedEngine {
+    fn flush_sync_region_wb(
+        &self,
+        ctx: &mut SyncRegionsContext<'_>,
+        merged_wb: &mut rfengine::WriteBatch,
+        merged_wb_estimated_size: &mut usize,
+    ) {
+        if ctx.raft_wb.is_empty() {
+            return;
+        }
+        let wb = mem::take(ctx.raft_wb);
+        ctx.raft.apply(&wb);
+        *merged_wb_estimated_size += wb.estimated_size();
+        merged_wb.merge_write_batch(wb);
+        if *merged_wb_estimated_size > self.ctx.config.raft_write_batch_size.0 as usize {
+            ctx.raft.persist(mem::take(merged_wb)).expect("raft write");
+            *merged_wb_estimated_size = 0;
+        }
+    }
+
+    fn filter_runtime_shard_metas(
+        &self,
+        keyspace_states: &HashMap<u32, Bytes>,
+        metas: &mut StdHashMap<u64 /* region_id */, ShardMeta>,
+    ) -> Result<()> {
+        metas.retain(|&region_id, _| {
+            self.should_keep_persisted_region_meta(region_id, keyspace_states)
+                .unwrap_or_else(|err| {
+                    warn!(
+                        "skip shard meta with invalid latest peer state";
+                        "region" => region_id,
+                        "err" => ?err,
+                    );
+                    false
+                })
+        });
+        Ok(())
+    }
+
+    fn should_keep_persisted_region_meta(
+        &self,
+        region_id: u64,
+        keyspace_states: &HashMap<u32, Bytes>,
+    ) -> Result<bool> {
+        let Some(region_state) = load_last_peer_state(&self.raft, region_id) else {
+            return Ok(false);
+        };
+        should_keep_region_state_for_keyspace_states(
+            region_id,
+            &region_state,
+            keyspace_states,
+            &self.delay_destroy_regions,
+        )
     }
 }
 
@@ -2731,6 +2792,56 @@ impl RaftLogOpWithCounter {
 
 fn get_keyspace_id_of_snapshot(snap: &kvenginepb::Snapshot) -> u32 {
     ApiV2::get_u32_keyspace_id_by_key(snap.get_outer_start()).unwrap_or_default()
+}
+
+fn get_keyspace_id_of_encoded_end_key(region_key: &[u8]) -> Result<u32> {
+    let Some(keyspace_id) = ApiV2::get_u32_keyspace_id_by_key(region_key) else {
+        return Ok(DEFAULT_KEYSPACE_ID);
+    };
+    let mut region_key = region_key;
+    let raw_key = decode_bytes(&mut region_key, false)
+        .map_err(|err| Error::Other(box_err!("decode end key failed: {:?}", err)))?;
+    if raw_key.len() == KEYSPACE_PREFIX_LEN && keyspace_id != DEFAULT_KEYSPACE_ID {
+        return keyspace_id
+            .checked_sub(1)
+            .ok_or_else(|| Error::Other(box_err!("invalid keyspace id: {}", keyspace_id)));
+    }
+    Ok(keyspace_id)
+}
+
+fn get_keyspace_id_of_encoded_region_range(start_key: &[u8], end_key: &[u8]) -> Result<u32> {
+    let start_keyspace_id = ApiV2::get_u32_keyspace_id_by_key(start_key).unwrap_or_default();
+    let end_keyspace_id = get_keyspace_id_of_encoded_end_key(end_key)?;
+    if start_keyspace_id != end_keyspace_id {
+        return Err(Error::Other(box_err!(
+            "keyspace id mismatch between start & end key: {} vs {}",
+            log_wrappers::Value::key(start_key),
+            log_wrappers::Value::key(end_key)
+        )));
+    }
+    Ok(start_keyspace_id)
+}
+
+fn should_keep_region_state_for_keyspace_states(
+    region_id: u64,
+    region_state: &RegionLocalState,
+    keyspace_states: &HashMap<u32, Bytes>,
+    delay_destroy_regions: &HashMap<u64 /* region_id */, u32 /* keyspace_id */>,
+) -> Result<bool> {
+    if delay_destroy_regions.contains_key(&region_id) || peer_is_skippable(region_state) {
+        return Ok(false);
+    }
+    let region = region_state.get_region();
+    if region.get_id() != region_id {
+        return Err(Error::Other(box_err!(
+            "region state id mismatch, expect {}, got {}",
+            region_id,
+            region.get_id()
+        )));
+    }
+    let keyspace_id =
+        get_keyspace_id_of_encoded_region_range(region.get_start_key(), region.get_end_key())?;
+    Ok(keyspace_states.contains_key(&keyspace_id))
 }
 
 #[cfg(feature = "testexport")]
@@ -3135,6 +3246,55 @@ mod regions_raft_progress_tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("missing engine_meta"));
+    }
+
+    #[test]
+    fn test_should_keep_region_state_for_keyspace_states_uses_latest_region_range() {
+        let region_id = 13;
+        let region_state = new_region_state(region_id, 5, 8);
+        let mut keyspace_states = HashMap::default();
+        keyspace_states.insert(8, Bytes::new());
+        let delay_destroy_regions = HashMap::default();
+        assert!(
+            should_keep_region_state_for_keyspace_states(
+                region_id,
+                &region_state,
+                &keyspace_states,
+                &delay_destroy_regions,
+            )
+            .unwrap()
+        );
+
+        let mut other_keyspace_states = HashMap::default();
+        other_keyspace_states.insert(9, Bytes::new());
+        assert!(
+            !should_keep_region_state_for_keyspace_states(
+                region_id,
+                &region_state,
+                &other_keyspace_states,
+                &delay_destroy_regions,
+            )
+            .unwrap()
+        );
+    }
+
+    #[test]
+    fn test_should_keep_region_state_for_keyspace_states_skips_delay_destroy_region() {
+        let region_id = 14;
+        let region_state = new_region_state(region_id, 6, 10);
+        let mut keyspace_states = HashMap::default();
+        keyspace_states.insert(10, Bytes::new());
+        let mut delay_destroy_regions = HashMap::default();
+        delay_destroy_regions.insert(region_id, 10);
+        assert!(
+            !should_keep_region_state_for_keyspace_states(
+                region_id,
+                &region_state,
+                &keyspace_states,
+                &delay_destroy_regions,
+            )
+            .unwrap()
+        );
     }
 
     #[test]
