@@ -945,11 +945,13 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
                         let GrpcRequestDuration {
                             label,
                             begin,
-                            source: _,
+                            source,
                         } = measure;
+                        let elapsed = begin.saturating_elapsed();
+                        record_request_source_metrics(source, elapsed);
                         GRPC_MSG_HISTOGRAM_STATIC
                             .get(label)
-                            .observe(begin.saturating_elapsed_secs());
+                            .observe(elapsed.as_secs_f64());
                     }
 
                     let mut batch_resp = item.batch_resp;
