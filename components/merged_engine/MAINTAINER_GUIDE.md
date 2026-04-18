@@ -46,6 +46,13 @@
 - Uses a checksum to guard against partial writes.
 - `uncommitted_entries` allows recovery of in-flight logs after restart.
 
+### PendingRegionBootstrap
+- Caches live-bootstrap state for regions first seen from WAL instead of backup.
+- Holds region state, raft state, truncated index, shard meta, and copied
+  peer-state KV pairs until merged_engine can install synthetic peer metadata.
+- Exists because include-only store filtering can expose region WAL before the
+  batch that carries enough metadata to create merged-store peer state.
+
 ### Manifest persistence timing
 - `update_wal` mutates progress in memory but does not persist the manifest.
 - The manifest is persisted at the end of `sync_merged` after apply completes.
@@ -75,7 +82,11 @@
 - WAL chunks are decoded into rfengine `WriteBatch` instances.
 - For each region in the batch:
   - If the region is tombstone or uninitialized, it is skipped.
-  - A new `RegionProgress` is created when the region is first seen.
+  - A new `RegionProgress` is created when the region is first seen, but only
+    after merged_engine has enough metadata to install live bootstrap state.
+  - First-seen batches that contain only partial metadata are deferred instead
+    of treated as fatal; the store progress still advances and later batches can
+    complete the bootstrap.
   - The log entry is inserted or updated in the region's `entries` map.
   - The entry counter may advance the region commit index.
 
@@ -87,6 +98,9 @@
 ### Truncated index handling
 - Upstream truncate indices are captured when available in a write batch.
 - Truncated indices are ignored if the peer was restored from snapshot.
+- Missing truncated-state metadata in a live bootstrap batch falls back to
+  `RAFT_INIT_LOG_INDEX`; current rfengine batches do not guarantee an explicit
+  truncated state for newly observed peers.
 - The commit index from the same store is recorded to validate truncation.
 
 ## WAL rotation

@@ -71,7 +71,7 @@ use rfstore::{
         AffectMemtable, Applier, ApplyContext, ApplyMsgs, MetaChangeListener, PdIdAllocator,
         PeerMsg, PeerTag, PreprocessContext, PreprocessRef, PreprocessResult, PreprocessScene,
         RAFT_INIT_LOG_INDEX, RecoverHandler, RegionIdVer, StoreMsg, get_preprocess_cmd,
-        is_region_initialized, load_last_raft_state_from_wb, rlog,
+        is_region_initialized, load_engine_meta_from_wb, load_last_raft_state_from_wb, rlog,
         state::{RaftApplyState, RaftState},
         write_engine_meta,
     },
@@ -535,6 +535,7 @@ pub struct MergedEngine {
     preprocessors: HashMap<u64, Preprocessor>,
     appliers: HashMap<u64, Applier>,
     delay_destroy_regions: HashMap<u64 /* region_id */, u32 /* keyspace_id */>,
+    pending_region_bootstraps: HashMap<u64 /* region_id */, PendingRegionBootstrap>,
     pending_merge_states: HashMap<u64 /* source_region_id */, MergeState>,
     peer_receiver: mpsc::Receiver<(u64, Box<PeerMsg>)>,
     _store_receiver: mpsc::Receiver<StoreMsg>, // applier never send store message.
@@ -720,6 +721,7 @@ impl MergedEngine {
             preprocessors,
             appliers: HashMap::default(),
             delay_destroy_regions,
+            pending_region_bootstraps: HashMap::default(),
             pending_merge_states,
             _store_receiver: store_receiver,
             peer_receiver,
@@ -1653,30 +1655,63 @@ impl MergedEngine {
                 tikv_util::set_current_region(region_id);
                 let tag = ShardTag::new(merged_store_id, IdVer::new(region_id, 0));
                 let origin_tag = ShardTag::new(store_id, IdVer::new(region_id, 0));
-
-                let progress = match self.region_progresses.entry(region_id) {
-                    HashMapEntry::Occupied(e) => e.into_mut(),
-                    HashMapEntry::Vacant(e) => {
-                        let Some(region_state) = origin_wb.get_latest_peer_state(peer_id) else {
-                            info!("{} update_wal: no peer state in wb", tag; "origin" => %origin_tag);
-                            continue;
-                        };
-
-                        if peer_is_skippable(&region_state) {
-                            info!("{} update_wal: skip peer", tag;
-                                "origin" => %origin_tag, "region_state" => ?region_state);
-                            continue;
-                        }
-                        let new_region = region_state.get_region();
-                        let keyspace_id =
-                            ApiV2::get_u32_keyspace_id_by_key(new_region.get_start_key())
-                                .unwrap_or_default();
-                        debug!(
-                            "{} update_wal: new region: {:?}", tag, region_state;
-                            "origin" => %origin_tag, "keyspace" => keyspace_id);
-                        e.insert(RegionProgress::new(keyspace_id, region_id))
+                let origin_region_state = origin_wb.get_latest_peer_state(peer_id);
+                let region_installed = self.raft.get_truncated_index(region_id).is_some();
+                if let Some(region_state) = origin_region_state.as_ref()
+                    && peer_is_skippable(region_state)
+                {
+                    info!("{} update_wal: skip peer", tag;
+                        "origin" => %origin_tag, "region_state" => ?region_state);
+                    if !region_installed {
+                        self.drop_uninstalled_region(region_id);
                     }
-                };
+                    continue;
+                }
+
+                let region_exists = self.region_progresses.contains_key(&region_id);
+                let mut has_bootstrap = false;
+                if !region_installed {
+                    let bootstrap = origin_region_state.as_ref().and_then(|region_state| {
+                        collect_pending_region_bootstrap(
+                            merged_store_id,
+                            store_id,
+                            &origin_wb,
+                            region_id,
+                            peer_id,
+                            region_state,
+                        )
+                        .ok()
+                    });
+                    if let Some(bootstrap) = bootstrap {
+                        self.insert_pending_region_bootstrap(region_id, bootstrap);
+                        has_bootstrap = true;
+                    }
+                }
+
+                if !region_exists {
+                    let Some(region_state) = origin_region_state.as_ref() else {
+                        info!("{} update_wal: no peer state in wb", tag; "origin" => %origin_tag);
+                        continue;
+                    };
+                    if !region_installed && !has_bootstrap {
+                        debug!(
+                            "{} update_wal: defer first-seen region until bootstrap state is ready",
+                            tag; "origin" => %origin_tag, "region_state" => ?region_state
+                        );
+                        continue;
+                    }
+                    let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(
+                        region_state.get_region().get_start_key(),
+                    )
+                    .unwrap_or_default();
+                    debug!(
+                        "{} update_wal: new region: {:?}", tag, region_state;
+                        "origin" => %origin_tag, "keyspace" => keyspace_id);
+                    self.region_progresses
+                        .insert(region_id, RegionProgress::new(keyspace_id, region_id));
+                }
+
+                let progress = self.region_progresses.get_mut(&region_id).unwrap();
                 if progress.data_persisted_log_index() == TRUNCATE_ALL_INDEX {
                     debug!("{} update_wal: truncate all", tag; "origin" => %origin_tag);
                     continue;
@@ -1854,173 +1889,184 @@ impl MergedEngine {
         let mut tag = PeerTag::new(merged_store_id, RegionIdVer::new(updated_region, 0));
 
         if self.raft.get_truncated_index(updated_region).is_none() {
-            // region is newly inserted, should process parent first.
-            info!("{} sync_merged: region is newly inserted", tag);
-            return Ok(SyncRegionResult::Postponed);
+            if self.install_pending_region_bootstrap(ctx, updated_region)? {
+                info!("{} sync_merged: installed pending live bootstrap", tag);
+                self.flush_sync_region_wb(ctx, merged_wb, merged_wb_estimated_size);
+            } else {
+                // region is newly inserted, should process parent first.
+                info!("{} sync_merged: region is newly inserted", tag);
+                return Ok(SyncRegionResult::Postponed);
+            }
         }
 
-        let progress = self.region_progresses.get_mut(&updated_region).unwrap();
-        let low = progress.synced_index.max(RAFT_INIT_LOG_INDEX) + 1;
-        let high: u64 = progress.commit_index() + 1;
-        debug!("{} sync_merged: [{}, {})", tag, low, high);
-        if low >= high {
-            return Ok(SyncRegionResult::Finished);
-        }
-        let preprocessor = if let Some(preprocessor) = self.preprocessors.get_mut(&updated_region) {
-            preprocessor
-        } else {
-            let Some(preprocessor) = Preprocessor::new(
-                &self.raft,
-                ctx.store_id,
-                updated_region,
-                &self.ctx.master_key,
-            ) else {
-                info!("{} sync_merged: region is merged or destroyed", tag);
-                return Ok(SyncRegionResult::Dropped);
-            };
-            Self::notify_region_change(
-                &self.cop_host,
-                preprocessor.region(),
-                RegionChangeEvent::Create,
-            );
-            match self.preprocessors.entry(updated_region) {
-                HashMapEntry::Occupied(e) => e.into_mut(),
-                HashMapEntry::Vacant(e) => e.insert(preprocessor),
-            }
-        };
-        let mut preprocessor_ref = preprocessor.as_ref();
-        tag = preprocessor_ref.tag();
         let mut entries = Vec::new();
-        let mut wb_encoded_len = 0;
         let mut res = SyncRegionResult::Finished;
-        // preprocess entries.
-        for log_index in low..high {
-            try_force_stop_err!(self);
-            let Some(raft_log) = progress.entries.get(&log_index) else {
-                // Ref: https://github.com/tidbcloud/cloud-storage-engine/issues/3654
-                info!("{} sync_region: no raft log: {}", tag, log_index; "progress" => ?progress);
-                break;
-            };
-            let mut entry = raft_log.to_entry();
-            let mut preprocess_cmd = update_entry(&mut entry, merged_store_id);
-            let mut admin_req = preprocess_cmd
-                .as_mut()
-                .and_then(|req| req.has_admin_request().then(|| req.take_admin_request()));
-            if let Some(admin) = admin_req.as_ref() {
-                match Self::sync_region_admin_req(
-                    tag,
+        let low;
+        {
+            let progress = self.region_progresses.get_mut(&updated_region).unwrap();
+            low = progress.synced_index.max(RAFT_INIT_LOG_INDEX) + 1;
+            let high: u64 = progress.commit_index() + 1;
+            debug!("{} sync_merged: [{}, {})", tag, low, high);
+            if low >= high {
+                self.flush_sync_region_wb(ctx, merged_wb, merged_wb_estimated_size);
+                return Ok(SyncRegionResult::Finished);
+            }
+            let preprocessor =
+                if let Some(preprocessor) = self.preprocessors.get_mut(&updated_region) {
+                    preprocessor
+                } else {
+                    let Some(preprocessor) = Preprocessor::new(
+                        &self.raft,
+                        ctx.store_id,
+                        updated_region,
+                        &self.ctx.master_key,
+                    ) else {
+                        info!("{} sync_merged: region is merged or destroyed", tag);
+                        return Ok(SyncRegionResult::Dropped);
+                    };
+                    Self::notify_region_change(
+                        &self.cop_host,
+                        preprocessor.region(),
+                        RegionChangeEvent::Create,
+                    );
+                    match self.preprocessors.entry(updated_region) {
+                        HashMapEntry::Occupied(e) => e.into_mut(),
+                        HashMapEntry::Vacant(e) => e.insert(preprocessor),
+                    }
+                };
+            let mut preprocessor_ref = preprocessor.as_ref();
+            tag = preprocessor_ref.tag();
+            let mut wb_encoded_len = 0;
+            // preprocess entries.
+            for log_index in low..high {
+                try_force_stop_err!(self);
+                let Some(raft_log) = progress.entries.get(&log_index) else {
+                    // Ref: https://github.com/tidbcloud/cloud-storage-engine/issues/3654
+                    info!("{} sync_region: no raft log: {}", tag, log_index; "progress" => ?progress);
+                    break;
+                };
+                let mut entry = raft_log.to_entry();
+                let mut preprocess_cmd = update_entry(&mut entry, merged_store_id);
+                let mut admin_req = preprocess_cmd
+                    .as_mut()
+                    .and_then(|req| req.has_admin_request().then(|| req.take_admin_request()));
+                if let Some(admin) = admin_req.as_ref() {
+                    match Self::sync_region_admin_req(
+                        tag,
+                        updated_region,
+                        admin,
+                        log_index,
+                        &mut self.pending_merge_states,
+                    ) {
+                        SyncRegionResult::Finished => {}
+                        SyncRegionResult::Postponed => {
+                            res = SyncRegionResult::Postponed;
+                            break;
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+                let preprocessed_ok = match preprocessor_ref.preprocess_committed_entry(ctx, &entry)
+                {
+                    PreprocessResult::Ok => {
+                        if let Some(admin) = admin_req.as_ref() {
+                            Self::sync_region_admin_req_post_preprocess(
+                                tag,
+                                updated_region,
+                                admin,
+                                log_index,
+                                &preprocessor_ref,
+                                &mut self.pending_merge_states,
+                            );
+                        }
+                        true
+                    }
+                    PreprocessResult::Rejected { reason, report_err } => {
+                        warn!("{} preprocess committed entry rejected", tag; "reason" => ?reason, "err" => ?report_err);
+                        // clear rejected command.
+                        admin_req = None;
+                        entry.set_data(Bytes::new());
+                        false
+                    }
+                };
+                preprocessor_ref
+                    .raft_state
+                    .set_last_preprocessed_index(*preprocessor_ref.preprocessed_index);
+                let mut hs = eraftpb::HardState::default();
+                hs.set_term(1);
+                hs.set_vote(updated_region);
+                hs.set_commit(log_index);
+                preprocessor_ref.raft_state.set_hard_state(&hs);
+                preprocessor_ref.raft_state.set_last_index(log_index);
+                let keyspace_id =
+                    ApiV2::get_u32_keyspace_id_by_key(preprocessor_ref.region.get_start_key())
+                        .unwrap_or_default();
+                wb_encoded_len += ctx.raft_wb.append_raft_log(
                     updated_region,
-                    admin,
+                    updated_region,
+                    keyspace_id,
+                    &entry,
+                );
+                if preprocessed_ok {
+                    if let Some(admin_req) = admin_req {
+                        if admin_req.has_commit_merge() {
+                            let commit_merge = admin_req.get_commit_merge();
+                            let source_region_id = commit_merge.get_source().get_id();
+                            ctx.destroyed_regions.insert(source_region_id, keyspace_id);
+                            // Emit logical topology change when commit-merge is accepted.
+                            // Physical destroy may be delayed by dependents and retried later.
+                            Self::notify_region_change(
+                                &self.cop_host,
+                                commit_merge.get_source(),
+                                RegionChangeEvent::Destroy,
+                            );
+                            self.pending_merge_states.remove(&source_region_id);
+                        }
+                    }
+                }
+                let entry_is_empty = entry.get_data().is_empty();
+                entries.push(entry);
+
+                progress.synced_index = log_index;
+
+                let base_version = preprocessor_ref.shard_meta.as_ref().map(|m| m.base_version);
+                Self::update_persist_progress(
+                    tag,
+                    progress,
+                    preprocessed_ok,
+                    entry_is_empty,
+                    preprocess_cmd.as_ref(),
                     log_index,
-                    &mut self.pending_merge_states,
-                ) {
-                    SyncRegionResult::Finished => {}
-                    SyncRegionResult::Postponed => {
-                        res = SyncRegionResult::Postponed;
-                        break;
-                    }
-                    _ => unreachable!(),
+                    base_version,
+                );
+
+                if log_index + 1 < high
+                    && wb_encoded_len >= self.ctx.config.raft_write_batch_size.0 as i64
+                {
+                    debug!("{} sync_region: wb exceed size limit, break at {}", tag, log_index;
+                        "wb_size" => wb_encoded_len, "low" => low, "high" => high);
+                    res = SyncRegionResult::Resume;
+                    break;
                 }
             }
-            let preprocessed_ok = match preprocessor_ref.preprocess_committed_entry(ctx, &entry) {
-                PreprocessResult::Ok => {
-                    if let Some(admin) = admin_req.as_ref() {
-                        Self::sync_region_admin_req_post_preprocess(
-                            tag,
-                            updated_region,
-                            admin,
-                            log_index,
-                            &preprocessor_ref,
-                            &mut self.pending_merge_states,
-                        );
-                    }
-                    true
-                }
-                PreprocessResult::Rejected { reason, report_err } => {
-                    warn!("{} preprocess committed entry rejected", tag; "reason" => ?reason, "err" => ?report_err);
-                    // clear rejected command.
-                    admin_req = None;
-                    entry.set_data(Bytes::new());
-                    false
-                }
-            };
-            preprocessor_ref
-                .raft_state
-                .set_last_preprocessed_index(*preprocessor_ref.preprocessed_index);
-            let mut hs = eraftpb::HardState::default();
-            hs.set_term(1);
-            hs.set_vote(updated_region);
-            hs.set_commit(log_index);
-            preprocessor_ref.raft_state.set_hard_state(&hs);
-            preprocessor_ref.raft_state.set_last_index(log_index);
-            let keyspace_id =
-                ApiV2::get_u32_keyspace_id_by_key(preprocessor_ref.region.get_start_key())
-                    .unwrap_or_default();
-            wb_encoded_len +=
-                ctx.raft_wb
-                    .append_raft_log(updated_region, updated_region, keyspace_id, &entry);
-            if preprocessed_ok {
-                if let Some(admin_req) = admin_req {
-                    if admin_req.has_commit_merge() {
-                        let commit_merge = admin_req.get_commit_merge();
-                        let source_region_id = commit_merge.get_source().get_id();
-                        ctx.destroyed_regions.insert(source_region_id, keyspace_id);
-                        // Emit logical topology change when commit-merge is accepted.
-                        // Physical destroy may be delayed by dependents and retried later.
-                        Self::notify_region_change(
-                            &self.cop_host,
-                            commit_merge.get_source(),
-                            RegionChangeEvent::Destroy,
-                        );
-                        self.pending_merge_states.remove(&source_region_id);
-                    }
-                }
+            if ctx.raft_wb.is_empty() {
+                return Ok(res);
             }
-            let entry_is_empty = entry.get_data().is_empty();
-            entries.push(entry);
-
-            progress.synced_index = log_index;
-
-            let base_version = preprocessor_ref.shard_meta.as_ref().map(|m| m.base_version);
-            Self::update_persist_progress(
-                tag,
-                progress,
-                preprocessed_ok,
-                entry_is_empty,
-                preprocess_cmd.as_ref(),
-                log_index,
-                base_version,
-            );
-
-            if log_index + 1 < high
-                && wb_encoded_len >= self.ctx.config.raft_write_batch_size.0 as i64
-            {
-                debug!("{} sync_region: wb exceed size limit, break at {}", tag, log_index;
-                    "wb_size" => wb_encoded_len, "low" => low, "high" => high);
-                res = SyncRegionResult::Resume;
-                break;
-            }
+            preprocessor_ref.write_raft_state(ctx);
         }
-        if ctx.raft_wb.is_empty() {
-            return Ok(res);
-        }
-        preprocessor_ref.write_raft_state(ctx);
-        let wb = mem::take(ctx.raft_wb);
-        ctx.raft.apply(&wb);
-        *merged_wb_estimated_size += wb.estimated_size();
-        merged_wb.merge_write_batch(wb);
-        if *merged_wb_estimated_size > self.ctx.config.raft_write_batch_size.0 as usize {
-            ctx.raft.persist(mem::take(merged_wb)).expect("raft write");
-            *merged_wb_estimated_size = 0;
-        }
+        self.flush_sync_region_wb(ctx, merged_wb, merged_wb_estimated_size);
         let shard = self.kv.get_shard(updated_region);
         if shard.is_none() {
             // shard is not in the keyspace range, skip apply.
             debug!("{} sync_merged_for_regions: skip apply", tag);
-            if preprocessor.sync_region() {
+            let changed_region = self
+                .preprocessors
+                .get_mut(&updated_region)
+                .and_then(|p| p.sync_region().then(|| p.region().clone()));
+            if let Some(region) = changed_region.as_ref() {
                 Self::notify_region_change(
                     &self.cop_host,
-                    preprocessor.region(),
+                    region,
                     RegionChangeEvent::Update(RegionChangeReason::Other),
                 );
             }
@@ -2029,10 +2075,15 @@ impl MergedEngine {
         }
         let shard = shard.unwrap();
         // apply committed entries.
-        let applier = self
-            .appliers
-            .entry(updated_region)
-            .or_insert_with(|| Self::new_applier(&shard, preprocessor_ref, low - 1));
+        if let HashMapEntry::Vacant(entry) = self.appliers.entry(updated_region) {
+            let region = self
+                .preprocessors
+                .get(&updated_region)
+                .map(|p| p.region().clone())
+                .unwrap();
+            entry.insert(Self::new_applier(&shard, &region, low - 1));
+        }
+        let applier = self.appliers.get_mut(&updated_region).unwrap();
         ctx.build_apply_msg_for_replication(entries);
         ctx.pre_ctx
             .handle_apply_msgs_for_replication(applier, ctx.apply_ctx);
@@ -2065,10 +2116,14 @@ impl MergedEngine {
             };
             Self::apply_prepared_msgs(ctx, applier, msgs);
         }
-        if preprocessor.sync_region() {
+        let changed_region = self
+            .preprocessors
+            .get_mut(&updated_region)
+            .and_then(|p| p.sync_region().then(|| p.region().clone()));
+        if let Some(region) = changed_region.as_ref() {
             Self::notify_region_change(
                 &self.cop_host,
-                preprocessor.region(),
+                region,
                 RegionChangeEvent::Update(RegionChangeReason::Other),
             );
         }
@@ -2303,6 +2358,7 @@ impl MergedEngine {
             );
             self.remove_shard(region_id);
             self.preprocessors.remove(&region_id);
+            self.pending_region_bootstraps.remove(&region_id);
             self.pending_merge_states.remove(&region_id);
             let progress = self.region_progresses.get_mut(&region_id).unwrap();
             progress.persist_progress.truncate_all();
@@ -2348,16 +2404,12 @@ impl MergedEngine {
         Ok(delay_destroy_regions)
     }
 
-    fn new_applier(
-        shard: &Shard,
-        preprocess_ref: PreprocessRef<'_>,
-        applied_index: u64,
-    ) -> Applier {
+    fn new_applier(shard: &Shard, region: &metapb::Region, applied_index: u64) -> Applier {
         let encryption_key = shard.get_encryption_key();
         let term_val = shard.get_property(TERM_KEY).unwrap();
         let term = term_val.chunk().get_u64_le();
         Applier::new_for_replication(
-            preprocess_ref.region.clone(),
+            region.clone(),
             encryption_key,
             RaftApplyState::new(applied_index, term),
         )
@@ -2373,6 +2425,89 @@ impl MergedEngine {
         }
         ctx.pre_ctx
             .handle_apply_msgs_for_replication(applier, ctx.apply_ctx);
+    }
+
+    fn flush_sync_region_wb(
+        &self,
+        ctx: &mut SyncRegionsContext<'_>,
+        merged_wb: &mut rfengine::WriteBatch,
+        merged_wb_estimated_size: &mut usize,
+    ) {
+        if ctx.raft_wb.is_empty() {
+            return;
+        }
+        let wb = mem::take(ctx.raft_wb);
+        ctx.raft.apply(&wb);
+        *merged_wb_estimated_size += wb.estimated_size();
+        merged_wb.merge_write_batch(wb);
+        if *merged_wb_estimated_size > self.ctx.config.raft_write_batch_size.0 as usize {
+            ctx.raft.persist(mem::take(merged_wb)).expect("raft write");
+            *merged_wb_estimated_size = 0;
+        }
+    }
+
+    fn insert_pending_region_bootstrap(
+        &mut self,
+        region_id: u64,
+        bootstrap: PendingRegionBootstrap,
+    ) {
+        insert_pending_region_bootstrap_into(
+            &mut self.pending_region_bootstraps,
+            region_id,
+            bootstrap,
+        );
+    }
+
+    fn drop_uninstalled_region(&mut self, region_id: u64) {
+        self.pending_region_bootstraps.remove(&region_id);
+        self.region_progresses.remove(&region_id);
+        self.updated_regions.remove(&region_id);
+    }
+
+    fn install_pending_region_bootstrap(
+        &mut self,
+        ctx: &mut SyncRegionsContext<'_>,
+        region_id: u64,
+    ) -> Result<bool> {
+        let Some(bootstrap) = self.pending_region_bootstraps.remove(&region_id) else {
+            return Ok(false);
+        };
+        if peer_is_skippable(&bootstrap.region_state) {
+            return Err(Error::Other(box_err!(
+                "{} install_pending_region_bootstrap: pending bootstrap became skippable",
+                self.get_region_tag(
+                    region_id,
+                    bootstrap
+                        .region_state
+                        .get_region()
+                        .get_region_epoch()
+                        .get_version(),
+                )
+            )));
+        }
+        let keyspace_id = bootstrap.shard_meta.range.keyspace_id;
+        write_engine_meta(ctx.raft_wb, region_id, &bootstrap.shard_meta);
+        for (k, v) in &bootstrap.peer_states {
+            update_peer_state_without_engine_meta(
+                ctx.raft_wb,
+                k,
+                v,
+                self.merged_store_id(),
+                region_id,
+                keyspace_id,
+            );
+        }
+        ctx.raft_wb
+            .truncate_raft_log(region_id, region_id, keyspace_id, bootstrap.truncated_index);
+
+        let progress = self.region_progresses.get_mut(&region_id).unwrap();
+        progress.synced_index = cmp::max(
+            progress.synced_index,
+            bootstrap.raft_state.get_last_preprocessed_index(),
+        );
+        progress.update_commit_index(bootstrap.raft_state.get_commit());
+        progress.update_last_index(bootstrap.raft_state.get_last_index());
+        Ok(true)
     }
 }
 
@@ -2634,6 +2769,26 @@ impl From<&RaftState> for RaftProgress {
     }
 }
 
+fn raft_progress_cmp_key(rs: &RaftState) -> (u64, u64, u64) {
+    (
+        rs.get_last_preprocessed_index(),
+        rs.get_last_index(),
+        rs.get_term(),
+    )
+}
+
+fn raft_progress_cmp_raw(
+    last_preprocessed_index: u64,
+    last_index: u64,
+    term: u64,
+) -> (u64, u64, u64) {
+    (last_preprocessed_index, last_index, term)
+}
+
+fn raft_progress_is_newer(lhs: &RaftState, rhs: &RaftState) -> bool {
+    raft_progress_cmp_key(lhs) > raft_progress_cmp_key(rhs)
+}
+
 #[derive(Default)]
 struct RegionsRaftProgress {
     inner: HashMap<u64, RaftProgress>,
@@ -2648,11 +2803,8 @@ impl RegionsRaftProgress {
             }
             HashMapEntry::Occupied(mut e) => {
                 let curr = e.get();
-                let is_newer = (
-                    rs.get_last_preprocessed_index(),
-                    rs.get_last_index(),
-                    rs.get_term(),
-                ) > (curr.last_preprocess_index, curr.last_index, curr.term);
+                let is_newer = raft_progress_cmp_key(rs)
+                    > raft_progress_cmp_raw(curr.last_preprocess_index, curr.last_index, curr.term);
                 if is_newer {
                     e.insert(RaftProgress::from(rs));
                 }
@@ -2712,9 +2864,172 @@ fn peer_is_stale(
     false
 }
 
+#[derive(Clone, Debug)]
+struct PendingRegionBootstrap {
+    region_state: RegionLocalState,
+    raft_state: RaftState,
+    truncated_index: u64,
+    shard_meta: ShardMeta,
+    peer_states: Vec<(Bytes, Bytes)>,
+}
+
+fn live_bootstrap_error(
+    merged_store_id: u64,
+    store_id: u64,
+    region_id: u64,
+    region_state: &RegionLocalState,
+    field: &str,
+) -> Error {
+    let region_version = region_state.get_region().get_region_epoch().get_version();
+    let tag = ShardTag::new(merged_store_id, IdVer::new(region_id, region_version));
+    let origin_tag = ShardTag::new(store_id, IdVer::new(region_id, region_version));
+    Error::Other(box_err!(
+        "{} update_wal: missing {} for first-seen live bootstrap, origin: {}",
+        tag,
+        field,
+        origin_tag
+    ))
+}
+
+fn collect_pending_region_bootstrap(
+    merged_store_id: u64,
+    store_id: u64,
+    origin_wb: &WriteBatch,
+    region_id: u64,
+    peer_id: u64,
+    region_state: &RegionLocalState,
+) -> Result<PendingRegionBootstrap> {
+    let raft_state = load_last_raft_state_from_wb(origin_wb, peer_id).ok_or_else(|| {
+        live_bootstrap_error(
+            merged_store_id,
+            store_id,
+            region_id,
+            region_state,
+            "raft_state",
+        )
+    })?;
+    let mut shard_meta =
+        load_engine_meta_from_wb(origin_wb, store_id, peer_id).ok_or_else(|| {
+            live_bootstrap_error(
+                merged_store_id,
+                store_id,
+                region_id,
+                region_state,
+                "engine_meta",
+            )
+        })?;
+    let truncated_index = origin_wb
+        .get_truncated_idx(peer_id)
+        .unwrap_or_default()
+        .max(RAFT_INIT_LOG_INDEX);
+
+    let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(region_state.get_region().get_start_key())
+        .unwrap_or_default();
+    debug_assert_eq!(shard_meta.range.keyspace_id, keyspace_id);
+    shard_meta.engine_id = merged_store_id;
+
+    let mut peer_states = Vec::with_capacity(4);
+    origin_wb.iterate_peer_states(peer_id, |k, _| {
+        let key = Bytes::copy_from_slice(k);
+        let value = origin_wb
+            .get_state_bytes(peer_id, k)
+            .expect("peer state must exist when iterating");
+        peer_states.push((key, value));
+    });
+
+    Ok(PendingRegionBootstrap {
+        region_state: region_state.clone(),
+        raft_state,
+        truncated_index,
+        shard_meta,
+        peer_states,
+    })
+}
+
+fn insert_pending_region_bootstrap_into(
+    bootstraps: &mut HashMap<u64, PendingRegionBootstrap>,
+    region_id: u64,
+    bootstrap: PendingRegionBootstrap,
+) {
+    match bootstraps.entry(region_id) {
+        HashMapEntry::Vacant(entry) => {
+            entry.insert(bootstrap);
+        }
+        HashMapEntry::Occupied(mut entry) => {
+            if raft_progress_is_newer(&bootstrap.raft_state, &entry.get().raft_state) {
+                entry.insert(bootstrap);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod regions_raft_progress_tests {
+    use kvenginepb::{ChangeSet, Snapshot};
+    use kvproto::{metapb, raft_serverpb::PeerState};
+    use rfengine::raft_state_key;
+    use rfstore::store::write_peer_state;
+
     use super::*;
+
+    fn new_region_state(region_id: u64, region_ver: u64, keyspace_id: u32) -> RegionLocalState {
+        let mut region = metapb::Region::default();
+        region.set_id(region_id);
+        region.set_start_key(ApiV2::get_txn_keyspace_prefix(keyspace_id));
+        region.set_end_key(ApiV2::get_txn_keyspace_prefix(keyspace_id + 1));
+        region.mut_region_epoch().set_version(region_ver);
+        region.mut_region_epoch().set_conf_ver(1);
+        let mut peer = metapb::Peer::default();
+        peer.set_id(region_id);
+        peer.set_store_id(1);
+        region.set_peers(vec![peer].into());
+
+        let mut state = RegionLocalState::default();
+        state.set_region(region);
+        state.set_state(PeerState::Normal);
+        state
+    }
+
+    fn new_shard_meta(
+        store_id: u64,
+        region_id: u64,
+        region_ver: u64,
+        keyspace_id: u32,
+    ) -> ShardMeta {
+        let mut snap = Snapshot::default();
+        snap.set_outer_start(ApiV2::get_txn_keyspace_prefix(keyspace_id));
+        snap.set_outer_end(ApiV2::get_txn_keyspace_prefix(keyspace_id + 1));
+
+        let mut cs = ChangeSet::default();
+        cs.set_shard_id(region_id);
+        cs.set_shard_ver(region_ver);
+        cs.set_sequence(10);
+        cs.set_snapshot(snap);
+        ShardMeta::new(store_id, &cs)
+    }
+
+    fn new_raft_state(peer_id: u64) -> RaftState {
+        let mut raft_state = RaftState::default();
+        let mut hs = eraftpb::HardState::default();
+        hs.set_term(7);
+        hs.set_vote(peer_id);
+        hs.set_commit(RAFT_INIT_LOG_INDEX);
+        raft_state.set_hard_state(&hs);
+        raft_state.set_last_index(RAFT_INIT_LOG_INDEX);
+        raft_state.set_last_preprocessed_index(RAFT_INIT_LOG_INDEX);
+        raft_state
+    }
+
+    fn encode_raft_state(raft_state: &RaftState) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(40);
+        let hs = raft_state.get_hard_state();
+        buf.extend_from_slice(&raft_state.get_term().to_le_bytes());
+        buf.extend_from_slice(&hs.get_vote().to_le_bytes());
+        buf.extend_from_slice(&raft_state.get_commit().to_le_bytes());
+        buf.extend_from_slice(&raft_state.get_last_index().to_le_bytes());
+        buf.extend_from_slice(&raft_state.get_last_preprocessed_index().to_le_bytes());
+        buf
+    }
 
     #[test]
     fn test_regions_raft_progress_update_prefers_last_preprocessed_index() {
@@ -2737,5 +3052,142 @@ mod regions_raft_progress_tests {
         assert!(progress.update(42, &a));
         assert!(progress.update(42, &b));
         assert!(!progress.update(42, &a));
+    }
+
+    #[test]
+    fn test_collect_pending_region_bootstrap_uses_init_log_index_when_truncated_state_missing() {
+        let merged_store_id = 1024;
+        let store_id = 1;
+        let region_id = 11;
+        let peer_id = 11;
+        let region_ver = 9;
+        let keyspace_id = 6;
+
+        let region_state = new_region_state(region_id, region_ver, keyspace_id);
+        let shard_meta = new_shard_meta(store_id, region_id, region_ver, keyspace_id);
+        let raft_state = new_raft_state(peer_id);
+
+        let mut wb = WriteBatch::new();
+        write_peer_state(
+            &mut wb,
+            peer_id,
+            region_state.get_region(),
+            PeerState::Normal,
+            None,
+        );
+        write_engine_meta(&mut wb, peer_id, &shard_meta);
+        wb.set_state(
+            peer_id,
+            region_id,
+            keyspace_id,
+            &raft_state_key(region_ver),
+            &encode_raft_state(&raft_state),
+        );
+
+        let bootstrap = collect_pending_region_bootstrap(
+            merged_store_id,
+            store_id,
+            &wb,
+            region_id,
+            peer_id,
+            &region_state,
+        )
+        .unwrap();
+        assert_eq!(bootstrap.truncated_index, RAFT_INIT_LOG_INDEX);
+        assert_eq!(bootstrap.shard_meta.engine_id, merged_store_id);
+    }
+
+    #[test]
+    fn test_collect_pending_region_bootstrap_requires_engine_meta() {
+        let merged_store_id = 1024;
+        let store_id = 1;
+        let region_id = 12;
+        let peer_id = 12;
+        let region_ver = 3;
+        let keyspace_id = 8;
+
+        let region_state = new_region_state(region_id, region_ver, keyspace_id);
+        let raft_state = new_raft_state(peer_id);
+
+        let mut wb = WriteBatch::new();
+        write_peer_state(
+            &mut wb,
+            peer_id,
+            region_state.get_region(),
+            PeerState::Normal,
+            None,
+        );
+        wb.set_state(
+            peer_id,
+            region_id,
+            keyspace_id,
+            &raft_state_key(region_ver),
+            &encode_raft_state(&raft_state),
+        );
+
+        let err = collect_pending_region_bootstrap(
+            merged_store_id,
+            store_id,
+            &wb,
+            region_id,
+            peer_id,
+            &region_state,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("missing engine_meta"));
+    }
+
+    #[test]
+    fn test_pending_region_bootstrap_prefers_newer_raft_progress() {
+        let region_id = 42;
+        let keyspace_id = 1;
+        let region_state = new_region_state(region_id, 1, keyspace_id);
+        let shard_meta = new_shard_meta(1, region_id, 1, keyspace_id);
+
+        let mut older = new_raft_state(region_id);
+        older.set_last_preprocessed_index(7);
+        older.set_last_index(100);
+
+        let mut newer = new_raft_state(region_id);
+        let mut newer_hs = eraftpb::HardState::default();
+        newer_hs.set_term(1);
+        newer_hs.set_vote(region_id);
+        newer_hs.set_commit(RAFT_INIT_LOG_INDEX);
+        newer.set_hard_state(&newer_hs);
+        newer.set_last_preprocessed_index(11);
+        newer.set_last_index(100);
+
+        let mut bootstraps = HashMap::default();
+        insert_pending_region_bootstrap_into(
+            &mut bootstraps,
+            region_id,
+            PendingRegionBootstrap {
+                region_state: region_state.clone(),
+                raft_state: older,
+                truncated_index: RAFT_INIT_LOG_INDEX,
+                shard_meta: shard_meta.clone(),
+                peer_states: Vec::new(),
+            },
+        );
+        insert_pending_region_bootstrap_into(
+            &mut bootstraps,
+            region_id,
+            PendingRegionBootstrap {
+                region_state,
+                raft_state: newer,
+                truncated_index: RAFT_INIT_LOG_INDEX,
+                shard_meta,
+                peer_states: Vec::new(),
+            },
+        );
+
+        assert_eq!(
+            bootstraps
+                .get(&region_id)
+                .unwrap()
+                .raft_state
+                .get_last_preprocessed_index(),
+            11
+        );
     }
 }

@@ -9,14 +9,14 @@ Add an integration test that covers this replication-worker scenario:
    - group `G1 = nodes[3..]`
 2. Start the 6 TiKV nodes and move the initial region layout to `G0`.
 3. Add keyspace `A` and write test data into keyspace `A`.
-4. Move all regions of keyspace `A` that cover the dedicated test-table range from `G0` to `G1`.
+4. Move all regions of keyspace `A` from `G0` to `G1`.
 5. Fresh-start a replication worker with
    `ReplicationWorkerConfig::include_only_store_addr_keywords` configured to observe only `G1`.
 6. Add keyspace `A` to the replication worker to trigger eager shard loading.
 7. Wait for sync and verify shard-stats consistency for keyspace `A`.
-8. Add keyspace `B`, write test data into keyspace `B`, and verify that its test-table regions are
+8. Add keyspace `B`, write test data into keyspace `B`, and verify that all of its regions are
    still on `G0`.
-9. Move all regions of keyspace `B` that cover the dedicated test-table range from `G0` to `G1`.
+9. Move all regions of keyspace `B` from `G0` to `G1`.
 10. Add keyspace `B` to the replication worker to trigger eager shard loading.
 11. Wait for sync and verify shard-stats consistency for keyspace `B`.
 
@@ -29,12 +29,15 @@ The test should verify upstream and downstream consistency by shard identity and
 - `id`
 - `ver`
 - `kv_size`
-- `total_size`
 - `entries`
 - `max_ts`
 
 This is intentionally shard-based verification from `components/kvengine/src/stats.rs`, not
 rep-PD region heartbeat stats.
+
+`total_size` must not be used as an oracle here. In practice, equivalent logical shards can report
+different `total_size` values across upstream and downstream because that field includes
+layout-dependent size accounting that is not stable enough for this scenario.
 
 ## Scope
 
@@ -44,12 +47,17 @@ The test should live in `tests/cloud_engine/cdc/`, not in the failpoint suite:
 - the scenario is an ordinary integration flow
 - `AGENTS.md` explicitly says failpoint tests belong in `tests/cloud_engine_failpoints/`
 
-The comparison scope should be the regions returned for dedicated test-table ranges in keyspace
-`A` and keyspace `B`.
+The comparison scope should be all regions in the full keyspace range for keyspace `A` and
+keyspace `B`.
 
-For simplicity, this test should not distinguish regions that contain only table data from regions
-that also contain TiDB metadata. If a region covering the table range also spans TiDB meta keys,
-that region should still participate in the assertions.
+The test should intentionally include every region in that keyspace range:
+
+- table-data regions
+- mixed table/meta regions
+- metadata-only regions
+
+`LoadKeyspaceShardMetas(KeyspaceShardMetaScope::All)` should therefore be checked against the exact
+upstream whole-keyspace `{region_id -> version}` map, not a table-range subset.
 
 ## Why This Test Exists
 
@@ -61,8 +69,9 @@ This scenario exercises a combination that is not covered today:
 - region movement across the include-only boundary
 - eager `add keyspace` shard loading after peer movement
 
-The interesting boundary is a region that is initially invisible to the worker because all of its
-peers are on excluded stores, then later becomes visible after peer movement onto included stores.
+The interesting boundary is a keyspace whose regions are initially invisible to the worker because
+all peers are on excluded stores, then later become visible after peer movement onto included
+stores.
 
 ## Current Repository Behavior
 
@@ -159,7 +168,7 @@ That is sufficient for keyspace `A` once `A` is already represented in the backu
 not sufficient for keyspace `B`, which becomes visible only after peer movement onto included
 stores while the worker is already running.
 
-### The repository already writes live bootstrap state into WAL on the relevant paths
+### The repository already writes installable live-bootstrap state into WAL on the relevant paths
 
 The proposed product change is feasible because the upstream WAL already carries installable state
 on the important first-visible paths:
@@ -170,8 +179,11 @@ on the important first-visible paths:
   batch (`components/rfstore/src/store/peer.rs:2655-2722` and
   `components/rfstore/src/store/peer_storage.rs:1001-1024`).
 
-That means a region that first becomes visible on an included store after peer movement already has
-enough upstream state to bootstrap merged rfengine without inventing any metadata.
+However, include-only filtering can cut region history mid-stream. The first batch visible to the
+worker on an included store is not guaranteed to be the batch that first wrote that peer's full
+bootstrap image. A later visible batch may carry the installable state. The design must therefore
+defer first admission until such a batch appears, rather than assuming the first visible batch is
+complete.
 
 ## Design Summary
 
@@ -340,7 +352,7 @@ Why each field is needed:
 Use `Bytes` clones from the `WriteBatch` state map. That keeps the rare-path storage cheap and
 avoids deep-copying state payloads.
 
-### 3.3 Capture a bootstrap candidate when a region is first admitted by live WAL
+### 3.3 Capture a bootstrap candidate when live WAL first exposes enough state
 
 Extend `MergedEngine::update_wal` (`components/merged_engine/src/lib.rs:1610-1704`) as follows.
 
@@ -348,17 +360,26 @@ When `region_progresses.entry(region_id)` is vacant:
 
 1. Read `RegionLocalState` from the current write batch.
 2. Keep the existing skip rules for tombstone and otherwise skippable peers.
-3. Require the same write batch to also contain:
+3. Attempt to collect an installable bootstrap candidate from the same write batch:
    - latest `RaftState`
    - installable `ShardMeta`
-   - truncated index from `WriteBatch::get_truncated_idx(peer_id)`
+   - truncated index from `WriteBatch::get_truncated_idx(peer_id)`, falling back to
+     `RAFT_INIT_LOG_INDEX` when the write batch has no explicit truncated-state entry
    - the peer-state key/value list from `WriteBatch::iterate_peer_states(peer_id, ...)`
-4. Insert `RegionProgress::new(keyspace_id, region_id)` exactly as today.
-5. Record the pending bootstrap candidate for later installation.
-6. Continue recording commit index and raft log entries exactly as today.
+4. If merged rfengine still has no truncated index for the region and the current batch does not
+   yield an installable candidate, defer admission:
+   - do not create `RegionProgress`
+   - do not error
+   - do not record raft-log progress for that region from this batch
+5. Only when an installable candidate is available:
+   - insert `RegionProgress::new(keyspace_id, region_id)`
+   - record the pending bootstrap candidate for later installation
+6. Continue recording commit index and raft log entries exactly as today for regions that were
+   admitted.
 
 This keeps the hot path structure unchanged while ensuring that every newly admitted region has a
-corresponding installable bootstrap candidate.
+corresponding installable bootstrap candidate. Store progress still advances at the end of
+`update_wal`; the deferred region simply remains invisible until a later batch carries enough state.
 
 ### 3.4 Candidate ordering must reuse the existing raft-progress ordering
 
@@ -375,31 +396,54 @@ When replacing a pending candidate, use the same ordering already used by
 Do not introduce a second ordering rule based on `commit` or region version. The repository
 already has a chosen definition of "newer raft state"; the live path should follow it.
 
-### 3.5 Missing bootstrap state for a brand-new live-visible region is an error
+### 3.5 Incomplete first-visible bootstrap is a deferred admission, not a fatal error
 
-For a region that is being admitted into merged-engine for the first time through live WAL, missing
-bootstrap state is not safe to ignore.
+For a region that is being admitted into merged-engine for the first time through filtered live
+WAL, missing bootstrap state is expected in some real flows.
 
-The repository facts above show that the relevant first-visible paths already write full bootstrap
-state into WAL:
+Typical sequence:
 
-- snapshot apply
-- split-created peer creation
-
-If a region is new to merged-engine but the admitting write batch does not contain enough state to
-install it later, that is an unrecoverable correctness gap for this batch, not a "not ready yet"
-condition.
+```ascii
+region active on excluded stores
+        |
+        |  peer move / snapshot to included stores
+        v
+worker sees first included-store WAL batch
+        |
+        |  batch may contain ordinary log progress only
+        |  full bootstrap image may arrive in later visible batch
+        v
+region must stay deferred until installable batch appears
+```
 
 Therefore:
 
-- missing `RaftState` on the vacant-path admission is an error
-- missing truncated index on the vacant-path admission is an error
-- missing `ShardMeta` on the vacant-path admission is an error
-- malformed protobuf state should be treated as corruption/fatal, not silently downgraded to
-  `ShardMetaNotReady`
+- missing `RaftState` or `ShardMeta` in a first-visible batch means "not installable yet", not
+  fatal
+- missing truncated-state metadata does not block installation; use
+  `max(get_truncated_idx(peer_id).unwrap_or_default(), RAFT_INIT_LOG_INDEX)`
+- do not create `RegionProgress` until an installable candidate exists
+- keep the deferred state rare-path only; already-known regions still follow the steady-state path
 
-This keeps restart behavior correct. The worker must not advance store progress for a newly visible
-region that it cannot later reconstruct.
+This keeps restart behavior correct enough for the filtered scenario: merged-engine does not admit a
+new region on incomplete state, but it also does not assume the first visible batch must contain the
+full bootstrap image.
+
+Verified conclusion for deferred-region raft entries:
+
+- the design should make `update_wal` skip raft-log ingestion for a deferred first-seen region;
+  the batch must not create `RegionProgress` or record commit/log progress for that region
+- this is locally safe for split-created peers because the child region's bootstrap batch is its
+  genesis state: peer state, engine meta, and initial raft state are written together with
+  `RAFT_INIT_LOG_INDEX`
+- this is safe for snapshot-apply as long as the later visible snapshot batch covers all skipped
+  logs up to the snapshot boundary; merged-engine installs bootstrap at
+  `raft_state.last_preprocessed_index` and continues replay from the next index
+- merged-engine itself does not backfill skipped deferred logs; if a later installable batch does
+  not subsume the skipped logs, `sync_region` will hit missing raft logs
+- therefore this design relies on the proven snapshot-apply and split-created-peer paths for the
+  "skip while deferred" behavior; other future installable-first-visible patterns should be treated
+  as unproven until checked separately
 
 ### 3.6 Install the pending bootstrap inside `sync_region`, before the truncated-index guard
 
@@ -445,7 +489,8 @@ bootstrap for that region.
 
 Pending bootstrap state remains in-memory only. It does not need manifest persistence because:
 
-- batches rejected during admission do not advance store progress
+- only complete candidates are stored
+- deferred first-visible batches do not create merged-engine region state
 - once installed, the region is recoverable from merged rfengine like any other region
 
 ### Performance notes
@@ -510,8 +555,9 @@ Instead:
 7. after each split, use `cluster.wait_region_replicated(split_key, 3)`
    (`components/test_cloud_server/src/cluster.rs:515-545`)
 
-This layout intentionally does not split at table boundaries, so a table-covering region may also
-include TiDB metadata. That is within the test scope.
+This layout intentionally does not split at table boundaries. Whole-keyspace verification is
+therefore the correct oracle: every region in the keyspace range participates, regardless of
+whether it contains table data, TiDB metadata, or both.
 
 ### Using `KeyspaceTestService` without changing the path under test
 
@@ -564,9 +610,8 @@ This ensures that later splits inherit `G0` placement unless the test moves them
 2. Split keyspace boundaries and then split the table at two row keys.
 3. Write a small deterministic batch with `ClusterKeyspaceClient::keyspace_put_kv(...)`
    (`components/test_cloud_server/src/keyspace.rs:643-669`).
-4. Enumerate the table-covering upstream regions with:
-   - `start = make_row_key(keyspace_a_id, table_a_id, b"")`
-   - `end = make_row_key(keyspace_a_id, table_a_id + 1, b"")`
+4. Enumerate the full upstream keyspace region set with:
+   - `(start, end) = ApiV2::get_keyspace_range_by_id(keyspace_a_id)`
    - `regions_a = client.scan_regions(start, end)`
      (`components/test_cloud_server/src/client.rs:1576-1615`)
 5. Assert that every region in `regions_a` is still on `group0_store_ids`.
@@ -629,15 +674,6 @@ Before `AddKeyspace(A)`:
    - `scope == KeyspaceShardMetaScope::All`
    - returned `{region_id -> meta.ver}` exactly matches the recorded upstream `A` map
 
-The exact match is valid because this test uses:
-
-- exactly one table
-- no schema files
-- only keyspace-boundary splits and two row-key splits
-
-In this layout, every keyspace region overlaps the single table range, so keyspace-wide shard metas
-should match the table-range scan exactly.
-
 Only after that readiness check succeeds:
 
 1. create `KeyspaceTestService` for `A`
@@ -660,7 +696,7 @@ Repeat the same manual creation pattern for keyspace `B`:
 1. create keyspace `B` with one table and no schema files
 2. split keyspace boundaries and two row keys
 3. write a small deterministic batch
-4. enumerate `regions_b` from the dedicated table range
+4. enumerate `regions_b` from the full keyspace range
 5. assert that every region in `regions_b` is still on `group0_store_ids`
 
 At this point keyspace `B` exists upstream, but the worker has not received `AddKeyspace(B)`.
@@ -713,7 +749,9 @@ The primary oracle is shard consistency.
 
 For each keyspace under verification:
 
-1. enumerate table-range regions with `client.scan_regions(start, end)`
+1. enumerate whole-keyspace regions with:
+   - `(start, end) = ApiV2::get_keyspace_range_by_id(keyspace_id)`
+   - `client.scan_regions(start, end)`
 2. build a map:
    - key: `region_id`
    - value: `region_epoch.version`
@@ -736,7 +774,6 @@ Normalize each result to:
 - `id`
 - `ver`
 - `kv_size`
-- `total_size`
 - `entries`
 - `max_ts`
 
@@ -755,7 +792,7 @@ For the same expected region IDs:
 Use retry loops and assert that:
 
 - the downstream map has exactly the expected region IDs
-- the normalized upstream and downstream maps are equal
+- the normalized upstream and downstream maps are equal on that expected region set
 
 The retry error should include:
 
@@ -769,7 +806,7 @@ Keep the test file small by introducing a few local helpers:
 
 - `create_keyspace_with_one_table(...)`
 - `split_table_rows(...)`
-- `scan_table_regions_upstream(...)`
+- `scan_keyspace_regions_upstream(...)`
 - `assert_regions_on_store_group(...)`
 - `load_keyspace_shard_metas_via_scheduler(...)`
 - `wait_keyspace_shard_metas_ready(...)`
@@ -826,7 +863,18 @@ Mitigation:
 Mitigation:
 
 - never call `AddKeyspace` directly after peer movement
-- first wait until `LoadKeyspaceShardMetas` returns the exact expected map with `scope == All`
+- first wait until `LoadKeyspaceShardMetas` returns `scope == All` and exactly matches the
+  upstream whole-keyspace `{region_id -> version}` map
+
+### Risk: whole-keyspace verification accidentally checks regions that never crossed the include-only boundary
+
+Mitigation:
+
+- move all regions in the keyspace range to `G1`, not only a user-data subset
+- derive the expected region set from the upstream whole-keyspace range before readiness/stat
+  checks
+- use the same upstream whole-keyspace set for movement, readiness, downstream absence, and
+  shard-stat comparison
 
 ### Risk: dynamic IDs make the test nondeterministic
 
@@ -851,12 +899,21 @@ Mitigation:
 - store only `Bytes` clones for the candidate
 - keep all merged rfengine writes in `sync_merged`
 
-### Risk: malformed live bootstrap state is silently treated as "not ready"
+### Risk: first visible filtered WAL batch is incomplete
 
 Mitigation:
 
-- treat malformed protobuf state as corruption/fatal
-- reject a brand-new live-visible region if its admitting batch is missing required bootstrap state
+- do not assume the first visible batch contains a full bootstrap image
+- defer first admission until a later visible batch carries installable state
+- use `RAFT_INIT_LOG_INDEX` when truncated-state metadata is absent but the rest of the bootstrap
+  image is installable
+
+### Risk: `total_size` is not a stable cross-cluster oracle
+
+Mitigation:
+
+- compare only `id`, `ver`, `kv_size`, `entries`, and `max_ts`
+- exclude `total_size` from the normalized assertion set
 
 ## Recommended Implementation Order
 

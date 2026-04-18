@@ -474,6 +474,12 @@ impl ReplicationWorker {
         )
     }
 
+    /// Returns downstream kvengine for test-only shard inspection.
+    #[cfg(feature = "testexport")]
+    pub fn test_kv_engine(&self) -> Engine {
+        self.merged_engine.kv.clone()
+    }
+
     pub fn run(&mut self) {
         let _enter = self.runtime.enter();
         info!("replication worker started");
