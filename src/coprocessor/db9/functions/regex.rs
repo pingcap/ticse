@@ -246,11 +246,23 @@ pub(in super::super) fn eval_regexp_split_to_array_function(
         None => String::new(),
     };
     let regex = build_db9_regex(pattern, &flags, false, function_name)?;
+    let mut parts: Vec<String> = regex.split(&source).map(|part| part.to_owned()).collect();
+
+    // PostgreSQL suppresses boundary empties from zero-width matches at the
+    // start/end of the input while preserving interior zero-width splits.
+    if matches!(regex.find(&source), Some(m) if m.start() == 0 && m.end() == 0)
+        && matches!(parts.first(), Some(s) if s.is_empty())
+    {
+        parts.remove(0);
+    }
+    if matches!(regex.find_iter(&source).last(), Some(m) if m.start() == source.len() && m.end() == source.len())
+        && matches!(parts.last(), Some(s) if s.is_empty())
+    {
+        parts.pop();
+    }
+
     Ok(StoredValue::Array(
-        regex
-            .split(&source)
-            .map(|part| StoredValue::Text(part.to_owned()))
-            .collect(),
+        parts.into_iter().map(StoredValue::Text).collect(),
     ))
 }
 
@@ -357,6 +369,55 @@ mod tests {
             .unwrap_err()
             .to_string(),
             "regexp_split_to_array() does not support the \"global\" option"
+        );
+    }
+
+    #[test]
+    fn regexp_split_to_array_drops_zero_width_boundary_empties_like_pg() {
+        assert_eq!(
+            eval_regexp_split_to_array_function(
+                "regexp_split_to_array",
+                vec![
+                    StoredValue::Text("abc".to_owned()),
+                    StoredValue::Text("^".to_owned()),
+                ],
+            )
+            .unwrap(),
+            StoredValue::Array(vec![StoredValue::Text("abc".to_owned())])
+        );
+        assert_eq!(
+            eval_regexp_split_to_array_function(
+                "regexp_split_to_array",
+                vec![
+                    StoredValue::Text("abc".to_owned()),
+                    StoredValue::Text("$".to_owned()),
+                ],
+            )
+            .unwrap(),
+            StoredValue::Array(vec![StoredValue::Text("abc".to_owned())])
+        );
+        assert_eq!(
+            eval_regexp_split_to_array_function(
+                "regexp_split_to_array",
+                vec![
+                    StoredValue::Text(
+                        "a
+b"
+                        .to_owned()
+                    ),
+                    StoredValue::Text("^".to_owned()),
+                    StoredValue::Text("w".to_owned()),
+                ],
+            )
+            .unwrap(),
+            StoredValue::Array(vec![
+                StoredValue::Text(
+                    "a
+"
+                    .to_owned()
+                ),
+                StoredValue::Text("b".to_owned()),
+            ])
         );
     }
 }
