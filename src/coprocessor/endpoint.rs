@@ -1442,7 +1442,7 @@ impl<E: Engine> Endpoint<E> {
         peer: &Option<String>,
     ) -> impl Future<Output = Vec<coppb::StoreBatchTaskResponse>> {
         let mut batch_futs = Vec::with_capacity(req.tasks.len());
-        let previous_tracker = tracker::get_tls_tracker_token();
+        let previous_tracker = get_tls_tracker_token();
         let batch_reqs: Vec<(coppb::Request, u64)> = req
             .take_tasks()
             .iter_mut()
@@ -2527,6 +2527,7 @@ mod tests {
             &Config::default(),
             read_pool.handle(),
             cm,
+            None,
             ResourceTagFactory::new_for_test(),
             Arc::new(QuotaLimiter::default()),
             None,
@@ -2554,11 +2555,19 @@ mod tests {
         priority: kvrpcpb::CommandPri,
         deadline: Duration,
     ) -> ReqContext {
-        let mut req_ctx = ReqContext::default_for_test();
-        req_ctx.context.set_keyspace_id(keyspace_id);
-        req_ctx.context.set_priority(priority);
-        req_ctx.deadline = tikv_util::deadline::Deadline::from_now(deadline);
-        req_ctx
+        let mut context = kvrpcpb::Context::default();
+        context.set_keyspace_id(keyspace_id);
+        context.set_priority(priority);
+        ReqContext::new(
+            context,
+            Vec::new(),
+            deadline,
+            None,
+            None,
+            txn_types::TimeStamp::max(),
+            None,
+            None,
+        )
     }
 
     fn make_batch_dag_request(
