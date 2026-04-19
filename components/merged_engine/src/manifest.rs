@@ -15,11 +15,9 @@ use rfengine::RaftLogOp;
 use tikv_util::{box_err, codec::number::U64_SIZE, info};
 use txn_types::TimeStamp;
 
-use crate::{
-    DeferredSplitRegion, Error, RaftLogOpWithCounter, RegionProgress, Result, StoreProgress,
-};
+use crate::{Error, RaftLogOpWithCounter, RegionProgress, Result, StoreProgress};
 
-const CHANGESET_VERSION: u32 = 2;
+const CHANGESET_VERSION: u32 = 1;
 const CHANGESET_META_SIZE: usize = 16; // 4(version) + 4 (num_keyspace_ids) + 4 (num_stores) + 4 (checksum)
 
 fn manifest_path(dir: &Path) -> PathBuf {
@@ -32,7 +30,6 @@ pub(crate) struct Manifest {
     pub(crate) store_progresses: HashMap<u64, StoreProgress>,
     pub(crate) keyspace_states: HashMap<u32, Bytes>,
     pub(crate) uncommitted_entries: UncommittedEntries,
-    pub(crate) deferred_split_regions: DeferredSplitRegions,
 
     /// The timestamp of synced target WAL progress.
     ///
@@ -55,7 +52,6 @@ impl Manifest {
                 store_progresses,
                 keyspace_states,
                 uncommitted_entries: Default::default(),
-                deferred_split_regions: Default::default(),
                 synced_target_ts: TimeStamp::zero(),
             });
         }
@@ -92,11 +88,6 @@ impl Manifest {
         }
 
         let uncommitted_entries = UncommittedEntries::decode(&mut content)?;
-        let deferred_split_regions = if version >= 2 {
-            DeferredSplitRegions::decode(&mut content)?
-        } else {
-            DeferredSplitRegions::default()
-        };
 
         let mut synced_target_ts = TimeStamp::zero();
         if content.remaining() >= U64_SIZE {
@@ -108,22 +99,22 @@ impl Manifest {
             store_progresses,
             keyspace_states,
             uncommitted_entries,
-            deferred_split_regions,
             synced_target_ts,
         })
     }
 
     pub(crate) fn persist(&self) -> Result<()> {
-        self.persist_impl(CHANGESET_VERSION, true)
+        self.persist_impl(true)
     }
 
-    fn persist_impl(&self, version: u32, with_synced_target_ts: bool) -> Result<()> {
+    // TODO: remove `with_synced_target_ts` after next upgrade.
+    fn persist_impl(&self, with_synced_target_ts: bool) -> Result<()> {
         let dir = self.file_path.parent().unwrap();
         let tmp_path = self.file_path.with_extension("tmp");
         let tmp_file = File::create(&tmp_path)?;
 
         let mut buf = vec![];
-        buf.put_u32_le(version);
+        buf.put_u32_le(CHANGESET_VERSION);
         buf.put_u32_le(self.keyspace_states.len() as u32);
         for (&keyspace_id, states) in &self.keyspace_states {
             buf.put_u32_le(keyspace_id);
@@ -135,9 +126,6 @@ impl Manifest {
             progress.encode(&mut buf);
         }
         self.uncommitted_entries.encode(&mut buf);
-        if version >= 2 {
-            self.deferred_split_regions.encode(&mut buf);
-        }
 
         if with_synced_target_ts {
             buf.put_u64_le(self.synced_target_ts.into_inner());
@@ -175,12 +163,9 @@ impl Manifest {
     pub(crate) fn update_region_progresses(
         &mut self,
         region_progresses: &HashMap<u64 /* region_id */, RegionProgress>,
-        deferred_split_regions: &HashMap<u64 /* region_id */, DeferredSplitRegion>,
     ) {
         let uncommited_entries = UncommittedEntries::from_region_progresses(region_progresses);
         self.uncommitted_entries = uncommited_entries;
-        self.deferred_split_regions =
-            DeferredSplitRegions::from_region_progresses(region_progresses, deferred_split_regions);
     }
 
     pub(crate) fn update_synced_target_ts(&mut self, synced_target_ts: TimeStamp) {
@@ -189,88 +174,6 @@ impl Manifest {
 
     pub(crate) fn set_keyspace_states(&mut self, keyspace_id: u32, states: Bytes) -> Option<Bytes> {
         self.keyspace_states.insert(keyspace_id, states)
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct DeferredSplitRegionRecord {
-    pub(crate) region_id: u64,
-    pub(crate) keyspace_id: u32,
-    pub(crate) commit_index: u64,
-    pub(crate) last_index: u64,
-}
-
-#[derive(Default, Debug, PartialEq, Eq)]
-pub(crate) struct DeferredSplitRegions {
-    regions: HashMap<u64 /* region_id */, DeferredSplitRegionRecord>,
-}
-
-impl DeferredSplitRegions {
-    #[cfg(test)]
-    pub(crate) fn from_records(
-        records: impl IntoIterator<Item = DeferredSplitRegionRecord>,
-    ) -> Self {
-        let regions = records
-            .into_iter()
-            .map(|record| (record.region_id, record))
-            .collect();
-        Self { regions }
-    }
-
-    pub(crate) fn from_region_progresses(
-        region_progresses: &HashMap<u64 /* region_id */, RegionProgress>,
-        deferred_split_regions: &HashMap<u64 /* region_id */, DeferredSplitRegion>,
-    ) -> Self {
-        let regions = deferred_split_regions
-            .iter()
-            .map(|(&region_id, region)| {
-                let progress = region_progresses.get(&region_id);
-                let record = DeferredSplitRegionRecord {
-                    region_id,
-                    keyspace_id: region.keyspace_id,
-                    commit_index: progress.map_or(0, RegionProgress::commit_index),
-                    last_index: progress.map_or(0, RegionProgress::last_index),
-                };
-                (region_id, record)
-            })
-            .collect();
-        Self { regions }
-    }
-
-    pub(crate) fn encode(&self, buf: &mut Vec<u8>) {
-        buf.put_u32_le(self.regions.len() as u32);
-        for record in self.regions.values() {
-            buf.put_u64_le(record.region_id);
-            buf.put_u32_le(record.keyspace_id);
-            buf.put_u64_le(record.commit_index);
-            buf.put_u64_le(record.last_index);
-        }
-    }
-
-    pub(crate) fn decode(buf: &mut impl Buf) -> Result<Self> {
-        let num_regions = buf.get_u32_le() as usize;
-        let mut regions = HashMap::with_capacity(num_regions);
-        for _ in 0..num_regions {
-            if buf.remaining() < (8 + 4 + 8 + 8) {
-                return Err(box_err!(
-                    "deferred split region buffer is too short: {}",
-                    buf.remaining()
-                ));
-            }
-            let region_id = buf.get_u64_le();
-            let record = DeferredSplitRegionRecord {
-                region_id,
-                keyspace_id: buf.get_u32_le(),
-                commit_index: buf.get_u64_le(),
-                last_index: buf.get_u64_le(),
-            };
-            regions.insert(region_id, record);
-        }
-        Ok(Self { regions })
-    }
-
-    pub(crate) fn iter(&self) -> impl Iterator<Item = &DeferredSplitRegionRecord> {
-        self.regions.values()
     }
 }
 
@@ -361,10 +264,7 @@ mod tests {
     use collections::HashMap;
     use rfengine::RaftLogOp;
 
-    use crate::{
-        DeferredSplitRegion, RaftLogOpWithCounter, RegionProgress, Result, StoreProgress,
-        manifest::{DeferredSplitRegionRecord, Manifest},
-    };
+    use crate::{RaftLogOpWithCounter, RegionProgress, Result, StoreProgress, manifest::Manifest};
 
     #[test]
     fn test_manifest() -> Result<()> {
@@ -380,7 +280,7 @@ mod tests {
 
         let mut manifest = Manifest::open(dir.path())?;
         manifest.update_store_progress(1, 2, 3);
-        manifest.update_region_progresses(&region_progresses, &HashMap::default());
+        manifest.update_region_progresses(&region_progresses);
         manifest.set_keyspace_states(4, "abc".into());
         manifest.update_synced_target_ts(1000.into());
         manifest.persist()?;
@@ -413,7 +313,7 @@ mod tests {
             manifest.update_store_progress(1, 2, 3);
             manifest.update_synced_target_ts(1000.into());
             // Generate old version manifest.
-            manifest.persist_impl(1, false)?;
+            manifest.persist_impl(false)?;
         }
 
         {
@@ -439,45 +339,6 @@ mod tests {
             );
             assert_eq!(manifest.synced_target_ts.into_inner(), 2000);
         }
-        Ok(())
-    }
-
-    #[test]
-    fn test_manifest_roundtrip_deferred_split_regions() -> Result<()> {
-        let dir = tempfile::Builder::new().prefix("manifest_test").tempdir()?;
-
-        let (_region_entries, mut region_progresses) =
-            make_region_entries_and_progresses(vec![(7, vec![70, 71]), (8, vec![])]);
-        region_progresses
-            .get_mut(&8)
-            .unwrap()
-            .update_commit_index(88);
-        region_progresses.get_mut(&8).unwrap().update_last_index(99);
-
-        let mut deferred_split_regions = HashMap::default();
-        deferred_split_regions.insert(7, DeferredSplitRegion { keyspace_id: 1 });
-        deferred_split_regions.insert(8, DeferredSplitRegion { keyspace_id: 2 });
-
-        let mut manifest = Manifest::open(dir.path())?;
-        manifest.update_region_progresses(&region_progresses, &deferred_split_regions);
-        manifest.update_synced_target_ts(1000.into());
-        manifest.persist()?;
-
-        let manifest = Manifest::open(dir.path())?;
-        let records: HashMap<u64, DeferredSplitRegionRecord> = manifest
-            .deferred_split_regions
-            .iter()
-            .cloned()
-            .map(|record| (record.region_id, record))
-            .collect();
-        assert_eq!(records.len(), 2);
-        assert_eq!(records.get(&7).unwrap().keyspace_id, 1);
-        assert_eq!(records.get(&7).unwrap().commit_index, 0);
-        assert_eq!(records.get(&7).unwrap().last_index, 0);
-        assert_eq!(records.get(&8).unwrap().keyspace_id, 2);
-        assert_eq!(records.get(&8).unwrap().commit_index, 88);
-        assert_eq!(records.get(&8).unwrap().last_index, 99);
-        assert!(manifest.uncommitted_entries.get_region_entries(8).is_some());
         Ok(())
     }
 
@@ -510,7 +371,7 @@ mod tests {
         let region_progresses: HashMap<u64, RegionProgress> = region_entry_indexes
             .iter()
             .map(|(region_id, indexes)| {
-                let mut progress = RegionProgress::new(1, *region_id);
+                let mut progress = RegionProgress::new(1, 100);
                 progress.entries = make_entries(indexes);
                 (*region_id, progress)
             })

@@ -11,7 +11,7 @@ export LOG_LEVEL=info
 
 # Components pattern for env_logger. E.g. export RUST_LOG="info,raft=debug"
 # Also see "--env-logger" of make-bin.sh
-export RUST_LOG="info"
+RUST_LOG="info"
 
 # Optional keep temporary data on error for debugging.
 # Note: When the container stops, the files from the last loop will not be automatically removed. However, they will be cleared during the next iterations.
@@ -162,6 +162,7 @@ while [ $# -gt 0 ]; do
         ;;
     --rep-debug-log)
         REP_LOG_LEVEL="debug"
+        RUST_LOG="info,merged_engine=debug,replication_worker=debug"
         ;;
     --rep-lazy-load-shards-ratio)
         REP_LAZY_LOAD_SHARDS_RATIO="$2"
@@ -175,6 +176,7 @@ while [ $# -gt 0 ]; do
     shift
 done
 
+export RUST_LOG
 export MEMORY_PROFILE
 
 export USE_TIFLASH
