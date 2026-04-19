@@ -1663,9 +1663,7 @@ impl MergedEngine {
                 {
                     info!("{} update_wal: skip peer", tag;
                         "origin" => %origin_tag, "region_state" => ?region_state);
-                    if !merged_bootstrap_exists {
-                        self.drop_uninstalled_region(region_id);
-                    }
+                    // TODO: handle remove peer.
                     continue;
                 }
 
@@ -2448,12 +2446,6 @@ impl MergedEngine {
 
     fn clear_replay_local_bootstrap_state(&mut self, region_id: u64) {
         self.installable_region_bootstraps.remove(&region_id);
-    }
-
-    fn drop_uninstalled_region(&mut self, region_id: u64) {
-        self.clear_replay_local_bootstrap_state(region_id);
-        self.region_progresses.remove(&region_id);
-        self.updated_regions.remove(&region_id);
     }
 
     fn install_installable_region_bootstrap(
