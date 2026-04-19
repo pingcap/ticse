@@ -2946,12 +2946,8 @@ fn collect_installable_region_bootstrap(
     shard_meta.engine_id = merged_store_id;
 
     let mut peer_states = Vec::with_capacity(4);
-    origin_wb.iterate_peer_states(peer_id, |k, _| {
-        let key = Bytes::copy_from_slice(k);
-        let value = origin_wb
-            .get_state_bytes(peer_id, k)
-            .expect("peer state must exist when iterating");
-        peer_states.push((key, value));
+    origin_wb.iterate_peer_states_bytes(peer_id, |key, value| {
+        peer_states.push((key.clone(), value.clone()));
     });
 
     Ok(InstallableRegionBootstrap {
