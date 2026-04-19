@@ -13,6 +13,7 @@ use std::{
 use api_version::{ApiV2, api_v2::KEYSPACE_PREFIX_LEN};
 use async_trait::async_trait;
 use cloud_encryption::MasterKey;
+use collections::HashSet;
 use file_system::IoRateLimiter;
 use kvenginepb as pb;
 use security::SecurityManager;
@@ -346,7 +347,7 @@ impl Applier {
                     for new_shard in cs.get_split().get_new_shards() {
                         ids.push(new_shard.shard_id);
                     }
-                    unwrap_or_return!(self.engine.split(cs, 1), "apply split");
+                    unwrap_or_return!(self.engine.split(cs, 1, &HashSet::default()), "apply split");
                     for id in ids {
                         let shard = self.engine.get_shard(id).unwrap();
                         shard.set_active(true);

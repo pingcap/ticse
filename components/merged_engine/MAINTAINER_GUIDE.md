@@ -126,6 +126,10 @@
 - `prepare_merge` and `commit_merge` entries are rewritten with single-peer
   region meta.
 - `commit_merge` is postponed until the source region's merge state is ready.
+- When replaying a parent split, rfstore preprocess may detect that a child
+  peer already has newer local metadata. In that case it records the child
+  shard ID in `PendingSplit`, and kvengine replay skips materializing that
+  stale child shard.
 - Pending merge states are tracked across regions to enforce ordering.
 - Commit-merge source shard destruction is scheduled only when preprocessing
   emits `ApplyMsg::PrepareCommitMerge` for the current entry. If preprocessing
