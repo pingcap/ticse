@@ -2676,7 +2676,7 @@ impl PreprocessRef<'_> {
         cs.set_split(split);
         cs.set_sequence(entry.index);
         let record_skip_new_shard_ids = matches!(ctx.scene, PreprocessScene::MergedEngine { .. });
-        let mut skip_new_shard_ids = HashSet::default();
+        let mut skip_new_shard_ids = Vec::new();
         for (new_meta, new_region) in new_metas.iter().zip(regions.iter()) {
             let new_peer_id = get_peer_id_by_store_id(new_region, self.peer.store_id).unwrap();
             if new_meta.id == self.region_id() {
@@ -2697,8 +2697,8 @@ impl PreprocessRef<'_> {
                         self.tag(),
                         new_region,
                     );
-                    if record_skip_new_shard_ids {
-                        skip_new_shard_ids.insert(new_meta.id);
+                    if record_skip_new_shard_ids && !skip_new_shard_ids.contains(&new_meta.id) {
+                        skip_new_shard_ids.push(new_meta.id);
                     }
                     continue;
                 }

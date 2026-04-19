@@ -58,7 +58,7 @@ impl Engine {
         &self,
         mut cs: pb::ChangeSet,
         initial_seq: u64,
-        skip_new_shard_ids: &HashSet<u64>,
+        skip_new_shard_ids: &[u64],
     ) -> Result<()> {
         let split = cs.take_split();
         let sequence = cs.get_sequence();
@@ -1015,7 +1015,6 @@ fn collect_pending_fts_l0_columnar_ids(
 mod tests {
     use std::iter::Iterator;
 
-    use collections::HashSet;
     use protobuf::RepeatedField;
 
     use super::*;
@@ -1119,8 +1118,7 @@ mod tests {
         split.set_new_shards(RepeatedField::from_vec(vec![child, old]));
         cs.set_split(split);
 
-        let mut skip_new_shard_ids = HashSet::default();
-        skip_new_shard_ids.insert(2);
+        let skip_new_shard_ids = vec![2];
 
         engine.split(cs, 1, &skip_new_shard_ids).unwrap();
 

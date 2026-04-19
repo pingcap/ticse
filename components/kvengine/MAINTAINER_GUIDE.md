@@ -961,9 +961,9 @@ Cleanup rules that matter to correctness:
 
 - rfstore issues a split ChangeSet after Raft commit.
 - kvengine creates new shards for each split range.
-- Merged-engine replay may pass a skip set of child shard IDs whose rfstore
-  metadata write was intentionally skipped; kvengine must not materialize those
-  stale child shards during `Engine::split`.
+- Merged-engine replay may pass a small skip list of child shard IDs whose
+  rfstore metadata write was intentionally skipped; kvengine must not
+  materialize those stale child shards during `Engine::split`.
 - New shards share parent files until initial flush completes.
 
 Key steps:

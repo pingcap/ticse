@@ -3,7 +3,6 @@
 use std::{borrow::Cow, collections::VecDeque, fmt, fmt::Debug, sync::Arc, time::Duration};
 
 use cloud_encryption::EncryptionKey;
-use collections::HashSet;
 use health_controller::{InspectFactor, LatencyInspector};
 use kvengine::{
     FilePrepareType,
@@ -151,7 +150,7 @@ pub(crate) struct PendingSplit {
     /// during merged-engine preprocessing. Kvengine split must not materialize
     /// them later, or replay can recreate a stale child after rfstore has
     /// already advanced the child region to a newer lineage.
-    pub skip_new_shard_ids: HashSet<u64>,
+    pub skip_new_shard_ids: Vec<u64>,
 }
 
 #[derive(Debug)]
