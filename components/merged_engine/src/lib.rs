@@ -980,8 +980,41 @@ impl MergedEngine {
         }
     }
 
-    /// Loads a single region shard into kvengine using the latest shard meta
-    /// persisted in the merged rfengine.
+    /// Returns the latest persisted region state if the region is still
+    /// loadable under the current runtime keyspace set and destroy state.
+    pub fn load_runtime_region_state(&self, region_id: u64) -> Result<Option<RegionLocalState>> {
+        if self.raft.get_truncated_index(region_id) == Some(TRUNCATE_ALL_INDEX) {
+            return Ok(None);
+        }
+        self.load_region_state_for_keyspace_states(region_id, &self.manifest.keyspace_states)
+    }
+
+    /// Loads the shard meta for a single region after re-checking that the
+    /// latest persisted region state still makes the region runtime-loadable.
+    pub fn load_region_shard_meta(&self, region_id: u64) -> Result<ShardMeta> {
+        if self.load_runtime_region_state(region_id)?.is_none() {
+            return Err(Error::ShardMetaNotReady(region_id));
+        }
+
+        let store_id = self.merged_store_id();
+        let peer_id = region_id; // merged_engine uses `region_id` as `peer_id`.
+        let Some(meta) =
+            rfstore::store::peer_storage::load_engine_meta(&self.raft, store_id, peer_id)
+        else {
+            return Err(Error::ShardMetaNotReady(region_id));
+        };
+        if meta.id != region_id {
+            return Err(Error::Other(box_err!(
+                "load_region_shard_meta: meta id mismatch, expect {}, got {}",
+                region_id,
+                meta.id
+            )));
+        }
+        Ok(meta)
+    }
+
+    /// Loads a single region shard into kvengine using the latest runtime-
+    /// visible shard meta persisted in the merged rfengine.
     ///
     /// This is used by replication_worker lazy shard loading when TiCDC
     /// registers a region whose shard is not yet materialized in kvengine.
@@ -996,20 +1029,7 @@ impl MergedEngine {
                 region_id
             )))
         });
-        let store_id = self.merged_store_id();
-        let peer_id = region_id; // merged_engine uses `region_id` as `peer_id`.
-        let Some(meta) =
-            rfstore::store::peer_storage::load_engine_meta(&self.raft, store_id, peer_id)
-        else {
-            return Err(Error::ShardMetaNotReady(region_id));
-        };
-        if meta.id != region_id {
-            return Err(Error::Other(box_err!(
-                "load_region_shard: meta id mismatch, expect {}, got {}",
-                region_id,
-                meta.id
-            )));
-        }
+        let meta = self.load_region_shard_meta(region_id)?;
         let mut metas = StdHashMap::with_capacity(1);
         metas.insert(meta.id, meta);
         self.kv
@@ -2571,15 +2591,28 @@ impl MergedEngine {
         region_id: u64,
         keyspace_states: &HashMap<u32, Bytes>,
     ) -> Result<bool> {
+        Ok(self
+            .load_region_state_for_keyspace_states(region_id, keyspace_states)?
+            .is_some())
+    }
+
+    fn load_region_state_for_keyspace_states(
+        &self,
+        region_id: u64,
+        keyspace_states: &HashMap<u32, Bytes>,
+    ) -> Result<Option<RegionLocalState>> {
         let Some(region_state) = load_last_peer_state(&self.raft, region_id) else {
-            return Ok(false);
+            return Ok(None);
         };
-        should_keep_region_state_for_keyspace_states(
+        if !should_keep_region_state_for_keyspace_states(
             region_id,
             &region_state,
             keyspace_states,
             &self.delay_destroy_regions,
-        )
+        )? {
+            return Ok(None);
+        }
+        Ok(Some(region_state))
     }
 }
 

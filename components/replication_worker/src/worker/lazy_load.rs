@@ -414,21 +414,19 @@ impl ReplicationWorker {
     }
 
     fn get_region_info_from_rfengine(&self, region_id: u64) -> Option<LazyLoadRegionInfo> {
-        let raft = self.merged_engine.get_raft();
-        if raft.get_truncated_index(region_id) == Some(TRUNCATE_ALL_INDEX) {
-            return None;
-        }
-        let region_state = rfstore::store::load_last_peer_state(&raft, region_id)?;
-        if merged_engine::peer_is_skippable(&region_state) {
-            return None;
-        }
-
+        let region_state = match self.merged_engine.load_runtime_region_state(region_id) {
+            Ok(Some(region_state)) => region_state,
+            Ok(None) => return None,
+            Err(err) => {
+                warn!(
+                    "{} lazy_load: skip region with invalid runtime state",
+                    self.get_region_tag(region_id, 0);
+                    "err" => ?err,
+                );
+                return None;
+            }
+        };
         let region = region_state.get_region();
-        let keyspace_id =
-            ApiV2::get_u32_keyspace_id_by_key(region.get_start_key()).unwrap_or_default();
-        if !self.keyspaces.contains_key(&keyspace_id) {
-            return None;
-        }
         let region_ver = region.get_region_epoch().get_version();
         let should_pin = self
             .lazy_state()

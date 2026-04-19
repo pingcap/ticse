@@ -285,6 +285,56 @@ fn test_replication_worker_lazy_register_loads_shard_and_cleans_merge_source_del
         }
     });
 
+    // A fresh register for the merge source must also fail fast. Lazy mode
+    // must not resurrect the logically destroyed source shard from persisted
+    // engine meta after the destroy signal has been observed.
+    let retry_request_id = 2u64;
+    let mut retry_req = ChangeDataRequest::default();
+    retry_req.set_region_id(region_id);
+    retry_req.set_request_id(retry_request_id);
+    retry_req.set_region_epoch(source_region.get_region_epoch().clone());
+    retry_req.set_checkpoint_ts(0);
+    retry_req.set_register(ChangeDataRequestRegister::new());
+
+    rt.block_on(async {
+        req_tx
+            .send((retry_req, WriteFlags::default()))
+            .await
+            .unwrap();
+    });
+
+    rt.block_on(async {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        loop {
+            let next = tokio::time::timeout_at(deadline, resp_rx.next())
+                .await
+                .expect("wait retry region_not_found timeout");
+            let Some(ev_res) = next else {
+                panic!("event feed closed unexpectedly");
+            };
+            let ev = ev_res.expect("event feed recv");
+            for event in ev.get_events() {
+                if event.get_region_id() != region_id || event.get_request_id() != retry_request_id
+                {
+                    continue;
+                }
+                if !event.has_error() {
+                    panic!(
+                        "unexpected retry register success for merge source region {}: {:?}",
+                        region_id, event
+                    );
+                }
+                let err = event.get_error();
+                assert!(
+                    err.has_region_not_found(),
+                    "unexpected retry register error: {:?}",
+                    err
+                );
+                return;
+            }
+        }
+    });
+
     worker.shutdown();
     cluster.stop();
     oss.shutdown();

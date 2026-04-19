@@ -264,6 +264,10 @@
 - `MergedEngineInitOpts` controls how shards are loaded on startup.
 - `load_shards` and `load_keyspace_shard_metas` manage keyspace shard loading
   and shard meta iteration.
+- `load_runtime_region_state`, `load_region_shard_meta`, and
+  `load_region_shard` all share the same runtime loadability filter based on
+  the latest persisted `RegionLocalState`, enabled keyspaces, and
+  `delay_destroy_regions`.
 - `load_region_shard` loads a single region shard into kvengine using the
   latest shard meta persisted in merged rfengine (used by lazy shard loading).
 - `register_region_change_observer` allows replication_worker to observe merged

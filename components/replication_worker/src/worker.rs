@@ -2205,23 +2205,9 @@ impl ReplicationWorker {
     }
 
     fn handle_load_region_shard_meta(&mut self, region_id: u64) -> Result<ShardMeta> {
-        let raft = self.merged_engine.get_raft();
-        let merged_store_id = self.merged_store_id();
-        let Some(meta) =
-            rfstore::store::peer_storage::load_engine_meta(&raft, merged_store_id, region_id)
-        else {
-            return Err(Error::MergedEngineError(
-                merged_engine::Error::ShardMetaNotReady(region_id),
-            ));
-        };
-        if meta.id != region_id {
-            return Err(Error::OtherError(box_err!(
-                "load region shard meta: meta id mismatch, expect {}, got {}",
-                region_id,
-                meta.id
-            )));
-        }
-        Ok(meta)
+        self.merged_engine
+            .load_region_shard_meta(region_id)
+            .map_err(Into::into)
     }
 
     // Use force with caution: it should only be used after confirming TiCDC has
