@@ -536,6 +536,7 @@ pub struct MergedEngine {
     appliers: HashMap<u64, Applier>,
     delay_destroy_regions: HashMap<u64 /* region_id */, u32 /* keyspace_id */>,
     installable_region_bootstraps: HashMap<u64 /* region_id */, InstallableRegionBootstrap>,
+    newly_bootstrapped_regions: Vec<u64>,
     pending_merge_states: HashMap<u64 /* source_region_id */, MergeState>,
     peer_receiver: mpsc::Receiver<(u64, Box<PeerMsg>)>,
     _store_receiver: mpsc::Receiver<StoreMsg>, // applier never send store message.
@@ -722,6 +723,7 @@ impl MergedEngine {
             appliers: HashMap::default(),
             delay_destroy_regions,
             installable_region_bootstraps: HashMap::default(),
+            newly_bootstrapped_regions: Vec::new(),
             pending_merge_states,
             _store_receiver: store_receiver,
             peer_receiver,
@@ -2491,6 +2493,7 @@ impl MergedEngine {
         );
         progress.update_commit_index(bootstrap.raft_state.get_commit());
         progress.update_last_index(bootstrap.raft_state.get_last_index());
+        self.newly_bootstrapped_regions.push(region_id);
         Ok(true)
     }
 }
@@ -2514,6 +2517,14 @@ impl MergedEngine {
             ctx.raft.persist(mem::take(merged_wb)).expect("raft write");
             *merged_wb_estimated_size = 0;
         }
+    }
+
+    /// Drains and returns region IDs that were installed via the live-bootstrap
+    /// path since the last call. Called after each successful `sync_merged`
+    /// so the replication worker can immediately report the regions to
+    /// rep-pd without waiting for the next report loop.
+    pub fn take_newly_bootstrapped_regions(&mut self) -> Vec<u64> {
+        mem::take(&mut self.newly_bootstrapped_regions)
     }
 }
 

@@ -54,6 +54,19 @@
   because replay must wait for parent-authored merged bootstrap written by
   split preprocessing.
 
+### newly_bootstrapped_regions
+- `MergedEngine` maintains a `Vec<u64>` that accumulates region IDs each time
+  `install_installable_region_bootstrap` succeeds.
+- `take_newly_bootstrapped_regions` drains and returns the vec via `mem::take`.
+- Callers (replication_worker) drain this after each successful `sync_merged`
+  to immediately report the regions to rep-pd, rather than waiting for the next
+  periodic `report_regions_loop` iteration (which can be minutes away).
+- On `sync_merged` error, the vec is NOT drained; IDs accumulate and are
+  reported on the next successful call. This is safe because bootstrap install
+  writes are applied in-memory (via `ctx.raft.apply`) before `Ok(true)` is
+  returned, so the region state is readable regardless of whether the overall
+  `sync_merged` ultimately persisted to disk.
+
 ### Manifest persistence timing
 - `update_wal` mutates progress in memory but does not persist the manifest.
 - The manifest is persisted at the end of `sync_merged` after apply completes.

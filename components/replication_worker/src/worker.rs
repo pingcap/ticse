@@ -1528,6 +1528,7 @@ impl ReplicationWorker {
         match sync_res {
             Ok(()) => {
                 self.apply_ctx.flush_observer();
+                self.report_live_bootstrapped_regions_to_pd();
                 if let Some(ts) = advance_to {
                     self.last_update_ts = ts;
                 }
@@ -1892,6 +1893,34 @@ impl ReplicationWorker {
             return;
         };
         Self::report_region_to_rep_pd(rep_pd_cli, rep_region);
+    }
+
+    /// Drain regions that were live-bootstrapped during the last `sync_merged`
+    /// call and immediately report them to rep-pd. Without this, newly
+    /// installed regions would not be visible to TiCDC until the next
+    /// `report_regions_loop` iteration (potentially minutes away), causing
+    /// `GetRegion` to return nil for keys in those ranges.
+    fn report_live_bootstrapped_regions_to_pd(&mut self) {
+        let region_ids = self.merged_engine.take_newly_bootstrapped_regions();
+        if region_ids.is_empty() {
+            return;
+        }
+        let raft = self.merged_engine.get_raft();
+        for region_id in region_ids {
+            let Some(keyspace_id) = self.get_keyspace_id(region_id) else {
+                warn!(
+                    "report_live_bootstrapped_regions_to_pd: keyspace not found";
+                    "region" => region_id
+                );
+                continue;
+            };
+            let Some(task_ctx) = self.keyspaces.get(&keyspace_id) else {
+                // No active task for this keyspace yet; handle_new_task will report the region.
+                continue;
+            };
+            let pd_client = task_ctx.get_pd_client();
+            Self::report_region_to_rep_pd_by_id(&raft, &pd_client, region_id);
+        }
     }
 
     fn report_region_to_rep_pd(rep_pd_cli: &Arc<dyn PdClient>, region: metapb::Region) {
