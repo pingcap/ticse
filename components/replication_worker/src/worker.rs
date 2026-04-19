@@ -1597,16 +1597,28 @@ impl ReplicationWorker {
                             FetchedWalData::Spool(mut spool) => {
                                 let file = box_try!(spool.file(true));
                                 let reader = std::io::BufReader::with_capacity(1024 * 1024, file);
-                                self.merged_engine
-                                    .update_wal(store_id, epoch, start_off, end_off, reader)?;
+                                self.merged_engine.update_wal(
+                                    store_id,
+                                    epoch,
+                                    start_off,
+                                    end_off,
+                                    reader,
+                                    &batch.target_stores,
+                                )?;
                             }
                             FetchedWalData::SharedSpool(wal_data) => {
                                 let reader = {
                                     let mut wal_data = wal_data.lock();
                                     box_try!(wal_data.range_reader(start_off, end_off))
                                 };
-                                self.merged_engine
-                                    .update_wal(store_id, epoch, start_off, end_off, reader)?;
+                                self.merged_engine.update_wal(
+                                    store_id,
+                                    epoch,
+                                    start_off,
+                                    end_off,
+                                    reader,
+                                    &batch.target_stores,
+                                )?;
                             }
                         }
                         if rotate {

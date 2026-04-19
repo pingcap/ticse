@@ -7,16 +7,17 @@ use kvproto::metapb;
 use pd_client::PdClient;
 use raftstore::coprocessor::RegionInfoProvider;
 use test_pd_client::{PdClientExt, TestPdClient};
-use tikv_util::store::new_peer;
+use tikv_util::store::{new_learner_peer, new_peer};
 
 use crate::{ServerCluster, try_wait_result};
 
 /// Moves a region to the target voter stores and transfers leadership to the
 /// specified store.
 ///
-/// The helper waits for each target peer to apply, for pending peers to clear,
-/// for the leader transfer to finish, and for removed peers to disappear from
-/// local kvengine and `RegionInfoAccessor`.
+/// Each new target store is added as a learner first, then promoted to a voter
+/// with the same peer id. The helper waits for each intermediate state to
+/// apply, for pending peers to clear, for the leader transfer to finish, and
+/// for removed peers to disappear from local kvengine and `RegionInfoAccessor`.
 pub fn move_region_to_voter_stores(
     cluster: &ServerCluster,
     pd_client: &TestPdClient,
@@ -47,46 +48,104 @@ pub fn move_region_to_voter_stores(
         .filter(|peer| peer.get_role() != metapb::PeerRole::Learner)
         .map(|peer| peer.get_store_id())
         .collect();
+    let mut expected_learners: BTreeSet<u64> = region
+        .peers
+        .iter()
+        .filter(|peer| peer.get_role() == metapb::PeerRole::Learner)
+        .map(|peer| peer.get_store_id())
+        .collect();
+    let mut absent_store_ids = Vec::new();
 
     for &store_id in &target_voters {
-        match region
+        let learner_peer = match region
             .peers
             .iter()
             .find(|peer| peer.get_store_id() == store_id)
         {
-            Some(peer) => assert_eq!(
-                peer.get_role(),
-                metapb::PeerRole::Voter,
-                "store {} is not a voter in region {:?}",
-                store_id,
-                region
-            ),
+            Some(peer) => match peer.get_role() {
+                metapb::PeerRole::Voter => None,
+                metapb::PeerRole::Learner => {
+                    let expected_voters = expected_voters.iter().copied().collect::<Vec<_>>();
+                    let expected_learners = expected_learners.iter().copied().collect::<Vec<_>>();
+                    region = wait_region_state(
+                        cluster,
+                        pd_client,
+                        region_id,
+                        &expected_voters,
+                        &expected_learners,
+                        None,
+                        &absent_store_ids,
+                    );
+                    Some(
+                        region
+                            .peers
+                            .iter()
+                            .find(|peer| peer.get_store_id() == store_id)
+                            .unwrap_or_else(|| {
+                                panic!(
+                                    "target learner {} missing from region {:?}",
+                                    store_id, region
+                                )
+                            })
+                            .clone(),
+                    )
+                }
+                role => panic!(
+                    "store {} has unexpected role {:?} in region {:?}",
+                    store_id, role, region
+                ),
+            },
             None => {
-                let peer = new_peer(store_id, pd_client.alloc_id().unwrap());
+                let peer = new_learner_peer(store_id, pd_client.alloc_id().unwrap());
                 pd_client.add_peer(region_id, peer);
-                expected_voters.insert(store_id);
+                expected_learners.insert(store_id);
+                let expected_voters = expected_voters.iter().copied().collect::<Vec<_>>();
+                let expected_learners = expected_learners.iter().copied().collect::<Vec<_>>();
+                region = wait_region_state(
+                    cluster,
+                    pd_client,
+                    region_id,
+                    &expected_voters,
+                    &expected_learners,
+                    None,
+                    &absent_store_ids,
+                );
+                Some(
+                    region
+                        .peers
+                        .iter()
+                        .find(|peer| peer.get_store_id() == store_id)
+                        .unwrap_or_else(|| {
+                            panic!(
+                                "target learner {} missing from region {:?}",
+                                store_id, region
+                            )
+                        })
+                        .clone(),
+                )
             }
+        };
+        if let Some(learner_peer) = learner_peer {
+            pd_client.must_none_pending_peer(learner_peer.clone());
+            pd_client.add_peer(region_id, new_peer(store_id, learner_peer.get_id()));
+            expected_learners.remove(&store_id);
+            expected_voters.insert(store_id);
+            let expected_voters = expected_voters.iter().copied().collect::<Vec<_>>();
+            let expected_learners = expected_learners.iter().copied().collect::<Vec<_>>();
+            region = wait_region_state(
+                cluster,
+                pd_client,
+                region_id,
+                &expected_voters,
+                &expected_learners,
+                None,
+                &absent_store_ids,
+            );
         }
-        let expected_voters = expected_voters.iter().copied().collect::<Vec<_>>();
-        region = wait_region_state(
-            cluster,
-            pd_client,
-            region_id,
-            &expected_voters,
-            &[],
-            None,
-            &[],
-        );
-        let peer = region
-            .peers
-            .iter()
-            .find(|peer| peer.get_store_id() == store_id)
-            .unwrap_or_else(|| panic!("target voter {} missing from region {:?}", store_id, region))
-            .clone();
-        pd_client.must_none_pending_peer(peer);
     }
 
-    let expected_voters = expected_voters.into_iter().collect::<Vec<_>>();
+    let expected_voters = expected_voters.iter().copied().collect::<Vec<_>>();
+    let expected_learners = expected_learners.iter().copied().collect::<Vec<_>>();
 
     let leader_peer = region
         .peers
@@ -100,23 +159,25 @@ pub fn move_region_to_voter_stores(
         })
         .clone();
     pd_client.must_transfer_leader(region_id, leader_peer);
-    let mut absent_store_ids = Vec::new();
-    let mut current_voters: BTreeSet<_> = expected_voters.iter().copied().collect();
     region = wait_region_state(
         cluster,
         pd_client,
         region_id,
         &expected_voters,
-        &[],
+        &expected_learners,
         Some(leader_store_id),
         &absent_store_ids,
     );
 
-    let old_voter_store_ids = current_voters
-        .difference(&target_voters)
-        .copied()
+    let mut current_voters: BTreeSet<_> = expected_voters.iter().copied().collect();
+    let mut current_learners: BTreeSet<_> = expected_learners.iter().copied().collect();
+    let removable_peers = region
+        .peers
+        .iter()
+        .filter(|peer| !target_voters.contains(&peer.get_store_id()))
+        .map(|peer| peer.get_store_id())
         .collect::<Vec<_>>();
-    for old_store_id in old_voter_store_ids {
+    for old_store_id in removable_peers {
         let peer = region
             .peers
             .iter()
@@ -130,14 +191,16 @@ pub fn move_region_to_voter_stores(
             .clone();
         pd_client.remove_peer(region_id, peer);
         current_voters.remove(&old_store_id);
+        current_learners.remove(&old_store_id);
         absent_store_ids.push(old_store_id);
         let current_voters = current_voters.iter().copied().collect::<Vec<_>>();
+        let current_learners = current_learners.iter().copied().collect::<Vec<_>>();
         region = wait_region_state(
             cluster,
             pd_client,
             region_id,
             &current_voters,
-            &[],
+            &current_learners,
             Some(leader_store_id),
             &absent_store_ids,
         );

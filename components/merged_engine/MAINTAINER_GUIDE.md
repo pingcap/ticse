@@ -48,11 +48,10 @@
 
 ### Replay-local bootstrap state
 - `InstallableRegionBootstrap` caches live-bootstrap state for ordinary
-  first-seen peers that may be installed directly from origin WAL.
-- Split-created children are detected from the first usable shard meta whose
-  `parent.id != region_id`; their origin bootstrap payload is not retained
-  because replay must wait for parent-authored merged bootstrap written by
-  split preprocessing.
+  first-seen learner peers that are still moving into `target_stores`; those
+  bootstraps may be installed directly from origin WAL.
+- Any collected bootstrap whose `shard_meta.parent.is_some()` is cleared
+  instead of cached. Replay does not install that origin payload directly.
 
 ### newly_bootstrapped_regions
 - `MergedEngine` maintains a `Vec<u64>` that accumulates region IDs each time

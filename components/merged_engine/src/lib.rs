@@ -40,7 +40,7 @@ use kvengine::{
 use kvenginepb::ChangeSet;
 use kvproto::{
     metapb,
-    metapb::Peer,
+    metapb::{Peer, PeerRole},
     raft_cmdpb::{AdminRequest, RaftCmdRequest},
     raft_serverpb::{MergeState, PeerState, RegionLocalState, StoreIdent},
 };
@@ -1618,6 +1618,7 @@ impl MergedEngine {
         start_off: u64,
         end_off: u64,
         reader: R,
+        target_stores: &HashSet<u64 /* store_id */>,
     ) -> Result<()> {
         let merged_store_id = self.merged_store_id();
         if let Some(store_progress) = self.manifest.store_progresses.get(&store_id) {
@@ -1671,13 +1672,14 @@ impl MergedEngine {
 
                 if !merged_bootstrap_exists && let Some(region_state) = origin_region_state.as_ref()
                 {
-                    self.observe_origin_region_bootstrap(
+                    self.observe_origin_region_bootstrap_for_peer_moving_in(
                         merged_store_id,
                         store_id,
                         &origin_wb,
                         region_id,
                         peer_id,
                         region_state,
+                        target_stores,
                     );
                 }
 
@@ -2406,7 +2408,15 @@ impl MergedEngine {
         self.raft.get_truncated_index(region_id).is_some()
     }
 
-    fn observe_origin_region_bootstrap(
+    /// Cache an installable live bootstrap from origin WAL for a first-seen
+    /// learner peer that is still moving into the merged-store target set.
+    ///
+    /// This only applies before merged rfengine has local bootstrap for the
+    /// region. Ordinary live bootstraps can be installed directly from origin
+    /// WAL. Any collected bootstrap whose `shard_meta.parent.is_some()` is
+    /// cleared instead of cached, because replay does not install that origin
+    /// payload directly.
+    fn observe_origin_region_bootstrap_for_peer_moving_in(
         &mut self,
         merged_store_id: u64,
         store_id: u64,
@@ -2414,20 +2424,45 @@ impl MergedEngine {
         region_id: u64,
         peer_id: u64,
         region_state: &RegionLocalState,
+        target_stores: &HashSet<u64 /* store_id */>,
     ) {
-        let Ok(bootstrap) = collect_installable_region_bootstrap(
+        let region = region_state.get_region();
+        let tag = PeerTag::new(merged_store_id, RegionIdVer::from_region(region));
+        let Some(peer) = tikv_util::store::find_peer(region, store_id) else {
+            debug!("{} observe_origin_region_bootstrap: peer not found", tag; "origin_store" => store_id);
+            return;
+        };
+        if peer.role != PeerRole::Learner {
+            debug!("{} observe_origin_region_bootstrap: peer not learner", tag; "origin_store" => store_id);
+            return;
+        }
+        if !is_region_moving_in(region, target_stores) {
+            debug!("{} observe_origin_region_bootstrap: not a moving in region", tag;
+                "origin_store" => store_id, "region" => ?region, "target_stores" => ?target_stores);
+            return;
+        }
+
+        let bootstrap = match collect_installable_region_bootstrap(
             merged_store_id,
             store_id,
             origin_wb,
             region_id,
             peer_id,
             region_state,
-        ) else {
-            return;
+        ) {
+            Ok(bootstrap) => bootstrap,
+            Err(err) => {
+                debug!("{} observe_origin_region_bootstrap: not installable bootstrap: {:?}", tag, err;
+                    "origin_store" => store_id);
+                return;
+            }
         };
 
-        if is_deferred_split_child(region_id, &bootstrap.shard_meta) {
-            self.installable_region_bootstraps.remove(&region_id);
+        if bootstrap.shard_meta.parent.is_some() {
+            debug!(
+                "{} observe_origin_region_bootstrap: skip bootstrap for split/merge",
+                tag
+            );
             return;
         }
 
@@ -2959,13 +2994,6 @@ fn collect_installable_region_bootstrap(
     })
 }
 
-fn is_deferred_split_child(region_id: u64, shard_meta: &ShardMeta) -> bool {
-    shard_meta
-        .parent
-        .as_ref()
-        .is_some_and(|parent| parent.id != region_id)
-}
-
 fn insert_installable_region_bootstrap_into(
     bootstraps: &mut HashMap<u64, InstallableRegionBootstrap>,
     region_id: u64,
@@ -2973,23 +3001,61 @@ fn insert_installable_region_bootstrap_into(
 ) {
     match bootstraps.entry(region_id) {
         HashMapEntry::Vacant(entry) => {
+            info!(
+                "{} insert_installable_region_bootstrap_into",
+                bootstrap.shard_meta.tag()
+            );
             entry.insert(bootstrap);
         }
         HashMapEntry::Occupied(mut entry) => {
             if raft_progress_is_newer(&bootstrap.raft_state, &entry.get().raft_state) {
+                info!(
+                    "{} insert_installable_region_bootstrap_into",
+                    bootstrap.shard_meta.tag()
+                );
                 entry.insert(bootstrap);
             }
         }
     }
 }
 
+/// Returns whether `region` still looks like a peer move into
+/// `target_stores`.
+///
+/// `observe_origin_region_bootstrap_for_peer_moving_in` only caches a live
+/// origin bootstrap while the selected target-store subset does not already
+/// hold the region's steady-state placement. With the current replay
+/// assumptions, that means the target set may overlap with at most two peers,
+/// or with at most `peer_count - 1` peers for 1-/2-peer topologies. Once
+/// three peers, or all peers for tiny regions, are already in `target_stores`,
+/// replay should treat the region as already settled there instead of "moving
+/// in".
+fn is_region_moving_in(
+    region: &metapb::Region,
+    target_stores: &HashSet<u64 /* store_id */>,
+) -> bool {
+    let Some(max_overlapped) = region.get_peers().len().checked_sub(1) else {
+        return false;
+    };
+    let max_overlapped = cmp::min(max_overlapped, 2);
+    let overlapped = region
+        .get_peers()
+        .iter()
+        .filter(|p| target_stores.contains(&p.store_id))
+        .count();
+    overlapped <= max_overlapped
+}
+
 #[cfg(test)]
 mod regions_raft_progress_tests {
-    use kvenginepb::{ChangeSet, Properties, Snapshot};
+    use kvenginepb::{ChangeSet, Snapshot};
     use kvproto::{metapb, raft_serverpb::PeerState};
     use rfengine::raft_state_key;
     use rfstore::store::write_peer_state;
-    use tikv_util::codec::bytes::encode_bytes;
+    use tikv_util::{
+        codec::bytes::encode_bytes,
+        store::{new_learner_peer, new_peer},
+    };
 
     use super::*;
 
@@ -3031,24 +3097,6 @@ mod regions_raft_progress_tests {
         ShardMeta::new(store_id, &cs)
     }
 
-    fn new_split_child_meta(
-        store_id: u64,
-        region_id: u64,
-        region_ver: u64,
-        keyspace_id: u32,
-        parent_id: u64,
-    ) -> ShardMeta {
-        let parent = Box::new(new_shard_meta(store_id, parent_id, region_ver, keyspace_id));
-        ShardMeta::new_split(
-            region_id,
-            region_ver,
-            &ApiV2::get_txn_keyspace_prefix(keyspace_id),
-            &ApiV2::get_txn_keyspace_prefix(keyspace_id + 1),
-            &Properties::default(),
-            parent,
-        )
-    }
-
     fn new_raft_state(peer_id: u64) -> RaftState {
         let mut raft_state = RaftState::default();
         let mut hs = eraftpb::HardState::default();
@@ -3070,6 +3118,16 @@ mod regions_raft_progress_tests {
         buf.extend_from_slice(&raft_state.get_last_index().to_le_bytes());
         buf.extend_from_slice(&raft_state.get_last_preprocessed_index().to_le_bytes());
         buf
+    }
+
+    fn new_region_with_peers(peers: Vec<metapb::Peer>) -> metapb::Region {
+        let mut region = metapb::Region::default();
+        region.set_peers(peers.into());
+        region
+    }
+
+    fn new_target_stores(store_ids: &[u64]) -> HashSet<u64> {
+        store_ids.iter().copied().collect()
     }
 
     #[test]
@@ -3180,20 +3238,68 @@ mod regions_raft_progress_tests {
     }
 
     #[test]
-    fn test_is_deferred_split_child_uses_parent_region_id() {
-        let child_region_id = 42;
-        let merge_target_region_id = 43;
-        let keyspace_id = 1;
+    fn test_is_region_moving_in_keeps_target_overlap_below_settled_placement() {
+        let two_peer_region = new_region_with_peers(vec![new_peer(1, 11), new_learner_peer(2, 12)]);
+        let three_peer_region = new_region_with_peers(vec![
+            new_peer(1, 21),
+            new_peer(2, 22),
+            new_learner_peer(3, 23),
+        ]);
+        let four_peer_region = new_region_with_peers(vec![
+            new_peer(1, 31),
+            new_peer(2, 32),
+            new_peer(3, 33),
+            new_learner_peer(4, 34),
+        ]);
+        let cases = [
+            (
+                "empty region has no moving peer",
+                metapb::Region::default(),
+                vec![1],
+                false,
+            ),
+            (
+                "two-peer region is moving in while target stores cover only one peer",
+                two_peer_region.clone(),
+                vec![2],
+                true,
+            ),
+            (
+                "two-peer region is settled once target stores cover both peers",
+                two_peer_region,
+                vec![1, 2],
+                false,
+            ),
+            (
+                "three-peer region is moving in while target stores cover only two peers",
+                three_peer_region.clone(),
+                vec![2, 3],
+                true,
+            ),
+            (
+                "three-peer region is settled once target stores cover all peers",
+                three_peer_region,
+                vec![1, 2, 3],
+                false,
+            ),
+            (
+                "four-peer region still counts as moving in when target stores overlap with only two peers",
+                four_peer_region.clone(),
+                vec![3, 4],
+                true,
+            ),
+            (
+                "four-peer region is settled once target stores overlap with three peers",
+                four_peer_region,
+                vec![2, 3, 4],
+                false,
+            ),
+        ];
 
-        let split_child_meta = new_split_child_meta(1, child_region_id, 1, keyspace_id, 7);
-        assert!(is_deferred_split_child(child_region_id, &split_child_meta));
-
-        let mut merge_target_meta = new_shard_meta(1, merge_target_region_id, 1, keyspace_id);
-        merge_target_meta.prepare_merge(100);
-        assert!(!is_deferred_split_child(
-            merge_target_region_id,
-            &merge_target_meta
-        ));
+        for (name, region, target_stores, expected) in cases {
+            let actual = is_region_moving_in(&region, &new_target_stores(&target_stores));
+            assert_eq!(actual, expected, "{name}: {region:?} on {target_stores:?}");
+        }
     }
 
     #[test]
