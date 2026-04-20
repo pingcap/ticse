@@ -144,7 +144,7 @@ fn test_rotate_data_key_rotates_and_allocates_tso() {
         keyspace_id,
         base_file_id,
         &sample_encryption_cfg("random"),
-        encryption_key_manager.get_runtime().as_ref(),
+        encryption_key_manager.get_runtime(),
     ))
     .unwrap();
     let old_epoch = base_meta.get_current().clone();
@@ -199,7 +199,7 @@ fn test_rotate_data_key_rewrites_keyspace_id_for_restored_meta() {
         source_keyspace_id,
         100,
         &sample_encryption_cfg("random"),
-        encryption_key_manager.get_runtime().as_ref(),
+        encryption_key_manager.get_runtime(),
     ))
     .unwrap();
     let old_data_key_id = base_meta.get_current().get_data_key_id();
