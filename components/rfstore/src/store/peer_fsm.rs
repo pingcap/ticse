@@ -1752,26 +1752,6 @@ impl<'a> PeerMsgHandler<'a> {
             return Err(Error::Transport(DiscardReason::Full));
         }
 
-        if let Some(shard_meta) = self.peer.get_store().shard_meta.as_ref() {
-            if shard_meta.has_txn_file_locks() {
-                info!("{} prepare split: txn file locks exist, retry later", tag;
-                    "txn_file_locks" => %shard_meta.txn_file_locks(),
-                );
-                let raw_key =
-                    decode_bytes(&mut split_keys.first().unwrap().as_slice(), false).unwrap();
-                let key_errs = shard_meta
-                    .txn_file_locks()
-                    .get_key_errors(&raw_key)
-                    .map_err(|err| {
-                        error!("{} validate_split_region: get txn file key errors failed", tag;
-                        "txn_file_locks" => ?shard_meta.txn_file_locks(),
-                        "err" => ?err);
-                        Error::Other(box_err!("get txn file key errors failed"))
-                    })?;
-                return Err(Error::KeyErrors(key_errs));
-            }
-        }
-
         Ok(())
     }
 

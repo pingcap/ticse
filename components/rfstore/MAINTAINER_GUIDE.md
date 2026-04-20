@@ -595,7 +595,8 @@ This flow is easy to break if ordering is not respected.
 
 Preprocess phase.
 - `preprocess_txn_file_ref` validates shard version against `ShardMeta`.
-- The txn file ref is merged into shard metadata at the log index.
+- The txn file ref is merged into `ShardMeta.current_txn_file_refs` at the log
+  index and the live lock cache is rebuilt from that deterministic map.
 - In the online raftstore scene, `ApplyMsg::PrepareTxnFile` is always scheduled.
 - Restore and merged-engine scenes still skip online preparation and rely on
   kvengine fallback during replay.
@@ -627,8 +628,11 @@ Apply phase.
   write path, then sets `TXN_FILE_REF` for kvengine.
 
 Interaction with split and merge.
-- Splits are rejected when `ShardMeta` reports txn file locks.
-- Split validation can return key errors derived from txn file locks.
+- `build_split_pb` freezes each child shard's `TXN_FILE_REF` exactly once from
+  the current txn-file ref map with coarse bounds and inherited `chunk_ids`;
+  later kvengine apply/recovery rewrites child `TXN_FILE_REF` from filtered
+  runtime txn files and uses split cleanup tombstones to drop empty inherited
+  lock refs.
 - Merge preparation is rejected when txn file locks exist.
 - This prevents range changes while txn file data is incomplete.
 
@@ -718,15 +722,16 @@ Split flow (high level).
 - A split is scheduled by PD or by local key count checks.
 - `validate_split_region` verifies leader role and epoch match.
 - Initial flush is required to avoid deadlocks during snapshot creation.
-- Txn file locks are checked to prevent unsafe splitting.
+- Unsplittable txn file locks are checked to prevent unsafe splitting.
 - A split proposal carries a change set to update shard metadata.
-- Preprocess updates `preprocessed_region` and `ShardMeta` for new shards.
+- Preprocess updates `preprocessed_region` and freezes child `TXN_FILE_REF`
+  properties for new shards.
 - Apply creates new regions and sends `ExecResult::SplitRegion`.
 - Store FSM updates `RegionMap` and registers new peers.
 
 Why split checks are strict.
 - Split changes region ranges and must be serialized with metadata updates.
-- Txn file locks may be stored outside the in memory range checks.
+- Unsplittable txn file locks may be stored outside the in memory range checks.
 - Initial flush ensures snapshot availability for the new shard.
 
 Merge flow (high level).
@@ -1060,7 +1065,8 @@ Split sequence (batch split).
 - Leader receives split keys and validates them.
 - Leader sends `PdTask::AskBatchSplit` to PD.
 - PD responds with split instructions.
-- Split is proposed and preprocessed with new shard metadata.
+- Split is proposed and preprocessed with new shard metadata plus frozen child
+  `TXN_FILE_REF` properties.
 - Apply creates new regions and emits `ExecResult::SplitRegion`.
 - Store FSM updates `RegionMap` and registers new peers.
 
@@ -1102,7 +1108,7 @@ Merge stuck or rolling back.
 Split rejected or delayed.
 - Confirm the split keys are encoded and within the region range.
 - Ensure leader role and epoch match.
-- Ensure initial flush is complete and no txn file locks exist.
+- Ensure initial flush is complete.
 
 Write latency spikes.
 - Inspect IO worker batch size and write duration logs.

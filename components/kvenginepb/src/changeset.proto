@@ -235,6 +235,10 @@ message TxnFileRef {
   bytes inner_lower_bound = 7;
   // Upper bound (exclusive) without keyspace prefix.
   bytes inner_upper_bound = 8;
+  // Split-only metadata marker. It means split preprocess inherited this txn
+  // file ref, but split apply proved the child has no real KV for this start_ts.
+  // It must not be treated as a live lock or a commit/rollback ref.
+  bool split_cleanup_tombstone = 9;
 }
 
 message Schema {

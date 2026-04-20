@@ -586,7 +586,7 @@ fn test_validate_split_region() {
     }
 
     // ─────────────────────────────────────────────────────────────────────────────
-    // SCENARIO: Transaction file lock => returns `Error::KeyErrors`
+    // SCENARIO: Transaction file lock => split is still allowed
     // ─────────────────────────────────────────────────────────────────────────────
     {
         let mut new_meta = kvengine::ShardMeta::default();
@@ -609,11 +609,7 @@ fn test_validate_split_region() {
 
         let mut handler = PeerMsgHandler::new(&mut fsm, &mut raft_ctx);
         let res = handler.validate_split_region(&valid_epoch, &valid_split_keys);
-        assert!(
-            matches!(res, Err(Error::KeyErrors(_))),
-            "unexpected result: {:?}",
-            res
-        );
+        assert!(res.is_ok(), "unexpected result: {:?}", res);
     }
     // Mark shutdown to avoid panic on CmdEpochChecker drop.
     set_properties(Some(GroupProperties::default()));

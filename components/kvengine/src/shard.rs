@@ -236,7 +236,7 @@ pub fn is_property_must_persist(key: &str) -> bool {
 
 // Properties will change in parent shard during recovery.
 // See `Shard::add_parent_data`.
-const PROPERTIES_COPY_FROM_PARENT_IN_RECOVERY: &[&str] = &[DEL_PREFIXES_KEY, TXN_FILE_REF];
+const PROPERTIES_COPY_FROM_PARENT_IN_RECOVERY: &[&str] = &[DEL_PREFIXES_KEY];
 
 pub const TRIM_OVER_BOUND_ENABLE: &[u8] = &[1];
 pub const TRIM_OVER_BOUND_DISABLE: &[u8] = b"";
@@ -996,6 +996,11 @@ impl Shard {
         self.get_data().has_txn_file_locks()
     }
 
+    /// Returns the current runtime lock txn files for split metadata rewrite.
+    pub fn get_lock_txn_files(&self) -> Vec<TxnFile> {
+        self.get_data().lock_txn_files.clone()
+    }
+
     pub(crate) fn split_mem_tables(&self, parent_mem_tbls: &[CfTable]) -> Vec<CfTable> {
         let mut new_mem_tbls = vec![CfTable::new()];
         for old_mem_tbl in parent_mem_tbls {
@@ -1004,6 +1009,13 @@ impl Shard {
             }
         }
         new_mem_tbls
+    }
+
+    pub(crate) fn rewrite_split_mem_table_properties(&self, mem_tbls: &[CfTable]) {
+        let props = self.properties.to_pb(self.id);
+        for mem_tbl in mem_tbls.iter().skip(1) {
+            mem_tbl.set_properties(props.clone());
+        }
     }
 
     pub fn get_base_version(&self) -> u64 {
@@ -2252,11 +2264,41 @@ impl Shard {
         self.is_active() && self.get_initial_flushed()
     }
 
+    pub(crate) fn slice_lock_txn_files_for_child(
+        &self,
+        parent_lock_txn_files: &[TxnFile],
+    ) -> (Vec<TxnFile>, Vec<TxnFileRef>) {
+        let mut child_lock_txn_files = Vec::new();
+        let mut child_lock_refs = Vec::new();
+        for txn_file in parent_lock_txn_files {
+            if let Some(child_file) = txn_file.slice_file_for_child(
+                self.id,
+                self.ver,
+                self.inner_start(),
+                self.inner_end(),
+            ) {
+                child_lock_refs.push(child_file.to_txn_file_ref(None).unwrap());
+                child_lock_txn_files.push(child_file);
+                continue;
+            }
+            if let Some(child_ref) =
+                txn_file.slice_for_child(self.ver, self.inner_start(), self.inner_end())
+            {
+                child_lock_refs.push(child_ref);
+            }
+        }
+        (child_lock_txn_files, child_lock_refs)
+    }
+
     pub fn add_parent_data(&self, parent: Arc<Shard>) {
         let shard_data = self.get_data();
         let parent_data = parent.get_data();
 
         let mem_tbls = self.split_mem_tables(&parent_data.mem_tbls);
+        let (lock_txn_files, lock_txn_file_refs) =
+            self.slice_lock_txn_files_for_child(&parent_data.lock_txn_files);
+        self.rewrite_lock_txn_file_refs(&lock_txn_file_refs);
+        self.rewrite_split_mem_table_properties(&mem_tbls);
         let mem_tbl_vers: Vec<SnapVersion> =
             mem_tbls.iter().map(|tbl| tbl.get_snap_version()).collect();
 
@@ -2265,8 +2307,6 @@ impl Shard {
                 self.set_property(prop_key, &val);
             }
         }
-
-        let lock_txn_files = parent_data.lock_txn_files.clone();
 
         info!("{} add parent data", self.tag();
             "mem-tables" => ?mem_tbl_vers,
@@ -2304,6 +2344,17 @@ impl Shard {
             prop.clear_finished_txn_file_lock(version);
             self.set_property(TXN_FILE_REF, &prop.marshall());
             debug!("{} clear finished txn file ref", self.tag(); "prop" => ?prop, "version" => version);
+        }
+    }
+
+    pub(crate) fn rewrite_lock_txn_file_refs(&self, lock_txn_file_refs: &[TxnFileRef]) {
+        let prop = self.get_property(TXN_FILE_REF);
+        let had_prop = prop.is_some();
+        let mut prop = TxnFileRefPropertyHelper::from_property(prop).unwrap();
+        prop.rewrite_lock_txn_file_refs(lock_txn_file_refs);
+        let prop = prop.marshall();
+        if had_prop || !prop.is_empty() {
+            self.set_property(TXN_FILE_REF, &prop);
         }
     }
 
@@ -2864,11 +2915,6 @@ impl ShardDataCore {
     #[inline]
     pub(crate) fn has_txn_file_locks(&self) -> bool {
         !self.lock_txn_files.is_empty()
-    }
-
-    #[inline]
-    pub(crate) fn get_lock_txn_files(&self) -> &[TxnFile] {
-        &self.lock_txn_files
     }
 
     pub(crate) fn for_each_level<F>(&self, mut f: F)

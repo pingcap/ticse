@@ -286,6 +286,12 @@ Side effects of switching:
 - Recovery, native BR, merged-engine replay, and direct callers can still fall
   back to loading txn files via `TxnChunkManager`.
 - Locks are merged into shard state; commit entries go into memtables.
+- `ShardMeta` keeps a deterministic `current_txn_file_refs` map plus a
+  `txn_file_ref_seq` watermark, and derives the live lock view from them on
+  demand.
+- Split preprocess only carries coarse txn-file bounds plus `chunk_ids`; kvengine
+  apply/recovery must load runtime txn files and rewrite child `TXN_FILE_REF`
+  after filtering empty or out-of-range chunks.
 
 Why:
 
@@ -572,6 +578,10 @@ Why:
 - During recovery, parent shards are loaded if a child references them.
 - Keep parent shards only long enough to seed child data.
 - Parent memtables can be shared to avoid data loss during split recovery.
+- Child shards keep their own frozen `TXN_FILE_REF` property from the split
+  metadata; recovery only copies parent `DEL_PREFIXES_KEY`.
+- Child runtime lock txn files are rebuilt by slicing the parent runtime txn
+  files to the child range.
 
 Why:
 
@@ -613,6 +623,9 @@ Property handling during flush:
 
 - Carry only "need flush" properties.
 - Filter TXN_FILE_REF to remove finished txn files.
+- Trim the in-memory current txn-file ref map by persisted SnapVersion instead
+  of rebuilding it from flushed properties, so newer logical refs survive until
+  they are actually persisted.
 - Skip TERM_KEY in initial flush to preserve sequencing.
 
 ### 14.2 Initial Flush
@@ -962,16 +975,29 @@ Cleanup rules that matter to correctness:
 - rfstore issues a split ChangeSet after Raft commit.
 - kvengine creates new shards for each split range.
 - New shards share parent files until initial flush completes.
+- Preprocess freezes each child shard's `TXN_FILE_REF` property exactly once;
+  apply and recovery consume that frozen property instead of recomputing it.
 
 Key steps:
 
 1. Switch memtables and clear pending background tasks.
 2. Build new shard ranges and inherit relevant properties.
-3. Split memtables, L0s, L1+ tables, blobs, columnar files, vector indexes.
+3. Freeze child `TXN_FILE_REF` from the deterministic current txn-file ref map.
+   Child refs only keep coarse range metadata and inherited `chunk_ids`; exact
+   child filtering is deferred to kvengine apply/recovery.
+4. Split memtables, L0s, L1+ tables, blobs, columnar files, vector indexes.
    Split/retain FTS levels and files by range overlap.
-4. Trigger initial flush to make each shard independent.
-5. Filter columnar table ids by table id range derived from the shard bounds.
-6. Keep only columnar and vector index files that overlap the new range.
+   Runtime lock txn files are sliced to the child range instead of cloned
+   wholesale. The range metadata is an overlap filter only; after slicing or
+   loading from refs, kvengine must still drop child txn files that have no
+   actual key in the child bounds, rewrite child `TXN_FILE_REF` from the
+   filtered txn files, and keep split-only tombstones for inherited version-0
+   lock refs that were proved empty in the child so initial-flush reconciliation
+   can safely drop stale preprocess metadata without racing unapplied txn-file
+   logs.
+5. Trigger initial flush to make each shard independent.
+6. Filter columnar table ids by table id range derived from the shard bounds.
+7. Keep only columnar and vector index files that overlap the new range.
    Keep only FTS files that overlap the new range and tracked tables.
 
 Why:
@@ -1162,6 +1188,8 @@ Why:
 - Clearing data on merge is required when keyspace boundaries differ.
 - Loading files without respecting DfsLoadLimiter can trigger OOM.
 - Skipping TXN_FILE_REF persistence can break lock visibility.
+- Recomputing child `TXN_FILE_REF` after split preprocess can leak newer txn
+  refs into the child initial-flush state.
 
 ## 28. Maintainer Playbook For Changes
 

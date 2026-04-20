@@ -17,6 +17,7 @@ use crate::{
         search,
         sstable::{BlockCache, BlockCacheKey, EntrySlice, key_diff_idx},
     },
+    util::new_split_cleanup_tombstone,
 };
 
 const TXN_FILE_PROP_CHECK_NON_EXIST_COUNT: &str = "check_ne";
@@ -368,6 +369,85 @@ impl TxnFile {
         self.txn_ctx.to_txn_file_ref(&mut txn_file_ref);
         txn_file_ref.set_chunk_ids(chunk_ids);
         Some(txn_file_ref)
+    }
+
+    fn child_bounds_for_range<'a>(
+        &'a self,
+        child_lower: InnerKey<'a>,
+        child_upper: InnerKey<'a>,
+    ) -> Option<(InnerKey<'a>, InnerKey<'a>)> {
+        let lower_bound = std::cmp::max(self.lower_bound(), child_lower);
+        let upper_bound = std::cmp::min(self.upper_bound(), child_upper);
+        (lower_bound < upper_bound).then_some((lower_bound, upper_bound))
+    }
+
+    fn child_txn_ctx(&self, lower_bound: InnerKey<'_>, upper_bound: InnerKey<'_>) -> TxnCtx {
+        let mut txn_ctx = self.txn_ctx.clone();
+        txn_ctx.lower_bound = lower_bound.into();
+        txn_ctx.upper_bound = upper_bound.into();
+        txn_ctx
+    }
+
+    fn to_txn_file_ref_in_bounds(
+        &self,
+        new_ver: u64,
+        lower_bound: InnerKey<'_>,
+        upper_bound: InnerKey<'_>,
+    ) -> Option<kvenginepb::TxnFileRef> {
+        let bounds = [DataBound::new(lower_bound, upper_bound, false)];
+        let chunk_ids = self.chunk_ids_in_bounds(&bounds);
+        if chunk_ids.is_empty() {
+            return None;
+        }
+
+        let mut txn_file_ref = kvenginepb::TxnFileRef::default();
+        txn_file_ref.set_start_ts(self.id.start_ts);
+        txn_file_ref.set_shard_ver(new_ver);
+        self.txn_ctx.to_txn_file_ref(&mut txn_file_ref);
+        txn_file_ref.set_chunk_ids(chunk_ids);
+        txn_file_ref.set_inner_lower_bound(lower_bound.to_vec());
+        txn_file_ref.set_inner_upper_bound(upper_bound.to_vec());
+        Some(txn_file_ref)
+    }
+
+    pub fn slice_for_child(
+        &self,
+        new_ver: u64,
+        child_lower: InnerKey<'_>,
+        child_upper: InnerKey<'_>,
+    ) -> Option<kvenginepb::TxnFileRef> {
+        let (lower_bound, upper_bound) = self.child_bounds_for_range(child_lower, child_upper)?;
+        if self.has_data_in_bound(DataBound::new(lower_bound, upper_bound, false)) {
+            return self.to_txn_file_ref_in_bounds(new_ver, lower_bound, upper_bound);
+        }
+        Some(new_split_cleanup_tombstone(self.start_ts(), new_ver))
+    }
+
+    pub fn slice_file_for_child(
+        &self,
+        child_id: u64,
+        new_ver: u64,
+        child_lower: InnerKey<'_>,
+        child_upper: InnerKey<'_>,
+    ) -> Option<TxnFile> {
+        let (lower_bound, upper_bound) = self.child_bounds_for_range(child_lower, child_upper)?;
+        let child_file = TxnFile::new(
+            TxnFileId::new(child_id, new_ver, self.start_ts()),
+            self.chunks.clone(),
+            self.child_txn_ctx(lower_bound, upper_bound),
+        )
+        .ok()?;
+        child_file
+            .has_data_in_current_bounds()
+            .then_some(child_file)
+    }
+
+    pub fn has_data_in_current_bounds(&self) -> bool {
+        self.has_data_in_bound(DataBound::new(
+            self.lower_bound(),
+            self.upper_bound(),
+            false,
+        ))
     }
 
     pub fn has_data_in_bound(&self, bound: DataBound<'_>) -> bool {
@@ -2610,6 +2690,146 @@ mod tests {
                 .collect::<Vec<_>>();
             assert_eq!(txn_file.chunk_ids_in_bounds(&bounds), expect_ids);
         }
+    }
+
+    #[test]
+    fn test_txn_file_slice_for_child_preserves_chunk_ids_and_bounds() {
+        let kb = new_key_builder();
+        let txn_ctx = TxnCtx::new(
+            Default::default(),
+            b"lock".to_vec().into(),
+            7,
+            kb.i_to_inner_key(50).as_ref(),
+            kb.i_to_inner_key(300).as_ref(),
+        );
+        let txn_file = TxnFile::new(
+            TxnFileId::new(10, 1, 3),
+            vec![
+                build_txn_chunk_ext(50, 100, 1, |_| OP_LOCK, None, BLOCK_SIZE_DEF),
+                build_txn_chunk_ext(100, 150, 2, |_| OP_LOCK, None, BLOCK_SIZE_DEF),
+                build_txn_chunk_ext(150, 200, 3, |_| OP_LOCK, None, BLOCK_SIZE_DEF),
+                build_txn_chunk_ext(200, 250, 4, |_| OP_LOCK, None, BLOCK_SIZE_DEF),
+                build_txn_chunk_ext(250, 300, 5, |_| OP_LOCK, None, BLOCK_SIZE_DEF),
+            ],
+            txn_ctx,
+        )
+        .unwrap();
+
+        let child_ref = txn_file
+            .slice_for_child(
+                2,
+                kb.i_to_inner_key(125).as_ref(),
+                kb.i_to_inner_key(225).as_ref(),
+            )
+            .unwrap();
+        let lower_125 = kb.i_to_inner_key(125);
+        let upper_225 = kb.i_to_inner_key(225);
+        assert_eq!(child_ref.get_shard_ver(), 2);
+        assert_eq!(child_ref.get_chunk_ids(), &[2, 3, 4]);
+        assert_eq!(child_ref.get_inner_lower_bound(), &*lower_125.as_ref());
+        assert_eq!(child_ref.get_inner_upper_bound(), &*upper_225.as_ref());
+
+        let child_file = txn_file
+            .slice_file_for_child(
+                11,
+                2,
+                kb.i_to_inner_key(125).as_ref(),
+                kb.i_to_inner_key(225).as_ref(),
+            )
+            .unwrap();
+        assert_eq!(child_file.to_txn_file_ref(None).unwrap(), child_ref);
+    }
+
+    #[test]
+    fn test_txn_file_slice_for_child_marks_empty_sparse_child_with_tombstone() {
+        let kb = new_key_builder();
+        let txn_ctx = TxnCtx::new(
+            Default::default(),
+            b"lock".to_vec().into(),
+            7,
+            kb.i_to_inner_key(100).as_ref(),
+            kb.i_to_inner_key(200).as_ref(),
+        );
+        let txn_file = TxnFile::new(
+            TxnFileId::new(10, 1, 3),
+            vec![build_txn_chunk_ext(
+                100,
+                200,
+                1,
+                |_| OP_LOCK,
+                None,
+                BLOCK_SIZE_DEF,
+            )],
+            txn_ctx,
+        )
+        .unwrap();
+
+        let child_ref = txn_file
+            .slice_for_child(
+                2,
+                kb.i_to_inner_key(101).as_ref(),
+                kb.i_to_inner_key(102).as_ref(),
+            )
+            .unwrap();
+        assert!(child_ref.get_split_cleanup_tombstone());
+        assert_eq!(child_ref.get_start_ts(), 3);
+        assert_eq!(child_ref.get_shard_ver(), 2);
+
+        assert!(
+            txn_file
+                .slice_file_for_child(
+                    11,
+                    2,
+                    kb.i_to_inner_key(101).as_ref(),
+                    kb.i_to_inner_key(102).as_ref(),
+                )
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn test_txn_file_slice_for_child_skips_non_overlapping_child() {
+        let kb = new_key_builder();
+        let txn_ctx = TxnCtx::new(
+            Default::default(),
+            b"lock".to_vec().into(),
+            7,
+            kb.i_to_inner_key(100).as_ref(),
+            kb.i_to_inner_key(200).as_ref(),
+        );
+        let txn_file = TxnFile::new(
+            TxnFileId::new(10, 1, 3),
+            vec![build_txn_chunk_ext(
+                100,
+                200,
+                1,
+                |_| OP_LOCK,
+                None,
+                BLOCK_SIZE_DEF,
+            )],
+            txn_ctx,
+        )
+        .unwrap();
+
+        assert!(
+            txn_file
+                .slice_for_child(
+                    2,
+                    kb.i_to_inner_key(250).as_ref(),
+                    kb.i_to_inner_key(260).as_ref()
+                )
+                .is_none()
+        );
+        assert!(
+            txn_file
+                .slice_file_for_child(
+                    11,
+                    2,
+                    kb.i_to_inner_key(250).as_ref(),
+                    kb.i_to_inner_key(260).as_ref(),
+                )
+                .is_none()
+        );
     }
 
     #[test]

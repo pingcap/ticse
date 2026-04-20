@@ -559,18 +559,20 @@ impl TxnChunkManagerCore {
             .copied()
             .collect::<Vec<_>>();
         self.prepare_txn_chunks(txn_chunks_id, encryption_key.clone())?;
-        txn_file_refs
-            .iter()
-            .map(|txn_file_ref| {
-                self.load_txn_file_from_ref(
-                    shard_id,
-                    shard_ver,
-                    txn_file_ref,
-                    true,
-                    encryption_key.clone(),
-                )
-            })
-            .collect()
+        let mut txn_files = Vec::with_capacity(txn_file_refs.len());
+        for txn_file_ref in txn_file_refs {
+            let txn_file = self.load_txn_file_from_ref(
+                shard_id,
+                shard_ver,
+                txn_file_ref,
+                true,
+                encryption_key.clone(),
+            )?;
+            if txn_file.has_data_in_current_bounds() {
+                txn_files.push(txn_file);
+            }
+        }
+        Ok(txn_files)
     }
 
     fn tmp_file_name(chunk_id: u64) -> String {
