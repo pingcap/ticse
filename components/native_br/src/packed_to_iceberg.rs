@@ -12,6 +12,7 @@ use std::{
 use api_version::{ApiV2, KvFormat};
 use async_trait::async_trait;
 use bytes::Bytes;
+use chrono::NaiveDateTime;
 use cloud_encryption::MasterKey;
 use collections::HashSet;
 use engine_traits::GetObjectOptions;
@@ -42,7 +43,7 @@ use kvenginepb::PackedBackup;
 use parquet::{
     basic::{
         ConvertedType as ParquetConvertedType, LogicalType as ParquetLogicalType,
-        Repetition as ParquetRepetition, Type as ParquetPhysicalType,
+        Repetition as ParquetRepetition, TimeUnit as ParquetTimeUnit, Type as ParquetPhysicalType,
     },
     data_type::{ByteArray, ByteArrayType, Int64Type},
     file::writer::{SerializedColumnWriter, SerializedFileWriter},
@@ -112,6 +113,7 @@ pub struct ExportTableRows {
 pub enum IcebergPrimitiveType {
     Long,
     String,
+    DateTime,
 }
 
 /// One Iceberg-facing column field derived from a TiDB table column.
@@ -128,6 +130,7 @@ pub struct IcebergField {
 pub enum IcebergValue {
     Long(i64),
     String(String),
+    DateTimeMicros(i64),
 }
 
 /// One resolved table, re-expressed as an Iceberg-facing in-memory batch.
@@ -835,6 +838,7 @@ fn iceberg_primitive_type(column: &ColumnInfo) -> Result<IcebergPrimitiveType, S
             // Iceberg decimal primitive.
             Ok(IcebergPrimitiveType::String)
         }
+        Some(FieldTypeTp::DateTime) => Ok(IcebergPrimitiveType::DateTime),
         Some(FieldTypeTp::VarChar | FieldTypeTp::VarString | FieldTypeTp::String)
             if column.field_type.collate != "binary" =>
         {
@@ -883,7 +887,23 @@ fn convert_iceberg_value(
             .map(Some)
             .map_err(|e| format!("column {} expected i64-compatible text: {e}", field.name)),
         IcebergPrimitiveType::String => Ok(Some(IcebergValue::String(value))),
+        IcebergPrimitiveType::DateTime => parse_tidy_datetime_micros(&field.name, &value)
+            .map(IcebergValue::DateTimeMicros)
+            .map(Some),
     }
+}
+
+fn parse_tidy_datetime_micros(field_name: &str, value: &str) -> Result<i64, String> {
+    const DATETIME_FORMATS: [&str; 2] = ["%Y-%m-%d %H:%M:%S%.f", "%Y-%m-%d %H:%M:%S"];
+    DATETIME_FORMATS
+        .iter()
+        .find_map(|format| NaiveDateTime::parse_from_str(value, format).ok())
+        .map(|datetime| datetime.and_utc().timestamp_micros())
+        .ok_or_else(|| {
+            format!(
+                "column {field_name} expected DATETIME text like 2006-01-02 15:04:05[.123456], got {value}"
+            )
+        })
 }
 
 fn encode_iceberg_parquet_bytes(batch: &IcebergTableBatch) -> Result<IcebergParquetBytes, String> {
@@ -921,6 +941,12 @@ fn encode_iceberg_parquet_bytes(batch: &IcebergTableBatch) -> Result<IcebergParq
                 &mut column_writer,
             )?,
             IcebergPrimitiveType::String => write_iceberg_string_parquet_column(
+                field,
+                field_idx,
+                &batch.rows,
+                &mut column_writer,
+            )?,
+            IcebergPrimitiveType::DateTime => write_iceberg_datetime_parquet_column(
                 field,
                 field_idx,
                 &batch.rows,
@@ -1580,6 +1606,7 @@ fn iceberg_spec_field_from_field(field: &IcebergField) -> IcebergSpecNestedField
     let field_type = IcebergSpecType::Primitive(match field.data_type {
         IcebergPrimitiveType::Long => IcebergSpecPrimitiveType::Long,
         IcebergPrimitiveType::String => IcebergSpecPrimitiveType::String,
+        IcebergPrimitiveType::DateTime => IcebergSpecPrimitiveType::Timestamp,
     });
     if field.nullable {
         IcebergSpecNestedField::optional(field.field_id, &field.name, field_type)
@@ -1643,6 +1670,17 @@ fn parquet_type_from_iceberg_field(field: &IcebergField) -> Result<Arc<ParquetSc
                 .with_id(Some(field.field_id))
                 .build()
         }
+        IcebergPrimitiveType::DateTime => {
+            ParquetSchemaType::primitive_type_builder(&field.name, ParquetPhysicalType::INT64)
+                .with_repetition(parquet_repetition(field))
+                .with_logical_type(Some(ParquetLogicalType::Timestamp {
+                    is_adjusted_to_u_t_c: false,
+                    unit: ParquetTimeUnit::MICROS(Default::default()),
+                }))
+                .with_converted_type(ParquetConvertedType::TIMESTAMP_MICROS)
+                .with_id(Some(field.field_id))
+                .build()
+        }
     };
     parquet_type.map(Arc::new).map_err(|e| {
         format!(
@@ -1696,7 +1734,7 @@ fn collect_iceberg_long_column_values(
                     def_levels.push(1);
                 }
             }
-            Some(IcebergValue::String(_)) => {
+            Some(IcebergValue::String(_) | IcebergValue::DateTimeMicros(_)) => {
                 return Err(format!(
                     "row {row_idx} column {} expected long value for parquet encoding",
                     field.name
@@ -1740,6 +1778,32 @@ fn write_iceberg_string_parquet_column(
     Ok(())
 }
 
+fn write_iceberg_datetime_parquet_column(
+    field: &IcebergField,
+    field_idx: usize,
+    rows: &[Vec<Option<IcebergValue>>],
+    column_writer: &mut SerializedColumnWriter<'_>,
+) -> Result<(), String> {
+    let (values, def_levels) = collect_iceberg_datetime_column_values(field, field_idx, rows)?;
+    let written = column_writer
+        .typed::<Int64Type>()
+        .write_batch(&values, def_levels.as_deref(), None)
+        .map_err(|e| {
+            format!(
+                "failed to write parquet datetime column {}: {e}",
+                field.name
+            )
+        })?;
+    if written != values.len() {
+        return Err(format!(
+            "parquet writer only wrote {written} of {} datetime values for column {}",
+            values.len(),
+            field.name
+        ));
+    }
+    Ok(())
+}
+
 fn collect_iceberg_string_column_values(
     field: &IcebergField,
     field_idx: usize,
@@ -1755,9 +1819,47 @@ fn collect_iceberg_string_column_values(
                     def_levels.push(1);
                 }
             }
-            Some(IcebergValue::Long(_)) => {
+            Some(IcebergValue::Long(_) | IcebergValue::DateTimeMicros(_)) => {
                 return Err(format!(
                     "row {row_idx} column {} expected string value for parquet encoding",
+                    field.name
+                ));
+            }
+            None if field.nullable => {
+                def_levels
+                    .as_mut()
+                    .expect("nullable column has def levels")
+                    .push(0);
+            }
+            None => {
+                return Err(format!(
+                    "row {row_idx} column {} is null but the Iceberg field is required",
+                    field.name
+                ));
+            }
+        }
+    }
+    Ok((values, def_levels))
+}
+
+fn collect_iceberg_datetime_column_values(
+    field: &IcebergField,
+    field_idx: usize,
+    rows: &[Vec<Option<IcebergValue>>],
+) -> Result<(Vec<i64>, Option<Vec<i16>>), String> {
+    let mut values = Vec::with_capacity(rows.len());
+    let mut def_levels = field.nullable.then(|| Vec::with_capacity(rows.len()));
+    for (row_idx, row) in rows.iter().enumerate() {
+        match iceberg_row_value(field, field_idx, row_idx, row)? {
+            Some(IcebergValue::DateTimeMicros(value)) => {
+                values.push(*value);
+                if let Some(def_levels) = def_levels.as_mut() {
+                    def_levels.push(1);
+                }
+            }
+            Some(IcebergValue::Long(_) | IcebergValue::String(_)) => {
+                return Err(format!(
+                    "row {row_idx} column {} expected datetime value for parquet encoding",
                     field.name
                 ));
             }
@@ -2966,6 +3068,65 @@ mod tests {
     }
 
     #[test]
+    fn build_iceberg_table_batch_maps_datetime_columns_to_timestamp_micros() {
+        let table = ResolvedExportTable {
+            database_id: 7,
+            database_name: "tpcc".to_owned(),
+            table_info: test_named_table(
+                42,
+                "orders",
+                vec![
+                    test_column(
+                        1,
+                        0,
+                        "o_id",
+                        FieldTypeTp::LongLong,
+                        FieldTypeFlag::NOT_NULL.bits(),
+                    ),
+                    test_column(
+                        2,
+                        1,
+                        "o_entry_d",
+                        FieldTypeTp::DateTime,
+                        FieldTypeFlag::NOT_NULL.bits(),
+                    ),
+                ],
+            ),
+        };
+        let rows = ExportTableRows {
+            column_names: vec!["o_id".to_owned(), "o_entry_d".to_owned()],
+            rows: vec![vec![
+                Some("1".to_owned()),
+                Some("2024-04-20 13:14:15.123456".to_owned()),
+            ]],
+        };
+
+        let batch = build_iceberg_table_batch(&table, rows).unwrap();
+        let fresh = batch.with_fresh_field_ids().unwrap();
+        let parquet = fresh.encode_parquet_bytes().unwrap();
+        let reader = SerializedFileReader::new(parquet.bytes.clone()).unwrap();
+        let schema_fields = reader.metadata().file_metadata().schema().get_fields();
+        let expected_micros =
+            NaiveDateTime::parse_from_str("2024-04-20 13:14:15.123456", "%Y-%m-%d %H:%M:%S%.f")
+                .unwrap()
+                .and_utc()
+                .timestamp_micros();
+
+        assert_eq!(batch.fields[1].data_type, IcebergPrimitiveType::DateTime);
+        assert_eq!(
+            batch.rows[0][1],
+            Some(IcebergValue::DateTimeMicros(expected_micros))
+        );
+        assert_eq!(
+            schema_fields[1].get_basic_info().logical_type(),
+            Some(ParquetLogicalType::Timestamp {
+                is_adjusted_to_u_t_c: false,
+                unit: ParquetTimeUnit::MICROS(Default::default()),
+            })
+        );
+    }
+
+    #[test]
     #[ignore = "requires local MinIO real packed backup"]
     fn playground_load_resolved_export_tables_from_real_packed_export_context() {
         test_util::init_log_for_test();
@@ -3070,6 +3231,62 @@ mod tests {
         assert_eq!(batch.table_name, *table_name);
         assert!(!batch.fields.is_empty());
         assert!(batch.rows.iter().all(|row| row.len() == batch.fields.len()));
+    }
+
+    #[test]
+    #[ignore = "requires local MinIO real packed backup plus DuckDB"]
+    fn playground_duckdb_reads_orders_datetime_export_from_real_packed_backup() {
+        test_util::init_log_for_test();
+
+        let dfs = real_packed_meta_dfs();
+        let packed =
+            get_packed_backup_meta_by_object_key(dfs.as_ref(), &real_packed_meta_object_key())
+                .unwrap();
+        let ctx = PackedExportContext::from_packed_backup(
+            &packed,
+            dfs.clone(),
+            MasterKey::new(&[7u8; 32]),
+        );
+        let dbs = block_on(load_schema(
+            ctx.kv_scanner(),
+            &ApiV2::get_keyspace_prefix_by_id(ctx.keyspace_id()),
+            ctx.read_ts(),
+        ))
+        .unwrap();
+        let database_name = dbs
+            .iter()
+            .find_map(|db| {
+                db.tables
+                    .iter()
+                    .find(|table| table.name.o.eq_ignore_ascii_case("orders"))
+                    .map(|_| db.name.o.clone())
+            })
+            .expect("real packed backup should expose an orders table");
+        let resolved = block_on(
+            ctx.load_resolved_export_tables(&[ExportTableTarget::new(database_name, "orders")]),
+        )
+        .unwrap();
+        let batch = block_on(ctx.build_iceberg_table_batch(&resolved[0])).unwrap();
+        let datetime_field = batch
+            .fields
+            .iter()
+            .find(|field| field.name.eq_ignore_ascii_case("o_entry_d"))
+            .unwrap();
+        let table_object_key = format!(
+            "tmp/packed-to-iceberg-datetime/{}/{}/{}",
+            packed.keyspace_id, resolved[0].database_id, resolved[0].table_info.id,
+        );
+        let facts = dfs
+            .get_runtime()
+            .block_on(batch.publish_initial_table_to_s3_dfs(dfs.as_ref(), &table_object_key))
+            .unwrap();
+
+        assert_eq!(datetime_field.data_type, IcebergPrimitiveType::DateTime);
+        assert!(!batch.rows.is_empty(), "tpcc.orders should not be empty");
+        assert_eq!(
+            duckdb_count_rows_from_iceberg_metadata_location(&facts.metadata_location),
+            batch.rows.len() as u64
+        );
     }
 
     #[test]
