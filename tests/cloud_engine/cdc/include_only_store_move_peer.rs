@@ -1,7 +1,7 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     sync::Arc,
     thread,
     time::Duration,
@@ -9,8 +9,7 @@ use std::{
 
 use api_version::ApiV2;
 use futures::executor::block_on;
-use kvengine::{Engine, ShardStats, dfs::new_dfs_from_config};
-use merged_engine::{KeyspaceShardMetaScope, KeyspaceShardMetas};
+use kvengine::{Engine, ShardMeta, ShardStats, dfs::new_dfs_from_config};
 use native_br::{backup, backup_worker};
 use pd_client::PdClient;
 use replication_worker::{
@@ -27,9 +26,7 @@ use test_cloud_server::{
 };
 use test_util::alloc_port;
 use tikv::config::TikvConfig;
-use tikv_util::{
-    AsyncSafeRuntime, config::ReadableDuration, sys::thread::StdThreadBuildWrapper, warn,
-};
+use tikv_util::{config::ReadableDuration, sys::thread::StdThreadBuildWrapper, warn};
 
 use crate::new_security_config;
 
@@ -60,14 +57,14 @@ impl From<ShardStats> for StableShardStats {
 #[test]
 fn test_replication_worker_include_only_store_move_peer() {
     let (_tmp_dir, _oss, dfs_config) = prepare_dfs("test_replication_worker_include_only_store_");
-    let runtime = Arc::new(AsyncSafeRuntime::new(
+    let runtime = Arc::new(
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(4)
             .thread_name("rep-worker-include-only")
             .enable_all()
             .build()
             .unwrap(),
-    ));
+    );
     let backup_rt = tokio::runtime::Runtime::new().unwrap();
 
     let nodes = alloc_node_id_vec(6);
@@ -158,7 +155,6 @@ fn test_replication_worker_include_only_store_move_peer() {
         ..Default::default()
     };
     worker_cfg.advertise_addr = worker_cfg.grpc_addr.clone();
-    worker_cfg.lazy_load.enabled = false;
     worker_cfg.merged_engine.mem_table_size = cluster.get_mem_table_size();
 
     let dfs = new_dfs_from_config(dfs_config.clone());
@@ -354,7 +350,7 @@ fn region_versions(regions: &[RawRegion]) -> BTreeMap<u64, u64> {
 fn load_keyspace_shard_metas_via_scheduler(
     scheduler: &ReplicationScheduler,
     keyspace_id: u32,
-) -> std::result::Result<KeyspaceShardMetas, String> {
+) -> std::result::Result<HashMap<u64, ShardMeta>, String> {
     let (cb, rx) = tikv_util::mpsc::paired_callback();
     scheduler.schedule(CdcMsg::LoadKeyspaceShardMetas { keyspace_id, cb });
     rx.recv()
@@ -370,14 +366,7 @@ fn wait_keyspace_shard_metas_ready(
     must_wait_result(
         || {
             let metas = load_keyspace_shard_metas_via_scheduler(scheduler, keyspace_id)?;
-            if metas.scope != KeyspaceShardMetaScope::All {
-                return Err(format!(
-                    "keyspace {} scope mismatch: expected all, got {:?}",
-                    keyspace_id, metas.scope
-                ));
-            }
             let actual_versions = metas
-                .metas
                 .iter()
                 .map(|(&region_id, meta)| (region_id, meta.ver))
                 .collect::<BTreeMap<_, _>>();

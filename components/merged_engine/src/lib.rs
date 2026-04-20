@@ -63,9 +63,9 @@ use rfstore::{
     RaftRouter,
     store::{
         AffectMemtable, Applier, ApplyContext, ApplyMsgs, MetaChangeListener, PdIdAllocator,
-        PeerMsg, PeerTag, PreprocessContext, PreprocessRef, PreprocessResult, PreprocessScene,
-        RAFT_INIT_LOG_INDEX, RecoverHandler, RegionIdVer, StoreMsg, get_preprocess_cmd,
-        is_region_initialized, load_engine_meta_from_wb, load_last_raft_state_from_wb, rlog,
+        PeerMsg, PeerTag, PreprocessContext, PreprocessRef, PreprocessResult, RAFT_INIT_LOG_INDEX,
+        RecoverHandler, RegionIdVer, StoreMsg, get_preprocess_cmd, is_region_initialized,
+        load_engine_meta_from_wb, load_last_raft_state_from_wb, rlog,
         state::{RaftApplyState, RaftState},
         write_engine_meta,
     },
@@ -2020,8 +2020,8 @@ impl MergedEngine {
                     preprocessor.region(),
                     RegionChangeEvent::Destroy,
                 );
+                self.preprocessors.remove(&region_id);
             }
-            self.preprocessors.remove(&region_id);
             self.clear_cached_bootstrap(region_id);
             self.pending_merge_states.remove(&region_id);
             let progress = self.region_progresses.get_mut(&region_id).unwrap();

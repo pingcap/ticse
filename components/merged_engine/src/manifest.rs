@@ -281,7 +281,7 @@ impl UncommittedEntries {
 
     pub(crate) fn get_regions_id(
         &self,
-    ) -> Keys<u64, HashMap<u64 /* log_index */, RaftLogOpWithCounter>> {
+    ) -> Keys<'_, u64, HashMap<u64 /* log_index */, RaftLogOpWithCounter>> {
         self.regions.keys()
     }
 }
