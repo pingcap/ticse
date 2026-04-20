@@ -14,10 +14,46 @@ use parquet::{
     schema::types::Type as ParquetSchemaType,
 };
 
-use crate::{
-    IcebergDataFileFacts, IcebergField, IcebergParquetBytes, IcebergPrimitiveType,
-    IcebergTableBatch, IcebergValue,
-};
+use crate::{IcebergField, IcebergPrimitiveType, IcebergTableBatch, IcebergValue};
+
+/// One in-memory parquet data file payload built from one `IcebergTableBatch`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IcebergParquetBytes {
+    pub row_count: usize,
+    pub bytes: Bytes,
+}
+
+/// Minimal persisted-file facts returned after writing one parquet payload to a
+/// DFS/object-store key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IcebergDataFileFacts {
+    pub object_key: String,
+    pub file_size_bytes: u64,
+    pub row_count: usize,
+}
+
+impl IcebergTableBatch {
+    /// Encode this batch into one parquet data file payload, ready for a later
+    /// DFS/object-store write seam.
+    pub fn encode_parquet_bytes(&self) -> Result<IcebergParquetBytes, String> {
+        encode_iceberg_parquet_bytes(self)
+    }
+}
+
+impl IcebergParquetBytes {
+    /// Write this parquet payload to one DFS/object-store key and return the
+    /// minimal facts the later Iceberg metadata layer will need.
+    ///
+    /// Callers already inside async code can `.await` this directly.
+    /// Synchronous callers can reuse `dfs.get_runtime().block_on(...)`.
+    pub async fn write_to_object_key(
+        &self,
+        dfs: &dyn Dfs,
+        object_key: impl Into<String>,
+    ) -> Result<IcebergDataFileFacts, String> {
+        write_iceberg_parquet_bytes_to_object_key(self, dfs, object_key.into()).await
+    }
+}
 pub(crate) fn encode_iceberg_parquet_bytes(
     batch: &IcebergTableBatch,
 ) -> Result<IcebergParquetBytes, String> {

@@ -30,11 +30,215 @@ use kvengine::dfs::Dfs;
 use url::Url;
 use uuid::Uuid;
 
-use crate::{
-    IcebergDataFileDescriptor, IcebergDataFileFormat, IcebergField, IcebergMetadataFileFacts,
-    IcebergPrimitiveType, IcebergSnapshotManifestFacts, IcebergTableBatch,
-    IcebergTableMetadataArtifact,
-};
+use crate::{IcebergDataFileFacts, IcebergField, IcebergPrimitiveType, IcebergTableBatch};
+
+/// Minimal Iceberg-facing file format marker for the first metadata seam above
+/// `IcebergDataFileFacts`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IcebergDataFileFormat {
+    Parquet,
+}
+
+/// Minimal Iceberg-facing description of one persisted data file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IcebergDataFileDescriptor {
+    pub location: String,
+    pub file_format: IcebergDataFileFormat,
+    pub file_size_bytes: u64,
+    pub record_count: u64,
+}
+
+/// The first serialized Iceberg table metadata artifact for one brand-new
+/// table: the official metadata struct plus its JSON payload.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IcebergTableMetadataArtifact {
+    pub metadata: IcebergSpecTableMetadata,
+    pub json_bytes: Bytes,
+}
+
+/// Minimal persisted-file facts returned after writing the first Iceberg table
+/// metadata JSON to one DFS/object-store key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IcebergMetadataFileFacts {
+    pub object_key: String,
+    pub metadata_location: String,
+    pub file_size_bytes: u64,
+}
+
+/// Minimal persisted-file facts returned after writing the first manifest file
+/// plus its manifest-list companion for one snapshot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IcebergSnapshotManifestFacts {
+    pub manifest_object_key: String,
+    pub manifest_location: String,
+    pub manifest_file_size_bytes: u64,
+    pub manifest_list_object_key: String,
+    pub manifest_list_location: String,
+    pub manifest_list_file_size_bytes: u64,
+}
+
+impl IcebergTableBatch {
+    /// Convert the current batch columns into an official Iceberg schema.
+    pub fn to_iceberg_schema(&self) -> Result<IcebergSpecSchema, String> {
+        iceberg_spec_schema_from_fields(&self.fields)
+    }
+
+    /// Assemble the official Iceberg table-creation input for this table once
+    /// the caller has chosen the table root location.
+    pub fn to_iceberg_table_creation(
+        &self,
+        table_location: impl Into<String>,
+    ) -> Result<TableCreation, String> {
+        iceberg_table_creation_from_batch(self, table_location.into())
+    }
+
+    /// Build the first Iceberg table metadata artifact for a brand-new table.
+    ///
+    /// This path normalizes field ids through `with_fresh_field_ids()` before
+    /// invoking Iceberg's new-table metadata builder, so the JSON artifact uses
+    /// the same fresh-id authority as the matching parquet path.
+    pub fn build_initial_table_metadata_artifact(
+        &self,
+        table_location: impl Into<String>,
+    ) -> Result<IcebergTableMetadataArtifact, String> {
+        build_initial_iceberg_table_metadata_artifact(self, table_location.into())
+    }
+
+    /// Publish this batch as one brand-new Iceberg table to the current
+    /// S3/MinIO-backed DFS, returning the final metadata file facts a reader
+    /// can start from.
+    ///
+    /// The caller chooses only the table root object key under the DFS bucket;
+    /// this seam owns fresh field-id normalization, parquet naming, manifest
+    /// materialization, and final metadata JSON publication.
+    pub async fn publish_initial_table_to_s3_dfs(
+        &self,
+        dfs: &dyn Dfs,
+        table_object_key: impl Into<String>,
+    ) -> Result<IcebergMetadataFileFacts, String> {
+        Self::publish_initial_table_batches_to_s3_dfs(
+            std::slice::from_ref(self),
+            dfs,
+            table_object_key,
+        )
+        .await
+    }
+
+    /// Publish several compatible in-memory batches as one brand-new Iceberg
+    /// table, using one initial snapshot plus metadata chain that references
+    /// one parquet object per batch.
+    pub async fn publish_initial_table_batches_to_s3_dfs(
+        batches: &[Self],
+        dfs: &dyn Dfs,
+        table_object_key: impl Into<String>,
+    ) -> Result<IcebergMetadataFileFacts, String> {
+        publish_initial_iceberg_table_batches_to_s3_dfs(batches, dfs, table_object_key.into()).await
+    }
+}
+
+impl IcebergTableMetadataArtifact {
+    /// Allocate the first Iceberg metadata-file location under this table's
+    /// root location.
+    pub fn allocate_initial_metadata_location(&self) -> Result<String, String> {
+        iceberg_initial_metadata_location(self.metadata.location())
+    }
+
+    /// Add the first append snapshot edge to this brand-new table metadata,
+    /// pointing at one already-written data file.
+    pub fn with_initial_append_snapshot(
+        &self,
+        added_data_file: &IcebergDataFileDescriptor,
+    ) -> Result<Self, String> {
+        self.with_initial_append_snapshot_files(std::slice::from_ref(added_data_file))
+    }
+
+    /// Add the first append snapshot edge to this brand-new table metadata,
+    /// pointing at several already-written data files.
+    pub fn with_initial_append_snapshot_files(
+        &self,
+        added_data_files: &[IcebergDataFileDescriptor],
+    ) -> Result<Self, String> {
+        append_initial_snapshot_to_iceberg_table_metadata_artifact(self, added_data_files)
+    }
+
+    /// Write the first table metadata JSON to the current S3/MinIO-backed DFS,
+    /// returning both the stored object key and the Iceberg metadata location.
+    /// Each call allocates a fresh `metadata/00000-<uuid>.metadata.json` path.
+    pub async fn write_initial_metadata_for_s3_dfs(
+        &self,
+        dfs: &dyn Dfs,
+    ) -> Result<IcebergMetadataFileFacts, String> {
+        write_initial_iceberg_table_metadata_artifact_for_s3_dfs(self, dfs).await
+    }
+
+    /// Write the first manifest file and manifest-list avro for this table's
+    /// current snapshot to the current S3/MinIO-backed DFS.
+    pub async fn write_initial_snapshot_manifests_for_s3_dfs(
+        &self,
+        dfs: &dyn Dfs,
+        added_data_file: &IcebergDataFileDescriptor,
+    ) -> Result<IcebergSnapshotManifestFacts, String> {
+        self.write_initial_snapshot_manifest_files_for_s3_dfs(
+            dfs,
+            std::slice::from_ref(added_data_file),
+        )
+        .await
+    }
+
+    /// Write the first manifest file and manifest-list avro for this table's
+    /// current snapshot to the current S3/MinIO-backed DFS when that snapshot
+    /// references several data files.
+    pub async fn write_initial_snapshot_manifest_files_for_s3_dfs(
+        &self,
+        dfs: &dyn Dfs,
+        added_data_files: &[IcebergDataFileDescriptor],
+    ) -> Result<IcebergSnapshotManifestFacts, String> {
+        write_initial_iceberg_snapshot_manifests_for_s3_dfs(self, dfs, added_data_files).await
+    }
+}
+
+impl IcebergDataFileFacts {
+    /// Promote these persisted object facts into the first metadata-facing
+    /// Iceberg data-file description once a fully qualified file location is
+    /// known.
+    pub fn describe_at_location(
+        &self,
+        location: impl Into<String>,
+    ) -> Result<IcebergDataFileDescriptor, String> {
+        let location = location.into();
+        if location.is_empty() {
+            return Err("iceberg data file location cannot be empty".to_owned());
+        }
+        let record_count = u64::try_from(self.row_count).map_err(|e| {
+            format!(
+                "failed to report iceberg record count for {}: {e}",
+                self.object_key
+            )
+        })?;
+        Ok(IcebergDataFileDescriptor {
+            location,
+            file_format: IcebergDataFileFormat::Parquet,
+            file_size_bytes: self.file_size_bytes,
+            record_count,
+        })
+    }
+
+    /// Convenience for the current S3/MinIO-backed DFS path: build the first
+    /// Iceberg-style file descriptor from the DFS bucket plus the persisted
+    /// object key.
+    pub fn describe_for_s3_dfs(&self, dfs: &dyn Dfs) -> Result<IcebergDataFileDescriptor, String> {
+        let location = iceberg_s3_location(&dfs.get_storage_name(), &self.object_key)?;
+        self.describe_at_location(location)
+    }
+}
+
+impl IcebergDataFileDescriptor {
+    /// Convert this unpartitioned file descriptor into the official Iceberg
+    /// `DataFile` shape expected by manifest writers and table transactions.
+    pub fn to_iceberg_data_file(&self) -> Result<IcebergSpecDataFile, String> {
+        iceberg_spec_data_file_from_descriptor(self)
+    }
+}
 pub(crate) async fn publish_initial_iceberg_table_batches_to_s3_dfs(
     batches: &[IcebergTableBatch],
     dfs: &dyn Dfs,

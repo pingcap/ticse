@@ -5,17 +5,229 @@ use std::sync::Arc;
 use api_version::{ApiV2, KvFormat};
 use chrono::NaiveDateTime;
 use collections::HashSet;
+use kvengine::dfs::Dfs;
 use schema::{
     KvScanner, load_schema,
-    schema::{ColumnInfo, DbInfo},
+    schema::{ColumnInfo, DbInfo, TableInfo},
 };
 use tidb_query_datatype::{FieldTypeFlag, FieldTypeTp, codec::table::encode_row_key_prefix};
 use txn_types::TimeStamp;
 
 use crate::{
-    ExportRowSchema, ExportTableRows, ExportTableTarget, IcebergField, IcebergPrimitiveType,
-    IcebergValue, ResolvedExportTable,
+    context::PackedExportContext,
+    metadata::{IcebergMetadataFileFacts, relative_object_key_child},
+    row_schema::ExportRowSchema,
 };
+
+/// A user-facing `database.table` selector for export.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExportTableTarget {
+    pub database: String,
+    pub table: String,
+}
+
+impl ExportTableTarget {
+    pub fn new(database: impl Into<String>, table: impl Into<String>) -> Self {
+        Self {
+            database: database.into(),
+            table: table.into(),
+        }
+    }
+
+    pub(crate) fn normalized(&self) -> (String, String) {
+        (self.database.to_lowercase(), self.table.to_lowercase())
+    }
+}
+
+/// A resolved export target with the concrete TiDB table metadata.
+#[derive(Clone, Debug)]
+pub struct ResolvedExportTable {
+    pub database_id: i64,
+    pub database_name: String,
+    pub table_info: TableInfo,
+}
+
+impl ResolvedExportTable {
+    /// Scan and decode this table's visible rows from one packed export
+    /// context.
+    pub async fn scan_rows_from(
+        &self,
+        ctx: &PackedExportContext,
+    ) -> Result<ExportTableRows, String> {
+        scan_export_table_rows(ctx.kv_scanner(), ctx.keyspace_id, ctx.read_ts, self).await
+    }
+
+    /// Derive this table's relative object-store root under one caller-chosen
+    /// warehouse/object-key prefix.
+    pub fn table_object_key_under(
+        &self,
+        warehouse_root_object_key: impl AsRef<str>,
+    ) -> Result<String, String> {
+        relative_object_key_child(
+            warehouse_root_object_key.as_ref(),
+            &[
+                &self.database_name.to_lowercase(),
+                &self.table_info.name.o.to_lowercase(),
+            ],
+        )
+    }
+
+    /// Scan and decode this table from one packed export context, then turn
+    /// the result into the typed in-memory Iceberg batch seam.
+    pub async fn build_iceberg_table_batch_from(
+        &self,
+        ctx: &PackedExportContext,
+    ) -> Result<IcebergTableBatch, String> {
+        let rows = self.scan_rows_from(ctx).await?;
+        self.build_iceberg_table_batch(rows)
+    }
+
+    /// Scan, decode, batch, and publish this resolved table as one brand-new
+    /// Iceberg table to the current S3/MinIO-backed DFS.
+    ///
+    /// The caller provides only the packed export context plus the table root
+    /// object key. This keeps the publish-side seam centered on the resolved
+    /// table instead of forcing callers to juggle an intermediate batch.
+    pub async fn publish_initial_table_to_s3_dfs_from(
+        &self,
+        ctx: &PackedExportContext,
+        dfs: &dyn Dfs,
+        table_object_key: impl Into<String>,
+    ) -> Result<IcebergMetadataFileFacts, String> {
+        self.build_iceberg_table_batch_from(ctx)
+            .await?
+            .publish_initial_table_to_s3_dfs(dfs, table_object_key)
+            .await
+    }
+
+    /// Scan, decode, batch, derive this table's child object-key root beneath
+    /// one warehouse/object-key prefix, then publish the brand-new Iceberg
+    /// table there.
+    pub async fn publish_initial_table_under_s3_dfs_from(
+        &self,
+        ctx: &PackedExportContext,
+        dfs: &dyn Dfs,
+        warehouse_root_object_key: impl AsRef<str>,
+    ) -> Result<IcebergMetadataFileFacts, String> {
+        self.publish_initial_table_to_s3_dfs_from(
+            ctx,
+            dfs,
+            self.table_object_key_under(warehouse_root_object_key)?,
+        )
+        .await
+    }
+
+    /// Turn decoded rows for this resolved table into the typed in-memory
+    /// Iceberg batch seam.
+    pub fn build_iceberg_table_batch(
+        &self,
+        rows: ExportTableRows,
+    ) -> Result<IcebergTableBatch, String> {
+        let row_schema = ExportRowSchema::new(&self.table_info)?;
+        let fields = row_schema
+            .columns
+            .iter()
+            .map(iceberg_field_from_column)
+            .collect::<Result<Vec<_>, _>>()?;
+        let expected_column_names = fields
+            .iter()
+            .map(|field| field.name.clone())
+            .collect::<Vec<_>>();
+        if rows.column_names != expected_column_names {
+            return Err(format!(
+                "row columns {:?} do not match resolved table columns {:?}",
+                rows.column_names, expected_column_names
+            ));
+        }
+
+        let typed_rows = rows
+            .rows
+            .into_iter()
+            .enumerate()
+            .map(|(row_idx, row)| convert_iceberg_row(&fields, row_idx, row))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(IcebergTableBatch {
+            database_name: self.database_name.clone(),
+            table_name: self.table_info.name.o.clone(),
+            fields,
+            rows: typed_rows,
+        })
+    }
+}
+
+/// One table's decoded rows, kept in export column order in memory.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExportTableRows {
+    pub column_names: Vec<String>,
+    pub rows: Vec<Vec<Option<String>>>,
+}
+
+/// A minimal Iceberg-facing primitive type for the first in-memory batch seam.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IcebergPrimitiveType {
+    Long,
+    String,
+    DateTime,
+}
+
+/// One Iceberg-facing column field derived from a TiDB table column.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IcebergField {
+    pub field_id: i32,
+    pub name: String,
+    pub nullable: bool,
+    pub data_type: IcebergPrimitiveType,
+}
+
+/// One typed cell in the in-memory Iceberg-facing batch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum IcebergValue {
+    Long(i64),
+    String(String),
+    DateTimeMicros(i64),
+}
+
+/// One resolved table, re-expressed as an Iceberg-facing in-memory batch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IcebergTableBatch {
+    pub database_name: String,
+    pub table_name: String,
+    pub fields: Vec<IcebergField>,
+    pub rows: Vec<Vec<Option<IcebergValue>>>,
+}
+
+impl IcebergTableBatch {
+    /// Reassign this batch's field ids to the canonical numbering used when an
+    /// Iceberg library creates a brand-new table from scratch.
+    ///
+    /// Today this export seam only emits top-level primitive columns, so the
+    /// canonical numbering is simply the table column order starting at 1.
+    /// Callers that need Parquet bytes and new-table metadata to agree should
+    /// run this once, then reuse the returned batch for both paths.
+    pub fn with_fresh_field_ids(&self) -> Result<Self, String> {
+        Ok(Self {
+            database_name: self.database_name.clone(),
+            table_name: self.table_name.clone(),
+            fields: self
+                .fields
+                .iter()
+                .enumerate()
+                .map(|(field_idx, field)| {
+                    Ok(IcebergField {
+                        field_id: i32::try_from(field_idx + 1).map_err(|e| {
+                            format!(
+                                "too many iceberg fields in {}.{} to assign fresh ids: {e}",
+                                self.database_name, self.table_name
+                            )
+                        })?,
+                        ..field.clone()
+                    })
+                })
+                .collect::<Result<Vec<_>, String>>()?,
+            rows: self.rows.clone(),
+        })
+    }
+}
 /// Resolve user-selected tables by scanning TiDB meta inside one snapshot.
 pub async fn load_resolved_export_tables(
     kv_scanner: Arc<dyn KvScanner>,
