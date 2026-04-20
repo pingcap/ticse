@@ -2198,11 +2198,31 @@ async fn run_cmek_auto_rotate_loop(
         let regular_interval = cmek_auto_rotate_check_interval();
         let mut idle_interval = regular_interval;
 
-        let status = match mgr.load_keyspace_encryption_status_from_pd(keyspace_id) {
-            Ok(s) => s,
-            Err(e) => {
+        // The underlying PD RPC is synchronous/blocking. Offload it to the
+        // tokio blocking pool so a slow PD call for one keyspace cannot
+        // starve other auto-rotate loops sharing the single-worker
+        // `cmek-auto-rotate` runtime.
+        let status_res = {
+            let mgr = mgr.clone();
+            tokio::task::spawn_blocking(move || {
+                mgr.load_keyspace_encryption_status_from_pd(keyspace_id)
+            })
+            .await
+        };
+        let status = match status_res {
+            Ok(Ok(s)) => s,
+            Ok(Err(e)) => {
                 warn!(
                     "[CMEK] auto rotate: failed to load keyspace status from PD";
+                    "keyspace_id" => keyspace_id,
+                    "err" => %e,
+                );
+                delay = CMEK_AUTO_ROTATE_RETRY_INTERVAL;
+                continue;
+            }
+            Err(e) => {
+                warn!(
+                    "[CMEK] auto rotate: load keyspace status task join failed";
                     "keyspace_id" => keyspace_id,
                     "err" => %e,
                 );
