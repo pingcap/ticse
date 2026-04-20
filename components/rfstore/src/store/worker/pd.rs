@@ -61,7 +61,11 @@ use tikv_util::{
     debug, defer, error, info,
     metrics::ThreadInfoStatistics,
     store::{find_peer, QueryStats},
-    sys::{disk, thread::StdThreadBuildWrapper, SysQuota},
+    sys::{
+        disk,
+        thread::{StdThreadBuildWrapper, ThreadBuildWrapper},
+        SysQuota,
+    },
     thd_name,
     time::{Instant as TiInstant, UnixSecs},
     timer::GLOBAL_TIMER_HANDLE,
@@ -70,7 +74,7 @@ use tikv_util::{
     worker::{Runnable, Scheduler},
     Either, GLOBAL_SERVER_READINESS,
 };
-use tokio::sync::watch;
+use tokio::{runtime::Runtime, sync::watch};
 use trace_event::types::TraceContext;
 use txn_types::{Key, NULL_KEYSPACE_ID};
 use yatp::Remote;
@@ -806,7 +810,7 @@ impl ReportBucket {
 }
 
 /// Handle for a per-keyspace CMEK auto-rotate background loop spawned on the
-/// kvengine tokio runtime. Dropping the handle (via
+/// dedicated CMEK control-plane tokio runtime. Dropping the handle (via
 /// `stop_cmek_auto_rotate_task`) signals cancellation through `cancel_tx` and
 /// aborts the task.
 struct CmekAutoRotateTask {
@@ -821,6 +825,9 @@ pub struct PdRunner {
     /// Shared conf-change manager used by both manual paths (status server)
     /// and the local auto-rotate loops.
     encryption_conf_change_mgr: EncryptionConfChangeManager,
+    /// Dedicated runtime for CMEK control-plane polling so PD reads do not
+    /// contend with DFS work on `kv.fs`.
+    cmek_auto_rotate_runtime: Runtime,
     /// Active auto-rotate loops keyed by `keyspace_id`. Only populated on the
     /// anchor region's leader and cleared when leadership moves away.
     cmek_auto_rotate_tasks: HashMap<u32, CmekAutoRotateTask>,
@@ -931,11 +938,19 @@ impl PdRunner {
                 owner_store_id: store_id,
             },
         );
+        let cmek_auto_rotate_runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .thread_name("cmek-auto-rotate")
+            .enable_all()
+            .with_sys_hooks()
+            .build()
+            .unwrap();
         PdRunner {
             store_id,
             cluster_id,
             pd_client,
             encryption_conf_change_mgr,
+            cmek_auto_rotate_runtime,
             cmek_auto_rotate_tasks: HashMap::default(),
             router,
             is_hb_receiver_scheduled: false,
@@ -973,7 +988,7 @@ impl PdRunner {
         raw_start_key(region) == ApiV2::get_keyspace_prefix_by_id(keyspace_id)
     }
 
-    /// Spawns the per-keyspace CMEK auto-rotate loop on the kvengine tokio
+    /// Spawns the per-keyspace CMEK auto-rotate loop on the dedicated tokio
     /// runtime, unless one is already active. Safe to call repeatedly — a
     /// missing or already-finished task is (re)created.
     fn ensure_cmek_auto_rotate_task(&mut self, keyspace_id: u32) {
@@ -991,7 +1006,7 @@ impl PdRunner {
         let mgr = self.encryption_conf_change_mgr.clone();
         let store_id = self.store_id;
 
-        let join_handle = self.kv.fs.get_runtime().spawn(async move {
+        let join_handle = self.cmek_auto_rotate_runtime.spawn(async move {
             run_cmek_auto_rotate_loop(mgr, keyspace_id, store_id, cancel_rx).await;
         });
 
