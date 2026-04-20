@@ -101,6 +101,45 @@ pub struct ResolvedExportTable {
     pub table_info: TableInfo,
 }
 
+impl ResolvedExportTable {
+    /// Turn decoded rows for this resolved table into the typed in-memory
+    /// Iceberg batch seam.
+    pub fn build_iceberg_table_batch(
+        &self,
+        rows: ExportTableRows,
+    ) -> Result<IcebergTableBatch, String> {
+        let row_schema = ExportRowSchema::new(&self.table_info)?;
+        let fields = row_schema
+            .columns
+            .iter()
+            .map(iceberg_field_from_column)
+            .collect::<Result<Vec<_>, _>>()?;
+        let expected_column_names = fields
+            .iter()
+            .map(|field| field.name.clone())
+            .collect::<Vec<_>>();
+        if rows.column_names != expected_column_names {
+            return Err(format!(
+                "row columns {:?} do not match resolved table columns {:?}",
+                rows.column_names, expected_column_names
+            ));
+        }
+
+        let typed_rows = rows
+            .rows
+            .into_iter()
+            .enumerate()
+            .map(|(row_idx, row)| convert_iceberg_row(&fields, row_idx, row))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(IcebergTableBatch {
+            database_name: self.database_name.clone(),
+            table_name: self.table_info.name.o.clone(),
+            fields,
+            rows: typed_rows,
+        })
+    }
+}
+
 /// One table's decoded rows, kept in export column order in memory.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExportTableRows {
@@ -672,7 +711,7 @@ impl PackedExportContext {
         table: &ResolvedExportTable,
     ) -> Result<IcebergTableBatch, String> {
         let rows = self.scan_export_table_rows(table).await?;
-        crate::packed_to_iceberg::build_iceberg_table_batch(table, rows)
+        table.build_iceberg_table_batch(rows)
     }
 }
 
@@ -715,43 +754,6 @@ pub async fn scan_export_table_rows(
             .map(|column| column.name.o.clone())
             .collect(),
         rows,
-    })
-}
-
-/// Turn one resolved table plus decoded export rows into a typed in-memory
-/// batch that already looks like the future Iceberg writer input.
-pub fn build_iceberg_table_batch(
-    table: &ResolvedExportTable,
-    rows: ExportTableRows,
-) -> Result<IcebergTableBatch, String> {
-    let row_schema = ExportRowSchema::new(&table.table_info)?;
-    let fields = row_schema
-        .columns
-        .iter()
-        .map(iceberg_field_from_column)
-        .collect::<Result<Vec<_>, _>>()?;
-    let expected_column_names = fields
-        .iter()
-        .map(|field| field.name.clone())
-        .collect::<Vec<_>>();
-    if rows.column_names != expected_column_names {
-        return Err(format!(
-            "row columns {:?} do not match resolved table columns {:?}",
-            rows.column_names, expected_column_names
-        ));
-    }
-
-    let typed_rows = rows
-        .rows
-        .into_iter()
-        .enumerate()
-        .map(|(row_idx, row)| convert_iceberg_row(&fields, row_idx, row))
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(IcebergTableBatch {
-        database_name: table.database_name.clone(),
-        table_name: table.table_info.name.o.clone(),
-        fields,
-        rows: typed_rows,
     })
 }
 
@@ -3101,7 +3103,7 @@ mod tests {
             ]],
         };
 
-        let batch = build_iceberg_table_batch(&table, rows).unwrap();
+        let batch = table.build_iceberg_table_batch(rows).unwrap();
         let fresh = batch.with_fresh_field_ids().unwrap();
         let parquet = fresh.encode_parquet_bytes().unwrap();
         let reader = SerializedFileReader::new(parquet.bytes.clone()).unwrap();
@@ -3231,6 +3233,59 @@ mod tests {
         assert_eq!(batch.table_name, *table_name);
         assert!(!batch.fields.is_empty());
         assert!(batch.rows.iter().all(|row| row.len() == batch.fields.len()));
+    }
+
+    #[test]
+    #[ignore = "requires local MinIO real packed backup"]
+    fn playground_real_tpcc_business_tables_are_schema_supported_for_iceberg_batches() {
+        test_util::init_log_for_test();
+
+        let ctx = real_packed_export_context();
+        let dbs = block_on(load_schema(
+            ctx.kv_scanner(),
+            &ApiV2::get_keyspace_prefix_by_id(ctx.keyspace_id()),
+            ctx.read_ts(),
+        ))
+        .unwrap();
+        let business_tables = dbs
+            .iter()
+            .flat_map(|db| {
+                db.tables
+                    .iter()
+                    .filter(|table| is_tpcc_business_table_name(&table.name.o))
+                    .map(move |table| (db.name.o.clone(), table.name.o.clone(), table))
+            })
+            .collect::<Vec<_>>();
+        let unsupported = business_tables
+            .iter()
+            .filter(|(_, _, table)| !table_supports_iceberg_batch(table))
+            .map(|(database_name, table_name, _)| format!("{database_name}.{table_name}"))
+            .collect::<Vec<_>>();
+        let found_names = business_tables
+            .iter()
+            .map(|(_, table_name, _)| table_name.to_ascii_lowercase())
+            .collect::<std::collections::BTreeSet<_>>();
+        let expected_names = [
+            "warehouse",
+            "district",
+            "customer",
+            "history",
+            "new_order",
+            "orders",
+            "order_line",
+            "stock",
+            "item",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect::<std::collections::BTreeSet<_>>();
+
+        assert_eq!(found_names, expected_names);
+        assert!(
+            unsupported.is_empty(),
+            "real TPCC business tables still blocked at Iceberg batch seam: {}",
+            unsupported.join(", ")
+        );
     }
 
     #[test]
@@ -3523,18 +3578,16 @@ mod tests {
                 )
             },
         };
-        let batch = build_iceberg_table_batch(
-            &resolved,
-            ExportTableRows {
+        let batch = resolved
+            .build_iceberg_table_batch(ExportTableRows {
                 column_names: vec!["id".to_owned(), "tax".to_owned(), "name".to_owned()],
                 rows: vec![vec![
                     Some("7".to_owned()),
                     Some("0.0725".to_owned()),
                     Some("alice".to_owned()),
                 ]],
-            },
-        )
-        .unwrap();
+            })
+            .unwrap();
 
         assert_eq!(batch.database_name, "Analytics");
         assert_eq!(batch.table_name, "Orders");
@@ -4876,14 +4929,12 @@ mod tests {
             },
         };
 
-        let err = build_iceberg_table_batch(
-            &resolved,
-            ExportTableRows {
+        let err = resolved
+            .build_iceberg_table_batch(ExportTableRows {
                 column_names: vec!["name".to_owned(), "id".to_owned()],
                 rows: vec![vec![Some("alice".to_owned()), Some("7".to_owned())]],
-            },
-        )
-        .unwrap_err();
+            })
+            .unwrap_err();
 
         assert_eq!(
             err,
