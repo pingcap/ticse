@@ -430,11 +430,21 @@ pub struct PackedExportContext {
 
 #[derive(Clone)]
 struct PackedContentDfs {
-    // Packed meta already records each content object's absolute key. Some real
-    // packed backups still carry a historical leading `backup/` segment there,
-    // so read paths try both the recorded key and the stripped variant.
+    // `SnapshotKvScanner` still needs a DFS implementation, but packed backups
+    // already record the exact object key for each content file. Reuse the
+    // inner DFS only as the underlying object-store client/runtime; the packed
+    // backup remains the sole authority for which object keys may be touched.
     inner: Arc<dyn Dfs>,
     file_keys: Arc<HashMap<(u64, FileType), String>>,
+}
+
+macro_rules! panic_unsupported_packed_content_dfs {
+    ($method:literal) => {
+        panic!(
+            "PackedContentDfs only supports Dfs::read_file and Dfs::get_runtime for SnapshotKvScanner; {} must not be called",
+            $method,
+        )
+    };
 }
 
 impl PackedContentDfs {
@@ -453,67 +463,47 @@ impl PackedContentDfs {
         }
     }
 
-    fn object_keys(&self, file_id: u64, file_type: FileType) -> Vec<String> {
-        let key = self
-            .file_keys
+    fn object_key(&self, file_id: u64, file_type: FileType) -> dfs::Result<&str> {
+        self.file_keys
             .get(&(file_id, file_type))
-            .cloned()
-            .unwrap_or_else(|| self.inner.file_key(file_id, file_type));
-        let mut keys = vec![key.clone()];
-        if let Some(stripped) = key.strip_prefix("backup/") {
-            keys.push(stripped.to_owned());
-        }
-        keys
+            .map(|key| key.as_str())
+            .ok_or_else(|| {
+                dfs::Error::Other(format!(
+                    "packed backup missing object key for file_id {}, file_type {}",
+                    file_id, file_type as u32,
+                ))
+            })
     }
 }
 
 #[async_trait]
+#[allow(clippy::diverging_sub_expression)]
 impl Dfs for PackedContentDfs {
-    async fn exists(&self, file_id: u64, opts: Options) -> dfs::Result<bool> {
-        for key in self.object_keys(file_id, opts.file_type) {
-            if self.inner.exist(key.clone(), key).await? {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+    async fn exists(&self, _file_id: u64, _opts: Options) -> dfs::Result<bool> {
+        panic_unsupported_packed_content_dfs!("exists")
     }
 
-    async fn size(&self, file_id: u64, opts: Options) -> dfs::Result<u64> {
-        let mut last_err = None;
-        for key in self.object_keys(file_id, opts.file_type) {
-            match self.inner.object_size(key.clone(), key).await {
-                Ok(size) => return Ok(size),
-                Err(err) => last_err = Some(err),
-            }
-        }
-        Err(last_err.unwrap_or_else(|| dfs::Error::Other("missing packed file key".to_owned())))
+    async fn size(&self, _file_id: u64, _opts: Options) -> dfs::Result<u64> {
+        panic_unsupported_packed_content_dfs!("size")
     }
 
     async fn read_file(&self, file_id: u64, opts: Options) -> dfs::Result<Bytes> {
-        let mut last_err = None;
-        for key in self.object_keys(file_id, opts.file_type) {
-            match self
-                .inner
-                .get_object(key.clone(), key, GetObjectOptions::default())
-                .await
-            {
-                Ok(data) => return Ok(data),
-                Err(err) => last_err = Some(err),
-            }
-        }
-        Err(last_err.unwrap_or_else(|| dfs::Error::Other("missing packed file key".to_owned())))
+        let key = self.object_key(file_id, opts.file_type)?.to_owned();
+        self.inner
+            .get_object(key.clone(), key, GetObjectOptions::default())
+            .await
     }
 
-    async fn create(&self, file_id: u64, data: Bytes, opts: Options) -> dfs::Result<()> {
-        self.inner.create(file_id, data, opts).await
+    async fn create(&self, _file_id: u64, _data: Bytes, _opts: Options) -> dfs::Result<()> {
+        panic_unsupported_packed_content_dfs!("create")
     }
 
-    async fn remove(&self, file_id: u64, file_len: Option<u64>, opts: Options) {
-        self.inner.remove(file_id, file_len, opts).await;
+    async fn remove(&self, _file_id: u64, _file_len: Option<u64>, _opts: Options) {
+        panic_unsupported_packed_content_dfs!("remove")
     }
 
-    async fn permanently_remove(&self, file_id: u64, opts: Options) -> dfs::Result<()> {
-        self.inner.permanently_remove(file_id, opts).await
+    async fn permanently_remove(&self, _file_id: u64, _opts: Options) -> dfs::Result<()> {
+        panic_unsupported_packed_content_dfs!("permanently_remove")
     }
 
     fn get_runtime(&self) -> &tokio::runtime::Runtime {
@@ -521,18 +511,98 @@ impl Dfs for PackedContentDfs {
     }
 
     fn get_prefix(&self) -> String {
-        self.inner.get_prefix()
+        panic_unsupported_packed_content_dfs!("get_prefix")
     }
 
     fn get_storage_name(&self) -> String {
-        self.inner.get_storage_name()
+        panic_unsupported_packed_content_dfs!("get_storage_name")
     }
 
-    fn file_key(&self, file_id: u64, file_type: FileType) -> String {
-        self.object_keys(file_id, file_type)
-            .into_iter()
-            .next()
-            .unwrap()
+    async fn raw_copy_object(
+        &self,
+        _source_key: &str,
+        _target_key: &str,
+        _target_tagging: Option<&dfs::Tagging>,
+        _target_storage_class: Option<&str>,
+    ) -> dfs::Result<()> {
+        panic_unsupported_packed_content_dfs!("raw_copy_object")
+    }
+
+    async fn list(
+        &self,
+        _start_after: &str,
+        _prefix: Option<&str>,
+        _max_keys: Option<u32>,
+    ) -> dfs::Result<(Vec<engine_traits::ListObjectContent>, bool, Option<String>)> {
+        panic_unsupported_packed_content_dfs!("list")
+    }
+
+    async fn get_object(
+        &self,
+        _key: String,
+        _file_name: String,
+        _opts: GetObjectOptions,
+    ) -> dfs::Result<Bytes> {
+        panic_unsupported_packed_content_dfs!("get_object")
+    }
+
+    async fn get_object_to_path(
+        &self,
+        _key: String,
+        _file_name: String,
+        _opts: GetObjectOptions,
+        _path: &std::path::Path,
+    ) -> dfs::Result<u64> {
+        panic_unsupported_packed_content_dfs!("get_object_to_path")
+    }
+
+    async fn put_object(&self, _key: String, _data: Bytes, _file_name: String) -> dfs::Result<()> {
+        panic_unsupported_packed_content_dfs!("put_object")
+    }
+
+    async fn exist(&self, _key: String, _file_name: String) -> dfs::Result<bool> {
+        panic_unsupported_packed_content_dfs!("exist")
+    }
+
+    async fn retain_file(&self, _file_key: &str) -> dfs::Result<()> {
+        panic_unsupported_packed_content_dfs!("retain_file")
+    }
+
+    async fn delete_object(&self, _key: String, _file_name: String) -> dfs::Result<()> {
+        panic_unsupported_packed_content_dfs!("delete_object")
+    }
+
+    async fn object_size(&self, _key: String, _file_name: String) -> dfs::Result<u64> {
+        panic_unsupported_packed_content_dfs!("object_size")
+    }
+
+    async fn list_folders(
+        &self,
+        _prefix: &str,
+        _delimiter: Option<&str>,
+    ) -> dfs::Result<Vec<String>> {
+        panic_unsupported_packed_content_dfs!("list_folders")
+    }
+
+    async fn is_removed(&self, _file_key: &str) -> dfs::Result<bool> {
+        panic_unsupported_packed_content_dfs!("is_removed")
+    }
+
+    fn list_objects(
+        &self,
+        _start_after: &str,
+        _prefix: Option<&str>,
+        _max_keys: Option<u32>,
+    ) -> std::result::Result<(Vec<engine_traits::ListObjectContent>, Option<String>), String> {
+        panic_unsupported_packed_content_dfs!("list_objects")
+    }
+
+    fn put_objects(&self, _objects: Vec<(String, Bytes)>) -> std::result::Result<(), String> {
+        panic_unsupported_packed_content_dfs!("put_objects")
+    }
+
+    fn file_key(&self, _file_id: u64, _file_type: FileType) -> String {
+        panic_unsupported_packed_content_dfs!("file_key")
     }
 }
 
@@ -2543,16 +2613,18 @@ mod tests {
     }
 
     #[test]
-    fn packed_content_dfs_reads_file_refs_after_stripping_backup_prefix() {
-        let object_key = "tpcc300/7628844331459966093/75/06763e214b4c001f.sst";
+    fn packed_content_dfs_uses_only_recorded_file_ref_paths() {
+        let stripped_key = "tpcc300/7628844331459966093/75/06763e214b4c001f.sst";
+        let recorded_key = format!("backup/{stripped_key}");
         let inner = Arc::new(MockObjectDfs::new());
-        inner.insert_object(object_key, Bytes::from_static(b"packed-data"));
+        inner.insert_object(&recorded_key, Bytes::from_static(b"recorded-path"));
+        inner.insert_object(stripped_key, Bytes::from_static(b"stripped-path"));
 
         let mut packed = PackedBackup::new();
         let mut file_ref = kvenginepb::FileRef::new();
         file_ref.file_id = 7;
         file_ref.file_type = FileType::Sst as u32;
-        file_ref.file_abs_path = format!("backup/{object_key}");
+        file_ref.file_abs_path = recorded_key.clone();
         packed.content_file_refs.push(file_ref);
 
         let dfs = PackedContentDfs::from_packed_backup(inner.clone(), &packed);
@@ -2567,7 +2639,31 @@ mod tests {
             ))
             .unwrap();
 
-        assert_eq!(data, Bytes::from_static(b"packed-data"));
+        assert_eq!(data, Bytes::from_static(b"recorded-path"));
+    }
+
+    #[test]
+    fn packed_content_dfs_requires_a_recorded_file_ref_path() {
+        let inner = Arc::new(MockObjectDfs::new());
+        let derived_key = inner.file_key(7, FileType::Sst);
+        inner.insert_object(&derived_key, Bytes::from_static(b"derived-path"));
+
+        let dfs = PackedContentDfs::from_packed_backup(inner.clone(), &PackedBackup::new());
+        let err = inner
+            .get_runtime()
+            .block_on(dfs.read_file(
+                7,
+                Options {
+                    file_type: FileType::Sst,
+                    ..Default::default()
+                },
+            ))
+            .unwrap_err();
+
+        match err {
+            dfs::Error::Other(msg) => assert!(msg.contains("packed backup missing object key")),
+            other => panic!("unexpected error: {other:?}"),
+        }
     }
 
     #[test]
