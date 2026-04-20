@@ -127,6 +127,10 @@ impl MvccTxn {
         self.write_size
     }
 
+    pub(crate) fn modifies_len(&self) -> usize {
+        self.modifies.len()
+    }
+
     pub fn is_empty(&self) -> bool {
         self.modifies.len() == 0 && self.locks_for_1pc.len() == 0
     }
