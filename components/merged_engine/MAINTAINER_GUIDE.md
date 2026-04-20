@@ -95,10 +95,7 @@
 - WAL chunks are decoded into rfengine `WriteBatch` instances.
 - For each region in the batch:
   - If the region is tombstone or uninitialized, it is skipped.
-  - A new `RegionProgress` is created once a usable peer state is seen.
-  - Split-created children are detected from the first usable shard meta whose
-    `parent.id != region_id`; they buffer WAL immediately but do not retain the
-    origin bootstrap payload for installation.
+  - A new `RegionProgress` is created when the region is first seen.
   - The log entry is inserted or updated in the region's `entries` map.
   - The entry counter may advance the region commit index.
 
@@ -129,8 +126,6 @@
 ### Region processing loop
 - Updated regions are placed in a queue and processed iteratively.
 - Regions may be postponed when merge dependencies are not ready.
-- Deferred split children are also postponed until merged rfengine already
-  contains bootstrap written by parent split preprocessing.
 - Postponed regions are re-queued to the next sync cycle.
 
 ### Preprocessing and admin commands
@@ -249,12 +244,6 @@
     respects `raft.has_dependents`.
 - Shard metas are built by iterating snapshots via the recover handler.
 - Tombstone regions are skipped at load time and destroyed later.
-- Runtime shard loading and `load_keyspace_shard_metas*` re-check each
-  persisted shard meta against the latest persisted `RegionLocalState` in
-  merged rfengine and exclude `delay_destroy_regions`.
-- This runtime filter intentionally does not rely on `RegionInfoAccessor`:
-  that observer cache can lag or temporarily miss regions during split/merge,
-  while the shard-meta APIs must not drop a freshly-persisted shard.
 - Meta packer exposes a compact keeper; replication_worker can pause compaction
   during shard preparation to avoid races with load.
 
@@ -280,10 +269,6 @@
 - `MergedEngineInitOpts` controls how shards are loaded on startup.
 - `load_shards` and `load_keyspace_shard_metas` manage keyspace shard loading
   and shard meta iteration.
-- `load_runtime_region_state`, `load_region_shard_meta`, and
-  `load_region_shard` all share the same runtime loadability filter based on
-  the latest persisted `RegionLocalState`, enabled keyspaces, and
-  `delay_destroy_regions`.
 - `load_region_shard` loads a single region shard into kvengine using the
   latest shard meta persisted in merged rfengine (used by lazy shard loading).
 - `register_region_change_observer` allows replication_worker to observe merged

@@ -1685,6 +1685,7 @@ impl MergedEngine {
                         };
 
                         if peer_is_skippable(region_state) {
+                            // TODO: handle remove peer.
                             info!("{} update_wal: skip peer", tag;
                                 "origin" => %origin_tag, "region_state" => ?region_state);
                             continue;

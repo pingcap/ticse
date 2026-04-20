@@ -616,8 +616,7 @@ Mental model:
 Key design choices:
 - RegionProgress tracks log entries and commit index via counters.
 - Commit advances when the same log index appears across stores (quorum).
-- Manifest persists uncommitted entries and deferred split-child records to
-  survive crashes without losing replay ordering.
+- Manifest persists uncommitted entries to survive crashes.
 
 Why this design exists:
 - CDC requires a unified view of committed data.
