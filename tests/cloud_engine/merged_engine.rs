@@ -4,6 +4,7 @@ use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use api_version::ApiV2;
 use bytes::{Buf, Bytes};
+use collections::HashSet;
 use futures::executor::block_on;
 use kvengine::{WRITE_CF, dfs::new_dfs_from_config, table::BIT_DELETE};
 use kvproto::metapb;
@@ -273,7 +274,14 @@ fn update_merged_engine_for_store(
             .unwrap();
         let end_off = start_off + data.len() as u64;
         merged_engine
-            .update_wal(store_id, epoch, start_off, end_off, data.reader())
+            .update_wal(
+                store_id,
+                epoch,
+                start_off,
+                end_off,
+                data.reader(),
+                &HashSet::default(),
+            )
             .unwrap();
         if status == http::StatusCode::PARTIAL_CONTENT {
             merged_engine.rotate_wal(store_id, epoch, end_off).unwrap();
