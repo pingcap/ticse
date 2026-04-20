@@ -263,8 +263,11 @@ fn test_random_replication() {
                 add_task_body.clone(),
             )
             .map_err(|err| {
-                info!("add task failed: {:?}", err);
-                assert!(add_task_tolerated_errs.iter().any(|x| err.contains(x)),);
+                assert!(
+                    add_task_tolerated_errs.iter().any(|x| err.contains(x)),
+                    "add task failed: {:?}",
+                    err
+                );
                 err
             })
         },

@@ -233,7 +233,7 @@ impl ApplyMsgs {
     pub fn get_last_change_set(&self) -> Option<kvenginepb::ChangeSet> {
         let last = self.msgs.last()?;
         match last {
-            ApplyMsg::PendingSplit(cs) => Some(cs.clone()),
+            ApplyMsg::PendingSplit(pending_split) => Some(pending_split.cs.clone()),
             ApplyMsg::PrepareCommitMerge { source, .. } => Some(source.clone()),
             ApplyMsg::PrepareChangeSet { cs, .. } => Some(cs.clone()),
             _ => None,
@@ -300,7 +300,7 @@ pub struct Applier {
 
     pub(crate) metrics: ApplyMetrics,
 
-    pub(crate) pending_split: HashMap<u64, kvenginepb::ChangeSet>,
+    pub(crate) pending_split: HashMap<u64, PendingSplit>,
 
     pub(crate) commit_merge_source_tables: HashMap<u64, ChangeSet>,
 
@@ -1273,11 +1273,14 @@ impl Applier {
         PEER_ADMIN_CMD_COUNTER.batch_split.all.inc();
         // Write the engine before run finish split, or we will get shard not match
         // error.
-        let cs = self.pending_split.remove(&ctx.exec_log_index);
-        if cs.is_none() {
+        let pending_split = self.pending_split.remove(&ctx.exec_log_index);
+        if pending_split.is_none() {
             return Err(box_err!("split conflict with conf change"));
         }
-        let cs = cs.unwrap();
+        let PendingSplit {
+            cs,
+            skip_new_shard_ids,
+        } = pending_split.unwrap();
         // Applier `encryption_key` should be updated after split to a whole keyspace
         // with encryption enabled.
         let encryption_key = if let Some(properties) = cs
@@ -1293,7 +1296,10 @@ impl Applier {
             None
         };
         let mut resp = AdminResponse::default();
-        if let Err(err) = ctx.engine.split(cs, RAFT_INIT_LOG_INDEX) {
+        if let Err(err) = ctx
+            .engine
+            .split(cs, RAFT_INIT_LOG_INDEX, &skip_new_shard_ids)
+        {
             // This must be a follower that fall behind, we need to pause the apply and wait
             // for split files to finish in the background worker.
             panic!(
@@ -2122,7 +2128,7 @@ impl Applier {
             }
             ApplyMsg::PendingSplit(pending_split) => {
                 self.pending_split
-                    .insert(pending_split.sequence, pending_split);
+                    .insert(pending_split.cs.sequence, pending_split);
                 self.maybe_pause_for_split();
             }
             ApplyMsg::PrepareChangeSet {

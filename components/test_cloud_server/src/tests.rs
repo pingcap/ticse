@@ -787,7 +787,6 @@ fn region_must_peer_stores(pd_client: &TestPdClient, region: &metapb::Region, st
         }
     }
 }
-
 fn i_to_key(i: usize) -> Vec<u8> {
     format!("xkey{:08}", i).into_bytes()
 }

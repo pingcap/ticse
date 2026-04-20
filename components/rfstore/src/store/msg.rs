@@ -134,10 +134,20 @@ impl PeerMsg {
 }
 
 #[derive(Debug)]
+pub(crate) struct PendingSplit {
+    pub cs: kvenginepb::ChangeSet,
+    /// Child shard IDs whose rfengine metadata write was intentionally skipped
+    /// during merged-engine preprocessing. Kvengine split must not materialize
+    /// them later, or replay can recreate a stale child after rfstore has
+    /// already advanced the child region to a newer lineage.
+    pub skip_new_shard_ids: Vec<u64>,
+}
+
+#[derive(Debug)]
 pub(crate) enum ApplyMsg {
     Apply(MsgApply),
     Registration(MsgRegistration),
-    PendingSplit(kvenginepb::ChangeSet),
+    PendingSplit(PendingSplit),
     ApplyChangeSet(kvengine::ChangeSet),
     PrepareChangeSet {
         cs: kvenginepb::ChangeSet,

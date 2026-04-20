@@ -198,7 +198,7 @@ impl RaftPeers {
     }
 
     /// Iterates states of the region in order or in desc order if `desc` is
-    /// true until `f` returns error. The ietrator will stop if the function
+    /// true until `f` returns error. The iterator will stop if the function
     /// returns false.
     pub fn iterate_peer_states<F>(&self, peer_id: u64, desc: bool, mut f: F)
     where

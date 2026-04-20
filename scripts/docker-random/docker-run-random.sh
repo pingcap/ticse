@@ -165,6 +165,10 @@ while [[ $# -gt 0 ]]; do
 	--rep-debug-log)
 		RUN_ARGS+=("--rep-debug-log")
 		;;
+	--rep-lazy-load-shards-ratio)
+		RUN_ARGS+=("--rep-lazy-load-shards-ratio" "$2")
+		shift
+		;;
 	--help)
 		show_help
 		exit 0

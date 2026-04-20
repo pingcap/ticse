@@ -154,6 +154,14 @@ impl WriteBatch {
         }
     }
 
+    pub fn iterate_peer_states_bytes(&self, peer_id: u64, mut f: impl FnMut(&Bytes, &Bytes)) {
+        if let Some(peer_batch) = self.peers.get(&peer_id) {
+            for (k, v) in &peer_batch.states {
+                f(k, v);
+            }
+        }
+    }
+
     pub fn read_peer_logs(&self, peer_id: u64, mut f: impl FnMut(&VecDeque<RaftLogOp>)) {
         if let Some(peer_batch) = self.peers.get(&peer_id) {
             f(&peer_batch.raft_logs);
