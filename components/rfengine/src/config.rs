@@ -131,7 +131,7 @@ impl Default for Config {
             rlog_cache_size_threshold: ReadableSize::kb(4),
             dfs_worker_memory_limit: AbsoluteOrPercentSize::Percent(10.0),
             write_throttle_duration: ReadableDuration::millis(10),
-            compact_wal_sync_concurrency: 2,
+            compact_wal_sync_concurrency: 8,
             rlog_soft_memory_limit: ReadableSize::gb(4),
             rlog_file_size: ReadableSize::mb(256),
             compact_bytes_per_sec: ReadableSize::mb(200),
