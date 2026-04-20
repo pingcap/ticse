@@ -2381,7 +2381,7 @@ impl PdClient for TestPdClient {
                 match value {
                     Some(value) => {
                         if key == "encryption" {
-                            let cfg = serde_json::from_str::<KeyspaceEncryptionConfig>(&value)
+                            let cfg = KeyspaceEncryptionConfig::from_pd_config_value(&value)
                                 .map_err(|e| {
                                     Error::Other(format!("parse keyspace encryption: {}", e).into())
                                 });
