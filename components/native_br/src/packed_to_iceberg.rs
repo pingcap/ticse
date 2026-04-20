@@ -121,6 +121,24 @@ impl ResolvedExportTable {
         self.build_iceberg_table_batch(rows)
     }
 
+    /// Scan, decode, batch, and publish this resolved table as one brand-new
+    /// Iceberg table to the current S3/MinIO-backed DFS.
+    ///
+    /// The caller provides only the packed export context plus the table root
+    /// object key. This keeps the publish-side seam centered on the resolved
+    /// table instead of forcing callers to juggle an intermediate batch.
+    pub async fn publish_initial_table_to_s3_dfs_from(
+        &self,
+        ctx: &PackedExportContext,
+        dfs: &dyn Dfs,
+        table_object_key: impl Into<String>,
+    ) -> Result<IcebergMetadataFileFacts, String> {
+        self.build_iceberg_table_batch_from(ctx)
+            .await?
+            .publish_initial_table_to_s3_dfs(dfs, table_object_key)
+            .await
+    }
+
     /// Turn decoded rows for this resolved table into the typed in-memory
     /// Iceberg batch seam.
     pub fn build_iceberg_table_batch(
@@ -3041,6 +3059,13 @@ mod tests {
         )
         .unwrap();
         let batch = block_on(resolved[0].build_iceberg_table_batch_from(&ctx)).unwrap();
+        let dfs = MockObjectDfs::new();
+        let published = block_on(resolved[0].publish_initial_table_to_s3_dfs_from(
+            &ctx,
+            &dfs,
+            "warehouse/analytics/orders",
+        ))
+        .unwrap();
 
         assert_eq!(batch.database_name, "Analytics");
         assert_eq!(batch.table_name, "Orders");
@@ -3067,6 +3092,15 @@ mod tests {
                 Some(IcebergValue::Long(7)),
                 Some(IcebergValue::String("alice".to_owned())),
             ]],
+        );
+        assert!(
+            published
+                .object_key
+                .starts_with("warehouse/analytics/orders/metadata/00000-")
+        );
+        assert_eq!(
+            published.metadata_location,
+            format!("s3://mock-bucket/{}", published.object_key)
         );
     }
 
@@ -3334,7 +3368,11 @@ mod tests {
         );
         let facts = dfs
             .get_runtime()
-            .block_on(batch.publish_initial_table_to_s3_dfs(dfs.as_ref(), &table_object_key))
+            .block_on(resolved[0].publish_initial_table_to_s3_dfs_from(
+                &ctx,
+                dfs.as_ref(),
+                &table_object_key,
+            ))
             .unwrap();
 
         assert_eq!(datetime_field.data_type, IcebergPrimitiveType::DateTime);
