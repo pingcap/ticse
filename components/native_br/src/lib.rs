@@ -11,14 +11,20 @@ pub mod error;
 pub mod limiter;
 pub mod lock;
 pub mod metrics;
-pub mod packed_to_iceberg;
 pub mod packing;
 pub mod restore;
 pub mod restore_keyspace;
 pub mod rfengine_cache;
-pub mod snapshot_reader;
 mod tiflash;
 mod tikv;
 pub mod wal;
 
 pub use error::Result;
+
+pub mod packed_to_iceberg {
+    pub use ::packed_to_iceberg::*;
+}
+
+pub mod snapshot_reader {
+    pub use ::packed_to_iceberg::snapshot_reader::*;
+}

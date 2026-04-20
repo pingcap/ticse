@@ -1,0 +1,39 @@
+[package]
+name = "packed_to_iceberg"
+version = "0.0.1"
+authors = ["The TiKV Authors"]
+license = "Apache-2.0"
+edition = "2021"
+publish = false
+
+[features]
+testexport = ["kvengine/testexport"]
+
+[dependencies]
+api_version = { workspace = true }
+async-trait = { workspace = true }
+bytes = { workspace = true }
+chrono = { workspace = true }
+cloud_encryption = { workspace = true }
+collections = { workspace = true }
+engine_traits = { workspace = true }
+hex = { workspace = true }
+iceberg = { workspace = true, features = ["storage-memory"] }
+kvengine = { workspace = true }
+kvenginepb = { workspace = true }
+parquet = { workspace = true }
+schema = { workspace = true }
+serde_json = { workspace = true }
+tidb_query_datatype = { workspace = true }
+tikv_util = { workspace = true }
+tipb = { workspace = true }
+tokio = { workspace = true }
+txn_types = { workspace = true }
+url = { workspace = true }
+uuid = { workspace = true }
+workspace-hack = { version = "0.1", path = "../../workspace-hack" }
+
+[dev-dependencies]
+futures = { workspace = true }
+protobuf = { workspace = true }
+test_util = { workspace = true }

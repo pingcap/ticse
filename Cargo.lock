@@ -6701,6 +6701,7 @@ dependencies = [
  "kvproto",
  "lazy_static",
  "log_wrappers",
+ "packed_to_iceberg",
  "parking_lot 0.12.5",
  "parquet",
  "pd_client",
@@ -7262,6 +7263,37 @@ version = "0.7.0"
 source = "git+https://github.com/breezewish/tikv-tantivy.git?branch=patch-0.22.1#efa7643d27289c1ed680fe7ead8c8fffc72b20a2"
 dependencies = [
  "stable_deref_trait",
+]
+
+[[package]]
+name = "packed_to_iceberg"
+version = "0.0.1"
+dependencies = [
+ "api_version",
+ "async-trait",
+ "bytes",
+ "chrono",
+ "cloud_encryption",
+ "collections",
+ "engine_traits",
+ "futures 0.3.28",
+ "hex 0.4.3",
+ "iceberg",
+ "kvengine",
+ "kvenginepb",
+ "parquet",
+ "protobuf",
+ "schema",
+ "serde_json",
+ "test_util",
+ "tidb_query_datatype",
+ "tikv_util",
+ "tipb",
+ "tokio",
+ "txn_types",
+ "url",
+ "uuid 0.8.2",
+ "workspace-hack",
 ]
 
 [[package]]

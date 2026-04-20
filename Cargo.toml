@@ -259,6 +259,7 @@ members = [
     "components/native_br",
     "components/online_config",
     "components/overload_protector",
+    "components/packed_to_iceberg",
     "components/panic_hook",
     "components/pd_client",
     "components/profiler",
@@ -351,6 +352,7 @@ memory_profile = { path = "components/memory_profile" }
 merged_engine = { path = "components/merged_engine" }
 native_br = { path = "components/native_br" }
 online_config = { path = "components/online_config" }
+packed_to_iceberg = { path = "components/packed_to_iceberg" }
 overload_protector = { path = "components/overload_protector" }
 panic_hook = { path = "components/panic_hook" }
 pd_client = { path = "components/pd_client", default-features = false }
