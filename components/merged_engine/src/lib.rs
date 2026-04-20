@@ -1661,16 +1661,9 @@ impl MergedEngine {
                 let origin_region_state = origin_wb.get_latest_peer_state(peer_id);
 
                 let merged_bootstrap_exists = self.merged_bootstrap_exists(region_id);
-                if let Some(region_state) = origin_region_state.as_ref()
-                    && peer_is_skippable(region_state)
-                {
-                    info!("{} update_wal: skip peer", tag;
-                        "origin" => %origin_tag, "region_state" => ?region_state);
-                    // TODO: handle remove peer.
-                    continue;
-                }
-
-                if !merged_bootstrap_exists && let Some(region_state) = origin_region_state.as_ref()
+                if !merged_bootstrap_exists
+                    && let Some(region_state) = origin_region_state.as_ref()
+                    && !peer_is_skippable(region_state)
                 {
                     self.observe_origin_region_bootstrap_for_peer_moving_in(
                         merged_store_id,
@@ -1690,6 +1683,12 @@ impl MergedEngine {
                             info!("{} update_wal: no peer state in wb", tag; "origin" => %origin_tag);
                             continue;
                         };
+
+                        if peer_is_skippable(region_state) {
+                            info!("{} update_wal: skip peer", tag;
+                                "origin" => %origin_tag, "region_state" => ?region_state);
+                            continue;
+                        }
                         let new_region = region_state.get_region();
                         let keyspace_id =
                             ApiV2::get_u32_keyspace_id_by_key(new_region.get_start_key())
@@ -1877,7 +1876,7 @@ impl MergedEngine {
         let mut tag = PeerTag::new(merged_store_id, RegionIdVer::new(updated_region, 0));
 
         if self.merged_bootstrap_exists(updated_region) {
-            self.clear_replay_local_bootstrap_state(updated_region);
+            self.clear_cached_bootstrap(updated_region);
         } else if self.install_installable_region_bootstrap(ctx, updated_region)? {
             info!("{} sync_merged: installed pending live bootstrap", tag);
             self.flush_sync_region_wb(ctx, merged_wb, merged_wb_estimated_size);
@@ -2331,7 +2330,7 @@ impl MergedEngine {
             );
             self.remove_shard(region_id);
             self.preprocessors.remove(&region_id);
-            self.clear_replay_local_bootstrap_state(region_id);
+            self.clear_cached_bootstrap(region_id);
             self.pending_merge_states.remove(&region_id);
             let progress = self.region_progresses.get_mut(&region_id).unwrap();
             progress.persist_progress.truncate_all();
@@ -2428,16 +2427,8 @@ impl MergedEngine {
     ) {
         let region = region_state.get_region();
         let tag = PeerTag::new(merged_store_id, RegionIdVer::from_region(region));
-        let Some(peer) = tikv_util::store::find_peer(region, store_id) else {
-            debug!("{} observe_origin_region_bootstrap: peer not found", tag; "origin_store" => store_id);
-            return;
-        };
-        if peer.role != PeerRole::Learner {
-            debug!("{} observe_origin_region_bootstrap: peer not learner", tag; "origin_store" => store_id);
-            return;
-        }
-        if !is_region_moving_in(region, target_stores) {
-            debug!("{} observe_origin_region_bootstrap: not a moving in region", tag;
+        if !is_peer_moving_in(region, store_id, target_stores) {
+            debug!("{} observe_origin_region_bootstrap: not a moving in peer", tag;
                 "origin_store" => store_id, "region" => ?region, "target_stores" => ?target_stores);
             return;
         }
@@ -2466,14 +2457,6 @@ impl MergedEngine {
             return;
         }
 
-        self.insert_installable_region_bootstrap(region_id, bootstrap);
-    }
-
-    fn insert_installable_region_bootstrap(
-        &mut self,
-        region_id: u64,
-        bootstrap: InstallableRegionBootstrap,
-    ) {
         insert_installable_region_bootstrap_into(
             &mut self.installable_region_bootstraps,
             region_id,
@@ -2481,7 +2464,7 @@ impl MergedEngine {
         );
     }
 
-    fn clear_replay_local_bootstrap_state(&mut self, region_id: u64) {
+    fn clear_cached_bootstrap(&mut self, region_id: u64) {
         self.installable_region_bootstraps.remove(&region_id);
     }
 
@@ -2895,6 +2878,7 @@ fn fetch_raft_entries_to_region_progress(
     Ok(())
 }
 
+#[inline]
 pub fn peer_is_skippable(region_local_state: &RegionLocalState) -> bool {
     // `start_key` is empty if region is not initialized, and we will get incorrect
     // keyspace.
@@ -3019,21 +3003,19 @@ fn insert_installable_region_bootstrap_into(
     }
 }
 
-/// Returns whether `region` still looks like a peer move into
-/// `target_stores`.
-///
-/// `observe_origin_region_bootstrap_for_peer_moving_in` only caches a live
-/// origin bootstrap while the selected target-store subset does not already
-/// hold the region's steady-state placement. With the current replay
-/// assumptions, that means the target set may overlap with at most two peers,
-/// or with at most `peer_count - 1` peers for 1-/2-peer topologies. Once
-/// three peers, or all peers for tiny regions, are already in `target_stores`,
-/// replay should treat the region as already settled there instead of "moving
-/// in".
-fn is_region_moving_in(
+/// Returns whether the learner peer on `store_id` still looks like a peer move
+/// into `target_stores`.
+fn is_peer_moving_in(
     region: &metapb::Region,
+    store_id: u64,
     target_stores: &HashSet<u64 /* store_id */>,
 ) -> bool {
+    let Some(peer) = tikv_util::store::find_peer(region, store_id) else {
+        return false;
+    };
+    if peer.role != PeerRole::Learner {
+        return false;
+    }
     let Some(max_overlapped) = region.get_peers().len().checked_sub(1) else {
         return false;
     };
@@ -3238,7 +3220,7 @@ mod regions_raft_progress_tests {
     }
 
     #[test]
-    fn test_is_region_moving_in_keeps_target_overlap_below_settled_placement() {
+    fn test_is_peer_moving_in_keeps_target_overlap_below_settled_placement() {
         let two_peer_region = new_region_with_peers(vec![new_peer(1, 11), new_learner_peer(2, 12)]);
         let three_peer_region = new_region_with_peers(vec![
             new_peer(1, 21),
@@ -3255,50 +3237,74 @@ mod regions_raft_progress_tests {
             (
                 "empty region has no moving peer",
                 metapb::Region::default(),
+                1,
                 vec![1],
+                false,
+            ),
+            (
+                "peer not found is not moving in",
+                two_peer_region.clone(),
+                9,
+                vec![2],
+                false,
+            ),
+            (
+                "peer not learner is not moving in",
+                three_peer_region.clone(),
+                1,
+                vec![2, 3],
                 false,
             ),
             (
                 "two-peer region is moving in while target stores cover only one peer",
                 two_peer_region.clone(),
+                2,
                 vec![2],
                 true,
             ),
             (
                 "two-peer region is settled once target stores cover both peers",
                 two_peer_region,
+                2,
                 vec![1, 2],
                 false,
             ),
             (
                 "three-peer region is moving in while target stores cover only two peers",
                 three_peer_region.clone(),
+                3,
                 vec![2, 3],
                 true,
             ),
             (
                 "three-peer region is settled once target stores cover all peers",
                 three_peer_region,
+                3,
                 vec![1, 2, 3],
                 false,
             ),
             (
                 "four-peer region still counts as moving in when target stores overlap with only two peers",
                 four_peer_region.clone(),
+                4,
                 vec![3, 4],
                 true,
             ),
             (
                 "four-peer region is settled once target stores overlap with three peers",
                 four_peer_region,
+                4,
                 vec![2, 3, 4],
                 false,
             ),
         ];
 
-        for (name, region, target_stores, expected) in cases {
-            let actual = is_region_moving_in(&region, &new_target_stores(&target_stores));
-            assert_eq!(actual, expected, "{name}: {region:?} on {target_stores:?}");
+        for (name, region, store_id, target_stores, expected) in cases {
+            let actual = is_peer_moving_in(&region, store_id, &new_target_stores(&target_stores));
+            assert_eq!(
+                actual, expected,
+                "{name}: store {store_id} in {region:?} on {target_stores:?}"
+            );
         }
     }
 

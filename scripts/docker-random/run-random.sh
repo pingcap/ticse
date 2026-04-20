@@ -161,8 +161,8 @@ while [ $# -gt 0 ]; do
         TIDB_NEXT_GEN=1
         ;;
     --rep-debug-log)
-        REP_LOG_LEVEL="debug"
         RUST_LOG="info,merged_engine=debug,replication_worker=debug"
+        REP_LOG_LEVEL="debug"
         ;;
     --rep-lazy-load-shards-ratio)
         REP_LAZY_LOAD_SHARDS_RATIO="$2"
