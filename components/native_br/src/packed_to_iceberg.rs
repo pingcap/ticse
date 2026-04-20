@@ -102,6 +102,25 @@ pub struct ResolvedExportTable {
 }
 
 impl ResolvedExportTable {
+    /// Scan and decode this table's visible rows from one packed export
+    /// context.
+    pub async fn scan_rows_from(
+        &self,
+        ctx: &PackedExportContext,
+    ) -> Result<ExportTableRows, String> {
+        scan_export_table_rows(ctx.kv_scanner(), ctx.keyspace_id, ctx.read_ts, self).await
+    }
+
+    /// Scan and decode this table from one packed export context, then turn
+    /// the result into the typed in-memory Iceberg batch seam.
+    pub async fn build_iceberg_table_batch_from(
+        &self,
+        ctx: &PackedExportContext,
+    ) -> Result<IcebergTableBatch, String> {
+        let rows = self.scan_rows_from(ctx).await?;
+        self.build_iceberg_table_batch(rows)
+    }
+
     /// Turn decoded rows for this resolved table into the typed in-memory
     /// Iceberg batch seam.
     pub fn build_iceberg_table_batch(
@@ -694,24 +713,6 @@ impl PackedExportContext {
     ) -> Result<Vec<ResolvedExportTable>, String> {
         load_resolved_export_tables(self.kv_scanner(), self.keyspace_id, self.read_ts, targets)
             .await
-    }
-
-    /// Scan and decode one already-resolved table inside this packed snapshot.
-    pub async fn scan_export_table_rows(
-        &self,
-        table: &ResolvedExportTable,
-    ) -> Result<ExportTableRows, String> {
-        scan_export_table_rows(self.kv_scanner(), self.keyspace_id, self.read_ts, table).await
-    }
-
-    /// Build one resolved table into the current in-memory Iceberg-facing batch
-    /// seam by reusing this context's owned row scan path.
-    pub async fn build_iceberg_table_batch(
-        &self,
-        table: &ResolvedExportTable,
-    ) -> Result<IcebergTableBatch, String> {
-        let rows = self.scan_export_table_rows(table).await?;
-        table.build_iceberg_table_batch(rows)
     }
 }
 
@@ -2526,7 +2527,7 @@ mod tests {
             )]))
             .unwrap();
             let table = resolved.into_iter().next().unwrap();
-            let batch = block_on(ctx.build_iceberg_table_batch(&table)).unwrap();
+            let batch = block_on(table.build_iceberg_table_batch_from(ctx)).unwrap();
             if !batch.rows.is_empty() {
                 return (table, batch);
             }
@@ -3039,7 +3040,7 @@ mod tests {
             ctx.load_resolved_export_tables(&[ExportTableTarget::new("analytics", "orders")]),
         )
         .unwrap();
-        let batch = block_on(ctx.build_iceberg_table_batch(&resolved[0])).unwrap();
+        let batch = block_on(resolved[0].build_iceberg_table_batch_from(&ctx)).unwrap();
 
         assert_eq!(batch.database_name, "Analytics");
         assert_eq!(batch.table_name, "Orders");
@@ -3183,7 +3184,7 @@ mod tests {
             table_name.clone(),
         )]))
         .unwrap();
-        let rows = block_on(ctx.scan_export_table_rows(&resolved[0])).unwrap();
+        let rows = block_on(resolved[0].scan_rows_from(&ctx)).unwrap();
 
         assert_eq!(resolved.len(), 1);
         assert_eq!(resolved[0].database_name, *database_name);
@@ -3226,7 +3227,7 @@ mod tests {
             table_name.clone(),
         )]))
         .unwrap();
-        let batch = block_on(ctx.build_iceberg_table_batch(&resolved[0])).unwrap();
+        let batch = block_on(resolved[0].build_iceberg_table_batch_from(&ctx)).unwrap();
 
         assert_eq!(resolved.len(), 1);
         assert_eq!(batch.database_name, *database_name);
@@ -3321,7 +3322,7 @@ mod tests {
             ctx.load_resolved_export_tables(&[ExportTableTarget::new(database_name, "orders")]),
         )
         .unwrap();
-        let batch = block_on(ctx.build_iceberg_table_batch(&resolved[0])).unwrap();
+        let batch = block_on(resolved[0].build_iceberg_table_batch_from(&ctx)).unwrap();
         let datetime_field = batch
             .fields
             .iter()
@@ -3379,7 +3380,7 @@ mod tests {
             table_name.clone(),
         )]))
         .unwrap();
-        let batch = block_on(ctx.build_iceberg_table_batch(&resolved[0])).unwrap();
+        let batch = block_on(resolved[0].build_iceberg_table_batch_from(&ctx)).unwrap();
         let fresh = batch.with_fresh_field_ids().unwrap();
         let parquet = fresh.encode_parquet_bytes().unwrap();
         let reader = SerializedFileReader::new(parquet.bytes.clone()).unwrap();
@@ -3462,7 +3463,7 @@ mod tests {
             table_name.clone(),
         )]))
         .unwrap();
-        let batch = block_on(ctx.build_iceberg_table_batch(&resolved[0])).unwrap();
+        let batch = block_on(resolved[0].build_iceberg_table_batch_from(&ctx)).unwrap();
         let parquet = batch.encode_parquet_bytes().unwrap();
         let object_key = format!(
             "tmp/packed-to-iceberg/{}/{}/{}.parquet",
@@ -3530,7 +3531,7 @@ mod tests {
             table_name.clone(),
         )]))
         .unwrap();
-        let batch = block_on(ctx.build_iceberg_table_batch(&resolved[0])).unwrap();
+        let batch = block_on(resolved[0].build_iceberg_table_batch_from(&ctx)).unwrap();
         let parquet = batch.encode_parquet_bytes().unwrap();
         let object_key = format!(
             "tmp/packed-to-iceberg/{}/{}/{}.parquet",
@@ -4184,7 +4185,7 @@ mod tests {
             table_name.clone(),
         )]))
         .unwrap();
-        let batch = block_on(ctx.build_iceberg_table_batch(&resolved[0])).unwrap();
+        let batch = block_on(resolved[0].build_iceberg_table_batch_from(&ctx)).unwrap();
         let parquet = batch.encode_parquet_bytes().unwrap();
         let table_object_key = format!(
             "tmp/packed-to-iceberg/{}/{}/{}",
@@ -4303,7 +4304,7 @@ mod tests {
             table_name.clone(),
         )]))
         .unwrap();
-        let batch = block_on(ctx.build_iceberg_table_batch(&resolved[0])).unwrap();
+        let batch = block_on(resolved[0].build_iceberg_table_batch_from(&ctx)).unwrap();
         let fresh = batch.with_fresh_field_ids().unwrap();
         let artifact = batch
             .build_initial_table_metadata_artifact(format!(
@@ -4376,7 +4377,7 @@ mod tests {
             table_name.clone(),
         )]))
         .unwrap();
-        let batch = block_on(ctx.build_iceberg_table_batch(&resolved[0])).unwrap();
+        let batch = block_on(resolved[0].build_iceberg_table_batch_from(&ctx)).unwrap();
         let fresh = batch.with_fresh_field_ids().unwrap();
         let parquet = fresh.encode_parquet_bytes().unwrap();
         let table_object_key = format!(
@@ -4477,7 +4478,7 @@ mod tests {
             table_name.clone(),
         )]))
         .unwrap();
-        let batch = block_on(ctx.build_iceberg_table_batch(&resolved[0])).unwrap();
+        let batch = block_on(resolved[0].build_iceberg_table_batch_from(&ctx)).unwrap();
         let table_object_key = format!(
             "tmp/packed-to-iceberg/{}/{}/{}",
             packed.keyspace_id, resolved[0].database_id, resolved[0].table_info.id,
