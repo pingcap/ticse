@@ -39,6 +39,7 @@ use kvproto::{
     metapb::{Peer, Store},
     raft_serverpb::RegionLocalState,
 };
+use openssl::error;
 use pd_client::PdClient;
 use protobuf::Message;
 use quick_cache::{
@@ -773,6 +774,14 @@ async fn request_snapshot_from_leader(
                     snap_cache_capable_stores.insert(store_id, ());
                 } else if snap_cache_supported {
                     snap_cache_capable_stores.remove(&store_id);
+                    if cache_valid {
+                        warn!(
+                            "{} store does not support snapshot cache but returned cache valid, ignore cache and retry, uri: {}",
+                            tag, uri_str
+                        );
+                        tokio::time::sleep(next_delay).await;
+                        continue;
+                    }
                 }
                 let snap_data = if cache_valid { cache_resp } else { resp };
                 let mut delegate_resp = DelegateResponse::default();
