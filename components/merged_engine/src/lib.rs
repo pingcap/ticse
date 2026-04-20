@@ -2889,7 +2889,6 @@ fn peer_is_stale(
 
 #[derive(Clone, Debug)]
 struct InstallableRegionBootstrap {
-    region_state: RegionLocalState,
     raft_state: RaftState,
     truncated_index: u64,
     shard_meta: ShardMeta,
@@ -2957,7 +2956,6 @@ fn collect_installable_region_bootstrap(
     });
 
     Ok(InstallableRegionBootstrap {
-        region_state: region_state.clone(),
         raft_state,
         truncated_index,
         shard_meta,
@@ -3299,7 +3297,6 @@ mod regions_raft_progress_tests {
     fn test_installable_region_bootstrap_prefers_newer_raft_progress() {
         let region_id = 42;
         let keyspace_id = 1;
-        let region_state = new_region_state(region_id, 1, keyspace_id);
         let shard_meta = new_shard_meta(1, region_id, 1, keyspace_id);
 
         let mut older = new_raft_state(region_id);
@@ -3320,7 +3317,6 @@ mod regions_raft_progress_tests {
             &mut bootstraps,
             region_id,
             InstallableRegionBootstrap {
-                region_state: region_state.clone(),
                 raft_state: older,
                 truncated_index: RAFT_INIT_LOG_INDEX,
                 shard_meta: shard_meta.clone(),
@@ -3331,7 +3327,6 @@ mod regions_raft_progress_tests {
             &mut bootstraps,
             region_id,
             InstallableRegionBootstrap {
-                region_state,
                 raft_state: newer,
                 truncated_index: RAFT_INIT_LOG_INDEX,
                 shard_meta,
