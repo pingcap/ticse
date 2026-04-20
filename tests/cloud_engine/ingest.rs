@@ -384,8 +384,6 @@ fn retry_ingest_until_success(
 /// bottommost level (L3).
 #[test]
 fn test_ingest_without_overlap() {
-    test_util::init_log_for_test();
-
     let test_ctx = setup_test_cluster("test_ingest_without_overlap");
     let cluster = &test_ctx.cluster;
     let nodes = &test_ctx.nodes;
@@ -443,8 +441,6 @@ fn test_ingest_without_overlap() {
 /// T5: Client retries, compaction completes, ingest succeeds.
 #[test]
 fn test_ingest_to_l0_triggers_compaction() {
-    test_util::init_log_for_test();
-
     let test_ctx = setup_test_cluster("test_ingest_to_l0_triggers_compaction");
     let cluster = &test_ctx.cluster;
     let nodes = &test_ctx.nodes;
@@ -547,8 +543,6 @@ fn test_ingest_to_l0_triggers_compaction() {
 /// T4: Verify compaction completed by retrying ingest.
 #[test]
 fn test_concurrent_ingest_trigger_single_compaction() {
-    test_util::init_log_for_test();
-
     let test_ctx = setup_test_cluster("test_concurrent_ingest_trigger_single_compaction");
     let cluster = &test_ctx.cluster;
     let nodes = &test_ctx.nodes;
@@ -640,8 +634,6 @@ fn test_concurrent_ingest_trigger_single_compaction() {
 /// T5: Remove failpoint, compaction succeeds, ingest can proceed.
 #[test]
 fn test_ingest_when_compaction_fails() {
-    test_util::init_log_for_test();
-
     let test_ctx = setup_test_cluster("test_ingest_when_compaction_fails");
     let cluster = &test_ctx.cluster;
     let nodes = &test_ctx.nodes;
@@ -790,8 +782,6 @@ fn test_ingest_when_compaction_fails() {
 /// This scenario CAN happen. Overlap detection prevents the race.
 #[test]
 fn test_ingest_compaction_race_when_ingest_apply_first() {
-    test_util::init_log_for_test();
-
     let test_ctx = setup_test_cluster("test_ingest_compaction_race_when_ingest_apply_first");
     let cluster = &test_ctx.cluster;
     let nodes = &test_ctx.nodes;

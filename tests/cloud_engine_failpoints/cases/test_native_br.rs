@@ -58,7 +58,6 @@ use crate::cases::{i_to_keyspace_key, new_security_config, random_value};
 
 #[test]
 fn test_backup_on_scaling_up() {
-    test_util::init_log_for_test();
     const KEYSPACE_ID: u32 = 1;
     const DATA_LEN: usize = 100;
     const VALUE_SIZE: usize = 64;
@@ -237,7 +236,6 @@ fn test_backup_on_scaling_up() {
 
 #[test]
 fn test_restore_on_disk_full() {
-    test_util::init_log_for_test();
     const KEYSPACE_ID: u32 = 1;
     const DATA_LEN: usize = 10;
     const VALUE_SIZE: usize = 64;
@@ -342,7 +340,6 @@ fn test_restore_on_disk_full() {
 
 #[rstest::rstest]
 fn test_native_br_service(#[values(true, false)] use_api_v1x: bool) {
-    test_util::init_log_for_test();
     const KEYSPACE_A_ID: u32 = 1;
     const KEYSPACE_B_ID: u32 = 42;
     const DATA_LEN: usize = 100;
@@ -574,7 +571,7 @@ fn test_native_br_service_x(
     #[case] use_lightweight_backup_api: bool,
 ) {
     native_br::common::step_to_stdout();
-    test_util::init_log_for_test();
+
     const KEYSPACE_ID: u32 = 1;
     const DATA_LEN: usize = 100;
     const VALUE_SIZE: usize = 64;
@@ -772,7 +769,6 @@ fn test_native_br_service_x(
 
 #[test]
 fn test_backup_pessimistic_lock() {
-    test_util::init_log_for_test();
     const KEYSPACE_ID: u32 = 1;
     const DATA_LEN: usize = 100;
     const VALUE_SIZE: usize = 64;
@@ -786,7 +782,6 @@ fn test_backup_pessimistic_lock() {
     let mut cluster = ServerCluster::new(nodes.clone(), |_, conf: &mut TikvConfig| {
         conf.dfs = dfs_config.clone();
         conf.rfengine.lightweight_backup = true;
-        conf.raft_store.allow_remove_leader = true;
     });
     cluster.wait_region_replicated_ext(&[], 2, true);
 
@@ -940,7 +935,6 @@ fn test_backup_pessimistic_lock() {
 #[case(TxnWriteMethod::Normal)]
 #[case::txn_file(TxnWriteMethod::FileBased)]
 fn test_check_backup_ts(#[case] write_method: TxnWriteMethod) {
-    test_util::init_log_for_test();
     const KEYSPACE_ID: u32 = 1;
     const DATA_LEN: usize = 10;
     const VALUE_SIZE: usize = 64;
@@ -1122,7 +1116,6 @@ fn test_check_backup_ts(#[case] write_method: TxnWriteMethod) {
 
 #[test]
 fn test_check_backup_ts_with_async_commit() {
-    test_util::init_log_for_test();
     const KEYSPACE_ID: u32 = 1;
     const DATA_LEN: usize = 10;
     const VALUE_SIZE: usize = 64;

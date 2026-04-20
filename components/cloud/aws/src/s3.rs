@@ -1058,10 +1058,9 @@ mod tests {
     }
 
     #[tokio::test]
-    #[cfg(FALSE)]
-    // FIXME: enable this (or move this to an integration test) if we've got a
-    // reliable way to test s3 (aws test_util requires custom logic to verify the
-    // body stream which itself can have bug)
+    #[ignore = "enable this (or move this to an integration test) if we've got a
+    reliable way to test s3 (aws test_util requires custom logic to verify the
+    body stream which itself can have bug)"]
     async fn test_real_s3_storage() {
         use tikv_util::time::Limiter;
 

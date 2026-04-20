@@ -975,8 +975,6 @@ mod tests {
 
     #[test]
     fn test_oss_basic() {
-        test_util::init_log_for_test();
-
         let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test");
         oss.set_max_write_bytes_per_sec(TEST_DATA_SIZE * TEST_COUNT / 2);
         oss.set_max_read_bytes_per_sec(TEST_DATA_SIZE * TEST_COUNT / 2);
@@ -1078,8 +1076,6 @@ mod tests {
 
     #[test]
     fn test_oss_as_if_date_and_expire() {
-        test_util::init_log_for_test();
-
         let base_dir = tempfile::Builder::new()
             .prefix("test_oss_as_if_date_")
             .tempdir()
@@ -1152,8 +1148,6 @@ mod tests {
 
     #[test]
     fn test_oss_shutdown() {
-        test_util::init_log_for_test();
-
         let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test");
         let s3fs = new_dfs_from_config(dfs_config);
         let runtime = s3fs.get_runtime();
@@ -1202,8 +1196,6 @@ mod tests {
 
     #[test]
     fn test_oss_retain_file() {
-        test_util::init_log_for_test();
-
         let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test");
         let s3fs = new_dfs_from_config(dfs_config);
 
@@ -1239,8 +1231,6 @@ mod tests {
 
     #[test]
     fn test_oss_list_objects() {
-        test_util::init_log_for_test();
-
         let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test");
         let s3fs = new_dfs_from_config(dfs_config);
 
@@ -1362,8 +1352,6 @@ mod tests {
     fn test_oss_get_object() {
         const OBJECT_SIZE: usize = 64 * 1024;
 
-        test_util::init_log_for_test();
-
         let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test");
         oss.set_max_read_bytes_per_sec(48 * 1024);
         oss.set_max_write_bytes_per_sec(16 * 1024);
@@ -1444,8 +1432,6 @@ mod tests {
     fn test_oss_read_only() {
         const OBJECT_SIZE: usize = 64 * 1024;
 
-        test_util::init_log_for_test();
-
         let (_temp_dir, mut oss, mut dfs_config) = prepare_dfs("test");
         let s3fs = new_dfs_from_config(dfs_config.clone());
 
@@ -1490,8 +1476,6 @@ mod tests {
     /// T3: Verify data integrity
     #[test]
     fn test_oss_retry_exponential_backoff() {
-        test_util::init_log_for_test();
-
         let base_dir = tempfile::Builder::new()
             .prefix("test_oss_exp_backoff_")
             .tempdir()

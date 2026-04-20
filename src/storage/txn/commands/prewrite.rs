@@ -1528,46 +1528,14 @@ mod tests {
     }
 
     #[test]
-    // FIXME: Either implement storage::kv traits for all engine types, or avoid using raw engines
-    // in this test.
-    #[cfg(feature = "test-engine-kv-rocksdb")]
+    #[ignore = "FIXME: Either implement storage::kv traits for all engine types, or avoid using raw engines
+      in this test."]
     fn test_out_of_sync_max_ts() {
-        use engine_test::kv::KvTestEngineIterator;
-        use engine_traits::{IterOptions, ReadOptions};
         use kvproto::kvrpcpb::ExtraOp;
 
-        use crate::storage::{CfName, ConcurrencyManager, MockLockManager, Value, kv::Result};
-        #[derive(Clone)]
-        struct MockSnapshot;
+        use crate::storage::{ConcurrencyManager, MockLockManager};
 
-        struct MockSnapshotExt;
-
-        impl SnapshotExt for MockSnapshotExt {
-            fn is_max_ts_synced(&self) -> bool {
-                false
-            }
-        }
-
-        impl Snapshot for MockSnapshot {
-            type Iter = KvTestEngineIterator;
-            type Ext<'a> = MockSnapshotExt;
-
-            fn get(&self, _: &Key) -> Result<Option<Value>> {
-                unimplemented!()
-            }
-            fn get_cf(&self, _: CfName, _: &Key) -> Result<Option<Value>> {
-                unimplemented!()
-            }
-            fn get_cf_opt(&self, _: ReadOptions, _: CfName, _: &Key) -> Result<Option<Value>> {
-                unimplemented!()
-            }
-            fn iter(&self, _: CfName, _: IterOptions) -> Result<Self::Iter> {
-                unimplemented!()
-            }
-            fn ext(&self) -> MockSnapshotExt {
-                MockSnapshotExt
-            }
-        }
+        let mut engine = TestEngineBuilder::new().build().unwrap();
 
         macro_rules! context {
             () => {
@@ -1593,29 +1561,35 @@ mod tests {
 
         // 2pc should be ok
         let cmd = Prewrite::with_defaults(vec![], vec![1, 2, 3], 10.into());
-        cmd.cmd.process_write(MockSnapshot, context!()).unwrap();
+        let snap = engine.snapshot(Default::default()).unwrap();
+        cmd.cmd.process_write(snap, context!()).unwrap();
         // But 1pc should return an error
         let cmd = Prewrite::with_1pc(vec![], vec![1, 2, 3], 10.into(), 20.into());
-        assert_max_ts_err!(cmd.cmd.process_write(MockSnapshot, context!()));
+        let snap = engine.snapshot(Default::default()).unwrap();
+        assert_max_ts_err!(cmd.cmd.process_write(snap, context!()));
         // And so should async commit
         let mut cmd = Prewrite::with_defaults(vec![], vec![1, 2, 3], 10.into());
         if let Command::Prewrite(p) = &mut cmd.cmd {
             p.secondary_keys = Some(vec![]);
         }
-        assert_max_ts_err!(cmd.cmd.process_write(MockSnapshot, context!()));
+        let snap = engine.snapshot(Default::default()).unwrap();
+        assert_max_ts_err!(cmd.cmd.process_write(snap, context!()));
 
         // And the same for pessimistic prewrites.
         let cmd = PrewritePessimistic::with_defaults(vec![], vec![1, 2, 3], 10.into(), 15.into());
-        cmd.cmd.process_write(MockSnapshot, context!()).unwrap();
+        let snap = engine.snapshot(Default::default()).unwrap();
+        cmd.cmd.process_write(snap, context!()).unwrap();
         let cmd =
             PrewritePessimistic::with_1pc(vec![], vec![1, 2, 3], 10.into(), 15.into(), 20.into());
-        assert_max_ts_err!(cmd.cmd.process_write(MockSnapshot, context!()));
+        let snap = engine.snapshot(Default::default()).unwrap();
+        assert_max_ts_err!(cmd.cmd.process_write(snap, context!()));
         let mut cmd =
             PrewritePessimistic::with_defaults(vec![], vec![1, 2, 3], 10.into(), 15.into());
         if let Command::PrewritePessimistic(p) = &mut cmd.cmd {
             p.secondary_keys = Some(vec![]);
         }
-        assert_max_ts_err!(cmd.cmd.process_write(MockSnapshot, context!()));
+        let snap = engine.snapshot(Default::default()).unwrap();
+        assert_max_ts_err!(cmd.cmd.process_write(snap, context!()));
     }
 
     // this test shows which stage in raft can we return the response

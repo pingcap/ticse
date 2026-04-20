@@ -45,7 +45,6 @@ const KEYSPACE_ID: u32 = 10;
 
 #[test]
 fn test_txn_file_commands() {
-    test_util::init_log_for_test();
     let mut cluster = ServerCluster::new(alloc_node_id_vec(3), |_, _| {});
     cluster.wait_region_replicated(&[], 3);
     let dfs = cluster.get_dfs().unwrap();
@@ -448,7 +447,6 @@ fn test_txn_file_basic_impl(
 
 #[test]
 fn test_txn_file_split_merge() {
-    test_util::init_log_for_test();
     let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test");
 
     let node_ids = alloc_node_id_vec(NODES_COUNT);
@@ -1035,7 +1033,6 @@ fn test_txn_file_abnormal_impl(data_count: usize, use_txn_file: bool) {
 
 #[test]
 fn test_txn_file_move_down() {
-    test_util::init_log_for_test();
     let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test");
     let node_ids = alloc_node_id_vec(NODES_COUNT);
     let first_node = node_ids[0];
@@ -1095,8 +1092,6 @@ fn test_txn_file_move_down() {
 
 #[test]
 fn test_txn_file_merge() {
-    test_util::init_log_for_test();
-
     let cases = vec![
         vec![1..2, 3..5, 0..1, 2..3],
         vec![1..3, 2..4, 3..5, 0..2],
@@ -1199,7 +1194,6 @@ fn test_txn_file_merge_impl(ranges: Vec<Range<usize>>) {
 // See https://github.com/tidbcloud/cloud-storage-engine/issues/1800.
 #[test]
 fn test_commit_primary_region() {
-    test_util::init_log_for_test();
     let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test");
 
     let node_ids = alloc_node_id_vec(NODES_COUNT);
