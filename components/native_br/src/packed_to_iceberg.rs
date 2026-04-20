@@ -111,6 +111,21 @@ impl ResolvedExportTable {
         scan_export_table_rows(ctx.kv_scanner(), ctx.keyspace_id, ctx.read_ts, self).await
     }
 
+    /// Derive this table's relative object-store root under one caller-chosen
+    /// warehouse/object-key prefix.
+    pub fn table_object_key_under(
+        &self,
+        warehouse_root_object_key: impl AsRef<str>,
+    ) -> Result<String, String> {
+        relative_object_key_child(
+            warehouse_root_object_key.as_ref(),
+            &[
+                &self.database_name.to_lowercase(),
+                &self.table_info.name.o.to_lowercase(),
+            ],
+        )
+    }
+
     /// Scan and decode this table from one packed export context, then turn
     /// the result into the typed in-memory Iceberg batch seam.
     pub async fn build_iceberg_table_batch_from(
@@ -137,6 +152,23 @@ impl ResolvedExportTable {
             .await?
             .publish_initial_table_to_s3_dfs(dfs, table_object_key)
             .await
+    }
+
+    /// Scan, decode, batch, derive this table's child object-key root beneath
+    /// one warehouse/object-key prefix, then publish the brand-new Iceberg
+    /// table there.
+    pub async fn publish_initial_table_under_s3_dfs_from(
+        &self,
+        ctx: &PackedExportContext,
+        dfs: &dyn Dfs,
+        warehouse_root_object_key: impl AsRef<str>,
+    ) -> Result<IcebergMetadataFileFacts, String> {
+        self.publish_initial_table_to_s3_dfs_from(
+            ctx,
+            dfs,
+            self.table_object_key_under(warehouse_root_object_key)?,
+        )
+        .await
     }
 
     /// Turn decoded rows for this resolved table into the typed in-memory
@@ -1089,6 +1121,43 @@ fn ensure_compatible_iceberg_publish_batch(
         ));
     }
     Ok(())
+}
+
+fn relative_object_key_child(
+    root_object_key: &str,
+    child_segments: &[&str],
+) -> Result<String, String> {
+    if root_object_key.is_empty() {
+        return Err("cannot derive child object key under empty root".to_owned());
+    }
+    if root_object_key.starts_with('/') || root_object_key.ends_with('/') {
+        return Err(format!(
+            "cannot derive child object key from non-relative root {root_object_key}"
+        ));
+    }
+    if root_object_key
+        .split('/')
+        .chain(child_segments.iter().copied())
+        .any(|segment| segment.is_empty())
+    {
+        return Err(format!(
+            "cannot derive child object key from non-normalized root {root_object_key}"
+        ));
+    }
+
+    let mut object_key = String::with_capacity(
+        root_object_key.len()
+            + child_segments
+                .iter()
+                .map(|segment| segment.len() + 1)
+                .sum::<usize>(),
+    );
+    object_key.push_str(root_object_key);
+    for segment in child_segments {
+        object_key.push('/');
+        object_key.push_str(segment);
+    }
+    Ok(object_key)
 }
 
 fn iceberg_s3_location(storage_name: &str, object_key: &str) -> Result<String, String> {
@@ -3060,12 +3129,9 @@ mod tests {
         .unwrap();
         let batch = block_on(resolved[0].build_iceberg_table_batch_from(&ctx)).unwrap();
         let dfs = MockObjectDfs::new();
-        let published = block_on(resolved[0].publish_initial_table_to_s3_dfs_from(
-            &ctx,
-            &dfs,
-            "warehouse/analytics/orders",
-        ))
-        .unwrap();
+        let published =
+            block_on(resolved[0].publish_initial_table_under_s3_dfs_from(&ctx, &dfs, "warehouse"))
+                .unwrap();
 
         assert_eq!(batch.database_name, "Analytics");
         assert_eq!(batch.table_name, "Orders");
@@ -3102,6 +3168,27 @@ mod tests {
             published.metadata_location,
             format!("s3://mock-bucket/{}", published.object_key)
         );
+    }
+
+    #[test]
+    fn resolved_table_object_key_under_appends_normalized_names() {
+        let table = ResolvedExportTable {
+            database_id: 7,
+            database_name: "Analytics".to_owned(),
+            table_info: test_named_table(
+                42,
+                "Orders",
+                vec![test_column(1, 0, "id", FieldTypeTp::LongLong, 0)],
+            ),
+        };
+
+        assert_eq!(
+            table.table_object_key_under("warehouse/exports").unwrap(),
+            "warehouse/exports/analytics/orders"
+        );
+        table
+            .table_object_key_under("warehouse//exports")
+            .unwrap_err();
     }
 
     #[test]
@@ -3362,16 +3449,13 @@ mod tests {
             .iter()
             .find(|field| field.name.eq_ignore_ascii_case("o_entry_d"))
             .unwrap();
-        let table_object_key = format!(
-            "tmp/packed-to-iceberg-datetime/{}/{}/{}",
-            packed.keyspace_id, resolved[0].database_id, resolved[0].table_info.id,
-        );
+        let warehouse_root = format!("tmp/packed-to-iceberg-datetime/{}", packed.keyspace_id);
         let facts = dfs
             .get_runtime()
-            .block_on(resolved[0].publish_initial_table_to_s3_dfs_from(
+            .block_on(resolved[0].publish_initial_table_under_s3_dfs_from(
                 &ctx,
                 dfs.as_ref(),
-                &table_object_key,
+                &warehouse_root,
             ))
             .unwrap();
 
