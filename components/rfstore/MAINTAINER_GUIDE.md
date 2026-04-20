@@ -721,6 +721,10 @@ Split flow (high level).
 - Txn file locks are checked to prevent unsafe splitting.
 - A split proposal carries a change set to update shard metadata.
 - Preprocess updates `preprocessed_region` and `ShardMeta` for new shards.
+- In `PreprocessScene::MergedEngine`, if child peer metadata is intentionally
+  skipped because a newer local child already exists, rfstore records that
+  child shard ID in a small `ApplyMsg::PendingSplit.skip_new_shard_ids` list so
+  kvengine replay will not materialize a stale child shard.
 - Apply creates new regions and sends `ExecResult::SplitRegion`.
 - Store FSM updates `RegionMap` and registers new peers.
 
