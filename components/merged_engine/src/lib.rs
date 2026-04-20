@@ -2477,19 +2477,6 @@ impl MergedEngine {
         let Some(bootstrap) = self.installable_region_bootstraps.remove(&region_id) else {
             return Ok(false);
         };
-        if peer_is_skippable(&bootstrap.region_state) {
-            return Err(Error::Other(box_err!(
-                "{} install_installable_region_bootstrap: bootstrap became skippable",
-                self.get_region_tag(
-                    region_id,
-                    bootstrap
-                        .region_state
-                        .get_region()
-                        .get_region_epoch()
-                        .get_version(),
-                )
-            )));
-        }
         let keyspace_id = bootstrap.shard_meta.range.keyspace_id;
         write_engine_meta(ctx.raft_wb, region_id, &bootstrap.shard_meta);
         for (k, v) in &bootstrap.peer_states {
@@ -2511,7 +2498,6 @@ impl MergedEngine {
             bootstrap.raft_state.get_last_preprocessed_index(),
         );
         progress.update_commit_index(bootstrap.raft_state.get_commit());
-        progress.update_last_index(bootstrap.raft_state.get_last_index());
         self.newly_bootstrapped_regions.push(region_id);
         Ok(true)
     }
