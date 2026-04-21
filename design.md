@@ -6,6 +6,8 @@ Add `POST /unsafe_recover/clear` to the replication worker admin surface so oper
 
 This feature is intentionally different from the normal TiKV status-server `unsafe_recover` flow in `components/cloud_server/src/status_server/mod.rs:1307`. On a normal TiKV node, `unsafe_recover` rewrites the local peer into an empty snapshot and keeps the peer alive. In replication worker, the local store is a synthetic replay store (`merged_engine`), so the correct behavior is to **destroy local replay state** for the target regions, not to synthesize a new empty peer.
 
+After a successful clear, the local merged rfengine peer is truncated to `TRUNCATE_ALL_INDEX` and the downstream kvengine shard (and related in-memory replay state) is removed. This is intentionally a destructive, local cleanup operation: cleared regions are expected to remain permanently absent from this replication worker instance under the current store-filtering configuration. Replaying those regions again requires rebuilding the local state (for example, by bootstrapping a fresh replication worker state from backup).
+
 The destroy path must be guarded by two checks:
 
 1. Every upstream peer store of every target region must already be skipped by replication-worker WAL selection.
@@ -53,6 +55,9 @@ Relevant existing code:
 
 5. The current cloud-worker HTTP router does not expose `/unsafe_recover/...` to replication worker.
    It only forwards paths beginning with `/cdc` (`components/cloud_worker/src/server.rs:179`).
+
+6. Delayed-destroy is driven by dependency removal, not by time.
+   In normal replay, when a dependent edge is removed, `MergedEngine::remove_dependents()` may move a previously delayed tombstone parent from `delay_destroy_regions` back into the destroy set (`components/merged_engine/src/lib.rs:1904-1912`). Unsafe clear must replicate this behavior when it removes dependency edges; otherwise delayed tombstone parents can remain stuck forever.
 
 ## Problem Statement
 
@@ -175,7 +180,7 @@ CdcMsg::UnsafeRecoverClear {
 }
 ```
 
-`Vec<u64>` is the requested region set after local target resolution and sorting. In dry-run mode it is the validated request set. In live mode it is the explicit operator request that passed validation.
+`Vec<u64>` in the callback is the explicit operator target region set after local resolution, sorting, and validation. In dry-run mode it is the validated target set. In live mode it is the same explicit target set (operators should not be surprised by additional regions in the response).
 
 The scheduler should always return JSON with `success` and `dry_run`.
 
@@ -234,6 +239,8 @@ The handler can use `self.runtime.block_on(...)` for upstream-PD lookups because
 - the operation is low-frequency and operator-triggered;
 - keeping the flow synchronous avoids introducing a second admin-task pipeline.
 
+Operational note: this handler runs on the replication worker main loop thread, so it will temporarily stall CDC event handling and resolved-ts emission while it runs. Keyspace-wide requests (many regions) can also be slow due to upstream-PD lookups and observer flush, so operators should prefer `region_id` over `keyspace_id` when possible.
+
 The handler flow should be:
 
 1. resolve local requested regions;
@@ -244,6 +251,8 @@ The handler flow should be:
 6. call `merged_engine.unsafe_recover_execute_clear_regions(&requested_regions)`;
 7. remove CDC delegates and local caches for every region actually destroyed by execute;
 8. return `requested_regions`.
+
+Note: execute may destroy additional delayed tombstone parents as an internal side effect when the last dependency edge is removed. This should be logged at `info!` level, but it should not change the HTTP response shape or the returned `region_ids`.
 
 The handler should also emit `info!` logs for troubleshooting at every major step in this flow.
 That includes:
@@ -404,8 +413,11 @@ It is not acceptable for admin clear because:
 For every requested region:
 
 - read its current dependents with `self.raft.with_dependents(region_id, ...)`;
-- require every dependent to also be present in `requested_regions`;
+- ignore dependents that are already tombstoned locally (`self.raft.get_truncated_index(dependent_id) == Some(TRUNCATE_ALL_INDEX)`), since they are already destroyed and no longer require parent logs;
+- require every remaining dependent to also be present in `requested_regions`;
 - otherwise fail the whole request and return the missing dependent ids to the operator.
+
+Note: in merged_engine the merged peer ID equals the region ID (peer_id == region_id), so `get_truncated_index(dependent_id)` is the correct tombstone check for a dependent region.
 
 #### Check algorithm
 
@@ -415,7 +427,7 @@ The dependency check is intentionally simple and local to the explicit operator 
 2. Build `requested_set` from that list.
 3. For each region in `requested_regions`:
    - read its current dependents with `self.raft.with_dependents(region_id, ...)`;
-   - compute `missing_dependents = current_dependents - requested_set`;
+   - compute `missing_dependents = { d in current_dependents | d not in requested_set and d not tombstoned }`;
    - if `missing_dependents` is non-empty, fail with a reason that includes:
      - the requested region id
      - the missing dependent region ids
@@ -443,11 +455,34 @@ This copied destroy flow should be implemented in
 `components/merged_engine/src/unsafe_recover.rs`, alongside the validation
 method, so all admin-only clear behavior stays in one place.
 
+Unlike `destroy_regions()`, this admin execute path must **not** delay requested
+regions into `delay_destroy_regions` based on `has_dependents()`. The explicit
+dependency check already ensures the operator request is self-contained, so the
+requested set must be cleared synchronously in this call (and optionally
+additional delayed tombstone parents that become destroyable while removing
+dependency edges).
+
+Destroy ordering should be dependents-first (children before parents) to avoid
+transient broken states if the process exits partway through a multi-region
+clear. The simplest implementation is to process a work queue and postpone any
+region that still has a non-tombstoned dependent in the requested set that has
+not been cleared yet; repeat until the queue drains (or return an error if no
+progress is possible, which should not happen after validation).
+
+Parent identification: use the current merged shard meta (engine meta) for the region to read `ShardMeta.parent.id` (if any). This is the reverse edge needed to clean rfengine dependents (`parent -> child`) when the child is forcibly cleared.
+
+Write-batch keyspace ID: the rfengine write-batch APIs require a `keyspace_id` for state keys and log truncation. For each region being destroyed, derive `keyspace_id` from local merged state:
+
+- if the region is being destroyed because it was previously delayed (`delay_destroy_regions`), reuse and remove the stored `keyspace_id` from `delay_destroy_regions`;
+- otherwise, use `RegionProgress.keyspace_id` (populated from region start key in `update_wal`).
+
+If `keyspace_id` cannot be determined for a region, the operation must fail before writing any destructive rfengine batch for that region.
+
 For each region being destroyed:
 
-1. If the region has a parent, call `self.raft.remove_dependent(parent_id, region_id)`.
-2. If that parent is already in the current destroy region list, continue.
-3. Otherwise, insert the parent into `ctx.destroyed_regions` so the normal delayed-destroy machinery can reevaluate it.
+1. If the region has a parent, call `remaining = self.raft.remove_dependent(parent_id, region_id)`.
+2. If `remaining == 0` and the parent is currently in `delay_destroy_regions` (already tombstoned, previously delayed), remove it from `delay_destroy_regions` and insert it into the local destroy queue (`ctx.destroyed_regions`) so the same destroy loop can clear it in this operation. Emit an `info!` log that includes the parent id and the cleared child id. This matches the existing `MergedEngine::remove_dependents()` behavior (`components/merged_engine/src/lib.rs:1904-1912`), but keeps the side effect operator-transparent.
+3. Do not destroy parents that are not already in `delay_destroy_regions`. Removing the edge is sufficient to re-enable normal truncation, and destroying a live parent would be incorrect.
 4. Remove any `delay_destroy_regions` entry for the region.
 5. Clear all peer-state keys in rfengine.
 6. Truncate raft log to `TRUNCATE_ALL_INDEX`.
@@ -634,10 +669,10 @@ Add focused tests in `components/merged_engine/src/unsafe_recover.rs` for:
 2. Parent and child clear together passes the dependency check.
 3. The dependency check is read-only and does not mutate replay state or manifest contents.
 4. Executing a clear removes the dependency edge from the parent.
-5. Executing a clear requeues a parent through `ctx.destroyed_regions` when the parent is not already in the current destroy list.
+5. Executing a clear destroys an unblocked delayed tombstone parent (present in `delay_destroy_regions`) when its last dependent is cleared, and does not destroy a parent that is not in `delay_destroy_regions`.
 6. Execute removes stale replay state:
    - region removed from `updated_regions`
-   - region entries disappear from manifest uncommitted entries
+   - region has no uncommitted entries in the manifest (entry count is 0)
    - persist progress is `TRUNCATE_ALL_INDEX`
 
 ### Replication-worker integration tests
@@ -679,7 +714,13 @@ Recommended cases:
    - clear only the parent -> reject
    - clear both -> succeed
 
-7. Keyspace clear after moving all peers outside the included store group
+7. Keyspace clear atomicity
+    - choose a keyspace with multiple regions (split)
+    - move some regions fully onto skipped stores, but keep at least one region with an upstream peer on a non-skipped store
+    - call `/unsafe_recover/clear?keyspace_id=...`
+    - verify the request fails and no local shards are removed (all-or-nothing)
+
+8. Keyspace clear after moving all peers outside the included store group
    - start 6 nodes and split them into group 0 (nodes 0-2) and group 1 (nodes 3-5)
    - move all regions to group 0
    - create a keyspace and write initial data
