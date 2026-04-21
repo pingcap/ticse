@@ -16,8 +16,8 @@ use kvproto::{
     metapb,
     pdpb::CheckPolicy,
     raft_cmdpb::{
-        AdminCmdType, AdminRequest, CmdType, CommitMergeRequest, PrepareMergeRequest,
-        RaftCmdRequest, Request,
+        AdminCmdType, AdminRequest, BatchSplitRequest, CmdType, CommitMergeRequest,
+        PrepareMergeRequest, RaftCmdRequest, Request, SplitRequest,
     },
     raft_serverpb::{PeerState, RaftMessage, RegionLocalState},
 };
@@ -86,6 +86,41 @@ fn build_restore_shard_entry(
 
     let mut req = RaftCmdRequest::default();
     req.set_custom_request(builder.build());
+
+    let mut entry = Entry::default();
+    entry.set_entry_type(EntryType::EntryNormal);
+    entry.set_term(term);
+    entry.set_index(index);
+    entry.set_context(ProposalContext::PRE_PROCESS.to_vec().into());
+    entry.set_data(req.write_to_bytes().unwrap().into());
+    entry
+}
+
+fn build_batch_split_entry(
+    region: &metapb::Region,
+    split_key: Vec<u8>,
+    new_region_id: u64,
+    new_peer_ids: Vec<u64>,
+    index: u64,
+    term: u64,
+) -> Entry {
+    let mut split_req = SplitRequest::default();
+    split_req.set_split_key(split_key);
+    split_req.set_new_region_id(new_region_id);
+    split_req.set_new_peer_ids(new_peer_ids);
+    split_req.set_right_derive(true);
+
+    let mut batch_split_req = BatchSplitRequest::default();
+    batch_split_req.mut_requests().push(split_req);
+
+    let mut admin_req = AdminRequest::default();
+    admin_req.set_cmd_type(AdminCmdType::BatchSplit);
+    admin_req.set_splits(batch_split_req);
+
+    let mut req = RaftCmdRequest::default();
+    req.mut_header()
+        .set_region_epoch(region.get_region_epoch().clone());
+    req.set_admin_request(admin_req);
 
     let mut entry = Entry::default();
     entry.set_entry_type(EntryType::EntryNormal);
@@ -1484,6 +1519,127 @@ fn test_preprocess_restore_shard_respects_scene() {
                 );
             }
             (_, other) => panic!("{} unexpected preprocess result: {:?}", case_name, other),
+        }
+    }
+
+    set_properties(Some(GroupProperties::default()));
+    mark_shutdown();
+}
+
+#[test]
+fn test_preprocess_pending_split_records_skip_child_ids_only_for_merged_engine() {
+    ::test_util::init_log_for_test();
+    set_properties(Some(GroupProperties::default()));
+
+    let cases = [
+        ("online", false),
+        ("merged_engine_without_router", true),
+        ("merged_engine_with_router", true),
+    ];
+
+    for (case_name, expect_skip_ids) in cases {
+        let (mut fsm, raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
+        let region = fsm.peer.region().clone();
+        let store_id = fsm.peer.peer.get_store_id();
+        let entry_index = fsm.peer.get_store().snapshot_index() + 1;
+        let entry_term = 7;
+        let split_key = tikv_util::codec::bytes::encode_bytes(b"k50000");
+        let entry = build_batch_split_entry(
+            &region,
+            split_key,
+            1000,
+            vec![1001, 1002, 1003],
+            entry_index,
+            entry_term,
+        );
+        let req = get_preprocess_cmd(&entry).unwrap();
+        let child_region =
+            split_gen_new_region_metas(store_id, &region, req.get_admin_request().get_splits())
+                .unwrap()
+                .into_iter()
+                .find(|region| region.get_id() == 1000)
+                .unwrap();
+        let child_peer_id = get_peer_id_by_store_id(&child_region, store_id).unwrap();
+
+        let raft = raft_ctx.global.engines.raft.clone();
+        let kv = raft_ctx.global.engines.kv.clone();
+        let router = raft_ctx.global.router.clone();
+        let mut preexisting_state_wb = rfengine::WriteBatch::new();
+        write_peer_state(
+            &mut preexisting_state_wb,
+            child_peer_id,
+            &child_region,
+            PeerState::Normal,
+            None,
+        );
+        raft.write(preexisting_state_wb).unwrap();
+
+        let mut raft_wb = rfengine::WriteBatch::new();
+        let mut remove_dependents = Vec::new();
+        let mut apply_msgs = ApplyMsgs::default();
+        let cfg = Config::default();
+        let mut destroying = HashSet::default();
+        let scene = match case_name {
+            "online" => PreprocessScene::Online {
+                kv: &kv,
+                router: &router,
+            },
+            "merged_engine_without_router" => PreprocessScene::MergedEngine { router: None },
+            "merged_engine_with_router" => PreprocessScene::MergedEngine {
+                router: Some(&router),
+            },
+            _ => unreachable!("unknown case: {}", case_name),
+        };
+        let mut ctx = PreprocessContext {
+            store_id,
+            raft: &raft,
+            raft_wb: &mut raft_wb,
+            remove_dependents: &mut remove_dependents,
+            apply_msgs: &mut apply_msgs,
+            cfg: &cfg,
+            destroying: &mut destroying,
+            scene,
+        };
+
+        let mut preprocess_ref = PreprocessRef::from_peer(&mut fsm.peer);
+        let result = preprocess_ref.preprocess_committed_entry(&mut ctx, &entry);
+        assert!(
+            matches!(result, PreprocessResult::Ok),
+            "{} unexpected preprocess result: {:?}",
+            case_name,
+            result
+        );
+        assert_eq!(ctx.apply_msgs.len(), 1, "{case_name}");
+        assert!(
+            ctx.raft_wb.get_latest_peer_state(child_peer_id).is_none(),
+            "{}",
+            case_name
+        );
+        assert!(
+            ctx.raft_wb
+                .get_state(child_peer_id, rfengine::KV_ENGINE_META_KEY)
+                .is_none(),
+            "{}",
+            case_name
+        );
+
+        match ctx.apply_msgs.msgs.pop() {
+            Some(ApplyMsg::PendingSplit(pending_split)) => {
+                assert_eq!(pending_split.cs.get_sequence(), entry_index, "{case_name}");
+                assert_eq!(
+                    pending_split.skip_new_shard_ids.len(),
+                    expect_skip_ids as usize,
+                    "{case_name}"
+                );
+                assert_eq!(
+                    pending_split
+                        .skip_new_shard_ids
+                        .contains(&child_region.get_id()),
+                    expect_skip_ids,
+                    "{case_name}"
+                );
+            }
+            other => panic!("{} unexpected apply msg: {:?}", case_name, other),
         }
     }
 
