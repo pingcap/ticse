@@ -426,6 +426,12 @@ impl ReplicationWorker {
         self.merged_engine.kv.clone()
     }
 
+    /// Returns downstream raft engine for test-only dependency injection.
+    #[cfg(feature = "testexport")]
+    pub fn test_raft_engine(&self) -> rfengine::RfEngine {
+        self.merged_engine.get_raft()
+    }
+
     pub fn run(&mut self) {
         let _enter = self.runtime.enter();
         info!("replication worker started");
