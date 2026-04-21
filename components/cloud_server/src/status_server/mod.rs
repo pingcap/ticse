@@ -1832,6 +1832,7 @@ impl StatusServer {
             } => {
                 encryption_meta::derive_switch_cmek(
                     existing_meta,
+                    request.keyspace_id,
                     cmek_id,
                     vendor,
                     region,

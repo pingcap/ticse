@@ -239,6 +239,7 @@ pub async fn derive_enable_cmek(
 
 pub async fn derive_switch_cmek(
     existing_meta: Option<kvenginepb::EncryptionMeta>,
+    keyspace_id: u32,
     cmek_id: String,
     vendor: String,
     region: Option<String>,
@@ -248,6 +249,9 @@ pub async fn derive_switch_cmek(
 ) -> Result<DeriveResult, DeriveError> {
     let mut meta = existing_meta
         .ok_or_else(|| DeriveError::NotFound("encryption meta not found in shard".into()))?;
+    // The shard range has already been validated against the request keyspace,
+    // so the generated meta should always follow the request keyspace_id.
+    meta.keyspace_id = keyspace_id;
     if !meta.has_master_key() {
         return Err(DeriveError::Internal(
             "existing encryption meta missing master_key".into(),

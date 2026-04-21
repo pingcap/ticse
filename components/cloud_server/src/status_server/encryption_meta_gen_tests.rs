@@ -329,6 +329,7 @@ fn test_switch_cmek_meta_missing_does_not_allocate_tso() {
 
     let err = match block_on(encryption_meta::derive_switch_cmek(
         None,
+        9,
         "test-cmek-key-2".to_string(),
         "test".to_string(),
         Some("us-east-1".to_string()),
@@ -364,6 +365,7 @@ fn test_switch_cmek_success_rewrites_only_master_key() {
 
     let res = match block_on(encryption_meta::derive_switch_cmek(
         Some(base_meta),
+        keyspace_id,
         "test-cmek-key-2".to_string(),
         "test".to_string(),
         Some("us-east-1".to_string()),
