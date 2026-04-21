@@ -640,6 +640,11 @@ pub enum Error {
     ZstdCompressBoundFailed { input_size: usize, reason: String },
     #[error("zstd compression failed for input {input_size} bytes: {reason}")]
     ZstdCompressionFailed { input_size: usize, reason: String },
+    #[error(
+        "block cache memory quota wait timeout: requested {requested_size} bytes \
+         after waiting {waited_ms}ms"
+    )]
+    MemoryQuotaWaitTimeout { requested_size: u64, waited_ms: u64 },
     #[error("{0}")]
     Other(String),
 }

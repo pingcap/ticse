@@ -65,7 +65,7 @@ use tikv::config::MemoryConfig;
 use tikv_util::{
     AsyncSafeRuntime,
     config::{AbsoluteOrPercentSize, ReadableDuration, ReadableSize},
-    memory::MemoryLimiter,
+    memory::{MemoryLimiter, MemoryQuota},
     quota_limiter::QuotaLimiter,
     shutdown_runtimes,
     sys::{
@@ -215,10 +215,23 @@ fn start_server_impl(
 
     init_keyspace_manager(pd.clone(), &config.pd);
 
-    let block_cache = BlockCache::new(
+    // Derive MemoryQuota from the block cache size. The quota bounds the
+    // combined cache + future in-flight data footprint so the cop-worker pod
+    // cannot blow past its memory limit under bursty workloads.
+    let block_memory_cap =
+        (config.cop_block_cache_size.0 as f64 * config.cop_block_memory_ratio) as usize;
+    let block_memory_quota = Arc::new(MemoryQuota::new(block_memory_cap));
+    info!(
+        "cop-worker block memory quota";
+        "cache_size" => config.cop_block_cache_size.0,
+        "ratio" => config.cop_block_memory_ratio,
+        "quota_cap" => block_memory_cap,
+    );
+    let block_cache = BlockCache::new_with_quota(
         BlockCacheType::Quick,
         config.cop_block_cache_size.0,
         config.cop_block_size.0 as usize,
+        Some(block_memory_quota.clone()),
     );
     let columnar_meta_cache = ColumnarMetaCache::default();
 
@@ -922,6 +935,13 @@ pub struct Config {
 
     pub memory_upper_threshold: AbsoluteOrPercentSize,
 
+    /// Multiplier applied to `cop_block_cache_size` to derive the MemoryQuota
+    /// cap shared by the block cache and other quota-tracked allocations.
+    /// Must be `>= 1.0`. Default 1.5 gives the block cache 50% headroom for
+    /// in-flight buffers (IA decompress, etc.) that are still untracked in
+    /// V1.
+    pub cop_block_memory_ratio: f64,
+
     // Embedded configurations must be placed at the end of the struct.
     // Otherwise, it will fail to serialize to toml.
     pub pd: pd_client::Config,
@@ -986,6 +1006,7 @@ impl Default for Config {
             push_metrics_interval: ReadableDuration::secs(30),
             read_columnar: false,
             memory_upper_threshold: AbsoluteOrPercentSize::Percent(80.0),
+            cop_block_memory_ratio: 1.5,
             local_gc: LocalGcConfig::default(),
             replication_worker: ReplicationWorkerConfig::default(),
             memory: Default::default(),
@@ -1039,6 +1060,13 @@ impl Config {
         self.compaction_limiter.validate()?;
         self.write_sst_limiter.validate()?;
         self.memory_profile_auto_dump.validate()?;
+        if self.cop_block_memory_ratio < 1.0 {
+            return Err(format!(
+                "cop_block_memory_ratio must be >= 1.0, got {}",
+                self.cop_block_memory_ratio
+            )
+            .into());
+        }
         Ok(())
     }
 

@@ -7,14 +7,19 @@ use std::{
     ops::Deref,
     path::{Path, PathBuf},
     sync::Arc,
+    time::{Duration, Instant},
 };
 
 use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, Bytes, BytesMut};
 use cloud_encryption::EncryptionKey;
 use kvenginepb::TableCreate;
+use rand::Rng;
 use schema::schema::StorageClass;
-use tikv_util::sys::SysQuota;
+use tikv_util::{
+    memory::{MemoryQuota, OwnedAllocated},
+    sys::SysQuota,
+};
 use xorf::{BinaryFuse8, Filter};
 
 use super::{builder::*, iterator::TableIterator};
@@ -1001,17 +1006,51 @@ pub enum BlockCacheType {
     None = 2,
 }
 
+/// Owner wrapper used by `Bytes::from_owner` to attach a `MemoryQuota` guard to
+/// cached block bytes. When the `Bytes` refcount reaches zero (last clone
+/// dropped after cache eviction), this owner drops, releasing the reserved
+/// memory back to the quota.
+struct GuardedBlockOwner {
+    bytes: Bytes,
+    _quota: OwnedAllocated,
+}
+
+impl AsRef<[u8]> for GuardedBlockOwner {
+    fn as_ref(&self) -> &[u8] {
+        self.bytes.as_ref()
+    }
+}
+
 #[derive(Clone)]
 pub enum BlockCache {
     /// Quick cache implementation, which uses a synchronous cache for storing
-    /// blocks.
-    Quick(Arc<quick_cache::sync::Cache<BlockCacheKey, Bytes, BlockWeighter>>),
+    /// blocks. An optional `MemoryQuota` tracks per-entry memory so that
+    /// cop-worker style deployments can bound the combined
+    /// cache + in-flight data footprint (see
+    /// `docs/architecture/memory-quota.md`).
+    Quick {
+        cache: Arc<quick_cache::sync::Cache<BlockCacheKey, Bytes, BlockWeighter>>,
+        quota: Option<Arc<MemoryQuota>>,
+    },
     /// No caching; all data will be read directly from the source.
     None,
 }
 
 impl BlockCache {
     pub fn new(tp: BlockCacheType, max_capacity: u64, block_size: usize) -> Self {
+        Self::new_with_quota(tp, max_capacity, block_size, None)
+    }
+
+    /// Create a block cache that tracks per-entry memory through the given
+    /// `MemoryQuota`. Each successful cache insert attempts to reserve bytes;
+    /// on failure (quota exhausted) the entry is not cached and the caller
+    /// still receives the raw bytes from `init`.
+    pub fn new_with_quota(
+        tp: BlockCacheType,
+        max_capacity: u64,
+        block_size: usize,
+        quota: Option<Arc<MemoryQuota>>,
+    ) -> Self {
         if max_capacity == 0 {
             return BlockCache::None;
         }
@@ -1033,7 +1072,10 @@ impl BlockCache {
                     quick_cache::DefaultHashBuilder::default(),
                     quick_cache::sync::DefaultLifecycle::default(),
                 );
-                Self::Quick(Arc::new(cache))
+                Self::Quick {
+                    cache: Arc::new(cache),
+                    quota,
+                }
             }
             BlockCacheType::None => Self::None,
         }
@@ -1041,7 +1083,7 @@ impl BlockCache {
 
     pub fn get(&self, key: &BlockCacheKey) -> Option<Bytes> {
         match self {
-            Self::Quick(cache) => cache.get(key),
+            Self::Quick { cache, .. } => cache.get(key),
             Self::None => None,
         }
     }
@@ -1051,13 +1093,34 @@ impl BlockCache {
         key: BlockCacheKey,
         init: impl FnOnce() -> Result<Bytes>,
     ) -> Result<Bytes> {
-        let init = || {
-            self.report_cache_miss();
-            init()
-        };
         match self {
-            Self::Quick(cache) => cache.get_or_insert_with(&key, init),
-            Self::None => init(),
+            Self::None => {
+                self.report_cache_miss();
+                init()
+            }
+            Self::Quick { cache, quota: None } => {
+                // Legacy path: no quota, preserve original `get_or_insert_with`
+                // semantics (including concurrent init dedup).
+                cache.get_or_insert_with(&key, || {
+                    self.report_cache_miss();
+                    init()
+                })
+            }
+            Self::Quick {
+                cache,
+                quota: Some(_),
+            } => {
+                // Quota path: cannot use `get_or_insert_with` because we must
+                // reserve quota before caching, and wait (decorrelated exp
+                // backoff) or fail if the quota is exhausted. Loses concurrent
+                // init dedup but bounds memory precisely.
+                if let Some(block) = cache.get(&key) {
+                    return Ok(block);
+                }
+                self.report_cache_miss();
+                let bytes = init()?;
+                self.reserve_and_wrap_with_quota_sync(key, bytes)
+            }
         }
     }
 
@@ -1082,13 +1145,30 @@ impl BlockCache {
         key: BlockCacheKey,
         init: impl Future<Output = Result<Bytes>>,
     ) -> Result<Bytes> {
-        let init = async {
-            self.report_cache_miss();
-            init.await
-        };
         match self {
-            Self::None => init.await,
-            Self::Quick(cache) => cache.get_or_insert_async(&key, init).await,
+            Self::None => {
+                self.report_cache_miss();
+                init.await
+            }
+            Self::Quick { cache, quota: None } => {
+                cache
+                    .get_or_insert_async(&key, async {
+                        self.report_cache_miss();
+                        init.await
+                    })
+                    .await
+            }
+            Self::Quick {
+                cache,
+                quota: Some(_),
+            } => {
+                if let Some(block) = cache.get(&key) {
+                    return Ok(block);
+                }
+                self.report_cache_miss();
+                let bytes = init.await?;
+                self.reserve_and_wrap_with_quota_async(key, bytes).await
+            }
         }
     }
 
@@ -1110,14 +1190,14 @@ impl BlockCache {
 
     pub fn weighted_size(&self) -> u64 {
         match self {
-            Self::Quick(cache) => cache.weight(),
+            Self::Quick { cache, .. } => cache.weight(),
             Self::None => 0,
         }
     }
 
     fn report_cache_miss(&self) {
         match self {
-            Self::Quick(_) => {
+            Self::Quick { .. } => {
                 crate::metrics::ENGINE_CACHE_MISS.inc_by(1);
                 tracker::with_tls_tracker(|t| {
                     t.metrics.kv_engine_cache_miss += 1;
@@ -1125,6 +1205,142 @@ impl BlockCache {
             }
             Self::None => {}
         }
+    }
+
+    /// Quota-aware insert (sync path): reserve bytes from the quota, wrap with
+    /// `GuardedBlockOwner` so cache evict or task drop releases the
+    /// reservation via Drop, and insert into the underlying quick_cache.
+    ///
+    /// On quota exhaustion, retry with decorrelated exponential backoff
+    /// (10 ms base, ±20% jitter, 200 ms cap) up to
+    /// `QUOTA_WAIT_BUDGET`. If the budget is exhausted, return
+    /// `MemoryQuotaWaitTimeout`; the caller is responsible for surfacing
+    /// this as a retryable error (TiDB will retry to another worker).
+    fn reserve_and_wrap_with_quota_sync(&self, key: BlockCacheKey, bytes: Bytes) -> Result<Bytes> {
+        let (cache, quota) = match self {
+            Self::Quick {
+                cache,
+                quota: Some(q),
+            } => (cache, q),
+            _ => return Ok(bytes),
+        };
+        let size = BLOCK_CACHE_KEY_SIZE + bytes.len();
+        let guard = reserve_quota_sync(quota, size)?;
+        Ok(self.wrap_and_insert(cache, key, bytes, guard))
+    }
+
+    /// Quota-aware insert (async path). Same semantics as
+    /// `reserve_and_wrap_with_quota_sync` but uses `tokio::time::sleep`
+    /// during backoff so cop-worker task threads are not blocked.
+    async fn reserve_and_wrap_with_quota_async(
+        &self,
+        key: BlockCacheKey,
+        bytes: Bytes,
+    ) -> Result<Bytes> {
+        let (cache, quota) = match self {
+            Self::Quick {
+                cache,
+                quota: Some(q),
+            } => (cache, q),
+            _ => return Ok(bytes),
+        };
+        let size = BLOCK_CACHE_KEY_SIZE + bytes.len();
+        let guard = reserve_quota_async(quota, size).await?;
+        Ok(self.wrap_and_insert(cache, key, bytes, guard))
+    }
+
+    fn wrap_and_insert(
+        &self,
+        cache: &Arc<quick_cache::sync::Cache<BlockCacheKey, Bytes, BlockWeighter>>,
+        key: BlockCacheKey,
+        bytes: Bytes,
+        guard: OwnedAllocated,
+    ) -> Bytes {
+        let guarded = Bytes::from_owner(GuardedBlockOwner {
+            bytes,
+            _quota: guard,
+        });
+        cache.insert(key, guarded.clone());
+        guarded
+    }
+}
+
+// Decorrelated exponential backoff tuning. Tested values — do not change
+// without re-running the cop-worker OOM benchmark (.ai/doc/
+// cop-worker-rss-gate-test-report.md §5a).
+const QUOTA_WAIT_BASE: Duration = Duration::from_millis(10);
+const QUOTA_WAIT_CAP: Duration = Duration::from_millis(200);
+const QUOTA_WAIT_BUDGET: Duration = Duration::from_secs(2);
+
+fn try_reserve(quota: &Arc<MemoryQuota>, size: usize) -> Option<OwnedAllocated> {
+    let mut guard = OwnedAllocated::new(quota.clone());
+    guard.alloc(size).ok().map(|_| guard)
+}
+
+fn next_backoff(prev: Duration, remaining: Duration) -> Duration {
+    // Exponential: prev * 2, capped at QUOTA_WAIT_CAP.
+    let base_ms = if prev.is_zero() {
+        QUOTA_WAIT_BASE.as_millis() as u64
+    } else {
+        (prev.as_millis() as u64 * 2).min(QUOTA_WAIT_CAP.as_millis() as u64)
+    };
+    // ±20% jitter to spread retry points across concurrent waiters.
+    let jitter = rand::thread_rng().gen_range(0.8f64..=1.2f64);
+    let sleep_ms = ((base_ms as f64) * jitter) as u64;
+    Duration::from_millis(sleep_ms).min(remaining)
+}
+
+fn reserve_quota_sync(quota: &Arc<MemoryQuota>, size: usize) -> Result<OwnedAllocated> {
+    let start = Instant::now();
+    let mut prev = Duration::ZERO;
+    loop {
+        if let Some(g) = try_reserve(quota, size) {
+            if !prev.is_zero() {
+                crate::metrics::ENGINE_CACHE_QUOTA_WAIT_SECONDS
+                    .observe(start.elapsed().as_secs_f64());
+            }
+            return Ok(g);
+        }
+        let elapsed = start.elapsed();
+        let remaining = QUOTA_WAIT_BUDGET.saturating_sub(elapsed);
+        if remaining.is_zero() {
+            crate::metrics::ENGINE_CACHE_QUOTA_WAIT_TIMEOUT.inc_by(1);
+            crate::metrics::ENGINE_CACHE_QUOTA_WAIT_SECONDS.observe(elapsed.as_secs_f64());
+            return Err(table::Error::MemoryQuotaWaitTimeout {
+                requested_size: size as u64,
+                waited_ms: elapsed.as_millis() as u64,
+            });
+        }
+        let sleep = next_backoff(prev, remaining);
+        std::thread::sleep(sleep);
+        prev = sleep;
+    }
+}
+
+async fn reserve_quota_async(quota: &Arc<MemoryQuota>, size: usize) -> Result<OwnedAllocated> {
+    let start = Instant::now();
+    let mut prev = Duration::ZERO;
+    loop {
+        if let Some(g) = try_reserve(quota, size) {
+            if !prev.is_zero() {
+                crate::metrics::ENGINE_CACHE_QUOTA_WAIT_SECONDS
+                    .observe(start.elapsed().as_secs_f64());
+            }
+            return Ok(g);
+        }
+        let elapsed = start.elapsed();
+        let remaining = QUOTA_WAIT_BUDGET.saturating_sub(elapsed);
+        if remaining.is_zero() {
+            crate::metrics::ENGINE_CACHE_QUOTA_WAIT_TIMEOUT.inc_by(1);
+            crate::metrics::ENGINE_CACHE_QUOTA_WAIT_SECONDS.observe(elapsed.as_secs_f64());
+            return Err(table::Error::MemoryQuotaWaitTimeout {
+                requested_size: size as u64,
+                waited_ms: elapsed.as_millis() as u64,
+            });
+        }
+        let sleep = next_backoff(prev, remaining);
+        tokio::time::sleep(sleep).await;
+        prev = sleep;
     }
 }
 
@@ -1917,7 +2133,7 @@ mod tests {
         assert_eq!(cfg.block_cache_type, BlockCacheType::Quick);
         assert!(matches!(
             BlockCache::new(cfg.block_cache_type, 1024, 16),
-            BlockCache::Quick(_)
+            BlockCache::Quick { .. }
         ));
     }
 }

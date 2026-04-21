@@ -61,7 +61,16 @@ pub enum Error {
 
 impl From<table::Error> for Error {
     fn from(e: table::Error) -> Self {
-        Error::TableError(e)
+        // Preserve memory-pressure semantics across layers: the cop-worker
+        // DAG/prefetch paths surface `MemoryLimitExceeded` as 503 /
+        // ServerIsBusy, while a generic `TableError` would turn into a 500
+        // that TiDB does not reliably retry.
+        match e {
+            table::Error::MemoryQuotaWaitTimeout { requested_size, .. } => {
+                Error::MemoryLimitExceeded(requested_size)
+            }
+            other => Error::TableError(other),
+        }
     }
 }
 
