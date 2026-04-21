@@ -39,6 +39,7 @@ use pd_client::PdClient;
 use prometheus::TEXT_FORMAT;
 use protobuf::Message;
 use replication_worker::ReplicationScheduler;
+use resource_metering::{FutureExt, ResourceTagFactory};
 use rfstore::store::{PdIdAllocator, RegionSnapshot};
 use security::HttpClient;
 use tikv::{
@@ -106,6 +107,8 @@ pub(crate) struct Context {
     pub http_client: Arc<HttpClient>,
     pub remote_cache_ttl: Duration,
     pub write_sst_manager: WriteSstManager,
+    pub resource_tag_factory: ResourceTagFactory,
+    pub rsmeter_pubsub_service: resource_metering::PubSubService,
 }
 
 impl Context {
@@ -594,171 +597,177 @@ async fn handle_remote_coprocessor_internal(
     tag: String,
     accept_pb: bool,
 ) -> hyper::Result<hyper::Response<hyper::Body>> {
-    REMOTE_COPR_PROCESSING_REQ_COUNTER.inc();
-    defer! {
-        REMOTE_COPR_PROCESSING_REQ_COUNTER.dec()
-    }
+    let resource_tag = ctx.resource_tag_factory.new_tag(cop_req.get_context());
+    async move {
+        REMOTE_COPR_PROCESSING_REQ_COUNTER.inc();
+        defer! {
+            REMOTE_COPR_PROCESSING_REQ_COUNTER.dec()
+        }
 
-    let req_type = cop_req.get_tp();
-    let snap_start = Instant::now_coarse();
-    let snap_ctx = ctx.get_snap_ctx(dfs_remote_cache_addr);
-    let mem_limiter = ctx.memory_limiter.clone();
-    let snap_access_res =
-        SnapAccess::construct_snapshot(&tag, &snap_ctx, mem_data, snap_data, mem_limiter).await;
-    if let Err(err) = snap_access_res.as_ref() {
-        let status_code = if matches!(err, kvengine::Error::MemoryLimitExceeded(_)) {
-            http::StatusCode::SERVICE_UNAVAILABLE
-        } else {
-            http::StatusCode::INTERNAL_SERVER_ERROR
-        };
-        return http_response!(status_code, format!("{:?}", err));
-    }
-    if handle_start.saturating_elapsed() > timeout {
-        info!("construct snapshot timeout"; "tag" => tag);
-        return http_response!(
-            http::StatusCode::SERVICE_UNAVAILABLE,
-            "construct snapshot timeout"
-        );
-    }
-    let (snap_access, mem_limiter_guard) = snap_access_res.unwrap();
+        let req_type = cop_req.get_tp();
+        let snap_start = Instant::now_coarse();
+        let snap_ctx = ctx.get_snap_ctx(dfs_remote_cache_addr);
+        let mem_limiter = ctx.memory_limiter.clone();
+        let snap_access_res =
+            SnapAccess::construct_snapshot(&tag, &snap_ctx, mem_data, snap_data, mem_limiter).await;
+        if let Err(err) = snap_access_res.as_ref() {
+            let status_code = if matches!(err, kvengine::Error::MemoryLimitExceeded(_)) {
+                http::StatusCode::SERVICE_UNAVAILABLE
+            } else {
+                http::StatusCode::INTERNAL_SERVER_ERROR
+            };
+            return http_response!(status_code, format!("{:?}", err));
+        }
+        if handle_start.saturating_elapsed() > timeout {
+            info!("construct snapshot timeout"; "tag" => tag);
+            return http_response!(
+                http::StatusCode::SERVICE_UNAVAILABLE,
+                "construct snapshot timeout"
+            );
+        }
+        let (snap_access, mem_limiter_guard) = snap_access_res.unwrap();
 
-    let tracker = GLOBAL_TRACKERS.insert(tracker::Tracker::new(RequestInfo::new(
-        cop_req.get_context(),
-        RequestType::Unknown,
-        cop_req.start_ts,
-    )));
-    set_tls_tracker_token(tracker);
-    defer! {{
-        clear_tls_tracker_token();
-        GLOBAL_TRACKERS.remove(tracker);
-    }};
-    TrackedFuture::new(async move {
-        let prefetch_start = Instant::now_coarse();
-        if matches!(req_type, REQ_TYPE_DAG if ctx.ia_ctx.is_enabled()) {
-            match tikv::coprocessor::prefetch_ia_remote_segments(
-                &tag,
-                &snap_ctx,
-                &snap_access,
-                cop_req.get_ranges(),
-                deadline,
-            )
-            .await
-            {
-                Ok(cache_hit) => {
-                    if let Some(cache_hit) = cache_hit {
-                        REMOTE_COPR_PREFETCH_CACHE_HIT_PERCENT_HISTOGRAM.observe(cache_hit * 100.0);
+        let tracker = GLOBAL_TRACKERS.insert(tracker::Tracker::new(RequestInfo::new(
+            cop_req.get_context(),
+            RequestType::Unknown,
+            cop_req.start_ts,
+        )));
+        set_tls_tracker_token(tracker);
+        defer! {{
+            clear_tls_tracker_token();
+            GLOBAL_TRACKERS.remove(tracker);
+        }};
+        TrackedFuture::new(async move {
+            let prefetch_start = Instant::now_coarse();
+            if matches!(req_type, REQ_TYPE_DAG if ctx.ia_ctx.is_enabled()) {
+                match tikv::coprocessor::prefetch_ia_remote_segments(
+                    &tag,
+                    &snap_ctx,
+                    &snap_access,
+                    cop_req.get_ranges(),
+                    deadline,
+                )
+                .await
+                {
+                    Ok(cache_hit) => {
+                        if let Some(cache_hit) = cache_hit {
+                            REMOTE_COPR_PREFETCH_CACHE_HIT_PERCENT_HISTOGRAM
+                                .observe(cache_hit * 100.0);
+                        }
+                    }
+                    Err(err) => {
+                        error!("{} prefetch failed, error {:?}", tag, err);
+                        return http_response!(
+                            http::StatusCode::INTERNAL_SERVER_ERROR,
+                            "prefetch segments failed"
+                        );
                     }
                 }
-                Err(err) => {
-                    error!("{} prefetch failed, error {:?}", tag, err);
+                if deadline.check().is_err() {
+                    info!("prefetch timeout"; "tag" => tag);
                     return http_response!(
-                        http::StatusCode::INTERNAL_SERVER_ERROR,
-                        "prefetch segments failed"
+                        http::StatusCode::SERVICE_UNAVAILABLE,
+                        "prefetch segments timeout"
                     );
                 }
             }
-            if deadline.check().is_err() {
-                info!("prefetch timeout"; "tag" => tag);
-                return http_response!(
-                    http::StatusCode::SERVICE_UNAVAILABLE,
-                    "prefetch segments timeout"
-                );
-            }
-        }
 
-        let snap = RegionSnapshot::from_snapshot(snap_access, None, None);
-        let process_start = Instant::now_coarse();
-        let before_duration = process_start.saturating_duration_since(handle_start);
-        // Calculate the remaining duration of the request timeout for cop processing
-        let remaining_duration = match timeout.checked_sub(before_duration) {
-            Some(dur) => dur,
-            None => {
-                info!("before process timeout"; "tag" => tag);
-                let body = hyper::Body::from("before process timeout");
-                return Ok(hyper::Response::builder()
-                    .status(StatusCode::SERVICE_UNAVAILABLE)
-                    .body(body)
-                    .unwrap());
+            let snap = RegionSnapshot::from_snapshot(snap_access, None, None);
+            let process_start = Instant::now_coarse();
+            let before_duration = process_start.saturating_duration_since(handle_start);
+            // Calculate the remaining duration of the request timeout for cop processing
+            let remaining_duration = match timeout.checked_sub(before_duration) {
+                Some(dur) => dur,
+                None => {
+                    info!("before process timeout"; "tag" => tag);
+                    let body = hyper::Body::from("before process timeout");
+                    return Ok(hyper::Response::builder()
+                        .status(StatusCode::SERVICE_UNAVAILABLE)
+                        .body(body)
+                        .unwrap());
+                }
+            };
+            let result = tikv::coprocessor::parse_request_and_handle_remote_cop(
+                cop_req,
+                None,
+                remaining_duration,
+                ctx.config.cop_max_resp_size.0,
+                ctx.quota_limiter.clone(),
+                snap,
+            )
+            .await;
+            drop(mem_limiter_guard);
+            if let Err(err) = result {
+                error!("{} remote coprocessor failed, error {:?}", tag, err);
+                if accept_pb {
+                    let cop_resp = tikv::coprocessor::make_error_response(err);
+                    let body = hyper::Body::from(cop_resp.write_to_bytes().unwrap());
+                    return Ok(hyper::Response::builder()
+                        .status(http::StatusCode::INTERNAL_SERVER_ERROR)
+                        .header(CONTENT_TYPE, CONTENT_TYPE_PROTOBUF)
+                        .body(body)
+                        .unwrap());
+                } else {
+                    return http_response!(
+                        http::StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("{:?}", err)
+                    );
+                }
             }
-        };
-        let result = tikv::coprocessor::parse_request_and_handle_remote_cop(
-            cop_req,
-            None,
-            remaining_duration,
-            ctx.config.cop_max_resp_size.0,
-            ctx.quota_limiter.clone(),
-            snap,
-        )
-        .await;
-        drop(mem_limiter_guard);
-        if let Err(err) = result {
-            error!("{} remote coprocessor failed, error {:?}", tag, err);
-            if accept_pb {
-                let cop_resp = tikv::coprocessor::make_error_response(err);
-                let body = hyper::Body::from(cop_resp.write_to_bytes().unwrap());
-                return Ok(hyper::Response::builder()
-                    .status(http::StatusCode::INTERNAL_SERVER_ERROR)
-                    .header(CONTENT_TYPE, CONTENT_TYPE_PROTOBUF)
-                    .body(body)
-                    .unwrap());
-            } else {
-                return http_response!(
-                    http::StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("{:?}", err)
-                );
-            }
-        }
 
-        let finish_time = Instant::now_coarse();
-        let permit_wait_duration = snap_start.saturating_duration_since(handle_start);
-        let snap_duration = prefetch_start.saturating_duration_since(snap_start);
-        let prefetch_duration = process_start.saturating_duration_since(prefetch_start);
-        let process_duration = finish_time.saturating_duration_since(process_start);
-        let handle_duration = finish_time.saturating_duration_since(handle_start);
-        REMOTE_COPR_SNAPSHOT_HISTOGRAM.observe(snap_duration.as_secs_f64());
-        REMOTE_COPR_PREFETCH_HISTOGRAM.observe(prefetch_duration.as_secs_f64());
-        REMOTE_COPR_PROCESS_HISTOGRAM.observe(process_duration.as_secs_f64());
-        REMOTE_COPR_REQ_HANDLE_HISTOGRAM.observe(handle_duration.as_secs_f64());
-        let response = result.unwrap();
-        info!(
-            "finished remote coprocessor";
-            "tag" => &tag,
-            "req_size" => req_len,
-            "resp_size" => response.data.len(),
-            "timeout" => ?timeout,
-            "permit_wait_duration" => ?permit_wait_duration,
-            "snap_duration" => ?snap_duration,
-            "prefetch_duration" => ?prefetch_duration,
-            "process_duration" => ?process_duration,
-            "handle_duration" => ?handle_duration,
-        );
+            let finish_time = Instant::now_coarse();
+            let permit_wait_duration = snap_start.saturating_duration_since(handle_start);
+            let snap_duration = prefetch_start.saturating_duration_since(snap_start);
+            let prefetch_duration = process_start.saturating_duration_since(prefetch_start);
+            let process_duration = finish_time.saturating_duration_since(process_start);
+            let handle_duration = finish_time.saturating_duration_since(handle_start);
+            REMOTE_COPR_SNAPSHOT_HISTOGRAM.observe(snap_duration.as_secs_f64());
+            REMOTE_COPR_PREFETCH_HISTOGRAM.observe(prefetch_duration.as_secs_f64());
+            REMOTE_COPR_PROCESS_HISTOGRAM.observe(process_duration.as_secs_f64());
+            REMOTE_COPR_REQ_HANDLE_HISTOGRAM.observe(handle_duration.as_secs_f64());
+            let response = result.unwrap();
+            info!(
+                "finished remote coprocessor";
+                "tag" => &tag,
+                "req_size" => req_len,
+                "resp_size" => response.data.len(),
+                "timeout" => ?timeout,
+                "permit_wait_duration" => ?permit_wait_duration,
+                "snap_duration" => ?snap_duration,
+                "prefetch_duration" => ?prefetch_duration,
+                "process_duration" => ?process_duration,
+                "handle_duration" => ?handle_duration,
+            );
 
-        match req_type {
-            REQ_TYPE_DAG => {
-                REMOTE_COPR_DAG_REQ_COUNTER.inc();
-                REMOTE_COPR_DAG_RESP_SIZE.inc_by(response.data.len() as u64);
+            match req_type {
+                REQ_TYPE_DAG => {
+                    REMOTE_COPR_DAG_REQ_COUNTER.inc();
+                    REMOTE_COPR_DAG_RESP_SIZE.inc_by(response.data.len() as u64);
+                }
+                REQ_TYPE_ANALYZE => {
+                    REMOTE_ANALYZE_REQ_COUNTER.inc();
+                    REMOTE_ANALYZE_RESP_SIZE.inc_by(response.data.len() as u64);
+                }
+                REQ_TYPE_CHECKSUM => {
+                    REMOTE_CHECKSUM_REQ_COUNTER.inc();
+                    REMOTE_CHECKSUM_RESP_SIZE.inc_by(response.data.len() as u64);
+                }
+                _ => {}
             }
-            REQ_TYPE_ANALYZE => {
-                REMOTE_ANALYZE_REQ_COUNTER.inc();
-                REMOTE_ANALYZE_RESP_SIZE.inc_by(response.data.len() as u64);
+            match response.write_to_bytes() {
+                Ok(response_data) => http_response!(http::StatusCode::OK, response_data),
+                Err(err) => {
+                    error!("{} serialize response failed, error {:?}", tag, err);
+                    http_response!(
+                        http::StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("{:?}", err)
+                    )
+                }
             }
-            REQ_TYPE_CHECKSUM => {
-                REMOTE_CHECKSUM_REQ_COUNTER.inc();
-                REMOTE_CHECKSUM_RESP_SIZE.inc_by(response.data.len() as u64);
-            }
-            _ => {}
-        }
-        match response.write_to_bytes() {
-            Ok(response_data) => http_response!(http::StatusCode::OK, response_data),
-            Err(err) => {
-                error!("{} serialize response failed, error {:?}", tag, err);
-                http_response!(
-                    http::StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("{:?}", err)
-                )
-            }
-        }
-    })
+        })
+        .await
+    }
+    .in_resource_metering_tag(resource_tag)
     .await
 }
 

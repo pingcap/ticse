@@ -17,7 +17,7 @@ mod worker_scaler;
 mod write_sst;
 
 use std::{
-    fs,
+    fmt, fs,
     future::Future,
     path::{Path, PathBuf},
     pin::Pin,
@@ -75,6 +75,7 @@ use tikv_util::{
         thread::{StdThreadBuildWrapper, ThreadBuildWrapper},
     },
     time::Instant,
+    worker::LazyWorker,
 };
 use tokio::sync::oneshot;
 pub use txn_chunk::CreateTxnChunkResp;
@@ -373,6 +374,15 @@ fn start_server_impl(
         config.txn_chunk_manager.clone(),
     );
 
+    let (_, collector_reg_handle, resource_tag_factory, recorder_worker) =
+        resource_metering::init_recorder(
+            config.resource_metering.precision.as_millis(),
+            config.resource_metering.enable_network_io_collection,
+        );
+    let (_, data_sink_reg_handle, reporter_worker) =
+        resource_metering::init_reporter(config.resource_metering.clone(), collector_reg_handle);
+    let rsmeter_pubsub_service = resource_metering::PubSubService::new(data_sink_reg_handle);
+
     let (rep_scheduler, rep_handle) = if config.replication_worker.enabled {
         ReplicationWorker::new(
             pd.clone(),
@@ -435,6 +445,8 @@ fn start_server_impl(
         http_client,
         remote_cache_ttl: config.cop_remote_dfs_cache_ttl.0,
         write_sst_manager: WriteSstManager::new(pd.clone(), write_sst_limiter),
+        resource_tag_factory,
+        rsmeter_pubsub_service,
     });
     let acceptor = security_mgr.acceptor(incoming).unwrap();
     let server = start_serve!(ctx.clone(), acceptor);
@@ -503,7 +515,10 @@ fn start_server_impl(
         run_prometheus_push(config.push_metrics_addr, config.push_metrics_interval.0);
     }
 
-    let svc_handles = ServiceHandles { rep_handle };
+    let svc_handles = ServiceHandles {
+        rep_handle,
+        resource_metering_workers: vec![recorder_worker, reporter_worker],
+    };
     (ServerFuture::new(server, cop_server_opt), ctx, svc_handles)
 }
 
@@ -517,6 +532,10 @@ fn stop_services(ctx: Arc<server::Context>, svc_handles: ServiceHandles, force: 
     if let Some(rep_handle) = svc_handles.rep_handle {
         rep_handle.join().expect("replication worker panic");
     }
+    svc_handles
+        .resource_metering_workers
+        .into_iter()
+        .for_each(|worker| worker.stop());
 }
 
 fn sleep_with_running(running: &Running, duration: Duration) {
@@ -957,6 +976,7 @@ pub struct Config {
     pub replication_worker: ReplicationWorkerConfig,
     pub memory: MemoryConfig,
     pub memory_profile_auto_dump: MemoryProfileAutoDumpConfig,
+    pub resource_metering: resource_metering::Config,
     pub black_list: BlackListConfigWithReqTypes,
     // Note: Fields of simple (not structure) type can not be the last. Otherwise serializing the
     // config will meet the "ValueAfterTable" error.
@@ -1004,6 +1024,7 @@ impl Default for Config {
             replication_worker: ReplicationWorkerConfig::default(),
             memory: Default::default(),
             memory_profile_auto_dump: Default::default(),
+            resource_metering: Default::default(),
             black_list: BlackListConfigWithReqTypes::default(),
         }
     }
@@ -1053,6 +1074,7 @@ impl Config {
         self.compaction_limiter.validate()?;
         self.write_sst_limiter.validate()?;
         self.memory_profile_auto_dump.validate()?;
+        self.resource_metering.validate()?;
         Ok(())
     }
 
@@ -1069,6 +1091,17 @@ impl Config {
 
 struct ServiceHandles {
     rep_handle: Option<thread::JoinHandle<()>>,
+    resource_metering_workers: Vec<Box<dyn Stop>>,
+}
+
+trait Stop {
+    fn stop(self: Box<Self>);
+}
+
+impl<T: fmt::Display + Send + 'static> Stop for LazyWorker<T> {
+    fn stop(self: Box<Self>) {
+        self.stop_worker();
+    }
 }
 
 #[cfg(test)]

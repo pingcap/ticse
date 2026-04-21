@@ -12,6 +12,7 @@ use futures::{FutureExt, TryFutureExt};
 use grpcio::{ChannelBuilder, EnvBuilder, Environment, RpcStatus, RpcStatusCode, ServerBuilder};
 use kvproto::{
     coprocessor::{DelegateRequest, Request, Response},
+    resource_usage_agent::create_resource_metering_pub_sub,
     tikvpb::{Tikv, TikvClient, create_tikv},
 };
 use tikv::coprocessor::{
@@ -63,7 +64,10 @@ impl RemoteCopServer {
         let security_mgr = cop_service.ctx.pd.get_security_mgr();
         let sb = ServerBuilder::new(env)
             .channel_args(channel_args)
-            .register_service(create_tikv(cop_service));
+            .register_service(create_tikv(cop_service.clone()))
+            .register_service(create_resource_metering_pub_sub(
+                cop_service.ctx.rsmeter_pubsub_service.clone(),
+            ));
         let sb = security_mgr.bind(sb, &addr.ip().to_string(), addr.port());
         let grpc_server = sb.build().unwrap();
         Self { grpc_server }
