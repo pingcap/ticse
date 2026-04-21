@@ -481,7 +481,7 @@ impl TxnStatus {
                 };
             }
         }
-        Self::get_txn_status_from_cloud_reader(cloud_reader, &primary_key, lock.ts)
+        Self::get_txn_status_from_cloud_reader(cloud_reader, &primary_key, lock.ts).await
     }
 
     async fn load_cloud_reader_by_key<'a>(
@@ -514,14 +514,13 @@ impl TxnStatus {
         Ok(reader_cache.get_mut(&shard_id).unwrap())
     }
 
-    // TODO: Use IA.
-    fn get_txn_status_from_cloud_reader(
+    async fn get_txn_status_from_cloud_reader(
         cloud_reader: &mut CloudReader,
         key: &Key,
         ts: TimeStamp,
     ) -> Result<u64 /* commit_id */> {
         // Ref: check_txn_status_missing_lock
-        match cloud_reader.get_txn_commit_record(key, ts)? {
+        match cloud_reader.get_txn_commit_record_async(key, ts).await? {
             TxnCommitRecord::SingleRecord { commit_ts, write } => {
                 if write.write_type == WriteType::Rollback {
                     Ok(0)
@@ -558,7 +557,8 @@ impl TxnStatus {
                     }
                 }
                 _ => {
-                    return Self::get_txn_status_from_cloud_reader(cloud_reader, &key, pk_lock.ts);
+                    return Self::get_txn_status_from_cloud_reader(cloud_reader, &key, pk_lock.ts)
+                        .await;
                 }
             }
         }
