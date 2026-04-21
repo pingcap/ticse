@@ -74,7 +74,11 @@ use txn_types::Key;
 use uuid::Uuid;
 
 use super::*;
-use crate::{RaftRouter, errors::*, store::metrics::STORE_RAFT_ENABLE_UNPERSISTED_APPLY_GAUGE};
+use crate::{
+    RaftRouter,
+    errors::*,
+    store::metrics::{STORE_RAFT_ENABLE_UNPERSISTED_APPLY_GAUGE, record_txn_file_split_denied},
+};
 
 const SHRINK_CACHE_CAPACITY: usize = 64;
 const MAX_COMMITTED_SIZE_PER_READY: u64 = 16 * 1024 * 1024;
@@ -2625,6 +2629,13 @@ impl PreprocessRef<'_> {
             return Ok(());
         }
         if shard_meta.has_txn_file_locks() {
+            // Keep this path side-effect free. Periodic split-check ticks may
+            // schedule background active resolve, but preprocess is
+            // replay-sensitive and remains the final safety gate.
+            record_txn_file_split_denied(
+                "preprocess_pending_splits",
+                shard_meta.txn_file_locks().len(),
+            );
             warn!("{} preprocess_pending_splits denied, shard has txn file locks", tag;
                 "txn_file_locks" => %self.shard_meta().txn_file_locks(),
             );

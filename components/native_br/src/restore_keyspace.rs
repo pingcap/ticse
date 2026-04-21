@@ -51,9 +51,9 @@ use slog_global::{debug, error, info, warn};
 use tempdir::TempDir;
 use tikv::{config::TikvConfig, storage::mvcc::Key};
 use tikv_util::{
-    HandyRwLock, backoff::ExponentialBackoff, box_err, box_try, defer, http::CONTENT_TYPE_PROTOBUF,
-    merge_range::MergeRanges, mpsc, retry::try_wait_result_async,
-    sys::thread::StdThreadBuildWrapper, time::Instant,
+    HandyRwLock, backoff::ExponentialBackoff, box_err, box_try, config::AbsoluteOrPercentSize,
+    defer, http::CONTENT_TYPE_PROTOBUF, merge_range::MergeRanges, mpsc,
+    retry::try_wait_result_async, sys::thread::StdThreadBuildWrapper, time::Instant,
 };
 use tokio::{runtime::Runtime, sync::Semaphore};
 use txn_types::TimeStamp;
@@ -1491,7 +1491,9 @@ impl BackupCluster {
         config.security = self.security_conf.clone();
 
         config.rfengine.lightweight_backup = false;
-        config.kvengine.ia = IaConfig::disabled(); // TODO: Use IA ?
+        config.kvengine.ia.force_ia = true;
+        config.kvengine.ia.mem_cap = AbsoluteOrPercentSize::Percent(5.0);
+        config.kvengine.ia.disk_cap = AbsoluteOrPercentSize::Percent(20.0);
 
         TikvServer::init_config(config).get_current()
     }
