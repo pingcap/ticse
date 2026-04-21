@@ -190,7 +190,7 @@ impl<T: 'static + CdcHandle> ScannerPool<T> {
                     task.region.id,
                     task.region.get_region_epoch().clone(),
                     change_cmd,
-                    Callback::Read(Box::new(cb)),
+                    Callback::read(Box::new(cb)),
                 )
                 .map_err(|e| Error::Other(box_err!("{:?}", e)))?;
             let mut resp = box_try!(fut.await);
@@ -219,7 +219,7 @@ impl<T: 'static + CdcHandle> ScannerPool<T> {
         _checkpoint_ts: TimeStamp,
     ) -> Result<(Vec<(Key, Lock)>, bool)> {
         let (locks, has_remaining) = reader
-            .scan_locks(
+            .scan_locks_from_storage(
                 start,
                 None,
                 |lock| matches!(lock.lock_type, LockType::Put | LockType::Delete),

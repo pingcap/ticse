@@ -31,6 +31,7 @@ use rfenginepb::{
 use slog_global::*;
 use tikv_util::{
     backoff,
+    errors::Context as _,
     mpsc::{Receiver, Sender},
     sys::thread::StdThreadBuildWrapper,
     time::Instant,
@@ -169,7 +170,8 @@ impl BgServiceWorker {
                 Task::Compact {
                     epoch_id,
                     compact_wb,
-                } => self.handle_compact(epoch_id, compact_wb),
+                    require_snapshot,
+                } => self.handle_compact(epoch_id, compact_wb, require_snapshot),
                 Task::CompactFinished {
                     epoch_id,
                     metas,
@@ -259,7 +261,12 @@ impl BgServiceWorker {
         }
     }
 
-    fn handle_compact(&mut self, epoch_id: u32, compact_wb: Option<WriteBatch>) {
+    fn handle_compact(
+        &mut self,
+        epoch_id: u32,
+        compact_wb: Option<WriteBatch>,
+        take_snapshot: bool,
+    ) {
         info!("handle compact {}", epoch_id);
         let has_wb = compact_wb.is_some();
         if let Err(err) = self.compact(epoch_id, compact_wb) {
@@ -275,7 +282,7 @@ impl BgServiceWorker {
             self.pending_compact_wb_count.fetch_sub(1, Ordering::SeqCst);
         }
 
-        if self.manifest.should_snapshot() {
+        if self.manifest.should_snapshot() || take_snapshot {
             self.handle_snapshot();
         }
     }
@@ -948,6 +955,9 @@ pub enum Task {
         epoch_id: u32,
         // cache write batch for compact.
         compact_wb: Option<WriteBatch>,
+        // Normally, a snapshot will be taken and uploaded to DFS every `EPOCH_SNAPSHOT_LEN`
+        // epoches. When this set, will upload a snapshot immediately.
+        require_snapshot: bool,
     },
     CompactFinished {
         ts: Instant,

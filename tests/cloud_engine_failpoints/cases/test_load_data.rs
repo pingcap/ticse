@@ -15,6 +15,7 @@ use test_cloud_server::{
     ServerCluster,
 };
 use tikv::config::TikvConfig;
+use tikv_util::AsyncSafeRuntime;
 
 use crate::cases::{i_to_row_key, i_to_val};
 
@@ -35,14 +36,14 @@ fn test_load_data() {
     let (temp_dir, _oss, dfs_conf) = prepare_dfs("test");
     let base_dir = temp_dir.path();
 
-    let runtime = Arc::new(
+    let runtime = Arc::new(AsyncSafeRuntime::new(
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(4)
             .thread_name("load_data_worker")
             .enable_all()
             .build()
             .unwrap(),
-    );
+    ));
     let node_ids = alloc_node_id_vec(3);
     let mut cluster = ServerCluster::new(node_ids.clone(), |_, conf: &mut TikvConfig| {
         conf.dfs = dfs_conf.clone();
@@ -82,7 +83,7 @@ fn test_load_data() {
         dir: load_data_dir,
         dfs,
         pd: pd_client,
-        runtime,
+        runtime: runtime.clone(),
         master_key,
         encryption_key_manager,
     };

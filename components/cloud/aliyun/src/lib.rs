@@ -1,10 +1,11 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{fs, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, fs, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use aws::ActiveRefreshingProvider;
 use chrono::{DateTime, Utc};
+use cloud::kms::{DataKeyPair, EncryptedKey, PlainKey};
 use crypto::{hmac::Hmac, mac::Mac, sha1::Sha1};
 use hyper::{client::HttpConnector, header::HeaderValue, Body, Client, Method, Request};
 use hyper_tls::HttpsConnector;
@@ -393,38 +394,155 @@ pub fn new_credential_provider() -> Result<ActiveRefreshingProvider, Credentials
     Ok(auto_refreshing_provider)
 }
 
-pub async fn decrypt_master_key(
-    cypher_text_blob: &str,
+// Aliyun KMS: GenerateDataKey
+const ALIYUN_KMS_VERSION: &str = "2016-01-20";
+const ALIYUN_KMS_DATA_KEY_SPEC: &str = "AES_256";
+
+fn build_aliyun_kms_uri(region: &str, signed_query: &str) -> Result<String, CredentialsError> {
+    if !region
+        .split('-')
+        .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric()))
+    {
+        return Err(CredentialsError::new(format!(
+            "invalid aliyun kms region: {region}"
+        )));
+    }
+    Ok(format!(
+        "https://kms.{}.aliyuncs.com/?{}",
+        region, signed_query
+    ))
+}
+
+pub async fn generate_data_key(
+    key_id: &str,
     region: &str,
+    encryption_context: &BTreeMap<String, String>,
+) -> Result<DataKeyPair, CredentialsError> {
+    let credential_provider = new_credential_provider()?;
+    let cred = credential_provider.credentials().await?;
+    let resp = generate_data_key_with_credential(key_id, &cred, region, encryption_context).await?;
+    decode_generate_data_key_response(resp)
+}
+
+#[derive(Serialize, Deserialize, Default, Debug)]
+#[serde(rename_all = "PascalCase")]
+struct GenerateDataKeyResponse {
+    ciphertext_blob: String,
+    plaintext: String,
+}
+
+fn decode_generate_data_key_response(
+    resp: GenerateDataKeyResponse,
+) -> Result<DataKeyPair, CredentialsError> {
+    // Aliyun KMS returns base64-encoded plaintext/ciphertext strings.
+    let plaintext_key = base64::decode(resp.plaintext)
+        .map_err(|e| CredentialsError::new(format!("failed to decode plaintext base64: {e}")))?;
+    let ciphertext_key = base64::decode(resp.ciphertext_blob)
+        .map_err(|e| CredentialsError::new(format!("failed to decode ciphertext base64: {e}")))?;
+
+    Ok(DataKeyPair {
+        encrypted: EncryptedKey::new(ciphertext_key)
+            .map_err(|e| CredentialsError::new(format!("invalid ciphertext key: {e}")))?,
+        plaintext: PlainKey::new(plaintext_key)
+            .map_err(|e| CredentialsError::new(format!("invalid plaintext key: {e}")))?,
+    })
+}
+
+async fn generate_data_key_with_credential(
+    key_id: &str,
+    cred: &AwsCredentials,
+    region: &str,
+    encryption_context: &BTreeMap<String, String>,
+) -> Result<GenerateDataKeyResponse, CredentialsError> {
+    let mut params = vec![
+        ("Action".to_owned(), "GenerateDataKey".to_owned()),
+        ("KeyId".to_owned(), key_id.to_owned()),
+        ("KeySpec".to_owned(), ALIYUN_KMS_DATA_KEY_SPEC.to_owned()),
+        ("Version".to_owned(), ALIYUN_KMS_VERSION.to_owned()),
+    ];
+    if !encryption_context.is_empty() {
+        let encryption_context_json = serde_json::to_string(encryption_context)
+            .map_err(|e| CredentialsError::new(format!("serialize EncryptionContext: {e}")))?;
+        params.push(("EncryptionContext".to_owned(), encryption_context_json));
+    }
+
+    let signed_query = build_signed_query_owned("GET", params, cred);
+    let uri = build_aliyun_kms_uri(region, &signed_query)?;
+
+    let client = hyper::Client::builder().build(hyper_tls::HttpsConnector::new());
+    let request = hyper::Request::get(uri)
+        .body(hyper::Body::empty())
+        .map_err(|e| CredentialsError::new(format!("build GenerateDataKey request: {e}")))?;
+
+    let resp = client
+        .request(request)
+        .await
+        .map_err(|e| CredentialsError::new(format!("send GenerateDataKey request: {e}")))?;
+
+    let status = resp.status();
+    let body = hyper::body::to_bytes(resp.into_body())
+        .await
+        .map_err(|e| CredentialsError::new(format!("read GenerateDataKey response body: {e}")))?;
+
+    if !status.is_success() {
+        return Err(CredentialsError::new(format!(
+            "failed to GenerateDataKey: httpStatus={status}, body={}",
+            String::from_utf8_lossy(&body)
+        )));
+    }
+
+    serde_json::from_slice::<GenerateDataKeyResponse>(&body)
+        .map_err(|e| CredentialsError::new(format!("parse GenerateDataKey response: {e}")))
+}
+
+pub async fn decrypt_master_key(
+    cipher_text_blob: &str,
+    region: &str,
+    encryption_context: &BTreeMap<String, String>,
 ) -> Result<Vec<u8>, CredentialsError> {
     let credential_provider = new_credential_provider()?;
     let cred = credential_provider.credentials().await?;
-    let resp = decrypt_key_with_credential(cypher_text_blob, &cred, region).await?;
+    let resp =
+        decrypt_key_with_credential(cipher_text_blob, &cred, region, encryption_context).await?;
     base64::decode(resp.plaintext).map_err(|_| CredentialsError::new("failed to decode base64"))
 }
 
 async fn decrypt_key_with_credential(
-    cypher_text_blob: &str,
+    cipher_text_blob: &str,
     cred: &AwsCredentials,
     region: &str,
+    encryption_context: &BTreeMap<String, String>,
 ) -> Result<DecryptResponse, CredentialsError> {
-    let params = vec![
-        ("Action", "Decrypt"),
-        ("CiphertextBlob", cypher_text_blob),
-        ("Version", "2016-01-20"),
+    let mut params = vec![
+        ("Action".to_owned(), "Decrypt".to_owned()),
+        ("CiphertextBlob".to_owned(), cipher_text_blob.to_owned()),
+        ("Version".to_owned(), ALIYUN_KMS_VERSION.to_owned()),
     ];
-    let singed_query = build_signed_query("GET", &params, cred);
-    let uri = format!("https://kms.{}.aliyuncs.com/?{}", region, singed_query);
+    if !encryption_context.is_empty() {
+        let encryption_context_json = serde_json::to_string(encryption_context)
+            .map_err(|e| CredentialsError::new(format!("serialize EncryptionContext: {e}")))?;
+        params.push(("EncryptionContext".to_owned(), encryption_context_json));
+    }
+    let signed_query = build_signed_query_owned("GET", params, cred);
+    let uri = build_aliyun_kms_uri(region, &signed_query)?;
     let client = hyper::Client::builder().build(hyper_tls::HttpsConnector::new());
     let request = hyper::Request::get(uri).body(hyper::Body::empty()).unwrap();
     let resp = client.request(request).await?;
-    if !resp.status().is_success() {
+    let status = resp.status();
+    let body = match hyper::body::to_bytes(resp.into_body()).await {
+        Ok(body) => body,
+        Err(err) => {
+            return Err(CredentialsError::new(format!(
+                "failed to decrypt: httpStatus={status}, readBodyError={err}",
+            )));
+        }
+    };
+    if !status.is_success() {
         return Err(CredentialsError::new(format!(
-            "failed to decrypt: {}",
-            resp.status()
+            "failed to decrypt: httpStatus={status}, body={}",
+            String::from_utf8_lossy(&body)
         )));
     }
-    let body = hyper::body::to_bytes(resp.into_body()).await?;
     let resp: DecryptResponse = serde_json::from_slice(&body)?;
     Ok(resp)
 }
@@ -435,36 +553,58 @@ struct DecryptResponse {
     plaintext: String,
 }
 
-fn build_signed_query(
+fn build_signed_query_owned(
     method: &str,
-    input_params: &[(&str, &str)],
+    input_params: Vec<(String, String)>,
     cred: &AwsCredentials,
 ) -> String {
-    let mut all_params = input_params.to_vec();
-    all_params.push(("AccessKeyId", cred.aws_access_key_id()));
     let timestamp = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
-    all_params.push(("Timestamp", &timestamp));
-    all_params.push(("Format", "JSON"));
-    all_params.push(("SignatureMethod", "HMAC-SHA1"));
-    all_params.push(("SignatureVersion", "1.0"));
-    all_params.push(("SecurityToken", cred.token().as_ref().unwrap()));
-    all_params.sort_by(|a, b| a.0.cmp(b.0));
-    let canonical_query = build_query(&all_params);
+    build_signed_query_with_timestamp_owned(method, input_params, cred, &timestamp)
+}
+
+fn build_signed_query_with_timestamp_owned(
+    method: &str,
+    mut all_params: Vec<(String, String)>,
+    cred: &AwsCredentials,
+    timestamp: &str,
+) -> String {
+    all_params.push((
+        "AccessKeyId".to_owned(),
+        cred.aws_access_key_id().to_owned(),
+    ));
+    all_params.push(("Timestamp".to_owned(), timestamp.to_owned()));
+    all_params.push(("Format".to_owned(), "JSON".to_owned()));
+    all_params.push(("SignatureMethod".to_owned(), "HMAC-SHA1".to_owned()));
+    all_params.push(("SignatureVersion".to_owned(), "1.0".to_owned()));
+    if let Some(token) = cred.token().as_ref() {
+        all_params.push(("SecurityToken".to_owned(), token.to_owned()));
+    }
+    all_params.sort_by(|a, b| a.0.cmp(&b.0));
+    let canonical_query = build_query_owned(&all_params);
     let string_to_sign = format!("{}&%2F&{}", method, percent_encode(&canonical_query));
     let key_secret = format!("{}&", cred.aws_secret_access_key());
     let mut mac = Hmac::new(Sha1::new(), key_secret.as_bytes());
     mac.input(string_to_sign.as_bytes());
     let signature = base64::encode(mac.result().code());
-    all_params.push(("Signature", &signature));
-    build_query(&all_params)
+    all_params.push(("Signature".to_owned(), signature));
+    build_query_owned(&all_params)
+}
+
+fn build_query_owned(params: &[(String, String)]) -> String {
+    params
+        .iter()
+        .map(|(key, value)| format!("{}={}", percent_encode(key), percent_encode(value)))
+        .collect::<Vec<_>>()
+        .join("&")
 }
 
 fn build_query(params: &[(&str, &str)]) -> String {
-    params
-        .iter()
-        .map(|(k, v)| format!("{}={}", percent_encode(k), percent_encode(v)))
-        .collect::<Vec<_>>()
-        .join("&")
+    build_query_owned(
+        &params
+            .iter()
+            .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+            .collect::<Vec<_>>(),
+    )
 }
 
 // Percent-encode for aliyun signature
@@ -479,4 +619,155 @@ fn percent_encode(input: &str) -> String {
         }
     }
     encoded
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_percent_encode() {
+        assert_eq!(percent_encode("abcABC123-_.~"), "abcABC123-_.~");
+        assert_eq!(percent_encode("test/key"), "test%2Fkey");
+        assert_eq!(
+            percent_encode("2017-02-10T10:10:10Z"),
+            "2017-02-10T10%3A10%3A10Z"
+        );
+        assert_eq!(percent_encode(" "), "%20");
+        assert_eq!(percent_encode("*"), "%2A");
+    }
+
+    #[test]
+    fn test_build_query() {
+        let params = vec![
+            ("KeyId".to_owned(), "test/key".to_owned()),
+            ("Timestamp".to_owned(), "2017-02-10T10:10:10Z".to_owned()),
+        ];
+        assert_eq!(
+            build_query_owned(&params),
+            "KeyId=test%2Fkey&Timestamp=2017-02-10T10%3A10%3A10Z"
+        );
+    }
+
+    #[test]
+    fn test_build_signed_query_with_timestamp() {
+        let cred = AwsCredentials::new(
+            "AKIDEXAMPLE".to_owned(),
+            "SECRETEXAMPLE".to_owned(),
+            Some("TOKENEXAMPLE".to_owned()),
+            None,
+        );
+        let params = vec![
+            ("Action".to_owned(), "GenerateDataKey".to_owned()),
+            ("KeyId".to_owned(), "test/key".to_owned()),
+            ("KeySpec".to_owned(), ALIYUN_KMS_DATA_KEY_SPEC.to_owned()),
+            ("Version".to_owned(), ALIYUN_KMS_VERSION.to_owned()),
+        ];
+
+        let query =
+            build_signed_query_with_timestamp_owned("GET", params, &cred, "2017-02-10T10:10:10Z");
+        assert_eq!(
+            query,
+            "AccessKeyId=AKIDEXAMPLE&Action=GenerateDataKey&Format=JSON&KeyId=test%2Fkey&KeySpec=AES_256&SecurityToken=TOKENEXAMPLE&SignatureMethod=HMAC-SHA1&SignatureVersion=1.0&Timestamp=2017-02-10T10%3A10%3A10Z&Version=2016-01-20&Signature=ROdlqmvSpSULNPsvOEBPy7EBhDQ%3D"
+        );
+    }
+
+    #[test]
+    fn test_build_signed_query_without_security_token() {
+        let cred = AwsCredentials::new(
+            "AKIDEXAMPLE".to_owned(),
+            "SECRETEXAMPLE".to_owned(),
+            None,
+            None,
+        );
+        let params = vec![
+            ("Action".to_owned(), "GenerateDataKey".to_owned()),
+            ("KeyId".to_owned(), "test/key".to_owned()),
+            ("KeySpec".to_owned(), ALIYUN_KMS_DATA_KEY_SPEC.to_owned()),
+            ("Version".to_owned(), ALIYUN_KMS_VERSION.to_owned()),
+        ];
+
+        let query =
+            build_signed_query_with_timestamp_owned("GET", params, &cred, "2017-02-10T10:10:10Z");
+        assert_eq!(
+            query,
+            "AccessKeyId=AKIDEXAMPLE&Action=GenerateDataKey&Format=JSON&KeyId=test%2Fkey&KeySpec=AES_256&SignatureMethod=HMAC-SHA1&SignatureVersion=1.0&Timestamp=2017-02-10T10%3A10%3A10Z&Version=2016-01-20&Signature=0baQIMlZQK0aHAeO%2Be3UisRXQOc%3D"
+        );
+    }
+
+    #[test]
+    fn test_build_signed_query_with_encryption_context() {
+        let cred = AwsCredentials::new(
+            "AKIDEXAMPLE".to_owned(),
+            "SECRETEXAMPLE".to_owned(),
+            None,
+            None,
+        );
+        let mut encryption_context = BTreeMap::new();
+        encryption_context.insert("ExternalId".to_owned(), "customer-42".to_owned());
+        encryption_context.insert("tenant".to_owned(), "acme".to_owned());
+        let mut params = vec![
+            ("Action".to_owned(), "GenerateDataKey".to_owned()),
+            ("KeyId".to_owned(), "test/key".to_owned()),
+            ("KeySpec".to_owned(), ALIYUN_KMS_DATA_KEY_SPEC.to_owned()),
+            ("Version".to_owned(), ALIYUN_KMS_VERSION.to_owned()),
+            (
+                "EncryptionContext".to_owned(),
+                serde_json::to_string(&encryption_context).unwrap(),
+            ),
+        ];
+
+        let query = build_signed_query_with_timestamp_owned(
+            "GET",
+            std::mem::take(&mut params),
+            &cred,
+            "2017-02-10T10:10:10Z",
+        );
+        assert!(query.contains(
+            "EncryptionContext=%7B%22ExternalId%22%3A%22customer-42%22%2C%22tenant%22%3A%22acme%22%7D"
+        ));
+    }
+
+    #[test]
+    fn test_build_aliyun_kms_uri_rejects_invalid_region() {
+        for region in [
+            "",
+            "-ap-southeast-1",
+            "ap-southeast-1-",
+            "ap--southeast-1",
+            "evil.com?",
+            "cn/hangzhou",
+        ] {
+            build_aliyun_kms_uri(region, "Action=GenerateDataKey").unwrap_err();
+        }
+    }
+
+    #[test]
+    fn test_build_aliyun_kms_uri_accepts_valid_region() {
+        let uri = build_aliyun_kms_uri("ap-southeast-5", "Action=GenerateDataKey").unwrap();
+        assert_eq!(
+            uri,
+            "https://kms.ap-southeast-5.aliyuncs.com/?Action=GenerateDataKey"
+        );
+    }
+
+    #[test]
+    fn test_decode_generate_data_key_response() {
+        let plaintext = vec![42u8; 32];
+        let ciphertext = vec![1u8, 2, 3, 4];
+        let resp = GenerateDataKeyResponse {
+            ciphertext_blob: base64::encode(ciphertext.clone()),
+            plaintext: base64::encode(plaintext.clone()),
+        };
+
+        let data_key = decode_generate_data_key_response(resp).unwrap();
+        assert_eq!(data_key.encrypted.clone().into_inner(), ciphertext);
+        assert_eq!(&*data_key.plaintext, &plaintext);
+
+        let resp = GenerateDataKeyResponse {
+            ciphertext_blob: "".to_owned(),
+            plaintext: base64::encode(plaintext),
+        };
+        decode_generate_data_key_response(resp).unwrap_err();
+    }
 }

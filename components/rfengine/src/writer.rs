@@ -399,7 +399,7 @@ impl WalWriter {
         }
     }
 
-    pub(crate) fn flush(&mut self) -> Result<(u32, u64, bool)> {
+    pub(crate) fn flush(&mut self, request_rotate: bool) -> Result<(u32, u64, bool)> {
         self.compress_batch();
         let batch = self.buf.as_mut();
         let (mut batch_header, batch_payload) = batch.split_at_mut(BATCH_HEADER_SIZE);
@@ -417,7 +417,7 @@ impl WalWriter {
         // Check should_rotate or should_chunk after put this write batch to buf avoid
         // file size overflow.
         let mut throttle_sleep = Duration::ZERO;
-        if self.should_rotate() {
+        if self.should_rotate(request_rotate) {
             while !self.safe_to_rotate() {
                 std::thread::sleep(std::time::Duration::from_secs(1));
                 throttle_sleep += std::time::Duration::from_secs(1);
@@ -456,7 +456,11 @@ impl WalWriter {
         }
     }
 
-    pub(crate) fn write_batch(&mut self, wb: &[PeerBatch]) -> Result<(u32, u64, bool)> {
+    pub(crate) fn write_batch(
+        &mut self,
+        wb: &[PeerBatch],
+        request_rotate: bool,
+    ) -> Result<(u32, u64, bool)> {
         for peer_batch in wb {
             self.append_region_data(peer_batch);
         }
@@ -471,7 +475,7 @@ impl WalWriter {
             );
             return Err(Error::MaxBatchSizeExceeded);
         }
-        self.flush()
+        self.flush(request_rotate)
     }
 
     fn find_largest_region(&self, wb: &[PeerBatch]) -> u64 {
@@ -512,9 +516,9 @@ impl WalWriter {
         }
     }
 
-    fn should_rotate(&self) -> bool {
+    fn should_rotate(&self, ignore_size: bool) -> bool {
         let current_size = self.buf.len() + self.file_off as usize;
-        current_size > self.wal_size && self.writer_type != WriterType::Async
+        (ignore_size || current_size > self.wal_size) && self.writer_type != WriterType::Async
     }
 
     // If the current epoch id is 5, the rotated epoch id is 6, it would overwrite
@@ -587,10 +591,16 @@ pub(crate) enum WalWriterExt {
 const DOUBLE_WRITE_UNHEALTHY_THRESHOLD: usize = 4096;
 
 impl WalWriterExt {
-    pub(crate) fn write_batch(&mut self, wb: Arc<Vec<PeerBatch>>) -> Result<(u32, u64, bool)> {
+    pub(crate) fn write_batch(
+        &mut self,
+        wb: Arc<Vec<PeerBatch>>,
+        request_rotate: bool,
+    ) -> Result<(u32, u64, bool)> {
         match self {
-            WalWriterExt::SingleWriter(writer) => writer.write_batch(&wb),
-            WalWriterExt::DoubleWriter(double_writer) => double_writer.write_batch(wb),
+            WalWriterExt::SingleWriter(writer) => writer.write_batch(&wb, request_rotate),
+            WalWriterExt::DoubleWriter(double_writer) => {
+                double_writer.write_batch(wb, request_rotate)
+            }
         }
     }
 
@@ -626,7 +636,7 @@ fn load_epoch_offset(wal_dir: &Path, manifest_epoch: u32) -> Result<(u32, u64)> 
         epoch_id += 1;
     }
     let mut iter = WalIterator::new(wal_dir, epoch_id)?;
-    iter.iterate_batch(|_, _| {})?;
+    iter.iterate_batch_with_corruption_truncation(wal_dir, |_, _| {})?;
     Ok((epoch_id, iter.offset))
 }
 
@@ -715,13 +725,18 @@ impl DoubleWriter {
         Ok(())
     }
 
-    pub(crate) fn write_batch(&mut self, wb: Arc<Vec<PeerBatch>>) -> Result<(u32, u64, bool)> {
+    pub(crate) fn write_batch(
+        &mut self,
+        wb: Arc<Vec<PeerBatch>>,
+        request_rotate: bool,
+    ) -> Result<(u32, u64, bool)> {
         let (tx, rx) = tikv_util::mpsc::bounded(2);
         for sender in &self.senders {
             sender
                 .send(DoubleWriterMessage::Write {
                     wb: wb.clone(),
                     res_tx: tx.clone(),
+                    request_rotate,
                 })
                 .unwrap();
         }
@@ -770,6 +785,7 @@ pub(crate) enum DoubleWriterMessage {
     Write {
         wb: Arc<Vec<PeerBatch>>,
         res_tx: Sender<Result<(u32, u64, bool)>>,
+        request_rotate: bool,
     },
     OpenFile {
         epoch_id: u32,
@@ -796,7 +812,11 @@ impl DoubleWriterWorker {
     pub(crate) fn run(&mut self) {
         while let Ok(msg) = self.rx.recv() {
             match msg {
-                DoubleWriterMessage::Write { wb, res_tx } => {
+                DoubleWriterMessage::Write {
+                    wb,
+                    res_tx,
+                    request_rotate,
+                } => {
                     if !self.healthy {
                         continue;
                     }
@@ -811,7 +831,7 @@ impl DoubleWriterWorker {
                         RFENGINE_DOUBLE_WRITE_HEALTHY_GAUGE.set(0);
                         continue;
                     }
-                    let _ = res_tx.send(self.writer.write_batch(&wb));
+                    let _ = res_tx.send(self.writer.write_batch(&wb, request_rotate));
                 }
                 DoubleWriterMessage::OpenFile {
                     epoch_id,
@@ -984,5 +1004,65 @@ mod tests {
         let err = res.unwrap_err();
         assert!(matches!(err, Error::MaxBatchSizeExceeded));
         assert_eq!(tikv_util::get_current_region(), largest_region);
+    }
+
+    fn corrupt_wal_tail(wal_dir: &std::path::Path, epoch: u32, wal_name: &str) {
+        let filename = wal_file_name(wal_dir, epoch);
+        let mut it = WalIterator::new(wal_dir, epoch).unwrap();
+        it.iterate_batch(|_, _| {}).unwrap();
+        let write_offset = it.offset - 4096 + BATCH_HEADER_SIZE as u64;
+        info!(
+            "write corrupted data to {} wal offset: {} at epoch: {}",
+            wal_name, write_offset, epoch
+        );
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(filename)
+            .unwrap();
+        file.write_all_at(&[0u8; 10], write_offset).unwrap();
+        file.sync_all().unwrap();
+    }
+
+    #[test]
+    fn test_load_secondary_corruption() {
+        init_logger();
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let wal_size = 128 * 1024_usize;
+        let dir_path = tmp_dir.path();
+        let sync_wal_path = dir_path.join("wal-sync");
+        let wal_secondary_path = dir_path.join("wal-secondary");
+        let mut cfg = Config::new(wal_size);
+        cfg.wal_sync_dir = sync_wal_path.to_str().unwrap().to_owned();
+        cfg.wal_secondary_dir = wal_secondary_path.to_str().unwrap().to_owned();
+
+        let engine = RfEngine::open(dir_path, &cfg, None, None).unwrap();
+        prepare_rfengine(&engine);
+        engine.stop_worker(true);
+
+        let epoch = {
+            let writer = engine.writer.lock().unwrap();
+            writer.get_epoch_id()
+        };
+        let mut sync_it = WalIterator::new(&sync_wal_path, epoch).unwrap();
+        sync_it.iterate_batch(|_, _| {}).unwrap();
+        let expected_sync_offset = sync_it.offset;
+        corrupt_wal_tail(&wal_secondary_path, epoch, "secondary");
+
+        // RfEngine should recover from the last corrupted secondary wal tail.
+        let engine = RfEngine::open(dir_path, &cfg, None, None).unwrap();
+        assert_eq!(engine.peers.len(), 10);
+        let recovered_epoch = {
+            let writer = engine.writer.lock().unwrap();
+            writer.get_epoch_id()
+        };
+        assert_eq!(recovered_epoch, epoch);
+
+        let mut sync_it = WalIterator::new(&sync_wal_path, recovered_epoch).unwrap();
+        sync_it.iterate_batch(|_, _| {}).unwrap();
+        let mut secondary_it = WalIterator::new(&wal_secondary_path, recovered_epoch).unwrap();
+        secondary_it.iterate_batch(|_, _| {}).unwrap();
+        assert_eq!(sync_it.offset, expected_sync_offset);
+        assert_eq!(secondary_it.offset, expected_sync_offset);
+        engine.stop_worker(false);
     }
 }

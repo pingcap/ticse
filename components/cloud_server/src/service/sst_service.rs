@@ -136,7 +136,7 @@ where
         cmd.set_header(header);
         cmd.set_requests(vec![req].into());
         let (cb, future) = paired_future_callback();
-        router.send_command(cmd, trace_ctx, Callback::Read(cb));
+        router.send_command(cmd, trace_ctx, Callback::read(cb));
         let mut res = future.await.map_err(|_| {
             let mut err = errorpb::Error::default();
             let err_str = "too many sst files are ingesting";

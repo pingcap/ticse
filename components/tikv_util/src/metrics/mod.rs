@@ -17,6 +17,11 @@ mod process_linux;
 #[cfg(target_os = "linux")]
 pub use self::process_linux::monitor_process;
 
+#[cfg(target_os = "linux")]
+mod psi_linux;
+#[cfg(target_os = "linux")]
+pub use self::psi_linux::{monitor_system_psi, PSI_PATH};
+
 #[cfg(not(target_os = "linux"))]
 mod threads_dummy;
 #[cfg(not(target_os = "linux"))]
@@ -27,6 +32,13 @@ mod process_dummy;
 pub use self::allocator_metrics::monitor_allocator_stats;
 #[cfg(not(target_os = "linux"))]
 pub use self::process_dummy::monitor_process;
+
+#[cfg(not(target_os = "linux"))]
+mod psi_dummy;
+#[cfg(not(target_os = "linux"))]
+pub use self::psi_dummy::monitor_system_psi;
+#[cfg(not(target_os = "linux"))]
+pub const PSI_PATH: &str = "";
 
 pub mod allocator_metrics;
 
@@ -117,6 +129,65 @@ pub fn convert_record_pairs(m: HashMap<String, u64>) -> RecordPairVec {
         })
         .collect()
 }
+
+#[cfg(target_os = "linux")]
+pub fn warn_if_kernel_metrics_disabled() {
+    use std::{fs, path::Path};
+
+    fn read_flag(path: &str) -> Option<String> {
+        fs::read_to_string(path).ok().map(|s| s.trim().to_owned())
+    }
+
+    match read_flag("/proc/sys/kernel/task_delayacct") {
+        Some(v) if v == "1" => {}
+        Some(_) => {
+            warn!(
+                "task_delayacct is disabled; thread_blkio_delay_seconds_total will stay zero";
+                "hint" => "echo 1 > /proc/sys/kernel/task_delayacct"
+            );
+        }
+        None => {
+            warn!(
+                "task_delayacct sysctl missing; thread_blkio_delay_seconds_total will stay zero";
+                "path" => "/proc/sys/kernel/task_delayacct"
+            );
+        }
+    }
+
+    match read_flag("/proc/sys/kernel/sched_schedstats") {
+        Some(v) if v == "1" => {}
+        Some(_) => {
+            warn!(
+                "sched_schedstats is disabled; run_queue_wait and sched_timeslices metrics will stay zero";
+                "hint" => "echo 1 > /proc/sys/kernel/sched_schedstats or boot with schedstats=enable"
+            );
+        }
+        None => {
+            warn!(
+                "sched_schedstats sysctl missing; run_queue_wait and sched_timeslices metrics will stay zero";
+                "path" => "/proc/sys/kernel/sched_schedstats"
+            );
+        }
+    }
+
+    if !Path::new("/proc/pressure/cpu").exists() {
+        warn!(
+            "PSI /proc/pressure not available; pressure_stall metrics will be empty";
+            "hint" => "requires CONFIG_PSI=y and a kernel that exposes /proc/pressure"
+        );
+    }
+
+    // cgroup v2 preferred for accurate PSI in containerized environments.
+    if !Path::new("/sys/fs/cgroup/cgroup.controllers").exists() {
+        warn!(
+            "cgroup v2 not detected; PSI accuracy may be reduced in containers";
+            "hint" => "enable cgroup v2 (unified hierarchy) on the host"
+        );
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn warn_if_kernel_metrics_disabled() {}
 
 #[cfg(test)]
 mod tests {

@@ -12,7 +12,7 @@ use cloud_encryption::{EncryptionKey, MasterKey};
 use kvengine::{dfs, table::ChecksumType};
 use pd_client::PdClient;
 use serde_derive::{Deserialize, Serialize};
-use tikv_util::{mpsc::Sender, warn};
+use tikv_util::{mpsc::Sender, warn, AsyncSafeRuntime};
 
 use crate::{
     checkpoint::LocalFileCheckpointStorage, kv::DuplicateEntry, metrics::LOAD_DATA_TASK_STATE,
@@ -142,7 +142,9 @@ pub struct LoadDataContext {
     pub dir: PathBuf,
     pub dfs: Arc<dyn dfs::Dfs>,
     pub pd: Arc<dyn PdClient>,
-    pub runtime: Arc<tokio::runtime::Runtime>,
+    // Load-data work runs on detached std::threads. Keep an owned runtime ref
+    // here so the worker thread pool outlives any in-flight task threads.
+    pub runtime: Arc<AsyncSafeRuntime>,
     pub master_key: MasterKey,
     pub encryption_key_manager: Arc<cloud_encryption::EncryptionKeyManager>,
 }

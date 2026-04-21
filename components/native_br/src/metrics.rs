@@ -42,4 +42,27 @@ lazy_static! {
         exponential_buckets(1.0, 2.0, 16).unwrap()
     )
     .unwrap();
+    pub static ref NATIVE_BR_RESTORE_PENDING_DATA_SIZE: IntGauge = register_int_gauge!(
+        "native_br_restore_pending_data_size",
+        "Restore pending data size",
+    )
+    .unwrap();
+    pub static ref NATIVE_BR_RESTORED_DATA_SIZE: IntCounter =
+        register_int_counter!("native_br_restored_data_size", "Restored data size",).unwrap();
+    pub static ref NATIVE_BR_RESTORED_KV_SIZE: IntCounter =
+        register_int_counter!("native_br_restored_kv_size", "Restored kv size",).unwrap();
+    pub static ref NATIVE_BR_RATE_LIMITER_WAIT_DURATION_SECS: HistogramVec =
+        register_histogram_vec!(
+            "native_br_rate_limiter_wait_duration_secs",
+            "Duration of rate limiter wait in seconds",
+            &["source"],
+            exponential_buckets(0.001, 2.0, 20).unwrap()
+        )
+        .unwrap();
+    pub static ref NATIVE_BR_RATE_LIMITER_BYTES_TOTAL: IntCounterVec = register_int_counter_vec!(
+        "native_br_rate_limiter_bytes_total",
+        "Total bytes consumed through rate limiter",
+        &["source"],
+    )
+    .unwrap();
 }

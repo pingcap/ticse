@@ -1,12 +1,16 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{ops::Deref, sync::Arc, time::Duration};
+use std::{collections::VecDeque, fmt::Write, ops::Deref, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use bytes::{Buf, BufMut, Bytes};
+use codec::number::NumberDecoder;
 use http::{header, StatusCode};
 use kvengine::{dfs::DFS_REMOTE_CACHE_ADDR_HEADER, SnapAccess, LOCK_CF};
-use kvproto::coprocessor::Response;
+use kvproto::{
+    coprocessor::{KeyRange, Response},
+    kvrpcpb,
+};
 use protobuf::Message;
 use security::SecurityManager;
 use tikv_alloc::MemoryTraceGuard;
@@ -17,12 +21,15 @@ use tikv_util::{
     http::{HeaderExt, CONTENT_TYPE_PROTOBUF},
     retry::sleep_async,
 };
-use tipb::DagRequest;
+use tipb::{DagRequest, ExecType, Executor, ExprType::ColumnRef};
 use txn_types::{TimeStamp, TsSet};
 
 use crate::{
     coprocessor::{
-        metrics::{COPR_REMOTE_DAG_ESTIMATE_BLOCKS_HISTOGRAM, COPR_REMOTE_PROCESSED_SIZE},
+        metrics::{
+            COPR_REMOTE_DAG_ESTIMATE_BLOCKS_HISTOGRAM, COPR_REMOTE_OFFLOAD_DECISION_COUNTER,
+            COPR_REMOTE_PROCESSED_SIZE,
+        },
         Error, ReqContext, RequestHandler, Result, MEMTRACE_ROOT, REQ_TYPE_DAG,
     },
     storage::txn::check_locks,
@@ -33,8 +40,42 @@ pub const REMOTE_REQUEST_TIMEOUT: Duration = Duration::from_secs(60 * 5);
 pub const REMOTE_COP_FORMAT_V1: u32 = 1;
 
 const RETRY_MAX_ATTEMPTS: usize = 10;
+const REMOTE_MIN_PAGING_SIZE: u64 = 4096;
 const RETRY_BASE_DELAY: Duration = Duration::from_secs(1);
 const RETRY_MAX_DELAY: Duration = Duration::from_secs(30);
+const OFFLOAD_DECISION_OFFLOAD: &str = "offload";
+const OFFLOAD_DECISION_LOCAL: &str = "local";
+const OFFLOAD_REASON_OFFLOAD: &str = "eligible";
+const OFFLOAD_REASON_NO_REMOTE_CTX: &str = "no_remote_ctx";
+const OFFLOAD_REASON_NO_SNAPSHOT: &str = "no_snapshot";
+const OFFLOAD_REASON_NO_WORKER: &str = "no_worker";
+const OFFLOAD_REASON_NOT_DAG: &str = "not_dag";
+const OFFLOAD_REASON_NOT_LAZY_PATTERN: &str = "not_lazy_pattern";
+const OFFLOAD_REASON_LAZY_NO_HISTORY: &str = "lazy_no_history";
+const OFFLOAD_REASON_LAZY_BELOW_THRESHOLD: &str = "lazy_below_threshold";
+const OFFLOAD_REASON_INDEX_SMALL_PAGING_SKIP: &str = "index_small_paging_skip";
+const OFFLOAD_REASON_BLOCKS_TOO_SMALL: &str = "blocks_too_small";
+
+#[derive(Copy, Clone, Eq, PartialEq)]
+enum LazyShouldOffloadDecision {
+    Offload,
+    NoHistory,
+    BelowThreshold,
+}
+
+impl LazyShouldOffloadDecision {
+    fn should_offload(self) -> bool {
+        matches!(self, Self::Offload)
+    }
+
+    fn local_reason(self) -> &'static str {
+        match self {
+            Self::NoHistory => OFFLOAD_REASON_LAZY_NO_HISTORY,
+            Self::BelowThreshold => OFFLOAD_REASON_LAZY_BELOW_THRESHOLD,
+            Self::Offload => unreachable!(),
+        }
+    }
+}
 
 #[derive(Default, Debug)]
 pub struct RemoteRequest {
@@ -166,9 +207,11 @@ pub struct RemoteContextCore {
     pub cop_worker_provider: Arc<dyn CopWorkerProvider>,
     pub cop_min_blocks_size: usize,
     pub cop_num_ranges: usize,
+    pub cop_min_process_duration: Duration,
     pub runtime: tokio::runtime::Handle,
     pub client: security::HttpClient,
     status_addr: String,
+    lazy_remote_patterns: dashmap::DashMap<String, RemotePatternStats>,
 }
 
 pub trait CopWorkerProvider: Send + Sync {
@@ -194,6 +237,7 @@ impl RemoteContext {
         cop_worker_url: String,
         cop_min_blocks_size: usize,
         cop_num_ranges: usize,
+        cop_min_process_duration: Duration,
         security_mgr: Arc<SecurityManager>,
         runtime: tokio::runtime::Handle,
         status_addr: String,
@@ -207,17 +251,68 @@ impl RemoteContext {
         let cop_worker_provider = Arc::new(StaticCopWorkerProvider {
             worker_url: cop_worker_url,
         });
+        let lazy_remote_patterns = dashmap::DashMap::new();
         Some(Self {
             core: Arc::new(RemoteContextCore {
                 remote_worker_url,
                 cop_min_blocks_size,
                 cop_num_ranges,
+                cop_min_process_duration,
                 cop_worker_provider,
                 runtime,
                 client,
                 status_addr,
+                lazy_remote_patterns,
             }),
         })
+    }
+
+    pub fn report_lazy_remote_pattern(
+        &self,
+        pattern: String,
+        processed_size: usize,
+        processed_duration: Duration,
+    ) {
+        let mut stats = self.lazy_remote_patterns.entry(pattern).or_default();
+        stats.push(processed_size, processed_duration);
+    }
+
+    pub fn should_offload(&self, pattern: &str) -> bool {
+        self.should_offload_decision(pattern).should_offload()
+    }
+
+    /// Offload decision tree for a DAG request. Every terminal branch
+    /// records a `tikv_coprocessor_remote_offload_decision_total{decision,
+    /// reason}` sample so operators can attribute local/offload ratios to
+    /// the specific gate.
+    ///
+    /// ```text
+    /// [DAG Request]
+    ///     |
+    ///     v
+    /// [try_remote_dag_handler]                              -> decision_total{decision,reason}
+    ///     |
+    ///     +-- missing remote_ctx/snapshot/worker/not_dag -> local, reason=no_*/not_dag
+    ///     |
+    ///     +-- has lazy_pattern?
+    ///     |     yes: check lazy.should_offload()
+    ///     |          |
+    ///     |          +-- no history ------------------- -> local, reason=lazy_no_history
+    ///     |          +-- avg below threshold ---------- -> local, reason=lazy_below_threshold
+    ///     |          +-- avg over threshold ----------- -> continue
+    ///     |     no:  if has_limit ---------------------> local, reason=not_lazy_pattern
+    ///     |          else ---------------------------- -> continue
+    ///     |
+    ///     +-- index small paging ----------------------> local, reason=index_small_paging_skip
+    ///     +-- blocks estimate too small ---------------> local, reason=blocks_too_small
+    ///     +-- all gates passed ------------------------> offload, reason=offload
+    /// ```
+    fn should_offload_decision(&self, pattern: &str) -> LazyShouldOffloadDecision {
+        if let Some(stats) = self.lazy_remote_patterns.get(pattern) {
+            stats.should_offload_decision(self.cop_min_blocks_size, self.cop_min_process_duration)
+        } else {
+            LazyShouldOffloadDecision::NoHistory
+        }
     }
 }
 
@@ -226,23 +321,63 @@ pub(crate) fn try_remote_dag_handler(
     dag: &DagRequest,
     req_ctx: &ReqContext,
     remote_ctx: Option<RemoteContext>,
+    paging_size: Option<u64>,
 ) -> Option<Box<dyn RequestHandler>> {
-    let remote_ctx = remote_ctx?;
+    let Some(remote_ctx) = remote_ctx else {
+        observe_remote_offload_decision(OFFLOAD_DECISION_LOCAL, OFFLOAD_REASON_NO_REMOTE_CTX);
+        return None;
+    };
+    let Some(snap) = snap.cloned() else {
+        observe_remote_offload_decision(OFFLOAD_DECISION_LOCAL, OFFLOAD_REASON_NO_SNAPSHOT);
+        return None;
+    };
     let start_ts = req_ctx.txn_start_ts.into_inner();
-    let snap = snap.cloned()?;
-    let worker_addr = remote_ctx
+    let Some(worker_addr) = remote_ctx
         .cop_worker_provider
-        .get(snap.get_keyspace_id(), start_ts)?;
+        .get(snap.get_keyspace_id(), start_ts)
+    else {
+        observe_remote_offload_decision(OFFLOAD_DECISION_LOCAL, OFFLOAD_REASON_NO_WORKER);
+        return None;
+    };
     let keyspace_id = snap.get_keyspace_id();
-    let last_executor = dag.get_executors().last().unwrap();
-    if last_executor.has_limit() {
-        let limit = last_executor.get_limit();
-        if limit.get_partition_by().is_empty() {
-            // Do not offload coprocessor with limit because the actual cost may be much
-            // smaller.
+    if let Some(paging_size) = paging_size {
+        if is_index_full_scan(dag) && paging_size <= REMOTE_MIN_PAGING_SIZE {
+            // Do not offload index full scan with small paging size because the upper layer
+            // operator may quickly finish the query.
+            observe_remote_offload_decision(
+                OFFLOAD_DECISION_LOCAL,
+                OFFLOAD_REASON_INDEX_SMALL_PAGING_SKIP,
+            );
             return None;
         }
     }
+    let executors = dag.get_executors();
+    if executors.is_empty() {
+        observe_remote_offload_decision(OFFLOAD_DECISION_LOCAL, OFFLOAD_REASON_NOT_DAG);
+        return None;
+    }
+    let lazy_remote_pattern = if let Some(lazy_remote_pattern) = &req_ctx.lazy_remote_pattern {
+        // Dag that extracts lazy remote pattern should be offloaded to remote
+        // coprocessor based on actual execution cost.
+        let decision = remote_ctx.should_offload_decision(lazy_remote_pattern);
+        if !decision.should_offload() {
+            observe_remote_offload_decision(OFFLOAD_DECISION_LOCAL, decision.local_reason());
+            return None;
+        }
+        lazy_remote_pattern.as_str()
+    } else {
+        let last_executor = executors.last().unwrap();
+        if last_executor.has_limit() {
+            // Do not offload coprocessor with limit because the actual cost may be much
+            // smaller.
+            observe_remote_offload_decision(
+                OFFLOAD_DECISION_LOCAL,
+                OFFLOAD_REASON_NOT_LAZY_PATTERN,
+            );
+            return None;
+        }
+        ""
+    };
     let mut ranges = Vec::with_capacity(req_ctx.ranges.len());
     for ran in &req_ctx.ranges {
         let start = Bytes::copy_from_slice(&ran.start);
@@ -258,6 +393,7 @@ pub(crate) fn try_remote_dag_handler(
     let min_blocks_size =
         calc_min_blocks_size(req_ctx.txn_start_ts, remote_ctx.cop_min_blocks_size);
     if blocks_size < min_blocks_size {
+        observe_remote_offload_decision(OFFLOAD_DECISION_LOCAL, OFFLOAD_REASON_BLOCKS_TOO_SMALL);
         return None;
     }
     COPR_REMOTE_DAG_ESTIMATE_BLOCKS_HISTOGRAM.observe(blocks_size as f64);
@@ -269,8 +405,9 @@ pub(crate) fn try_remote_dag_handler(
         req_ctx.txn_start_ts.into_inner()
     );
     info!(
-        "{} send remote coprocessor blocks_size:{} ranges:{}",
+        "{} {} send remote coprocessor blocks_size:{} ranges:{}",
         tag,
+        lazy_remote_pattern,
         blocks_size,
         ranges.len(),
     );
@@ -284,7 +421,7 @@ pub(crate) fn try_remote_dag_handler(
     // Set the `paging_size` to a large enough value to reduce the number of
     // requests.
     cop_req.paging_size = u32::MAX as u64;
-    Some(
+    let handler = Some(
         RemoteDagDispatcher::new(
             cop_req,
             snap,
@@ -296,7 +433,21 @@ pub(crate) fn try_remote_dag_handler(
             req_ctx.deadline,
         )
         .into_boxed(),
-    )
+    );
+    observe_remote_offload_decision(OFFLOAD_DECISION_OFFLOAD, OFFLOAD_REASON_OFFLOAD);
+    handler
+}
+
+fn is_index_full_scan(dag: &DagRequest) -> bool {
+    let executors = dag.get_executors();
+    executors.len() == 1 && executors[0].get_tp() == ExecType::TypeIndexScan
+}
+
+#[inline]
+fn observe_remote_offload_decision(decision: &str, reason: &str) {
+    COPR_REMOTE_OFFLOAD_DECISION_COUNTER
+        .with_label_values(&[decision, reason])
+        .inc();
 }
 
 pub struct RemoteDagDispatcher {
@@ -307,6 +458,7 @@ pub struct RemoteDagDispatcher {
     remote_ctx: RemoteContext,
     worker_addr: String,
     tag: String,
+    remote_ru_v2: Option<kvrpcpb::Ruv2>,
     deadline: Deadline,
 }
 
@@ -329,6 +481,7 @@ impl RemoteDagDispatcher {
             remote_ctx,
             worker_addr,
             tag,
+            remote_ru_v2: None,
             deadline,
         }
     }
@@ -375,7 +528,7 @@ impl RemoteDagDispatcher {
                     let dur_left: Duration =
                         deadline.check().map_err(|_| Error::DeadlineExceeded)?;
 
-                    error!(
+                    warn!(
                         "{} dispatch remote coprocessor error {:?}, attempts {}, {:?} until deadline",
                         self.tag,
                         err,
@@ -411,6 +564,7 @@ impl RequestHandler for RemoteDagDispatcher {
                     .get_scan_detail_v2()
                     .get_processed_versions_size();
                 COPR_REMOTE_PROCESSED_SIZE.inc_by(processed_size);
+                self.remote_ru_v2 = Some(resp.get_exec_details_v2().get_ru_v2().clone());
                 Ok(MEMTRACE_ROOT.trace_guard(resp, memory_size))
             }
             Err(Error::Other(e)) => {
@@ -430,6 +584,146 @@ impl RequestHandler for RemoteDagDispatcher {
         &mut self,
     ) -> Result<(Option<kvproto::coprocessor::Response>, bool)> {
         unimplemented!()
+    }
+
+    fn collect_executor_inputs(&self, dest: &mut kvrpcpb::ExecutorInputs) {
+        collect_remote_executor_inputs(self.remote_ru_v2.as_ref(), dest);
+    }
+
+    fn collect_executor_iterations(&self) -> u64 {
+        collect_remote_executor_iterations(self.remote_ru_v2.as_ref())
+    }
+}
+
+fn collect_remote_executor_inputs(
+    remote_ru_v2: Option<&kvrpcpb::Ruv2>,
+    dest: &mut kvrpcpb::ExecutorInputs,
+) {
+    if let Some(remote_ru_v2) = remote_ru_v2 {
+        *dest = remote_ru_v2.get_executor_inputs().clone();
+    }
+}
+
+fn collect_remote_executor_iterations(remote_ru_v2: Option<&kvrpcpb::Ruv2>) -> u64 {
+    remote_ru_v2.map_or(0, kvrpcpb::Ruv2::get_coprocessor_executor_iterations)
+}
+
+impl RemoteContext {
+    pub fn extract(
+        &self,
+        keyspace_id: u32,
+        ranges: &[KeyRange],
+        dag: &DagRequest,
+    ) -> Option<String> {
+        let executors = dag.get_executors();
+        if executors.is_empty() {
+            return None;
+        }
+        let scan_executor = &executors[0];
+        if ranges.len() >= self.cop_num_ranges {
+            // Large range pattern.
+            let mut str_buf = String::new();
+            write!(str_buf, "k{}", keyspace_id).unwrap();
+            Self::write_scan_digest(&mut str_buf, scan_executor);
+            write!(str_buf, "r").unwrap();
+            return Some(str_buf);
+        }
+        if executors.len() < 3 {
+            return None;
+        }
+        let last_executor = &executors[executors.len() - 1];
+        let second_last_executor = &executors[executors.len() - 2];
+        if !last_executor.has_limit() || !second_last_executor.has_selection() {
+            return None;
+        }
+        // Selection with limit pattern.
+        let mut str_buf = String::new();
+        write!(str_buf, "k{}", keyspace_id).unwrap();
+        Self::write_scan_digest(&mut str_buf, scan_executor);
+        let selection = second_last_executor.get_selection();
+        Self::write_selection_digest(&mut str_buf, selection);
+        Some(str_buf)
+    }
+
+    fn write_scan_digest(s: &mut String, executor: &Executor) {
+        match executor.get_tp() {
+            ExecType::TypeTableScan => {
+                let tbl_scan = executor.get_tbl_scan();
+                write!(s, "t{}", tbl_scan.get_table_id()).unwrap();
+                for col in tbl_scan.get_columns() {
+                    write!(s, "c{}", col.get_column_id()).unwrap();
+                }
+            }
+            ExecType::TypeIndexScan => {
+                let idx_scan = executor.get_idx_scan();
+                write!(s, "t{}", idx_scan.get_table_id()).unwrap();
+                write!(s, "i{}", idx_scan.get_index_id()).unwrap();
+                for col in idx_scan.get_columns() {
+                    write!(s, "c{}", col.get_column_id()).unwrap();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn write_selection_digest(s: &mut String, selection: &tipb::Selection) {
+        s.push('s');
+        for expr in selection.get_conditions() {
+            Self::extract_expr(s, expr);
+        }
+    }
+
+    fn extract_expr(s: &mut String, expr: &tipb::Expr) {
+        if expr.get_tp() == ColumnRef {
+            write!(s, "c{}", expr.get_val().read_i64().unwrap_or_default()).unwrap();
+        }
+        if !expr.get_children().is_empty() {
+            for child in expr.get_children() {
+                Self::extract_expr(s, child);
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct RemotePatternStats {
+    process_stats: VecDeque<ProcessStat>,
+}
+
+#[derive(Default, Copy, Clone)]
+struct ProcessStat {
+    size: usize,
+    duration: Duration,
+}
+
+impl RemotePatternStats {
+    fn push(&mut self, processed_size: usize, process_duration: Duration) {
+        self.process_stats.push_back(ProcessStat {
+            size: processed_size,
+            duration: process_duration,
+        });
+        if self.process_stats.len() > 5 {
+            self.process_stats.pop_front();
+        }
+    }
+
+    fn should_offload_decision(
+        &self,
+        threshold_size: usize,
+        threshold_dur: Duration,
+    ) -> LazyShouldOffloadDecision {
+        if self.process_stats.len() < 2 {
+            return LazyShouldOffloadDecision::NoHistory;
+        }
+        let sum_size: usize = self.process_stats.iter().map(|x| x.size).sum();
+        let avg_size = sum_size / self.process_stats.len();
+        let sum_duration: Duration = self.process_stats.iter().map(|stat| stat.duration).sum();
+        let avg_duration = sum_duration / self.process_stats.len() as u32;
+        if avg_size > threshold_size || avg_duration > threshold_dur {
+            LazyShouldOffloadDecision::Offload
+        } else {
+            LazyShouldOffloadDecision::BelowThreshold
+        }
     }
 }
 
@@ -521,6 +815,10 @@ pub fn decode_remote_cop_request(body: &[u8]) -> Result<(&[u8], &[u8], &[u8])> {
 
 #[cfg(test)]
 mod tests {
+    use codec::number::NumberEncoder;
+    use tidb_query_datatype::{FieldTypeAccessor, FieldTypeTp};
+    use tipb::{Expr, ScalarFuncSig};
+
     use super::*;
 
     #[test]
@@ -566,5 +864,540 @@ mod tests {
         assert_eq!(calc_min_blocks_size(ts, conf_min_blocks_size), 512);
         let ts = TimeStamp::compose(phys_now + 20 * 1000, 1);
         assert_eq!(calc_min_blocks_size(ts, conf_min_blocks_size), 512);
+    }
+
+    #[test]
+    fn test_remote_pattern() {
+        let mut dag = DagRequest::default();
+        dag.mut_executors()
+            .push(new_table_scan_executor(1, vec![1, 2, 3]));
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let remote_ctx = RemoteContext::new(
+            "a".to_string(),
+            "b".to_string(),
+            100,
+            2,
+            Duration::from_millis(10),
+            Arc::new(security::SecurityManager::default()),
+            runtime.handle().clone(),
+            "".to_string(),
+        )
+        .unwrap();
+        let make_key_range = |start: u8, end: u8| KeyRange {
+            start: vec![start],
+            end: vec![end],
+            ..Default::default()
+        };
+        let small_key_ranges = vec![make_key_range(1, 2)];
+        assert!(remote_ctx.extract(1, &small_key_ranges, &dag).is_none());
+        let large_key_ranges = vec![
+            make_key_range(1, 2),
+            make_key_range(3, 4),
+            make_key_range(5, 6),
+        ];
+        let large_key_range_pattern = remote_ctx.extract(1, &large_key_ranges, &dag).unwrap();
+        assert_eq!(large_key_range_pattern, "k1t1c1c2c3r");
+
+        assert!(remote_ctx.extract(1, &small_key_ranges, &dag).is_none());
+        dag.mut_executors().push(new_selection(vec![1, 2]));
+        assert!(remote_ctx.extract(1, &small_key_ranges, &dag).is_none());
+        dag.mut_executors().push(new_limit(100));
+        let tbl_pattern = remote_ctx.extract(1, &small_key_ranges, &dag).unwrap();
+        assert_eq!(tbl_pattern, "k1t1c1c2c3sc1c2");
+
+        let mut idx_dag = dag.clone();
+        let executors = idx_dag.mut_executors();
+        executors[0] = new_index_scan_executor(3, 2, vec![1, 2, 3]);
+        let idx_pattern = remote_ctx.extract(1, &small_key_ranges, &idx_dag).unwrap();
+        assert_eq!(idx_pattern, "k1t3i2c1c2c3sc1c2");
+
+        let short_process_dur = Duration::from_millis(5);
+        let long_process_dur = Duration::from_millis(100);
+        remote_ctx.report_lazy_remote_pattern(tbl_pattern.clone(), 101, long_process_dur);
+        assert!(!remote_ctx.should_offload(&tbl_pattern));
+        remote_ctx.report_lazy_remote_pattern(tbl_pattern.clone(), 101, long_process_dur);
+        assert!(remote_ctx.should_offload(&tbl_pattern));
+
+        #[derive(Debug)]
+        struct Case {
+            processed_size: usize,
+            process_duration: Duration,
+            should_offload: bool,
+        }
+        let cases = vec![
+            Case {
+                processed_size: 50,
+                process_duration: short_process_dur,
+                should_offload: false,
+            },
+            Case {
+                processed_size: 50,
+                process_duration: long_process_dur,
+                should_offload: true,
+            },
+            Case {
+                processed_size: 101,
+                process_duration: short_process_dur,
+                should_offload: true,
+            },
+            Case {
+                processed_size: 101,
+                process_duration: long_process_dur,
+                should_offload: true,
+            },
+        ];
+        for case in cases {
+            for _ in 0..10 {
+                remote_ctx.report_lazy_remote_pattern(
+                    tbl_pattern.clone(),
+                    case.processed_size,
+                    case.process_duration,
+                );
+            }
+            assert_eq!(
+                remote_ctx.should_offload(&tbl_pattern),
+                case.should_offload,
+                "case: {:?}",
+                case
+            );
+        }
+    }
+
+    #[test]
+    fn test_collect_remote_ru_v2_metrics() {
+        let mut remote_ru_v2 = kvrpcpb::Ruv2::default();
+        remote_ru_v2.set_coprocessor_executor_iterations(7);
+        remote_ru_v2
+            .mut_executor_inputs()
+            .set_tikv_coprocessor_executor_work_total_batch_table_scan(11);
+
+        let mut inputs = kvrpcpb::ExecutorInputs::default();
+        collect_remote_executor_inputs(Some(&remote_ru_v2), &mut inputs);
+
+        assert_eq!(collect_remote_executor_iterations(Some(&remote_ru_v2)), 7);
+        assert_eq!(
+            inputs.get_tikv_coprocessor_executor_work_total_batch_table_scan(),
+            11
+        );
+    }
+
+    #[test]
+    fn test_try_remote_dag_handler_no_remote_ctx_reason() {
+        let before = COPR_REMOTE_OFFLOAD_DECISION_COUNTER
+            .with_label_values(&[OFFLOAD_DECISION_LOCAL, OFFLOAD_REASON_NO_REMOTE_CTX])
+            .get();
+        let req_ctx = ReqContext::default_for_test();
+        let dag = DagRequest::default();
+        assert!(try_remote_dag_handler(None, &dag, &req_ctx, None, None).is_none());
+        let after = COPR_REMOTE_OFFLOAD_DECISION_COUNTER
+            .with_label_values(&[OFFLOAD_DECISION_LOCAL, OFFLOAD_REASON_NO_REMOTE_CTX])
+            .get();
+        assert_eq!(after, before + 1);
+    }
+
+    #[test]
+    fn test_try_remote_dag_handler_no_snapshot_reason() {
+        let before = COPR_REMOTE_OFFLOAD_DECISION_COUNTER
+            .with_label_values(&[OFFLOAD_DECISION_LOCAL, OFFLOAD_REASON_NO_SNAPSHOT])
+            .get();
+        let req_ctx = ReqContext::default_for_test();
+        let dag = DagRequest::default();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let remote_ctx = RemoteContext::new(
+            "http://remote-worker".to_string(),
+            "http://cop-worker".to_string(),
+            100,
+            2,
+            Duration::from_millis(10),
+            Arc::new(security::SecurityManager::default()),
+            runtime.handle().clone(),
+            "".to_string(),
+        )
+        .unwrap();
+        assert!(try_remote_dag_handler(None, &dag, &req_ctx, Some(remote_ctx), None).is_none());
+        let after = COPR_REMOTE_OFFLOAD_DECISION_COUNTER
+            .with_label_values(&[OFFLOAD_DECISION_LOCAL, OFFLOAD_REASON_NO_SNAPSHOT])
+            .get();
+        assert_eq!(after, before + 1);
+    }
+
+    #[test]
+    fn test_try_remote_dag_handler_no_worker_reason() {
+        let before = COPR_REMOTE_OFFLOAD_DECISION_COUNTER
+            .with_label_values(&[OFFLOAD_DECISION_LOCAL, OFFLOAD_REASON_NO_WORKER])
+            .get();
+        let req_ctx = ReqContext::default_for_test();
+        let mut dag = DagRequest::default();
+        dag.mut_executors()
+            .push(new_table_scan_executor(1, vec![1, 2, 3]));
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let remote_ctx = RemoteContext::new(
+            "http://remote-worker".to_string(),
+            "".to_string(),
+            100,
+            2,
+            Duration::from_millis(10),
+            Arc::new(security::SecurityManager::default()),
+            runtime.handle().clone(),
+            "".to_string(),
+        )
+        .unwrap();
+        let snap = new_test_snap_access();
+        assert!(
+            try_remote_dag_handler(Some(&snap), &dag, &req_ctx, Some(remote_ctx), None).is_none()
+        );
+        let after = COPR_REMOTE_OFFLOAD_DECISION_COUNTER
+            .with_label_values(&[OFFLOAD_DECISION_LOCAL, OFFLOAD_REASON_NO_WORKER])
+            .get();
+        assert_eq!(after, before + 1);
+    }
+
+    #[test]
+    fn test_try_remote_dag_handler_not_dag_reason() {
+        let before = COPR_REMOTE_OFFLOAD_DECISION_COUNTER
+            .with_label_values(&[OFFLOAD_DECISION_LOCAL, OFFLOAD_REASON_NOT_DAG])
+            .get();
+        let req_ctx = ReqContext::default_for_test();
+        let dag = DagRequest::default();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let remote_ctx = RemoteContext::new(
+            "http://remote-worker".to_string(),
+            "http://cop-worker".to_string(),
+            100,
+            2,
+            Duration::from_millis(10),
+            Arc::new(security::SecurityManager::default()),
+            runtime.handle().clone(),
+            "".to_string(),
+        )
+        .unwrap();
+        let snap = new_test_snap_access();
+        assert!(
+            try_remote_dag_handler(Some(&snap), &dag, &req_ctx, Some(remote_ctx), None).is_none()
+        );
+        let after = COPR_REMOTE_OFFLOAD_DECISION_COUNTER
+            .with_label_values(&[OFFLOAD_DECISION_LOCAL, OFFLOAD_REASON_NOT_DAG])
+            .get();
+        assert_eq!(after, before + 1);
+    }
+
+    #[test]
+    fn test_try_remote_dag_handler_not_lazy_pattern_reason() {
+        let before = COPR_REMOTE_OFFLOAD_DECISION_COUNTER
+            .with_label_values(&[OFFLOAD_DECISION_LOCAL, OFFLOAD_REASON_NOT_LAZY_PATTERN])
+            .get();
+        let req_ctx = req_ctx_with_lazy_pattern(None);
+        let mut dag = DagRequest::default();
+        dag.mut_executors()
+            .push(new_table_scan_executor(1, vec![1, 2, 3]));
+        dag.mut_executors().push(new_limit(1));
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let remote_ctx = RemoteContext::new(
+            "http://remote-worker".to_string(),
+            "http://cop-worker".to_string(),
+            100,
+            2,
+            Duration::from_millis(10),
+            Arc::new(security::SecurityManager::default()),
+            runtime.handle().clone(),
+            "".to_string(),
+        )
+        .unwrap();
+        let snap = new_test_snap_access();
+        assert!(
+            try_remote_dag_handler(Some(&snap), &dag, &req_ctx, Some(remote_ctx), None).is_none()
+        );
+        let after = COPR_REMOTE_OFFLOAD_DECISION_COUNTER
+            .with_label_values(&[OFFLOAD_DECISION_LOCAL, OFFLOAD_REASON_NOT_LAZY_PATTERN])
+            .get();
+        assert_eq!(after, before + 1);
+    }
+
+    #[test]
+    fn test_try_remote_dag_handler_lazy_no_history_reason() {
+        let before = COPR_REMOTE_OFFLOAD_DECISION_COUNTER
+            .with_label_values(&[OFFLOAD_DECISION_LOCAL, OFFLOAD_REASON_LAZY_NO_HISTORY])
+            .get();
+        let req_ctx = req_ctx_with_lazy_pattern(Some("lazy-pattern".to_string()));
+        let mut dag = DagRequest::default();
+        dag.mut_executors()
+            .push(new_table_scan_executor(1, vec![1, 2, 3]));
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let remote_ctx = RemoteContext::new(
+            "http://remote-worker".to_string(),
+            "http://cop-worker".to_string(),
+            100,
+            2,
+            Duration::from_millis(10),
+            Arc::new(security::SecurityManager::default()),
+            runtime.handle().clone(),
+            "".to_string(),
+        )
+        .unwrap();
+        let snap = new_test_snap_access();
+        assert!(
+            try_remote_dag_handler(Some(&snap), &dag, &req_ctx, Some(remote_ctx), None).is_none()
+        );
+        let after = COPR_REMOTE_OFFLOAD_DECISION_COUNTER
+            .with_label_values(&[OFFLOAD_DECISION_LOCAL, OFFLOAD_REASON_LAZY_NO_HISTORY])
+            .get();
+        assert_eq!(after, before + 1);
+    }
+
+    #[test]
+    fn test_try_remote_dag_handler_lazy_below_threshold_reason() {
+        let before = COPR_REMOTE_OFFLOAD_DECISION_COUNTER
+            .with_label_values(&[OFFLOAD_DECISION_LOCAL, OFFLOAD_REASON_LAZY_BELOW_THRESHOLD])
+            .get();
+        let req_ctx = req_ctx_with_lazy_pattern(Some("lazy-pattern".to_string()));
+        let mut dag = DagRequest::default();
+        dag.mut_executors()
+            .push(new_table_scan_executor(1, vec![1, 2, 3]));
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let remote_ctx = RemoteContext::new(
+            "http://remote-worker".to_string(),
+            "http://cop-worker".to_string(),
+            100,
+            2,
+            Duration::from_millis(10),
+            Arc::new(security::SecurityManager::default()),
+            runtime.handle().clone(),
+            "".to_string(),
+        )
+        .unwrap();
+        remote_ctx.report_lazy_remote_pattern(
+            "lazy-pattern".to_string(),
+            1,
+            Duration::from_millis(1),
+        );
+        remote_ctx.report_lazy_remote_pattern(
+            "lazy-pattern".to_string(),
+            1,
+            Duration::from_millis(1),
+        );
+        let snap = new_test_snap_access();
+        assert!(
+            try_remote_dag_handler(Some(&snap), &dag, &req_ctx, Some(remote_ctx), None).is_none()
+        );
+        let after = COPR_REMOTE_OFFLOAD_DECISION_COUNTER
+            .with_label_values(&[OFFLOAD_DECISION_LOCAL, OFFLOAD_REASON_LAZY_BELOW_THRESHOLD])
+            .get();
+        assert_eq!(after, before + 1);
+    }
+
+    #[test]
+    fn test_try_remote_dag_handler_index_small_paging_skip_reason() {
+        let before = COPR_REMOTE_OFFLOAD_DECISION_COUNTER
+            .with_label_values(&[
+                OFFLOAD_DECISION_LOCAL,
+                OFFLOAD_REASON_INDEX_SMALL_PAGING_SKIP,
+            ])
+            .get();
+        let req_ctx = ReqContext::default_for_test();
+        let mut dag = DagRequest::default();
+        dag.mut_executors()
+            .push(new_index_scan_executor(1, 2, vec![1, 2, 3]));
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let remote_ctx = RemoteContext::new(
+            "http://remote-worker".to_string(),
+            "http://cop-worker".to_string(),
+            100,
+            2,
+            Duration::from_millis(10),
+            Arc::new(security::SecurityManager::default()),
+            runtime.handle().clone(),
+            "".to_string(),
+        )
+        .unwrap();
+        let snap = new_test_snap_access();
+        assert!(
+            try_remote_dag_handler(
+                Some(&snap),
+                &dag,
+                &req_ctx,
+                Some(remote_ctx),
+                Some(REMOTE_MIN_PAGING_SIZE),
+            )
+            .is_none()
+        );
+        let after = COPR_REMOTE_OFFLOAD_DECISION_COUNTER
+            .with_label_values(&[
+                OFFLOAD_DECISION_LOCAL,
+                OFFLOAD_REASON_INDEX_SMALL_PAGING_SKIP,
+            ])
+            .get();
+        assert_eq!(after, before + 1);
+    }
+
+    #[test]
+    fn test_try_remote_dag_handler_blocks_too_small_reason_and_histograms() {
+        let reason_before = COPR_REMOTE_OFFLOAD_DECISION_COUNTER
+            .with_label_values(&[OFFLOAD_DECISION_LOCAL, OFFLOAD_REASON_BLOCKS_TOO_SMALL])
+            .get();
+        let dag_estimated_before = COPR_REMOTE_DAG_ESTIMATE_BLOCKS_HISTOGRAM.get_sample_count();
+
+        let req_ctx = req_ctx_with_lazy_pattern(Some("lazy-pattern".to_string()));
+        let mut dag = DagRequest::default();
+        dag.mut_executors()
+            .push(new_table_scan_executor(1, vec![1, 2, 3]));
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let remote_ctx = RemoteContext::new(
+            "http://remote-worker".to_string(),
+            "http://cop-worker".to_string(),
+            1 << 30,
+            2,
+            Duration::from_millis(10),
+            Arc::new(security::SecurityManager::default()),
+            runtime.handle().clone(),
+            "".to_string(),
+        )
+        .unwrap();
+        remote_ctx.report_lazy_remote_pattern(
+            "lazy-pattern".to_string(),
+            1,
+            Duration::from_millis(100),
+        );
+        remote_ctx.report_lazy_remote_pattern(
+            "lazy-pattern".to_string(),
+            1,
+            Duration::from_millis(100),
+        );
+        let snap = new_test_snap_access();
+        assert!(
+            try_remote_dag_handler(Some(&snap), &dag, &req_ctx, Some(remote_ctx), None).is_none()
+        );
+
+        let reason_after = COPR_REMOTE_OFFLOAD_DECISION_COUNTER
+            .with_label_values(&[OFFLOAD_DECISION_LOCAL, OFFLOAD_REASON_BLOCKS_TOO_SMALL])
+            .get();
+        let dag_estimated_after = COPR_REMOTE_DAG_ESTIMATE_BLOCKS_HISTOGRAM.get_sample_count();
+
+        assert_eq!(reason_after, reason_before + 1);
+        assert_eq!(dag_estimated_after, dag_estimated_before);
+    }
+
+    #[test]
+    fn test_try_remote_dag_handler_offload_reason_and_histograms() {
+        let reason_before = COPR_REMOTE_OFFLOAD_DECISION_COUNTER
+            .with_label_values(&[OFFLOAD_DECISION_OFFLOAD, OFFLOAD_REASON_OFFLOAD])
+            .get();
+        let dag_estimated_before = COPR_REMOTE_DAG_ESTIMATE_BLOCKS_HISTOGRAM.get_sample_count();
+
+        let req_ctx = req_ctx_with_lazy_pattern(None);
+        let mut dag = DagRequest::default();
+        dag.mut_executors()
+            .push(new_table_scan_executor(1, vec![1, 2, 3]));
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let remote_ctx = RemoteContext::new(
+            "http://remote-worker".to_string(),
+            "http://cop-worker".to_string(),
+            0,
+            2,
+            Duration::from_millis(10),
+            Arc::new(security::SecurityManager::default()),
+            runtime.handle().clone(),
+            "".to_string(),
+        )
+        .unwrap();
+        let snap = new_test_snap_access();
+        assert!(
+            try_remote_dag_handler(Some(&snap), &dag, &req_ctx, Some(remote_ctx), None).is_some()
+        );
+
+        let reason_after = COPR_REMOTE_OFFLOAD_DECISION_COUNTER
+            .with_label_values(&[OFFLOAD_DECISION_OFFLOAD, OFFLOAD_REASON_OFFLOAD])
+            .get();
+        let dag_estimated_after = COPR_REMOTE_DAG_ESTIMATE_BLOCKS_HISTOGRAM.get_sample_count();
+
+        assert_eq!(reason_after, reason_before + 1);
+        assert!(dag_estimated_after > dag_estimated_before);
+    }
+
+    fn new_table_scan_executor(tbl_id: i64, col_ids: Vec<i64>) -> tipb::Executor {
+        let mut executor = tipb::Executor::default();
+        executor.set_tp(tipb::ExecType::TypeTableScan);
+        let tbl_scan = executor.mut_tbl_scan();
+        tbl_scan.set_table_id(tbl_id);
+        for col_id in col_ids {
+            let mut col = tipb::ColumnInfo::new();
+            col.set_column_id(col_id);
+            tbl_scan.mut_columns().push(col);
+        }
+        executor
+    }
+
+    fn new_index_scan_executor(tbl_id: i64, index_id: i64, col_ids: Vec<i64>) -> tipb::Executor {
+        let mut executor = tipb::Executor::default();
+        executor.set_tp(tipb::ExecType::TypeIndexScan);
+        let idx_scan = executor.mut_idx_scan();
+        idx_scan.set_table_id(tbl_id);
+        idx_scan.set_index_id(index_id);
+        for col_id in col_ids {
+            let mut col = tipb::ColumnInfo::new();
+            col.set_column_id(col_id);
+            idx_scan.mut_columns().push(col);
+        }
+        executor
+    }
+
+    fn new_selection(col_offs: Vec<i64>) -> tipb::Executor {
+        let mut executor = tipb::Executor::default();
+        executor.set_tp(tipb::ExecType::TypeSelection);
+        let conditions = executor.mut_selection().mut_conditions();
+        for col_off in col_offs {
+            let mut condition = tipb::Expr::default();
+            condition.set_tp(tipb::ExprType::Int64);
+            condition.set_sig(ScalarFuncSig::EqInt);
+            condition
+                .mut_field_type()
+                .as_mut_accessor()
+                .set_tp(FieldTypeTp::LongLong);
+
+            let mut col = Expr::default();
+            col.set_tp(tipb::ExprType::ColumnRef);
+            col.mut_val().write_i64(col_off).unwrap();
+            col.mut_field_type()
+                .as_mut_accessor()
+                .set_tp(FieldTypeTp::LongLong);
+
+            let mut value = Expr::default();
+            value.set_tp(tipb::ExprType::Int64);
+            value.mut_val().write_i64(1).unwrap();
+            value
+                .mut_field_type()
+                .as_mut_accessor()
+                .set_tp(FieldTypeTp::LongLong);
+            condition.mut_children().push(col);
+            condition.mut_children().push(value);
+            conditions.push(condition);
+        }
+        executor
+    }
+
+    fn new_limit(limit: u64) -> tipb::Executor {
+        let mut executor = tipb::Executor::default();
+        executor.set_tp(tipb::ExecType::TypeLimit);
+        let limit_executor = executor.mut_limit();
+        limit_executor.set_limit(limit);
+        executor
+    }
+
+    fn new_test_snap_access() -> kvengine::SnapAccess {
+        let shard = kvengine::test_engine::new_test_engine()
+            .0
+            .get_shard(1)
+            .unwrap();
+        kvengine::SnapAccess::new(&shard)
+    }
+
+    fn req_ctx_with_lazy_pattern(lazy_remote_pattern: Option<String>) -> ReqContext {
+        let mut req_ctx_inner = crate::coprocessor::ReqContextInner::default_for_test();
+        req_ctx_inner.lazy_remote_pattern = lazy_remote_pattern;
+        req_ctx_inner.ranges = vec![KeyRange {
+            start: b"a".to_vec(),
+            end: b"b".to_vec(),
+            ..Default::default()
+        }];
+        req_ctx_inner.into()
     }
 }

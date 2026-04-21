@@ -193,7 +193,7 @@ impl Engine {
             ia_ctx,
             schema_files: Arc::new(DashMap::new()),
             dfs_load_limiter,
-            available_space_bytes: AtomicU64::new(0),
+            available_space_bytes: AtomicU64::new(u64::MAX),
             worker_handles: Default::default(),
         };
         let en = Engine {
@@ -332,9 +332,19 @@ impl Engine {
         self.join_workers();
     }
 
-    pub fn notify_memtables_size(&self, size: u64) {
+    /// Updates the memtables usages in bytes.
+    pub fn update_memtables_usage(&self, size: u64) {
         let tag = ShardTag::new(self.get_engine_id(), IdVer::default());
-        self.store_limiter.update_usage(&tag, size);
+        self.store_limiter.update_usage(
+            &tag,
+            size,
+            tikv_util::sys::memory_usage_over_throttling_level,
+        );
+    }
+
+    /// Returns the hard limit of the memory usage of memtables.
+    pub fn memtables_quota(&self) -> u64 {
+        self.store_limiter.resource_max_limit()
     }
 }
 
@@ -899,7 +909,7 @@ impl EngineCore {
                 if builder.estimated_size() > max_table_size || !iter.valid() {
                     info!("builder estimated_size {}", builder.estimated_size());
                     let mut buf = Vec::with_capacity(builder.estimated_size());
-                    let res = builder.finish(0, &mut buf);
+                    let res = builder.finish(0, &mut buf)?;
                     let level = meta.get_ingest_level(DataBound::new(
                         InnerKey::from_inner_buf(&res.smallest),
                         InnerKey::from_inner_buf(&res.biggest),

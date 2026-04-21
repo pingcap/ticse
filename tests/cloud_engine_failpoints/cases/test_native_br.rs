@@ -10,7 +10,8 @@ use std::{
 };
 
 use bytes::Bytes;
-use chrono::Utc;
+use chrono::{TimeZone, Utc};
+use cloud_encryption::KeyspaceEncryptionConfig;
 use cloud_worker::native_br::{
     test_utils::NativeBrSvcClient,
     v1x::{Backup, PackedBackupView, S3Override, TaskState},
@@ -54,6 +55,9 @@ use tokio::{
 use txn_types::Key;
 
 use crate::cases::{i_to_keyspace_key, new_security_config, random_value};
+
+const TEST_CMEK_ID: &str = "random";
+const TEST_CMEK_VENDOR: &str = "test";
 
 #[test]
 fn test_backup_on_scaling_up() {
@@ -192,6 +196,7 @@ fn test_backup_on_scaling_up() {
     client.verify_data_with_ref_store();
 
     let object_cache = cluster.create_object_cache_randomly();
+    let limiter = cluster.create_restore_limiter_randomly(runtime.handle().clone());
     // Perform restore to verify backup.
     for (bk_name, ref_store) in [
         (backup_name, origin_ref_store),
@@ -216,6 +221,7 @@ fn test_backup_on_scaling_up() {
             None,
             reporter.clone(),
             object_cache.clone(),
+            limiter.clone(),
         )
         .expect("restore");
         info!("restore keyspace result for backup {}: {:?}", bk_name, res);
@@ -294,6 +300,7 @@ fn test_restore_on_disk_full() {
 
     let restore_config = RestoreConfig::default_for_test();
     let object_cache = cluster.create_object_cache_randomly();
+    let limiter = cluster.create_restore_limiter_randomly(runtime.handle().clone());
     thread::scope(|s| {
         let pd_client = cluster.get_pd_client();
         let h = s.spawn(move || {
@@ -310,6 +317,7 @@ fn test_restore_on_disk_full() {
                 None,
                 reporter,
                 object_cache,
+                limiter,
             )
         });
 
@@ -513,16 +521,21 @@ fn test_native_br_service(#[values(true, false)] use_api_v1x: bool) {
 }
 
 #[rstest::rstest]
-#[case::trivial(false, false, false)]
-#[case::with_override_pack(true, false, false)]
-#[case::with_move(false, true, false)]
-#[case::with_point_in_time(false, false, true)]
-#[case::with_moved_point_in_time(false, true, true)]
+#[case::trivial(false, false, false, false, false)]
+#[case::with_override_pack(true, false, false, false, false)]
+#[case::with_move(false, true, false, false, false)]
+#[case::with_point_in_time(false, false, true, false, false)]
+#[case::with_moved_point_in_time(false, true, true, false, false)]
+#[case::trivial_with_lightweight_backup_api(false, false, false, true, false)]
+#[case::trivial_with_cmek(false, false, false, false, true)]
 fn test_native_br_service_x(
     #[case] override_pack: bool,
     #[case] copy_to_another_pfx: bool,
     #[case] with_point_in_time: bool,
+    #[case] use_lightweight_backup_api: bool,
+    #[case] enable_cmek: bool,
 ) {
+    native_br::common::step_to_stdout();
     test_util::init_log_for_test();
     const KEYSPACE_ID: u32 = 1;
     const DATA_LEN: usize = 100;
@@ -537,11 +550,17 @@ fn test_native_br_service_x(
     let _enter = runtime.enter();
 
     let (_temp_dir, _oss, dfs_config) = prepare_dfs("t_");
-    let pd_wrapper = PdWrapper::new_test(1, &SecurityConfig::default(), None);
+    let security_conf = if enable_cmek {
+        new_security_config()
+    } else {
+        SecurityConfig::default()
+    };
+    let pd_wrapper = PdWrapper::new_test(1, &security_conf, None);
     let mut cluster = ServerClusterBuilder::new(alloc_node_id_vec(3), |_, conf| {
         conf.dfs = dfs_config.clone();
         conf.rfengine.lightweight_backup = true;
         conf.raft_store.enable_inner_key_offset = true;
+        conf.security = security_conf.clone();
     })
     .pd(pd_wrapper)
     .build();
@@ -559,15 +578,69 @@ fn test_native_br_service_x(
     let cluster_id = pd_client.get_cluster_id().unwrap();
 
     let mut client = cluster.new_client();
+    runtime.block_on(cluster.keyspace_manager().create_single_keyspace(
+        KEYSPACE_ID,
+        format!("ks{KEYSPACE_ID}"),
+        &Default::default(),
+        false,
+    ));
+    runtime.block_on(cluster.keyspace_manager().create_single_keyspace(
+        2,
+        "ks2".to_owned(),
+        &Default::default(),
+        false,
+    ));
+    if enable_cmek {
+        enable_test_cmek(pd_client.clone(), KEYSPACE_ID);
+    }
     client.split_keyspace(KEYSPACE_ID);
     client.split_keyspace(2);
 
     let i_to_key = i_to_keyspace_key(KEYSPACE_ID);
-    client.put_kv(0..DATA_LEN, &i_to_key, random_value::<VALUE_SIZE>);
+    let baseline_commit_ts = client.put_kv(0..DATA_LEN, &i_to_key, random_value::<VALUE_SIZE>);
     client.verify_data_with_ref_store();
 
-    let datetime0 = Utc::now();
+    // IMPORTANT: `point_in_time` is converted to a TSO by taking its physical
+    // milliseconds and composing `TimeStamp::compose(physical_ms, 0)`.
+    //
+    // That means the truncation boundary is aligned to millisecond granularity
+    // (with logical=0). To make the test stable, we craft a boundary *between*
+    // the baseline commit and the later overwrite by using the baseline
+    // commit's physical time + 1ms.
+    let baseline_physical_ms = baseline_commit_ts.physical();
+    let datetime0 = Utc
+        .timestamp_millis_opt((baseline_physical_ms + 1) as i64)
+        .single()
+        .expect("valid timestamp from baseline TSO physical part");
     let mut ref_store0 = client.dump_ref_store();
+
+    // When `point_in_time` is specified, we want to verify that the restore will
+    // truncate the later writes (in the same selected backup) and only restore
+    // data as-of `datetime0`.
+    //
+    // NOTE: We intentionally keep the later writes in the same backup archive.
+    // `point_in_time` is not used to select a different backup here, it only
+    // affects truncation.
+    if with_point_in_time {
+        // Ensure the overwrite commits strictly after `datetime0` in physical
+        // time. Otherwise, if baseline + overwrite land in the same physical
+        // millisecond, truncation boundary (logical=0) may not sit between
+        // them.
+        let wait_until_ms = baseline_physical_ms + 2;
+        let start_wait = std::time::Instant::now();
+        while client.get_ts().physical() < wait_until_ms {
+            assert!(
+                start_wait.elapsed() < Duration::from_secs(5),
+                "waited too long for PD TSO physical time to advance"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+
+        // Overwrite some keys with new values so that restore-with-truncate can
+        // be observed behaviorally.
+        client.put_kv(0..(DATA_LEN / 2), &i_to_key, |_| b"boo!".into());
+        client.verify_data_with_ref_store();
+    }
 
     let security_mgr = Arc::new(SecurityManager::default());
     let br_cli =
@@ -596,12 +669,21 @@ fn test_native_br_service_x(
         .unwrap();
     info!("backup v1x: {:?}", backup_x);
 
-    br_cli.flush_wals().unwrap();
+    let backup_name = if use_lightweight_backup_api {
+        let resp = br_cli.create_lightweight_backup().unwrap();
+        info!("create lightweight backup via v1x: {:?}", resp);
+        assert!(!resp.backup_name.is_empty());
+        resp.backup_name
+    } else {
+        // Keep the old behavior unchanged.
+        br_cli.flush_wals().unwrap();
+        backup_x.name.clone()
+    };
 
     let pack_backup = if override_pack {
         block_on(br_cli.pack_backup_with_override(
             1,
-            &backup_x.name,
+            &backup_name,
             &format!("ks{KEYSPACE_ID}"),
             S3Override {
                 prefix: Some(dfs_config.prefix.clone()),
@@ -609,7 +691,7 @@ fn test_native_br_service_x(
             },
         ))
     } else {
-        block_on(br_cli.pack_backup(1, &backup_x.name, &format!("ks{KEYSPACE_ID}")))
+        block_on(br_cli.pack_backup(1, &backup_name, &format!("ks{KEYSPACE_ID}")))
     }
     .unwrap();
     println!(">>> {pack_backup:?}");
@@ -620,7 +702,7 @@ fn test_native_br_service_x(
     }));
 
     // pack backup for another keyspace to verify that the meta won't be overridden.
-    block_on(br_cli.pack_backup(100, &backup_x.name, "ks2")).unwrap();
+    block_on(br_cli.pack_backup(100, &backup_name, "ks2")).unwrap();
     assert!(TryWaiter::timeout(10).interval(1).try_wait(|| {
         let task = block_on(br_cli.get_task_status(100)).unwrap();
         task.state().is_done()
@@ -661,7 +743,7 @@ fn test_native_br_service_x(
         2,
         &restore_path,
         "ks2",
-        with_point_in_time.then_some(datetime0 - chrono::Duration::milliseconds(1)),
+        with_point_in_time.then_some(datetime0),
     ))
     .unwrap();
     println!(">>> {restore:?}");
@@ -674,6 +756,9 @@ fn test_native_br_service_x(
     client
         .verify_data_with_given_ref_store(&ref_store0, None, &Default::default())
         .unwrap();
+    if enable_cmek {
+        assert_test_cmek(pd_client.as_ref(), 2);
+    }
 
     fail::remove(mock_get_keyspace_fp);
     fail::remove(mock_get_keyspace_fp2);
@@ -818,6 +903,7 @@ fn test_backup_pessimistic_lock() {
         ..Default::default()
     };
     let object_cache = cluster.create_object_cache_randomly();
+    let limiter = cluster.create_restore_limiter_randomly(runtime.handle().clone());
     let res = restore_keyspace::restore_keyspace(
         KEYSPACE_ID,
         KEYSPACE_ID,
@@ -831,6 +917,7 @@ fn test_backup_pessimistic_lock() {
         None,
         reporter.clone(),
         object_cache,
+        limiter,
     )
     .expect("restore");
     info!(
@@ -1000,6 +1087,7 @@ fn test_check_backup_ts(#[case] write_method: TxnWriteMethod) {
     // Perform restore.
     let restore_config = RestoreConfig::default_for_test();
     let object_cache = cluster.create_object_cache_randomly();
+    let limiter = cluster.create_restore_limiter_randomly(runtime.handle().clone());
     let res = restore_keyspace::restore_keyspace(
         KEYSPACE_ID,
         KEYSPACE_ID,
@@ -1013,6 +1101,7 @@ fn test_check_backup_ts(#[case] write_method: TxnWriteMethod) {
         None,
         reporter.clone(),
         object_cache,
+        limiter,
     )
     .expect("restore");
     info!("restore: {:?}", res);
@@ -1181,6 +1270,7 @@ fn test_check_backup_ts_with_async_commit() {
     });
 
     let object_cache = cluster.create_object_cache_randomly();
+    let limiter = cluster.create_restore_limiter_randomly(runtime.handle().clone());
     // Perform restore.
     let res = restore_keyspace::restore_keyspace(
         KEYSPACE_ID,
@@ -1195,6 +1285,7 @@ fn test_check_backup_ts_with_async_commit() {
         None,
         reporter.clone(),
         object_cache,
+        limiter,
     )
     .expect("restore");
     info!("restore: {:?}", res);
@@ -1223,6 +1314,27 @@ impl ReportRestoreStepTrait for DummyStepReporter {
 fn generate_backup_name() -> String {
     static BACKUP_ID: AtomicUsize = AtomicUsize::new(0);
     format!("{:04}", BACKUP_ID.fetch_add(1, Ordering::Relaxed))
+}
+
+fn enable_test_cmek(pd_client: Arc<dyn PdClient>, keyspace_id: u32) {
+    pd_client
+        .set_keyspace_encryption(
+            keyspace_id,
+            KeyspaceEncryptionConfig {
+                enabled: true,
+                cmek_id: Some(TEST_CMEK_ID.to_owned()),
+                vendor: Some(TEST_CMEK_VENDOR.to_owned()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+}
+
+fn assert_test_cmek(pd_client: &dyn PdClient, keyspace_id: u32) {
+    let cfg = pd_client.get_keyspace_encryption(keyspace_id).unwrap();
+    assert!(cfg.enabled);
+    assert_eq!(cfg.cmek_id.as_deref(), Some(TEST_CMEK_ID));
+    assert_eq!(cfg.vendor.as_deref(), Some(TEST_CMEK_VENDOR));
 }
 
 fn put(k: Vec<u8>, v: Vec<u8>) -> Mutation {

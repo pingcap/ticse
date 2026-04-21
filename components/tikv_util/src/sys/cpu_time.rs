@@ -127,6 +127,8 @@ mod imp {
 }
 
 #[cfg(target_os = "macos")]
+// Suppress deprecation warnings for libc::mach_* functions (libc recommends mach2 crate).
+#[allow(deprecated)]
 mod imp {
     use std::{io, ptr};
 

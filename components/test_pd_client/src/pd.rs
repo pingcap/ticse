@@ -5,6 +5,7 @@ use std::{
     collections::{
         hash_map, BTreeMap,
         Bound::{Excluded, Unbounded},
+        HashMap as StdHashMap,
     },
     iter::FromIterator,
     sync::{
@@ -38,7 +39,8 @@ use kvproto::{
     },
 };
 use pd_client::{
-    BucketStat, Error, FeatureGate, Key, PdClient, PdFuture, RegionInfo, RegionStat, Result,
+    BucketMeta, BucketStat, Error, FeatureGate, Key, PdClient, PdFuture, RegionInfo, RegionStat,
+    Result,
 };
 use raft::eraftpb::ConfChangeType;
 use security::GetSecurityManager;
@@ -830,6 +832,7 @@ impl PdCluster {
         leader: metapb::Peer,
         region_stat: RegionStat,
         replication_status: Option<RegionReplicationStatus>,
+        bucket_meta: Option<metapb::BucketMeta>,
     ) -> Result<pdpb::RegionHeartbeatResponse> {
         for peer in region.get_peers() {
             self.down_peers.remove(&peer.get_id());
@@ -853,6 +856,27 @@ impl PdCluster {
 
         if let Some(status) = replication_status {
             self.region_replication_status.insert(region.id, status);
+        }
+
+        if let Some(bucket) = bucket_meta {
+            let mut meta = BucketMeta::from(&bucket);
+            meta.region_id = region.get_id();
+            meta.region_epoch = region.get_region_epoch().clone();
+
+            self.buckets
+                .entry(region.get_id())
+                .and_modify(|current| {
+                    if current.meta.version < meta.version {
+                        *current = BucketStat {
+                            meta: Arc::new(meta.clone()),
+                            ..current.clone()
+                        }
+                    }
+                })
+                .or_insert(BucketStat {
+                    meta: Arc::new(meta),
+                    ..Default::default()
+                });
         }
         fail_point!("test_raftstore::pd::region_heartbeat");
 
@@ -1109,6 +1133,7 @@ pub struct TestPdClient {
     feature_gate: FeatureGate,
     trigger_leader_info_loss: AtomicBool,
     keyspace_encryption: RwLock<HashMap<u32, KeyspaceEncryptionConfig>>,
+    keyspace_config: RwLock<StdHashMap<u32, StdHashMap<String, String>>>,
 }
 
 #[derive(Debug, PartialEq, Clone)]
@@ -1134,7 +1159,41 @@ impl TestPdClient {
             trigger_leader_info_loss: AtomicBool::new(false),
             feature_gate,
             keyspace_encryption: Default::default(),
+            keyspace_config: Default::default(),
         }
+    }
+
+    fn keyspace_meta_from_info(
+        &self,
+        info: KeyspaceInfo,
+    ) -> Result<kvproto::keyspacepb::KeyspaceMeta> {
+        let mut meta = kvproto::keyspacepb::KeyspaceMeta::default();
+        meta.set_id(info.id);
+        meta.set_name(info.name);
+
+        let mut config = self
+            .keyspace_config
+            .read()
+            .unwrap()
+            .get(&meta.get_id())
+            .cloned()
+            .unwrap_or_default();
+
+        if let Some(cfg) = self
+            .keyspace_encryption
+            .read()
+            .unwrap()
+            .get(&meta.get_id())
+            .cloned()
+        {
+            let value = serde_json::to_string(&cfg).map_err(|e| {
+                Error::Other(format!("serialize keyspace encryption: {}", e).into())
+            })?;
+            config.insert("encryption".to_owned(), value);
+        }
+
+        meta.set_config(config);
+        Ok(meta)
     }
 
     pub fn get_stores(&self) -> Result<Vec<metapb::Store>> {
@@ -1760,6 +1819,14 @@ impl PdClient for TestPdClient {
         Ok(RegionInfo::new(region, leader))
     }
 
+    fn get_region_info_async<'k>(&'k self, key: &'k [u8]) -> BoxFuture<'k, Result<RegionInfo>> {
+        Box::pin(async move {
+            let region = self.get_region_async(key).await?;
+            let leader = self.cluster.rl().leaders.get(&region.get_id()).cloned();
+            Ok(RegionInfo::new(region, leader))
+        })
+    }
+
     fn get_region_by_id(&self, region_id: u64) -> PdFuture<Option<metapb::Region>> {
         if let Err(e) = self.check_bootstrap() {
             return Box::pin(err(e));
@@ -1803,6 +1870,7 @@ impl PdClient for TestPdClient {
         leader: metapb::Peer,
         region_stat: RegionStat,
         replication_status: Option<RegionReplicationStatus>,
+        bucket_stat: Option<metapb::BucketMeta>,
     ) -> PdFuture<()> {
         if let Err(e) = self.check_bootstrap() {
             return Box::pin(err(e));
@@ -1813,6 +1881,7 @@ impl PdClient for TestPdClient {
             leader.clone(),
             region_stat,
             replication_status,
+            bucket_stat,
         );
         match resp {
             Ok(resp) => {
@@ -1900,6 +1969,7 @@ impl PdClient for TestPdClient {
         &self,
         region: metapb::Region,
         count: usize,
+        _reason: pdpb::SplitReason,
     ) -> PdFuture<pdpb::AskBatchSplitResponse> {
         if self.is_incompatible {
             return Box::pin(err(Error::Incompatible));
@@ -2255,8 +2325,18 @@ impl PdClient for TestPdClient {
         keyspace_id: u32,
         cfg: KeyspaceEncryptionConfig,
     ) -> Result<()> {
-        let mut guard = self.keyspace_encryption.write().unwrap();
-        guard.insert(keyspace_id, cfg);
+        let cfg_json = serde_json::to_string(&cfg)
+            .map_err(|e| Error::Other(format!("serialize keyspace encryption: {}", e).into()))?;
+        self.keyspace_encryption
+            .write()
+            .unwrap()
+            .insert(keyspace_id, cfg);
+        self.keyspace_config
+            .write()
+            .unwrap()
+            .entry(keyspace_id)
+            .or_default()
+            .insert("encryption".to_owned(), cfg_json);
         Ok(())
     }
 
@@ -2267,13 +2347,72 @@ impl PdClient for TestPdClient {
 
     fn get_all_keyspaces(
         &self,
-        _start_id: Option<u32>,
-        _limit: Option<u32>,
+        start_id: Option<u32>,
+        limit: Option<u32>,
     ) -> Result<Vec<kvproto::keyspacepb::KeyspaceMeta>> {
-        let mut keyspace_meta = kvproto::keyspacepb::KeyspaceMeta::default();
-        keyspace_meta.set_id(0);
-        keyspace_meta.set_name("DEFAULT".to_string());
-        Ok(vec![keyspace_meta.clone()])
+        let mut keyspaces = self
+            .cluster
+            .rl()
+            .get_all_keyspaces()
+            .into_values()
+            .filter(|info| info.id != NULL_KEYSPACE_ID)
+            .collect::<Vec<_>>();
+        keyspaces.sort_by_key(|info| info.id);
+
+        let start_id = start_id.unwrap_or(0);
+        let limit = limit.unwrap_or(u32::MAX) as usize;
+        keyspaces
+            .into_iter()
+            .filter(|info| info.id >= start_id)
+            .take(limit)
+            .map(|info| self.keyspace_meta_from_info(info))
+            .collect()
+    }
+
+    fn patch_keyspace_config(
+        &self,
+        keyspace_id: u32,
+        config: StdHashMap<String, Option<String>>,
+    ) -> PdFuture<()> {
+        let keyspace_exists = self.cluster.rl().get_keyspace_info(keyspace_id).is_some();
+        if !keyspace_exists {
+            return Box::pin(err(Error::Other(
+                format!("keyspace not found: {}", keyspace_id).into(),
+            )));
+        }
+
+        {
+            let mut guard = self.keyspace_config.write().unwrap();
+            let keyspace_config = guard.entry(keyspace_id).or_default();
+            let mut keyspace_encryption = self.keyspace_encryption.write().unwrap();
+            for (key, value) in config {
+                match value {
+                    Some(value) => {
+                        if key == "encryption" {
+                            let cfg = KeyspaceEncryptionConfig::from_pd_config_value(&value)
+                                .map_err(|e| {
+                                    Error::Other(format!("parse keyspace encryption: {}", e).into())
+                                });
+                            match cfg {
+                                Ok(cfg) => {
+                                    keyspace_encryption.insert(keyspace_id, cfg);
+                                }
+                                Err(e) => return Box::pin(err(e)),
+                            }
+                        }
+                        keyspace_config.insert(key, value);
+                    }
+                    None => {
+                        if key == "encryption" {
+                            keyspace_encryption.remove(&keyspace_id);
+                        }
+                        keyspace_config.remove(&key);
+                    }
+                }
+            }
+        }
+
+        Box::pin(ok(()))
     }
 
     fn get_buckets(&self, region_id: u64) -> Option<BucketStat> {
@@ -2469,7 +2608,8 @@ mod tests {
         cluster.add_region(&region20);
         cluster.add_region(&region30);
 
-        let cases: Vec<(&[u8], &[u8], usize, Vec<u64>)> = vec![
+        type ScanCase = (&'static [u8], &'static [u8], usize, Vec<u64>);
+        let cases: Vec<ScanCase> = vec![
             (b"", b"0", usize::MAX, vec![0]),
             (b"", b"10", usize::MAX, vec![0]),
             (b"", b"11", usize::MAX, vec![0, 10]),

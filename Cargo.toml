@@ -142,7 +142,7 @@ paste = "1.0"
 pd_client = { workspace = true }
 pin-project = "1.0"
 pnet_datalink = "0.23"
-pprof = { version = "0.14", default-features = false, features = [
+pprof = { version = "0.15", default-features = false, features = [
   "flamegraph",
   "protobuf-codec",
 ] }
@@ -155,6 +155,7 @@ raftstore = { workspace = true, features = ["engine_rocks"] }
 rand = "0.7.3"
 recovery = { workspace = true }
 regex = "1.3"
+resource_control = { workspace = true }
 resource_metering = { workspace = true }
 rev_lines = "0.2.1"
 rfengine = { path = "components/rfengine" }
@@ -267,6 +268,7 @@ members = [
   "components/coprocessor_plugin_api",
   "components/encryption",
   "components/encryption/export",
+  "components/encryption_conf_change",
   "components/engine_rocks_helper",
   "components/error_code",
   "components/external_storage",
@@ -354,6 +356,7 @@ crc32c = "=0.6.8"
 crossbeam = "0.8"
 encryption = { path = "components/encryption" }
 encryption_export = { path = "components/encryption/export" }
+encryption_conf_change = { path = "components/encryption_conf_change" }
 engine_panic = { path = "components/engine_panic" }
 engine_rocks = { path = "components/engine_rocks" }
 engine_rocks_helper = { path = "components/engine_rocks_helper" }
@@ -364,6 +367,7 @@ error_code = { path = "components/error_code" }
 external_storage = { path = "components/external_storage" }
 external_storage_export = { path = "components/external_storage/export" }
 file_system = { path = "components/file_system" }
+resource_control = { path = "components/resource_control" }
 gcp = { path = "components/cloud/gcp" }
 health_controller = { path = "components/health_controller" }
 into_other = { path = "components/into_other" }

@@ -7,14 +7,17 @@ mod metrics;
 mod pd;
 mod read;
 pub mod schema;
+mod split_validator;
 
 pub use self::{
     check_leader::{Runner as CheckLeaderRunner, Task as CheckLeaderTask},
     disk_checker::{Runner as DiskCheckRunner, Task as DiskCheckTask},
     gc::{GcRunner, GcTask},
     pd::{
-        prepare_and_persist_encryption_metas, FlowStatsReporter, HeartbeatTask, PdRunner, PdTask,
+        build_encryption_meta, prepare_and_persist_encryption_metas, FlowStatsReporter,
+        HeartbeatTask, PdRunner, PdTask,
     },
     read::{AsyncReadNotifier, FetchedLogs, ReadRunner, ReadTask},
     schema::{SchemaRunner, SchemaTask},
+    split_validator::SplitValidator,
 };
