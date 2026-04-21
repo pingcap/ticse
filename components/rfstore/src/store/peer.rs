@@ -74,7 +74,11 @@ use txn_types::Key;
 use uuid::Uuid;
 
 use super::*;
-use crate::{RaftRouter, errors::*, store::metrics::STORE_RAFT_ENABLE_UNPERSISTED_APPLY_GAUGE};
+use crate::{
+    RaftRouter,
+    errors::*,
+    store::metrics::{STORE_RAFT_ENABLE_UNPERSISTED_APPLY_GAUGE, record_txn_file_split_denied},
+};
 
 const SHRINK_CACHE_CAPACITY: usize = 64;
 const MAX_COMMITTED_SIZE_PER_READY: u64 = 16 * 1024 * 1024;
@@ -2620,6 +2624,13 @@ impl PreprocessRef<'_> {
             return Ok(());
         }
         if shard_meta.has_txn_file_locks() {
+            // Keep this path side-effect free. Periodic split-check ticks may
+            // schedule background active resolve, but preprocess is
+            // replay-sensitive and remains the final safety gate.
+            record_txn_file_split_denied(
+                "preprocess_pending_splits",
+                shard_meta.txn_file_locks().len(),
+            );
             warn!("{} preprocess_pending_splits denied, shard has txn file locks", tag;
                 "txn_file_locks" => %self.shard_meta().txn_file_locks(),
             );
@@ -2675,7 +2686,8 @@ impl PreprocessRef<'_> {
         let mut cs = shard_meta.to_change_set();
         cs.set_split(split);
         cs.set_sequence(entry.index);
-        ctx.apply_msgs.msgs.push(ApplyMsg::PendingSplit(cs));
+        let record_skip_new_shard_ids = matches!(ctx.scene, PreprocessScene::MergedEngine { .. });
+        let mut skip_new_shard_ids = Vec::new();
         for (new_meta, new_region) in new_metas.iter().zip(regions.iter()) {
             let new_peer_id = get_peer_id_by_store_id(new_region, self.peer.store_id).unwrap();
             if new_meta.id == self.region_id() {
@@ -2696,6 +2708,9 @@ impl PreprocessRef<'_> {
                         self.tag(),
                         new_region,
                     );
+                    if record_skip_new_shard_ids && !skip_new_shard_ids.contains(&new_meta.id) {
+                        skip_new_shard_ids.push(new_meta.id);
+                    }
                     continue;
                 }
                 write_peer_state(
@@ -2720,6 +2735,12 @@ impl PreprocessRef<'_> {
             ctx.raft
                 .add_dependent(self.region_id(), new_region.get_id());
         }
+        ctx.apply_msgs
+            .msgs
+            .push(ApplyMsg::PendingSplit(PendingSplit {
+                cs,
+                skip_new_shard_ids,
+            }));
         Ok(())
     }
 

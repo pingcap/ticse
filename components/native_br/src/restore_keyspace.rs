@@ -28,7 +28,6 @@ use kvengine::{
     ENCRYPTION_KEY, GLOBAL_SHARD_END_KEY, IdAllocator, IdVer, LoadTableFilterFn, PrepareOpts,
     ShardMeta, ShardRange, ShardStats, ShardTag,
     dfs::{self, Dfs, FileType},
-    ia::util::IaConfig,
     limiter::StoreLimiter,
     table::{BoundedDataSet, DataBound, InnerKey},
 };
@@ -50,9 +49,9 @@ use slog_global::{debug, error, info, warn};
 use tempdir::TempDir;
 use tikv::{config::TikvConfig, storage::mvcc::Key};
 use tikv_util::{
-    HandyRwLock, backoff::ExponentialBackoff, box_err, box_try, defer, http::CONTENT_TYPE_PROTOBUF,
-    merge_range::MergeRanges, mpsc, retry::try_wait_result_async,
-    sys::thread::StdThreadBuildWrapper, time::Instant,
+    HandyRwLock, backoff::ExponentialBackoff, box_err, box_try, config::AbsoluteOrPercentSize,
+    defer, http::CONTENT_TYPE_PROTOBUF, merge_range::MergeRanges, mpsc,
+    retry::try_wait_result_async, sys::thread::StdThreadBuildWrapper, time::Instant,
 };
 use tokio::{runtime::Runtime, sync::Semaphore};
 use txn_types::TimeStamp;
@@ -1492,7 +1491,9 @@ impl BackupCluster {
         config.security = self.security_conf.clone();
 
         config.rfengine.lightweight_backup = false;
-        config.kvengine.ia = IaConfig::disabled(); // TODO: Use IA ?
+        config.kvengine.ia.force_ia = true;
+        config.kvengine.ia.mem_cap = AbsoluteOrPercentSize::Percent(5.0);
+        config.kvengine.ia.disk_cap = AbsoluteOrPercentSize::Percent(20.0);
 
         TikvServer::init_config(config).get_current()
     }
@@ -1775,10 +1776,20 @@ impl BackupCluster {
                     }
                 }
             }
-            files.extend(shard.meta.all_files().iter().map(|(&id, fm)| TableFile {
-                id,
-                ftype: fm.file_type,
-                shard_id: shard.region_id,
+            files.extend(shard.meta.all_files().iter().map(|(&id, fm)| {
+                let size = if fm.file_type == FileType::Blob {
+                    fm.table_meta_off as u64
+                } else if fm.l0_size > 0 {
+                    fm.l0_size as u64
+                } else {
+                    (fm.table_meta_off as f64 * crate::limiter::TABLE_SIZE_MULTIPLIER) as u64
+                };
+                TableFile {
+                    id,
+                    ftype: fm.file_type,
+                    shard_id: shard.region_id,
+                    size,
+                }
             }));
             files.extend(
                 shard
@@ -1789,6 +1800,7 @@ impl BackupCluster {
                         id,
                         ftype: FileType::TxnChunk,
                         shard_id: shard.region_id,
+                        size: 0,
                     }),
             );
             if shard.meta.schema.is_valid() {
@@ -1796,14 +1808,19 @@ impl BackupCluster {
                     id: shard.meta.schema.file_id(),
                     ftype: FileType::Schema,
                     shard_id: shard.region_id,
+                    size: 0,
                 });
             }
             for vec_idx in &shard.meta.vector_indexes {
                 for idx_file in vec_idx.get_files() {
+                    let size = (idx_file.get_meta_offset() as f64
+                        * crate::limiter::TABLE_SIZE_MULTIPLIER)
+                        as u64;
                     files.push(TableFile {
                         id: idx_file.get_id(),
                         ftype: FileType::VectorIndex,
                         shard_id: shard.region_id,
+                        size,
                     });
                 }
             }
@@ -1818,6 +1835,7 @@ impl BackupCluster {
                     id,
                     ftype: FileType::TxnChunk,
                     shard_id: 0,
+                    size: 0,
                 }),
         );
         files
