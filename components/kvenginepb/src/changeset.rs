@@ -10407,6 +10407,7 @@ pub struct MasterKey {
     pub region: ::std::string::String,
     pub endpoint: ::std::string::String,
     pub ciphertext: ::std::vec::Vec<u8>,
+    pub encryption_context: ::std::collections::HashMap<::std::string::String, ::std::string::String>,
     // special fields
     pub unknown_fields: ::protobuf::UnknownFields,
     pub cached_size: ::protobuf::CachedSize,
@@ -10552,6 +10553,31 @@ impl MasterKey {
     pub fn take_ciphertext(&mut self) -> ::std::vec::Vec<u8> {
         ::std::mem::replace(&mut self.ciphertext, ::std::vec::Vec::new())
     }
+
+    // repeated .enginepb.MasterKey.encryption_context_MapEntry encryption_context = 6;
+
+
+    pub fn get_encryption_context(&self) -> &::std::collections::HashMap<::std::string::String, ::std::string::String> {
+        &self.encryption_context
+    }
+    pub fn clear_encryption_context(&mut self) {
+        self.encryption_context.clear();
+    }
+
+    // Param is passed by value, moved
+    pub fn set_encryption_context(&mut self, v: ::std::collections::HashMap<::std::string::String, ::std::string::String>) {
+        self.encryption_context = v;
+    }
+
+    // Mutable pointer to the field.
+    pub fn mut_encryption_context(&mut self) -> &mut ::std::collections::HashMap<::std::string::String, ::std::string::String> {
+        &mut self.encryption_context
+    }
+
+    // Take field
+    pub fn take_encryption_context(&mut self) -> ::std::collections::HashMap<::std::string::String, ::std::string::String> {
+        ::std::mem::replace(&mut self.encryption_context, ::std::collections::HashMap::new())
+    }
 }
 
 impl ::protobuf::Message for MasterKey {
@@ -10577,6 +10603,9 @@ impl ::protobuf::Message for MasterKey {
                 },
                 5 => {
                     ::protobuf::rt::read_singular_proto3_bytes_into(wire_type, is, &mut self.ciphertext)?;
+                },
+                6 => {
+                    ::protobuf::rt::read_map_into::<::protobuf::types::ProtobufTypeString, ::protobuf::types::ProtobufTypeString>(wire_type, is, &mut self.encryption_context)?;
                 },
                 _ => {
                     ::protobuf::rt::read_unknown_or_skip_group(field_number, wire_type, is, self.mut_unknown_fields())?;
@@ -10605,6 +10634,7 @@ impl ::protobuf::Message for MasterKey {
         if !self.ciphertext.is_empty() {
             my_size += ::protobuf::rt::bytes_size(5, &self.ciphertext);
         }
+        my_size += ::protobuf::rt::compute_map_size::<::protobuf::types::ProtobufTypeString, ::protobuf::types::ProtobufTypeString>(6, &self.encryption_context);
         my_size += ::protobuf::rt::unknown_fields_size(self.get_unknown_fields());
         self.cached_size.set(my_size);
         my_size
@@ -10626,6 +10656,7 @@ impl ::protobuf::Message for MasterKey {
         if !self.ciphertext.is_empty() {
             os.write_bytes(5, &self.ciphertext)?;
         }
+        ::protobuf::rt::write_map_with_cached_sizes::<::protobuf::types::ProtobufTypeString, ::protobuf::types::ProtobufTypeString>(6, &self.encryption_context, os)?;
         os.write_unknown_fields(self.get_unknown_fields())?;
         ::std::result::Result::Ok(())
     }
@@ -10693,6 +10724,11 @@ impl ::protobuf::Message for MasterKey {
                     |m: &MasterKey| { &m.ciphertext },
                     |m: &mut MasterKey| { &mut m.ciphertext },
                 ));
+                fields.push(::protobuf::reflect::accessor::make_map_accessor::<_, ::protobuf::types::ProtobufTypeString, ::protobuf::types::ProtobufTypeString>(
+                    "encryption_context",
+                    |m: &MasterKey| { &m.encryption_context },
+                    |m: &mut MasterKey| { &mut m.encryption_context },
+                ));
                 ::protobuf::reflect::MessageDescriptor::new::<MasterKey>(
                     "MasterKey",
                     fields,
@@ -10720,6 +10756,7 @@ impl ::protobuf::Clear for MasterKey {
         self.region.clear();
         self.endpoint.clear();
         self.ciphertext.clear();
+        self.encryption_context.clear();
         self.unknown_fields.clear();
     }
 }
@@ -10734,6 +10771,7 @@ impl ::protobuf::PbPrint for MasterKey {
         ::protobuf::PbPrint::fmt(&self.region, "region", buf);
         ::protobuf::PbPrint::fmt(&self.endpoint, "endpoint", buf);
         ::protobuf::PbPrint::fmt(&self.ciphertext, "ciphertext", buf);
+        ::protobuf::PbPrint::fmt(&self.encryption_context, "encryption_context", buf);
         if old_len < buf.len() {
           buf.push(' ');
         }
@@ -10749,6 +10787,7 @@ impl ::std::fmt::Debug for MasterKey {
         ::protobuf::PbPrint::fmt(&self.region, "region", &mut s);
         ::protobuf::PbPrint::fmt(&self.endpoint, "endpoint", &mut s);
         ::protobuf::PbPrint::fmt(&self.ciphertext, "ciphertext", &mut s);
+        ::protobuf::PbPrint::fmt(&self.encryption_context, "encryption_context", &mut s);
         write!(f, "{}", s)
     }
 }
@@ -11068,11 +11107,14 @@ static file_descriptor_proto_data: &'static [u8] = b"\
     \n\x03key\x18\x01(\r\x12\x1e\n\x05value\x18\x02(\x0b2\x11.enginepb.DataK\
     ey:\x028\x01:\0\"S\n\x0fEncryptionEpoch\x12\x11\n\x07file_id\x18\x01\x20\
     \x01(\x04B\0\x12\x15\n\x0bdata_key_id\x18\x02\x20\x01(\rB\0\x12\x14\n\nc\
-    reated_at\x18\x03\x20\x01(\x04B\0:\0\"n\n\tMasterKey\x12\x10\n\x06vendor\
-    \x18\x01\x20\x01(\tB\0\x12\x11\n\x07cmek_id\x18\x02\x20\x01(\tB\0\x12\
-    \x10\n\x06region\x18\x03\x20\x01(\tB\0\x12\x12\n\x08endpoint\x18\x04\x20\
-    \x01(\tB\0\x12\x14\n\nciphertext\x18\x05\x20\x01(\x0cB\0:\0\"!\n\x07Data\
-    Key\x12\x14\n\nciphertext\x18\x01\x20\x01(\x0cB\0:\0B\0b\x06proto3\
+    reated_at\x18\x03\x20\x01(\x04B\0:\0\"\xf8\x01\n\tMasterKey\x12\x10\n\
+    \x06vendor\x18\x01\x20\x01(\tB\0\x12\x11\n\x07cmek_id\x18\x02\x20\x01(\t\
+    B\0\x12\x10\n\x06region\x18\x03\x20\x01(\tB\0\x12\x12\n\x08endpoint\x18\
+    \x04\x20\x01(\tB\0\x12\x14\n\nciphertext\x18\x05\x20\x01(\x0cB\0\x12M\n\
+    \x12encryption_context\x18\x06\x20\x03(\x0b2/.enginepb.MasterKey.encrypt\
+    ion_context_MapEntryB\0\x1a9\n\x1bencryption_context_MapEntry\x12\t\n\
+    \x03key\x18\x01(\t\x12\x0b\n\x05value\x18\x02(\t:\x028\x01:\0\"!\n\x07Da\
+    taKey\x12\x14\n\nciphertext\x18\x01\x20\x01(\x0cB\0:\0B\0b\x06proto3\
 ";
 
 static mut file_descriptor_proto_lazy: ::protobuf::lazy::Lazy<::protobuf::descriptor::FileDescriptorProto> = ::protobuf::lazy::Lazy {
