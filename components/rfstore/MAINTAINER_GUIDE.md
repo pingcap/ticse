@@ -630,7 +630,8 @@ Interaction with split and merge.
 - Splits are rejected when `ShardMeta` reports txn file locks.
 - Split validation can return key errors derived from txn file locks.
 - Leader maintenance ticks can schedule best-effort active resolve for old txn
-  file locks independently of split-size heuristics and import mode.
+  file locks independently of split-size heuristics, import mode, and the live
+  shard's `initial_flushed` state.
 - Tick-triggered active resolve reconstructs `LockInfo` from `TxnFileLocks` by
   using the preprocessed region start key only for region routing; it does not
   need an original txn-file key.
@@ -750,8 +751,8 @@ Split flow (high level).
 - `validate_split_region` keeps returning `KeyErrors` for txn file locks and no
   longer enqueues active resolve from the split request path.
 - `on_maintenance_tick` is the only periodic scheduling path for active
-  resolve. It keeps follower maintenance intact, checks the live shard's
-  `initial_flushed` state, deduplicates in-flight work before lock
+  resolve. It keeps follower maintenance intact, does not wait for the live
+  shard to reach `initial_flushed`, deduplicates in-flight work before lock
   reconstruction, and reconstructs only the eligible old locks with the
   preprocessed region start key as routing metadata.
 - Split-denied metrics are phase labeled:

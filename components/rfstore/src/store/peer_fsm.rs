@@ -3478,10 +3478,14 @@ impl PeerMsgHandler<'_> {
         if !self.fsm.peer.is_leader() {
             return;
         }
-        let Some(shard) = self.ctx.global.engines.kv.get_shard(self.region_id()) else {
-            return;
-        };
-        if !shard.get_initial_flushed() {
+        if self
+            .ctx
+            .global
+            .engines
+            .kv
+            .get_shard(self.region_id())
+            .is_none()
+        {
             return;
         }
         let Some(shard_meta) = self.peer.get_store().shard_meta.as_ref() else {
