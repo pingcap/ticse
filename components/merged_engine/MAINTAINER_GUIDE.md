@@ -179,6 +179,25 @@
 - A delayed region is destroyed once its dependents are removed.
 - Destroyed regions are marked as `TRUNCATE_ALL_INDEX` to prevent reuse.
 
+### Admin-only unsafe recover clear
+- `unsafe_recover.rs` contains the admin-only clear path used by
+  replication_worker `POST /cdc/unsafe_recover/clear`.
+- `unsafe_recover_check_clear_regions` is stricter than ordinary
+  `destroy_regions()`: every dependent of every requested region must also be
+  in the explicit request set, otherwise the whole request is rejected before
+  any local state is mutated.
+- `unsafe_recover_execute_clear_regions` intentionally copies the normal
+  destroy body instead of changing `destroy_regions()`. This keeps the safe
+  replay path unchanged while allowing admin clear to synchronously remove the
+  full requested set.
+- When a cleared child removes the last dependency edge from a parent that is
+  already tombstoned in `delay_destroy_regions`, the parent is immediately
+  pulled into the same destroy pass. This mirrors normal dependency-unblock
+  behavior and avoids delayed tombstone parents getting stuck forever.
+- Admin clear also drops replay-local state that normal tombstone handling does
+  not need to clear eagerly: `updated_regions`, in-memory `entries`, persisted
+  progress, pending targets, and manifest `uncommitted_entries`.
+
 ## Recovery flows
 ### Recovery from backup
 - Used when the manifest has no stored progress (fresh or wiped state).
@@ -237,6 +256,9 @@
   vector to drive WAL fetching without extra allocations.
 - `load_shards` and `load_keyspace_shard_metas` manage shard metadata.
 - `get_*` helpers expose store progress, synced target ts, and keyspace regions.
+- `unsafe_recover_check_clear_regions` and
+  `unsafe_recover_execute_clear_regions` implement the admin-only stale-region
+  destroy flow without changing the normal replay destroy path.
 
 ## Maintenance tips
 - If sync stalls with postponed regions, inspect pending merge states and

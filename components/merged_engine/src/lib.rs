@@ -5,6 +5,7 @@
 mod error;
 mod manifest;
 mod preprocessor;
+mod unsafe_recover;
 mod util;
 
 use std::{

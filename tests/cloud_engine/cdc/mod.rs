@@ -2,3 +2,4 @@
 
 mod include_only_store_move_peer;
 mod resolve_lock;
+mod unsafe_recover_clear;

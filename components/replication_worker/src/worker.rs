@@ -82,6 +82,9 @@ use crate::{
     wal_spool::cleanup_stale_wal_spool_dirs,
 };
 
+#[path = "unsafe_recover.rs"]
+mod unsafe_recover;
+
 const MAX_INITIALIZE_SCAN_BATCH_BYTES: usize = 1024 * 1024;
 
 macro_rules! try_force_stop {
@@ -613,6 +616,14 @@ impl ReplicationWorker {
                 cb,
             } => {
                 let res = self.handle_remove_task(keyspace_id, changefeed_id);
+                cb(res);
+            }
+            CdcMsg::UnsafeRecoverClear {
+                target,
+                dry_run,
+                cb,
+            } => {
+                let res = self.handle_unsafe_recover_clear(target, dry_run);
                 cb(res);
             }
             CdcMsg::Stop => {

@@ -45,6 +45,10 @@ pub enum Error {
     StoreUnhealthy { store_id: u64 },
     #[error("update stores errors: {0:?}")]
     UpdateStores(Vec<Error>),
+    #[error("unsafe recover clear not found: {0}")]
+    UnsafeRecoverClearNotFound(String),
+    #[error("unsafe recover clear rejected: {0}")]
+    UnsafeRecoverClearRejected(String),
     #[error("stopped: {0}")]
     Stopped(String /* cause */),
     #[error("other error {0}")]

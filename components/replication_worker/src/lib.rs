@@ -308,10 +308,24 @@ pub enum CdcMsg {
         force: bool,
         cb: Box<dyn FnOnce(Result<()>) + Send>,
     },
+    UnsafeRecoverClear {
+        target: UnsafeRecoverClearTarget,
+        dry_run: bool,
+        cb: Box<dyn FnOnce(Result<Vec<u64>>) + Send>,
+    },
     GetKeyspaces {
         cb: Box<dyn FnOnce(Vec<u32>) + Send>,
     },
     Stop,
+}
+
+/// Explicit target selector for replication-worker unsafe recover clear.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnsafeRecoverClearTarget {
+    /// Clear exactly one live local replay region.
+    Region(u64),
+    /// Clear every live local replay region in the keyspace.
+    Keyspace(u32),
 }
 
 pub enum Deregister {
