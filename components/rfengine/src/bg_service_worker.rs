@@ -211,38 +211,110 @@ impl BgServiceWorker {
                 Task::Snapshot => {
                     self.handle_snapshot();
                 }
-                Task::Close => {
-                    self.handle_close();
+                Task::Close { force } => {
+                    self.handle_close(force);
                     return;
                 }
             }
         }
     }
 
-    fn handle_close(&mut self) {
-        // Close and join snapshot task thread.
+    fn join_snapshot_task(&mut self) {
         if let Some(snap_handle) = self.snap_task_handle.take() {
             let _ = snap_handle.join().unwrap();
         }
-        // Close sub compaction pool.
-        {
-            let timeout = Duration::from_secs(30);
-            let (tx, rx) = tikv_util::mpsc::unbounded();
-            let _ = self
-                .sub_compaction_scheduler
-                .schedule_force(SubCompactionTask::Close { notifier: tx });
-            match rx.recv_timeout(timeout) {
-                Ok(flag) => {
-                    debug_assert!(flag == 0);
+    }
+
+    fn close_sub_compaction_pool(&self, force: bool) {
+        let timeout = Duration::from_secs(30);
+        let (tx, rx) = tikv_util::mpsc::unbounded();
+        let _ = self
+            .sub_compaction_scheduler
+            .schedule_force(SubCompactionTask::Close {
+                notifier: tx,
+                force,
+            });
+        match rx.recv_timeout(timeout) {
+            Ok(flag) => {
+                debug_assert!(flag == 0);
+            }
+            Err(e) => warn!(
+                "failed to close sub compaction pool in time, timeout: {:?}, err: {:?}",
+                timeout, e
+            ),
+        }
+    }
+
+    fn drain_pending_compactions_on_close(&mut self) {
+        while !self.pending_compactions.is_empty() {
+            let Ok(task) = self.task_rx.recv() else {
+                warn!(
+                    "{}: bg service close interrupted while draining pending compactions",
+                    self.manifest.get_engine_id();
+                    "pending_epochs" => self.pending_compactions.len(),
+                );
+                break;
+            };
+            match task {
+                Task::CompactRetry { epoch_id, attempt } => {
+                    self.handle_compact(epoch_id, None, false, attempt);
                 }
-                Err(e) => warn!(
-                    "failed to close sub compaction pool in time, timeout: {:?}, err: {:?}",
-                    timeout, e
+                Task::CompactFinished {
+                    ts,
+                    epoch_id,
+                    attempt,
+                    metas,
+                    cached_files,
+                    generated_files,
+                } => self.handle_compact_finished(
+                    ts,
+                    epoch_id,
+                    attempt,
+                    metas,
+                    cached_files,
+                    generated_files,
                 ),
+                Task::CompactFailed {
+                    epoch_id,
+                    attempt,
+                    err,
+                } => self.handle_compact_failed(epoch_id, attempt, err),
+                Task::Snapshot => self.handle_snapshot(),
+                Task::Close { force } => {
+                    warn!(
+                        "{}: ignore nested close while draining pending compactions",
+                        self.manifest.get_engine_id();
+                        "force" => force,
+                        "pending_epochs" => self.pending_compactions.len(),
+                    );
+                }
+                Task::Compact { epoch_id, .. } => {
+                    warn!(
+                        "{}: ignore new compact task while draining close",
+                        self.manifest.get_engine_id();
+                        "epoch_id" => epoch_id,
+                    );
+                }
+                Task::HeavyBackup(_) => {
+                    warn!(
+                        "{}: ignore heavy backup task while draining close",
+                        self.manifest.get_engine_id();
+                    );
+                }
             }
         }
-        // TODO: make the interrupted outputs of subcompactions compatible to
-        // the restarting process.
+    }
+
+    fn handle_close(&mut self, force: bool) {
+        if !force {
+            self.drain_pending_compactions_on_close();
+        }
+        self.join_snapshot_task();
+        self.close_sub_compaction_pool(force);
+        if force {
+            // TODO: make the interrupted outputs of subcompactions compatible
+            // to the restarting process.
+        }
     }
 
     fn handle_heavy_backup(&mut self, task: BackupTask) {
@@ -1083,7 +1155,9 @@ pub enum Task {
         err: String,
     },
     HeavyBackup(BackupTask),
-    Close,
+    Close {
+        force: bool,
+    },
     Snapshot,
 }
 
@@ -1552,6 +1626,61 @@ mod tests {
             BgServiceWorker::get_keyspace_id_from_peer(1, &peer_meta),
             200
         );
+    }
+
+    #[test]
+    fn test_handle_close_drains_pending_compactions() {
+        init_logger();
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let tmp_path = tmp_dir.path();
+        defer!(fs::remove_dir_all(tmp_path).unwrap());
+        let (tx, rx) = tikv_util::mpsc::unbounded();
+
+        let manifest = Manifest::open(tmp_path, AtomicU64::new(1).into()).unwrap();
+        let compacted_epoch = Arc::new(AtomicU32::new(0));
+        let mut worker = BgServiceWorker::new(
+            tmp_path.to_path_buf(),
+            tx.clone(),
+            rx,
+            manifest,
+            compacted_epoch.clone(),
+            None,
+            None,
+            dfs_worker::Healthy::default(),
+            Arc::new(IoRateLimiter::new_for_test()),
+            Arc::new(AtomicUsize::default()),
+            u32::MAX,
+            Arc::new(ArcSwap::default()),
+            SubCompactionPool::new(tx.clone(), 1),
+            1,
+            Arc::default(),
+        );
+        worker.pending_compactions.insert(
+            7,
+            PendingCompact {
+                attempt: 0,
+                require_snapshot: false,
+            },
+        );
+
+        let handle = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(50));
+            tx.send(Task::CompactFinished {
+                ts: Instant::now(),
+                epoch_id: 7,
+                attempt: 0,
+                metas: vec![],
+                cached_files: 0,
+                generated_files: 0,
+            })
+            .unwrap();
+        });
+        worker.handle_close(false);
+        handle.join().unwrap();
+
+        assert!(worker.pending_compactions.is_empty());
+        assert_eq!(worker.manifest.epoch_id, 7);
+        assert_eq!(compacted_epoch.load(Ordering::SeqCst), 7);
     }
 
     #[test]

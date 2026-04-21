@@ -56,6 +56,8 @@ pub struct Config {
     /// Size of rlog files not more that this threshold will be cached in memory
     /// for performance.
     ///
+    /// Must be non-zero when `lightweight_backup` is enabled.
+    ///
     /// Default: "4KB"
     pub rlog_cache_size_threshold: ReadableSize,
 

@@ -221,6 +221,12 @@ impl RfEngineCore {
                 "invalid config: rlog_file_size must be between [16MB, 4GB]".to_owned(),
             ));
         }
+        if cfg.lightweight_backup && cfg.rlog_cache_size_threshold.0 == 0 {
+            return Err(Error::Other(
+                "invalid config: rlog_cache_size_threshold must be non-zero when lightweight_backup is enabled"
+                    .to_owned(),
+            ));
+        }
         let rlog_file_size = cfg.rlog_file_size.0 as u32;
 
         let in_mem_rlog_epoch_count = cfg.rlog_soft_memory_limit.0.div_ceil(wal_size);
@@ -1916,6 +1922,24 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn test_open_rejects_zero_rlog_cache_size_threshold_for_lightweight_backup() {
+        init_logger();
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config::new(128 * 1024_usize);
+        cfg.lightweight_backup = true;
+        cfg.rlog_cache_size_threshold = ReadableSize(0);
+
+        match RfEngine::open(tmp_dir.path(), &cfg, None, Some(DFSConfig::default())) {
+            Err(Error::Other(msg)) => assert_eq!(
+                msg,
+                "invalid config: rlog_cache_size_threshold must be non-zero when lightweight_backup is enabled"
+            ),
+            Ok(_) => panic!("expected open to reject zero rlog_cache_size_threshold"),
+            Err(err) => panic!("unexpected error: {:?}", err),
         }
     }
 

@@ -34,8 +34,9 @@ use crate::{
 ///   the `Worker` and produce `PeerMeta` entries that will be merged later.
 /// - `UpdateConfig` updates the configs (thread_count) of the `FuturePool`
 ///   provided by the `Worker`.
-/// - `Close` requests a graceful shutdown; the provided `notifier` is used to
-///   signal completion to the caller.
+/// - `Close` requests shutdown; graceful close expects all current
+///   sub-compactions to be drained before the task is issued, while force close
+///   cancels any remaining bookkeeping.
 pub(crate) enum SubCompactionTask {
     Start {
         epoch_id: u32,
@@ -54,6 +55,7 @@ pub(crate) enum SubCompactionTask {
     },
     Close {
         notifier: Sender<u64>,
+        force: bool,
     },
 }
 
@@ -88,7 +90,9 @@ impl Display for SubCompactionTask {
             SubCompactionTask::UpdateConfig { thread_count } => {
                 write!(f, "Update compaction pool size {}", thread_count)
             }
-            SubCompactionTask::Close { .. } => write!(f, "Close compaction pool"),
+            SubCompactionTask::Close { force, .. } => {
+                write!(f, "Close compaction pool force={}", force)
+            }
         }
     }
 }
@@ -404,9 +408,9 @@ impl SubCompactionRunner {
         self.pool.scale_pool_size(thread_count);
     }
 
-    fn handle_close(&self, notifier: Sender<u64>) {
+    fn handle_close(&self, notifier: Sender<u64>, force: bool) {
         let (pending_epochs, pending_peers, failed_epochs) = {
-            let mut ctx = self.pending_ctx.write().unwrap();
+            let ctx = self.pending_ctx.read().unwrap();
             let pending_epochs = ctx.pending_tasks.len();
             let pending_peers = ctx
                 .pending_tasks
@@ -418,13 +422,22 @@ impl SubCompactionRunner {
                 .values()
                 .filter(|state| state.failed)
                 .count();
-            ctx.pending_tasks.clear();
-            ctx.pending_peer_metas.clear();
             (pending_epochs, pending_peers, failed_epochs)
         };
-        if failed_epochs > 0 {
+        if force && pending_epochs > 0 {
+            let mut ctx = self.pending_ctx.write().unwrap();
+            ctx.pending_tasks.clear();
+            ctx.pending_peer_metas.clear();
+            drop(ctx);
             warn!(
                 "cancel pending sub compactions on close";
+                "pending_epochs" => pending_epochs,
+                "pending_peers" => pending_peers,
+                "failed_epochs" => failed_epochs,
+            );
+        } else if !force && pending_epochs > 0 {
+            warn!(
+                "closing sub compaction pool with pending tasks";
                 "pending_epochs" => pending_epochs,
                 "pending_peers" => pending_peers,
                 "failed_epochs" => failed_epochs,
@@ -459,7 +472,7 @@ impl Runnable for SubCompactionRunner {
             SubCompactionTask::UpdateConfig { thread_count } => {
                 self.handle_update_config(thread_count);
             }
-            SubCompactionTask::Close { notifier } => self.handle_close(notifier),
+            SubCompactionTask::Close { notifier, force } => self.handle_close(notifier, force),
         }
     }
 }
@@ -855,7 +868,7 @@ mod tests {
     }
 
     #[test]
-    fn test_handle_close_clears_failed_pending_epoch() {
+    fn test_handle_close_preserves_pending_epoch() {
         let (tx, _rx) = unbounded();
         let worker = Builder::new("test-subcompaction-close")
             .thread_count(1)
@@ -884,7 +897,45 @@ mod tests {
         }
 
         let (close_tx, close_rx) = unbounded();
-        runner.handle_close(close_tx);
+        runner.handle_close(close_tx, false);
+        assert_eq!(close_rx.recv_timeout(Duration::from_secs(1)).unwrap(), 0);
+
+        let ctx = runner.pending_ctx.read().unwrap();
+        assert_eq!(ctx.pending_tasks.len(), 1);
+        assert_eq!(ctx.pending_peer_metas.len(), 1);
+    }
+
+    #[test]
+    fn test_handle_force_close_clears_failed_pending_epoch() {
+        let (tx, _rx) = unbounded();
+        let worker = Builder::new("test-subcompaction-force-close")
+            .thread_count(1)
+            .create();
+        let pool = worker.pool();
+        let dir = tempdir().unwrap();
+        let rate_limiter = Arc::new(IoRateLimiter::new_for_test());
+        let rlog_cache = Arc::new(RwLock::new(RlogCache::none()));
+
+        let runner = SubCompactionRunner::new(
+            tx,
+            pool,
+            dir.path().to_path_buf(),
+            1024 * 1024,
+            rate_limiter,
+            rlog_cache,
+        );
+
+        runner.handle_compaction_start(42, 1, 0);
+        {
+            let mut ctx = runner.pending_ctx.write().unwrap();
+            let state = ctx.pending_tasks.get_mut(&42).unwrap();
+            state.failed = true;
+            assert_eq!(state.remaining_peers, 1);
+            assert!(ctx.pending_peer_metas.contains_key(&42));
+        }
+
+        let (close_tx, close_rx) = unbounded();
+        runner.handle_close(close_tx, true);
         assert_eq!(close_rx.recv_timeout(Duration::from_secs(1)).unwrap(), 0);
 
         let ctx = runner.pending_ctx.read().unwrap();

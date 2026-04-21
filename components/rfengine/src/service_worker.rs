@@ -417,7 +417,7 @@ impl ServiceWorker {
         }
         self.bg_service_worker_handle
             .task_sender
-            .send(BackgroundServiceTask::Close)
+            .send(BackgroundServiceTask::Close { force })
             .unwrap();
         let join_handle = self.bg_service_worker_handle.handle.take().unwrap();
         join_handle.join().unwrap();
