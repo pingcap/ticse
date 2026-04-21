@@ -1640,6 +1640,18 @@ def ThreadCPU() -> RowPanel:
     layout.row(
         [
             graph_panel(
+                title="KvEngine worker CPU",
+                yaxes=yaxes(left_format=UNITS.PERCENT_UNIT),
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "tikv_thread_cpu_seconds_total",
+                            label_selectors=['name=~"txn_chunk_worker.*"'],
+                        ),
+                    ),
+                ],
+            ),
+            graph_panel(
                 title="Busy Threads (>80%)",
                 yaxes=yaxes(left_format=UNITS.PERCENT_UNIT),
                 targets=[
