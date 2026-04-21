@@ -31,7 +31,6 @@ use rfenginepb::{
 use slog_global::*;
 use tikv_util::{
     backoff,
-    errors::Context as _,
     mpsc::{Receiver, Sender},
     sys::thread::StdThreadBuildWrapper,
     time::Instant,
