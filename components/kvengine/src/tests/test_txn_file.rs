@@ -3,7 +3,9 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::bail;
+use bytes::Bytes;
 use cloud_encryption::EncryptionKey;
+use collections::HashMap;
 use kvenginepb::{TxnFileRef, TxnFileRefs};
 use protobuf::Message;
 use rstest::rstest;
@@ -11,6 +13,7 @@ use rstest::rstest;
 use crate::{
     GLOBAL_SHARD_END_KEY, LOCK_CF, TXN_FILE_REF, UserMeta, WRITE_CF, WriteBatch,
     dfs::{self, FileType},
+    meta::ShardMeta,
     table::{
         InnerKey, OP_CHECK_NOT_EXIST, OP_INSERT, OP_PUT, PessimisticAction, TXN_FILE_FORMAT_V2,
         TxnChunkBuilder, TxnCtx, TxnFile, TxnFileId,
@@ -19,7 +22,7 @@ use crate::{
         DEF_BLOCK_SIZE, TABLE_KEY_PREFIX, TestEngine, generate_encryption_key, new_test_engine_opt,
         switch_mem_table, write_data,
     },
-    util::test_util::KeyBuilder,
+    util::{TxnFileLocks, test_util::KeyBuilder},
 };
 
 #[rstest]
@@ -567,17 +570,41 @@ pub(crate) fn make_lock_prefix(primary: Vec<u8>, start_ts: u64) -> Vec<u8> {
     make_lock_prefix_with_for_update_ts(primary, start_ts, 0)
 }
 
+fn make_lock_prefix_with_ttl(
+    primary: Vec<u8>,
+    start_ts: u64,
+    ttl: u64,
+    min_commit_ts: u64,
+) -> Vec<u8> {
+    make_lock_prefix_with_ttl_and_for_update_ts(primary, start_ts, ttl, min_commit_ts, 0)
+}
+
 fn make_lock_prefix_with_for_update_ts(
     primary: Vec<u8>,
     start_ts: u64,
     for_update_ts: u64,
 ) -> Vec<u8> {
-    let min_commit_ts = start_ts + 1;
+    make_lock_prefix_with_ttl_and_for_update_ts(
+        primary,
+        start_ts,
+        3000,
+        start_ts + 1,
+        for_update_ts,
+    )
+}
+
+fn make_lock_prefix_with_ttl_and_for_update_ts(
+    primary: Vec<u8>,
+    start_ts: u64,
+    ttl: u64,
+    min_commit_ts: u64,
+    for_update_ts: u64,
+) -> Vec<u8> {
     let mut lock = txn_types::Lock::new(
         txn_types::LockType::Put,
         primary,
         start_ts.into(),
-        3000,
+        ttl,
         None,
         for_update_ts.into(),
         100,
@@ -585,6 +612,111 @@ fn make_lock_prefix_with_for_update_ts(
     );
     lock.is_txn_file = true;
     lock.to_bytes()
+}
+
+fn make_locked_txn_file_ref(start_ts: u64, lock_prefix: Vec<u8>) -> TxnFileRef {
+    let mut txn_file_ref = TxnFileRef::new();
+    txn_file_ref.set_start_ts(start_ts);
+    txn_file_ref.set_lock_val_prefix(lock_prefix);
+    txn_file_ref
+}
+
+#[test]
+fn test_txn_file_locks_reconstruct_lock_infos() {
+    ::test_util::init_log_for_test();
+    let raw_key = b"target-key".to_vec();
+    let mut inner = HashMap::default();
+    inner.insert(
+        100,
+        Bytes::from(make_lock_prefix(b"primary-a".to_vec(), 100)),
+    );
+    inner.insert(
+        200,
+        Bytes::from(make_lock_prefix(b"primary-b".to_vec(), 200)),
+    );
+    let locks = TxnFileLocks::new(inner);
+
+    let mut lock_infos = locks.get_lock_infos(&raw_key).unwrap();
+    lock_infos.sort_by_key(|lock| lock.get_lock_version());
+    assert_eq!(lock_infos.len(), 2);
+    assert_eq!(lock_infos[0].get_lock_version(), 100);
+    assert_eq!(lock_infos[0].get_key(), raw_key.as_slice());
+    assert_eq!(lock_infos[0].get_primary_lock(), b"primary-a");
+    assert!(lock_infos[0].get_is_txn_file());
+    assert_eq!(lock_infos[1].get_lock_version(), 200);
+    assert_eq!(lock_infos[1].get_primary_lock(), b"primary-b");
+    assert!(lock_infos[1].get_is_txn_file());
+
+    let selected = locks.get_lock_infos_by_start_tss(&raw_key, [200]).unwrap();
+    assert_eq!(selected.len(), 1);
+    assert_eq!(selected[0].get_lock_version(), 200);
+    assert_eq!(selected[0].get_primary_lock(), b"primary-b");
+
+    let key_errors = locks.get_key_errors(&raw_key).unwrap();
+    assert_eq!(key_errors.len(), 2);
+    assert!(key_errors.iter().all(|err| err.has_locked()));
+    locks
+        .get_lock_infos_by_start_tss(&raw_key, [300])
+        .unwrap_err();
+}
+
+#[test]
+fn test_txn_file_locks_insert_replaces_lock_val_prefix() {
+    ::test_util::init_log_for_test();
+
+    let start_ts = 100;
+    let original = make_lock_prefix_with_ttl(b"primary".to_vec(), start_ts, 200, start_ts + 1);
+    let refreshed = make_lock_prefix_with_ttl(b"primary".to_vec(), start_ts, 20_000, start_ts + 50);
+
+    let mut locks = TxnFileLocks::default();
+    locks.insert(10, start_ts, &original);
+    locks.insert(11, start_ts, &refreshed);
+
+    assert_eq!(locks.seq(), 11);
+    assert_eq!(locks.len(), 1);
+    assert_eq!(
+        locks.get_locks().get(&start_ts).unwrap().as_ref(),
+        refreshed.as_slice()
+    );
+
+    let lock_info = locks
+        .get_lock_infos_by_start_tss(b"target-key", [start_ts])
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(lock_info.get_lock_ttl(), 20_000);
+    assert_eq!(lock_info.get_min_commit_ts(), start_ts + 50);
+}
+
+#[test]
+fn test_shard_meta_merge_txn_file_ref_replaces_lock_val_prefix() {
+    ::test_util::init_log_for_test();
+
+    let start_ts = 100;
+    let original = make_lock_prefix_with_ttl(b"primary".to_vec(), start_ts, 200, start_ts + 1);
+    let refreshed = make_lock_prefix_with_ttl(b"primary".to_vec(), start_ts, 20_000, start_ts + 50);
+
+    let mut meta = ShardMeta::default();
+    meta.merge_txn_file_ref(&make_locked_txn_file_ref(start_ts, original), 10);
+    meta.merge_txn_file_ref(&make_locked_txn_file_ref(start_ts, refreshed), 11);
+
+    let lock_info = meta
+        .txn_file_locks()
+        .get_lock_infos_by_start_tss(b"target-key", [start_ts])
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(lock_info.get_lock_ttl(), 20_000);
+    assert_eq!(lock_info.get_min_commit_ts(), start_ts + 50);
+
+    let rollback = make_txn_file_refs(start_ts, vec![], vec![], make_user_meta(start_ts, 0));
+    let rollback_ref = {
+        let mut refs = TxnFileRefs::new();
+        refs.merge_from_bytes(&rollback).unwrap();
+        refs.take_txn_file_refs().into_iter().next().unwrap()
+    };
+    meta.merge_txn_file_ref(&rollback_ref, 12);
+    assert!(!meta.has_txn_file_locks());
 }
 
 fn check_txn_file_constraint<F: Fn(usize) -> u8>(
