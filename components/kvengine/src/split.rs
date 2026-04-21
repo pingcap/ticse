@@ -49,7 +49,18 @@ pub struct CheckMergeResult {
 }
 
 impl Engine {
-    pub fn split(&self, mut cs: pb::ChangeSet, initial_seq: u64) -> Result<()> {
+    /// Applies a split change set and materializes the resulting shard views.
+    ///
+    /// `skip_new_shard_ids` contains child shard IDs whose rfstore metadata
+    /// write was intentionally skipped during merged-engine preprocessing.
+    /// Those child shards must not be materialized here, or replay can
+    /// recreate a stale lineage that rfstore has already advanced past.
+    pub fn split(
+        &self,
+        mut cs: pb::ChangeSet,
+        initial_seq: u64,
+        skip_new_shard_ids: &[u64],
+    ) -> Result<()> {
         let split = cs.take_split();
         let sequence = cs.get_sequence();
 
@@ -69,6 +80,10 @@ impl Engine {
         let old_del_prefixes = old_shard.pending_ops.read().unwrap().del_prefixes.clone();
         let sc_spec = old_shard.get_property(STORAGE_CLASS_KEY);
         for i in 0..=split.keys.len() {
+            let new_shard_id = new_shard_props[i].shard_id;
+            if new_shard_id != old_shard.id && skip_new_shard_ids.contains(&new_shard_id) {
+                continue;
+            }
             let (start_key, end_key) = get_splitting_start_end(
                 old_shard.outer_start.chunk(),
                 old_shard.outer_end.chunk(),
@@ -1018,6 +1033,8 @@ fn collect_pending_fts_l0_columnar_ids(
 mod tests {
     use std::iter::Iterator;
 
+    use protobuf::RepeatedField;
+
     use super::*;
     use crate::table::{
         DataBound, InnerKey,
@@ -1099,5 +1116,31 @@ mod tests {
                 .sum::<usize>(),
             1
         );
+    }
+
+    #[test]
+    fn test_split_skips_materializing_stale_child_shards() {
+        let (engine, _applier_tx) = crate::test_engine::new_test_engine();
+
+        let mut cs = pb::ChangeSet::new();
+        cs.set_shard_id(1);
+        cs.set_shard_ver(1);
+        cs.set_sequence(10);
+
+        let mut split = pb::Split::new();
+        split.set_keys(RepeatedField::from_vec(vec![b"k50000".to_vec()]));
+        let mut child = pb::Properties::new();
+        child.set_shard_id(2);
+        let mut old = pb::Properties::new();
+        old.set_shard_id(1);
+        split.set_new_shards(RepeatedField::from_vec(vec![child, old]));
+        cs.set_split(split);
+
+        let skip_new_shard_ids = vec![2];
+
+        engine.split(cs, 1, &skip_new_shard_ids).unwrap();
+
+        assert!(engine.get_shard(2).is_none());
+        assert_eq!(engine.get_shard(1).unwrap().ver, 2);
     }
 }

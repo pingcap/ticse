@@ -58,6 +58,7 @@ bincode = { workspace = true }
 byteorder = { workspace = true }
 bytes = { workspace = true }
 case_macros = { workspace = true }
+causal_ts = { workspace = true }
 chrono = { workspace = true }
 codec = { workspace = true }
 collections = { workspace = true }
@@ -126,7 +127,7 @@ prometheus-static-metric = { workspace = true }
 protobuf = { workspace = true }
 quick_cache = { workspace = true }
 raft = { workspace = true }
-raftstore = { workspace = true, features = ["engine_rocks"] }
+raftstore = { workspace = true }
 rand = "0.8.3"
 recovery = { workspace = true }
 regex = { workspace = true }
@@ -177,11 +178,13 @@ yatp = { workspace = true }
 
 [dev-dependencies]
 api_version = { workspace = true, features = ["testexport"] }
+cloud_server = { workspace = true, features = ["testexport"] }
 hyper-openssl = { workspace = true }
 kvengine = { workspace = true, features = ["testexport"] }
 panic_hook = { workspace = true }
 reqwest = { workspace = true }
 rstest = { workspace = true }
+test_coprocessor = { workspace = true }
 test_sst_importer = { workspace = true }
 test_util = { workspace = true }
 tokio = { workspace = true }
@@ -279,6 +282,7 @@ members = [
     "components/test_pd",
     "components/test_pd_client",
     "components/test_raftstore",
+    "components/test_rfstore",
     "components/test_sst_importer",
     "components/test_storage",
     "components/test_util",
@@ -378,6 +382,7 @@ test_coprocessor = { path = "components/test_coprocessor", default-features = fa
 test_cloud_server = { path = "components/test_cloud_server" }
 test_pd = { path = "components/test_pd" }
 test_pd_client = { path = "components/test_pd_client" }
+test_rfstore = { path = "components/test_rfstore", default-features = false }
 test_raftstore = { path = "components/test_raftstore", default-features = false }
 test_sst_importer = { path = "components/test_sst_importer" }
 test_storage = { path = "components/test_storage", default-features = false }
@@ -595,7 +600,7 @@ paste = { version = "1.0.15", default-features = true }
 pdqselect = { version = "0.1", default-features = true }
 pin-project = { version = "1.0", default-features = true }
 pnet_datalink = { version = "0.23", default-features = true }
-pprof = { version = "0.14", default-features = false, features = [
+pprof = { version = "0.15", default-features = false, features = [
     "flamegraph",
     "frame-pointer",
     "protobuf-codec",

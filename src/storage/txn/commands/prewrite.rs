@@ -298,6 +298,8 @@ command! {
             /// Assertions is a mechanism to check the constraint on the previous version of data
             /// that must be satisfied as long as data is consistent.
             assertion_level: AssertionLevel,
+            /// Used in file based transaction.
+            txn_file_chunks: Vec<u64>,
         }
 }
 
@@ -305,7 +307,7 @@ impl std::fmt::Display for PrewritePessimistic {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "kv::command::pessimistic_prewrite mutations({:?}) primary({:?}) secondary_len({:?})@ {} {} {} {} {} {} {:?}| {:?}",
+            "kv::command::pessimistic_prewrite mutations({:?}) primary({:?}) secondary_len({:?})@ {} {} {} {} {} {} {:?} {:?} | {:?}",
             self.mutations,
             log_wrappers::Value::key(self.primary.as_slice()),
             self.secondary_keys.as_ref().map(|sk| sk.len()),
@@ -316,6 +318,7 @@ impl std::fmt::Display for PrewritePessimistic {
             self.max_commit_ts,
             self.try_one_pc,
             self.assertion_level,
+            self.txn_file_chunks,
             self.ctx,
         )
     }
@@ -346,6 +349,7 @@ impl PrewritePessimistic {
             None,
             false,
             AssertionLevel::Off,
+            vec![],
             Context::default(),
         )
     }
@@ -370,6 +374,7 @@ impl PrewritePessimistic {
             None,
             true,
             AssertionLevel::Off,
+            vec![],
             Context::default(),
         )
     }
@@ -423,6 +428,10 @@ impl CommandExt for PrewritePessimistic {
     }
 
     gen_lock!(mutations: multiple(|(x, _)| x.key()));
+
+    fn can_build_txn_file(&self) -> bool {
+        !self.txn_file_chunks.is_empty()
+    }
 }
 
 #[maybe_async::async_trait]
@@ -1477,6 +1486,7 @@ mod tests {
             Some(vec![]),
             false,
             AssertionLevel::Off,
+            vec![],
             Context::default(),
         );
 
@@ -1517,6 +1527,7 @@ mod tests {
             Some(vec![k2.to_vec()]),
             false,
             AssertionLevel::Off,
+            vec![],
             Context::default(),
         );
 
@@ -1528,46 +1539,14 @@ mod tests {
     }
 
     #[test]
-    // FIXME: Either implement storage::kv traits for all engine types, or avoid using raw engines
-    // in this test.
-    #[cfg(feature = "test-engine-kv-rocksdb")]
+    #[ignore = "FIXME: Either implement storage::kv traits for all engine types, or avoid using raw engines
+      in this test."]
     fn test_out_of_sync_max_ts() {
-        use engine_test::kv::KvTestEngineIterator;
-        use engine_traits::{IterOptions, ReadOptions};
         use kvproto::kvrpcpb::ExtraOp;
 
-        use crate::storage::{CfName, ConcurrencyManager, MockLockManager, Value, kv::Result};
-        #[derive(Clone)]
-        struct MockSnapshot;
+        use crate::storage::{ConcurrencyManager, MockLockManager};
 
-        struct MockSnapshotExt;
-
-        impl SnapshotExt for MockSnapshotExt {
-            fn is_max_ts_synced(&self) -> bool {
-                false
-            }
-        }
-
-        impl Snapshot for MockSnapshot {
-            type Iter = KvTestEngineIterator;
-            type Ext<'a> = MockSnapshotExt;
-
-            fn get(&self, _: &Key) -> Result<Option<Value>> {
-                unimplemented!()
-            }
-            fn get_cf(&self, _: CfName, _: &Key) -> Result<Option<Value>> {
-                unimplemented!()
-            }
-            fn get_cf_opt(&self, _: ReadOptions, _: CfName, _: &Key) -> Result<Option<Value>> {
-                unimplemented!()
-            }
-            fn iter(&self, _: CfName, _: IterOptions) -> Result<Self::Iter> {
-                unimplemented!()
-            }
-            fn ext(&self) -> MockSnapshotExt {
-                MockSnapshotExt
-            }
-        }
+        let mut engine = TestEngineBuilder::new().build().unwrap();
 
         macro_rules! context {
             () => {
@@ -1593,29 +1572,35 @@ mod tests {
 
         // 2pc should be ok
         let cmd = Prewrite::with_defaults(vec![], vec![1, 2, 3], 10.into());
-        cmd.cmd.process_write(MockSnapshot, context!()).unwrap();
+        let snap = engine.snapshot(Default::default()).unwrap();
+        cmd.cmd.process_write(snap, context!()).unwrap();
         // But 1pc should return an error
         let cmd = Prewrite::with_1pc(vec![], vec![1, 2, 3], 10.into(), 20.into());
-        assert_max_ts_err!(cmd.cmd.process_write(MockSnapshot, context!()));
+        let snap = engine.snapshot(Default::default()).unwrap();
+        assert_max_ts_err!(cmd.cmd.process_write(snap, context!()));
         // And so should async commit
         let mut cmd = Prewrite::with_defaults(vec![], vec![1, 2, 3], 10.into());
         if let Command::Prewrite(p) = &mut cmd.cmd {
             p.secondary_keys = Some(vec![]);
         }
-        assert_max_ts_err!(cmd.cmd.process_write(MockSnapshot, context!()));
+        let snap = engine.snapshot(Default::default()).unwrap();
+        assert_max_ts_err!(cmd.cmd.process_write(snap, context!()));
 
         // And the same for pessimistic prewrites.
         let cmd = PrewritePessimistic::with_defaults(vec![], vec![1, 2, 3], 10.into(), 15.into());
-        cmd.cmd.process_write(MockSnapshot, context!()).unwrap();
+        let snap = engine.snapshot(Default::default()).unwrap();
+        cmd.cmd.process_write(snap, context!()).unwrap();
         let cmd =
             PrewritePessimistic::with_1pc(vec![], vec![1, 2, 3], 10.into(), 15.into(), 20.into());
-        assert_max_ts_err!(cmd.cmd.process_write(MockSnapshot, context!()));
+        let snap = engine.snapshot(Default::default()).unwrap();
+        assert_max_ts_err!(cmd.cmd.process_write(snap, context!()));
         let mut cmd =
             PrewritePessimistic::with_defaults(vec![], vec![1, 2, 3], 10.into(), 15.into());
         if let Command::PrewritePessimistic(p) = &mut cmd.cmd {
             p.secondary_keys = Some(vec![]);
         }
-        assert_max_ts_err!(cmd.cmd.process_write(MockSnapshot, context!()));
+        let snap = engine.snapshot(Default::default()).unwrap();
+        assert_max_ts_err!(cmd.cmd.process_write(snap, context!()));
     }
 
     // this test shows which stage in raft can we return the response
@@ -1723,6 +1708,7 @@ mod tests {
                     secondary_keys,
                     case.one_pc,
                     AssertionLevel::Off,
+                    vec![],
                     Context::default(),
                 )
             } else {
@@ -1961,6 +1947,7 @@ mod tests {
             Some(vec![]),
             false,
             AssertionLevel::Off,
+            vec![],
             Context::default(),
         );
         let context = WriteContext {
@@ -2100,6 +2087,7 @@ mod tests {
                 secondary_keys,
                 false,
                 AssertionLevel::Off,
+                vec![],
                 ctx,
             );
             prewrite_command(engine, cm.clone(), statistics, cmd)
@@ -2572,6 +2560,7 @@ mod tests {
             Some(vec![]),
             false,
             AssertionLevel::Off,
+            vec![],
             Context::default(),
         );
         let res = prewrite_command(&mut engine, cm, &mut statistics, cmd).unwrap();

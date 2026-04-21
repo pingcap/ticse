@@ -34,7 +34,7 @@ use raft::{self, GetEntriesContext, Storage, eraftpb::MessageType};
 use raft_proto::eraftpb;
 use raftstore::store::{fsm::ChangeObserver, util};
 use tikv_util::{
-    box_err,
+    GLOBAL_SERVER_READINESS, box_err,
     codec::bytes::{decode_bytes, encode_bytes, encode_bytes_maybe_empty},
     debug, error, info, spawn_anonymous_thread_with,
     store::{find_peer, is_learner, region_on_same_stores},
@@ -45,7 +45,7 @@ use tikv_util::{
 use tracker::GLOBAL_TRACKERS;
 use txn_types::{Key, WriteBatchFlags};
 
-use super::{RequestInspector, SchemaTask, WorkerType};
+use super::{RequestInspector, SchemaTask, StartupPeerState, WorkerType};
 use crate::{
     DiscardReason, Error, MERGE_REGION_WITH_TXN_FILE_LOCKS_ERR_MSG, RaftStoreRouter, Result,
     store::{
@@ -101,6 +101,7 @@ pub struct PeerFsm {
     pub(crate) peer: Peer,
     pub(crate) stopped: bool,
     pub(crate) ticker: Ticker,
+    pub(crate) startup_state: Arc<StartupPeerState>,
 }
 
 impl PeerFsm {
@@ -134,6 +135,7 @@ impl PeerFsm {
             peer,
             stopped: false,
             ticker: Ticker::new(cfg),
+            startup_state: Arc::new(StartupPeerState::default()),
         })
     }
 
@@ -166,6 +168,7 @@ impl PeerFsm {
             peer,
             stopped: false,
             ticker: Ticker::new(cfg),
+            startup_state: Arc::new(StartupPeerState::default()),
         })
     }
 
@@ -187,6 +190,20 @@ impl PeerFsm {
     #[inline]
     pub fn stop(&mut self) {
         self.stopped = true;
+    }
+
+    pub(crate) fn maybe_report_startup_connected(&self, ctx: &mut RaftContext) {
+        if GLOBAL_SERVER_READINESS
+            .startup_peer_activation_completed
+            .load(Ordering::Relaxed)
+            || !(self.peer.is_leader() || self.peer.leader_id() != raft::INVALID_ID)
+            || !self.startup_state.maybe_mark_connected()
+        {
+            return;
+        }
+        ctx.global
+            .router
+            .send_store(StoreMsg::PeerStartupConnected(self.region_id()));
     }
 }
 
@@ -274,8 +291,10 @@ impl<'a> PeerMsgHandler<'a> {
                 PeerMsg::PrepareTxnFileResult {
                     entry_index,
                     peer_id,
+                    apply_generation,
+                    txn_file,
                 } => {
-                    self.on_prepared_txn_file(entry_index, peer_id);
+                    self.on_prepared_txn_file(entry_index, peer_id, apply_generation, txn_file);
                 }
                 PeerMsg::RaftlogFetched(fetched) => {
                     self.on_raft_log_fetched(fetched.context, fetched.logs);
@@ -381,6 +400,17 @@ impl<'a> PeerMsgHandler<'a> {
         self.ticker.schedule(PEER_TICK_MAINTENANCE);
         self.ticker.schedule(PEER_TICK_RAFT_LOG_GC);
         self.ticker.schedule(PEER_TICK_CHECK_LONG);
+        if GLOBAL_SERVER_READINESS
+            .startup_peer_activation_completed
+            .load(Ordering::Relaxed)
+            || !self.fsm.startup_state.is_managed()
+        {
+            return;
+        }
+        self.ctx
+            .global
+            .router
+            .send_store(StoreMsg::PeerStartupActivated(self.region_id()));
     }
 
     fn on_leader_callback(&mut self, cb: Callback) {
@@ -1393,6 +1423,9 @@ impl<'a> PeerMsgHandler<'a> {
     }
 
     fn on_split_region_check_tick(&mut self) -> bool /* should_split */ {
+        // Tests use this hook to observe ticker rescheduling independent of region
+        // state.
+        fail_point!("on_split_region_check_tick");
         self.ticker.schedule(PEER_TICK_SPLIT_CHECK);
         if let Some(shard) = self.ctx.global.engines.kv.get_shard(self.region_id()) {
             let estimated_size = shard.get_estimated_size();
@@ -1577,6 +1610,7 @@ impl<'a> PeerMsgHandler<'a> {
     // the mem-table is and when the mem-table has been switched, so we don't
     // need to check anything, just send a message.
     fn on_maintenance_tick(&mut self) {
+        fail_point!("on_maintenance_tick");
         self.ticker.schedule(PEER_TICK_MAINTENANCE);
         // We also send the message to follower to let follower do periodic maintenance
         // task.
@@ -2220,6 +2254,7 @@ impl<'a> PeerMsgHandler<'a> {
     }
 
     fn on_pd_heartbeat_tick(&mut self) {
+        fail_point!("on_pd_heartbeat_tick");
         self.ticker.schedule(PEER_TICK_PD_HEARTBEAT);
         self.fsm.peer.check_peers();
         self.update_max_lag_metrics();
@@ -2383,7 +2418,13 @@ impl<'a> PeerMsgHandler<'a> {
         });
     }
 
-    pub(crate) fn on_prepared_txn_file(&mut self, entry_index: u64, peer_id: u64) {
+    pub(crate) fn on_prepared_txn_file(
+        &mut self,
+        entry_index: u64,
+        peer_id: u64,
+        apply_generation: u64,
+        txn_file: kvengine::table::TxnFile,
+    ) {
         // Ignore peer_msg from a stale peer.
         if peer_id != self.peer_id() {
             warn!(
@@ -2395,10 +2436,11 @@ impl<'a> PeerMsgHandler<'a> {
             );
             return;
         }
-        self.ctx
-            .apply_msgs
-            .msgs
-            .push(ApplyMsg::ResumeTxnFile(entry_index));
+        self.ctx.apply_msgs.msgs.push(ApplyMsg::ResumeTxnFile {
+            commit_index: entry_index,
+            apply_generation,
+            txn_file,
+        });
     }
 
     /// Handle completion of async raft log fetch, similar to raftstore's
@@ -2467,6 +2509,7 @@ impl<'a> PeerMsgHandler<'a> {
     }
 
     fn on_raft_log_gc_tick(&mut self) {
+        fail_point!("on_raft_log_gc_tick", |_| ());
         self.ticker.schedule(PEER_TICK_RAFT_LOG_GC);
         let region_id = self.region_id();
         let engines = &self.ctx.global.engines;
@@ -2658,6 +2701,7 @@ impl<'a> PeerMsgHandler<'a> {
     }
 
     fn on_check_long_tick(&mut self) {
+        fail_point!("on_check_long_tick");
         if self.fsm.peer.pending_remove {
             return;
         }
