@@ -49,15 +49,25 @@ pub const REMOTE_REQUEST_TIMEOUT: Duration = Duration::from_secs(60 * 5);
 pub const REMOTE_COP_FORMAT_V1: u32 = 1;
 
 const RETRY_MAX_ATTEMPTS: usize = 10;
+const RETRY_IMMEDIATE_ATTEMPTS: usize = 2;
 const REMOTE_MIN_PAGING_SIZE: u64 = 4096;
-const RETRY_BASE_DELAY: Duration = Duration::from_secs(1);
-const RETRY_MAX_DELAY: Duration = Duration::from_secs(30);
+const REMOTE_RETRY_BASE_DELAY: Duration = Duration::from_secs(1);
+const REMOTE_RETRY_MAX_DELAY: Duration = Duration::from_secs(30);
+const REMOTE_DAG_RETRY_BASE_DELAY: Duration = Duration::from_millis(10);
+const REMOTE_DAG_RETRY_MAX_DELAY: Duration = Duration::from_secs(5);
 const COP_WORKER_SRV_PORT_NAME: &str = "api";
 const COP_WORKER_DISCOVERY_REFRESH_INTERVAL: Duration = Duration::from_secs(10);
 const COP_WORKER_UNROUTABLE_TTL: Duration = Duration::from_secs(5);
 const COP_WORKER_EWMA_ALPHA: f64 = 0.2;
 const COP_WORKER_INITIAL_LATENCY_MS: f64 = 100.0;
 const COP_WORKER_STATUS_PATH: &str = "/coprocessor/status";
+
+#[derive(Debug, Eq, PartialEq)]
+enum RetryDelay {
+    Immediate,
+    Backoff(Duration),
+    Exhausted,
+}
 
 #[derive(Default, Debug)]
 pub struct RemoteRequest {
@@ -191,8 +201,11 @@ pub async fn remote_handle_request_with_retry(
     remote_req: &RemoteRequest,
 ) -> Result<Response> {
     let deadline = Deadline::from_now(REMOTE_REQUEST_TIMEOUT);
-    let mut backoff =
-        ExponentialBackoff::new(RETRY_BASE_DELAY, RETRY_MAX_DELAY, RETRY_MAX_ATTEMPTS);
+    let mut backoff = ExponentialBackoff::new(
+        REMOTE_RETRY_BASE_DELAY,
+        REMOTE_RETRY_MAX_DELAY,
+        RETRY_MAX_ATTEMPTS,
+    );
     loop {
         match remote_handle_request(req_type, tag, remote_ctx, remote_req, deadline).await {
             Ok(resp) => return Ok(resp),
@@ -451,6 +464,15 @@ fn mark_probe_started(endpoint: &CopWorkerEndpoint, now: Instant) {
     let mut stats = endpoint.stats.lock();
     stats.probing = true;
     stats.last_probe_at = Some(now);
+}
+
+fn next_retry_delay(backoff: &mut ExponentialBackoff) -> RetryDelay {
+    let attempts = backoff.current_attempts();
+    match backoff.next_delay() {
+        Ok(_) if attempts < RETRY_IMMEDIATE_ATTEMPTS => RetryDelay::Immediate,
+        Ok(delay) => RetryDelay::Backoff(delay),
+        Err(_) => RetryDelay::Exhausted,
+    }
 }
 
 struct SrvCopWorkerProvider {
@@ -1176,7 +1198,11 @@ impl RemoteDagDispatcher {
         );
         let req_body = Bytes::from(req_body);
 
-        let mut backoff = ExponentialBackoff::new(RETRY_BASE_DELAY, RETRY_MAX_DELAY, usize::MAX);
+        let mut backoff = ExponentialBackoff::new(
+            REMOTE_DAG_RETRY_BASE_DELAY,
+            REMOTE_DAG_RETRY_MAX_DELAY,
+            usize::MAX,
+        );
         loop {
             let Some(worker_addr) = self
                 .remote_ctx
@@ -1223,12 +1249,14 @@ impl RemoteDagDispatcher {
                         backoff.current_attempts(),
                         dur_left,
                     );
-                    if let Ok(delay) = backoff.next_delay() {
-                        sleep_async(delay).await;
-                    } else {
-                        // Should not reach here. But still handle the error for safety.
-                        error!("{} dispatch remote coprocessor: retry limit exceeded", self.tag; "backoff" => ?backoff);
-                        return Err(err);
+                    match next_retry_delay(&mut backoff) {
+                        RetryDelay::Immediate => {}
+                        RetryDelay::Backoff(delay) => sleep_async(delay).await,
+                        RetryDelay::Exhausted => {
+                            // Should not reach here. But still handle the error for safety.
+                            error!("{} dispatch remote coprocessor: retry limit exceeded", self.tag; "backoff" => ?backoff);
+                            return Err(err);
+                        }
                     }
                 }
                 Err(err) => {
@@ -1992,5 +2020,25 @@ mod tests {
         let stats = endpoint.stats.lock();
         assert!(stats.probing);
         assert_eq!(stats.last_probe_at, Some(now));
+    }
+
+    #[test]
+    fn test_next_retry_delay_uses_immediate_retries_before_backoff() {
+        let mut backoff = ExponentialBackoff::new(
+            REMOTE_DAG_RETRY_BASE_DELAY,
+            REMOTE_DAG_RETRY_MAX_DELAY,
+            RETRY_IMMEDIATE_ATTEMPTS + 1,
+        );
+
+        assert_eq!(next_retry_delay(&mut backoff), RetryDelay::Immediate);
+        assert_eq!(next_retry_delay(&mut backoff), RetryDelay::Immediate);
+        match next_retry_delay(&mut backoff) {
+            RetryDelay::Backoff(delay) => {
+                assert!(delay > Duration::ZERO);
+                assert!(delay <= REMOTE_DAG_RETRY_MAX_DELAY);
+            }
+            other => panic!("expected backoff delay, got {:?}", other),
+        }
+        assert_eq!(next_retry_delay(&mut backoff), RetryDelay::Exhausted);
     }
 }
