@@ -381,6 +381,10 @@ impl ServiceWorker {
         self.bg_service_worker_handle
             .task_sender
             .send(BackgroundServiceTask::Compact {
+                // Rotation seals the current WAL epoch. The rest of the
+                // compaction workflow runs asynchronously in BgServiceWorker
+                // and only publishes the manifest update after every
+                // sub-compaction of this epoch finishes.
                 epoch_id,
                 compact_wb: self.compact_wb.take(),
                 require_snapshot,

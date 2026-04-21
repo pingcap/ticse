@@ -61,6 +61,9 @@ pub(crate) struct WorkerHandle {
 
 #[derive(Clone, Copy)]
 struct PendingCompact {
+    // BgServiceWorker keeps the authoritative attempt/snapshot state for each
+    // epoch. Async sub-compaction workers only report results back through
+    // `Task::CompactFinished` / `Task::CompactFailed`.
     attempt: usize,
     require_snapshot: bool,
 }
@@ -368,6 +371,9 @@ impl BgServiceWorker {
         take_snapshot: bool,
         attempt: usize,
     ) {
+        // `pending_compactions` is the single source of truth for the latest
+        // in-flight attempt of an epoch on the bg worker. Every async callback
+        // is checked against it so stale retries/completions cannot publish.
         if let Some(pending) = self.pending_compactions.get_mut(&epoch_id) {
             if attempt < pending.attempt || attempt == pending.attempt && attempt != 0 {
                 warn!(
@@ -434,6 +440,9 @@ impl BgServiceWorker {
         }
         let _ = file_system::sync_dir(self.dir.as_path());
 
+        // Sub-compaction only flushes per-peer rlog files and aggregates the
+        // resulting metadata. The manifest update itself happens here, back on
+        // the serialized bg worker thread, after the entire epoch succeeds.
         let mut change_set = rfenginepb::ChangeSet::default();
         change_set.set_epoch_id(epoch_id);
         for meta in metas.drain(..) {
@@ -567,6 +576,10 @@ impl BgServiceWorker {
     ) -> Result<()> {
         let timer = Instant::now_coarse();
         let engine_id = self.manifest.get_engine_id();
+        // This stage only fans out work: build the epoch WriteBatch, tell the
+        // sub-compaction runner how many peer batches to expect, then enqueue
+        // those batches. Final success/failure comes back asynchronously via
+        // `Task::CompactFinished` / `Task::CompactFailed`.
         let batch = if let Some(wb) = compact_wb {
             // only verify in memory WriteBatch with disk file in test environment.
             #[cfg(test)]
@@ -595,14 +608,14 @@ impl BgServiceWorker {
         // Lambda for scheduling SubCompactionTasks.
         let spawn_batching_subcompaction_task =
             |epoch_id: u32, peer_batches: Vec<PeerBatch>| -> Result<()> {
-                let next_rescheduler = Some(self.sub_compaction_scheduler.clone());
+                // Batch tasks are scheduled eagerly here; strict cross-epoch
+                // ordering is enforced inside `SubCompactionRunner`.
                 if let Err(e) =
                     self.sub_compaction_scheduler
                         .schedule(SubCompactionTask::Compaction {
                             epoch_id,
                             attempt,
                             peer_batches,
-                            rescheduler: next_rescheduler,
                         })
                 {
                     warn!(
@@ -1128,6 +1141,15 @@ pub(crate) fn wal_file_name(dir: &Path, epoch_id: u32) -> PathBuf {
     dir.join(format!("{}.wal", idx))
 }
 
+// Compact workflow:
+// 1. ServiceWorker rotates the WAL and sends `Task::Compact`.
+// 2. BgServiceWorker records retry state in `pending_compactions`, loads or
+//    reuses the WriteBatch, and splits it into `SubCompactionTask`s.
+// 3. SubCompactionRunner executes peer batches asynchronously, while keeping
+//    different epochs ordered, then reports `CompactFinished` or
+//    `CompactFailed` back here.
+// 4. Only `handle_compact_finished` applies the manifest change and advances
+//    `compacted_epoch`, so publication stays serialized on the bg worker.
 pub enum Task {
     Compact {
         epoch_id: u32,
