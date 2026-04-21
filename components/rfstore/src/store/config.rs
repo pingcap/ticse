@@ -32,6 +32,28 @@ const MAX_BATCH_SIZE_PER_TICK: usize = 256 * 4096;
 
 with_prefix!(prefix_apply "apply-");
 with_prefix!(prefix_store "store-");
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, OnlineConfig)]
+#[serde(default)]
+#[serde(rename_all = "kebab-case")]
+pub struct TxnFileLockActiveResolveConfig {
+    /// Minimum lock age required to trigger active resolve.
+    /// `0` disables active resolve.
+    pub threshold: ReadableDuration,
+    /// Maximum concurrent active-resolve tasks on this store.
+    /// Must be `>= 1`.
+    pub concurrency: usize,
+}
+
+impl Default for TxnFileLockActiveResolveConfig {
+    fn default() -> Self {
+        Self {
+            threshold: ReadableDuration::secs(30),
+            concurrency: 4,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, OnlineConfig)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
@@ -484,6 +506,9 @@ pub struct Config {
     // When the storage size of a whole keyspace is smaller than this value, skip reporting.
     #[serde(alias = "skip-store-size-metrics-threshold")]
     pub skip_storage_size_metrics_threshold: ReadableSize,
+
+    #[online_config(submodule)]
+    pub txn_file_lock_active_resolve: TxnFileLockActiveResolveConfig,
 }
 
 impl Default for Config {
@@ -580,6 +605,7 @@ impl Default for Config {
             // usage can be higher than OP; pick a more conservative default.
             max_apply_unpersisted_log_limit: 16384,
             split_region_check_tick_interval: ReadableDuration::secs(3),
+            txn_file_lock_active_resolve: TxnFileLockActiveResolveConfig::default(),
             pd_heartbeat_tick_interval: ReadableDuration::minutes(1),
             pd_store_heartbeat_tick_interval: ReadableDuration::secs(10),
             max_peer_down_duration: ReadableDuration::minutes(10),
@@ -753,6 +779,12 @@ impl Config {
         if self.raft_entry_max_size.0 == 0 || self.raft_entry_max_size.0 > ReadableSize::mb(16).0 {
             return Err(box_err!(
                 "raft entry max size should be greater than 0 and less than or equal to 16MiB"
+            ));
+        }
+
+        if self.txn_file_lock_active_resolve.concurrency == 0 {
+            return Err(box_err!(
+                "raftstore.txn-file-lock-active-resolve.concurrency should be >= 1"
             ));
         }
 
@@ -1075,6 +1107,13 @@ mod tests {
 
         ### extra config
         raft-log-gc-no-kv-count = 55
+        startup-peer-per-batch = 16
+        startup-batch-region-threshold = 20480
+        startup-batch-connected-threshold-percent = 95
+
+        [txn-file-lock-active-resolve]
+        threshold = "45s"
+        concurrency = 6
 
         "#;
         let cfg: Config = toml::from_str(content).unwrap();
@@ -1086,6 +1125,14 @@ mod tests {
         assert_eq!(cfg.apply_batch_system.pool_size, 3);
         assert_eq!(cfg.apply_batch_system.max_batch_size.unwrap(), 64);
         assert_eq!(cfg.raft_log_gc_no_kv_count, 55);
+        assert_eq!(cfg.startup_peer_per_batch, 16);
+        assert_eq!(cfg.startup_batch_region_threshold, 20_480);
+        assert_eq!(cfg.startup_batch_connected_threshold_percent, 95);
+        assert_eq!(
+            cfg.txn_file_lock_active_resolve.threshold,
+            ReadableDuration::secs(45)
+        );
+        assert_eq!(cfg.txn_file_lock_active_resolve.concurrency, 6);
     }
 
     #[test]
@@ -1184,6 +1231,46 @@ mod tests {
         assert!(
             err.to_string()
                 .contains("raft base tick interval must greater than 0")
+        );
+    }
+
+    #[test]
+    fn test_validate_rejects_zero_txn_file_lock_active_resolve_concurrency() {
+        let mut cfg = Config::new();
+        cfg.txn_file_lock_active_resolve.concurrency = 0;
+
+        let err = cfg
+            .validate(
+                ReadableSize::mb(96),
+                Some(960_000),
+                false,
+                ReadableSize::mb(96),
+            )
+            .unwrap_err();
+
+        assert!(
+            err.to_string()
+                .contains("raftstore.txn-file-lock-active-resolve.concurrency should be >= 1")
+        );
+    }
+
+    #[test]
+    fn test_validate_rejects_invalid_startup_batch_connected_threshold_percent() {
+        let mut cfg = Config::new();
+        cfg.startup_batch_connected_threshold_percent = 101;
+
+        let err = cfg
+            .validate(
+                ReadableSize::mb(96),
+                Some(960_000),
+                false,
+                ReadableSize::mb(96),
+            )
+            .unwrap_err();
+
+        assert!(
+            err.to_string()
+                .contains("startup_batch_connected_threshold_percent must be between 1 and 100")
         );
     }
 }

@@ -598,6 +598,32 @@ Apply phase.
 Interaction with split and merge.
 - Splits are rejected when `ShardMeta` reports txn file locks.
 - Split validation can return key errors derived from txn file locks.
+- Leader maintenance ticks can schedule best-effort active resolve for old txn
+  file locks independently of split-size heuristics, import mode, and the live
+  shard's `initial_flushed` state.
+- Tick-triggered active resolve reconstructs `LockInfo` from `TxnFileLocks` by
+  using the preprocessed region start key only for region routing; it does not
+  need an original txn-file key.
+- Split request paths stay side-effect free for active resolve: they still deny
+  split immediately and `validate_split_region` still returns `KeyErrors`.
+- Active-resolve config now lives under the
+  `txn_file_lock_active_resolve` submodule with `threshold` and `concurrency`.
+- A threshold value of `0` disables active resolve entirely; non-zero means
+  active resolve is enabled online without restarting the worker.
+- Execution concurrency is controlled by
+  `txn_file_lock_active_resolve.concurrency`; region-level scheduling still
+  tracks state per region so only one attempt may be pending or running at a
+  time.
+- There is no post-attempt cooldown. Once an attempt exits, the region returns
+  to `Ready` immediately and may be retried on the next maintenance tick if the
+  lock is still present and still old enough.
+- Concurrency decreases do not cancel already running tasks. A shared semaphore
+  retires idle permits immediately and records shrink debt for permits that must
+  be retired when current tasks finish.
+- Lock age is always derived from `LockInfo.lock_version`, not from
+  `duration_to_last_update_ms`.
+- Scheduling is deduplicated per region so repeated maintenance ticks do not
+  flood the resolver worker.
 - Merge preparation is rejected when txn file locks exist.
 - This prevents range changes while txn file data is incomplete.
 
@@ -688,6 +714,20 @@ Split flow (high level).
 - `validate_split_region` verifies leader role and epoch match.
 - Initial flush is required to avoid deadlocks during snapshot creation.
 - Txn file locks are checked to prevent unsafe splitting.
+- `schedule_ask_split` is the last leader-local gate before PD split
+  scheduling. When it sees txn file locks, it skips the PD request and returns
+  without scheduling background work.
+- `validate_split_region` keeps returning `KeyErrors` for txn file locks and no
+  longer enqueues active resolve from the split request path.
+- `on_maintenance_tick` is the only periodic scheduling path for active
+  resolve. It keeps follower maintenance intact, does not wait for the live
+  shard to reach `initial_flushed`, deduplicates in-flight work before lock
+  reconstruction, and reconstructs only the eligible old locks with the
+  preprocessed region start key as routing metadata.
+- Split-denied metrics are phase labeled:
+  `schedule_ask_split` and `validate_split_region` are leader-local checks,
+  while `preprocess_pending_splits` is replay/apply-side and can run on
+  replicas.
 - A split proposal carries a change set to update shard metadata.
 - Preprocess updates `preprocessed_region` and `ShardMeta` for new shards.
 - Apply creates new regions and sends `ExecResult::SplitRegion`.
@@ -946,6 +986,14 @@ Split and merge behavior.
 - `split_region_check_tick_interval` controls periodic split checks.
 - `split_region_max_keys` caps split key count per request.
 - `region_split_size` and `region_split_keys` influence PD splits.
+- `maintenance_tick_interval` is the retry cadence for best-effort active
+  resolve once `txn_file_lock_active_resolve.threshold` is enabled.
+- `txn_file_lock_active_resolve.threshold` gates when maintenance-tick
+  txn-file locks are old enough for best-effort active resolve; `0` disables it
+  and the default is `30s`.
+- `txn_file_lock_active_resolve.concurrency` caps how many active resolve tasks
+  may execute concurrently on one store; the default is `4` and it is online
+  configurable with validation `>= 1`.
 
 Peer idling.
 - `peer_idle_duration` determines when peers move to the idle worker.
