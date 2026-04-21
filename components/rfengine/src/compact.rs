@@ -6,7 +6,6 @@ use std::{
     fs::File,
     path::{Path, PathBuf},
     sync::{Arc, RwLock},
-    time::Duration,
 };
 
 use bytes::BufMut;
@@ -41,9 +40,11 @@ pub(crate) enum SubCompactionTask {
     Start {
         epoch_id: u32,
         peer_count: u64,
+        attempt: usize,
     },
     Compaction {
         epoch_id: u32,
+        attempt: usize,
         peer_batches: Vec<PeerBatch>,
         rescheduler: Option<Scheduler<SubCompactionTask>>,
     },
@@ -62,23 +63,26 @@ impl Display for SubCompactionTask {
             SubCompactionTask::Start {
                 epoch_id,
                 peer_count,
+                attempt,
             } => {
                 write!(
                     f,
-                    "StartCompaction epoch={} peer_count={}",
-                    epoch_id, peer_count
+                    "StartCompaction epoch={} peer_count={} attempt={}",
+                    epoch_id, peer_count, attempt
                 )
             }
             SubCompactionTask::Compaction {
                 epoch_id,
+                attempt,
                 ref peer_batches,
                 ..
             } => {
                 write!(
                     f,
-                    "Compaction epoch={} peer_batches_len={}",
+                    "Compaction epoch={} peer_batches_len={} attempt={}",
                     epoch_id,
-                    peer_batches.len()
+                    peer_batches.len(),
+                    attempt
                 )
             }
             SubCompactionTask::UpdateConfig { thread_count } => {
@@ -151,10 +155,19 @@ struct PendingContext {
     /// Pending sub compaction tasks with the ascending order by epoch_id.
     ///
     /// Key => epoch_id
-    /// Value => (timestamp of the compaction start, sum of sub compaction
-    /// tasks)
-    pending_tasks: BTreeMap<u32, (Instant, u64)>,
+    /// Value => pending state for the epoch.
+    pending_tasks: BTreeMap<u32, PendingEpoch>,
     pending_peer_metas: HashMap<u32, Vec<rfenginepb::PeerMeta>>,
+}
+
+#[derive(Clone, Copy)]
+struct PendingEpoch {
+    started_at: Instant,
+    remaining_peers: u64,
+    generated_files: u64,
+    cached_files: u64,
+    attempt: usize,
+    failed: bool,
 }
 
 impl SubCompactionRunner {
@@ -190,17 +203,17 @@ impl SubCompactionRunner {
             > 0
     }
 
-    fn handle_compaction_start(&self, epoch_id: u32, sub_compactions: u64) {
+    fn handle_compaction_start(&self, epoch_id: u32, sub_compactions: u64, attempt: usize) {
         // Fast-path checks under a read lock to avoid unnecessary write lock.
         {
             let ctx = self.pending_ctx.read().unwrap();
-            if ctx.pending_tasks.contains_key(&epoch_id) {
-                // Ignore if an entry for this epoch already exists. This avoids
-                // reinitializing state when duplicate start messages arrive.
-                return;
+            if let Some(state) = ctx.pending_tasks.get(&epoch_id) {
+                // Ignore duplicate or stale starts. A larger attempt replaces
+                // the failed state for the same epoch.
+                if state.attempt > attempt || (state.attempt == attempt && !state.failed) {
+                    return;
+                }
             }
-            // Sanity: there must be no pending metas for a fresh epoch.
-            assert!(!ctx.pending_peer_metas.contains_key(&epoch_id));
         }
 
         // If there are zero subcompactions expected, immediately notify the
@@ -209,6 +222,7 @@ impl SubCompactionRunner {
             let _ = self.router.send(BgServiceTask::CompactFinished {
                 ts: Instant::now(),
                 epoch_id,
+                attempt,
                 metas: vec![],
                 generated_files: 0,
                 cached_files: 0,
@@ -220,14 +234,24 @@ impl SubCompactionRunner {
         // `pending_tasks` counter tracks how many subcompactions are expected
         // and `pending_peer_metas` accumulates PeerMeta results from subtasks.
         let mut ctx = self.pending_ctx.write().unwrap();
-        ctx.pending_tasks
-            .insert(epoch_id, (Instant::now(), sub_compactions));
-        ctx.pending_peer_metas.insert(epoch_id, vec![]);
+        ctx.pending_tasks.insert(
+            epoch_id,
+            PendingEpoch {
+                started_at: Instant::now(),
+                remaining_peers: sub_compactions,
+                generated_files: 0,
+                cached_files: 0,
+                attempt,
+                failed: false,
+            },
+        );
+        ctx.pending_peer_metas.insert(epoch_id, Vec::new());
     }
 
     fn handle_sub_compaction(
         &self,
         epoch_id: u32,
+        attempt: usize,
         peer_batches: Vec<PeerBatch>,
         rescheduler: Option<Scheduler<SubCompactionTask>>,
     ) {
@@ -238,6 +262,7 @@ impl SubCompactionRunner {
                 let next_rescheduler = Some(sched.clone());
                 let _ = sched.schedule_force(SubCompactionTask::Compaction {
                     epoch_id,
+                    attempt,
                     peer_batches,
                     rescheduler: next_rescheduler,
                 });
@@ -253,57 +278,95 @@ impl SubCompactionRunner {
         // Spawn an async task to handle this subcompaction batch.
         self.pool
             .spawn(async move {
-                // Validate the given task.
-                {
-                    let ctx = pending_ctx.read().unwrap();
-                    if !ctx.pending_tasks.contains_key(&epoch_id) {
-                        // Invalid epoch_id.
-                        return Err(crate::Error::WalEpochOverwritten { epoch_id });
-                    }
-                    assert!(ctx.pending_tasks[&epoch_id].1 > 0);
-                    assert!(ctx.pending_peer_metas.contains_key(&epoch_id));
-                }
-
-                let mut generated_files = 0;
-                let mut cached_files = 0;
                 let batch_size = peer_batches.len();
-                let mut peer_meta_batch = Vec::with_capacity(batch_size);
-                // Execute compaction for the given peer.
-                for peer_batch in peer_batches {
-                    let mut peer_meta_pb = rfenginepb::PeerMeta::default();
-                    peer_meta_pb.set_peer_id(peer_batch.peer_id);
-                    peer_meta_pb.set_region_id(peer_batch.meta.region_id);
-                    peer_meta_pb.set_truncated_index(peer_batch.truncated_idx);
-                    for (k, v) in &peer_batch.meta.states {
-                        let mut state_pb = rfenginepb::PeerState::new();
-                        state_pb.set_key(k.to_vec());
-                        state_pb.set_value(v.to_vec());
-                        peer_meta_pb.mut_states().push(state_pb);
-                    }
-                    if !peer_batch.raft_logs.is_empty() {
-                        let files = write_raft_log_files(
-                            dir.as_path(),
-                            rate_limiter.clone(),
-                            rlog_cache.clone(),
-                            target_file_size,
-                            peer_batch,
-                            epoch_id,
-                        )?;
-                        for (file, is_cached) in files {
-                            peer_meta_pb.mut_files().push(file);
-                            generated_files += 1;
-                            cached_files += is_cached as u64;
+                let compaction_result =
+                    (|| -> Result<Option<(Vec<rfenginepb::PeerMeta>, u64, u64)>> {
+                        // Validate the given task.
+                        {
+                            let ctx = pending_ctx.read().unwrap();
+                            let Some(state) = ctx.pending_tasks.get(&epoch_id) else {
+                                return Ok(None);
+                            };
+                            if state.attempt != attempt || state.failed {
+                                return Ok(None);
+                            }
+                            assert!(state.remaining_peers > 0);
+                            assert!(ctx.pending_peer_metas.contains_key(&epoch_id));
                         }
-                    }
-                    peer_meta_batch.push(peer_meta_pb);
-                }
+
+                        let mut generated_files = 0;
+                        let mut cached_files = 0;
+                        let mut peer_meta_batch = Vec::with_capacity(batch_size);
+                        // Execute compaction for the given peer.
+                        for peer_batch in peer_batches {
+                            let mut peer_meta_pb = rfenginepb::PeerMeta::default();
+                            peer_meta_pb.set_peer_id(peer_batch.peer_id);
+                            peer_meta_pb.set_region_id(peer_batch.meta.region_id);
+                            peer_meta_pb.set_truncated_index(peer_batch.truncated_idx);
+                            for (k, v) in &peer_batch.meta.states {
+                                let mut state_pb = rfenginepb::PeerState::new();
+                                state_pb.set_key(k.to_vec());
+                                state_pb.set_value(v.to_vec());
+                                peer_meta_pb.mut_states().push(state_pb);
+                            }
+                            if !peer_batch.raft_logs.is_empty() {
+                                let files = write_raft_log_files(
+                                    dir.as_path(),
+                                    rate_limiter.clone(),
+                                    rlog_cache.clone(),
+                                    target_file_size,
+                                    peer_batch,
+                                    epoch_id,
+                                )?;
+                                for (file, is_cached) in files {
+                                    peer_meta_pb.mut_files().push(file);
+                                    generated_files += 1;
+                                    cached_files += is_cached as u64;
+                                }
+                            }
+                            peer_meta_batch.push(peer_meta_pb);
+                        }
+                        Ok(Some((peer_meta_batch, generated_files, cached_files)))
+                    })();
+                let Some((peer_meta_batch, generated_files, cached_files)) =
+                    (match compaction_result {
+                        Ok(result) => result,
+                        Err(err) => {
+                            let mut ctx = pending_ctx.write().unwrap();
+                            if let Some(state) = ctx.pending_tasks.get_mut(&epoch_id)
+                                && state.attempt == attempt
+                                && !state.failed
+                            {
+                                state.failed = true;
+                                let _ = router.send(BgServiceTask::CompactFailed {
+                                    epoch_id,
+                                    attempt,
+                                    err: format!("{:?}", err),
+                                });
+                            }
+                            return Ok::<(), crate::Error>(());
+                        }
+                    })
+                else {
+                    return Ok::<(), crate::Error>(());
+                };
                 // After finishing the flush for this batch, update the shared
                 // pending context under a write lock: decrement the remaining
                 // subtask counter and append the collected PeerMeta results.
                 let mut ctx = pending_ctx.write().unwrap();
-                let entry = ctx.pending_tasks.get_mut(&epoch_id).unwrap();
-                entry.1 -= batch_size as u64;
-                let (ts, remaining) = *entry;
+                let Some(entry) = ctx.pending_tasks.get_mut(&epoch_id) else {
+                    return Ok::<(), crate::Error>(());
+                };
+                if entry.attempt != attempt || entry.failed {
+                    return Ok::<(), crate::Error>(());
+                }
+                entry.remaining_peers -= batch_size as u64;
+                entry.generated_files += generated_files;
+                entry.cached_files += cached_files;
+                let remaining = entry.remaining_peers;
+                let ts = entry.started_at;
+                let total_generated_files = entry.generated_files;
+                let total_cached_files = entry.cached_files;
                 ctx.pending_peer_metas
                     .get_mut(&epoch_id)
                     .unwrap()
@@ -321,9 +384,10 @@ impl SubCompactionRunner {
                     let _ = router.send(BgServiceTask::CompactFinished {
                         ts,
                         epoch_id,
+                        attempt,
                         metas,
-                        generated_files,
-                        cached_files,
+                        generated_files: total_generated_files,
+                        cached_files: total_cached_files,
                     });
                 }
                 Ok(())
@@ -341,24 +405,26 @@ impl SubCompactionRunner {
     }
 
     fn handle_close(&self, notifier: Sender<u64>) {
-        // Wait for all pending sub-compaction tasks to complete before
-        // shutting down. This loops with a short sleep to avoid busy waiting.
-        //
-        // NOTE: `check_interval` is shorter in test builds to reduce test time.
-        //
-        // TODO: make close robust to abnormal or unexpectedly interrupted
-        // pending compactions that may leave temporary .rlogs on disk.
-        #[cfg(not(any(test, feature = "testexport")))]
-        let check_interval = Duration::from_millis(500);
-        #[cfg(any(test, feature = "testexport"))]
-        let check_interval = Duration::from_millis(50);
-        loop {
-            std::thread::sleep(check_interval);
-            let ctx = self.pending_ctx.read().unwrap();
-            if !ctx.pending_tasks.is_empty() {
-                continue;
-            }
-            break;
+        let (pending_epochs, pending_peers, failed_epochs) = {
+            let mut ctx = self.pending_ctx.write().unwrap();
+            let pending_epochs = ctx.pending_tasks.len();
+            let pending_peers = ctx
+                .pending_tasks
+                .values()
+                .map(|state| state.remaining_peers)
+                .sum::<u64>();
+            let failed_epochs = ctx.pending_tasks.values().filter(|state| state.failed).count();
+            ctx.pending_tasks.clear();
+            ctx.pending_peer_metas.clear();
+            (pending_epochs, pending_peers, failed_epochs)
+        };
+        if failed_epochs > 0 {
+            warn!(
+                "cancel pending sub compactions on close";
+                "pending_epochs" => pending_epochs,
+                "pending_peers" => pending_peers,
+                "failed_epochs" => failed_epochs,
+            );
         }
         // Return a flag to the receiver.
         let _ = notifier.send(0);
@@ -374,15 +440,17 @@ impl Runnable for SubCompactionRunner {
             SubCompactionTask::Start {
                 epoch_id,
                 peer_count,
+                attempt,
             } => {
-                self.handle_compaction_start(epoch_id, peer_count);
+                self.handle_compaction_start(epoch_id, peer_count, attempt);
             }
             SubCompactionTask::Compaction {
                 epoch_id,
+                attempt,
                 peer_batches,
                 rescheduler,
             } => {
-                self.handle_sub_compaction(epoch_id, peer_batches, rescheduler);
+                self.handle_sub_compaction(epoch_id, attempt, peer_batches, rescheduler);
             }
             SubCompactionTask::UpdateConfig { thread_count } => {
                 self.handle_update_config(thread_count);
@@ -560,7 +628,7 @@ mod tests {
 
         // Start compaction with 0 subcompactions should immediately emit
         // CompactFinished
-        runner.handle_compaction_start(42, 0);
+        runner.handle_compaction_start(42, 0, 0);
         assert!(!runner.has_pending_sub_compactions(42));
         // Since this compaction task has 0 subcompaction tasks, so there should be
         // no pending compaction tasks.
@@ -570,12 +638,14 @@ mod tests {
         match task {
             BgServiceTask::CompactFinished {
                 epoch_id,
+                attempt,
                 metas,
                 generated_files,
                 cached_files,
                 ..
             } => {
                 assert_eq!(epoch_id, 42);
+                assert_eq!(attempt, 0);
                 assert!(metas.is_empty());
                 assert_eq!(generated_files, 0);
                 assert_eq!(cached_files, 0);
@@ -619,11 +689,11 @@ mod tests {
         assert_eq!(pb1.raft_logs, logs);
 
         // Start compaction with 2 subcompactions expected.
-        runner.handle_compaction_start(epoch_id, 2);
+        runner.handle_compaction_start(epoch_id, 2, 0);
 
         // Submit two subcompactions. They should be executed on pool threads.
-        runner.handle_sub_compaction(epoch_id, vec![pb1], None);
-        runner.handle_sub_compaction(epoch_id, vec![pb2], None);
+        runner.handle_sub_compaction(epoch_id, 0, vec![pb1], None);
+        runner.handle_sub_compaction(epoch_id, 0, vec![pb2], None);
 
         // Wait for the CompactFinished message; allow some time for async tasks.
         let task = rx
@@ -632,16 +702,18 @@ mod tests {
         match task {
             BgServiceTask::CompactFinished {
                 epoch_id: got_epoch,
+                attempt,
                 metas,
                 generated_files,
                 cached_files,
                 ..
             } => {
                 assert_eq!(got_epoch, epoch_id);
+                assert_eq!(attempt, 0);
                 // Two peer metas should be merged from two subcompactions
                 assert_eq!(metas.len(), 2);
                 // A new raft log should be created.
-                assert_eq!(generated_files, 1);
+                assert_eq!(generated_files, 2);
                 assert_eq!(cached_files, 0);
             }
             _ => panic!("unexpected bg task"),
@@ -692,11 +764,13 @@ mod tests {
             .schedule(SubCompactionTask::Start {
                 epoch_id,
                 peer_count: 2,
+                attempt: 0,
             })
             .unwrap();
         scheduler
             .schedule(SubCompactionTask::Compaction {
                 epoch_id,
+                attempt: 0,
                 peer_batches: vec![pb1],
                 rescheduler: Some(scheduler.clone()),
             })
@@ -707,12 +781,14 @@ mod tests {
             .schedule(SubCompactionTask::Start {
                 epoch_id: epoch_id + 1,
                 peer_count: 1,
+                attempt: 0,
             })
             .unwrap();
         // Submit remaining tasks.
         scheduler
             .schedule(SubCompactionTask::Compaction {
                 epoch_id,
+                attempt: 0,
                 peer_batches: vec![pb2],
                 rescheduler: Some(scheduler.clone()),
             })
@@ -720,6 +796,7 @@ mod tests {
         scheduler
             .schedule(SubCompactionTask::Compaction {
                 epoch_id: epoch_id + 1,
+                attempt: 0,
                 peer_batches: vec![pb3],
                 rescheduler: Some(scheduler.clone()),
             })
@@ -733,16 +810,18 @@ mod tests {
         {
             BgServiceTask::CompactFinished {
                 epoch_id: got_epoch,
+                attempt,
                 metas,
                 generated_files,
                 cached_files,
                 ..
             } => {
                 assert_eq!(got_epoch, epoch_id);
+                assert_eq!(attempt, 0);
                 // Two peer metas should be merged from two subcompactions
                 assert_eq!(metas.len(), 2);
                 // A new raft log should be created.
-                assert_eq!(generated_files, 1);
+                assert_eq!(generated_files, 2);
                 assert_eq!(cached_files, 0);
             }
             _ => panic!("unexpected bg task"),
@@ -754,12 +833,14 @@ mod tests {
         {
             BgServiceTask::CompactFinished {
                 epoch_id: got_epoch,
+                attempt,
                 metas,
                 generated_files,
                 cached_files,
                 ..
             } => {
                 assert_eq!(got_epoch, epoch_id + 1);
+                assert_eq!(attempt, 0);
                 assert_eq!(metas.len(), 1);
                 // A new raft log should be created.
                 assert_eq!(generated_files, 1);
@@ -767,5 +848,43 @@ mod tests {
             }
             _ => panic!("unexpected bg task"),
         }
+    }
+
+    #[test]
+    fn test_handle_close_clears_failed_pending_epoch() {
+        let (tx, _rx) = unbounded();
+        let worker = Builder::new("test-subcompaction-close")
+            .thread_count(1)
+            .create();
+        let pool = worker.pool();
+        let dir = tempdir().unwrap();
+        let rate_limiter = Arc::new(IoRateLimiter::new_for_test());
+        let rlog_cache = Arc::new(RwLock::new(RlogCache::none()));
+
+        let runner = SubCompactionRunner::new(
+            tx,
+            pool,
+            dir.path().to_path_buf(),
+            1024 * 1024,
+            rate_limiter,
+            rlog_cache,
+        );
+
+        runner.handle_compaction_start(42, 1, 0);
+        {
+            let mut ctx = runner.pending_ctx.write().unwrap();
+            let state = ctx.pending_tasks.get_mut(&42).unwrap();
+            state.failed = true;
+            assert_eq!(state.remaining_peers, 1);
+            assert!(ctx.pending_peer_metas.contains_key(&42));
+        }
+
+        let (close_tx, close_rx) = unbounded();
+        runner.handle_close(close_tx);
+        assert_eq!(close_rx.recv_timeout(Duration::from_secs(1)).unwrap(), 0);
+
+        let ctx = runner.pending_ctx.read().unwrap();
+        assert!(ctx.pending_tasks.is_empty());
+        assert!(ctx.pending_peer_metas.is_empty());
     }
 }

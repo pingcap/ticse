@@ -59,10 +59,17 @@ pub(crate) struct WorkerHandle {
     pub(crate) handle: Option<JoinHandle<()>>,
 }
 
+#[derive(Clone, Copy)]
+struct PendingCompact {
+    attempt: usize,
+    require_snapshot: bool,
+}
+
 #[allow(unused)]
 pub(crate) struct BgServiceWorker {
     dir: PathBuf,
     manifest: Manifest,
+    task_tx: Sender<Task>,
     task_rx: Receiver<Task>,
     snap_task_handle: Option<
         JoinHandle<
@@ -94,6 +101,7 @@ pub(crate) struct BgServiceWorker {
     sub_compaction_pool: SubCompactionPool,
     sub_compaction_scheduler: Scheduler<SubCompactionTask>,
     compaction_batch_size: usize,
+    pending_compactions: HashMap<u32, PendingCompact>,
 
     statistic: Arc<DfsMeter>,
 }
@@ -101,6 +109,7 @@ pub(crate) struct BgServiceWorker {
 impl BgServiceWorker {
     pub(crate) fn new(
         dir: PathBuf,
+        task_tx: Sender<Task>,
         task_rx: Receiver<Task>,
         manifest: Manifest,
         compacted_epoch: Arc<AtomicU32>,
@@ -140,6 +149,7 @@ impl BgServiceWorker {
         Self {
             dir,
             manifest,
+            task_tx,
             task_rx,
             snap_task_handle: None,
             compacted_epoch,
@@ -155,6 +165,7 @@ impl BgServiceWorker {
             sub_compaction_pool,
             sub_compaction_scheduler,
             compaction_batch_size,
+            pending_compactions: HashMap::default(),
             statistic,
         }
     }
@@ -170,21 +181,31 @@ impl BgServiceWorker {
                     epoch_id,
                     compact_wb,
                     require_snapshot,
-                } => self.handle_compact(epoch_id, compact_wb, require_snapshot),
+                } => self.handle_compact(epoch_id, compact_wb, require_snapshot, 0),
+                Task::CompactRetry { epoch_id, attempt } => {
+                    self.handle_compact(epoch_id, None, false, attempt);
+                }
                 Task::CompactFinished {
+                    ts,
                     epoch_id,
+                    attempt,
                     metas,
                     cached_files,
                     generated_files,
+                } => self.handle_compact_finished(
                     ts,
+                    epoch_id,
+                    attempt,
+                    metas,
+                    cached_files,
+                    generated_files,
+                ),
+                Task::CompactFailed {
+                    epoch_id,
+                    attempt,
+                    err,
                 } => {
-                    self.handle_compact_finished(
-                        ts,
-                        epoch_id,
-                        metas,
-                        cached_files,
-                        generated_files,
-                    );
+                    self.handle_compact_failed(epoch_id, attempt, err);
                 }
                 Task::HeavyBackup(task) => self.handle_heavy_backup(task),
                 Task::Snapshot => {
@@ -232,32 +253,40 @@ impl BgServiceWorker {
         }
     }
 
-    fn handle_compact_with_backoff(&mut self, epoch_id: u32) {
+    fn schedule_compact_retry(&self, epoch_id: u32, retry_attempt: usize, err: &str) {
         let mut back_off = backoff::ExponentialBackoff::new(
             Duration::from_secs(5),
             Duration::from_secs(60),
             COMPACT_RETRY_TIMES,
         );
-        let engine_id = self.manifest.get_engine_id();
-        loop {
-            let next_delay = back_off.next_delay();
-            if next_delay.is_err() {
-                panic!("compact epoch {} retry times exceeded", epoch_id);
-            }
-            match self.compact(epoch_id, None) {
-                Ok(_) => break,
-                Err(err) => {
-                    error!(
-                        "{}: failed to compact epoch {} retry_times: {}, {:?}",
-                        engine_id,
-                        epoch_id,
-                        back_off.current_attempts(),
-                        err
-                    );
-                    thread::sleep(next_delay.unwrap());
-                }
-            }
+        let mut next_delay = None;
+        for _ in 0..retry_attempt {
+            next_delay = Some(
+                back_off
+                    .next_delay()
+                    .unwrap_or_else(|_| panic!("compact epoch {} retry times exceeded", epoch_id)),
+            );
         }
+        let delay = next_delay.unwrap();
+        let engine_id = self.manifest.get_engine_id();
+        warn!(
+            "{}: schedule compact retry", engine_id;
+            "epoch_id" => epoch_id,
+            "retry_attempt" => retry_attempt,
+            "delay" => ?delay,
+            "err" => err,
+        );
+        let task_tx = self.task_tx.clone();
+        thread::Builder::new()
+            .name("bg-compact-retry".to_string())
+            .spawn_wrapper(move || {
+                thread::sleep(delay);
+                let _ = task_tx.send(Task::CompactRetry {
+                    epoch_id,
+                    attempt: retry_attempt,
+                });
+            })
+            .unwrap();
     }
 
     fn handle_compact(
@@ -265,24 +294,41 @@ impl BgServiceWorker {
         epoch_id: u32,
         compact_wb: Option<WriteBatch>,
         take_snapshot: bool,
+        attempt: usize,
     ) {
-        info!("handle compact {}", epoch_id);
+        if let Some(pending) = self.pending_compactions.get_mut(&epoch_id) {
+            if attempt < pending.attempt || attempt == pending.attempt && attempt != 0 {
+                warn!(
+                    "{}: skip stale compact attempt", self.manifest.get_engine_id();
+                    "epoch_id" => epoch_id,
+                    "attempt" => attempt,
+                    "current_attempt" => pending.attempt,
+                );
+                return;
+            }
+            pending.attempt = attempt;
+            pending.require_snapshot |= take_snapshot;
+        } else {
+            self.pending_compactions.insert(
+                epoch_id,
+                PendingCompact {
+                    attempt,
+                    require_snapshot: take_snapshot,
+                },
+            );
+        }
+        info!("handle compact {}", epoch_id; "attempt" => attempt);
         let has_wb = compact_wb.is_some();
-        if let Err(err) = self.compact(epoch_id, compact_wb) {
+        if let Err(err) = self.compact(epoch_id, compact_wb, attempt) {
             let engine_id = self.manifest.get_engine_id();
             error!(
-                "{}: failed to compact epoch {} {:?}",
-                engine_id, epoch_id, err
+                "{}: failed to compact epoch {} attempt {} {:?}",
+                engine_id, epoch_id, attempt, err
             );
-            self.handle_compact_with_backoff(epoch_id);
-            info!("handle compact {} success after retry", epoch_id);
+            self.schedule_compact_retry(epoch_id, attempt + 1, &format!("{:?}", err));
         }
         if has_wb {
             self.pending_compact_wb_count.fetch_sub(1, Ordering::SeqCst);
-        }
-
-        if self.manifest.should_snapshot() || take_snapshot {
-            self.handle_snapshot();
         }
     }
 
@@ -290,10 +336,30 @@ impl BgServiceWorker {
         &mut self,
         ts: Instant,
         epoch_id: u32,
+        attempt: usize,
         mut metas: Vec<rfenginepb::PeerMeta>,
         cached_files: u64,
         generated_files: u64,
     ) {
+        let Some(pending_compact) = self.pending_compactions.get(&epoch_id).copied() else {
+            warn!(
+                "{}: ignore stale compact finish without pending epoch",
+                self.manifest.get_engine_id();
+                "epoch_id" => epoch_id,
+                "attempt" => attempt,
+            );
+            return;
+        };
+        if pending_compact.attempt != attempt {
+            warn!(
+                "{}: ignore stale compact finish",
+                self.manifest.get_engine_id();
+                "epoch_id" => epoch_id,
+                "attempt" => attempt,
+                "current_attempt" => pending_compact.attempt,
+            );
+            return;
+        }
         let _ = file_system::sync_dir(self.dir.as_path());
 
         let mut change_set = rfenginepb::ChangeSet::default();
@@ -309,6 +375,7 @@ impl BgServiceWorker {
                 epoch_id,
                 e
             );
+            self.schedule_compact_retry(epoch_id, attempt + 1, &format!("{:?}", e));
             return;
         }
 
@@ -327,10 +394,42 @@ impl BgServiceWorker {
         );
         ENGINE_COMPACT_WAL_DURATION_HISTOGRAM.observe(duration.as_secs_f64());
         self.compacted_epoch.store(epoch_id, Ordering::SeqCst);
+        self.pending_compactions.remove(&epoch_id);
 
-        if self.manifest.should_snapshot() {
+        if pending_compact.require_snapshot || self.manifest.should_snapshot() {
             self.handle_snapshot();
         }
+    }
+
+    fn handle_compact_failed(&mut self, epoch_id: u32, attempt: usize, err: String) {
+        let Some(pending_compact) = self.pending_compactions.get(&epoch_id).copied() else {
+            warn!(
+                "{}: ignore stale compact failure without pending epoch",
+                self.manifest.get_engine_id();
+                "epoch_id" => epoch_id,
+                "attempt" => attempt,
+                "err" => %err,
+            );
+            return;
+        };
+        if pending_compact.attempt != attempt {
+            warn!(
+                "{}: ignore stale compact failure",
+                self.manifest.get_engine_id();
+                "epoch_id" => epoch_id,
+                "attempt" => attempt,
+                "current_attempt" => pending_compact.attempt,
+                "err" => %err,
+            );
+            return;
+        }
+        error!(
+            "{}: async compact failed", self.manifest.get_engine_id();
+            "epoch_id" => epoch_id,
+            "attempt" => attempt,
+            "err" => %err,
+        );
+        self.schedule_compact_retry(epoch_id, attempt + 1, &err);
     }
 
     fn handle_snapshot(&mut self) {
@@ -388,7 +487,12 @@ impl BgServiceWorker {
         Ok(batch)
     }
 
-    fn compact(&mut self, epoch_id: u32, compact_wb: Option<WriteBatch>) -> Result<()> {
+    fn compact(
+        &mut self,
+        epoch_id: u32,
+        compact_wb: Option<WriteBatch>,
+        attempt: usize,
+    ) -> Result<()> {
         let timer = Instant::now_coarse();
         let engine_id = self.manifest.get_engine_id();
         let batch = if let Some(wb) = compact_wb {
@@ -406,6 +510,7 @@ impl BgServiceWorker {
             .schedule(SubCompactionTask::Start {
                 epoch_id,
                 peer_count: peer_count as u64,
+                attempt,
             })
         {
             warn!(
@@ -423,6 +528,7 @@ impl BgServiceWorker {
                     self.sub_compaction_scheduler
                         .schedule(SubCompactionTask::Compaction {
                             epoch_id,
+                            attempt,
                             peer_batches,
                             rescheduler: next_rescheduler,
                         })
@@ -454,6 +560,7 @@ impl BgServiceWorker {
             "{}: start compact wal", engine_id;
             "takes" => ?timer.saturating_elapsed(),
             "sum of peer" => peer_count,
+            "attempt" => attempt,
         );
         Ok(())
     }
@@ -958,12 +1065,22 @@ pub enum Task {
         // epoches. When this set, will upload a snapshot immediately.
         require_snapshot: bool,
     },
+    CompactRetry {
+        epoch_id: u32,
+        attempt: usize,
+    },
     CompactFinished {
         ts: Instant,
         epoch_id: u32,
+        attempt: usize,
         metas: Vec<rfenginepb::PeerMeta>,
         cached_files: u64,
         generated_files: u64,
+    },
+    CompactFailed {
+        epoch_id: u32,
+        attempt: usize,
+        err: String,
     },
     HeavyBackup(BackupTask),
     Close,
@@ -1119,6 +1236,7 @@ mod tests {
         let rate_limiter = Arc::new(IoRateLimiter::new_for_test());
         let mut worker = BgServiceWorker::new(
             tmp_path.to_path_buf(),
+            tx.clone(),
             rx,
             manifest,
             AtomicU32::new(0).into(),
@@ -1289,6 +1407,7 @@ mod tests {
         let rate_limiter = Arc::new(IoRateLimiter::new_for_test());
         let mut worker = BgServiceWorker::new(
             tmp_path.to_path_buf(),
+            tx.clone(),
             rx,
             manifest,
             AtomicU32::new(0).into(),
@@ -1447,6 +1566,7 @@ mod tests {
         let rate_limiter = Arc::new(IoRateLimiter::new_for_test());
         let mut worker = BgServiceWorker::new(
             tmp_path.to_path_buf(),
+            tx.clone(),
             rx,
             manifest,
             AtomicU32::new(0).into(),
@@ -1524,6 +1644,7 @@ mod tests {
         let manifest = Manifest::open(tmp_path, AtomicU64::new(1).into()).unwrap();
         let worker = BgServiceWorker::new(
             tmp_path.to_path_buf(),
+            tx.clone(),
             rx,
             manifest,
             AtomicU32::new(0).into(),

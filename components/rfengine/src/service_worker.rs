@@ -142,6 +142,7 @@ impl ServiceWorker {
         );
         let mut bg_service_worker = BgServiceWorker::new(
             dir.clone(),
+            bg_worker_tx.clone(),
             bg_worker_rx,
             manifest,
             compacted_epoch.clone(),
