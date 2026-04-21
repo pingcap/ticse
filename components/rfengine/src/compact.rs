@@ -413,7 +413,11 @@ impl SubCompactionRunner {
                 .values()
                 .map(|state| state.remaining_peers)
                 .sum::<u64>();
-            let failed_epochs = ctx.pending_tasks.values().filter(|state| state.failed).count();
+            let failed_epochs = ctx
+                .pending_tasks
+                .values()
+                .filter(|state| state.failed)
+                .count();
             ctx.pending_tasks.clear();
             ctx.pending_peer_metas.clear();
             (pending_epochs, pending_peers, failed_epochs)
