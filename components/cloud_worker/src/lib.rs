@@ -57,7 +57,7 @@ pub use server::get_cop_req_tag;
 use slog_global::{error, info, warn};
 use tikv_util::{
     config::{AbsoluteOrPercentSize, ReadableDuration, ReadableSize},
-    memory::MemoryLimiter,
+    memory::{MemoryLimiter, MemoryQuota},
     quota_limiter::QuotaLimiter,
     shutdown_runtimes,
     sys::{
@@ -202,9 +202,17 @@ fn start_server(
 
     // CacheFs is only used for remote coprocessor.
     let cache_fs = {
-        Arc::new(kvengine::dfs::CacheFs::new(
-            config.cop_cache_size.0,
+        let cache_size = config.cop_cache_size.as_memory_size();
+        let memory_limit = config.cop_cache_memory_limit.as_memory_size();
+        let quota = Arc::new(MemoryQuota::new(memory_limit as usize));
+        info!("cop-worker cachefs memory limit";
+            "cache_size" => cache_size,
+            "memory_limit" => memory_limit,
+        );
+        Arc::new(kvengine::dfs::CacheFs::new_with_quota(
+            cache_size,
             s3fs.clone(),
+            Some(quota),
         ))
     };
 
@@ -848,7 +856,18 @@ pub struct Config {
     pub data_dir: String,
     pub register: bool,
     pub cop_addr: String,
-    pub cop_cache_size: ReadableSize,
+    /// Working-set size of the cop-worker file cache (CacheFs). Drives the
+    /// moka weight cap; moka starts evicting entries once total entry weight
+    /// exceeds this value. Accepts an absolute size (e.g. "8GiB") or a
+    /// percentage of total pod memory (e.g. "50%").
+    pub cop_cache_size: AbsoluteOrPercentSize,
+    /// Hard upper bound on total CacheFs-owned memory, including cached
+    /// entries plus bytes evicted from the cache but still referenced by
+    /// in-flight cop tasks. When this budget is reached, new downloads wait
+    /// with backoff; if the wait budget is exhausted, the request fails with
+    /// a retryable `ServerIsBusy` so TiDB retries elsewhere. Must be >=
+    /// `cop_cache_size`. Accepts "10GiB" or "65%".
+    pub cop_cache_memory_limit: AbsoluteOrPercentSize,
     pub cop_block_cache_size: ReadableSize,
     pub cop_block_cache_type: BlockCacheType,
     // Used to calculate block cache capacity of items. Should be the same as tikv-server.
@@ -912,13 +931,12 @@ impl Default for Config {
             native_br: NativeBrConfig::default(),
             cop_addr: String::from("0.0.0.0:9500"),
             // CacheFs is the only large resident memory consumer on cop worker.
-            // Default to 50% system memory since there is no disk I/O (no page
-            // cache needed), leaving the rest for runtime and safety margin.
-            // Note: moka cache can temporarily exceed this limit because
-            // evicted entries may still be referenced (held by Arc) until
-            // in-flight requests finish. The 50% headroom covers this
-            // overshoot plus tokio/gRPC runtime overhead.
-            cop_cache_size: ReadableSize(SysQuota::memory_limit_in_bytes() / 2),
+            // Default: cache-size 50% of pod memory (moka weight cap),
+            // memory-limit 65% of pod memory (hard RSS budget covering the
+            // cache plus evicted-but-held bytes). Remaining 35% leaves room
+            // for gRPC response buffers, jemalloc overhead, and runtime.
+            cop_cache_size: AbsoluteOrPercentSize::Percent(50.0),
+            cop_cache_memory_limit: AbsoluteOrPercentSize::Percent(65.0),
             cop_block_cache_size: ReadableSize::default(),
             cop_block_cache_type: BlockCacheType::Moka,
             cop_block_size: ReadableSize::kb(32),
@@ -988,6 +1006,15 @@ impl Config {
         self.compaction_limiter.validate()?;
         self.write_sst_limiter.validate()?;
         self.native_br.validate()?;
+        let cache_size = self.cop_cache_size.as_memory_size();
+        let memory_limit = self.cop_cache_memory_limit.as_memory_size();
+        if memory_limit < cache_size {
+            return Err(format!(
+                "cop-cache-memory-limit ({}) must be >= cop-cache-size ({})",
+                memory_limit, cache_size
+            )
+            .into());
+        }
         Ok(())
     }
 
@@ -1031,13 +1058,42 @@ mod tests {
     fn test_cop_cache_size_default() {
         let cfg = Config::default();
         let total_mem = SysQuota::memory_limit_in_bytes();
-        assert_eq!(cfg.cop_cache_size, ReadableSize(total_mem / 2));
+        assert_eq!(cfg.cop_cache_size.as_memory_size(), total_mem / 2);
+        assert_eq!(
+            cfg.cop_cache_memory_limit.as_memory_size(),
+            (total_mem as f64 * 0.65) as u64
+        );
     }
 
     #[test]
     fn test_cop_cache_size_override() {
         let toml = r#"cop-cache-size = "1GiB""#;
         let cfg: Config = toml::from_str(toml).unwrap();
-        assert_eq!(cfg.cop_cache_size, ReadableSize::gb(1));
+        assert_eq!(cfg.cop_cache_size.as_memory_size(), ReadableSize::gb(1).0);
+    }
+
+    #[test]
+    fn test_cop_cache_memory_limit_override() {
+        let toml = r#"
+            cop-cache-size = "8GiB"
+            cop-cache-memory-limit = "10GiB"
+        "#;
+        let cfg: Config = toml::from_str(toml).unwrap();
+        assert_eq!(cfg.cop_cache_size.as_memory_size(), ReadableSize::gb(8).0);
+        assert_eq!(
+            cfg.cop_cache_memory_limit.as_memory_size(),
+            ReadableSize::gb(10).0
+        );
+        cfg.validate().unwrap();
+    }
+
+    #[test]
+    fn test_cop_cache_memory_limit_below_cache_size_rejected() {
+        let toml = r#"
+            cop-cache-size = "10GiB"
+            cop-cache-memory-limit = "8GiB"
+        "#;
+        let cfg: Config = toml::from_str(toml).unwrap();
+        assert!(cfg.validate().is_err());
     }
 }
