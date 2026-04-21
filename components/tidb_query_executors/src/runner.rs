@@ -352,6 +352,16 @@ pub fn build_executors<S: Storage + 'static, F: KvFormat>(
     Box<dyn BatchExecutor<StorageStats = S::Statistics>>,
     Vec<BatchExecType>,
 )> {
+    // Extract keyspace prefix from the first key range. In API V2, keys have a
+    // keyspace prefix; in API V1, strip_keyspace is a no-op and prefix is empty.
+    let keyspace_prefix = if let Some(first_range) = ranges.first() {
+        let start = first_range.get_start();
+        let (_, user_key) = F::strip_keyspace(start).map_err(|e| other_err!("{}", e))?;
+        start[..start.len() - user_key.len()].to_vec()
+    } else {
+        vec![]
+    };
+
     let executors_len = executor_descriptors.len();
     let mut executor_descriptors = executor_descriptors.into_iter();
     let mut first_ed = executor_descriptors
@@ -662,6 +672,7 @@ pub fn build_executors<S: Storage + 'static, F: KvFormat>(
                     intermediate_channel_index: channel_ids[0],
                     table_scan_child_index: summary_slot_index - 1,
                     scan_limiter: scan_limiter.clone(),
+                    keyspace_prefix: keyspace_prefix.clone(),
                 };
 
                 if is_common_handle {
@@ -1233,10 +1244,10 @@ fn grow_batch_size(batch_size: &mut usize) {
 mod tests {
     use std::{any::type_name, time::Duration};
 
-    use api_version::ApiV1;
+    use api_version::{ApiV1, ApiV2};
     use futures::executor::block_on;
     use kvproto::metapb::Region;
-    use tidb_query_common::execute_stats::ExecSummaryCollectorEnabled;
+    use tidb_query_common::{execute_stats::ExecSummaryCollectorEnabled, storage::StateRole};
     use tidb_query_datatype::{
         FieldTypeTp,
         codec::{
@@ -1246,6 +1257,7 @@ mod tests {
             data_type::{Real, VectorValue},
             datum,
             mysql::{Time, TimeType},
+            table,
         },
         expr::{Flag, SqlMode},
     };
@@ -1254,7 +1266,10 @@ mod tests {
 
     use super::*;
     use crate::{
-        index_lookup_executor::{AccessorTableTaskIterBuilder, IndexLayout, TableScanParams},
+        index_lookup_executor::{
+            AccessorTableTaskIterBuilder, IndexLayout, TableScanParams, TableTaskIterBuilder,
+            TableTaskIterator,
+        },
         interface::WithSummaryCollector,
         util::{
             mock_executor::{MockExecutor, MockRegionStorageAccessor, MockStorage},
@@ -1355,6 +1370,13 @@ mod tests {
         BoxedExecutor,
         AccessorTableTaskIterBuilder<MockRegionStorageAccessor, IntHandle>,
         ApiV1,
+    >;
+
+    type IndexLookupExecutorApiV2 = BatchIndexLookUpExecutor<
+        MockStorage,
+        BoxedExecutor,
+        AccessorTableTaskIterBuilder<MockRegionStorageAccessor, IntHandle>,
+        ApiV2,
     >;
 
     fn index_lookup_descriptor(index_handle_offsets: Vec<u32>) -> Executor {
@@ -1470,6 +1492,43 @@ mod tests {
 
     fn build_n_rows_int_result(base: i64, n: i64) -> BatchExecuteResult {
         build_int_result_for_test((0..n).map(|v| v + base).collect())
+    }
+
+    fn assert_api_v2_builder_builds_table_task(
+        builder: &AccessorTableTaskIterBuilder<MockRegionStorageAccessor, IntHandle>,
+        table_scan_params: &TableScanParams,
+        accessor: &MockRegionStorageAccessor,
+        keyspace_prefix: &[u8],
+        table_id: i64,
+        handle: i64,
+        result: BatchExecuteResult,
+    ) {
+        let row_key = [
+            keyspace_prefix,
+            &table::encode_row_key(table_id, handle)[..],
+        ]
+        .concat();
+        accessor.expect_find_region(
+            txn_types::Key::from_raw(&row_key).as_encoded().to_vec(),
+            Region::default(),
+            StateRole::Leader,
+        );
+        accessor.expect_get_local_region_storage(true);
+
+        let mut iterator = TableTaskIterBuilder::build_iterator(
+            builder,
+            &mut EvalContext::default(),
+            vec![result],
+        )
+        .unwrap();
+        let task = block_on(TableTaskIterator::next(&mut iterator)).unwrap();
+        task.build_table_scan_executor::<ApiV2>(
+            Arc::new(EvalConfig::default()),
+            table_scan_params.clone(),
+            None,
+        )
+        .unwrap();
+        accessor.assert_no_exceptions();
     }
 
     #[test]
@@ -1734,6 +1793,160 @@ mod tests {
     }
 
     #[test]
+    fn test_build_index_lookup_executors_extracts_api_v2_keyspace_prefix() {
+        let index_columns = vec![
+            column_with_type(2, FieldTypeTp::String),
+            column_with_type(1, FieldTypeTp::LongLong),
+        ];
+        let table_columns = vec![
+            column_with_type(1, FieldTypeTp::LongLong),
+            column_with_type(2, FieldTypeTp::String),
+        ];
+        let descriptors = vec![
+            index_scan_descriptor(123, 456, index_columns.clone()),
+            {
+                let mut descriptor = limit_descriptor(128);
+                descriptor.set_parent_idx(3);
+                descriptor
+            },
+            table_scan_descriptor(456, table_columns),
+            index_lookup_descriptor(vec![1]),
+            selection_descriptor(vec![
+                ExprDefBuilder::column_ref(0, FieldTypeTp::LongLong).build(),
+            ]),
+            projection_descriptor(vec![
+                ExprDefBuilder::column_ref(0, FieldTypeTp::LongLong).build(),
+            ]),
+        ];
+        let intermediate_output_channels = vec![
+            {
+                let mut ch = tipb::IntermediateOutputChannel::default();
+                ch.set_executor_idx(2);
+                ch.set_output_offsets(vec![2, 3]);
+                ch
+            },
+            {
+                let mut ch = tipb::IntermediateOutputChannel::default();
+                ch.set_executor_idx(3);
+                ch.set_output_offsets(vec![2, 3]);
+                ch
+            },
+        ];
+
+        let keyspace_prefix = ApiV2::get_txn_keyspace_prefix(7);
+        let mut ctx = EvalContext::default();
+        let start_data = datum::encode_key(&mut ctx, &[Datum::Min]).unwrap();
+        let end_data = datum::encode_key(&mut ctx, &[Datum::Max]).unwrap();
+        let mut range = kvproto::coprocessor::KeyRange::default();
+        range.set_start(
+            [
+                &keyspace_prefix[..],
+                &table::encode_index_seek_key(123, 456, &start_data)[..],
+            ]
+            .concat(),
+        );
+        range.set_end(
+            [
+                &keyspace_prefix[..],
+                &table::encode_index_seek_key(123, 456, &end_data)[..],
+            ]
+            .concat(),
+        );
+
+        let accessor = MockRegionStorageAccessor::with_expect_mode();
+        let (mut executor, _) = build_executors::<_, ApiV2>(
+            descriptors,
+            &intermediate_output_channels,
+            MockStorage(Region::default(), vec![]),
+            Some(accessor.clone()),
+            vec![range],
+            None,
+            Arc::new(EvalConfig::default()),
+            None,
+        )
+        .unwrap();
+
+        let summary = cast_as_summary::<ProjectionExecutor>(executor);
+        executor = summary.into_inner().into_child();
+        let summary = cast_as_summary::<SelectionExecutor>(executor);
+        executor = summary.into_inner().into_child();
+        let summary = cast_as_summary::<IndexLookupExecutorApiV2>(executor);
+        let index_lookup = summary.into_inner();
+        assert_api_v2_builder_builds_table_task(
+            index_lookup.get_table_task_builder().unwrap(),
+            index_lookup.get_table_scan_params(),
+            &accessor,
+            keyspace_prefix.as_slice(),
+            456,
+            42,
+            build_simple_result_for_test(vec![
+                VectorValue::Bytes(vec![Some(b"idx".to_vec())].into()),
+                VectorValue::Int(vec![Some(42)].into()),
+            ]),
+        );
+    }
+
+    #[test]
+    fn test_build_index_lookup_executors_rejects_too_short_api_v2_range_start() {
+        let index_columns = vec![
+            column_with_type(2, FieldTypeTp::String),
+            column_with_type(1, FieldTypeTp::LongLong),
+        ];
+        let table_columns = vec![
+            column_with_type(1, FieldTypeTp::LongLong),
+            column_with_type(2, FieldTypeTp::String),
+        ];
+        let descriptors = vec![
+            index_scan_descriptor(123, 456, index_columns),
+            {
+                let mut descriptor = limit_descriptor(128);
+                descriptor.set_parent_idx(3);
+                descriptor
+            },
+            table_scan_descriptor(456, table_columns),
+            index_lookup_descriptor(vec![1]),
+            selection_descriptor(vec![
+                ExprDefBuilder::column_ref(0, FieldTypeTp::LongLong).build(),
+            ]),
+            projection_descriptor(vec![
+                ExprDefBuilder::column_ref(0, FieldTypeTp::LongLong).build(),
+            ]),
+        ];
+        let intermediate_output_channels = vec![
+            {
+                let mut ch = tipb::IntermediateOutputChannel::default();
+                ch.set_executor_idx(2);
+                ch.set_output_offsets(vec![2, 3]);
+                ch
+            },
+            {
+                let mut ch = tipb::IntermediateOutputChannel::default();
+                ch.set_executor_idx(3);
+                ch.set_output_offsets(vec![2, 3]);
+                ch
+            },
+        ];
+
+        let mut range = kvproto::coprocessor::KeyRange::default();
+        range.set_start(vec![b'x', 0, 0]);
+        range.set_end(ApiV2::get_txn_keyspace_prefix(7));
+
+        let err = build_executors::<_, ApiV2>(
+            descriptors,
+            &intermediate_output_channels,
+            MockStorage(Region::default(), vec![]),
+            Some(MockRegionStorageAccessor::with_expect_mode()),
+            vec![range],
+            None,
+            Arc::new(EvalConfig::default()),
+            None,
+        )
+        .err()
+        .unwrap();
+        assert!(err.to_string().contains("bad format key(length)"));
+    }
+
+    #[test]
     fn test_build_runner_with_index_lookup() {
         let index_columns = vec![
             column_with_type(3, FieldTypeTp::String),
@@ -1832,6 +2045,99 @@ mod tests {
         assert!(
             err.to_string()
                 .contains("Invalid intermediate output channel idx: None")
+        );
+    }
+
+    #[test]
+    fn test_build_runner_with_index_lookup_extracts_api_v2_keyspace_prefix() {
+        let index_columns = vec![
+            column_with_type(3, FieldTypeTp::String),
+            column_with_type(1, FieldTypeTp::LongLong),
+            column_with_type(5, FieldTypeTp::Geometry),
+        ];
+        let table_columns = vec![
+            column_with_type(1, FieldTypeTp::LongLong),
+            column_with_type(2, FieldTypeTp::Float),
+            column_with_type(3, FieldTypeTp::String),
+            column_with_type(4, FieldTypeTp::Timestamp),
+            column_with_type(5, FieldTypeTp::Geometry),
+        ];
+        let descriptors = vec![
+            {
+                let mut descriptor = index_scan_descriptor(123, 456, index_columns.clone());
+                descriptor.set_parent_idx(2);
+                descriptor
+            },
+            table_scan_descriptor(456, table_columns),
+            index_lookup_descriptor(vec![1]),
+        ];
+
+        let mut req = DagRequest::default();
+        req.set_executors(descriptors.into());
+        req.set_output_offsets(vec![0, 3]);
+        req.set_intermediate_output_channels(
+            vec![{
+                let mut ch = tipb::IntermediateOutputChannel::default();
+                ch.set_executor_idx(2);
+                ch.set_output_offsets(vec![1, 0]);
+                ch
+            }]
+            .into(),
+        );
+        req.set_encode_type(EncodeType::TypeChunk);
+
+        let keyspace_prefix = ApiV2::get_txn_keyspace_prefix(7);
+        let mut ctx = EvalContext::default();
+        let start_data = datum::encode_key(&mut ctx, &[Datum::Min]).unwrap();
+        let end_data = datum::encode_key(&mut ctx, &[Datum::Max]).unwrap();
+        let mut range = kvproto::coprocessor::KeyRange::default();
+        range.set_start(
+            [
+                &keyspace_prefix[..],
+                &table::encode_index_seek_key(123, 456, &start_data)[..],
+            ]
+            .concat(),
+        );
+        range.set_end(
+            [
+                &keyspace_prefix[..],
+                &table::encode_index_seek_key(123, 456, &end_data)[..],
+            ]
+            .concat(),
+        );
+
+        let accessor = MockRegionStorageAccessor::with_expect_mode();
+        let runner = BatchExecutorsRunner::from_request::<_, ApiV2>(
+            req,
+            vec![range],
+            None,
+            MockStorage(Region::default(), vec![]),
+            Some(accessor.clone()),
+            Deadline::from_now(Duration::from_secs(300)),
+            1024,
+            None,
+            u64::MAX,
+            Arc::new(QuotaLimiter::default()),
+            None,
+        )
+        .unwrap();
+        assert_eq!(runner.encode_type, EncodeType::TypeChunk);
+        assert_eq!(runner.output_offsets, vec![0, 3]);
+
+        let summary = cast_as_summary::<IndexLookupExecutorApiV2>(runner.out_most_executor);
+        let index_lookup = summary.into_inner();
+        assert_api_v2_builder_builds_table_task(
+            index_lookup.get_table_task_builder().unwrap(),
+            index_lookup.get_table_scan_params(),
+            &accessor,
+            keyspace_prefix.as_slice(),
+            456,
+            42,
+            build_simple_result_for_test(vec![
+                VectorValue::Bytes(vec![Some(b"idx".to_vec())].into()),
+                VectorValue::Int(vec![Some(42)].into()),
+                VectorValue::Bytes(vec![Some(vec![1])].into()),
+            ]),
         );
     }
 
