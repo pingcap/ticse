@@ -64,7 +64,12 @@ For non-refactor tasks:
 ### Naming Symbols
 
 - Choosing the name that needs the least explanation, consider: verb clarity, noun specificity, context
+
+### Testing and Test Cases
+
 - Name tests by behavior and expectation (e.g. `test_restore_keyspace_with_failed_store`).
+- For long integration tests, add brief comments before each major step to explain what the step does.
+- Do not use ordered step numbers in those comments, so they stay easy to maintain when the test flow changes.
 
 ### Performance Requirements
 
