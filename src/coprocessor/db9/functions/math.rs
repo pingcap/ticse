@@ -187,6 +187,244 @@ where
     })
 }
 
+fn invalid_argument_for_power_function(message: &str) -> Error {
+    Error::Other(message.to_owned())
+}
+
+fn invalid_argument_for_logarithm(message: &str) -> Error {
+    Error::Other(message.to_owned())
+}
+
+fn numeric_value_out_of_range(message: &str) -> Error {
+    Error::Other(message.to_owned())
+}
+
+pub(in super::super) fn eval_sqrt_function(
+    function_name: &str,
+    args: Vec<StoredValue>,
+) -> Result<StoredValue> {
+    eval_unary_function(function_name, args, |value| match value {
+        StoredValue::Null => Ok(StoredValue::Null),
+        StoredValue::Int32(value) => {
+            if value < 0 {
+                return Err(invalid_argument_for_power_function(
+                    "cannot take square root of a negative number",
+                ));
+            }
+            Ok(StoredValue::Float64((value as f64).sqrt()))
+        }
+        StoredValue::Int64(value) => {
+            if value < 0 {
+                return Err(invalid_argument_for_power_function(
+                    "cannot take square root of a negative number",
+                ));
+            }
+            Ok(StoredValue::Float64((value as f64).sqrt()))
+        }
+        StoredValue::Float64(value) => {
+            if value < 0.0 {
+                return Err(invalid_argument_for_power_function(
+                    "cannot take square root of a negative number",
+                ));
+            }
+            Ok(StoredValue::Float64(value.sqrt()))
+        }
+        StoredValue::Numeric(value) => {
+            let value = stored_decimal_to_f64(&value)?;
+            if value < 0.0 {
+                return Err(invalid_argument_for_power_function(
+                    "cannot take square root of a negative number",
+                ));
+            }
+            Ok(StoredValue::Float64(value.sqrt()))
+        }
+        _ => Ok(StoredValue::Null),
+    })
+}
+
+pub(in super::super) fn eval_ln_function(
+    function_name: &str,
+    args: Vec<StoredValue>,
+) -> Result<StoredValue> {
+    eval_unary_function(function_name, args, |value| match value {
+        StoredValue::Null => Ok(StoredValue::Null),
+        StoredValue::Int32(value) => {
+            if value == 0 {
+                return Err(invalid_argument_for_logarithm(
+                    "cannot take logarithm of zero",
+                ));
+            }
+            if value < 0 {
+                return Err(invalid_argument_for_logarithm(
+                    "cannot take logarithm of a negative number",
+                ));
+            }
+            Ok(StoredValue::Float64((value as f64).ln()))
+        }
+        StoredValue::Int64(value) => {
+            if value == 0 {
+                return Err(invalid_argument_for_logarithm(
+                    "cannot take logarithm of zero",
+                ));
+            }
+            if value < 0 {
+                return Err(invalid_argument_for_logarithm(
+                    "cannot take logarithm of a negative number",
+                ));
+            }
+            Ok(StoredValue::Float64((value as f64).ln()))
+        }
+        StoredValue::Float64(value) => {
+            if value == 0.0 {
+                return Err(invalid_argument_for_logarithm(
+                    "cannot take logarithm of zero",
+                ));
+            }
+            if value < 0.0 {
+                return Err(invalid_argument_for_logarithm(
+                    "cannot take logarithm of a negative number",
+                ));
+            }
+            Ok(StoredValue::Float64(value.ln()))
+        }
+        StoredValue::Numeric(value) => {
+            let value = stored_decimal_to_f64(&value)?;
+            if value == 0.0 {
+                return Err(invalid_argument_for_logarithm(
+                    "cannot take logarithm of zero",
+                ));
+            }
+            if value < 0.0 {
+                return Err(invalid_argument_for_logarithm(
+                    "cannot take logarithm of a negative number",
+                ));
+            }
+            Ok(StoredValue::Float64(value.ln()))
+        }
+        _ => Ok(StoredValue::Null),
+    })
+}
+
+pub(in super::super) fn eval_log10_function(
+    function_name: &str,
+    args: Vec<StoredValue>,
+) -> Result<StoredValue> {
+    eval_unary_function(function_name, args, |value| match value {
+        StoredValue::Null => Ok(StoredValue::Null),
+        StoredValue::Int32(value) => {
+            if value == 0 {
+                return Err(invalid_argument_for_logarithm(
+                    "cannot take logarithm of zero",
+                ));
+            }
+            if value < 0 {
+                return Err(invalid_argument_for_logarithm(
+                    "cannot take logarithm of a negative number",
+                ));
+            }
+            Ok(StoredValue::Float64((value as f64).log10()))
+        }
+        StoredValue::Int64(value) => {
+            if value == 0 {
+                return Err(invalid_argument_for_logarithm(
+                    "cannot take logarithm of zero",
+                ));
+            }
+            if value < 0 {
+                return Err(invalid_argument_for_logarithm(
+                    "cannot take logarithm of a negative number",
+                ));
+            }
+            Ok(StoredValue::Float64((value as f64).log10()))
+        }
+        StoredValue::Float64(value) => {
+            if value == 0.0 {
+                return Err(invalid_argument_for_logarithm(
+                    "cannot take logarithm of zero",
+                ));
+            }
+            if value < 0.0 {
+                return Err(invalid_argument_for_logarithm(
+                    "cannot take logarithm of a negative number",
+                ));
+            }
+            Ok(StoredValue::Float64(value.log10()))
+        }
+        StoredValue::Numeric(value) => {
+            let value = stored_decimal_to_f64(&value)?;
+            if value == 0.0 {
+                return Err(invalid_argument_for_logarithm(
+                    "cannot take logarithm of zero",
+                ));
+            }
+            if value < 0.0 {
+                return Err(invalid_argument_for_logarithm(
+                    "cannot take logarithm of a negative number",
+                ));
+            }
+            Ok(StoredValue::Float64(value.log10()))
+        }
+        _ => Ok(StoredValue::Null),
+    })
+}
+
+pub(in super::super) fn eval_exp_function(
+    function_name: &str,
+    args: Vec<StoredValue>,
+) -> Result<StoredValue> {
+    eval_unary_function(function_name, args, |value| match value {
+        StoredValue::Null => Ok(StoredValue::Null),
+        StoredValue::Numeric(value) => {
+            let value = stored_decimal_to_f64(&value)?;
+            let result = value.exp();
+            if !result.is_finite() {
+                return Err(numeric_value_out_of_range("value overflows numeric format"));
+            }
+            Ok(StoredValue::Float64(result))
+        }
+        other => match numeric_value_as_f64(other)? {
+            Some(value) => Ok(StoredValue::Float64(value.exp())),
+            None => Ok(StoredValue::Null),
+        },
+    })
+}
+
+pub(in super::super) fn eval_asin_function(
+    function_name: &str,
+    args: Vec<StoredValue>,
+) -> Result<StoredValue> {
+    eval_unary_function(function_name, args, |value| match value {
+        StoredValue::Null => Ok(StoredValue::Null),
+        other => match numeric_value_as_f64(other)? {
+            Some(value) => {
+                if value.is_finite() && !(-1.0..=1.0).contains(&value) {
+                    return Err(numeric_value_out_of_range("input is out of range"));
+                }
+                Ok(StoredValue::Float64(value.asin()))
+            }
+            None => Ok(StoredValue::Null),
+        },
+    })
+}
+
+pub(in super::super) fn eval_acos_function(
+    function_name: &str,
+    args: Vec<StoredValue>,
+) -> Result<StoredValue> {
+    eval_unary_function(function_name, args, |value| match value {
+        StoredValue::Null => Ok(StoredValue::Null),
+        other => match numeric_value_as_f64(other)? {
+            Some(value) => {
+                if value.is_finite() && !(-1.0..=1.0).contains(&value) {
+                    return Err(numeric_value_out_of_range("input is out of range"));
+                }
+                Ok(StoredValue::Float64(value.acos()))
+            }
+            None => Ok(StoredValue::Null),
+        },
+    })
+}
+
 pub(in super::super) fn pg_like_cbrt(value: f64) -> f64 {
     if value == 0.0 {
         0.0
