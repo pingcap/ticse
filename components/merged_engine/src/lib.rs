@@ -1598,9 +1598,12 @@ impl MergedEngine {
 
         if self.merged_bootstrap_exists(updated_region) {
             self.clear_cached_bootstrap(updated_region);
-        } else if self.install_installable_region_bootstrap(ctx, updated_region)? {
+        } else if let Some(bootstrap_shard_meta) =
+            self.install_installable_region_bootstrap(ctx, updated_region)?
+        {
             info!("{} sync_merged: installed pending live bootstrap", tag);
             self.flush_sync_region_wb(ctx, merged_wb, merged_wb_estimated_size);
+            self.load_live_bootstrap_shard_if_keyspace_active(tag, &bootstrap_shard_meta)?;
         } else {
             // region is newly inserted, should process parent first.
             info!("{} sync_merged: postpone newly inserted region", tag);
@@ -2096,8 +2099,15 @@ impl MergedEngine {
             .handle_apply_msgs_for_replication(applier, ctx.apply_ctx);
     }
 
+    /// Returns true when merged rfengine already has reusable local bootstrap
+    /// state for the region.
+    ///
+    /// `TRUNCATE_ALL_INDEX` means the local peer was cleared/destroyed. That is
+    /// not a usable bootstrap for later replay re-entry.
     fn merged_bootstrap_exists(&self, region_id: u64) -> bool {
-        self.raft.get_truncated_index(region_id).is_some()
+        self.raft
+            .get_truncated_index(region_id)
+            .is_some_and(|idx| idx != TRUNCATE_ALL_INDEX)
     }
 
     /// Cache an installable live bootstrap from origin WAL for a first-seen
@@ -2161,13 +2171,49 @@ impl MergedEngine {
         self.installable_region_bootstraps.remove(&region_id);
     }
 
+    fn load_live_bootstrap_shard_if_keyspace_active(
+        &self,
+        tag: PeerTag,
+        shard_meta: &ShardMeta,
+    ) -> Result<()> {
+        if self.kv.get_shard(shard_meta.id).is_some() {
+            return Ok(());
+        }
+
+        let keyspace_id = shard_meta.range.keyspace_id;
+        if !self.manifest.keyspace_states.contains_key(&keyspace_id) {
+            debug!(
+                "{} install live bootstrap: skip shard load for inactive keyspace",
+                tag; "keyspace" => keyspace_id
+            );
+            return Ok(());
+        }
+
+        info!(
+            "{} install live bootstrap: load shard into kvengine",
+            tag; "keyspace" => keyspace_id
+        );
+        // `kv.load_shards` may prepare remote snapshot files on demand. Doing
+        // that directly from `sync_region` blocks the merged-engine main
+        // thread while replay is holding this sync round.
+        //
+        // TODO: Split this into an async prepare -> load pipeline so live
+        // bootstrap shard reload does not block `sync_merged` on remote file
+        // readiness.
+        let mut load_metas = StdHashMap::with_capacity(1);
+        load_metas.insert(shard_meta.id, shard_meta.clone());
+        self.kv
+            .load_shards(load_metas, self.recover_handler.clone(), None)?;
+        Ok(())
+    }
+
     fn install_installable_region_bootstrap(
         &mut self,
         ctx: &mut SyncRegionsContext<'_>,
         region_id: u64,
-    ) -> Result<bool> {
+    ) -> Result<Option<ShardMeta>> {
         let Some(bootstrap) = self.installable_region_bootstraps.remove(&region_id) else {
-            return Ok(false);
+            return Ok(None);
         };
         let keyspace_id = bootstrap.shard_meta.range.keyspace_id;
         write_engine_meta(ctx.raft_wb, region_id, &bootstrap.shard_meta);
@@ -2191,7 +2237,7 @@ impl MergedEngine {
         );
         progress.update_commit_index(bootstrap.raft_state.get_commit());
         self.newly_bootstrapped_regions.push(region_id);
-        Ok(true)
+        Ok(Some(bootstrap.shard_meta))
     }
 }
 

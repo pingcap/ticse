@@ -52,6 +52,10 @@
   bootstraps may be installed directly from origin WAL.
 - Any collected bootstrap whose `shard_meta.parent.is_some()` is cleared
   instead of cached. Replay does not install that origin payload directly.
+- When replay installs a cached live bootstrap for a keyspace that is already
+  active in kvengine, it also reloads that shard into kvengine immediately so
+  the same sync round can continue apply instead of treating the region as
+  outside the loaded keyspace set.
 
 ### newly_bootstrapped_regions
 - `MergedEngine` maintains a `Vec<u64>` that accumulates region IDs each time
@@ -194,9 +198,16 @@
   already tombstoned in `delay_destroy_regions`, the parent is immediately
   pulled into the same destroy pass. This mirrors normal dependency-unblock
   behavior and avoids delayed tombstone parents getting stuck forever.
-- Admin clear also drops replay-local state that normal tombstone handling does
-  not need to clear eagerly: `updated_regions`, in-memory `entries`, persisted
-  progress, pending targets, and manifest `uncommitted_entries`.
+- Admin clear drops the entire `region_progresses` entry instead of leaving a
+  tombstoned replay progress behind. This removes stale in-memory log state and
+  manifest `uncommitted_entries`, and lets later WAL recreate the region if the
+  same region ID moves back into the included store set.
+- Admin clear still truncates local rfengine state to `TRUNCATE_ALL_INDEX`, but
+  merged-engine treats that marker as "no reusable bootstrap" for live replay
+  re-entry. If the keyspace is still active locally, the returning live
+  bootstrap also reloads the kv shard so replay resumes without re-adding the
+  keyspace. Ordinary destroy paths remain unchanged: they keep the region
+  progress tombstoned and therefore still block reuse in the safe path.
 
 ## Recovery flows
 ### Recovery from backup

@@ -141,23 +141,14 @@ impl MergedEngine {
             self.pending_merge_states.remove(&task.region_id);
             self.updated_regions.remove(&task.region_id);
 
-            let progress = self
-                .region_progresses
-                .get_mut(&task.region_id)
+            self.region_progresses
+                .remove(&task.region_id)
                 .ok_or_else(|| {
                     Error::Other(box_err!(
                         "unsafe recover clear region {} has no region progress",
                         task.region_id
                     ))
                 })?;
-            progress.entries.clear();
-            progress.synced_index = 0;
-            progress.commit_index = 0;
-            progress.last_index = 0;
-            progress.safe_target_ts = TimeStamp::zero();
-            progress.pending_targets.clear();
-            progress.pending_targets.shrink_to_fit();
-            progress.persist_progress.truncate_all();
 
             destroyed_set.insert(task.region_id);
             destroyed_regions.push(task.region_id);
@@ -603,7 +594,7 @@ mod tests {
     }
 
     #[test]
-    fn test_unsafe_recover_execute_clear_regions_cleans_replay_state_and_manifest() {
+    fn test_unsafe_recover_execute_clear_regions_removes_replay_state_and_manifest() {
         let mut env = open_test_engine(
             &[RegionSpec {
                 region_id: 50,
@@ -635,23 +626,15 @@ mod tests {
             .unwrap();
         assert_eq!(destroyed, vec![50]);
         assert!(!env.engine.updated_regions.contains(&50));
+        assert!(!env.engine.merged_bootstrap_exists(50));
 
-        let progress = env.engine.region_progresses.get(&50).unwrap();
-        assert!(progress.entries.is_empty());
-        assert_eq!(progress.synced_index, 0);
-        assert_eq!(progress.commit_index, 0);
-        assert_eq!(progress.last_index, 0);
-        assert_eq!(progress.safe_target_ts, TimeStamp::zero());
-        assert!(progress.pending_targets.is_empty());
-        assert_eq!(progress.data_persisted_log_index(), TRUNCATE_ALL_INDEX);
-        assert_eq!(
+        assert!(!env.engine.region_progresses.contains_key(&50));
+        assert!(
             env.engine
                 .manifest
                 .uncommitted_entries
                 .get_region_entries(50)
-                .unwrap()
-                .len(),
-            0,
+                .is_none()
         );
     }
 }
