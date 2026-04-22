@@ -10,7 +10,7 @@ use security::HttpClient;
 use serde::{Deserialize, Serialize};
 use tikv_util::{box_err, future::paired_future_callback, info};
 
-use crate::{CdcMsg, Error};
+use crate::{CdcMsg, Error, UnsafeRecoverClearTarget};
 
 #[derive(Clone)]
 pub struct ReplicationScheduler {
@@ -90,6 +90,16 @@ struct TaskStatus {
     table_ids: Vec<u64>,
 }
 
+#[derive(Serialize)]
+struct UnsafeRecoverClearResponse {
+    success: bool,
+    dry_run: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    region_ids: Option<Vec<u64>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
+}
+
 pub async fn handle_cdc_request(
     scheduler: Option<&ReplicationScheduler>,
     req: Request<Body>,
@@ -129,6 +139,10 @@ impl ReplicationScheduler {
 
         let query = uri.query().unwrap_or("");
         let query_pairs: HashMap<_, _> = url::form_urlencoded::parse(query.as_bytes()).collect();
+
+        if path == "/cdc/unsafe_recover/clear" {
+            return Ok(self.handle_unsafe_recover_clear(method, &query_pairs).await);
+        }
 
         let keyspace_id = {
             if let Some(keyspace_str) = query_pairs.get("keyspace_id").map(|v| v.as_ref()) {
@@ -408,6 +422,114 @@ impl ReplicationScheduler {
             .body(res_str.into())
             .unwrap()
     }
+
+    async fn handle_unsafe_recover_clear(
+        &self,
+        method: &Method,
+        query_pairs: &HashMap<Cow<'_, str>, Cow<'_, str>>,
+    ) -> Response<Body> {
+        let dry_run = match parse_bool_param(query_pairs, "dry_run") {
+            Ok(dry_run) => dry_run,
+            Err(err) => {
+                return unsafe_recover_clear_response(
+                    StatusCode::BAD_REQUEST,
+                    false,
+                    false,
+                    None,
+                    Some(err),
+                );
+            }
+        };
+
+        if *method != Method::POST {
+            return unsafe_recover_clear_response(
+                StatusCode::BAD_REQUEST,
+                dry_run,
+                false,
+                None,
+                Some("POST is required".to_string()),
+            );
+        }
+
+        let target = match (
+            query_pairs.get("region_id").map(|v| v.as_ref()),
+            query_pairs.get("keyspace_id").map(|v| v.as_ref()),
+        ) {
+            (Some(_), Some(_)) | (None, None) => {
+                return unsafe_recover_clear_response(
+                    StatusCode::BAD_REQUEST,
+                    dry_run,
+                    false,
+                    None,
+                    Some("exactly one of region_id or keyspace_id is required".to_string()),
+                );
+            }
+            (Some(region_id), None) => match region_id.parse::<u64>() {
+                Ok(region_id) => UnsafeRecoverClearTarget::Region(region_id),
+                Err(_) => {
+                    return unsafe_recover_clear_response(
+                        StatusCode::BAD_REQUEST,
+                        dry_run,
+                        false,
+                        None,
+                        Some("Invalid region_id".to_string()),
+                    );
+                }
+            },
+            (None, Some(keyspace_id)) => match keyspace_id.parse::<u32>() {
+                Ok(keyspace_id) => UnsafeRecoverClearTarget::Keyspace(keyspace_id),
+                Err(_) => {
+                    return unsafe_recover_clear_response(
+                        StatusCode::BAD_REQUEST,
+                        dry_run,
+                        false,
+                        None,
+                        Some("Invalid keyspace_id".to_string()),
+                    );
+                }
+            },
+        };
+
+        let (cb, fut) = paired_future_callback();
+        self.schedule(CdcMsg::UnsafeRecoverClear {
+            target,
+            dry_run,
+            cb,
+        });
+        match fut.await.unwrap() {
+            Ok(region_ids) => {
+                unsafe_recover_clear_response(StatusCode::OK, dry_run, true, Some(region_ids), None)
+            }
+            Err(Error::PdTimeout(reason)) => unsafe_recover_clear_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                dry_run,
+                false,
+                None,
+                Some(reason),
+            ),
+            Err(Error::UnsafeRecoverClearNotFound(reason)) => unsafe_recover_clear_response(
+                StatusCode::NOT_FOUND,
+                dry_run,
+                false,
+                None,
+                Some(reason),
+            ),
+            Err(Error::UnsafeRecoverClearRejected(reason)) => unsafe_recover_clear_response(
+                StatusCode::BAD_REQUEST,
+                dry_run,
+                false,
+                None,
+                Some(reason),
+            ),
+            Err(err) => unsafe_recover_clear_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                dry_run,
+                false,
+                None,
+                Some(err.to_string()),
+            ),
+        }
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug, Default)]
@@ -423,20 +545,25 @@ pub struct KeyspacesResp {
     pub keyspace_ids: Vec<u32>,
 }
 
-fn extract_bool_param(
+fn parse_bool_param(
     query_pairs: &HashMap<Cow<'_, str>, Cow<'_, str>>,
     key: &str,
-) -> std::result::Result<bool, Response<Body>> {
+) -> std::result::Result<bool, String> {
     match query_pairs.get(key).map(|v| v.as_ref()) {
         None => Ok(false),
         Some("") | Some("0") | Some("false") => Ok(false),
         Some("1") | Some("true") => Ok(true),
-        Some(_) => Err(ReplicationScheduler::error_response(
-            StatusCode::BAD_REQUEST,
-            &format!("Invalid boolean param \"{key}\""),
-            "CDC:ErrInvalidParam",
-        )),
+        Some(_) => Err(format!("Invalid boolean param \"{key}\"")),
     }
+}
+
+fn extract_bool_param(
+    query_pairs: &HashMap<Cow<'_, str>, Cow<'_, str>>,
+    key: &str,
+) -> std::result::Result<bool, Response<Body>> {
+    parse_bool_param(query_pairs, key).map_err(|msg| {
+        ReplicationScheduler::error_response(StatusCode::BAD_REQUEST, &msg, "CDC:ErrInvalidParam")
+    })
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug, Default)]
@@ -472,6 +599,25 @@ pub(crate) async fn get_cdc_status(
         }
     }
     Err(box_err!("CDC status check timed out"))
+}
+
+fn unsafe_recover_clear_response(
+    status: StatusCode,
+    dry_run: bool,
+    success: bool,
+    region_ids: Option<Vec<u64>>,
+    reason: Option<String>,
+) -> Response<Body> {
+    let body = UnsafeRecoverClearResponse {
+        success,
+        dry_run,
+        region_ids,
+        reason,
+    };
+    Response::builder()
+        .status(status)
+        .body(Body::from(serde_json::to_vec(&body).unwrap()))
+        .unwrap()
 }
 
 #[cfg(test)]
@@ -552,6 +698,16 @@ mod tests {
                                 scope: merged_engine::KeyspaceShardMetaScope::Pinned,
                                 metas: std::collections::HashMap::new(),
                             }));
+                        }
+                        CdcMsg::UnsafeRecoverClear { target, cb, .. } => {
+                            let region_ids = match target {
+                                UnsafeRecoverClearTarget::Region(region_id) => vec![region_id],
+                                UnsafeRecoverClearTarget::Keyspace(keyspace_id) => {
+                                    let fake_region_id = u64::from(keyspace_id) * 100;
+                                    (fake_region_id..fake_region_id + 10).collect()
+                                }
+                            };
+                            cb(Ok(region_ids));
                         }
                         _ => {}
                     }
@@ -761,6 +917,150 @@ mod tests {
         assert_eq!(resp3.status(), StatusCode::OK);
     }
 
+    async fn read_json(resp: Response<Body>) -> serde_json::Value {
+        let body = hyper::body::to_bytes(resp.into_body()).await.unwrap();
+        serde_json::from_slice(&body).unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_unsafe_recover_clear_region() {
+        let worker = ReplicationScheduler::new_test();
+        let req = request::Builder::new()
+            .method(Method::POST)
+            .uri("/cdc/unsafe_recover/clear?region_id=1")
+            .body(Body::empty())
+            .unwrap();
+        let resp = worker.handle_http_request(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = read_json(resp).await;
+        assert!(body["success"].as_bool().unwrap());
+        assert!(!body["dry_run"].as_bool().unwrap());
+        assert_eq!(body["region_ids"], serde_json::json!([1]));
+    }
+
+    #[tokio::test]
+    async fn test_unsafe_recover_clear_keyspace() {
+        let worker = ReplicationScheduler::new_test();
+        let req = request::Builder::new()
+            .method(Method::POST)
+            .uri("/cdc/unsafe_recover/clear?keyspace_id=42")
+            .body(Body::empty())
+            .unwrap();
+        let resp = worker.handle_http_request(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = read_json(resp).await;
+        assert!(body["success"].as_bool().unwrap());
+        assert!(!body["dry_run"].as_bool().unwrap());
+        assert_eq!(
+            body["region_ids"],
+            serde_json::json!([4200, 4201, 4202, 4203, 4204, 4205, 4206, 4207, 4208, 4209])
+        );
+    }
+
+    #[tokio::test]
+    async fn test_unsafe_recover_clear_dry_run() {
+        let worker = ReplicationScheduler::new_test();
+        let req = request::Builder::new()
+            .method(Method::POST)
+            .uri("/cdc/unsafe_recover/clear?region_id=1&dry_run=true")
+            .body(Body::empty())
+            .unwrap();
+        let resp = worker.handle_http_request(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = read_json(resp).await;
+        assert!(body["success"].as_bool().unwrap());
+        assert!(body["dry_run"].as_bool().unwrap());
+        assert_eq!(body["region_ids"], serde_json::json!([1]));
+    }
+
+    #[tokio::test]
+    async fn test_unsafe_recover_clear_pd_timeout_returns_service_unavailable() {
+        let (sender, receiver) = tikv_util::mpsc::unbounded();
+        std::thread::spawn(move || {
+            while let Ok(msg) = receiver.recv() {
+                if let CdcMsg::UnsafeRecoverClear { cb, .. } = msg {
+                    cb(Err(Error::PdTimeout("timeout".to_string())));
+                }
+            }
+        });
+        let worker = ReplicationScheduler::new(
+            sender,
+            Arc::new(dashmap::DashMap::new()),
+            Arc::new(HttpClient::Http(hyper::Client::new())),
+            ForceStop::default(),
+        );
+        let req = request::Builder::new()
+            .method(Method::POST)
+            .uri("/cdc/unsafe_recover/clear?region_id=1")
+            .body(Body::empty())
+            .unwrap();
+        let resp = worker.handle_http_request(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = read_json(resp).await;
+        assert!(!body["success"].as_bool().unwrap());
+        assert_eq!(body["reason"], "timeout");
+    }
+
+    #[tokio::test]
+    async fn test_unsafe_recover_clear_rejects_missing_selector() {
+        let worker = ReplicationScheduler::new_test();
+        let req = request::Builder::new()
+            .method(Method::POST)
+            .uri("/cdc/unsafe_recover/clear")
+            .body(Body::empty())
+            .unwrap();
+        let resp = worker.handle_http_request(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let body = read_json(resp).await;
+        assert!(!body["success"].as_bool().unwrap());
+        assert!(!body["dry_run"].as_bool().unwrap());
+    }
+
+    #[tokio::test]
+    async fn test_unsafe_recover_clear_rejects_both_selectors() {
+        let worker = ReplicationScheduler::new_test();
+        let req = request::Builder::new()
+            .method(Method::POST)
+            .uri("/cdc/unsafe_recover/clear?region_id=1&keyspace_id=42")
+            .body(Body::empty())
+            .unwrap();
+        let resp = worker.handle_http_request(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let body = read_json(resp).await;
+        assert!(!body["success"].as_bool().unwrap());
+        assert!(!body["dry_run"].as_bool().unwrap());
+    }
+
+    #[tokio::test]
+    async fn test_unsafe_recover_clear_rejects_bad_selector() {
+        let worker = ReplicationScheduler::new_test();
+        let req = request::Builder::new()
+            .method(Method::POST)
+            .uri("/cdc/unsafe_recover/clear?region_id=abc")
+            .body(Body::empty())
+            .unwrap();
+        let resp = worker.handle_http_request(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let body = read_json(resp).await;
+        assert!(!body["success"].as_bool().unwrap());
+        assert!(!body["dry_run"].as_bool().unwrap());
+    }
+
+    #[tokio::test]
+    async fn test_unsafe_recover_clear_rejects_bad_dry_run() {
+        let worker = ReplicationScheduler::new_test();
+        let req = request::Builder::new()
+            .method(Method::POST)
+            .uri("/cdc/unsafe_recover/clear?region_id=1&dry_run=maybe")
+            .body(Body::empty())
+            .unwrap();
+        let resp = worker.handle_http_request(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let body = read_json(resp).await;
+        assert!(!body["success"].as_bool().unwrap());
+        assert!(!body["dry_run"].as_bool().unwrap());
+    }
+
     #[test]
     fn test_extract_bool_param() {
         let cases = vec![
@@ -779,8 +1079,12 @@ mod tests {
             let uri = Uri::from_static(uri);
             let query_pairs = parse_query(&uri);
             match expected {
-                Ok(value) => assert_eq!(extract_bool_param(&query_pairs, "force").unwrap(), value),
+                Ok(value) => {
+                    assert_eq!(parse_bool_param(&query_pairs, "force").unwrap(), value);
+                    assert_eq!(extract_bool_param(&query_pairs, "force").unwrap(), value);
+                }
                 Err(status) => {
+                    parse_bool_param(&query_pairs, "force").unwrap_err();
                     let err_resp = extract_bool_param(&query_pairs, "force").unwrap_err();
                     assert_eq!(err_resp.status(), status);
                 }
