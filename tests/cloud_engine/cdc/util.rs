@@ -96,7 +96,9 @@ pub(crate) fn split_table_rows(
 ) {
     for &split_idx in split_points {
         let split_key = make_row_key(keyspace_id, table_id, format!("k{split_idx:08}").as_bytes());
-        client.split(&split_key);
+        client
+            .try_split(&split_key, WAIT_SECS)
+            .expect("split_table_rows");
         cluster.wait_region_replicated(&split_key, REGION_REPLICA_COUNT);
     }
 }
