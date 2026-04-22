@@ -554,7 +554,7 @@ async fn handle_remote_coprocessor_internal(
         // a retryable `ServerIsBusy` region error so TiKV retries elsewhere.
         // This is an expected fast-fail path, so log at warn level.
         if is_memory_quota_timeout_err(&err) {
-            warn!("{} remote coprocessor hit memory quota limit, returning ServerIsBusy"; "tag" => tag, "err" => ?err);
+            warn!("remote coprocessor hit memory quota limit, returning ServerIsBusy"; "tag" => tag, "err" => ?err);
             return Ok(make_server_is_busy_response(format!("{}", err)));
         }
         error!("{} remote coprocessor failed, error {:?}", tag, err);
