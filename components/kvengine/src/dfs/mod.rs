@@ -392,6 +392,13 @@ impl CacheFs {
                 cache_miss_clone.store(true, atomic::Ordering::Relaxed);
                 let file_size = match size_hint {
                     Some(size) => size,
+                    // Fallback HEAD request only fires for files whose size is
+                    // not carried in FileMeta (Schema / VectorIndex /
+                    // EncryptionDict). These are off the hot path: Schema is
+                    // cached in a local DashMap (hit on subsequent reads), and
+                    // VectorIndex / EncryptionDict are rarely accessed. Hot
+                    // paths (SST / Columnar / Blob) always supply a size_hint
+                    // and skip this branch.
                     None => s3_fs.size(file_id, opts_for_size).await?,
                 };
                 let guard = reserve_quota_async(&quota, file_size as usize).await?;
