@@ -269,9 +269,7 @@ impl AsRef<[u8]> for FileWithQuota {
     }
 }
 
-// Decorrelated exponential backoff tuning for CacheFs quota waits. Kept in
-// sync with the cloud-engine BlockCache equivalent (see
-// components/kvengine/src/table/sstable/sstable.rs on `cloud-engine`).
+// Decorrelated exponential backoff tuning for CacheFs quota waits.
 const QUOTA_WAIT_BASE: Duration = Duration::from_millis(10);
 const QUOTA_WAIT_CAP: Duration = Duration::from_millis(200);
 const QUOTA_WAIT_BUDGET: Duration = Duration::from_secs(2);
