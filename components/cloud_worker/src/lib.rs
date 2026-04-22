@@ -203,7 +203,7 @@ fn start_server(
     // CacheFs is only used for remote coprocessor.
     let cache_fs = {
         let cache_size = config.cop_cache_size.as_memory_size();
-        let memory_limit = config.cop_cache_memory_limit.as_memory_size();
+        let memory_limit = config.cop_cache_strict_memory_limit.as_memory_size();
         let quota = Arc::new(MemoryQuota::new(memory_limit as usize));
         info!("cop-worker cachefs memory limit";
             "cache_size" => cache_size,
@@ -867,7 +867,7 @@ pub struct Config {
     /// with backoff; if the wait budget is exhausted, the request fails with
     /// a retryable `ServerIsBusy` so TiDB retries elsewhere. Must be >=
     /// `cop_cache_size`. Accepts "10GiB" or "65%".
-    pub cop_cache_memory_limit: AbsoluteOrPercentSize,
+    pub cop_cache_strict_memory_limit: AbsoluteOrPercentSize,
     pub cop_block_cache_size: ReadableSize,
     pub cop_block_cache_type: BlockCacheType,
     // Used to calculate block cache capacity of items. Should be the same as tikv-server.
@@ -936,7 +936,7 @@ impl Default for Config {
             // cache plus evicted-but-held bytes). Remaining 35% leaves room
             // for gRPC response buffers, jemalloc overhead, and runtime.
             cop_cache_size: AbsoluteOrPercentSize::Percent(50.0),
-            cop_cache_memory_limit: AbsoluteOrPercentSize::Percent(65.0),
+            cop_cache_strict_memory_limit: AbsoluteOrPercentSize::Percent(65.0),
             cop_block_cache_size: ReadableSize::default(),
             cop_block_cache_type: BlockCacheType::Moka,
             cop_block_size: ReadableSize::kb(32),
@@ -1007,10 +1007,10 @@ impl Config {
         self.write_sst_limiter.validate()?;
         self.native_br.validate()?;
         let cache_size = self.cop_cache_size.as_memory_size();
-        let memory_limit = self.cop_cache_memory_limit.as_memory_size();
+        let memory_limit = self.cop_cache_strict_memory_limit.as_memory_size();
         if memory_limit < cache_size {
             return Err(format!(
-                "cop-cache-memory-limit ({}) must be >= cop-cache-size ({})",
+                "cop-cache-strict-memory-limit ({}) must be >= cop-cache-size ({})",
                 memory_limit, cache_size
             )
             .into());
@@ -1060,7 +1060,7 @@ mod tests {
         let total_mem = SysQuota::memory_limit_in_bytes();
         assert_eq!(cfg.cop_cache_size.as_memory_size(), total_mem / 2);
         assert_eq!(
-            cfg.cop_cache_memory_limit.as_memory_size(),
+            cfg.cop_cache_strict_memory_limit.as_memory_size(),
             (total_mem as f64 * 0.65) as u64
         );
     }
@@ -1073,25 +1073,25 @@ mod tests {
     }
 
     #[test]
-    fn test_cop_cache_memory_limit_override() {
+    fn test_cop_cache_strict_memory_limit_override() {
         let toml = r#"
             cop-cache-size = "8GiB"
-            cop-cache-memory-limit = "10GiB"
+            cop-cache-strict-memory-limit = "10GiB"
         "#;
         let cfg: Config = toml::from_str(toml).unwrap();
         assert_eq!(cfg.cop_cache_size.as_memory_size(), ReadableSize::gb(8).0);
         assert_eq!(
-            cfg.cop_cache_memory_limit.as_memory_size(),
+            cfg.cop_cache_strict_memory_limit.as_memory_size(),
             ReadableSize::gb(10).0
         );
         cfg.validate().unwrap();
     }
 
     #[test]
-    fn test_cop_cache_memory_limit_below_cache_size_rejected() {
+    fn test_cop_cache_strict_memory_limit_below_cache_size_rejected() {
         let toml = r#"
             cop-cache-size = "10GiB"
-            cop-cache-memory-limit = "8GiB"
+            cop-cache-strict-memory-limit = "8GiB"
         "#;
         let cfg: Config = toml::from_str(toml).unwrap();
         assert!(cfg.validate().is_err());

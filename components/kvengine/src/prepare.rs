@@ -404,11 +404,14 @@ impl EngineCore {
 
                 // 2) Second match: actually read the file (keeps original read branches)
                 let res = match ia_ctx {
-                    IaCtx::Disabled => fs
-                        .read_file(id, opts.with_type(fm.file_type))
-                        .await
-                        .map_err(Into::into)
-                        .map(|data| (data, None)),
+                    IaCtx::Disabled => {
+                        let opts = opts.with_type(fm.file_type);
+                        let result = match fm.size_hint_for_download() {
+                            Some(size) => fs.read_file_hinted(id, size, opts).await,
+                            None => fs.read_file(id, opts).await,
+                        };
+                        result.map_err(Into::into).map(|data| (data, None))
+                    }
                     IaCtx::Enabled(ia_mgr, data_dir) => {
                         let opts = opts
                             .with_type(fm.file_type)

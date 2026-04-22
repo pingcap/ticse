@@ -64,6 +64,15 @@ pub trait Dfs: Any + Sync + Send {
     /// It can be used by remote compaction server that doesn't have local disk.
     async fn read_file(&self, file_id: u64, opts: Options) -> Result<Bytes>;
 
+    /// Like `read_file`, but with a caller-known full file size so impls
+    /// that reserve memory (e.g. `CacheFs`) can skip an internal HEAD
+    /// round-trip before the GET. Impls that do not benefit from the hint
+    /// should leave the default, which delegates to `read_file`.
+    async fn read_file_hinted(&self, file_id: u64, file_size: u64, opts: Options) -> Result<Bytes> {
+        let _ = file_size;
+        self.read_file(file_id, opts).await
+    }
+
     /// Create creates a new File.
     /// The shard_id and shard_ver can be used determine where to write the
     /// file.
@@ -242,18 +251,18 @@ impl TryFrom<&str> for FileType {
     }
 }
 
-/// Owns a cached Bytes and the `OwnedAllocated` guard that accounts its size
-/// against the cop-worker `MemoryQuota`. Storing the guard inside the cache
-/// value means the reservation is only released once the cache entry has been
+/// Pairs a cached `Bytes` with the `OwnedAllocated` that reserves its size
+/// from the cop-worker `MemoryQuota`. Storing the reservation inside the
+/// cache value means it is released only after the cache entry has been
 /// evicted AND every outstanding clone from cop tasks has been dropped
 /// (`Bytes` refcount-based). This bounds "evicted-but-still-held" memory,
 /// which the existing memory limiter cannot observe.
-struct GuardedFileOwner {
+struct FileWithQuota {
     bytes: Bytes,
     _quota: OwnedAllocated,
 }
 
-impl AsRef<[u8]> for GuardedFileOwner {
+impl AsRef<[u8]> for FileWithQuota {
     fn as_ref(&self) -> &[u8] {
         self.bytes.as_ref()
     }
@@ -298,7 +307,12 @@ impl CacheFs {
         }
     }
 
-    async fn read_file_inner(&self, file_id: u64, opts: Options) -> Result<Bytes> {
+    async fn read_file_inner(
+        &self,
+        file_id: u64,
+        opts: Options,
+        size_hint: Option<u64>,
+    ) -> Result<Bytes> {
         let full_range_opts = Options {
             file_type: opts.file_type,
             shard_id: opts.shard_id,
@@ -310,7 +324,7 @@ impl CacheFs {
         let file = match &self.quota {
             None => self.read_file_legacy(file_id, full_range_opts).await?,
             Some(quota) => {
-                self.read_file_with_quota(file_id, full_range_opts, quota.clone())
+                self.read_file_with_quota(file_id, full_range_opts, quota.clone(), size_hint)
                     .await?
             }
         };
@@ -343,8 +357,9 @@ impl CacheFs {
     ///
     /// Uses moka's `try_get_with` for concurrent-init dedup (only one task
     /// runs the init per file_id; others await its result). Inside the init
-    /// callback we HEAD the object to learn its size, reserve from the quota
-    /// BEFORE downloading, then GET the bytes.
+    /// callback we reserve from the quota BEFORE downloading, then GET the
+    /// bytes. The size is supplied by the caller via `size_hint` when
+    /// known (e.g. from `FileMeta`); otherwise we HEAD the object.
     ///
     /// This ordering makes `quota_cap` a tight upper bound on CacheFs memory:
     /// - Zero bytes are held while waiting for quota (waiters only hold the
@@ -356,6 +371,7 @@ impl CacheFs {
         file_id: u64,
         full_range_opts: Options,
         quota: Arc<MemoryQuota>,
+        size_hint: Option<u64>,
     ) -> Result<Bytes> {
         let s3_fs = self.s3_fs.clone();
         let cache_miss = Arc::new(AtomicBool::new(false));
@@ -366,13 +382,13 @@ impl CacheFs {
             .cache
             .try_get_with(file_id, async move {
                 cache_miss_clone.store(true, atomic::Ordering::Relaxed);
-                // Reserve quota BEFORE downloading so waiters don't hold
-                // untracked bytes while retrying. S3 HEAD adds one round-trip;
-                // negligible next to the subsequent GET.
-                let size = s3_fs.size(file_id, opts_for_size).await?;
+                let size = match size_hint {
+                    Some(s) => s,
+                    None => s3_fs.size(file_id, opts_for_size).await?,
+                };
                 let guard = reserve_quota_async(&quota, size as usize).await?;
                 let bytes = s3_fs.read_file(file_id, opts_for_read).await?;
-                Ok::<_, Error>(Bytes::from_owner(GuardedFileOwner {
+                Ok::<_, Error>(Bytes::from_owner(FileWithQuota {
                     bytes,
                     _quota: guard,
                 }))
@@ -452,7 +468,13 @@ impl Dfs for CacheFs {
     /// Note: `CacheFs` will cache the whole object, even if `read_file` just
     /// read part of it.
     async fn read_file(&self, file_id: u64, opts: Options) -> Result<Bytes> {
-        self.read_file_inner(file_id, opts).await
+        self.read_file_inner(file_id, opts, None).await
+    }
+
+    /// Skips the internal HEAD by using the caller-supplied `file_size` for
+    /// quota reservation. See `read_file_with_quota` for the ordering.
+    async fn read_file_hinted(&self, file_id: u64, file_size: u64, opts: Options) -> Result<Bytes> {
+        self.read_file_inner(file_id, opts, Some(file_size)).await
     }
 
     async fn size(&self, file_id: u64, opts: Options) -> Result<u64> {
