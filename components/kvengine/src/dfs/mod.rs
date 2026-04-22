@@ -384,7 +384,7 @@ impl CacheFs {
         let s3_fs = self.s3_fs.clone();
         let cache_miss = Arc::new(AtomicBool::new(false));
         let cache_miss_clone = cache_miss.clone();
-        let opts_for_size = full_range_opts.clone();
+        let opts_for_size = full_range_opts;
         let opts_for_read = full_range_opts;
         let file = self
             .cache
