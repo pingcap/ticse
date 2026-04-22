@@ -272,9 +272,6 @@ impl AsRef<[u8]> for FileWithQuota {
 // Decorrelated exponential backoff tuning for CacheFs quota waits.
 const QUOTA_WAIT_BASE: Duration = Duration::from_millis(10);
 const QUOTA_WAIT_CAP: Duration = Duration::from_millis(200);
-// Default timeout when no caller-supplied value is available (tests, no-quota
-// path). Production cop-worker sets this from
-// `cop_cache_memory_quota_wait_timeout` config.
 const DEFAULT_QUOTA_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Clone)]
