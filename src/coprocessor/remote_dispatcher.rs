@@ -1035,11 +1035,7 @@ pub(crate) fn try_remote_db9_handler(
     remote_ctx: Option<RemoteContext>,
 ) -> Option<Box<dyn RequestHandler>> {
     let remote_ctx = remote_ctx?;
-    let start_ts = req_ctx.txn_start_ts.into_inner();
     let snap = snap.cloned()?;
-    let worker_addr = remote_ctx
-        .cop_worker_provider
-        .get(snap.get_keyspace_id(), start_ts)?;
     let keyspace_id = snap.get_keyspace_id();
     if db9.has_limit() {
         return None;
@@ -1096,7 +1092,6 @@ pub(crate) fn try_remote_db9_handler(
             ranges,
             req_ctx.bypass_locks.clone(),
             remote_ctx,
-            worker_addr,
             tag,
             req_ctx.deadline,
         )

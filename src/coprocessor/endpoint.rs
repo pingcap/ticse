@@ -4259,7 +4259,13 @@ mod tests {
         copr.set_remote_url(
             String::new(),
             "%%%invalid-db9-remote-uri%%%".to_owned(),
+            false,
+            false,
             0,
+            1,
+            Duration::from_millis(1),
+            Duration::from_millis(1),
+            Duration::from_millis(1),
             1,
             Duration::from_millis(1),
         );

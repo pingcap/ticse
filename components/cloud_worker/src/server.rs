@@ -658,13 +658,14 @@ async fn handle_remote_coprocessor_internal(
     accept_pb: bool,
 ) -> hyper::Result<hyper::Response<hyper::Body>> {
     REMOTE_COPR_PROCESSING_REQ_COUNTER.inc();
-    ctx.copr_inflight.fetch_add(1, Ordering::Relaxed);
+    let copr_inflight = Arc::clone(&ctx.copr_inflight);
+    copr_inflight.fetch_add(1, Ordering::Relaxed);
     defer! {
         REMOTE_COPR_PROCESSING_REQ_COUNTER.dec()
     }
     defer! {
         {
-            let _ = ctx.copr_inflight.fetch_sub(1, Ordering::Relaxed);
+            let _ = copr_inflight.fetch_sub(1, Ordering::Relaxed);
         }
     }
 
