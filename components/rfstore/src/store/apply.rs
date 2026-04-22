@@ -3444,6 +3444,7 @@ pub mod test_util {
         )
     }
 
+    #[cfg(feature = "testexport")]
     fn new_test_txn_file(start_ts: u64) -> TxnFile {
         TxnFile::new(
             kvengine::table::TxnFileId::new(1, 1, start_ts),
@@ -3477,6 +3478,7 @@ pub mod test_util {
     /// Test helper that verifies a stale txn-file result from the old
     /// applier generation is ignored after re-registration and does not touch
     /// the new generation's paused state or pending-file tracking.
+    #[cfg(feature = "testexport")]
     pub fn assert_stale_prepare_txn_file_result_is_ignored_after_registration() {
         let _guard = ScopedFailPoint::new("before_prepare_txn_file_worker", "return");
 
@@ -3596,6 +3598,7 @@ mod tests {
         engine.write(&mut wb, &[]);
     }
 
+    #[cfg(feature = "testexport")]
     fn new_test_txn_file(start_ts: u64) -> TxnFile {
         TxnFile::new(
             TxnFileId::new(1, 1, start_ts),
@@ -3880,6 +3883,7 @@ mod tests {
         assert!(queue.must_not_paused());
     }
 
+    #[cfg(feature = "testexport")]
     #[test]
     fn test_prepared_txn_file_queue_orders_and_consumes_by_log_index() {
         let mut queue = PreparedTxnFileQueue::default();
@@ -3901,6 +3905,7 @@ mod tests {
         assert_eq!(indexes, vec![11]);
     }
 
+    #[cfg(feature = "testexport")]
     #[test]
     fn test_handle_resume_txn_file_discards_stale_generation_by_exact_sequence() {
         let (test_engine, _applier_tx) = kvengine::test_engine::new_test_engine();

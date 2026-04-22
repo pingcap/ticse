@@ -1698,6 +1698,7 @@ fn test_is_merge_target_region_stale(
     mark_shutdown();
 }
 
+#[cfg(feature = "testexport")]
 #[rstest]
 #[case::mismatch(true)]
 #[case::correct(false)]

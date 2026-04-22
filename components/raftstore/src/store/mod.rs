@@ -15,7 +15,7 @@ mod region_snapshot;
 mod replication_mode;
 pub mod snap;
 mod txn_ext;
-mod worker;
+pub mod worker;
 
 pub use self::{
     config::Config,
@@ -35,6 +35,6 @@ pub use self::{
     util::{RegionReadProgress, RegionReadProgressRegistry},
     worker::{
         FlowStatistics, FlowStatsReporter, ReadStats, SplitConfig, SplitConfigManager, WriteStats,
-        metrics as worker_metrics, metrics::TLS_LOCAL_READ_METRICS,
+        metrics as worker_metrics, metrics::TLS_LOCAL_READ_METRICS, split_config, split_controller,
     },
 };

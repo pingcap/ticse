@@ -5021,6 +5021,7 @@ mod tests {
         ingest_files
     }
 
+    #[cfg(feature = "testexport")]
     fn new_test_txn_file(start_ts: u64) -> TxnFile {
         TxnFile::new(
             TxnFileId::new(1, 1, start_ts),
@@ -5052,6 +5053,7 @@ mod tests {
         assert!(matches!(err, Error::KeyNotInRegion(_, _)));
     }
 
+    #[cfg(feature = "testexport")]
     #[test]
     fn test_build_prepared_msg_for_replication_preserves_apply_generation() {
         let (engines, _tmp_dir) = crate::store::tests::new_test_engines();

@@ -869,6 +869,52 @@ fn request_timeout_for_split_regions(keys_count: usize) -> Duration {
         .max(Duration::from_secs(REQUEST_TIMEOUT))
 }
 
+// Record the coprocessor details for region level.
+#[derive(Clone, Debug, Default)]
+pub struct RegionWriteCfCopDetail {
+    // How many times the `next` is called when handling cop request
+    pub next: usize,
+    // How many times the `prev` is called when handling cop request
+    pub prev: usize,
+    // How many keys that's visible to user
+    pub processed_keys: usize,
+}
+
+impl RegionWriteCfCopDetail {
+    pub fn new(next: usize, prev: usize, processed_keys: usize) -> Self {
+        Self {
+            next,
+            prev,
+            processed_keys,
+        }
+    }
+
+    pub fn add(&mut self, other: &RegionWriteCfCopDetail) {
+        self.next += other.next;
+        self.prev += other.prev;
+        self.processed_keys += other.processed_keys;
+    }
+
+    pub fn sub(&self, other: &RegionWriteCfCopDetail) -> Self {
+        Self::new(
+            self.next - other.next,
+            self.prev - other.prev,
+            self.processed_keys - other.processed_keys,
+        )
+    }
+
+    #[inline]
+    pub fn iterated_count(&self) -> usize {
+        self.next + self.prev
+    }
+
+    #[inline]
+    pub fn mvcc_amplification(&self) -> f64 {
+        // Sometimes, processed_keys is 0 even (next + prev) is pretty high
+        self.iterated_count() as f64 / (self.processed_keys as f64 + 1.0)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

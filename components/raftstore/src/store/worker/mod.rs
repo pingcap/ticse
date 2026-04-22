@@ -2,8 +2,8 @@
 
 pub mod metrics;
 mod pd;
-mod split_config;
-mod split_controller;
+pub mod split_config;
+pub mod split_controller;
 
 pub use self::{
     pd::{FlowStatistics, FlowStatsReporter},
