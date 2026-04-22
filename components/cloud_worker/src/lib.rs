@@ -933,9 +933,8 @@ impl Default for Config {
             cop_addr: String::from("0.0.0.0:9500"),
             // CacheFs is the only large resident memory consumer on cop worker.
             // Default: cache-size 50% of pod memory (moka weight cap),
-            // memory-limit 65% of pod memory (hard RSS budget covering the
-            // cache plus evicted-but-held bytes). Remaining 35% leaves room
-            // for gRPC response buffers, jemalloc overhead, and runtime.
+            // strict-memory-limit 65% of pod memory (hard RSS budget including
+            // evicted-but-held bytes). Remaining 35% for gRPC, jemalloc, runtime.
             cop_cache_size: AbsoluteOrPercentSize::Percent(50.0),
             cop_cache_strict_memory_limit: AbsoluteOrPercentSize::Percent(65.0),
             cop_block_cache_size: ReadableSize::default(),
