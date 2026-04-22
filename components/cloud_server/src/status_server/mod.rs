@@ -3473,6 +3473,16 @@ async fn check_follower_available_space(
     while let Some(res) = join_set.join_next().await {
         match res {
             Ok(Ok((store_id, stats))) => {
+                if !has_valid_store_space_stats(stats) {
+                    // A store can briefly return default zero stats after PD leader
+                    // switch or before a fresh store heartbeat repopulates PD.
+                    // Return not leader to make caller retry.
+                    return Err(make_errpb_not_leader(
+                        region_id,
+                        None,
+                        format!("store {} stats not ready", store_id),
+                    ));
+                }
                 if is_store_low_space(stats, low_space_threshold) {
                     disk_full_stores.push(store_id);
                     disk_full_stores_available_size.push(ReadableSize(stats.available).as_mb_f64());
@@ -3508,6 +3518,10 @@ async fn check_follower_available_space(
             ),
         ))
     }
+}
+
+fn has_valid_store_space_stats(stats: StoreStatsLite) -> bool {
+    stats.capacity > 0
 }
 
 fn is_store_low_space(stats: StoreStatsLite, low_space_threshold: AbsoluteOrPercentSize) -> bool {
@@ -3666,7 +3680,7 @@ fn get_first_path_segment(path: &str) -> &str {
 mod tests {
     use hyper::{Body, Request, header::CONTENT_TYPE};
 
-    use super::get_first_path_segment;
+    use super::{StoreStatsLite, get_first_path_segment, has_valid_store_space_stats};
     use crate::StatusServer;
 
     #[test]
@@ -3746,5 +3760,19 @@ mod tests {
             resp.headers().get("Content-Disposition").unwrap(),
             "attachment; filename=\"profile.svg\""
         );
+    }
+
+    #[test]
+    fn test_has_valid_store_space_stats() {
+        assert!(!has_valid_store_space_stats(StoreStatsLite {
+            update_time_secs: 1,
+            capacity: 0,
+            available: 0,
+        }));
+        assert!(has_valid_store_space_stats(StoreStatsLite {
+            update_time_secs: 1,
+            capacity: 1024,
+            available: 0,
+        }));
     }
 }

@@ -1431,6 +1431,16 @@ impl PdRunner {
                 self.store_stat.engine_last_available_size,
             )
         };
+        if capacity == 0 {
+            warn!(
+                "skip store heartbeat because disk capacity is unavailable";
+                "store_id" => stats.get_store_id(),
+                "available" => available,
+                "used_size" => used_size,
+                "has_store_info" => store_info.is_some(),
+            );
+            return;
+        }
         if available == 0 {
             warn!("no available space");
         }
