@@ -203,11 +203,11 @@ fn start_server(
     // CacheFs is only used for remote coprocessor.
     let cache_fs = {
         let cache_size = config.cop_cache_size.as_memory_size();
-        let memory_limit = config.cop_cache_strict_memory_limit.as_memory_size();
-        let quota = Arc::new(MemoryQuota::new(memory_limit as usize));
+        let strict_memory_limit = config.cop_cache_strict_memory_limit.as_memory_size();
+        let quota = Arc::new(MemoryQuota::new(strict_memory_limit as usize));
         info!("cop-worker cachefs memory limit";
             "cache_size" => cache_size,
-            "memory_limit" => memory_limit,
+            "strict_memory_limit" => strict_memory_limit,
         );
         Arc::new(kvengine::dfs::CacheFs::new_with_quota(
             cache_size,
@@ -1007,11 +1007,11 @@ impl Config {
         self.write_sst_limiter.validate()?;
         self.native_br.validate()?;
         let cache_size = self.cop_cache_size.as_memory_size();
-        let memory_limit = self.cop_cache_strict_memory_limit.as_memory_size();
-        if memory_limit < cache_size {
+        let strict_memory_limit = self.cop_cache_strict_memory_limit.as_memory_size();
+        if strict_memory_limit < cache_size {
             return Err(format!(
                 "cop-cache-strict-memory-limit ({}) must be >= cop-cache-size ({})",
-                memory_limit, cache_size
+                strict_memory_limit, cache_size
             )
             .into());
         }
