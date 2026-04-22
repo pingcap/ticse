@@ -68,8 +68,8 @@ impl From<table::Error> for Error {
 impl From<dfs::Error> for Error {
     fn from(e: dfs::Error) -> Self {
         // Preserve memory-pressure semantics: the cop-worker DAG path surfaces
-        // `MemoryLimitExceeded` as `ServerIsBusy` (TiDB retries), while a
-        // generic `DfsError` becomes a 500 that TiDB does not reliably retry.
+        // `MemoryLimitExceeded` as HTTP 503 (TiKV retries), while a generic
+        // `DfsError` becomes a 500 that TiKV does not reliably retry.
         match e {
             dfs::Error::MemoryQuotaWaitTimeout { requested_size, .. } => {
                 Error::MemoryLimitExceeded(requested_size)

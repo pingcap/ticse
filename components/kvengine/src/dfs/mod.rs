@@ -278,13 +278,14 @@ const DEFAULT_QUOTA_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
 pub struct CacheFs {
     cache: moka::future::Cache<u64, Bytes>,
     s3_fs: Arc<S3Fs>,
-    /// When set, every cache insert reserves bytes via this quota. Allocation
-    /// failures trigger a short decorrelated-backoff wait; on timeout the
-    /// read returns `Error::MemoryQuotaWaitTimeout` which the cop-worker
-    /// handler maps to a retryable `ServerIsBusy`.
+    /// When set, every cache insert reserves bytes via this memory limit.
+    /// Allocation failures trigger a short decorrelated-backoff wait; on
+    /// timeout the read returns `Error::MemoryQuotaWaitTimeout` which the
+    /// cop-worker handler maps to HTTP 503 so TiKV retries elsewhere.
     quota: Option<Arc<MemoryQuota>>,
-    /// How long a single download waits for quota to free before giving up.
-    /// See `cop_cache_memory_limit_wait_timeout` in `cloud_worker::Config`.
+    /// How long a single download waits for the memory limit to free before
+    /// giving up. See `cop_cache_memory_quota_wait_timeout` in
+    /// `cloud_worker::Config`.
     quota_wait_timeout: Duration,
 }
 

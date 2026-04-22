@@ -1553,8 +1553,8 @@ impl FileMeta {
     /// VectorIndex / EncryptionDict); callers should fall back to
     /// `read_file` in that case. L1+ SST / Columnar / Blob:
     /// `table_meta_off` is the body length, which undercounts the meta
-    /// section + footer by a few KB — acceptable against a GB-scale quota
-    /// budget.
+    /// section + footer by a few KB — acceptable against a GB-scale memory
+    /// limit budget.
     pub fn size_hint_for_download(&self) -> Option<u64> {
         if self.is_l0_sst_with_size() {
             Some(self.l0_size as u64)
