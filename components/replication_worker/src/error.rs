@@ -26,6 +26,8 @@ pub enum Error {
     RfEngineError(#[from] rfengine::Error),
     #[error("store timeout {0}")]
     StoreTimeout(String),
+    #[error("pd timeout {0}")]
+    PdTimeout(String),
     #[error(transparent)]
     TiCdcError(#[from] TiCdcError),
     #[error("request TiCDC timeout")]

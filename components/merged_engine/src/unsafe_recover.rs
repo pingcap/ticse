@@ -157,9 +157,9 @@ impl MergedEngine {
         self.manifest
             .update_region_progresses(&self.region_progresses);
         if !raft_wb.is_empty() {
-            self.raft.write(raft_wb)?;
+            self.raft.write(raft_wb).expect("raft write");
         }
-        self.manifest.persist()?;
+        self.manifest.persist().expect("persist manifest");
         Ok(destroyed_regions)
     }
 

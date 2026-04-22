@@ -1613,7 +1613,7 @@ impl MergedEngine {
         let progress = self.region_progresses.get_mut(&updated_region).unwrap();
         let low = progress.synced_index.max(RAFT_INIT_LOG_INDEX) + 1;
         let high: u64 = progress.commit_index() + 1;
-        debug!("{} sync_merged: [{}, {})", tag, low, high);
+        info!("{} sync_merged: [{}, {})", tag, low, high);
         if low >= high {
             return Ok(SyncRegionResult::Finished);
         }
@@ -1654,6 +1654,7 @@ impl MergedEngine {
             };
             let mut entry = raft_log.to_entry();
             let mut preprocess_cmd = update_entry(&mut entry, merged_store_id);
+            let is_preprocess_cmd = preprocess_cmd.is_some();
             let mut admin_req = preprocess_cmd
                 .as_mut()
                 .and_then(|req| req.has_admin_request().then(|| req.take_admin_request()));
@@ -1689,9 +1690,11 @@ impl MergedEngine {
                 }
                 PreprocessResult::Rejected { reason, report_err } => {
                     warn!("{} preprocess committed entry rejected", tag; "reason" => ?reason, "err" => ?report_err);
-                    // clear rejected command.
-                    admin_req = None;
-                    entry.set_data(Bytes::new());
+                    if is_preprocess_cmd {
+                        // clear rejected command.
+                        admin_req = None;
+                        entry.set_data(Bytes::new());
+                    }
                     false
                 }
             };
@@ -2237,6 +2240,9 @@ impl MergedEngine {
         );
         progress.update_commit_index(bootstrap.raft_state.get_commit());
         self.newly_bootstrapped_regions.push(region_id);
+
+        info!("{} install_installable_region_bootstrap", bootstrap.shard_meta.tag();
+            "bootstrap" => ?bootstrap, "progress" => ?progress);
         Ok(Some(bootstrap.shard_meta))
     }
 }
@@ -2364,8 +2370,8 @@ fn update_peer_state_without_engine_meta(
     }
 }
 
-// Update the entry if needed and return RaftCmdRequest for further processing
-// if the entry is normal command.
+// Update the entry if needed and return RaftCmdRequest for further
+// pre-processing if the entry is normal command.
 // Note: Change `get_affect_memtable` if the logic here is changed.
 fn update_entry(entry: &mut Entry, merged_store_id: u64) -> Option<RaftCmdRequest> {
     if entry.get_entry_type() != raft_proto::eraftpb::EntryType::EntryNormal {

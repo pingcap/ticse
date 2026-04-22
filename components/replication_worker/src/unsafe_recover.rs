@@ -1,5 +1,9 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
+use std::time::Duration;
+
+use pd_client::PdClient;
+
 use super::*;
 use crate::{Error, Result, UnsafeRecoverClearTarget, wal::SkippedStores};
 
@@ -137,36 +141,16 @@ impl ReplicationWorker {
         let skip_store_addr_keywords = self.config.skip_store_addr_keywords.clone();
         let include_only_store_addr_keywords = self.config.include_only_store_addr_keywords.clone();
         let refresh_interval = self.config.wal.min_target_time_span.0;
-        self.runtime.block_on(async move {
-            let mut skipped_stores = SkippedStores::new(
-                pd.clone(),
+        let timeout = self.config.unsafe_recover_clear_pd_precheck_timeout.0;
+        self.runtime
+            .block_on(precheck_unsafe_recover_clear_upstream_stores_with_timeout(
+                pd,
                 skip_store_addr_keywords,
                 include_only_store_addr_keywords,
                 refresh_interval,
-            );
-            skipped_stores.refresh().await?;
-
-            for &region_id in requested_regions {
-                let Some(region) = pd.get_region_by_id(region_id).await? else {
-                    continue;
-                };
-                let mut offending_store_ids = region
-                    .get_peers()
-                    .iter()
-                    .map(|peer| peer.get_store_id())
-                    .filter(|store_id| !skipped_stores.contains(*store_id))
-                    .collect::<Vec<_>>();
-                offending_store_ids.sort_unstable();
-                offending_store_ids.dedup();
-                if !offending_store_ids.is_empty() {
-                    return Err(Error::UnsafeRecoverClearRejected(format!(
-                        "region {region_id} still has an upstream peer on non-skipped stores {:?}",
-                        offending_store_ids,
-                    )));
-                }
-            }
-            Ok(())
-        })
+                requested_regions,
+                timeout,
+            ))
     }
 
     fn cleanup_unsafe_recover_cdc_region(&mut self, region_id: u64) {
@@ -177,6 +161,144 @@ impl ReplicationWorker {
             self.remove_stale_delegate(tag, region_id, error);
         } else {
             self.remove_region(region_id);
+        }
+    }
+}
+
+async fn precheck_unsafe_recover_clear_upstream_stores_impl(
+    pd: std::sync::Arc<dyn PdClient>,
+    skip_store_addr_keywords: Vec<String>,
+    include_only_store_addr_keywords: Vec<String>,
+    refresh_interval: Duration,
+    requested_regions: &[u64],
+) -> Result<()> {
+    let mut skipped_stores = SkippedStores::new(
+        pd.clone(),
+        skip_store_addr_keywords,
+        include_only_store_addr_keywords,
+        refresh_interval,
+    );
+    skipped_stores.refresh().await?;
+
+    for &region_id in requested_regions {
+        let Some(region) = pd.get_region_by_id(region_id).await? else {
+            continue;
+        };
+        let mut offending_store_ids = region
+            .get_peers()
+            .iter()
+            .map(|peer| peer.get_store_id())
+            .filter(|store_id| !skipped_stores.contains(*store_id))
+            .collect::<Vec<_>>();
+        offending_store_ids.sort_unstable();
+        offending_store_ids.dedup();
+        if !offending_store_ids.is_empty() {
+            return Err(Error::UnsafeRecoverClearRejected(format!(
+                "region {region_id} still has an upstream peer on non-skipped stores {:?}",
+                offending_store_ids,
+            )));
+        }
+    }
+    Ok(())
+}
+
+async fn precheck_unsafe_recover_clear_upstream_stores_with_timeout(
+    pd: std::sync::Arc<dyn PdClient>,
+    skip_store_addr_keywords: Vec<String>,
+    include_only_store_addr_keywords: Vec<String>,
+    refresh_interval: Duration,
+    requested_regions: &[u64],
+    timeout: Duration,
+) -> Result<()> {
+    tokio::time::timeout(
+        timeout,
+        precheck_unsafe_recover_clear_upstream_stores_impl(
+            pd,
+            skip_store_addr_keywords,
+            include_only_store_addr_keywords,
+            refresh_interval,
+            requested_regions,
+        ),
+    )
+    .await
+    .map_err(|_| {
+        Error::PdTimeout(format!(
+            "unsafe recover clear upstream PD precheck timed out after {timeout:?}",
+        ))
+    })?
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{sync::Arc, time::Duration};
+
+    use async_trait::async_trait;
+    use futures::{FutureExt, future::pending};
+    use kvproto::metapb;
+    use pd_client::{PdClient, PdFuture};
+    use security::GetSecurityManager;
+
+    use super::*;
+
+    fn new_store(store_id: u64, addr: &str) -> metapb::Store {
+        let mut store = metapb::Store::default();
+        store.set_id(store_id);
+        store.set_address(addr.to_string());
+        store
+    }
+
+    struct PendingStoreListPdClient;
+
+    impl GetSecurityManager for PendingStoreListPdClient {}
+
+    #[async_trait]
+    impl PdClient for PendingStoreListPdClient {
+        fn get_all_stores_async(&self, _: bool) -> PdFuture<Vec<metapb::Store>> {
+            pending::<pd_client::Result<Vec<metapb::Store>>>().boxed()
+        }
+    }
+
+    struct PendingRegionLookupPdClient;
+
+    impl GetSecurityManager for PendingRegionLookupPdClient {}
+
+    #[async_trait]
+    impl PdClient for PendingRegionLookupPdClient {
+        fn get_all_stores_async(&self, _: bool) -> PdFuture<Vec<metapb::Store>> {
+            futures::future::ready(Ok(vec![new_store(1, "included-store-1")])).boxed()
+        }
+
+        fn get_region_by_id(&self, _: u64) -> PdFuture<Option<metapb::Region>> {
+            pending::<pd_client::Result<Option<metapb::Region>>>().boxed()
+        }
+    }
+
+    #[tokio::test]
+    async fn test_unsafe_recover_clear_precheck_timeout() {
+        let cases: Vec<(&str, Arc<dyn PdClient>)> = vec![
+            (
+                "refreshing skipped stores",
+                Arc::new(PendingStoreListPdClient),
+            ),
+            ("loading regions", Arc::new(PendingRegionLookupPdClient)),
+        ];
+
+        for (case_name, pd_client) in cases {
+            let err = precheck_unsafe_recover_clear_upstream_stores_with_timeout(
+                pd_client,
+                vec![],
+                vec!["included-store".to_string()],
+                Duration::from_secs(1),
+                &[1],
+                Duration::from_millis(10),
+            )
+            .await
+            .unwrap_err();
+
+            assert!(
+                matches!(err, Error::PdTimeout(ref message) if message.contains("unsafe recover clear upstream PD precheck timed out")),
+                "case {case_name} returned unexpected error: {err:?}",
+            );
         }
     }
 }

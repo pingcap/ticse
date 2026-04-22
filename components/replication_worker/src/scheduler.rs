@@ -500,6 +500,13 @@ impl ReplicationScheduler {
             Ok(region_ids) => {
                 unsafe_recover_clear_response(StatusCode::OK, dry_run, true, Some(region_ids), None)
             }
+            Err(Error::PdTimeout(reason)) => unsafe_recover_clear_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                dry_run,
+                false,
+                None,
+                Some(reason),
+            ),
             Err(Error::UnsafeRecoverClearNotFound(reason)) => unsafe_recover_clear_response(
                 StatusCode::NOT_FOUND,
                 dry_run,
@@ -961,6 +968,34 @@ mod tests {
         assert!(body["success"].as_bool().unwrap());
         assert!(body["dry_run"].as_bool().unwrap());
         assert_eq!(body["region_ids"], serde_json::json!([1]));
+    }
+
+    #[tokio::test]
+    async fn test_unsafe_recover_clear_pd_timeout_returns_service_unavailable() {
+        let (sender, receiver) = tikv_util::mpsc::unbounded();
+        std::thread::spawn(move || {
+            while let Ok(msg) = receiver.recv() {
+                if let CdcMsg::UnsafeRecoverClear { cb, .. } = msg {
+                    cb(Err(Error::PdTimeout("timeout".to_string())));
+                }
+            }
+        });
+        let worker = ReplicationScheduler::new(
+            sender,
+            Arc::new(dashmap::DashMap::new()),
+            Arc::new(HttpClient::Http(hyper::Client::new())),
+            ForceStop::default(),
+        );
+        let req = request::Builder::new()
+            .method(Method::POST)
+            .uri("/cdc/unsafe_recover/clear?region_id=1")
+            .body(Body::empty())
+            .unwrap();
+        let resp = worker.handle_http_request(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = read_json(resp).await;
+        assert!(!body["success"].as_bool().unwrap());
+        assert_eq!(body["reason"], "timeout");
     }
 
     #[tokio::test]

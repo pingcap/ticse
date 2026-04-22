@@ -418,6 +418,10 @@
   resolve local target regions, precheck upstream skipped stores, validate
   merged-engine dependencies, optionally stop at `dry_run`, flush the apply
   observer, execute the destroy path, then remove CDC delegates/caches.
+- The upstream skipped-store precheck still runs on the worker main loop, but
+  it is bounded by `unsafe_recover_clear_pd_precheck_timeout`. A timeout is
+  treated as an infrastructure failure for the admin request rather than as an
+  operator-input rejection.
 - `region_id` only succeeds for a live local replay region. `keyspace_id`
   resolves all live local replay regions in the keyspace and sorts them for a
   deterministic operator-visible result.
