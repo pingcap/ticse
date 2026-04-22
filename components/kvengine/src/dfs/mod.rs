@@ -68,8 +68,12 @@ pub trait Dfs: Any + Sync + Send {
     /// that reserve memory (e.g. `CacheFs`) can skip an internal HEAD
     /// round-trip before the GET. Impls that do not benefit from the hint
     /// should leave the default, which delegates to `read_file`.
-    async fn read_file_hinted(&self, file_id: u64, file_size: u64, opts: Options) -> Result<Bytes> {
-        let _ = file_size;
+    async fn read_file_hinted(
+        &self,
+        file_id: u64,
+        _file_size: u64,
+        opts: Options,
+    ) -> Result<Bytes> {
         self.read_file(file_id, opts).await
     }
 
