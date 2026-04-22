@@ -3736,6 +3736,48 @@ fn extended_math_functions_match_server_semantics() {
 
 #[cfg(test)]
 #[test]
+fn math_domain_errors_match_db9_local_contract() {
+    let sqrt_err = eval_sqrt_function("sqrt", vec![StoredValue::Float64(-1.0)]).unwrap_err();
+    assert!(
+        sqrt_err
+            .to_string()
+            .contains("cannot take square root of a negative number")
+    );
+
+    let ln_err = eval_ln_function("ln", vec![StoredValue::Float64(-1.0)]).unwrap_err();
+    assert!(
+        ln_err
+            .to_string()
+            .contains("cannot take logarithm of a negative number")
+    );
+
+    let log10_err = eval_log10_function("log10", vec![StoredValue::Float64(0.0)]).unwrap_err();
+    assert!(
+        log10_err
+            .to_string()
+            .contains("cannot take logarithm of zero")
+    );
+
+    let asin_err = eval_asin_function("asin", vec![StoredValue::Float64(2.0)]).unwrap_err();
+    assert!(asin_err.to_string().contains("input is out of range"));
+
+    let acos_err = eval_acos_function("acos", vec![StoredValue::Float64(-2.0)]).unwrap_err();
+    assert!(acos_err.to_string().contains("input is out of range"));
+
+    let exp_numeric_err = eval_exp_function(
+        "exp",
+        vec![StoredValue::Numeric(parse_stored_decimal("1000").unwrap())],
+    )
+    .unwrap_err();
+    assert!(
+        exp_numeric_err
+            .to_string()
+            .contains("value overflows numeric format")
+    );
+}
+
+#[cfg(test)]
+#[test]
 fn between_uses_three_valued_logic() {
     assert_eq!(
         eval_between_function(
@@ -4854,14 +4896,12 @@ fn eval_function_call(
             _ => Ok(StoredValue::Null),
         }),
         "trunc" | "truncate" => eval_trunc_function(&function_name, args),
-        "sqrt" => eval_float64_unary_math_function(&function_name, args, |value| value.sqrt()),
+        "sqrt" => eval_sqrt_function(&function_name, args),
         "cbrt" => eval_float64_unary_math_function(&function_name, args, pg_like_cbrt),
         "power" | "pow" => eval_power_function(&function_name, args),
-        "exp" => eval_float64_unary_math_function(&function_name, args, |value| value.exp()),
-        "ln" => eval_float64_unary_math_function(&function_name, args, |value| value.ln()),
-        "log" | "log10" => {
-            eval_float64_unary_math_function(&function_name, args, |value| value.log10())
-        }
+        "exp" => eval_exp_function(&function_name, args),
+        "ln" => eval_ln_function(&function_name, args),
+        "log" | "log10" => eval_log10_function(&function_name, args),
         "mod" => eval_mod_function(&function_name, args),
         "sign" => eval_sign_function(&function_name, args),
         "degrees" => {
@@ -4873,8 +4913,8 @@ fn eval_function_call(
         "sin" => eval_float64_unary_math_function(&function_name, args, |value| value.sin()),
         "cos" => eval_float64_unary_math_function(&function_name, args, |value| value.cos()),
         "tan" => eval_float64_unary_math_function(&function_name, args, |value| value.tan()),
-        "asin" => eval_float64_unary_math_function(&function_name, args, |value| value.asin()),
-        "acos" => eval_float64_unary_math_function(&function_name, args, |value| value.acos()),
+        "asin" => eval_asin_function(&function_name, args),
+        "acos" => eval_acos_function(&function_name, args),
         "atan" => eval_float64_unary_math_function(&function_name, args, |value| value.atan()),
         "atan2" => eval_atan2_function(&function_name, args),
         "hashtext" => eval_hashtext_function(&function_name, args),
