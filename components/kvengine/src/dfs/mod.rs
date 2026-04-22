@@ -326,12 +326,17 @@ impl CacheFs {
             end_off: None,
         };
 
-        let file = match &self.quota {
-            None => self.read_file_legacy(file_id, full_range_opts).await?,
-            Some(quota) => {
-                self.read_file_with_quota(file_id, full_range_opts, quota.clone(), size_hint)
+        // Quota path requires a size_hint (we must reserve before downloading).
+        // When the caller can't provide one (Schema / VectorIndex /
+        // EncryptionDict), fall back to the legacy path. These file types are
+        // low-volume and off the hot path, so skipping quota accounting for
+        // them has negligible impact on the total memory budget.
+        let file = match (&self.quota, size_hint) {
+            (Some(quota), Some(size)) => {
+                self.read_file_with_quota(file_id, full_range_opts, quota.clone(), size)
                     .await?
             }
+            _ => self.read_file_legacy(file_id, full_range_opts).await?,
         };
 
         if let Some(end_off) = opts.end_off {
@@ -355,7 +360,12 @@ impl CacheFs {
             .await
             .map_err(|e| e.as_ref().clone())?;
         if cache_miss.load(atomic::Ordering::Acquire) {
+            // In case the CacheFS exceeds its capacity, we explicitly sync it
+            // when a new entry is added.
             self.cache.sync();
+            // Report after sync so pending evictions are applied and
+            // weighted_size is accurate.
+            KVENGINE_CACHEFS_USAGE_GAUGE.set(self.cache.weighted_size() as i64);
             KVENGINE_CACHEFS_REQ_COUNTER_VEC
                 .with_label_values(&["miss"])
                 .inc();
@@ -372,8 +382,9 @@ impl CacheFs {
     /// Uses moka's `try_get_with` for concurrent-init dedup (only one task
     /// runs the init per file_id; others await its result). Inside the init
     /// callback we reserve from the quota BEFORE downloading, then GET the
-    /// bytes. If size_hint is provided, use it directly; otherwise HEAD the
-    /// object to get the size.
+    /// bytes. The caller must supply the file size — when unavailable,
+    /// `read_file_inner` routes to the legacy path instead of calling HEAD
+    /// here.
     ///
     /// This ordering makes `quota_cap` a tight upper bound on CacheFs memory:
     /// - Zero bytes are held while waiting for quota (waiters only hold the
@@ -385,29 +396,17 @@ impl CacheFs {
         file_id: u64,
         full_range_opts: Options,
         quota: Arc<MemoryQuota>,
-        size_hint: Option<u64>,
+        file_size: u64,
     ) -> Result<Bytes> {
         let s3_fs = self.s3_fs.clone();
         let cache_miss = Arc::new(AtomicBool::new(false));
         let cache_miss_clone = cache_miss.clone();
-        let opts_for_size = full_range_opts;
         let opts_for_read = full_range_opts;
         let wait_timeout = self.quota_wait_timeout;
         let file = self
             .cache
             .try_get_with(file_id, async move {
                 cache_miss_clone.store(true, atomic::Ordering::Relaxed);
-                let file_size = match size_hint {
-                    Some(size) => size,
-                    // Fallback HEAD request only fires for files whose size is
-                    // not carried in FileMeta (Schema / VectorIndex /
-                    // EncryptionDict). These are off the hot path: Schema is
-                    // cached in a local DashMap (hit on subsequent reads), and
-                    // VectorIndex / EncryptionDict are rarely accessed. Hot
-                    // paths (SST / Columnar / Blob) always supply a size_hint
-                    // and skip this branch.
-                    None => s3_fs.size(file_id, opts_for_size).await?,
-                };
                 let guard = reserve_quota_async(&quota, file_size as usize, wait_timeout).await?;
                 let bytes = s3_fs.read_file(file_id, opts_for_read).await?;
                 Ok::<_, Error>(Bytes::from_owner(FileWithQuota {
@@ -418,7 +417,11 @@ impl CacheFs {
             .await
             .map_err(|e| e.as_ref().clone())?;
         if cache_miss.load(atomic::Ordering::Acquire) {
+            // In case the CacheFS exceeds its capacity, we explicitly sync it
+            // when a new entry is added.
             self.cache.sync();
+            // Report after sync so pending evictions are applied and
+            // weighted_size is accurate.
             KVENGINE_CACHEFS_USAGE_GAUGE.set(self.cache.weighted_size() as i64);
             KVENGINE_CACHEFS_REQ_COUNTER_VEC
                 .with_label_values(&["miss"])
