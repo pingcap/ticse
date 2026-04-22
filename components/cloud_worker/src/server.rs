@@ -550,24 +550,10 @@ async fn handle_remote_coprocessor_internal(
     if let Err(err) = result {
         error!("{} remote coprocessor failed, error {:?}", tag, err);
         // CacheFs memory quota wait timeouts surface as `Error::Other(String)`
-        // after passing through the coprocessor / iterator layers. Detect and
-        // repackage as a retryable `ServerIsBusy` region error so TiKV retries
-        // to another worker or region replica.
+        // after passing through the coprocessor / iterator layers. Repackage as
+        // a retryable `ServerIsBusy` region error so TiKV retries elsewhere.
         if is_memory_quota_timeout_err(&err) {
-            let msg = format!("{}", err);
-            let mut busy = kvproto::errorpb::ServerIsBusy::default();
-            busy.set_reason(msg.clone());
-            let mut errpb = kvproto::errorpb::Error::default();
-            errpb.set_message(msg);
-            errpb.set_server_is_busy(busy);
-            let mut cop_resp = kvproto::coprocessor::Response::default();
-            cop_resp.set_region_error(errpb);
-            let body = hyper::Body::from(cop_resp.write_to_bytes().unwrap());
-            return Ok(hyper::Response::builder()
-                .status(http::StatusCode::SERVICE_UNAVAILABLE)
-                .header(CONTENT_TYPE, CONTENT_TYPE_PROTOBUF)
-                .body(body)
-                .unwrap());
+            return Ok(make_server_is_busy_response(format!("{}", err)));
         }
         if accept_pb {
             let cop_resp = tikv::coprocessor::make_error_response(err);
@@ -640,10 +626,27 @@ async fn handle_remote_coprocessor_internal(
 
 // Detect CacheFs MemoryQuota wait timeouts that have lost their typed
 // variant after passing through coprocessor / iterator layers as
-// `Error::Other(String)`.
+// `Error::Other(String)`. This is a temporary workaround; the proper fix is
+// to add a typed `MemoryQuotaTimeout` variant to `dfs::Error`.
 fn is_memory_quota_timeout_err<E: std::fmt::Display>(err: &E) -> bool {
     let s = format!("{}", err);
     s.contains("memory quota wait timeout")
+}
+
+fn make_server_is_busy_response(msg: String) -> hyper::Response<hyper::Body> {
+    let mut busy = kvproto::errorpb::ServerIsBusy::default();
+    busy.set_reason(msg.clone());
+    let mut errpb = kvproto::errorpb::Error::default();
+    errpb.set_message(msg);
+    errpb.set_server_is_busy(busy);
+    let mut cop_resp = kvproto::coprocessor::Response::default();
+    cop_resp.set_region_error(errpb);
+    let body = hyper::Body::from(cop_resp.write_to_bytes().unwrap());
+    hyper::Response::builder()
+        .status(http::StatusCode::SERVICE_UNAVAILABLE)
+        .header(CONTENT_TYPE, CONTENT_TYPE_PROTOBUF)
+        .body(body)
+        .unwrap()
 }
 
 fn get_dfs_remote_cache_addr(parts: &http::request::Parts) -> Option<&str> {
