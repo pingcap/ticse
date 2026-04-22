@@ -1001,7 +1001,7 @@ impl Config {
         }
     }
 
-    pub fn validate(&self) -> Result<(), Box<dyn std::error::Error>> {
+    pub fn validate(&mut self) -> Result<(), Box<dyn std::error::Error>> {
         self.coprocessor_limiter.validate()?;
         self.compaction_limiter.validate()?;
         self.write_sst_limiter.validate()?;
@@ -1009,11 +1009,16 @@ impl Config {
         let cache_size = self.cop_cache_size.as_memory_size();
         let strict_memory_limit = self.cop_cache_strict_memory_limit.as_memory_size();
         if strict_memory_limit < cache_size {
-            return Err(format!(
-                "cop-cache-strict-memory-limit ({}) must be >= cop-cache-size ({})",
+            // Raise to cop-cache-size and warn instead of rejecting startup.
+            // This keeps upgrades safe when the existing cop-cache-size is
+            // above the new cop-cache-strict-memory-limit default (65%).
+            warn!(
+                "cop-cache-strict-memory-limit ({}) < cop-cache-size ({}); \
+                 raising strict limit to match cache size. \
+                 Set cop-cache-strict-memory-limit explicitly to silence this.",
                 strict_memory_limit, cache_size
-            )
-            .into());
+            );
+            self.cop_cache_strict_memory_limit = self.cop_cache_size;
         }
         Ok(())
     }
@@ -1078,7 +1083,7 @@ mod tests {
             cop-cache-size = "8GiB"
             cop-cache-strict-memory-limit = "10GiB"
         "#;
-        let cfg: Config = toml::from_str(toml).unwrap();
+        let mut cfg: Config = toml::from_str(toml).unwrap();
         assert_eq!(cfg.cop_cache_size.as_memory_size(), ReadableSize::gb(8).0);
         assert_eq!(
             cfg.cop_cache_strict_memory_limit.as_memory_size(),
@@ -1088,12 +1093,33 @@ mod tests {
     }
 
     #[test]
-    fn test_cop_cache_strict_memory_limit_below_cache_size_rejected() {
+    fn test_cop_cache_strict_memory_limit_below_cache_size_clamped() {
+        // Upgrade-safety: a legacy config with a large cop-cache-size and a
+        // missing (or too small) cop-cache-strict-memory-limit must start,
+        // with the strict limit auto-raised to cop-cache-size.
         let toml = r#"
             cop-cache-size = "10GiB"
             cop-cache-strict-memory-limit = "8GiB"
         "#;
-        let cfg: Config = toml::from_str(toml).unwrap();
-        assert!(cfg.validate().is_err());
+        let mut cfg: Config = toml::from_str(toml).unwrap();
+        cfg.validate().unwrap();
+        assert_eq!(
+            cfg.cop_cache_strict_memory_limit.as_memory_size(),
+            ReadableSize::gb(10).0,
+        );
+    }
+
+    #[test]
+    fn test_cop_cache_size_backward_compat() {
+        // Legacy config without cop-cache-strict-memory-limit — serde(default)
+        // fills in 65%. If cop-cache-size is above 65%, validate() clamps the
+        // strict limit up to cop-cache-size so upgrade does not fail.
+        let toml = r#"cop-cache-size = "80%""#;
+        let mut cfg: Config = toml::from_str(toml).unwrap();
+        cfg.validate().unwrap();
+        assert_eq!(
+            cfg.cop_cache_strict_memory_limit.as_memory_size(),
+            cfg.cop_cache_size.as_memory_size(),
+        );
     }
 }
