@@ -416,21 +416,14 @@ impl CacheFs {
             })
             .await
             .map_err(|e| e.as_ref().clone())?;
-        if cache_miss.load(atomic::Ordering::Acquire) {
-            // In case the CacheFS exceeds its capacity, we explicitly sync it
-            // when a new entry is added.
-            self.cache.sync();
-            // Report after sync so pending evictions are applied and
-            // weighted_size is accurate.
-            KVENGINE_CACHEFS_USAGE_GAUGE.set(self.cache.weighted_size() as i64);
-            KVENGINE_CACHEFS_REQ_COUNTER_VEC
-                .with_label_values(&["miss"])
-                .inc();
+        let label = if cache_miss.load(atomic::Ordering::Acquire) {
+            "miss"
         } else {
-            KVENGINE_CACHEFS_REQ_COUNTER_VEC
-                .with_label_values(&["hit"])
-                .inc();
-        }
+            "hit"
+        };
+        KVENGINE_CACHEFS_REQ_COUNTER_VEC
+            .with_label_values(&[label])
+            .inc();
         Ok(file)
     }
 }
