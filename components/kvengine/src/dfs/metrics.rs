@@ -121,12 +121,12 @@ lazy_static! {
     .unwrap();
     pub static ref KVENGINE_CACHEFS_QUOTA_WAIT_TIMEOUT: IntCounter = register_int_counter!(
         "kv_engine_cachefs_quota_wait_timeout",
-        "CacheFs memory-limit reservations that exhausted the wait budget and failed",
+        "CacheFs memory-quota reservations that exhausted the wait budget and failed",
     )
     .unwrap();
     pub static ref KVENGINE_CACHEFS_QUOTA_WAIT_SECONDS: Histogram = register_histogram!(
         "kv_engine_cachefs_quota_wait_seconds",
-        "Time spent waiting for CacheFs memory limit to free on insert",
+        "Time spent waiting for CacheFs memory quota to free on insert",
         exponential_buckets(0.001, 2.0, 14).unwrap()
     )
     .unwrap();

@@ -206,7 +206,7 @@ fn start_server(
         let strict_memory_quota = config.cop_cache_strict_memory_quota.as_memory_size();
         let quota = Arc::new(MemoryQuota::new(strict_memory_quota as usize));
         let quota_wait_timeout = config.cop_cache_memory_quota_wait_timeout.0;
-        info!("cop-worker cachefs memory limit";
+        info!("cop-worker cachefs memory quota";
             "cache_size" => cache_size,
             "strict_memory_quota" => strict_memory_quota,
             "quota_wait_timeout" => ?quota_wait_timeout,
@@ -874,7 +874,7 @@ pub struct Config {
     pub cop_cache_strict_memory_quota: AbsoluteOrPercentSize,
     /// Max time a CacheFs download waits for the strict memory quota to free
     /// before failing the request with HTTP 503 so TiKV retries elsewhere.
-    /// Default 2 s is chosen as ~1–2 memory-limit turnover windows (typical
+    /// Default 2 s is chosen as ~1–2 memory-quota turnover windows (typical
     /// cop task holds a `Bytes` for 100 ms–several seconds): short enough to
     /// shed load fast under sustained pressure, long enough to ride through
     /// momentary spikes.

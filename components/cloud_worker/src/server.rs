@@ -555,7 +555,7 @@ async fn handle_remote_coprocessor_internal(
         // and retries with backoff. This is an expected fast-fail path, so log
         // at warn level.
         if is_memory_limit_err(&err) {
-            warn!("remote coprocessor hit memory limit"; "tag" => tag, "err" => ?err);
+            warn!("remote coprocessor hit memory quota limit"; "tag" => tag, "err" => ?err);
             let body = hyper::Body::from(format!("{}", err));
             return Ok(hyper::Response::builder()
                 .status(StatusCode::SERVICE_UNAVAILABLE)
