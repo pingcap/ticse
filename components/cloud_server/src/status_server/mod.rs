@@ -99,7 +99,11 @@ use tokio::{
 use txn_types::TsSet;
 
 use crate::{
-    server::Result, status_server::metrics::STATUS_REQUEST_DURATION,
+    server::Result,
+    status_server::metrics::{
+        SNAPSHOT_BUILD_DURATION, SNAPSHOT_CACHE_VALIDATION_TOTAL, SNAPSHOT_LOCK_CHECK_DURATION,
+        SNAPSHOT_PAYLOAD_BYTES, STATUS_REQUEST_DURATION,
+    },
     tikv_util::codec::number::NumberEncoder,
 };
 
@@ -123,9 +127,40 @@ const STORES_INFO_CACHE_TTL: Duration = Duration::from_secs(5);
 // Maximum TTL when fail to get stores info from PD.
 const STORES_INFO_CACHE_MAX_TTL: Duration = Duration::from_secs(60);
 const SNAPSHOT_CACHE_CAPABILITY_HEADER: &str = "x-cse-snapshot-cache-version";
+const SNAPSHOT_CACHE_VALIDATION_HIT: &str = "hit";
+const SNAPSHOT_CACHE_VALIDATION_LOCKED: &str = "locked";
+const SNAPSHOT_CACHE_VALIDATION_MISS: &str = "miss";
+const SNAPSHOT_LOCK_CHECK_OK: &str = "ok";
+const SNAPSHOT_LOCK_CHECK_LOCKED: &str = "locked";
+const SNAPSHOT_LOCK_CHECK_ERROR: &str = "error";
+const SNAPSHOT_PAYLOAD_MEMTABLE: &str = "memtable";
+const SNAPSHOT_PAYLOAD_SNAPSHOT: &str = "snapshot";
+const SNAPSHOT_PAYLOAD_RESPONSE: &str = "response";
 
 // When doing unsafe recover, add this delta to term and last_index.
 const UNSAFE_RECOVER_DELTA: u64 = 64;
+
+fn observe_snapshot_cache_validation(result: &'static str) {
+    SNAPSHOT_CACHE_VALIDATION_TOTAL
+        .with_label_values(&[result])
+        .inc();
+}
+
+fn observe_snapshot_lock_check(result: &'static str, lock_check_start: Instant) {
+    SNAPSHOT_LOCK_CHECK_DURATION
+        .with_label_values(&[result])
+        .observe(lock_check_start.saturating_elapsed().as_secs_f64());
+}
+
+fn observe_snapshot_build(build_start: Instant) {
+    SNAPSHOT_BUILD_DURATION.observe(build_start.saturating_elapsed().as_secs_f64());
+}
+
+fn observe_snapshot_payload_bytes(part: &'static str, bytes: usize) {
+    SNAPSHOT_PAYLOAD_BYTES
+        .with_label_values(&[part])
+        .observe(bytes as f64);
+}
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -752,12 +787,14 @@ impl StatusServer {
         };
 
         // Parse optional meta_seq and write_seq parameters for cache validation
-        let client_meta_seq = query_pairs
+        let client_cache_validation = query_pairs
             .get("meta_seq")
-            .and_then(|s| u64::from_str(s).ok());
-        let client_write_seq = query_pairs
-            .get("write_seq")
-            .and_then(|s| u64::from_str(s).ok());
+            .and_then(|s| u64::from_str(s).ok())
+            .zip(
+                query_pairs
+                    .get("write_seq")
+                    .and_then(|s| u64::from_str(s).ok()),
+            );
 
         let (cb, fut) = paired_future_callback();
         let callback = Callback::read(Box::new(move |res| {
@@ -814,9 +851,7 @@ impl StatusServer {
         Ok(match engine.get_shard_with_ver(shard_id, shard_ver) {
             Ok(shard) => {
                 if !for_new_snapshot_cache {
-                    if let (Some(client_meta_seq), Some(client_write_seq)) =
-                        (client_meta_seq, client_write_seq)
-                    {
+                    if let Some((client_meta_seq, client_write_seq)) = client_cache_validation {
                         let server_meta_seq = shard.get_meta_sequence();
                         let server_write_seq = shard.get_write_sequence();
 
@@ -827,6 +862,7 @@ impl StatusServer {
                                 "legacy cache hit for shard {} with meta_seq={}, write_seq={}",
                                 shard_id, server_meta_seq, server_write_seq
                             );
+                            observe_snapshot_cache_validation(SNAPSHOT_CACHE_VALIDATION_HIT);
                             return Ok(Response::builder()
                                 .status(StatusCode::NOT_MODIFIED)
                                 .body(Body::empty())
@@ -868,18 +904,29 @@ impl StatusServer {
                     CloudStore::new(region_snapshot, start_ts, TsSet::default(), true);
                 // Check if the shard contains locks belongs to the ranges. If there is any
                 // lock, return the first key as LockInfo. The client should retry in this case.
-                if let Err(tikv::coprocessor::Error::Locked(lock_info)) = cloud_store
+                let lock_check_start = Instant::now_coarse();
+                let lock_check_res = cloud_store
                     .check_locks_in_range(&outer_start, &outer_end)
-                    .map_err(tikv::coprocessor::Error::from)
-                {
+                    .map_err(tikv::coprocessor::Error::from);
+                let lock_check_result = match &lock_check_res {
+                    Ok(_) => SNAPSHOT_LOCK_CHECK_OK,
+                    Err(tikv::coprocessor::Error::Locked(_)) => SNAPSHOT_LOCK_CHECK_LOCKED,
+                    Err(_) => SNAPSHOT_LOCK_CHECK_ERROR,
+                };
+                observe_snapshot_lock_check(lock_check_result, lock_check_start);
+                if let Err(tikv::coprocessor::Error::Locked(lock_info)) = lock_check_res {
+                    let validation_result = if client_cache_validation.is_some() {
+                        SNAPSHOT_CACHE_VALIDATION_LOCKED
+                    } else {
+                        SNAPSHOT_CACHE_VALIDATION_MISS
+                    };
+                    observe_snapshot_cache_validation(validation_result);
                     delegate_resp.set_locked(lock_info);
                     let body = delegate_resp.write_to_bytes().unwrap();
                     return Ok(make_ok_response(body));
                 }
                 if for_new_snapshot_cache {
-                    if let (Some(client_meta_seq), Some(client_write_seq)) =
-                        (client_meta_seq, client_write_seq)
-                    {
+                    if let Some((client_meta_seq, client_write_seq)) = client_cache_validation {
                         let server_meta_seq = snap_access.get_meta_seq();
                         let server_write_seq = snap_access.get_write_sequence();
 
@@ -890,6 +937,7 @@ impl StatusServer {
                                 "cache hit for shard {} with meta_seq={}, write_seq={}",
                                 shard_id, server_meta_seq, server_write_seq
                             );
+                            observe_snapshot_cache_validation(SNAPSHOT_CACHE_VALIDATION_HIT);
                             return Ok(make_snapshot_response(
                                 Response::builder().status(StatusCode::NOT_MODIFIED),
                                 Body::empty(),
@@ -897,8 +945,10 @@ impl StatusServer {
                         }
                     }
                 }
+                observe_snapshot_cache_validation(SNAPSHOT_CACHE_VALIDATION_MISS);
                 let outer_ranges = vec![(outer_start, outer_end)];
                 // Always build memtable data for all versions.
+                let build_start = Instant::now_coarse();
                 let mem_data = snap_access.build_mem_data(&outer_ranges, u64::MAX);
                 let (_, snap_data) = snap_access.marshal(&outer_ranges, false, false);
                 let mem_data_len = mem_data.len();
@@ -907,6 +957,10 @@ impl StatusServer {
                 delegate_resp.set_snapshot(snap_data);
                 delegate_resp.set_mem_table_sequence(snap_access.get_write_sequence());
                 let body = delegate_resp.write_to_bytes().unwrap();
+                observe_snapshot_build(build_start);
+                observe_snapshot_payload_bytes(SNAPSHOT_PAYLOAD_MEMTABLE, mem_data_len);
+                observe_snapshot_payload_bytes(SNAPSHOT_PAYLOAD_SNAPSHOT, snap_data_len);
+                observe_snapshot_payload_bytes(SNAPSHOT_PAYLOAD_RESPONSE, body.len());
                 debug!(
                     "dump_kvengine_snapshot time: {:?}, mem_data_size: {:?}, snap_data_size: {:?}, total_size: {:?}",
                     start.saturating_elapsed(),

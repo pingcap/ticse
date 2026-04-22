@@ -78,6 +78,15 @@ use crate::{
 const SEGMENT_SIZE: i64 = 64;
 const FREQ_UPDATE_INTERVAL: Duration = Duration::from_secs(1);
 
+fn assert_metric_present(metrics: &str, needle: &str) {
+    assert!(
+        metrics.contains(needle),
+        "missing metric line containing `{}` in metrics dump:\n{}",
+        needle,
+        metrics
+    );
+}
+
 /// Helper struct to manage background writer thread lifecycle.
 /// Automatically stops the thread when dropped.
 struct BackgroundWriter {
@@ -773,8 +782,10 @@ fn test_get_snapshot_from_leader_by_status_api() {
     assert!(cache_supported);
 
     // write some locks
-    let mut opts = MutateOptions::default();
-    opts.commit_action = CommitAction::NoCommit;
+    let opts = MutateOptions {
+        commit_action: CommitAction::NoCommit,
+        ..Default::default()
+    };
     client
         .try_put_kv(
             0..100,
@@ -821,6 +832,28 @@ fn test_get_snapshot_from_leader_by_status_api() {
         .merge_from_bytes(&snapshot_from_remote)
         .unwrap();
     assert!(delegate_resp.has_locked());
+
+    let metrics = tikv_util::metrics::dump(true);
+    assert_metric_present(
+        &metrics,
+        "tikv_status_server_kvengine_snapshot_cache_validation_total{result=\"hit\"}",
+    );
+    assert_metric_present(
+        &metrics,
+        "tikv_status_server_kvengine_snapshot_cache_validation_total{result=\"miss\"}",
+    );
+    assert_metric_present(
+        &metrics,
+        "tikv_status_server_kvengine_snapshot_cache_validation_total{result=\"locked\"}",
+    );
+    assert_metric_present(
+        &metrics,
+        "tikv_status_server_kvengine_snapshot_lock_check_duration_seconds_count{result=\"ok\"}",
+    );
+    assert_metric_present(
+        &metrics,
+        "tikv_status_server_kvengine_snapshot_payload_bytes_count{part=\"memtable\"}",
+    );
 
     cluster.stop();
     oss.shutdown();
