@@ -442,17 +442,6 @@ fn next_backoff(prev: Duration, remaining: Duration) -> Duration {
 }
 
 async fn reserve_quota_async(quota: &Arc<MemoryQuota>, size: usize) -> Result<OwnedAllocated> {
-    // Fail-fast: a single file larger than the quota capacity can never
-    // succeed, so skip the 2 s backoff loop. The caller gets the same
-    // MemoryQuotaWaitTimeout error but without burning the budget.
-    let cap = quota.capacity();
-    if size > cap {
-        KVENGINE_CACHEFS_QUOTA_WAIT_TIMEOUT.inc();
-        return Err(Error::MemoryQuotaWaitTimeout {
-            requested_size: size as u64,
-            waited_ms: 0,
-        });
-    }
     let start = std::time::Instant::now();
     let mut prev = Duration::ZERO;
     loop {
