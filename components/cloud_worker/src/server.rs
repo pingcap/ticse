@@ -551,7 +551,7 @@ async fn handle_remote_coprocessor_internal(
         error!("{} remote coprocessor failed, error {:?}", tag, err);
         // CacheFs memory quota wait timeouts surface as `Error::Other(String)`
         // after passing through the coprocessor / iterator layers. Detect and
-        // repackage as a retryable `ServerIsBusy` region error so TiDB retries
+        // repackage as a retryable `ServerIsBusy` region error so TiKV retries
         // to another worker or region replica.
         if is_memory_quota_timeout_err(&err) {
             let msg = format!("{}", err);
