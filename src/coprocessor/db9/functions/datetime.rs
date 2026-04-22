@@ -31,7 +31,7 @@ pub(in super::super) fn eval_date_part_function(
                 "DAY" => dt.day() as f64,
                 "HOUR" => dt.hour() as f64,
                 "MINUTE" => dt.minute() as f64,
-                "SECOND" => dt.second() as f64,
+                "SECOND" => dt.second() as f64 + f64::from(dt.timestamp_subsec_millis()) / 1000.0,
                 "DOW" => dt.weekday().num_days_from_sunday() as f64,
                 "DOY" => dt.ordinal() as f64,
                 "WEEK" => dt.iso_week().week() as f64,

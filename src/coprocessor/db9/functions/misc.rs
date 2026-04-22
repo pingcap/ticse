@@ -18,20 +18,26 @@ pub(in super::super) fn eval_between_function(
     let low = iter.next().unwrap();
     let high = iter.next().unwrap();
 
-    if value.is_null() || low.is_null() || high.is_null() {
-        return Ok(StoredValue::Null);
-    }
+    let ge_low = match compare_values(&value, &low)? {
+        Some(Ordering::Greater | Ordering::Equal) => Some(true),
+        Some(Ordering::Less) => Some(false),
+        None => None,
+    };
+    let le_high = match compare_values(&value, &high)? {
+        Some(Ordering::Less | Ordering::Equal) => Some(true),
+        Some(Ordering::Greater) => Some(false),
+        None => None,
+    };
+    let result = match (ge_low, le_high) {
+        (Some(false), _) | (_, Some(false)) => Some(false),
+        (Some(true), Some(true)) => Some(true),
+        _ => None,
+    };
 
-    let ge_low = matches!(
-        compare_values(&value, &low)?,
-        Some(Ordering::Greater | Ordering::Equal)
-    );
-    let le_high = matches!(
-        compare_values(&value, &high)?,
-        Some(Ordering::Less | Ordering::Equal)
-    );
-    let result = ge_low && le_high;
-    Ok(StoredValue::Boolean(if negated { !result } else { result }))
+    match result {
+        Some(result) => Ok(StoredValue::Boolean(if negated { !result } else { result })),
+        None => Ok(StoredValue::Null),
+    }
 }
 
 pub(in super::super) fn eval_in_list_function(
