@@ -541,9 +541,13 @@ impl Shard {
         match ia_ctx {
             IaCtx::Disabled => {
                 let opts = opts.with_type(fm.file_type);
-                let result = match fm.size_hint_for_download() {
-                    Some(size) => fs.read_file_hinted(id, size, opts).await,
-                    None => fs.read_file(id, opts).await,
+                let result = if fs.wants_size_hint() {
+                    match fm.size_hint_for_download() {
+                        Some(size) => fs.read_file_hinted(id, size, opts).await,
+                        None => fs.read_file(id, opts).await,
+                    }
+                } else {
+                    fs.read_file(id, opts).await
                 };
                 result
                     .map(|data| Arc::new(InMemFile::new(id, data)) as _)

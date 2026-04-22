@@ -406,10 +406,7 @@ impl EngineCore {
                 let res = match ia_ctx {
                     IaCtx::Disabled => {
                         let opts = opts.with_type(fm.file_type);
-                        let result = match fm.size_hint_for_download() {
-                            Some(size) => fs.read_file_hinted(id, size, opts).await,
-                            None => fs.read_file(id, opts).await,
-                        };
+                        let result = fs.read_file(id, opts).await;
                         result.map_err(Into::into).map(|data| (data, None))
                     }
                     IaCtx::Enabled(ia_mgr, data_dir) => {
