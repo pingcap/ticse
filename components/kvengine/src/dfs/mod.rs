@@ -66,25 +66,15 @@ pub trait Dfs: Any + Sync + Send {
 
     /// Like `read_file`, but with a caller-known full file size so impls
     /// that reserve memory (e.g. `CacheFs`) can skip an internal HEAD
-    /// round-trip before the GET. Callers should check `wants_size_hint()`
-    /// before calling this; otherwise the default just delegates to
-    /// `read_file`.
-    async fn read_file_hinted(
+    /// round-trip before the GET. The default just delegates to `read_file`,
+    /// so impls that don't benefit from the size can leave it.
+    async fn read_file_with_size_hint(
         &self,
         file_id: u64,
         _file_size: u64,
         opts: Options,
     ) -> Result<Bytes> {
         self.read_file(file_id, opts).await
-    }
-
-    /// Returns true if this impl benefits from a caller-supplied `file_size`
-    /// passed to `read_file_hinted`. Callers (e.g. prepare / shard) use this
-    /// to decide whether to take the hinted path or the plain `read_file`
-    /// path, so only impls that care (like `CacheFs` with a quota) see the
-    /// extra branch.
-    fn wants_size_hint(&self) -> bool {
-        false
     }
 
     /// Create creates a new File.
@@ -487,15 +477,13 @@ impl Dfs for CacheFs {
 
     /// Skips the internal HEAD by using the caller-supplied `file_size` for
     /// quota reservation. See `read_file_with_quota` for the ordering.
-    async fn read_file_hinted(&self, file_id: u64, file_size: u64, opts: Options) -> Result<Bytes> {
+    async fn read_file_with_size_hint(
+        &self,
+        file_id: u64,
+        file_size: u64,
+        opts: Options,
+    ) -> Result<Bytes> {
         self.read_file_inner(file_id, opts, Some(file_size)).await
-    }
-
-    /// Only benefit from size hints when quota is enabled (cop-worker).
-    /// Without quota, `read_file_hinted` degrades to plain `read_file`, so
-    /// callers can save the branch by staying on `read_file`.
-    fn wants_size_hint(&self) -> bool {
-        self.quota.is_some()
     }
 
     async fn size(&self, file_id: u64, opts: Options) -> Result<u64> {
