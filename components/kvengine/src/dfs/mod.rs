@@ -320,14 +320,12 @@ impl CacheFs {
             end_off: None,
         };
 
-        let file = match (&self.quota, size_hint) {
-            // Quota path requires size_hint to avoid HEAD round-trip before reserve.
-            // If no hint provided, fall back to legacy path (no quota).
-            (Some(quota), Some(size)) => {
-                self.read_file_with_quota(file_id, full_range_opts, quota.clone(), size)
+        let file = match &self.quota {
+            None => self.read_file_legacy(file_id, full_range_opts).await?,
+            Some(quota) => {
+                self.read_file_with_quota(file_id, full_range_opts, quota.clone(), size_hint)
                     .await?
             }
-            _ => self.read_file_legacy(file_id, full_range_opts).await?,
         };
 
         if let Some(end_off) = opts.end_off {
@@ -368,8 +366,8 @@ impl CacheFs {
     /// Uses moka's `try_get_with` for concurrent-init dedup (only one task
     /// runs the init per file_id; others await its result). Inside the init
     /// callback we reserve from the quota BEFORE downloading, then GET the
-    /// bytes. The caller MUST supply the file size; this avoids an extra HEAD
-    /// round-trip before quota reservation.
+    /// bytes. If size_hint is provided, use it directly; otherwise HEAD the
+    /// object to get the size.
     ///
     /// This ordering makes `quota_cap` a tight upper bound on CacheFs memory:
     /// - Zero bytes are held while waiting for quota (waiters only hold the
@@ -381,16 +379,21 @@ impl CacheFs {
         file_id: u64,
         full_range_opts: Options,
         quota: Arc<MemoryQuota>,
-        file_size: u64,
+        size_hint: Option<u64>,
     ) -> Result<Bytes> {
         let s3_fs = self.s3_fs.clone();
         let cache_miss = Arc::new(AtomicBool::new(false));
         let cache_miss_clone = cache_miss.clone();
+        let opts_for_size = full_range_opts.clone();
         let opts_for_read = full_range_opts;
         let file = self
             .cache
             .try_get_with(file_id, async move {
                 cache_miss_clone.store(true, atomic::Ordering::Relaxed);
+                let file_size = match size_hint {
+                    Some(size) => size,
+                    None => s3_fs.size(file_id, opts_for_size).await?,
+                };
                 let guard = reserve_quota_async(&quota, file_size as usize).await?;
                 let bytes = s3_fs.read_file(file_id, opts_for_read).await?;
                 Ok::<_, Error>(Bytes::from_owner(FileWithQuota {
