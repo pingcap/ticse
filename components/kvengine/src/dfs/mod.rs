@@ -255,12 +255,9 @@ impl TryFrom<&str> for FileType {
     }
 }
 
-/// Pairs a cached `Bytes` with the `OwnedAllocated` that reserves its size
-/// from the cop-worker `MemoryQuota`. Storing the reservation inside the
-/// cache value means it is released only after the cache entry has been
-/// evicted AND every outstanding clone from cop tasks has been dropped
-/// (`Bytes` refcount-based). This bounds "evicted-but-still-held" memory,
-/// which the existing memory limiter cannot observe.
+/// Wraps `Bytes` with a `MemoryQuota` reservation. The quota guard is held
+/// throughout the cached entry's lifetime and all Bytes clones, ensuring
+/// quota reflects actual memory usage (cached entries + in-flight clones).
 struct FileWithQuota {
     bytes: Bytes,
     _quota: OwnedAllocated,
