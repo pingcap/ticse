@@ -75,6 +75,34 @@ use txn_types::Key;
 pub(crate) type Error = Box<dyn std::error::Error + Send + Sync + 'static>;
 pub(crate) type Result<T> = std::result::Result<T, Error>;
 
+pub(crate) fn random_keyspace_encryption_config<R: Rng + ?Sized>(
+    rng: &mut R,
+    enabled: bool,
+) -> KeyspaceEncryptionConfig {
+    if !enabled {
+        return KeyspaceEncryptionConfig::default();
+    }
+    if rng.gen() {
+        // Legacy mode keeps exercising the old exported-key path that stores
+        // `ENCRYPTION_KEY` in shard properties.
+        KeyspaceEncryptionConfig {
+            enabled: true,
+            bypass_mode_check: true,
+            ..Default::default()
+        }
+    } else {
+        // Metadata mode exercises the per-keyspace CMEK path that stores
+        // `ENCRYPTION_META_KEY` and updates the key manager through metadata.
+        KeyspaceEncryptionConfig {
+            enabled: true,
+            cmek_id: Some("random".into()),
+            vendor: Some("test".into()),
+            bypass_mode_check: true,
+            ..Default::default()
+        }
+    }
+}
+
 lazy_static::lazy_static! {
     pub static ref WRITE_COUNTER: AtomicUsize = AtomicUsize::new(0);
     pub static ref TXN_FILE_WRITE_COUNTER: AtomicUsize = AtomicUsize::new(0);
@@ -658,7 +686,7 @@ async fn must_split_region_for_keyspace(
         ApiV2::get_txn_keyspace_prefix(keyspace_id + 1),
     ];
     if enable_encryption {
-        let cfg = KeyspaceEncryptionConfig { enabled: true };
+        let cfg = random_keyspace_encryption_config(&mut thread_rng(), true);
         pd_client.set_keyspace_encryption(keyspace_id, cfg).unwrap();
     }
     let split_keys = keys

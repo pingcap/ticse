@@ -10,7 +10,6 @@ use std::{
 
 use api_version::ApiV2;
 use bytes::Bytes;
-use cloud_encryption::KeyspaceEncryptionConfig;
 use cloud_worker::broadcast_schema_update_to_all_stores;
 use collections::HashSet;
 use fail::FailScenario;
@@ -70,7 +69,7 @@ use tokio::runtime::{Handle, Runtime};
 use txn_types::{LockType, TimeStamp, WriteType};
 
 use crate::{
-    alloc_node_id_vec,
+    TestEncryptionMode, alloc_node_id_vec,
     native_backup::DummyStepReporter,
     new_security_config,
     transaction::helper::{
@@ -117,11 +116,13 @@ fn test_restore_keyspace() {
 }
 
 #[rstest]
-#[case::disable_encrytion(false)]
-#[case::encrytion(true)]
-fn test_restore_keyspace_with_archive(#[case] enable_encryption: bool) {
+#[case(TestEncryptionMode::Disabled)]
+#[case(TestEncryptionMode::Legacy)]
+#[case(TestEncryptionMode::Metadata)]
+fn test_restore_keyspace_with_archive(#[case] encryption_mode: TestEncryptionMode) {
+    test_util::init_log_for_test();
     test_restore_archived_keyspace_opt(TestRestoreKeyspaceOptions {
-        enable_encryption,
+        encryption_mode,
         ..Default::default()
     });
 }
@@ -139,7 +140,7 @@ fn test_restore_archived_keyspace_with_expiration() {
 struct TestRestoreKeyspaceOptions {
     loop_count: usize,
     target_regions: usize,
-    enable_encryption: bool,
+    encryption_mode: TestEncryptionMode,
     expire_store_backup: bool,
     with_failpoints: bool,
     nodes_count: usize,
@@ -150,7 +151,7 @@ impl Default for TestRestoreKeyspaceOptions {
         TestRestoreKeyspaceOptions {
             loop_count: DEFAULT_LOOP_COUNT,
             target_regions: DEFAULT_TARGET_REGIONS,
-            enable_encryption: false,
+            encryption_mode: TestEncryptionMode::Disabled,
             expire_store_backup: false,
             with_failpoints: false,
             nodes_count: NODES_COUNT,
@@ -561,9 +562,13 @@ fn test_restore_archived_keyspace_opt(options: TestRestoreKeyspaceOptions) {
 
     // Split keyspaces.
     for keyspace_id in 0..KEYSPACE_COUNT as u32 {
-        if options.enable_encryption {
-            let cfg = KeyspaceEncryptionConfig { enabled: true };
-            pd_client.set_keyspace_encryption(keyspace_id, cfg).unwrap();
+        if options.encryption_mode.is_enabled() {
+            pd_client
+                .set_keyspace_encryption(
+                    keyspace_id,
+                    options.encryption_mode.keyspace_encryption_config(),
+                )
+                .unwrap();
         }
     }
     client.split_keyspaces(0..KEYSPACE_COUNT as u32);
