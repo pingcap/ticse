@@ -284,7 +284,7 @@ pub struct CacheFs {
     /// handler maps to a retryable `ServerIsBusy`.
     quota: Option<Arc<MemoryQuota>>,
     /// How long a single download waits for quota to free before giving up.
-    /// See `cop_cache_memory_quota_wait_timeout` in `cloud_worker::Config`.
+    /// See `cop_cache_memory_limit_wait_timeout` in `cloud_worker::Config`.
     quota_wait_timeout: Duration,
 }
 
