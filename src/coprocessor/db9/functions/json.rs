@@ -1035,9 +1035,16 @@ pub(in super::super) fn eval_json_extract_path_function(
             StoredValue::Text(value) => value,
             other => stored_value_to_string(&other)?,
         };
-        json_value = match json_value.get(&key) {
-            Some(value) => value.clone(),
-            None => return Ok(StoredValue::Null),
+        json_value = match &json_value {
+            serde_json::Value::Object(_) => match json_value.get(&key) {
+                Some(value) => value.clone(),
+                None => return Ok(StoredValue::Null),
+            },
+            serde_json::Value::Array(arr) => match parse_json_path_index(&key, arr.len()) {
+                Some(index) => arr[index].clone(),
+                None => return Ok(StoredValue::Null),
+            },
+            _ => return Ok(StoredValue::Null),
         };
     }
 
@@ -1080,13 +1087,34 @@ pub(in super::super) fn eval_json_extract_path_text_function(
             StoredValue::Text(value) => value,
             other => stored_value_to_string(&other)?,
         };
-        json_value = match json_value.get(&key) {
-            Some(value) => value.clone(),
-            None => return Ok(StoredValue::Null),
+        json_value = match &json_value {
+            serde_json::Value::Object(_) => match json_value.get(&key) {
+                Some(value) => value.clone(),
+                None => return Ok(StoredValue::Null),
+            },
+            serde_json::Value::Array(arr) => match parse_json_path_index(&key, arr.len()) {
+                Some(index) => arr[index].clone(),
+                None => return Ok(StoredValue::Null),
+            },
+            _ => return Ok(StoredValue::Null),
         };
     }
 
     Ok(json_text_output(&json_value, jsonb_text))
+}
+
+fn parse_json_path_index(value: &str, len: usize) -> Option<usize> {
+    let raw_index: i64 = value.parse().ok()?;
+    let normalized = if raw_index < 0 {
+        len as i64 + raw_index
+    } else {
+        raw_index
+    };
+    if normalized < 0 {
+        return None;
+    }
+    let normalized = usize::try_from(normalized).ok()?;
+    (normalized < len).then_some(normalized)
 }
 
 pub(in super::super) fn eval_json_pretty_function(
