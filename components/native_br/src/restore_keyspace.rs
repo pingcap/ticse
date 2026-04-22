@@ -15,7 +15,7 @@ use std::{
 
 use api_version::{ApiV2, api_v2::KEYSPACE_PREFIX_LEN};
 use bytes::Bytes;
-use cloud_encryption::{EncryptionKey, MasterKey};
+use cloud_encryption::{EncryptionKey, EncryptionKeyManager, MasterKey};
 use cloud_server::{RestoreShardResponse, TikvServer};
 use collections::{HashMap, HashMapExt, HashSet};
 pub use engine_traits::ObjectCache;
@@ -25,10 +25,10 @@ use http::{Request, header};
 use hyper::Body;
 use itertools::Itertools;
 use kvengine::{
-    ENCRYPTION_KEY, GLOBAL_SHARD_END_KEY, IdAllocator, IdVer, LoadTableFilterFn, PrepareOpts,
-    ShardMeta, ShardRange, ShardStats, ShardTag,
+    ENCRYPTION_KEY, ENCRYPTION_META_KEY, GLOBAL_SHARD_END_KEY, IdAllocator, IdVer,
+    LoadTableFilterFn, PrepareOpts, ShardMeta, ShardRange, ShardStats, ShardTag,
     dfs::{self, Dfs, FileType},
-    ia::util::IaConfig,
+    encryption_key_from_shard_properties,
     limiter::StoreLimiter,
     table::{BoundedDataSet, DataBound, InnerKey},
 };
@@ -50,9 +50,9 @@ use slog_global::{debug, error, info, warn};
 use tempdir::TempDir;
 use tikv::{config::TikvConfig, storage::mvcc::Key};
 use tikv_util::{
-    HandyRwLock, backoff::ExponentialBackoff, box_err, box_try, defer, http::CONTENT_TYPE_PROTOBUF,
-    merge_range::MergeRanges, mpsc, retry::try_wait_result_async,
-    sys::thread::StdThreadBuildWrapper, time::Instant,
+    HandyRwLock, backoff::ExponentialBackoff, box_err, box_try, config::AbsoluteOrPercentSize,
+    defer, http::CONTENT_TYPE_PROTOBUF, merge_range::MergeRanges, mpsc,
+    retry::try_wait_result_async, sys::thread::StdThreadBuildWrapper, time::Instant,
 };
 use tokio::{runtime::Runtime, sync::Semaphore};
 use txn_types::TimeStamp;
@@ -1369,13 +1369,11 @@ impl BackupCluster {
                 self.pd_client.get_security_mgr(),
             )?;
 
-            let encryption_key = self.get_keyspace_exported_encryption_key().map(|exported| {
-                kv_engine
-                    .get_master_key()
-                    .decrypt_encryption_key(&exported)
-                    .unwrap()
-            });
-
+            let encryption_key = encryption_key_from_shard_properties(
+                &self.get_sorted_shard(0).meta.get_properties_pb(),
+                kv_engine.get_encryption_key_manager(),
+                &kv_engine.get_master_key(),
+            );
             // Move shards to meta_applier to apply meta change in `flush_mem_table`.
             // Move back after flush finished.
             let mut shards = mem::take(&mut self.shards);
@@ -1492,7 +1490,9 @@ impl BackupCluster {
         config.security = self.security_conf.clone();
 
         config.rfengine.lightweight_backup = false;
-        config.kvengine.ia = IaConfig::disabled(); // TODO: Use IA ?
+        config.kvengine.ia.force_ia = true;
+        config.kvengine.ia.mem_cap = AbsoluteOrPercentSize::Percent(5.0);
+        config.kvengine.ia.disk_cap = AbsoluteOrPercentSize::Percent(20.0);
 
         TikvServer::init_config(config).get_current()
     }
@@ -1775,10 +1775,20 @@ impl BackupCluster {
                     }
                 }
             }
-            files.extend(shard.meta.all_files().iter().map(|(&id, fm)| TableFile {
-                id,
-                ftype: fm.file_type,
-                shard_id: shard.region_id,
+            files.extend(shard.meta.all_files().iter().map(|(&id, fm)| {
+                let size = if fm.file_type == FileType::Blob {
+                    fm.table_meta_off as u64
+                } else if fm.l0_size > 0 {
+                    fm.l0_size as u64
+                } else {
+                    (fm.table_meta_off as f64 * crate::limiter::TABLE_SIZE_MULTIPLIER) as u64
+                };
+                TableFile {
+                    id,
+                    ftype: fm.file_type,
+                    shard_id: shard.region_id,
+                    size,
+                }
             }));
             files.extend(
                 shard
@@ -1789,6 +1799,7 @@ impl BackupCluster {
                         id,
                         ftype: FileType::TxnChunk,
                         shard_id: shard.region_id,
+                        size: 0,
                     }),
             );
             if shard.meta.schema.is_valid() {
@@ -1796,14 +1807,19 @@ impl BackupCluster {
                     id: shard.meta.schema.file_id(),
                     ftype: FileType::Schema,
                     shard_id: shard.region_id,
+                    size: 0,
                 });
             }
             for vec_idx in &shard.meta.vector_indexes {
                 for idx_file in vec_idx.get_files() {
+                    let size = (idx_file.get_meta_offset() as f64
+                        * crate::limiter::TABLE_SIZE_MULTIPLIER)
+                        as u64;
                     files.push(TableFile {
                         id: idx_file.get_id(),
                         ftype: FileType::VectorIndex,
                         shard_id: shard.region_id,
+                        size,
                     });
                 }
             }
@@ -1818,6 +1834,7 @@ impl BackupCluster {
                     id,
                     ftype: FileType::TxnChunk,
                     shard_id: 0,
+                    size: 0,
                 }),
         );
         files
@@ -2633,7 +2650,11 @@ impl BackupCluster {
                 );
             }
 
-            if let Some(encryption_key) = self.get_keyspace_exported_encryption_key() {
+            let encryption_meta = self.get_keyspace_exported_encryption_meta();
+            let encryption_key = self.get_keyspace_exported_encryption_key();
+            if let Some(encryption_meta) = encryption_meta {
+                meta.set_property(ENCRYPTION_META_KEY, encryption_meta.as_slice());
+            } else if let Some(encryption_key) = encryption_key {
                 meta.set_property(ENCRYPTION_KEY, encryption_key.as_slice());
             }
             let mut properties_helper =
@@ -2830,6 +2851,13 @@ impl BackupCluster {
             .map(|x| x.to_vec())
     }
 
+    fn get_keyspace_exported_encryption_meta(&self) -> Option<Vec<u8>> {
+        self.get_sorted_shard(0)
+            .meta
+            .get_property(ENCRYPTION_META_KEY)
+            .map(|x| x.to_vec())
+    }
+
     fn tolerated_err(&self) -> usize {
         self.tolerated_err
     }
@@ -2839,6 +2867,7 @@ impl BackupCluster {
         let mut total_chunk_ids = Vec::new();
 
         let master_key = self.get_master_key();
+        let encryption_manager = Arc::new(EncryptionKeyManager::new());
         let mut decryption_buf = Vec::new();
 
         for store_id in self.get_all_stores_id() {
@@ -2848,12 +2877,11 @@ impl BackupCluster {
 
                 let meta = self.raw_metas.get(&shard_id).unwrap();
                 let snap = meta.get_snapshot();
-
-                let encryption_key =
-                    kvengine::get_shard_property(ENCRYPTION_KEY, snap.get_properties()).map(
-                        |exported_key| master_key.decrypt_encryption_key(&exported_key).unwrap(),
-                    );
-
+                let encryption_key = encryption_key_from_shard_properties(
+                    snap.get_properties(),
+                    encryption_manager.clone(),
+                    &master_key,
+                );
                 let tag = ShardTag::new(store_id, IdVer::from_change_set(meta));
                 let peer_tag =
                     PeerTag::new(store_id, RegionIdVer::new(meta.shard_id, meta.shard_ver));

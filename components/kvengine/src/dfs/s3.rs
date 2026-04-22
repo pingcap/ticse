@@ -447,6 +447,9 @@ impl S3FsCore {
             FileType::FtsDedicatedFile => {
                 format!("fts/{:02x}/{:016x}.ftsded", idx, file_id)
             }
+            FileType::EncryptionDict => {
+                format!("encdict/{:02x}/{:016x}.encdict", idx, file_id)
+            }
         }
     }
     pub fn file_key(&self, file_id: u64, file_type: FileType) -> String {
@@ -475,6 +478,12 @@ impl S3FsCore {
             }
             FileType::FtsDedicatedFile => {
                 format!("{}/fts/{:02x}/{:016x}.ftsded", self.prefix, idx, file_id)
+            }
+            FileType::EncryptionDict => {
+                format!(
+                    "{}/encdict/{:02x}/{:016x}.encdict",
+                    self.prefix, idx, file_id
+                )
             }
         }
     }
