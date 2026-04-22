@@ -406,10 +406,22 @@ impl UnsafeRecoverFixture {
             .uri(uri)
             .body(Body::empty())
             .unwrap();
-        let resp = self
-            .backup_rt
-            .block_on(self.scheduler.handle_http_request(req))
-            .unwrap();
+        let resp = block_on_timeout(
+            self.scheduler.handle_http_request(req),
+            Duration::from_secs(5),
+        )
+        .unwrap_or_else(|_| {
+            panic!(
+                "unsafe recover clear request timed out: selector={}, dry_run={}",
+                selector, dry_run
+            )
+        })
+        .unwrap_or_else(|err| {
+            panic!(
+                "unsafe recover clear request failed: selector={}, dry_run={}, err={:?}",
+                selector, dry_run, err
+            )
+        });
         let status = resp.status();
         let body = self.backup_rt.block_on(read_json(resp));
         (status, body)
