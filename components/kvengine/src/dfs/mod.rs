@@ -272,28 +272,35 @@ impl AsRef<[u8]> for FileWithQuota {
 // Decorrelated exponential backoff tuning for CacheFs quota waits.
 const QUOTA_WAIT_BASE: Duration = Duration::from_millis(10);
 const QUOTA_WAIT_CAP: Duration = Duration::from_millis(200);
-const QUOTA_WAIT_BUDGET: Duration = Duration::from_secs(2);
+// Default timeout when no caller-supplied value is available (tests, no-quota
+// path). Production cop-worker sets this from
+// `cop_cache_memory_quota_wait_timeout` config.
+const DEFAULT_QUOTA_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Clone)]
 pub struct CacheFs {
     cache: moka::future::Cache<u64, Bytes>,
     s3_fs: Arc<S3Fs>,
     /// When set, every cache insert reserves bytes via this quota. Allocation
-    /// failures trigger a short decorrelated-backoff wait; on budget
-    /// exhaustion the read returns `Error::MemoryQuotaWaitTimeout` which the
-    /// cop-worker handler maps to a retryable `ServerIsBusy`.
+    /// failures trigger a short decorrelated-backoff wait; on timeout the
+    /// read returns `Error::MemoryQuotaWaitTimeout` which the cop-worker
+    /// handler maps to a retryable `ServerIsBusy`.
     quota: Option<Arc<MemoryQuota>>,
+    /// How long a single download waits for quota to free before giving up.
+    /// See `cop_cache_memory_quota_wait_timeout` in `cloud_worker::Config`.
+    quota_wait_timeout: Duration,
 }
 
 impl CacheFs {
     pub fn new(cache_size: u64, s3_fs: Arc<S3Fs>) -> Self {
-        Self::new_with_quota(cache_size, s3_fs, None)
+        Self::new_with_quota(cache_size, s3_fs, None, DEFAULT_QUOTA_WAIT_TIMEOUT)
     }
 
     pub fn new_with_quota(
         cache_size: u64,
         s3_fs: Arc<S3Fs>,
         quota: Option<Arc<MemoryQuota>>,
+        quota_wait_timeout: Duration,
     ) -> Self {
         let builder = moka::future::CacheBuilder::new(cache_size);
         // Do not set TTL to make the memory usage stable over time.
@@ -303,6 +310,7 @@ impl CacheFs {
             cache,
             s3_fs,
             quota,
+            quota_wait_timeout,
         }
     }
 
@@ -386,6 +394,7 @@ impl CacheFs {
         let cache_miss_clone = cache_miss.clone();
         let opts_for_size = full_range_opts;
         let opts_for_read = full_range_opts;
+        let wait_timeout = self.quota_wait_timeout;
         let file = self
             .cache
             .try_get_with(file_id, async move {
@@ -401,7 +410,7 @@ impl CacheFs {
                     // and skip this branch.
                     None => s3_fs.size(file_id, opts_for_size).await?,
                 };
-                let guard = reserve_quota_async(&quota, file_size as usize).await?;
+                let guard = reserve_quota_async(&quota, file_size as usize, wait_timeout).await?;
                 let bytes = s3_fs.read_file(file_id, opts_for_read).await?;
                 Ok::<_, Error>(Bytes::from_owner(FileWithQuota {
                     bytes,
@@ -441,7 +450,11 @@ fn next_backoff(prev: Duration, remaining: Duration) -> Duration {
     Duration::from_millis(sleep_ms).min(remaining)
 }
 
-async fn reserve_quota_async(quota: &Arc<MemoryQuota>, size: usize) -> Result<OwnedAllocated> {
+async fn reserve_quota_async(
+    quota: &Arc<MemoryQuota>,
+    size: usize,
+    wait_timeout: Duration,
+) -> Result<OwnedAllocated> {
     let start = std::time::Instant::now();
     let mut prev = Duration::ZERO;
     loop {
@@ -452,7 +465,7 @@ async fn reserve_quota_async(quota: &Arc<MemoryQuota>, size: usize) -> Result<Ow
             return Ok(g);
         }
         let elapsed = start.elapsed();
-        let remaining = QUOTA_WAIT_BUDGET.saturating_sub(elapsed);
+        let remaining = wait_timeout.saturating_sub(elapsed);
         if remaining.is_zero() {
             KVENGINE_CACHEFS_QUOTA_WAIT_TIMEOUT.inc();
             KVENGINE_CACHEFS_QUOTA_WAIT_SECONDS.observe(elapsed.as_secs_f64());

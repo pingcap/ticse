@@ -205,14 +205,17 @@ fn start_server(
         let cache_size = config.cop_cache_size.as_memory_size();
         let strict_memory_limit = config.cop_cache_strict_memory_limit.as_memory_size();
         let quota = Arc::new(MemoryQuota::new(strict_memory_limit as usize));
+        let quota_wait_timeout = config.cop_cache_memory_quota_wait_timeout.0;
         info!("cop-worker cachefs memory limit";
             "cache_size" => cache_size,
             "strict_memory_limit" => strict_memory_limit,
+            "quota_wait_timeout" => ?quota_wait_timeout,
         );
         Arc::new(kvengine::dfs::CacheFs::new_with_quota(
             cache_size,
             s3fs.clone(),
             Some(quota),
+            quota_wait_timeout,
         ))
     };
 
@@ -869,6 +872,14 @@ pub struct Config {
     /// `ServerIsBusy` so TiDB retries elsewhere. Must be >= `cop_cache_size`.
     /// Accepts "10GiB" or "65%".
     pub cop_cache_strict_memory_limit: AbsoluteOrPercentSize,
+    /// Max time a CacheFs download waits for the strict memory quota to free
+    /// before failing the request with `ServerIsBusy` so TiKV retries
+    /// elsewhere. Default 2 s is chosen as ~1–2 quota turnover windows
+    /// (typical cop task holds a `Bytes` for 100 ms–several seconds): short
+    /// enough to shed load fast under sustained pressure, long enough to ride
+    /// through momentary spikes. If production metrics show
+    /// `kv_engine_cachefs_quota_wait_timeout` fires too often, raise this.
+    pub cop_cache_memory_quota_wait_timeout: ReadableDuration,
     pub cop_block_cache_size: ReadableSize,
     pub cop_block_cache_type: BlockCacheType,
     // Used to calculate block cache capacity of items. Should be the same as tikv-server.
@@ -937,6 +948,7 @@ impl Default for Config {
             // evicted-but-held bytes). Remaining 35% for gRPC, jemalloc, runtime.
             cop_cache_size: AbsoluteOrPercentSize::Percent(50.0),
             cop_cache_strict_memory_limit: AbsoluteOrPercentSize::Percent(65.0),
+            cop_cache_memory_quota_wait_timeout: ReadableDuration::secs(2),
             cop_block_cache_size: ReadableSize::default(),
             cop_block_cache_type: BlockCacheType::Moka,
             cop_block_size: ReadableSize::kb(32),
