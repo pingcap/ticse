@@ -748,14 +748,26 @@ impl EncryptionConfChangeManager {
         extra_config: HashMap<String, Option<String>>,
     ) -> Result<PdEncryptionMetaState, EncryptionConfChangeError> {
         // Patch PD keyspace config with server-side compare-and-swap semantics:
-        // 1) build `preconditions` from `expected` and ask PD to atomically apply the
-        //    patch only if current state matches.
-        // 2) reload and verify PD state matches `target` as a defensive check (covers
+        // 1) verify current PD state matches `expected`.
+        // 2) build `preconditions` pinned to PD's current raw values so the patch is
+        //    applied atomically only if PD state has not changed in between.
+        // 3) reload and verify PD state matches `target` as a defensive check (covers
         //    older PD versions that ignore `preconditions`).
         let expected = validate_ids(expected)?;
         let target = validate_ids(target)?;
+
         let meta = self.load_keyspace_meta_from_pd(keyspace_id)?;
-        let preconditions = build_ids_preconditions(meta.get_config(), expected)?;
+        let current = parse_pd_meta_state(meta.get_config())?;
+        if current != expected {
+            return Err(EncryptionConfChangeError::failed(format!(
+                "PD encryption meta file ID state changed concurrently: expected current_file_id={}, next_file_id={}, actual current_file_id={}, next_file_id={}",
+                expected.current_file_id,
+                expected.next_file_id,
+                current.current_file_id,
+                current.next_file_id
+            )));
+        }
+        let preconditions = build_ids_preconditions(meta.get_config());
 
         let mut config = build_ids_config(target);
         config.extend(extra_config);
@@ -1246,13 +1258,21 @@ impl EncryptionConfChangeManager {
         }
 
         let meta = self.load_keyspace_meta_from_pd(keyspace_id)?;
-        let preconditions = build_ids_preconditions(
-            meta.get_config(),
-            PdEncryptionMetaState {
-                current_file_id,
-                next_file_id,
-            },
-        )?;
+        let current = parse_pd_meta_state(meta.get_config())?;
+        let expected = PdEncryptionMetaState {
+            current_file_id,
+            next_file_id,
+        };
+        if current != expected {
+            return Err(EncryptionConfChangeError::failed(format!(
+                "PD keyspace config changed concurrently before finalize: expected current_file_id={}, next_file_id={}, actual current_file_id={}, next_file_id={}",
+                expected.current_file_id,
+                expected.next_file_id,
+                current.current_file_id,
+                current.next_file_id
+            )));
+        }
+        let preconditions = build_ids_preconditions(meta.get_config());
 
         let mut config = HashMap::new();
         config.insert(
@@ -1401,77 +1421,41 @@ fn build_ids_config(state: PdEncryptionMetaState) -> HashMap<String, Option<Stri
     config
 }
 
-fn build_ids_preconditions(
-    config: &HashMap<String, String>,
-    expected: PdEncryptionMetaState,
-) -> Result<HashMap<String, Option<String>>, EncryptionConfChangeError> {
+/// Builds keyspace-config preconditions for a server-side CAS update by
+/// pinning the current raw values of the encryption meta ID keys observed in
+/// PD. Callers are responsible for verifying that those raw values match the
+/// expected state before submitting the patch.
+fn build_ids_preconditions(config: &HashMap<String, String>) -> HashMap<String, Option<String>> {
     let mut preconditions = HashMap::new();
     preconditions.insert(
         KEYSPACE_CONFIG_ENCRYPTION_META_CURRENT_FILE_ID.to_owned(),
-        build_id_precondition(
-            config,
-            KEYSPACE_CONFIG_ENCRYPTION_META_CURRENT_FILE_ID,
-            expected.current_file_id,
-        )?,
+        config
+            .get(KEYSPACE_CONFIG_ENCRYPTION_META_CURRENT_FILE_ID)
+            .cloned(),
     );
     preconditions.insert(
         KEYSPACE_CONFIG_ENCRYPTION_META_NEXT_FILE_ID.to_owned(),
-        build_id_precondition(
-            config,
-            KEYSPACE_CONFIG_ENCRYPTION_META_NEXT_FILE_ID,
-            expected.next_file_id,
-        )?,
+        config
+            .get(KEYSPACE_CONFIG_ENCRYPTION_META_NEXT_FILE_ID)
+            .cloned(),
     );
-    Ok(preconditions)
+    preconditions
 }
 
-fn build_id_precondition(
+/// Parses encryption meta ID state from the raw PD keyspace config map.
+fn parse_pd_meta_state(
     config: &HashMap<String, String>,
-    key: &str,
-    expected: u64,
-) -> Result<Option<String>, EncryptionConfChangeError> {
-    match config.get(key) {
-        None if expected == 0 => Ok(None),
-        None => Err(EncryptionConfChangeError::failed(format!(
-            "PD encryption meta file ID state changed concurrently: expected {}={}, actual {} is missing",
-            meta_id_label(key),
-            expected,
-            meta_id_label(key),
-        ))),
-        Some(value) if value.is_empty() && expected == 0 => Ok(Some(String::new())),
-        Some(value) if value.is_empty() => Err(EncryptionConfChangeError::failed(format!(
-            "PD encryption meta file ID state changed concurrently: expected {}={}, actual {} is empty",
-            meta_id_label(key),
-            expected,
-            meta_id_label(key),
-        ))),
-        Some(value) => {
-            let parsed = value.parse::<u64>().map_err(|e| {
-                EncryptionConfChangeError::failed(format!(
-                    "failed to parse {}={}: {}",
-                    key, value, e
-                ))
-            })?;
-            if parsed != expected {
-                return Err(EncryptionConfChangeError::failed(format!(
-                    "PD encryption meta file ID state changed concurrently: expected {}={}, actual {}={}",
-                    meta_id_label(key),
-                    expected,
-                    meta_id_label(key),
-                    value,
-                )));
-            }
-            Ok(Some(value.to_owned()))
-        }
-    }
-}
-
-fn meta_id_label(key: &str) -> &str {
-    match key {
-        KEYSPACE_CONFIG_ENCRYPTION_META_CURRENT_FILE_ID => "current_file_id",
-        KEYSPACE_CONFIG_ENCRYPTION_META_NEXT_FILE_ID => "next_file_id",
-        _ => key,
-    }
+) -> Result<PdEncryptionMetaState, EncryptionConfChangeError> {
+    let current_file_id =
+        parse_keyspace_config_u64(config, KEYSPACE_CONFIG_ENCRYPTION_META_CURRENT_FILE_ID)?
+            .unwrap_or(0);
+    let next_file_id =
+        parse_keyspace_config_u64(config, KEYSPACE_CONFIG_ENCRYPTION_META_NEXT_FILE_ID)?
+            .unwrap_or(0);
+    Ok(PdEncryptionMetaState {
+        current_file_id,
+        next_file_id,
+    })
 }
 
 fn parse_keyspace_config_u64(
