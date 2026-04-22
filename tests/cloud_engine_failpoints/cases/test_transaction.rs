@@ -49,8 +49,8 @@ fn test_undetermined_write_err() {
 
 #[test]
 fn test_raftkv_early_error_report() {
-    let nodes = alloc_node_id_vec(1);
-    let cluster = ServerCluster::new(nodes.clone(), |_, _| {});
+    test_util::init_log_for_test();
+    let cluster = ServerCluster::new(alloc_node_id_vec(1), |_, _| {});
     cluster.wait_region_replicated(&[], 1);
     let mut client = cluster.new_client();
 

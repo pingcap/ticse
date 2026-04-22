@@ -133,6 +133,7 @@ pub struct MergedEngineContext {
     pub master_key: MasterKey,
     pub config: MergedEngineConfig,
     pub security_config: Arc<SecurityConfig>,
+    pub encryption_key_manager: Arc<cloud_encryption::EncryptionKeyManager>,
 
     #[allow(dead_code)]
     pub force_stop: ForceStop, // For test purpose.
@@ -629,9 +630,13 @@ impl MergedEngine {
                 continue;
             }
             tikv_util::set_current_region(region_id);
-            let Some(mut processor) =
-                Preprocessor::new(&raft, merged_store_id, region_id, &ctx.master_key)
-            else {
+            let Some(mut processor) = Preprocessor::new(
+                &raft,
+                merged_store_id,
+                region_id,
+                &ctx.master_key,
+                ctx.encryption_key_manager.clone(),
+            ) else {
                 error!(
                     "{}:{} failed to create preprocessor",
                     merged_store_id, region_id
@@ -1902,6 +1907,7 @@ impl MergedEngine {
                 ctx.store_id,
                 updated_region,
                 &self.ctx.master_key,
+                self.ctx.encryption_key_manager.clone(),
             ) else {
                 info!("{} sync_merged: region is merged or destroyed", tag);
                 return Ok(SyncRegionResult::Dropped);

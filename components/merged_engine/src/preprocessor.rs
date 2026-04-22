@@ -1,8 +1,10 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
+use std::sync::Arc;
+
 use bytes::Buf;
 use cloud_encryption::{EncryptionKey, MasterKey};
-use kvengine::{ENCRYPTION_KEY, GLOBAL_SHARD_END_KEY, ShardMeta, ShardTag};
+use kvengine::{GLOBAL_SHARD_END_KEY, ShardMeta, ShardTag, encryption_key_from_shard_properties};
 use kvproto::{metapb, raft_cmdpb::RaftCmdRequest, raft_serverpb::MergeState};
 use raft_proto::eraftpb::{Entry, HardState};
 use rfengine::{RfEngine, WriteBatch};
@@ -39,6 +41,7 @@ impl Preprocessor {
         store_id: u64,
         region_id: u64,
         master_key: &MasterKey,
+        encryption_key_manager: Arc<cloud_encryption::EncryptionKeyManager>,
     ) -> Option<Self> {
         let shard_meta =
             rfstore::store::load_engine_meta(raft, store_id, region_id).or_else(|| {
@@ -48,9 +51,11 @@ impl Preprocessor {
                 );
                 None
             })?;
-        let encryption_key = shard_meta
-            .get_property(ENCRYPTION_KEY)
-            .map(|v| master_key.decrypt_encryption_key(&v).unwrap());
+        let encryption_key = encryption_key_from_shard_properties(
+            &shard_meta.get_properties_pb(),
+            encryption_key_manager,
+            master_key,
+        );
         let mut region = metapb::Region::default();
         region.set_id(shard_meta.id);
         let epoch = region.mut_region_epoch();

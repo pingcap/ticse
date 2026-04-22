@@ -2495,6 +2495,7 @@ impl<'a> DagTest<'a> {
             read_columnar: true,
             meta_file_cache: new_meta_file_cache(1024 * 1024),
             columnar_meta_cache: ColumnarMetaCache::default(),
+            encryption_key_manager: cluster.get_kvengine(node_id).get_encryption_key_manager(),
         };
         let mem_limiter = MemoryLimiter::new(u64::MAX, None);
 

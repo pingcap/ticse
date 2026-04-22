@@ -9,9 +9,8 @@ use dashmap::DashMap;
 use http::{Response, StatusCode, header, request::Parts};
 use hyper::Body;
 use kvengine::{
-    ENCRYPTION_KEY,
     dfs::{self, Dfs},
-    get_shard_property,
+    encryption_key_from_shard_properties,
     table::{
         ChecksumType, InnerKey, PessimisticAction, TXN_FILE_FORMAT_V1, TXN_FILE_FORMAT_V2,
         txn_file::TxnChunkBuilder,
@@ -260,13 +259,11 @@ impl TxnChunkHandler {
             return Err(box_err!("keyspace range mismatch"));
         }
 
-        let encryption_key =
-            get_shard_property(ENCRYPTION_KEY, snapshot.get_properties()).map(|exported_key| {
-                ctx.master_key
-                    .decrypt_encryption_key(&exported_key)
-                    .unwrap()
-            });
-
+        let encryption_key = encryption_key_from_shard_properties(
+            snapshot.get_properties(),
+            ctx.encryption_key_manager.clone(),
+            &ctx.master_key,
+        );
         let keyspace_info = KeyspaceInfo { encryption_key };
         self.keyspaces.insert(keyspace_id, keyspace_info.clone());
         Ok(keyspace_info)
