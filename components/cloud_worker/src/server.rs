@@ -43,6 +43,7 @@ use tikv_util::{
     metrics::{dump, dump_to},
     quota_limiter::QuotaLimiter,
     time::Instant,
+    warn,
 };
 use tokio::io::{AsyncRead, AsyncWrite};
 
@@ -548,13 +549,15 @@ async fn handle_remote_coprocessor_internal(
     .await;
     drop(mem_limiter_guard);
     if let Err(err) = result {
-        error!("{} remote coprocessor failed, error {:?}", tag, err);
         // CacheFs memory quota wait timeouts surface as `Error::Other(String)`
         // after passing through the coprocessor / iterator layers. Repackage as
         // a retryable `ServerIsBusy` region error so TiKV retries elsewhere.
+        // This is an expected fast-fail path, so log at warn level.
         if is_memory_quota_timeout_err(&err) {
+            warn!("{} remote coprocessor hit memory quota limit, returning ServerIsBusy"; "tag" => tag, "err" => ?err);
             return Ok(make_server_is_busy_response(format!("{}", err)));
         }
+        error!("{} remote coprocessor failed, error {:?}", tag, err);
         if accept_pb {
             let cop_resp = tikv::coprocessor::make_error_response(err);
             let body = hyper::Body::from(cop_resp.write_to_bytes().unwrap());
