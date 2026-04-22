@@ -348,7 +348,16 @@ impl CacheFs {
             })
             .await
             .map_err(|e| e.as_ref().clone())?;
-        self.report_cache_result(cache_miss.load(atomic::Ordering::Acquire));
+        if cache_miss.load(atomic::Ordering::Acquire) {
+            self.cache.sync();
+            KVENGINE_CACHEFS_REQ_COUNTER_VEC
+                .with_label_values(&["miss"])
+                .inc();
+        } else {
+            KVENGINE_CACHEFS_REQ_COUNTER_VEC
+                .with_label_values(&["hit"])
+                .inc();
+        }
         Ok(file)
     }
 
@@ -394,12 +403,7 @@ impl CacheFs {
             })
             .await
             .map_err(|e| e.as_ref().clone())?;
-        self.report_cache_result(cache_miss.load(atomic::Ordering::Acquire));
-        Ok(file)
-    }
-
-    fn report_cache_result(&self, miss: bool) {
-        if miss {
+        if cache_miss.load(atomic::Ordering::Acquire) {
             self.cache.sync();
             KVENGINE_CACHEFS_USAGE_GAUGE.set(self.cache.weighted_size() as i64);
             KVENGINE_CACHEFS_REQ_COUNTER_VEC
@@ -410,6 +414,7 @@ impl CacheFs {
                 .with_label_values(&["hit"])
                 .inc();
         }
+        Ok(file)
     }
 }
 
