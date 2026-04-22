@@ -862,11 +862,12 @@ pub struct Config {
     /// percentage of total pod memory (e.g. "50%").
     pub cop_cache_size: AbsoluteOrPercentSize,
     /// Hard upper bound on total CacheFs-owned memory, including cached
-    /// entries plus bytes evicted from the cache but still referenced by
-    /// in-flight cop tasks. When this budget is reached, new downloads wait
-    /// with backoff; if the wait budget is exhausted, the request fails with
-    /// a retryable `ServerIsBusy` so TiDB retries elsewhere. Must be >=
-    /// `cop_cache_size`. Accepts "10GiB" or "65%".
+    /// entries, bytes evicted from the cache but still referenced by in-flight
+    /// cop tasks, and entries rejected from the cache due to LFU weight limit.
+    /// When this budget is reached, new downloads wait with backoff; if the
+    /// wait budget is exhausted, the request fails with a retryable
+    /// `ServerIsBusy` so TiDB retries elsewhere. Must be >= `cop_cache_size`.
+    /// Accepts "10GiB" or "65%".
     pub cop_cache_strict_memory_limit: AbsoluteOrPercentSize,
     pub cop_block_cache_size: ReadableSize,
     pub cop_block_cache_type: BlockCacheType,
