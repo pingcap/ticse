@@ -315,13 +315,13 @@ pub enum CdcMsg {
         force: bool,
         cb: Box<dyn FnOnce(Result<()>) + Send>,
     },
+    GetKeyspaces {
+        cb: Box<dyn FnOnce(Vec<u32>) + Send>,
+    },
     UnsafeRecoverClear {
         target: UnsafeRecoverClearTarget,
         dry_run: bool,
         cb: Box<dyn FnOnce(Result<Vec<u64>>) + Send>,
-    },
-    GetKeyspaces {
-        cb: Box<dyn FnOnce(Vec<u32>) + Send>,
     },
     Stop,
 }

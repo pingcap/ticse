@@ -72,6 +72,9 @@ impl MergedEngine {
         let mut destroyed_set = HashSet::default();
         let mut raft_wb = WriteBatch::new();
 
+        // The destroy ordering is dependents-first (children before parents) to avoid
+        // transient broken states if the process exits partway through a multi-region
+        // clear.
         while let Some(task) = pending.pop_front() {
             if self.unsafe_recover_has_pending_requested_dependents(
                 task.region_id,
@@ -80,7 +83,7 @@ impl MergedEngine {
             ) {
                 pending.push_back(task);
                 stalled += 1;
-                if stalled > pending.len() {
+                if stalled >= pending.len() {
                     return Err(Error::Other(box_err!(
                         "failed to order unsafe recover clear for requested regions {:?}",
                         requested_regions
@@ -111,6 +114,8 @@ impl MergedEngine {
                 }
             }
 
+            // Mirror the logic in `destroy_regions` for removing all state and metadata for
+            // the region, except clear the region progress in additional.
             self.raft
                 .iterate_peer_states(task.region_id, false, |k, _| {
                     raft_wb.set_state_bytes(
@@ -139,17 +144,14 @@ impl MergedEngine {
             }
             self.clear_cached_bootstrap(task.region_id);
             self.pending_merge_states.remove(&task.region_id);
+            if self.region_progresses.remove(&task.region_id).is_none() {
+                warn!(
+                    "unsafe recover clear region {} has no region progress",
+                    task.region_id
+                )
+            }
+
             self.updated_regions.remove(&task.region_id);
-
-            self.region_progresses
-                .remove(&task.region_id)
-                .ok_or_else(|| {
-                    Error::Other(box_err!(
-                        "unsafe recover clear region {} has no region progress",
-                        task.region_id
-                    ))
-                })?;
-
             destroyed_set.insert(task.region_id);
             destroyed_regions.push(task.region_id);
         }

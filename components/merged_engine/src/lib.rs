@@ -1603,7 +1603,7 @@ impl MergedEngine {
         {
             info!("{} sync_merged: installed pending live bootstrap", tag);
             self.flush_sync_region_wb(ctx, merged_wb, merged_wb_estimated_size);
-            self.load_live_bootstrap_shard_if_keyspace_active(tag, &bootstrap_shard_meta)?;
+            self.try_load_live_bootstrap_shard(tag, &bootstrap_shard_meta)?;
         } else {
             // region is newly inserted, should process parent first.
             info!("{} sync_merged: postpone newly inserted region", tag);
@@ -1613,7 +1613,7 @@ impl MergedEngine {
         let progress = self.region_progresses.get_mut(&updated_region).unwrap();
         let low = progress.synced_index.max(RAFT_INIT_LOG_INDEX) + 1;
         let high: u64 = progress.commit_index() + 1;
-        info!("{} sync_merged: [{}, {})", tag, low, high);
+        debug!("{} sync_merged: [{}, {})", tag, low, high);
         if low >= high {
             return Ok(SyncRegionResult::Finished);
         }
@@ -2174,11 +2174,7 @@ impl MergedEngine {
         self.installable_region_bootstraps.remove(&region_id);
     }
 
-    fn load_live_bootstrap_shard_if_keyspace_active(
-        &self,
-        tag: PeerTag,
-        shard_meta: &ShardMeta,
-    ) -> Result<()> {
+    fn try_load_live_bootstrap_shard(&self, tag: PeerTag, shard_meta: &ShardMeta) -> Result<()> {
         if self.kv.get_shard(shard_meta.id).is_some() {
             return Ok(());
         }
@@ -2241,7 +2237,7 @@ impl MergedEngine {
         progress.update_commit_index(bootstrap.raft_state.get_commit());
         self.newly_bootstrapped_regions.push(region_id);
 
-        info!("{} install_installable_region_bootstrap", bootstrap.shard_meta.tag();
+        info!("{} install live bootstrap", bootstrap.shard_meta.tag();
             "bootstrap" => ?bootstrap, "progress" => ?progress);
         Ok(Some(bootstrap.shard_meta))
     }

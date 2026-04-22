@@ -190,9 +190,9 @@ async fn precheck_unsafe_recover_clear_upstream_stores_impl(
             .map(|peer| peer.get_store_id())
             .filter(|store_id| !skipped_stores.contains(*store_id))
             .collect::<Vec<_>>();
-        offending_store_ids.sort_unstable();
-        offending_store_ids.dedup();
         if !offending_store_ids.is_empty() {
+            offending_store_ids.sort_unstable();
+            offending_store_ids.dedup();
             return Err(Error::UnsafeRecoverClearRejected(format!(
                 "region {region_id} still has an upstream peer on non-skipped stores {:?}",
                 offending_store_ids,
