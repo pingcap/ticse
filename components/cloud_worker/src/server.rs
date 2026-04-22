@@ -554,7 +554,7 @@ async fn handle_remote_coprocessor_internal(
         // 503 so TiKV's remote_dispatcher maps it to RemoteServiceUnavailable
         // and retries with backoff. This is an expected fast-fail path, so log
         // at warn level.
-        if is_memory_limit_err(&err) {
+        if is_memory_quota_err(&err) {
             warn!("remote coprocessor hit memory quota limit"; "tag" => tag, "err" => ?err);
             let body = hyper::Body::from(format!("{}", err));
             return Ok(hyper::Response::builder()
@@ -640,7 +640,7 @@ async fn handle_remote_coprocessor_internal(
 // passing through coprocessor / iterator layers as `Error::Other(String)`.
 // TODO: Add typed `MemoryLimitExceeded` variant to `dfs::Error` and
 // `coprocessor::Error`.
-fn is_memory_limit_err<E: std::fmt::Display>(err: &E) -> bool {
+fn is_memory_quota_err<E: std::fmt::Display>(err: &E) -> bool {
     let s = format!("{}", err);
     s.contains("memory limit exceeded") || s.contains("memory quota wait timeout")
 }
