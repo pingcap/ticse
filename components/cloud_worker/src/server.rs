@@ -624,13 +624,17 @@ async fn handle_remote_coprocessor_internal(
     }
 }
 
-// Detect CacheFs MemoryQuota wait timeouts that have lost their typed
-// variant after passing through coprocessor / iterator layers as
-// `Error::Other(String)`. This is a temporary workaround; the proper fix is
-// to add a typed `MemoryQuotaTimeout` variant to `dfs::Error`.
+// Detect memory pressure errors that should trigger TiKV retry. These include:
+// - dfs::Error::MemoryQuotaWaitTimeout converted to
+//   kvengine::Error::MemoryLimitExceeded
+// - General memory pressure from MemoryLimiter
+// String matching is required because the error loses type information when
+// passing through coprocessor / iterator layers as `Error::Other(String)`.
+// TODO: Add typed `MemoryLimitExceeded` variant to `dfs::Error` and
+// `coprocessor::Error`.
 fn is_memory_quota_timeout_err<E: std::fmt::Display>(err: &E) -> bool {
     let s = format!("{}", err);
-    s.contains("memory quota wait timeout")
+    s.contains("memory limit exceeded") || s.contains("memory quota wait timeout")
 }
 
 fn make_server_is_busy_response(msg: String) -> hyper::Response<hyper::Body> {
