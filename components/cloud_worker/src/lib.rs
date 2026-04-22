@@ -877,8 +877,17 @@ pub struct Config {
     /// elsewhere. Default 2 s is chosen as ~1–2 quota turnover windows
     /// (typical cop task holds a `Bytes` for 100 ms–several seconds): short
     /// enough to shed load fast under sustained pressure, long enough to ride
-    /// through momentary spikes. If production metrics show
-    /// `kv_engine_cachefs_quota_wait_timeout` fires too often, raise this.
+    /// through momentary spikes.
+    ///
+    /// The wait is per file, but `shard.rs::prepare_file` runs all files of
+    /// one cop task concurrently via `runtime.spawn`. So the per-task added
+    /// latency is `max` across files (~2 s), not `sum` (~N × 2 s). Tokio
+    /// scheduling overhead is sub-millisecond and well below 2 s, so total
+    /// added latency is on the order of a few seconds — far below the 60 s
+    /// cop deadline.
+    ///
+    /// If production metrics show `kv_engine_cachefs_quota_wait_timeout`
+    /// fires too often, raise this.
     pub cop_cache_memory_quota_wait_timeout: ReadableDuration,
     pub cop_block_cache_size: ReadableSize,
     pub cop_block_cache_type: BlockCacheType,
