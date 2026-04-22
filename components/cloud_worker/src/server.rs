@@ -550,12 +550,17 @@ async fn handle_remote_coprocessor_internal(
     drop(mem_limiter_guard);
     if let Err(err) = result {
         // CacheFs memory quota wait timeouts surface as `Error::Other(String)`
-        // after passing through the coprocessor / iterator layers. Repackage as
-        // a retryable `ServerIsBusy` region error so TiKV retries elsewhere.
-        // This is an expected fast-fail path, so log at warn level.
-        if is_memory_quota_timeout_err(&err) {
-            warn!("remote coprocessor hit memory quota limit, returning ServerIsBusy"; "tag" => tag, "err" => ?err);
-            return Ok(make_server_is_busy_response(format!("{}", err)));
+        // after passing through the coprocessor / iterator layers. Return HTTP
+        // 503 so TiKV's remote_dispatcher maps it to RemoteServiceUnavailable
+        // and retries with backoff. This is an expected fast-fail path, so log
+        // at warn level.
+        if is_memory_limit_err(&err) {
+            warn!("remote coprocessor hit memory limit"; "tag" => tag, "err" => ?err);
+            let body = hyper::Body::from(format!("{}", err));
+            return Ok(hyper::Response::builder()
+                .status(StatusCode::SERVICE_UNAVAILABLE)
+                .body(body)
+                .unwrap());
         }
         error!("{} remote coprocessor failed, error {:?}", tag, err);
         if accept_pb {
@@ -635,25 +640,9 @@ async fn handle_remote_coprocessor_internal(
 // passing through coprocessor / iterator layers as `Error::Other(String)`.
 // TODO: Add typed `MemoryLimitExceeded` variant to `dfs::Error` and
 // `coprocessor::Error`.
-fn is_memory_quota_timeout_err<E: std::fmt::Display>(err: &E) -> bool {
+fn is_memory_limit_err<E: std::fmt::Display>(err: &E) -> bool {
     let s = format!("{}", err);
     s.contains("memory limit exceeded") || s.contains("memory quota wait timeout")
-}
-
-fn make_server_is_busy_response(msg: String) -> hyper::Response<hyper::Body> {
-    let mut busy = kvproto::errorpb::ServerIsBusy::default();
-    busy.set_reason(msg.clone());
-    let mut errpb = kvproto::errorpb::Error::default();
-    errpb.set_message(msg);
-    errpb.set_server_is_busy(busy);
-    let mut cop_resp = kvproto::coprocessor::Response::default();
-    cop_resp.set_region_error(errpb);
-    let body = hyper::Body::from(cop_resp.write_to_bytes().unwrap());
-    hyper::Response::builder()
-        .status(http::StatusCode::SERVICE_UNAVAILABLE)
-        .header(CONTENT_TYPE, CONTENT_TYPE_PROTOBUF)
-        .body(body)
-        .unwrap()
 }
 
 fn get_dfs_remote_cache_addr(parts: &http::request::Parts) -> Option<&str> {
