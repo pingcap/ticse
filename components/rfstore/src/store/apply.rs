@@ -605,6 +605,26 @@ impl Applier {
             snap = kv.get_snap_access(region_id).unwrap();
             self.snap = Some(snap.clone());
         }
+        if let Some(um) = Self::find_duplicated_write_commit(&snap, key, commit_ts) {
+            warn!(
+                "duplicated commit for key {:?}, {}, start_ts:{}, commit_ts:{}",
+                key,
+                snap.get_tag(),
+                um.start_ts,
+                um.commit_ts
+            );
+            return vec![];
+        }
+        if let Some(um) = Self::find_duplicated_extra_commit(&snap, key, commit_ts) {
+            warn!(
+                "duplicated commit for key {:?} in extra, {}, start_ts:{}, commit_ts:{}",
+                key,
+                snap.get_tag(),
+                um.start_ts,
+                um.commit_ts
+            );
+            return vec![];
+        }
         let item = snap.get(mvcc::WRITE_CF, key, u64::MAX);
         let old_commit_ts = if item.user_meta_len() == 0 {
             0
@@ -623,6 +643,47 @@ impl Applier {
         }
         warn!("duplicated commit for key {:?}, {}", key, snap.get_tag());
         vec![]
+    }
+
+    fn find_duplicated_write_commit(
+        snap: &SnapAccess,
+        key: &[u8],
+        commit_ts: u64,
+    ) -> Option<UserMeta> {
+        let item = snap.get(mvcc::WRITE_CF, key, commit_ts);
+        if item.user_meta_len() == 0 {
+            return None;
+        }
+        let um = UserMeta::from_slice(item.user_meta());
+        (um.commit_ts == commit_ts).then_some(um)
+    }
+
+    fn find_duplicated_extra_commit(
+        snap: &SnapAccess,
+        key: &[u8],
+        commit_ts: u64,
+    ) -> Option<UserMeta> {
+        let mut extra_iter = snap.new_iterator(mvcc::EXTRA_CF, false, false, None, true);
+        extra_iter.seek(key);
+        while extra_iter.valid() && extra_iter.key().starts_with(key) {
+            if extra_iter.key().len() != key.len() + std::mem::size_of::<u64>() {
+                error!(
+                    "unexpected extra cf key length while checking duplicated commit";
+                    "key" => log_wrappers::Value::key(key),
+                    "extra_key" => log_wrappers::Value::value(extra_iter.key()),
+                    "expected_len" => key.len() + std::mem::size_of::<u64>(),
+                    "actual_len" => extra_iter.key().len(),
+                );
+            }
+            if !extra_iter.user_meta().is_empty() {
+                let um = UserMeta::from_slice(extra_iter.user_meta());
+                if um.commit_ts == commit_ts {
+                    return Some(um);
+                }
+            }
+            extra_iter.next();
+        }
+        None
     }
 
     pub(crate) fn rollback(
@@ -3224,7 +3285,9 @@ fn inc_apply_custom_log_metric(tp: CustomRaftLogType) {
 
 #[cfg(test)]
 mod tests {
+    use kvengine::{test_engine::new_test_engine_api_v2, UserMeta};
     use raft_proto::eraftpb::Entry;
+    use txn_types::{Lock, LockType, TimeStamp};
 
     use super::*;
 
@@ -3473,5 +3536,84 @@ mod tests {
         assert!(queue.pick_unpause(2, ""));
         assert!(!queue.pick_unpause(2, ""));
         assert!(queue.must_not_paused());
+    }
+
+    fn new_write_batch(seq: u64) -> kvengine::WriteBatch {
+        let mut wb = kvengine::WriteBatch::default();
+        wb.reset(1);
+        wb.set_sequence(seq);
+        wb
+    }
+
+    #[test]
+    fn test_get_lock_for_commit_accepts_duplicated_write_commit_behind_newer_version() {
+        let (engine, _apply_tx) = new_test_engine_api_v2();
+        let key = engine.key_builder().i_to_outer_key(1);
+
+        let mut old_commit = new_write_batch(10);
+        old_commit.put(
+            mvcc::WRITE_CF,
+            &key,
+            b"old",
+            0,
+            &UserMeta::new(10, 20).to_array(),
+            20,
+        );
+        engine.engine.write(&mut old_commit, &[]);
+
+        let mut newer_commit = new_write_batch(11);
+        newer_commit.put(
+            mvcc::WRITE_CF,
+            &key,
+            b"new",
+            0,
+            &UserMeta::new(30, 40).to_array(),
+            40,
+        );
+        engine.engine.write(&mut newer_commit, &[]);
+
+        let mut applier = Applier::new_for_test();
+        let lock = applier.get_lock_for_commit(&engine.engine, &key, 20, 12);
+        assert!(lock.is_empty());
+    }
+
+    #[test]
+    fn test_get_lock_for_commit_accepts_duplicated_extra_commit() {
+        let (engine, _apply_tx) = new_test_engine_api_v2();
+        let key = engine.key_builder().i_to_outer_key(1);
+        let start_ts = 50;
+        let commit_ts = 60;
+        let lock = Lock::new(
+            LockType::Lock,
+            key.clone(),
+            TimeStamp::new(start_ts),
+            0,
+            None,
+            TimeStamp::zero(),
+            0,
+            TimeStamp::zero(),
+        );
+
+        let mut extra_commit = new_write_batch(10);
+        let extra_key = mvcc::encode_extra_txn_status_key(&key, start_ts);
+        extra_commit.put(
+            mvcc::EXTRA_CF,
+            extra_key.as_ref(),
+            &[0],
+            0,
+            &UserMeta::new(start_ts, commit_ts).to_array(),
+            commit_ts,
+        );
+        engine.engine.write(&mut extra_commit, &[]);
+
+        let mut applier = Applier::new_for_test();
+        let duplicated = applier.get_lock_for_commit(&engine.engine, &key, commit_ts, 11);
+        assert!(duplicated.is_empty());
+
+        let mut lock_write = new_write_batch(12);
+        lock_write.put(mvcc::LOCK_CF, &key, &lock.to_bytes(), 0, &[], 0);
+        engine.engine.write(&mut lock_write, &[]);
+        let loaded = applier.get_lock_for_commit(&engine.engine, &key, commit_ts + 1, 13);
+        assert_eq!(loaded, lock.to_bytes());
     }
 }
