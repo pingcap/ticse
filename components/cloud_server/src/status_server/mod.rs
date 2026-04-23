@@ -922,12 +922,7 @@ impl StatusServer {
                 };
                 observe_snapshot_lock_check(lock_check_result, lock_check_start);
                 if let Err(tikv::coprocessor::Error::Locked(lock_info)) = lock_check_res {
-                    let validation_result = if client_cache_validation.is_some() {
-                        SNAPSHOT_CACHE_VALIDATION_LOCKED
-                    } else {
-                        SNAPSHOT_CACHE_VALIDATION_MISS
-                    };
-                    observe_snapshot_cache_validation(validation_result);
+                    observe_snapshot_cache_validation(SNAPSHOT_CACHE_VALIDATION_LOCKED);
                     delegate_resp.set_locked(lock_info);
                     let body = delegate_resp.write_to_bytes().unwrap();
                     return Ok(make_ok_response(body));

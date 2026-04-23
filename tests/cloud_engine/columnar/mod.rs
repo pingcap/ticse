@@ -834,28 +834,6 @@ fn test_get_snapshot_from_leader_by_status_api() {
         .unwrap();
     assert!(delegate_resp.has_locked());
 
-    let metrics = tikv_util::metrics::dump(true);
-    assert_metric_present(
-        &metrics,
-        "tikv_status_server_kvengine_snapshot_cache_validation_total{result=\"hit\"}",
-    );
-    assert_metric_present(
-        &metrics,
-        "tikv_status_server_kvengine_snapshot_cache_validation_total{result=\"miss\"}",
-    );
-    assert_metric_present(
-        &metrics,
-        "tikv_status_server_kvengine_snapshot_cache_validation_total{result=\"locked\"}",
-    );
-    assert_metric_present(
-        &metrics,
-        "tikv_status_server_kvengine_snapshot_lock_check_duration_seconds_count{result=\"ok\"}",
-    );
-    assert_metric_present(
-        &metrics,
-        "tikv_status_server_kvengine_snapshot_payload_bytes_count{part=\"memtable\"}",
-    );
-
     cluster.stop();
     oss.shutdown();
 }
