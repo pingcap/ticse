@@ -1,12 +1,11 @@
 // Copyright 2020 TiKV Project Authors. Licensed under Apache-2.0.
 
 // #[PerformanceCriticalPath]
-use engine_traits::CF_LOCK;
 use txn_types::{Key, ReqType, TxnExtra};
 
 use crate::storage::{
     ProcessResult, Snapshot, TxnStatus,
-    kv::{CommitWriteHints, Modify, WriteData},
+    kv::WriteData,
     lock_manager::LockManager,
     mvcc::{MvccTxn, SnapshotReader},
     txn::{
@@ -72,17 +71,11 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for Commit {
         let rows = self.keys.len();
         // Pessimistic txn needs key_hashes to wake up waiters
         let mut released_locks = ReleasedLocks::new();
-        let mut commit_hints = CommitWriteHints::default();
+        let mut has_stale_pessimistic_lock_cleanup = false;
         for k in self.keys {
-            let modify_start = txn.modifies_len();
             let released_lock = commit(&mut txn, &mut reader, k, self.commit_ts).await?;
             if matches!(released_lock.as_ref(), Some(lock) if lock.commit_ts.is_zero()) {
-                debug_assert_eq!(txn.modifies_len(), modify_start + 1);
-                debug_assert!(matches!(
-                    txn.modifies.get(modify_start),
-                    Some(Modify::Delete(CF_LOCK, _))
-                ));
-                commit_hints.delete_lock_only_indices.push(modify_start);
+                has_stale_pessimistic_lock_cleanup = true;
             }
             released_locks.push(released_lock);
         }
@@ -93,8 +86,16 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for Commit {
         let backup_ts_checked = txn.take_checked_backup_ts();
         let mut write_data =
             WriteData::new(txn.into_modifies(), TxnExtra::default(), backup_ts_checked);
-        write_data.commit_hints = commit_hints;
-        write_data.set_req_type(ReqType::Commit);
+        // `req_type` is used as the custom raft-log encoding selector here,
+        // not as the original RPC identity. A kv_commit batch with stale
+        // pessimistic-lock cleanup is routed through ResolveLock so it can
+        // reuse the existing delete-lock-only rollback format without adding a
+        // new persisted format. See upstream tikv/tikv#14557.
+        write_data.set_req_type(if has_stale_pessimistic_lock_cleanup {
+            ReqType::ResolveLock
+        } else {
+            ReqType::Commit
+        });
         write_data.set_allowed_on_disk_almost_full();
 
         fail::fail_point!("txn::commit_process_write_finish");
@@ -132,6 +133,7 @@ impl Commit {
 #[cfg(test)]
 mod tests {
     use concurrency_manager::ConcurrencyManager;
+    use engine_traits::CF_LOCK;
     use kvproto::kvrpcpb::{
         Context, ExtraOp, PrewriteRequestPessimisticAction::DoPessimisticCheck,
     };
@@ -139,6 +141,7 @@ mod tests {
     use super::*;
     use crate::storage::{
         Engine, MockLockManager, Statistics, TestEngineBuilder,
+        kv::Modify,
         txn::{
             commands::{WriteContext, test_util as command_test_util},
             tests::{must_acquire_pessimistic_lock, must_pessimistic_prewrite_put},
@@ -182,7 +185,7 @@ mod tests {
     }
 
     #[test]
-    fn test_process_write_records_no_indices_for_duplicate_commit() {
+    fn test_process_write_uses_commit_req_type_for_duplicate_commit() {
         let mut engine = TestEngineBuilder::new().build().unwrap();
         let key = b"k1";
 
@@ -199,17 +202,11 @@ mod tests {
 
         let result = process_commit_write(&mut engine, vec![Key::from_raw(key)], 10, 20);
         assert!(result.to_be_write.modifies.is_empty());
-        assert!(
-            result
-                .to_be_write
-                .commit_hints
-                .delete_lock_only_indices
-                .is_empty()
-        );
+        assert_eq!(result.to_be_write.extra.req_type, ReqType::Commit);
     }
 
     #[test]
-    fn test_process_write_records_no_indices_for_normal_commit() {
+    fn test_process_write_uses_commit_req_type_for_normal_commit() {
         let mut engine = TestEngineBuilder::new().build().unwrap();
         let key = b"k1";
 
@@ -218,17 +215,11 @@ mod tests {
 
         let result = process_commit_write(&mut engine, vec![Key::from_raw(key)], 10, 20);
         assert_eq!(result.to_be_write.modifies.len(), 2);
-        assert!(
-            result
-                .to_be_write
-                .commit_hints
-                .delete_lock_only_indices
-                .is_empty()
-        );
+        assert_eq!(result.to_be_write.extra.req_type, ReqType::Commit);
     }
 
     #[test]
-    fn test_process_write_records_indices_for_pure_delete_only_commit() {
+    fn test_process_write_uses_resolve_lock_req_type_for_delete_only_commit() {
         let mut engine = TestEngineBuilder::new().build().unwrap();
         let key = b"k1";
 
@@ -236,18 +227,16 @@ mod tests {
 
         let result = process_commit_write(&mut engine, vec![Key::from_raw(key)], 10, 20);
         assert_eq!(result.to_be_write.modifies.len(), 1);
-        assert_eq!(
-            result.to_be_write.commit_hints.delete_lock_only_indices,
-            vec![0]
-        );
+        assert_eq!(result.to_be_write.extra.req_type, ReqType::ResolveLock);
         assert!(matches!(
             result.to_be_write.modifies.first(),
-            Some(Modify::Delete(CF_LOCK, modify_key)) if modify_key == &Key::from_raw(key)
+            Some(Modify::Delete(cf, modify_key))
+                if *cf == CF_LOCK && modify_key == &Key::from_raw(key)
         ));
     }
 
     #[test]
-    fn test_process_write_records_delete_lock_only_indices() {
+    fn test_process_write_uses_resolve_lock_req_type_for_mixed_commit() {
         let mut engine = TestEngineBuilder::new().build().unwrap();
         let k1 = b"k1";
         let k2 = b"k2";
@@ -263,13 +252,10 @@ mod tests {
             20,
         );
 
-        assert_eq!(
-            result.to_be_write.commit_hints.delete_lock_only_indices,
-            vec![2]
-        );
+        assert_eq!(result.to_be_write.extra.req_type, ReqType::ResolveLock);
         assert!(matches!(
             result.to_be_write.modifies.get(2),
-            Some(Modify::Delete(CF_LOCK, key)) if key == &Key::from_raw(k2)
+            Some(Modify::Delete(cf, key)) if *cf == CF_LOCK && key == &Key::from_raw(k2)
         ));
     }
 }

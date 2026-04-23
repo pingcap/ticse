@@ -182,7 +182,7 @@ impl<'a> CustomRaftLog<'a> {
     }
 
     // The top-level `ResolveLock` log is also reused by cloud_server's
-    // `kv_commit` compatibility path for stale pessimistic lock cleanup. In
+    // `kv_commit` path when commit needs stale pessimistic lock cleanup. In
     // that case, normal commit items are encoded as `Commit`, and delete-only
     // lock cleanup is encoded as `Rollback { start_ts: 0, delete_lock: true }`.
     pub fn iterate_resolve_lock(&self, mut f: impl FnMut(CustomRaftLogType, &[u8], u64, bool)) {

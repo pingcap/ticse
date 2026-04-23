@@ -264,11 +264,6 @@ impl PessimisticLockPair for Modify {
     }
 }
 
-#[derive(Default, Debug, Clone, PartialEq, Eq)]
-pub struct CommitWriteHints {
-    pub delete_lock_only_indices: Vec<usize>,
-}
-
 #[derive(Default)]
 pub struct WriteData {
     pub modifies: Vec<Modify>,
@@ -277,7 +272,6 @@ pub struct WriteData {
     pub disk_full_opt: DiskFullOpt,
     pub txn_file: Option<TxnFileRef>,
     pub backup_ts_checked: Option<TrackedBackupTs>,
-    pub commit_hints: CommitWriteHints,
 }
 
 impl From<Vec<Modify>> for WriteData {
@@ -299,7 +293,6 @@ impl WriteData {
             disk_full_opt: DiskFullOpt::NotAllowedOnFull,
             txn_file: None,
             backup_ts_checked,
-            commit_hints: CommitWriteHints::default(),
         }
     }
 
