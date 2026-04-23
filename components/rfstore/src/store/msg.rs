@@ -24,6 +24,7 @@ use raftstore::store::{
 };
 use smallvec::{SmallVec, smallvec};
 use tikv_util::time::Instant;
+use trace_event::types::TraceContext;
 use tracker::{TrackerToken, get_tls_tracker_token};
 
 use super::{Peer, PeerInbox, RaftApplyState};
@@ -313,13 +314,15 @@ pub(crate) enum IoWorkerTask {
 pub struct RaftCommand {
     pub send_time: Instant,
     pub request: RaftCmdRequest,
+    pub trace_ctx: TraceContext,
     pub callback: Callback,
 }
 
 impl RaftCommand {
-    pub fn new(request: RaftCmdRequest, callback: Callback) -> Self {
+    pub fn new(request: RaftCmdRequest, trace_ctx: TraceContext, callback: Callback) -> Self {
         Self {
             request,
+            trace_ctx,
             callback,
             send_time: Instant::now(),
         }
