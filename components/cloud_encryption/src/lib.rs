@@ -21,7 +21,7 @@ use rand::RngCore;
 use serde_derive::{Deserialize, Serialize};
 use strum::{Display, EnumString};
 use thiserror::Error;
-use tikv_util::{defer, time::Instant, AsyncSafeRuntime};
+use tikv_util::{AsyncSafeRuntime, defer, time::Instant};
 use zeroize::Zeroize;
 
 use crate::metrics::*;
