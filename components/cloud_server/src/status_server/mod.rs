@@ -3473,7 +3473,7 @@ async fn check_follower_available_space(
     while let Some(res) = join_set.join_next().await {
         match res {
             Ok(Ok((store_id, stats))) => {
-                if !has_valid_store_space_stats(stats) {
+                if stats.capacity == 0 {
                     // A store can briefly return default zero stats after PD leader
                     // switch or before a fresh store heartbeat repopulates PD.
                     // Return not leader to make caller retry.
@@ -3518,10 +3518,6 @@ async fn check_follower_available_space(
             ),
         ))
     }
-}
-
-fn has_valid_store_space_stats(stats: StoreStatsLite) -> bool {
-    stats.capacity > 0
 }
 
 fn is_store_low_space(stats: StoreStatsLite, low_space_threshold: AbsoluteOrPercentSize) -> bool {
@@ -3680,7 +3676,7 @@ fn get_first_path_segment(path: &str) -> &str {
 mod tests {
     use hyper::{Body, Request, header::CONTENT_TYPE};
 
-    use super::{StoreStatsLite, get_first_path_segment, has_valid_store_space_stats};
+    use super::get_first_path_segment;
     use crate::StatusServer;
 
     #[test]
@@ -3760,19 +3756,5 @@ mod tests {
             resp.headers().get("Content-Disposition").unwrap(),
             "attachment; filename=\"profile.svg\""
         );
-    }
-
-    #[test]
-    fn test_has_valid_store_space_stats() {
-        assert!(!has_valid_store_space_stats(StoreStatsLite {
-            update_time_secs: 1,
-            capacity: 0,
-            available: 0,
-        }));
-        assert!(has_valid_store_space_stats(StoreStatsLite {
-            update_time_secs: 1,
-            capacity: 1024,
-            available: 0,
-        }));
     }
 }
