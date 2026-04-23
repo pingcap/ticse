@@ -18,6 +18,7 @@ use rfstore::{
     router::RaftStoreRouter,
     store::{
         Callback, Engines, LocalReader, RaftBatchSystem, StoreMeta, StoreMsg, Transport,
+        TxnFileLockResolveLimiter, TxnFileLockResolveScheduler,
         config_manager::RfstoreConfigManager,
     },
 };
@@ -67,6 +68,7 @@ pub struct NodeCluster {
     local_readers: HashMap<u64, LocalReader>,
     simulate_trans: HashMap<u64, SimulateChannelTransport>,
     concurrency_managers: HashMap<u64, ConcurrencyManager>,
+    txn_file_lock_resolve_limiters: HashMap<u64, TxnFileLockResolveLimiter>,
 }
 
 impl NodeCluster {
@@ -78,6 +80,7 @@ impl NodeCluster {
             local_readers: HashMap::default(),
             simulate_trans: HashMap::default(),
             concurrency_managers: HashMap::default(),
+            txn_file_lock_resolve_limiters: HashMap::default(),
         }
     }
 
@@ -161,12 +164,19 @@ impl Simulator for NodeCluster {
         // avoid spawn-time unwraps.
         resource_controller
             .set_transfer_leader_limiter(TransferLeaderLimiter::new(cfg.resource_control.clone()));
+        let (txn_file_lock_resolve_scheduler, _txn_file_lock_resolve_receiver) =
+            tikv_util::worker::dummy_scheduler();
+        let txn_file_lock_resolve_scheduler =
+            TxnFileLockResolveScheduler::new(txn_file_lock_resolve_scheduler);
+        let txn_file_lock_resolve_limiter =
+            TxnFileLockResolveLimiter::new(rf_store_cfg.txn_file_lock_active_resolve.concurrency);
 
         node.start(
             engines,
             Box::new(simulate_trans.clone()),
             Box::new(simulate_trans.clone()),
             pd_worker,
+            txn_file_lock_resolve_scheduler,
             Arc::new(Mutex::new(store_meta)),
             coprocessor_host,
             importer,
@@ -178,6 +188,8 @@ impl Simulator for NodeCluster {
 
         let node_id = node.id();
         self.concurrency_managers.insert(node_id, cm_clone);
+        self.txn_file_lock_resolve_limiters
+            .insert(node_id, txn_file_lock_resolve_limiter);
 
         self.trans
             .routers
@@ -196,15 +208,21 @@ impl Simulator for NodeCluster {
             node.stop();
         }
         self.local_readers.remove(&node_id);
+        self.txn_file_lock_resolve_limiters.remove(&node_id);
         self.trans.routers.lock().unwrap().remove(&node_id).unwrap();
     }
 
     fn get_rfstore_config_manager(&mut self, node_id: u64) -> RfstoreConfigManager {
+        let txn_file_lock_resolve_limiter = self
+            .txn_file_lock_resolve_limiters
+            .get(&node_id)
+            .unwrap()
+            .clone();
         self.nodes
             .get_mut(&node_id)
             .unwrap()
             .mut_raft_batch_system()
-            .get_rfstore_config_manager()
+            .get_rfstore_config_manager(txn_file_lock_resolve_limiter)
     }
 
     fn get_node_ids(&self) -> HashSet<u64> {

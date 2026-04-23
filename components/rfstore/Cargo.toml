@@ -7,7 +7,7 @@ edition = "2018"
 publish = false
 
 [features]
-testexport = ["kvengine/testexport"]
+testexport = ["cloud_encryption/testexport", "kvengine/testexport"]
 failpoints = ["fail/failpoints"]
 
 [dependencies]
