@@ -31,6 +31,7 @@ use tikv_util::{
     time::{Instant, InstantExt},
     timer::GLOBAL_TIMER_HANDLE,
 };
+use trace_event::types::EventFieldValue;
 
 use crate::{
     Error, RaftRouter, Result,
@@ -285,6 +286,12 @@ impl From<kvengine::ShardTag> for PeerTag {
             store_id: tag.engine_id,
             id_ver: RegionIdVer::new(tag.id_ver.id, tag.id_ver.ver),
         }
+    }
+}
+
+impl trace_event::types::AsEventFieldValue for PeerTag {
+    fn as_event_field_value(self) -> EventFieldValue {
+        EventFieldValue::String(format!("{}", self))
     }
 }
 

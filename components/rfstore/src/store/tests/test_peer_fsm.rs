@@ -528,7 +528,7 @@ fn test_propose_raft_command() {
                 .has_region_not_found()
         );
     }));
-    handler.propose_raft_command(RaftCmdRequest::default(), cb, None);
+    handler.propose_raft_command(RaftCmdRequest::default(), TraceContext::default(), cb, None);
     // Mark shutdown to avoid panic on CmdEpochChecker drop.
     set_properties(Some(GroupProperties::default()));
     mark_shutdown();
@@ -1044,6 +1044,7 @@ fn test_validate_split_region() {
 }
 
 use rstest::rstest;
+use trace_event::types::TraceContext;
 
 fn callback_expect_no_error() -> Callback {
     Callback::write(Box::new(|resp| {
