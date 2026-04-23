@@ -8,7 +8,10 @@ pub(crate) mod metadata;
 pub(crate) mod parquet;
 pub(crate) mod row_schema;
 
-pub mod snapshot_reader;
+#[cfg(test)]
+pub(crate) mod snapshot_reader {
+    pub use native_br::snapshot_reader::*;
+}
 
 pub use context::PackedExportContext;
 pub use export::{

@@ -11,16 +11,13 @@ use kvengine::{
     dfs::{self, Dfs, FileType, Options},
 };
 use kvenginepb::PackedBackup;
+use native_br::snapshot_reader::{
+    SnapshotKvScanner, new_default_snapshot_read_ctx, new_default_snapshot_txn_chunk_manager,
+};
 use schema::KvScanner;
 use txn_types::TimeStamp;
 
-use crate::{
-    ExportTableTarget, ResolvedExportTable,
-    export::load_resolved_export_tables,
-    snapshot_reader::{
-        SnapshotKvScanner, new_default_snapshot_read_ctx, new_default_snapshot_txn_chunk_manager,
-    },
-};
+use crate::{ExportTableTarget, ResolvedExportTable, export::load_resolved_export_tables};
 /// The export-facing offline snapshot context built directly from one packed
 /// backup.
 ///

@@ -152,11 +152,25 @@ impl SnapshotKvScanner {
     }
 
     pub fn shard_count(&self, start: &[u8], end: &[u8]) -> usize {
+        self.shard_scan_ranges(start, end).len()
+    }
+
+    /// Split one half-open key range into the shard-aligned subranges the
+    /// scanner will visit.
+    ///
+    /// Each returned pair stays within one shard's `[outer_start, outer_end)`
+    /// boundary while still covering the original `start..end` range without
+    /// overlap.
+    pub fn shard_scan_ranges(&self, start: &[u8], end: &[u8]) -> Vec<(Vec<u8>, Vec<u8>)> {
+        if start >= end {
+            return Vec::new();
+        }
+
         let idx = self
             .metas
             .binary_search_by(|meta| meta.range.outer_end.chunk().cmp(start))
             .unwrap_or_else(|e| e);
-        let mut count = 0;
+        let mut ranges = Vec::new();
         for meta in &self.metas[idx..] {
             if meta.range.outer_end.chunk() == start {
                 continue;
@@ -164,9 +178,21 @@ impl SnapshotKvScanner {
             if meta.range.outer_start.chunk() >= end {
                 break;
             }
-            count += 1;
+            let range_start = if meta.range.outer_start.chunk() > start {
+                meta.range.outer_start.chunk()
+            } else {
+                start
+            };
+            let range_end = if meta.range.outer_end.chunk() < end {
+                meta.range.outer_end.chunk()
+            } else {
+                end
+            };
+            if range_start < range_end {
+                ranges.push((range_start.to_vec(), range_end.to_vec()));
+            }
         }
-        count
+        ranges
     }
 
     fn get_snap(&self, meta: &ShardMeta) -> Result<SnapAccess, String> {
@@ -244,6 +270,7 @@ mod tests {
         test_engine::{ApplyTask, new_test_engine_api_v2},
         txn_chunk_manager::{TxnChunkManager, TxnChunkManagerConfig, with_pool_size},
     };
+    use kvenginepb::ChangeSet;
     use tikv_util::mpsc;
 
     use super::*;
@@ -252,6 +279,51 @@ mod tests {
         let (result_tx, result_rx) = mpsc::bounded(1);
         applier_tx.send(ApplyTask::new_wb(wb, result_tx)).unwrap();
         result_rx.recv().unwrap().unwrap();
+    }
+
+    fn test_shard_meta(shard_id: u64, start: &[u8], end: &[u8]) -> ShardMeta {
+        let mut shard = ChangeSet::new();
+        shard.shard_id = shard_id;
+        shard.shard_ver = 1;
+        shard.sequence = 1;
+        let snap = shard.mut_snapshot();
+        snap.set_outer_start(start.to_vec());
+        snap.set_outer_end(end.to_vec());
+        snap.inner_key_off = 0;
+        snap.mut_properties().shard_id = shard_id;
+        ShardMeta::new(shard_id, &shard)
+    }
+
+    #[test]
+    fn shard_scan_ranges_split_input_by_shard_boundaries() {
+        let dfs: Arc<dyn Dfs> = Arc::new(InMemFs::new());
+        let txn_chunk_manager = TxnChunkManager::new(
+            vec![],
+            dfs.clone(),
+            BlockCache::None,
+            None,
+            with_pool_size(1),
+            TxnChunkManagerConfig::default(),
+        );
+        let scanner = SnapshotKvScanner::without_engine(
+            TimeStamp::new(1),
+            vec![
+                test_shard_meta(1, b"a", b"d"),
+                test_shard_meta(2, b"d", b"g"),
+                test_shard_meta(3, b"g", b"z"),
+            ],
+            new_default_snapshot_read_ctx(dfs, MasterKey::new(&[7u8; 32]), txn_chunk_manager),
+        );
+
+        assert_eq!(
+            scanner.shard_scan_ranges(b"b", b"k"),
+            vec![
+                (b"b".to_vec(), b"d".to_vec()),
+                (b"d".to_vec(), b"g".to_vec()),
+                (b"g".to_vec(), b"k".to_vec()),
+            ]
+        );
+        assert_eq!(scanner.shard_count(b"b", b"k"), 3);
     }
 
     #[test]

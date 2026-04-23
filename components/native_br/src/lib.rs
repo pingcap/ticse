@@ -21,10 +21,4 @@ pub mod wal;
 
 pub use error::Result;
 
-pub mod packed_to_iceberg {
-    pub use ::packed_to_iceberg::*;
-}
-
-pub mod snapshot_reader {
-    pub use ::packed_to_iceberg::snapshot_reader::*;
-}
+pub mod snapshot_reader;

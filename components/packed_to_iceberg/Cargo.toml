@@ -21,6 +21,7 @@ hex = { workspace = true }
 iceberg = { workspace = true, features = ["storage-memory"] }
 kvengine = { workspace = true }
 kvenginepb = { workspace = true }
+native_br = { workspace = true }
 parquet = { workspace = true }
 schema = { workspace = true }
 serde_json = { workspace = true }
