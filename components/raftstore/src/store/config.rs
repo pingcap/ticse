@@ -466,6 +466,8 @@ impl Default for Config {
             check_peers_availability_interval: ReadableDuration::secs(30),
             ia_kv_size_discount: 0.5,
             idle_worker_tick_slow: true,
+            // The kv engine meta diff optimization is disabled by default since
+            // it add new meta keys and breaks downgrade compatibility.
             enable_kv_engine_meta_diff: false,
             kv_engine_meta_diff_rewrite_percent: 20,
             raft_worker_max_batch_size: ReadableSize::mb(1),
