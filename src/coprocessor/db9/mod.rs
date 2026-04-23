@@ -2150,12 +2150,33 @@ fn bitwise_internal_functions_match_pg_semantics() {
     assert_eq!(
         eval_shift_function(
             "__db9_shl",
-            vec![StoredValue::Int32(1), StoredValue::Int32(32)],
+            vec![StoredValue::Int32(1), StoredValue::Int32(31)],
             "<<",
             true,
         )
         .unwrap(),
-        StoredValue::Int32(1)
+        StoredValue::Int32(1_i32 << 31)
+    );
+    assert_eq!(
+        eval_shift_function(
+            "__db9_shl",
+            vec![StoredValue::Int64(1), StoredValue::Int64(63)],
+            "<<",
+            true,
+        )
+        .unwrap(),
+        StoredValue::Int64(1_i64 << 63)
+    );
+    assert_eq!(
+        eval_shift_function(
+            "__db9_shl",
+            vec![StoredValue::Int32(1), StoredValue::Int32(32)],
+            "<<",
+            true,
+        )
+        .unwrap_err()
+        .to_string(),
+        "shift count 32 out of range for integer"
     );
     assert_eq!(
         eval_shift_function(
@@ -2164,8 +2185,9 @@ fn bitwise_internal_functions_match_pg_semantics() {
             "<<",
             true,
         )
-        .unwrap(),
-        StoredValue::Int32(2)
+        .unwrap_err()
+        .to_string(),
+        "shift count 33 out of range for integer"
     );
     assert_eq!(
         eval_shift_function(
@@ -2174,8 +2196,20 @@ fn bitwise_internal_functions_match_pg_semantics() {
             ">>",
             false,
         )
-        .unwrap(),
-        StoredValue::Int32(-1)
+        .unwrap_err()
+        .to_string(),
+        "shift count 32 out of range for integer"
+    );
+    assert_eq!(
+        eval_shift_function(
+            "__db9_shl",
+            vec![StoredValue::Int64(42), StoredValue::Int64(-1)],
+            "<<",
+            true,
+        )
+        .unwrap_err()
+        .to_string(),
+        "shift count -1 out of range for bigint"
     );
 }
 
