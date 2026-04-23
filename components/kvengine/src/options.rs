@@ -158,7 +158,7 @@ impl Default for Options {
             build_columnar: AtomicBool::new(false),
             build_fts_index: AtomicBool::new(false),
             read_columnar: false,
-            gc_lock_extra_cf: true,
+            gc_lock_extra_cf: false,
             low_space_threshold: 0,
             file_ttl: 1800, // 30 minutes
         }

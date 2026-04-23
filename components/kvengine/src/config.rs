@@ -216,7 +216,7 @@ impl Default for Config {
             build_columnar: false,
             build_fts_index: false,
             read_columnar: false,
-            gc_lock_extra_cf: true,
+            gc_lock_extra_cf: false,
             file_ttl: 1800, // 1800s, i.e., 30 minutes
         }
     }
