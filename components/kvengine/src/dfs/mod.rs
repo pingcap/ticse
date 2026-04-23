@@ -282,6 +282,13 @@ pub struct CacheFs {
     /// Allocation failures trigger a short decorrelated-backoff wait; on
     /// timeout the read returns `Error::MemoryQuotaWaitTimeout` which the
     /// cop-worker handler maps to HTTP 503 so TiKV retries elsewhere.
+    ///
+    /// Coverage: only reads whose caller provides a size hint go through the
+    /// quota. Reads without a size hint (Schema / VectorIndex /
+    /// EncryptionDict) fall back to the legacy path and are NOT counted
+    /// against the quota. The `kv_engine_cachefs_quota_nohint_fallback_total`
+    /// counter tracks this fallback so operators can verify it stays
+    /// low-volume in production.
     quota: Option<Arc<MemoryQuota>>,
     /// How long a single download waits for the memory quota to free before
     /// giving up. See `cop_cache_memory_quota_wait_timeout` in
@@ -330,13 +337,19 @@ impl CacheFs {
         // When the caller can't provide one (Schema / VectorIndex /
         // EncryptionDict), fall back to the legacy path. These file types are
         // low-volume and off the hot path, so skipping quota accounting for
-        // them has negligible impact on the total memory budget.
+        // them has negligible impact on the total memory budget. The
+        // `kv_engine_cachefs_quota_nohint_fallback_total` counter tracks this
+        // bypass so operators can verify the low-volume assumption.
         let file = match (&self.quota, size_hint) {
             (Some(quota), Some(size)) => {
                 self.read_file_with_quota(file_id, full_range_opts, quota.clone(), size)
                     .await?
             }
-            _ => self.read_file_legacy(file_id, full_range_opts).await?,
+            (Some(_), None) => {
+                KVENGINE_CACHEFS_QUOTA_NOHINT_FALLBACK.inc();
+                self.read_file_legacy(file_id, full_range_opts).await?
+            }
+            (None, _) => self.read_file_legacy(file_id, full_range_opts).await?,
         };
 
         if let Some(end_off) = opts.end_off {

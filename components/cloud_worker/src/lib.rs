@@ -871,6 +871,14 @@ pub struct Config {
     /// wait budget is exhausted, the request fails with HTTP 503 so TiKV
     /// retries elsewhere. Must be >= `cop_cache_size`. Accepts "10GiB" or
     /// "65%".
+    ///
+    /// Coverage: the quota only tracks reads whose caller provides a size
+    /// hint (SST downloads on the cop-worker path). Reads without a size
+    /// hint (Schema / VectorIndex / EncryptionDict) bypass the quota and
+    /// are counted by `kv_engine_cachefs_quota_nohint_fallback_total`.
+    /// These file types are expected to stay low-volume; sustained growth
+    /// on that counter means they now contribute meaningful bytes and the
+    /// quota no longer fully bounds total CacheFs memory.
     pub cop_cache_strict_memory_quota: AbsoluteOrPercentSize,
     /// Max time a CacheFs download waits for the strict memory quota to free
     /// before failing the request with HTTP 503 so TiKV retries elsewhere.

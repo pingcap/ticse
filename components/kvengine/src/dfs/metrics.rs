@@ -130,6 +130,14 @@ lazy_static! {
         exponential_buckets(0.001, 2.0, 14).unwrap()
     )
     .unwrap();
+    pub static ref KVENGINE_CACHEFS_QUOTA_NOHINT_FALLBACK: IntCounter = register_int_counter!(
+        "kv_engine_cachefs_quota_nohint_fallback_total",
+        "CacheFs reads that bypassed the strict memory quota because the caller \
+         did not provide a size hint (Schema / VectorIndex / EncryptionDict). \
+         Expected to stay low-volume; sustained growth means those file types \
+         now contribute meaningful bytes and should be covered by the quota.",
+    )
+    .unwrap();
 }
 
 lazy_static! {
