@@ -58,8 +58,7 @@ impl MergedEngine {
             return Ok(Vec::new());
         }
 
-        let requested_set: HashSet<u64> = requested_regions.iter().copied().collect();
-        let mut pending = VecDeque::with_capacity(requested_regions.len());
+        let mut pending = Vec::with_capacity(requested_regions.len());
         pending.extend(requested_regions.iter().copied().map(|region_id| {
             UnsafeRecoverDestroyTask {
                 region_id,
@@ -67,32 +66,16 @@ impl MergedEngine {
             }
         }));
 
-        let mut stalled = 0usize;
         let mut destroyed_regions = Vec::with_capacity(requested_regions.len());
-        let mut destroyed_set = HashSet::default();
         let mut raft_wb = WriteBatch::new();
+        let mut next = 0;
 
-        // The destroy ordering is dependents-first (children before parents) to avoid
-        // transient broken states if the process exits partway through a multi-region
-        // clear.
-        while let Some(task) = pending.pop_front() {
-            if self.unsafe_recover_has_pending_requested_dependents(
-                task.region_id,
-                &requested_set,
-                &destroyed_set,
-            ) {
-                pending.push_back(task);
-                stalled += 1;
-                if stalled >= pending.len() {
-                    return Err(Error::Other(box_err!(
-                        "failed to order unsafe recover clear for requested regions {:?}",
-                        requested_regions
-                    )));
-                }
-                continue;
-            }
-            stalled = 0;
-
+        // Intentionally destroy requested regions one by one in the caller-visible
+        // order instead of reordering them dependents-first. An interrupted
+        // admin clear is rare, and restart can rebuild the dependency edges
+        // from replay/bootstrap state before apply resumes.
+        while let Some(task) = pending.get(next).copied() {
+            next += 1;
             let keyspace_id =
                 self.unsafe_recover_take_destroy_keyspace_id(task.region_id, task.keyspace_id)?;
             let parent_id = self.unsafe_recover_parent_id(task.region_id);
@@ -106,7 +89,7 @@ impl MergedEngine {
                             "parent_region" => parent_id,
                             "cleared_child_region" => task.region_id,
                         );
-                        pending.push_back(UnsafeRecoverDestroyTask {
+                        pending.push(UnsafeRecoverDestroyTask {
                             region_id: parent_id,
                             keyspace_id: Some(parent_keyspace_id),
                         });
@@ -152,7 +135,6 @@ impl MergedEngine {
             }
 
             self.updated_regions.remove(&task.region_id);
-            destroyed_set.insert(task.region_id);
             destroyed_regions.push(task.region_id);
         }
 
@@ -163,23 +145,6 @@ impl MergedEngine {
         }
         self.manifest.persist().expect("persist manifest");
         Ok(destroyed_regions)
-    }
-
-    fn unsafe_recover_has_pending_requested_dependents(
-        &self,
-        region_id: u64,
-        requested_set: &HashSet<u64>,
-        destroyed_set: &HashSet<u64>,
-    ) -> bool {
-        let mut has_pending = false;
-        self.raft.with_dependents(region_id, |dependents| {
-            has_pending = dependents.iter().copied().any(|dependent_id| {
-                requested_set.contains(&dependent_id)
-                    && !destroyed_set.contains(&dependent_id)
-                    && self.raft.get_truncated_index(dependent_id) != Some(TRUNCATE_ALL_INDEX)
-            });
-        });
-        has_pending
     }
 
     fn unsafe_recover_parent_id(&mut self, region_id: u64) -> Option<u64> {

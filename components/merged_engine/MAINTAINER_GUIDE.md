@@ -208,6 +208,10 @@
   destroy body instead of changing `destroy_regions()`. This keeps the safe
   replay path unchanged while allowing admin clear to synchronously remove the
   full requested set.
+- Admin clear destroys the explicit request one region at a time in the
+  caller-visible order instead of reordering it dependents-first. If the
+  process does fail partway through that rare admin flow, restart rebuilds the
+  dependency graph from replay/bootstrap state before apply resumes.
 - When a cleared child removes the last dependency edge from a parent that is
   already tombstoned in `delay_destroy_regions`, the parent is immediately
   pulled into the same destroy pass. This mirrors normal dependency-unblock

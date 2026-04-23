@@ -492,6 +492,10 @@
 - The response reports only the explicit requested region set. Internal cleanup
   may also destroy delayed tombstone parents when the final dependency edge is
   removed; that side effect is logged but not surfaced in the HTTP payload.
+- The merged-engine execution step keeps the operator-visible request order
+  instead of reordering dependents-first. That admin flow is expected to be
+  rare, and restart can rebuild dependency edges from replay/bootstrap state if
+  the process exits mid-clear.
 
 ## Safepoint management
 ### Ensuring start_ts safety
