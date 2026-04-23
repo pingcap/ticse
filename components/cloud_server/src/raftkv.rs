@@ -781,9 +781,9 @@ impl ReadIndexObserver for ReplicaReadLockChecker {
 ///
 /// commit
 /// modify:put cf_write + modify::del cf_lock
-/// note: if commit only needs to clean up a stale pessimistic lock, it is
-/// encoded as ResolveLock instead of Commit so we can reuse the existing
-/// delete-lock-only rollback entry format.
+/// note: if a commit batch also needs to clean up stale pessimistic locks, the
+/// command is routed through ResolveLock so it can reuse the existing
+/// delete-lock-only rollback entry format. See upstream tikv/tikv#14557.
 ///
 /// rollback
 /// modify:del cf_lock
@@ -826,11 +826,7 @@ pub fn modifies_to_requests(_ctx: &Context, data: &mut WriteData) -> CustomReque
         match data.extra.req_type {
             ReqType::PessimisticLock => build_pessimistic_lock(builder, modifies),
             ReqType::Prewrite => build_prewrite(builder, modifies),
-            ReqType::Commit => build_commit(
-                builder,
-                modifies,
-                &data.commit_hints.delete_lock_only_indices,
-            ),
+            ReqType::Commit => build_commit(builder, modifies),
             ReqType::PessimisticRollback => build_pessimistic_rollback(builder, modifies),
             ReqType::CheckTxnStatus => build_check_txn_status(builder, modifies),
             ReqType::CheckSecondaryLocks | ReqType::Rollback => build_rollback(builder, modifies),
@@ -912,82 +908,12 @@ fn append_compact_commit_entries(builder: &mut CustomBuilder, modifies: &[Modify
     }
 }
 
-fn build_commit(
-    builder: &mut CustomBuilder,
-    modifies: Vec<Modify>,
-    delete_lock_only_indices: &[usize],
-) {
+fn build_commit(builder: &mut CustomBuilder, modifies: Vec<Modify>) {
     // In the legacy compact `Commit` format, only `Put(CF_WRITE)` is persisted.
     // The matching `Delete(CF_LOCK)` is implicit because apply replays the entry
     // through `commit_lock()`, which writes CF_WRITE and deletes CF_LOCK as one
     // operation.
     //
-    // After the upstream pessimistic-commit cleanup, a `kv_commit` request may
-    // also contain a delete-only `Delete(CF_LOCK)` for a stale pessimistic lock.
-    // That cleanup has no `commit_ts`, so it cannot be represented by the old
-    // compact `Commit` payload without introducing a new persisted format.
-    //
-    // Upstream reference:
-    // https://github.com/tikv/tikv/pull/14557
-    //
-    // To keep raft-log bytes compatible with existing binaries, we rewrite such
-    // commit batches as a top-level `ResolveLock` log instead:
-    //   - normal committed keys stay `Commit` sub-entries;
-    //   - stale pessimistic lock cleanup becomes `Rollback { start_ts: 0,
-    //     delete_lock: true }`.
-    //
-    // rfstore already treats `Rollback(start_ts = 0, delete_lock = true)` as an
-    // existing "delete lock only" entry, so this preserves the old on-disk log
-    // format while still fixing the commit semantics.
-    debug_assert!(
-        delete_lock_only_indices
-            .windows(2)
-            .all(|indices| indices[0] < indices[1]),
-        "delete_lock_only_indices must be strictly increasing"
-    );
-    debug_assert!(
-        delete_lock_only_indices
-            .iter()
-            .all(|&idx| matches!(modifies.get(idx), Some(Modify::Delete(CF_LOCK, _)))),
-        "delete_lock_only_indices must point to Delete(CF_LOCK) modifies"
-    );
-
-    if !delete_lock_only_indices.is_empty() {
-        // `kv_commit` processing records the exact modify indices of
-        // delete-lock-only stale pessimistic lock cleanup. That lets us encode
-        // mixed commit/unlock batches without re-inferring per-key semantics
-        // from the raw modify list here.
-        let mut delete_lock_only_indices = delete_lock_only_indices.iter().copied().peekable();
-        for (idx, modify) in modifies.iter().enumerate() {
-            let is_delete_lock_only = delete_lock_only_indices.peek().copied() == Some(idx);
-            match modify {
-                Modify::Put(CF_WRITE, key, _) => {
-                    debug_assert!(!is_delete_lock_only);
-                    let commit_ts = key.decode_ts().unwrap();
-                    let raw_key = key.to_raw().unwrap();
-                    builder.append_type(rlog::CustomRaftLogType::Commit);
-                    builder.append_commit(&raw_key, commit_ts.into_inner());
-                    // value will be fetched during applying.
-                }
-                Modify::Delete(CF_LOCK, key) => {
-                    if is_delete_lock_only {
-                        delete_lock_only_indices.next();
-                        let raw_key = key.to_raw().unwrap();
-                        // Reuse the existing ResolveLock delete-lock-only
-                        // encoding. `start_ts == 0` is the compatibility
-                        // sentinel consumed by `Apply::rollback()`.
-                        builder.append_type(rlog::CustomRaftLogType::Rollback);
-                        builder.append_rollback(&raw_key, 0, true);
-                    }
-                }
-                _ => unreachable!("unexpected modify: {:?}", modify),
-            }
-        }
-        debug_assert!(delete_lock_only_indices.next().is_none());
-        builder.set_type(rlog::CustomRaftLogType::ResolveLock);
-        return;
-    }
-
     builder.set_type(rlog::CustomRaftLogType::Commit);
     append_compact_commit_entries(builder, &modifies);
 }
@@ -1141,9 +1067,9 @@ fn build_resolve_lock(builder: &mut CustomBuilder, modifies: Vec<Modify>) {
                 if write.write_type != WriteType::Rollback {
                     assert!(matches!(&modifies[1], Modify::Delete(CF_LOCK, _)));
                     builder.append_type(rlog::CustomRaftLogType::Commit);
-                    // Keep the per-item commit encoding identical to the
-                    // compatibility path in `build_commit()`. A real
-                    // ResolveLock request and a rewritten Commit request should
+                    // Keep the per-item commit encoding identical to top-level
+                    // `Commit` logs. A native `ResolveLock` request and a
+                    // `kv_commit` batch routed through `ResolveLock` should
                     // serialize the same sub-entry bytes for committed keys.
                     append_compact_commit_entries(builder, &modifies);
                     continue;
@@ -1884,7 +1810,7 @@ mod tests {
     }
 
     #[test]
-    fn test_normal_commit_without_delete_only_hints_uses_legacy_commit_log() {
+    fn test_normal_commit_uses_legacy_commit_log() {
         let mut data = WriteData::from_modifies(vec![
             Modify::Put(
                 CF_WRITE,
@@ -1908,11 +1834,10 @@ mod tests {
     }
 
     #[test]
-    fn test_stale_pessimistic_commit_uses_resolve_lock_log() {
+    fn test_delete_lock_only_resolve_lock_log_uses_existing_encoding() {
         let mut data =
             WriteData::from_modifies(vec![Modify::Delete(CF_LOCK, Key::from_raw(b"stale"))]);
-        data.set_req_type(ReqType::Commit);
-        data.commit_hints.delete_lock_only_indices.push(0);
+        data.set_req_type(ReqType::ResolveLock);
 
         let custom_req = modifies_to_requests(&Context::default(), &mut data);
         let custom_log = rlog::CustomRaftLog::new_from_data(custom_req.get_data());
@@ -1933,7 +1858,7 @@ mod tests {
     }
 
     #[test]
-    fn test_mixed_commit_with_stale_pessimistic_lock_uses_resolve_lock_log() {
+    fn test_mixed_commit_resolve_lock_log_uses_existing_encoding() {
         let mut data = WriteData::from_modifies(vec![
             Modify::Put(
                 CF_WRITE,
@@ -1945,8 +1870,7 @@ mod tests {
             Modify::Delete(CF_LOCK, Key::from_raw(b"pk")),
             Modify::Delete(CF_LOCK, Key::from_raw(b"stale")),
         ]);
-        data.set_req_type(ReqType::Commit);
-        data.commit_hints.delete_lock_only_indices.push(2);
+        data.set_req_type(ReqType::ResolveLock);
 
         let custom_req = modifies_to_requests(&Context::default(), &mut data);
         let custom_log = rlog::CustomRaftLog::new_from_data(custom_req.get_data());
@@ -1955,6 +1879,7 @@ mod tests {
         custom_log.iterate_resolve_lock(|tp, key, ts, del_lock| {
             entries.push((tp, key.to_vec(), ts, del_lock));
         });
+        entries.sort_by(|left, right| left.1.cmp(&right.1));
         assert_eq!(
             entries,
             vec![
@@ -1967,39 +1892,5 @@ mod tests {
                 ),
             ]
         );
-    }
-
-    #[cfg(debug_assertions)]
-    #[test]
-    #[should_panic(expected = "delete_lock_only_indices must be strictly increasing")]
-    fn test_commit_hints_require_strictly_increasing_indices() {
-        let mut data = WriteData::from_modifies(vec![
-            Modify::Delete(CF_LOCK, Key::from_raw(b"k1")),
-            Modify::Delete(CF_LOCK, Key::from_raw(b"k2")),
-        ]);
-        data.set_req_type(ReqType::Commit);
-        data.commit_hints.delete_lock_only_indices = vec![1, 0];
-
-        let _ = modifies_to_requests(&Context::default(), &mut data);
-    }
-
-    #[cfg(debug_assertions)]
-    #[test]
-    #[should_panic(expected = "delete_lock_only_indices must point to Delete(CF_LOCK) modifies")]
-    fn test_commit_hints_require_delete_lock_entries() {
-        let mut data = WriteData::from_modifies(vec![
-            Modify::Put(
-                CF_WRITE,
-                Key::from_raw(b"pk").append_ts(30.into()),
-                txn_types::Write::new(WriteType::Put, 10.into(), None)
-                    .as_ref()
-                    .to_bytes(),
-            ),
-            Modify::Delete(CF_LOCK, Key::from_raw(b"pk")),
-        ]);
-        data.set_req_type(ReqType::Commit);
-        data.commit_hints.delete_lock_only_indices = vec![0];
-
-        let _ = modifies_to_requests(&Context::default(), &mut data);
     }
 }
