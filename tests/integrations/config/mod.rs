@@ -267,7 +267,7 @@ fn test_serde_custom_tikv_config() {
         check_peers_availability_interval: ReadableDuration::secs(30),
         ia_kv_size_discount: 0.5,
         idle_worker_tick_slow: true,
-        enable_kv_engine_meta_diff: true,
+        enable_kv_engine_meta_diff: false,
         kv_engine_meta_diff_rewrite_percent: 20,
         raft_worker_max_batch_size: ReadableSize::mb(1),
         io_worker_min_write_duration: ReadableDuration::millis(1),
