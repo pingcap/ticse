@@ -7,6 +7,7 @@ mod metrics;
 mod pd;
 mod read;
 pub mod schema;
+mod split_check;
 mod split_controller;
 mod split_validator;
 mod txn_file_lock_resolve;

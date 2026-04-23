@@ -8223,6 +8223,7 @@ dependencies = [
  "futures-util",
  "grpcio",
  "health_controller",
+ "itertools 0.10.5",
  "keys",
  "kvengine",
  "kvenginepb",
