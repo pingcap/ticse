@@ -26,29 +26,46 @@ pub(in super::super) fn bytea_decode_escape(input: &str) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(bytes.len());
     let mut idx = 0usize;
     while idx < bytes.len() {
-        match bytes[idx] {
+        if bytes[idx] != b'\\' {
+            out.push(bytes[idx]);
+            idx += 1;
+            continue;
+        }
+
+        if idx + 1 >= bytes.len() {
+            out.push(b'\\');
+            break;
+        }
+
+        match bytes[idx + 1] {
             b'\\' => {
-                let next = bytes
-                    .get(idx + 1)
-                    .copied()
-                    .ok_or_else(|| Error::Other("invalid DB9 escape bytea literal".to_owned()))?;
-                if next == b'\\' {
-                    out.push(b'\\');
-                    idx += 2;
-                    continue;
-                }
-                let octal = bytes
-                    .get(idx + 1..idx + 4)
-                    .ok_or_else(|| Error::Other("invalid DB9 escape bytea literal".to_owned()))?;
-                if !octal.iter().all(|b| matches!(b, b'0'..=b'7')) {
-                    return Err(Error::Other("invalid DB9 escape bytea literal".to_owned()));
-                }
-                let value = (octal[0] - b'0') << 6 | (octal[1] - b'0') << 3 | (octal[2] - b'0');
-                out.push(value);
-                idx += 4;
+                out.push(b'\\');
+                idx += 2;
             }
-            other => {
-                out.push(other);
+            b'0'..=b'9' => {
+                let mut oct = 0u16;
+                let mut digits = 0u8;
+                let mut j = idx + 1;
+                while j < bytes.len() && digits < 3 {
+                    let d = bytes[j];
+                    if !d.is_ascii_digit() {
+                        break;
+                    }
+                    if d > b'7' {
+                        return Err(Error::Other("invalid escape sequence".to_owned()));
+                    }
+                    oct = (oct << 3) | u16::from(d - b'0');
+                    digits += 1;
+                    j += 1;
+                }
+                if digits == 0 || oct > 0xff {
+                    return Err(Error::Other("invalid escape sequence".to_owned()));
+                }
+                out.push(oct as u8);
+                idx = j;
+            }
+            _ => {
+                out.push(b'\\');
                 idx += 1;
             }
         }
@@ -397,5 +414,16 @@ mod tests {
             .to_string(),
             "Cannot use \" sha256 \": No such hash algorithm"
         );
+    }
+
+    #[test]
+    fn decode_escape_matches_db9_local_lenient_semantics() {
+        assert_eq!(bytea_decode_escape(r"\1").unwrap(), vec![1]);
+        assert_eq!(bytea_decode_escape(r"\12").unwrap(), vec![0o12]);
+        assert_eq!(bytea_decode_escape(r"\123").unwrap(), vec![0o123]);
+        assert_eq!(bytea_decode_escape(r"\x").unwrap(), br"\x".to_vec());
+        assert_eq!(bytea_decode_escape(r"\").unwrap(), br"\".to_vec());
+        assert!(bytea_decode_escape(r"\8").is_err());
+        assert!(bytea_decode_escape(r"\999").is_err());
     }
 }
