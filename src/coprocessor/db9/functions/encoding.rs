@@ -423,7 +423,7 @@ mod tests {
         assert_eq!(bytea_decode_escape(r"\123").unwrap(), vec![0o123]);
         assert_eq!(bytea_decode_escape(r"\x").unwrap(), br"\x".to_vec());
         assert_eq!(bytea_decode_escape(r"\").unwrap(), br"\".to_vec());
-        assert!(bytea_decode_escape(r"\8").is_err());
-        assert!(bytea_decode_escape(r"\999").is_err());
+        bytea_decode_escape(r"\8").unwrap_err();
+        bytea_decode_escape(r"\999").unwrap_err();
     }
 }
