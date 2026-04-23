@@ -318,6 +318,7 @@ mod tests {
             low_priority_bucket: None,
             keyspace_inflight_allocated_us: None,
             low_priority_allocated_us: AtomicU64::new(0),
+            low_priority_inflight_allocated_us: None,
             is_burst: std::sync::atomic::AtomicBool::new(false),
             request_deadline: Instant::now() + Duration::from_secs(5),
             skip_throttle: false,
@@ -379,6 +380,7 @@ mod tests {
             low_priority_bucket: None,
             keyspace_inflight_allocated_us: None,
             low_priority_allocated_us: AtomicU64::new(0),
+            low_priority_inflight_allocated_us: None,
             is_burst: std::sync::atomic::AtomicBool::new(false),
             request_deadline: Instant::now() + Duration::from_millis(100), // Short deadline
             skip_throttle: false,

@@ -148,6 +148,19 @@ fn inflight_sub(inflight: &DashMap<u32, AtomicU64>, keyspace_id: u32, delta_us: 
     }
 }
 
+fn atomic_saturating_sub(value: &AtomicU64, delta_us: u64) -> u64 {
+    loop {
+        let current = value.load(Ordering::Acquire);
+        let new_value = current.saturating_sub(delta_us);
+        if value
+            .compare_exchange(current, new_value, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+        {
+            return new_value;
+        }
+    }
+}
+
 const ADAPTIVE_ESTIMATE_ALPHA: f64 = 0.2;
 const ADAPTIVE_ESTIMATE_LOG_INTERVAL_MS: u64 = 5000;
 
@@ -780,6 +793,27 @@ impl CpuTokenBucket {
             .store(new_available, Ordering::Release);
     }
 
+    fn update_quota_reserving_inflight(
+        &self,
+        new_capacity_us: u64,
+        new_refill_rate_us: u64,
+        inflight_allocated_us: u64,
+    ) {
+        let old_capacity = self.capacity_us.load(Ordering::Acquire);
+        let current_available = self.available_tokens.load(Ordering::Acquire);
+        let old_consumed = old_capacity.saturating_sub(current_available);
+        let reserved = old_consumed.max(inflight_allocated_us);
+        let new_available = new_capacity_us.saturating_sub(reserved);
+
+        self.capacity_us.store(new_capacity_us, Ordering::Release);
+        self.base_refill_rate_us
+            .store(new_refill_rate_us, Ordering::Release);
+        self.current_refill_rate_us
+            .store(new_refill_rate_us, Ordering::Release);
+        self.available_tokens
+            .store(new_available, Ordering::Release);
+    }
+
     /// Set enabled state
     pub fn set_enabled(&self, enabled: bool) {
         self.enabled.store(enabled, Ordering::Release);
@@ -810,6 +844,8 @@ pub struct CpuTokenHandle {
     pub(crate) keyspace_inflight_allocated_us: Option<Arc<DashMap<u32, AtomicU64>>>,
     /// Tokens allocated from the low-priority DAG global bucket
     pub(crate) low_priority_allocated_us: AtomicU64,
+    /// Low-priority DAG inflight allocation tracking (optional)
+    pub(crate) low_priority_inflight_allocated_us: Option<Arc<AtomicU64>>,
     /// Whether this allocation is in burst mode
     pub(crate) is_burst: AtomicBool,
     /// Request deadline for timeout checks
@@ -853,6 +889,9 @@ impl CpuTokenHandle {
         if let Some(ref bucket) = self.low_priority_bucket {
             self.low_priority_allocated_us
                 .fetch_add(amount_us, Ordering::AcqRel);
+            if let Some(ref inflight) = self.low_priority_inflight_allocated_us {
+                inflight.fetch_add(amount_us, Ordering::AcqRel);
+            }
             CPU_THROTTLE_LOW_PRIORITY_DAG_BUCKET_AVAILABLE
                 .set(clamp_gauge_value(bucket.available()));
         }
@@ -1276,6 +1315,12 @@ impl CpuTokenHandle {
             update_keyspace_inflight_metrics(self.keyspace_id, new_value, bucket.capacity());
         }
     }
+
+    fn low_priority_inflight_sub(&self, delta_us: u64) {
+        if let Some(ref inflight) = self.low_priority_inflight_allocated_us {
+            atomic_saturating_sub(inflight, delta_us);
+        }
+    }
 }
 
 impl Drop for CpuTokenHandle {
@@ -1334,6 +1379,7 @@ impl Drop for CpuTokenHandle {
                 let low_priority_unused = low_priority_allocated - actual;
                 bucket.release(low_priority_unused);
             }
+            self.low_priority_inflight_sub(low_priority_allocated);
         }
 
         self.update_available_metrics();
@@ -1347,6 +1393,8 @@ pub struct CpuThrottleManager {
     global_bucket: Arc<CpuTokenBucket>,
     /// Low-priority DAG global token bucket
     low_priority_dag_bucket: Arc<CpuTokenBucket>,
+    /// Tokens currently held by in-flight low-priority DAG requests.
+    low_priority_dag_inflight_allocated_us: Arc<AtomicU64>,
     /// Per-keyspace token buckets
     keyspace_buckets: Arc<DashMap<u32, Arc<CpuTokenBucket>>>,
     /// CPU usage monitor
@@ -1482,6 +1530,7 @@ impl CpuThrottleManager {
             refill_interval,
             0,
         ));
+        let low_priority_dag_inflight_allocated_us = Arc::new(AtomicU64::new(0));
         let keyspace_buckets = Arc::new(DashMap::new());
 
         // Initialize keyspace buckets (no per-interval limit for keyspace buckets)
@@ -1598,6 +1647,7 @@ impl CpuThrottleManager {
         CpuThrottleManager {
             global_bucket,
             low_priority_dag_bucket,
+            low_priority_dag_inflight_allocated_us,
             keyspace_buckets,
             cpu_usage_monitor: Arc::new(RwLock::new(CpuUsageMonitor::default())),
             burst_usage_tracker,
@@ -1757,6 +1807,7 @@ impl CpuThrottleManager {
             low_priority_bucket: None,
             keyspace_inflight_allocated_us: None,
             low_priority_allocated_us: AtomicU64::new(0),
+            low_priority_inflight_allocated_us: None,
             is_burst: AtomicBool::new(false),
             request_deadline,
             skip_throttle: false,
@@ -1823,6 +1874,7 @@ impl CpuThrottleManager {
                     low_priority_bucket: None,
                     keyspace_inflight_allocated_us: None,
                     low_priority_allocated_us: AtomicU64::new(0),
+                    low_priority_inflight_allocated_us: None,
                     is_burst: AtomicBool::new(false),
                     request_deadline,
                     skip_throttle: true,
@@ -1897,6 +1949,7 @@ impl CpuThrottleManager {
                         self.keyspace_inflight_allocated_us.clone(),
                     ),
                     low_priority_allocated_us: AtomicU64::new(0),
+                    low_priority_inflight_allocated_us: None,
                     is_burst: AtomicBool::new(false),
                     request_deadline,
                     skip_throttle: false,
@@ -2105,6 +2158,7 @@ impl CpuThrottleManager {
                     low_priority_bucket: None,
                     keyspace_inflight_allocated_us: None,
                     low_priority_allocated_us: AtomicU64::new(0),
+                    low_priority_inflight_allocated_us: None,
                     is_burst: AtomicBool::new(true),
                     request_deadline,
                     skip_throttle: false,
@@ -2227,9 +2281,9 @@ impl CpuThrottleManager {
         match allocation_result {
             Ok((mut handle, is_burst)) => {
                 handle.low_priority_bucket = Some(self.low_priority_dag_bucket.clone());
-                handle
-                    .low_priority_allocated_us
-                    .store(estimated_cpu_us, Ordering::Release);
+                handle.low_priority_inflight_allocated_us =
+                    Some(self.low_priority_dag_inflight_allocated_us.clone());
+                handle.commit_low_priority_allocation(estimated_cpu_us);
                 handle.update_available_metrics();
                 CPU_THROTTLE_LOW_PRIORITY_DAG_ALLOCATIONS
                     .with_label_values(&["success"])
@@ -2474,8 +2528,11 @@ impl CpuThrottleManager {
 
         let quota_us =
             low_priority_dag_quota_us(self.low_priority_dag_global_cpu_us, ratio, enabled);
+        let inflight_us = self
+            .low_priority_dag_inflight_allocated_us
+            .load(Ordering::Acquire);
         self.low_priority_dag_bucket
-            .update_quota(quota_us, quota_us);
+            .update_quota_reserving_inflight(quota_us, quota_us, inflight_us);
         let scaled_rate = self.current_low_priority_dag_refill_rate();
         self.low_priority_dag_bucket.set_refill_rate(scaled_rate);
         self.update_low_priority_dag_bucket_metrics();
@@ -2711,7 +2768,7 @@ impl CpuThrottleManager {
     /// When runtime token management is enabled, cap to capacity / 10
     /// to leave room for runtime allocation.
     /// When disabled, cap to full capacity to avoid starving requests.
-    fn get_capacity_cap(&self, keyspace_id: u32) -> u64 {
+    fn get_capacity_cap(&self, keyspace_id: u32, include_low_priority_dag: bool) -> u64 {
         let divisor = if self.config.enable_runtime_token_management {
             10
         } else {
@@ -2726,14 +2783,21 @@ impl CpuThrottleManager {
 
         // Also consider global capacity
         let global_cap = self.global_bucket.capacity() / divisor;
+        let low_priority_cap = if include_low_priority_dag && self.low_priority_dag_active() {
+            self.low_priority_dag_bucket.capacity() / divisor
+        } else {
+            u64::MAX
+        };
 
         // Return min of both, ensure at least 1
-        keyspace_cap.min(global_cap).max(1)
+        keyspace_cap.min(global_cap).min(low_priority_cap).max(1)
     }
 
-    /// Get the estimated CPU time per request for a keyspace
-    /// Applies cap to prevent estimates from exceeding bucket capacity
-    pub fn get_estimated_cpu_per_request_us(&self, keyspace_id: u32) -> u64 {
+    fn estimated_cpu_per_request_us(
+        &self,
+        keyspace_id: u32,
+        include_low_priority_dag: bool,
+    ) -> u64 {
         let estimated = if let Some(ref estimator) = self.adaptive_estimator {
             estimator.get(keyspace_id)
         } else {
@@ -2744,8 +2808,21 @@ impl CpuThrottleManager {
         };
 
         // Cap to prevent exceeding bucket capacity
-        let cap = self.get_capacity_cap(keyspace_id);
+        let cap = self.get_capacity_cap(keyspace_id, include_low_priority_dag);
         estimated.min(cap).max(1) // Ensure > 0
+    }
+
+    /// Get the estimated CPU time per request for a keyspace
+    /// Applies cap to prevent estimates from exceeding bucket capacity
+    pub fn get_estimated_cpu_per_request_us(&self, keyspace_id: u32) -> u64 {
+        self.estimated_cpu_per_request_us(keyspace_id, false)
+    }
+
+    /// Get the estimated CPU time per low-priority DAG request for a keyspace.
+    /// Applies the extra low-priority global bucket cap in addition to the
+    /// regular keyspace/global capacity caps.
+    pub fn get_estimated_cpu_per_low_priority_dag_request_us(&self, keyspace_id: u32) -> u64 {
+        self.estimated_cpu_per_request_us(keyspace_id, true)
     }
 }
 
@@ -2878,6 +2955,7 @@ mod tests {
                 low_priority_bucket: None,
                 keyspace_inflight_allocated_us: None,
                 low_priority_allocated_us: AtomicU64::new(0),
+                low_priority_inflight_allocated_us: None,
                 is_burst: AtomicBool::new(false),
                 request_deadline: Instant::now() + std::time::Duration::from_secs(5),
                 skip_throttle: false,
@@ -2940,6 +3018,7 @@ mod tests {
                 low_priority_bucket: None,
                 keyspace_inflight_allocated_us: None,
                 low_priority_allocated_us: AtomicU64::new(0),
+                low_priority_inflight_allocated_us: None,
                 is_burst: AtomicBool::new(false),
                 request_deadline: Instant::now() + std::time::Duration::from_secs(5),
                 skip_throttle: false,
@@ -3204,6 +3283,79 @@ mod tests {
     }
 
     #[test]
+    fn test_low_priority_dag_estimate_is_capped_by_low_priority_bucket() {
+        let mut config = CpuThrottleConfig::default();
+        config.low_priority_dag_global_enabled = true;
+        config.low_priority_dag_global_ratio = 0.005;
+        config.estimated_cpu_per_request_us = 1_000;
+        config.enable_runtime_token_management = false;
+
+        let manager = CpuThrottleManager::new(config, 100_000, std::collections::HashMap::new());
+        assert_eq!(manager.low_priority_dag_capacity(), 500);
+        assert_eq!(manager.get_estimated_cpu_per_request_us(1), 1_000);
+        assert_eq!(
+            manager.get_estimated_cpu_per_low_priority_dag_request_us(1),
+            500
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let handle = manager
+            .try_allocate_low_priority_dag(
+                1,
+                manager.get_estimated_cpu_per_low_priority_dag_request_us(1),
+                deadline,
+            )
+            .unwrap();
+        assert_eq!(manager.low_priority_dag_available(), 0);
+
+        drop(handle);
+        assert_eq!(manager.low_priority_dag_available(), 500);
+    }
+
+    #[test]
+    fn test_low_priority_dag_hot_update_preserves_inflight_tokens() {
+        let mut config = CpuThrottleConfig::default();
+        config.low_priority_dag_global_enabled = true;
+        config.low_priority_dag_global_ratio = 1.0;
+        config.enable_runtime_token_management = false;
+
+        let manager = CpuThrottleManager::new(config, 1_000, std::collections::HashMap::new());
+        let deadline = Instant::now() + Duration::from_secs(5);
+
+        let handle = manager
+            .try_allocate_low_priority_dag(1, 600, deadline)
+            .unwrap();
+        assert_eq!(manager.low_priority_dag_available(), 400);
+        assert_eq!(
+            manager
+                .low_priority_dag_inflight_allocated_us
+                .load(Ordering::Acquire),
+            600
+        );
+
+        manager.update_low_priority_dag_settings(false, 0.0);
+        assert_eq!(manager.low_priority_dag_capacity(), 0);
+        assert_eq!(manager.low_priority_dag_available(), 0);
+
+        manager.update_low_priority_dag_settings(true, 1.0);
+        assert_eq!(manager.low_priority_dag_capacity(), 1_000);
+        assert_eq!(manager.low_priority_dag_available(), 400);
+        assert!(matches!(
+            manager.try_allocate_low_priority_dag(1, 500, deadline),
+            Err(ThrottleError::LowPriorityDagGlobalCpuExhausted)
+        ));
+
+        drop(handle);
+        assert_eq!(
+            manager
+                .low_priority_dag_inflight_allocated_us
+                .load(Ordering::Acquire),
+            0
+        );
+        assert_eq!(manager.low_priority_dag_available(), 1_000);
+    }
+
+    #[test]
     fn test_fair_allocation_below_threshold() {
         let mut config = CpuThrottleConfig::default();
         config.enable_fair_allocation = true;
@@ -3372,6 +3524,7 @@ mod tests {
             low_priority_bucket: None,
             keyspace_inflight_allocated_us: None,
             low_priority_allocated_us: AtomicU64::new(0),
+            low_priority_inflight_allocated_us: None,
             is_burst: AtomicBool::new(true),
             request_deadline: Instant::now() + Duration::from_secs(5),
             skip_throttle: false,
@@ -3424,6 +3577,7 @@ mod tests {
                 low_priority_bucket: None,
                 keyspace_inflight_allocated_us: None,
                 low_priority_allocated_us: AtomicU64::new(0),
+                low_priority_inflight_allocated_us: None,
                 is_burst: AtomicBool::new(true),
                 request_deadline: Instant::now() + Duration::from_secs(5),
                 skip_throttle: false,
@@ -3508,6 +3662,7 @@ mod tests {
                 low_priority_bucket: None,
                 keyspace_inflight_allocated_us: Some(keyspace_inflight_allocated_us.clone()),
                 low_priority_allocated_us: AtomicU64::new(0),
+                low_priority_inflight_allocated_us: None,
                 is_burst: AtomicBool::new(false),
                 request_deadline: Instant::now() + Duration::from_secs(5),
                 skip_throttle: false,
