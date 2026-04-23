@@ -30,6 +30,7 @@ use tikv_util::{
     time::ThreadReadId,
     worker::{Builder as WorkerBuilder, LazyWorker},
 };
+use trace_event::types::TraceContext;
 
 use crate::{Cluster, Filter, SimulateTransport, Simulator};
 
@@ -251,7 +252,7 @@ impl Simulator for NodeCluster {
         let is_store_msg = request.has_admin_request()
             && request.get_admin_request().get_cmd_type() == AdminCmdType::PrepareMerge;
         if !is_store_msg {
-            router.send_command(request, cb);
+            router.send_command(request, TraceContext::default(), cb);
         } else {
             router.send_store_msg(StoreMsg::PrepareMerge {
                 region_id: request.get_header().region_id,

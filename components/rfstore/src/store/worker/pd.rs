@@ -71,6 +71,7 @@ use tikv_util::{
     warn,
     worker::{Runnable, Scheduler},
 };
+use trace_event::types::TraceContext;
 use txn_types::{Key, NULL_KEYSPACE_ID};
 use yatp::Remote;
 
@@ -1109,7 +1110,7 @@ impl PdRunner {
                         };
                         header.set_flag_data(flag_data);
                     }
-                    router.send_command(req, callback);
+                    router.send_command(req, TraceContext::default(), callback);
                 }
                 Err(e) => {
                     warn!(
@@ -2590,7 +2591,7 @@ fn send_admin_request(
     callback: Callback,
 ) {
     let req = new_admin_command(region_id, epoch, peer, request);
-    router.send_command(req, callback);
+    router.send_command(req, TraceContext::default(), callback);
 }
 
 /// Sends a raft message to destroy the specified stale Peer
