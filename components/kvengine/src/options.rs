@@ -158,6 +158,10 @@ impl Default for Options {
             build_columnar: AtomicBool::new(false),
             build_fts_index: AtomicBool::new(false),
             read_columnar: false,
+            // gc-lock-extra-cf is disabled by default since old versions of
+            // tikv, such as release-nextgen-20251011 does not support gc
+            // lock & extra cf, and enabling it will cause compatibility issues
+            // during upgrading.
             gc_lock_extra_cf: false,
             low_space_threshold: 0,
             file_ttl: 1800, // 30 minutes
