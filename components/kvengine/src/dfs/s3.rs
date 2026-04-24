@@ -963,9 +963,10 @@ impl S3FsCore {
             }
         }
         if cap > 0 && read_len != cap {
-            warn!("content length mismatch";
-                "content_length" => cap, "read_len" => read_len);
-            debug_assert!(false);
+            return Err(HttpDispatchError::new(format!(
+                "content length mismatch: expected {}, got {}",
+                cap, read_len
+            )));
         }
         Ok((writer, read_len, throttled))
     }
@@ -2383,6 +2384,63 @@ mod tests {
         s3fs.get_runtime().spawn(f);
         assert!(rx.recv().unwrap());
         let _ = fs::remove_file(local_file);
+    }
+
+    // Ensure read_body_to_writer returns Err when the S3 body is shorter
+    // than Content-Length so truncated responses never silently succeed.
+    #[test]
+    fn test_s3_truncated_body_should_error() {
+        use crate::dfs::config::ConnOptions;
+
+        ::test_util::init_log_for_test();
+
+        let actual_body = "short";
+        let claimed_length = "100"; // Content-Length says 100, but body is only 5 bytes
+
+        // Build a mock that returns truncated GET response.
+        let s3c = rusoto_core::Client::new_with(
+            rusoto_mock::MockCredentialsProvider,
+            rusoto_mock::MultipleMockRequestDispatcher::new(vec![
+                rusoto_mock::MockRequestDispatcher::with_status(200) // GET: truncated
+                    .with_header(http::header::CONTENT_LENGTH.as_str(), claimed_length)
+                    .with_body(actual_body),
+            ]),
+        );
+        // Use max_retry_count = 0 to avoid retry sleeps in test.
+        let mut opts = ConnOptions::default();
+        opts.max_retry_count = 0;
+        let core = S3FsCore::new_with_s3_client(
+            s3c,
+            "".to_string(),
+            "local".to_string(),
+            "shard-db".to_string(),
+            "prefix".to_string(),
+            opts,
+            false,
+        );
+        let s3fs = S3Fs {
+            core: Arc::new(core),
+        };
+
+        // Read directly via get_object — should fail because body is truncated.
+        let (tx, rx) = tikv_util::mpsc::bounded(1);
+        let fs = s3fs.clone();
+        s3fs.get_runtime().spawn(async move {
+            let result = fs
+                .get_object(
+                    "prefix/test".to_string(),
+                    "test.sst".to_string(),
+                    GetObjectOptions::default(),
+                )
+                .await;
+            tx.send(result).unwrap();
+        });
+        let result = rx.recv().unwrap();
+        assert!(
+            result.is_err(),
+            "expected error for truncated S3 body, but got Ok with {} bytes",
+            result.unwrap().len()
+        );
     }
 
     #[test]
