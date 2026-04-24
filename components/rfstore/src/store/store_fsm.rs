@@ -93,6 +93,7 @@ struct Workers {
     schema_worker: LazyWorker<SchemaTask>,
     read_worker: tikv_util::worker::Worker,
     disk_check_dispatch_worker: tikv_util::worker::Worker,
+    split_check_worker: tikv_util::worker::Worker,
     coprocessor_host: CoprocessorHost,
 }
 
@@ -241,12 +242,24 @@ impl RaftBatchSystem {
         let read_runner = ReadRunner::new(engines.raft.clone(), self.router.clone());
         let read_scheduler = read_worker.start("async-read-worker", read_runner);
 
+        // Create split check worker
+        let split_check_worker = tikv_util::worker::Worker::new("split-check-worker");
+        use crate::store::worker::split_check::Runner as SplitCheckRunner;
+        let split_check_runner = SplitCheckRunner::new(
+            engines.kv.clone(),
+            self.router.clone(),
+            coprocessor_host.clone(),
+            None, // region_info_provider
+        );
+        let split_check_scheduler = split_check_worker.start("split-check-worker", split_check_runner);
+
         let mut workers = Workers {
             pd_worker,
             gc_worker,
             schema_worker,
             read_worker,
             disk_check_dispatch_worker,
+            split_check_worker,
             coprocessor_host: coprocessor_host.clone(),
         };
         let pd_scheduler = workers.pd_worker.scheduler();

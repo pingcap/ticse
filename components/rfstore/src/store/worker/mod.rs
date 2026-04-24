@@ -7,7 +7,7 @@ mod metrics;
 mod pd;
 mod read;
 pub mod schema;
-mod split_check;
+pub mod split_check;
 mod split_controller;
 mod split_validator;
 mod txn_file_lock_resolve;
@@ -21,6 +21,7 @@ pub use self::{
     },
     read::{AsyncReadNotifier, FetchedLogs, ReadRunner, ReadTask},
     schema::{SchemaRunner, SchemaTask},
+    split_check::{Runner as SplitCheckRunner, Task as SplitCheckTask},
     split_validator::SplitValidator,
     txn_file_lock_resolve::{
         ResolveScheduleCheck, ResolveScheduleOutcome, ResolveTxnFileLocksTask,
