@@ -231,16 +231,6 @@ impl ReadSubscriberData {
                     0.0
                 };
 
-                if keyspace_cpu_ratio > 1.0 {
-                    tikv_util::warn!(
-                        "Keyspace CPU ratio exceeded 1.0";
-                        "keyspace_id" => keyspace_id,
-                        "cpu_time" => keyspace_cpu_time,
-                        "max_cpu_time" => self.max_cpu_time,
-                        "ratio" => keyspace_cpu_ratio,
-                    );
-                }
-
                 keyspace_ratios.insert(*keyspace_id, keyspace_cpu_ratio);
 
                 let keyspace_label = keyspace_label(*keyspace_id);
@@ -290,10 +280,12 @@ impl ReadSubscriberData {
                 break;
             }
         }
-        info!(
-            "read subscriber active read quota, active_bytes:{} active_pos:{}",
-            active_bytes, active_pos
-        );
+        if self.config.debug {
+            info!(
+                "read subscriber active read quota, active_bytes:{} active_pos:{}",
+                active_bytes, active_pos
+            );
+        }
         let now = Instant::now();
         let factor = match self.cpu_severity {
             Severity::Normal => {
