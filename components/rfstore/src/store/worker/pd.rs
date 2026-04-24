@@ -1752,8 +1752,11 @@ impl PdRunner {
                     } else {
                         CasualMessage::HalfSplitRegion {
                             region_epoch: epoch,
+                            start_key: None,
+                            end_key: None,
                             policy: split_region.get_policy(),
                             source: "pd",
+                            callback: Callback::None,
                         }
                     };
                     router.send(region_id, PeerMsg::CasualMessage(msg));

@@ -583,8 +583,11 @@ fn test_half_split_region() {
         let mut handler = PeerMsgHandler::new(&mut fsm, &mut raft_ctx);
         handler.on_schedule_half_split_region(
             region.get_region_epoch().clone(),
+            None,
+            None,
             CheckPolicy::Usekey,
             "pd",
+            Callback::None,
         );
         wait_for_task_completion(&pd_scheduler);
         assert_eq!(rx.len(), 0, "expected no task scheduled since not leader");
@@ -604,8 +607,11 @@ fn test_half_split_region() {
         let mut handler = PeerMsgHandler::new(&mut fsm, &mut raft_ctx);
         handler.on_schedule_half_split_region(
             region.get_region_epoch().clone(),
+            None,
+            None,
             CheckPolicy::Usekey,
             "pd",
+            Callback::None,
         );
         wait_for_task_completion(&pd_scheduler);
         assert_eq!(rx.len(), 0, "expected no task scheduled due to stale epoch");
@@ -621,8 +627,11 @@ fn test_half_split_region() {
         let mut handler = PeerMsgHandler::new(&mut fsm, &mut raft_ctx);
         handler.on_schedule_half_split_region(
             region.get_region_epoch().clone(),
+            None,
+            None,
             CheckPolicy::Usekey,
             "pd",
+            Callback::None,
         );
         wait_for_task_completion(&pd_scheduler);
         assert_eq!(
@@ -652,8 +661,11 @@ fn test_half_split_region() {
         let mut handler = PeerMsgHandler::new(&mut fsm, &mut raft_ctx);
         handler.on_schedule_half_split_region(
             region.get_region_epoch().clone(),
+            None,
+            None,
             CheckPolicy::Usekey,
             "pd",
+            Callback::None,
         );
 
         // A split key is found,
@@ -689,8 +701,11 @@ fn test_half_split_region() {
         let mut handler = PeerMsgHandler::new(&mut fsm, &mut raft_ctx);
         handler.on_schedule_half_split_region(
             region.get_region_epoch().clone(),
+            None,
+            None,
             CheckPolicy::Usekey,
             "pd",
+            Callback::None,
         );
 
         wait_for_task_completion(&pd_scheduler);
@@ -704,8 +719,11 @@ fn test_half_split_region() {
         let mut handler = PeerMsgHandler::new(&mut fsm, &mut raft_ctx);
         handler.on_schedule_half_split_region(
             region.get_region_epoch().clone(),
+            None,
+            None,
             CheckPolicy::Usekey,
             "pd",
+            Callback::None,
         );
 
         wait_for_task_completion(&pd_scheduler);
@@ -727,8 +745,11 @@ fn test_half_split_region() {
         let mut handler = PeerMsgHandler::new(&mut fsm, &mut raft_ctx);
         handler.on_schedule_half_split_region(
             region.get_region_epoch().clone(),
+            None,
+            None,
             CheckPolicy::Usekey,
             "pd",
+            Callback::None,
         );
 
         wait_for_task_completion(&pd_scheduler);

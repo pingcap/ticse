@@ -330,10 +330,20 @@ impl<'a> PeerMsgHandler<'a> {
             }
             CasualMessage::HalfSplitRegion {
                 region_epoch,
+                start_key,
+                end_key,
                 policy,
                 source,
+                callback,
             } => {
-                self.on_schedule_half_split_region(region_epoch, policy, source);
+                self.on_schedule_half_split_region(
+                    region_epoch,
+                    start_key,
+                    end_key,
+                    policy,
+                    source,
+                    callback,
+                );
             }
             CasualMessage::DeletePrefix {
                 region_version,
@@ -1390,13 +1400,23 @@ impl<'a> PeerMsgHandler<'a> {
     pub(crate) fn on_schedule_half_split_region(
         &mut self,
         region_epoch: RegionEpoch,
+        start_key: Option<Vec<u8>>,
+        end_key: Option<Vec<u8>>,
         policy: CheckPolicy,
         source: &str,
+        _callback: Callback,
     ) {
+        // TODO: This is a minimal implementation.
+        // Future steps will:
+        // 1. Add split_check_worker to store_fsm.rs
+        // 2. Add split_check_scheduler to RaftContext
+        // 3. Schedule SplitCheckTask instead of inline logic
         info!(
             "on half split";
             "tag" => self.peer.tag(),
             "peer_id" => self.fsm.peer_id(),
+            "start_key" => ?start_key,
+            "end_key" => ?end_key,
             "policy" => ?policy,
             "source" => source,
         );
