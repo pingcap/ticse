@@ -20,7 +20,8 @@ use resource_metering::ResourceTagFactory;
 use rfstore::{
     RaftRouter,
     store::{
-        self, Engines, PdTask, RaftBatchSystem, Transport, initial_region, store_fsm::StoreMeta,
+        self, Engines, PdTask, RaftBatchSystem, Transport, TxnFileLockResolveScheduler,
+        initial_region, store_fsm::StoreMeta,
     },
 };
 use tikv::{
@@ -170,6 +171,7 @@ impl Node {
         trans: Box<dyn Transport>,
         trans_idle: Box<dyn Transport>,
         pd_worker: LazyWorker<PdTask>,
+        txn_file_lock_resolve_scheduler: TxnFileLockResolveScheduler,
         store_meta: Arc<Mutex<StoreMeta>>,
         coprocessor_host: CoprocessorHost,
         importer: Arc<SstImporter>,
@@ -203,6 +205,7 @@ impl Node {
             trans,
             trans_idle,
             pd_worker,
+            txn_file_lock_resolve_scheduler,
             store_meta,
             coprocessor_host,
             importer,
@@ -296,7 +299,7 @@ impl Node {
         );
 
         let region = initial_region(store_id, region_id, peer_id);
-        store::prepare_bootstrap_cluster(engines, &region)?;
+        store::prepare_bootstrap_cluster(engines, &region, peer_id)?;
         Ok(region)
     }
 
@@ -378,6 +381,7 @@ impl Node {
         trans: Box<dyn Transport>,
         trans_idle: Box<dyn Transport>,
         pd_worker: LazyWorker<PdTask>,
+        txn_file_lock_resolve_scheduler: TxnFileLockResolveScheduler,
         store_meta: Arc<Mutex<StoreMeta>>,
         coprocessor_host: CoprocessorHost,
         importer: Arc<SstImporter>,
@@ -402,6 +406,7 @@ impl Node {
             trans_idle,
             pd_client,
             pd_worker,
+            txn_file_lock_resolve_scheduler,
             self.bg_worker.clone(),
             store_meta,
             coprocessor_host,

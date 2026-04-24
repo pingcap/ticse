@@ -32,7 +32,6 @@ fn test_shard_stats() {
     const RANDOM_VALUE_SIZE: usize = 1024;
     let key_size: usize = i_to_key(0).len();
 
-    test_util::init_log_for_test();
     let node_id = alloc_node_id();
     let mut cluster = ServerCluster::new(vec![node_id], |_, conf| {
         // Set small memtable size to make data reach SSTables.

@@ -84,7 +84,6 @@ pub fn execute_check_table(config: CheckTableConfig, params: CheckTableParams) {
     let pd_client = Arc::new(create_pd_client(&config.security, &config.pd));
     let dfs_cfg = config.dfs.clone();
     let dfs = new_dfs_from_config(dfs_cfg);
-    let master_key = dfs.get_runtime().block_on(config.security.new_master_key());
     let txn_chunk_manager = TxnChunkManager::new(
         vec![],
         dfs.clone(),
@@ -143,6 +142,7 @@ pub fn execute_check_table(config: CheckTableConfig, params: CheckTableParams) {
         None,
     )
     .unwrap();
+    let master_key = cluster.get_master_key();
     let check_table_ts = if config.timestamp > 0 {
         config.timestamp
     } else {
@@ -535,6 +535,7 @@ impl BackupReader {
             read_columnar: true,
             meta_file_cache: new_meta_file_cache(1024),
             columnar_meta_cache: ColumnarMetaCache::default(),
+            encryption_key_manager: kv.get_encryption_key_manager(),
         };
         Self {
             ts,

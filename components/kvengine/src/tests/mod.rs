@@ -8,13 +8,15 @@ mod test_ia_file;
 mod test_storage_class;
 mod test_txn_file;
 
-use std::{iter::Iterator, rc::Rc, sync::Arc, thread, time::Duration, vec};
+use std::{collections::HashMap, iter::Iterator, rc::Rc, sync::Arc, thread, time::Duration, vec};
 
 use bytes::{Buf, Bytes};
 use cloud_encryption::{EncryptionKey, MasterKey};
+use dashmap::DashMap;
 use rand::prelude::*;
 use rstest::rstest;
 use tikv_util::{mpsc, time::Instant};
+use txn_types::{ClusterGcStates, DEFAULT_KEYSPACE_ID, GcState, NULL_KEYSPACE_ID};
 
 pub use crate::test_engine::*;
 use crate::{
@@ -213,6 +215,116 @@ fn test_destroy_range() {
     wait_for_destroying_range();
 }
 
+#[test]
+fn test_get_gc_safe_point_handles_keyspace_level_and_unified_gc() {
+    ::test_util::init_log_for_test();
+    let ks_safe_point_v2_cache = Arc::new(DashMap::new());
+    ks_safe_point_v2_cache.insert(7, 107);
+    let (engine, _) = new_test_engine_opt_with_legacy_gc_safe_point_cache(
+        false,
+        DEF_BLOCK_SIZE,
+        "",
+        ks_safe_point_v2_cache,
+        |_| {},
+    );
+
+    #[allow(deprecated)]
+    engine.update_managed_safe_ts(90);
+
+    let now = Instant::now();
+    let mut cluster_gc_states = ClusterGcStates::new(HashMap::default(), now);
+    cluster_gc_states.keyspace_gc_states.insert(
+        NULL_KEYSPACE_ID,
+        GcState::new(NULL_KEYSPACE_ID, false, 100.into(), 100.into(), vec![], now),
+    );
+    cluster_gc_states.keyspace_gc_states.insert(
+        1,
+        GcState::new(1, true, 101.into(), 101.into(), vec![], now),
+    );
+    cluster_gc_states.keyspace_gc_states.insert(
+        2,
+        GcState::new(2, false, 102.into(), 102.into(), vec![], now),
+    );
+    engine.update_cluster_gc_states_cache(cluster_gc_states);
+
+    assert_eq!(engine.get_gc_safe_point(NULL_KEYSPACE_ID).into_inner(), 100);
+    assert_eq!(
+        engine.get_gc_safe_point(DEFAULT_KEYSPACE_ID).into_inner(),
+        100
+    );
+    assert_eq!(engine.get_gc_safe_point(1).into_inner(), 101);
+    assert_eq!(engine.get_gc_safe_point(2).into_inner(), 100);
+    assert_eq!(engine.get_gc_safe_point(7).into_inner(), 0);
+    assert_eq!(engine.get_gc_safe_point(8).into_inner(), 0);
+}
+
+#[test]
+fn test_get_gc_safe_point_uses_legacy_cache_only_after_fallback() {
+    ::test_util::init_log_for_test();
+    let ks_safe_point_v2_cache = Arc::new(DashMap::new());
+    ks_safe_point_v2_cache.insert(7, 107);
+    let (engine, _) = new_test_engine_opt_with_legacy_gc_safe_point_cache(
+        false,
+        DEF_BLOCK_SIZE,
+        "",
+        ks_safe_point_v2_cache,
+        |_| {},
+    );
+
+    #[allow(deprecated)]
+    engine.update_managed_safe_ts(90);
+
+    assert_eq!(engine.get_gc_safe_point(NULL_KEYSPACE_ID).into_inner(), 0);
+    assert_eq!(engine.get_gc_safe_point(7).into_inner(), 0);
+    assert_eq!(engine.get_gc_safe_point(8).into_inner(), 0);
+
+    engine.set_fallback_to_legacy_gc_api(true);
+
+    assert_eq!(engine.get_gc_safe_point(NULL_KEYSPACE_ID).into_inner(), 90);
+    assert_eq!(engine.get_gc_safe_point(7).into_inner(), 107);
+    assert_eq!(engine.get_gc_safe_point(8).into_inner(), 90);
+}
+
+#[test]
+fn test_get_gc_safe_point_handles_missing_null_keyspace_state() {
+    ::test_util::init_log_for_test();
+    let (engine, _) = new_test_engine();
+
+    #[allow(deprecated)]
+    engine.update_managed_safe_ts(90);
+
+    let now = Instant::now();
+    let mut cluster_gc_states = ClusterGcStates::new(HashMap::default(), now);
+    cluster_gc_states.keyspace_gc_states.insert(
+        DEFAULT_KEYSPACE_ID,
+        GcState::new(
+            DEFAULT_KEYSPACE_ID,
+            false,
+            101.into(),
+            101.into(),
+            vec![],
+            now,
+        ),
+    );
+    cluster_gc_states.keyspace_gc_states.insert(
+        2,
+        GcState::new(2, false, 102.into(), 102.into(), vec![], now),
+    );
+    cluster_gc_states.keyspace_gc_states.insert(
+        3,
+        GcState::new(3, true, 103.into(), 103.into(), vec![], now),
+    );
+    engine.update_cluster_gc_states_cache(cluster_gc_states);
+
+    assert_eq!(
+        engine.get_gc_safe_point(DEFAULT_KEYSPACE_ID).into_inner(),
+        101
+    );
+    assert_eq!(engine.get_gc_safe_point(2).into_inner(), 102);
+    assert_eq!(engine.get_gc_safe_point(3).into_inner(), 103);
+    assert_eq!(engine.get_gc_safe_point(8).into_inner(), 0);
+}
+
 // This test case construct a LSM tree and trigger a particular compaction to
 // verify deleted entry will not reappear after the compaction.
 // In the LSM true, L3 contains data, L2 contains tombstone, L1 contains data.
@@ -252,7 +364,13 @@ fn test_lost_tombstone_issue() {
     let mut guard = shard.compaction_priority.write().unwrap();
     *guard = Some(pri);
     drop(guard);
-    engine.update_managed_safe_ts(104);
+    let now = Instant::now();
+    let mut cluster_gc_states = ClusterGcStates::new(HashMap::default(), now);
+    cluster_gc_states.keyspace_gc_states.insert(
+        NULL_KEYSPACE_ID,
+        GcState::new(NULL_KEYSPACE_ID, false, 104.into(), 104.into(), vec![], now),
+    );
+    engine.update_cluster_gc_states_cache(cluster_gc_states);
     engine.trigger_compact(IdVer::new(1, 1));
     thread::sleep(Duration::from_secs(1));
     check_get(50, 100, 104, &[0], &engine, false, None, 0);
@@ -953,6 +1071,7 @@ fn test_get_suggest_split_key(#[case] enable_inner_key_off: bool) {
         inner_key_off,
         engine.opts.clone(),
         &engine.master_key,
+        engine.encryption_key_manager.clone(),
     );
 
     let cases: Vec<(
@@ -1069,6 +1188,7 @@ fn test_get_evenly_split_keys(#[case] enable_inner_key_off: bool) {
         inner_key_off,
         engine.opts.clone(),
         &engine.master_key,
+        engine.encryption_key_manager.clone(),
     );
 
     let cases: Vec<(

@@ -21,6 +21,7 @@ use tikv_util::{
     worker_pool::{WorkerPool, WorkerPoolHandle},
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tracker::with_tls_tracker;
 
 use crate::{
     dfs,
@@ -34,8 +35,9 @@ use crate::{
         util::{LocalStore, new_local_store},
     },
     metrics::{
-        ENGINE_IA_MAIN_QUEUE_CAPACITY, ENGINE_IA_READ_SEGMENT_CACHE_MISS,
-        ENGINE_IA_READ_SEGMENT_DURATION_HISTOGRAM, ENGINE_IA_SMALL_QUEUE_CAPACITY,
+        ENGINE_IA_MAIN_QUEUE_CAPACITY, ENGINE_IA_REMOTE_READ_SEGMENT_CACHE_HIT,
+        ENGINE_IA_REMOTE_READ_SEGMENT_CACHE_MISS, ENGINE_IA_REMOTE_READ_SEGMENT_DURATION_HISTOGRAM,
+        ENGINE_IA_SMALL_QUEUE_CAPACITY,
     },
     table::{Error, Result, file::FdCache},
     try_some,
@@ -96,6 +98,76 @@ impl<'a> ReadAt<'a> {
     fn set_handle(&mut self, handle: SegmentHandle) {
         let prev = self.segment_handle.replace(handle);
         debug_assert!(prev.is_none());
+    }
+}
+
+#[must_use]
+struct ReadSegmentStatsCollector {
+    ident: FileSegmentIdent,
+    start_time: Instant,
+    cache_hit: Option<bool>,
+}
+
+impl ReadSegmentStatsCollector {
+    fn new(ident: FileSegmentIdent) -> Self {
+        Self {
+            ident,
+            start_time: Instant::now_coarse(),
+            cache_hit: None,
+        }
+    }
+
+    fn hit(mut self) {
+        self.cache_hit = Some(true);
+    }
+
+    fn miss(mut self) {
+        self.cache_hit = Some(false);
+    }
+}
+
+impl Drop for ReadSegmentStatsCollector {
+    fn drop(&mut self) {
+        let Some(cache_hit) = self.cache_hit else {
+            return;
+        };
+
+        let elapsed = self.start_time.saturating_elapsed();
+        if cache_hit {
+            ENGINE_IA_REMOTE_READ_SEGMENT_CACHE_HIT.inc();
+        } else {
+            ENGINE_IA_REMOTE_READ_SEGMENT_DURATION_HISTOGRAM.observe(elapsed.as_secs_f64());
+            ENGINE_IA_REMOTE_READ_SEGMENT_CACHE_MISS.inc();
+        }
+        debug!(
+            "read segment finished";
+            "ident" => %self.ident,
+            "elapsed" => ?elapsed,
+            "cache_hit" => cache_hit
+        );
+        let remote_read_segment_nanos = elapsed.as_nanos().min(u64::MAX as u128) as u64;
+        with_tls_tracker(|tracker| {
+            if cache_hit {
+                // Count request-visible cache accesses even when the segment was
+                // populated by an earlier prefetch in the same request. The
+                // remote-read counters below track only actual remote fetches.
+                tracker.metrics.ia_cache_hit_count =
+                    tracker.metrics.ia_cache_hit_count.saturating_add(1);
+            } else {
+                tracker.metrics.ia_remote_read_segment_count = tracker
+                    .metrics
+                    .ia_remote_read_segment_count
+                    .saturating_add(1);
+                tracker.metrics.ia_remote_read_segment_bytes = tracker
+                    .metrics
+                    .ia_remote_read_segment_bytes
+                    .saturating_add(self.ident.size());
+                tracker.metrics.ia_remote_read_segment_nanos = tracker
+                    .metrics
+                    .ia_remote_read_segment_nanos
+                    .saturating_add(remote_read_segment_nanos);
+            }
+        });
     }
 }
 
@@ -344,18 +416,10 @@ impl IaManagerCore {
             )));
         }
 
-        let start_time = Instant::now_coarse();
+        let collect_ia_remote_read_stats = ReadSegmentStatsCollector::new(ident);
         debug!("read segment"; "ident" => %ident, "start_off" => start_off, "end_off" => end_off);
-        let on_finish = |cache_hit: bool| {
-            let elapsed = start_time.saturating_elapsed();
-            ENGINE_IA_READ_SEGMENT_DURATION_HISTOGRAM.observe(elapsed.as_secs_f64());
-            if !cache_hit {
-                ENGINE_IA_READ_SEGMENT_CACHE_MISS.inc();
-            }
-            debug!("read segment finished"; "ident" => %ident, "elapsed" => ?elapsed, "cache_hit" => cache_hit);
-        };
         if let Some(()) = self.read_segment_from_cache(ident, read_at)? {
-            on_finish(true);
+            collect_ia_remote_read_stats.hit();
             return Ok(());
         }
 
@@ -364,7 +428,7 @@ impl IaManagerCore {
 
             // Check cache again. Another thread may have filled the cache.
             if let Some(()) = self.read_segment_from_cache(ident, read_at)? {
-                on_finish(true);
+                collect_ia_remote_read_stats.hit();
                 // Not necessary to remove ident from `loading_segments`, as there must be
                 // another concurrent request read the segment from remote.
                 return Ok(());
@@ -384,7 +448,7 @@ impl IaManagerCore {
         self.fifo.read(ident, false)?;
 
         read_at.read_from_segment_bytes(ident, &data);
-        on_finish(false);
+        collect_ia_remote_read_stats.miss();
         Ok(())
     }
 
@@ -528,10 +592,11 @@ impl IaManagerCore {
     }
 
     pub fn cache_hit_rate(&self) -> f64 {
-        let total = ENGINE_IA_READ_SEGMENT_DURATION_HISTOGRAM.get_sample_count();
-        let miss = ENGINE_IA_READ_SEGMENT_CACHE_MISS.get();
+        let hit = ENGINE_IA_REMOTE_READ_SEGMENT_CACHE_HIT.get();
+        let miss = ENGINE_IA_REMOTE_READ_SEGMENT_CACHE_MISS.get();
+        let total = hit + miss;
         if total > 0 {
-            (total - miss) as f64 / total as f64
+            hit as f64 / total as f64
         } else {
             0.0
         }
@@ -696,6 +761,17 @@ impl IaManager {
             segments.push((ident, segment, queue_item));
         }
         segments
+    }
+}
+
+#[cfg(test)]
+impl SegmentDataContext {
+    pub(crate) fn set_segment_data_for_test(
+        &self,
+        ident: FileSegmentIdent,
+        segment_data: FileSegmentData,
+    ) -> Option<FileSegmentData> {
+        self.segments.set_segment_data(ident, segment_data)
     }
 }
 

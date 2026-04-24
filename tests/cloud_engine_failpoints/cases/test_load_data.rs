@@ -15,6 +15,7 @@ use test_cloud_server::{
     oss::prepare_dfs,
 };
 use tikv::config::TikvConfig;
+use tikv_util::AsyncSafeRuntime;
 
 use crate::cases::{i_to_row_key, i_to_val};
 
@@ -28,8 +29,6 @@ const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[test]
 fn test_load_data() {
-    test_util::init_log_for_test();
-
     let low_space_fp = if rand::thread_rng().gen_bool(0.5) {
         "engine_is_low_space" // leader is low space.
     } else {
@@ -39,14 +38,14 @@ fn test_load_data() {
     let (temp_dir, _oss, dfs_conf) = prepare_dfs("test");
     let base_dir = temp_dir.path();
 
-    let runtime = Arc::new(
+    let runtime = Arc::new(AsyncSafeRuntime::new(
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(4)
             .thread_name("load_data_worker")
             .enable_all()
             .build()
             .unwrap(),
-    );
+    ));
     let node_ids = alloc_node_id_vec(3);
     let mut cluster = ServerCluster::new(node_ids.clone(), |_, conf: &mut TikvConfig| {
         conf.dfs = dfs_conf.clone();
@@ -74,6 +73,9 @@ fn test_load_data() {
 
     let dfs = kvengine::dfs::new_dfs_from_config(dfs_conf);
     let master_key = cluster.get_kvengine(node_ids[0]).get_master_key();
+    let encryption_key_manager = cluster
+        .get_kvengine(node_ids[0])
+        .get_encryption_key_manager();
     let load_data_dir = base_dir.join("load_data");
     fs::create_dir_all(&load_data_dir).unwrap();
     let start_ts = block_on(pd_client.get_tso()).unwrap().into_inner();
@@ -82,8 +84,9 @@ fn test_load_data() {
         dir: load_data_dir,
         dfs,
         pd: pd_client,
-        runtime,
+        runtime: runtime.clone(),
         master_key,
+        encryption_key_manager,
     };
 
     let (scheduler, worker_handle) =

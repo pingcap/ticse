@@ -232,6 +232,17 @@ Tick segmentation.
 - Peer ticks are segmented by region id hash.
 - This spreads tick work over multiple loops.
 - Idle peers use a slower tick interval to reduce overhead.
+- Large stores can enable deterministic startup batching based on a stable hash
+  of `region_id`, then `mod startup_batch_count` (derived as
+  `ceil(local_peer_count / startup_peer_per_batch)`).
+- Startup batching only delays periodic tick activation for loaded peers.
+- Loaded peers are still registered immediately, so incoming Raft messages can
+  step them before their startup batch is activated.
+- A startup batch only begins its connectivity wait timeout after every peer in
+  the batch has consumed `PeerMsg::Start` and initialized its ticker.
+- Once the wait begins, the batch can advance after all peers connect, once the
+  connected peer ratio reaches `startup_batch_connected_threshold_percent`, or
+  when the wait timeout expires.
 
 Apply batching.
 - Apply work is queued per region as `ApplyTask` items (each holds a batch of `ApplyMsg`).
@@ -585,19 +596,65 @@ This flow is easy to break if ordering is not respected.
 Preprocess phase.
 - `preprocess_txn_file_ref` validates shard version against `ShardMeta`.
 - The txn file ref is merged into shard metadata at the log index.
-- If txn chunks already exist locally, no apply blocking is needed.
-- If chunks are missing, `ApplyMsg::PrepareTxnFile` is scheduled.
+- In the online raftstore scene, `ApplyMsg::PrepareTxnFile` is always scheduled.
+- Restore and merged-engine scenes still skip online preparation and rely on
+  kvengine fallback during replay.
 
 Apply phase.
 - The applier pauses the apply queue at the entry index for txn file refs.
-- `handle_prepare_txn_file` prepares txn chunks via `txn_chunk_manager`.
-- `PeerMsg::PrepareTxnFileResult` resumes apply with `ApplyMsg::ResumeTxnFile`.
+- The applier records GC protection for txn chunks before dispatching the
+  txn-chunk worker, so re-registration and destroy cleanup can always observe
+  and clear that state.
+- `handle_prepare_txn_file` prepares txn chunks and materializes a full
+  `TxnFile` on the txn-chunk worker pool.
+- `PeerMsg::PrepareTxnFileResult` and `ApplyMsg::ResumeTxnFile` carry an
+  in-memory `apply_generation` token in addition to peer/log identity.
+- Snapshot-ready re-registration bumps `Peer.apply_generation` before
+  enqueuing `ApplyMsg::Registration`, so async txn-file results from the old
+  applier lifetime can be identified later.
+- Generation validation happens only in the applier. Peer FSM still checks
+  `peer_id`, but it must not reject results by generation because the old
+  applier stays current until registration is actually applied.
+- The applier keeps prepared txn files ordered by raft log index and prunes
+  stale entries on snapshot jumps.
+- Re-registration and destroy may bulk-drop the old lifetime's txn-file
+  pending-file tracking, while a stale same-peer cross-generation result only
+  removes pending-file tracking for its exact log index.
+- After generation matches, missing pause entries are still treated as logic
+  bugs; `pick_unpause()` must continue to succeed for same-generation results.
 - `exec_txn_file_ref` writes metadata for primary keys into `EXTRA_CF`.
-- It also sets `TXN_FILE_REF` property in the write batch for kvengine.
+- It only attaches the prepared `TxnFile` when the entry reaches the real
+  write path, then sets `TXN_FILE_REF` for kvengine.
 
 Interaction with split and merge.
 - Splits are rejected when `ShardMeta` reports txn file locks.
 - Split validation can return key errors derived from txn file locks.
+- Leader maintenance ticks can schedule best-effort active resolve for old txn
+  file locks independently of split-size heuristics, import mode, and the live
+  shard's `initial_flushed` state.
+- Tick-triggered active resolve reconstructs `LockInfo` from `TxnFileLocks` by
+  using the preprocessed region start key only for region routing; it does not
+  need an original txn-file key.
+- Split request paths stay side-effect free for active resolve: they still deny
+  split immediately and `validate_split_region` still returns `KeyErrors`.
+- Active-resolve config now lives under the
+  `txn_file_lock_active_resolve` submodule with `threshold` and `concurrency`.
+- A threshold value of `0` disables active resolve entirely; non-zero means
+  active resolve is enabled online without restarting the worker.
+- Execution concurrency is controlled by
+  `txn_file_lock_active_resolve.concurrency`; region-level scheduling still
+  tracks state per region so only one attempt may be pending or running at a
+  time.
+- There is no post-attempt cooldown. Once an attempt exits, the region returns
+  to `Ready` immediately and may be retried on the next maintenance tick if the
+  lock is still present and still old enough.
+- Concurrency decreases do not cancel already running tasks. A shared semaphore
+  retires idle permits immediately and records shrink debt for permits that must
+  be retired when current tasks finish.
+- Lock age is always derived from `LockInfo.lock_version`, not from
+  `duration_to_last_update_ms`.
+- Scheduling is deduplicated per region so repeated maintenance ticks do not
+  flood the resolver worker.
 - Merge preparation is rejected when txn file locks exist.
 - This prevents range changes while txn file data is incomplete.
 
@@ -688,8 +745,26 @@ Split flow (high level).
 - `validate_split_region` verifies leader role and epoch match.
 - Initial flush is required to avoid deadlocks during snapshot creation.
 - Txn file locks are checked to prevent unsafe splitting.
+- `schedule_ask_split` is the last leader-local gate before PD split
+  scheduling. When it sees txn file locks, it skips the PD request and returns
+  without scheduling background work.
+- `validate_split_region` keeps returning `KeyErrors` for txn file locks and no
+  longer enqueues active resolve from the split request path.
+- `on_maintenance_tick` is the only periodic scheduling path for active
+  resolve. It keeps follower maintenance intact, does not wait for the live
+  shard to reach `initial_flushed`, deduplicates in-flight work before lock
+  reconstruction, and reconstructs only the eligible old locks with the
+  preprocessed region start key as routing metadata.
+- Split-denied metrics are phase labeled:
+  `schedule_ask_split` and `validate_split_region` are leader-local checks,
+  while `preprocess_pending_splits` is replay/apply-side and can run on
+  replicas.
 - A split proposal carries a change set to update shard metadata.
 - Preprocess updates `preprocessed_region` and `ShardMeta` for new shards.
+- In `PreprocessScene::MergedEngine`, if child peer metadata is intentionally
+  skipped because a newer local child already exists, rfstore records that
+  child shard ID in a small `ApplyMsg::PendingSplit.skip_new_shard_ids` list so
+  kvengine replay will not materialize a stale child shard.
 - Apply creates new regions and sends `ExecResult::SplitRegion`.
 - Store FSM updates `RegionMap` and registers new peers.
 
@@ -787,6 +862,24 @@ rfstore integrates with encryption for user data.
 
 Encryption flow.
 - A per shard encryption key can be stored in shard properties.
+- The runtime currently supports two on-disk property formats:
+  - legacy `ENCRYPTION_KEY`
+  - CMEK/keyspace-aware `ENCRYPTION_META_KEY`
+- Mixed-mode metadata is intentionally avoided for now:
+  - shard/snapshot state should carry only one encryption property format
+  - if both properties appear unexpectedly, the runtime prefers
+    `ENCRYPTION_META_KEY` and warns
+  - the process latch is only a best-effort signal for enabling encryption on
+    new keyspaces; read/recovery paths still follow shard properties
+  - that signal comes from loaded shard properties or, at startup, from a
+    real-vendor global master key that seeds legacy mode
+- Split-time admission for still-plain regions is conservative:
+  - explicit CMEK intent comes from keyspace config carrying both `vendor` and
+    `cmek_id`
+  - if the global master key is backed by a real KMS vendor, plain regions are
+    treated as legacy-preferred and split rejects new CMEK intent
+  - if split intent disagrees with the current process latch, the split stops
+    instead of silently switching formats
 - `ProposalContext::ENCRYPTED` marks entries to be encrypted on proposal.
 - Encrypted entries are decrypted in `util::parse_raft_cmd`.
 - Custom logs that are metadata only are not encrypted.
@@ -946,6 +1039,14 @@ Split and merge behavior.
 - `split_region_check_tick_interval` controls periodic split checks.
 - `split_region_max_keys` caps split key count per request.
 - `region_split_size` and `region_split_keys` influence PD splits.
+- `maintenance_tick_interval` is the retry cadence for best-effort active
+  resolve once `txn_file_lock_active_resolve.threshold` is enabled.
+- `txn_file_lock_active_resolve.threshold` gates when maintenance-tick
+  txn-file locks are old enough for best-effort active resolve; `0` disables it
+  and the default is `30s`.
+- `txn_file_lock_active_resolve.concurrency` caps how many active resolve tasks
+  may execute concurrently on one store; the default is `4` and it is online
+  configurable with validation `>= 1`.
 
 Peer idling.
 - `peer_idle_duration` determines when peers move to the idle worker.
