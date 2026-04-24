@@ -803,9 +803,10 @@ impl S3FsCore {
                 .map_err(|e| HttpDispatchError::new(format!("write_all: {:?}", e)))?;
         }
         if cap > 0 && read_len != cap {
-            warn!("content length mismatch";
-                "content_length" => cap, "read_len" => read_len);
-            debug_assert!(false);
+            return Err(HttpDispatchError::new(format!(
+                "content length mismatch: expected {}, got {}",
+                cap, read_len
+            )));
         }
         Ok((writer, read_len))
     }
@@ -1994,6 +1995,38 @@ mod tests {
         s3fs.get_runtime().spawn(f);
         assert!(rx.recv().unwrap());
         let _ = fs::remove_file(local_file);
+    }
+
+    // Ensure read_body_to_writer returns Err when the S3 body is shorter than
+    // Content-Length, so truncated responses never silently succeed. Driven
+    // directly rather than via get_object to avoid the fixed retry/backoff loop.
+    #[test]
+    fn test_s3_truncated_body_should_error() {
+        let s3fs = new_test_s3fs(b"abcdefgh");
+        let core = s3fs.core.clone();
+
+        // Content-Length claims 100 bytes but the body only yields 5.
+        let mut headers: http::HeaderMap<String> = http::HeaderMap::with_capacity(1);
+        headers.insert(http::header::CONTENT_LENGTH, "100".to_string());
+        let mut resp = Response {
+            resp: HttpResponse {
+                status: StatusCode::OK,
+                body: rusoto_core::ByteStream::from(b"short".to_vec()),
+                headers,
+            },
+        };
+
+        let (tx, rx) = tikv_util::mpsc::bounded(1);
+        s3fs.get_runtime().spawn(async move {
+            let res = core
+                .read_body_to_writer(&mut resp, &|| Ok(BytesMut::new().writer()))
+                .await;
+            tx.send(res.is_err()).unwrap();
+        });
+        assert!(
+            rx.recv().unwrap(),
+            "expected error for truncated S3 body (Content-Length 100, body 5 bytes)"
+        );
     }
 
     #[test]
