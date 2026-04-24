@@ -211,7 +211,7 @@ impl LocalSegmentMap {
     ) -> std::result::Result<(), Option<FileSegmentData>> {
         // Keep the InMem -> InStore transition atomic under DashMap's entry
         // guard, and do not expose the guard to callers that may perform IO.
-        let old_memory_size = match self.core.entry(ident) {
+        match self.core.entry(ident) {
             Entry::Occupied(mut entry) => {
                 if !matches!(entry.get(), FileSegmentData::InMem(_)) {
                     return Err(Some(entry.get().clone()));
@@ -223,12 +223,14 @@ impl LocalSegmentMap {
                     trace_insert_segment_data(ident, Some(&FileSegmentData::InStore));
                 }
 
-                entry.insert(FileSegmentData::InStore).memory_size()
+                let old_memory_size = entry.insert(FileSegmentData::InStore).memory_size();
+                // Keep the metric update under the same entry guard so the
+                // exported memory usage stays aligned with the map state.
+                self.update_memory_size(-old_memory_size);
+                Ok(())
             }
-            Entry::Vacant(_) => return Err(None),
-        };
-        self.update_memory_size(-old_memory_size);
-        Ok(())
+            Entry::Vacant(_) => Err(None),
+        }
     }
 
     #[inline]
