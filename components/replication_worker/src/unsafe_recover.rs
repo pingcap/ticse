@@ -89,7 +89,9 @@ impl ReplicationWorker {
         }
 
         for region_id in &destroyed_regions {
-            self.cleanup_unsafe_recover_cdc_region(*region_id);
+            // Unsafe recover clear bypasses the normal `CdcMsg::RegionDestroyed`
+            // path, so it must explicitly reuse the same CDC destroy cleanup.
+            self.handle_region_destroyed(*region_id, 0);
         }
         info!(
             "handle_unsafe_recover_clear: completed";
@@ -151,17 +153,6 @@ impl ReplicationWorker {
                 requested_regions,
                 timeout,
             ))
-    }
-
-    fn cleanup_unsafe_recover_cdc_region(&mut self, region_id: u64) {
-        let tag = self.get_region_tag(region_id, 0);
-        let mut error = cdcpb::Error::default();
-        error.mut_region_not_found().set_region_id(region_id);
-        if self.region_delegates.contains_key(&region_id) {
-            self.remove_stale_delegate(tag, region_id, error);
-        } else {
-            self.remove_region(region_id);
-        }
     }
 }
 
