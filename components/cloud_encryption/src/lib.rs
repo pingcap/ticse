@@ -1,27 +1,126 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{ops::Deref, sync::Arc};
+use std::{
+    ops::Deref,
+    sync::{Arc, Mutex, RwLock},
+};
 
 use bytes::Buf;
+use cloud::{KmsProvider, error::KmsError};
+use dashmap::DashMap;
 use derive_more::Deref;
 use hmac::{Hmac, Mac, NewMac};
+use kvenginepb::EncryptionMeta;
 use openssl::{
     symm,
     symm::{Cipher, Crypter, Mode},
 };
 use rand::RngCore;
 use serde_derive::{Deserialize, Serialize};
+use strum::{Display, EnumString};
+use thiserror::Error;
+use tikv_util::AsyncSafeRuntime;
+use zeroize::Zeroize;
 
 type Hmac256 = Hmac<sha2::Sha256>;
+use kvproto::encryptionpb::MasterKeyKms;
 
-const KEY_TYPE_ENCRYPTED_BY_MASTER_AES_256_CTR: u8 = 1;
-const KEY_EXPORTED_SIZE: usize = 1 + 4 + 64;
+// Legacy encryption key format (used in serverless).
+// - Exports a 64-byte encryption key.
+// - At runtime, this is reduced to a 32-byte data key using HMAC-SHA256.
+// - Encoded with data format = 0.
+pub const KEY_TYPE_AES_256_CTR_LEGACY: u8 = 1;
+const KEY_EXPORTED_SIZE_LEGACY: usize = 1 + 4 + 64;
+const ENCRYPTION_DATA_FORMAT_LEGACY: u8 = 0;
 
-#[derive(Clone, Copy, Default, Debug, Serialize, Deserialize)]
-pub struct KeyspaceEncryptionConfig {
-    pub enabled: bool,
+// Next-gen key format.
+// - Exports a 32-byte data encryption key directly, encrypted by the master
+//   key.
+// - Encoded with data format = 1.
+pub const KEY_TYPE_AES_256_CTR: u8 = 2;
+const KEY_EXPORTED_SIZE: usize = 1 + 32;
+const ENCRYPTION_DATA_FORMAT: u8 = 1;
+const MAX_DATA_KEY_ID: u32 = 0x00FF_FFFF;
+
+pub type Result<T> = std::result::Result<T, EncryptionKeyError>;
+
+#[derive(Debug, Error)]
+pub enum EncryptionKeyError {
+    #[error("Invalid empty master key")]
+    InvalidMasterKey,
+
+    #[error("Invalid exported key: {0}")]
+    InvalidExportedKey(String),
+
+    #[error("Invalid encryption meta: {0}")]
+    InvalidEncryptionMeta(String),
+
+    #[error("Invalid encryption state: {0}")]
+    InvalidEncryptionState(String),
+
+    #[error("Unsupported KMS vendor: {0}")]
+    UnsupportedVendor(String),
+
+    #[error("Cloud error: {0}")]
+    Cloud(#[from] cloud::Error),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EncryptionMethod {
+    /// Legacy exported-key properties stored as `ENCRYPTION_KEY`.
+    ///
+    /// A process should use this mode consistently once legacy-encrypted
+    /// shards are active.
+    Legacy,
+    /// Per-keyspace encryption metadata stored as `ENCRYPTION_META_KEY`.
+    ///
+    /// This mode is used for CMEK-aware keyspaces and should not be mixed with
+    /// legacy mode within the same steady-state process.
+    Metadata,
+}
+
+#[derive(Clone, Default, Debug, Serialize, Deserialize)]
+pub struct KeyspaceEncryptionConfig {
+    pub enabled: bool,
+    pub cmek_id: Option<String>,
+    pub vendor: Option<String>,
+    pub region: Option<String>,
+    pub endpoint: Option<String>,
+    /// Test-only escape hatch for split-time mixed-mode admission.
+    #[cfg(feature = "testexport")]
+    #[serde(default)]
+    pub bypass_mode_check: bool,
+}
+
+impl KeyspaceEncryptionConfig {
+    /// Returns the active encryption intent carried by this keyspace config.
+    ///
+    /// `None` means no active encrypted mode is requested. This keeps legacy
+    /// clusters without per-keyspace config backward compatible.
+    pub fn intended_encryption_method(&self) -> Result<Option<EncryptionMethod>> {
+        if !self.enabled {
+            return Ok(None);
+        }
+
+        let has_vendor = self
+            .vendor
+            .as_ref()
+            .is_some_and(|vendor| !vendor.is_empty());
+        let has_cmek_id = self
+            .cmek_id
+            .as_ref()
+            .is_some_and(|cmek_id| !cmek_id.is_empty());
+
+        match (has_vendor, has_cmek_id) {
+            (false, false) => Ok(Some(EncryptionMethod::Legacy)),
+            (true, true) => Ok(Some(EncryptionMethod::Metadata)),
+            _ => Err(EncryptionKeyError::InvalidEncryptionState(format!(
+                "partial CMEK intent in keyspace encryption config: vendor_present={}, cmek_id_present={}",
+                has_vendor, has_cmek_id
+            ))),
+        }
+    }
+}
 #[derive(Clone)]
 pub struct EncryptionKey {
     pub core: Arc<EncryptionKeyCore>,
@@ -42,22 +141,87 @@ impl std::fmt::Debug for EncryptionKey {
 }
 
 impl EncryptionKey {
-    pub fn new(cipher_text: Vec<u8>, plain_text: Vec<u8>, current_ver: u32) -> Self {
-        let current_key = EncryptionKeyCore::new_current_key(&plain_text, current_ver);
+    pub fn new(cipher_text: Vec<u8>, plain_text: Vec<u8>, key_type: u8) -> Self {
+        let plain_text = match key_type {
+            KEY_TYPE_AES_256_CTR_LEGACY => {
+                EncryptionKeyCore::transform_legacy_encryption_key(&plain_text)
+            }
+            KEY_TYPE_AES_256_CTR => plain_text,
+            _ => unimplemented!(),
+        };
+
         Self {
             core: Arc::new(EncryptionKeyCore {
-                plain_text,
+                keyspace_id: None,
+                data_key_id: None,
+                key_type,
                 cipher_text,
-                current_ver,
-                current_key,
+                plain_text,
+                key_manager: None,
             }),
         }
     }
 
-    pub fn set_version(&self, key_ver: u32) -> Self {
-        let core = Arc::new(self.core.set_version(key_ver));
-        EncryptionKey { core }
+    pub fn with_keyspace_id(&self, keyspace_id: u32) -> Self {
+        EncryptionKey {
+            core: Arc::new(self.core.with_keyspace_id(keyspace_id)),
+        }
     }
+
+    pub fn with_key_manager(&self, m: Arc<EncryptionKeyManager>) -> Self {
+        EncryptionKey {
+            core: Arc::new(self.core.with_key_manager(m)),
+        }
+    }
+
+    /// Sets the logical data-key ID for V2 keys.
+    ///
+    /// `EncryptionMeta` owns this ID. It must stay stable across master-key
+    /// rewraps even when the wrapped ciphertext changes.
+    ///
+    /// Returns an error if the key type cannot carry a logical ID or the ID
+    /// does not fit in the 24-bit encryption header space.
+    pub fn with_key_id(&self, key_id: u32) -> Result<Self> {
+        self.core.with_key_id(key_id).map(|core| EncryptionKey {
+            core: Arc::new(core),
+        })
+    }
+
+    // Returns the encryption key that matches the given encryption header.
+    // Fetch from the key manager if necessary.
+    pub fn switch_if_header_mismatch(&self, encryption_header: u32) -> Result<Self> {
+        if self.encryption_header() == encryption_header {
+            Ok(self.clone())
+        } else {
+            let m = self.key_manager.clone().ok_or_else(|| {
+                EncryptionKeyError::InvalidEncryptionState(
+                    "encryption key manager is not attached to the encryption key".into(),
+                )
+            })?;
+            let keyspace_id = self.keyspace_id.ok_or_else(|| {
+                EncryptionKeyError::InvalidEncryptionState(
+                    "keyspace id is not attached to the encryption key".into(),
+                )
+            })?;
+            let key = m.get_data_key_by_header(keyspace_id, encryption_header)?;
+            if key.encryption_header() != encryption_header {
+                return Err(EncryptionKeyError::InvalidEncryptionMeta(format!(
+                    "resolved data key header {:#010x} does not match requested header {:#010x}",
+                    key.encryption_header(),
+                    encryption_header
+                )));
+            }
+            Ok(key.with_key_manager(m))
+        }
+    }
+}
+
+/// Generates a new 24-bit logical data-key ID for V2 `EncryptionMeta`.
+///
+/// Callers should persist the returned value in `EncryptionMeta` and treat it
+/// as the source of truth for future lookups.
+pub fn generate_data_key_id() -> u32 {
+    rand::thread_rng().next_u32() & MAX_DATA_KEY_ID
 }
 
 impl Deref for EncryptionKey {
@@ -68,10 +232,14 @@ impl Deref for EncryptionKey {
 }
 
 pub struct EncryptionKeyCore {
+    pub key_type: u8,
+    // Legacy keys do not persist a logical data-key ID. V2 keys must bind one
+    // from EncryptionMeta before writing an encryption header.
+    pub data_key_id: Option<u32>,
+    pub keyspace_id: Option<u32>,
     pub cipher_text: Vec<u8>,
     pub plain_text: Vec<u8>,
-    pub current_key: Vec<u8>,
-    pub current_ver: u32,
+    pub key_manager: Option<Arc<EncryptionKeyManager>>,
 }
 
 impl EncryptionKeyCore {
@@ -80,8 +248,7 @@ impl EncryptionKeyCore {
         iv[0..8].copy_from_slice(&iv_high.to_be_bytes());
         iv[8..12].copy_from_slice(&iv_low.to_be_bytes());
         let cipher = Cipher::aes_256_ctr();
-        let mut crypter =
-            Crypter::new(cipher, Mode::Encrypt, &self.current_key, Some(&iv)).unwrap();
+        let mut crypter = Crypter::new(cipher, Mode::Encrypt, &self.plain_text, Some(&iv)).unwrap();
         let origin_len = buf.len();
         let additional_len = data.len() + cipher.block_size();
         buf.resize(origin_len + additional_len, 0);
@@ -91,28 +258,12 @@ impl EncryptionKeyCore {
         buf.truncate(origin_len + count + rest);
     }
 
-    pub fn decrypt(
-        &self,
-        ciphertext: &[u8],
-        iv_high: u64,
-        iv_low: u32,
-        key_ver: u32,
-        buf: &mut Vec<u8>,
-    ) {
+    pub fn decrypt(&self, ciphertext: &[u8], iv_high: u64, iv_low: u32, buf: &mut Vec<u8>) {
         let mut iv = [0u8; 16];
         iv[0..8].copy_from_slice(&iv_high.to_be_bytes());
         iv[8..12].copy_from_slice(&iv_low.to_be_bytes());
-        let mut versioned_key_buf = [0u8; 32];
-        let versioned_key = if self.current_ver != key_ver {
-            let mut hmac = Hmac256::new_varkey(&self.plain_text).unwrap();
-            hmac.update(&key_ver.to_be_bytes());
-            versioned_key_buf[..].copy_from_slice(hmac.finalize().into_bytes().as_slice());
-            &versioned_key_buf[..]
-        } else {
-            &self.current_key
-        };
         let cipher = Cipher::aes_256_ctr();
-        let mut crypter = Crypter::new(cipher, Mode::Decrypt, versioned_key, Some(&iv)).unwrap();
+        let mut crypter = Crypter::new(cipher, Mode::Decrypt, &self.plain_text, Some(&iv)).unwrap();
         let origin_len = buf.len();
         let additional_len = ciphertext.len() + cipher.block_size();
         buf.resize(origin_len + additional_len, 0);
@@ -122,28 +273,115 @@ impl EncryptionKeyCore {
         buf.truncate(origin_len + count + rest);
     }
 
-    pub fn set_version(&self, key_ver: u32) -> Self {
-        let current_key = Self::new_current_key(&self.plain_text, key_ver);
-        Self {
-            plain_text: self.plain_text.clone(),
-            cipher_text: self.cipher_text.clone(),
-            current_ver: key_ver,
-            current_key,
+    pub fn export(&self) -> Vec<u8> {
+        match self.key_type {
+            KEY_TYPE_AES_256_CTR_LEGACY => {
+                let mut data = Vec::with_capacity(KEY_EXPORTED_SIZE_LEGACY);
+                let current_ver: u32 = 0;
+                data.push(KEY_TYPE_AES_256_CTR_LEGACY);
+                data.extend_from_slice(&current_ver.to_be_bytes());
+                data.extend_from_slice(&self.cipher_text);
+                data
+            }
+            KEY_TYPE_AES_256_CTR => {
+                let mut data = Vec::with_capacity(KEY_EXPORTED_SIZE);
+                data.push(KEY_TYPE_AES_256_CTR);
+                data.extend_from_slice(&self.cipher_text);
+                data
+            }
+            _ => unreachable!(),
         }
     }
 
-    pub fn export(&self) -> Vec<u8> {
-        let mut data = Vec::with_capacity(KEY_EXPORTED_SIZE);
-        data.push(KEY_TYPE_ENCRYPTED_BY_MASTER_AES_256_CTR);
-        data.extend_from_slice(&self.current_ver.to_be_bytes());
-        data.extend_from_slice(&self.cipher_text);
-        data
-    }
-
-    fn new_current_key(plain_text: &[u8], key_version: u32) -> Vec<u8> {
+    // Transforms a legacy 64-byte encryption key into a 32-byte data key using
+    // HMAC-SHA256 with a fixed version.
+    //
+    // V1 always uses version 0 since key rotation was not supported.
+    fn transform_legacy_encryption_key(plain_text: &[u8]) -> Vec<u8> {
+        let key_version: u32 = 0;
         let mut hmac = Hmac256::new_varkey(plain_text).unwrap();
         hmac.update(&key_version.to_be_bytes());
         hmac.finalize().into_bytes().to_vec()
+    }
+
+    pub fn get_key_id(&self) -> Result<u32> {
+        match self.key_type {
+            KEY_TYPE_AES_256_CTR_LEGACY => Ok(0),
+            KEY_TYPE_AES_256_CTR => self.data_key_id.ok_or_else(|| {
+                EncryptionKeyError::InvalidEncryptionState(
+                    "data key id is not attached to the encryption key".into(),
+                )
+            }),
+            _ => unreachable!(),
+        }
+    }
+
+    pub fn get_type(&self) -> u8 {
+        self.key_type
+    }
+
+    pub fn with_keyspace_id(&self, keyspace_id: u32) -> Self {
+        Self {
+            key_type: self.key_type,
+            data_key_id: self.data_key_id,
+            keyspace_id: Some(keyspace_id),
+            cipher_text: self.cipher_text.clone(),
+            plain_text: self.plain_text.clone(),
+            key_manager: self.key_manager.clone(),
+        }
+    }
+
+    pub fn with_key_manager(&self, key_manager: Arc<EncryptionKeyManager>) -> Self {
+        Self {
+            key_type: self.key_type,
+            data_key_id: self.data_key_id,
+            keyspace_id: self.keyspace_id,
+            cipher_text: self.cipher_text.clone(),
+            plain_text: self.plain_text.clone(),
+            key_manager: Some(key_manager),
+        }
+    }
+
+    pub fn with_key_id(&self, key_id: u32) -> Result<Self> {
+        if self.key_type != KEY_TYPE_AES_256_CTR {
+            return Err(EncryptionKeyError::InvalidEncryptionState(format!(
+                "encryption key type {} cannot carry a logical data key id",
+                self.key_type
+            )));
+        }
+        if key_id > MAX_DATA_KEY_ID {
+            return Err(EncryptionKeyError::InvalidEncryptionState(format!(
+                "data key id {} exceeds the 24-bit encryption header space",
+                key_id
+            )));
+        }
+        Ok(Self {
+            key_type: self.key_type,
+            data_key_id: Some(key_id),
+            keyspace_id: self.keyspace_id,
+            cipher_text: self.cipher_text.clone(),
+            plain_text: self.plain_text.clone(),
+            key_manager: self.key_manager.clone(),
+        })
+    }
+
+    /// Returns the 4-byte encryption header that identifies the data key within
+    /// the keyspace. The first byte is the data format version; the remaining 3
+    /// bytes encode the data key ID.
+    ///
+    /// This header is written alongside the encrypted data and is required
+    /// later to locate and use the correct data key during decryption.
+    pub fn encryption_header(&self) -> u32 {
+        match self.key_type {
+            KEY_TYPE_AES_256_CTR_LEGACY => ENCRYPTION_DATA_FORMAT_LEGACY as u32,
+            KEY_TYPE_AES_256_CTR => {
+                let data_key_id = self.data_key_id.expect(
+                    "v2 encryption key missing data_key_id when encoding encryption header",
+                );
+                ((ENCRYPTION_DATA_FORMAT as u32) << 24) | data_key_id
+            }
+            _ => unreachable!(),
+        }
     }
 
     pub fn encryption_block_size(&self) -> usize {
@@ -151,12 +389,30 @@ impl EncryptionKeyCore {
     }
 }
 
+impl Drop for EncryptionKeyCore {
+    fn drop(&mut self) {
+        // Zeroize sensitive fields.
+        self.plain_text.zeroize();
+    }
+}
+
+#[derive(Clone, Copy, Debug, EnumString, Display, PartialEq, Eq)]
+#[strum(serialize_all = "kebab_case", ascii_case_insensitive)]
+pub enum KmsVendor {
+    Aws,
+    Aliyun,
+    Tencentcloud,
+    Test,
+}
+
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug, Default)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
 pub struct MasterKeyConfig {
-    pub key_id: String,
+    // Encrypted master key, base64 encoded.
     pub cipher_text: String,
+    // KMS info
+    pub key_id: String,
     pub region: String,
     pub vendor: String,
     pub endpoint: String,
@@ -176,6 +432,118 @@ impl MasterKeyConfig {
             *val = v;
         }
     }
+
+    fn parsed_vendor(&self) -> Option<KmsVendor> {
+        self.vendor.parse::<KmsVendor>().ok()
+    }
+
+    /// Generates a new master key and its encrypted form using the configured
+    /// KMS vendor.
+    pub async fn generate_new_master_key(&self) -> Result<(MasterKey, cloud::EncryptedKey)> {
+        let vendor = self.parsed_vendor();
+        match vendor {
+            Some(KmsVendor::Aws) => {
+                let mut kms_cfg = MasterKeyKms::default();
+                kms_cfg.key_id = self.key_id.clone();
+                kms_cfg.vendor = self.vendor.clone();
+                kms_cfg.endpoint = self.endpoint.clone();
+                kms_cfg.region = self.region.clone();
+
+                let conf = cloud::kms::Config::from_proto(kms_cfg).unwrap();
+                let kms = aws::AwsKms::new(conf).unwrap();
+                let key_pair = kms.generate_data_key().await?;
+
+                let master_key =
+                    MasterKey::new_with_kms_vendor(key_pair.plaintext.as_slice(), KmsVendor::Aws);
+                let master_key_ciphertext =
+                    cloud::EncryptedKey::new(key_pair.encrypted.into_inner()).unwrap();
+                Ok((master_key, master_key_ciphertext))
+            }
+            Some(KmsVendor::Aliyun) => {
+                // TODO: support Aliyun master key generation.
+                Err(EncryptionKeyError::UnsupportedVendor(self.vendor.clone()))
+            }
+            Some(KmsVendor::Tencentcloud) => {
+                Err(EncryptionKeyError::UnsupportedVendor(self.vendor.clone()))
+            }
+            Some(KmsVendor::Test) => {
+                let mut master_key = self.key_id.as_bytes().to_vec();
+                master_key.resize(32, 11);
+                let master_key_ciphertext = cloud::EncryptedKey::new(master_key.clone()).unwrap(); // no encryption
+                Ok((
+                    MasterKey::new_with_kms_vendor(&master_key, KmsVendor::Test),
+                    master_key_ciphertext,
+                ))
+            }
+            None => Err(EncryptionKeyError::UnsupportedVendor(self.vendor.clone())),
+        }
+    }
+
+    /// Decrypts the encrypted master key using the configured KMS vendor.
+    pub async fn decrypt(&self) -> Result<MasterKey> {
+        let vendor = self.parsed_vendor();
+        match vendor {
+            Some(KmsVendor::Aws) => {
+                let encrypted_key_bytes = base64::decode(&self.cipher_text).map_err(|e| {
+                    EncryptionKeyError::InvalidEncryptionMeta(format!(
+                        "invalid master key ciphertext: {}",
+                        e
+                    ))
+                })?;
+                let encrypted_key = cloud::EncryptedKey::new(encrypted_key_bytes).map_err(|e| {
+                    EncryptionKeyError::InvalidEncryptionMeta(format!(
+                        "invalid master key ciphertext: {}",
+                        e
+                    ))
+                })?;
+
+                let mut kms_cfg = MasterKeyKms::default();
+                kms_cfg.key_id = self.key_id.clone();
+                kms_cfg.vendor = self.vendor.clone();
+                kms_cfg.endpoint = self.endpoint.clone();
+                kms_cfg.region = self.region.clone();
+                let conf = cloud::kms::Config::from_proto(kms_cfg)?;
+                let aws_kms = aws::AwsKms::new(conf)?;
+                let master_key_plain_text = aws_kms.decrypt_data_key(&encrypted_key).await?;
+                Ok(MasterKey::new_with_kms_vendor(
+                    &master_key_plain_text,
+                    KmsVendor::Aws,
+                ))
+            }
+            Some(KmsVendor::Aliyun) => {
+                let master_key_plain_text =
+                    aliyun::decrypt_master_key(&self.cipher_text, &self.region, &self.endpoint)
+                        .await
+                        .map_err(|e| cloud::Error::KmsError(KmsError::Other(Box::new(e))))?;
+                Ok(MasterKey::new_with_kms_vendor(
+                    &master_key_plain_text,
+                    KmsVendor::Aliyun,
+                ))
+            }
+            Some(KmsVendor::Tencentcloud) => {
+                let master_key_plain_text = tencentcloud::decrypt_master_key(
+                    &self.cipher_text,
+                    &self.region,
+                    &self.endpoint,
+                )
+                .await
+                .map_err(|e| cloud::Error::KmsError(KmsError::Other(Box::new(e))))?;
+                Ok(MasterKey::new_with_kms_vendor(
+                    &master_key_plain_text,
+                    KmsVendor::Tencentcloud,
+                ))
+            }
+            Some(KmsVendor::Test) => {
+                let mut master_key = self.key_id.as_bytes().to_vec();
+                master_key.resize(32, 11);
+                Ok(MasterKey::new_with_kms_vendor(&master_key, KmsVendor::Test))
+            }
+            None => {
+                // Use an empty key so downstream encryption-key operations fail closed.
+                Ok(MasterKey::new(&[]))
+            }
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -185,9 +553,18 @@ pub struct MasterKey {
 
 impl MasterKey {
     pub fn new(plain_text: &[u8]) -> Self {
+        Self::new_with_real_kms_vendor(plain_text, false)
+    }
+
+    pub fn new_with_kms_vendor(plain_text: &[u8], vendor: KmsVendor) -> Self {
+        Self::new_with_real_kms_vendor(plain_text, vendor != KmsVendor::Test)
+    }
+
+    fn new_with_real_kms_vendor(plain_text: &[u8], uses_real_kms_vendor: bool) -> Self {
         Self {
             core: Arc::new(MasterKeyCore {
                 master_key: plain_text.to_vec(),
+                uses_real_kms_vendor,
             }),
         }
     }
@@ -203,7 +580,7 @@ impl Deref for MasterKey {
 
 // ExportedMasterKey is a dedicated type for exported master key,
 // which is used to avoid accidentally printing the master key.
-#[derive(Deref)]
+#[derive(Deref, PartialEq)]
 pub struct ExportedMasterKey(Vec<u8>);
 
 impl ExportedMasterKey {
@@ -222,6 +599,7 @@ impl std::fmt::Debug for ExportedMasterKey {
 
 pub struct MasterKeyCore {
     master_key: Vec<u8>,
+    uses_real_kms_vendor: bool,
 }
 
 impl MasterKeyCore {
@@ -229,36 +607,454 @@ impl MasterKeyCore {
         !self.master_key.is_empty()
     }
 
+    pub fn uses_real_kms_vendor(&self) -> bool {
+        self.uses_real_kms_vendor
+    }
+
     pub fn generate_encryption_key(&self) -> EncryptionKey {
+        self.generate_encryption_key_of_type(64, KEY_TYPE_AES_256_CTR_LEGACY)
+    }
+
+    pub fn generate_encryption_key_v2(&self) -> EncryptionKey {
+        self.generate_encryption_key_of_type(32, KEY_TYPE_AES_256_CTR)
+    }
+
+    fn generate_encryption_key_of_type(
+        &self,
+        plain_text_len: usize,
+        key_type: u8,
+    ) -> EncryptionKey {
         assert!(self.is_valid());
         let mut rng = rand::thread_rng();
-        let mut plain_text = vec![0u8; 64];
+        let mut plain_text = vec![0u8; plain_text_len];
         rng.fill_bytes(&mut plain_text[..]);
         let cipher_text =
             symm::encrypt(Cipher::aes_256_ctr(), &self.master_key, None, &plain_text).unwrap();
-        EncryptionKey::new(cipher_text, plain_text, 0)
+        EncryptionKey::new(cipher_text, plain_text, key_type)
     }
 
-    pub fn decrypt_encryption_key(&self, mut exported: &[u8]) -> Result<EncryptionKey, String> {
+    pub fn decrypt_encryption_key(&self, mut exported: &[u8]) -> Result<EncryptionKey> {
         if !self.is_valid() {
-            return Err("invalid empty master key".to_string());
+            return Err(EncryptionKeyError::InvalidMasterKey);
         }
-        if exported.len() != KEY_EXPORTED_SIZE {
-            return Err(format!("invalid exported key len {}", exported.len()));
+        let key_len = exported.len();
+        let key_type = exported.first().copied().ok_or_else(|| {
+            EncryptionKeyError::InvalidExportedKey("missing key type byte".into())
+        })?;
+        exported.advance(1);
+        let expected_len = match key_type {
+            KEY_TYPE_AES_256_CTR_LEGACY => KEY_EXPORTED_SIZE_LEGACY,
+            KEY_TYPE_AES_256_CTR => KEY_EXPORTED_SIZE,
+            _ => {
+                return Err(EncryptionKeyError::InvalidExportedKey(format!(
+                    "unsupported key type {}",
+                    key_type
+                )));
+            }
+        };
+        if expected_len != key_len {
+            return Err(EncryptionKeyError::InvalidExportedKey(format!(
+                "invalid key length {} for key type {}",
+                key_len, key_type
+            )));
         }
-        let key_type = exported.get_u8();
-        if key_type != KEY_TYPE_ENCRYPTED_BY_MASTER_AES_256_CTR {
-            return Err(format!("invalid exported key type {}", exported[0]));
+        if key_type == KEY_TYPE_AES_256_CTR_LEGACY {
+            let key_ver = exported.get_u32();
+            if key_ver != 0 {
+                return Err(EncryptionKeyError::InvalidExportedKey(format!(
+                    "unsupported legacy key version {}",
+                    key_ver
+                )));
+            }
         }
-        let key_ver = exported.get_u32();
         let cipher_text = exported.to_vec();
         let plain_text =
             symm::decrypt(Cipher::aes_256_ctr(), &self.master_key, None, &cipher_text).unwrap();
-        Ok(EncryptionKey::new(cipher_text, plain_text, key_ver))
+        Ok(EncryptionKey::new(cipher_text, plain_text, key_type))
     }
 
     pub fn export(&self) -> ExportedMasterKey {
         ExportedMasterKey::new(self.master_key.clone())
+    }
+}
+
+impl Drop for MasterKeyCore {
+    fn drop(&mut self) {
+        // Zeroize sensitive fields.
+        self.master_key.zeroize();
+    }
+}
+
+use protobuf::Message;
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct EncryptionKeyRef {
+    keyspace_id: u32,
+    data_key_id: u32,
+}
+
+/// Extracts the current data key from serialized `EncryptionMeta` bytes.
+///
+/// This is typically used on the write path to ensure the correct data key is
+/// used for encryption. Internally registers the `EncryptionMeta` if needed and
+/// returns the active data key associated with it.
+pub fn current_data_key_from_encryption_meta_bytes(
+    m: Arc<EncryptionKeyManager>,
+    encryption_meta_bytes: &[u8],
+) -> Result<EncryptionKey> {
+    let key = m.register_encryption_meta_if_needed(encryption_meta_bytes);
+    key.map(|k| k.with_key_manager(m))
+}
+
+/// A singleton that manages encryption keys across all keyspaces.
+pub struct EncryptionKeyManager {
+    // Tokio runtime for handling KMS operations (master key decryption).
+    runtime: Arc<AsyncSafeRuntime>,
+
+    // Best-effort process signal used only to gate enabling encryption for new
+    // keyspaces. Its intent comes from loaded shard properties or, at startup,
+    // from a real-vendor global master key. Existing shard reads still follow
+    // shard properties, not this latch.
+    mode: Mutex<Option<EncryptionMethod>>,
+
+    // shard_id -> (keyspace_id, data_key_id)
+    shard_to_current_key: DashMap<u64, EncryptionKeyRef>,
+
+    // keyspace_id -> keyspace encryption entry
+    keyspace_to_encryption_entry: DashMap<u32, Arc<KeyspaceEncryptionEntry>>,
+}
+
+impl Default for EncryptionKeyManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for EncryptionKeyManager {
+    fn drop(&mut self) {
+        // Release cached keyspace entries before the owning runtime field is
+        // dropped, so the runtime can usually become uniquely owned and enter
+        // its shutdown path immediately when the manager is torn down.
+        self.keyspace_to_encryption_entry.clear();
+        self.shard_to_current_key.clear();
+    }
+}
+
+impl EncryptionKeyManager {
+    pub fn new() -> Self {
+        let runtime = Arc::new(AsyncSafeRuntime::new(
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .thread_name("encryption-manager")
+                .enable_all()
+                .build()
+                .unwrap(),
+        ));
+
+        Self {
+            runtime,
+            mode: Mutex::new(None),
+            shard_to_current_key: DashMap::new(),
+            keyspace_to_encryption_entry: DashMap::new(),
+        }
+    }
+
+    // Records the best-effort signal for future new-keyspace admission.
+    // Metadata wins if both modes are observed so the final latch does not
+    // depend on shard load order.
+    pub fn set_mode_if_unset(&self, next: EncryptionMethod) {
+        let mut mode = self.mode.lock().unwrap();
+        match *mode {
+            None => {
+                *mode = Some(next);
+            }
+            Some(EncryptionMethod::Legacy) if next == EncryptionMethod::Metadata => {
+                log::warn!(
+                    "incoming metadata encryption mode overrides current legacy process mode, current_mode={:?}, incoming_mode={:?}",
+                    EncryptionMethod::Legacy,
+                    next,
+                );
+                *mode = Some(next);
+            }
+            Some(current_mode) if current_mode != next => {
+                log::warn!(
+                    "incoming encryption mode does not match current process mode, continuing: current_mode={:?}, incoming_mode={:?}",
+                    current_mode,
+                    next
+                );
+            }
+            Some(_) => {}
+        }
+    }
+
+    pub fn current_mode(&self) -> Option<EncryptionMethod> {
+        *self.mode.lock().unwrap()
+    }
+
+    // Seeds the best-effort signal from a real-vendor global master key.
+    pub fn try_set_legacy_mode_from_global_master_key(&self, master_key: &MasterKey) {
+        if self.current_mode().is_none() && master_key.uses_real_kms_vendor() {
+            self.set_mode_if_unset(EncryptionMethod::Legacy);
+        }
+    }
+
+    /// Registers the given `EncryptionMeta` if it's newer than the cached
+    /// version, and returns the current data key.
+    fn register_encryption_meta_if_needed(
+        &self,
+        encryption_meta_bytes: &[u8],
+    ) -> Result<EncryptionKey> {
+        let mut incoming = kvenginepb::EncryptionMeta::default();
+        incoming
+            .merge_from_bytes(encryption_meta_bytes)
+            .map_err(|e| {
+                EncryptionKeyError::InvalidEncryptionMeta(format!(
+                    "failed to parse encryption meta: {}",
+                    e
+                ))
+            })?;
+        validate_encryption_meta(&incoming)?;
+
+        let entry = self
+            .keyspace_to_encryption_entry
+            .entry(incoming.keyspace_id)
+            .or_insert_with(|| {
+                Arc::new(KeyspaceEncryptionEntry::new(
+                    &incoming,
+                    self.runtime.clone(),
+                ))
+            })
+            .clone();
+        entry.update_meta_if_newer(&incoming);
+
+        let data_key = entry.get_data_key(incoming.get_current().data_key_id)?;
+        Ok(data_key)
+    }
+
+    /// Registers the current encryption key used by a shard (region).
+    pub fn register_current_key_for_shard(&self, shard_id: u64, k: EncryptionKey) -> Result<()> {
+        if k.get_type() == KEY_TYPE_AES_256_CTR_LEGACY {
+            // We don't expect the EncryptionKeyManager to deal with
+            // legacy keys.
+            return Ok(());
+        }
+        let keyspace_id = k.keyspace_id.ok_or_else(|| {
+            EncryptionKeyError::InvalidEncryptionState(
+                "keyspace id is not attached to the encryption key".into(),
+            )
+        })?;
+        let key_ref = EncryptionKeyRef {
+            keyspace_id,
+            data_key_id: k.get_key_id()?,
+        };
+        self.shard_to_current_key.insert(shard_id, key_ref);
+        Ok(())
+    }
+
+    /// Returns the current encryption key for the given shard, if available.
+    ///
+    /// Might be used by TiFlash FFI.
+    pub fn current_key_by_shard(&self, shard_id: u64) -> Result<EncryptionKey> {
+        let key_ref = self.shard_to_current_key.get(&shard_id).ok_or_else(|| {
+            EncryptionKeyError::InvalidEncryptionState(format!(
+                "no data key found for shard {}",
+                shard_id
+            ))
+        })?;
+        let entry = self
+            .keyspace_to_encryption_entry
+            .get(&key_ref.keyspace_id)
+            .ok_or_else(|| {
+                EncryptionKeyError::InvalidEncryptionState(format!(
+                    "encryption info unknown for keyspace {}",
+                    key_ref.keyspace_id
+                ))
+            })?;
+        entry.get_data_key(key_ref.data_key_id)
+    }
+
+    /// Deregisters the encryption key associated with a shard.
+    pub fn deregister_current_key_for_shard(&self, shard_id: u64) {
+        self.shard_to_current_key.remove(&shard_id);
+    }
+
+    /// Returns a reference to the internal runtime used for KMS operations.
+    pub fn get_runtime(&self) -> &tokio::runtime::Runtime {
+        self.runtime.as_ref()
+    }
+
+    /// Retrieves the data key for a given keyspace and encryption header.
+    fn get_data_key_by_header(
+        &self,
+        keyspace_id: u32,
+        encryption_header: u32,
+    ) -> Result<EncryptionKey> {
+        let encryption_format = (encryption_header >> 24) as u8;
+        match encryption_format {
+            ENCRYPTION_DATA_FORMAT_LEGACY => {
+                Err(EncryptionKeyError::InvalidEncryptionMeta(format!(
+                    "legacy encryption header {:#010x} is unsupported by EncryptionKeyManager",
+                    encryption_header
+                )))
+            }
+            ENCRYPTION_DATA_FORMAT => {
+                let data_key_id = encryption_header & 0x00FF_FFFF;
+                let entry = self
+                    .keyspace_to_encryption_entry
+                    .get(&keyspace_id)
+                    .ok_or_else(|| {
+                        EncryptionKeyError::InvalidEncryptionState(format!(
+                            "encryption info unknown for keyspace {}",
+                            keyspace_id
+                        ))
+                    })?;
+                entry.get_data_key(data_key_id)
+            }
+            _ => Err(EncryptionKeyError::InvalidEncryptionMeta(format!(
+                "unsupported encryption header {:#010x}",
+                encryption_header
+            ))),
+        }
+    }
+}
+
+fn validate_encryption_meta(meta: &EncryptionMeta) -> Result<()> {
+    if !meta.has_current() {
+        return Err(EncryptionKeyError::InvalidEncryptionMeta(
+            "missing current encryption epoch".to_owned(),
+        ));
+    }
+    if !meta.has_master_key() {
+        return Err(EncryptionKeyError::InvalidEncryptionMeta(
+            "missing master key".to_owned(),
+        ));
+    }
+    let current = meta.get_current();
+    if !meta.data_keys.contains_key(&current.data_key_id) {
+        return Err(EncryptionKeyError::InvalidEncryptionMeta(format!(
+            "current data key {} missing in keyspace {}",
+            current.data_key_id, meta.keyspace_id
+        )));
+    }
+    Ok(())
+}
+
+/// Holds all encryption-related info for a single keyspace.
+///
+/// It handles the caching and lookup of encryption metadata, data keys,
+/// and master keys.
+struct KeyspaceEncryptionEntry {
+    // Tokio runtime for handling KMS operations (master key decryption).
+    runtime: Arc<AsyncSafeRuntime>,
+
+    // meta is read-often, updated on rotation
+    meta: RwLock<Arc<EncryptionMeta>>,
+
+    // data_key_id -> key (fast reads)
+    data_key_cache: DashMap<u32, EncryptionKey>,
+
+    // ciphertext -> decrypted master key
+    master_key_cache: DashMap<Vec<u8>, Arc<std::sync::Mutex<Option<Arc<MasterKey>>>>>,
+}
+
+impl KeyspaceEncryptionEntry {
+    pub fn new(encryption_meta: &EncryptionMeta, rt: Arc<AsyncSafeRuntime>) -> Self {
+        Self {
+            meta: RwLock::new(Arc::new(encryption_meta.clone())),
+            data_key_cache: DashMap::new(),
+            master_key_cache: DashMap::new(),
+            runtime: rt,
+        }
+    }
+
+    pub fn update_meta_if_newer(&self, incoming: &kvenginepb::EncryptionMeta) {
+        let mut g = self.meta.write().unwrap();
+        let old_file_id = g.current.as_ref().map(|e| e.file_id).unwrap_or(0);
+        let new_file_id = incoming.current.as_ref().map(|e| e.file_id).unwrap_or(0);
+        if new_file_id > old_file_id {
+            *g = Arc::new(incoming.clone());
+        }
+    }
+
+    /// Retrieves or decrypts the data key from metadata and caches it.
+    fn get_data_key(&self, data_key_id: u32) -> Result<EncryptionKey> {
+        if let Some(key) = self.data_key_cache.get(&data_key_id) {
+            return Ok(key.value().clone());
+        }
+
+        let m = self.meta.read().unwrap();
+        let data_key = m.data_keys.get(&data_key_id).ok_or_else(|| {
+            EncryptionKeyError::InvalidEncryptionState(format!(
+                "data key {} missing in keyspace {}",
+                data_key_id, m.keyspace_id
+            ))
+        })?;
+
+        let master_key = self.decrypt_master_key(&m)?;
+        master_key
+            .decrypt_encryption_key(&data_key.ciphertext)
+            .and_then(|key| {
+                if key.get_type() != KEY_TYPE_AES_256_CTR {
+                    return Err(EncryptionKeyError::InvalidEncryptionMeta(format!(
+                        "unexpected data key type {} in keyspace {}",
+                        key.get_type(),
+                        m.keyspace_id
+                    )));
+                }
+                let key = key
+                    .with_key_id(data_key_id)?
+                    .with_keyspace_id(m.keyspace_id);
+                self.data_key_cache.insert(data_key_id, key.clone());
+                Ok(key)
+            })
+    }
+
+    /// Decrypts the master key from the given `EncryptionMeta`.
+    ///
+    /// If the decrypted master key is already cached, it is returned directly.
+    /// Otherwise, it is decrypted via KMS and stored for future reuse.
+    pub fn decrypt_master_key(&self, m: &EncryptionMeta) -> Result<Arc<MasterKey>> {
+        if !m.has_master_key() {
+            return Err(EncryptionKeyError::InvalidEncryptionMeta(format!(
+                "missing master key in keyspace {}",
+                m.keyspace_id
+            )));
+        }
+        let master_key = m.get_master_key().clone();
+        let ciphertext = master_key.ciphertext.clone();
+
+        // Insert a shared mutex-protected slot for this master key if it
+        // doesn't exist. The mutex is for avoiding duplicate calls to KMS.
+        let entry = self
+            .master_key_cache
+            .entry(ciphertext)
+            .or_insert_with(|| Arc::new(Mutex::new(None)))
+            .clone();
+
+        let mut guard = entry.lock().unwrap();
+        if let Some(master_key) = &*guard {
+            return Ok(master_key.clone());
+        }
+
+        let master_key_config = MasterKeyConfig {
+            key_id: master_key.cmek_id.clone(),
+            vendor: master_key.vendor.clone(),
+            region: master_key.region.clone(),
+            endpoint: master_key.endpoint.clone(),
+            cipher_text: base64::encode(master_key.ciphertext.clone()),
+        };
+        let fut = master_key_config.decrypt();
+        let master_key = if tokio::runtime::Handle::try_current().is_ok() {
+            // Inside a Tokio runtime (e.g. in
+            // `TxnChunkHandler::acquire_keyspace_info`), calling
+            // `block_on` directly would stall the scheduler. Use
+            // `block_in_place` instead.
+            tokio::task::block_in_place(|| self.runtime.block_on(fut))
+        } else {
+            self.runtime.block_on(fut)
+        }?;
+        let arc_key = Arc::new(master_key);
+        *guard = Some(arc_key.clone());
+        Ok(arc_key)
     }
 }
 
@@ -269,23 +1065,478 @@ mod tests {
     use super::*;
 
     #[test]
+    fn test_kms_vendor_parse() {
+        let cases = [
+            ("aws", KmsVendor::Aws),
+            ("Aws", KmsVendor::Aws),
+            ("AWS", KmsVendor::Aws),
+            ("aliyun", KmsVendor::Aliyun),
+            ("Aliyun", KmsVendor::Aliyun),
+            ("tencentcloud", KmsVendor::Tencentcloud),
+            ("test", KmsVendor::Test),
+        ];
+
+        for (input, expected) in cases {
+            assert_eq!(expected, input.parse::<KmsVendor>().unwrap());
+        }
+    }
+    #[test]
     fn test_encryption() {
         let master_key_plain_text = rand::thread_rng().gen::<[u8; 32]>().to_vec();
         let master_key = MasterKey::new(&master_key_plain_text);
-        let encryption_key = master_key.generate_encryption_key();
-        let mut encrypted = vec![];
-        encryption_key.encrypt(b"hello", 123, 12, &mut encrypted);
-        let mut origin = vec![];
-        encryption_key.decrypt(&encrypted, 123, 12, 0, &mut origin);
+        for encryption_key in [
+            master_key.generate_encryption_key(),
+            master_key.generate_encryption_key_v2(),
+        ] {
+            let mut encrypted = vec![];
+            encryption_key.encrypt(b"hello", 123, 12, &mut encrypted);
 
-        let encryption_key_v2 = encryption_key.set_version(2);
-        let mut encrypted_v2 = vec![];
-        encryption_key_v2.encrypt(b"hello", 123, 12, &mut encrypted_v2);
-        let mut origin = vec![];
-        encryption_key_v2.decrypt(&encrypted, 123, 12, 0, &mut origin);
-        assert_eq!(origin, b"hello");
-        origin.truncate(0);
-        encryption_key.decrypt(&encrypted_v2, 123, 12, 2, &mut origin);
-        assert_eq!(origin, b"hello");
+            // Test the key export code path.
+            let exported = encryption_key.export();
+            let encryption_key = master_key
+                .decrypt_encryption_key(&exported)
+                .expect("failed to decrypt encryption key");
+
+            let mut decrypted = vec![];
+            encryption_key.decrypt(&encrypted, 123, 12, &mut decrypted);
+            assert_eq!(decrypted, b"hello");
+        }
+    }
+
+    fn new_test_runtime() -> Arc<tokio::runtime::Runtime> {
+        Arc::new(
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap(),
+        )
+    }
+
+    #[test]
+    fn test_master_key_gen() {
+        let mut config = MasterKeyConfig::default();
+        config.vendor = "test".to_owned();
+        let runtime = new_test_runtime();
+        let (master_key, encrypted_key) =
+            runtime.block_on(config.generate_new_master_key()).unwrap();
+        config.cipher_text = base64::encode(encrypted_key.to_vec());
+        let decoded_master_key = runtime.block_on(config.decrypt()).unwrap();
+        assert_eq!(master_key.export(), decoded_master_key.export());
+    }
+
+    #[test]
+    fn test_master_key_config_decrypt_rejects_invalid_aws_ciphertext() {
+        let config = MasterKeyConfig {
+            vendor: "aws".to_owned(),
+            key_id: "test-key".to_owned(),
+            cipher_text: "%%%not-base64%%%".to_owned(),
+            ..Default::default()
+        };
+
+        let err = match new_test_runtime().block_on(config.decrypt()) {
+            Ok(_) => panic!("invalid aws ciphertext should return error"),
+            Err(err) => err,
+        };
+        assert!(matches!(err, EncryptionKeyError::InvalidEncryptionMeta(_)));
+    }
+
+    #[test]
+    fn test_generate_encryption_key_default_and_v2_types() {
+        let master_key_plain_text = rand::thread_rng().gen::<[u8; 32]>().to_vec();
+        let master_key = MasterKey::new(&master_key_plain_text);
+
+        let legacy_key = master_key.generate_encryption_key();
+        assert_eq!(legacy_key.get_type(), KEY_TYPE_AES_256_CTR_LEGACY);
+        assert_eq!(legacy_key.export().len(), KEY_EXPORTED_SIZE_LEGACY);
+
+        let v2_key = master_key.generate_encryption_key_v2();
+        assert_eq!(v2_key.get_type(), KEY_TYPE_AES_256_CTR);
+        assert_eq!(v2_key.export().len(), KEY_EXPORTED_SIZE);
+    }
+
+    #[test]
+    fn test_generate_data_key_id_fits_header_width() {
+        let data_key_id = generate_data_key_id();
+        assert!(data_key_id <= MAX_DATA_KEY_ID);
+    }
+
+    #[test]
+    fn test_decrypt_encryption_key_rejects_empty_exported_key() {
+        let master_key_plain_text = rand::thread_rng().gen::<[u8; 32]>().to_vec();
+        let master_key = MasterKey::new(&master_key_plain_text);
+
+        let err = master_key
+            .decrypt_encryption_key(&[])
+            .expect_err("empty exported key should return error");
+        assert!(matches!(
+            err,
+            EncryptionKeyError::InvalidExportedKey(msg) if msg == "missing key type byte"
+        ));
+    }
+
+    #[test]
+    fn test_decrypt_encryption_key_rejects_invalid_legacy_version() {
+        let master_key_plain_text = rand::thread_rng().gen::<[u8; 32]>().to_vec();
+        let master_key = MasterKey::new(&master_key_plain_text);
+        let legacy_key = master_key.generate_encryption_key();
+        let mut exported = legacy_key.export();
+        exported[1..5].copy_from_slice(&1u32.to_be_bytes());
+
+        let err = master_key
+            .decrypt_encryption_key(&exported)
+            .expect_err("legacy key with invalid version should return error");
+        assert!(matches!(
+            err,
+            EncryptionKeyError::InvalidExportedKey(msg)
+                if msg == "unsupported legacy key version 1"
+        ));
+    }
+
+    #[test]
+    fn test_v2_encryption_header_requires_bound_data_key_id() {
+        let master_key_plain_text = rand::thread_rng().gen::<[u8; 32]>().to_vec();
+        let master_key = MasterKey::new(&master_key_plain_text);
+        let data_key = master_key.generate_encryption_key_v2();
+
+        let err = data_key
+            .get_key_id()
+            .expect_err("unbound v2 key should reject get_key_id");
+        assert!(matches!(err, EncryptionKeyError::InvalidEncryptionState(_)));
+
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            data_key.encryption_header()
+        }));
+        panic.expect_err("unbound v2 key should panic when encoding header");
+    }
+
+    #[test]
+    fn test_with_key_id_rejects_out_of_range_ids() {
+        let master_key_plain_text = rand::thread_rng().gen::<[u8; 32]>().to_vec();
+        let master_key = MasterKey::new(&master_key_plain_text);
+        let data_key = master_key.generate_encryption_key_v2();
+
+        let err = data_key
+            .with_key_id(MAX_DATA_KEY_ID + 1)
+            .expect_err("out-of-range v2 data_key_id should return error");
+        assert!(matches!(err, EncryptionKeyError::InvalidEncryptionState(_)));
+    }
+
+    #[test]
+    fn test_encryption_key_manager() {
+        let mut config = MasterKeyConfig::default();
+        config.vendor = "test".to_owned();
+        let (master_key, master_key_ciphertext) = new_test_runtime()
+            .block_on(config.generate_new_master_key())
+            .unwrap();
+
+        let data_key1 = master_key
+            .generate_encryption_key_v2()
+            .with_key_id(1)
+            .unwrap();
+        let data_key2 = master_key
+            .generate_encryption_key_v2()
+            .with_key_id(2)
+            .unwrap();
+        let keyspace_id = 100;
+
+        let mut m = kvenginepb::EncryptionMeta::default();
+        m.set_keyspace_id(keyspace_id);
+
+        let mut mk = kvenginepb::MasterKey::default();
+        mk.vendor = config.vendor.clone();
+        mk.ciphertext = master_key_ciphertext.to_vec();
+        m.set_master_key(mk);
+
+        m.mut_current().data_key_id = data_key2.get_key_id().unwrap();
+        for k in [&data_key1, &data_key2] {
+            let mut dk = kvenginepb::DataKey::new();
+            dk.set_ciphertext(k.export());
+            m.mut_data_keys().insert(k.get_key_id().unwrap(), dk);
+        }
+
+        let mgr = Arc::new(EncryptionKeyManager::new());
+        let k =
+            current_data_key_from_encryption_meta_bytes(mgr.clone(), &m.write_to_bytes().unwrap())
+                .expect("failed to get current key");
+        assert_eq!(k.core.plain_text, data_key2.core.plain_text);
+        for dk in [&data_key1, &data_key2] {
+            assert_eq!(
+                k.switch_if_header_mismatch(dk.encryption_header())
+                    .unwrap()
+                    .core
+                    .plain_text,
+                dk.core.plain_text
+            )
+        }
+
+        let missing_header = master_key
+            .generate_encryption_key_v2()
+            .with_key_id(3)
+            .unwrap();
+        let err = k
+            .switch_if_header_mismatch(missing_header.encryption_header())
+            .unwrap_err();
+        assert!(matches!(err, EncryptionKeyError::InvalidEncryptionState(_)));
+
+        // Ensure that `keyspace_id` is set on `data_key1`.
+        let data_key1 = k
+            .switch_if_header_mismatch(data_key1.encryption_header())
+            .unwrap();
+        assert!(matches!(
+            mgr.current_key_by_shard(5),
+            Err(EncryptionKeyError::InvalidEncryptionState(_))
+        ));
+        mgr.register_current_key_for_shard(5, data_key1.clone())
+            .unwrap();
+        mgr.current_key_by_shard(5).unwrap();
+        assert_eq!(
+            mgr.current_key_by_shard(5).unwrap().core.plain_text,
+            data_key1.core.plain_text
+        );
+        mgr.deregister_current_key_for_shard(5);
+        assert!(matches!(
+            mgr.current_key_by_shard(5),
+            Err(EncryptionKeyError::InvalidEncryptionState(_))
+        ));
+    }
+
+    #[test]
+    fn test_invalid_encryption_meta_bytes_return_error() {
+        let mgr = Arc::new(EncryptionKeyManager::new());
+        let err = current_data_key_from_encryption_meta_bytes(mgr, b"not-a-valid-meta")
+            .expect_err("invalid bytes should return error");
+        assert!(matches!(err, EncryptionKeyError::InvalidEncryptionMeta(_)));
+    }
+
+    #[test]
+    fn test_drop_unused_encryption_key_manager_in_async_context() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let mgr = EncryptionKeyManager::new();
+            drop(mgr);
+        });
+    }
+
+    #[test]
+    fn test_drop_encryption_key_manager_with_cached_entry_in_async_context() {
+        let mut config = MasterKeyConfig::default();
+        config.vendor = "test".to_owned();
+        let (master_key, master_key_ciphertext) = new_test_runtime()
+            .block_on(config.generate_new_master_key())
+            .unwrap();
+        let data_key = master_key
+            .generate_encryption_key_v2()
+            .with_key_id(1)
+            .unwrap();
+        let mut meta = kvenginepb::EncryptionMeta::default();
+        meta.set_keyspace_id(888);
+
+        let mut mk = kvenginepb::MasterKey::default();
+        mk.vendor = config.vendor.clone();
+        mk.ciphertext = master_key_ciphertext.to_vec();
+        meta.set_master_key(mk);
+
+        meta.mut_current().data_key_id = data_key.get_key_id().unwrap();
+        let mut dk = kvenginepb::DataKey::new();
+        dk.set_ciphertext(data_key.export());
+        meta.mut_data_keys()
+            .insert(data_key.get_key_id().unwrap(), dk);
+
+        let meta_bytes = meta.write_to_bytes().unwrap();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let mgr = Arc::new(EncryptionKeyManager::new());
+            let key = current_data_key_from_encryption_meta_bytes(mgr.clone(), &meta_bytes)
+                .expect("should register encryption meta");
+            drop(key);
+            drop(mgr);
+        });
+    }
+
+    #[test]
+    fn test_encryption_key_manager_rejects_missing_master_key() {
+        let mgr = Arc::new(EncryptionKeyManager::new());
+        let mut meta = kvenginepb::EncryptionMeta::default();
+        meta.set_keyspace_id(42);
+        meta.mut_current().data_key_id = 1;
+        meta.mut_data_keys()
+            .insert(1, kvenginepb::DataKey::default());
+
+        let err = current_data_key_from_encryption_meta_bytes(mgr, &meta.write_to_bytes().unwrap())
+            .expect_err("missing master key should return error");
+        assert!(matches!(err, EncryptionKeyError::InvalidEncryptionMeta(_)));
+    }
+
+    #[test]
+    fn test_encryption_key_manager_uses_meta_data_key_id_for_rewrapped_key() {
+        let original_master_key_plain_text = rand::thread_rng().gen::<[u8; 32]>().to_vec();
+        let original_master_key = MasterKey::new(&original_master_key_plain_text);
+
+        let mut rewrap_config = MasterKeyConfig::default();
+        rewrap_config.vendor = "test".to_owned();
+        rewrap_config.key_id = "rewrapped-master-key".to_owned();
+        let (rewrap_master_key, rewrap_master_key_ciphertext) = new_test_runtime()
+            .block_on(rewrap_config.generate_new_master_key())
+            .unwrap();
+
+        let stable_data_key_id = 0x123456;
+        let data_key = original_master_key
+            .generate_encryption_key_v2()
+            .with_key_id(stable_data_key_id)
+            .unwrap();
+        let rewrapped_cipher_text = symm::encrypt(
+            Cipher::aes_256_ctr(),
+            &rewrap_master_key.export(),
+            None,
+            &data_key.plain_text,
+        )
+        .unwrap();
+        let rewrapped_data_key_without_id = EncryptionKey::new(
+            rewrapped_cipher_text,
+            data_key.plain_text.clone(),
+            KEY_TYPE_AES_256_CTR,
+        );
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            rewrapped_data_key_without_id.encryption_header()
+        }));
+        panic.expect_err("rewrapped v2 key should still need an externally bound data_key_id");
+
+        let mut meta = kvenginepb::EncryptionMeta::default();
+        meta.set_keyspace_id(7);
+        let mut mk = kvenginepb::MasterKey::default();
+        mk.vendor = rewrap_config.vendor.clone();
+        mk.cmek_id = rewrap_config.key_id.clone();
+        mk.ciphertext = rewrap_master_key_ciphertext.to_vec();
+        meta.set_master_key(mk);
+
+        let rewrapped_data_key = rewrapped_data_key_without_id
+            .with_key_id(stable_data_key_id)
+            .unwrap();
+        meta.mut_current().data_key_id = stable_data_key_id;
+        let mut dk = kvenginepb::DataKey::default();
+        dk.set_ciphertext(rewrapped_data_key.export());
+        meta.mut_data_keys().insert(stable_data_key_id, dk);
+
+        let mgr = Arc::new(EncryptionKeyManager::new());
+        let key = current_data_key_from_encryption_meta_bytes(mgr, &meta.write_to_bytes().unwrap())
+            .expect("metadata data_key_id should be the source of truth");
+        assert_eq!(key.get_key_id().unwrap(), stable_data_key_id);
+        assert_eq!(key.core.plain_text, data_key.core.plain_text);
+        assert_eq!(
+            key.encryption_header(),
+            rewrapped_data_key.encryption_header()
+        );
+    }
+
+    #[test]
+    fn test_switch_if_header_mismatch_requires_key_manager() {
+        let master_key_plain_text = rand::thread_rng().gen::<[u8; 32]>().to_vec();
+        let master_key = MasterKey::new(&master_key_plain_text);
+        let encryption_key = master_key
+            .generate_encryption_key_v2()
+            .with_key_id(1)
+            .unwrap()
+            .with_keyspace_id(1);
+        let err = encryption_key
+            .switch_if_header_mismatch(0x01000002)
+            .expect_err("missing key manager should return error");
+        assert!(matches!(err, EncryptionKeyError::InvalidEncryptionState(_)));
+    }
+
+    #[test]
+    fn test_register_current_key_for_shard_requires_keyspace_id() {
+        let master_key_plain_text = rand::thread_rng().gen::<[u8; 32]>().to_vec();
+        let master_key = MasterKey::new(&master_key_plain_text);
+        let encryption_key = master_key.generate_encryption_key_v2();
+        let mgr = EncryptionKeyManager::new();
+
+        let err = mgr
+            .register_current_key_for_shard(9, encryption_key)
+            .expect_err("missing keyspace id should return error");
+        assert!(matches!(err, EncryptionKeyError::InvalidEncryptionState(_)));
+    }
+
+    #[test]
+    fn test_encryption_key_manager_prefers_metadata_mode() {
+        let mgr = EncryptionKeyManager::new();
+        mgr.set_mode_if_unset(EncryptionMethod::Legacy);
+        mgr.set_mode_if_unset(EncryptionMethod::Metadata);
+        assert_eq!(mgr.current_mode(), Some(EncryptionMethod::Metadata));
+
+        let mgr = EncryptionKeyManager::new();
+        mgr.set_mode_if_unset(EncryptionMethod::Metadata);
+        mgr.set_mode_if_unset(EncryptionMethod::Legacy);
+        assert_eq!(mgr.current_mode(), Some(EncryptionMethod::Metadata));
+    }
+
+    #[test]
+    fn test_keyspace_encryption_config_intended_method() {
+        assert_eq!(
+            KeyspaceEncryptionConfig::default()
+                .intended_encryption_method()
+                .unwrap(),
+            None
+        );
+
+        assert_eq!(
+            KeyspaceEncryptionConfig {
+                enabled: true,
+                ..Default::default()
+            }
+            .intended_encryption_method()
+            .unwrap(),
+            Some(EncryptionMethod::Legacy)
+        );
+
+        assert_eq!(
+            KeyspaceEncryptionConfig {
+                enabled: true,
+                cmek_id: Some("cmek-1".into()),
+                vendor: Some("aws".into()),
+                ..Default::default()
+            }
+            .intended_encryption_method()
+            .unwrap(),
+            Some(EncryptionMethod::Metadata)
+        );
+
+        let err = KeyspaceEncryptionConfig {
+            enabled: true,
+            vendor: Some("aws".into()),
+            ..Default::default()
+        }
+        .intended_encryption_method()
+        .expect_err("partial CMEK intent should be rejected");
+        assert!(matches!(err, EncryptionKeyError::InvalidEncryptionState(_)));
+    }
+
+    #[test]
+    fn test_master_key_non_test_vendor_state() {
+        let aws_master_key = MasterKey::new_with_kms_vendor(&[1; 32], KmsVendor::Aws);
+        assert!(aws_master_key.uses_real_kms_vendor());
+
+        let test_master_key = MasterKey::new_with_kms_vendor(&[2; 32], KmsVendor::Test);
+        assert!(!test_master_key.uses_real_kms_vendor());
+
+        let plain_master_key = MasterKey::new(&[3; 32]);
+        assert!(!plain_master_key.uses_real_kms_vendor());
+    }
+
+    #[test]
+    fn test_encryption_key_manager_try_set_legacy_mode_from_global_master_key() {
+        let mgr = EncryptionKeyManager::new();
+        let aws_master_key = MasterKey::new_with_kms_vendor(&[1; 32], KmsVendor::Aws);
+        mgr.try_set_legacy_mode_from_global_master_key(&aws_master_key);
+        assert_eq!(mgr.current_mode(), Some(EncryptionMethod::Legacy));
+
+        let mgr = EncryptionKeyManager::new();
+        let test_master_key = MasterKey::new_with_kms_vendor(&[2; 32], KmsVendor::Test);
+        mgr.try_set_legacy_mode_from_global_master_key(&test_master_key);
+        assert_eq!(mgr.current_mode(), None);
+
+        let mgr = EncryptionKeyManager::new();
+        mgr.set_mode_if_unset(EncryptionMethod::Metadata);
+        mgr.try_set_legacy_mode_from_global_master_key(&aws_master_key);
+        assert_eq!(mgr.current_mode(), Some(EncryptionMethod::Metadata));
     }
 }

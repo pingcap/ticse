@@ -15,7 +15,6 @@ use crate::alloc_node_id_vec;
 fn test_replica_read() {
     const DATA_COUNT: usize = 10;
 
-    test_util::init_log_for_test();
     let node_ids = alloc_node_id_vec(4);
     let mut cluster = ServerCluster::new(node_ids.clone(), |_, _| {});
     let pd_client = cluster.get_pd_client();

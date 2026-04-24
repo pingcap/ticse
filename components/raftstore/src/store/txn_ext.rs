@@ -283,6 +283,15 @@ impl<'a> IntoIterator for &'a PeerPessimisticLocks {
     }
 }
 
+impl<'a> IntoIterator for &'a mut PeerPessimisticLocks {
+    type Item = (&'a Key, &'a mut (PessimisticLock, bool));
+    type IntoIter = std::collections::hash_map::IterMut<'a, Key, (PessimisticLock, bool)>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.map.iter_mut()
+    }
+}
+
 impl Drop for PeerPessimisticLocks {
     fn drop(&mut self) {
         GLOBAL_MEM_SIZE.sub(self.memory_size as i64);

@@ -21,6 +21,7 @@ chrono = { workspace = true }
 cloud_server = { workspace = true, features = ["testexport"] }
 cloud_worker = { workspace = true, features = ["testexport"] }
 codec = { workspace = true }
+collections = { workspace = true }
 crc32c = { workspace = true }
 crc32fast = { workspace = true }
 dashmap = { workspace = true }

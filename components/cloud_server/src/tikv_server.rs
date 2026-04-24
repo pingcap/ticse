@@ -60,8 +60,8 @@ use prometheus::labels;
 use protobuf::Message;
 use raftstore::{RegionInfoAccessor, coprocessor::CoprocessorHost};
 use resource_control::{
-    CpuType, ReadLimiter, ReadSubscriber, ResourceController, ResourceType, TransferLeaderLimiter,
-    TransferLeaderSubscriber,
+    CpuThrottleManager, CpuType, ReadLimiter, ReadSubscriber, ResourceController, ResourceType,
+    TransferLeaderLimiter, TransferLeaderSubscriber,
 };
 use rfengine::{RfEngine, STORE_IDENT_KEY};
 #[cfg(feature = "testexport")]
@@ -70,7 +70,8 @@ use rfstore::{
     CdcRaftRouter, RaftRouter,
     store::{
         BlackList, CheckLeaderRunner, Engines, LocalReader, MetaChangeListener, PENDING_MSG_CAP,
-        PdIdAllocator, RaftBatchSystem, StoreMeta, StoreMsg, load_raft_engine_meta,
+        PdIdAllocator, RaftBatchSystem, ResolveTxnFileLocksTask, StoreMeta, StoreMsg,
+        TxnFileLockResolveLimiter, TxnFileLockResolveScheduler, load_raft_engine_meta,
         memory::MEMTRACE_ROOT as MEMTRACE_RFSTORE,
     },
 };
@@ -121,6 +122,7 @@ use crate::{
     setup::{initial_logger, initial_metric, validate_and_persist_config},
     status_server::StatusServer,
     transport::ServerTransport,
+    txn_file_lock_resolver::TxnFileLockResolverRunner,
 };
 
 const RESERVED_OPEN_FDS: u64 = 1000;
@@ -131,6 +133,9 @@ const DEFAULT_CGROUP_MONITOR_INTERVAL: Duration = Duration::from_secs(10);
 const ZSTD_COMPRESSION_LEVEL_FOR_LOCAL: &str = "3";
 
 const PD_WORKER_PENDING_CAPACITY: usize = 40960;
+// Keep queue small so fresh region tasks win over buffering stale ones and
+// delayed resolve attempts.
+const TXN_FILE_LOCK_RESOLVE_WORKER_PENDING_CAPACITY: usize = 64;
 
 const PD_CLIENT_RETRY_COUNT: usize = 10;
 const ENV_K8S_HOST: &str = "KUBERNETES_SERVICE_HOST";
@@ -315,7 +320,10 @@ impl TikvServer {
         ));
         io_rate_limiter
             .set_io_rate_limit(config.storage.io_rate_limit.max_bytes_per_sec.0 as usize);
-        let master_key = dfs.get_runtime().block_on(config.security.new_master_key());
+        let master_key = dfs
+            .get_runtime()
+            .block_on(config.security.new_master_key())
+            .unwrap_or_else(|e| fatal!("failed to decrypt master key: {}", e));
         let raw_engines = Self::init_raw_engines(
             pd_client.clone(),
             &config,
@@ -399,7 +407,6 @@ impl TikvServer {
             config.quota.max_delay_duration,
             config.quota.enable_auto_tune,
         ));
-        let resource_controller = Self::init_resource_controller(&config);
 
         let mut causal_ts_provider = None;
         // Currently, casual ts is only used in cdc.
@@ -418,7 +425,7 @@ impl TikvServer {
             causal_ts_provider = Some(Arc::new(tso.unwrap().into()));
             info!("Causal timestamp provider startup.");
         }
-
+        let mut resource_controller = Self::init_resource_controller(&config);
         let mut overload_protector_worker = OverloadProtectorWorker::new(config.overload.clone());
         let overload_protector = overload_protector_worker.get_protector();
         std::thread::Builder::new()
@@ -429,6 +436,36 @@ impl TikvServer {
             .unwrap();
 
         init_keyspace_manager(pd_client.clone(), &config.pd);
+        let mut to_stop: Vec<Box<dyn Stop>> = Vec::new();
+        if config.resource_control.get_cpu_throttle_enabled()
+            && config.resource_control.cpu_throttle.enable_pd_service_limit
+        {
+            if let Some(read_limiter) = resource_controller.get_read_limiter() {
+                if let Some(manager) = read_limiter.get_cpu_throttle_manager() {
+                    let fetcher = resource_control::ServiceLimitFetcher::start(
+                        pd_client.clone(),
+                        manager,
+                        config.resource_control.to_cpu_throttle_config(),
+                        config.pd.endpoints.clone(),
+                    );
+                    read_limiter.set_service_limit_fetcher(fetcher.clone());
+                    to_stop.push(Box::new(fetcher));
+                    info!(
+                        "[CPU throttle] PD service_limit fetcher started";
+                        "fetch_interval_ms" => config
+                            .resource_control
+                            .cpu_throttle
+                            .pd_service_limit_fetch_interval
+                            .as_millis(),
+                        "override_config" => config.resource_control.cpu_throttle.pd_override_config,
+                    );
+                } else {
+                    warn!("[CPU throttle] PD service_limit fetcher skipped (manager unavailable)");
+                }
+            } else {
+                warn!("[CPU throttle] PD service_limit fetcher skipped (read limiter unavailable)");
+            }
+        }
         // Run check leader in a dedicate thread, because it is time sensitive
         // and crucial to TiCDC replication lag.
         let check_leader_worker = if config.cdc.enable {
@@ -452,7 +489,7 @@ impl TikvServer {
             servers: None,
             region_info_accessor,
             coprocessor_host,
-            to_stop: vec![],
+            to_stop,
             lock_files: vec![],
             concurrency_manager,
             env,
@@ -497,22 +534,12 @@ impl TikvServer {
             self.config.memory_profile_auto_dump.clone(),
             self.dfs.clone(),
         );
-        if self.config.gc.enable_safe_point_v2 {
-            self.run_watch_ks_gc_safepoint();
-        }
         if !self.config.server.push_metrics_addr.is_empty()
             && !self.config.server.push_metrics_interval.is_zero()
         {
             self.run_prometheus_push();
         }
         self.resource_controller.run();
-    }
-
-    fn run_watch_ks_gc_safepoint(&mut self) {
-        let pd_clone = self.pd_client.clone();
-        self.background_worker.remote().spawn(async move {
-            pd_clone.watch_gc_safepoint_v2().await;
-        });
     }
 
     fn run_prometheus_push(&mut self) {
@@ -733,6 +760,35 @@ impl TikvServer {
 
         let raft_kv = self.raft_kv.as_mut().unwrap();
 
+        // register txn_extra_scheduler before raft_kv is used.
+        // cdc_observer should be registered before raftstore start.
+        let cdc_memory_quota = Arc::new(MemoryQuota::new(self.config.cdc.sink_memory_quota.0 as _));
+        let cdc_comps = if self.config.cdc.enable {
+            // Create cdc.
+            let cdc_worker = Box::new(LazyWorker::new("cdc"));
+            let cdc_scheduler = cdc_worker.scheduler();
+            let txn_extra_scheduler =
+                cdc::CdcTxnExtraScheduler::new(cdc_scheduler.clone(), cdc_memory_quota.clone());
+            raft_kv.set_txn_extra_scheduler(Arc::new(txn_extra_scheduler));
+
+            // Register cdc.
+            let cdc_ob = cdc::CdcObserver::new(
+                cdc_scheduler.clone(),
+                cdc_memory_quota.clone(),
+                self.raw_engines.kv.clone(),
+            );
+            cdc_ob.register_to(self.coprocessor_host.as_mut().unwrap());
+            // Register cdc config manager.
+            cfg_controller.register(
+                tikv::config::Module::Cdc,
+                Box::new(cdc::CdcConfigManager(cdc_worker.scheduler())),
+            );
+
+            Some((cdc_scheduler, cdc_ob, cdc_worker))
+        } else {
+            None
+        };
+
         // Bound pending tasks to avoid unbounded memory growth when a large number of
         // regions start (e.g. leader elections + PD heartbeats) or PD is
         // slow/unavailable.
@@ -746,6 +802,30 @@ impl TikvServer {
         let flow_reporter = rfstore::store::worker::FlowStatsReporter::new(pd_sender.clone());
         let flow_reporter_for_scheduler =
             rfstore::store::worker::FlowStatsReporter::new(pd_sender.clone());
+
+        let mut txn_file_lock_resolve_worker = Box::new(
+            LazyWorker::<ResolveTxnFileLocksTask>::new_with_pending_capacity(
+                "txn-file-lock-resolve-worker",
+                TXN_FILE_LOCK_RESOLVE_WORKER_PENDING_CAPACITY,
+            ),
+        );
+        let txn_file_lock_resolve_limiter = TxnFileLockResolveLimiter::new(
+            self.config
+                .raft_store
+                .txn_file_lock_active_resolve
+                .concurrency,
+        );
+        let txn_file_lock_resolve_scheduler =
+            TxnFileLockResolveScheduler::new(txn_file_lock_resolve_worker.scheduler());
+        let txn_file_lock_resolver_runner = TxnFileLockResolverRunner::new(
+            self.config.pd.endpoints.clone(),
+            self.config.security.clone(),
+            txn_file_lock_resolve_scheduler.clone(),
+            txn_file_lock_resolve_limiter.clone(),
+            TXN_FILE_LOCK_RESOLVE_WORKER_PENDING_CAPACITY,
+        );
+        assert!(txn_file_lock_resolve_worker.start(txn_file_lock_resolver_runner));
+        self.to_stop.push(txn_file_lock_resolve_worker);
 
         let unified_pool_cfg = &self.config.readpool.unified;
         let unified_read_pool = if unified_pool_cfg.use_tokio {
@@ -788,7 +868,10 @@ impl TikvServer {
         );
         // Start resource metering.
         let (recorder_notifier, collector_reg_handle, resource_tag_factory, recorder_worker) =
-            resource_metering::init_recorder(self.config.resource_metering.precision.as_millis());
+            resource_metering::init_recorder(
+                self.config.resource_metering.precision.as_millis(),
+                self.config.resource_metering.enable_network_io_collection,
+            );
         self.to_stop.push(recorder_worker);
         let (reporter_notifier, data_sink_reg_handle, reporter_worker) =
             resource_metering::init_reporter(
@@ -951,6 +1034,7 @@ impl TikvServer {
             Some(self.overload_protector.clone()),
             self.security_mgr.clone(),
         );
+        coprocessor::register_keyspace_cpu_metric();
         copr.set_remote_url(
             self.config.kvengine.remote_worker_addr.clone(),
             self.config.kvengine.remote_coprocessor_addr.clone(),
@@ -1026,6 +1110,7 @@ impl TikvServer {
             transport,
             transport_idle,
             pd_worker,
+            txn_file_lock_resolve_scheduler,
             store_meta.clone(),
             self.coprocessor_host.clone().unwrap(),
             importer.clone(),
@@ -1035,38 +1120,8 @@ impl TikvServer {
         )
         .unwrap_or_else(|e| panic!("failed to start node: {:?}", e));
 
-        // RfstoreConfigManager is only available after node started.
-        let rfstore_cfg_manager = node.mut_raft_batch_system().get_rfstore_config_manager();
-        cfg_controller.register(
-            tikv::config::Module::Raftstore,
-            Box::new(rfstore_cfg_manager),
-        );
-
-        initial_metric(&self.config.metric);
-
-        // Start CDC.
-        let cdc_memory_quota = Arc::new(MemoryQuota::new(self.config.cdc.sink_memory_quota.0 as _));
-        let cdc_scheduler = if self.config.cdc.enable {
-            // Create cdc.
-            let mut cdc_worker = Box::new(LazyWorker::new("cdc"));
-            let cdc_scheduler = cdc_worker.scheduler();
-            let txn_extra_scheduler =
-                cdc::CdcTxnExtraScheduler::new(cdc_scheduler.clone(), cdc_memory_quota.clone());
-            raft_kv.set_txn_extra_scheduler(Arc::new(txn_extra_scheduler));
-
-            // Register cdc.
-            let cdc_ob = cdc::CdcObserver::new(
-                cdc_scheduler.clone(),
-                cdc_memory_quota.clone(),
-                self.raw_engines.kv.clone(),
-            );
-            cdc_ob.register_to(self.coprocessor_host.as_mut().unwrap());
-            // Register cdc config manager.
-            cfg_controller.register(
-                tikv::config::Module::Cdc,
-                Box::new(cdc::CdcConfigManager(cdc_worker.scheduler())),
-            );
-
+        // Start CDC. CDC must be started after node start.
+        let cdc_scheduler = if let Some((cdc_scheduler, cdc_ob, mut cdc_worker)) = cdc_comps {
             #[allow(unused_mut)]
             let mut cdc_endpoint = cdc::Endpoint::new(
                 self.config.server.cluster_id,
@@ -1095,11 +1150,21 @@ impl TikvServer {
 
             cdc_worker.start_with_timer(cdc_endpoint);
             self.to_stop.push(cdc_worker);
-
             Some(cdc_scheduler)
         } else {
             None
         };
+
+        // RfstoreConfigManager is only available after node started.
+        let rfstore_cfg_manager = node
+            .mut_raft_batch_system()
+            .get_rfstore_config_manager(txn_file_lock_resolve_limiter);
+        cfg_controller.register(
+            tikv::config::Module::Raftstore,
+            Box::new(rfstore_cfg_manager),
+        );
+
+        initial_metric(&self.config.metric);
 
         self.servers = Some(Servers {
             cdc_scheduler,
@@ -1750,7 +1815,59 @@ impl TikvServer {
         // Read
         let read_limiter = ReadLimiter::new(config.resource_control.clone());
         resource_controller.set_read_limiter(read_limiter.clone());
-        let read_subscriber = ReadSubscriber::new(read_limiter, config.resource_control.clone());
+        let mut read_subscriber =
+            ReadSubscriber::new(read_limiter.clone(), config.resource_control.clone());
+
+        // Initialize CPU throttle manager if enabled
+        if config.resource_control.get_cpu_throttle_enabled() {
+            use std::collections::HashMap;
+
+            use resource_control::CpuThrottleConfig;
+
+            let cpu_throttle_config = config.resource_control.to_cpu_throttle_config();
+
+            // Calculate global CPU quota using the same formula as subscriber:
+            // global_cpu_us = cpu_cores * max_read_cpu_ratio * refill_interval_ms * 1000
+            // This ensures baseline alignment between ratio calculation and fair
+            // allocation.
+            let cpu_cores = SysQuota::cpu_cores_quota().max(1.0);
+            let max_read_cpu_ratio = config.resource_control.max_read_cpu_ratio;
+            let refill_interval_ms = cpu_throttle_config.refill_interval_ms;
+            let global_cpu_us =
+                (cpu_cores * max_read_cpu_ratio * refill_interval_ms as f64 * 1000.0) as u64;
+
+            // Parse keyspace quotas from config string
+            // Note: parse_keyspace_quotas already converts millicores to us per interval
+            let keyspace_cpu_us: HashMap<u32, u64> = CpuThrottleConfig::parse_keyspace_quotas(
+                &cpu_throttle_config.keyspace_cpu_quotas,
+                cpu_throttle_config.refill_interval_ms,
+            );
+
+            let keyspace_count = keyspace_cpu_us.len();
+
+            // Create CpuThrottleManager with parsed config
+            let cpu_throttle_manager = Arc::new(CpuThrottleManager::new(
+                cpu_throttle_config,
+                global_cpu_us,
+                keyspace_cpu_us,
+            ));
+
+            // Inject into ReadLimiter
+            read_limiter.set_cpu_throttle_manager(cpu_throttle_manager.clone());
+
+            // Inject into ReadSubscriber
+            read_subscriber.set_cpu_throttle_manager(cpu_throttle_manager);
+
+            info!(
+                "[CPU throttle] CPU throttle manager initialized";
+                "global_cpu_us" => global_cpu_us,
+                "cpu_cores" => cpu_cores,
+                "max_read_cpu_ratio" => max_read_cpu_ratio,
+                "refill_interval_ms" => refill_interval_ms,
+                "keyspace_count" => keyspace_count,
+            );
+        }
+
         resource_controller.register_subscriber(
             ResourceType::Cpu {
                 cpu_type: CpuType::UnifiedReadPool,
@@ -2052,5 +2169,11 @@ impl Stop for RefCell<Option<tokio::runtime::Runtime>> {
             .take()
             .unwrap()
             .shutdown_timeout(RUNTIME_SHUTDOWN_TIMEOUT);
+    }
+}
+
+impl Stop for Arc<resource_control::ServiceLimitFetcher> {
+    fn stop(self: Box<Self>) {
+        self.stop_and_join();
     }
 }

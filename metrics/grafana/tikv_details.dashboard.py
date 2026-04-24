@@ -250,6 +250,15 @@ def Templates() -> Templating:
                 data_source=DATASOURCE,
                 hide=SHOW,
             ),
+            template(
+                name="keyspace_id",
+                type="query",
+                query='label_values(tikv_cpu_token_wait_duration_seconds_count{k8s_cluster="$k8s_cluster", tidb_cluster="$tidb_cluster"}, keyspace_id)',
+                data_source=DATASOURCE,
+                hide=SHOW,
+                multi=True,
+                include_all=True,
+            ),
         ]
     )
 
@@ -1262,6 +1271,22 @@ def gRPC() -> RowPanel:
                         ),
                         legend_format="{{type}}-{{priority}}",
                         hide=True,
+                        additional_groupby=True,
+                    ),
+                ],
+            ),
+            graph_panel(
+                title=r"gRPC batch commands wait duration",
+                description=r"The 99.99% wait time of gRPC batch commands",
+                yaxes=yaxes(left_format=UNITS.SECONDS, log_base=2),
+                targets=[
+                    target(
+                        expr=expr_histogram_quantile(
+                            0.9999,
+                            "tikv_grpc_batch_commands_wait_duration_seconds",
+                            is_optional_quantile=False,
+                        ),
+                        legend_format="P9999",
                         additional_groupby=True,
                     ),
                 ],
@@ -4366,6 +4391,24 @@ def CoprocessorOverview() -> RowPanel:
     layout.row(
         [
             graph_panel(
+                title="Coprocessor CPU Usage per Keyspace",
+                description="Average coprocessor CPU cores used by each keyspace over the recent window",
+                yaxes=yaxes(left_format=UNITS.SHORT),
+                targets=[
+                    target(
+                        expr=expr_sum(
+                            "tikv_coprocessor_keyspace_handle_cpu_cores",
+                            by_labels=["instance", "keyspace_id"],
+                        ),
+                        legend_format="{{instance}}-{{keyspace_id}}",
+                    ),
+                ],
+            ),
+        ]
+    )
+    layout.row(
+        [
+            graph_panel(
                 title="Total Requests",
                 yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
                 targets=[
@@ -4446,6 +4489,7 @@ def CoprocessorOverview() -> RowPanel:
             ),
         ]
     )
+
     layout.row(
         [
             graph_panel(
@@ -5974,14 +6018,8 @@ def KvEngine() -> RowPanel:
                 description="Count of IA segment hit",
                 targets=[
                     target(
-                        expr=expr_operator(
-                            expr_sum_rate(
-                                "kv_engine_ia_read_segment_duration_seconds_count",
-                            ),
-                            "-",
-                            expr_sum_rate(
-                                "kv_engine_ia_read_segment_cache_miss",
-                            ),
+                        expr=expr_sum_rate(
+                            "kv_engine_ia_remote_read_segment_cache_hit",
                         ),
                         legend_format="count-{{instance}}",
                     ),
@@ -5994,16 +6032,19 @@ def KvEngine() -> RowPanel:
                 targets=[
                     target(
                         expr=expr_operator(
-                            "1",
-                            "-",
+                            expr_sum_rate(
+                                "kv_engine_ia_remote_read_segment_cache_hit",
+                                by_labels=["instance"],
+                            ),
+                            "/",
                             expr_operator(
                                 expr_sum_rate(
-                                    "kv_engine_ia_read_segment_cache_miss",
+                                    "kv_engine_ia_remote_read_segment_cache_hit",
                                     by_labels=["instance"],
                                 ),
-                                "/",
+                                "+",
                                 expr_sum_rate(
-                                    "kv_engine_ia_read_segment_duration_seconds_count",
+                                    "kv_engine_ia_remote_read_segment_cache_miss",
                                     by_labels=["instance"],
                                 ),
                             ),
@@ -6024,7 +6065,7 @@ def KvEngine() -> RowPanel:
             graph_by_labels=["instance"],
             graph_hides=["count", "avg"],
             yaxis_format=UNITS.SECONDS,
-            metric="kv_engine_ia_read_segment_duration_seconds",
+            metric="kv_engine_ia_remote_read_segment_duration_seconds",
         )
     )
     layout.row(
@@ -6640,7 +6681,7 @@ def CloudWorkerService() -> RowPanel:
             graph_panel(
                 title="Memory Limiter Usage",
                 description="Number of bytes are currently being used by requests limited by memory limiter",
-                yaxes=yaxes(left_format=UNITS.SHORT),
+                yaxes=yaxes(left_format=UNITS.BYTES_IEC),
                 targets=[
                     target(
                         expr=expr_sum(
@@ -8804,6 +8845,396 @@ def ResourceControl() -> RowPanel:
                             "tikv_resource_control_priority_quota_limit",
                             by_labels=["instance", "priority"],
                         ),
+                    ),
+                ],
+            ),
+        ]
+    )
+    # CPU Throttle Metrics
+    layout.row(
+        [
+            graph_panel(
+                title="CPU Throttle Token Allocation Rate",
+                description="Rate of CPU throttle token allocations by result",
+                yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "tikv_cpu_throttle_allocations_total",
+                            by_labels=["instance", "result"],
+                        ),
+                        legend_format="{{ result }}",
+                    ),
+                ],
+            ),
+            graph_panel(
+                title="Global CPU Usage Ratio",
+                description="Global CPU usage ratio (0.0 - 1.0)",
+                yaxes=yaxes(left_format=UNITS.PERCENT_UNIT),
+                targets=[
+                    target(
+                        expr=expr_avg(
+                            "tikv_cpu_usage_monitor_global_ratio",
+                            by_labels=["instance"],
+                        ),
+                        legend_format="{{ instance }}",
+                    ),
+                ],
+            ),
+        ]
+    )
+    layout.row(
+        [
+            graph_panel(
+                title="Per-Keyspace CPU Usage Ratio",
+                description="Per-keyspace CPU usage ratio (0.0 - 1.0)",
+                yaxes=yaxes(left_format=UNITS.PERCENT_UNIT),
+                targets=[
+                    target(
+                        expr=expr_avg(
+                            "tikv_cpu_usage_monitor_keyspace_ratio",
+                            label_selectors=['keyspace_id=~"$keyspace_id"'],
+                            by_labels=["instance", "keyspace_id"],
+                        ),
+                        legend_format="{{ instance }}-KS{{ keyspace_id }}",
+                    ),
+                ],
+            ),
+            graph_panel(
+                title="CPU Throttle Refill Rate Adjustments",
+                description="Rate of refill rate adjustments (dynamic adjustment)",
+                yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "tikv_cpu_throttle_refill_rate_adjustments_total",
+                            by_labels=["instance", "level", "direction"],
+                        ),
+                        legend_format="{{ level }}-{{ direction }}",
+                    ),
+                ],
+            ),
+        ]
+    )
+    layout.row(
+        [
+            graph_panel(
+                title="CPU Throttle Burst Count",
+                description="Number of burst allocations per keyspace",
+                yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "tikv_cpu_throttle_burst_total",
+                            label_selectors=['keyspace_id=~"$keyspace_id"'],
+                            by_labels=["instance", "keyspace_id"],
+                        ),
+                        legend_format="{{ instance }}-KS{{ keyspace_id }}",
+                    ),
+                ],
+            ),
+            graph_panel(
+                title="CPU Throttle Burst Tokens Used",
+                description="Rate of CPU tokens used in burst mode (microseconds)",
+                yaxes=yaxes(left_format=UNITS.MICRO_SECONDS),
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "tikv_cpu_throttle_burst_tokens_used_total",
+                            label_selectors=['keyspace_id=~"$keyspace_id"'],
+                            by_labels=["instance", "keyspace_id"],
+                        ),
+                        legend_format="{{ instance }}-KS{{ keyspace_id }}",
+                    ),
+                ],
+            ),
+        ]
+    )
+    layout.row(
+        [
+            graph_panel(
+                title="CPU Throttle Fair Allocations",
+                description="Rate of fair allocation triggers when global CPU > threshold",
+                yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "tikv_cpu_throttle_fair_allocations_total",
+                            label_selectors=['keyspace_id=~"$keyspace_id"'],
+                            by_labels=["instance", "keyspace_id"],
+                        ),
+                        legend_format="{{ instance }}-KS{{ keyspace_id }}",
+                    ),
+                ],
+            ),
+            graph_panel(
+                title="CPU Token Allocation Retries",
+                description="Rate of retries during CPU token allocation",
+                yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "tikv_cpu_token_allocation_retries_total",
+                            label_selectors=['keyspace_id=~"$keyspace_id"'],
+                            by_labels=["instance", "keyspace_id"],
+                        ),
+                        legend_format="{{ instance }}-KS{{ keyspace_id }}",
+                    ),
+                ],
+            ),
+        ]
+    )
+    # CPU Token Wait Duration Metrics
+    layout.row(
+        [
+            graph_panel(
+                title="CPU Token Wait Duration (Avg)",
+                description="Average wait duration for CPU token allocation",
+                yaxes=yaxes(left_format=UNITS.SECONDS),
+                targets=[
+                    target(
+                        expr=expr_histogram_avg(
+                            "tikv_cpu_token_wait_duration_seconds",
+                            label_selectors=['keyspace_id=~"$keyspace_id"'],
+                            by_labels=["instance", "keyspace_id", "result"],
+                        ),
+                        legend_format="{{ instance }}-KS{{ keyspace_id }}-{{ result }}",
+                    ),
+                ],
+            ),
+            graph_panel(
+                title="CPU Token Wait Duration (P99)",
+                description="P99 wait duration for CPU token allocation",
+                yaxes=yaxes(left_format=UNITS.SECONDS),
+                targets=[
+                    target(
+                        expr=expr_histogram_quantile(
+                            0.99,
+                            "tikv_cpu_token_wait_duration_seconds",
+                            label_selectors=['keyspace_id=~"$keyspace_id"'],
+                            by_labels=["instance", "keyspace_id", "result"],
+                        ),
+                        legend_format="{{ instance }}-KS{{ keyspace_id }}-{{ result }}",
+                    ),
+                ],
+            ),
+        ]
+    )
+    layout.row(
+        [
+            graph_panel(
+                title="Global Token Bucket Availability Ratio",
+                description="Available tokens / capacity for global bucket",
+                yaxes=yaxes(left_format=UNITS.PERCENT_UNIT),
+                targets=[
+                    target(
+                        expr=expr_operator(
+                            expr_avg(
+                                "tikv_cpu_throttle_global_bucket_available_us",
+                                by_labels=["instance"],
+                            ),
+                            "/",
+                            expr_avg(
+                                "tikv_cpu_throttle_global_bucket_capacity_us",
+                                by_labels=["instance"],
+                            ),
+                        ),
+                        legend_format="{{ instance }}",
+                    ),
+                ],
+            ),
+            graph_panel(
+                title="Keyspace Token Bucket Availability Ratio",
+                description="Available tokens / capacity for keyspace buckets",
+                yaxes=yaxes(left_format=UNITS.PERCENT_UNIT),
+                targets=[
+                    target(
+                        expr=expr_operator(
+                            expr_avg(
+                                "tikv_cpu_throttle_keyspace_bucket_available_us",
+                                label_selectors=['keyspace_id=~"$keyspace_id"'],
+                                by_labels=["instance", "keyspace_id"],
+                            ),
+                            "/",
+                            expr_avg(
+                                "tikv_cpu_throttle_keyspace_bucket_capacity_us",
+                                label_selectors=['keyspace_id=~"$keyspace_id"'],
+                                by_labels=["instance", "keyspace_id"],
+                            ),
+                        ),
+                        legend_format="{{ instance }}-KS{{ keyspace_id }}",
+                    ),
+                ],
+            ),
+        ]
+    )
+    layout.row(
+        [
+            graph_panel(
+                title="Global Token Bucket Refill Rate",
+                description="Current global refill rate (us per interval)",
+                yaxes=yaxes(left_format=UNITS.MICRO_SECONDS),
+                targets=[
+                    target(
+                        expr=expr_avg(
+                            "tikv_cpu_throttle_global_refill_rate_us_per_interval",
+                            by_labels=["instance"],
+                        ),
+                        legend_format="{{ instance }}",
+                    ),
+                ],
+            ),
+            graph_panel(
+                title="Keyspace Token Bucket Refill Rate",
+                description="Current keyspace refill rate (us per interval)",
+                yaxes=yaxes(left_format=UNITS.MICRO_SECONDS),
+                targets=[
+                    target(
+                        expr=expr_avg(
+                            "tikv_cpu_throttle_keyspace_refill_rate_us_per_interval",
+                            label_selectors=['keyspace_id=~"$keyspace_id"'],
+                            by_labels=["instance", "keyspace_id"],
+                        ),
+                        legend_format="{{ instance }}-KS{{ keyspace_id }}",
+                    ),
+                ],
+            ),
+        ]
+    )
+    layout.row(
+        [
+            graph_panel(
+                title="Runtime Token Wait Duration (Avg)",
+                description="Average wait duration for runtime token allocation",
+                yaxes=yaxes(left_format=UNITS.SECONDS),
+                targets=[
+                    target(
+                        expr=expr_histogram_avg(
+                            "tikv_cpu_token_runtime_wait_duration_seconds",
+                            label_selectors=['keyspace_id=~"$keyspace_id"'],
+                            by_labels=["instance", "keyspace_id", "result"],
+                        ),
+                        legend_format="{{ instance }}-KS{{ keyspace_id }}-{{ result }}",
+                    ),
+                ],
+            ),
+            graph_panel(
+                title="Runtime Token Wait Duration (P99)",
+                description="P99 wait duration for runtime token allocation",
+                yaxes=yaxes(left_format=UNITS.SECONDS),
+                targets=[
+                    target(
+                        expr=expr_histogram_quantile(
+                            0.99,
+                            "tikv_cpu_token_runtime_wait_duration_seconds",
+                            label_selectors=['keyspace_id=~"$keyspace_id"'],
+                            by_labels=["instance", "keyspace_id", "result"],
+                        ),
+                        legend_format="{{ instance }}-KS{{ keyspace_id }}-{{ result }}",
+                    ),
+                ],
+            ),
+        ]
+    )
+    layout.row(
+        [
+            graph_panel(
+                title="Throttled Request CPU Time (Avg)",
+                description="Average CPU time per throttled request",
+                yaxes=yaxes(left_format=UNITS.SECONDS),
+                targets=[
+                    target(
+                        expr=expr_histogram_avg(
+                            "tikv_cpu_throttle_request_cpu_time_seconds",
+                            label_selectors=['keyspace_id=~"$keyspace_id"'],
+                            by_labels=["instance", "keyspace_id"],
+                        ),
+                        legend_format="{{ instance }}-KS{{ keyspace_id }}",
+                    ),
+                ],
+            ),
+            graph_panel(
+                title="Throttled Request CPU Time (P99)",
+                description="P99 CPU time per throttled request",
+                yaxes=yaxes(left_format=UNITS.SECONDS),
+                targets=[
+                    target(
+                        expr=expr_histogram_quantile(
+                            0.99,
+                            "tikv_cpu_throttle_request_cpu_time_seconds",
+                            label_selectors=['keyspace_id=~"$keyspace_id"'],
+                            by_labels=["instance", "keyspace_id"],
+                        ),
+                        legend_format="{{ instance }}-KS{{ keyspace_id }}",
+                    ),
+                ],
+            ),
+        ]
+    )
+    layout.row(
+        [
+            graph_panel(
+                title="Actual/Estimated CPU Ratio (Avg)",
+                description="Average ratio of actual CPU time to estimated",
+                yaxes=yaxes(left_format=UNITS.PERCENT_UNIT),
+                targets=[
+                    target(
+                        expr=expr_histogram_avg(
+                            "tikv_cpu_throttle_request_actual_to_estimated_ratio",
+                            label_selectors=['keyspace_id=~"$keyspace_id"'],
+                            by_labels=["instance", "keyspace_id"],
+                        ),
+                        legend_format="{{ instance }}-KS{{ keyspace_id }}",
+                    ),
+                ],
+            ),
+            graph_panel(
+                title="Actual/Estimated CPU Ratio (P99)",
+                description="P99 ratio of actual CPU time to estimated",
+                yaxes=yaxes(left_format=UNITS.PERCENT_UNIT),
+                targets=[
+                    target(
+                        expr=expr_histogram_quantile(
+                            0.99,
+                            "tikv_cpu_throttle_request_actual_to_estimated_ratio",
+                            label_selectors=['keyspace_id=~"$keyspace_id"'],
+                            by_labels=["instance", "keyspace_id"],
+                        ),
+                        legend_format="{{ instance }}-KS{{ keyspace_id }}",
+                    ),
+                ],
+            ),
+        ]
+    )
+    layout.row(
+        [
+            graph_panel(
+                title="Service Limit Keyspace Value",
+                description="Current keyspace service limit value from PD (RU/s)",
+                yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
+                targets=[
+                    target(
+                        expr=expr_avg(
+                            "tikv_service_limit_keyspace_value",
+                            label_selectors=['keyspace_id=~"$keyspace_id"'],
+                            by_labels=["instance", "keyspace_id"],
+                        ),
+                        legend_format="{{ instance }}-KS{{ keyspace_id }}",
+                    ),
+                ],
+            ),
+            graph_panel(
+                title="Service Limit Keyspace Quota",
+                description="CPU quota derived from PD service limit (us per interval)",
+                yaxes=yaxes(left_format=UNITS.MICRO_SECONDS),
+                targets=[
+                    target(
+                        expr=expr_avg(
+                            "tikv_service_limit_keyspace_quota_us",
+                            label_selectors=['keyspace_id=~"$keyspace_id"'],
+                            by_labels=["instance", "keyspace_id"],
+                        ),
+                        legend_format="{{ instance }}-KS{{ keyspace_id }}",
                     ),
                 ],
             ),

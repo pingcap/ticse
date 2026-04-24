@@ -5,7 +5,6 @@ use std::{fs, sync::Arc};
 use async_trait::async_trait;
 use aws::ActiveRefreshingProvider;
 use chrono::{DateTime, TimeZone, Utc};
-use cloud_encryption::MasterKeyConfig;
 use hmac::{Hmac, Mac};
 use http::{HeaderValue, Uri};
 use hyper::{Body, Client, Request, client::HttpConnector};
@@ -233,29 +232,25 @@ pub fn new_credential_provider() -> Result<ActiveRefreshingProvider, Credentials
 }
 
 pub async fn decrypt_master_key(
-    master_key_conf: &MasterKeyConfig,
+    cipher_text: &str,
+    region: &str,
+    endpoint: &str,
 ) -> Result<Vec<u8>, CredentialsError> {
     let provider = AssumeRoleWithWebIdentityProvider::new()?;
-    let region = if master_key_conf.region.is_empty() {
+    let region = if region.is_empty() {
         provider.region.clone()
     } else {
-        master_key_conf.region.clone()
+        region.to_owned()
     };
     let creds = provider.credentials().await?;
     let payload = DecryptRequest {
-        ciphertext_blob: &master_key_conf.cipher_text,
+        ciphertext_blob: cipher_text,
     };
     let payload = serde_json::to_string(&payload)
         .map_err(|e| CredentialsError::new(format!("serialize kms request failed: {}", e)))?;
-    let resp = call_kms(
-        &region,
-        &master_key_conf.endpoint,
-        &creds,
-        KMS_ACTION_DECRYPT,
-        payload,
-    )
-    .await
-    .map_err(|e| CredentialsError::new(format!("kms decrypt failed: {}", e)))?;
+    let resp = call_kms(&region, endpoint, &creds, KMS_ACTION_DECRYPT, payload)
+        .await
+        .map_err(|e| CredentialsError::new(format!("kms decrypt failed: {}", e)))?;
     let request_id_suffix = format_request_id(resp.request_id.as_deref());
     let plaintext = resp.data.plaintext.ok_or_else(|| {
         CredentialsError::new(format!(

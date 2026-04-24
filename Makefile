@@ -510,7 +510,8 @@ test-cloud-engine: pre-test
 
 test-cloud-engine-integration: pre-test
 	cargo nextest run -P ci -p tests \
-		--test cloud_engine --test cloud_engine_failpoints \
+		--test cloud_engine \
+		--test cloud_engine_failpoints \
 		--test-threads=4
 
 coverage-report: pre-coverage-report test-with-coverage post-coverage-report
@@ -538,4 +539,4 @@ post-coverage-report:
 	cargo llvm-cov report --html --output-dir $(COVERAGE_OUTPUT_DIR)/
 	cargo llvm-cov report --lcov --output-path $(COVERAGE_OUTPUT_DIR)/lcov.info
 test-cloud-engine-integration-with-nextest:
-	cargo nextest run -P ci -p tests --test cloud_engine --test cloud_engine_failpoints --test cloud_integrations -j 2
+	cargo nextest run -P ci -p tests --test cloud_engine --test cloud_engine_failpoints -j 2

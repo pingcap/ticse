@@ -10,6 +10,7 @@ use std::{str::FromStr, time::Duration};
 
 use api_version::ApiV2;
 use bytes::Bytes;
+use cloud_encryption::KeyspaceEncryptionConfig;
 use http::Uri;
 use hyper::{Body, Request};
 use kvengine::ShardStats;
@@ -38,6 +39,7 @@ mod merged_engine;
 mod native_backup;
 mod replica_read;
 mod rfengine;
+mod rfstore;
 mod split;
 mod storage_class;
 mod transaction;
@@ -47,6 +49,38 @@ mod write_sst;
 mod storage;
 
 pub use test_cloud_server::{alloc_node_id, alloc_node_id_vec};
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum TestEncryptionMode {
+    /// Plain keyspaces without encryption properties.
+    Disabled,
+    /// Legacy `ENCRYPTION_KEY` coverage for the exported-key path.
+    Legacy,
+    /// Per-keyspace `ENCRYPTION_META_KEY` coverage for the CMEK path.
+    Metadata,
+}
+
+impl TestEncryptionMode {
+    pub(crate) fn is_enabled(self) -> bool {
+        !matches!(self, Self::Disabled)
+    }
+
+    pub(crate) fn keyspace_encryption_config(self) -> KeyspaceEncryptionConfig {
+        match self {
+            Self::Disabled => KeyspaceEncryptionConfig::default(),
+            Self::Legacy => KeyspaceEncryptionConfig {
+                enabled: true,
+                ..Default::default()
+            },
+            Self::Metadata => KeyspaceEncryptionConfig {
+                enabled: true,
+                cmek_id: Some("random".into()),
+                vendor: Some("test".into()),
+                ..Default::default()
+            },
+        }
+    }
+}
 
 pub(crate) fn get_keyspace_prefix(keyspace_id: u32) -> Vec<u8> {
     let mut prefix = keyspace_id.to_be_bytes();
@@ -105,29 +139,6 @@ pub(crate) fn random_value(value_len: usize) -> Vec<u8> {
     value
 }
 
-pub(crate) async fn request_major_compact_on_store(
-    store: &Store,
-    query: &str,
-    permit_not_found: bool,
-) {
-    let uri = Uri::from_str(&format!(
-        "http://{}/major-compact?{}",
-        &store.status_address, query
-    ))
-    .unwrap();
-    let req = Request::post(uri).body(Body::empty()).unwrap();
-    let client = hyper::Client::new();
-    let resp: http::Response<Body> = client.request(req).await.unwrap();
-    let is_success = resp.status().is_success()
-        || (permit_not_found && resp.status() == http::StatusCode::NOT_FOUND);
-    assert!(
-        is_success,
-        "{:?}",
-        hyper::body::to_bytes(resp.into_body()).await.unwrap()
-    );
-    hyper::body::to_bytes(resp.into_body()).await.unwrap();
-}
-
 pub(crate) fn i_to_key_with_keyspace(keyspace_id: u32) -> impl Fn(usize) -> Vec<u8> {
     move |i: usize| -> Vec<u8> {
         let mut key = ApiV2::get_txn_keyspace_prefix(keyspace_id);
@@ -184,24 +195,6 @@ pub(crate) fn new_security_config() -> SecurityConfig {
     conf.master_key.vendor = "test".to_string();
     conf.master_key.key_id = "random".to_string();
     conf
-}
-
-pub(crate) fn request_major_compaction(
-    runtime: &Runtime,
-    pd_client: &TestPdClient,
-    keyspace_id: u32,
-) {
-    let stores = pd_client.get_all_stores(true).unwrap();
-    let mut handles = Vec::with_capacity(stores.len());
-    for store in stores {
-        handles.push(runtime.spawn(async move {
-            let query = format!("major_compact=true&keyspace_id={}", keyspace_id);
-            request_major_compact_on_store(&store, query.as_str(), true).await;
-        }));
-    }
-    for handle in handles {
-        runtime.block_on(handle).unwrap();
-    }
 }
 
 /// Wait for stats of all regions in a keyspace to be expected.

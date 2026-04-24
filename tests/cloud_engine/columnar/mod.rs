@@ -109,7 +109,6 @@ impl Drop for BackgroundWriter {
 
 #[test]
 fn test_schema_file() {
-    test_util::init_log_for_test();
     let node_id = alloc_node_id();
     let mut cluster = ServerCluster::new(vec![node_id], |_, conf| {
         conf.kvengine
@@ -246,7 +245,6 @@ fn test_schema_file() {
 
 #[test]
 fn test_covert_row_to_columnar_with_ia() {
-    test_util::init_log_for_test();
     let node_id = alloc_node_id();
     let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test_covert_row_to_columnar_with_ia");
 
@@ -372,7 +370,6 @@ fn test_covert_row_to_columnar_with_ia() {
 
 #[test]
 fn test_sst_and_columnar_with_ia() {
-    test_util::init_log_for_test();
     let node_id = alloc_node_id();
     let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test_sst_and_columnar_with_ia");
 
@@ -556,7 +553,6 @@ fn test_sst_and_columnar_with_ia() {
 
 #[test]
 fn test_get_snapshot_from_leader_by_status_api() {
-    test_util::init_log_for_test();
     let node_id = alloc_node_id();
     // prepare dfs
     let (_temp_dir, mut oss, dfs_config) =
@@ -685,6 +681,7 @@ fn test_get_snapshot_from_leader_by_status_api() {
         read_columnar: true,
         meta_file_cache: new_meta_file_cache(1024 * 1024),
         columnar_meta_cache: ColumnarMetaCache::default(),
+        encryption_key_manager: kvengine.get_encryption_key_manager(),
     };
     let mem_limiter = MemoryLimiter::new(u64::MAX, None);
     let snap_access = dfs
@@ -754,7 +751,6 @@ fn test_get_snapshot_from_leader_by_status_api() {
 
 #[test]
 fn test_region_merge_with_columnar() {
-    test_util::init_log_for_test();
     let node_id = alloc_node_id();
     let mut cluster = ServerCluster::new(vec![node_id], |_, conf| {
         conf.kvengine
@@ -883,7 +879,6 @@ fn test_region_merge_with_columnar() {
 
 #[test]
 fn test_region_merge_with_unconverted_l0() {
-    test_util::init_log_for_test();
     let node_id = alloc_node_id();
     let mut cluster = ServerCluster::new(vec![node_id], |_, conf| {
         conf.kvengine
@@ -1030,8 +1025,6 @@ fn test_region_merge_with_unconverted_l0() {
 
 #[test]
 fn test_region_split_by_max_columnar_tables() {
-    test_util::init_log_for_test();
-
     let node_id = alloc_node_id();
     let mut cluster = ServerCluster::new(vec![node_id], |_, conf| {
         conf.kvengine
@@ -1100,7 +1093,6 @@ fn test_region_split_by_max_columnar_tables() {
 
 #[test]
 fn test_columnar_ia_file() {
-    test_util::init_log_for_test();
     let node_id = alloc_node_id();
     // prepare dfs
     let (temp_dir, mut oss, dfs_config) = prepare_dfs("test_columnar_ia_file");
@@ -1227,6 +1219,7 @@ fn test_columnar_ia_file() {
         read_columnar: true,
         meta_file_cache: new_meta_file_cache(1024 * 1024),
         columnar_meta_cache: ColumnarMetaCache::default(),
+        encryption_key_manager: kvengine.get_encryption_key_manager(),
     };
     let mem_limiter = MemoryLimiter::new(u64::MAX, None);
     let snap_access = runtime
@@ -1338,7 +1331,6 @@ fn wait_columnar_built(kvengine: &Engine, table_id: i64) -> u64 {
 
 #[test]
 fn test_columnar_destroy_range() {
-    test_util::init_log_for_test();
     let node_id = alloc_node_id();
     let (cluster, schema, keyspace_id) = prepare_columnar_cluster(node_id);
     let table_id = schema.table_id;
@@ -1383,8 +1375,6 @@ fn test_columnar_destroy_range() {
 
 #[test]
 fn test_l0_to_columnar_schema_refresh_on_nullable_change() {
-    test_util::init_log_for_test();
-
     // Ensure this test is not affected by failpoints configured in other cases.
     fail::remove("kvengine_l0_to_columnar");
     fail::remove("max_columnar_tables_threshold");
@@ -1557,8 +1547,6 @@ fn test_l0_to_columnar_schema_refresh_on_nullable_change() {
 
 #[test]
 fn test_l0_to_columnar_on_skipped_column_in_row() {
-    test_util::init_log_for_test();
-
     // Ensure this test is not affected by failpoints configured in other cases.
     fail::remove("kvengine_l0_to_columnar");
     fail::remove("max_columnar_tables_threshold");
@@ -1731,7 +1719,6 @@ fn test_l0_to_columnar_on_skipped_column_in_row() {
 
 #[test]
 fn test_columnar_scan_with_filter() {
-    test_util::init_log_for_test();
     let node_id = alloc_node_id();
     let (cluster, schema, keyspace_id) = prepare_columnar_cluster(node_id);
     let table_id = schema.table_id;
