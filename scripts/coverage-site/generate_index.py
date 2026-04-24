@@ -1,0 +1,230 @@
+#!/usr/bin/env python3
+
+from __future__ import annotations
+
+import argparse
+import html
+import json
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+
+@dataclass
+class CoverageRun:
+    manifest_path: Path
+    data: dict[str, Any]
+    generated_dt: datetime
+
+    @property
+    def branch(self) -> str:
+        return str(self.data.get("branch", "unknown"))
+
+    @property
+    def sha(self) -> str:
+        return str(self.data.get("sha", ""))
+
+    @property
+    def short_sha(self) -> str:
+        return str(self.data.get("short_sha", self.sha[:12]))
+
+    @property
+    def run_id(self) -> str:
+        return str(self.data.get("run_id", ""))
+
+    @property
+    def report_index(self) -> str:
+        return str(self.data.get("report_index", ""))
+
+    @property
+    def lcov_path(self) -> str:
+        return str(self.data.get("lcov_path", ""))
+
+    @property
+    def line_rate(self) -> float:
+        return float(self.data.get("summary", {}).get("lines", {}).get("rate", 0.0))
+
+    @property
+    def line_hit(self) -> int:
+        return int(self.data.get("summary", {}).get("lines", {}).get("hit", 0))
+
+    @property
+    def line_found(self) -> int:
+        return int(self.data.get("summary", {}).get("lines", {}).get("found", 0))
+
+    @property
+    def function_rate(self) -> float:
+        return float(self.data.get("summary", {}).get("functions", {}).get("rate", 0.0))
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--site-root", required=True)
+    parser.add_argument("--storage-root", required=True)
+    parser.add_argument("--storage-base-path", default="/storage")
+    parser.add_argument("--site-title", default="Cloud Storage Engine Coverage History")
+    return parser.parse_args()
+
+
+def load_runs(storage_root: Path) -> list[CoverageRun]:
+    runs: list[CoverageRun] = []
+    for manifest_path in storage_root.rglob("manifest.json"):
+        try:
+            data = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError:
+            continue
+        generated_at = str(data.get("generated_at", ""))
+        try:
+            generated_dt = datetime.strptime(generated_at, "%Y%m%dT%H%M%SZ")
+        except ValueError:
+            continue
+        runs.append(CoverageRun(manifest_path=manifest_path, data=data, generated_dt=generated_dt))
+    runs.sort(key=lambda run: run.generated_dt, reverse=True)
+    return runs
+
+
+def relative_href(base_path: str, relative_path: str) -> str:
+    return f"{base_path.rstrip('/')}/{relative_path.lstrip('/')}"
+
+
+def write_latest_redirect(site_root: Path, latest_href: str) -> None:
+    latest_dir = site_root / "latest"
+    latest_dir.mkdir(parents=True, exist_ok=True)
+    latest_dir.joinpath("index.html").write_text(
+        """<!DOCTYPE html>
+<html lang=\"en\">
+  <head>
+    <meta charset=\"utf-8\" />
+    <meta http-equiv=\"refresh\" content=\"0; url={href}\" />
+    <title>Latest coverage report</title>
+  </head>
+  <body>
+    <p>Redirecting to the latest coverage report: <a href=\"{href}\">{href}</a></p>
+  </body>
+</html>
+""".format(href=html.escape(latest_href, quote=True)),
+        encoding="utf-8",
+    )
+
+
+def build_rows(runs: list[CoverageRun], storage_base_path: str) -> tuple[list[dict[str, Any]], str]:
+    previous_by_branch: dict[str, CoverageRun] = {}
+    rows: list[dict[str, Any]] = []
+    latest_href = "/"
+
+    for index, run in enumerate(runs):
+        previous_run = previous_by_branch.get(run.branch)
+        delta = None if previous_run is None else round(run.line_rate - previous_run.line_rate, 2)
+        report_href = relative_href(storage_base_path, run.report_index)
+        lcov_href = relative_href(storage_base_path, run.lcov_path)
+        compare_href = report_href if previous_run is None else f"{report_href}#previous={html.escape(previous_run.short_sha)}"
+        row = {
+            "generated_at": run.generated_dt.strftime("%Y-%m-%d %H:%M:%S UTC"),
+            "branch": run.branch,
+            "sha": run.sha,
+            "short_sha": run.short_sha,
+            "run_id": run.run_id,
+            "line_rate": run.line_rate,
+            "line_hit": run.line_hit,
+            "line_found": run.line_found,
+            "function_rate": run.function_rate,
+            "delta_to_previous": delta,
+            "report_href": report_href,
+            "lcov_href": lcov_href,
+            "previous_report_href": None if previous_run is None else relative_href(storage_base_path, previous_run.report_index),
+            "compare_href": compare_href,
+        }
+        rows.append(row)
+        if index == 0:
+            latest_href = report_href
+        previous_by_branch[run.branch] = run
+
+    return rows, latest_href
+
+
+def render_html(title: str, rows: list[dict[str, Any]], latest_href: str) -> str:
+    escaped_title = html.escape(title)
+    if not rows:
+        body = "<p>No coverage reports have been synced yet.</p>"
+    else:
+        table_rows = []
+        for row in rows:
+            delta = row["delta_to_previous"]
+            delta_text = "—" if delta is None else f"{delta:+.2f}%"
+            prev_link = "—"
+            if row["previous_report_href"]:
+                prev_link = (
+                    f'<a href="{html.escape(row["previous_report_href"], quote=True)}">previous</a>'
+                )
+            table_rows.append(
+                "<tr>"
+                f"<td>{html.escape(row['generated_at'])}</td>"
+                f"<td>{html.escape(row['branch'])}</td>"
+                f"<td><code>{html.escape(row['short_sha'])}</code></td>"
+                f"<td>{row['line_rate']:.2f}% ({row['line_hit']}/{row['line_found']})</td>"
+                f"<td>{row['function_rate']:.2f}%</td>"
+                f"<td>{delta_text}</td>"
+                f"<td>{html.escape(row['run_id'])}</td>"
+                f"<td><a href=\"{html.escape(row['report_href'], quote=True)}\">report</a></td>"
+                f"<td><a href=\"{html.escape(row['lcov_href'], quote=True)}\">lcov</a></td>"
+                f"<td>{prev_link}</td>"
+                "</tr>"
+            )
+        body = (
+            f'<p><a href="{html.escape(latest_href, quote=True)}">Open latest report</a></p>'
+            "<table>"
+            "<thead><tr><th>Generated</th><th>Branch</th><th>SHA</th><th>Line coverage</th><th>Function coverage</th><th>Δ previous</th><th>Run</th><th>HTML</th><th>LCOV</th><th>Previous</th></tr></thead>"
+            f"<tbody>{''.join(table_rows)}</tbody>"
+            "</table>"
+        )
+
+    return f"""<!DOCTYPE html>
+<html lang=\"en\">
+  <head>
+    <meta charset=\"utf-8\" />
+    <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\" />
+    <title>{escaped_title}</title>
+    <style>
+      body {{ font-family: sans-serif; margin: 2rem; color: #222; }}
+      code {{ font-family: monospace; }}
+      table {{ border-collapse: collapse; width: 100%; margin-top: 1rem; }}
+      th, td {{ border: 1px solid #d0d7de; padding: 0.5rem; text-align: left; }}
+      th {{ background: #f6f8fa; }}
+      tr:nth-child(even) {{ background: #fbfbfb; }}
+      a {{ color: #0969da; text-decoration: none; }}
+      a:hover {{ text-decoration: underline; }}
+    </style>
+  </head>
+  <body>
+    <h1>{escaped_title}</h1>
+    <p>This page is generated from synced coverage manifests in object storage. Each report lives under an immutable MinIO prefix.</p>
+    {body}
+  </body>
+</html>
+"""
+
+
+def main() -> None:
+    args = parse_args()
+    site_root = Path(args.site_root)
+    storage_root = Path(args.storage_root)
+    site_root.mkdir(parents=True, exist_ok=True)
+    storage_root.mkdir(parents=True, exist_ok=True)
+
+    runs = load_runs(storage_root)
+    rows, latest_href = build_rows(runs, args.storage_base_path)
+
+    site_root.joinpath("index.json").write_text(
+        json.dumps({"title": args.site_title, "latest": latest_href, "runs": rows}, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    site_root.joinpath("index.html").write_text(
+        render_html(args.site_title, rows, latest_href),
+        encoding="utf-8",
+    )
+    write_latest_redirect(site_root, latest_href)
+
+
+if __name__ == "__main__":
+    main()

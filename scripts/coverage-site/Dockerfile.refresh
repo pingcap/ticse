@@ -1,0 +1,12 @@
+FROM python:3.12-slim
+
+RUN python3 -m pip install --no-cache-dir awscli
+
+WORKDIR /workspace
+
+COPY refresh.sh /workspace/refresh.sh
+COPY generate_index.py /workspace/generate_index.py
+
+RUN chmod +x /workspace/refresh.sh
+
+ENTRYPOINT ["/workspace/refresh.sh"]
