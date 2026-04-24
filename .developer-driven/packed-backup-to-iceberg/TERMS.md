@@ -60,3 +60,6 @@ Initial Append Snapshot
 
 Iceberg Snapshot Manifest Facts
 把一条既有 snapshot 真落实为可追之 manifest artifacts 之后，所回之最少事实：manifest object key/location/size，与 manifest-list object key/location/size。reader 由 metadata 中之 `manifest_list` 入门，可循此再达首份 manifest 与其所列 data file。
+
+Shard-Aligned Batch
+以 `SnapshotKvScanner` 之 shard 边界，把一张表之 row key range 划为数段；每段各成一份 `IcebergTableBatch` / data file。其利有二：一则单次内存只随单 shard 增减，二则后日可把诸 shard 分派于异 worker 并行导出。

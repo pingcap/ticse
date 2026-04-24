@@ -82,21 +82,55 @@ impl ResolvedExportTable {
         self.build_iceberg_table_batch(rows)
     }
 
+    /// Scan and decode this table into shard-aligned Iceberg batches.
+    ///
+    /// Each returned batch stays within one snapshot shard range, which keeps
+    /// publish-time memory bounded by one shard at a time and gives later
+    /// callers a natural unit for parallel export work.
+    pub async fn build_iceberg_table_batches_by_shard_from(
+        &self,
+        ctx: &PackedExportContext,
+    ) -> Result<Vec<IcebergTableBatch>, String> {
+        let (start, end) = table_row_key_range(ctx.keyspace_id, self.table_info.id);
+        let mut batches = Vec::with_capacity(ctx.scanner.shard_count(&start, &end).max(1));
+        for (range_start, range_end) in ctx.scanner.shard_scan_ranges(&start, &end) {
+            let rows = scan_export_table_rows_in_range(
+                ctx.kv_scanner(),
+                ctx.read_ts,
+                self,
+                &range_start,
+                &range_end,
+            )
+            .await?;
+            if rows.rows.is_empty() {
+                continue;
+            }
+            batches.push(self.build_iceberg_table_batch(rows)?);
+        }
+        if batches.is_empty() {
+            batches.push(self.build_iceberg_table_batch(empty_export_table_rows(self)?)?);
+        }
+        Ok(batches)
+    }
+
     /// Scan, decode, batch, and publish this resolved table as one brand-new
     /// Iceberg table to the current S3/MinIO-backed DFS.
     ///
     /// The caller provides only the packed export context plus the table root
     /// object key. This keeps the publish-side seam centered on the resolved
     /// table instead of forcing callers to juggle an intermediate batch.
+    ///
+    /// Internally this publish path now scans and writes one shard-aligned
+    /// batch at a time so large tables no longer need one all-table in-memory
+    /// batch before the first parquet file can be emitted.
     pub async fn publish_initial_table_to_s3_dfs_from(
         &self,
         ctx: &PackedExportContext,
         dfs: &dyn Dfs,
         table_object_key: impl Into<String>,
     ) -> Result<IcebergMetadataFileFacts, String> {
-        self.build_iceberg_table_batch_from(ctx)
-            .await?
-            .publish_initial_table_to_s3_dfs(dfs, table_object_key)
+        let batches = self.build_iceberg_table_batches_by_shard_from(ctx).await?;
+        IcebergTableBatch::publish_initial_table_batches_to_s3_dfs(&batches, dfs, table_object_key)
             .await
     }
 
@@ -251,23 +285,8 @@ pub async fn scan_export_table_rows(
     read_ts: TimeStamp,
     table: &ResolvedExportTable,
 ) -> Result<ExportTableRows, String> {
-    let row_schema = ExportRowSchema::new(&table.table_info)?;
     let (start, end) = table_row_key_range(keyspace_id, table.table_info.id);
-    let pairs = kv_scanner.scan(&start, &end, read_ts).await?;
-    let mut rows = Vec::with_capacity(pairs.len());
-    for (key, value) in pairs {
-        let (_, inner_key) = ApiV2::strip_keyspace(&key)
-            .map_err(|e| format!("failed to strip keyspace prefix from row key: {e}"))?;
-        rows.push(row_schema.decode_record_key_value_as_strings(inner_key, &value)?);
-    }
-    Ok(ExportTableRows {
-        column_names: row_schema
-            .columns
-            .iter()
-            .map(|column| column.name.o.clone())
-            .collect(),
-        rows,
-    })
+    scan_export_table_rows_in_range(kv_scanner, read_ts, table, &start, &end).await
 }
 
 /// Build the half-open key range that covers one table's TiDB record keys.
@@ -280,6 +299,43 @@ pub fn table_row_key_range(keyspace_id: u32, table_id: i64) -> (Vec<u8>, Vec<u8>
     start.extend_from_slice(&encode_row_key_prefix(table_id));
     let end = next_prefix_key(&start);
     (start, end)
+}
+
+fn empty_export_table_rows(table: &ResolvedExportTable) -> Result<ExportTableRows, String> {
+    let row_schema = ExportRowSchema::new(&table.table_info)?;
+    Ok(ExportTableRows {
+        column_names: export_row_column_names(&row_schema),
+        rows: Vec::new(),
+    })
+}
+
+async fn scan_export_table_rows_in_range(
+    kv_scanner: Arc<dyn KvScanner>,
+    read_ts: TimeStamp,
+    table: &ResolvedExportTable,
+    start: &[u8],
+    end: &[u8],
+) -> Result<ExportTableRows, String> {
+    let row_schema = ExportRowSchema::new(&table.table_info)?;
+    let pairs = kv_scanner.scan(start, end, read_ts).await?;
+    let mut rows = Vec::with_capacity(pairs.len());
+    for (key, value) in pairs {
+        let (_, inner_key) = ApiV2::strip_keyspace(&key)
+            .map_err(|e| format!("failed to strip keyspace prefix from row key: {e}"))?;
+        rows.push(row_schema.decode_record_key_value_as_strings(inner_key, &value)?);
+    }
+    Ok(ExportTableRows {
+        column_names: export_row_column_names(&row_schema),
+        rows,
+    })
+}
+
+fn export_row_column_names(row_schema: &ExportRowSchema) -> Vec<String> {
+    row_schema
+        .columns
+        .iter()
+        .map(|column| column.name.o.clone())
+        .collect()
 }
 
 fn next_prefix_key(key: &[u8]) -> Vec<u8> {

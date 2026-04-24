@@ -463,6 +463,88 @@ fn real_non_empty_iceberg_export(
     );
 }
 
+fn tpcc_scaleout_priority(table_name: &str) -> usize {
+    if table_name.eq_ignore_ascii_case("district") {
+        0
+    } else if table_name.eq_ignore_ascii_case("item") {
+        1
+    } else if table_name.eq_ignore_ascii_case("customer") {
+        2
+    } else if table_name.eq_ignore_ascii_case("history") {
+        3
+    } else if table_name.eq_ignore_ascii_case("orders") {
+        4
+    } else if table_name.eq_ignore_ascii_case("new_order") {
+        5
+    } else if table_name.eq_ignore_ascii_case("warehouse") {
+        6
+    } else if table_name.eq_ignore_ascii_case("stock") {
+        7
+    } else if table_name.eq_ignore_ascii_case("order_line") {
+        8
+    } else {
+        9
+    }
+}
+
+fn real_non_empty_shard_batched_iceberg_export(
+    ctx: &PackedExportContext,
+) -> (ResolvedExportTable, Vec<IcebergTableBatch>) {
+    let dbs = block_on(load_schema(
+        ctx.kv_scanner(),
+        &ApiV2::get_keyspace_prefix_by_id(ctx.keyspace_id()),
+        ctx.read_ts(),
+    ))
+    .unwrap();
+    let mut targets: Vec<(String, String, usize)> = dbs
+        .iter()
+        .flat_map(|db| {
+            db.tables
+                .iter()
+                .filter(|table| table_supports_iceberg_batch(table))
+                .map(move |table| {
+                    let (start, end) = table_row_key_range(ctx.keyspace_id(), table.id);
+                    (
+                        db.name.o.clone(),
+                        table.name.o.clone(),
+                        ctx.scanner.shard_count(&start, &end),
+                    )
+                })
+        })
+        .collect();
+    targets.sort_by_key(|(database_name, table_name, shard_count)| {
+        (
+            !is_tpcc_business_table_name(table_name),
+            *shard_count <= 1,
+            tpcc_scaleout_priority(table_name),
+            database_name.clone(),
+            table_name.clone(),
+        )
+    });
+    let mut rejected = Vec::new();
+    for (database_name, table_name, shard_count) in targets {
+        let resolved = block_on(ctx.load_resolved_export_tables(&[ExportTableTarget::new(
+            database_name.clone(),
+            table_name.clone(),
+        )]))
+        .unwrap();
+        let table = resolved.into_iter().next().unwrap();
+        let batches = block_on(table.build_iceberg_table_batches_by_shard_from(ctx)).unwrap();
+        let row_count: usize = batches.iter().map(|batch| batch.rows.len()).sum();
+        if batches.len() > 1 && row_count > 0 {
+            return (table, batches);
+        }
+        rejected.push(format!(
+            "{database_name}.{table_name} shards={shard_count} batches={} rows={row_count}",
+            batches.len()
+        ));
+    }
+    panic!(
+        "no non-empty multi-batch Iceberg-supported table in real packed backup; checked {}",
+        rejected.join(", ")
+    );
+}
+
 fn split_iceberg_batch_rows(
     batch: &IcebergTableBatch,
     chunk_size: usize,
@@ -2491,6 +2573,47 @@ fn playground_duckdb_reads_multi_batch_published_metadata_location_from_real_pac
         duckdb_row_count,
         batch.rows.len() as u64,
         "duckdb count mismatch for multi-batch {}.{}",
+        table.database_name,
+        table.table_info.name.o,
+    );
+}
+
+#[test]
+#[ignore = "requires local MinIO real packed backup"]
+fn playground_build_shard_batched_iceberg_table_batches_from_real_packed_backup() {
+    test_util::init_log_for_test();
+
+    let dfs = real_packed_meta_dfs();
+    let packed =
+        get_packed_backup_meta_by_object_key(dfs.as_ref(), &real_packed_meta_object_key()).unwrap();
+    let ctx =
+        PackedExportContext::from_packed_backup(&packed, dfs.clone(), MasterKey::new(&[7u8; 32]));
+    let (table, batches) = real_non_empty_shard_batched_iceberg_export(&ctx);
+    let total_rows: usize = batches.iter().map(|batch| batch.rows.len()).sum();
+    let (start, end) = table_row_key_range(ctx.keyspace_id(), table.table_info.id);
+
+    assert!(
+        is_tpcc_business_table_name(&table.table_info.name.o),
+        "expected a tpcc business table, got {}.{} instead",
+        table.database_name,
+        table.table_info.name.o,
+    );
+    assert!(
+        ctx.scanner.shard_count(&start, &end) > 1,
+        "expected multi-shard tpcc table for shard batching, got {}.{}",
+        table.database_name,
+        table.table_info.name.o,
+    );
+    assert!(
+        batches.len() > 1,
+        "expected shard-batched export for {}.{}, got {} batch",
+        table.database_name,
+        table.table_info.name.o,
+        batches.len(),
+    );
+    assert!(
+        total_rows > 0,
+        "expected non-empty shard batches for {}.{}",
         table.database_name,
         table.table_info.name.o,
     );
