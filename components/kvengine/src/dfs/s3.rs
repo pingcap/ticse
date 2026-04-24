@@ -1372,10 +1372,21 @@ impl S3FsCore {
                     .map(|b| String::from_utf8_lossy(&b).into_owned())
                 {
                     Ok(body_str) if body_str.contains("<CopyObjectResult") => None,
-                    Ok(body_str) => Some(format!(
-                        "copy object {} from {} got 200 without CopyObjectResult: {}",
-                        target_key, source_key, body_str,
-                    )),
+                    Ok(body_str) => {
+                        let body_preview = if body_str.len() > 1024 {
+                            format!(
+                                "{}... ({} bytes total)",
+                                body_str.chars().take(1024).collect::<String>(),
+                                body_str.len(),
+                            )
+                        } else {
+                            body_str
+                        };
+                        Some(format!(
+                            "copy object {} from {} got 200 without CopyObjectResult: {}",
+                            target_key, source_key, body_preview,
+                        ))
+                    }
                     Err(err) => Some(format!(
                         "failed to read copy response body for {} from {}: {:?}",
                         target_key, source_key, err,
