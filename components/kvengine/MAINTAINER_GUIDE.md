@@ -1045,7 +1045,7 @@ Why:
 
 - IaManager tracks cached segments using an S3-FIFO policy.
 - Remote-read memory admission uses the configured small queue cap, plus a
-  fixed concurrent-read buffer.
+  fixed concurrent-read buffer with a small segment-size multiplier.
 - Stores a local "meta file" for quick access to table metadata.
 
 Why:
