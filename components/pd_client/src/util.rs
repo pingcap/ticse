@@ -1293,18 +1293,18 @@ pub fn merge_bucket_stats<C: AsRef<[u8]>, I: AsRef<[u8]>>(
     for new_idx in 0..(incoming.len() - 1) {
         let start = &incoming[new_idx];
         let end = &incoming[new_idx + 1];
-        if let Some((start_idx, end_idx)) = find_overlay_ranges((start.as_ref(), end.as_ref()), cur)
+        if let Some((start_idx, _end_idx)) =
+            find_overlay_ranges((start.as_ref(), end.as_ref()), cur)
         {
-            for cur_idx in start_idx..=end_idx {
-                stats_add!(cur_stats, cur_idx, delta_stats, new_idx, read_bytes);
-                stats_add!(cur_stats, cur_idx, delta_stats, new_idx, write_bytes);
+            let cur_idx = start_idx;
+            stats_add!(cur_stats, cur_idx, delta_stats, new_idx, read_bytes);
+            stats_add!(cur_stats, cur_idx, delta_stats, new_idx, write_bytes);
 
-                stats_add!(cur_stats, cur_idx, delta_stats, new_idx, read_qps);
-                stats_add!(cur_stats, cur_idx, delta_stats, new_idx, write_qps);
+            stats_add!(cur_stats, cur_idx, delta_stats, new_idx, read_qps);
+            stats_add!(cur_stats, cur_idx, delta_stats, new_idx, write_qps);
 
-                stats_add!(cur_stats, cur_idx, delta_stats, new_idx, read_keys);
-                stats_add!(cur_stats, cur_idx, delta_stats, new_idx, write_keys);
-            }
+            stats_add!(cur_stats, cur_idx, delta_stats, new_idx, read_keys);
+            stats_add!(cur_stats, cur_idx, delta_stats, new_idx, write_keys);
         }
     }
 }

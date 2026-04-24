@@ -103,12 +103,12 @@ impl MergedIterator {
             None => return None,
             Some(e) => e.pos,
         };
-        let (_, iter) = &mut self.iters[pos];
+        let (cf, iter) = &mut self.iters[pos];
         iter.next();
         if iter.valid() {
             // TODO: avoid copy key.
             let val_len = iter.val().len();
-            let mut e = KeyEntry::new(iter.key().to_vec(), pos, val_len, 0);
+            let mut e = KeyEntry::new(iter.key().to_vec(), pos, val_len, *cf);
             let mut front = self.heap.peek_mut().unwrap();
             mem::swap(&mut e, &mut front);
             Some(e)
@@ -876,11 +876,7 @@ impl SizeChecker {
         if self.current_size > self.split_size && !over_limit {
             self.split_keys
                 .push(::keys::origin_key(entry.key()).to_vec());
-            self.current_size = if self.current_size - size == self.split_size {
-                size
-            } else {
-                0
-            };
+            self.current_size = size;
             over_limit = self.split_keys.len() as u64 >= self.batch_split_limit;
         }
 

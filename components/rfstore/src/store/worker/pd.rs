@@ -841,6 +841,8 @@ where
         auto_split_controller.clear();
         auto_split_controller_ctx.maybe_gc();
         reporter.auto_split(split_infos);
+        let mut top_qps = top_qps;
+        top_qps.sort_by(|a, b| b.cmp(a));
         for i in 0..TOP_N {
             if i < top_qps.len() {
                 READ_QPS_TOPN
@@ -1976,13 +1978,11 @@ impl PdRunner {
                         kv.clone(),
                     );
                 } else if split_info.start_key.is_some() && split_info.end_key.is_some() {
-                    let start_key = split_info.start_key.unwrap();
-                    let end_key = split_info.end_key.unwrap();
                     let region_id = region.get_id();
                     let msg = CasualMessage::HalfSplitRegion {
                         region_epoch: region.get_region_epoch().clone(),
-                        start_key: Some(start_key.clone()),
-                        end_key: Some(end_key.clone()),
+                        start_key: split_info.start_key,
+                        end_key: split_info.end_key,
                         policy: pdpb::CheckPolicy::Scan,
                         source: "auto_split",
                         callback: Callback::None,
