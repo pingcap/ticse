@@ -5,6 +5,7 @@ mod fts;
 mod vector_index;
 
 use std::{
+    cell::Cell,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -17,6 +18,7 @@ use bytes::Buf;
 use codec::number::NumberEncoder;
 use dashmap::DashMap;
 use futures::{TryStreamExt, executor::block_on, future::ok};
+use http::StatusCode;
 use hyper::Body;
 use kvengine::{
     ColumnarIndexStats, ColumnarStatusResp, Engine, STORAGE_CLASS_KEY, SnapAccess, WRITE_CF,
@@ -38,6 +40,7 @@ use kvengine::{
         sstable::{BlockCache, BlockCacheType},
     },
 };
+use kvenginepb::ChangeSet;
 use kvproto::coprocessor::DelegateResponse;
 use pd_client::PdClient;
 use protobuf::Message;
@@ -67,7 +70,10 @@ use tikv_util::{
 };
 use tipb::ColumnInfo;
 
-use crate::{alloc_node_id, destroy_range, request_dump_snapshot_on_store};
+use crate::{
+    alloc_node_id, destroy_range, request_dump_snapshot_on_store,
+    request_dump_snapshot_on_store_with_options,
+};
 
 const SEGMENT_SIZE: i64 = 64;
 const FREQ_UPDATE_INTERVAL: Duration = Duration::from_secs(1);
@@ -553,6 +559,7 @@ fn test_sst_and_columnar_with_ia() {
 
 #[test]
 fn test_get_snapshot_from_leader_by_status_api() {
+    test_util::init_log_for_test();
     let node_id = alloc_node_id();
     // prepare dfs
     let (_temp_dir, mut oss, dfs_config) =
@@ -636,6 +643,7 @@ fn test_get_snapshot_from_leader_by_status_api() {
     let shard = pd_client
         .get_region(&encode_bytes(&gen_row_key(keyspace_id, table_id, 0)))
         .unwrap();
+    let shard_ver = shard.region_epoch.as_ref().unwrap().version;
 
     let store_id = kvengine.get_engine_id();
     let store = pd_client.get_store(store_id).unwrap();
@@ -645,7 +653,7 @@ fn test_get_snapshot_from_leader_by_status_api() {
     let snapshot_from_remote = dfs.get_runtime().block_on(request_dump_snapshot_on_store(
         &store,
         shard.id,
-        shard.region_epoch.as_ref().unwrap().version - 1,
+        shard_ver - 1,
         start_ts,
     ));
     let mut delegate_resp = DelegateResponse::default();
@@ -657,10 +665,7 @@ fn test_get_snapshot_from_leader_by_status_api() {
     assert!(delegate_resp.get_snapshot().is_empty());
 
     let snapshot_from_remote = dfs.get_runtime().block_on(request_dump_snapshot_on_store(
-        &store,
-        shard.id,
-        shard.region_epoch.as_ref().unwrap().version,
-        start_ts,
+        &store, shard.id, shard_ver, start_ts,
     ));
     delegate_resp
         .merge_from_bytes(&snapshot_from_remote)
@@ -709,9 +714,70 @@ fn test_get_snapshot_from_leader_by_status_api() {
     }
     assert_eq!(i, 200);
 
+    let (status, snapshot_from_remote, cache_supported) =
+        dfs.get_runtime()
+            .block_on(request_dump_snapshot_on_store_with_options(
+                &store, shard.id, shard_ver, start_ts, None,
+            ));
+    assert_eq!(status, StatusCode::OK);
+    assert!(cache_supported);
+    let mut delegate_resp = DelegateResponse::default();
+    delegate_resp
+        .merge_from_bytes(&snapshot_from_remote)
+        .unwrap();
+    assert!(!delegate_resp.has_locked());
+    let mut cs = ChangeSet::default();
+    cs.merge_from_bytes(delegate_resp.get_snapshot()).unwrap();
+    let cached_meta_seq = Cell::new(cs.get_sequence());
+    let cached_write_seq = Cell::new(delegate_resp.get_mem_table_sequence());
+
+    let status = Cell::new(StatusCode::OK);
+    let mut body = None;
+    let mut cache_supported = false;
+    must_wait(
+        || {
+            let (new_status, new_body, new_cache_supported) =
+                dfs.get_runtime()
+                    .block_on(request_dump_snapshot_on_store_with_options(
+                        &store,
+                        shard.id,
+                        shard_ver,
+                        start_ts,
+                        Some((cached_meta_seq.get(), cached_write_seq.get())),
+                    ));
+            status.set(new_status);
+            if new_status == StatusCode::NOT_MODIFIED {
+                body = Some(new_body);
+                cache_supported = new_cache_supported;
+                return true;
+            }
+            if new_status == StatusCode::OK {
+                let mut delegate_resp = DelegateResponse::default();
+                delegate_resp.merge_from_bytes(&new_body).unwrap();
+                let mut cs = ChangeSet::default();
+                cs.merge_from_bytes(delegate_resp.get_snapshot()).unwrap();
+                cached_meta_seq.set(cs.get_sequence());
+                cached_write_seq.set(delegate_resp.get_mem_table_sequence());
+            }
+            false
+        },
+        10,
+        || {
+            format!(
+                "failed to wait for snapshot cache hit, last status: {:?}",
+                status.get()
+            )
+        },
+    );
+    let body = body.unwrap();
+    assert!(body.is_empty());
+    assert!(cache_supported);
+
     // write some locks
-    let mut opts = MutateOptions::default();
-    opts.commit_action = CommitAction::NoCommit;
+    let opts = MutateOptions {
+        commit_action: CommitAction::NoCommit,
+        ..Default::default()
+    };
     client
         .try_put_kv(
             0..100,
@@ -722,10 +788,7 @@ fn test_get_snapshot_from_leader_by_status_api() {
         .unwrap();
     // use old start_ts should not return error
     let snapshot_from_remote = dfs.get_runtime().block_on(request_dump_snapshot_on_store(
-        &store,
-        shard.id,
-        shard.region_epoch.as_ref().unwrap().version,
-        start_ts,
+        &store, shard.id, shard_ver, start_ts,
     ));
     let mut delegate_resp = DelegateResponse::default();
     delegate_resp
@@ -736,9 +799,26 @@ fn test_get_snapshot_from_leader_by_status_api() {
     let snapshot_from_remote = dfs.get_runtime().block_on(request_dump_snapshot_on_store(
         &store,
         shard.id,
-        shard.region_epoch.unwrap().version,
+        shard_ver,
         client.get_ts().into_inner(),
     ));
+    let mut delegate_resp = DelegateResponse::default();
+    delegate_resp
+        .merge_from_bytes(&snapshot_from_remote)
+        .unwrap();
+    assert!(delegate_resp.has_locked());
+
+    let (status, snapshot_from_remote, cache_supported) =
+        dfs.get_runtime()
+            .block_on(request_dump_snapshot_on_store_with_options(
+                &store,
+                shard.id,
+                shard_ver,
+                client.get_ts().into_inner(),
+                Some((cached_meta_seq.get(), cached_write_seq.get())),
+            ));
+    assert_eq!(status, StatusCode::OK);
+    assert!(cache_supported);
     let mut delegate_resp = DelegateResponse::default();
     delegate_resp
         .merge_from_bytes(&snapshot_from_remote)
