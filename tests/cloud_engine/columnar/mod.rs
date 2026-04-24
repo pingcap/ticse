@@ -1272,7 +1272,10 @@ fn test_columnar_ia_file() {
     let ia_cap = IaCapacity::MemoryAndDiskCap(0.into(), vec![local_path.clone()], 1000.into());
     let options = IaManagerOptionsBuilder::default()
         .capacity(ia_cap)
-        .segment_size(64)
+        // This test only needs IA-enabled remote reads. Keep the segment target
+        // closer to production defaults so memory admission can cover one
+        // actual columnar segment even when boundaries are sparse.
+        .segment_size(1 << 20)
         .build()
         .unwrap();
     let ia_dfs = new_dfs_from_config(dfs_config);
