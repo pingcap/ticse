@@ -91,7 +91,6 @@ dependencies = [
  "aws",
  "base64 0.13.0",
  "chrono",
- "cloud",
  "http",
  "hyper",
  "hyper-tls",
