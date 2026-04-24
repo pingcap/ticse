@@ -230,7 +230,10 @@ fn test_build_vector_index() {
     );
     let options = IaManagerOptionsBuilder::default()
         .capacity(ia_cap)
-        .segment_size(64)
+        // This test only needs IA-enabled remote reads. Keep the segment target
+        // closer to production defaults so memory admission can cover one
+        // actual columnar/vector segment even when boundaries are sparse.
+        .segment_size(1 << 20)
         .build()
         .unwrap();
     let ia_dfs = new_dfs_from_config(dfs_config);
