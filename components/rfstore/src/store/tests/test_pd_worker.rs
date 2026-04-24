@@ -16,6 +16,7 @@ use health_controller::HealthController;
 use kvproto::pdpb::RegionHeartbeatResponse;
 use pd_client::{Error, PdClient, PdFuture};
 use resource_control::TransferLeaderLimiter;
+use resource_metering::CollectorRegHandle;
 use security::GetSecurityManager;
 use tempfile::TempDir;
 use tikv_util::{box_err, time::Instant};
@@ -25,7 +26,10 @@ use yatp::task::future;
 
 use crate::{
     RaftRouter,
-    store::{Config, CpuUtilCollector, Engines, PdRunner, PdTask, tests::new_test_engines},
+    store::{
+        Config, CpuUtilCollector, Engines, PdRunner, PdTask, tests::new_test_engines,
+        worker::split_controller::AutoSplitController,
+    },
 };
 
 struct TestPdRunnerSuite {
@@ -58,6 +62,8 @@ impl TestPdRunnerSuite {
             pd_client,
             router,
             pd_worker.scheduler(),
+            AutoSplitController::default(),
+            CollectorRegHandle::new_for_test(),
             ConcurrencyManager::new(1.into()),
             yatp_pool.remote().clone(),
             background_worker.remote(),

@@ -24,7 +24,11 @@ use security::SecurityManager;
 use sst_importer::SstImporter;
 use tempfile::TempDir;
 use test_pd_client::TestPdClient;
-use tikv_util::{config::VersionTrack, store::new_peer, worker::LazyWorker};
+use tikv_util::{
+    config::VersionTrack,
+    store::new_peer,
+    worker::{LazyWorker, dummy_scheduler},
+};
 
 use crate::{
     RaftRouter,
@@ -137,6 +141,9 @@ fn new_test_peer_fsm(engines: Engines, region: &metapb::Region) -> Result<PeerFs
 fn new_test_raft_ctx(
     engines: Engines,
     pd_scheduler: Option<tikv_util::worker::Scheduler<PdTask>>,
+    split_check_scheduler: Option<
+        tikv_util::worker::Scheduler<crate::store::worker::SplitCheckTask>,
+    >,
 ) -> RaftContext {
     let rf_store_cfg = Config::default();
     let cfg = Arc::new(VersionTrack::new(rf_store_cfg));
@@ -200,6 +207,8 @@ fn new_test_raft_ctx(
         gc_scheduler: gc_worker.scheduler(),
         schema_scheduler: schema_worker.scheduler(),
         read_scheduler,
+        split_check_scheduler: split_check_scheduler
+            .unwrap_or_else(|| dummy_scheduler::<crate::store::worker::SplitCheckTask>().0),
         txn_file_lock_resolve_scheduler: TxnFileLockResolveScheduler::dummy(),
         coprocessor_host: CoprocessorHost::default(),
         importer,

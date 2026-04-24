@@ -1406,17 +1406,12 @@ impl<'a> PeerMsgHandler<'a> {
         source: &str,
         _callback: Callback,
     ) {
-        // TODO: This is a minimal implementation.
-        // Future steps will:
-        // 1. Add split_check_worker to store_fsm.rs
-        // 2. Add split_check_scheduler to RaftContext
-        // 3. Schedule SplitCheckTask instead of inline logic
+        let is_key_range = start_key.is_some() && end_key.is_some();
         info!(
             "on half split";
             "tag" => self.peer.tag(),
             "peer_id" => self.fsm.peer_id(),
-            "start_key" => ?start_key,
-            "end_key" => ?end_key,
+            "is_key_range" => is_key_range,
             "policy" => ?policy,
             "source" => source,
         );
@@ -1426,6 +1421,7 @@ impl<'a> PeerMsgHandler<'a> {
                 "not leader, skip";
                 "tag" => self.peer.tag(),
                 "peer_id" => self.fsm.peer_id(),
+                "is_key_range" => is_key_range,
             );
             return;
         }
@@ -1436,37 +1432,39 @@ impl<'a> PeerMsgHandler<'a> {
                 "receive a stale halfsplit message";
                 "tag" => self.peer.tag(),
                 "peer_id" => self.fsm.peer_id(),
+                "is_key_range" => is_key_range,
             );
             return;
         }
-        let split_key = self
-            .fsm
-            .peer
-            .buckets
-            .as_mut()
-            .map(|buckets| {
-                let length = buckets.meta.keys.len();
-                if length > 2 {
-                    buckets.meta.keys[length / 2].clone()
-                } else {
-                    Vec::new()
-                }
-            })
-            .unwrap_or_default();
-        if !split_key.is_empty() {
-            info!(
-                "schedule ask split";
-                "tag" => self.peer.tag(),
-                "peer_id" => self.fsm.peer_id(),
-                "split_key" => log_wrappers::hex_encode(split_key.clone()),
-            );
-            // The split key comes from the bucket key, which is the encoded key.
-            self.schedule_ask_split(vec![split_key], "half_split", SplitReason::Admin);
+
+        // only check the suspect buckets, not split region.
+        if source == "bucket" {
+            return;
+        }
+
+        let reason = if source == "auto_split" {
+            SplitReason::Load
         } else {
-            warn!(
-                "no need to schedule, split key not found";
+            SplitReason::Admin
+        };
+
+        use crate::store::worker::SplitCheckTask;
+        let task = SplitCheckTask::split_check_key_range(
+            region.clone(),
+            start_key,
+            end_key,
+            reason,
+            policy,
+            None, // bucket_ranges
+        );
+
+        if let Err(e) = self.ctx.global.split_check_scheduler.schedule(task) {
+            error!(
+                "failed to schedule split check";
                 "tag" => self.peer.tag(),
                 "peer_id" => self.fsm.peer_id(),
+                "is_key_range" => is_key_range,
+                "err" => %e,
             );
         }
     }

@@ -8,7 +8,7 @@ mod pd;
 mod read;
 pub mod schema;
 pub mod split_check;
-mod split_controller;
+pub mod split_controller;
 mod split_validator;
 mod txn_file_lock_resolve;
 

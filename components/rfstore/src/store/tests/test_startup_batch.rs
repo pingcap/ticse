@@ -56,7 +56,7 @@ fn test_startup_batch_activates_and_advances_on_connected() {
         .store(false, Ordering::SeqCst);
 
     let (engines, _tmp_dir) = new_test_engines();
-    let mut raft_ctx = new_test_raft_ctx(engines, None);
+    let mut raft_ctx = new_test_raft_ctx(engines, None, None);
     raft_ctx.cfg.startup_peer_per_batch = 2;
     raft_ctx.cfg.startup_batch_region_threshold = 0;
     raft_ctx.cfg.startup_batch_connected_threshold_percent = 100;
@@ -214,7 +214,7 @@ fn test_startup_batch_final_batch_waits_for_peer_activation_before_ready() {
         .startup_peer_activation_completed
         .store(false, Ordering::SeqCst);
     let (engines, _tmp_dir) = new_test_engines();
-    let mut raft_ctx = new_test_raft_ctx(engines, None);
+    let mut raft_ctx = new_test_raft_ctx(engines, None, None);
     raft_ctx.cfg.startup_peer_per_batch = 1;
     raft_ctx.cfg.startup_batch_region_threshold = 0;
 

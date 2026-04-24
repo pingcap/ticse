@@ -58,7 +58,7 @@ use pd_client::{
 };
 use prometheus::labels;
 use protobuf::Message;
-use raftstore::{RegionInfoAccessor, coprocessor::CoprocessorHost};
+use raftstore::{RegionInfoAccessor, coprocessor::CoprocessorHost, store::SplitConfigManager};
 use resource_control::{
     CpuThrottleManager, CpuType, ReadLimiter, ReadSubscriber, ResourceController, ResourceType,
     TransferLeaderLimiter, TransferLeaderSubscriber,
@@ -72,7 +72,7 @@ use rfstore::{
         BlackList, CheckLeaderRunner, Engines, LocalReader, MetaChangeListener, PENDING_MSG_CAP,
         PdIdAllocator, RaftBatchSystem, ResolveTxnFileLocksTask, StoreMeta, StoreMsg,
         TxnFileLockResolveLimiter, TxnFileLockResolveScheduler, load_raft_engine_meta,
-        memory::MEMTRACE_ROOT as MEMTRACE_RFSTORE,
+        memory::MEMTRACE_ROOT as MEMTRACE_RFSTORE, worker::split_controller::AutoSplitController,
     },
 };
 use security::SecurityManager;
@@ -873,6 +873,7 @@ impl TikvServer {
                 self.config.resource_metering.enable_network_io_collection,
             );
         self.to_stop.push(recorder_worker);
+        let pd_collector_reg_handle = collector_reg_handle.clone();
         let (reporter_notifier, data_sink_reg_handle, reporter_worker) =
             resource_metering::init_reporter(
                 self.config.resource_metering.clone(),
@@ -1105,6 +1106,19 @@ impl TikvServer {
             Box::new(server.transport())
         };
         let transport_idle = Box::new(server.transport_idle());
+        let split_config_manager =
+            SplitConfigManager::new(Arc::new(VersionTrack::new(self.config.split.clone())));
+        cfg_controller.register(
+            tikv::config::Module::Split,
+            Box::new(split_config_manager.clone()),
+        );
+        let auto_split_controller = AutoSplitController::new(
+            split_config_manager,
+            self.config.server.grpc_concurrency,
+            self.config.readpool.unified.max_thread_count,
+            None,
+        );
+
         node.start(
             self.raw_engines.clone(),
             transport,
@@ -1117,6 +1131,8 @@ impl TikvServer {
             self.concurrency_manager.clone(),
             self.resource_controller.clone(),
             health_controller,
+            auto_split_controller,
+            pd_collector_reg_handle,
         )
         .unwrap_or_else(|e| panic!("failed to start node: {:?}", e));
 

@@ -9,22 +9,23 @@ use std::{
 };
 
 use itertools::Itertools;
-use kvengine::{WRITE_CF, LOCK_CF, EXTRA_CF};
+use kvengine::{EXTRA_CF, LOCK_CF, WRITE_CF};
 use kvproto::{
     metapb::{Region, RegionEpoch},
     pdpb::{CheckPolicy, SplitReason},
 };
 use online_config::{ConfigChange, OnlineConfig};
 use pd_client::{BucketMeta, BucketStat};
-use tikv_util::{debug, error, info, warn, worker::Runnable};
-
 use raftstore::coprocessor::{
     Config,
-    region_info_accessor::RegionInfoProvider,
     split_observer::{is_valid_split_key, strip_timestamp_if_exists},
 };
-use crate::router::{RaftRouter, RaftStoreRouter};
-use crate::store::{CasualMessage, Callback};
+use tikv_util::{debug, error, info, warn, worker::Runnable};
+
+use crate::{
+    router::{RaftRouter, RaftStoreRouter},
+    store::{Callback, CasualMessage},
+};
 
 #[derive(PartialEq, Eq)]
 pub struct KeyEntry {
@@ -432,7 +433,6 @@ pub struct Runner {
     engine: kvengine::Engine,
     router: RaftRouter,
     coprocessor: raftstore::coprocessor::CoprocessorHost,
-    region_info_provider: Option<Arc<dyn RegionInfoProvider>>,
 }
 
 impl Runner {
@@ -440,18 +440,18 @@ impl Runner {
         engine: kvengine::Engine,
         router: RaftRouter,
         coprocessor: raftstore::coprocessor::CoprocessorHost,
-        region_info_provider: Option<Arc<dyn RegionInfoProvider>>,
     ) -> Runner {
         Runner {
             engine,
             router,
             coprocessor,
-            region_info_provider,
         }
     }
 
     fn get_snap_access(&self, region_id: u64) -> Option<kvengine::SnapAccess> {
-        self.engine.get_shard(region_id).map(|s| s.new_snap_access())
+        self.engine
+            .get_shard(region_id)
+            .map(|s| s.new_snap_access())
     }
 
     fn on_buckets_created(
@@ -661,8 +661,9 @@ impl Runner {
             } else {
                 (!host.enable_region_bucket(), &empty_bucket)
             };
-        let mut split_keys = vec![];
-        let mut iter = MergedIterator::new(snap, &[WRITE_CF, LOCK_CF, EXTRA_CF], start_key, end_key);
+        let split_keys;
+        let mut iter =
+            MergedIterator::new(snap, &[WRITE_CF, LOCK_CF, EXTRA_CF], start_key, end_key);
 
         let mut size = 0;
         let mut keys = 0;
@@ -1173,8 +1174,9 @@ mod tests {
 // Integration tests with actual kvengine
 #[cfg(test)]
 mod integration_tests {
-    use super::*;
     use kvengine::WriteBatch;
+
+    use super::*;
     use crate::store::PeerMsg;
 
     // Helper to create a test region
@@ -1192,18 +1194,29 @@ mod integration_tests {
     }
 
     // Verify that the split keys match expected values
-    fn must_split_at(rx: &tikv_util::mpsc::Receiver<(u64, Box<PeerMsg>)>, expected_split_keys: Vec<Vec<u8>>) {
+    fn must_split_at(
+        rx: &tikv_util::mpsc::Receiver<(u64, Box<PeerMsg>)>,
+        expected_split_keys: Vec<Vec<u8>>,
+    ) {
         let mut split_keys = None;
         // Drain all messages and take the last split message
         while let Ok((region_id, msg)) = rx.try_recv() {
-            if let PeerMsg::CasualMessage(crate::store::CasualMessage::SplitRegion { split_keys: keys, .. }) = *msg {
+            if let PeerMsg::CasualMessage(crate::store::CasualMessage::SplitRegion {
+                split_keys: keys,
+                ..
+            }) = *msg
+            {
                 assert_eq!(region_id, 1);
                 split_keys = Some(keys);
             }
         }
         let split_keys = split_keys.expect("no split message sent");
         assert_eq!(expected_split_keys.len(), split_keys.len());
-        for (i, (expected, actual)) in expected_split_keys.iter().zip(split_keys.iter()).enumerate() {
+        for (i, (expected, actual)) in expected_split_keys
+            .iter()
+            .zip(split_keys.iter())
+            .enumerate()
+        {
             assert_eq!(
                 expected, actual,
                 "split key mismatch at index {}: expected {:?}, got {:?}",
@@ -1216,13 +1229,14 @@ mod integration_tests {
     //
     // Test logic:
     // - region_max_size = 100, region_split_size = 60
-    // - Each key-value pair: key = data_key("0000") = "z0000" (5 bytes),
-    //   value = "z0000" (5 bytes) → entry_size = 10 bytes
+    // - Each key-value pair: key = data_key("0000") = "z0000" (5 bytes), value =
+    //   "z0000" (5 bytes) → entry_size = 10 bytes
     // - After 6 entries: size = 60 (== split_size, no split yet)
     // - After 7 entries: size = 70 (> 60, split at entry 6 → "z0006")
     // - origin_key("z0006") = "0006"
     //
-    // Note: Uses LOCK_CF (1) for data writes since CF_MANAGED[LOCK_CF] = false (no version needed)
+    // Note: Uses LOCK_CF (1) for data writes since CF_MANAGED[LOCK_CF] = false (no
+    // version needed)
     #[test]
     fn test_split_check() {
         let (engines, _tmp_dir) = crate::store::tests::new_test_engines();
@@ -1245,7 +1259,7 @@ mod integration_tests {
         };
         let coprocessor = raftstore::coprocessor::CoprocessorHost::new(cfg);
 
-        let mut runner = Runner::new(engine.clone(), router, coprocessor, None);
+        let mut runner = Runner::new(engine.clone(), router, coprocessor);
 
         // Step 1: Write 7 entries (keys 0000-0006).
         // Each entry is ~10 bytes (key "zXXXX" + value "zXXXX"), total ~70 bytes.
@@ -1259,9 +1273,16 @@ mod integration_tests {
         }
 
         // Run split check - no split yet (size hasn't reached max_size)
-        runner.check_split_and_bucket(&region, None, None, SplitReason::Size, CheckPolicy::Scan, None);
+        runner.check_split_and_bucket(
+            &region,
+            None,
+            None,
+            SplitReason::Size,
+            CheckPolicy::Scan,
+            None,
+        );
         // No split messages yet (channel should be empty)
-        assert!(peer_receiver.try_recv().is_err());
+        peer_receiver.try_recv().unwrap_err();
 
         // Step 2: Write 4 more entries (keys 0007-0010), total 11 entries = ~110 bytes.
         for i in 7..11 {
@@ -1273,7 +1294,14 @@ mod integration_tests {
         }
 
         // Run split check - should split at "0006" (origin_key of "z0006")
-        runner.check_split_and_bucket(&region, None, None, SplitReason::Size, CheckPolicy::Scan, None);
+        runner.check_split_and_bucket(
+            &region,
+            None,
+            None,
+            SplitReason::Size,
+            CheckPolicy::Scan,
+            None,
+        );
         must_split_at(&peer_receiver, vec![b"0006".to_vec()]);
 
         // Write 8 more entries (keys 0011-0018), total 19 entries.
@@ -1285,7 +1313,14 @@ mod integration_tests {
             engine.write(&mut wb, &[]);
         }
 
-        runner.check_split_and_bucket(&region, None, None, SplitReason::Size, CheckPolicy::Scan, None);
+        runner.check_split_and_bucket(
+            &region,
+            None,
+            None,
+            SplitReason::Size,
+            CheckPolicy::Scan,
+            None,
+        );
         // Should split at "0006" and "0012"
         must_split_at(&peer_receiver, vec![b"0006".to_vec(), b"0012".to_vec()]);
 
@@ -1299,8 +1334,16 @@ mod integration_tests {
             engine.write(&mut wb, &[]);
         }
 
-        runner.check_split_and_bucket(&region, None, None, SplitReason::Size, CheckPolicy::Scan, None);
-        // Should split at "0006", "0012", "0018", "0024", "0030" (5 splits = batch_split_limit)
+        runner.check_split_and_bucket(
+            &region,
+            None,
+            None,
+            SplitReason::Size,
+            CheckPolicy::Scan,
+            None,
+        );
+        // Should split at "0006", "0012", "0018", "0024", "0030" (5 splits =
+        // batch_split_limit)
         must_split_at(
             &peer_receiver,
             vec![

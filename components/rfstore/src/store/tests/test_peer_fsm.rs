@@ -1,6 +1,6 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{collections::HashSet, thread, time::Duration};
+use std::{collections::HashSet, time::Duration};
 
 use kvengine::{
     ShardMeta,
@@ -41,6 +41,8 @@ use crate::{
 #[derive(Default)]
 struct TestConfig {
     pd_scheduler: Option<tikv_util::worker::Scheduler<PdTask>>,
+    split_check_scheduler:
+        Option<tikv_util::worker::Scheduler<crate::store::worker::SplitCheckTask>>,
 }
 
 const TASK_RECV_TIMEOUT: Duration = Duration::from_secs(3);
@@ -55,7 +57,7 @@ fn build_test_env(cfg: TestConfig) -> (PeerFsm, RaftContext, TempDir) {
 
     // Build the peer FSM
     let fsm = new_test_peer_fsm(engines.clone(), &region).expect("Failed to create test PeerFsm");
-    let raft_ctx = new_test_raft_ctx(engines, cfg.pd_scheduler);
+    let raft_ctx = new_test_raft_ctx(engines, cfg.pd_scheduler, cfg.split_check_scheduler);
     (fsm, raft_ctx, tmp_dir)
 }
 
@@ -534,45 +536,27 @@ fn test_propose_raft_command() {
     mark_shutdown();
 }
 
-// Waits for the PD task to be processed.
-fn wait_for_task_completion(pd_scheduler: &tikv_util::worker::Scheduler<PdTask>) {
-    for _ in 0..10 {
-        if !pd_scheduler.is_busy() {
-            return;
-        }
-        thread::sleep(Duration::from_millis(100));
-    }
-    assert!(!pd_scheduler.is_busy());
-}
-
-// A test PD runner that sends a signal when a task is processed.
-struct TestPdRunner {
-    sender: tikv_util::mpsc::Sender<()>,
-}
-
-impl tikv_util::worker::Runnable for TestPdRunner {
-    type Task = PdTask;
-
-    fn run(&mut self, _task: Self::Task) {
-        self.sender.send(()).unwrap()
-    }
-}
-
 #[test]
 fn test_half_split_region() {
+    use kvproto::pdpb::SplitReason;
+    use tikv_util::worker::dummy_scheduler;
+
+    use crate::store::worker::SplitCheckTask;
     ::test_util::init_log_for_test();
 
-    let mut pd_worker = LazyWorker::new("test-pd-worker");
-    let pd_scheduler = pd_worker.scheduler();
+    let (split_check_scheduler, mut split_check_rx) = dummy_scheduler::<SplitCheckTask>();
     let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig {
-        pd_scheduler: Some(pd_scheduler.clone()),
+        split_check_scheduler: Some(split_check_scheduler),
+        ..Default::default()
     });
-    let base_meta = fsm.peer.get_store().shard_meta.as_ref().unwrap().clone();
-
-    let (tx, rx) = tikv_util::mpsc::unbounded();
-    assert!(pd_worker.start(TestPdRunner { sender: tx }));
 
     let region = fsm.peer.region().clone();
+    // Restore region to current epoch before each scenario that needs a valid
+    // state.
+    let restore_leader = |fsm: &mut PeerFsm| {
+        fsm.peer.raft_group.raft.state = Leader;
+        fsm.peer.mut_store().set_region(region.clone());
+    };
 
     // ─────────────────────────────────────────────────────────────────────────────
     // SCENARIO: Not leader => no task scheduled
@@ -589,17 +573,19 @@ fn test_half_split_region() {
             "pd",
             Callback::None,
         );
-        wait_for_task_completion(&pd_scheduler);
-        assert_eq!(rx.len(), 0, "expected no task scheduled since not leader");
+        assert!(
+            split_check_rx
+                .recv_timeout(Duration::from_millis(100))
+                .is_err(),
+            "expected no task scheduled since not leader"
+        );
     }
 
     // ─────────────────────────────────────────────────────────────────────────────
     // SCENARIO: Stale epoch => no task scheduled
     // ─────────────────────────────────────────────────────────────────────────────
     {
-        // Make the peer a leader first.
         fsm.peer.raft_group.raft.state = Leader;
-        // Assign a higher region version to simulate a stale command.
         let mut r = region.clone();
         r.mut_region_epoch().set_version(99);
         fsm.peer.mut_store().set_region(r);
@@ -613,16 +599,19 @@ fn test_half_split_region() {
             "pd",
             Callback::None,
         );
-        wait_for_task_completion(&pd_scheduler);
-        assert_eq!(rx.len(), 0, "expected no task scheduled due to stale epoch");
+        assert!(
+            split_check_rx
+                .recv_timeout(Duration::from_millis(100))
+                .is_err(),
+            "expected no task scheduled due to stale epoch"
+        );
     }
 
     // ─────────────────────────────────────────────────────────────────────────────
-    // SCENARIO: No buckets => split key not found
+    // SCENARIO: source == "bucket" => return early, no task scheduled
     // ─────────────────────────────────────────────────────────────────────────────
     {
-        fsm.peer.buckets = None;
-        fsm.peer.mut_store().set_region(region.clone());
+        restore_leader(&mut fsm);
 
         let mut handler = PeerMsgHandler::new(&mut fsm, &mut raft_ctx);
         handler.on_schedule_half_split_region(
@@ -630,130 +619,83 @@ fn test_half_split_region() {
             None,
             None,
             CheckPolicy::Usekey,
-            "pd",
+            "bucket",
             Callback::None,
         );
-        wait_for_task_completion(&pd_scheduler);
-        assert_eq!(
-            rx.len(),
-            0,
-            "expected no tasks scheduled due to empty bucket"
+        assert!(
+            split_check_rx
+                .recv_timeout(Duration::from_millis(100))
+                .is_err(),
+            "expected no task for bucket source"
         );
     }
 
     // ─────────────────────────────────────────────────────────────────────────────
-    // SCENARIO: Buckets with length > 2 => split task scheduled
+    // SCENARIO: source == "pd" => SplitCheckTask scheduled with Admin reason
     // ─────────────────────────────────────────────────────────────────────────────
     {
-        let mut bucket_stats = pd_client::BucketStat::default();
-        let mut meta = pd_client::BucketMeta::default();
-        meta.keys = vec![
-            encode_bytes(b"k0"),
-            encode_bytes(b"k1"),
-            encode_bytes(b"k2"),
-            encode_bytes(b"k3"),
-        ];
-        bucket_stats.meta = Arc::new(meta);
-
-        fsm.peer.buckets = Some(bucket_stats);
-        fsm.peer.mut_store().shard_meta = Some(base_meta.clone());
+        restore_leader(&mut fsm);
 
         let mut handler = PeerMsgHandler::new(&mut fsm, &mut raft_ctx);
         handler.on_schedule_half_split_region(
             region.get_region_epoch().clone(),
             None,
             None,
-            CheckPolicy::Usekey,
+            CheckPolicy::Scan,
             "pd",
             Callback::None,
         );
-
-        // A split key is found,
-        wait_for_task_completion(&pd_scheduler);
-        rx.recv_timeout(TASK_RECV_TIMEOUT)
-            .expect("expected split task scheduled");
-        assert_eq!(rx.len(), 0, "expected only one PD split task");
+        let task = split_check_rx
+            .recv_timeout(TASK_RECV_TIMEOUT)
+            .expect("expected SplitCheckTask for pd source");
+        match task {
+            Some(SplitCheckTask::SplitCheckTask {
+                split_reason,
+                start_key,
+                end_key,
+                ..
+            }) => {
+                assert_eq!(split_reason, SplitReason::Admin);
+                assert!(start_key.is_none());
+                assert!(end_key.is_none());
+            }
+            _ => panic!("unexpected task variant"),
+        }
     }
 
     // ─────────────────────────────────────────────────────────────────────────────
-    // SCENARIO: Old txn file lock => PD split skipped
+    // SCENARIO: source == "auto_split" => SplitCheckTask with Load reason
     // ─────────────────────────────────────────────────────────────────────────────
     {
-        let mut bucket_stats = pd_client::BucketStat::default();
-        let mut meta = pd_client::BucketMeta::default();
-        meta.keys = vec![
-            encode_bytes(b"k0"),
-            encode_bytes(b"k1"),
-            encode_bytes(b"k2"),
-            encode_bytes(b"k3"),
-        ];
-        bucket_stats.meta = Arc::new(meta);
-
-        fsm.peer.buckets = Some(bucket_stats);
-        let old_start_ts = TimeStamp::compose(TimeStamp::physical_now() - 5_000, 0);
-        set_txn_file_lock(
-            &mut fsm,
-            &base_meta,
-            old_start_ts,
-            make_txn_file_lock(old_start_ts),
-        );
+        restore_leader(&mut fsm);
+        let start_key = encode_bytes(b"k1");
+        let end_key = encode_bytes(b"k2");
 
         let mut handler = PeerMsgHandler::new(&mut fsm, &mut raft_ctx);
         handler.on_schedule_half_split_region(
             region.get_region_epoch().clone(),
-            None,
-            None,
-            CheckPolicy::Usekey,
-            "pd",
+            Some(start_key.clone()),
+            Some(end_key.clone()),
+            CheckPolicy::Scan,
+            "auto_split",
             Callback::None,
         );
-
-        wait_for_task_completion(&pd_scheduler);
-        assert_eq!(rx.len(), 0, "expected PD split to be skipped");
-    }
-
-    // ─────────────────────────────────────────────────────────────────────────────
-    // SCENARIO: Threshold 0 still skips PD split
-    // ─────────────────────────────────────────────────────────────────────────────
-    {
-        let mut handler = PeerMsgHandler::new(&mut fsm, &mut raft_ctx);
-        handler.on_schedule_half_split_region(
-            region.get_region_epoch().clone(),
-            None,
-            None,
-            CheckPolicy::Usekey,
-            "pd",
-            Callback::None,
-        );
-
-        wait_for_task_completion(&pd_scheduler);
-        assert_eq!(rx.len(), 0, "expected PD split to stay skipped");
-    }
-
-    // ─────────────────────────────────────────────────────────────────────────────
-    // SCENARIO: Young txn file lock => PD split skipped
-    // ─────────────────────────────────────────────────────────────────────────────
-    {
-        let young_start_ts = TimeStamp::compose(TimeStamp::physical_now(), 0);
-        set_txn_file_lock(
-            &mut fsm,
-            &base_meta,
-            young_start_ts,
-            make_txn_file_lock(young_start_ts),
-        );
-
-        let mut handler = PeerMsgHandler::new(&mut fsm, &mut raft_ctx);
-        handler.on_schedule_half_split_region(
-            region.get_region_epoch().clone(),
-            None,
-            None,
-            CheckPolicy::Usekey,
-            "pd",
-            Callback::None,
-        );
-
-        wait_for_task_completion(&pd_scheduler);
-        assert_eq!(rx.len(), 0, "expected PD split to stay skipped");
+        let task = split_check_rx
+            .recv_timeout(TASK_RECV_TIMEOUT)
+            .expect("expected SplitCheckTask for auto_split source");
+        match task {
+            Some(SplitCheckTask::SplitCheckTask {
+                split_reason,
+                start_key: sk,
+                end_key: ek,
+                ..
+            }) => {
+                assert_eq!(split_reason, SplitReason::Load);
+                assert_eq!(sk, Some(start_key));
+                assert_eq!(ek, Some(end_key));
+            }
+            _ => panic!("unexpected task variant"),
+        }
     }
 
     // Mark shutdown to avoid panic on CmdEpochChecker drop.

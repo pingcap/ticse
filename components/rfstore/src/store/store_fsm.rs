@@ -53,6 +53,7 @@ use raftstore::{
     },
 };
 use resource_control::ResourceController;
+use resource_metering::CollectorRegHandle;
 use rfengine::{REGION_META_KEY_BYTE, TRUNCATE_ALL_INDEX};
 use sst_importer::SstImporter;
 use tikv_util::{
@@ -76,7 +77,9 @@ use crate::{
     store::{
         config_manager::RfstoreConfigManager,
         metrics::*,
-        worker::{DiskCheckRunner, DiskCheckTask, ReadRunner},
+        worker::{
+            DiskCheckRunner, DiskCheckTask, ReadRunner, split_controller::AutoSplitController,
+        },
     },
 };
 
@@ -93,7 +96,7 @@ struct Workers {
     schema_worker: LazyWorker<SchemaTask>,
     read_worker: tikv_util::worker::Worker,
     disk_check_dispatch_worker: tikv_util::worker::Worker,
-    split_check_worker: tikv_util::worker::Worker,
+    _split_check_worker: tikv_util::worker::Worker,
     coprocessor_host: CoprocessorHost,
 }
 
@@ -152,6 +155,8 @@ impl RaftBatchSystem {
         health_controller: HealthController,
         concurrency_manager: ConcurrencyManager,
         mut resource_controller: ResourceController,
+        auto_split_controller: AutoSplitController,
+        collector_reg_handle: CollectorRegHandle,
     ) -> Result<()> {
         assert!(self.workers.is_none());
         let cfg = self.conf.clone();
@@ -249,9 +254,9 @@ impl RaftBatchSystem {
             engines.kv.clone(),
             self.router.clone(),
             coprocessor_host.clone(),
-            None, // region_info_provider
         );
-        let split_check_scheduler = split_check_worker.start("split-check-worker", split_check_runner);
+        let split_check_scheduler =
+            split_check_worker.start("split-check-worker", split_check_runner);
 
         let mut workers = Workers {
             pd_worker,
@@ -259,7 +264,7 @@ impl RaftBatchSystem {
             schema_worker,
             read_worker,
             disk_check_dispatch_worker,
-            split_check_worker,
+            _split_check_worker: split_check_worker,
             coprocessor_host: coprocessor_host.clone(),
         };
         let pd_scheduler = workers.pd_worker.scheduler();
@@ -275,6 +280,7 @@ impl RaftBatchSystem {
             gc_scheduler,
             schema_scheduler,
             read_scheduler,
+            split_check_scheduler,
             txn_file_lock_resolve_scheduler,
             coprocessor_host,
             importer,
@@ -329,6 +335,8 @@ impl RaftBatchSystem {
             pd_client,
             self.router.clone(),
             workers.pd_worker.scheduler(),
+            auto_split_controller,
+            collector_reg_handle,
             concurrency_manager,
             workers.pd_worker.remote(),
             background_worker.remote(),
@@ -1048,6 +1056,7 @@ pub(crate) struct GlobalContext {
     pub(crate) gc_scheduler: Scheduler<GcTask>,
     pub(crate) schema_scheduler: Scheduler<SchemaTask>,
     pub(crate) read_scheduler: Scheduler<crate::store::worker::ReadTask>,
+    pub(crate) split_check_scheduler: Scheduler<crate::store::worker::SplitCheckTask>,
     pub(crate) txn_file_lock_resolve_scheduler: TxnFileLockResolveScheduler,
     pub(crate) coprocessor_host: CoprocessorHost,
     pub(crate) importer: Arc<SstImporter>,
