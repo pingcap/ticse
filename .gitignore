@@ -49,3 +49,5 @@ core.*
 
 # Coverage directory
 coverage/
+scripts/coverage-site/.env
+scripts/coverage-site/public/
