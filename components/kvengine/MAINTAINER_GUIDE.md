@@ -1073,7 +1073,8 @@ Why:
 ### 23.4 IA Manager
 
 - IaManager tracks cached segments using an S3-FIFO policy.
-- Enforces memory and disk caps with dynamic capacity.
+- Remote-read memory admission uses the configured small queue cap, plus a
+  fixed concurrent-read buffer.
 - Stores a local "meta file" for quick access to table metadata.
 
 Why:
