@@ -530,13 +530,6 @@ impl IaManagerCore {
             )));
         }
 
-        // Tokio supports a u32 number of permits per acquire_many_owned call.
-        // Keep the error explicit if a single segment is unexpectedly huge.
-        if bytes > u32::MAX as u64 {
-            return Err(Error::IaMgr(format!(
-                "IA segment is too large for memory admission: {bytes} bytes"
-            )));
-        }
         Ok(bytes as u32)
     }
 
