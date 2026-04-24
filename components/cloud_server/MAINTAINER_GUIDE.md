@@ -1113,7 +1113,8 @@ Where metrics come from.
 - server.rs records gRPC thread load and memory usage.
 - raftkv.rs records async write and snapshot metrics.
 - raft_client.rs records flush and error counters.
-- status_server/metrics.rs records HTTP endpoint latency.
+- status_server/metrics.rs records HTTP endpoint latency and snapshot-cache
+  validation, lock-check, build, and payload metrics for `/kvengine/snapshot`.
 
 Startup info metrics.
 - SERVER_INFO_GAUGE_VEC records build version and startup timestamp.

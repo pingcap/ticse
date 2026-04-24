@@ -11,7 +11,7 @@ use std::{str::FromStr, time::Duration};
 use api_version::ApiV2;
 use bytes::Bytes;
 use cloud_encryption::KeyspaceEncryptionConfig;
-use http::Uri;
+use http::{StatusCode, Uri};
 use hyper::{Body, Request};
 use kvengine::ShardStats;
 use kvproto::{kvrpcpb::UnsafeDestroyRangeRequest, metapb::Store};
@@ -174,20 +174,39 @@ pub(crate) async fn request_dump_snapshot_on_store(
     shard_ver: u64,
     start_ts: u64,
 ) -> Bytes {
-    let uri = Uri::from_str(&format!(
+    let (status, body, _) =
+        request_dump_snapshot_on_store_with_options(store, shard_id, shard_ver, start_ts, None)
+            .await;
+    assert!(status.is_success(), "{:?}", body);
+    body
+}
+
+pub(crate) async fn request_dump_snapshot_on_store_with_options(
+    store: &Store,
+    shard_id: u64,
+    shard_ver: u64,
+    start_ts: u64,
+    cache_validation: Option<(u64, u64)>,
+) -> (StatusCode, Bytes, bool) {
+    let mut uri = format!(
         "http://{}/kvengine/snapshot/{}?start_ts={}&shard_ver={}",
         &store.status_address, shard_id, start_ts, shard_ver,
-    ))
-    .unwrap();
+    );
+    if let Some((meta_seq, write_seq)) = cache_validation {
+        uri.push_str(&format!("&meta_seq={meta_seq}&write_seq={write_seq}"));
+    }
+    let uri = Uri::from_str(&uri).unwrap();
     let req = Request::get(uri).body(Body::empty()).unwrap();
     let client = hyper::Client::new();
     let resp: http::Response<Body> = client.request(req).await.unwrap();
-    assert!(
-        resp.status().is_success(),
-        "{:?}",
-        hyper::body::to_bytes(resp.into_body()).await.unwrap()
-    );
-    hyper::body::to_bytes(resp.into_body()).await.unwrap()
+    let status = resp.status();
+    let cache_supported = resp
+        .headers()
+        .get("x-cse-snapshot-cache-version")
+        .and_then(|value| value.to_str().ok())
+        == Some("1");
+    let body = hyper::body::to_bytes(resp.into_body()).await.unwrap();
+    (status, body, cache_supported)
 }
 
 pub(crate) fn new_security_config() -> SecurityConfig {
