@@ -73,7 +73,9 @@ use crate::{
     alloc_node_id_vec,
     native_backup::DummyStepReporter,
     new_security_config,
-    transaction::helper::{must_locked_with_properties, must_unlocked, must_written_with_properties},
+    transaction::helper::{
+        must_locked_with_properties, must_unlocked, must_written_with_properties,
+    },
     wait_for_keyspace_stats,
 };
 
