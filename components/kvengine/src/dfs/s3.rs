@@ -2416,6 +2416,7 @@ mod tests {
             "shard-db".to_string(),
             "prefix".to_string(),
             opts,
+            false,
         );
         let s3fs = S3Fs {
             core: Arc::new(core),
