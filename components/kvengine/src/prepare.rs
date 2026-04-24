@@ -1379,11 +1379,23 @@ fn validate_table_meta_off(tag: ShardTag, id: u64, fm: &FileMeta, data: Bytes) -
 }
 
 fn should_remove_corrupted_local_file(err: &Error) -> bool {
-    matches!(err, Error::TableError(TableError::InvalidChecksum(_)))
+    matches!(
+        err,
+        Error::TableError(
+            TableError::InvalidChecksum(_)
+                | TableError::InvalidMagicNumber
+                | TableError::InvalidFileSize,
+        )
+    )
 }
 
 fn should_remove_corrupted_schema_file(err: &TableError) -> bool {
-    matches!(err, TableError::InvalidChecksum(_))
+    matches!(
+        err,
+        TableError::InvalidChecksum(_)
+            | TableError::InvalidMagicNumber
+            | TableError::InvalidFileSize,
+    )
 }
 
 /// Remove a corrupted local cache file so the next load falls through to S3.
@@ -1740,10 +1752,16 @@ mod tests {
     }
 
     #[test]
-    fn test_should_remove_local_file_only_for_checksum_error() {
+    fn test_should_remove_local_file_only_for_corruption_errors() {
         let checksum_error =
             Error::TableError(TableError::InvalidChecksum("bad checksum".to_owned()));
         assert!(should_remove_corrupted_local_file(&checksum_error));
+
+        let magic_error = Error::TableError(TableError::InvalidMagicNumber);
+        assert!(should_remove_corrupted_local_file(&magic_error));
+
+        let file_size_error = Error::TableError(TableError::InvalidFileSize);
+        assert!(should_remove_corrupted_local_file(&file_size_error));
 
         let io_error = Error::TableError(TableError::Io("not a corruption error".to_owned()));
         assert!(!should_remove_corrupted_local_file(&io_error));
@@ -1753,9 +1771,15 @@ mod tests {
     }
 
     #[test]
-    fn test_should_remove_schema_file_only_for_checksum_error() {
+    fn test_should_remove_schema_file_only_for_corruption_errors() {
         let checksum_error = TableError::InvalidChecksum("schema checksum mismatch".to_owned());
         assert!(should_remove_corrupted_schema_file(&checksum_error));
+
+        let magic_error = TableError::InvalidMagicNumber;
+        assert!(should_remove_corrupted_schema_file(&magic_error));
+
+        let file_size_error = TableError::InvalidFileSize;
+        assert!(should_remove_corrupted_schema_file(&file_size_error));
 
         let io_error = TableError::Io("schema read io error".to_owned());
         assert!(!should_remove_corrupted_schema_file(&io_error));
