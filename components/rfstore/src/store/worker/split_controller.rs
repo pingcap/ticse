@@ -931,6 +931,7 @@ mod tests {
         sc.sample_key(b"", b"d", Position::Contained);
     }
 
+    #[cfg(feature = "failpoints")]
     fn gen_read_stats(region_id: u64, key_ranges: Vec<KeyRange>) -> ReadStats {
         let mut qps_stats = ReadStats::default();
         for key_range in &key_ranges {
@@ -1124,6 +1125,7 @@ mod tests {
         )
     }
 
+    #[cfg(feature = "failpoints")]
     fn check_split_key(mode: &[u8], qps_stats: Vec<ReadStats>, split_keys: Vec<&[u8]>) {
         let mode = String::from_utf8(Vec::from(mode)).unwrap();
         let mut hub = AutoSplitController::default();
@@ -1158,6 +1160,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "failpoints")]
     fn check_split_key_range(
         mode: &[u8],
         qps_stats: Vec<ReadStats>,
@@ -1206,6 +1209,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "failpoints")]
     fn gen_cpu_stats(
         region_id: u64,
         key_ranges: Vec<KeyRange>,
