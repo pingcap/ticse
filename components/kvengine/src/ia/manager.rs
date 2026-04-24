@@ -484,6 +484,11 @@ impl IaManagerCore {
         // InMem segment, so concurrent reads cannot accumulate unbounded Bytes
         // while waiting for S3-FIFO to move data into the main store.
         let memory_permit = self.acquire_remote_read_memory(ident).await?;
+        if deadline.is_some_and(|d| d.check().is_err()) {
+            return Err(Error::DeadlineExceeded(format!(
+                "acquire remote read memory timeout: {ident}"
+            )));
+        }
         let dfs = dfs.unwrap_or_else(|| self.fs.deref());
 
         let opts = dfs::Options::default()
