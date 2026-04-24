@@ -10,8 +10,8 @@ use tikv_util::{info, sys::SysQuota, warn};
 use crate::{
     metrics::{keyspace_label, CPU_USAGE_MONITOR_GLOBAL, CPU_USAGE_MONITOR_KEYSPACE},
     usage::{KeyspaceInstantUsages, Usages},
-    Config, CpuThrottleConfig, ReadLimiter, ResourceEvent, Severity, SeverityThreshold,
-    ACTIVE_KEYSPACE_READ_BYTES,
+    Config, CpuThrottleConfig, CpuType, ReadLimiter, ResourceEvent, ResourceType, Severity,
+    SeverityThreshold, ACTIVE_KEYSPACE_READ_BYTES,
 };
 
 #[async_trait::async_trait]
@@ -199,7 +199,6 @@ impl ReadSubscriberData {
                 }
             }
             Usages::Keyspace { usages } => {
-                self.usages = usages.clone();
                 if self.config.debug {
                     info!(
                         "read subscriber on_usages Keyspace {:?} {:?} cpu_severity {:?}",
@@ -209,147 +208,145 @@ impl ReadSubscriberData {
                     );
                 }
 
-                // Update CPU throttle manager with keyspace CPU ratios
-                if let Some(ref manager) = self.cpu_throttle_manager {
-                    let mut keyspace_ratios = std::collections::HashMap::new();
-
-                    // Calculate CPU ratio for each keyspace
-                    // Note: usages already contains CPU time data
-                    for (keyspace_id, keyspace_usage) in &usages.usages {
-                        let keyspace_cpu_time = keyspace_usage.cpu_time();
-                        let keyspace_cpu_ratio = if self.max_cpu_time > 0.0 {
-                            keyspace_cpu_time / self.max_cpu_time
-                        } else {
-                            0.0
-                        };
-
-                        // Warn if keyspace CPU ratio exceeds 1.0
-                        if keyspace_cpu_ratio > 1.0 {
-                            tikv_util::warn!(
-                                "Keyspace CPU ratio exceeded 1.0";
-                                "keyspace_id" => keyspace_id,
-                                "cpu_time" => keyspace_cpu_time,
-                                "max_cpu_time" => self.max_cpu_time,
-                                "ratio" => keyspace_cpu_ratio,
-                            );
-                        }
-
-                        keyspace_ratios.insert(*keyspace_id, keyspace_cpu_ratio);
-
-                        // Update CPU usage gauge metric for this keyspace
-                        let keyspace_label = keyspace_label(*keyspace_id);
-                        CPU_USAGE_MONITOR_KEYSPACE
-                            .with_label_values(&[keyspace_label.as_ref()])
-                            .set(keyspace_cpu_ratio);
-                    }
-
-                    // Use the actual global CPU ratio we saved from Global event
-                    // instead of using severity thresholds as a proxy
-                    manager.update_usage(self.global_cpu_ratio, keyspace_ratios);
-                    manager.adjust_refill_rates();
-                }
-
-                // Skip qps/bytes limiter if disabled
-                if !self.config.enable_qps_bytes_limiter {
-                    return;
-                }
-
-                if !self.cpu_severity.is_abnormal() || self.usages.total() == 0 {
-                    return;
-                }
-
-                let bytes_usage = usages.bytes();
-                let heavy_usage = bytes_usage / 100;
-                let mut keyspace_usages = usages
-                    .usages
-                    .iter()
-                    .map(|(keyspace_id, usages)| (*keyspace_id, usages.bytes(), usages.qps()))
-                    .clone()
-                    .collect::<Vec<(u32, u64, usize)>>();
-                keyspace_usages.retain(|(_, bytes, _)| *bytes > heavy_usage);
-                keyspace_usages.sort_by(|a, b| b.1.cmp(&a.1).then(b.2.cmp(&a.2)));
-                let max_read_bytes = self.max_read_bytes.max(bytes_usage) as f64;
-                let active_quota_read_bytes =
-                    (max_read_bytes * self.config.active_quota_ratio) as u64;
-                let min_read_bytes_quota = (max_read_bytes * self.config.min_quota_ratio) as u64;
-                let mut active_bytes = 0u64;
-                let mut active_pos = 0usize;
-                for (keyspace_id, bytes, _) in keyspace_usages.iter() {
-                    let keyspace_label = keyspace_label(*keyspace_id);
-                    ACTIVE_KEYSPACE_READ_BYTES
-                        .with_label_values(&[keyspace_label.as_ref()])
-                        .inc_by(*bytes);
-                    active_bytes += *bytes;
-                    active_pos += 1;
-                    if active_bytes > active_quota_read_bytes {
-                        break;
-                    }
-                }
-                info!(
-                    "read subscriber active read quota, active_bytes:{} active_pos:{}",
-                    active_bytes, active_pos
-                );
-                let now = Instant::now();
-                let factor = match self.cpu_severity {
-                    Severity::Normal => {
-                        return;
-                    }
-                    Severity::Stressed => {
-                        let factor = 1.1 * self.config.severity_stressed_factor;
-                        if keyspace_usages.is_empty() {
-                            return;
-                        }
-                        let (keyspace_id, _, qps) = keyspace_usages[0];
-                        self.read_limiter.update_limit(
-                            keyspace_id,
-                            Some(qps as f64 * factor),
-                            Some(f64::INFINITY),
-                            now,
-                        );
-                        info!(
-                            "read subscriber active read quota, keyspace_id: {}, qps: {}",
-                            keyspace_id, qps
-                        );
-                        return;
-                    }
-                    Severity::Critical => 0.9 * self.config.severity_critical_factor,
-                    Severity::Exhausted => 0.5 * self.config.severity_exhausted_factor,
-                };
-
-                // Guard against divide by zero: if no active keyspaces, return early
-                if active_pos == 0 {
-                    info!(
-                        "read subscriber: no active keyspaces found for quota distribution";
-                        "cpu_severity" => ?self.cpu_severity,
-                    );
-                    return;
-                }
-
-                let keyspace_read_bytes_quota = active_bytes / active_pos as u64;
-                let window_secs = self.config.window_size.as_secs_f64();
-                for (idx, (keyspace_id, bytes, qps)) in keyspace_usages.iter().enumerate() {
-                    if idx > active_pos {
-                        break;
-                    }
-                    let mut target_bytes = (*bytes as f64 * self.config.smoothing_factor
-                        + keyspace_read_bytes_quota as f64 * (1.0 - self.config.smoothing_factor))
-                        / window_secs;
-                    let qps = *qps as f64 * factor;
-                    target_bytes =
-                        target_bytes.max(min_read_bytes_quota as f64 / window_secs) * factor;
-                    info!(
-                        "read subscriber active read quota, keyspace_id: {}, qps: {}, target_bytes: {}",
-                        keyspace_id, qps, target_bytes
-                    );
-                    self.read_limiter.update_limit(
-                        *keyspace_id,
-                        Some(qps),
-                        Some(target_bytes),
-                        now,
-                    );
+                match usages.resource_type {
+                    ResourceType::Cpu {
+                        cpu_type: CpuType::UnifiedReadPool,
+                    } => self.on_keyspace_cpu_usages(usages),
+                    ResourceType::Read => self.on_keyspace_read_usages(usages),
+                    _ => {}
                 }
             }
         };
+    }
+
+    fn on_keyspace_cpu_usages(&mut self, usages: &KeyspaceInstantUsages) {
+        if let Some(ref manager) = self.cpu_throttle_manager {
+            let mut keyspace_ratios = std::collections::HashMap::new();
+
+            for (keyspace_id, keyspace_usage) in &usages.usages {
+                let keyspace_cpu_time = keyspace_usage.cpu_time();
+                let keyspace_cpu_ratio = if self.max_cpu_time > 0.0 {
+                    keyspace_cpu_time / self.max_cpu_time
+                } else {
+                    0.0
+                };
+
+                if keyspace_cpu_ratio > 1.0 {
+                    tikv_util::warn!(
+                        "Keyspace CPU ratio exceeded 1.0";
+                        "keyspace_id" => keyspace_id,
+                        "cpu_time" => keyspace_cpu_time,
+                        "max_cpu_time" => self.max_cpu_time,
+                        "ratio" => keyspace_cpu_ratio,
+                    );
+                }
+
+                keyspace_ratios.insert(*keyspace_id, keyspace_cpu_ratio);
+
+                let keyspace_label = keyspace_label(*keyspace_id);
+                CPU_USAGE_MONITOR_KEYSPACE
+                    .with_label_values(&[keyspace_label.as_ref()])
+                    .set(keyspace_cpu_ratio);
+            }
+
+            manager.update_usage(self.global_cpu_ratio, keyspace_ratios);
+            manager.adjust_refill_rates();
+        }
+    }
+
+    fn on_keyspace_read_usages(&mut self, usages: &KeyspaceInstantUsages) {
+        self.usages = usages.clone();
+
+        if !self.config.enable_qps_bytes_limiter {
+            return;
+        }
+
+        if !self.cpu_severity.is_abnormal() || usages.total() == 0 {
+            return;
+        }
+
+        let bytes_usage = usages.bytes();
+        let heavy_usage = bytes_usage / 100;
+        let mut keyspace_usages = usages
+            .usages
+            .iter()
+            .map(|(keyspace_id, usages)| (*keyspace_id, usages.bytes(), usages.qps()))
+            .collect::<Vec<(u32, u64, usize)>>();
+        keyspace_usages.retain(|(_, bytes, _)| *bytes > heavy_usage);
+        keyspace_usages.sort_by(|a, b| b.1.cmp(&a.1).then(b.2.cmp(&a.2)));
+        let max_read_bytes = self.max_read_bytes.max(bytes_usage) as f64;
+        let active_quota_read_bytes = (max_read_bytes * self.config.active_quota_ratio) as u64;
+        let min_read_bytes_quota = (max_read_bytes * self.config.min_quota_ratio) as u64;
+        let mut active_bytes = 0u64;
+        let mut active_pos = 0usize;
+        for (keyspace_id, bytes, _) in keyspace_usages.iter() {
+            let keyspace_label = keyspace_label(*keyspace_id);
+            ACTIVE_KEYSPACE_READ_BYTES
+                .with_label_values(&[keyspace_label.as_ref()])
+                .inc_by(*bytes);
+            active_bytes += *bytes;
+            active_pos += 1;
+            if active_bytes > active_quota_read_bytes {
+                break;
+            }
+        }
+        info!(
+            "read subscriber active read quota, active_bytes:{} active_pos:{}",
+            active_bytes, active_pos
+        );
+        let now = Instant::now();
+        let factor = match self.cpu_severity {
+            Severity::Normal => {
+                return;
+            }
+            Severity::Stressed => {
+                let factor = 1.1 * self.config.severity_stressed_factor;
+                if keyspace_usages.is_empty() {
+                    return;
+                }
+                let (keyspace_id, _, qps) = keyspace_usages[0];
+                self.read_limiter.update_limit(
+                    keyspace_id,
+                    Some(qps as f64 * factor),
+                    Some(f64::INFINITY),
+                    now,
+                );
+                info!(
+                    "read subscriber active read quota, keyspace_id: {}, qps: {}",
+                    keyspace_id, qps
+                );
+                return;
+            }
+            Severity::Critical => 0.9 * self.config.severity_critical_factor,
+            Severity::Exhausted => 0.5 * self.config.severity_exhausted_factor,
+        };
+
+        if active_pos == 0 {
+            info!(
+                "read subscriber: no active keyspaces found for quota distribution";
+                "cpu_severity" => ?self.cpu_severity,
+            );
+            return;
+        }
+
+        let keyspace_read_bytes_quota = active_bytes / active_pos as u64;
+        let window_secs = self.config.window_size.as_secs_f64();
+        for (idx, (keyspace_id, bytes, qps)) in keyspace_usages.iter().enumerate() {
+            if idx >= active_pos {
+                break;
+            }
+            let mut target_bytes = (*bytes as f64 * self.config.smoothing_factor
+                + keyspace_read_bytes_quota as f64 * (1.0 - self.config.smoothing_factor))
+                / window_secs;
+            let qps = *qps as f64 * factor;
+            target_bytes = target_bytes.max(min_read_bytes_quota as f64 / window_secs) * factor;
+            info!(
+                "read subscriber active read quota, keyspace_id: {}, qps: {}, target_bytes: {}",
+                keyspace_id, qps, target_bytes
+            );
+            self.read_limiter
+                .update_limit(*keyspace_id, Some(qps), Some(target_bytes), now);
+        }
     }
 }
 
@@ -396,5 +393,169 @@ impl ResourceSubscriber for ReadSubscriber {
             ResourceEvent::UpdateConfig(config) => self.update_config(config),
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{collections::HashMap, sync::Arc, time::Duration};
+
+    use tikv_util::config::ReadableDuration;
+
+    use super::*;
+    use crate::{
+        metrics::CPU_THROTTLE_KEYSPACE_REFILL_RATE,
+        usage::{InstantUsage, InstantUsages},
+        CpuThrottleManager, ResourceValue,
+    };
+
+    fn build_keyspace_usages(
+        resource_type: ResourceType,
+        keyspace_id: u32,
+        usage: ResourceValue,
+    ) -> Usages {
+        Usages::Keyspace {
+            usages: KeyspaceInstantUsages {
+                resource_type,
+                usages: vec![(
+                    keyspace_id,
+                    InstantUsages {
+                        usages: vec![InstantUsage {
+                            instant: Instant::now(),
+                            usage,
+                        }],
+                    },
+                )],
+            },
+        }
+    }
+
+    #[test]
+    fn test_read_usages_do_not_clear_keyspace_cpu_ratio() {
+        let keyspace_id = 991001;
+        let keyspace_label = keyspace_label(keyspace_id);
+        let keyspace_label = keyspace_label.as_ref();
+        CPU_USAGE_MONITOR_KEYSPACE
+            .with_label_values(&[keyspace_label])
+            .set(0.0);
+        CPU_THROTTLE_KEYSPACE_REFILL_RATE
+            .with_label_values(&[keyspace_label])
+            .set(0);
+
+        let mut config = Config::default();
+        config.window_size = ReadableDuration(Duration::from_secs(1));
+        config.max_read_cpu_ratio = 1.0;
+        config.enable_qps_bytes_limiter = false;
+
+        let read_limiter = ReadLimiter::new(config.clone());
+        let mut data = ReadSubscriberData::new(read_limiter, config);
+
+        let mut cpu_throttle_config = CpuThrottleConfig::default();
+        cpu_throttle_config.enable_dynamic_adjustment = true;
+        cpu_throttle_config.high_watermark = 0.8;
+        cpu_throttle_config.low_watermark = 0.5;
+
+        let mut keyspace_cpu_us = HashMap::new();
+        keyspace_cpu_us.insert(keyspace_id, 100_000);
+        let manager = Arc::new(CpuThrottleManager::new(
+            cpu_throttle_config,
+            200_000,
+            keyspace_cpu_us,
+        ));
+        data.set_cpu_throttle_manager(manager);
+
+        let expected_ratio = 0.45;
+        let cpu_time = data.max_cpu_time * expected_ratio;
+        let cpu_usages = build_keyspace_usages(
+            ResourceType::Cpu {
+                cpu_type: CpuType::UnifiedReadPool,
+            },
+            keyspace_id,
+            ResourceValue::CpuTime { value: cpu_time },
+        );
+        data.on_usages(&cpu_usages);
+
+        let ratio_after_cpu = CPU_USAGE_MONITOR_KEYSPACE
+            .with_label_values(&[keyspace_label])
+            .get();
+        assert!(
+            (ratio_after_cpu - expected_ratio).abs() < 1e-6,
+            "expected ratio {expected_ratio}, got {ratio_after_cpu}"
+        );
+        let refill_after_cpu = CPU_THROTTLE_KEYSPACE_REFILL_RATE
+            .with_label_values(&[keyspace_label])
+            .get();
+        assert!(
+            refill_after_cpu > 0 && refill_after_cpu < 100_000,
+            "expected refill rate to be adjusted below base rate, got {refill_after_cpu}"
+        );
+
+        let read_usages = build_keyspace_usages(
+            ResourceType::Read,
+            keyspace_id,
+            ResourceValue::Bytes { value: 4096 },
+        );
+        data.on_usages(&read_usages);
+
+        let ratio_after_read = CPU_USAGE_MONITOR_KEYSPACE
+            .with_label_values(&[keyspace_label])
+            .get();
+        assert!(
+            (ratio_after_read - expected_ratio).abs() < 1e-6,
+            "expected read usages not to clear cpu ratio, got {ratio_after_read}"
+        );
+        assert_eq!(data.usages.bytes(), 4096);
+        assert_eq!(
+            CPU_THROTTLE_KEYSPACE_REFILL_RATE
+                .with_label_values(&[keyspace_label])
+                .get(),
+            refill_after_cpu
+        );
+    }
+
+    #[test]
+    fn test_read_usages_only_update_active_keyspaces() {
+        let active_keyspace_id = 991011;
+        let inactive_keyspace_id = 991012;
+
+        let mut config = Config::default();
+        config.enabled = true;
+        config.window_size = ReadableDuration(Duration::from_secs(1));
+
+        let read_limiter = ReadLimiter::new(config.clone());
+        let mut data = ReadSubscriberData::new(read_limiter.clone(), config);
+        data.cpu_severity = Severity::Critical;
+        data.max_read_bytes = 100;
+
+        let read_usages = Usages::Keyspace {
+            usages: KeyspaceInstantUsages {
+                resource_type: ResourceType::Read,
+                usages: vec![
+                    (
+                        active_keyspace_id,
+                        InstantUsages {
+                            usages: vec![InstantUsage {
+                                instant: Instant::now(),
+                                usage: ResourceValue::Bytes { value: 81 },
+                            }],
+                        },
+                    ),
+                    (
+                        inactive_keyspace_id,
+                        InstantUsages {
+                            usages: vec![InstantUsage {
+                                instant: Instant::now(),
+                                usage: ResourceValue::Bytes { value: 19 },
+                            }],
+                        },
+                    ),
+                ],
+            },
+        };
+
+        data.on_usages(&read_usages);
+
+        assert!(read_limiter.get_limiter(active_keyspace_id).is_some());
+        assert!(read_limiter.get_limiter(inactive_keyspace_id).is_none());
     }
 }
