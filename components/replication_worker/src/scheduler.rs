@@ -8,7 +8,7 @@ use hyper::{Body, Method, Request, Response, Result, StatusCode, Uri};
 use merged_engine::ForceStop;
 use security::HttpClient;
 use serde::{Deserialize, Serialize};
-use tikv_util::{box_err, future::paired_future_callback, info};
+use tikv_util::{box_err, error, future::paired_future_callback, info};
 
 use crate::{CdcMsg, Error, UnsafeRecoverClearTarget};
 
@@ -496,7 +496,28 @@ impl ReplicationScheduler {
             dry_run,
             cb,
         });
-        match fut.await.unwrap() {
+        let res = match fut.await {
+            Ok(res) => res,
+            Err(err) => {
+                error!(
+                    "unsafe recover clear response callback dropped";
+                    "target" => ?target,
+                    "dry_run" => dry_run,
+                    "err" => ?err,
+                );
+                return unsafe_recover_clear_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    dry_run,
+                    false,
+                    None,
+                    Some(
+                        "replication worker unavailable while handling unsafe recover clear"
+                            .to_string(),
+                    ),
+                );
+            }
+        };
+        match res {
             Ok(region_ids) => {
                 unsafe_recover_clear_response(StatusCode::OK, dry_run, true, Some(region_ids), None)
             }
