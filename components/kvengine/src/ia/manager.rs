@@ -28,13 +28,14 @@ use crate::{
     ia::{
         queue::S3FifoHandle,
         types::{
-            FILE_SEGMENT_DATA_IN_MEMORY, FileSegmentData, FileSegmentIdent, FileSegmentPosition,
-            GuardMap, LocalSegmentMap, SegmentHandle, TableMetaInfo,
+            FileSegmentData, FileSegmentIdent, FileSegmentPosition, GuardMap, LocalSegmentMap,
+            SegmentHandle, TableMetaInfo,
         },
         util::{LocalStore, new_local_store},
     },
     metrics::{
-        ENGINE_IA_MAIN_QUEUE_CAPACITY, ENGINE_IA_READ_SEGMENT_CACHE_MISS,
+        ENGINE_IA_MAIN_QUEUE_CAPACITY, ENGINE_IA_MANAGER_SEGMENTS_MEMORY_CAPACITY,
+        ENGINE_IA_MANAGER_SEGMENTS_MEMORY_WAIT_DURATION, ENGINE_IA_READ_SEGMENT_CACHE_MISS,
         ENGINE_IA_READ_SEGMENT_DURATION_HISTOGRAM, ENGINE_IA_SMALL_QUEUE_CAPACITY,
     },
     table::{Error, Result, file::FdCache},
@@ -211,6 +212,11 @@ impl IaManager {
         );
 
         let dfs_concurrency = Arc::new(Semaphore::new(opts.dfs_concurrency));
+        let local_segment_memory_cap = IaManagerCore::calc_local_segment_memory_cap(&opts);
+        assert!(local_segment_memory_cap > 0);
+        assert!(local_segment_memory_cap as usize <= Semaphore::MAX_PERMITS);
+        let local_segment_memory_limiter =
+            Arc::new(Semaphore::new(local_segment_memory_cap as usize));
 
         let core = Arc::new(IaManagerCore {
             opts,
@@ -226,6 +232,8 @@ impl IaManager {
             fifo,
             dfs_concurrency,
             dfs_keyspace_concurrency: Default::default(),
+            local_segment_memory_limiter,
+            local_segment_memory_cap,
             last_persist_manifest_time: AtomicI64::new(Instant::now_coarse().second()),
             sync_read_counter: Arc::new(()),
         });
@@ -254,6 +262,8 @@ pub struct IaManagerCore {
 
     dfs_concurrency: Arc<Semaphore>,
     dfs_keyspace_concurrency: Arc<DashMap<u32 /* keyspace_id */, Arc<Semaphore>>>,
+    local_segment_memory_limiter: Arc<Semaphore>,
+    local_segment_memory_cap: i64,
 
     last_persist_manifest_time: AtomicI64,
 
@@ -300,6 +310,7 @@ impl IaManagerCore {
 
         ENGINE_IA_MAIN_QUEUE_CAPACITY.set(self.main_queue_cap.load(Ordering::Relaxed));
         ENGINE_IA_SMALL_QUEUE_CAPACITY.set(self.small_queue_cap.load(Ordering::Relaxed));
+        ENGINE_IA_MANAGER_SEGMENTS_MEMORY_CAPACITY.set(self.local_segment_memory_cap);
 
         Ok(())
     }
@@ -370,11 +381,13 @@ impl IaManagerCore {
                 return Ok(());
             }
 
-            let data = self
+            let (data, memory_permit) = self
                 .read_segment_from_remote(ident, ftype, keyspace_id, deadline, dfs)
                 .await?;
-            self.segments
-                .set_segment_data(ident, FileSegmentData::InMem(data.clone()));
+            self.segments.set_segment_data(
+                ident,
+                FileSegmentData::in_memory(data.clone(), memory_permit),
+            );
 
             self.loading_segments.remove(&ident);
 
@@ -395,13 +408,18 @@ impl IaManagerCore {
         keyspace_id: Option<u32>,
         deadline: Option<Deadline>,
         dfs: Option<&dyn Dfs>,
-    ) -> Result<Bytes> {
+    ) -> Result<(Bytes, OwnedSemaphorePermit)> {
         let _permit = self.acquire_concurrency_permit(keyspace_id).await;
         if deadline.is_some_and(|d| d.check().is_err()) {
             return Err(Error::DeadlineExceeded(format!(
                 "acquire concurrency permit timeout: {ident}"
             )));
         }
+
+        // Reserve memory before remote IO starts. The permit is moved into the
+        // InMem segment, so concurrent reads cannot accumulate unbounded Bytes
+        // while waiting for S3-FIFO to move data into the main store.
+        let memory_permit = self.acquire_remote_read_memory(ident).await?;
         let dfs = dfs.unwrap_or_else(|| self.fs.deref());
 
         let opts = dfs::Options::default()
@@ -409,7 +427,53 @@ impl IaManagerCore {
             .with_start_off(ident.start_off)
             .with_end_off(ident.end_off);
         let _enter = dfs.get_runtime().enter();
-        Ok(dfs.read_file(ident.file_id, opts).await?)
+        let data = dfs.read_file(ident.file_id, opts).await?;
+        Ok((data, memory_permit))
+    }
+
+    async fn acquire_remote_read_memory(
+        &self,
+        ident: FileSegmentIdent,
+    ) -> Result<OwnedSemaphorePermit> {
+        let segment_bytes = ident.size();
+        let permits = self.local_segment_memory_permits_for_bytes(segment_bytes)?;
+
+        let wait_start = Instant::now_coarse();
+        let permit = self
+            .local_segment_memory_limiter
+            .clone()
+            .acquire_many_owned(permits)
+            .await
+            .map_err(|err| Error::IaMgr(format!("IA segment memory limiter closed: {err:?}")))?;
+
+        ENGINE_IA_MANAGER_SEGMENTS_MEMORY_WAIT_DURATION
+            .observe(wait_start.saturating_elapsed().as_secs_f64());
+        Ok(permit)
+    }
+
+    fn calc_local_segment_memory_cap(opts: &IaManagerOptions) -> i64 {
+        // Small-queue entries are memory-backed. Add one fixed concurrency
+        // window for segments that have been fetched from remote but have not
+        // yet reached the S3-FIFO main queue or been evicted.
+        opts.small_queue.cap + opts.segment_size * opts.dfs_concurrency as i64
+    }
+
+    fn local_segment_memory_permits_for_bytes(&self, bytes: u64) -> Result<u32> {
+        if bytes > self.local_segment_memory_cap as u64 {
+            return Err(Error::IaMgr(format!(
+                "IA segment exceeds memory admission cap: size: {bytes}, cap: {}",
+                self.local_segment_memory_cap
+            )));
+        }
+
+        // Tokio supports a u32 number of permits per acquire_many_owned call.
+        // Keep the error explicit if a single segment is unexpectedly huge.
+        if bytes > u32::MAX as u64 {
+            return Err(Error::IaMgr(format!(
+                "IA segment is too large for memory admission: {bytes} bytes"
+            )));
+        }
+        Ok(bytes as u32)
     }
 
     fn read_segment_from_cache(
@@ -420,7 +484,7 @@ impl IaManagerCore {
         let segment_data = try_some!(self.segments.get_segment(ident));
         let res = match &segment_data {
             FileSegmentData::InMem(data) => {
-                read_at.read_from_segment_bytes(ident, data);
+                read_at.read_from_segment_bytes(ident, data.bytes());
                 Some(())
             }
             FileSegmentData::InStore => self.read_segment_from_local_store(ident, read_at)?,
@@ -722,29 +786,7 @@ impl SegmentDataContext {
         &self,
         ident: FileSegmentIdent,
     ) -> std::result::Result<(), Option<FileSegmentData>> {
-        self.compare_and_set_segment_data(
-            ident,
-            &FILE_SEGMENT_DATA_IN_MEMORY,
-            Some(FileSegmentData::InStore),
-        )
-    }
-
-    fn is_pos_match(m: &FileSegmentData, n: &FileSegmentData) -> bool {
-        matches!(
-            (m, n),
-            (FileSegmentData::InMem(_), FileSegmentData::InMem(_))
-                | (FileSegmentData::InStore, FileSegmentData::InStore)
-        )
-    }
-
-    fn compare_and_set_segment_data(
-        &self,
-        ident: FileSegmentIdent,
-        expected: &FileSegmentData,
-        segment_data: Option<FileSegmentData>,
-    ) -> std::result::Result<(), Option<FileSegmentData>> {
-        self.segments
-            .compare_and_set(ident, expected, segment_data, Self::is_pos_match)
+        self.segments.set_segment_data_from_mem_to_store(ident)
     }
 
     #[inline]
@@ -838,6 +880,10 @@ impl Manifest {
 #[cfg_attr(feature = "testexport", allow(unused))]
 pub mod tests {
     use super::*;
+    use crate::{
+        dfs::{InMemFs, Options},
+        ia::util::{IaCapacity, IaManagerOptionsBuilder},
+    };
 
     #[test]
     fn test_manifest() {
@@ -854,5 +900,126 @@ pub mod tests {
 
         let manifest1 = Manifest::read_from_path(dir.path()).unwrap().unwrap();
         assert_eq!(manifest1, manifest);
+    }
+
+    #[test]
+    fn test_remote_read_waits_for_local_segment_map_memory_budget() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let fs = Arc::new(InMemFs::new());
+        runtime
+            .block_on(fs.create(
+                1,
+                Bytes::from(vec![1; 10]),
+                Options::default().with_type(FileType::Sst),
+            ))
+            .unwrap();
+
+        let options = IaManagerOptionsBuilder::default()
+            .capacity(IaCapacity::Manual {
+                small_queue: QueueOptions {
+                    paths: vec![],
+                    cap: 10,
+                },
+                main_queue: QueueOptions {
+                    paths: vec![],
+                    cap: 100,
+                },
+            })
+            .segment_size(10)
+            .dfs_concurrency(1, 1)
+            .build()
+            .unwrap();
+        let mgr = IaManager::new(options, fs, None, runtime.into()).unwrap();
+
+        // The admission cap is small_queue_cap + segment_size * dfs_concurrency = 20.
+        // Filling it forces the next remote read to wait until memory is released.
+        let cached_ident = FileSegmentIdent::new(2, 0, 20);
+        let cached_permit = mgr
+            .core
+            .local_segment_memory_limiter
+            .clone()
+            .try_acquire_many_owned(20)
+            .unwrap();
+        mgr.core.segments.set_segment_data(
+            cached_ident,
+            FileSegmentData::in_memory(Bytes::from(vec![2; 20]), cached_permit),
+        );
+
+        let remote_ident = FileSegmentIdent::new(1, 0, 10);
+        let mgr_for_read = mgr.clone();
+        let (read_tx, read_rx) = std::sync::mpsc::channel();
+        let read_handle = mgr.runtime_handle().spawn(async move {
+            let mut buf = [0; 10];
+            let mut read_at = ReadAt::new(&mut buf, 0, false);
+            mgr_for_read
+                .read_segment(remote_ident, FileType::Sst, None, None, &mut read_at, None)
+                .await
+                .unwrap();
+            read_tx.send(buf).unwrap();
+        });
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(matches!(
+            read_rx.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        ));
+
+        mgr.core.segments.remove(cached_ident);
+        let buf = read_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        mgr.runtime_handle().block_on(read_handle).unwrap();
+        assert_eq!(buf, [1; 10]);
+    }
+
+    #[test]
+    fn test_local_segment_map_memory_budget_uses_configured_small_cap() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let fs = Arc::new(InMemFs::new());
+        let options = IaManagerOptionsBuilder::default()
+            .capacity(IaCapacity::Manual {
+                small_queue: QueueOptions {
+                    paths: vec![],
+                    cap: 100,
+                },
+                main_queue: QueueOptions {
+                    paths: vec![],
+                    cap: 1000,
+                },
+            })
+            .segment_size(1)
+            .dfs_concurrency(1, 1)
+            .dynamic_capacity(true)
+            .build()
+            .unwrap();
+        let mgr = IaManager::new(options, fs, None, runtime.into()).unwrap();
+
+        // Memory admission uses the configured small cap, not the dynamic runtime cap.
+        assert_eq!(mgr.core.local_segment_memory_cap, 101);
+        assert_eq!(
+            mgr.core.local_segment_memory_limiter.available_permits(),
+            101
+        );
+
+        mgr.core.adjust_queue_cap(1000);
+        assert_eq!(mgr.core.small_queue_cap.load(Ordering::Relaxed), 100);
+        assert_eq!(mgr.core.local_segment_memory_cap, 101);
+        assert_eq!(
+            mgr.core.local_segment_memory_limiter.available_permits(),
+            101
+        );
+
+        mgr.core.adjust_queue_cap(256);
+        assert_eq!(mgr.core.small_queue_cap.load(Ordering::Relaxed), 64);
+        assert_eq!(mgr.core.local_segment_memory_cap, 101);
+        assert_eq!(
+            mgr.core.local_segment_memory_limiter.available_permits(),
+            101
+        );
     }
 }
