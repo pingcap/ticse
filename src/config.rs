@@ -17,6 +17,7 @@ use std::{
     sync::{Arc, RwLock},
 };
 
+use causal_ts::Config as CausalTsConfig;
 use engine_rocks::{
     RaftDbLogger, RocksCfOptions, RocksDbOptions, RocksTitanDbOptions, RocksdbLogger,
     config::{self as rocks_config, BlobRunMode, CompressionType, LogLevel as RocksLogLevel},
@@ -2661,6 +2662,9 @@ pub struct TikvConfig {
     #[online_config(submodule)]
     pub cdc: CdcConfig,
 
+    #[online_config(skip)]
+    pub causal_ts: CausalTsConfig,
+
     // TODO: resolved_ts is not supported in next-gen.
     #[online_config(submodule)]
     pub resolved_ts: ResolvedTsConfig,
@@ -2721,6 +2725,7 @@ impl Default for TikvConfig {
             split: SplitConfig::default(),
             cdc: CdcConfig::default(),
             resolved_ts: ResolvedTsConfig::default(),
+            causal_ts: CausalTsConfig::default(),
             resource_metering: ResourceMeteringConfig::default(),
             backup_stream: BackupStreamConfig::default(),
             dfs: DFSConfig::default(),

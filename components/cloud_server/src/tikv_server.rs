@@ -411,13 +411,12 @@ impl TikvServer {
         let mut causal_ts_provider = None;
         // Currently, casual ts is only used in cdc.
         if config.cdc.enable && config.storage.api_version() == ApiVersion::V2 {
-            let causal_ts_cfg = causal_ts::Config::default();
             let tso = block_on(causal_ts::BatchTsoProvider::new_opt(
                 pd_client.clone(),
-                causal_ts_cfg.renew_interval.0,
-                causal_ts_cfg.alloc_ahead_buffer.0,
-                causal_ts_cfg.renew_batch_min_size,
-                causal_ts_cfg.renew_batch_max_size,
+                config.causal_ts.renew_interval.0,
+                config.causal_ts.alloc_ahead_buffer.0,
+                config.causal_ts.renew_batch_min_size,
+                config.causal_ts.renew_batch_max_size,
             ));
             if let Err(e) = tso {
                 fatal!("Causal timestamp provider initialize failed: {:?}", e);
