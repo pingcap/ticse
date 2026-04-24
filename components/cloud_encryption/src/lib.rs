@@ -418,14 +418,7 @@ impl MasterKeyConfig {
                 Ok((master_key, master_key_ciphertext))
             }
             Ok(KmsVendor::Aliyun) => {
-                let key_pair =
-                    aliyun::generate_data_key(&self.key_id, &self.region, &self.encryption_context)
-                        .await
-                        .map_err(|e| cloud::Error::KmsError(KmsError::Other(Box::new(e))))?;
-                let master_key = MasterKey::new(key_pair.plaintext.as_slice());
-                let master_key_ciphertext =
-                    cloud::EncryptedKey::new(key_pair.encrypted.into_inner()).unwrap();
-                Ok((master_key, master_key_ciphertext))
+                Err(EncryptionKeyError::UnsupportedVendor(self.vendor.clone()))
             }
             Ok(KmsVendor::Test) => {
                 let mut master_key = self.key_id.as_bytes().to_vec();

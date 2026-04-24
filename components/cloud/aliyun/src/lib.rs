@@ -5,7 +5,6 @@ use std::{collections::BTreeMap, fs, sync::Arc, time::Duration};
 use async_trait::async_trait;
 use aws::ActiveRefreshingProvider;
 use chrono::{DateTime, Utc};
-use cloud::kms::{DataKeyPair, EncryptedKey, PlainKey};
 use crypto::{hmac::Hmac, mac::Mac, sha1::Sha1};
 use hyper::{client::HttpConnector, header::HeaderValue, Body, Client, Method, Request};
 use hyper_tls::HttpsConnector;
@@ -395,68 +394,6 @@ pub fn new_credential_provider() -> Result<ActiveRefreshingProvider, Credentials
 }
 
 const ALIYUN_KMS_VERSION: &str = "2016-01-20";
-const ALIYUN_KMS_DATA_KEY_SPEC: &str = "AES_256";
-
-#[derive(Serialize, Deserialize, Default, Debug)]
-#[serde(rename_all = "PascalCase")]
-struct GenerateDataKeyResponse {
-    ciphertext_blob: String,
-    plaintext: String,
-}
-
-pub async fn generate_data_key(
-    key_id: &str,
-    region: &str,
-    encryption_context: &BTreeMap<String, String>,
-) -> Result<DataKeyPair, CredentialsError> {
-    let credential_provider = new_credential_provider()?;
-    let cred = credential_provider.credentials().await?;
-    let resp = generate_data_key_with_credential(key_id, &cred, region, encryption_context).await?;
-    let plaintext_key = base64::decode(resp.plaintext)
-        .map_err(|e| CredentialsError::new(format!("failed to decode plaintext base64: {e}")))?;
-    let ciphertext_key = base64::decode(resp.ciphertext_blob)
-        .map_err(|e| CredentialsError::new(format!("failed to decode ciphertext base64: {e}")))?;
-    Ok(DataKeyPair {
-        encrypted: EncryptedKey::new(ciphertext_key)
-            .map_err(|e| CredentialsError::new(format!("invalid ciphertext key: {e}")))?,
-        plaintext: PlainKey::new(plaintext_key)
-            .map_err(|e| CredentialsError::new(format!("invalid plaintext key: {e}")))?,
-    })
-}
-
-async fn generate_data_key_with_credential(
-    key_id: &str,
-    cred: &AwsCredentials,
-    region: &str,
-    encryption_context: &BTreeMap<String, String>,
-) -> Result<GenerateDataKeyResponse, CredentialsError> {
-    let mut params = vec![
-        ("Action".to_owned(), "GenerateDataKey".to_owned()),
-        ("KeyId".to_owned(), key_id.to_owned()),
-        ("KeySpec".to_owned(), ALIYUN_KMS_DATA_KEY_SPEC.to_owned()),
-        ("Version".to_owned(), ALIYUN_KMS_VERSION.to_owned()),
-    ];
-    if !encryption_context.is_empty() {
-        let encryption_context_json = serde_json::to_string(encryption_context)
-            .map_err(|e| CredentialsError::new(format!("serialize EncryptionContext: {e}")))?;
-        params.push(("EncryptionContext".to_owned(), encryption_context_json));
-    }
-    let signed_query = build_signed_query_owned("GET", params, cred);
-    let uri = format!("https://kms.{}.aliyuncs.com/?{}", region, signed_query);
-    let client = hyper::Client::builder().build(hyper_tls::HttpsConnector::new());
-    let request = hyper::Request::get(uri).body(hyper::Body::empty()).unwrap();
-    let resp = client.request(request).await?;
-    if !resp.status().is_success() {
-        return Err(CredentialsError::new(format!(
-            "failed to GenerateDataKey: {}",
-            resp.status()
-        )));
-    }
-    let body = hyper::body::to_bytes(resp.into_body()).await?;
-    serde_json::from_slice(&body)
-        .map_err(|e| CredentialsError::new(format!("parse GenerateDataKey response: {e}")))
-}
-
 pub async fn decrypt_master_key(
     cypher_text_blob: &str,
     region: &str,
