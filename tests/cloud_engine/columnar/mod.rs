@@ -78,15 +78,6 @@ use crate::{
 const SEGMENT_SIZE: i64 = 64;
 const FREQ_UPDATE_INTERVAL: Duration = Duration::from_secs(1);
 
-fn assert_metric_present(metrics: &str, needle: &str) {
-    assert!(
-        metrics.contains(needle),
-        "missing metric line containing `{}` in metrics dump:\n{}",
-        needle,
-        metrics
-    );
-}
-
 /// Helper struct to manage background writer thread lifecycle.
 /// Automatically stops the thread when dropped.
 struct BackgroundWriter {
