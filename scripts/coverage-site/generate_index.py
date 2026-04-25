@@ -34,12 +34,16 @@ class CoverageRun:
         return str(self.data.get("run_id", ""))
 
     @property
+    def report_dir(self) -> str:
+        return str(self.data.get("report_dir", self.short_sha))
+
+    @property
     def report_index(self) -> str:
-        return str(self.data.get("report_index", ""))
+        return str(self.data.get("report_index", f"{self.report_dir}/index.html"))
 
     @property
     def lcov_path(self) -> str:
-        return str(self.data.get("lcov_path", ""))
+        return str(self.data.get("lcov_path", f"{self.report_dir}/lcov.info"))
 
     @property
     def line_rate(self) -> float:
@@ -61,15 +65,15 @@ class CoverageRun:
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser()
     parser.add_argument("--site-root", required=True)
-    parser.add_argument("--storage-root", required=True)
-    parser.add_argument("--storage-base-path", default="/storage")
+    parser.add_argument("--manifest-root", required=True)
+    parser.add_argument("--report-base-path", default="/storage/reports")
     parser.add_argument("--site-title", default="Cloud Storage Engine Coverage History")
     return parser.parse_args()
 
 
-def load_runs(storage_root: Path) -> list[CoverageRun]:
+def load_runs(manifest_root: Path) -> list[CoverageRun]:
     runs: list[CoverageRun] = []
-    for manifest_path in storage_root.rglob("manifest.json"):
+    for manifest_path in manifest_root.rglob("*.manifest.json"):
         try:
             data = json.loads(manifest_path.read_text(encoding="utf-8"))
         except json.JSONDecodeError:
@@ -108,7 +112,7 @@ def write_latest_redirect(site_root: Path, latest_href: str) -> None:
     )
 
 
-def build_rows(runs: list[CoverageRun], storage_base_path: str) -> tuple[list[dict[str, Any]], str]:
+def build_rows(runs: list[CoverageRun], report_base_path: str) -> tuple[list[dict[str, Any]], str]:
     previous_by_branch: dict[str, CoverageRun] = {}
     rows: list[dict[str, Any]] = []
     latest_href = "/"
@@ -116,8 +120,8 @@ def build_rows(runs: list[CoverageRun], storage_base_path: str) -> tuple[list[di
     for index, run in enumerate(runs):
         previous_run = previous_by_branch.get(run.branch)
         delta = None if previous_run is None else round(run.line_rate - previous_run.line_rate, 2)
-        report_href = relative_href(storage_base_path, run.report_index)
-        lcov_href = relative_href(storage_base_path, run.lcov_path)
+        report_href = relative_href(report_base_path, run.report_index)
+        lcov_href = relative_href(report_base_path, run.lcov_path)
         compare_href = report_href if previous_run is None else f"{report_href}#previous={html.escape(previous_run.short_sha)}"
         row = {
             "generated_at": run.generated_dt.strftime("%Y-%m-%d %H:%M:%S UTC"),
@@ -132,7 +136,7 @@ def build_rows(runs: list[CoverageRun], storage_base_path: str) -> tuple[list[di
             "delta_to_previous": delta,
             "report_href": report_href,
             "lcov_href": lcov_href,
-            "previous_report_href": None if previous_run is None else relative_href(storage_base_path, previous_run.report_index),
+            "previous_report_href": None if previous_run is None else relative_href(report_base_path, previous_run.report_index),
             "compare_href": compare_href,
         }
         rows.append(row)
@@ -154,9 +158,7 @@ def render_html(title: str, rows: list[dict[str, Any]], latest_href: str) -> str
             delta_text = "—" if delta is None else f"{delta:+.2f}%"
             prev_link = "—"
             if row["previous_report_href"]:
-                prev_link = (
-                    f'<a href="{html.escape(row["previous_report_href"], quote=True)}">previous</a>'
-                )
+                prev_link = f'<a href="{html.escape(row["previous_report_href"], quote=True)}">previous</a>'
             table_rows.append(
                 "<tr>"
                 f"<td>{html.escape(row['generated_at'])}</td>"
@@ -198,7 +200,7 @@ def render_html(title: str, rows: list[dict[str, Any]], latest_href: str) -> str
   </head>
   <body>
     <h1>{escaped_title}</h1>
-    <p>This page is generated from synced coverage manifests in object storage. Each report lives under an immutable MinIO prefix.</p>
+    <p>This page is generated from synced coverage manifests in object storage. Each report tarball is expanded under an immutable short-sha directory.</p>
     {body}
   </body>
 </html>
@@ -208,12 +210,12 @@ def render_html(title: str, rows: list[dict[str, Any]], latest_href: str) -> str
 def main() -> None:
     args = parse_args()
     site_root = Path(args.site_root)
-    storage_root = Path(args.storage_root)
+    manifest_root = Path(args.manifest_root)
     site_root.mkdir(parents=True, exist_ok=True)
-    storage_root.mkdir(parents=True, exist_ok=True)
+    manifest_root.mkdir(parents=True, exist_ok=True)
 
-    runs = load_runs(storage_root)
-    rows, latest_href = build_rows(runs, args.storage_base_path)
+    runs = load_runs(manifest_root)
+    rows, latest_href = build_rows(runs, args.report_base_path)
 
     site_root.joinpath("index.json").write_text(
         json.dumps({"title": args.site_title, "latest": latest_href, "runs": rows}, indent=2) + "\n",

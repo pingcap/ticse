@@ -3,9 +3,10 @@
 set -euo pipefail
 
 site_root=${COVERAGE_SITE_ROOT:-/workspace/public}
-storage_root="${site_root}/storage"
-bucket=${MINIO_BUCKET:-pingyu-cse-coverage}
-object_prefix=${COVERAGE_OBJECT_PREFIX:-coverage}
+raw_root="${site_root}/raw"
+reports_root="${site_root}/storage/reports"
+bucket=${MINIO_BUCKET:-pingyu-coverage}
+object_prefix=${COVERAGE_OBJECT_PREFIX:-cse}
 site_title=${COVERAGE_SITE_TITLE:-Cloud Storage Engine Coverage History}
 
 if [[ -z "${MINIO_ENDPOINT:-}" ]]; then
@@ -18,7 +19,7 @@ if [[ -z "${MINIO_ACCESS_KEY_ID:-}" || -z "${MINIO_SECRET_ACCESS_KEY:-}" ]]; the
     exit 1
 fi
 
-mkdir -p "${storage_root}" "${site_root}/latest"
+mkdir -p "${raw_root}" "${reports_root}" "${site_root}/latest"
 
 export AWS_ACCESS_KEY_ID="${MINIO_ACCESS_KEY_ID}"
 export AWS_SECRET_ACCESS_KEY="${MINIO_SECRET_ACCESS_KEY}"
@@ -32,13 +33,26 @@ fi
 
 aws s3 sync \
     "${source_path}" \
-    "${storage_root}" \
+    "${raw_root}" \
     --delete \
     --endpoint-url "${MINIO_ENDPOINT}" \
     --only-show-errors
 
+rm -rf -- "${reports_root}"
+mkdir -p "${reports_root}"
+
+shopt -s nullglob
+for archive_path in "${raw_root}"/*.tar.gz; do
+    archive_name=$(basename "${archive_path}")
+    short_sha=${archive_name%.tar.gz}
+    report_dir="${reports_root}/${short_sha}"
+    mkdir -p "${report_dir}"
+    tar -xzf "${archive_path}" -C "${report_dir}"
+done
+shopt -u nullglob
+
 python3 /workspace/generate_index.py \
     --site-root "${site_root}" \
-    --storage-root "${storage_root}" \
-    --storage-base-path "/storage" \
+    --manifest-root "${raw_root}" \
+    --report-base-path "/storage/reports" \
     --site-title "${site_title}"
