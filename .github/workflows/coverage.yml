@@ -15,49 +15,33 @@ jobs:
     name: Generate Coverage Report
     runs-on: [amd64, ci]
     env:
-      COVERAGE_BUCKET: pingyu-cse-coverage
-      COVERAGE_OBJECT_PREFIX: coverage
+      COVERAGE_BUCKET: pingyu-coverage
+      COVERAGE_OBJECT_PREFIX: cse
       SKIP_COVERAGE_TESTS_PACKAGE: "1"
     steps:
       - name: Check out Code
         uses: actions/checkout@v4
         with:
           token: ${{ secrets.GIT_ACTION_BOT }}
-      - name: Prepare Coverage Run Metadata
-        run: |
-          set -euo pipefail
-
-          STAGE_DIR="${RUNNER_TEMP}/coverage-report"
-          REPORT_DIR="${STAGE_DIR}/report"
-          BRANCH_NAME="${GITHUB_REF_NAME:-detached-head}"
-          BRANCH_SLUG="$(printf '%s' "${BRANCH_NAME}" | tr '/:@ ' '----' | tr -cs 'A-Za-z0-9._-' '-')"
-          RUN_DATE="$(date -u +%F)"
-          RUN_TIMESTAMP="$(date -u +%Y%m%dT%H%M%SZ)"
-          SHORT_SHA="${GITHUB_SHA::12}"
-          RUN_SLUG="${RUN_TIMESTAMP}-${SHORT_SHA}-run${GITHUB_RUN_ID}-attempt${GITHUB_RUN_ATTEMPT}"
-          REPORT_PREFIX="${COVERAGE_OBJECT_PREFIX}/branches/${BRANCH_SLUG}/runs/${RUN_DATE}/${RUN_SLUG}"
-
-          rm -rf -- "${STAGE_DIR}"
-          mkdir -p "${REPORT_DIR}"
-
-          {
-            echo "COVERAGE_STAGE_DIR=${STAGE_DIR}"
-            echo "COVERAGE_OUTPUT_DIR=${REPORT_DIR}"
-            echo "COVERAGE_BRANCH_NAME=${BRANCH_NAME}"
-            echo "COVERAGE_BRANCH_SLUG=${BRANCH_SLUG}"
-            echo "COVERAGE_RUN_DATE=${RUN_DATE}"
-            echo "COVERAGE_RUN_TIMESTAMP=${RUN_TIMESTAMP}"
-            echo "COVERAGE_SHORT_SHA=${SHORT_SHA}"
-            echo "COVERAGE_RUN_SLUG=${RUN_SLUG}"
-            echo "COVERAGE_REPORT_PREFIX=${REPORT_PREFIX}"
-          } >> "$GITHUB_ENV"
       - name: Install AWS CLI
         run: |
           set -euo pipefail
 
           python3 -m pip install --user awscli
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Prepare Coverage Run Metadata
+        run: ./scripts/coverage/prepare_run.sh
+      - name: Check Scheduled Duplicate
+        id: check-duplicate
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.MINIO_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.MINIO_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: us-east-1
+          AWS_EC2_METADATA_DISABLED: true
+          MINIO_ENDPOINT: ${{ secrets.MINIO_ENDPOINT }}
+        run: ./scripts/coverage/check_duplicate.sh
       - name: Generate Coverage Report
+        if: steps.check-duplicate.outputs.run != 'false'
         run: |
           set -euo pipefail
 
@@ -65,98 +49,24 @@ jobs:
         env:
           COVERAGE_OUTPUT_DIR: ${{ env.COVERAGE_OUTPUT_DIR }}
           SKIP_COVERAGE_TESTS_PACKAGE: ${{ env.SKIP_COVERAGE_TESTS_PACKAGE }}
+      - name: Package Coverage Report
+        if: steps.check-duplicate.outputs.run != 'false'
+        run: ./scripts/coverage/package_report.sh
       - name: Build Coverage Manifest
-        run: |
-          set -euo pipefail
-
-          python3 <<'PY'
-          import json
-          import os
-          from pathlib import Path
-
-          stage_dir = Path(os.environ["COVERAGE_STAGE_DIR"])
-          lcov_path = Path(os.environ["COVERAGE_OUTPUT_DIR"]) / "lcov.info"
-          report_prefix = os.environ["COVERAGE_REPORT_PREFIX"]
-
-          line_found = 0
-          line_hit = 0
-          function_found = 0
-          function_hit = 0
-
-          with lcov_path.open("r", encoding="utf-8") as fh:
-              for raw_line in fh:
-                  line = raw_line.strip()
-                  if line.startswith("LF:"):
-                      line_found += int(line[3:])
-                  elif line.startswith("LH:"):
-                      line_hit += int(line[3:])
-                  elif line.startswith("FNF:"):
-                      function_found += int(line[4:])
-                  elif line.startswith("FNH:"):
-                      function_hit += int(line[4:])
-
-          def rate(hit: int, found: int) -> float:
-              return round((hit / found) * 100, 2) if found else 0.0
-
-          manifest = {
-              "schema_version": 1,
-              "generated_at": os.environ["COVERAGE_RUN_TIMESTAMP"],
-              "generated_date": os.environ["COVERAGE_RUN_DATE"],
-              "repository": os.environ["GITHUB_REPOSITORY"],
-              "branch": os.environ["COVERAGE_BRANCH_NAME"],
-              "branch_slug": os.environ["COVERAGE_BRANCH_SLUG"],
-              "sha": os.environ["GITHUB_SHA"],
-              "short_sha": os.environ["COVERAGE_SHORT_SHA"],
-              "run_id": os.environ["GITHUB_RUN_ID"],
-              "run_number": os.environ["GITHUB_RUN_NUMBER"],
-              "run_attempt": os.environ["GITHUB_RUN_ATTEMPT"],
-              "event_name": os.environ["GITHUB_EVENT_NAME"],
-              "report_prefix": report_prefix,
-              "report_dir": f"branches/{os.environ['COVERAGE_BRANCH_SLUG']}/runs/{os.environ['COVERAGE_RUN_DATE']}/{os.environ['COVERAGE_RUN_SLUG']}/report",
-              "report_index": f"branches/{os.environ['COVERAGE_BRANCH_SLUG']}/runs/{os.environ['COVERAGE_RUN_DATE']}/{os.environ['COVERAGE_RUN_SLUG']}/report/index.html",
-              "lcov_path": f"branches/{os.environ['COVERAGE_BRANCH_SLUG']}/runs/{os.environ['COVERAGE_RUN_DATE']}/{os.environ['COVERAGE_RUN_SLUG']}/report/lcov.info",
-              "manifest_path": f"branches/{os.environ['COVERAGE_BRANCH_SLUG']}/runs/{os.environ['COVERAGE_RUN_DATE']}/{os.environ['COVERAGE_RUN_SLUG']}/manifest.json",
-              "summary": {
-                  "lines": {
-                      "found": line_found,
-                      "hit": line_hit,
-                      "rate": rate(line_hit, line_found),
-                  },
-                  "functions": {
-                      "found": function_found,
-                      "hit": function_hit,
-                      "rate": rate(function_hit, function_found),
-                  },
-              },
-          }
-
-          manifest_path = stage_dir / "manifest.json"
-          manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-          PY
+        if: steps.check-duplicate.outputs.run != 'false'
+        run: ./scripts/coverage/build_manifest.py
       - name: Upload Coverage Report to MinIO
+        if: steps.check-duplicate.outputs.run != 'false'
         env:
           AWS_ACCESS_KEY_ID: ${{ secrets.MINIO_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.MINIO_SECRET_ACCESS_KEY }}
           AWS_DEFAULT_REGION: us-east-1
           AWS_EC2_METADATA_DISABLED: true
           MINIO_ENDPOINT: ${{ secrets.MINIO_ENDPOINT }}
-        run: |
-          set -euo pipefail
-
-          aws s3 cp \
-            "${COVERAGE_STAGE_DIR}/report" \
-            "s3://${COVERAGE_BUCKET}/${COVERAGE_REPORT_PREFIX}/report/" \
-            --recursive \
-            --endpoint-url "${MINIO_ENDPOINT}" \
-            --only-show-errors
-
-          aws s3 cp \
-            "${COVERAGE_STAGE_DIR}/manifest.json" \
-            "s3://${COVERAGE_BUCKET}/${COVERAGE_REPORT_PREFIX}/manifest.json" \
-            --endpoint-url "${MINIO_ENDPOINT}" \
-            --only-show-errors
+        run: ./scripts/coverage/upload_to_minio.sh
       - name: Upload Coverage Report Artifact
+        if: steps.check-duplicate.outputs.run != 'false'
         uses: actions/upload-artifact@v4
         with:
-          name: coverage-report-${{ github.sha }}-run-${{ github.run_id }}
+          name: coverage-report-${{ env.COVERAGE_SHORT_SHA }}-run-${{ github.run_id }}
           path: ${{ env.COVERAGE_STAGE_DIR }}
