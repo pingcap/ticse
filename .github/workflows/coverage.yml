@@ -17,7 +17,6 @@ jobs:
     env:
       COVERAGE_BUCKET: pingyu-coverage
       COVERAGE_OBJECT_PREFIX: cse
-      SKIP_COVERAGE_TESTS_PACKAGE: "1"
     steps:
       - name: Install AWS CLI
         run: |
@@ -49,7 +48,6 @@ jobs:
           make coverage-report
         env:
           COVERAGE_OUTPUT_DIR: ${{ env.COVERAGE_OUTPUT_DIR }}
-          SKIP_COVERAGE_TESTS_PACKAGE: ${{ env.SKIP_COVERAGE_TESTS_PACKAGE }}
       - name: Package Coverage Report
         if: steps.check-duplicate.outputs.run != 'false'
         run: ./scripts/coverage/package_report.sh
