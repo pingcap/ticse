@@ -1,9 +1,5 @@
 使用 $developer-driven-development 来实现一个功能：将一个 packed backup（ `components/native_br/src/packing.rs` ）中的某几张表，离线地转化成 Apache Iceberg 格式。
 
-当前委派轮次需要把这条导出链路推进到面向 10TiB 数据规模的实现，优先走 scale out，而不是依赖 scale up。我们没有这样的数据集，也不应尝试制造它；本轮需要基于现有的小规模真实数据（例如 tpcc300）分析并验证扩展性改进。
-
-在 Delegated DDD 模式下，主代理应派生合适的 subagent，并且只通过 `OPUS` 文件与 `git status` 回看子代理产物；不要 peek 子代理会话，并允许子代理长时间运行。
-
 提示：在 packed backup 的 storage 中，包含了 TiDB 的表格式，你可以在 `~/workspace/tidb/main` 里面一个叫 `meta` 的包里找到它的格式。
 提示：packed backup 已经接近一个可以直接读出来的 snapshot 了，包含了整个 TiKV 的内容。
 提示：应当尽快用真实的 packed backup 来验证链路，而不要长期停留在 synthetic / playground 数据上。
