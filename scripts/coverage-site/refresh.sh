@@ -58,7 +58,7 @@ extract_report() {
     echo "Extracting report: ${short_sha}"
     rm -rf -- "${report_dir}"
     mkdir -p "${report_dir}"
-    tar -xzf "${raw_root}/${tarball_name}" -C "${report_dir}"
+    tar -xzf "${raw_root}/${tarball_name}" -C "${report_dir}" || return 1
     if [[ -f "${report_dir}/html/index.html" ]]; then
         shopt -s dotglob nullglob
         for extracted_path in "${report_dir}/html"/*; do
@@ -103,10 +103,12 @@ print(d.get('short_sha', d.get('sha', '')[:12]))
         continue
     fi
 
-    mkdir -p "$(dirname "${local_manifest}")"
-    cp "${tmp_manifest}" "${local_manifest}"
-
-    extract_report "${short_sha}" || echo "Warning: Failed to extract report for ${short_sha}, skipping" >&2
+    if extract_report "${short_sha}"; then
+        mkdir -p "$(dirname "${local_manifest}")"
+        cp "${tmp_manifest}" "${local_manifest}"
+    else
+        echo "Warning: Failed to extract report for ${short_sha}, skipping" >&2
+    fi
 done < <(find "${tmp_dir}" -name "*.manifest.json" -print0)
 
 while IFS= read -r -d '' local_manifest; do
