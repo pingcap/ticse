@@ -362,7 +362,11 @@ fn substring_bytes_positional(mut bytes: Vec<u8>, start: i64, count: Option<i64>
 
     let mut end = bytes.len();
     if let Some(count) = count {
-        let count = count.max(0) as usize;
+        let count = if start <= 0 {
+            count.saturating_add(start).saturating_sub(1).max(0) as usize
+        } else {
+            count.max(0) as usize
+        };
         end = start_idx.saturating_add(count).min(bytes.len());
     }
 
@@ -1135,6 +1139,30 @@ mod tests {
             StoredValue::Bytes(vec![2])
         );
         assert_eq!(
+            eval_substring_function(
+                "substring",
+                vec![
+                    StoredValue::Bytes(vec![1, 2, 3]),
+                    StoredValue::Int32(0),
+                    StoredValue::Int32(3),
+                ],
+            )
+            .unwrap(),
+            StoredValue::Bytes(vec![1, 2])
+        );
+        assert_eq!(
+            eval_substring_function(
+                "substring",
+                vec![
+                    StoredValue::Bytes(vec![1, 2, 3]),
+                    StoredValue::Int32(-1),
+                    StoredValue::Int32(4),
+                ],
+            )
+            .unwrap(),
+            StoredValue::Bytes(vec![1, 2])
+        );
+        assert_eq!(
             eval_overlay_function(
                 "overlay",
                 vec![
@@ -1159,6 +1187,19 @@ mod tests {
             )
             .unwrap(),
             StoredValue::Bytes(vec![1, 0xff, 1, 2, 3])
+        );
+        let overlay_err = eval_overlay_function(
+            "overlay",
+            vec![
+                StoredValue::Bytes(vec![1, 2, 3]),
+                StoredValue::Bytes(vec![0xff]),
+                StoredValue::Int32(0),
+            ],
+        )
+        .unwrap_err();
+        assert_eq!(
+            overlay_err.to_string(),
+            "negative substring length not allowed"
         );
     }
 
