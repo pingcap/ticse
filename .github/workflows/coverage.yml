@@ -17,6 +17,7 @@ jobs:
     env:
       COVERAGE_BUCKET: pingyu-cse-coverage
       COVERAGE_OBJECT_PREFIX: coverage
+      SKIP_COVERAGE_TESTS_PACKAGE: "1"
     steps:
       - name: Check out Code
         uses: actions/checkout@v4
@@ -63,6 +64,7 @@ jobs:
           make coverage-report
         env:
           COVERAGE_OUTPUT_DIR: ${{ env.COVERAGE_OUTPUT_DIR }}
+          SKIP_COVERAGE_TESTS_PACKAGE: ${{ env.SKIP_COVERAGE_TESTS_PACKAGE }}
       - name: Build Coverage Manifest
         run: |
           set -euo pipefail

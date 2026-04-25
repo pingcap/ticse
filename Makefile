@@ -525,14 +525,16 @@ test-with-coverage: pre-test
 		$(UNIT_TEST_PACKAGES_STR) \
 		--tests \
 		--no-report
+	if [ "$(SKIP_COVERAGE_TESTS_PACKAGE)" != "1" ]; then \
 	cargo llvm-cov nextest -P ci -p tests \
 		--test cloud_engine --test cloud_engine_failpoints \
 		--test-threads=4 \
-		--no-report
+		--no-report; \
 	LOG_FILE=$(CURDIR)/random_test.log \
 		cargo llvm-cov test -p tests \
 		--test random test_random_all \
-		--no-report
+		--no-report; \
+	fi
 
 COVERAGE_OUTPUT_DIR ?= coverage
 post-coverage-report:
