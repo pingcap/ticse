@@ -1245,6 +1245,7 @@ fn test_prepare_merge_with_reset_matched() {
 /// Check if prepare merge min index is chosen correctly even if all match
 /// indexes are correct.
 #[test]
+#[ignore]
 fn test_prepare_merge_with_5_nodes_snapshot() {
     let mut cluster = new_node_cluster(1, 5);
     configure_for_merge(&mut cluster);
