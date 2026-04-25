@@ -56,9 +56,10 @@ use uuid::Uuid;
 
 use super::*;
 use crate::{
-    export::{ExportTableResolver, IcebergColumnExt, TableRowKeyRange},
+    export::{ExportTableResolver, TableRowKeyRange},
     metadata::IcebergLocation,
     snapshot_reader::{SnapshotKvScanner, new_default_snapshot_read_ctx},
+    type_codec::TypeCodec,
 };
 
 fn get_packed_backup_meta_by_object_key(
@@ -737,7 +738,7 @@ fn table_supports_iceberg_batch(table: &TableInfo) -> bool {
             schema
                 .columns
                 .iter()
-                .map(|column| column.to_iceberg_field())
+                .map(TypeCodec::iceberg_field)
                 .collect::<Result<Vec<_>, _>>()
                 .map(|_| ())
         })
@@ -1433,11 +1434,8 @@ fn playground_build_iceberg_table_batch_from_packed_export_context() {
         ]
     );
     assert_eq!(batch.row_count(), 1);
-    assert_eq!(batch.columns[0], vec![Some(IcebergValue::Long(7))]);
-    assert_eq!(
-        batch.columns[1],
-        vec![Some(IcebergValue::String("alice".to_owned()))]
-    );
+    assert_eq!(batch.columns[0], vec![Datum::I64(7)]);
+    assert_eq!(batch.columns[1], vec![Datum::Bytes(b"alice".to_vec())]);
     assert!(
         published
             .object_key
@@ -1471,7 +1469,7 @@ fn resolved_table_object_key_under_appends_normalized_names() {
 }
 
 #[test]
-fn build_iceberg_table_batch_maps_datetime_columns_to_timestamp_micros() {
+fn build_iceberg_table_batch_maps_time_columns_to_timestamp_micros() {
     let table = ResolvedExportTable {
         database_id: 7,
         database_name: "tpcc".to_owned(),
@@ -1493,6 +1491,13 @@ fn build_iceberg_table_batch_maps_datetime_columns_to_timestamp_micros() {
                     FieldTypeTp::DateTime,
                     FieldTypeFlag::NOT_NULL.bits(),
                 ),
+                test_column(
+                    3,
+                    2,
+                    "o_modified_at",
+                    FieldTypeTp::Timestamp,
+                    FieldTypeFlag::NOT_NULL.bits(),
+                ),
             ],
         ),
     };
@@ -1508,6 +1513,7 @@ fn build_iceberg_table_batch_maps_datetime_columns_to_timestamp_micros() {
         columns: vec![
             export_column(table_columns[0].clone(), vec![Datum::I64(1)]),
             export_column(table_columns[1].clone(), vec![Datum::Time(datetime)]),
+            export_column(table_columns[2].clone(), vec![Datum::Time(datetime)]),
         ],
     };
 
@@ -1516,27 +1522,31 @@ fn build_iceberg_table_batch_maps_datetime_columns_to_timestamp_micros() {
     let parquet = fresh.encode_parquet_bytes().unwrap();
     let reader = SerializedFileReader::new(parquet.bytes.clone()).unwrap();
     let schema_fields = reader.metadata().file_metadata().schema().get_fields();
+    let row = reader.get_row_iter(None).unwrap().next().unwrap().unwrap();
     let expected_micros =
         NaiveDateTime::parse_from_str("2024-04-20 13:14:15.123456", "%Y-%m-%d %H:%M:%S%.f")
             .unwrap()
             .and_utc()
             .timestamp_micros();
 
-    assert_eq!(
-        batch.fields[1].field_type.as_ref(),
-        &IcebergSpecType::Primitive(IcebergSpecPrimitiveType::Timestamp)
-    );
-    assert_eq!(
-        batch.columns[1][0],
-        Some(IcebergValue::DateTimeMicros(expected_micros))
-    );
-    assert_eq!(
-        schema_fields[1].get_basic_info().logical_type(),
-        Some(ParquetLogicalType::Timestamp {
-            is_adjusted_to_u_t_c: false,
-            unit: ParquetTimeUnit::MICROS(Default::default()),
-        })
-    );
+    for field_idx in 1..=2 {
+        assert_eq!(
+            batch.fields[field_idx].field_type.as_ref(),
+            &IcebergSpecType::Primitive(IcebergSpecPrimitiveType::Timestamp)
+        );
+        assert_eq!(batch.columns[field_idx][0], Datum::Time(datetime));
+        assert_eq!(
+            row.get_timestamp_micros(field_idx).unwrap(),
+            expected_micros
+        );
+        assert_eq!(
+            schema_fields[field_idx].get_basic_info().logical_type(),
+            Some(ParquetLogicalType::Timestamp {
+                is_adjusted_to_u_t_c: false,
+                unit: ParquetTimeUnit::MICROS(Default::default()),
+            })
+        );
+    }
 }
 
 #[test]
@@ -1969,15 +1979,12 @@ fn playground_build_iceberg_table_batch_from_export_columns() {
         ]
     );
     assert_eq!(batch.row_count(), 1);
-    assert_eq!(batch.columns[0], vec![Some(IcebergValue::Long(7))]);
+    assert_eq!(batch.columns[0], vec![Datum::I64(7)]);
     assert_eq!(
         batch.columns[1],
-        vec![Some(IcebergValue::String("0.0725".to_owned()))]
+        vec![Datum::Dec("0.0725".parse().unwrap())]
     );
-    assert_eq!(
-        batch.columns[2],
-        vec![Some(IcebergValue::String("alice".to_owned()))]
-    );
+    assert_eq!(batch.columns[2], vec![Datum::Bytes(b"alice".to_vec())]);
 }
 
 #[test]
@@ -1990,8 +1997,8 @@ fn playground_encode_iceberg_table_batch_as_parquet_bytes() {
             test_iceberg_field(2, "name", false, IcebergSpecPrimitiveType::String),
         ],
         columns: vec![
-            vec![Some(IcebergValue::Long(7)), Some(IcebergValue::Long(8))],
-            vec![Some(IcebergValue::String("alice".to_owned())), None],
+            vec![Datum::I64(7), Datum::I64(8)],
+            vec![Datum::Bytes(b"alice".to_vec()), Datum::Null],
         ],
     };
 
@@ -2110,10 +2117,7 @@ fn playground_build_initial_iceberg_table_metadata_artifact() {
             test_iceberg_field(101, "id", true, IcebergSpecPrimitiveType::Long),
             test_iceberg_field(205, "name", false, IcebergSpecPrimitiveType::String),
         ],
-        columns: vec![
-            vec![Some(IcebergValue::Long(7))],
-            vec![Some(IcebergValue::String("alice".to_owned()))],
-        ],
+        columns: vec![vec![Datum::I64(7)], vec![Datum::Bytes(b"alice".to_vec())]],
     };
     let table_location = "s3://mock-bucket/warehouse/analytics/orders".to_owned();
 
@@ -2148,8 +2152,8 @@ fn playground_add_initial_append_snapshot_to_iceberg_table_metadata_artifact() {
             test_iceberg_field(205, "name", false, IcebergSpecPrimitiveType::String),
         ],
         columns: vec![
-            vec![Some(IcebergValue::Long(7)), Some(IcebergValue::Long(8))],
-            vec![Some(IcebergValue::String("alice".to_owned())), None],
+            vec![Datum::I64(7), Datum::I64(8)],
+            vec![Datum::Bytes(b"alice".to_vec()), Datum::Null],
         ],
     };
     let metadata = batch
@@ -2226,10 +2230,7 @@ fn playground_write_initial_iceberg_table_metadata_for_s3_dfs() {
             test_iceberg_field(101, "id", true, IcebergSpecPrimitiveType::Long),
             test_iceberg_field(205, "name", false, IcebergSpecPrimitiveType::String),
         ],
-        columns: vec![
-            vec![Some(IcebergValue::Long(7))],
-            vec![Some(IcebergValue::String("alice".to_owned()))],
-        ],
+        columns: vec![vec![Datum::I64(7)], vec![Datum::Bytes(b"alice".to_vec())]],
     };
     let metadata = batch
         .build_initial_table_metadata("s3://mock-bucket/warehouse/analytics/orders".to_owned())
@@ -2282,8 +2283,8 @@ fn playground_write_initial_iceberg_snapshot_manifests_for_s3_dfs() {
             test_iceberg_field(205, "name", false, IcebergSpecPrimitiveType::String),
         ],
         columns: vec![
-            vec![Some(IcebergValue::Long(7)), Some(IcebergValue::Long(8))],
-            vec![Some(IcebergValue::String("alice".to_owned())), None],
+            vec![Datum::I64(7), Datum::I64(8)],
+            vec![Datum::Bytes(b"alice".to_vec()), Datum::Null],
         ],
     };
     let descriptor = IcebergDataFileFacts {
@@ -2656,8 +2657,8 @@ fn playground_publish_initial_iceberg_table_to_s3_dfs() {
             test_iceberg_field(205, "name", false, IcebergSpecPrimitiveType::String),
         ],
         columns: vec![
-            vec![Some(IcebergValue::Long(7)), Some(IcebergValue::Long(8))],
-            vec![Some(IcebergValue::String("alice".to_owned())), None],
+            vec![Datum::I64(7), Datum::I64(8)],
+            vec![Datum::Bytes(b"alice".to_vec()), Datum::Null],
         ],
     };
     let dfs = Arc::new(MockObjectDfs::new());
@@ -2692,15 +2693,11 @@ fn playground_publish_initial_iceberg_table_batches_to_s3_dfs() {
             test_iceberg_field(205, "name", false, IcebergSpecPrimitiveType::String),
         ],
         columns: vec![
+            vec![Datum::I64(7), Datum::I64(8), Datum::I64(9)],
             vec![
-                Some(IcebergValue::Long(7)),
-                Some(IcebergValue::Long(8)),
-                Some(IcebergValue::Long(9)),
-            ],
-            vec![
-                Some(IcebergValue::String("alice".to_owned())),
-                None,
-                Some(IcebergValue::String("carol".to_owned())),
+                Datum::Bytes(b"alice".to_vec()),
+                Datum::Null,
+                Datum::Bytes(b"carol".to_vec()),
             ],
         ],
     };
@@ -2731,8 +2728,8 @@ fn playground_write_iceberg_parquet_bytes_to_object_key() {
             test_iceberg_field(2, "name", false, IcebergSpecPrimitiveType::String),
         ],
         columns: vec![
-            vec![Some(IcebergValue::Long(7)), Some(IcebergValue::Long(8))],
-            vec![Some(IcebergValue::String("alice".to_owned())), None],
+            vec![Datum::I64(7), Datum::I64(8)],
+            vec![Datum::Bytes(b"alice".to_vec()), Datum::Null],
         ],
     };
     let parquet = batch.encode_parquet_bytes().unwrap();

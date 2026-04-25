@@ -7,6 +7,7 @@ pub(crate) mod export;
 pub(crate) mod metadata;
 pub(crate) mod parquet;
 pub(crate) mod row_schema;
+pub(crate) mod type_codec;
 
 #[cfg(test)]
 pub(crate) mod snapshot_reader {
@@ -15,8 +16,7 @@ pub(crate) mod snapshot_reader {
 
 pub use context::PackedExportContext;
 pub use export::{
-    ExportColumn, ExportColumns, ExportTableTarget, IcebergColumnBatch, IcebergValue,
-    ResolvedExportTable,
+    ExportColumn, ExportColumns, ExportTableTarget, IcebergColumnBatch, ResolvedExportTable,
 };
 pub use metadata::{
     IcebergMetadataFileFacts, IcebergSnapshotManifestFacts, IcebergTableMetadataExt,

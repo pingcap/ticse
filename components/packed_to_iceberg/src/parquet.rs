@@ -3,8 +3,10 @@
 use std::{io::Cursor, sync::Arc};
 
 use bytes::Bytes;
+use chrono::NaiveDate;
 use iceberg::spec::{
     NestedField as IcebergSpecNestedField, PrimitiveType as IcebergSpecPrimitiveType,
+    Type as IcebergSpecType,
 };
 use parquet::{
     basic::{
@@ -15,12 +17,9 @@ use parquet::{
     file::writer::{SerializedColumnWriter, SerializedFileWriter},
     schema::types::Type as ParquetSchemaType,
 };
+use tidb_query_datatype::codec::{Datum, mysql::Time};
 
-use crate::{
-    IcebergColumnBatch, IcebergValue,
-    context::PackedExportContext,
-    export::{IcebergNestedFieldExt, validate_columnar_shape},
-};
+use crate::{IcebergColumnBatch, context::PackedExportContext, export::validate_columnar_shape};
 
 /// One in-memory parquet data file payload built from one `IcebergColumnBatch`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -107,6 +106,18 @@ impl IcebergColumnBatch {
     }
 }
 
+fn field_primitive_type(
+    field: &IcebergSpecNestedField,
+) -> Result<&IcebergSpecPrimitiveType, String> {
+    match field.field_type.as_ref() {
+        IcebergSpecType::Primitive(primitive) => Ok(primitive),
+        other => Err(format!(
+            "field {} has non-primitive Iceberg type {:?}",
+            field.name, other
+        )),
+    }
+}
+
 impl PackedExportContext {
     pub(crate) async fn write_parquet_object(
         &mut self,
@@ -152,7 +163,7 @@ trait ParquetFieldSchemaExt {
 
 impl ParquetFieldSchemaExt for IcebergSpecNestedField {
     fn parquet_schema_type(&self) -> Result<Arc<ParquetSchemaType>, String> {
-        let parquet_type = match self.primitive_type()? {
+        let parquet_type = match field_primitive_type(self)? {
             IcebergSpecPrimitiveType::Long => {
                 ParquetSchemaType::primitive_type_builder(&self.name, ParquetPhysicalType::INT64)
                     .with_repetition(self.parquet_repetition())
@@ -206,25 +217,25 @@ impl ParquetFieldSchemaExt for IcebergSpecNestedField {
 trait ParquetColumnWriterExt {
     fn write_parquet_column(
         &self,
-        column: &[Option<IcebergValue>],
+        column: &[Datum],
         column_writer: &mut SerializedColumnWriter<'_>,
     ) -> Result<(), String>;
 
     fn write_long_parquet_column(
         &self,
-        column: &[Option<IcebergValue>],
+        column: &[Datum],
         column_writer: &mut SerializedColumnWriter<'_>,
     ) -> Result<(), String>;
 
     fn write_string_parquet_column(
         &self,
-        column: &[Option<IcebergValue>],
+        column: &[Datum],
         column_writer: &mut SerializedColumnWriter<'_>,
     ) -> Result<(), String>;
 
     fn write_timestamp_parquet_column(
         &self,
-        column: &[Option<IcebergValue>],
+        column: &[Datum],
         column_writer: &mut SerializedColumnWriter<'_>,
     ) -> Result<(), String>;
 
@@ -239,10 +250,10 @@ trait ParquetColumnWriterExt {
 impl ParquetColumnWriterExt for IcebergSpecNestedField {
     fn write_parquet_column(
         &self,
-        column: &[Option<IcebergValue>],
+        column: &[Datum],
         column_writer: &mut SerializedColumnWriter<'_>,
     ) -> Result<(), String> {
-        match self.primitive_type()? {
+        match field_primitive_type(self)? {
             IcebergSpecPrimitiveType::Long => self.write_long_parquet_column(column, column_writer),
             IcebergSpecPrimitiveType::String => {
                 self.write_string_parquet_column(column, column_writer)
@@ -259,7 +270,7 @@ impl ParquetColumnWriterExt for IcebergSpecNestedField {
 
     fn write_long_parquet_column(
         &self,
-        column: &[Option<IcebergValue>],
+        column: &[Datum],
         column_writer: &mut SerializedColumnWriter<'_>,
     ) -> Result<(), String> {
         let (values, def_levels) = ParquetColumnValues::new(self, column).long()?;
@@ -272,7 +283,7 @@ impl ParquetColumnWriterExt for IcebergSpecNestedField {
 
     fn write_string_parquet_column(
         &self,
-        column: &[Option<IcebergValue>],
+        column: &[Datum],
         column_writer: &mut SerializedColumnWriter<'_>,
     ) -> Result<(), String> {
         let (values, def_levels) = ParquetColumnValues::new(self, column).string()?;
@@ -285,7 +296,7 @@ impl ParquetColumnWriterExt for IcebergSpecNestedField {
 
     fn write_timestamp_parquet_column(
         &self,
-        column: &[Option<IcebergValue>],
+        column: &[Datum],
         column_writer: &mut SerializedColumnWriter<'_>,
     ) -> Result<(), String> {
         let (values, def_levels) = ParquetColumnValues::new(self, column).timestamp()?;
@@ -314,11 +325,11 @@ impl ParquetColumnWriterExt for IcebergSpecNestedField {
 
 struct ParquetColumnValues<'a> {
     field: &'a IcebergSpecNestedField,
-    column: &'a [Option<IcebergValue>],
+    column: &'a [Datum],
 }
 
 impl<'a> ParquetColumnValues<'a> {
-    fn new(field: &'a IcebergSpecNestedField, column: &'a [Option<IcebergValue>]) -> Self {
+    fn new(field: &'a IcebergSpecNestedField, column: &'a [Datum]) -> Self {
         Self { field, column }
     }
 
@@ -326,26 +337,24 @@ impl<'a> ParquetColumnValues<'a> {
         let mut values = Vec::with_capacity(self.column.len());
         let mut def_levels = (!self.field.required).then(|| Vec::with_capacity(self.column.len()));
         for (row_idx, value) in self.column.iter().enumerate() {
-            match value.as_ref() {
-                Some(IcebergValue::Long(value)) => {
-                    values.push(*value);
-                    if let Some(def_levels) = def_levels.as_mut() {
-                        def_levels.push(1);
-                    }
+            match value {
+                Datum::I64(value) => self.push_present(&mut def_levels, &mut values, *value),
+                Datum::U64(value) => {
+                    let value = i64::try_from(*value).map_err(|e| {
+                        format!(
+                            "row {row_idx} column {} expected i64-compatible integer for parquet encoding: {e}",
+                            self.field.name
+                        )
+                    })?;
+                    self.push_present(&mut def_levels, &mut values, value);
                 }
-                Some(IcebergValue::String(_) | IcebergValue::DateTimeMicros(_)) => {
+                Datum::Null => self.push_null_or_reject(row_idx, &mut def_levels)?,
+                other => {
                     return Err(format!(
-                        "row {row_idx} column {} expected long value for parquet encoding",
+                        "row {row_idx} column {} expected integer datum for parquet encoding, got {other:?}",
                         self.field.name
                     ));
                 }
-                None if !self.field.required => {
-                    def_levels
-                        .as_mut()
-                        .expect("optional column has def levels")
-                        .push(0);
-                }
-                None => self.required_null_error(row_idx)?,
             }
         }
         Ok((values, def_levels))
@@ -355,26 +364,29 @@ impl<'a> ParquetColumnValues<'a> {
         let mut values = Vec::with_capacity(self.column.len());
         let mut def_levels = (!self.field.required).then(|| Vec::with_capacity(self.column.len()));
         for (row_idx, value) in self.column.iter().enumerate() {
-            match value.as_ref() {
-                Some(IcebergValue::String(value)) => {
-                    values.push(ByteArray::from(value.as_str()));
-                    if let Some(def_levels) = def_levels.as_mut() {
-                        def_levels.push(1);
-                    }
+            match value {
+                Datum::Bytes(value) => {
+                    let value = String::from_utf8_lossy(value);
+                    self.push_present(
+                        &mut def_levels,
+                        &mut values,
+                        ByteArray::from(value.as_ref()),
+                    );
                 }
-                Some(IcebergValue::Long(_) | IcebergValue::DateTimeMicros(_)) => {
+                Datum::Dec(value) => {
+                    self.push_present(
+                        &mut def_levels,
+                        &mut values,
+                        ByteArray::from(value.to_string().as_str()),
+                    );
+                }
+                Datum::Null => self.push_null_or_reject(row_idx, &mut def_levels)?,
+                other => {
                     return Err(format!(
-                        "row {row_idx} column {} expected string value for parquet encoding",
+                        "row {row_idx} column {} expected string-compatible datum for parquet encoding, got {other:?}",
                         self.field.name
                     ));
                 }
-                None if !self.field.required => {
-                    def_levels
-                        .as_mut()
-                        .expect("optional column has def levels")
-                        .push(0);
-                }
-                None => self.required_null_error(row_idx)?,
             }
         }
         Ok((values, def_levels))
@@ -384,29 +396,57 @@ impl<'a> ParquetColumnValues<'a> {
         let mut values = Vec::with_capacity(self.column.len());
         let mut def_levels = (!self.field.required).then(|| Vec::with_capacity(self.column.len()));
         for (row_idx, value) in self.column.iter().enumerate() {
-            match value.as_ref() {
-                Some(IcebergValue::DateTimeMicros(value)) => {
-                    values.push(*value);
-                    if let Some(def_levels) = def_levels.as_mut() {
-                        def_levels.push(1);
-                    }
+            match value {
+                Datum::Time(value) => {
+                    let value = self.datetime_micros(*value)?;
+                    self.push_present(&mut def_levels, &mut values, value);
                 }
-                Some(IcebergValue::Long(_) | IcebergValue::String(_)) => {
+                Datum::Null => self.push_null_or_reject(row_idx, &mut def_levels)?,
+                other => {
                     return Err(format!(
-                        "row {row_idx} column {} expected datetime value for parquet encoding",
+                        "row {row_idx} column {} expected datetime datum for parquet encoding, got {other:?}",
                         self.field.name
                     ));
                 }
-                None if !self.field.required => {
-                    def_levels
-                        .as_mut()
-                        .expect("optional column has def levels")
-                        .push(0);
-                }
-                None => self.required_null_error(row_idx)?,
             }
         }
         Ok((values, def_levels))
+    }
+
+    fn push_present<T>(&self, def_levels: &mut Option<Vec<i16>>, values: &mut Vec<T>, value: T) {
+        values.push(value);
+        if let Some(def_levels) = def_levels.as_mut() {
+            def_levels.push(1);
+        }
+    }
+
+    fn push_null_or_reject(
+        &self,
+        row_idx: usize,
+        def_levels: &mut Option<Vec<i16>>,
+    ) -> Result<(), String> {
+        if self.field.required {
+            return self.required_null_error(row_idx);
+        }
+        def_levels
+            .as_mut()
+            .expect("optional column has def levels")
+            .push(0);
+        Ok(())
+    }
+
+    fn datetime_micros(&self, value: Time) -> Result<i64, String> {
+        NaiveDate::from_ymd_opt(value.year() as i32, value.month(), value.day())
+            .and_then(|date| {
+                date.and_hms_micro_opt(value.hour(), value.minute(), value.second(), value.micro())
+            })
+            .map(|datetime| datetime.and_utc().timestamp_micros())
+            .ok_or_else(|| {
+                format!(
+                    "column {} has invalid TiDB datetime {value}",
+                    self.field.name
+                )
+            })
     }
 
     fn required_null_error(&self, row_idx: usize) -> Result<(), String> {
