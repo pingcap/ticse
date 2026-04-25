@@ -34,11 +34,11 @@ kvengine 中尚未实装入 shard data 之表文件，仅以 metadata 记其所�
 TiDB Meta Key
 置于 keyspace prefix 之后之 TiDB 元数据键。库信息在 `mDBs...` 之下；表信息在 `m + encode(DB:<id>) + 'h' + encode(Table:<id>)` 之下。`schema::load_schema` 便是循此而扫公开库表。
 
-Iceberg Table Batch
-介于 TiDB row 解码与 Iceberg file writer 之间的一段小小内存形：含 field 列表与 typed rows。今轮只纳 `Long` 与 `String` 两类 primitive，意在先定 writer 所见之批次外观，而未遽涉 DFS 与落盘。
+Iceberg Column Batch
+介于 TiDB `Datum` 与 Iceberg file writer 之间的一段列式内存形：含 field 列表与 typed column vectors。今轮只纳 `Long` 与 `String` 两类 primitive，意在先定 writer 所见之批次外观，而未遽涉 DFS 与落盘。
 
 Iceberg Parquet Bytes
-由一份 `Iceberg Table Batch` 即席编码而成之单个 parquet data file 载荷；今只在内存中持其 bytes 与 row_count，后可续接 DFS/object-store 写入。
+由一份 `Iceberg Column Batch` 即席编码而成之单个 parquet data file 载荷；今只在内存中持其 bytes 与 row_count，后可续接 DFS/object-store 写入。
 
 Iceberg Data File Facts
 `Iceberg Parquet Bytes` 落至某 `Object Key` 之后所回之最少事实：object_key、file_size_bytes、row_count。此物尚非 Iceberg manifest entry，然后者可据此续成。
@@ -62,4 +62,7 @@ Iceberg Snapshot Manifest Facts
 把一条既有 snapshot 真落实为可追之 manifest artifacts 之后，所回之最少事实：manifest object key/location/size，与 manifest-list object key/location/size。reader 由 metadata 中之 `manifest_list` 入门，可循此再达首份 manifest 与其所列 data file。
 
 Shard-Aligned Batch
-以 `SnapshotKvScanner` 之 shard 边界，把一张表之 row key range 划为数段；每段各成一份 `IcebergTableBatch` / data file。其利有二：一则单次内存只随单 shard 增减，二则后日可把诸 shard 分派于异 worker 并行导出。
+以 `SnapshotKvScanner` 之 shard 边界，把一张表之 row key range 划为数段；每段各成一份 `IcebergColumnBatch` / data file。其利有二：一则单次内存只随单 shard 增减，二则后日可把诸 shard 分派于异 worker 并行导出。
+
+Columnar Batch
+以 column vector 为内存主形；export 侧每列携 `ColumnInfo` 与 `Vec<Datum>`，Iceberg 侧每列携 `Vec<Option<IcebergValue>>`。Parquet writer 正合此形，可逐列写出而不必反复横扫 row vector。

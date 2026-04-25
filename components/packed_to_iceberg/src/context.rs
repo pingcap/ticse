@@ -19,8 +19,8 @@ use schema::{KvScanner, load_schema, schema::DbInfo};
 use txn_types::TimeStamp;
 
 use crate::{
-    ExportTableRows, ExportTableTarget, IcebergDataFileFacts, IcebergMetadataFileFacts,
-    IcebergTableBatch, ResolvedExportTable,
+    ExportColumns, ExportTableTarget, IcebergColumnBatch, IcebergDataFileFacts,
+    IcebergMetadataFileFacts, ResolvedExportTable,
     export::{ExportTableResolver, TableRowKeyRange},
     metadata::IcebergLocation,
 };
@@ -196,12 +196,12 @@ impl PackedExportContext {
         load_schema(scanner, &keyspace_prefix, self.read_ts()).await
     }
 
-    /// Scan and decode one resolved table's visible rows.
-    pub async fn scan_table_rows(
+    /// Scan and decode one resolved table's visible values as columns.
+    pub async fn scan_table_columns(
         &mut self,
         table: &ResolvedExportTable,
-    ) -> Result<ExportTableRows, String> {
-        self.scan_table_rows_in_range(
+    ) -> Result<ExportColumns, String> {
+        self.scan_table_columns_in_range(
             table,
             &TableRowKeyRange::new(self.keyspace_id(), table.table_info.id),
         )
@@ -209,45 +209,51 @@ impl PackedExportContext {
     }
 
     /// Scan, decode, and convert one resolved table to a single in-memory
-    /// Iceberg batch.
+    /// Iceberg columnar batch.
     pub async fn build_iceberg_table_batch(
         &mut self,
         table: &ResolvedExportTable,
-    ) -> Result<IcebergTableBatch, String> {
-        let rows = self.scan_table_rows(table).await?;
-        table.build_iceberg_table_batch(rows)
+    ) -> Result<IcebergColumnBatch, String> {
+        let columns = self.scan_table_columns(table).await?;
+        table.build_iceberg_table_batch(columns)
     }
 
-    /// Scan and decode one table into shard-aligned in-memory Iceberg batches.
+    /// Scan and decode one table into shard-aligned Iceberg columnar batches.
     pub async fn build_iceberg_table_batches_by_shard(
         &mut self,
         table: &ResolvedExportTable,
-    ) -> Result<Vec<IcebergTableBatch>, String> {
+    ) -> Result<Vec<IcebergColumnBatch>, String> {
         let range = TableRowKeyRange::new(self.keyspace_id(), table.table_info.id);
         let mut batches = Vec::with_capacity(self.shard_count(&range).max(1));
         for shard_range in self.shard_scan_ranges(&range) {
-            let rows = self.scan_table_rows_in_range(table, &shard_range).await?;
-            if !rows.rows.is_empty() {
-                batches.push(table.build_iceberg_table_batch(rows)?);
+            let columns = self
+                .scan_table_columns_in_range(table, &shard_range)
+                .await?;
+            if columns
+                .columns
+                .first()
+                .is_some_and(|c| !c.values.is_empty())
+            {
+                batches.push(table.build_iceberg_table_batch(columns)?);
             }
         }
         if batches.is_empty() {
-            batches.push(table.build_iceberg_table_batch(table.empty_export_rows()?)?);
+            batches.push(table.build_iceberg_table_batch(table.empty_export_columns()?)?);
         }
         Ok(batches)
     }
 
-    pub(crate) async fn scan_table_rows_in_range(
+    pub(crate) async fn scan_table_columns_in_range(
         &mut self,
         table: &ResolvedExportTable,
         range: &TableRowKeyRange,
-    ) -> Result<ExportTableRows, String> {
+    ) -> Result<ExportColumns, String> {
         let row_schema = crate::ExportRowSchema::new(&table.table_info)?;
         let pairs = self
             .scanner()
             .scan(range.start(), range.end(), self.read_ts())
             .await?;
-        table.decode_rows(row_schema, pairs)
+        table.decode_columns(row_schema, pairs)
     }
 
     pub(crate) fn shard_count(&self, range: &TableRowKeyRange) -> usize {

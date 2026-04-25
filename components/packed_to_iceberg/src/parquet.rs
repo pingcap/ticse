@@ -17,10 +17,12 @@ use parquet::{
 };
 
 use crate::{
-    IcebergTableBatch, IcebergValue, context::PackedExportContext, export::IcebergNestedFieldExt,
+    IcebergColumnBatch, IcebergValue,
+    context::PackedExportContext,
+    export::{IcebergNestedFieldExt, validate_columnar_shape},
 };
 
-/// One in-memory parquet data file payload built from one `IcebergTableBatch`.
+/// One in-memory parquet data file payload built from one `IcebergColumnBatch`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IcebergParquetBytes {
     pub row_count: usize,
@@ -36,10 +38,11 @@ pub struct IcebergDataFileFacts {
     pub row_count: usize,
 }
 
-impl IcebergTableBatch {
+impl IcebergColumnBatch {
     /// Encode this batch into one parquet data file payload, ready for a later
     /// DFS/object-store write seam.
     pub fn encode_parquet_bytes(&self) -> Result<IcebergParquetBytes, String> {
+        validate_columnar_shape(&self.columns, self.fields.len())?;
         let schema = self.fields.parquet_schema()?;
         let mut writer =
             SerializedFileWriter::new(Cursor::new(Vec::new()), schema, Default::default())
@@ -66,8 +69,12 @@ impl IcebergTableBatch {
                     field.name, field_idx
                 ));
             };
+            let column = self
+                .columns
+                .get(field_idx)
+                .expect("batch shape was validated before parquet writing");
 
-            field.write_parquet_column(field_idx, &self.rows, &mut column_writer)?;
+            field.write_parquet_column(column, &mut column_writer)?;
             column_writer
                 .close()
                 .map_err(|e| format!("failed to close parquet column {}: {e}", field.name))?;
@@ -94,7 +101,7 @@ impl IcebergTableBatch {
             )
         })?;
         Ok(IcebergParquetBytes {
-            row_count: self.rows.len(),
+            row_count: self.row_count(),
             bytes: Bytes::from(buffer.into_inner()),
         })
     }
@@ -199,29 +206,25 @@ impl ParquetFieldSchemaExt for IcebergSpecNestedField {
 trait ParquetColumnWriterExt {
     fn write_parquet_column(
         &self,
-        field_idx: usize,
-        rows: &[Vec<Option<IcebergValue>>],
+        column: &[Option<IcebergValue>],
         column_writer: &mut SerializedColumnWriter<'_>,
     ) -> Result<(), String>;
 
     fn write_long_parquet_column(
         &self,
-        field_idx: usize,
-        rows: &[Vec<Option<IcebergValue>>],
+        column: &[Option<IcebergValue>],
         column_writer: &mut SerializedColumnWriter<'_>,
     ) -> Result<(), String>;
 
     fn write_string_parquet_column(
         &self,
-        field_idx: usize,
-        rows: &[Vec<Option<IcebergValue>>],
+        column: &[Option<IcebergValue>],
         column_writer: &mut SerializedColumnWriter<'_>,
     ) -> Result<(), String>;
 
     fn write_timestamp_parquet_column(
         &self,
-        field_idx: usize,
-        rows: &[Vec<Option<IcebergValue>>],
+        column: &[Option<IcebergValue>],
         column_writer: &mut SerializedColumnWriter<'_>,
     ) -> Result<(), String>;
 
@@ -236,19 +239,16 @@ trait ParquetColumnWriterExt {
 impl ParquetColumnWriterExt for IcebergSpecNestedField {
     fn write_parquet_column(
         &self,
-        field_idx: usize,
-        rows: &[Vec<Option<IcebergValue>>],
+        column: &[Option<IcebergValue>],
         column_writer: &mut SerializedColumnWriter<'_>,
     ) -> Result<(), String> {
         match self.primitive_type()? {
-            IcebergSpecPrimitiveType::Long => {
-                self.write_long_parquet_column(field_idx, rows, column_writer)
-            }
+            IcebergSpecPrimitiveType::Long => self.write_long_parquet_column(column, column_writer),
             IcebergSpecPrimitiveType::String => {
-                self.write_string_parquet_column(field_idx, rows, column_writer)
+                self.write_string_parquet_column(column, column_writer)
             }
             IcebergSpecPrimitiveType::Timestamp => {
-                self.write_timestamp_parquet_column(field_idx, rows, column_writer)
+                self.write_timestamp_parquet_column(column, column_writer)
             }
             other => Err(format!(
                 "parquet encoding does not support Iceberg field {} type {:?}",
@@ -259,11 +259,10 @@ impl ParquetColumnWriterExt for IcebergSpecNestedField {
 
     fn write_long_parquet_column(
         &self,
-        field_idx: usize,
-        rows: &[Vec<Option<IcebergValue>>],
+        column: &[Option<IcebergValue>],
         column_writer: &mut SerializedColumnWriter<'_>,
     ) -> Result<(), String> {
-        let (values, def_levels) = ParquetColumnValues::new(self, field_idx, rows).long()?;
+        let (values, def_levels) = ParquetColumnValues::new(self, column).long()?;
         let written = column_writer
             .typed::<Int64Type>()
             .write_batch(&values, def_levels.as_deref(), None)
@@ -273,11 +272,10 @@ impl ParquetColumnWriterExt for IcebergSpecNestedField {
 
     fn write_string_parquet_column(
         &self,
-        field_idx: usize,
-        rows: &[Vec<Option<IcebergValue>>],
+        column: &[Option<IcebergValue>],
         column_writer: &mut SerializedColumnWriter<'_>,
     ) -> Result<(), String> {
-        let (values, def_levels) = ParquetColumnValues::new(self, field_idx, rows).string()?;
+        let (values, def_levels) = ParquetColumnValues::new(self, column).string()?;
         let written = column_writer
             .typed::<ByteArrayType>()
             .write_batch(&values, def_levels.as_deref(), None)
@@ -287,11 +285,10 @@ impl ParquetColumnWriterExt for IcebergSpecNestedField {
 
     fn write_timestamp_parquet_column(
         &self,
-        field_idx: usize,
-        rows: &[Vec<Option<IcebergValue>>],
+        column: &[Option<IcebergValue>],
         column_writer: &mut SerializedColumnWriter<'_>,
     ) -> Result<(), String> {
-        let (values, def_levels) = ParquetColumnValues::new(self, field_idx, rows).timestamp()?;
+        let (values, def_levels) = ParquetColumnValues::new(self, column).timestamp()?;
         let written = column_writer
             .typed::<Int64Type>()
             .write_batch(&values, def_levels.as_deref(), None)
@@ -317,28 +314,19 @@ impl ParquetColumnWriterExt for IcebergSpecNestedField {
 
 struct ParquetColumnValues<'a> {
     field: &'a IcebergSpecNestedField,
-    field_idx: usize,
-    rows: &'a [Vec<Option<IcebergValue>>],
+    column: &'a [Option<IcebergValue>],
 }
 
 impl<'a> ParquetColumnValues<'a> {
-    fn new(
-        field: &'a IcebergSpecNestedField,
-        field_idx: usize,
-        rows: &'a [Vec<Option<IcebergValue>>],
-    ) -> Self {
-        Self {
-            field,
-            field_idx,
-            rows,
-        }
+    fn new(field: &'a IcebergSpecNestedField, column: &'a [Option<IcebergValue>]) -> Self {
+        Self { field, column }
     }
 
     fn long(&self) -> Result<(Vec<i64>, Option<Vec<i16>>), String> {
-        let mut values = Vec::with_capacity(self.rows.len());
-        let mut def_levels = (!self.field.required).then(|| Vec::with_capacity(self.rows.len()));
-        for (row_idx, row) in self.rows.iter().enumerate() {
-            match self.row_value(row_idx, row)? {
+        let mut values = Vec::with_capacity(self.column.len());
+        let mut def_levels = (!self.field.required).then(|| Vec::with_capacity(self.column.len()));
+        for (row_idx, value) in self.column.iter().enumerate() {
+            match value.as_ref() {
                 Some(IcebergValue::Long(value)) => {
                     values.push(*value);
                     if let Some(def_levels) = def_levels.as_mut() {
@@ -364,10 +352,10 @@ impl<'a> ParquetColumnValues<'a> {
     }
 
     fn string(&self) -> Result<(Vec<ByteArray>, Option<Vec<i16>>), String> {
-        let mut values = Vec::with_capacity(self.rows.len());
-        let mut def_levels = (!self.field.required).then(|| Vec::with_capacity(self.rows.len()));
-        for (row_idx, row) in self.rows.iter().enumerate() {
-            match self.row_value(row_idx, row)? {
+        let mut values = Vec::with_capacity(self.column.len());
+        let mut def_levels = (!self.field.required).then(|| Vec::with_capacity(self.column.len()));
+        for (row_idx, value) in self.column.iter().enumerate() {
+            match value.as_ref() {
                 Some(IcebergValue::String(value)) => {
                     values.push(ByteArray::from(value.as_str()));
                     if let Some(def_levels) = def_levels.as_mut() {
@@ -393,10 +381,10 @@ impl<'a> ParquetColumnValues<'a> {
     }
 
     fn timestamp(&self) -> Result<(Vec<i64>, Option<Vec<i16>>), String> {
-        let mut values = Vec::with_capacity(self.rows.len());
-        let mut def_levels = (!self.field.required).then(|| Vec::with_capacity(self.rows.len()));
-        for (row_idx, row) in self.rows.iter().enumerate() {
-            match self.row_value(row_idx, row)? {
+        let mut values = Vec::with_capacity(self.column.len());
+        let mut def_levels = (!self.field.required).then(|| Vec::with_capacity(self.column.len()));
+        for (row_idx, value) in self.column.iter().enumerate() {
+            match value.as_ref() {
                 Some(IcebergValue::DateTimeMicros(value)) => {
                     values.push(*value);
                     if let Some(def_levels) = def_levels.as_mut() {
@@ -419,23 +407,6 @@ impl<'a> ParquetColumnValues<'a> {
             }
         }
         Ok((values, def_levels))
-    }
-
-    fn row_value<'row>(
-        &self,
-        row_idx: usize,
-        row: &'row [Option<IcebergValue>],
-    ) -> Result<Option<&'row IcebergValue>, String> {
-        row.get(self.field_idx)
-            .ok_or_else(|| {
-                format!(
-                    "row {row_idx} has {} columns but parquet writer needs field {} at index {}",
-                    row.len(),
-                    self.field.name,
-                    self.field_idx
-                )
-            })
-            .map(|value| value.as_ref())
     }
 
     fn required_null_error(&self, row_idx: usize) -> Result<(), String> {

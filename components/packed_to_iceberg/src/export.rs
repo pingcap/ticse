@@ -1,14 +1,17 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
 use api_version::{ApiV2, KvFormat};
-use chrono::NaiveDateTime;
+use chrono::NaiveDate;
 use collections::HashSet;
 use iceberg::spec::{
     NestedField as IcebergSpecNestedField, PrimitiveType as IcebergSpecPrimitiveType,
     Type as IcebergSpecType,
 };
 use schema::schema::{ColumnInfo, DbInfo, TableInfo};
-use tidb_query_datatype::{FieldTypeFlag, FieldTypeTp, codec::table::encode_row_key_prefix};
+use tidb_query_datatype::{
+    FieldTypeFlag, FieldTypeTp,
+    codec::{Datum, table::encode_row_key_prefix},
+};
 
 use crate::row_schema::ExportRowSchema;
 
@@ -70,74 +73,105 @@ impl ResolvedExportTable {
         Ok(format!("{root}/{database}/{table}"))
     }
 
-    /// Turn decoded rows for this resolved table into the typed in-memory
-    /// Iceberg batch seam.
+    /// Turn decoded columns for this resolved table into the typed in-memory
+    /// Iceberg columnar batch seam.
     pub fn build_iceberg_table_batch(
         &self,
-        rows: ExportTableRows,
-    ) -> Result<IcebergTableBatch, String> {
+        columns: ExportColumns,
+    ) -> Result<IcebergColumnBatch, String> {
         let row_schema = ExportRowSchema::new(&self.table_info)?;
-        let fields = row_schema
+        let expected_column_names = row_schema.column_names();
+        let actual_column_names = columns
             .columns
             .iter()
-            .map(|column| column.to_iceberg_field())
-            .collect::<Result<Vec<_>, _>>()?;
-        let expected_column_names = fields
-            .iter()
-            .map(|field| field.name.clone())
+            .map(|column| column.info.name.o.clone())
             .collect::<Vec<_>>();
-        if rows.column_names != expected_column_names {
+        if actual_column_names != expected_column_names {
             return Err(format!(
                 "row columns {:?} do not match resolved table columns {:?}",
-                rows.column_names, expected_column_names
+                actual_column_names, expected_column_names
             ));
         }
 
-        let typed_rows = rows
-            .rows
+        let (fields, typed_columns) = columns
+            .columns
             .into_iter()
-            .enumerate()
-            .map(|(row_idx, row)| fields.convert_export_row(row_idx, row))
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(IcebergTableBatch {
+            .map(ExportColumn::into_iceberg_column)
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter()
+            .unzip();
+        Ok(IcebergColumnBatch {
             database_name: self.database_name.clone(),
             table_name: self.table_info.name.o.clone(),
             fields,
-            rows: typed_rows,
+            columns: typed_columns,
         })
     }
 
-    pub(crate) fn empty_export_rows(&self) -> Result<ExportTableRows, String> {
+    pub(crate) fn empty_export_columns(&self) -> Result<ExportColumns, String> {
         let row_schema = ExportRowSchema::new(&self.table_info)?;
-        Ok(ExportTableRows {
-            column_names: row_schema.column_names(),
-            rows: Vec::new(),
+        Ok(ExportColumns {
+            columns: row_schema
+                .columns
+                .into_iter()
+                .map(|info| ExportColumn {
+                    info,
+                    values: Vec::new(),
+                })
+                .collect(),
         })
     }
 
-    pub(crate) fn decode_rows(
+    pub(crate) fn decode_columns(
         &self,
         row_schema: ExportRowSchema,
         pairs: Vec<(Vec<u8>, Vec<u8>)>,
-    ) -> Result<ExportTableRows, String> {
-        let mut rows = Vec::with_capacity(pairs.len());
+    ) -> Result<ExportColumns, String> {
+        let mut columns = row_schema
+            .columns
+            .iter()
+            .cloned()
+            .map(|info| ExportColumn {
+                info,
+                values: Vec::with_capacity(pairs.len()),
+            })
+            .collect::<Vec<_>>();
         for (key, value) in pairs {
             let (_, inner_key) = ApiV2::strip_keyspace(&key)
                 .map_err(|e| format!("failed to strip keyspace prefix from row key: {e}"))?;
-            rows.push(row_schema.decode_record_key_value_as_strings(inner_key, &value)?);
+            let row = row_schema.decode_record_key_value(inner_key, &value)?;
+            for (column, value) in columns.iter_mut().zip(row) {
+                column.values.push(value);
+            }
         }
-        Ok(ExportTableRows {
-            column_names: row_schema.column_names(),
-            rows,
-        })
+        Ok(ExportColumns { columns })
     }
 }
 
-/// One table's decoded rows, kept in export column order in memory.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ExportTableRows {
-    pub column_names: Vec<String>,
-    pub rows: Vec<Vec<Option<String>>>,
+/// One table's decoded values, kept column-by-column in export column order.
+#[derive(Clone, Debug)]
+pub struct ExportColumns {
+    pub columns: Vec<ExportColumn>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ExportColumn {
+    pub info: ColumnInfo,
+    pub values: Vec<Datum>,
+}
+
+impl ExportColumn {
+    fn into_iceberg_column(
+        self,
+    ) -> Result<(IcebergSpecNestedField, Vec<Option<IcebergValue>>), String> {
+        let ExportColumn { info, values } = self;
+        let field = info.to_iceberg_field()?;
+        let values = values
+            .into_iter()
+            .map(|value| field.convert_export_datum(&info, value))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok((field, values))
+    }
 }
 
 /// One typed cell in the in-memory Iceberg-facing batch.
@@ -148,16 +182,20 @@ pub enum IcebergValue {
     DateTimeMicros(i64),
 }
 
-/// One resolved table, re-expressed as an Iceberg-facing in-memory batch.
+/// One resolved table, re-expressed as an Iceberg-facing columnar batch.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct IcebergTableBatch {
+pub struct IcebergColumnBatch {
     pub database_name: String,
     pub table_name: String,
     pub fields: Vec<IcebergSpecNestedField>,
-    pub rows: Vec<Vec<Option<IcebergValue>>>,
+    pub columns: Vec<Vec<Option<IcebergValue>>>,
 }
 
-impl IcebergTableBatch {
+impl IcebergColumnBatch {
+    pub(crate) fn row_count(&self) -> usize {
+        self.columns.first().map_or(0, Vec::len)
+    }
+
     /// Reassign this batch's field ids to the canonical numbering used when an
     /// Iceberg library creates a brand-new table from scratch.
     ///
@@ -185,8 +223,23 @@ impl IcebergTableBatch {
                     })
                 })
                 .collect::<Result<Vec<_>, String>>()?,
-            rows: self.rows.clone(),
+            columns: self.columns.clone(),
         })
+    }
+}
+
+pub(crate) fn validate_columnar_shape<T>(
+    columns: &[Vec<Option<T>>],
+    expected_column_count: usize,
+) -> Result<(), String> {
+    if columns.len() == expected_column_count
+        && columns
+            .iter()
+            .all(|c| c.len() == columns.first().map_or(0, Vec::len))
+    {
+        Ok(())
+    } else {
+        Err("invalid column batch shape".to_owned())
     }
 }
 
@@ -274,6 +327,7 @@ impl ExportTableResolver for [DbInfo] {
 pub(crate) trait IcebergColumnExt {
     fn to_iceberg_field(&self) -> Result<IcebergSpecNestedField, String>;
     fn to_iceberg_primitive_type(&self) -> Result<IcebergSpecPrimitiveType, String>;
+    fn is_textual_column(&self) -> bool;
 }
 
 impl IcebergColumnExt for ColumnInfo {
@@ -327,44 +381,32 @@ impl IcebergColumnExt for ColumnInfo {
             )),
         }
     }
-}
 
-trait IcebergRowFieldsExt {
-    fn convert_export_row(
-        &self,
-        row_idx: usize,
-        row: Vec<Option<String>>,
-    ) -> Result<Vec<Option<IcebergValue>>, String>;
-}
-
-impl IcebergRowFieldsExt for [IcebergSpecNestedField] {
-    fn convert_export_row(
-        &self,
-        row_idx: usize,
-        row: Vec<Option<String>>,
-    ) -> Result<Vec<Option<IcebergValue>>, String> {
-        if row.len() != self.len() {
-            return Err(format!(
-                "row {} has {} values but schema expects {}",
-                row_idx,
-                row.len(),
-                self.len()
-            ));
-        }
-
-        self.iter()
-            .zip(row)
-            .map(|(field, value)| field.convert_export_value(value))
-            .collect()
+    fn is_textual_column(&self) -> bool {
+        matches!(
+            FieldTypeTp::from_i32(self.field_type.tp),
+            Some(FieldTypeTp::VarChar | FieldTypeTp::VarString | FieldTypeTp::String)
+        ) && self.field_type.collate != "binary"
     }
 }
 
 pub(crate) trait IcebergNestedFieldExt {
     fn primitive_type(&self) -> Result<&IcebergSpecPrimitiveType, String>;
 
-    fn convert_export_value(&self, value: Option<String>) -> Result<Option<IcebergValue>, String>;
+    fn convert_export_datum(
+        &self,
+        column: &ColumnInfo,
+        value: Datum,
+    ) -> Result<Option<IcebergValue>, String>;
 
-    fn parse_datetime_micros(&self, value: &str) -> Result<i64, String>;
+    fn datum_as_long(&self, value: Datum) -> Result<i64, String>;
+
+    fn datum_as_string(&self, column: &ColumnInfo, value: Datum) -> Result<String, String>;
+
+    fn datetime_micros(
+        &self,
+        value: tidb_query_datatype::codec::mysql::Time,
+    ) -> Result<i64, String>;
 }
 
 impl IcebergNestedFieldExt for IcebergSpecNestedField {
@@ -378,22 +420,32 @@ impl IcebergNestedFieldExt for IcebergSpecNestedField {
         }
     }
 
-    fn convert_export_value(&self, value: Option<String>) -> Result<Option<IcebergValue>, String> {
-        let Some(value) = value else {
+    fn convert_export_datum(
+        &self,
+        column: &ColumnInfo,
+        value: Datum,
+    ) -> Result<Option<IcebergValue>, String> {
+        if matches!(value, Datum::Null) {
             return Ok(None);
-        };
-
+        }
         match self.primitive_type()? {
-            IcebergSpecPrimitiveType::Long => value
-                .parse::<i64>()
-                .map(IcebergValue::Long)
-                .map(Some)
-                .map_err(|e| format!("column {} expected i64-compatible text: {e}", self.name)),
-            IcebergSpecPrimitiveType::String => Ok(Some(IcebergValue::String(value))),
-            IcebergSpecPrimitiveType::Timestamp => self
-                .parse_datetime_micros(&value)
-                .map(IcebergValue::DateTimeMicros)
+            IcebergSpecPrimitiveType::Long => {
+                self.datum_as_long(value).map(IcebergValue::Long).map(Some)
+            }
+            IcebergSpecPrimitiveType::String => self
+                .datum_as_string(column, value)
+                .map(IcebergValue::String)
                 .map(Some),
+            IcebergSpecPrimitiveType::Timestamp => match value {
+                Datum::Time(time) => self
+                    .datetime_micros(time)
+                    .map(IcebergValue::DateTimeMicros)
+                    .map(Some),
+                other => Err(format!(
+                    "column {} expected TiDB Time, got {other:?}",
+                    self.name
+                )),
+            },
             other => Err(format!(
                 "column {} type {:?} is not supported by the Iceberg batch value converter",
                 self.name, other
@@ -401,17 +453,40 @@ impl IcebergNestedFieldExt for IcebergSpecNestedField {
         }
     }
 
-    fn parse_datetime_micros(&self, value: &str) -> Result<i64, String> {
-        const DATETIME_FORMATS: [&str; 2] = ["%Y-%m-%d %H:%M:%S%.f", "%Y-%m-%d %H:%M:%S"];
-        DATETIME_FORMATS
-            .iter()
-            .find_map(|format| NaiveDateTime::parse_from_str(value, format).ok())
-            .map(|datetime| datetime.and_utc().timestamp_micros())
-            .ok_or_else(|| {
-                format!(
-                    "column {} expected DATETIME text like 2006-01-02 15:04:05[.123456], got {}",
-                    self.name, value
-                )
+    fn datum_as_long(&self, value: Datum) -> Result<i64, String> {
+        match value {
+            Datum::I64(value) => Ok(value),
+            Datum::U64(value) => i64::try_from(value)
+                .map_err(|e| format!("column {} expected i64-compatible integer: {e}", self.name)),
+            other => Err(format!(
+                "column {} expected integer datum, got {other:?}",
+                self.name
+            )),
+        }
+    }
+
+    fn datum_as_string(&self, column: &ColumnInfo, value: Datum) -> Result<String, String> {
+        match value {
+            Datum::Bytes(value) if column.is_textual_column() => {
+                Ok(String::from_utf8_lossy(&value).into_owned())
+            }
+            Datum::Dec(value) => Ok(value.to_string()),
+            other => Err(format!(
+                "column {} expected string-compatible datum, got {other:?}",
+                self.name
+            )),
+        }
+    }
+
+    fn datetime_micros(
+        &self,
+        value: tidb_query_datatype::codec::mysql::Time,
+    ) -> Result<i64, String> {
+        NaiveDate::from_ymd_opt(value.year() as i32, value.month(), value.day())
+            .and_then(|date| {
+                date.and_hms_micro_opt(value.hour(), value.minute(), value.second(), value.micro())
             })
+            .map(|datetime| datetime.and_utc().timestamp_micros())
+            .ok_or_else(|| format!("column {} has invalid TiDB datetime {value}", self.name))
     }
 }

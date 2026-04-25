@@ -28,7 +28,7 @@ use iceberg::{
 use url::Url;
 use uuid::Uuid;
 
-use crate::{IcebergDataFileFacts, IcebergTableBatch, context::PackedExportContext};
+use crate::{IcebergColumnBatch, IcebergDataFileFacts, context::PackedExportContext};
 
 /// Minimal persisted-file facts returned after writing the first Iceberg table
 /// metadata JSON to one DFS/object-store key.
@@ -51,7 +51,7 @@ pub struct IcebergSnapshotManifestFacts {
     pub manifest_list_file_size_bytes: u64,
 }
 
-impl IcebergTableBatch {
+impl IcebergColumnBatch {
     /// Convert the current batch columns into an official Iceberg schema.
     pub fn to_iceberg_schema(&self) -> Result<IcebergSpecSchema, String> {
         let iceberg_fields = self
@@ -301,7 +301,7 @@ impl PackedExportContext {
     /// Publish compatible in-memory batches as one brand-new Iceberg table.
     pub async fn publish_initial_table_batches(
         &mut self,
-        batches: &[IcebergTableBatch],
+        batches: &[IcebergColumnBatch],
         table_object_key: impl Into<String>,
     ) -> Result<IcebergMetadataFileFacts, String> {
         let table_object_key = table_object_key.into();
@@ -513,7 +513,7 @@ impl PackedExportContext {
     }
 }
 
-impl IcebergTableBatch {
+impl IcebergColumnBatch {
     fn fresh_publish_batches_with(&self, rest: &[Self]) -> Result<Vec<Self>, String> {
         let fresh_first = self.with_fresh_field_ids()?;
         let mut fresh_batches = Vec::with_capacity(rest.len() + 1);

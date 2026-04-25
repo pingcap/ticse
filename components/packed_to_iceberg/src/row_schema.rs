@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use collections::HashSet;
 use schema::schema::{ColumnInfo, TableInfo, convert_column_infos_to_tipb};
 use tidb_query_datatype::{
-    FieldTypeFlag, FieldTypeTp,
+    FieldTypeFlag,
     codec::{
         Datum, datum,
         table::{
@@ -69,11 +69,7 @@ impl ExportRowSchema {
         })
     }
 
-    pub fn decode_record_key_value_as_strings(
-        &self,
-        key: &[u8],
-        value: &[u8],
-    ) -> Result<Vec<Option<String>>, String> {
+    pub fn decode_record_key_value(&self, key: &[u8], value: &[u8]) -> Result<Vec<Datum>, String> {
         check_record_key(key).map_err(|e| format!("record key expected: {e}"))?;
         let row = cut_row(
             value.to_vec(),
@@ -104,7 +100,7 @@ impl ExportRowSchema {
             } else {
                 None
             };
-            decoded.push(datum.and_then(|datum| self.format_export_datum(column, datum)));
+            decoded.push(datum.unwrap_or(Datum::Null));
         }
         Ok(decoded)
     }
@@ -141,44 +137,6 @@ impl ExportRowSchema {
             handle = remaining;
         }
         Ok(decoded)
-    }
-
-    fn format_export_datum(&self, column: &ColumnInfo, datum: Datum) -> Option<String> {
-        match datum {
-            Datum::Null => None,
-            Datum::I64(v) => Some(v.to_string()),
-            Datum::U64(v) => Some(v.to_string()),
-            Datum::F64(v) => Some(v.to_string()),
-            Datum::Dur(v) => Some(v.to_string()),
-            Datum::Dec(v) => Some(v.to_string()),
-            Datum::Time(v) => Some(v.to_string()),
-            Datum::Json(v) => Some(v.to_string()),
-            Datum::Enum(v) => Some(v.to_string()),
-            Datum::Set(v) => Some(v.to_string()),
-            Datum::VectorFloat32(v) => Some(v.to_string()),
-            Datum::Bytes(v) => Some(if self.is_textual_column(column) {
-                String::from_utf8_lossy(&v).into_owned()
-            } else {
-                hex::encode(v)
-            }),
-            Datum::Min => Some("MIN".to_owned()),
-            Datum::Max => Some("MAX".to_owned()),
-        }
-    }
-
-    fn is_textual_column(&self, column: &ColumnInfo) -> bool {
-        match FieldTypeTp::from_i32(column.field_type.tp) {
-            Some(
-                FieldTypeTp::VarChar
-                | FieldTypeTp::VarString
-                | FieldTypeTp::String
-                | FieldTypeTp::TinyBlob
-                | FieldTypeTp::MediumBlob
-                | FieldTypeTp::Blob
-                | FieldTypeTp::LongBlob,
-            ) => column.field_type.collate != "binary",
-            _ => false,
-        }
     }
 }
 
