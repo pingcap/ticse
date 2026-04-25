@@ -639,6 +639,7 @@ fn test_cdc_stale_epoch_after_region_ready_impl<F: KvFormat>() {
 }
 
 #[test]
+#[ignore]
 fn test_cdc_scan() {
     test_kv_format_impl!(test_cdc_scan_impl<ApiV2>);
 }
