@@ -1109,6 +1109,12 @@ impl SegmentTicker {
         &self.segments[current_tick_seg_idx..next_tick_seg_idx]
     }
 
+    fn maybe_update_tick_interval_ms(&mut self, tick_interval_ms: u64) {
+        if tick_interval_ms <= self.tick_interval_ms || self.tick_segment_idx == 0 {
+            self.tick_interval_ms = tick_interval_ms;
+        }
+    }
+
     fn insert(&mut self, region_id: u64) {
         let seg_idx = self.region_segment_idx(region_id);
         self.segments[seg_idx].insert(region_id);
@@ -1184,7 +1190,8 @@ impl RaftIdleWorker {
         let mut update_regions = HashSet::new();
         loop {
             self.ctx.maybe_refresh_raft_config();
-            self.ticker.tick_interval_ms = Self::idle_tick_interval_ms(&self.ctx.cfg);
+            self.ticker
+                .maybe_update_tick_interval_ms(Self::idle_tick_interval_ms(&self.ctx.cfg));
             let loop_start = match self.receive_msgs(&mut update_regions) {
                 Ok(start_time) => start_time,
                 Err(_) => return,
