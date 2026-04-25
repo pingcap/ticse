@@ -148,6 +148,7 @@ pub struct LoadDataContext {
     // here so the worker thread pool outlives any in-flight task threads.
     pub runtime: Arc<AsyncSafeRuntime>,
     pub master_key: MasterKey,
+    pub encryption_key_manager: Arc<cloud_encryption::EncryptionKeyManager>,
 }
 
 #[derive(Clone, Default)]

@@ -17,7 +17,7 @@ use std::{
 };
 
 use bytes::BufMut;
-use cloud_encryption::MasterKey;
+use cloud_encryption::{EncryptionKeyManager, MasterKey};
 use collections::HashSet;
 use crossbeam::channel::RecvTimeoutError;
 use dashmap::{DashMap, DashSet};
@@ -161,6 +161,7 @@ impl Engine {
         let ia_ctx = create_ia_ctx(opts.clone(), fs.clone(), meta_fd_cache.clone());
         let (metas, files_in_blacklist) =
             tikv_util::init_task_local_sync(|| EngineCore::read_meta(meta_iter))?;
+        let encryption_key_manager = Arc::new(EncryptionKeyManager::new());
         let dfs_load_limiter = DfsLoadLimiter::new(&config, &opts);
         let core = EngineCore {
             engine_id: AtomicU64::new(meta_iter.engine_id()),
@@ -183,6 +184,7 @@ impl Engine {
                 allow_fallback_local,
                 id_allocator.clone(),
                 master_key.clone(),
+                encryption_key_manager.clone(),
                 security_mgr,
                 opts.local_dirs.clone(),
                 opts.for_restore,
@@ -206,6 +208,7 @@ impl Engine {
                 ))
             }),
             master_key,
+            encryption_key_manager,
             txn_chunk_mgr,
             ia_ctx,
             schema_files: Arc::new(DashMap::new()),
@@ -221,6 +224,8 @@ impl Engine {
 
         info!("engine load {} shards", metas.len());
         tikv_util::init_task_local_sync(|| en.load_shards(metas, recoverer, None))?;
+        en.encryption_key_manager
+            .try_set_legacy_mode_from_global_master_key(&en.master_key);
         if set_loaded {
             en.set_loaded();
         }
@@ -482,6 +487,7 @@ pub struct EngineCore {
     pub(crate) ks_safepoint_v2: Option<Arc<DashMap<u32, u64>>>,
     pub(crate) cluster_gc_states: RollingRetriever<Arc<ClusterGcStates>>,
     pub(crate) master_key: MasterKey,
+    pub(crate) encryption_key_manager: Arc<EncryptionKeyManager>,
     pub(crate) txn_chunk_mgr: TxnChunkManager,
     pub(crate) ia_ctx: IaCtx,
     pub(crate) files_in_blacklist: Arc<HashSet<u64>>,
@@ -587,7 +593,13 @@ impl EngineCore {
 
     fn new_shard_from_change_set(&self, cs: ChangeSet) -> Shard {
         let engine_id = self.engine_id.load(Ordering::Acquire);
-        let shard = Shard::new_for_ingest(engine_id, &cs, self.opts.clone(), &self.master_key);
+        let shard = Shard::new_for_ingest(
+            engine_id,
+            &cs,
+            self.opts.clone(),
+            &self.master_key,
+            self.encryption_key_manager.clone(),
+        );
         let data = shard.get_data();
         info!(
             "ingest shard {} mem_table_snap_version {}, inner_key_off {}, change {:?}",
@@ -744,6 +756,9 @@ impl EngineCore {
             if let Some(shards) = shards_entry {
                 shards.remove(&shard_id);
             }
+
+            self.encryption_key_manager
+                .deregister_current_key_for_shard(shard_id);
             return true;
         }
         false
@@ -921,7 +936,7 @@ impl EngineCore {
             ZSTD_COMPRESSION,
             zstd_compression_lvl,
             checksum_type,
-            shard.encryption_key.clone(),
+            shard.get_encryption_key().clone(),
         );
         let mut fids = vec![];
 
@@ -1315,6 +1330,14 @@ impl EngineCore {
         self.master_key.clone()
     }
 
+    pub fn get_dfs(&self) -> Arc<dyn dfs::Dfs> {
+        self.fs.clone()
+    }
+
+    pub fn get_encryption_key_manager(&self) -> Arc<EncryptionKeyManager> {
+        self.encryption_key_manager.clone()
+    }
+
     pub fn is_ia_enabled(&self) -> bool {
         self.ia_ctx.is_enabled()
     }
@@ -1471,6 +1494,10 @@ pub fn new_tmp_filename(file_id: u64, tmp_id: u64) -> PathBuf {
 
 pub fn new_blob_filename(file_id: u64) -> PathBuf {
     PathBuf::from(format!("{:016x}{}", file_id, BLOB_FILE_SUFFIX))
+}
+
+pub fn new_encryption_dict_filename(file_id: u64) -> PathBuf {
+    PathBuf::from(format!("{:016x}.encdict", file_id))
 }
 
 pub fn new_schema_filename(file_id: u64) -> PathBuf {
