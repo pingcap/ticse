@@ -521,12 +521,12 @@ pre-coverage-report:
 	cargo llvm-cov clean --workspace
 
 test-with-coverage: pre-test
-	cargo llvm-cov nextest -P ci \
+	cargo llvm-cov nextest -P coverage \
 		$(UNIT_TEST_PACKAGES_STR) \
 		--tests \
 		--no-report
 	if [ "$(SKIP_COVERAGE_TESTS_PACKAGE)" != "1" ]; then \
-	cargo llvm-cov nextest -P ci -p tests \
+	cargo llvm-cov nextest -P coverage -p tests \
 		--test cloud_engine --test cloud_engine_failpoints \
 		--test-threads=4 \
 		--no-report; \
