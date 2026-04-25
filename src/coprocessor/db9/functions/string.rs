@@ -226,37 +226,59 @@ pub(in super::super) fn eval_substring_function(
     let from_value = iter.next().unwrap();
     let for_value = iter.next();
 
-    let StoredValue::Text(text) = value else {
-        return Ok(StoredValue::Null);
-    };
+    match value {
+        StoredValue::Text(text) => {
+            if matches!(from_value, StoredValue::Text(_)) && for_value.is_none() {
+                return Err(Error::Other(format!(
+                    "DB9 function '{}' regex mode is not supported yet",
+                    function_name
+                )));
+            }
 
-    if matches!(from_value, StoredValue::Text(_)) && for_value.is_none() {
-        return Err(Error::Other(format!(
-            "DB9 function '{}' regex mode is not supported yet",
-            function_name
-        )));
+            let start = match substring_position_arg(&from_value)? {
+                Some(value) => value,
+                None => return Ok(StoredValue::Null),
+            };
+            let len = match for_value {
+                Some(StoredValue::Null) => return Ok(StoredValue::Null),
+                Some(StoredValue::Int32(value)) => Some(i64::from(value)),
+                Some(StoredValue::Int64(value)) => Some(value),
+                Some(_) => None,
+                None => None,
+            };
+            if matches!(len, Some(value) if value < 0) {
+                return Err(Error::Other(
+                    "negative substring length not allowed".to_owned(),
+                ));
+            }
+
+            Ok(StoredValue::Text(substring_text_positional(
+                &text, start, len,
+            )))
+        }
+        StoredValue::Bytes(bytes) => {
+            let start = match substring_position_arg(&from_value)? {
+                Some(value) => value,
+                None => return Ok(StoredValue::Null),
+            };
+            let len = match for_value {
+                Some(StoredValue::Null) => return Ok(StoredValue::Null),
+                Some(StoredValue::Int32(value)) => Some(i64::from(value)),
+                Some(StoredValue::Int64(value)) => Some(value),
+                Some(_) => None,
+                None => None,
+            };
+            if matches!(len, Some(value) if value < 0) {
+                return Err(Error::Other(
+                    "negative substring length not allowed".to_owned(),
+                ));
+            }
+            Ok(StoredValue::Bytes(substring_bytes_positional(
+                bytes, start, len,
+            )))
+        }
+        _ => Ok(StoredValue::Null),
     }
-
-    let start = match substring_position_arg(&from_value)? {
-        Some(value) => value,
-        None => return Ok(StoredValue::Null),
-    };
-    let len = match for_value {
-        Some(StoredValue::Null) => return Ok(StoredValue::Null),
-        Some(StoredValue::Int32(value)) => Some(i64::from(value)),
-        Some(StoredValue::Int64(value)) => Some(value),
-        Some(_) => None,
-        None => None,
-    };
-    if matches!(len, Some(value) if value < 0) {
-        return Err(Error::Other(
-            "negative substring length not allowed".to_owned(),
-        ));
-    }
-
-    Ok(StoredValue::Text(substring_text_positional(
-        &text, start, len,
-    )))
 }
 
 pub(in super::super) fn eval_repeat_function(
@@ -325,6 +347,30 @@ fn substring_text_positional(text: &str, start: i64, len: Option<i64>) -> String
             .collect(),
         None => chars.iter().skip(start_idx).collect(),
     }
+}
+
+fn substring_bytes_positional(mut bytes: Vec<u8>, start: i64, count: Option<i64>) -> Vec<u8> {
+    let start_idx = if start <= 1 {
+        0usize
+    } else {
+        usize::try_from(start - 1).unwrap_or(usize::MAX)
+    };
+    if start_idx >= bytes.len() {
+        bytes.clear();
+        return bytes;
+    }
+
+    let mut end = bytes.len();
+    if let Some(count) = count {
+        let count = count.max(0) as usize;
+        end = start_idx.saturating_add(count).min(bytes.len());
+    }
+
+    bytes.truncate(end);
+    if start_idx > 0 {
+        bytes.drain(..start_idx);
+    }
+    bytes
 }
 
 pub(in super::super) fn eval_strpos_function(
@@ -805,16 +851,8 @@ pub(in super::super) fn eval_overlay_function(
     }
 
     let mut iter = args.into_iter();
-    let base = match iter.next().unwrap() {
-        StoredValue::Null => return Ok(StoredValue::Null),
-        StoredValue::Text(value) => value,
-        _ => return Ok(StoredValue::Null),
-    };
-    let placing = match iter.next().unwrap() {
-        StoredValue::Null => return Ok(StoredValue::Null),
-        StoredValue::Text(value) => value,
-        _ => return Ok(StoredValue::Null),
-    };
+    let base = iter.next().unwrap();
+    let placing = iter.next().unwrap();
     let start = match iter.next().unwrap() {
         StoredValue::Int32(value) => i64::from(value),
         StoredValue::Int64(value) => value,
@@ -834,16 +872,39 @@ pub(in super::super) fn eval_overlay_function(
         ));
     }
 
-    let replacement_len = i64::try_from(placing.chars().count()).unwrap_or(i64::MAX);
+    match (base, placing) {
+        (StoredValue::Null, _) | (_, StoredValue::Null) => Ok(StoredValue::Null),
+        (StoredValue::Text(base), StoredValue::Text(placing)) => {
+            let replacement_len = i64::try_from(placing.chars().count()).unwrap_or(i64::MAX);
+            let count = count.unwrap_or(replacement_len);
+            let prefix = substring_text_positional(&base, 1, Some(start.saturating_sub(1)));
+            let suffix = substring_text_positional(&base, start.saturating_add(count), None);
+            let mut result = String::with_capacity(prefix.len() + placing.len() + suffix.len());
+            result.push_str(&prefix);
+            result.push_str(&placing);
+            result.push_str(&suffix);
+            check_output_byte_size(result.len())?;
+            Ok(StoredValue::Text(result))
+        }
+        (StoredValue::Bytes(base), StoredValue::Bytes(placing)) => Ok(StoredValue::Bytes(
+            overlay_bytes(base, &placing, start, count),
+        )),
+        _ => Ok(StoredValue::Null),
+    }
+}
+
+fn overlay_bytes(base: Vec<u8>, placing: &[u8], start: i64, count: Option<i64>) -> Vec<u8> {
+    if start <= 0 {
+        return base;
+    }
+
+    let replacement_len = i64::try_from(placing.len()).unwrap_or(i64::MAX);
     let count = count.unwrap_or(replacement_len);
-    let prefix = substring_text_positional(&base, 1, Some(start.saturating_sub(1)));
-    let suffix = substring_text_positional(&base, start.saturating_add(count), None);
-    let mut result = String::with_capacity(prefix.len() + placing.len() + suffix.len());
-    result.push_str(&prefix);
-    result.push_str(&placing);
-    result.push_str(&suffix);
-    check_output_byte_size(result.len())?;
-    Ok(StoredValue::Text(result))
+    let mut prefix = substring_bytes_positional(base.clone(), 1, Some(start.saturating_sub(1)));
+    let suffix = substring_bytes_positional(base, start.saturating_add(count), None);
+    prefix.extend_from_slice(placing);
+    prefix.extend_from_slice(&suffix);
+    prefix
 }
 
 pub(in super::super) fn eval_format_function(args: Vec<StoredValue>) -> Result<StoredValue> {
@@ -1060,6 +1121,44 @@ mod tests {
             )
             .unwrap(),
             StoredValue::Text("abc\t".into())
+        );
+        assert_eq!(
+            eval_substring_function(
+                "substring",
+                vec![
+                    StoredValue::Bytes(vec![1, 2, 3]),
+                    StoredValue::Int32(2),
+                    StoredValue::Int32(1),
+                ],
+            )
+            .unwrap(),
+            StoredValue::Bytes(vec![2])
+        );
+        assert_eq!(
+            eval_overlay_function(
+                "overlay",
+                vec![
+                    StoredValue::Bytes(vec![1, 2, 3, 4]),
+                    StoredValue::Bytes(vec![0xaa, 0xbb]),
+                    StoredValue::Int32(2),
+                    StoredValue::Int32(2),
+                ],
+            )
+            .unwrap(),
+            StoredValue::Bytes(vec![1, 0xaa, 0xbb, 4])
+        );
+        assert_eq!(
+            eval_overlay_function(
+                "overlay",
+                vec![
+                    StoredValue::Bytes(vec![1, 2, 3]),
+                    StoredValue::Bytes(vec![0xff]),
+                    StoredValue::Int32(2),
+                    StoredValue::Int32(-1),
+                ],
+            )
+            .unwrap(),
+            StoredValue::Bytes(vec![1, 0xff, 1, 2, 3])
         );
     }
 
