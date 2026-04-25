@@ -115,9 +115,9 @@ def write_latest_redirect(site_root: Path, latest_href: str) -> None:
 def build_rows(runs: list[CoverageRun], report_base_path: str) -> tuple[list[dict[str, Any]], str]:
     previous_by_branch: dict[str, CoverageRun] = {}
     rows: list[dict[str, Any]] = []
-    latest_href = "/"
 
-    for index, run in enumerate(runs):
+    # Iterate chronologically (oldest first) so delta is calculated correctly
+    for run in reversed(runs):
         previous_run = previous_by_branch.get(run.branch)
         delta = None if previous_run is None else round(run.line_rate - previous_run.line_rate, 2)
         report_href = relative_href(report_base_path, run.report_index)
@@ -140,9 +140,11 @@ def build_rows(runs: list[CoverageRun], report_base_path: str) -> tuple[list[dic
             "compare_href": compare_href,
         }
         rows.append(row)
-        if index == 0:
-            latest_href = report_href
         previous_by_branch[run.branch] = run
+
+    # Reverse back to newest-first for display and capture latest_href
+    rows.reverse()
+    latest_href = rows[0]["report_href"] if rows else "/"
 
     return rows, latest_href
 

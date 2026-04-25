@@ -78,7 +78,7 @@ while IFS= read -r -d '' tmp_manifest; do
 import json, sys
 d = json.load(open(sys.argv[1], 'r'))
 print(d.get('short_sha', d.get('sha', '')[:12]))
-" "${tmp_manifest}")
+" "${tmp_manifest}" | tr -cd '[:alnum:]')
 
     if [[ -z "${short_sha}" ]]; then
         echo "Warning: cannot determine short_sha for ${rel_path}, skipping" >&2
@@ -106,7 +106,7 @@ print(d.get('short_sha', d.get('sha', '')[:12]))
     mkdir -p "$(dirname "${local_manifest}")"
     cp "${tmp_manifest}" "${local_manifest}"
 
-    extract_report "${short_sha}"
+    extract_report "${short_sha}" || echo "Warning: Failed to extract report for ${short_sha}, skipping" >&2
 done < <(find "${tmp_dir}" -name "*.manifest.json" -print0)
 
 while IFS= read -r -d '' local_manifest; do
@@ -118,7 +118,7 @@ while IFS= read -r -d '' local_manifest; do
 import json, sys
 d = json.load(open(sys.argv[1], 'r'))
 print(d.get('short_sha', d.get('sha', '')[:12]))
-" "${local_manifest}" 2>/dev/null || true)
+" "${local_manifest}" 2>/dev/null | tr -cd '[:alnum:]' || true)
 
         rm -f "${local_manifest}"
 

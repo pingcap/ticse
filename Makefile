@@ -530,7 +530,7 @@ test-with-coverage: pre-test
 		--test-threads=4 \
 		--no-report
 	LOG_FILE=$(CURDIR)/random_test.log \
-		cargo llvm-cov test -P random -p tests \
+		cargo llvm-cov nextest -P random -p tests \
 		--test random test_random_all \
 		--no-report
 
