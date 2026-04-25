@@ -8,8 +8,8 @@ This directory hosts a small static site for historical coverage reports.
 - `deploy.sh`: build/start the web server stack.
 - `down.sh`: stop the web server stack.
 - `cron-refresh.sh`: refresh reports from MinIO and rebuild the landing page. Suitable for `crontab`.
-- `refresh.sh`: container entrypoint that syncs MinIO content and regenerates the index.
-- `generate_index.py`: scans synced manifests and emits `index.html`, `index.json`, and `latest/index.html`.
+- `refresh.sh`: container entrypoint that syncs MinIO tarballs/manifests, expands reports, and regenerates the index.
+- `generate_index.py`: scans synced manifest files and emits `index.html`, `index.json`, and `latest/index.html`.
 
 ## Setup
 
@@ -32,4 +32,4 @@ This directory hosts a small static site for historical coverage reports.
    */30 * * * * /path/to/cloud-storage-engine/scripts/coverage-site/cron-refresh.sh >> /var/log/cse-coverage-refresh.log 2>&1
    ```
 
-The site root is `scripts/coverage-site/public/`. Nginx serves it on `http://localhost:${COVERAGE_HTTP_PORT}`.
+The site root is `scripts/coverage-site/public/`. Synced raw MinIO objects live in `public/raw/`, extracted reports live in `public/storage/reports/`, and nginx serves the site on `http://localhost:${COVERAGE_HTTP_PORT}`.

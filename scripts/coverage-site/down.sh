@@ -4,8 +4,8 @@ set -euo pipefail
 
 script_dir=$(dirname "$(realpath "$0")")
 
-: "${MINIO_BUCKET:=pingyu-cse-coverage}"
-: "${COVERAGE_OBJECT_PREFIX:=coverage}"
+: "${MINIO_BUCKET:=pingyu-coverage}"
+: "${COVERAGE_OBJECT_PREFIX:=cse}"
 : "${COVERAGE_HTTP_PORT:=8080}"
 : "${COVERAGE_SITE_TITLE:=Cloud Storage Engine Coverage History}"
 
