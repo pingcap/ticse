@@ -162,6 +162,7 @@ fn test_replication_worker_include_only_store_move_peer() {
     worker_cfg.merged_engine.mem_table_size = cluster.get_mem_table_size();
 
     let dfs = new_dfs_from_config(dfs_config.clone());
+    let encryption_key_manager = Arc::new(cloud_encryption::EncryptionKeyManager::new());
     let mut worker = ReplicationWorker::new(
         cluster.get_pure_pd_client(),
         cluster.pd_endpoints().to_vec(),
@@ -170,6 +171,7 @@ fn test_replication_worker_include_only_store_move_peer() {
         new_security_config(),
         worker_cfg.clone(),
         runtime,
+        encryption_key_manager,
     )
     .unwrap();
     let scheduler = worker.scheduler();
