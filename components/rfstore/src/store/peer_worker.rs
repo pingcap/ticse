@@ -1109,12 +1109,6 @@ impl SegmentTicker {
         &self.segments[current_tick_seg_idx..next_tick_seg_idx]
     }
 
-    fn maybe_update_tick_interval_ms(&mut self, tick_interval_ms: u64) {
-        if tick_interval_ms <= self.tick_interval_ms || self.tick_segment_idx == 0 {
-            self.tick_interval_ms = tick_interval_ms;
-        }
-    }
-
     fn insert(&mut self, region_id: u64) {
         let seg_idx = self.region_segment_idx(region_id);
         self.segments[seg_idx].insert(region_id);
@@ -1142,19 +1136,15 @@ pub(crate) struct RaftIdleWorker {
 }
 
 impl RaftIdleWorker {
-    fn idle_tick_interval_ms(cfg: &Config) -> u64 {
-        let mut idle_tick_interval = cfg.raft_base_tick_interval.as_millis();
-        if cfg.idle_worker_tick_slow {
+    fn new(ctx: RaftContext, rx: Receiver<(u64, Box<PeerMsg>)>, apply_pool: FuturePool) -> Self {
+        let mut idle_tick_interval = ctx.cfg.raft_base_tick_interval.as_millis();
+        let waterfall_metrics = ctx.cfg.waterfall_metrics;
+        if ctx.cfg.idle_worker_tick_slow {
             // Slow down the idle ticker by double the base tick interval to reduce the
             // heartbeat overhead.
             idle_tick_interval *= 2;
         }
-        idle_tick_interval
-    }
-
-    fn new(ctx: RaftContext, rx: Receiver<(u64, Box<PeerMsg>)>, apply_pool: FuturePool) -> Self {
-        let waterfall_metrics = ctx.cfg.waterfall_metrics;
-        let ticker = SegmentTicker::new(Self::idle_tick_interval_ms(&ctx.cfg), IDLE_SEGMENTS);
+        let ticker = SegmentTicker::new(idle_tick_interval, IDLE_SEGMENTS);
         RaftIdleWorker {
             ctx,
             rx,
@@ -1190,8 +1180,6 @@ impl RaftIdleWorker {
         let mut update_regions = HashSet::new();
         loop {
             self.ctx.maybe_refresh_raft_config();
-            self.ticker
-                .maybe_update_tick_interval_ms(Self::idle_tick_interval_ms(&self.ctx.cfg));
             let loop_start = match self.receive_msgs(&mut update_regions) {
                 Ok(start_time) => start_time,
                 Err(_) => return,
