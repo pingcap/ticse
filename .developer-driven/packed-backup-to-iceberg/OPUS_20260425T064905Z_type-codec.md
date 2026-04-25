@@ -4,9 +4,9 @@
 
 今置 `TypeCodec` 于 `components/packed_to_iceberg/src/type_codec.rs`。TiDB `ColumnInfo` 变 Iceberg field type 之事，归此一 type。
 
-旧 value enum 已去。`IcebergColumnBatch` 不再复制另一套 value enum；其 columns 仍为 `Datum`，旁列 `fields` 给出 Iceberg type。Parquet writer 逐列据 Iceberg primitive 解释 `Datum`，如整数、UTF-8 text、decimal text、timestamp micros。
+旧 value enum 已去。`IcebergColumnBatch` 不再复制另一套 value enum；其 columns 为 `IcebergColumn { field, values }`，将 Iceberg type 与 `Datum` vector 成对保存。Parquet writer 逐列据 Iceberg primitive 解释 `Datum`，如整数、UTF-8 text、decimal text、timestamp micros。
 
-`ExportColumns` 仍只持 TiDB 原物：`ColumnInfo` 与 `Datum`。scan 与 decode 阶段不预知 Iceberg 类型；待 `build_iceberg_table_batch` 时，只由 `TypeCodec` 生成 Iceberg fields。
+`ExportColumns` 仍只持 TiDB 原物：`ColumnInfo` 与 `Datum`。scan 与 decode 阶段不预知 Iceberg 类型；待 `build_iceberg_table_batch` 时，只由 `TypeCodec` 生成每列 Iceberg field。
 
 ## 法
 

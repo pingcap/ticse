@@ -65,7 +65,7 @@ Shard-Aligned Batch
 以 `SnapshotKvScanner` 之 shard 边界，把一张表之 row key range 划为数段；每段各成一份 `IcebergColumnBatch` / data file。其利有二：一则单次内存只随单 shard 增减，二则后日可把诸 shard 分派于异 worker 并行导出。
 
 Columnar Batch
-以 column vector 为内存主形；export 侧每列携 `ColumnInfo` 与 `Vec<Datum>`，Iceberg batch 侧每列仍携 `Vec<Datum>`，另以 Iceberg field types 解释。Parquet writer 正合此形，可逐列写出而不必反复横扫 row vector。
+以 column vector 为内存主形；export 侧每列携 `ColumnInfo` 与 `Vec<Datum>`，Iceberg batch 侧每列以 `IcebergColumn { field, values }` 成对保存 Iceberg field type 与 `Vec<Datum>`。Parquet writer 正合此形，可逐列写出而不必反复横扫 row vector。
 
 TypeCodec
 `components/packed_to_iceberg` 内 TiDB column metadata 到 Iceberg field type 的唯一映射器。value 不再另转中间 enum；Parquet writer 以 `Datum` 加 Iceberg type 直接写出。`DateTime` / `Timestamp` 均归 Iceberg timestamp。

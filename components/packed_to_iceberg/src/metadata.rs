@@ -55,10 +55,9 @@ impl IcebergColumnBatch {
     /// Convert the current batch columns into an official Iceberg schema.
     pub fn to_iceberg_schema(&self) -> Result<IcebergSpecSchema, String> {
         let iceberg_fields = self
-            .fields
+            .columns
             .iter()
-            .cloned()
-            .map(Arc::new)
+            .map(|column| Arc::new(column.field.clone()))
             .collect::<Vec<_>>();
         IcebergSpecSchema::builder()
             .with_fields(iceberg_fields)
@@ -533,7 +532,9 @@ impl IcebergColumnBatch {
                 self.database_name, self.table_name, actual.database_name, actual.table_name,
             ));
         }
-        if actual.fields != self.fields {
+        let expected_fields = self.columns.iter().map(|column| &column.field);
+        let actual_fields = actual.columns.iter().map(|column| &column.field);
+        if !actual_fields.eq(expected_fields) {
             return Err(format!(
                 "cannot publish incompatible iceberg schemas together for {}.{}",
                 self.database_name, self.table_name,

@@ -16,7 +16,8 @@ pub(crate) mod snapshot_reader {
 
 pub use context::PackedExportContext;
 pub use export::{
-    ExportColumn, ExportColumns, ExportTableTarget, IcebergColumnBatch, ResolvedExportTable,
+    ExportColumn, ExportColumns, ExportTableTarget, IcebergColumn, IcebergColumnBatch,
+    ResolvedExportTable,
 };
 pub use metadata::{
     IcebergMetadataFileFacts, IcebergSnapshotManifestFacts, IcebergTableMetadataExt,

@@ -86,18 +86,15 @@ impl ResolvedExportTable {
             ));
         }
 
-        let (fields, typed_columns) = columns
+        let columns = columns
             .columns
             .into_iter()
-            .map(ExportColumn::into_iceberg_column)
-            .collect::<Result<Vec<_>, _>>()?
-            .into_iter()
-            .unzip();
+            .map(IcebergColumn::try_from)
+            .collect::<Result<Vec<_>, _>>()?;
         Ok(IcebergColumnBatch {
             database_name: self.database_name.clone(),
             table_name: self.table_info.name.o.clone(),
-            fields,
-            columns: typed_columns,
+            columns,
         })
     }
 
@@ -153,10 +150,21 @@ pub struct ExportColumn {
     pub values: Vec<Datum>,
 }
 
-impl ExportColumn {
-    fn into_iceberg_column(self) -> Result<(IcebergSpecNestedField, Vec<Datum>), String> {
-        let ExportColumn { info, values } = self;
-        Ok((TypeCodec::iceberg_field(&info)?, values))
+#[derive(Clone, Debug, PartialEq)]
+pub struct IcebergColumn {
+    pub field: IcebergSpecNestedField,
+    pub values: Vec<Datum>,
+}
+
+impl TryFrom<ExportColumn> for IcebergColumn {
+    type Error = String;
+
+    fn try_from(column: ExportColumn) -> Result<Self, Self::Error> {
+        let ExportColumn { info, values } = column;
+        Ok(Self {
+            field: TypeCodec::iceberg_field(&info)?,
+            values,
+        })
     }
 }
 
@@ -165,13 +173,12 @@ impl ExportColumn {
 pub struct IcebergColumnBatch {
     pub database_name: String,
     pub table_name: String,
-    pub fields: Vec<IcebergSpecNestedField>,
-    pub columns: Vec<Vec<Datum>>,
+    pub columns: Vec<IcebergColumn>,
 }
 
 impl IcebergColumnBatch {
     pub(crate) fn row_count(&self) -> usize {
-        self.columns.first().map_or(0, Vec::len)
+        self.columns.first().map_or(0, |column| column.values.len())
     }
 
     /// Reassign this batch's field ids to the canonical numbering used when an
@@ -185,35 +192,33 @@ impl IcebergColumnBatch {
         Ok(Self {
             database_name: self.database_name.clone(),
             table_name: self.table_name.clone(),
-            fields: self
-                .fields
+            columns: self
+                .columns
                 .iter()
                 .enumerate()
-                .map(|(field_idx, field)| {
-                    Ok(IcebergSpecNestedField {
-                        id: i32::try_from(field_idx + 1).map_err(|e| {
-                            format!(
-                                "too many iceberg fields in {}.{} to assign fresh ids: {e}",
-                                self.database_name, self.table_name
-                            )
-                        })?,
-                        ..field.clone()
+                .map(|(field_idx, column)| {
+                    Ok(IcebergColumn {
+                        field: IcebergSpecNestedField {
+                            id: i32::try_from(field_idx + 1).map_err(|e| {
+                                format!(
+                                    "too many iceberg fields in {}.{} to assign fresh ids: {e}",
+                                    self.database_name, self.table_name
+                                )
+                            })?,
+                            ..column.field.clone()
+                        },
+                        values: column.values.clone(),
                     })
                 })
                 .collect::<Result<Vec<_>, String>>()?,
-            columns: self.columns.clone(),
         })
     }
 }
 
-pub(crate) fn validate_columnar_shape<T>(
-    columns: &[Vec<T>],
-    expected_column_count: usize,
-) -> Result<(), String> {
-    if columns.len() == expected_column_count
-        && columns
-            .iter()
-            .all(|c| c.len() == columns.first().map_or(0, Vec::len))
+pub(crate) fn validate_columnar_shape(columns: &[IcebergColumn]) -> Result<(), String> {
+    if columns
+        .iter()
+        .all(|c| c.values.len() == columns.first().map_or(0, |column| column.values.len()))
     {
         Ok(())
     } else {
