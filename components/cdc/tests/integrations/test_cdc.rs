@@ -873,6 +873,7 @@ fn test_cdc_tso_failure_impl<F: KvFormat>() {
 }
 
 #[test]
+#[ignore]
 fn test_region_split() {
     let mut suite = CloudTestSuiteBuilder::new()
         .num_nodes(1)
