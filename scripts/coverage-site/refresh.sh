@@ -31,23 +31,34 @@ if [[ -n "${object_prefix}" ]]; then
     source_path="${source_path}/${object_prefix%/}"
 fi
 
+tmp_dir=$(mktemp -d)
+trap 'rm -rf "${tmp_dir}"' EXIT
+
+echo "Syncing manifests from MinIO..."
 aws s3 sync \
     "${source_path}" \
-    "${raw_root}" \
-    --delete \
+    "${tmp_dir}" \
     --endpoint-url "${MINIO_ENDPOINT}" \
-    --only-show-errors
+    --only-show-errors \
+    --exclude "*" \
+    --include "*.manifest.json"
 
-rm -rf -- "${reports_root}"
-mkdir -p "${reports_root}"
+extract_report() {
+    local short_sha=$1
+    local tarball_name="${short_sha}.tar.gz"
+    local report_dir="${reports_root}/${short_sha}"
 
-shopt -s nullglob
-for archive_path in "${raw_root}"/*.tar.gz; do
-    archive_name=$(basename "${archive_path}")
-    short_sha=${archive_name%.tar.gz}
-    report_dir="${reports_root}/${short_sha}"
+    echo "Downloading tarball: ${tarball_name}"
+    if ! aws s3 cp "${source_path}/${tarball_name}" "${raw_root}/${tarball_name}" \
+        --endpoint-url "${MINIO_ENDPOINT}" --only-show-errors; then
+        echo "Warning: failed to download tarball ${tarball_name}" >&2
+        return 1
+    fi
+
+    echo "Extracting report: ${short_sha}"
+    rm -rf -- "${report_dir}"
     mkdir -p "${report_dir}"
-    tar -xzf "${archive_path}" -C "${report_dir}"
+    tar -xzf "${raw_root}/${tarball_name}" -C "${report_dir}"
     if [[ -f "${report_dir}/html/index.html" ]]; then
         shopt -s dotglob nullglob
         for extracted_path in "${report_dir}/html"/*; do
@@ -57,8 +68,66 @@ for archive_path in "${raw_root}"/*.tar.gz; do
         rmdir "${report_dir}/html"
     fi
     chmod -R a+rX "${report_dir}"
-done
-shopt -u nullglob
+}
+
+while IFS= read -r -d '' tmp_manifest; do
+    rel_path="${tmp_manifest#${tmp_dir}/}"
+    local_manifest="${raw_root}/${rel_path}"
+
+    short_sha=$(python3 -c "
+import json, sys
+d = json.load(open(sys.argv[1], 'r'))
+print(d.get('short_sha', d.get('sha', '')[:12]))
+" "${tmp_manifest}")
+
+    if [[ -z "${short_sha}" ]]; then
+        echo "Warning: cannot determine short_sha for ${rel_path}, skipping" >&2
+        continue
+    fi
+
+    report_dir="${reports_root}/${short_sha}"
+
+    manifest_changed=0
+    if [[ ! -f "${local_manifest}" ]]; then
+        echo "New manifest: ${rel_path}"
+        manifest_changed=1
+    elif ! cmp -s "${tmp_manifest}" "${local_manifest}"; then
+        echo "Updated manifest: ${rel_path}"
+        manifest_changed=1
+    elif [[ ! -d "${report_dir}" ]]; then
+        echo "Missing report for manifest: ${rel_path}"
+        manifest_changed=1
+    fi
+
+    if [[ "${manifest_changed}" -eq 0 ]]; then
+        continue
+    fi
+
+    mkdir -p "$(dirname "${local_manifest}")"
+    cp "${tmp_manifest}" "${local_manifest}"
+
+    extract_report "${short_sha}"
+done < <(find "${tmp_dir}" -name "*.manifest.json" -print0)
+
+while IFS= read -r -d '' local_manifest; do
+    rel_path="${local_manifest#${raw_root}/}"
+    if [[ ! -f "${tmp_dir}/${rel_path}" ]]; then
+        echo "Removing deleted manifest: ${rel_path}"
+
+        short_sha=$(python3 -c "
+import json, sys
+d = json.load(open(sys.argv[1], 'r'))
+print(d.get('short_sha', d.get('sha', '')[:12]))
+" "${local_manifest}" 2>/dev/null || true)
+
+        rm -f "${local_manifest}"
+
+        if [[ -n "${short_sha}" ]]; then
+            rm -rf -- "${reports_root}/${short_sha}"
+            rm -f "${raw_root}/${short_sha}.tar.gz"
+        fi
+    fi
+done < <(find "${raw_root}" -name "*.manifest.json" -print0)
 
 python3 /workspace/generate_index.py \
     --site-root "${site_root}" \
