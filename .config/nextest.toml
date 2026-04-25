@@ -19,6 +19,6 @@ failure-output = "final"
 
 [profile.coverage]
 retries = 5
-fail-fast = false
+fail-fast = true
 slow-timeout = { period = "60s", terminate-after = 3 } # Timeout 3m.
 failure-output = "final"

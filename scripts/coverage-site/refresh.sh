@@ -48,6 +48,15 @@ for archive_path in "${raw_root}"/*.tar.gz; do
     report_dir="${reports_root}/${short_sha}"
     mkdir -p "${report_dir}"
     tar -xzf "${archive_path}" -C "${report_dir}"
+    if [[ -f "${report_dir}/html/index.html" ]]; then
+        shopt -s dotglob nullglob
+        for extracted_path in "${report_dir}/html"/*; do
+            mv "${extracted_path}" "${report_dir}/"
+        done
+        shopt -u dotglob nullglob
+        rmdir "${report_dir}/html"
+    fi
+    chmod -R a+rX "${report_dir}"
 done
 shopt -u nullglob
 
