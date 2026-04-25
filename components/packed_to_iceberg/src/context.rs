@@ -2,6 +2,7 @@
 
 use std::{collections::HashMap, sync::Arc};
 
+use api_version::ApiV2;
 use async_trait::async_trait;
 use bytes::Bytes;
 use cloud_encryption::MasterKey;
@@ -14,55 +15,48 @@ use kvenginepb::PackedBackup;
 use native_br::snapshot_reader::{
     SnapshotKvScanner, new_default_snapshot_read_ctx, new_default_snapshot_txn_chunk_manager,
 };
-use schema::KvScanner;
+use schema::{KvScanner, load_schema, schema::DbInfo};
 use txn_types::TimeStamp;
 
-use crate::{ExportTableTarget, ResolvedExportTable, export::load_resolved_export_tables};
+use crate::{
+    ExportTableRows, ExportTableTarget, IcebergDataFileFacts, IcebergMetadataFileFacts,
+    IcebergTableBatch, ResolvedExportTable,
+    export::{ExportTableResolver, TableRowKeyRange},
+    metadata::IcebergLocation,
+};
 /// The export-facing offline snapshot context built directly from one packed
 /// backup.
 ///
 /// This keeps the current export seam narrow: callers hand over an already
 /// loaded [`PackedBackup`], then reuse the resulting `keyspace_id`, `read_ts`,
 /// and `KvScanner` without assembling a `SnapshotKvScanner` by hand.
-#[derive(Clone)]
 pub struct PackedExportContext {
-    pub(crate) keyspace_id: u32,
-    pub(crate) read_ts: TimeStamp,
-    pub(crate) scanner: Arc<SnapshotKvScanner>,
+    keyspace_id: u32,
+    read_ts: TimeStamp,
+    io: Arc<PackedExportIo>,
+    scanner: Arc<SnapshotKvScanner>,
+    iceberg_location: IcebergLocation,
 }
 
-#[derive(Clone)]
-pub(crate) struct PackedContentDfs {
-    // `SnapshotKvScanner` still needs a DFS implementation, but packed backups
-    // already record the exact object key for each content file. Reuse the
-    // inner DFS only as the underlying object-store client/runtime; the packed
-    // backup remains the sole authority for which object keys may be touched.
-    inner: Arc<dyn Dfs>,
-    file_keys: Arc<HashMap<(u64, FileType), String>>,
+struct PackedExportIo {
+    object_dfs: Arc<dyn Dfs>,
+    file_keys: HashMap<(u64, FileType), String>,
 }
 
 macro_rules! panic_unsupported_packed_content_dfs {
     ($method:literal) => {
         panic!(
-            "PackedContentDfs only supports Dfs::read_file and Dfs::get_runtime for SnapshotKvScanner; {} must not be called",
+            "PackedExportIo only supports Dfs::read_file and Dfs::get_runtime for SnapshotKvScanner; {} must not be called",
             $method,
         )
     };
 }
 
-impl PackedContentDfs {
-    pub(crate) fn from_packed_backup(inner: Arc<dyn Dfs>, packed: &PackedBackup) -> Self {
-        let file_keys = packed
-            .content_file_refs
-            .iter()
-            .filter_map(|file| {
-                FileType::from_u8(file.file_type as u8)
-                    .map(|file_type| ((file.file_id, file_type), file.file_abs_path.clone()))
-            })
-            .collect();
+impl PackedExportIo {
+    fn new(object_dfs: Arc<dyn Dfs>, file_keys: HashMap<(u64, FileType), String>) -> Self {
         Self {
-            inner,
-            file_keys: Arc::new(file_keys),
+            object_dfs,
+            file_keys,
         }
     }
 
@@ -81,7 +75,7 @@ impl PackedContentDfs {
 
 #[async_trait]
 #[allow(clippy::diverging_sub_expression)]
-impl Dfs for PackedContentDfs {
+impl Dfs for PackedExportIo {
     async fn exists(&self, _file_id: u64, _opts: Options) -> dfs::Result<bool> {
         panic_unsupported_packed_content_dfs!("exists")
     }
@@ -92,7 +86,7 @@ impl Dfs for PackedContentDfs {
 
     async fn read_file(&self, file_id: u64, opts: Options) -> dfs::Result<Bytes> {
         let key = self.object_key(file_id, opts.file_type)?.to_owned();
-        self.inner
+        self.object_dfs
             .get_object(key.clone(), key, GetObjectOptions::default())
             .await
     }
@@ -110,102 +104,11 @@ impl Dfs for PackedContentDfs {
     }
 
     fn get_runtime(&self) -> &tokio::runtime::Runtime {
-        self.inner.get_runtime()
+        self.object_dfs.get_runtime()
     }
 
     fn get_prefix(&self) -> String {
         panic_unsupported_packed_content_dfs!("get_prefix")
-    }
-
-    fn get_storage_name(&self) -> String {
-        panic_unsupported_packed_content_dfs!("get_storage_name")
-    }
-
-    async fn raw_copy_object(
-        &self,
-        _source_key: &str,
-        _target_key: &str,
-        _target_tagging: Option<&dfs::Tagging>,
-        _target_storage_class: Option<&str>,
-    ) -> dfs::Result<()> {
-        panic_unsupported_packed_content_dfs!("raw_copy_object")
-    }
-
-    async fn list(
-        &self,
-        _start_after: &str,
-        _prefix: Option<&str>,
-        _max_keys: Option<u32>,
-    ) -> dfs::Result<(Vec<engine_traits::ListObjectContent>, bool, Option<String>)> {
-        panic_unsupported_packed_content_dfs!("list")
-    }
-
-    async fn get_object(
-        &self,
-        _key: String,
-        _file_name: String,
-        _opts: GetObjectOptions,
-    ) -> dfs::Result<Bytes> {
-        panic_unsupported_packed_content_dfs!("get_object")
-    }
-
-    async fn get_object_to_path(
-        &self,
-        _key: String,
-        _file_name: String,
-        _opts: GetObjectOptions,
-        _path: &std::path::Path,
-    ) -> dfs::Result<u64> {
-        panic_unsupported_packed_content_dfs!("get_object_to_path")
-    }
-
-    async fn put_object(&self, _key: String, _data: Bytes, _file_name: String) -> dfs::Result<()> {
-        panic_unsupported_packed_content_dfs!("put_object")
-    }
-
-    async fn exist(&self, _key: String, _file_name: String) -> dfs::Result<bool> {
-        panic_unsupported_packed_content_dfs!("exist")
-    }
-
-    async fn retain_file(&self, _file_key: &str) -> dfs::Result<()> {
-        panic_unsupported_packed_content_dfs!("retain_file")
-    }
-
-    async fn delete_object(&self, _key: String, _file_name: String) -> dfs::Result<()> {
-        panic_unsupported_packed_content_dfs!("delete_object")
-    }
-
-    async fn object_size(&self, _key: String, _file_name: String) -> dfs::Result<u64> {
-        panic_unsupported_packed_content_dfs!("object_size")
-    }
-
-    async fn list_folders(
-        &self,
-        _prefix: &str,
-        _delimiter: Option<&str>,
-    ) -> dfs::Result<Vec<String>> {
-        panic_unsupported_packed_content_dfs!("list_folders")
-    }
-
-    async fn is_removed(&self, _file_key: &str) -> dfs::Result<bool> {
-        panic_unsupported_packed_content_dfs!("is_removed")
-    }
-
-    fn list_objects(
-        &self,
-        _start_after: &str,
-        _prefix: Option<&str>,
-        _max_keys: Option<u32>,
-    ) -> std::result::Result<(Vec<engine_traits::ListObjectContent>, Option<String>), String> {
-        panic_unsupported_packed_content_dfs!("list_objects")
-    }
-
-    fn put_objects(&self, _objects: Vec<(String, Bytes)>) -> std::result::Result<(), String> {
-        panic_unsupported_packed_content_dfs!("put_objects")
-    }
-
-    fn file_key(&self, _file_id: u64, _file_type: FileType) -> String {
-        panic_unsupported_packed_content_dfs!("file_key")
     }
 }
 
@@ -217,9 +120,19 @@ impl PackedExportContext {
         master_key: MasterKey,
     ) -> Self {
         let read_ts = TimeStamp::new(packed.backup_ts);
-        let dfs: Arc<dyn Dfs> = Arc::new(PackedContentDfs::from_packed_backup(dfs, packed));
-        let txn_chunk_manager = new_default_snapshot_txn_chunk_manager(dfs.clone());
-        let snap_ctx = new_default_snapshot_read_ctx(dfs, master_key, txn_chunk_manager);
+        let file_keys = packed
+            .content_file_refs
+            .iter()
+            .filter_map(|file| {
+                FileType::from_u8(file.file_type as u8)
+                    .map(|file_type| ((file.file_id, file_type), file.file_abs_path.clone()))
+            })
+            .collect();
+        let iceberg_location = IcebergLocation::new(dfs.get_storage_name());
+        let io = Arc::new(PackedExportIo::new(dfs, file_keys));
+        let content_dfs: Arc<dyn Dfs> = io.clone();
+        let txn_chunk_manager = new_default_snapshot_txn_chunk_manager(content_dfs.clone());
+        let snap_ctx = new_default_snapshot_read_ctx(content_dfs, master_key, txn_chunk_manager);
         let metas = packed
             .shards
             .iter()
@@ -229,7 +142,9 @@ impl PackedExportContext {
         Self {
             keyspace_id: packed.keyspace_id,
             read_ts,
+            io,
             scanner,
+            iceberg_location,
         }
     }
 
@@ -241,19 +156,170 @@ impl PackedExportContext {
         self.read_ts
     }
 
-    /// Borrow the packed backup as the `KvScanner` expected by schema/table
-    /// export helpers.
-    pub fn kv_scanner(&self) -> Arc<dyn KvScanner> {
+    pub(crate) fn scanner(&self) -> Arc<SnapshotKvScanner> {
         self.scanner.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_snapshot_scanner(
+        keyspace_id: u32,
+        read_ts: TimeStamp,
+        object_dfs: Arc<dyn Dfs>,
+        scanner: SnapshotKvScanner,
+    ) -> Self {
+        let iceberg_location = IcebergLocation::new(object_dfs.get_storage_name());
+        Self {
+            keyspace_id,
+            read_ts,
+            io: Arc::new(PackedExportIo::new(object_dfs, HashMap::new())),
+            scanner: Arc::new(scanner),
+            iceberg_location,
+        }
     }
 
     /// Resolve caller-selected `database.table` names inside this packed
     /// snapshot.
     pub async fn load_resolved_export_tables(
-        &self,
+        &mut self,
         targets: &[ExportTableTarget],
     ) -> Result<Vec<ResolvedExportTable>, String> {
-        load_resolved_export_tables(self.kv_scanner(), self.keyspace_id, self.read_ts, targets)
+        let keyspace_prefix = ApiV2::get_keyspace_prefix_by_id(self.keyspace_id());
+        let scanner: Arc<dyn KvScanner> = self.scanner();
+        let dbs = load_schema(scanner, &keyspace_prefix, self.read_ts()).await?;
+        dbs.resolve_export_tables(targets)
+    }
+
+    /// Load all TiDB schema metadata visible in this packed snapshot.
+    pub async fn load_schema(&mut self) -> Result<Vec<DbInfo>, String> {
+        let keyspace_prefix = ApiV2::get_keyspace_prefix_by_id(self.keyspace_id());
+        let scanner: Arc<dyn KvScanner> = self.scanner();
+        load_schema(scanner, &keyspace_prefix, self.read_ts()).await
+    }
+
+    /// Scan and decode one resolved table's visible rows.
+    pub async fn scan_table_rows(
+        &mut self,
+        table: &ResolvedExportTable,
+    ) -> Result<ExportTableRows, String> {
+        self.scan_table_rows_in_range(
+            table,
+            &TableRowKeyRange::new(self.keyspace_id(), table.table_info.id),
+        )
+        .await
+    }
+
+    /// Scan, decode, and convert one resolved table to a single in-memory
+    /// Iceberg batch.
+    pub async fn build_iceberg_table_batch(
+        &mut self,
+        table: &ResolvedExportTable,
+    ) -> Result<IcebergTableBatch, String> {
+        let rows = self.scan_table_rows(table).await?;
+        table.build_iceberg_table_batch(rows)
+    }
+
+    /// Scan and decode one table into shard-aligned in-memory Iceberg batches.
+    pub async fn build_iceberg_table_batches_by_shard(
+        &mut self,
+        table: &ResolvedExportTable,
+    ) -> Result<Vec<IcebergTableBatch>, String> {
+        let range = TableRowKeyRange::new(self.keyspace_id(), table.table_info.id);
+        let mut batches = Vec::with_capacity(self.shard_count(&range).max(1));
+        for shard_range in self.shard_scan_ranges(&range) {
+            let rows = self.scan_table_rows_in_range(table, &shard_range).await?;
+            if !rows.rows.is_empty() {
+                batches.push(table.build_iceberg_table_batch(rows)?);
+            }
+        }
+        if batches.is_empty() {
+            batches.push(table.build_iceberg_table_batch(table.empty_export_rows()?)?);
+        }
+        Ok(batches)
+    }
+
+    pub(crate) async fn scan_table_rows_in_range(
+        &mut self,
+        table: &ResolvedExportTable,
+        range: &TableRowKeyRange,
+    ) -> Result<ExportTableRows, String> {
+        let row_schema = crate::ExportRowSchema::new(&table.table_info)?;
+        let pairs = self
+            .scanner()
+            .scan(range.start(), range.end(), self.read_ts())
+            .await?;
+        table.decode_rows(row_schema, pairs)
+    }
+
+    pub(crate) fn shard_count(&self, range: &TableRowKeyRange) -> usize {
+        self.scanner().shard_count(range.start(), range.end())
+    }
+
+    pub(crate) fn shard_scan_ranges(&self, range: &TableRowKeyRange) -> Vec<TableRowKeyRange> {
+        self.scanner()
+            .shard_scan_ranges(range.start(), range.end())
+            .into_iter()
+            .map(|(start, end)| TableRowKeyRange::from_bounds(start, end))
+            .collect()
+    }
+
+    pub(crate) fn s3_location(&self, object_key: &str) -> Result<String, String> {
+        self.iceberg_location.s3_location(object_key)
+    }
+
+    pub(crate) fn s3_object_key(&self, location: &str) -> Result<String, String> {
+        self.iceberg_location.s3_object_key(location)
+    }
+
+    pub(crate) async fn put_object(
+        &mut self,
+        object_key: String,
+        data: Bytes,
+    ) -> Result<(), String> {
+        self.io
+            .object_dfs
+            .put_object(object_key.clone(), data, object_key.clone())
             .await
+            .map_err(|e| format!("failed to write object {object_key}: {e}"))
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn read_content_file(
+        &mut self,
+        file_id: u64,
+        opts: Options,
+    ) -> dfs::Result<Bytes> {
+        self.io.read_file(file_id, opts).await
+    }
+
+    pub(crate) fn describe_data_file(
+        &self,
+        facts: &IcebergDataFileFacts,
+    ) -> Result<iceberg::spec::DataFile, String> {
+        let location = self.iceberg_location.s3_location(&facts.object_key)?;
+        facts.describe_at_location(location)
+    }
+
+    /// Scan and publish one resolved table as a brand-new Iceberg table.
+    pub async fn publish_initial_table(
+        &mut self,
+        table: &ResolvedExportTable,
+        table_object_key: impl Into<String>,
+    ) -> Result<IcebergMetadataFileFacts, String> {
+        let batches = self.build_iceberg_table_batches_by_shard(table).await?;
+        self.publish_initial_table_batches(&batches, table_object_key)
+            .await
+    }
+
+    /// Publish one resolved table under a warehouse/object-key prefix.
+    pub async fn publish_initial_table_under(
+        &mut self,
+        table: &ResolvedExportTable,
+        warehouse_root_object_key: impl AsRef<str>,
+    ) -> Result<IcebergMetadataFileFacts, String> {
+        self.publish_initial_table(
+            table,
+            table.table_object_key_under(warehouse_root_object_key)?,
+        )
+        .await
     }
 }

@@ -19,6 +19,14 @@
 提示：这是一个相当长的任务，因此你最好善用 subagent，不要吝啬 subagent 的模型和思考等级。
 提示：你应该把你的代码放在合适的地方，随着迭代，很可能有些代码的位置现在看来并不合适，这样的情况下，你总是应该改变它们，而非适应它们。不要忽略这句话。
 重要提示：在合适的时候，抽象出来 Context 对象，善待你的调用者，不要满天飞自由函数（一定程度上，当你发现你在 Playground 的调用就像释放黑魔法一样要构造一车参数，唤醒一个单一的神秘函数，你就应该意识到情况不对了）。
+重要提示：本轮还要把 `components/packed_to_iceberg` 的重构约束并入此文，不再在 crate 目录下另放 `refactor_goals`。
+重要提示：`components/packed_to_iceberg` 内的 production 逻辑应归于有语义的 type、extension trait 或 helper type；不要迁入 `tikv_util`，也不要在 `tikv_util` 新增 mod；避免只转发的 wrapper。
+重要提示：`PackedExportContext` 是唯一执行真实 I/O 的 public type；metadata、parquet、resolved table 等非 context 类型只做内存转换，不负责 scan、publish 或 object-store 读写。
+重要提示：`PackedExportContext` 自身不可 `Clone`，也不可被 `Arc` 包裹；需要共享 I/O 能力时使用内部 I/O handle，执行 I/O 的方法应能取得 `&mut PackedExportContext`。
+重要提示：production API 不应把 I/O 相关类型作为普通参数暴露，包括 `Dfs`、`KvScanner`、`PackedExportContext`；context construction seam 除外。
+重要提示：Iceberg 概念应直接使用 `iceberg::spec` 类型，不要用本地 wrapper 重述 spec。
+重要提示：helper type 不应只是 static namespace；有 constructor 的 helper 应有实际 state 和多个有意义的 self 方法，外部只调用一次的 oneshot helper 不应保留。
+重要提示：`components/packed_to_iceberg` 内不应出现超过 100 行的函数；验证以 `make format` 与 `make clippy` 为准，未满足目标前不要跑 test。
 
 我们最终的目标不是 CLI：我们需要支持多个来源的调用，你应该实现为一个 library 而非 CLI。
 我们最终需要把 iceberg 写到 DFS（参考 `dfs.rs`）中去，而非仅仅是本地文件系统。
@@ -34,3 +42,9 @@
 - 优先复用 TiKV 自带的 `components/tidb_*` 解码能力，以及 workspace 中已经存在的 `iceberg` 与 `parquet` 依赖。
 - 在合适的时候抽象 `Context` 对象，保持调用面清晰，避免让调用者拼装大量自由函数参数。
 - 通过 Delegated DDD 持续推进：主代理负责派生合适的 subagent，并只通过 `OPUS` 文件与 `git status` 回看其成果。
+- 将 `components/packed_to_iceberg` 的 production 自由函数归入有语义的 type、extension trait 或 helper type；不迁入 `tikv_util`，不新增 `tikv_util` mod。
+- 让 `PackedExportContext` 成为唯一执行真实 I/O 的 public type；非 context 类型只做内存转换，不持有 scan / publish / object-store 读写职责。
+- 保持 `PackedExportContext` 不 `Clone`、不 `Arc` 包裹；共享 I/O 能力由内部 handle 承担，I/O 方法应可使用 `&mut PackedExportContext`。
+- 对 Iceberg spec 已有概念，直接使用 `iceberg::spec` 类型；只为 TiDB export 状态保留本地 value / batch 类型。
+- 减少 static-only helper 与 oneshot helper；helper state 要有实际语义，外部只调用一次的 constructor + method 形态不应保留。
+- 保持 `components/packed_to_iceberg` 内无超过 100 行的函数，并以 `make format`、`make clippy` 验证 Rust 改动。

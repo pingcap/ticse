@@ -22,8 +22,8 @@ use iceberg::spec::{
     DataContentType as IcebergSpecDataContentType, DataFileFormat as IcebergSpecDataFileFormat,
     MAIN_BRANCH as ICEBERG_MAIN_BRANCH, Manifest as IcebergSpecManifest,
     ManifestList as IcebergSpecManifestList, ManifestStatus as IcebergSpecManifestStatus,
-    Operation as IcebergSpecOperation, PrimitiveType as IcebergSpecPrimitiveType,
-    TableMetadata as IcebergSpecTableMetadata,
+    NestedField as IcebergSpecNestedField, Operation as IcebergSpecOperation,
+    PrimitiveType as IcebergSpecPrimitiveType, TableMetadata as IcebergSpecTableMetadata,
     TableMetadataBuilder as IcebergSpecTableMetadataBuilder, Type as IcebergSpecType,
 };
 use kvengine::{
@@ -56,9 +56,8 @@ use uuid::Uuid;
 
 use super::*;
 use crate::{
-    context::PackedContentDfs,
-    export::{iceberg_field_from_column, resolve_export_tables},
-    metadata::iceberg_s3_object_key,
+    export::{ExportTableResolver, IcebergColumnExt, TableRowKeyRange},
+    metadata::IcebergLocation,
     snapshot_reader::{SnapshotKvScanner, new_default_snapshot_read_ctx},
 };
 
@@ -96,6 +95,20 @@ fn test_column(id: i64, offset: i64, name: &str, tp: FieldTypeTp, flag: u32) -> 
             ..Default::default()
         },
         ..Default::default()
+    }
+}
+
+fn test_iceberg_field(
+    field_id: i32,
+    name: &str,
+    required: bool,
+    primitive: IcebergSpecPrimitiveType,
+) -> IcebergSpecNestedField {
+    let field_type = IcebergSpecType::Primitive(primitive);
+    if required {
+        IcebergSpecNestedField::required(field_id, name, field_type)
+    } else {
+        IcebergSpecNestedField::optional(field_id, name, field_type)
     }
 }
 
@@ -179,6 +192,12 @@ impl MockObjectDfs {
     fn insert_object(&self, key: &str, data: Bytes) {
         self.objects.lock().unwrap().insert(key.to_owned(), data);
     }
+}
+
+fn test_io_context(dfs: Arc<dyn Dfs>) -> PackedExportContext {
+    let mut packed = PackedBackup::new();
+    packed.backup_ts = 1;
+    PackedExportContext::from_packed_backup(&packed, dfs, MasterKey::new(&[7u8; 32]))
 }
 
 #[async_trait]
@@ -267,6 +286,400 @@ impl KvScanner for MockKvScanner {
     }
 }
 
+struct SnapshotOrdersFixture {
+    ctx: PackedExportContext,
+}
+
+impl SnapshotOrdersFixture {
+    fn new(include_other_table: bool) -> Self {
+        let read_ts = TimeStamp::new(1);
+        let export_table = Self::orders_table(42, "Orders");
+        let mut tables = vec![export_table];
+        if include_other_table {
+            tables.push(Self::orders_table(43, "Payments"));
+        }
+        let db = test_db(7, "Analytics", tables);
+        let (engine, applier_tx) = new_test_engine_api_v2();
+        let mut wb = WriteBatch::default();
+        wb.reset(1);
+        let user_meta = UserMeta::new(read_ts.into_inner(), 1).to_array();
+        for (key, value) in schema_pairs(KEYSPACE_ID, &[db]) {
+            wb.put(WRITE_CF, &key, &value, 0, &user_meta, 1);
+        }
+        Self::put_name_row(&mut wb, &user_meta, 42, 7, b"alice");
+        if include_other_table {
+            Self::put_name_row(&mut wb, &user_meta, 43, 9, b"bob");
+        }
+        write_data(wb, &applier_tx);
+
+        let shard = engine.get_shard(1).unwrap();
+        let meta = ShardMeta::new(1, &shard.new_snap_access().display());
+        let dfs: Arc<dyn Dfs> = Arc::new(InMemFs::new());
+        let txn_chunk_manager = TxnChunkManager::new(
+            vec![],
+            dfs.clone(),
+            BlockCache::None,
+            None,
+            with_pool_size(1),
+            TxnChunkManagerConfig::default(),
+        );
+        let scanner = SnapshotKvScanner::new(
+            read_ts,
+            engine.clone(),
+            vec![meta],
+            new_default_snapshot_read_ctx(dfs, MasterKey::new(&[7u8; 32]), txn_chunk_manager),
+        );
+        Self {
+            ctx: PackedExportContext::from_snapshot_scanner(
+                KEYSPACE_ID,
+                read_ts,
+                Arc::new(MockObjectDfs::new()),
+                scanner,
+            ),
+        }
+    }
+
+    fn resolve_orders(&mut self) -> ResolvedExportTable {
+        block_on(
+            self.ctx
+                .load_resolved_export_tables(&[ExportTableTarget::new("analytics", "orders")]),
+        )
+        .unwrap()
+        .remove(0)
+    }
+
+    fn scan_orders(&mut self) -> ExportTableRows {
+        let table = self.resolve_orders();
+        block_on(self.ctx.scan_table_rows(&table)).unwrap()
+    }
+
+    fn build_orders_batch(&mut self) -> IcebergTableBatch {
+        let table = self.resolve_orders();
+        block_on(self.ctx.build_iceberg_table_batch(&table)).unwrap()
+    }
+
+    fn publish_orders_under(&mut self, warehouse_root: &str) -> IcebergMetadataFileFacts {
+        let table = self.resolve_orders();
+        block_on(self.ctx.publish_initial_table_under(&table, warehouse_root)).unwrap()
+    }
+
+    fn orders_table(id: i64, name: &str) -> TableInfo {
+        TableInfo {
+            id,
+            pk_is_handle: true,
+            ..test_named_table(
+                id,
+                name,
+                vec![
+                    test_column(
+                        1,
+                        0,
+                        "id",
+                        FieldTypeTp::LongLong,
+                        (FieldTypeFlag::PRIMARY_KEY | FieldTypeFlag::NOT_NULL).bits(),
+                    ),
+                    test_column(2, 1, "name", FieldTypeTp::VarChar, 0),
+                ],
+            )
+        }
+    }
+
+    fn put_name_row(
+        wb: &mut WriteBatch,
+        user_meta: &[u8],
+        table_id: i64,
+        handle: i64,
+        name: &[u8],
+    ) {
+        let mut key = ApiV2::get_keyspace_prefix_by_id(KEYSPACE_ID);
+        append_row_key(&mut key, table_id, handle).unwrap();
+        let value = encode_row(
+            &mut EvalContext::default(),
+            vec![Datum::Bytes(name.to_vec())],
+            &[2],
+        )
+        .unwrap();
+        wb.put(WRITE_CF, &key, &value, 0, user_meta, 1);
+    }
+}
+
+struct StoredSnapshotManifests {
+    manifest_list_bytes: Bytes,
+    manifest_bytes: Bytes,
+    manifest_list: IcebergSpecManifestList,
+    manifest: IcebergSpecManifest,
+}
+
+trait TestDfsObjectExt {
+    fn object_bytes(&self, object_key: &str) -> Bytes;
+    fn iceberg_object_key(&self, location: &str) -> String;
+}
+
+impl<T: Dfs + ?Sized> TestDfsObjectExt for T {
+    fn object_bytes(&self, object_key: &str) -> Bytes {
+        self.get_runtime()
+            .block_on(self.get_object(
+                object_key.to_owned(),
+                object_key.to_owned(),
+                GetObjectOptions::default(),
+            ))
+            .unwrap()
+    }
+
+    fn iceberg_object_key(&self, location: &str) -> String {
+        let storage_name = self.get_storage_name();
+        IcebergLocation::new(&storage_name)
+            .s3_object_key(location)
+            .unwrap()
+    }
+}
+
+trait TestIcebergMetadataExt {
+    fn parse_manifest_list_bytes(&self, manifest_list_bytes: &Bytes) -> IcebergSpecManifestList;
+}
+
+impl TestIcebergMetadataExt for IcebergSpecTableMetadata {
+    fn parse_manifest_list_bytes(&self, manifest_list_bytes: &Bytes) -> IcebergSpecManifestList {
+        let default_spec_id = self.default_partition_spec_id();
+        let partition_type = self
+            .default_partition_spec()
+            .partition_type(self.current_schema())
+            .unwrap();
+        IcebergSpecManifestList::parse_with_version(
+            manifest_list_bytes,
+            self.format_version(),
+            move |spec_id| {
+                if spec_id == default_spec_id {
+                    Ok(Some(partition_type.clone()))
+                } else {
+                    Ok(None)
+                }
+            },
+        )
+        .unwrap()
+    }
+}
+
+impl StoredSnapshotManifests {
+    fn load(
+        dfs: &dyn Dfs,
+        facts: &IcebergSnapshotManifestFacts,
+        metadata: &IcebergSpecTableMetadata,
+    ) -> Self {
+        let manifest_list_bytes = dfs.object_bytes(&facts.manifest_list_object_key);
+        let manifest_bytes = dfs.object_bytes(&facts.manifest_object_key);
+        let manifest_list = metadata.parse_manifest_list_bytes(&manifest_list_bytes);
+        let manifest = IcebergSpecManifest::parse_avro(&manifest_bytes).unwrap();
+        Self {
+            manifest_list_bytes,
+            manifest_bytes,
+            manifest_list,
+            manifest,
+        }
+    }
+
+    fn assert_written_locations(
+        &self,
+        facts: &IcebergSnapshotManifestFacts,
+        snapshot: &iceberg::spec::Snapshot,
+    ) {
+        self.assert_manifest_files_match_snapshot(facts, snapshot);
+        assert!(
+            facts
+                .manifest_object_key
+                .starts_with("warehouse/analytics/orders/metadata/")
+        );
+        assert!(facts.manifest_object_key.ends_with("-m0.avro"));
+    }
+
+    fn assert_manifest_files_match_snapshot(
+        &self,
+        facts: &IcebergSnapshotManifestFacts,
+        snapshot: &iceberg::spec::Snapshot,
+    ) {
+        assert_eq!(facts.manifest_list_location, snapshot.manifest_list());
+        assert_eq!(
+            facts.manifest_list_file_size_bytes,
+            self.manifest_list_bytes.len() as u64
+        );
+        assert_eq!(
+            facts.manifest_file_size_bytes,
+            self.manifest_bytes.len() as u64
+        );
+    }
+
+    fn assert_single_added_file(
+        &self,
+        facts: &IcebergSnapshotManifestFacts,
+        snapshot: &iceberg::spec::Snapshot,
+        descriptor: &iceberg::spec::DataFile,
+    ) {
+        let manifest_list_entry = self.manifest_list.entries().first().unwrap();
+        let manifest_entry = self.manifest.entries().first().unwrap();
+        assert_eq!(self.manifest_list.entries().len(), 1);
+        assert_eq!(manifest_list_entry.manifest_path, facts.manifest_location);
+        assert_eq!(
+            manifest_list_entry.added_snapshot_id,
+            snapshot.snapshot_id()
+        );
+        assert_eq!(
+            manifest_list_entry.sequence_number,
+            snapshot.sequence_number()
+        );
+        assert_eq!(
+            manifest_list_entry.min_sequence_number,
+            snapshot.sequence_number()
+        );
+        assert_eq!(manifest_list_entry.added_files_count, Some(1));
+        assert_eq!(
+            manifest_list_entry.added_rows_count,
+            Some(descriptor.record_count())
+        );
+        assert_eq!(self.manifest.entries().len(), 1);
+        assert_eq!(manifest_entry.status(), IcebergSpecManifestStatus::Added);
+        assert_eq!(manifest_entry.file_path(), descriptor.file_path());
+        assert_eq!(
+            manifest_entry.file_size_in_bytes(),
+            descriptor.file_size_in_bytes()
+        );
+        assert_eq!(manifest_entry.record_count(), descriptor.record_count());
+        assert_eq!(
+            manifest_entry.file_format(),
+            IcebergSpecDataFileFormat::Parquet
+        );
+        assert!(manifest_entry.data_file().partition().fields().is_empty());
+    }
+}
+
+struct StoredPublishedIcebergTable {
+    facts: IcebergMetadataFileFacts,
+    metadata: IcebergSpecTableMetadata,
+    manifest_list: IcebergSpecManifestList,
+    manifest: IcebergSpecManifest,
+}
+
+impl StoredPublishedIcebergTable {
+    fn load(dfs: &dyn Dfs, facts: IcebergMetadataFileFacts) -> Self {
+        let metadata_bytes = dfs.object_bytes(&facts.object_key);
+        let metadata = serde_json::from_slice::<IcebergSpecTableMetadata>(&metadata_bytes).unwrap();
+        let snapshot = metadata.current_snapshot().unwrap();
+        let manifest_list_object_key = dfs.iceberg_object_key(snapshot.manifest_list());
+        let manifest_list_bytes = dfs.object_bytes(&manifest_list_object_key);
+        let manifest_list = metadata.parse_manifest_list_bytes(&manifest_list_bytes);
+        let manifest_location = manifest_list
+            .entries()
+            .first()
+            .unwrap()
+            .manifest_path
+            .clone();
+        let manifest_object_key = dfs.iceberg_object_key(&manifest_location);
+        let manifest_bytes = dfs.object_bytes(&manifest_object_key);
+        let manifest = IcebergSpecManifest::parse_avro(&manifest_bytes).unwrap();
+
+        Self {
+            facts,
+            metadata,
+            manifest_list,
+            manifest,
+        }
+    }
+
+    fn snapshot(&self) -> &iceberg::spec::Snapshot {
+        self.metadata.current_snapshot().unwrap()
+    }
+
+    fn snapshot_summary_value(&self, key: &str) -> &str {
+        self.snapshot()
+            .summary()
+            .additional_properties
+            .get(key)
+            .unwrap()
+    }
+
+    fn assert_initial_metadata_file(&self, storage_name: &str, object_key_prefix: &str) {
+        assert!(self.facts.object_key.starts_with(object_key_prefix));
+        assert!(self.facts.object_key.ends_with(".metadata.json"));
+        assert_eq!(
+            self.facts.metadata_location,
+            format!("s3://{storage_name}/{}", self.facts.object_key)
+        );
+    }
+
+    fn assert_schema_uses_fresh_field_ids(&self, highest_field_id: i32, original_field_id: i32) {
+        assert_eq!(
+            self.metadata.current_schema().highest_field_id(),
+            highest_field_id
+        );
+        assert!(
+            self.metadata
+                .current_schema()
+                .field_by_id(original_field_id)
+                .is_none()
+        );
+    }
+
+    fn assert_manifest_counts(&self, manifest_list_entries: usize, manifest_entries: usize) {
+        assert_eq!(self.manifest_list.entries().len(), manifest_list_entries);
+        assert_eq!(self.manifest.entries().len(), manifest_entries);
+    }
+
+    fn assert_manifest_record_counts(&self, expected: &[u64]) {
+        assert_eq!(self.manifest.entries().len(), expected.len());
+        for (entry, expected_record_count) in self.manifest.entries().iter().zip(expected) {
+            assert_eq!(entry.record_count(), *expected_record_count);
+        }
+    }
+
+    fn assert_parquet_object_keys_under(&self, storage_name: &str, object_key_prefix: &str) {
+        for entry_idx in 0..self.manifest.entries().len() {
+            let parquet_object_key = self.parquet_object_key_for_entry(storage_name, entry_idx);
+            assert!(parquet_object_key.starts_with(object_key_prefix));
+            assert!(parquet_object_key.ends_with(".parquet"));
+        }
+    }
+
+    fn assert_single_parquet_file(
+        &self,
+        dfs: &dyn Dfs,
+        object_key_prefix: &str,
+        expected_row_count: i64,
+        expected_field_ids: &[i32],
+    ) {
+        self.assert_manifest_counts(1, 1);
+        let manifest_entry = self.manifest.entries().first().unwrap();
+        let storage_name = dfs.get_storage_name();
+        let parquet_object_key = self.parquet_object_key_for_entry(&storage_name, 0);
+        let parquet_bytes = dfs.object_bytes(&parquet_object_key);
+        let parquet_reader = SerializedFileReader::new(parquet_bytes).unwrap();
+        let parquet_fields = parquet_reader
+            .metadata()
+            .file_metadata()
+            .schema()
+            .get_fields();
+
+        assert!(parquet_object_key.starts_with(object_key_prefix));
+        assert!(parquet_object_key.ends_with(".parquet"));
+        assert_eq!(
+            parquet_reader.metadata().file_metadata().num_rows(),
+            expected_row_count
+        );
+        assert_eq!(parquet_fields.len(), expected_field_ids.len());
+        for (field, expected_field_id) in parquet_fields.iter().zip(expected_field_ids) {
+            assert_eq!(field.get_basic_info().id(), *expected_field_id);
+        }
+        assert_eq!(
+            manifest_entry.file_path(),
+            format!("s3://{storage_name}/{parquet_object_key}")
+        );
+    }
+
+    fn parquet_object_key_for_entry(&self, storage_name: &str, entry_idx: usize) -> String {
+        IcebergLocation::new(storage_name)
+            .s3_object_key(self.manifest.entries()[entry_idx].file_path())
+            .unwrap()
+    }
+}
+
 fn write_data(wb: WriteBatch, applier_tx: &mpsc::Sender<ApplyTask>) {
     let (result_tx, result_rx) = mpsc::bounded(1);
     applier_tx.send(ApplyTask::new_wb(wb, result_tx)).unwrap();
@@ -312,7 +725,7 @@ fn table_supports_iceberg_batch(table: &TableInfo) -> bool {
             schema
                 .columns
                 .iter()
-                .map(iceberg_field_from_column)
+                .map(|column| column.to_iceberg_field())
                 .collect::<Result<Vec<_>, _>>()
                 .map(|_| ())
         })
@@ -362,6 +775,125 @@ fn real_packed_export_context() -> PackedExportContext {
     let packed =
         get_packed_backup_meta_by_object_key(dfs.as_ref(), &real_packed_meta_object_key()).unwrap();
     PackedExportContext::from_packed_backup(&packed, dfs, MasterKey::new(&[7u8; 32]))
+}
+
+struct RealPackedIcebergFixture {
+    dfs: Arc<dyn Dfs>,
+    ctx: PackedExportContext,
+}
+
+impl RealPackedIcebergFixture {
+    fn new() -> Self {
+        let dfs = real_packed_meta_dfs();
+        let packed =
+            get_packed_backup_meta_by_object_key(dfs.as_ref(), &real_packed_meta_object_key())
+                .unwrap();
+        let ctx = PackedExportContext::from_packed_backup(
+            &packed,
+            dfs.clone(),
+            MasterKey::new(&[7u8; 32]),
+        );
+        Self { dfs, ctx }
+    }
+
+    fn dfs(&self) -> &dyn Dfs {
+        self.dfs.as_ref()
+    }
+
+    fn preferred_iceberg_batch(&mut self) -> (ResolvedExportTable, IcebergTableBatch) {
+        let table = self.preferred_iceberg_table();
+        let batch = block_on(self.ctx.build_iceberg_table_batch(&table)).unwrap();
+        (table, batch)
+    }
+
+    fn table_object_key(&self, table: &ResolvedExportTable) -> String {
+        format!(
+            "tmp/packed-to-iceberg/{}/{}/{}",
+            self.ctx.keyspace_id(),
+            table.database_id,
+            table.table_info.id,
+        )
+    }
+
+    fn write_initial_data_file(
+        &mut self,
+        batch: &IcebergTableBatch,
+        table_object_key: &str,
+    ) -> iceberg::spec::DataFile {
+        let parquet = batch.encode_parquet_bytes().unwrap();
+        let parquet_object_key =
+            format!("{table_object_key}/data/00000-{}.parquet", Uuid::new_v4());
+        let parquet_facts = self
+            .dfs
+            .get_runtime()
+            .block_on(self.ctx.write_parquet_object(&parquet, parquet_object_key))
+            .unwrap();
+        self.ctx.describe_data_file(&parquet_facts).unwrap()
+    }
+
+    fn initial_append_metadata(
+        &self,
+        batch: &IcebergTableBatch,
+        table_object_key: &str,
+        descriptor: &iceberg::spec::DataFile,
+    ) -> IcebergSpecTableMetadata {
+        batch
+            .build_initial_table_metadata(format!(
+                "s3://{}/{}",
+                self.dfs.get_storage_name(),
+                table_object_key,
+            ))
+            .unwrap()
+            .with_initial_append_snapshot_files(std::slice::from_ref(descriptor))
+            .unwrap()
+    }
+
+    fn write_initial_snapshot_manifests(
+        &mut self,
+        metadata: &IcebergSpecTableMetadata,
+        descriptor: &iceberg::spec::DataFile,
+    ) -> IcebergSnapshotManifestFacts {
+        self.dfs
+            .get_runtime()
+            .block_on(
+                self.ctx.write_initial_snapshot_manifest_files(
+                    metadata,
+                    std::slice::from_ref(descriptor),
+                ),
+            )
+            .unwrap()
+    }
+
+    fn preferred_iceberg_table(&mut self) -> ResolvedExportTable {
+        let dbs = block_on(self.ctx.load_schema()).unwrap();
+        let (database_name, table_name) = dbs
+            .iter()
+            .flat_map(|db| {
+                db.tables
+                    .iter()
+                    .filter(|table| table_supports_iceberg_batch(table))
+                    .map(move |table| (&db.name.o, &table.name.o))
+            })
+            .find(|(_, table_name)| table_name.eq_ignore_ascii_case("warehouse"))
+            .or_else(|| {
+                dbs.iter().find_map(|db| {
+                    db.tables
+                        .iter()
+                        .find(|table| table_supports_iceberg_batch(table))
+                        .map(|table| (&db.name.o, &table.name.o))
+                })
+            })
+            .unwrap();
+        block_on(
+            self.ctx
+                .load_resolved_export_tables(&[ExportTableTarget::new(
+                    database_name.clone(),
+                    table_name.clone(),
+                )]),
+        )
+        .unwrap()
+        .remove(0)
+    }
 }
 
 fn duckdb_bin_path() -> String {
@@ -418,14 +950,9 @@ fn duckdb_count_rows_from_iceberg_metadata_location(metadata_location: &str) -> 
 }
 
 fn real_non_empty_iceberg_export(
-    ctx: &PackedExportContext,
+    ctx: &mut PackedExportContext,
 ) -> (ResolvedExportTable, IcebergTableBatch) {
-    let dbs = block_on(load_schema(
-        ctx.kv_scanner(),
-        &ApiV2::get_keyspace_prefix_by_id(ctx.keyspace_id()),
-        ctx.read_ts(),
-    ))
-    .unwrap();
+    let dbs = block_on(ctx.load_schema()).unwrap();
     let mut targets: Vec<(String, String)> = dbs
         .iter()
         .flat_map(|db| {
@@ -451,7 +978,7 @@ fn real_non_empty_iceberg_export(
         )]))
         .unwrap();
         let table = resolved.into_iter().next().unwrap();
-        let batch = block_on(table.build_iceberg_table_batch_from(ctx)).unwrap();
+        let batch = block_on(ctx.build_iceberg_table_batch(&table)).unwrap();
         if !batch.rows.is_empty() {
             return (table, batch);
         }
@@ -488,30 +1015,25 @@ fn tpcc_scaleout_priority(table_name: &str) -> usize {
 }
 
 fn real_non_empty_shard_batched_iceberg_export(
-    ctx: &PackedExportContext,
+    ctx: &mut PackedExportContext,
 ) -> (ResolvedExportTable, Vec<IcebergTableBatch>) {
-    let dbs = block_on(load_schema(
-        ctx.kv_scanner(),
-        &ApiV2::get_keyspace_prefix_by_id(ctx.keyspace_id()),
-        ctx.read_ts(),
-    ))
-    .unwrap();
-    let mut targets: Vec<(String, String, usize)> = dbs
-        .iter()
-        .flat_map(|db| {
-            db.tables
-                .iter()
-                .filter(|table| table_supports_iceberg_batch(table))
-                .map(move |table| {
-                    let (start, end) = table_row_key_range(ctx.keyspace_id(), table.id);
-                    (
-                        db.name.o.clone(),
-                        table.name.o.clone(),
-                        ctx.scanner.shard_count(&start, &end),
-                    )
-                })
-        })
-        .collect();
+    let dbs = block_on(ctx.load_schema()).unwrap();
+    let keyspace_id = ctx.keyspace_id();
+    let mut targets = Vec::new();
+    for db in &dbs {
+        for table in db
+            .tables
+            .iter()
+            .filter(|table| table_supports_iceberg_batch(table))
+        {
+            let range = TableRowKeyRange::new(keyspace_id, table.id);
+            targets.push((
+                db.name.o.clone(),
+                table.name.o.clone(),
+                ctx.shard_count(&range),
+            ));
+        }
+    }
     targets.sort_by_key(|(database_name, table_name, shard_count)| {
         (
             !is_tpcc_business_table_name(table_name),
@@ -529,7 +1051,7 @@ fn real_non_empty_shard_batched_iceberg_export(
         )]))
         .unwrap();
         let table = resolved.into_iter().next().unwrap();
-        let batches = block_on(table.build_iceberg_table_batches_by_shard_from(ctx)).unwrap();
+        let batches = block_on(ctx.build_iceberg_table_batches_by_shard(&table)).unwrap();
         let row_count: usize = batches.iter().map(|batch| batch.rows.len()).sum();
         if batches.len() > 1 && row_count > 0 {
             return (table, batches);
@@ -682,15 +1204,18 @@ fn playground_load_resolved_export_tables_from_tidb_meta() {
             vec![test_column(1, 0, "id", FieldTypeTp::LongLong, 0)],
         )],
     )];
-    let resolved = block_on(load_resolved_export_tables(
+    let loaded = block_on(load_schema(
         Arc::new(MockKvScanner {
             pairs: schema_pairs(keyspace_id, &dbs),
         }),
-        keyspace_id,
+        &ApiV2::get_keyspace_prefix_by_id(keyspace_id),
         TimeStamp::new(123),
-        &[ExportTableTarget::new("analytics", "orders")],
     ))
     .unwrap();
+    let resolved = loaded
+        .as_slice()
+        .resolve_export_tables(&[ExportTableTarget::new("analytics", "orders")])
+        .unwrap();
 
     assert_eq!(resolved.len(), 1);
     assert_eq!(resolved[0].database_id, 7);
@@ -720,7 +1245,10 @@ fn packed_export_context_uses_packed_backup_snapshot_scanner() {
 
     assert_eq!(ctx.keyspace_id(), KEYSPACE_ID);
     assert_eq!(ctx.read_ts(), TimeStamp::new(123));
-    assert_eq!(ctx.scanner.shard_count(&keyspace_start, &keyspace_end), 2);
+    assert_eq!(
+        ctx.shard_count(&TableRowKeyRange::from_bounds(keyspace_start, keyspace_end)),
+        2
+    );
 }
 
 #[test]
@@ -738,10 +1266,11 @@ fn packed_content_dfs_uses_only_recorded_file_ref_paths() {
     file_ref.file_abs_path = recorded_key.clone();
     packed.content_file_refs.push(file_ref);
 
-    let dfs = PackedContentDfs::from_packed_backup(inner.clone(), &packed);
+    let mut ctx =
+        PackedExportContext::from_packed_backup(&packed, inner.clone(), MasterKey::new(&[7u8; 32]));
     let data = inner
         .get_runtime()
-        .block_on(dfs.read_file(
+        .block_on(ctx.read_content_file(
             7,
             Options {
                 file_type: FileType::Sst,
@@ -759,10 +1288,14 @@ fn packed_content_dfs_requires_a_recorded_file_ref_path() {
     let derived_key = inner.file_key(7, FileType::Sst);
     inner.insert_object(&derived_key, Bytes::from_static(b"derived-path"));
 
-    let dfs = PackedContentDfs::from_packed_backup(inner.clone(), &PackedBackup::new());
+    let mut ctx = PackedExportContext::from_packed_backup(
+        &PackedBackup::new(),
+        inner.clone(),
+        MasterKey::new(&[7u8; 32]),
+    );
     let err = inner
         .get_runtime()
-        .block_on(dfs.read_file(
+        .block_on(ctx.read_content_file(
             7,
             Options {
                 file_type: FileType::Sst,
@@ -834,7 +1367,7 @@ fn playground_scan_table_row_key_range_from_snapshot() {
     ))
     .unwrap();
 
-    let (start, end) = table_row_key_range(KEYSPACE_ID, table_id);
+    let (start, end) = TableRowKeyRange::new(KEYSPACE_ID, table_id).into_bounds();
     let pairs = block_on(<SnapshotKvScanner as KvScanner>::scan(
         &scanner,
         &start,
@@ -855,113 +1388,8 @@ fn playground_scan_table_row_key_range_from_snapshot() {
 
 #[test]
 fn playground_scan_export_table_rows_from_snapshot() {
-    let read_ts = TimeStamp::new(1);
-    let table_id = 42;
-    let other_table_id = 43;
-    let export_table = TableInfo {
-        id: table_id,
-        pk_is_handle: true,
-        ..test_named_table(
-            table_id,
-            "Orders",
-            vec![
-                test_column(
-                    1,
-                    0,
-                    "id",
-                    FieldTypeTp::LongLong,
-                    (FieldTypeFlag::PRIMARY_KEY | FieldTypeFlag::NOT_NULL).bits(),
-                ),
-                test_column(2, 1, "name", FieldTypeTp::VarChar, 0),
-            ],
-        )
-    };
-    let other_table = TableInfo {
-        id: other_table_id,
-        pk_is_handle: true,
-        ..test_named_table(
-            other_table_id,
-            "Payments",
-            vec![
-                test_column(
-                    1,
-                    0,
-                    "id",
-                    FieldTypeTp::LongLong,
-                    (FieldTypeFlag::PRIMARY_KEY | FieldTypeFlag::NOT_NULL).bits(),
-                ),
-                test_column(2, 1, "name", FieldTypeTp::VarChar, 0),
-            ],
-        )
-    };
-    let db = test_db(7, "Analytics", vec![export_table.clone(), other_table]);
-    let (engine, applier_tx) = new_test_engine_api_v2();
-    let mut export_row_key = ApiV2::get_keyspace_prefix_by_id(KEYSPACE_ID);
-    append_row_key(&mut export_row_key, table_id, 7).unwrap();
-    let export_row_value = encode_row(
-        &mut EvalContext::default(),
-        vec![Datum::Bytes(b"alice".to_vec())],
-        &[2],
-    )
-    .unwrap();
-    let mut other_row_key = ApiV2::get_keyspace_prefix_by_id(KEYSPACE_ID);
-    append_row_key(&mut other_row_key, other_table_id, 9).unwrap();
-    let other_row_value = encode_row(
-        &mut EvalContext::default(),
-        vec![Datum::Bytes(b"bob".to_vec())],
-        &[2],
-    )
-    .unwrap();
-
-    let mut wb = WriteBatch::default();
-    wb.reset(1);
-    let user_meta = UserMeta::new(read_ts.into_inner(), 1).to_array();
-    for (key, value) in schema_pairs(KEYSPACE_ID, &[db]) {
-        wb.put(WRITE_CF, &key, &value, 0, &user_meta, 1);
-    }
-    wb.put(
-        WRITE_CF,
-        &export_row_key,
-        &export_row_value,
-        0,
-        &user_meta,
-        1,
-    );
-    wb.put(WRITE_CF, &other_row_key, &other_row_value, 0, &user_meta, 1);
-    write_data(wb, &applier_tx);
-
-    let shard = engine.get_shard(1).unwrap();
-    let meta = ShardMeta::new(1, &shard.new_snap_access().display());
-    let dfs: Arc<dyn Dfs> = Arc::new(InMemFs::new());
-    let txn_chunk_manager = TxnChunkManager::new(
-        vec![],
-        dfs.clone(),
-        BlockCache::None,
-        None,
-        with_pool_size(1),
-        TxnChunkManagerConfig::default(),
-    );
-    let scanner = SnapshotKvScanner::new(
-        read_ts,
-        engine.clone(),
-        vec![meta],
-        new_default_snapshot_read_ctx(dfs, MasterKey::new(&[7u8; 32]), txn_chunk_manager),
-    );
-
-    let resolved = block_on(load_resolved_export_tables(
-        Arc::new(scanner.clone()),
-        KEYSPACE_ID,
-        read_ts,
-        &[ExportTableTarget::new("analytics", "orders")],
-    ))
-    .unwrap();
-    let rows = block_on(scan_export_table_rows(
-        Arc::new(scanner),
-        KEYSPACE_ID,
-        read_ts,
-        &resolved[0],
-    ))
-    .unwrap();
+    let mut fixture = SnapshotOrdersFixture::new(true);
+    let rows = fixture.scan_orders();
 
     assert_eq!(rows.column_names, vec!["id".to_owned(), "name".to_owned()]);
     assert_eq!(
@@ -972,102 +1400,17 @@ fn playground_scan_export_table_rows_from_snapshot() {
 
 #[test]
 fn playground_build_iceberg_table_batch_from_packed_export_context() {
-    let read_ts = TimeStamp::new(1);
-    let table_id = 42;
-    let export_table = TableInfo {
-        id: table_id,
-        pk_is_handle: true,
-        ..test_named_table(
-            table_id,
-            "Orders",
-            vec![
-                test_column(
-                    1,
-                    0,
-                    "id",
-                    FieldTypeTp::LongLong,
-                    (FieldTypeFlag::PRIMARY_KEY | FieldTypeFlag::NOT_NULL).bits(),
-                ),
-                test_column(2, 1, "name", FieldTypeTp::VarChar, 0),
-            ],
-        )
-    };
-    let db = test_db(7, "Analytics", vec![export_table]);
-    let (engine, applier_tx) = new_test_engine_api_v2();
-    let mut export_row_key = ApiV2::get_keyspace_prefix_by_id(KEYSPACE_ID);
-    append_row_key(&mut export_row_key, table_id, 7).unwrap();
-    let export_row_value = encode_row(
-        &mut EvalContext::default(),
-        vec![Datum::Bytes(b"alice".to_vec())],
-        &[2],
-    )
-    .unwrap();
-
-    let mut wb = WriteBatch::default();
-    wb.reset(1);
-    let user_meta = UserMeta::new(read_ts.into_inner(), 1).to_array();
-    for (key, value) in schema_pairs(KEYSPACE_ID, &[db]) {
-        wb.put(WRITE_CF, &key, &value, 0, &user_meta, 1);
-    }
-    wb.put(
-        WRITE_CF,
-        &export_row_key,
-        &export_row_value,
-        0,
-        &user_meta,
-        1,
-    );
-    write_data(wb, &applier_tx);
-
-    let shard = engine.get_shard(1).unwrap();
-    let meta = ShardMeta::new(1, &shard.new_snap_access().display());
-    let dfs: Arc<dyn Dfs> = Arc::new(InMemFs::new());
-    let txn_chunk_manager = TxnChunkManager::new(
-        vec![],
-        dfs.clone(),
-        BlockCache::None,
-        None,
-        with_pool_size(1),
-        TxnChunkManagerConfig::default(),
-    );
-    let scanner = SnapshotKvScanner::new(
-        read_ts,
-        engine.clone(),
-        vec![meta],
-        new_default_snapshot_read_ctx(dfs, MasterKey::new(&[7u8; 32]), txn_chunk_manager),
-    );
-    let ctx = PackedExportContext {
-        keyspace_id: KEYSPACE_ID,
-        read_ts,
-        scanner: Arc::new(scanner),
-    };
-
-    let resolved =
-        block_on(ctx.load_resolved_export_tables(&[ExportTableTarget::new("analytics", "orders")]))
-            .unwrap();
-    let batch = block_on(resolved[0].build_iceberg_table_batch_from(&ctx)).unwrap();
-    let dfs = MockObjectDfs::new();
-    let published =
-        block_on(resolved[0].publish_initial_table_under_s3_dfs_from(&ctx, &dfs, "warehouse"))
-            .unwrap();
+    let mut fixture = SnapshotOrdersFixture::new(false);
+    let batch = fixture.build_orders_batch();
+    let published = fixture.publish_orders_under("warehouse");
 
     assert_eq!(batch.database_name, "Analytics");
     assert_eq!(batch.table_name, "Orders");
     assert_eq!(
         batch.fields,
         vec![
-            IcebergField {
-                field_id: 1,
-                name: "id".to_owned(),
-                nullable: false,
-                data_type: IcebergPrimitiveType::Long,
-            },
-            IcebergField {
-                field_id: 2,
-                name: "name".to_owned(),
-                nullable: true,
-                data_type: IcebergPrimitiveType::String,
-            },
+            test_iceberg_field(1, "id", true, IcebergSpecPrimitiveType::Long),
+            test_iceberg_field(2, "name", false, IcebergSpecPrimitiveType::String),
         ]
     );
     assert_eq!(
@@ -1154,7 +1497,10 @@ fn build_iceberg_table_batch_maps_datetime_columns_to_timestamp_micros() {
             .and_utc()
             .timestamp_micros();
 
-    assert_eq!(batch.fields[1].data_type, IcebergPrimitiveType::DateTime);
+    assert_eq!(
+        batch.fields[1].field_type.as_ref(),
+        &IcebergSpecType::Primitive(IcebergSpecPrimitiveType::Timestamp)
+    );
     assert_eq!(
         batch.rows[0][1],
         Some(IcebergValue::DateTimeMicros(expected_micros))
@@ -1173,13 +1519,8 @@ fn build_iceberg_table_batch_maps_datetime_columns_to_timestamp_micros() {
 fn playground_load_resolved_export_tables_from_real_packed_export_context() {
     test_util::init_log_for_test();
 
-    let ctx = real_packed_export_context();
-    let dbs = block_on(load_schema(
-        ctx.kv_scanner(),
-        &ApiV2::get_keyspace_prefix_by_id(ctx.keyspace_id()),
-        ctx.read_ts(),
-    ))
-    .unwrap();
+    let mut ctx = real_packed_export_context();
+    let dbs = block_on(ctx.load_schema()).unwrap();
     let db = dbs.iter().find(|db| !db.tables.is_empty()).unwrap();
     let table = &db.tables[0];
     let resolved = block_on(ctx.load_resolved_export_tables(&[ExportTableTarget::new(
@@ -1198,13 +1539,8 @@ fn playground_load_resolved_export_tables_from_real_packed_export_context() {
 fn playground_scan_export_table_rows_from_real_packed_export_context() {
     test_util::init_log_for_test();
 
-    let ctx = real_packed_export_context();
-    let dbs = block_on(load_schema(
-        ctx.kv_scanner(),
-        &ApiV2::get_keyspace_prefix_by_id(ctx.keyspace_id()),
-        ctx.read_ts(),
-    ))
-    .unwrap();
+    let mut ctx = real_packed_export_context();
+    let dbs = block_on(ctx.load_schema()).unwrap();
     let (database_name, table_name) = dbs
         .iter()
         .flat_map(|db| {
@@ -1223,7 +1559,7 @@ fn playground_scan_export_table_rows_from_real_packed_export_context() {
         table_name.clone(),
     )]))
     .unwrap();
-    let rows = block_on(resolved[0].scan_rows_from(&ctx)).unwrap();
+    let rows = block_on(ctx.scan_table_rows(&resolved[0])).unwrap();
 
     assert_eq!(resolved.len(), 1);
     assert_eq!(resolved[0].database_name, *database_name);
@@ -1236,13 +1572,8 @@ fn playground_scan_export_table_rows_from_real_packed_export_context() {
 fn playground_build_iceberg_table_batch_from_real_packed_export_context() {
     test_util::init_log_for_test();
 
-    let ctx = real_packed_export_context();
-    let dbs = block_on(load_schema(
-        ctx.kv_scanner(),
-        &ApiV2::get_keyspace_prefix_by_id(ctx.keyspace_id()),
-        ctx.read_ts(),
-    ))
-    .unwrap();
+    let mut ctx = real_packed_export_context();
+    let dbs = block_on(ctx.load_schema()).unwrap();
     let (database_name, table_name) = dbs
         .iter()
         .flat_map(|db| {
@@ -1266,7 +1597,7 @@ fn playground_build_iceberg_table_batch_from_real_packed_export_context() {
         table_name.clone(),
     )]))
     .unwrap();
-    let batch = block_on(resolved[0].build_iceberg_table_batch_from(&ctx)).unwrap();
+    let batch = block_on(ctx.build_iceberg_table_batch(&resolved[0])).unwrap();
 
     assert_eq!(resolved.len(), 1);
     assert_eq!(batch.database_name, *database_name);
@@ -1280,13 +1611,8 @@ fn playground_build_iceberg_table_batch_from_real_packed_export_context() {
 fn playground_real_tpcc_business_tables_are_schema_supported_for_iceberg_batches() {
     test_util::init_log_for_test();
 
-    let ctx = real_packed_export_context();
-    let dbs = block_on(load_schema(
-        ctx.kv_scanner(),
-        &ApiV2::get_keyspace_prefix_by_id(ctx.keyspace_id()),
-        ctx.read_ts(),
-    ))
-    .unwrap();
+    let mut ctx = real_packed_export_context();
+    let dbs = block_on(ctx.load_schema()).unwrap();
     let business_tables = dbs
         .iter()
         .flat_map(|db| {
@@ -1336,14 +1662,9 @@ fn playground_duckdb_reads_orders_datetime_export_from_real_packed_backup() {
     let dfs = real_packed_meta_dfs();
     let packed =
         get_packed_backup_meta_by_object_key(dfs.as_ref(), &real_packed_meta_object_key()).unwrap();
-    let ctx =
+    let mut ctx =
         PackedExportContext::from_packed_backup(&packed, dfs.clone(), MasterKey::new(&[7u8; 32]));
-    let dbs = block_on(load_schema(
-        ctx.kv_scanner(),
-        &ApiV2::get_keyspace_prefix_by_id(ctx.keyspace_id()),
-        ctx.read_ts(),
-    ))
-    .unwrap();
+    let dbs = block_on(ctx.load_schema()).unwrap();
     let database_name = dbs
         .iter()
         .find_map(|db| {
@@ -1357,7 +1678,7 @@ fn playground_duckdb_reads_orders_datetime_export_from_real_packed_backup() {
         ctx.load_resolved_export_tables(&[ExportTableTarget::new(database_name, "orders")]),
     )
     .unwrap();
-    let batch = block_on(resolved[0].build_iceberg_table_batch_from(&ctx)).unwrap();
+    let batch = block_on(ctx.build_iceberg_table_batch(&resolved[0])).unwrap();
     let datetime_field = batch
         .fields
         .iter()
@@ -1366,14 +1687,13 @@ fn playground_duckdb_reads_orders_datetime_export_from_real_packed_backup() {
     let warehouse_root = format!("tmp/packed-to-iceberg-datetime/{}", packed.keyspace_id);
     let facts = dfs
         .get_runtime()
-        .block_on(resolved[0].publish_initial_table_under_s3_dfs_from(
-            &ctx,
-            dfs.as_ref(),
-            &warehouse_root,
-        ))
+        .block_on(ctx.publish_initial_table_under(&resolved[0], &warehouse_root))
         .unwrap();
 
-    assert_eq!(datetime_field.data_type, IcebergPrimitiveType::DateTime);
+    assert_eq!(
+        datetime_field.field_type.as_ref(),
+        &IcebergSpecType::Primitive(IcebergSpecPrimitiveType::Timestamp)
+    );
     assert!(!batch.rows.is_empty(), "tpcc.orders should not be empty");
     assert_eq!(
         duckdb_count_rows_from_iceberg_metadata_location(&facts.metadata_location),
@@ -1386,13 +1706,8 @@ fn playground_duckdb_reads_orders_datetime_export_from_real_packed_backup() {
 fn playground_encode_iceberg_table_batch_as_parquet_bytes_from_real_packed_export_context() {
     test_util::init_log_for_test();
 
-    let ctx = real_packed_export_context();
-    let dbs = block_on(load_schema(
-        ctx.kv_scanner(),
-        &ApiV2::get_keyspace_prefix_by_id(ctx.keyspace_id()),
-        ctx.read_ts(),
-    ))
-    .unwrap();
+    let mut ctx = real_packed_export_context();
+    let dbs = block_on(ctx.load_schema()).unwrap();
     let (database_name, table_name) = dbs
         .iter()
         .flat_map(|db| {
@@ -1416,7 +1731,7 @@ fn playground_encode_iceberg_table_batch_as_parquet_bytes_from_real_packed_expor
         table_name.clone(),
     )]))
     .unwrap();
-    let batch = block_on(resolved[0].build_iceberg_table_batch_from(&ctx)).unwrap();
+    let batch = block_on(ctx.build_iceberg_table_batch(&resolved[0])).unwrap();
     let fresh = batch.with_fresh_field_ids().unwrap();
     let parquet = fresh.encode_parquet_bytes().unwrap();
     let reader = SerializedFileReader::new(parquet.bytes.clone()).unwrap();
@@ -1444,11 +1759,11 @@ fn playground_encode_iceberg_table_batch_as_parquet_bytes_from_real_packed_expor
     );
     assert_eq!(schema_fields.len(), fresh.fields.len());
     for (parquet_field, field) in schema_fields.iter().zip(fresh.fields.iter()) {
-        assert_eq!(parquet_field.get_basic_info().id(), field.field_id);
+        assert_eq!(parquet_field.get_basic_info().id(), field.id);
         assert_eq!(
             metadata
                 .current_schema()
-                .field_by_id(field.field_id)
+                .field_by_id(field.id)
                 .unwrap()
                 .name,
             field.name
@@ -1464,14 +1779,9 @@ fn playground_write_iceberg_parquet_bytes_to_object_key_from_real_packed_backup(
     let dfs = real_packed_meta_dfs();
     let packed =
         get_packed_backup_meta_by_object_key(dfs.as_ref(), &real_packed_meta_object_key()).unwrap();
-    let ctx =
+    let mut ctx =
         PackedExportContext::from_packed_backup(&packed, dfs.clone(), MasterKey::new(&[7u8; 32]));
-    let dbs = block_on(load_schema(
-        ctx.kv_scanner(),
-        &ApiV2::get_keyspace_prefix_by_id(ctx.keyspace_id()),
-        ctx.read_ts(),
-    ))
-    .unwrap();
+    let dbs = block_on(ctx.load_schema()).unwrap();
     let (database_name, table_name) = dbs
         .iter()
         .flat_map(|db| {
@@ -1495,7 +1805,7 @@ fn playground_write_iceberg_parquet_bytes_to_object_key_from_real_packed_backup(
         table_name.clone(),
     )]))
     .unwrap();
-    let batch = block_on(resolved[0].build_iceberg_table_batch_from(&ctx)).unwrap();
+    let batch = block_on(ctx.build_iceberg_table_batch(&resolved[0])).unwrap();
     let parquet = batch.encode_parquet_bytes().unwrap();
     let object_key = format!(
         "tmp/packed-to-iceberg/{}/{}/{}.parquet",
@@ -1503,7 +1813,7 @@ fn playground_write_iceberg_parquet_bytes_to_object_key_from_real_packed_backup(
     );
     let facts = dfs
         .get_runtime()
-        .block_on(parquet.write_to_object_key(dfs.as_ref(), object_key.clone()))
+        .block_on(ctx.write_parquet_object(&parquet, object_key.clone()))
         .unwrap();
     let stored = dfs
         .get_runtime()
@@ -1528,14 +1838,9 @@ fn playground_describe_iceberg_data_file_for_s3_dfs_from_real_packed_backup() {
     let dfs = real_packed_meta_dfs();
     let packed =
         get_packed_backup_meta_by_object_key(dfs.as_ref(), &real_packed_meta_object_key()).unwrap();
-    let ctx =
+    let mut ctx =
         PackedExportContext::from_packed_backup(&packed, dfs.clone(), MasterKey::new(&[7u8; 32]));
-    let dbs = block_on(load_schema(
-        ctx.kv_scanner(),
-        &ApiV2::get_keyspace_prefix_by_id(ctx.keyspace_id()),
-        ctx.read_ts(),
-    ))
-    .unwrap();
+    let dbs = block_on(ctx.load_schema()).unwrap();
     let (database_name, table_name) = dbs
         .iter()
         .flat_map(|db| {
@@ -1559,7 +1864,7 @@ fn playground_describe_iceberg_data_file_for_s3_dfs_from_real_packed_backup() {
         table_name.clone(),
     )]))
     .unwrap();
-    let batch = block_on(resolved[0].build_iceberg_table_batch_from(&ctx)).unwrap();
+    let batch = block_on(ctx.build_iceberg_table_batch(&resolved[0])).unwrap();
     let parquet = batch.encode_parquet_bytes().unwrap();
     let object_key = format!(
         "tmp/packed-to-iceberg/{}/{}/{}.parquet",
@@ -1567,20 +1872,18 @@ fn playground_describe_iceberg_data_file_for_s3_dfs_from_real_packed_backup() {
     );
     let facts = dfs
         .get_runtime()
-        .block_on(parquet.write_to_object_key(dfs.as_ref(), object_key.clone()))
+        .block_on(ctx.write_parquet_object(&parquet, object_key.clone()))
         .unwrap();
 
-    let descriptor = facts.describe_for_s3_dfs(dfs.as_ref()).unwrap();
+    let descriptor = ctx.describe_data_file(&facts).unwrap();
 
     assert_eq!(
-        descriptor,
-        IcebergDataFileDescriptor {
-            location: format!("s3://{}/{}", dfs.get_storage_name(), object_key),
-            file_format: IcebergDataFileFormat::Parquet,
-            file_size_bytes: parquet.bytes.len() as u64,
-            record_count: parquet.row_count as u64,
-        }
+        descriptor.file_path(),
+        format!("s3://{}/{}", dfs.get_storage_name(), object_key)
     );
+    assert_eq!(descriptor.file_format(), IcebergSpecDataFileFormat::Parquet);
+    assert_eq!(descriptor.file_size_in_bytes(), parquet.bytes.len() as u64);
+    assert_eq!(descriptor.record_count(), parquet.row_count as u64);
 }
 
 #[test]
@@ -1623,24 +1926,9 @@ fn playground_build_iceberg_table_batch_from_export_rows() {
     assert_eq!(
         batch.fields,
         vec![
-            IcebergField {
-                field_id: 1,
-                name: "id".to_owned(),
-                nullable: false,
-                data_type: IcebergPrimitiveType::Long,
-            },
-            IcebergField {
-                field_id: 2,
-                name: "tax".to_owned(),
-                nullable: true,
-                data_type: IcebergPrimitiveType::String,
-            },
-            IcebergField {
-                field_id: 3,
-                name: "name".to_owned(),
-                nullable: true,
-                data_type: IcebergPrimitiveType::String,
-            },
+            test_iceberg_field(1, "id", true, IcebergSpecPrimitiveType::Long),
+            test_iceberg_field(2, "tax", false, IcebergSpecPrimitiveType::String),
+            test_iceberg_field(3, "name", false, IcebergSpecPrimitiveType::String),
         ]
     );
     assert_eq!(
@@ -1659,18 +1947,8 @@ fn playground_encode_iceberg_table_batch_as_parquet_bytes() {
         database_name: "Analytics".to_owned(),
         table_name: "Orders".to_owned(),
         fields: vec![
-            IcebergField {
-                field_id: 1,
-                name: "id".to_owned(),
-                nullable: false,
-                data_type: IcebergPrimitiveType::Long,
-            },
-            IcebergField {
-                field_id: 2,
-                name: "name".to_owned(),
-                nullable: true,
-                data_type: IcebergPrimitiveType::String,
-            },
+            test_iceberg_field(1, "id", true, IcebergSpecPrimitiveType::Long),
+            test_iceberg_field(2, "name", false, IcebergSpecPrimitiveType::String),
         ],
         rows: vec![
             vec![
@@ -1707,18 +1985,8 @@ fn iceberg_table_batch_converts_to_official_schema() {
         database_name: "Analytics".to_owned(),
         table_name: "Orders".to_owned(),
         fields: vec![
-            IcebergField {
-                field_id: 1,
-                name: "id".to_owned(),
-                nullable: false,
-                data_type: IcebergPrimitiveType::Long,
-            },
-            IcebergField {
-                field_id: 2,
-                name: "name".to_owned(),
-                nullable: true,
-                data_type: IcebergPrimitiveType::String,
-            },
+            test_iceberg_field(1, "id", true, IcebergSpecPrimitiveType::Long),
+            test_iceberg_field(2, "name", false, IcebergSpecPrimitiveType::String),
         ],
         rows: vec![],
     };
@@ -1748,18 +2016,8 @@ fn playground_fresh_iceberg_field_ids_match_parquet_and_new_table_metadata() {
         database_name: "Analytics".to_owned(),
         table_name: "Orders".to_owned(),
         fields: vec![
-            IcebergField {
-                field_id: 101,
-                name: "id".to_owned(),
-                nullable: false,
-                data_type: IcebergPrimitiveType::Long,
-            },
-            IcebergField {
-                field_id: 205,
-                name: "name".to_owned(),
-                nullable: true,
-                data_type: IcebergPrimitiveType::String,
-            },
+            test_iceberg_field(101, "id", true, IcebergSpecPrimitiveType::Long),
+            test_iceberg_field(205, "name", false, IcebergSpecPrimitiveType::String),
         ],
         rows: vec![],
     };
@@ -1794,16 +2052,10 @@ fn playground_fresh_iceberg_field_ids_match_parquet_and_new_table_metadata() {
     .unwrap()
     .metadata;
 
-    assert_eq!(fresh.fields[0].field_id, 1);
-    assert_eq!(fresh.fields[1].field_id, 2);
-    assert_eq!(
-        parquet_fields[0].get_basic_info().id(),
-        fresh.fields[0].field_id
-    );
-    assert_eq!(
-        parquet_fields[1].get_basic_info().id(),
-        fresh.fields[1].field_id
-    );
+    assert_eq!(fresh.fields[0].id, 1);
+    assert_eq!(fresh.fields[1].id, 2);
+    assert_eq!(parquet_fields[0].get_basic_info().id(), fresh.fields[0].id);
+    assert_eq!(parquet_fields[1].get_basic_info().id(), fresh.fields[1].id);
     assert_eq!(metadata.current_schema().field_by_id(1).unwrap().name, "id");
     assert_eq!(
         metadata.current_schema().field_by_id(2).unwrap().name,
@@ -1819,18 +2071,8 @@ fn playground_build_initial_iceberg_table_metadata_artifact() {
         database_name: "Analytics".to_owned(),
         table_name: "Orders".to_owned(),
         fields: vec![
-            IcebergField {
-                field_id: 101,
-                name: "id".to_owned(),
-                nullable: false,
-                data_type: IcebergPrimitiveType::Long,
-            },
-            IcebergField {
-                field_id: 205,
-                name: "name".to_owned(),
-                nullable: true,
-                data_type: IcebergPrimitiveType::String,
-            },
+            test_iceberg_field(101, "id", true, IcebergSpecPrimitiveType::Long),
+            test_iceberg_field(205, "name", false, IcebergSpecPrimitiveType::String),
         ],
         rows: vec![vec![
             Some(IcebergValue::Long(7)),
@@ -1839,40 +2081,22 @@ fn playground_build_initial_iceberg_table_metadata_artifact() {
     };
     let table_location = "s3://mock-bucket/warehouse/analytics/orders".to_owned();
 
-    let artifact = batch
-        .build_initial_table_metadata_artifact(table_location.clone())
+    let metadata = batch
+        .build_initial_table_metadata(table_location.clone())
         .unwrap();
-    let parsed = serde_json::from_slice::<IcebergSpecTableMetadata>(&artifact.json_bytes).unwrap();
-    let metadata_json = serde_json::from_slice::<serde_json::Value>(&artifact.json_bytes).unwrap();
+    let json_bytes = serde_json::to_vec(&metadata).unwrap();
+    let parsed = serde_json::from_slice::<IcebergSpecTableMetadata>(&json_bytes).unwrap();
+    let metadata_json = serde_json::from_slice::<serde_json::Value>(&json_bytes).unwrap();
 
-    assert_eq!(artifact.metadata, parsed);
-    assert!(
-        artifact
-            .metadata
-            .current_schema()
-            .field_by_id(101)
-            .is_none()
-    );
+    assert_eq!(metadata, parsed);
+    assert!(metadata.current_schema().field_by_id(101).is_none());
+    assert_eq!(metadata.current_schema().field_by_id(1).unwrap().name, "id");
     assert_eq!(
-        artifact
-            .metadata
-            .current_schema()
-            .field_by_id(1)
-            .unwrap()
-            .name,
-        "id"
-    );
-    assert_eq!(
-        artifact
-            .metadata
-            .current_schema()
-            .field_by_id(2)
-            .unwrap()
-            .name,
+        metadata.current_schema().field_by_id(2).unwrap().name,
         "name"
     );
-    assert_eq!(artifact.metadata.current_schema().highest_field_id(), 2);
-    assert_eq!(artifact.metadata.location(), table_location.as_str());
+    assert_eq!(metadata.current_schema().highest_field_id(), 2);
+    assert_eq!(metadata.location(), table_location.as_str());
     assert_eq!(metadata_json["format-version"], 2);
     assert_eq!(metadata_json["location"], table_location);
     assert_eq!(metadata_json["last-column-id"], 2);
@@ -1884,18 +2108,8 @@ fn playground_add_initial_append_snapshot_to_iceberg_table_metadata_artifact() {
         database_name: "Analytics".to_owned(),
         table_name: "Orders".to_owned(),
         fields: vec![
-            IcebergField {
-                field_id: 101,
-                name: "id".to_owned(),
-                nullable: false,
-                data_type: IcebergPrimitiveType::Long,
-            },
-            IcebergField {
-                field_id: 205,
-                name: "name".to_owned(),
-                nullable: true,
-                data_type: IcebergPrimitiveType::String,
-            },
+            test_iceberg_field(101, "id", true, IcebergSpecPrimitiveType::Long),
+            test_iceberg_field(205, "name", false, IcebergSpecPrimitiveType::String),
         ],
         rows: vec![
             vec![
@@ -1905,10 +2119,8 @@ fn playground_add_initial_append_snapshot_to_iceberg_table_metadata_artifact() {
             vec![Some(IcebergValue::Long(8)), None],
         ],
     };
-    let artifact = batch
-        .build_initial_table_metadata_artifact(
-            "s3://mock-bucket/warehouse/analytics/orders".to_owned(),
-        )
+    let metadata = batch
+        .build_initial_table_metadata("s3://mock-bucket/warehouse/analytics/orders".to_owned())
         .unwrap();
     let descriptor = IcebergDataFileFacts {
         object_key: "warehouse/analytics/orders/data/00000.parquet".to_owned(),
@@ -1918,30 +2130,26 @@ fn playground_add_initial_append_snapshot_to_iceberg_table_metadata_artifact() {
     .describe_at_location("s3://mock-bucket/warehouse/analytics/orders/data/00000.parquet")
     .unwrap();
 
-    let appended = artifact.with_initial_append_snapshot(&descriptor).unwrap();
-    let parsed = serde_json::from_slice::<IcebergSpecTableMetadata>(&appended.json_bytes).unwrap();
-    let snapshot = appended.metadata.current_snapshot().unwrap();
+    let appended = metadata
+        .with_initial_append_snapshot_files(std::slice::from_ref(&descriptor))
+        .unwrap();
+    let json_bytes = serde_json::to_vec(&appended).unwrap();
+    let parsed = serde_json::from_slice::<IcebergSpecTableMetadata>(&json_bytes).unwrap();
+    let snapshot = appended.current_snapshot().unwrap();
     let manifest_file_name = snapshot.manifest_list().rsplit('/').next().unwrap();
 
-    assert_eq!(appended.metadata, parsed);
-    assert_eq!(
-        appended.metadata.current_snapshot_id(),
-        Some(snapshot.snapshot_id())
-    );
-    assert_eq!(appended.metadata.history().len(), 1);
+    assert_eq!(appended, parsed);
+    assert_eq!(appended.current_snapshot_id(), Some(snapshot.snapshot_id()));
+    assert_eq!(appended.history().len(), 1);
     assert_eq!(
         appended
-            .metadata
             .snapshot_for_ref(ICEBERG_MAIN_BRANCH)
             .unwrap()
             .snapshot_id(),
         snapshot.snapshot_id()
     );
     assert_eq!(snapshot.sequence_number(), 1);
-    assert_eq!(
-        snapshot.schema_id(),
-        Some(appended.metadata.current_schema_id())
-    );
+    assert_eq!(snapshot.schema_id(), Some(appended.current_schema_id()));
     assert_eq!(snapshot.summary().operation, IcebergSpecOperation::Append);
     assert_eq!(
         snapshot
@@ -1982,32 +2190,21 @@ fn playground_write_initial_iceberg_table_metadata_for_s3_dfs() {
         database_name: "Analytics".to_owned(),
         table_name: "Orders".to_owned(),
         fields: vec![
-            IcebergField {
-                field_id: 101,
-                name: "id".to_owned(),
-                nullable: false,
-                data_type: IcebergPrimitiveType::Long,
-            },
-            IcebergField {
-                field_id: 205,
-                name: "name".to_owned(),
-                nullable: true,
-                data_type: IcebergPrimitiveType::String,
-            },
+            test_iceberg_field(101, "id", true, IcebergSpecPrimitiveType::Long),
+            test_iceberg_field(205, "name", false, IcebergSpecPrimitiveType::String),
         ],
         rows: vec![vec![
             Some(IcebergValue::Long(7)),
             Some(IcebergValue::String("alice".to_owned())),
         ]],
     };
-    let artifact = batch
-        .build_initial_table_metadata_artifact(
-            "s3://mock-bucket/warehouse/analytics/orders".to_owned(),
-        )
+    let metadata = batch
+        .build_initial_table_metadata("s3://mock-bucket/warehouse/analytics/orders".to_owned())
         .unwrap();
-    let dfs = MockObjectDfs::new();
+    let dfs = Arc::new(MockObjectDfs::new());
+    let mut ctx = test_io_context(dfs.clone());
 
-    let facts = block_on(artifact.write_initial_metadata_for_s3_dfs(&dfs)).unwrap();
+    let facts = block_on(ctx.write_initial_metadata(&metadata)).unwrap();
     let stored = block_on(dfs.get_object(
         facts.object_key.clone(),
         facts.object_key.clone(),
@@ -2021,10 +2218,9 @@ fn playground_write_initial_iceberg_table_metadata_for_s3_dfs() {
         .strip_suffix(".metadata.json")
         .unwrap();
 
-    assert_eq!(stored, artifact.json_bytes);
     assert_eq!(
         serde_json::from_slice::<IcebergSpecTableMetadata>(&stored).unwrap(),
-        artifact.metadata
+        metadata
     );
     assert!(
         facts
@@ -2037,7 +2233,10 @@ fn playground_write_initial_iceberg_table_metadata_for_s3_dfs() {
         facts.metadata_location,
         format!("s3://mock-bucket/{}", facts.object_key)
     );
-    assert_eq!(facts.file_size_bytes, artifact.json_bytes.len() as u64);
+    assert_eq!(
+        facts.file_size_bytes,
+        serde_json::to_vec(&metadata).unwrap().len() as u64
+    );
 }
 
 #[test]
@@ -2046,18 +2245,8 @@ fn playground_write_initial_iceberg_snapshot_manifests_for_s3_dfs() {
         database_name: "Analytics".to_owned(),
         table_name: "Orders".to_owned(),
         fields: vec![
-            IcebergField {
-                field_id: 101,
-                name: "id".to_owned(),
-                nullable: false,
-                data_type: IcebergPrimitiveType::Long,
-            },
-            IcebergField {
-                field_id: 205,
-                name: "name".to_owned(),
-                nullable: true,
-                data_type: IcebergPrimitiveType::String,
-            },
+            test_iceberg_field(101, "id", true, IcebergSpecPrimitiveType::Long),
+            test_iceberg_field(205, "name", false, IcebergSpecPrimitiveType::String),
         ],
         rows: vec![
             vec![
@@ -2075,95 +2264,22 @@ fn playground_write_initial_iceberg_snapshot_manifests_for_s3_dfs() {
     .describe_at_location("s3://mock-bucket/warehouse/analytics/orders/data/00000.parquet")
     .unwrap();
     let appended = batch
-        .build_initial_table_metadata_artifact(
-            "s3://mock-bucket/warehouse/analytics/orders".to_owned(),
-        )
+        .build_initial_table_metadata("s3://mock-bucket/warehouse/analytics/orders".to_owned())
         .unwrap()
-        .with_initial_append_snapshot(&descriptor)
+        .with_initial_append_snapshot_files(std::slice::from_ref(&descriptor))
         .unwrap();
-    let dfs = MockObjectDfs::new();
+    let dfs = Arc::new(MockObjectDfs::new());
+    let mut ctx = test_io_context(dfs.clone());
 
-    let facts =
-        block_on(appended.write_initial_snapshot_manifests_for_s3_dfs(&dfs, &descriptor)).unwrap();
-    let manifest_list_bytes = block_on(dfs.get_object(
-        facts.manifest_list_object_key.clone(),
-        facts.manifest_list_object_key.clone(),
-        GetObjectOptions::default(),
-    ))
-    .unwrap();
-    let manifest_bytes = block_on(dfs.get_object(
-        facts.manifest_object_key.clone(),
-        facts.manifest_object_key.clone(),
-        GetObjectOptions::default(),
-    ))
-    .unwrap();
-    let snapshot = appended.metadata.current_snapshot().unwrap();
-    let default_spec_id = appended.metadata.default_partition_spec_id();
-    let partition_type = appended
-        .metadata
-        .default_partition_spec()
-        .partition_type(appended.metadata.current_schema())
-        .unwrap();
-    let manifest_list = IcebergSpecManifestList::parse_with_version(
-        &manifest_list_bytes,
-        appended.metadata.format_version(),
-        move |spec_id| {
-            if spec_id == default_spec_id {
-                Ok(Some(partition_type.clone()))
-            } else {
-                Ok(None)
-            }
-        },
+    let facts = block_on(
+        ctx.write_initial_snapshot_manifest_files(&appended, std::slice::from_ref(&descriptor)),
     )
     .unwrap();
-    let manifest = IcebergSpecManifest::parse_avro(&manifest_bytes).unwrap();
-    let manifest_list_entry = manifest_list.entries().first().unwrap();
-    let manifest_entry = manifest.entries().first().unwrap();
+    let snapshot = appended.current_snapshot().unwrap();
+    let stored = StoredSnapshotManifests::load(dfs.as_ref(), &facts, &appended);
 
-    assert_eq!(facts.manifest_list_location, snapshot.manifest_list());
-    assert_eq!(
-        facts.manifest_list_file_size_bytes,
-        manifest_list_bytes.len() as u64
-    );
-    assert_eq!(facts.manifest_file_size_bytes, manifest_bytes.len() as u64);
-    assert!(
-        facts
-            .manifest_object_key
-            .starts_with("warehouse/analytics/orders/metadata/")
-    );
-    assert!(facts.manifest_object_key.ends_with("-m0.avro"));
-    assert_eq!(manifest_list.entries().len(), 1);
-    assert_eq!(manifest_list_entry.manifest_path, facts.manifest_location);
-    assert_eq!(
-        manifest_list_entry.added_snapshot_id,
-        snapshot.snapshot_id()
-    );
-    assert_eq!(
-        manifest_list_entry.sequence_number,
-        snapshot.sequence_number()
-    );
-    assert_eq!(
-        manifest_list_entry.min_sequence_number,
-        snapshot.sequence_number()
-    );
-    assert_eq!(manifest_list_entry.added_files_count, Some(1));
-    assert_eq!(
-        manifest_list_entry.added_rows_count,
-        Some(descriptor.record_count)
-    );
-    assert_eq!(manifest.entries().len(), 1);
-    assert_eq!(manifest_entry.status(), IcebergSpecManifestStatus::Added);
-    assert_eq!(manifest_entry.file_path(), descriptor.location);
-    assert_eq!(
-        manifest_entry.file_size_in_bytes(),
-        descriptor.file_size_bytes
-    );
-    assert_eq!(manifest_entry.record_count(), descriptor.record_count);
-    assert_eq!(
-        manifest_entry.file_format(),
-        IcebergSpecDataFileFormat::Parquet
-    );
-    assert!(manifest_entry.data_file().partition().fields().is_empty());
+    stored.assert_written_locations(&facts, snapshot);
+    stored.assert_single_added_file(&facts, snapshot, &descriptor);
 }
 
 #[test]
@@ -2171,119 +2287,18 @@ fn playground_write_initial_iceberg_snapshot_manifests_for_s3_dfs() {
 fn playground_write_initial_iceberg_snapshot_manifests_for_s3_dfs_from_real_packed_backup() {
     test_util::init_log_for_test();
 
-    let dfs = real_packed_meta_dfs();
-    let packed =
-        get_packed_backup_meta_by_object_key(dfs.as_ref(), &real_packed_meta_object_key()).unwrap();
-    let ctx =
-        PackedExportContext::from_packed_backup(&packed, dfs.clone(), MasterKey::new(&[7u8; 32]));
-    let dbs = block_on(load_schema(
-        ctx.kv_scanner(),
-        &ApiV2::get_keyspace_prefix_by_id(ctx.keyspace_id()),
-        ctx.read_ts(),
-    ))
-    .unwrap();
-    let (database_name, table_name) = dbs
-        .iter()
-        .flat_map(|db| {
-            db.tables
-                .iter()
-                .filter(|table| table_supports_iceberg_batch(table))
-                .map(move |table| (&db.name.o, &table.name.o))
-        })
-        .find(|(_, table_name)| table_name.eq_ignore_ascii_case("warehouse"))
-        .or_else(|| {
-            dbs.iter().find_map(|db| {
-                db.tables
-                    .iter()
-                    .find(|table| table_supports_iceberg_batch(table))
-                    .map(|table| (&db.name.o, &table.name.o))
-            })
-        })
-        .unwrap();
-    let resolved = block_on(ctx.load_resolved_export_tables(&[ExportTableTarget::new(
-        database_name.clone(),
-        table_name.clone(),
-    )]))
-    .unwrap();
-    let batch = block_on(resolved[0].build_iceberg_table_batch_from(&ctx)).unwrap();
-    let parquet = batch.encode_parquet_bytes().unwrap();
-    let table_object_key = format!(
-        "tmp/packed-to-iceberg/{}/{}/{}",
-        packed.keyspace_id, resolved[0].database_id, resolved[0].table_info.id,
-    );
-    let parquet_object_key = format!("{table_object_key}/data/00000-{}.parquet", Uuid::new_v4());
-    let parquet_facts = dfs
-        .get_runtime()
-        .block_on(parquet.write_to_object_key(dfs.as_ref(), parquet_object_key))
-        .unwrap();
-    let descriptor = parquet_facts.describe_for_s3_dfs(dfs.as_ref()).unwrap();
-    let appended = batch
-        .build_initial_table_metadata_artifact(format!(
-            "s3://{}/{}",
-            dfs.get_storage_name(),
-            table_object_key,
-        ))
-        .unwrap()
-        .with_initial_append_snapshot(&descriptor)
-        .unwrap();
+    let mut fixture = RealPackedIcebergFixture::new();
+    let (table, batch) = fixture.preferred_iceberg_batch();
+    let table_object_key = fixture.table_object_key(&table);
+    let descriptor = fixture.write_initial_data_file(&batch, &table_object_key);
+    let appended = fixture.initial_append_metadata(&batch, &table_object_key, &descriptor);
 
-    let facts = dfs
-        .get_runtime()
-        .block_on(appended.write_initial_snapshot_manifests_for_s3_dfs(dfs.as_ref(), &descriptor))
-        .unwrap();
-    let manifest_list_bytes = dfs
-        .get_runtime()
-        .block_on(dfs.get_object(
-            facts.manifest_list_object_key.clone(),
-            facts.manifest_list_object_key.clone(),
-            GetObjectOptions::default(),
-        ))
-        .unwrap();
-    let manifest_bytes = dfs
-        .get_runtime()
-        .block_on(dfs.get_object(
-            facts.manifest_object_key.clone(),
-            facts.manifest_object_key.clone(),
-            GetObjectOptions::default(),
-        ))
-        .unwrap();
-    let snapshot = appended.metadata.current_snapshot().unwrap();
-    let default_spec_id = appended.metadata.default_partition_spec_id();
-    let partition_type = appended
-        .metadata
-        .default_partition_spec()
-        .partition_type(appended.metadata.current_schema())
-        .unwrap();
-    let manifest_list = IcebergSpecManifestList::parse_with_version(
-        &manifest_list_bytes,
-        appended.metadata.format_version(),
-        move |spec_id| {
-            if spec_id == default_spec_id {
-                Ok(Some(partition_type.clone()))
-            } else {
-                Ok(None)
-            }
-        },
-    )
-    .unwrap();
-    let manifest = IcebergSpecManifest::parse_avro(&manifest_bytes).unwrap();
-    let manifest_list_entry = manifest_list.entries().first().unwrap();
-    let manifest_entry = manifest.entries().first().unwrap();
+    let facts = fixture.write_initial_snapshot_manifests(&appended, &descriptor);
+    let stored = StoredSnapshotManifests::load(fixture.dfs(), &facts, &appended);
+    let snapshot = appended.current_snapshot().unwrap();
 
-    assert_eq!(facts.manifest_list_location, snapshot.manifest_list());
-    assert_eq!(manifest_list.entries().len(), 1);
-    assert_eq!(manifest.entries().len(), 1);
-    assert_eq!(manifest_list_entry.manifest_path, facts.manifest_location);
-    assert_eq!(
-        manifest_list_entry.added_snapshot_id,
-        snapshot.snapshot_id()
-    );
-    assert_eq!(manifest_entry.file_path(), descriptor.location);
-    assert_eq!(manifest_entry.record_count(), descriptor.record_count);
-    assert_eq!(
-        manifest_entry.file_format(),
-        IcebergSpecDataFileFormat::Parquet
-    );
+    stored.assert_manifest_files_match_snapshot(&facts, snapshot);
+    stored.assert_single_added_file(&facts, snapshot, &descriptor);
 }
 
 #[test]
@@ -2291,13 +2306,8 @@ fn playground_write_initial_iceberg_snapshot_manifests_for_s3_dfs_from_real_pack
 fn playground_build_initial_iceberg_table_metadata_artifact_from_real_packed_export_context() {
     test_util::init_log_for_test();
 
-    let ctx = real_packed_export_context();
-    let dbs = block_on(load_schema(
-        ctx.kv_scanner(),
-        &ApiV2::get_keyspace_prefix_by_id(ctx.keyspace_id()),
-        ctx.read_ts(),
-    ))
-    .unwrap();
+    let mut ctx = real_packed_export_context();
+    let dbs = block_on(ctx.load_schema()).unwrap();
     let (database_name, table_name) = dbs
         .iter()
         .flat_map(|db| {
@@ -2321,28 +2331,28 @@ fn playground_build_initial_iceberg_table_metadata_artifact_from_real_packed_exp
         table_name.clone(),
     )]))
     .unwrap();
-    let batch = block_on(resolved[0].build_iceberg_table_batch_from(&ctx)).unwrap();
+    let batch = block_on(ctx.build_iceberg_table_batch(&resolved[0])).unwrap();
     let fresh = batch.with_fresh_field_ids().unwrap();
-    let artifact = batch
-        .build_initial_table_metadata_artifact(format!(
+    let metadata = batch
+        .build_initial_table_metadata(format!(
             "s3://mock-bucket/warehouse/{}/{}",
             batch.database_name.to_lowercase(),
             batch.table_name.to_lowercase(),
         ))
         .unwrap();
-    let parsed = serde_json::from_slice::<IcebergSpecTableMetadata>(&artifact.json_bytes).unwrap();
+    let json_bytes = serde_json::to_vec(&metadata).unwrap();
+    let parsed = serde_json::from_slice::<IcebergSpecTableMetadata>(&json_bytes).unwrap();
 
-    assert_eq!(artifact.metadata, parsed);
+    assert_eq!(metadata, parsed);
     assert_eq!(
-        artifact.metadata.current_schema().highest_field_id(),
+        metadata.current_schema().highest_field_id(),
         fresh.fields.len() as i32
     );
     for field in &fresh.fields {
         assert_eq!(
-            artifact
-                .metadata
+            metadata
                 .current_schema()
-                .field_by_id(field.field_id)
+                .field_by_id(field.id)
                 .unwrap()
                 .name,
             field.name
@@ -2358,14 +2368,9 @@ fn playground_write_initial_append_snapshot_metadata_for_s3_dfs_from_real_packed
     let dfs = real_packed_meta_dfs();
     let packed =
         get_packed_backup_meta_by_object_key(dfs.as_ref(), &real_packed_meta_object_key()).unwrap();
-    let ctx =
+    let mut ctx =
         PackedExportContext::from_packed_backup(&packed, dfs.clone(), MasterKey::new(&[7u8; 32]));
-    let dbs = block_on(load_schema(
-        ctx.kv_scanner(),
-        &ApiV2::get_keyspace_prefix_by_id(ctx.keyspace_id()),
-        ctx.read_ts(),
-    ))
-    .unwrap();
+    let dbs = block_on(ctx.load_schema()).unwrap();
     let (database_name, table_name) = dbs
         .iter()
         .flat_map(|db| {
@@ -2389,7 +2394,7 @@ fn playground_write_initial_append_snapshot_metadata_for_s3_dfs_from_real_packed
         table_name.clone(),
     )]))
     .unwrap();
-    let batch = block_on(resolved[0].build_iceberg_table_batch_from(&ctx)).unwrap();
+    let batch = block_on(ctx.build_iceberg_table_batch(&resolved[0])).unwrap();
     let fresh = batch.with_fresh_field_ids().unwrap();
     let parquet = fresh.encode_parquet_bytes().unwrap();
     let table_object_key = format!(
@@ -2399,21 +2404,23 @@ fn playground_write_initial_append_snapshot_metadata_for_s3_dfs_from_real_packed
     let parquet_object_key = format!("{table_object_key}/data/00000-{}.parquet", Uuid::new_v4());
     let parquet_facts = dfs
         .get_runtime()
-        .block_on(parquet.write_to_object_key(dfs.as_ref(), parquet_object_key))
+        .block_on(ctx.write_parquet_object(&parquet, parquet_object_key))
         .unwrap();
-    let descriptor = parquet_facts.describe_for_s3_dfs(dfs.as_ref()).unwrap();
-    let artifact = batch
-        .build_initial_table_metadata_artifact(format!(
+    let descriptor = ctx.describe_data_file(&parquet_facts).unwrap();
+    let metadata = batch
+        .build_initial_table_metadata(format!(
             "s3://{}/{}",
             dfs.get_storage_name(),
             table_object_key,
         ))
         .unwrap();
-    let appended = artifact.with_initial_append_snapshot(&descriptor).unwrap();
+    let appended = metadata
+        .with_initial_append_snapshot_files(std::slice::from_ref(&descriptor))
+        .unwrap();
 
     let facts = dfs
         .get_runtime()
-        .block_on(appended.write_initial_metadata_for_s3_dfs(dfs.as_ref()))
+        .block_on(ctx.write_initial_metadata(&appended))
         .unwrap();
     let stored = dfs
         .get_runtime()
@@ -2426,11 +2433,8 @@ fn playground_write_initial_append_snapshot_metadata_for_s3_dfs_from_real_packed
     let parsed = serde_json::from_slice::<IcebergSpecTableMetadata>(&stored).unwrap();
     let snapshot = parsed.current_snapshot().unwrap();
 
-    assert_eq!(stored, appended.json_bytes);
-    assert_eq!(
-        parsed.current_snapshot_id(),
-        appended.metadata.current_snapshot_id()
-    );
+    assert_eq!(parsed, appended);
+    assert_eq!(parsed.current_snapshot_id(), appended.current_snapshot_id());
     assert_eq!(snapshot.summary().operation, IcebergSpecOperation::Append);
     assert_eq!(
         snapshot
@@ -2438,7 +2442,7 @@ fn playground_write_initial_append_snapshot_metadata_for_s3_dfs_from_real_packed
             .additional_properties
             .get("added-records")
             .unwrap(),
-        &descriptor.record_count.to_string()
+        &descriptor.record_count().to_string()
     );
     assert!(snapshot.manifest_list().starts_with(&format!(
         "s3://{}/{table_object_key}/metadata/snap-",
@@ -2454,14 +2458,9 @@ fn playground_write_initial_iceberg_table_metadata_for_s3_dfs_from_real_packed_b
     let dfs = real_packed_meta_dfs();
     let packed =
         get_packed_backup_meta_by_object_key(dfs.as_ref(), &real_packed_meta_object_key()).unwrap();
-    let ctx =
+    let mut ctx =
         PackedExportContext::from_packed_backup(&packed, dfs.clone(), MasterKey::new(&[7u8; 32]));
-    let dbs = block_on(load_schema(
-        ctx.kv_scanner(),
-        &ApiV2::get_keyspace_prefix_by_id(ctx.keyspace_id()),
-        ctx.read_ts(),
-    ))
-    .unwrap();
+    let dbs = block_on(ctx.load_schema()).unwrap();
     let (database_name, table_name) = dbs
         .iter()
         .flat_map(|db| {
@@ -2485,13 +2484,13 @@ fn playground_write_initial_iceberg_table_metadata_for_s3_dfs_from_real_packed_b
         table_name.clone(),
     )]))
     .unwrap();
-    let batch = block_on(resolved[0].build_iceberg_table_batch_from(&ctx)).unwrap();
+    let batch = block_on(ctx.build_iceberg_table_batch(&resolved[0])).unwrap();
     let table_object_key = format!(
         "tmp/packed-to-iceberg/{}/{}/{}",
         packed.keyspace_id, resolved[0].database_id, resolved[0].table_info.id,
     );
-    let artifact = batch
-        .build_initial_table_metadata_artifact(format!(
+    let metadata = batch
+        .build_initial_table_metadata(format!(
             "s3://{}/{}",
             dfs.get_storage_name(),
             table_object_key,
@@ -2500,7 +2499,7 @@ fn playground_write_initial_iceberg_table_metadata_for_s3_dfs_from_real_packed_b
 
     let facts = dfs
         .get_runtime()
-        .block_on(artifact.write_initial_metadata_for_s3_dfs(dfs.as_ref()))
+        .block_on(ctx.write_initial_metadata(&metadata))
         .unwrap();
     let stored = dfs
         .get_runtime()
@@ -2511,10 +2510,9 @@ fn playground_write_initial_iceberg_table_metadata_for_s3_dfs_from_real_packed_b
         ))
         .unwrap();
 
-    assert_eq!(stored, artifact.json_bytes);
     assert_eq!(
         serde_json::from_slice::<IcebergSpecTableMetadata>(&stored).unwrap(),
-        artifact.metadata
+        metadata
     );
     assert!(
         facts
@@ -2526,7 +2524,10 @@ fn playground_write_initial_iceberg_table_metadata_for_s3_dfs_from_real_packed_b
         facts.metadata_location,
         format!("s3://{}/{}", dfs.get_storage_name(), facts.object_key)
     );
-    assert_eq!(facts.file_size_bytes, artifact.json_bytes.len() as u64);
+    assert_eq!(
+        facts.file_size_bytes,
+        serde_json::to_vec(&metadata).unwrap().len() as u64
+    );
 }
 
 #[test]
@@ -2537,9 +2538,9 @@ fn playground_duckdb_reads_multi_batch_published_metadata_location_from_real_pac
     let dfs = real_packed_meta_dfs();
     let packed =
         get_packed_backup_meta_by_object_key(dfs.as_ref(), &real_packed_meta_object_key()).unwrap();
-    let ctx =
+    let mut ctx =
         PackedExportContext::from_packed_backup(&packed, dfs.clone(), MasterKey::new(&[7u8; 32]));
-    let (table, batch) = real_non_empty_iceberg_export(&ctx);
+    let (table, batch) = real_non_empty_iceberg_export(&mut ctx);
     assert!(
         is_tpcc_business_table_name(&table.table_info.name.o),
         "expected a tpcc business table, got {}.{} instead",
@@ -2560,11 +2561,7 @@ fn playground_duckdb_reads_multi_batch_published_metadata_location_from_real_pac
     );
     let facts = dfs
         .get_runtime()
-        .block_on(IcebergTableBatch::publish_initial_table_batches_to_s3_dfs(
-            &batches,
-            dfs.as_ref(),
-            table_object_key,
-        ))
+        .block_on(ctx.publish_initial_table_batches(&batches, table_object_key))
         .unwrap();
     let duckdb_row_count =
         duckdb_count_rows_from_iceberg_metadata_location(&facts.metadata_location);
@@ -2586,11 +2583,11 @@ fn playground_build_shard_batched_iceberg_table_batches_from_real_packed_backup(
     let dfs = real_packed_meta_dfs();
     let packed =
         get_packed_backup_meta_by_object_key(dfs.as_ref(), &real_packed_meta_object_key()).unwrap();
-    let ctx =
+    let mut ctx =
         PackedExportContext::from_packed_backup(&packed, dfs.clone(), MasterKey::new(&[7u8; 32]));
-    let (table, batches) = real_non_empty_shard_batched_iceberg_export(&ctx);
+    let (table, batches) = real_non_empty_shard_batched_iceberg_export(&mut ctx);
     let total_rows: usize = batches.iter().map(|batch| batch.rows.len()).sum();
-    let (start, end) = table_row_key_range(ctx.keyspace_id(), table.table_info.id);
+    let range = TableRowKeyRange::new(ctx.keyspace_id(), table.table_info.id);
 
     assert!(
         is_tpcc_business_table_name(&table.table_info.name.o),
@@ -2599,7 +2596,7 @@ fn playground_build_shard_batched_iceberg_table_batches_from_real_packed_backup(
         table.table_info.name.o,
     );
     assert!(
-        ctx.scanner.shard_count(&start, &end) > 1,
+        ctx.shard_count(&range) > 1,
         "expected multi-shard tpcc table for shard batching, got {}.{}",
         table.database_name,
         table.table_info.name.o,
@@ -2625,18 +2622,8 @@ fn playground_publish_initial_iceberg_table_to_s3_dfs() {
         database_name: "Analytics".to_owned(),
         table_name: "Orders".to_owned(),
         fields: vec![
-            IcebergField {
-                field_id: 101,
-                name: "id".to_owned(),
-                nullable: false,
-                data_type: IcebergPrimitiveType::Long,
-            },
-            IcebergField {
-                field_id: 205,
-                name: "name".to_owned(),
-                nullable: true,
-                data_type: IcebergPrimitiveType::String,
-            },
+            test_iceberg_field(101, "id", true, IcebergSpecPrimitiveType::Long),
+            test_iceberg_field(205, "name", false, IcebergSpecPrimitiveType::String),
         ],
         rows: vec![
             vec![
@@ -2646,96 +2633,25 @@ fn playground_publish_initial_iceberg_table_to_s3_dfs() {
             vec![Some(IcebergValue::Long(8)), None],
         ],
     };
-    let dfs = MockObjectDfs::new();
+    let dfs = Arc::new(MockObjectDfs::new());
+    let mut ctx = test_io_context(dfs.clone());
 
-    let facts = block_on(batch.publish_initial_table_to_s3_dfs(&dfs, "warehouse/analytics/orders"))
+    let facts =
+        block_on(ctx.publish_initial_table_batches(
+            std::slice::from_ref(&batch),
+            "warehouse/analytics/orders",
+        ))
         .unwrap();
-    let metadata_bytes = block_on(dfs.get_object(
-        facts.object_key.clone(),
-        facts.object_key.clone(),
-        GetObjectOptions::default(),
-    ))
-    .unwrap();
-    let metadata = serde_json::from_slice::<IcebergSpecTableMetadata>(&metadata_bytes).unwrap();
-    let snapshot = metadata.current_snapshot().unwrap();
-    let manifest_list_object_key =
-        iceberg_s3_object_key(&dfs.get_storage_name(), snapshot.manifest_list()).unwrap();
-    let manifest_list_bytes = block_on(dfs.get_object(
-        manifest_list_object_key.clone(),
-        manifest_list_object_key.clone(),
-        GetObjectOptions::default(),
-    ))
-    .unwrap();
-    let default_spec_id = metadata.default_partition_spec_id();
-    let partition_type = metadata
-        .default_partition_spec()
-        .partition_type(metadata.current_schema())
-        .unwrap();
-    let manifest_list = IcebergSpecManifestList::parse_with_version(
-        &manifest_list_bytes,
-        metadata.format_version(),
-        move |spec_id| {
-            if spec_id == default_spec_id {
-                Ok(Some(partition_type.clone()))
-            } else {
-                Ok(None)
-            }
-        },
-    )
-    .unwrap();
-    let manifest_location = manifest_list
-        .entries()
-        .first()
-        .unwrap()
-        .manifest_path
-        .clone();
-    let manifest_object_key =
-        iceberg_s3_object_key(&dfs.get_storage_name(), &manifest_location).unwrap();
-    let manifest_bytes = block_on(dfs.get_object(
-        manifest_object_key.clone(),
-        manifest_object_key.clone(),
-        GetObjectOptions::default(),
-    ))
-    .unwrap();
-    let manifest = IcebergSpecManifest::parse_avro(&manifest_bytes).unwrap();
-    let manifest_entry = manifest.entries().first().unwrap();
-    let parquet_object_key =
-        iceberg_s3_object_key(&dfs.get_storage_name(), manifest_entry.file_path()).unwrap();
-    let parquet_bytes = block_on(dfs.get_object(
-        parquet_object_key.clone(),
-        parquet_object_key.clone(),
-        GetObjectOptions::default(),
-    ))
-    .unwrap();
-    let parquet_reader = SerializedFileReader::new(parquet_bytes).unwrap();
-    let parquet_fields = parquet_reader
-        .metadata()
-        .file_metadata()
-        .schema()
-        .get_fields();
+    let published = StoredPublishedIcebergTable::load(dfs.as_ref(), facts);
 
-    assert!(
-        facts
-            .object_key
-            .starts_with("warehouse/analytics/orders/metadata/00000-")
-    );
-    assert!(facts.object_key.ends_with(".metadata.json"));
-    assert_eq!(
-        facts.metadata_location,
-        format!("s3://mock-bucket/{}", facts.object_key)
-    );
-    assert_eq!(metadata.current_schema().highest_field_id(), 2);
-    assert!(metadata.current_schema().field_by_id(101).is_none());
-    assert_eq!(manifest_list.entries().len(), 1);
-    assert_eq!(manifest.entries().len(), 1);
-    assert!(parquet_object_key.starts_with("warehouse/analytics/orders/data/00000-"));
-    assert!(parquet_object_key.ends_with(".parquet"));
-    assert_eq!(parquet_reader.metadata().file_metadata().num_rows(), 2);
-    assert_eq!(parquet_fields[0].get_basic_info().id(), 1);
-    assert_eq!(parquet_fields[1].get_basic_info().id(), 2);
-    assert_eq!(
-        manifest_entry.file_path(),
-        format!("s3://mock-bucket/{parquet_object_key}")
+    published
+        .assert_initial_metadata_file("mock-bucket", "warehouse/analytics/orders/metadata/00000-");
+    published.assert_schema_uses_fresh_field_ids(2, 101);
+    published.assert_single_parquet_file(
+        dfs.as_ref(),
+        "warehouse/analytics/orders/data/00000-",
+        2,
+        &[1, 2],
     );
 }
 
@@ -2745,18 +2661,8 @@ fn playground_publish_initial_iceberg_table_batches_to_s3_dfs() {
         database_name: "Analytics".to_owned(),
         table_name: "Orders".to_owned(),
         fields: vec![
-            IcebergField {
-                field_id: 101,
-                name: "id".to_owned(),
-                nullable: false,
-                data_type: IcebergPrimitiveType::Long,
-            },
-            IcebergField {
-                field_id: 205,
-                name: "name".to_owned(),
-                nullable: true,
-                data_type: IcebergPrimitiveType::String,
-            },
+            test_iceberg_field(101, "id", true, IcebergSpecPrimitiveType::Long),
+            test_iceberg_field(205, "name", false, IcebergSpecPrimitiveType::String),
         ],
         rows: vec![
             vec![
@@ -2771,85 +2677,20 @@ fn playground_publish_initial_iceberg_table_batches_to_s3_dfs() {
         ],
     };
     let batches = split_iceberg_batch_rows(&batch, 2);
-    let dfs = MockObjectDfs::new();
+    let dfs = Arc::new(MockObjectDfs::new());
+    let mut ctx = test_io_context(dfs.clone());
 
-    let facts = block_on(IcebergTableBatch::publish_initial_table_batches_to_s3_dfs(
-        &batches,
-        &dfs,
-        "warehouse/analytics/orders",
-    ))
-    .unwrap();
-    let metadata_bytes = block_on(dfs.get_object(
-        facts.object_key.clone(),
-        facts.object_key.clone(),
-        GetObjectOptions::default(),
-    ))
-    .unwrap();
-    let metadata = serde_json::from_slice::<IcebergSpecTableMetadata>(&metadata_bytes).unwrap();
-    let snapshot = metadata.current_snapshot().unwrap();
-    let manifest_list_object_key =
-        iceberg_s3_object_key(&dfs.get_storage_name(), snapshot.manifest_list()).unwrap();
-    let manifest_list_bytes = block_on(dfs.get_object(
-        manifest_list_object_key.clone(),
-        manifest_list_object_key.clone(),
-        GetObjectOptions::default(),
-    ))
-    .unwrap();
-    let default_spec_id = metadata.default_partition_spec_id();
-    let partition_type = metadata
-        .default_partition_spec()
-        .partition_type(metadata.current_schema())
+    let facts = block_on(ctx.publish_initial_table_batches(&batches, "warehouse/analytics/orders"))
         .unwrap();
-    let manifest_list = IcebergSpecManifestList::parse_with_version(
-        &manifest_list_bytes,
-        metadata.format_version(),
-        move |spec_id| {
-            if spec_id == default_spec_id {
-                Ok(Some(partition_type.clone()))
-            } else {
-                Ok(None)
-            }
-        },
-    )
-    .unwrap();
-    let manifest_location = manifest_list
-        .entries()
-        .first()
-        .unwrap()
-        .manifest_path
-        .clone();
-    let manifest_object_key =
-        iceberg_s3_object_key(&dfs.get_storage_name(), &manifest_location).unwrap();
-    let manifest_bytes = block_on(dfs.get_object(
-        manifest_object_key.clone(),
-        manifest_object_key.clone(),
-        GetObjectOptions::default(),
-    ))
-    .unwrap();
-    let manifest = IcebergSpecManifest::parse_avro(&manifest_bytes).unwrap();
-    let added_files = snapshot
-        .summary()
-        .additional_properties
-        .get("added-data-files")
-        .unwrap();
-    let added_records = snapshot
-        .summary()
-        .additional_properties
-        .get("added-records")
-        .unwrap();
+    let storage_name = dfs.get_storage_name();
+    let published = StoredPublishedIcebergTable::load(dfs.as_ref(), facts);
 
-    assert_eq!(added_files, "2");
-    assert_eq!(added_records, "3");
-    assert_eq!(manifest_list.entries().len(), 1);
-    assert_eq!(manifest.entries().len(), 2);
-    assert_eq!(manifest.entries()[0].record_count(), 2);
-    assert_eq!(manifest.entries()[1].record_count(), 1);
-    for manifest_entry in manifest.entries() {
-        let parquet_object_key =
-            iceberg_s3_object_key(&dfs.get_storage_name(), manifest_entry.file_path()).unwrap();
-        assert!(parquet_object_key.starts_with("warehouse/analytics/orders/data/00000-"));
-        assert!(parquet_object_key.ends_with(".parquet"));
-    }
+    assert_eq!(published.snapshot_summary_value("added-data-files"), "2");
+    assert_eq!(published.snapshot_summary_value("added-records"), "3");
+    published.assert_manifest_counts(1, 2);
+    published.assert_manifest_record_counts(&[2, 1]);
+    published
+        .assert_parquet_object_keys_under(&storage_name, "warehouse/analytics/orders/data/00000-");
 }
 
 #[test]
@@ -2858,18 +2699,8 @@ fn playground_write_iceberg_parquet_bytes_to_object_key() {
         database_name: "Analytics".to_owned(),
         table_name: "Orders".to_owned(),
         fields: vec![
-            IcebergField {
-                field_id: 1,
-                name: "id".to_owned(),
-                nullable: false,
-                data_type: IcebergPrimitiveType::Long,
-            },
-            IcebergField {
-                field_id: 2,
-                name: "name".to_owned(),
-                nullable: true,
-                data_type: IcebergPrimitiveType::String,
-            },
+            test_iceberg_field(1, "id", true, IcebergSpecPrimitiveType::Long),
+            test_iceberg_field(2, "name", false, IcebergSpecPrimitiveType::String),
         ],
         rows: vec![
             vec![
@@ -2880,9 +2711,10 @@ fn playground_write_iceberg_parquet_bytes_to_object_key() {
         ],
     };
     let parquet = batch.encode_parquet_bytes().unwrap();
-    let dfs = MockObjectDfs::new();
+    let dfs = Arc::new(MockObjectDfs::new());
+    let mut ctx = test_io_context(dfs.clone());
     let object_key = "tmp/packed-to-iceberg/analytics/orders.parquet".to_owned();
-    let facts = block_on(parquet.write_to_object_key(&dfs, object_key.clone())).unwrap();
+    let facts = block_on(ctx.write_parquet_object(&parquet, object_key.clone())).unwrap();
     let stored = block_on(dfs.get_object(
         object_key.clone(),
         object_key.clone(),
@@ -2903,35 +2735,35 @@ fn playground_describe_iceberg_data_file_for_s3_dfs() {
         file_size_bytes: 517,
         row_count: 2,
     };
-    let dfs = MockObjectDfs::new();
+    let dfs = Arc::new(MockObjectDfs::new());
+    let ctx = test_io_context(dfs.clone());
 
-    let descriptor = facts.describe_for_s3_dfs(&dfs).unwrap();
+    let descriptor = ctx.describe_data_file(&facts).unwrap();
 
     assert_eq!(
-        descriptor,
-        IcebergDataFileDescriptor {
-            location: "s3://mock-bucket/tmp/packed%20to%20iceberg/analytics/orders.parquet"
-                .to_owned(),
-            file_format: IcebergDataFileFormat::Parquet,
-            file_size_bytes: 517,
-            record_count: 2,
-        }
+        descriptor.file_path(),
+        "s3://mock-bucket/tmp/packed%20to%20iceberg/analytics/orders.parquet"
     );
+    assert_eq!(descriptor.file_format(), IcebergSpecDataFileFormat::Parquet);
+    assert_eq!(descriptor.file_size_in_bytes(), 517);
+    assert_eq!(descriptor.record_count(), 2);
 }
 
 #[test]
 fn iceberg_data_file_descriptor_converts_to_official_data_file() {
-    let descriptor = IcebergDataFileDescriptor {
-        location: "s3://mock-bucket/tmp/packed-to-iceberg/orders.parquet".to_owned(),
-        file_format: IcebergDataFileFormat::Parquet,
+    let data_file = IcebergDataFileFacts {
+        object_key: "tmp/packed-to-iceberg/orders.parquet".to_owned(),
         file_size_bytes: 517,
-        record_count: 2,
-    };
-
-    let data_file = descriptor.to_iceberg_data_file().unwrap();
+        row_count: 2,
+    }
+    .describe_at_location("s3://mock-bucket/tmp/packed-to-iceberg/orders.parquet")
+    .unwrap();
 
     assert_eq!(data_file.content_type(), IcebergSpecDataContentType::Data);
-    assert_eq!(data_file.file_path(), descriptor.location);
+    assert_eq!(
+        data_file.file_path(),
+        "s3://mock-bucket/tmp/packed-to-iceberg/orders.parquet"
+    );
     assert_eq!(data_file.file_format(), IcebergSpecDataFileFormat::Parquet);
     assert_eq!(data_file.file_size_in_bytes(), 517);
     assert_eq!(data_file.record_count(), 2);
@@ -2945,9 +2777,8 @@ fn describe_iceberg_data_file_for_s3_dfs_rejects_missing_storage_name() {
         file_size_bytes: 517,
         row_count: 2,
     };
-    let err = facts
-        .describe_for_s3_dfs(&MockObjectDfs::with_storage_name(""))
-        .unwrap_err();
+    let ctx = test_io_context(Arc::new(MockObjectDfs::with_storage_name("")));
+    let err = ctx.describe_data_file(&facts).unwrap_err();
 
     assert_eq!(
         err,
@@ -2988,19 +2819,19 @@ fn build_iceberg_table_batch_rejects_reordered_columns() {
 
 #[test]
 fn resolve_export_tables_rejects_missing_table() {
-    let err = resolve_export_tables(
-        &[test_db(
-            7,
-            "Analytics",
-            vec![test_named_table(
-                19,
-                "Orders",
-                vec![test_column(1, 0, "id", FieldTypeTp::LongLong, 0)],
-            )],
+    let loaded = vec![test_db(
+        7,
+        "Analytics",
+        vec![test_named_table(
+            19,
+            "Orders",
+            vec![test_column(1, 0, "id", FieldTypeTp::LongLong, 0)],
         )],
-        &[ExportTableTarget::new("analytics", "payments")],
-    )
-    .unwrap_err();
+    )];
+    let err = loaded
+        .as_slice()
+        .resolve_export_tables(&[ExportTableTarget::new("analytics", "payments")])
+        .unwrap_err();
 
     assert_eq!(err, "table analytics.payments not found");
 }

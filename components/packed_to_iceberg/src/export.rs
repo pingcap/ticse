@@ -1,23 +1,16 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::sync::Arc;
-
 use api_version::{ApiV2, KvFormat};
 use chrono::NaiveDateTime;
 use collections::HashSet;
-use kvengine::dfs::Dfs;
-use schema::{
-    KvScanner, load_schema,
-    schema::{ColumnInfo, DbInfo, TableInfo},
+use iceberg::spec::{
+    NestedField as IcebergSpecNestedField, PrimitiveType as IcebergSpecPrimitiveType,
+    Type as IcebergSpecType,
 };
+use schema::schema::{ColumnInfo, DbInfo, TableInfo};
 use tidb_query_datatype::{FieldTypeFlag, FieldTypeTp, codec::table::encode_row_key_prefix};
-use txn_types::TimeStamp;
 
-use crate::{
-    context::PackedExportContext,
-    metadata::{IcebergMetadataFileFacts, relative_object_key_child},
-    row_schema::ExportRowSchema,
-};
+use crate::row_schema::ExportRowSchema;
 
 /// A user-facing `database.table` selector for export.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -48,107 +41,33 @@ pub struct ResolvedExportTable {
 }
 
 impl ResolvedExportTable {
-    /// Scan and decode this table's visible rows from one packed export
-    /// context.
-    pub async fn scan_rows_from(
-        &self,
-        ctx: &PackedExportContext,
-    ) -> Result<ExportTableRows, String> {
-        scan_export_table_rows(ctx.kv_scanner(), ctx.keyspace_id, ctx.read_ts, self).await
-    }
-
     /// Derive this table's relative object-store root under one caller-chosen
     /// warehouse/object-key prefix.
     pub fn table_object_key_under(
         &self,
         warehouse_root_object_key: impl AsRef<str>,
     ) -> Result<String, String> {
-        relative_object_key_child(
-            warehouse_root_object_key.as_ref(),
-            &[
-                &self.database_name.to_lowercase(),
-                &self.table_info.name.o.to_lowercase(),
-            ],
-        )
-    }
-
-    /// Scan and decode this table from one packed export context, then turn
-    /// the result into the typed in-memory Iceberg batch seam.
-    pub async fn build_iceberg_table_batch_from(
-        &self,
-        ctx: &PackedExportContext,
-    ) -> Result<IcebergTableBatch, String> {
-        let rows = self.scan_rows_from(ctx).await?;
-        self.build_iceberg_table_batch(rows)
-    }
-
-    /// Scan and decode this table into shard-aligned Iceberg batches.
-    ///
-    /// Each returned batch stays within one snapshot shard range, which keeps
-    /// publish-time memory bounded by one shard at a time and gives later
-    /// callers a natural unit for parallel export work.
-    pub async fn build_iceberg_table_batches_by_shard_from(
-        &self,
-        ctx: &PackedExportContext,
-    ) -> Result<Vec<IcebergTableBatch>, String> {
-        let (start, end) = table_row_key_range(ctx.keyspace_id, self.table_info.id);
-        let mut batches = Vec::with_capacity(ctx.scanner.shard_count(&start, &end).max(1));
-        for (range_start, range_end) in ctx.scanner.shard_scan_ranges(&start, &end) {
-            let rows = scan_export_table_rows_in_range(
-                ctx.kv_scanner(),
-                ctx.read_ts,
-                self,
-                &range_start,
-                &range_end,
-            )
-            .await?;
-            if rows.rows.is_empty() {
-                continue;
-            }
-            batches.push(self.build_iceberg_table_batch(rows)?);
+        let root = warehouse_root_object_key.as_ref();
+        let database = self.database_name.to_lowercase();
+        let table = self.table_info.name.o.to_lowercase();
+        if root.is_empty() {
+            return Err("cannot derive child object key under empty root".to_owned());
         }
-        if batches.is_empty() {
-            batches.push(self.build_iceberg_table_batch(empty_export_table_rows(self)?)?);
+        if root.starts_with('/') || root.ends_with('/') {
+            return Err(format!(
+                "cannot derive child object key from non-relative root {root}"
+            ));
         }
-        Ok(batches)
-    }
-
-    /// Scan, decode, batch, and publish this resolved table as one brand-new
-    /// Iceberg table to the current S3/MinIO-backed DFS.
-    ///
-    /// The caller provides only the packed export context plus the table root
-    /// object key. This keeps the publish-side seam centered on the resolved
-    /// table instead of forcing callers to juggle an intermediate batch.
-    ///
-    /// Internally this publish path now scans and writes one shard-aligned
-    /// batch at a time so large tables no longer need one all-table in-memory
-    /// batch before the first parquet file can be emitted.
-    pub async fn publish_initial_table_to_s3_dfs_from(
-        &self,
-        ctx: &PackedExportContext,
-        dfs: &dyn Dfs,
-        table_object_key: impl Into<String>,
-    ) -> Result<IcebergMetadataFileFacts, String> {
-        let batches = self.build_iceberg_table_batches_by_shard_from(ctx).await?;
-        IcebergTableBatch::publish_initial_table_batches_to_s3_dfs(&batches, dfs, table_object_key)
-            .await
-    }
-
-    /// Scan, decode, batch, derive this table's child object-key root beneath
-    /// one warehouse/object-key prefix, then publish the brand-new Iceberg
-    /// table there.
-    pub async fn publish_initial_table_under_s3_dfs_from(
-        &self,
-        ctx: &PackedExportContext,
-        dfs: &dyn Dfs,
-        warehouse_root_object_key: impl AsRef<str>,
-    ) -> Result<IcebergMetadataFileFacts, String> {
-        self.publish_initial_table_to_s3_dfs_from(
-            ctx,
-            dfs,
-            self.table_object_key_under(warehouse_root_object_key)?,
-        )
-        .await
+        if root
+            .split('/')
+            .chain([database.as_str(), table.as_str()])
+            .any(|segment| segment.is_empty())
+        {
+            return Err(format!(
+                "cannot derive child object key from non-normalized root {root}"
+            ));
+        }
+        Ok(format!("{root}/{database}/{table}"))
     }
 
     /// Turn decoded rows for this resolved table into the typed in-memory
@@ -161,7 +80,7 @@ impl ResolvedExportTable {
         let fields = row_schema
             .columns
             .iter()
-            .map(iceberg_field_from_column)
+            .map(|column| column.to_iceberg_field())
             .collect::<Result<Vec<_>, _>>()?;
         let expected_column_names = fields
             .iter()
@@ -178,13 +97,38 @@ impl ResolvedExportTable {
             .rows
             .into_iter()
             .enumerate()
-            .map(|(row_idx, row)| convert_iceberg_row(&fields, row_idx, row))
+            .map(|(row_idx, row)| fields.convert_export_row(row_idx, row))
             .collect::<Result<Vec<_>, _>>()?;
         Ok(IcebergTableBatch {
             database_name: self.database_name.clone(),
             table_name: self.table_info.name.o.clone(),
             fields,
             rows: typed_rows,
+        })
+    }
+
+    pub(crate) fn empty_export_rows(&self) -> Result<ExportTableRows, String> {
+        let row_schema = ExportRowSchema::new(&self.table_info)?;
+        Ok(ExportTableRows {
+            column_names: row_schema.column_names(),
+            rows: Vec::new(),
+        })
+    }
+
+    pub(crate) fn decode_rows(
+        &self,
+        row_schema: ExportRowSchema,
+        pairs: Vec<(Vec<u8>, Vec<u8>)>,
+    ) -> Result<ExportTableRows, String> {
+        let mut rows = Vec::with_capacity(pairs.len());
+        for (key, value) in pairs {
+            let (_, inner_key) = ApiV2::strip_keyspace(&key)
+                .map_err(|e| format!("failed to strip keyspace prefix from row key: {e}"))?;
+            rows.push(row_schema.decode_record_key_value_as_strings(inner_key, &value)?);
+        }
+        Ok(ExportTableRows {
+            column_names: row_schema.column_names(),
+            rows,
         })
     }
 }
@@ -194,23 +138,6 @@ impl ResolvedExportTable {
 pub struct ExportTableRows {
     pub column_names: Vec<String>,
     pub rows: Vec<Vec<Option<String>>>,
-}
-
-/// A minimal Iceberg-facing primitive type for the first in-memory batch seam.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum IcebergPrimitiveType {
-    Long,
-    String,
-    DateTime,
-}
-
-/// One Iceberg-facing column field derived from a TiDB table column.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct IcebergField {
-    pub field_id: i32,
-    pub name: String,
-    pub nullable: bool,
-    pub data_type: IcebergPrimitiveType,
 }
 
 /// One typed cell in the in-memory Iceberg-facing batch.
@@ -226,7 +153,7 @@ pub enum IcebergValue {
 pub struct IcebergTableBatch {
     pub database_name: String,
     pub table_name: String,
-    pub fields: Vec<IcebergField>,
+    pub fields: Vec<IcebergSpecNestedField>,
     pub rows: Vec<Vec<Option<IcebergValue>>>,
 }
 
@@ -247,8 +174,8 @@ impl IcebergTableBatch {
                 .iter()
                 .enumerate()
                 .map(|(field_idx, field)| {
-                    Ok(IcebergField {
-                        field_id: i32::try_from(field_idx + 1).map_err(|e| {
+                    Ok(IcebergSpecNestedField {
+                        id: i32::try_from(field_idx + 1).map_err(|e| {
                             format!(
                                 "too many iceberg fields in {}.{} to assign fresh ids: {e}",
                                 self.database_name, self.table_name
@@ -262,217 +189,229 @@ impl IcebergTableBatch {
         })
     }
 }
-/// Resolve user-selected tables by scanning TiDB meta inside one snapshot.
-pub async fn load_resolved_export_tables(
-    kv_scanner: Arc<dyn KvScanner>,
-    keyspace_id: u32,
-    read_ts: TimeStamp,
-    targets: &[ExportTableTarget],
-) -> Result<Vec<ResolvedExportTable>, String> {
-    let keyspace_prefix = ApiV2::get_keyspace_prefix_by_id(keyspace_id);
-    let dbs = load_schema(kv_scanner, &keyspace_prefix, read_ts).await?;
-    resolve_export_tables(&dbs, targets)
+
+/// The half-open key range that covers one table's TiDB record keys.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TableRowKeyRange {
+    start: Vec<u8>,
+    end: Vec<u8>,
 }
 
-/// Scan one resolved table's record KVs and decode them into in-memory rows.
-///
-/// `SnapshotKvScanner` yields ApiV2 keys with the keyspace prefix still
-/// attached, so this helper strips that outer prefix before delegating each KV
-/// to `ExportRowSchema`.
-pub async fn scan_export_table_rows(
-    kv_scanner: Arc<dyn KvScanner>,
-    keyspace_id: u32,
-    read_ts: TimeStamp,
-    table: &ResolvedExportTable,
-) -> Result<ExportTableRows, String> {
-    let (start, end) = table_row_key_range(keyspace_id, table.table_info.id);
-    scan_export_table_rows_in_range(kv_scanner, read_ts, table, &start, &end).await
-}
-
-/// Build the half-open key range that covers one table's TiDB record keys.
-///
-/// The returned `start` is the table's record prefix inside the chosen
-/// keyspace. The returned `end` is the next lexicographic key after that
-/// prefix, so the range covers both int-handle and common-handle row keys.
-pub fn table_row_key_range(keyspace_id: u32, table_id: i64) -> (Vec<u8>, Vec<u8>) {
-    let mut start = ApiV2::get_keyspace_prefix_by_id(keyspace_id);
-    start.extend_from_slice(&encode_row_key_prefix(table_id));
-    let end = next_prefix_key(&start);
-    (start, end)
-}
-
-fn empty_export_table_rows(table: &ResolvedExportTable) -> Result<ExportTableRows, String> {
-    let row_schema = ExportRowSchema::new(&table.table_info)?;
-    Ok(ExportTableRows {
-        column_names: export_row_column_names(&row_schema),
-        rows: Vec::new(),
-    })
-}
-
-async fn scan_export_table_rows_in_range(
-    kv_scanner: Arc<dyn KvScanner>,
-    read_ts: TimeStamp,
-    table: &ResolvedExportTable,
-    start: &[u8],
-    end: &[u8],
-) -> Result<ExportTableRows, String> {
-    let row_schema = ExportRowSchema::new(&table.table_info)?;
-    let pairs = kv_scanner.scan(start, end, read_ts).await?;
-    let mut rows = Vec::with_capacity(pairs.len());
-    for (key, value) in pairs {
-        let (_, inner_key) = ApiV2::strip_keyspace(&key)
-            .map_err(|e| format!("failed to strip keyspace prefix from row key: {e}"))?;
-        rows.push(row_schema.decode_record_key_value_as_strings(inner_key, &value)?);
+impl TableRowKeyRange {
+    pub(crate) fn new(keyspace_id: u32, table_id: i64) -> Self {
+        let mut start = ApiV2::get_keyspace_prefix_by_id(keyspace_id);
+        start.extend_from_slice(&encode_row_key_prefix(table_id));
+        let end = if let Some(last_non_ff) = start.iter().rposition(|byte| *byte != u8::MAX) {
+            let mut next = start[..last_non_ff].to_vec();
+            next.push(start[last_non_ff] + 1);
+            next
+        } else {
+            Vec::new()
+        };
+        Self { start, end }
     }
-    Ok(ExportTableRows {
-        column_names: export_row_column_names(&row_schema),
-        rows,
-    })
+
+    pub(crate) fn from_bounds(start: Vec<u8>, end: Vec<u8>) -> Self {
+        Self { start, end }
+    }
+
+    pub(crate) fn start(&self) -> &[u8] {
+        &self.start
+    }
+
+    pub(crate) fn end(&self) -> &[u8] {
+        &self.end
+    }
+
+    #[cfg(test)]
+    pub(crate) fn into_bounds(self) -> (Vec<u8>, Vec<u8>) {
+        (self.start, self.end)
+    }
 }
 
-fn export_row_column_names(row_schema: &ExportRowSchema) -> Vec<String> {
-    row_schema
-        .columns
-        .iter()
-        .map(|column| column.name.o.clone())
-        .collect()
+pub(crate) trait ExportTableResolver {
+    fn resolve_export_tables(
+        &self,
+        targets: &[ExportTableTarget],
+    ) -> Result<Vec<ResolvedExportTable>, String>;
 }
 
-fn next_prefix_key(key: &[u8]) -> Vec<u8> {
-    let Some(last_non_ff) = key.iter().rposition(|byte| *byte != u8::MAX) else {
-        return Vec::new();
-    };
-    let mut next = key[..last_non_ff].to_vec();
-    next.push(key[last_non_ff] + 1);
-    next
+impl ExportTableResolver for [DbInfo] {
+    fn resolve_export_tables(
+        &self,
+        targets: &[ExportTableTarget],
+    ) -> Result<Vec<ResolvedExportTable>, String> {
+        let mut seen_targets = HashSet::default();
+        let mut resolved = Vec::with_capacity(targets.len());
+        for target in targets {
+            let normalized = target.normalized();
+            if !seen_targets.insert(normalized.clone()) {
+                return Err(format!(
+                    "duplicate export target {}.{}",
+                    target.database, target.table
+                ));
+            }
+
+            let database = self
+                .iter()
+                .find(|db| db.name.l == normalized.0)
+                .ok_or_else(|| format!("database {} not found", target.database))?;
+            let table_info = database
+                .tables
+                .iter()
+                .find(|table| table.name.l == normalized.1)
+                .ok_or_else(|| format!("table {}.{} not found", target.database, target.table))?;
+            resolved.push(ResolvedExportTable {
+                database_id: database.id,
+                database_name: database.name.o.clone(),
+                table_info: table_info.clone(),
+            });
+        }
+        Ok(resolved)
+    }
 }
 
-pub(crate) fn resolve_export_tables(
-    dbs: &[DbInfo],
-    targets: &[ExportTableTarget],
-) -> Result<Vec<ResolvedExportTable>, String> {
-    let mut seen_targets = HashSet::default();
-    let mut resolved = Vec::with_capacity(targets.len());
-    for target in targets {
-        let normalized = target.normalized();
-        if !seen_targets.insert(normalized.clone()) {
+pub(crate) trait IcebergColumnExt {
+    fn to_iceberg_field(&self) -> Result<IcebergSpecNestedField, String>;
+    fn to_iceberg_primitive_type(&self) -> Result<IcebergSpecPrimitiveType, String>;
+}
+
+impl IcebergColumnExt for ColumnInfo {
+    fn to_iceberg_field(&self) -> Result<IcebergSpecNestedField, String> {
+        let field_id = i32::try_from(self.id).map_err(|_| {
+            format!(
+                "column {} id {} does not fit in i32-backed Iceberg/Parquet field ids",
+                self.name.o, self.id
+            )
+        })?;
+        let field_type = IcebergSpecType::Primitive(self.to_iceberg_primitive_type()?);
+        if (self.field_type.flag as u32 & FieldTypeFlag::NOT_NULL.bits()) == 0 {
+            Ok(IcebergSpecNestedField::optional(
+                field_id,
+                &self.name.o,
+                field_type,
+            ))
+        } else {
+            Ok(IcebergSpecNestedField::required(
+                field_id,
+                &self.name.o,
+                field_type,
+            ))
+        }
+    }
+
+    fn to_iceberg_primitive_type(&self) -> Result<IcebergSpecPrimitiveType, String> {
+        match FieldTypeTp::from_i32(self.field_type.tp) {
+            Some(
+                FieldTypeTp::Tiny
+                | FieldTypeTp::Short
+                | FieldTypeTp::Int24
+                | FieldTypeTp::Long
+                | FieldTypeTp::LongLong
+                | FieldTypeTp::Year,
+            ) => Ok(IcebergSpecPrimitiveType::Long),
+            Some(FieldTypeTp::NewDecimal) => {
+                // Preserve TiDB DECIMAL text exactly until this seam grows a
+                // real Iceberg decimal primitive.
+                Ok(IcebergSpecPrimitiveType::String)
+            }
+            Some(FieldTypeTp::DateTime) => Ok(IcebergSpecPrimitiveType::Timestamp),
+            Some(FieldTypeTp::VarChar | FieldTypeTp::VarString | FieldTypeTp::String)
+                if self.field_type.collate != "binary" =>
+            {
+                Ok(IcebergSpecPrimitiveType::String)
+            }
+            other => Err(format!(
+                "column {} type {:?} is not yet supported by the Iceberg batch seam",
+                self.name.o, other
+            )),
+        }
+    }
+}
+
+trait IcebergRowFieldsExt {
+    fn convert_export_row(
+        &self,
+        row_idx: usize,
+        row: Vec<Option<String>>,
+    ) -> Result<Vec<Option<IcebergValue>>, String>;
+}
+
+impl IcebergRowFieldsExt for [IcebergSpecNestedField] {
+    fn convert_export_row(
+        &self,
+        row_idx: usize,
+        row: Vec<Option<String>>,
+    ) -> Result<Vec<Option<IcebergValue>>, String> {
+        if row.len() != self.len() {
             return Err(format!(
-                "duplicate export target {}.{}",
-                target.database, target.table
+                "row {} has {} values but schema expects {}",
+                row_idx,
+                row.len(),
+                self.len()
             ));
         }
 
-        let database = dbs
-            .iter()
-            .find(|db| db.name.l == normalized.0)
-            .ok_or_else(|| format!("database {} not found", target.database))?;
-        let table_info = database
-            .tables
-            .iter()
-            .find(|table| table.name.l == normalized.1)
-            .ok_or_else(|| format!("table {}.{} not found", target.database, target.table))?;
-        resolved.push(ResolvedExportTable {
-            database_id: database.id,
-            database_name: database.name.o.clone(),
-            table_info: table_info.clone(),
-        });
+        self.iter()
+            .zip(row)
+            .map(|(field, value)| field.convert_export_value(value))
+            .collect()
     }
-    Ok(resolved)
 }
 
-pub(crate) fn iceberg_field_from_column(column: &ColumnInfo) -> Result<IcebergField, String> {
-    Ok(IcebergField {
-        field_id: i32::try_from(column.id).map_err(|_| {
-            format!(
-                "column {} id {} does not fit in i32-backed Iceberg/Parquet field ids",
-                column.name.o, column.id
-            )
-        })?,
-        name: column.name.o.clone(),
-        nullable: (column.field_type.flag as u32 & FieldTypeFlag::NOT_NULL.bits()) == 0,
-        data_type: iceberg_primitive_type(column)?,
-    })
+pub(crate) trait IcebergNestedFieldExt {
+    fn primitive_type(&self) -> Result<&IcebergSpecPrimitiveType, String>;
+
+    fn convert_export_value(&self, value: Option<String>) -> Result<Option<IcebergValue>, String>;
+
+    fn parse_datetime_micros(&self, value: &str) -> Result<i64, String>;
 }
 
-fn iceberg_primitive_type(column: &ColumnInfo) -> Result<IcebergPrimitiveType, String> {
-    match FieldTypeTp::from_i32(column.field_type.tp) {
-        Some(
-            FieldTypeTp::Tiny
-            | FieldTypeTp::Short
-            | FieldTypeTp::Int24
-            | FieldTypeTp::Long
-            | FieldTypeTp::LongLong
-            | FieldTypeTp::Year,
-        ) => Ok(IcebergPrimitiveType::Long),
-        Some(FieldTypeTp::NewDecimal) => {
-            // Preserve TiDB DECIMAL text exactly until this seam grows a real
-            // Iceberg decimal primitive.
-            Ok(IcebergPrimitiveType::String)
+impl IcebergNestedFieldExt for IcebergSpecNestedField {
+    fn primitive_type(&self) -> Result<&IcebergSpecPrimitiveType, String> {
+        match self.field_type.as_ref() {
+            IcebergSpecType::Primitive(primitive) => Ok(primitive),
+            other => Err(format!(
+                "field {} has non-primitive Iceberg type {:?}",
+                self.name, other
+            )),
         }
-        Some(FieldTypeTp::DateTime) => Ok(IcebergPrimitiveType::DateTime),
-        Some(FieldTypeTp::VarChar | FieldTypeTp::VarString | FieldTypeTp::String)
-            if column.field_type.collate != "binary" =>
-        {
-            Ok(IcebergPrimitiveType::String)
+    }
+
+    fn convert_export_value(&self, value: Option<String>) -> Result<Option<IcebergValue>, String> {
+        let Some(value) = value else {
+            return Ok(None);
+        };
+
+        match self.primitive_type()? {
+            IcebergSpecPrimitiveType::Long => value
+                .parse::<i64>()
+                .map(IcebergValue::Long)
+                .map(Some)
+                .map_err(|e| format!("column {} expected i64-compatible text: {e}", self.name)),
+            IcebergSpecPrimitiveType::String => Ok(Some(IcebergValue::String(value))),
+            IcebergSpecPrimitiveType::Timestamp => self
+                .parse_datetime_micros(&value)
+                .map(IcebergValue::DateTimeMicros)
+                .map(Some),
+            other => Err(format!(
+                "column {} type {:?} is not supported by the Iceberg batch value converter",
+                self.name, other
+            )),
         }
-        other => Err(format!(
-            "column {} type {:?} is not yet supported by the Iceberg batch seam",
-            column.name.o, other
-        )),
-    }
-}
-
-pub(crate) fn convert_iceberg_row(
-    fields: &[IcebergField],
-    row_idx: usize,
-    row: Vec<Option<String>>,
-) -> Result<Vec<Option<IcebergValue>>, String> {
-    if row.len() != fields.len() {
-        return Err(format!(
-            "row {} has {} values but schema expects {}",
-            row_idx,
-            row.len(),
-            fields.len()
-        ));
     }
 
-    fields
-        .iter()
-        .zip(row)
-        .map(|(field, value)| convert_iceberg_value(field, value))
-        .collect()
-}
-
-fn convert_iceberg_value(
-    field: &IcebergField,
-    value: Option<String>,
-) -> Result<Option<IcebergValue>, String> {
-    let Some(value) = value else {
-        return Ok(None);
-    };
-
-    match field.data_type {
-        IcebergPrimitiveType::Long => value
-            .parse::<i64>()
-            .map(IcebergValue::Long)
-            .map(Some)
-            .map_err(|e| format!("column {} expected i64-compatible text: {e}", field.name)),
-        IcebergPrimitiveType::String => Ok(Some(IcebergValue::String(value))),
-        IcebergPrimitiveType::DateTime => parse_tidy_datetime_micros(&field.name, &value)
-            .map(IcebergValue::DateTimeMicros)
-            .map(Some),
+    fn parse_datetime_micros(&self, value: &str) -> Result<i64, String> {
+        const DATETIME_FORMATS: [&str; 2] = ["%Y-%m-%d %H:%M:%S%.f", "%Y-%m-%d %H:%M:%S"];
+        DATETIME_FORMATS
+            .iter()
+            .find_map(|format| NaiveDateTime::parse_from_str(value, format).ok())
+            .map(|datetime| datetime.and_utc().timestamp_micros())
+            .ok_or_else(|| {
+                format!(
+                    "column {} expected DATETIME text like 2006-01-02 15:04:05[.123456], got {}",
+                    self.name, value
+                )
+            })
     }
-}
-
-fn parse_tidy_datetime_micros(field_name: &str, value: &str) -> Result<i64, String> {
-    const DATETIME_FORMATS: [&str; 2] = ["%Y-%m-%d %H:%M:%S%.f", "%Y-%m-%d %H:%M:%S"];
-    DATETIME_FORMATS
-        .iter()
-        .find_map(|format| NaiveDateTime::parse_from_str(value, format).ok())
-        .map(|datetime| datetime.and_utc().timestamp_micros())
-        .ok_or_else(|| {
-            format!(
-                "column {field_name} expected DATETIME text like 2006-01-02 15:04:05[.123456], got {value}"
-            )
-        })
 }

@@ -55,7 +55,7 @@ impl ExportRowSchema {
             None
         };
         let common_handle_column_ids = if table_info.is_common_handle {
-            primary_index_column_ids(table_info, &all_columns)?
+            table_info.primary_index_column_ids(&all_columns)?
         } else {
             Vec::new()
         };
@@ -92,10 +92,7 @@ impl ExportRowSchema {
         let mut decoded = Vec::with_capacity(self.columns.len());
         for (column, tipb_column) in self.columns.iter().zip(self.tipb_columns.iter()) {
             let datum = if Some(column.id) == self.pk_handle_column_id {
-                Some(int_handle_datum(
-                    column,
-                    int_handle.expect("pk handle must exist"),
-                ))
+                Some(column.int_handle_datum(int_handle.expect("pk handle must exist")))
             } else if let Some(datum) = common_handle.get(&column.id) {
                 Some(datum.clone())
             } else if let Some(raw) = row.get(column.id) {
@@ -107,9 +104,16 @@ impl ExportRowSchema {
             } else {
                 None
             };
-            decoded.push(datum.and_then(|datum| format_export_datum(column, datum)));
+            decoded.push(datum.and_then(|datum| self.format_export_datum(column, datum)));
         }
         Ok(decoded)
+    }
+
+    pub(crate) fn column_names(&self) -> Vec<String> {
+        self.columns
+            .iter()
+            .map(|column| column.name.o.clone())
+            .collect()
     }
 
     fn decode_common_handle_columns(&self, key: &[u8]) -> Result<HashMap<i64, Datum>, String> {
@@ -138,81 +142,90 @@ impl ExportRowSchema {
         }
         Ok(decoded)
     }
-}
 
-fn primary_index_column_ids(
-    table_info: &TableInfo,
-    columns: &[ColumnInfo],
-) -> Result<Vec<i64>, String> {
-    let primary = table_info
-        .index_info
-        .as_ref()
-        .and_then(|indexes| indexes.iter().find(|idx| idx.is_primary))
-        .ok_or_else(|| {
-            format!(
-                "table {} is common handle but has no primary index",
-                table_info.name.o
-            )
-        })?;
+    fn format_export_datum(&self, column: &ColumnInfo, datum: Datum) -> Option<String> {
+        match datum {
+            Datum::Null => None,
+            Datum::I64(v) => Some(v.to_string()),
+            Datum::U64(v) => Some(v.to_string()),
+            Datum::F64(v) => Some(v.to_string()),
+            Datum::Dur(v) => Some(v.to_string()),
+            Datum::Dec(v) => Some(v.to_string()),
+            Datum::Time(v) => Some(v.to_string()),
+            Datum::Json(v) => Some(v.to_string()),
+            Datum::Enum(v) => Some(v.to_string()),
+            Datum::Set(v) => Some(v.to_string()),
+            Datum::VectorFloat32(v) => Some(v.to_string()),
+            Datum::Bytes(v) => Some(if self.is_textual_column(column) {
+                String::from_utf8_lossy(&v).into_owned()
+            } else {
+                hex::encode(v)
+            }),
+            Datum::Min => Some("MIN".to_owned()),
+            Datum::Max => Some("MAX".to_owned()),
+        }
+    }
 
-    primary
-        .idx_cols
-        .iter()
-        .map(|idx_col| {
-            let offset = usize::try_from(idx_col.offset)
-                .map_err(|_| format!("invalid primary index offset {}", idx_col.offset))?;
-            columns
-                .get(offset)
-                .map(|column| column.id)
-                .ok_or_else(|| format!("primary index offset {} out of range", offset))
-        })
-        .collect()
-}
-
-fn int_handle_datum(column: &ColumnInfo, handle: i64) -> Datum {
-    if (column.field_type.flag as u32 & FieldTypeFlag::UNSIGNED.bits())
-        == FieldTypeFlag::UNSIGNED.bits()
-    {
-        Datum::U64(handle as u64)
-    } else {
-        Datum::I64(handle)
+    fn is_textual_column(&self, column: &ColumnInfo) -> bool {
+        match FieldTypeTp::from_i32(column.field_type.tp) {
+            Some(
+                FieldTypeTp::VarChar
+                | FieldTypeTp::VarString
+                | FieldTypeTp::String
+                | FieldTypeTp::TinyBlob
+                | FieldTypeTp::MediumBlob
+                | FieldTypeTp::Blob
+                | FieldTypeTp::LongBlob,
+            ) => column.field_type.collate != "binary",
+            _ => false,
+        }
     }
 }
 
-fn format_export_datum(column: &ColumnInfo, datum: Datum) -> Option<String> {
-    match datum {
-        Datum::Null => None,
-        Datum::I64(v) => Some(v.to_string()),
-        Datum::U64(v) => Some(v.to_string()),
-        Datum::F64(v) => Some(v.to_string()),
-        Datum::Dur(v) => Some(v.to_string()),
-        Datum::Dec(v) => Some(v.to_string()),
-        Datum::Time(v) => Some(v.to_string()),
-        Datum::Json(v) => Some(v.to_string()),
-        Datum::Enum(v) => Some(v.to_string()),
-        Datum::Set(v) => Some(v.to_string()),
-        Datum::VectorFloat32(v) => Some(v.to_string()),
-        Datum::Bytes(v) => Some(if is_textual_column(column) {
-            String::from_utf8_lossy(&v).into_owned()
+trait TableInfoExportExt {
+    fn primary_index_column_ids(&self, columns: &[ColumnInfo]) -> Result<Vec<i64>, String>;
+}
+
+impl TableInfoExportExt for TableInfo {
+    fn primary_index_column_ids(&self, columns: &[ColumnInfo]) -> Result<Vec<i64>, String> {
+        let primary = self
+            .index_info
+            .as_ref()
+            .and_then(|indexes| indexes.iter().find(|idx| idx.is_primary))
+            .ok_or_else(|| {
+                format!(
+                    "table {} is common handle but has no primary index",
+                    self.name.o
+                )
+            })?;
+
+        primary
+            .idx_cols
+            .iter()
+            .map(|idx_col| {
+                let offset = usize::try_from(idx_col.offset)
+                    .map_err(|_| format!("invalid primary index offset {}", idx_col.offset))?;
+                columns
+                    .get(offset)
+                    .map(|column| column.id)
+                    .ok_or_else(|| format!("primary index offset {} out of range", offset))
+            })
+            .collect()
+    }
+}
+
+trait ColumnInfoExportExt {
+    fn int_handle_datum(&self, handle: i64) -> Datum;
+}
+
+impl ColumnInfoExportExt for ColumnInfo {
+    fn int_handle_datum(&self, handle: i64) -> Datum {
+        if (self.field_type.flag as u32 & FieldTypeFlag::UNSIGNED.bits())
+            == FieldTypeFlag::UNSIGNED.bits()
+        {
+            Datum::U64(handle as u64)
         } else {
-            hex::encode(v)
-        }),
-        Datum::Min => Some("MIN".to_owned()),
-        Datum::Max => Some("MAX".to_owned()),
-    }
-}
-
-fn is_textual_column(column: &ColumnInfo) -> bool {
-    match FieldTypeTp::from_i32(column.field_type.tp) {
-        Some(
-            FieldTypeTp::VarChar
-            | FieldTypeTp::VarString
-            | FieldTypeTp::String
-            | FieldTypeTp::TinyBlob
-            | FieldTypeTp::MediumBlob
-            | FieldTypeTp::Blob
-            | FieldTypeTp::LongBlob,
-        ) => column.field_type.collate != "binary",
-        _ => false,
+            Datum::I64(handle)
+        }
     }
 }

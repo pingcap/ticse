@@ -15,13 +15,10 @@ pub(crate) mod snapshot_reader {
 
 pub use context::PackedExportContext;
 pub use export::{
-    ExportTableRows, ExportTableTarget, IcebergField, IcebergPrimitiveType, IcebergTableBatch,
-    IcebergValue, ResolvedExportTable, load_resolved_export_tables, scan_export_table_rows,
-    table_row_key_range,
+    ExportTableRows, ExportTableTarget, IcebergTableBatch, IcebergValue, ResolvedExportTable,
 };
 pub use metadata::{
-    IcebergDataFileDescriptor, IcebergDataFileFormat, IcebergMetadataFileFacts,
-    IcebergSnapshotManifestFacts, IcebergTableMetadataArtifact,
+    IcebergMetadataFileFacts, IcebergSnapshotManifestFacts, IcebergTableMetadataExt,
 };
 pub use parquet::{IcebergDataFileFacts, IcebergParquetBytes};
 pub use row_schema::ExportRowSchema;
