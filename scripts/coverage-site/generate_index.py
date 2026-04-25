@@ -144,7 +144,11 @@ def build_rows(runs: list[CoverageRun], report_base_path: str) -> tuple[list[dic
 
     # Reverse back to newest-first for display and capture latest_href
     rows.reverse()
-    latest_href = rows[0]["report_href"] if rows else "/"
+    stable_latest_href = next(
+        (row["report_href"] for row in rows if row["branch"] in ("master", "main")),
+        None,
+    )
+    latest_href = stable_latest_href if stable_latest_href is not None else (rows[0]["report_href"] if rows else "/")
 
     return rows, latest_href
 

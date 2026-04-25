@@ -74,11 +74,7 @@ while IFS= read -r -d '' tmp_manifest; do
     rel_path="${tmp_manifest#${tmp_dir}/}"
     local_manifest="${raw_root}/${rel_path}"
 
-    short_sha=$(python3 -c "
-import json, sys
-d = json.load(open(sys.argv[1], 'r'))
-print(d.get('short_sha', d.get('sha', '')[:12]))
-" "${tmp_manifest}" | tr -cd '[:alnum:]')
+    short_sha=$(jq -r '.short_sha // (.sha // empty | .[:12])' "${tmp_manifest}" | tr -cd '[:alnum:]')
 
     if [[ -z "${short_sha}" ]]; then
         echo "Warning: cannot determine short_sha for ${rel_path}, skipping" >&2
@@ -116,11 +112,7 @@ while IFS= read -r -d '' local_manifest; do
     if [[ ! -f "${tmp_dir}/${rel_path}" ]]; then
         echo "Removing deleted manifest: ${rel_path}"
 
-        short_sha=$(python3 -c "
-import json, sys
-d = json.load(open(sys.argv[1], 'r'))
-print(d.get('short_sha', d.get('sha', '')[:12]))
-" "${local_manifest}" 2>/dev/null | tr -cd '[:alnum:]' || true)
+        short_sha=$(jq -r '.short_sha // (.sha // empty | .[:12])' "${local_manifest}" 2>/dev/null | tr -cd '[:alnum:]' || true)
 
         rm -f "${local_manifest}"
 
