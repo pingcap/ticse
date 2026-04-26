@@ -4,6 +4,12 @@ set -euo pipefail
 
 script_dir=$(dirname "$(realpath "$0")")
 
+if [[ -f "$script_dir/.env" ]]; then
+    set -a
+    source "$script_dir/.env"
+    set +a
+fi
+
 export MINIO_BUCKET COVERAGE_OBJECT_PREFIX COVERAGE_HTTP_PORT COVERAGE_SITE_TITLE
 
 docker_compose() {
