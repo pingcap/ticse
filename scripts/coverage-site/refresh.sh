@@ -56,9 +56,15 @@ extract_report() {
     fi
 
     echo "Extracting report: ${short_sha}"
+    local tmp_report_dir="${report_dir}.tmp.$$"
+    rm -rf -- "${tmp_report_dir}"
+    mkdir -p "${tmp_report_dir}"
+    if ! tar -xzf "${raw_root}/${tarball_name}" -C "${tmp_report_dir}"; then
+        rm -rf -- "${tmp_report_dir}"
+        return 1
+    fi
     rm -rf -- "${report_dir}"
-    mkdir -p "${report_dir}"
-    tar -xzf "${raw_root}/${tarball_name}" -C "${report_dir}" || return 1
+    mv "${tmp_report_dir}" "${report_dir}"
     if [[ -f "${report_dir}/html/index.html" ]]; then
         (
             shopt -s dotglob nullglob
@@ -129,3 +135,5 @@ python3 /workspace/generate_index.py \
     --manifest-root "${raw_root}" \
     --report-base-path "/storage/reports" \
     --site-title "${site_title}"
+
+chmod -R a+rX "${site_root}"
