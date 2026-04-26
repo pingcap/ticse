@@ -16,6 +16,7 @@ mod service_limit_fetcher;
 mod subscriber;
 mod usage;
 mod util;
+pub mod write_admission;
 
 pub use collector::{ResourceCollector, ThreadCollector};
 pub use config::{Config, ConfigManager};
