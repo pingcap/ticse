@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import html
 import json
+import sys
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -76,12 +77,14 @@ def load_runs(manifest_root: Path) -> list[CoverageRun]:
     for manifest_path in manifest_root.rglob("*.manifest.json"):
         try:
             data = json.loads(manifest_path.read_text(encoding="utf-8"))
-        except json.JSONDecodeError:
+        except json.JSONDecodeError as exc:
+            print(f"Warning: skipping corrupted manifest {manifest_path}: {exc}", file=sys.stderr)
             continue
         generated_at = str(data.get("generated_at", ""))
         try:
             generated_dt = datetime.strptime(generated_at, "%Y%m%dT%H%M%SZ")
-        except ValueError:
+        except ValueError as exc:
+            print(f"Warning: skipping manifest {manifest_path} with invalid generated_at '{generated_at}': {exc}", file=sys.stderr)
             continue
         runs.append(CoverageRun(manifest_path=manifest_path, data=data, generated_dt=generated_dt))
     runs.sort(key=lambda run: run.generated_dt, reverse=True)

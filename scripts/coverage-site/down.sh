@@ -4,11 +4,6 @@ set -euo pipefail
 
 script_dir=$(dirname "$(realpath "$0")")
 
-: "${MINIO_BUCKET:=pingyu-coverage}"
-: "${COVERAGE_OBJECT_PREFIX:=cse}"
-: "${COVERAGE_HTTP_PORT:=8080}"
-: "${COVERAGE_SITE_TITLE:=Cloud Storage Engine Coverage History}"
-
 export MINIO_BUCKET COVERAGE_OBJECT_PREFIX COVERAGE_HTTP_PORT COVERAGE_SITE_TITLE
 
 docker_compose() {

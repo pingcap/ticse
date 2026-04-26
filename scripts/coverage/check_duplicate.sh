@@ -2,6 +2,10 @@
 
 set -euo pipefail
 
+: "${COVERAGE_BUCKET:?COVERAGE_BUCKET is required}"
+: "${COVERAGE_MANIFEST_KEY:?COVERAGE_MANIFEST_KEY is required}"
+: "${MINIO_ENDPOINT:?MINIO_ENDPOINT is required}"
+
 if [[ "${GITHUB_EVENT_NAME}" != "schedule" ]]; then
     echo "run=true" >> "$GITHUB_OUTPUT"
     exit 0

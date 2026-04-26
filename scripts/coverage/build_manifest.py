@@ -16,14 +16,17 @@ def read_lcov_summary(lcov_path: Path) -> tuple[int, int, int, int]:
     with lcov_path.open("r", encoding="utf-8") as fh:
         for raw_line in fh:
             line = raw_line.strip()
-            if line.startswith("LF:"):
-                line_found += int(line[3:])
-            elif line.startswith("LH:"):
-                line_hit += int(line[3:])
-            elif line.startswith("FNF:"):
-                function_found += int(line[4:])
-            elif line.startswith("FNH:"):
-                function_hit += int(line[4:])
+            try:
+                if line.startswith("LF:"):
+                    line_found += int(line[3:])
+                elif line.startswith("LH:"):
+                    line_hit += int(line[3:])
+                elif line.startswith("FNF:"):
+                    function_found += int(line[4:])
+                elif line.startswith("FNH:"):
+                    function_hit += int(line[4:])
+            except ValueError:
+                continue
 
     return line_found, line_hit, function_found, function_hit
 
