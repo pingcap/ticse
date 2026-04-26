@@ -7,11 +7,11 @@ use std::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex, RwLock,
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use dashmap::DashMap;
-use tikv_util::deadline::Deadline;
+use tikv_util::{deadline::Deadline, info};
 use tokio::sync::oneshot;
 
 use super::{
@@ -19,8 +19,8 @@ use super::{
     util::f64_to_u64_saturating,
     BucketReservation, CommandKind, CostReconcile, HottestResource, KeyspaceAdmissionState,
     KeyspaceAttribution, KeyspaceGovernor, PendingRequest, PressureMonitor, PressureSignals,
-    ResourceAttributionCollector, UnifiedTopKGovernor, WriteAdmissionConfig, WriteAdmissionPermit,
-    WriteCostEstimator, WriteTokenBucket,
+    PressureSnapshot, ResourceAttributionCollector, UnifiedTopKGovernor, WriteAdmissionConfig,
+    WriteAdmissionPermit, WriteCostEstimator, WriteTokenBucket,
 };
 
 pub type AdmissionReceiver = oneshot::Receiver<DispatchResult>;
@@ -128,6 +128,7 @@ struct WriteAdmissionControllerInner {
     global_pending_cost: AtomicU64,
     dispatch_order: Mutex<VecDeque<u32>>,
     equal_dispatch_quantum: AtomicU64,
+    last_pressure_debug_log: Mutex<Option<Instant>>,
 }
 
 impl WriteAdmissionController {
@@ -160,6 +161,7 @@ impl WriteAdmissionController {
                 global_pending_cost: AtomicU64::new(0),
                 dispatch_order: Mutex::new(VecDeque::new()),
                 equal_dispatch_quantum: AtomicU64::new(config.equal_dispatch_quantum.0),
+                last_pressure_debug_log: Mutex::new(None),
                 config: RwLock::new(config),
             }),
         }
@@ -287,6 +289,7 @@ impl WriteAdmissionController {
             .decay(config.resource_attribution_decay_factor);
         let current_rate =
             self.adjust_cost_multiplier(snapshot.smoothed_pressure, snapshot.has_available_signal);
+        self.log_pressure_snapshot_if_needed(&snapshot, &config, current_rate);
         self.inner.global_cost_bucket.update_rate(current_rate);
         self.inner
             .global_cost_bucket
@@ -856,6 +859,86 @@ impl WriteAdmissionController {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
     }
+
+    fn log_pressure_snapshot_if_needed(
+        &self,
+        snapshot: &PressureSnapshot,
+        config: &WriteAdmissionConfig,
+        current_rate: u64,
+    ) {
+        if !self.pressure_debug_log_due(config) {
+            return;
+        }
+        let hottest_resource = snapshot
+            .hottest()
+            .map(HottestResource::as_str)
+            .unwrap_or("unavailable");
+        info!(
+            "[write admission] pressure debug snapshot";
+            "smoothed_pressure" => snapshot.smoothed_pressure,
+            "hottest_resource" => hottest_resource,
+            "has_available_signal" => snapshot.has_available_signal,
+            "current_cost_refill_rate" => current_rate,
+            "cost_multiplier" => self.current_cost_multiplier(),
+            "raw_scheduler_cpu" => snapshot.raw_signals.scheduler_cpu,
+            "raw_raft_worker_cpu" => snapshot.raw_signals.raft_worker_cpu,
+            "raw_wal_pressure" => snapshot.raw_signals.wal_pressure,
+            "raw_apply_worker_cpu" => snapshot.raw_signals.apply_worker_cpu,
+            "raw_memtable_pressure" => snapshot.raw_signals.memtable_pressure,
+            "smoothed_scheduler_cpu" => snapshot.smoothed_signals.scheduler_cpu,
+            "smoothed_raft_worker_cpu" => snapshot.smoothed_signals.raft_worker_cpu,
+            "smoothed_wal_pressure" => snapshot.smoothed_signals.wal_pressure,
+            "smoothed_apply_worker_cpu" => snapshot.smoothed_signals.apply_worker_cpu,
+            "smoothed_memtable_pressure" => snapshot.smoothed_signals.memtable_pressure,
+            "available_scheduler_cpu" => snapshot.available_signals.scheduler_cpu,
+            "available_raft_worker_cpu" => snapshot.available_signals.raft_worker_cpu,
+            "available_wal_pressure" => snapshot.available_signals.wal_pressure,
+            "available_apply_worker_cpu" => snapshot.available_signals.apply_worker_cpu,
+            "available_memtable_pressure" => snapshot.available_signals.memtable_pressure,
+        );
+    }
+
+    fn pressure_debug_log_due(&self, config: &WriteAdmissionConfig) -> bool {
+        if !config.debug {
+            return false;
+        }
+        let now = Instant::now();
+        let mut last_log = self
+            .inner
+            .last_pressure_debug_log
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if last_log
+            .map(|last_log| {
+                now.checked_duration_since(last_log)
+                    .map(|elapsed| elapsed < Duration::from_secs(1))
+                    .unwrap_or(true)
+            })
+            .unwrap_or(false)
+        {
+            return false;
+        }
+        *last_log = Some(now);
+        true
+    }
+
+    #[cfg(test)]
+    fn set_last_pressure_debug_log_for_test(&self, last_log: Option<Instant>) {
+        *self
+            .inner
+            .last_pressure_debug_log
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = last_log;
+    }
+
+    #[cfg(test)]
+    fn last_pressure_debug_log_for_test(&self) -> Option<Instant> {
+        *self
+            .inner
+            .last_pressure_debug_log
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
 }
 
 enum DispatchAction {
@@ -883,7 +966,11 @@ fn timeout_reason(request: &PendingRequest) -> Option<TimeoutReason> {
 
 #[cfg(test)]
 mod tests {
-    use std::{sync::Arc, thread, time::Duration};
+    use std::{
+        sync::Arc,
+        thread,
+        time::{Duration, Instant},
+    };
 
     use tikv_util::config::{ReadableDuration, ReadableSize};
 
@@ -997,6 +1084,40 @@ mod tests {
                 .top_k(HottestResource::Wal, 1),
             vec![(1, 40)]
         );
+    }
+
+    #[test]
+    fn pressure_debug_log_gate_respects_config_and_interval() {
+        let controller = controller_with_config(WriteAdmissionConfig::default());
+        let mut config = WriteAdmissionConfig::default();
+
+        assert!(!controller.pressure_debug_log_due(&config));
+
+        config.debug = true;
+        assert!(controller.pressure_debug_log_due(&config));
+        assert!(!controller.pressure_debug_log_due(&config));
+
+        controller
+            .set_last_pressure_debug_log_for_test(Some(Instant::now() - Duration::from_secs(2)));
+        assert!(controller.pressure_debug_log_due(&config));
+    }
+
+    #[test]
+    fn pressure_debug_log_runs_from_tick_only_when_enabled() {
+        let controller = controller_with_config(WriteAdmissionConfig::default());
+
+        controller.tick_with_pressure(PressureSignals::new(0.1, 0.2, 0.3, 0.4, 0.5));
+        assert!(controller.last_pressure_debug_log_for_test().is_none());
+
+        let mut config = controller.config();
+        config.debug = true;
+        controller.update_config(&config).unwrap();
+        controller.tick_with_pressure(PressureSignals::new(0.1, 0.2, 0.3, 0.4, 0.5));
+        let first_log = controller.last_pressure_debug_log_for_test();
+        assert!(first_log.is_some());
+
+        controller.tick_with_pressure(PressureSignals::new(0.2, 0.3, 0.4, 0.5, 0.6));
+        assert_eq!(controller.last_pressure_debug_log_for_test(), first_log);
     }
 
     #[test]

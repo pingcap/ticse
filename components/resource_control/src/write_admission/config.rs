@@ -66,6 +66,7 @@ pub struct WriteAdmissionConfig {
     pub ewma_min_samples_for_debt: u64,
 
     pub top_n_metrics: usize,
+    pub debug: bool,
 }
 
 impl Default for WriteAdmissionConfig {
@@ -106,6 +107,7 @@ impl Default for WriteAdmissionConfig {
             ewma_cold_start_factor: 1.2,
             ewma_min_samples_for_debt: 100,
             top_n_metrics: 10,
+            debug: false,
         }
     }
 }
@@ -173,5 +175,29 @@ impl WriteAdmissionConfig {
             return Err("equal-dispatch-quantum cannot be 0".into());
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn debug_defaults_off() {
+        let config = WriteAdmissionConfig::default();
+
+        assert!(!config.debug);
+    }
+
+    #[test]
+    fn debug_config_parses_kebab_case() {
+        let config: WriteAdmissionConfig = serde_json::from_str(
+            r#"{
+                "debug": true
+            }"#,
+        )
+        .unwrap();
+
+        assert!(config.debug);
     }
 }
