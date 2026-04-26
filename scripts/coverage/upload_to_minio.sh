@@ -29,8 +29,10 @@ if ! aws s3 cp \
     --endpoint-url "${MINIO_ENDPOINT}" \
     --only-show-errors; then
     echo "Manifest upload failed; cleaning up orphaned tarball" >&2
-    aws s3 rm "${archive_remote}" \
+    if ! aws s3 rm "${archive_remote}" \
         --endpoint-url "${MINIO_ENDPOINT}" \
-        --only-show-errors || true
+        --only-show-errors; then
+        echo "Failed to clean up orphaned tarball ${archive_remote}" >&2
+    fi
     exit 1
 fi

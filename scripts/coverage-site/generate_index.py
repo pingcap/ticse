@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 
 @dataclass
@@ -61,6 +62,14 @@ class CoverageRun:
     @property
     def function_rate(self) -> float:
         return float(self.data.get("summary", {}).get("functions", {}).get("rate", 0.0))
+
+    @property
+    def function_hit(self) -> int:
+        return int(self.data.get("summary", {}).get("functions", {}).get("hit", 0))
+
+    @property
+    def function_found(self) -> int:
+        return int(self.data.get("summary", {}).get("functions", {}).get("found", 0))
 
 
 def parse_args() -> argparse.Namespace:
@@ -125,7 +134,7 @@ def build_rows(runs: list[CoverageRun], report_base_path: str) -> tuple[list[dic
         delta = None if previous_run is None else round(run.line_rate - previous_run.line_rate, 2)
         report_href = relative_href(report_base_path, run.report_index)
         lcov_href = relative_href(report_base_path, run.lcov_path)
-        compare_href = report_href if previous_run is None else f"{report_href}#previous={html.escape(previous_run.short_sha)}"
+        compare_href = report_href if previous_run is None else f"{report_href}#previous={quote(previous_run.short_sha, safe='')}"
         row = {
             "generated_at": run.generated_dt.strftime("%Y-%m-%d %H:%M:%S UTC"),
             "branch": run.branch,
@@ -137,6 +146,8 @@ def build_rows(runs: list[CoverageRun], report_base_path: str) -> tuple[list[dic
             "line_hit": run.line_hit,
             "line_found": run.line_found,
             "function_rate": run.function_rate,
+            "function_hit": run.function_hit,
+            "function_found": run.function_found,
             "delta_to_previous": delta,
             "report_href": report_href,
             "lcov_href": lcov_href,
@@ -172,7 +183,7 @@ def render_html(title: str, rows: list[dict[str, Any]], latest_href: str) -> str
                 f"<td>{html.escape(row['branch'])}</td>"
                 f"<td><code>{html.escape(row['short_sha'])}</code></td>"
                 f"<td>{row['line_rate']:.2f}% ({row['line_hit']}/{row['line_found']})</td>"
-                f"<td>{row['function_rate']:.2f}%</td>"
+                f"<td>{row['function_rate']:.2f}% ({row['function_hit']}/{row['function_found']})</td>"
                 f"<td>{delta_text}</td>"
                 f"<td><a href=\"https://github.com/{html.escape(row['repository'])}/actions/runs/{html.escape(row['run_id'])}\">{html.escape(row['run_id'])}</a></td>"
                 f"<td><a href=\"{html.escape(row['compare_href'], quote=True)}\">report</a></td>"
