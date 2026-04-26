@@ -60,11 +60,12 @@ extract_report() {
     mkdir -p "${report_dir}"
     tar -xzf "${raw_root}/${tarball_name}" -C "${report_dir}" || return 1
     if [[ -f "${report_dir}/html/index.html" ]]; then
-        shopt -s dotglob nullglob
-        for extracted_path in "${report_dir}/html"/*; do
-            mv "${extracted_path}" "${report_dir}/"
-        done
-        shopt -u dotglob nullglob
+        (
+            shopt -s dotglob nullglob
+            for extracted_path in "${report_dir}/html"/*; do
+                mv "${extracted_path}" "${report_dir}/"
+            done
+        )
         rmdir "${report_dir}/html"
     fi
     chmod -R a+rX "${report_dir}"
