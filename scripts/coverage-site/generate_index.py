@@ -166,9 +166,6 @@ def render_html(title: str, rows: list[dict[str, Any]], latest_href: str) -> str
         for row in rows:
             delta = row["delta_to_previous"]
             delta_text = "—" if delta is None else f"{delta:+.2f}%"
-            prev_link = "—"
-            if row["previous_report_href"]:
-                prev_link = f'<a href="{html.escape(row["previous_report_href"], quote=True)}">previous</a>'
             table_rows.append(
                 "<tr>"
                 f"<td>{html.escape(row['generated_at'])}</td>"
@@ -180,13 +177,12 @@ def render_html(title: str, rows: list[dict[str, Any]], latest_href: str) -> str
                 f"<td><a href=\"https://github.com/{html.escape(row['repository'])}/actions/runs/{html.escape(row['run_id'])}\">{html.escape(row['run_id'])}</a></td>"
                 f"<td><a href=\"{html.escape(row['compare_href'], quote=True)}\">report</a></td>"
                 f"<td><a href=\"{html.escape(row['lcov_href'], quote=True)}\">lcov</a></td>"
-                f"<td>{prev_link}</td>"
                 "</tr>"
             )
         body = (
             f'<p><a href="{html.escape(latest_href, quote=True)}">Open latest report</a></p>'
             "<table>"
-            "<thead><tr><th>Generated</th><th>Branch</th><th>SHA</th><th>Line coverage</th><th>Function coverage</th><th>Δ previous</th><th>Run</th><th>HTML</th><th>LCOV</th><th>Previous</th></tr></thead>"
+            "<thead><tr><th>Generated</th><th>Branch</th><th>SHA</th><th>Line coverage</th><th>Function coverage</th><th>Δ previous</th><th>Run</th><th>HTML</th><th>LCOV</th></tr></thead>"
             f"<tbody>{''.join(table_rows)}</tbody>"
             "</table>"
         )
