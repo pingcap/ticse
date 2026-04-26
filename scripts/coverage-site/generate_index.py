@@ -129,6 +129,7 @@ def build_rows(runs: list[CoverageRun], report_base_path: str) -> tuple[list[dic
             "sha": run.sha,
             "short_sha": run.short_sha,
             "run_id": run.run_id,
+            "repository": run.data.get("repository", ""),
             "line_rate": run.line_rate,
             "line_hit": run.line_hit,
             "line_found": run.line_found,
@@ -173,8 +174,8 @@ def render_html(title: str, rows: list[dict[str, Any]], latest_href: str) -> str
                 f"<td>{row['line_rate']:.2f}% ({row['line_hit']}/{row['line_found']})</td>"
                 f"<td>{row['function_rate']:.2f}%</td>"
                 f"<td>{delta_text}</td>"
-                f"<td>{html.escape(row['run_id'])}</td>"
-                f"<td><a href=\"{html.escape(row['report_href'], quote=True)}\">report</a></td>"
+                f"<td><a href=\"https://github.com/{html.escape(row['repository'])}/actions/runs/{html.escape(row['run_id'])}\">{html.escape(row['run_id'])}</a></td>"
+                f"<td><a href=\"{html.escape(row['compare_href'], quote=True)}\">report</a></td>"
                 f"<td><a href=\"{html.escape(row['lcov_href'], quote=True)}\">lcov</a></td>"
                 f"<td>{prev_link}</td>"
                 "</tr>"
