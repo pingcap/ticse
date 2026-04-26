@@ -69,3 +69,9 @@ jobs:
         with:
           name: coverage-report-${{ env.COVERAGE_SHORT_SHA }}-run-${{ github.run_id }}
           path: ${{ env.COVERAGE_STAGE_DIR }}
+      - name: Upload Raw Coverage HTML Artifact
+        if: steps.check-duplicate.outputs.run != 'false'
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-html-${{ env.COVERAGE_SHORT_SHA }}-run-${{ github.run_id }}
+          path: ${{ env.COVERAGE_OUTPUT_DIR }}

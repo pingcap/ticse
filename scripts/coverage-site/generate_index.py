@@ -78,6 +78,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--manifest-root", required=True)
     parser.add_argument("--report-base-path", default="/storage/reports")
     parser.add_argument("--site-title", default="Cloud Storage Engine Coverage History")
+    parser.add_argument("--github-base-url", default="https://github.com")
     return parser.parse_args()
 
 
@@ -168,7 +169,7 @@ def build_rows(runs: list[CoverageRun], report_base_path: str) -> tuple[list[dic
     return rows, latest_href
 
 
-def render_html(title: str, rows: list[dict[str, Any]], latest_href: str) -> str:
+def render_html(title: str, rows: list[dict[str, Any]], latest_href: str, github_base_url: str) -> str:
     escaped_title = html.escape(title)
     if not rows:
         body = "<p>No coverage reports have been synced yet.</p>"
@@ -185,7 +186,7 @@ def render_html(title: str, rows: list[dict[str, Any]], latest_href: str) -> str
                 f"<td>{row['line_rate']:.2f}% ({row['line_hit']}/{row['line_found']})</td>"
                 f"<td>{row['function_rate']:.2f}% ({row['function_hit']}/{row['function_found']})</td>"
                 f"<td>{delta_text}</td>"
-                f"<td><a href=\"https://github.com/{html.escape(row['repository'])}/actions/runs/{html.escape(row['run_id'])}\">{html.escape(row['run_id'])}</a></td>"
+                f"<td><a href=\"{html.escape(github_base_url)}/{html.escape(row['repository'])}/actions/runs/{html.escape(row['run_id'])}\">{html.escape(row['run_id'])}</a></td>"
                 f"<td><a href=\"{html.escape(row['compare_href'], quote=True)}\">report</a></td>"
                 f"<td><a href=\"{html.escape(row['lcov_href'], quote=True)}\">lcov</a></td>"
                 "</tr>"
@@ -239,7 +240,7 @@ def main() -> None:
         encoding="utf-8",
     )
     site_root.joinpath("index.html").write_text(
-        render_html(args.site_title, rows, latest_href),
+        render_html(args.site_title, rows, latest_href, args.github_base_url),
         encoding="utf-8",
     )
     write_latest_redirect(site_root, latest_href)

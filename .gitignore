@@ -48,7 +48,7 @@ core.*
 .codex/
 
 # Coverage directory
-coverage/
+/coverage/
 !scripts/coverage/
 !scripts/coverage/**
 scripts/coverage-site/.env

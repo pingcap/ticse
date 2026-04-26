@@ -11,13 +11,21 @@ if [[ "${GITHUB_EVENT_NAME}" != "schedule" ]]; then
     exit 0
 fi
 
-if aws s3api head-object \
+set +e
+head_object_result=$(aws s3api head-object \
     --bucket "${COVERAGE_BUCKET}" \
     --key "${COVERAGE_MANIFEST_KEY}" \
     --endpoint-url "${MINIO_ENDPOINT}" \
-    >/dev/null 2>&1; then
+    2>&1)
+head_object_exit=$?
+set -e
+
+if [[ ${head_object_exit} -eq 0 ]]; then
     echo "run=false" >> "$GITHUB_OUTPUT"
     echo "Coverage manifest ${COVERAGE_MANIFEST_KEY} already exists. Skipping scheduled run."
-else
+elif echo "${head_object_result}" | grep -qiE "NoSuchKey|404|Not Found"; then
     echo "run=true" >> "$GITHUB_OUTPUT"
+else
+    echo "Error checking manifest existence: ${head_object_result}" >&2
+    exit 1
 fi

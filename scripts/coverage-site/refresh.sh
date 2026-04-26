@@ -91,15 +91,6 @@ extract_report() {
         rm -rf -- "${old_report_dir}"
     fi
 
-    if [[ -f "${report_dir}/html/index.html" ]]; then
-        (
-            shopt -s dotglob nullglob
-            for extracted_path in "${report_dir}/html"/*; do
-                mv "${extracted_path}" "${report_dir}/"
-            done
-        )
-        rmdir "${report_dir}/html"
-    fi
     chmod -R a+rX "${report_dir}"
 }
 
