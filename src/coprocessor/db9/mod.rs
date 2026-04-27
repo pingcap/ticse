@@ -1432,6 +1432,115 @@ fn response_size_tracker_incrementally_accounts_for_warnings() {
 }
 
 #[cfg(test)]
+fn test_db9_grouped_count_request() -> Db9DagRequest {
+    let mut request = Db9DagRequest::default();
+    let mut aggregate = kvproto::db9_coprocessor::Db9AggregatePlan::default();
+    aggregate.set_mode(Db9AggregateMode::Db9AggregateModePartialOnly);
+    aggregate
+        .mut_group_keys()
+        .push(test_db9_column_expr(0, Db9TypeKind::Db9TypeKindInt64));
+
+    let mut spec = kvproto::db9_coprocessor::Db9AggregateSpec::default();
+    spec.set_function_name("COUNT".to_owned());
+    spec.mut_partial_state_types()
+        .push(test_db9_type(Db9TypeKind::Db9TypeKindInt64));
+    aggregate.mut_aggregates().push(spec);
+
+    request.set_aggregate(aggregate);
+    request
+}
+
+#[cfg(test)]
+#[test]
+fn grouped_partial_aggregate_size_tracker_counts_rows_before_serialization() {
+    let request = test_db9_grouped_count_request();
+    let response = Db9SelectResponse::default();
+    let response_size_tracker = Db9ResponseSizeTracker::with_response_metadata(&response);
+    let mut grouped_size_tracker = GroupedPartialAggregateSizeTracker::default();
+    let mut group_state = PartialAggregateGroupState::new(
+        request.get_aggregate().get_aggregates(),
+        vec![StoredValue::Int64(7)],
+    )
+    .unwrap();
+    group_state.states = vec![PartialAggregateState::Count(3)];
+
+    grouped_size_tracker
+        .refresh_group(&request, &mut group_state)
+        .unwrap();
+
+    assert!(group_state.estimated_row_size > 0);
+    assert_eq!(
+        grouped_size_tracker.total_size(&response_size_tracker, &response),
+        response_size_tracker
+            .total_size(&response)
+            .saturating_add(group_state.estimated_row_size)
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn grouped_partial_aggregate_size_tracker_replaces_prior_estimate_for_existing_group() {
+    let request = test_db9_grouped_count_request();
+    let response = Db9SelectResponse::default();
+    let response_size_tracker = Db9ResponseSizeTracker::with_response_metadata(&response);
+    let mut grouped_size_tracker = GroupedPartialAggregateSizeTracker::default();
+    let mut group_state = PartialAggregateGroupState::new(
+        request.get_aggregate().get_aggregates(),
+        vec![StoredValue::Int64(7)],
+    )
+    .unwrap();
+
+    group_state.states = vec![PartialAggregateState::Count(1)];
+    grouped_size_tracker
+        .refresh_group(&request, &mut group_state)
+        .unwrap();
+
+    group_state.states = vec![PartialAggregateState::Count(i64::MAX)];
+    grouped_size_tracker
+        .refresh_group(&request, &mut group_state)
+        .unwrap();
+
+    assert_eq!(
+        grouped_size_tracker.estimated_rows_size,
+        group_state.estimated_row_size
+    );
+    assert_eq!(
+        grouped_size_tracker.total_size(&response_size_tracker, &response),
+        response_size_tracker
+            .total_size(&response)
+            .saturating_add(group_state.estimated_row_size)
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn grouped_partial_aggregate_early_size_guard_uses_existing_error_contract() {
+    let request = test_db9_grouped_count_request();
+    let response = Db9SelectResponse::default();
+    let response_size_tracker = Db9ResponseSizeTracker::with_response_metadata(&response);
+    let mut grouped_size_tracker = GroupedPartialAggregateSizeTracker::default();
+    let mut group_state = PartialAggregateGroupState::new(
+        request.get_aggregate().get_aggregates(),
+        vec![StoredValue::Int64(7)],
+    )
+    .unwrap();
+    group_state.states = vec![PartialAggregateState::Count(3)];
+    grouped_size_tracker
+        .refresh_group(&request, &mut group_state)
+        .unwrap();
+
+    let response_size = grouped_size_tracker.total_size(&response_size_tracker, &response);
+    let err = ensure_db9_response_size_within_limit(response_size, response_size.saturating_sub(1))
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("exceeds coprocessor max_resp_size"),
+        "unexpected error: {}",
+        err
+    );
+}
+
+#[cfg(test)]
 fn test_db9_type(kind: Db9TypeKind) -> Db9Type {
     let mut data_type = Db9Type::default();
     data_type.set_kind(kind);
@@ -4579,6 +4688,7 @@ impl PartialAggregateState {
 struct PartialAggregateGroupState {
     group_values: Vec<StoredValue>,
     states: Vec<PartialAggregateState>,
+    estimated_row_size: u64,
 }
 
 impl PartialAggregateGroupState {
@@ -4592,6 +4702,7 @@ impl PartialAggregateGroupState {
                 .iter()
                 .map(PartialAggregateState::new)
                 .collect::<Result<Vec<_>>>()?,
+            estimated_row_size: 0,
         })
     }
 }
@@ -4659,6 +4770,51 @@ fn encode_partial_aggregate_group_row(
         })
         .collect::<Vec<_>>();
     encode_projected_row(&named_exprs, values)
+}
+
+fn partial_aggregate_group_row_field_size(
+    request: &Db9DagRequest,
+    group_values: &[StoredValue],
+    states: &[PartialAggregateState],
+) -> Result<u64> {
+    let row = encode_partial_aggregate_group_row(request, group_values, states.to_vec())?;
+    Ok(db9_length_delimited_field_size(row.compute_size()))
+}
+
+#[derive(Default)]
+struct GroupedPartialAggregateSizeTracker {
+    estimated_rows_size: u64,
+}
+
+impl GroupedPartialAggregateSizeTracker {
+    fn refresh_group(
+        &mut self,
+        request: &Db9DagRequest,
+        group_state: &mut PartialAggregateGroupState,
+    ) -> Result<()> {
+        let previous = group_state.estimated_row_size;
+        let current = partial_aggregate_group_row_field_size(
+            request,
+            &group_state.group_values,
+            &group_state.states,
+        )?;
+        group_state.estimated_row_size = current;
+        self.estimated_rows_size = self
+            .estimated_rows_size
+            .saturating_sub(previous)
+            .saturating_add(current);
+        Ok(())
+    }
+
+    fn total_size(
+        &self,
+        response_size_tracker: &Db9ResponseSizeTracker,
+        response: &Db9SelectResponse,
+    ) -> u64 {
+        response_size_tracker
+            .total_size(response)
+            .saturating_add(self.estimated_rows_size)
+    }
 }
 
 fn resolve_column_ref(
@@ -6347,6 +6503,16 @@ fn db9_stats_field_size(stats: &kvproto::db9_coprocessor::Db9ExecStats) -> u64 {
     }
 }
 
+fn ensure_db9_response_size_within_limit(response_size: u64, max_resp_size: u64) -> Result<()> {
+    if response_size > max_resp_size {
+        return Err(Error::Other(format!(
+            "DB9 response size {} exceeds coprocessor max_resp_size {}",
+            response_size, max_resp_size,
+        )));
+    }
+    Ok(())
+}
+
 #[async_trait]
 impl<S: Snapshot, A> RequestHandler for Db9DagHandler<S, A>
 where
@@ -6485,12 +6651,7 @@ where
             self.apply_exec_stats(&out);
             apply_scan_limiter(self.scan_limiter.clone(), batch_bytes).await?;
             let response_size = response_size_tracker.total_size(&out);
-            if response_size > self.max_resp_size {
-                return Err(Error::Other(format!(
-                    "DB9 response size {} exceeds coprocessor max_resp_size {}",
-                    response_size, self.max_resp_size,
-                )));
-            }
+            ensure_db9_response_size_within_limit(response_size, self.max_resp_size)?;
         }
 
         let data = out
@@ -6516,6 +6677,7 @@ where
             None
         };
         let mut groups: HashMap<Vec<u8>, PartialAggregateGroupState> = HashMap::new();
+        let mut grouped_size_tracker = GroupedPartialAggregateSizeTracker::default();
         let mut out = Db9SelectResponse::default();
         let mut response_size_tracker = Db9ResponseSizeTracker::with_response_metadata(&out);
         let uses_index_row_fetch = self.uses_index_row_fetch();
@@ -6591,8 +6753,11 @@ where
                 for (state, spec) in group_state.states.iter_mut().zip(aggregate_specs.iter()) {
                     state.update(spec, self.req.get_table(), &row)?;
                 }
+                grouped_size_tracker.refresh_group(&self.req, group_state)?;
             }
             apply_scan_limiter(self.scan_limiter.clone(), batch_bytes).await?;
+            let response_size = grouped_size_tracker.total_size(&response_size_tracker, &out);
+            ensure_db9_response_size_within_limit(response_size, self.max_resp_size)?;
         }
 
         if let Some(states) = states {
@@ -6603,12 +6768,7 @@ where
             stats.set_returned_rows(stats.get_returned_rows() + 1);
             self.apply_exec_stats(&out);
             let response_size = response_size_tracker.total_size(&out);
-            if response_size > self.max_resp_size {
-                return Err(Error::Other(format!(
-                    "DB9 response size {} exceeds coprocessor max_resp_size {}",
-                    response_size, self.max_resp_size,
-                )));
-            }
+            ensure_db9_response_size_within_limit(response_size, self.max_resp_size)?;
         } else {
             for group_state in groups.into_values() {
                 let row = encode_partial_aggregate_group_row(
@@ -6622,12 +6782,7 @@ where
                 stats.set_returned_rows(stats.get_returned_rows() + 1);
                 self.apply_exec_stats(&out);
                 let response_size = response_size_tracker.total_size(&out);
-                if response_size > self.max_resp_size {
-                    return Err(Error::Other(format!(
-                        "DB9 response size {} exceeds coprocessor max_resp_size {}",
-                        response_size, self.max_resp_size,
-                    )));
-                }
+                ensure_db9_response_size_within_limit(response_size, self.max_resp_size)?;
             }
         }
 
@@ -6635,12 +6790,7 @@ where
             self.apply_exec_stats(&out);
         } else {
             let response_size = response_size_tracker.total_size(&out);
-            if response_size > self.max_resp_size {
-                return Err(Error::Other(format!(
-                    "DB9 response size {} exceeds coprocessor max_resp_size {}",
-                    response_size, self.max_resp_size,
-                )));
-            }
+            ensure_db9_response_size_within_limit(response_size, self.max_resp_size)?;
         }
 
         let data = out
