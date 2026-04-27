@@ -165,7 +165,7 @@ impl Default for Config {
             rlog_cache_size_threshold: ReadableSize::kb(4),
             dfs_worker_memory_limit: AbsoluteOrPercentSize::Percent(10.0),
             write_throttle_duration: ReadableDuration::millis(10),
-            compact_wal_sync_concurrency: 2,
+            compact_wal_sync_concurrency: 8,
             rlog_file_size: ReadableSize::mb(256),
             compact_bytes_per_sec: ReadableSize::mb(200),
             enable_compact_rate_limiter: false,
@@ -181,6 +181,12 @@ impl Default for Config {
 
 impl Config {
     pub fn validate(&mut self, dir: &str) -> Result<(), String> {
+        if self.compact_wal_sync_concurrency == 0 {
+            return Err(
+                "rfengine compact_wal_sync_concurrency is invalid, it must be at least 1"
+                    .to_owned(),
+            );
+        }
         // make sure epoch_rotate_len is valid.
         if self.epoch_rotate_len < MIN_EPOCH_ROTATE_LEN
             || self.epoch_rotate_len > MAX_EPOCH_ROTATE_LEN
@@ -272,7 +278,12 @@ mod tests {
         cfg.epoch_rotate_len = MAX_EPOCH_ROTATE_LEN + 1;
         assert!(cfg.validate(base_path.to_str().unwrap()).is_err());
 
-        // Test 4: Existing WAL files - should adjust epoch_rotate_len
+        // Test 4: Invalid compact_wal_sync_concurrency - zero
+        let mut cfg = Config::default();
+        cfg.compact_wal_sync_concurrency = 0;
+        assert!(cfg.validate(base_path.to_str().unwrap()).is_err());
+
+        // Test 5: Existing WAL files - should adjust epoch_rotate_len
         let existing_files_path = base_path.join("existing_files");
         std::fs::create_dir(&existing_files_path).unwrap();
         create_wal_files(&existing_files_path, 6);

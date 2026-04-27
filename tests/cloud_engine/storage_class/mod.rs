@@ -45,7 +45,6 @@ const FREQ_UPDATE_INTERVAL: Duration = Duration::from_secs(1);
 #[case(false)]
 #[case::partitioned(true)]
 fn test_storage_class_with_schema_manager(#[case] partitioned: bool) {
-    test_util::init_log_for_test();
     let node_id = alloc_node_id();
     let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test_storage_class_with_schema_manager");
     let security_config = new_security_config();
@@ -292,7 +291,6 @@ fn test_storage_class_with_schema_manager(#[case] partitioned: bool) {
 #[case(false)]
 #[case::partitioned(true)]
 fn test_region_split_and_merge_with_storage_class(#[case] partitioned: bool) {
-    test_util::init_log_for_test();
     let node_id = alloc_node_id();
     let (_temp_dir, mut oss, dfs_config) =
         prepare_dfs("test_region_split_and_merge_with_storage_class");

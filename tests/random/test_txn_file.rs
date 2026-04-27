@@ -22,6 +22,7 @@ pub(crate) fn spawn_txn_file_write(
     thread_idx: usize,
     mut client: ClusterClient,
     keyspace_manager: KeyspaceManager,
+    txn_file_pessimistic: bool,
     timeout: Duration,
 ) -> std::thread::JoinHandle<()> {
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -61,9 +62,10 @@ pub(crate) fn spawn_txn_file_write(
                 let put_kv = rng.gen_ratio(2, 3);
 
                 let start_ts = client.get_ts();
+                let is_pessimistic = txn_file_pessimistic && rng.gen_bool(0.5);
                 info!(
-                    "[{}] thread txn file write on keyspace {}, table {} start_ts {}, put_kv {}",
-                    thread_idx, keyspace_id, table_id, start_ts, put_kv
+                    "[{}] thread txn file write on keyspace {}, table {} start_ts {}, put_kv {}, is_pessimistic {}",
+                    thread_idx, keyspace_id, table_id, start_ts, put_kv, is_pessimistic
                 );
 
                 let gen_key = |i| {
@@ -84,7 +86,6 @@ pub(crate) fn spawn_txn_file_write(
                     .get_keyspace_ref_store(keyspace_id);
                 client.replace_ref_store(ref_store.clone());
                 let put_time = Instant::now();
-                let is_pessimistic = rng.gen_bool(0.5);
                 let commit_ts = if put_kv {
                     client
                         .try_put_kv_with_txn(
@@ -105,7 +106,7 @@ pub(crate) fn spawn_txn_file_write(
                         .unwrap()
                 } else {
                     client
-                        .try_del_kv(
+                        .try_del_keys_with_txn(
                             i..(i + 10),
                             gen_key,
                             MutateOptions {
@@ -116,6 +117,7 @@ pub(crate) fn spawn_txn_file_write(
                                 write_method: TxnWriteMethod::FileBased,
                                 ..Default::default()
                             },
+                            is_pessimistic,
                         )
                         .unwrap()
                 }

@@ -776,10 +776,14 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
         cmd.set_requests(vec![inner_req].into());
 
         let (cb, f) = paired_future_callback();
+        let trace_ctx = TraceContext::from_proto(
+            req.get_context().get_trace_id(),
+            req.get_context().get_trace_control_flags(),
+        );
 
         // We must deal with all requests which acquire read-quorum in raftstore-thread,
         // so just send it as an command.
-        self.ch.send_command(cmd, Callback::read(cb));
+        self.ch.send_command(cmd, trace_ctx, Callback::read(cb));
 
         let task = async move {
             let mut res = f.await?;
@@ -980,13 +984,14 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
     fn get_lock_wait_info(
         &mut self,
         ctx: RpcContext<'_>,
-        _request: GetLockWaitInfoRequest,
+        request: GetLockWaitInfoRequest,
         sink: UnarySink<GetLockWaitInfoResponse>,
     ) {
         let (cb, f) = paired_future_callback();
-        self.storage.dump_wait_for_entries(cb);
+        self.storage
+            .dump_wait_for_entries(request.get_context(), cb);
         let task = async move {
-            let res = f.await?;
+            let res = f.await??;
             let mut response = GetLockWaitInfoResponse::default();
             response.set_entries(RepeatedField::from_vec(res));
             sink.success(response).await?;

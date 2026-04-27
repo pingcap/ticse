@@ -29,7 +29,6 @@ use crate::{
 
 #[test]
 fn test_coprocessor() {
-    test_util::init_log_for_test();
     let node_id = alloc_node_id();
     let mut cluster = ServerCluster::new(vec![node_id], |_, conf| {
         conf.kvengine

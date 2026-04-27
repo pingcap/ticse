@@ -359,7 +359,6 @@ impl std::ops::DerefMut for RecordingClient {
 
 #[test]
 fn delta_scanner_multi_versions_same_key() {
-    test_util::init_log_for_test();
     let cluster = ServerCluster::new(alloc_node_id_vec(1), |_, conf| {
         conf.coprocessor.region_split_size = ReadableSize::gb(1);
     });
@@ -406,7 +405,6 @@ fn delta_scanner_multi_versions_same_key() {
 
 #[test]
 fn delta_scanner_versions_and_lock_on_same_key() {
-    test_util::init_log_for_test();
     let cluster = ServerCluster::new(alloc_node_id_vec(1), |_, conf| {
         conf.coprocessor.region_split_size = ReadableSize::gb(1);
     });
@@ -455,7 +453,6 @@ fn delta_scanner_versions_and_lock_on_same_key() {
 
 #[test]
 fn delta_scanner_mixed_keys_committed_and_uncommitted() {
-    test_util::init_log_for_test();
     let cluster = ServerCluster::new(alloc_node_id_vec(1), |_, conf| {
         conf.coprocessor.region_split_size = ReadableSize::gb(1);
     });
@@ -680,7 +677,6 @@ fn delta_scanner_randomized_writes_100000() {
 
 #[test]
 fn delta_scanner_filter_pessimistic_locks() {
-    test_util::init_log_for_test();
     let cluster = ServerCluster::new(alloc_node_id_vec(1), |_, conf| {
         conf.coprocessor.region_split_size = ReadableSize::gb(1);
     });
@@ -730,7 +726,6 @@ fn delta_scanner_filter_pessimistic_locks() {
 
 #[test]
 fn delta_scanner_filter_lock_type_locks() {
-    test_util::init_log_for_test();
     let cluster = ServerCluster::new(alloc_node_id_vec(1), |_, conf| {
         conf.coprocessor.region_split_size = ReadableSize::gb(1);
     });
