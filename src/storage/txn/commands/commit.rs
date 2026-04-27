@@ -139,7 +139,7 @@ impl Commit {
 #[cfg(test)]
 mod tests {
     use concurrency_manager::ConcurrencyManager;
-    use engine_traits::CF_LOCK;
+    use engine_traits::{CF_LOCK, CF_WRITE};
     use kvproto::kvrpcpb::{
         Context, ExtraOp, PrewriteRequestPessimisticAction::DoPessimisticCheck,
     };
@@ -258,6 +258,15 @@ mod tests {
         );
 
         assert_eq!(result.to_be_write.extra.req_type, ReqType::ResolveLock);
+        assert!(matches!(
+            result.to_be_write.modifies.first(),
+            Some(Modify::Put(cf, key, _))
+                if *cf == CF_WRITE && key == &Key::from_raw(k1).append_ts(20.into())
+        ));
+        assert!(matches!(
+            result.to_be_write.modifies.get(1),
+            Some(Modify::Delete(cf, key)) if *cf == CF_LOCK && key == &Key::from_raw(k1)
+        ));
         assert!(matches!(
             result.to_be_write.modifies.get(2),
             Some(Modify::Delete(cf, key)) if *cf == CF_LOCK && key == &Key::from_raw(k2)
