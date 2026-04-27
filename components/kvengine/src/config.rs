@@ -216,7 +216,11 @@ impl Default for Config {
             build_columnar: false,
             build_fts_index: false,
             read_columnar: false,
-            gc_lock_extra_cf: true,
+            // gc-lock-extra-cf is disabled by default since old versions of
+            // TiKV, such as release-nextgen-20251011, do not support GC
+            // lock & extra CF, and enabling it will cause compatibility issues
+            // during upgrading.
+            gc_lock_extra_cf: false,
             file_ttl: 1800, // 1800s, i.e., 30 minutes
         }
     }
