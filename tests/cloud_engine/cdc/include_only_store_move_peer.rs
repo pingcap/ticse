@@ -57,6 +57,37 @@ impl From<ShardStats> for StableShardStats {
     }
 }
 
+struct ReplicationWorkerGuard {
+    scheduler: ReplicationScheduler,
+    worker_handle: Option<thread::JoinHandle<()>>,
+}
+
+impl ReplicationWorkerGuard {
+    fn new(scheduler: ReplicationScheduler, worker_handle: thread::JoinHandle<()>) -> Self {
+        Self {
+            scheduler,
+            worker_handle: Some(worker_handle),
+        }
+    }
+
+    fn stop(&mut self) {
+        self.scheduler.schedule(CdcMsg::Stop);
+        if let Some(handle) = self.worker_handle.take() {
+            if let Err(err) = handle.join() {
+                if !thread::panicking() {
+                    std::panic::resume_unwind(err);
+                }
+            }
+        }
+    }
+}
+
+impl Drop for ReplicationWorkerGuard {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
 #[test]
 fn test_replication_worker_include_only_store_move_peer() {
     let (_tmp_dir, _oss, dfs_config) = prepare_dfs("test_replication_worker_include_only_store_");
@@ -176,18 +207,13 @@ fn test_replication_worker_include_only_store_move_peer() {
     .unwrap();
     let scheduler = worker.scheduler();
     let rep_kv = worker.test_kv_engine();
-    let worker_handle = thread::Builder::new()
-        .name("rep-worker-include-only".to_owned())
-        .spawn_wrapper(move || tikv_util::init_task_local_sync(|| worker.run()))
-        .unwrap();
-    tikv_util::defer!({
-        scheduler.schedule(CdcMsg::Stop);
-        if let Err(err) = worker_handle.join() {
-            if !thread::panicking() {
-                std::panic::resume_unwind(err);
-            }
-        }
-    });
+    let _worker_guard = ReplicationWorkerGuard::new(
+        scheduler.clone(),
+        thread::Builder::new()
+            .name("rep-worker-include-only".to_owned())
+            .spawn_wrapper(move || tikv_util::init_task_local_sync(|| worker.run()))
+            .unwrap(),
+    );
 
     assert_downstream_shards_absent(&rep_kv, &expected_region_ids_a);
     wait_keyspace_shard_metas_ready(&scheduler, keyspace_a_id, &expected_versions_a);
@@ -198,6 +224,9 @@ fn test_replication_worker_include_only_store_move_peer() {
     );
     add_keyspace_via_scheduler(&scheduler, keyspace_a_id, &keyspace_a_svc);
     wait_worker_store_registered(&keyspace_a_svc, worker_cfg.merged_engine.merged_store_id);
+    assert_region_persist_progress_eventually_matches_upstream_truncated_index(
+        &cluster, &scheduler, &regions_a,
+    );
     assert_shard_stats_eventually_match(&cluster, &rep_kv, &regions_a);
 
     let (keyspace_b_id, table_b_id) =
@@ -231,10 +260,13 @@ fn test_replication_worker_include_only_store_move_peer() {
     let keyspace_b_svc = KeyspaceTestService::new(
         keyspace_b_id,
         worker_cfg.merged_engine.merged_store_id,
-        worker_cfg.advertise_addr,
+        worker_cfg.advertise_addr.clone(),
     );
     add_keyspace_via_scheduler(&scheduler, keyspace_b_id, &keyspace_b_svc);
     wait_worker_store_registered(&keyspace_b_svc, worker_cfg.merged_engine.merged_store_id);
+    assert_region_persist_progress_eventually_matches_upstream_truncated_index(
+        &cluster, &scheduler, &regions_b,
+    );
     assert_shard_stats_eventually_match(&cluster, &rep_kv, &regions_b);
 
     let _keep_keyspace_a_service_alive = keyspace_a_svc;
@@ -442,6 +474,18 @@ fn wait_keyspace_shard_metas_ready(
     );
 }
 
+fn load_region_data_persisted_log_index_via_scheduler(
+    scheduler: &ReplicationScheduler,
+    region_id: u64,
+) -> std::result::Result<u64, String> {
+    let (cb, rx) = tikv_util::mpsc::paired_callback();
+    scheduler.schedule(CdcMsg::LoadRegionShardMeta { region_id, cb });
+    rx.recv()
+        .map_err(|_| format!("load region {} shard meta canceled", region_id))?
+        .map(|meta| meta.data_persisted_log_index())
+        .map_err(|err| format!("load region {} shard meta failed: {:?}", region_id, err))
+}
+
 fn add_keyspace_via_scheduler(
     scheduler: &ReplicationScheduler,
     keyspace_id: u32,
@@ -479,6 +523,86 @@ fn wait_worker_store_registered(keyspace_svc: &KeyspaceTestService, merged_store
                 merged_store_id
             )
         },
+    );
+}
+
+fn collect_upstream_leader_truncated_indexes(
+    cluster: &ServerCluster,
+    regions: &[RawRegion],
+) -> std::result::Result<BTreeMap<u64, u64>, String> {
+    let pd_client = cluster.get_pd_client();
+    let mut truncated_indexes = BTreeMap::new();
+    for region in regions {
+        let (_, leader) = block_on(pd_client.get_region_leader_by_id(region.id))
+            .map_err(|err| format!("get region {} leader failed: {:?}", region.id, err))?
+            .ok_or_else(|| format!("region {} missing leader", region.id))?;
+        let leader_store_id = leader.get_store_id();
+        let Some(node_id) = cluster.get_server_node_id(leader_store_id) else {
+            return Err(format!(
+                "leader store {} for region {} is not running",
+                leader_store_id, region.id
+            ));
+        };
+        let rfengine = cluster.get_rfengine(node_id);
+        let peer_id = rfengine
+            .get_region_peer_map()
+            .get(&region.id)
+            .copied()
+            .ok_or_else(|| {
+                format!(
+                    "peer {} not found in leader store {} region-peer map",
+                    region.id, leader_store_id
+                )
+            })?;
+        let truncated_index = rfengine.get_truncated_index(peer_id).ok_or_else(|| {
+            format!(
+                "truncated index missing for region {} peer {} on leader store {}",
+                region.id, peer_id, leader_store_id
+            )
+        })?;
+        truncated_indexes.insert(region.id, truncated_index);
+    }
+    Ok(truncated_indexes)
+}
+
+fn collect_downstream_data_persisted_log_indexes(
+    scheduler: &ReplicationScheduler,
+    region_ids: &BTreeSet<u64>,
+) -> std::result::Result<BTreeMap<u64, u64>, String> {
+    let mut persisted_indexes = BTreeMap::new();
+    for &region_id in region_ids {
+        persisted_indexes.insert(
+            region_id,
+            load_region_data_persisted_log_index_via_scheduler(scheduler, region_id)?,
+        );
+    }
+    Ok(persisted_indexes)
+}
+
+fn assert_region_persist_progress_eventually_matches_upstream_truncated_index(
+    cluster: &ServerCluster,
+    scheduler: &ReplicationScheduler,
+    regions: &[RawRegion],
+) {
+    let expected_region_ids = regions
+        .iter()
+        .map(|region| region.id)
+        .collect::<BTreeSet<_>>();
+    must_wait_result(
+        || {
+            let upstream = collect_upstream_leader_truncated_indexes(cluster, regions)?;
+            let downstream =
+                collect_downstream_data_persisted_log_indexes(scheduler, &expected_region_ids)?;
+            if upstream != downstream {
+                return Err(format!(
+                    "persist progress mismatch, upstream truncated indexes: {:?}, downstream persisted indexes: {:?}",
+                    upstream, downstream,
+                ));
+            }
+            Ok(())
+        },
+        WAIT_SECS,
+        || "wait downstream persist progress to match upstream truncated indexes".to_owned(),
     );
 }
 
