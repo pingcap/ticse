@@ -580,6 +580,15 @@ make_static_metric! {
     pub struct MetaPackActionCounterVec: IntCounter {
         "metric" => MetaPackActionMetric,
     }
+
+    pub label_enum CompressionType {
+        lz4,
+        zstd,
+    }
+
+    pub struct CompressionCounterVec: IntCounter {
+        "type" => CompressionType,
+    }
 }
 
 lazy_static! {
@@ -601,6 +610,39 @@ lazy_static! {
     pub static ref META_PACKER_METAS_COUNT: IntGauge = register_int_gauge!(
         "kv_engine_meta_packer_metas_count",
         "Number of metas in meta packer",
+    )
+    .unwrap();
+
+    // Compression metrics
+    pub static ref ENGINE_COMPRESSION_OPERATIONS: CompressionCounterVec = register_static_int_counter_vec!(
+        CompressionCounterVec,
+        "kv_engine_compression_operations_total",
+        "Total number of compression operations",
+        &["type"]
+    )
+    .unwrap();
+
+    pub static ref ENGINE_COMPRESSION_INPUT_BYTES: CompressionCounterVec = register_static_int_counter_vec!(
+        CompressionCounterVec,
+        "kv_engine_compression_input_bytes_total",
+        "Total input bytes for compression operations",
+        &["type"]
+    )
+    .unwrap();
+
+    pub static ref ENGINE_COMPRESSION_OUTPUT_BYTES: CompressionCounterVec = register_static_int_counter_vec!(
+        CompressionCounterVec,
+        "kv_engine_compression_output_bytes_total",
+        "Total output bytes for compression operations",
+        &["type"]
+    )
+    .unwrap();
+
+    pub static ref ENGINE_COMPRESSION_DURATION: HistogramVec = register_histogram_vec!(
+        "kv_engine_compression_duration_seconds",
+        "Bucketed histogram of compression duration",
+        &["type"],
+        exponential_buckets(0.00005, 1.8, 26).unwrap()
     )
     .unwrap();
 }

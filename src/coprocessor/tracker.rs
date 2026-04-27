@@ -12,7 +12,16 @@ use tipb::ResourceGroupTag;
 use txn_types::Key;
 
 use super::metrics::*;
-use crate::{coprocessor::*, storage::Statistics};
+use crate::{
+    coprocessor::*,
+    storage::{
+        Statistics,
+        metrics::{
+            collect_request_source_scan_details, collect_request_source_scan_kv_bytes,
+            collect_request_source_tracker_metrics,
+        },
+    },
+};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum TrackerState {
@@ -213,6 +222,11 @@ impl<E: Engine> Tracker<E> {
         }
     }
 
+    #[inline]
+    pub fn req_tag_str(&self) -> &'static str {
+        self.req_tag.get_str()
+    }
+
     fn exec_details(
         &self,
         process_time: Duration,
@@ -368,6 +382,30 @@ impl<E: Engine> Tracker<E> {
             .get(self.req_tag)
             .processed_keys
             .observe(total_storage_stats.write.processed_keys as f64);
+        let request_source = self.req_ctx.context.get_request_source();
+        COPR_REQUEST_SOURCE_SCAN_KEYS
+            .with_label_values(&[request_source, self.req_tag.get_str(), "total"])
+            .inc_by(total_storage_stats.write.total_op_count() as u64);
+        COPR_REQUEST_SOURCE_SCAN_KEYS
+            .with_label_values(&[request_source, self.req_tag.get_str(), "processed_keys"])
+            .inc_by(total_storage_stats.write.processed_keys as u64);
+        collect_request_source_scan_details(
+            request_source,
+            self.req_tag.get_str(),
+            &total_storage_stats,
+        );
+        collect_request_source_scan_kv_bytes(
+            request_source,
+            self.req_tag.get_str(),
+            &total_storage_stats,
+        );
+        with_tls_tracker(|tracker| {
+            collect_request_source_tracker_metrics(
+                request_source,
+                self.req_tag.get_str(),
+                &tracker.metrics,
+            );
+        });
 
         tls_collect_scan_details(self.req_tag, &total_storage_stats);
 

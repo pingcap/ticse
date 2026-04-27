@@ -1,8 +1,10 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::convert::TryFrom;
+use std::time::Instant;
 
 use crate::table::{Error, Result};
+use crate::metrics;
 
 pub(crate) fn lz4_compress_bound_checked(src_len: usize) -> Result<i32> {
     let src_len_i32 = i32::try_from(src_len).map_err(|_| Error::Lz4CompressBoundFailed {
@@ -38,6 +40,9 @@ pub(crate) fn lz4_compress_append(src: &[u8], dst: &mut Vec<u8>) -> Result<()> {
     // Safe because `lz4_compress_bound_checked` already verified `src_len <=
     // i32::MAX`.
     let src_len_i32 = src_len as i32;
+    
+    // Record compression metrics
+    let start = Instant::now();
 
     unsafe {
         let dst_off = dst.len();
@@ -50,6 +55,14 @@ pub(crate) fn lz4_compress_append(src: &[u8], dst: &mut Vec<u8>) -> Result<()> {
             compress_bound,
         )?;
         dst.set_len(dst_off + size);
+        
+        // Update compression metrics
+        metrics::ENGINE_COMPRESSION_OPERATIONS.lz4.inc();
+        metrics::ENGINE_COMPRESSION_INPUT_BYTES.lz4.inc_by(src_len as u64);
+        metrics::ENGINE_COMPRESSION_OUTPUT_BYTES.lz4.inc_by(size as u64);
+        metrics::ENGINE_COMPRESSION_DURATION
+            .with_label_values(&["lz4"])
+            .observe(metrics::elapsed_secs(start));
     }
     Ok(())
 }
@@ -97,6 +110,10 @@ pub(crate) fn zstd_compress_append(
 ) -> Result<()> {
     let src_len = src.len();
     let compress_bound = zstd_compress_bound_checked(src_len)?;
+    
+    // Record compression metrics
+    let start = Instant::now();
+    
     unsafe {
         let dst_off = dst.len();
         dst.reserve(compress_bound);
@@ -109,6 +126,14 @@ pub(crate) fn zstd_compress_append(
             compression_lvl as libc::c_int,
         )?;
         dst.set_len(dst_off + size);
+        
+        // Update compression metrics
+        metrics::ENGINE_COMPRESSION_OPERATIONS.zstd.inc();
+        metrics::ENGINE_COMPRESSION_INPUT_BYTES.zstd.inc_by(src_len as u64);
+        metrics::ENGINE_COMPRESSION_OUTPUT_BYTES.zstd.inc_by(size as u64);
+        metrics::ENGINE_COMPRESSION_DURATION
+            .with_label_values(&["zstd"])
+            .observe(metrics::elapsed_secs(start));
     }
     Ok(())
 }

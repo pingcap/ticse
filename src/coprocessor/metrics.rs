@@ -146,6 +146,18 @@ lazy_static! {
     .unwrap();
     pub static ref COPR_SCAN_KEYS_STATIC: CoprScanKeysHistogram =
         auto_flush_from!(COPR_SCAN_KEYS, CoprScanKeysHistogram);
+    pub static ref COPR_REQUEST_SOURCE_SCAN_KEYS: IntCounterVec = register_int_counter_vec!(
+        "tikv_request_source_scan_keys_total",
+        "Total coprocessor scan keys by request source",
+        &["source", "req", "kind"]
+    )
+    .unwrap();
+    pub static ref COPR_REQUEST_SOURCE_SCAN_DETAILS: IntCounterVec = register_int_counter_vec!(
+        "tikv_request_source_scan_details_total",
+        "Total coprocessor scan details by request source",
+        &["source", "req", "cf", "tag"]
+    )
+    .unwrap();
     pub static ref COPR_SCAN_DETAILS: IntCounterVec = register_int_counter_vec!(
         "tikv_coprocessor_scan_details",
         "Bucketed counter of coprocessor scan details for each CF",
@@ -163,6 +175,12 @@ lazy_static! {
     pub static ref COPR_RESP_SIZE: IntCounter = register_int_counter!(
         "tikv_coprocessor_response_bytes",
         "Total bytes of response body"
+    )
+    .unwrap();
+    pub static ref COPR_REQUEST_SOURCE_RESP_BYTES: IntCounterVec = register_int_counter_vec!(
+        "tikv_request_source_response_bytes_total",
+        "Total coprocessor response bytes by request source",
+        &["source", "req"]
     )
     .unwrap();
     pub static ref COPR_ACQUIRE_SEMAPHORE_TYPE: CoprAcquireSemaphoreTypeCounterVec =

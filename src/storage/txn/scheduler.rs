@@ -216,6 +216,7 @@ struct TaskContext {
     write_bytes: usize,
     keyspace_id: u32,
     tag: CommandKind,
+    source: String,
     // How long it waits on latches.
     // latch_timer: Option<Instant>,
     latch_timer: Instant,
@@ -245,6 +246,7 @@ impl TaskContext {
         } else {
             0
         };
+        let source = task.cmd.ctx().get_request_source().to_owned();
 
         TaskContext {
             task: Some(task),
@@ -256,6 +258,7 @@ impl TaskContext {
             write_bytes,
             keyspace_id,
             tag,
+            source,
             latch_timer: Instant::now(),
             _cmd_timer: CmdTimer {
                 tag,
@@ -1177,6 +1180,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         cid: u64,
         pr: Option<ProcessResult>,
         result: EngineResult<()>,
+        rows: usize,
         lock_guards: Vec<KeyHandleGuard>,
         pipelined: bool,
         async_apply_prewrite: bool,
@@ -1217,6 +1221,14 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         }
 
         let tctx = self.inner.dequeue_task_context(cid);
+        if result.is_ok() {
+            REQUEST_SOURCE_WRITE_KEYS
+                .with_label_values(&[tctx.source.as_str(), tag.get_str()])
+                .inc_by(rows as u64);
+            REQUEST_SOURCE_WRITE_BYTES
+                .with_label_values(&[tctx.source.as_str(), tag.get_str()])
+                .inc_by(tctx.write_bytes as u64);
+        }
 
         let mut do_wake_up = !tctx.woken_up_resumable_lock_requests.is_empty();
         // If pipelined pessimistic lock or async apply prewrite takes effect, it's not
@@ -1423,11 +1435,9 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                         async move {
                             let res = f.await;
                             if let Some(resumable_lock_wait_entry) = res {
-                                self2.schedule_awakened_pessimistic_locks(
-                                    None,
-                                    None,
-                                    smallvec![resumable_lock_wait_entry],
-                                );
+                                self2.schedule_awakened_pessimistic_locks(None, None, smallvec![
+                                    resumable_lock_wait_entry
+                                ]);
                             }
                         },
                         0,
@@ -1497,6 +1507,8 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             }
 
             fail_point!("scheduler_process");
+            let request_source = task.cmd.ctx().get_request_source().to_owned();
+            let tracker_token = task.tracker;
             if !is_resumed_pessimistic_lock {
                 GLOBAL_TRACKERS.with_tracker(task.tracker, |tracker| {
                     record_network_in_bytes(tracker.metrics.grpc_req_size);
@@ -1511,6 +1523,15 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                 }
                 self.process_write(snapshot, task, &mut statistics).await;
             };
+            collect_request_source_scan_details(&request_source, tag.get_str(), &statistics);
+            collect_request_source_scan_kv_bytes(&request_source, tag.get_str(), &statistics);
+            GLOBAL_TRACKERS.with_tracker(tracker_token, |tracker| {
+                collect_request_source_tracker_metrics(
+                    &tracker.req_info.request_source,
+                    tag.get_str(),
+                    &tracker.metrics,
+                );
+            });
             tls_collect_scan_details(tag.get_str(), &statistics);
             let elapsed = timer.saturating_elapsed();
             slow_log!(
@@ -1687,6 +1708,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                 cid,
                 pr,
                 Ok(()),
+                rows,
                 lock_guards,
                 false,
                 false,
@@ -1713,10 +1735,8 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                     // Probe hook for old_value testing (always compiled for test package)
                     if tikv_kv::PROBE_OLD_VALUES_IN_TEST.load(std::sync::atomic::Ordering::Relaxed)
                     {
-                        tikv_kv::populate_old_values_probe_cache(
-                            &to_be_write.extra.old_values,
-                            &[],
-                        );
+                        tikv_kv::populate_old_values_probe_cache(&to_be_write.extra.old_values, &[
+                        ]);
                     }
 
                     engine.schedule_txn_extra(to_be_write.extra);
@@ -1726,6 +1746,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                 cid,
                 pr,
                 Ok(()),
+                rows,
                 lock_guards,
                 false,
                 false,
@@ -1897,10 +1918,8 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                     // Probe hook for old_value testing (always compiled for test package)
                     if tikv_kv::PROBE_OLD_VALUES_IN_TEST.load(std::sync::atomic::Ordering::Relaxed)
                     {
-                        tikv_kv::populate_old_values_probe_cache(
-                            &to_be_write.extra.old_values,
-                            &[],
-                        );
+                        tikv_kv::populate_old_values_probe_cache(&to_be_write.extra.old_values, &[
+                        ]);
                     }
                     e.async_write(
                         &ctx,
@@ -1969,6 +1988,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                         cid,
                         pr,
                         res,
+                        rows,
                         lock_guards,
                         pipelined,
                         is_async_apply_prewrite,
