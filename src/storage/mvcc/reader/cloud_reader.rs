@@ -140,7 +140,13 @@ impl CloudReader {
             (Some(full_um), Some(pruned_um))
                 if full_um.is_rollback() != pruned_um.is_rollback() =>
             {
-                Some(pruned_um)
+                panic!(
+                    "EXTRA_CF both-mode mismatch ({strategy}): legacy rollback flag {} != pruned rollback flag {}; legacy={:?}, pruned={:?}",
+                    full_um.is_rollback(),
+                    pruned_um.is_rollback(),
+                    full_um,
+                    pruned_um,
+                );
             }
             (Some(full_um), Some(pruned_um)) => {
                 if full_um.start_ts != pruned_um.start_ts
@@ -1025,4 +1031,21 @@ pub fn parse_write(user_meta: &UserMeta, value: &[u8]) -> (TimeStamp, Write) {
         TimeStamp::new(commit_ts),
         Write::new(write_type, TimeStamp::new(user_meta.start_ts), short_value),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use kvengine::UserMeta;
+
+    use super::CloudReader;
+
+    #[test]
+    #[should_panic(expected = "legacy rollback flag true != pruned rollback flag false")]
+    fn test_both_mode_compare_panics_on_rollback_kind_mismatch() {
+        CloudReader::compare_both_mode_results(
+            "unit_test",
+            Some(UserMeta::new(10, 0)),
+            Some(UserMeta::new(11, 12)),
+        );
+    }
 }
