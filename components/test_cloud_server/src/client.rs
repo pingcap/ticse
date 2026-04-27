@@ -17,7 +17,7 @@ use std::{
 };
 
 use api_version::{
-    ApiV2, KeyMode, KvFormat,
+    ActiveLayout, ApiV2, KeyMode, KvFormat,
     api_v2::{self, TXN_KEY_PREFIX},
 };
 use bstr::ByteSlice;
@@ -154,12 +154,16 @@ impl RefStore {
 
     pub fn rewrite_keyspace_prefix(&mut self, target_keyspace_id: u32) {
         let old_ref_store = std::mem::take(&mut self.0);
-        let target_prefix = ApiV2::get_txn_keyspace_prefix(target_keyspace_id);
+        let target_prefix = ActiveLayout::encode_prefix(
+            TXN_KEY_PREFIX,
+            api_version::KeyspaceIdentity::from_keyspace_id(target_keyspace_id)
+                .expect("keyspace id must fit in 24 bits"),
+        );
         let inner = old_ref_store
             .into_iter()
             .map(|(mut k, v)| {
-                assert_eq!(ApiV2::parse_key_mode(&k), api_version::KeyMode::Txn);
-                k[0..api_v2::KEYSPACE_PREFIX_LEN].copy_from_slice(&target_prefix);
+                assert!(ActiveLayout::is_txn_key(&k));
+                k[0..ActiveLayout::PREFIX_LEN].copy_from_slice(&target_prefix);
                 (k, v)
             })
             .collect::<HashMap<_, _>>();
@@ -2019,7 +2023,10 @@ impl ClusterClient {
 
     pub fn split_keyspace(&mut self, keyspace_id: u32) {
         let mut keys = vec![];
-        let (start, end) = ApiV2::get_keyspace_range_by_id(keyspace_id);
+        let (start, end) = ActiveLayout::keyspace_range(
+            api_version::KeyspaceIdentity::from_keyspace_id(keyspace_id)
+                .expect("keyspace id must fit in 24 bits"),
+        );
         if !start.is_empty() {
             keys.push(encode_bytes(&start));
         }
@@ -2034,7 +2041,10 @@ impl ClusterClient {
     pub fn split_keyspaces(&mut self, keyspace_ids: impl IntoIterator<Item = u32>) {
         let mut keys = vec![];
         for keyspace_id in keyspace_ids {
-            let (start, end) = ApiV2::get_keyspace_range_by_id(keyspace_id);
+            let (start, end) = ActiveLayout::keyspace_range(
+                api_version::KeyspaceIdentity::from_keyspace_id(keyspace_id)
+                    .expect("keyspace id must fit in 24 bits"),
+            );
             if !start.is_empty() {
                 keys.push(encode_bytes(&start));
             }

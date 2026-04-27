@@ -14,7 +14,7 @@ use std::{
     time::Duration,
 };
 
-use api_version::api_v2::KEYSPACE_PREFIX_LEN;
+use api_version::ActiveLayout;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use cloud_encryption::{EncryptionKey, KEY_TYPE_AES_256_CTR_LEGACY};
 use kvenginepb as pb;
@@ -3260,7 +3260,7 @@ impl CloudColumnarReader {
             //
             // NOTE: These are extracted from the *row key* bytes (memcomparable int-handle
             // or raw common-handle), not the columnar in-block handle format.
-            let pk_off = KEYSPACE_PREFIX_LEN + tidb_query_datatype::codec::table::PREFIX_LEN;
+            let pk_off = ActiveLayout::PREFIX_LEN + tidb_query_datatype::codec::table::PREFIX_LEN;
             let fts_start_handle = ranges
                 .iter()
                 .try_fold(None::<&[u8]>, |best, range| -> std::result::Result<_, ()> {
@@ -3435,16 +3435,16 @@ impl CloudColumnarReader {
         let is_common_handle = self.reader.get_schema().is_common_handle();
         if is_common_handle {
             let start_handle =
-                decode_common_handle(&range.get_low()[KEYSPACE_PREFIX_LEN..]).unwrap_or(&[]);
-            let end_handle = decode_common_handle(&range.get_high()[KEYSPACE_PREFIX_LEN..])
+                decode_common_handle(&range.get_low()[ActiveLayout::PREFIX_LEN..]).unwrap_or(&[]);
+            let end_handle = decode_common_handle(&range.get_high()[ActiveLayout::PREFIX_LEN..])
                 .unwrap_or(GLOBAL_COMMON_HANDLE_END);
             self.reader
                 .set_handle_range(start_handle, end_handle)
                 .await?;
         } else {
             let start_handle =
-                decode_int_handle(&range.get_low()[KEYSPACE_PREFIX_LEN..]).unwrap_or(i64::MIN);
-            let end_handle = decode_int_handle(&range.get_high()[KEYSPACE_PREFIX_LEN..])
+                decode_int_handle(&range.get_low()[ActiveLayout::PREFIX_LEN..]).unwrap_or(i64::MIN);
+            let end_handle = decode_int_handle(&range.get_high()[ActiveLayout::PREFIX_LEN..])
                 .map(|h| Some(h))
                 .unwrap_or(None);
             self.reader
@@ -3656,7 +3656,7 @@ impl EntryChecker for TxnFileConstraintChecker<'_> {
 mod tests {
     use std::{collections::BTreeMap, iter::Iterator, ops::Deref, sync::Arc};
 
-    use api_version::{ApiV2, api_v2::KEYSPACE_PREFIX_LEN};
+    use api_version::ActiveLayout;
     use bytes::{Buf, Bytes};
     use cloud_encryption::{EncryptionKey, MasterKey};
     use futures::executor::block_on;
@@ -3923,9 +3923,12 @@ mod tests {
             let (mem_tbls, ref_store) = make_mem_tables(ops, &kb, dfs.clone(), enc_key.as_ref());
             verify_mem_tables(&mem_tbls, &ref_store, &[(kb.i_to_inner_key(0).as_ref(), kb.i_to_inner_key(MAX_I).as_ref())])?;
 
-            let (outer_start, outer_end) = ApiV2::get_txn_keyspace_range(KEYSPACE_ID);
+            let (outer_start, outer_end) = ActiveLayout::txn_keyspace_range(
+                api_version::KeyspaceIdentity::from_keyspace_id(KEYSPACE_ID)
+                    .expect("keyspace id must fit in 24 bits"),
+            );
             let range = ShardRange::new(&outer_start, &outer_end);
-            let inner_key_off = KEYSPACE_PREFIX_LEN;
+            let inner_key_off = ActiveLayout::PREFIX_LEN;
             let opt = Arc::new(crate::options::Options::default());
 
             let inner_ranges = ranges.iter().map(|&(start, end)| {
@@ -3984,7 +3987,7 @@ mod tests {
                 encryption_key_manager: Arc::new(cloud_encryption::EncryptionKeyManager::new()),
             };
             let mut snap_pb = kvenginepb::Snapshot::default();
-            snap_pb.set_inner_key_off(KEYSPACE_PREFIX_LEN as u32);
+            snap_pb.set_inner_key_off(ActiveLayout::PREFIX_LEN as u32);
             let props = snap_pb.mut_properties();
             if let Some(enc_key) = &enc_key {
                 props.mut_keys().push(ENCRYPTION_KEY.to_string());

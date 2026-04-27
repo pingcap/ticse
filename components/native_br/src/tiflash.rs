@@ -2,7 +2,7 @@
 
 use std::{collections::HashMap, default::Default, sync::Arc, time::Duration};
 
-use api_version::ApiV2;
+use api_version::ActiveLayout;
 use http::Request;
 use hyper::Body;
 use kvproto::metapb::Store;
@@ -115,7 +115,10 @@ pub async fn remove_tiflash_replica_of_keyspace(
     pd_control: &PdControl,
     pd_client: Arc<dyn PdClient>,
 ) -> Result<()> {
-    let (keyspace_start, keyspace_end) = ApiV2::get_txn_keyspace_range(keyspace_id);
+    let (keyspace_start, keyspace_end) = ActiveLayout::txn_keyspace_range(
+        api_version::KeyspaceIdentity::from_keyspace_id(keyspace_id)
+            .expect("keyspace id must fit in 24 bits"),
+    );
     let (hex_start, hex_end) = (hex::encode(keyspace_start), hex::encode(keyspace_end));
     let tiflash_rule_group = pd_control.get_tiflash_placement_rule_group().await?;
     if let Some(rule_group) = tiflash_rule_group {

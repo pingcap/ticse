@@ -71,7 +71,7 @@ use std::{
     },
 };
 
-use api_version::{ApiV1, ApiV2, KeyMode, KvFormat};
+use api_version::{ActiveLayout, ApiV1, ApiV2, KeyMode, KvFormat};
 use collections::HashMap;
 use concurrency_manager::ConcurrencyManager;
 use engine_traits::{CF_DEFAULT, CF_LOCK, CF_WRITE, CfName, DATA_CFS};
@@ -339,7 +339,9 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         };
         let filter: Option<Box<dyn Fn(&WaitForEntry) -> bool + Send>> = match self.api_version {
             ApiVersion::V2 => Some(Box::new(move |entry: &WaitForEntry| -> bool {
-                ApiV2::get_u32_keyspace_id_by_key(&entry.key) == requested_keyspace
+                ActiveLayout::parse_keyspace_identity(&entry.key)
+                    .map(|identity| identity.keyspace_id().get())
+                    == requested_keyspace
             })),
             ApiVersion::V1 | ApiVersion::V1ttl => None,
         };
@@ -811,6 +813,8 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                 let read_id = Some(ThreadReadId::new());
                 let mut statistics = Statistics::default();
                 let mut req_snaps = vec![];
+                let mut key_rewriter =
+                    api_version::KeyRewriter::<api_version::ActiveLayout>::default();
 
                 for ((mut req, id), tracker) in requests.into_iter().zip(ids).zip(trackers) {
                     set_tls_tracker_token(tracker);
@@ -819,7 +823,8 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                     let region_id = ctx.get_region_id();
                     let peer = ctx.get_peer();
 
-                    let key = Key::from_raw(req.get_key());
+                    api_version::ActiveLayout::check_request(&ctx)?;
+                    let key = key_rewriter.encode_txn_key(&ctx, req.get_key());
                     tls_collect_query(
                         region_id,
                         peer,

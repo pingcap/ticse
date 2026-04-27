@@ -15,6 +15,7 @@ failpoints = ["tikv/failpoints"]
 cloud-aws = ["tikv/cloud-aws"]
 cloud-gcp = ["tikv/cloud-gcp"]
 cloud-azure = ["tikv/cloud-azure"]
+api-v3-only = ["tikv/api-v3-only"]
 
 [dependencies]
 chrono = { workspace = true }

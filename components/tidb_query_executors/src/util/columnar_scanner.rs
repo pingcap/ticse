@@ -7,7 +7,7 @@ use std::{
 };
 
 use anyhow::anyhow;
-use api_version::{ApiV2, KeyMode, KvFormat, api_v2::KEYSPACE_PREFIX_LEN};
+use api_version::ActiveLayout;
 use bytes::{Bytes, buf::Buf};
 use kvengine::{
     LOCK_CF,
@@ -93,7 +93,11 @@ impl ColumnarScanner {
         let mut range = IntervalRange::default();
         range.lower_inclusive = self.start_range.clone();
         let schema = self.reader.get_schema();
-        let keyspace_prefix = api_version::ApiV2::get_txn_keyspace_prefix(self.keyspace_id);
+        let keyspace_prefix = ActiveLayout::encode_prefix(
+            b'x',
+            api_version::KeyspaceIdentity::from_keyspace_id(self.keyspace_id)
+                .expect("keyspace id must fit in 24 bits"),
+        );
         let table_id = schema.table_id;
         let mut upper = if schema.is_common_handle() {
             let end = encode_common_handle_row_key(
@@ -319,7 +323,7 @@ fn build_columnar_scanner_internal(
         return Ok(None);
     }
     let key_range = &key_ranges[0];
-    if ApiV2::parse_key_mode(&key_range.start) != KeyMode::Txn {
+    if !ActiveLayout::is_txn_key(&key_range.start) {
         return Ok(None);
     }
     let table_id = table_scan.get_table_id();
@@ -339,9 +343,11 @@ fn build_columnar_scanner_internal(
         return Ok(None);
     }
 
-    let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(&key_range.start).unwrap();
-    let start_table_key = &key_range.start[KEYSPACE_PREFIX_LEN..];
-    let end_table_key = &key_range.end[KEYSPACE_PREFIX_LEN..];
+    let keyspace_id = ActiveLayout::parse_keyspace_identity(&key_range.start)
+        .map(|identity| identity.keyspace_id().get())
+        .unwrap();
+    let start_table_key = &key_range.start[ActiveLayout::PREFIX_LEN..];
+    let end_table_key = &key_range.end[ActiveLayout::PREFIX_LEN..];
     let (start_handle, end_handle) = if schema.is_common_handle() {
         let start_handle = table::decode_common_handle(start_table_key)?;
         let end_handle = table::decode_common_handle(end_table_key)?;

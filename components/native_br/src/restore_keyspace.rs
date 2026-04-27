@@ -13,7 +13,7 @@ use std::{
     time::Duration,
 };
 
-use api_version::{ApiV2, api_v2::KEYSPACE_PREFIX_LEN};
+use api_version::ActiveLayout;
 use bytes::Bytes;
 use cloud_encryption::{EncryptionKey, EncryptionKeyManager, MasterKey};
 use cloud_server::{RestoreShardResponse, TikvServer};
@@ -273,8 +273,12 @@ pub fn restore_keyspace(
 
     let inplace_restore = target_keyspace_id == keyspace_id;
     if !inplace_restore
-        && (ApiV2::is_default_keyspace(keyspace_id)
-            || ApiV2::is_default_keyspace(target_keyspace_id))
+        && (api_version::KeyspaceIdentity::from_keyspace_id(keyspace_id)
+            .expect("keyspace id must fit in 24 bits")
+            .is_default_keyspace()
+            || api_version::KeyspaceIdentity::from_keyspace_id(target_keyspace_id)
+                .expect("keyspace id must fit in 24 bits")
+                .is_default_keyspace())
     {
         error!(
             "{} restore other keyspace from/to default keyspace",
@@ -292,9 +296,14 @@ pub fn restore_keyspace(
         }
     };
 
-    let (keyspace_start, keyspace_end) = ApiV2::get_keyspace_range_by_id(keyspace_id);
-    let (target_keyspace_start, target_keyspace_end) =
-        ApiV2::get_keyspace_range_by_id(target_keyspace_id);
+    let (keyspace_start, keyspace_end) = ActiveLayout::keyspace_range(
+        api_version::KeyspaceIdentity::from_keyspace_id(keyspace_id)
+            .expect("keyspace id must fit in 24 bits"),
+    );
+    let (target_keyspace_start, target_keyspace_end) = ActiveLayout::keyspace_range(
+        api_version::KeyspaceIdentity::from_keyspace_id(target_keyspace_id)
+            .expect("keyspace id must fit in 24 bits"),
+    );
 
     reporter.report_step(RestoreStep::LoadBackupMeta);
     if config.restore_packed_backup {
@@ -427,8 +436,10 @@ pub fn prepare_and_restore_cluster(
         cluster.truncate_ts
     );
 
-    let (target_keyspace_start, target_keyspace_end) =
-        ApiV2::get_keyspace_range_by_id(cluster.target_keyspace_id);
+    let (target_keyspace_start, target_keyspace_end) = ActiveLayout::keyspace_range(
+        api_version::KeyspaceIdentity::from_keyspace_id(cluster.target_keyspace_id)
+            .expect("keyspace id must fit in 24 bits"),
+    );
     reporter.report_step(RestoreStep::SplitRegions);
     cluster.pre_split_and_scatter_regions(&config, runtime)?;
 
@@ -778,7 +789,10 @@ fn resolve_master_key(
 
 impl BackupCluster {
     pub fn reset_keyspace(&mut self, keyspace_id: u32, target_keyspace_id: u32) -> Result<()> {
-        let (keyspace_start, keyspace_end) = ApiV2::get_keyspace_range_by_id(keyspace_id);
+        let (keyspace_start, keyspace_end) = ActiveLayout::keyspace_range(
+            api_version::KeyspaceIdentity::from_keyspace_id(keyspace_id)
+                .expect("keyspace id must fit in 24 bits"),
+        );
         self.tag = make_keyspace_tag(keyspace_id, target_keyspace_id);
         self.keyspace_id = keyspace_id;
         self.target_keyspace_id = target_keyspace_id;
@@ -874,7 +888,10 @@ impl BackupCluster {
         let (keyspace_start, keyspace_end) = if archiving {
             (Vec::default(), GLOBAL_SHARD_END_KEY.to_vec())
         } else {
-            ApiV2::get_keyspace_range_by_id(keyspace_id)
+            ActiveLayout::keyspace_range(
+                api_version::KeyspaceIdentity::from_keyspace_id(keyspace_id)
+                    .expect("keyspace id must fit in 24 bits"),
+            )
         };
         let security_conf = restore_conf.security.clone();
         let master_key = resolve_master_key(&dfs, &security_conf, injected_master_key)?;
@@ -1071,8 +1088,10 @@ impl BackupCluster {
         truncate_ts: u64,
         master_key: Option<MasterKey>,
     ) -> Result<Self> {
-        let (keyspace_start, keyspace_end) =
-            ApiV2::get_keyspace_range_by_id(packed_backup.keyspace_id);
+        let (keyspace_start, keyspace_end) = ActiveLayout::keyspace_range(
+            api_version::KeyspaceIdentity::from_keyspace_id(packed_backup.keyspace_id)
+                .expect("keyspace id must fit in 24 bits"),
+        );
         let tag = make_keyspace_tag(packed_backup.keyspace_id, target_keyspace_id);
         let security_conf = restore_conf.security.clone();
         let master_key = resolve_master_key(&dfs, &security_conf, master_key)?;
@@ -1760,9 +1779,14 @@ impl BackupCluster {
                 }
             }
             if let Some(skip_keyspace_ids) = &skip_keyspace_ids {
-                if let Some(keyspace_id) = ApiV2::get_u32_keyspace_id_by_key(shard.start()) {
+                if let Some(keyspace_id) = ActiveLayout::parse_keyspace_identity(shard.start())
+                    .map(|identity| identity.keyspace_id().get())
+                {
                     if skip_keyspace_ids.contains(&keyspace_id) {
-                        let keyspace_end_key = ApiV2::get_keyspace_end_by_id(keyspace_id);
+                        let keyspace_end_key = ActiveLayout::keyspace_end_key(
+                            api_version::KeyspaceIdentity::from_keyspace_id(keyspace_id)
+                                .expect("keyspace id must fit in 24 bits"),
+                        );
                         if shard.end() <= keyspace_end_key.as_slice() {
                             info!(
                                 "skip keyspace {} shard {} files {}",
@@ -2492,8 +2516,10 @@ impl BackupCluster {
         config: &RestoreConfig,
         runtime: &Runtime,
     ) -> Result<()> {
-        let (target_keyspace_start, target_keyspace_end) =
-            ApiV2::get_keyspace_range_by_id(self.target_keyspace_id);
+        let (target_keyspace_start, target_keyspace_end) = ActiveLayout::keyspace_range(
+            api_version::KeyspaceIdentity::from_keyspace_id(self.target_keyspace_id)
+                .expect("keyspace id must fit in 24 bits"),
+        );
         let target_regions = runtime.block_on(get_target_regions_with_retry(
             self.pd_client.as_ref(),
             &target_keyspace_start,
@@ -2833,11 +2859,10 @@ impl BackupCluster {
     }
 
     fn target_inner_key_off(&self) -> usize {
-        if ApiV2::is_default_keyspace(self.target_keyspace_id) {
-            0
-        } else {
-            KEYSPACE_PREFIX_LEN
-        }
+        ActiveLayout::keyspace_prefix_len(
+            api_version::KeyspaceIdentity::from_keyspace_id(self.target_keyspace_id)
+                .expect("keyspace id must fit in 24 bits"),
+        )
     }
 
     fn is_inplace_restore(&self) -> bool {
@@ -3620,7 +3645,7 @@ impl Backoff {
 mod tests {
     use std::collections::BTreeMap;
 
-    use api_version::api_v2::KEYSPACE_PREFIX_LEN;
+    use api_version::ActiveLayout;
     use kvengine::dfs::test_util::new_test_s3fs;
     use security::{GetSecurityManager, SecurityConfig};
     use tempdir::TempDir;
@@ -3634,7 +3659,10 @@ mod tests {
     impl GetSecurityManager for MockPdClient {}
 
     fn new_test_packed_backup(keyspace_id: u32) -> PackedBackup {
-        let (keyspace_start, keyspace_end) = ApiV2::get_keyspace_range_by_id(keyspace_id);
+        let (keyspace_start, keyspace_end) = ActiveLayout::keyspace_range(
+            api_version::KeyspaceIdentity::from_keyspace_id(keyspace_id)
+                .expect("keyspace id must fit in 24 bits"),
+        );
         let mut snapshot = pb::Snapshot::new();
         snapshot.set_outer_start(keyspace_start);
         snapshot.set_outer_end(keyspace_end);
@@ -3743,25 +3771,37 @@ mod tests {
             shard.region_id = tuple.0;
             shard.meta.ver = tuple.1;
             let outer_start = if tuple.2 == "00" {
-                ApiV2::get_keyspace_prefix_by_id(KEYSPACE_ID)
+                ActiveLayout::keyspace_start_key(
+                    api_version::KeyspaceIdentity::from_keyspace_id(KEYSPACE_ID)
+                        .expect("keyspace id must fit in 24 bits"),
+                )
             } else {
                 [
-                    ApiV2::get_keyspace_prefix_by_id(KEYSPACE_ID),
+                    ActiveLayout::keyspace_start_key(
+                        api_version::KeyspaceIdentity::from_keyspace_id(KEYSPACE_ID)
+                            .expect("keyspace id must fit in 24 bits"),
+                    ),
                     tuple.2.as_bytes().to_vec(),
                 ]
                 .concat()
             };
             let outer_end = if tuple.3 == "99" {
-                ApiV2::get_keyspace_prefix_by_id(KEYSPACE_ID + 1)
+                ActiveLayout::keyspace_start_key(
+                    api_version::KeyspaceIdentity::from_keyspace_id(KEYSPACE_ID + 1)
+                        .expect("keyspace id must fit in 24 bits"),
+                )
             } else {
                 [
-                    ApiV2::get_keyspace_prefix_by_id(KEYSPACE_ID),
+                    ActiveLayout::keyspace_start_key(
+                        api_version::KeyspaceIdentity::from_keyspace_id(KEYSPACE_ID)
+                            .expect("keyspace id must fit in 24 bits"),
+                    ),
                     tuple.3.as_bytes().to_vec(),
                 ]
                 .concat()
             };
             shard.meta.range = ShardRange::new(&outer_start, &outer_end);
-            shard.meta.inner_key_off = 4;
+            shard.meta.inner_key_off = ActiveLayout::PREFIX_LEN;
             shard
         };
 
@@ -3906,7 +3946,7 @@ mod tests {
 
     fn test_align_target_regions_helper(inner_key_off_enabled: bool) {
         let inner_key_off = if inner_key_off_enabled {
-            KEYSPACE_PREFIX_LEN
+            ActiveLayout::PREFIX_LEN
         } else {
             0
         };

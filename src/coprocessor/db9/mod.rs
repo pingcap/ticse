@@ -2,7 +2,7 @@
 
 use std::{cmp::Ordering, convert::TryFrom, sync::Arc, time::Instant};
 
-use api_version::{ApiV1, ApiV2};
+use api_version::{ActiveLayout, ApiV1};
 use async_trait::async_trait;
 use kvproto::{
     coprocessor::{KeyRange, Response},
@@ -614,7 +614,7 @@ fn encode_table_data_key(db_id: u64, table_id: u64, row_key: &[u8]) -> Vec<u8> {
 }
 
 fn encode_snapshot_scoped_txn_raw_key(snapshot_start_key: &[u8], raw_key: &[u8]) -> Vec<u8> {
-    if let Some(prefix) = ApiV2::get_keyspace_prefix(snapshot_start_key) {
+    if let Some(prefix) = ActiveLayout::get_keyspace_prefix(snapshot_start_key) {
         let mut scoped_key = Vec::with_capacity(prefix.len() + raw_key.len());
         scoped_key.extend_from_slice(prefix);
         scoped_key.extend_from_slice(raw_key);
@@ -814,7 +814,10 @@ fn encode_prefix_end(prefix: &[u8]) -> Vec<u8> {
 #[test]
 fn snapshot_scoped_txn_raw_key_adds_keyspace_prefix_from_snapshot_bounds() {
     let raw_key = b"d_\0\0\0\0\0\0\0\x01_t_demo".to_vec();
-    let snapshot_start_key = ApiV2::get_txn_keyspace_prefix(42);
+    let snapshot_start_key = ActiveLayout::txn_keyspace_prefix(
+        api_version::KeyspaceIdentity::from_keyspace_id(42)
+            .expect("keyspace id must fit in 24 bits"),
+    );
 
     let scoped = encode_snapshot_scoped_txn_raw_key(&snapshot_start_key, &raw_key);
 
@@ -1402,7 +1405,7 @@ fn scan_key_matches_prefix(expected_prefix: &[u8], scanned_key: &[u8]) -> bool {
 }
 
 fn visible_scanned_key(scanned_key: &[u8]) -> &[u8] {
-    if let Some(prefix) = ApiV2::get_keyspace_prefix(scanned_key) {
+    if let Some(prefix) = ActiveLayout::get_keyspace_prefix(scanned_key) {
         &scanned_key[prefix.len()..]
     } else {
         scanned_key

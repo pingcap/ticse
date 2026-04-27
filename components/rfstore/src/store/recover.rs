@@ -2,7 +2,7 @@
 
 use std::{collections::HashMap, iter::FromIterator, sync::Arc};
 
-use api_version::ApiV2;
+use api_version::ActiveLayout;
 use bytes::{Buf, Bytes};
 use cloud_encryption::EncryptionKey;
 use collections::HashSet;
@@ -73,13 +73,16 @@ impl BlackList {
     }
 
     pub(crate) fn check_blocked(&mut self, region_id: u64, start: &[u8]) -> bool {
-        if let Some(keyspace_id) = ApiV2::get_u32_keyspace_id_by_key(start) {
+        if let Some(keyspace_id) = ActiveLayout::parse_keyspace_identity(start)
+            .map(|identity| identity.keyspace_id().get())
+        {
             if self.keyspace_ids.contains(&keyspace_id) {
                 BLACKLIST_REGION_GAUGE.inc();
                 self.region_ids.insert(region_id);
             }
         }
-        if let Some((keyspace_id, table_id)) = ApiV2::get_keyspace_table_id(start) {
+        if let Some((identity, table_id)) = ActiveLayout::get_keyspace_table_id(start) {
+            let keyspace_id = identity.keyspace_id().get();
             if self.is_table_blocked(keyspace_id, table_id) {
                 BLACKLIST_REGION_GAUGE.inc();
                 self.region_ids.insert(region_id);
@@ -540,9 +543,10 @@ impl kvengine::MetaIterator for RecoverHandler {
             if has_dependent {
                 continue;
             }
-            let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(
+            let keyspace_id = ActiveLayout::parse_keyspace_identity(
                 peer.region_local_state.get_region().get_start_key(),
             )
+            .map(|identity| identity.keyspace_id().get())
             .unwrap_or_default();
             self.rf_engine
                 .iterate_peer_states(peer.peer_id, false, |k, _| {

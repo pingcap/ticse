@@ -12,7 +12,7 @@ use std::{
     time::Duration,
 };
 
-use api_version::ApiV2;
+use api_version::ActiveLayout;
 use bytes::Bytes;
 use cdc::{CdcEvent, Conn, ConnId, metrics::*};
 use collections::{HashMap, HashMapEntry, HashMapExt, HashSet};
@@ -1793,7 +1793,10 @@ impl ReplicationWorker {
             handle_heartbeat_resp.abort();
         });
 
-        let (start_raw, end_raw) = ApiV2::get_keyspace_range_by_id(keyspace_id);
+        let (start_raw, end_raw) = ActiveLayout::keyspace_range(
+            api_version::KeyspaceIdentity::from_keyspace_id(keyspace_id)
+                .expect("keyspace id must fit in 24 bits"),
+        );
         let start_enc = codec::bytes::encode_bytes(&start_raw);
         let end_enc = codec::bytes::encode_bytes(&end_raw);
 
@@ -2704,7 +2707,10 @@ impl RegisterHandler {
                 event_row.set_op_type(EventRowOpType::Put);
             }
             event_row.set_value(val.get_value().to_vec());
-            let mut outer_key = ApiV2::get_keyspace_prefix_by_id(keyspace_id);
+            let mut outer_key = ActiveLayout::keyspace_start_key(
+                api_version::KeyspaceIdentity::from_keyspace_id(keyspace_id)
+                    .expect("keyspace id must fit in 24 bits"),
+            );
             outer_key.extend_from_slice(key.deref());
             let old_value = self
                 .snap_access
@@ -3003,7 +3009,10 @@ mod tests {
     }
 
     fn encode_keyspace_key(keyspace_id: u32, suffix: &[u8]) -> Vec<u8> {
-        let mut raw = ApiV2::get_keyspace_prefix_by_id(keyspace_id);
+        let mut raw = ActiveLayout::keyspace_start_key(
+            api_version::KeyspaceIdentity::from_keyspace_id(keyspace_id)
+                .expect("keyspace id must fit in 24 bits"),
+        );
         raw.extend_from_slice(suffix);
         codec::bytes::encode_bytes(&raw)
     }
@@ -3058,9 +3067,14 @@ mod tests {
             ),
         ];
         let accessor = RegionInfoAccessor::new_with_regions_for_test(regions);
-        let start_enc = codec::bytes::encode_bytes(&ApiV2::get_keyspace_prefix_by_id(keyspace_id));
-        let end_enc =
-            codec::bytes::encode_bytes(&ApiV2::get_keyspace_prefix_by_id(keyspace_id + 1));
+        let start_enc = codec::bytes::encode_bytes(&ActiveLayout::keyspace_start_key(
+            api_version::KeyspaceIdentity::from_keyspace_id(keyspace_id)
+                .expect("keyspace id must fit in 24 bits"),
+        ));
+        let end_enc = codec::bytes::encode_bytes(&ActiveLayout::keyspace_end_key(
+            api_version::KeyspaceIdentity::from_keyspace_id(keyspace_id)
+                .expect("keyspace id must fit in 24 bits"),
+        ));
 
         let batch = ReplicationWorker::collect_report_regions(
             keyspace_id,
@@ -3110,9 +3124,14 @@ mod tests {
             ),
         ];
         let accessor = RegionInfoAccessor::new_with_regions_for_test(regions);
-        let start_enc = codec::bytes::encode_bytes(&ApiV2::get_keyspace_prefix_by_id(keyspace_id));
-        let end_enc =
-            codec::bytes::encode_bytes(&ApiV2::get_keyspace_prefix_by_id(keyspace_id + 1));
+        let start_enc = codec::bytes::encode_bytes(&ActiveLayout::keyspace_start_key(
+            api_version::KeyspaceIdentity::from_keyspace_id(keyspace_id)
+                .expect("keyspace id must fit in 24 bits"),
+        ));
+        let end_enc = codec::bytes::encode_bytes(&ActiveLayout::keyspace_end_key(
+            api_version::KeyspaceIdentity::from_keyspace_id(keyspace_id)
+                .expect("keyspace id must fit in 24 bits"),
+        ));
 
         let batch = ReplicationWorker::collect_report_regions(
             keyspace_id,

@@ -19,7 +19,7 @@ mod worker;
 
 use std::sync::Arc;
 
-use api_version::ApiV2;
+use api_version::ActiveLayout;
 use apply_observer::is_index_key;
 pub use apply_observer::{CdcApplyObserver, RegionEvents};
 use async_trait::async_trait;
@@ -437,7 +437,10 @@ impl ReplicationService {
         if req_key.is_empty() {
             None
         } else {
-            let mut outer_req_key = ApiV2::get_keyspace_prefix_by_id(shard.keyspace_id);
+            let mut outer_req_key = ActiveLayout::keyspace_start_key(
+                api_version::KeyspaceIdentity::from_keyspace_id(shard.keyspace_id)
+                    .expect("keyspace id must fit in 24 bits"),
+            );
             outer_req_key.extend_from_slice(req_key);
             Some(outer_req_key.into())
         }
@@ -623,7 +626,10 @@ impl ReplicationService {
         let limit = (req.limit as usize).min(SCAN_LOCKS_MAX_LIMIT);
 
         let snap_access = shard.new_snap_access();
-        let keyspace_prefix_len = ApiV2::get_keyspace_prefix_by_id(keyspace_id).len();
+        let keyspace_prefix_len = ActiveLayout::keyspace_prefix_len(
+            api_version::KeyspaceIdentity::from_keyspace_id(keyspace_id)
+                .expect("keyspace id must fit in 24 bits"),
+        );
 
         let locks = match runtime
             .spawn_blocking(move || {
@@ -896,7 +902,10 @@ impl Tikv for ReplicationService {
             iter.set_range_async(scan_range.outer_start_key, scan_range.outer_end_key)
                 .await;
             let mut kv_pairs = vec![];
-            let keyspace_prefix_len = ApiV2::get_keyspace_prefix_by_id(shard.keyspace_id).len();
+            let keyspace_prefix_len = ActiveLayout::keyspace_prefix_len(
+                api_version::KeyspaceIdentity::from_keyspace_id(shard.keyspace_id)
+                    .expect("keyspace id must fit in 24 bits"),
+            );
             while iter.valid() {
                 if kv_pairs.len() == req.get_limit() as usize {
                     break;

@@ -7,7 +7,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use api_version::ApiV2;
+use api_version::ActiveLayout;
 use cloud_server::TikvServer;
 use etcd_client::{Compare, CompareOp, Txn, TxnOp};
 use kvengine::dfs::{DFSConfig, Dfs, new_dfs_from_config};
@@ -179,9 +179,11 @@ fn update_local_region_state_store_id(
                 );
                 peer.set_store_id(new_store_id);
             }
-            let keyspace_id =
-                ApiV2::get_u32_keyspace_id_by_key(region_local_state.get_region().get_start_key())
-                    .unwrap_or_default();
+            let keyspace_id = ActiveLayout::parse_keyspace_identity(
+                region_local_state.get_region().get_start_key(),
+            )
+            .map(|identity| identity.keyspace_id().get())
+            .unwrap_or_default();
             let region_state_key = region_state_key(cs.shard_ver);
             let region_state_val = region_local_state.write_to_bytes().unwrap();
             wb.set_state(

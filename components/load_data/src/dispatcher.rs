@@ -7,7 +7,7 @@ use std::{
     time::Duration,
 };
 
-use api_version::ApiV2;
+use api_version::ActiveLayout;
 use bytes::{Buf, Bytes};
 use http::Request;
 use hyper::Body;
@@ -360,7 +360,8 @@ impl Dispatcher {
 
     fn set_inner_key_off_and_encryption_key(&mut self, first_key: &Bytes) -> Result<()> {
         if self.task_ctx.inner_key_off.is_none() {
-            self.task_ctx.keyspace_id = ApiV2::get_u32_keyspace_id_by_key(first_key.chunk());
+            self.task_ctx.keyspace_id = ActiveLayout::parse_keyspace_identity(first_key.chunk())
+                .map(|identity| identity.keyspace_id().get());
             let shard_meta = self.ctx.runtime.block_on(get_shard_meta(
                 self.ctx.pd.clone(),
                 first_key.chunk(),
@@ -368,7 +369,10 @@ impl Dispatcher {
             ))?;
             let snapshot = shard_meta.get_snapshot();
             let keyspace_id = self.task_ctx.keyspace_id.unwrap_or_default();
-            self.task_ctx.outer_key_prefix = ApiV2::get_keyspace_prefix_by_id(keyspace_id);
+            self.task_ctx.outer_key_prefix = ActiveLayout::keyspace_start_key(
+                api_version::KeyspaceIdentity::from_keyspace_id(keyspace_id)
+                    .expect("keyspace id must fit in 24 bits"),
+            );
             self.task_ctx.inner_key_off = Some(self.task_ctx.outer_key_prefix.len());
             self.task_ctx.encryption_key = encryption_key_from_shard_properties(
                 snapshot.get_properties(),
