@@ -11,7 +11,7 @@ use std::{
     time::Duration,
 };
 
-use api_version::ApiV2;
+use api_version::ActiveLayout;
 use bstr::ByteSlice;
 use bytes::{Buf, Bytes, BytesMut};
 use cloud_encryption::{
@@ -431,7 +431,9 @@ impl CompactionRequest {
     }
 
     pub fn keyspace_id(&self) -> u32 {
-        ApiV2::get_u32_keyspace_id_by_key(&self.outer_start).unwrap_or_default()
+        ActiveLayout::parse_keyspace_identity(&self.outer_start)
+            .map(|identity| identity.keyspace_id().get())
+            .unwrap_or_default()
     }
 }
 
@@ -4405,7 +4407,7 @@ async fn compact_destroy_range_for_columnar(
     let del_prefixes = Arc::new(DeletePrefixes::unmarshal(del_prefix, req.keyspace_id()));
     let (tx, mut rx) = mpsc::channel(req.file_ids.len());
     let mut cnt = 0;
-    let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(&req.outer_start).unwrap_or_default();
+    let keyspace_id = req.keyspace_id();
     // TODO: remove the sort here after tikv-server upgraded.
     let mut columnar_table_ids = columnar_table_ids.to_vec();
     columnar_table_ids.sort();
@@ -4427,7 +4429,10 @@ async fn compact_destroy_range_for_columnar(
         );
         for &table_id in &columnar_table_ids {
             let table_row_key_prefix = [
-                api_version::ApiV2::get_txn_keyspace_prefix(keyspace_id),
+                ActiveLayout::txn_keyspace_prefix(
+                    api_version::KeyspaceIdentity::from_keyspace_id(keyspace_id)
+                        .expect("keyspace id must fit in 24 bits"),
+                ),
                 encode_row_key(table_id, 0),
             ]
             .concat();
@@ -4934,20 +4939,21 @@ async fn compact_trim_over_bound_for_columnar(
             continue;
         }
         let bound_start =
-            if let Some(keyspace_prefix) = ApiV2::get_keyspace_prefix(&req.outer_start) {
+            if let Some(keyspace_prefix) = ActiveLayout::get_keyspace_prefix(&req.outer_start) {
                 &req.outer_start[keyspace_prefix.len()..]
             } else {
                 &req.outer_start
             };
-        let bound_end = if let Some(keyspace_prefix) = ApiV2::get_keyspace_prefix(&req.outer_end) {
-            if req.outer_end.len() == keyspace_prefix.len() {
-                GLOBAL_SHARD_END_KEY
+        let bound_end =
+            if let Some(keyspace_prefix) = ActiveLayout::get_keyspace_prefix(&req.outer_end) {
+                if req.outer_end.len() == keyspace_prefix.len() {
+                    GLOBAL_SHARD_END_KEY
+                } else {
+                    &req.outer_end[keyspace_prefix.len()..]
+                }
             } else {
-                &req.outer_end[keyspace_prefix.len()..]
-            }
-        } else {
-            &req.outer_end
-        };
+                &req.outer_end
+            };
         let mut file_builder = ColumnarFileBuilder::new(
             id_allocator.alloc_id().await,
             columnar_file.get_snap_version(),

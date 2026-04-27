@@ -2,7 +2,7 @@
 
 use std::{cmp::Ordering, convert::TryFrom, iter::Iterator as StdIterator, mem, ops::Deref};
 
-use api_version::{ApiV2, api_v2::KEYSPACE_PREFIX_LEN};
+use api_version::ActiveLayout;
 use concurrency_manager::ConcurrencyManager;
 use kvengine::{
     Iterator, LOCK_CF, SnapAccess, UserMeta, WRITE_CF,
@@ -357,15 +357,14 @@ impl TxnFileCommand {
     #[allow(dead_code)]
     async fn check_constraint_by_linear_match(&self, snap_access: &SnapAccess) -> MvccResult<()> {
         let mut txn_file_iter = TxnFileIterator::new(self.txn_file.clone(), false);
-        let prefix = if snap_access.get_keyspace_id() > 0 {
-            ApiV2::get_keyspace_prefix(snap_access.get_start_key()).unwrap()
-        } else {
-            &[]
-        };
+        let prefix = ActiveLayout::keyspace_start_key(
+            api_version::KeyspaceIdentity::from_keyspace_id(snap_access.get_keyspace_id())
+                .expect("keyspace id must fit in 24 bits"),
+        );
         let prefix_len = prefix.len();
-        let mut start_key = prefix.to_vec();
+        let mut start_key = prefix.clone();
         start_key.extend_from_slice(self.txn_file.smallest().deref());
-        let mut end_key = prefix.to_vec();
+        let mut end_key = prefix;
         end_key.extend_from_slice(self.txn_file.biggest().deref());
         end_key.push(0);
         let mut snap_iter = snap_access
@@ -580,7 +579,10 @@ impl TxnFileCommand {
             let start_ts = self.ts();
             let for_update_ts = self.lock_prefix.as_ref().unwrap().for_update_ts;
             let reader = CloudReader::new(snap_access.clone(), true);
-            let current_raw_key = ApiV2::get_keyspace_prefix_by_id(snap_access.get_keyspace_id());
+            let current_raw_key = ActiveLayout::keyspace_start_key(
+                api_version::KeyspaceIdentity::from_keyspace_id(snap_access.get_keyspace_id())
+                    .expect("keyspace id must fit in 24 bits"),
+            );
             let mut checker = TxnFilePessimisticActionChecker {
                 err: None,
                 start_ts,
@@ -1284,7 +1286,7 @@ struct TxnFilePessimisticActionChecker {
 
 impl TxnFilePessimisticActionChecker {
     fn set_current_inner_key(&mut self, key: InnerKey<'_>) {
-        self.current_raw_key.truncate(KEYSPACE_PREFIX_LEN);
+        self.current_raw_key.truncate(ActiveLayout::PREFIX_LEN);
         self.current_raw_key.extend_from_slice(&key);
     }
 

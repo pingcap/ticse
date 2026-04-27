@@ -2,7 +2,7 @@
 
 use std::{collections::HashMap, fmt};
 
-use api_version::ApiV2;
+use api_version::ActiveLayout;
 use bytes::Buf;
 use kvengine::{
     IdVer, Iterator as KvIterator, LOCK_CF, ShardTag, SnapAccess, TXN_FILE_REF, UserMeta, WRITE_CF,
@@ -352,8 +352,10 @@ impl EventBuilder {
             if row.get_type() != cdcpb::EventLogType::Committed {
                 continue;
             }
-            let mut keyspace_key =
-                ApiV2::get_keyspace_prefix_by_id(self.snap_access.get_keyspace_id());
+            let mut keyspace_key = ActiveLayout::keyspace_start_key(
+                api_version::KeyspaceIdentity::from_keyspace_id(self.snap_access.get_keyspace_id())
+                    .expect("keyspace id must fit in 24 bits"),
+            );
             keyspace_key.extend_from_slice(row.get_key());
             let old_item = self
                 .snap_access
@@ -499,7 +501,7 @@ pub(crate) fn is_index_key(key: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use api_version::ApiV2;
+    use api_version::ActiveLayout;
     use kvengine::test_engine;
     use txn_types::Lock;
 
@@ -511,7 +513,10 @@ mod tests {
         let snap_access = engine.get_snap_access(1).unwrap();
         let mut event_builder = EventBuilder::new(snap_access, 1);
 
-        let keyspace_prefix = ApiV2::get_keyspace_prefix_by_id(1);
+        let keyspace_prefix = ActiveLayout::keyspace_start_key(
+            api_version::KeyspaceIdentity::from_keyspace_id(1)
+                .expect("keyspace id must fit in 24 bits"),
+        );
         let mut outer_key_put = keyspace_prefix.clone();
         outer_key_put.extend_from_slice(b"k_put");
         let mut outer_key_lock = keyspace_prefix.clone();
@@ -598,7 +603,10 @@ mod tests {
         let snap_access = engine.get_snap_access(1).unwrap();
         let mut event_builder = EventBuilder::new(snap_access, 1);
 
-        let mut outer_key = ApiV2::get_keyspace_prefix_by_id(1);
+        let mut outer_key = ActiveLayout::keyspace_start_key(
+            api_version::KeyspaceIdentity::from_keyspace_id(1)
+                .expect("keyspace id must fit in 24 bits"),
+        );
         outer_key.extend_from_slice(b"k");
 
         let lock_only_lock = Lock::new(

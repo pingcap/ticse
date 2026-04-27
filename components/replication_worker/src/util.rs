@@ -2,10 +2,7 @@
 
 use std::{sync::Arc, time::Duration};
 
-use api_version::{
-    ApiV2,
-    api_v2::{DEFAULT_KEYSPACE_ID, KEYSPACE_PREFIX_LEN},
-};
+use api_version::ActiveLayout;
 use bytes::{BufMut, Bytes, BytesMut};
 use futures::StreamExt;
 use http::{Request, StatusCode, Uri};
@@ -22,7 +19,7 @@ use tikv_util::{
     time::{Instant, Limiter},
     warn,
 };
-use txn_types::TimeStamp;
+use txn_types::{DEFAULT_KEYSPACE_ID, TimeStamp};
 
 use crate::{Error, ticdc_util, ticdc_util::TiCdcError};
 
@@ -383,9 +380,15 @@ pub(crate) fn build_request_range_for_keyspace(
     request: &ChangeDataRequest,
 ) -> (Vec<u8>, Vec<u8>) {
     let (start_key, end_key) = build_request_range(request);
-    let mut prepended_start_key = ApiV2::get_keyspace_prefix_by_id(keyspace_id);
+    let mut prepended_start_key = ActiveLayout::keyspace_start_key(
+        api_version::KeyspaceIdentity::from_keyspace_id(keyspace_id)
+            .expect("keyspace id must fit in 24 bits"),
+    );
     prepended_start_key.extend_from_slice(&start_key);
-    let mut prepended_end_key = ApiV2::get_keyspace_prefix_by_id(keyspace_id);
+    let mut prepended_end_key = ActiveLayout::keyspace_start_key(
+        api_version::KeyspaceIdentity::from_keyspace_id(keyspace_id)
+            .expect("keyspace id must fit in 24 bits"),
+    );
     prepended_end_key.extend_from_slice(&end_key);
     (prepended_start_key, prepended_end_key)
 }
@@ -402,7 +405,9 @@ pub(crate) fn get_inner_bounds_from_region(
     }
 
     fn get_outer_keyspace_id(outer_key: &[u8]) -> u32 {
-        ApiV2::get_u32_keyspace_id_by_key(outer_key).unwrap_or(DEFAULT_KEYSPACE_ID)
+        ActiveLayout::parse_keyspace_identity(outer_key)
+            .map(|identity| identity.keyspace_id().get())
+            .unwrap_or(DEFAULT_KEYSPACE_ID)
     }
 
     fn get_outer_end_keyspace_id(outer_end_key: &[u8]) -> Option<u32> {
@@ -411,8 +416,8 @@ pub(crate) fn get_inner_bounds_from_region(
             return None;
         }
         let keyspace_id = get_outer_keyspace_id(outer_end_key);
-        if outer_end_key.len() == KEYSPACE_PREFIX_LEN
-            && ApiV2::is_txn_key(outer_end_key)
+        if outer_end_key.len() == ActiveLayout::PREFIX_LEN
+            && ActiveLayout::is_txn_key(outer_end_key)
             && keyspace_id != DEFAULT_KEYSPACE_ID
         {
             keyspace_id.checked_sub(1)
@@ -508,26 +513,27 @@ pub(crate) async fn new_keyspace_pd_client(
 }
 
 pub(crate) fn keyspace_prefix_len(keyspace_id: u32) -> usize {
-    if keyspace_id > 0 {
-        KEYSPACE_PREFIX_LEN
-    } else {
-        0
-    }
+    ActiveLayout::keyspace_prefix_len(
+        api_version::KeyspaceIdentity::from_keyspace_id(keyspace_id)
+            .expect("keyspace id must fit in 24 bits"),
+    )
 }
 
 pub(crate) fn trim_keyspace_prefix_for_encoded_key(
     mut region_key: &[u8],
 ) -> crate::Result<(u32 /* keyspace_id */, Vec<u8>)> {
-    let Some(keyspace_id) = ApiV2::get_u32_keyspace_id_by_key(region_key) else {
+    let Some(keyspace_id) = ActiveLayout::parse_keyspace_identity(region_key)
+        .map(|identity| identity.keyspace_id().get())
+    else {
         return Ok((DEFAULT_KEYSPACE_ID, region_key.to_vec()));
     };
 
     let raw_key = decode_bytes(&mut region_key, false)
         .map_err(|err| -> Error { box_err!("decode failed: {:?}", err) })?;
-    let encoded_key = if raw_key.len() == KEYSPACE_PREFIX_LEN {
+    let encoded_key = if raw_key.len() == ActiveLayout::PREFIX_LEN {
         vec![]
     } else {
-        encode_bytes(&raw_key[KEYSPACE_PREFIX_LEN..])
+        encode_bytes(&raw_key[ActiveLayout::PREFIX_LEN..])
     };
     Ok((keyspace_id, encoded_key))
 }
@@ -602,7 +608,7 @@ mod tests {
         time::Duration,
     };
 
-    use api_version::{ApiV2, api_v2::DEFAULT_KEYSPACE_ID};
+    use api_version::ActiveLayout;
     use bytes::{BufMut, Bytes, BytesMut};
     use futures::stream;
     use hyper::{
@@ -612,6 +618,7 @@ mod tests {
     use kvengine::dfs::ReservableWriter;
     use native_br::common::TempLocalObjectWriter;
     use tikv_util::codec::bytes::{decode_bytes, encode_bytes};
+    use txn_types::DEFAULT_KEYSPACE_ID;
 
     use super::*;
     use crate::Error;
@@ -854,7 +861,10 @@ mod tests {
     }
 
     fn encode_keyspace_key(keyspace_id: u32, suffix: &[u8]) -> Vec<u8> {
-        let mut raw = ApiV2::get_keyspace_prefix_by_id(keyspace_id);
+        let mut raw = ActiveLayout::keyspace_start_key(
+            api_version::KeyspaceIdentity::from_keyspace_id(keyspace_id)
+                .expect("keyspace id must fit in 24 bits"),
+        );
         raw.extend_from_slice(suffix);
         encode_bytes(&raw)
     }
@@ -937,9 +947,15 @@ mod tests {
             expected_trimmed_raw: Vec<u8>,
         }
 
-        let default_end = encode_bytes(&ApiV2::get_keyspace_end_by_id(DEFAULT_KEYSPACE_ID));
+        let default_end = encode_bytes(&ActiveLayout::keyspace_end_key(
+            api_version::KeyspaceIdentity::from_keyspace_id(DEFAULT_KEYSPACE_ID)
+                .expect("keyspace id must fit in 24 bits"),
+        ));
         let keyspace_id = 13;
-        let non_default_end = encode_bytes(&ApiV2::get_keyspace_end_by_id(keyspace_id));
+        let non_default_end = encode_bytes(&ActiveLayout::keyspace_end_key(
+            api_version::KeyspaceIdentity::from_keyspace_id(keyspace_id)
+                .expect("keyspace id must fit in 24 bits"),
+        ));
         let cases = vec![
             Case {
                 name: "default_keyspace_end_boundary",
@@ -1014,7 +1030,10 @@ mod tests {
             Case {
                 name: "accepts_keyspace_end_boundary",
                 start_key: encode_keyspace_key(keyspace_id, b"a"),
-                end_key: encode_bytes(&ApiV2::get_keyspace_end_by_id(keyspace_id)),
+                end_key: encode_bytes(&ActiveLayout::keyspace_end_key(
+                    api_version::KeyspaceIdentity::from_keyspace_id(keyspace_id)
+                        .expect("keyspace id must fit in 24 bits"),
+                )),
                 expected: Expected::Ok {
                     keyspace_id,
                     start_raw: b"a".to_vec(),
@@ -1116,7 +1135,10 @@ mod tests {
             Case {
                 name: "default_keyspace_end_boundary",
                 start_key: encode_bytes(b"a"),
-                end_key: encode_bytes(&ApiV2::get_keyspace_end_by_id(DEFAULT_KEYSPACE_ID)),
+                end_key: encode_bytes(&ActiveLayout::keyspace_end_key(
+                    api_version::KeyspaceIdentity::from_keyspace_id(DEFAULT_KEYSPACE_ID)
+                        .expect("keyspace id must fit in 24 bits"),
+                )),
                 expected: Expected::Some {
                     start_inner: b"a".to_vec(),
                     end_inner: GLOBAL_SHARD_END_KEY.to_vec(),
@@ -1140,7 +1162,10 @@ mod tests {
             Case {
                 name: "non_default_keyspace_end_boundary",
                 start_key: encode_keyspace_key(non_default_keyspace_id, b"a"),
-                end_key: encode_bytes(&ApiV2::get_keyspace_end_by_id(non_default_keyspace_id)),
+                end_key: encode_bytes(&ActiveLayout::keyspace_end_key(
+                    api_version::KeyspaceIdentity::from_keyspace_id(non_default_keyspace_id)
+                        .expect("keyspace id must fit in 24 bits"),
+                )),
                 expected: Expected::Some {
                     start_inner: b"a".to_vec(),
                     end_inner: GLOBAL_SHARD_END_KEY.to_vec(),

@@ -13,7 +13,7 @@ use std::{
     time::Duration,
 };
 
-use api_version::{ApiV2, api_v2::KEYSPACE_PREFIX_LEN};
+use api_version::ActiveLayout;
 use bytes::{Buf, BufMut, Bytes};
 use cloud_encryption::{
     EncryptionKey, EncryptionKeyManager, EncryptionMethod, MasterKey,
@@ -2296,8 +2296,12 @@ impl Shard {
     }
 
     pub(crate) fn keyspace_prefix(&self) -> &[u8] {
-        if self.keyspace_id > 0 {
-            return &self.outer_start[0..KEYSPACE_PREFIX_LEN];
+        let prefix_len = ActiveLayout::keyspace_prefix_len(
+            api_version::KeyspaceIdentity::from_keyspace_id(self.keyspace_id)
+                .expect("keyspace id must fit in 24 bits"),
+        );
+        if prefix_len > 0 {
+            return &self.outer_start[0..prefix_len];
         }
         &[]
     }
@@ -3715,11 +3719,10 @@ impl DeletePrefixes {
     }
 
     fn keyspace_id_to_keyspace_prefix_len(keyspace_id: u32) -> usize {
-        if keyspace_id > 0 {
-            KEYSPACE_PREFIX_LEN
-        } else {
-            0
-        }
+        ActiveLayout::keyspace_prefix_len(
+            api_version::KeyspaceIdentity::from_keyspace_id(keyspace_id)
+                .expect("keyspace id must fit in 24 bits"),
+        )
     }
 
     fn gen_prefixes_nexts(prefixes: &[Vec<u8>]) -> Vec<Vec<u8>> {
@@ -4031,7 +4034,9 @@ impl BoundedDataSet for ShardRange {
 
 impl ShardRange {
     pub fn new(outer_start: &[u8], outer_end: &[u8]) -> Self {
-        let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(outer_start).unwrap_or_default();
+        let keyspace_id = ActiveLayout::parse_keyspace_identity(outer_start)
+            .map(|identity| identity.keyspace_id().get())
+            .unwrap_or_default();
         Self {
             outer_start: Bytes::from(outer_start.to_vec()),
             outer_end: Bytes::from(outer_end.to_vec()),
@@ -4056,11 +4061,10 @@ impl ShardRange {
     }
 
     pub(crate) fn keyspace_prefix_len(&self) -> usize {
-        if self.keyspace_id > 0 {
-            KEYSPACE_PREFIX_LEN
-        } else {
-            0
-        }
+        ActiveLayout::keyspace_prefix_len(
+            api_version::KeyspaceIdentity::from_keyspace_id(self.keyspace_id)
+                .expect("keyspace id must fit in 24 bits"),
+        )
     }
 
     pub fn to_outer_key(&self, inner_key: InnerKey<'_>) -> Vec<u8> {

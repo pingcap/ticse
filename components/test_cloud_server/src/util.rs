@@ -2,7 +2,7 @@
 
 use std::{fmt, mem, str::FromStr, sync::Arc, time::Duration};
 
-use api_version::ApiV2;
+use api_version::ActiveLayout;
 use bytes::Bytes;
 use cloud_worker::get_keyspace_stats_from_store;
 use codec::number::NumberEncoder;
@@ -31,8 +31,6 @@ use tikv_util::{
 };
 use tipb::ColumnInfo;
 use tokio::runtime::Runtime;
-
-pub(crate) const DEFAULT_INNER_KEY_OFFSET: usize = 4;
 
 /// A cheaply cloneable version of `kvrpcpb::Mutation`.
 #[derive(Default, Clone)]
@@ -257,8 +255,14 @@ pub fn build_schemas(tables: &[TableSchemaOptions]) -> Vec<Schema> {
 
 pub fn get_keyspace_split_keys(keyspace_id: u32) -> Vec<Vec<u8>> {
     vec![
-        ApiV2::get_keyspace_prefix_by_id(keyspace_id),
-        ApiV2::get_keyspace_prefix_by_id(keyspace_id + 1),
+        ActiveLayout::keyspace_start_key(
+            api_version::KeyspaceIdentity::from_keyspace_id(keyspace_id)
+                .expect("keyspace id must fit in 24 bits"),
+        ),
+        ActiveLayout::keyspace_start_key(
+            api_version::KeyspaceIdentity::from_keyspace_id(keyspace_id + 1)
+                .expect("keyspace id must fit in 24 bits"),
+        ),
     ]
     .into_iter()
     .filter_map(|k| (!k.is_empty()).then(|| Key::from_raw(&k).into_encoded()))
@@ -266,7 +270,10 @@ pub fn get_keyspace_split_keys(keyspace_id: u32) -> Vec<Vec<u8>> {
 }
 
 pub fn get_table_split_keys(keyspace_id: u32, table_ids: &[i64]) -> Vec<Vec<u8>> {
-    let keyspace_prefix = ApiV2::get_keyspace_prefix_by_id(keyspace_id);
+    let keyspace_prefix = ActiveLayout::keyspace_start_key(
+        api_version::KeyspaceIdentity::from_keyspace_id(keyspace_id)
+            .expect("keyspace id must fit in 24 bits"),
+    );
     let mut dup_table_ids = table_ids
         .iter()
         .flat_map(|&id| [id, id + 1])
@@ -339,7 +346,10 @@ pub async fn check_schema_file_applied(
     timeout: Duration,
 ) -> bool {
     let security_mgr = Arc::new(SecurityManager::new(&SecurityConfig::default()).unwrap());
-    let (ks_start, ks_end) = ApiV2::get_keyspace_range_by_id(keyspace_id);
+    let (ks_start, ks_end) = ActiveLayout::keyspace_range(
+        api_version::KeyspaceIdentity::from_keyspace_id(keyspace_id)
+            .expect("keyspace id must fit in 24 bits"),
+    );
     for store in stores {
         let shard_stats = get_keyspace_stats_from_store(store, security_mgr.clone(), timeout)
             .await

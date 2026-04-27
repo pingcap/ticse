@@ -6,7 +6,7 @@ use std::{
     time::Instant,
 };
 
-use api_version::ApiV2;
+use api_version::ActiveLayout;
 use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use cloud_encryption::EncryptionKey;
@@ -535,8 +535,9 @@ impl PeerStorage {
         store_id: u64,
         read_scheduler: Scheduler<ReadTask>,
     ) -> Result<PeerStorage> {
-        let keyspace_id =
-            ApiV2::get_u32_keyspace_id_by_key(region.get_start_key()).unwrap_or_default();
+        let keyspace_id = ActiveLayout::parse_keyspace_identity(region.get_start_key())
+            .map(|identity| identity.keyspace_id().get())
+            .unwrap_or_default();
         let raft_state = init_raft_state(&engines.raft, peer_id, &region)?;
         let apply_state = init_apply_state(&engines.kv, &region);
         let truncated_state = init_truncated_state(&engines.raft, peer_id, &region);
@@ -690,8 +691,9 @@ impl PeerStorage {
     }
 
     pub fn set_region(&mut self, region: metapb::Region) {
-        self.keyspace_id =
-            ApiV2::get_u32_keyspace_id_by_key(region.get_start_key()).unwrap_or_default();
+        self.keyspace_id = ActiveLayout::parse_keyspace_identity(region.get_start_key())
+            .map(|identity| identity.keyspace_id().get())
+            .unwrap_or_default();
         self.region = region;
     }
 
@@ -1046,7 +1048,9 @@ pub fn write_peer_state(
     if let Some(merge_state) = merge_state {
         region_state.set_merge_state(merge_state);
     }
-    let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(region.get_start_key()).unwrap_or_default();
+    let keyspace_id = ActiveLayout::parse_keyspace_identity(region.get_start_key())
+        .map(|identity| identity.keyspace_id().get())
+        .unwrap_or_default();
     let state_bin = region_state.write_to_bytes().unwrap();
     let epoch = region.get_region_epoch();
     let key = region_state_key(epoch.get_version());
@@ -1405,7 +1409,9 @@ pub fn collect_prefix_regions(
         };
         let snap = engine_meta.get_snapshot();
         let start = snap.get_outer_start();
-        let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(start).unwrap_or_default();
+        let keyspace_id = ActiveLayout::parse_keyspace_identity(start)
+            .map(|identity| identity.keyspace_id().get())
+            .unwrap_or_default();
         if start.starts_with(prefix) {
             prefix_peers.push((peer_id, region_id, engine_meta.shard_ver, keyspace_id));
         }

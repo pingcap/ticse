@@ -8,7 +8,7 @@ use std::{
     time::{Duration, Instant as StdInstant},
 };
 
-use api_version::ApiV2;
+use api_version::ActiveLayout;
 use bitflags::bitflags;
 use bytes::{Buf, BufMut};
 use cloud_encryption::EncryptionKey;
@@ -667,8 +667,9 @@ impl Peer {
         let logger = slog_global::get_global().new(slog::o!("region" => region_tag));
         let encryption_key = ps.get_encryption_key();
         let raft_group = RawNode::new(&raft_cfg, ps, &logger)?;
-        let keyspace_id =
-            ApiV2::get_u32_keyspace_id_by_key(region.get_start_key()).unwrap_or_default();
+        let keyspace_id = ActiveLayout::parse_keyspace_identity(region.get_start_key())
+            .map(|identity| identity.keyspace_id().get())
+            .unwrap_or_default();
         let wait_snapshot_ack_timeout = cfg.raft_base_tick_interval.0 * WAIT_SNAPSHOT_ACK_TICKS;
         let mut peer = Peer {
             peer,
@@ -856,7 +857,8 @@ impl Peer {
 
         PdRunner::set_storage_size_metric(
             self.region().get_id(),
-            ApiV2::get_u32_keyspace_id_by_key(self.region().get_start_key()),
+            ActiveLayout::parse_keyspace_identity(self.region().get_start_key())
+                .map(|identity| identity.keyspace_id().get()),
             None,
             None,
             None,
@@ -909,8 +911,9 @@ impl Peer {
             self.mut_store().preprocessed_region = None;
         }
         self.mut_store().set_region(region.clone());
-        self.keyspace_id =
-            ApiV2::get_u32_keyspace_id_by_key(self.region().get_start_key()).unwrap_or_default();
+        self.keyspace_id = ActiveLayout::parse_keyspace_identity(self.region().get_start_key())
+            .map(|identity| identity.keyspace_id().get())
+            .unwrap_or_default();
         self.mut_store().set_region(region.clone());
         let progress = ReadProgress::region(region);
         // Always update read delegate's region to avoid stale region info after a
@@ -1558,8 +1561,8 @@ impl Peer {
     }
 
     pub fn notify_role_changed(&self, pd_scheduler: &Scheduler<PdTask>, role: StateRole) {
-        let keyspace_id =
-            api_version::ApiV2::get_u32_keyspace_id_by_key(self.region().get_start_key());
+        let keyspace_id = ActiveLayout::parse_keyspace_identity(self.region().get_start_key())
+            .map(|identity| identity.keyspace_id().get());
         if let Err(e) = pd_scheduler.schedule_force(PdTask::RoleChanged {
             region_id: self.region_id,
             keyspace_id,
@@ -1622,7 +1625,8 @@ impl Peer {
                     self.leader_lease.expire();
                     PdRunner::set_storage_size_metric(
                         self.region().get_id(),
-                        ApiV2::get_u32_keyspace_id_by_key(self.region().get_start_key()),
+                        ActiveLayout::parse_keyspace_identity(self.region().get_start_key())
+                            .map(|identity| identity.keyspace_id().get()),
                         None,
                         None,
                         None,
@@ -2729,7 +2733,8 @@ impl PreprocessRef<'_> {
                 );
                 write_engine_meta(ctx.raft_wb, new_peer_id, new_meta);
                 let region_version = new_region.get_region_epoch().get_version();
-                let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(new_region.get_start_key())
+                let keyspace_id = ActiveLayout::parse_keyspace_identity(new_region.get_start_key())
+                    .map(|identity| identity.keyspace_id().get())
                     .unwrap_or_default();
                 write_initial_raft_state(
                     ctx.raft_wb,

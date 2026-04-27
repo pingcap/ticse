@@ -12,7 +12,7 @@ use std::{
     vec::Drain,
 };
 
-use api_version::{ApiV2, api_v2::is_whole_keyspace_range};
+use api_version::ActiveLayout;
 use bytes::{Buf, Bytes};
 use cloud_encryption::EncryptionKey;
 use engine_traits::{CF_LOCK, CF_WRITE};
@@ -2678,8 +2678,10 @@ pub(crate) fn build_split_pb(
         } else if let Some(encryption_key) = parent_encryption_key.as_ref() {
             props.mut_keys().push(ENCRYPTION_KEY.to_string());
             props.mut_values().push(encryption_key.to_vec());
-        } else if is_whole_keyspace_range(&raw_start, &raw_end) {
-            let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(&raw_start).unwrap_or_default();
+        } else if ActiveLayout::is_whole_keyspace_range(&raw_start, &raw_end) {
+            let keyspace_id = ActiveLayout::parse_keyspace_identity(&raw_start)
+                .map(|identity| identity.keyspace_id().get())
+                .unwrap_or_default();
             if let Some(encryption_meta) = keyspace_encryption_metas.remove(&keyspace_id) {
                 props.mut_keys().push(ENCRYPTION_META_KEY.to_string());
                 props
@@ -3213,7 +3215,10 @@ fn to_request(
     requests: &mut Vec<Request>,
     keyspace_id: u32,
 ) {
-    let mut key = ApiV2::get_keyspace_prefix_by_id(keyspace_id);
+    let mut key = ActiveLayout::keyspace_start_key(
+        api_version::KeyspaceIdentity::from_keyspace_id(keyspace_id)
+            .expect("keyspace id must fit in 24 bits"),
+    );
     key.extend_from_slice(entry.key(buf));
     let key = match cf {
         WRITE_CF => Key::from_raw(&key)
@@ -3264,7 +3269,10 @@ fn to_request(
             let user_meta = UserMeta::from_slice(user_meta);
             let has_default = entry.val_len >= u8::MAX as u32;
             if has_default {
-                let mut key = ApiV2::get_keyspace_prefix_by_id(keyspace_id);
+                let mut key = ActiveLayout::keyspace_start_key(
+                    api_version::KeyspaceIdentity::from_keyspace_id(keyspace_id)
+                        .expect("keyspace id must fit in 24 bits"),
+                );
                 key.extend_from_slice(entry.key(buf));
                 let mut default_req = Request::default();
                 let mut default_put_req = PutRequest::default();

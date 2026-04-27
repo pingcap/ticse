@@ -930,7 +930,10 @@ fn test_columnar_destroy_range() {
     builder.set_columnar_table_ids(vec![table_id]);
     shard.set_data(builder.build());
     let mut del_prefixes = DeletePrefixes::new_with_keyspace_id(shard.keyspace_id);
-    let mut table_prefix = api_version::ApiV2::get_txn_keyspace_prefix(keyspace_id);
+    let mut table_prefix = api_version::ActiveLayout::txn_keyspace_prefix(
+        api_version::KeyspaceIdentity::from_keyspace_id(keyspace_id)
+            .expect("keyspace id must fit in 24 bits"),
+    );
     table_prefix.extend_from_slice(b"t");
     del_prefixes.merge_prefix_in_place(&table_prefix);
     shard.set_property(DEL_PREFIXES_KEY, &del_prefixes.marshal());

@@ -5,6 +5,8 @@
 mod api_v1;
 mod api_v1ttl;
 pub mod api_v2;
+mod key_rewriter;
+mod layout;
 
 use engine_traits::Result;
 use kvproto::kvrpcpb::ApiVersion;
@@ -26,6 +28,11 @@ pub trait KvFormat: Clone + Copy + 'static + Send + Sync {
         Ok((None, key))
     }
 }
+
+pub use key_rewriter::KeyRewriter;
+pub use layout::{
+    ActiveLayout, ApiLayout, DEFAULT_NAMESPACE_ID, KeyspaceId, KeyspaceIdentity, NamespaceId,
+};
 
 #[derive(Default, Clone, Copy)]
 pub struct ApiV1;

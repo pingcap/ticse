@@ -1738,9 +1738,12 @@ impl TikvServer {
                     if !cs.has_snapshot() {
                         continue;
                     }
-                    if let Some((keyspace_id, table_id)) = api_version::ApiV2::get_keyspace_table_id(
-                        cs.get_snapshot().get_outer_start(),
-                    ) {
+                    if let Some((identity, table_id)) =
+                        api_version::ActiveLayout::get_keyspace_table_id(
+                            cs.get_snapshot().get_outer_start(),
+                        )
+                    {
+                        let keyspace_id = identity.keyspace_id().get();
                         table_ids
                             .entry((keyspace_id, table_id))
                             .or_insert(0)

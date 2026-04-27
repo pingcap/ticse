@@ -3,7 +3,7 @@
 use core::slice::SlicePattern;
 use std::{error::Error, fmt, mem, sync::Arc};
 
-use api_version::ApiV2;
+use api_version::ActiveLayout;
 use bytes::{BufMut, Bytes, BytesMut};
 use cloud_worker::CreateTxnChunkResp;
 use hyper::Method;
@@ -12,7 +12,7 @@ use kvproto::kvrpcpb::{self, PrewriteRequestPessimisticAction};
 use log_wrappers::Value;
 use security::{RestfulClient, SecurityManager};
 
-use crate::util::{DEFAULT_INNER_KEY_OFFSET, Mutation};
+use crate::util::Mutation;
 
 const TXN_ENTRY_OVERHEAD: usize =
     mem::size_of::<u16>() + mem::size_of::<u8>() + mem::size_of::<u32>();
@@ -54,10 +54,12 @@ impl TxnFileHelper {
             return Ok(vec![]);
         }
 
-        let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(&muts[0].key).unwrap();
+        let keyspace_id = ActiveLayout::parse_keyspace_identity(&muts[0].key)
+            .map(|identity| identity.keyspace_id().get())
+            .unwrap();
         let total_size = muts
             .iter()
-            .map(|m| m.key.len() - DEFAULT_INNER_KEY_OFFSET + m.value.len() + TXN_ENTRY_OVERHEAD)
+            .map(|m| m.key.len() - ActiveLayout::PREFIX_LEN + m.value.len() + TXN_ENTRY_OVERHEAD)
             .sum::<usize>()
             + TXN_CHUNK_OVERHEAD;
         let mut buf = BytesMut::with_capacity(total_size.min(self.max_chunk_size));
@@ -67,7 +69,7 @@ impl TxnFileHelper {
         let mut ops = vec![];
 
         for (m, action) in muts.into_iter().zip(pessimistic_actions) {
-            let key = m.key.slice(DEFAULT_INNER_KEY_OFFSET..);
+            let key = m.key.slice(ActiveLayout::PREFIX_LEN..);
             if !buf.is_empty()
                 && buf.len() + key.len() + m.value.len() + TXN_ENTRY_OVERHEAD + TXN_CHUNK_OVERHEAD
                     > self.max_chunk_size

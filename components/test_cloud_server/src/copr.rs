@@ -1,6 +1,6 @@
 // Copyright 2024 TiKV Project Authors. Licensed under Apache-2.0.
 
-use api_version::ApiV2;
+use api_version::ActiveLayout;
 use kvengine::table::{
     columnar::{
         new_common_handle_column_info, new_int_handle_column_info, new_version_column_info,
@@ -146,7 +146,10 @@ pub fn build_row_key(
     ctx: &mut EvalContext,
     i: usize,
 ) -> Vec<u8> {
-    let mut key = ApiV2::get_txn_keyspace_prefix(keyspace_id);
+    let mut key = ActiveLayout::txn_keyspace_prefix(
+        api_version::KeyspaceIdentity::from_keyspace_id(keyspace_id)
+            .expect("keyspace id must fit in 24 bits"),
+    );
     if schema.is_common_handle() {
         let mut handle_datums = vec![];
         for col in schema

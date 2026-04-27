@@ -7,7 +7,7 @@ use std::{
     str::FromStr,
 };
 
-use api_version::ApiV2;
+use api_version::ActiveLayout;
 use bytes::{Buf, BufMut, BytesMut};
 use clap::Args;
 use kvproto::{
@@ -100,13 +100,16 @@ pub(crate) fn execute_unsafe_recover(args: UnsafeRecoverArgs) {
         let region_to_peers = rf.get_region_peer_map();
         let &peer_id = region_to_peers.get(&region_id).unwrap();
         let cs = load_raft_engine_meta(&rf, peer_id).unwrap();
-        let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(cs.get_snapshot().get_outer_start())
-            .unwrap_or_default();
+        let keyspace_id =
+            ActiveLayout::parse_keyspace_identity(cs.get_snapshot().get_outer_start())
+                .map(|identity| identity.keyspace_id().get())
+                .unwrap_or_default();
         vec![(peer_id, region_id, cs.shard_ver, keyspace_id)]
     } else if let Some(keyspace_id) = args.keyspace {
-        let mut keyspace = keyspace_id.to_be_bytes();
-        keyspace[0] = b'x';
-        let mut prefix = keyspace.to_vec();
+        let mut prefix = ActiveLayout::txn_keyspace_prefix(
+            api_version::KeyspaceIdentity::from_keyspace_id(keyspace_id)
+                .expect("keyspace id must fit in 24 bits"),
+        );
         if let Some(table_id) = args.table {
             prefix.put_u8(b't');
             prefix.encode_i64(table_id as i64).unwrap();

@@ -8,7 +8,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use api_version::KvFormat;
+use api_version::{ActiveLayout, KeyRewriter, KvFormat};
 use futures::{
     compat::Future01CompatExt,
     future::{self, Future, FutureExt, TryFutureExt},
@@ -1831,26 +1831,28 @@ fn future_get<L: LockManager, F: KvFormat>(
     if recovery::check_request_rejected(req.get_context().keyspace_id) {
         return future::ready(Err(box_err!("rejected in recovery mode"))).boxed();
     }
-    let ctx = req.get_context();
+    if let Err(e) = ActiveLayout::check_request(req.get_context()) {
+        return future::ready(Err(e.into())).boxed();
+    }
+    let grpc_req_size = req.compute_size() as u64;
+    let ctx = req.take_context();
     set_tls_trace_ctx(TraceContext::from_proto(
         ctx.get_trace_id(),
         ctx.get_trace_control_flags(),
     ));
     let tracker = GLOBAL_TRACKERS.insert(Tracker::new(RequestInfo::new(
-        req.get_context(),
+        &ctx,
         RequestType::KvGet,
         req.get_version(),
     )));
     set_tls_tracker_token(tracker);
     with_tls_tracker(|tracker| {
-        tracker.metrics.grpc_req_size = req.compute_size() as u64;
+        tracker.metrics.grpc_req_size = grpc_req_size;
     });
     let start = Instant::now();
-    let v = storage.get(
-        req.take_context(),
-        Key::from_raw(req.get_key()),
-        req.get_version().into(),
-    );
+    let mut key_rewriter = KeyRewriter::<ActiveLayout>::default();
+    let key = key_rewriter.encode_txn_key(&ctx, req.get_key());
+    let v = storage.get(ctx, key, req.get_version().into());
 
     async move {
         let v = v.await;
@@ -1911,29 +1913,39 @@ fn future_scan<L: LockManager, F: KvFormat>(
     if recovery::check_request_rejected(req.get_context().keyspace_id) {
         return future::ready(Err(box_err!("rejected in recovery mode"))).boxed();
     }
-    let ctx = req.get_context();
+    if let Err(e) = ActiveLayout::check_request(req.get_context()) {
+        return future::ready(Err(e.into())).boxed();
+    }
+    let grpc_req_size = req.compute_size() as u64;
+    let ctx = req.take_context();
     set_tls_trace_ctx(TraceContext::from_proto(
         ctx.get_trace_id(),
         ctx.get_trace_control_flags(),
     ));
     let tracker = GLOBAL_TRACKERS.insert(Tracker::new(RequestInfo::new(
-        req.get_context(),
+        &ctx,
         RequestType::KvScan,
         req.get_version(),
     )));
     set_tls_tracker_token(tracker);
     with_tls_tracker(|tracker| {
-        tracker.metrics.grpc_req_size = req.compute_size() as u64;
+        tracker.metrics.grpc_req_size = grpc_req_size;
     });
-    let end_key = Key::from_raw_maybe_unbounded(req.get_end_key());
+    let mut key_rewriter = KeyRewriter::<ActiveLayout>::default();
+    let (start_key, end_key) = key_rewriter.encode_txn_scan_range(
+        &ctx,
+        req.get_start_key(),
+        req.get_end_key(),
+        req.get_reverse(),
+    );
     let rev_range = if req.reverse && req.version == u64::MAX {
         Some((req.start_key.clone(), req.end_key.clone()))
     } else {
         None
     };
     let v = storage.scan(
-        req.take_context(),
-        Key::from_raw(req.get_start_key()),
+        ctx,
+        start_key,
         end_key,
         req.get_limit() as usize,
         req.get_sample_step() as usize,
@@ -1988,24 +2000,33 @@ fn future_batch_get<L: LockManager, F: KvFormat>(
     if recovery::check_request_rejected(req.get_context().keyspace_id) {
         return future::ready(Err(box_err!("rejected in recovery mode"))).boxed();
     }
-    let ctx = req.get_context();
+    if let Err(e) = ActiveLayout::check_request(req.get_context()) {
+        return future::ready(Err(e.into())).boxed();
+    }
+    let grpc_req_size = req.compute_size() as u64;
+    let ctx = req.take_context();
     set_tls_trace_ctx(TraceContext::from_proto(
         ctx.get_trace_id(),
         ctx.get_trace_control_flags(),
     ));
     let tracker = GLOBAL_TRACKERS.insert(Tracker::new(RequestInfo::new(
-        req.get_context(),
+        &ctx,
         RequestType::KvBatchGet,
         req.get_version(),
     )));
     set_tls_tracker_token(tracker);
     with_tls_tracker(|tracker| {
-        tracker.metrics.grpc_req_size = req.compute_size() as u64;
+        tracker.metrics.grpc_req_size = grpc_req_size;
     });
     let start = Instant::now();
-    let keys: Vec<_> = req.get_keys().iter().map(|x| Key::from_raw(x)).collect();
+    let mut key_rewriter = KeyRewriter::<ActiveLayout>::default();
+    let keys: Vec<_> = req
+        .get_keys()
+        .iter()
+        .map(|k| key_rewriter.encode_txn_key(&ctx, k))
+        .collect();
     let num_keys = keys.len() as u64;
-    let v = storage.batch_get(req.take_context(), keys, req.get_version().into());
+    let v = storage.batch_get(ctx, keys, req.get_version().into());
 
     Box::pin(async move {
         let v = v.await;
@@ -2052,25 +2073,31 @@ fn future_scan_lock<L: LockManager, F: KvFormat>(
     if recovery::check_request_rejected(req.get_context().keyspace_id) {
         return future::ready(Err(box_err!("rejected in recovery mode"))).boxed();
     }
-    let ctx = req.get_context();
+    if let Err(e) = ActiveLayout::check_request(req.get_context()) {
+        return future::ready(Err(e.into())).boxed();
+    }
+    let grpc_req_size = req.compute_size() as u64;
+    let ctx = req.take_context();
     set_tls_trace_ctx(TraceContext::from_proto(
         ctx.get_trace_id(),
         ctx.get_trace_control_flags(),
     ));
     let tracker = GLOBAL_TRACKERS.insert(Tracker::new(RequestInfo::new(
-        req.get_context(),
+        &ctx,
         RequestType::KvScanLock,
         req.get_max_version(),
     )));
     set_tls_tracker_token(tracker);
     with_tls_tracker(|tracker| {
-        tracker.metrics.grpc_req_size = req.compute_size() as u64;
+        tracker.metrics.grpc_req_size = grpc_req_size;
     });
-    let start_key = Key::from_raw_maybe_unbounded(req.get_start_key());
-    let end_key = Key::from_raw_maybe_unbounded(req.get_end_key());
+    let mut key_rewriter = KeyRewriter::<ActiveLayout>::default();
+    let start_key =
+        key_rewriter.encode_txn_range_start_key_maybe_unbounded(&ctx, req.get_start_key());
+    let end_key = key_rewriter.encode_txn_range_end_key_maybe_unbounded(&ctx, req.get_end_key());
 
     let v = storage.scan_lock(
-        req.take_context(),
+        ctx,
         req.get_max_version().into(),
         start_key,
         end_key,
@@ -2106,19 +2133,19 @@ fn future_delete_range<L: LockManager, F: KvFormat>(
     if recovery::check_request_rejected(req.get_context().keyspace_id) {
         return future::ready(Err(box_err!("rejected in recovery mode"))).boxed();
     }
-    let ctx = req.get_context();
+    if let Err(e) = ActiveLayout::check_request(req.get_context()) {
+        return future::ready(Err(e.into())).boxed();
+    }
+    let ctx = req.take_context();
     set_tls_trace_ctx(TraceContext::from_proto(
         ctx.get_trace_id(),
         ctx.get_trace_control_flags(),
     ));
     let (cb, f) = paired_future_callback();
-    let res = storage.delete_range(
-        req.take_context(),
-        Key::from_raw(req.get_start_key()),
-        Key::from_raw(req.get_end_key()),
-        req.get_notify_only(),
-        cb,
-    );
+    let mut key_rewriter = KeyRewriter::<ActiveLayout>::default();
+    let start_key = key_rewriter.encode_txn_range_start_key(&ctx, req.get_start_key());
+    let end_key = key_rewriter.encode_txn_range_end_key(&ctx, req.get_end_key());
+    let res = storage.delete_range(ctx, start_key, end_key, req.get_notify_only(), cb);
 
     Box::pin(async move {
         let v = match res {
@@ -2198,7 +2225,10 @@ macro_rules! txn_command_future {
                 tracker.metrics.grpc_req_size = $req.compute_size() as u64;
             });
             let (cb, f) = paired_future_callback();
-            let res = storage.sched_txn_command($req.into(), cb);
+            let res = match ActiveLayout::check_request($req.get_context()) {
+                Ok(()) => storage.sched_txn_command($req.into(), cb),
+                Err(e) => Err(tikv::storage::Error::from(e)),
+            };
 
             Box::pin(async move {
                 defer!{{

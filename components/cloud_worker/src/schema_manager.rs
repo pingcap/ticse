@@ -9,10 +9,7 @@ use std::{
     time::Duration,
 };
 
-use api_version::{
-    ApiV2,
-    api_v2::{DEFAULT_KEYSPACE_ID, KEYSPACE_PREFIX_LEN, is_whole_keyspace_range},
-};
+use api_version::ActiveLayout;
 use async_trait::async_trait;
 use bytes::{Buf, BufMut, Bytes};
 use dashmap::DashMap;
@@ -560,19 +557,26 @@ impl SchemaManager {
         keyspace_stats: &mut HashMap<u32, Vec<ShardStatsLite>>,
         shard_stats: ShardStatsLite,
     ) {
-        let Some(keyspace_id) = ApiV2::get_u32_keyspace_id_by_key(&shard_stats.start) else {
+        let Some(keyspace_id) = ActiveLayout::parse_keyspace_identity(&shard_stats.start)
+            .map(|identity| identity.keyspace_id().get())
+        else {
             return;
         };
-        let Some(end_keyspace_id) = ApiV2::get_u32_keyspace_id_by_key(&shard_stats.end) else {
+        let Some(end_keyspace_id) = ActiveLayout::parse_keyspace_identity(&shard_stats.end)
+            .map(|identity| identity.keyspace_id().get())
+        else {
             return;
         };
         if keyspace_id != end_keyspace_id
-            && !is_whole_keyspace_range(&shard_stats.start[..KEYSPACE_PREFIX_LEN], &shard_stats.end)
+            && !ActiveLayout::is_whole_keyspace_range(
+                &shard_stats.start[..ActiveLayout::PREFIX_LEN],
+                &shard_stats.end,
+            )
         {
             return;
         }
         // Skip the empty keyspace or tombstone keyspace.
-        if is_whole_keyspace_range(&shard_stats.start, &shard_stats.end)
+        if ActiveLayout::is_whole_keyspace_range(&shard_stats.start, &shard_stats.end)
             && shard_stats.total_size == 0
         {
             return;
@@ -594,7 +598,10 @@ impl SchemaManager {
         // Skip the default keyspace. The transactional client is created in
         // api-v2-no-prefix mode, which doesn't support accessing the default
         // keyspace.
-        if keyspace_id == DEFAULT_KEYSPACE_ID {
+        if api_version::KeyspaceIdentity::from_keyspace_id(keyspace_id)
+            .expect("keyspace id must fit in 24 bits")
+            .is_default_keyspace()
+        {
             return None;
         }
 

@@ -12,7 +12,7 @@ use std::{
     sync::{atomic, atomic::AtomicU64},
 };
 
-use api_version::{ApiV2, api_v2::KEYSPACE_PREFIX_LEN};
+use api_version::ActiveLayout;
 use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, BufMut};
 use log_wrappers::Value as LogValue;
@@ -774,7 +774,7 @@ pub async fn new_merge_iterator_async<'a>(
 
 /// Used with caution. The `end_key` must be the EXCLUSIVE end key of a range.
 fn is_keyspace_end_key(end_key: &[u8]) -> bool {
-    end_key.len() == KEYSPACE_PREFIX_LEN && ApiV2::is_txn_key(end_key)
+    end_key.len() == ActiveLayout::PREFIX_LEN && ActiveLayout::is_txn_key(end_key)
 }
 
 #[derive(Clone, Copy, PartialOrd, PartialEq, Ord, Eq, Hash, Default)]
@@ -809,9 +809,9 @@ impl<'a> InnerKey<'a> {
     }
 
     fn trim_keyspace(&self) -> Self {
-        if ApiV2::is_txn_key(self.key) {
+        if ActiveLayout::is_txn_key(self.key) {
             Self {
-                key: &self.key[KEYSPACE_PREFIX_LEN..],
+                key: &self.key[ActiveLayout::PREFIX_LEN..],
             }
         } else {
             *self
@@ -846,8 +846,8 @@ impl Debug for OwnedInnerKey {
 
 impl OwnedInnerKey {
     pub fn new(mut inner: bytes::Bytes) -> Self {
-        if ApiV2::is_txn_key(inner.chunk()) {
-            inner = inner.slice(KEYSPACE_PREFIX_LEN..);
+        if ActiveLayout::is_txn_key(inner.chunk()) {
+            inner = inner.slice(ActiveLayout::PREFIX_LEN..);
         }
         Self { inner }
     }

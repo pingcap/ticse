@@ -2,7 +2,7 @@
 
 use std::{collections::HashMap, convert::TryFrom, sync::Arc, time::Duration};
 
-use api_version::ApiV2;
+use api_version::ActiveLayout;
 use bytes::{Buf, Bytes};
 use cloud_encryption::EncryptionKey;
 use dashmap::DashMap;
@@ -241,7 +241,10 @@ impl TxnChunkHandler {
             return Ok(keyspace_info.value().clone());
         }
 
-        let (keyspace_start, keyspace_end) = ApiV2::get_txn_keyspace_range(keyspace_id);
+        let (keyspace_start, keyspace_end) = ActiveLayout::txn_keyspace_range(
+            api_version::KeyspaceIdentity::from_keyspace_id(keyspace_id)
+                .expect("keyspace id must fit in 24 bits"),
+        );
         let shard_meta = get_shard_meta(ctx.pd.clone(), &keyspace_start, GET_SHARD_META_TIMEOUT)
             .await
             .map_err(|err| {

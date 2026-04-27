@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use api_version::ApiV2;
+use api_version::ActiveLayout;
 use bytes::{BufMut, Bytes, BytesMut};
 use kvproto::raft_serverpb::RegionLocalState;
 use protobuf::Message as _;
@@ -318,7 +318,8 @@ pub fn get_keyspace_id_from_peer(peer_meta: &rfenginepb::PeerMeta) -> Option<u32
         .map(|state| {
             let mut local_state = RegionLocalState::default();
             local_state.merge_from_bytes(state.get_value()).unwrap();
-            ApiV2::get_u32_keyspace_id_by_key(local_state.get_region().get_start_key())
+            ActiveLayout::parse_keyspace_identity(local_state.get_region().get_start_key())
+                .map(|identity| identity.keyspace_id().get())
                 .unwrap_or_default()
         })
 }

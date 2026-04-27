@@ -569,7 +569,7 @@ fn parse_lock_info(
 pub mod test_util {
     use std::sync::Mutex;
 
-    use api_version::ApiV2;
+    use api_version::ActiveLayout;
     use bytes::Bytes;
     use tidb_query_datatype::{
         codec::{
@@ -603,7 +603,10 @@ pub mod test_util {
             if self.keyspace_id == 0 {
                 return self.i_to_key(i);
             }
-            let mut key = ApiV2::get_txn_keyspace_prefix(self.keyspace_id);
+            let mut key = ActiveLayout::keyspace_start_key(
+                api_version::KeyspaceIdentity::from_keyspace_id(self.keyspace_id)
+                    .expect("keyspace id must fit in 24 bits"),
+            );
             key.extend_from_slice(&self.i_to_key(i));
             key
         }
@@ -624,7 +627,10 @@ pub mod test_util {
 
         pub fn gen_row_outer_key(&self, table_id: i64, i: usize) -> Vec<u8> {
             let table_key = self.gen_row_key(table_id, i);
-            let mut key = ApiV2::get_txn_keyspace_prefix(self.keyspace_id);
+            let mut key = ActiveLayout::keyspace_start_key(
+                api_version::KeyspaceIdentity::from_keyspace_id(self.keyspace_id)
+                    .expect("keyspace id must fit in 24 bits"),
+            );
             key.extend_from_slice(&table_key);
             key
         }

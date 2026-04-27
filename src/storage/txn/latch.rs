@@ -3,7 +3,7 @@
 // #[PerformanceCriticalPath]
 use std::collections::VecDeque;
 
-use api_version::ApiV2;
+use api_version::ActiveLayout;
 use crossbeam::utils::CachePadded;
 use kvengine::table::TxnFile;
 use parking_lot::{Mutex, MutexGuard};
@@ -142,8 +142,9 @@ impl Lock {
         let mut check_and_fix_keyspace_id = |key: &Key| {
             if is_first {
                 is_first = false;
-                let keyspace_id_of_key =
-                    ApiV2::get_u32_keyspace_id_by_key(key.as_encoded()).unwrap_or_default();
+                let keyspace_id_of_key = ActiveLayout::parse_keyspace_identity(key.as_encoded())
+                    .map(|identity| identity.keyspace_id().get())
+                    .unwrap_or_default();
                 if keyspace_id != keyspace_id_of_key {
                     // TODO: change to warning after client-rust is fixed.
                     debug!(
@@ -185,7 +186,7 @@ impl Lock {
 
     pub fn hash(key: &Key) -> u64 {
         let raw_key = key.to_raw().unwrap();
-        if let Some(keyspace_prefix) = ApiV2::get_keyspace_prefix(&raw_key) {
+        if let Some(keyspace_prefix) = ActiveLayout::get_keyspace_prefix(&raw_key) {
             farmhash::fingerprint64(&raw_key[keyspace_prefix.len()..])
         } else {
             farmhash::fingerprint64(&raw_key)

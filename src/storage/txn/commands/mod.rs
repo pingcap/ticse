@@ -33,6 +33,7 @@ use std::{
 
 pub use acquire_pessimistic_lock::AcquirePessimisticLock;
 pub use acquire_pessimistic_lock_resumed::AcquirePessimisticLockResumed;
+use api_version::{ActiveLayout, KeyRewriter};
 pub use check_secondary_locks::CheckSecondaryLocks;
 pub use check_txn_status::CheckTxnStatus;
 pub use cleanup::Cleanup;
@@ -53,7 +54,7 @@ pub use rollback::Rollback;
 use tikv_util::deadline::Deadline;
 use tracker::RequestType;
 pub use txn_heart_beat::TxnHeartBeat;
-use txn_types::{Key, TimeStamp, Value, Write};
+use txn_types::{Key, Mutation as TxnMutation, TimeStamp, Value, Write};
 
 use crate::storage::{
     Result as StorageResult, Snapshot, Statistics,
@@ -104,6 +105,43 @@ pub enum Command {
     TxnFile(TxnFileCommand),
 }
 
+fn txn_mutation_from_request(
+    key_rewriter: &mut KeyRewriter<ActiveLayout>,
+    ctx: &Context,
+    mut mutation: kvproto::kvrpcpb::Mutation,
+) -> TxnMutation {
+    let assertion = mutation.get_assertion();
+    match mutation.get_op() {
+        Op::Put => TxnMutation::Put(
+            (
+                key_rewriter.encode_txn_key(ctx, mutation.get_key()),
+                mutation.take_value(),
+            ),
+            assertion,
+        ),
+        Op::Del => TxnMutation::Delete(
+            key_rewriter.encode_txn_key(ctx, mutation.get_key()),
+            assertion,
+        ),
+        Op::Lock => TxnMutation::Lock(
+            key_rewriter.encode_txn_key(ctx, mutation.get_key()),
+            assertion,
+        ),
+        Op::Insert => TxnMutation::Insert(
+            (
+                key_rewriter.encode_txn_key(ctx, mutation.get_key()),
+                mutation.take_value(),
+            ),
+            assertion,
+        ),
+        Op::CheckNotExists => TxnMutation::CheckNotExists(
+            key_rewriter.encode_txn_key(ctx, mutation.get_key()),
+            assertion,
+        ),
+        _ => panic!("mismatch Op in prewrite mutations"),
+    }
+}
+
 /// A `Command` with its return type, reified as the generic parameter `T`.
 ///
 /// Incoming grpc requests (like `CommitRequest`, `PrewriteRequest`) are
@@ -151,16 +189,45 @@ impl<T> From<TypedCommand<T>> for Command {
 
 impl From<PrewriteRequest> for TypedCommand<PrewriteResult> {
     fn from(mut req: PrewriteRequest) -> Self {
+        let ctx = req.take_context();
+        let mut key_rewriter = KeyRewriter::<ActiveLayout>::default();
+
+        let primary_lock = {
+            #[cfg(feature = "api-v3-only")]
+            {
+                key_rewriter.physical_txn_key_bytes(&ctx, req.get_primary_lock())
+            }
+            #[cfg(not(feature = "api-v3-only"))]
+            {
+                req.take_primary_lock()
+            }
+        };
+
         let for_update_ts = req.get_for_update_ts();
         let secondary_keys = if req.get_use_async_commit() {
-            Some(req.get_secondaries().into())
+            #[cfg(feature = "api-v3-only")]
+            {
+                Some(
+                    req.get_secondaries()
+                        .iter()
+                        .map(|k| key_rewriter.physical_txn_key_bytes(&ctx, k))
+                        .collect(),
+                )
+            }
+            #[cfg(not(feature = "api-v3-only"))]
+            {
+                Some(req.get_secondaries().into())
+            }
         } else {
             None
         };
         if for_update_ts == 0 {
             Prewrite::new(
-                req.take_mutations().into_iter().map(Into::into).collect(),
-                req.take_primary_lock(),
+                req.take_mutations()
+                    .into_iter()
+                    .map(|m| txn_mutation_from_request(&mut key_rewriter, &ctx, m))
+                    .collect(),
+                primary_lock,
                 req.get_start_version().into(),
                 req.get_lock_ttl(),
                 req.get_skip_constraint_check(),
@@ -171,19 +238,19 @@ impl From<PrewriteRequest> for TypedCommand<PrewriteResult> {
                 req.get_try_one_pc(),
                 req.get_assertion_level(),
                 req.get_txn_file_chunks().into(),
-                req.take_context(),
+                ctx,
             )
         } else {
             let pessimistic_actions = req.take_pessimistic_actions();
             let mutations = req
                 .take_mutations()
                 .into_iter()
-                .map(Into::into)
+                .map(|m| txn_mutation_from_request(&mut key_rewriter, &ctx, m))
                 .zip(pessimistic_actions)
                 .collect();
             PrewritePessimistic::new(
                 mutations,
-                req.take_primary_lock(),
+                primary_lock,
                 req.get_start_version().into(),
                 req.get_lock_ttl(),
                 for_update_ts.into(),
@@ -194,7 +261,7 @@ impl From<PrewriteRequest> for TypedCommand<PrewriteResult> {
                 req.get_try_one_pc(),
                 req.get_assertion_level(),
                 req.get_txn_file_chunks().into(),
-                req.take_context(),
+                ctx,
             )
         }
     }
@@ -202,12 +269,26 @@ impl From<PrewriteRequest> for TypedCommand<PrewriteResult> {
 
 impl From<PessimisticLockRequest> for TypedCommand<StorageResult<PessimisticLockResults>> {
     fn from(mut req: PessimisticLockRequest) -> Self {
+        let ctx = req.take_context();
+        let mut key_rewriter = KeyRewriter::<ActiveLayout>::default();
+
+        let primary_lock = {
+            #[cfg(feature = "api-v3-only")]
+            {
+                key_rewriter.physical_txn_key_bytes(&ctx, req.get_primary_lock())
+            }
+            #[cfg(not(feature = "api-v3-only"))]
+            {
+                req.take_primary_lock()
+            }
+        };
+
         let keys = req
             .take_mutations()
             .into_iter()
             .map(|x| match x.get_op() {
                 Op::PessimisticLock => (
-                    Key::from_raw(x.get_key()),
+                    key_rewriter.encode_txn_key(&ctx, x.get_key()),
                     x.get_assertion() == Assertion::NotExist,
                 ),
                 _ => panic!("mismatch Op in pessimistic lock mutations"),
@@ -221,7 +302,7 @@ impl From<PessimisticLockRequest> for TypedCommand<StorageResult<PessimisticLock
 
         AcquirePessimisticLock::new(
             keys,
-            req.take_primary_lock(),
+            primary_lock,
             req.get_start_version().into(),
             req.get_lock_ttl(),
             req.get_is_first_lock(),
@@ -232,14 +313,20 @@ impl From<PessimisticLockRequest> for TypedCommand<StorageResult<PessimisticLock
             req.get_check_existence(),
             req.get_lock_only_if_exists(),
             allow_lock_with_conflict,
-            req.take_context(),
+            ctx,
         )
     }
 }
 
 impl From<CommitRequest> for TypedCommand<TxnStatus> {
     fn from(mut req: CommitRequest) -> Self {
-        let keys = req.get_keys().iter().map(|x| Key::from_raw(x)).collect();
+        let ctx = req.take_context();
+        let mut key_rewriter = KeyRewriter::<ActiveLayout>::default();
+        let keys = req
+            .get_keys()
+            .iter()
+            .map(|k| key_rewriter.encode_txn_key(&ctx, k))
+            .collect();
 
         Commit::new(
             keys,
@@ -247,36 +334,45 @@ impl From<CommitRequest> for TypedCommand<TxnStatus> {
             req.get_commit_version().into(),
             req.get_use_async_commit(),
             req.get_is_txn_file(),
-            req.take_context(),
+            ctx,
         )
     }
 }
 
 impl From<CleanupRequest> for TypedCommand<()> {
     fn from(mut req: CleanupRequest) -> Self {
+        let ctx = req.take_context();
+        let mut key_rewriter = KeyRewriter::<ActiveLayout>::default();
         Cleanup::new(
-            Key::from_raw(req.get_key()),
+            key_rewriter.encode_txn_key(&ctx, req.get_key()),
             req.get_start_version().into(),
             req.get_current_ts().into(),
-            req.take_context(),
+            ctx,
         )
     }
 }
 
 impl From<BatchRollbackRequest> for TypedCommand<()> {
     fn from(mut req: BatchRollbackRequest) -> Self {
-        let keys = req.get_keys().iter().map(|x| Key::from_raw(x)).collect();
+        let ctx = req.take_context();
+        let mut key_rewriter = KeyRewriter::<ActiveLayout>::default();
+        let keys = req
+            .get_keys()
+            .iter()
+            .map(|k| key_rewriter.encode_txn_key(&ctx, k))
+            .collect();
         Rollback::new(
             keys,
             req.get_start_version().into(),
             req.get_is_txn_file(),
-            req.take_context(),
+            ctx,
         )
     }
 }
 
 impl From<PessimisticRollbackRequest> for TypedCommand<Vec<StorageResult<()>>> {
     fn from(mut req: PessimisticRollbackRequest) -> Self {
+        let ctx = req.take_context();
         // If the keys are empty, try to scan locks with specified `start_ts` and
         // `for_update_ts`, and then pass them to a new pessimitic rollback
         // command to clean up, just like resolve lock with read phase.
@@ -285,16 +381,21 @@ impl From<PessimisticRollbackRequest> for TypedCommand<Vec<StorageResult<()>>> {
                 req.get_start_version().into(),
                 req.get_for_update_ts().into(),
                 None,
-                req.take_context(),
+                ctx,
             )
         } else {
-            let keys = req.get_keys().iter().map(|x| Key::from_raw(x)).collect();
+            let mut key_rewriter = KeyRewriter::<ActiveLayout>::default();
+            let keys = req
+                .get_keys()
+                .iter()
+                .map(|k| key_rewriter.encode_txn_key(&ctx, k))
+                .collect();
             PessimisticRollback::new(
                 keys,
                 req.get_start_version().into(),
                 req.get_for_update_ts().into(),
                 None,
-                req.take_context(),
+                ctx,
             )
         }
     }
@@ -302,20 +403,24 @@ impl From<PessimisticRollbackRequest> for TypedCommand<Vec<StorageResult<()>>> {
 
 impl From<TxnHeartBeatRequest> for TypedCommand<TxnStatus> {
     fn from(mut req: TxnHeartBeatRequest) -> Self {
+        let ctx = req.take_context();
+        let mut key_rewriter = KeyRewriter::<ActiveLayout>::default();
         TxnHeartBeat::new(
-            Key::from_raw(req.get_primary_lock()),
+            key_rewriter.encode_txn_key(&ctx, req.get_primary_lock()),
             req.get_start_version().into(),
             req.get_advise_lock_ttl(),
             req.get_is_txn_file(),
-            req.take_context(),
+            ctx,
         )
     }
 }
 
 impl From<CheckTxnStatusRequest> for TypedCommand<TxnStatus> {
     fn from(mut req: CheckTxnStatusRequest) -> Self {
+        let ctx = req.take_context();
+        let mut key_rewriter = KeyRewriter::<ActiveLayout>::default();
         CheckTxnStatus::new(
-            Key::from_raw(req.get_primary_key()),
+            key_rewriter.encode_txn_key(&ctx, req.get_primary_key()),
             req.get_lock_ts().into(),
             req.get_caller_start_ts().into(),
             req.get_current_ts().into(),
@@ -324,30 +429,34 @@ impl From<CheckTxnStatusRequest> for TypedCommand<TxnStatus> {
             req.get_resolving_pessimistic_lock(),
             req.get_is_txn_file(),
             req.get_verify_is_primary(),
-            req.take_context(),
+            ctx,
         )
     }
 }
 
 impl From<CheckSecondaryLocksRequest> for TypedCommand<SecondaryLocksStatus> {
     fn from(mut req: CheckSecondaryLocksRequest) -> Self {
+        let ctx = req.take_context();
+        let mut key_rewriter = KeyRewriter::<ActiveLayout>::default();
         CheckSecondaryLocks::new(
             req.take_keys()
                 .into_iter()
-                .map(|k| Key::from_raw(&k))
+                .map(|k| key_rewriter.encode_txn_key(&ctx, &k))
                 .collect(),
             req.get_start_version().into(),
-            req.take_context(),
+            ctx,
         )
     }
 }
 
 impl From<ResolveLockRequest> for TypedCommand<()> {
     fn from(mut req: ResolveLockRequest) -> Self {
+        let ctx = req.take_context();
+        let mut key_rewriter = KeyRewriter::<ActiveLayout>::default();
         let resolve_keys: Vec<Key> = req
             .get_keys()
             .iter()
-            .map(|key| Key::from_raw(key))
+            .map(|k| key_rewriter.encode_txn_key(&ctx, k))
             .collect();
         let txn_file_status: HashMap<TimeStamp, TimeStamp> = req
             .get_txn_infos()
@@ -369,15 +478,9 @@ impl From<ResolveLockRequest> for TypedCommand<()> {
                 .collect()
         };
         if !txn_file_status.is_empty() {
-            ResolveLock::new(
-                txn_status,
-                None,
-                vec![],
-                txn_file_status,
-                req.take_context(),
-            )
+            ResolveLock::new(txn_status, None, vec![], txn_file_status, ctx)
         } else if resolve_keys.is_empty() && !req.get_is_txn_file() {
-            ResolveLockReadPhase::new(txn_status, None, req.take_context())
+            ResolveLockReadPhase::new(txn_status, None, ctx)
         } else {
             let start_ts: TimeStamp = req.get_start_version().into();
             assert!(!start_ts.is_zero());
@@ -387,7 +490,7 @@ impl From<ResolveLockRequest> for TypedCommand<()> {
                 commit_ts,
                 resolve_keys,
                 req.get_is_txn_file(),
-                req.take_context(),
+                ctx,
             )
         }
     }
@@ -395,7 +498,9 @@ impl From<ResolveLockRequest> for TypedCommand<()> {
 
 impl From<MvccGetByKeyRequest> for TypedCommand<MvccInfo> {
     fn from(mut req: MvccGetByKeyRequest) -> Self {
-        MvccByKey::new(Key::from_raw(req.get_key()), req.take_context())
+        let ctx = req.take_context();
+        let mut key_rewriter = KeyRewriter::<ActiveLayout>::default();
+        MvccByKey::new(key_rewriter.encode_txn_key(&ctx, req.get_key()), ctx)
     }
 }
 
