@@ -389,8 +389,20 @@ Lock resolution has two parts:
 
 Transaction status checks are expensive and cached:
 - `TxnStatus` caches commit_ts per transaction using a DashMap.
+  The cache key stays at `start_ts`: it stores transaction outcome only,
+  not the final write shape of each scanned lock.
 - It reads primary lock and writes using `CloudReader` on snapshots.
 - For async commit, it inspects secondary locks to compute commit_ts.
+
+Committed-lock materialization is a separate step from status lookup:
+- Once restore proves a lock is committed, it must still validate
+  `commit_ts > start_ts` and `commit_ts >= min_commit_ts`.
+- Restore mirrors online commit semantics for the final write record.
+  In particular, a committed leftover pessimistic lock is restored as
+  `WriteType::Lock`, not rejected or silently dropped.
+- Restore also preserves the commit metadata that still matters offline:
+  `last_change_ts`, `versions_to_last_change`, `txn_source`, and the
+  overlapped-rollback marker when the lock already recorded that `commit_ts`.
 
 Concurrency pitfalls:
 - `apply_custom_log_in_recover` conflicts with `load_unloaded_tables`.
