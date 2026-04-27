@@ -3,6 +3,7 @@
 #![cfg_attr(not(test), allow(dead_code))]
 
 pub(crate) mod context;
+pub(crate) mod error;
 pub(crate) mod export;
 pub(crate) mod metadata;
 pub(crate) mod parquet;
@@ -15,6 +16,7 @@ pub(crate) mod snapshot_reader {
 }
 
 pub use context::PackedExportContext;
+pub use error::{Error, ErrorKind, Result, ResultContext};
 pub use export::{
     ExportColumn, ExportColumns, ExportTableTarget, IcebergColumn, IcebergColumnBatch,
     ResolvedExportTable,

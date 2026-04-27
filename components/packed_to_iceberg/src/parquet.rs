@@ -20,8 +20,8 @@ use parquet::{
 use tidb_query_datatype::codec::Datum;
 
 use crate::{
-    IcebergColumn, IcebergColumnBatch, context::PackedExportContext,
-    export::validate_columnar_shape,
+    ErrorKind, IcebergColumn, IcebergColumnBatch, Result, ResultContext,
+    context::PackedExportContext, export::validate_columnar_shape,
 };
 
 /// One in-memory parquet data file payload built from one `IcebergColumnBatch`.
@@ -43,61 +43,61 @@ pub struct IcebergDataFileFacts {
 impl IcebergColumnBatch {
     /// Encode this batch into one parquet data file payload, ready for a later
     /// DFS/object-store write seam.
-    pub fn encode_parquet_bytes(&self) -> Result<IcebergParquetBytes, String> {
+    pub fn encode_parquet_bytes(&self) -> Result<IcebergParquetBytes> {
         validate_columnar_shape(&self.columns)?;
         let schema = self.parquet_schema()?;
         let mut writer =
             SerializedFileWriter::new(Cursor::new(Vec::new()), schema, Default::default())
-                .map_err(|e| {
-                    format!(
-                        "failed to create parquet writer for {}.{}: {e}",
-                        self.database_name, self.table_name
-                    )
-                })?;
-        let mut row_group_writer = writer.next_row_group().map_err(|e| {
-            format!(
-                "failed to open parquet row group for {}.{}: {e}",
-                self.database_name, self.table_name
-            )
-        })?;
+                .with_context(format_args!(
+                    "failed to create parquet writer for {}.{}",
+                    self.database_name, self.table_name
+                ))?;
+        let mut row_group_writer = writer.next_row_group().with_context(format_args!(
+            "failed to open parquet row group for {}.{}",
+            self.database_name, self.table_name
+        ))?;
 
         for (field_idx, column) in self.columns.iter().enumerate() {
-            let Some(mut column_writer) = row_group_writer
-                .next_column()
-                .map_err(|e| format!("failed to open parquet column {}: {e}", column.field.name))?
+            let Some(mut column_writer) = row_group_writer.next_column().with_context(
+                format_args!("failed to open parquet column {}", column.field.name),
+            )?
             else {
-                return Err(format!(
-                    "parquet schema ended before field {} at index {}",
-                    column.field.name, field_idx
-                ));
+                return Err(ErrorKind::RawMessage(
+                    format_args!(
+                        "parquet schema ended before field {} at index {}",
+                        column.field.name, field_idx
+                    )
+                    .to_string(),
+                )
+                .into());
             };
 
             column_writer.write_column(column)?;
-            column_writer.close().map_err(|e| {
-                format!("failed to close parquet column {}: {e}", column.field.name)
-            })?;
+            column_writer.close().with_context(format_args!(
+                "failed to close parquet column {}",
+                column.field.name
+            ))?;
         }
 
         if row_group_writer
             .next_column()
-            .map_err(|e| format!("failed to finish parquet row group columns: {e}"))?
+            .with_context("failed to finish parquet row group columns")?
             .is_some()
         {
-            return Err("parquet schema has more columns than the Iceberg batch".to_owned());
+            return Err(ErrorKind::RawMessage(
+                "parquet schema has more columns than the Iceberg batch".to_string(),
+            )
+            .into());
         }
-        row_group_writer.close().map_err(|e| {
-            format!(
-                "failed to close parquet row group for {}.{}: {e}",
-                self.database_name, self.table_name
-            )
-        })?;
+        row_group_writer.close().with_context(format_args!(
+            "failed to close parquet row group for {}.{}",
+            self.database_name, self.table_name
+        ))?;
 
-        let buffer = writer.into_inner().map_err(|e| {
-            format!(
-                "failed to finish parquet bytes for {}.{}: {e}",
-                self.database_name, self.table_name
-            )
-        })?;
+        let buffer = writer.into_inner().with_context(format_args!(
+            "failed to finish parquet bytes for {}.{}",
+            self.database_name, self.table_name
+        ))?;
         Ok(IcebergParquetBytes {
             row_count: self.row_count(),
             bytes: Bytes::from(buffer.into_inner()),
@@ -105,15 +105,17 @@ impl IcebergColumnBatch {
     }
 }
 
-fn field_primitive_type(
-    field: &IcebergSpecNestedField,
-) -> Result<&IcebergSpecPrimitiveType, String> {
+fn field_primitive_type(field: &IcebergSpecNestedField) -> Result<&IcebergSpecPrimitiveType> {
     match field.field_type.as_ref() {
         IcebergSpecType::Primitive(primitive) => Ok(primitive),
-        other => Err(format!(
-            "field {} has non-primitive Iceberg type {:?}",
-            field.name, other
-        )),
+        other => Err(ErrorKind::RawMessage(
+            format_args!(
+                "field {} has non-primitive Iceberg type {:?}",
+                field.name, other
+            )
+            .to_string(),
+        )
+        .into()),
     }
 }
 
@@ -122,13 +124,12 @@ impl PackedExportContext {
         &mut self,
         parquet: &IcebergParquetBytes,
         object_key: String,
-    ) -> Result<IcebergDataFileFacts, String> {
-        let file_size_bytes = u64::try_from(parquet.bytes.len()).map_err(|e| {
-            format!("failed to report size for iceberg parquet object {object_key}: {e}")
-        })?;
+    ) -> Result<IcebergDataFileFacts> {
+        let file_size_bytes = u64::try_from(parquet.bytes.len()).with_context(format_args!(
+            "failed to report size for iceberg parquet object {object_key}"
+        ))?;
         self.put_object(object_key.clone(), parquet.bytes.clone())
-            .await
-            .map_err(|e| format!("failed to write iceberg parquet object {object_key}: {e}"))?;
+            .await?;
         Ok(IcebergDataFileFacts {
             object_key,
             file_size_bytes,
@@ -138,45 +139,45 @@ impl PackedExportContext {
 }
 
 trait ParquetBatchSchemaExt {
-    fn parquet_schema(&self) -> Result<Arc<ParquetSchemaType>, String>;
+    fn parquet_schema(&self) -> Result<Arc<ParquetSchemaType>>;
 }
 
 impl ParquetBatchSchemaExt for IcebergColumnBatch {
-    fn parquet_schema(&self) -> Result<Arc<ParquetSchemaType>, String> {
+    fn parquet_schema(&self) -> Result<Arc<ParquetSchemaType>> {
         self.to_iceberg_schema()?.parquet_schema()
     }
 }
 
 trait ParquetSchemaExt {
-    fn parquet_schema(&self) -> Result<Arc<ParquetSchemaType>, String>;
+    fn parquet_schema(&self) -> Result<Arc<ParquetSchemaType>>;
 }
 
 impl ParquetSchemaExt for IcebergSpecSchema {
-    fn parquet_schema(&self) -> Result<Arc<ParquetSchemaType>, String> {
+    fn parquet_schema(&self) -> Result<Arc<ParquetSchemaType>> {
         let arrow_schema = schema_to_arrow_schema(self)
-            .map_err(|e| format!("failed to convert Iceberg schema to Arrow schema: {e}"))?;
+            .with_context("failed to convert Iceberg schema to Arrow schema")?;
         let parquet_schema = arrow_to_parquet_schema(&arrow_schema)
-            .map_err(|e| format!("failed to convert Arrow schema to Parquet schema: {e}"))?;
+            .with_context("failed to convert Arrow schema to Parquet schema")?;
         ParquetSchemaType::group_type_builder("schema")
             .with_fields(parquet_schema.root_schema().get_fields().to_vec())
             .build()
             .map(Arc::new)
-            .map_err(|e| format!("failed to build Parquet schema root: {e}"))
+            .with_context("failed to build Parquet schema root")
     }
 }
 
 trait ParquetColumnWriterExt {
-    fn write_column(&mut self, column: &IcebergColumn) -> Result<(), String>;
+    fn write_column(&mut self, column: &IcebergColumn) -> Result<()>;
 
     fn write_physical_column<T: ParquetDataType>(
         &mut self,
         column: &IcebergColumn,
         values: ParquetVals<T>,
-    ) -> Result<(), String>;
+    ) -> Result<()>;
 }
 
 impl ParquetColumnWriterExt for SerializedColumnWriter<'_> {
-    fn write_column(&mut self, column: &IcebergColumn) -> Result<(), String> {
+    fn write_column(&mut self, column: &IcebergColumn) -> Result<()> {
         match field_primitive_type(&column.field)? {
             IcebergSpecPrimitiveType::Long | IcebergSpecPrimitiveType::Timestamp => {
                 self.write_physical_column::<Int64Type>(column, ParquetVals::try_from(column)?)
@@ -184,10 +185,14 @@ impl ParquetColumnWriterExt for SerializedColumnWriter<'_> {
             IcebergSpecPrimitiveType::String => {
                 self.write_physical_column::<ByteArrayType>(column, ParquetVals::try_from(column)?)
             }
-            other => Err(format!(
-                "parquet encoding does not support Iceberg field {} type {:?}",
-                column.field.name, other
-            )),
+            other => Err(ErrorKind::RawMessage(
+                format_args!(
+                    "parquet encoding does not support Iceberg field {} type {:?}",
+                    column.field.name, other
+                )
+                .to_string(),
+            )
+            .into()),
         }
     }
 
@@ -195,24 +200,26 @@ impl ParquetColumnWriterExt for SerializedColumnWriter<'_> {
         &mut self,
         column: &IcebergColumn,
         values: ParquetVals<T>,
-    ) -> Result<(), String> {
+    ) -> Result<()> {
         let written = self
             .typed::<T>()
             .write_batch(values.as_slice(), values.def_levels(), None)
-            .map_err(|e| {
-                format!(
-                    "failed to write parquet {} column {}: {e}",
+            .with_context(format_args!(
+                "failed to write parquet {} column {}",
+                values.value_name(),
+                column.field.name
+            ))?;
+        if written != values.len() {
+            return Err(ErrorKind::RawMessage(
+                format_args!(
+                    "parquet writer only wrote {written} of {} {} values for column {}",
+                    values.len(),
                     values.value_name(),
                     column.field.name
                 )
-            })?;
-        if written != values.len() {
-            return Err(format!(
-                "parquet writer only wrote {written} of {} {} values for column {}",
-                values.len(),
-                values.value_name(),
-                column.field.name
-            ));
+                .to_string(),
+            )
+            .into());
         }
         Ok(())
     }
@@ -228,8 +235,8 @@ impl<T: ParquetDataType> ParquetVals<T> {
     fn from_column(
         column: &IcebergColumn,
         value_name: &'static str,
-        mut convert_present: impl FnMut(usize, &Datum) -> Result<T::T, String>,
-    ) -> Result<Self, String> {
+        mut convert_present: impl FnMut(usize, &Datum) -> Result<T::T>,
+    ) -> Result<Self> {
         let mut present_values = Vec::with_capacity(column.values.len());
         let mut def_levels =
             (!column.field.required).then(|| Vec::with_capacity(column.values.len()));
@@ -275,12 +282,16 @@ impl<T: ParquetDataType> ParquetVals<T> {
         column: &IcebergColumn,
         row_idx: usize,
         def_levels: &mut Option<Vec<i16>>,
-    ) -> Result<(), String> {
+    ) -> Result<()> {
         if column.field.required {
-            return Err(format!(
-                "row {row_idx} column {} is null but the Iceberg field is required",
-                column.field.name
-            ));
+            return Err(ErrorKind::RawMessage(
+                format_args!(
+                    "row {row_idx} column {} is null but the Iceberg field is required",
+                    column.field.name
+                )
+                .to_string(),
+            )
+            .into());
         }
         def_levels
             .as_mut()
@@ -291,83 +302,100 @@ impl<T: ParquetDataType> ParquetVals<T> {
 }
 
 impl TryFrom<&IcebergColumn> for ParquetVals<Int64Type> {
-    type Error = String;
+    type Error = crate::Error;
 
-    fn try_from(column: &IcebergColumn) -> Result<Self, Self::Error> {
+    fn try_from(column: &IcebergColumn) -> std::result::Result<Self, Self::Error> {
         match field_primitive_type(&column.field)? {
             IcebergSpecPrimitiveType::Long => {
-                Self::from_column(column, "long", |row_idx, value| match value {
+                Self::from_column(column, "long", |row_idx, value| {
+                    match value {
                     Datum::I64(value) => Ok(*value),
                     Datum::U64(value) => i64::try_from(*value).map_err(|e| {
-                        format!(
+                        ErrorKind::RawMessage(format_args!(
                             "row {row_idx} column {} expected i64-compatible integer for parquet encoding: {e}",
                             column.field.name
-                        )
+                        ).to_string())
+                        .into()
                     }),
-                    other => Err(format!(
+                    other => Err(ErrorKind::RawMessage(format_args!(
                         "row {row_idx} column {} expected integer datum for parquet encoding, got {other:?}",
                         column.field.name
-                    )),
+                    ).to_string())
+                    .into()),
+                }
                 })
             }
             IcebergSpecPrimitiveType::Timestamp => {
-                Self::from_column(column, "datetime", |row_idx, value| match value {
-                    Datum::Time(value) => NaiveDate::from_ymd_opt(
-                        value.year() as i32,
-                        value.month(),
-                        value.day(),
-                    )
-                    .and_then(|date| {
-                        date.and_hms_micro_opt(
-                            value.hour(),
-                            value.minute(),
-                            value.second(),
-                            value.micro(),
-                        )
-                    })
-                    .map(|datetime| datetime.and_utc().timestamp_micros())
-                    .ok_or_else(|| {
-                        format!(
-                            "column {} has invalid TiDB datetime {value}",
-                            column.field.name
-                        )
-                    }),
-                    other => Err(format!(
+                Self::from_column(column, "datetime", |row_idx, value| {
+                    match value {
+                    Datum::Time(value) => {
+                        NaiveDate::from_ymd_opt(value.year() as i32, value.month(), value.day())
+                            .and_then(|date| {
+                                date.and_hms_micro_opt(
+                                    value.hour(),
+                                    value.minute(),
+                                    value.second(),
+                                    value.micro(),
+                                )
+                            })
+                            .map(|datetime| datetime.and_utc().timestamp_micros())
+                            .ok_or_else(|| {
+                                ErrorKind::RawMessage(format_args!(
+                                    "column {} has invalid TiDB datetime {value}",
+                                    column.field.name
+                                ).to_string())
+                                .into()
+                            })
+                    }
+                    other => Err(ErrorKind::RawMessage(format_args!(
                         "row {row_idx} column {} expected datetime datum for parquet encoding, got {other:?}",
                         column.field.name
-                    )),
+                    ).to_string())
+                    .into()),
+                }
                 })
             }
-            other => Err(format!(
-                "parquet int64 encoding does not support Iceberg field {} type {:?}",
-                column.field.name, other
-            )),
+            other => Err(ErrorKind::RawMessage(
+                format_args!(
+                    "parquet int64 encoding does not support Iceberg field {} type {:?}",
+                    column.field.name, other
+                )
+                .to_string(),
+            )
+            .into()),
         }
     }
 }
 
 impl TryFrom<&IcebergColumn> for ParquetVals<ByteArrayType> {
-    type Error = String;
+    type Error = crate::Error;
 
-    fn try_from(column: &IcebergColumn) -> Result<Self, Self::Error> {
+    fn try_from(column: &IcebergColumn) -> std::result::Result<Self, Self::Error> {
         match field_primitive_type(&column.field)? {
             IcebergSpecPrimitiveType::String => {
-                Self::from_column(column, "string", |row_idx, value| match value {
+                Self::from_column(column, "string", |row_idx, value| {
+                    match value {
                     Datum::Bytes(value) => {
                         let value = String::from_utf8_lossy(value);
                         Ok(ByteArray::from(value.as_ref()))
                     }
                     Datum::Dec(value) => Ok(ByteArray::from(value.to_string().as_str())),
-                    other => Err(format!(
+                    other => Err(ErrorKind::RawMessage(format_args!(
                         "row {row_idx} column {} expected string-compatible datum for parquet encoding, got {other:?}",
                         column.field.name
-                    )),
+                    ).to_string())
+                    .into()),
+                }
                 })
             }
-            other => Err(format!(
-                "parquet byte-array encoding does not support Iceberg field {} type {:?}",
-                column.field.name, other
-            )),
+            other => Err(ErrorKind::RawMessage(
+                format_args!(
+                    "parquet byte-array encoding does not support Iceberg field {} type {:?}",
+                    column.field.name, other
+                )
+                .to_string(),
+            )
+            .into()),
         }
     }
 }

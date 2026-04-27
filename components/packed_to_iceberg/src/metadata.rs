@@ -28,7 +28,10 @@ use iceberg::{
 use url::Url;
 use uuid::Uuid;
 
-use crate::{IcebergColumnBatch, IcebergDataFileFacts, context::PackedExportContext};
+use crate::{
+    ErrorKind, IcebergColumnBatch, IcebergDataFileFacts, Result, ResultContext,
+    context::PackedExportContext,
+};
 
 /// Minimal persisted-file facts returned after writing the first Iceberg table
 /// metadata JSON to one DFS/object-store key.
@@ -53,7 +56,7 @@ pub struct IcebergSnapshotManifestFacts {
 
 impl IcebergColumnBatch {
     /// Convert the current batch columns into an official Iceberg schema.
-    pub fn to_iceberg_schema(&self) -> Result<IcebergSpecSchema, String> {
+    pub fn to_iceberg_schema(&self) -> Result<IcebergSpecSchema> {
         let iceberg_fields = self
             .columns
             .iter()
@@ -62,7 +65,7 @@ impl IcebergColumnBatch {
         IcebergSpecSchema::builder()
             .with_fields(iceberg_fields)
             .build()
-            .map_err(|e| format!("failed to build iceberg schema: {e}"))
+            .with_context("failed to build iceberg schema")
     }
 
     /// Assemble the official Iceberg table-creation input for this table once
@@ -70,10 +73,13 @@ impl IcebergColumnBatch {
     pub fn to_iceberg_table_creation(
         &self,
         table_location: impl Into<String>,
-    ) -> Result<TableCreation, String> {
+    ) -> Result<TableCreation> {
         let table_location = table_location.into();
         if table_location.is_empty() {
-            return Err("iceberg table location cannot be empty".to_owned());
+            return Err(ErrorKind::RawMessage(
+                "iceberg table location cannot be empty".to_string(),
+            )
+            .into());
         }
         Ok(TableCreation::builder()
             .name(self.table_name.clone())
@@ -90,24 +96,23 @@ impl IcebergColumnBatch {
     pub fn build_initial_table_metadata(
         &self,
         table_location: impl Into<String>,
-    ) -> Result<IcebergSpecTableMetadata, String> {
+    ) -> Result<IcebergSpecTableMetadata> {
         let fresh = self.with_fresh_field_ids()?;
         IcebergSpecTableMetadataBuilder::from_table_creation(
             fresh.to_iceberg_table_creation(table_location.into())?,
         )
-        .map_err(|e| {
-            format!(
-                "failed to start iceberg table metadata builder for {}.{}: {e}",
-                self.database_name, self.table_name
-            )
-        })
+        .with_context(format_args!(
+            "failed to start iceberg table metadata builder for {}.{}",
+            self.database_name, self.table_name
+        ))
         .and_then(|builder| {
-            builder.build().map(|result| result.metadata).map_err(|e| {
-                format!(
-                    "failed to build iceberg table metadata for {}.{}: {e}",
+            builder
+                .build()
+                .map(|result| result.metadata)
+                .with_context(format_args!(
+                    "failed to build iceberg table metadata for {}.{}",
                     self.database_name, self.table_name
-                )
-            })
+                ))
         })
     }
 }
@@ -119,30 +124,34 @@ pub trait IcebergTableMetadataExt {
     fn with_initial_append_snapshot_files(
         &self,
         added_data_files: &[IcebergSpecDataFile],
-    ) -> Result<IcebergSpecTableMetadata, String>;
+    ) -> Result<IcebergSpecTableMetadata>;
 
     fn initial_append_snapshot(
         &self,
         added_data_files: &[IcebergSpecDataFile],
-    ) -> Result<IcebergSpecSnapshot, String>;
+    ) -> Result<IcebergSpecSnapshot>;
 
     fn manifest_for_snapshot_added_files(
         &self,
         snapshot: &IcebergSpecSnapshot,
         added_data_files: &[IcebergSpecDataFile],
-    ) -> Result<IcebergSpecManifest, String>;
+    ) -> Result<IcebergSpecManifest>;
 }
 
 impl IcebergTableMetadataExt for IcebergSpecTableMetadata {
     fn with_initial_append_snapshot_files(
         &self,
         added_data_files: &[IcebergSpecDataFile],
-    ) -> Result<IcebergSpecTableMetadata, String> {
+    ) -> Result<IcebergSpecTableMetadata> {
         if self.current_snapshot_id().is_some() || !self.history().is_empty() {
-            return Err(format!(
-                "iceberg table metadata at {} already has snapshot history",
-                self.location()
-            ));
+            return Err(ErrorKind::RawMessage(
+                format_args!(
+                    "iceberg table metadata at {} already has snapshot history",
+                    self.location()
+                )
+                .to_string(),
+            )
+            .into());
         }
 
         let metadata = self
@@ -152,47 +161,53 @@ impl IcebergTableMetadataExt for IcebergSpecTableMetadata {
                 self.initial_append_snapshot(added_data_files)?,
                 ICEBERG_MAIN_BRANCH,
             )
-            .map_err(|e| {
-                format!(
-                    "failed to add initial iceberg append snapshot for {}: {e}",
-                    self.location()
-                )
-            })?
+            .with_context(format_args!(
+                "failed to add initial iceberg append snapshot for {}",
+                self.location()
+            ))?
             .build()
             .map(|result| result.metadata)
-            .map_err(|e| {
-                format!(
-                    "failed to finalize initial iceberg append snapshot for {}: {e}",
-                    self.location()
-                )
-            })?;
+            .with_context(format_args!(
+                "failed to finalize initial iceberg append snapshot for {}",
+                self.location()
+            ))?;
         Ok(metadata)
     }
 
     fn initial_append_snapshot(
         &self,
         added_data_files: &[IcebergSpecDataFile],
-    ) -> Result<IcebergSpecSnapshot, String> {
+    ) -> Result<IcebergSpecSnapshot> {
         if added_data_files.is_empty() {
-            return Err(format!(
-                "cannot create initial iceberg append snapshot at {} without data files",
-                self.location()
-            ));
+            return Err(ErrorKind::RawMessage(
+                format_args!(
+                    "cannot create initial iceberg append snapshot at {} without data files",
+                    self.location()
+                )
+                .to_string(),
+            )
+            .into());
         }
         let added_data_files_count = added_data_files.len();
         let added_records = added_data_files.iter().try_fold(0u64, |total, file| {
             total.checked_add(file.record_count()).ok_or_else(|| {
-                format!(
-                    "iceberg added-records overflowed while summarizing snapshot at {}",
-                    self.location()
+                ErrorKind::RawMessage(
+                    format_args!(
+                        "iceberg added-records overflowed while summarizing snapshot at {}",
+                        self.location()
+                    )
+                    .to_string(),
                 )
             })
         })?;
         let added_files_size = added_data_files.iter().try_fold(0u64, |total, file| {
             total.checked_add(file.file_size_in_bytes()).ok_or_else(|| {
-                format!(
-                    "iceberg added-files-size overflowed while summarizing snapshot at {}",
-                    self.location()
+                ErrorKind::RawMessage(
+                    format_args!(
+                        "iceberg added-files-size overflowed while summarizing snapshot at {}",
+                        self.location()
+                    )
+                    .to_string(),
                 )
             })
         })?;
@@ -202,10 +217,10 @@ impl IcebergTableMetadataExt for IcebergSpecTableMetadata {
         let timestamp_ms = i64::try_from(
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
-                .map_err(|e| format!("system clock drifted before unix epoch: {e}"))?
+                .with_context("system clock drifted before unix epoch")?
                 .as_millis(),
         )
-        .map_err(|e| format!("current unix timestamp exceeded i64 milliseconds: {e}"))?;
+        .with_context("current unix timestamp exceeded i64 milliseconds")?;
         let manifest_list = IcebergTableLocation::new(self.location())
             .initial_manifest_list_location(snapshot_id)?;
         Ok(IcebergSpecSnapshot::builder()
@@ -232,12 +247,16 @@ impl IcebergTableMetadataExt for IcebergSpecTableMetadata {
         &self,
         snapshot: &IcebergSpecSnapshot,
         added_data_files: &[IcebergSpecDataFile],
-    ) -> Result<IcebergSpecManifest, String> {
+    ) -> Result<IcebergSpecManifest> {
         if added_data_files.is_empty() {
-            return Err(format!(
-                "cannot build iceberg manifest for snapshot {} without data files",
-                snapshot.snapshot_id(),
-            ));
+            return Err(ErrorKind::RawMessage(
+                format_args!(
+                    "cannot build iceberg manifest for snapshot {} without data files",
+                    snapshot.snapshot_id(),
+                )
+                .to_string(),
+            )
+            .into());
         }
         let entries = added_data_files
             .iter()
@@ -252,7 +271,7 @@ impl IcebergTableMetadataExt for IcebergSpecTableMetadata {
                     IcebergSpecFormatVersion::V2 => entry_builder.build(),
                 })
             })
-            .collect::<Result<Vec<_>, String>>()?;
+            .collect::<Result<Vec<_>>>()?;
         Ok(IcebergSpecManifest::new(
             IcebergSpecManifestMetadata::builder()
                 .schema(self.current_schema().clone())
@@ -270,20 +289,18 @@ impl IcebergDataFileFacts {
     /// Promote these persisted object facts into the first metadata-facing
     /// Iceberg data-file description once a fully qualified file location is
     /// known.
-    pub fn describe_at_location(
-        &self,
-        location: impl Into<String>,
-    ) -> Result<IcebergSpecDataFile, String> {
+    pub fn describe_at_location(&self, location: impl Into<String>) -> Result<IcebergSpecDataFile> {
         let location = location.into();
         if location.is_empty() {
-            return Err("iceberg data file location cannot be empty".to_owned());
-        }
-        let record_count = u64::try_from(self.row_count).map_err(|e| {
-            format!(
-                "failed to report iceberg record count for {}: {e}",
-                self.object_key
+            return Err(ErrorKind::RawMessage(
+                "iceberg data file location cannot be empty".to_string(),
             )
-        })?;
+            .into());
+        }
+        let record_count = u64::try_from(self.row_count).with_context(format_args!(
+            "failed to report iceberg record count for {}",
+            self.object_key
+        ))?;
         IcebergSpecDataFileBuilder::default()
             .content(IcebergSpecDataContentType::Data)
             .file_path(location.clone())
@@ -292,7 +309,13 @@ impl IcebergDataFileFacts {
             .record_count(record_count)
             .file_size_in_bytes(self.file_size_bytes)
             .build()
-            .map_err(|e| format!("failed to build iceberg data file for {location}: {e}"))
+            .map_err(|e| {
+                ErrorKind::RawMessage(
+                    format_args!("failed to build iceberg data file for {location}: {e}")
+                        .to_string(),
+                )
+                .into()
+            })
     }
 }
 
@@ -302,10 +325,13 @@ impl PackedExportContext {
         &mut self,
         batches: &[IcebergColumnBatch],
         table_object_key: impl Into<String>,
-    ) -> Result<IcebergMetadataFileFacts, String> {
+    ) -> Result<IcebergMetadataFileFacts> {
         let table_object_key = table_object_key.into();
         let Some((first_batch, rest_batches)) = batches.split_first() else {
-            return Err("cannot publish iceberg table from zero batches".to_owned());
+            return Err(ErrorKind::RawMessage(
+                "cannot publish iceberg table from zero batches".to_string(),
+            )
+            .into());
         };
         let fresh_batches = first_batch.fresh_publish_batches_with(rest_batches)?;
         let table_location = self.s3_location(&table_object_key)?;
@@ -331,24 +357,18 @@ impl PackedExportContext {
     pub async fn write_initial_metadata(
         &mut self,
         metadata: &IcebergSpecTableMetadata,
-    ) -> Result<IcebergMetadataFileFacts, String> {
+    ) -> Result<IcebergMetadataFileFacts> {
         let metadata_location =
             IcebergTableLocation::new(metadata.location()).initial_metadata_location()?;
         let object_key = self.s3_object_key(&metadata_location)?;
-        let json_bytes = Bytes::from(serde_json::to_vec(metadata).map_err(|e| {
-            format!(
-                "failed to serialize iceberg table metadata for {}: {e}",
-                metadata.location()
-            )
-        })?);
-        let file_size_bytes = u64::try_from(json_bytes.len()).map_err(|e| {
-            format!("failed to report size for iceberg table metadata object {object_key}: {e}")
-        })?;
-        self.put_object(object_key.clone(), json_bytes)
-            .await
-            .map_err(|e| {
-                format!("failed to write iceberg table metadata object {object_key}: {e}")
-            })?;
+        let json_bytes = Bytes::from(serde_json::to_vec(metadata).with_context(format_args!(
+            "failed to serialize iceberg table metadata for {}",
+            metadata.location()
+        ))?);
+        let file_size_bytes = u64::try_from(json_bytes.len()).with_context(format_args!(
+            "failed to report size for iceberg table metadata object {object_key}"
+        ))?;
+        self.put_object(object_key.clone(), json_bytes).await?;
         Ok(IcebergMetadataFileFacts {
             object_key,
             metadata_location,
@@ -362,11 +382,14 @@ impl PackedExportContext {
         &mut self,
         metadata: &IcebergSpecTableMetadata,
         added_data_files: &[IcebergSpecDataFile],
-    ) -> Result<IcebergSnapshotManifestFacts, String> {
+    ) -> Result<IcebergSnapshotManifestFacts> {
         let snapshot = metadata.current_snapshot().ok_or_else(|| {
-            format!(
-                "iceberg table metadata at {} has no current snapshot to materialize",
-                metadata.location()
+            ErrorKind::RawMessage(
+                format_args!(
+                    "iceberg table metadata at {} has no current snapshot to materialize",
+                    metadata.location()
+                )
+                .to_string(),
             )
         })?;
         let manifest_location =
@@ -377,10 +400,7 @@ impl PackedExportContext {
             .await?;
         let manifest_object_key = self.s3_object_key(&manifest_location)?;
         self.put_object(manifest_object_key.clone(), manifest_bytes.clone())
-            .await
-            .map_err(|e| {
-                format!("failed to write iceberg manifest object {manifest_object_key}: {e}")
-            })?;
+            .await?;
 
         let manifest_list_location = snapshot.manifest_list().to_owned();
         let manifest_list_bytes = self
@@ -391,29 +411,24 @@ impl PackedExportContext {
             manifest_list_object_key.clone(),
             manifest_list_bytes.clone(),
         )
-        .await
-        .map_err(|e| {
-            format!("failed to write iceberg manifest list object {manifest_list_object_key}: {e}")
-        })?;
+        .await?;
 
         Ok(IcebergSnapshotManifestFacts {
             manifest_object_key,
             manifest_location,
-            manifest_file_size_bytes: u64::try_from(manifest_bytes.len()).map_err(|e| {
-                format!(
-                    "failed to report size for iceberg manifest object {}: {e}",
+            manifest_file_size_bytes: u64::try_from(manifest_bytes.len()).with_context(
+                format_args!(
+                    "failed to report size for iceberg manifest object {}",
                     metadata.location()
-                )
-            })?,
+                ),
+            )?,
             manifest_list_object_key,
             manifest_list_location,
-            manifest_list_file_size_bytes: u64::try_from(manifest_list_bytes.len()).map_err(
-                |e| {
-                    format!(
-                        "failed to report size for iceberg manifest list object {}: {e}",
-                        metadata.location()
-                    )
-                },
+            manifest_list_file_size_bytes: u64::try_from(manifest_list_bytes.len()).with_context(
+                format_args!(
+                    "failed to report size for iceberg manifest list object {}",
+                    metadata.location()
+                ),
             )?,
         })
     }
@@ -423,7 +438,7 @@ impl PackedExportContext {
         manifest: IcebergSpecManifest,
         snapshot_id: i64,
         manifest_location: &str,
-    ) -> Result<(Bytes, iceberg::spec::ManifestFile), String> {
+    ) -> Result<(Bytes, iceberg::spec::ManifestFile)> {
         let staged_location = format!(
             "memory:///packed-to-iceberg/{}/manifest.avro",
             Uuid::new_v4()
@@ -431,24 +446,26 @@ impl PackedExportContext {
         let file_io = self.iceberg_memory_file_io()?;
         let output = file_io
             .new_output(&staged_location)
-            .map_err(|e| format!("failed to open iceberg staging output {staged_location}: {e}"))?;
+            .with_context(format_args!(
+                "failed to open iceberg staging output {staged_location}"
+            ))?;
         let mut manifest_file = IcebergSpecManifestWriter::new(output, snapshot_id, vec![])
             .write(manifest)
             .await
-            .map_err(|e| {
-                format!(
-                    "failed to stage iceberg manifest for snapshot {snapshot_id} at {manifest_location}: {e}"
-                )
-            })?;
+            .with_context(format_args!(
+                "failed to stage iceberg manifest for snapshot {snapshot_id} at {manifest_location}"
+            ))?;
         manifest_file.manifest_path = manifest_location.to_owned();
         let bytes = file_io
             .new_input(&staged_location)
-            .map_err(|e| format!("failed to reopen iceberg staging output {staged_location}: {e}"))?
+            .with_context(format_args!(
+                "failed to reopen iceberg staging output {staged_location}"
+            ))?
             .read()
             .await
-            .map_err(|e| {
-                format!("failed to read staged iceberg avro bytes from {staged_location}: {e}")
-            })?;
+            .with_context(format_args!(
+                "failed to read staged iceberg avro bytes from {staged_location}"
+            ))?;
         Ok((bytes, manifest_file))
     }
 
@@ -457,7 +474,7 @@ impl PackedExportContext {
         metadata: &IcebergSpecTableMetadata,
         snapshot: &IcebergSpecSnapshot,
         manifest_file: iceberg::spec::ManifestFile,
-    ) -> Result<Bytes, String> {
+    ) -> Result<Bytes> {
         let staged_location = format!(
             "memory:///packed-to-iceberg/{}/manifest-list.avro",
             Uuid::new_v4()
@@ -465,7 +482,9 @@ impl PackedExportContext {
         let file_io = self.iceberg_memory_file_io()?;
         let output = file_io
             .new_output(&staged_location)
-            .map_err(|e| format!("failed to open iceberg staging output {staged_location}: {e}"))?;
+            .with_context(format_args!(
+                "failed to open iceberg staging output {staged_location}"
+            ))?;
         let mut writer = match metadata.format_version() {
             IcebergSpecFormatVersion::V1 => IcebergSpecManifestListWriter::v1(
                 output,
@@ -481,39 +500,37 @@ impl PackedExportContext {
         };
         writer
             .add_manifests(std::iter::once(manifest_file))
-            .map_err(|e| {
-                format!(
-                    "failed to stage iceberg manifest list for snapshot {} at {}: {e}",
-                    snapshot.snapshot_id(),
-                    snapshot.manifest_list(),
-                )
-            })?;
-        writer.close().await.map_err(|e| {
-            format!(
-                "failed to finalize iceberg manifest list for snapshot {} at {}: {e}",
+            .with_context(format_args!(
+                "failed to stage iceberg manifest list for snapshot {} at {}",
                 snapshot.snapshot_id(),
                 snapshot.manifest_list(),
-            )
-        })?;
+            ))?;
+        writer.close().await.with_context(format_args!(
+            "failed to finalize iceberg manifest list for snapshot {} at {}",
+            snapshot.snapshot_id(),
+            snapshot.manifest_list(),
+        ))?;
         file_io
             .new_input(&staged_location)
-            .map_err(|e| format!("failed to reopen iceberg staging output {staged_location}: {e}"))?
+            .with_context(format_args!(
+                "failed to reopen iceberg staging output {staged_location}"
+            ))?
             .read()
             .await
-            .map_err(|e| {
-                format!("failed to read staged iceberg avro bytes from {staged_location}: {e}")
-            })
+            .with_context(format_args!(
+                "failed to read staged iceberg avro bytes from {staged_location}"
+            ))
     }
 
-    fn iceberg_memory_file_io(&mut self) -> Result<iceberg::io::FileIO, String> {
+    fn iceberg_memory_file_io(&mut self) -> Result<iceberg::io::FileIO> {
         IcebergFileIOBuilder::new("memory")
             .build()
-            .map_err(|e| format!("failed to build in-memory iceberg file io for avro staging: {e}"))
+            .with_context("failed to build in-memory iceberg file io for avro staging")
     }
 }
 
 impl IcebergColumnBatch {
-    fn fresh_publish_batches_with(&self, rest: &[Self]) -> Result<Vec<Self>, String> {
+    fn fresh_publish_batches_with(&self, rest: &[Self]) -> Result<Vec<Self>> {
         let fresh_first = self.with_fresh_field_ids()?;
         let mut fresh_batches = Vec::with_capacity(rest.len() + 1);
         fresh_batches.push(fresh_first.clone());
@@ -525,20 +542,25 @@ impl IcebergColumnBatch {
         Ok(fresh_batches)
     }
 
-    fn ensure_compatible_publish_batch(&self, actual: &Self) -> Result<(), String> {
+    fn ensure_compatible_publish_batch(&self, actual: &Self) -> Result<()> {
         if actual.database_name != self.database_name || actual.table_name != self.table_name {
-            return Err(format!(
+            return Err(ErrorKind::RawMessage(format_args!(
                 "cannot publish incompatible iceberg batches together: expected {}.{}, got {}.{}",
                 self.database_name, self.table_name, actual.database_name, actual.table_name,
-            ));
+            ).to_string())
+            .into());
         }
         let expected_fields = self.columns.iter().map(|column| &column.field);
         let actual_fields = actual.columns.iter().map(|column| &column.field);
         if !actual_fields.eq(expected_fields) {
-            return Err(format!(
-                "cannot publish incompatible iceberg schemas together for {}.{}",
-                self.database_name, self.table_name,
-            ));
+            return Err(ErrorKind::RawMessage(
+                format_args!(
+                    "cannot publish incompatible iceberg schemas together for {}.{}",
+                    self.database_name, self.table_name,
+                )
+                .to_string(),
+            )
+            .into());
         }
         Ok(())
     }
@@ -555,35 +577,51 @@ impl IcebergLocation {
         }
     }
 
-    pub(crate) fn s3_location(&self, object_key: &str) -> Result<String, String> {
+    pub(crate) fn s3_location(&self, object_key: &str) -> Result<String> {
         if self.storage_name.is_empty() {
-            return Err("cannot build s3 iceberg location without DFS storage name".to_owned());
+            return Err(ErrorKind::RawMessage(
+                "cannot build s3 iceberg location without DFS storage name".to_string(),
+            )
+            .into());
         }
         if object_key.is_empty() {
-            return Err("cannot build s3 iceberg location with empty object key".to_owned());
+            return Err(ErrorKind::RawMessage(
+                "cannot build s3 iceberg location with empty object key".to_string(),
+            )
+            .into());
         }
         if object_key.starts_with('/') || object_key.ends_with('/') {
-            return Err(format!(
-                "cannot build s3 iceberg location from non-relative object key {object_key}"
-            ));
+            return Err(ErrorKind::RawMessage(
+                format_args!(
+                    "cannot build s3 iceberg location from non-relative object key {object_key}"
+                )
+                .to_string(),
+            )
+            .into());
         }
         if object_key.split('/').any(|segment| segment.is_empty()) {
-            return Err(format!(
-                "cannot build s3 iceberg location from non-normalized object key {object_key}"
-            ));
+            return Err(ErrorKind::RawMessage(
+                format_args!(
+                    "cannot build s3 iceberg location from non-normalized object key {object_key}"
+                )
+                .to_string(),
+            )
+            .into());
         }
 
-        let mut url = Url::parse(&format!("s3://{}/", self.storage_name)).map_err(|e| {
-            format!(
-                "failed to start s3 iceberg location for bucket {}: {e}",
+        let mut url =
+            Url::parse(&format!("s3://{}/", self.storage_name)).with_context(format_args!(
+                "failed to start s3 iceberg location for bucket {}",
                 self.storage_name
-            )
-        })?;
+            ))?;
         {
             let mut segments = url.path_segments_mut().map_err(|_| {
-                format!(
-                    "failed to start s3 iceberg location for bucket {}",
-                    self.storage_name
+                ErrorKind::RawMessage(
+                    format_args!(
+                        "failed to start s3 iceberg location for bucket {}",
+                        self.storage_name
+                    )
+                    .to_string(),
                 )
             })?;
             segments.clear();
@@ -594,38 +632,54 @@ impl IcebergLocation {
         Ok(url.to_string())
     }
 
-    pub(crate) fn s3_object_key(&self, location: &str) -> Result<String, String> {
+    pub(crate) fn s3_object_key(&self, location: &str) -> Result<String> {
         if self.storage_name.is_empty() {
-            return Err("cannot derive s3 iceberg object key without DFS storage name".to_owned());
+            return Err(ErrorKind::RawMessage(
+                "cannot derive s3 iceberg object key without DFS storage name".to_string(),
+            )
+            .into());
         }
-        let url = Url::parse(location)
-            .map_err(|e| format!("failed to parse s3 iceberg location {location}: {e}"))?;
+        let url = Url::parse(location).with_context(format_args!(
+            "failed to parse s3 iceberg location {location}"
+        ))?;
         if url.scheme() != "s3" {
-            return Err(format!(
-                "cannot derive s3 iceberg object key from non-s3 location {location}"
-            ));
+            return Err(ErrorKind::RawMessage(
+                format_args!("cannot derive s3 iceberg object key from non-s3 location {location}")
+                    .to_string(),
+            )
+            .into());
         }
         let bucket = url.host_str().ok_or_else(|| {
-            format!("cannot derive s3 iceberg object key from bucket-less location {location}")
+            ErrorKind::RawMessage(
+                format_args!(
+                    "cannot derive s3 iceberg object key from bucket-less location {location}"
+                )
+                .to_string(),
+            )
         })?;
         if bucket != self.storage_name.as_str() {
-            return Err(format!(
+            return Err(ErrorKind::RawMessage(format_args!(
                 "cannot derive s3 iceberg object key for DFS bucket {} from location {location}",
                 self.storage_name
-            ));
+            ).to_string())
+            .into());
         }
         let segments = url
             .path_segments()
             .ok_or_else(|| {
-                format!(
+                ErrorKind::RawMessage(format_args!(
                     "cannot derive s3 iceberg object key from non-hierarchical location {location}"
-                )
+                ).to_string())
             })?
             .collect::<Vec<_>>();
         if segments.is_empty() || segments.iter().any(|segment| segment.is_empty()) {
-            return Err(format!(
-                "cannot derive s3 iceberg object key from non-normalized location {location}"
-            ));
+            return Err(ErrorKind::RawMessage(
+                format_args!(
+                    "cannot derive s3 iceberg object key from non-normalized location {location}"
+                )
+                .to_string(),
+            )
+            .into());
         }
         Ok(segments.join("/"))
     }
@@ -644,7 +698,7 @@ impl<'a> IcebergTableLocation<'a> {
         &self,
         batch_idx: usize,
         batch_count: usize,
-    ) -> Result<String, String> {
+    ) -> Result<String> {
         let file_name = if batch_count <= 1 {
             format!("00000-{}.parquet", Uuid::new_v4())
         } else {
@@ -653,49 +707,55 @@ impl<'a> IcebergTableLocation<'a> {
         self.child_location("data", &file_name)
     }
 
-    fn initial_metadata_location(&self) -> Result<String, String> {
+    fn initial_metadata_location(&self) -> Result<String> {
         self.child_location(
             "metadata",
             &format!("00000-{}.metadata.json", Uuid::new_v4()),
         )
     }
 
-    fn initial_manifest_location(&self) -> Result<String, String> {
+    fn initial_manifest_location(&self) -> Result<String> {
         self.child_location("metadata", &format!("{}-m0.avro", Uuid::new_v4()))
     }
 
-    fn initial_manifest_list_location(&self, snapshot_id: i64) -> Result<String, String> {
+    fn initial_manifest_list_location(&self, snapshot_id: i64) -> Result<String> {
         self.child_location(
             "metadata",
             &format!("snap-{snapshot_id}-1-{}.avro", Uuid::new_v4()),
         )
     }
 
-    fn child_location(&self, child_dir: &str, file_name: &str) -> Result<String, String> {
-        let mut url = Url::parse(self.table_location).map_err(|e| {
-            format!(
-                "failed to parse iceberg table location {}: {e}",
-                self.table_location
-            )
-        })?;
-        let path_segments = url.path_segments().ok_or_else(|| {
-            format!(
+    fn child_location(&self, child_dir: &str, file_name: &str) -> Result<String> {
+        let mut url = Url::parse(self.table_location).with_context(format_args!(
+            "failed to parse iceberg table location {}",
+            self.table_location
+        ))?;
+        let path_segments =
+            url.path_segments().ok_or_else(|| {
+                ErrorKind::RawMessage(format_args!(
                 "cannot derive iceberg child location from non-hierarchical table location {}",
                 self.table_location
-            )
-        })?;
+            ).to_string())
+            })?;
         let segments = path_segments.collect::<Vec<_>>();
         if segments.is_empty() || segments.iter().any(|segment| segment.is_empty()) {
-            return Err(format!(
-                "cannot derive iceberg child location from non-normalized table location {}",
-                self.table_location
-            ));
+            return Err(ErrorKind::RawMessage(
+                format_args!(
+                    "cannot derive iceberg child location from non-normalized table location {}",
+                    self.table_location
+                )
+                .to_string(),
+            )
+            .into());
         }
         {
             let mut path = url.path_segments_mut().map_err(|_| {
-                format!(
-                    "cannot derive iceberg child location from table location {}",
-                    self.table_location
+                ErrorKind::RawMessage(
+                    format_args!(
+                        "cannot derive iceberg child location from table location {}",
+                        self.table_location
+                    )
+                    .to_string(),
                 )
             })?;
             path.pop_if_empty().push(child_dir).push(file_name);

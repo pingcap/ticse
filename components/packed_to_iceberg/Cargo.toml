@@ -24,6 +24,7 @@ native_br = { workspace = true }
 parquet = { workspace = true }
 schema = { workspace = true }
 serde_json = { workspace = true }
+thiserror = { workspace = true }
 tidb_query_datatype = { workspace = true }
 tikv_util = { workspace = true }
 tipb = { workspace = true }

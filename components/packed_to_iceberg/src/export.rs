@@ -6,7 +6,7 @@ use iceberg::spec::NestedField as IcebergSpecNestedField;
 use schema::schema::{ColumnInfo, DbInfo, TableInfo};
 use tidb_query_datatype::codec::{Datum, table::encode_row_key_prefix};
 
-use crate::{row_schema::ExportRowSchema, type_codec::TypeCodec};
+use crate::{ErrorKind, Result, ResultContext, row_schema::ExportRowSchema, type_codec::TypeCodec};
 
 /// A user-facing `database.table` selector for export.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -42,36 +42,40 @@ impl ResolvedExportTable {
     pub fn table_object_key_under(
         &self,
         warehouse_root_object_key: impl AsRef<str>,
-    ) -> Result<String, String> {
+    ) -> Result<String> {
         let root = warehouse_root_object_key.as_ref();
         let database = self.database_name.to_lowercase();
         let table = self.table_info.name.o.to_lowercase();
         if root.is_empty() {
-            return Err("cannot derive child object key under empty root".to_owned());
+            return Err(ErrorKind::RawMessage(
+                "cannot derive child object key under empty root".to_string(),
+            )
+            .into());
         }
         if root.starts_with('/') || root.ends_with('/') {
-            return Err(format!(
-                "cannot derive child object key from non-relative root {root}"
-            ));
+            return Err(ErrorKind::RawMessage(
+                format_args!("cannot derive child object key from non-relative root {root}")
+                    .to_string(),
+            )
+            .into());
         }
         if root
             .split('/')
             .chain([database.as_str(), table.as_str()])
             .any(|segment| segment.is_empty())
         {
-            return Err(format!(
-                "cannot derive child object key from non-normalized root {root}"
-            ));
+            return Err(ErrorKind::RawMessage(
+                format_args!("cannot derive child object key from non-normalized root {root}")
+                    .to_string(),
+            )
+            .into());
         }
         Ok(format!("{root}/{database}/{table}"))
     }
 
     /// Turn decoded columns for this resolved table into the typed in-memory
     /// Iceberg columnar batch seam.
-    pub fn build_iceberg_table_batch(
-        &self,
-        columns: ExportColumns,
-    ) -> Result<IcebergColumnBatch, String> {
+    pub fn build_iceberg_table_batch(&self, columns: ExportColumns) -> Result<IcebergColumnBatch> {
         let row_schema = ExportRowSchema::new(&self.table_info)?;
         let expected_column_names = row_schema.column_names();
         let actual_column_names = columns
@@ -80,17 +84,21 @@ impl ResolvedExportTable {
             .map(|column| column.info.name.o.clone())
             .collect::<Vec<_>>();
         if actual_column_names != expected_column_names {
-            return Err(format!(
-                "row columns {:?} do not match resolved table columns {:?}",
-                actual_column_names, expected_column_names
-            ));
+            return Err(ErrorKind::RawMessage(
+                format_args!(
+                    "row columns {:?} do not match resolved table columns {:?}",
+                    actual_column_names, expected_column_names
+                )
+                .to_string(),
+            )
+            .into());
         }
 
         let columns = columns
             .columns
             .into_iter()
             .map(IcebergColumn::try_from)
-            .collect::<Result<Vec<_>, _>>()?;
+            .collect::<Result<Vec<_>>>()?;
         Ok(IcebergColumnBatch {
             database_name: self.database_name.clone(),
             table_name: self.table_info.name.o.clone(),
@@ -98,7 +106,7 @@ impl ResolvedExportTable {
         })
     }
 
-    pub(crate) fn empty_export_columns(&self) -> Result<ExportColumns, String> {
+    pub(crate) fn empty_export_columns(&self) -> Result<ExportColumns> {
         let row_schema = ExportRowSchema::new(&self.table_info)?;
         Ok(ExportColumns {
             columns: row_schema
@@ -116,7 +124,7 @@ impl ResolvedExportTable {
         &self,
         row_schema: ExportRowSchema,
         pairs: Vec<(Vec<u8>, Vec<u8>)>,
-    ) -> Result<ExportColumns, String> {
+    ) -> Result<ExportColumns> {
         let mut columns = row_schema
             .columns
             .iter()
@@ -128,7 +136,7 @@ impl ResolvedExportTable {
             .collect::<Vec<_>>();
         for (key, value) in pairs {
             let (_, inner_key) = ApiV2::strip_keyspace(&key)
-                .map_err(|e| format!("failed to strip keyspace prefix from row key: {e}"))?;
+                .with_context("failed to strip keyspace prefix from row key")?;
             let row = row_schema.decode_record_key_value(inner_key, &value)?;
             for (column, value) in columns.iter_mut().zip(row) {
                 column.values.push(value);
@@ -157,9 +165,9 @@ pub struct IcebergColumn {
 }
 
 impl TryFrom<ExportColumn> for IcebergColumn {
-    type Error = String;
+    type Error = crate::Error;
 
-    fn try_from(column: ExportColumn) -> Result<Self, Self::Error> {
+    fn try_from(column: ExportColumn) -> std::result::Result<Self, Self::Error> {
         let ExportColumn { info, values } = column;
         Ok(Self {
             field: TypeCodec::iceberg_field(&info)?,
@@ -188,7 +196,7 @@ impl IcebergColumnBatch {
     /// canonical numbering is simply the table column order starting at 1.
     /// Callers that need Parquet bytes and new-table metadata to agree should
     /// run this once, then reuse the returned batch for both paths.
-    pub fn with_fresh_field_ids(&self) -> Result<Self, String> {
+    pub fn with_fresh_field_ids(&self) -> Result<Self> {
         Ok(Self {
             database_name: self.database_name.clone(),
             table_name: self.table_name.clone(),
@@ -199,30 +207,28 @@ impl IcebergColumnBatch {
                 .map(|(field_idx, column)| {
                     Ok(IcebergColumn {
                         field: IcebergSpecNestedField {
-                            id: i32::try_from(field_idx + 1).map_err(|e| {
-                                format!(
-                                    "too many iceberg fields in {}.{} to assign fresh ids: {e}",
-                                    self.database_name, self.table_name
-                                )
-                            })?,
+                            id: i32::try_from(field_idx + 1).with_context(format_args!(
+                                "too many iceberg fields in {}.{} to assign fresh ids",
+                                self.database_name, self.table_name
+                            ))?,
                             ..column.field.clone()
                         },
                         values: column.values.clone(),
                     })
                 })
-                .collect::<Result<Vec<_>, String>>()?,
+                .collect::<Result<Vec<_>>>()?,
         })
     }
 }
 
-pub(crate) fn validate_columnar_shape(columns: &[IcebergColumn]) -> Result<(), String> {
+pub(crate) fn validate_columnar_shape(columns: &[IcebergColumn]) -> Result<()> {
     if columns
         .iter()
         .all(|c| c.values.len() == columns.first().map_or(0, |column| column.values.len()))
     {
         Ok(())
     } else {
-        Err("invalid column batch shape".to_owned())
+        Err(ErrorKind::RawMessage("invalid column batch shape".to_string()).into())
     }
 }
 
@@ -269,34 +275,41 @@ pub(crate) trait ExportTableResolver {
     fn resolve_export_tables(
         &self,
         targets: &[ExportTableTarget],
-    ) -> Result<Vec<ResolvedExportTable>, String>;
+    ) -> Result<Vec<ResolvedExportTable>>;
 }
 
 impl ExportTableResolver for [DbInfo] {
     fn resolve_export_tables(
         &self,
         targets: &[ExportTableTarget],
-    ) -> Result<Vec<ResolvedExportTable>, String> {
+    ) -> Result<Vec<ResolvedExportTable>> {
         let mut seen_targets = HashSet::default();
         let mut resolved = Vec::with_capacity(targets.len());
         for target in targets {
             let normalized = target.normalized();
             if !seen_targets.insert(normalized.clone()) {
-                return Err(format!(
-                    "duplicate export target {}.{}",
-                    target.database, target.table
-                ));
+                return Err(ErrorKind::DuplicateTarget {
+                    database: target.database.clone(),
+                    table: target.table.clone(),
+                }
+                .into());
             }
 
             let database = self
                 .iter()
                 .find(|db| db.name.l == normalized.0)
-                .ok_or_else(|| format!("database {} not found", target.database))?;
+                .ok_or_else(|| ErrorKind::NotFound {
+                    entity: "database",
+                    name: target.database.clone(),
+                })?;
             let table_info = database
                 .tables
                 .iter()
                 .find(|table| table.name.l == normalized.1)
-                .ok_or_else(|| format!("table {}.{} not found", target.database, target.table))?;
+                .ok_or_else(|| ErrorKind::NotFound {
+                    entity: "table",
+                    name: format!("{}.{}", target.database, target.table),
+                })?;
             resolved.push(ResolvedExportTable {
                 database_id: database.id,
                 database_name: database.name.o.clone(),

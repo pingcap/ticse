@@ -19,8 +19,8 @@ use schema::{KvScanner, load_schema, schema::DbInfo};
 use txn_types::TimeStamp;
 
 use crate::{
-    ExportColumns, ExportTableTarget, IcebergColumnBatch, IcebergDataFileFacts,
-    IcebergMetadataFileFacts, ResolvedExportTable,
+    ErrorKind, ExportColumns, ExportTableTarget, IcebergColumnBatch, IcebergDataFileFacts,
+    IcebergMetadataFileFacts, ResolvedExportTable, Result, ResultContext,
     export::{ExportTableResolver, TableRowKeyRange},
     metadata::IcebergLocation,
 };
@@ -182,25 +182,30 @@ impl PackedExportContext {
     pub async fn load_resolved_export_tables(
         &mut self,
         targets: &[ExportTableTarget],
-    ) -> Result<Vec<ResolvedExportTable>, String> {
+    ) -> Result<Vec<ResolvedExportTable>> {
         let keyspace_prefix = ApiV2::get_keyspace_prefix_by_id(self.keyspace_id());
         let scanner: Arc<dyn KvScanner> = self.scanner();
-        let dbs = load_schema(scanner, &keyspace_prefix, self.read_ts()).await?;
+        let dbs = load_schema(scanner, &keyspace_prefix, self.read_ts())
+            .await
+            .map_err(|e| ErrorKind::RawMessage(e.to_string()))?;
         dbs.resolve_export_tables(targets)
     }
 
     /// Load all TiDB schema metadata visible in this packed snapshot.
-    pub async fn load_schema(&mut self) -> Result<Vec<DbInfo>, String> {
+    pub async fn load_schema(&mut self) -> Result<Vec<DbInfo>> {
         let keyspace_prefix = ApiV2::get_keyspace_prefix_by_id(self.keyspace_id());
         let scanner: Arc<dyn KvScanner> = self.scanner();
-        load_schema(scanner, &keyspace_prefix, self.read_ts()).await
+        let dbs = load_schema(scanner, &keyspace_prefix, self.read_ts())
+            .await
+            .map_err(|e| ErrorKind::RawMessage(e.to_string()))?;
+        Ok(dbs)
     }
 
     /// Scan and decode one resolved table's visible values as columns.
     pub async fn scan_table_columns(
         &mut self,
         table: &ResolvedExportTable,
-    ) -> Result<ExportColumns, String> {
+    ) -> Result<ExportColumns> {
         self.scan_table_columns_in_range(
             table,
             &TableRowKeyRange::new(self.keyspace_id(), table.table_info.id),
@@ -213,7 +218,7 @@ impl PackedExportContext {
     pub async fn build_iceberg_table_batch(
         &mut self,
         table: &ResolvedExportTable,
-    ) -> Result<IcebergColumnBatch, String> {
+    ) -> Result<IcebergColumnBatch> {
         let columns = self.scan_table_columns(table).await?;
         table.build_iceberg_table_batch(columns)
     }
@@ -222,7 +227,7 @@ impl PackedExportContext {
     pub async fn build_iceberg_table_batches_by_shard(
         &mut self,
         table: &ResolvedExportTable,
-    ) -> Result<Vec<IcebergColumnBatch>, String> {
+    ) -> Result<Vec<IcebergColumnBatch>> {
         let range = TableRowKeyRange::new(self.keyspace_id(), table.table_info.id);
         let mut batches = Vec::with_capacity(self.shard_count(&range).max(1));
         for shard_range in self.shard_scan_ranges(&range) {
@@ -247,12 +252,13 @@ impl PackedExportContext {
         &mut self,
         table: &ResolvedExportTable,
         range: &TableRowKeyRange,
-    ) -> Result<ExportColumns, String> {
+    ) -> Result<ExportColumns> {
         let row_schema = crate::ExportRowSchema::new(&table.table_info)?;
         let pairs = self
             .scanner()
             .scan(range.start(), range.end(), self.read_ts())
-            .await?;
+            .await
+            .map_err(|e| ErrorKind::RawMessage(e.to_string()))?;
         table.decode_columns(row_schema, pairs)
     }
 
@@ -268,24 +274,20 @@ impl PackedExportContext {
             .collect()
     }
 
-    pub(crate) fn s3_location(&self, object_key: &str) -> Result<String, String> {
+    pub(crate) fn s3_location(&self, object_key: &str) -> Result<String> {
         self.iceberg_location.s3_location(object_key)
     }
 
-    pub(crate) fn s3_object_key(&self, location: &str) -> Result<String, String> {
+    pub(crate) fn s3_object_key(&self, location: &str) -> Result<String> {
         self.iceberg_location.s3_object_key(location)
     }
 
-    pub(crate) async fn put_object(
-        &mut self,
-        object_key: String,
-        data: Bytes,
-    ) -> Result<(), String> {
+    pub(crate) async fn put_object(&mut self, object_key: String, data: Bytes) -> Result<()> {
         self.io
             .object_dfs
             .put_object(object_key.clone(), data, object_key.clone())
             .await
-            .map_err(|e| format!("failed to write object {object_key}: {e}"))
+            .with_context(format_args!("failed to write object {object_key}"))
     }
 
     #[cfg(test)]
@@ -300,7 +302,7 @@ impl PackedExportContext {
     pub(crate) fn describe_data_file(
         &self,
         facts: &IcebergDataFileFacts,
-    ) -> Result<iceberg::spec::DataFile, String> {
+    ) -> Result<iceberg::spec::DataFile> {
         let location = self.iceberg_location.s3_location(&facts.object_key)?;
         facts.describe_at_location(location)
     }
@@ -310,7 +312,7 @@ impl PackedExportContext {
         &mut self,
         table: &ResolvedExportTable,
         table_object_key: impl Into<String>,
-    ) -> Result<IcebergMetadataFileFacts, String> {
+    ) -> Result<IcebergMetadataFileFacts> {
         let batches = self.build_iceberg_table_batches_by_shard(table).await?;
         self.publish_initial_table_batches(&batches, table_object_key)
             .await
@@ -321,7 +323,7 @@ impl PackedExportContext {
         &mut self,
         table: &ResolvedExportTable,
         warehouse_root_object_key: impl AsRef<str>,
-    ) -> Result<IcebergMetadataFileFacts, String> {
+    ) -> Result<IcebergMetadataFileFacts> {
         self.publish_initial_table(
             table,
             table.table_object_key_under(warehouse_root_object_key)?,

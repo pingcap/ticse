@@ -301,7 +301,7 @@ impl KvScanner for MockKvScanner {
         start: &[u8],
         end: &[u8],
         _start_ts: TimeStamp,
-    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, String> {
+    ) -> std::result::Result<Vec<(Vec<u8>, Vec<u8>)>, String> {
         Ok(self
             .pairs
             .iter()
@@ -751,7 +751,7 @@ fn table_supports_iceberg_batch(table: &TableInfo) -> bool {
                 .columns
                 .iter()
                 .map(TypeCodec::iceberg_field)
-                .collect::<Result<Vec<_>, _>>()
+                .collect::<std::result::Result<Vec<_>, _>>()
                 .map(|_| ())
         })
         .is_ok()
@@ -1149,6 +1149,34 @@ fn test_primary_index(idx_cols: Vec<IndexColumn>) -> IndexInfo {
         vector_index: None,
         full_text_index: None,
     }
+}
+
+#[test]
+fn playground_error_context_preserves_source_and_context_stack() {
+    let origin: Error = ErrorKind::RawMessage("bad warehouse root".to_string()).into();
+    assert!(matches!(origin.kind(), ErrorKind::RawMessage(_)));
+
+    let source = dfs::Error::Other("put failed".to_owned());
+    let wrapped = Err::<(), _>(source)
+        .with_context("failed to write data file")
+        .with_context("failed to publish table")
+        .unwrap_err();
+    assert!(matches!(wrapped.kind(), ErrorKind::Dfs(_)));
+    assert!(std::error::Error::source(&wrapped).is_some());
+    assert_eq!(
+        wrapped
+            .contexts()
+            .iter()
+            .map(|ctx| ctx.as_str())
+            .collect::<Vec<_>>(),
+        vec!["failed to write data file", "failed to publish table"]
+    );
+    assert_eq!(wrapped.to_string(), "failed to publish table");
+
+    let location_error = IcebergLocation::new("bucket")
+        .s3_object_key("not a url")
+        .unwrap_err();
+    assert!(matches!(location_error.kind(), ErrorKind::Url(_)));
 }
 
 #[test]
@@ -2862,7 +2890,7 @@ fn describe_iceberg_data_file_for_s3_dfs_rejects_missing_storage_name() {
     let err = ctx.describe_data_file(&facts).unwrap_err();
 
     assert_eq!(
-        err,
+        err.to_string(),
         "cannot build s3 iceberg location without DFS storage name"
     );
 }
@@ -2899,7 +2927,7 @@ fn build_iceberg_table_batch_rejects_reordered_columns() {
         .unwrap_err();
 
     assert_eq!(
-        err,
+        err.to_string(),
         "row columns [\"name\", \"id\"] do not match resolved table columns [\"id\", \"name\"]"
     );
 }
@@ -2920,5 +2948,5 @@ fn resolve_export_tables_rejects_missing_table() {
         .resolve_export_tables(&[ExportTableTarget::new("analytics", "payments")])
         .unwrap_err();
 
-    assert_eq!(err, "table analytics.payments not found");
+    assert_eq!(err.to_string(), "table analytics.payments not found");
 }

@@ -16,6 +16,8 @@ use tidb_query_datatype::{
 };
 use tikv_util::codec::BytesSlice;
 
+use crate::{ErrorKind, Result};
+
 /// Decode TiDB record KV pairs into ordered column values for export.
 #[derive(Clone)]
 pub struct ExportRowSchema {
@@ -27,20 +29,24 @@ pub struct ExportRowSchema {
 }
 
 impl ExportRowSchema {
-    pub fn new(table_info: &TableInfo) -> Result<Self, String> {
-        let all_columns = table_info
-            .cols
-            .clone()
-            .ok_or_else(|| format!("table {} has no column metadata", table_info.name.o))?;
+    pub fn new(table_info: &TableInfo) -> Result<Self> {
+        let all_columns = table_info.cols.clone().ok_or_else(|| {
+            ErrorKind::RawMessage(
+                format_args!("table {} has no column metadata", table_info.name.o).to_string(),
+            )
+        })?;
         let mut columns = all_columns.clone();
         columns.retain(|col| !col.hidden);
         columns.sort_by_key(|col| col.offset);
 
         let tipb_columns = convert_column_infos_to_tipb(&columns, table_info.pk_is_handle)
             .map_err(|e| {
-                format!(
-                    "failed to convert table {} columns to tipb: {e}",
-                    table_info.name.o
+                ErrorKind::RawMessage(
+                    format_args!(
+                        "failed to convert table {} columns to tipb: {e}",
+                        table_info.name.o
+                    )
+                    .to_string(),
                 )
             })?;
         let pk_handle_column_id = if table_info.pk_is_handle {
@@ -69,17 +75,21 @@ impl ExportRowSchema {
         })
     }
 
-    pub fn decode_record_key_value(&self, key: &[u8], value: &[u8]) -> Result<Vec<Datum>, String> {
-        check_record_key(key).map_err(|e| format!("record key expected: {e}"))?;
+    pub fn decode_record_key_value(&self, key: &[u8], value: &[u8]) -> Result<Vec<Datum>> {
+        check_record_key(key).map_err(|e| {
+            ErrorKind::RawMessage(format_args!("record key expected: {e}").to_string())
+        })?;
         let row = cut_row(
             value.to_vec(),
             &self.column_id_set,
             self.tipb_columns.clone().into(),
         )
-        .map_err(|e| format!("failed to cut row: {e}"))?;
+        .map_err(|e| ErrorKind::RawMessage(format_args!("failed to cut row: {e}").to_string()))?;
         let common_handle = self.decode_common_handle_columns(key)?;
         let int_handle = if self.pk_handle_column_id.is_some() {
-            Some(decode_int_handle(key).map_err(|e| format!("failed to decode int handle: {e}"))?)
+            Some(decode_int_handle(key).map_err(|e| {
+                ErrorKind::RawMessage(format_args!("failed to decode int handle: {e}").to_string())
+            })?)
         } else {
             None
         };
@@ -94,8 +104,12 @@ impl ExportRowSchema {
             } else if let Some(raw) = row.get(column.id) {
                 let mut raw: BytesSlice<'_> = raw;
                 Some(
-                    decode_col_value(&mut raw, &mut eval_ctx, tipb_column)
-                        .map_err(|e| format!("failed to decode column {}: {e}", column.name.o))?,
+                    decode_col_value(&mut raw, &mut eval_ctx, tipb_column).map_err(|e| {
+                        ErrorKind::RawMessage(
+                            format_args!("failed to decode column {}: {e}", column.name.o)
+                                .to_string(),
+                        )
+                    })?,
                 )
             } else {
                 None
@@ -112,13 +126,14 @@ impl ExportRowSchema {
             .collect()
     }
 
-    fn decode_common_handle_columns(&self, key: &[u8]) -> Result<HashMap<i64, Datum>, String> {
+    fn decode_common_handle_columns(&self, key: &[u8]) -> Result<HashMap<i64, Datum>> {
         if self.common_handle_column_ids.is_empty() {
             return Ok(Default::default());
         }
 
-        let mut handle = decode_common_handle(key)
-            .map_err(|e| format!("failed to decode common handle: {e}"))?;
+        let mut handle = decode_common_handle(key).map_err(|e| {
+            ErrorKind::RawMessage(format_args!("failed to decode common handle: {e}").to_string())
+        })?;
         let mut decoded = HashMap::new();
         for column_id in &self.common_handle_column_ids {
             let tipb_column = self
@@ -126,13 +141,24 @@ impl ExportRowSchema {
                 .iter()
                 .find(|col| col.get_column_id() == *column_id)
                 .ok_or_else(|| {
-                    format!("missing tipb column for common handle column {}", column_id)
+                    ErrorKind::RawMessage(
+                        format_args!("missing tipb column for common handle column {}", column_id)
+                            .to_string(),
+                    )
                 })?;
-            let (raw, remaining) = datum::split_datum(handle, false)
-                .map_err(|e| format!("failed to split common handle datum: {e}"))?;
+            let (raw, remaining) = datum::split_datum(handle, false).map_err(|e| {
+                ErrorKind::RawMessage(
+                    format_args!("failed to split common handle datum: {e}").to_string(),
+                )
+            })?;
             let mut raw: BytesSlice<'_> = raw;
             let datum = decode_col_value(&mut raw, &mut EvalContext::default(), tipb_column)
-                .map_err(|e| format!("failed to decode common handle column {}: {e}", column_id))?;
+                .map_err(|e| {
+                    ErrorKind::RawMessage(
+                        format_args!("failed to decode common handle column {}: {e}", column_id)
+                            .to_string(),
+                    )
+                })?;
             decoded.insert(*column_id, datum);
             handle = remaining;
         }
@@ -141,19 +167,22 @@ impl ExportRowSchema {
 }
 
 trait TableInfoExportExt {
-    fn primary_index_column_ids(&self, columns: &[ColumnInfo]) -> Result<Vec<i64>, String>;
+    fn primary_index_column_ids(&self, columns: &[ColumnInfo]) -> Result<Vec<i64>>;
 }
 
 impl TableInfoExportExt for TableInfo {
-    fn primary_index_column_ids(&self, columns: &[ColumnInfo]) -> Result<Vec<i64>, String> {
+    fn primary_index_column_ids(&self, columns: &[ColumnInfo]) -> Result<Vec<i64>> {
         let primary = self
             .index_info
             .as_ref()
             .and_then(|indexes| indexes.iter().find(|idx| idx.is_primary))
             .ok_or_else(|| {
-                format!(
-                    "table {} is common handle but has no primary index",
-                    self.name.o
+                ErrorKind::RawMessage(
+                    format_args!(
+                        "table {} is common handle but has no primary index",
+                        self.name.o
+                    )
+                    .to_string(),
                 )
             })?;
 
@@ -161,12 +190,17 @@ impl TableInfoExportExt for TableInfo {
             .idx_cols
             .iter()
             .map(|idx_col| {
-                let offset = usize::try_from(idx_col.offset)
-                    .map_err(|_| format!("invalid primary index offset {}", idx_col.offset))?;
-                columns
-                    .get(offset)
-                    .map(|column| column.id)
-                    .ok_or_else(|| format!("primary index offset {} out of range", offset))
+                let offset = usize::try_from(idx_col.offset).map_err(|_| {
+                    ErrorKind::RawMessage(
+                        format_args!("invalid primary index offset {}", idx_col.offset).to_string(),
+                    )
+                })?;
+                columns.get(offset).map(|column| column.id).ok_or_else(|| {
+                    ErrorKind::RawMessage(
+                        format_args!("primary index offset {} out of range", offset).to_string(),
+                    )
+                    .into()
+                })
             })
             .collect()
     }

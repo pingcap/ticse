@@ -7,16 +7,21 @@ use iceberg::spec::{
 use schema::schema::ColumnInfo;
 use tidb_query_datatype::{FieldTypeFlag, FieldTypeTp};
 
+use crate::{ErrorKind, Result};
+
 /// Maps TiDB column metadata to Iceberg column types.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct TypeCodec;
 
 impl TypeCodec {
-    pub(crate) fn iceberg_field(column: &ColumnInfo) -> Result<IcebergSpecNestedField, String> {
+    pub(crate) fn iceberg_field(column: &ColumnInfo) -> Result<IcebergSpecNestedField> {
         let field_id = i32::try_from(column.id).map_err(|_| {
-            format!(
-                "column {} id {} does not fit in i32-backed Iceberg/Parquet field ids",
-                column.name.o, column.id
+            ErrorKind::RawMessage(
+                format_args!(
+                    "column {} id {} does not fit in i32-backed Iceberg/Parquet field ids",
+                    column.name.o, column.id
+                )
+                .to_string(),
             )
         })?;
         let field_type = IcebergSpecType::Primitive(Self::iceberg_primitive_type(column)?);
@@ -35,7 +40,7 @@ impl TypeCodec {
         }
     }
 
-    fn iceberg_primitive_type(column: &ColumnInfo) -> Result<IcebergSpecPrimitiveType, String> {
+    fn iceberg_primitive_type(column: &ColumnInfo) -> Result<IcebergSpecPrimitiveType> {
         match FieldTypeTp::from_i32(column.field_type.tp) {
             Some(
                 FieldTypeTp::Tiny
@@ -58,10 +63,14 @@ impl TypeCodec {
             {
                 Ok(IcebergSpecPrimitiveType::String)
             }
-            other => Err(format!(
-                "column {} type {:?} is not yet supported by the Iceberg batch seam",
-                column.name.o, other
-            )),
+            other => Err(ErrorKind::RawMessage(
+                format_args!(
+                    "column {} type {:?} is not yet supported by the Iceberg batch seam",
+                    column.name.o, other
+                )
+                .to_string(),
+            )
+            .into()),
         }
     }
 

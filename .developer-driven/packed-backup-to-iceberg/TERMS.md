@@ -69,3 +69,9 @@ Columnar Batch
 
 TypeCodec
 `components/packed_to_iceberg` 内 TiDB column metadata 到 Iceberg field type 的唯一映射器。value 不再另转中间 enum；Parquet writer 以 `Datum` 加 Iceberg type 直接写出。`DateTime` / `Timestamp` 均归 Iceberg timestamp。
+
+PackedExportError
+`components/packed_to_iceberg` 之 library error：以 `ErrorKind` 分纯文字 `RawMessage(String)` 与各 typed source variant；下层 source 以其本 Rust type 直接入 variant，并由 `thiserror` 生 `From` 与 `source()`。`Error` 持 context stack 与 `Backtrace::capture()` 所得 backtrace。
+
+ResultContext
+`packed_to_iceberg::ResultContext` 之 `with_context(...)` 辅助：受 `impl Display`，可用 `format_args!(...)` 延后格式化；对下层 error 先凭 `From<T>` 归入 `ErrorKind`，对既有 `Error` 则追加 context frame，不覆盖旧 frame。

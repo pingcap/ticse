@@ -7285,6 +7285,7 @@ dependencies = [
  "schema",
  "serde_json",
  "test_util",
+ "thiserror 1.0.69",
  "tidb_query_datatype",
  "tikv_util",
  "tipb",
