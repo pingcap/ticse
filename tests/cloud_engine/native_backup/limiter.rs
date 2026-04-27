@@ -29,8 +29,6 @@ fn gen_keyspace_key(keyspace_id: u32) -> impl Fn(usize) -> Vec<u8> {
 
 #[test]
 fn test_restore_keyspace_throughput_limit() {
-    test_util::init_log_for_test();
-
     const NODES_COUNT: usize = 4;
     const KEYSPACE_ID: u32 = 1;
 
@@ -138,6 +136,7 @@ fn test_restore_keyspace_throughput_limit() {
                     &config,
                     cluster.get_pure_pd_client(),
                     runtime.handle().clone(),
+                    0,
                 )
                 .expect("create ThroughputLimiter"),
             )
@@ -152,6 +151,7 @@ fn test_restore_keyspace_throughput_limit() {
             cluster.get_pd_client(),
             None,
             &runtime,
+            None,
             None,
             reporter.clone(),
             None,

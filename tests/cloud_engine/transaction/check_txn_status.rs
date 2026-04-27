@@ -13,7 +13,6 @@ use crate::{alloc_node_id_vec, i_to_key, i_to_val};
 
 #[test]
 fn test_verify_is_primary() {
-    test_util::init_log_for_test();
     let mut cluster = ServerCluster::new(alloc_node_id_vec(1), |_, _| {});
     cluster.wait_region_replicated(&[], 1);
     let mut client = cluster.new_client();

@@ -91,6 +91,10 @@ pub struct ShardMeta {
     ///
     /// * On restore from backup: replay raft logs from applied index (instead
     ///   of preprocessed index). See `BackupCluster::preprocess_shard`.
+    ///
+    /// Invariant: for every live txn-file lock keyed by `start_ts`, this map
+    /// stores the latest applied `lock_val_prefix` so split checks and active
+    /// resolve reconstruct current lock state.
     pub(crate) txn_file_locks: TxnFileLocks,
 }
 
@@ -337,6 +341,10 @@ impl ShardMeta {
 
     pub fn get_property(&self, key: &str) -> Option<Bytes> {
         self.properties.get(key)
+    }
+
+    pub fn get_properties_pb(&self) -> kvenginepb::Properties {
+        self.properties.clone().to_pb(self.id)
     }
 
     pub fn set_property(&mut self, key: &str, value: &[u8]) {
@@ -1553,6 +1561,7 @@ impl ShardMeta {
                 FileType::VectorIndex => {} // already handled in vector_indexes.
                 FileType::FtsPackedFile => {} // handled separately.
                 FileType::FtsDedicatedFile => {} // handled separately.
+                FileType::EncryptionDict => {}
             }
         }
         // Put schema file to the changeset to trigger load schema file.
@@ -1661,6 +1670,7 @@ impl ShardMeta {
             ApiV2::is_belongs_to_same_keyspace(&source.range.outer_start, &self.range.outer_start);
         if !belongs_to_same_keyspace {
             self.del_property(ENCRYPTION_KEY);
+            self.del_property(ENCRYPTION_META_KEY);
         }
 
         let (clear_source, clear_target) =

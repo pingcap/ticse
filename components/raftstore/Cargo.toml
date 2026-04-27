@@ -7,7 +7,6 @@ edition = "2018"
 publish = false
 
 [features]
-default = ["engine_rocks"]
 failpoints = ["fail/failpoints"]
 testexport = []
 
@@ -27,7 +26,7 @@ crossbeam = { workspace = true }
 crossbeam-skiplist = { workspace = true }
 derivative = { workspace = true }
 encryption = { workspace = true }
-engine_rocks = { workspace = true, optional = true }
+engine_rocks = { workspace = true }
 engine_traits = { workspace = true }
 error_code = { workspace = true }
 fail = { workspace = true }

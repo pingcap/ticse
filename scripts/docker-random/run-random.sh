@@ -11,8 +11,7 @@ export LOG_LEVEL=info
 
 # Components pattern for env_logger. E.g. export RUST_LOG="info,raft=debug"
 # Also see "--env-logger" of make-bin.sh
-export RUST_LOG="info"
-export RUST_LOG="info,merged_engine=debug,replication_worker=debug"
+RUST_LOG="info"
 
 # Optional keep temporary data on error for debugging.
 # Note: When the container stops, the files from the last loop will not be automatically removed. However, they will be cleared during the next iterations.
@@ -24,6 +23,7 @@ TEST_DURATION=120 # seconds
 
 USE_TIFLASH=1
 GLOBAL_TXN_FILE=1
+TXN_FILE_PESSIMISTIC=0
 USE_REMOTE_COP=1
 
 TPC_WORKLOAD=1
@@ -56,6 +56,7 @@ ENABLE_BLOB=0
 
 TIDB_NEXT_GEN=0
 REP_LOG_LEVEL="info"
+REP_LAZY_LOAD_SHARDS_RATIO=0.5
 REP_CDC_NEWARCH=0
 
 while [ $# -gt 0 ]; do
@@ -79,6 +80,10 @@ while [ $# -gt 0 ]; do
         ;;
     --no-txn-file)
         GLOBAL_TXN_FILE=0
+        ;;
+    --txn-file-pessimistic)
+        TXN_FILE_PESSIMISTIC="$2"
+        shift
         ;;
     --no-remote-cop)
         USE_REMOTE_COP=0
@@ -157,7 +162,12 @@ while [ $# -gt 0 ]; do
         TIDB_NEXT_GEN=1
         ;;
     --rep-debug-log)
+        RUST_LOG="info,merged_engine=debug,replication_worker=debug"
         REP_LOG_LEVEL="debug"
+        ;;
+    --rep-lazy-load-shards-ratio)
+        REP_LAZY_LOAD_SHARDS_RATIO="$2"
+        shift
         ;;
     --rep-cdc-newarch)
         REP_CDC_NEWARCH=1
@@ -170,10 +180,12 @@ while [ $# -gt 0 ]; do
     shift
 done
 
+export RUST_LOG
 export MEMORY_PROFILE
 
 export USE_TIFLASH
 export GLOBAL_TXN_FILE
+export TXN_FILE_PESSIMISTIC
 export USE_REMOTE_COP
 
 export TPC_WORKLOAD
@@ -209,6 +221,7 @@ export ENABLE_COLUMNAR_FULLTEXT_WORKLOAD
 export ENABLE_BLOB
 export TIDB_NEXT_GEN
 export REP_LOG_LEVEL
+export REP_LAZY_LOAD_SHARDS_RATIO
 export REP_CDC_NEWARCH
 
 mkdir -p "$LOG_PATH"/logs "$LOG_PATH"/error-logs

@@ -20,6 +20,7 @@ pub struct WriteBatch {
     shard_id: u64,
     cf_batches: [memtable::WriteBatch; NUM_CFS],
     properties: HashMap<String, Bytes>,
+    prepared_txn_file: Option<TxnFile>,
     sequence: u64,
     switch_mem_table: bool,
 }
@@ -35,6 +36,7 @@ impl Default for WriteBatch {
             shard_id: 0,
             cf_batches,
             properties: HashMap::new(),
+            prepared_txn_file: None,
             sequence: 0,
             switch_mem_table: false,
         }
@@ -48,6 +50,7 @@ impl WriteBatch {
         }
         self.shard_id = shard_id;
         self.properties.clear();
+        self.prepared_txn_file = None;
         self.sequence = 0;
         self.switch_mem_table = false;
     }
@@ -100,6 +103,17 @@ impl WriteBatch {
     pub fn set_property(&mut self, key: &str, val: &[u8]) {
         self.properties
             .insert(key.to_string(), Bytes::copy_from_slice(val));
+    }
+
+    /// Attaches a prepared txn file to this write batch so `Engine::write()`
+    /// can consume it without reloading chunks from `TxnChunkManager`.
+    pub fn set_prepared_txn_file(&mut self, txn_file: TxnFile) {
+        self.prepared_txn_file = Some(txn_file);
+    }
+
+    /// Takes the attached prepared txn file, if any.
+    pub fn take_prepared_txn_file(&mut self) -> Option<TxnFile> {
+        self.prepared_txn_file.take()
     }
 
     pub fn get_property(&self, key: &str) -> Option<&Bytes> {
@@ -285,7 +299,7 @@ impl Engine {
                     shard.properties.set(k.as_str(), v.chunk());
                 }
                 TXN_FILE_REF => {
-                    self.write_txn_file_ref(&shard, v.chunk());
+                    self.write_txn_file_ref(&shard, wb, v.chunk());
                     need_refresh_shard_states = true;
 
                     data = shard.get_data();
@@ -325,7 +339,7 @@ impl Engine {
         }
     }
 
-    fn write_txn_file_ref(&self, shard: &Shard, v: &[u8]) {
+    fn write_txn_file_ref(&self, shard: &Shard, wb: &mut WriteBatch, v: &[u8]) {
         let mut txn_file_refs = TxnFileRefs::new();
         txn_file_refs.merge_from_bytes(v).unwrap();
         debug_assert_eq!(txn_file_refs.txn_file_refs.len(), 1);
@@ -334,10 +348,11 @@ impl Engine {
         let mut lock_txn_files = old_data.lock_txn_files.clone();
         let encryption_key = shard.get_encryption_key();
 
-        let txn_file = self
-            .txn_chunk_mgr
-            .load_txn_file_from_ref(shard.id, shard.ver, &txn_file_ref, true, encryption_key)
-            .unwrap();
+        let txn_file = wb.take_prepared_txn_file().unwrap_or_else(|| {
+            self.txn_chunk_mgr
+                .load_txn_file_from_ref(shard.id, shard.ver, &txn_file_ref, true, encryption_key)
+                .unwrap()
+        });
 
         let (is_commit, is_rollback) = Self::merge_txn_file_ref(shard, txn_file_ref);
 
@@ -403,6 +418,17 @@ impl Engine {
             txn_file_refs.merge_from_bytes(txn_file_refs_bin).unwrap();
             for txn_file_ref in txn_file_refs.mut_txn_file_refs().iter_mut() {
                 txn_file_ref.version = snap_version.into_inner();
+            }
+            if let Some(txn_file) = wb.take_prepared_txn_file() {
+                let txn_file_ref = txn_file_refs.get_txn_file_refs().first().unwrap();
+                let rebased_txn_file =
+                    txn_file.clone_with_ref(txn_file_ref).unwrap_or_else(|err| {
+                        panic!(
+                            "shard {} failed to rebase prepared txn file: {:?}, txn_file_ref {:?}",
+                            wb.shard_id, err, txn_file_ref
+                        )
+                    });
+                wb.set_prepared_txn_file(rebased_txn_file);
             }
             wb.set_property(TXN_FILE_REF, &txn_file_refs.write_to_bytes().unwrap());
         }

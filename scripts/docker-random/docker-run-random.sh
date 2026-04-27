@@ -86,6 +86,10 @@ while [[ $# -gt 0 ]]; do
 	--no-txn-file)
 		RUN_ARGS+=("--no-txn-file")
 		;;
+	--txn-file-pessimistic)
+		RUN_ARGS+=("--txn-file-pessimistic" "$2")
+		shift
+		;;
 	--no-remote-cop)
 		RUN_ARGS+=("--no-remote-cop")
 		;;
@@ -164,6 +168,10 @@ while [[ $# -gt 0 ]]; do
 		;;
 	--rep-debug-log)
 		RUN_ARGS+=("--rep-debug-log")
+		;;
+	--rep-lazy-load-shards-ratio)
+		RUN_ARGS+=("--rep-lazy-load-shards-ratio" "$2")
+		shift
 		;;
 	--rep-cdc-newarch)
 		RUN_ARGS+=("--rep-cdc-newarch")

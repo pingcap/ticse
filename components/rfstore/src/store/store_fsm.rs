@@ -68,6 +68,7 @@ use tikv_util::{
     worker::{Builder, LazyWorker, Scheduler, Worker},
 };
 use time::Timespec;
+use trace_event::types::TraceContext;
 
 use super::{Config, *};
 use crate::{
@@ -91,6 +92,7 @@ struct Workers {
     gc_worker: LazyWorker<GcTask>,
     schema_worker: LazyWorker<SchemaTask>,
     read_worker: tikv_util::worker::Worker,
+    disk_check_dispatch_worker: tikv_util::worker::Worker,
     coprocessor_host: CoprocessorHost,
 }
 
@@ -141,6 +143,7 @@ impl RaftBatchSystem {
         trans_idle: Box<dyn Transport>,
         pd_client: Arc<dyn PdClient>,
         pd_worker: LazyWorker<PdTask>,
+        txn_file_lock_resolve_scheduler: TxnFileLockResolveScheduler,
         background_worker: Worker,
         store_meta: Arc<Mutex<StoreMeta>>,
         mut coprocessor_host: CoprocessorHost,
@@ -171,6 +174,9 @@ impl RaftBatchSystem {
             .unwrap();
         }
         // Create schedulers for inspecting latency jitters of disk I/O operations.
+        let disk_check_dispatch_worker = Builder::new("disk_check_dispatcher")
+            .thread_count(1)
+            .create();
         let mut disk_check_schedulers = HashMap::new();
         {
             // Inspect disks of rfengine.
@@ -183,7 +189,7 @@ impl RaftBatchSystem {
                 DiskCheckRunner::new(rfdb_dir.unwrap().to_path_buf())
             };
             let disk_check_scheduler =
-                background_worker.start("raft-disk-check-worker", disk_check_runner);
+                disk_check_dispatch_worker.start("raft-disk-check-worker", disk_check_runner);
             disk_check_schedulers.insert(InspectFactor::RaftDisk as u8, disk_check_scheduler);
             // Inspect kvengine disks that are not on rfengine mounts.
             let independent_kvdb_dirs = kvdb_dirs
@@ -199,7 +205,7 @@ impl RaftBatchSystem {
             if !independent_kvdb_dirs.is_empty() {
                 let disk_check_runner = DiskCheckRunner::new_multi(independent_kvdb_dirs);
                 let disk_check_scheduler =
-                    background_worker.start("kvdb-disk-check-worker", disk_check_runner);
+                    disk_check_dispatch_worker.start("kvdb-disk-check-worker", disk_check_runner);
                 disk_check_schedulers.insert(InspectFactor::KvDisk as u8, disk_check_scheduler);
             }
         }
@@ -240,6 +246,7 @@ impl RaftBatchSystem {
             gc_worker,
             schema_worker,
             read_worker,
+            disk_check_dispatch_worker,
             coprocessor_host: coprocessor_host.clone(),
         };
         let pd_scheduler = workers.pd_worker.scheduler();
@@ -255,6 +262,7 @@ impl RaftBatchSystem {
             gc_scheduler,
             schema_scheduler,
             read_scheduler,
+            txn_file_lock_resolve_scheduler,
             coprocessor_host,
             importer,
             disk_check_schedulers: Arc::new(disk_check_schedulers),
@@ -310,6 +318,7 @@ impl RaftBatchSystem {
             workers.pd_worker.scheduler(),
             concurrency_manager,
             workers.pd_worker.remote(),
+            background_worker.remote(),
             ctx.engines.kv.clone(),
             raft_cpu_util_collector,
             resource_controller.get_transfer_leader_limiter().unwrap(),
@@ -420,12 +429,16 @@ impl RaftBatchSystem {
         Ok(())
     }
 
-    pub fn get_rfstore_config_manager(&mut self) -> RfstoreConfigManager {
+    pub fn get_rfstore_config_manager(
+        &mut self,
+        txn_file_limiter: TxnFileLockResolveLimiter,
+    ) -> RfstoreConfigManager {
         assert!(self.io_sender.is_some() && self.apply_pool.is_some());
         RfstoreConfigManager::new(
             self.conf.clone(),
             self.io_sender.take().unwrap(),
             self.apply_pool.as_ref().unwrap().clone(),
+            txn_file_limiter,
         )
     }
 
@@ -444,6 +457,7 @@ impl RaftBatchSystem {
         workers.pd_worker.stop();
         workers.schema_worker.stop();
         workers.read_worker.stop();
+        workers.disk_check_dispatch_worker.stop();
         fail_point!("after_shutdown_apply");
         workers.coprocessor_host.shutdown();
     }
@@ -986,6 +1000,7 @@ pub(crate) struct GlobalContext {
     pub(crate) gc_scheduler: Scheduler<GcTask>,
     pub(crate) schema_scheduler: Scheduler<SchemaTask>,
     pub(crate) read_scheduler: Scheduler<crate::store::worker::ReadTask>,
+    pub(crate) txn_file_lock_resolve_scheduler: TxnFileLockResolveScheduler,
     pub(crate) coprocessor_host: CoprocessorHost,
     pub(crate) importer: Arc<SstImporter>,
     pub(crate) disk_check_schedulers: Arc<HashMap<u8, Scheduler<DiskCheckTask>>>, /* key is InspectFactor. */
@@ -1606,14 +1621,17 @@ impl<'a> StoreMsgHandler<'a> {
             StoreMsg::LatencyInspect {
                 factor,
                 send_time,
+                ttl,
                 mut inspector,
             } => {
-                inspector.record_wait_duration(send_time.saturating_elapsed());
+                let elapsed = send_time.saturating_elapsed();
+                inspector.record_wait_duration(elapsed);
                 // Send LatencyInspector to disk_check_scheduler to inspect latency.
                 if let Some(scheduler) = self.ctx.global.disk_check_schedulers.get(&(factor as u8))
                 {
                     if let Err(e) = scheduler.schedule(DiskCheckTask::InspectLatency {
                         start_ts: Instant::now(),
+                        ttl: ttl.saturating_sub(elapsed),
                         inspector,
                     }) {
                         warn!(
@@ -2056,11 +2074,13 @@ impl<'a> StoreMsgHandler<'a> {
     }
 
     fn on_pd_heartbeat_tick(&mut self) {
+        fail_point!("on_store_pd_heartbeat_tick");
         self.store_heartbeat_pd();
         self.store.ticker.schedule_store(STORE_TICK_PD_HEARTBEAT);
     }
 
     fn on_update_gc_safe_point(&mut self) {
+        fail_point!("on_update_gc_safe_point");
         if let Err(e) = self
             .ctx
             .global
@@ -2078,6 +2098,7 @@ impl<'a> StoreMsgHandler<'a> {
     }
 
     fn on_local_file_gc(&mut self) {
+        fail_point!("on_local_file_gc");
         if let Err(e) = self.ctx.global.gc_scheduler.schedule(GcTask {}) {
             error!("local file gc failed";
                 "store_id" => self.store.id,
@@ -3114,7 +3135,7 @@ impl<'a> StoreMsgHandler<'a> {
         let raft_ctx = &mut self.ctx.raft_ctx;
         let mut store_meta = self.ctx.store_meta.lock().unwrap();
         let mut handler = PeerMsgHandler::new(&mut peer_fsm, raft_ctx);
-        handler.propose_raft_command(req, cb, Some(&mut *store_meta));
+        handler.propose_raft_command(req, TraceContext::default(), cb, Some(&mut *store_meta));
     }
 
     fn on_prepare_merge_result(&mut self, region: Region) {

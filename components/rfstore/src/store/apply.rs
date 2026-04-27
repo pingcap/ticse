@@ -18,9 +18,10 @@ use cloud_encryption::EncryptionKey;
 use engine_traits::{CF_LOCK, CF_WRITE};
 use fail::fail_point;
 use kvengine::{
-    ChangeSet, ENCRYPTION_KEY, EXTRA_CF, Engine, FilePrepareType, LOCK_CF, PendingFileType,
-    PrepareOpts, SnapAccess, TRIM_OVER_BOUND, TRIM_OVER_BOUND_ENABLE, TXN_FILE_REF, UserMeta,
-    WRITE_CF, WriteBatch, encode_extra_txn_status_key, get_shard_property, mvcc,
+    ChangeSet, ENCRYPTION_KEY, ENCRYPTION_META_KEY, EXTRA_CF, Engine, FilePrepareType, LOCK_CF,
+    PendingFileType, PrepareOpts, SnapAccess, TRIM_OVER_BOUND, TRIM_OVER_BOUND_ENABLE,
+    TXN_FILE_REF, UserMeta, WRITE_CF, WriteBatch, encode_extra_txn_status_key,
+    encryption_key_from_shard_properties, mvcc,
     table::{
         BoundedDataSet, EntryChecker, InnerKey, PessimisticAction, TxnFile,
         memtable::WriteBatchEntry,
@@ -65,7 +66,7 @@ use tikv_util::{
     store::{find_peer, find_peer_mut, remove_peer},
     sys::thread::StdThreadBuildWrapper,
     time::{Instant, InstantExt, duration_to_sec},
-    warn,
+    txn_debug, warn,
 };
 use time::Timespec;
 use tracker::GLOBAL_TRACKERS;
@@ -227,6 +228,8 @@ pub(crate) struct Proposal {
     pub(crate) term: u64,
     pub(crate) cb: Callback,
 
+    pub(crate) trace_ctx: TraceContext,
+
     /// `propose_time` is set to the last time when a peer starts to renew
     /// lease.
     pub propose_time: Option<Timespec>,
@@ -242,7 +245,7 @@ impl ApplyMsgs {
     pub fn get_last_change_set(&self) -> Option<kvenginepb::ChangeSet> {
         let last = self.msgs.last()?;
         match last {
-            ApplyMsg::PendingSplit(cs) => Some(cs.clone()),
+            ApplyMsg::PendingSplit(pending_split) => Some(pending_split.cs.clone()),
             ApplyMsg::PrepareCommitMerge { source, .. } => Some(source.clone()),
             ApplyMsg::PrepareChangeSet { cs, .. } => Some(cs.clone()),
             _ => None,
@@ -277,6 +280,8 @@ impl ApplyMsgs {
 pub struct Applier {
     pub(crate) peer: metapb::Peer,
     pub(crate) term: u64,
+    /// Runtime-only token identifying the current in-memory applier lifetime.
+    pub(crate) apply_generation: u64,
     pub(crate) region: metapb::Region,
 
     /// If the applier should be stopped from polling.
@@ -301,7 +306,7 @@ pub struct Applier {
 
     pub(crate) metrics: ApplyMetrics,
 
-    pub(crate) pending_split: HashMap<u64, kvenginepb::ChangeSet>,
+    pub(crate) pending_split: HashMap<u64, PendingSplit>,
 
     pub(crate) commit_merge_source_tables: HashMap<u64, ChangeSet>,
 
@@ -311,6 +316,7 @@ pub struct Applier {
     pub(crate) scheduled_change_sets: VecDeque<(u64, ChangeSetType)>,
 
     pub(crate) prepared_change_sets: HashMap<u64, kvengine::ChangeSet>,
+    prepared_txn_files: PreparedTxnFileQueue,
 
     pub(crate) role: raft::StateRole,
 
@@ -395,6 +401,7 @@ impl Applier {
         let mut applier = Self::default(reg.peer, reg.region, reg.apply_state);
         applier.encryption_key = reg.encryption_key;
         applier.term = reg.term;
+        applier.apply_generation = reg.apply_generation;
         applier
     }
 
@@ -404,6 +411,7 @@ impl Applier {
         Self {
             peer: metapb::Peer::default(),
             term: 1,
+            apply_generation: 0,
             region,
             apply_state: RaftApplyState {
                 applied_index: 5,
@@ -426,6 +434,7 @@ impl Applier {
             paused_apply_queue: PausedApplyQueue::default(),
             scheduled_change_sets: VecDeque::new(),
             prepared_change_sets: HashMap::new(),
+            prepared_txn_files: PreparedTxnFileQueue::default(),
             role: raft::StateRole::Follower,
             mem_table_state: None,
             last_property_term: 0,
@@ -484,6 +493,7 @@ impl Applier {
         let mut applier = Self::default(peer, region, apply_state);
         applier.encryption_key = encryption_key;
         applier.term = apply_state.applied_index_term;
+        applier.apply_generation = 0;
         applier
     }
 
@@ -491,6 +501,7 @@ impl Applier {
         Self {
             peer,
             term: 0,
+            apply_generation: 0,
             region,
             apply_state,
             snap: None,
@@ -510,6 +521,7 @@ impl Applier {
             paused_apply_queue: PausedApplyQueue::default(),
             scheduled_change_sets: VecDeque::new(),
             prepared_change_sets: HashMap::new(),
+            prepared_txn_files: PreparedTxnFileQueue::default(),
             role: raft::StateRole::Follower,
             mem_table_state: None,
             last_property_term: 0,
@@ -522,6 +534,15 @@ impl Applier {
         self.snap.take();
         self.lock_cache = HashMap::new();
         self.mem_table_state.take();
+    }
+
+    fn discard_prepared_txn_files_le(&mut self, watermark: u64) {
+        self.prepared_txn_files.discard_le(watermark);
+    }
+
+    fn take_prepared_txn_file(&mut self, log_index: u64) -> Option<TxnFile> {
+        self.discard_prepared_txn_files_le(log_index.saturating_sub(1));
+        self.prepared_txn_files.take(log_index)
     }
 
     fn update_lock_cache_metrics(&mut self) {
@@ -714,6 +735,7 @@ impl Applier {
         engine: &Engine,
         wb: &mut kvengine::WriteBatch,
         txn_file_ref: TxnFileRef,
+        prepared_txn_file: Option<TxnFile>,
     ) {
         debug!("{} apply txn file ref {:?}", self.tag(), txn_file_ref);
         if !txn_file_ref.user_meta.is_empty() {
@@ -790,6 +812,9 @@ impl Applier {
         }
         let mut txn_file_refs = TxnFileRefs::new();
         txn_file_refs.mut_txn_file_refs().push(txn_file_ref);
+        if let Some(txn_file) = prepared_txn_file {
+            wb.set_prepared_txn_file(txn_file);
+        }
         wb.set_property(TXN_FILE_REF, &txn_file_refs.write_to_bytes().unwrap());
     }
 
@@ -857,6 +882,7 @@ impl Applier {
     pub fn exec_custom_log(
         &mut self,
         ctx: &mut ApplyContext,
+        trace_ctx: TraceContext,
         cl: &CustomRaftLog<'_>,
         cs: Option<kvenginepb::ChangeSet>,
     ) -> Result<(RaftCmdResponse, ApplyResult, Vec<Request>)> {
@@ -871,6 +897,16 @@ impl Applier {
             self.last_property_term = ctx.exec_log_term;
         }
         inc_apply_custom_log_metric(cl.get_type());
+        txn_debug!(trace_ctx: trace_ctx, trace_event::types::Category::WriteDetails,
+            "Applier::exec_custom_log called";
+            "region_id" => self.region_id(),
+            "region_ver" => self.region.get_region_epoch().version,
+            "region_conf_ver" => self.region.get_region_epoch().conf_ver,
+            "term" => self.term,
+            "log_index" => log_index,
+            "log_type" => ?cl.get_type(),
+            "log" => format!("{}", cl)
+        );
         let timer = Instant::now();
         match cl.get_type() {
             CustomRaftLogType::Prewrite => cl.iterate_lock(|k, v| {
@@ -944,7 +980,8 @@ impl Applier {
             }
             CustomRaftLogType::TxnFileRef => {
                 let txn_file_ref = cl.get_txn_file_ref().unwrap();
-                self.exec_txn_file_ref(engine, wb, txn_file_ref);
+                let prepared_txn_file = self.take_prepared_txn_file(log_index);
+                self.exec_txn_file_ref(engine, wb, txn_file_ref, prepared_txn_file);
             }
         }
         let writable_mem_tbl_state = ctx.engine.write(wb, cl.get_raw());
@@ -994,6 +1031,7 @@ impl Applier {
     fn apply_raft_log(
         &mut self,
         ctx: &mut ApplyContext,
+        trace_ctx: TraceContext,
         mut req: RaftCmdRequest,
         index: u64,
         term: u64,
@@ -1016,7 +1054,7 @@ impl Applier {
             self.exec_admin_cmd(ctx, &req)
         } else {
             let custom = rlog::get_custom_log(&req).unwrap();
-            self.exec_custom_log(ctx, &custom, None)
+            self.exec_custom_log(ctx, trace_ctx, &custom, None)
                 .map(|(resp, res, requests)| {
                     req.set_requests(requests.into());
                     (resp, res)
@@ -1131,6 +1169,7 @@ impl Applier {
     fn handle_raft_entry_normal(
         &mut self,
         ctx: &mut ApplyContext,
+        trace_ctx: TraceContext,
         entry: &eraftpb::Entry,
     ) -> ApplyResult {
         // fail_point!(
@@ -1147,7 +1186,7 @@ impl Applier {
             assert!(index > 0);
             // if pending remove, apply should be aborted already.
             assert!(!self.pending_remove);
-            let (resp, result) = self.apply_raft_log(ctx, cmd, index, term);
+            let (resp, result) = self.apply_raft_log(ctx, trace_ctx, cmd, index, term);
             tikv_util::trace!("{} handle_raft_entry_normal", self.tag();
                 "resp" => ?resp, "result" => ?result, "index" => index, "term" => term);
             if resp.response.has_header() && resp.response.get_header().has_error() {
@@ -1261,6 +1300,7 @@ impl Applier {
     fn handle_raft_entry_conf_change(
         &mut self,
         ctx: &mut ApplyContext,
+        trace_ctx: TraceContext,
         entry: &eraftpb::Entry,
     ) -> ApplyResult {
         // Although conf change can't yield in normal case, it is convenient to
@@ -1271,7 +1311,7 @@ impl Applier {
         let index = entry.get_index();
         let term = entry.get_term();
         let (cmd, conf_change) = parse_conf_change_cmd(entry, self.tag());
-        let (resp, result) = self.apply_raft_log(ctx, cmd, index, term);
+        let (resp, result) = self.apply_raft_log(ctx, trace_ctx, cmd, index, term);
         self.handle_apply_result(ctx, resp, &result, true);
         match result {
             ApplyResult::None => {
@@ -1309,11 +1349,14 @@ impl Applier {
         PEER_ADMIN_CMD_COUNTER.batch_split.all.inc();
         // Write the engine before run finish split, or we will get shard not match
         // error.
-        let cs = self.pending_split.remove(&ctx.exec_log_index);
-        if cs.is_none() {
+        let pending_split = self.pending_split.remove(&ctx.exec_log_index);
+        if pending_split.is_none() {
             return Err(box_err!("split conflict with conf change"));
         }
-        let cs = cs.unwrap();
+        let PendingSplit {
+            cs,
+            skip_new_shard_ids,
+        } = pending_split.unwrap();
         // Applier `encryption_key` should be updated after split to a whole keyspace
         // with encryption enabled.
         let encryption_key = if let Some(properties) = cs
@@ -1322,14 +1365,19 @@ impl Applier {
             .iter()
             .find(|s| s.get_shard_id() == self.region_id())
         {
-            let master_key = ctx.engine.get_master_key();
-            get_shard_property(ENCRYPTION_KEY, properties)
-                .map(|v| master_key.decrypt_encryption_key(&v).unwrap())
+            encryption_key_from_shard_properties(
+                properties,
+                ctx.engine.get_encryption_key_manager(),
+                &ctx.engine.get_master_key(),
+            )
         } else {
             None
         };
         let mut resp = AdminResponse::default();
-        if let Err(err) = ctx.engine.split(cs, RAFT_INIT_LOG_INDEX) {
+        if let Err(err) = ctx
+            .engine
+            .split(cs, RAFT_INIT_LOG_INDEX, &skip_new_shard_ids)
+        {
             // This must be a follower that fall behind, we need to pause the apply and wait
             // for split files to finish in the background worker.
             panic!(
@@ -1486,6 +1534,7 @@ impl Applier {
         &mut self,
         ctx: &mut ApplyContext,
         committed_entries_drainer: Drain<'_, eraftpb::Entry>,
+        trace_ctxs: Vec<(u64, TraceContext)>,
     ) {
         if committed_entries_drainer.len() == 0 {
             return;
@@ -1495,11 +1544,28 @@ impl Applier {
                 .push(CmdBatch::new(&self.observe_info, self.region_id()));
         }
 
+        let mut trace_ctxs = trace_ctxs.into_iter().peekable();
+
         // If we send multiple ConfChange commands, only first one will be proposed
         // correctly, others will be saved as a normal entry with no data, so we
         // must re-propose these commands again.
         let mut results = VecDeque::<ExecResult>::new();
         for entry in committed_entries_drainer {
+            let mut trace_ctx = None;
+            while let Some(next_trace_ctx) = trace_ctxs.peek() {
+                // Defensive logic for the case that trance_ctxs containing redundant elements.
+                if next_trace_ctx.0 < entry.get_index() {
+                    trace_ctxs.next();
+                    continue;
+                }
+
+                if next_trace_ctx.0 == entry.get_index() {
+                    trace_ctx = trace_ctxs.next().map(|(_, trace_ctx)| trace_ctx);
+                }
+                break;
+            }
+            let trace_ctx = trace_ctx.unwrap_or_default();
+
             if self.pending_remove {
                 // This peer is about to be destroyed, skip everything.
                 break;
@@ -1516,9 +1582,11 @@ impl Applier {
             ctx.exec_log_index = entry.index;
             ctx.exec_log_term = entry.term;
             let result = match entry.get_entry_type() {
-                eraftpb::EntryType::EntryNormal => self.handle_raft_entry_normal(ctx, &entry),
+                eraftpb::EntryType::EntryNormal => {
+                    self.handle_raft_entry_normal(ctx, trace_ctx, &entry)
+                }
                 eraftpb::EntryType::EntryConfChange | eraftpb::EntryType::EntryConfChangeV2 => {
-                    self.handle_raft_entry_conf_change(ctx, &entry)
+                    self.handle_raft_entry_conf_change(ctx, trace_ctx, &entry)
                 }
             };
             match result {
@@ -1585,8 +1653,13 @@ impl Applier {
             self.buckets = Some(BucketStat::new(meta, bucket_stats));
         }
         self.term = apply.term;
+        let trace_ctxs = apply
+            .cbs
+            .iter()
+            .map(|cb| (cb.index, cb.trace_ctx.clone()))
+            .collect();
         self.append_proposal(apply.cbs.drain(..));
-        self.handle_raft_committed_entries(ctx, apply.entries.drain(..));
+        self.handle_raft_committed_entries(ctx, apply.entries.drain(..), trace_ctxs);
         self.snap.take();
         if let Some(state) = apply.new_role {
             self.on_role_changed(state);
@@ -1638,6 +1711,7 @@ impl Applier {
                 // clear_caches to avoid memory leak.
                 self.clear_caches();
                 self.apply_state = RaftApplyState::from_snapshot(cs.get_snapshot());
+                self.discard_prepared_txn_files_le(self.apply_state.applied_index);
                 ctx.engine.ingest(cs, false)
             } else {
                 PEER_WRITE_CMD_COUNTER.change_set.inc();
@@ -1687,9 +1761,11 @@ impl Applier {
             // Applier encryption_key may be updated after branching with encryption
             // enabled.
             let snap = cs.get_restore_shard();
-            let master_key = ctx.engine.get_master_key();
-            let encryption_key = get_shard_property(ENCRYPTION_KEY, snap.get_properties())
-                .map(|v| master_key.decrypt_encryption_key(&v).unwrap());
+            let encryption_key = encryption_key_from_shard_properties(
+                snap.get_properties(),
+                ctx.engine.get_encryption_key_manager(),
+                &ctx.engine.get_master_key(),
+            );
             self.encryption_key = encryption_key;
             self.region.mut_region_epoch().set_version(cs.shard_ver + 1);
             exec_results.push_back(ExecResult::RestoreShard { cs });
@@ -1773,6 +1849,7 @@ impl Applier {
 
         self.pending_cmds.normals.clear();
         self.pending_cmds.normals.shrink_to_fit();
+        self.prepared_txn_files.clear();
         let mut event = TraceEvent::default();
         if let Some(e) = self.trace.reset(ApplyMemoryTrace::default()) {
             event = event + e;
@@ -1853,7 +1930,7 @@ impl Applier {
             ctx.router
                 .as_ref()
                 .unwrap()
-                .send_command(req, Callback::None);
+                .send_command(req, TraceContext::default(), Callback::None);
             self.mut_mem_table_state(&ctx.engine).proposed_time = Some(now);
 
             STORE_PROPOSE_SWITCH_MEM_TABLE_COUNTER.inc();
@@ -1999,28 +2076,30 @@ impl Applier {
         let tag = self.tag();
         self.paused_apply_queue
             .pause(entry_index, &format!("{} txn file", tag));
+        // Record GC protection before dispatching async preparation so
+        // re-registration and destroy cleanup can always observe it.
+        ctx.engine.track_unapplied_pending_files_txn_file(
+            self.region_id(),
+            entry_index,
+            PendingFileType::TxnFile,
+            txn_file_ref.get_chunk_ids().to_vec(),
+        );
         let txn_chunk_manager = ctx.engine.get_txn_chunk_manager();
         let router = ctx.router.clone().unwrap();
         let region_id = self.region_id();
         let peer_id = self.id();
+        let apply_generation = self.apply_generation;
         let worker_pool = txn_chunk_manager.worker_pool().clone();
-        let engine = ctx.engine.clone();
         let start = Instant::now();
         worker_pool.spawn_blocking(move || {
             tikv_util::set_current_region(region_id);
             PREPARE_TASK_WAIT_TIME_HISTOGRAM
                 .with_label_values(&["txn"])
                 .observe(duration_to_sec(start.saturating_elapsed()));
-            // Track pending txn files to avoid GC mistakenly deleting them before they are
-            // applied to KvEngine. Will be untracked in KvEngine::Write().
-            engine.track_unapplied_pending_files_txn_file(
-                region_id,
-                entry_index,
-                PendingFileType::TxnFile,
-                txn_file_ref.get_chunk_ids().to_vec(),
-            );
-            if let Err(err) =
-                txn_chunk_manager.prepare_txn_chunks(txn_file_ref.chunk_ids.clone(), encryption_key)
+            fail_point!("before_prepare_txn_file_worker", |_| {});
+            let prepare_encryption_key = encryption_key.clone();
+            if let Err(err) = txn_chunk_manager
+                .prepare_txn_chunks(txn_file_ref.chunk_ids.clone(), prepare_encryption_key)
             {
                 // We can't handle the error here, just panic.
                 panic!(
@@ -2028,18 +2107,53 @@ impl Applier {
                     tag, err, txn_file_ref, entry_index
                 );
             }
+            let txn_file = txn_chunk_manager
+                .load_txn_file_from_ref(
+                    region_id,
+                    txn_file_ref.shard_ver,
+                    &txn_file_ref,
+                    true,
+                    encryption_key,
+                )
+                .unwrap_or_else(|err| {
+                    panic!(
+                        "{} failed to load txn file from ref, err {:?}, txn_file_ref {:?}, entry_index {}",
+                        tag, err, txn_file_ref, entry_index
+                    )
+                });
             fail_point!("after_load_local_txn_files");
             router.send(
                 region_id,
                 PeerMsg::PrepareTxnFileResult {
                     entry_index,
                     peer_id,
+                    apply_generation,
+                    txn_file,
                 },
             );
         });
     }
 
-    fn handle_resume_txn_file(&mut self, ctx: &mut ApplyContext, commit_index: u64) {
+    fn handle_resume_txn_file(
+        &mut self,
+        ctx: &mut ApplyContext,
+        commit_index: u64,
+        apply_generation: u64,
+        txn_file: TxnFile,
+    ) {
+        if apply_generation != self.apply_generation {
+            info!(
+                "ignore stale resume txn file from old applier generation";
+                "tag" => %self.tag(),
+                "region_id" => self.region_id(),
+                "peer_id" => self.id(),
+                "commit_index" => commit_index,
+                "result_generation" => apply_generation,
+                "current_generation" => self.apply_generation,
+            );
+            return;
+        }
+
         // Resume txn file would be stale after restore snapshot.
         if self.apply_state.applied_index >= commit_index {
             info!(
@@ -2048,9 +2162,11 @@ impl Applier {
                 self.apply_state.applied_index,
                 commit_index
             );
+            self.discard_prepared_txn_files_le(commit_index);
             return;
         }
 
+        self.prepared_txn_files.insert(commit_index, txn_file);
         if !self
             .paused_apply_queue
             .pick_unpause(commit_index, &format!("{} txn file", self.tag()))
@@ -2170,7 +2286,7 @@ impl Applier {
             }
             ApplyMsg::PendingSplit(pending_split) => {
                 self.pending_split
-                    .insert(pending_split.sequence, pending_split);
+                    .insert(pending_split.cs.sequence, pending_split);
                 self.maybe_pause_for_split();
             }
             ApplyMsg::PrepareChangeSet {
@@ -2212,8 +2328,12 @@ impl Applier {
             } => {
                 self.handle_prepare_txn_file(ctx, txn_file_ref, commit_index, encryption_key);
             }
-            ApplyMsg::ResumeTxnFile(commit_index) => {
-                self.handle_resume_txn_file(ctx, commit_index);
+            ApplyMsg::ResumeTxnFile {
+                commit_index,
+                apply_generation,
+                txn_file,
+            } => {
+                self.handle_resume_txn_file(ctx, commit_index, apply_generation, txn_file);
             }
             ApplyMsg::TriggerRefreshShardStates => {
                 self.trigger_refresh_shard_states(ctx);
@@ -2520,13 +2640,29 @@ pub(crate) fn build_split_pb(
     term: u64,
     header: &RaftRequestHeader,
     parent_encryption_key: Option<Bytes>,
+    parent_encryption_meta: Option<Bytes>,
     properties_helper: &PropertiesHelper,
 ) -> kvenginepb::Split {
     let mut split = kvenginepb::Split::new();
     let mut keyspace_encryption_keys = HashMap::new();
+    let mut keyspace_encryption_metas = HashMap::new();
     let flag_data = header.get_flag_data();
     if !flag_data.is_empty() {
-        keyspace_encryption_keys = decode_split_flag_encryption_keys(flag_data);
+        let mut flag_reader = flag_data;
+        match flag_reader.get_u64() {
+            SPLIT_FLAG_ENCRYPTION_KEYS => {
+                keyspace_encryption_keys = decode_split_flag_encryption_keys(flag_data);
+            }
+            SPLIT_FLAG_ENCRYPTION_METAS => {
+                keyspace_encryption_metas = decode_split_flag_encryption_metas(flag_data);
+            }
+            flag => {
+                panic!(
+                    "unexpected split encryption flag {} for region {}",
+                    flag, region_id
+                );
+            }
+        }
     }
     for new_region in new_regions {
         let raw_start = raw_start_key(new_region);
@@ -2543,14 +2679,20 @@ pub(crate) fn build_split_pb(
                 .push(RAFT_INIT_LOG_TERM.to_le_bytes().to_vec());
         }
 
-        if let Some(encryption_key) = parent_encryption_key.as_ref() {
+        if let Some(encryption_meta) = parent_encryption_meta.as_ref() {
+            props.mut_keys().push(ENCRYPTION_META_KEY.to_string());
+            props.mut_values().push(encryption_meta.to_vec());
+        } else if let Some(encryption_key) = parent_encryption_key.as_ref() {
             props.mut_keys().push(ENCRYPTION_KEY.to_string());
             props.mut_values().push(encryption_key.to_vec());
-        } else if is_whole_keyspace_range(&raw_start, &raw_end)
-            && !keyspace_encryption_keys.is_empty()
-        {
+        } else if is_whole_keyspace_range(&raw_start, &raw_end) {
             let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(&raw_start).unwrap_or_default();
-            if let Some(encryption_key) = keyspace_encryption_keys.remove(&keyspace_id) {
+            if let Some(encryption_meta) = keyspace_encryption_metas.remove(&keyspace_id) {
+                props.mut_keys().push(ENCRYPTION_META_KEY.to_string());
+                props
+                    .mut_values()
+                    .push(encryption_meta.write_to_bytes().unwrap());
+            } else if let Some(encryption_key) = keyspace_encryption_keys.remove(&keyspace_id) {
                 props.mut_keys().push(ENCRYPTION_KEY.to_string());
                 props.mut_values().push(encryption_key);
             }
@@ -2741,6 +2883,7 @@ pub(crate) fn region_apply_conf_change(
 }
 
 pub use kvengine::shard::TERM_KEY;
+use trace_event::types::TraceContext;
 
 pub trait ApplyObserver: Send {
     fn on_apply(&mut self, region_id: u64, region_version: u64, log_index: u64, wb: &WriteBatch);
@@ -3235,12 +3378,152 @@ pub(crate) fn is_index_key(key: &[u8]) -> bool {
     trimmed_key.starts_with(TABLE_PREFIX) && trimmed_key.ends_with(INDEX_PREFIX_SEP)
 }
 
+#[derive(Default)]
+struct PreparedTxnFileQueue {
+    entries: VecDeque<(u64, TxnFile)>,
+}
+
+impl PreparedTxnFileQueue {
+    fn insert(&mut self, commit_index: u64, txn_file: TxnFile) {
+        match self
+            .entries
+            .iter()
+            .position(|(idx, _)| *idx >= commit_index)
+        {
+            Some(pos) if self.entries[pos].0 == commit_index => {
+                self.entries[pos] = (commit_index, txn_file);
+            }
+            Some(pos) => self.entries.insert(pos, (commit_index, txn_file)),
+            None => self.entries.push_back((commit_index, txn_file)),
+        }
+    }
+
+    fn discard_le(&mut self, watermark: u64) {
+        while self
+            .entries
+            .front()
+            .is_some_and(|(idx, _)| *idx <= watermark)
+        {
+            self.entries.pop_front();
+        }
+    }
+
+    fn take(&mut self, log_index: u64) -> Option<TxnFile> {
+        if self
+            .entries
+            .front()
+            .is_some_and(|(idx, _)| *idx == log_index)
+        {
+            return self.entries.pop_front().map(|(_, txn_file)| txn_file);
+        }
+        None
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    #[cfg(test)]
+    fn iter(&self) -> vec_deque::Iter<'_, (u64, TxnFile)> {
+        self.entries.iter()
+    }
+}
+
+#[cfg(any(test, feature = "testexport"))]
+pub mod test_util {
+    use super::*;
+
+    pub(crate) fn new_test_txn_file_ref(chunk_ids: Vec<u64>) -> TxnFileRef {
+        let mut txn_file_ref = TxnFileRef::default();
+        txn_file_ref.set_start_ts(123);
+        txn_file_ref.set_shard_ver(1);
+        txn_file_ref.set_chunk_ids(chunk_ids);
+        txn_file_ref
+    }
+
+    pub(crate) fn new_test_apply_ctx(engine: Engine) -> ApplyContext {
+        let (peer_sender, _) = tikv_util::mpsc::unbounded();
+        let (store_sender, _) = tikv_util::mpsc::unbounded();
+        ApplyContext::new(
+            engine,
+            Some(RaftRouter::new(peer_sender, store_sender)),
+            None,
+        )
+    }
+
+    fn new_test_txn_file(start_ts: u64) -> TxnFile {
+        TxnFile::new(
+            kvengine::table::TxnFileId::new(1, 1, start_ts),
+            vec![],
+            kvengine::table::TxnCtx::new(
+                vec![].into(),
+                vec![].into(),
+                start_ts,
+                InnerKey::from_inner_buf(b"a"),
+                InnerKey::from_inner_buf(b"z"),
+            ),
+        )
+        .unwrap()
+    }
+
+    struct ScopedFailPoint(&'static str);
+
+    impl ScopedFailPoint {
+        fn new(name: &'static str, actions: &str) -> Self {
+            fail::cfg(name, actions).unwrap();
+            Self(name)
+        }
+    }
+
+    impl Drop for ScopedFailPoint {
+        fn drop(&mut self) {
+            fail::remove(self.0);
+        }
+    }
+
+    /// Test helper that verifies a stale txn-file result from the old
+    /// applier generation is ignored after re-registration and does not touch
+    /// the new generation's paused state or pending-file tracking.
+    pub fn assert_stale_prepare_txn_file_result_is_ignored_after_registration() {
+        let _guard = ScopedFailPoint::new("before_prepare_txn_file_worker", "return");
+
+        let (test_engine, _applier_tx) = kvengine::test_engine::new_test_engine();
+        let engine = test_engine.engine.clone();
+        let mut ctx = new_test_apply_ctx(engine.clone());
+        let mut applier = Applier::new_for_test();
+
+        applier.handle_prepare_txn_file(&mut ctx, new_test_txn_file_ref(vec![11, 12]), 9, None);
+        let old_generation = applier.apply_generation;
+
+        let reg = MsgRegistration {
+            peer: applier.peer.clone(),
+            term: applier.term + 1,
+            apply_generation: old_generation + 1,
+            apply_state: applier.apply_state,
+            region: applier.region.clone(),
+            encryption_key: None,
+        };
+        applier.handle_registration(reg);
+
+        applier.handle_prepare_txn_file(&mut ctx, new_test_txn_file_ref(vec![21, 22]), 12, None);
+        applier.handle_resume_txn_file(&mut ctx, 9, old_generation, new_test_txn_file(9));
+
+        assert!(applier.prepared_txn_files.entries.is_empty());
+        assert_eq!(applier.paused_apply_queue.paused_sequences, vec![12]);
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+
     use kvengine::{
         GLOBAL_SHARD_END_KEY,
         dfs::FileType,
-        table::{InnerKey, OP_LOCK, PessimisticAction, TXN_FILE_FORMAT_V2, TxnChunkBuilder},
+        table::{
+            InnerKey, OP_LOCK, PessimisticAction, TXN_FILE_FORMAT_V2, TxnChunkBuilder, TxnCtx,
+            TxnFile, TxnFileId,
+        },
     };
     use kvenginepb::TxnFileRef;
     use raft_proto::eraftpb::Entry;
@@ -3316,8 +3599,23 @@ mod tests {
     ) {
         let mut wb = WriteBatch::default();
         wb.reset(1);
-        applier.exec_txn_file_ref(engine, &mut wb, txn_file_ref);
+        applier.exec_txn_file_ref(engine, &mut wb, txn_file_ref, None);
         engine.write(&mut wb, &[]);
+    }
+
+    fn new_test_txn_file(start_ts: u64) -> TxnFile {
+        TxnFile::new(
+            TxnFileId::new(1, 1, start_ts),
+            vec![],
+            TxnCtx::new(
+                vec![].into(),
+                vec![].into(),
+                start_ts,
+                InnerKey::from_inner_buf(b"a"),
+                InnerKey::from_inner_buf(b"z"),
+            ),
+        )
+        .unwrap()
     }
 
     #[test]
@@ -3460,6 +3758,7 @@ mod tests {
                     index,
                     term: 0,
                     cb: Callback::None,
+                    trace_ctx: TraceContext::default(),
                     propose_time: None,
                     must_pass_epoch_check: false,
                 })
@@ -3586,6 +3885,64 @@ mod tests {
         assert!(queue.pick_unpause(2, ""));
         assert!(!queue.pick_unpause(2, ""));
         assert!(queue.must_not_paused());
+    }
+
+    #[test]
+    fn test_prepared_txn_file_queue_orders_and_consumes_by_log_index() {
+        let mut queue = PreparedTxnFileQueue::default();
+        queue.insert(9, new_test_txn_file(9));
+        queue.insert(7, new_test_txn_file(7));
+        queue.insert(11, new_test_txn_file(11));
+        queue.insert(9, new_test_txn_file(90));
+
+        let indexes = queue.iter().map(|(idx, _)| *idx).collect::<Vec<_>>();
+        assert_eq!(indexes, vec![7, 9, 11]);
+
+        queue.discard_le(8);
+        let indexes = queue.iter().map(|(idx, _)| *idx).collect::<Vec<_>>();
+        assert_eq!(indexes, vec![9, 11]);
+
+        let txn_file = queue.take(9).unwrap();
+        assert_eq!(txn_file.start_ts(), 90);
+        let indexes = queue.iter().map(|(idx, _)| *idx).collect::<Vec<_>>();
+        assert_eq!(indexes, vec![11]);
+    }
+
+    #[test]
+    fn test_handle_resume_txn_file_discards_stale_generation_by_exact_sequence() {
+        let (test_engine, _applier_tx) = kvengine::test_engine::new_test_engine();
+        let engine = test_engine.engine.clone();
+        let mut ctx = test_util::new_test_apply_ctx(engine.clone());
+        let mut applier = Applier::new_for_test();
+        applier.apply_generation = 2;
+        applier.paused_apply_queue.pause(12, "current txn file");
+        applier.prepared_txn_files.insert(15, new_test_txn_file(15));
+
+        let expected_remaining = HashSet::from([11, 12, 21, 22]);
+        engine.track_unapplied_pending_files_txn_file(
+            applier.region_id(),
+            9,
+            PendingFileType::TxnFile,
+            vec![11, 12],
+        );
+        engine.track_unapplied_pending_files_txn_file(
+            applier.region_id(),
+            12,
+            PendingFileType::TxnFile,
+            vec![21, 22],
+        );
+
+        applier.handle_resume_txn_file(&mut ctx, 9, 1, new_test_txn_file(9));
+
+        assert_eq!(applier.paused_apply_queue.paused_sequences, vec![12]);
+        let prepared_indexes = applier
+            .prepared_txn_files
+            .iter()
+            .map(|(idx, _)| *idx)
+            .collect::<Vec<_>>();
+        assert_eq!(prepared_indexes, vec![15]);
+        let shard = engine.get_shard(applier.region_id()).unwrap();
+        assert_eq!(shard.get_unapplied_pending_files(), expected_remaining);
     }
 
     #[test]

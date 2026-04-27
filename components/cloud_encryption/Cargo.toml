@@ -4,6 +4,9 @@ version = "0.1.0"
 edition = "2021"
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
+[features]
+testexport = []
+
 [dependencies]
 aliyun = { workspace = true }
 aws = { workspace = true }
@@ -16,6 +19,7 @@ fxhash = { workspace = true }
 hmac = "0.10.1"
 kvenginepb = { workspace = true, default-features = false }
 kvproto = { workspace = true }
+log = { workspace = true }
 openssl = { workspace = true }
 protobuf = { workspace = true }
 rand = { workspace = true }
@@ -26,6 +30,7 @@ sha2 = "0.9.1"
 strum = { version = "0.27", features = ["derive"] }
 tencentcloud = { workspace = true }
 thiserror = { workspace = true }
+tikv_util = { workspace = true }
 tokio = { workspace = true }
 workspace-hack = { version = "0.1", path = "../../workspace-hack" }
 zeroize = "1.8"

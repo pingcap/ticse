@@ -68,6 +68,7 @@ pub(crate) fn do_restore_keyspace(
         pd_control,
         runtime,
         Some(truncate_ts),
+        None,
         reporter,
         object_cache,
         limiter,

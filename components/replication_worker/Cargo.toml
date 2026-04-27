@@ -13,6 +13,7 @@ async-trait = { workspace = true }
 bytes = { workspace = true }
 cdc = { workspace = true }
 chrono = { workspace = true }
+cloud_encryption = { workspace = true }
 cloud_server = { workspace = true }
 collections = { workspace = true }
 dashmap = "5"

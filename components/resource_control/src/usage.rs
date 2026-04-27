@@ -47,19 +47,12 @@ impl InstantUsages {
         0
     }
 
+    /// Calculate CPU time by summing all per-request samples.
+    ///
+    /// This is appropriate for keyspace-level metrics where each sample
+    /// represents a single request's CPU time.
     pub(crate) fn cpu_time(&self) -> f64 {
-        let total = self.total();
-        if total > 1 {
-            let oldest_instant_usage = &self.usages[0];
-            let latest_instant_usage = &self.usages[total - 1];
-            {
-                return latest_instant_usage
-                    .usage
-                    .subtract(&oldest_instant_usage.usage)
-                    .cpu_time();
-            }
-        }
-        0.0
+        self.usages.iter().map(|v| v.usage.cpu_time()).sum()
     }
 
     pub(crate) fn bytes(&self) -> u64 {
@@ -88,8 +81,20 @@ impl GlobalInstantUsages {
         self.usages.total()
     }
 
+    /// Calculate CPU time from global metrics using delta semantics.
+    ///
+    /// Global metrics contain cumulative counters from the system, so we
+    /// compute the delta between the latest and oldest samples in the
+    /// window. This is different from keyspace metrics which are
+    /// per-request samples.
     pub(crate) fn cpu_time(&self) -> f64 {
-        self.usages.cpu_time()
+        let total = self.usages.total();
+        if total > 1 {
+            let oldest = &self.usages.usages[0];
+            let latest = &self.usages.usages[total - 1];
+            return latest.usage.subtract(&oldest.usage).cpu_time();
+        }
+        0.0
     }
 
     #[allow(dead_code)]
@@ -248,10 +253,13 @@ impl KeyspaceUsages {
     }
 }
 
+const METRICS_LOG_INTERVAL: Duration = Duration::from_secs(5);
+
 pub struct ResourceUsage {
     pub(crate) global_usages: GlobalUsages,
     pub(crate) keyspace_usages: KeyspaceUsages,
     pub(crate) window_size: Duration,
+    last_metrics_log: Option<Instant>,
     pub(crate) smoothing_factor: f64, /* The `smoothing_factor` is used to control the weight
                                        * ratio between the
                                        * old value and the new target value */
@@ -281,6 +289,7 @@ impl ResourceUsage {
             global_usages: GlobalUsages::default(),
             keyspace_usages: KeyspaceUsages::default(),
             window_size: config.window_size.0,
+            last_metrics_log: None,
             smoothing_factor: config.smoothing_factor,
             active_quota_ratio: config.active_quota_ratio,
             min_quota_ratio: config.min_quota_ratio,
@@ -379,7 +388,15 @@ impl ResourceUsage {
     }
 
     pub(crate) fn on_tick(&mut self) {
-        info!("resource control on tick metrics {}", self.total());
+        let now = Instant::now();
+        let should_log = self
+            .last_metrics_log
+            .map(|t| now.saturating_duration_since(t) >= METRICS_LOG_INTERVAL)
+            .unwrap_or(true);
+        if should_log {
+            info!("resource control on tick metrics {}", self.total());
+            self.last_metrics_log = Some(now);
+        }
         self.evict_old();
     }
 }
