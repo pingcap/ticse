@@ -68,6 +68,7 @@ use tikv_util::{
     worker::{Builder, LazyWorker, Scheduler, Worker},
 };
 use time::Timespec;
+use trace_event::types::TraceContext;
 
 use super::{Config, *};
 use crate::{
@@ -142,6 +143,7 @@ impl RaftBatchSystem {
         trans_idle: Box<dyn Transport>,
         pd_client: Arc<dyn PdClient>,
         pd_worker: LazyWorker<PdTask>,
+        txn_file_lock_resolve_scheduler: TxnFileLockResolveScheduler,
         background_worker: Worker,
         store_meta: Arc<Mutex<StoreMeta>>,
         mut coprocessor_host: CoprocessorHost,
@@ -260,6 +262,7 @@ impl RaftBatchSystem {
             gc_scheduler,
             schema_scheduler,
             read_scheduler,
+            txn_file_lock_resolve_scheduler,
             coprocessor_host,
             importer,
             disk_check_schedulers: Arc::new(disk_check_schedulers),
@@ -422,12 +425,16 @@ impl RaftBatchSystem {
         Ok(())
     }
 
-    pub fn get_rfstore_config_manager(&mut self) -> RfstoreConfigManager {
+    pub fn get_rfstore_config_manager(
+        &mut self,
+        txn_file_limiter: TxnFileLockResolveLimiter,
+    ) -> RfstoreConfigManager {
         assert!(self.io_sender.is_some() && self.apply_pool.is_some());
         RfstoreConfigManager::new(
             self.conf.clone(),
             self.io_sender.take().unwrap(),
             self.apply_pool.as_ref().unwrap().clone(),
+            txn_file_limiter,
         )
     }
 
@@ -989,6 +996,7 @@ pub(crate) struct GlobalContext {
     pub(crate) gc_scheduler: Scheduler<GcTask>,
     pub(crate) schema_scheduler: Scheduler<SchemaTask>,
     pub(crate) read_scheduler: Scheduler<crate::store::worker::ReadTask>,
+    pub(crate) txn_file_lock_resolve_scheduler: TxnFileLockResolveScheduler,
     pub(crate) coprocessor_host: CoprocessorHost,
     pub(crate) importer: Arc<SstImporter>,
     pub(crate) disk_check_schedulers: Arc<HashMap<u8, Scheduler<DiskCheckTask>>>, /* key is InspectFactor. */
@@ -3123,7 +3131,7 @@ impl<'a> StoreMsgHandler<'a> {
         let raft_ctx = &mut self.ctx.raft_ctx;
         let mut store_meta = self.ctx.store_meta.lock().unwrap();
         let mut handler = PeerMsgHandler::new(&mut peer_fsm, raft_ctx);
-        handler.propose_raft_command(req, cb, Some(&mut *store_meta));
+        handler.propose_raft_command(req, TraceContext::default(), cb, Some(&mut *store_meta));
     }
 
     fn on_prepare_merge_result(&mut self, region: Region) {

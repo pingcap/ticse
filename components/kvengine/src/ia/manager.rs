@@ -764,6 +764,17 @@ impl IaManager {
     }
 }
 
+#[cfg(test)]
+impl SegmentDataContext {
+    pub(crate) fn set_segment_data_for_test(
+        &self,
+        ident: FileSegmentIdent,
+        segment_data: FileSegmentData,
+    ) -> Option<FileSegmentData> {
+        self.segments.set_segment_data(ident, segment_data)
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct SegmentDataContext {
     segments: Arc<LocalSegmentMap>,
