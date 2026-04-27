@@ -5,6 +5,7 @@ use std::{sync::Arc, thread};
 use tikv_util::{info, mpsc};
 
 use crate::{
+    write_admission::{WriteAdmissionController, WritePressureSource},
     Config, EventHub, EventPublisher, ReadLimiter, ResourceCollector, ResourceEvent, ResourceHub,
     ResourcePublisher, ResourceSubscriber, ResourceType, ResourceUsage, MAX_BATCH_SIZE,
 };
@@ -64,6 +65,15 @@ impl ResourceController {
     ) {
         self.event_hub
             .register_subscriber(resource_type, subscriber);
+    }
+
+    pub fn set_write_admission_runtime(
+        &self,
+        controller: WriteAdmissionController,
+        pressure_source: Arc<dyn WritePressureSource>,
+    ) {
+        self.event_hub
+            .set_write_admission_runtime(controller, pressure_source);
     }
 
     pub fn publisher(&self) -> Arc<dyn ResourcePublisher> {

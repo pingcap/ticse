@@ -374,7 +374,7 @@ impl ResourceHistory {
         if self.samples.is_empty() {
             0.0
         } else {
-            self.sum / self.samples.len() as f64
+            (self.sum / self.samples.len() as f64).clamp(0.0, 1.0)
         }
     }
 }

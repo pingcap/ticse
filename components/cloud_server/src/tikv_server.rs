@@ -20,7 +20,9 @@ use std::{
     path::{Path, PathBuf},
     str::FromStr,
     sync::{atomic::AtomicU64, Arc, Mutex, Once},
-    thread, u64,
+    thread,
+    time::Instant as StdInstant,
+    u64,
 };
 
 use api_version::{dispatch_api_version, KvFormat};
@@ -58,9 +60,13 @@ use raftstore::{
         BoxConsistencyCheckObserver, ConsistencyCheckMethod, CoprocessorHost,
         RawConsistencyCheckObserver,
     },
+    store::metrics::STORE_RAFT_READY_COUNTER_VEC,
     RegionInfoAccessor,
 };
 use resource_control::{
+    write_admission::{
+        PressureSignals, WriteAdmissionConfig, WriteAdmissionController, WritePressureSource,
+    },
     CpuThrottleManager, CpuType, ReadLimiter, ReadSubscriber, ResourceController, ResourceType,
 };
 use rfengine::{RfEngine, STORE_IDENT_KEY};
@@ -90,7 +96,8 @@ use tikv::{
         config_manager::StorageConfigManger,
         mvcc::MvccConsistencyCheckObserver,
         txn::flow_controller::{FlowController, CLOUD_MIN_THROTTLE_SPEED},
-        SCHED_WRITE_FLOW_GAUGE,
+        KV_COMMAND_COUNTER_VEC, SCHED_CONTEXT_GAUGE, SCHED_POOL_RUNNING_TASKS_GAUGE,
+        SCHED_STAGE_COUNTER, SCHED_WRITE_FLOW_GAUGE, SCHED_WRITING_BYTES_GAUGE,
     },
     tikv_build_version,
 };
@@ -138,8 +145,206 @@ const ZSTD_COMPRESSION_LEVEL_FOR_LOCAL: &str = "3";
 const PD_CLIENT_RETRY_COUNT: usize = 10;
 const ENV_K8S_HOST: &str = "KUBERNETES_SERVICE_HOST";
 const K8S_MIN_DISK_CAPACITY: u64 = ReadableSize::gb(50).0;
+const WRITE_ADMISSION_ESTIMATED_BYTES_PER_COMMAND: f64 = 1024.0;
+const WRITE_ADMISSION_ESTIMATED_BYTES_PER_RAFT_READY: f64 = 1024.0;
+const WRITE_ADMISSION_MEMTABLE_PRESSURE_SECONDS: f64 = 5.0;
 
 pub type CloudServerTransport = ServerTransport<RaftRouter, resolve::PdStoreAddrResolver>;
+
+struct StorageWritePressureSource {
+    kv_engine: kvengine::Engine,
+    last_sample: Mutex<Option<StorageWritePressureSample>>,
+}
+
+struct StorageWritePressureSample {
+    instant: StdInstant,
+    write_stage_total: u64,
+    write_command_total: u64,
+    raft_ready_total: u64,
+}
+
+impl StorageWritePressureSource {
+    fn new(kv_engine: kvengine::Engine) -> Self {
+        Self {
+            kv_engine,
+            last_sample: Mutex::new(None),
+        }
+    }
+
+    fn write_stage_total() -> u64 {
+        const WRITE_COMMANDS: &[&str] = &[
+            "prewrite",
+            "commit",
+            "raw_put",
+            "raw_batch_put",
+            "raw_delete",
+            "raw_batch_delete",
+            "raw_delete_range",
+            "raw_compare_and_swap",
+            "raw_atomic_store",
+        ];
+        const WRITE_FINISH_STAGES: &[&str] = &[
+            "write_finish",
+            "pipelined_write_finish",
+            "async_apply_prewrite_finish",
+        ];
+
+        WRITE_COMMANDS
+            .iter()
+            .flat_map(|command| {
+                WRITE_FINISH_STAGES.iter().map(move |stage| {
+                    SCHED_STAGE_COUNTER
+                        .with_label_values(&[command, stage])
+                        .get()
+                })
+            })
+            .sum()
+    }
+
+    fn write_command_total() -> u64 {
+        const WRITE_COMMANDS: &[&str] = &[
+            "prewrite",
+            "commit",
+            "raw_put",
+            "raw_batch_put",
+            "raw_delete",
+            "raw_batch_delete",
+            "raw_delete_range",
+            "raw_compare_and_swap",
+            "raw_atomic_store",
+        ];
+
+        WRITE_COMMANDS
+            .iter()
+            .map(|command| KV_COMMAND_COUNTER_VEC.with_label_values(&[command]).get())
+            .sum()
+    }
+
+    fn raft_ready_total() -> u64 {
+        const READY_TYPES: &[&str] = &["append", "commit", "has_ready_region"];
+
+        READY_TYPES
+            .iter()
+            .map(|ready_type| {
+                STORE_RAFT_READY_COUNTER_VEC
+                    .with_label_values(&[*ready_type])
+                    .get()
+            })
+            .sum()
+    }
+
+    fn activity_rates_per_sec(&self, sample: &StorageWritePressureSample) -> (f64, f64) {
+        let mut last_sample = self.last_sample.lock().unwrap();
+        let Some(last) = last_sample.as_ref() else {
+            *last_sample = Some(StorageWritePressureSample {
+                instant: sample.instant,
+                write_stage_total: sample.write_stage_total,
+                write_command_total: sample.write_command_total,
+                raft_ready_total: sample.raft_ready_total,
+            });
+            return (0.0, 0.0);
+        };
+
+        let elapsed_secs = sample.instant.duration_since(last.instant).as_secs_f64();
+        let stage_delta = sample
+            .write_stage_total
+            .saturating_sub(last.write_stage_total);
+        let command_delta = sample
+            .write_command_total
+            .saturating_sub(last.write_command_total);
+        let raft_ready_delta = sample
+            .raft_ready_total
+            .saturating_sub(last.raft_ready_total);
+        *last_sample = Some(StorageWritePressureSample {
+            instant: sample.instant,
+            write_stage_total: sample.write_stage_total,
+            write_command_total: sample.write_command_total,
+            raft_ready_total: sample.raft_ready_total,
+        });
+        if elapsed_secs <= 0.0 {
+            return (0.0, 0.0);
+        }
+        (
+            stage_delta.max(command_delta) as f64 / elapsed_secs,
+            raft_ready_delta as f64 / elapsed_secs,
+        )
+    }
+
+    fn scheduler_pressure(
+        write_command_bytes_per_sec: f64,
+        running_write_bytes: f64,
+        running_context_bytes: f64,
+        running_scheduler_tasks: f64,
+        base_refill_rate: f64,
+    ) -> f64 {
+        let active_scheduler_bytes =
+            running_write_bytes + running_context_bytes + running_scheduler_tasks;
+        (write_command_bytes_per_sec / base_refill_rate)
+            .max(active_scheduler_bytes / base_refill_rate)
+            .clamp(0.0, 1.0)
+    }
+
+    fn memtable_pressure(memtable_bytes: u64, base_refill_rate: f64) -> f64 {
+        (memtable_bytes as f64 / (base_refill_rate * WRITE_ADMISSION_MEMTABLE_PRESSURE_SECONDS))
+            .clamp(0.0, 1.0)
+    }
+
+    fn raft_worker_pressure(raft_ready_per_sec: f64, base_refill_rate: f64) -> f64 {
+        (raft_ready_per_sec * WRITE_ADMISSION_ESTIMATED_BYTES_PER_RAFT_READY / base_refill_rate)
+            .clamp(0.0, 1.0)
+    }
+
+    fn memtable_bytes(&self) -> u64 {
+        self.kv_engine
+            .shards()
+            .map(|shard| shard.get_writable_mem_table_state().0)
+            .sum()
+    }
+}
+
+impl WritePressureSource for StorageWritePressureSource {
+    fn sample(&self, config: &WriteAdmissionConfig) -> PressureSignals {
+        let write_flow_bytes_per_sec = SCHED_WRITE_FLOW_GAUGE.get().max(0) as f64;
+        let running_write_bytes = SCHED_WRITING_BYTES_GAUGE.get().max(0) as f64;
+        let running_context_bytes =
+            SCHED_CONTEXT_GAUGE.get().max(0) as f64 * WRITE_ADMISSION_ESTIMATED_BYTES_PER_COMMAND;
+        let running_scheduler_tasks = SCHED_POOL_RUNNING_TASKS_GAUGE.get().max(0) as f64
+            * WRITE_ADMISSION_ESTIMATED_BYTES_PER_COMMAND;
+        let sample = StorageWritePressureSample {
+            instant: StdInstant::now(),
+            write_stage_total: Self::write_stage_total(),
+            write_command_total: Self::write_command_total(),
+            raft_ready_total: Self::raft_ready_total(),
+        };
+        let (write_commands_per_sec, raft_ready_per_sec) = self.activity_rates_per_sec(&sample);
+        let write_command_bytes_per_sec =
+            write_commands_per_sec * WRITE_ADMISSION_ESTIMATED_BYTES_PER_COMMAND;
+        let base_refill_rate = config.base_cost_refill_rate.0.max(1) as f64;
+        let observed_write_bytes_per_sec =
+            write_flow_bytes_per_sec.max(write_command_bytes_per_sec);
+        let scheduler_pressure = Self::scheduler_pressure(
+            write_command_bytes_per_sec,
+            running_write_bytes,
+            running_context_bytes,
+            running_scheduler_tasks,
+            base_refill_rate,
+        );
+        let active_scheduler_pressure =
+            ((running_write_bytes + running_context_bytes) / base_refill_rate).clamp(0.0, 1.0);
+        let wal_pressure = (observed_write_bytes_per_sec / base_refill_rate)
+            .max(active_scheduler_pressure)
+            .clamp(0.0, 1.0);
+        let raft_worker_pressure = Self::raft_worker_pressure(raft_ready_per_sec, base_refill_rate);
+        let memtable_pressure = Self::memtable_pressure(self.memtable_bytes(), base_refill_rate);
+        PressureSignals::new(
+            scheduler_pressure,
+            raft_worker_pressure,
+            wal_pressure,
+            f64::NAN,
+            memtable_pressure,
+        )
+    }
+}
 
 #[derive(Default)]
 #[cfg(feature = "testexport")]
@@ -420,7 +625,8 @@ impl TikvServer {
             causal_ts_provider = Some(Arc::new(tso.unwrap().into()));
             info!("Causal timestamp provider startup.");
         }
-        let mut resource_controller = Self::init_resource_controller(&config);
+        let mut resource_controller =
+            Self::init_resource_controller(&config, raw_engines.kv.clone());
         let mut overload_protector_worker = OverloadProtectorWorker::new(config.overload.clone());
         let overload_protector = overload_protector_worker.get_protector();
         std::thread::Builder::new()
@@ -1631,12 +1837,30 @@ impl TikvServer {
         (flow_controller, limiter)
     }
 
-    fn init_resource_controller(config: &TikvConfig) -> ResourceController {
+    fn init_resource_controller(
+        config: &TikvConfig,
+        kv_engine: kvengine::Engine,
+    ) -> ResourceController {
         let mut resource_controller = ResourceController::new(config.resource_control.clone());
         let read_limiter = ReadLimiter::new(config.resource_control.clone());
         resource_controller.set_read_limiter(read_limiter.clone());
         let mut read_subscriber =
             ReadSubscriber::new(read_limiter.clone(), config.resource_control.clone());
+        let write_admission_config = config.resource_control.to_write_admission_config();
+        let write_admission_controller =
+            WriteAdmissionController::new(write_admission_config.clone());
+        resource_controller.set_write_admission_runtime(
+            write_admission_controller,
+            Arc::new(StorageWritePressureSource::new(kv_engine)),
+        );
+        info!(
+            "[write admission] runtime initialized";
+            "enabled" => write_admission_config.enabled,
+            "pressure_monitor_enabled" => write_admission_config.pressure_monitor_enabled,
+            "dry_run" => write_admission_config.dry_run,
+            "debug" => write_admission_config.debug,
+            "base_cost_refill_rate" => write_admission_config.base_cost_refill_rate.0,
+        );
 
         // Initialize CPU throttle manager if enabled
         if config.resource_control.get_cpu_throttle_enabled() {
@@ -1940,5 +2164,43 @@ impl Stop for RefCell<Option<tokio::runtime::Runtime>> {
 impl Stop for Arc<resource_control::ServiceLimitFetcher> {
     fn stop(self: Box<Self>) {
         self.stop_and_join();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn write_pressure_scheduler_formula_uses_command_rate_and_active_work() {
+        let pressure = StorageWritePressureSource::scheduler_pressure(
+            10.0 * WRITE_ADMISSION_ESTIMATED_BYTES_PER_COMMAND,
+            0.0,
+            WRITE_ADMISSION_ESTIMATED_BYTES_PER_COMMAND,
+            WRITE_ADMISSION_ESTIMATED_BYTES_PER_COMMAND,
+            100.0 * WRITE_ADMISSION_ESTIMATED_BYTES_PER_COMMAND,
+        );
+
+        assert!(pressure > 0.0);
+        assert!(pressure <= 1.0);
+    }
+
+    #[test]
+    fn write_pressure_memtable_formula_normalizes_bytes() {
+        let pressure = StorageWritePressureSource::memtable_pressure(10 * 1024 * 1024, 100.0);
+
+        assert!(pressure > 0.0);
+        assert!(pressure <= 1.0);
+    }
+
+    #[test]
+    fn write_pressure_raft_worker_formula_uses_ready_rate() {
+        let pressure = StorageWritePressureSource::raft_worker_pressure(
+            10.0,
+            100.0 * WRITE_ADMISSION_ESTIMATED_BYTES_PER_RAFT_READY,
+        );
+
+        assert!(pressure > 0.0);
+        assert!(pressure <= 1.0);
     }
 }

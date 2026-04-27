@@ -2,6 +2,7 @@
 
 use std::{error::Error, time::Duration};
 
+use online_config::OnlineConfig;
 use serde_derive::{Deserialize, Serialize};
 use tikv_util::config::{ReadableDuration, ReadableSize};
 
@@ -18,12 +19,19 @@ impl Default for ProductMode {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, OnlineConfig, PartialEq, Serialize)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
 pub struct WriteAdmissionConfig {
+    /// Enables admission decisions and request queuing. Keep this off by
+    /// default so write admission does not affect foreground writes until
+    /// explicitly enabled.
     pub enabled: bool,
+    /// Enables periodic resource pressure sampling/logging independent from
+    /// admission decisions.
+    pub pressure_monitor_enabled: bool,
     pub dry_run: bool,
+    #[online_config(skip)]
     pub product_mode: ProductMode,
 
     pub base_cost_refill_rate: ReadableSize,
@@ -73,6 +81,7 @@ impl Default for WriteAdmissionConfig {
     fn default() -> Self {
         WriteAdmissionConfig {
             enabled: false,
+            pressure_monitor_enabled: true,
             dry_run: true,
             product_mode: ProductMode::Essential,
             base_cost_refill_rate: ReadableSize::mb(100),
@@ -107,7 +116,7 @@ impl Default for WriteAdmissionConfig {
             ewma_cold_start_factor: 1.2,
             ewma_min_samples_for_debt: 100,
             top_n_metrics: 10,
-            debug: false,
+            debug: true,
         }
     }
 }
@@ -183,21 +192,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn debug_defaults_off() {
+    fn pressure_monitor_and_debug_default_on_with_admission_off() {
         let config = WriteAdmissionConfig::default();
 
-        assert!(!config.debug);
+        assert!(config.debug);
+        assert!(config.pressure_monitor_enabled);
+        assert!(!config.enabled);
     }
 
     #[test]
     fn debug_config_parses_kebab_case() {
         let config: WriteAdmissionConfig = serde_json::from_str(
             r#"{
-                "debug": true
+                "debug": false,
+                "pressure-monitor-enabled": false
             }"#,
         )
         .unwrap();
 
-        assert!(config.debug);
+        assert!(!config.debug);
+        assert!(!config.pressure_monitor_enabled);
     }
 }

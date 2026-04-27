@@ -29,6 +29,19 @@ pub use token_bucket::{BucketReservation, WriteTokenBucket};
 
 pub type CommandKind = &'static str;
 
+pub trait WritePressureSource: Send + Sync {
+    fn sample(&self, config: &WriteAdmissionConfig) -> PressureSignals;
+}
+
+impl<F> WritePressureSource for F
+where
+    F: Fn(&WriteAdmissionConfig) -> PressureSignals + Send + Sync,
+{
+    fn sample(&self, config: &WriteAdmissionConfig) -> PressureSignals {
+        self(config)
+    }
+}
+
 pub(crate) fn try_add_bounded(
     counter: &std::sync::atomic::AtomicU64,
     delta: u64,

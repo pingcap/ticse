@@ -53,7 +53,10 @@ pub mod errors;
 pub mod kv;
 pub mod lock_manager;
 pub(crate) mod metrics;
-pub use metrics::SCHED_WRITE_FLOW_GAUGE;
+pub use metrics::{
+    KV_COMMAND_COUNTER_VEC, SCHED_CONTEXT_GAUGE, SCHED_POOL_RUNNING_TASKS_GAUGE,
+    SCHED_STAGE_COUNTER, SCHED_WRITE_FLOW_GAUGE, SCHED_WRITING_BYTES_GAUGE,
+};
 pub mod mvcc;
 pub mod raw;
 pub mod txn;

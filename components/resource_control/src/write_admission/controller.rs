@@ -16,6 +16,7 @@ use tokio::sync::oneshot;
 
 use super::{
     keyspace_state::{reserve_pending_cost, sub_atomic},
+    metrics,
     util::f64_to_u64_saturating,
     BucketReservation, CommandKind, CostReconcile, HottestResource, KeyspaceAdmissionState,
     KeyspaceAttribution, KeyspaceGovernor, PendingRequest, PressureMonitor, PressureSignals,
@@ -289,6 +290,7 @@ impl WriteAdmissionController {
             .decay(config.resource_attribution_decay_factor);
         let current_rate =
             self.adjust_cost_multiplier(snapshot.smoothed_pressure, snapshot.has_available_signal);
+        metrics::record_controller_state(current_rate, self.current_cost_multiplier());
         self.log_pressure_snapshot_if_needed(&snapshot, &config, current_rate);
         self.inner.global_cost_bucket.update_rate(current_rate);
         self.inner
@@ -899,7 +901,7 @@ impl WriteAdmissionController {
     }
 
     fn pressure_debug_log_due(&self, config: &WriteAdmissionConfig) -> bool {
-        if !config.debug {
+        if !config.pressure_monitor_enabled || !config.debug {
             return false;
         }
         let now = Instant::now();
@@ -1091,6 +1093,7 @@ mod tests {
         let controller = controller_with_config(WriteAdmissionConfig::default());
         let mut config = WriteAdmissionConfig::default();
 
+        config.debug = false;
         assert!(!controller.pressure_debug_log_due(&config));
 
         config.debug = true;
@@ -1100,22 +1103,24 @@ mod tests {
         controller
             .set_last_pressure_debug_log_for_test(Some(Instant::now() - Duration::from_secs(2)));
         assert!(controller.pressure_debug_log_due(&config));
+
+        controller
+            .set_last_pressure_debug_log_for_test(Some(Instant::now() - Duration::from_secs(2)));
+        config.pressure_monitor_enabled = false;
+        assert!(!controller.pressure_debug_log_due(&config));
     }
 
     #[test]
-    fn pressure_debug_log_runs_from_tick_only_when_enabled() {
+    fn pressure_debug_log_runs_from_tick_by_default_when_monitoring_enabled() {
         let controller = controller_with_config(WriteAdmissionConfig::default());
 
-        controller.tick_with_pressure(PressureSignals::new(0.1, 0.2, 0.3, 0.4, 0.5));
-        assert!(controller.last_pressure_debug_log_for_test().is_none());
-
-        let mut config = controller.config();
-        config.debug = true;
-        controller.update_config(&config).unwrap();
         controller.tick_with_pressure(PressureSignals::new(0.1, 0.2, 0.3, 0.4, 0.5));
         let first_log = controller.last_pressure_debug_log_for_test();
         assert!(first_log.is_some());
 
+        let mut config = controller.config();
+        config.debug = false;
+        controller.update_config(&config).unwrap();
         controller.tick_with_pressure(PressureSignals::new(0.2, 0.3, 0.4, 0.5, 0.6));
         assert_eq!(controller.last_pressure_debug_log_for_test(), first_log);
     }

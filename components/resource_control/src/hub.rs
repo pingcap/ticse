@@ -10,11 +10,12 @@ use std::{
     time::Duration,
 };
 
-use tikv_util::info;
+use tikv_util::{info, sys::SysQuota, warn};
 
 use crate::{
-    AtomicDuration, Config, GlobalInstantUsages, Metric, ResourceEvent, ResourceSubscriber,
-    ResourceType, ResourceUsage, Scope, TimeUnit, Usages,
+    write_admission::{PressureSignals, WriteAdmissionController, WritePressureSource},
+    AtomicDuration, Config, CpuType, GlobalInstantUsages, Metric, ResourceEvent,
+    ResourceSubscriber, ResourceType, ResourceUsage, Scope, TimeUnit, Usages,
 };
 
 #[async_trait::async_trait]
@@ -69,6 +70,12 @@ pub struct EventHubData {
     pub(crate) usage: ResourceUsage,
     pub(crate) subscribers: HashMap<ResourceType, Vec<Box<dyn ResourceSubscriber>>>,
     pub(crate) metrics: Option<Vec<Metric>>,
+    pub(crate) write_admission: Option<WriteAdmissionRuntime>,
+}
+
+pub(crate) struct WriteAdmissionRuntime {
+    pub(crate) controller: WriteAdmissionController,
+    pub(crate) pressure_source: Arc<dyn WritePressureSource>,
 }
 
 impl EventHubData {
@@ -84,6 +91,7 @@ impl EventHubData {
             usage,
             subscribers: HashMap::new(),
             metrics: Some(Vec::new()),
+            write_admission: None,
         }
     }
 
@@ -120,6 +128,19 @@ impl EventHubData {
             }
         }
         self.usage.on_metric(metric);
+    }
+
+    fn should_collect_for_write_admission_pressure(&self, metric: &Metric) -> bool {
+        if !self.config.write_admission.pressure_monitor_enabled {
+            return false;
+        }
+        matches!(metric.scope, Scope::Global)
+            && matches!(
+                metric.resource.resource_type(),
+                ResourceType::Cpu {
+                    cpu_type: CpuType::RaftWorker | CpuType::Apply,
+                }
+            )
     }
 
     fn dispatch_usages(&mut self, usages: &Usages) {
@@ -175,6 +196,212 @@ impl EventHubData {
                 usages: usages.clone(),
             });
         }
+        self.tick_write_admission(&global_usages);
+    }
+
+    fn tick_write_admission(&mut self, global_usages: &[GlobalInstantUsages]) {
+        let Some(runtime) = &self.write_admission else {
+            return;
+        };
+        let config = self.config.to_write_admission_config();
+        let signals = if config.pressure_monitor_enabled {
+            let mut signals = runtime.pressure_source.sample(&config);
+            merge_cpu_pressure_signals(&mut signals, global_usages);
+            signals
+        } else {
+            PressureSignals::unavailable()
+        };
+        runtime.controller.tick_with_pressure(signals);
+    }
+}
+
+fn merge_cpu_pressure_signals(
+    signals: &mut PressureSignals,
+    global_usages: &[GlobalInstantUsages],
+) {
+    for usages in global_usages {
+        match usages.resource_type {
+            ResourceType::Cpu {
+                cpu_type: CpuType::RaftWorker,
+            } => {
+                if let Some(pressure) = cpu_pressure(usages) {
+                    signals.raft_worker_cpu =
+                        merge_collected_pressure(signals.raft_worker_cpu, pressure);
+                }
+            }
+            ResourceType::Cpu {
+                cpu_type: CpuType::Apply,
+            } => {
+                if let Some(pressure) = cpu_pressure(usages) {
+                    signals.apply_worker_cpu =
+                        merge_collected_pressure(signals.apply_worker_cpu, pressure);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn merge_collected_pressure(existing: f64, collected: f64) -> f64 {
+    if existing.is_nan() {
+        collected
+    } else {
+        existing.max(collected)
+    }
+}
+
+fn cpu_pressure(usages: &GlobalInstantUsages) -> Option<f64> {
+    let duration_secs = usages.usages.duration().as_secs_f64();
+    if duration_secs <= 0.0 {
+        return None;
+    }
+    let max_cpu_time = duration_secs * SysQuota::cpu_cores_quota().max(1.0);
+    if max_cpu_time <= 0.0 {
+        return None;
+    }
+    Some((usages.cpu_time() / max_cpu_time).clamp(0.0, 1.0))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        },
+        time::{Duration, Instant},
+    };
+
+    use tikv_util::{config::ReadableDuration, deadline::Deadline};
+
+    use super::*;
+    use crate::{
+        usage::{InstantUsage, InstantUsages},
+        write_admission::AdmitResult,
+        ResourceValue,
+    };
+
+    fn data_with_write_admission_runtime(
+        config: Config,
+        pressure_source: Arc<dyn WritePressureSource>,
+    ) -> (EventHubData, WriteAdmissionController) {
+        let usage = ResourceUsage::new(config.clone());
+        let controller = WriteAdmissionController::new(config.to_write_admission_config());
+        let mut data = EventHubData::new(config, usage);
+        data.write_admission = Some(WriteAdmissionRuntime {
+            controller: controller.clone(),
+            pressure_source,
+        });
+        (data, controller)
+    }
+
+    #[test]
+    fn write_admission_pressure_monitor_ticks_when_admission_is_disabled() {
+        let mut config = Config::default();
+        config.stats_interval = ReadableDuration(Duration::from_millis(1));
+        config.write_admission.enabled = false;
+        config.write_admission.pressure_monitor_enabled = true;
+        config.write_admission.debug = false;
+        let sample_count = Arc::new(AtomicUsize::new(0));
+        let sample_count_clone = Arc::clone(&sample_count);
+        let pressure_source: Arc<dyn WritePressureSource> = Arc::new(
+            move |_config: &crate::write_admission::WriteAdmissionConfig| {
+                sample_count_clone.fetch_add(1, Ordering::SeqCst);
+                PressureSignals::new(f64::NAN, f64::NAN, 0.75, f64::NAN, f64::NAN)
+            },
+        );
+        let (mut data, controller) = data_with_write_admission_runtime(config, pressure_source);
+
+        data.on_tick();
+
+        assert_eq!(sample_count.load(Ordering::SeqCst), 1);
+        assert!(controller.pressure_monitor().smoothed_pressure() > 0.0);
+        match controller.admit(
+            1,
+            "prewrite",
+            1024,
+            1,
+            Deadline::from_now(Duration::from_secs(1)),
+        ) {
+            AdmitResult::Admitted(permit) => assert!(permit.is_pass_through()),
+            _ => panic!("disabled admission should pass through requests"),
+        }
+    }
+
+    #[test]
+    fn write_admission_pressure_monitor_can_be_disabled_independently() {
+        let mut config = Config::default();
+        config.write_admission.enabled = false;
+        config.write_admission.pressure_monitor_enabled = false;
+        config.write_admission.debug = true;
+        let sample_count = Arc::new(AtomicUsize::new(0));
+        let sample_count_clone = Arc::clone(&sample_count);
+        let pressure_source: Arc<dyn WritePressureSource> = Arc::new(
+            move |_config: &crate::write_admission::WriteAdmissionConfig| {
+                sample_count_clone.fetch_add(1, Ordering::SeqCst);
+                PressureSignals::new(f64::NAN, f64::NAN, 1.0, f64::NAN, f64::NAN)
+            },
+        );
+        let (mut data, controller) = data_with_write_admission_runtime(config, pressure_source);
+
+        data.on_tick();
+
+        assert_eq!(sample_count.load(Ordering::SeqCst), 0);
+        assert_eq!(controller.pressure_monitor().smoothed_pressure(), 0.0);
+    }
+
+    #[test]
+    fn write_admission_pressure_keeps_cpu_metrics_when_resource_control_is_disabled() {
+        let mut config = Config::default();
+        config.enabled = false;
+        config.write_admission.enabled = false;
+        config.write_admission.pressure_monitor_enabled = true;
+        let usage = ResourceUsage::new(config.clone());
+        let event_hub = EventHub::new(config, usage);
+        let mut data = event_hub.data.write().unwrap();
+        let mut metrics = Vec::new();
+        let event = ResourceEvent::CollectMetric(Metric {
+            resource: crate::Resource::Cpu {
+                cpu_type: CpuType::RaftWorker,
+                cpu_time: 1.0,
+            },
+            scope: Scope::Global,
+            severity: crate::Severity::Normal,
+        });
+
+        assert!(!event_hub.handle_event(&mut metrics, &event, &mut data));
+        assert_eq!(metrics.len(), 1);
+
+        data.config.write_admission.pressure_monitor_enabled = false;
+        assert!(!event_hub.handle_event(&mut metrics, &event, &mut data));
+        assert_eq!(metrics.len(), 1);
+    }
+
+    #[test]
+    fn merge_cpu_pressure_keeps_existing_raft_fallback_when_collected_cpu_is_zero() {
+        let mut signals = PressureSignals::new(f64::NAN, 0.25, f64::NAN, f64::NAN, f64::NAN);
+        let now = Instant::now();
+        let usages = GlobalInstantUsages {
+            resource_type: ResourceType::Cpu {
+                cpu_type: CpuType::RaftWorker,
+            },
+            usages: InstantUsages {
+                usages: vec![
+                    InstantUsage {
+                        instant: now,
+                        usage: ResourceValue::CpuTime { value: 1.0 },
+                    },
+                    InstantUsage {
+                        instant: now + Duration::from_millis(10),
+                        usage: ResourceValue::CpuTime { value: 1.0 },
+                    },
+                ],
+            },
+        };
+
+        merge_cpu_pressure_signals(&mut signals, &[usages]);
+
+        assert_eq!(signals.raft_worker_cpu, 0.25);
     }
 }
 
@@ -203,6 +430,18 @@ impl EventHub {
 
     pub(crate) fn get_stats_interval(&self) -> Duration {
         self.stats_interval.load()
+    }
+
+    pub(crate) fn set_write_admission_runtime(
+        &self,
+        controller: WriteAdmissionController,
+        pressure_source: Arc<dyn WritePressureSource>,
+    ) {
+        let mut data = self.data.write().unwrap();
+        data.write_admission = Some(WriteAdmissionRuntime {
+            controller,
+            pressure_source,
+        });
     }
 
     #[allow(dead_code)]
@@ -285,6 +524,18 @@ impl EventHub {
             config.severity_threshold_exhausted = new_config.severity_threshold_exhausted;
             data.usage.severity_threshold.exhausted = config.severity_threshold_exhausted;
         }
+        if config.write_admission != new_config.write_admission {
+            config.write_admission = new_config.write_admission.clone();
+        }
+        if let Some(runtime) = &data.write_admission {
+            let write_admission_config = config.to_write_admission_config();
+            if let Err(err) = runtime.controller.update_config(&write_admission_config) {
+                warn!(
+                    "[write admission] failed to update config";
+                    "error" => %err,
+                );
+            }
+        }
         data.config = config;
     }
 
@@ -296,7 +547,9 @@ impl EventHub {
     ) -> bool /* stop */ {
         match event {
             ResourceEvent::CollectMetric(metric) => {
-                if !self.enabled.load(Relaxed) {
+                if !self.enabled.load(Relaxed)
+                    && !data.should_collect_for_write_admission_pressure(metric)
+                {
                     return false;
                 }
                 metrics.push(*metric);

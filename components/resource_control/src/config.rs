@@ -9,7 +9,10 @@ use tikv_util::{
     info,
 };
 
-use crate::{limiter::MAX_WAIT_TIME, ResourceEvent, ResourcePublisher, SeverityThreshold};
+use crate::{
+    limiter::MAX_WAIT_TIME, write_admission::WriteAdmissionConfig, ResourceEvent,
+    ResourcePublisher, SeverityThreshold,
+};
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug, OnlineConfig)]
 #[serde(default)]
@@ -105,6 +108,8 @@ pub struct Config {
     pub enable_qps_bytes_limiter: bool,
     #[online_config(submodule)]
     pub cpu_throttle: CpuThrottleSettings,
+    #[online_config(submodule)]
+    pub write_admission: WriteAdmissionConfig,
 }
 
 impl Default for Config {
@@ -135,6 +140,7 @@ impl Default for Config {
             max_read_wait_time: ReadableDuration::millis(MAX_WAIT_TIME.as_millis() as u64),
             enable_qps_bytes_limiter: true,
             cpu_throttle: CpuThrottleSettings::default(),
+            write_admission: WriteAdmissionConfig::default(),
         }
     }
 }
@@ -187,6 +193,7 @@ impl Config {
         if self.max_read_wait_time.0 < Duration::from_millis(1) {
             return Err("max-read-wait-time cannot be less than 1 milliseconds".into());
         }
+        self.write_admission.validate()?;
         // CPU throttle validation
         if self.cpu_throttle.enabled {
             if self.cpu_throttle.refill_interval.0 < Duration::from_millis(1) {
@@ -251,6 +258,17 @@ impl Config {
 
     pub fn get_cpu_throttle_enabled(&self) -> bool {
         self.enabled && self.cpu_throttle.enabled
+    }
+
+    pub fn get_write_admission_enabled(&self) -> bool {
+        self.enabled && self.write_admission.enabled
+    }
+
+    pub fn to_write_admission_config(&self) -> WriteAdmissionConfig {
+        let mut config = self.write_admission.clone();
+        config.enabled = self.get_write_admission_enabled();
+        config.dry_run = self.dry_run || config.dry_run;
+        config
     }
 
     pub fn to_cpu_throttle_config(&self) -> crate::CpuThrottleConfig {
@@ -323,5 +341,44 @@ impl online_config::ConfigManager for ConfigManager {
             .publish(ResourceEvent::UpdateConfig(new_config.clone()));
         self.current_config = new_config;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn write_admission_defaults_disabled() {
+        let config = Config::default();
+        let write_admission = config.to_write_admission_config();
+
+        assert!(!config.get_write_admission_enabled());
+        assert!(!write_admission.enabled);
+        assert!(write_admission.pressure_monitor_enabled);
+        assert!(write_admission.debug);
+    }
+
+    #[test]
+    fn write_admission_submodule_parses_and_validates() {
+        let config: Config = serde_json::from_str(
+            r#"{
+                "enabled": true,
+                "write-admission": {
+                    "enabled": true,
+                    "dry-run": false,
+                    "pressure-monitor-enabled": false,
+                    "debug": false
+                }
+            }"#,
+        )
+        .unwrap();
+
+        config.validate().unwrap();
+        let write_admission = config.to_write_admission_config();
+        assert!(write_admission.enabled);
+        assert!(!write_admission.dry_run);
+        assert!(!write_admission.pressure_monitor_enabled);
+        assert!(!write_admission.debug);
     }
 }
