@@ -2405,7 +2405,7 @@ pub mod v1x {
         }
 
         fn spawn_task(self: &Arc<Self>, request: TaskRequest) -> Result<Task> {
-            info!("API V1x: about to start a new task."; "request" => ?request);
+            info!("API V1X: about to start a new task."; "request" => ?request);
             let task_id = request.id();
             let mut tasks = self.context.v1x_tasks.wl();
             if let Some(task) = tasks.get(&task_id) {
