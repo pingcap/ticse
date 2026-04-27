@@ -2504,6 +2504,9 @@ impl MergedEngine {
             bootstrap.raft_state.get_last_preprocessed_index(),
         );
         progress.update_commit_index(bootstrap.raft_state.get_commit());
+        if bootstrap.truncated_index > progress.data_persisted_log_index() {
+            progress.persist_progress.reset(bootstrap.truncated_index);
+        }
         self.newly_bootstrapped_regions.push(region_id);
         Ok(true)
     }
