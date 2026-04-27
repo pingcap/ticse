@@ -2154,6 +2154,7 @@ pub mod v1x {
             f(&mut self.state);
             let new_state_str = self.state.state_string();
             if new_state_str != old_state_str {
+                info!("API V1x: a task state transform triggers"; "task" => self.id, "from" => old_state_str, "to" => ?self.state);
                 self.state_trans.push(StateTransform {
                     to: new_state_str,
                     at: Utc::now(),
@@ -2404,6 +2405,7 @@ pub mod v1x {
         }
 
         fn spawn_task(self: &Arc<Self>, request: TaskRequest) -> Result<Task> {
+            info!("API V1x: about to start a new task."; "request" => ?request);
             let task_id = request.id();
             let mut tasks = self.context.v1x_tasks.wl();
             if let Some(task) = tasks.get(&task_id) {
@@ -2624,6 +2626,7 @@ pub mod v1x {
         };
 
         let ob_start_time = tikv_util::time::Instant::now();
+        info!("API V1X: about to handle a request."; "ctx" => ?ctx);
         let (res, tag) = match borrowed_path.as_slice() {
             [.., "task", "copy_backup", id] => match method {
                 Method::PUT => {
@@ -2740,6 +2743,15 @@ pub mod v1x {
         br: Arc<NativeBrManager>,
         raw_req: Request<Body>,
         request_params: HashMap<String, String>,
+    }
+
+    impl Debug for HttpRequestContext {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("HttpRequestContext")
+                .field("method", &self.raw_req.method())
+                .field("uri", &self.raw_req.uri())
+                .finish()
+        }
     }
 
     impl HttpRequestContext {
