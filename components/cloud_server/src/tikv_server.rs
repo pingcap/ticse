@@ -23,13 +23,17 @@ use std::{
     str::FromStr,
     sync::{Arc, Mutex, Once},
     thread,
+    time::Instant as StdInstant,
 };
 
 use api_version::{KvFormat, dispatch_api_version};
 use causal_ts::CausalTsProviderImpl;
 use cloud_encryption::MasterKey;
 use concurrency_manager::{ConcurrencyManager, LIMIT_VALID_TIME_MULTIPLIER, PdClientToTsoProvider};
-use engine_rocks::from_rocks_compression_type;
+use engine_rocks::{
+    STORE_ENGINE_WAL_FILE_SYNC_MICROS_VEC, STORE_ENGINE_WRITE_SERVED_VEC,
+    STORE_ENGINE_WRITE_WAL_TIME_VEC, from_rocks_compression_type,
+};
 use engine_traits::{CF_DEFAULT, CF_WRITE};
 use file_system::{
     BytesFetcher, IoRateLimitMode, IoRateLimiter, MetricsManager as IoMetricsManager,
@@ -53,15 +57,18 @@ use kvproto::{
 use memory_profile::{AUTO_DUMP_METRIC_COMPONENT_CLOUD_SERVER, spawn_auto_dump_observer};
 use overload_protector::{OverloadProtector, OverloadProtectorWorker};
 use pd_client::{
-    INVALID_ID, PdClient, RpcClient, keyspace::init_keyspace_manager,
-    metrics::STORE_SIZE_GAUGE_VEC, pd_control::PdControl,
+    INVALID_ID, PdClient, RpcClient,
+    keyspace::init_keyspace_manager,
+    metrics::{STORE_ENGINE_FLOW_VEC, STORE_SIZE_GAUGE_VEC},
+    pd_control::PdControl,
 };
 use prometheus::labels;
 use protobuf::Message;
 use raftstore::{RegionInfoAccessor, coprocessor::CoprocessorHost};
 use resource_control::{
-    CpuThrottleManager, CpuType, ReadLimiter, ReadSubscriber, ResourceController, ResourceType,
-    TransferLeaderLimiter, TransferLeaderSubscriber,
+    CpuThrottleManager, CpuType, PressureSignals, ReadLimiter, ReadSubscriber, ResourceController,
+    ResourceType, TransferLeaderLimiter, TransferLeaderSubscriber, WriteAdmissionConfig,
+    WritePressureSource,
 };
 use rfengine::{RfEngine, STORE_IDENT_KEY};
 #[cfg(feature = "testexport")]
@@ -140,10 +147,171 @@ const TXN_FILE_LOCK_RESOLVE_WORKER_PENDING_CAPACITY: usize = 64;
 const PD_CLIENT_RETRY_COUNT: usize = 10;
 const ENV_K8S_HOST: &str = "KUBERNETES_SERVICE_HOST";
 const K8S_MIN_DISK_CAPACITY: u64 = ReadableSize::gb(50).0;
-
 const BLACKLIST_KEYSPACE_FILE: &str = "blacklist_keyspace.json";
 const WHITELIST_KEYSPACE_FILE: &str = "whitelist_keyspace.json";
 pub type CloudServerTransport = ServerTransport<RaftRouter, resolve::PdStoreAddrResolver>;
+
+struct StorageWritePressureSource {
+    kv_engine: kvengine::Engine,
+    last_sample: Mutex<Option<StorageWritePressureSample>>,
+}
+
+struct StorageWritePressureSample {
+    instant: StdInstant,
+    wal_file_bytes_total: u64,
+    write_with_wal_total: u64,
+}
+
+impl StorageWritePressureSource {
+    fn new(kv_engine: kvengine::Engine) -> Self {
+        Self {
+            kv_engine,
+            last_sample: Mutex::new(None),
+        }
+    }
+
+    fn engine_dbs() -> [&'static str; 2] {
+        ["kv", "raft"]
+    }
+
+    fn wal_file_bytes_total() -> u64 {
+        IntoIterator::into_iter(Self::engine_dbs())
+            .map(|db| {
+                STORE_ENGINE_FLOW_VEC
+                    .with_label_values(&[db, "wal_file_bytes"])
+                    .get()
+            })
+            .sum()
+    }
+
+    fn write_with_wal_total() -> u64 {
+        IntoIterator::into_iter(Self::engine_dbs())
+            .map(|db| {
+                STORE_ENGINE_WRITE_SERVED_VEC
+                    .with_label_values(&[db, "write_with_wal"])
+                    .get()
+            })
+            .sum()
+    }
+
+    fn wal_persist_p99_micros() -> f64 {
+        IntoIterator::into_iter(Self::engine_dbs())
+            .flat_map(|db| {
+                [
+                    STORE_ENGINE_WRITE_WAL_TIME_VEC
+                        .with_label_values(&[db, "write_wal_micros_percentile99"])
+                        .get(),
+                    STORE_ENGINE_WAL_FILE_SYNC_MICROS_VEC
+                        .with_label_values(&[db, "wal_file_sync_percentile99"])
+                        .get(),
+                ]
+            })
+            .fold(0.0, f64::max)
+    }
+
+    fn wal_rates_per_sec(&self, sample: &StorageWritePressureSample) -> (f64, f64) {
+        let mut last_sample = self.last_sample.lock().unwrap();
+        let Some(last) = last_sample.as_ref() else {
+            *last_sample = Some(StorageWritePressureSample {
+                instant: sample.instant,
+                wal_file_bytes_total: sample.wal_file_bytes_total,
+                write_with_wal_total: sample.write_with_wal_total,
+            });
+            return (0.0, 0.0);
+        };
+
+        let elapsed_secs = sample.instant.duration_since(last.instant).as_secs_f64();
+        let wal_file_bytes_delta = sample
+            .wal_file_bytes_total
+            .saturating_sub(last.wal_file_bytes_total);
+        let write_with_wal_delta = sample
+            .write_with_wal_total
+            .saturating_sub(last.write_with_wal_total);
+        *last_sample = Some(StorageWritePressureSample {
+            instant: sample.instant,
+            wal_file_bytes_total: sample.wal_file_bytes_total,
+            write_with_wal_total: sample.write_with_wal_total,
+        });
+        if elapsed_secs <= 0.0 {
+            return (0.0, 0.0);
+        }
+        let wal_bytes_per_sec = wal_file_bytes_delta as f64 / elapsed_secs;
+        let wal_batch_bytes = if write_with_wal_delta == 0 {
+            0.0
+        } else {
+            wal_file_bytes_delta as f64 / write_with_wal_delta as f64
+        };
+        (wal_bytes_per_sec, wal_batch_bytes)
+    }
+
+    fn wal_pressure(
+        wal_persist_p99_micros: f64,
+        wal_bytes_per_sec: f64,
+        wal_batch_bytes: f64,
+        config: &WriteAdmissionConfig,
+    ) -> f64 {
+        let persist_threshold_micros = config
+            .wal_persist_p99_threshold
+            .0
+            .as_secs_f64()
+            .max(f64::EPSILON)
+            * 1_000_000.0;
+        let latency_pressure = wal_persist_p99_micros / persist_threshold_micros;
+        let throughput_pressure =
+            wal_bytes_per_sec / (config.wal_bytes_per_sec_knee.0.max(1) as f64);
+        let batch_pressure = wal_batch_bytes / (config.wal_batch_bytes_threshold.0.max(1) as f64);
+        latency_pressure
+            .max(throughput_pressure)
+            .max(batch_pressure)
+            .clamp(0.0, 1.0)
+    }
+
+    fn memtable_pressure(memtable_bytes: u64, soft_limit: u64, hard_limit: u64) -> f64 {
+        if soft_limit == 0 || hard_limit == 0 || hard_limit <= soft_limit {
+            return f64::NAN;
+        }
+        if memtable_bytes < soft_limit {
+            return 0.0;
+        }
+        if memtable_bytes >= hard_limit {
+            return 1.0;
+        }
+        ((memtable_bytes - soft_limit) as f64 / (hard_limit - soft_limit) as f64).clamp(0.0, 1.0)
+    }
+
+    fn memtable_bytes(&self) -> u64 {
+        self.kv_engine.memtables_usage()
+    }
+}
+
+impl WritePressureSource for StorageWritePressureSource {
+    fn sample(&self, config: &WriteAdmissionConfig) -> PressureSignals {
+        let sample = StorageWritePressureSample {
+            instant: StdInstant::now(),
+            wal_file_bytes_total: Self::wal_file_bytes_total(),
+            write_with_wal_total: Self::write_with_wal_total(),
+        };
+        let (wal_bytes_per_sec, wal_batch_bytes) = self.wal_rates_per_sec(&sample);
+        let wal_pressure = Self::wal_pressure(
+            Self::wal_persist_p99_micros(),
+            wal_bytes_per_sec,
+            wal_batch_bytes,
+            config,
+        );
+        let memtable_pressure = Self::memtable_pressure(
+            self.memtable_bytes(),
+            self.kv_engine.memtables_soft_limit(),
+            self.kv_engine.memtables_quota(),
+        );
+        PressureSignals::new(
+            f64::NAN,
+            f64::NAN,
+            wal_pressure,
+            f64::NAN,
+            memtable_pressure,
+        )
+    }
+}
 
 #[derive(Default)]
 #[cfg(feature = "testexport")]
@@ -425,7 +593,8 @@ impl TikvServer {
             causal_ts_provider = Some(Arc::new(tso.unwrap().into()));
             info!("Causal timestamp provider startup.");
         }
-        let mut resource_controller = Self::init_resource_controller(&config);
+        let mut resource_controller =
+            Self::init_resource_controller(&config, raw_engines.kv.clone());
         let mut overload_protector_worker = OverloadProtectorWorker::new(config.overload.clone());
         let overload_protector = overload_protector_worker.get_protector();
         std::thread::Builder::new()
@@ -1809,7 +1978,10 @@ impl TikvServer {
         (flow_controller, limiter)
     }
 
-    fn init_resource_controller(config: &TikvConfig) -> ResourceController {
+    fn init_resource_controller(
+        config: &TikvConfig,
+        kv_engine: kvengine::Engine,
+    ) -> ResourceController {
         let mut resource_controller = ResourceController::new(config.resource_control.clone());
 
         // Read
@@ -1817,6 +1989,17 @@ impl TikvServer {
         resource_controller.set_read_limiter(read_limiter.clone());
         let mut read_subscriber =
             ReadSubscriber::new(read_limiter.clone(), config.resource_control.clone());
+        let write_admission_config = config.resource_control.to_write_admission_config();
+        resource_controller
+            .set_write_pressure_runtime(Arc::new(StorageWritePressureSource::new(kv_engine)));
+        info!(
+            "[write admission] pressure monitor runtime initialized";
+            "enabled" => write_admission_config.enabled,
+            "pressure_monitor_enabled" => write_admission_config.pressure_monitor_enabled,
+            "dry_run" => write_admission_config.dry_run,
+            "debug" => write_admission_config.debug,
+            "base_cost_refill_rate" => write_admission_config.base_cost_refill_rate.0,
+        );
 
         // Initialize CPU throttle manager if enabled
         if config.resource_control.get_cpu_throttle_enabled() {
@@ -2175,5 +2358,43 @@ impl Stop for RefCell<Option<tokio::runtime::Runtime>> {
 impl Stop for Arc<resource_control::ServiceLimitFetcher> {
     fn stop(self: Box<Self>) {
         self.stop_and_join();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn write_pressure_wal_formula_uses_wal_signals_only() {
+        let mut config = WriteAdmissionConfig::default();
+        config.base_cost_refill_rate = ReadableSize::mb(100);
+        config.wal_persist_p99_threshold = ReadableDuration::millis(20);
+
+        let pressure = StorageWritePressureSource::wal_pressure(
+            10_000.0,
+            ReadableSize::mb(10).0 as f64,
+            128.0 * 1024.0,
+            &config,
+        );
+
+        assert!(pressure > 0.0);
+        assert!(pressure <= 1.0);
+    }
+
+    #[test]
+    fn write_pressure_memtable_formula_uses_store_limiter_thresholds() {
+        let pressure = StorageWritePressureSource::memtable_pressure(150, 100, 200);
+
+        assert_eq!(
+            StorageWritePressureSource::memtable_pressure(99, 100, 200),
+            0.0
+        );
+        assert_eq!(pressure, 0.5);
+        assert_eq!(
+            StorageWritePressureSource::memtable_pressure(200, 100, 200),
+            1.0
+        );
+        assert!(StorageWritePressureSource::memtable_pressure(150, 0, 200).is_nan());
     }
 }

@@ -8,6 +8,9 @@ use tikv_util::error;
 pub enum ResourceValue {
     Num { value: u64 },
     CpuTime { value: f64 },
+    // Capacity is the latest snapshot's tracked pool size; arithmetic keeps
+    // the lhs/latest capacity instead of accumulating capacities.
+    CpuTimeWithCapacity { value: f64, capacity: f64 },
     Bytes { value: u64 },
     Nanos { value: u64 },
 }
@@ -15,8 +18,17 @@ pub enum ResourceValue {
 impl ResourceValue {
     pub(crate) fn cpu_time(&self) -> f64 {
         match self {
-            ResourceValue::CpuTime { value } => *value,
+            ResourceValue::CpuTime { value } | ResourceValue::CpuTimeWithCapacity { value, .. } => {
+                *value
+            }
             _ => 0.0,
+        }
+    }
+
+    pub(crate) fn cpu_capacity(&self) -> Option<f64> {
+        match self {
+            ResourceValue::CpuTimeWithCapacity { capacity, .. } => Some(*capacity),
+            _ => None,
         }
     }
 
@@ -60,6 +72,22 @@ impl ResourceValue {
                 }
                 ResourceValue::CpuTime { value: new_value }
             }
+            ResourceValue::CpuTimeWithCapacity { value, capacity } => {
+                let mut new_value = *value;
+                match rhs {
+                    ResourceValue::CpuTime { value: rhs_value }
+                    | ResourceValue::CpuTimeWithCapacity {
+                        value: rhs_value, ..
+                    } => {
+                        new_value += *rhs_value;
+                    }
+                    _ => {}
+                }
+                ResourceValue::CpuTimeWithCapacity {
+                    value: new_value,
+                    capacity: *capacity,
+                }
+            }
             ResourceValue::Bytes { value } => {
                 let mut new_value = *value;
                 if let ResourceValue::Bytes { value: rhs_value } = rhs {
@@ -94,6 +122,22 @@ impl ResourceValue {
                 }
                 ResourceValue::CpuTime { value: new_value }
             }
+            ResourceValue::CpuTimeWithCapacity { value, capacity } => {
+                let mut new_value = *value;
+                match rhs {
+                    ResourceValue::CpuTime { value: rhs_value }
+                    | ResourceValue::CpuTimeWithCapacity {
+                        value: rhs_value, ..
+                    } => {
+                        new_value -= *rhs_value;
+                    }
+                    _ => {}
+                }
+                ResourceValue::CpuTimeWithCapacity {
+                    value: new_value,
+                    capacity: *capacity,
+                }
+            }
             ResourceValue::Bytes { value } => {
                 let mut new_value = *value;
                 if let ResourceValue::Bytes { value: rhs_value } = rhs {
@@ -127,6 +171,22 @@ impl ResourceValue {
                     new_value *= *rhs_value;
                 }
                 ResourceValue::CpuTime { value: new_value }
+            }
+            ResourceValue::CpuTimeWithCapacity { value, capacity } => {
+                let mut new_value = *value;
+                match rhs {
+                    ResourceValue::CpuTime { value: rhs_value }
+                    | ResourceValue::CpuTimeWithCapacity {
+                        value: rhs_value, ..
+                    } => {
+                        new_value *= *rhs_value;
+                    }
+                    _ => {}
+                }
+                ResourceValue::CpuTimeWithCapacity {
+                    value: new_value,
+                    capacity: *capacity,
+                }
             }
             ResourceValue::Bytes { value } => {
                 let mut new_value = *value;
@@ -175,6 +235,29 @@ impl ResourceValue {
                     }
                 }
                 ResourceValue::CpuTime { value: new_value }
+            }
+            ResourceValue::CpuTimeWithCapacity { value, capacity } => {
+                let mut new_value = *value;
+                match rhs {
+                    ResourceValue::CpuTime { value: rhs_value }
+                    | ResourceValue::CpuTimeWithCapacity {
+                        value: rhs_value, ..
+                    } => {
+                        if *rhs_value != 0.0 {
+                            new_value /= *rhs_value;
+                        } else {
+                            error!(
+                                "resource value CpuTime {}/{} err, division by zero",
+                                new_value, *rhs_value
+                            )
+                        }
+                    }
+                    _ => {}
+                }
+                ResourceValue::CpuTimeWithCapacity {
+                    value: new_value,
+                    capacity: *capacity,
+                }
             }
             ResourceValue::Bytes { value } => {
                 let mut new_value = *value;
@@ -242,22 +325,49 @@ impl ResourceType {
 #[derive(Debug, Clone, Copy)]
 pub enum Resource {
     // Physical
-    Cpu { cpu_type: CpuType, cpu_time: f64 },
-    Memory { used_bytes: u64 },
-    Disk { used_bytes: u64 },
-    Network { used_bytes: u64 },
+    Cpu {
+        cpu_type: CpuType,
+        cpu_time: f64,
+    },
+    CpuWithCapacity {
+        cpu_type: CpuType,
+        cpu_time: f64,
+        capacity: f64,
+    },
+    Memory {
+        used_bytes: u64,
+    },
+    Disk {
+        used_bytes: u64,
+    },
+    Network {
+        used_bytes: u64,
+    },
     // Logical
-    Read { bytes: u64 },
-    Write { bytes: u64 },
-    PendingCompactionWal { count: u64 },
-    MemTable { bytes: u64 },
-    L0Table { bytes: u64 },
-    TransferLeader { dur: Duration },
+    Read {
+        bytes: u64,
+    },
+    Write {
+        bytes: u64,
+    },
+    PendingCompactionWal {
+        count: u64,
+    },
+    MemTable {
+        bytes: u64,
+    },
+    L0Table {
+        bytes: u64,
+    },
+    TransferLeader {
+        dur: Duration,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CpuType {
     ToTal,
+    Scheduler,
     RaftWorker,
     RaftIo,
     Apply,
@@ -282,6 +392,19 @@ impl Resource {
                     cpu_type: *cpu_type,
                 },
                 resource_value: ResourceValue::CpuTime { value: *cpu_time },
+            },
+            Resource::CpuWithCapacity {
+                cpu_type,
+                cpu_time,
+                capacity,
+            } => Usage {
+                resource_type: ResourceType::Cpu {
+                    cpu_type: *cpu_type,
+                },
+                resource_value: ResourceValue::CpuTimeWithCapacity {
+                    value: *cpu_time,
+                    capacity: *capacity,
+                },
             },
             Resource::Memory { used_bytes } => Usage {
                 resource_type: ResourceType::Memory,

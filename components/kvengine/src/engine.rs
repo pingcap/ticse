@@ -453,6 +453,16 @@ impl Engine {
         );
     }
 
+    /// Returns the current store-level memtable usage in bytes.
+    pub fn memtables_usage(&self) -> u64 {
+        self.shards().map(|shard| shard.get_mem_table_size()).sum()
+    }
+
+    /// Returns the soft limit of the memory usage of memtables.
+    pub fn memtables_soft_limit(&self) -> u64 {
+        self.store_limiter.resource_soft_limit()
+    }
+
     /// Returns the hard limit of the memory usage of memtables.
     pub fn memtables_quota(&self) -> u64 {
         self.store_limiter.resource_max_limit()

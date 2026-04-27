@@ -7,7 +7,7 @@ use tikv_util::{info, mpsc};
 use crate::{
     Config, EventHub, EventPublisher, MAX_BATCH_SIZE, ReadLimiter, ResourceCollector,
     ResourceEvent, ResourceHub, ResourcePublisher, ResourceSubscriber, ResourceType, ResourceUsage,
-    TransferLeaderLimiter,
+    TransferLeaderLimiter, WritePressureSource,
 };
 
 #[derive(Clone)]
@@ -66,6 +66,10 @@ impl ResourceController {
 
     pub fn get_transfer_leader_limiter(&mut self) -> Option<TransferLeaderLimiter> {
         self.transfer_leader_limiter.clone()
+    }
+
+    pub fn set_write_pressure_runtime(&self, pressure_source: Arc<dyn WritePressureSource>) {
+        self.event_hub.set_write_pressure_runtime(pressure_source);
     }
 
     pub fn register_subscriber(

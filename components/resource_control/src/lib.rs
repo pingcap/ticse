@@ -16,6 +16,7 @@ mod service_limit_fetcher;
 mod subscriber;
 mod usage;
 mod util;
+mod write_admission;
 
 pub use collector::{ResourceCollector, ThreadCollector};
 pub use config::{Config, ConfigManager};
@@ -47,5 +48,9 @@ pub use service_limit_fetcher::ServiceLimitFetcher;
 pub use subscriber::{ReadSubscriber, ResourceSubscriber, TransferLeaderSubscriber};
 use usage::{GlobalInstantUsages, ResourceUsage, Usages};
 pub use util::{AtomicDuration, AtomicTime, TimeUnit};
+pub use write_admission::{
+    HottestResource, PressureMonitor, PressureSignalAvailability, PressureSignals,
+    PressureSnapshot, ProductMode, WriteAdmissionConfig, WritePressureSource,
+};
 
 const MAX_BATCH_SIZE: usize = 1024 * 1024;
