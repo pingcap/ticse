@@ -2154,7 +2154,7 @@ pub mod v1x {
             f(&mut self.state);
             let new_state_str = self.state.state_string();
             if new_state_str != old_state_str {
-                info!("API V1X: a task state transition triggers"; "task" => self.id, "from" => old_state_str, "to" => new_state_str);
+                info!("API V1X: a task state transition triggers"; "task" => self.id, "from" => old_state_str, "to" => ?self.state);
                 self.state_trans.push(StateTransform {
                     to: new_state_str,
                     at: Utc::now(),
