@@ -794,8 +794,8 @@ pub enum Error {
     #[error("hyper error {0}")]
     Hyper(String),
     #[error(
-        "cache-fs memory quota wait timeout: requested {requested_size} bytes \
-         after waiting {waited_ms}ms"
+        "cachefs strict memory quota wait timeout: requested {requested_size} \
+         bytes after waiting {waited_ms}ms"
     )]
     MemoryQuotaWaitTimeout { requested_size: u64, waited_ms: u64 },
 }

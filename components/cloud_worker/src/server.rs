@@ -554,8 +554,8 @@ async fn handle_remote_coprocessor_internal(
         // 503 so TiKV's remote_dispatcher maps it to RemoteServiceUnavailable
         // and retries with backoff. This is an expected fast-fail path, so log
         // at warn level.
-        if is_memory_quota_err(&err) {
-            warn!("remote coprocessor hit memory quota limit"; "tag" => tag, "err" => ?err);
+        if is_cachefs_memory_quota_err(&err) {
+            warn!("remote coprocessor hit cachefs memory quota limit"; "tag" => tag, "err" => ?err);
             let body = hyper::Body::from(format!("{}", err));
             return Ok(hyper::Response::builder()
                 .status(StatusCode::SERVICE_UNAVAILABLE)
@@ -632,17 +632,21 @@ async fn handle_remote_coprocessor_internal(
     }
 }
 
-// Detect memory pressure errors that should trigger TiKV retry. These include:
-// - dfs::Error::MemoryQuotaWaitTimeout converted to
-//   kvengine::Error::MemoryLimitExceeded
-// - General memory pressure from MemoryLimiter
-// String matching is required because the error loses type information when
-// passing through coprocessor / iterator layers as `Error::Other(String)`.
-// TODO: Add typed `MemoryLimitExceeded` variant to `dfs::Error` and
+// Detect CacheFs strict-memory-quota wait timeouts. These surface as
+// `Error::Other(String)` after passing through coprocessor / iterator layers,
+// so we match on the Display string. The string is deliberately unique
+// (component-prefixed) to avoid colliding with unrelated "memory" errors
+// elsewhere in the stack. If you change `dfs::Error::MemoryQuotaWaitTimeout`'s
+// Display, update the substring here.
+//
+// Note: per-task `kvengine::Error::MemoryLimitExceeded` (from `MemoryLimiter`)
+// is handled separately at `construct_snapshot` time via a typed `matches!`
+// check, not here.
+//
+// TODO: Replace string matching with a typed `MemoryQuotaExceeded` variant on
 // `coprocessor::Error`.
-fn is_memory_quota_err<E: std::fmt::Display>(err: &E) -> bool {
-    let s = format!("{}", err);
-    s.contains("memory limit exceeded") || s.contains("memory quota wait timeout")
+fn is_cachefs_memory_quota_err<E: std::fmt::Display>(err: &E) -> bool {
+    format!("{}", err).contains("cachefs strict memory quota wait timeout")
 }
 
 fn get_dfs_remote_cache_addr(parts: &http::request::Parts) -> Option<&str> {
