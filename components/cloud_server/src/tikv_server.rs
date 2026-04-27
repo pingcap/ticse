@@ -21,7 +21,7 @@ use std::{
     ops::AddAssign,
     path::{Path, PathBuf},
     str::FromStr,
-    sync::{Arc, Mutex, Once},
+    sync::{Arc, Mutex, Once, mpsc::sync_channel},
     thread,
 };
 
@@ -841,6 +841,7 @@ impl TikvServer {
                 raft_kv.clone(),
             )
         };
+        let (unified_read_pool_scale_notifier, unified_read_pool_scale_receiver) = sync_channel(10);
         cfg_controller.register(
             tikv::config::Module::Readpool,
             Box::new(ReadPoolConfigManager::new(
@@ -848,6 +849,7 @@ impl TikvServer {
                 &self.background_worker,
                 self.config.readpool.unified.max_thread_count,
                 self.config.readpool.unified.auto_adjust_pool_size,
+                unified_read_pool_scale_notifier,
             )),
         );
 
@@ -1116,7 +1118,7 @@ impl TikvServer {
             split_config_manager,
             self.config.server.grpc_concurrency,
             self.config.readpool.unified.max_thread_count,
-            None,
+            Some(unified_read_pool_scale_receiver),
         );
 
         node.start(
