@@ -84,6 +84,10 @@ impl ExtraCfScanMode {
             _ => panic!("invalid extra cf scan mode runtime value: {}", value),
         }
     }
+
+    fn both_allowed_by_build() -> bool {
+        cfg!(any(test, feature = "testexport"))
+    }
 }
 
 impl TryFrom<&str> for ExtraCfScanMode {
@@ -93,11 +97,21 @@ impl TryFrom<&str> for ExtraCfScanMode {
         match value {
             "legacy" => Ok(Self::Legacy),
             "pruned" => Ok(Self::Pruned),
-            "both" => Ok(Self::Both),
-            _ => Err(format!(
-                "storage.extra-cf-scan-mode must be one of \"legacy\", \"pruned\", or \"both\", got {value}"
-            )
-            .into()),
+            "both" if Self::both_allowed_by_build() => Ok(Self::Both),
+            "both" => Err(
+                "storage.extra-cf-scan-mode=both is only allowed in test/testexport builds".into(),
+            ),
+            _ => {
+                let allowed = if Self::both_allowed_by_build() {
+                    "\"legacy\", \"pruned\", or \"both\""
+                } else {
+                    "\"legacy\" or \"pruned\""
+                };
+                Err(
+                    format!("storage.extra-cf-scan-mode must be one of {allowed}, got {value}")
+                        .into(),
+                )
+            }
         }
     }
 }
