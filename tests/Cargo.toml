@@ -75,11 +75,6 @@ name = "storage_class"
 harness = false
 path = "cloud_engine_benches/storage_class/mod.rs"
 
-[[bench]]
-name = "extra_cf_pruning"
-harness = false
-path = "cloud_engine_benches/extra_cf_pruning/mod.rs"
-
 [features]
 default = [
     "failpoints",
