@@ -38,7 +38,6 @@
 - 优先复用 TiKV 自带的 `components/tidb_*` 解码能力，以及 workspace 中已经存在的 `iceberg` 与 `parquet` 依赖。
 - 在合适的时候抽象 `Context` 对象，保持调用面清晰，避免让调用者拼装大量自由函数参数。
 - 通过 Delegated DDD 持续推进：主代理负责派生合适的 subagent，并只通过 `OPUS` 文件与 `git status` 回看其成果。
-- 将 `components/packed_to_iceberg` 的 production 自由函数归入有语义的 type、extension trait 或 helper type；不迁入 `tikv_util`，不新增 `tikv_util` mod。
 - 让 `PackedExportContext` 成为唯一执行真实 I/O 的 public type；非 context 类型只做内存转换，不持有 scan / publish / object-store 读写职责。
 - 保持 `PackedExportContext` 不 `Clone`、不 `Arc` 包裹；共享 I/O 能力由内部 handle 承担，I/O 方法应可使用 `&mut PackedExportContext`。
 - 对 Iceberg spec 已有概念，直接使用 `iceberg::spec` 类型；只为 TiDB export 状态保留本地 value / batch 类型。
