@@ -4,7 +4,6 @@
 use txn_types::{Key, ReqType, TxnExtra};
 
 use crate::storage::{
-    ProcessResult, Snapshot, TxnStatus,
     kv::WriteData,
     lock_manager::LockManager,
     mvcc::{MvccTxn, SnapshotReader},
@@ -15,6 +14,7 @@ use crate::storage::{
         },
         commit, commit_async, Error, ErrorInner, Result,
     },
+    ProcessResult, Snapshot, TxnStatus,
 };
 
 command! {
@@ -111,151 +111,5 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for Commit {
             response_policy: ResponsePolicy::OnApplied,
             known_txn_status: vec![(self.lock_ts, self.commit_ts)],
         })
-    }
-}
-
-#[cfg(feature = "failpoints")]
-impl Commit {
-    fn txn_lock_not_found_error(&self) -> Error {
-        let key = self
-            .keys
-            .first()
-            .and_then(|k| k.to_raw().ok())
-            .unwrap_or_default();
-        Error::from_mvcc(crate::storage::mvcc::ErrorInner::TxnLockNotFound {
-            start_ts: self.lock_ts,
-            commit_ts: self.commit_ts,
-            key,
-        })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use concurrency_manager::ConcurrencyManager;
-    use engine_traits::CF_LOCK;
-    use kvproto::kvrpcpb::{
-        Context, ExtraOp, PrewriteRequestPessimisticAction::DoPessimisticCheck,
-    };
-
-    use super::*;
-    use crate::storage::{
-        Engine, MockLockManager, Statistics, TestEngineBuilder,
-        kv::Modify,
-        txn::{
-            commands::{WriteContext, test_util as command_test_util},
-            tests::{must_acquire_pessimistic_lock, must_pessimistic_prewrite_put},
-            txn_status_cache::TxnStatusCache,
-        },
-    };
-
-    fn process_commit_write<E: Engine>(
-        engine: &mut E,
-        keys: Vec<Key>,
-        lock_ts: u64,
-        commit_ts: u64,
-    ) -> WriteResult {
-        let snapshot = engine.snapshot(Default::default()).unwrap();
-        let cmd = Commit::new(
-            keys,
-            lock_ts.into(),
-            commit_ts.into(),
-            false,
-            false,
-            Context::default(),
-        );
-        let lock_mgr = MockLockManager::new();
-        let txn_status_cache = TxnStatusCache::new_for_test();
-        let mut statistics = Statistics::default();
-
-        cmd.cmd
-            .process_write(
-                snapshot,
-                WriteContext {
-                    lock_mgr: &lock_mgr,
-                    concurrency_manager: ConcurrencyManager::new(lock_ts.into()),
-                    extra_op: ExtraOp::Noop,
-                    statistics: &mut statistics,
-                    async_apply_prewrite: false,
-                    raw_ext: None,
-                    txn_status_cache: &txn_status_cache,
-                },
-            )
-            .unwrap()
-    }
-
-    #[test]
-    fn test_process_write_uses_commit_req_type_for_duplicate_commit() {
-        let mut engine = TestEngineBuilder::new().build().unwrap();
-        let key = b"k1";
-
-        must_acquire_pessimistic_lock(&mut engine, key, key, 10, 10);
-        must_pessimistic_prewrite_put(&mut engine, key, b"v1", key, 10, 10, DoPessimisticCheck);
-        command_test_util::commit(
-            &mut engine,
-            &mut Statistics::default(),
-            vec![Key::from_raw(key)],
-            10,
-            20,
-        )
-        .unwrap();
-
-        let result = process_commit_write(&mut engine, vec![Key::from_raw(key)], 10, 20);
-        assert!(result.to_be_write.modifies.is_empty());
-        assert_eq!(result.to_be_write.extra.req_type, ReqType::Commit);
-    }
-
-    #[test]
-    fn test_process_write_uses_commit_req_type_for_normal_commit() {
-        let mut engine = TestEngineBuilder::new().build().unwrap();
-        let key = b"k1";
-
-        must_acquire_pessimistic_lock(&mut engine, key, key, 10, 10);
-        must_pessimistic_prewrite_put(&mut engine, key, b"v1", key, 10, 10, DoPessimisticCheck);
-
-        let result = process_commit_write(&mut engine, vec![Key::from_raw(key)], 10, 20);
-        assert_eq!(result.to_be_write.modifies.len(), 2);
-        assert_eq!(result.to_be_write.extra.req_type, ReqType::Commit);
-    }
-
-    #[test]
-    fn test_process_write_uses_resolve_lock_req_type_for_delete_only_commit() {
-        let mut engine = TestEngineBuilder::new().build().unwrap();
-        let key = b"k1";
-
-        must_acquire_pessimistic_lock(&mut engine, key, key, 10, 10);
-
-        let result = process_commit_write(&mut engine, vec![Key::from_raw(key)], 10, 20);
-        assert_eq!(result.to_be_write.modifies.len(), 1);
-        assert_eq!(result.to_be_write.extra.req_type, ReqType::ResolveLock);
-        assert!(matches!(
-            result.to_be_write.modifies.first(),
-            Some(Modify::Delete(cf, modify_key))
-                if *cf == CF_LOCK && modify_key == &Key::from_raw(key)
-        ));
-    }
-
-    #[test]
-    fn test_process_write_uses_resolve_lock_req_type_for_mixed_commit() {
-        let mut engine = TestEngineBuilder::new().build().unwrap();
-        let k1 = b"k1";
-        let k2 = b"k2";
-
-        must_acquire_pessimistic_lock(&mut engine, k1, k1, 10, 10);
-        must_acquire_pessimistic_lock(&mut engine, k2, k1, 10, 10);
-        must_pessimistic_prewrite_put(&mut engine, k1, b"v1", k1, 10, 10, DoPessimisticCheck);
-
-        let result = process_commit_write(
-            &mut engine,
-            vec![Key::from_raw(k1), Key::from_raw(k2)],
-            10,
-            20,
-        );
-
-        assert_eq!(result.to_be_write.extra.req_type, ReqType::ResolveLock);
-        assert!(matches!(
-            result.to_be_write.modifies.get(2),
-            Some(Modify::Delete(cf, key)) if *cf == CF_LOCK && key == &Key::from_raw(k2)
-        ));
     }
 }

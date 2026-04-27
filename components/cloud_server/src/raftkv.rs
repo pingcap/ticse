@@ -1086,16 +1086,25 @@ fn build_resolve_lock(builder: &mut CustomBuilder, modifies: Vec<Modify>) {
         grouped.entry(k).or_default().push(m);
     }
     for (_, modifies) in grouped {
+        debug_assert!(
+            modifies.len() <= 2,
+            "unexpected ResolveLock modifies for one key: {:?}",
+            modifies
+        );
+        debug_assert!(
+            !is_reversed_resolve_lock_commit_group(&modifies),
+            "unexpected reversed ResolveLock commit group: {:?}",
+            modifies
+        );
         if modifies.len() == 2 {
             if let Modify::Put(CF_WRITE, _, v) = &modifies[0] {
                 let write = WriteRef::parse(v).unwrap();
                 if write.write_type != WriteType::Rollback {
                     assert!(matches!(&modifies[1], Modify::Delete(CF_LOCK, _)));
                     builder.append_type(rlog::CustomRaftLogType::Commit);
-                    // Keep the per-item commit encoding identical to top-level
-                    // `Commit` logs. A native `ResolveLock` request and a
-                    // `kv_commit` batch routed through `ResolveLock` should
-                    // serialize the same sub-entry bytes for committed keys.
+                    // Reuse the compact Commit sub-entry inside ResolveLock so mixed
+                    // commit and stale-lock cleanup batches do not need a new persisted
+                    // log format.
                     append_compact_commit_entries(builder, &modifies);
                     continue;
                 }
@@ -1105,6 +1114,18 @@ fn build_resolve_lock(builder: &mut CustomBuilder, modifies: Vec<Modify>) {
         build_rollback(builder, modifies);
     }
     builder.set_type(rlog::CustomRaftLogType::ResolveLock);
+}
+
+fn is_reversed_resolve_lock_commit_group(modifies: &[Modify]) -> bool {
+    if modifies.len() != 2 || !matches!(&modifies[0], Modify::Delete(CF_LOCK, _)) {
+        return false;
+    }
+    match &modifies[1] {
+        Modify::Put(CF_WRITE, _, v) => {
+            WriteRef::parse(v).unwrap().write_type != WriteType::Rollback
+        }
+        _ => false,
+    }
 }
 
 fn build_heartbeat(builder: &mut CustomBuilder, modifies: Vec<Modify>) {
@@ -1916,5 +1937,50 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "unexpected reversed ResolveLock commit group")]
+    fn test_resolve_lock_debug_asserts_reversed_commit_group() {
+        let mut data = WriteData::from_modifies(vec![
+            Modify::Delete(CF_LOCK, Key::from_raw(b"pk")),
+            Modify::Put(
+                CF_WRITE,
+                Key::from_raw(b"pk").append_ts(30.into()),
+                txn_types::Write::new(WriteType::Put, 10.into(), None)
+                    .as_ref()
+                    .to_bytes(),
+            ),
+        ]);
+        data.set_req_type(ReqType::ResolveLock);
+
+        let _ = modifies_to_requests(&Context::default(), &mut data);
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "unexpected ResolveLock modifies for one key")]
+    fn test_resolve_lock_debug_asserts_unexpected_three_entry_group() {
+        let mut data = WriteData::from_modifies(vec![
+            Modify::Put(
+                CF_WRITE,
+                Key::from_raw(b"pk").append_ts(30.into()),
+                txn_types::Write::new(WriteType::Put, 10.into(), None)
+                    .as_ref()
+                    .to_bytes(),
+            ),
+            Modify::Delete(CF_LOCK, Key::from_raw(b"pk")),
+            Modify::Put(
+                CF_WRITE,
+                Key::from_raw(b"pk").append_ts(31.into()),
+                txn_types::Write::new(WriteType::Put, 10.into(), None)
+                    .as_ref()
+                    .to_bytes(),
+            ),
+        ]);
+        data.set_req_type(ReqType::ResolveLock);
+
+        let _ = modifies_to_requests(&Context::default(), &mut data);
     }
 }

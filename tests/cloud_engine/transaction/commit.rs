@@ -2,7 +2,7 @@
 
 use kvproto::kvrpcpb;
 use test_cloud_server::{
-    client::{Error, PrewriteExt, TxnMutations},
+    client::{Error, PrewriteOptions, TxnMutations},
     util::Mutation,
     ServerCluster,
 };
@@ -297,13 +297,13 @@ fn test_commit_rolls_back_stale_pessimistic_lock() {
 
     let mut txn = client.begin_transaction(Some(start_ts));
     client
-        .kv_prewrite_ext(
+        .kv_prewrite_with_retry_opt_txn_with_options(
             primary_key.clone().into(),
             None,
             TxnMutations::from_normal(vec![new_put_mutation(k1.clone(), v1.clone())]),
             &mut txn,
-            PrewriteExt {
-                resolve_lock: false,
+            PrewriteOptions {
+                resolve_locks: false,
                 for_update_ts,
                 ..Default::default()
             },
