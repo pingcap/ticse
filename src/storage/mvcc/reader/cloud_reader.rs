@@ -78,6 +78,9 @@ pub struct CloudReader {
     fill_cache: bool,
     extra_cf_scan_mode: ExtraCfScanMode,
     pub statistics: tikv_kv::Statistics,
+    /// Cached EXTRA_CF iterator for reuse across multiple legacy conflict
+    /// checks.
+    cached_extra_cf_iter: Option<kvengine::read::Iterator>,
 }
 
 impl CloudReader {
@@ -95,6 +98,7 @@ impl CloudReader {
             fill_cache,
             extra_cf_scan_mode,
             statistics: tikv_kv::Statistics::default(),
+            cached_extra_cf_iter: None,
         }
     }
 
@@ -480,12 +484,14 @@ impl CloudReader {
     ) -> Result<Option<UserMeta>> {
         let raw_key = key.to_raw()?;
         let conflict_threshold = params.conflict_threshold.into_inner();
-        let mut extra_iter =
+        let mut extra_iter = self.cached_extra_cf_iter.take().unwrap_or_else(|| {
             self.snapshot
-                .new_iterator(EXTRA_CF, false, false, None, self.fill_cache);
+                .new_iterator(EXTRA_CF, false, false, None, self.fill_cache)
+        });
         extra_iter.seek(&raw_key);
 
         let mut iterations = 0usize;
+        let mut result = None;
         while extra_iter.valid() && extra_iter.key().starts_with(&raw_key) {
             iterations += 1;
             if extra_iter.key().len() != raw_key.len() + 8 {
@@ -507,24 +513,21 @@ impl CloudReader {
             let um = UserMeta::from_slice(extra_iter.user_meta());
             if let Some(self_start_ts) = params.detect_self_rollback {
                 if um.is_rollback() && um.start_ts == self_start_ts.into_inner() {
-                    if observe_metrics {
-                        Self::observe_extra_cf_scan_examined_entries("legacy", iterations);
-                    }
-                    return Ok(Some(um));
+                    result = Some(um);
+                    break;
                 }
             }
             if !um.is_rollback() && um.commit_ts > conflict_threshold {
-                if observe_metrics {
-                    Self::observe_extra_cf_scan_examined_entries("legacy", iterations);
-                }
-                return Ok(Some(um));
+                result = Some(um);
+                break;
             }
             extra_iter.next();
         }
         if observe_metrics {
             Self::observe_extra_cf_scan_examined_entries("legacy", iterations);
         }
-        Ok(None)
+        self.cached_extra_cf_iter = Some(extra_iter);
+        Ok(result)
     }
 
     /// Scan EXTRA_CF for write conflicts using pruned iterator sources.
