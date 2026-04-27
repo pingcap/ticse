@@ -2,6 +2,8 @@
 
 #![feature(slice_pattern)]
 #![feature(assert_matches)]
+#![test_runner(test_util::run_tests)]
+#![feature(custom_test_frameworks)]
 
 pub mod client;
 pub mod cluster;
@@ -9,6 +11,7 @@ pub mod copr;
 pub mod keyspace;
 pub mod load_data;
 pub mod oss;
+pub mod peer_move;
 pub mod scheduler;
 pub mod table;
 pub mod tidb;
@@ -17,6 +20,7 @@ pub mod tpc;
 pub mod txn;
 pub mod util;
 pub use cluster::*;
+pub use peer_move::{move_region_to_voter_stores, wait_region_state};
 pub mod sync_diff_inspector;
 pub mod ticdc;
 pub mod tikv_bin;
@@ -106,7 +110,6 @@ fn are_ports_available_for_node_id(node_id: u16) -> bool {
     fn try_bind(port: u16) -> bool {
         std::net::TcpListener::bind(("127.0.0.1", port)).is_ok()
     }
-    // tikv-server port base: 21000, status port base: 25000.
-    // See cluster.rs, `node_addr`, `node_status_addr`.
-    try_bind(node_id + 21000) && try_bind(node_id + 25000)
+    // Keep this aligned with the port derivation in `cluster.rs`.
+    try_bind(node_id + 17000) && try_bind(node_id + 21000) && try_bind(node_id + 25000)
 }

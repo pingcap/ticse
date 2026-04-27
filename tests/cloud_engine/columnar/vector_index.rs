@@ -59,7 +59,6 @@ use crate::{
 
 #[test]
 fn test_build_vector_index() {
-    test_util::init_log_for_test();
     let node_id = alloc_node_id();
     let (temp_dir, mut oss, dfs_config) = prepare_dfs("test_build_vector_index");
     let mut cluster = ServerCluster::new(vec![node_id], |_, conf| {
@@ -263,6 +262,7 @@ fn test_build_vector_index() {
         read_columnar: true,
         meta_file_cache: new_meta_file_cache(1024 * 1024),
         columnar_meta_cache: ColumnarMetaCache::default(),
+        encryption_key_manager: kvengine.get_encryption_key_manager(),
     };
     let mem_limiter = MemoryLimiter::new(u64::MAX, None);
     let remote_snap = dfs
@@ -367,8 +367,6 @@ fn test_build_vector_index() {
 
 #[test]
 fn test_build_vector_index_with_all_rows_deleted() {
-    test_util::init_log_for_test();
-    std::env::set_var("ALLOW_EMPTY_VECTOR_INDEX", "true");
     let node_id = alloc_node_id();
     let (_temp_dir, mut oss, dfs_config) =
         prepare_dfs("test_build_vector_index_with_all_rows_deleted");
@@ -633,7 +631,6 @@ fn build_empty_schema(table_id: i64, max_col_id: i64) -> Schema {
 
 #[test]
 fn test_read_distance_from_vector_index_and_table() {
-    test_util::init_log_for_test();
     let node_id = alloc_node_id();
     let mut cluster = ServerCluster::new(vec![node_id], |_, conf| {
         conf.kvengine
@@ -942,7 +939,6 @@ fn test_read_distance_from_vector_index_and_table() {
 
 #[test]
 fn test_read_distance_from_vector_index() {
-    test_util::init_log_for_test();
     let node_id = alloc_node_id();
     let mut cluster = ServerCluster::new(vec![node_id], |_, conf| {
         conf.kvengine
@@ -1193,7 +1189,6 @@ fn test_read_distance_from_vector_index() {
 
 #[test]
 fn test_drop_vector_index() {
-    test_util::init_log_for_test();
     let node_id = alloc_node_id();
     let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test_drop_vector_index");
     let mut cluster = ServerCluster::new(vec![node_id], |_, conf| {

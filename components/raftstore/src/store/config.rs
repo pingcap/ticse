@@ -357,7 +357,7 @@ impl Default for Config {
             raft_max_election_timeout_ticks: 0,
             raft_max_size_per_msg: ReadableSize::mb(1),
             raft_max_inflight_msgs: 256,
-            raft_entry_max_size: ReadableSize::mb(32),
+            raft_entry_max_size: ReadableSize::mb(16),
             raft_log_compact_sync_interval: ReadableDuration::secs(2),
             raft_log_gc_tick_interval: ReadableDuration::secs(3),
             raft_log_gc_threshold: 50,
@@ -600,9 +600,9 @@ impl Config {
             ));
         }
 
-        if self.raft_entry_max_size.0 == 0 || self.raft_entry_max_size.0 > ReadableSize::gb(3).0 {
+        if self.raft_entry_max_size.0 == 0 || self.raft_entry_max_size.0 > ReadableSize::mb(16).0 {
             return Err(box_err!(
-                "raft entry max size should be greater than 0 and less than or equal to 3GiB"
+                "raft entry max size should be greater than 0 and less than or equal to 16MiB"
             ));
         }
 
@@ -1160,11 +1160,11 @@ mod tests {
         cfg.raft_entry_max_size = ReadableSize(0);
         cfg.validate(split_size, false, ReadableSize(0))
             .unwrap_err();
-        cfg.raft_entry_max_size = ReadableSize::mb(3073);
+        cfg.raft_entry_max_size = ReadableSize::mb(16);
+        cfg.validate(split_size, false, ReadableSize(0)).unwrap();
+        cfg.raft_entry_max_size = ReadableSize::gb(3);
         cfg.validate(split_size, false, ReadableSize(0))
             .unwrap_err();
-        cfg.raft_entry_max_size = ReadableSize::gb(3);
-        cfg.validate(split_size, false, ReadableSize(0)).unwrap();
 
         cfg = Config::new();
         cfg.validate(split_size, false, ReadableSize(0)).unwrap();

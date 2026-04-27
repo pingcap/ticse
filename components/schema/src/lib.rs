@@ -10,4 +10,4 @@ mod sync;
 pub use load::{KvScanner, load_schema};
 #[cfg(feature = "testexport")]
 pub use sync::test_utils::generate_storage_class_schema_data_for_test;
-pub use sync::{KvGetter, get_schema_version, sync_schema};
+pub use sync::{KvGetter, SchemaSyncResult, get_schema_version, sync_schema};

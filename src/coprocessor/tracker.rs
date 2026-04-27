@@ -1,6 +1,6 @@
 // Copyright 2018 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::marker::PhantomData;
+use std::{marker::PhantomData, sync::Arc};
 
 use ::tracker::with_tls_tracker;
 use kvproto::{kvrpcpb, kvrpcpb::ScanDetailV2};
@@ -254,10 +254,7 @@ impl<E: Engine> Tracker<E> {
         exec_details_v2.set_time_detail_v2(td_v2);
 
         let mut detail_v2 = ScanDetailV2::default();
-        detail_v2.set_processed_versions(self.total_storage_stats.write.processed_keys as u64);
-        detail_v2.set_processed_versions_size(self.total_storage_stats.processed_size as u64);
-        detail_v2.set_total_versions(self.total_storage_stats.write.total_op_count() as u64);
-        detail_v2.set_total_versions_size(self.total_storage_stats.total_size as u64);
+        self.total_storage_stats.write_scan_detail(&mut detail_v2);
         with_tls_tracker(|tracker| {
             tracker.write_scan_detail(&mut detail_v2);
             tracker.write_ru_v2(exec_details_v2.mut_ru_v2());
@@ -331,6 +328,14 @@ impl<E: Engine> Tracker<E> {
                         => tracker.metrics.internal_key_skipped_count,
                     "perf_stats.internal_delete_skipped_count"
                         => tracker.metrics.deleted_key_skipped_count,
+                    "perf_stats.ia_remote_read_segment_count"
+                        => tracker.metrics.ia_remote_read_segment_count,
+                    "perf_stats.ia_remote_read_segment_bytes"
+                        => tracker.metrics.ia_remote_read_segment_bytes,
+                    "perf_stats.ia_remote_read_segment_nanos"
+                        => tracker.metrics.ia_remote_read_segment_nanos,
+                    "perf_stats.ia_cache_hit_count"
+                        => tracker.metrics.ia_cache_hit_count,
                 )
             });
         }

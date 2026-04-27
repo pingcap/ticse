@@ -58,7 +58,6 @@ use crate::cases::{i_to_keyspace_key, new_security_config, random_value};
 
 #[test]
 fn test_backup_on_scaling_up() {
-    test_util::init_log_for_test();
     const KEYSPACE_ID: u32 = 1;
     const DATA_LEN: usize = 100;
     const VALUE_SIZE: usize = 64;
@@ -213,7 +212,9 @@ fn test_backup_on_scaling_up() {
             s3fs.clone(),
             restore_config.clone(),
             cluster.get_pd_client(),
+            None,
             &runtime,
+            None,
             None,
             reporter.clone(),
             object_cache.clone(),
@@ -236,7 +237,6 @@ fn test_backup_on_scaling_up() {
 
 #[test]
 fn test_restore_on_disk_full() {
-    test_util::init_log_for_test();
     const KEYSPACE_ID: u32 = 1;
     const DATA_LEN: usize = 10;
     const VALUE_SIZE: usize = 64;
@@ -312,7 +312,9 @@ fn test_restore_on_disk_full() {
                 s3fs.clone(),
                 restore_config,
                 pd_client,
+                None,
                 &runtime,
+                None,
                 None,
                 reporter,
                 object_cache,
@@ -340,7 +342,6 @@ fn test_restore_on_disk_full() {
 
 #[rstest::rstest]
 fn test_native_br_service(#[values(true, false)] use_api_v1x: bool) {
-    test_util::init_log_for_test();
     const KEYSPACE_A_ID: u32 = 1;
     const KEYSPACE_B_ID: u32 = 42;
     const DATA_LEN: usize = 100;
@@ -560,18 +561,19 @@ fn test_native_br_service(#[values(true, false)] use_api_v1x: bool) {
 }
 
 #[rstest::rstest]
-#[case::trivial(false, false, false)]
-#[case::with_override_pack(true, false, false)]
-#[case::with_move(false, true, false)]
-#[case::with_point_in_time(false, false, true)]
-#[case::with_moved_point_in_time(false, true, true)]
+#[case::trivial(false, false, false, false)]
+#[case::with_move(false, true, false, false)]
+#[case::with_point_in_time(false, false, true, false)]
+#[case::with_moved_point_in_time(false, true, true, false)]
+#[case::trivial_with_lightweight_backup_api(false, false, false, true)]
 fn test_native_br_service_x(
     #[case] override_pack: bool,
     #[case] copy_to_another_pfx: bool,
     #[case] with_point_in_time: bool,
+    #[case] use_lightweight_backup_api: bool,
 ) {
     native_br::common::step_to_stdout();
-    test_util::init_log_for_test();
+
     const KEYSPACE_ID: u32 = 1;
     const DATA_LEN: usize = 100;
     const VALUE_SIZE: usize = 64;
@@ -665,14 +667,13 @@ fn test_native_br_service_x(
         .try_wait_result(|| {
             runtime.block_on(async {
                 if override_pack {
+                    let s3_override = S3Override {
+                        prefix: Some(dfs_config.prefix.clone()),
+                        bucket: Some(dfs_config.s3_bucket.clone()),
+                        use_endpoint: None,
+                    };
                     br_cli
-                        .get_backup_for_pitr_with_override(
-                            target_datetime,
-                            S3Override {
-                                prefix: Some(dfs_config.prefix.clone()),
-                                bucket: Some(dfs_config.s3_bucket.clone()),
-                            },
-                        )
+                        .get_backup_for_pitr_with_override(target_datetime, s3_override)
                         .await
                 } else {
                     br_cli.get_backup_for_pitr(target_datetime).await
@@ -682,22 +683,31 @@ fn test_native_br_service_x(
         .unwrap();
     info!("backup v1x: {:?}", backup_x);
 
-    for node in cluster.get_nodes() {
-        cluster.get_rfengine(node).upload_wal_chunk();
-    }
+    let backup_name = if use_lightweight_backup_api {
+        let resp = br_cli.create_lightweight_backup().unwrap();
+        info!("create lightweight backup via v1x: {:?}", resp);
+        assert!(!resp.backup_name.is_empty());
+        resp.backup_name
+    } else {
+        // Keep the old behavior unchanged.
+        br_cli.flush_wals().unwrap();
+        backup_x.name.clone()
+    };
 
     let pack_backup = if override_pack {
+        let s3_override = S3Override {
+            prefix: Some(dfs_config.prefix.clone()),
+            bucket: Some(dfs_config.s3_bucket.clone()),
+            use_endpoint: None,
+        };
         block_on(br_cli.pack_backup_with_override(
             1,
-            &backup_x.name,
+            &backup_name,
             &format!("ks{KEYSPACE_ID}"),
-            S3Override {
-                prefix: Some(dfs_config.prefix.clone()),
-                bucket: Some(dfs_config.s3_bucket.clone()),
-            },
+            s3_override,
         ))
     } else {
-        block_on(br_cli.pack_backup(1, &backup_x.name, &format!("ks{KEYSPACE_ID}")))
+        block_on(br_cli.pack_backup(1, &backup_name, &format!("ks{KEYSPACE_ID}")))
     }
     .unwrap();
     println!(">>> {pack_backup:?}");
@@ -708,7 +718,7 @@ fn test_native_br_service_x(
     }));
 
     // pack backup for another keyspace to verify that the meta won't be overridden.
-    block_on(br_cli.pack_backup(100, &backup_x.name, "ks2")).unwrap();
+    block_on(br_cli.pack_backup(100, &backup_name, "ks2")).unwrap();
     assert!(TryWaiter::timeout(10).interval(1).try_wait(|| {
         let task = block_on(br_cli.get_task_status(100)).unwrap();
         task.state().is_done()
@@ -720,16 +730,8 @@ fn test_native_br_service_x(
     };
     let packed_backup = serde_json::from_value::<PackedBackupView>(info.clone()).unwrap();
     let restore_path = if copy_to_another_pfx {
-        let copy = block_on(br_cli.copy_packed_backup_with_override(
-            3,
-            &packed_backup.path,
-            "somewhere-else",
-            S3Override {
-                prefix: Some("far-far-away".to_owned()),
-                bucket: None,
-            },
-        ))
-        .unwrap();
+        let copy =
+            block_on(br_cli.copy_packed_backup(3, &packed_backup.path, "somewhere-else")).unwrap();
         println!(">>> {copy:?}");
         assert!(TryWaiter::timeout(10).interval(1).try_wait(|| {
             let task = block_on(br_cli.get_task_status(3)).unwrap();
@@ -769,7 +771,6 @@ fn test_native_br_service_x(
 
 #[test]
 fn test_backup_pessimistic_lock() {
-    test_util::init_log_for_test();
     const KEYSPACE_ID: u32 = 1;
     const DATA_LEN: usize = 100;
     const VALUE_SIZE: usize = 64;
@@ -783,7 +784,6 @@ fn test_backup_pessimistic_lock() {
     let mut cluster = ServerCluster::new(nodes.clone(), |_, conf: &mut TikvConfig| {
         conf.dfs = dfs_config.clone();
         conf.rfengine.lightweight_backup = true;
-        conf.raft_store.allow_remove_leader = true;
     });
     cluster.wait_region_replicated_ext(&[], 2, true);
 
@@ -910,7 +910,9 @@ fn test_backup_pessimistic_lock() {
         s3fs.clone(),
         restore_config.clone(),
         cluster.get_pd_client(),
+        None,
         &runtime,
+        None,
         None,
         reporter.clone(),
         object_cache,
@@ -936,7 +938,6 @@ fn test_backup_pessimistic_lock() {
 #[case(TxnWriteMethod::Normal)]
 #[case::txn_file(TxnWriteMethod::FileBased)]
 fn test_check_backup_ts(#[case] write_method: TxnWriteMethod) {
-    test_util::init_log_for_test();
     const KEYSPACE_ID: u32 = 1;
     const DATA_LEN: usize = 10;
     const VALUE_SIZE: usize = 64;
@@ -1092,7 +1093,9 @@ fn test_check_backup_ts(#[case] write_method: TxnWriteMethod) {
         s3fs,
         restore_config,
         cluster.get_pd_client(),
+        None,
         &runtime,
+        None,
         None,
         reporter.clone(),
         object_cache,
@@ -1117,7 +1120,6 @@ fn test_check_backup_ts(#[case] write_method: TxnWriteMethod) {
 
 #[test]
 fn test_check_backup_ts_with_async_commit() {
-    test_util::init_log_for_test();
     const KEYSPACE_ID: u32 = 1;
     const DATA_LEN: usize = 10;
     const VALUE_SIZE: usize = 64;
@@ -1276,7 +1278,9 @@ fn test_check_backup_ts_with_async_commit() {
         s3fs,
         RestoreConfig::default(),
         cluster.get_pd_client(),
+        None,
         &runtime,
+        None,
         None,
         reporter.clone(),
         object_cache,

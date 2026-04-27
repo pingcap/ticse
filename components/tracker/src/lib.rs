@@ -40,6 +40,10 @@ impl Tracker {
         detail_v2.set_read_index_propose_wait_nanos(self.metrics.read_index_propose_wait_nanos);
         detail_v2.set_read_index_confirm_wait_nanos(self.metrics.read_index_confirm_wait_nanos);
         detail_v2.set_read_pool_schedule_wait_nanos(self.metrics.read_pool_schedule_wait_nanos);
+        detail_v2.set_ia_remote_read_segment_count(self.metrics.ia_remote_read_segment_count);
+        detail_v2.set_ia_remote_read_segment_bytes(self.metrics.ia_remote_read_segment_bytes);
+        detail_v2.set_ia_remote_read_segment_nanos(self.metrics.ia_remote_read_segment_nanos);
+        detail_v2.set_ia_cache_hit_count(self.metrics.ia_cache_hit_count);
     }
 
     pub fn write_write_detail(&self, detail: &mut pb::WriteDetail) {
@@ -183,6 +187,17 @@ pub struct RequestMetrics {
     pub block_read_nanos: u64,
     pub internal_key_skipped_count: u64,
     pub deleted_key_skipped_count: u64,
+    /// Number of IA segments fetched from remote storage for this request.
+    pub ia_remote_read_segment_count: u64,
+    /// Total bytes fetched by those IA remote segment reads.
+    pub ia_remote_read_segment_bytes: u64,
+    /// Total time spent on those IA remote segment reads.
+    pub ia_remote_read_segment_nanos: u64,
+    /// Number of request-visible reads that were served from the IA cache.
+    ///
+    /// This includes executor reads that hit a segment populated by an earlier
+    /// prefetch in the same request.
+    pub ia_cache_hit_count: u64,
     pub pessimistic_lock_wait_nanos: u64,
     pub latch_wait_nanos: u64,
     pub scheduler_process_nanos: u64,
@@ -216,4 +231,6 @@ pub struct RequestMetrics {
     pub memtable_put_bytes: u64,
     pub compaction_input_bytes: u64,
     pub compaction_output_bytes: u64,
+    // recorded outside the read_pool thread, accessed inside the read_pool thread for topsql usage
+    pub grpc_req_size: u64,
 }

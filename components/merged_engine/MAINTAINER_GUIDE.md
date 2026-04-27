@@ -46,6 +46,26 @@
 - Uses a checksum to guard against partial writes.
 - `uncommitted_entries` allows recovery of in-flight logs after restart.
 
+### Replay-local bootstrap state
+- `InstallableRegionBootstrap` caches live-bootstrap state for ordinary
+  first-seen learner peers that are still moving into `target_stores`; those
+  bootstraps may be installed directly from origin WAL.
+- Any collected bootstrap whose `shard_meta.parent.is_some()` is cleared
+  instead of cached. Replay does not install that origin payload directly.
+
+### newly_bootstrapped_regions
+- `MergedEngine` maintains a `Vec<u64>` that accumulates region IDs each time
+  `install_installable_region_bootstrap` succeeds.
+- `take_newly_bootstrapped_regions` drains and returns the vec via `mem::take`.
+- Callers (replication_worker) drain this after each successful `sync_merged`
+  to immediately report the regions to rep-pd, rather than waiting for the next
+  periodic `report_regions_loop` iteration (which can be minutes away).
+- On `sync_merged` error, the vec is NOT drained; IDs accumulate and are
+  reported on the next successful call. This is safe because bootstrap install
+  writes are applied in-memory (via `ctx.raft.apply`) before `Ok(true)` is
+  returned, so the region state is readable regardless of whether the overall
+  `sync_merged` ultimately persisted to disk.
+
 ### Manifest persistence timing
 - `update_wal` mutates progress in memory but does not persist the manifest.
 - The manifest is persisted at the end of `sync_merged` after apply completes.
@@ -87,6 +107,9 @@
 ### Truncated index handling
 - Upstream truncate indices are captured when available in a write batch.
 - Truncated indices are ignored if the peer was restored from snapshot.
+- Missing truncated-state metadata in a live bootstrap batch falls back to
+  `RAFT_INIT_LOG_INDEX`; current rfengine batches do not guarantee an explicit
+  truncated state for newly observed peers.
 - The commit index from the same store is recorded to validate truncation.
 
 ## WAL rotation
@@ -110,6 +133,10 @@
 - `prepare_merge` and `commit_merge` entries are rewritten with single-peer
   region meta.
 - `commit_merge` is postponed until the source region's merge state is ready.
+- When replaying a parent split, rfstore preprocess may detect that a child
+  peer already has newer local metadata. In that case it records the child
+  shard ID in `PendingSplit`, and kvengine replay skips materializing that
+  stale child shard.
 - Pending merge states are tracked across regions to enforce ordering.
 - Commit-merge source shard destruction is scheduled only when preprocessing
   emits `ApplyMsg::PrepareCommitMerge` for the current entry. If preprocessing
@@ -132,6 +159,10 @@
 - Some apply flows require interleaving region-level messages (e.g. merges).
 - The router delivers these messages asynchronously.
 - Buffering avoids deadlocks when another region's messages arrive first.
+- Shared rfstore prepared-message types now also carry txn-file
+  `apply_generation`; merged_engine threads that field through unchanged even
+  though its appliers are currently long-lived, which keeps replay/test paths
+  aligned with online rfstore semantics.
 
 ### Persisting Raft state
 - Each region's raft state is updated as entries are processed.
@@ -165,6 +196,12 @@
 ## Recovery flows
 ### Recovery from backup
 - Used when the manifest has no stored progress (fresh or wiped state).
+- Bootstrap treats the local merged rfengine as disposable input:
+  - If `<local_dir>/merged` exists, it is reset before opening rfengine to avoid
+    stale peers from previous runs (see issue #4818).
+  - The first observed stale directory is preserved as `<local_dir>/merged.stale`
+    for troubleshooting. If `merged.stale` already exists, we keep it and
+    remove the current `merged` directory.
 - The latest backup meta is fetched from object storage.
 - Per-store rfengine instances are restored from snapshot + WAL chunks.
 - For each region:
@@ -183,6 +220,8 @@
 - `RegionProgress` is rebuilt from raft state and uncommitted entries.
 - If commit index exceeds synced index, the missing entries are fetched so that
   `sync_merged` can continue safely.
+- Regions that still lack merged bootstrap are rediscovered from subsequent WAL
+  replay rather than from a dedicated manifest record.
 - Tombstone regions are recorded for destruction during startup.
 
 ### Why uncommitted entries are persisted

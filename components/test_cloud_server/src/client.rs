@@ -10,7 +10,7 @@ use std::{
     },
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread::{self, sleep},
     time::Duration,
@@ -28,7 +28,8 @@ use kvengine::ShardTag;
 use kvproto::{
     coprocessor as coppb, errorpb, kvrpcpb,
     kvrpcpb::{
-        CommitRequest, Context, GetRequest, IsolationLevel, Op, PrewriteRequest, SplitRegionRequest,
+        CommitRequest, Context, GetRequest, IsolationLevel, Op, PrewriteRequest,
+        PrewriteRequestPessimisticAction, SplitRegionRequest,
     },
     metapb,
     metapb::Peer,
@@ -53,6 +54,7 @@ use tikv_util::{
     time::Instant,
     warn,
 };
+use txn_types::LockType;
 
 use crate::{
     must_wait_result, try_wait, try_wait_result,
@@ -65,6 +67,32 @@ use crate::{
 
 const MAX_WAIT_LOCK_DURATION: Duration = Duration::from_millis(500);
 const SCAN_REGIONS_MAX_BATCH_SIZE: usize = 1024;
+
+#[derive(Clone, Debug)]
+pub struct PrewriteOptions {
+    pub resolve_locks: bool,
+    pub ttl: u64,
+    pub for_update_ts: TimeStamp,
+    pub skip_constraint_check: bool,
+    // Fallback action for pessimistic prewrite requests that do not already
+    // carry per-mutation actions.
+    pub pessimistic_action: PrewriteRequestPessimisticAction,
+    pub is_retry: bool,
+    // Future parameters can be added here without breaking the API
+}
+
+impl Default for PrewriteOptions {
+    fn default() -> Self {
+        Self {
+            resolve_locks: false,
+            ttl: 3000,
+            for_update_ts: TimeStamp::zero(),
+            skip_constraint_check: false,
+            pessimistic_action: PrewriteRequestPessimisticAction::DoPessimisticCheck,
+            is_retry: false,
+        }
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -248,6 +276,7 @@ pub type GenIndexFn = Box<dyn Fn(u64 /* start_ts */, &[Mutation]) -> Vec<(Bytes,
 
 pub struct MutateOptions {
     pub start_ts: Option<TimeStamp>,
+    pub for_update_ts: Option<TimeStamp>,
     pub commit_action: CommitAction,
     pub write_method: TxnWriteMethod,
     pub gen_index: Option<GenIndexFn>,
@@ -258,6 +287,7 @@ impl Default for MutateOptions {
     fn default() -> Self {
         Self {
             start_ts: None,
+            for_update_ts: None,
             commit_action: CommitAction::SyncCommit,
             write_method: TxnWriteMethod::Normal,
             gen_index: None,
@@ -270,6 +300,14 @@ impl MutateOptions {
     pub fn start_ts(start_ts: TimeStamp) -> Self {
         Self {
             start_ts: Some(start_ts),
+            ..Default::default()
+        }
+    }
+
+    pub fn pessimistic(start_ts: TimeStamp, for_update_ts: TimeStamp) -> Self {
+        Self {
+            start_ts: Some(start_ts),
+            for_update_ts: Some(for_update_ts),
             ..Default::default()
         }
     }
@@ -336,6 +374,17 @@ impl PrewriteExt {
     }
 }
 
+impl From<PrewriteExt> for PrewriteOptions {
+    fn from(ext: PrewriteExt) -> Self {
+        Self {
+            resolve_locks: ext.resolve_lock,
+            ttl: ext.lock_ttl.as_millis() as u64,
+            for_update_ts: ext.for_update_ts,
+            ..Default::default()
+        }
+    }
+}
+
 impl ClusterClient {
     pub fn pd_client(&self) -> &Arc<dyn test_pd_client::PdClientExt> {
         &self.pd_client
@@ -379,7 +428,7 @@ impl ClusterClient {
         &mut self,
         rng: Range<usize>,
         gen_key: F,
-        options: MutateOptions,
+        mut options: MutateOptions,
     ) -> Result<TimeStamp /* commit_ts */>
     where
         F: Fn(usize) -> Vec<u8>,
@@ -391,19 +440,48 @@ impl ClusterClient {
             m.set_key(gen_key(i));
             mutations.push(m)
         }
+
+        let start_ts = *options.start_ts.get_or_insert_with(|| self.get_ts());
+        let mut txn = self.begin_transaction(options.start_ts);
+        let primary_region_prewrite_finished = txn.primary_region_prewrite_finished.clone();
+        let lock_ttl = Duration::from_secs(20);
+        let (hb_tx, hb_rx) = std::sync::mpsc::channel::<()>();
+
+        let mut pessi_actions = vec![];
+        if let Some(for_update_ts) = options.for_update_ts {
+            let lock_keys: Vec<_> = mutations.iter().map(|m| m.key.clone()).collect();
+            assert!(!lock_keys.is_empty());
+            self.do_pessimistic_lock_keys(
+                &lock_keys,
+                start_ts,
+                for_update_ts,
+                lock_ttl,
+                primary_region_prewrite_finished.clone(),
+                hb_rx,
+            )?;
+            pessi_actions =
+                vec![PrewriteRequestPessimisticAction::DoConstraintCheck; mutations.len()];
+        }
+
         let txn_muts = block_on(TxnMutations::build(
             mutations.clone(),
+            pessi_actions,
             options.write_method,
             self.txn_file_helper.clone(),
         ))?;
-        let mut txn = self.begin_transaction(options.start_ts);
         let secondaries = txn.async_commit.then(|| txn_muts.secondaries());
+        let mut prewrite_ext = PrewriteExt::default();
+        if let Some(ts) = options.for_update_ts {
+            prewrite_ext.for_update_ts = ts;
+            prewrite_ext.lock_ttl = lock_ttl;
+        }
+
         self.kv_prewrite_ext(
             txn_muts.primary(),
             secondaries.as_ref(),
             txn_muts.clone(),
             &mut txn,
-            PrewriteExt::default(),
+            prewrite_ext,
         )?;
 
         let commit_ts = match options.commit_action {
@@ -414,6 +492,7 @@ impl ClusterClient {
                 self.kv_commit_ext(txn_muts, txn.start_ts, txn.get_commit_ts(), commit_action)?
             }
         };
+        drop(hb_tx);
 
         self.del_kv_in_ref_store(mutations);
         self.set_max_ts(commit_ts.into_inner());
@@ -448,6 +527,24 @@ impl ClusterClient {
         Ok(commit_ts)
     }
 
+    pub fn try_del_keys_with_txn<F>(
+        &mut self,
+        rng: Range<usize>,
+        gen_key: F,
+        mut options: MutateOptions,
+        is_pessimistic: bool,
+    ) -> Result<TimeStamp /* commit_ts */>
+    where
+        F: Fn(usize) -> Vec<u8>,
+    {
+        if is_pessimistic {
+            // initialize start_ts and for_update_ts.
+            options.start_ts.get_or_insert_with(|| self.get_ts());
+            options.for_update_ts.get_or_insert_with(|| self.get_ts());
+        }
+        self.try_del_kv(rng, gen_key, options)
+    }
+
     // Return commit_ts.
     pub fn put_kv<R, F, G>(&mut self, rng: R, gen_key: F, gen_val: G) -> TimeStamp
     where
@@ -472,6 +569,7 @@ impl ClusterClient {
         G: Fn(usize) -> Vec<u8>,
     {
         let start_ts = *options.start_ts.get_or_insert_with(|| self.get_ts());
+        let for_update_ts = options.for_update_ts;
 
         let mut mutations = vec![];
         for i in rng {
@@ -481,9 +579,14 @@ impl ClusterClient {
             m.set_value(gen_val(i));
             mutations.push(m)
         }
+        let lock_keys: Vec<_> = mutations.iter().map(|m| m.key.clone()).collect();
+        let mut pessimistic_actions =
+            vec![PrewriteRequestPessimisticAction::DoPessimisticCheck; mutations.len()];
         if let Some(gen_index) = options.gen_index.as_ref() {
             let index_kv = gen_index(start_ts.into_inner(), &mutations);
+            let mut index_keys = HashSet::new();
             for (key, value) in index_kv {
+                index_keys.insert(key.clone());
                 mutations.push(Mutation {
                     op: Op::Put,
                     key,
@@ -493,13 +596,51 @@ impl ClusterClient {
             }
 
             mutations.sort_by(|a, b| a.key.cmp(&b.key));
+            // skip pessimistic lock for index keys.
+            pessimistic_actions = vec![];
+            for m in &mutations {
+                if index_keys.contains(&m.key) {
+                    pessimistic_actions
+                        .push(PrewriteRequestPessimisticAction::SkipPessimisticCheck);
+                } else {
+                    pessimistic_actions.push(PrewriteRequestPessimisticAction::DoPessimisticCheck);
+                }
+            }
+        }
+        assert!(!lock_keys.is_empty());
+        let lock_ttl = Duration::from_secs(20);
+        let mut txn = self.begin_transaction(Some(start_ts));
+        let (hb_tx, hb_rx) = std::sync::mpsc::channel::<()>();
+        if let Some(update_ts) = for_update_ts {
+            // the initial value is false, this is the same as the impl in client-go.
+            let primary_prewrite_finished = txn.primary_region_prewrite_finished.clone();
+            self.do_pessimistic_lock_keys(
+                &lock_keys,
+                start_ts,
+                update_ts,
+                lock_ttl,
+                primary_prewrite_finished.clone(),
+                hb_rx,
+            )?;
         }
 
         let first = mutations.first().unwrap().clone();
         let no_commit = matches!(options.commit_action, CommitAction::NoCommit);
         let no_verify = options.no_verify;
         let put_time = Instant::now();
-        let commit_ts = self.prewrite_and_commit(mutations, options, PrewriteExt::default())?;
+        let mut prewrite_ext = PrewriteExt::default();
+        if let Some(update_ts) = for_update_ts {
+            prewrite_ext.lock_ttl = lock_ttl;
+            prewrite_ext.for_update_ts = update_ts;
+        }
+        let commit_ts = self.prewrite_pessimistic_and_commit(
+            mutations,
+            pessimistic_actions,
+            options,
+            prewrite_ext,
+            &mut txn,
+        )?;
+        drop(hb_tx);
 
         if !no_commit && !no_verify {
             self.verify_key_value(
@@ -510,7 +651,86 @@ impl ClusterClient {
                 &RequestOptions::default(),
             )?;
         }
+
         Ok(commit_ts)
+    }
+
+    fn do_pessimistic_lock_keys(
+        &mut self,
+        lock_keys: &[Bytes],
+        start_ts: TimeStamp,
+        for_update_ts: TimeStamp,
+        lock_ttl: Duration,
+        is_txn_file: Arc<AtomicBool>,
+        hb_rx: std::sync::mpsc::Receiver<()>,
+    ) -> Result<()> {
+        assert!(!lock_keys.is_empty());
+        let primary_key = lock_keys[0].clone();
+        // first lock primary key and set up txn heartbeat loop.
+        {
+            self.kv_pessimistic_lock(
+                primary_key.clone(),
+                vec![primary_key.clone()],
+                start_ts,
+                lock_ttl.as_millis() as u64,
+                for_update_ts,
+                None,
+            )?;
+            // spawn txn heartbeat loop for primary key.
+            let is_txn_file = is_txn_file.clone();
+            let pk = primary_key.clone();
+            let mut client = self.clone();
+            std::thread::spawn(move || {
+                let start = tikv_util::time::Instant::now();
+                while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
+                    hb_rx.recv_timeout(std::time::Duration::from_millis(20))
+                {
+                    let ttl =
+                        (lock_ttl.as_millis() + start.saturating_elapsed().as_millis()) as u64;
+                    if let Err(e) = client.kv_txn_heartbeat(
+                        &pk,
+                        start_ts,
+                        ttl,
+                        is_txn_file.load(Ordering::Acquire),
+                    ) {
+                        warn!("send txn heartbeat failed"; "primary" => ?log_wrappers::Value::key(&pk), "err" => ?e);
+                        return;
+                    }
+                }
+            });
+        }
+        for k in &lock_keys[1..] {
+            self.kv_pessimistic_lock(
+                primary_key.clone(),
+                vec![k.clone()],
+                start_ts,
+                lock_ttl.as_millis() as u64,
+                for_update_ts,
+                None,
+            )?;
+        }
+
+        Ok(())
+    }
+
+    pub fn try_put_kv_with_txn<R, F, G>(
+        &mut self,
+        rng: R,
+        gen_key: F,
+        gen_val: G,
+        mut options: MutateOptions,
+        is_pessimistic: bool,
+    ) -> Result<TimeStamp /* commit_ts */>
+    where
+        R: IntoIterator<Item = usize>,
+        F: Fn(usize) -> Vec<u8>,
+        G: Fn(usize) -> Vec<u8>,
+    {
+        if is_pessimistic {
+            options.start_ts.get_or_insert_with(|| self.get_ts());
+            options.for_update_ts.get_or_insert_with(|| self.get_ts());
+        }
+        self.try_put_kv(rng, gen_key, gen_val, options)
     }
 
     pub fn prewrite_and_commit(
@@ -520,13 +740,26 @@ impl ClusterClient {
         ext: PrewriteExt,
     ) -> Result<TimeStamp /* commit_ts */> {
         let start_ts = options.start_ts.unwrap_or_else(|| self.get_ts());
+        let mut txn = self.begin_transaction(Some(start_ts));
+        // the only difference between pessimistic and optimistic interface is that
+        // optimistic txn's for_update_ts and pessimistic_actions are empty value.
+        self.prewrite_pessimistic_and_commit(mutations, vec![], options, ext, &mut txn)
+    }
 
+    pub fn prewrite_pessimistic_and_commit(
+        &mut self,
+        mutations: Vec<Mutation>,
+        pessimistic_actions: Vec<PrewriteRequestPessimisticAction>,
+        options: MutateOptions,
+        ext: PrewriteExt,
+        txn: &mut Transaction,
+    ) -> Result<TimeStamp /* commit_ts */> {
         let txn_muts = block_on(TxnMutations::build(
             mutations.clone(),
+            pessimistic_actions,
             options.write_method,
             self.txn_file_helper.clone(),
         ))?;
-        let mut txn = self.begin_transaction(Some(start_ts));
         let secondaries = txn.async_commit.then(|| txn_muts.secondaries());
 
         fail::fail_point!("client::before_kv_prewrite");
@@ -535,7 +768,7 @@ impl ClusterClient {
             txn_muts.primary(),
             secondaries.as_ref(),
             txn_muts.clone(),
-            &mut txn,
+            txn,
             ext,
         )?;
 
@@ -599,6 +832,7 @@ impl ClusterClient {
             start_ts,
             min_commit_ts: 0.into(),
             async_commit: self.async_commit,
+            primary_region_prewrite_finished: Arc::default(),
             pd_client: self.pd_client.clone(),
         }
     }
@@ -611,13 +845,39 @@ impl ClusterClient {
         txn: &mut Transaction,
         ext: PrewriteExt,
     ) -> Result<()> {
-        // Don't use muts.primary() for pk & muts.secondaries() for secondary keys, as
-        // `kv_prewrite` will recursively be invoked in `kv_prewrite_single_region`.
-        let groups = muts.group_by_regions(self, PrimaryFilter::All).unwrap();
-        for (id_ver, group_muts) in groups {
-            self.kv_prewrite_single_region(id_ver, pk.clone(), secondaries, group_muts, txn, ext)?;
-        }
+        self.kv_prewrite_with_retry_opt_txn_with_options(pk, secondaries, muts, txn, ext.into())
+    }
+
+    pub fn kv_prewrite_with_retry(
+        &mut self,
+        pk: Bytes,
+        secondaries: Option<&Vec<Bytes>>,
+        muts: TxnMutations,
+        ts: TimeStamp,
+    ) -> Result<()> {
+        self.kv_prewrite_with_retry_opt(pk, secondaries, muts, ts, true, 3000, TimeStamp::zero())?;
         Ok(())
+    }
+
+    // This is the higher-level prewrite: it retries and resolve locks
+    // TODO: Reorganize the API
+    pub fn kv_prewrite_txn(
+        &mut self,
+        pk: Bytes,
+        secondaries: Option<&Vec<Bytes>>,
+        muts: TxnMutations,
+        txn: &mut Transaction,
+    ) -> Result<()> {
+        self.kv_prewrite_with_retry_opt_txn_with_options(
+            pk,
+            secondaries,
+            muts,
+            txn,
+            PrewriteOptions {
+                resolve_locks: true,
+                ..Default::default()
+            },
+        )
     }
 
     pub fn kv_prewrite(
@@ -631,15 +891,102 @@ impl ClusterClient {
         self.kv_prewrite_ext(pk, secondaries, muts, &mut txn, PrewriteExt::default())?;
         Ok(txn.min_commit_ts)
     }
+    pub fn kv_prewrite_with_retry_opt(
+        &mut self,
+        pk: Bytes,
+        secondaries: Option<&Vec<Bytes>>,
+        muts: TxnMutations,
+        ts: TimeStamp,
+        resolve_locks: bool,
+        ttl: u64,
+        for_update_ts: TimeStamp,
+    ) -> Result<()> {
+        self.kv_prewrite_with_retry_opt_with_options(
+            pk,
+            secondaries,
+            muts,
+            ts,
+            PrewriteOptions {
+                resolve_locks,
+                ttl,
+                for_update_ts,
+                ..Default::default()
+            },
+        )
+    }
 
-    pub fn kv_prewrite_single_region(
+    pub fn kv_prewrite_with_retry_opt_with_options(
+        &mut self,
+        pk: Bytes,
+        secondaries: Option<&Vec<Bytes>>,
+        muts: TxnMutations,
+        ts: TimeStamp,
+        options: PrewriteOptions,
+    ) -> Result<()> {
+        let mut txn = self.begin_transaction(Some(ts));
+        self.kv_prewrite_with_retry_opt_txn_with_options(pk, secondaries, muts, &mut txn, options)?;
+        Ok(())
+    }
+
+    pub fn kv_prewrite_with_retry_opt_txn(
+        &mut self,
+        pk: Bytes,
+        secondaries: Option<&Vec<Bytes>>,
+        muts: TxnMutations,
+        txn: &mut Transaction,
+        resolve_locks: bool,
+        ttl: u64,
+        for_update_ts: TimeStamp,
+    ) -> Result<()> {
+        self.kv_prewrite_with_retry_opt_txn_with_options(
+            pk,
+            secondaries,
+            muts,
+            txn,
+            PrewriteOptions {
+                resolve_locks,
+                ttl,
+                for_update_ts,
+                ..PrewriteOptions::default()
+            },
+        )
+    }
+
+    pub fn kv_prewrite_with_retry_opt_txn_with_options(
+        &mut self,
+        pk: Bytes,
+        secondaries: Option<&Vec<Bytes>>,
+        muts: TxnMutations,
+        txn: &mut Transaction,
+        options: PrewriteOptions,
+    ) -> Result<()> {
+        let groups = muts.group_by_regions(self, PrimaryFilter::All).unwrap();
+        for (idx, (id_ver, group_muts)) in groups.into_iter().enumerate() {
+            self.kv_prewrite_single_region_with_retry_opt(
+                id_ver,
+                pk.clone(),
+                secondaries,
+                group_muts,
+                txn,
+                options.clone(),
+            )?;
+            // the first atch is primary.
+            if idx == 0 {
+                txn.primary_region_prewrite_finished
+                    .store(true, Ordering::Release);
+            }
+        }
+        Ok(())
+    }
+
+    fn kv_prewrite_single_region_with_retry_opt(
         &mut self,
         id_ver: RegionIdVer,
         pk: Bytes,
         secondary_keys: Option<&Vec<Bytes>>,
         muts: TxnMutations,
         txn: &mut Transaction,
-        ext: PrewriteExt,
+        options: PrewriteOptions,
     ) -> Result<()> {
         let region_id = id_ver.id();
         let mut errors: Vec<(ShardTag, Error)> = vec![];
@@ -649,27 +996,44 @@ impl ClusterClient {
                 .new_rpc_ctx(region_id, &pk)
                 .filter(|x| x.get_region_epoch().get_version() == id_ver.ver());
             if ctx.is_none() {
-                return self.kv_prewrite_ext(pk, secondary_keys, muts, txn, ext);
+                return self.kv_prewrite_with_retry_opt_txn_with_options(
+                    pk,
+                    secondary_keys,
+                    muts,
+                    txn,
+                    options,
+                );
             }
-            let ctx = ctx.unwrap();
+            let mut ctx = ctx.unwrap();
+            ctx.set_is_retry_request(options.is_retry);
             let tag = Self::tag_from_ctx(&ctx);
             let store_id = ctx.get_peer().get_store_id();
             let kv_client = self.get_kv_client(store_id);
             let mut prewrite_req = PrewriteRequest::default();
             prewrite_req.set_context(ctx);
-            muts.set_prewrite_req(&mut prewrite_req);
+            if options.skip_constraint_check {
+                muts.set_prewrite_req_with_skip_constraint_check(&mut prewrite_req, true);
+            } else {
+                muts.set_prewrite_req(&mut prewrite_req);
+            }
             prewrite_req.primary_lock = pk.to_vec();
             prewrite_req.start_version = txn.start_ts.into_inner();
-            prewrite_req.lock_ttl = ext.lock_ttl.as_millis() as u64;
+            prewrite_req.lock_ttl = options.ttl;
             prewrite_req.min_commit_ts = prewrite_req.start_version + 1;
             prewrite_req.use_async_commit = txn.async_commit;
             prewrite_req.assertion_level = kvrpcpb::AssertionLevel::Strict;
-            if ext.for_update_ts.into_inner() > 0 {
-                prewrite_req.set_for_update_ts(ext.for_update_ts.into_inner());
-                prewrite_req.set_pessimistic_actions(vec![
-                    kvrpcpb::PrewriteRequestPessimisticAction::DoPessimisticCheck;
-                    prewrite_req.mutations.len()
-                ]);
+            if options.for_update_ts.into_inner() > 0 {
+                prewrite_req.set_for_update_ts(options.for_update_ts.into_inner());
+                // Preserve per-mutation actions already attached by `TxnMutations`
+                // so pessimistic insert/check-not-exists requests keep their
+                // deferred constraint checks.
+                if prewrite_req.pessimistic_actions.is_empty() && !prewrite_req.mutations.is_empty()
+                {
+                    prewrite_req.set_pessimistic_actions(vec![
+                        options.pessimistic_action;
+                        prewrite_req.mutations.len()
+                    ]);
+                }
             }
             if let Some(secondary_keys) = secondary_keys {
                 if muts.primary() == pk {
@@ -699,21 +1063,27 @@ impl ClusterClient {
                     continue;
                 }
                 if self.handle_region_epoch_not_match_or_not_found(&region_err) {
-                    return self.kv_prewrite_ext(pk, secondary_keys, muts, txn, ext);
+                    return self.kv_prewrite_with_retry_opt_txn_with_options(
+                        pk,
+                        secondary_keys,
+                        muts,
+                        txn,
+                        options,
+                    );
                 }
                 error!("{} unexpected error {:?}", tag, region_err);
                 return Err(Error::RegionError(region_err));
             }
             let key_errors = resp.take_errors();
             if !key_errors.is_empty() {
-                info!("{} prewrite: encounters key_errors: {:?}", tag, key_errors);
-                if !ext.resolve_lock {
+                if options.resolve_locks {
+                    info!("{} prewrite: encounters key_errors: {:?}", tag, key_errors);
+                    let key_errors = key_errors.into_vec();
+                    errors.push((tag, Error::KeyErrors(key_errors.clone())));
+                    self.handle_key_errors(&tag, prewrite_req.start_version, false, key_errors)?;
+                } else {
                     return Err(Error::KeyErrors(key_errors.into_vec()));
                 }
-
-                let key_errors = key_errors.into_vec();
-                errors.push((tag, Error::KeyErrors(key_errors.clone())));
-                self.handle_key_errors(&tag, prewrite_req.start_version, false, key_errors)?;
                 continue;
             }
 
@@ -729,6 +1099,7 @@ impl ClusterClient {
                         "min_commit_ts" => txn.min_commit_ts, "prev_min_commit_ts" => prev_min_commit_ts);
                 }
             }
+
             return Ok(());
         }
         error!("{} prewrite failed {:?}", region_id, errors);
@@ -1154,12 +1525,22 @@ impl ClusterClient {
 
     fn group_mutations_by_region(
         &mut self,
-        mut mutations: Vec<Mutation>,
-    ) -> HashMap<RegionIdVer, Vec<Mutation>> {
-        let mut groups: HashMap<RegionIdVer, Vec<Mutation>> = HashMap::new();
-        for m in mutations.drain(..) {
+        mutations: Vec<Mutation>,
+        mut pessimistic_actions: Vec<PrewriteRequestPessimisticAction>,
+    ) -> HashMap<RegionIdVer, (Vec<Mutation>, Vec<PrewriteRequestPessimisticAction>)> {
+        let mut groups: HashMap<
+            RegionIdVer,
+            (Vec<Mutation>, Vec<PrewriteRequestPessimisticAction>),
+        > = HashMap::new();
+        if pessimistic_actions.is_empty() {
+            pessimistic_actions =
+                vec![PrewriteRequestPessimisticAction::SkipPessimisticCheck; mutations.len()];
+        }
+        for (m, a) in mutations.into_iter().zip(pessimistic_actions) {
             let region = self.get_region_by_key(m.get_key());
-            groups.entry(region.id_ver()).or_default().push(m);
+            let entry = groups.entry(region.id_ver()).or_default();
+            entry.0.push(m);
+            entry.1.push(a);
         }
         groups
     }
@@ -2131,7 +2512,7 @@ impl ClusterClient {
             )));
         }
 
-        let mutations = keys
+        let mutations: Vec<_> = keys
             .iter()
             .map(|k| Mutation {
                 op: Op::PessimisticLock,
@@ -2140,37 +2521,45 @@ impl ClusterClient {
                 ..Default::default()
             })
             .collect();
+        let timeout = Duration::from_secs(15);
+        let start = Instant::now_coarse();
 
-        let grouped_mutations = self.group_mutations_by_region(mutations);
+        'outer: loop {
+            let grouped_mutations = self.group_mutations_by_region(mutations.clone(), vec![]);
 
-        let mut all_results: Vec<kvrpcpb::PessimisticLockKeyResult> = Vec::new();
-        let mut all_key_errors: Vec<kvrpcpb::KeyError> = Vec::new();
+            let mut all_results: Vec<kvrpcpb::PessimisticLockKeyResult> = Vec::new();
+            let mut all_key_errors: Vec<kvrpcpb::KeyError> = Vec::new();
 
-        for (id_ver, muts_in_region) in grouped_mutations {
-            match self.kv_pessimistic_lock_single_region(
-                id_ver,
-                muts_in_region,
-                &primary_key,
-                start_ts,
-                lock_ttl,
-                for_update_ts,
-                wait_timeout,
-            ) {
-                Ok((results, key_errors)) => {
-                    all_results.extend(results);
-                    all_key_errors.extend(key_errors);
-                }
-                Err(e) => {
-                    error!(
-                        "Pessimistic lock for region {:?} failed with error: {:?}",
-                        id_ver, e
-                    );
-                    return Err(e);
+            for (id_ver, (muts_in_region, _)) in grouped_mutations {
+                match self.kv_pessimistic_lock_single_region(
+                    id_ver,
+                    muts_in_region,
+                    &primary_key,
+                    start_ts,
+                    lock_ttl,
+                    for_update_ts,
+                    wait_timeout,
+                ) {
+                    Ok((results, key_errors)) => {
+                        all_results.extend(results);
+                        all_key_errors.extend(key_errors);
+                    }
+                    Err(e) => {
+                        error!(
+                            "Pessimistic lock for region {:?} failed with error: {:?}",
+                            id_ver, e
+                        );
+                        if start.saturating_elapsed() >= timeout {
+                            return Err(e);
+                        } else {
+                            continue 'outer;
+                        }
+                    }
                 }
             }
-        }
 
-        Ok((all_results, all_key_errors))
+            return Ok((all_results, all_key_errors));
+        }
     }
 
     fn kv_pessimistic_lock_single_region(
@@ -2268,6 +2657,121 @@ impl ClusterClient {
             region_id, last_err
         );
         Err(last_err.unwrap_or_else(|| Error::Other(box_err!("pessimistic_lock timeout"))))
+    }
+
+    fn kv_txn_heartbeat(
+        &mut self,
+        primary_key: &Bytes,
+        start_ts: TimeStamp,
+        lock_ttl: u64,
+        is_txn_file: bool,
+    ) -> Result<()> {
+        let mut region_id = 0;
+
+        let mut last_err: Option<Error> = None;
+        let start_time = Instant::now();
+        let timeout = Duration::from_secs(15);
+
+        while start_time.saturating_elapsed() < timeout {
+            let region = self.get_region_by_key(primary_key);
+            region_id = region.id();
+
+            let ctx = self
+                .new_rpc_ctx(region_id, primary_key)
+                .filter(|x| x.get_region_epoch().get_version() == region.epoch.get_conf_ver());
+
+            // region epoch changed, retry.
+            if ctx.is_none() {
+                continue;
+            }
+            let ctx = ctx.unwrap();
+            let tag = Self::tag_from_ctx(&ctx);
+            let store_id = ctx.get_peer().get_store_id();
+            let kv_client = self.get_kv_client(store_id);
+
+            let mut req = kvrpcpb::TxnHeartBeatRequest::default();
+            req.set_context(ctx.clone());
+            req.set_primary_lock(primary_key.to_vec());
+            req.set_start_version(start_ts.into_inner());
+            req.set_advise_lock_ttl(lock_ttl);
+            req.set_is_txn_file(is_txn_file);
+
+            let result = kv_client.kv_txn_heart_beat(&req);
+
+            match result {
+                Ok(mut resp) => {
+                    if resp.has_region_error() {
+                        let region_err = resp.take_region_error();
+                        if self.handle_retryable_error(&tag, &region_err) {
+                            last_err = Some(Error::RegionError(region_err));
+                            continue;
+                        }
+                        if self.handle_region_epoch_not_match_or_not_found(&region_err) {
+                            continue;
+                        }
+                        return Err(Error::RegionError(region_err));
+                    }
+                    return Ok(());
+                }
+                Err(err) => {
+                    error!("{} pessimistic_lock grpc error: {:?}", tag, err);
+                    last_err = Some(err.into());
+                    self.update_cache_by_id(region_id, None);
+                    sleep(Duration::from_millis(100));
+                }
+            }
+        }
+        error!(
+            "{} txn_heartbeat timed out or failed: {:?}",
+            region_id, last_err
+        );
+        Err(last_err.unwrap_or_else(|| Error::Other(box_err!("pessimistic_lock timeout"))))
+    }
+
+    // Helper to assert lock properties
+    pub fn must_locked_with_properties(
+        &mut self,
+        key: &[u8],
+        primary_key: &[u8],
+        expected_start_ts: impl Into<TimeStamp>,
+        expected_lock_type: LockType,
+    ) -> kvrpcpb::MvccLock {
+        let expected_lock_type = match expected_lock_type {
+            LockType::Put => kvrpcpb::Op::Put,
+            LockType::Lock => kvrpcpb::Op::Lock,
+            LockType::Delete => kvrpcpb::Op::Del,
+            LockType::Pessimistic => kvrpcpb::Op::PessimisticLock,
+        };
+
+        let mut mvcc_info = self
+            .kv_get_mvcc_by_key(key)
+            .expect("kv_get_mvcc_by_key failed")
+            .expect("lock not found");
+        assert!(
+            mvcc_info.has_lock(),
+            "Key {:?} should be locked but is not",
+            key
+        );
+        let lock_info = mvcc_info.take_lock();
+        assert_eq!(
+            lock_info.get_primary(),
+            primary_key,
+            "Lock primary mismatch for key {:?}",
+            key
+        );
+        assert_eq!(
+            lock_info.get_start_ts(),
+            expected_start_ts.into().into_inner(),
+            "Lock start_ts mismatch for key {:?}",
+            key
+        );
+        assert_eq!(
+            lock_info.get_type(),
+            expected_lock_type,
+            "Lock type mismatch for key {:?}",
+            key
+        );
+        lock_info
     }
 }
 
@@ -2658,7 +3162,7 @@ impl ClusterTxnClient {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TxnWriteMethod {
     Normal,
     FileBased,
@@ -2668,6 +3172,8 @@ pub enum TxnWriteMethod {
 pub enum TxnMutations {
     Muts {
         muts: Vec<Mutation>,
+        // only used for pessimistic_txn.
+        pessimistic_actions: Vec<PrewriteRequestPessimisticAction>,
     },
     Chunks {
         primary: Bytes,
@@ -2686,15 +3192,25 @@ pub enum PrimaryFilter {
 impl TxnMutations {
     pub async fn build(
         muts: Vec<Mutation>,
+        mut pessimistic_actions: Vec<PrewriteRequestPessimisticAction>,
         write_method: TxnWriteMethod,
         txn_file_helper: Option<Arc<TxnFileHelper>>,
     ) -> Result<Self> {
+        if pessimistic_actions.is_empty() {
+            pessimistic_actions =
+                vec![PrewriteRequestPessimisticAction::SkipPessimisticCheck; muts.len()];
+        }
+        assert_eq!(muts.len(), pessimistic_actions.len());
+
         match write_method {
-            TxnWriteMethod::Normal => Ok(TxnMutations::Muts { muts }),
+            TxnWriteMethod::Normal => Ok(TxnMutations::Muts {
+                muts,
+                pessimistic_actions,
+            }),
             TxnWriteMethod::FileBased => {
                 let primary = muts.first().unwrap().key.clone();
                 let helper = txn_file_helper.unwrap();
-                let chunks = helper.build_txn_chunks(muts).await?;
+                let chunks = helper.build_txn_chunks(muts, pessimistic_actions).await?;
                 Ok(TxnMutations::Chunks {
                     primary,
                     chunks,
@@ -2706,26 +3222,29 @@ impl TxnMutations {
     }
 
     pub fn from_normal(muts: Vec<Mutation>) -> Self {
-        TxnMutations::Muts { muts }
+        TxnMutations::Muts {
+            muts,
+            pessimistic_actions: vec![],
+        }
     }
 
     pub fn primary(&self) -> Bytes {
         match self {
-            Self::Muts { muts } => muts.first().unwrap().key.clone(),
+            Self::Muts { muts, .. } => muts.first().unwrap().key.clone(),
             Self::Chunks { primary, .. } => primary.clone(),
         }
     }
 
     pub fn secondaries(&self) -> Vec<Bytes> {
         match self {
-            Self::Muts { muts } => muts.iter().skip(1).map(|m| m.key.clone()).collect(),
+            Self::Muts { muts, .. } => muts.iter().skip(1).map(|m| m.key.clone()).collect(),
             Self::Chunks { .. } => panic!("async commit for file based is not supported"),
         }
     }
 
     pub fn first(&self) -> Option<&Mutation> {
         match self {
-            Self::Muts { muts } => muts.first(),
+            Self::Muts { muts, .. } => muts.first(),
             Self::Chunks { .. } => None,
         }
     }
@@ -2736,16 +3255,32 @@ impl TxnMutations {
         primary_filter: PrimaryFilter,
     ) -> Result<Vec<(RegionIdVer, Self)>> {
         Ok(match self {
-            Self::Muts { muts } => {
-                let muts = match primary_filter {
-                    PrimaryFilter::All => muts.clone(),
-                    PrimaryFilter::PrimaryOnly => muts[..1].to_vec(),
-                    PrimaryFilter::Secondaries => muts[1..].to_vec(),
+            Self::Muts {
+                muts,
+                pessimistic_actions,
+            } => {
+                let mut actions = pessimistic_actions.clone();
+                if actions.is_empty() {
+                    actions =
+                        vec![PrewriteRequestPessimisticAction::SkipPessimisticCheck; muts.len()];
+                }
+                let (muts, actions) = match primary_filter {
+                    PrimaryFilter::All => (muts.clone(), actions),
+                    PrimaryFilter::PrimaryOnly => (muts[..1].to_vec(), actions[..1].to_vec()),
+                    PrimaryFilter::Secondaries => (muts[1..].to_vec(), actions[1..].to_vec()),
                 };
                 client
-                    .group_mutations_by_region(muts)
+                    .group_mutations_by_region(muts, actions)
                     .into_iter()
-                    .map(|(r, muts)| (r, TxnMutations::Muts { muts }))
+                    .map(|(r, (muts, pessimistic_actions))| {
+                        (
+                            r,
+                            TxnMutations::Muts {
+                                muts,
+                                pessimistic_actions,
+                            },
+                        )
+                    })
                     .collect()
             }
             Self::Chunks {
@@ -2840,12 +3375,16 @@ impl TxnMutations {
 
     pub fn set_prewrite_req(&self, req: &mut PrewriteRequest) {
         match self {
-            Self::Muts { muts } => {
+            Self::Muts {
+                muts,
+                pessimistic_actions,
+            } => {
                 let mutations = muts
                     .iter()
                     .map(|m| kvrpcpb::Mutation::from(m))
                     .collect::<Vec<_>>();
                 req.set_mutations(mutations.into());
+                req.pessimistic_actions = pessimistic_actions.clone();
             }
             Self::Chunks { chunks, .. } => {
                 let chunk_ids = chunks.iter().map(|c| c.chunk_id).collect::<Vec<_>>();
@@ -2854,9 +3393,18 @@ impl TxnMutations {
         }
     }
 
+    pub fn set_prewrite_req_with_skip_constraint_check(
+        &self,
+        req: &mut PrewriteRequest,
+        skip_constraint_check: bool,
+    ) {
+        self.set_prewrite_req(req);
+        req.set_skip_constraint_check(skip_constraint_check);
+    }
+
     pub fn set_commit_req(&self, req: &mut CommitRequest) {
         match self {
-            Self::Muts { muts } => {
+            Self::Muts { muts, .. } => {
                 let keys = muts.iter().map(|m| m.key.to_vec()).collect::<Vec<_>>();
                 req.set_keys(keys.into());
             }
@@ -2875,7 +3423,7 @@ impl TxnMutations {
 
     pub fn set_rollback_req(&self, req: &mut kvrpcpb::BatchRollbackRequest) {
         match self {
-            Self::Muts { muts } => {
+            Self::Muts { muts, .. } => {
                 let keys = muts.iter().map(|m| m.key.to_vec()).collect::<Vec<_>>();
                 req.set_keys(keys.into());
             }
@@ -2904,6 +3452,9 @@ pub struct Transaction {
     start_ts: TimeStamp,
     min_commit_ts: TimeStamp,
     async_commit: bool,
+    // txn file should switch the txn_heartbeat type after
+    // primary region prewrite finished.
+    primary_region_prewrite_finished: Arc<AtomicBool>,
 
     pd_client: Arc<dyn PdClient>,
 }

@@ -40,6 +40,7 @@ use crossbeam::utils::CachePadded;
 use engine_traits::{CF_DEFAULT, CF_LOCK, CF_WRITE};
 use futures::{StreamExt, compat::Future01CompatExt};
 use kvproto::{
+    deadlock::WaitForEntry,
     kvrpcpb::{self, CommandPri, Context, DiskFullOpt, ExtraOp},
     pdpb::QueryKind,
 };
@@ -51,7 +52,10 @@ use raftstore::{
     coprocessor::RegionInfoProvider,
     store::{FlowStatsReporter, TxnExt},
 };
-use resource_metering::{FutureExt, ResourceTagFactory};
+use resource_metering::{
+    FutureExt, ResourceTagFactory, record_logical_read_bytes, record_logical_write_bytes,
+    record_network_in_bytes,
+};
 use smallvec::{SmallVec, smallvec};
 use tikv_kv::{Modify, Snapshot, SnapshotExt, WriteData, WriteEvent};
 use tikv_util::{
@@ -67,7 +71,7 @@ use tracker::{
     GLOBAL_TRACKERS, TrackedFuture, TrackerToken, get_tls_trace_ctx, get_tls_tracker_token,
     set_tls_trace_ctx, set_tls_tracker_token,
 };
-use txn_types::TimeStamp;
+use txn_types::{Key, TimeStamp};
 
 use crate::{
     command_process_read, command_process_write,
@@ -353,6 +357,7 @@ struct SchedulerInner<L: LockManager> {
     in_memory_pessimistic_lock: Arc<AtomicBool>,
 
     enable_async_apply_prewrite: bool,
+    max_txn_file_locks_per_region: Arc<AtomicUsize>,
 
     pessimistic_lock_wake_up_delay_duration_ms: Arc<AtomicU64>,
 
@@ -544,8 +549,12 @@ impl<L: LockManager> SchedulerInner<L> {
         Ok(None)
     }
 
-    fn dump_wait_for_entries(&self, cb: waiter_manager::Callback) {
-        self.lock_mgr.dump_wait_for_entries(cb);
+    fn dump_wait_for_entries(
+        &self,
+        filter: Option<Box<dyn Fn(&WaitForEntry) -> bool + Send>>,
+        cb: waiter_manager::Callback,
+    ) {
+        self.lock_mgr.dump_wait_for_entries(filter, cb);
     }
 
     fn scale_pool_size(&self, pool_size: usize) {
@@ -577,6 +586,20 @@ pub struct Scheduler<E: Engine, L: LockManager> {
 unsafe impl<E: Engine, L: LockManager> Send for Scheduler<E, L> {}
 
 impl<E: Engine, L: LockManager> Scheduler<E, L> {
+    fn mark_txn_file_pessimistic_locks_deleted(
+        start_ts: TimeStamp,
+        pessimistic_locks: &mut raftstore::store::PeerPessimisticLocks,
+    ) -> Vec<Key> {
+        let mut removed_pessimistic_locks = vec![];
+        for (key, (lock, deleted)) in &mut *pessimistic_locks {
+            if lock.start_ts == start_ts && !*deleted {
+                removed_pessimistic_locks.push(key.clone());
+                *deleted = true;
+            }
+        }
+        removed_pessimistic_locks
+    }
+
     /// Creates a scheduler.
     pub(in crate::storage) fn new<R: FlowStatsReporter>(
         engine: E,
@@ -639,6 +662,9 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             pipelined_pessimistic_lock: dynamic_configs.pipelined_pessimistic_lock,
             in_memory_pessimistic_lock: dynamic_configs.in_memory_pessimistic_lock,
             enable_async_apply_prewrite: config.enable_async_apply_prewrite,
+            max_txn_file_locks_per_region: Arc::new(AtomicUsize::new(
+                config.max_txn_file_locks_per_region,
+            )),
             pessimistic_lock_wake_up_delay_duration_ms: dynamic_configs.wake_up_delay_duration_ms,
             flow_controller,
             resource_tag_factory,
@@ -659,12 +685,28 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         }
     }
 
-    pub fn dump_wait_for_entries(&self, cb: waiter_manager::Callback) {
-        self.inner.dump_wait_for_entries(cb);
+    pub fn dump_wait_for_entries(
+        &self,
+        filter: Option<Box<dyn Fn(&WaitForEntry) -> bool + Send>>,
+        cb: waiter_manager::Callback,
+    ) {
+        self.inner.dump_wait_for_entries(filter, cb);
     }
 
     pub fn scale_pool_size(&self, pool_size: usize) {
         self.inner.scale_pool_size(pool_size);
+    }
+
+    pub fn get_max_txn_file_locks_per_region(&self) -> usize {
+        self.inner
+            .max_txn_file_locks_per_region
+            .load(Ordering::Relaxed)
+    }
+
+    pub fn set_max_txn_file_locks_per_region(&self, limit: usize) {
+        self.inner
+            .max_txn_file_locks_per_region
+            .store(limit, Ordering::Relaxed);
     }
 
     pub(in crate::storage) fn run_cmd(&self, cmd: Command, callback: StorageCallback) {
@@ -1393,11 +1435,9 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                         async move {
                             let res = f.await;
                             if let Some(resumable_lock_wait_entry) = res {
-                                self2.schedule_awakened_pessimistic_locks(
-                                    None,
-                                    None,
-                                    smallvec![resumable_lock_wait_entry],
-                                );
+                                self2.schedule_awakened_pessimistic_locks(None, None, smallvec![
+                                    resumable_lock_wait_entry
+                                ]);
                             }
                         },
                         0,
@@ -1436,6 +1476,12 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         let resource_tag = self.inner.resource_tag_factory.new_tag(task.cmd.ctx());
         async {
             let tag = task.cmd.tag();
+            let is_resumed_pessimistic_lock = tag == CommandKind::acquire_pessimistic_lock_resumed;
+            // AcquirePessimisticLockResumed is an internal re-schedule after lock wait
+            // instead of a new RPC ingress. Reusing the original request size or
+            // command write_bytes here can double count and even misattribute
+            // network/logical-write usage, so keep those metrics disabled until the
+            // resumed path preserves per-request accounting context explicitly.
             fail_point!("scheduler_async_snapshot_finish");
             SCHED_STAGE_COUNTER_VEC.get(tag).process.inc();
 
@@ -1463,9 +1509,18 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             fail_point!("scheduler_process");
             let request_source = task.cmd.ctx().get_request_source().to_owned();
             let tracker_token = task.tracker;
+            if !is_resumed_pessimistic_lock {
+                GLOBAL_TRACKERS.with_tracker(task.tracker, |tracker| {
+                    record_network_in_bytes(tracker.metrics.grpc_req_size);
+                });
+            }
             if task.cmd.readonly() {
                 self.process_read(snapshot, task, &mut statistics).await;
+                record_logical_read_bytes(statistics.processed_size as u64);
             } else {
+                if !is_resumed_pessimistic_lock {
+                    record_logical_write_bytes(task.cmd.write_bytes() as u64);
+                }
                 self.process_write(snapshot, task, &mut statistics).await;
             };
             collect_request_source_scan_details(&request_source, tag.get_str(), &statistics);
@@ -1680,10 +1735,8 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                     // Probe hook for old_value testing (always compiled for test package)
                     if tikv_kv::PROBE_OLD_VALUES_IN_TEST.load(std::sync::atomic::Ordering::Relaxed)
                     {
-                        tikv_kv::populate_old_values_probe_cache(
-                            &to_be_write.extra.old_values,
-                            &[],
-                        );
+                        tikv_kv::populate_old_values_probe_cache(&to_be_write.extra.old_values, &[
+                        ]);
                     }
 
                     engine.schedule_txn_extra(to_be_write.extra);
@@ -1792,7 +1845,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                     // If there is a leader or region change, removing the locks is unnecessary.
                     if locks.term == term && locks.version == version && !locks.is_empty() =>
                 {
-                    to_be_write
+                    let mut removed_pessimistic_locks = to_be_write
                         .modifies
                         .iter()
                         .filter_map(|write| match write {
@@ -1806,7 +1859,19 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                             }
                             _ => None,
                         })
-                        .collect::<Vec<_>>()
+                        .collect::<Vec<_>>();
+                    if let Some(txn_file) = to_be_write.txn_file.as_ref()
+                        && txn_types::Lock::parse(txn_file.txn_file_ref.get_lock_val_prefix())
+                            .is_ok_and(|lock| !lock.for_update_ts.is_zero())
+                    {
+                        removed_pessimistic_locks.extend(
+                            Self::mark_txn_file_pessimistic_locks_deleted(
+                                txn_file.txn_file_ref.start_ts.into(),
+                                locks,
+                            ),
+                        );
+                    }
+                    removed_pessimistic_locks
                 }
                 _ => vec![],
             };
@@ -1853,10 +1918,8 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                     // Probe hook for old_value testing (always compiled for test package)
                     if tikv_kv::PROBE_OLD_VALUES_IN_TEST.load(std::sync::atomic::Ordering::Relaxed)
                     {
-                        tikv_kv::populate_old_values_probe_cache(
-                            &to_be_write.extra.old_values,
-                            &[],
-                        );
+                        tikv_kv::populate_old_values_probe_cache(&to_be_write.extra.old_values, &[
+                        ]);
                     }
                     e.async_write(
                         &ctx,
@@ -2184,10 +2247,30 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                 {
                     Ok(snapshot) => {
                         SCHED_STAGE_COUNTER_VEC.get(tag).snapshot_ok.inc();
-                        let start_ts = cmd.ts();
+                        let cmd_start_ts = cmd.ts();
+                        let snap = snapshot.get_kvengine_snap().unwrap();
+                        let max_txn_file_locks_per_region =
+                            sched.get_max_txn_file_locks_per_region();
+                        // reject txn-file prewrite request is the region has too many txn-file
+                        // locks.
+                        if matches!(&cmd, Command::Prewrite(_) | Command::PrewritePessimistic(_)) {
+                            let start_ts = match &cmd {
+                                Command::Prewrite(r) => r.start_ts,
+                                Command::PrewritePessimistic(r) => r.start_ts,
+                                _ => unreachable!(),
+                            };
+                            if let Some(err) = txn_file::reject_new_txn_file_prewrite_by_lock_limit(
+                                start_ts.into_inner(),
+                                region_id,
+                                snap.get_lock_txn_files(),
+                                max_txn_file_locks_per_region,
+                            ) {
+                                Self::finish_txn_file_cmd_with_err(cid, tag, callback, err);
+                                return;
+                            }
+                        }
                         let chunks_id = txn_file::command_chunks_to_load(&cmd);
                         if !chunks_id.is_empty() && !manager.all_chunks_exists(chunks_id) {
-                            let snap = snapshot.get_kvengine_snap().unwrap();
                             let encryption_key = snap.get_encryption_key();
                             let manager = manager.clone();
                             let chunks_id = chunks_id.to_vec();
@@ -2218,7 +2301,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                             tikv_util::set_current_region(region_id);
                             if let Err(err) = prepare_res.unwrap() {
                                 error!("txn file: prepare failed";
-                                    "start_ts" => start_ts,
+                                    "start_ts" => cmd_start_ts,
                                     "cid" => cid,
                                     "err" => ?err);
                                 Self::finish_txn_file_cmd_with_err(cid, tag, callback, err);
@@ -2226,11 +2309,16 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                             }
                         }
 
-                        let txn_file_cmd = match TxnFileCommand::try_from(cmd, snapshot, manager) {
+                        let txn_file_cmd = match TxnFileCommand::try_from(
+                            cmd,
+                            snapshot,
+                            manager,
+                            max_txn_file_locks_per_region,
+                        ) {
                             Ok(txn_file_cmd) => txn_file_cmd,
                             Err(err) => {
                                 error!("txn file: build cmd failed";
-                                    "start_ts" => start_ts,
+                                    "start_ts" => cmd_start_ts,
                                     "cid" => cid,
                                     "err" => ?err);
                                 Self::finish_txn_file_cmd_with_err(cid, tag, callback, err);

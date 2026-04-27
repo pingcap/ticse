@@ -21,8 +21,9 @@ use kvengine::{
 };
 use kvproto::{
     import_sstpb::SwitchMode,
+    kvrpcpb,
     metapb::{self, Region, RegionEpoch},
-    pdpb::CheckPolicy,
+    pdpb::{CheckPolicy, SplitReason},
     raft_cmdpb::{
         AdminCmdType, AdminRequest, CmdType, RaftCmdRequest, RaftCmdResponse, RaftRequestHeader,
         Request, StatusCmdType, StatusResponse,
@@ -34,18 +35,22 @@ use raft::{self, GetEntriesContext, Storage, eraftpb::MessageType};
 use raft_proto::eraftpb;
 use raftstore::store::{fsm::ChangeObserver, util};
 use tikv_util::{
-    box_err,
+    GLOBAL_SERVER_READINESS, box_err,
     codec::bytes::{decode_bytes, encode_bytes, encode_bytes_maybe_empty},
     debug, error, info, spawn_anonymous_thread_with,
     store::{find_peer, is_learner, region_on_same_stores},
     sys::thread::StdThreadBuildWrapper,
-    trace, warn,
-    worker::Scheduler,
+    trace, txn_debug, warn,
+    worker::{ScheduleError, Scheduler},
 };
+use trace_event::types::TraceContext;
 use tracker::GLOBAL_TRACKERS;
-use txn_types::{Key, WriteBatchFlags};
+use txn_types::{Key, TimeStamp, WriteBatchFlags};
 
-use super::{RequestInspector, SchemaTask, WorkerType};
+use super::{
+    CustomRaftLog, RequestInspector, ResolveScheduleCheck, ResolveScheduleOutcome,
+    ResolveTxnFileLocksTask, SchemaTask, StartupPeerState, WorkerType,
+};
 use crate::{
     DiscardReason, Error, MERGE_REGION_WITH_TXN_FILE_LOCKS_ERR_MSG, RaftStoreRouter, Result,
     store::{
@@ -60,6 +65,7 @@ use crate::{
         metrics::{
             INGEST_COMPACTION_PROPOSAL_FAILED_COUNTER, INGEST_TRIGGER_COMPACTION_COUNTER,
             INGEST_WAIT_COMPACTION_COUNTER, STORE_INGEST_CONVERT_TASK_STATUS,
+            TXN_FILE_ACTIVE_RESOLVE_SCHEDULE_TOTAL, record_txn_file_split_denied,
         },
         msg::Callback,
         notify_req_region_removed,
@@ -101,6 +107,7 @@ pub struct PeerFsm {
     pub(crate) peer: Peer,
     pub(crate) stopped: bool,
     pub(crate) ticker: Ticker,
+    pub(crate) startup_state: Arc<StartupPeerState>,
 }
 
 impl PeerFsm {
@@ -134,6 +141,7 @@ impl PeerFsm {
             peer,
             stopped: false,
             ticker: Ticker::new(cfg),
+            startup_state: Arc::new(StartupPeerState::default()),
         })
     }
 
@@ -166,6 +174,7 @@ impl PeerFsm {
             peer,
             stopped: false,
             ticker: Ticker::new(cfg),
+            startup_state: Arc::new(StartupPeerState::default()),
         })
     }
 
@@ -187,6 +196,20 @@ impl PeerFsm {
     #[inline]
     pub fn stop(&mut self) {
         self.stopped = true;
+    }
+
+    pub(crate) fn maybe_report_startup_connected(&self, ctx: &mut RaftContext) {
+        if GLOBAL_SERVER_READINESS
+            .startup_peer_activation_completed
+            .load(Ordering::Relaxed)
+            || !(self.peer.is_leader() || self.peer.leader_id() != raft::INVALID_ID)
+            || !self.startup_state.maybe_mark_connected()
+        {
+            return;
+        }
+        ctx.global
+            .router
+            .send_store(StoreMsg::PeerStartupConnected(self.region_id()));
     }
 }
 
@@ -247,7 +270,7 @@ impl<'a> PeerMsgHandler<'a> {
                             })
                         });
                     }
-                    self.propose_raft_command(cmd.request, cmd.callback, None);
+                    self.propose_raft_command(cmd.request, cmd.trace_ctx, cmd.callback, None);
                 }
                 PeerMsg::Tick => self.on_tick(),
                 PeerMsg::ApplyResult(res) => {
@@ -274,8 +297,10 @@ impl<'a> PeerMsgHandler<'a> {
                 PeerMsg::PrepareTxnFileResult {
                     entry_index,
                     peer_id,
+                    apply_generation,
+                    txn_file,
                 } => {
-                    self.on_prepared_txn_file(entry_index, peer_id);
+                    self.on_prepared_txn_file(entry_index, peer_id, apply_generation, txn_file);
                 }
                 PeerMsg::RaftlogFetched(fetched) => {
                     self.on_raft_log_fetched(fetched.context, fetched.logs);
@@ -381,6 +406,17 @@ impl<'a> PeerMsgHandler<'a> {
         self.ticker.schedule(PEER_TICK_MAINTENANCE);
         self.ticker.schedule(PEER_TICK_RAFT_LOG_GC);
         self.ticker.schedule(PEER_TICK_CHECK_LONG);
+        if GLOBAL_SERVER_READINESS
+            .startup_peer_activation_completed
+            .load(Ordering::Relaxed)
+            || !self.fsm.startup_state.is_managed()
+        {
+            return;
+        }
+        self.ctx
+            .global
+            .router
+            .send_store(StoreMsg::PeerStartupActivated(self.region_id()));
     }
 
     fn on_leader_callback(&mut self, cb: Callback) {
@@ -389,7 +425,7 @@ impl<'a> PeerMsgHandler<'a> {
             self.region().get_region_epoch().clone(),
             self.fsm.peer.peer.clone(),
         );
-        self.propose_raft_command(msg, cb, None);
+        self.propose_raft_command(msg, TraceContext::default(), cb, None);
     }
 
     fn on_capture_change(
@@ -422,6 +458,7 @@ impl<'a> PeerMsgHandler<'a> {
         let raft_router = self.ctx.global.router.clone();
         self.propose_raft_command(
             msg,
+            TraceContext::default(),
             Callback::read(Box::new(move |resp| {
                 // Return the error
                 if resp.response.get_header().has_error() {
@@ -723,7 +760,7 @@ impl<'a> PeerMsgHandler<'a> {
             self.destroy_regions_for_snapshot(regions_to_destroy);
         }
         if self.fsm.peer.any_new_peer_catch_up(from_peer_id) {
-            self.fsm.peer.heartbeat_pd(self.ctx);
+            self.fsm.peer.heartbeat_pd(self.ctx, true);
         }
         result
     }
@@ -1227,6 +1264,7 @@ impl<'a> PeerMsgHandler<'a> {
     pub(crate) fn propose_raft_command(
         &mut self,
         msg: RaftCmdRequest,
+        trace_ctx: TraceContext,
         cb: Callback,
         store_meta: Option<&mut StoreMeta>,
     ) {
@@ -1235,6 +1273,26 @@ impl<'a> PeerMsgHandler<'a> {
             return;
         }
         self.peer.last_active_time = tikv_util::time::Instant::now_coarse();
+
+        if let Callback::Write { .. } = &cb {
+            let tag = self.peer.tag();
+            let peer_id = self.fsm.peer_id();
+
+            txn_debug!(trace_ctx: trace_ctx.clone(), trace_event::types::Category::WriteDetails,
+                "PeerMsgHandler::propose_raft_command called";
+                "tag" => tag,
+                "peer_id" => peer_id,
+                "custom_req" => msg.custom_request
+                    .as_ref()
+                    .and_then(|r| {
+                        if r.data.is_empty() {
+                            None
+                        } else {
+                            Some(format!("{}", CustomRaftLog::new_from_data(&r.data)))
+                        }
+                    }).unwrap_or_default()
+            );
+        }
 
         // Waterfall metrics: record when this raft command finishes waiting and is
         // ready to be proposed.
@@ -1246,6 +1304,7 @@ impl<'a> PeerMsgHandler<'a> {
                 });
             }
         }
+
         match self.pre_propose_raft_command(&msg) {
             Ok(Some(resp)) => {
                 cb.invoke_with_response(resp);
@@ -1277,7 +1336,7 @@ impl<'a> PeerMsgHandler<'a> {
             return;
         }
         if !msg.get_requests().is_empty() && msg.get_requests()[0].has_ingest_sst() {
-            self.propose_ingest_sst(msg, cb);
+            self.propose_ingest_sst(msg, trace_ctx.clone(), cb);
             return;
         }
 
@@ -1290,13 +1349,13 @@ impl<'a> PeerMsgHandler<'a> {
         let mut resp = RaftCmdResponse::default();
         let term = self.fsm.peer.term();
         bind_term(&mut resp, term);
-        self.fsm.peer.propose(self.ctx, cb, msg, resp);
+        self.fsm.peer.propose(self.ctx, trace_ctx, cb, msg, resp);
 
         // TODO: add timeout, if the command is not applied after timeout,
         // we will call the callback with timeout error.
     }
 
-    fn propose_ingest_sst(&mut self, msg: RaftCmdRequest, cb: Callback) {
+    fn propose_ingest_sst(&mut self, msg: RaftCmdRequest, trace_ctx: TraceContext, cb: Callback) {
         // This is a ingest sst request, we need to redirect to worker thread and
         // convert it to cloud engine format.
         let importer = self.ctx.global.importer.clone();
@@ -1316,7 +1375,7 @@ impl<'a> PeerMsgHandler<'a> {
                     let mut custom_builder = CustomBuilder::new();
                     custom_builder.set_change_set(&cs);
                     cmd.set_custom_request(custom_builder.build());
-                    router.send_command(cmd, cb);
+                    router.send_command(cmd, trace_ctx, cb);
                 }
                 Err(e) => {
                     cb.invoke_with_response(new_error(e));
@@ -1382,7 +1441,7 @@ impl<'a> PeerMsgHandler<'a> {
                 "split_key" => log_wrappers::hex_encode(split_key.clone()),
             );
             // The split key comes from the bucket key, which is the encoded key.
-            self.schedule_ask_split(vec![split_key]);
+            self.schedule_ask_split(vec![split_key], "half_split", SplitReason::Admin);
         } else {
             warn!(
                 "no need to schedule, split key not found";
@@ -1393,17 +1452,22 @@ impl<'a> PeerMsgHandler<'a> {
     }
 
     fn on_split_region_check_tick(&mut self) -> bool /* should_split */ {
+        // Tests use this hook to observe ticker rescheduling independent of region
+        // state.
+        fail_point!("on_split_region_check_tick");
         self.ticker.schedule(PEER_TICK_SPLIT_CHECK);
         if let Some(shard) = self.ctx.global.engines.kv.get_shard(self.region_id()) {
             let estimated_size = shard.get_estimated_size();
             let estimated_entries = shard.get_estimated_entries();
             let estimated_kv_size = shard.get_estimated_kv_size();
+            let estimated_ia_kv_size = shard.get_estimated_ia_kv_size();
             let estimated_columnar_size = shard.get_estimated_columnar_size();
             let estimated_columnar_kv_size = shard.get_estimated_columnar_kv_size();
             // use 1 for empty size as 0 is for unknown size in PD.
             self.peer.peer_stat.approximate_size = cmp::max(estimated_size, 1);
             self.peer.peer_stat.approximate_keys = estimated_entries;
             self.peer.peer_stat.approximate_kv_size = estimated_kv_size;
+            self.peer.peer_stat.approximate_ia_kv_size = Some(estimated_ia_kv_size);
             self.peer.peer_stat.approximate_columnar_size = estimated_columnar_size;
             self.peer.peer_stat.approximate_columnar_kv_size = estimated_columnar_kv_size;
 
@@ -1435,7 +1499,11 @@ impl<'a> PeerMsgHandler<'a> {
             if self.fsm.peer.last_bucket_update_meta_sequence != shard.get_meta_sequence() {
                 // In case the region is under heavy write, we need to update the bucket more
                 // frequently than pd heartbeat.
-                self.fsm.peer.update_buckets(self.ctx);
+                // If the bucket is updated, we need to heartbeat pd to update region size in
+                // pd, otherwise.
+                if self.fsm.peer.update_buckets(self.ctx) {
+                    self.fsm.peer.heartbeat_pd(self.ctx, false);
+                }
             }
             let mut region_max_size = self.ctx.cfg.region_split_size.0 * 3 / 2;
             let mut region_max_entries = self.ctx.cfg.region_split_keys * 3 / 2;
@@ -1474,7 +1542,11 @@ impl<'a> PeerMsgHandler<'a> {
                         table_count,
                         region_max_size,
                     );
-                    self.schedule_ask_split(vec![Key::from_raw(k.chunk()).into_encoded()]);
+                    self.schedule_ask_split(
+                        vec![Key::from_raw(k.chunk()).into_encoded()],
+                        "auto_split",
+                        SplitReason::Size,
+                    );
                     return true;
                 }
             }
@@ -1497,11 +1569,19 @@ impl<'a> PeerMsgHandler<'a> {
                     cmp::max(peer_stat.approximate_size, region_split_size);
             }
 
-            peer_stat.approximate_kv_size = Self::calc_kv_size_for_storage_class(
-                peer_stat.approximate_kv_size,
-                shard.get_estimated_ia_kv_size(),
-                ia_kv_size_discount,
-            );
+            // `ia_kv_size_discount == 0.0` means "do not discount IA", so we keep the
+            // IA split for downstream standard/IA reporting. Any non-zero discount
+            // keeps the legacy discounted kv size behavior and drops the IA split so
+            // downstream reporting stays on the old single-bucket accounting path.
+            if ia_kv_size_discount != 0.0 {
+                let approximate_ia_kv_size = peer_stat.approximate_ia_kv_size.unwrap_or_default();
+                peer_stat.approximate_kv_size = Self::calc_kv_size_for_storage_class(
+                    peer_stat.approximate_kv_size,
+                    approximate_ia_kv_size,
+                    ia_kv_size_discount,
+                );
+                peer_stat.approximate_ia_kv_size = None;
+            }
         }
     }
 
@@ -1514,13 +1594,32 @@ impl<'a> PeerMsgHandler<'a> {
             + (estimated_ia_kv_size as f64 * ia_kv_size_discount) as u64
     }
 
-    fn schedule_ask_split(&mut self, split_keys: Vec<Vec<u8>>) {
+    fn schedule_ask_split(
+        &mut self,
+        split_keys: Vec<Vec<u8>>,
+        split_source: &'static str,
+        reason: SplitReason,
+    ) {
+        if let Some(shard_meta) = self.peer.get_store().shard_meta.as_ref() {
+            if shard_meta.has_txn_file_locks() {
+                record_txn_file_split_denied(
+                    "schedule_ask_split",
+                    shard_meta.txn_file_locks().len(),
+                );
+                warn!("{} skip ask split because txn file locks exist", self.peer.tag();
+                    "source" => split_source,
+                    "txn_file_locks" => %shard_meta.txn_file_locks(),
+                );
+                return;
+            }
+        }
         let task = PdTask::AskBatchSplit {
             region: self.region().clone(),
             split_keys,
             peer: self.peer.peer.clone(),
             right_derive: true,
             callback: Callback::None,
+            reason,
         };
         if let Err(e) = self.ctx.global.pd_scheduler.schedule(task) {
             error!(
@@ -1551,7 +1650,7 @@ impl<'a> PeerMsgHandler<'a> {
             return;
         }
         info!("region {} split by iterate", self.peer.tag());
-        self.schedule_ask_split(keys);
+        self.schedule_ask_split(keys, "auto_split", SplitReason::Size);
     }
 
     // For idle regions, we need tick to trigger switch mem-table and shrink
@@ -1559,7 +1658,9 @@ impl<'a> PeerMsgHandler<'a> {
     // the mem-table is and when the mem-table has been switched, so we don't
     // need to check anything, just send a message.
     fn on_maintenance_tick(&mut self) {
+        fail_point!("on_maintenance_tick");
         self.ticker.schedule(PEER_TICK_MAINTENANCE);
+        self.maybe_schedule_txn_file_lock_active_resolve();
         // We also send the message to follower to let follower do periodic maintenance
         // task.
         let region_id = self.region_id();
@@ -1603,6 +1704,7 @@ impl<'a> PeerMsgHandler<'a> {
             peer: self.peer.peer.clone(),
             right_derive: true,
             callback: cb,
+            reason: SplitReason::Size,
         };
         if let Err(e) = self.ctx.global.pd_scheduler.schedule(task) {
             error!(
@@ -1701,21 +1803,25 @@ impl<'a> PeerMsgHandler<'a> {
 
         if let Some(shard_meta) = self.peer.get_store().shard_meta.as_ref() {
             if shard_meta.has_txn_file_locks() {
-                info!("{} prepare split: txn file locks exist, retry later", tag;
+                record_txn_file_split_denied(
+                    "validate_split_region",
+                    shard_meta.txn_file_locks().len(),
+                );
+                warn!("{} prepare split: txn file locks exist, retry later", tag;
                     "txn_file_locks" => %shard_meta.txn_file_locks(),
                 );
                 let raw_key =
                     decode_bytes(&mut split_keys.first().unwrap().as_slice(), false).unwrap();
-                let key_errs = shard_meta
+                let lock_infos = shard_meta
                     .txn_file_locks()
-                    .get_key_errors(&raw_key)
+                    .get_lock_infos(&raw_key)
                     .map_err(|err| {
                         error!("{} validate_split_region: get txn file key errors failed", tag;
-                        "txn_file_locks" => ?shard_meta.txn_file_locks(),
-                        "err" => ?err);
+                            "txn_file_locks" => ?shard_meta.txn_file_locks(),
+                            "err" => ?err);
                         Error::Other(box_err!("get txn file key errors failed"))
                     })?;
-                return Err(Error::KeyErrors(key_errs));
+                return Err(Error::KeyErrors(lock_infos_to_key_errors(lock_infos)));
             }
         }
 
@@ -1752,7 +1858,7 @@ impl<'a> PeerMsgHandler<'a> {
         let mut custom_builder = CustomBuilder::new();
         custom_builder.set_change_set(&cs);
         cmd.set_custom_request(custom_builder.build());
-        self.propose_raft_command(cmd, callback, None);
+        self.propose_raft_command(cmd, TraceContext::default(), callback, None);
     }
 
     pub(crate) fn on_manual_major_compact(
@@ -1781,7 +1887,7 @@ impl<'a> PeerMsgHandler<'a> {
         let mut custom_builder = CustomBuilder::new();
         custom_builder.set_change_set(&cs);
         cmd.set_custom_request(custom_builder.build());
-        self.propose_raft_command(cmd, callback, None);
+        self.propose_raft_command(cmd, TraceContext::default(), callback, None);
     }
 
     fn on_force_switch_mem_table(&mut self, current_size: u64, callback: Callback) {
@@ -1794,7 +1900,7 @@ impl<'a> PeerMsgHandler<'a> {
         let mut builder = CustomBuilder::new();
         builder.set_switch_mem_table(current_size);
         req.set_custom_request(builder.build());
-        self.propose_raft_command(req, callback, None);
+        self.propose_raft_command(req, TraceContext::default(), callback, None);
     }
 
     pub(crate) fn on_update_schema_file(&mut self, schema_file: SchemaFile) {
@@ -2060,7 +2166,7 @@ impl<'a> PeerMsgHandler<'a> {
         let mut custom_builder = CustomBuilder::new();
         custom_builder.set_change_set(&cs);
         cmd.set_custom_request(custom_builder.build());
-        self.propose_raft_command(cmd, callback, None);
+        self.propose_raft_command(cmd, TraceContext::default(), callback, None);
     }
 
     /// Handle ingest that would go to L0 by triggering manual major compaction.
@@ -2138,6 +2244,7 @@ impl<'a> PeerMsgHandler<'a> {
         let tag = self.peer.tag();
         self.propose_raft_command(
             cmd,
+            TraceContext::default(),
             Callback::write(Box::new(move |resp| {
                 if resp.response.get_header().has_error() {
                     warn!(
@@ -2187,7 +2294,7 @@ impl<'a> PeerMsgHandler<'a> {
                 );
             }
         }));
-        self.propose_raft_command(cmd, cb, None);
+        self.propose_raft_command(cmd, TraceContext::default(), cb, None);
     }
 
     fn on_trigger_refresh_shard_states(&mut self) {
@@ -2201,6 +2308,7 @@ impl<'a> PeerMsgHandler<'a> {
     }
 
     fn on_pd_heartbeat_tick(&mut self) {
+        fail_point!("on_pd_heartbeat_tick");
         self.ticker.schedule(PEER_TICK_PD_HEARTBEAT);
         self.fsm.peer.check_peers();
         self.update_max_lag_metrics();
@@ -2208,7 +2316,7 @@ impl<'a> PeerMsgHandler<'a> {
         if !self.fsm.peer.is_leader() {
             return;
         }
-        self.fsm.peer.heartbeat_pd(self.ctx);
+        self.fsm.peer.heartbeat_pd(self.ctx, true);
     }
 
     fn on_generate_engine_change_set(&mut self, cs: kvenginepb::ChangeSet, cb: Callback) {
@@ -2243,7 +2351,7 @@ impl<'a> PeerMsgHandler<'a> {
                 cb.invoke_with_response(resp.response);
             }
         }));
-        self.propose_raft_command(req, propose_cb, None);
+        self.propose_raft_command(req, TraceContext::default(), propose_cb, None);
         self.ctx.raft_metrics.propose.change_set.inc();
     }
 
@@ -2364,7 +2472,13 @@ impl<'a> PeerMsgHandler<'a> {
         });
     }
 
-    pub(crate) fn on_prepared_txn_file(&mut self, entry_index: u64, peer_id: u64) {
+    pub(crate) fn on_prepared_txn_file(
+        &mut self,
+        entry_index: u64,
+        peer_id: u64,
+        apply_generation: u64,
+        txn_file: kvengine::table::TxnFile,
+    ) {
         // Ignore peer_msg from a stale peer.
         if peer_id != self.peer_id() {
             warn!(
@@ -2376,10 +2490,11 @@ impl<'a> PeerMsgHandler<'a> {
             );
             return;
         }
-        self.ctx
-            .apply_msgs
-            .msgs
-            .push(ApplyMsg::ResumeTxnFile(entry_index));
+        self.ctx.apply_msgs.msgs.push(ApplyMsg::ResumeTxnFile {
+            commit_index: entry_index,
+            apply_generation,
+            txn_file,
+        });
     }
 
     /// Handle completion of async raft log fetch, similar to raftstore's
@@ -2448,6 +2563,7 @@ impl<'a> PeerMsgHandler<'a> {
     }
 
     fn on_raft_log_gc_tick(&mut self) {
+        fail_point!("on_raft_log_gc_tick", |_| ());
         self.ticker.schedule(PEER_TICK_RAFT_LOG_GC);
         let region_id = self.region_id();
         let engines = &self.ctx.global.engines;
@@ -2639,6 +2755,7 @@ impl<'a> PeerMsgHandler<'a> {
     }
 
     fn on_check_long_tick(&mut self) {
+        fail_point!("on_check_long_tick");
         if self.fsm.peer.pending_remove {
             return;
         }
@@ -2891,7 +3008,11 @@ impl<'a> PeerMsgHandler<'a> {
         // proposal forwarding.
         self.ctx.global.router.send(
             target_id,
-            PeerMsg::RaftCommand(RaftCommand::new(request, Callback::None)),
+            PeerMsg::RaftCommand(RaftCommand::new(
+                request,
+                TraceContext::default(),
+                Callback::None,
+            )),
         );
         Ok(())
     }
@@ -2910,7 +3031,7 @@ impl<'a> PeerMsgHandler<'a> {
             request.set_admin_request(admin);
             request
         };
-        self.propose_raft_command(req, Callback::None, None);
+        self.propose_raft_command(req, TraceContext::default(), Callback::None, None);
     }
 
     pub(crate) fn on_check_merge(&mut self, store_meta: &mut StoreMeta) {
@@ -3053,7 +3174,7 @@ impl<'a> PeerMsgHandler<'a> {
         let mut custom_builder = CustomBuilder::new();
         custom_builder.set_change_set(&cs);
         cmd.set_custom_request(custom_builder.build());
-        self.propose_raft_command(cmd, callback, None);
+        self.propose_raft_command(cmd, TraceContext::default(), callback, None);
     }
 
     fn check_gc_tombstones(&self) {
@@ -3062,8 +3183,8 @@ impl<'a> PeerMsgHandler<'a> {
         }
         let kv = &self.ctx.global.engines.kv;
         if let Some(shard) = kv.get_shard(self.region_id()) {
-            let safe_ts = kv.get_keyspace_gc_safepoint_v2(shard.keyspace_id);
-            if shard.check_need_gc_tombstones(safe_ts, kv.opts.gc_lock_extra_cf) {
+            let gc_safe_point = kv.get_gc_safe_point(shard.keyspace_id).into_inner();
+            if shard.check_need_gc_tombstones(gc_safe_point, kv.opts.gc_lock_extra_cf) {
                 kv.trigger_compact(shard.id_ver());
             }
         }
@@ -3285,6 +3406,177 @@ impl std::fmt::Display for MsgDebug<'_> {
             msg.get_entries().len(),
         )
     }
+}
+
+// For active resolve txn file locks.
+impl PeerMsgHandler<'_> {
+    #[inline]
+    fn record_txn_file_active_resolve_schedule(result: &'static str) {
+        TXN_FILE_ACTIVE_RESOLVE_SCHEDULE_TOTAL
+            .with_label_values(&[result])
+            .inc();
+    }
+
+    #[inline]
+    fn txn_file_lock_age_ms(lock_version: u64, physical_now: u64) -> u64 {
+        physical_now.saturating_sub(TimeStamp::new(lock_version).physical())
+    }
+
+    #[inline]
+    fn txn_file_lock_active_resolve_threshold_ms(&self) -> Option<u64> {
+        let cfg = &self.ctx.cfg.txn_file_lock_active_resolve;
+        let threshold_ms = cfg.threshold.as_millis();
+        (threshold_ms != 0).then_some(threshold_ms)
+    }
+
+    fn txn_file_lock_active_resolve_ready(&self) -> bool {
+        let tag = self.peer.tag();
+        let region_id = self.region_id();
+        match self
+            .ctx
+            .global
+            .txn_file_lock_resolve_scheduler
+            .check(region_id)
+        {
+            ResolveScheduleCheck::Ready => true,
+            ResolveScheduleCheck::Inflight => {
+                Self::record_txn_file_active_resolve_schedule("deduped");
+                debug!("{} active resolve txn file locks already in flight", tag);
+                false
+            }
+        }
+    }
+
+    fn schedule_txn_file_lock_resolve_task(&self, locks: Vec<kvrpcpb::LockInfo>) {
+        debug_assert!(!locks.is_empty());
+        let tag = self.peer.tag();
+        let region_id = self.region_id();
+        let lock_count = locks.len();
+        let physical_now = TimeStamp::physical_now();
+        let mut min_age_ms = u64::MAX;
+        let mut max_age_ms = 0;
+        for lock in &locks {
+            let age_ms = Self::txn_file_lock_age_ms(lock.get_lock_version(), physical_now);
+            min_age_ms = min_age_ms.min(age_ms);
+            max_age_ms = max_age_ms.max(age_ms);
+        }
+        let task = ResolveTxnFileLocksTask {
+            tag,
+            region_id,
+            locks,
+        };
+        match self
+            .ctx
+            .global
+            .txn_file_lock_resolve_scheduler
+            .schedule(task)
+        {
+            Ok(ResolveScheduleOutcome::Scheduled) => {
+                Self::record_txn_file_active_resolve_schedule("scheduled");
+                info!("{} active resolve txn file locks scheduled", tag;
+                    "eligible_locks" => lock_count,
+                    "min_age_ms" => min_age_ms,
+                    "max_age_ms" => max_age_ms,
+                );
+            }
+            Ok(ResolveScheduleOutcome::Deduped) => {
+                Self::record_txn_file_active_resolve_schedule("deduped");
+                debug!("{} active resolve txn file locks deduped", tag;
+                    "eligible_locks" => lock_count,
+                );
+            }
+            Ok(ResolveScheduleOutcome::Empty) => {
+                debug_assert!(false, "txn file active resolve scheduled with empty locks");
+            }
+            Err(ScheduleError::Full(_task)) => {
+                Self::record_txn_file_active_resolve_schedule("full");
+                warn!("{} active resolve txn file locks worker is full", tag;
+                    "eligible_locks" => lock_count,
+                );
+            }
+            Err(ScheduleError::Stopped(_task)) => {
+                Self::record_txn_file_active_resolve_schedule("stopped");
+                warn!("{} active resolve txn file locks worker is stopped", tag;
+                    "eligible_locks" => lock_count,
+                );
+            }
+        }
+    }
+
+    fn maybe_schedule_txn_file_lock_active_resolve(&self) {
+        if !self.fsm.peer.is_leader() {
+            return;
+        }
+        if self
+            .ctx
+            .global
+            .engines
+            .kv
+            .get_shard(self.region_id())
+            .is_none()
+        {
+            return;
+        }
+        let Some(shard_meta) = self.peer.get_store().shard_meta.as_ref() else {
+            return;
+        };
+        let Some(threshold_ms) = self.txn_file_lock_active_resolve_threshold_ms() else {
+            return;
+        };
+        let txn_file_locks = shard_meta.txn_file_locks();
+        if txn_file_locks.is_empty() {
+            return;
+        }
+        let tag = self.peer.tag();
+        let region_id = self.region_id();
+        if !self.txn_file_lock_active_resolve_ready() {
+            return;
+        }
+
+        let physical_now = TimeStamp::physical_now();
+        let mut eligible_start_tss = Vec::with_capacity(txn_file_locks.len());
+        for start_ts in txn_file_locks.get_locks().keys() {
+            if Self::txn_file_lock_age_ms(*start_ts, physical_now) >= threshold_ms {
+                eligible_start_tss.push(*start_ts);
+            }
+        }
+        if eligible_start_tss.is_empty() {
+            Self::record_txn_file_active_resolve_schedule("no_eligible_lock");
+            debug!("{} active resolve txn file locks found no eligible locks", tag;
+                "region_id" => region_id,
+                "threshold_ms" => threshold_ms,
+                "current_locks" => txn_file_locks.len(),
+            );
+            return;
+        }
+
+        let raw_probe_key = _util::raw_start_key(self.peer.get_preprocessed_region());
+        let eligible_locks =
+            match txn_file_locks.get_lock_infos_by_start_tss(&raw_probe_key, eligible_start_tss) {
+                Ok(lock_infos) => lock_infos,
+                Err(err) => {
+                    Self::record_txn_file_active_resolve_schedule("parse_error");
+                    error!("{} active resolve txn file locks failed to reconstruct lock infos", tag;
+                        "region_id" => region_id,
+                        "txn_file_locks" => ?txn_file_locks,
+                        "err" => ?err,
+                    );
+                    return;
+                }
+            };
+
+        self.schedule_txn_file_lock_resolve_task(eligible_locks);
+    }
+}
+
+fn lock_infos_to_key_errors(lock_infos: Vec<kvrpcpb::LockInfo>) -> Vec<kvrpcpb::KeyError> {
+    let mut key_errors = Vec::with_capacity(lock_infos.len());
+    for lock_info in lock_infos {
+        let mut key_error = kvrpcpb::KeyError::default();
+        key_error.set_locked(lock_info);
+        key_errors.push(key_error);
+    }
+    key_errors
 }
 
 #[cfg(test)]

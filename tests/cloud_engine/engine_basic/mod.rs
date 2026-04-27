@@ -1,6 +1,8 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
 
 mod test_blob_store;
+mod test_engine_seek_region;
+mod test_engine_snapshot;
 mod test_remote_coprocessor;
 mod test_stats;
 mod test_store;
@@ -23,7 +25,6 @@ use test_cloud_server::{
     must_wait, try_wait,
     util::Mutation,
 };
-use test_util::init_log_for_test;
 use tikv::storage::{Scanner, mvcc::CloudReader, txn::CloudStoreScanner};
 use tikv_util::{codec::bytes::encode_bytes, config::ReadableSize};
 use txn_types::{Key, TsSet};
@@ -32,7 +33,6 @@ use crate::alloc_node_id;
 
 #[test]
 fn test_engine_auto_switch() {
-    test_util::init_log_for_test();
     let node_id = alloc_node_id();
     let mut cluster = ServerCluster::new(vec![node_id], |_, conf| {
         conf.rocksdb.writecf.write_buffer_size = ReadableSize::kb(256);
@@ -58,7 +58,6 @@ fn i_to_val(i: usize) -> Vec<u8> {
 
 #[test]
 fn test_split_by_key() {
-    test_util::init_log_for_test();
     let node_id = alloc_node_id();
     let mut cluster = ServerCluster::new(vec![node_id], |_, conf| {
         conf.coprocessor.region_split_keys = Some(3);
@@ -78,7 +77,6 @@ fn test_split_by_key() {
 
 #[test]
 fn test_split_whole_keyspace() {
-    test_util::init_log_for_test();
     let node_id = alloc_node_id();
     let mut cluster = ServerCluster::new(vec![node_id], |_, _| {});
     let mut client = cluster.new_client();
@@ -101,7 +99,6 @@ fn test_split_whole_keyspace() {
 
 #[test]
 fn test_remove_and_add_peer() {
-    test_util::init_log_for_test();
     let node_ids = vec![alloc_node_id(), alloc_node_id(), alloc_node_id()];
     let mut cluster = ServerCluster::new(node_ids.clone(), |_, _| {});
     cluster.wait_region_replicated(&[], 3);
@@ -131,7 +128,6 @@ fn test_remove_and_add_peer() {
 
 #[test]
 fn test_increasing_put_and_split() {
-    test_util::init_log_for_test();
     let node_id = alloc_node_id();
     let mut cluster = ServerCluster::new(vec![node_id], |_, _| {});
     let mut client = cluster.new_client();
@@ -149,7 +145,6 @@ fn test_increasing_put_and_split() {
 
 #[test]
 fn test_cloud_reader_scan_write_for_key() {
-    test_util::init_log_for_test();
     let node_id = alloc_node_id();
     let cluster = ServerCluster::new(vec![node_id], |_, _| {});
     let mut client = cluster.new_client();
@@ -248,7 +243,6 @@ fn test_cloud_reader_scan_write_for_key() {
 
 #[test]
 fn test_cloud_store_reverse_scan() {
-    test_util::init_log_for_test();
     let node_id = alloc_node_id();
     let cluster = ServerCluster::new(vec![node_id], |_, _| {});
     let mut client = cluster.new_client();
@@ -287,7 +281,6 @@ fn test_cloud_store_reverse_scan() {
 
 #[test]
 fn test_cloud_store_scan_processed_keys_counts_returned_keys_only() {
-    test_util::init_log_for_test();
     let node_id = alloc_node_id();
     let mut cluster = ServerCluster::new(vec![node_id], |_, _| {});
     let mut client = cluster.new_client();
@@ -365,7 +358,6 @@ fn test_cloud_store_scan_processed_keys_counts_returned_keys_only() {
 
 #[test]
 fn test_snap_marshal() {
-    init_log_for_test();
     let node_id = alloc_node_id();
     let mut cluster = ServerCluster::new(vec![node_id], |_, _| {});
     let mut client = cluster.new_client();
@@ -405,7 +397,6 @@ fn test_snap_marshal() {
 
 #[test]
 fn test_apply_observer() {
-    init_log_for_test();
     let node_id = alloc_node_id();
     let cluster = ServerCluster::new(vec![node_id], |_, conf| {
         conf.rocksdb.writecf.write_buffer_size = ReadableSize::mb(1);
@@ -424,6 +415,7 @@ fn test_apply_observer() {
         &shard_cs,
         kvengine.opts.clone(),
         &kvengine.get_master_key(),
+        kvengine.get_encryption_key_manager(),
     ));
     for i in 0..10 {
         let start = i * 10;
@@ -463,7 +455,6 @@ fn test_apply_observer() {
 
 #[test]
 fn test_cloud_store_reset_range() {
-    test_util::init_log_for_test();
     let node_id = alloc_node_id();
     let cluster = ServerCluster::new(vec![node_id], |_, _| {});
     let mut client = cluster.new_client();

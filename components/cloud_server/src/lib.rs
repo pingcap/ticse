@@ -33,6 +33,7 @@ mod resolve;
 pub mod status_server;
 mod tikv_server;
 mod transport;
+mod txn_file_lock_resolver;
 
 pub use status_server::{
     RestoreShardResponse, StatusServer, TrackWalProgressRequest, TruncateTsConfig,

@@ -454,7 +454,7 @@ pub(crate) fn generate_update_conf_fn<'a>(
         conf.enable_ia();
 
         conf.storage.flow_control.enable = true;
-        conf.storage.flow_control.min_region_speed_limit = ReadableSize(16);
+        conf.storage.flow_control.min_region_speed_limit = ReadableSize::kb(16);
         conf.storage.flow_control.max_region_speed_limit = ReadableSize::mb(1);
         conf.storage.scheduler_worker_pool_size = cpu_cores as usize;
         conf.storage.check_backup_ts = switches.txn_check_backup_ts;
@@ -1151,7 +1151,8 @@ impl Switches {
         let rep_log_level = env_param("REP_LOG_LEVEL", "info".to_string());
         let rep_resolve_locks_fp_ratio =
             env_param("REP_RESOLVE_LOCKS_FP_RATIO", 0.05f64).clamp(0.0, 1.0);
-        let rep_lazy_load_shards = rng.gen_bool(0.5);
+        let rep_lazy_load_shards =
+            rng.gen_bool(env_param("REP_LAZY_LOAD_SHARDS_RATIO", 0.5f64).clamp(0.0, 1.0));
         Self {
             remote_cop_min_block_size,
             columnar_switch_on,
