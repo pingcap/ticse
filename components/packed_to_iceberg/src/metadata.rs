@@ -391,11 +391,12 @@ fn build_iceberg_data_file_descriptor(
         })
 }
 
+/// Default row bound for one streamed Parquet data file in the packed publish
+/// path. It keeps real TPCC-sized shards from becoming single giant payloads.
+pub(crate) const INITIAL_DATA_FILE_ROW_LIMIT: usize = 500_000;
+
 fn export_columns_are_empty(columns: &ExportColumns) -> bool {
-    match columns.columns.first() {
-        Some(column) => column.values.is_empty(),
-        None => true,
-    }
+    columns.is_empty()
 }
 
 impl PackedExportContext {
@@ -406,7 +407,7 @@ impl PackedExportContext {
     ) -> Result<IcebergMetadataFileFacts> {
         let schema_batch = table
             .build_iceberg_table_batch(table.empty_export_columns()?)?
-            .with_fresh_field_ids()?;
+            .into_fresh_field_ids()?;
         let table_location = self.object_location(&table_object_key)?;
         let table_root = IcebergTableLocation::new(table_location.clone());
         let descriptors = self
@@ -529,22 +530,18 @@ impl PackedExportContext {
     ) -> Result<Vec<IcebergSpecDataFile>> {
         let range = TableRowKeyRange::new(self.keyspace_id(), table.table_info.id);
         let shard_ranges = self.shard_scan_ranges(&range);
-        let batch_count = shard_ranges.len().max(1);
-        let mut descriptors = Vec::with_capacity(batch_count);
-        for (batch_idx, shard_range) in shard_ranges.iter().enumerate() {
-            let columns = self.scan_table_columns_in_range(table, shard_range).await?;
-            if export_columns_are_empty(&columns) {
-                continue;
-            }
-            let batch = table
-                .build_iceberg_table_batch(columns)?
-                .with_fresh_field_ids()?;
-            schema_batch.validate_same_publish_table(&batch)?;
-            schema_batch.validate_same_publish_schema(&batch)?;
-            descriptors.push(
-                self.write_initial_batch_data_file(table_root, batch_idx, batch_count, &batch)
-                    .await?,
-            );
+        let mut descriptors = Vec::with_capacity(shard_ranges.len().max(1));
+        let mut part_idx = 0;
+        for shard_range in &shard_ranges {
+            self.write_initial_shard_range_data_files(
+                table,
+                table_root,
+                schema_batch,
+                shard_range,
+                &mut part_idx,
+                &mut descriptors,
+            )
+            .await?;
         }
         if descriptors.is_empty() {
             descriptors.push(
@@ -555,6 +552,39 @@ impl PackedExportContext {
         Ok(descriptors)
     }
 
+    async fn write_initial_shard_range_data_files(
+        &mut self,
+        table: &ResolvedExportTable,
+        table_root: &IcebergTableLocation,
+        schema_batch: &IcebergColumnBatch,
+        shard_range: &TableRowKeyRange,
+        part_idx: &mut usize,
+        descriptors: &mut Vec<IcebergSpecDataFile>,
+    ) -> Result<()> {
+        let mut next_start = Some(shard_range.start().to_vec());
+        while let Some(start) = next_start {
+            let range = TableRowKeyRange::from_bounds(start, shard_range.end().to_vec());
+            let chunk = self
+                .scan_table_column_chunk_in_range(table, &range, INITIAL_DATA_FILE_ROW_LIMIT)
+                .await?;
+            if export_columns_are_empty(&chunk.columns) {
+                break;
+            }
+            let batch = table
+                .build_iceberg_table_batch(chunk.columns)?
+                .into_fresh_field_ids()?;
+            schema_batch.validate_same_publish_table(&batch)?;
+            schema_batch.validate_same_publish_schema(&batch)?;
+            descriptors.push(
+                self.write_initial_data_file_part(table_root, *part_idx, &batch)
+                    .await?,
+            );
+            *part_idx += 1;
+            next_start = chunk.next_start;
+        }
+        Ok(())
+    }
+
     async fn write_initial_batch_data_file(
         &mut self,
         table_root: &IcebergTableLocation,
@@ -563,6 +593,24 @@ impl PackedExportContext {
         batch: &IcebergColumnBatch,
     ) -> Result<IcebergSpecDataFile> {
         let data_location = table_root.initial_data_location_for_batch(batch_idx, batch_count);
+        self.write_initial_data_file_at(data_location, batch).await
+    }
+
+    async fn write_initial_data_file_part(
+        &mut self,
+        table_root: &IcebergTableLocation,
+        part_idx: usize,
+        batch: &IcebergColumnBatch,
+    ) -> Result<IcebergSpecDataFile> {
+        let data_location = table_root.initial_data_location_for_part(part_idx);
+        self.write_initial_data_file_at(data_location, batch).await
+    }
+
+    async fn write_initial_data_file_at(
+        &mut self,
+        data_location: ObjectLocation,
+        batch: &IcebergColumnBatch,
+    ) -> Result<IcebergSpecDataFile> {
         let parquet = batch.encode_parquet_bytes()?;
         let parquet_facts = self
             .write_parquet_object(&parquet, data_location.key())
@@ -951,6 +999,13 @@ impl IcebergTableLocation {
             format!("00000-{batch_idx:05}-{}.parquet", Uuid::new_v4())
         };
         self.child_location("data", &file_name)
+    }
+
+    fn initial_data_location_for_part(&self, part_idx: usize) -> ObjectLocation {
+        self.child_location(
+            "data",
+            &format!("00000-{part_idx:05}-{}.parquet", Uuid::new_v4()),
+        )
     }
 
     fn initial_metadata_location(&self) -> ObjectLocation {

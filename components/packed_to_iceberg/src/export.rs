@@ -125,24 +125,11 @@ impl ResolvedExportTable {
         row_schema: ExportRowSchema,
         pairs: Vec<(Vec<u8>, Vec<u8>)>,
     ) -> Result<ExportColumns> {
-        let mut columns = row_schema
-            .columns
-            .iter()
-            .cloned()
-            .map(|info| ExportColumn {
-                info,
-                values: Vec::with_capacity(pairs.len()),
-            })
-            .collect::<Vec<_>>();
+        let mut columns = ExportColumns::from_schema_with_capacity(&row_schema, pairs.len());
         for (key, value) in pairs {
-            let (_, inner_key) = ApiV2::strip_keyspace(&key)
-                .with_context("failed to strip keyspace prefix from row key")?;
-            let row = row_schema.decode_record_key_value(inner_key, &value)?;
-            for (column, value) in columns.iter_mut().zip(row) {
-                column.values.push(value);
-            }
+            columns.push_visible_key_value(&row_schema, &key, &value)?;
         }
-        Ok(ExportColumns { columns })
+        Ok(columns)
     }
 }
 
@@ -150,6 +137,61 @@ impl ResolvedExportTable {
 #[derive(Clone, Debug)]
 pub struct ExportColumns {
     pub columns: Vec<ExportColumn>,
+}
+
+impl ExportColumns {
+    pub(crate) fn from_schema_with_capacity(
+        row_schema: &ExportRowSchema,
+        row_capacity: usize,
+    ) -> Self {
+        Self {
+            columns: row_schema
+                .columns
+                .iter()
+                .cloned()
+                .map(|info| ExportColumn {
+                    info,
+                    values: Vec::with_capacity(row_capacity),
+                })
+                .collect(),
+        }
+    }
+
+    pub(crate) fn push_visible_key_value(
+        &mut self,
+        row_schema: &ExportRowSchema,
+        key: &[u8],
+        value: &[u8],
+    ) -> Result<()> {
+        let (_, inner_key) = ApiV2::strip_keyspace(key)
+            .with_context("failed to strip keyspace prefix from row key")?;
+        self.push_row(row_schema.decode_record_key_value(inner_key, value)?)
+    }
+
+    fn push_row(&mut self, row: Vec<Datum>) -> Result<()> {
+        if row.len() != self.columns.len() {
+            return Err(ErrorKind::RawMessage(
+                format_args!(
+                    "decoded row has {} values but export batch has {} columns",
+                    row.len(),
+                    self.columns.len()
+                )
+                .to_string(),
+            )
+            .into());
+        }
+        for (column, value) in self.columns.iter_mut().zip(row) {
+            column.values.push(value);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        match self.columns.first() {
+            Some(column) => column.values.is_empty(),
+            None => true,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -197,26 +239,33 @@ impl IcebergColumnBatch {
     /// Callers that need Parquet bytes and new-table metadata to agree should
     /// run this once, then reuse the returned batch for both paths.
     pub fn with_fresh_field_ids(&self) -> Result<Self> {
-        Ok(Self {
-            database_name: self.database_name.clone(),
-            table_name: self.table_name.clone(),
-            columns: self
-                .columns
-                .iter()
-                .enumerate()
-                .map(|(field_idx, column)| {
-                    Ok(IcebergColumn {
-                        field: IcebergSpecNestedField {
-                            id: i32::try_from(field_idx + 1).with_context(format_args!(
-                                "too many iceberg fields in {}.{} to assign fresh ids",
-                                self.database_name, self.table_name
-                            ))?,
-                            ..column.field.clone()
-                        },
-                        values: column.values.clone(),
-                    })
+        self.clone().into_fresh_field_ids()
+    }
+
+    pub(crate) fn into_fresh_field_ids(self) -> Result<Self> {
+        let database_name = self.database_name;
+        let table_name = self.table_name;
+        let table_label = format!("{database_name}.{table_name}");
+        let columns = self
+            .columns
+            .into_iter()
+            .enumerate()
+            .map(|(field_idx, column)| {
+                Ok(IcebergColumn {
+                    field: IcebergSpecNestedField {
+                        id: i32::try_from(field_idx + 1).with_context(format_args!(
+                            "too many iceberg fields in {table_label} to assign fresh ids"
+                        ))?,
+                        ..column.field
+                    },
+                    values: column.values,
                 })
-                .collect::<Result<Vec<_>>>()?,
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Self {
+            database_name,
+            table_name,
+            columns,
         })
     }
 }

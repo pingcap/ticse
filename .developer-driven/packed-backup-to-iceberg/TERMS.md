@@ -87,3 +87,6 @@ Parquet Type Conversion Error
 
 Shard-Streaming Publish
 `PackedExportContext::publish_initial_table` 所行之 table publish 术：按 shard range 逐段 scan、逐段写 Parquet，仅留 Iceberg data-file descriptor 以成 manifest / metadata；不再先蓄全 table 之 `IcebergColumnBatch` 于 memory。
+
+Row-Chunked Publish
+于单个 shard range 内再以 row limit 分段；每段至多若干行，独成一份 Parquet data file。其义在使 `test.customer` 等大表不复以单 shard 化为巨型 Parquet payload，并使 playground 可见 max file rows / bytes。

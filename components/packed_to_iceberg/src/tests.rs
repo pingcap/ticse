@@ -736,6 +736,8 @@ struct PlaygroundTpccTableExportReport {
     parquet_files: usize,
     row_count: u64,
     parquet_bytes: u64,
+    max_parquet_file_rows: u64,
+    max_parquet_file_bytes: u64,
     elapsed: Duration,
     metadata_location: String,
 }
@@ -805,6 +807,20 @@ fn publish_playground_tpcc_table(
         .iter()
         .map(|entry| entry.file_size_in_bytes())
         .sum();
+    let max_parquet_file_rows = published
+        .manifest
+        .entries()
+        .iter()
+        .map(|entry| entry.record_count())
+        .max()
+        .unwrap_or(0);
+    let max_parquet_file_bytes = published
+        .manifest
+        .entries()
+        .iter()
+        .map(|entry| entry.file_size_in_bytes())
+        .max()
+        .unwrap_or(0);
 
     PlaygroundTpccTableExportReport {
         table_name: format!("{}.{}", table.database_name, table.table_info.name.o),
@@ -812,6 +828,8 @@ fn publish_playground_tpcc_table(
         parquet_files,
         row_count,
         parquet_bytes,
+        max_parquet_file_rows,
+        max_parquet_file_bytes,
         elapsed: started.elapsed(),
         metadata_location,
     }
@@ -819,12 +837,14 @@ fn publish_playground_tpcc_table(
 
 fn print_playground_tpcc_table_report(report: &PlaygroundTpccTableExportReport) {
     eprintln!(
-        "Playground table={} shards={} parquet_files={} rows={} parquet_bytes={} elapsed_seconds={:.3} metadata={}",
+        "Playground table={} shards={} parquet_files={} rows={} parquet_bytes={} max_file_rows={} max_file_bytes={} elapsed_seconds={:.3} metadata={}",
         report.table_name,
         report.shard_count,
         report.parquet_files,
         report.row_count,
         report.parquet_bytes,
+        report.max_parquet_file_rows,
+        report.max_parquet_file_bytes,
         report.elapsed.as_secs_f64(),
         report.metadata_location,
     );
@@ -2902,6 +2922,45 @@ fn playground_build_shard_batched_iceberg_table_batches_from_real_packed_backup(
         "expected non-empty shard batches for {}.{}",
         table.database_name,
         table.table_info.name.o,
+    );
+}
+
+#[test]
+#[ignore = "requires local MinIO real packed backup and writes the TPCC customer table"]
+#[allow(non_snake_case)]
+fn Playground_export_real_tpcc300_customer_to_parquet_with_chunk_report() {
+    test_util::init_log_for_test();
+
+    let dfs = real_packed_meta_dfs();
+    let packed =
+        get_packed_backup_meta_by_object_key(dfs.as_ref(), &real_packed_meta_object_key()).unwrap();
+    let mut ctx =
+        PackedExportContext::from_packed_backup(&packed, dfs.clone(), MasterKey::new(&[7u8; 32]));
+    let dbs = block_on(ctx.load_schema()).unwrap();
+    let target = real_tpcc_business_table_targets(&dbs)
+        .into_iter()
+        .find(|target| target.table.eq_ignore_ascii_case("customer"))
+        .expect("real TPCC300 backup should expose test.customer");
+    let table = block_on(ctx.load_resolved_export_tables(&[target]))
+        .unwrap()
+        .remove(0);
+    let warehouse_root = format!(
+        "tmp/packed-to-iceberg-playground/customer-chunks/{}/{}",
+        packed.keyspace_id,
+        Uuid::new_v4()
+    );
+
+    let report = publish_playground_tpcc_table(dfs.as_ref(), &mut ctx, &table, &warehouse_root);
+    print_playground_tpcc_table_report(&report);
+
+    assert!(report.table_name.eq_ignore_ascii_case("test.customer"));
+    assert_eq!(report.row_count, 9_000_000);
+    assert!(report.parquet_files > report.shard_count);
+    assert!(
+        report.max_parquet_file_rows <= crate::metadata::INITIAL_DATA_FILE_ROW_LIMIT as u64,
+        "customer max parquet rows {} exceeded row limit {}",
+        report.max_parquet_file_rows,
+        crate::metadata::INITIAL_DATA_FILE_ROW_LIMIT
     );
 }
 
