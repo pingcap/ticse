@@ -90,3 +90,6 @@ Shard-Streaming Publish
 
 Row-Chunked Publish
 于单个 shard range 内再以 row limit 分段；每段至多若干行，独成一份 Parquet data file。其义在使 `test.customer` 等大表不复以单 shard 化为巨型 Parquet payload，并使 playground 可见 max file rows / bytes。
+
+Bounded Data File Write Queue
+Row chunk 已转成 `IcebergColumnBatch` 后，交由一条有上界之队列并发 encode Parquet 与写 DFS。上界使 CPU 与 memory 不随 chunk 数无度增长；今以三个在途 data-file job 配合前台 scan，适合四 core playground。

@@ -21,7 +21,7 @@ use txn_types::TimeStamp;
 
 use crate::{
     ErrorKind, ExportColumns, ExportTableTarget, IcebergColumnBatch, IcebergDataFileFacts,
-    IcebergMetadataFileFacts, ResolvedExportTable, Result, ResultContext,
+    IcebergMetadataFileFacts, IcebergParquetBytes, ResolvedExportTable, Result, ResultContext,
     export::{ExportTableResolver, TableRowKeyRange},
     metadata::ObjectLocation,
 };
@@ -44,6 +44,13 @@ pub(crate) struct ScannedExportColumnChunk {
     pub(crate) next_start: Option<Vec<u8>>,
 }
 
+/// Internal cloneable I/O handle used by bounded publish workers without
+/// cloning or sharing the public export context itself.
+#[derive(Clone)]
+pub(crate) struct PackedExportObjectWriter {
+    io: Arc<PackedExportIo>,
+}
+
 struct PackedExportIo {
     object_dfs: Arc<dyn Dfs>,
     file_keys: HashMap<(u64, FileType), String>,
@@ -56,6 +63,37 @@ macro_rules! panic_unsupported_packed_content_dfs {
             $method,
         )
     };
+}
+
+impl PackedExportObjectWriter {
+    fn new(io: Arc<PackedExportIo>) -> Self {
+        Self { io }
+    }
+
+    pub(crate) async fn put_object(&self, object_key: String, data: Bytes) -> Result<()> {
+        self.io
+            .object_dfs
+            .put_object(object_key.clone(), data, object_key.clone())
+            .await
+            .with_context(format_args!("failed to write object {object_key}"))
+    }
+
+    pub(crate) async fn write_parquet_object(
+        &self,
+        parquet: &IcebergParquetBytes,
+        object_key: String,
+    ) -> Result<IcebergDataFileFacts> {
+        let file_size_bytes = u64::try_from(parquet.bytes.len()).with_context(format_args!(
+            "failed to report size for iceberg parquet object {object_key}"
+        ))?;
+        self.put_object(object_key.clone(), parquet.bytes.clone())
+            .await?;
+        Ok(IcebergDataFileFacts {
+            object_key,
+            file_size_bytes,
+            row_count: parquet.row_count,
+        })
+    }
 }
 
 impl PackedExportIo {
@@ -302,12 +340,12 @@ impl PackedExportContext {
         ObjectLocation::from_location_for_s3_bucket(&self.object_bucket, location)
     }
 
+    pub(crate) fn object_writer(&self) -> PackedExportObjectWriter {
+        PackedExportObjectWriter::new(self.io.clone())
+    }
+
     pub(crate) async fn put_object(&mut self, object_key: String, data: Bytes) -> Result<()> {
-        self.io
-            .object_dfs
-            .put_object(object_key.clone(), data, object_key.clone())
-            .await
-            .with_context(format_args!("failed to write object {object_key}"))
+        self.object_writer().put_object(object_key, data).await
     }
 
     #[cfg(test)]

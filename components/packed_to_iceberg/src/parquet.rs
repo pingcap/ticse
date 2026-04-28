@@ -199,16 +199,9 @@ impl PackedExportContext {
         parquet: &IcebergParquetBytes,
         object_key: String,
     ) -> Result<IcebergDataFileFacts> {
-        let file_size_bytes = u64::try_from(parquet.bytes.len()).with_context(format_args!(
-            "failed to report size for iceberg parquet object {object_key}"
-        ))?;
-        self.put_object(object_key.clone(), parquet.bytes.clone())
-            .await?;
-        Ok(IcebergDataFileFacts {
-            object_key,
-            file_size_bytes,
-            row_count: parquet.row_count,
-        })
+        self.object_writer()
+            .write_parquet_object(parquet, object_key)
+            .await
     }
 }
 
