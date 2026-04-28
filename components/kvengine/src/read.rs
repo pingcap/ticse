@@ -478,6 +478,7 @@ impl SnapAccessCore {
             blob_prefetcher: None,
             data,
             range: None,
+            scan_stats: IteratorScanStats::default(),
         }
     }
 
@@ -510,6 +511,7 @@ impl SnapAccessCore {
             blob_prefetcher,
             data,
             range: None,
+            scan_stats: IteratorScanStats::default(),
         }
     }
 
@@ -533,6 +535,7 @@ impl SnapAccessCore {
             blob_prefetcher: None,
             data,
             range: None,
+            scan_stats: IteratorScanStats::default(),
         }
     }
 
@@ -555,6 +558,7 @@ impl SnapAccessCore {
             blob_prefetcher,
             data,
             range: None,
+            scan_stats: IteratorScanStats::default(),
         }
     }
 
@@ -1177,6 +1181,7 @@ impl SnapAccessCore {
             blob_prefetcher: None,
             data,
             range: None,
+            scan_stats: IteratorScanStats::default(),
         };
 
         let mut rows = vec![];
@@ -1750,6 +1755,24 @@ pub struct Iterator {
     blob_prefetcher: Option<BlobPrefetcher>,
     data: ShardData,
     range: Option<(OwnedInnerKey, OwnedInnerKey)>, // [inner_lower_bound, inner_upper_bound)
+    scan_stats: IteratorScanStats,
+}
+
+#[derive(Clone, Copy)]
+enum ScanPhase {
+    Next,
+    Seek,
+}
+
+/// Phase-aware scan statistics collected by a high-level kvengine iterator.
+#[derive(Debug, Default)]
+pub struct IteratorScanStats {
+    pub next: table::IteratorScanStats,
+    pub seek: table::IteratorScanStats,
+    pub next_tombstone: usize,
+    pub seek_tombstone: usize,
+    pub next_invisible_version: usize,
+    pub seek_invisible_version: usize,
 }
 
 impl Iterator {
@@ -1789,20 +1812,77 @@ impl Iterator {
         self.key.starts_with(prefix)
     }
 
+    fn phase_stats_mut(&mut self, phase: ScanPhase) -> &mut table::IteratorScanStats {
+        match phase {
+            ScanPhase::Next => &mut self.scan_stats.next,
+            ScanPhase::Seek => &mut self.scan_stats.seek,
+        }
+    }
+
+    fn collect_child_scan_stats(&mut self, phase: ScanPhase) {
+        let stats = self.inner.take_scan_stats();
+        self.phase_stats_mut(phase).add(stats);
+    }
+
+    fn record_tombstone(&mut self, phase: ScanPhase) {
+        match phase {
+            ScanPhase::Next => self.scan_stats.next_tombstone += 1,
+            ScanPhase::Seek => self.scan_stats.seek_tombstone += 1,
+        }
+    }
+
+    fn record_invisible_version(&mut self, phase: ScanPhase) {
+        match phase {
+            ScanPhase::Next => self.scan_stats.next_invisible_version += 1,
+            ScanPhase::Seek => self.scan_stats.seek_invisible_version += 1,
+        }
+    }
+
+    #[maybe_async::both]
+    async fn inner_next(&mut self, phase: ScanPhase) {
+        self.phase_stats_mut(phase).merged_next += 1;
+        next!(self.inner).await;
+    }
+
+    #[maybe_async::both]
+    async fn inner_next_version(&mut self, phase: ScanPhase) -> bool {
+        self.phase_stats_mut(phase).merged_next_version += 1;
+        next_version!(self.inner).await
+    }
+
+    #[maybe_async::both]
+    async fn seek_inner_to_version(&mut self, version: u64, phase: ScanPhase) -> bool {
+        if version >= self.inner.value().version {
+            return true;
+        }
+        while self.inner_next_version(phase).await {
+            if version >= self.inner.value().version {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Returns and clears scan statistics accumulated since the previous call.
+    pub fn take_scan_stats(&mut self) -> IteratorScanStats {
+        self.collect_child_scan_stats(ScanPhase::Next);
+        std::mem::take(&mut self.scan_stats)
+    }
+
     #[maybe_async::both]
     pub async fn next(&mut self) {
         let timer = Instant::now();
 
         if self.all_versions
             && self.valid()
-            && next_version!(self.inner).await
+            && self.inner_next_version(ScanPhase::Next).await
             && !self.inner.value().is_deleted()
         {
             self.update_item();
             return;
         }
-        next!(self.inner).await;
-        self.parse_item().await;
+        self.inner_next(ScanPhase::Next).await;
+        self.parse_item(ScanPhase::Next).await;
 
         ENGINE_SEEK_DURATION_STATIC
             .next
@@ -1816,18 +1896,21 @@ impl Iterator {
     }
 
     #[maybe_async::both]
-    async fn parse_item(&mut self) {
+    async fn parse_item(&mut self, phase: ScanPhase) {
         while self.inner.valid() {
             if self.is_inner_key_over_bound() {
                 break;
             }
             let val = self.inner.value();
-            if val.version > self.read_ts && !self.inner.seek_to_version(self.read_ts).await {
-                next!(self.inner).await;
+            if val.version > self.read_ts && !self.seek_inner_to_version(self.read_ts, phase).await
+            {
+                self.record_invisible_version(phase);
+                self.inner_next(phase).await;
                 continue;
             }
             if self.inner.value().is_deleted() {
-                next!(self.inner).await;
+                self.record_tombstone(phase);
+                self.inner_next(phase).await;
                 continue;
             }
             self.update_item();
@@ -1843,15 +1926,21 @@ impl Iterator {
     pub async fn seek(&mut self, key: &[u8]) {
         let timer = Instant::now();
 
+        self.collect_child_scan_stats(ScanPhase::Next);
         let (inner_lower_bound, inner_upper_bound) = self.current_inner_range_owned();
         if key.len() <= self.data.inner_key_off {
             self.inner.rewind().await;
         } else {
             self.inner.seek(InnerKey::from_outer_key(key)).await;
         }
-        self.clamp_cursor_to_bounds(inner_lower_bound.as_ref(), inner_upper_bound.as_ref())
-            .await;
-        self.parse_item().await;
+        self.clamp_cursor_to_bounds(
+            inner_lower_bound.as_ref(),
+            inner_upper_bound.as_ref(),
+            ScanPhase::Seek,
+        )
+        .await;
+        self.parse_item(ScanPhase::Seek).await;
+        self.collect_child_scan_stats(ScanPhase::Seek);
 
         ENGINE_SEEK_DURATION_STATIC
             .seek
@@ -1879,10 +1968,11 @@ impl Iterator {
         &mut self,
         inner_lower_bound: InnerKey<'_>,
         inner_upper_bound: InnerKey<'_>,
+        phase: ScanPhase,
     ) {
         // The upper bound is exclusive.
         if self.inner.valid() && self.inner.key() == inner_upper_bound {
-            next!(self.inner).await;
+            self.inner_next(phase).await;
         }
         if !self.inner.valid() {
             return;
@@ -1891,7 +1981,7 @@ impl Iterator {
             if self.inner.key() >= inner_upper_bound {
                 self.inner.seek(inner_upper_bound).await;
                 if self.inner.valid() && self.inner.key() == inner_upper_bound {
-                    next!(self.inner).await;
+                    self.inner_next(phase).await;
                 }
             }
         } else if self.inner.key() < inner_lower_bound {
@@ -1907,11 +1997,17 @@ impl Iterator {
     pub async fn rewind(&mut self) {
         let timer = Instant::now();
 
+        self.collect_child_scan_stats(ScanPhase::Next);
         let (inner_lower_bound, inner_upper_bound) = self.current_inner_range_owned();
         self.inner.rewind().await;
-        self.clamp_cursor_to_bounds(inner_lower_bound.as_ref(), inner_upper_bound.as_ref())
-            .await;
-        self.parse_item().await;
+        self.clamp_cursor_to_bounds(
+            inner_lower_bound.as_ref(),
+            inner_upper_bound.as_ref(),
+            ScanPhase::Seek,
+        )
+        .await;
+        self.parse_item(ScanPhase::Seek).await;
+        self.collect_child_scan_stats(ScanPhase::Seek);
 
         ENGINE_SEEK_DURATION_STATIC
             .seek
@@ -1935,40 +2031,43 @@ impl Iterator {
         outer_lower_bound_include: Bytes,
         outer_upper_bound_exclude: Bytes,
     ) -> bool {
+        self.collect_child_scan_stats(ScanPhase::Next);
         // Restrict the iterator range to the snapshot bounds, it's important to
         // ensure the iterator is within the snapshot range.
         let (snapshot_lower_bound, snapshot_upper_bound) =
             (self.data.range.inner_start(), self.data.range.inner_end());
-        let inner_lower_bound = std::cmp::max(
+        let inner_lower_bound: OwnedInnerKey = std::cmp::max(
             snapshot_lower_bound,
             InnerKey::from_outer_key(&outer_lower_bound_include),
-        );
-        let inner_upper_bound = std::cmp::min(
+        )
+        .into();
+        let inner_upper_bound: OwnedInnerKey = std::cmp::min(
             snapshot_upper_bound,
             InnerKey::from_outer_end_key(&outer_upper_bound_exclude),
-        );
+        )
+        .into();
         let mut seeked = false;
         // reset monotonic range can be optimized to avoid seek.
-        if self.is_reset_monotonic_range(inner_lower_bound, inner_upper_bound) {
+        if self.is_reset_monotonic_range(inner_lower_bound.as_ref(), inner_upper_bound.as_ref()) {
             // If inner is not valid, the iterator has reached the end, there is no more
             // data to return, we can avoid the seek.
             if self.inner.valid() {
                 if self.reversed {
                     // If the new inner_upper_bound is greater than the current key, we can
                     // continue to use the current key to iterate backward, avoid the seek.
-                    if self.inner.key() > inner_upper_bound {
-                        self.inner.seek(inner_upper_bound).await;
+                    if self.inner.key() > inner_upper_bound.as_ref() {
+                        self.inner.seek(inner_upper_bound.as_ref()).await;
                         seeked = true;
                     }
                     // the upper bound is exclusive, so we need to skip the current key.
-                    if self.inner.key() == inner_upper_bound {
-                        next!(self.inner).await;
+                    if self.inner.key() == inner_upper_bound.as_ref() {
+                        self.inner_next(ScanPhase::Seek).await;
                     }
                 } else {
                     // If the new inner_lower_bound is greater than or equal to the current key,
                     // we can continue to use the current key to iterate forward, avoid the seek.
-                    if self.inner.key() < inner_lower_bound {
-                        self.inner.seek(inner_lower_bound).await;
+                    if self.inner.key() < inner_lower_bound.as_ref() {
+                        self.inner.seek(inner_lower_bound.as_ref()).await;
                         seeked = true;
                     }
                 }
@@ -1976,17 +2075,18 @@ impl Iterator {
         } else {
             // always seek if not reset monotonic range.
             if self.reversed {
-                self.inner.seek(inner_upper_bound).await;
-                if self.inner.valid() && self.inner.key() == inner_upper_bound {
-                    next!(self.inner).await;
+                self.inner.seek(inner_upper_bound.as_ref()).await;
+                if self.inner.valid() && self.inner.key() == inner_upper_bound.as_ref() {
+                    self.inner_next(ScanPhase::Seek).await;
                 }
             } else {
-                self.inner.seek(inner_lower_bound).await;
+                self.inner.seek(inner_lower_bound.as_ref()).await;
             }
             seeked = true;
         }
-        self.range = Some((inner_lower_bound.into(), inner_upper_bound.into()));
-        self.parse_item().await;
+        self.range = Some((inner_lower_bound, inner_upper_bound));
+        self.parse_item(ScanPhase::Seek).await;
+        self.collect_child_scan_stats(ScanPhase::Seek);
         seeked
     }
 

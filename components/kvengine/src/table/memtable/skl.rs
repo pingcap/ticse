@@ -216,6 +216,7 @@ impl SkipList {
             val_list: Vec::new(),
             val_list_idx: 0,
             reversed,
+            scan_stats: crate::table::IteratorScanStats::default(),
         }
     }
 
@@ -805,6 +806,7 @@ pub struct SkIterator {
     val_list: Vec<ArenaAddr>,
     val_list_idx: usize,
     reversed: bool,
+    scan_stats: crate::table::IteratorScanStats,
 }
 
 unsafe impl Send for SkIterator {}
@@ -881,6 +883,8 @@ impl SkIterator {
 
 impl Iterator for SkIterator {
     fn next(&mut self) {
+        self.scan_stats.leaf_next += 1;
+        self.scan_stats.memtable_next += 1;
         if self.reversed {
             self.next_backward()
         } else {
@@ -889,6 +893,7 @@ impl Iterator for SkIterator {
     }
 
     fn next_version(&mut self) -> bool {
+        self.scan_stats.leaf_next_version += 1;
         if self.val_list_idx + 1 < self.val_list.len() {
             self.set_value_list_idx(self.val_list_idx + 1);
             return true;
@@ -922,6 +927,10 @@ impl Iterator for SkIterator {
 
     fn valid(&self) -> bool {
         !self.n.is_null()
+    }
+
+    fn take_scan_stats(&mut self) -> crate::table::IteratorScanStats {
+        std::mem::take(&mut self.scan_stats)
     }
 
     #[cfg(debug_assertions)]

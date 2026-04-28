@@ -7,7 +7,7 @@ use crate::{
     table::{
         search,
         sstable::{SsTable, TableIterator},
-        InnerKey, Iterator, Value,
+        InnerKey, Iterator, IteratorScanStats, Value,
     },
     LevelHandler,
 };
@@ -24,6 +24,7 @@ pub(crate) struct ConcatIterator {
     reversed: bool,
     fill_cache: bool,
     is_tables_sync: bool,
+    scan_stats: IteratorScanStats,
 }
 
 impl fmt::Debug for ConcatIterator {
@@ -46,6 +47,7 @@ impl ConcatIterator {
             reversed,
             fill_cache,
             is_tables_sync,
+            scan_stats: IteratorScanStats::default(),
         }
     }
 
@@ -59,6 +61,7 @@ impl ConcatIterator {
             reversed,
             fill_cache,
             is_tables_sync,
+            scan_stats: IteratorScanStats::default(),
         }
     }
 
@@ -75,10 +78,14 @@ impl ConcatIterator {
         if self.idx == idx {
             return;
         }
+        if let Some(iter) = &mut self.iter {
+            self.scan_stats.add(iter.take_scan_stats());
+        }
         self.idx = idx;
         if idx < 0 || idx as usize >= self.num_tables() {
             self.iter = None;
         } else {
+            self.scan_stats.concat_table_switch += 1;
             let mut iter = self
                 .get_table(idx as usize)
                 .new_iterator(self.reversed, self.fill_cache);
@@ -187,6 +194,14 @@ impl Iterator for ConcatIterator {
             Some(x) => x.valid(),
             None => false,
         }
+    }
+
+    fn take_scan_stats(&mut self) -> IteratorScanStats {
+        let mut stats = std::mem::take(&mut self.scan_stats);
+        if let Some(iter) = &mut self.iter {
+            stats.add(iter.take_scan_stats());
+        }
+        stats
     }
 
     #[cfg(debug_assertions)]

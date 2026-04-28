@@ -104,6 +104,11 @@ pub trait Iterator: Send {
 
     fn valid(&self) -> bool;
 
+    /// Returns and clears scan statistics accumulated inside this iterator.
+    fn take_scan_stats(&mut self) -> IteratorScanStats {
+        IteratorScanStats::default()
+    }
+
     #[maybe_async]
     async fn seek_to_version(&mut self, version: u64) -> bool {
         if version >= self.value().version {
@@ -154,6 +159,45 @@ pub trait Iterator: Send {
     #[cfg(debug_assertions)]
     fn tag(&self) -> String {
         String::new()
+    }
+}
+
+/// Low-level iterator movement statistics collected by kvengine iterators.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct IteratorScanStats {
+    pub merged_next: usize,
+    pub merged_next_version: usize,
+    pub merge_child_next: usize,
+    pub merge_child_next_version: usize,
+    pub leaf_next: usize,
+    pub leaf_next_version: usize,
+    pub table_next: usize,
+    pub memtable_next: usize,
+    pub txn_file_next: usize,
+    pub concat_table_switch: usize,
+}
+
+impl IteratorScanStats {
+    /// Adds another stats snapshot into this one.
+    pub fn add(&mut self, other: Self) {
+        self.merged_next = self.merged_next.saturating_add(other.merged_next);
+        self.merged_next_version = self
+            .merged_next_version
+            .saturating_add(other.merged_next_version);
+        self.merge_child_next = self.merge_child_next.saturating_add(other.merge_child_next);
+        self.merge_child_next_version = self
+            .merge_child_next_version
+            .saturating_add(other.merge_child_next_version);
+        self.leaf_next = self.leaf_next.saturating_add(other.leaf_next);
+        self.leaf_next_version = self
+            .leaf_next_version
+            .saturating_add(other.leaf_next_version);
+        self.table_next = self.table_next.saturating_add(other.table_next);
+        self.memtable_next = self.memtable_next.saturating_add(other.memtable_next);
+        self.txn_file_next = self.txn_file_next.saturating_add(other.txn_file_next);
+        self.concat_table_switch = self
+            .concat_table_switch
+            .saturating_add(other.concat_table_switch);
     }
 }
 

@@ -69,6 +69,47 @@ impl CloudReader {
         }
     }
 
+    fn add_iter_phase_scan_stats(
+        cf_stats: &mut tikv_kv::CfStatistics,
+        stats: kvengine::table::IteratorScanStats,
+        is_seek_phase: bool,
+    ) {
+        if is_seek_phase {
+            cf_stats.seek_merged_next += stats.merged_next;
+            cf_stats.seek_merged_next_version += stats.merged_next_version;
+            cf_stats.seek_merge_child_next += stats.merge_child_next;
+            cf_stats.seek_merge_child_next_version += stats.merge_child_next_version;
+            cf_stats.seek_leaf_next += stats.leaf_next;
+            cf_stats.seek_leaf_next_version += stats.leaf_next_version;
+            cf_stats.seek_table_next += stats.table_next;
+            cf_stats.seek_memtable_next += stats.memtable_next;
+            cf_stats.seek_txn_file_next += stats.txn_file_next;
+            cf_stats.seek_concat_table_switch += stats.concat_table_switch;
+        } else {
+            cf_stats.next_merged_next += stats.merged_next;
+            cf_stats.next_merged_next_version += stats.merged_next_version;
+            cf_stats.next_merge_child_next += stats.merge_child_next;
+            cf_stats.next_merge_child_next_version += stats.merge_child_next_version;
+            cf_stats.next_leaf_next += stats.leaf_next;
+            cf_stats.next_leaf_next_version += stats.leaf_next_version;
+            cf_stats.next_table_next += stats.table_next;
+            cf_stats.next_memtable_next += stats.memtable_next;
+            cf_stats.next_txn_file_next += stats.txn_file_next;
+            cf_stats.next_concat_table_switch += stats.concat_table_switch;
+        }
+    }
+
+    fn collect_lock_iter_scan_stats(&mut self, lock_iter: &mut kvengine::read::Iterator) {
+        let iter_stats = lock_iter.take_scan_stats();
+        let lock_stats = &mut self.statistics.lock;
+        Self::add_iter_phase_scan_stats(lock_stats, iter_stats.next, false);
+        Self::add_iter_phase_scan_stats(lock_stats, iter_stats.seek, true);
+        lock_stats.next_tombstone += iter_stats.next_tombstone;
+        lock_stats.seek_tombstone += iter_stats.seek_tombstone;
+        lock_stats.next_invisible_version += iter_stats.next_invisible_version;
+        lock_stats.seek_invisible_version += iter_stats.seek_invisible_version;
+    }
+
     fn get_commit_by_item(
         user_meta: &UserMeta,
         value: &[u8],
@@ -466,6 +507,7 @@ impl CloudReader {
         if lock_iter.set_range(lower_bound, upper_bound) {
             self.statistics.lock.seek += 1;
         }
+        self.collect_lock_iter_scan_stats(&mut lock_iter);
         Ok(lock_iter)
     }
 
@@ -497,6 +539,7 @@ impl CloudReader {
             self.statistics.lock.flow_stats.read_bytes += key.len();
             if let Some(end) = end {
                 if key >= *end {
+                    self.collect_lock_iter_scan_stats(&mut lock_iter);
                     return Ok((locks, false));
                 }
             }
@@ -507,12 +550,14 @@ impl CloudReader {
                 self.statistics.lock.processed_keys += 1;
                 locks.push((key, lock));
                 if limit > 0 && locks.len() == limit {
+                    self.collect_lock_iter_scan_stats(&mut lock_iter);
                     return Ok((locks, true));
                 }
             }
             lock_iter.next();
             self.statistics.lock.next += 1;
         }
+        self.collect_lock_iter_scan_stats(&mut lock_iter);
         Ok((locks, false))
     }
 
@@ -563,6 +608,7 @@ impl CloudReader {
                     && key >= *end
                 {
                     storage_iteration_finished = true;
+                    self.collect_lock_iter_scan_stats(&mut lock_iter);
                     return Ok(None);
                 }
 
@@ -578,10 +624,12 @@ impl CloudReader {
 
                 if filter(&lock) {
                     self.statistics.lock.processed_keys += 1;
+                    self.collect_lock_iter_scan_stats(&mut lock_iter);
                     return Ok(Some((key, lock)));
                 }
             }
             storage_iteration_finished = true;
+            self.collect_lock_iter_scan_stats(&mut lock_iter);
             Ok(None)
         };
 

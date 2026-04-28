@@ -10,6 +10,7 @@ pub struct MergeIterator<'a> {
     bigger: Box<MergeIteratorChild<'a>>,
     reverse: bool,
     same_key: bool,
+    scan_stats: IteratorScanStats,
 }
 
 pub(crate) struct MergeIteratorChild<'a> {
@@ -48,9 +49,11 @@ impl<'a> MergeIteratorChild<'a> {
 
 impl Iterator for MergeIterator<'_> {
     fn next(&mut self) {
+        self.scan_stats.merge_child_next += 1;
         self.smaller.iter.next();
         self.smaller.reset();
         if self.same_key && self.bigger.valid {
+            self.scan_stats.merge_child_next += 1;
             self.bigger.iter.next();
             self.bigger.reset();
         }
@@ -59,6 +62,7 @@ impl Iterator for MergeIterator<'_> {
 
     fn next_version(&mut self) -> bool {
         let curr_version = self.smaller.ver;
+        self.scan_stats.merge_child_next_version += 1;
         if self.smaller.iter.next_version() {
             self.smaller.reset();
             if self.same_key
@@ -85,6 +89,7 @@ impl Iterator for MergeIterator<'_> {
                 (current, self.rewind_and_dump())
             });
             // have duplicated key in the two iterators.
+            self.scan_stats.merge_child_next_version += 1;
             if self.bigger.iter.next_version() {
                 self.bigger.reset();
                 self.swap();
@@ -124,6 +129,13 @@ impl Iterator for MergeIterator<'_> {
         self.smaller.valid
     }
 
+    fn take_scan_stats(&mut self) -> IteratorScanStats {
+        let mut stats = mem::take(&mut self.scan_stats);
+        stats.add(self.smaller.iter.take_scan_stats());
+        stats.add(self.bigger.iter.take_scan_stats());
+        stats
+    }
+
     #[cfg(debug_assertions)]
     fn rewind_and_dump(&mut self) -> Vec<(String, Vec<crate::table::DumpKv>)> {
         let mut kvs = vec![];
@@ -149,6 +161,7 @@ impl<'a> MergeIterator<'a> {
             bigger: second,
             reverse,
             same_key: false,
+            scan_stats: IteratorScanStats::default(),
         }
     }
 
@@ -262,6 +275,7 @@ pub struct AsyncMergeIterator<'a> {
     len: usize,
     reverse: bool,
     is_always_sync: bool,
+    scan_stats: IteratorScanStats,
 }
 
 impl<'a> AsyncMergeIterator<'a> {
@@ -272,6 +286,7 @@ impl<'a> AsyncMergeIterator<'a> {
             len: 0,
             reverse,
             is_always_sync,
+            scan_stats: IteratorScanStats::default(),
         }
     }
 
@@ -370,6 +385,7 @@ impl Iterator for AsyncMergeIterator<'_> {
                     && (!self.reverse && key >= last_key || self.reverse && key <= last_key)
             );
             if i == 0 || key == last_key {
+                self.scan_stats.merge_child_next += 1;
                 next!(self.heap[i]).await;
                 if self.heap[i].valid {
                     self.down(i);
@@ -400,6 +416,7 @@ impl Iterator for AsyncMergeIterator<'_> {
             return false;
         }
 
+        self.scan_stats.merge_child_next_version += 1;
         next_version!(self.heap[0]).await;
         self.down(0);
         self.heap[0].ver.is_some()
@@ -447,6 +464,14 @@ impl Iterator for AsyncMergeIterator<'_> {
 
     fn valid(&self) -> bool {
         self.len > 0
+    }
+
+    fn take_scan_stats(&mut self) -> IteratorScanStats {
+        let mut stats = std::mem::take(&mut self.scan_stats);
+        for node in &mut self.heap {
+            stats.add(node.iter.take_scan_stats());
+        }
+        stats
     }
 
     #[cfg(debug_assertions)]

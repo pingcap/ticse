@@ -209,6 +209,28 @@ make_auto_flush_static_metric! {
         seek_tombstone,
         seek_for_prev_tombstone,
         raw_value_tombstone,
+        next_merged_next,
+        seek_merged_next,
+        next_merged_next_version,
+        seek_merged_next_version,
+        next_invisible_version,
+        seek_invisible_version,
+        next_merge_child_next,
+        seek_merge_child_next,
+        next_merge_child_next_version,
+        seek_merge_child_next_version,
+        next_leaf_next,
+        seek_leaf_next,
+        next_leaf_next_version,
+        seek_leaf_next_version,
+        next_table_next,
+        seek_table_next,
+        next_memtable_next,
+        seek_memtable_next,
+        next_txn_file_next,
+        seek_txn_file_next,
+        next_concat_table_switch,
+        seek_concat_table_switch,
     }
 
     pub label_enum CheckMemLockResult {
@@ -312,6 +334,32 @@ impl From<ServerGcKeysDetail> for GcKeysDetail {
             ServerGcKeysDetail::seek_tombstone => GcKeysDetail::seek_tombstone,
             ServerGcKeysDetail::seek_for_prev_tombstone => GcKeysDetail::seek_for_prev_tombstone,
             ServerGcKeysDetail::raw_value_tombstone => GcKeysDetail::raw_value_tombstone,
+            ServerGcKeysDetail::next_merged_next => GcKeysDetail::next_merged_next,
+            ServerGcKeysDetail::seek_merged_next => GcKeysDetail::seek_merged_next,
+            ServerGcKeysDetail::next_merged_next_version => GcKeysDetail::next_merged_next_version,
+            ServerGcKeysDetail::seek_merged_next_version => GcKeysDetail::seek_merged_next_version,
+            ServerGcKeysDetail::next_invisible_version => GcKeysDetail::next_invisible_version,
+            ServerGcKeysDetail::seek_invisible_version => GcKeysDetail::seek_invisible_version,
+            ServerGcKeysDetail::next_merge_child_next => GcKeysDetail::next_merge_child_next,
+            ServerGcKeysDetail::seek_merge_child_next => GcKeysDetail::seek_merge_child_next,
+            ServerGcKeysDetail::next_merge_child_next_version => {
+                GcKeysDetail::next_merge_child_next_version
+            }
+            ServerGcKeysDetail::seek_merge_child_next_version => {
+                GcKeysDetail::seek_merge_child_next_version
+            }
+            ServerGcKeysDetail::next_leaf_next => GcKeysDetail::next_leaf_next,
+            ServerGcKeysDetail::seek_leaf_next => GcKeysDetail::seek_leaf_next,
+            ServerGcKeysDetail::next_leaf_next_version => GcKeysDetail::next_leaf_next_version,
+            ServerGcKeysDetail::seek_leaf_next_version => GcKeysDetail::seek_leaf_next_version,
+            ServerGcKeysDetail::next_table_next => GcKeysDetail::next_table_next,
+            ServerGcKeysDetail::seek_table_next => GcKeysDetail::seek_table_next,
+            ServerGcKeysDetail::next_memtable_next => GcKeysDetail::next_memtable_next,
+            ServerGcKeysDetail::seek_memtable_next => GcKeysDetail::seek_memtable_next,
+            ServerGcKeysDetail::next_txn_file_next => GcKeysDetail::next_txn_file_next,
+            ServerGcKeysDetail::seek_txn_file_next => GcKeysDetail::seek_txn_file_next,
+            ServerGcKeysDetail::next_concat_table_switch => GcKeysDetail::next_concat_table_switch,
+            ServerGcKeysDetail::seek_concat_table_switch => GcKeysDetail::seek_concat_table_switch,
         }
     }
 }
