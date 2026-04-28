@@ -24,6 +24,7 @@ use raftstore::store::{
 };
 use smallvec::{SmallVec, smallvec};
 use tikv_util::time::Instant;
+use trace_event::types::TraceContext;
 use tracker::{TrackerToken, get_tls_tracker_token};
 
 use super::{Peer, PeerInbox, RaftApplyState};
@@ -144,13 +145,23 @@ impl PeerMsg {
 }
 
 #[derive(Debug)]
+pub(crate) struct PendingSplit {
+    pub cs: kvenginepb::ChangeSet,
+    /// Child shard IDs whose rfengine metadata write was intentionally skipped
+    /// during merged-engine preprocessing. Kvengine split must not materialize
+    /// them later, or replay can recreate a stale child after rfstore has
+    /// already advanced the child region to a newer lineage.
+    pub skip_new_shard_ids: Vec<u64>,
+}
+
+#[derive(Debug)]
 pub(crate) enum ApplyMsg {
     Apply {
         start: std::time::Instant,
         apply: MsgApply,
     },
     Registration(MsgRegistration),
-    PendingSplit(kvenginepb::ChangeSet),
+    PendingSplit(PendingSplit),
     ApplyChangeSet(kvengine::ChangeSet),
     PrepareChangeSet {
         cs: kvenginepb::ChangeSet,
@@ -303,13 +314,15 @@ pub(crate) enum IoWorkerTask {
 pub struct RaftCommand {
     pub send_time: Instant,
     pub request: RaftCmdRequest,
+    pub trace_ctx: TraceContext,
     pub callback: Callback,
 }
 
 impl RaftCommand {
-    pub fn new(request: RaftCmdRequest, callback: Callback) -> Self {
+    pub fn new(request: RaftCmdRequest, trace_ctx: TraceContext, callback: Callback) -> Self {
         Self {
             request,
+            trace_ctx,
             callback,
             send_time: Instant::now(),
         }
