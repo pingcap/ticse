@@ -25,6 +25,22 @@ pub struct Error {
 pub enum ErrorKind {
     #[error("{0}")]
     RawMessage(String),
+    #[error("{name} cannot be empty")]
+    EmptyIcebergValue { name: &'static str },
+    #[error("invalid iceberg object location {location}: {reason}")]
+    InvalidIcebergObjectLocation { location: String, reason: String },
+    #[error("cannot {operation}: {reason}")]
+    InvalidIcebergOperation {
+        operation: &'static str,
+        reason: String,
+    },
+    #[error("cannot publish incompatible iceberg batches together: {reason}")]
+    IncompatibleIcebergBatches { reason: String },
+    #[error("iceberg {metric} overflowed while summarizing snapshot at {location}")]
+    IcebergSnapshotSummaryOverflow {
+        metric: &'static str,
+        location: String,
+    },
     #[error("{entity} {name} not found")]
     NotFound { entity: &'static str, name: String },
     #[error("duplicate export target {database}.{table}")]

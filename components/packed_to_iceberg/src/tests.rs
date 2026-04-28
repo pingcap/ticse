@@ -491,8 +491,8 @@ impl StoredSnapshotManifests {
         facts: &IcebergSnapshotManifestFacts,
         metadata: &IcebergSpecTableMetadata,
     ) -> Self {
-        let manifest_list_bytes = dfs.object_bytes(&facts.manifest_list_object_key);
-        let manifest_bytes = dfs.object_bytes(&facts.manifest_object_key);
+        let manifest_list_bytes = dfs.object_bytes(&facts.manifest_list_file.object_key);
+        let manifest_bytes = dfs.object_bytes(&facts.manifest_file.object_key);
         let manifest_list = metadata.parse_manifest_list_bytes(&manifest_list_bytes);
         let manifest = IcebergSpecManifest::parse_avro(&manifest_bytes).unwrap();
         Self {
@@ -511,10 +511,11 @@ impl StoredSnapshotManifests {
         self.assert_manifest_files_match_snapshot(facts, snapshot);
         assert!(
             facts
-                .manifest_object_key
+                .manifest_file
+                .object_key
                 .starts_with("warehouse/analytics/orders/metadata/")
         );
-        assert!(facts.manifest_object_key.ends_with("-m0.avro"));
+        assert!(facts.manifest_file.object_key.ends_with("-m0.avro"));
     }
 
     fn assert_manifest_files_match_snapshot(
@@ -522,13 +523,13 @@ impl StoredSnapshotManifests {
         facts: &IcebergSnapshotManifestFacts,
         snapshot: &iceberg::spec::Snapshot,
     ) {
-        assert_eq!(facts.manifest_list_location, snapshot.manifest_list());
+        assert_eq!(facts.manifest_list_file.location, snapshot.manifest_list());
         assert_eq!(
-            facts.manifest_list_file_size_bytes,
+            facts.manifest_list_file.file_size_bytes,
             self.manifest_list_bytes.len() as u64
         );
         assert_eq!(
-            facts.manifest_file_size_bytes,
+            facts.manifest_file.file_size_bytes,
             self.manifest_bytes.len() as u64
         );
     }
@@ -542,7 +543,10 @@ impl StoredSnapshotManifests {
         let manifest_list_entry = self.manifest_list.entries().first().unwrap();
         let manifest_entry = self.manifest.entries().first().unwrap();
         assert_eq!(self.manifest_list.entries().len(), 1);
-        assert_eq!(manifest_list_entry.manifest_path, facts.manifest_location);
+        assert_eq!(
+            manifest_list_entry.manifest_path,
+            facts.manifest_file.location
+        );
         assert_eq!(
             manifest_list_entry.added_snapshot_id,
             snapshot.snapshot_id()
@@ -585,7 +589,7 @@ struct StoredPublishedIcebergTable {
 
 impl StoredPublishedIcebergTable {
     fn load(dfs: &dyn Dfs, facts: IcebergMetadataFileFacts) -> Self {
-        let metadata_bytes = dfs.object_bytes(&facts.object_key);
+        let metadata_bytes = dfs.object_bytes(&facts.metadata_file.object_key);
         let metadata = serde_json::from_slice::<IcebergSpecTableMetadata>(&metadata_bytes).unwrap();
         let snapshot = metadata.current_snapshot().unwrap();
         let manifest_list_object_key = dfs.iceberg_object_key(snapshot.manifest_list());
@@ -622,11 +626,24 @@ impl StoredPublishedIcebergTable {
     }
 
     fn assert_initial_metadata_file(&self, storage_name: &str, object_key_prefix: &str) {
-        assert!(self.facts.object_key.starts_with(object_key_prefix));
-        assert!(self.facts.object_key.ends_with(".metadata.json"));
+        assert!(
+            self.facts
+                .metadata_file
+                .object_key
+                .starts_with(object_key_prefix)
+        );
+        assert!(
+            self.facts
+                .metadata_file
+                .object_key
+                .ends_with(".metadata.json")
+        );
         assert_eq!(
-            self.facts.metadata_location,
-            format!("s3://{storage_name}/{}", self.facts.object_key)
+            self.facts.metadata_file.location,
+            format!(
+                "s3://{storage_name}/{}",
+                self.facts.metadata_file.object_key
+            )
         );
     }
 
@@ -1481,12 +1498,13 @@ fn playground_build_iceberg_table_batch_from_packed_export_context() {
     );
     assert!(
         published
+            .metadata_file
             .object_key
             .starts_with("warehouse/analytics/orders/metadata/00000-")
     );
     assert_eq!(
-        published.metadata_location,
-        format!("s3://mock-bucket/{}", published.object_key)
+        published.metadata_file.location,
+        format!("s3://mock-bucket/{}", published.metadata_file.object_key)
     );
 }
 
@@ -1780,7 +1798,7 @@ fn playground_duckdb_reads_orders_datetime_export_from_real_packed_backup() {
     );
     assert!(batch.row_count() > 0, "tpcc.orders should not be empty");
     assert_eq!(
-        duckdb_count_rows_from_iceberg_metadata_location(&facts.metadata_location),
+        duckdb_count_rows_from_iceberg_metadata_location(&facts.metadata_file.location),
         batch.row_count() as u64
     );
 }
@@ -2317,12 +2335,12 @@ fn playground_write_initial_iceberg_table_metadata_for_s3_dfs() {
 
     let facts = block_on(ctx.write_initial_metadata(&metadata)).unwrap();
     let stored = block_on(dfs.get_object(
-        facts.object_key.clone(),
-        facts.object_key.clone(),
+        facts.metadata_file.object_key.clone(),
+        facts.metadata_file.object_key.clone(),
         GetObjectOptions::default(),
     ))
     .unwrap();
-    let file_name = facts.object_key.rsplit('/').next().unwrap();
+    let file_name = facts.metadata_file.object_key.rsplit('/').next().unwrap();
     let metadata_uuid = file_name
         .strip_prefix("00000-")
         .unwrap()
@@ -2335,17 +2353,18 @@ fn playground_write_initial_iceberg_table_metadata_for_s3_dfs() {
     );
     assert!(
         facts
+            .metadata_file
             .object_key
             .starts_with("warehouse/analytics/orders/metadata/00000-")
     );
-    assert!(facts.object_key.ends_with(".metadata.json"));
+    assert!(facts.metadata_file.object_key.ends_with(".metadata.json"));
     Uuid::parse_str(metadata_uuid).unwrap();
     assert_eq!(
-        facts.metadata_location,
-        format!("s3://mock-bucket/{}", facts.object_key)
+        facts.metadata_file.location,
+        format!("s3://mock-bucket/{}", facts.metadata_file.object_key)
     );
     assert_eq!(
-        facts.file_size_bytes,
+        facts.metadata_file.file_size_bytes,
         serde_json::to_vec(&metadata).unwrap().len() as u64
     );
 }
@@ -2535,8 +2554,8 @@ fn playground_write_initial_append_snapshot_metadata_for_s3_dfs_from_real_packed
     let stored = dfs
         .get_runtime()
         .block_on(dfs.get_object(
-            facts.object_key.clone(),
-            facts.object_key.clone(),
+            facts.metadata_file.object_key.clone(),
+            facts.metadata_file.object_key.clone(),
             GetObjectOptions::default(),
         ))
         .unwrap();
@@ -2614,8 +2633,8 @@ fn playground_write_initial_iceberg_table_metadata_for_s3_dfs_from_real_packed_b
     let stored = dfs
         .get_runtime()
         .block_on(dfs.get_object(
-            facts.object_key.clone(),
-            facts.object_key.clone(),
+            facts.metadata_file.object_key.clone(),
+            facts.metadata_file.object_key.clone(),
             GetObjectOptions::default(),
         ))
         .unwrap();
@@ -2626,16 +2645,21 @@ fn playground_write_initial_iceberg_table_metadata_for_s3_dfs_from_real_packed_b
     );
     assert!(
         facts
+            .metadata_file
             .object_key
             .starts_with(&format!("{table_object_key}/metadata/00000-"))
     );
-    assert!(facts.object_key.ends_with(".metadata.json"));
+    assert!(facts.metadata_file.object_key.ends_with(".metadata.json"));
     assert_eq!(
-        facts.metadata_location,
-        format!("s3://{}/{}", dfs.get_storage_name(), facts.object_key)
+        facts.metadata_file.location,
+        format!(
+            "s3://{}/{}",
+            dfs.get_storage_name(),
+            facts.metadata_file.object_key
+        )
     );
     assert_eq!(
-        facts.file_size_bytes,
+        facts.metadata_file.file_size_bytes,
         serde_json::to_vec(&metadata).unwrap().len() as u64
     );
 }
@@ -2674,7 +2698,7 @@ fn playground_duckdb_reads_multi_batch_published_metadata_location_from_real_pac
         .block_on(ctx.publish_initial_table_batches(&batches, table_object_key))
         .unwrap();
     let duckdb_row_count =
-        duckdb_count_rows_from_iceberg_metadata_location(&facts.metadata_location);
+        duckdb_count_rows_from_iceberg_metadata_location(&facts.metadata_file.location);
 
     assert_eq!(
         duckdb_row_count,
