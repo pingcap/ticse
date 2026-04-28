@@ -29,7 +29,6 @@ use kvproto::{
     tikvpb::TikvClient,
 };
 use pd_client::PdClient;
-use rstest::rstest;
 use security::{RestfulClient, SecurityConfig, SecurityManager};
 use test_cloud_server::{
     ServerCluster, ServerClusterBuilder, TikvWorkerOptions, client,
