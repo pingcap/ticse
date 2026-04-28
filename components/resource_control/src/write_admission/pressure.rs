@@ -127,25 +127,13 @@ impl PressureSignals {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct PressureSignalAvailability {
     pub scheduler_cpu: bool,
     pub raft_worker_cpu: bool,
     pub wal_pressure: bool,
     pub apply_worker_cpu: bool,
     pub memtable_pressure: bool,
-}
-
-impl Default for PressureSignalAvailability {
-    fn default() -> Self {
-        PressureSignalAvailability {
-            scheduler_cpu: false,
-            raft_worker_cpu: false,
-            wal_pressure: false,
-            apply_worker_cpu: false,
-            memtable_pressure: false,
-        }
-    }
 }
 
 impl PressureSignalAvailability {

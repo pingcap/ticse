@@ -6,17 +6,12 @@ use online_config::OnlineConfig;
 use serde_derive::{Deserialize, Serialize};
 use tikv_util::config::{ReadableDuration, ReadableSize};
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ProductMode {
     Premium,
+    #[default]
     Essential,
-}
-
-impl Default for ProductMode {
-    fn default() -> Self {
-        ProductMode::Essential
-    }
 }
 
 #[derive(Clone, Debug, Deserialize, OnlineConfig, PartialEq, Serialize)]
