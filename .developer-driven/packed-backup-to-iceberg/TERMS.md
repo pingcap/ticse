@@ -117,3 +117,6 @@ A bounded shard scan queue has scan-worker coverage for a table when its scan wo
 
 Persistent Shard Scan
 A shard worker scans one shard-aligned table range with one `SnapshotKvScanner::for_each_visible_kv_in_range` pass and yields row-limited chunks from that pass, instead of reopening the same shard range once per row chunk.
+
+Row-Key Split Plan
+A `PackedExportContext`-derived in-memory plan whose split points are actual visible row keys from the packed snapshot. Each planned range is half-open `[start_key, end_key)`, carries its counted visible rows, and can be handed to a later scan without overlap or gap.

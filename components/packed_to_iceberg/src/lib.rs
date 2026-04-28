@@ -22,7 +22,7 @@ pub use error::{
 };
 pub use export::{
     ExportColumn, ExportColumns, ExportTableTarget, IcebergColumn, IcebergColumnBatch,
-    ResolvedExportTable,
+    PackedExportRowKeyRange, PackedExportTableSplitPlan, ResolvedExportTable,
 };
 pub use metadata::{
     IcebergMetadataFileFacts, IcebergSnapshotManifestFacts, IcebergTableMetadataExt,

@@ -28,6 +28,58 @@ impl ExportTableTarget {
     }
 }
 
+/// A row-key split plan derived from real visible keys in one packed table.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PackedExportTableSplitPlan {
+    /// Database name from the resolved TiDB schema.
+    pub database_name: String,
+    /// Table name from the resolved TiDB schema.
+    pub table_name: String,
+    /// Number of shard-aligned table ranges considered by the planner.
+    pub shard_count: usize,
+    /// Desired maximum row count for each planned subrange.
+    pub target_rows_per_range: u64,
+    /// Total visible rows counted while planning the ranges.
+    pub row_count: u64,
+    /// Non-overlapping half-open row-key ranges that cover all visible rows.
+    pub ranges: Vec<PackedExportRowKeyRange>,
+}
+
+impl PackedExportTableSplitPlan {
+    pub(crate) fn new(
+        database_name: String,
+        table_name: String,
+        shard_count: usize,
+        target_rows_per_range: u64,
+        ranges: Vec<PackedExportRowKeyRange>,
+    ) -> Self {
+        let row_count = ranges.iter().map(|range| range.row_count).sum();
+        Self {
+            database_name,
+            table_name,
+            shard_count,
+            target_rows_per_range,
+            row_count,
+            ranges,
+        }
+    }
+}
+
+/// One planned half-open row-key range within a shard-aligned table range.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PackedExportRowKeyRange {
+    /// Zero-based shard scan range index from the table's shard-aligned scan.
+    pub shard_index: usize,
+    /// Zero-based split index within this shard scan range.
+    pub split_index: usize,
+    /// Inclusive lower row-key bound.
+    pub start_key: Vec<u8>,
+    /// Exclusive upper row-key bound.
+    pub end_key: Vec<u8>,
+    /// Visible rows counted in this planned range.
+    pub row_count: u64,
+}
+
 /// A resolved export target with the concrete TiDB table metadata.
 #[derive(Clone, Debug)]
 pub struct ResolvedExportTable {

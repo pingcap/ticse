@@ -3,6 +3,7 @@
 use std::{
     collections::HashMap,
     env,
+    fmt::Write as _,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -321,6 +322,10 @@ struct SnapshotOrdersFixture {
 
 impl SnapshotOrdersFixture {
     fn new(include_other_table: bool) -> Self {
+        Self::with_order_rows(&[(7, b"alice".as_ref())], include_other_table)
+    }
+
+    fn with_order_rows(order_rows: &[(i64, &[u8])], include_other_table: bool) -> Self {
         let read_ts = TimeStamp::new(1);
         let export_table = Self::orders_table(42, "Orders");
         let mut tables = vec![export_table];
@@ -335,7 +340,9 @@ impl SnapshotOrdersFixture {
         for (key, value) in schema_pairs(KEYSPACE_ID, &[db]) {
             wb.put(WRITE_CF, &key, &value, 0, &user_meta, 1);
         }
-        Self::put_name_row(&mut wb, &user_meta, 42, 7, b"alice");
+        for (handle, name) in order_rows {
+            Self::put_name_row(&mut wb, &user_meta, 42, *handle, name);
+        }
         if include_other_table {
             Self::put_name_row(&mut wb, &user_meta, 43, 9, b"bob");
         }
@@ -872,6 +879,110 @@ fn publish_playground_tpcc_table(
         metadata_location,
         data_file_timings,
     }
+}
+
+fn row_key_hex(key: &[u8]) -> String {
+    let mut out = String::with_capacity(key.len() * 2);
+    for byte in key {
+        write!(&mut out, "{byte:02x}").unwrap();
+    }
+    out
+}
+
+fn split_plan_row_counts(plan: &PackedExportTableSplitPlan) -> Vec<u64> {
+    plan.ranges.iter().map(|range| range.row_count).collect()
+}
+
+fn assert_split_ranges_chain_within_shards(plan: &PackedExportTableSplitPlan) {
+    for pair in plan.ranges.windows(2) {
+        if pair[0].shard_index == pair[1].shard_index {
+            assert_eq!(pair[0].end_key, pair[1].start_key);
+        }
+    }
+}
+
+fn rescan_split_plan_counts(
+    ctx: &mut PackedExportContext,
+    table: &ResolvedExportTable,
+    plan: &PackedExportTableSplitPlan,
+) -> Vec<u64> {
+    plan.ranges
+        .iter()
+        .map(|range| {
+            let scan_range =
+                TableRowKeyRange::from_bounds(range.start_key.clone(), range.end_key.clone());
+            let columns = block_on(ctx.scan_table_columns_in_range(table, &scan_range)).unwrap();
+            columns.columns[0].values.len() as u64
+        })
+        .collect()
+}
+
+fn print_playground_split_plan(plan: &PackedExportTableSplitPlan, elapsed: Duration) {
+    let max_range_rows = plan
+        .ranges
+        .iter()
+        .map(|range| range.row_count)
+        .max()
+        .unwrap_or(0);
+    eprintln!(
+        "Playground split_plan table={}.{} shards={} ranges={} rows={} target_rows={} max_range_rows={} elapsed_seconds={:.3}",
+        plan.database_name,
+        plan.table_name,
+        plan.shard_count,
+        plan.ranges.len(),
+        plan.row_count,
+        plan.target_rows_per_range,
+        max_range_rows,
+        elapsed.as_secs_f64(),
+    );
+    for range in &plan.ranges {
+        eprintln!(
+            "Playground split_range table={}.{} shard={} split={} rows={} start_key={} end_key={}",
+            plan.database_name,
+            plan.table_name,
+            range.shard_index,
+            range.split_index,
+            range.row_count,
+            row_key_hex(&range.start_key),
+            row_key_hex(&range.end_key),
+        );
+    }
+}
+
+fn assert_real_tpcc_split_plan(
+    plan: &PackedExportTableSplitPlan,
+    table_name: &str,
+    target_rows_per_range: usize,
+) {
+    assert!(plan.row_count > 0);
+    assert!(plan.ranges.iter().all(|range| range.row_count > 0));
+    assert!(
+        split_plan_row_counts(plan).into_iter().max().unwrap_or(0) <= target_rows_per_range as u64
+    );
+    assert_split_ranges_chain_within_shards(plan);
+    if table_name.eq_ignore_ascii_case("order_line") {
+        assert_eq!(plan.row_count, 90_016_327);
+        assert!(plan.ranges.len() > plan.shard_count);
+    }
+}
+
+fn real_tpcc_table_split_plan(
+    table_name: &str,
+    target_rows_per_range: usize,
+) -> (PackedExportTableSplitPlan, Duration) {
+    let dfs = real_packed_meta_dfs();
+    let packed =
+        get_packed_backup_meta_by_object_key(dfs.as_ref(), &real_packed_meta_object_key()).unwrap();
+    let mut ctx =
+        PackedExportContext::from_packed_backup(&packed, dfs.clone(), MasterKey::new(&[7u8; 32]));
+    let dbs = block_on(ctx.load_schema()).unwrap();
+    let table = resolve_real_tpcc_business_table(&mut ctx, &dbs, table_name);
+    let started = Instant::now();
+    let plan = dfs
+        .get_runtime()
+        .block_on(ctx.plan_table_row_key_splits(&table, target_rows_per_range))
+        .unwrap();
+    (plan, started.elapsed())
 }
 
 fn print_playground_tpcc_table_report(report: &PlaygroundTpccTableExportReport) {
@@ -1681,6 +1792,34 @@ fn playground_scan_export_table_columns_from_snapshot() {
     assert_eq!(
         columns.columns[1].values,
         vec![Datum::Bytes(b"alice".to_vec())]
+    );
+}
+
+#[test]
+fn playground_plan_table_row_key_splits_from_snapshot() {
+    let mut fixture = SnapshotOrdersFixture::with_order_rows(
+        &[
+            (1, b"alice".as_ref()),
+            (2, b"bob".as_ref()),
+            (3, b"carol".as_ref()),
+            (4, b"dave".as_ref()),
+            (5, b"erin".as_ref()),
+        ],
+        true,
+    );
+    let table = fixture.resolve_orders();
+    let plan = block_on(fixture.ctx.plan_table_row_key_splits(&table, 2)).unwrap();
+
+    assert_eq!(plan.database_name, "Analytics");
+    assert_eq!(plan.table_name, "Orders");
+    assert_eq!(plan.shard_count, 1);
+    assert_eq!(plan.target_rows_per_range, 2);
+    assert_eq!(plan.row_count, 5);
+    assert_eq!(split_plan_row_counts(&plan), vec![2, 2, 1]);
+    assert_split_ranges_chain_within_shards(&plan);
+    assert_eq!(
+        rescan_split_plan_counts(&mut fixture.ctx, &table, &plan),
+        vec![2, 2, 1]
     );
 }
 
@@ -3097,6 +3236,24 @@ fn Playground_export_real_tpcc300_selected_business_table_to_parquet_with_chunk_
             .all(|timing| timing.row_count > 0),
         "selected TPCC timing report should describe non-empty row chunks"
     );
+}
+
+#[test]
+#[ignore = "requires local MinIO real packed backup and scans one selected TPCC table"]
+#[allow(non_snake_case)]
+fn Playground_plan_real_tpcc300_selected_table_row_key_splits() {
+    test_util::init_log_for_test();
+
+    let table_name = env::var("PACKED_TO_ICEBERG_PLAYGROUND_TPCC_TABLE")
+        .unwrap_or_else(|_| "order_line".to_owned());
+    let target_rows_per_range = env::var("PACKED_TO_ICEBERG_PLAYGROUND_SPLIT_TARGET_ROWS")
+        .ok()
+        .map(|value| value.parse::<usize>().unwrap())
+        .unwrap_or(5_000_000);
+    let (plan, elapsed) = real_tpcc_table_split_plan(&table_name, target_rows_per_range);
+
+    print_playground_split_plan(&plan, elapsed);
+    assert_real_tpcc_split_plan(&plan, &table_name, target_rows_per_range);
 }
 
 #[test]

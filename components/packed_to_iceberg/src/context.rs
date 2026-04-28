@@ -22,8 +22,8 @@ use txn_types::TimeStamp;
 use crate::{
     ErrorKind, ExportColumns, ExportTableTarget, IcebergColumnBatch, IcebergDataFileFacts,
     IcebergMetadataFileFacts, IcebergParquetBytes, PackedExportDataFileTiming,
-    PackedExportProgressObserver, PackedExportPublishReport, ResolvedExportTable, Result,
-    ResultContext,
+    PackedExportProgressObserver, PackedExportPublishReport, PackedExportRowKeyRange,
+    PackedExportTableSplitPlan, ResolvedExportTable, Result, ResultContext,
     export::{ExportTableResolver, TableRowKeyRange},
     metadata::ObjectLocation,
 };
@@ -68,6 +68,10 @@ macro_rules! panic_unsupported_packed_content_dfs {
         )
     };
 }
+
+/// Maximum shard scan workers used by row-key split planning under the
+/// four-core playground budget.
+const ROW_KEY_SPLIT_PLAN_SCAN_CONCURRENCY: usize = 3;
 
 impl PackedExportObjectWriter {
     fn new(io: Arc<PackedExportIo>) -> Self {
@@ -347,6 +351,45 @@ impl PackedExportContext {
         Ok(batches)
     }
 
+    /// Derive non-overlapping row-key split ranges for one resolved table.
+    ///
+    /// The split points come from visible row keys in the packed snapshot. Each
+    /// planned range is half-open and can later be scanned independently
+    /// without duplicating or skipping rows.
+    pub async fn plan_table_row_key_splits(
+        &mut self,
+        table: &ResolvedExportTable,
+        target_rows_per_range: usize,
+    ) -> Result<PackedExportTableSplitPlan> {
+        let target_rows_per_range = u64::try_from(target_rows_per_range)
+            .with_context("failed to convert target row count for row-key split planning")?;
+        if target_rows_per_range == 0 {
+            return Err(ErrorKind::RawMessage(
+                "row-key split target row count must be positive".to_string(),
+            )
+            .into());
+        }
+
+        let range = TableRowKeyRange::new(self.keyspace_id(), table.table_info.id);
+        let shard_ranges = self.shard_scan_ranges(&range);
+        if tokio::runtime::Handle::try_current().is_ok() {
+            plan_table_row_key_splits_parallel(
+                self.scanner(),
+                table.clone(),
+                shard_ranges,
+                target_rows_per_range,
+            )
+            .await
+        } else {
+            plan_table_row_key_splits_sync(
+                self.scanner(),
+                table,
+                shard_ranges,
+                target_rows_per_range,
+            )
+        }
+    }
+
     pub(crate) async fn scan_table_columns_in_range(
         &mut self,
         table: &ResolvedExportTable,
@@ -442,6 +485,185 @@ impl PackedExportContext {
         )
         .await
     }
+}
+
+async fn plan_table_row_key_splits_parallel(
+    scanner: Arc<SnapshotKvScanner>,
+    table: ResolvedExportTable,
+    shard_ranges: Vec<TableRowKeyRange>,
+    target_rows_per_range: u64,
+) -> Result<PackedExportTableSplitPlan> {
+    let shard_count = shard_ranges.len();
+    let worker_count = ROW_KEY_SPLIT_PLAN_SCAN_CONCURRENCY.min(shard_count);
+    let mut join_set = tokio::task::JoinSet::new();
+    for tasks in partition_row_key_split_tasks(shard_ranges, worker_count) {
+        let scanner = scanner.clone();
+        join_set.spawn(async move {
+            tokio::task::spawn_blocking(move || {
+                plan_row_key_split_worker(&scanner, tasks, target_rows_per_range)
+            })
+            .await
+            .map_err(row_key_split_join_error)?
+        });
+    }
+
+    let mut shards = (0..shard_count).map(|_| None).collect::<Vec<_>>();
+    while let Some(result) = join_set.join_next().await {
+        for shard in result.map_err(row_key_split_join_error)?? {
+            let shard_index = shard.shard_index;
+            shards[shard_index] = Some(shard);
+        }
+    }
+    let ranges = shards
+        .into_iter()
+        .flatten()
+        .flat_map(|shard| shard.ranges)
+        .collect();
+    Ok(PackedExportTableSplitPlan::new(
+        table.database_name,
+        table.table_info.name.o,
+        shard_count,
+        target_rows_per_range,
+        ranges,
+    ))
+}
+
+fn plan_table_row_key_splits_sync(
+    scanner: Arc<SnapshotKvScanner>,
+    table: &ResolvedExportTable,
+    shard_ranges: Vec<TableRowKeyRange>,
+    target_rows_per_range: u64,
+) -> Result<PackedExportTableSplitPlan> {
+    let shard_count = shard_ranges.len();
+    let mut ranges = Vec::new();
+    for (shard_index, shard_range) in shard_ranges.iter().enumerate() {
+        ranges.extend(
+            plan_shard_row_key_splits(&scanner, shard_index, shard_range, target_rows_per_range)?
+                .ranges,
+        );
+    }
+    Ok(PackedExportTableSplitPlan::new(
+        table.database_name.clone(),
+        table.table_info.name.o.clone(),
+        shard_count,
+        target_rows_per_range,
+        ranges,
+    ))
+}
+
+struct RowKeySplitShardTask {
+    shard_index: usize,
+    range: TableRowKeyRange,
+}
+
+struct PlannedShardRowKeyRanges {
+    shard_index: usize,
+    ranges: Vec<PackedExportRowKeyRange>,
+}
+
+fn partition_row_key_split_tasks(
+    shard_ranges: Vec<TableRowKeyRange>,
+    worker_count: usize,
+) -> Vec<Vec<RowKeySplitShardTask>> {
+    if worker_count == 0 {
+        return Vec::new();
+    }
+    let mut workers = (0..worker_count).map(|_| Vec::new()).collect::<Vec<_>>();
+    for (shard_index, range) in shard_ranges.into_iter().enumerate() {
+        workers[shard_index % worker_count].push(RowKeySplitShardTask { shard_index, range });
+    }
+    workers
+}
+
+fn plan_row_key_split_worker(
+    scanner: &SnapshotKvScanner,
+    tasks: Vec<RowKeySplitShardTask>,
+    target_rows_per_range: u64,
+) -> Result<Vec<PlannedShardRowKeyRanges>> {
+    let mut planned = Vec::with_capacity(tasks.len());
+    for task in tasks {
+        planned.push(plan_shard_row_key_splits(
+            scanner,
+            task.shard_index,
+            &task.range,
+            target_rows_per_range,
+        )?);
+    }
+    Ok(planned)
+}
+
+fn plan_shard_row_key_splits(
+    scanner: &SnapshotKvScanner,
+    shard_index: usize,
+    range: &TableRowKeyRange,
+    target_rows_per_range: u64,
+) -> Result<PlannedShardRowKeyRanges> {
+    let mut planner = RowKeySplitShardPlanner::new(shard_index, range, target_rows_per_range);
+    scanner
+        .for_each_visible_kv_in_range(range.start(), range.end(), |key, _, _| {
+            planner.push_visible_key(key);
+            true
+        })
+        .map_err(|e| ErrorKind::RawMessage(e.to_string()))?;
+    Ok(planner.finish())
+}
+
+struct RowKeySplitShardPlanner<'a> {
+    shard_index: usize,
+    split_index: usize,
+    target_rows_per_range: u64,
+    current_start: Vec<u8>,
+    shard_end: &'a [u8],
+    current_row_count: u64,
+    ranges: Vec<PackedExportRowKeyRange>,
+}
+
+impl<'a> RowKeySplitShardPlanner<'a> {
+    fn new(shard_index: usize, range: &'a TableRowKeyRange, target_rows_per_range: u64) -> Self {
+        Self {
+            shard_index,
+            split_index: 0,
+            target_rows_per_range,
+            current_start: range.start().to_vec(),
+            shard_end: range.end(),
+            current_row_count: 0,
+            ranges: Vec::new(),
+        }
+    }
+
+    fn push_visible_key(&mut self, key: &[u8]) {
+        self.current_row_count += 1;
+        if self.current_row_count == self.target_rows_per_range {
+            self.push_current_range(exclusive_next_key(key.to_vec()));
+        }
+    }
+
+    fn finish(mut self) -> PlannedShardRowKeyRanges {
+        if self.current_row_count > 0 {
+            self.push_current_range(self.shard_end.to_vec());
+        }
+        PlannedShardRowKeyRanges {
+            shard_index: self.shard_index,
+            ranges: self.ranges,
+        }
+    }
+
+    fn push_current_range(&mut self, end_key: Vec<u8>) {
+        self.ranges.push(PackedExportRowKeyRange {
+            shard_index: self.shard_index,
+            split_index: self.split_index,
+            start_key: std::mem::replace(&mut self.current_start, end_key.clone()),
+            end_key,
+            row_count: self.current_row_count,
+        });
+        self.current_row_count = 0;
+        self.split_index += 1;
+    }
+}
+
+fn row_key_split_join_error(error: tokio::task::JoinError) -> crate::Error {
+    ErrorKind::RawMessage(format_args!("row-key split planner worker failed: {error}").to_string())
+        .into()
 }
 
 fn scan_table_columns_across_runtime_boundary(
