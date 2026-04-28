@@ -4,6 +4,7 @@ use std::{
     collections::HashMap,
     env,
     sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 
 use ::parquet::{
@@ -726,6 +727,120 @@ impl StoredPublishedIcebergTable {
         .unwrap()
         .key()
     }
+}
+
+#[derive(Debug)]
+struct PlaygroundTpccTableExportReport {
+    table_name: String,
+    shard_count: usize,
+    parquet_files: usize,
+    row_count: u64,
+    parquet_bytes: u64,
+    elapsed: Duration,
+    metadata_location: String,
+}
+
+fn expected_tpcc_business_table_names() -> std::collections::BTreeSet<String> {
+    [
+        "warehouse",
+        "district",
+        "customer",
+        "history",
+        "new_order",
+        "orders",
+        "order_line",
+        "stock",
+        "item",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect()
+}
+
+fn real_tpcc_business_table_targets(dbs: &[DbInfo]) -> Vec<ExportTableTarget> {
+    let mut targets = dbs
+        .iter()
+        .flat_map(|db| {
+            db.tables
+                .iter()
+                .filter(|table| is_tpcc_business_table_name(&table.name.o))
+                .map(move |table| ExportTableTarget::new(db.name.o.clone(), table.name.o.clone()))
+        })
+        .collect::<Vec<_>>();
+    targets.sort_by_key(|target| {
+        (
+            tpcc_scaleout_priority(&target.table),
+            target.database.clone(),
+            target.table.clone(),
+        )
+    });
+    targets
+}
+
+fn publish_playground_tpcc_table(
+    dfs: &dyn Dfs,
+    ctx: &mut PackedExportContext,
+    table: &ResolvedExportTable,
+    warehouse_root: &str,
+) -> PlaygroundTpccTableExportReport {
+    let range = TableRowKeyRange::new(ctx.keyspace_id(), table.table_info.id);
+    let shard_count = ctx.shard_count(&range);
+    let started = Instant::now();
+    let facts = dfs
+        .get_runtime()
+        .block_on(ctx.publish_initial_table_under(table, warehouse_root))
+        .unwrap();
+    let metadata_location = facts.metadata_file.location.clone();
+    let published = StoredPublishedIcebergTable::load(dfs, facts);
+    let parquet_files = published.manifest.entries().len();
+    let row_count = published
+        .manifest
+        .entries()
+        .iter()
+        .map(|entry| entry.record_count())
+        .sum();
+    let parquet_bytes = published
+        .manifest
+        .entries()
+        .iter()
+        .map(|entry| entry.file_size_in_bytes())
+        .sum();
+
+    PlaygroundTpccTableExportReport {
+        table_name: format!("{}.{}", table.database_name, table.table_info.name.o),
+        shard_count,
+        parquet_files,
+        row_count,
+        parquet_bytes,
+        elapsed: started.elapsed(),
+        metadata_location,
+    }
+}
+
+fn print_playground_tpcc_table_report(report: &PlaygroundTpccTableExportReport) {
+    eprintln!(
+        "Playground table={} shards={} parquet_files={} rows={} parquet_bytes={} elapsed_seconds={:.3} metadata={}",
+        report.table_name,
+        report.shard_count,
+        report.parquet_files,
+        report.row_count,
+        report.parquet_bytes,
+        report.elapsed.as_secs_f64(),
+        report.metadata_location,
+    );
+}
+
+fn playground_budget_cannot_complete(
+    elapsed: Duration,
+    reports: &[PlaygroundTpccTableExportReport],
+    remaining_tables: usize,
+    budget: Duration,
+) -> bool {
+    if reports.is_empty() || remaining_tables == 0 {
+        return false;
+    }
+    let average_seconds = elapsed.as_secs_f64() / reports.len() as f64;
+    elapsed.as_secs_f64() + average_seconds * remaining_tables as f64 > budget.as_secs_f64()
 }
 
 fn write_data(wb: WriteBatch, applier_tx: &mpsc::Sender<ApplyTask>) {
@@ -2787,6 +2902,95 @@ fn playground_build_shard_batched_iceberg_table_batches_from_real_packed_backup(
         "expected non-empty shard batches for {}.{}",
         table.database_name,
         table.table_info.name.o,
+    );
+}
+
+#[test]
+#[ignore = "requires local MinIO real packed backup and writes all TPCC tables"]
+#[allow(non_snake_case)]
+fn Playground_export_real_tpcc300_all_business_tables_to_parquet_with_budget_report() {
+    test_util::init_log_for_test();
+
+    let dfs = real_packed_meta_dfs();
+    let packed =
+        get_packed_backup_meta_by_object_key(dfs.as_ref(), &real_packed_meta_object_key()).unwrap();
+    let mut ctx =
+        PackedExportContext::from_packed_backup(&packed, dfs.clone(), MasterKey::new(&[7u8; 32]));
+    let dbs = block_on(ctx.load_schema()).unwrap();
+    let targets = real_tpcc_business_table_targets(&dbs);
+    let found_names = targets
+        .iter()
+        .map(|target| target.table.to_ascii_lowercase())
+        .collect::<std::collections::BTreeSet<_>>();
+    let warehouse_root = format!(
+        "tmp/packed-to-iceberg-playground/all-tpcc/{}/{}",
+        packed.keyspace_id,
+        Uuid::new_v4()
+    );
+
+    assert_eq!(targets.len(), expected_tpcc_business_table_names().len());
+    assert_eq!(found_names, expected_tpcc_business_table_names());
+
+    let budget = Duration::from_secs(15 * 60);
+    let started = Instant::now();
+    let target_count = targets.len();
+    let mut reports = Vec::with_capacity(target_count);
+    for (target_idx, target) in targets.into_iter().enumerate() {
+        let table = block_on(ctx.load_resolved_export_tables(&[target]))
+            .unwrap()
+            .remove(0);
+        let report = publish_playground_tpcc_table(dfs.as_ref(), &mut ctx, &table, &warehouse_root);
+        print_playground_tpcc_table_report(&report);
+        reports.push(report);
+
+        let remaining_tables = target_count - target_idx - 1;
+        if playground_budget_cannot_complete(started.elapsed(), &reports, remaining_tables, budget)
+        {
+            eprintln!(
+                "Playground budget proof: exported_tables={} remaining_tables={} elapsed_seconds={:.3} budget_seconds={} slowest_table={}",
+                reports.len(),
+                remaining_tables,
+                started.elapsed().as_secs_f64(),
+                budget.as_secs(),
+                reports
+                    .iter()
+                    .max_by_key(|report| report.elapsed)
+                    .unwrap()
+                    .table_name,
+            );
+            break;
+        }
+    }
+
+    let total_elapsed = started.elapsed();
+    let total_rows: u64 = reports.iter().map(|report| report.row_count).sum();
+    let total_files: usize = reports.iter().map(|report| report.parquet_files).sum();
+    let total_bytes: u64 = reports.iter().map(|report| report.parquet_bytes).sum();
+    let slowest = reports
+        .iter()
+        .max_by_key(|report| report.elapsed)
+        .expect("at least one TPCC table should have a report");
+    eprintln!(
+        "Playground tpcc300 all-table parquet export: exported_tables={} target_tables={} rows={} parquet_files={} parquet_bytes={} elapsed_seconds={:.3} budget_seconds={} budget_met={} slowest_table={} slowest_seconds={:.3} warehouse_root={}",
+        reports.len(),
+        target_count,
+        total_rows,
+        total_files,
+        total_bytes,
+        total_elapsed.as_secs_f64(),
+        budget.as_secs(),
+        reports.len() == target_count && total_elapsed <= budget,
+        slowest.table_name,
+        slowest.elapsed.as_secs_f64(),
+        warehouse_root,
+    );
+
+    assert!(!reports.is_empty());
+    assert!(reports.iter().all(|report| report.parquet_files > 0));
+    assert!(
+        reports
+            .iter()
+            .all(|report| !report.metadata_location.is_empty())
     );
 }
 

@@ -29,8 +29,8 @@ use url::Url;
 use uuid::Uuid;
 
 use crate::{
-    ErrorKind, IcebergColumnBatch, IcebergDataFileFacts, Result, ResultContext,
-    context::PackedExportContext,
+    ErrorKind, ExportColumns, IcebergColumnBatch, IcebergDataFileFacts, ResolvedExportTable,
+    Result, ResultContext, context::PackedExportContext, export::TableRowKeyRange,
 };
 
 async fn read_staged_iceberg_bytes(
@@ -391,7 +391,35 @@ fn build_iceberg_data_file_descriptor(
         })
 }
 
+fn export_columns_are_empty(columns: &ExportColumns) -> bool {
+    match columns.columns.first() {
+        Some(column) => column.values.is_empty(),
+        None => true,
+    }
+}
+
 impl PackedExportContext {
+    pub(crate) async fn publish_initial_table_by_shard(
+        &mut self,
+        table: &ResolvedExportTable,
+        table_object_key: String,
+    ) -> Result<IcebergMetadataFileFacts> {
+        let schema_batch = table
+            .build_iceberg_table_batch(table.empty_export_columns()?)?
+            .with_fresh_field_ids()?;
+        let table_location = self.object_location(&table_object_key)?;
+        let table_root = IcebergTableLocation::new(table_location.clone());
+        let descriptors = self
+            .write_initial_shard_data_file_descriptors(table, &table_root, &schema_batch)
+            .await?;
+        let metadata = schema_batch.build_initial_table_metadata(table_location.location())?;
+        let appended = metadata.with_initial_append_snapshot_files(&descriptors)?;
+
+        self.write_initial_snapshot_manifest_files(&appended, &descriptors)
+            .await?;
+        self.write_initial_metadata(&appended).await
+    }
+
     /// Publish compatible in-memory batches as one brand-new Iceberg table.
     pub async fn publish_initial_table_batches(
         &mut self,
@@ -487,6 +515,40 @@ impl PackedExportContext {
         for (batch_idx, batch) in batches.iter().enumerate() {
             descriptors.push(
                 self.write_initial_batch_data_file(table_root, batch_idx, batches.len(), batch)
+                    .await?,
+            );
+        }
+        Ok(descriptors)
+    }
+
+    async fn write_initial_shard_data_file_descriptors(
+        &mut self,
+        table: &ResolvedExportTable,
+        table_root: &IcebergTableLocation,
+        schema_batch: &IcebergColumnBatch,
+    ) -> Result<Vec<IcebergSpecDataFile>> {
+        let range = TableRowKeyRange::new(self.keyspace_id(), table.table_info.id);
+        let shard_ranges = self.shard_scan_ranges(&range);
+        let batch_count = shard_ranges.len().max(1);
+        let mut descriptors = Vec::with_capacity(batch_count);
+        for (batch_idx, shard_range) in shard_ranges.iter().enumerate() {
+            let columns = self.scan_table_columns_in_range(table, shard_range).await?;
+            if export_columns_are_empty(&columns) {
+                continue;
+            }
+            let batch = table
+                .build_iceberg_table_batch(columns)?
+                .with_fresh_field_ids()?;
+            schema_batch.validate_same_publish_table(&batch)?;
+            schema_batch.validate_same_publish_schema(&batch)?;
+            descriptors.push(
+                self.write_initial_batch_data_file(table_root, batch_idx, batch_count, &batch)
+                    .await?,
+            );
+        }
+        if descriptors.is_empty() {
+            descriptors.push(
+                self.write_initial_batch_data_file(table_root, 0, 1, schema_batch)
                     .await?,
             );
         }

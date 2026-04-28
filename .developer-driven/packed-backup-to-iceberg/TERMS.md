@@ -84,3 +84,6 @@ Parquet writer property 中之 codec 选择。今 `IcebergColumnBatch::encode_pa
 
 Parquet Type Conversion Error
 `ErrorKind::ParquetTypeConversion` 所载之结构化转换故障。其内含 row index、column name、预期 datum 门类、实得 TiDB datum 门类、Iceberg primitive、或 Parquet physical type，调用方可 match 其 variant，而非解析 error string。
+
+Shard-Streaming Publish
+`PackedExportContext::publish_initial_table` 所行之 table publish 术：按 shard range 逐段 scan、逐段写 Parquet，仅留 Iceberg data-file descriptor 以成 manifest / metadata；不再先蓄全 table 之 `IcebergColumnBatch` 于 memory。

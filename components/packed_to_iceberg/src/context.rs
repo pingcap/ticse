@@ -16,6 +16,7 @@ use native_br::snapshot_reader::{
     SnapshotKvScanner, new_default_snapshot_read_ctx, new_default_snapshot_txn_chunk_manager,
 };
 use schema::{KvScanner, load_schema, schema::DbInfo};
+use tikv_util::sys::thread::StdThreadBuildWrapper;
 use txn_types::TimeStamp;
 
 use crate::{
@@ -253,13 +254,12 @@ impl PackedExportContext {
         table: &ResolvedExportTable,
         range: &TableRowKeyRange,
     ) -> Result<ExportColumns> {
-        let row_schema = crate::ExportRowSchema::new(&table.table_info)?;
-        let pairs = self
-            .scanner()
-            .scan(range.start(), range.end(), self.read_ts())
-            .await
-            .map_err(|e| ErrorKind::RawMessage(e.to_string()))?;
-        table.decode_columns(row_schema, pairs)
+        let result = scan_table_columns_across_runtime_boundary(
+            self.scanner(),
+            table.clone(),
+            range.clone(),
+        );
+        std::future::ready(result).await
     }
 
     pub(crate) fn shard_count(&self, range: &TableRowKeyRange) -> usize {
@@ -313,8 +313,7 @@ impl PackedExportContext {
         table: &ResolvedExportTable,
         table_object_key: impl Into<String>,
     ) -> Result<IcebergMetadataFileFacts> {
-        let batches = self.build_iceberg_table_batches_by_shard(table).await?;
-        self.publish_initial_table_batches(&batches, table_object_key)
+        self.publish_initial_table_by_shard(table, table_object_key.into())
             .await
     }
 
@@ -330,4 +329,42 @@ impl PackedExportContext {
         )
         .await
     }
+}
+
+fn scan_table_columns_across_runtime_boundary(
+    scanner: Arc<SnapshotKvScanner>,
+    table: ResolvedExportTable,
+    range: TableRowKeyRange,
+) -> Result<ExportColumns> {
+    if tokio::runtime::Handle::try_current().is_ok() {
+        let worker = std::thread::Builder::new()
+            .name("packed-export-scan".to_owned())
+            .spawn_wrapper(move || scan_table_columns_sync(scanner, table, range))
+            .map_err(|e| {
+                ErrorKind::RawMessage(
+                    format_args!("failed to spawn packed export scan worker: {e}").to_string(),
+                )
+            })?;
+        worker
+            .join()
+            .map_err(|_| ErrorKind::RawMessage("packed export scan worker panicked".to_string()))?
+    } else {
+        scan_table_columns_sync(scanner, table, range)
+    }
+}
+
+fn scan_table_columns_sync(
+    scanner: Arc<SnapshotKvScanner>,
+    table: ResolvedExportTable,
+    range: TableRowKeyRange,
+) -> Result<ExportColumns> {
+    let row_schema = crate::ExportRowSchema::new(&table.table_info)?;
+    let mut pairs = Vec::new();
+    scanner
+        .for_each_visible_kv_in_range(range.start(), range.end(), |key, _, value| {
+            pairs.push((key.to_vec(), value.to_vec()));
+            true
+        })
+        .map_err(|e| ErrorKind::RawMessage(e.to_string()))?;
+    table.decode_columns(row_schema, pairs)
 }
