@@ -609,7 +609,11 @@ impl RaftBatchSystem {
         // heartbeat.
         update_storage_stats();
         // Then schedule periodic storage stats updates.
-        bg_worker.spawn_interval_task(get_update_storage_stats_interval(), update_storage_stats);
+        bg_worker.spawn_interval_task_with_delay(
+            get_update_storage_stats_interval(),
+            get_update_storage_stats_interval(),
+            update_storage_stats,
+        );
     }
 
     fn update_store_usage_stats(
