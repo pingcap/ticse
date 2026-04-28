@@ -22,7 +22,7 @@ use crate::{
     ErrorKind, ExportColumns, ExportTableTarget, IcebergColumnBatch, IcebergDataFileFacts,
     IcebergMetadataFileFacts, ResolvedExportTable, Result, ResultContext,
     export::{ExportTableResolver, TableRowKeyRange},
-    metadata::IcebergLocation,
+    metadata::ObjectLocation,
 };
 /// The export-facing offline snapshot context built directly from one packed
 /// backup.
@@ -35,7 +35,7 @@ pub struct PackedExportContext {
     read_ts: TimeStamp,
     io: Arc<PackedExportIo>,
     scanner: Arc<SnapshotKvScanner>,
-    iceberg_location: IcebergLocation,
+    object_bucket: String,
 }
 
 struct PackedExportIo {
@@ -128,7 +128,7 @@ impl PackedExportContext {
                     .map(|file_type| ((file.file_id, file_type), file.file_abs_path.clone()))
             })
             .collect();
-        let iceberg_location = IcebergLocation::new(dfs.get_storage_name());
+        let object_bucket = dfs.get_storage_name();
         let io = Arc::new(PackedExportIo::new(dfs, file_keys));
         let content_dfs: Arc<dyn Dfs> = io.clone();
         let txn_chunk_manager = new_default_snapshot_txn_chunk_manager(content_dfs.clone());
@@ -144,7 +144,7 @@ impl PackedExportContext {
             read_ts,
             io,
             scanner,
-            iceberg_location,
+            object_bucket,
         }
     }
 
@@ -167,13 +167,13 @@ impl PackedExportContext {
         object_dfs: Arc<dyn Dfs>,
         scanner: SnapshotKvScanner,
     ) -> Self {
-        let iceberg_location = IcebergLocation::new(object_dfs.get_storage_name());
+        let object_bucket = object_dfs.get_storage_name();
         Self {
             keyspace_id,
             read_ts,
             io: Arc::new(PackedExportIo::new(object_dfs, HashMap::new())),
             scanner: Arc::new(scanner),
-            iceberg_location,
+            object_bucket,
         }
     }
 
@@ -274,12 +274,12 @@ impl PackedExportContext {
             .collect()
     }
 
-    pub(crate) fn s3_location(&self, object_key: &str) -> Result<String> {
-        self.iceberg_location.s3_location(object_key)
+    pub(crate) fn object_location(&self, object_key: &str) -> Result<ObjectLocation> {
+        ObjectLocation::from_s3_key(&self.object_bucket, object_key)
     }
 
-    pub(crate) fn s3_object_key(&self, location: &str) -> Result<String> {
-        self.iceberg_location.s3_object_key(location)
+    pub(crate) fn object_location_from_location(&self, location: &str) -> Result<ObjectLocation> {
+        ObjectLocation::from_location_for_s3_bucket(&self.object_bucket, location)
     }
 
     pub(crate) async fn put_object(&mut self, object_key: String, data: Bytes) -> Result<()> {
@@ -303,8 +303,8 @@ impl PackedExportContext {
         &self,
         facts: &IcebergDataFileFacts,
     ) -> Result<iceberg::spec::DataFile> {
-        let location = self.iceberg_location.s3_location(&facts.object_key)?;
-        facts.describe_at_location(location)
+        let location = self.object_location(&facts.object_key)?;
+        facts.describe_at_location(location.location())
     }
 
     /// Scan and publish one resolved table as a brand-new Iceberg table.

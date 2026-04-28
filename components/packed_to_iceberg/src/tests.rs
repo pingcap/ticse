@@ -57,7 +57,7 @@ use uuid::Uuid;
 use super::*;
 use crate::{
     export::{ExportTableResolver, TableRowKeyRange},
-    metadata::IcebergLocation,
+    metadata::ObjectLocation,
     snapshot_reader::{SnapshotKvScanner, new_default_snapshot_read_ctx},
     type_codec::TypeCodec,
 };
@@ -453,9 +453,9 @@ impl<T: Dfs + ?Sized> TestDfsObjectExt for T {
 
     fn iceberg_object_key(&self, location: &str) -> String {
         let storage_name = self.get_storage_name();
-        IcebergLocation::new(&storage_name)
-            .s3_object_key(location)
+        ObjectLocation::from_location_for_s3_bucket(&storage_name, location)
             .unwrap()
+            .key()
     }
 }
 
@@ -699,9 +699,12 @@ impl StoredPublishedIcebergTable {
     }
 
     fn parquet_object_key_for_entry(&self, storage_name: &str, entry_idx: usize) -> String {
-        IcebergLocation::new(storage_name)
-            .s3_object_key(self.manifest.entries()[entry_idx].file_path())
-            .unwrap()
+        ObjectLocation::from_location_for_s3_bucket(
+            storage_name,
+            self.manifest.entries()[entry_idx].file_path(),
+        )
+        .unwrap()
+        .key()
     }
 }
 
@@ -1172,11 +1175,6 @@ fn playground_error_context_preserves_source_and_context_stack() {
         vec!["failed to write data file", "failed to publish table"]
     );
     assert_eq!(wrapped.to_string(), "failed to publish table");
-
-    let location_error = IcebergLocation::new("bucket")
-        .s3_object_key("not a url")
-        .unwrap_err();
-    assert!(matches!(location_error.kind(), ErrorKind::Url(_)));
 }
 
 #[test]
@@ -2877,22 +2875,6 @@ fn iceberg_data_file_descriptor_converts_to_official_data_file() {
     assert_eq!(data_file.file_size_in_bytes(), 517);
     assert_eq!(data_file.record_count(), 2);
     assert!(data_file.partition().fields().is_empty());
-}
-
-#[test]
-fn describe_iceberg_data_file_for_s3_dfs_rejects_missing_storage_name() {
-    let facts = IcebergDataFileFacts {
-        object_key: "tmp/packed-to-iceberg/orders.parquet".to_owned(),
-        file_size_bytes: 517,
-        row_count: 2,
-    };
-    let ctx = test_io_context(Arc::new(MockObjectDfs::with_storage_name("")));
-    let err = ctx.describe_data_file(&facts).unwrap_err();
-
-    assert_eq!(
-        err.to_string(),
-        "cannot build s3 iceberg location without DFS storage name"
-    );
 }
 
 #[test]

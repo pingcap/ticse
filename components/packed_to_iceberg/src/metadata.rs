@@ -221,8 +221,9 @@ impl IcebergTableMetadataExt for IcebergSpecTableMetadata {
                 .as_millis(),
         )
         .with_context("current unix timestamp exceeded i64 milliseconds")?;
-        let manifest_list = IcebergTableLocation::new(self.location())
-            .initial_manifest_list_location(snapshot_id)?;
+        let manifest_list = IcebergTableLocation::from_location(self.location())?
+            .initial_manifest_list_location(snapshot_id)
+            .location();
         Ok(IcebergSpecSnapshot::builder()
             .with_snapshot_id(snapshot_id)
             .with_sequence_number(self.next_sequence_number())
@@ -334,18 +335,19 @@ impl PackedExportContext {
             .into());
         };
         let fresh_batches = first_batch.fresh_publish_batches_with(rest_batches)?;
-        let table_location = self.s3_location(&table_object_key)?;
-        let table_root = IcebergTableLocation::new(&table_location);
+        let table_location = self.object_location(&table_object_key)?;
+        let table_root = IcebergTableLocation::new(table_location.clone());
         let mut descriptors = Vec::with_capacity(fresh_batches.len());
         for (batch_idx, batch) in fresh_batches.iter().enumerate() {
             let data_location =
-                table_root.initial_data_location_for_batch(batch_idx, fresh_batches.len())?;
-            let data_object_key = self.s3_object_key(&data_location)?;
+                table_root.initial_data_location_for_batch(batch_idx, fresh_batches.len());
             let parquet = batch.encode_parquet_bytes()?;
-            let parquet_facts = self.write_parquet_object(&parquet, data_object_key).await?;
-            descriptors.push(parquet_facts.describe_at_location(data_location)?);
+            let parquet_facts = self
+                .write_parquet_object(&parquet, data_location.key())
+                .await?;
+            descriptors.push(parquet_facts.describe_at_location(data_location.location())?);
         }
-        let metadata = fresh_batches[0].build_initial_table_metadata(table_location)?;
+        let metadata = fresh_batches[0].build_initial_table_metadata(table_location.location())?;
         let appended = metadata.with_initial_append_snapshot_files(&descriptors)?;
 
         self.write_initial_snapshot_manifest_files(&appended, &descriptors)
@@ -359,8 +361,9 @@ impl PackedExportContext {
         metadata: &IcebergSpecTableMetadata,
     ) -> Result<IcebergMetadataFileFacts> {
         let metadata_location =
-            IcebergTableLocation::new(metadata.location()).initial_metadata_location()?;
-        let object_key = self.s3_object_key(&metadata_location)?;
+            IcebergTableLocation::new(self.object_location_from_location(metadata.location())?)
+                .initial_metadata_location();
+        let object_key = metadata_location.key();
         let json_bytes = Bytes::from(serde_json::to_vec(metadata).with_context(format_args!(
             "failed to serialize iceberg table metadata for {}",
             metadata.location()
@@ -371,7 +374,7 @@ impl PackedExportContext {
         self.put_object(object_key.clone(), json_bytes).await?;
         Ok(IcebergMetadataFileFacts {
             object_key,
-            metadata_location,
+            metadata_location: metadata_location.location(),
             file_size_bytes,
         })
     }
@@ -393,20 +396,23 @@ impl PackedExportContext {
             )
         })?;
         let manifest_location =
-            IcebergTableLocation::new(metadata.location()).initial_manifest_location()?;
+            IcebergTableLocation::new(self.object_location_from_location(metadata.location())?)
+                .initial_manifest_location();
         let manifest = metadata.manifest_for_snapshot_added_files(snapshot, added_data_files)?;
+        let manifest_location_string = manifest_location.location();
         let (manifest_bytes, manifest_file) = self
-            .stage_manifest_avro(manifest, snapshot.snapshot_id(), &manifest_location)
+            .stage_manifest_avro(manifest, snapshot.snapshot_id(), &manifest_location_string)
             .await?;
-        let manifest_object_key = self.s3_object_key(&manifest_location)?;
+        let manifest_object_key = manifest_location.key();
         self.put_object(manifest_object_key.clone(), manifest_bytes.clone())
             .await?;
 
-        let manifest_list_location = snapshot.manifest_list().to_owned();
+        let manifest_list_location =
+            self.object_location_from_location(snapshot.manifest_list())?;
         let manifest_list_bytes = self
             .stage_manifest_list_avro(metadata, snapshot, manifest_file)
             .await?;
-        let manifest_list_object_key = self.s3_object_key(&manifest_list_location)?;
+        let manifest_list_object_key = manifest_list_location.key();
         self.put_object(
             manifest_list_object_key.clone(),
             manifest_list_bytes.clone(),
@@ -415,7 +421,7 @@ impl PackedExportContext {
 
         Ok(IcebergSnapshotManifestFacts {
             manifest_object_key,
-            manifest_location,
+            manifest_location: manifest_location_string,
             manifest_file_size_bytes: u64::try_from(manifest_bytes.len()).with_context(
                 format_args!(
                     "failed to report size for iceberg manifest object {}",
@@ -423,7 +429,7 @@ impl PackedExportContext {
                 ),
             )?,
             manifest_list_object_key,
-            manifest_list_location,
+            manifest_list_location: manifest_list_location.location(),
             manifest_list_file_size_bytes: u64::try_from(manifest_list_bytes.len()).with_context(
                 format_args!(
                     "failed to report size for iceberg manifest list object {}",
@@ -566,139 +572,170 @@ impl IcebergColumnBatch {
     }
 }
 
-pub(crate) struct IcebergLocation {
-    storage_name: String,
+/// Verified object-store location used by Iceberg metadata and DFS writes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ObjectLocation {
+    bucket: String,
+    storage_schema: String,
+    segments: Vec<String>,
 }
 
-impl IcebergLocation {
-    pub(crate) fn new(storage_name: impl AsRef<str>) -> Self {
-        Self {
-            storage_name: storage_name.as_ref().to_owned(),
-        }
+impl ObjectLocation {
+    pub(crate) const S3_STORAGE_SCHEMA: &'static str = "s3";
+
+    pub(crate) fn from_s3_key(bucket: impl Into<String>, key: impl Into<String>) -> Result<Self> {
+        let key = key.into();
+        let segments = key.split('/').map(str::to_owned).collect::<Vec<_>>();
+        Self::from_s3_segments(bucket, segments, &key)
     }
 
-    pub(crate) fn s3_location(&self, object_key: &str) -> Result<String> {
-        if self.storage_name.is_empty() {
-            return Err(ErrorKind::RawMessage(
-                "cannot build s3 iceberg location without DFS storage name".to_string(),
-            )
-            .into());
-        }
-        if object_key.is_empty() {
-            return Err(ErrorKind::RawMessage(
-                "cannot build s3 iceberg location with empty object key".to_string(),
-            )
-            .into());
-        }
-        if object_key.starts_with('/') || object_key.ends_with('/') {
-            return Err(ErrorKind::RawMessage(
-                format_args!(
-                    "cannot build s3 iceberg location from non-relative object key {object_key}"
-                )
-                .to_string(),
-            )
-            .into());
-        }
-        if object_key.split('/').any(|segment| segment.is_empty()) {
-            return Err(ErrorKind::RawMessage(
-                format_args!(
-                    "cannot build s3 iceberg location from non-normalized object key {object_key}"
-                )
-                .to_string(),
-            )
-            .into());
-        }
+    fn from_s3_segments(
+        bucket: impl Into<String>,
+        segments: Vec<String>,
+        source: &str,
+    ) -> Result<Self> {
+        let bucket = bucket.into();
 
-        let mut url =
-            Url::parse(&format!("s3://{}/", self.storage_name)).with_context(format_args!(
-                "failed to start s3 iceberg location for bucket {}",
-                self.storage_name
+        if bucket.is_empty() {
+            return Err(ErrorKind::RawMessage(
+                "iceberg object location bucket cannot be empty".to_string(),
+            )
+            .into());
+        }
+        let base_url = Url::parse(&format!("{}://{bucket}/", Self::S3_STORAGE_SCHEMA))
+            .with_context(format_args!(
+                "failed to build iceberg object location for bucket {bucket}"
             ))?;
-        {
-            let mut segments = url.path_segments_mut().map_err(|_| {
-                ErrorKind::RawMessage(
-                    format_args!(
-                        "failed to start s3 iceberg location for bucket {}",
-                        self.storage_name
-                    )
-                    .to_string(),
-                )
-            })?;
-            segments.clear();
-            for segment in object_key.split('/') {
-                segments.push(segment);
-            }
-        }
-        Ok(url.to_string())
-    }
-
-    pub(crate) fn s3_object_key(&self, location: &str) -> Result<String> {
-        if self.storage_name.is_empty() {
+        if base_url.host_str() != Some(bucket.as_str()) || base_url.path() != "/" {
             return Err(ErrorKind::RawMessage(
-                "cannot derive s3 iceberg object key without DFS storage name".to_string(),
+                format_args!("invalid iceberg object location bucket {bucket}").to_string(),
             )
             .into());
         }
-        let url = Url::parse(location).with_context(format_args!(
-            "failed to parse s3 iceberg location {location}"
-        ))?;
-        if url.scheme() != "s3" {
+        if segments.is_empty() || segments.iter().any(|segment| segment.is_empty()) {
             return Err(ErrorKind::RawMessage(
-                format_args!("cannot derive s3 iceberg object key from non-s3 location {location}")
+                format_args!("iceberg object location key must be normalized: {source}")
+                    .to_string(),
+            )
+            .into());
+        }
+
+        Ok(Self {
+            bucket,
+            storage_schema: Self::S3_STORAGE_SCHEMA.to_owned(),
+            segments,
+        })
+    }
+
+    pub(crate) fn from_location(location: &str) -> Result<Self> {
+        let url = Url::parse(location).with_context(format_args!(
+            "failed to parse iceberg object location {location}"
+        ))?;
+        if !url.username().is_empty()
+            || url.password().is_some()
+            || url.port().is_some()
+            || url.query().is_some()
+            || url.fragment().is_some()
+        {
+            return Err(ErrorKind::RawMessage(
+                format_args!("iceberg object location has unsupported URI parts: {location}")
+                    .to_string(),
+            )
+            .into());
+        }
+        if url.scheme() != Self::S3_STORAGE_SCHEMA {
+            return Err(ErrorKind::RawMessage(
+                format_args!("unsupported iceberg object storage schema {}", url.scheme())
                     .to_string(),
             )
             .into());
         }
         let bucket = url.host_str().ok_or_else(|| {
             ErrorKind::RawMessage(
-                format_args!(
-                    "cannot derive s3 iceberg object key from bucket-less location {location}"
-                )
-                .to_string(),
+                format_args!("iceberg object location has no bucket: {location}").to_string(),
             )
         })?;
-        if bucket != self.storage_name.as_str() {
-            return Err(ErrorKind::RawMessage(format_args!(
-                "cannot derive s3 iceberg object key for DFS bucket {} from location {location}",
-                self.storage_name
-            ).to_string())
-            .into());
-        }
         let segments = url
             .path_segments()
             .ok_or_else(|| {
-                ErrorKind::RawMessage(format_args!(
-                    "cannot derive s3 iceberg object key from non-hierarchical location {location}"
-                ).to_string())
+                ErrorKind::RawMessage(
+                    format_args!("iceberg object location has no object key: {location}")
+                        .to_string(),
+                )
             })?
+            .map(str::to_owned)
             .collect::<Vec<_>>();
-        if segments.is_empty() || segments.iter().any(|segment| segment.is_empty()) {
+        Self::from_s3_segments(bucket, segments, location)
+    }
+
+    pub(crate) fn from_location_for_s3_bucket(
+        bucket: impl AsRef<str>,
+        location: &str,
+    ) -> Result<Self> {
+        let bucket = bucket.as_ref();
+        let object_location = Self::from_location(location)?;
+        if object_location.bucket != bucket {
             return Err(ErrorKind::RawMessage(
                 format_args!(
-                    "cannot derive s3 iceberg object key from non-normalized location {location}"
+                    "iceberg object location {location} is not under {}://{bucket}",
+                    Self::S3_STORAGE_SCHEMA
                 )
                 .to_string(),
             )
             .into());
         }
-        Ok(segments.join("/"))
+        Ok(object_location)
+    }
+
+    pub(crate) fn key(&self) -> String {
+        self.segments.join("/")
+    }
+
+    pub(crate) fn location(&self) -> String {
+        let mut url = Url::parse(&format!("{}://{}/", self.storage_schema, self.bucket))
+            .expect("verified object location must have a valid storage root");
+        {
+            let mut segments = url
+                .path_segments_mut()
+                .expect("verified object location must be hierarchical");
+            segments.clear();
+            for segment in &self.segments {
+                segments.push(segment);
+            }
+        }
+        url.to_string()
+    }
+
+    fn child(&self, child_dir: &str, file_name: &str) -> Self {
+        let mut segments = self.segments.clone();
+        segments.push(child_dir.to_owned());
+        segments.push(file_name.to_owned());
+        Self {
+            bucket: self.bucket.clone(),
+            storage_schema: self.storage_schema.clone(),
+            segments,
+        }
     }
 }
 
-struct IcebergTableLocation<'a> {
-    table_location: &'a str,
+struct IcebergTableLocation {
+    table_location: ObjectLocation,
 }
 
-impl<'a> IcebergTableLocation<'a> {
-    fn new(table_location: &'a str) -> Self {
+impl IcebergTableLocation {
+    fn new(table_location: ObjectLocation) -> Self {
         Self { table_location }
+    }
+
+    fn from_location(table_location: &str) -> Result<Self> {
+        Ok(Self::new(ObjectLocation::from_location(table_location)?))
     }
 
     fn initial_data_location_for_batch(
         &self,
         batch_idx: usize,
         batch_count: usize,
-    ) -> Result<String> {
+    ) -> ObjectLocation {
         let file_name = if batch_count <= 1 {
             format!("00000-{}.parquet", Uuid::new_v4())
         } else {
@@ -707,59 +744,25 @@ impl<'a> IcebergTableLocation<'a> {
         self.child_location("data", &file_name)
     }
 
-    fn initial_metadata_location(&self) -> Result<String> {
+    fn initial_metadata_location(&self) -> ObjectLocation {
         self.child_location(
             "metadata",
             &format!("00000-{}.metadata.json", Uuid::new_v4()),
         )
     }
 
-    fn initial_manifest_location(&self) -> Result<String> {
+    fn initial_manifest_location(&self) -> ObjectLocation {
         self.child_location("metadata", &format!("{}-m0.avro", Uuid::new_v4()))
     }
 
-    fn initial_manifest_list_location(&self, snapshot_id: i64) -> Result<String> {
+    fn initial_manifest_list_location(&self, snapshot_id: i64) -> ObjectLocation {
         self.child_location(
             "metadata",
             &format!("snap-{snapshot_id}-1-{}.avro", Uuid::new_v4()),
         )
     }
 
-    fn child_location(&self, child_dir: &str, file_name: &str) -> Result<String> {
-        let mut url = Url::parse(self.table_location).with_context(format_args!(
-            "failed to parse iceberg table location {}",
-            self.table_location
-        ))?;
-        let path_segments =
-            url.path_segments().ok_or_else(|| {
-                ErrorKind::RawMessage(format_args!(
-                "cannot derive iceberg child location from non-hierarchical table location {}",
-                self.table_location
-            ).to_string())
-            })?;
-        let segments = path_segments.collect::<Vec<_>>();
-        if segments.is_empty() || segments.iter().any(|segment| segment.is_empty()) {
-            return Err(ErrorKind::RawMessage(
-                format_args!(
-                    "cannot derive iceberg child location from non-normalized table location {}",
-                    self.table_location
-                )
-                .to_string(),
-            )
-            .into());
-        }
-        {
-            let mut path = url.path_segments_mut().map_err(|_| {
-                ErrorKind::RawMessage(
-                    format_args!(
-                        "cannot derive iceberg child location from table location {}",
-                        self.table_location
-                    )
-                    .to_string(),
-                )
-            })?;
-            path.pop_if_empty().push(child_dir).push(file_name);
-        }
-        Ok(url.to_string())
+    fn child_location(&self, child_dir: &str, file_name: &str) -> ObjectLocation {
+        self.table_location.child(child_dir, file_name)
     }
 }

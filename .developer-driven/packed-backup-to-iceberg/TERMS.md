@@ -19,6 +19,9 @@ Iceberg 表之根目录；其下含 data files 与 metadata files。本题终局
 Object Key
 S3/MinIO bucket 内对象之相对路径。若 DFS 已定 bucket，则可以此 key 直取 packed meta，而不必再经过 `packed_backup/` 之命名约定。
 
+ObjectLocation
+`components/packed_to_iceberg` 内表示 Iceberg/DFS 对象位置之 verified type：持 bucket、storage_schema、与 object key segments。构造时验证 bucket 与 segments；构造后 `key()` 供 DFS 写入，`location()` 供 Iceberg metadata。
+
 Export Library Seam
 供 CLI、后台任务、或他种调用方共用之导出入口。此题终局之表面，应是 library seam，而非仅 `cse-ctl` 下一条命令。
 
