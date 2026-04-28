@@ -52,6 +52,10 @@
   bootstraps may be installed directly from origin WAL.
 - Any collected bootstrap whose `shard_meta.parent.is_some()` is cleared
   instead of cached. Replay does not install that origin payload directly.
+- When replay installs a cached live bootstrap for a keyspace that is already
+  active in kvengine, it also reloads that shard into kvengine immediately so
+  the same sync round can continue apply instead of treating the region as
+  outside the loaded keyspace set.
 
 ### newly_bootstrapped_regions
 - `MergedEngine` maintains a `Vec<u64>` that accumulates region IDs each time
@@ -193,6 +197,36 @@
 - A delayed region is destroyed once its dependents are removed.
 - Destroyed regions are marked as `TRUNCATE_ALL_INDEX` to prevent reuse.
 
+### Admin-only unsafe recover clear
+- `unsafe_recover.rs` contains the admin-only clear path used by
+  replication_worker `POST /cdc/unsafe_recover/clear`.
+- `unsafe_recover_check_clear_regions` is stricter than ordinary
+  `destroy_regions()`: every dependent of every requested region must also be
+  in the explicit request set, otherwise the whole request is rejected before
+  any local state is mutated.
+- `unsafe_recover_execute_clear_regions` intentionally copies the normal
+  destroy body instead of changing `destroy_regions()`. This keeps the safe
+  replay path unchanged while allowing admin clear to synchronously remove the
+  full requested set.
+- Admin clear destroys the explicit request one region at a time in the
+  caller-visible order instead of reordering it dependents-first. If the
+  process does fail partway through that rare admin flow, restart rebuilds the
+  dependency graph from replay/bootstrap state before apply resumes.
+- When a cleared child removes the last dependency edge from a parent that is
+  already tombstoned in `delay_destroy_regions`, the parent is immediately
+  pulled into the same destroy pass. This mirrors normal dependency-unblock
+  behavior and avoids delayed tombstone parents getting stuck forever.
+- Admin clear drops the entire `region_progresses` entry instead of leaving a
+  tombstoned replay progress behind. This removes stale in-memory log state and
+  manifest `uncommitted_entries`, and lets later WAL recreate the region if the
+  same region ID moves back into the included store set.
+- Admin clear still truncates local rfengine state to `TRUNCATE_ALL_INDEX`, but
+  merged-engine treats that marker as "no reusable bootstrap" for live replay
+  re-entry. If the keyspace is still active locally, the returning live
+  bootstrap also reloads the kv shard so replay resumes without re-adding the
+  keyspace. Ordinary destroy paths remain unchanged: they keep the region
+  progress tombstoned and therefore still block reuse in the safe path.
+
 ## Recovery flows
 ### Recovery from backup
 - Used when the manifest has no stored progress (fresh or wiped state).
@@ -276,6 +310,9 @@
   sources is emitted at commit-merge acceptance (logical destroy), not delayed
   physical cleanup.
 - `get_*` helpers expose store progress, synced target ts, and keyspace regions.
+- `unsafe_recover_check_clear_regions` and
+  `unsafe_recover_execute_clear_regions` implement the admin-only stale-region
+  destroy flow without changing the normal replay destroy path.
 
 ## Maintenance tips
 - If sync stalls with postponed regions, inspect pending merge states and

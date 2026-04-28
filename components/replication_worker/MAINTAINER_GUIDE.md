@@ -26,6 +26,8 @@
 ## Core modules and responsibilities
 - `worker.rs` drives the main loop, keyspace orchestration, CDC register state
   machines, WAL syncing, and resolved-ts emission.
+- `unsafe_recover.rs` contains unsafe-recover clear validation, execution, and
+  CDC cleanup paths for regions/keyspaces.
 - `apply_observer.rs` converts apply write batches into CDC events and lock
   tracking updates.
 - `delegate.rs` keeps per-region request state, buffered events, and the region
@@ -379,6 +381,9 @@
   `include_only_store_addr_keywords` is empty.
 - It is applied during rfengine fetches and during backup target construction.
 - This is used to ignore stores that should not be part of replication.
+- The same skip/include logic is also reused by the admin-only
+  `POST /cdc/unsafe_recover/clear` precheck. A region can only be cleared after all
+  of its current upstream peers are already outside the active replay store set.
 
 ### Tolerated store errors
 - Both rfengine fetch and backup selection can tolerate a limited number of
@@ -482,6 +487,37 @@
 - `/cdc/api/v2/changefeeds` is intercepted to inject keyspace-specific
   validation and to run start_ts safety checks.
 - `/cdc/keyspace` GET returns the current set of keyspace IDs from the worker.
+- `/cdc/unsafe_recover/clear` is intercepted locally and never forwarded to
+  TiCDC.
+  It accepts exactly one selector (`region_id` or `keyspace_id`) plus optional
+  `dry_run`.
+- The scheduler always returns JSON with `success` and `dry_run`. Success
+  responses return the resolved target region IDs; failures return a `reason`.
+- The request is scheduled onto the worker main loop as
+  `CdcMsg::UnsafeRecoverClear`, so it runs in the same serialized mutation path
+  as ordinary merged-engine updates.
+
+## Unsafe recover clear flow
+- This API is for deleting stale local replay state from merged_engine after
+  replication_worker has intentionally stopped replaying the upstream region.
+- The flow is synchronous and single-threaded:
+  resolve local target regions, precheck upstream skipped stores, validate
+  merged-engine dependencies, optionally stop at `dry_run`, flush the apply
+  observer, execute the destroy path, then remove CDC delegates/caches.
+- The upstream skipped-store precheck still runs on the worker main loop, but
+  it is bounded by `unsafe_recover_clear_pd_precheck_timeout`. A timeout is
+  treated as an infrastructure failure for the admin request rather than as an
+  operator-input rejection.
+- `region_id` only succeeds for a live local replay region. `keyspace_id`
+  resolves all live local replay regions in the keyspace and sorts them for a
+  deterministic operator-visible result.
+- The response reports only the explicit requested region set. Internal cleanup
+  may also destroy delayed tombstone parents when the final dependency edge is
+  removed; that side effect is logged but not surfaced in the HTTP payload.
+- The merged-engine execution step keeps the operator-visible request order
+  instead of reordering dependents-first. That admin flow is expected to be
+  rare, and restart can rebuild dependency edges from replay/bootstrap state if
+  the process exits mid-clear.
 
 ## Safepoint management
 ### Ensuring start_ts safety

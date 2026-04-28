@@ -420,12 +420,14 @@ impl RaftBatchSystem {
             .unwrap();
         self.join_handles.push(handle);
 
-        self.router.send_store(StoreMsg::Start {
-            store: ctx.store.clone(),
-        });
         // Spawn statistics task in background worker to periodically update
         // metrics of storage usage
         self.init_store_usage_stats_task(engines, background_worker, &cfg.value());
+        // Initialize disk stats before startup so the first store heartbeat does
+        // not report a zero capacity.
+        self.router.send_store(StoreMsg::Start {
+            store: ctx.store.clone(),
+        });
         Ok(())
     }
 
@@ -595,128 +597,165 @@ impl RaftBatchSystem {
         let mut last_disk_status = disk::get_disk_status(0);
         let mut last_capacity = disk::get_disk_capacity();
         let mut last_available = disk::get_disk_available_size();
-        bg_worker
-            .spawn_interval_task(get_update_storage_stats_interval(), move || {
-                // Get statistics of all shards.
-                let kv_all_shard_stats = engines.kv.get_all_shard_stats();
-                kvengine::Engine::update_region_huge_table_bytes_metrics(
-                    &kv_all_shard_stats,
-                    engines.kv.opts.max_mem_table_size,
+        let mut update_storage_stats = move || {
+            Self::update_store_usage_stats(
+                &engines,
+                &disk_usage_checker,
+                &router,
+                separated_raft_mount_path,
+                need_update_disk_status,
+                &mut last_disk_status,
+                &mut last_capacity,
+                &mut last_available,
+            );
+        };
+        // Run once synchronously so disk stats are ready before the first store
+        // heartbeat.
+        update_storage_stats();
+        // Then, schedule periodic storage stats updates. Since
+        // initialization is already complete, trigger the task in
+        // the next cycle using the configured interval delay.
+        bg_worker.spawn_interval_task_with_delay(
+            get_update_storage_stats_interval(),
+            get_update_storage_stats_interval(),
+            update_storage_stats,
+        );
+    }
+
+    fn update_store_usage_stats(
+        engines: &Engines,
+        disk_usage_checker: &DiskUsageChecker,
+        router: &RaftRouter,
+        separated_raft_mount_path: bool,
+        need_update_disk_status: bool,
+        last_disk_status: &mut disk::DiskUsage,
+        last_capacity: &mut u64,
+        last_available: &mut u64,
+    ) {
+        let kv_all_shard_stats = engines.kv.get_all_shard_stats();
+        kvengine::Engine::update_region_huge_table_bytes_metrics(
+            &kv_all_shard_stats,
+            engines.kv.opts.max_mem_table_size,
+        );
+        let kv_engine_stats = engines.kv.get_engine_stats(kv_all_shard_stats);
+        let kv_size = kv_engine_stats.total_data_size;
+        let raft_size = engines.raft.get_engine_stats().disk_size;
+        let used_size = kv_size + raft_size;
+        if let Some((cur_disk_status, cur_kv_disk_status, raft_disk_status, capacity, available)) =
+            disk_usage_checker.inspect()
+        {
+            if *last_disk_status != cur_disk_status {
+                warn!(
+                    "disk usage {:?}->{:?} (rfengine usage: {:?}, kvengine usage: {:?}), seperated raft mount={}, kv available={}, kv={}, raft={}, capacity={}",
+                    *last_disk_status,
+                    cur_disk_status,
+                    raft_disk_status,
+                    cur_kv_disk_status,
+                    separated_raft_mount_path,
+                    available,
+                    kv_size,
+                    raft_size,
+                    capacity
                 );
-                let kv_engine_stats = engines.kv.get_engine_stats(kv_all_shard_stats);
-                let kv_size = kv_engine_stats.total_data_size;
-                let raft_size = engines
-                    .raft
-                    .get_engine_stats().disk_size;
-                let used_size = kv_size + raft_size;
-                // Check the disk usage and update the disk usage status.
-                if let Some((cur_disk_status, cur_kv_disk_status, raft_disk_status, capacity, available)) =
-                    disk_usage_checker.inspect()
-                {
-                    if last_disk_status != cur_disk_status {
-                        warn!(
-                            "disk usage {:?}->{:?} (rfengine usage: {:?}, kvengine usage: {:?}), seperated raft mount={}, kv available={}, kv={}, raft={}, capacity={}",
-                            last_disk_status,
-                            cur_disk_status,
-                            raft_disk_status,
-                            cur_kv_disk_status,
-                            separated_raft_mount_path,
-                            available,
-                            kv_size,
-                            raft_size,
-                            capacity
-                        );
-                    }
-                    // Update disk status if disk space checker is enabled.
-                    if need_update_disk_status {
-                        disk::set_disk_status(cur_disk_status);
-                        // TODO: update disk full status to global context to enable the checking of disk-full.
-                    }
-                    last_disk_status = cur_disk_status;
-                    last_capacity = capacity;
-                    last_available = available;
-                } else {
-                    warn!(
-                        "skip updating store disk capacity/available because disk usage inspection failed";
-                        "last_capacity" => last_capacity,
-                        "last_available" => last_available,
-                        "kv" => kv_size,
-                        "raft" => raft_size,
-                    );
+            }
+            if need_update_disk_status {
+                disk::set_disk_status(cur_disk_status);
+                // TODO: update disk full status to global context to enable the
+                // checking of disk-full.
+            }
+            *last_disk_status = cur_disk_status;
+            *last_capacity = capacity;
+            *last_available = available;
+        } else {
+            warn!(
+                "skip updating store disk capacity/available because disk usage inspection failed";
+                "last_capacity" => *last_capacity,
+                "last_available" => *last_available,
+                "kv" => kv_size,
+                "raft" => raft_size,
+            );
+        }
+        disk::set_disk_capacity(*last_capacity);
+        disk::set_disk_used_size(used_size);
+        disk::set_disk_available_size(*last_available);
+        engines.kv.set_available_space(*last_available);
+        engines
+            .kv
+            .update_memtables_usage(kv_engine_stats.mem_tables_size);
+        if let kvengine::context::IaCtx::Enabled(mgr, _) = engines.kv.ia_ctx() {
+            mgr.notify_total_data_size(kv_engine_stats.ia.data_size);
+        }
+        for &id_ver in &kv_engine_stats.ready_destroy_range_shards {
+            if let Ok(shard) = engines.kv.get_shard_with_ver(id_ver.id, id_ver.ver) {
+                if !shard.is_active() {
+                    continue;
                 }
-                // Update disk capacity, used size and available size.
-                disk::set_disk_capacity(last_capacity);
-                disk::set_disk_used_size(used_size);
-                disk::set_disk_available_size(last_available);
-                // Update the avalable size for kvengine.
-                engines.kv.set_available_space(last_available);
-                engines.kv.update_memtables_usage(kv_engine_stats.mem_tables_size);
-                if let kvengine::context::IaCtx::Enabled(mgr, _) = engines.kv.ia_ctx() {
-                    mgr.notify_total_data_size(kv_engine_stats.ia.data_size);
-                }
-                for &id_ver in &kv_engine_stats.ready_destroy_range_shards {
-                    if let Ok(shard) = engines
-                        .kv
-                        .get_shard_with_ver(id_ver.id, id_ver.ver)
-                    {
-                        // If the shard is not active, no need to trigger compact.
-                        if !shard.is_active() {
-                            continue;
-                        }
-                        // Send trigger refresh states to peer.
-                        router.send(
-                            shard.id,
-                            PeerMsg::CasualMessage(CasualMessage::TriggerRefreshShardStates),
-                        );
-                    }
-                }
+                router.send(
+                    shard.id,
+                    PeerMsg::CasualMessage(CasualMessage::TriggerRefreshShardStates),
+                );
+            }
+        }
 
-                // Update metrics of this node.
-                STORE_SIZE_GAUGE_VEC
-                    .with_label_values(&["capacity", "", "", ""])
-                    .set(last_capacity as i64);
-                STORE_SIZE_GAUGE_VEC
-                    .with_label_values(&["available", "", "", ""])
-                    .set(last_available as i64);
-                STORE_SIZE_GAUGE_VEC
-                    .with_label_values(&["all_used", "", "", ""])
-                    .set(used_size as i64);
-                // Update metrics of kvengine.
-                for (cf, level_size) in kv_engine_stats.cf_level_sizes.iter().enumerate() {
-                    STORE_ENGINE_SIZE_GAUGE_VEC
-                        .with_label_values(&["kv", kvengine::CF_NAMES[cf]])
-                        .set(level_size.iter().sum::<u64>() as i64);
-                }
+        Self::update_store_usage_metrics(
+            engines,
+            &kv_engine_stats,
+            used_size,
+            *last_capacity,
+            *last_available,
+        );
+    }
 
-                STORE_ENGINE_MEM_QUOTA_GAUGE.set(engines.kv.memtables_quota() as f64);
-                STORE_ENGINE_MEM_SIZE_GAUGE_VEC
-                    .with_label_values(&["kv", "memtable"])
-                    .set(kv_engine_stats.mem_tables_size as i64);
-                STORE_ENGINE_MEM_SIZE_GAUGE_VEC
-                    .with_label_values(&["kv", "block_cache"])
-                    .set(engines.kv.get_cache_size() as i64);
-                STORE_ENGINE_MEM_SIZE_GAUGE_VEC
-                    .with_label_values(&["kv", "block_index"])
-                    .set(kv_engine_stats.in_mem_index_size as i64);
-                STORE_ENGINE_MEM_SIZE_GAUGE_VEC
-                    .with_label_values(&["kv", "table_filter"])
-                    .set(kv_engine_stats.in_mem_filter_size as i64);
+    fn update_store_usage_metrics(
+        engines: &Engines,
+        kv_engine_stats: &kvengine::EngineStats,
+        used_size: u64,
+        capacity: u64,
+        available: u64,
+    ) {
+        STORE_SIZE_GAUGE_VEC
+            .with_label_values(&["capacity", "", "", ""])
+            .set(capacity as i64);
+        STORE_SIZE_GAUGE_VEC
+            .with_label_values(&["available", "", "", ""])
+            .set(available as i64);
+        STORE_SIZE_GAUGE_VEC
+            .with_label_values(&["all_used", "", "", ""])
+            .set(used_size as i64);
+        for (cf, level_size) in kv_engine_stats.cf_level_sizes.iter().enumerate() {
+            STORE_ENGINE_SIZE_GAUGE_VEC
+                .with_label_values(&["kv", kvengine::CF_NAMES[cf]])
+                .set(level_size.iter().sum::<u64>() as i64);
+        }
 
-                STORE_ENGINE_SIZE_GAUGE_VEC
-                    .with_label_values(&["kv", "ia"])
-                    .set(kv_engine_stats.ia.data_size as i64);
-                STORE_ENGINE_SIZE_GAUGE_VEC
-                    .with_label_values(&["kv", "ia_kv"])
-                    .set(kv_engine_stats.ia.kv_size as i64);
+        STORE_ENGINE_MEM_QUOTA_GAUGE.set(engines.kv.memtables_quota() as f64);
+        STORE_ENGINE_MEM_SIZE_GAUGE_VEC
+            .with_label_values(&["kv", "memtable"])
+            .set(kv_engine_stats.mem_tables_size as i64);
+        STORE_ENGINE_MEM_SIZE_GAUGE_VEC
+            .with_label_values(&["kv", "block_cache"])
+            .set(engines.kv.get_cache_size() as i64);
+        STORE_ENGINE_MEM_SIZE_GAUGE_VEC
+            .with_label_values(&["kv", "block_index"])
+            .set(kv_engine_stats.in_mem_index_size as i64);
+        STORE_ENGINE_MEM_SIZE_GAUGE_VEC
+            .with_label_values(&["kv", "table_filter"])
+            .set(kv_engine_stats.in_mem_filter_size as i64);
 
-                let rf_engine_stats = engines.raft.get_engine_stats();
-                STORE_ENGINE_SIZE_GAUGE_VEC
-                    .with_label_values(&["raft", "raft"])
-                    .set(rf_engine_stats.disk_size as i64);
-                STORE_ENGINE_MEM_SIZE_GAUGE_VEC
-                    .with_label_values(&["raft", ""])
-                    .set(rf_engine_stats.total_mem_size as i64);
-            });
+        STORE_ENGINE_SIZE_GAUGE_VEC
+            .with_label_values(&["kv", "ia"])
+            .set(kv_engine_stats.ia.data_size as i64);
+        STORE_ENGINE_SIZE_GAUGE_VEC
+            .with_label_values(&["kv", "ia_kv"])
+            .set(kv_engine_stats.ia.kv_size as i64);
+
+        let rf_engine_stats = engines.raft.get_engine_stats();
+        STORE_ENGINE_SIZE_GAUGE_VEC
+            .with_label_values(&["raft", "raft"])
+            .set(rf_engine_stats.disk_size as i64);
+        STORE_ENGINE_MEM_SIZE_GAUGE_VEC
+            .with_label_values(&["raft", ""])
+            .set(rf_engine_stats.total_mem_size as i64);
     }
 }
 
