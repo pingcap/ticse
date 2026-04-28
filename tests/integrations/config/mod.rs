@@ -137,6 +137,7 @@ fn test_serde_custom_tikv_config() {
             stack_size: ReadableSize::mb(20),
             max_tasks_per_worker: 2200,
             auto_adjust_pool_size: false,
+            cpu_threshold: 0.5,
             use_tokio: true,
         },
         storage: StorageReadPoolConfig {

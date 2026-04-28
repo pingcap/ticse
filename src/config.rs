@@ -1429,6 +1429,9 @@ pub struct UnifiedReadPoolConfig {
     #[online_config(skip)]
     pub max_tasks_per_worker: usize,
     pub auto_adjust_pool_size: bool,
+    /// Maximum CPU usage percentage for the unified read pool (0.0-1.0).
+    /// When set to 0, uses the busy thread scaling algorithm only.
+    pub cpu_threshold: f64,
     // FIXME: Add more configs when they are effective in yatp
     pub use_tokio: bool,
 }
@@ -1461,6 +1464,9 @@ impl UnifiedReadPoolConfig {
         if self.max_tasks_per_worker <= 1 {
             return Err("readpool.unified.max-tasks-per-worker should be > 1".into());
         }
+        if self.cpu_threshold < 0.0 || self.cpu_threshold > 1.0 {
+            return Err("readpool.unified.cpu-threshold should be between 0.0 and 1.0".into());
+        }
         // disable auto_adjust_pool_size when tokio is used.
         if self.use_tokio && self.auto_adjust_pool_size {
             return Err("aauto_adjust_pool_size is not supported when tokio is used".into());
@@ -1483,6 +1489,7 @@ impl Default for UnifiedReadPoolConfig {
             stack_size: ReadableSize::mb(DEFAULT_READPOOL_STACK_SIZE_MB),
             max_tasks_per_worker: DEFAULT_READPOOL_MAX_TASKS_PER_WORKER,
             auto_adjust_pool_size: false,
+            cpu_threshold: 0.0,
             use_tokio: true,
         }
     }
@@ -1500,6 +1507,7 @@ mod unified_read_pool_tests {
             stack_size: ReadableSize::mb(2),
             max_tasks_per_worker: 2000,
             auto_adjust_pool_size: false,
+            cpu_threshold: 0.5,
             use_tokio: true,
         };
         cfg.validate().unwrap();
@@ -1845,6 +1853,7 @@ mod readpool_tests {
             stack_size: ReadableSize::mb(0),
             max_tasks_per_worker: 0,
             auto_adjust_pool_size: false,
+            cpu_threshold: 0.0,
             use_tokio: true,
         };
         unified.validate().unwrap_err();

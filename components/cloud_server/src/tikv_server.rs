@@ -846,10 +846,12 @@ impl TikvServer {
             tikv::config::Module::Readpool,
             Box::new(ReadPoolConfigManager::new(
                 unified_read_pool.handle(),
+                unified_read_pool_scale_notifier,
                 &self.background_worker,
+                self.config.readpool.unified.min_thread_count,
                 self.config.readpool.unified.max_thread_count,
                 self.config.readpool.unified.auto_adjust_pool_size,
-                unified_read_pool_scale_notifier,
+                self.config.readpool.unified.cpu_threshold,
             )),
         );
 

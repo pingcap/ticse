@@ -320,6 +320,32 @@ impl ReadPoolHandle {
             }
         }
     }
+
+    pub fn set_max_tasks_per_worker(&mut self, max_tasks_per_worker: usize) {
+        match self {
+            ReadPoolHandle::FuturePools { .. } => {
+                unreachable!()
+            }
+            ReadPoolHandle::Yatp {
+                max_tasks,
+                pool_size,
+                ..
+            } => {
+                let max_task_count =
+                    max_tasks_per_worker.saturating_mul(pool_size.load(Ordering::Relaxed));
+                max_tasks.store(max_task_count, Ordering::Relaxed);
+            }
+            ReadPoolHandle::Tokio {
+                max_tasks,
+                pool_size,
+                ..
+            } => {
+                let max_task_count =
+                    max_tasks_per_worker.saturating_mul(pool_size.load(Ordering::Relaxed));
+                max_tasks.store(max_task_count, Ordering::Relaxed);
+            }
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -547,6 +573,7 @@ struct ReadPoolConfigRunner {
     handle: ReadPoolHandle,
     cpu_time_tracker: ReadPoolCpuTimeTracker,
     process_stats: ProcessStat,
+    min_thread_count: usize,
     // configed thread pool size, it's the min thread count to be scale
     core_thread_count: usize,
     // the max thread count can be scaled
@@ -554,6 +581,7 @@ struct ReadPoolConfigRunner {
     // the current active thread count
     cur_thread_count: usize,
     auto_adjust: bool,
+    cpu_threshold: f64,
 }
 
 impl Runnable for ReadPoolConfigRunner {
@@ -575,6 +603,12 @@ impl Runnable for ReadPoolConfigRunner {
                     self.handle.scale_pool_size(self.core_thread_count);
                     self.cur_thread_count = self.core_thread_count;
                 }
+            }
+            Task::MaxTasksPerWorker(s) => {
+                self.handle.set_max_tasks_per_worker(s);
+            }
+            Task::CpuThreshold(s) => {
+                self.cpu_threshold = s;
             }
         }
     }
@@ -638,7 +672,7 @@ impl ReadPoolConfigRunner {
             && running_tasks > self.cur_thread_count as i64 * RUNNING_TASKS_PER_THREAD_THRESHOLD
         {
             self.cur_thread_count + 1
-        } else if self.cur_thread_count > self.core_thread_count
+        } else if self.cur_thread_count > self.min_thread_count
             && read_pool_cpu < (self.cur_thread_count - 1) as f64 * READ_POOL_THREAD_LOW_THRESHOLD
             && running_tasks < self.cur_thread_count as i64 * RUNNING_TASKS_PER_THREAD_THRESHOLD
         {
@@ -664,6 +698,8 @@ impl ReadPoolConfigRunner {
 enum Task {
     PoolSize(usize),
     AutoAdjust(bool),
+    MaxTasksPerWorker(usize),
+    CpuThreshold(f64),
 }
 
 impl std::fmt::Display for Task {
@@ -671,6 +707,8 @@ impl std::fmt::Display for Task {
         match self {
             Task::PoolSize(s) => write!(f, "PoolSize({})", *s),
             Task::AutoAdjust(s) => write!(f, "AutoAdjust({})", *s),
+            Task::MaxTasksPerWorker(s) => write!(f, "MaxTasksPerWorker({})", *s),
+            Task::CpuThreshold(s) => write!(f, "CpuThreshold({})", *s),
         }
     }
 }
@@ -682,25 +720,25 @@ pub struct ReadPoolConfigManager {
 impl ReadPoolConfigManager {
     pub fn new(
         handle: ReadPoolHandle,
-        worker: &Worker,
-        thread_count: usize,
-        auto_adjust: bool,
         sender: SyncSender<usize>,
+        worker: &Worker,
+        min_thread_count: usize,
+        max_thread_count: usize,
+        auto_adjust: bool,
+        cpu_threshold: f64,
     ) -> Self {
-        let max_thread_count = std::cmp::max(
-            UNIFIED_READPOOL_MIN_CONCURRENCY,
-            SysQuota::cpu_cores_quota().round() as usize,
-        );
         let runner = ReadPoolConfigRunner {
             interval: READ_POOL_THREAD_CHECK_DURATION,
             sender,
             handle,
             cpu_time_tracker: ReadPoolCpuTimeTracker::new(&get_unified_read_pool_name()),
             process_stats: ProcessStat::cur_proc_stat().unwrap(),
-            core_thread_count: thread_count,
-            cur_thread_count: thread_count,
+            min_thread_count,
+            core_thread_count: max_thread_count,
+            cur_thread_count: max_thread_count,
             max_thread_count,
             auto_adjust,
+            cpu_threshold,
         };
         let scheduler = worker.start_with_timer("read-pool-config-worker", runner);
 
@@ -722,6 +760,14 @@ impl ConfigManager for ReadPoolConfigManager {
             }
             if let Some(ConfigValue::Bool(b)) = unified.get("auto_adjust_pool_size") {
                 self.scheduler.schedule(Task::AutoAdjust(*b))?;
+            }
+            if let Some(ConfigValue::Usize(max_tasks)) = unified.get("max_tasks_per_worker") {
+                self.scheduler
+                    .schedule(Task::MaxTasksPerWorker(*max_tasks))?;
+            }
+            if let Some(ConfigValue::F64(cpu_threshold)) = unified.get("cpu_threshold") {
+                self.scheduler
+                    .schedule(Task::CpuThreshold(*cpu_threshold))?;
             }
         }
         info!(
