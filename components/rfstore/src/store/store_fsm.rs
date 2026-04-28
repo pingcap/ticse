@@ -608,7 +608,9 @@ impl RaftBatchSystem {
         // Run once synchronously so disk stats are ready before the first store
         // heartbeat.
         update_storage_stats();
-        // Then schedule periodic storage stats updates.
+        // Then, schedule periodic storage stats updates. Since
+        // initialization is already complete, trigger the task in
+        // the next cycle using the configured interval delay.
         bg_worker.spawn_interval_task_with_delay(
             get_update_storage_stats_interval(),
             get_update_storage_stats_interval(),
