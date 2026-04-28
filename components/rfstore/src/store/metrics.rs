@@ -177,4 +177,76 @@ lazy_static! {
         "Counter for how many times manual major compaction proposal failed for ingest"
     )
     .unwrap();
+
+    pub static ref RAFT_TXN_FILE_COLLECT_PESSIMISTIC_LOCK_DUR: Histogram =
+        register_histogram!(
+            "tikv_rfstore_txn_file_collect_pessimistic_lock_dur",
+            "Bucketed histogram of inspect duration.",
+            exponential_buckets(0.001, 2.0, 15).unwrap() // 1ms ~ 32s.
+        )
+        .unwrap();
+
+    pub static ref TXN_FILE_ACTIVE_RESOLVE_SCHEDULE_TOTAL: IntCounterVec =
+        register_int_counter_vec!(
+            "tikv_rfstore_txn_file_active_resolve_schedule_total",
+            "Total number of active txn-file lock resolve scheduling outcomes",
+            &["result"]
+        )
+        .unwrap();
+
+    pub static ref TXN_FILE_ACTIVE_RESOLVE_TASK_DURATION_HISTOGRAM: Histogram =
+        register_histogram!(
+            "tikv_rfstore_txn_file_active_resolve_task_duration_seconds",
+            "Bucketed histogram of active txn-file lock resolve task duration",
+            exponential_buckets(0.001, 2.0, 20).unwrap()
+        )
+        .unwrap();
+
+    pub static ref TXN_FILE_ACTIVE_RESOLVE_RUNNING_TASKS: IntGauge =
+        register_int_gauge!(
+            "tikv_rfstore_txn_file_active_resolve_running_tasks",
+            "Current number of active txn-file lock resolve tasks in progress"
+        )
+        .unwrap();
+
+    pub static ref TXN_FILE_ACTIVE_RESOLVE_CONCURRENCY_LIMIT: IntGauge =
+        register_int_gauge!(
+            "tikv_rfstore_txn_file_active_resolve_concurrency_limit",
+            "Current configured concurrency limit for active txn-file lock resolve"
+        )
+        .unwrap();
+
+    pub static ref TXN_FILE_ACTIVE_RESOLVE_LOCKS_TOTAL: IntCounterVec =
+        register_int_counter_vec!(
+            "tikv_rfstore_txn_file_active_resolve_locks_total",
+            "Total number of active txn-file locks by resolve result",
+            &["result"]
+        )
+        .unwrap();
+
+    pub static ref TXN_FILE_SPLIT_DENIED_REGIONS_TOTAL: IntCounterVec =
+        register_int_counter_vec!(
+            "tikv_rfstore_txn_file_split_denied_regions_total",
+            "Total number of regions where split was denied by txn-file locks",
+            &["phase"]
+        )
+        .unwrap();
+
+    pub static ref TXN_FILE_SPLIT_DENIED_LOCKS_TOTAL: IntCounterVec =
+        register_int_counter_vec!(
+            "tikv_rfstore_txn_file_split_denied_locks_total",
+            "Total number of txn-file locks observed when split was denied",
+            &["phase"]
+        )
+        .unwrap();
+}
+
+#[inline]
+pub(crate) fn record_txn_file_split_denied(phase: &'static str, lock_count: usize) {
+    TXN_FILE_SPLIT_DENIED_REGIONS_TOTAL
+        .with_label_values(&[phase])
+        .inc();
+    TXN_FILE_SPLIT_DENIED_LOCKS_TOTAL
+        .with_label_values(&[phase])
+        .inc_by(lock_count as u64);
 }
