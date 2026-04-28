@@ -3562,7 +3562,9 @@ async fn check_follower_available_space(
     let mut disk_full_stores_available_size = vec![];
     while let Some(res) = join_set.join_next().await {
         match res {
-            Ok(Ok((store_id, mut stats))) => {
+            Ok(Ok((store_id, stats))) => {
+                #[allow(unused_mut)]
+                let mut stats = stats;
                 #[cfg(feature = "failpoints")]
                 fail::eval("mock_zero_follower_store_stats", |_| {
                     stats.capacity = 0;
