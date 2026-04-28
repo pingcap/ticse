@@ -3464,6 +3464,23 @@ async fn check_follower_available_space(
     while let Some(res) = join_set.join_next().await {
         match res {
             Ok(Ok((store_id, stats))) => {
+                #[allow(unused_mut)]
+                let mut stats = stats;
+                #[cfg(feature = "failpoints")]
+                fail::eval("mock_zero_follower_store_stats", |_| {
+                    stats.capacity = 0;
+                    stats.available = 0;
+                });
+                if stats.capacity == 0 {
+                    // A store can briefly return default zero stats after PD leader
+                    // switch or before a fresh store heartbeat repopulates PD.
+                    // Return not leader to make caller retry.
+                    return Err(make_errpb_not_leader(
+                        region_id,
+                        None,
+                        format!("store {} stats not ready", store_id),
+                    ));
+                }
                 if is_store_low_space(stats, low_space_threshold) {
                     disk_full_stores.push(store_id);
                     disk_full_stores_available_size.push(ReadableSize(stats.available).as_mb_f64());
