@@ -93,3 +93,6 @@ Row-Chunked Publish
 
 Bounded Data File Write Queue
 Row chunk 已转成 `IcebergColumnBatch` 后，交由一条有上界之队列并发 encode Parquet 与写 DFS。上界使 CPU 与 memory 不随 chunk 数无度增长；今以三个在途 data-file job 配合前台 scan，适合四 core playground。
+
+Packed Export Publish Report
+`PackedExportContext::last_publish_report()` 所示之最近 table publish 观测：按 row chunk 列出 shard/part、rows、Parquet bytes、scan/decode duration、Parquet encode duration、DFS write duration。因 bounded queue 并行，诸 duration 可相叠，sum 非 wall-clock。

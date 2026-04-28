@@ -21,7 +21,8 @@ use txn_types::TimeStamp;
 
 use crate::{
     ErrorKind, ExportColumns, ExportTableTarget, IcebergColumnBatch, IcebergDataFileFacts,
-    IcebergMetadataFileFacts, IcebergParquetBytes, ResolvedExportTable, Result, ResultContext,
+    IcebergMetadataFileFacts, IcebergParquetBytes, PackedExportPublishReport, ResolvedExportTable,
+    Result, ResultContext,
     export::{ExportTableResolver, TableRowKeyRange},
     metadata::ObjectLocation,
 };
@@ -37,6 +38,7 @@ pub struct PackedExportContext {
     io: Arc<PackedExportIo>,
     scanner: Arc<SnapshotKvScanner>,
     object_bucket: String,
+    last_publish_report: Option<PackedExportPublishReport>,
 }
 
 pub(crate) struct ScannedExportColumnChunk {
@@ -189,6 +191,7 @@ impl PackedExportContext {
             io,
             scanner,
             object_bucket,
+            last_publish_report: None,
         }
     }
 
@@ -198,6 +201,24 @@ impl PackedExportContext {
 
     pub fn read_ts(&self) -> TimeStamp {
         self.read_ts
+    }
+
+    /// Return timing facts from the most recent packed-snapshot table publish.
+    ///
+    /// The report is observational only: it records row-chunk scan/decode,
+    /// Parquet encode, and DFS write durations without changing the published
+    /// Iceberg metadata. It is replaced by each packed-snapshot publish on
+    /// this context and cleared by the pure in-memory batch publish path.
+    pub fn last_publish_report(&self) -> Option<&PackedExportPublishReport> {
+        self.last_publish_report.as_ref()
+    }
+
+    pub(crate) fn clear_last_publish_report(&mut self) {
+        self.last_publish_report = None;
+    }
+
+    pub(crate) fn set_last_publish_report(&mut self, report: PackedExportPublishReport) {
+        self.last_publish_report = Some(report);
     }
 
     pub(crate) fn scanner(&self) -> Arc<SnapshotKvScanner> {
@@ -218,6 +239,7 @@ impl PackedExportContext {
             io: Arc::new(PackedExportIo::new(object_dfs, HashMap::new())),
             scanner: Arc::new(scanner),
             object_bucket,
+            last_publish_report: None,
         }
     }
 

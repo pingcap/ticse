@@ -740,6 +740,7 @@ struct PlaygroundTpccTableExportReport {
     max_parquet_file_bytes: u64,
     elapsed: Duration,
     metadata_location: String,
+    data_file_timings: Vec<PackedExportDataFileTiming>,
 }
 
 fn expected_tpcc_business_table_names() -> std::collections::BTreeSet<String> {
@@ -792,6 +793,10 @@ fn publish_playground_tpcc_table(
         .get_runtime()
         .block_on(ctx.publish_initial_table_under(table, warehouse_root))
         .unwrap();
+    let data_file_timings = ctx
+        .last_publish_report()
+        .map(|report| report.data_files.clone())
+        .unwrap_or_default();
     let metadata_location = facts.metadata_file.location.clone();
     let published = StoredPublishedIcebergTable::load(dfs, facts);
     let parquet_files = published.manifest.entries().len();
@@ -832,12 +837,28 @@ fn publish_playground_tpcc_table(
         max_parquet_file_bytes,
         elapsed: started.elapsed(),
         metadata_location,
+        data_file_timings,
     }
 }
 
 fn print_playground_tpcc_table_report(report: &PlaygroundTpccTableExportReport) {
+    let scan_decode_seconds = report
+        .data_file_timings
+        .iter()
+        .map(|timing| timing.scan_decode_elapsed.as_secs_f64())
+        .sum::<f64>();
+    let parquet_encode_seconds = report
+        .data_file_timings
+        .iter()
+        .map(|timing| timing.parquet_encode_elapsed.as_secs_f64())
+        .sum::<f64>();
+    let dfs_write_seconds = report
+        .data_file_timings
+        .iter()
+        .map(|timing| timing.dfs_write_elapsed.as_secs_f64())
+        .sum::<f64>();
     eprintln!(
-        "Playground table={} shards={} parquet_files={} rows={} parquet_bytes={} max_file_rows={} max_file_bytes={} elapsed_seconds={:.3} metadata={}",
+        "Playground table={} shards={} parquet_files={} rows={} parquet_bytes={} max_file_rows={} max_file_bytes={} elapsed_seconds={:.3} timing_chunks={} scan_decode_seconds_sum={:.3} parquet_encode_seconds_sum={:.3} dfs_write_seconds_sum={:.3} metadata={}",
         report.table_name,
         report.shard_count,
         report.parquet_files,
@@ -846,8 +867,25 @@ fn print_playground_tpcc_table_report(report: &PlaygroundTpccTableExportReport) 
         report.max_parquet_file_rows,
         report.max_parquet_file_bytes,
         report.elapsed.as_secs_f64(),
+        report.data_file_timings.len(),
+        scan_decode_seconds,
+        parquet_encode_seconds,
+        dfs_write_seconds,
         report.metadata_location,
     );
+    for timing in &report.data_file_timings {
+        eprintln!(
+            "Playground chunk table={} part={} shard={} rows={} parquet_bytes={} scan_decode_seconds={:.3} parquet_encode_seconds={:.3} dfs_write_seconds={:.3}",
+            report.table_name,
+            timing.part_index,
+            timing.shard_index,
+            timing.row_count,
+            timing.parquet_bytes,
+            timing.scan_decode_elapsed.as_secs_f64(),
+            timing.parquet_encode_elapsed.as_secs_f64(),
+            timing.dfs_write_elapsed.as_secs_f64(),
+        );
+    }
 }
 
 fn playground_budget_cannot_complete(
@@ -2956,6 +2994,14 @@ fn Playground_export_real_tpcc300_customer_to_parquet_with_chunk_report() {
     assert!(report.table_name.eq_ignore_ascii_case("test.customer"));
     assert_eq!(report.row_count, 9_000_000);
     assert!(report.parquet_files > report.shard_count);
+    assert_eq!(report.data_file_timings.len(), report.parquet_files);
+    assert!(
+        report
+            .data_file_timings
+            .iter()
+            .all(|timing| timing.row_count > 0),
+        "customer timing report should describe non-empty row chunks"
+    );
     assert!(
         report.max_parquet_file_rows <= crate::metadata::INITIAL_DATA_FILE_ROW_LIMIT as u64,
         "customer max parquet rows {} exceeded row limit {}",
