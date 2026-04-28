@@ -123,3 +123,6 @@ A `PackedExportContext`-derived in-memory plan whose split points are actual vis
 
 Row-Key Split Publish
 An opt-in `PackedExportContext` publish mode that first derives a Row-Key Split Plan, then gives those planned ranges to the bounded scan queue. Its planning cost and range count are reported in the Packed Export Publish Report; default publish remains shard-aligned until the caller enables this mode.
+
+Shard-Interleaved Split Publish
+Row-Key Split Publish 之 scheduling order：先按 shard 聚其 planned ranges，再以 shard round 交错成 scan task list，使 bounded scan workers 起步即覆盖不同 shards，而非同赴 shard 0。

@@ -591,13 +591,40 @@ impl InitialDataFileScanQueue {
 fn initial_scan_tasks_from_split_plan(
     plan: PackedExportTableSplitPlan,
 ) -> Vec<InitialShardScanTask> {
-    plan.ranges
-        .into_iter()
-        .map(|range| InitialShardScanTask {
+    let mut ranges_by_shard = (0..plan.shard_count)
+        .map(|_| Vec::new())
+        .collect::<Vec<_>>();
+    for range in plan.ranges {
+        ranges_by_shard[range.shard_index].push(InitialShardScanTask {
             shard_idx: range.shard_index,
             range: TableRowKeyRange::from_bounds(range.start_key, range.end_key),
-        })
-        .collect()
+        });
+    }
+    // Feed the static worker partitioner in shard rounds so the first scan
+    // workers cover different shards instead of racing on shard 0 only.
+    interleave_initial_scan_tasks_by_shard(ranges_by_shard)
+}
+
+fn interleave_initial_scan_tasks_by_shard(
+    ranges_by_shard: Vec<Vec<InitialShardScanTask>>,
+) -> Vec<InitialShardScanTask> {
+    let task_count = ranges_by_shard.iter().map(Vec::len).sum();
+    let mut shard_iters = ranges_by_shard
+        .into_iter()
+        .map(Vec::into_iter)
+        .collect::<Vec<_>>();
+    let mut tasks = Vec::with_capacity(task_count);
+    loop {
+        let task_count_before_round = tasks.len();
+        for shard in &mut shard_iters {
+            if let Some(task) = shard.next() {
+                tasks.push(task);
+            }
+        }
+        if tasks.len() == task_count_before_round {
+            return tasks;
+        }
+    }
 }
 
 fn partition_initial_shard_scan_tasks(
