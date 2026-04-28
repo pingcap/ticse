@@ -3562,7 +3562,12 @@ async fn check_follower_available_space(
     let mut disk_full_stores_available_size = vec![];
     while let Some(res) = join_set.join_next().await {
         match res {
-            Ok(Ok((store_id, stats))) => {
+            Ok(Ok((store_id, mut stats))) => {
+                #[cfg(feature = "failpoints")]
+                fail::eval("mock_zero_follower_store_stats", |_| {
+                    stats.capacity = 0;
+                    stats.available = 0;
+                });
                 if stats.capacity == 0 {
                     // A store can briefly return default zero stats after PD leader
                     // switch or before a fresh store heartbeat repopulates PD.
