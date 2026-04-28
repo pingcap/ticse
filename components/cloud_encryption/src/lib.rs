@@ -3,6 +3,7 @@
 mod metrics;
 
 use std::{
+    collections::BTreeMap,
     ops::Deref,
     sync::{Arc, Mutex, RwLock},
 };
@@ -28,7 +29,6 @@ use zeroize::Zeroize;
 use crate::metrics::*;
 
 type Hmac256 = Hmac<sha2::Sha256>;
-use kvproto::encryptionpb::MasterKeyKms;
 
 // Legacy encryption key format (used in serverless).
 // - Exports a 64-byte encryption key.
@@ -73,12 +73,21 @@ pub enum EncryptionKeyError {
 }
 
 #[derive(Clone, Default, Debug, Serialize, Deserialize)]
+#[serde(default)]
 pub struct KeyspaceEncryptionConfig {
     pub enabled: bool,
     pub cmek_id: Option<String>,
     pub vendor: Option<String>,
     pub region: Option<String>,
     pub endpoint: Option<String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub encryption_context: BTreeMap<String, String>,
+}
+
+impl KeyspaceEncryptionConfig {
+    pub fn from_pd_config_value(value: &str) -> serde_json::Result<Self> {
+        serde_json::from_str(value)
+    }
 }
 #[derive(Clone)]
 pub struct EncryptionKey {
@@ -361,6 +370,8 @@ pub struct MasterKeyConfig {
     pub region: String,
     pub vendor: String,
     pub endpoint: String,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub encryption_context: BTreeMap<String, String>,
 }
 
 impl MasterKeyConfig {
@@ -378,6 +389,16 @@ impl MasterKeyConfig {
         }
     }
 
+    fn cloud_kms_config(&self) -> cloud::Result<cloud::kms::Config> {
+        cloud::kms::Config::from_parts(
+            self.key_id.clone(),
+            self.region.clone(),
+            self.endpoint.clone(),
+            self.vendor.clone(),
+            self.encryption_context.clone(),
+        )
+    }
+
     /// Generates a new master key and its encrypted form using the configured
     /// KMS vendor.
     pub async fn generate_new_master_key(&self) -> Result<(MasterKey, cloud::EncryptedKey)> {
@@ -388,14 +409,7 @@ impl MasterKeyConfig {
         let vendor = self.vendor.parse::<KmsVendor>();
         match vendor {
             Ok(KmsVendor::Aws) => {
-                let mut kms_cfg = MasterKeyKms::default();
-                kms_cfg.key_id = self.key_id.clone();
-                kms_cfg.vendor = self.vendor.clone();
-                kms_cfg.endpoint = self.endpoint.clone();
-                kms_cfg.region = self.region.clone();
-
-                let conf = cloud::kms::Config::from_proto(kms_cfg).unwrap();
-                let kms = aws::AwsKms::new(conf).unwrap();
+                let kms = aws::AwsKms::new(self.cloud_kms_config()?)?;
                 let key_pair = kms.generate_data_key().await?;
 
                 let master_key = MasterKey::new(key_pair.plaintext.as_slice());
@@ -404,7 +418,6 @@ impl MasterKeyConfig {
                 Ok((master_key, master_key_ciphertext))
             }
             Ok(KmsVendor::Aliyun) => {
-                // TODO: support Aliyun master key generation.
                 Err(EncryptionKeyError::UnsupportedVendor(self.vendor.clone()))
             }
             Ok(KmsVendor::Test) => {
@@ -434,22 +447,20 @@ impl MasterKeyConfig {
         let vendor = self.vendor.parse::<KmsVendor>();
         match vendor {
             Ok(KmsVendor::Aws) => {
-                let mut kms_cfg = MasterKeyKms::default();
-                kms_cfg.key_id = self.key_id.clone();
-                kms_cfg.vendor = self.vendor.clone();
-                kms_cfg.endpoint = self.endpoint.clone();
-                kms_cfg.region = self.region.clone();
-                let conf = cloud::kms::Config::from_proto(kms_cfg).unwrap();
-                let aws_kms = aws::AwsKms::new(conf).unwrap();
+                let aws_kms = aws::AwsKms::new(self.cloud_kms_config()?)?;
                 let encrypted_key =
                     cloud::EncryptedKey::new(base64::decode(&self.cipher_text).unwrap()).unwrap();
                 let master_key_plain_text = aws_kms.decrypt_data_key(&encrypted_key).await?;
                 Ok(MasterKey::new(&master_key_plain_text))
             }
             Ok(KmsVendor::Aliyun) => {
-                let master_key_plain_text = aliyun::decrypt_master_key(&self.cipher_text, &self.region)
-                    .await
-                    .map_err(|e| cloud::Error::KmsError(KmsError::Other(Box::new(e))))?;
+                let master_key_plain_text = aliyun::decrypt_master_key(
+                    &self.cipher_text,
+                    &self.region,
+                    &self.encryption_context,
+                )
+                .await
+                .map_err(|e| cloud::Error::KmsError(KmsError::Other(Box::new(e))))?;
                 Ok(MasterKey::new(&master_key_plain_text))
             }
             Ok(KmsVendor::Test) => {
@@ -469,6 +480,28 @@ impl MasterKeyConfig {
             }
         }
     }
+}
+
+pub fn master_key_encryption_context(
+    master_key: &kvenginepb::MasterKey,
+) -> BTreeMap<String, String> {
+    master_key
+        .get_encryption_context()
+        .iter()
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect()
+}
+
+pub fn set_master_key_encryption_context(
+    master_key: &mut kvenginepb::MasterKey,
+    encryption_context: &BTreeMap<String, String>,
+) {
+    master_key.set_encryption_context(
+        encryption_context
+            .iter()
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect(),
+    );
 }
 
 // ExportedMasterKey is a dedicated type for exported master key,
@@ -855,6 +888,7 @@ impl KeyspaceEncryptionEntry {
             region: master_key.region.clone(),
             endpoint: master_key.endpoint.clone(),
             cipher_text: base64::encode(master_key.ciphertext.clone()),
+            encryption_context: master_key_encryption_context(&master_key),
         };
         let fut = master_key_config.decrypt(false /* is_legacy */);
         let master_key = if tokio::runtime::Handle::try_current().is_ok() {

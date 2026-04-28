@@ -1142,7 +1142,8 @@ impl PdClient for RpcClient {
         if let Some(keyspace_meta) = resp.get_keyspaces().first() {
             if let Some(encryption_cfg) = keyspace_meta.get_config().get("encryption") {
                 let cfg: KeyspaceEncryptionConfig =
-                    serde_json::from_str(encryption_cfg).unwrap_or_default();
+                    KeyspaceEncryptionConfig::from_pd_config_value(encryption_cfg)
+                        .unwrap_or_default();
                 info!("got keyspace {} encryption config {:?}", keyspace_id, cfg);
                 return Ok(cfg);
             }

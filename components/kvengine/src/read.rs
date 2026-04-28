@@ -1885,7 +1885,9 @@ mod tests {
 
     use api_version::{api_v2::KEYSPACE_PREFIX_LEN, ApiV2};
     use bytes::{Buf, Bytes};
-    use cloud_encryption::{EncryptionKey, EncryptionKeyManager, MasterKey};
+    use cloud_encryption::{
+        set_master_key_encryption_context, EncryptionKey, EncryptionKeyManager, MasterKey,
+    };
     use futures::executor::block_on;
     use kvenginepb::TableCreate;
     use proptest::prelude::*;
@@ -2070,6 +2072,7 @@ mod tests {
         master_key.set_region(master_key_config.region.clone());
         master_key.set_endpoint(master_key_config.endpoint.clone());
         master_key.set_ciphertext(mk.1.to_vec());
+        set_master_key_encryption_context(&mut master_key, &master_key_config.encryption_context);
         meta.set_master_key(master_key);
         // Data key map.
         let mut data_key = kvenginepb::DataKey::new();

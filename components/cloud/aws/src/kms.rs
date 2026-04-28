@@ -1,6 +1,6 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::ops::Deref;
+use std::{collections::BTreeMap, ops::Deref};
 
 use async_trait::async_trait;
 use cloud::{
@@ -24,6 +24,7 @@ pub struct AwsKms {
     current_key_id: KeyId,
     region: String,
     endpoint: String,
+    encryption_context: BTreeMap<String, String>,
 }
 
 impl std::fmt::Debug for AwsKms {
@@ -59,6 +60,7 @@ impl AwsKms {
             current_key_id: config.key_id,
             region: config.location.region,
             endpoint: config.location.endpoint,
+            encryption_context: config.encryption_context,
         })
     }
 
@@ -91,8 +93,11 @@ impl KmsProvider for AwsKms {
             encryption_algorithm: None,
             // Use key_id encoded in ciphertext.
             key_id: Some(self.current_key_id.deref().clone()),
-            // Encryption context and grant tokens are not used.
-            encryption_context: None,
+            encryption_context: if self.encryption_context.is_empty() {
+                None
+            } else {
+                Some(self.encryption_context.clone().into_iter().collect())
+            },
             grant_tokens: None,
         };
         self.client
@@ -104,7 +109,11 @@ impl KmsProvider for AwsKms {
 
     async fn generate_data_key(&self) -> Result<DataKeyPair> {
         let generate_request = GenerateDataKeyRequest {
-            encryption_context: None,
+            encryption_context: if self.encryption_context.is_empty() {
+                None
+            } else {
+                Some(self.encryption_context.clone().into_iter().collect())
+            },
             grant_tokens: None,
             key_id: self.current_key_id.deref().clone(),
             key_spec: Some(AWS_KMS_DATA_KEY_SPEC.to_owned()),
@@ -218,6 +227,7 @@ mod tests {
                 region: "ap-southeast-2".to_string(),
                 endpoint: String::new(),
             },
+            encryption_context: BTreeMap::new(),
         };
 
         let dispatcher =
@@ -261,6 +271,7 @@ mod tests {
                 region: "ap-southeast-2".to_string(),
                 endpoint: String::new(),
             },
+            encryption_context: BTreeMap::new(),
         };
 
         // IncorrectKeyException
