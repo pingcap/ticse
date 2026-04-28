@@ -2,6 +2,7 @@
 
 use std::{
     collections::HashMap,
+    mem,
     sync::Arc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -31,12 +32,9 @@ use url::Url;
 use uuid::Uuid;
 
 use crate::{
-    ErrorKind, ExportColumns, IcebergColumnBatch, IcebergDataFileFacts, ResolvedExportTable,
-    Result, ResultContext,
-    context::{
-        PackedExportContext, PackedExportObjectWriter, ScannedExportColumnChunk,
-        scan_table_column_chunk_from_scanner,
-    },
+    ErrorKind, ExportColumns, ExportRowSchema, IcebergColumnBatch, IcebergDataFileFacts,
+    ResolvedExportTable, Result, ResultContext,
+    context::{PackedExportContext, PackedExportObjectWriter, ScannedExportColumnChunk},
     export::TableRowKeyRange,
 };
 
@@ -578,36 +576,151 @@ fn scan_initial_shard_worker(
     sender: mpsc::Sender<Result<InitialScannedShardBatch>>,
 ) -> Result<()> {
     for shard in shards {
-        let mut next_start = Some(shard.range.start().to_vec());
-        while let Some(start) = next_start {
-            let range = TableRowKeyRange::from_bounds(start, shard.range.end().to_vec());
-            let Some(mut scanned) = (match scan_next_initial_data_batch_from_scanner(
-                &scanner,
-                &table,
-                &schema_batch,
-                &range,
-            ) {
-                Ok(batch) => batch,
-                Err(err) => {
-                    let _ = sender.blocking_send(Err(err));
-                    return Ok(());
-                }
-            }) else {
-                break;
-            };
-            next_start = scanned.next_start.take();
-            if sender
-                .blocking_send(Ok(InitialScannedShardBatch {
-                    shard_idx: shard.idx,
-                    scanned,
-                }))
-                .is_err()
-            {
+        match scan_initial_shard_range(
+            &scanner,
+            &table,
+            &schema_batch,
+            &shard.range,
+            shard.idx,
+            &sender,
+        ) {
+            Ok(true) => {}
+            Ok(false) => return Ok(()),
+            Err(err) => {
+                let _ = sender.blocking_send(Err(err));
                 return Ok(());
             }
         }
     }
     Ok(())
+}
+
+fn scan_initial_shard_range(
+    scanner: &SnapshotKvScanner,
+    table: &ResolvedExportTable,
+    schema_batch: &IcebergColumnBatch,
+    range: &TableRowKeyRange,
+    shard_idx: usize,
+    sender: &mpsc::Sender<Result<InitialScannedShardBatch>>,
+) -> Result<bool> {
+    InitialShardScanStream::new(table, schema_batch, shard_idx, sender)?.scan_range(scanner, range)
+}
+
+/// Stateful row-chunk builder for one shard-aligned scanner pass.
+///
+/// Keeping one pass per shard avoids reopening the same shard iterator for
+/// every row-limited Parquet chunk while preserving bounded chunk handoff.
+struct InitialShardScanStream<'a> {
+    table: &'a ResolvedExportTable,
+    schema_batch: &'a IcebergColumnBatch,
+    row_schema: ExportRowSchema,
+    shard_idx: usize,
+    sender: &'a mpsc::Sender<Result<InitialScannedShardBatch>>,
+    columns: ExportColumns,
+    row_count: usize,
+    chunk_started: Instant,
+    scan_error: Option<crate::Error>,
+    receiver_open: bool,
+}
+
+impl<'a> InitialShardScanStream<'a> {
+    fn new(
+        table: &'a ResolvedExportTable,
+        schema_batch: &'a IcebergColumnBatch,
+        shard_idx: usize,
+        sender: &'a mpsc::Sender<Result<InitialScannedShardBatch>>,
+    ) -> Result<Self> {
+        let row_schema = ExportRowSchema::new(&table.table_info)?;
+        Ok(Self {
+            table,
+            schema_batch,
+            columns: new_initial_data_file_columns(&row_schema),
+            row_schema,
+            shard_idx,
+            sender,
+            row_count: 0,
+            chunk_started: Instant::now(),
+            scan_error: None,
+            receiver_open: true,
+        })
+    }
+
+    fn scan_range(mut self, scanner: &SnapshotKvScanner, range: &TableRowKeyRange) -> Result<bool> {
+        scanner
+            .for_each_visible_kv_in_range(range.start(), range.end(), |key, _, value| {
+                self.push_visible_key_value(key, value)
+            })
+            .map_err(|e| ErrorKind::RawMessage(e.to_string()))?;
+        if let Some(err) = self.scan_error {
+            return Err(err);
+        }
+        if !self.receiver_open {
+            return Ok(false);
+        }
+        self.finish()
+    }
+
+    fn push_visible_key_value(&mut self, key: &[u8], value: &[u8]) -> bool {
+        if let Err(err) = self
+            .columns
+            .push_visible_key_value(&self.row_schema, key, value)
+        {
+            self.scan_error = Some(err);
+            return false;
+        }
+        self.row_count += 1;
+        if self.row_count < INITIAL_DATA_FILE_ROW_LIMIT {
+            return true;
+        }
+        match self.flush(self.chunk_started.elapsed()) {
+            Ok(true) => true,
+            Ok(false) => {
+                self.receiver_open = false;
+                false
+            }
+            Err(err) => {
+                self.scan_error = Some(err);
+                false
+            }
+        }
+    }
+
+    fn finish(&mut self) -> Result<bool> {
+        if self.row_count == 0 {
+            return Ok(true);
+        }
+        self.flush(self.chunk_started.elapsed())
+    }
+
+    fn flush(&mut self, scan_decode_elapsed: Duration) -> Result<bool> {
+        let chunk_columns = mem::replace(
+            &mut self.columns,
+            new_initial_data_file_columns(&self.row_schema),
+        );
+        self.row_count = 0;
+        let scanned = build_scanned_initial_data_batch_from_columns(
+            self.table,
+            self.schema_batch,
+            chunk_columns,
+            scan_decode_elapsed,
+        )?
+        .expect("row-limited shard scan must not flush an empty chunk");
+        let sent = self
+            .sender
+            .blocking_send(Ok(InitialScannedShardBatch {
+                shard_idx: self.shard_idx,
+                scanned,
+            }))
+            .is_ok();
+        if sent {
+            self.chunk_started = Instant::now();
+        }
+        Ok(sent)
+    }
+}
+
+fn new_initial_data_file_columns(row_schema: &ExportRowSchema) -> ExportColumns {
+    ExportColumns::from_schema_with_capacity(row_schema, INITIAL_DATA_FILE_ROW_LIMIT.min(16_384))
 }
 
 struct InitialDataFileWriteQueue {
@@ -761,29 +874,35 @@ fn initial_data_file_scan_join_error(error: tokio::task::JoinError) -> crate::Er
         .into()
 }
 
-fn scan_next_initial_data_batch_from_scanner(
-    scanner: &SnapshotKvScanner,
-    table: &ResolvedExportTable,
-    schema_batch: &IcebergColumnBatch,
-    range: &TableRowKeyRange,
-) -> Result<Option<ScannedInitialDataBatch>> {
-    let scan_started = Instant::now();
-    let chunk =
-        scan_table_column_chunk_from_scanner(scanner, table, range, INITIAL_DATA_FILE_ROW_LIMIT)?;
-    build_scanned_initial_data_batch(table, schema_batch, chunk, scan_started.elapsed())
-}
-
 fn build_scanned_initial_data_batch(
     table: &ResolvedExportTable,
     schema_batch: &IcebergColumnBatch,
     chunk: ScannedExportColumnChunk,
     scan_decode_elapsed: Duration,
 ) -> Result<Option<ScannedInitialDataBatch>> {
-    if export_columns_are_empty(&chunk.columns) {
+    let mut scanned = build_scanned_initial_data_batch_from_columns(
+        table,
+        schema_batch,
+        chunk.columns,
+        scan_decode_elapsed,
+    )?;
+    if let Some(scanned) = &mut scanned {
+        scanned.next_start = chunk.next_start;
+    }
+    Ok(scanned)
+}
+
+fn build_scanned_initial_data_batch_from_columns(
+    table: &ResolvedExportTable,
+    schema_batch: &IcebergColumnBatch,
+    columns: ExportColumns,
+    scan_decode_elapsed: Duration,
+) -> Result<Option<ScannedInitialDataBatch>> {
+    if export_columns_are_empty(&columns) {
         return Ok(None);
     }
     let batch = table
-        .build_iceberg_table_batch(chunk.columns)?
+        .build_iceberg_table_batch(columns)?
         .into_fresh_field_ids()?;
     let row_count = u64::try_from(batch.row_count()).with_context(format_args!(
         "failed to report row count for {}.{} data file chunk",
@@ -793,7 +912,7 @@ fn build_scanned_initial_data_batch(
     schema_batch.validate_same_publish_schema(&batch)?;
     Ok(Some(ScannedInitialDataBatch {
         batch,
-        next_start: chunk.next_start,
+        next_start: None,
         row_count,
         scan_decode_elapsed,
     }))

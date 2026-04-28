@@ -507,15 +507,6 @@ fn scan_table_columns_sync(
     table.decode_columns(row_schema, pairs)
 }
 
-pub(crate) fn scan_table_column_chunk_from_scanner(
-    scanner: &SnapshotKvScanner,
-    table: &ResolvedExportTable,
-    range: &TableRowKeyRange,
-    row_limit: usize,
-) -> Result<ScannedExportColumnChunk> {
-    scan_table_column_chunk_sync(scanner, table, range, row_limit)
-}
-
 fn scan_table_column_chunk_sync(
     scanner: &SnapshotKvScanner,
     table: &ResolvedExportTable,

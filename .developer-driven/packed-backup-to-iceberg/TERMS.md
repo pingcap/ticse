@@ -114,3 +114,6 @@ TPC-C per-order line-item table. In the current TPCC300 real fixture it has abou
 
 Scan Worker Coverage
 A bounded shard scan queue has scan-worker coverage for a table when its scan worker count is at least the table's shard scan range count, so no shard waits behind another shard in the same worker before its first row chunk can start.
+
+Persistent Shard Scan
+A shard worker scans one shard-aligned table range with one `SnapshotKvScanner::for_each_visible_kv_in_range` pass and yields row-limited chunks from that pass, instead of reopening the same shard range once per row chunk.
