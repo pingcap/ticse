@@ -910,8 +910,10 @@ pub struct PdRunner {
     // calls Runner's run() on Task received.
     scheduler: Scheduler<PdTask>,
 
-    // region_id -> total_cpu_time_ms (since last region heartbeat)
+    // region_id -> total_cpu_time_ms (accumulated since last region heartbeat)
     region_cpu_records: HashMap<u64, u32>,
+    // region_id -> total_cpu_time_ms (accumulated since last store heartbeat)
+    region_cpu_records_since_store_heartbeat: HashMap<u64, u32>,
 
     concurrency_manager: ConcurrencyManager,
     remote: Remote<yatp::task::future::TaskCell>,
@@ -961,6 +963,28 @@ fn hotspot_query_num_report_threshold() -> u64 {
     fail_point!("mock_hotspot_threshold", |_| { 0 });
 
     HOTSPOT_QUERY_RATE_THRESHOLD * 10
+}
+
+fn cpu_usage_from_millis(cpu_time_ms: u64, interval_secs: u64) -> u64 {
+    if interval_secs == 0 {
+        return 0;
+    }
+    // Convert ms CPU time over interval to percentage: (ms / 1000) / secs * 100
+    let cpu_secs = cpu_time_ms / 1000;
+    (cpu_secs * 100) / interval_secs
+}
+
+fn should_report_hotspot_read_peer(
+    read_bytes: u64,
+    read_keys: u64,
+    query_stats: &QueryStats,
+    cpu_usage: u64,
+) -> bool {
+    // Include CPU usage as a fourth dimension in hotspot detection
+    read_bytes >= hotspot_byte_report_threshold()
+        || read_keys >= hotspot_key_report_threshold()
+        || get_read_query_num(&query_stats.0) >= hotspot_query_num_report_threshold()
+        || cpu_usage > 0
 }
 
 impl PdRunner {
@@ -1024,6 +1048,7 @@ impl PdRunner {
             start_ts: UnixSecs::now(),
             scheduler,
             region_cpu_records: HashMap::default(),
+            region_cpu_records_since_store_heartbeat: HashMap::default(),
             concurrency_manager,
             remote,
             background_worker_remote,
@@ -1559,9 +1584,11 @@ impl PdRunner {
         &mut self,
         mut stats: pdpb::StoreStats,
         store_info: Option<StoreInfo>,
-        _send_detailed_report: bool,
+        is_real_heartbeat: bool,
     ) {
         let mut report_peers = HashMap::default();
+        let now = UnixSecs::now();
+        let interval_seconds = now.into_inner() - self.store_stat.last_report_ts.into_inner();
         for (region_id, region_peer) in &mut self.region_peers {
             let read_bytes = region_peer.read_bytes - region_peer.last_store_report_read_bytes;
             let read_keys = region_peer.read_keys - region_peer.last_store_report_read_keys;
@@ -1573,10 +1600,21 @@ impl PdRunner {
             region_peer
                 .last_store_report_query_stats
                 .fill_query_stats(&region_peer.query_stats);
-            if read_bytes < hotspot_byte_report_threshold()
-                && read_keys < hotspot_key_report_threshold()
-                && query_stats.get_read_query_num() < hotspot_query_num_report_threshold()
-            {
+            // Calculate CPU usage for this region since last store heartbeat.
+            // Drain the record so we report deltas, not cumulative totals.
+            let cpu_time_ms = if is_real_heartbeat {
+                self.region_cpu_records_since_store_heartbeat
+                    .remove(region_id)
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            let cpu_usage = if interval_seconds > 0 {
+                cpu_usage_from_millis(cpu_time_ms as u64, interval_seconds)
+            } else {
+                0
+            };
+            if !should_report_hotspot_read_peer(read_bytes, read_keys, &query_stats, cpu_usage) {
                 continue;
             }
             let mut read_stat = pdpb::PeerStat::default();
@@ -1584,7 +1622,14 @@ impl PdRunner {
             read_stat.set_read_keys(read_keys);
             read_stat.set_read_bytes(read_bytes);
             read_stat.set_query_stats(query_stats.0);
+            let mut cpu_stats = pdpb::CpuStats::default();
+            cpu_stats.set_unified_read(cpu_usage);
+            read_stat.set_cpu_stats(cpu_stats);
             report_peers.insert(*region_id, read_stat);
+        }
+        // Drain orphan CPU records for regions no longer tracked in region_peers.
+        if is_real_heartbeat {
+            self.region_cpu_records_since_store_heartbeat.clear();
         }
 
         stats = collect_report_read_peer_stats(HOTSPOT_REPORT_CAPACITY, report_peers, stats);
@@ -1999,7 +2044,12 @@ impl PdRunner {
     fn handle_region_cpu_records(&mut self, records: Arc<RawRecords>) {
         // Send Region CPU info to AutoSplitController inside the stats_monitor.
         self.stats_monitor.maybe_send_cpu_stats(&records);
-        calculate_region_cpu_records(self.store_id, records, &mut self.region_cpu_records);
+        calculate_region_cpu_records(self.store_id, records.clone(), &mut self.region_cpu_records);
+        calculate_region_cpu_records(
+            self.store_id,
+            records,
+            &mut self.region_cpu_records_since_store_heartbeat,
+        );
     }
 
     fn handle_destroy_peer(&mut self, region_id: u64, keyspace_id: Option<u32>) {
@@ -2446,11 +2496,11 @@ impl Runnable for PdRunner {
                     written_keys_delta,
                     last_report_ts,
                     query_stats,
+                    cpu_usage,
+                    cpu_stats,
                 ) = {
-                    let peer_stat = self
-                        .region_peers
-                        .entry(hb_task.region.get_id())
-                        .or_default();
+                    let region_id = hb_task.region.get_id();
+                    let peer_stat = self.region_peers.entry(region_id).or_default();
                     // Initialize written keys/bytes last report fields on first heartbeat.
                     // This avoids reporting huge deltas on the first report.
                     if !peer_stat.has_first_region_heartbeat_reported {
@@ -2491,6 +2541,20 @@ impl Runnable for PdRunner {
                     if last_report_ts.is_zero() {
                         last_report_ts = self.start_ts;
                     }
+                    // Calculate the CPU usage since the last region heartbeat.
+                    let (cpu_usage, cpu_stats) = {
+                        let cpu_time_ms = self.region_cpu_records.remove(&region_id).unwrap_or(0);
+                        let interval_second =
+                            unix_secs_now.into_inner() - last_report_ts.into_inner();
+                        if interval_second > 0 {
+                            let usage = cpu_usage_from_millis(cpu_time_ms as u64, interval_second);
+                            let mut stats = pdpb::CpuStats::default();
+                            stats.set_unified_read(usage);
+                            (usage, stats)
+                        } else {
+                            (0, pdpb::CpuStats::default())
+                        }
+                    };
                     (
                         read_bytes_delta,
                         read_keys_delta,
@@ -2498,6 +2562,8 @@ impl Runnable for PdRunner {
                         written_keys_delta,
                         last_report_ts,
                         query_stats.0,
+                        cpu_usage,
+                        cpu_stats,
                     )
                 };
                 let skip_storage_size_metric =
@@ -2533,7 +2599,8 @@ impl Runnable for PdRunner {
                         approximate_columnar_size: hb_task.approximate_columnar_size,
                         approximate_columnar_kv_size: hb_task.approximate_columnar_kv_size,
                         last_report_ts,
-                        cpu_usage: 0,
+                        cpu_usage,
+                        cpu_stats,
                     },
                     hb_task.replication_status,
                     skip_storage_size_metric,
