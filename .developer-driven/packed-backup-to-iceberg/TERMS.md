@@ -105,3 +105,6 @@ Ignored real playground for measuring one TPCC business table from the real MinI
 
 TPCC Stock Table
 TPC-C warehouse-item inventory table. At TPCC300 it has 30,000,000 rows and a comparatively wide row payload, so it is a large export pressure point for both scan/decode and Parquet encode.
+
+TPCC Order Line Table
+TPC-C per-order line-item table. In the current TPCC300 real fixture it has about 90,016,327 rows; rows are narrower than `stock`, but the row count makes scan/decode the dominant export pressure point.
