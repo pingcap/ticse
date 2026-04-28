@@ -103,6 +103,9 @@ packed publish 之 scan/decode 前级并行队列：以少数 shard worker 逐 r
 Single-Table TPCC Probe
 Ignored real playground for measuring one TPCC business table from the real MinIO packed backup. `PACKED_TO_ICEBERG_PLAYGROUND_TPCC_TABLE` names the table, defaulting to `orders`; the export path still goes through `PackedExportContext` and records row/file/timing facts.
 
+Publish Progress Observer
+`PackedExportContext` 上的 row-chunk 观测 hook；每个 streamed Parquet data file 写毕后，以 `PackedExportDataFileTiming` 告知调用者。并行 publish 时按完成先后触发，不保证 part 顺序；默认不用，则 publish 行为如旧。
+
 TPCC Stock Table
 TPC-C warehouse-item inventory table. At TPCC300 it has 30,000,000 rows and a comparatively wide row payload, so it is a large export pressure point for both scan/decode and Parquet encode.
 

@@ -26,7 +26,8 @@ pub use export::{
 };
 pub use metadata::{
     IcebergMetadataFileFacts, IcebergSnapshotManifestFacts, IcebergTableMetadataExt,
-    PackedExportDataFileTiming, PackedExportPublishReport, WrittenIcebergObject,
+    PackedExportDataFileTiming, PackedExportProgressObserver, PackedExportPublishReport,
+    WrittenIcebergObject,
 };
 pub use parquet::{IcebergDataFileFacts, IcebergParquetBytes};
 pub use row_schema::ExportRowSchema;

@@ -802,11 +802,30 @@ fn publish_playground_tpcc_table(
 ) -> PlaygroundTpccTableExportReport {
     let range = TableRowKeyRange::new(ctx.keyspace_id(), table.table_info.id);
     let shard_count = ctx.shard_count(&range);
+    let table_name = format!("{}.{}", table.database_name, table.table_info.name.o);
     let started = Instant::now();
+    ctx.set_publish_progress_observer({
+        let table_name = table_name.clone();
+        move |timing| {
+            eprintln!(
+                "Playground live_chunk table={} elapsed_seconds={:.3} part={} shard={} rows={} parquet_bytes={} scan_decode_seconds={:.3} parquet_encode_seconds={:.3} dfs_write_seconds={:.3}",
+                table_name,
+                started.elapsed().as_secs_f64(),
+                timing.part_index,
+                timing.shard_index,
+                timing.row_count,
+                timing.parquet_bytes,
+                timing.scan_decode_elapsed.as_secs_f64(),
+                timing.parquet_encode_elapsed.as_secs_f64(),
+                timing.dfs_write_elapsed.as_secs_f64(),
+            );
+        }
+    });
     let facts = dfs
         .get_runtime()
         .block_on(ctx.publish_initial_table_under(table, warehouse_root))
         .unwrap();
+    ctx.clear_publish_progress_observer();
     let data_file_timings = ctx
         .last_publish_report()
         .map(|report| report.data_files.clone())
@@ -842,7 +861,7 @@ fn publish_playground_tpcc_table(
         .unwrap_or(0);
 
     PlaygroundTpccTableExportReport {
-        table_name: format!("{}.{}", table.database_name, table.table_info.name.o),
+        table_name,
         shard_count,
         parquet_files,
         row_count,
@@ -1668,8 +1687,21 @@ fn playground_scan_export_table_columns_from_snapshot() {
 #[test]
 fn playground_build_iceberg_table_batch_from_packed_export_context() {
     let mut fixture = SnapshotOrdersFixture::new(false);
+    let observed_timings = Arc::new(Mutex::new(Vec::new()));
+    fixture.ctx.set_publish_progress_observer({
+        let observed_timings = observed_timings.clone();
+        move |timing| observed_timings.lock().unwrap().push(timing.clone())
+    });
     let batch = fixture.build_orders_batch();
     let published = fixture.publish_orders_under("warehouse");
+    fixture.ctx.clear_publish_progress_observer();
+    let publish_report = fixture
+        .ctx
+        .last_publish_report()
+        .unwrap()
+        .data_files
+        .clone();
+    let observed_timings = observed_timings.lock().unwrap().clone();
 
     assert_eq!(batch.database_name, "Analytics");
     assert_eq!(batch.table_name, "Orders");
@@ -1686,6 +1718,8 @@ fn playground_build_iceberg_table_batch_from_packed_export_context() {
         batch.columns[1].values,
         vec![Datum::Bytes(b"alice".to_vec())]
     );
+    assert_eq!(observed_timings.len(), 1);
+    assert_eq!(observed_timings, publish_report);
     assert!(
         published
             .metadata_file

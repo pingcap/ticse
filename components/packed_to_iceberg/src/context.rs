@@ -21,8 +21,9 @@ use txn_types::TimeStamp;
 
 use crate::{
     ErrorKind, ExportColumns, ExportTableTarget, IcebergColumnBatch, IcebergDataFileFacts,
-    IcebergMetadataFileFacts, IcebergParquetBytes, PackedExportPublishReport, ResolvedExportTable,
-    Result, ResultContext,
+    IcebergMetadataFileFacts, IcebergParquetBytes, PackedExportDataFileTiming,
+    PackedExportProgressObserver, PackedExportPublishReport, ResolvedExportTable, Result,
+    ResultContext,
     export::{ExportTableResolver, TableRowKeyRange},
     metadata::ObjectLocation,
 };
@@ -39,6 +40,7 @@ pub struct PackedExportContext {
     scanner: Arc<SnapshotKvScanner>,
     object_bucket: String,
     last_publish_report: Option<PackedExportPublishReport>,
+    publish_progress_observer: Option<Arc<PackedExportProgressObserver>>,
 }
 
 pub(crate) struct ScannedExportColumnChunk {
@@ -192,6 +194,7 @@ impl PackedExportContext {
             scanner,
             object_bucket,
             last_publish_report: None,
+            publish_progress_observer: None,
         }
     }
 
@@ -211,6 +214,35 @@ impl PackedExportContext {
     /// this context and cleared by the pure in-memory batch publish path.
     pub fn last_publish_report(&self) -> Option<&PackedExportPublishReport> {
         self.last_publish_report.as_ref()
+    }
+
+    /// Call `observer` after each streamed row chunk has been encoded and
+    /// written as a Parquet data file.
+    ///
+    /// This hook is observational: published Iceberg metadata and
+    /// [`last_publish_report`](Self::last_publish_report) keep the same facts.
+    /// Concurrent publish paths may call it from worker tasks in completion
+    /// order, so callbacks should be thread-safe and avoid slow work.
+    pub fn set_publish_progress_observer(
+        &mut self,
+        observer: impl Fn(&PackedExportDataFileTiming) + Send + Sync + 'static,
+    ) {
+        self.publish_progress_observer = Some(Arc::new(observer));
+    }
+
+    /// Remove any row-chunk publish progress observer from this context.
+    pub fn clear_publish_progress_observer(&mut self) {
+        self.publish_progress_observer = None;
+    }
+
+    pub(crate) fn publish_progress_observer(&self) -> Option<Arc<PackedExportProgressObserver>> {
+        self.publish_progress_observer.clone()
+    }
+
+    pub(crate) fn observe_publish_data_file(&self, timing: &PackedExportDataFileTiming) {
+        if let Some(observer) = &self.publish_progress_observer {
+            observer(timing);
+        }
     }
 
     pub(crate) fn clear_last_publish_report(&mut self) {
@@ -240,6 +272,7 @@ impl PackedExportContext {
             scanner: Arc::new(scanner),
             object_bucket,
             last_publish_report: None,
+            publish_progress_observer: None,
         }
     }
 

@@ -440,6 +440,9 @@ pub struct PackedExportDataFileTiming {
     pub dfs_write_elapsed: Duration,
 }
 
+/// Callback shape for observing each completed streamed Parquet data file.
+pub type PackedExportProgressObserver = dyn Fn(&PackedExportDataFileTiming) + Send + Sync + 'static;
+
 fn export_columns_are_empty(columns: &ExportColumns) -> bool {
     columns.is_empty()
 }
@@ -606,12 +609,17 @@ fn scan_initial_shard_worker(
 struct InitialDataFileWriteQueue {
     writer: PackedExportObjectWriter,
     max_parallel_writes: usize,
+    progress_observer: Option<Arc<PackedExportProgressObserver>>,
     join_set: tokio::task::JoinSet<Result<InitialDataFilePartResult>>,
     results: Vec<InitialDataFilePartResult>,
 }
 
 impl InitialDataFileWriteQueue {
-    fn new(writer: PackedExportObjectWriter, max_parallel_writes: usize) -> Self {
+    fn new(
+        writer: PackedExportObjectWriter,
+        max_parallel_writes: usize,
+        progress_observer: Option<Arc<PackedExportProgressObserver>>,
+    ) -> Self {
         assert!(
             max_parallel_writes > 0,
             "parallel write limit must be positive"
@@ -619,6 +627,7 @@ impl InitialDataFileWriteQueue {
         Self {
             writer,
             max_parallel_writes,
+            progress_observer,
             join_set: tokio::task::JoinSet::new(),
             results: Vec::new(),
         }
@@ -632,9 +641,20 @@ impl InitialDataFileWriteQueue {
         scanned: ScannedInitialDataBatch,
     ) -> Result<()> {
         let writer = self.writer.clone();
+        let progress_observer = self.progress_observer.clone();
         self.join_set.spawn(async move {
-            write_initial_data_file_part_task(writer, data_location, part_idx, shard_idx, scanned)
-                .await
+            let result = write_initial_data_file_part_task(
+                writer,
+                data_location,
+                part_idx,
+                shard_idx,
+                scanned,
+            )
+            .await?;
+            if let Some(observer) = progress_observer {
+                observer(&result.timing);
+            }
+            Ok(result)
         });
         if self.join_set.len() >= self.max_parallel_writes {
             self.collect_next().await?;
@@ -941,6 +961,7 @@ impl PackedExportContext {
         let mut writes = InitialDataFileWriteQueue::new(
             self.object_writer(),
             INITIAL_DATA_FILE_WRITE_CONCURRENCY,
+            self.publish_progress_observer(),
         );
         let mut part_idx = 0;
         while let Some(scanned) = scans.recv().await? {
@@ -1014,10 +1035,11 @@ impl PackedExportContext {
                 break;
             };
             let next = scanned.next_start.take();
-            results.push(
-                self.write_initial_data_file_part(table_root, *part_idx, shard.idx, scanned)
-                    .await?,
-            );
+            let result = self
+                .write_initial_data_file_part(table_root, *part_idx, shard.idx, scanned)
+                .await?;
+            self.observe_publish_data_file(&result.timing);
+            results.push(result);
             *part_idx += 1;
             next_start = next;
         }
