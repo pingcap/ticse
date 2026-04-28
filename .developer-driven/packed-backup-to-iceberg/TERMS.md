@@ -99,3 +99,6 @@ Packed Export Publish Report
 
 Bounded Shard Scan Queue
 packed publish 之 scan/decode 前级并行队列：以少数 shard worker 逐 range 产出 row chunk，并以小 buffer 向既有 bounded data-file write queue 送 batch。其旨在让多 shard table 之 decode 相叠，而不使在途 batch 无界增长。
+
+Single-Table TPCC Probe
+Ignored real playground for measuring one TPCC business table from the real MinIO packed backup. `PACKED_TO_ICEBERG_PLAYGROUND_TPCC_TABLE` names the table, defaulting to `orders`; the export path still goes through `PackedExportContext` and records row/file/timing facts.

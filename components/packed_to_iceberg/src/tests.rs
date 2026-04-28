@@ -780,6 +780,20 @@ fn real_tpcc_business_table_targets(dbs: &[DbInfo]) -> Vec<ExportTableTarget> {
     targets
 }
 
+fn resolve_real_tpcc_business_table(
+    ctx: &mut PackedExportContext,
+    dbs: &[DbInfo],
+    table_name: &str,
+) -> ResolvedExportTable {
+    let target = real_tpcc_business_table_targets(dbs)
+        .into_iter()
+        .find(|target| target.table.eq_ignore_ascii_case(table_name))
+        .unwrap_or_else(|| panic!("real TPCC300 backup should expose test.{table_name}"));
+    block_on(ctx.load_resolved_export_tables(&[target]))
+        .unwrap()
+        .remove(0)
+}
+
 fn publish_playground_tpcc_table(
     dfs: &dyn Dfs,
     ctx: &mut PackedExportContext,
@@ -2975,13 +2989,7 @@ fn Playground_export_real_tpcc300_customer_to_parquet_with_chunk_report() {
     let mut ctx =
         PackedExportContext::from_packed_backup(&packed, dfs.clone(), MasterKey::new(&[7u8; 32]));
     let dbs = block_on(ctx.load_schema()).unwrap();
-    let target = real_tpcc_business_table_targets(&dbs)
-        .into_iter()
-        .find(|target| target.table.eq_ignore_ascii_case("customer"))
-        .expect("real TPCC300 backup should expose test.customer");
-    let table = block_on(ctx.load_resolved_export_tables(&[target]))
-        .unwrap()
-        .remove(0);
+    let table = resolve_real_tpcc_business_table(&mut ctx, &dbs, "customer");
     let warehouse_root = format!(
         "tmp/packed-to-iceberg-playground/customer-chunks/{}/{}",
         packed.keyspace_id,
@@ -3007,6 +3015,53 @@ fn Playground_export_real_tpcc300_customer_to_parquet_with_chunk_report() {
         "customer max parquet rows {} exceeded row limit {}",
         report.max_parquet_file_rows,
         crate::metadata::INITIAL_DATA_FILE_ROW_LIMIT
+    );
+}
+
+#[test]
+#[ignore = "requires local MinIO real packed backup and writes one selected TPCC table"]
+#[allow(non_snake_case)]
+fn Playground_export_real_tpcc300_selected_business_table_to_parquet_with_chunk_report() {
+    test_util::init_log_for_test();
+
+    let dfs = real_packed_meta_dfs();
+    let packed =
+        get_packed_backup_meta_by_object_key(dfs.as_ref(), &real_packed_meta_object_key()).unwrap();
+    let mut ctx =
+        PackedExportContext::from_packed_backup(&packed, dfs.clone(), MasterKey::new(&[7u8; 32]));
+    let table_name =
+        env::var("PACKED_TO_ICEBERG_PLAYGROUND_TPCC_TABLE").unwrap_or_else(|_| "orders".to_owned());
+    let dbs = block_on(ctx.load_schema()).unwrap();
+    let table = resolve_real_tpcc_business_table(&mut ctx, &dbs, &table_name);
+    let warehouse_root = format!(
+        "tmp/packed-to-iceberg-playground/selected-tpcc/{}/{}/{}",
+        table_name.to_ascii_lowercase(),
+        packed.keyspace_id,
+        Uuid::new_v4()
+    );
+
+    let report = publish_playground_tpcc_table(dfs.as_ref(), &mut ctx, &table, &warehouse_root);
+    print_playground_tpcc_table_report(&report);
+
+    assert!(
+        report
+            .table_name
+            .rsplit('.')
+            .next()
+            .unwrap()
+            .eq_ignore_ascii_case(&table_name),
+        "selected table {table_name} should match report table {}",
+        report.table_name
+    );
+    assert!(report.row_count > 0);
+    assert!(report.parquet_files > 0);
+    assert_eq!(report.data_file_timings.len(), report.parquet_files);
+    assert!(
+        report
+            .data_file_timings
+            .iter()
+            .all(|timing| timing.row_count > 0),
+        "selected TPCC timing report should describe non-empty row chunks"
     );
 }
 
