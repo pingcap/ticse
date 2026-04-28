@@ -693,7 +693,7 @@ fn store_addr_contains_keywords(store: &metapb::Store, keywords: &[String]) -> b
         .any(|keyword| store.get_address().contains(keyword))
 }
 
-struct SkippedStores {
+pub(crate) struct SkippedStores {
     pd: Arc<dyn PdClient>,
     skip_store_addr_keywords: Vec<String>,
     include_only_store_addr_keywords: Vec<String>,
@@ -704,7 +704,7 @@ struct SkippedStores {
 }
 
 impl SkippedStores {
-    fn new(
+    pub(crate) fn new(
         pd: Arc<dyn PdClient>,
         skip_store_addr_keywords: Vec<String>,
         include_only_store_addr_keywords: Vec<String>,
@@ -719,7 +719,7 @@ impl SkippedStores {
             update_time: None,
         }
     }
-    async fn refresh(&mut self) -> Result<()> {
+    pub(crate) async fn refresh(&mut self) -> Result<()> {
         if self.skip_store_addr_keywords.is_empty()
             && self.include_only_store_addr_keywords.is_empty()
         {
@@ -747,7 +747,7 @@ impl SkippedStores {
         Ok(())
     }
 
-    fn contains(&self, store_id: u64) -> bool {
+    pub(crate) fn contains(&self, store_id: u64) -> bool {
         self.inner.as_ref().is_some_and(|s| s.contains(&store_id))
     }
 }
