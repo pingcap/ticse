@@ -78,3 +78,9 @@ PackedExportError
 
 ResultContext
 `packed_to_iceberg::ResultContext` 之 `with_context(...)` 辅助：受 `impl Display`，可用 `format_args!(...)` 延后格式化；对下层 error 先凭 `From<T>` 归入 `ErrorKind`，对既有 `Error` 则追加 context frame，不覆盖旧 frame。
+
+Parquet Compression
+Parquet writer property 中之 codec 选择。今 `IcebergColumnBatch::encode_parquet_bytes` 以 `SNAPPY` 写 column chunk，使 data file 较省对象存储空间，而 `IcebergParquetBytes` 之外观不变。
+
+Parquet Type Conversion Error
+`ErrorKind::ParquetTypeConversion` 所载之结构化转换故障。其内含 row index、column name、预期 datum 门类、实得 TiDB datum 门类、Iceberg primitive、或 Parquet physical type，调用方可 match 其 variant，而非解析 error string。

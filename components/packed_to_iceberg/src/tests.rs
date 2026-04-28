@@ -7,7 +7,10 @@ use std::{
 };
 
 use ::parquet::{
-    basic::{LogicalType as ParquetLogicalType, TimeUnit as ParquetTimeUnit},
+    basic::{
+        Compression as ParquetCompression, LogicalType as ParquetLogicalType,
+        TimeUnit as ParquetTimeUnit,
+    },
     file::reader::{FileReader, SerializedFileReader},
     record::{Field, RowAccessor},
 };
@@ -2078,6 +2081,14 @@ fn playground_encode_iceberg_table_batch_as_parquet_bytes() {
 
     assert_eq!(parquet.row_count, 2);
     assert_eq!(reader.metadata().file_metadata().num_rows(), 2);
+    assert!(
+        reader
+            .metadata()
+            .row_group(0)
+            .columns()
+            .iter()
+            .all(|column| column.compression() == ParquetCompression::SNAPPY)
+    );
     assert_eq!(schema_fields[0].get_basic_info().id(), 1);
     assert_eq!(schema_fields[1].get_basic_info().id(), 2);
     assert_eq!(first.get_long(0).unwrap(), 7);
@@ -2087,6 +2098,35 @@ fn playground_encode_iceberg_table_batch_as_parquet_bytes() {
         Field::Null
     ));
     assert!(rows.next().is_none());
+}
+
+#[test]
+fn parquet_encoding_reports_structured_datum_type_mismatch() {
+    let batch = IcebergColumnBatch {
+        database_name: "Analytics".to_owned(),
+        table_name: "Orders".to_owned(),
+        columns: vec![test_iceberg_column(
+            test_iceberg_field(1, "id", true, IcebergSpecPrimitiveType::Long),
+            vec![Datum::Bytes(b"not an integer".to_vec())],
+        )],
+    };
+
+    let err = batch.encode_parquet_bytes().unwrap_err();
+
+    match err.kind() {
+        ErrorKind::ParquetTypeConversion(ParquetTypeConversionError::UnexpectedDatum {
+            row_idx,
+            column_name,
+            expected,
+            actual,
+        }) => {
+            assert_eq!(*row_idx, 0);
+            assert_eq!(column_name, "id");
+            assert_eq!(*expected, ParquetDatumExpectation::Integer);
+            assert_eq!(*actual, TidbDatumType::Bytes);
+        }
+        other => panic!("expected structured parquet conversion error, got {other:?}"),
+    }
 }
 
 #[test]

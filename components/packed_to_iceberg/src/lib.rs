@@ -16,7 +16,10 @@ pub(crate) mod snapshot_reader {
 }
 
 pub use context::PackedExportContext;
-pub use error::{Error, ErrorKind, Result, ResultContext};
+pub use error::{
+    Error, ErrorKind, ParquetDatumExpectation, ParquetPhysicalType, ParquetTypeConversionError,
+    Result, ResultContext, TidbDatumType,
+};
 pub use export::{
     ExportColumn, ExportColumns, ExportTableTarget, IcebergColumn, IcebergColumnBatch,
     ResolvedExportTable,

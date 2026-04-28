@@ -13,15 +13,20 @@ use iceberg::{
 };
 use parquet::{
     arrow::arrow_to_parquet_schema,
+    basic::Compression as ParquetCompression,
     data_type::{ByteArray, ByteArrayType, DataType as ParquetDataType, Int64Type},
-    file::writer::{SerializedColumnWriter, SerializedFileWriter},
+    file::{
+        properties::WriterProperties,
+        writer::{SerializedColumnWriter, SerializedFileWriter},
+    },
     schema::types::Type as ParquetSchemaType,
 };
 use tidb_query_datatype::codec::Datum;
 
 use crate::{
-    ErrorKind, IcebergColumn, IcebergColumnBatch, Result, ResultContext,
-    context::PackedExportContext, export::validate_columnar_shape,
+    ErrorKind, IcebergColumn, IcebergColumnBatch, ParquetDatumExpectation, ParquetPhysicalType,
+    ParquetTypeConversionError, Result, ResultContext, TidbDatumType, context::PackedExportContext,
+    export::validate_columnar_shape,
 };
 
 /// One in-memory parquet data file payload built from one `IcebergColumnBatch`.
@@ -46,8 +51,13 @@ impl IcebergColumnBatch {
     pub fn encode_parquet_bytes(&self) -> Result<IcebergParquetBytes> {
         validate_columnar_shape(&self.columns)?;
         let schema = self.parquet_schema()?;
+        let writer_properties = Arc::new(
+            WriterProperties::builder()
+                .set_compression(ParquetCompression::SNAPPY)
+                .build(),
+        );
         let mut writer =
-            SerializedFileWriter::new(Cursor::new(Vec::new()), schema, Default::default())
+            SerializedFileWriter::new(Cursor::new(Vec::new()), schema, writer_properties)
                 .with_context(format_args!(
                     "failed to create parquet writer for {}.{}",
                     self.database_name, self.table_name
@@ -108,15 +118,79 @@ impl IcebergColumnBatch {
 fn field_primitive_type(field: &IcebergSpecNestedField) -> Result<&IcebergSpecPrimitiveType> {
     match field.field_type.as_ref() {
         IcebergSpecType::Primitive(primitive) => Ok(primitive),
-        other => Err(ErrorKind::RawMessage(
-            format_args!(
-                "field {} has non-primitive Iceberg type {:?}",
-                field.name, other
-            )
-            .to_string(),
-        )
+        other => Err(ParquetTypeConversionError::NonPrimitiveIcebergField {
+            field_name: field.name.clone(),
+            field_type: other.clone(),
+        }
         .into()),
     }
+}
+
+fn unsupported_iceberg_primitive(
+    column: &IcebergColumn,
+    iceberg_type: &IcebergSpecPrimitiveType,
+) -> crate::Error {
+    ParquetTypeConversionError::UnsupportedIcebergPrimitive {
+        column_name: column.field.name.clone(),
+        iceberg_type: iceberg_type.clone(),
+    }
+    .into()
+}
+
+fn unsupported_physical_encoding(
+    column: &IcebergColumn,
+    physical_type: ParquetPhysicalType,
+    iceberg_type: &IcebergSpecPrimitiveType,
+) -> crate::Error {
+    ParquetTypeConversionError::UnsupportedPhysicalEncoding {
+        column_name: column.field.name.clone(),
+        physical_type,
+        iceberg_type: iceberg_type.clone(),
+    }
+    .into()
+}
+
+fn unexpected_datum(
+    column: &IcebergColumn,
+    row_idx: usize,
+    expected: ParquetDatumExpectation,
+    actual: &Datum,
+) -> crate::Error {
+    ParquetTypeConversionError::UnexpectedDatum {
+        row_idx,
+        column_name: column.field.name.clone(),
+        expected,
+        actual: TidbDatumType::from(actual),
+    }
+    .into()
+}
+
+fn integer_out_of_range(column: &IcebergColumn, row_idx: usize, value: u64) -> crate::Error {
+    ParquetTypeConversionError::IntegerOutOfRange {
+        row_idx,
+        column_name: column.field.name.clone(),
+        value,
+    }
+    .into()
+}
+
+fn invalid_datetime(
+    column: &IcebergColumn,
+    row_idx: usize,
+    value: tidb_query_datatype::codec::mysql::Time,
+) -> crate::Error {
+    ParquetTypeConversionError::InvalidDateTime {
+        row_idx,
+        column_name: column.field.name.clone(),
+        year: value.year(),
+        month: value.month(),
+        day: value.day(),
+        hour: value.hour(),
+        minute: value.minute(),
+        second: value.second(),
+        microsecond: value.micro(),
+    }
+    .into()
 }
 
 impl PackedExportContext {
@@ -185,14 +259,7 @@ impl ParquetColumnWriterExt for SerializedColumnWriter<'_> {
             IcebergSpecPrimitiveType::String => {
                 self.write_physical_column::<ByteArrayType>(column, ParquetVals::try_from(column)?)
             }
-            other => Err(ErrorKind::RawMessage(
-                format_args!(
-                    "parquet encoding does not support Iceberg field {} type {:?}",
-                    column.field.name, other
-                )
-                .to_string(),
-            )
-            .into()),
+            other => Err(unsupported_iceberg_primitive(column, other)),
         }
     }
 
@@ -284,13 +351,10 @@ impl<T: ParquetDataType> ParquetVals<T> {
         def_levels: &mut Option<Vec<i16>>,
     ) -> Result<()> {
         if column.field.required {
-            return Err(ErrorKind::RawMessage(
-                format_args!(
-                    "row {row_idx} column {} is null but the Iceberg field is required",
-                    column.field.name
-                )
-                .to_string(),
-            )
+            return Err(ParquetTypeConversionError::RequiredFieldNull {
+                row_idx,
+                column_name: column.field.name.clone(),
+            }
             .into());
         }
         def_levels
@@ -307,27 +371,20 @@ impl TryFrom<&IcebergColumn> for ParquetVals<Int64Type> {
     fn try_from(column: &IcebergColumn) -> std::result::Result<Self, Self::Error> {
         match field_primitive_type(&column.field)? {
             IcebergSpecPrimitiveType::Long => {
-                Self::from_column(column, "long", |row_idx, value| {
-                    match value {
+                Self::from_column(column, "long", |row_idx, value| match value {
                     Datum::I64(value) => Ok(*value),
-                    Datum::U64(value) => i64::try_from(*value).map_err(|e| {
-                        ErrorKind::RawMessage(format_args!(
-                            "row {row_idx} column {} expected i64-compatible integer for parquet encoding: {e}",
-                            column.field.name
-                        ).to_string())
-                        .into()
-                    }),
-                    other => Err(ErrorKind::RawMessage(format_args!(
-                        "row {row_idx} column {} expected integer datum for parquet encoding, got {other:?}",
-                        column.field.name
-                    ).to_string())
-                    .into()),
-                }
+                    Datum::U64(value) => i64::try_from(*value)
+                        .map_err(|_| integer_out_of_range(column, row_idx, *value)),
+                    other => Err(unexpected_datum(
+                        column,
+                        row_idx,
+                        ParquetDatumExpectation::Integer,
+                        other,
+                    )),
                 })
             }
             IcebergSpecPrimitiveType::Timestamp => {
-                Self::from_column(column, "datetime", |row_idx, value| {
-                    match value {
+                Self::from_column(column, "datetime", |row_idx, value| match value {
                     Datum::Time(value) => {
                         NaiveDate::from_ymd_opt(value.year() as i32, value.month(), value.day())
                             .and_then(|date| {
@@ -339,30 +396,21 @@ impl TryFrom<&IcebergColumn> for ParquetVals<Int64Type> {
                                 )
                             })
                             .map(|datetime| datetime.and_utc().timestamp_micros())
-                            .ok_or_else(|| {
-                                ErrorKind::RawMessage(format_args!(
-                                    "column {} has invalid TiDB datetime {value}",
-                                    column.field.name
-                                ).to_string())
-                                .into()
-                            })
+                            .ok_or_else(|| invalid_datetime(column, row_idx, *value))
                     }
-                    other => Err(ErrorKind::RawMessage(format_args!(
-                        "row {row_idx} column {} expected datetime datum for parquet encoding, got {other:?}",
-                        column.field.name
-                    ).to_string())
-                    .into()),
-                }
+                    other => Err(unexpected_datum(
+                        column,
+                        row_idx,
+                        ParquetDatumExpectation::Datetime,
+                        other,
+                    )),
                 })
             }
-            other => Err(ErrorKind::RawMessage(
-                format_args!(
-                    "parquet int64 encoding does not support Iceberg field {} type {:?}",
-                    column.field.name, other
-                )
-                .to_string(),
-            )
-            .into()),
+            other => Err(unsupported_physical_encoding(
+                column,
+                ParquetPhysicalType::Int64,
+                other,
+            )),
         }
     }
 }
@@ -373,29 +421,25 @@ impl TryFrom<&IcebergColumn> for ParquetVals<ByteArrayType> {
     fn try_from(column: &IcebergColumn) -> std::result::Result<Self, Self::Error> {
         match field_primitive_type(&column.field)? {
             IcebergSpecPrimitiveType::String => {
-                Self::from_column(column, "string", |row_idx, value| {
-                    match value {
+                Self::from_column(column, "string", |row_idx, value| match value {
                     Datum::Bytes(value) => {
                         let value = String::from_utf8_lossy(value);
                         Ok(ByteArray::from(value.as_ref()))
                     }
                     Datum::Dec(value) => Ok(ByteArray::from(value.to_string().as_str())),
-                    other => Err(ErrorKind::RawMessage(format_args!(
-                        "row {row_idx} column {} expected string-compatible datum for parquet encoding, got {other:?}",
-                        column.field.name
-                    ).to_string())
-                    .into()),
-                }
+                    other => Err(unexpected_datum(
+                        column,
+                        row_idx,
+                        ParquetDatumExpectation::StringCompatible,
+                        other,
+                    )),
                 })
             }
-            other => Err(ErrorKind::RawMessage(
-                format_args!(
-                    "parquet byte-array encoding does not support Iceberg field {} type {:?}",
-                    column.field.name, other
-                )
-                .to_string(),
-            )
-            .into()),
+            other => Err(unsupported_physical_encoding(
+                column,
+                ParquetPhysicalType::ByteArray,
+                other,
+            )),
         }
     }
 }
