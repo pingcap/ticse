@@ -22,6 +22,7 @@ use arc_swap::ArcSwap;
 use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use engine_traits::ObjectStorage;
+use fail::fail_point;
 use file_system::IoRateLimiter;
 use kvengine::dfs::S3Fs;
 use protobuf::Message;
@@ -441,6 +442,9 @@ impl CompactWorker {
             self.buf.put_u32_le(checksum);
         }
         let mut file = fs::File::create(filename)?;
+        if self.manifest.get_engine_id() == 1 {
+            fail_point!("rfengine::compact_write_rlog_before_write_on_store_1");
+        }
         let synced_size = file_system::write_all_with_rate_limiter(
             &mut file,
             &self.buf,
@@ -1578,6 +1582,7 @@ mod tests {
         // Hack wal file to let RfEngine::open pass.
         let mut wal_writer = WalWriter::new(
             tmp_path2,
+            AtomicU64::new(engine_id).into(),
             &cfg,
             AtomicU32::new(cs.epoch_id + 1).into(),
             WriterType::Sync,
