@@ -111,3 +111,6 @@ TPC-C warehouse-item inventory table. At TPCC300 it has 30,000,000 rows and a co
 
 TPCC Order Line Table
 TPC-C per-order line-item table. In the current TPCC300 real fixture it has about 90,016,327 rows; rows are narrower than `stock`, but the row count makes scan/decode the dominant export pressure point.
+
+Scan Worker Coverage
+A bounded shard scan queue has scan-worker coverage for a table when its scan worker count is at least the table's shard scan range count, so no shard waits behind another shard in the same worker before its first row chunk can start.

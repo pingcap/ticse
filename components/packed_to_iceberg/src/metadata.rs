@@ -408,7 +408,11 @@ const INITIAL_DATA_FILE_WRITE_CONCURRENCY: usize = 3;
 
 /// Maximum number of shard/range scan workers allowed to decode rows ahead of
 /// the existing bounded data-file write queue.
-const INITIAL_DATA_FILE_SCAN_CONCURRENCY: usize = 2;
+///
+/// Three workers cover the current TPCC300 `order_line` shard fan-out under the
+/// four-core playground budget while preserving a bounded queue between scan
+/// and Parquet/object writing.
+const INITIAL_DATA_FILE_SCAN_CONCURRENCY: usize = 3;
 
 /// Timing facts captured during one packed-snapshot table publish.
 ///
