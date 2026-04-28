@@ -170,7 +170,10 @@ impl SchedPool {
             .build()
             .unwrap();
 
-        let scalable_runtime = ScalableTokioRuntime::new(runtime, max_pool_size, pool_size);
+        let scalable_runtime =
+            ScalableTokioRuntime::new_with_before_pause(runtime, max_pool_size, pool_size, || {
+                flush_sched_ticker();
+            });
         let handle = scalable_runtime.handle().unwrap();
         // Create TaskMonitor for schedule wait time metrics
         let task_monitor = tokio_metrics::TaskMonitor::new();
