@@ -50,6 +50,7 @@ pub const HARD_STORE_MEM_LIMIT_RATE: f64 = 0.2;
 // This consumes at most around 300MB memory theoretically, but usually it's
 // much less as it's hard to see the capacity being used up.
 const DEFAULT_TXN_STATUS_CACHE_CAPACITY: usize = 40_000 * 128;
+const DEFAULT_MAX_TXN_FILE_LOCKS_PER_REGION: usize = 32;
 
 const DEFAULT_ACTION_ON_INVALID_MAX_TS_UPDATE: &str = "panic";
 
@@ -86,6 +87,7 @@ pub struct Config {
     pub low_space_threshold: AbsoluteOrPercentSize,
     #[online_config(skip)]
     pub enable_async_apply_prewrite: bool,
+    pub max_txn_file_locks_per_region: usize,
     #[online_config(skip)]
     pub check_backup_ts: bool,
     #[online_config(skip)]
@@ -132,6 +134,7 @@ impl Default for Config {
             reserve_raft_space: ReadableSize::gb(DEFAULT_RESERVED_RAFT_SPACE_GB),
             low_space_threshold: AbsoluteOrPercentSize::Percent(20.),
             enable_async_apply_prewrite: false,
+            max_txn_file_locks_per_region: DEFAULT_MAX_TXN_FILE_LOCKS_PER_REGION,
             check_backup_ts: false,
             api_version: 1,
             enable_ttl: false,

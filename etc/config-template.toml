@@ -278,6 +278,12 @@
 ## latency jittering when apply duration is not stable.
 # enable-async-apply-prewrite = false
 
+## Maximum number of live txn-file locks allowed in a region.
+## New txn-file prewrites that would create a new region lock above this limit return `ServerIsBusy`.
+## Set to 0 to reject all new txn-file prewrites while still allowing cleanup commands for
+## existing txn-file locks.
+# max-txn-file-locks-per-region = 32
+
 ## Reserve some space to ensure recovering the store from `no space left` must succeed.
 ## `max(reserve-space, capacity * 5%)` will be reserved exactly.
 ##
