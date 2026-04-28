@@ -20,7 +20,7 @@ use raftstore::coprocessor::{
     Config,
     split_observer::{is_valid_split_key, strip_timestamp_if_exists},
 };
-use tikv_util::{debug, error, info, warn, worker::Runnable};
+use tikv_util::{config::ReadableSize, debug, error, info, warn, worker::Runnable};
 
 use crate::{
     router::{RaftRouter, RaftStoreRouter},
@@ -899,10 +899,72 @@ impl SizeChecker {
     }
 }
 
-/// Simplified host that wraps a single `SizeChecker` and exposes the same
-/// interface that upstream's `SplitCheckerHost` provides.
+const HALF_SPLIT_BUCKET_NUMBER_LIMIT: usize = 1024;
+const HALF_SPLIT_BUCKET_SIZE_LIMIT_MB: u64 = 512;
+
+fn half_split_bucket_size(region_max_size: u64) -> u64 {
+    let mut bucket_size = region_max_size / HALF_SPLIT_BUCKET_NUMBER_LIMIT as u64;
+    let limit = ReadableSize::mb(HALF_SPLIT_BUCKET_SIZE_LIMIT_MB).0;
+    if bucket_size == 0 {
+        bucket_size = 1;
+    } else if bucket_size > limit {
+        bucket_size = limit;
+    }
+    bucket_size
+}
+
+/// Finds the midpoint of a key range by bucketing entries and picking the
+/// middle bucket boundary. Unlike `SizeChecker`, this works for small regions
+/// that are hot in CPU/QPS but not in data size -- exactly the load-based
+/// split case.
+struct HalfChecker {
+    buckets: Vec<Vec<u8>>,
+    cur_bucket_size: u64,
+    each_bucket_size: u64,
+    policy: CheckPolicy,
+}
+
+impl HalfChecker {
+    fn new(region_max_size: u64, policy: CheckPolicy) -> HalfChecker {
+        HalfChecker {
+            buckets: vec![],
+            cur_bucket_size: 0,
+            each_bucket_size: half_split_bucket_size(region_max_size),
+            policy,
+        }
+    }
+
+    fn on_kv(&mut self, entry: &KeyEntry) -> bool {
+        if self.buckets.is_empty() || self.cur_bucket_size >= self.each_bucket_size {
+            self.buckets.push(entry.key().to_vec());
+            self.cur_bucket_size = 0;
+        }
+        self.cur_bucket_size += entry.entry_size() as u64;
+        false
+    }
+
+    fn split_keys(&mut self) -> Vec<Vec<u8>> {
+        let mid = self.buckets.len() / 2;
+        if mid == 0 {
+            vec![]
+        } else {
+            let data_key = self.buckets.swap_remove(mid);
+            let key = ::keys::origin_key(&data_key).to_vec();
+            vec![key]
+        }
+    }
+
+    fn policy(&self) -> CheckPolicy {
+        self.policy
+    }
+}
+
+/// Host that runs both a `HalfChecker` (for load-based splits) and a
+/// `SizeChecker` (for size-based splits), matching upstream's
+/// `SplitCheckerHost` + `HalfCheckObserver` behaviour.
 pub struct SplitCheckerHost<'a> {
-    checker: Option<SizeChecker>,
+    half_checker: Option<HalfChecker>,
+    size_checker: Option<SizeChecker>,
     cfg: &'a Config,
 }
 
@@ -910,45 +972,74 @@ impl<'a> SplitCheckerHost<'a> {
     pub fn new(
         _region: &Region,
         cfg: &'a Config,
-        _reason: SplitReason,
+        reason: SplitReason,
         policy: CheckPolicy,
     ) -> Self {
-        // Determine whether we need a size checker at all.
         let max_size = cfg.region_max_size().0;
         let split_size = cfg.region_split_size.0;
 
-        // Only create a checker if the region could potentially need splitting.
-        // The actual size check happens during scanning.
-        let checker = SizeChecker::new(max_size, split_size, cfg.batch_split_limit, policy);
+        // HalfChecker is used for all non-size split reasons (i.e. Load).
+        // Upstream's HalfCheckObserver skips Size reason; we do the same.
+        let half_checker = if reason != SplitReason::Size {
+            Some(HalfChecker::new(max_size, policy))
+        } else {
+            None
+        };
+
+        let size_checker = Some(SizeChecker::new(
+            max_size,
+            split_size,
+            cfg.batch_split_limit,
+            policy,
+        ));
 
         SplitCheckerHost {
-            checker: Some(checker),
+            half_checker,
+            size_checker,
             cfg,
         }
     }
 
     #[inline]
     pub fn skip(&self) -> bool {
-        self.checker.is_none()
+        self.half_checker.is_none() && self.size_checker.is_none()
     }
 
     pub fn policy(&self) -> CheckPolicy {
-        match &self.checker {
-            Some(c) => c.policy(),
-            None => CheckPolicy::Scan,
+        if let Some(c) = &self.half_checker {
+            return c.policy();
         }
+        if let Some(c) = &self.size_checker {
+            return c.policy();
+        }
+        CheckPolicy::Scan
     }
 
     pub fn on_kv(&mut self, _region: &Region, entry: &KeyEntry) -> bool {
-        if let Some(checker) = &mut self.checker {
-            return checker.on_kv(entry);
+        let mut stop = false;
+        if let Some(c) = &mut self.size_checker {
+            if c.on_kv(entry) {
+                stop = true;
+            }
         }
-        false
+        if let Some(c) = &mut self.half_checker {
+            if c.on_kv(entry) {
+                stop = true;
+            }
+        }
+        stop
     }
 
     pub fn split_keys(&mut self) -> Vec<Vec<u8>> {
-        if let Some(checker) = &mut self.checker {
-            return checker.split_keys();
+        // Prefer half-split keys (midpoint) for load-based splits.
+        if let Some(c) = &mut self.half_checker {
+            let keys = c.split_keys();
+            if !keys.is_empty() {
+                return keys;
+            }
+        }
+        if let Some(c) = &mut self.size_checker {
+            return c.split_keys();
         }
         vec![]
     }
