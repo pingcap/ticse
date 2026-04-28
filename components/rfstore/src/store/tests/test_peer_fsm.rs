@@ -5,10 +5,8 @@ use std::{collections::HashSet, thread, time::Duration};
 use kvengine::{
     ShardMeta,
     table::{
-        InnerKey,
         file::InMemFile,
         schema_file::{Schema, SchemaBuf, SchemaFile, build_schema_file},
-        txn_file::{TxnCtx, TxnFile, TxnFileId},
     },
 };
 use kvenginepb::TxnFileRef;
@@ -86,41 +84,6 @@ fn build_restore_shard_entry(
 
     let mut req = RaftCmdRequest::default();
     req.set_custom_request(builder.build());
-
-    let mut entry = Entry::default();
-    entry.set_entry_type(EntryType::EntryNormal);
-    entry.set_term(term);
-    entry.set_index(index);
-    entry.set_context(ProposalContext::PRE_PROCESS.to_vec().into());
-    entry.set_data(req.write_to_bytes().unwrap().into());
-    entry
-}
-
-fn build_batch_split_entry(
-    region: &metapb::Region,
-    split_key: Vec<u8>,
-    new_region_id: u64,
-    new_peer_ids: Vec<u64>,
-    index: u64,
-    term: u64,
-) -> Entry {
-    let mut split_req = SplitRequest::default();
-    split_req.set_split_key(split_key);
-    split_req.set_new_region_id(new_region_id);
-    split_req.set_new_peer_ids(new_peer_ids);
-    split_req.set_right_derive(true);
-
-    let mut batch_split_req = BatchSplitRequest::default();
-    batch_split_req.mut_requests().push(split_req);
-
-    let mut admin_req = AdminRequest::default();
-    admin_req.set_cmd_type(AdminCmdType::BatchSplit);
-    admin_req.set_splits(batch_split_req);
-
-    let mut req = RaftCmdRequest::default();
-    req.mut_header()
-        .set_region_epoch(region.get_region_epoch().clone());
-    req.set_admin_request(admin_req);
 
     let mut entry = Entry::default();
     entry.set_entry_type(EntryType::EntryNormal);

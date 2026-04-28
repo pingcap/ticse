@@ -48,7 +48,7 @@ use txn_types::{Key, TimeStamp, WriteBatchFlags};
 
 use super::{
     RequestInspector, ResolveScheduleCheck, ResolveScheduleOutcome, ResolveTxnFileLocksTask,
-    SchemaTask, StartupPeerState, WorkerType,
+    SchemaTask, WorkerType,
 };
 use crate::{
     DiscardReason, Error, MERGE_REGION_WITH_TXN_FILE_LOCKS_ERR_MSG, RaftStoreRouter, Result,
