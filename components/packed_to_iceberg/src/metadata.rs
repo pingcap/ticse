@@ -33,7 +33,7 @@ use uuid::Uuid;
 
 use crate::{
     ErrorKind, ExportColumns, ExportRowSchema, IcebergColumnBatch, IcebergDataFileFacts,
-    ResolvedExportTable, Result, ResultContext,
+    PackedExportTableSplitPlan, ResolvedExportTable, Result, ResultContext,
     context::{PackedExportContext, PackedExportObjectWriter, ScannedExportColumnChunk},
     export::TableRowKeyRange,
 };
@@ -421,6 +421,35 @@ const INITIAL_DATA_FILE_SCAN_CONCURRENCY: usize = 3;
 pub struct PackedExportPublishReport {
     /// Per-row-chunk data file timings, sorted by publish part index.
     pub data_files: Vec<PackedExportDataFileTiming>,
+    /// Row-key split planning facts when publish used planned key ranges.
+    pub row_key_split_plan: Option<PackedExportRowKeySplitPublishReport>,
+}
+
+/// Compact planning facts for one row-key-split-backed publish.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PackedExportRowKeySplitPublishReport {
+    /// Desired maximum row count for each planned subrange.
+    pub target_rows_per_range: u64,
+    /// Number of shard-aligned table ranges considered by the planner.
+    pub shard_count: usize,
+    /// Number of row-key ranges handed to publish scan workers.
+    pub range_count: usize,
+    /// Total visible rows counted while planning.
+    pub row_count: u64,
+    /// Time spent deriving safe row-key ranges before data-file scanning.
+    pub elapsed: Duration,
+}
+
+impl PackedExportRowKeySplitPublishReport {
+    fn from_plan(plan: &PackedExportTableSplitPlan, elapsed: Duration) -> Self {
+        Self {
+            target_rows_per_range: plan.target_rows_per_range,
+            shard_count: plan.shard_count,
+            range_count: plan.ranges.len(),
+            row_count: plan.row_count,
+            elapsed,
+        }
+    }
 }
 
 /// Timing facts for one row chunk that became one Iceberg Parquet data file.
@@ -490,13 +519,18 @@ struct InitialDataFileDescriptors {
     timing_report: PackedExportPublishReport,
 }
 
+struct InitialDataFileScanTasks {
+    tasks: Vec<InitialShardScanTask>,
+    row_key_split_plan: Option<PackedExportRowKeySplitPublishReport>,
+}
+
 struct InitialShardScanRange<'a> {
     idx: usize,
     range: &'a TableRowKeyRange,
 }
 
 struct InitialShardScanTask {
-    idx: usize,
+    shard_idx: usize,
     range: TableRowKeyRange,
 }
 
@@ -515,17 +549,17 @@ impl InitialDataFileScanQueue {
         scanner: Arc<SnapshotKvScanner>,
         table: ResolvedExportTable,
         schema_batch: IcebergColumnBatch,
-        shard_ranges: Vec<TableRowKeyRange>,
+        scan_tasks: Vec<InitialShardScanTask>,
         max_parallel_scans: usize,
     ) -> Self {
         assert!(
             max_parallel_scans > 0,
             "parallel scan limit must be positive"
         );
-        let worker_count = max_parallel_scans.min(shard_ranges.len());
+        let worker_count = max_parallel_scans.min(scan_tasks.len());
         let (sender, receiver) = mpsc::channel(1);
         let mut join_set = tokio::task::JoinSet::new();
-        for shards in partition_initial_shard_scan_tasks(shard_ranges, worker_count) {
+        for shards in partition_initial_shard_scan_tasks(scan_tasks, worker_count) {
             let scanner = scanner.clone();
             let table = table.clone();
             let schema_batch = schema_batch.clone();
@@ -554,16 +588,28 @@ impl InitialDataFileScanQueue {
     }
 }
 
+fn initial_scan_tasks_from_split_plan(
+    plan: PackedExportTableSplitPlan,
+) -> Vec<InitialShardScanTask> {
+    plan.ranges
+        .into_iter()
+        .map(|range| InitialShardScanTask {
+            shard_idx: range.shard_index,
+            range: TableRowKeyRange::from_bounds(range.start_key, range.end_key),
+        })
+        .collect()
+}
+
 fn partition_initial_shard_scan_tasks(
-    shard_ranges: Vec<TableRowKeyRange>,
+    scan_tasks: Vec<InitialShardScanTask>,
     worker_count: usize,
 ) -> Vec<Vec<InitialShardScanTask>> {
     if worker_count == 0 {
         return Vec::new();
     }
     let mut workers = (0..worker_count).map(|_| Vec::new()).collect::<Vec<_>>();
-    for (idx, range) in shard_ranges.into_iter().enumerate() {
-        workers[idx % worker_count].push(InitialShardScanTask { idx, range });
+    for (task_idx, task) in scan_tasks.into_iter().enumerate() {
+        workers[task_idx % worker_count].push(task);
     }
     workers
 }
@@ -581,7 +627,7 @@ fn scan_initial_shard_worker(
             &table,
             &schema_batch,
             &shard.range,
-            shard.idx,
+            shard.shard_idx,
             &sender,
         ) {
             Ok(true) => {}
@@ -858,7 +904,10 @@ fn initial_data_file_descriptors_from_results(
     }
     InitialDataFileDescriptors {
         descriptors,
-        timing_report: PackedExportPublishReport { data_files },
+        timing_report: PackedExportPublishReport {
+            data_files,
+            ..Default::default()
+        },
     }
 }
 
@@ -1072,13 +1121,15 @@ impl PackedExportContext {
         table_root: &IcebergTableLocation,
         schema_batch: &IcebergColumnBatch,
     ) -> Result<InitialDataFileDescriptors> {
-        let range = TableRowKeyRange::new(self.keyspace_id(), table.table_info.id);
-        let shard_ranges = self.shard_scan_ranges(&range);
+        let InitialDataFileScanTasks {
+            tasks,
+            row_key_split_plan,
+        } = self.initial_data_file_scan_tasks(table).await?;
         let mut scans = InitialDataFileScanQueue::spawn(
             self.scanner(),
             table.clone(),
             schema_batch.clone(),
-            shard_ranges,
+            tasks,
             INITIAL_DATA_FILE_SCAN_CONCURRENCY,
         );
         let mut writes = InitialDataFileWriteQueue::new(
@@ -1096,6 +1147,7 @@ impl PackedExportContext {
         }
         scans.finish().await?;
         let mut published = writes.finish().await?;
+        published.timing_report.row_key_split_plan = row_key_split_plan;
         if published.descriptors.is_empty() {
             published.descriptors.push(
                 self.write_initial_batch_data_file(table_root, 0, 1, schema_batch)
@@ -1111,18 +1163,20 @@ impl PackedExportContext {
         table_root: &IcebergTableLocation,
         schema_batch: &IcebergColumnBatch,
     ) -> Result<InitialDataFileDescriptors> {
-        let range = TableRowKeyRange::new(self.keyspace_id(), table.table_info.id);
-        let shard_ranges = self.shard_scan_ranges(&range);
-        let mut results = Vec::with_capacity(shard_ranges.len().max(1));
+        let InitialDataFileScanTasks {
+            tasks,
+            row_key_split_plan,
+        } = self.initial_data_file_scan_tasks(table).await?;
+        let mut results = Vec::with_capacity(tasks.len().max(1));
         let mut part_idx = 0;
-        for (shard_idx, shard_range) in shard_ranges.iter().enumerate() {
+        for task in &tasks {
             self.write_initial_shard_range_data_files(
                 table,
                 table_root,
                 schema_batch,
                 InitialShardScanRange {
-                    idx: shard_idx,
-                    range: shard_range,
+                    idx: task.shard_idx,
+                    range: &task.range,
                 },
                 &mut part_idx,
                 &mut results,
@@ -1130,6 +1184,7 @@ impl PackedExportContext {
             .await?;
         }
         let mut published = initial_data_file_descriptors_from_results(results);
+        published.timing_report.row_key_split_plan = row_key_split_plan;
         if published.descriptors.is_empty() {
             published.descriptors.push(
                 self.write_initial_batch_data_file(table_root, 0, 1, schema_batch)
@@ -1137,6 +1192,37 @@ impl PackedExportContext {
             );
         }
         Ok(published)
+    }
+
+    async fn initial_data_file_scan_tasks(
+        &mut self,
+        table: &ResolvedExportTable,
+    ) -> Result<InitialDataFileScanTasks> {
+        if let Some(target_rows) = self.publish_row_key_split_target_rows() {
+            let started = Instant::now();
+            let plan = self.plan_table_row_key_splits(table, target_rows).await?;
+            let row_key_split_plan = Some(PackedExportRowKeySplitPublishReport::from_plan(
+                &plan,
+                started.elapsed(),
+            ));
+            let tasks = initial_scan_tasks_from_split_plan(plan);
+            return Ok(InitialDataFileScanTasks {
+                tasks,
+                row_key_split_plan,
+            });
+        }
+
+        let range = TableRowKeyRange::new(self.keyspace_id(), table.table_info.id);
+        let tasks = self
+            .shard_scan_ranges(&range)
+            .into_iter()
+            .enumerate()
+            .map(|(shard_idx, range)| InitialShardScanTask { shard_idx, range })
+            .collect();
+        Ok(InitialDataFileScanTasks {
+            tasks,
+            row_key_split_plan: None,
+        })
     }
 
     async fn write_initial_shard_range_data_files(

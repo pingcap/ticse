@@ -318,6 +318,7 @@ impl KvScanner for MockKvScanner {
 
 struct SnapshotOrdersFixture {
     ctx: PackedExportContext,
+    object_dfs: Arc<MockObjectDfs>,
 }
 
 impl SnapshotOrdersFixture {
@@ -365,13 +366,15 @@ impl SnapshotOrdersFixture {
             vec![meta],
             new_default_snapshot_read_ctx(dfs, MasterKey::new(&[7u8; 32]), txn_chunk_manager),
         );
+        let object_dfs = Arc::new(MockObjectDfs::new());
         Self {
             ctx: PackedExportContext::from_snapshot_scanner(
                 KEYSPACE_ID,
                 read_ts,
-                Arc::new(MockObjectDfs::new()),
+                object_dfs.clone(),
                 scanner,
             ),
+            object_dfs,
         }
     }
 
@@ -748,6 +751,7 @@ struct PlaygroundTpccTableExportReport {
     elapsed: Duration,
     metadata_location: String,
     data_file_timings: Vec<PackedExportDataFileTiming>,
+    row_key_split_plan: Option<PackedExportRowKeySplitPublishReport>,
 }
 
 fn expected_tpcc_business_table_names() -> std::collections::BTreeSet<String> {
@@ -787,6 +791,12 @@ fn real_tpcc_business_table_targets(dbs: &[DbInfo]) -> Vec<ExportTableTarget> {
     targets
 }
 
+fn playground_publish_split_target_rows() -> Option<usize> {
+    env::var("PACKED_TO_ICEBERG_PLAYGROUND_PUBLISH_SPLIT_TARGET_ROWS")
+        .ok()
+        .map(|value| value.parse::<usize>().unwrap())
+}
+
 fn resolve_real_tpcc_business_table(
     ctx: &mut PackedExportContext,
     dbs: &[DbInfo],
@@ -807,6 +817,9 @@ fn publish_playground_tpcc_table(
     table: &ResolvedExportTable,
     warehouse_root: &str,
 ) -> PlaygroundTpccTableExportReport {
+    if let Some(target_rows) = playground_publish_split_target_rows() {
+        ctx.enable_publish_row_key_splits(target_rows).unwrap();
+    }
     let range = TableRowKeyRange::new(ctx.keyspace_id(), table.table_info.id);
     let shard_count = ctx.shard_count(&range);
     let table_name = format!("{}.{}", table.database_name, table.table_info.name.o);
@@ -833,10 +846,9 @@ fn publish_playground_tpcc_table(
         .block_on(ctx.publish_initial_table_under(table, warehouse_root))
         .unwrap();
     ctx.clear_publish_progress_observer();
-    let data_file_timings = ctx
-        .last_publish_report()
-        .map(|report| report.data_files.clone())
-        .unwrap_or_default();
+    let publish_report = ctx.last_publish_report().cloned().unwrap_or_default();
+    let data_file_timings = publish_report.data_files;
+    let row_key_split_plan = publish_report.row_key_split_plan;
     let metadata_location = facts.metadata_file.location.clone();
     let published = StoredPublishedIcebergTable::load(dfs, facts);
     let parquet_files = published.manifest.entries().len();
@@ -878,6 +890,7 @@ fn publish_playground_tpcc_table(
         elapsed: started.elapsed(),
         metadata_location,
         data_file_timings,
+        row_key_split_plan,
     }
 }
 
@@ -1017,6 +1030,16 @@ fn print_playground_tpcc_table_report(report: &PlaygroundTpccTableExportReport) 
         dfs_write_seconds,
         report.metadata_location,
     );
+    if let Some(plan) = &report.row_key_split_plan {
+        eprintln!(
+            "Playground split_publish table={} split_ranges={} split_rows={} split_target_rows={} split_plan_elapsed_seconds={:.3}",
+            report.table_name,
+            plan.range_count,
+            plan.row_count,
+            plan.target_rows_per_range,
+            plan.elapsed.as_secs_f64(),
+        );
+    }
     for timing in &report.data_file_timings {
         eprintln!(
             "Playground chunk table={} part={} shard={} rows={} parquet_bytes={} scan_decode_seconds={:.3} parquet_encode_seconds={:.3} dfs_write_seconds={:.3}",
@@ -1821,6 +1844,26 @@ fn playground_plan_table_row_key_splits_from_snapshot() {
         rescan_split_plan_counts(&mut fixture.ctx, &table, &plan),
         vec![2, 2, 1]
     );
+
+    fixture.ctx.enable_publish_row_key_splits(2).unwrap();
+    let facts = fixture.publish_orders_under("warehouse/split-plan");
+    let published = StoredPublishedIcebergTable::load(fixture.object_dfs.as_ref(), facts);
+    let publish_report = fixture.ctx.last_publish_report().unwrap();
+
+    published.assert_manifest_record_counts(&[2, 2, 1]);
+    assert_eq!(
+        publish_report
+            .data_files
+            .iter()
+            .map(|timing| timing.row_count)
+            .collect::<Vec<_>>(),
+        vec![2, 2, 1]
+    );
+    let publish_plan = publish_report.row_key_split_plan.as_ref().unwrap();
+    assert_eq!(publish_plan.shard_count, 1);
+    assert_eq!(publish_plan.range_count, 3);
+    assert_eq!(publish_plan.row_count, 5);
+    assert_eq!(publish_plan.target_rows_per_range, 2);
 }
 
 #[test]

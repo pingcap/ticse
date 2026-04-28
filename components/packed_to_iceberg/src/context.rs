@@ -41,6 +41,7 @@ pub struct PackedExportContext {
     object_bucket: String,
     last_publish_report: Option<PackedExportPublishReport>,
     publish_progress_observer: Option<Arc<PackedExportProgressObserver>>,
+    publish_row_key_split_target_rows: Option<usize>,
 }
 
 pub(crate) struct ScannedExportColumnChunk {
@@ -199,6 +200,7 @@ impl PackedExportContext {
             object_bucket,
             last_publish_report: None,
             publish_progress_observer: None,
+            publish_row_key_split_target_rows: None,
         }
     }
 
@@ -213,9 +215,10 @@ impl PackedExportContext {
     /// Return timing facts from the most recent packed-snapshot table publish.
     ///
     /// The report is observational only: it records row-chunk scan/decode,
-    /// Parquet encode, and DFS write durations without changing the published
-    /// Iceberg metadata. It is replaced by each packed-snapshot publish on
-    /// this context and cleared by the pure in-memory batch publish path.
+    /// Parquet encode, DFS write durations, and optional row-key split
+    /// planning facts without changing the published Iceberg metadata. It is
+    /// replaced by each packed-snapshot publish on this context and cleared by
+    /// the pure in-memory batch publish path.
     pub fn last_publish_report(&self) -> Option<&PackedExportPublishReport> {
         self.last_publish_report.as_ref()
     }
@@ -241,6 +244,33 @@ impl PackedExportContext {
 
     pub(crate) fn publish_progress_observer(&self) -> Option<Arc<PackedExportProgressObserver>> {
         self.publish_progress_observer.clone()
+    }
+
+    /// Opt in to row-key split planning for subsequent packed-snapshot table
+    /// publishes on this context.
+    ///
+    /// Planning scans visible row keys once before export, so the default
+    /// publish path remains shard-aligned. Enable this only when finer range
+    /// scheduling is expected to repay the planning pass.
+    pub fn enable_publish_row_key_splits(&mut self, target_rows_per_range: usize) -> Result<()> {
+        if target_rows_per_range == 0 {
+            return Err(ErrorKind::RawMessage(
+                "publish row-key split target row count must be positive".to_string(),
+            )
+            .into());
+        }
+        self.publish_row_key_split_target_rows = Some(target_rows_per_range);
+        Ok(())
+    }
+
+    /// Return subsequent packed-snapshot table publishes to shard-aligned
+    /// scheduling on this context.
+    pub fn disable_publish_row_key_splits(&mut self) {
+        self.publish_row_key_split_target_rows = None;
+    }
+
+    pub(crate) fn publish_row_key_split_target_rows(&self) -> Option<usize> {
+        self.publish_row_key_split_target_rows
     }
 
     pub(crate) fn observe_publish_data_file(&self, timing: &PackedExportDataFileTiming) {
@@ -277,6 +307,7 @@ impl PackedExportContext {
             object_bucket,
             last_publish_report: None,
             publish_progress_observer: None,
+            publish_row_key_split_target_rows: None,
         }
     }
 

@@ -120,3 +120,6 @@ A shard worker scans one shard-aligned table range with one `SnapshotKvScanner::
 
 Row-Key Split Plan
 A `PackedExportContext`-derived in-memory plan whose split points are actual visible row keys from the packed snapshot. Each planned range is half-open `[start_key, end_key)`, carries its counted visible rows, and can be handed to a later scan without overlap or gap.
+
+Row-Key Split Publish
+An opt-in `PackedExportContext` publish mode that first derives a Row-Key Split Plan, then gives those planned ranges to the bounded scan queue. Its planning cost and range count are reported in the Packed Export Publish Report; default publish remains shard-aligned until the caller enables this mode.
