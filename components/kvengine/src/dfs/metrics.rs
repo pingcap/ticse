@@ -1,8 +1,9 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
 
 use prometheus::{
-    exponential_buckets, register_histogram_vec, register_int_counter_vec, register_int_gauge,
-    HistogramVec, IntCounterVec, IntGauge,
+    exponential_buckets, register_histogram, register_histogram_vec, register_int_counter,
+    register_int_counter_vec, register_int_gauge, Histogram, HistogramVec, IntCounter,
+    IntCounterVec, IntGauge,
 };
 use prometheus_static_metric::{auto_flush_from, make_auto_flush_static_metric};
 
@@ -116,6 +117,25 @@ lazy_static! {
     pub static ref KVENGINE_CACHEFS_USAGE_GAUGE: IntGauge = register_int_gauge!(
         "kv_engine_cachefs_usage_bytes",
         "Current memory usage of the CacheFs moka cache in bytes"
+    )
+    .unwrap();
+    pub static ref KVENGINE_CACHEFS_QUOTA_WAIT_TIMEOUT: IntCounter = register_int_counter!(
+        "kv_engine_cachefs_quota_wait_timeout",
+        "CacheFs memory-quota reservations that exhausted the wait budget and failed",
+    )
+    .unwrap();
+    pub static ref KVENGINE_CACHEFS_QUOTA_WAIT_SECONDS: Histogram = register_histogram!(
+        "kv_engine_cachefs_quota_wait_seconds",
+        "Time spent waiting for CacheFs memory quota to free on insert",
+        exponential_buckets(0.001, 2.0, 14).unwrap()
+    )
+    .unwrap();
+    pub static ref KVENGINE_CACHEFS_QUOTA_NOHINT_FALLBACK: IntCounter = register_int_counter!(
+        "kv_engine_cachefs_quota_nohint_fallback_total",
+        "CacheFs reads that bypassed the strict memory quota because the caller \
+         did not provide a size hint (Schema / VectorIndex / EncryptionDict). \
+         Expected to stay low-volume; sustained growth means those file types \
+         now contribute meaningful bytes and should be covered by the quota.",
     )
     .unwrap();
 }
