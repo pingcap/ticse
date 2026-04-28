@@ -13,7 +13,10 @@ use kvproto::metapb;
 use online_config::{ConfigManager, ConfigValue};
 use raftstore::coprocessor::CoprocessorHost;
 use resource_control::{ResourceController, TransferLeaderLimiter};
-use rfstore::store::{RaftBatchSystem, StoreMeta, config_manager::RfstoreConfigManager};
+use rfstore::store::{
+    RaftBatchSystem, StoreMeta, TxnFileLockResolveLimiter, TxnFileLockResolveScheduler,
+    config_manager::RfstoreConfigManager,
+};
 use security::SecurityManager;
 use sst_importer::SstImporter;
 use test_cloud_server::new_test_config;
@@ -69,6 +72,12 @@ fn test_rfstore_online_config() {
     let simulate_trans = SimulateTransport::new(trans);
     let simulate_trans_idle = simulate_trans.clone();
     let pd_worker = LazyWorker::new("test-pd-worker");
+    let (txn_file_lock_resolve_scheduler, _txn_file_lock_resolve_receiver) =
+        tikv_util::worker::dummy_scheduler();
+    let txn_file_lock_resolve_scheduler =
+        TxnFileLockResolveScheduler::new(txn_file_lock_resolve_scheduler);
+    let txn_file_lock_resolve_limiter =
+        TxnFileLockResolveLimiter::new(cfg.raft_store.txn_file_lock_active_resolve.concurrency);
     let coprocessor_host = CoprocessorHost::default();
     let cm = ConcurrencyManager::new(1.into());
     let importer = {
@@ -88,6 +97,7 @@ fn test_rfstore_online_config() {
             Box::new(simulate_trans_idle),
             pd_client,
             pd_worker,
+            txn_file_lock_resolve_scheduler,
             bg_worker,
             store_meta,
             coprocessor_host,
@@ -98,7 +108,7 @@ fn test_rfstore_online_config() {
         )
         .unwrap();
 
-    let mut rfstore_cfg_mgr = system.get_rfstore_config_manager();
+    let mut rfstore_cfg_mgr = system.get_rfstore_config_manager(txn_file_lock_resolve_limiter);
 
     let (raft_sender, raft_receiver) = tikv_util::mpsc::unbounded();
     fail::cfg_callback("rfstore_raft_worker_update_cfg", move || {

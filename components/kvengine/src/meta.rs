@@ -91,6 +91,10 @@ pub struct ShardMeta {
     ///
     /// * On restore from backup: replay raft logs from applied index (instead
     ///   of preprocessed index). See `BackupCluster::preprocess_shard`.
+    ///
+    /// Invariant: for every live txn-file lock keyed by `start_ts`, this map
+    /// stores the latest applied `lock_val_prefix` so split checks and active
+    /// resolve reconstruct current lock state.
     pub(crate) txn_file_locks: TxnFileLocks,
 }
 

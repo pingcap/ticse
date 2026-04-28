@@ -70,7 +70,8 @@ use rfstore::{
     CdcRaftRouter, RaftRouter,
     store::{
         BlackList, CheckLeaderRunner, Engines, LocalReader, MetaChangeListener, PENDING_MSG_CAP,
-        PdIdAllocator, RaftBatchSystem, StoreMeta, StoreMsg, load_raft_engine_meta,
+        PdIdAllocator, RaftBatchSystem, ResolveTxnFileLocksTask, StoreMeta, StoreMsg,
+        TxnFileLockResolveLimiter, TxnFileLockResolveScheduler, load_raft_engine_meta,
         memory::MEMTRACE_ROOT as MEMTRACE_RFSTORE,
     },
 };
@@ -121,6 +122,7 @@ use crate::{
     setup::{initial_logger, initial_metric, validate_and_persist_config},
     status_server::StatusServer,
     transport::ServerTransport,
+    txn_file_lock_resolver::TxnFileLockResolverRunner,
 };
 
 const RESERVED_OPEN_FDS: u64 = 1000;
@@ -131,6 +133,9 @@ const DEFAULT_CGROUP_MONITOR_INTERVAL: Duration = Duration::from_secs(10);
 const ZSTD_COMPRESSION_LEVEL_FOR_LOCAL: &str = "3";
 
 const PD_WORKER_PENDING_CAPACITY: usize = 40960;
+// Keep queue small so fresh region tasks win over buffering stale ones and
+// delayed resolve attempts.
+const TXN_FILE_LOCK_RESOLVE_WORKER_PENDING_CAPACITY: usize = 64;
 
 const PD_CLIENT_RETRY_COUNT: usize = 10;
 const ENV_K8S_HOST: &str = "KUBERNETES_SERVICE_HOST";
@@ -795,6 +800,30 @@ impl TikvServer {
         let flow_reporter_for_scheduler =
             rfstore::store::worker::FlowStatsReporter::new(pd_sender.clone());
 
+        let mut txn_file_lock_resolve_worker = Box::new(
+            LazyWorker::<ResolveTxnFileLocksTask>::new_with_pending_capacity(
+                "txn-file-lock-resolve-worker",
+                TXN_FILE_LOCK_RESOLVE_WORKER_PENDING_CAPACITY,
+            ),
+        );
+        let txn_file_lock_resolve_limiter = TxnFileLockResolveLimiter::new(
+            self.config
+                .raft_store
+                .txn_file_lock_active_resolve
+                .concurrency,
+        );
+        let txn_file_lock_resolve_scheduler =
+            TxnFileLockResolveScheduler::new(txn_file_lock_resolve_worker.scheduler());
+        let txn_file_lock_resolver_runner = TxnFileLockResolverRunner::new(
+            self.config.pd.endpoints.clone(),
+            self.config.security.clone(),
+            txn_file_lock_resolve_scheduler.clone(),
+            txn_file_lock_resolve_limiter.clone(),
+            TXN_FILE_LOCK_RESOLVE_WORKER_PENDING_CAPACITY,
+        );
+        assert!(txn_file_lock_resolve_worker.start(txn_file_lock_resolver_runner));
+        self.to_stop.push(txn_file_lock_resolve_worker);
+
         let unified_pool_cfg = &self.config.readpool.unified;
         let unified_read_pool = if unified_pool_cfg.use_tokio {
             build_tokio_pool(
@@ -1077,6 +1106,7 @@ impl TikvServer {
             transport,
             transport_idle,
             pd_worker,
+            txn_file_lock_resolve_scheduler,
             store_meta.clone(),
             self.coprocessor_host.clone().unwrap(),
             importer.clone(),
@@ -1122,7 +1152,9 @@ impl TikvServer {
         };
 
         // RfstoreConfigManager is only available after node started.
-        let rfstore_cfg_manager = node.mut_raft_batch_system().get_rfstore_config_manager();
+        let rfstore_cfg_manager = node
+            .mut_raft_batch_system()
+            .get_rfstore_config_manager(txn_file_lock_resolve_limiter);
         cfg_controller.register(
             tikv::config::Module::Raftstore,
             Box::new(rfstore_cfg_manager),

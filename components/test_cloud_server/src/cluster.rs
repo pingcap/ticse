@@ -224,12 +224,16 @@ impl ServerCluster {
         let mut config = if let Some(config) = self.confs.remove(&node_id) {
             config
         } else {
-            new_test_config(
+            let mut config = new_test_config(
                 self.tmp_dir.path(),
                 node_id,
                 self.nodes_count,
                 self.memory_capacity_ratio,
-            )
+            );
+            if let Some(pd_endpoints) = self.pd.endpoints() {
+                config.pd.endpoints = pd_endpoints.to_vec();
+            }
+            config
         };
         update_conf(node_id, &mut config);
         info!("run node using config"; "id" => node_id, "cfg" => ?&config);
@@ -1510,6 +1514,7 @@ pub fn new_test_config(
     // must explicitly allow remove-leader conf changes.
     // Eg. test_node_callback_when_destroyed.
     config.raft_store.allow_remove_leader = true;
+    config.raft_store.txn_file_lock_active_resolve.threshold = ReadableDuration::secs(15);
     config.rocksdb.writecf.write_buffer_size = ReadableSize::kb(16);
     config.rocksdb.writecf.block_size = ReadableSize(BLOCK_SIZE_DEF);
     config.rocksdb.writecf.target_file_size_base = ReadableSize::kb(32);
