@@ -125,7 +125,7 @@ impl TxnFileCommand {
         // rollback/check_txn_status/resolve_lock_lite/resolve_lock to improve the
         // efficiency of cleaning up txn file locks.
         // Ref: Command::need_flow_control().
-        match self.inner_cmd.as_ref().unwrap().as_ref() {
+        match self.inner_cmd.as_deref().unwrap() {
             Command::Prewrite(_) => CommandPri::Low,
             Command::Rollback(_)
             | Command::CheckTxnStatus(_)
