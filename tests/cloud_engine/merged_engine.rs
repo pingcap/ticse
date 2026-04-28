@@ -237,9 +237,16 @@ fn update_merged_engine(
     let security_mgr = pd_client.get_security_mgr();
     let dfs = cluster.get_dfs().unwrap();
     let stores = cluster.get_stores();
+    let target_stores: HashSet<u64> = stores.iter().copied().collect();
     for store_id in stores {
         let store = pd_client.get_store(store_id).unwrap();
-        update_merged_engine_for_store(&security_mgr, merged_engine, &store, dfs.get_runtime());
+        update_merged_engine_for_store(
+            &security_mgr,
+            merged_engine,
+            &store,
+            dfs.get_runtime(),
+            &target_stores,
+        );
     }
     let router = merged_engine.get_router();
     let mut apply_ctx = ApplyContext::new(merged_engine.get_kv(), Some(router), None);
@@ -251,6 +258,7 @@ fn update_merged_engine_for_store(
     merged_engine: &mut MergedEngine,
     store: &metapb::Store,
     runtime: &Runtime,
+    target_stores: &HashSet<u64>,
 ) {
     let store_id = store.id;
     let store_progress = merged_engine.get_store_progress(store_id).unwrap();
@@ -283,7 +291,7 @@ fn update_merged_engine_for_store(
                 start_off,
                 end_off,
                 data.reader(),
-                &HashSet::default(),
+                target_stores,
             )
             .unwrap();
         if status == http::StatusCode::PARTIAL_CONTENT {
