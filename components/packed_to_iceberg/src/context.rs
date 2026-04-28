@@ -419,7 +419,7 @@ fn scan_table_columns_across_runtime_boundary(
     if tokio::runtime::Handle::try_current().is_ok() {
         let worker = std::thread::Builder::new()
             .name("packed-export-scan".to_owned())
-            .spawn_wrapper(move || scan_table_columns_sync(scanner, table, range))
+            .spawn_wrapper(move || scan_table_columns_sync(&scanner, &table, &range))
             .map_err(|e| {
                 ErrorKind::RawMessage(
                     format_args!("failed to spawn packed export scan worker: {e}").to_string(),
@@ -429,7 +429,7 @@ fn scan_table_columns_across_runtime_boundary(
             .join()
             .map_err(|_| ErrorKind::RawMessage("packed export scan worker panicked".to_string()))?
     } else {
-        scan_table_columns_sync(scanner, table, range)
+        scan_table_columns_sync(&scanner, &table, &range)
     }
 }
 
@@ -442,7 +442,9 @@ fn scan_table_column_chunk_across_runtime_boundary(
     if tokio::runtime::Handle::try_current().is_ok() {
         let worker = std::thread::Builder::new()
             .name("packed-export-scan".to_owned())
-            .spawn_wrapper(move || scan_table_column_chunk_sync(scanner, table, range, row_limit))
+            .spawn_wrapper(move || {
+                scan_table_column_chunk_sync(&scanner, &table, &range, row_limit)
+            })
             .map_err(|e| {
                 ErrorKind::RawMessage(
                     format_args!("failed to spawn packed export scan worker: {e}").to_string(),
@@ -452,14 +454,14 @@ fn scan_table_column_chunk_across_runtime_boundary(
             .join()
             .map_err(|_| ErrorKind::RawMessage("packed export scan worker panicked".to_string()))?
     } else {
-        scan_table_column_chunk_sync(scanner, table, range, row_limit)
+        scan_table_column_chunk_sync(&scanner, &table, &range, row_limit)
     }
 }
 
 fn scan_table_columns_sync(
-    scanner: Arc<SnapshotKvScanner>,
-    table: ResolvedExportTable,
-    range: TableRowKeyRange,
+    scanner: &SnapshotKvScanner,
+    table: &ResolvedExportTable,
+    range: &TableRowKeyRange,
 ) -> Result<ExportColumns> {
     let row_schema = crate::ExportRowSchema::new(&table.table_info)?;
     let mut pairs = Vec::new();
@@ -472,10 +474,19 @@ fn scan_table_columns_sync(
     table.decode_columns(row_schema, pairs)
 }
 
+pub(crate) fn scan_table_column_chunk_from_scanner(
+    scanner: &SnapshotKvScanner,
+    table: &ResolvedExportTable,
+    range: &TableRowKeyRange,
+    row_limit: usize,
+) -> Result<ScannedExportColumnChunk> {
+    scan_table_column_chunk_sync(scanner, table, range, row_limit)
+}
+
 fn scan_table_column_chunk_sync(
-    scanner: Arc<SnapshotKvScanner>,
-    table: ResolvedExportTable,
-    range: TableRowKeyRange,
+    scanner: &SnapshotKvScanner,
+    table: &ResolvedExportTable,
+    range: &TableRowKeyRange,
     row_limit: usize,
 ) -> Result<ScannedExportColumnChunk> {
     assert!(row_limit > 0, "row_limit must be positive");

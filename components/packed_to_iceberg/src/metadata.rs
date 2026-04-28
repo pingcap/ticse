@@ -25,13 +25,18 @@ use iceberg::{
         TableMetadataBuilder as IcebergSpecTableMetadataBuilder,
     },
 };
+use native_br::snapshot_reader::SnapshotKvScanner;
+use tokio::sync::mpsc;
 use url::Url;
 use uuid::Uuid;
 
 use crate::{
     ErrorKind, ExportColumns, IcebergColumnBatch, IcebergDataFileFacts, ResolvedExportTable,
     Result, ResultContext,
-    context::{PackedExportContext, PackedExportObjectWriter},
+    context::{
+        PackedExportContext, PackedExportObjectWriter, ScannedExportColumnChunk,
+        scan_table_column_chunk_from_scanner,
+    },
     export::TableRowKeyRange,
 };
 
@@ -401,6 +406,10 @@ pub(crate) const INITIAL_DATA_FILE_ROW_LIMIT: usize = 500_000;
 /// the foreground publisher keeps scanning the next chunks.
 const INITIAL_DATA_FILE_WRITE_CONCURRENCY: usize = 3;
 
+/// Maximum number of shard/range scan workers allowed to decode rows ahead of
+/// the existing bounded data-file write queue.
+const INITIAL_DATA_FILE_SCAN_CONCURRENCY: usize = 2;
+
 /// Timing facts captured during one packed-snapshot table publish.
 ///
 /// Data-file stages may overlap: the foreground scan/decode path can prepare a
@@ -479,6 +488,119 @@ struct InitialDataFileDescriptors {
 struct InitialShardScanRange<'a> {
     idx: usize,
     range: &'a TableRowKeyRange,
+}
+
+struct InitialShardScanTask {
+    idx: usize,
+    range: TableRowKeyRange,
+}
+
+struct InitialScannedShardBatch {
+    shard_idx: usize,
+    scanned: ScannedInitialDataBatch,
+}
+
+struct InitialDataFileScanQueue {
+    receiver: mpsc::Receiver<Result<InitialScannedShardBatch>>,
+    join_set: tokio::task::JoinSet<Result<()>>,
+}
+
+impl InitialDataFileScanQueue {
+    fn spawn(
+        scanner: Arc<SnapshotKvScanner>,
+        table: ResolvedExportTable,
+        schema_batch: IcebergColumnBatch,
+        shard_ranges: Vec<TableRowKeyRange>,
+        max_parallel_scans: usize,
+    ) -> Self {
+        assert!(
+            max_parallel_scans > 0,
+            "parallel scan limit must be positive"
+        );
+        let worker_count = max_parallel_scans.min(shard_ranges.len());
+        let (sender, receiver) = mpsc::channel(1);
+        let mut join_set = tokio::task::JoinSet::new();
+        for shards in partition_initial_shard_scan_tasks(shard_ranges, worker_count) {
+            let scanner = scanner.clone();
+            let table = table.clone();
+            let schema_batch = schema_batch.clone();
+            let sender = sender.clone();
+            join_set.spawn(async move {
+                tokio::task::spawn_blocking(move || {
+                    scan_initial_shard_worker(scanner, table, schema_batch, shards, sender)
+                })
+                .await
+                .map_err(initial_data_file_scan_join_error)?
+            });
+        }
+        drop(sender);
+        Self { receiver, join_set }
+    }
+
+    async fn recv(&mut self) -> Result<Option<InitialScannedShardBatch>> {
+        self.receiver.recv().await.transpose()
+    }
+
+    async fn finish(mut self) -> Result<()> {
+        while let Some(result) = self.join_set.join_next().await {
+            result.map_err(initial_data_file_scan_join_error)??;
+        }
+        Ok(())
+    }
+}
+
+fn partition_initial_shard_scan_tasks(
+    shard_ranges: Vec<TableRowKeyRange>,
+    worker_count: usize,
+) -> Vec<Vec<InitialShardScanTask>> {
+    if worker_count == 0 {
+        return Vec::new();
+    }
+    let mut workers = (0..worker_count).map(|_| Vec::new()).collect::<Vec<_>>();
+    for (idx, range) in shard_ranges.into_iter().enumerate() {
+        workers[idx % worker_count].push(InitialShardScanTask { idx, range });
+    }
+    workers
+}
+
+fn scan_initial_shard_worker(
+    scanner: Arc<SnapshotKvScanner>,
+    table: ResolvedExportTable,
+    schema_batch: IcebergColumnBatch,
+    shards: Vec<InitialShardScanTask>,
+    sender: mpsc::Sender<Result<InitialScannedShardBatch>>,
+) -> Result<()> {
+    for shard in shards {
+        let mut next_start = Some(shard.range.start().to_vec());
+        while let Some(start) = next_start {
+            let range = TableRowKeyRange::from_bounds(start, shard.range.end().to_vec());
+            let Some(mut scanned) = (match scan_next_initial_data_batch_from_scanner(
+                &scanner,
+                &table,
+                &schema_batch,
+                &range,
+            ) {
+                Ok(batch) => batch,
+                Err(err) => {
+                    let _ = sender.blocking_send(Err(err));
+                    return Ok(());
+                }
+            }) else {
+                break;
+            };
+            next_start = scanned.next_start.take();
+            if sender
+                .blocking_send(Ok(InitialScannedShardBatch {
+                    shard_idx: shard.idx,
+                    scanned,
+                }))
+                .is_err()
+            {
+                return Ok(());
+            }
+        }
+    }
+    Ok(())
 }
 
 struct InitialDataFileWriteQueue {
@@ -608,6 +730,49 @@ fn initial_data_file_join_error(error: tokio::task::JoinError) -> crate::Error {
         format_args!("initial data file encode/write worker failed: {error}").to_string(),
     )
     .into()
+}
+
+fn initial_data_file_scan_join_error(error: tokio::task::JoinError) -> crate::Error {
+    ErrorKind::RawMessage(format_args!("initial data file scan worker failed: {error}").to_string())
+        .into()
+}
+
+fn scan_next_initial_data_batch_from_scanner(
+    scanner: &SnapshotKvScanner,
+    table: &ResolvedExportTable,
+    schema_batch: &IcebergColumnBatch,
+    range: &TableRowKeyRange,
+) -> Result<Option<ScannedInitialDataBatch>> {
+    let scan_started = Instant::now();
+    let chunk =
+        scan_table_column_chunk_from_scanner(scanner, table, range, INITIAL_DATA_FILE_ROW_LIMIT)?;
+    build_scanned_initial_data_batch(table, schema_batch, chunk, scan_started.elapsed())
+}
+
+fn build_scanned_initial_data_batch(
+    table: &ResolvedExportTable,
+    schema_batch: &IcebergColumnBatch,
+    chunk: ScannedExportColumnChunk,
+    scan_decode_elapsed: Duration,
+) -> Result<Option<ScannedInitialDataBatch>> {
+    if export_columns_are_empty(&chunk.columns) {
+        return Ok(None);
+    }
+    let batch = table
+        .build_iceberg_table_batch(chunk.columns)?
+        .into_fresh_field_ids()?;
+    let row_count = u64::try_from(batch.row_count()).with_context(format_args!(
+        "failed to report row count for {}.{} data file chunk",
+        batch.database_name, batch.table_name
+    ))?;
+    schema_batch.validate_same_publish_table(&batch)?;
+    schema_batch.validate_same_publish_schema(&batch)?;
+    Ok(Some(ScannedInitialDataBatch {
+        batch,
+        next_start: chunk.next_start,
+        row_count,
+        scan_decode_elapsed,
+    }))
 }
 
 impl PackedExportContext {
@@ -766,25 +931,26 @@ impl PackedExportContext {
     ) -> Result<InitialDataFileDescriptors> {
         let range = TableRowKeyRange::new(self.keyspace_id(), table.table_info.id);
         let shard_ranges = self.shard_scan_ranges(&range);
+        let mut scans = InitialDataFileScanQueue::spawn(
+            self.scanner(),
+            table.clone(),
+            schema_batch.clone(),
+            shard_ranges,
+            INITIAL_DATA_FILE_SCAN_CONCURRENCY,
+        );
         let mut writes = InitialDataFileWriteQueue::new(
             self.object_writer(),
             INITIAL_DATA_FILE_WRITE_CONCURRENCY,
         );
         let mut part_idx = 0;
-        for (shard_idx, shard_range) in shard_ranges.iter().enumerate() {
-            self.enqueue_initial_shard_range_data_files(
-                table,
-                table_root,
-                schema_batch,
-                InitialShardScanRange {
-                    idx: shard_idx,
-                    range: shard_range,
-                },
-                &mut part_idx,
-                &mut writes,
-            )
-            .await?;
+        while let Some(scanned) = scans.recv().await? {
+            let data_location = table_root.initial_data_location_for_part(part_idx);
+            writes
+                .push(data_location, part_idx, scanned.shard_idx, scanned.scanned)
+                .await?;
+            part_idx += 1;
         }
+        scans.finish().await?;
         let mut published = writes.finish().await?;
         if published.descriptors.is_empty() {
             published.descriptors.push(
@@ -829,35 +995,6 @@ impl PackedExportContext {
         Ok(published)
     }
 
-    async fn enqueue_initial_shard_range_data_files(
-        &mut self,
-        table: &ResolvedExportTable,
-        table_root: &IcebergTableLocation,
-        schema_batch: &IcebergColumnBatch,
-        shard: InitialShardScanRange<'_>,
-        part_idx: &mut usize,
-        writes: &mut InitialDataFileWriteQueue,
-    ) -> Result<()> {
-        let mut next_start = Some(shard.range.start().to_vec());
-        while let Some(start) = next_start {
-            let range = TableRowKeyRange::from_bounds(start, shard.range.end().to_vec());
-            let Some(mut scanned) = self
-                .scan_next_initial_data_batch(table, schema_batch, &range)
-                .await?
-            else {
-                break;
-            };
-            let next = scanned.next_start.take();
-            let data_location = table_root.initial_data_location_for_part(*part_idx);
-            writes
-                .push(data_location, *part_idx, shard.idx, scanned)
-                .await?;
-            *part_idx += 1;
-            next_start = next;
-        }
-        Ok(())
-    }
-
     async fn write_initial_shard_range_data_files(
         &mut self,
         table: &ResolvedExportTable,
@@ -897,25 +1034,7 @@ impl PackedExportContext {
         let chunk = self
             .scan_table_column_chunk_in_range(table, range, INITIAL_DATA_FILE_ROW_LIMIT)
             .await?;
-        let scan_decode_elapsed = scan_started.elapsed();
-        if export_columns_are_empty(&chunk.columns) {
-            return Ok(None);
-        }
-        let batch = table
-            .build_iceberg_table_batch(chunk.columns)?
-            .into_fresh_field_ids()?;
-        let row_count = u64::try_from(batch.row_count()).with_context(format_args!(
-            "failed to report row count for {}.{} data file chunk",
-            batch.database_name, batch.table_name
-        ))?;
-        schema_batch.validate_same_publish_table(&batch)?;
-        schema_batch.validate_same_publish_schema(&batch)?;
-        Ok(Some(ScannedInitialDataBatch {
-            batch,
-            next_start: chunk.next_start,
-            row_count,
-            scan_decode_elapsed,
-        }))
+        build_scanned_initial_data_batch(table, schema_batch, chunk, scan_started.elapsed())
     }
 
     async fn write_initial_batch_data_file(

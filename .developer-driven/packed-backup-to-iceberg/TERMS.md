@@ -96,3 +96,6 @@ Row chunk 已转成 `IcebergColumnBatch` 后，交由一条有上界之队列并
 
 Packed Export Publish Report
 `PackedExportContext::last_publish_report()` 所示之最近 table publish 观测：按 row chunk 列出 shard/part、rows、Parquet bytes、scan/decode duration、Parquet encode duration、DFS write duration。因 bounded queue 并行，诸 duration 可相叠，sum 非 wall-clock。
+
+Bounded Shard Scan Queue
+packed publish 之 scan/decode 前级并行队列：以少数 shard worker 逐 range 产出 row chunk，并以小 buffer 向既有 bounded data-file write queue 送 batch。其旨在让多 shard table 之 decode 相叠，而不使在途 batch 无界增长。
