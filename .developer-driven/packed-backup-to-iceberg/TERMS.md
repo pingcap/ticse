@@ -162,3 +162,6 @@ A row-value cut path that accepts borrowed row bytes and returns an owned `RowCo
 
 Stateful Row Decoder
 A crate-internal row decoder made from `ExportRowSchema` for one scan or chunk. It reuses one `EvalContext` and one ordered common-handle datum buffer across rows, while `ExportRowSchema` remains the reusable schema description.
+
+Column Source Plan
+A crate-internal `ExportRowSchema` map from each visible export column to the place where that row value comes from: integer handle, common-handle datum index, or row-value column id plus TiPB column index. It is built once with the schema so the hot row loop need not rediscover primary-key/common-handle/value-column cases for every output column.

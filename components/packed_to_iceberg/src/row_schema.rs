@@ -11,7 +11,8 @@ use tidb_query_datatype::{
     codec::{
         Datum, datum,
         table::{
-            PREFIX_LEN, check_record_key, cut_row_from_slice, decode_col_value, decode_int_handle,
+            PREFIX_LEN, RowColsDict, check_record_key, cut_row_from_slice, decode_col_value,
+            decode_int_handle,
         },
     },
     expr::EvalContext,
@@ -28,12 +29,28 @@ pub struct ExportRowSchema {
     column_id_set: HashSet<i64>,
     pk_handle_column_id: Option<i64>,
     common_handle_columns: Vec<CommonHandleColumn>,
+    column_sources: Vec<ExportColumnSource>,
 }
 
 #[derive(Clone)]
 struct CommonHandleColumn {
     id: i64,
     tipb_index: usize,
+}
+
+#[derive(Clone)]
+enum ExportColumnSource {
+    IntHandle {
+        output_index: usize,
+    },
+    CommonHandle {
+        handle_index: usize,
+    },
+    RowValue {
+        output_index: usize,
+        tipb_index: usize,
+        column_id: i64,
+    },
 }
 
 struct CommonHandleDatums {
@@ -55,11 +72,9 @@ impl CommonHandleDatums {
         self.datums.push(datum);
     }
 
-    fn get(&self, columns: &[CommonHandleColumn], column_id: i64) -> Option<&Datum> {
-        columns
-            .iter()
-            .zip(self.datums.iter())
-            .find_map(|(column, datum)| (column.id == column_id).then_some(datum))
+    #[inline]
+    fn get(&self, index: usize) -> Option<&Datum> {
+        self.datums.get(index)
     }
 }
 
@@ -221,6 +236,12 @@ impl ExportRowSchema {
         } else {
             Vec::new()
         };
+        let column_sources = Self::build_column_sources(
+            &columns,
+            &tipb_columns,
+            pk_handle_column_id,
+            &common_handle_columns,
+        )?;
 
         Ok(Self {
             column_id_set: columns.iter().map(|col| col.id).collect(),
@@ -228,7 +249,45 @@ impl ExportRowSchema {
             tipb_columns,
             pk_handle_column_id,
             common_handle_columns,
+            column_sources,
         })
+    }
+
+    fn build_column_sources(
+        columns: &[ColumnInfo],
+        tipb_columns: &[tipb::ColumnInfo],
+        pk_handle_column_id: Option<i64>,
+        common_handle_columns: &[CommonHandleColumn],
+    ) -> Result<Vec<ExportColumnSource>> {
+        columns
+            .iter()
+            .enumerate()
+            .map(|(output_index, column)| {
+                if Some(column.id) == pk_handle_column_id {
+                    return Ok(ExportColumnSource::IntHandle { output_index });
+                }
+                if let Some(handle_index) = common_handle_columns
+                    .iter()
+                    .position(|handle_column| handle_column.id == column.id)
+                {
+                    return Ok(ExportColumnSource::CommonHandle { handle_index });
+                }
+                let tipb_index = tipb_columns
+                    .iter()
+                    .position(|tipb_column| tipb_column.get_column_id() == column.id)
+                    .ok_or_else(|| {
+                        ErrorKind::RawMessage(
+                            format_args!("missing tipb column for column {}", column.name.o)
+                                .to_string(),
+                        )
+                    })?;
+                Ok(ExportColumnSource::RowValue {
+                    output_index,
+                    tipb_index,
+                    column_id: column.id,
+                })
+            })
+            .collect()
     }
 
     pub(crate) fn into_decoder(self) -> ExportRowDecoder {
@@ -311,76 +370,135 @@ impl ExportRowSchema {
 
     fn materialize_decoded_row(
         &self,
-        row: tidb_query_datatype::codec::table::RowColsDict,
+        row: RowColsDict,
         scratch: &mut RowDecodeScratch,
         int_handle: Option<i64>,
     ) -> Result<Vec<Datum>> {
-        let mut decoded = Vec::with_capacity(self.columns.len());
-        for (column, tipb_column) in self.columns.iter().zip(self.tipb_columns.iter()) {
-            let datum = if Some(column.id) == self.pk_handle_column_id {
-                Some(column.int_handle_datum(int_handle.expect("pk handle must exist")))
-            } else if let Some(datum) = scratch
-                .common_handle
-                .get(&self.common_handle_columns, column.id)
-            {
-                Some(datum.clone())
-            } else if let Some(raw) = row.get(column.id) {
-                let mut raw: BytesSlice<'_> = raw;
-                Some(
-                    decode_col_value(&mut raw, &mut scratch.eval_ctx, tipb_column).map_err(
-                        |e| {
-                            ErrorKind::RawMessage(
-                                format_args!("failed to decode column {}: {e}", column.name.o)
-                                    .to_string(),
-                            )
-                        },
-                    )?,
-                )
-            } else {
-                None
-            };
-            decoded.push(datum.unwrap_or(Datum::Null));
+        let mut decoded = Vec::with_capacity(self.column_sources.len());
+        for source in &self.column_sources {
+            decoded.push(self.materialize_column_source(&row, scratch, int_handle, source)?);
         }
         Ok(decoded)
+    }
+
+    #[inline]
+    fn materialize_column_source(
+        &self,
+        row: &RowColsDict,
+        scratch: &mut RowDecodeScratch,
+        int_handle: Option<i64>,
+        source: &ExportColumnSource,
+    ) -> Result<Datum> {
+        match source {
+            ExportColumnSource::IntHandle { output_index } => {
+                let column = &self.columns[*output_index];
+                Ok(column.int_handle_datum(int_handle.expect("pk handle must exist")))
+            }
+            ExportColumnSource::CommonHandle { handle_index } => {
+                self.common_handle_datum(scratch, *handle_index)
+            }
+            ExportColumnSource::RowValue {
+                output_index,
+                tipb_index,
+                column_id,
+            } => match row.get(*column_id) {
+                Some(raw) => self.decode_row_value_column(raw, scratch, *output_index, *tipb_index),
+                None => Ok(Datum::Null),
+            },
+        }
+    }
+
+    #[inline]
+    fn common_handle_datum(
+        &self,
+        scratch: &RowDecodeScratch,
+        handle_index: usize,
+    ) -> Result<Datum> {
+        scratch
+            .common_handle
+            .get(handle_index)
+            .cloned()
+            .ok_or_else(|| {
+                ErrorKind::RawMessage(
+                    format_args!("missing decoded common handle datum at index {handle_index}")
+                        .to_string(),
+                )
+                .into()
+            })
+    }
+
+    #[inline]
+    fn decode_row_value_column(
+        &self,
+        raw: BytesSlice<'_>,
+        scratch: &mut RowDecodeScratch,
+        output_index: usize,
+        tipb_index: usize,
+    ) -> Result<Datum> {
+        let mut raw = raw;
+        decode_col_value(
+            &mut raw,
+            &mut scratch.eval_ctx,
+            &self.tipb_columns[tipb_index],
+        )
+        .map_err(|e| {
+            ErrorKind::RawMessage(
+                format_args!(
+                    "failed to decode column {}: {e}",
+                    self.columns[output_index].name.o
+                )
+                .to_string(),
+            )
+            .into()
+        })
     }
 
     #[cfg(test)]
     fn materialize_decoded_row_for_playground_profile(
         &self,
-        row: tidb_query_datatype::codec::table::RowColsDict,
+        row: RowColsDict,
         scratch: &mut RowDecodeScratch,
         int_handle: Option<i64>,
         profile: &mut PlaygroundScanDecodeProfile,
     ) -> Result<Vec<Datum>> {
         let materialize_started = Instant::now();
-        let mut decoded = Vec::with_capacity(self.columns.len());
-        for (column, tipb_column) in self.columns.iter().zip(self.tipb_columns.iter()) {
-            let datum = if Some(column.id) == self.pk_handle_column_id {
-                Some(column.int_handle_datum(int_handle.expect("pk handle must exist")))
-            } else if let Some(datum) = scratch
-                .common_handle
-                .get(&self.common_handle_columns, column.id)
-            {
-                Some(datum.clone())
-            } else if let Some(raw) = row.get(column.id) {
-                let mut raw: BytesSlice<'_> = raw;
-                let decode_started = Instant::now();
-                let datum = decode_col_value(&mut raw, &mut scratch.eval_ctx, tipb_column)
-                    .map_err(|e| {
-                        ErrorKind::RawMessage(
-                            format_args!("failed to decode column {}: {e}", column.name.o)
-                                .to_string(),
-                        )
-                    })?;
-                profile.column_value_decode_elapsed += decode_started.elapsed();
-                Some(datum)
-            } else {
-                None
-            };
-            decoded.push(datum.unwrap_or(Datum::Null));
+        let mut decoded = Vec::with_capacity(self.column_sources.len());
+        for source in &self.column_sources {
+            decoded.push(self.materialize_column_source_for_playground_profile(
+                &row, scratch, int_handle, source, profile,
+            )?);
         }
         profile.column_materialize_elapsed += materialize_started.elapsed();
         Ok(decoded)
+    }
+
+    #[cfg(test)]
+    #[inline]
+    fn materialize_column_source_for_playground_profile(
+        &self,
+        row: &RowColsDict,
+        scratch: &mut RowDecodeScratch,
+        int_handle: Option<i64>,
+        source: &ExportColumnSource,
+        profile: &mut PlaygroundScanDecodeProfile,
+    ) -> Result<Datum> {
+        match source {
+            ExportColumnSource::RowValue {
+                output_index,
+                tipb_index,
+                column_id,
+            } => match row.get(*column_id) {
+                Some(raw) => {
+                    let decode_started = Instant::now();
+                    let datum =
+                        self.decode_row_value_column(raw, scratch, *output_index, *tipb_index)?;
+                    profile.column_value_decode_elapsed += decode_started.elapsed();
+                    Ok(datum)
+                }
+                None => Ok(Datum::Null),
+            },
+            _ => self.materialize_column_source(row, scratch, int_handle, source),
+        }
     }
 
     pub(crate) fn column_names(&self) -> Vec<String> {
