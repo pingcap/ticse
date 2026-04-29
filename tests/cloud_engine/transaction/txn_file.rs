@@ -2429,6 +2429,87 @@ fn test_commit_primary_region() {
     oss.shutdown();
 }
 
+#[test]
+#[ignore = "reproduces known txn-file apply panic before fix"]
+fn test_commit_primary_region_after_merge_reprewrite() {
+    test_util::init_log_for_test();
+    let (_temp_dir, _oss, dfs_config) = prepare_dfs("test");
+
+    let node_ids = alloc_node_id_vec(NODES_COUNT);
+    let pd_wrapper = PdWrapper::new_test(1, &SecurityConfig::default(), None);
+    let mut cluster = ServerClusterBuilder::new(node_ids, |_, conf| {
+        conf.dfs = dfs_config.clone();
+    })
+    .pd(pd_wrapper)
+    .build();
+    cluster.start_tikv_workers(alloc_node_id_vec(1), TikvWorkerOptions::default());
+    cluster.wait_region_replicated(&[], 3);
+
+    let gen_key = generate_keyspace_key(KEYSPACE_ID);
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let _enter = rt.enter();
+
+    let mut client = cluster.new_client_opt(ClusterClientOptions {
+        txn_file_max_chunk_size: Some(1024),
+        ..Default::default()
+    });
+    client.split_keyspace(KEYSPACE_ID);
+    client.try_split(&gen_key(100), 5).unwrap();
+
+    let dfs = cluster.get_dfs().unwrap();
+    let primary_lock = gen_key(0);
+    let secondary_key = gen_key(100);
+    let start_ts = client.get_ts().into_inner();
+    let chunk_ids = build_txn_files_with_first_chunk_id(&dfs, start_ts + 1001, 100, 200);
+
+    // Prewrite only the secondary-side chunk so the source region stays lock-free.
+    prewrite_txn_file_chunk(
+        &mut client,
+        &secondary_key,
+        &primary_lock,
+        start_ts,
+        &chunk_ids,
+        6000,
+    );
+
+    // Merge the unlocked primary-side region into the secondary-side region so
+    // the merged target widens to include the primary key.
+    let ok = client.try_merge_and_wait(&primary_lock, &secondary_key, 5);
+    assert!(ok, "primary region should merge into the secondary region");
+    client.clear_region_cache();
+    assert_eq!(
+        client.get_region_id(&primary_lock),
+        client.get_region_id(&secondary_key),
+        "primary and secondary keys should be in the same merged region"
+    );
+
+    // Re-prewrite the secondary chunk on the merged region.
+    prewrite_txn_file_chunk(
+        &mut client,
+        &secondary_key,
+        &primary_lock,
+        start_ts,
+        &chunk_ids,
+        6000,
+    );
+
+    // The known bug panics in rfstore apply when commit treats the widened
+    // secondary-region txn-file lock as primary and tries to parse an empty
+    // primary lock from LOCK_CF.
+    let (_, ctx, kv_client) = prepare_region_ctx(&mut client, &secondary_key);
+    let mut commit_req = CommitRequest::new();
+    commit_req.set_context(ctx);
+    commit_req.set_start_version(start_ts);
+    commit_req.set_is_txn_file(true);
+    commit_req.set_commit_version(client.get_ts().into_inner());
+    let resp = kv_client.kv_commit(&commit_req).unwrap();
+    panic!(
+        "expected known txn-file apply panic during commit, got response {:?}",
+        resp
+    );
+}
+
 fn make_txn_mutations<KeyF, OpF>(
     value: &str,
     start: usize,
@@ -2525,6 +2606,39 @@ fn build_txn_file_prewrite_req(
     req.set_start_version(start_ts);
     req.set_min_commit_ts(start_ts + 1);
     req
+}
+
+fn prewrite_txn_file_chunk(
+    client: &mut ClusterClient,
+    request_key: &[u8],
+    primary_lock: &[u8],
+    start_ts: u64,
+    chunk_ids: &[u64],
+    lock_ttl: u64,
+) {
+    let ok = try_wait(
+        || {
+            let (_, ctx, kv_client) = prepare_region_ctx(client, request_key);
+            let mut req = build_txn_file_prewrite_req(
+                ctx,
+                primary_lock.to_vec(),
+                start_ts,
+                chunk_ids.to_vec(),
+            );
+            req.set_lock_ttl(lock_ttl);
+            let resp = kv_client.kv_prewrite(&req).unwrap();
+            assert!(resp.get_errors().is_empty(), "resp {:?}", resp);
+            if resp.has_region_error() {
+                warn!("prewrite got region error {:?}", resp.get_region_error());
+                client.clear_region_cache();
+                false
+            } else {
+                true
+            }
+        },
+        10,
+    );
+    assert!(ok, "prewrite failed for key {:?}", request_key);
 }
 
 fn update_txn_file_lock_limit(status_addr: String, limit: usize) {
