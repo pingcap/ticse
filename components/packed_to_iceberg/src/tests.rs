@@ -1639,11 +1639,13 @@ fn print_playground_tpcc_cpu_profile_report(report: &PlaygroundTpccCpuProfileRep
                 .max(f64::MIN_POSITIVE),
     );
     eprintln!(
-        "Playground profile_decode_breakdown table={} keyspace_strip_seconds={:.6} record_key_check_seconds={:.6} row_value_cut_seconds={:.6} common_handle_decode_seconds={:.6} int_handle_decode_seconds={:.6} column_materialize_seconds={:.6} column_value_decode_seconds={:.6} column_materialize_overhead_seconds={:.6} column_append_seconds={:.6}",
+        "Playground profile_decode_breakdown table={} keyspace_strip_seconds={:.6} record_key_check_seconds={:.6} row_value_cut_seconds={:.6} row_value_cut_setup_seconds={:.6} row_value_cut_call_seconds={:.6} common_handle_decode_seconds={:.6} int_handle_decode_seconds={:.6} column_materialize_seconds={:.6} column_value_decode_seconds={:.6} column_materialize_overhead_seconds={:.6} column_append_seconds={:.6}",
         report.table_name,
         report.scan.keyspace_strip_elapsed.as_secs_f64(),
         report.scan.record_key_check_elapsed.as_secs_f64(),
         report.scan.row_value_cut_elapsed.as_secs_f64(),
+        report.scan.row_value_cut_setup_elapsed.as_secs_f64(),
+        report.scan.row_value_cut_call_elapsed.as_secs_f64(),
         report.scan.common_handle_decode_elapsed.as_secs_f64(),
         report.scan.int_handle_decode_elapsed.as_secs_f64(),
         report.scan.column_materialize_elapsed.as_secs_f64(),

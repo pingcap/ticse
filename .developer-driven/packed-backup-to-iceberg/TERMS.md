@@ -156,3 +156,6 @@ Ignored real playground that runs two or more TPCC table publishes at the same t
 
 Scan/Decode CPU Profile Playground
 Ignored real TPCC playground that reads a bounded selected-table sample through `PackedExportContext` and prints CPU-side timing buckets for scanner time outside the KV callback, callback time, keyspace strip, row-key checks/handle decode, row-value cut, column materialization, column append, and in-memory Parquet encode. It writes no Iceberg objects; its purpose is root-cause evidence, not publish scheduling.
+
+Borrowed Row-Value Cut
+A row-value cut path that accepts borrowed row bytes and returns an owned `RowColsDict`. Row format v2 can convert directly from the borrowed slice without first allocating `value.to_vec()`; row format v1 still copies once because `RowColsDict` owns its backing row bytes.

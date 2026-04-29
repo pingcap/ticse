@@ -458,8 +458,27 @@ pub fn cut_row(
         return Ok(RowColsDict::new(HashMap::default(), data));
     }
     match data[0] {
-        crate::codec::row::v2::CODEC_VERSION => cut_row_v2(data, cols),
+        crate::codec::row::v2::CODEC_VERSION => cut_row_v2_from_slice(&data, cols),
         _ => cut_row_v1(data, col_ids),
+    }
+}
+
+/// Cut the encoded row from a borrowed byte slice into an owned `RowColsDict`.
+///
+/// Row format v2 is converted directly from the borrowed input without copying
+/// the source row bytes. Row format v1 still needs one owned copy because
+/// `RowColsDict` stores slices as offsets into owned row data.
+pub fn cut_row_from_slice(
+    data: &[u8],
+    col_ids: &HashSet<i64>,
+    cols: Arc<[ColumnInfo]>,
+) -> Result<RowColsDict> {
+    if cols.is_empty() || data.is_empty() || (data.len() == 1 && data[0] == datum::NIL_FLAG) {
+        return Ok(RowColsDict::new(HashMap::default(), data.to_vec()));
+    }
+    match data[0] {
+        crate::codec::row::v2::CODEC_VERSION => cut_row_v2_from_slice(data, cols),
+        _ => cut_row_v1(data.to_vec(), col_ids),
     }
 }
 
@@ -484,7 +503,7 @@ fn cut_row_v1(data: Vec<u8>, cols: &HashSet<i64>) -> Result<RowColsDict> {
 }
 
 /// Cuts a non-empty row in row format v2 and encodes into v1 format.
-fn cut_row_v2(data: Vec<u8>, cols: Arc<[ColumnInfo]>) -> Result<RowColsDict> {
+fn cut_row_v2_from_slice(data: &[u8], cols: Arc<[ColumnInfo]>) -> Result<RowColsDict> {
     use crate::codec::{
         datum_codec::{ColumnIdDatumEncoder, EvaluableDatumEncoder},
         row::v2::{RowSlice, V1CompatibleEncoder},
@@ -493,7 +512,7 @@ fn cut_row_v2(data: Vec<u8>, cols: Arc<[ColumnInfo]>) -> Result<RowColsDict> {
     let mut meta_map = HashMap::with_capacity_and_hasher(cols.len(), Default::default());
     let mut result = Vec::with_capacity(data.len() + cols.len() * 8);
 
-    let row_slice = RowSlice::from_bytes(&data)?;
+    let row_slice = RowSlice::from_bytes(data)?;
     for col in cols.iter() {
         let id = col.get_column_id();
         if let Some((start, offset)) = row_slice.search_in_non_null_ids(id)? {

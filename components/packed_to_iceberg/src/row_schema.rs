@@ -1,8 +1,8 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::collections::HashMap;
 #[cfg(test)]
 use std::time::{Duration, Instant};
+use std::{collections::HashMap, sync::Arc};
 
 use collections::HashSet;
 use schema::schema::{ColumnInfo, TableInfo, convert_column_infos_to_tipb};
@@ -11,7 +11,8 @@ use tidb_query_datatype::{
     codec::{
         Datum, datum,
         table::{
-            check_record_key, cut_row, decode_col_value, decode_common_handle, decode_int_handle,
+            check_record_key, cut_row_from_slice, decode_col_value, decode_common_handle,
+            decode_int_handle,
         },
     },
     expr::EvalContext,
@@ -24,7 +25,7 @@ use crate::{ErrorKind, Result};
 #[derive(Clone)]
 pub struct ExportRowSchema {
     pub(crate) columns: Vec<ColumnInfo>,
-    tipb_columns: Vec<tipb::ColumnInfo>,
+    tipb_columns: Arc<[tipb::ColumnInfo]>,
     column_id_set: HashSet<i64>,
     pk_handle_column_id: Option<i64>,
     common_handle_column_ids: Vec<i64>,
@@ -42,6 +43,8 @@ pub(crate) struct PlaygroundScanDecodeProfile {
     pub(crate) keyspace_strip_elapsed: Duration,
     pub(crate) record_key_check_elapsed: Duration,
     pub(crate) row_value_cut_elapsed: Duration,
+    pub(crate) row_value_cut_setup_elapsed: Duration,
+    pub(crate) row_value_cut_call_elapsed: Duration,
     pub(crate) common_handle_decode_elapsed: Duration,
     pub(crate) int_handle_decode_elapsed: Duration,
     pub(crate) column_materialize_elapsed: Duration,
@@ -72,16 +75,18 @@ impl ExportRowSchema {
         columns.retain(|col| !col.hidden);
         columns.sort_by_key(|col| col.offset);
 
-        let tipb_columns = convert_column_infos_to_tipb(&columns, table_info.pk_is_handle)
-            .map_err(|e| {
-                ErrorKind::RawMessage(
-                    format_args!(
-                        "failed to convert table {} columns to tipb: {e}",
-                        table_info.name.o
+        let tipb_columns: Arc<[tipb::ColumnInfo]> =
+            convert_column_infos_to_tipb(&columns, table_info.pk_is_handle)
+                .map_err(|e| {
+                    ErrorKind::RawMessage(
+                        format_args!(
+                            "failed to convert table {} columns to tipb: {e}",
+                            table_info.name.o
+                        )
+                        .to_string(),
                     )
-                    .to_string(),
-                )
-            })?;
+                })?
+                .into();
         let pk_handle_column_id = if table_info.pk_is_handle {
             columns
                 .iter()
@@ -112,12 +117,10 @@ impl ExportRowSchema {
         check_record_key(key).map_err(|e| {
             ErrorKind::RawMessage(format_args!("record key expected: {e}").to_string())
         })?;
-        let row = cut_row(
-            value.to_vec(),
-            &self.column_id_set,
-            self.tipb_columns.clone().into(),
-        )
-        .map_err(|e| ErrorKind::RawMessage(format_args!("failed to cut row: {e}").to_string()))?;
+        let row = cut_row_from_slice(value, &self.column_id_set, self.tipb_columns.clone())
+            .map_err(|e| {
+                ErrorKind::RawMessage(format_args!("failed to cut row: {e}").to_string())
+            })?;
         let common_handle = self.decode_common_handle_columns(key)?;
         let int_handle = if self.pk_handle_column_id.is_some() {
             Some(decode_int_handle(key).map_err(|e| {
@@ -144,12 +147,14 @@ impl ExportRowSchema {
         profile.record_key_check_elapsed += record_key_started.elapsed();
 
         let cut_started = Instant::now();
-        let row = cut_row(
-            value.to_vec(),
-            &self.column_id_set,
-            self.tipb_columns.clone().into(),
-        )
-        .map_err(|e| ErrorKind::RawMessage(format_args!("failed to cut row: {e}").to_string()))?;
+        let setup_started = Instant::now();
+        let tipb_columns = self.tipb_columns.clone();
+        profile.row_value_cut_setup_elapsed += setup_started.elapsed();
+        let call_started = Instant::now();
+        let row = cut_row_from_slice(value, &self.column_id_set, tipb_columns).map_err(|e| {
+            ErrorKind::RawMessage(format_args!("failed to cut row: {e}").to_string())
+        })?;
+        profile.row_value_cut_call_elapsed += call_started.elapsed();
         profile.row_value_cut_elapsed += cut_started.elapsed();
 
         let common_handle_started = Instant::now();
