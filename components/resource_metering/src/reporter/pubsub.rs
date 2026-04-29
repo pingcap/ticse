@@ -14,7 +14,7 @@ use kvproto::{
 };
 use tikv_util::{info, warn};
 
-use super::DataSinkRegHandle;
+use super::{DataSinkRegHandle, report_data_group_by, report_data_item_count};
 use crate::{
     DataSink,
     error::Result,
@@ -49,6 +49,7 @@ impl ResourceMeteringPubSub for PubSubService {
         mut sink: ServerStreamingSink<ResourceUsageRecord>,
     ) {
         info!("accept a new subscriber"; "from" => ?ctx.peer());
+        let peer = ctx.peer().to_string();
 
         // The `tx` is for the reporter and the `rx` is for the gRPC stream sender.
         //
@@ -72,16 +73,37 @@ impl ResourceMeteringPubSub for PubSubService {
 
                 let _t = REPORT_DURATION_HISTOGRAM.start_timer();
                 let records = records.unwrap();
+                let group_by = report_data_group_by(records.as_ref());
+                let record_cnt = records.len();
+                let item_cnt = report_data_item_count(records.as_ref());
                 REPORT_DATA_COUNTER
                     .with_label_values(&["to_send"])
-                    .inc_by(records.len() as _);
+                    .inc_by(record_cnt as _);
+                let mut sent_record_cnt = 0;
                 for record in records.iter() {
                     if let Err(err) = sink.send((record.clone(), WriteFlags::default())).await {
-                        warn!("failed to send records to the pubsub subscriber"; "error" => ?err);
+                        warn!(
+                            "failed to send records to the pubsub subscriber";
+                            "subscriber" => &peer,
+                            "group_by" => group_by,
+                            "record_count" => record_cnt,
+                            "item_count" => item_cnt,
+                            "sent_record_count" => sent_record_cnt,
+                            "error" => ?err,
+                        );
                         return;
                     }
+                    sent_record_cnt += 1;
                     REPORT_DATA_COUNTER.with_label_values(&["sent"]).inc();
                 }
+                info!(
+                    "reported resource metering records";
+                    "sink" => "pubsub",
+                    "subscriber" => &peer,
+                    "group_by" => group_by,
+                    "record_count" => record_cnt,
+                    "item_count" => item_cnt,
+                );
             }
         };
 
@@ -96,13 +118,28 @@ struct DataSinkImpl {
 
 impl DataSink for DataSinkImpl {
     fn try_send(&mut self, records: Arc<Vec<ResourceUsageRecord>>) -> Result<()> {
+        let group_by = report_data_group_by(records.as_ref());
         let record_cnt = records.len();
+        let item_cnt = report_data_item_count(records.as_ref());
         if self.tx.try_send(records).is_err() {
             IGNORED_DATA_COUNTER
                 .with_label_values(&["report"])
                 .inc_by(record_cnt as _);
+            warn!(
+                "failed to schedule records to pubsub datasink";
+                "group_by" => group_by,
+                "record_count" => record_cnt,
+                "item_count" => item_cnt,
+            );
             Err("failed to schedule records to pubsub datasink".into())
         } else {
+            info!(
+                "scheduled resource metering records for pubsub report";
+                "sink" => "pubsub",
+                "group_by" => group_by,
+                "record_count" => record_cnt,
+                "item_count" => item_cnt,
+            );
             Ok(())
         }
     }

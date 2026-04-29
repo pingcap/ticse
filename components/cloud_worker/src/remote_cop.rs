@@ -15,6 +15,7 @@ use kvproto::{
     resource_usage_agent::create_resource_metering_pub_sub,
     tikvpb::{Tikv, TikvClient, create_tikv},
 };
+use resource_metering::FutureExt as _;
 use tikv::coprocessor::{
     REQ_TYPE_ANALYZE, REQ_TYPE_CHECKSUM, REQ_TYPE_DAG, REQ_TYPE_DB9_DAG,
     parse_request_and_handle_remote_cop,
@@ -108,6 +109,14 @@ impl Tikv for CopService {
     ) {
         let handle_start = Instant::now_coarse();
         let tag = get_cop_req_tag(&req);
+        let resource_tag = self.ctx.resource_tag_factory.new_tag(req.get_context());
+        info!(
+            "received remote cop grpc request";
+            "tag" => &tag,
+            "req_type" => req.get_tp(),
+            "range_count" => req.get_ranges().len(),
+            "peer" => ?ctx.peer(),
+        );
         if self.ctx.config.black_list.rejects_request(&req) {
             warn!("request rejected by blacklist"; "tag" => &tag);
             REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC.black_list.inc();
@@ -234,6 +243,7 @@ impl Tikv for CopService {
                 "err" => ?e
             );
         })
+        .in_resource_metering_tag(resource_tag)
         .map(|_| ());
         ctx.spawn(task);
     }
