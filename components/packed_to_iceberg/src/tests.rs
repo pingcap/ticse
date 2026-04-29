@@ -70,7 +70,7 @@ use crate::{
     },
     metadata::ObjectLocation,
     parquet::PlaygroundParquetEncodeProfile,
-    row_schema::PlaygroundScanDecodeProfile,
+    row_schema::{PlaygroundScanDecodeProfile, PlaygroundScanDecodeProfileMode},
     snapshot_reader::{SnapshotKvScanner, new_default_snapshot_read_ctx},
     type_codec::TypeCodec,
 };
@@ -925,6 +925,14 @@ fn playground_profile_row_limit() -> usize {
         .unwrap_or(crate::metadata::INITIAL_DATA_FILE_ROW_LIMIT)
 }
 
+fn playground_scan_decode_profile_mode() -> PlaygroundScanDecodeProfileMode {
+    match env::var("PACKED_TO_ICEBERG_PLAYGROUND_PROFILE_MODE").as_deref() {
+        Ok("outer_only") | Ok("outer") => PlaygroundScanDecodeProfileMode::OuterOnly,
+        Ok("detailed") | Ok("detail") | Err(_) => PlaygroundScanDecodeProfileMode::Detailed,
+        Ok(value) => panic!("unsupported PACKED_TO_ICEBERG_PLAYGROUND_PROFILE_MODE={value}"),
+    }
+}
+
 fn playground_publish_concurrency_limits() -> Option<PlaygroundPublishConcurrencyLimits> {
     let max_parallel_scans = env::var("PACKED_TO_ICEBERG_PLAYGROUND_PUBLISH_SCAN_CONCURRENCY")
         .ok()
@@ -1586,6 +1594,7 @@ fn profile_playground_tpcc_table_sample(
     ctx: &PackedExportContext,
     table: &ResolvedExportTable,
     row_limit: usize,
+    profile_mode: PlaygroundScanDecodeProfileMode,
 ) -> Result<PlaygroundTpccCpuProfileReport> {
     assert!(row_limit > 0, "profile row limit must be positive");
     let row_schema = ExportRowSchema::new(&table.table_info)?;
@@ -1597,7 +1606,10 @@ fn profile_playground_tpcc_table_sample(
     let range = TableRowKeyRange::new(ctx.keyspace_id(), table.table_info.id);
     let shard_count = ctx.shard_count(&range);
     let scanner = ctx.scanner();
-    let mut scan = PlaygroundScanDecodeProfile::default();
+    let mut scan = PlaygroundScanDecodeProfile {
+        mode: profile_mode,
+        ..Default::default()
+    };
     let mut decode_error = None;
     let scan_started = Instant::now();
     scanner
@@ -1643,8 +1655,9 @@ fn print_playground_tpcc_cpu_profile_report(report: &PlaygroundTpccCpuProfileRep
     let input_mib = (report.scan.key_bytes + report.scan.value_bytes) as f64 / 1_048_576.0;
     let parquet_mib = report.parquet.parquet_bytes as f64 / 1_048_576.0;
     eprintln!(
-        "Playground profile_scan_decode table={} shards={} sample_rows={} row_limit={} key_bytes={} value_bytes={} scanner_total_seconds={:.6} scanner_outside_callback_seconds={:.6} callback_seconds_sum={:.6} rows_per_second={:.1}",
+        "Playground profile_scan_decode table={} mode={} shards={} sample_rows={} row_limit={} key_bytes={} value_bytes={} scanner_total_seconds={:.6} scanner_outside_callback_seconds={:.6} callback_seconds_sum={:.6} rows_per_second={:.1}",
         report.table_name,
+        report.scan.mode.label(),
         report.shard_count,
         rows,
         report.row_limit,
@@ -1678,7 +1691,11 @@ fn print_playground_tpcc_cpu_profile_report(report: &PlaygroundTpccCpuProfileRep
             .as_secs_f64(),
         report.scan.column_append_elapsed.as_secs_f64(),
     );
-    print_playground_tpcc_materialize_profile_details(report);
+    if report.scan.records_inner_materialize_detail() {
+        print_playground_tpcc_materialize_profile_details(report);
+    } else {
+        print_playground_tpcc_outer_profile_notice(report);
+    }
     print_playground_tpcc_append_profile_details(report);
     eprintln!(
         "Playground profile_parquet_encode table={} rows={} columns={} input_values={} parquet_bytes={} total_seconds={:.6} schema_seconds={:.6} writer_open_seconds={:.6} row_group_open_seconds={:.6} column_open_seconds={:.6} datum_conversion_seconds={:.6} column_write_seconds={:.6} column_close_seconds={:.6} row_group_finish_columns_seconds={:.6} row_group_close_seconds={:.6} file_finish_seconds={:.6}",
@@ -1721,6 +1738,14 @@ fn print_playground_tpcc_cpu_profile_report(report: &PlaygroundTpccCpuProfileRep
                 .max(f64::MIN_POSITIVE),
         seconds_per_row(report.scan.callback_elapsed, rows) * 1_000_000.0,
         seconds_per_row(report.parquet.total_elapsed, rows) * 1_000_000.0,
+    );
+}
+
+fn print_playground_tpcc_outer_profile_notice(report: &PlaygroundTpccCpuProfileReport) {
+    eprintln!(
+        "Playground profile_materialize_outer table={} mode={} inner_materialize_detail=disabled",
+        report.table_name,
+        report.scan.mode.label(),
     );
 }
 
@@ -4331,10 +4356,12 @@ fn Playground_profile_real_tpcc300_selected_table_scan_decode_and_parquet_sample
     let table_name = env::var("PACKED_TO_ICEBERG_PLAYGROUND_TPCC_TABLE")
         .unwrap_or_else(|_| "order_line".to_owned());
     let row_limit = playground_profile_row_limit();
+    let profile_mode = playground_scan_decode_profile_mode();
     let dbs = block_on(ctx.load_schema()).unwrap();
     let table = resolve_real_tpcc_business_table(&mut ctx, &dbs, &table_name);
 
-    let report = profile_playground_tpcc_table_sample(&ctx, &table, row_limit).unwrap();
+    let report =
+        profile_playground_tpcc_table_sample(&ctx, &table, row_limit, profile_mode).unwrap();
     print_playground_tpcc_cpu_profile_report(&report);
 
     assert!(

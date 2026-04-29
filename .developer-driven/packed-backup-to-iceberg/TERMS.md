@@ -183,3 +183,6 @@ Release-profile playground buckets that time tiny per-value work only on a fixed
 
 Residual Materialization Split
 Release-profile playground buckets that decompose `materialize_unattributed_after_direct_push_estimate_seconds` into sampled handle-datum materialization, row-value versus handle column-vector push, and remaining control-flow/profile overhead.
+
+Outer-Only Scan/Decode Profile
+A release-profile playground mode selected by `PACKED_TO_ICEBERG_PLAYGROUND_PROFILE_MODE=outer_only`. It keeps scanner, callback, key, row-value-cut, handle-decode, and whole column-materialize timers, but skips inner row-value lookup/decode/push/materialize sampled detail so the detailed profile's measurement cost can be compared with a lower-instrumentation path.

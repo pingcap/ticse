@@ -178,10 +178,40 @@ impl ExportRowDecoder {
     }
 }
 
+/// Amount of per-row decode instrumentation used by the real TPCC playground.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PlaygroundScanDecodeProfileMode {
+    Detailed,
+    OuterOnly,
+}
+
+#[cfg(test)]
+impl Default for PlaygroundScanDecodeProfileMode {
+    fn default() -> Self {
+        Self::Detailed
+    }
+}
+
+#[cfg(test)]
+impl PlaygroundScanDecodeProfileMode {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Detailed => "detailed",
+            Self::OuterOnly => "outer_only",
+        }
+    }
+
+    fn records_inner_materialize_detail(self) -> bool {
+        matches!(self, Self::Detailed)
+    }
+}
+
 /// Test-only CPU timing buckets for a bounded real table scan/decode probe.
 #[cfg(test)]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct PlaygroundScanDecodeProfile {
+    pub(crate) mode: PlaygroundScanDecodeProfileMode,
     pub(crate) row_count: u64,
     pub(crate) key_bytes: u64,
     pub(crate) value_bytes: u64,
@@ -316,8 +346,13 @@ impl PlaygroundScanDecodeProfile {
             .saturating_sub(self.handle_materialize_estimated_elapsed())
     }
 
+    pub(crate) fn records_inner_materialize_detail(&self) -> bool {
+        self.mode.records_inner_materialize_detail()
+    }
+
     fn should_sample_materialize_detail(&self) -> bool {
-        self.row_count % MATERIALIZE_DETAIL_PROFILE_SAMPLE_STRIDE == 0
+        self.records_inner_materialize_detail()
+            && self.row_count % MATERIALIZE_DETAIL_PROFILE_SAMPLE_STRIDE == 0
     }
 
     fn record_direct_push_value(&mut self, source: &ExportColumnSource) {
@@ -563,7 +598,15 @@ impl ExportRowSchema {
         let int_handle = self.decode_int_handle_if_needed(key)?;
         profile.int_handle_decode_elapsed += int_handle_started.elapsed();
 
-        self.append_decoded_row_for_playground_profile(row, scratch, int_handle, columns, profile)
+        if profile.records_inner_materialize_detail() {
+            self.append_decoded_row_for_playground_profile(
+                row, scratch, int_handle, columns, profile,
+            )
+        } else {
+            self.append_decoded_row_for_playground_outer_profile(
+                row, scratch, int_handle, columns, profile,
+            )
+        }
     }
 
     fn row_value_source<'a>(&self, value: &'a [u8]) -> Result<RowValueSource<'a>> {
@@ -880,6 +923,39 @@ impl ExportRowSchema {
             )
             .into()
         })
+    }
+
+    #[cfg(test)]
+    fn append_decoded_row_for_playground_outer_profile(
+        &self,
+        row: RowValueSource<'_>,
+        scratch: &mut RowDecodeScratch,
+        int_handle: Option<i64>,
+        columns: &mut ExportColumns,
+        profile: &mut PlaygroundScanDecodeProfile,
+    ) -> Result<()> {
+        let shape_check_started = Instant::now();
+        let shape_result = self.validate_export_columns_shape(columns);
+        let shape_check_elapsed = shape_check_started.elapsed();
+        profile.column_append_shape_check_elapsed += shape_check_elapsed;
+        profile.column_append_elapsed += shape_check_elapsed;
+        shape_result?;
+
+        let mut appended_columns = 0;
+        let materialize_started = Instant::now();
+        let result = (|| {
+            for (destination_index, source) in self.column_sources.iter().enumerate() {
+                let datum = self.materialize_column_source(&row, scratch, int_handle, source)?;
+                columns.columns[destination_index].values.push(datum);
+                appended_columns += 1;
+            }
+            Ok(())
+        })();
+        profile.column_materialize_elapsed += materialize_started.elapsed();
+        if result.is_err() {
+            rollback_appended_columns(columns, appended_columns);
+        }
+        result
     }
 
     #[cfg(test)]
