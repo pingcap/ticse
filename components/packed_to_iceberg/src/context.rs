@@ -25,7 +25,7 @@ use crate::{
     PackedExportProgressObserver, PackedExportPublishReport, PackedExportRowKeyRange,
     PackedExportTableSplitPlan, ResolvedExportTable, Result, ResultContext,
     export::{ExportTableResolver, TableRowKeyRange},
-    metadata::ObjectLocation,
+    metadata::{InitialDataFileConcurrencyLimits, ObjectLocation},
 };
 /// The export-facing offline snapshot context built directly from one packed
 /// backup.
@@ -42,6 +42,7 @@ pub struct PackedExportContext {
     last_publish_report: Option<PackedExportPublishReport>,
     publish_progress_observer: Option<Arc<PackedExportProgressObserver>>,
     publish_row_key_split_target_rows: Option<usize>,
+    initial_data_file_concurrency_limits: InitialDataFileConcurrencyLimits,
 }
 
 pub(crate) struct ScannedExportColumnChunk {
@@ -201,6 +202,7 @@ impl PackedExportContext {
             last_publish_report: None,
             publish_progress_observer: None,
             publish_row_key_split_target_rows: None,
+            initial_data_file_concurrency_limits: InitialDataFileConcurrencyLimits::defaults(),
         }
     }
 
@@ -273,6 +275,24 @@ impl PackedExportContext {
         self.publish_row_key_split_target_rows
     }
 
+    pub(crate) fn initial_data_file_concurrency_limits(&self) -> InitialDataFileConcurrencyLimits {
+        self.initial_data_file_concurrency_limits
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_playground_publish_concurrency_limits(
+        &mut self,
+        max_parallel_scans: usize,
+        max_parallel_writes: usize,
+    ) -> Result<()> {
+        self.initial_data_file_concurrency_limits =
+            InitialDataFileConcurrencyLimits::for_playground(
+                max_parallel_scans,
+                max_parallel_writes,
+            )?;
+        Ok(())
+    }
+
     pub(crate) fn observe_publish_data_file(&self, timing: &PackedExportDataFileTiming) {
         if let Some(observer) = &self.publish_progress_observer {
             observer(timing);
@@ -308,6 +328,7 @@ impl PackedExportContext {
             last_publish_report: None,
             publish_progress_observer: None,
             publish_row_key_split_target_rows: None,
+            initial_data_file_concurrency_limits: InitialDataFileConcurrencyLimits::defaults(),
         }
     }
 

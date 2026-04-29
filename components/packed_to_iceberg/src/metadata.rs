@@ -407,7 +407,7 @@ pub(crate) const INITIAL_DATA_FILE_ROW_LIMIT: usize = 500_000;
 
 /// Maximum number of row chunks allowed to encode and write concurrently while
 /// the foreground publisher keeps scanning the next chunks.
-const INITIAL_DATA_FILE_WRITE_CONCURRENCY: usize = 3;
+pub(crate) const INITIAL_DATA_FILE_WRITE_CONCURRENCY: usize = 3;
 
 /// Maximum number of shard/range scan workers allowed to decode rows ahead of
 /// the existing bounded data-file write queue.
@@ -415,7 +415,62 @@ const INITIAL_DATA_FILE_WRITE_CONCURRENCY: usize = 3;
 /// Three workers cover the current TPCC300 `order_line` shard fan-out under the
 /// four-core playground budget while preserving a bounded queue between scan
 /// and Parquet/object writing.
-const INITIAL_DATA_FILE_SCAN_CONCURRENCY: usize = 3;
+pub(crate) const INITIAL_DATA_FILE_SCAN_CONCURRENCY: usize = 3;
+
+/// Upper bound for test-only publish worker knobs under the ten-core
+/// playground budget.
+#[cfg(test)]
+pub(crate) const INITIAL_DATA_FILE_PLAYGROUND_MAX_CONCURRENCY: usize = 10;
+
+/// Bounded worker counts for the packed-snapshot streamed publish pipeline.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct InitialDataFileConcurrencyLimits {
+    pub(crate) max_parallel_scans: usize,
+    pub(crate) max_parallel_writes: usize,
+}
+
+impl InitialDataFileConcurrencyLimits {
+    pub(crate) const fn defaults() -> Self {
+        Self {
+            max_parallel_scans: INITIAL_DATA_FILE_SCAN_CONCURRENCY,
+            max_parallel_writes: INITIAL_DATA_FILE_WRITE_CONCURRENCY,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_playground(
+        max_parallel_scans: usize,
+        max_parallel_writes: usize,
+    ) -> Result<Self> {
+        validate_playground_initial_data_file_concurrency("scan", max_parallel_scans)?;
+        validate_playground_initial_data_file_concurrency("write", max_parallel_writes)?;
+        Ok(Self {
+            max_parallel_scans,
+            max_parallel_writes,
+        })
+    }
+}
+
+#[cfg(test)]
+fn validate_playground_initial_data_file_concurrency(kind: &str, value: usize) -> Result<()> {
+    if value == 0 {
+        return Err(ErrorKind::RawMessage(
+            format_args!("playground publish {kind} concurrency must be positive").to_string(),
+        )
+        .into());
+    }
+    if value > INITIAL_DATA_FILE_PLAYGROUND_MAX_CONCURRENCY {
+        return Err(ErrorKind::RawMessage(
+            format_args!(
+                "playground publish {kind} concurrency {value} exceeds bounded cap {}",
+                INITIAL_DATA_FILE_PLAYGROUND_MAX_CONCURRENCY
+            )
+            .to_string(),
+        )
+        .into());
+    }
+    Ok(())
+}
 
 /// Timing facts captured during one packed-snapshot table publish.
 ///
@@ -1425,16 +1480,17 @@ impl PackedExportContext {
         } = self
             .initial_data_file_scan_tasks(table, scan_task_source)
             .await?;
+        let concurrency = self.initial_data_file_concurrency_limits();
         let mut scans = InitialDataFileScanQueue::spawn(
             self.scanner(),
             table.clone(),
             schema_batch.clone(),
             tasks,
-            INITIAL_DATA_FILE_SCAN_CONCURRENCY,
+            concurrency.max_parallel_scans,
         );
         let mut writes = InitialDataFileWriteQueue::new(
             self.object_writer(),
-            INITIAL_DATA_FILE_WRITE_CONCURRENCY,
+            concurrency.max_parallel_writes,
             self.publish_progress_observer(),
         );
         let mut part_idx = 0;

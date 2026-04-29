@@ -757,6 +757,13 @@ struct PlaygroundTpccTableExportReport {
     row_key_split_plan: Option<PackedExportRowKeySplitPublishReport>,
     reused_split_plan_setup_elapsed: Option<Duration>,
     byte_split_publish: Option<PlaygroundByteSplitPublishPlan>,
+    publish_concurrency: Option<PlaygroundPublishConcurrencyLimits>,
+}
+
+#[derive(Clone, Debug)]
+struct PlaygroundPublishConcurrencyLimits {
+    max_parallel_scans: usize,
+    max_parallel_writes: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -832,6 +839,45 @@ fn playground_publish_byte_ranges_per_shard() -> Option<usize> {
     env::var("PACKED_TO_ICEBERG_PLAYGROUND_PUBLISH_BYTE_RANGES_PER_SHARD")
         .ok()
         .map(|value| value.parse::<usize>().unwrap())
+}
+
+fn playground_publish_concurrency_limits() -> Option<PlaygroundPublishConcurrencyLimits> {
+    let max_parallel_scans = env::var("PACKED_TO_ICEBERG_PLAYGROUND_PUBLISH_SCAN_CONCURRENCY")
+        .ok()
+        .map(|value| value.parse::<usize>().unwrap());
+    let max_parallel_writes = env::var("PACKED_TO_ICEBERG_PLAYGROUND_PUBLISH_WRITE_CONCURRENCY")
+        .ok()
+        .map(|value| value.parse::<usize>().unwrap());
+    if max_parallel_scans.is_none() && max_parallel_writes.is_none() {
+        return None;
+    }
+    Some(PlaygroundPublishConcurrencyLimits {
+        max_parallel_scans: max_parallel_scans
+            .unwrap_or(crate::metadata::INITIAL_DATA_FILE_SCAN_CONCURRENCY),
+        max_parallel_writes: max_parallel_writes
+            .unwrap_or(crate::metadata::INITIAL_DATA_FILE_WRITE_CONCURRENCY),
+    })
+}
+
+fn configure_playground_publish_concurrency(
+    ctx: &mut PackedExportContext,
+    table_name: &str,
+    concurrency: Option<&PlaygroundPublishConcurrencyLimits>,
+) {
+    if let Some(concurrency) = concurrency {
+        ctx.set_playground_publish_concurrency_limits(
+            concurrency.max_parallel_scans,
+            concurrency.max_parallel_writes,
+        )
+        .unwrap();
+        eprintln!(
+            "Playground publish_concurrency table={} scan_workers={} write_workers={} max_workers_per_stage={}",
+            table_name,
+            concurrency.max_parallel_scans,
+            concurrency.max_parallel_writes,
+            crate::metadata::INITIAL_DATA_FILE_PLAYGROUND_MAX_CONCURRENCY,
+        );
+    }
 }
 
 fn resolve_real_tpcc_business_table(
@@ -989,6 +1035,7 @@ fn publish_playground_tpcc_table(
     let publish_split_target_rows = playground_publish_split_target_rows();
     let reuse_split_plan_target_rows = playground_reuse_split_plan_target_rows();
     let byte_ranges_per_shard = playground_publish_byte_ranges_per_shard();
+    let publish_concurrency = playground_publish_concurrency_limits();
     let split_mode_count = [
         publish_split_target_rows.is_some(),
         reuse_split_plan_target_rows.is_some(),
@@ -1007,6 +1054,7 @@ fn publish_playground_tpcc_table(
     let range = TableRowKeyRange::new(ctx.keyspace_id(), table.table_info.id);
     let shard_count = ctx.shard_count(&range);
     let table_name = format!("{}.{}", table.database_name, table.table_info.name.o);
+    configure_playground_publish_concurrency(ctx, &table_name, publish_concurrency.as_ref());
     let reusable_split_plan = prepare_playground_reusable_split_plan(
         dfs,
         ctx,
@@ -1067,6 +1115,7 @@ fn publish_playground_tpcc_table(
         row_key_split_plan,
         reused_split_plan_setup_elapsed,
         byte_split_publish,
+        publish_concurrency,
     }
 }
 
@@ -1409,6 +1458,12 @@ fn print_playground_tpcc_table_report(report: &PlaygroundTpccTableExportReport) 
             byte_split.ranges_per_shard,
             byte_split.setup_elapsed.as_secs_f64(),
             (byte_split.setup_elapsed + report.elapsed).as_secs_f64(),
+        );
+    }
+    if let Some(concurrency) = &report.publish_concurrency {
+        eprintln!(
+            "Playground publish_concurrency_result table={} scan_workers={} write_workers={}",
+            report.table_name, concurrency.max_parallel_scans, concurrency.max_parallel_writes,
         );
     }
     if let Some(plan) = &report.row_key_split_plan {

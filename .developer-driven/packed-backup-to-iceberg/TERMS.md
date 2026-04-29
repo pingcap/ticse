@@ -147,3 +147,6 @@ A `Lexicographic Byte Split` refine for common-handle TiDB record keys whose fir
 
 Byte-Split Publish
 Playground-only publish experiment that feeds no-prepass byte split ranges into the existing bounded scan queue. It derives scan tasks from table/shard key bounds, not visible row-key planning, and remains non-default.
+
+Playground Publish Concurrency
+Test-only worker limits for the streamed publish pipeline. `PACKED_TO_ICEBERG_PLAYGROUND_PUBLISH_SCAN_CONCURRENCY` bounds scan/decode workers, while `PACKED_TO_ICEBERG_PLAYGROUND_PUBLISH_WRITE_CONCURRENCY` bounds Parquet encode plus DFS write workers; both remain opt-in and capped at the ten-core playground budget.
