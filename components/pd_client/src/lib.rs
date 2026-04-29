@@ -33,17 +33,11 @@ use kvproto::{
     metapb, pdpb,
     replication_modepb::{RegionReplicationStatus, ReplicationStatus, StoreDrAutoSyncStatus},
 };
-<<<<<<< HEAD
 use pdpb::{LoadGlobalConfigRequest, QueryStats, WatchGlobalConfigResponse};
-use tikv_util::{
-    time::{Instant, UnixSecs},
-    timer::GLOBAL_TIMER_HANDLE,
-=======
-use pdpb::QueryStats;
 use tikv_util::{
     memory::HeapSize,
     time::{Instant, UnixSecs},
->>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
+    timer::GLOBAL_TIMER_HANDLE,
 };
 use txn_types::TimeStamp;
 

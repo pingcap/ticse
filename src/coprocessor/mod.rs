@@ -52,13 +52,8 @@ use lazy_static::lazy_static;
 use rand::prelude::*;
 pub use remote_dispatcher::RemoteRequest;
 use tidb_query_common::execute_stats::ExecSummary;
-<<<<<<< HEAD
 use tikv_alloc::{Id, MemoryTrace, MemoryTraceGuard, mem_trace};
-use tikv_util::{deadline::Deadline, time::Duration};
-=======
-use tikv_alloc::{mem_trace, Id, MemoryTrace, MemoryTraceGuard};
 use tikv_util::{deadline::Deadline, memory::HeapSize, time::Duration};
->>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
 use txn_types::TsSet;
 
 pub use self::{
@@ -179,22 +174,18 @@ pub struct ReqContextInner {
     pub lazy_remote_pattern: Option<String>,
 }
 
-<<<<<<< HEAD
-impl ReqContextInner {
-    #[inline]
-=======
 impl HeapSize for ReqContext {
     fn approximate_heap_size(&self) -> usize {
         self.context.approximate_heap_size()
             + self.ranges.approximate_heap_size()
-            + self.peer.as_ref().map_or(0, |p| p.as_bytes().len())
+            + self.peer.as_ref().map_or(0, |p| p.len())
             + self.lower_bound.approximate_heap_size()
             + self.upper_bound.approximate_heap_size()
     }
 }
 
-impl ReqContext {
->>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
+impl ReqContextInner {
+    #[inline]
     pub fn new(
         context: kvrpcpb::Context, // Must be immutable. It's also used by remote cop.
         ranges: Vec<coppb::KeyRange>,

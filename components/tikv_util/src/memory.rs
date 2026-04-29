@@ -163,7 +163,6 @@ impl HeapSize for kvrpcpb::Context {
         self.resolved_locks.capacity() * mem::size_of::<u64>()
             + self.committed_locks.capacity() * mem::size_of::<u64>()
             + self.resource_group_tag.capacity()
-<<<<<<< HEAD
             + self.request_source.len()
             + self
                 .get_resource_control_context()
@@ -257,15 +256,6 @@ pub struct MemoryLimiterGuard {
 impl Drop for MemoryLimiterGuard {
     fn drop(&mut self) {
         self.limiter.release(self.request, true);
-=======
-            + self.request_source.as_bytes().len()
-            + self
-                .get_resource_control_context()
-                .resource_group_name
-                .as_bytes()
-                .len()
-            + self.get_source_stmt().session_alias.as_bytes().len()
->>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
     }
 }
 

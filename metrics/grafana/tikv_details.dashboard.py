@@ -4489,10 +4489,7 @@ def CoprocessorOverview() -> RowPanel:
             ),
         ]
     )
-<<<<<<< HEAD
 
-=======
->>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
     layout.row(
         [
             graph_panel(

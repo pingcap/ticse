@@ -8,12 +8,8 @@ use lazy_static::lazy_static;
 use pd_client::BucketMeta;
 use prometheus::*;
 use prometheus_static_metric::*;
-<<<<<<< HEAD
 use raftstore::store::{ReadStats, util::build_key_range};
-=======
-use raftstore::store::{util::build_key_range, ReadStats};
 use tikv_util::memory::MemoryQuota;
->>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
 
 use crate::{
     server::metrics::{GcKeysCF, GcKeysDetail},

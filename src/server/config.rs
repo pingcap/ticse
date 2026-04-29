@@ -216,18 +216,10 @@ pub struct Config {
     pub end_point_request_max_handle_duration: ReadableDuration,
     #[online_config(skip)]
     pub end_point_max_concurrency: usize,
-<<<<<<< HEAD
     // Deprecated for next-gen
     pub snap_max_write_bytes_per_sec: ReadableSize,
-    // Deprecated for next-gen
-=======
-    #[serde(with = "perf_level_serde")]
-    #[online_config(skip)]
-    pub end_point_perf_level: PerfLevel,
     pub end_point_memory_quota: ReadableSize,
-    #[serde(alias = "snap-max-write-bytes-per-sec")]
-    pub snap_io_max_bytes_per_sec: ReadableSize,
->>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
+    // Deprecated for next-gen
     pub snap_max_total_size: ReadableSize,
     #[online_config(skip)]
     pub stats_concurrency: usize,
@@ -348,13 +340,8 @@ impl Default for Config {
                 DEFAULT_ENDPOINT_REQUEST_MAX_HANDLE_SECS,
             ),
             end_point_max_concurrency: cmp::max(cpu_num as usize, MIN_ENDPOINT_MAX_CONCURRENCY),
-<<<<<<< HEAD
             snap_max_write_bytes_per_sec: ReadableSize(DEFAULT_SNAP_MAX_BYTES_PER_SEC),
-=======
-            end_point_perf_level: PerfLevel::Uninitialized,
             end_point_memory_quota: *DEFAULT_ENDPOINT_MEMORY_QUOTA,
-            snap_io_max_bytes_per_sec: ReadableSize(DEFAULT_SNAP_MAX_BYTES_PER_SEC),
->>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
             snap_max_total_size: ReadableSize(0),
             stats_concurrency: 1,
             // 75 means a gRPC thread is under heavy load if its total CPU usage
@@ -530,10 +517,7 @@ impl Config {
 pub struct ServerConfigManager {
     config: Arc<VersionTrack<Config>>,
     grpc_mem_quota: ResourceQuota,
-<<<<<<< HEAD
-    // for handling `cop_max_resp_size`
-=======
->>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
+    // for handling `cop_max_resp_size` and `end_point_memory_quota`
     copr_config_manager: Box<dyn ConfigManager>,
 }
 
@@ -556,22 +540,6 @@ impl ServerConfigManager {
 
 impl ConfigManager for ServerConfigManager {
     fn dispatch(&mut self, c: ConfigChange) -> std::result::Result<(), Box<dyn std::error::Error>> {
-<<<<<<< HEAD
-        {
-            let change = c.clone();
-            self.config.update(move |cfg| cfg.update(change))?;
-            if let Some(value) = c.get("grpc_memory_pool_quota") {
-                let mem_quota: ReadableSize = value.clone().into();
-                // the resize is done inplace indeed, but grpc-rs's api need self, so we just
-                // clone it here, but this no extra side effect here.
-                self.grpc_mem_quota
-                    .clone()
-                    .resize_memory(mem_quota.0 as usize);
-            }
-
-            // Dispatch coprocessor config.
-            self.copr_config_manager.dispatch(c.clone())?;
-=======
         let change = c.clone();
         self.config.update(move |cfg| cfg.update(change))?;
         if let Some(value) = c.get("grpc_memory_pool_quota") {
@@ -581,10 +549,6 @@ impl ConfigManager for ServerConfigManager {
             self.grpc_mem_quota
                 .clone()
                 .resize_memory(mem_quota.0 as usize);
-        }
-        if let Err(e) = self.tx.schedule(SnapTask::RefreshConfigEvent) {
-            error!("server configuration manager schedule refresh snapshot work task failed"; "err"=> ?e);
->>>>>>> a1a8672e9 (coprocessor: limit concurrent requests by memory quota (#16662))
         }
 
         // Dispatch coprocessor config.
