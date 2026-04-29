@@ -254,13 +254,35 @@ impl ExportColumns {
         let row = row_decoder
             .decode_record_key_value_for_playground_profile(inner_key, value, profile)?;
         let append_started = Instant::now();
-        self.push_row(row)?;
+        self.push_row_for_playground_profile(row, profile)?;
         profile.column_append_elapsed += append_started.elapsed();
         profile.callback_elapsed += callback_started.elapsed();
         Ok(())
     }
 
+    #[cfg(test)]
+    fn push_row_for_playground_profile(
+        &mut self,
+        row: Vec<Datum>,
+        profile: &mut PlaygroundScanDecodeProfile,
+    ) -> Result<()> {
+        let shape_check_started = Instant::now();
+        self.validate_row_shape(&row)?;
+        profile.column_append_shape_check_elapsed += shape_check_started.elapsed();
+
+        let value_push_started = Instant::now();
+        self.push_checked_row(row);
+        profile.column_append_value_push_elapsed += value_push_started.elapsed();
+        Ok(())
+    }
+
     fn push_row(&mut self, row: Vec<Datum>) -> Result<()> {
+        self.validate_row_shape(&row)?;
+        self.push_checked_row(row);
+        Ok(())
+    }
+
+    fn validate_row_shape(&self, row: &[Datum]) -> Result<()> {
         if row.len() != self.columns.len() {
             return Err(ErrorKind::RawMessage(
                 format_args!(
@@ -272,10 +294,13 @@ impl ExportColumns {
             )
             .into());
         }
+        Ok(())
+    }
+
+    fn push_checked_row(&mut self, row: Vec<Datum>) {
         for (column, value) in self.columns.iter_mut().zip(row) {
             column.values.push(value);
         }
-        Ok(())
     }
 
     pub(crate) fn is_empty(&self) -> bool {

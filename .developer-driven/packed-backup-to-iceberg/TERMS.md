@@ -165,3 +165,9 @@ A crate-internal row decoder made from `ExportRowSchema` for one scan or chunk. 
 
 Column Source Plan
 A crate-internal `ExportRowSchema` map from each visible export column to the place where that row value comes from: integer handle, common-handle datum index, or row-value column id plus TiPB column index. It is built once with the schema so the hot row loop need not rediscover primary-key/common-handle/value-column cases for every output column.
+
+RowColsDict Get Bucket
+A release-profile playground timing bucket around `RowColsDict::get` during row-value column materialization. It separates row-column map lookup cost from TiDB datum decode cost.
+
+Column Append Push Bucket
+A release-profile playground timing bucket around moving decoded `Datum` values from the per-row vector into `ExportColumns` column vectors. It separates the column-vector push loop from row shape validation and profile wrapper overhead.

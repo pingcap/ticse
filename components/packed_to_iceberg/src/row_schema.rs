@@ -160,8 +160,11 @@ pub(crate) struct PlaygroundScanDecodeProfile {
     pub(crate) common_handle_decode_elapsed: Duration,
     pub(crate) int_handle_decode_elapsed: Duration,
     pub(crate) column_materialize_elapsed: Duration,
+    pub(crate) row_cols_dict_get_elapsed: Duration,
     pub(crate) column_value_decode_elapsed: Duration,
     pub(crate) column_append_elapsed: Duration,
+    pub(crate) column_append_shape_check_elapsed: Duration,
+    pub(crate) column_append_value_push_elapsed: Duration,
 }
 
 #[cfg(test)]
@@ -173,6 +176,17 @@ impl PlaygroundScanDecodeProfile {
     pub(crate) fn column_materialize_overhead_elapsed(&self) -> Duration {
         self.column_materialize_elapsed
             .saturating_sub(self.column_value_decode_elapsed)
+    }
+
+    pub(crate) fn column_materialize_non_lookup_overhead_elapsed(&self) -> Duration {
+        self.column_materialize_overhead_elapsed()
+            .saturating_sub(self.row_cols_dict_get_elapsed)
+    }
+
+    pub(crate) fn column_append_other_overhead_elapsed(&self) -> Duration {
+        self.column_append_elapsed
+            .saturating_sub(self.column_append_shape_check_elapsed)
+            .saturating_sub(self.column_append_value_push_elapsed)
     }
 }
 
@@ -487,16 +501,21 @@ impl ExportRowSchema {
                 output_index,
                 tipb_index,
                 column_id,
-            } => match row.get(*column_id) {
-                Some(raw) => {
-                    let decode_started = Instant::now();
-                    let datum =
-                        self.decode_row_value_column(raw, scratch, *output_index, *tipb_index)?;
-                    profile.column_value_decode_elapsed += decode_started.elapsed();
-                    Ok(datum)
+            } => {
+                let lookup_started = Instant::now();
+                let raw = row.get(*column_id);
+                profile.row_cols_dict_get_elapsed += lookup_started.elapsed();
+                match raw {
+                    Some(raw) => {
+                        let decode_started = Instant::now();
+                        let datum =
+                            self.decode_row_value_column(raw, scratch, *output_index, *tipb_index)?;
+                        profile.column_value_decode_elapsed += decode_started.elapsed();
+                        Ok(datum)
+                    }
+                    None => Ok(Datum::Null),
                 }
-                None => Ok(Datum::Null),
-            },
+            }
             _ => self.materialize_column_source(row, scratch, int_handle, source),
         }
     }

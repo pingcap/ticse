@@ -1657,6 +1657,8 @@ fn print_playground_tpcc_cpu_profile_report(report: &PlaygroundTpccCpuProfileRep
             .as_secs_f64(),
         report.scan.column_append_elapsed.as_secs_f64(),
     );
+    print_playground_tpcc_materialize_profile_details(report);
+    print_playground_tpcc_append_profile_details(report);
     eprintln!(
         "Playground profile_parquet_encode table={} rows={} columns={} input_values={} parquet_bytes={} total_seconds={:.6} schema_seconds={:.6} writer_open_seconds={:.6} row_group_open_seconds={:.6} column_open_seconds={:.6} datum_conversion_seconds={:.6} column_write_seconds={:.6} column_close_seconds={:.6} row_group_finish_columns_seconds={:.6} row_group_close_seconds={:.6} file_finish_seconds={:.6}",
         report.table_name,
@@ -1698,6 +1700,33 @@ fn print_playground_tpcc_cpu_profile_report(report: &PlaygroundTpccCpuProfileRep
                 .max(f64::MIN_POSITIVE),
         seconds_per_row(report.scan.callback_elapsed, rows) * 1_000_000.0,
         seconds_per_row(report.parquet.total_elapsed, rows) * 1_000_000.0,
+    );
+}
+
+fn print_playground_tpcc_materialize_profile_details(report: &PlaygroundTpccCpuProfileReport) {
+    eprintln!(
+        "Playground profile_materialize_detail table={} row_cols_dict_get_seconds={:.6} column_value_decode_seconds={:.6} materialize_non_lookup_overhead_seconds={:.6}",
+        report.table_name,
+        report.scan.row_cols_dict_get_elapsed.as_secs_f64(),
+        report.scan.column_value_decode_elapsed.as_secs_f64(),
+        report
+            .scan
+            .column_materialize_non_lookup_overhead_elapsed()
+            .as_secs_f64(),
+    );
+}
+
+fn print_playground_tpcc_append_profile_details(report: &PlaygroundTpccCpuProfileReport) {
+    eprintln!(
+        "Playground profile_append_detail table={} append_total_seconds={:.6} append_shape_check_seconds={:.6} append_value_push_seconds={:.6} append_other_overhead_seconds={:.6}",
+        report.table_name,
+        report.scan.column_append_elapsed.as_secs_f64(),
+        report.scan.column_append_shape_check_elapsed.as_secs_f64(),
+        report.scan.column_append_value_push_elapsed.as_secs_f64(),
+        report
+            .scan
+            .column_append_other_overhead_elapsed()
+            .as_secs_f64(),
     );
 }
 
