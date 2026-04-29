@@ -39,14 +39,27 @@ jobs:
           AWS_EC2_METADATA_DISABLED: true
           MINIO_ENDPOINT: ${{ secrets.MINIO_ENDPOINT }}
         run: ./scripts/coverage/check_duplicate.sh
+      - name: Prepare Coverage Tooling
+        if: steps.check-duplicate.outputs.run != 'false'
+        run: make prepare-coverage-tooling
+      - name: Collect Unit Coverage Data
+        id: collect-unit-coverage
+        if: steps.check-duplicate.outputs.run != 'false'
+        continue-on-error: true
+        run: make collect-unit-coverage-data
+      - name: Collect Integration Coverage Data
+        id: collect-integration-coverage
+        if: steps.check-duplicate.outputs.run != 'false'
+        continue-on-error: true
+        run: make collect-integration-coverage-data
+      - name: Collect Random Coverage Data
+        id: collect-random-coverage
+        if: steps.check-duplicate.outputs.run != 'false'
+        continue-on-error: true
+        run: make collect-random-coverage-data
       - name: Generate Coverage Report
         if: steps.check-duplicate.outputs.run != 'false'
-        run: |
-          set -euo pipefail
-
-          make coverage-report
-        env:
-          COVERAGE_OUTPUT_DIR: ${{ env.COVERAGE_OUTPUT_DIR }}
+        run: make post-coverage-report
       - name: Package Coverage Report
         if: steps.check-duplicate.outputs.run != 'false'
         run: ./scripts/coverage/package_report.sh
@@ -74,3 +87,24 @@ jobs:
         with:
           name: coverage-html-${{ env.COVERAGE_SHORT_SHA }}-run-${{ github.run_id }}
           path: ${{ env.COVERAGE_OUTPUT_DIR }}
+      - name: Fail Coverage Job If Test Collection Failed
+        if: ${{ always() && steps.check-duplicate.outputs.run != 'false' }}
+        run: |
+          failed_steps=()
+
+          if [ "${{ steps.collect-unit-coverage.outcome }}" != "success" ]; then
+            failed_steps+=("Collect Unit Coverage Data")
+          fi
+
+          if [ "${{ steps.collect-integration-coverage.outcome }}" != "success" ]; then
+            failed_steps+=("Collect Integration Coverage Data")
+          fi
+
+          if [ "${{ steps.collect-random-coverage.outcome }}" != "success" ]; then
+            failed_steps+=("Collect Random Coverage Data")
+          fi
+
+          if [ "${#failed_steps[@]}" -gt 0 ]; then
+            printf 'Coverage collection failed in: %s\n' "${failed_steps[*]}" >&2
+            exit 1
+          fi
