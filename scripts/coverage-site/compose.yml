@@ -26,3 +26,5 @@ services:
       AWS_EC2_METADATA_DISABLED: "true"
     volumes:
       - ./public:/workspace/public
+      - ./generate_index.py:/workspace/generate_index.py:ro
+      - ./refresh.sh:/workspace/refresh.sh:ro

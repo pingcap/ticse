@@ -60,7 +60,7 @@ def main() -> None:
         "archive_key": os.environ["COVERAGE_ARCHIVE_KEY"],
         "manifest_key": os.environ["COVERAGE_MANIFEST_KEY"],
         "report_dir": os.environ["COVERAGE_SHORT_SHA"],
-        "report_index": f"{os.environ['COVERAGE_SHORT_SHA']}/index.html",
+        "report_index": f"{os.environ['COVERAGE_SHORT_SHA']}/html/index.html",
         "lcov_path": f"{os.environ['COVERAGE_SHORT_SHA']}/lcov.info",
         "summary": {
             "lines": {

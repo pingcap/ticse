@@ -12,6 +12,22 @@ from pathlib import Path
 from typing import Any
 
 
+def normalize_report_index(report_dir: str, report_index: str | None) -> str:
+    canonical_index = f"{report_dir}/html/index.html"
+    if report_index is None:
+        return canonical_index
+
+    normalized_index = report_index.lstrip("/")
+    if normalized_index in {
+        "index.html",
+        "html/index.html",
+        f"{report_dir}/index.html",
+    }:
+        return canonical_index
+
+    return normalized_index
+
+
 @dataclass
 class CoverageRun:
     manifest_path: Path
@@ -40,7 +56,8 @@ class CoverageRun:
 
     @property
     def report_index(self) -> str:
-        return str(self.data.get("report_index", f"{self.report_dir}/index.html"))
+        raw_report_index = self.data.get("report_index")
+        return normalize_report_index(self.report_dir, None if raw_report_index is None else str(raw_report_index))
 
     @property
     def lcov_path(self) -> str:
