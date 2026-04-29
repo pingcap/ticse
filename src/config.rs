@@ -2973,6 +2973,13 @@ impl TikvConfig {
             (MEMORY_USAGE_THROTTLING_RATE * total_mem_quota as f64) as u64,
         );
 
+        info!(
+            "default total-mem-quota: {:?}, memory-usage-limit: {:?}, throttling-level: {:?}",
+            total_mem_quota,
+            self.memory_usage_limit,
+            MEMORY_USAGE_THROTTLING_RATE * total_mem_quota as f64
+        );
+
         let mut limit = self.memory_usage_limit.unwrap();
         let total = ReadableSize(SysQuota::memory_limit_in_bytes());
         if limit.0 > total.0 {
