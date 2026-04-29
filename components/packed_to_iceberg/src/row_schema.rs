@@ -4,6 +4,9 @@ use std::sync::Arc;
 #[cfg(test)]
 use std::time::{Duration, Instant};
 
+#[cfg(test)]
+const MATERIALIZE_DETAIL_PROFILE_SAMPLE_STRIDE: u64 = 4096;
+
 use collections::HashSet;
 use schema::schema::{ColumnInfo, TableInfo, convert_column_infos_to_tipb};
 use tidb_query_datatype::{
@@ -187,6 +190,15 @@ pub(crate) struct PlaygroundScanDecodeProfile {
     pub(crate) column_materialize_elapsed: Duration,
     pub(crate) row_cols_dict_get_elapsed: Duration,
     pub(crate) column_value_decode_elapsed: Duration,
+    pub(crate) row_value_v2_conversion_sampled_elapsed: Duration,
+    pub(crate) row_value_v2_conversion_sampled_values: u64,
+    pub(crate) row_value_v2_conversion_values: u64,
+    pub(crate) row_value_datum_decode_sampled_elapsed: Duration,
+    pub(crate) row_value_datum_decode_sampled_values: u64,
+    pub(crate) row_value_datum_decode_values: u64,
+    pub(crate) column_direct_push_sampled_elapsed: Duration,
+    pub(crate) column_direct_push_sampled_values: u64,
+    pub(crate) column_direct_push_values: u64,
     pub(crate) column_append_elapsed: Duration,
     pub(crate) column_append_shape_check_elapsed: Duration,
     pub(crate) column_append_value_push_elapsed: Duration,
@@ -208,11 +220,65 @@ impl PlaygroundScanDecodeProfile {
             .saturating_sub(self.row_cols_dict_get_elapsed)
     }
 
+    pub(crate) fn row_value_v2_conversion_estimated_elapsed(&self) -> Duration {
+        scaled_profile_duration(
+            self.row_value_v2_conversion_sampled_elapsed,
+            self.row_value_v2_conversion_values,
+            self.row_value_v2_conversion_sampled_values,
+        )
+    }
+
+    pub(crate) fn row_value_datum_decode_estimated_elapsed(&self) -> Duration {
+        scaled_profile_duration(
+            self.row_value_datum_decode_sampled_elapsed,
+            self.row_value_datum_decode_values,
+            self.row_value_datum_decode_sampled_values,
+        )
+    }
+
+    pub(crate) fn column_value_decode_unattributed_elapsed(&self) -> Duration {
+        self.column_value_decode_elapsed
+            .saturating_sub(self.row_value_v2_conversion_estimated_elapsed())
+            .saturating_sub(self.row_value_datum_decode_estimated_elapsed())
+    }
+
+    pub(crate) fn column_direct_push_estimated_elapsed(&self) -> Duration {
+        scaled_profile_duration(
+            self.column_direct_push_sampled_elapsed,
+            self.column_direct_push_values,
+            self.column_direct_push_sampled_values,
+        )
+    }
+
+    pub(crate) fn materialize_unattributed_after_direct_push_estimate_elapsed(&self) -> Duration {
+        self.column_materialize_non_lookup_overhead_elapsed()
+            .saturating_sub(self.column_direct_push_estimated_elapsed())
+    }
+
+    fn should_sample_materialize_detail(&self) -> bool {
+        self.row_count % MATERIALIZE_DETAIL_PROFILE_SAMPLE_STRIDE == 0
+    }
+
     pub(crate) fn column_append_other_overhead_elapsed(&self) -> Duration {
         self.column_append_elapsed
             .saturating_sub(self.column_append_shape_check_elapsed)
             .saturating_sub(self.column_append_value_push_elapsed)
     }
+}
+
+#[cfg(test)]
+fn scaled_profile_duration(elapsed: Duration, numerator: u64, denominator: u64) -> Duration {
+    if numerator == 0 || denominator == 0 {
+        return Duration::ZERO;
+    }
+    let nanos = elapsed.as_nanos().saturating_mul(numerator as u128) / denominator as u128;
+    Duration::from_nanos(nanos.min(u64::MAX as u128) as u64)
+}
+
+#[cfg(test)]
+fn profile_timer_overhead() -> Duration {
+    let started = Instant::now();
+    started.elapsed()
 }
 
 impl ExportRowSchema {
@@ -615,6 +681,24 @@ impl ExportRowSchema {
         output_index: usize,
         tipb_index: usize,
     ) -> Result<Datum> {
+        self.fill_v2_datum_buffer(raw, scratch, output_index, tipb_index)?;
+        let raw = scratch.v2_datum_buffer.as_slice();
+        self.decode_v1_compatible_row_value_column(
+            raw,
+            &mut scratch.eval_ctx,
+            output_index,
+            tipb_index,
+        )
+    }
+
+    #[inline]
+    fn fill_v2_datum_buffer(
+        &self,
+        raw: &[u8],
+        scratch: &mut RowDecodeScratch,
+        output_index: usize,
+        tipb_index: usize,
+    ) -> Result<()> {
         scratch.v2_datum_buffer.clear();
         scratch
             .v2_datum_buffer
@@ -628,13 +712,72 @@ impl ExportRowSchema {
                     .to_string(),
                 )
             })?;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    #[inline]
+    fn decode_row_value_column_for_playground_profile(
+        &self,
+        raw: BytesSlice<'_>,
+        scratch: &mut RowDecodeScratch,
+        output_index: usize,
+        tipb_index: usize,
+        profile: &mut PlaygroundScanDecodeProfile,
+    ) -> Result<Datum> {
+        profile.row_value_datum_decode_values += 1;
+        if !profile.should_sample_materialize_detail() {
+            return self.decode_row_value_column(raw, scratch, output_index, tipb_index);
+        }
+
+        let timer_overhead = profile_timer_overhead();
+        let started = Instant::now();
+        let result = self.decode_row_value_column(raw, scratch, output_index, tipb_index);
+        profile.row_value_datum_decode_sampled_elapsed +=
+            started.elapsed().saturating_sub(timer_overhead);
+        profile.row_value_datum_decode_sampled_values += 1;
+        result
+    }
+
+    #[cfg(test)]
+    #[inline]
+    fn decode_v2_row_value_column_for_playground_profile(
+        &self,
+        raw: &[u8],
+        scratch: &mut RowDecodeScratch,
+        output_index: usize,
+        tipb_index: usize,
+        profile: &mut PlaygroundScanDecodeProfile,
+    ) -> Result<Datum> {
+        profile.row_value_v2_conversion_values += 1;
+        profile.row_value_datum_decode_values += 1;
+        if !profile.should_sample_materialize_detail() {
+            return self.decode_v2_row_value_column(raw, scratch, output_index, tipb_index);
+        }
+
+        let convert_timer_overhead = profile_timer_overhead();
+        let convert_started = Instant::now();
+        let convert_result = self.fill_v2_datum_buffer(raw, scratch, output_index, tipb_index);
+        profile.row_value_v2_conversion_sampled_elapsed += convert_started
+            .elapsed()
+            .saturating_sub(convert_timer_overhead);
+        profile.row_value_v2_conversion_sampled_values += 1;
+        convert_result?;
+
         let raw = scratch.v2_datum_buffer.as_slice();
-        self.decode_v1_compatible_row_value_column(
+        let decode_timer_overhead = profile_timer_overhead();
+        let decode_started = Instant::now();
+        let result = self.decode_v1_compatible_row_value_column(
             raw,
             &mut scratch.eval_ctx,
             output_index,
             tipb_index,
-        )
+        );
+        profile.row_value_datum_decode_sampled_elapsed += decode_started
+            .elapsed()
+            .saturating_sub(decode_timer_overhead);
+        profile.row_value_datum_decode_sampled_values += 1;
+        result
     }
 
     #[inline]
@@ -674,13 +817,24 @@ impl ExportRowSchema {
         shape_result?;
 
         let mut appended_columns = 0;
+        let should_sample_materialize_detail = profile.should_sample_materialize_detail();
         let materialize_started = Instant::now();
         let result = (|| {
             for (destination_index, source) in self.column_sources.iter().enumerate() {
                 let datum = self.materialize_column_source_for_playground_profile(
                     &row, scratch, int_handle, source, profile,
                 )?;
-                columns.columns[destination_index].values.push(datum);
+                profile.column_direct_push_values += 1;
+                if should_sample_materialize_detail {
+                    let timer_overhead = profile_timer_overhead();
+                    let push_started = Instant::now();
+                    columns.columns[destination_index].values.push(datum);
+                    profile.column_direct_push_sampled_elapsed +=
+                        push_started.elapsed().saturating_sub(timer_overhead);
+                    profile.column_direct_push_sampled_values += 1;
+                } else {
+                    columns.columns[destination_index].values.push(datum);
+                }
                 appended_columns += 1;
             }
             Ok(())
@@ -731,18 +885,24 @@ impl ExportRowSchema {
                 match raw {
                     Some(RowValueBytes::V1(raw)) => {
                         let decode_started = Instant::now();
-                        let datum =
-                            self.decode_row_value_column(raw, scratch, *output_index, *tipb_index)?;
+                        let datum = self.decode_row_value_column_for_playground_profile(
+                            raw,
+                            scratch,
+                            *output_index,
+                            *tipb_index,
+                            profile,
+                        )?;
                         profile.column_value_decode_elapsed += decode_started.elapsed();
                         Ok(datum)
                     }
                     Some(RowValueBytes::V2(raw)) => {
                         let decode_started = Instant::now();
-                        let datum = self.decode_v2_row_value_column(
+                        let datum = self.decode_v2_row_value_column_for_playground_profile(
                             raw,
                             scratch,
                             *output_index,
                             *tipb_index,
+                            profile,
                         )?;
                         profile.column_value_decode_elapsed += decode_started.elapsed();
                         Ok(datum)

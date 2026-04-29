@@ -1726,13 +1726,43 @@ fn print_playground_tpcc_cpu_profile_report(report: &PlaygroundTpccCpuProfileRep
 
 fn print_playground_tpcc_materialize_profile_details(report: &PlaygroundTpccCpuProfileReport) {
     eprintln!(
-        "Playground profile_materialize_detail table={} row_cols_dict_get_seconds={:.6} column_value_decode_seconds={:.6} materialize_non_lookup_overhead_seconds={:.6}",
+        "Playground profile_materialize_detail table={} row_cols_dict_get_seconds={:.6} column_value_decode_seconds={:.6} row_value_v2_conversion_estimate_seconds={:.6} row_value_v2_conversion_sampled_values={} row_value_v2_conversion_values={} row_value_datum_decode_estimate_seconds={:.6} row_value_datum_decode_sampled_values={} row_value_datum_decode_values={} value_decode_unattributed_seconds={:.6} materialize_non_lookup_overhead_seconds={:.6}",
         report.table_name,
         report.scan.row_cols_dict_get_elapsed.as_secs_f64(),
         report.scan.column_value_decode_elapsed.as_secs_f64(),
         report
             .scan
+            .row_value_v2_conversion_estimated_elapsed()
+            .as_secs_f64(),
+        report.scan.row_value_v2_conversion_sampled_values,
+        report.scan.row_value_v2_conversion_values,
+        report
+            .scan
+            .row_value_datum_decode_estimated_elapsed()
+            .as_secs_f64(),
+        report.scan.row_value_datum_decode_sampled_values,
+        report.scan.row_value_datum_decode_values,
+        report
+            .scan
+            .column_value_decode_unattributed_elapsed()
+            .as_secs_f64(),
+        report
+            .scan
             .column_materialize_non_lookup_overhead_elapsed()
+            .as_secs_f64(),
+    );
+    eprintln!(
+        "Playground profile_materialize_push_detail table={} direct_push_sampled_estimate_seconds={:.6} direct_push_sampled_values={} direct_push_values={} materialize_unattributed_after_direct_push_estimate_seconds={:.6}",
+        report.table_name,
+        report
+            .scan
+            .column_direct_push_estimated_elapsed()
+            .as_secs_f64(),
+        report.scan.column_direct_push_sampled_values,
+        report.scan.column_direct_push_values,
+        report
+            .scan
+            .materialize_unattributed_after_direct_push_estimate_elapsed()
             .as_secs_f64(),
     );
 }

@@ -177,3 +177,6 @@ A release-profile playground timing bucket that used to measure moving decoded `
 
 Direct Column Append
 A private row decode path where `ExportRowDecoder` materializes each column value and pushes it straight into `ExportColumns`. If a later column decode fails, the columns already pushed for that row are popped before the error returns, so a failed row leaves no partial values behind.
+
+Sampled Materialization Detail
+Release-profile playground buckets that time tiny per-value work only on a fixed stride of decoded rows, then scale the sampled duration by the observed value count. This keeps scanner/callback totals close to the normal optimized profile while still separating row-format-v2 conversion, Datum decode, and direct column-vector push estimates.
