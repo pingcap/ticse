@@ -33,7 +33,8 @@ use uuid::Uuid;
 
 use crate::{
     ErrorKind, ExportColumns, ExportRowSchema, IcebergColumnBatch, IcebergDataFileFacts,
-    PackedExportTableSplitPlan, ResolvedExportTable, Result, ResultContext,
+    PackedExportRowKeyRange, PackedExportTableSplitPlan, ResolvedExportTable, Result,
+    ResultContext,
     context::{PackedExportContext, PackedExportObjectWriter, ScannedExportColumnChunk},
     export::TableRowKeyRange,
 };
@@ -524,6 +525,12 @@ struct InitialDataFileScanTasks {
     row_key_split_plan: Option<PackedExportRowKeySplitPublishReport>,
 }
 
+#[derive(Clone, Copy)]
+enum InitialDataFileScanTaskSource<'a> {
+    ContextIntent,
+    SuppliedRowKeySplitPlan(&'a PackedExportTableSplitPlan),
+}
+
 struct InitialShardScanRange<'a> {
     idx: usize,
     range: &'a TableRowKeyRange,
@@ -625,6 +632,163 @@ fn interleave_initial_scan_tasks_by_shard(
             return tasks;
         }
     }
+}
+
+fn validate_supplied_row_key_split_plan(
+    table: &ResolvedExportTable,
+    plan: &PackedExportTableSplitPlan,
+    shard_ranges: &[TableRowKeyRange],
+) -> Result<()> {
+    validate_supplied_row_key_split_plan_header(table, plan, shard_ranges)?;
+    let mut ranges_by_shard = (0..shard_ranges.len())
+        .map(|_| Vec::new())
+        .collect::<Vec<_>>();
+    for range in &plan.ranges {
+        validate_supplied_row_key_split_range(range, shard_ranges)?;
+        ranges_by_shard[range.shard_index].push(range);
+    }
+    if plan.row_count > 0 {
+        validate_supplied_row_key_split_shard_coverage(&ranges_by_shard)?;
+    }
+    for (shard_index, ranges) in ranges_by_shard.iter().enumerate() {
+        validate_supplied_row_key_split_shard_chain(
+            shard_index,
+            ranges,
+            &shard_ranges[shard_index],
+        )?;
+    }
+    Ok(())
+}
+
+fn validate_supplied_row_key_split_plan_header(
+    table: &ResolvedExportTable,
+    plan: &PackedExportTableSplitPlan,
+    shard_ranges: &[TableRowKeyRange],
+) -> Result<()> {
+    if !plan
+        .database_name
+        .eq_ignore_ascii_case(&table.database_name)
+        || !plan
+            .table_name
+            .eq_ignore_ascii_case(&table.table_info.name.o)
+    {
+        return Err(invalid_supplied_row_key_split_plan(format_args!(
+            "plan is for {}.{}, not {}.{}",
+            plan.database_name, plan.table_name, table.database_name, table.table_info.name.o
+        )));
+    }
+    if plan.shard_count != shard_ranges.len() {
+        return Err(invalid_supplied_row_key_split_plan(format_args!(
+            "plan shard_count {} does not match current shard_count {}",
+            plan.shard_count,
+            shard_ranges.len()
+        )));
+    }
+    if plan.target_rows_per_range == 0 {
+        return Err(invalid_supplied_row_key_split_plan(format_args!(
+            "target_rows_per_range must be positive"
+        )));
+    }
+    validate_supplied_row_key_split_row_count(plan)
+}
+
+fn validate_supplied_row_key_split_row_count(plan: &PackedExportTableSplitPlan) -> Result<()> {
+    let mut row_count = 0u64;
+    for range in &plan.ranges {
+        row_count = row_count.checked_add(range.row_count).ok_or_else(|| {
+            invalid_supplied_row_key_split_plan(format_args!("row_count overflow"))
+        })?;
+    }
+    if row_count != plan.row_count {
+        return Err(invalid_supplied_row_key_split_plan(format_args!(
+            "range row_count sum {} does not match plan row_count {}",
+            row_count, plan.row_count
+        )));
+    }
+    Ok(())
+}
+
+fn validate_supplied_row_key_split_range(
+    range: &PackedExportRowKeyRange,
+    shard_ranges: &[TableRowKeyRange],
+) -> Result<()> {
+    let Some(shard_range) = shard_ranges.get(range.shard_index) else {
+        return Err(invalid_supplied_row_key_split_plan(format_args!(
+            "range references missing shard {}",
+            range.shard_index
+        )));
+    };
+    if range.start_key.as_slice() >= range.end_key.as_slice() {
+        return Err(invalid_supplied_row_key_split_plan(format_args!(
+            "shard {} split {} has an empty or reversed key range",
+            range.shard_index, range.split_index
+        )));
+    }
+    if range.start_key.as_slice() < shard_range.start()
+        || range.end_key.as_slice() > shard_range.end()
+    {
+        return Err(invalid_supplied_row_key_split_plan(format_args!(
+            "shard {} split {} is outside the current table shard bounds",
+            range.shard_index, range.split_index
+        )));
+    }
+    Ok(())
+}
+
+fn validate_supplied_row_key_split_shard_coverage(
+    ranges_by_shard: &[Vec<&PackedExportRowKeyRange>],
+) -> Result<()> {
+    if let Some(shard_index) = ranges_by_shard.iter().position(Vec::is_empty) {
+        return Err(invalid_supplied_row_key_split_plan(format_args!(
+            "non-empty plan does not cover shard {}",
+            shard_index
+        )));
+    }
+    Ok(())
+}
+
+fn validate_supplied_row_key_split_shard_chain(
+    shard_index: usize,
+    ranges: &[&PackedExportRowKeyRange],
+    shard_range: &TableRowKeyRange,
+) -> Result<()> {
+    let Some(first) = ranges.first() else {
+        return Ok(());
+    };
+    if first.start_key.as_slice() != shard_range.start() {
+        return Err(invalid_supplied_row_key_split_plan(format_args!(
+            "shard {} first split does not start at the current shard bound",
+            shard_index
+        )));
+    }
+    for (expected_split_index, range) in ranges.iter().enumerate() {
+        if range.split_index != expected_split_index {
+            return Err(invalid_supplied_row_key_split_plan(format_args!(
+                "shard {} split index {} should be {}",
+                shard_index, range.split_index, expected_split_index
+            )));
+        }
+    }
+    for pair in ranges.windows(2) {
+        if pair[0].end_key.as_slice() != pair[1].start_key.as_slice() {
+            return Err(invalid_supplied_row_key_split_plan(format_args!(
+                "shard {} split ranges do not form a contiguous chain",
+                shard_index
+            )));
+        }
+    }
+    if ranges.last().unwrap().end_key.as_slice() != shard_range.end() {
+        return Err(invalid_supplied_row_key_split_plan(format_args!(
+            "shard {} last split does not end at the current shard bound",
+            shard_index
+        )));
+    }
+    Ok(())
+}
+
+fn invalid_supplied_row_key_split_plan(reason: std::fmt::Arguments<'_>) -> crate::Error {
+    ErrorKind::RawMessage(format_args!("invalid supplied row-key split plan: {reason}").to_string())
+        .into()
 }
 
 fn partition_initial_shard_scan_tasks(
@@ -1000,6 +1164,34 @@ impl PackedExportContext {
         table: &ResolvedExportTable,
         table_object_key: String,
     ) -> Result<IcebergMetadataFileFacts> {
+        self.publish_initial_table_by_shard_from_scan_source(
+            table,
+            table_object_key,
+            InitialDataFileScanTaskSource::ContextIntent,
+        )
+        .await
+    }
+
+    pub(crate) async fn publish_initial_table_by_shard_with_row_key_split_plan(
+        &mut self,
+        table: &ResolvedExportTable,
+        table_object_key: String,
+        plan: &PackedExportTableSplitPlan,
+    ) -> Result<IcebergMetadataFileFacts> {
+        self.publish_initial_table_by_shard_from_scan_source(
+            table,
+            table_object_key,
+            InitialDataFileScanTaskSource::SuppliedRowKeySplitPlan(plan),
+        )
+        .await
+    }
+
+    async fn publish_initial_table_by_shard_from_scan_source(
+        &mut self,
+        table: &ResolvedExportTable,
+        table_object_key: String,
+        scan_task_source: InitialDataFileScanTaskSource<'_>,
+    ) -> Result<IcebergMetadataFileFacts> {
         self.clear_last_publish_report();
         let schema_batch = table
             .build_iceberg_table_batch(table.empty_export_columns()?)?
@@ -1010,7 +1202,12 @@ impl PackedExportContext {
             descriptors,
             timing_report,
         } = self
-            .write_initial_shard_data_file_descriptors(table, &table_root, &schema_batch)
+            .write_initial_shard_data_file_descriptors(
+                table,
+                &table_root,
+                &schema_batch,
+                scan_task_source,
+            )
             .await?;
         self.set_last_publish_report(timing_report);
         let metadata = schema_batch.build_initial_table_metadata(table_location.location())?;
@@ -1128,15 +1325,22 @@ impl PackedExportContext {
         table: &ResolvedExportTable,
         table_root: &IcebergTableLocation,
         schema_batch: &IcebergColumnBatch,
+        scan_task_source: InitialDataFileScanTaskSource<'_>,
     ) -> Result<InitialDataFileDescriptors> {
         if tokio::runtime::Handle::try_current().is_ok() {
-            self.write_initial_shard_data_file_descriptors_parallel(table, table_root, schema_batch)
-                .await
+            self.write_initial_shard_data_file_descriptors_parallel(
+                table,
+                table_root,
+                schema_batch,
+                scan_task_source,
+            )
+            .await
         } else {
             self.write_initial_shard_data_file_descriptors_sequential(
                 table,
                 table_root,
                 schema_batch,
+                scan_task_source,
             )
             .await
         }
@@ -1147,11 +1351,14 @@ impl PackedExportContext {
         table: &ResolvedExportTable,
         table_root: &IcebergTableLocation,
         schema_batch: &IcebergColumnBatch,
+        scan_task_source: InitialDataFileScanTaskSource<'_>,
     ) -> Result<InitialDataFileDescriptors> {
         let InitialDataFileScanTasks {
             tasks,
             row_key_split_plan,
-        } = self.initial_data_file_scan_tasks(table).await?;
+        } = self
+            .initial_data_file_scan_tasks(table, scan_task_source)
+            .await?;
         let mut scans = InitialDataFileScanQueue::spawn(
             self.scanner(),
             table.clone(),
@@ -1189,11 +1396,14 @@ impl PackedExportContext {
         table: &ResolvedExportTable,
         table_root: &IcebergTableLocation,
         schema_batch: &IcebergColumnBatch,
+        scan_task_source: InitialDataFileScanTaskSource<'_>,
     ) -> Result<InitialDataFileDescriptors> {
         let InitialDataFileScanTasks {
             tasks,
             row_key_split_plan,
-        } = self.initial_data_file_scan_tasks(table).await?;
+        } = self
+            .initial_data_file_scan_tasks(table, scan_task_source)
+            .await?;
         let mut results = Vec::with_capacity(tasks.len().max(1));
         let mut part_idx = 0;
         for task in &tasks {
@@ -1224,6 +1434,22 @@ impl PackedExportContext {
     async fn initial_data_file_scan_tasks(
         &mut self,
         table: &ResolvedExportTable,
+        scan_task_source: InitialDataFileScanTaskSource<'_>,
+    ) -> Result<InitialDataFileScanTasks> {
+        match scan_task_source {
+            InitialDataFileScanTaskSource::ContextIntent => {
+                self.initial_data_file_scan_tasks_from_context_intent(table)
+                    .await
+            }
+            InitialDataFileScanTaskSource::SuppliedRowKeySplitPlan(plan) => {
+                self.initial_data_file_scan_tasks_from_supplied_split_plan(table, plan)
+            }
+        }
+    }
+
+    async fn initial_data_file_scan_tasks_from_context_intent(
+        &mut self,
+        table: &ResolvedExportTable,
     ) -> Result<InitialDataFileScanTasks> {
         if let Some(target_rows) = self.publish_row_key_split_target_rows() {
             let started = Instant::now();
@@ -1238,7 +1464,32 @@ impl PackedExportContext {
                 row_key_split_plan,
             });
         }
+        self.initial_data_file_scan_tasks_from_shards(table)
+    }
 
+    fn initial_data_file_scan_tasks_from_supplied_split_plan(
+        &self,
+        table: &ResolvedExportTable,
+        plan: &PackedExportTableSplitPlan,
+    ) -> Result<InitialDataFileScanTasks> {
+        let table_range = TableRowKeyRange::new(self.keyspace_id(), table.table_info.id);
+        let shard_ranges = self.shard_scan_ranges(&table_range);
+        validate_supplied_row_key_split_plan(table, plan, &shard_ranges)?;
+        let row_key_split_plan = Some(PackedExportRowKeySplitPublishReport::from_plan(
+            plan,
+            Duration::ZERO,
+        ));
+        let tasks = initial_scan_tasks_from_split_plan(plan.clone());
+        Ok(InitialDataFileScanTasks {
+            tasks,
+            row_key_split_plan,
+        })
+    }
+
+    fn initial_data_file_scan_tasks_from_shards(
+        &self,
+        table: &ResolvedExportTable,
+    ) -> Result<InitialDataFileScanTasks> {
         let range = TableRowKeyRange::new(self.keyspace_id(), table.table_info.id);
         let tasks = self
             .shard_scan_ranges(&range)

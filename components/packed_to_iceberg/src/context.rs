@@ -504,6 +504,29 @@ impl PackedExportContext {
             .await
     }
 
+    /// Publish one table using row-key ranges from a previously derived split
+    /// plan instead of deriving a fresh plan inside the publish call.
+    ///
+    /// The plan should come from
+    /// [`plan_table_row_key_splits`](Self::plan_table_row_key_splits)
+    /// for the same packed snapshot and table. The context verifies that the
+    /// supplied ranges match the current resolved table name, shard count, row
+    /// count total, cover each shard for a non-empty plan, and stay within
+    /// current table row-key shard bounds before scanning.
+    pub async fn publish_initial_table_with_row_key_split_plan(
+        &mut self,
+        table: &ResolvedExportTable,
+        table_object_key: impl Into<String>,
+        plan: &PackedExportTableSplitPlan,
+    ) -> Result<IcebergMetadataFileFacts> {
+        self.publish_initial_table_by_shard_with_row_key_split_plan(
+            table,
+            table_object_key.into(),
+            plan,
+        )
+        .await
+    }
+
     /// Publish one resolved table under a warehouse/object-key prefix.
     pub async fn publish_initial_table_under(
         &mut self,
@@ -513,6 +536,22 @@ impl PackedExportContext {
         self.publish_initial_table(
             table,
             table.table_object_key_under(warehouse_root_object_key)?,
+        )
+        .await
+    }
+
+    /// Publish one table under a warehouse/object-key prefix using a previously
+    /// derived row-key split plan.
+    pub async fn publish_initial_table_under_with_row_key_split_plan(
+        &mut self,
+        table: &ResolvedExportTable,
+        warehouse_root_object_key: impl AsRef<str>,
+        plan: &PackedExportTableSplitPlan,
+    ) -> Result<IcebergMetadataFileFacts> {
+        self.publish_initial_table_with_row_key_split_plan(
+            table,
+            table.table_object_key_under(warehouse_root_object_key)?,
+            plan,
         )
         .await
     }

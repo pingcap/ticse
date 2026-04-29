@@ -126,3 +126,6 @@ An opt-in `PackedExportContext` publish mode that first derives a Row-Key Split 
 
 Shard-Interleaved Split Publish
 Row-Key Split Publish 之 scheduling order：先按 shard 聚其 planned ranges，再以 shard round 交错成 scan task list，使 bounded scan workers 起步即覆盖不同 shards，而非同赴 shard 0。
+
+Reusable Row-Key Split Plan
+已由 `PackedExportContext::plan_table_row_key_splits` 取成之 in-memory range map，后续 publish 可复用之而不在 publish call 内重扫 visible row keys；其 ranges 仍须由同一 packed snapshot、同一 table 而来。

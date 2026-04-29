@@ -752,6 +752,7 @@ struct PlaygroundTpccTableExportReport {
     metadata_location: String,
     data_file_timings: Vec<PackedExportDataFileTiming>,
     row_key_split_plan: Option<PackedExportRowKeySplitPublishReport>,
+    reused_split_plan_setup_elapsed: Option<Duration>,
 }
 
 fn expected_tpcc_business_table_names() -> std::collections::BTreeSet<String> {
@@ -797,6 +798,12 @@ fn playground_publish_split_target_rows() -> Option<usize> {
         .map(|value| value.parse::<usize>().unwrap())
 }
 
+fn playground_reuse_split_plan_target_rows() -> Option<usize> {
+    env::var("PACKED_TO_ICEBERG_PLAYGROUND_REUSE_SPLIT_PLAN_TARGET_ROWS")
+        .ok()
+        .map(|value| value.parse::<usize>().unwrap())
+}
+
 fn resolve_real_tpcc_business_table(
     ctx: &mut PackedExportContext,
     dbs: &[DbInfo],
@@ -817,12 +824,38 @@ fn publish_playground_tpcc_table(
     table: &ResolvedExportTable,
     warehouse_root: &str,
 ) -> PlaygroundTpccTableExportReport {
-    if let Some(target_rows) = playground_publish_split_target_rows() {
+    let publish_split_target_rows = playground_publish_split_target_rows();
+    let reuse_split_plan_target_rows = playground_reuse_split_plan_target_rows();
+    assert!(
+        publish_split_target_rows.is_none() || reuse_split_plan_target_rows.is_none(),
+        "set either publish split planning or reused split plan playground mode, not both"
+    );
+    if let Some(target_rows) = publish_split_target_rows {
         ctx.enable_publish_row_key_splits(target_rows).unwrap();
     }
     let range = TableRowKeyRange::new(ctx.keyspace_id(), table.table_info.id);
     let shard_count = ctx.shard_count(&range);
     let table_name = format!("{}.{}", table.database_name, table.table_info.name.o);
+    let reusable_split_plan = reuse_split_plan_target_rows.map(|target_rows| {
+        let started = Instant::now();
+        let plan = dfs
+            .get_runtime()
+            .block_on(ctx.plan_table_row_key_splits(table, target_rows))
+            .unwrap();
+        let elapsed = started.elapsed();
+        eprintln!(
+            "Playground reusable_split_plan table={} ranges={} rows={} target_rows={} setup_elapsed_seconds={:.3}",
+            table_name,
+            plan.ranges.len(),
+            plan.row_count,
+            plan.target_rows_per_range,
+            elapsed.as_secs_f64(),
+        );
+        (plan, elapsed)
+    });
+    let reused_split_plan_setup_elapsed = reusable_split_plan
+        .as_ref()
+        .map(|(_, setup_elapsed)| *setup_elapsed);
     let started = Instant::now();
     ctx.set_publish_progress_observer({
         let table_name = table_name.clone();
@@ -841,10 +874,19 @@ fn publish_playground_tpcc_table(
             );
         }
     });
-    let facts = dfs
-        .get_runtime()
-        .block_on(ctx.publish_initial_table_under(table, warehouse_root))
-        .unwrap();
+    let facts = if let Some((plan, _)) = &reusable_split_plan {
+        dfs.get_runtime()
+            .block_on(ctx.publish_initial_table_under_with_row_key_split_plan(
+                table,
+                warehouse_root,
+                plan,
+            ))
+            .unwrap()
+    } else {
+        dfs.get_runtime()
+            .block_on(ctx.publish_initial_table_under(table, warehouse_root))
+            .unwrap()
+    };
     ctx.clear_publish_progress_observer();
     let publish_report = ctx.last_publish_report().cloned().unwrap_or_default();
     let data_file_timings = publish_report.data_files;
@@ -891,6 +933,7 @@ fn publish_playground_tpcc_table(
         metadata_location,
         data_file_timings,
         row_key_split_plan,
+        reused_split_plan_setup_elapsed,
     }
 }
 
@@ -1030,6 +1073,14 @@ fn print_playground_tpcc_table_report(report: &PlaygroundTpccTableExportReport) 
         dfs_write_seconds,
         report.metadata_location,
     );
+    if let Some(setup_elapsed) = report.reused_split_plan_setup_elapsed {
+        eprintln!(
+            "Playground reused_split_plan_setup table={} setup_elapsed_seconds={:.3} publish_plus_setup_seconds={:.3}",
+            report.table_name,
+            setup_elapsed.as_secs_f64(),
+            (setup_elapsed + report.elapsed).as_secs_f64(),
+        );
+    }
     if let Some(plan) = &report.row_key_split_plan {
         eprintln!(
             "Playground split_publish table={} split_ranges={} split_rows={} split_target_rows={} split_plan_elapsed_seconds={:.3}",
@@ -1848,7 +1899,7 @@ fn playground_plan_table_row_key_splits_from_snapshot() {
     fixture.ctx.enable_publish_row_key_splits(2).unwrap();
     let facts = fixture.publish_orders_under("warehouse/split-plan");
     let published = StoredPublishedIcebergTable::load(fixture.object_dfs.as_ref(), facts);
-    let publish_report = fixture.ctx.last_publish_report().unwrap();
+    let publish_report = fixture.ctx.last_publish_report().cloned().unwrap();
 
     published.assert_manifest_record_counts(&[2, 2, 1]);
     assert_eq!(
@@ -1864,6 +1915,25 @@ fn playground_plan_table_row_key_splits_from_snapshot() {
     assert_eq!(publish_plan.range_count, 3);
     assert_eq!(publish_plan.row_count, 5);
     assert_eq!(publish_plan.target_rows_per_range, 2);
+
+    let reused_facts = block_on(
+        fixture
+            .ctx
+            .publish_initial_table_under_with_row_key_split_plan(
+                &table,
+                "warehouse/reused-split-plan",
+                &plan,
+            ),
+    )
+    .unwrap();
+    let reused_published =
+        StoredPublishedIcebergTable::load(fixture.object_dfs.as_ref(), reused_facts);
+    let reused_report = fixture.ctx.last_publish_report().unwrap();
+    reused_published.assert_manifest_record_counts(&[2, 2, 1]);
+    assert_eq!(
+        reused_report.row_key_split_plan.as_ref().unwrap().elapsed,
+        Duration::ZERO
+    );
 }
 
 #[test]
