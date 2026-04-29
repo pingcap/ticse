@@ -47,31 +47,179 @@ fn unsupported_global_regex_option_error(function_name: &str) -> Error {
     ))
 }
 
-fn normalize_pg_regex_inline_flags(
-    flags: &str,
-    allow_global: bool,
-    function_name: &str,
-) -> Result<String> {
-    let mut case_insensitive = false;
-    let mut ignore_whitespace = false;
-    for flag in flags.chars() {
-        match flag {
-            'i' => case_insensitive = true,
-            'x' => ignore_whitespace = true,
-            'g' if allow_global => {}
-            'g' => return Err(unsupported_global_regex_option_error(function_name)),
-            _ => return Err(invalid_regex_option_error(flag)),
+fn apply_pg_newline_mode_flag(
+    flag: char,
+    multiline: &mut bool,
+    dot_matches_new_line: &mut bool,
+) -> bool {
+    match flag {
+        'm' | 'n' => {
+            *multiline = true;
+            *dot_matches_new_line = false;
+            true
         }
+        'p' => {
+            *multiline = false;
+            *dot_matches_new_line = false;
+            true
+        }
+        'w' => {
+            *multiline = true;
+            *dot_matches_new_line = true;
+            true
+        }
+        's' => {
+            *multiline = false;
+            *dot_matches_new_line = true;
+            true
+        }
+        _ => false,
     }
+}
 
+fn build_pg_regex_inline_flags(
+    case_insensitive: bool,
+    multiline: bool,
+    dot_matches_new_line: bool,
+    ignore_whitespace: bool,
+) -> String {
     let mut inline_flags = String::new();
     if case_insensitive {
         inline_flags.push('i');
     }
+    if multiline {
+        inline_flags.push('m');
+    }
+    if dot_matches_new_line {
+        inline_flags.push('s');
+    }
     if ignore_whitespace {
         inline_flags.push('x');
     }
-    Ok(inline_flags)
+    inline_flags
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct RegexpFlags {
+    global: bool,
+    case_insensitive: bool,
+    multiline: bool,
+    dot_matches_new_line: bool,
+    ignore_whitespace: bool,
+    literal_pattern: bool,
+}
+
+fn parse_regexp_pattern_flags(
+    flags: &str,
+    function_name: &str,
+    reject_global: bool,
+) -> Result<RegexpFlags> {
+    let mut parsed = RegexpFlags {
+        dot_matches_new_line: true,
+        ..RegexpFlags::default()
+    };
+
+    for flag in flags.chars() {
+        match flag {
+            'c' => parsed.case_insensitive = false,
+            'g' if reject_global => {
+                return Err(unsupported_global_regex_option_error(function_name));
+            }
+            'g' => parsed.global = true,
+            'i' => parsed.case_insensitive = true,
+            'q' => parsed.literal_pattern = true,
+            't' => {}
+            'x' => parsed.ignore_whitespace = true,
+            flag if apply_pg_newline_mode_flag(
+                flag,
+                &mut parsed.multiline,
+                &mut parsed.dot_matches_new_line,
+            ) => {}
+            _ => return Err(invalid_regex_option_error(flag)),
+        }
+    }
+
+    Ok(parsed)
+}
+
+fn build_pg_regex_pattern(pattern: &str, flags: RegexpFlags) -> String {
+    let pattern = if flags.literal_pattern {
+        regex::escape(pattern)
+    } else {
+        pattern.to_owned()
+    };
+    let inline_flags = build_pg_regex_inline_flags(
+        flags.case_insensitive,
+        flags.multiline,
+        flags.dot_matches_new_line,
+        flags.ignore_whitespace,
+    );
+    if inline_flags.is_empty() {
+        pattern
+    } else {
+        format!("(?{inline_flags}){pattern}")
+    }
+}
+
+fn expand_pg_regexp_replacement(replacement: &str, captures: &regex::Captures<'_>) -> String {
+    let mut expanded = String::with_capacity(replacement.len());
+    let mut chars = replacement.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\\' => match chars.next() {
+                Some('&') => {
+                    if let Some(matched) = captures.get(0) {
+                        expanded.push_str(matched.as_str());
+                    }
+                }
+                Some(digit @ '0'..='9') => {
+                    if let Some(group) = captures.get(digit.to_digit(10).unwrap() as usize) {
+                        expanded.push_str(group.as_str());
+                    }
+                }
+                Some('\\') => expanded.push('\\'),
+                Some(other) => expanded.push(other),
+                None => expanded.push('\\'),
+            },
+            other => expanded.push(other),
+        }
+    }
+
+    expanded
+}
+
+fn apply_pg_regexp_replace(
+    regex: &regex::Regex,
+    source: &str,
+    replacement: &str,
+    global: bool,
+) -> String {
+    if !global {
+        if let Some(captures) = regex.captures(source) {
+            if let Some(matched) = captures.get(0) {
+                let mut out = String::with_capacity(source.len() + replacement.len());
+                out.push_str(&source[..matched.start()]);
+                out.push_str(&expand_pg_regexp_replacement(replacement, &captures));
+                out.push_str(&source[matched.end()..]);
+                return out;
+            }
+        }
+        return source.to_owned();
+    }
+
+    let mut out = String::with_capacity(source.len() + replacement.len());
+    let mut last_end = 0;
+    for captures in regex.captures_iter(source) {
+        let Some(matched) = captures.get(0) else {
+            continue;
+        };
+        out.push_str(&source[last_end..matched.start()]);
+        out.push_str(&expand_pg_regexp_replacement(replacement, &captures));
+        last_end = matched.end();
+    }
+    out.push_str(&source[last_end..]);
+    out
 }
 
 pub(in super::super) fn regex_arg_text(value: StoredValue) -> Result<Option<String>> {
@@ -82,19 +230,15 @@ pub(in super::super) fn regex_arg_text(value: StoredValue) -> Result<Option<Stri
     }
 }
 
-pub(in super::super) fn build_db9_regex(
+fn build_db9_regex(
     pattern: String,
     flags: &str,
-    allow_global: bool,
+    reject_global: bool,
     function_name: &str,
-) -> Result<::regex::Regex> {
-    let inline_flags = normalize_pg_regex_inline_flags(flags, allow_global, function_name)?;
-    let pattern = if inline_flags.is_empty() {
-        pattern
-    } else {
-        format!("(?{inline_flags}){pattern}")
-    };
-    get_or_compile_db9_regex(&pattern)
+) -> Result<(::regex::Regex, RegexpFlags)> {
+    let parsed_flags = parse_regexp_pattern_flags(flags, function_name, reject_global)?;
+    let pattern = build_pg_regex_pattern(&pattern, parsed_flags);
+    get_or_compile_db9_regex(&pattern).map(|regex| (regex, parsed_flags))
 }
 
 pub(in super::super) fn eval_regex_predicate_function(
@@ -119,7 +263,7 @@ pub(in super::super) fn eval_regex_predicate_function(
         return Ok(StoredValue::Null);
     };
     let flags = if case_insensitive { "i" } else { "" };
-    let regex = build_db9_regex(pattern, flags, false, function_name)?;
+    let (regex, _) = build_db9_regex(pattern, flags, true, function_name)?;
     let matched = regex.is_match(&source);
     Ok(StoredValue::Boolean(if negate {
         !matched
@@ -158,14 +302,8 @@ pub(in super::super) fn eval_regexp_replace_function(
         Some(other) => stored_value_to_string(&other)?,
         None => String::new(),
     };
-    let regex = build_db9_regex(pattern, &flags, true, function_name)?;
-    let result = if flags.contains('g') {
-        regex
-            .replace_all(&source, replacement.as_str())
-            .into_owned()
-    } else {
-        regex.replace(&source, replacement.as_str()).into_owned()
-    };
+    let (regex, parsed_flags) = build_db9_regex(pattern, &flags, false, function_name)?;
+    let result = apply_pg_regexp_replace(&regex, &source, &replacement, parsed_flags.global);
     Ok(StoredValue::Text(result))
 }
 
@@ -194,7 +332,7 @@ pub(in super::super) fn eval_regexp_matches_function(
         Some(other) => stored_value_to_string(&other)?,
         None => String::new(),
     };
-    let regex = build_db9_regex(pattern, &flags, true, function_name)?;
+    let (regex, _) = build_db9_regex(pattern, &flags, true, function_name)?;
     let Some(captures) = regex.captures(&source) else {
         return Ok(StoredValue::Null);
     };
@@ -245,7 +383,7 @@ pub(in super::super) fn eval_regexp_split_to_array_function(
         Some(other) => stored_value_to_string(&other)?,
         None => String::new(),
     };
-    let regex = build_db9_regex(pattern, &flags, false, function_name)?;
+    let (regex, _) = build_db9_regex(pattern, &flags, true, function_name)?;
     let mut parts: Vec<String> = regex.split(&source).map(|part| part.to_owned()).collect();
 
     // PostgreSQL suppresses boundary empties from zero-width matches at the
@@ -327,6 +465,114 @@ mod tests {
             .unwrap_err()
             .to_string(),
             "invalid regular expression: brackets [] not balanced"
+        );
+    }
+
+    #[test]
+    fn regexp_replace_uses_pg_backref_replacement_syntax() {
+        assert_eq!(
+            eval_regexp_replace_function(
+                "regexp_replace",
+                vec![
+                    StoredValue::Text("foobarbaz".to_owned()),
+                    StoredValue::Text("b(..)".to_owned()),
+                    StoredValue::Text("X\\1Y".to_owned()),
+                    StoredValue::Text("g".to_owned()),
+                ],
+            )
+            .unwrap(),
+            StoredValue::Text("fooXarYXazY".to_owned())
+        );
+        assert_eq!(
+            eval_regexp_replace_function(
+                "regexp_replace",
+                vec![
+                    StoredValue::Text("bar".to_owned()),
+                    StoredValue::Text("bar".to_owned()),
+                    StoredValue::Text("<\\&>".to_owned()),
+                ],
+            )
+            .unwrap(),
+            StoredValue::Text("<bar>".to_owned())
+        );
+        assert_eq!(
+            eval_regexp_replace_function(
+                "regexp_replace",
+                vec![
+                    StoredValue::Text("bar".to_owned()),
+                    StoredValue::Text("(bar)".to_owned()),
+                    StoredValue::Text("$1".to_owned()),
+                ],
+            )
+            .unwrap(),
+            StoredValue::Text("$1".to_owned())
+        );
+        assert_eq!(
+            eval_regexp_replace_function(
+                "regexp_replace",
+                vec![
+                    StoredValue::Text("abc".to_owned()),
+                    StoredValue::Text("(a)(b)".to_owned()),
+                    StoredValue::Text("\\10".to_owned()),
+                ],
+            )
+            .unwrap(),
+            StoredValue::Text("a0c".to_owned())
+        );
+    }
+
+    #[test]
+    fn regexp_functions_support_pg_flags_and_reject_global_matches() {
+        assert_eq!(
+            eval_regexp_replace_function(
+                "regexp_replace",
+                vec![
+                    StoredValue::Text("a\nb".to_owned()),
+                    StoredValue::Text("a.b".to_owned()),
+                    StoredValue::Text("X".to_owned()),
+                ],
+            )
+            .unwrap(),
+            StoredValue::Text("X".to_owned())
+        );
+        assert_eq!(
+            eval_regexp_replace_function(
+                "regexp_replace",
+                vec![
+                    StoredValue::Text("a\nb".to_owned()),
+                    StoredValue::Text(".".to_owned()),
+                    StoredValue::Text("X".to_owned()),
+                    StoredValue::Text("gp".to_owned()),
+                ],
+            )
+            .unwrap(),
+            StoredValue::Text("X\nX".to_owned())
+        );
+        assert_eq!(
+            eval_regexp_replace_function(
+                "regexp_replace",
+                vec![
+                    StoredValue::Text("a.c".to_owned()),
+                    StoredValue::Text("a.c".to_owned()),
+                    StoredValue::Text("X".to_owned()),
+                    StoredValue::Text("q".to_owned()),
+                ],
+            )
+            .unwrap(),
+            StoredValue::Text("X".to_owned())
+        );
+        assert_eq!(
+            eval_regexp_matches_function(
+                "regexp_matches",
+                vec![
+                    StoredValue::Text("a1 a2".to_owned()),
+                    StoredValue::Text("(a\\d)".to_owned()),
+                    StoredValue::Text("g".to_owned()),
+                ],
+            )
+            .unwrap_err()
+            .to_string(),
+            "regexp_matches() does not support the \"global\" option"
         );
     }
 

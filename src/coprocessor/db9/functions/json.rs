@@ -297,6 +297,11 @@ pub(in super::super) fn jsonb_contains(
                     .any(|container_elem| jsonb_contains(container_elem, containee_elem))
             })
         }
+        (serde_json::Value::Array(container_arr), containee) if !containee.is_object() => {
+            container_arr
+                .iter()
+                .any(|container_elem| jsonb_contains(container_elem, containee))
+        }
         _ => jsonb_scalar_eq(container, containee),
     }
 }
@@ -410,32 +415,96 @@ pub(in super::super) fn json_float_equals_u64(value: f64, int_value: u64) -> boo
     (value as u64) == int_value
 }
 
-pub(in super::super) fn parse_pg_text_array_literal(value: &str) -> Result<Vec<String>> {
+pub(in super::super) fn parse_pg_text_array_literal(value: &str) -> Result<Vec<Option<String>>> {
     let trimmed = value.trim();
     if trimmed.starts_with('{') && trimmed.ends_with('}') && trimmed.len() >= 2 {
         let inner = &trimmed[1..trimmed.len() - 1];
         if inner.is_empty() {
             return Ok(Vec::new());
         }
-        return Ok(inner
-            .split(',')
-            .map(|part| part.trim().trim_matches('"').to_owned())
-            .collect());
+        let mut out = Vec::new();
+        let mut current = String::new();
+        let mut in_quotes = false;
+        let mut escape_next = false;
+        let mut quoted = false;
+
+        for ch in inner.chars() {
+            if escape_next {
+                current.push(ch);
+                escape_next = false;
+                continue;
+            }
+
+            if in_quotes {
+                match ch {
+                    '\\' => escape_next = true,
+                    '"' => in_quotes = false,
+                    other => current.push(other),
+                }
+                continue;
+            }
+
+            match ch {
+                ',' => {
+                    out.push(parse_pg_text_array_element(&current, quoted));
+                    current.clear();
+                    quoted = false;
+                }
+                '"' if current.trim().is_empty() && !quoted => {
+                    current.clear();
+                    in_quotes = true;
+                    quoted = true;
+                }
+                '\\' => escape_next = true,
+                whitespace if quoted && whitespace.is_whitespace() => {}
+                other => {
+                    current.push(other);
+                }
+            }
+        }
+
+        if escape_next || in_quotes {
+            return Err(Error::Other("invalid text[] path literal".to_owned()));
+        }
+
+        out.push(parse_pg_text_array_element(&current, quoted));
+        return Ok(out);
     }
-    Ok(vec![trimmed.to_owned()])
+    Ok(vec![Some(trimmed.to_owned())])
 }
 
-pub(in super::super) fn json_path_from_stored_value(path: &StoredValue) -> Result<Vec<String>> {
+fn parse_pg_text_array_element(value: &str, quoted: bool) -> Option<String> {
+    if quoted {
+        Some(value.to_owned())
+    } else {
+        let trimmed = value.trim();
+        if trimmed.eq_ignore_ascii_case("NULL") {
+            None
+        } else {
+            Some(trimmed.to_owned())
+        }
+    }
+}
+
+pub(in super::super) fn json_path_from_stored_value(
+    path: &StoredValue,
+) -> Result<Option<Vec<String>>> {
     match path {
-        StoredValue::Array(values) => values
-            .iter()
-            .map(|value| match value {
-                StoredValue::Text(value) => Ok(value.clone()),
-                other => stored_value_to_string(other),
-            })
-            .collect(),
-        StoredValue::Text(value) => parse_pg_text_array_literal(value),
-        StoredValue::Null => Ok(Vec::new()),
+        StoredValue::Array(values) => {
+            let mut out = Vec::with_capacity(values.len());
+            for value in values {
+                match value {
+                    StoredValue::Null => return Ok(None),
+                    StoredValue::Text(value) => out.push(value.clone()),
+                    other => out.push(stored_value_to_string(other)?),
+                }
+            }
+            Ok(Some(out))
+        }
+        StoredValue::Text(value) => {
+            parse_pg_text_array_literal(value).map(|parts| parts.into_iter().collect())
+        }
+        StoredValue::Null => Ok(None),
         other => Err(Error::Other(format!(
             "DB9 JSON path must be text[] or array literal, got {}",
             other.kind_name()
@@ -571,7 +640,9 @@ pub(in super::super) fn eval_json_access_function(
         InternalJsonAccessOp::HashArrow
         | InternalJsonAccessOp::HashLongArrow
         | InternalJsonAccessOp::HashMinus => {
-            let path = json_path_from_stored_value(&right)?;
+            let Some(path) = json_path_from_stored_value(&right)? else {
+                return Ok(StoredValue::Null);
+            };
             match operator {
                 InternalJsonAccessOp::HashArrow => Ok(match json_get_path(&json_value, &path) {
                     Some(value) => {
@@ -1337,6 +1408,7 @@ pub(in super::super) fn eval_jsonb_set_function(
         }
     };
     let path = match iter.next() {
+        Some(StoredValue::Null) => return Ok(StoredValue::Null),
         Some(StoredValue::Array(values)) => values,
         Some(StoredValue::Text(value)) => parse_jsonb_set_text_path(&value)?,
         Some(other) => {
@@ -1362,7 +1434,7 @@ pub(in super::super) fn eval_jsonb_set_function(
         Some(StoredValue::Int32(value)) => serde_json::Value::Number(value.into()),
         Some(StoredValue::Int64(value)) => serde_json::Value::Number(value.into()),
         Some(StoredValue::Boolean(value)) => serde_json::Value::Bool(value),
-        Some(StoredValue::Null) => serde_json::Value::Null,
+        Some(StoredValue::Null) => return Ok(StoredValue::Null),
         Some(other) => serde_json::Value::String(stored_value_to_string(&other)?),
         None => {
             return Err(Error::Other(format!(
@@ -1373,6 +1445,7 @@ pub(in super::super) fn eval_jsonb_set_function(
     };
     let create_missing = match iter.next() {
         Some(StoredValue::Boolean(value)) => value,
+        Some(StoredValue::Null) => return Ok(StoredValue::Null),
         Some(_) | None => true,
     };
 
