@@ -170,6 +170,16 @@ fn encode_row_v2_for_test(columns: Vec<RowV2Column>) -> Vec<u8> {
     value
 }
 
+fn encode_row_v1_for_test(row: Vec<Datum>, col_ids: &[i64]) -> Vec<u8> {
+    encode_row(&mut EvalContext::default(), row, col_ids).unwrap()
+}
+
+fn visible_test_row_key(handle: i64) -> Vec<u8> {
+    let mut key = ApiV2::get_keyspace_prefix_by_id(KEYSPACE_ID);
+    append_row_key(&mut key, 42, handle).unwrap();
+    key
+}
+
 fn test_db(id: i64, name: &str, tables: Vec<TableInfo>) -> DbInfo {
     DbInfo {
         id,
@@ -2465,6 +2475,52 @@ fn decode_row_reconstructs_row_format_v2_values() {
             Datum::Null,
         ]
     );
+}
+
+fn row_append_rollback_test_table() -> TableInfo {
+    TableInfo {
+        pk_is_handle: true,
+        ..test_table(vec![
+            test_column(
+                1,
+                0,
+                "id",
+                FieldTypeTp::LongLong,
+                FieldTypeFlag::PRIMARY_KEY.bits(),
+            ),
+            test_column(2, 1, "name", FieldTypeTp::VarChar, 0),
+            test_column(3, 2, "unsupported", FieldTypeTp::Enum, 0),
+        ])
+    }
+}
+
+#[test]
+fn direct_row_append_rolls_back_partial_values_on_decode_error() {
+    let table = row_append_rollback_test_table();
+    let row_schema = ExportRowSchema::new(&table).unwrap();
+    let mut columns = ExportColumns::from_schema_with_capacity(&row_schema, 2);
+    let mut row_decoder = row_schema.into_decoder();
+
+    columns
+        .push_visible_key_value_with_decoder(
+            &mut row_decoder,
+            &visible_test_row_key(1),
+            &encode_row_v1_for_test(vec![Datum::Bytes(b"ok".to_vec())], &[2]),
+        )
+        .unwrap();
+
+    let bad_row =
+        encode_row_v1_for_test(vec![Datum::Bytes(b"bad".to_vec()), Datum::I64(1)], &[2, 3]);
+    columns
+        .push_visible_key_value_with_decoder(&mut row_decoder, &visible_test_row_key(2), &bad_row)
+        .unwrap_err();
+
+    assert_eq!(columns.columns[0].values, vec![Datum::I64(1)]);
+    assert_eq!(
+        columns.columns[1].values,
+        vec![Datum::Bytes(b"ok".to_vec())]
+    );
+    assert_eq!(columns.columns[2].values, vec![Datum::Null]);
 }
 
 #[test]

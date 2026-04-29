@@ -173,4 +173,7 @@ Row-Format-V2 Row Value Source
 A private decode path that parses a borrowed row-format-v2 value as `RowSlice` and materializes only the row-value columns named by `Column Source Plan`; row-format-v1 still uses `RowColsDict`.
 
 Column Append Push Bucket
-A release-profile playground timing bucket around moving decoded `Datum` values from the per-row vector into `ExportColumns` column vectors. It separates the column-vector push loop from row shape validation and profile wrapper overhead.
+A release-profile playground timing bucket that used to measure moving decoded `Datum` values from the per-row vector into `ExportColumns` column vectors. After Direct Column Append, that per-row handoff no longer exists in the profiled path, so the bucket reports zero and the remaining direct column-vector push cost is included in column materialization.
+
+Direct Column Append
+A private row decode path where `ExportRowDecoder` materializes each column value and pushes it straight into `ExportColumns`. If a later column decode fails, the columns already pushed for that row are popped before the error returns, so a failed row leaves no partial values behind.

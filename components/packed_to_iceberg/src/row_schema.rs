@@ -20,7 +20,7 @@ use tidb_query_datatype::{
 };
 use tikv_util::codec::BytesSlice;
 
-use crate::{ErrorKind, Result};
+use crate::{ErrorKind, Result, export::ExportColumns};
 
 /// Decode TiDB record KV pairs into ordered column values for export.
 #[derive(Clone)]
@@ -135,26 +135,33 @@ impl ExportRowDecoder {
         &self.schema
     }
 
-    pub(crate) fn decode_record_key_value(
+    pub(crate) fn append_record_key_value_to_columns(
         &mut self,
         key: &[u8],
         value: &[u8],
-    ) -> Result<Vec<Datum>> {
-        self.schema
-            .decode_record_key_value_with_scratch(key, value, &mut self.scratch)
+        columns: &mut ExportColumns,
+    ) -> Result<()> {
+        self.schema.append_record_key_value_to_columns_with_scratch(
+            key,
+            value,
+            &mut self.scratch,
+            columns,
+        )
     }
 
     #[cfg(test)]
-    pub(crate) fn decode_record_key_value_for_playground_profile(
+    pub(crate) fn append_record_key_value_to_columns_for_playground_profile(
         &mut self,
         key: &[u8],
         value: &[u8],
+        columns: &mut ExportColumns,
         profile: &mut PlaygroundScanDecodeProfile,
-    ) -> Result<Vec<Datum>> {
+    ) -> Result<()> {
         self.schema
-            .decode_record_key_value_for_playground_profile_with_scratch(
+            .append_record_key_value_to_columns_for_playground_profile_with_scratch(
                 key,
                 value,
+                columns,
                 profile,
                 &mut self.scratch,
             )
@@ -343,25 +350,48 @@ impl ExportRowSchema {
         })?;
         let row = self.row_value_source(value)?;
         self.decode_common_handle_columns(key, scratch)?;
-        let int_handle = if self.pk_handle_column_id.is_some() {
-            Some(decode_int_handle(key).map_err(|e| {
-                ErrorKind::RawMessage(format_args!("failed to decode int handle: {e}").to_string())
-            })?)
-        } else {
-            None
-        };
+        let int_handle = self.decode_int_handle_if_needed(key)?;
 
         self.materialize_decoded_row(row, scratch, int_handle)
     }
 
-    #[cfg(test)]
-    fn decode_record_key_value_for_playground_profile_with_scratch(
+    fn append_record_key_value_to_columns_with_scratch(
         &self,
         key: &[u8],
         value: &[u8],
+        scratch: &mut RowDecodeScratch,
+        columns: &mut ExportColumns,
+    ) -> Result<()> {
+        scratch.prepare_next_row();
+        check_record_key(key).map_err(|e| {
+            ErrorKind::RawMessage(format_args!("record key expected: {e}").to_string())
+        })?;
+        let row = self.row_value_source(value)?;
+        self.decode_common_handle_columns(key, scratch)?;
+        let int_handle = self.decode_int_handle_if_needed(key)?;
+
+        self.append_decoded_row(row, scratch, int_handle, columns)
+    }
+
+    fn decode_int_handle_if_needed(&self, key: &[u8]) -> Result<Option<i64>> {
+        if self.pk_handle_column_id.is_none() {
+            return Ok(None);
+        }
+        decode_int_handle(key).map(Some).map_err(|e| {
+            ErrorKind::RawMessage(format_args!("failed to decode int handle: {e}").to_string())
+                .into()
+        })
+    }
+
+    #[cfg(test)]
+    fn append_record_key_value_to_columns_for_playground_profile_with_scratch(
+        &self,
+        key: &[u8],
+        value: &[u8],
+        columns: &mut ExportColumns,
         profile: &mut PlaygroundScanDecodeProfile,
         scratch: &mut RowDecodeScratch,
-    ) -> Result<Vec<Datum>> {
+    ) -> Result<()> {
         scratch.prepare_next_row();
         let record_key_started = Instant::now();
         check_record_key(key).map_err(|e| {
@@ -382,16 +412,10 @@ impl ExportRowSchema {
         profile.common_handle_decode_elapsed += common_handle_started.elapsed();
 
         let int_handle_started = Instant::now();
-        let int_handle = if self.pk_handle_column_id.is_some() {
-            Some(decode_int_handle(key).map_err(|e| {
-                ErrorKind::RawMessage(format_args!("failed to decode int handle: {e}").to_string())
-            })?)
-        } else {
-            None
-        };
+        let int_handle = self.decode_int_handle_if_needed(key)?;
         profile.int_handle_decode_elapsed += int_handle_started.elapsed();
 
-        self.materialize_decoded_row_for_playground_profile(row, scratch, int_handle, profile)
+        self.append_decoded_row_for_playground_profile(row, scratch, int_handle, columns, profile)
     }
 
     fn row_value_source<'a>(&self, value: &'a [u8]) -> Result<RowValueSource<'a>> {
@@ -420,6 +444,44 @@ impl ExportRowSchema {
             decoded.push(self.materialize_column_source(&row, scratch, int_handle, source)?);
         }
         Ok(decoded)
+    }
+
+    fn append_decoded_row(
+        &self,
+        row: RowValueSource<'_>,
+        scratch: &mut RowDecodeScratch,
+        int_handle: Option<i64>,
+        columns: &mut ExportColumns,
+    ) -> Result<()> {
+        self.validate_export_columns_shape(columns)?;
+        let mut appended_columns = 0;
+        let result = (|| {
+            for (destination_index, source) in self.column_sources.iter().enumerate() {
+                let datum = self.materialize_column_source(&row, scratch, int_handle, source)?;
+                columns.columns[destination_index].values.push(datum);
+                appended_columns += 1;
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            rollback_appended_columns(columns, appended_columns);
+        }
+        result
+    }
+
+    fn validate_export_columns_shape(&self, columns: &ExportColumns) -> Result<()> {
+        if columns.columns.len() != self.column_sources.len() {
+            return Err(ErrorKind::RawMessage(
+                format_args!(
+                    "decoded row has {} values but export batch has {} columns",
+                    self.column_sources.len(),
+                    columns.columns.len()
+                )
+                .to_string(),
+            )
+            .into());
+        }
+        Ok(())
     }
 
     #[inline]
@@ -596,22 +658,38 @@ impl ExportRowSchema {
     }
 
     #[cfg(test)]
-    fn materialize_decoded_row_for_playground_profile(
+    fn append_decoded_row_for_playground_profile(
         &self,
         row: RowValueSource<'_>,
         scratch: &mut RowDecodeScratch,
         int_handle: Option<i64>,
+        columns: &mut ExportColumns,
         profile: &mut PlaygroundScanDecodeProfile,
-    ) -> Result<Vec<Datum>> {
+    ) -> Result<()> {
+        let shape_check_started = Instant::now();
+        let shape_result = self.validate_export_columns_shape(columns);
+        let shape_check_elapsed = shape_check_started.elapsed();
+        profile.column_append_shape_check_elapsed += shape_check_elapsed;
+        profile.column_append_elapsed += shape_check_elapsed;
+        shape_result?;
+
+        let mut appended_columns = 0;
         let materialize_started = Instant::now();
-        let mut decoded = Vec::with_capacity(self.column_sources.len());
-        for source in &self.column_sources {
-            decoded.push(self.materialize_column_source_for_playground_profile(
-                &row, scratch, int_handle, source, profile,
-            )?);
-        }
+        let result = (|| {
+            for (destination_index, source) in self.column_sources.iter().enumerate() {
+                let datum = self.materialize_column_source_for_playground_profile(
+                    &row, scratch, int_handle, source, profile,
+                )?;
+                columns.columns[destination_index].values.push(datum);
+                appended_columns += 1;
+            }
+            Ok(())
+        })();
         profile.column_materialize_elapsed += materialize_started.elapsed();
-        Ok(decoded)
+        if result.is_err() {
+            rollback_appended_columns(columns, appended_columns);
+        }
+        result
     }
 
     #[cfg(test)]
@@ -717,6 +795,12 @@ impl ExportRowSchema {
             handle = remaining;
         }
         Ok(())
+    }
+}
+
+fn rollback_appended_columns(columns: &mut ExportColumns, appended_columns: usize) {
+    for column in columns.columns.iter_mut().take(appended_columns) {
+        column.values.pop();
     }
 }
 
