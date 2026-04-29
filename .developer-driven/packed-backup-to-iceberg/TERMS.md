@@ -167,7 +167,10 @@ Column Source Plan
 A crate-internal `ExportRowSchema` map from each visible export column to the place where that row value comes from: integer handle, common-handle datum index, or row-value column id plus TiPB column index. It is built once with the schema so the hot row loop need not rediscover primary-key/common-handle/value-column cases for every output column.
 
 RowColsDict Get Bucket
-A release-profile playground timing bucket around `RowColsDict::get` during row-value column materialization. It separates row-column map lookup cost from TiDB datum decode cost.
+A legacy-named release-profile playground timing bucket printed as `row_cols_dict_get_seconds`. It measures row-value column lookup before TiDB datum decode: `RowColsDict::get` for row-format-v1, and direct `RowSlice` id lookup for row-format-v2.
+
+Row-Format-V2 Row Value Source
+A private decode path that parses a borrowed row-format-v2 value as `RowSlice` and materializes only the row-value columns named by `Column Source Plan`; row-format-v1 still uses `RowColsDict`.
 
 Column Append Push Bucket
 A release-profile playground timing bucket around moving decoded `Datum` values from the per-row vector into `ExportColumns` column vectors. It separates the column-vector push loop from row shape validation and profile wrapper overhead.

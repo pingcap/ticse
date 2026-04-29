@@ -47,7 +47,10 @@ use schema::{
 use tidb_query_datatype::{
     FieldTypeFlag, FieldTypeTp,
     codec::{
-        Datum, datum,
+        Datum,
+        data_type::ScalarValue,
+        datum,
+        row::v2::encoder_for_test::{Column as RowV2Column, RowEncoder as _},
         table::{append_common_handle_row_key, append_row_key, encode_row, encode_row_key},
     },
     expr::EvalContext,
@@ -157,6 +160,14 @@ fn test_table(columns: Vec<ColumnInfo>) -> TableInfo {
         cols: Some(columns),
         ..Default::default()
     }
+}
+
+fn encode_row_v2_for_test(columns: Vec<RowV2Column>) -> Vec<u8> {
+    let mut value = Vec::new();
+    value
+        .write_row(&mut EvalContext::default(), columns)
+        .expect("row-format-v2 test row should encode");
+    value
 }
 
 fn test_db(id: i64, name: &str, tables: Vec<TableInfo>) -> DbInfo {
@@ -2419,6 +2430,40 @@ fn decode_row_reconstructs_pk_handle_column() {
     assert_eq!(
         schema.decode_record_key_value(&key, &value).unwrap(),
         vec![Datum::I64(7), Datum::Bytes(b"alice".to_vec())]
+    );
+}
+
+#[test]
+fn decode_row_reconstructs_row_format_v2_values() {
+    let pk_flag = FieldTypeFlag::PRIMARY_KEY.bits();
+    let table = TableInfo {
+        pk_is_handle: true,
+        ..test_table(vec![
+            test_column(1, 0, "id", FieldTypeTp::LongLong, pk_flag),
+            test_column(2, 1, "name", FieldTypeTp::VarChar, 0),
+            test_column(3, 2, "quantity", FieldTypeTp::LongLong, 0),
+            test_column(4, 3, "note", FieldTypeTp::VarChar, 0),
+            test_column(5, 4, "missing", FieldTypeTp::VarChar, 0),
+        ])
+    };
+    let schema = ExportRowSchema::new(&table).unwrap();
+    let value = encode_row_v2_for_test(vec![
+        RowV2Column::new(2, "alice").with_tp(FieldTypeTp::VarChar),
+        RowV2Column::new(3, 17).with_tp(FieldTypeTp::LongLong),
+        RowV2Column::new(4, ScalarValue::Bytes(None)).with_tp(FieldTypeTp::VarChar),
+    ]);
+    let mut key = Vec::new();
+    append_row_key(&mut key, 42, 7).unwrap();
+
+    assert_eq!(
+        schema.decode_record_key_value(&key, &value).unwrap(),
+        vec![
+            Datum::I64(7),
+            Datum::Bytes(b"alice".to_vec()),
+            Datum::I64(17),
+            Datum::Null,
+            Datum::Null,
+        ]
     );
 }
 

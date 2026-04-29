@@ -10,6 +10,7 @@ use tidb_query_datatype::{
     FieldTypeFlag,
     codec::{
         Datum, datum,
+        row::v2::{CODEC_VERSION as ROW_V2_CODEC_VERSION, RowSlice, V1CompatibleEncoder},
         table::{
             PREFIX_LEN, RowColsDict, check_record_key, cut_row_from_slice, decode_col_value,
             decode_int_handle,
@@ -81,6 +82,7 @@ impl CommonHandleDatums {
 struct RowDecodeScratch {
     eval_ctx: EvalContext,
     common_handle: CommonHandleDatums,
+    v2_datum_buffer: Vec<u8>,
 }
 
 impl RowDecodeScratch {
@@ -88,14 +90,30 @@ impl RowDecodeScratch {
         Self {
             eval_ctx: EvalContext::default(),
             common_handle: CommonHandleDatums::with_capacity(common_handle_capacity),
+            v2_datum_buffer: Vec::new(),
         }
     }
 
     fn prepare_next_row(&mut self) {
         self.common_handle.clear();
+        self.v2_datum_buffer.clear();
         self.eval_ctx.warnings.warning_cnt = 0;
         self.eval_ctx.warnings.warnings.clear();
     }
+}
+
+// Row-format-v2 can be decoded column-by-column from borrowed row bytes;
+// row-format-v1 keeps the owned dictionary path because its slices point into
+// the owned row buffer.
+enum RowValueSource<'a> {
+    V1(RowColsDict),
+    V2(RowSlice<'a>),
+}
+
+#[cfg(test)]
+enum RowValueBytes<'a> {
+    V1(BytesSlice<'a>),
+    V2(&'a [u8]),
 }
 
 /// Stateful row decoder that reuses per-row decode scratch inside one scan.
@@ -323,10 +341,7 @@ impl ExportRowSchema {
         check_record_key(key).map_err(|e| {
             ErrorKind::RawMessage(format_args!("record key expected: {e}").to_string())
         })?;
-        let row = cut_row_from_slice(value, &self.column_id_set, self.tipb_columns.clone())
-            .map_err(|e| {
-                ErrorKind::RawMessage(format_args!("failed to cut row: {e}").to_string())
-            })?;
+        let row = self.row_value_source(value)?;
         self.decode_common_handle_columns(key, scratch)?;
         let int_handle = if self.pk_handle_column_id.is_some() {
             Some(decode_int_handle(key).map_err(|e| {
@@ -356,12 +371,9 @@ impl ExportRowSchema {
 
         let cut_started = Instant::now();
         let setup_started = Instant::now();
-        let tipb_columns = self.tipb_columns.clone();
         profile.row_value_cut_setup_elapsed += setup_started.elapsed();
         let call_started = Instant::now();
-        let row = cut_row_from_slice(value, &self.column_id_set, tipb_columns).map_err(|e| {
-            ErrorKind::RawMessage(format_args!("failed to cut row: {e}").to_string())
-        })?;
+        let row = self.row_value_source(value)?;
         profile.row_value_cut_call_elapsed += call_started.elapsed();
         profile.row_value_cut_elapsed += cut_started.elapsed();
 
@@ -382,9 +394,24 @@ impl ExportRowSchema {
         self.materialize_decoded_row_for_playground_profile(row, scratch, int_handle, profile)
     }
 
+    fn row_value_source<'a>(&self, value: &'a [u8]) -> Result<RowValueSource<'a>> {
+        if value.first() == Some(&ROW_V2_CODEC_VERSION) {
+            return RowSlice::from_bytes(value)
+                .map(RowValueSource::V2)
+                .map_err(|e| {
+                    ErrorKind::RawMessage(format_args!("failed to cut row: {e}").to_string()).into()
+                });
+        }
+        cut_row_from_slice(value, &self.column_id_set, self.tipb_columns.clone())
+            .map(RowValueSource::V1)
+            .map_err(|e| {
+                ErrorKind::RawMessage(format_args!("failed to cut row: {e}").to_string()).into()
+            })
+    }
+
     fn materialize_decoded_row(
         &self,
-        row: RowColsDict,
+        row: RowValueSource<'_>,
         scratch: &mut RowDecodeScratch,
         int_handle: Option<i64>,
     ) -> Result<Vec<Datum>> {
@@ -398,7 +425,7 @@ impl ExportRowSchema {
     #[inline]
     fn materialize_column_source(
         &self,
-        row: &RowColsDict,
+        row: &RowValueSource<'_>,
         scratch: &mut RowDecodeScratch,
         int_handle: Option<i64>,
         source: &ExportColumnSource,
@@ -415,11 +442,72 @@ impl ExportRowSchema {
                 output_index,
                 tipb_index,
                 column_id,
-            } => match row.get(*column_id) {
-                Some(raw) => self.decode_row_value_column(raw, scratch, *output_index, *tipb_index),
+            } => self.materialize_row_value_column(
+                row,
+                scratch,
+                *output_index,
+                *tipb_index,
+                *column_id,
+            ),
+        }
+    }
+
+    #[inline]
+    fn materialize_row_value_column(
+        &self,
+        row: &RowValueSource<'_>,
+        scratch: &mut RowDecodeScratch,
+        output_index: usize,
+        tipb_index: usize,
+        column_id: i64,
+    ) -> Result<Datum> {
+        match row {
+            RowValueSource::V1(row) => match row.get(column_id) {
+                Some(raw) => self.decode_row_value_column(raw, scratch, output_index, tipb_index),
                 None => Ok(Datum::Null),
             },
+            RowValueSource::V2(row) => self.materialize_v2_row_value_column(
+                row,
+                scratch,
+                output_index,
+                tipb_index,
+                column_id,
+            ),
         }
+    }
+
+    #[inline]
+    fn materialize_v2_row_value_column(
+        &self,
+        row: &RowSlice<'_>,
+        scratch: &mut RowDecodeScratch,
+        output_index: usize,
+        tipb_index: usize,
+        column_id: i64,
+    ) -> Result<Datum> {
+        match self.v2_row_value_column(row, output_index, column_id)? {
+            Some(raw) => self.decode_v2_row_value_column(raw, scratch, output_index, tipb_index),
+            None => Ok(Datum::Null),
+        }
+    }
+
+    #[inline]
+    fn v2_row_value_column<'a>(
+        &self,
+        row: &'a RowSlice<'_>,
+        output_index: usize,
+        column_id: i64,
+    ) -> Result<Option<&'a [u8]>> {
+        row.get(column_id).map_err(|e| {
+            ErrorKind::RawMessage(
+                format_args!(
+                    "failed to find row-format-v2 column {}: {e}",
+                    self.columns[output_index].name.o
+                )
+                .to_string(),
+            )
+            .into()
+        })
     }
 
     #[inline]
@@ -449,13 +537,53 @@ impl ExportRowSchema {
         output_index: usize,
         tipb_index: usize,
     ) -> Result<Datum> {
-        let mut raw = raw;
-        decode_col_value(
-            &mut raw,
+        self.decode_v1_compatible_row_value_column(
+            raw,
             &mut scratch.eval_ctx,
-            &self.tipb_columns[tipb_index],
+            output_index,
+            tipb_index,
         )
-        .map_err(|e| {
+    }
+
+    #[inline]
+    fn decode_v2_row_value_column(
+        &self,
+        raw: &[u8],
+        scratch: &mut RowDecodeScratch,
+        output_index: usize,
+        tipb_index: usize,
+    ) -> Result<Datum> {
+        scratch.v2_datum_buffer.clear();
+        scratch
+            .v2_datum_buffer
+            .write_v2_as_datum(raw, &self.tipb_columns[tipb_index])
+            .map_err(|e| {
+                ErrorKind::RawMessage(
+                    format_args!(
+                        "failed to convert row-format-v2 column {}: {e}",
+                        self.columns[output_index].name.o
+                    )
+                    .to_string(),
+                )
+            })?;
+        let raw = scratch.v2_datum_buffer.as_slice();
+        self.decode_v1_compatible_row_value_column(
+            raw,
+            &mut scratch.eval_ctx,
+            output_index,
+            tipb_index,
+        )
+    }
+
+    #[inline]
+    fn decode_v1_compatible_row_value_column(
+        &self,
+        mut raw: BytesSlice<'_>,
+        eval_ctx: &mut EvalContext,
+        output_index: usize,
+        tipb_index: usize,
+    ) -> Result<Datum> {
+        decode_col_value(&mut raw, eval_ctx, &self.tipb_columns[tipb_index]).map_err(|e| {
             ErrorKind::RawMessage(
                 format_args!(
                     "failed to decode column {}: {e}",
@@ -470,7 +598,7 @@ impl ExportRowSchema {
     #[cfg(test)]
     fn materialize_decoded_row_for_playground_profile(
         &self,
-        row: RowColsDict,
+        row: RowValueSource<'_>,
         scratch: &mut RowDecodeScratch,
         int_handle: Option<i64>,
         profile: &mut PlaygroundScanDecodeProfile,
@@ -488,9 +616,25 @@ impl ExportRowSchema {
 
     #[cfg(test)]
     #[inline]
+    fn lookup_row_value_for_playground_profile<'a>(
+        &self,
+        row: &'a RowValueSource<'_>,
+        output_index: usize,
+        column_id: i64,
+    ) -> Result<Option<RowValueBytes<'a>>> {
+        match row {
+            RowValueSource::V1(row) => Ok(row.get(column_id).map(RowValueBytes::V1)),
+            RowValueSource::V2(row) => Ok(self
+                .v2_row_value_column(row, output_index, column_id)?
+                .map(RowValueBytes::V2)),
+        }
+    }
+
+    #[cfg(test)]
+    #[inline]
     fn materialize_column_source_for_playground_profile(
         &self,
-        row: &RowColsDict,
+        row: &RowValueSource<'_>,
         scratch: &mut RowDecodeScratch,
         int_handle: Option<i64>,
         source: &ExportColumnSource,
@@ -503,13 +647,25 @@ impl ExportRowSchema {
                 column_id,
             } => {
                 let lookup_started = Instant::now();
-                let raw = row.get(*column_id);
+                let raw =
+                    self.lookup_row_value_for_playground_profile(row, *output_index, *column_id)?;
                 profile.row_cols_dict_get_elapsed += lookup_started.elapsed();
                 match raw {
-                    Some(raw) => {
+                    Some(RowValueBytes::V1(raw)) => {
                         let decode_started = Instant::now();
                         let datum =
                             self.decode_row_value_column(raw, scratch, *output_index, *tipb_index)?;
+                        profile.column_value_decode_elapsed += decode_started.elapsed();
+                        Ok(datum)
+                    }
+                    Some(RowValueBytes::V2(raw)) => {
+                        let decode_started = Instant::now();
+                        let datum = self.decode_v2_row_value_column(
+                            raw,
+                            scratch,
+                            *output_index,
+                            *tipb_index,
+                        )?;
                         profile.column_value_decode_elapsed += decode_started.elapsed();
                         Ok(datum)
                     }
