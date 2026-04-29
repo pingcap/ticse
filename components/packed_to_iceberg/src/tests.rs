@@ -756,6 +756,14 @@ struct PlaygroundTpccTableExportReport {
     data_file_timings: Vec<PackedExportDataFileTiming>,
     row_key_split_plan: Option<PackedExportRowKeySplitPublishReport>,
     reused_split_plan_setup_elapsed: Option<Duration>,
+    byte_split_publish: Option<PlaygroundByteSplitPublishPlan>,
+}
+
+#[derive(Clone, Debug)]
+struct PlaygroundByteSplitPublishPlan {
+    ranges_per_shard: usize,
+    range_count: usize,
+    setup_elapsed: Duration,
 }
 
 struct PlaygroundReusableSplitPlan {
@@ -820,6 +828,12 @@ fn playground_reuse_split_plan_target_rows() -> Option<usize> {
         .map(|value| value.parse::<usize>().unwrap())
 }
 
+fn playground_publish_byte_ranges_per_shard() -> Option<usize> {
+    env::var("PACKED_TO_ICEBERG_PLAYGROUND_PUBLISH_BYTE_RANGES_PER_SHARD")
+        .ok()
+        .map(|value| value.parse::<usize>().unwrap())
+}
+
 fn resolve_real_tpcc_business_table(
     ctx: &mut PackedExportContext,
     dbs: &[DbInfo],
@@ -863,6 +877,39 @@ fn prepare_playground_reusable_split_plan(
     })
 }
 
+fn prepare_playground_byte_split_publish(
+    ctx: &PackedExportContext,
+    table: &ResolvedExportTable,
+    table_name: &str,
+    ranges_per_shard: Option<usize>,
+) -> Option<PlaygroundByteSplitPublishPlan> {
+    ranges_per_shard.map(|ranges_per_shard| {
+        let started = Instant::now();
+        let table_range = TableRowKeyRange::new(ctx.keyspace_id(), table.table_info.id);
+        let shard_ranges = ctx.shard_scan_ranges(&table_range);
+        let split_ranges = byte_split_table_row_key_ranges(
+            &table_range,
+            &shard_ranges,
+            ranges_per_shard,
+        )
+        .unwrap();
+        assert_byte_split_ranges_cover_shards(&split_ranges, &shard_ranges);
+        let setup_elapsed = started.elapsed();
+        eprintln!(
+            "Playground byte_split_publish_plan table={} ranges={} ranges_per_shard={} setup_elapsed_seconds={:.6}",
+            table_name,
+            split_ranges.len(),
+            ranges_per_shard,
+            setup_elapsed.as_secs_f64(),
+        );
+        PlaygroundByteSplitPublishPlan {
+            ranges_per_shard,
+            range_count: split_ranges.len(),
+            setup_elapsed,
+        }
+    })
+}
+
 fn playground_published_manifest_stats(
     published: &StoredPublishedIcebergTable,
 ) -> PlaygroundPublishedManifestStats {
@@ -897,6 +944,41 @@ fn playground_published_manifest_stats(
     }
 }
 
+fn publish_playground_tpcc_table_facts(
+    dfs: &dyn Dfs,
+    ctx: &mut PackedExportContext,
+    table: &ResolvedExportTable,
+    warehouse_root: &str,
+    reusable_split_plan: Option<&PlaygroundReusableSplitPlan>,
+    byte_split_publish: Option<&PlaygroundByteSplitPublishPlan>,
+) -> IcebergMetadataFileFacts {
+    if let Some(reusable) = reusable_split_plan {
+        return dfs
+            .get_runtime()
+            .block_on(ctx.publish_initial_table_under_with_row_key_split_plan(
+                table,
+                warehouse_root,
+                &reusable.plan,
+            ))
+            .unwrap();
+    }
+    if let Some(byte_split) = byte_split_publish {
+        return dfs
+            .get_runtime()
+            .block_on(
+                ctx.publish_initial_table_under_with_byte_splits_for_playground(
+                    table,
+                    warehouse_root,
+                    byte_split.ranges_per_shard,
+                ),
+            )
+            .unwrap();
+    }
+    dfs.get_runtime()
+        .block_on(ctx.publish_initial_table_under(table, warehouse_root))
+        .unwrap()
+}
+
 fn publish_playground_tpcc_table(
     dfs: &dyn Dfs,
     ctx: &mut PackedExportContext,
@@ -905,9 +987,18 @@ fn publish_playground_tpcc_table(
 ) -> PlaygroundTpccTableExportReport {
     let publish_split_target_rows = playground_publish_split_target_rows();
     let reuse_split_plan_target_rows = playground_reuse_split_plan_target_rows();
+    let byte_ranges_per_shard = playground_publish_byte_ranges_per_shard();
+    let split_mode_count = [
+        publish_split_target_rows.is_some(),
+        reuse_split_plan_target_rows.is_some(),
+        byte_ranges_per_shard.is_some(),
+    ]
+    .into_iter()
+    .filter(|enabled| *enabled)
+    .count();
     assert!(
-        publish_split_target_rows.is_none() || reuse_split_plan_target_rows.is_none(),
-        "set either publish split planning or reused split plan playground mode, not both"
+        split_mode_count <= 1,
+        "set only one playground split publish mode at a time"
     );
     if let Some(target_rows) = publish_split_target_rows {
         ctx.enable_publish_row_key_splits(target_rows).unwrap();
@@ -922,6 +1013,8 @@ fn publish_playground_tpcc_table(
         &table_name,
         reuse_split_plan_target_rows,
     );
+    let byte_split_publish =
+        prepare_playground_byte_split_publish(ctx, table, &table_name, byte_ranges_per_shard);
     let reused_split_plan_setup_elapsed = reusable_split_plan
         .as_ref()
         .map(|reusable| reusable.setup_elapsed);
@@ -943,19 +1036,14 @@ fn publish_playground_tpcc_table(
             );
         }
     });
-    let facts = if let Some(reusable) = &reusable_split_plan {
-        dfs.get_runtime()
-            .block_on(ctx.publish_initial_table_under_with_row_key_split_plan(
-                table,
-                warehouse_root,
-                &reusable.plan,
-            ))
-            .unwrap()
-    } else {
-        dfs.get_runtime()
-            .block_on(ctx.publish_initial_table_under(table, warehouse_root))
-            .unwrap()
-    };
+    let facts = publish_playground_tpcc_table_facts(
+        dfs,
+        ctx,
+        table,
+        warehouse_root,
+        reusable_split_plan.as_ref(),
+        byte_split_publish.as_ref(),
+    );
     ctx.clear_publish_progress_observer();
     let publish_report = ctx.last_publish_report().cloned().unwrap_or_default();
     let data_file_timings = publish_report.data_files;
@@ -977,6 +1065,7 @@ fn publish_playground_tpcc_table(
         data_file_timings,
         row_key_split_plan,
         reused_split_plan_setup_elapsed,
+        byte_split_publish,
     }
 }
 
@@ -1265,6 +1354,16 @@ fn print_playground_tpcc_table_report(report: &PlaygroundTpccTableExportReport) 
             report.table_name,
             setup_elapsed.as_secs_f64(),
             (setup_elapsed + report.elapsed).as_secs_f64(),
+        );
+    }
+    if let Some(byte_split) = &report.byte_split_publish {
+        eprintln!(
+            "Playground byte_split_publish table={} split_ranges={} ranges_per_shard={} setup_elapsed_seconds={:.6} publish_plus_setup_seconds={:.3}",
+            report.table_name,
+            byte_split.range_count,
+            byte_split.ranges_per_shard,
+            byte_split.setup_elapsed.as_secs_f64(),
+            (byte_split.setup_elapsed + report.elapsed).as_secs_f64(),
         );
     }
     if let Some(plan) = &report.row_key_split_plan {

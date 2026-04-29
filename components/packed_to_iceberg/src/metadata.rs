@@ -31,6 +31,8 @@ use tokio::sync::mpsc;
 use url::Url;
 use uuid::Uuid;
 
+#[cfg(test)]
+use crate::export::{PackedExportByteSplitRange, byte_split_table_row_key_ranges};
 use crate::{
     ErrorKind, ExportColumns, ExportRowSchema, IcebergColumnBatch, IcebergDataFileFacts,
     PackedExportRowKeyRange, PackedExportTableSplitPlan, ResolvedExportTable, Result,
@@ -529,6 +531,10 @@ struct InitialDataFileScanTasks {
 enum InitialDataFileScanTaskSource<'a> {
     ContextIntent,
     SuppliedRowKeySplitPlan(&'a PackedExportTableSplitPlan),
+    #[cfg(test)]
+    ByteSplitRanges {
+        ranges_per_shard: usize,
+    },
 }
 
 struct InitialShardScanRange<'a> {
@@ -598,13 +604,45 @@ impl InitialDataFileScanQueue {
 fn initial_scan_tasks_from_split_plan(
     plan: PackedExportTableSplitPlan,
 ) -> Vec<InitialShardScanTask> {
-    let mut ranges_by_shard = (0..plan.shard_count)
-        .map(|_| Vec::new())
+    let ranges = plan
+        .ranges
+        .into_iter()
+        .map(|range| {
+            (
+                range.shard_index,
+                TableRowKeyRange::from_bounds(range.start_key, range.end_key),
+            )
+        })
         .collect::<Vec<_>>();
-    for range in plan.ranges {
-        ranges_by_shard[range.shard_index].push(InitialShardScanTask {
-            shard_idx: range.shard_index,
-            range: TableRowKeyRange::from_bounds(range.start_key, range.end_key),
+    initial_scan_tasks_from_shard_ranges(plan.shard_count, ranges)
+}
+
+#[cfg(test)]
+fn initial_scan_tasks_from_byte_split_ranges(
+    shard_count: usize,
+    ranges: Vec<PackedExportByteSplitRange>,
+) -> Vec<InitialShardScanTask> {
+    let ranges = ranges
+        .into_iter()
+        .map(|range| {
+            (
+                range.shard_index,
+                TableRowKeyRange::from_bounds(range.start_key, range.end_key),
+            )
+        })
+        .collect::<Vec<_>>();
+    initial_scan_tasks_from_shard_ranges(shard_count, ranges)
+}
+
+fn initial_scan_tasks_from_shard_ranges(
+    shard_count: usize,
+    ranges: Vec<(usize, TableRowKeyRange)>,
+) -> Vec<InitialShardScanTask> {
+    let mut ranges_by_shard = (0..shard_count).map(|_| Vec::new()).collect::<Vec<_>>();
+    for (shard_index, range) in ranges {
+        ranges_by_shard[shard_index].push(InitialShardScanTask {
+            shard_idx: shard_index,
+            range,
         });
     }
     // Feed the static worker partitioner in shard rounds so the first scan
@@ -1186,6 +1224,21 @@ impl PackedExportContext {
         .await
     }
 
+    #[cfg(test)]
+    pub(crate) async fn publish_initial_table_under_with_byte_splits_for_playground(
+        &mut self,
+        table: &ResolvedExportTable,
+        warehouse_root_object_key: impl AsRef<str>,
+        ranges_per_shard: usize,
+    ) -> Result<IcebergMetadataFileFacts> {
+        self.publish_initial_table_by_shard_from_scan_source(
+            table,
+            table.table_object_key_under(warehouse_root_object_key)?,
+            InitialDataFileScanTaskSource::ByteSplitRanges { ranges_per_shard },
+        )
+        .await
+    }
+
     async fn publish_initial_table_by_shard_from_scan_source(
         &mut self,
         table: &ResolvedExportTable,
@@ -1444,6 +1497,10 @@ impl PackedExportContext {
             InitialDataFileScanTaskSource::SuppliedRowKeySplitPlan(plan) => {
                 self.initial_data_file_scan_tasks_from_supplied_split_plan(table, plan)
             }
+            #[cfg(test)]
+            InitialDataFileScanTaskSource::ByteSplitRanges { ranges_per_shard } => {
+                self.initial_data_file_scan_tasks_from_byte_split_ranges(table, ranges_per_shard)
+            }
         }
     }
 
@@ -1483,6 +1540,23 @@ impl PackedExportContext {
         Ok(InitialDataFileScanTasks {
             tasks,
             row_key_split_plan,
+        })
+    }
+
+    #[cfg(test)]
+    fn initial_data_file_scan_tasks_from_byte_split_ranges(
+        &self,
+        table: &ResolvedExportTable,
+        ranges_per_shard: usize,
+    ) -> Result<InitialDataFileScanTasks> {
+        let table_range = TableRowKeyRange::new(self.keyspace_id(), table.table_info.id);
+        let shard_ranges = self.shard_scan_ranges(&table_range);
+        let split_ranges =
+            byte_split_table_row_key_ranges(&table_range, &shard_ranges, ranges_per_shard)?;
+        let tasks = initial_scan_tasks_from_byte_split_ranges(shard_ranges.len(), split_ranges);
+        Ok(InitialDataFileScanTasks {
+            tasks,
+            row_key_split_plan: None,
         })
     }
 
