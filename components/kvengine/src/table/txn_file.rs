@@ -1164,7 +1164,7 @@ impl TxnChunkIterator {
                 self.block_iter.set_block(block_key, block);
             }
             Err(err) => {
-                panic!("load block failed, err {:?}, chunk {:?}", err, self.chunk);
+                self.block_iter.err = Some(err);
             }
         }
     }
