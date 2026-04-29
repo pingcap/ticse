@@ -6,10 +6,13 @@ use tikv_util::{error, sys::thread::Pid};
 
 use crate::{CpuType, Metric, Resource, ResourceEvent, Scope, Severity};
 
+const THREAD_COLLECTOR_REFRESH_INTERVAL_TICKS: usize = 10;
+
 pub struct ThreadCollector {
     process_id: Pid,
     thread_prefixes: Vec<String>,
     thread_ids: Vec<Pid>,
+    refresh_tick: usize,
 }
 
 impl ThreadCollector {
@@ -24,6 +27,7 @@ impl ThreadCollector {
             process_id,
             thread_prefixes,
             thread_ids,
+            refresh_tick: 0,
         }
     }
 
@@ -48,19 +52,37 @@ impl ThreadCollector {
         self.thread_ids = Self::collect_thread_ids(&self.thread_prefixes);
     }
 
+    fn refresh_if_due(&mut self) {
+        if self.thread_ids.is_empty() || self.refresh_tick == 0 {
+            self.refresh();
+        }
+        self.refresh_tick = (self.refresh_tick + 1) % THREAD_COLLECTOR_REFRESH_INTERVAL_TICKS;
+    }
+
     pub(crate) fn tracked_thread_count(&self) -> usize {
         self.thread_ids.len()
     }
 
     pub(crate) fn collect_cpu_time(&mut self) -> f64 {
-        self.refresh();
+        self.refresh_if_due();
+        let (cpu_time, live_threads) = self.collect_tracked_cpu_time();
+        if !self.thread_ids.is_empty() && live_threads == 0 {
+            self.refresh();
+            return self.collect_tracked_cpu_time().0;
+        }
+        cpu_time
+    }
+
+    fn collect_tracked_cpu_time(&self) -> (f64, usize) {
         let mut cpu_time = 0.0;
+        let mut live_threads = 0;
         for tid in &self.thread_ids {
             if let Ok(stat) = tikv_util::sys::thread::thread_stat(self.process_id, *tid) {
                 cpu_time += stat.total_cpu_time();
+                live_threads += 1;
             }
         }
-        cpu_time
+        (cpu_time, live_threads)
     }
 }
 
@@ -279,5 +301,39 @@ mod tests {
             .lock()
             .unwrap()
             .remove(&current_tid);
+    }
+
+    #[test]
+    fn thread_collector_periodically_refreshes_existing_thread_set() {
+        let prefix = "resource-control-periodic-refresh-test";
+        let first_tid = tikv_util::sys::thread::thread_id();
+        let second_tid: Pid = 4_000_002;
+        {
+            let mut thread_name_map = tikv_util::sys::thread::THREAD_NAME_HASHMAP.lock().unwrap();
+            thread_name_map.remove(&first_tid);
+            thread_name_map.remove(&second_tid);
+            thread_name_map.insert(first_tid, format!("{prefix}-0"));
+        }
+
+        let mut collector = ThreadCollector::new_with_prefixes(vec![prefix.to_string()]);
+        assert_eq!(collector.tracked_thread_count(), 1);
+
+        let _ = collector.collect_cpu_time();
+        {
+            let mut thread_name_map = tikv_util::sys::thread::THREAD_NAME_HASHMAP.lock().unwrap();
+            thread_name_map.insert(second_tid, format!("{prefix}-1"));
+        }
+
+        for _ in 1..THREAD_COLLECTOR_REFRESH_INTERVAL_TICKS {
+            let _ = collector.collect_cpu_time();
+            assert_eq!(collector.tracked_thread_count(), 1);
+        }
+
+        let _ = collector.collect_cpu_time();
+        assert_eq!(collector.tracked_thread_count(), 2);
+
+        let mut thread_name_map = tikv_util::sys::thread::THREAD_NAME_HASHMAP.lock().unwrap();
+        thread_name_map.remove(&first_tid);
+        thread_name_map.remove(&second_tid);
     }
 }
