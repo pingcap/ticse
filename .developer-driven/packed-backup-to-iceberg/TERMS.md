@@ -129,3 +129,6 @@ Row-Key Split Publish 之 scheduling order：先按 shard 聚其 planned ranges�
 
 Reusable Row-Key Split Plan
 已由 `PackedExportContext::plan_table_row_key_splits` 取成之 in-memory range map，后续 publish 可复用之而不在 publish call 内重扫 visible row keys；其 ranges 仍须由同一 packed snapshot、同一 table 而来。
+
+Lexicographic Byte Split
+不先扫 visible row keys，只据 table+shard 既有 key bounds 取若干 byte-order split point。其半开 ranges 必须 chain 成原 bounds；row count 需另行 probe，且可大不均。

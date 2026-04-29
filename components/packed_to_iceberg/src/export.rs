@@ -333,6 +333,16 @@ pub(crate) fn validate_columnar_shape(columns: &[IcebergColumn]) -> Result<()> {
     }
 }
 
+/// One no-prepass lexicographic split inside a shard-bounded table row-key
+/// range.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PackedExportByteSplitRange {
+    pub(crate) shard_index: usize,
+    pub(crate) split_index: usize,
+    pub(crate) start_key: Vec<u8>,
+    pub(crate) end_key: Vec<u8>,
+}
+
 /// The half-open key range that covers one table's TiDB record keys.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct TableRowKeyRange {
@@ -369,6 +379,110 @@ impl TableRowKeyRange {
     #[cfg(test)]
     pub(crate) fn into_bounds(self) -> (Vec<u8>, Vec<u8>) {
         (self.start, self.end)
+    }
+}
+
+pub(crate) fn byte_split_table_row_key_ranges(
+    shard_ranges: &[TableRowKeyRange],
+    ranges_per_shard: usize,
+) -> Result<Vec<PackedExportByteSplitRange>> {
+    if ranges_per_shard == 0 {
+        return Err(ErrorKind::RawMessage(
+            "byte split ranges_per_shard must be positive".to_string(),
+        )
+        .into());
+    }
+    let mut ranges = Vec::new();
+    for (shard_index, shard_range) in shard_ranges.iter().enumerate() {
+        let split_points = lexicographic_byte_split_points(
+            shard_range.start(),
+            shard_range.end(),
+            ranges_per_shard - 1,
+        )?;
+        let mut start_key = shard_range.start().to_vec();
+        for (split_index, end_key) in split_points
+            .into_iter()
+            .chain(std::iter::once(shard_range.end().to_vec()))
+            .enumerate()
+        {
+            ranges.push(PackedExportByteSplitRange {
+                shard_index,
+                split_index,
+                start_key: std::mem::replace(&mut start_key, end_key.clone()),
+                end_key,
+            });
+        }
+    }
+    Ok(ranges)
+}
+
+fn lexicographic_byte_split_points(
+    start: &[u8],
+    end: &[u8],
+    max_split_points: usize,
+) -> Result<Vec<Vec<u8>>> {
+    if start >= end {
+        return Err(
+            ErrorKind::RawMessage("cannot byte-split an empty key range".to_string()).into(),
+        );
+    }
+    if max_split_points == 0 {
+        return Ok(Vec::new());
+    }
+
+    let prefix_len = common_prefix_len(start, end);
+    let Some(upper_byte) = end.get(prefix_len).copied() else {
+        return Ok(Vec::new());
+    };
+    let Some(first_candidate) = first_split_candidate_byte(start.get(prefix_len).copied()) else {
+        return Ok(Vec::new());
+    };
+    let Some(last_candidate) = last_split_candidate_byte(end, prefix_len, upper_byte) else {
+        return Ok(Vec::new());
+    };
+    if first_candidate > last_candidate {
+        return Ok(Vec::new());
+    }
+
+    let prefix = &start[..prefix_len];
+    let available = usize::from(last_candidate - first_candidate) + 1;
+    let wanted = max_split_points.min(available);
+    let mut points = Vec::with_capacity(wanted);
+    for split_ordinal in 1..=wanted {
+        let position = split_ordinal * (available + 1) / (wanted + 1);
+        let offset =
+            u8::try_from(position - 1).with_context("failed to choose byte split point offset")?;
+        let candidate_byte = first_candidate.checked_add(offset).ok_or_else(|| {
+            ErrorKind::RawMessage("failed to choose byte split point byte".to_string())
+        })?;
+        let mut point = prefix.to_vec();
+        point.push(candidate_byte);
+        if start < point.as_slice() && point.as_slice() < end {
+            points.push(point);
+        }
+    }
+    Ok(points)
+}
+
+fn common_prefix_len(left: &[u8], right: &[u8]) -> usize {
+    left.iter()
+        .zip(right)
+        .take_while(|(left, right)| left == right)
+        .count()
+}
+
+fn first_split_candidate_byte(lower_byte: Option<u8>) -> Option<u8> {
+    match lower_byte {
+        Some(byte) => byte.checked_add(1),
+        None => Some(0),
+    }
+}
+
+fn last_split_candidate_byte(end: &[u8], prefix_len: usize, upper_byte: u8) -> Option<u8> {
+    if end.len() > prefix_len + 1 {
+        Some(upper_byte)
+    } else {
+        upper_byte.checked_sub(1)
     }
 }
 

@@ -61,7 +61,10 @@ use uuid::Uuid;
 
 use super::*;
 use crate::{
-    export::{ExportTableResolver, TableRowKeyRange},
+    export::{
+        ExportTableResolver, PackedExportByteSplitRange, TableRowKeyRange,
+        byte_split_table_row_key_ranges,
+    },
     metadata::ObjectLocation,
     snapshot_reader::{SnapshotKvScanner, new_default_snapshot_read_ctx},
     type_codec::TypeCodec,
@@ -755,6 +758,19 @@ struct PlaygroundTpccTableExportReport {
     reused_split_plan_setup_elapsed: Option<Duration>,
 }
 
+struct PlaygroundReusableSplitPlan {
+    plan: PackedExportTableSplitPlan,
+    setup_elapsed: Duration,
+}
+
+struct PlaygroundPublishedManifestStats {
+    parquet_files: usize,
+    row_count: u64,
+    parquet_bytes: u64,
+    max_parquet_file_rows: u64,
+    max_parquet_file_bytes: u64,
+}
+
 fn expected_tpcc_business_table_names() -> std::collections::BTreeSet<String> {
     [
         "warehouse",
@@ -818,6 +834,69 @@ fn resolve_real_tpcc_business_table(
         .remove(0)
 }
 
+fn prepare_playground_reusable_split_plan(
+    dfs: &dyn Dfs,
+    ctx: &mut PackedExportContext,
+    table: &ResolvedExportTable,
+    table_name: &str,
+    target_rows: Option<usize>,
+) -> Option<PlaygroundReusableSplitPlan> {
+    target_rows.map(|target_rows| {
+        let started = Instant::now();
+        let plan = dfs
+            .get_runtime()
+            .block_on(ctx.plan_table_row_key_splits(table, target_rows))
+            .unwrap();
+        let setup_elapsed = started.elapsed();
+        eprintln!(
+            "Playground reusable_split_plan table={} ranges={} rows={} target_rows={} setup_elapsed_seconds={:.3}",
+            table_name,
+            plan.ranges.len(),
+            plan.row_count,
+            plan.target_rows_per_range,
+            setup_elapsed.as_secs_f64(),
+        );
+        PlaygroundReusableSplitPlan {
+            plan,
+            setup_elapsed,
+        }
+    })
+}
+
+fn playground_published_manifest_stats(
+    published: &StoredPublishedIcebergTable,
+) -> PlaygroundPublishedManifestStats {
+    PlaygroundPublishedManifestStats {
+        parquet_files: published.manifest.entries().len(),
+        row_count: published
+            .manifest
+            .entries()
+            .iter()
+            .map(|entry| entry.record_count())
+            .sum(),
+        parquet_bytes: published
+            .manifest
+            .entries()
+            .iter()
+            .map(|entry| entry.file_size_in_bytes())
+            .sum(),
+        max_parquet_file_rows: published
+            .manifest
+            .entries()
+            .iter()
+            .map(|entry| entry.record_count())
+            .max()
+            .unwrap_or(0),
+        max_parquet_file_bytes: published
+            .manifest
+            .entries()
+            .iter()
+            .map(|entry| entry.file_size_in_bytes())
+            .max()
+            .unwrap_or(0),
+    }
+}
+
 fn publish_playground_tpcc_table(
     dfs: &dyn Dfs,
     ctx: &mut PackedExportContext,
@@ -836,26 +915,16 @@ fn publish_playground_tpcc_table(
     let range = TableRowKeyRange::new(ctx.keyspace_id(), table.table_info.id);
     let shard_count = ctx.shard_count(&range);
     let table_name = format!("{}.{}", table.database_name, table.table_info.name.o);
-    let reusable_split_plan = reuse_split_plan_target_rows.map(|target_rows| {
-        let started = Instant::now();
-        let plan = dfs
-            .get_runtime()
-            .block_on(ctx.plan_table_row_key_splits(table, target_rows))
-            .unwrap();
-        let elapsed = started.elapsed();
-        eprintln!(
-            "Playground reusable_split_plan table={} ranges={} rows={} target_rows={} setup_elapsed_seconds={:.3}",
-            table_name,
-            plan.ranges.len(),
-            plan.row_count,
-            plan.target_rows_per_range,
-            elapsed.as_secs_f64(),
-        );
-        (plan, elapsed)
-    });
+    let reusable_split_plan = prepare_playground_reusable_split_plan(
+        dfs,
+        ctx,
+        table,
+        &table_name,
+        reuse_split_plan_target_rows,
+    );
     let reused_split_plan_setup_elapsed = reusable_split_plan
         .as_ref()
-        .map(|(_, setup_elapsed)| *setup_elapsed);
+        .map(|reusable| reusable.setup_elapsed);
     let started = Instant::now();
     ctx.set_publish_progress_observer({
         let table_name = table_name.clone();
@@ -874,12 +943,12 @@ fn publish_playground_tpcc_table(
             );
         }
     });
-    let facts = if let Some((plan, _)) = &reusable_split_plan {
+    let facts = if let Some(reusable) = &reusable_split_plan {
         dfs.get_runtime()
             .block_on(ctx.publish_initial_table_under_with_row_key_split_plan(
                 table,
                 warehouse_root,
-                plan,
+                &reusable.plan,
             ))
             .unwrap()
     } else {
@@ -893,42 +962,16 @@ fn publish_playground_tpcc_table(
     let row_key_split_plan = publish_report.row_key_split_plan;
     let metadata_location = facts.metadata_file.location.clone();
     let published = StoredPublishedIcebergTable::load(dfs, facts);
-    let parquet_files = published.manifest.entries().len();
-    let row_count = published
-        .manifest
-        .entries()
-        .iter()
-        .map(|entry| entry.record_count())
-        .sum();
-    let parquet_bytes = published
-        .manifest
-        .entries()
-        .iter()
-        .map(|entry| entry.file_size_in_bytes())
-        .sum();
-    let max_parquet_file_rows = published
-        .manifest
-        .entries()
-        .iter()
-        .map(|entry| entry.record_count())
-        .max()
-        .unwrap_or(0);
-    let max_parquet_file_bytes = published
-        .manifest
-        .entries()
-        .iter()
-        .map(|entry| entry.file_size_in_bytes())
-        .max()
-        .unwrap_or(0);
+    let stats = playground_published_manifest_stats(&published);
 
     PlaygroundTpccTableExportReport {
         table_name,
         shard_count,
-        parquet_files,
-        row_count,
-        parquet_bytes,
-        max_parquet_file_rows,
-        max_parquet_file_bytes,
+        parquet_files: stats.parquet_files,
+        row_count: stats.row_count,
+        parquet_bytes: stats.parquet_bytes,
+        max_parquet_file_rows: stats.max_parquet_file_rows,
+        max_parquet_file_bytes: stats.max_parquet_file_bytes,
         elapsed: started.elapsed(),
         metadata_location,
         data_file_timings,
@@ -945,6 +988,12 @@ fn row_key_hex(key: &[u8]) -> String {
     out
 }
 
+#[derive(Clone, Debug)]
+struct PlaygroundByteSplitRangeCount {
+    range: PackedExportByteSplitRange,
+    row_count: u64,
+}
+
 fn split_plan_row_counts(plan: &PackedExportTableSplitPlan) -> Vec<u64> {
     plan.ranges.iter().map(|range| range.row_count).collect()
 }
@@ -954,6 +1003,123 @@ fn assert_split_ranges_chain_within_shards(plan: &PackedExportTableSplitPlan) {
         if pair[0].shard_index == pair[1].shard_index {
             assert_eq!(pair[0].end_key, pair[1].start_key);
         }
+    }
+}
+
+fn assert_byte_split_ranges_cover_shards(
+    ranges: &[PackedExportByteSplitRange],
+    shard_ranges: &[TableRowKeyRange],
+) {
+    for (shard_index, shard_range) in shard_ranges.iter().enumerate() {
+        let ranges = ranges
+            .iter()
+            .filter(|range| range.shard_index == shard_index)
+            .collect::<Vec<_>>();
+        assert!(!ranges.is_empty(), "byte split missed shard {shard_index}");
+        assert_eq!(ranges[0].start_key, shard_range.start());
+        assert_eq!(ranges.last().unwrap().end_key, shard_range.end());
+        for (split_index, range) in ranges.iter().enumerate() {
+            assert_eq!(range.split_index, split_index);
+            assert!(range.start_key.as_slice() < range.end_key.as_slice());
+        }
+        for pair in ranges.windows(2) {
+            assert_eq!(pair[0].end_key, pair[1].start_key);
+        }
+    }
+}
+
+fn count_byte_split_ranges(
+    ctx: &PackedExportContext,
+    ranges: &[PackedExportByteSplitRange],
+) -> Result<Vec<PlaygroundByteSplitRangeCount>> {
+    if ranges.is_empty() {
+        return Ok(Vec::new());
+    }
+    let worker_count = 3.min(ranges.len());
+    let mut workers = (0..worker_count).map(|_| Vec::new()).collect::<Vec<_>>();
+    for (range_index, range) in ranges.iter().cloned().enumerate() {
+        workers[range_index % worker_count].push((range_index, range));
+    }
+    let handles = workers
+        .into_iter()
+        .map(|tasks| {
+            let scanner = ctx.scanner();
+            std::thread::spawn(move || count_byte_split_range_worker(scanner, tasks))
+        })
+        .collect::<Vec<_>>();
+    let mut counts = (0..ranges.len()).map(|_| None).collect::<Vec<_>>();
+    for handle in handles {
+        for (range_index, count) in handle.join().unwrap()? {
+            counts[range_index] = Some(count);
+        }
+    }
+    Ok(counts.into_iter().map(Option::unwrap).collect())
+}
+
+fn count_byte_split_range_worker(
+    scanner: Arc<SnapshotKvScanner>,
+    tasks: Vec<(usize, PackedExportByteSplitRange)>,
+) -> Result<Vec<(usize, PlaygroundByteSplitRangeCount)>> {
+    let mut counts = Vec::with_capacity(tasks.len());
+    for (range_index, range) in tasks {
+        let mut row_count = 0;
+        scanner
+            .for_each_visible_kv_in_range(&range.start_key, &range.end_key, |_, _, _| {
+                row_count += 1;
+                true
+            })
+            .map_err(|e| ErrorKind::RawMessage(e.to_string()))?;
+        counts.push((
+            range_index,
+            PlaygroundByteSplitRangeCount { range, row_count },
+        ));
+    }
+    Ok(counts)
+}
+
+fn print_playground_byte_split_probe(
+    table: &ResolvedExportTable,
+    counts: &[PlaygroundByteSplitRangeCount],
+    target_ranges_per_shard: usize,
+    elapsed: Duration,
+) {
+    let row_count: u64 = counts.iter().map(|count| count.row_count).sum();
+    let max_range_rows = counts
+        .iter()
+        .map(|count| count.row_count)
+        .max()
+        .unwrap_or(0);
+    let min_range_rows = counts
+        .iter()
+        .map(|count| count.row_count)
+        .min()
+        .unwrap_or(0);
+    let empty_ranges = counts.iter().filter(|count| count.row_count == 0).count();
+    let average_range_rows = row_count as f64 / counts.len().max(1) as f64;
+    eprintln!(
+        "Playground byte_split_probe table={}.{} ranges={} target_ranges_per_shard={} rows={} min_range_rows={} max_range_rows={} empty_ranges={} max_to_avg={:.3} elapsed_seconds={:.3}",
+        table.database_name,
+        table.table_info.name.o,
+        counts.len(),
+        target_ranges_per_shard,
+        row_count,
+        min_range_rows,
+        max_range_rows,
+        empty_ranges,
+        max_range_rows as f64 / average_range_rows.max(1.0),
+        elapsed.as_secs_f64(),
+    );
+    for count in counts {
+        eprintln!(
+            "Playground byte_split_range table={}.{} shard={} split={} rows={} start_key={} end_key={}",
+            table.database_name,
+            table.table_info.name.o,
+            count.range.shard_index,
+            count.range.split_index,
+            count.row_count,
+            row_key_hex(&count.range.start_key),
+            row_key_hex(&count.range.end_key),
+        );
     }
 }
 
@@ -3367,6 +3533,43 @@ fn Playground_plan_real_tpcc300_selected_table_row_key_splits() {
 
     print_playground_split_plan(&plan, elapsed);
     assert_real_tpcc_split_plan(&plan, &table_name, target_rows_per_range);
+}
+
+#[test]
+#[ignore = "requires local MinIO real packed backup and scans one selected TPCC table"]
+#[allow(non_snake_case)]
+fn Playground_probe_real_tpcc300_selected_table_byte_splits() {
+    test_util::init_log_for_test();
+
+    let dfs = real_packed_meta_dfs();
+    let packed =
+        get_packed_backup_meta_by_object_key(dfs.as_ref(), &real_packed_meta_object_key()).unwrap();
+    let mut ctx =
+        PackedExportContext::from_packed_backup(&packed, dfs.clone(), MasterKey::new(&[7u8; 32]));
+    let table_name = env::var("PACKED_TO_ICEBERG_PLAYGROUND_TPCC_TABLE")
+        .unwrap_or_else(|_| "order_line".to_owned());
+    let target_ranges_per_shard = env::var("PACKED_TO_ICEBERG_PLAYGROUND_BYTE_RANGES_PER_SHARD")
+        .ok()
+        .map(|value| value.parse::<usize>().unwrap())
+        .unwrap_or(4);
+    let dbs = block_on(ctx.load_schema()).unwrap();
+    let table = resolve_real_tpcc_business_table(&mut ctx, &dbs, &table_name);
+    let table_range = TableRowKeyRange::new(ctx.keyspace_id(), table.table_info.id);
+    let shard_ranges = ctx.shard_scan_ranges(&table_range);
+    let split_ranges =
+        byte_split_table_row_key_ranges(&shard_ranges, target_ranges_per_shard).unwrap();
+
+    assert_byte_split_ranges_cover_shards(&split_ranges, &shard_ranges);
+    let started = Instant::now();
+    let counts = count_byte_split_ranges(&ctx, &split_ranges).unwrap();
+    let elapsed = started.elapsed();
+    print_playground_byte_split_probe(&table, &counts, target_ranges_per_shard, elapsed);
+
+    let row_count = counts.iter().map(|count| count.row_count).sum::<u64>();
+    assert!(row_count > 0);
+    if table_name.eq_ignore_ascii_case("order_line") {
+        assert_eq!(row_count, 90_016_327);
+    }
 }
 
 #[test]
