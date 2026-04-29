@@ -1,9 +1,9 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     mem,
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -570,16 +570,18 @@ impl InitialDataFileScanQueue {
             "parallel scan limit must be positive"
         );
         let worker_count = max_parallel_scans.min(scan_tasks.len());
+        let task_queue = Arc::new(InitialShardScanTaskQueue::new(scan_tasks));
         let (sender, receiver) = mpsc::channel(1);
         let mut join_set = tokio::task::JoinSet::new();
-        for shards in partition_initial_shard_scan_tasks(scan_tasks, worker_count) {
+        for _ in 0..worker_count {
             let scanner = scanner.clone();
             let table = table.clone();
             let schema_batch = schema_batch.clone();
+            let task_queue = task_queue.clone();
             let sender = sender.clone();
             join_set.spawn(async move {
                 tokio::task::spawn_blocking(move || {
-                    scan_initial_shard_worker(scanner, table, schema_batch, shards, sender)
+                    scan_initial_shard_worker(scanner, table, schema_batch, task_queue, sender)
                 })
                 .await
                 .map_err(initial_data_file_scan_join_error)?
@@ -645,8 +647,8 @@ fn initial_scan_tasks_from_shard_ranges(
             range,
         });
     }
-    // Feed the static worker partitioner in shard rounds so the first scan
-    // workers cover different shards instead of racing on shard 0 only.
+    // Feed the dynamic scan queue in shard rounds: workers start on different
+    // shards, then any worker that finishes early can take the next range.
     interleave_initial_scan_tasks_by_shard(ranges_by_shard)
 }
 
@@ -829,28 +831,37 @@ fn invalid_supplied_row_key_split_plan(reason: std::fmt::Arguments<'_>) -> crate
         .into()
 }
 
-fn partition_initial_shard_scan_tasks(
-    scan_tasks: Vec<InitialShardScanTask>,
-    worker_count: usize,
-) -> Vec<Vec<InitialShardScanTask>> {
-    if worker_count == 0 {
-        return Vec::new();
+struct InitialShardScanTaskQueue {
+    tasks: Mutex<VecDeque<InitialShardScanTask>>,
+}
+
+impl InitialShardScanTaskQueue {
+    fn new(tasks: Vec<InitialShardScanTask>) -> Self {
+        Self {
+            tasks: Mutex::new(VecDeque::from(tasks)),
+        }
     }
-    let mut workers = (0..worker_count).map(|_| Vec::new()).collect::<Vec<_>>();
-    for (task_idx, task) in scan_tasks.into_iter().enumerate() {
-        workers[task_idx % worker_count].push(task);
+
+    fn pop(&self) -> Result<Option<InitialShardScanTask>> {
+        self.tasks
+            .lock()
+            .map(|mut tasks| tasks.pop_front())
+            .map_err(|_| {
+                crate::Error::from(ErrorKind::RawMessage(
+                    "initial data file scan task queue is poisoned".to_string(),
+                ))
+            })
     }
-    workers
 }
 
 fn scan_initial_shard_worker(
     scanner: Arc<SnapshotKvScanner>,
     table: ResolvedExportTable,
     schema_batch: IcebergColumnBatch,
-    shards: Vec<InitialShardScanTask>,
+    task_queue: Arc<InitialShardScanTaskQueue>,
     sender: mpsc::Sender<Result<InitialScannedShardBatch>>,
 ) -> Result<()> {
-    for shard in shards {
+    while let Some(shard) = task_queue.pop()? {
         match scan_initial_shard_range(
             &scanner,
             &table,
