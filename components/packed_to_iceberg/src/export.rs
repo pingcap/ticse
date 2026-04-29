@@ -4,7 +4,7 @@ use api_version::{ApiV2, KvFormat};
 use collections::HashSet;
 use iceberg::spec::NestedField as IcebergSpecNestedField;
 use schema::schema::{ColumnInfo, DbInfo, TableInfo};
-use tidb_query_datatype::codec::{Datum, table::encode_row_key_prefix};
+use tidb_query_datatype::codec::{Datum, datum::INT_FLAG, table::encode_row_key_prefix};
 
 use crate::{ErrorKind, Result, ResultContext, row_schema::ExportRowSchema, type_codec::TypeCodec};
 
@@ -383,6 +383,7 @@ impl TableRowKeyRange {
 }
 
 pub(crate) fn byte_split_table_row_key_ranges(
+    table_range: &TableRowKeyRange,
     shard_ranges: &[TableRowKeyRange],
     ranges_per_shard: usize,
 ) -> Result<Vec<PackedExportByteSplitRange>> {
@@ -393,12 +394,17 @@ pub(crate) fn byte_split_table_row_key_ranges(
         .into());
     }
     let mut ranges = Vec::new();
+    let mut previous_common_handle_int_span = None;
     for (shard_index, shard_range) in shard_ranges.iter().enumerate() {
-        let split_points = lexicographic_byte_split_points(
-            shard_range.start(),
-            shard_range.end(),
+        let split_points = byte_split_points_for_shard(
+            table_range.start(),
+            shard_range,
             ranges_per_shard - 1,
+            previous_common_handle_int_span,
         )?;
+        if let Some(span) = common_handle_first_int_exact_span(table_range.start(), shard_range) {
+            previous_common_handle_int_span = Some(span);
+        }
         let mut start_key = shard_range.start().to_vec();
         for (split_index, end_key) in split_points
             .into_iter()
@@ -414,6 +420,132 @@ pub(crate) fn byte_split_table_row_key_ranges(
         }
     }
     Ok(ranges)
+}
+
+fn byte_split_points_for_shard(
+    table_prefix: &[u8],
+    shard_range: &TableRowKeyRange,
+    max_split_points: usize,
+    previous_common_handle_int_span: Option<u64>,
+) -> Result<Vec<Vec<u8>>> {
+    let points = common_handle_first_int_split_points(
+        table_prefix,
+        shard_range,
+        max_split_points,
+        previous_common_handle_int_span,
+    );
+    if !points.is_empty() {
+        return Ok(points);
+    }
+    lexicographic_byte_split_points(shard_range.start(), shard_range.end(), max_split_points)
+}
+
+// TiDB datum::INT_FLAG stores i64 as sign-flipped big-endian bytes, so
+// logical zero is the first ordinary positive handle boundary.
+const ORDERED_I64_ZERO: u64 = 0x8000_0000_0000_0000;
+const COMMON_HANDLE_INT_PAYLOAD_LEN: usize = 8;
+
+// Prefer splitting inside the first common-handle integer payload when shard
+// bounds expose it. This avoids empty ranges before the datum flag/prefix while
+// keeping the plan no-prepass: all inputs are table and shard bounds.
+fn common_handle_first_int_split_points(
+    table_prefix: &[u8],
+    shard_range: &TableRowKeyRange,
+    max_split_points: usize,
+    previous_exact_span: Option<u64>,
+) -> Vec<Vec<u8>> {
+    if max_split_points == 0 {
+        return Vec::new();
+    }
+    let Some(lower) = common_handle_first_int_lower(table_prefix, shard_range.start()) else {
+        return Vec::new();
+    };
+    let Some(upper) = common_handle_first_int_upper(table_prefix, shard_range, previous_exact_span)
+    else {
+        return Vec::new();
+    };
+    let mut key_prefix = table_prefix.to_vec();
+    key_prefix.push(INT_FLAG);
+    ordered_u64_split_points(&key_prefix, lower, upper, max_split_points)
+        .into_iter()
+        .filter(|point| {
+            shard_range.start() < point.as_slice() && point.as_slice() < shard_range.end()
+        })
+        .collect()
+}
+
+fn common_handle_first_int_lower(table_prefix: &[u8], start: &[u8]) -> Option<u64> {
+    if start == table_prefix {
+        return Some(ORDERED_I64_ZERO);
+    }
+    read_common_handle_first_int(table_prefix, start)
+}
+
+fn common_handle_first_int_upper(
+    table_prefix: &[u8],
+    shard_range: &TableRowKeyRange,
+    previous_exact_span: Option<u64>,
+) -> Option<u64> {
+    if let Some(upper) = read_common_handle_first_int(table_prefix, shard_range.end()) {
+        return Some(upper);
+    }
+    if shard_range.end().starts_with(table_prefix) {
+        return None;
+    }
+    let lower = read_common_handle_first_int(table_prefix, shard_range.start())?;
+    estimate_common_handle_tail_upper(lower, previous_exact_span)
+}
+
+fn common_handle_first_int_exact_span(
+    table_prefix: &[u8],
+    shard_range: &TableRowKeyRange,
+) -> Option<u64> {
+    let lower = common_handle_first_int_lower(table_prefix, shard_range.start())?;
+    let upper = read_common_handle_first_int(table_prefix, shard_range.end())?;
+    upper.checked_sub(lower).filter(|span| *span > 1)
+}
+
+fn read_common_handle_first_int(table_prefix: &[u8], key: &[u8]) -> Option<u64> {
+    if !key.starts_with(table_prefix) || key.get(table_prefix.len()).copied() != Some(INT_FLAG) {
+        return None;
+    }
+    let payload_start = table_prefix.len() + 1;
+    let payload_end = payload_start + COMMON_HANDLE_INT_PAYLOAD_LEN;
+    let payload = key.get(payload_start..payload_end)?.try_into().ok()?;
+    Some(u64::from_be_bytes(payload))
+}
+
+fn estimate_common_handle_tail_upper(lower: u64, previous_exact_span: Option<u64>) -> Option<u64> {
+    if let Some(span) = previous_exact_span.filter(|span| *span > 1) {
+        return lower.checked_add(span);
+    }
+    let low_byte_tail = 0x100 - (lower & 0xff);
+    lower.checked_add(low_byte_tail.max(4))
+}
+
+fn ordered_u64_split_points(
+    key_prefix: &[u8],
+    lower_exclusive: u64,
+    upper_exclusive: u64,
+    max_split_points: usize,
+) -> Vec<Vec<u8>> {
+    let Some(available) = upper_exclusive
+        .checked_sub(lower_exclusive)
+        .and_then(|span| span.checked_sub(1))
+    else {
+        return Vec::new();
+    };
+    let wanted = max_split_points.min(usize::try_from(available).unwrap_or(usize::MAX));
+    (1..=wanted)
+        .map(|ordinal| {
+            let position = (ordinal as u128) * (u128::from(available) + 1) / (wanted as u128 + 1);
+            let encoded = lower_exclusive + u64::try_from(position).unwrap();
+            let mut point = Vec::with_capacity(key_prefix.len() + COMMON_HANDLE_INT_PAYLOAD_LEN);
+            point.extend_from_slice(key_prefix);
+            point.extend_from_slice(&encoded.to_be_bytes());
+            point
+        })
+        .collect()
 }
 
 fn lexicographic_byte_split_points(

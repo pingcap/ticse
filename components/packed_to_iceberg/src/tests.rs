@@ -1123,6 +1123,26 @@ fn print_playground_byte_split_probe(
     }
 }
 
+fn assert_order_line_byte_split_improvement(
+    counts: &[PlaygroundByteSplitRangeCount],
+    shard_count: usize,
+    target_ranges_per_shard: usize,
+) {
+    if target_ranges_per_shard != 4 {
+        return;
+    }
+    let row_count: u64 = counts.iter().map(|count| count.row_count).sum();
+    let max_range_rows = counts
+        .iter()
+        .map(|count| count.row_count)
+        .max()
+        .unwrap_or(0);
+    let average_range_rows = row_count as f64 / counts.len().max(1) as f64;
+    assert_eq!(counts.len(), shard_count * target_ranges_per_shard);
+    assert!(counts.iter().all(|count| count.row_count > 0));
+    assert!(max_range_rows as f64 / average_range_rows.max(1.0) <= 1.25);
+}
+
 fn rescan_split_plan_counts(
     ctx: &mut PackedExportContext,
     table: &ResolvedExportTable,
@@ -3557,7 +3577,8 @@ fn Playground_probe_real_tpcc300_selected_table_byte_splits() {
     let table_range = TableRowKeyRange::new(ctx.keyspace_id(), table.table_info.id);
     let shard_ranges = ctx.shard_scan_ranges(&table_range);
     let split_ranges =
-        byte_split_table_row_key_ranges(&shard_ranges, target_ranges_per_shard).unwrap();
+        byte_split_table_row_key_ranges(&table_range, &shard_ranges, target_ranges_per_shard)
+            .unwrap();
 
     assert_byte_split_ranges_cover_shards(&split_ranges, &shard_ranges);
     let started = Instant::now();
@@ -3569,6 +3590,11 @@ fn Playground_probe_real_tpcc300_selected_table_byte_splits() {
     assert!(row_count > 0);
     if table_name.eq_ignore_ascii_case("order_line") {
         assert_eq!(row_count, 90_016_327);
+        assert_order_line_byte_split_improvement(
+            &counts,
+            shard_ranges.len(),
+            target_ranges_per_shard,
+        );
     }
 }
 

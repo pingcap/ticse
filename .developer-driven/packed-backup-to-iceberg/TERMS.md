@@ -132,3 +132,6 @@ Reusable Row-Key Split Plan
 
 Lexicographic Byte Split
 不先扫 visible row keys，只据 table+shard 既有 key bounds 取若干 byte-order split point。其半开 ranges 必须 chain 成原 bounds；row count 需另行 probe，且可大不均。
+
+Common-Handle Integer Byte Split
+`Lexicographic Byte Split` 之一种 TiDB row-key aware refine：若 shard bounds 现出 common handle 首个 integer datum（`INT_FLAG + ordered i64`），则于此 integer payload 内取 split point；首 shard 可由 table prefix 至首 boundary，尾 shard 可借前一 exact span 估尾界，仍不扫 visible keys。
