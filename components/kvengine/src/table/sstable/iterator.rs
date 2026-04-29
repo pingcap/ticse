@@ -256,7 +256,6 @@ impl TableIterator {
     }
 
     fn reset(&mut self) {
-        self.b_pos = 0;
         self.err = None;
         self.iter_state = IterState::NewVersion;
         self.old_bi.reset_current_entry();
@@ -289,6 +288,15 @@ impl TableIterator {
             });
         self.bi.set_block(block);
         true
+    }
+
+    #[maybe_async::both]
+    async fn set_block_for_seek(&mut self, b_pos: usize) -> bool {
+        let b_pos = b_pos as i32;
+        if !self.bi.b.is_empty() && self.b_pos == b_pos {
+            return true;
+        }
+        self.set_block(b_pos).await
     }
 
     #[maybe_async::both]
@@ -348,7 +356,7 @@ impl TableIterator {
 
     #[maybe_async::both]
     async fn seek_in_block(&mut self, b_pos: usize, key: InnerKey<'_>) {
-        if !self.set_block(b_pos as i32).await {
+        if !self.set_block_for_seek(b_pos).await {
             return;
         }
         self.bi.seek(key);
@@ -357,7 +365,7 @@ impl TableIterator {
 
     #[maybe_async::both]
     async fn seek_from_offset(&mut self, b_pos: usize, offset: usize, key: InnerKey<'_>) {
-        if !self.set_block(b_pos as i32).await {
+        if !self.set_block_for_seek(b_pos).await {
             return;
         }
         self.bi.set_idx(offset as i32);
