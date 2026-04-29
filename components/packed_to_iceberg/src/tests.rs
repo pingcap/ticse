@@ -1572,6 +1572,7 @@ fn profile_playground_tpcc_table_sample(
         &row_schema,
         row_limit.min(crate::metadata::INITIAL_DATA_FILE_ROW_LIMIT),
     );
+    let mut row_decoder = row_schema.into_decoder();
     let range = TableRowKeyRange::new(ctx.keyspace_id(), table.table_info.id);
     let shard_count = ctx.shard_count(&range);
     let scanner = ctx.scanner();
@@ -1581,7 +1582,7 @@ fn profile_playground_tpcc_table_sample(
     scanner
         .for_each_visible_kv_in_range(range.start(), range.end(), |key, _, value| {
             let result = columns.push_visible_key_value_for_playground_profile(
-                &row_schema,
+                &mut row_decoder,
                 key,
                 value,
                 &mut scan,

@@ -14,7 +14,11 @@ use tidb_query_datatype::{
 
 #[cfg(test)]
 use crate::row_schema::PlaygroundScanDecodeProfile;
-use crate::{ErrorKind, Result, ResultContext, row_schema::ExportRowSchema, type_codec::TypeCodec};
+use crate::{
+    ErrorKind, Result, ResultContext,
+    row_schema::{ExportRowDecoder, ExportRowSchema},
+    type_codec::TypeCodec,
+};
 
 /// A user-facing `database.table` selector for export.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -186,8 +190,9 @@ impl ResolvedExportTable {
         pairs: Vec<(Vec<u8>, Vec<u8>)>,
     ) -> Result<ExportColumns> {
         let mut columns = ExportColumns::from_schema_with_capacity(&row_schema, pairs.len());
+        let mut row_decoder = row_schema.into_decoder();
         for (key, value) in pairs {
-            columns.push_visible_key_value(&row_schema, &key, &value)?;
+            columns.push_visible_key_value_with_decoder(&mut row_decoder, &key, &value)?;
         }
         Ok(columns)
     }
@@ -217,21 +222,21 @@ impl ExportColumns {
         }
     }
 
-    pub(crate) fn push_visible_key_value(
+    pub(crate) fn push_visible_key_value_with_decoder(
         &mut self,
-        row_schema: &ExportRowSchema,
+        row_decoder: &mut ExportRowDecoder,
         key: &[u8],
         value: &[u8],
     ) -> Result<()> {
         let (_, inner_key) = ApiV2::strip_keyspace(key)
             .with_context("failed to strip keyspace prefix from row key")?;
-        self.push_row(row_schema.decode_record_key_value(inner_key, value)?)
+        self.push_row(row_decoder.decode_record_key_value(inner_key, value)?)
     }
 
     #[cfg(test)]
     pub(crate) fn push_visible_key_value_for_playground_profile(
         &mut self,
-        row_schema: &ExportRowSchema,
+        row_decoder: &mut ExportRowDecoder,
         key: &[u8],
         value: &[u8],
         profile: &mut PlaygroundScanDecodeProfile,
@@ -246,8 +251,8 @@ impl ExportColumns {
             .with_context("failed to strip keyspace prefix from row key")?;
         profile.keyspace_strip_elapsed += strip_started.elapsed();
 
-        let row =
-            row_schema.decode_record_key_value_for_playground_profile(inner_key, value, profile)?;
+        let row = row_decoder
+            .decode_record_key_value_for_playground_profile(inner_key, value, profile)?;
         let append_started = Instant::now();
         self.push_row(row)?;
         profile.column_append_elapsed += append_started.elapsed();

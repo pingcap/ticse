@@ -829,12 +829,13 @@ fn scan_table_column_chunk_sync(
     assert!(row_limit > 0, "row_limit must be positive");
     let row_schema = crate::ExportRowSchema::new(&table.table_info)?;
     let mut columns = ExportColumns::from_schema_with_capacity(&row_schema, row_limit.min(16_384));
+    let mut row_decoder = row_schema.into_decoder();
     let mut row_count = 0usize;
     let mut last_key = None;
     let mut decode_error = None;
     scanner
         .for_each_visible_kv_in_range(range.start(), range.end(), |key, _, value| {
-            match columns.push_visible_key_value(&row_schema, key, value) {
+            match columns.push_visible_key_value_with_decoder(&mut row_decoder, key, value) {
                 Ok(()) => {
                     row_count += 1;
                     last_key = Some(key.to_vec());

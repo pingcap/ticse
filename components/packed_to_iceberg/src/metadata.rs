@@ -41,6 +41,7 @@ use crate::{
     ResultContext,
     context::{PackedExportContext, PackedExportObjectWriter, ScannedExportColumnChunk},
     export::TableRowKeyRange,
+    row_schema::ExportRowDecoder,
 };
 
 async fn read_staged_iceberg_bytes(
@@ -956,7 +957,7 @@ fn scan_initial_shard_range(
 struct InitialShardScanStream<'a> {
     table: &'a ResolvedExportTable,
     schema_batch: &'a IcebergColumnBatch,
-    row_schema: ExportRowSchema,
+    row_decoder: ExportRowDecoder,
     shard_idx: usize,
     sender: &'a mpsc::Sender<Result<InitialScannedShardBatch>>,
     columns: ExportColumns,
@@ -974,11 +975,12 @@ impl<'a> InitialShardScanStream<'a> {
         sender: &'a mpsc::Sender<Result<InitialScannedShardBatch>>,
     ) -> Result<Self> {
         let row_schema = ExportRowSchema::new(&table.table_info)?;
+        let columns = new_initial_data_file_columns(&row_schema);
         Ok(Self {
             table,
             schema_batch,
-            columns: new_initial_data_file_columns(&row_schema),
-            row_schema,
+            row_decoder: row_schema.into_decoder(),
+            columns,
             shard_idx,
             sender,
             row_count: 0,
@@ -1004,9 +1006,9 @@ impl<'a> InitialShardScanStream<'a> {
     }
 
     fn push_visible_key_value(&mut self, key: &[u8], value: &[u8]) -> bool {
-        if let Err(err) = self
-            .columns
-            .push_visible_key_value(&self.row_schema, key, value)
+        if let Err(err) =
+            self.columns
+                .push_visible_key_value_with_decoder(&mut self.row_decoder, key, value)
         {
             self.scan_error = Some(err);
             return false;
@@ -1038,7 +1040,7 @@ impl<'a> InitialShardScanStream<'a> {
     fn flush(&mut self, scan_decode_elapsed: Duration) -> Result<bool> {
         let chunk_columns = mem::replace(
             &mut self.columns,
-            new_initial_data_file_columns(&self.row_schema),
+            new_initial_data_file_columns(self.row_decoder.schema()),
         );
         self.row_count = 0;
         let scanned = build_scanned_initial_data_batch_from_columns(
