@@ -71,8 +71,13 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for Commit {
         let rows = self.keys.len();
         // Pessimistic txn needs key_hashes to wake up waiters
         let mut released_locks = ReleasedLocks::new();
+        let mut has_stale_pessimistic_lock_cleanup = false;
         for k in self.keys {
-            released_locks.push(commit(&mut txn, &mut reader, k, self.commit_ts).await?);
+            let released_lock = commit(&mut txn, &mut reader, k, self.commit_ts).await?;
+            if matches!(released_lock.as_ref(), Some(lock) if lock.commit_ts.is_zero()) {
+                has_stale_pessimistic_lock_cleanup = true;
+            }
+            released_locks.push(released_lock);
         }
 
         let pr = ProcessResult::TxnStatus {
@@ -81,7 +86,16 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for Commit {
         let backup_ts_checked = txn.take_checked_backup_ts();
         let mut write_data =
             WriteData::new(txn.into_modifies(), TxnExtra::default(), backup_ts_checked);
-        write_data.set_req_type(ReqType::Commit);
+        // `req_type` is used as the custom raft-log encoding selector here,
+        // not as the original RPC identity. A kv_commit batch with stale
+        // pessimistic-lock cleanup is routed through ResolveLock so it can
+        // reuse the existing delete-lock-only rollback format without adding a
+        // new persisted format. See upstream tikv/tikv#14557.
+        write_data.set_req_type(if has_stale_pessimistic_lock_cleanup {
+            ReqType::ResolveLock
+        } else {
+            ReqType::Commit
+        });
         write_data.set_allowed_on_disk_almost_full();
 
         fail::fail_point!("txn::commit_process_write_finish");
