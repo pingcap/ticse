@@ -180,3 +180,6 @@ A private row decode path where `ExportRowDecoder` materializes each column valu
 
 Sampled Materialization Detail
 Release-profile playground buckets that time tiny per-value work only on a fixed stride of decoded rows, then scale the sampled duration by the observed value count. This keeps scanner/callback totals close to the normal optimized profile while still separating row-format-v2 conversion, Datum decode, and direct column-vector push estimates.
+
+Residual Materialization Split
+Release-profile playground buckets that decompose `materialize_unattributed_after_direct_push_estimate_seconds` into sampled handle-datum materialization, row-value versus handle column-vector push, and remaining control-flow/profile overhead.

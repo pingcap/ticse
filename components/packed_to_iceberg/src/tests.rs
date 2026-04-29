@@ -1752,7 +1752,7 @@ fn print_playground_tpcc_materialize_profile_details(report: &PlaygroundTpccCpuP
             .as_secs_f64(),
     );
     eprintln!(
-        "Playground profile_materialize_push_detail table={} direct_push_sampled_estimate_seconds={:.6} direct_push_sampled_values={} direct_push_values={} materialize_unattributed_after_direct_push_estimate_seconds={:.6}",
+        "Playground profile_materialize_push_detail table={} direct_push_sampled_estimate_seconds={:.6} direct_push_sampled_values={} direct_push_values={} row_value_direct_push_estimate_seconds={:.6} row_value_direct_push_sampled_values={} row_value_direct_push_values={} handle_direct_push_estimate_seconds={:.6} handle_direct_push_sampled_values={} handle_direct_push_values={} materialize_unattributed_after_direct_push_estimate_seconds={:.6}",
         report.table_name,
         report
             .scan
@@ -1762,7 +1762,39 @@ fn print_playground_tpcc_materialize_profile_details(report: &PlaygroundTpccCpuP
         report.scan.column_direct_push_values,
         report
             .scan
+            .row_value_direct_push_estimated_elapsed()
+            .as_secs_f64(),
+        report.scan.row_value_direct_push_sampled_values,
+        report.scan.row_value_direct_push_values,
+        report
+            .scan
+            .handle_direct_push_estimated_elapsed()
+            .as_secs_f64(),
+        report.scan.handle_direct_push_sampled_values,
+        report.scan.handle_direct_push_values,
+        report
+            .scan
             .materialize_unattributed_after_direct_push_estimate_elapsed()
+            .as_secs_f64(),
+    );
+    eprintln!(
+        "Playground profile_materialize_residual_detail table={} common_handle_materialize_estimate_seconds={:.6} common_handle_materialize_sampled_values={} common_handle_materialize_values={} int_handle_materialize_estimate_seconds={:.6} int_handle_materialize_sampled_values={} int_handle_materialize_values={} materialize_control_flow_estimate_seconds={:.6}",
+        report.table_name,
+        report
+            .scan
+            .common_handle_materialize_estimated_elapsed()
+            .as_secs_f64(),
+        report.scan.common_handle_materialize_sampled_values,
+        report.scan.common_handle_materialize_values,
+        report
+            .scan
+            .int_handle_materialize_estimated_elapsed()
+            .as_secs_f64(),
+        report.scan.int_handle_materialize_sampled_values,
+        report.scan.int_handle_materialize_values,
+        report
+            .scan
+            .materialize_control_flow_estimated_elapsed()
             .as_secs_f64(),
     );
 }

@@ -57,6 +57,13 @@ enum ExportColumnSource {
     },
 }
 
+impl ExportColumnSource {
+    #[cfg(test)]
+    fn is_row_value(&self) -> bool {
+        matches!(self, ExportColumnSource::RowValue { .. })
+    }
+}
+
 struct CommonHandleDatums {
     datums: Vec<Datum>,
 }
@@ -196,9 +203,21 @@ pub(crate) struct PlaygroundScanDecodeProfile {
     pub(crate) row_value_datum_decode_sampled_elapsed: Duration,
     pub(crate) row_value_datum_decode_sampled_values: u64,
     pub(crate) row_value_datum_decode_values: u64,
+    pub(crate) common_handle_materialize_sampled_elapsed: Duration,
+    pub(crate) common_handle_materialize_sampled_values: u64,
+    pub(crate) common_handle_materialize_values: u64,
+    pub(crate) int_handle_materialize_sampled_elapsed: Duration,
+    pub(crate) int_handle_materialize_sampled_values: u64,
+    pub(crate) int_handle_materialize_values: u64,
     pub(crate) column_direct_push_sampled_elapsed: Duration,
     pub(crate) column_direct_push_sampled_values: u64,
     pub(crate) column_direct_push_values: u64,
+    pub(crate) row_value_direct_push_sampled_elapsed: Duration,
+    pub(crate) row_value_direct_push_sampled_values: u64,
+    pub(crate) row_value_direct_push_values: u64,
+    pub(crate) handle_direct_push_sampled_elapsed: Duration,
+    pub(crate) handle_direct_push_sampled_values: u64,
+    pub(crate) handle_direct_push_values: u64,
     pub(crate) column_append_elapsed: Duration,
     pub(crate) column_append_shape_check_elapsed: Duration,
     pub(crate) column_append_value_push_elapsed: Duration,
@@ -242,6 +261,27 @@ impl PlaygroundScanDecodeProfile {
             .saturating_sub(self.row_value_datum_decode_estimated_elapsed())
     }
 
+    pub(crate) fn common_handle_materialize_estimated_elapsed(&self) -> Duration {
+        scaled_profile_duration(
+            self.common_handle_materialize_sampled_elapsed,
+            self.common_handle_materialize_values,
+            self.common_handle_materialize_sampled_values,
+        )
+    }
+
+    pub(crate) fn int_handle_materialize_estimated_elapsed(&self) -> Duration {
+        scaled_profile_duration(
+            self.int_handle_materialize_sampled_elapsed,
+            self.int_handle_materialize_values,
+            self.int_handle_materialize_sampled_values,
+        )
+    }
+
+    pub(crate) fn handle_materialize_estimated_elapsed(&self) -> Duration {
+        self.common_handle_materialize_estimated_elapsed()
+            .saturating_add(self.int_handle_materialize_estimated_elapsed())
+    }
+
     pub(crate) fn column_direct_push_estimated_elapsed(&self) -> Duration {
         scaled_profile_duration(
             self.column_direct_push_sampled_elapsed,
@@ -250,13 +290,55 @@ impl PlaygroundScanDecodeProfile {
         )
     }
 
+    pub(crate) fn row_value_direct_push_estimated_elapsed(&self) -> Duration {
+        scaled_profile_duration(
+            self.row_value_direct_push_sampled_elapsed,
+            self.row_value_direct_push_values,
+            self.row_value_direct_push_sampled_values,
+        )
+    }
+
+    pub(crate) fn handle_direct_push_estimated_elapsed(&self) -> Duration {
+        scaled_profile_duration(
+            self.handle_direct_push_sampled_elapsed,
+            self.handle_direct_push_values,
+            self.handle_direct_push_sampled_values,
+        )
+    }
+
     pub(crate) fn materialize_unattributed_after_direct_push_estimate_elapsed(&self) -> Duration {
         self.column_materialize_non_lookup_overhead_elapsed()
             .saturating_sub(self.column_direct_push_estimated_elapsed())
     }
 
+    pub(crate) fn materialize_control_flow_estimated_elapsed(&self) -> Duration {
+        self.materialize_unattributed_after_direct_push_estimate_elapsed()
+            .saturating_sub(self.handle_materialize_estimated_elapsed())
+    }
+
     fn should_sample_materialize_detail(&self) -> bool {
         self.row_count % MATERIALIZE_DETAIL_PROFILE_SAMPLE_STRIDE == 0
+    }
+
+    fn record_direct_push_value(&mut self, source: &ExportColumnSource) {
+        self.column_direct_push_values += 1;
+        if source.is_row_value() {
+            self.row_value_direct_push_values += 1;
+        } else {
+            self.handle_direct_push_values += 1;
+        }
+    }
+
+    fn record_direct_push_sample(&mut self, source: &ExportColumnSource, elapsed: Duration) {
+        self.column_direct_push_sampled_elapsed += elapsed;
+        self.column_direct_push_sampled_values += 1;
+        if source.is_row_value() {
+            self.row_value_direct_push_sampled_elapsed += elapsed;
+            self.row_value_direct_push_sampled_values += 1;
+        } else {
+            self.handle_direct_push_sampled_elapsed += elapsed;
+            self.handle_direct_push_sampled_values += 1;
+        }
     }
 
     pub(crate) fn column_append_other_overhead_elapsed(&self) -> Duration {
@@ -824,14 +906,15 @@ impl ExportRowSchema {
                 let datum = self.materialize_column_source_for_playground_profile(
                     &row, scratch, int_handle, source, profile,
                 )?;
-                profile.column_direct_push_values += 1;
+                profile.record_direct_push_value(source);
                 if should_sample_materialize_detail {
                     let timer_overhead = profile_timer_overhead();
                     let push_started = Instant::now();
                     columns.columns[destination_index].values.push(datum);
-                    profile.column_direct_push_sampled_elapsed +=
-                        push_started.elapsed().saturating_sub(timer_overhead);
-                    profile.column_direct_push_sampled_values += 1;
+                    profile.record_direct_push_sample(
+                        source,
+                        push_started.elapsed().saturating_sub(timer_overhead),
+                    );
                 } else {
                     columns.columns[destination_index].values.push(datum);
                 }
@@ -910,8 +993,75 @@ impl ExportRowSchema {
                     None => Ok(Datum::Null),
                 }
             }
-            _ => self.materialize_column_source(row, scratch, int_handle, source),
+            ExportColumnSource::CommonHandle { .. } => self
+                .materialize_common_handle_for_playground_profile(
+                    row, scratch, int_handle, source, profile,
+                ),
+            ExportColumnSource::IntHandle { .. } => self
+                .materialize_int_handle_for_playground_profile(
+                    row, scratch, int_handle, source, profile,
+                ),
         }
+    }
+
+    #[cfg(test)]
+    #[inline]
+    fn materialize_common_handle_for_playground_profile(
+        &self,
+        row: &RowValueSource<'_>,
+        scratch: &mut RowDecodeScratch,
+        int_handle: Option<i64>,
+        source: &ExportColumnSource,
+        profile: &mut PlaygroundScanDecodeProfile,
+    ) -> Result<Datum> {
+        profile.common_handle_materialize_values += 1;
+        self.materialize_handle_for_playground_profile(row, scratch, int_handle, source, profile)
+    }
+
+    #[cfg(test)]
+    #[inline]
+    fn materialize_int_handle_for_playground_profile(
+        &self,
+        row: &RowValueSource<'_>,
+        scratch: &mut RowDecodeScratch,
+        int_handle: Option<i64>,
+        source: &ExportColumnSource,
+        profile: &mut PlaygroundScanDecodeProfile,
+    ) -> Result<Datum> {
+        profile.int_handle_materialize_values += 1;
+        self.materialize_handle_for_playground_profile(row, scratch, int_handle, source, profile)
+    }
+
+    #[cfg(test)]
+    #[inline]
+    fn materialize_handle_for_playground_profile(
+        &self,
+        row: &RowValueSource<'_>,
+        scratch: &mut RowDecodeScratch,
+        int_handle: Option<i64>,
+        source: &ExportColumnSource,
+        profile: &mut PlaygroundScanDecodeProfile,
+    ) -> Result<Datum> {
+        if !profile.should_sample_materialize_detail() {
+            return self.materialize_column_source(row, scratch, int_handle, source);
+        }
+
+        let timer_overhead = profile_timer_overhead();
+        let started = Instant::now();
+        let result = self.materialize_column_source(row, scratch, int_handle, source);
+        let elapsed = started.elapsed().saturating_sub(timer_overhead);
+        match source {
+            ExportColumnSource::CommonHandle { .. } => {
+                profile.common_handle_materialize_sampled_elapsed += elapsed;
+                profile.common_handle_materialize_sampled_values += 1;
+            }
+            ExportColumnSource::IntHandle { .. } => {
+                profile.int_handle_materialize_sampled_elapsed += elapsed;
+                profile.int_handle_materialize_sampled_values += 1;
+            }
+            ExportColumnSource::RowValue { .. } => {}
+        }
+        result
     }
 
     pub(crate) fn column_names(&self) -> Vec<String> {
