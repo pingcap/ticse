@@ -32,7 +32,9 @@ use url::Url;
 use uuid::Uuid;
 
 #[cfg(test)]
-use crate::export::{PackedExportByteSplitRange, byte_split_table_row_key_ranges};
+use crate::export::{
+    PackedExportByteSplitRange, PackedExportRowKeyKind, byte_split_table_row_key_ranges,
+};
 use crate::{
     ErrorKind, ExportColumns, ExportRowSchema, IcebergColumnBatch, IcebergDataFileFacts,
     PackedExportRowKeyRange, PackedExportTableSplitPlan, ResolvedExportTable, Result,
@@ -1562,8 +1564,12 @@ impl PackedExportContext {
     ) -> Result<InitialDataFileScanTasks> {
         let table_range = TableRowKeyRange::new(self.keyspace_id(), table.table_info.id);
         let shard_ranges = self.shard_scan_ranges(&table_range);
-        let split_ranges =
-            byte_split_table_row_key_ranges(&table_range, &shard_ranges, ranges_per_shard)?;
+        let split_ranges = byte_split_table_row_key_ranges(
+            &table_range,
+            &shard_ranges,
+            ranges_per_shard,
+            PackedExportRowKeyKind::from_table_info(&table.table_info),
+        )?;
         let tasks = initial_scan_tasks_from_byte_split_ranges(shard_ranges.len(), split_ranges);
         Ok(InitialDataFileScanTasks {
             tasks,

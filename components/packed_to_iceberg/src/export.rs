@@ -343,6 +343,22 @@ pub(crate) struct PackedExportByteSplitRange {
     pub(crate) end_key: Vec<u8>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PackedExportRowKeyKind {
+    IntHandle,
+    CommonHandle,
+}
+
+impl PackedExportRowKeyKind {
+    pub(crate) fn from_table_info(table_info: &TableInfo) -> Self {
+        if table_info.is_common_handle {
+            Self::CommonHandle
+        } else {
+            Self::IntHandle
+        }
+    }
+}
+
 /// The half-open key range that covers one table's TiDB record keys.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct TableRowKeyRange {
@@ -386,6 +402,7 @@ pub(crate) fn byte_split_table_row_key_ranges(
     table_range: &TableRowKeyRange,
     shard_ranges: &[TableRowKeyRange],
     ranges_per_shard: usize,
+    row_key_kind: PackedExportRowKeyKind,
 ) -> Result<Vec<PackedExportByteSplitRange>> {
     if ranges_per_shard == 0 {
         return Err(ErrorKind::RawMessage(
@@ -394,45 +411,57 @@ pub(crate) fn byte_split_table_row_key_ranges(
         .into());
     }
     let mut ranges = Vec::new();
-    let mut previous_common_handle_int_span = None;
+    let mut previous_exact_int_span = None;
     for (shard_index, shard_range) in shard_ranges.iter().enumerate() {
         let split_points = byte_split_points_for_shard(
             table_range.start(),
             shard_range,
             ranges_per_shard - 1,
-            previous_common_handle_int_span,
+            row_key_kind,
+            previous_exact_int_span,
         )?;
-        if let Some(span) = common_handle_first_int_exact_span(table_range.start(), shard_range) {
-            previous_common_handle_int_span = Some(span);
+        if let Some(span) = exact_first_int_span(table_range.start(), shard_range, row_key_kind) {
+            previous_exact_int_span = Some(span);
         }
-        let mut start_key = shard_range.start().to_vec();
-        for (split_index, end_key) in split_points
-            .into_iter()
-            .chain(std::iter::once(shard_range.end().to_vec()))
-            .enumerate()
-        {
-            ranges.push(PackedExportByteSplitRange {
-                shard_index,
-                split_index,
-                start_key: std::mem::replace(&mut start_key, end_key.clone()),
-                end_key,
-            });
-        }
+        push_byte_split_ranges(&mut ranges, shard_index, shard_range, split_points);
     }
     Ok(ranges)
+}
+
+fn push_byte_split_ranges(
+    ranges: &mut Vec<PackedExportByteSplitRange>,
+    shard_index: usize,
+    shard_range: &TableRowKeyRange,
+    split_points: Vec<Vec<u8>>,
+) {
+    let mut start_key = shard_range.start().to_vec();
+    for (split_index, end_key) in split_points
+        .into_iter()
+        .chain(std::iter::once(shard_range.end().to_vec()))
+        .enumerate()
+    {
+        ranges.push(PackedExportByteSplitRange {
+            shard_index,
+            split_index,
+            start_key: std::mem::replace(&mut start_key, end_key.clone()),
+            end_key,
+        });
+    }
 }
 
 fn byte_split_points_for_shard(
     table_prefix: &[u8],
     shard_range: &TableRowKeyRange,
     max_split_points: usize,
-    previous_common_handle_int_span: Option<u64>,
+    row_key_kind: PackedExportRowKeyKind,
+    previous_exact_int_span: Option<u64>,
 ) -> Result<Vec<Vec<u8>>> {
-    let points = common_handle_first_int_split_points(
+    let points = row_key_int_split_points(
         table_prefix,
         shard_range,
         max_split_points,
-        previous_common_handle_int_span,
+        row_key_kind,
+        previous_exact_int_span,
     );
     if !points.is_empty() {
         return Ok(points);
@@ -443,29 +472,35 @@ fn byte_split_points_for_shard(
 // TiDB datum::INT_FLAG stores i64 as sign-flipped big-endian bytes, so
 // logical zero is the first ordinary positive handle boundary.
 const ORDERED_I64_ZERO: u64 = 0x8000_0000_0000_0000;
-const COMMON_HANDLE_INT_PAYLOAD_LEN: usize = 8;
+const INT_HANDLE_PAYLOAD_LEN: usize = 8;
+const INT_HANDLE_POSITIVE_WINDOW_PER_RANGE: u64 = 1_000_000;
 
-// Prefer splitting inside the first common-handle integer payload when shard
-// bounds expose it. This avoids empty ranges before the datum flag/prefix while
-// keeping the plan no-prepass: all inputs are table and shard bounds.
-fn common_handle_first_int_split_points(
+// Prefer splitting inside the first integer payload when shard bounds expose
+// it. This avoids empty ranges before the datum flag/prefix while keeping the
+// plan no-prepass: all inputs are table and shard bounds.
+fn row_key_int_split_points(
     table_prefix: &[u8],
     shard_range: &TableRowKeyRange,
     max_split_points: usize,
+    row_key_kind: PackedExportRowKeyKind,
     previous_exact_span: Option<u64>,
 ) -> Vec<Vec<u8>> {
     if max_split_points == 0 {
         return Vec::new();
     }
-    let Some(lower) = common_handle_first_int_lower(table_prefix, shard_range.start()) else {
+    let Some(lower) = first_int_lower(table_prefix, shard_range.start(), row_key_kind) else {
         return Vec::new();
     };
-    let Some(upper) = common_handle_first_int_upper(table_prefix, shard_range, previous_exact_span)
-    else {
+    let Some(upper) = first_int_upper(
+        table_prefix,
+        shard_range,
+        row_key_kind,
+        previous_exact_span,
+        max_split_points,
+    ) else {
         return Vec::new();
     };
-    let mut key_prefix = table_prefix.to_vec();
-    key_prefix.push(INT_FLAG);
+    let key_prefix = first_int_key_prefix(table_prefix, row_key_kind);
     ordered_u64_split_points(&key_prefix, lower, upper, max_split_points)
         .into_iter()
         .filter(|point| {
@@ -474,53 +509,116 @@ fn common_handle_first_int_split_points(
         .collect()
 }
 
-fn common_handle_first_int_lower(table_prefix: &[u8], start: &[u8]) -> Option<u64> {
+fn first_int_lower(
+    table_prefix: &[u8],
+    start: &[u8],
+    row_key_kind: PackedExportRowKeyKind,
+) -> Option<u64> {
     if start == table_prefix {
         return Some(ORDERED_I64_ZERO);
     }
-    read_common_handle_first_int(table_prefix, start)
+    read_first_int_payload(table_prefix, start, row_key_kind)
 }
 
-fn common_handle_first_int_upper(
+fn first_int_upper(
     table_prefix: &[u8],
     shard_range: &TableRowKeyRange,
+    row_key_kind: PackedExportRowKeyKind,
     previous_exact_span: Option<u64>,
+    max_split_points: usize,
 ) -> Option<u64> {
-    if let Some(upper) = read_common_handle_first_int(table_prefix, shard_range.end()) {
+    if let Some(upper) = read_first_int_payload(table_prefix, shard_range.end(), row_key_kind) {
         return Some(upper);
     }
     if shard_range.end().starts_with(table_prefix) {
         return None;
     }
-    let lower = read_common_handle_first_int(table_prefix, shard_range.start())?;
-    estimate_common_handle_tail_upper(lower, previous_exact_span)
+    let lower = first_int_tail_lower(table_prefix, shard_range, row_key_kind)?;
+    match row_key_kind {
+        PackedExportRowKeyKind::CommonHandle => {
+            common_handle_tail_upper(lower, previous_exact_span)
+        }
+        PackedExportRowKeyKind::IntHandle => int_handle_tail_upper(
+            lower,
+            previous_exact_span,
+            max_split_points.saturating_add(1),
+        ),
+    }
 }
 
-fn common_handle_first_int_exact_span(
+fn first_int_tail_lower(
     table_prefix: &[u8],
     shard_range: &TableRowKeyRange,
+    row_key_kind: PackedExportRowKeyKind,
 ) -> Option<u64> {
-    let lower = common_handle_first_int_lower(table_prefix, shard_range.start())?;
-    let upper = read_common_handle_first_int(table_prefix, shard_range.end())?;
+    if row_key_kind == PackedExportRowKeyKind::IntHandle && shard_range.start() == table_prefix {
+        return Some(ORDERED_I64_ZERO);
+    }
+    read_first_int_payload(table_prefix, shard_range.start(), row_key_kind)
+}
+
+fn exact_first_int_span(
+    table_prefix: &[u8],
+    shard_range: &TableRowKeyRange,
+    row_key_kind: PackedExportRowKeyKind,
+) -> Option<u64> {
+    let lower = first_int_lower(table_prefix, shard_range.start(), row_key_kind)?;
+    let upper = read_first_int_payload(table_prefix, shard_range.end(), row_key_kind)?;
     upper.checked_sub(lower).filter(|span| *span > 1)
 }
 
-fn read_common_handle_first_int(table_prefix: &[u8], key: &[u8]) -> Option<u64> {
-    if !key.starts_with(table_prefix) || key.get(table_prefix.len()).copied() != Some(INT_FLAG) {
-        return None;
-    }
-    let payload_start = table_prefix.len() + 1;
-    let payload_end = payload_start + COMMON_HANDLE_INT_PAYLOAD_LEN;
+fn read_first_int_payload(
+    table_prefix: &[u8],
+    key: &[u8],
+    row_key_kind: PackedExportRowKeyKind,
+) -> Option<u64> {
+    let payload_start = match row_key_kind {
+        PackedExportRowKeyKind::CommonHandle => common_handle_int_payload_start(table_prefix, key)?,
+        PackedExportRowKeyKind::IntHandle => int_handle_payload_start(table_prefix, key)?,
+    };
+    let payload_end = payload_start + INT_HANDLE_PAYLOAD_LEN;
     let payload = key.get(payload_start..payload_end)?.try_into().ok()?;
     Some(u64::from_be_bytes(payload))
 }
 
-fn estimate_common_handle_tail_upper(lower: u64, previous_exact_span: Option<u64>) -> Option<u64> {
+fn common_handle_int_payload_start(table_prefix: &[u8], key: &[u8]) -> Option<usize> {
+    if !key.starts_with(table_prefix) || key.get(table_prefix.len()).copied() != Some(INT_FLAG) {
+        return None;
+    }
+    Some(table_prefix.len() + 1)
+}
+
+fn int_handle_payload_start(table_prefix: &[u8], key: &[u8]) -> Option<usize> {
+    key.starts_with(table_prefix).then_some(table_prefix.len())
+}
+
+fn first_int_key_prefix(table_prefix: &[u8], row_key_kind: PackedExportRowKeyKind) -> Vec<u8> {
+    let mut key_prefix = table_prefix.to_vec();
+    if row_key_kind == PackedExportRowKeyKind::CommonHandle {
+        key_prefix.push(INT_FLAG);
+    }
+    key_prefix
+}
+
+fn common_handle_tail_upper(lower: u64, previous_exact_span: Option<u64>) -> Option<u64> {
     if let Some(span) = previous_exact_span.filter(|span| *span > 1) {
         return lower.checked_add(span);
     }
     let low_byte_tail = 0x100 - (lower & 0xff);
     lower.checked_add(low_byte_tail.max(4))
+}
+
+fn int_handle_tail_upper(
+    lower: u64,
+    previous_exact_span: Option<u64>,
+    target_range_count: usize,
+) -> Option<u64> {
+    if let Some(span) = previous_exact_span.filter(|span| *span > 1) {
+        return lower.checked_add(span);
+    }
+    let range_count = u64::try_from(target_range_count).ok()?;
+    let span = range_count.checked_mul(INT_HANDLE_POSITIVE_WINDOW_PER_RANGE)?;
+    lower.checked_add(span)
 }
 
 fn ordered_u64_split_points(
@@ -540,7 +638,7 @@ fn ordered_u64_split_points(
         .map(|ordinal| {
             let position = (ordinal as u128) * (u128::from(available) + 1) / (wanted as u128 + 1);
             let encoded = lower_exclusive + u64::try_from(position).unwrap();
-            let mut point = Vec::with_capacity(key_prefix.len() + COMMON_HANDLE_INT_PAYLOAD_LEN);
+            let mut point = Vec::with_capacity(key_prefix.len() + INT_HANDLE_PAYLOAD_LEN);
             point.extend_from_slice(key_prefix);
             point.extend_from_slice(&encoded.to_be_bytes());
             point

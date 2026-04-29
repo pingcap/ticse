@@ -139,5 +139,8 @@ Lexicographic Byte Split
 Common-Handle Integer Byte Split
 `Lexicographic Byte Split` 之一种 TiDB row-key aware refine：若 shard bounds 现出 common handle 首个 integer datum（`INT_FLAG + ordered i64`），则于此 integer payload 内取 split point；首 shard 可由 table prefix 至首 boundary，尾 shard 可借前一 exact span 估尾界，仍不扫 visible keys。
 
+Int-Handle Positive Window Byte Split
+A `Lexicographic Byte Split` refine for TiDB record keys whose handle is the row-key suffix itself. When a one-shard table range only exposes the table prefix and next table prefix, the playground byte-split planner inserts ordered positive-int-handle split points at a fixed one-million-handle cadence, so tables such as TPCC `history` can feed several scan tasks without a visible-key prepass.
+
 Byte-Split Publish
 Playground-only publish experiment that feeds no-prepass byte split ranges into the existing bounded scan queue. It derives scan tasks from table/shard key bounds, not visible row-key planning, and remains non-default.
