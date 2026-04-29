@@ -18,6 +18,10 @@ jobs:
       COVERAGE_BUCKET: ${{ vars.MINIO_COVERAGE_BUCKET }}
       COVERAGE_OBJECT_PREFIX: cse
     steps:
+      - name: Check out Code
+        uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.GIT_ACTION_BOT }}
       - name: Install AWS CLI
         run: |
           set -euo pipefail
@@ -35,11 +39,6 @@ jobs:
           AWS_EC2_METADATA_DISABLED: true
           MINIO_ENDPOINT: ${{ secrets.MINIO_ENDPOINT }}
         run: ./scripts/coverage/check_duplicate.sh
-      - name: Check out Code
-        if: steps.check-duplicate.outputs.run != 'false'
-        uses: actions/checkout@v4
-        with:
-          token: ${{ secrets.GIT_ACTION_BOT }}
       - name: Generate Coverage Report
         if: steps.check-duplicate.outputs.run != 'false'
         run: |
