@@ -110,13 +110,6 @@ impl Tikv for CopService {
         let handle_start = Instant::now_coarse();
         let tag = get_cop_req_tag(&req);
         let resource_tag = self.ctx.resource_tag_factory.new_tag(req.get_context());
-        info!(
-            "received remote cop grpc request";
-            "tag" => &tag,
-            "req_type" => req.get_tp(),
-            "range_count" => req.get_ranges().len(),
-            "peer" => ?ctx.peer(),
-        );
         if self.ctx.config.black_list.rejects_request(&req) {
             warn!("request rejected by blacklist"; "tag" => &tag);
             REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC.black_list.inc();

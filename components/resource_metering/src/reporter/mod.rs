@@ -186,26 +186,6 @@ impl Reporter {
     }
 }
 
-pub(crate) fn report_data_group_by(records: &[ResourceUsageRecord]) -> &'static str {
-    match records.first() {
-        Some(record) if record.has_region_record() => "region",
-        _ => "tag",
-    }
-}
-
-pub(crate) fn report_data_item_count(records: &[ResourceUsageRecord]) -> usize {
-    records
-        .iter()
-        .map(|record| {
-            if record.has_region_record() {
-                record.get_region_record().get_items().len()
-            } else {
-                record.get_record().get_items().len()
-            }
-        })
-        .sum()
-}
-
 /// `Task` represents a task scheduled in [Reporter].
 pub enum Task {
     Records(Arc<RawRecords>),
