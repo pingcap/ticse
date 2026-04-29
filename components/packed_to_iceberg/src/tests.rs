@@ -773,6 +773,51 @@ struct PlaygroundByteSplitPublishPlan {
     setup_elapsed: Duration,
 }
 
+#[derive(Clone, Debug, Default)]
+struct PlaygroundTpccPublishOptions {
+    publish_split_target_rows: Option<usize>,
+    reuse_split_plan_target_rows: Option<usize>,
+    byte_ranges_per_shard: Option<usize>,
+    publish_concurrency: Option<PlaygroundPublishConcurrencyLimits>,
+}
+
+impl PlaygroundTpccPublishOptions {
+    fn from_env() -> Self {
+        Self {
+            publish_split_target_rows: playground_publish_split_target_rows(),
+            reuse_split_plan_target_rows: playground_reuse_split_plan_target_rows(),
+            byte_ranges_per_shard: playground_publish_byte_ranges_per_shard(),
+            publish_concurrency: playground_publish_concurrency_limits(),
+        }
+    }
+
+    fn byte_split_with_concurrency(
+        ranges_per_shard: usize,
+        max_parallel_scans: usize,
+        max_parallel_writes: usize,
+    ) -> Self {
+        Self {
+            byte_ranges_per_shard: Some(ranges_per_shard),
+            publish_concurrency: Some(PlaygroundPublishConcurrencyLimits {
+                max_parallel_scans,
+                max_parallel_writes,
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn split_mode_count(&self) -> usize {
+        [
+            self.publish_split_target_rows.is_some(),
+            self.reuse_split_plan_target_rows.is_some(),
+            self.byte_ranges_per_shard.is_some(),
+        ]
+        .into_iter()
+        .filter(|enabled| *enabled)
+        .count()
+    }
+}
+
 struct PlaygroundReusableSplitPlan {
     plan: PackedExportTableSplitPlan,
     setup_elapsed: Duration,
@@ -1032,38 +1077,45 @@ fn publish_playground_tpcc_table(
     table: &ResolvedExportTable,
     warehouse_root: &str,
 ) -> PlaygroundTpccTableExportReport {
-    let publish_split_target_rows = playground_publish_split_target_rows();
-    let reuse_split_plan_target_rows = playground_reuse_split_plan_target_rows();
-    let byte_ranges_per_shard = playground_publish_byte_ranges_per_shard();
-    let publish_concurrency = playground_publish_concurrency_limits();
-    let split_mode_count = [
-        publish_split_target_rows.is_some(),
-        reuse_split_plan_target_rows.is_some(),
-        byte_ranges_per_shard.is_some(),
-    ]
-    .into_iter()
-    .filter(|enabled| *enabled)
-    .count();
+    let options = PlaygroundTpccPublishOptions::from_env();
+    publish_playground_tpcc_table_with_options(dfs, ctx, table, warehouse_root, &options)
+}
+
+fn publish_playground_tpcc_table_with_options(
+    dfs: &dyn Dfs,
+    ctx: &mut PackedExportContext,
+    table: &ResolvedExportTable,
+    warehouse_root: &str,
+    options: &PlaygroundTpccPublishOptions,
+) -> PlaygroundTpccTableExportReport {
     assert!(
-        split_mode_count <= 1,
+        options.split_mode_count() <= 1,
         "set only one playground split publish mode at a time"
     );
-    if let Some(target_rows) = publish_split_target_rows {
+    if let Some(target_rows) = options.publish_split_target_rows {
         ctx.enable_publish_row_key_splits(target_rows).unwrap();
     }
     let range = TableRowKeyRange::new(ctx.keyspace_id(), table.table_info.id);
     let shard_count = ctx.shard_count(&range);
     let table_name = format!("{}.{}", table.database_name, table.table_info.name.o);
-    configure_playground_publish_concurrency(ctx, &table_name, publish_concurrency.as_ref());
+    configure_playground_publish_concurrency(
+        ctx,
+        &table_name,
+        options.publish_concurrency.as_ref(),
+    );
     let reusable_split_plan = prepare_playground_reusable_split_plan(
         dfs,
         ctx,
         table,
         &table_name,
-        reuse_split_plan_target_rows,
+        options.reuse_split_plan_target_rows,
     );
-    let byte_split_publish =
-        prepare_playground_byte_split_publish(ctx, table, &table_name, byte_ranges_per_shard);
+    let byte_split_publish = prepare_playground_byte_split_publish(
+        ctx,
+        table,
+        &table_name,
+        options.byte_ranges_per_shard,
+    );
     let reused_split_plan_setup_elapsed = reusable_split_plan
         .as_ref()
         .map(|reusable| reusable.setup_elapsed);
@@ -1115,7 +1167,7 @@ fn publish_playground_tpcc_table(
         row_key_split_plan,
         reused_split_plan_setup_elapsed,
         byte_split_publish,
-        publish_concurrency,
+        publish_concurrency: options.publish_concurrency.clone(),
     }
 }
 
@@ -1487,6 +1539,185 @@ fn print_playground_tpcc_table_report(report: &PlaygroundTpccTableExportReport) 
             timing.scan_decode_elapsed.as_secs_f64(),
             timing.parquet_encode_elapsed.as_secs_f64(),
             timing.dfs_write_elapsed.as_secs_f64(),
+        );
+    }
+}
+
+#[derive(Clone, Debug)]
+struct PlaygroundTpccOverlapTableSpec {
+    table_name: String,
+    max_parallel_scans: usize,
+    max_parallel_writes: usize,
+    ranges_per_shard: usize,
+}
+
+impl PlaygroundTpccOverlapTableSpec {
+    fn new(
+        table_name: impl Into<String>,
+        max_parallel_scans: usize,
+        max_parallel_writes: usize,
+        ranges_per_shard: usize,
+    ) -> Self {
+        Self {
+            table_name: table_name.into(),
+            max_parallel_scans,
+            max_parallel_writes,
+            ranges_per_shard,
+        }
+    }
+
+    fn worker_slots(&self) -> usize {
+        self.max_parallel_scans + self.max_parallel_writes
+    }
+
+    fn publish_options(&self) -> PlaygroundTpccPublishOptions {
+        PlaygroundTpccPublishOptions::byte_split_with_concurrency(
+            self.ranges_per_shard,
+            self.max_parallel_scans,
+            self.max_parallel_writes,
+        )
+    }
+}
+
+fn playground_tpcc_overlap_table_specs() -> Vec<PlaygroundTpccOverlapTableSpec> {
+    env::var("PACKED_TO_ICEBERG_PLAYGROUND_OVERLAP_TABLES")
+        .ok()
+        .map(|value| {
+            value
+                .split(',')
+                .filter(|spec| !spec.trim().is_empty())
+                .map(parse_playground_tpcc_overlap_table_spec)
+                .collect()
+        })
+        .unwrap_or_else(|| {
+            vec![
+                PlaygroundTpccOverlapTableSpec::new("order_line", 6, 2, 8),
+                PlaygroundTpccOverlapTableSpec::new("orders", 1, 1, 8),
+            ]
+        })
+}
+
+fn parse_playground_tpcc_overlap_table_spec(spec: &str) -> PlaygroundTpccOverlapTableSpec {
+    let parts = spec.trim().split(':').collect::<Vec<_>>();
+    assert!(
+        parts.len() == 4,
+        "overlap table spec must be table:scan_workers:write_workers:ranges_per_shard"
+    );
+    PlaygroundTpccOverlapTableSpec::new(
+        parts[0],
+        parts[1].parse::<usize>().unwrap(),
+        parts[2].parse::<usize>().unwrap(),
+        parts[3].parse::<usize>().unwrap(),
+    )
+}
+
+fn assert_playground_tpcc_overlap_specs(specs: &[PlaygroundTpccOverlapTableSpec]) {
+    assert!(
+        !specs.is_empty(),
+        "overlap playground needs at least one table"
+    );
+    let total_worker_slots = specs
+        .iter()
+        .map(PlaygroundTpccOverlapTableSpec::worker_slots)
+        .sum::<usize>();
+    assert!(
+        total_worker_slots <= crate::metadata::INITIAL_DATA_FILE_PLAYGROUND_MAX_CONCURRENCY,
+        "overlap worker slots {total_worker_slots} exceed the ten-core playground cap"
+    );
+    let mut names = std::collections::BTreeSet::new();
+    for spec in specs {
+        assert!(
+            names.insert(spec.table_name.to_ascii_lowercase()),
+            "overlap table {} is listed more than once",
+            spec.table_name
+        );
+    }
+}
+
+fn publish_playground_tpcc_overlap_table(
+    dfs: Arc<dyn Dfs>,
+    packed: PackedBackup,
+    spec: PlaygroundTpccOverlapTableSpec,
+    warehouse_root: &str,
+) -> PlaygroundTpccTableExportReport {
+    let mut ctx =
+        PackedExportContext::from_packed_backup(&packed, dfs.clone(), MasterKey::new(&[7u8; 32]));
+    let dbs = block_on(ctx.load_schema()).unwrap();
+    let table = resolve_real_tpcc_business_table(&mut ctx, &dbs, &spec.table_name);
+    publish_playground_tpcc_table_with_options(
+        dfs.as_ref(),
+        &mut ctx,
+        &table,
+        warehouse_root,
+        &spec.publish_options(),
+    )
+}
+
+fn publish_playground_tpcc_overlap_tables(
+    dfs: Arc<dyn Dfs>,
+    packed: &PackedBackup,
+    specs: &[PlaygroundTpccOverlapTableSpec],
+    warehouse_root: &str,
+) -> Vec<PlaygroundTpccTableExportReport> {
+    let handles = specs
+        .iter()
+        .cloned()
+        .enumerate()
+        .map(|(spec_index, spec)| {
+            let dfs = dfs.clone();
+            let packed = packed.clone();
+            let warehouse_root = warehouse_root.to_owned();
+            std::thread::spawn(move || {
+                let report =
+                    publish_playground_tpcc_overlap_table(dfs, packed, spec, &warehouse_root);
+                (spec_index, report)
+            })
+        })
+        .collect::<Vec<_>>();
+    let mut reports = (0..specs.len()).map(|_| None).collect::<Vec<_>>();
+    for handle in handles {
+        let (spec_index, report) = handle.join().unwrap();
+        reports[spec_index] = Some(report);
+    }
+    reports.into_iter().map(Option::unwrap).collect()
+}
+
+fn print_playground_tpcc_overlap_report(
+    specs: &[PlaygroundTpccOverlapTableSpec],
+    reports: &[PlaygroundTpccTableExportReport],
+    elapsed: Duration,
+    warehouse_root: &str,
+) {
+    let total_worker_slots = specs
+        .iter()
+        .map(PlaygroundTpccOverlapTableSpec::worker_slots)
+        .sum::<usize>();
+    let sequential_seconds = reports
+        .iter()
+        .map(|report| report.elapsed.as_secs_f64())
+        .sum::<f64>();
+    let slowest = reports.iter().max_by_key(|report| report.elapsed).unwrap();
+    eprintln!(
+        "Playground tpcc300 overlap export: tables={} total_worker_slots={} elapsed_seconds={:.3} sequential_table_seconds={:.3} overlap_saved_seconds={:.3} slowest_table={} slowest_seconds={:.3} warehouse_root={}",
+        reports.len(),
+        total_worker_slots,
+        elapsed.as_secs_f64(),
+        sequential_seconds,
+        sequential_seconds - elapsed.as_secs_f64(),
+        slowest.table_name,
+        slowest.elapsed.as_secs_f64(),
+        warehouse_root,
+    );
+    for (spec, report) in specs.iter().zip(reports) {
+        eprintln!(
+            "Playground overlap_table table={} scan_workers={} write_workers={} ranges_per_shard={} elapsed_seconds={:.3} rows={} parquet_files={}",
+            report.table_name,
+            spec.max_parallel_scans,
+            spec.max_parallel_writes,
+            spec.ranges_per_shard,
+            report.elapsed.as_secs_f64(),
+            report.row_count,
+            report.parquet_files,
         );
     }
 }
@@ -2451,7 +2682,7 @@ fn build_iceberg_table_batch_maps_time_columns_to_timestamp_micros() {
             .and_utc()
             .timestamp_micros();
 
-    for field_idx in 1..=2 {
+    for field_idx in [1, 2] {
         assert_eq!(
             batch.columns[field_idx].field.field_type.as_ref(),
             &IcebergSpecType::Primitive(IcebergSpecPrimitiveType::Timestamp)
@@ -3733,6 +3964,42 @@ fn Playground_export_real_tpcc300_selected_business_table_to_parquet_with_chunk_
             .iter()
             .all(|timing| timing.row_count > 0),
         "selected TPCC timing report should describe non-empty row chunks"
+    );
+}
+
+#[test]
+#[ignore = "requires local MinIO real packed backup and writes overlapped TPCC tables"]
+#[allow(non_snake_case)]
+fn Playground_export_real_tpcc300_overlapped_business_tables_to_parquet_with_budget_report() {
+    test_util::init_log_for_test();
+
+    let dfs = real_packed_meta_dfs();
+    let packed =
+        get_packed_backup_meta_by_object_key(dfs.as_ref(), &real_packed_meta_object_key()).unwrap();
+    let specs = playground_tpcc_overlap_table_specs();
+    assert_playground_tpcc_overlap_specs(&specs);
+    let warehouse_root = format!(
+        "tmp/packed-to-iceberg-playground/overlap-tpcc/{}/{}",
+        packed.keyspace_id,
+        Uuid::new_v4()
+    );
+
+    let started = Instant::now();
+    let reports =
+        publish_playground_tpcc_overlap_tables(dfs.clone(), &packed, &specs, &warehouse_root);
+    let elapsed = started.elapsed();
+    for report in &reports {
+        print_playground_tpcc_table_report(report);
+    }
+    print_playground_tpcc_overlap_report(&specs, &reports, elapsed, &warehouse_root);
+
+    assert_eq!(reports.len(), specs.len());
+    assert!(reports.iter().all(|report| report.row_count > 0));
+    assert!(reports.iter().all(|report| report.parquet_files > 0));
+    assert!(
+        reports
+            .iter()
+            .all(|report| !report.metadata_location.is_empty())
     );
 }
 

@@ -150,3 +150,6 @@ Playground-only publish experiment that feeds no-prepass byte split ranges into 
 
 Playground Publish Concurrency
 Test-only worker limits for the streamed publish pipeline. `PACKED_TO_ICEBERG_PLAYGROUND_PUBLISH_SCAN_CONCURRENCY` bounds scan/decode workers, while `PACKED_TO_ICEBERG_PLAYGROUND_PUBLISH_WRITE_CONCURRENCY` bounds Parquet encode plus DFS write workers; both remain opt-in and capped at the ten-core playground budget.
+
+Table-Level Overlap Playground
+Ignored real playground that runs two or more TPCC table publishes at the same time. Each table gets its own normally constructed `PackedExportContext`, and `PACKED_TO_ICEBERG_PLAYGROUND_OVERLAP_TABLES` names per-table `table:scan_workers:write_workers:ranges_per_shard` slots whose total must stay within the ten-core playground cap.
