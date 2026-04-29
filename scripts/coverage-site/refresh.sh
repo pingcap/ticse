@@ -170,5 +170,4 @@ python3 /workspace/generate_index.py \
     --report-base-path "/storage/reports" \
     --site-title "${site_title}"
 
-chmod a+rX "${site_root}" "${site_root}/index.html" "${site_root}/index.json"
-chmod -R a+rX "${raw_root}" "${site_root}/latest"
+chmod -R a+rX "${site_root}"

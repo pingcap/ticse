@@ -10,7 +10,6 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote
 
 
 @dataclass
@@ -135,7 +134,6 @@ def build_rows(runs: list[CoverageRun], report_base_path: str) -> tuple[list[dic
         delta = None if previous_run is None else round(run.line_rate - previous_run.line_rate, 2)
         report_href = relative_href(report_base_path, run.report_index)
         lcov_href = relative_href(report_base_path, run.lcov_path)
-        compare_href = report_href if previous_run is None else f"{report_href}#previous={quote(previous_run.short_sha, safe='')}"
         row = {
             "generated_at": run.generated_dt.strftime("%Y-%m-%d %H:%M:%S UTC"),
             "branch": run.branch,
@@ -152,8 +150,6 @@ def build_rows(runs: list[CoverageRun], report_base_path: str) -> tuple[list[dic
             "delta_to_previous": delta,
             "report_href": report_href,
             "lcov_href": lcov_href,
-            "previous_report_href": None if previous_run is None else relative_href(report_base_path, previous_run.report_index),
-            "compare_href": compare_href,
         }
         rows.append(row)
         previous_by_branch[run.branch] = run
@@ -186,8 +182,8 @@ def render_html(title: str, rows: list[dict[str, Any]], latest_href: str, github
                 f"<td>{row['line_rate']:.2f}% ({row['line_hit']}/{row['line_found']})</td>"
                 f"<td>{row['function_rate']:.2f}% ({row['function_hit']}/{row['function_found']})</td>"
                 f"<td>{delta_text}</td>"
-                f"<td><a href=\"{html.escape(github_base_url)}/{html.escape(row['repository'])}/actions/runs/{html.escape(row['run_id'])}\">{html.escape(row['run_id'])}</a></td>"
-                f"<td><a href=\"{html.escape(row['compare_href'], quote=True)}\">report</a></td>"
+                f"<td><a href=\"{html.escape(github_base_url.rstrip('/'))}/{html.escape(row['repository'])}/actions/runs/{html.escape(row['run_id'])}\">{html.escape(row['run_id'])}</a></td>"
+                f"<td><a href=\"{html.escape(row['report_href'], quote=True)}\">report</a></td>"
                 f"<td><a href=\"{html.escape(row['lcov_href'], quote=True)}\">lcov</a></td>"
                 "</tr>"
             )
