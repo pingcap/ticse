@@ -6331,6 +6331,129 @@ mod tests {
         }
     }
 
+    // End-to-end: drive `end-point-memory-quota` through the real
+    // CopConfigManager (the one Endpoint hands out), then exercise both the
+    // admit-and-release and the reject paths. Guards the full online-config
+    // wiring plus the OwnedAllocated drop contract (in_use must return to 0
+    // after every request, on either path).
+    #[test]
+    fn test_memory_quota_via_online_config() {
+        use std::collections::HashMap;
+
+        use online_config::{ConfigChange, ConfigValue};
+
+        let engine = TestEngineBuilder::new().build().unwrap();
+        let read_pool = ReadPool::from(build_read_pool_for_test(
+            &CoprReadPoolConfig::default_for_test(),
+            engine,
+        ));
+        let cm = ConcurrencyManager::new(1.into());
+        let copr = Endpoint::<RocksEngine>::new(
+            &Config::default(),
+            read_pool.handle(),
+            cm,
+            None,
+            ResourceTagFactory::new_for_test(),
+            Arc::new(QuotaLimiter::default()),
+            None,
+            Arc::new(SecurityManager::default()),
+        );
+
+        let make_req = || {
+            let handler_builder = Box::new(|_, _: &_| {
+                Ok(UnaryFixture::new(Ok(coppb::Response::default())).into_boxed())
+            });
+            ParseCopRequestResult::default_for_test(handler_builder)
+        };
+
+        // Default quota admits the request and releases it on completion.
+        let resp = block_on(copr.handle_unary_request(make_req())).unwrap();
+        assert!(!resp.has_region_error(), "{:?}", resp);
+        assert_eq!(
+            copr.memory_quota.in_use(),
+            0,
+            "OwnedAllocated must release bytes on success"
+        );
+
+        // Drive a 1-byte quota through the online-config dispatch path.
+        let mut change: ConfigChange = HashMap::new();
+        change.insert("end_point_memory_quota".to_owned(), ConfigValue::Size(1));
+        let mut cfg_mgr = copr.config_manager();
+        cfg_mgr.dispatch(change).unwrap();
+        assert_eq!(copr.memory_quota.capacity(), 1);
+
+        // Rejection path: `ServerIsBusy` with "exceeding memory quota".
+        let res = block_on(copr.handle_unary_request(make_req()));
+        let resp = make_error_response(res.unwrap_err());
+        assert_eq!(resp.get_data().len(), 0);
+        let region_err = resp.get_region_error();
+        assert!(
+            region_err
+                .get_server_is_busy()
+                .reason
+                .contains("exceeding memory quota"),
+            "{:?}",
+            region_err.get_server_is_busy().reason
+        );
+        assert_eq!(
+            copr.memory_quota.in_use(),
+            0,
+            "rejected admission must not leave bytes accounted"
+        );
+
+        // Raising the cap via the same online-config path resumes traffic.
+        let mut change: ConfigChange = HashMap::new();
+        change.insert(
+            "end_point_memory_quota".to_owned(),
+            ConfigValue::Size(tikv_util::config::ReadableSize::mb(64).0),
+        );
+        cfg_mgr.dispatch(change).unwrap();
+        assert_eq!(
+            copr.memory_quota.capacity(),
+            tikv_util::config::ReadableSize::mb(64).0 as usize
+        );
+        let resp = block_on(copr.handle_unary_request(make_req())).unwrap();
+        assert!(!resp.has_region_error(), "{:?}", resp);
+        assert_eq!(copr.memory_quota.in_use(), 0);
+    }
+
+    // Admission rejection on the stream path. `test_memory_quota` only covers
+    // the unary path, so a regression in `handle_stream_request`'s
+    // `read_pool_spawn_with_memory_quota_check` call would otherwise slip
+    // through.
+    #[test]
+    fn test_memory_quota_stream_path() {
+        let engine = TestEngineBuilder::new().build().unwrap();
+        let read_pool = ReadPool::from(build_read_pool_for_test(
+            &CoprReadPoolConfig::default_for_test(),
+            engine,
+        ));
+        let cm = ConcurrencyManager::new(1.into());
+        let copr = Endpoint::<RocksEngine>::new(
+            &Config::default(),
+            read_pool.handle(),
+            cm,
+            None,
+            ResourceTagFactory::new_for_test(),
+            Arc::new(QuotaLimiter::default()),
+            None,
+            Arc::new(SecurityManager::default()),
+        );
+        copr.memory_quota.set_capacity(1);
+
+        let handler_builder = Box::new(|_, _: &_| {
+            Ok(StreamFixture::new(vec![Ok(coppb::Response::default())]).into_boxed())
+        });
+        let r = ParseCopRequestResult::default_for_test(handler_builder);
+        let res = copr.handle_stream_request(r);
+        assert!(
+            matches!(res, Err(Error::MemoryQuotaExceeded)),
+            "stream admission should reject with MemoryQuotaExceeded, got {:?}",
+            res.err()
+        );
+        assert_eq!(copr.memory_quota.in_use(), 0);
+    }
+
     #[test]
     fn test_make_error_batch_response_cpu_throttled() {
         let msg = "[CPU throttle] Low priority DAG global CPU quota exhausted";

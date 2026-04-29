@@ -551,10 +551,10 @@ impl ConfigManager for ServerConfigManager {
                 .resize_memory(mem_quota.0 as usize);
         }
 
-        // Dispatch coprocessor config.
-        if let Err(e) = self.copr_config_manager.dispatch(c.clone()) {
-            error!("server configuration manager fails to update coprocessor config"; "err"=> ?e);
-        }
+        // Dispatch coprocessor config. Propagate errors so a failed online
+        // update surfaces to the operator instead of being silently logged
+        // while the outer dispatch reports success.
+        self.copr_config_manager.dispatch(c.clone())?;
 
         info!("server configuration changed"; "change" => ?c);
         Ok(())

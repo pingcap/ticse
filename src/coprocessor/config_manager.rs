@@ -39,3 +39,53 @@ impl ConfigManager for CopConfigManager {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use super::*;
+
+    // Regression guard: a single dispatch carrying both online keys must
+    // update both backing values. Catches a future change that drops the
+    // older `cop_max_resp_size` branch when extending this manager.
+    #[test]
+    fn test_dispatch_handles_both_keys() {
+        let max_resp = Arc::new(AtomicU64::new(0));
+        let quota = Arc::new(MemoryQuota::new(0));
+        let mut mgr = CopConfigManager::new(max_resp.clone(), quota.clone());
+
+        let mut change: ConfigChange = HashMap::new();
+        change.insert(
+            "cop_max_resp_size".to_owned(),
+            ConfigValue::Size(ReadableSize::mb(64).0),
+        );
+        change.insert(
+            "end_point_memory_quota".to_owned(),
+            ConfigValue::Size(ReadableSize::mb(128).0),
+        );
+        mgr.dispatch(change).unwrap();
+
+        assert_eq!(
+            max_resp.load(Ordering::Relaxed),
+            ReadableSize::mb(64).0,
+            "cop_max_resp_size must still flow through after merge"
+        );
+        assert_eq!(quota.capacity(), ReadableSize::mb(128).0 as usize);
+    }
+
+    // `ConfigValue::None` is the no-op signal in online-config; it must not
+    // clobber the quota capacity.
+    #[test]
+    fn test_dispatch_skips_none_quota() {
+        let max_resp = Arc::new(AtomicU64::new(0));
+        let quota = Arc::new(MemoryQuota::new(ReadableSize::mb(99).0 as _));
+        let mut mgr = CopConfigManager::new(max_resp, quota.clone());
+
+        let mut change: ConfigChange = HashMap::new();
+        change.insert("end_point_memory_quota".to_owned(), ConfigValue::None);
+        mgr.dispatch(change).unwrap();
+
+        assert_eq!(quota.capacity(), ReadableSize::mb(99).0 as usize);
+    }
+}
