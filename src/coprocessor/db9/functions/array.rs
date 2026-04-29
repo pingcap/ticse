@@ -74,6 +74,37 @@ pub(in super::super) fn eval_make_array_function(args: Vec<StoredValue>) -> Resu
     Ok(StoredValue::Array(args))
 }
 
+fn array_length_at_dimension(values: &[StoredValue], dim: i32) -> Option<i32> {
+    if dim <= 0 {
+        return None;
+    }
+    if values.is_empty() {
+        return None;
+    }
+    if dim == 1 {
+        return i32::try_from(values.len()).ok();
+    }
+
+    let mut expected = None;
+    let mut saw_nested = false;
+    for value in values {
+        match value {
+            StoredValue::Array(nested) => {
+                saw_nested = true;
+                let length = array_length_at_dimension(nested, dim - 1)?;
+                if expected.is_some_and(|previous| previous != length) {
+                    return None;
+                }
+                expected = Some(length);
+            }
+            StoredValue::Null => return None,
+            _ => return None,
+        }
+    }
+
+    saw_nested.then_some(expected).flatten()
+}
+
 pub(in super::super) fn eval_array_length_function(
     function_name: &str,
     args: Vec<StoredValue>,
@@ -95,11 +126,9 @@ pub(in super::super) fn eval_array_length_function(
     let Some(dim) = array_dimension_arg(iter.next()) else {
         return Ok(StoredValue::Null);
     };
-    if dim == 1 {
-        Ok(StoredValue::Int32(array.len() as i32))
-    } else {
-        Ok(StoredValue::Null)
-    }
+    Ok(array_length_at_dimension(&array, dim)
+        .map(StoredValue::Int32)
+        .unwrap_or(StoredValue::Null))
 }
 
 pub(in super::super) fn eval_array_upper_function(
@@ -123,11 +152,10 @@ pub(in super::super) fn eval_array_upper_function(
     let Some(dim) = array_dimension_arg(iter.next()) else {
         return Ok(StoredValue::Null);
     };
-    if dim == 1 && !array.is_empty() {
-        Ok(StoredValue::Int32(array.len() as i32))
-    } else {
-        Ok(StoredValue::Null)
-    }
+    Ok(array_length_at_dimension(&array, dim)
+        .filter(|length| *length > 0)
+        .map(StoredValue::Int32)
+        .unwrap_or(StoredValue::Null))
 }
 
 pub(in super::super) fn eval_array_lower_function(
@@ -151,11 +179,10 @@ pub(in super::super) fn eval_array_lower_function(
     let Some(dim) = array_dimension_arg(iter.next()) else {
         return Ok(StoredValue::Null);
     };
-    if dim == 1 && !array.is_empty() {
-        Ok(StoredValue::Int32(1))
-    } else {
-        Ok(StoredValue::Null)
-    }
+    Ok(array_length_at_dimension(&array, dim)
+        .filter(|length| *length > 0)
+        .map(|_| StoredValue::Int32(1))
+        .unwrap_or(StoredValue::Null))
 }
 
 pub(in super::super) fn eval_cardinality_function(
@@ -521,6 +548,96 @@ pub(in super::super) fn eval_array_overlap_function(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn nested_array() -> StoredValue {
+        StoredValue::Array(vec![
+            StoredValue::Array(vec![StoredValue::Int32(1), StoredValue::Int32(2)]),
+            StoredValue::Array(vec![StoredValue::Int32(3), StoredValue::Int32(4)]),
+        ])
+    }
+
+    #[test]
+    fn array_dimension_functions_support_nested_dimensions() {
+        assert_eq!(
+            eval_array_length_function("array_length", vec![nested_array(), StoredValue::Int32(1)])
+                .unwrap(),
+            StoredValue::Int32(2)
+        );
+        assert_eq!(
+            eval_array_length_function("array_length", vec![nested_array(), StoredValue::Int32(2)])
+                .unwrap(),
+            StoredValue::Int32(2)
+        );
+        assert_eq!(
+            eval_array_upper_function("array_upper", vec![nested_array(), StoredValue::Int32(2)])
+                .unwrap(),
+            StoredValue::Int32(2)
+        );
+        assert_eq!(
+            eval_array_lower_function("array_lower", vec![nested_array(), StoredValue::Int32(2)])
+                .unwrap(),
+            StoredValue::Int32(1)
+        );
+        assert_eq!(
+            eval_array_length_function("array_length", vec![nested_array(), StoredValue::Int32(3)])
+                .unwrap(),
+            StoredValue::Null
+        );
+        assert_eq!(
+            eval_array_length_function(
+                "array_length",
+                vec![StoredValue::Array(vec![]), StoredValue::Int32(1)]
+            )
+            .unwrap(),
+            StoredValue::Null
+        );
+        assert_eq!(
+            eval_array_length_function("array_length", vec![nested_array(), StoredValue::Int32(0)])
+                .unwrap(),
+            StoredValue::Null
+        );
+        assert_eq!(
+            eval_array_length_function("array_length", vec![nested_array(), StoredValue::Null])
+                .unwrap(),
+            StoredValue::Null
+        );
+        assert_eq!(
+            eval_array_length_function(
+                "array_length",
+                vec![nested_array(), StoredValue::Int64(i64::MAX)]
+            )
+            .unwrap(),
+            StoredValue::Null
+        );
+        assert_eq!(
+            eval_array_length_function(
+                "array_length",
+                vec![
+                    StoredValue::Array(vec![
+                        StoredValue::Array(vec![StoredValue::Int32(1)]),
+                        StoredValue::Array(vec![StoredValue::Int32(2), StoredValue::Int32(3)]),
+                    ]),
+                    StoredValue::Int32(2),
+                ]
+            )
+            .unwrap(),
+            StoredValue::Null
+        );
+        assert_eq!(
+            eval_array_length_function(
+                "array_length",
+                vec![
+                    StoredValue::Array(vec![
+                        StoredValue::Array(vec![StoredValue::Int32(1)]),
+                        StoredValue::Null,
+                    ]),
+                    StoredValue::Int32(2),
+                ]
+            )
+            .unwrap(),
+            StoredValue::Null
+        );
+    }
 
     #[test]
     fn test_array_to_string_null_delimiter_returns_null() {

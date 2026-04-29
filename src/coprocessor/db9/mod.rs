@@ -2126,6 +2126,19 @@ fn regex_functions_support_basic_cases() {
         StoredValue::Boolean(true)
     );
     assert_eq!(
+        eval_regex_predicate_function(
+            "__db9_regex_match",
+            vec![
+                StoredValue::Text("a\nb".to_owned()),
+                StoredValue::Text("a.b".to_owned()),
+            ],
+            false,
+            false,
+        )
+        .unwrap(),
+        StoredValue::Boolean(true)
+    );
+    assert_eq!(
         eval_regexp_replace_function(
             "regexp_replace",
             vec![
@@ -2838,6 +2851,47 @@ fn jsonb_insert_matches_pg_edge_cases() {
         .unwrap_err()
         .to_string(),
         "cannot set path in scalar"
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn json_hash_path_operators_preserve_text_array_and_null_path_semantics() {
+    assert_eq!(
+        eval_json_access_function(
+            "__db9_json_hash_arrow",
+            vec![
+                StoredValue::Json(r#"{"a,b":{"c":1}}"#.to_owned()),
+                StoredValue::Text(r#"{ "a,b" , c }"#.to_owned()),
+            ],
+            InternalJsonAccessOp::HashArrow,
+        )
+        .unwrap(),
+        StoredValue::Json("1".to_owned())
+    );
+    assert_eq!(
+        eval_json_access_function(
+            "__db9_json_hash_long_arrow",
+            vec![
+                StoredValue::Jsonb(r#"{"a":1}"#.to_owned()),
+                StoredValue::Null,
+            ],
+            InternalJsonAccessOp::HashLongArrow,
+        )
+        .unwrap(),
+        StoredValue::Null
+    );
+    assert_eq!(
+        eval_json_access_function(
+            "__db9_json_hash_minus",
+            vec![
+                StoredValue::Jsonb(r#"{"a":1}"#.to_owned()),
+                StoredValue::Text("{NULL}".to_owned()),
+            ],
+            InternalJsonAccessOp::HashMinus,
+        )
+        .unwrap(),
+        StoredValue::Null
     );
 }
 
@@ -4880,11 +4934,52 @@ fn eval_expr(expr: &Db9Expr, table: &Db9TableInfo, row: &StoredRow) -> Result<St
                 is_null_value
             }))
         }
-        Some(Db9Expr_oneof_expr::Cast(_)) => Err(Error::Other(
-            "DB9 cast pushdown is not implemented yet".to_owned(),
-        )),
+        Some(Db9Expr_oneof_expr::Cast(cast)) => eval_cast_expr(cast, table, row),
         Some(Db9Expr_oneof_expr::FuncCall(func_call)) => eval_function_call(func_call, table, row),
         None => Err(Error::Other("DB9 expression is missing payload".to_owned())),
+    }
+}
+
+fn eval_cast_expr(
+    cast: &kvproto::db9_coprocessor::Db9CastExpr,
+    table: &Db9TableInfo,
+    row: &StoredRow,
+) -> Result<StoredValue> {
+    let value = eval_expr(cast.get_expr(), table, row)?;
+    if matches!(value, StoredValue::Null) {
+        return Ok(StoredValue::Null);
+    }
+
+    match (cast.get_target_type().get_kind(), value) {
+        (
+            Db9TypeKind::Db9TypeKindText
+            | Db9TypeKind::Db9TypeKindName
+            | Db9TypeKind::Db9TypeKindVarchar
+            | Db9TypeKind::Db9TypeKindUserDefined,
+            value,
+        ) => Ok(StoredValue::Text(stored_value_to_string(&value)?)),
+        (Db9TypeKind::Db9TypeKindBoolean, value @ StoredValue::Boolean(_))
+        | (Db9TypeKind::Db9TypeKindInt32, value @ StoredValue::Int32(_))
+        | (Db9TypeKind::Db9TypeKindInt64, value @ StoredValue::Int64(_))
+        | (Db9TypeKind::Db9TypeKindFloat64, value @ StoredValue::Float64(_))
+        | (Db9TypeKind::Db9TypeKindBytes, value @ StoredValue::Bytes(_))
+        | (Db9TypeKind::Db9TypeKindTimestamp, value @ StoredValue::Timestamp(_))
+        | (Db9TypeKind::Db9TypeKindTimestamptz, value @ StoredValue::Timestamp(_))
+        | (Db9TypeKind::Db9TypeKindInterval, value @ StoredValue::Interval(_))
+        | (Db9TypeKind::Db9TypeKindUuid, value @ StoredValue::Uuid(_))
+        | (Db9TypeKind::Db9TypeKindArray, value @ StoredValue::Array(_))
+        | (Db9TypeKind::Db9TypeKindJson, value @ StoredValue::Json(_))
+        | (Db9TypeKind::Db9TypeKindJsonb, value @ StoredValue::Jsonb(_))
+        | (Db9TypeKind::Db9TypeKindTime, value @ StoredValue::Time(_))
+        | (Db9TypeKind::Db9TypeKindDate, value @ StoredValue::Date(_))
+        | (Db9TypeKind::Db9TypeKindNumeric, value @ StoredValue::Numeric(_))
+        | (Db9TypeKind::Db9TypeKindTsvector, value @ StoredValue::Tsvector(_))
+        | (Db9TypeKind::Db9TypeKindTsquery, value @ StoredValue::Tsquery(_)) => Ok(value),
+        (target, value) => Err(Error::Other(format!(
+            "DB9 cast to {:?} from {} is not implemented yet",
+            target,
+            value.kind_name()
+        ))),
     }
 }
 
@@ -5056,7 +5151,7 @@ fn eval_function_call(
         "jsonb_exists_any" => eval_json_exists_any_function(&function_name, args),
         "jsonb_exists_all" => eval_json_exists_all_function(&function_name, args),
         "regexp_replace" => eval_regexp_replace_function(&function_name, args),
-        "regexp_matches" => eval_regexp_matches_function(&function_name, args),
+        "regexp_match" | "regexp_matches" => eval_regexp_matches_function(&function_name, args),
         "regexp_split_to_array" => eval_regexp_split_to_array_function(&function_name, args),
         "array_length" => eval_array_length_function(&function_name, args),
         "array_upper" => eval_array_upper_function(&function_name, args),
