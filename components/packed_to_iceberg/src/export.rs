@@ -1,5 +1,8 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
+#[cfg(test)]
+use std::time::Instant;
+
 use api_version::{ApiV2, KvFormat};
 use collections::HashSet;
 use iceberg::spec::NestedField as IcebergSpecNestedField;
@@ -9,6 +12,8 @@ use tidb_query_datatype::{
     codec::{Datum, datum::INT_FLAG, table::encode_row_key_prefix},
 };
 
+#[cfg(test)]
+use crate::row_schema::PlaygroundScanDecodeProfile;
 use crate::{ErrorKind, Result, ResultContext, row_schema::ExportRowSchema, type_codec::TypeCodec};
 
 /// A user-facing `database.table` selector for export.
@@ -221,6 +226,33 @@ impl ExportColumns {
         let (_, inner_key) = ApiV2::strip_keyspace(key)
             .with_context("failed to strip keyspace prefix from row key")?;
         self.push_row(row_schema.decode_record_key_value(inner_key, value)?)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn push_visible_key_value_for_playground_profile(
+        &mut self,
+        row_schema: &ExportRowSchema,
+        key: &[u8],
+        value: &[u8],
+        profile: &mut PlaygroundScanDecodeProfile,
+    ) -> Result<()> {
+        let callback_started = Instant::now();
+        profile.row_count += 1;
+        profile.key_bytes += key.len() as u64;
+        profile.value_bytes += value.len() as u64;
+
+        let strip_started = Instant::now();
+        let (_, inner_key) = ApiV2::strip_keyspace(key)
+            .with_context("failed to strip keyspace prefix from row key")?;
+        profile.keyspace_strip_elapsed += strip_started.elapsed();
+
+        let row =
+            row_schema.decode_record_key_value_for_playground_profile(inner_key, value, profile)?;
+        let append_started = Instant::now();
+        self.push_row(row)?;
+        profile.column_append_elapsed += append_started.elapsed();
+        profile.callback_elapsed += callback_started.elapsed();
+        Ok(())
     }
 
     fn push_row(&mut self, row: Vec<Datum>) -> Result<()> {

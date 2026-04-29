@@ -1,6 +1,8 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::collections::HashMap;
+#[cfg(test)]
+use std::time::{Duration, Instant};
 
 use collections::HashSet;
 use schema::schema::{ColumnInfo, TableInfo, convert_column_infos_to_tipb};
@@ -26,6 +28,37 @@ pub struct ExportRowSchema {
     column_id_set: HashSet<i64>,
     pk_handle_column_id: Option<i64>,
     common_handle_column_ids: Vec<i64>,
+}
+
+/// Test-only CPU timing buckets for a bounded real table scan/decode probe.
+#[cfg(test)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PlaygroundScanDecodeProfile {
+    pub(crate) row_count: u64,
+    pub(crate) key_bytes: u64,
+    pub(crate) value_bytes: u64,
+    pub(crate) scanner_elapsed: Duration,
+    pub(crate) callback_elapsed: Duration,
+    pub(crate) keyspace_strip_elapsed: Duration,
+    pub(crate) record_key_check_elapsed: Duration,
+    pub(crate) row_value_cut_elapsed: Duration,
+    pub(crate) common_handle_decode_elapsed: Duration,
+    pub(crate) int_handle_decode_elapsed: Duration,
+    pub(crate) column_materialize_elapsed: Duration,
+    pub(crate) column_value_decode_elapsed: Duration,
+    pub(crate) column_append_elapsed: Duration,
+}
+
+#[cfg(test)]
+impl PlaygroundScanDecodeProfile {
+    pub(crate) fn scanner_outside_callback_elapsed(&self) -> Duration {
+        self.scanner_elapsed.saturating_sub(self.callback_elapsed)
+    }
+
+    pub(crate) fn column_materialize_overhead_elapsed(&self) -> Duration {
+        self.column_materialize_elapsed
+            .saturating_sub(self.column_value_decode_elapsed)
+    }
 }
 
 impl ExportRowSchema {
@@ -94,6 +127,54 @@ impl ExportRowSchema {
             None
         };
 
+        self.materialize_decoded_row(row, common_handle, int_handle)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn decode_record_key_value_for_playground_profile(
+        &self,
+        key: &[u8],
+        value: &[u8],
+        profile: &mut PlaygroundScanDecodeProfile,
+    ) -> Result<Vec<Datum>> {
+        let record_key_started = Instant::now();
+        check_record_key(key).map_err(|e| {
+            ErrorKind::RawMessage(format_args!("record key expected: {e}").to_string())
+        })?;
+        profile.record_key_check_elapsed += record_key_started.elapsed();
+
+        let cut_started = Instant::now();
+        let row = cut_row(
+            value.to_vec(),
+            &self.column_id_set,
+            self.tipb_columns.clone().into(),
+        )
+        .map_err(|e| ErrorKind::RawMessage(format_args!("failed to cut row: {e}").to_string()))?;
+        profile.row_value_cut_elapsed += cut_started.elapsed();
+
+        let common_handle_started = Instant::now();
+        let common_handle = self.decode_common_handle_columns(key)?;
+        profile.common_handle_decode_elapsed += common_handle_started.elapsed();
+
+        let int_handle_started = Instant::now();
+        let int_handle = if self.pk_handle_column_id.is_some() {
+            Some(decode_int_handle(key).map_err(|e| {
+                ErrorKind::RawMessage(format_args!("failed to decode int handle: {e}").to_string())
+            })?)
+        } else {
+            None
+        };
+        profile.int_handle_decode_elapsed += int_handle_started.elapsed();
+
+        self.materialize_decoded_row_for_playground_profile(row, common_handle, int_handle, profile)
+    }
+
+    fn materialize_decoded_row(
+        &self,
+        row: tidb_query_datatype::codec::table::RowColsDict,
+        common_handle: HashMap<i64, Datum>,
+        int_handle: Option<i64>,
+    ) -> Result<Vec<Datum>> {
         let mut eval_ctx = EvalContext::default();
         let mut decoded = Vec::with_capacity(self.columns.len());
         for (column, tipb_column) in self.columns.iter().zip(self.tipb_columns.iter()) {
@@ -116,6 +197,43 @@ impl ExportRowSchema {
             };
             decoded.push(datum.unwrap_or(Datum::Null));
         }
+        Ok(decoded)
+    }
+
+    #[cfg(test)]
+    fn materialize_decoded_row_for_playground_profile(
+        &self,
+        row: tidb_query_datatype::codec::table::RowColsDict,
+        common_handle: HashMap<i64, Datum>,
+        int_handle: Option<i64>,
+        profile: &mut PlaygroundScanDecodeProfile,
+    ) -> Result<Vec<Datum>> {
+        let materialize_started = Instant::now();
+        let mut eval_ctx = EvalContext::default();
+        let mut decoded = Vec::with_capacity(self.columns.len());
+        for (column, tipb_column) in self.columns.iter().zip(self.tipb_columns.iter()) {
+            let datum = if Some(column.id) == self.pk_handle_column_id {
+                Some(column.int_handle_datum(int_handle.expect("pk handle must exist")))
+            } else if let Some(datum) = common_handle.get(&column.id) {
+                Some(datum.clone())
+            } else if let Some(raw) = row.get(column.id) {
+                let mut raw: BytesSlice<'_> = raw;
+                let decode_started = Instant::now();
+                let datum =
+                    decode_col_value(&mut raw, &mut eval_ctx, tipb_column).map_err(|e| {
+                        ErrorKind::RawMessage(
+                            format_args!("failed to decode column {}: {e}", column.name.o)
+                                .to_string(),
+                        )
+                    })?;
+                profile.column_value_decode_elapsed += decode_started.elapsed();
+                Some(datum)
+            } else {
+                None
+            };
+            decoded.push(datum.unwrap_or(Datum::Null));
+        }
+        profile.column_materialize_elapsed += materialize_started.elapsed();
         Ok(decoded)
     }
 

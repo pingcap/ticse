@@ -1,5 +1,7 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
+#[cfg(test)]
+use std::time::{Duration, Instant};
 use std::{io::Cursor, sync::Arc};
 
 use bytes::Bytes;
@@ -43,6 +45,27 @@ pub struct IcebergDataFileFacts {
     pub object_key: String,
     pub file_size_bytes: u64,
     pub row_count: usize,
+}
+
+/// Test-only CPU timing buckets for one in-memory Parquet encode probe.
+#[cfg(test)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PlaygroundParquetEncodeProfile {
+    pub(crate) row_count: usize,
+    pub(crate) column_count: usize,
+    pub(crate) input_value_count: usize,
+    pub(crate) parquet_bytes: usize,
+    pub(crate) total_elapsed: Duration,
+    pub(crate) schema_elapsed: Duration,
+    pub(crate) writer_open_elapsed: Duration,
+    pub(crate) row_group_open_elapsed: Duration,
+    pub(crate) column_open_elapsed: Duration,
+    pub(crate) datum_conversion_elapsed: Duration,
+    pub(crate) column_write_elapsed: Duration,
+    pub(crate) column_close_elapsed: Duration,
+    pub(crate) row_group_finish_columns_elapsed: Duration,
+    pub(crate) row_group_close_elapsed: Duration,
+    pub(crate) file_finish_elapsed: Duration,
 }
 
 impl IcebergColumnBatch {
@@ -111,6 +134,103 @@ impl IcebergColumnBatch {
         Ok(IcebergParquetBytes {
             row_count: self.row_count(),
             bytes: Bytes::from(buffer.into_inner()),
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn encode_parquet_bytes_for_playground_profile(
+        &self,
+        profile: &mut PlaygroundParquetEncodeProfile,
+    ) -> Result<IcebergParquetBytes> {
+        let total_started = Instant::now();
+        validate_columnar_shape(&self.columns)?;
+        profile.row_count = self.row_count();
+        profile.column_count = self.columns.len();
+
+        let schema_started = Instant::now();
+        let schema = self.parquet_schema()?;
+        profile.schema_elapsed += schema_started.elapsed();
+        let writer_properties = Arc::new(
+            WriterProperties::builder()
+                .set_compression(ParquetCompression::SNAPPY)
+                .build(),
+        );
+
+        let writer_started = Instant::now();
+        let mut writer =
+            SerializedFileWriter::new(Cursor::new(Vec::new()), schema, writer_properties)
+                .with_context(format_args!(
+                    "failed to create parquet writer for {}.{}",
+                    self.database_name, self.table_name
+                ))?;
+        profile.writer_open_elapsed += writer_started.elapsed();
+
+        let row_group_started = Instant::now();
+        let mut row_group_writer = writer.next_row_group().with_context(format_args!(
+            "failed to open parquet row group for {}.{}",
+            self.database_name, self.table_name
+        ))?;
+        profile.row_group_open_elapsed += row_group_started.elapsed();
+
+        for (field_idx, column) in self.columns.iter().enumerate() {
+            let column_started = Instant::now();
+            let Some(mut column_writer) = row_group_writer.next_column().with_context(
+                format_args!("failed to open parquet column {}", column.field.name),
+            )?
+            else {
+                return Err(ErrorKind::RawMessage(
+                    format_args!(
+                        "parquet schema ended before field {} at index {}",
+                        column.field.name, field_idx
+                    )
+                    .to_string(),
+                )
+                .into());
+            };
+            profile.column_open_elapsed += column_started.elapsed();
+            profile.input_value_count += column.values.len();
+
+            column_writer.write_column_for_playground_profile(column, profile)?;
+            let close_started = Instant::now();
+            column_writer.close().with_context(format_args!(
+                "failed to close parquet column {}",
+                column.field.name
+            ))?;
+            profile.column_close_elapsed += close_started.elapsed();
+        }
+
+        let finish_columns_started = Instant::now();
+        if row_group_writer
+            .next_column()
+            .with_context("failed to finish parquet row group columns")?
+            .is_some()
+        {
+            return Err(ErrorKind::RawMessage(
+                "parquet schema has more columns than the Iceberg batch".to_string(),
+            )
+            .into());
+        }
+        profile.row_group_finish_columns_elapsed += finish_columns_started.elapsed();
+
+        let row_group_close_started = Instant::now();
+        row_group_writer.close().with_context(format_args!(
+            "failed to close parquet row group for {}.{}",
+            self.database_name, self.table_name
+        ))?;
+        profile.row_group_close_elapsed += row_group_close_started.elapsed();
+
+        let file_finish_started = Instant::now();
+        let buffer = writer.into_inner().with_context(format_args!(
+            "failed to finish parquet bytes for {}.{}",
+            self.database_name, self.table_name
+        ))?;
+        profile.file_finish_elapsed += file_finish_started.elapsed();
+        let bytes = Bytes::from(buffer.into_inner());
+        profile.parquet_bytes = bytes.len();
+        profile.total_elapsed += total_started.elapsed();
+        Ok(IcebergParquetBytes {
+            row_count: self.row_count(),
+            bytes,
         })
     }
 }
@@ -236,6 +356,13 @@ impl ParquetSchemaExt for IcebergSpecSchema {
 trait ParquetColumnWriterExt {
     fn write_column(&mut self, column: &IcebergColumn) -> Result<()>;
 
+    #[cfg(test)]
+    fn write_column_for_playground_profile(
+        &mut self,
+        column: &IcebergColumn,
+        profile: &mut PlaygroundParquetEncodeProfile,
+    ) -> Result<()>;
+
     fn write_physical_column<T: ParquetDataType>(
         &mut self,
         column: &IcebergColumn,
@@ -251,6 +378,35 @@ impl ParquetColumnWriterExt for SerializedColumnWriter<'_> {
             }
             IcebergSpecPrimitiveType::String => {
                 self.write_physical_column::<ByteArrayType>(column, ParquetVals::try_from(column)?)
+            }
+            other => Err(unsupported_iceberg_primitive(column, other)),
+        }
+    }
+
+    #[cfg(test)]
+    fn write_column_for_playground_profile(
+        &mut self,
+        column: &IcebergColumn,
+        profile: &mut PlaygroundParquetEncodeProfile,
+    ) -> Result<()> {
+        match field_primitive_type(&column.field)? {
+            IcebergSpecPrimitiveType::Long | IcebergSpecPrimitiveType::Timestamp => {
+                let convert_started = Instant::now();
+                let values = ParquetVals::<Int64Type>::try_from(column)?;
+                profile.datum_conversion_elapsed += convert_started.elapsed();
+                let write_started = Instant::now();
+                self.write_physical_column::<Int64Type>(column, values)?;
+                profile.column_write_elapsed += write_started.elapsed();
+                Ok(())
+            }
+            IcebergSpecPrimitiveType::String => {
+                let convert_started = Instant::now();
+                let values = ParquetVals::<ByteArrayType>::try_from(column)?;
+                profile.datum_conversion_elapsed += convert_started.elapsed();
+                let write_started = Instant::now();
+                self.write_physical_column::<ByteArrayType>(column, values)?;
+                profile.column_write_elapsed += write_started.elapsed();
+                Ok(())
             }
             other => Err(unsupported_iceberg_primitive(column, other)),
         }

@@ -153,3 +153,6 @@ Test-only worker limits for the streamed publish pipeline. `PACKED_TO_ICEBERG_PL
 
 Table-Level Overlap Playground
 Ignored real playground that runs two or more TPCC table publishes at the same time. Each table gets its own normally constructed `PackedExportContext`, and `PACKED_TO_ICEBERG_PLAYGROUND_OVERLAP_TABLES` names per-table `table:scan_workers:write_workers:ranges_per_shard` slots whose total must stay within the ten-core playground cap.
+
+Scan/Decode CPU Profile Playground
+Ignored real TPCC playground that reads a bounded selected-table sample through `PackedExportContext` and prints CPU-side timing buckets for scanner time outside the KV callback, callback time, keyspace strip, row-key checks/handle decode, row-value cut, column materialization, column append, and in-memory Parquet encode. It writes no Iceberg objects; its purpose is root-cause evidence, not publish scheduling.
