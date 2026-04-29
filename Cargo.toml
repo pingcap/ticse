@@ -200,7 +200,8 @@ fs2 = { git = "https://github.com/tikv/fs2-rs", branch = "tikv" }
 
 # TODO: remove this after crossbeam-deque is updated to the next release version.
 # This is a workaround for cargo can't resolving the this patch in yatp.
-crossbeam-deque = { git = "https://github.com/crossbeam-rs/crossbeam", rev = "41ed3d948720f26149b2ebeaf58fe8a193134056" }
+# Keep the crossbeam patches on the same revision to avoid duplicate git dependency trees.
+crossbeam-deque = { git = "https://github.com/crossbeam-rs/crossbeam", rev = "c4abd1b93149108dfa13c0cd42c878657c618bad" }
 # TODO: remove this when crossbeam-skiplist publishes a release with the memory leak fix.
 crossbeam-skiplist = { git = "https://github.com/crossbeam-rs/crossbeam", rev = "c4abd1b93149108dfa13c0cd42c878657c618bad" }
 sysinfo = { git = "https://github.com/tikv/sysinfo", branch = "0.26-fix-cpu" }
