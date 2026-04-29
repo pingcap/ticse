@@ -207,6 +207,8 @@ Important endpoints (high-level):
 - `/coprocessor`: HTTP remote coprocessor execution.
 - `/compact`: remote compaction entry point.
 - `/cdc/*`: CDC related requests delegated to replication worker.
+- `/cdc/unsafe_recover/*`: replication-worker admin requests delegated to the
+  same scheduler path as other `/cdc/*` requests.
 - `/load_data`: load data task management and ingestion.
 - `/txn_chunk`: transaction chunk creation for file-based transactions.
 - `/api/v1/backups`: list backups for native BR.
@@ -1015,6 +1017,9 @@ Integration points:
 - The worker starts the replication worker in a thread.
 - The scheduler is stored in the server context.
 - Requests under `/cdc` are routed to replication worker handler.
+- Requests under `/cdc`, including `/cdc/unsafe_recover`, are routed to the
+  replication worker handler so admin clear stays on the worker's serialized
+  control path.
 
 Shutdown behavior:
 - On shutdown, a `CdcMsg::Stop` is scheduled.
