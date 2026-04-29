@@ -1858,6 +1858,13 @@ struct ExtraCfPrefixBound {
 }
 
 impl ExtraCfPrefixBound {
+    // This helper accepts the raw user key, not the full EXTRA_CF key.
+    // EXTRA_CF physical keys are encoded as `raw_key + !start_ts`,
+    // so pruning by key prefix needs the timestamp-free raw key to cover
+    // all status records for the same user key.
+    // `OwnedInnerKey::new` normalizes the raw outer key into the table-layer inner
+    // key before comparing it with table data bounds. This relies on TiDB
+    // mem-comparable keys being prefix-free.
     fn new(raw_key: &[u8]) -> Self {
         let lower = OwnedInnerKey::new(Bytes::copy_from_slice(raw_key));
         let mut upper_buf = Vec::with_capacity(raw_key.len() + U64_SIZE);
