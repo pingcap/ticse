@@ -94,16 +94,20 @@ pub async fn prewrite<S: Snapshot>(
                     ))
                     .into());
                 }
-                let lock = shared_locks
+                let lock = match shared_locks
                     .get_lock(&reader.start_ts)
                     .map_err(Error::from)?
                     .cloned()
-                    .ok_or_else(|| {
-                        Error::from(ErrorInner::PessimisticLockNotFound {
+                {
+                    Some(lock) => lock,
+                    None => {
+                        return Err(ErrorInner::PessimisticLockNotFound {
                             start_ts: reader.start_ts,
-                            key: mutation.key.clone().into_raw().unwrap(),
-                        })
-                    })?;
+                            key: mutation.key.clone().into_raw()?,
+                        }
+                        .into());
+                    }
+                };
                 (
                     Some(shared_locks),
                     mutation.check_lock(lock, pessimistic_action)?,

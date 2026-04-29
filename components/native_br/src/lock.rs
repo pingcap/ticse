@@ -690,7 +690,8 @@ impl TxnStatus {
                     // are still shared pessimistic locks or already shared
                     // prewrite locks, and reconstruct the target transaction
                     // status from write CF instead.
-                    return Self::get_txn_status_from_cloud_reader(cloud_reader, &key, pk_lock.ts);
+                    return Self::get_txn_status_from_cloud_reader(cloud_reader, &key, pk_lock.ts)
+                        .await;
                 }
                 _ => {
                     return Self::get_txn_status_from_cloud_reader(cloud_reader, &key, pk_lock.ts)

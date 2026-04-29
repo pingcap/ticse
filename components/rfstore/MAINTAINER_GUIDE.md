@@ -572,6 +572,10 @@ Why meta lives in rfengine.
 ## Custom raft log format
 Custom raft logs encode user data operations efficiently.
 They avoid extra lookups and minimize apply overhead.
+The physical header is `type(1) | reserved(1) | entries`; the second byte is
+reserved and currently not validated or negotiated. Rolling-upgrade safety
+therefore relies on the feature gate preventing newly introduced type bytes
+from being emitted before every apply node understands them.
 
 `CustomRaftLogType` highlights.
 - Prewrite and PessimisticLock write to `LOCK_CF`.
@@ -606,6 +610,9 @@ Why custom logs exist.
 - Apply therefore has to preserve normal MVCC behavior even when a mixed batch
   replays an ordinary commit entry through `SharedLockModifies`, especially for
   long-value `WriteType::Put` records whose default-CF payload already exists.
+  For a given key, any `WritePut` replay item must appear before lock-CF
+  updates in the same custom log so this fallback can still read the original
+  lock state deterministically.
 
 ## Transaction file flow and locks
 Transaction files are handled through the `TxnFileRef` custom log type.

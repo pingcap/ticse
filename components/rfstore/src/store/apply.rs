@@ -1110,7 +1110,7 @@ impl Applier {
             CustomRaftLogType::SharedLockWritePut
             | CustomRaftLogType::SharedLockLockPut
             | CustomRaftLogType::SharedLockLockDelete => {
-                unreachable!("shared-lock replay entry types are only valid inside ResolveLock")
+                self.apply_shared_lock_modify(engine, wb, cl.get_shared_lock_modify(), log_index)
             }
         }
         let writable_mem_tbl_state = ctx.engine.write(wb, cl.get_raw());
@@ -4241,7 +4241,9 @@ mod tests {
         let mut ctx = ApplyContext::new(engine.clone(), None, None);
         ctx.exec_log_index = 7;
         ctx.exec_log_term = 1;
-        applier.exec_custom_log(&mut ctx, &cl, None).unwrap();
+        applier
+            .exec_custom_log(&mut ctx, TraceContext::default(), &cl, None)
+            .unwrap();
         {
             let mut wb = ctx.wb.borrow_mut();
             engine.write(&mut wb, &[]);
@@ -4270,6 +4272,75 @@ mod tests {
         let extra_meta = UserMeta::from_slice(extra_item.user_meta());
         assert_eq!(extra_meta.start_ts, shared_start_ts);
         assert_eq!(extra_meta.commit_ts, commit_ts);
+    }
+
+    #[test]
+    fn test_top_level_shared_lock_modify_replay_applies_lock_updates() {
+        let (engines, _tmp_dir) = new_test_engines();
+        let engine = engines.kv.clone();
+        let key = b"k-top-level-shared-lock-replay".to_vec();
+        let start_ts = 10;
+
+        let mut shared_locks = txn_types::SharedLocks::new();
+        shared_locks
+            .insert_lock(txn_types::Lock::new(
+                LockType::Lock,
+                b"primary".to_vec(),
+                start_ts.into(),
+                3000,
+                None,
+                txn_types::TimeStamp::zero(),
+                1,
+                txn_types::TimeStamp::zero(),
+            ))
+            .unwrap();
+
+        let mut applier = Applier::new_for_test();
+        applier.region.mut_region_epoch().set_version(1);
+        let mut builder = crate::store::rlog::CustomBuilder::new();
+        builder.set_type(crate::store::rlog::CustomRaftLogType::SharedLockLockPut);
+        builder.append_shared_lock_lock_put(&key, &shared_locks.to_bytes());
+        let req = builder.build();
+        let cl = crate::store::rlog::CustomRaftLog::new_from_data(req.get_data());
+
+        let mut ctx = ApplyContext::new(engine.clone(), None, None);
+        ctx.exec_log_index = 7;
+        ctx.exec_log_term = 1;
+        applier
+            .exec_custom_log(&mut ctx, TraceContext::default(), &cl, None)
+            .unwrap();
+        {
+            let mut wb = ctx.wb.borrow_mut();
+            engine.write(&mut wb, &[]);
+        }
+
+        let snap = engine.get_shard(1).unwrap().new_snap_access();
+        match txn_types::parse_lock(snap.get(LOCK_CF, &key, 0).get_value()).unwrap() {
+            Either::Right(shared_locks) => {
+                assert!(shared_locks.contains_start_ts(start_ts.into()));
+            }
+            Either::Left(lock) => panic!("expected shared locks, got {:?}", lock),
+        }
+
+        let mut builder = crate::store::rlog::CustomBuilder::new();
+        builder.set_type(crate::store::rlog::CustomRaftLogType::SharedLockLockDelete);
+        builder.append_shared_lock_lock_delete(&key);
+        let req = builder.build();
+        let cl = crate::store::rlog::CustomRaftLog::new_from_data(req.get_data());
+
+        let mut ctx = ApplyContext::new(engine.clone(), None, None);
+        ctx.exec_log_index = 8;
+        ctx.exec_log_term = 1;
+        applier
+            .exec_custom_log(&mut ctx, TraceContext::default(), &cl, None)
+            .unwrap();
+        {
+            let mut wb = ctx.wb.borrow_mut();
+            engine.write(&mut wb, &[]);
+        }
+
+        let snap = engine.get_shard(1).unwrap().new_snap_access();
+        assert!(snap.get(LOCK_CF, &key, 0).is_value_empty());
     }
 
     #[test]
@@ -4311,7 +4382,7 @@ mod tests {
         ctx.exec_log_term = 1;
 
         let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _ = applier.exec_custom_log(&mut ctx, &cl, None);
+            let _ = applier.exec_custom_log(&mut ctx, TraceContext::default(), &cl, None);
         }))
         .unwrap_err();
         let panic_message = if let Some(msg) = panic.downcast_ref::<String>() {

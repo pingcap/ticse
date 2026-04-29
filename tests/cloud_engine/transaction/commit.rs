@@ -11,8 +11,7 @@ use txn_types::{LockType, WriteType};
 
 use super::helper::{
     must_locked_with_properties, must_not_written, must_unlocked, must_written_with_properties,
-    new_delete_mutation, new_pessimistic_lock_mutation, new_put_mutation,
-    new_shared_lock_mutation,
+    new_delete_mutation, new_pessimistic_lock_mutation, new_put_mutation, new_shared_lock_mutation,
 };
 use crate::{alloc_node_id_vec, i_to_key, i_to_val};
 

@@ -168,6 +168,15 @@ impl LogFilter for KeyRangeFilter {
     }
 }
 
+fn filter_lock_put(filter: &dyn LogFilter, key: &[u8], value: &[u8]) -> bool {
+    match txn_types::parse_lock(value).unwrap() {
+        tikv_util::Either::Left(lock) => filter.filter(key, lock.ts.into_inner()),
+        tikv_util::Either::Right(shared_locks) => shared_locks
+            .iter_ts()
+            .any(|start_ts| filter.filter(key, start_ts.into_inner())),
+    }
+}
+
 fn parse_txn_log(tag: PeerTag, filter: &dyn LogFilter, entries: &[Entry]) -> Vec<String> {
     let mut txn_logs = vec![];
     for e in entries {
@@ -245,13 +254,7 @@ fn parse_txn_log(tag: PeerTag, filter: &dyn LogFilter, entries: &[Entry]) -> Vec
                             }
                         }
                         rlog::SharedLockModifyRef::LockPut { key, value } => {
-                            let lock_or_shared = txn_types::parse_lock(value).unwrap();
-                            let start_ts = lock_or_shared
-                                .right()
-                                .and_then(|shared_locks| shared_locks.iter_ts().next().copied())
-                                .map(|ts| ts.into_inner())
-                                .unwrap_or_default();
-                            if filter.filter(key, start_ts) {
+                            if filter_lock_put(filter, key, value) {
                                 txn_logs.push(format!(
                                     "{} shared_lock_modify lock_put log_idx:{} key:{} value_len:{}",
                                     tag,
@@ -324,13 +327,7 @@ fn parse_txn_log(tag: PeerTag, filter: &dyn LogFilter, entries: &[Entry]) -> Vec
                         rlog::ResolveLockLogEntry::SharedLockModify(
                             rlog::SharedLockModifyRef::LockPut { key, value },
                         ) => {
-                            let lock_or_shared = txn_types::parse_lock(value).unwrap();
-                            let start_ts = lock_or_shared
-                                .right()
-                                .and_then(|shared_locks| shared_locks.iter_ts().next().copied())
-                                .map(|ts| ts.into_inner())
-                                .unwrap_or_default();
-                            if filter.filter(key, start_ts) {
+                            if filter_lock_put(filter, key, value) {
                                 txn_logs.push(format!(
                                     "{} resolve_lock shared_lock_lock_put log_idx:{} key:{} value_len:{}",
                                     tag,

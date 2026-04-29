@@ -72,7 +72,8 @@ use crate::{
     native_backup::DummyStepReporter,
     new_security_config,
     transaction::helper::{
-        must_unlocked, must_written_with_properties, new_lock_mutation, new_shared_lock_mutation,
+        get_mvcc_info, must_unlocked, must_written_with_properties, new_lock_mutation,
+        new_shared_lock_mutation,
     },
     wait_for_keyspace_stats,
 };
@@ -985,9 +986,10 @@ fn test_restore_keyspace_with_resolve_locks(#[case] async_commit: bool) {
     client.put_kv(0..200, &i_to_key, i_to_val(BASIC_DATA_LEN));
     // Leave one shared-lock transaction in prewrite state. Native BR restore
     // should drop the shared-lock wrapper instead of failing on it.
+    let shared_prewrite_key = i_to_key(351);
     {
         let shared_primary = i_to_key(350);
-        let shared_key = i_to_key(351);
+        let shared_key = shared_prewrite_key.clone();
         let start_ts = client.get_ts();
         let for_update_ts = client.get_ts();
         client
@@ -1185,6 +1187,14 @@ fn test_restore_keyspace_with_resolve_locks(#[case] async_commit: bool) {
             .verify_data_with_given_ref_store(&origin_ref_store, None, &RequestOptions::default())
             .unwrap();
         assert_eq!(verified_cnt, (0, 200));
+        must_unlocked(&mut client, &shared_prewrite_key);
+        if let Some(info) = get_mvcc_info(&mut client, &shared_prewrite_key) {
+            assert!(
+                info.get_writes().is_empty(),
+                "restored in-flight shared lock should not leave write CF records: {:?}",
+                info.get_writes()
+            );
+        }
     }
 
     // Restore keyspace with truncate ts (truncate_ts_a).

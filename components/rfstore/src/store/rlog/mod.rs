@@ -156,7 +156,12 @@ fn decode_write_payload(mut data: &[u8]) -> (&[u8], SharedLockModifyRef<'_>) {
 
 // CustomRaftLog is the raft log format for unistore to store
 // Prewrite/Commit/PessimisticLock.
-// | type(1) | version(1) | entries
+// | type(1) | reserved(1) | entries
+//
+// The reserved byte is currently written as zero and is not validated. Rolling
+// upgrade safety for new log shapes relies on feature gates preventing new type
+// bytes from being emitted before all apply nodes understand them.
+//
 // It reduces the cost of marshal/unmarshal and avoid DB lookup during apply.
 #[derive(Debug)]
 pub struct CustomRaftLog<'a> {
@@ -288,6 +293,22 @@ impl<'a> CustomRaftLog<'a> {
             data = rest;
             f(modify);
         }
+    }
+
+    pub(crate) fn get_shared_lock_modify(&self) -> SharedLockModifyRef<'_> {
+        let (_, modify) = match self.get_type() {
+            CustomRaftLogType::SharedLockWritePut => {
+                decode_write_payload(&self.data[HEADER_SIZE..])
+            }
+            CustomRaftLogType::SharedLockLockPut => {
+                decode_lock_put_payload(&self.data[HEADER_SIZE..])
+            }
+            CustomRaftLogType::SharedLockLockDelete => {
+                decode_lock_delete_payload(&self.data[HEADER_SIZE..])
+            }
+            tp => unreachable!("unexpected shared-lock modify log type: {:?}", tp),
+        };
+        modify
     }
 
     pub(crate) fn get_change_set(&self) -> crate::Result<kvenginepb::ChangeSet> {
@@ -1079,43 +1100,6 @@ mod tests {
     }
 
     #[test]
-    fn test_custom_raft_log_display() {
-        let mut b = CustomBuilder::new();
-        b.set_type(CustomRaftLogType::Prewrite);
-        b.append_lock(b"k1", b"v1");
-        b.append_lock(b"k2", b"v2");
-        let req = b.build();
-        let cl = CustomRaftLog::new_from_data(req.get_data());
-        assert_eq!(
-            format!("{}", cl),
-            "Prewrite { kv_pairs: [(6B31, 7631), (6B32, 7632)] }"
-        );
-
-        let mut b = CustomBuilder::new();
-        b.set_type(CustomRaftLogType::Commit);
-        b.append_commit(b"k3", 100);
-        b.append_commit(b"k4", 100);
-        let req = b.build();
-        let cl = CustomRaftLog::new_from_data(req.get_data());
-        assert_eq!(
-            format!("{}", cl),
-            "Commit { items: [Item { key: 6B33, commit_ts: 100 }, Item { key: 6B34, commit_ts: 100 }] }"
-        );
-
-        let mut b = CustomBuilder::new();
-        b.set_type(CustomRaftLogType::SharedLockModifies);
-        b.append_shared_lock_modify_write_put(b"k5", 101, b"v5");
-        b.append_shared_lock_modify_lock_put(b"k6", b"v6");
-        b.append_shared_lock_modify_lock_delete(b"k7");
-        let req = b.build();
-        let cl = CustomRaftLog::new_from_data(req.get_data());
-        assert_eq!(
-            format!("{}", cl),
-            "SharedLockModifies { items: [WritePut { key: 6B35, commit_ts: 101, value: 7635 }, LockPut { key: 6B36, value: 7636 }, LockDelete { key: 6B37 }] }"
-        );
-    }
-
-    #[test]
     fn test_is_affect_memtable_with_expected_shard_ver() {
         let mut cs = kvenginepb::ChangeSet::new();
         cs.set_shard_id(7);
@@ -1225,5 +1209,42 @@ mod tests {
             "ResolveLock { items: [Commit { key: 6B3133, ts: 140, del_lock: true }, \
             Rollback { key: 6B3134, ts: 150, del_lock: false }] }"
         );
+
+        let mut b = CustomBuilder::new();
+        b.set_type(CustomRaftLogType::SharedLockModifies);
+        b.append_shared_lock_modify_write_put(b"k15", 160, b"v15");
+        b.append_shared_lock_modify_lock_put(b"k16", b"v16");
+        b.append_shared_lock_modify_lock_delete(b"k17");
+        let req = b.build();
+        let cl = CustomRaftLog::new_from_data(req.get_data());
+        assert_eq!(
+            format!("{}", cl),
+            "SharedLockModifies { items: [WritePut { key: 6B3135, commit_ts: 160, value: 763135 }, \
+            LockPut { key: 6B3136, value: 763136 }, LockDelete { key: 6B3137 }] }"
+        );
+
+        let mut b = CustomBuilder::new();
+        b.set_type(CustomRaftLogType::SharedLockWritePut);
+        b.append_shared_lock_write_put(b"k18", 170, b"v18");
+        let req = b.build();
+        let cl = CustomRaftLog::new_from_data(req.get_data());
+        assert_eq!(
+            format!("{}", cl),
+            "WritePut { key: 6B3138, commit_ts: 170, value: 763138 }"
+        );
+
+        let mut b = CustomBuilder::new();
+        b.set_type(CustomRaftLogType::SharedLockLockPut);
+        b.append_shared_lock_lock_put(b"k19", b"v19");
+        let req = b.build();
+        let cl = CustomRaftLog::new_from_data(req.get_data());
+        assert_eq!(format!("{}", cl), "LockPut { key: 6B3139, value: 763139 }");
+
+        let mut b = CustomBuilder::new();
+        b.set_type(CustomRaftLogType::SharedLockLockDelete);
+        b.append_shared_lock_lock_delete(b"k20");
+        let req = b.build();
+        let cl = CustomRaftLog::new_from_data(req.get_data());
+        assert_eq!(format!("{}", cl), "LockDelete { key: 6B3230 }");
     }
 }

@@ -207,7 +207,8 @@ pub mod tests {
     use super::*;
     #[cfg(test)]
     use crate::storage::txn::tests::{
-        must_acquire_pessimistic_lock_for_large_txn, must_prewrite_lock, must_prewrite_put,
+        must_acquire_pessimistic_lock, must_acquire_pessimistic_lock_for_large_txn,
+        must_pessimistic_prewrite_put, must_prewrite_lock, must_prewrite_put,
         must_prewrite_put_for_large_txn, must_prewrite_put_impl, must_prewrite_put_with_txn_soucre,
     };
     use crate::storage::{
@@ -222,8 +223,8 @@ pub mod tests {
         key: &[u8],
         start_ts: impl Into<TimeStamp>,
         commit_ts: impl Into<TimeStamp>,
-    ) {
-        must_succeed_impl(engine, key, start_ts, commit_ts, None);
+    ) -> Option<ReleasedLock> {
+        must_succeed_impl(engine, key, start_ts, commit_ts, None)
     }
 
     pub fn must_succeed_on_region<E: Engine>(
@@ -232,8 +233,8 @@ pub mod tests {
         key: &[u8],
         start_ts: impl Into<TimeStamp>,
         commit_ts: impl Into<TimeStamp>,
-    ) {
-        must_succeed_impl(engine, key, start_ts, commit_ts, Some(region_id));
+    ) -> Option<ReleasedLock> {
+        must_succeed_impl(engine, key, start_ts, commit_ts, Some(region_id))
     }
 
     fn must_succeed_impl<E: Engine>(
@@ -242,7 +243,7 @@ pub mod tests {
         start_ts: impl Into<TimeStamp>,
         commit_ts: impl Into<TimeStamp>,
         region_id: Option<u64>,
-    ) {
+    ) -> Option<ReleasedLock> {
         let mut ctx = Context::default();
         if let Some(region_id) = region_id {
             ctx.region_id = region_id;
@@ -256,10 +257,12 @@ pub mod tests {
         let cm = ConcurrencyManager::new(start_ts);
         let mut txn = MvccTxn::new(start_ts, cm);
         let mut reader = SnapshotReader::new(start_ts, snapshot, true);
-        commit(&mut txn, &mut reader, Key::from_raw(key), commit_ts.into()).unwrap();
+        let released_lock =
+            commit(&mut txn, &mut reader, Key::from_raw(key), commit_ts.into()).unwrap();
         let mut data = WriteData::from_modifies(txn.into_modifies());
         data.extra.req_type = ReqType::Commit;
         write(engine, &ctx, data);
+        released_lock
     }
 
     pub fn must_err<E: Engine>(
@@ -465,5 +468,31 @@ pub mod tests {
             let write = must_written(&mut engine, k, 25, 30, WriteType::Put);
             assert_eq!(write.txn_source, source);
         }
+    }
+
+    #[test]
+    fn test_commit_rollback_pessimistic_lock() {
+        let mut engine = TestEngineBuilder::new().build().unwrap();
+
+        let k1 = b"k1";
+        let k2 = b"k2";
+
+        must_acquire_pessimistic_lock(&mut engine, k1, k1, 10, 10);
+        must_acquire_pessimistic_lock(&mut engine, k2, k1, 10, 10);
+        must_pessimistic_prewrite_put(&mut engine, k1, b"v1", k1, 10, 10, DoPessimisticCheck);
+
+        let released_lock = must_succeed(&mut engine, k1, 10, 20).unwrap();
+        assert_eq!(released_lock.key, Key::from_raw(k1));
+        assert_eq!(released_lock.start_ts, 10.into());
+        assert_eq!(released_lock.commit_ts, 20.into());
+
+        let released_lock = must_succeed(&mut engine, k2, 10, 20).unwrap();
+        assert_eq!(released_lock.key, Key::from_raw(k2));
+        assert_eq!(released_lock.start_ts, 10.into());
+        assert_eq!(released_lock.commit_ts, TimeStamp::zero());
+
+        must_written(&mut engine, k1, 10, 20, WriteType::Put);
+        must_not_have_write(&mut engine, k2, 20);
+        must_not_have_write(&mut engine, k2, 10);
     }
 }

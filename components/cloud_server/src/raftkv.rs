@@ -879,7 +879,33 @@ fn append_shared_lock_modify(builder: &mut CustomBuilder, modify: Modify) {
     }
 }
 
+#[cfg(debug_assertions)]
+fn debug_assert_shared_lock_modify_order(modifies: &[Modify]) {
+    let mut keys_with_lock_updates = std::collections::BTreeSet::new();
+    for modify in modifies {
+        match modify {
+            Modify::Put(CF_WRITE, key, _) => {
+                let key = key
+                    .clone()
+                    .truncate_ts()
+                    .expect("invariant: shared-lock write modify key is timestamped");
+                debug_assert!(
+                    !keys_with_lock_updates.contains(key.as_encoded()),
+                    "shared-lock WritePut must be encoded before lock updates for the same key: {:?}",
+                    key
+                );
+            }
+            Modify::Put(CF_LOCK, key, _) | Modify::Delete(CF_LOCK, key) => {
+                keys_with_lock_updates.insert(key.as_encoded().clone());
+            }
+            _ => {}
+        }
+    }
+}
+
 fn build_shared_lock_modifies(builder: &mut CustomBuilder, modifies: Vec<Modify>) {
+    #[cfg(debug_assertions)]
+    debug_assert_shared_lock_modify_order(&modifies);
     builder.set_type(rlog::CustomRaftLogType::SharedLockModifies);
     for modify in modifies {
         append_shared_lock_modify(builder, modify);

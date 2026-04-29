@@ -106,7 +106,10 @@ impl TxnFileCommand {
             // rollout, so the persisted lock prefix must remain an ordinary
             // `Lock` even though conflict reads can now observe shared-lock
             // wrappers from other transactions in LOCK_CF.
-            Some(txn_types::parse_non_shared_lock(&txn_file_ref.lock_val_prefix).unwrap())
+            Some(
+                txn_types::parse_non_shared_lock(&txn_file_ref.lock_val_prefix)
+                    .expect("invariant: txn-file lock prefix is non-shared"),
+            )
         };
         debug!(
             "new txn file command {:?}, txn_file_ref {:?}, lock {:?}",
@@ -1066,7 +1069,8 @@ impl TxnFileCommand {
             }
             .into());
         }
-        let mut lock = txn_types::parse_non_shared_lock(item.get_value()).unwrap();
+        let mut lock = txn_types::parse_non_shared_lock(item.get_value())
+            .expect("invariant: txn-file primary lock is non-shared");
         if lock.ts != start_ts {
             return Err(ErrorInner::TxnNotFound {
                 start_ts,

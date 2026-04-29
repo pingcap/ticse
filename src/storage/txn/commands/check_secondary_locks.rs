@@ -110,6 +110,9 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for CheckSecondar
                 // Async commit transactions don't write shared locks. If the
                 // target transaction is found inside SharedLocks, reject it
                 // explicitly instead of turning it into a protected rollback.
+                // This intentionally diverges from upstream because cloud
+                // engine rejects shared-lock async-commit at prewrite, so
+                // reaching this path indicates an invariant violation.
                 Some(Either::Right(shared_locks))
                     if shared_locks.contains_start_ts(self.start_ts) =>
                 {
