@@ -33,9 +33,13 @@ pub struct WriteAdmissionConfig {
 
     pub base_cost_refill_rate: ReadableSize,
     pub budget_pressure_window: usize,
+    /// Legacy compatibility knobs from the old WAL pressure formula. CSE WAL
+    /// pressure is now derived from rfengine latency samples only.
     pub wal_persist_p99_threshold: ReadableDuration,
     pub wal_bytes_per_sec_knee: ReadableSize,
     pub wal_batch_bytes_threshold: ReadableSize,
+    pub wal_latency_sample_min_bytes: ReadableSize,
+    pub wal_latency_min_samples: usize,
     pub apply_wait_threshold: ReadableDuration,
     pub debug: bool,
 }
@@ -52,6 +56,8 @@ impl Default for WriteAdmissionConfig {
             wal_persist_p99_threshold: ReadableDuration::millis(20),
             wal_bytes_per_sec_knee: ReadableSize::mb(100),
             wal_batch_bytes_threshold: ReadableSize::mb(16),
+            wal_latency_sample_min_bytes: ReadableSize::kb(16),
+            wal_latency_min_samples: 5,
             apply_wait_threshold: ReadableDuration::millis(20),
             debug: false,
         }
@@ -66,14 +72,11 @@ impl WriteAdmissionConfig {
         if self.budget_pressure_window == 0 {
             return Err("budget-pressure-window cannot be 0".into());
         }
-        if self.wal_persist_p99_threshold.0 < Duration::from_micros(1) {
-            return Err("wal-persist-p99-threshold cannot be less than 1 microsecond".into());
+        if self.wal_latency_sample_min_bytes.0 == 0 {
+            return Err("wal-latency-sample-min-bytes cannot be 0".into());
         }
-        if self.wal_bytes_per_sec_knee.0 == 0 {
-            return Err("wal-bytes-per-sec-knee cannot be 0".into());
-        }
-        if self.wal_batch_bytes_threshold.0 == 0 {
-            return Err("wal-batch-bytes-threshold cannot be 0".into());
+        if self.wal_latency_min_samples == 0 {
+            return Err("wal-latency-min-samples cannot be 0".into());
         }
         if self.apply_wait_threshold.0 < Duration::from_micros(1) {
             return Err("apply-wait-threshold cannot be less than 1 microsecond".into());
@@ -105,7 +108,9 @@ mod tests {
                 "debug": false,
                 "budget-pressure-window": 7,
                 "wal-bytes-per-sec-knee": "128MiB",
-                "wal-batch-bytes-threshold": "32MiB"
+                "wal-batch-bytes-threshold": "32MiB",
+                "wal-latency-sample-min-bytes": "32KiB",
+                "wal-latency-min-samples": 9
             }"#,
         )
         .unwrap();
@@ -116,5 +121,7 @@ mod tests {
         assert_eq!(config.budget_pressure_window, 7);
         assert_eq!(config.wal_bytes_per_sec_knee, ReadableSize::mb(128));
         assert_eq!(config.wal_batch_bytes_threshold, ReadableSize::mb(32));
+        assert_eq!(config.wal_latency_sample_min_bytes, ReadableSize::kb(32));
+        assert_eq!(config.wal_latency_min_samples, 9);
     }
 }

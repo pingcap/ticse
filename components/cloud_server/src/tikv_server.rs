@@ -23,17 +23,13 @@ use std::{
     str::FromStr,
     sync::{Arc, Mutex, Once},
     thread,
-    time::Instant as StdInstant,
 };
 
 use api_version::{KvFormat, dispatch_api_version};
 use causal_ts::CausalTsProviderImpl;
 use cloud_encryption::MasterKey;
 use concurrency_manager::{ConcurrencyManager, LIMIT_VALID_TIME_MULTIPLIER, PdClientToTsoProvider};
-use engine_rocks::{
-    STORE_ENGINE_WAL_FILE_SYNC_MICROS_VEC, STORE_ENGINE_WRITE_SERVED_VEC,
-    STORE_ENGINE_WRITE_WAL_TIME_VEC, from_rocks_compression_type,
-};
+use engine_rocks::from_rocks_compression_type;
 use engine_traits::{CF_DEFAULT, CF_WRITE};
 use file_system::{
     BytesFetcher, IoRateLimitMode, IoRateLimiter, MetricsManager as IoMetricsManager,
@@ -57,10 +53,8 @@ use kvproto::{
 use memory_profile::{AUTO_DUMP_METRIC_COMPONENT_CLOUD_SERVER, spawn_auto_dump_observer};
 use overload_protector::{OverloadProtector, OverloadProtectorWorker};
 use pd_client::{
-    INVALID_ID, PdClient, RpcClient,
-    keyspace::init_keyspace_manager,
-    metrics::{STORE_ENGINE_FLOW_VEC, STORE_SIZE_GAUGE_VEC},
-    pd_control::PdControl,
+    INVALID_ID, PdClient, RpcClient, keyspace::init_keyspace_manager,
+    metrics::STORE_SIZE_GAUGE_VEC, pd_control::PdControl,
 };
 use prometheus::labels;
 use protobuf::Message;
@@ -149,134 +143,106 @@ const ENV_K8S_HOST: &str = "KUBERNETES_SERVICE_HOST";
 const K8S_MIN_DISK_CAPACITY: u64 = ReadableSize::gb(50).0;
 const BLACKLIST_KEYSPACE_FILE: &str = "blacklist_keyspace.json";
 const WHITELIST_KEYSPACE_FILE: &str = "whitelist_keyspace.json";
+const MAX_WAL_PENDING_SAMPLE_MULTIPLIER: usize = 4;
 pub type CloudServerTransport = ServerTransport<RaftRouter, resolve::PdStoreAddrResolver>;
 
 struct StorageWritePressureSource {
     kv_engine: kvengine::Engine,
-    last_sample: Mutex<Option<StorageWritePressureSample>>,
+    wal_latency_state: Mutex<WalLatencyPressureState>,
 }
 
-struct StorageWritePressureSample {
-    instant: StdInstant,
-    wal_file_bytes_total: u64,
-    write_with_wal_total: u64,
+#[derive(Default)]
+struct WalLatencyPressureState {
+    last_sequence: u64,
+    baseline_p99_64k_secs: Option<f64>,
+    pending_samples: Vec<f64>,
 }
 
 impl StorageWritePressureSource {
     fn new(kv_engine: kvengine::Engine) -> Self {
         Self {
             kv_engine,
-            last_sample: Mutex::new(None),
+            wal_latency_state: Mutex::new(WalLatencyPressureState::default()),
         }
     }
 
-    fn engine_dbs() -> [&'static str; 2] {
-        ["kv", "raft"]
+    fn wal_pressure(&self, config: &WriteAdmissionConfig) -> f64 {
+        let mut state = self
+            .wal_latency_state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (latest_sequence, samples) = rfengine::wal_write_latency_64k_samples_since(
+            state.last_sequence,
+            config.wal_latency_sample_min_bytes.0,
+        );
+        state.last_sequence = latest_sequence;
+        state.pending_samples.extend(samples);
+        let max_pending_samples = config
+            .wal_latency_min_samples
+            .saturating_mul(MAX_WAL_PENDING_SAMPLE_MULTIPLIER)
+            .max(config.wal_latency_min_samples);
+        trim_wal_pending_samples(&mut state.pending_samples, max_pending_samples);
+        Self::wal_pressure_from_latency_samples(
+            &mut state,
+            config.wal_latency_min_samples,
+            max_pending_samples,
+        )
     }
 
-    fn wal_file_bytes_total() -> u64 {
-        IntoIterator::into_iter(Self::engine_dbs())
-            .map(|db| {
-                STORE_ENGINE_FLOW_VEC
-                    .with_label_values(&[db, "wal_file_bytes"])
-                    .get()
-            })
-            .sum()
-    }
-
-    fn write_with_wal_total() -> u64 {
-        IntoIterator::into_iter(Self::engine_dbs())
-            .map(|db| {
-                STORE_ENGINE_WRITE_SERVED_VEC
-                    .with_label_values(&[db, "write_with_wal"])
-                    .get()
-            })
-            .sum()
-    }
-
-    fn wal_persist_p99_micros() -> f64 {
-        IntoIterator::into_iter(Self::engine_dbs())
-            .flat_map(|db| {
-                [
-                    STORE_ENGINE_WRITE_WAL_TIME_VEC
-                        .with_label_values(&[db, "write_wal_micros_percentile99"])
-                        .get(),
-                    STORE_ENGINE_WAL_FILE_SYNC_MICROS_VEC
-                        .with_label_values(&[db, "wal_file_sync_percentile99"])
-                        .get(),
-                ]
-            })
-            .fold(0.0, f64::max)
-    }
-
-    fn wal_rates_per_sec(&self, sample: &StorageWritePressureSample) -> (f64, f64) {
-        let mut last_sample = self.last_sample.lock().unwrap();
-        let Some(last) = last_sample.as_ref() else {
-            *last_sample = Some(StorageWritePressureSample {
-                instant: sample.instant,
-                wal_file_bytes_total: sample.wal_file_bytes_total,
-                write_with_wal_total: sample.write_with_wal_total,
-            });
-            return (0.0, 0.0);
-        };
-
-        let elapsed_secs = sample.instant.duration_since(last.instant).as_secs_f64();
-        let wal_file_bytes_delta = sample
-            .wal_file_bytes_total
-            .saturating_sub(last.wal_file_bytes_total);
-        let write_with_wal_delta = sample
-            .write_with_wal_total
-            .saturating_sub(last.write_with_wal_total);
-        *last_sample = Some(StorageWritePressureSample {
-            instant: sample.instant,
-            wal_file_bytes_total: sample.wal_file_bytes_total,
-            write_with_wal_total: sample.write_with_wal_total,
-        });
-        if elapsed_secs <= 0.0 {
-            return (0.0, 0.0);
-        }
-        let wal_bytes_per_sec = wal_file_bytes_delta as f64 / elapsed_secs;
-        let wal_batch_bytes = if write_with_wal_delta == 0 {
-            0.0
-        } else {
-            wal_file_bytes_delta as f64 / write_with_wal_delta as f64
-        };
-        (wal_bytes_per_sec, wal_batch_bytes)
-    }
-
-    fn wal_pressure(
-        wal_persist_p99_micros: f64,
-        wal_bytes_per_sec: f64,
-        wal_batch_bytes: f64,
-        config: &WriteAdmissionConfig,
+    fn update_wal_latency_baseline(
+        state: &mut WalLatencyPressureState,
+        current_p99_64k_secs: f64,
     ) -> f64 {
-        let persist_threshold_micros = config
-            .wal_persist_p99_threshold
-            .0
-            .as_secs_f64()
-            .max(f64::EPSILON)
-            * 1_000_000.0;
-        let latency_pressure = wal_persist_p99_micros / persist_threshold_micros;
-        let throughput_pressure =
-            wal_bytes_per_sec / (config.wal_bytes_per_sec_knee.0.max(1) as f64);
-        let batch_pressure = wal_batch_bytes / (config.wal_batch_bytes_threshold.0.max(1) as f64);
-        latency_pressure
-            .max(throughput_pressure)
-            .max(batch_pressure)
-            .clamp(0.0, 1.0)
+        match state.baseline_p99_64k_secs {
+            Some(baseline)
+                if baseline.is_finite()
+                    && baseline > f64::EPSILON
+                    && baseline <= current_p99_64k_secs =>
+            {
+                baseline
+            }
+            Some(old_baseline) => {
+                state.baseline_p99_64k_secs = Some(current_p99_64k_secs);
+                debug!(
+                    "[write admission] WAL latency baseline updated";
+                    "old_baseline_p99_64k_secs" => old_baseline,
+                    "new_baseline_p99_64k_secs" => current_p99_64k_secs,
+                );
+                current_p99_64k_secs
+            }
+            None => {
+                state.baseline_p99_64k_secs = Some(current_p99_64k_secs);
+                debug!(
+                    "[write admission] WAL latency baseline initialized";
+                    "baseline_p99_64k_secs" => current_p99_64k_secs,
+                );
+                current_p99_64k_secs
+            }
+        }
     }
 
-    fn memtable_pressure(memtable_bytes: u64, soft_limit: u64, hard_limit: u64) -> f64 {
-        if soft_limit == 0 || hard_limit == 0 || hard_limit <= soft_limit {
+    fn wal_pressure_from_latency_samples(
+        state: &mut WalLatencyPressureState,
+        min_samples: usize,
+        max_pending_samples: usize,
+    ) -> f64 {
+        trim_wal_pending_samples(&mut state.pending_samples, max_pending_samples);
+        let Some(current_p99_64k_secs) = p99_latency_sample(&state.pending_samples, min_samples)
+        else {
+            return f64::NAN;
+        };
+        let baseline_p99_64k_secs = Self::update_wal_latency_baseline(state, current_p99_64k_secs);
+        if baseline_p99_64k_secs <= f64::EPSILON {
             return f64::NAN;
         }
-        if memtable_bytes < soft_limit {
-            return 0.0;
+        (current_p99_64k_secs / baseline_p99_64k_secs - 1.0).clamp(0.0, 1.0)
+    }
+
+    fn memtable_pressure(memtable_bytes: u64, soft_limit: u64) -> f64 {
+        if soft_limit == 0 {
+            return f64::NAN;
         }
-        if memtable_bytes >= hard_limit {
-            return 1.0;
-        }
-        ((memtable_bytes - soft_limit) as f64 / (hard_limit - soft_limit) as f64).clamp(0.0, 1.0)
+        (memtable_bytes as f64 / soft_limit as f64).clamp(0.0, 1.0)
     }
 
     fn memtable_bytes(&self) -> u64 {
@@ -284,25 +250,35 @@ impl StorageWritePressureSource {
     }
 }
 
+fn trim_wal_pending_samples(samples: &mut Vec<f64>, max_samples: usize) {
+    if max_samples == 0 || samples.len() <= max_samples {
+        return;
+    }
+    let overflow = samples.len() - max_samples;
+    samples.drain(0..overflow);
+}
+
+fn p99_latency_sample(samples: &[f64], min_samples: usize) -> Option<f64> {
+    let mut samples = samples
+        .iter()
+        .copied()
+        .filter(|sample| sample.is_finite() && *sample > 0.0)
+        .collect::<Vec<_>>();
+    if min_samples == 0 || samples.len() < min_samples {
+        return None;
+    }
+    samples.sort_by(|left, right| left.partial_cmp(right).unwrap());
+    let index = ((samples.len() as f64 * 0.99).ceil() as usize)
+        .saturating_sub(1)
+        .min(samples.len() - 1);
+    samples.get(index).copied()
+}
+
 impl WritePressureSource for StorageWritePressureSource {
     fn sample(&self, config: &WriteAdmissionConfig) -> PressureSignals {
-        let sample = StorageWritePressureSample {
-            instant: StdInstant::now(),
-            wal_file_bytes_total: Self::wal_file_bytes_total(),
-            write_with_wal_total: Self::write_with_wal_total(),
-        };
-        let (wal_bytes_per_sec, wal_batch_bytes) = self.wal_rates_per_sec(&sample);
-        let wal_pressure = Self::wal_pressure(
-            Self::wal_persist_p99_micros(),
-            wal_bytes_per_sec,
-            wal_batch_bytes,
-            config,
-        );
-        let memtable_pressure = Self::memtable_pressure(
-            self.memtable_bytes(),
-            self.kv_engine.memtables_soft_limit(),
-            self.kv_engine.memtables_quota(),
-        );
+        let wal_pressure = self.wal_pressure(config);
+        let memtable_pressure =
+            Self::memtable_pressure(self.memtable_bytes(), self.kv_engine.memtables_soft_limit());
         PressureSignals::new(
             f64::NAN,
             f64::NAN,
@@ -2366,35 +2342,61 @@ mod tests {
     use super::*;
 
     #[test]
-    fn write_pressure_wal_formula_uses_wal_signals_only() {
-        let mut config = WriteAdmissionConfig::default();
-        config.base_cost_refill_rate = ReadableSize::mb(100);
-        config.wal_persist_p99_threshold = ReadableDuration::millis(20);
+    fn write_pressure_wal_uses_latency_baseline_degradation() {
+        let mut state = WalLatencyPressureState::default();
 
-        let pressure = StorageWritePressureSource::wal_pressure(
-            10_000.0,
-            ReadableSize::mb(10).0 as f64,
-            128.0 * 1024.0,
-            &config,
+        assert!(
+            StorageWritePressureSource::wal_pressure_from_latency_samples(&mut state, 2, 8)
+                .is_nan()
         );
 
-        assert!(pressure > 0.0);
-        assert!(pressure <= 1.0);
+        state.pending_samples.extend([0.001, 0.0012]);
+        let pressure =
+            StorageWritePressureSource::wal_pressure_from_latency_samples(&mut state, 2, 8);
+        assert_eq!(pressure, 0.0);
+        assert_eq!(state.baseline_p99_64k_secs, Some(0.0012));
+
+        state.pending_samples = vec![0.0018, 0.00192];
+        let pressure =
+            StorageWritePressureSource::wal_pressure_from_latency_samples(&mut state, 2, 8);
+        assert!((pressure - 0.6).abs() < 0.000_001, "{}", pressure);
+
+        state.pending_samples = vec![0.0008, 0.0009];
+        let pressure =
+            StorageWritePressureSource::wal_pressure_from_latency_samples(&mut state, 2, 8);
+        assert_eq!(pressure, 0.0);
+        assert_eq!(state.baseline_p99_64k_secs, Some(0.0009));
     }
 
     #[test]
-    fn write_pressure_memtable_formula_uses_store_limiter_thresholds() {
-        let pressure = StorageWritePressureSource::memtable_pressure(150, 100, 200);
+    fn write_pressure_wal_accumulates_and_bounds_pending_samples() {
+        let mut state = WalLatencyPressureState::default();
+        state.pending_samples.push(0.001);
 
-        assert_eq!(
-            StorageWritePressureSource::memtable_pressure(99, 100, 200),
-            0.0
+        assert!(
+            StorageWritePressureSource::wal_pressure_from_latency_samples(&mut state, 3, 4)
+                .is_nan()
         );
-        assert_eq!(pressure, 0.5);
-        assert_eq!(
-            StorageWritePressureSource::memtable_pressure(200, 100, 200),
-            1.0
-        );
-        assert!(StorageWritePressureSource::memtable_pressure(150, 0, 200).is_nan());
+        assert_eq!(state.pending_samples, vec![0.001]);
+
+        state.pending_samples.extend([0.0011, 0.0012]);
+        let pressure =
+            StorageWritePressureSource::wal_pressure_from_latency_samples(&mut state, 3, 4);
+        assert_eq!(pressure, 0.0);
+        assert_eq!(state.pending_samples, vec![0.001, 0.0011, 0.0012]);
+
+        state.pending_samples.extend([0.0013, 0.0014, 0.0015]);
+        let _ = StorageWritePressureSource::wal_pressure_from_latency_samples(&mut state, 3, 4);
+        assert_eq!(state.pending_samples, vec![0.0012, 0.0013, 0.0014, 0.0015]);
+    }
+
+    #[test]
+    fn write_pressure_memtable_formula_uses_soft_limit_ratio() {
+        let pressure = StorageWritePressureSource::memtable_pressure(80, 100);
+
+        assert_eq!(StorageWritePressureSource::memtable_pressure(0, 100), 0.0);
+        assert_eq!(pressure, 0.8);
+        assert_eq!(StorageWritePressureSource::memtable_pressure(150, 100), 1.0);
+        assert!(StorageWritePressureSource::memtable_pressure(150, 0).is_nan());
     }
 }

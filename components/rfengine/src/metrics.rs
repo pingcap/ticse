@@ -1,8 +1,34 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
 
+use std::{
+    collections::VecDeque,
+    sync::{
+        Mutex,
+        atomic::{AtomicU64, Ordering::Relaxed},
+    },
+    time::Duration,
+};
+
 use lazy_static::lazy_static;
 use prometheus::*;
 use prometheus_static_metric::*;
+
+const WAL_LATENCY_NORMALIZED_BYTES: f64 = 64.0 * 1024.0;
+const MAX_WAL_LATENCY_SAMPLES: usize = 8192;
+
+#[derive(Clone, Copy, Debug)]
+struct WalWriteLatencySample {
+    sequence: u64,
+    written_bytes: u64,
+    latency_64k_secs: f64,
+}
+
+static WAL_LATENCY_SAMPLE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+lazy_static! {
+    static ref WAL_LATENCY_SAMPLES: Mutex<VecDeque<WalWriteLatencySample>> =
+        Mutex::new(VecDeque::with_capacity(MAX_WAL_LATENCY_SAMPLES));
+}
 
 make_static_metric! {
     pub struct ResourceUsageIntGaugeVec: IntGauge {
@@ -161,6 +187,49 @@ lazy_static! {
         "raft_engine_dfs_requests_acked",
         "Total number of requests to DFS",
     ).unwrap();
+}
+
+pub fn record_wal_write_latency_sample(write_duration: Duration, written_bytes: usize) {
+    if written_bytes == 0 {
+        return;
+    }
+    let duration_secs = write_duration.as_secs_f64();
+    if duration_secs <= 0.0 || !duration_secs.is_finite() {
+        return;
+    }
+    let sequence = WAL_LATENCY_SAMPLE_SEQUENCE.fetch_add(1, Relaxed) + 1;
+    let sample = WalWriteLatencySample {
+        sequence,
+        written_bytes: written_bytes as u64,
+        latency_64k_secs: duration_secs * WAL_LATENCY_NORMALIZED_BYTES / written_bytes as f64,
+    };
+    let mut samples = WAL_LATENCY_SAMPLES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    samples.push_back(sample);
+    while samples.len() > MAX_WAL_LATENCY_SAMPLES {
+        samples.pop_front();
+    }
+}
+
+pub fn wal_write_latency_64k_samples_since(
+    last_sequence: u64,
+    min_written_bytes: u64,
+) -> (u64, Vec<f64>) {
+    let samples = WAL_LATENCY_SAMPLES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let latest_sequence = samples
+        .back()
+        .map(|sample| sample.sequence)
+        .unwrap_or(last_sequence);
+    let latency_samples = samples
+        .iter()
+        .filter(|sample| sample.sequence > last_sequence)
+        .filter(|sample| sample.written_bytes >= min_written_bytes)
+        .map(|sample| sample.latency_64k_secs)
+        .collect();
+    (latest_sequence, latency_samples)
 }
 
 #[cfg(feature = "testexport")]
