@@ -1255,6 +1255,28 @@ fn assert_history_byte_split_improvement(
     assert!(max_range_rows as f64 / average_range_rows.max(1.0) <= 2.0);
 }
 
+fn assert_orders_byte_split_improvement(
+    counts: &[PlaygroundByteSplitRangeCount],
+    shard_count: usize,
+    target_ranges_per_shard: usize,
+) {
+    if target_ranges_per_shard != 8 {
+        return;
+    }
+    let row_count: u64 = counts.iter().map(|count| count.row_count).sum();
+    let max_range_rows = counts
+        .iter()
+        .map(|count| count.row_count)
+        .max()
+        .unwrap_or(0);
+    let average_range_rows = row_count as f64 / counts.len().max(1) as f64;
+    assert_eq!(shard_count, 1);
+    assert_eq!(counts.len(), target_ranges_per_shard);
+    assert_eq!(row_count, 9_000_000);
+    assert!(counts.iter().all(|count| count.row_count > 0));
+    assert!(max_range_rows as f64 / average_range_rows.max(1.0) <= 2.1);
+}
+
 fn rescan_split_plan_counts(
     ctx: &mut PackedExportContext,
     table: &ResolvedExportTable,
@@ -3723,6 +3745,8 @@ fn Playground_probe_real_tpcc300_selected_table_byte_splits() {
         );
     } else if table_name.eq_ignore_ascii_case("history") {
         assert_history_byte_split_improvement(&counts, shard_ranges.len(), target_ranges_per_shard);
+    } else if table_name.eq_ignore_ascii_case("orders") {
+        assert_orders_byte_split_improvement(&counts, shard_ranges.len(), target_ranges_per_shard);
     }
 }
 

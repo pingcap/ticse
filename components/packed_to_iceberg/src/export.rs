@@ -4,7 +4,10 @@ use api_version::{ApiV2, KvFormat};
 use collections::HashSet;
 use iceberg::spec::NestedField as IcebergSpecNestedField;
 use schema::schema::{ColumnInfo, DbInfo, TableInfo};
-use tidb_query_datatype::codec::{Datum, datum::INT_FLAG, table::encode_row_key_prefix};
+use tidb_query_datatype::{
+    FieldTypeFlag, FieldTypeTp,
+    codec::{Datum, datum::INT_FLAG, table::encode_row_key_prefix},
+};
 
 use crate::{ErrorKind, Result, ResultContext, row_schema::ExportRowSchema, type_codec::TypeCodec};
 
@@ -347,16 +350,69 @@ pub(crate) struct PackedExportByteSplitRange {
 pub(crate) enum PackedExportRowKeyKind {
     IntHandle,
     CommonHandle,
+    /// A common handle whose first primary-index column is a signed integer,
+    /// so TiDB row keys begin with `INT_FLAG + ordered i64` after the table
+    /// row prefix.
+    CommonHandleFirstInt,
 }
 
 impl PackedExportRowKeyKind {
     pub(crate) fn from_table_info(table_info: &TableInfo) -> Self {
-        if table_info.is_common_handle {
-            Self::CommonHandle
+        if !table_info.is_common_handle {
+            return Self::IntHandle;
+        }
+        if common_handle_first_column_uses_int_flag(table_info) {
+            Self::CommonHandleFirstInt
         } else {
-            Self::IntHandle
+            Self::CommonHandle
         }
     }
+
+    fn is_common_handle(self) -> bool {
+        matches!(self, Self::CommonHandle | Self::CommonHandleFirstInt)
+    }
+
+    fn can_infer_full_prefix_zero_lower(self) -> bool {
+        matches!(self, Self::IntHandle | Self::CommonHandleFirstInt)
+    }
+}
+
+fn common_handle_first_column_uses_int_flag(table_info: &TableInfo) -> bool {
+    let Some(columns) = &table_info.cols else {
+        return false;
+    };
+    let Some(primary) = table_info
+        .index_info
+        .as_ref()
+        .and_then(|indexes| indexes.iter().find(|index| index.is_primary))
+    else {
+        return false;
+    };
+    let Some(first_column) = primary.idx_cols.first() else {
+        return false;
+    };
+    let Ok(offset) = usize::try_from(first_column.offset) else {
+        return false;
+    };
+    columns.get(offset).is_some_and(|column| {
+        signed_integer_field_type(column.field_type.tp, column.field_type.flag)
+    })
+}
+
+fn signed_integer_field_type(tp: i32, flag: i32) -> bool {
+    let unsigned = (flag as u32 & FieldTypeFlag::UNSIGNED.bits()) == FieldTypeFlag::UNSIGNED.bits();
+    !unsigned
+        && matches!(
+            FieldTypeTp::from_i32(tp),
+            Some(
+                FieldTypeTp::Tiny
+                    | FieldTypeTp::Short
+                    | FieldTypeTp::Long
+                    | FieldTypeTp::LongLong
+                    | FieldTypeTp::Int24
+                    | FieldTypeTp::Year
+            )
+        )
 }
 
 /// The half-open key range that covers one table's TiDB record keys.
@@ -514,7 +570,7 @@ fn first_int_lower(
     start: &[u8],
     row_key_kind: PackedExportRowKeyKind,
 ) -> Option<u64> {
-    if start == table_prefix {
+    if start == table_prefix && row_key_kind.can_infer_full_prefix_zero_lower() {
         return Some(ORDERED_I64_ZERO);
     }
     read_first_int_payload(table_prefix, start, row_key_kind)
@@ -535,7 +591,7 @@ fn first_int_upper(
     }
     let lower = first_int_tail_lower(table_prefix, shard_range, row_key_kind)?;
     match row_key_kind {
-        PackedExportRowKeyKind::CommonHandle => {
+        PackedExportRowKeyKind::CommonHandle | PackedExportRowKeyKind::CommonHandleFirstInt => {
             common_handle_tail_upper(lower, previous_exact_span)
         }
         PackedExportRowKeyKind::IntHandle => int_handle_tail_upper(
@@ -551,7 +607,7 @@ fn first_int_tail_lower(
     shard_range: &TableRowKeyRange,
     row_key_kind: PackedExportRowKeyKind,
 ) -> Option<u64> {
-    if row_key_kind == PackedExportRowKeyKind::IntHandle && shard_range.start() == table_prefix {
+    if shard_range.start() == table_prefix && row_key_kind.can_infer_full_prefix_zero_lower() {
         return Some(ORDERED_I64_ZERO);
     }
     read_first_int_payload(table_prefix, shard_range.start(), row_key_kind)
@@ -573,7 +629,9 @@ fn read_first_int_payload(
     row_key_kind: PackedExportRowKeyKind,
 ) -> Option<u64> {
     let payload_start = match row_key_kind {
-        PackedExportRowKeyKind::CommonHandle => common_handle_int_payload_start(table_prefix, key)?,
+        PackedExportRowKeyKind::CommonHandle | PackedExportRowKeyKind::CommonHandleFirstInt => {
+            common_handle_int_payload_start(table_prefix, key)?
+        }
         PackedExportRowKeyKind::IntHandle => int_handle_payload_start(table_prefix, key)?,
     };
     let payload_end = payload_start + INT_HANDLE_PAYLOAD_LEN;
@@ -594,7 +652,7 @@ fn int_handle_payload_start(table_prefix: &[u8], key: &[u8]) -> Option<usize> {
 
 fn first_int_key_prefix(table_prefix: &[u8], row_key_kind: PackedExportRowKeyKind) -> Vec<u8> {
     let mut key_prefix = table_prefix.to_vec();
-    if row_key_kind == PackedExportRowKeyKind::CommonHandle {
+    if row_key_kind.is_common_handle() {
         key_prefix.push(INT_FLAG);
     }
     key_prefix

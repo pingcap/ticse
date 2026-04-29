@@ -142,5 +142,8 @@ Common-Handle Integer Byte Split
 Int-Handle Positive Window Byte Split
 A `Lexicographic Byte Split` refine for TiDB record keys whose handle is the row-key suffix itself. When a one-shard table range only exposes the table prefix and next table prefix, the playground byte-split planner inserts ordered positive-int-handle split points at a fixed one-million-handle cadence, so tables such as TPCC `history` can feed several scan tasks without a visible-key prepass.
 
+Common-Handle Positive Window Byte Split
+A `Lexicographic Byte Split` refine for common-handle TiDB record keys whose first primary-key datum is a signed integer. When a one-shard table range only exposes the table prefix and next table prefix, the playground byte-split planner inserts `INT_FLAG + ordered i64` split points inside the first datum's low-byte window, so tables such as TPCC `orders` can feed several scan tasks without a visible-key prepass.
+
 Byte-Split Publish
 Playground-only publish experiment that feeds no-prepass byte split ranges into the existing bounded scan queue. It derives scan tasks from table/shard key bounds, not visible row-key planning, and remains non-default.
