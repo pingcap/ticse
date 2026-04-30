@@ -2007,11 +2007,19 @@ fn encoding_and_hashing_functions_match_expected_outputs() {
         StoredValue::Text("5d41402abc4b2a76b9719d911017c592".to_owned())
     );
     assert_eq!(
+        eval_md5_function("md5", vec![StoredValue::Null]).unwrap(),
+        StoredValue::Null
+    );
+    assert_eq!(
         eval_sha256_function("sha256", vec![StoredValue::Text("hello".to_owned())]).unwrap(),
         StoredValue::Bytes(
             hex::decode("2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824")
                 .unwrap()
         )
+    );
+    assert_eq!(
+        eval_sha256_function("sha256", vec![StoredValue::Null]).unwrap(),
+        StoredValue::Null
     );
     assert_eq!(
         eval_digest_function(
@@ -3628,6 +3636,16 @@ fn extended_string_functions_match_server_semantics() {
         ])
         .unwrap(),
         StoredValue::Text("alpha|7".to_owned())
+    );
+    assert_eq!(
+        eval_concat_ws_function(vec![
+            StoredValue::Int32(7),
+            StoredValue::Text("alpha".to_owned()),
+            StoredValue::Null,
+            StoredValue::Bytes(vec![0xde, 0xad]),
+        ])
+        .unwrap(),
+        StoredValue::Text("alpha7\\xdead".to_owned())
     );
     assert_eq!(
         eval_pad_function(
