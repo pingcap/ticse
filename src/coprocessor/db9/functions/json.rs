@@ -43,11 +43,6 @@ pub(in super::super) fn stored_value_to_json(value: &StoredValue) -> serde_json:
             if let Ok(parsed) = rendered.parse::<u64>() {
                 return serde_json::Value::Number(serde_json::Number::from(parsed));
             }
-            if let Ok(parsed) = rendered.parse::<f64>() {
-                if let Some(number) = serde_json::Number::from_f64(parsed) {
-                    return serde_json::Value::Number(number);
-                }
-            }
             serde_json::Value::String(rendered)
         }
         StoredValue::Tsvector(value) | StoredValue::Tsquery(value) => {
@@ -61,6 +56,7 @@ pub(in super::super) fn render_json_text_pg_from_stored_value(value: &StoredValu
         StoredValue::Json(value) => value.clone(),
         StoredValue::Jsonb(value) => format_jsonb_pg_str(value),
         StoredValue::Array(values) => render_json_text_pg_array(values),
+        StoredValue::Numeric(value) => stored_decimal_to_string(value),
         other => stored_value_to_json(other).to_string(),
     }
 }
@@ -71,6 +67,25 @@ pub(in super::super) fn render_json_text_pg_array(values: &[StoredValue]) -> Str
         .map(render_json_text_pg_from_stored_value)
         .collect();
     format!("[{}]", rendered.join(", "))
+}
+
+fn render_jsonb_text_pg_from_stored_value(value: &StoredValue) -> String {
+    match value {
+        StoredValue::Json(value) | StoredValue::Jsonb(value) => {
+            serde_json::from_str::<serde_json::Value>(value)
+                .map(|value| value.to_string())
+                .unwrap_or_else(|_| serde_json::Value::String(value.clone()).to_string())
+        }
+        StoredValue::Array(values) => {
+            let rendered: Vec<String> = values
+                .iter()
+                .map(render_jsonb_text_pg_from_stored_value)
+                .collect();
+            format!("[{}]", rendered.join(","))
+        }
+        StoredValue::Numeric(value) => stored_decimal_to_string(value),
+        other => stored_value_to_json(other).to_string(),
+    }
 }
 
 fn stored_interval_to_string(interval: &StoredIntervalValue) -> String {
@@ -876,7 +891,6 @@ pub(in super::super) fn eval_json_build_object_function(
         )));
     }
 
-    let mut object = serde_json::Map::new();
     let mut json_pairs = Vec::with_capacity(args.len() / 2);
     for (index, chunk) in args.chunks(2).enumerate() {
         if matches!(chunk[0], StoredValue::Null) {
@@ -891,9 +905,12 @@ pub(in super::super) fn eval_json_build_object_function(
             StoredValue::Text(value) => value.clone(),
             other => stored_value_to_string(other)?,
         };
-        let value = stored_value_to_json(&chunk[1]);
         if jsonb_output {
-            object.insert(key, value);
+            json_pairs.push(format!(
+                "{}:{}",
+                serde_json::Value::String(key),
+                render_jsonb_text_pg_from_stored_value(&chunk[1])
+            ));
         } else {
             json_pairs.push(format!(
                 "{} : {}",
@@ -904,9 +921,7 @@ pub(in super::super) fn eval_json_build_object_function(
     }
 
     if jsonb_output {
-        Ok(StoredValue::Jsonb(
-            serde_json::Value::Object(object).to_string(),
-        ))
+        Ok(StoredValue::Jsonb(format!("{{{}}}", json_pairs.join(","))))
     } else {
         Ok(StoredValue::Json(format!("{{{}}}", json_pairs.join(", "))))
     }
@@ -918,11 +933,11 @@ pub(in super::super) fn eval_json_build_array_function(
     jsonb_output: bool,
 ) -> Result<StoredValue> {
     Ok(if jsonb_output {
-        let values = args
-            .into_iter()
-            .map(|value| stored_value_to_json(&value))
+        let values: Vec<String> = args
+            .iter()
+            .map(render_jsonb_text_pg_from_stored_value)
             .collect();
-        StoredValue::Jsonb(serde_json::Value::Array(values).to_string())
+        StoredValue::Jsonb(format!("[{}]", values.join(",")))
     } else {
         StoredValue::Json(render_json_text_pg_array(&args))
     })
@@ -1287,7 +1302,7 @@ pub(in super::super) fn eval_to_json_function(
         )));
     }
 
-    let rendered = stored_value_to_json(&args[0]).to_string();
+    let rendered = render_jsonb_text_pg_from_stored_value(&args[0]);
     Ok(if jsonb_output {
         StoredValue::Jsonb(rendered)
     } else {
@@ -1310,15 +1325,19 @@ pub(in super::super) fn eval_row_to_json_function(
     match &args[0] {
         StoredValue::Null => Ok(StoredValue::Null),
         StoredValue::Array(values) => {
-            let mut object = serde_json::Map::new();
+            let mut fields = Vec::with_capacity(values.len());
             for (index, value) in values.iter().enumerate() {
-                object.insert(format!("f{}", index + 1), stored_value_to_json(value));
+                fields.push(format!(
+                    "{}:{}",
+                    serde_json::Value::String(format!("f{}", index + 1)),
+                    render_jsonb_text_pg_from_stored_value(value)
+                ));
             }
-            Ok(StoredValue::Json(
-                serde_json::Value::Object(object).to_string(),
-            ))
+            Ok(StoredValue::Json(format!("{{{}}}", fields.join(","))))
         }
-        other => Ok(StoredValue::Json(stored_value_to_json(other).to_string())),
+        other => Ok(StoredValue::Json(render_jsonb_text_pg_from_stored_value(
+            other,
+        ))),
     }
 }
 
@@ -1331,57 +1350,12 @@ pub(in super::super) fn parse_jsonb_set_text_path(path: &str) -> Result<Vec<Stor
         return Err(Error::Other("invalid text[] path literal".to_owned()));
     }
 
-    let inner = &path[1..path.len() - 1];
-    if inner.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    let mut elements = Vec::new();
-    let mut current = String::new();
-    let mut in_quotes = false;
-    let mut escape_next = false;
-
-    for ch in inner.chars() {
-        if escape_next {
-            current.push(ch);
-            escape_next = false;
-            continue;
-        }
-        match ch {
-            '\\' if in_quotes => {
-                current.push(ch);
-                escape_next = true;
-            }
-            '"' => {
-                current.push(ch);
-                in_quotes = !in_quotes;
-            }
-            ',' if !in_quotes => {
-                elements.push(current);
-                current = String::new();
-            }
-            _ => current.push(ch),
-        }
-    }
-    if in_quotes {
-        return Err(Error::Other("invalid text[] path literal".to_owned()));
-    }
-    elements.push(current);
-
-    let mut path_elems = Vec::with_capacity(elements.len());
-    for element in elements {
-        let element = element.trim();
-        if element.len() >= 2 && element.starts_with('"') && element.ends_with('"') {
-            path_elems.push(StoredValue::Text(
-                element[1..element.len() - 1].replace("\\\"", "\""),
-            ));
-        } else if element.eq_ignore_ascii_case("NULL") {
-            path_elems.push(StoredValue::Null);
-        } else {
-            path_elems.push(StoredValue::Text(element.to_owned()));
-        }
-    }
-    Ok(path_elems)
+    parse_pg_text_array_literal(path).map(|parts| {
+        parts
+            .into_iter()
+            .map(|part| part.map_or(StoredValue::Null, StoredValue::Text))
+            .collect()
+    })
 }
 
 fn jsonb_insert_existing_key_message() -> String {

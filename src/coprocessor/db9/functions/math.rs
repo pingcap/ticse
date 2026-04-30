@@ -168,7 +168,12 @@ pub(in super::super) fn eval_trunc_function(
         None => 0,
         Some(StoredValue::Null) => return Ok(StoredValue::Null),
         Some(StoredValue::Int32(value)) => value,
-        Some(StoredValue::Int64(value)) => value as i32,
+        Some(value @ StoredValue::Int64(_)) => {
+            let Some(value) = integer_value_as_i32(function_name, "precision", value)? else {
+                return Ok(StoredValue::Null);
+            };
+            value
+        }
         Some(_) => return Ok(StoredValue::Null),
     };
 
@@ -771,7 +776,12 @@ pub(in super::super) fn eval_round_function(
         None => 0,
         Some(StoredValue::Null) => return Ok(StoredValue::Null),
         Some(StoredValue::Int32(value)) => value,
-        Some(StoredValue::Int64(value)) => value as i32,
+        Some(value @ StoredValue::Int64(_)) => {
+            let Some(value) = integer_value_as_i32(function_name, "precision", value)? else {
+                return Ok(StoredValue::Null);
+            };
+            value
+        }
         Some(_) => return Ok(StoredValue::Null),
     };
 
