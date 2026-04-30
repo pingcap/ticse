@@ -96,7 +96,8 @@ pub struct Config {
     /// The number of threads to compact WAL concurrently.
     pub compaction_concurrency: usize,
 
-    /// The batch size of subcompaction tasks to compact WAL files.
+    /// The target peer count of each balanced subcompaction task when
+    /// compacting WAL files.
     pub compaction_batch_size: usize,
 
     /// The number of bytes per second to compact WAL files.

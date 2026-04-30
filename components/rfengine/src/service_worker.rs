@@ -135,14 +135,10 @@ impl ServiceWorker {
         let engine_id = manifest.engine_id.clone();
         let pending_compact_wb_count = Arc::new(AtomicUsize::default());
         let (bg_worker_tx, bg_worker_rx) = tikv_util::mpsc::unbounded();
-        // Create scheduler for scheduling SubCompactionTasks.
-        let sub_compaction_pool = SubCompactionPool::new(
-            bg_worker_tx.clone(),
-            compaction_concurrency.max(1), // by default >= 1
-        );
+        // Create the worker pool used for intra-epoch parallel compaction.
+        let sub_compaction_pool = SubCompactionPool::new(compaction_concurrency.max(1));
         let mut bg_service_worker = BgServiceWorker::new(
             dir.clone(),
-            bg_worker_tx.clone(),
             bg_worker_rx,
             manifest,
             compacted_epoch.clone(),
@@ -382,12 +378,13 @@ impl ServiceWorker {
             .task_sender
             .send(BackgroundServiceTask::Compact {
                 // Rotation seals the current WAL epoch. The rest of the
-                // compaction workflow runs asynchronously in BgServiceWorker
-                // and only publishes the manifest update after every
-                // sub-compaction of this epoch finishes.
+                // compaction workflow stays serialized at the epoch boundary on
+                // BgServiceWorker, while the epoch's peer batches are compacted
+                // in parallel inside the sub-compaction pool.
                 epoch_id,
                 compact_wb: self.compact_wb.take(),
                 require_snapshot,
+                attempt: 0,
             })
             .unwrap();
         let can_cache =

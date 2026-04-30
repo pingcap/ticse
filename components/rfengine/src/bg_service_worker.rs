@@ -34,12 +34,11 @@ use tikv_util::{
     mpsc::{Receiver, Sender},
     sys::thread::StdThreadBuildWrapper,
     time::Instant,
-    worker::Scheduler,
     DFS_WORKER_THREAD_NAME,
 };
 
 use crate::{
-    compact::{SubCompactionPool, SubCompactionTask},
+    compact::SubCompactionPool,
     manifest::{Manifest, PeerFile},
     metrics::{RFENGINE_BACKUP_COUNTER, RFENGINE_BACKUP_DURATION_HISTOGRAM},
     write_batch::PeerBatch,
@@ -59,20 +58,59 @@ pub(crate) struct WorkerHandle {
     pub(crate) handle: Option<JoinHandle<()>>,
 }
 
-#[derive(Clone, Copy)]
-struct PendingCompact {
-    // BgServiceWorker keeps the authoritative attempt/snapshot state for each
-    // epoch. Async sub-compaction workers only report results back through
-    // `Task::CompactFinished` / `Task::CompactFailed`.
-    attempt: usize,
-    require_snapshot: bool,
+#[derive(Default)]
+struct PlannedSubBatch {
+    peer_batches: Vec<PeerBatch>,
+    estimated_size: usize,
+}
+
+fn build_sub_batches_for_compaction(
+    mut peer_batches: Vec<PeerBatch>,
+    compaction_batch_size: usize,
+) -> Vec<Vec<PeerBatch>> {
+    if peer_batches.is_empty() {
+        return vec![];
+    }
+
+    let compaction_batch_size = compaction_batch_size.max(1);
+    let sub_batch_count = peer_batches.len().div_ceil(compaction_batch_size);
+    if sub_batch_count <= 1 {
+        return vec![peer_batches];
+    }
+
+    // Keep the configured peer-count cap, but balance the actual work by
+    // encoded bytes so a few large peers are less likely to dominate the tail
+    // of one epoch.
+    peer_batches.sort_unstable_by(|lhs, rhs| {
+        rhs.encoded_len()
+            .cmp(&lhs.encoded_len())
+            .then_with(|| lhs.peer_id.cmp(&rhs.peer_id))
+    });
+
+    let mut sub_batches = (0..sub_batch_count)
+        .map(|_| PlannedSubBatch::default())
+        .collect::<Vec<_>>();
+    for peer_batch in peer_batches {
+        let peer_batch_size = peer_batch.encoded_len();
+        let target_batch = sub_batches
+            .iter_mut()
+            .filter(|batch| batch.peer_batches.len() < compaction_batch_size)
+            .min_by_key(|batch| (batch.estimated_size, batch.peer_batches.len()))
+            .expect("planned sub-batch capacity should cover all peers");
+        target_batch.estimated_size += peer_batch_size;
+        target_batch.peer_batches.push(peer_batch);
+    }
+
+    sub_batches
+        .into_iter()
+        .filter_map(|batch| (!batch.peer_batches.is_empty()).then_some(batch.peer_batches))
+        .collect()
 }
 
 #[allow(unused)]
 pub(crate) struct BgServiceWorker {
     dir: PathBuf,
     manifest: Manifest,
-    task_tx: Sender<Task>,
     task_rx: Receiver<Task>,
     snap_task_handle: Option<
         JoinHandle<
@@ -100,11 +138,9 @@ pub(crate) struct BgServiceWorker {
     rlog_file_size: u32,
     // Shared per-peer Rlog files; see `RfEngineCore::peer_rlog_files`.
     peer_rlog_files: Arc<ArcSwap<HashMap<u64, VecDeque<PeerFile>>>>,
-    // Pool & Scheduler for scheduling SubCompactionTasks.
+    // Pool for scheduling intra-epoch sub-compactions.
     sub_compaction_pool: SubCompactionPool,
-    sub_compaction_scheduler: Scheduler<SubCompactionTask>,
     compaction_batch_size: usize,
-    pending_compactions: HashMap<u32, PendingCompact>,
 
     statistic: Arc<DfsMeter>,
 }
@@ -112,7 +148,6 @@ pub(crate) struct BgServiceWorker {
 impl BgServiceWorker {
     pub(crate) fn new(
         dir: PathBuf,
-        task_tx: Sender<Task>,
         task_rx: Receiver<Task>,
         manifest: Manifest,
         compacted_epoch: Arc<AtomicU32>,
@@ -142,17 +177,9 @@ impl BgServiceWorker {
                 CompressionType::NoCompression,
             )
         };
-        let sub_compaction_scheduler = sub_compaction_pool.create_scheduler(
-            dir.clone(),
-            rlog_file_size,
-            rate_limiter.clone(),
-            rlog_cache.clone(),
-        );
-
         Self {
             dir,
             manifest,
-            task_tx,
             task_rx,
             snap_task_handle: None,
             compacted_epoch,
@@ -166,9 +193,7 @@ impl BgServiceWorker {
             rlog_file_size,
             peer_rlog_files,
             sub_compaction_pool,
-            sub_compaction_scheduler,
             compaction_batch_size,
-            pending_compactions: HashMap::default(),
             statistic,
         }
     }
@@ -184,32 +209,8 @@ impl BgServiceWorker {
                     epoch_id,
                     compact_wb,
                     require_snapshot,
-                } => self.handle_compact(epoch_id, compact_wb, require_snapshot, 0),
-                Task::CompactRetry { epoch_id, attempt } => {
-                    self.handle_compact(epoch_id, None, false, attempt);
-                }
-                Task::CompactFinished {
-                    ts,
-                    epoch_id,
                     attempt,
-                    metas,
-                    cached_files,
-                    generated_files,
-                } => self.handle_compact_finished(
-                    ts,
-                    epoch_id,
-                    attempt,
-                    metas,
-                    cached_files,
-                    generated_files,
-                ),
-                Task::CompactFailed {
-                    epoch_id,
-                    attempt,
-                    err,
-                } => {
-                    self.handle_compact_failed(epoch_id, attempt, err);
-                }
+                } => self.handle_compact(epoch_id, compact_wb, require_snapshot, attempt),
                 Task::HeavyBackup(task) => self.handle_heavy_backup(task),
                 Task::Snapshot => {
                     self.handle_snapshot();
@@ -228,96 +229,15 @@ impl BgServiceWorker {
         }
     }
 
-    fn close_sub_compaction_pool(&self, force: bool) {
-        let timeout = Duration::from_secs(30);
-        let (tx, rx) = tikv_util::mpsc::unbounded();
-        let _ = self
-            .sub_compaction_scheduler
-            .schedule_force(SubCompactionTask::Close {
-                notifier: tx,
-                force,
-            });
-        match rx.recv_timeout(timeout) {
-            Ok(flag) => {
-                debug_assert!(flag == 0);
-            }
-            Err(e) => warn!(
-                "failed to close sub compaction pool in time, timeout: {:?}, err: {:?}",
-                timeout, e
-            ),
-        }
-    }
-
-    fn drain_pending_compactions_on_close(&mut self) {
-        while !self.pending_compactions.is_empty() {
-            let Ok(task) = self.task_rx.recv() else {
-                warn!(
-                    "{}: bg service close interrupted while draining pending compactions",
-                    self.manifest.get_engine_id();
-                    "pending_epochs" => self.pending_compactions.len(),
-                );
-                break;
-            };
-            match task {
-                Task::CompactRetry { epoch_id, attempt } => {
-                    self.handle_compact(epoch_id, None, false, attempt);
-                }
-                Task::CompactFinished {
-                    ts,
-                    epoch_id,
-                    attempt,
-                    metas,
-                    cached_files,
-                    generated_files,
-                } => self.handle_compact_finished(
-                    ts,
-                    epoch_id,
-                    attempt,
-                    metas,
-                    cached_files,
-                    generated_files,
-                ),
-                Task::CompactFailed {
-                    epoch_id,
-                    attempt,
-                    err,
-                } => self.handle_compact_failed(epoch_id, attempt, err),
-                Task::Snapshot => self.handle_snapshot(),
-                Task::Close { force } => {
-                    warn!(
-                        "{}: ignore nested close while draining pending compactions",
-                        self.manifest.get_engine_id();
-                        "force" => force,
-                        "pending_epochs" => self.pending_compactions.len(),
-                    );
-                }
-                Task::Compact { epoch_id, .. } => {
-                    warn!(
-                        "{}: ignore new compact task while draining close",
-                        self.manifest.get_engine_id();
-                        "epoch_id" => epoch_id,
-                    );
-                }
-                Task::HeavyBackup(_) => {
-                    warn!(
-                        "{}: ignore heavy backup task while draining close",
-                        self.manifest.get_engine_id();
-                    );
-                }
-            }
-        }
-    }
-
     fn handle_close(&mut self, force: bool) {
-        if !force {
-            self.drain_pending_compactions_on_close();
-        }
         self.join_snapshot_task();
-        self.close_sub_compaction_pool(force);
         if force {
-            // TODO: make the interrupted outputs of subcompactions compatible
-            // to the restarting process.
+            warn!(
+                "{}: force close waits for the current epoch boundary before shutdown",
+                self.manifest.get_engine_id()
+            );
         }
+        self.sub_compaction_pool.shutdown();
     }
 
     fn handle_heavy_backup(&mut self, task: BackupTask) {
@@ -328,40 +248,29 @@ impl BgServiceWorker {
         }
     }
 
-    fn schedule_compact_retry(&self, epoch_id: u32, retry_attempt: usize, err: &str) {
-        let mut back_off = backoff::ExponentialBackoff::new(
-            Duration::from_secs(5),
-            Duration::from_secs(60),
-            COMPACT_RETRY_TIMES,
-        );
-        let mut next_delay = None;
-        for _ in 0..retry_attempt {
-            next_delay = Some(
-                back_off
-                    .next_delay()
-                    .unwrap_or_else(|_| panic!("compact epoch {} retry times exceeded", epoch_id)),
-            );
+    fn release_compact_wb_slot(&self, has_wb: bool) {
+        if has_wb {
+            self.pending_compact_wb_count.fetch_sub(1, Ordering::SeqCst);
         }
-        let delay = next_delay.unwrap();
-        let engine_id = self.manifest.get_engine_id();
-        warn!(
-            "{}: schedule compact retry", engine_id;
-            "epoch_id" => epoch_id,
-            "retry_attempt" => retry_attempt,
-            "delay" => ?delay,
-            "err" => err,
+    }
+
+    fn handle_compact_retry_exhausted(
+        &mut self,
+        epoch_id: u32,
+        attempt: usize,
+        has_wb: bool,
+        err: &Error,
+    ) -> ! {
+        // Keep the cached-WB budget aligned with the epoch boundary even on the
+        // failure path. Otherwise a retry-exhausted epoch would leak one slot
+        // until process restart.
+        self.release_compact_wb_slot(has_wb);
+        self.healthy
+            .set_unhealthy(epoch_id, "compact retry exhausted");
+        panic!(
+            "compact epoch {} retry times exceeded at attempt {}: {:?}",
+            epoch_id, attempt, err
         );
-        let task_tx = self.task_tx.clone();
-        thread::Builder::new()
-            .name("bg-compact-retry".to_string())
-            .spawn_wrapper(move || {
-                thread::sleep(delay);
-                let _ = task_tx.send(Task::CompactRetry {
-                    epoch_id,
-                    attempt: retry_attempt,
-                });
-            })
-            .unwrap();
     }
 
     fn handle_compact(
@@ -371,146 +280,49 @@ impl BgServiceWorker {
         take_snapshot: bool,
         attempt: usize,
     ) {
-        // `pending_compactions` is the single source of truth for the latest
-        // in-flight attempt of an epoch on the bg worker. Every async callback
-        // is checked against it so stale retries/completions cannot publish.
-        if let Some(pending) = self.pending_compactions.get_mut(&epoch_id) {
-            if attempt < pending.attempt || attempt == pending.attempt && attempt != 0 {
-                warn!(
-                    "{}: skip stale compact attempt", self.manifest.get_engine_id();
-                    "epoch_id" => epoch_id,
-                    "attempt" => attempt,
-                    "current_attempt" => pending.attempt,
-                );
-                return;
-            }
-            pending.attempt = attempt;
-            pending.require_snapshot |= take_snapshot;
-        } else {
-            self.pending_compactions.insert(
-                epoch_id,
-                PendingCompact {
-                    attempt,
-                    require_snapshot: take_snapshot,
-                },
-            );
-        }
         info!("handle compact {}", epoch_id; "attempt" => attempt);
         let has_wb = compact_wb.is_some();
-        if let Err(err) = self.compact(epoch_id, compact_wb, attempt) {
-            let engine_id = self.manifest.get_engine_id();
-            error!(
-                "{}: failed to compact epoch {} attempt {} {:?}",
-                engine_id, epoch_id, attempt, err
-            );
-            self.schedule_compact_retry(epoch_id, attempt + 1, &format!("{:?}", err));
-        }
-        if has_wb {
-            self.pending_compact_wb_count.fetch_sub(1, Ordering::SeqCst);
-        }
-    }
-
-    fn handle_compact_finished(
-        &mut self,
-        ts: Instant,
-        epoch_id: u32,
-        attempt: usize,
-        mut metas: Vec<rfenginepb::PeerMeta>,
-        cached_files: u64,
-        generated_files: u64,
-    ) {
-        let Some(pending_compact) = self.pending_compactions.get(&epoch_id).copied() else {
-            warn!(
-                "{}: ignore stale compact finish without pending epoch",
-                self.manifest.get_engine_id();
-                "epoch_id" => epoch_id,
-                "attempt" => attempt,
-            );
-            return;
-        };
-        if pending_compact.attempt != attempt {
-            warn!(
-                "{}: ignore stale compact finish",
-                self.manifest.get_engine_id();
-                "epoch_id" => epoch_id,
-                "attempt" => attempt,
-                "current_attempt" => pending_compact.attempt,
-            );
-            return;
-        }
-        let _ = file_system::sync_dir(self.dir.as_path());
-
-        // Sub-compaction only flushes per-peer rlog files and aggregates the
-        // resulting metadata. The manifest update itself happens here, back on
-        // the serialized bg worker thread, after the entire epoch succeeds.
-        let mut change_set = rfenginepb::ChangeSet::default();
-        change_set.set_epoch_id(epoch_id);
-        for meta in metas.drain(..) {
-            change_set.mut_peers().push(meta);
-        }
-
-        if let Err(e) = self.manifest.handle_compaction(change_set) {
-            error!(
-                "{}: failed to apply compaction, epoch_id: {}, err: {:?}",
-                self.manifest.get_engine_id(),
-                epoch_id,
-                e
-            );
-            self.schedule_compact_retry(epoch_id, attempt + 1, &format!("{:?}", e));
-            return;
-        }
-
-        // Update the peer_rlog_files that is shared with rfengine core.
-        self.peer_rlog_files
-            .store(Arc::new(self.manifest.peer_rlog_files()));
-
-        let duration = ts.saturating_elapsed();
-        info!(
-            "{}: compact wal finished", self.manifest.get_engine_id();
-            "generated_files" => generated_files,
-            "cached_files" => cached_files,
-            "cache_size" => self.rlog_cache.read().unwrap().cache_size(),
-            "takes" => ?duration,
-            "pending_tasks" => self.task_rx.len(),
+        let engine_id = self.manifest.get_engine_id();
+        let mut next_batch = compact_wb;
+        let mut back_off = backoff::ExponentialBackoff::new(
+            Duration::from_secs(5),
+            Duration::from_secs(60),
+            COMPACT_RETRY_TIMES,
         );
-        ENGINE_COMPACT_WAL_DURATION_HISTOGRAM.observe(duration.as_secs_f64());
-        self.compacted_epoch.store(epoch_id, Ordering::SeqCst);
-        self.pending_compactions.remove(&epoch_id);
+        let mut current_attempt = attempt;
+        loop {
+            match self.compact(epoch_id, next_batch.take(), current_attempt) {
+                Ok(_) => break,
+                Err(err) => {
+                    error!(
+                        "{}: failed to compact epoch {} attempt {} {:?}",
+                        engine_id, epoch_id, current_attempt, err
+                    );
+                    if current_attempt >= COMPACT_RETRY_TIMES {
+                        self.handle_compact_retry_exhausted(
+                            epoch_id,
+                            current_attempt,
+                            has_wb,
+                            &err,
+                        );
+                    }
+                    let delay = back_off.next_delay().unwrap();
+                    current_attempt += 1;
+                    warn!(
+                        "{}: retry compact after backoff", engine_id;
+                        "epoch_id" => epoch_id,
+                        "retry_attempt" => current_attempt,
+                        "delay" => ?delay,
+                    );
+                    thread::sleep(delay);
+                }
+            }
+        }
+        self.release_compact_wb_slot(has_wb);
 
-        if pending_compact.require_snapshot || self.manifest.should_snapshot() {
+        if self.manifest.should_snapshot() || take_snapshot {
             self.handle_snapshot();
         }
-    }
-
-    fn handle_compact_failed(&mut self, epoch_id: u32, attempt: usize, err: String) {
-        let Some(pending_compact) = self.pending_compactions.get(&epoch_id).copied() else {
-            warn!(
-                "{}: ignore stale compact failure without pending epoch",
-                self.manifest.get_engine_id();
-                "epoch_id" => epoch_id,
-                "attempt" => attempt,
-                "err" => %err,
-            );
-            return;
-        };
-        if pending_compact.attempt != attempt {
-            warn!(
-                "{}: ignore stale compact failure",
-                self.manifest.get_engine_id();
-                "epoch_id" => epoch_id,
-                "attempt" => attempt,
-                "current_attempt" => pending_compact.attempt,
-                "err" => %err,
-            );
-            return;
-        }
-        error!(
-            "{}: async compact failed", self.manifest.get_engine_id();
-            "epoch_id" => epoch_id,
-            "attempt" => attempt,
-            "err" => %err,
-        );
-        self.schedule_compact_retry(epoch_id, attempt + 1, &err);
     }
 
     fn handle_snapshot(&mut self) {
@@ -576,10 +388,6 @@ impl BgServiceWorker {
     ) -> Result<()> {
         let timer = Instant::now_coarse();
         let engine_id = self.manifest.get_engine_id();
-        // This stage only fans out work: build the epoch WriteBatch, tell the
-        // sub-compaction runner how many peer batches to expect, then enqueue
-        // those batches. Final success/failure comes back asynchronously via
-        // `Task::CompactFinished` / `Task::CompactFailed`.
         let batch = if let Some(wb) = compact_wb {
             // only verify in memory WriteBatch with disk file in test environment.
             #[cfg(test)]
@@ -589,64 +397,50 @@ impl BgServiceWorker {
             self.load_wal(epoch_id)?
         };
 
-        let peer_count = batch.peers.len();
-        if let Err(e) = self
-            .sub_compaction_scheduler
-            .schedule(SubCompactionTask::Start {
-                epoch_id,
-                peer_count: peer_count as u64,
-                attempt,
-            })
-        {
-            warn!(
-                "{}: failed to scheduler sub compaction tasks, epoch: {}, err: {:?}",
-                engine_id, epoch_id, e
-            );
-            return Err(Error::Other(format!("error: {:?}", e)));
-        }
+        let peer_batches = batch.into_vector();
+        let peer_count = peer_batches.len();
+        // One epoch is still published serially on BgServiceWorker. Only the
+        // per-peer file generation work inside that epoch is parallelized.
+        let sub_batches =
+            build_sub_batches_for_compaction(peer_batches, self.compaction_batch_size);
 
-        // Lambda for scheduling SubCompactionTasks.
-        let spawn_batching_subcompaction_task =
-            |epoch_id: u32, peer_batches: Vec<PeerBatch>| -> Result<()> {
-                // Batch tasks are scheduled eagerly here; strict cross-epoch
-                // ordering is enforced inside `SubCompactionRunner`.
-                if let Err(e) =
-                    self.sub_compaction_scheduler
-                        .schedule(SubCompactionTask::Compaction {
-                            epoch_id,
-                            attempt,
-                            peer_batches,
-                        })
-                {
-                    warn!(
-                        "{}: failed to scheduler sub compaction tasks, epoch: {}, err: {:?}",
-                        self.manifest.get_engine_id(),
-                        epoch_id,
-                        e
-                    );
-                    return Err(Error::Other(format!("error: {:?}", e)));
-                }
-                Ok(())
-            };
-        // Divides the WriteBatch for compaction by compaction-batch-size.
-        let mut batching: Vec<PeerBatch> = Vec::with_capacity(self.compaction_batch_size);
-        for (_, peer_batch) in batch.peers {
-            batching.push(peer_batch);
-            if batching.len() >= self.compaction_batch_size {
-                spawn_batching_subcompaction_task(epoch_id, batching)?;
-                batching = vec![];
-            }
-        }
-        if !batching.is_empty() {
-            spawn_batching_subcompaction_task(epoch_id, batching)?;
-        }
+        let mut result = self.sub_compaction_pool.compact_epoch(
+            self.dir.as_path(),
+            self.rate_limiter.clone(),
+            self.rlog_cache.clone(),
+            self.rlog_file_size,
+            epoch_id,
+            sub_batches,
+        )?;
 
+        fail::fail_point!("rfengine::compact_before_sync_dir");
+        file_system::sync_dir(self.dir.as_path())?;
+
+        let mut change_set = rfenginepb::ChangeSet::default();
+        change_set.set_epoch_id(epoch_id);
+        for meta in result.metas.drain(..) {
+            change_set.mut_peers().push(meta);
+        }
+        self.manifest.handle_compaction(change_set)?;
+
+        fail::fail_point!("rfengine::compact_after_manifest_persist");
+
+        self.peer_rlog_files
+            .store(Arc::new(self.manifest.peer_rlog_files()));
+
+        let duration = timer.saturating_elapsed();
         info!(
-            "{}: start compact wal", engine_id;
-            "takes" => ?timer.saturating_elapsed(),
+            "{}: compact wal", engine_id;
+            "generated_files" => result.generated_files,
+            "cached_files" => result.cached_files,
+            "cache_size" => self.rlog_cache.read().unwrap().cache_size(),
+            "takes" => ?duration,
             "sum of peer" => peer_count,
+            "pending_tasks" => self.task_rx.len(),
             "attempt" => attempt,
         );
+        ENGINE_COMPACT_WAL_DURATION_HISTOGRAM.observe(duration.as_secs_f64());
+        self.compacted_epoch.store(epoch_id, Ordering::SeqCst);
         Ok(())
     }
 
@@ -1143,13 +937,13 @@ pub(crate) fn wal_file_name(dir: &Path, epoch_id: u32) -> PathBuf {
 
 // Compact workflow:
 // 1. ServiceWorker rotates the WAL and sends `Task::Compact`.
-// 2. BgServiceWorker records retry state in `pending_compactions`, loads or
-//    reuses the WriteBatch, and splits it into `SubCompactionTask`s.
-// 3. SubCompactionRunner executes peer batches asynchronously, while keeping
-//    different epochs ordered, then reports `CompactFinished` or
-//    `CompactFailed` back here.
-// 4. Only `handle_compact_finished` applies the manifest change and advances
-//    `compacted_epoch`, so publication stays serialized on the bg worker.
+// 2. BgServiceWorker loads or reuses the WriteBatch, splits it into
+//    sub-batches, and runs those sub-batches in parallel via
+//    `SubCompactionPool`.
+// 3. BgServiceWorker waits for every sub-batch of the current epoch to finish,
+//    then applies the manifest change and advances `compacted_epoch`.
+// 4. Only one epoch is in-flight on the bg worker at a time, so publication and
+//    memory budgeting stay serialized at the epoch boundary.
 pub enum Task {
     Compact {
         epoch_id: u32,
@@ -1158,23 +952,7 @@ pub enum Task {
         // Normally, a snapshot will be taken and uploaded to DFS every `EPOCH_SNAPSHOT_LEN`
         // epoches. When this set, will upload a snapshot immediately.
         require_snapshot: bool,
-    },
-    CompactRetry {
-        epoch_id: u32,
         attempt: usize,
-    },
-    CompactFinished {
-        ts: Instant,
-        epoch_id: u32,
-        attempt: usize,
-        metas: Vec<rfenginepb::PeerMeta>,
-        cached_files: u64,
-        generated_files: u64,
-    },
-    CompactFailed {
-        epoch_id: u32,
-        attempt: usize,
-        err: String,
     },
     HeavyBackup(BackupTask),
     Close {
@@ -1266,7 +1044,8 @@ mod tests {
     use std::{
         collections::HashMap,
         fs, iter,
-        sync::atomic::{AtomicU32, AtomicU64},
+        panic::{self, AssertUnwindSafe},
+        sync::atomic::{AtomicU32, AtomicU64, AtomicUsize},
     };
 
     use bytes::Buf;
@@ -1299,6 +1078,25 @@ mod tests {
             .collect()
     }
 
+    fn new_peer_batch_with_payload(
+        peer_id: u64,
+        region_id: u64,
+        log_count: usize,
+        payload_len: usize,
+    ) -> PeerBatch {
+        let mut peer_batch = PeerBatch::new(peer_id, region_id);
+        for index in 1..=log_count {
+            peer_batch.append_raft_log(RaftLogOp {
+                index: index as u64,
+                term: index as u32,
+                e_type: 1,
+                context: 0,
+                data: vec![b'x'; payload_len].into(),
+            });
+        }
+        peer_batch
+    }
+
     fn write_keyspace_state(peer_meta: &mut rfenginepb::PeerMeta, keyspace: u32) {
         let mut state = PeerState::default();
         // mock a fake keyspace epoch version.
@@ -1326,13 +1124,12 @@ mod tests {
         let tmp_dir = tempfile::tempdir().unwrap();
         let tmp_path = tmp_dir.path();
         defer!(fs::remove_dir_all(tmp_path).unwrap());
-        let (tx, rx) = tikv_util::mpsc::unbounded();
+        let (_tx, rx) = tikv_util::mpsc::unbounded();
         let engine_id = 999;
         let manifest = Manifest::open(tmp_path, AtomicU64::new(engine_id).into()).unwrap();
         let rate_limiter = Arc::new(IoRateLimiter::new_for_test());
         let mut worker = BgServiceWorker::new(
             tmp_path.to_path_buf(),
-            tx.clone(),
             rx,
             manifest,
             AtomicU32::new(0).into(),
@@ -1343,7 +1140,7 @@ mod tests {
             Arc::new(AtomicUsize::default()),
             u32::MAX,
             Arc::new(ArcSwap::default()),
-            SubCompactionPool::new(tx, 1),
+            SubCompactionPool::new(1),
             1,
             Arc::default(),
         );
@@ -1482,7 +1279,9 @@ mod tests {
         )
         .unwrap();
         assert!(files.len() == 1);
-        let (file, is_cached) = files.into_iter().next().unwrap();
+        let written = files.into_iter().next().unwrap();
+        let file = written.meta;
+        let is_cached = written.is_cached;
         assert!(file.last_term == last_index as u32);
         assert!(file.epoch_id == rlog_epoch);
         (file, is_cached)
@@ -1497,13 +1296,12 @@ mod tests {
         let tmp_dir = tempfile::tempdir().unwrap();
         let tmp_path = tmp_dir.path();
         defer!(fs::remove_dir_all(tmp_path).unwrap());
-        let (tx, rx) = tikv_util::mpsc::unbounded();
+        let (_tx, rx) = tikv_util::mpsc::unbounded();
         let engine_id = 1999;
         let manifest = Manifest::open(tmp_path, AtomicU64::new(engine_id).into()).unwrap();
         let rate_limiter = Arc::new(IoRateLimiter::new_for_test());
         let mut worker = BgServiceWorker::new(
             tmp_path.to_path_buf(),
-            tx.clone(),
             rx,
             manifest,
             AtomicU32::new(0).into(),
@@ -1514,7 +1312,7 @@ mod tests {
             Arc::new(AtomicUsize::default()),
             u32::MAX,
             Arc::new(ArcSwap::default()),
-            SubCompactionPool::new(tx, 1),
+            SubCompactionPool::new(1),
             2,
             Arc::default(),
         );
@@ -1651,18 +1449,17 @@ mod tests {
     }
 
     #[test]
-    fn test_handle_close_drains_pending_compactions() {
+    fn test_handle_close_shuts_down_idle_pool() {
         init_logger();
         let tmp_dir = tempfile::tempdir().unwrap();
         let tmp_path = tmp_dir.path();
         defer!(fs::remove_dir_all(tmp_path).unwrap());
-        let (tx, rx) = tikv_util::mpsc::unbounded();
+        let (_tx, rx) = tikv_util::mpsc::unbounded();
 
         let manifest = Manifest::open(tmp_path, AtomicU64::new(1).into()).unwrap();
         let compacted_epoch = Arc::new(AtomicU32::new(0));
         let mut worker = BgServiceWorker::new(
             tmp_path.to_path_buf(),
-            tx.clone(),
             rx,
             manifest,
             compacted_epoch.clone(),
@@ -1673,36 +1470,74 @@ mod tests {
             Arc::new(AtomicUsize::default()),
             u32::MAX,
             Arc::new(ArcSwap::default()),
-            SubCompactionPool::new(tx.clone(), 1),
+            SubCompactionPool::new(1),
             1,
             Arc::default(),
         );
-        worker.pending_compactions.insert(
-            7,
-            PendingCompact {
-                attempt: 0,
-                require_snapshot: false,
-            },
+        worker.handle_close(false);
+        assert_eq!(worker.manifest.epoch_id, 0);
+        assert_eq!(compacted_epoch.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn test_handle_compact_retry_exhausted_cleans_up_cached_wb_slot() {
+        init_logger();
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let (_tx, rx) = tikv_util::mpsc::unbounded();
+        let pending_compact_wb_count = Arc::new(AtomicUsize::new(1));
+
+        let manifest = Manifest::open(tmp_dir.path(), AtomicU64::new(1).into()).unwrap();
+        let mut worker = BgServiceWorker::new(
+            tmp_dir.path().to_path_buf(),
+            rx,
+            manifest,
+            Arc::new(AtomicU32::new(0)),
+            None,
+            None,
+            dfs_worker::Healthy::default(),
+            Arc::new(IoRateLimiter::new_for_test()),
+            pending_compact_wb_count.clone(),
+            u32::MAX,
+            Arc::new(ArcSwap::default()),
+            SubCompactionPool::new(1),
+            1,
+            Arc::default(),
         );
 
-        let handle = thread::spawn(move || {
-            thread::sleep(Duration::from_millis(50));
-            tx.send(Task::CompactFinished {
-                ts: Instant::now(),
-                epoch_id: 7,
-                attempt: 0,
-                metas: vec![],
-                cached_files: 0,
-                generated_files: 0,
-            })
-            .unwrap();
-        });
-        worker.handle_close(false);
-        handle.join().unwrap();
+        let result = panic::catch_unwind(AssertUnwindSafe(|| {
+            worker.handle_compact_retry_exhausted(
+                42,
+                COMPACT_RETRY_TIMES,
+                true,
+                &Error::Other("injected failure".to_owned()),
+            );
+        }));
+        assert!(result.is_err());
+        assert_eq!(pending_compact_wb_count.load(Ordering::SeqCst), 0);
+        assert!(!worker.healthy.is_healthy(42));
+    }
 
-        assert!(worker.pending_compactions.is_empty());
-        assert_eq!(worker.manifest.epoch_id, 7);
-        assert_eq!(compacted_epoch.load(Ordering::SeqCst), 7);
+    #[test]
+    fn test_build_sub_batches_balances_skewed_peer_sizes() {
+        let heavy_peers =
+            (1..=3).map(|peer_id| new_peer_batch_with_payload(peer_id, peer_id * 10, 64, 512));
+        let small_peers =
+            (101..=103).map(|peer_id| new_peer_batch_with_payload(peer_id, peer_id * 10, 2, 32));
+        let peer_batches = heavy_peers.chain(small_peers).collect();
+
+        let sub_batches = build_sub_batches_for_compaction(peer_batches, 2);
+
+        assert_eq!(sub_batches.len(), 3);
+        for sub_batch in &sub_batches {
+            assert!(sub_batch.len() <= 2);
+            assert_eq!(
+                sub_batch
+                    .iter()
+                    .filter(|peer_batch| peer_batch.peer_id <= 3)
+                    .count(),
+                1
+            );
+        }
     }
 
     #[test]
@@ -1711,13 +1546,12 @@ mod tests {
         let tmp_dir = tempfile::tempdir().unwrap();
         let tmp_path = tmp_dir.path();
         defer!(fs::remove_dir_all(tmp_path).unwrap());
-        let (tx, rx) = tikv_util::mpsc::unbounded();
+        let (_tx, rx) = tikv_util::mpsc::unbounded();
 
         let manifest = Manifest::open(tmp_path, AtomicU64::new(1).into()).unwrap();
         let rate_limiter = Arc::new(IoRateLimiter::new_for_test());
         let mut worker = BgServiceWorker::new(
             tmp_path.to_path_buf(),
-            tx.clone(),
             rx,
             manifest,
             AtomicU32::new(0).into(),
@@ -1728,7 +1562,7 @@ mod tests {
             Arc::new(AtomicUsize::default()),
             u32::MAX,
             Arc::new(ArcSwap::default()),
-            SubCompactionPool::new(tx, 1),
+            SubCompactionPool::new(1),
             2,
             Arc::default(),
         );
@@ -1790,12 +1624,11 @@ mod tests {
         let tmp_dir = tempfile::tempdir().unwrap();
         let tmp_path = tmp_dir.path();
         defer!(fs::remove_dir_all(tmp_path).unwrap());
-        let (tx, rx) = tikv_util::mpsc::unbounded();
+        let (_tx, rx) = tikv_util::mpsc::unbounded();
 
         let manifest = Manifest::open(tmp_path, AtomicU64::new(1).into()).unwrap();
         let worker = BgServiceWorker::new(
             tmp_path.to_path_buf(),
-            tx.clone(),
             rx,
             manifest,
             AtomicU32::new(0).into(),
@@ -1806,7 +1639,7 @@ mod tests {
             Arc::new(AtomicUsize::default()),
             10 * 1024, // rlog_file_size: 10KB
             Arc::new(ArcSwap::default()),
-            SubCompactionPool::new(tx, 1),
+            SubCompactionPool::new(1),
             1,
             Arc::default(),
         );
@@ -1834,11 +1667,11 @@ mod tests {
         .unwrap();
         // Check that there should be 3 rlog files, each with 10 entries.
         assert_eq!(files.len(), 3);
-        for (i, (file, _)) in files.iter().enumerate() {
-            assert_eq!(file.first_index, (i as u64) * 10 + 1);
-            assert_eq!(file.last_index, (i as u64 + 1) * 10);
-            assert_eq!(file.last_term, file.last_index as u32);
-            assert_eq!(file.epoch_id, rlog_epoch);
+        for (i, written) in files.iter().enumerate() {
+            assert_eq!(written.meta.first_index, (i as u64) * 10 + 1);
+            assert_eq!(written.meta.last_index, (i as u64 + 1) * 10);
+            assert_eq!(written.meta.last_term, written.meta.last_index as u32);
+            assert_eq!(written.meta.epoch_id, rlog_epoch);
         }
 
         // Test that if a single raft entry exceeds the size limit, an
