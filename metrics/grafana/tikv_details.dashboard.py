@@ -1558,6 +1558,12 @@ def ThreadCPU() -> RowPanel:
     )
     layout.row(
         thread_cpu_panel_pair(
+            title="RfEngine worker CPU",
+            label_selector='name=~"sub_compact_wkr.*|bg_service_worker.*"',
+        )
+    )
+    layout.row(
+        thread_cpu_panel_pair(
             title="Unified read pool CPU",
             description="The CPU utilization of the unified read pool",
             label_selector='name=~"unified_read_po.*"',

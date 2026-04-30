@@ -7,25 +7,23 @@ use std::{
     fs,
     fs::File,
     io::{BufReader, Read, Seek, SeekFrom},
-    mem,
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU32, AtomicUsize, Ordering},
-        Arc,
+        Arc, RwLock,
     },
     thread,
     thread::JoinHandle,
-    time::Duration,
+    time::{Duration, Instant as StdInstant},
 };
 
 use arc_swap::ArcSwap;
 use byteorder::{ByteOrder, LittleEndian};
-use bytes::{Buf, BufMut, Bytes, BytesMut};
+use bytes::{BufMut, Bytes, BytesMut};
 use engine_traits::ObjectStorage;
 use file_system::IoRateLimiter;
 use kvengine::dfs::S3Fs;
 use protobuf::Message;
-use quick_cache::unsync::Cache as QuickCache;
 use rfenginepb::{
     KeySpaceBackupMeta, RaftLogBackupFile, RaftLogFile, StoreBackupMeta, StoreRaftLogBackupMeta,
     WalChunk,
@@ -33,7 +31,6 @@ use rfenginepb::{
 use slog_global::*;
 use tikv_util::{
     backoff,
-    errors::Context as _,
     mpsc::{Receiver, Sender},
     sys::thread::StdThreadBuildWrapper,
     time::Instant,
@@ -41,6 +38,7 @@ use tikv_util::{
 };
 
 use crate::{
+    compact::SubCompactionPool,
     manifest::{Manifest, PeerFile},
     metrics::{RFENGINE_BACKUP_COUNTER, RFENGINE_BACKUP_DURATION_HISTOGRAM},
     write_batch::PeerBatch,
@@ -54,18 +52,87 @@ const MAX_WAL_CHUNK_SIZE: u64 = 128 * 1024 * 1024;
 const MAX_SNAPSHOT_SIZE: u64 = 4500 * 1024 * 1024; // 4.5 GiB
 
 const COMPACT_RETRY_TIMES: usize = 30;
-const WRITE_RLOG_BATCH_SIZE: usize = 256 * 1024;
-const DELAY_SYNC_THRESHOLD: usize = 16 * 1024;
 
 pub(crate) struct WorkerHandle {
-    pub(crate) task_sender: Sender<CompactTask>,
+    pub(crate) task_sender: Sender<Task>,
     pub(crate) handle: Option<JoinHandle<()>>,
 }
 
-pub(crate) struct CompactWorker {
+struct WeightedPeerBatch {
+    peer_batch: PeerBatch,
+    estimated_size: usize,
+}
+
+enum RetryWaitOutcome {
+    RetryNow,
+    Closed,
+}
+
+fn build_sub_batches_for_compaction(
+    peer_batches: Vec<PeerBatch>,
+    compaction_batch_size: usize,
+) -> Vec<Vec<PeerBatch>> {
+    if peer_batches.is_empty() {
+        return vec![];
+    }
+
+    let peer_batch_count = peer_batches.len();
+    let compaction_batch_size = compaction_batch_size.max(1);
+    let sub_batch_count = peer_batch_count.div_ceil(compaction_batch_size);
+
+    // Keep the old compact-worker behavior: even if a decoded/cached peer batch
+    // still carries raft logs already covered by `truncated_idx`, trim them
+    // before we estimate work or write new `.rlog` files. Compute the encoded
+    // size in the same pass so weighted planning does not need to walk the peer
+    // batches repeatedly.
+    let mut weighted_peer_batches = Vec::with_capacity(peer_batch_count);
+    for mut peer_batch in peer_batches {
+        peer_batch.truncate(peer_batch.truncated_idx);
+        weighted_peer_batches.push(WeightedPeerBatch {
+            estimated_size: peer_batch.encoded_len(),
+            peer_batch,
+        });
+    }
+
+    if sub_batch_count <= 1 {
+        return vec![
+            weighted_peer_batches
+                .into_iter()
+                .map(|weighted| weighted.peer_batch)
+                .collect(),
+        ];
+    }
+
+    // Keep the configured peer-count cap, but balance the actual work by
+    // encoded bytes so a few large peers are less likely to dominate the tail
+    // of one epoch.
+    weighted_peer_batches.sort_unstable_by(|lhs, rhs| {
+        rhs.estimated_size
+            .cmp(&lhs.estimated_size)
+            .then_with(|| lhs.peer_batch.peer_id.cmp(&rhs.peer_batch.peer_id))
+    });
+
+    // Distribute the largest peer batches first in round-robin order. This is
+    // simpler to review than maintaining a heap, while still spreading large
+    // peers across different sub-batches. Because `sub_batch_count` is derived
+    // from `ceil(total_peers / compaction_batch_size)`, round-robin assignment
+    // also keeps every sub-batch within the configured peer-count cap.
+    let mut sub_batches = (0..sub_batch_count).map(|_| Vec::new()).collect::<Vec<_>>();
+    for (idx, weighted_peer_batch) in weighted_peer_batches.into_iter().enumerate() {
+        sub_batches[idx % sub_batch_count].push(weighted_peer_batch.peer_batch);
+    }
+
+    sub_batches
+        .into_iter()
+        .filter(|batch| !batch.is_empty())
+        .collect()
+}
+
+#[allow(unused)]
+pub(crate) struct BgServiceWorker {
     dir: PathBuf,
     manifest: Manifest,
-    task_rx: Receiver<CompactTask>,
+    task_rx: Receiver<Task>,
     snap_task_handle: Option<
         JoinHandle<
             std::result::Result<
@@ -74,19 +141,16 @@ pub(crate) struct CompactWorker {
             >,
         >,
     >,
-    buf: Vec<u8>,
     compacted_epoch: Arc<AtomicU32>,
     s3fs: Option<Arc<S3Fs>>,
     last_snap_epoch_id: u32,
 
     // Used to cache small rlogs to reduce disk IO when taking snapshot.
-    rlog_cache: RlogCache,
+    rlog_cache: Arc<RwLock<RlogCache>>,
     rlog_compression_type: CompressionType,
     healthy: Healthy,
 
     rate_limiter: Arc<IoRateLimiter>,
-    sync_concurrency: usize,
-    files_to_sync: Vec<File>,
     // track the number of pending compaction tasks with cached WriteBatch
     // to control the memory usage of cached WriteBatch.
     pending_compact_wb_count: Arc<AtomicUsize>,
@@ -95,42 +159,52 @@ pub(crate) struct CompactWorker {
     rlog_file_size: u32,
     // Shared per-peer Rlog files; see `RfEngineCore::peer_rlog_files`.
     peer_rlog_files: Arc<ArcSwap<HashMap<u64, VecDeque<PeerFile>>>>,
+    // Pool for scheduling intra-epoch sub-compactions.
+    sub_compaction_pool: SubCompactionPool,
+    compaction_batch_size: usize,
+    deferred_tasks: VecDeque<Task>,
+    shutdown_requested: bool,
 
     statistic: Arc<DfsMeter>,
 }
 
-impl CompactWorker {
+impl BgServiceWorker {
     pub(crate) fn new(
         dir: PathBuf,
-        task_rx: Receiver<CompactTask>,
+        task_rx: Receiver<Task>,
         manifest: Manifest,
         compacted_epoch: Arc<AtomicU32>,
         lightweight_backup_cfg: Option<&LightweightBackupConfig>,
         s3fs: Option<Arc<S3Fs>>,
         healthy: Healthy,
         rate_limiter: Arc<IoRateLimiter>,
-        sync_concurrency: usize,
         pending_compact_wb_count: Arc<AtomicUsize>,
         rlog_file_size: u32,
         peer_rlog_files: Arc<ArcSwap<HashMap<u64, VecDeque<PeerFile>>>>,
+        sub_compaction_pool: SubCompactionPool,
+        compaction_batch_size: usize,
         statistic: Arc<DfsMeter>,
     ) -> Self {
         // Create new thread for object storage worker if lightweight backup enabled.
         let (rlog_cache, compress_type) = if let Some(config) = lightweight_backup_cfg {
             (
-                RlogCache::new(config.rlog_cache_capacity, config.rlog_cache_size_threshold),
+                Arc::new(RwLock::from(RlogCache::new(
+                    config.rlog_cache_capacity,
+                    config.rlog_cache_size_threshold,
+                ))),
                 config.rlog_compression_type,
             )
         } else {
-            (RlogCache::none(), CompressionType::NoCompression)
+            (
+                Arc::new(RwLock::from(RlogCache::none())),
+                CompressionType::NoCompression,
+            )
         };
-
         Self {
             dir,
             manifest,
             task_rx,
             snap_task_handle: None,
-            buf: vec![],
             compacted_epoch,
             s3fs,
             last_snap_epoch_id: 0,
@@ -138,11 +212,13 @@ impl CompactWorker {
             rlog_compression_type: compress_type,
             healthy,
             rate_limiter,
-            sync_concurrency,
-            files_to_sync: vec![],
             pending_compact_wb_count,
             rlog_file_size,
             peer_rlog_files,
+            sub_compaction_pool,
+            compaction_batch_size,
+            deferred_tasks: VecDeque::new(),
+            shutdown_requested: false,
             statistic,
         }
     }
@@ -152,30 +228,54 @@ impl CompactWorker {
     }
 
     pub(crate) fn run(&mut self) {
-        while let Ok(task) = self.task_rx.recv() {
+        while let Some(task) = self.next_task() {
             match task {
-                CompactTask::Compact {
+                Task::Compact {
                     epoch_id,
                     compact_wb,
-                    require_snapshot: take_snapshot,
-                } => self.handle_compact(epoch_id, compact_wb, take_snapshot),
-                CompactTask::HeavyBackup(task) => self.handle_heavy_backup(task),
-                CompactTask::Snapshot => {
+                    require_snapshot,
+                    attempt,
+                } => self.handle_compact(epoch_id, compact_wb, require_snapshot, attempt),
+                Task::HeavyBackup(task) => self.handle_heavy_backup(task),
+                Task::Snapshot => {
                     self.handle_snapshot();
                 }
-                CompactTask::Close => {
-                    self.handle_close();
+                Task::Close { force } => {
+                    self.handle_close(force);
                     return;
                 }
+            }
+            if self.shutdown_requested {
+                return;
             }
         }
     }
 
-    fn handle_close(&mut self) {
-        // Close and join snapshot task thread.
+    fn next_task(&mut self) -> Option<Task> {
+        if let Some(task) = self.deferred_tasks.pop_front() {
+            Some(task)
+        } else {
+            self.task_rx.recv().ok()
+        }
+    }
+
+    fn join_snapshot_task(&mut self) {
         if let Some(snap_handle) = self.snap_task_handle.take() {
             let _ = snap_handle.join().unwrap();
         }
+    }
+
+    fn handle_close(&mut self, force: bool) {
+        self.shutdown_requested = true;
+        self.deferred_tasks.clear();
+        self.join_snapshot_task();
+        if force {
+            warn!(
+                "{}: force close waits for the current epoch boundary before shutdown",
+                self.manifest.get_engine_id()
+            );
+        }
+        self.sub_compaction_pool.shutdown();
     }
 
     fn handle_heavy_backup(&mut self, task: BackupTask) {
@@ -186,30 +286,63 @@ impl CompactWorker {
         }
     }
 
-    fn handle_compact_with_backoff(&mut self, epoch_id: u32) {
-        let mut back_off = backoff::ExponentialBackoff::new(
-            Duration::from_secs(5),
-            Duration::from_secs(60),
-            COMPACT_RETRY_TIMES,
+    fn release_compact_wb_slot(&self, has_wb: bool) {
+        if has_wb {
+            self.pending_compact_wb_count.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    fn handle_compact_retry_exhausted(
+        &mut self,
+        epoch_id: u32,
+        attempt: usize,
+        has_wb: bool,
+        err: &Error,
+    ) -> ! {
+        // Keep the cached-WB budget aligned with the epoch boundary even on the
+        // failure path. Otherwise a retry-exhausted epoch would leak one slot
+        // until process restart.
+        self.release_compact_wb_slot(has_wb);
+        self.healthy
+            .set_unhealthy(epoch_id, "compact retry exhausted");
+        panic!(
+            "compact epoch {} retry times exceeded at attempt {}: {:?}",
+            epoch_id, attempt, err
         );
-        let engine_id = self.manifest.get_engine_id();
+    }
+
+    fn wait_retry_delay(&mut self, delay: Duration) -> RetryWaitOutcome {
+        let deadline = StdInstant::now() + delay;
         loop {
-            let next_delay = back_off.next_delay();
-            if next_delay.is_err() {
-                panic!("compact epoch {} retry times exceeded", epoch_id);
+            let now = StdInstant::now();
+            if now >= deadline {
+                return RetryWaitOutcome::RetryNow;
             }
-            match self.compact(epoch_id, None) {
-                Ok(_) => break,
-                Err(err) => {
-                    error!(
-                        "{}: failed to compact epoch {} retry_times: {}, {:?}",
-                        engine_id,
-                        epoch_id,
-                        back_off.current_attempts(),
-                        err
-                    );
-                    thread::sleep(next_delay.unwrap());
+            match self
+                .task_rx
+                .recv_timeout(deadline.saturating_duration_since(now))
+            {
+                Ok(task @ Task::Compact { .. }) => {
+                    // Preserve single in-flight epoch ordering: later compact
+                    // tasks must not overtake the retrying epoch, so keep them
+                    // in a local FIFO until this epoch reaches a terminal
+                    // outcome.
+                    self.deferred_tasks.push_back(task);
                 }
+                Ok(task @ Task::HeavyBackup(_)) => {
+                    // Heavy backup derives its WAL epoch from the manifest
+                    // state. Running it while an earlier epoch is still
+                    // retrying can observe a stale manifest and miss deferred
+                    // WAL epochs. Keep it behind the retrying epoch in FIFO
+                    // order, the same as later compactions.
+                    self.deferred_tasks.push_back(task);
+                }
+                Ok(Task::Snapshot) => self.handle_snapshot(),
+                Ok(Task::Close { force }) => {
+                    self.handle_close(force);
+                    return RetryWaitOutcome::Closed;
+                }
+                Err(_) => return RetryWaitOutcome::RetryNow,
             }
         }
     }
@@ -219,21 +352,50 @@ impl CompactWorker {
         epoch_id: u32,
         compact_wb: Option<WriteBatch>,
         take_snapshot: bool,
+        attempt: usize,
     ) {
-        info!("handle compact {}", epoch_id);
+        info!("handle compact {}", epoch_id; "attempt" => attempt);
         let has_wb = compact_wb.is_some();
-        if let Err(err) = self.compact(epoch_id, compact_wb) {
-            let engine_id = self.manifest.get_engine_id();
-            error!(
-                "{}: failed to compact epoch {} {:?}",
-                engine_id, epoch_id, err
-            );
-            self.handle_compact_with_backoff(epoch_id);
-            info!("handle compact {} success after retry", epoch_id);
+        let engine_id = self.manifest.get_engine_id();
+        let mut next_batch = compact_wb;
+        let mut back_off = backoff::ExponentialBackoff::new(
+            Duration::from_secs(5),
+            Duration::from_secs(60),
+            COMPACT_RETRY_TIMES,
+        );
+        let mut current_attempt = attempt;
+        loop {
+            match self.compact(epoch_id, next_batch.take(), current_attempt) {
+                Ok(_) => break,
+                Err(err) => {
+                    error!(
+                        "{}: failed to compact epoch {} attempt {} {:?}",
+                        engine_id, epoch_id, current_attempt, err
+                    );
+                    if current_attempt >= COMPACT_RETRY_TIMES {
+                        self.handle_compact_retry_exhausted(
+                            epoch_id,
+                            current_attempt,
+                            has_wb,
+                            &err,
+                        );
+                    }
+                    let delay = back_off.next_delay().unwrap();
+                    current_attempt += 1;
+                    warn!(
+                        "{}: retry compact after backoff", engine_id;
+                        "epoch_id" => epoch_id,
+                        "retry_attempt" => current_attempt,
+                        "delay" => ?delay,
+                    );
+                    if matches!(self.wait_retry_delay(delay), RetryWaitOutcome::Closed) {
+                        self.release_compact_wb_slot(has_wb);
+                        return;
+                    }
+                }
+            }
         }
-        if has_wb {
-            self.pending_compact_wb_count.fetch_sub(1, Ordering::SeqCst);
-        }
+        self.release_compact_wb_slot(has_wb);
 
         if self.manifest.should_snapshot() || take_snapshot {
             self.handle_snapshot();
@@ -295,8 +457,14 @@ impl CompactWorker {
         Ok(batch)
     }
 
-    fn compact(&mut self, epoch_id: u32, compact_wb: Option<WriteBatch>) -> Result<()> {
+    fn compact(
+        &mut self,
+        epoch_id: u32,
+        compact_wb: Option<WriteBatch>,
+        attempt: usize,
+    ) -> Result<()> {
         let timer = Instant::now_coarse();
+        let engine_id = self.manifest.get_engine_id();
         let batch = if let Some(wb) = compact_wb {
             // only verify in memory WriteBatch with disk file in test environment.
             #[cfg(test)]
@@ -306,163 +474,51 @@ impl CompactWorker {
             self.load_wal(epoch_id)?
         };
 
-        let mut change_set = rfenginepb::ChangeSet::default();
-        change_set.set_epoch_id(epoch_id);
-        let mut generated_files = 0;
-        let mut cached_files = 0;
-        for (_, mut peer_batch) in batch.peers {
-            let mut peer_meta_pb = rfenginepb::PeerMeta::default();
-            peer_meta_pb.set_peer_id(peer_batch.peer_id);
-            peer_meta_pb.set_region_id(peer_batch.meta.region_id);
-            peer_meta_pb.set_truncated_index(peer_batch.truncated_idx);
-            for (k, v) in &peer_batch.meta.states {
-                let mut state_pb = rfenginepb::PeerState::new();
-                state_pb.set_key(k.to_vec());
-                state_pb.set_value(v.to_vec());
-                peer_meta_pb.mut_states().push(state_pb);
-            }
-            peer_batch.truncate(peer_batch.truncated_idx);
-            if !peer_batch.raft_logs.is_empty() {
-                let files = self.write_raft_log_files(peer_batch, epoch_id)?;
-                for (file, is_cached) in files {
-                    peer_meta_pb.mut_files().push(file);
-                    generated_files += 1;
-                    cached_files += is_cached as usize;
-                }
-            }
-            change_set.mut_peers().push(peer_meta_pb);
-        }
-        self.sync_files();
+        let peer_batches = batch.into_vector();
+        let peer_count = peer_batches.len();
+        // One epoch is still published serially on BgServiceWorker. Only the
+        // per-peer file generation work inside that epoch is parallelized.
+        let sub_batches =
+            build_sub_batches_for_compaction(peer_batches, self.compaction_batch_size);
+
+        let mut result = self.sub_compaction_pool.compact_epoch(
+            self.dir.as_path(),
+            self.rate_limiter.clone(),
+            self.rlog_cache.clone(),
+            self.rlog_file_size,
+            epoch_id,
+            sub_batches,
+        )?;
 
         fail::fail_point!("rfengine::compact_before_sync_dir");
+        file_system::sync_dir(self.dir.as_path())?;
 
-        file_system::sync_dir(self.dir.as_path()).ctx("compact_sync_dir")?;
+        let mut change_set = rfenginepb::ChangeSet::default();
+        change_set.set_epoch_id(epoch_id);
+        for meta in result.metas.drain(..) {
+            change_set.mut_peers().push(meta);
+        }
         self.manifest.handle_compaction(change_set)?;
 
         fail::fail_point!("rfengine::compact_after_manifest_persist");
 
-        // Update the peer_rlog_files that is shared with rfengine core.
         self.peer_rlog_files
             .store(Arc::new(self.manifest.peer_rlog_files()));
 
-        let engine_id = self.manifest.get_engine_id();
         let duration = timer.saturating_elapsed();
-        let pending_tasks = self.task_rx.len();
-        let cache_size = self.rlog_cache.cache_size();
         info!(
             "{}: compact wal", engine_id;
-            "generated_files" => generated_files,
-            "cached_files" => cached_files,
-            "cache_size" => cache_size,
+            "generated_files" => result.generated_files,
+            "cached_files" => result.cached_files,
+            "cache_size" => self.rlog_cache.read().unwrap().cache_size(),
             "takes" => ?duration,
-            "pending_tasks" => pending_tasks,
+            "sum of peer" => peer_count,
+            "pending_tasks" => self.task_rx.len(),
+            "attempt" => attempt,
         );
         ENGINE_COMPACT_WAL_DURATION_HISTOGRAM.observe(duration.as_secs_f64());
         self.compacted_epoch.store(epoch_id, Ordering::SeqCst);
         Ok(())
-    }
-
-    // rfenginepb::RaftLogFile format: RlogHeader + [endoffset] +
-    // [RaftLogOp + checksum]
-    fn write_raft_log_files(
-        &mut self,
-        peer_batch: PeerBatch,
-        epoch_id: u32,
-    ) -> Result<Vec<(rfenginepb::RaftLogFile, bool /* is_cached */)>> {
-        let PeerBatch {
-            peer_id, raft_logs, ..
-        } = peer_batch;
-        let mut res = Vec::new();
-        let mut i = 0;
-        // Split raft logs into multiple files if the raft log offset
-        // exceeds size limit.
-        while i < raft_logs.len() {
-            let mut count = 0;
-            let mut log_end_off: u32 = 0;
-            while i + count < raft_logs.len() {
-                let op = &raft_logs[i + count];
-                let size = (op.encoded_len() as u32) + 4 /* checksum */;
-                if let Some(new_off) = log_end_off.checked_add(size)
-                    && new_off <= self.rlog_file_size
-                {
-                    log_end_off = new_off;
-                    count += 1;
-                } else {
-                    break;
-                }
-            }
-            if count == 0 {
-                // If even one entry would exceeds `rlog_file_size`,
-                // allow at least one raft log. In practice this case
-                // should not occur, since a raft entry is capped by
-                // `raft_entry_max_size` (default 8MB) and the
-                // configured `rlog_file_size` should be >= 16MB.
-                count = 1;
-            }
-            let (meta, is_cached) =
-                self.write_raft_log_file(peer_id, epoch_id, &raft_logs, i, count)?;
-            res.push((meta, is_cached));
-            i += count;
-        }
-        Ok(res)
-    }
-
-    fn write_raft_log_file(
-        &mut self,
-        peer_id: u64,
-        epoch_id: u32,
-        raft_logs: &VecDeque<RaftLogOp>,
-        start_idx: usize,
-        count: usize,
-    ) -> Result<(rfenginepb::RaftLogFile, bool /* is_cached */)> {
-        let first = raft_logs[start_idx].index;
-        let last = raft_logs[start_idx + count - 1].index;
-        let last_term = raft_logs[start_idx + count - 1].term;
-        let filename = raft_log_file_name(self.dir.as_path(), peer_id, first, last);
-
-        self.buf.truncate(0);
-        let header = RlogHeader::new(count as u32);
-        header.encode_to(&mut self.buf);
-
-        // Write index first to make the file addressable.
-        let mut log_end_off = 0;
-        for idx in start_idx..(start_idx + count) {
-            let rlog = &raft_logs[idx];
-            log_end_off += rlog.encoded_len() as u32 + 4 /* checksum */;
-            self.buf.put_u32_le(log_end_off);
-        }
-
-        // Payload + checksums
-        for idx in start_idx..(start_idx + count) {
-            let rlog = &raft_logs[idx];
-            let origin_len = self.buf.len();
-            rlog.encode_to(&mut self.buf);
-            let checksum = crc32c::crc32c(&self.buf[origin_len..]);
-            self.buf.put_u32_le(checksum);
-        }
-        let mut file = fs::File::create(filename)?;
-        let synced_size = file_system::write_all_with_rate_limiter(
-            &mut file,
-            &self.buf,
-            &self.rate_limiter,
-            WRITE_RLOG_BATCH_SIZE,
-        )?;
-        let remained_size = self.buf.len() - synced_size;
-        if remained_size > DELAY_SYNC_THRESHOLD {
-            // Sync the last batch if it is large.
-            file.sync_data()?;
-        } else if remained_size > 0 {
-            // delay the small files to sync in parallel.
-            self.files_to_sync.push(file);
-        }
-        let mut file = rfenginepb::RaftLogFile::default();
-        file.first_index = first;
-        file.last_index = last;
-        file.last_term = last_term;
-        file.epoch_id = epoch_id;
-
-        let is_cached = self.rlog_cache.add_rlog(peer_id, &file, &self.buf);
-        Ok((file, is_cached))
     }
 
     fn snapshot_backup(&mut self) {
@@ -652,7 +708,9 @@ impl CompactWorker {
             for f in peer_files {
                 files.push((peer_id, f));
 
-                let rlog_size = if let Some(rlog_size) = self.rlog_cache.get_rlog_size(peer_id, f) {
+                let rlog_size = if let Some(rlog_size) =
+                    self.rlog_cache.read().unwrap().get_rlog_size(peer_id, f)
+                {
                     rlog_size
                 } else {
                     let file_name =
@@ -693,7 +751,8 @@ impl CompactWorker {
             let mut keyspace_meta = KeySpaceBackupMeta::default();
             keyspace_meta.keyspace_id = keyspace_id;
             for (peer_id, file) in files {
-                let data = if let Some(data) = self.rlog_cache.get_rlog_data(peer_id, file) {
+                let rlog_cache = self.rlog_cache.read().unwrap();
+                let data = if let Some(data) = rlog_cache.get_rlog_data(peer_id, file) {
                     cached_file_cnt += 1;
                     cached_file_size += data.len();
                     Cow::from(data)
@@ -701,7 +760,14 @@ impl CompactWorker {
                     let file_name =
                         raft_log_file_name(&self.dir, peer_id, file.first_index, file.last_index);
                     let data = fs::read(file_name)?;
-                    self.rlog_cache.add_rlog(peer_id, file, &data);
+                    {
+                        // Free the lock to update the rlog_cache with new cache.
+                        drop(rlog_cache);
+                        self.rlog_cache
+                            .write()
+                            .unwrap()
+                            .add_rlog(peer_id, file, &data);
+                    }
                     Cow::from(data)
                 };
                 let compressed_data = match self.rlog_compression_type {
@@ -838,107 +904,6 @@ impl CompactWorker {
             backup_callback(task, Ok(backup_meta), "incr_success", ob_start_time);
         });
     }
-
-    fn sync_files(&mut self) {
-        if self.files_to_sync.is_empty() {
-            return;
-        }
-        let group_size = (self.files_to_sync.len() / self.sync_concurrency) + 1;
-        let mut group_files = vec![];
-        let mut join_handles = vec![];
-        for file in self.files_to_sync.drain(..) {
-            group_files.push(file);
-            if group_files.len() == group_size {
-                let files = mem::take(&mut group_files);
-                let handle = thread::spawn(|| {
-                    for file in files {
-                        file.sync_data().unwrap()
-                    }
-                });
-                join_handles.push(handle);
-            }
-        }
-        if !group_files.is_empty() {
-            for file in group_files {
-                file.sync_data().unwrap()
-            }
-        }
-        for handle in join_handles {
-            handle.join().unwrap();
-        }
-    }
-}
-
-/// Magic Number of rlog files. It's picked by running
-///    echo rfengine.rlog | sha1sum
-/// and taking the leading 64 bits.
-const RLOG_MAGIC_NUMBER: u64 = 0x50ed2c1e89d6aa91;
-
-#[derive(Clone, Copy)]
-#[repr(u64)]
-enum RlogVersion {
-    V1 = 1,
-}
-
-pub(crate) struct RlogHeader {
-    version: RlogVersion,
-    pub(crate) count: u32,
-}
-
-impl RlogHeader {
-    pub(crate) fn new(count: u32) -> Self {
-        Self {
-            version: RlogVersion::V1,
-            count,
-        }
-    }
-
-    pub(crate) const fn len() -> usize {
-        20 // magic number + version + count
-    }
-
-    fn encode_to(&self, buf: &mut Vec<u8>) {
-        buf.put_u64_le(RLOG_MAGIC_NUMBER);
-        buf.put_u64_le(self.version as u64);
-        buf.put_u32_le(self.count);
-    }
-
-    pub(crate) fn decode(mut buf: &[u8]) -> Result<Self> {
-        if buf.len() < Self::len() {
-            return Err(Error::Corruption {
-                msg: format!("rlog header mismatch: len {}", buf.len()),
-                epoch_id: 0,
-                offset: 0,
-                data: buf.to_vec(),
-            });
-        }
-        let magic_number = buf.get_u64_le();
-        if magic_number != RLOG_MAGIC_NUMBER {
-            return Err(Error::Corruption {
-                msg: format!(
-                    "rlog magic number mismatch: magic_number {:x}",
-                    magic_number
-                ),
-                epoch_id: 0,
-                offset: 0,
-                data: buf.to_vec(),
-            });
-        }
-        let version = buf.get_u64_le();
-        if version != RlogVersion::V1 as u64 {
-            return Err(Error::Corruption {
-                msg: format!("rlog version mismatch: version {}", version),
-                epoch_id: 0,
-                offset: 0,
-                data: buf.to_vec(),
-            });
-        }
-        let count = buf.get_u32_le();
-        Ok(Self {
-            version: RlogVersion::V1,
-            count,
-        })
-    }
 }
 
 /// Returns raft logs within a target index range from a given rlog file.
@@ -1047,7 +1012,16 @@ pub(crate) fn wal_file_name(dir: &Path, epoch_id: u32) -> PathBuf {
     dir.join(format!("{}.wal", idx))
 }
 
-pub(crate) enum CompactTask {
+// Compact workflow:
+// 1. ServiceWorker rotates the WAL and sends `Task::Compact`.
+// 2. BgServiceWorker loads or reuses the WriteBatch, splits it into
+//    sub-batches, and runs those sub-batches in parallel via
+//    `SubCompactionPool`.
+// 3. BgServiceWorker waits for every sub-batch of the current epoch to finish,
+//    then applies the manifest change and advances `compacted_epoch`.
+// 4. Only one epoch is in-flight on the bg worker at a time, so publication and
+//    memory budgeting stay serialized at the epoch boundary.
+pub enum Task {
     Compact {
         epoch_id: u32,
         // cache write batch for compact.
@@ -1055,11 +1029,15 @@ pub(crate) enum CompactTask {
         // Normally, a snapshot will be taken and uploaded to DFS every `EPOCH_SNAPSHOT_LEN`
         // epoches. When this set, will upload a snapshot immediately.
         require_snapshot: bool,
+        attempt: usize,
     },
     HeavyBackup(BackupTask),
-    Close,
+    Close {
+        force: bool,
+    },
     Snapshot,
 }
+
 #[derive(Default, Debug, Serialize, Deserialize)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
@@ -1138,113 +1116,20 @@ pub(crate) fn backup_callback(
     (task.callback)(ret);
 }
 
-struct RlogCache {
-    size_threshold: usize,
-    inner: Option<QuickCache<RlogCacheKey, RlogCacheValue, RlogWeighter>>,
-}
-
-#[derive(Clone)]
-struct RlogWeighter;
-
-impl quick_cache::Weighter<RlogCacheKey, RlogCacheValue> for RlogWeighter {
-    fn weight(&self, _: &RlogCacheKey, val: &RlogCacheValue) -> u64 {
-        val.data.len() as u64
-    }
-}
-
-#[derive(PartialEq, Eq, Hash)]
-struct RlogCacheKey {
-    peer_id: u64,
-    first_index: u64,
-}
-
-struct RlogCacheValue {
-    last_index: u64, // For verification.
-    data: Bytes,
-}
-
-impl RlogCache {
-    fn new(capacity: usize, size_threshold: usize) -> Self {
-        // Consider `size_threshold / 2` as average rlog size.
-        let inner =
-            QuickCache::with_weighter(capacity * 2 / size_threshold, capacity as u64, RlogWeighter);
-        Self {
-            size_threshold,
-            inner: Some(inner),
-        }
-    }
-
-    fn none() -> Self {
-        Self {
-            size_threshold: 0,
-            inner: None,
-        }
-    }
-
-    fn cache_size(&self) -> u64 {
-        self.inner.as_ref().map(|x| x.weight()).unwrap_or_default()
-    }
-
-    fn add_rlog(&mut self, peer_id: u64, rlog: &RaftLogFile, rlog_data: &[u8]) -> bool /* is_cached */
-    {
-        if let Some(inner) = self.inner.as_mut() {
-            let k = RlogCacheKey {
-                peer_id,
-                first_index: rlog.first_index,
-            };
-
-            if rlog_data.len() > self.size_threshold {
-                // The rlog cache must always be overwritten, as the content may be changed.
-                // See https://github.com/tidbcloud/cloud-storage-engine/issues/2154.
-                inner.remove(&k);
-                return false;
-            }
-
-            let v = RlogCacheValue {
-                last_index: rlog.last_index,
-                data: Bytes::copy_from_slice(rlog_data),
-            };
-            inner.insert(k, v);
-            true
-        } else {
-            false
-        }
-    }
-
-    #[inline]
-    fn get_rlog_size(&self, peer_id: u64, rlog: &RaftLogFile) -> Option<usize> {
-        self.get_rlog_data(peer_id, rlog).map(|x| x.len())
-    }
-
-    fn get_rlog_data(&self, peer_id: u64, rlog: &RaftLogFile) -> Option<&[u8]> {
-        let inner = self.inner.as_ref()?;
-        let k = RlogCacheKey {
-            peer_id,
-            first_index: rlog.first_index,
-        };
-        let v = inner.get(&k)?;
-        if v.last_index == rlog.last_index {
-            Some(&v.data)
-        } else {
-            debug_assert!(
-                false,
-                "rlog cache: last_index not match, peer_id {}, rlog {:?}, cache.last_index {}",
-                peer_id, rlog, v.last_index
-            );
-            None
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::{
         collections::HashMap,
         fs, iter,
-        sync::atomic::{AtomicU32, AtomicU64},
+        panic::{self, AssertUnwindSafe},
+        sync::{
+            atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering as AtomicOrdering},
+            Arc as StdArc,
+        },
     };
 
     use bytes::Buf;
+    use engine_traits::{GetObjectOptions, ListObjectContent, ObjectStorage};
     use kvproto::raft_serverpb::RegionLocalState;
     use protobuf::Message;
     use rand::{distributions::Alphanumeric, Rng};
@@ -1253,16 +1138,42 @@ mod tests {
 
     use super::*;
     use crate::{
+        compact::write_raft_log_files,
         dfs_worker,
         log_batch::{RaftLogOp, RaftLogs},
         manifest::{persist_change_set, Manifest},
         raft_log_file_name, region_state_key, store_raft_log_file_key,
         test_util::{get_txn_endkey_prefix, get_txn_startkey_prefix, init_logger},
         write_batch::PeerBatch,
-        CompactWorker, RfEngine, RfEngineConfig, WalWriter, WriterType,
+        BgServiceWorker, RfEngine, RfEngineConfig, WalWriter, WriterType,
     };
 
     const RANDOM_STR_MAX_LEN: usize = 1024;
+
+    struct DummyObjectStorage;
+
+    impl ObjectStorage for DummyObjectStorage {
+        fn put_objects(&self, _: Vec<(String, Bytes)>) -> std::result::Result<(), String> {
+            Ok(())
+        }
+
+        fn get_objects(
+            &self,
+            _: Vec<(String, GetObjectOptions)>,
+            _: Option<&engine_traits::ObjectCacheWithHook>,
+        ) -> std::result::Result<Vec<(String, Bytes)>, String> {
+            Ok(vec![])
+        }
+
+        fn list_objects(
+            &self,
+            _: &str,
+            _: Option<&str>,
+            _: Option<u32>,
+        ) -> std::result::Result<(Vec<ListObjectContent>, Option<String>), String> {
+            Ok((vec![], None))
+        }
+    }
 
     fn generate_random_str() -> Vec<u8> {
         let mut rng = rand::thread_rng();
@@ -1271,6 +1182,25 @@ mod tests {
             .map(|()| rng.sample(Alphanumeric))
             .take(len)
             .collect()
+    }
+
+    fn new_peer_batch_with_payload(
+        peer_id: u64,
+        region_id: u64,
+        log_count: usize,
+        payload_len: usize,
+    ) -> PeerBatch {
+        let mut peer_batch = PeerBatch::new(peer_id, region_id);
+        for index in 1..=log_count {
+            peer_batch.append_raft_log(RaftLogOp {
+                index: index as u64,
+                term: index as u32,
+                e_type: 1,
+                context: 0,
+                data: vec![b'x'; payload_len].into(),
+            });
+        }
+        peer_batch
     }
 
     fn write_keyspace_state(peer_meta: &mut rfenginepb::PeerMeta, keyspace: u32) {
@@ -1300,11 +1230,11 @@ mod tests {
         let tmp_dir = tempfile::tempdir().unwrap();
         let tmp_path = tmp_dir.path();
         defer!(fs::remove_dir_all(tmp_path).unwrap());
-        let (_, rx) = tikv_util::mpsc::unbounded();
+        let (_tx, rx) = tikv_util::mpsc::unbounded();
         let engine_id = 999;
         let manifest = Manifest::open(tmp_path, AtomicU64::new(engine_id).into()).unwrap();
         let rate_limiter = Arc::new(IoRateLimiter::new_for_test());
-        let mut worker = CompactWorker::new(
+        let mut worker = BgServiceWorker::new(
             tmp_path.to_path_buf(),
             rx,
             manifest,
@@ -1313,17 +1243,18 @@ mod tests {
             None,
             dfs_worker::Healthy::default(),
             rate_limiter,
-            1,
             Arc::new(AtomicUsize::default()),
             u32::MAX,
             Arc::new(ArcSwap::default()),
+            SubCompactionPool::new(1),
+            1,
             Arc::default(),
         );
-        worker.rlog_cache = if with_cache {
+        worker.rlog_cache = Arc::new(RwLock::from(if with_cache {
             RlogCache::new(RANDOM_STR_MAX_LEN * 80, RANDOM_STR_MAX_LEN / 2)
         } else {
             RlogCache::none()
-        };
+        }));
         worker.rlog_compression_type = if with_compress {
             CompressionType::Lz4Compression
         } else {
@@ -1356,9 +1287,12 @@ mod tests {
                 let file_name = raft_log_file_name(tmp_path, peer_id, first_index, last_index);
                 let content = generate_random_str();
                 fs::write(file_name, &content).unwrap();
-                let is_cached = worker
-                    .rlog_cache
-                    .add_rlog(peer_id, &raft_log_file, &content);
+                let is_cached =
+                    worker
+                        .rlog_cache
+                        .write()
+                        .unwrap()
+                        .add_rlog(peer_id, &raft_log_file, &content);
                 cached_file_cnt += is_cached as usize;
                 meta_pb.mut_files().push(raft_log_file);
                 files.push(content);
@@ -1421,7 +1355,7 @@ mod tests {
     }
 
     fn generate_rlog_files(
-        worker: &mut CompactWorker,
+        worker: &mut BgServiceWorker,
         raft_logs: &mut RaftLogs,
         peer_id: u64,
         region_id: u64,
@@ -1441,9 +1375,19 @@ mod tests {
             raft_logs.append(op);
         }
         let rlog_epoch = 3;
-        let files = worker.write_raft_log_files(peer_batch, rlog_epoch).unwrap();
+        let files = write_raft_log_files(
+            worker.dir.as_path(),
+            worker.rate_limiter.clone(),
+            worker.rlog_cache.clone(),
+            worker.rlog_file_size,
+            peer_batch,
+            rlog_epoch,
+        )
+        .unwrap();
         assert!(files.len() == 1);
-        let (file, is_cached) = files.into_iter().next().unwrap();
+        let written = files.into_iter().next().unwrap();
+        let file = written.meta;
+        let is_cached = written.is_cached;
         assert!(file.last_term == last_index as u32);
         assert!(file.epoch_id == rlog_epoch);
         (file, is_cached)
@@ -1458,11 +1402,11 @@ mod tests {
         let tmp_dir = tempfile::tempdir().unwrap();
         let tmp_path = tmp_dir.path();
         defer!(fs::remove_dir_all(tmp_path).unwrap());
-        let (_, rx) = tikv_util::mpsc::unbounded();
+        let (_tx, rx) = tikv_util::mpsc::unbounded();
         let engine_id = 1999;
         let manifest = Manifest::open(tmp_path, AtomicU64::new(engine_id).into()).unwrap();
         let rate_limiter = Arc::new(IoRateLimiter::new_for_test());
-        let mut worker = CompactWorker::new(
+        let mut worker = BgServiceWorker::new(
             tmp_path.to_path_buf(),
             rx,
             manifest,
@@ -1471,17 +1415,18 @@ mod tests {
             None,
             dfs_worker::Healthy::default(),
             rate_limiter,
-            1,
             Arc::new(AtomicUsize::default()),
             u32::MAX,
             Arc::new(ArcSwap::default()),
+            SubCompactionPool::new(1),
+            2,
             Arc::default(),
         );
-        worker.rlog_cache = if with_cache {
+        worker.rlog_cache = Arc::new(RwLock::from(if with_cache {
             RlogCache::new(RANDOM_STR_MAX_LEN * 100 * 5, RANDOM_STR_MAX_LEN * 100 / 2)
         } else {
             RlogCache::none()
-        };
+        }));
         worker.rlog_compression_type = if with_compress {
             CompressionType::Lz4Compression
         } else {
@@ -1600,10 +1545,257 @@ mod tests {
     fn test_get_keyspace_id_from_peer() {
         init_logger();
         let mut peer_meta = rfenginepb::PeerMeta::default();
-        assert_eq!(CompactWorker::get_keyspace_id_from_peer(1, &peer_meta), 0);
+        assert_eq!(BgServiceWorker::get_keyspace_id_from_peer(1, &peer_meta), 0);
         write_keyspace_state(&mut peer_meta, 100);
         write_keyspace_state(&mut peer_meta, 200);
-        assert_eq!(CompactWorker::get_keyspace_id_from_peer(1, &peer_meta), 200);
+        assert_eq!(
+            BgServiceWorker::get_keyspace_id_from_peer(1, &peer_meta),
+            200
+        );
+    }
+
+    #[test]
+    fn test_handle_close_shuts_down_idle_pool() {
+        init_logger();
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let tmp_path = tmp_dir.path();
+        defer!(fs::remove_dir_all(tmp_path).unwrap());
+        let (_tx, rx) = tikv_util::mpsc::unbounded();
+
+        let manifest = Manifest::open(tmp_path, AtomicU64::new(1).into()).unwrap();
+        let compacted_epoch = Arc::new(AtomicU32::new(0));
+        let mut worker = BgServiceWorker::new(
+            tmp_path.to_path_buf(),
+            rx,
+            manifest,
+            compacted_epoch.clone(),
+            None,
+            None,
+            dfs_worker::Healthy::default(),
+            Arc::new(IoRateLimiter::new_for_test()),
+            Arc::new(AtomicUsize::default()),
+            u32::MAX,
+            Arc::new(ArcSwap::default()),
+            SubCompactionPool::new(1),
+            1,
+            Arc::default(),
+        );
+        worker.handle_close(false);
+        assert_eq!(worker.manifest.epoch_id, 0);
+        assert_eq!(compacted_epoch.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn test_wait_retry_delay_defers_later_compacts() {
+        init_logger();
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let tmp_path = tmp_dir.path();
+        defer!(fs::remove_dir_all(tmp_path).unwrap());
+        let (tx, rx) = tikv_util::mpsc::unbounded();
+
+        let manifest = Manifest::open(tmp_path, AtomicU64::new(1).into()).unwrap();
+        let mut worker = BgServiceWorker::new(
+            tmp_path.to_path_buf(),
+            rx,
+            manifest,
+            AtomicU32::new(0).into(),
+            None,
+            None,
+            dfs_worker::Healthy::default(),
+            Arc::new(IoRateLimiter::new_for_test()),
+            Arc::new(AtomicUsize::default()),
+            u32::MAX,
+            Arc::new(ArcSwap::default()),
+            SubCompactionPool::new(1),
+            1,
+            Arc::default(),
+        );
+        tx.send(Task::Compact {
+            epoch_id: 7,
+            compact_wb: None,
+            require_snapshot: false,
+            attempt: 0,
+        })
+        .unwrap();
+
+        assert!(matches!(
+            worker.wait_retry_delay(Duration::from_millis(1)),
+            RetryWaitOutcome::RetryNow
+        ));
+        assert_eq!(worker.deferred_tasks.len(), 1);
+        match worker.deferred_tasks.pop_front().unwrap() {
+            Task::Compact {
+                epoch_id,
+                compact_wb,
+                require_snapshot,
+                attempt,
+            } => {
+                assert_eq!(epoch_id, 7);
+                assert!(compact_wb.is_none());
+                assert!(!require_snapshot);
+                assert_eq!(attempt, 0);
+            }
+            _ => panic!("unexpected deferred task variant"),
+        }
+    }
+
+    #[test]
+    fn test_wait_retry_delay_processes_close() {
+        init_logger();
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let tmp_path = tmp_dir.path();
+        defer!(fs::remove_dir_all(tmp_path).unwrap());
+        let (tx, rx) = tikv_util::mpsc::unbounded();
+
+        let manifest = Manifest::open(tmp_path, AtomicU64::new(1).into()).unwrap();
+        let mut worker = BgServiceWorker::new(
+            tmp_path.to_path_buf(),
+            rx,
+            manifest,
+            AtomicU32::new(0).into(),
+            None,
+            None,
+            dfs_worker::Healthy::default(),
+            Arc::new(IoRateLimiter::new_for_test()),
+            Arc::new(AtomicUsize::default()),
+            u32::MAX,
+            Arc::new(ArcSwap::default()),
+            SubCompactionPool::new(1),
+            1,
+            Arc::default(),
+        );
+        tx.send(Task::Close { force: true }).unwrap();
+
+        assert!(matches!(
+            worker.wait_retry_delay(Duration::from_secs(1)),
+            RetryWaitOutcome::Closed
+        ));
+        assert!(worker.shutdown_requested);
+    }
+
+    #[test]
+    fn test_wait_retry_delay_defers_heavy_backup() {
+        init_logger();
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let tmp_path = tmp_dir.path();
+        defer!(fs::remove_dir_all(tmp_path).unwrap());
+        let (tx, rx) = tikv_util::mpsc::unbounded();
+
+        let manifest = Manifest::open(tmp_path, AtomicU64::new(1).into()).unwrap();
+        let mut worker = BgServiceWorker::new(
+            tmp_path.to_path_buf(),
+            rx,
+            manifest,
+            AtomicU32::new(0).into(),
+            None,
+            None,
+            dfs_worker::Healthy::default(),
+            Arc::new(IoRateLimiter::new_for_test()),
+            Arc::new(AtomicUsize::default()),
+            u32::MAX,
+            Arc::new(ArcSwap::default()),
+            SubCompactionPool::new(1),
+            1,
+            Arc::default(),
+        );
+        let callback_called = StdArc::new(AtomicBool::new(false));
+        let callback_flag = callback_called.clone();
+        tx.send(Task::HeavyBackup(BackupTask::new(
+            Box::new(DummyObjectStorage),
+            Box::new(move |_| {
+                callback_flag.store(true, AtomicOrdering::SeqCst);
+            }),
+            BackupConfig::default(),
+        )))
+        .unwrap();
+
+        assert!(matches!(
+            worker.wait_retry_delay(Duration::from_millis(1)),
+            RetryWaitOutcome::RetryNow
+        ));
+        assert!(!callback_called.load(AtomicOrdering::SeqCst));
+        assert_eq!(worker.deferred_tasks.len(), 1);
+        match worker.deferred_tasks.pop_front().unwrap() {
+            Task::HeavyBackup(_) => {}
+            _ => panic!("unexpected deferred task variant"),
+        }
+    }
+
+    #[test]
+    fn test_handle_compact_retry_exhausted_cleans_up_cached_wb_slot() {
+        init_logger();
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let (_tx, rx) = tikv_util::mpsc::unbounded();
+        let pending_compact_wb_count = Arc::new(AtomicUsize::new(1));
+
+        let manifest = Manifest::open(tmp_dir.path(), AtomicU64::new(1).into()).unwrap();
+        let mut worker = BgServiceWorker::new(
+            tmp_dir.path().to_path_buf(),
+            rx,
+            manifest,
+            Arc::new(AtomicU32::new(0)),
+            None,
+            None,
+            dfs_worker::Healthy::default(),
+            Arc::new(IoRateLimiter::new_for_test()),
+            pending_compact_wb_count.clone(),
+            u32::MAX,
+            Arc::new(ArcSwap::default()),
+            SubCompactionPool::new(1),
+            1,
+            Arc::default(),
+        );
+
+        let result = panic::catch_unwind(AssertUnwindSafe(|| {
+            worker.handle_compact_retry_exhausted(
+                42,
+                COMPACT_RETRY_TIMES,
+                true,
+                &Error::Other("injected failure".to_owned()),
+            );
+        }));
+        assert!(result.is_err());
+        assert_eq!(pending_compact_wb_count.load(Ordering::SeqCst), 0);
+        assert!(!worker.healthy.is_healthy(42));
+    }
+
+    #[test]
+    fn test_build_sub_batches_balances_skewed_peer_sizes() {
+        let heavy_peers =
+            (1..=3).map(|peer_id| new_peer_batch_with_payload(peer_id, peer_id * 10, 64, 512));
+        let small_peers =
+            (101..=103).map(|peer_id| new_peer_batch_with_payload(peer_id, peer_id * 10, 2, 32));
+        let peer_batches = heavy_peers.chain(small_peers).collect();
+
+        let sub_batches = build_sub_batches_for_compaction(peer_batches, 2);
+
+        assert_eq!(sub_batches.len(), 3);
+        for sub_batch in &sub_batches {
+            assert!(sub_batch.len() <= 2);
+            assert_eq!(
+                sub_batch
+                    .iter()
+                    .filter(|peer_batch| peer_batch.peer_id <= 3)
+                    .count(),
+                1
+            );
+        }
+    }
+
+    #[test]
+    fn test_build_sub_batches_trims_logs_covered_by_truncated_idx() {
+        let mut peer_batch = new_peer_batch_with_payload(1, 10, 8, 16);
+        peer_batch.meta.truncated_idx = 5;
+
+        let sub_batches = build_sub_batches_for_compaction(vec![peer_batch], 2);
+
+        assert_eq!(sub_batches.len(), 1);
+        assert_eq!(sub_batches[0].len(), 1);
+        let trimmed = &sub_batches[0][0];
+        assert_eq!(trimmed.truncated_idx, 5);
+        assert_eq!(trimmed.raft_logs.front().map(|log| log.index), Some(6));
+        assert_eq!(trimmed.raft_logs.back().map(|log| log.index), Some(8));
+        assert_eq!(trimmed.raft_logs.len(), 3);
     }
 
     #[test]
@@ -1612,11 +1804,11 @@ mod tests {
         let tmp_dir = tempfile::tempdir().unwrap();
         let tmp_path = tmp_dir.path();
         defer!(fs::remove_dir_all(tmp_path).unwrap());
-        let (_, rx) = tikv_util::mpsc::unbounded();
+        let (_tx, rx) = tikv_util::mpsc::unbounded();
 
         let manifest = Manifest::open(tmp_path, AtomicU64::new(1).into()).unwrap();
         let rate_limiter = Arc::new(IoRateLimiter::new_for_test());
-        let mut worker = CompactWorker::new(
+        let mut worker = BgServiceWorker::new(
             tmp_path.to_path_buf(),
             rx,
             manifest,
@@ -1625,10 +1817,11 @@ mod tests {
             None,
             dfs_worker::Healthy::default(),
             rate_limiter,
-            1,
             Arc::new(AtomicUsize::default()),
             u32::MAX,
             Arc::new(ArcSwap::default()),
+            SubCompactionPool::new(1),
+            2,
             Arc::default(),
         );
 
@@ -1689,10 +1882,10 @@ mod tests {
         let tmp_dir = tempfile::tempdir().unwrap();
         let tmp_path = tmp_dir.path();
         defer!(fs::remove_dir_all(tmp_path).unwrap());
-        let (_, rx) = tikv_util::mpsc::unbounded();
+        let (_tx, rx) = tikv_util::mpsc::unbounded();
 
         let manifest = Manifest::open(tmp_path, AtomicU64::new(1).into()).unwrap();
-        let mut worker = CompactWorker::new(
+        let worker = BgServiceWorker::new(
             tmp_path.to_path_buf(),
             rx,
             manifest,
@@ -1701,10 +1894,11 @@ mod tests {
             None,
             dfs_worker::Healthy::default(),
             Arc::new(IoRateLimiter::new_for_test()),
-            1,
             Arc::new(AtomicUsize::default()),
             10 * 1024, // rlog_file_size: 10KB
             Arc::new(ArcSwap::default()),
+            SubCompactionPool::new(1),
+            1,
             Arc::default(),
         );
 
@@ -1720,14 +1914,22 @@ mod tests {
             peer_batch.append_raft_log(op.clone());
         }
         let rlog_epoch = 3;
-        let files = worker.write_raft_log_files(peer_batch, rlog_epoch).unwrap();
+        let files = write_raft_log_files(
+            worker.dir.as_path(),
+            worker.rate_limiter.clone(),
+            worker.rlog_cache.clone(),
+            worker.rlog_file_size,
+            peer_batch,
+            rlog_epoch,
+        )
+        .unwrap();
         // Check that there should be 3 rlog files, each with 10 entries.
         assert_eq!(files.len(), 3);
-        for (i, (file, _)) in files.iter().enumerate() {
-            assert_eq!(file.first_index, (i as u64) * 10 + 1);
-            assert_eq!(file.last_index, (i as u64 + 1) * 10);
-            assert_eq!(file.last_term, file.last_index as u32);
-            assert_eq!(file.epoch_id, rlog_epoch);
+        for (i, written) in files.iter().enumerate() {
+            assert_eq!(written.meta.first_index, (i as u64) * 10 + 1);
+            assert_eq!(written.meta.last_index, (i as u64 + 1) * 10);
+            assert_eq!(written.meta.last_term, written.meta.last_index as u32);
+            assert_eq!(written.meta.epoch_id, rlog_epoch);
         }
 
         // Test that if a single raft entry exceeds the size limit, an
@@ -1740,7 +1942,15 @@ mod tests {
             context: 2,
             data: "a".repeat(20 * 1024).into(), // 20KB
         });
-        let files = worker.write_raft_log_files(peer_batch, rlog_epoch).unwrap();
+        let files = write_raft_log_files(
+            worker.dir.as_path(),
+            worker.rate_limiter.clone(),
+            worker.rlog_cache.clone(),
+            worker.rlog_file_size,
+            peer_batch,
+            rlog_epoch,
+        )
+        .unwrap();
         assert_eq!(files.len(), 1);
     }
 }
