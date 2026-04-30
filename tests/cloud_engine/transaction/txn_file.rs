@@ -457,7 +457,7 @@ fn test_txn_file_basic(
         "cluster_id" => cluster_id,
         "is_pessimistic" => is_pessimistic,
     );
-    let mut cluster = ServerClusterBuilder::new(node_ids.clone(), |_, conf| {
+    let mut cluster = ServerClusterBuilder::new(node_ids, |_, conf| {
         conf.dfs = dfs_config.clone();
     })
     .pd(pd_wrapper)
@@ -597,7 +597,7 @@ fn test_txn_file_split_merge() {
 
     let node_ids = alloc_node_id_vec(NODES_COUNT);
     let pd_wrapper = PdWrapper::new_test(1, &SecurityConfig::default(), None);
-    let mut cluster = ServerClusterBuilder::new(node_ids.clone(), |_, conf| {
+    let mut cluster = ServerClusterBuilder::new(node_ids, |_, conf| {
         conf.dfs = dfs_config.clone();
     })
     .pd(pd_wrapper)
@@ -784,7 +784,7 @@ fn test_txn_file_split_active_resolve_old_lock(#[case] split_method: ActiveResol
 
     let node_ids = alloc_node_id_vec(NODES_COUNT);
     let pd_wrapper = PdWrapper::new_test(1, &SecurityConfig::default(), None);
-    let mut cluster = ServerClusterBuilder::new(node_ids.clone(), |_, conf| {
+    let mut cluster = ServerClusterBuilder::new(node_ids, |_, conf| {
         conf.dfs = dfs_config.clone();
         conf.raft_store.txn_file_lock_active_resolve.threshold = ReadableDuration::secs(0);
     })
@@ -2431,7 +2431,6 @@ fn test_commit_primary_region() {
 }
 
 #[test]
-#[ignore = "reproduces known txn-file apply panic before fix"]
 fn test_commit_primary_region_after_merge_reprewrite() {
     test_util::init_log_for_test();
     let (_temp_dir, _oss, dfs_config) = prepare_dfs("test");
@@ -2602,8 +2601,9 @@ fn test_commit_primary_region_after_merge_reprewrite() {
     );
     request_lightweight_backup_to_all_stores(&cluster, &node_ids, cluster_id, backup_ts);
 
-    // Commit on the merged region with the old commit_ts. Backup should reject
-    // it with CommitTsExpired.
+    // Commit on the merged region with the old commit_ts.
+    // Before issue/4809 is fixed, this commit will be rejected with
+    // CommitTsExpired.
     let (_, ctx, kv_client) = prepare_region_ctx(&mut client, &secondary_key);
     let mut expired_commit_req = CommitRequest::new();
     expired_commit_req.set_context(ctx);
@@ -2622,14 +2622,15 @@ fn test_commit_primary_region_after_merge_reprewrite() {
         expired_commit_resp
     );
     assert!(
-        expired_commit_resp.get_error().has_commit_ts_expired(),
+        expired_commit_resp
+            .get_error()
+            .get_retryable()
+            .contains("TxnLockNotFound"),
         "resp {:?}",
         expired_commit_resp
     );
 
-    // The known bug panics in rfstore apply when commit treats the widened
-    // secondary-region txn-file lock as primary and tries to parse an empty
-    // primary lock from LOCK_CF after retrying with a newer commit_ts.
+    // Before issue/4809 is fixed, this retry will panic for BadFormatLock.
     let retry_commit_ts = client.get_ts().into_inner();
     assert!(
         retry_commit_ts > backup_ts,
@@ -2642,14 +2643,16 @@ fn test_commit_primary_region_after_merge_reprewrite() {
     retry_commit_req.set_is_txn_file(true);
     retry_commit_req.set_commit_version(retry_commit_ts);
     let resp = kv_client.kv_commit(&retry_commit_req).unwrap();
-    panic!(
-        "expected known txn-file apply panic during commit, got response {:?}",
+    assert!(
+        resp.get_error().get_retryable().contains("TxnLockNotFound"),
+        "resp {:?}",
         resp
     );
+
+    cluster.stop();
 }
 
 #[test]
-#[ignore = "reproduces known txn-file apply panic before fix"]
 fn test_commit_primary_region_after_merge_reprewrite_with_source_rollback() {
     test_util::init_log_for_test();
     let (_temp_dir, _oss, dfs_config) = prepare_dfs("test");
@@ -2809,8 +2812,9 @@ fn test_commit_primary_region_after_merge_reprewrite_with_source_rollback() {
     );
     request_lightweight_backup_to_all_stores(&cluster, &node_ids, cluster_id, backup_ts);
 
-    // Commit on the merged region with the old commit_ts. Backup should reject
-    // it with CommitTsExpired.
+    // Commit on the merged region with the old commit_ts.
+    // Before issue/4809 is fixed, this commit will be rejected with
+    // CommitTsExpired.
     let (_, ctx, kv_client) = prepare_region_ctx(&mut client, &secondary_key);
     let mut expired_commit_req = CommitRequest::new();
     expired_commit_req.set_context(ctx);
@@ -2829,14 +2833,15 @@ fn test_commit_primary_region_after_merge_reprewrite_with_source_rollback() {
         expired_commit_resp
     );
     assert!(
-        expired_commit_resp.get_error().has_commit_ts_expired(),
+        expired_commit_resp
+            .get_error()
+            .get_retryable()
+            .contains("TxnLockNotFound"),
         "resp {:?}",
         expired_commit_resp
     );
 
-    // The known bug panics in rfstore apply when commit treats the widened
-    // secondary-region txn-file lock as primary and tries to parse an empty
-    // primary lock from LOCK_CF after retrying with a newer commit_ts.
+    // Before issue/4809 is fixed, this retry will panic for BadFormatLock.
     let retry_commit_ts = client.get_ts().into_inner();
     assert!(
         retry_commit_ts > backup_ts,
@@ -2849,10 +2854,13 @@ fn test_commit_primary_region_after_merge_reprewrite_with_source_rollback() {
     retry_commit_req.set_is_txn_file(true);
     retry_commit_req.set_commit_version(retry_commit_ts);
     let resp = kv_client.kv_commit(&retry_commit_req).unwrap();
-    panic!(
-        "expected known txn-file apply panic during commit after source rollback, got response {:?}",
+    assert!(
+        resp.get_error().get_retryable().contains("TxnLockNotFound"),
+        "resp {:?}",
         resp
     );
+
+    cluster.stop();
 }
 
 fn make_txn_mutations<KeyF, OpF>(

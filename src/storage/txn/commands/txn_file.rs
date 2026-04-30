@@ -719,11 +719,8 @@ impl TxnFileCommand {
             return Ok(false);
         }
 
-        let is_primary_txn_file = {
-            let primary_inner = InnerKey::from_outer_key(&lock.primary);
-            lock_txn_file.lower_bound() <= primary_inner
-                && primary_inner < lock_txn_file.upper_bound()
-        };
+        let is_primary_txn_file =
+            lock_txn_file.contains_key(InnerKey::from_outer_key(&lock.primary));
         if !is_primary_txn_file {
             let txn_lock_not_found = || -> mvcc::Error {
                 ErrorInner::TxnLockNotFound {
@@ -768,7 +765,6 @@ impl TxnFileCommand {
                 "Invalid transaction tso with start_ts:{start_ts}, commit_ts:{commit_ts}"
             ));
         }
-        info!("process_commit 0"; "start_ts" => start_ts, "commit_ts" => commit_ts, "keys" => ?keys);
         if let Some(lock_txn_file) = snap_access.get_lock_txn_file(self.txn_file_ref.start_ts) {
             let lock = txn_types::Lock::parse(lock_txn_file.get_lock_val_prefix())?;
             let is_primary = self
@@ -780,8 +776,6 @@ impl TxnFileCommand {
                     snap_access,
                 )
                 .await?;
-
-            info!("process_commit 1"; "start_ts" => start_ts, "commit_ts" => commit_ts, "lock" => ?lock, "is_primary" => is_primary);
 
             debug_assert_eq!(lock.ts, self.ts());
             let mut min_commit_ts = lock.min_commit_ts;
@@ -796,9 +790,6 @@ impl TxnFileCommand {
                     txn.backup_ts_checked = true;
                 }
             }
-
-            info!("process_commit 2"; "start_ts" => start_ts, "commit_ts" => commit_ts, "min_commit_ts" => min_commit_ts, "reject_by_backup_ts" => reject_by_backup_ts);
-
             if commit_ts < min_commit_ts {
                 info!(
                     "trying to commit with smaller commit_ts than min_commit_ts";
