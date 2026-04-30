@@ -16,9 +16,9 @@ pub(in super::super) fn stored_value_to_json(value: &StoredValue) -> serde_json:
         StoredValue::Array(values) => {
             serde_json::Value::Array(values.iter().map(stored_value_to_json).collect())
         }
-        StoredValue::Timestamp(value) => {
-            serde_json::Value::Number(serde_json::Number::from(*value))
-        }
+        StoredValue::Timestamp(_) => serde_json::Value::String(
+            stored_value_to_string(value).unwrap_or_else(|_| value.kind_name().to_owned()),
+        ),
         StoredValue::Uuid(bytes) => {
             serde_json::Value::String(uuid::Uuid::from_bytes(*bytes).to_string())
         }
@@ -33,7 +33,9 @@ pub(in super::super) fn stored_value_to_json(value: &StoredValue) -> serde_json:
                 .map(serde_json::Value::Number)
                 .collect(),
         ),
-        StoredValue::Time(value) => serde_json::Value::Number(serde_json::Number::from(*value)),
+        StoredValue::Time(_) => serde_json::Value::String(
+            stored_value_to_string(value).unwrap_or_else(|_| value.kind_name().to_owned()),
+        ),
         StoredValue::Date(value) => serde_json::Value::String(stored_date_to_string(*value)),
         StoredValue::Numeric(value) => {
             let rendered = stored_decimal_to_string(value);
