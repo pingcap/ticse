@@ -1531,6 +1531,8 @@ impl BackupCluster {
         peer_id: u64,
         mut meta: kvenginepb::ChangeSet,
     ) -> Result<BackupShard> {
+        let tag = ShardTag::new(store_id, IdVer::from_change_set(&meta));
+
         // Fix backups before pull/1732 in which the `data_sequence` in meta is not
         // correct.
         if meta.has_parent() {
@@ -1540,7 +1542,11 @@ impl BackupCluster {
         let snap = meta.get_snapshot();
         let raft_last_index = rf.get_last_index(peer_id);
         let need_flush_mem_table = raft_last_index.is_some_and(|last_idx| {
-            assert!(last_idx >= snap.get_data_sequence());
+            if last_idx < snap.get_data_sequence() {
+                // It should be a peer just restore from snapshot.
+                warn!("{} create_backup_shard: last_index < data_sequence", tag;
+                    "peer_id" => peer_id, "last_idx" => last_idx, "meta" => ?meta);
+            }
             last_idx > snap.get_data_sequence()
         });
         let need_initial_flush = meta.has_parent();
@@ -1548,8 +1554,8 @@ impl BackupCluster {
         let raft_state = load_peer_raft_state(rf, peer_id, meta.shard_ver).ok_or_else(|| -> Error {
             let states = rf.get_peer_all_states(peer_id, false);
             error!(
-                "failed to load peer raft state, store_id: {}, region_id: {}, peer_id: {}, state: {:?}",
-                store_id, region_id, peer_id, states
+                "{} failed to load peer raft state, store_id: {}, region_id: {}, peer_id: {}, state: {:?}",
+                tag, store_id, region_id, peer_id, states
             );
 
             box_err!("failed to load peer raft state, store_id: {}, region_id: {} peer_id: {}",
@@ -1566,8 +1572,8 @@ impl BackupCluster {
             raft_state,
         };
         debug!(
-            "create_backup_shard: raft_last_index {:?}, {:?}",
-            raft_last_index, shard
+            "{} create_backup_shard: raft_last_index {:?}, {:?}",
+            tag, raft_last_index, shard
         );
         Ok(shard)
     }
@@ -1820,23 +1826,27 @@ impl BackupCluster {
         }
         let mut leader_shards = HashMap::with_capacity(shard_peers.len());
         for (&id_ver, peers) in shard_peers.iter_mut() {
-            // Since we enabled raft pre-vote, the correct leader must have the max term and
-            // then max last index.
+            // As the backup is not performed on stores at the same time, it's possible that
+            // some followers have more up-to-date data than the leader. So we just choose
+            // the peer with largest preprocessed index, to reduce region change during
+            // preprocess. This is also mirror with the logic in merged engine.
             // Also sort by store_id (descending) to get peer with smallest store id as
             // leader, to make the result determined and improve efficiency for
             // retry.
             peers.sort_by(|a, b| {
-                let term_last_a = (
-                    a.raft_state.get_term(),
+                let peer_a = (
+                    a.raft_state.get_last_preprocessed_index(),
                     a.raft_state.get_last_index(),
+                    a.raft_state.get_term(),
                     !a.store_id,
                 );
-                let term_last_b = (
-                    b.raft_state.get_term(),
+                let peer_b = (
+                    b.raft_state.get_last_preprocessed_index(),
                     b.raft_state.get_last_index(),
+                    b.raft_state.get_term(),
                     !b.store_id,
                 );
-                term_last_a.cmp(&term_last_b)
+                peer_a.cmp(&peer_b)
             });
             let mut leader = peers.pop().unwrap();
             if leader.raft_state.get_commit() < leader.raft_state.get_last_index() {
