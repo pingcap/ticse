@@ -10,7 +10,8 @@ use bytes::{Buf, Bytes, BytesMut};
 use tikv_util::error;
 
 use crate::{
-    compact_worker::wal_file_name,
+    bg_service_worker::wal_file_name,
+    load::is_last_wal,
     write_batch::PeerBatch,
     writer::{DmaBuffer, WalHeader, BATCH_HEADER_SIZE},
     Error, Result, WriteBatch,

@@ -1638,6 +1638,24 @@ def ThreadCPU() -> RowPanel:
     layout.row(
         [
             graph_panel(
+                title="RfEngine worker CPU",
+                yaxes=yaxes(left_format=UNITS.PERCENT_UNIT),
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "tikv_thread_cpu_seconds_total",
+                            label_selectors=[
+                                'name=~"sub_compact_wkr.*|bg_service_worker.*"'
+                            ],
+                        ),
+                    ),
+                ],
+            ),
+        ]
+    )
+    layout.row(
+        [
+            graph_panel(
                 title="DFS worker CPU",
                 description="The CPU utilization of DFS worker threads",
                 yaxes=yaxes(left_format=UNITS.PERCENT_UNIT),
