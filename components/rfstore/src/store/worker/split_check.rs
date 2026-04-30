@@ -634,6 +634,10 @@ impl Runner {
             debug!(
                 "no need to send, split key not found";
                 "region_id" => region_id,
+                "start_key" => log_wrappers::Value::key(&start_key),
+                "end_key" => log_wrappers::Value::key(&end_key),
+                "reason" => ?reason,
+                "policy" => ?policy,
             );
 
             CHECK_SPLIT_COUNTER.ignore.inc();
