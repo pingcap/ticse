@@ -15,7 +15,7 @@ use tikv_util::{debug, defer, info, time::Instant};
 
 use crate::{
     AsyncFetchInfo, Error, PeerStats, TRUNCATE_ALL_INDEX, WriteBatch,
-    compact_worker::fetch_entries_from_rlog,
+    bg_service_worker::fetch_entries_from_rlog,
     engine::PeerData,
     log_batch::{RaftLogBlock, RaftLogs},
     manifest::{PeerFile, generate_rlog_read_plan, rlog_by_entry_index},

@@ -73,6 +73,8 @@ pub struct Config {
     /// Size of rlog files not more that this threshold will be cached in memory
     /// for performance.
     ///
+    /// Must be non-zero when `lightweight_backup` is enabled.
+    ///
     /// Default: "4KB"
     pub rlog_cache_size_threshold: ReadableSize,
 
@@ -94,6 +96,13 @@ pub struct Config {
     ///
     /// Valid range: [16MB, 4GB]. Default: "256MB"
     pub rlog_file_size: ReadableSize,
+
+    /// The number of threads to compact WAL concurrently.
+    pub compaction_concurrency: usize,
+
+    /// The target peer count of each balanced subcompaction task when
+    /// compacting WAL files.
+    pub compaction_batch_size: usize,
 
     /// The number of bytes per second to compact WAL files.
     pub compact_bytes_per_sec: ReadableSize,
@@ -167,6 +176,8 @@ impl Default for Config {
             write_throttle_duration: ReadableDuration::millis(10),
             compact_wal_sync_concurrency: 8,
             rlog_file_size: ReadableSize::mb(256),
+            compaction_concurrency: 2,
+            compaction_batch_size: 64,
             compact_bytes_per_sec: ReadableSize::mb(200),
             enable_compact_rate_limiter: false,
             epoch_rotate_len: MIN_EPOCH_ROTATE_LEN,
