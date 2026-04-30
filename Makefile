@@ -516,21 +516,29 @@ test-cloud-engine-integration: pre-test
 
 coverage-report: pre-coverage-report test-with-coverage post-coverage-report
 
+prepare-coverage-tooling: pre-test pre-coverage-report
+
 pre-coverage-report:
 	@which cargo-llvm-cov &> /dev/null || cargo install -q cargo-llvm-cov@0.6.15 --locked
 	cargo llvm-cov clean --workspace
 
-test-with-coverage: pre-test
-	cargo llvm-cov nextest -P ci \
+test-with-coverage: pre-test collect-unit-coverage-data collect-integration-coverage-data collect-random-coverage-data
+
+collect-unit-coverage-data:
+	cargo llvm-cov nextest -P coverage \
 		$(UNIT_TEST_PACKAGES_STR) \
 		--tests \
 		--no-report
-	cargo llvm-cov nextest -P ci -p tests \
+
+collect-integration-coverage-data:
+	cargo llvm-cov nextest -P coverage -p tests \
 		--test cloud_engine --test cloud_engine_failpoints \
 		--test-threads=4 \
 		--no-report
+
+collect-random-coverage-data:
 	LOG_FILE=$(CURDIR)/random_test.log \
-		cargo llvm-cov test -p tests \
+		cargo llvm-cov nextest -P random -p tests \
 		--test random test_random_all \
 		--no-report
 
