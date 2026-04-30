@@ -4,6 +4,7 @@ use std::{
     collections::HashMap,
     env,
     fmt::Write as _,
+    fs,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -863,6 +864,44 @@ struct PlaygroundTpccCpuProfileReport {
     parquet: PlaygroundParquetEncodeProfile,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct PlaygroundProcessMemory {
+    rss_kib: u64,
+    hwm_kib: u64,
+    size_kib: u64,
+    peak_kib: u64,
+}
+
+fn playground_process_memory() -> PlaygroundProcessMemory {
+    fs::read_to_string("/proc/self/status")
+        .map(|status| playground_process_memory_from_status(&status))
+        .unwrap_or_default()
+}
+
+fn playground_process_memory_from_status(status: &str) -> PlaygroundProcessMemory {
+    let mut memory = PlaygroundProcessMemory::default();
+    for line in status.lines() {
+        if let Some(value) = playground_status_kib(line, "VmRSS:") {
+            memory.rss_kib = value;
+        } else if let Some(value) = playground_status_kib(line, "VmHWM:") {
+            memory.hwm_kib = value;
+        } else if let Some(value) = playground_status_kib(line, "VmSize:") {
+            memory.size_kib = value;
+        } else if let Some(value) = playground_status_kib(line, "VmPeak:") {
+            memory.peak_kib = value;
+        }
+    }
+    memory
+}
+
+fn playground_status_kib(line: &str, label: &str) -> Option<u64> {
+    line.strip_prefix(label)?
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()
+}
+
 fn expected_tpcc_business_table_names() -> std::collections::BTreeSet<String> {
     [
         "warehouse",
@@ -1170,8 +1209,9 @@ fn publish_playground_tpcc_table_with_options(
     ctx.set_publish_progress_observer({
         let table_name = table_name.clone();
         move |timing| {
+            let memory = playground_process_memory();
             eprintln!(
-                "Playground live_chunk table={} elapsed_seconds={:.3} part={} shard={} rows={} parquet_bytes={} scan_decode_seconds={:.3} parquet_encode_seconds={:.3} dfs_write_seconds={:.3}",
+                "Playground live_chunk table={} elapsed_seconds={:.3} part={} shard={} rows={} parquet_bytes={} scan_decode_seconds={:.3} parquet_encode_seconds={:.3} dfs_write_seconds={:.3} rss_kib={} hwm_kib={} vmsize_kib={} vmpeak_kib={}",
                 table_name,
                 started.elapsed().as_secs_f64(),
                 timing.part_index,
@@ -1181,6 +1221,10 @@ fn publish_playground_tpcc_table_with_options(
                 timing.scan_decode_elapsed.as_secs_f64(),
                 timing.parquet_encode_elapsed.as_secs_f64(),
                 timing.dfs_write_elapsed.as_secs_f64(),
+                memory.rss_kib,
+                memory.hwm_kib,
+                memory.size_kib,
+                memory.peak_kib,
             );
         }
     });
@@ -1525,8 +1569,9 @@ fn print_playground_tpcc_table_report(report: &PlaygroundTpccTableExportReport) 
         .iter()
         .map(|timing| timing.dfs_write_elapsed.as_secs_f64())
         .sum::<f64>();
+    let memory = playground_process_memory();
     eprintln!(
-        "Playground table={} shards={} parquet_files={} rows={} parquet_bytes={} max_file_rows={} max_file_bytes={} elapsed_seconds={:.3} timing_chunks={} scan_decode_seconds_sum={:.3} parquet_encode_seconds_sum={:.3} dfs_write_seconds_sum={:.3} metadata={}",
+        "Playground table={} shards={} parquet_files={} rows={} parquet_bytes={} max_file_rows={} max_file_bytes={} elapsed_seconds={:.3} timing_chunks={} scan_decode_seconds_sum={:.3} parquet_encode_seconds_sum={:.3} dfs_write_seconds_sum={:.3} rss_kib={} hwm_kib={} vmsize_kib={} vmpeak_kib={} metadata={}",
         report.table_name,
         report.shard_count,
         report.parquet_files,
@@ -1539,6 +1584,10 @@ fn print_playground_tpcc_table_report(report: &PlaygroundTpccTableExportReport) 
         scan_decode_seconds,
         parquet_encode_seconds,
         dfs_write_seconds,
+        memory.rss_kib,
+        memory.hwm_kib,
+        memory.size_kib,
+        memory.peak_kib,
         report.metadata_location,
     );
     if let Some(setup_elapsed) = report.reused_split_plan_setup_elapsed {
@@ -4552,8 +4601,9 @@ fn Playground_export_real_tpcc300_all_business_tables_to_parquet_with_budget_rep
         .iter()
         .max_by_key(|report| report.elapsed)
         .expect("at least one TPCC table should have a report");
+    let memory = playground_process_memory();
     eprintln!(
-        "Playground tpcc300 all-table parquet export: exported_tables={} target_tables={} rows={} parquet_files={} parquet_bytes={} elapsed_seconds={:.3} budget_seconds={} budget_met={} slowest_table={} slowest_seconds={:.3} warehouse_root={}",
+        "Playground tpcc300 all-table parquet export: exported_tables={} target_tables={} rows={} parquet_files={} parquet_bytes={} elapsed_seconds={:.3} budget_seconds={} budget_met={} slowest_table={} slowest_seconds={:.3} rss_kib={} hwm_kib={} vmsize_kib={} vmpeak_kib={} warehouse_root={}",
         reports.len(),
         target_count,
         total_rows,
@@ -4564,6 +4614,10 @@ fn Playground_export_real_tpcc300_all_business_tables_to_parquet_with_budget_rep
         reports.len() == target_count && total_elapsed <= budget,
         slowest.table_name,
         slowest.elapsed.as_secs_f64(),
+        memory.rss_kib,
+        memory.hwm_kib,
+        memory.size_kib,
+        memory.peak_kib,
         warehouse_root,
     );
 

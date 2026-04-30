@@ -186,3 +186,6 @@ Release-profile playground buckets that decompose `materialize_unattributed_afte
 
 Outer-Only Scan/Decode Profile
 A release-profile playground mode selected by `PACKED_TO_ICEBERG_PLAYGROUND_PROFILE_MODE=outer_only`. It keeps scanner, callback, key, row-value-cut, handle-decode, and whole column-materialize timers, but skips inner row-value lookup/decode/push/materialize sampled detail so the detailed profile's measurement cost can be compared with a lower-instrumentation path.
+
+Playground Process Memory Snapshot
+A Linux `/proc/self/status` sample printed by the real TPCC publish playground. `rss_kib`/`hwm_kib` show current and high-water resident memory; `vmsize_kib`/`vmpeak_kib` show current and high-water virtual address space, which is the limit hit by `ulimit -v`.
