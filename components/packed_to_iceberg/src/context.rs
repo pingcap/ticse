@@ -25,7 +25,7 @@ use crate::{
     PackedExportProgressObserver, PackedExportPublishReport, PackedExportRowKeyRange,
     PackedExportTableSplitPlan, ResolvedExportTable, Result, ResultContext,
     export::{ExportTableResolver, TableRowKeyRange},
-    metadata::{InitialDataFileConcurrencyLimits, ObjectLocation},
+    metadata::{INITIAL_DATA_FILE_ROW_LIMIT, InitialDataFileConcurrencyLimits, ObjectLocation},
 };
 /// The export-facing offline snapshot context built directly from one packed
 /// backup.
@@ -42,6 +42,7 @@ pub struct PackedExportContext {
     last_publish_report: Option<PackedExportPublishReport>,
     publish_progress_observer: Option<Arc<PackedExportProgressObserver>>,
     publish_row_key_split_target_rows: Option<usize>,
+    initial_data_file_row_limit: usize,
     initial_data_file_concurrency_limits: InitialDataFileConcurrencyLimits,
 }
 
@@ -202,6 +203,7 @@ impl PackedExportContext {
             last_publish_report: None,
             publish_progress_observer: None,
             publish_row_key_split_target_rows: None,
+            initial_data_file_row_limit: INITIAL_DATA_FILE_ROW_LIMIT,
             initial_data_file_concurrency_limits: InitialDataFileConcurrencyLimits::defaults(),
         }
     }
@@ -275,8 +277,36 @@ impl PackedExportContext {
         self.publish_row_key_split_target_rows
     }
 
+    pub(crate) fn initial_data_file_row_limit(&self) -> usize {
+        self.initial_data_file_row_limit
+    }
+
     pub(crate) fn initial_data_file_concurrency_limits(&self) -> InitialDataFileConcurrencyLimits {
         self.initial_data_file_concurrency_limits
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_playground_initial_data_file_row_limit(
+        &mut self,
+        row_limit: usize,
+    ) -> Result<()> {
+        if row_limit == 0 {
+            return Err(ErrorKind::RawMessage(
+                "playground publish max file rows must be positive".to_string(),
+            )
+            .into());
+        }
+        if row_limit > INITIAL_DATA_FILE_ROW_LIMIT {
+            return Err(ErrorKind::RawMessage(
+                format_args!(
+                    "playground publish max file rows {row_limit} exceeds default {INITIAL_DATA_FILE_ROW_LIMIT}"
+                )
+                .to_string(),
+            )
+            .into());
+        }
+        self.initial_data_file_row_limit = row_limit;
+        Ok(())
     }
 
     #[cfg(test)]
@@ -328,6 +358,7 @@ impl PackedExportContext {
             last_publish_report: None,
             publish_progress_observer: None,
             publish_row_key_split_target_rows: None,
+            initial_data_file_row_limit: INITIAL_DATA_FILE_ROW_LIMIT,
             initial_data_file_concurrency_limits: InitialDataFileConcurrencyLimits::defaults(),
         }
     }

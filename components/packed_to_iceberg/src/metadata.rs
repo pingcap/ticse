@@ -621,12 +621,14 @@ impl InitialDataFileScanQueue {
         table: ResolvedExportTable,
         schema_batch: IcebergColumnBatch,
         scan_tasks: Vec<InitialShardScanTask>,
+        row_limit: usize,
         max_parallel_scans: usize,
     ) -> Self {
         assert!(
             max_parallel_scans > 0,
             "parallel scan limit must be positive"
         );
+        assert!(row_limit > 0, "row chunk limit must be positive");
         let worker_count = max_parallel_scans.min(scan_tasks.len());
         let task_queue = Arc::new(InitialShardScanTaskQueue::new(scan_tasks));
         let (sender, receiver) = mpsc::channel(1);
@@ -639,7 +641,14 @@ impl InitialDataFileScanQueue {
             let sender = sender.clone();
             join_set.spawn(async move {
                 tokio::task::spawn_blocking(move || {
-                    scan_initial_shard_worker(scanner, table, schema_batch, task_queue, sender)
+                    scan_initial_shard_worker(
+                        scanner,
+                        table,
+                        schema_batch,
+                        task_queue,
+                        sender,
+                        row_limit,
+                    )
                 })
                 .await
                 .map_err(initial_data_file_scan_join_error)?
@@ -918,6 +927,7 @@ fn scan_initial_shard_worker(
     schema_batch: IcebergColumnBatch,
     task_queue: Arc<InitialShardScanTaskQueue>,
     sender: mpsc::Sender<Result<InitialScannedShardBatch>>,
+    row_limit: usize,
 ) -> Result<()> {
     while let Some(shard) = task_queue.pop()? {
         match scan_initial_shard_range(
@@ -927,6 +937,7 @@ fn scan_initial_shard_worker(
             &shard.range,
             shard.shard_idx,
             &sender,
+            row_limit,
         ) {
             Ok(true) => {}
             Ok(false) => return Ok(()),
@@ -946,8 +957,10 @@ fn scan_initial_shard_range(
     range: &TableRowKeyRange,
     shard_idx: usize,
     sender: &mpsc::Sender<Result<InitialScannedShardBatch>>,
+    row_limit: usize,
 ) -> Result<bool> {
-    InitialShardScanStream::new(table, schema_batch, shard_idx, sender)?.scan_range(scanner, range)
+    InitialShardScanStream::new(table, schema_batch, shard_idx, sender, row_limit)?
+        .scan_range(scanner, range)
 }
 
 /// Stateful row-chunk builder for one shard-aligned scanner pass.
@@ -962,6 +975,7 @@ struct InitialShardScanStream<'a> {
     sender: &'a mpsc::Sender<Result<InitialScannedShardBatch>>,
     columns: ExportColumns,
     row_count: usize,
+    row_limit: usize,
     chunk_started: Instant,
     scan_error: Option<crate::Error>,
     receiver_open: bool,
@@ -973,9 +987,11 @@ impl<'a> InitialShardScanStream<'a> {
         schema_batch: &'a IcebergColumnBatch,
         shard_idx: usize,
         sender: &'a mpsc::Sender<Result<InitialScannedShardBatch>>,
+        row_limit: usize,
     ) -> Result<Self> {
+        assert!(row_limit > 0, "row chunk limit must be positive");
         let row_schema = ExportRowSchema::new(&table.table_info)?;
-        let columns = new_initial_data_file_columns(&row_schema);
+        let columns = new_initial_data_file_columns(&row_schema, row_limit);
         Ok(Self {
             table,
             schema_batch,
@@ -984,6 +1000,7 @@ impl<'a> InitialShardScanStream<'a> {
             shard_idx,
             sender,
             row_count: 0,
+            row_limit,
             chunk_started: Instant::now(),
             scan_error: None,
             receiver_open: true,
@@ -1014,7 +1031,7 @@ impl<'a> InitialShardScanStream<'a> {
             return false;
         }
         self.row_count += 1;
-        if self.row_count < INITIAL_DATA_FILE_ROW_LIMIT {
+        if self.row_count < self.row_limit {
             return true;
         }
         match self.flush(self.chunk_started.elapsed()) {
@@ -1040,7 +1057,7 @@ impl<'a> InitialShardScanStream<'a> {
     fn flush(&mut self, scan_decode_elapsed: Duration) -> Result<bool> {
         let chunk_columns = mem::replace(
             &mut self.columns,
-            new_initial_data_file_columns(self.row_decoder.schema()),
+            new_initial_data_file_columns(self.row_decoder.schema(), self.row_limit),
         );
         self.row_count = 0;
         let scanned = build_scanned_initial_data_batch_from_columns(
@@ -1064,8 +1081,8 @@ impl<'a> InitialShardScanStream<'a> {
     }
 }
 
-fn new_initial_data_file_columns(row_schema: &ExportRowSchema) -> ExportColumns {
-    ExportColumns::from_schema_with_capacity(row_schema, INITIAL_DATA_FILE_ROW_LIMIT.min(16_384))
+fn new_initial_data_file_columns(row_schema: &ExportRowSchema, row_limit: usize) -> ExportColumns {
+    ExportColumns::from_schema_with_capacity(row_schema, row_limit.min(16_384))
 }
 
 struct InitialDataFileWriteQueue {
@@ -1488,6 +1505,7 @@ impl PackedExportContext {
             table.clone(),
             schema_batch.clone(),
             tasks,
+            self.initial_data_file_row_limit(),
             concurrency.max_parallel_scans,
         );
         let mut writes = InitialDataFileWriteQueue::new(
@@ -1690,7 +1708,7 @@ impl PackedExportContext {
     ) -> Result<Option<ScannedInitialDataBatch>> {
         let scan_started = Instant::now();
         let chunk = self
-            .scan_table_column_chunk_in_range(table, range, INITIAL_DATA_FILE_ROW_LIMIT)
+            .scan_table_column_chunk_in_range(table, range, self.initial_data_file_row_limit())
             .await?;
         build_scanned_initial_data_batch(table, schema_batch, chunk, scan_started.elapsed())
     }

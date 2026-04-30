@@ -782,6 +782,7 @@ struct PlaygroundTpccTableExportReport {
     reused_split_plan_setup_elapsed: Option<Duration>,
     byte_split_publish: Option<PlaygroundByteSplitPublishPlan>,
     publish_concurrency: Option<PlaygroundPublishConcurrencyLimits>,
+    publish_max_file_rows: Option<usize>,
 }
 
 #[derive(Clone, Debug)]
@@ -803,6 +804,7 @@ struct PlaygroundTpccPublishOptions {
     reuse_split_plan_target_rows: Option<usize>,
     byte_ranges_per_shard: Option<usize>,
     publish_concurrency: Option<PlaygroundPublishConcurrencyLimits>,
+    publish_max_file_rows: Option<usize>,
 }
 
 impl PlaygroundTpccPublishOptions {
@@ -812,6 +814,7 @@ impl PlaygroundTpccPublishOptions {
             reuse_split_plan_target_rows: playground_reuse_split_plan_target_rows(),
             byte_ranges_per_shard: playground_publish_byte_ranges_per_shard(),
             publish_concurrency: playground_publish_concurrency_limits(),
+            publish_max_file_rows: playground_publish_max_file_rows(),
         }
     }
 
@@ -957,6 +960,12 @@ fn playground_publish_byte_ranges_per_shard() -> Option<usize> {
         .map(|value| value.parse::<usize>().unwrap())
 }
 
+fn playground_publish_max_file_rows() -> Option<usize> {
+    env::var("PACKED_TO_ICEBERG_PLAYGROUND_PUBLISH_MAX_FILE_ROWS")
+        .ok()
+        .map(|value| value.parse::<usize>().unwrap())
+}
+
 fn playground_profile_row_limit() -> usize {
     env::var("PACKED_TO_ICEBERG_PLAYGROUND_PROFILE_ROW_LIMIT")
         .ok()
@@ -988,6 +997,24 @@ fn playground_publish_concurrency_limits() -> Option<PlaygroundPublishConcurrenc
         max_parallel_writes: max_parallel_writes
             .unwrap_or(crate::metadata::INITIAL_DATA_FILE_WRITE_CONCURRENCY),
     })
+}
+
+fn configure_playground_publish_max_file_rows(
+    ctx: &mut PackedExportContext,
+    table_name: &str,
+    max_file_rows: Option<usize>,
+) {
+    let row_limit = max_file_rows.unwrap_or(crate::metadata::INITIAL_DATA_FILE_ROW_LIMIT);
+    ctx.set_playground_initial_data_file_row_limit(row_limit)
+        .unwrap();
+    if let Some(max_file_rows) = max_file_rows {
+        eprintln!(
+            "Playground publish_max_file_rows table={} max_file_rows={} default_max_file_rows={}",
+            table_name,
+            max_file_rows,
+            crate::metadata::INITIAL_DATA_FILE_ROW_LIMIT,
+        );
+    }
 }
 
 fn configure_playground_publish_concurrency(
@@ -1184,6 +1211,7 @@ fn publish_playground_tpcc_table_with_options(
     let range = TableRowKeyRange::new(ctx.keyspace_id(), table.table_info.id);
     let shard_count = ctx.shard_count(&range);
     let table_name = format!("{}.{}", table.database_name, table.table_info.name.o);
+    configure_playground_publish_max_file_rows(ctx, &table_name, options.publish_max_file_rows);
     configure_playground_publish_concurrency(
         ctx,
         &table_name,
@@ -1259,6 +1287,7 @@ fn publish_playground_tpcc_table_with_options(
         reused_split_plan_setup_elapsed,
         byte_split_publish,
         publish_concurrency: options.publish_concurrency.clone(),
+        publish_max_file_rows: options.publish_max_file_rows,
     }
 }
 
@@ -1612,6 +1641,12 @@ fn print_playground_tpcc_table_report(report: &PlaygroundTpccTableExportReport) 
         eprintln!(
             "Playground publish_concurrency_result table={} scan_workers={} write_workers={}",
             report.table_name, concurrency.max_parallel_scans, concurrency.max_parallel_writes,
+        );
+    }
+    if let Some(max_file_rows) = report.publish_max_file_rows {
+        eprintln!(
+            "Playground publish_max_file_rows_result table={} max_file_rows={}",
+            report.table_name, max_file_rows,
         );
     }
     if let Some(plan) = &report.row_key_split_plan {
@@ -2973,6 +3008,36 @@ fn playground_plan_table_row_key_splits_from_snapshot() {
     assert_eq!(
         reused_report.row_key_split_plan.as_ref().unwrap().elapsed,
         Duration::ZERO
+    );
+}
+
+#[test]
+fn playground_publish_max_file_rows_caps_snapshot_chunks() {
+    let mut fixture = SnapshotOrdersFixture::with_order_rows(
+        &[
+            (1, b"alice".as_ref()),
+            (2, b"bob".as_ref()),
+            (3, b"carol".as_ref()),
+        ],
+        false,
+    );
+    fixture
+        .ctx
+        .set_playground_initial_data_file_row_limit(2)
+        .unwrap();
+
+    let facts = fixture.publish_orders_under("warehouse/max-file-rows");
+    let published = StoredPublishedIcebergTable::load(fixture.object_dfs.as_ref(), facts);
+    let publish_report = fixture.ctx.last_publish_report().unwrap();
+
+    published.assert_manifest_record_counts(&[2, 1]);
+    assert_eq!(
+        publish_report
+            .data_files
+            .iter()
+            .map(|timing| timing.row_count)
+            .collect::<Vec<_>>(),
+        vec![2, 1]
     );
 }
 

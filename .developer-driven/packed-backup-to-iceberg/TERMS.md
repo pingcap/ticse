@@ -189,3 +189,6 @@ A release-profile playground mode selected by `PACKED_TO_ICEBERG_PLAYGROUND_PROF
 
 Playground Process Memory Snapshot
 A Linux `/proc/self/status` sample printed by the real TPCC publish playground. `rss_kib`/`hwm_kib` show current and high-water resident memory; `vmsize_kib`/`vmpeak_kib` show current and high-water virtual address space, which is the limit hit by `ulimit -v`.
+
+Playground Publish Max File Rows
+Test-only publish knob `PACKED_TO_ICEBERG_PLAYGROUND_PUBLISH_MAX_FILE_ROWS`. It lowers the maximum row count in each streamed Parquet data file below the production default, so wide rows occupy less in-flight column and Parquet memory during real TPCC playground runs.
