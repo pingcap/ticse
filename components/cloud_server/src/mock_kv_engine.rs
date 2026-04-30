@@ -134,6 +134,7 @@ impl TestKvEngine {
     fn from_test_engine(
         (engine, sender): (TestEngine, tikv_util::mpsc::Sender<ApplyTask>),
     ) -> EngineResult<Self> {
+        let kvengine = engine.engine.clone();
         let worker = Worker::new("engine-test-kvengine");
         let applier = Arc::new(Mutex::new(TestApplier::new(engine.clone())));
         let runner = Runner {
@@ -146,16 +147,8 @@ impl TestKvEngine {
             worker,
             test_engine: Some(engine),
         }));
-        let engine = extras
-            .lock()
-            .unwrap()
-            .test_engine
-            .as_ref()
-            .unwrap()
-            .engine
-            .clone();
         Ok(Self {
-            engine,
+            engine: kvengine,
             applier,
             sched,
             extras,
