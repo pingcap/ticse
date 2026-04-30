@@ -26,6 +26,8 @@ pub enum Error {
     RfEngineError(#[from] rfengine::Error),
     #[error("store timeout {0}")]
     StoreTimeout(String),
+    #[error("pd timeout {0}")]
+    PdTimeout(String),
     #[error(transparent)]
     TiCdcError(#[from] TiCdcError),
     #[error("request TiCDC timeout")]
@@ -47,6 +49,10 @@ pub enum Error {
     ShardLoadTimeout { region_id: u64 },
     #[error("update stores errors: {0:?}")]
     UpdateStores(Vec<Error>),
+    #[error("unsafe recover clear not found: {0}")]
+    UnsafeRecoverClearNotFound(String),
+    #[error("unsafe recover clear rejected: {0}")]
+    UnsafeRecoverClearRejected(String),
     #[error("stopped: {0}")]
     Stopped(String /* cause */),
     #[error("other error {0}")]

@@ -11,7 +11,6 @@ use std::{
 
 use anyhow::{self, bail};
 use bytes::Bytes;
-use cloud_encryption::KeyspaceEncryptionConfig;
 use futures::executor::block_on;
 use hyper::Method;
 use kvengine::{
@@ -47,7 +46,10 @@ use test_cloud_server::{
 use test_pd_client::PdWrapper;
 use tikv_util::{config::ReadableDuration, info, time::Instant, warn};
 
-use crate::{alloc_node_id_vec, generate_keyspace_key, i_to_tidb_key, i_to_val, i_to_val_opt};
+use crate::{
+    TestEncryptionMode, alloc_node_id_vec, generate_keyspace_key, i_to_tidb_key, i_to_val,
+    i_to_val_opt,
+};
 
 const NODES_COUNT: usize = 3;
 const KEYSPACE_ID: u32 = 10;
@@ -413,18 +415,33 @@ fn test_txn_file_pessimistic_commit_cleans_in_memory_locks() {
 }
 
 #[rstest]
-#[case::file_based_large(10, TxnWriteMethod::FileBased, false, false)]
-#[case::file_based_large_encrypted(10, TxnWriteMethod::FileBased, true, false)]
-#[case::file_based_large(10, TxnWriteMethod::FileBased, false, true)]
-#[case::file_based_large_encrypted(10, TxnWriteMethod::FileBased, true, true)]
-#[case::file_based_small(1, TxnWriteMethod::FileBased, false, false)]
-#[case::normal_small(1, TxnWriteMethod::Normal, false, false)]
-#[case::file_based_small(1, TxnWriteMethod::FileBased, false, true)]
-#[case::normal_small(1, TxnWriteMethod::Normal, false, true)]
+#[case::file_based_large(10, TxnWriteMethod::FileBased, TestEncryptionMode::Disabled, false)]
+#[case::file_based_large_legacy(10, TxnWriteMethod::FileBased, TestEncryptionMode::Legacy, false)]
+#[case::file_based_large_metadata(
+    10,
+    TxnWriteMethod::FileBased,
+    TestEncryptionMode::Metadata,
+    false
+)]
+#[case::file_based_large_legacy_pessimistic(
+    10,
+    TxnWriteMethod::FileBased,
+    TestEncryptionMode::Legacy,
+    true
+)]
+#[case::file_based_small(1, TxnWriteMethod::FileBased, TestEncryptionMode::Disabled, false)]
+#[case::normal_small(1, TxnWriteMethod::Normal, TestEncryptionMode::Disabled, false)]
+#[case::file_based_small_pessimistic(
+    1,
+    TxnWriteMethod::FileBased,
+    TestEncryptionMode::Disabled,
+    true
+)]
+#[case::normal_small_pessimistic(1, TxnWriteMethod::Normal, TestEncryptionMode::Disabled, true)]
 fn test_txn_file_basic(
     #[case] size_factor: usize,
     #[case] write_method: TxnWriteMethod,
-    #[case] enable_encryption: bool,
+    #[case] encryption_mode: TestEncryptionMode,
     #[case] is_pessimistic: bool,
 ) {
     let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test");
@@ -434,7 +451,7 @@ fn test_txn_file_basic(
     let cluster_id = pd_wrapper.client().get_cluster_id().unwrap();
     info!("test_txn_file_basic";
         "size_factor" => size_factor,
-        "enable_encryption" => enable_encryption,
+        "encryption_mode" => ?encryption_mode,
         "write_method" => ?write_method,
         "cluster_id" => cluster_id,
         "is_pessimistic" => is_pessimistic,
@@ -476,11 +493,10 @@ fn test_txn_file_basic(
     let rt = tokio::runtime::Runtime::new().unwrap();
     let _enter = rt.enter();
 
-    if enable_encryption {
-        let cfg = KeyspaceEncryptionConfig { enabled: true };
+    if encryption_mode.is_enabled() {
         cluster
             .get_pd_client()
-            .set_keyspace_encryption(KEYSPACE_ID, cfg)
+            .set_keyspace_encryption(KEYSPACE_ID, encryption_mode.keyspace_encryption_config())
             .unwrap();
     }
 

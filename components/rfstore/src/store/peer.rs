@@ -17,8 +17,8 @@ use crossbeam::atomic::AtomicCell;
 use error_code::ErrorCodeExt;
 use fail::fail_point;
 use kvengine::{
-    ENCRYPTION_KEY, FilePrepareType, LARGE_NUM_COLUMNAR_TABLES_IN_SHARD, STORAGE_CLASS_KEY,
-    ShardMeta, get_shard_property,
+    ENCRYPTION_KEY, ENCRYPTION_META_KEY, FilePrepareType, LARGE_NUM_COLUMNAR_TABLES_IN_SHARD,
+    STORAGE_CLASS_KEY, ShardMeta, encryption_key_from_shard_properties,
     metrics::ENGINE_DUPLICATED_CHANGE_SET_COUNTER,
     set_shard_property,
     table::InnerKey,
@@ -69,6 +69,7 @@ use tikv_util::{
     worker::Scheduler,
 };
 use time::Timespec;
+use trace_event::types::TraceContext;
 use tracker::GLOBAL_TRACKERS;
 use txn_types::Key;
 use uuid::Uuid;
@@ -83,6 +84,7 @@ use crate::{
 const SHRINK_CACHE_CAPACITY: usize = 64;
 const MAX_COMMITTED_SIZE_PER_READY: u64 = 16 * 1024 * 1024;
 pub(crate) const SPLIT_FLAG_ENCRYPTION_KEYS: u64 = 0x01;
+pub(crate) const SPLIT_FLAG_ENCRYPTION_METAS: u64 = 0x02;
 pub(crate) const PENDING_CONF_CHANGE_ERR_MSG: &str = "pending conf change";
 const REGION_READ_PROGRESS_CAP: usize = 128;
 
@@ -2536,9 +2538,11 @@ impl PreprocessRef<'_> {
                 ctx.add_remove_dependent(parent_id, self.region_id());
             }
         }
+
+        let encryption_key = self.encryption_key.clone();
         ctx.apply_msgs.msgs.push(ApplyMsg::PrepareChangeSet {
             cs,
-            encryption_key: self.encryption_key.clone(),
+            encryption_key,
             reload_snap,
             prepare_type,
         });
@@ -2582,9 +2586,11 @@ impl PreprocessRef<'_> {
         // Peer's encryption_key should be updated when branching with encryption
         // enabled.
         if let Some(en) = ctx.kv() {
-            let master_key = en.get_master_key();
-            let encryption_key = get_shard_property(ENCRYPTION_KEY, snap.get_properties())
-                .map(|v| master_key.decrypt_encryption_key(&v).unwrap());
+            let encryption_key = encryption_key_from_shard_properties(
+                snap.get_properties(),
+                en.get_encryption_key_manager(),
+                &en.get_master_key(),
+            );
             *self.encryption_key = encryption_key;
         }
 
@@ -2679,6 +2685,7 @@ impl PreprocessRef<'_> {
             entry.term,
             req.get_header(),
             shard_meta.get_property(ENCRYPTION_KEY),
+            shard_meta.get_property(ENCRYPTION_META_KEY),
             &properties_helper,
         );
         info!("{} preprocess_pending_splits, split: {:?}", tag, split);
@@ -2781,11 +2788,20 @@ impl PreprocessRef<'_> {
         // Update peer's encryption_key when split a whole keyspace with encryption
         // enabled.
         if let Some(en) = ctx.kv() {
-            let master_key = en.get_master_key();
-            let encryption_key = new_meta
-                .get_property(ENCRYPTION_KEY)
-                .map(|v| master_key.decrypt_encryption_key(&v).unwrap());
+            let encryption_key = encryption_key_from_shard_properties(
+                &new_meta.get_properties_pb(),
+                en.get_encryption_key_manager(),
+                &en.get_master_key(),
+            );
             *self.encryption_key = encryption_key;
+        }
+        let region_id = self.region_id();
+        if let Some(k) = self.encryption_key {
+            info!(
+                "[CMEK] PreprocessRef::update_meta_on_version_change region {} encryption key id {:?}",
+                region_id,
+                k.get_key_id()
+            );
         }
     }
 
@@ -3203,7 +3219,8 @@ impl Peer {
                 let (mut req, cb, _) = read.take_cmds().pop().unwrap();
                 assert_eq!(req.requests.len(), 1);
                 req.requests[0].set_read_index(*read_index);
-                let read_cmd = RaftCommand::new(req, cb);
+                // TODO: Pass a proper trace context here.
+                let read_cmd = RaftCommand::new(req, TraceContext::default(), cb);
                 info!(
                     "re-propose read index request because the response is lost";
                     "tag" => self.tag(),
@@ -3418,6 +3435,7 @@ impl Peer {
     pub fn propose(
         &mut self,
         ctx: &mut RaftContext,
+        trace_ctx: TraceContext,
         mut cb: Callback,
         req: RaftCmdRequest,
         mut err_resp: RaftCmdResponse,
@@ -3487,6 +3505,7 @@ impl Peer {
                     index: idx,
                     term: self.term(),
                     cb,
+                    trace_ctx,
                     propose_time: None,
                     must_pass_epoch_check: has_applied_to_current_term,
                 };
@@ -3914,6 +3933,8 @@ impl Peer {
                     index,
                     term: self.term(),
                     cb: Callback::None,
+                    // TODO: Pass a proper trace context here.
+                    trace_ctx: TraceContext::default(),
                     propose_time: Some(now),
                     must_pass_epoch_check: false,
                 };

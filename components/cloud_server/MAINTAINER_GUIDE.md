@@ -560,6 +560,10 @@ Key cases (conceptual).
 - Commit stores key + commit_ts and applies the value on apply.
 - OnePc handles put, del, and lock in a single log entry.
 - Rollback and CheckTxnStatus encode rollback semantics compactly.
+- ResolveLock may contain Commit and Rollback sub-entries in one log. This
+  mixed shape is triggered by kv_commit batches that also need stale
+  pessimistic-lock cleanup, and intentionally reuses the existing persisted
+  format to avoid introducing a new raft-log format during rolling upgrades.
 
 Why this is complex.
 - The same set of Modify operations can represent different txn stages.
@@ -1113,7 +1117,8 @@ Where metrics come from.
 - server.rs records gRPC thread load and memory usage.
 - raftkv.rs records async write and snapshot metrics.
 - raft_client.rs records flush and error counters.
-- status_server/metrics.rs records HTTP endpoint latency.
+- status_server/metrics.rs records HTTP endpoint latency and snapshot-cache
+  validation, lock-check, build, and payload metrics for `/kvengine/snapshot`.
 
 Startup info metrics.
 - SERVER_INFO_GAUGE_VEC records build version and startup timestamp.
