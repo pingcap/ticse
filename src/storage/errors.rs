@@ -9,8 +9,10 @@ use std::{
     sync::Arc,
 };
 
+#[cfg(feature = "api-v3-only")]
+use api_version::ActiveLayout;
 use error_code::{self, ErrorCode, ErrorCodeExt};
-use kvproto::{errorpb, kvrpcpb, kvrpcpb::ApiVersion};
+use kvproto::{deadlock, errorpb, kvrpcpb, kvrpcpb::ApiVersion};
 use thiserror::Error;
 use tikv_util::deadline::{DeadlineError, set_deadline_exceeded_busy_error};
 use txn_types::{KvPair, TimeStamp};
@@ -330,7 +332,136 @@ pub fn extract_committed(err: &Error) -> Option<TimeStamp> {
     }
 }
 
+#[cfg(feature = "api-v3-only")]
+fn strip_v3_txn_prefix_with_expected_prefix(key: &mut Vec<u8>, expected_prefix: Option<&[u8]>) {
+    let should_strip = if let Some(prefix) = expected_prefix {
+        key.starts_with(prefix)
+    } else {
+        ActiveLayout::parse_keyspace_identity(key)
+            .map(|identity| {
+                identity.namespace_id().get() != 0 && !identity.keyspace_id().is_default()
+            })
+            .unwrap_or(false)
+    };
+    if should_strip {
+        key.drain(..ActiveLayout::PREFIX_LEN);
+    }
+}
+
+#[cfg(not(feature = "api-v3-only"))]
+#[allow(clippy::ptr_arg)]
+fn strip_v3_txn_prefix_with_expected_prefix(_key: &mut Vec<u8>, _expected_prefix: Option<&[u8]>) {}
+
+fn normalize_lock_info_keys(lock_info: &mut kvrpcpb::LockInfo, expected_prefix: Option<&[u8]>) {
+    strip_v3_txn_prefix_with_expected_prefix(lock_info.mut_key(), expected_prefix);
+    strip_v3_txn_prefix_with_expected_prefix(lock_info.mut_primary_lock(), expected_prefix);
+    for secondary in lock_info.mut_secondaries().iter_mut() {
+        strip_v3_txn_prefix_with_expected_prefix(secondary, expected_prefix);
+    }
+}
+
+pub fn normalize_lock_infos_for_api_v3(lock_infos: &mut [kvrpcpb::LockInfo]) {
+    normalize_lock_infos_for_api_v3_with_prefix(lock_infos, None)
+}
+
+pub fn normalize_lock_infos_for_api_v3_with_prefix(
+    lock_infos: &mut [kvrpcpb::LockInfo],
+    expected_prefix: Option<&[u8]>,
+) {
+    for lock_info in lock_infos {
+        normalize_lock_info_keys(lock_info, expected_prefix);
+    }
+}
+
+pub fn normalize_txn_key_for_api_v3(key: &mut Vec<u8>) {
+    normalize_txn_key_for_api_v3_with_prefix(key, None)
+}
+
+pub fn normalize_txn_key_for_api_v3_with_prefix(key: &mut Vec<u8>, expected_prefix: Option<&[u8]>) {
+    strip_v3_txn_prefix_with_expected_prefix(key, expected_prefix);
+}
+
+pub fn normalize_mvcc_info_for_api_v3(info: &mut kvrpcpb::MvccInfo) {
+    normalize_mvcc_info_for_api_v3_with_prefix(info, None)
+}
+
+pub fn normalize_mvcc_info_for_api_v3_with_prefix(
+    info: &mut kvrpcpb::MvccInfo,
+    expected_prefix: Option<&[u8]>,
+) {
+    if info.has_lock() {
+        let lock = info.mut_lock();
+        strip_v3_txn_prefix_with_expected_prefix(lock.mut_primary(), expected_prefix);
+        for secondary in lock.mut_secondaries().iter_mut() {
+            strip_v3_txn_prefix_with_expected_prefix(secondary, expected_prefix);
+        }
+    }
+}
+
+fn normalize_wait_for_entry_keys(
+    entry: &mut deadlock::WaitForEntry,
+    expected_prefix: Option<&[u8]>,
+) {
+    strip_v3_txn_prefix_with_expected_prefix(entry.mut_key(), expected_prefix);
+}
+
+fn normalize_key_error_keys(key_error: &mut kvrpcpb::KeyError, expected_prefix: Option<&[u8]>) {
+    if key_error.has_locked() {
+        normalize_lock_info_keys(key_error.mut_locked(), expected_prefix);
+    }
+    if key_error.has_conflict() {
+        let conflict = key_error.mut_conflict();
+        strip_v3_txn_prefix_with_expected_prefix(conflict.mut_key(), expected_prefix);
+        strip_v3_txn_prefix_with_expected_prefix(conflict.mut_primary(), expected_prefix);
+    }
+    if key_error.has_already_exist() {
+        strip_v3_txn_prefix_with_expected_prefix(
+            key_error.mut_already_exist().mut_key(),
+            expected_prefix,
+        );
+    }
+    if key_error.has_deadlock() {
+        let deadlock = key_error.mut_deadlock();
+        strip_v3_txn_prefix_with_expected_prefix(deadlock.mut_lock_key(), expected_prefix);
+        strip_v3_txn_prefix_with_expected_prefix(deadlock.mut_deadlock_key(), expected_prefix);
+        for entry in deadlock.mut_wait_chain().iter_mut() {
+            normalize_wait_for_entry_keys(entry, expected_prefix);
+        }
+    }
+    if key_error.has_commit_ts_expired() {
+        strip_v3_txn_prefix_with_expected_prefix(
+            key_error.mut_commit_ts_expired().mut_key(),
+            expected_prefix,
+        );
+    }
+    if key_error.has_txn_not_found() {
+        strip_v3_txn_prefix_with_expected_prefix(
+            key_error.mut_txn_not_found().mut_primary_key(),
+            expected_prefix,
+        );
+    }
+    if key_error.has_assertion_failed() {
+        strip_v3_txn_prefix_with_expected_prefix(
+            key_error.mut_assertion_failed().mut_key(),
+            expected_prefix,
+        );
+    }
+    if key_error.has_primary_mismatch() {
+        normalize_lock_info_keys(
+            key_error.mut_primary_mismatch().mut_lock_info(),
+            expected_prefix,
+        );
+    }
+}
+
 pub fn extract_key_error(err: &Error) -> kvrpcpb::KeyError {
+    extract_key_error_with_prefix(err, None)
+}
+
+pub fn extract_key_error_with_prefix(
+    err: &Error,
+    expected_prefix: Option<&[u8]>,
+) -> kvrpcpb::KeyError {
     let mut key_error = kvrpcpb::KeyError::default();
     match err {
         Error(box ErrorInner::Txn(TxnError(box TxnErrorInner::Mvcc(MvccError(
@@ -454,24 +585,40 @@ pub fn extract_key_error(err: &Error) -> kvrpcpb::KeyError {
             key_error.set_abort(format!("{:?}", err));
         }
     }
+    normalize_key_error_keys(&mut key_error, expected_prefix);
     key_error
 }
 
 pub fn extract_kv_pairs(res: Result<Vec<Result<KvPair>>>) -> Vec<kvrpcpb::KvPair> {
+    extract_kv_pairs_with_prefix(res, None)
+}
+
+pub fn extract_kv_pairs_with_prefix(
+    res: Result<Vec<Result<KvPair>>>,
+    expected_prefix: Option<&[u8]>,
+) -> Vec<kvrpcpb::KvPair> {
     match res {
-        Ok(res) => map_kv_pairs(res),
+        Ok(res) => map_kv_pairs_with_prefix(res, expected_prefix),
         Err(e) => {
             let mut pair = kvrpcpb::KvPair::default();
-            pair.set_error(extract_key_error(&e));
+            pair.set_error(extract_key_error_with_prefix(&e, expected_prefix));
             vec![pair]
         }
     }
 }
 
 pub fn map_kv_pairs(r: Vec<Result<KvPair>>) -> Vec<kvrpcpb::KvPair> {
+    map_kv_pairs_with_prefix(r, None)
+}
+
+pub fn map_kv_pairs_with_prefix(
+    r: Vec<Result<KvPair>>,
+    expected_prefix: Option<&[u8]>,
+) -> Vec<kvrpcpb::KvPair> {
     r.into_iter()
         .map(|r| match r {
-            Ok((key, value)) => {
+            Ok((mut key, value)) => {
+                normalize_txn_key_for_api_v3_with_prefix(&mut key, expected_prefix);
                 let mut pair = kvrpcpb::KvPair::default();
                 pair.set_key(key);
                 pair.set_value(value);
@@ -479,7 +626,7 @@ pub fn map_kv_pairs(r: Vec<Result<KvPair>>) -> Vec<kvrpcpb::KvPair> {
             }
             Err(e) => {
                 let mut pair = kvrpcpb::KvPair::default();
-                pair.set_error(extract_key_error(&e));
+                pair.set_error(extract_key_error_with_prefix(&e, expected_prefix));
                 pair
             }
         })
@@ -487,15 +634,22 @@ pub fn map_kv_pairs(r: Vec<Result<KvPair>>) -> Vec<kvrpcpb::KvPair> {
 }
 
 pub fn extract_key_errors(res: Result<Vec<Result<()>>>) -> Vec<kvrpcpb::KeyError> {
+    extract_key_errors_with_prefix(res, None)
+}
+
+pub fn extract_key_errors_with_prefix(
+    res: Result<Vec<Result<()>>>,
+    expected_prefix: Option<&[u8]>,
+) -> Vec<kvrpcpb::KeyError> {
     match res {
         Ok(res) => res
             .into_iter()
             .filter_map(|x| match x {
-                Err(e) => Some(extract_key_error(&e)),
+                Err(e) => Some(extract_key_error_with_prefix(&e, expected_prefix)),
                 Ok(_) => None,
             })
             .collect(),
-        Err(e) => vec![extract_key_error(&e)],
+        Err(e) => vec![extract_key_error_with_prefix(&e, expected_prefix)],
     }
 }
 
@@ -539,6 +693,143 @@ mod test {
     use kvproto::kvrpcpb::WriteConflictReason;
 
     use super::*;
+
+    #[cfg(feature = "api-v3-only")]
+    fn prefixed_v3_key(user_key: &[u8]) -> Vec<u8> {
+        use api_version::{KeyspaceId, KeyspaceIdentity, NamespaceId};
+
+        let identity = KeyspaceIdentity::new(NamespaceId::new(1), KeyspaceId::new(7).unwrap());
+        let mut key = ActiveLayout::txn_keyspace_prefix(identity);
+        key.extend_from_slice(user_key);
+        key
+    }
+
+    #[cfg(feature = "api-v3-only")]
+    #[test]
+    fn test_normalize_key_error_keys_strips_v3_txn_prefix() {
+        let mut key_error = kvrpcpb::KeyError::default();
+
+        let mut locked = kvrpcpb::LockInfo::default();
+        locked.set_key(prefixed_v3_key(b"lock"));
+        locked.set_primary_lock(prefixed_v3_key(b"primary"));
+        locked.mut_secondaries().push(prefixed_v3_key(b"secondary"));
+        key_error.set_locked(locked);
+
+        let mut conflict = kvrpcpb::WriteConflict::default();
+        conflict.set_key(prefixed_v3_key(b"conflict"));
+        conflict.set_primary(prefixed_v3_key(b"conflict-primary"));
+        key_error.set_conflict(conflict);
+
+        let mut deadlock = kvrpcpb::Deadlock::default();
+        deadlock.set_lock_key(prefixed_v3_key(b"deadlock-lock"));
+        deadlock.set_deadlock_key(prefixed_v3_key(b"deadlock-key"));
+        let mut wait_for = deadlock::WaitForEntry::default();
+        wait_for.set_key(prefixed_v3_key(b"wait-for"));
+        deadlock.mut_wait_chain().push(wait_for);
+        key_error.set_deadlock(deadlock);
+
+        let mut txn_not_found = kvrpcpb::TxnNotFound::default();
+        txn_not_found.set_primary_key(prefixed_v3_key(b"txn-primary"));
+        key_error.set_txn_not_found(txn_not_found);
+
+        normalize_key_error_keys(&mut key_error, None);
+
+        let locked = key_error.get_locked();
+        assert_eq!(locked.get_key(), b"lock");
+        assert_eq!(locked.get_primary_lock(), b"primary");
+        assert_eq!(locked.get_secondaries(), &[b"secondary".to_vec()]);
+        assert_eq!(key_error.get_conflict().get_key(), b"conflict");
+        assert_eq!(key_error.get_conflict().get_primary(), b"conflict-primary");
+        assert_eq!(key_error.get_deadlock().get_lock_key(), b"deadlock-lock");
+        assert_eq!(key_error.get_deadlock().get_deadlock_key(), b"deadlock-key");
+        assert_eq!(
+            key_error.get_deadlock().get_wait_chain()[0].get_key(),
+            b"wait-for"
+        );
+        assert_eq!(
+            key_error.get_txn_not_found().get_primary_key(),
+            b"txn-primary"
+        );
+    }
+
+    #[cfg(feature = "api-v3-only")]
+    #[test]
+    fn test_normalize_lock_infos_for_api_v3_strips_v3_txn_prefix() {
+        let mut lock = kvrpcpb::LockInfo::default();
+        lock.set_key(prefixed_v3_key(b"key"));
+        lock.set_primary_lock(prefixed_v3_key(b"primary"));
+        lock.mut_secondaries().push(prefixed_v3_key(b"secondary"));
+
+        let mut locks = vec![lock];
+        normalize_lock_infos_for_api_v3(&mut locks);
+
+        assert_eq!(locks[0].get_key(), b"key");
+        assert_eq!(locks[0].get_primary_lock(), b"primary");
+        assert_eq!(locks[0].get_secondaries(), &[b"secondary".to_vec()]);
+    }
+
+    #[cfg(feature = "api-v3-only")]
+    #[test]
+    fn test_normalize_mvcc_info_for_api_v3_strips_v3_txn_prefix() {
+        let mut info = kvrpcpb::MvccInfo::default();
+        let lock = info.mut_lock();
+        lock.set_primary(prefixed_v3_key(b"primary"));
+        lock.mut_secondaries().push(prefixed_v3_key(b"secondary"));
+
+        normalize_mvcc_info_for_api_v3(&mut info);
+
+        assert_eq!(info.get_lock().get_primary(), b"primary");
+        assert_eq!(info.get_lock().get_secondaries(), &[b"secondary".to_vec()]);
+    }
+
+    #[cfg(feature = "api-v3-only")]
+    #[test]
+    fn test_normalize_txn_key_for_api_v3_strips_v3_txn_prefix() {
+        let mut key = prefixed_v3_key(b"mvcc-key");
+
+        normalize_txn_key_for_api_v3(&mut key);
+
+        assert_eq!(key, b"mvcc-key");
+    }
+
+    #[cfg(feature = "api-v3-only")]
+    #[test]
+    fn test_normalize_txn_key_for_api_v3_with_prefix_does_not_strip_other_prefix() {
+        let expected_prefix =
+            ActiveLayout::txn_keyspace_prefix(api_version::KeyspaceIdentity::new(
+                api_version::NamespaceId::new(1),
+                api_version::KeyspaceId::new(7).unwrap(),
+            ));
+        let mut key = ActiveLayout::txn_keyspace_prefix(api_version::KeyspaceIdentity::new(
+            api_version::NamespaceId::new(1),
+            api_version::KeyspaceId::new(8).unwrap(),
+        ));
+        key.extend_from_slice(b"user-key");
+        let original = key.clone();
+
+        normalize_txn_key_for_api_v3_with_prefix(&mut key, Some(&expected_prefix));
+
+        assert_eq!(key, original);
+    }
+
+    #[cfg(feature = "api-v3-only")]
+    #[test]
+    fn test_map_kv_pairs_with_prefix_strips_v3_txn_prefix_from_success_keys() {
+        let expected_prefix =
+            ActiveLayout::txn_keyspace_prefix(api_version::KeyspaceIdentity::new(
+                api_version::NamespaceId::new(1),
+                api_version::KeyspaceId::new(7).unwrap(),
+            ));
+        let mut key = expected_prefix.clone();
+        key.extend_from_slice(b"pair-key");
+
+        let pairs =
+            map_kv_pairs_with_prefix(vec![Ok((key, b"value".to_vec()))], Some(&expected_prefix));
+
+        assert_eq!(pairs.len(), 1);
+        assert_eq!(pairs[0].get_key(), b"pair-key");
+        assert_eq!(pairs[0].get_value(), b"value");
+    }
 
     #[test]
     fn test_extract_key_error_write_conflict() {

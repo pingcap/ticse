@@ -1,6 +1,8 @@
 // Copyright 20211 TiKV Project Authors. Licensed under Apache-2.0.
 
-use api_version::KvFormat;
+use std::collections::HashMap;
+
+use api_version::{ActiveLayout, KvFormat};
 use kvproto::kvrpcpb::*;
 use tikv::{
     server::{
@@ -9,7 +11,7 @@ use tikv::{
     },
     storage::{
         ResponseBatchConsumer, Result, Storage,
-        errors::{extract_key_error, extract_region_error},
+        errors::{extract_key_error_with_prefix, extract_region_error},
         kv::{Engine, Statistics},
         lock_manager::LockManager,
     },
@@ -121,8 +123,18 @@ impl BatcherBuilder {
     }
 }
 
+fn api_v3_txn_prefix_from_context(ctx: &Context) -> Option<Vec<u8>> {
+    if ctx.get_api_version() != ApiVersion::V3 {
+        return None;
+    }
+    ActiveLayout::identity_from_context(ctx)
+        .ok()
+        .map(ActiveLayout::txn_keyspace_prefix)
+}
+
 pub struct GetCommandResponseConsumer {
     tx: Sender<MeasuredSingleResponse>,
+    expected_prefixes: HashMap<u64, Vec<u8>>,
 }
 
 impl ResponseBatchConsumer<(Option<Vec<u8>>, Statistics)> for GetCommandResponseConsumer {
@@ -147,7 +159,10 @@ impl ResponseBatchConsumer<(Option<Vec<u8>>, Statistics)> for GetCommandResponse
                         None => resp.set_not_found(true),
                     }
                 }
-                Err(e) => resp.set_error(extract_key_error(&e)),
+                Err(e) => resp.set_error(extract_key_error_with_prefix(
+                    &e,
+                    self.expected_prefixes.get(&id).map(Vec::as_slice),
+                )),
             }
         }
 
@@ -195,6 +210,25 @@ impl ResponseBatchConsumer<Option<Vec<u8>>> for GetCommandResponseConsumer {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    #[cfg(feature = "api-v3-only")]
+    #[test]
+    fn test_api_v3_txn_prefix_from_context_uses_identity() {
+        let mut identity = kvproto::apipb::KeyspaceIdentity::default();
+        identity.set_namespace_id(0x0102_0304);
+        identity.set_keyspace_id(0x05_0607);
+        let mut ctx = kvproto::kvrpcpb::Context::default();
+        ctx.set_api_version(kvproto::kvrpcpb::ApiVersion::V3);
+        ctx.set_keyspace_identity(identity);
+
+        assert_eq!(
+            super::api_v3_txn_prefix_from_context(&ctx),
+            Some(vec![b'x', 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07])
+        );
+    }
+}
+
 fn future_batch_get_command<E: Engine, L: LockManager, F: KvFormat>(
     storage: &Storage<E, L, F>,
     requests: Vec<u64>,
@@ -211,11 +245,21 @@ fn future_batch_get_command<E: Engine, L: LockManager, F: KvFormat>(
         .zip(gets.iter())
         .map(|(id, req)| (*id, req.get_context().get_request_source().to_string()))
         .collect();
+    let expected_prefixes: HashMap<u64, Vec<u8>> = requests
+        .iter()
+        .zip(gets.iter())
+        .filter_map(|(id, req)| {
+            api_v3_txn_prefix_from_context(req.get_context()).map(|prefix| (*id, prefix))
+        })
+        .collect();
     let res = storage.batch_get_command(
         gets,
         requests,
         trackers.clone(),
-        GetCommandResponseConsumer { tx: tx.clone() },
+        GetCommandResponseConsumer {
+            tx: tx.clone(),
+            expected_prefixes,
+        },
         begin_instant,
     );
     let f = async move {

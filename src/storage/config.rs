@@ -134,8 +134,8 @@ impl Default for Config {
             enable_async_apply_prewrite: false,
             max_txn_file_locks_per_region: DEFAULT_MAX_TXN_FILE_LOCKS_PER_REGION,
             check_backup_ts: false,
-            api_version: 1,
-            enable_ttl: false,
+            api_version: if cfg!(feature = "api-v3-only") { 3 } else { 1 },
+            enable_ttl: cfg!(feature = "api-v3-only"),
             ttl_check_poll_interval: ReadableDuration::hours(12),
             txn_status_cache_capacity: DEFAULT_TXN_STATUS_CACHE_CAPACITY,
             flow_control: FlowControlConfig::default(),
@@ -160,12 +160,23 @@ impl Config {
             );
             self.scheduler_concurrency = MAX_SCHED_CONCURRENCY;
         }
-        if !matches!(self.api_version, 1 | 2) {
-            return Err("storage.api_version can only be set to 1 or 2.".into());
+        #[cfg(feature = "api-v3-only")]
+        {
+            if self.api_version != 3 {
+                return Err("storage.api_version must be set to 3 with api-v3-only.".into());
+            }
         }
-        if self.api_version == 2 && !self.enable_ttl {
+        #[cfg(not(feature = "api-v3-only"))]
+        {
+            if !matches!(self.api_version, 1 | 2) {
+                return Err(
+                    "storage.api_version can only be set to 1 or 2 without api-v3-only.".into(),
+                );
+            }
+        }
+        if matches!(self.api_version, 2 | 3) && !self.enable_ttl {
             return Err(
-                "storage.enable_ttl must be true in API V2 because API V2 forces to enable TTL."
+                "storage.enable_ttl must be true in API V2/V3 because API V2/V3 forces to enable TTL."
                     .into(),
             );
         };
@@ -209,6 +220,7 @@ impl Config {
             1 if self.enable_ttl => ApiVersion::V1ttl,
             1 => ApiVersion::V1,
             2 => ApiVersion::V2,
+            3 => ApiVersion::V3,
             _ => unreachable!(),
         }
     }
@@ -225,6 +237,10 @@ impl Config {
             }
             ApiVersion::V2 => {
                 self.api_version = 2;
+                self.enable_ttl = true;
+            }
+            ApiVersion::V3 => {
+                self.api_version = 3;
                 self.enable_ttl = true;
             }
         }
@@ -573,6 +589,8 @@ mod tests {
     #[test]
     fn test_validate_storage_config() {
         let mut cfg = Config::default();
+        #[cfg(feature = "api-v3-only")]
+        cfg.set_api_version(ApiVersion::V3);
         cfg.validate().unwrap();
 
         let max_pool_size = std::cmp::max(4, SysQuota::cpu_cores_quota() as usize);
@@ -584,6 +602,29 @@ mod tests {
 
         cfg.scheduler_worker_pool_size = max_pool_size + 1;
         cfg.validate().unwrap_err();
+    }
+
+    #[cfg(feature = "api-v3-only")]
+    #[test]
+    fn test_api_v3_only_requires_api_version_3() {
+        let mut cfg = Config::default();
+        cfg.validate().unwrap();
+
+        cfg.set_api_version(ApiVersion::V2);
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("storage.api_version must be set to 3 with api-v3-only"));
+
+        cfg.set_api_version(ApiVersion::V3);
+        cfg.validate().unwrap();
+    }
+
+    #[cfg(not(feature = "api-v3-only"))]
+    #[test]
+    fn test_default_build_rejects_api_version_3() {
+        let mut cfg = Config::default();
+        cfg.set_api_version(ApiVersion::V3);
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("storage.api_version can only be set to 1 or 2 without api-v3-only"));
     }
 
     #[test]

@@ -337,11 +337,25 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
             }
             _ => None,
         };
+        let requested_identity = if self.api_version == ApiVersion::V3 {
+            match ActiveLayout::identity_from_context(ctx) {
+                Ok(identity) => Some(identity),
+                Err(e) => {
+                    cb(Err(e.into()));
+                    return;
+                }
+            }
+        } else {
+            None
+        };
         let filter: Option<Box<dyn Fn(&WaitForEntry) -> bool + Send>> = match self.api_version {
             ApiVersion::V2 => Some(Box::new(move |entry: &WaitForEntry| -> bool {
                 ActiveLayout::parse_keyspace_identity(&entry.key)
                     .map(|identity| identity.keyspace_id().get())
                     == requested_keyspace
+            })),
+            ApiVersion::V3 => Some(Box::new(move |entry: &WaitForEntry| -> bool {
+                ActiveLayout::parse_keyspace_identity(&entry.key) == requested_identity
             })),
             ApiVersion::V1 | ApiVersion::V1ttl => None,
         };
@@ -488,6 +502,11 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                     }
                 }
             }
+            #[cfg(feature = "api-v3-only")]
+            (ApiVersion::V3, ApiVersion::V3) => {
+                // API V3 request keys are user keys. Do not apply API V2
+                // prefix-mode checks here.
+            }
             _ => {
                 return Err(Error::from(ErrorInner::ApiVersionNotMatched {
                     cmd,
@@ -559,6 +578,11 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                         .into());
                     }
                 }
+            }
+            #[cfg(feature = "api-v3-only")]
+            (ApiVersion::V3, ApiVersion::V3) => {
+                // API V3 request ranges are user-key ranges. Do not apply API
+                // V2 prefix-mode checks here.
             }
             _ => {
                 return Err(Error::from(ErrorInner::ApiVersionNotMatched {

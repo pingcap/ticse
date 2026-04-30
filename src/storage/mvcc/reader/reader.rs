@@ -60,6 +60,29 @@ impl<S: EngineSnapshot> SnapshotReader<S> {
         }
     }
 
+    pub fn new_with_ctx_and_scan_mode(
+        start_ts: TimeStamp,
+        snapshot: S,
+        scan_mode: Option<ScanMode>,
+        ctx: &Context,
+    ) -> Self {
+        let cloud_reader = snapshot
+            .get_kvengine_snap()
+            .map(|snap| CloudReader::new(snap.clone(), !ctx.get_not_fill_cache()));
+        SnapshotReader {
+            reader: MvccReader::new_with_ctx(snapshot, scan_mode, ctx),
+            start_ts,
+            cloud_reader,
+        }
+    }
+
+    pub fn set_range(&mut self, lower: Option<Key>, upper: Option<Key>) {
+        self.reader.set_range(lower.clone(), upper.clone());
+        if let Some(reader) = &mut self.cloud_reader {
+            reader.set_range(lower, upper);
+        }
+    }
+
     #[maybe_async::both]
     #[inline(always)]
     pub async fn get_txn_commit_record(&mut self, key: &Key) -> Result<TxnCommitRecord> {

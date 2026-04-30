@@ -3044,10 +3044,12 @@ mod regions_raft_progress_tests {
         let mut region = metapb::Region::default();
         region.set_id(region_id);
         region.set_start_key(encode_bytes(&ActiveLayout::txn_keyspace_prefix(
-            keyspace_id,
+            api_version::KeyspaceIdentity::from_keyspace_id(keyspace_id)
+                .expect("keyspace id must fit in 24 bits"),
         )));
         region.set_end_key(encode_bytes(&ActiveLayout::txn_keyspace_prefix(
-            keyspace_id + 1,
+            api_version::KeyspaceIdentity::from_keyspace_id(keyspace_id + 1)
+                .expect("keyspace id must fit in 24 bits"),
         )));
         region.mut_region_epoch().set_version(region_ver);
         region.mut_region_epoch().set_conf_ver(1);

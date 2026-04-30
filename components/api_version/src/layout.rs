@@ -6,7 +6,7 @@ use std::convert::TryInto;
 #[cfg(feature = "api-v3-only")]
 use codec::number::NumberDecoder;
 use engine_traits::{Code, Error, Result, Status};
-use kvproto::kvrpcpb::Context;
+use kvproto::kvrpcpb::{ApiVersion, Context};
 
 use crate::api_v2::{DEFAULT_KEYSPACE_ID, TXN_KEY_PREFIX};
 #[cfg(not(feature = "api-v3-only"))]
@@ -377,6 +377,12 @@ impl ApiLayout for ActiveLayout {
 
     #[inline]
     fn check_request(ctx: &Context) -> Result<()> {
+        if ctx.get_api_version() == ApiVersion::V3 {
+            return Err(Error::Engine(Status::with_error(
+                Code::InvalidArgument,
+                "API V3 requests require an api-v3-only build".to_owned(),
+            )));
+        }
         Self::identity_from_context(ctx).map(|_| ())
     }
 
@@ -451,15 +457,45 @@ impl ApiLayout for ActiveLayout {
 
     #[inline]
     fn check_request(ctx: &Context) -> Result<()> {
+        if ctx.get_api_version() != ApiVersion::V3 {
+            return Err(Error::Engine(Status::with_error(
+                Code::InvalidArgument,
+                format!(
+                    "API V3-only server rejects request with api_version {:?}",
+                    ctx.get_api_version()
+                ),
+            )));
+        }
         Self::identity_from_context(ctx).map(|_| ())
     }
 
     #[inline]
     fn identity_from_context(ctx: &Context) -> Result<KeyspaceIdentity> {
-        // The current kvproto snapshot carries only `keyspace_id`. Until the
-        // namespace field lands, API V3 requests are scoped to the default
-        // namespace at the request boundary.
-        KeyspaceIdentity::from_keyspace_id(ctx.get_keyspace_id())
+        if !ctx.has_keyspace_identity() {
+            return Err(Error::Engine(Status::with_error(
+                Code::InvalidArgument,
+                "missing V3 keyspace identity".to_owned(),
+            )));
+        }
+        let identity = ctx.get_keyspace_identity();
+        let namespace_id = identity.get_namespace_id();
+        if namespace_id == 0 {
+            return Err(Error::Engine(Status::with_error(
+                Code::InvalidArgument,
+                "V3 keyspace identity namespace_id must be non-zero".to_owned(),
+            )));
+        }
+        let keyspace_id = KeyspaceId::new(identity.get_keyspace_id())?;
+        if keyspace_id.is_default() {
+            return Err(Error::Engine(Status::with_error(
+                Code::InvalidArgument,
+                "V3 keyspace identity keyspace_id must be non-zero".to_owned(),
+            )));
+        }
+        Ok(KeyspaceIdentity::new(
+            NamespaceId::new(namespace_id),
+            keyspace_id,
+        ))
     }
 
     #[inline]
@@ -554,7 +590,7 @@ mod tests {
     fn test_keyspace_identity_validation_and_ordering() {
         assert_eq!(DEFAULT_NAMESPACE_ID.get(), 0);
         assert_eq!(KeyspaceId::new(0x00ff_ffff).unwrap().get(), 0x00ff_ffff);
-        assert!(KeyspaceId::new(0x0100_0000).is_err());
+        KeyspaceId::new(0x0100_0000).unwrap_err();
 
         let ns_1_ks_7 = KeyspaceIdentity::new(NamespaceId::new(1), KeyspaceId::new(7).unwrap());
         let ns_2_ks_7 = KeyspaceIdentity::new(NamespaceId::new(2), KeyspaceId::new(7).unwrap());
@@ -566,6 +602,7 @@ mod tests {
         assert!(ns_1_ks_8 < ns_2_ks_7);
     }
 
+    #[cfg(not(feature = "api-v3-only"))]
     #[test]
     fn test_default_layout_uses_default_namespace_identity() {
         let mut ctx = Context::default();
@@ -620,6 +657,50 @@ mod tests {
             &ActiveLayout::keyspace_start_key(non_default_identity),
             &ActiveLayout::keyspace_end_key(non_default_identity)
         ));
+    }
+
+    #[cfg(not(feature = "api-v3-only"))]
+    #[test]
+    fn test_default_layout_rejects_v3_requests() {
+        let mut ctx = Context::default();
+        ctx.set_api_version(ApiVersion::V3);
+
+        assert!(ActiveLayout::check_request(&ctx).is_err());
+    }
+
+    #[cfg(feature = "api-v3-only")]
+    fn v3_context(namespace_id: u32, keyspace_id: u32) -> Context {
+        let mut identity = kvproto::apipb::KeyspaceIdentity::default();
+        identity.set_namespace_id(namespace_id);
+        identity.set_keyspace_id(keyspace_id);
+
+        let mut ctx = Context::default();
+        ctx.set_api_version(ApiVersion::V3);
+        ctx.set_keyspace_identity(identity);
+        ctx
+    }
+
+    #[cfg(feature = "api-v3-only")]
+    #[test]
+    fn test_v3_layout_reads_identity_from_context_and_rejects_invalid_requests() {
+        let ctx = v3_context(7, 42);
+        let identity = ActiveLayout::identity_from_context(&ctx).unwrap();
+        assert_eq!(identity.namespace_id().get(), 7);
+        assert_eq!(identity.keyspace_id().get(), 42);
+        ActiveLayout::check_request(&ctx).unwrap();
+
+        let mut wrong_api_version = ctx.clone();
+        wrong_api_version.set_api_version(ApiVersion::V2);
+        assert!(ActiveLayout::check_request(&wrong_api_version).is_err());
+
+        let mut missing_identity = Context::default();
+        missing_identity.set_api_version(ApiVersion::V3);
+        assert!(ActiveLayout::identity_from_context(&missing_identity).is_err());
+        assert!(ActiveLayout::check_request(&missing_identity).is_err());
+
+        assert!(ActiveLayout::identity_from_context(&v3_context(0, 42)).is_err());
+        assert!(ActiveLayout::identity_from_context(&v3_context(7, 0)).is_err());
+        assert!(ActiveLayout::identity_from_context(&v3_context(7, 0x0100_0000)).is_err());
     }
 
     #[cfg(feature = "api-v3-only")]
