@@ -58,9 +58,8 @@ pub(crate) struct WorkerHandle {
     pub(crate) handle: Option<JoinHandle<()>>,
 }
 
-#[derive(Default)]
-struct PlannedSubBatch {
-    peer_batches: Vec<PeerBatch>,
+struct WeightedPeerBatch {
+    peer_batch: PeerBatch,
     estimated_size: usize,
 }
 
@@ -70,52 +69,62 @@ enum RetryWaitOutcome {
 }
 
 fn build_sub_batches_for_compaction(
-    mut peer_batches: Vec<PeerBatch>,
+    peer_batches: Vec<PeerBatch>,
     compaction_batch_size: usize,
 ) -> Vec<Vec<PeerBatch>> {
     if peer_batches.is_empty() {
         return vec![];
     }
 
+    let peer_batch_count = peer_batches.len();
+    let compaction_batch_size = compaction_batch_size.max(1);
+    let sub_batch_count = peer_batch_count.div_ceil(compaction_batch_size);
+
     // Keep the old compact-worker behavior: even if a decoded/cached peer batch
     // still carries raft logs already covered by `truncated_idx`, trim them
-    // before we estimate work or write new `.rlog` files.
-    for peer_batch in &mut peer_batches {
+    // before we estimate work or write new `.rlog` files. Compute the encoded
+    // size in the same pass so weighted planning does not need to walk the peer
+    // batches repeatedly.
+    let mut weighted_peer_batches = Vec::with_capacity(peer_batch_count);
+    for mut peer_batch in peer_batches {
         peer_batch.truncate(peer_batch.truncated_idx);
+        weighted_peer_batches.push(WeightedPeerBatch {
+            estimated_size: peer_batch.encoded_len(),
+            peer_batch,
+        });
     }
 
-    let compaction_batch_size = compaction_batch_size.max(1);
-    let sub_batch_count = peer_batches.len().div_ceil(compaction_batch_size);
     if sub_batch_count <= 1 {
-        return vec![peer_batches];
+        return vec![
+            weighted_peer_batches
+                .into_iter()
+                .map(|weighted| weighted.peer_batch)
+                .collect(),
+        ];
     }
 
     // Keep the configured peer-count cap, but balance the actual work by
     // encoded bytes so a few large peers are less likely to dominate the tail
     // of one epoch.
-    peer_batches.sort_unstable_by(|lhs, rhs| {
-        rhs.encoded_len()
-            .cmp(&lhs.encoded_len())
-            .then_with(|| lhs.peer_id.cmp(&rhs.peer_id))
+    weighted_peer_batches.sort_unstable_by(|lhs, rhs| {
+        rhs.estimated_size
+            .cmp(&lhs.estimated_size)
+            .then_with(|| lhs.peer_batch.peer_id.cmp(&rhs.peer_batch.peer_id))
     });
 
-    let mut sub_batches = (0..sub_batch_count)
-        .map(|_| PlannedSubBatch::default())
-        .collect::<Vec<_>>();
-    for peer_batch in peer_batches {
-        let peer_batch_size = peer_batch.encoded_len();
-        let target_batch = sub_batches
-            .iter_mut()
-            .filter(|batch| batch.peer_batches.len() < compaction_batch_size)
-            .min_by_key(|batch| (batch.estimated_size, batch.peer_batches.len()))
-            .expect("planned sub-batch capacity should cover all peers");
-        target_batch.estimated_size += peer_batch_size;
-        target_batch.peer_batches.push(peer_batch);
+    // Distribute the largest peer batches first in round-robin order. This is
+    // simpler to review than maintaining a heap, while still spreading large
+    // peers across different sub-batches. Because `sub_batch_count` is derived
+    // from `ceil(total_peers / compaction_batch_size)`, round-robin assignment
+    // also keeps every sub-batch within the configured peer-count cap.
+    let mut sub_batches = (0..sub_batch_count).map(|_| Vec::new()).collect::<Vec<_>>();
+    for (idx, weighted_peer_batch) in weighted_peer_batches.into_iter().enumerate() {
+        sub_batches[idx % sub_batch_count].push(weighted_peer_batch.peer_batch);
     }
 
     sub_batches
         .into_iter()
-        .filter_map(|batch| (!batch.peer_batches.is_empty()).then_some(batch.peer_batches))
+        .filter(|batch| !batch.is_empty())
         .collect()
 }
 

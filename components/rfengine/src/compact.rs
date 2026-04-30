@@ -18,7 +18,6 @@ use tikv_util::{
 use crate::{raft_log_file_name, write_batch::PeerBatch, RaftLogOp, Result, RlogCache, RlogHeader};
 
 const WRITE_RLOG_BATCH_SIZE: usize = 256 * 1024;
-const DELAY_SYNC_THRESHOLD: usize = 16 * 1024;
 
 /// Result of compacting one WAL epoch with intra-epoch parallel
 /// sub-compactions.
@@ -38,7 +37,6 @@ struct BatchCompactionResult {
 pub(crate) struct WrittenRlogFile {
     pub(crate) meta: RaftLogFile,
     pub(crate) is_cached: bool,
-    delayed_sync_file: Option<File>,
 }
 
 /// Worker pool used for parallel sub-compaction within a single epoch.
@@ -169,7 +167,6 @@ fn compact_peer_batches(
     let mut generated_files = 0;
     let mut cached_files = 0;
     let mut metas = Vec::with_capacity(peer_batches.len());
-    let mut delayed_files = Vec::new();
 
     for peer_batch in peer_batches {
         let mut peer_meta_pb = PeerMeta::default();
@@ -195,36 +192,16 @@ fn compact_peer_batches(
                 peer_meta_pb.mut_files().push(written.meta);
                 generated_files += 1;
                 cached_files += written.is_cached as u64;
-                if let Some(file) = written.delayed_sync_file {
-                    delayed_files.push(file);
-                }
             }
         }
         metas.push(peer_meta_pb);
     }
-
-    // A sub-compaction task only reports success after all of its delayed tail
-    // writes are durable. That removes the extra epoch-level delayed-sync
-    // aggregation step and keeps the epoch boundary focused on
-    // `sync_dir + manifest publish`.
-    sync_delayed_files(delayed_files)?;
 
     Ok(BatchCompactionResult {
         metas,
         generated_files,
         cached_files,
     })
-}
-
-fn sync_delayed_files(files_to_sync: Vec<File>) -> Result<()> {
-    if files_to_sync.is_empty() {
-        return Ok(());
-    }
-
-    for file in files_to_sync {
-        file.sync_data()?;
-    }
-    Ok(())
 }
 
 fn write_raft_log_file(
@@ -271,14 +248,13 @@ fn write_raft_log_file(
         WRITE_RLOG_BATCH_SIZE,
     )?;
     let remained_size = buf.len() - synced_size;
-    let delayed_sync_file = if remained_size > DELAY_SYNC_THRESHOLD {
+    if remained_size > 0 {
+        // `write_all_with_rate_limiter(...)` has already persisted every full
+        // `WRITE_RLOG_BATCH_SIZE` chunk. Only the final short tail may remain
+        // unsynced, so finish durability here and let the caller keep a simple
+        // "write file -> return durable metadata" contract.
         file.sync_data()?;
-        None
-    } else if remained_size > 0 {
-        Some(file)
-    } else {
-        None
-    };
+    }
 
     let meta = RaftLogFile {
         first_index: first,
@@ -289,11 +265,7 @@ fn write_raft_log_file(
     };
 
     let is_cached = rlog_cache.write().unwrap().add_rlog(peer_id, &meta, &buf);
-    Ok(WrittenRlogFile {
-        meta,
-        is_cached,
-        delayed_sync_file,
-    })
+    Ok(WrittenRlogFile { meta, is_cached })
 }
 
 // rfenginepb::RaftLogFile format: RlogHeader + [endoffset] +
