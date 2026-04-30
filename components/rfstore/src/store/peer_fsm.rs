@@ -1635,7 +1635,7 @@ impl<'a> PeerMsgHandler<'a> {
             region: self.region().clone(),
             split_keys,
             peer: self.peer.peer.clone(),
-            right_derive: true,
+            right_derive: self.ctx.cfg.right_derive_when_split,
             callback: Callback::None,
             reason,
         };
@@ -1716,13 +1716,18 @@ impl<'a> PeerMsgHandler<'a> {
             "split_keys" => %KeysInfoFormatter(split_keys.iter()),
             "source" => source,
         );
+        let reason = match source {
+            "split_checker_by_size" => SplitReason::Size,
+            "split_checker_by_load" => SplitReason::Load,
+            _ => SplitReason::Admin,
+        };
         let task = PdTask::AskBatchSplit {
             region: self.region().clone(),
             split_keys,
             peer: self.peer.peer.clone(),
-            right_derive: true,
+            right_derive: self.ctx.cfg.right_derive_when_split,
             callback: cb,
-            reason: SplitReason::Size,
+            reason,
         };
         if let Err(e) = self.ctx.global.pd_scheduler.schedule(task) {
             error!(

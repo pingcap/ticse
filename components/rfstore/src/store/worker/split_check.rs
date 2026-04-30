@@ -899,37 +899,34 @@ impl SizeChecker {
     }
 }
 
-const HALF_SPLIT_BUCKET_NUMBER_LIMIT: usize = 1024;
-const HALF_SPLIT_BUCKET_SIZE_LIMIT_MB: u64 = 512;
+// Half-split checker, ported from tikv HalfCheckObserver.
+const BUCKET_NUMBER_LIMIT: usize = 1024;
+const BUCKET_SIZE_LIMIT_MB: u64 = 512;
 
 fn half_split_bucket_size(region_max_size: u64) -> u64 {
-    let mut bucket_size = region_max_size / HALF_SPLIT_BUCKET_NUMBER_LIMIT as u64;
-    let limit = ReadableSize::mb(HALF_SPLIT_BUCKET_SIZE_LIMIT_MB).0;
-    if bucket_size == 0 {
-        bucket_size = 1;
-    } else if bucket_size > limit {
-        bucket_size = limit;
+    let mut half_split_bucket_size = region_max_size / BUCKET_NUMBER_LIMIT as u64;
+    let bucket_size_limit = ReadableSize::mb(BUCKET_SIZE_LIMIT_MB).0;
+    if half_split_bucket_size == 0 {
+        half_split_bucket_size = 1;
+    } else if half_split_bucket_size > bucket_size_limit {
+        half_split_bucket_size = bucket_size_limit;
     }
-    bucket_size
+    half_split_bucket_size
 }
 
-/// Finds the midpoint of a key range by bucketing entries and picking the
-/// middle bucket boundary. Unlike `SizeChecker`, this works for small regions
-/// that are hot in CPU/QPS but not in data size -- exactly the load-based
-/// split case.
-struct HalfChecker {
+struct Checker {
     buckets: Vec<Vec<u8>>,
     cur_bucket_size: u64,
     each_bucket_size: u64,
     policy: CheckPolicy,
 }
 
-impl HalfChecker {
-    fn new(region_max_size: u64, policy: CheckPolicy) -> HalfChecker {
-        HalfChecker {
-            buckets: vec![],
+impl Checker {
+    fn new(each_bucket_size: u64, policy: CheckPolicy) -> Checker {
+        Checker {
+            each_bucket_size,
             cur_bucket_size: 0,
-            each_bucket_size: half_split_bucket_size(region_max_size),
+            buckets: vec![],
             policy,
         }
     }
@@ -959,11 +956,10 @@ impl HalfChecker {
     }
 }
 
-/// Host that runs both a `HalfChecker` (for load-based splits) and a
-/// `SizeChecker` (for size-based splits), matching upstream's
-/// `SplitCheckerHost` + `HalfCheckObserver` behaviour.
+/// Host that runs both a `Checker` (for load-based half-splits, ported from
+/// tikv HalfCheckObserver) and a `SizeChecker` (for size-based splits).
 pub struct SplitCheckerHost<'a> {
-    half_checker: Option<HalfChecker>,
+    half_checker: Option<Checker>,
     size_checker: Option<SizeChecker>,
     cfg: &'a Config,
 }
@@ -978,10 +974,10 @@ impl<'a> SplitCheckerHost<'a> {
         let max_size = cfg.region_max_size().0;
         let split_size = cfg.region_split_size.0;
 
-        // HalfChecker is used for all non-size split reasons (i.e. Load).
-        // Upstream's HalfCheckObserver skips Size reason; we do the same.
+        // Half-checker is added for non-Size reasons, matching upstream's
+        // HalfCheckObserver::add_checker which skips SplitReason::Size.
         let half_checker = if reason != SplitReason::Size {
-            Some(HalfChecker::new(max_size, policy))
+            Some(Checker::new(half_split_bucket_size(max_size), policy))
         } else {
             None
         };
@@ -1256,6 +1252,56 @@ mod tests {
         }
         assert!(!checker.split_keys().is_empty());
     }
+
+    #[test]
+    fn test_split_checker_host_with_size_reason_has_no_half_checker() {
+        let region = Region::default();
+        let cfg = Config::default();
+        let host = SplitCheckerHost::new(&region, &cfg, SplitReason::Size, CheckPolicy::Scan);
+        assert!(host.half_checker.is_none());
+        assert!(host.size_checker.is_some());
+    }
+
+    #[test]
+    fn test_split_checker_host_with_load_reason_has_half_checker() {
+        let region = Region::default();
+        let cfg = Config::default();
+        let host = SplitCheckerHost::new(&region, &cfg, SplitReason::Load, CheckPolicy::Scan);
+        assert!(host.half_checker.is_some());
+        assert!(host.size_checker.is_some());
+    }
+
+    #[test]
+    fn test_half_checker_finds_midpoint() {
+        let mut checker = Checker::new(1, CheckPolicy::Scan);
+        // Feed 11 keys, each 1 byte. Bucket size = 1024/1024 = 1.
+        // So every key starts a new bucket → 11 buckets.
+        // Midpoint = 11/2 = 5 → bucket[5] = key 5.
+        for i in 0..11u8 {
+            let entry = KeyEntry::new(vec![b'z', i], 0, 1, WRITE_CF);
+            checker.on_kv(&entry);
+        }
+        let keys = checker.split_keys();
+        assert_eq!(keys.len(), 1);
+        // origin_key of data_key "z\x05" = "\x05"
+        assert_eq!(keys[0], vec![5u8]);
+    }
+
+    #[test]
+    fn test_half_checker_empty_bucket_returns_no_key() {
+        let mut checker = Checker::new(1, CheckPolicy::Scan);
+        // No entries fed → no buckets → no split key
+        assert!(checker.split_keys().is_empty());
+    }
+
+    #[test]
+    fn test_half_checker_single_bucket_returns_no_key() {
+        let mut checker = Checker::new(1, CheckPolicy::Scan);
+        // Only 1 entry → 1 bucket, mid = 0 → no split key
+        let entry = KeyEntry::new(vec![b'z', 0], 0, 1, WRITE_CF);
+        checker.on_kv(&entry);
+        assert!(checker.split_keys().is_empty());
+    }
 }
 
 // Integration tests with actual kvengine
@@ -1441,5 +1487,58 @@ mod integration_tests {
                 b"0030".to_vec(),
             ],
         );
+    }
+
+    /// Load-based split should find the midpoint key regardless of data size.
+    /// Adapted from upstream tikv's `test_load_split_finds_correct_split_key`.
+    #[test]
+    fn test_load_split_finds_correct_split_key() {
+        use txn_types::Key;
+
+        let (engines, _tmp_dir) = crate::store::tests::new_test_engines();
+        let engine = engines.kv;
+
+        let mut region = Region::default();
+        region.set_id(1);
+        region.mut_peers().push(kvproto::metapb::Peer::default());
+        region.mut_region_epoch().set_version(2);
+        region.mut_region_epoch().set_conf_ver(5);
+
+        let (peer_sender, peer_receiver) = tikv_util::mpsc::unbounded();
+        let (store_sender, _) = tikv_util::mpsc::unbounded();
+        let router = crate::router::RaftRouter::new(peer_sender, store_sender);
+
+        let cfg = Config {
+            region_max_size: Some(tikv_util::config::ReadableSize(100)),
+            ..Default::default()
+        };
+        let coprocessor = raftstore::coprocessor::CoprocessorHost::new(cfg);
+
+        let mut runner = Runner::new(engine.clone(), router, coprocessor);
+
+        for i in 0..11u32 {
+            let k = format!("{:04}", i).into_bytes();
+            let k = ::keys::data_key(Key::from_raw(&k).as_encoded());
+            let mut wb = WriteBatch::default();
+            wb.reset(1);
+            wb.put(LOCK_CF, &k, &k, 0, &[], 0);
+            engine.write(&mut wb, &[]);
+        }
+
+        let start_key = Key::from_raw(b"0000").into_encoded();
+        let end_key = Key::from_raw(b"0010").into_encoded();
+        runner.run(Task::split_check_key_range(
+            region.clone(),
+            Some(start_key),
+            Some(end_key),
+            SplitReason::Load,
+            CheckPolicy::Scan,
+            None,
+        ));
+
+        // Double encoding (in both this test and upstream's) excludes "0000" from
+        // the scan range, leaving 10 keys → 10 buckets → mid=5 → key "0006".
+        let expected_split_key = Key::from_raw(b"0006");
+        must_split_at(&peer_receiver, vec![expected_split_key.into_encoded()]);
     }
 }
