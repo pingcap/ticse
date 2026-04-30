@@ -137,21 +137,14 @@ impl TestKvEngine {
             applier: applier.clone(),
         };
         let sched = worker.start("engine-test-kvengine", runner);
+        let kv_engine = engine.engine.clone();
         let extras = Arc::new(Mutex::new(EngineExtras {
             _sender: sender,
             worker,
             test_engine: Some(engine),
         }));
-        let engine = extras
-            .lock()
-            .unwrap()
-            .test_engine
-            .as_ref()
-            .unwrap()
-            .engine
-            .clone();
         Ok(Self {
-            engine,
+            engine: kv_engine,
             applier,
             sched,
             extras,
