@@ -45,8 +45,10 @@ use tikv::{
     storage::{
         SecondaryLocksStatus, Storage, TxnStatus,
         errors::{
-            extract_committed, extract_key_error, extract_key_errors, extract_region_error,
-            map_kv_pairs,
+            extract_committed, extract_key_error_with_prefix, extract_key_errors_with_prefix,
+            extract_region_error, map_kv_pairs_with_prefix,
+            normalize_lock_infos_for_api_v3_with_prefix,
+            normalize_mvcc_info_for_api_v3_with_prefix, normalize_txn_key_for_api_v3_with_prefix,
         },
         kv::Engine,
         lock_manager::LockManager,
@@ -335,12 +337,27 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
         fail_unimplemented!(ctx, sink, stringify!(kv_gc));
     }
 
-    fn coprocessor(&mut self, ctx: RpcContext<'_>, req: Request, sink: UnarySink<Response>) {
+    fn coprocessor(&mut self, ctx: RpcContext<'_>, mut req: Request, sink: UnarySink<Response>) {
         forward_unary!(self.proxy, coprocessor, ctx, req, sink);
         let begin_instant = Instant::now_coarse();
-        let future = future_copr(&self.copr, Some(ctx.peer()), req);
+        let is_api_v3 = req.get_context().get_api_version() == ApiVersion::V3;
+        let v3_txn_prefix = api_v3_txn_prefix_from_context(req.get_context());
+        let (rewrite_error, future) =
+            match check_and_rewrite_coprocessor_request_for_active_layout(&mut req) {
+                Ok(()) => (None, Some(future_copr(&self.copr, Some(ctx.peer()), req))),
+                Err(e) => (Some(e), None),
+            };
         let task = async move {
-            let resp = future.await?.consume();
+            let mut resp = match rewrite_error {
+                Some(e) => coprocessor_error_response(e),
+                None => future
+                    .expect("coprocessor future must exist")
+                    .await?
+                    .consume(),
+            };
+            if is_api_v3 {
+                normalize_coprocessor_response_for_api_v3(&mut resp, v3_txn_prefix.as_deref());
+            }
             sink.success(resp).await?;
             GRPC_MSG_HISTOGRAM_STATIC
                 .coprocessor
@@ -546,20 +563,40 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
     fn coprocessor_stream(
         &mut self,
         ctx: RpcContext<'_>,
-        req: Request,
+        mut req: Request,
         mut sink: ServerStreamingSink<Response>,
     ) {
         let begin_instant = Instant::now_coarse();
+        let is_api_v3 = req.get_context().get_api_version() == ApiVersion::V3;
+        let v3_txn_prefix = api_v3_txn_prefix_from_context(req.get_context());
 
-        let mut stream = self
-            .copr
-            .parse_and_handle_stream_request(req, Some(ctx.peer()))
-            .map(|resp| {
-                GrpcResult::<(Response, WriteFlags)>::Ok((
+        let mut stream = match check_and_rewrite_coprocessor_request_for_active_layout(&mut req) {
+            Ok(()) => self
+                .copr
+                .parse_and_handle_stream_request(req, Some(ctx.peer()))
+                .map(move |mut resp| {
+                    if is_api_v3 {
+                        normalize_coprocessor_response_for_api_v3(
+                            &mut resp,
+                            v3_txn_prefix.as_deref(),
+                        );
+                    }
+                    GrpcResult::<(Response, WriteFlags)>::Ok((
+                        resp,
+                        WriteFlags::default().buffer_hint(true),
+                    ))
+                })
+                .boxed(),
+            Err(e) => {
+                let resp = coprocessor_error_response(e);
+                future::ready(GrpcResult::<(Response, WriteFlags)>::Ok((
                     resp,
                     WriteFlags::default().buffer_hint(true),
-                ))
-            });
+                )))
+                .into_stream()
+                .boxed()
+            }
+        };
         let future = async move {
             match sink.send_all(&mut stream).await.map_err(Error::from) {
                 Ok(_) => {
@@ -751,17 +788,42 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
     ) {
         forward_unary!(self.proxy, read_index, ctx, req, sink);
         let begin_instant = Instant::now_coarse();
+        let request_ctx = req.get_context();
+        let is_api_v3 = request_ctx.get_api_version() == ApiVersion::V3;
+        let v3_txn_prefix = api_v3_txn_prefix_from_context(request_ctx);
+        if let Err(e) = ActiveLayout::check_request(request_ctx) {
+            let message = format!("{}", e);
+            let task = async move {
+                let mut resp = ReadIndexResponse::default();
+                resp.mut_region_error().set_message(message);
+                sink.success(resp).await?;
+                ServerResult::Ok(())
+            }
+            .map_err(|e| {
+                debug!("kv rpc failed";
+                    "request" => "read_index",
+                    "err" => ?e
+                );
+                GRPC_MSG_FAIL_COUNTER.read_index.inc();
+            })
+            .map(|_| ());
+            ctx.spawn(task);
+            return;
+        }
 
-        let region_id = req.get_context().get_region_id();
+        let region_id = request_ctx.get_region_id();
         let mut cmd = RaftCmdRequest::default();
         let mut header = RaftRequestHeader::default();
         let mut inner_req = RaftRequest::default();
         inner_req.set_cmd_type(CmdType::ReadIndex);
         inner_req.mut_read_index().set_start_ts(req.get_start_ts());
+        let mut key_rewriter = KeyRewriter::<ActiveLayout>::default();
         for r in req.get_ranges() {
             let mut range = kvproto::kvrpcpb::KeyRange::default();
-            range.set_start_key(Key::from_raw(r.get_start_key()).into_encoded());
-            range.set_end_key(Key::from_raw(r.get_end_key()).into_encoded());
+            let start_key = key_rewriter.encode_txn_range_start_key(request_ctx, r.get_start_key());
+            let end_key = key_rewriter.encode_txn_range_end_key(request_ctx, r.get_end_key());
+            range.set_start_key(start_key.into_encoded());
+            range.set_end_key(end_key.into_encoded());
             inner_req.mut_read_index().mut_key_ranges().push(range);
         }
         header.set_region_id(req.get_context().get_region_id());
@@ -805,7 +867,14 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
                 } else {
                     let mut read_index_resp = raft_resps[0].take_read_index();
                     if read_index_resp.has_locked() {
-                        resp.set_locked(read_index_resp.take_locked());
+                        let mut lock_info = read_index_resp.take_locked();
+                        if is_api_v3 {
+                            normalize_lock_infos_for_api_v3_with_prefix(
+                                std::slice::from_mut(&mut lock_info),
+                                v3_txn_prefix.as_deref(),
+                            );
+                        }
+                        resp.set_locked(lock_info);
                     } else {
                         resp.set_read_index(read_index_resp.get_read_index());
                     }
@@ -1836,6 +1905,7 @@ fn future_get<L: LockManager, F: KvFormat>(
     }
     let grpc_req_size = req.compute_size() as u64;
     let ctx = req.take_context();
+    let v3_txn_prefix = api_v3_txn_prefix_from_context(&ctx);
     set_tls_trace_ctx(TraceContext::from_proto(
         ctx.get_trace_id(),
         ctx.get_trace_control_flags(),
@@ -1877,7 +1947,9 @@ fn future_get<L: LockManager, F: KvFormat>(
                         None => resp.set_not_found(true),
                     }
                 }
-                Err(e) => resp.set_error(extract_key_error(&e)),
+                Err(e) => {
+                    resp.set_error(extract_key_error_with_prefix(&e, v3_txn_prefix.as_deref()))
+                }
             }
         }
         GLOBAL_TRACKERS.remove(tracker);
@@ -1918,6 +1990,7 @@ fn future_scan<L: LockManager, F: KvFormat>(
     }
     let grpc_req_size = req.compute_size() as u64;
     let ctx = req.take_context();
+    let v3_txn_prefix = api_v3_txn_prefix_from_context(&ctx);
     set_tls_trace_ctx(TraceContext::from_proto(
         ctx.get_trace_id(),
         ctx.get_trace_control_flags(),
@@ -1969,7 +2042,9 @@ fn future_scan<L: LockManager, F: KvFormat>(
                             "count" => kv_res.len(),
                         );
                     }
-                    resp.set_pairs(map_kv_pairs(kv_res).into());
+                    resp.set_pairs(
+                        map_kv_pairs_with_prefix(kv_res, v3_txn_prefix.as_deref()).into(),
+                    );
                 }
                 Err(e) => {
                     if let Some((start_key, end_key)) = rev_range {
@@ -1979,7 +2054,7 @@ fn future_scan<L: LockManager, F: KvFormat>(
                             "error" => ?e,
                         );
                     }
-                    let key_error = extract_key_error(&e);
+                    let key_error = extract_key_error_with_prefix(&e, v3_txn_prefix.as_deref());
                     resp.set_error(key_error.clone());
                     // Set key_error in the first kv_pair for backward compatibility.
                     let mut pair = KvPair::default();
@@ -2005,6 +2080,7 @@ fn future_batch_get<L: LockManager, F: KvFormat>(
     }
     let grpc_req_size = req.compute_size() as u64;
     let ctx = req.take_context();
+    let v3_txn_prefix = api_v3_txn_prefix_from_context(&ctx);
     set_tls_trace_ctx(TraceContext::from_proto(
         ctx.get_trace_id(),
         ctx.get_trace_control_flags(),
@@ -2037,7 +2113,7 @@ fn future_batch_get<L: LockManager, F: KvFormat>(
         } else {
             match v {
                 Ok((kv_res, stats)) => {
-                    let pairs = map_kv_pairs(kv_res);
+                    let pairs = map_kv_pairs_with_prefix(kv_res, v3_txn_prefix.as_deref());
                     let exec_detail_v2 = resp.mut_exec_details_v2();
                     let scan_detail_v2 = exec_detail_v2.mut_scan_detail_v2();
                     stats.stats.write_scan_detail(scan_detail_v2);
@@ -2052,7 +2128,7 @@ fn future_batch_get<L: LockManager, F: KvFormat>(
                     resp.set_pairs(pairs.into());
                 }
                 Err(e) => {
-                    let key_error = extract_key_error(&e);
+                    let key_error = extract_key_error_with_prefix(&e, v3_txn_prefix.as_deref());
                     resp.set_error(key_error.clone());
                     // Set key_error in the first kv_pair for backward compatibility.
                     let mut pair = KvPair::default();
@@ -2091,6 +2167,8 @@ fn future_scan_lock<L: LockManager, F: KvFormat>(
     with_tls_tracker(|tracker| {
         tracker.metrics.grpc_req_size = grpc_req_size;
     });
+    let is_api_v3 = ctx.get_api_version() == ApiVersion::V3;
+    let v3_txn_prefix = api_v3_txn_prefix_from_context(&ctx);
     let mut key_rewriter = KeyRewriter::<ActiveLayout>::default();
     let start_key =
         key_rewriter.encode_txn_range_start_key_maybe_unbounded(&ctx, req.get_start_key());
@@ -2111,8 +2189,18 @@ fn future_scan_lock<L: LockManager, F: KvFormat>(
             resp.set_region_error(err);
         } else {
             match v {
-                Ok(locks) => resp.set_locks(locks.into()),
-                Err(e) => resp.set_error(extract_key_error(&e)),
+                Ok(mut locks) => {
+                    if is_api_v3 {
+                        normalize_lock_infos_for_api_v3_with_prefix(
+                            &mut locks,
+                            v3_txn_prefix.as_deref(),
+                        );
+                    }
+                    resp.set_locks(locks.into());
+                }
+                Err(e) => {
+                    resp.set_error(extract_key_error_with_prefix(&e, v3_txn_prefix.as_deref()))
+                }
             }
         }
         GLOBAL_TRACKERS.remove(tracker);
@@ -2163,6 +2251,64 @@ fn future_delete_range<L: LockManager, F: KvFormat>(
     .boxed()
 }
 
+fn api_v3_txn_prefix_from_context(ctx: &Context) -> Option<Vec<u8>> {
+    if ctx.get_api_version() != ApiVersion::V3 {
+        return None;
+    }
+    ActiveLayout::identity_from_context(ctx)
+        .ok()
+        .map(ActiveLayout::txn_keyspace_prefix)
+}
+
+fn check_and_rewrite_coprocessor_request_for_active_layout(req: &mut Request) -> ServerResult<()> {
+    ActiveLayout::check_request(req.get_context())?;
+    if req.get_context().get_api_version() != ApiVersion::V3 {
+        return Ok(());
+    }
+
+    let context = req.get_context().clone();
+    let identity = ActiveLayout::identity_from_context(&context)?;
+    let mut key_rewriter = KeyRewriter::<ActiveLayout>::default();
+    for range in req.mut_ranges().iter_mut() {
+        let start_key = if range.get_start().is_empty() {
+            ActiveLayout::keyspace_start_key(identity)
+        } else {
+            key_rewriter.physical_txn_key_bytes(&context, range.get_start())
+        };
+        let end_key = if range.get_end().is_empty() {
+            ActiveLayout::keyspace_end_key(identity)
+        } else {
+            key_rewriter.physical_txn_key_bytes(&context, range.get_end())
+        };
+        range.set_start(start_key);
+        range.set_end(end_key);
+    }
+    Ok(())
+}
+
+fn coprocessor_error_response(err: Error) -> Response {
+    let mut resp = Response::default();
+    resp.set_other_error(err.to_string());
+    resp
+}
+
+fn normalize_coprocessor_response_for_api_v3(resp: &mut Response, expected_prefix: Option<&[u8]>) {
+    if resp.has_locked() {
+        normalize_lock_infos_for_api_v3_with_prefix(
+            std::slice::from_mut(resp.mut_locked()),
+            expected_prefix,
+        );
+    }
+    for batch_resp in resp.mut_batch_responses().iter_mut() {
+        if batch_resp.has_locked() {
+            normalize_lock_infos_for_api_v3_with_prefix(
+                std::slice::from_mut(batch_resp.mut_locked()),
+                expected_prefix,
+            );
+        }
+    }
+}
+
 fn future_copr<E: Engine>(
     copr: &Endpoint<E>,
     peer: Option<String>,
@@ -2201,6 +2347,10 @@ macro_rules! txn_command_future {
                 tracker.write_ru_v2($resp.mut_exec_details_v2().mut_ru_v2());
             });
         });
+    };
+
+    ($fn_name: ident, $req_ty: ident, $resp_ty: ident, ($req: ident) {$($prelude: stmt)*}; ($v: ident, $resp: ident) $else_branch: block ) => {
+        txn_command_future!(inner $fn_name, $req_ty, $resp_ty, ($req) {$($prelude)*}; ($v, $resp, tracker) { $else_branch });
     };
 
     ($fn_name: ident, $req_ty: ident, $resp_ty: ident, ($v: ident, $resp: ident) $else_branch: block ) => {
@@ -2250,55 +2400,99 @@ macro_rules! txn_command_future {
     };
 }
 
-txn_command_future!(future_prewrite, PrewriteRequest, PrewriteResponse, (v, resp, tracker) {{
+txn_command_future!(future_prewrite, PrewriteRequest, PrewriteResponse,
+    (req) {
+        let v3_txn_prefix = api_v3_txn_prefix_from_context(req.get_context())
+    };
+    (v, resp, tracker) {{
     if let Ok(v) = &v {
         resp.set_min_commit_ts(v.min_commit_ts.into_inner());
         resp.set_one_pc_commit_ts(v.one_pc_commit_ts.into_inner());
     }
-    resp.set_errors(extract_key_errors(v.map(|v| v.locks)).into());
+    resp.set_errors(extract_key_errors_with_prefix(
+        v.map(|v| v.locks),
+        v3_txn_prefix.as_deref(),
+    ).into());
 }});
-txn_command_future!(future_acquire_pessimistic_lock, PessimisticLockRequest, PessimisticLockResponse, (v, resp, tracker) {
+txn_command_future!(future_acquire_pessimistic_lock, PessimisticLockRequest, PessimisticLockResponse,
+    (req) {
+        let v3_txn_prefix = api_v3_txn_prefix_from_context(req.get_context())
+    };
+    (v, resp, tracker) {
     match v {
         Ok(Ok(res)) => {
             let (values, not_founds) = res.into_legacy_values_and_not_founds();
             resp.set_values(values.into());
             resp.set_not_founds(not_founds);
         },
-        Err(e) | Ok(Err(e)) => resp.set_errors(vec![extract_key_error(&e)].into()),
+        Err(e) | Ok(Err(e)) => resp.set_errors(vec![extract_key_error_with_prefix(
+            &e,
+            v3_txn_prefix.as_deref(),
+        )].into()),
     }
 });
-txn_command_future!(future_pessimistic_rollback, PessimisticRollbackRequest, PessimisticRollbackResponse, (v, resp, tracker) {
-    resp.set_errors(extract_key_errors(v).into())
+txn_command_future!(future_pessimistic_rollback, PessimisticRollbackRequest, PessimisticRollbackResponse,
+    (req) {
+        let v3_txn_prefix = api_v3_txn_prefix_from_context(req.get_context())
+    };
+    (v, resp, tracker) {
+    resp.set_errors(extract_key_errors_with_prefix(
+        v,
+        v3_txn_prefix.as_deref(),
+    ).into())
 });
-txn_command_future!(future_batch_rollback, BatchRollbackRequest, BatchRollbackResponse, (v, resp, tracker) {
+txn_command_future!(future_batch_rollback, BatchRollbackRequest, BatchRollbackResponse,
+    (req) {
+        let v3_txn_prefix = api_v3_txn_prefix_from_context(req.get_context())
+    };
+    (v, resp, tracker) {
     if let Err(e) = v {
-        resp.set_error(extract_key_error(&e));
+        resp.set_error(extract_key_error_with_prefix(&e, v3_txn_prefix.as_deref()));
     }
 });
-txn_command_future!(future_resolve_lock, ResolveLockRequest, ResolveLockResponse, (v, resp, tracker) {
+txn_command_future!(future_resolve_lock, ResolveLockRequest, ResolveLockResponse,
+    (req) {
+        let v3_txn_prefix = api_v3_txn_prefix_from_context(req.get_context())
+    };
+    (v, resp, tracker) {
     if let Err(e) = v {
-        resp.set_error(extract_key_error(&e));
+        resp.set_error(extract_key_error_with_prefix(&e, v3_txn_prefix.as_deref()));
     }
 });
-txn_command_future!(future_commit, CommitRequest, CommitResponse, (v, resp, tracker) {
+txn_command_future!(future_commit, CommitRequest, CommitResponse,
+    (req) {
+        let v3_txn_prefix = api_v3_txn_prefix_from_context(req.get_context())
+    };
+    (v, resp, tracker) {
     match v {
         Ok(TxnStatus::Committed { commit_ts }) => {
             resp.set_commit_version(commit_ts.into_inner())
         }
         Ok(_) => unreachable!(),
-        Err(e) => resp.set_error(extract_key_error(&e)),
+        Err(e) => resp.set_error(extract_key_error_with_prefix(
+            &e,
+            v3_txn_prefix.as_deref(),
+        )),
     }
 });
-txn_command_future!(future_cleanup, CleanupRequest, CleanupResponse, (v, resp) {
+txn_command_future!(future_cleanup, CleanupRequest, CleanupResponse,
+    (req) {
+        let v3_txn_prefix = api_v3_txn_prefix_from_context(req.get_context())
+    };
+    (v, resp) {
     if let Err(e) = v {
         if let Some(ts) = extract_committed(&e) {
             resp.set_commit_version(ts.into_inner());
         } else {
-            resp.set_error(extract_key_error(&e));
+            resp.set_error(extract_key_error_with_prefix(&e, v3_txn_prefix.as_deref()));
         }
     }
 });
-txn_command_future!(future_txn_heart_beat, TxnHeartBeatRequest, TxnHeartBeatResponse, (v, resp, tracker) {
+txn_command_future!(future_txn_heart_beat, TxnHeartBeatRequest, TxnHeartBeatResponse,
+    (req) {
+        let v3_txn_prefix = api_v3_txn_prefix_from_context(req.get_context())
+    };
+    (v, resp, tracker) {
     match v {
         Ok(txn_status) => {
             if let TxnStatus::Uncommitted { lock, .. } = txn_status {
@@ -2307,10 +2501,19 @@ txn_command_future!(future_txn_heart_beat, TxnHeartBeatRequest, TxnHeartBeatResp
                 unreachable!();
             }
         }
-        Err(e) => resp.set_error(extract_key_error(&e)),
+        Err(e) => resp.set_error(extract_key_error_with_prefix(
+            &e,
+            v3_txn_prefix.as_deref(),
+        )),
     }
 });
 txn_command_future!(future_check_txn_status, CheckTxnStatusRequest, CheckTxnStatusResponse,
+    (req) {
+        let (is_api_v3, v3_txn_prefix) = (
+            req.get_context().get_api_version() == ApiVersion::V3,
+            api_v3_txn_prefix_from_context(req.get_context()),
+        )
+    };
     (v, resp, tracker) {
         match v {
             Ok(txn_status) => match txn_status {
@@ -2326,37 +2529,89 @@ txn_command_future!(future_check_txn_status, CheckTxnStatusRequest, CheckTxnStat
                     }
                     resp.set_lock_ttl(lock.ttl);
                     let primary = lock.primary.clone();
-                    resp.set_lock_info(lock.into_lock_info(primary));
+                    let mut lock_info = lock.into_lock_info(primary);
+                    if is_api_v3 {
+                        normalize_lock_infos_for_api_v3_with_prefix(
+                            std::slice::from_mut(&mut lock_info),
+                            v3_txn_prefix.as_deref(),
+                        );
+                    }
+                    resp.set_lock_info(lock_info);
                 }
                 TxnStatus::PessimisticRollBack => resp.set_action(Action::TtlExpirePessimisticRollback),
                 TxnStatus::LockNotExistDoNothing => resp.set_action(Action::LockNotExistDoNothing),
             },
-            Err(e) => resp.set_error(extract_key_error(&e)),
+            Err(e) => resp.set_error(extract_key_error_with_prefix(
+                &e,
+                v3_txn_prefix.as_deref(),
+            )),
         }
 });
-txn_command_future!(future_check_secondary_locks, CheckSecondaryLocksRequest, CheckSecondaryLocksResponse, (status, resp, tracker) {
+txn_command_future!(future_check_secondary_locks, CheckSecondaryLocksRequest, CheckSecondaryLocksResponse,
+    (req) {
+        let (is_api_v3, v3_txn_prefix) = (
+            req.get_context().get_api_version() == ApiVersion::V3,
+            api_v3_txn_prefix_from_context(req.get_context()),
+        )
+    };
+    (status, resp, tracker) {
     match status {
-        Ok(SecondaryLocksStatus::Locked(locks)) => {
+        Ok(SecondaryLocksStatus::Locked(mut locks)) => {
+            if is_api_v3 {
+                normalize_lock_infos_for_api_v3_with_prefix(
+                    &mut locks,
+                    v3_txn_prefix.as_deref(),
+                );
+            }
             resp.set_locks(locks.into());
         },
         Ok(SecondaryLocksStatus::Committed(ts)) => {
             resp.set_commit_ts(ts.into_inner());
         },
         Ok(SecondaryLocksStatus::RolledBack) => {},
-        Err(e) => resp.set_error(extract_key_error(&e)),
+        Err(e) => resp.set_error(extract_key_error_with_prefix(
+            &e,
+            v3_txn_prefix.as_deref(),
+        )),
     }
 });
-txn_command_future!(future_mvcc_get_by_key, MvccGetByKeyRequest, MvccGetByKeyResponse, (v, resp) {
+txn_command_future!(future_mvcc_get_by_key, MvccGetByKeyRequest, MvccGetByKeyResponse,
+    (req) {
+        let (is_api_v3, v3_txn_prefix) = (
+            req.get_context().get_api_version() == ApiVersion::V3,
+            api_v3_txn_prefix_from_context(req.get_context()),
+        )
+    };
+    (v, resp) {
     match v {
-        Ok(mvcc) => resp.set_info(mvcc.into_proto()),
+        Ok(mvcc) => {
+            let mut info = mvcc.into_proto();
+            if is_api_v3 {
+                normalize_mvcc_info_for_api_v3_with_prefix(&mut info, v3_txn_prefix.as_deref());
+            }
+            resp.set_info(info);
+        }
         Err(e) => resp.set_error(format!("{}", e)),
     }
 });
-txn_command_future!(future_mvcc_get_by_start_ts, MvccGetByStartTsRequest, MvccGetByStartTsResponse, (v, resp) {
+txn_command_future!(future_mvcc_get_by_start_ts, MvccGetByStartTsRequest, MvccGetByStartTsResponse,
+    (req) {
+        let (is_api_v3, v3_txn_prefix) = (
+            req.get_context().get_api_version() == ApiVersion::V3,
+            api_v3_txn_prefix_from_context(req.get_context()),
+        )
+    };
+    (v, resp) {
     match v {
         Ok(Some((k, vv))) => {
-            resp.set_key(k.into_raw().unwrap());
-            resp.set_info(vv.into_proto());
+            let mut key = k.into_raw().unwrap();
+            let mut info = vv.into_proto();
+            if is_api_v3 {
+                normalize_txn_key_for_api_v3_with_prefix(&mut key, v3_txn_prefix.as_deref());
+                normalize_mvcc_info_for_api_v3_with_prefix(&mut info, v3_txn_prefix.as_deref());
+            }
+            resp.set_key(key);
+            resp.set_info(info);
         }
         Ok(None) => {
             resp.set_info(Default::default());
@@ -2482,10 +2737,95 @@ impl HealthFeedbackAttacher {
 mod tests {
     use std::thread;
 
+    #[cfg(feature = "api-v3-only")]
+    use api_version::{KeyspaceId, KeyspaceIdentity, NamespaceId};
     use futures::{channel::oneshot, executor::block_on};
     use tikv_util::sys::thread::StdThreadBuildWrapper;
 
     use super::*;
+
+    #[cfg(feature = "api-v3-only")]
+    fn test_v3_txn_key(user_key: &[u8]) -> Vec<u8> {
+        let identity = KeyspaceIdentity::new(NamespaceId::new(1), KeyspaceId::new(7).unwrap());
+        let mut key = ActiveLayout::txn_keyspace_prefix(identity);
+        key.extend_from_slice(user_key);
+        key
+    }
+
+    #[cfg(feature = "api-v3-only")]
+    fn test_lock_info(user_key: &[u8], primary: &[u8], secondary: &[u8]) -> LockInfo {
+        let mut lock_info = LockInfo::default();
+        lock_info.set_key(test_v3_txn_key(user_key));
+        lock_info.set_primary_lock(test_v3_txn_key(primary));
+        lock_info.mut_secondaries().push(test_v3_txn_key(secondary));
+        lock_info
+    }
+
+    #[cfg(feature = "api-v3-only")]
+    #[test]
+    fn test_normalize_coprocessor_response_for_api_v3_strips_batch_locked_prefixes() {
+        let mut resp = Response::default();
+        resp.set_locked(test_lock_info(b"top-key", b"top-primary", b"top-secondary"));
+
+        let mut batch_resp = StoreBatchTaskResponse::default();
+        batch_resp.set_locked(test_lock_info(
+            b"batch-key",
+            b"batch-primary",
+            b"batch-secondary",
+        ));
+        resp.mut_batch_responses().push(batch_resp);
+
+        normalize_coprocessor_response_for_api_v3(&mut resp, None);
+
+        let top_locked = resp.get_locked();
+        assert_eq!(top_locked.get_key(), b"top-key");
+        assert_eq!(top_locked.get_primary_lock(), b"top-primary");
+        assert_eq!(top_locked.get_secondaries()[0], b"top-secondary".to_vec());
+
+        let batch_locked = resp.get_batch_responses()[0].get_locked();
+        assert_eq!(batch_locked.get_key(), b"batch-key");
+        assert_eq!(batch_locked.get_primary_lock(), b"batch-primary");
+        assert_eq!(
+            batch_locked.get_secondaries()[0],
+            b"batch-secondary".to_vec()
+        );
+    }
+
+    #[cfg(feature = "api-v3-only")]
+    #[test]
+    fn test_rewrite_coprocessor_request_for_api_v3_rewrites_user_ranges() {
+        let identity = KeyspaceIdentity::new(NamespaceId::new(1), KeyspaceId::new(7).unwrap());
+        let mut pb_identity = kvproto::apipb::KeyspaceIdentity::default();
+        pb_identity.set_namespace_id(1);
+        pb_identity.set_keyspace_id(7);
+
+        let mut req = Request::default();
+        req.mut_context().set_api_version(ApiVersion::V3);
+        req.mut_context().set_keyspace_identity(pb_identity);
+        let mut explicit_range = kvproto::coprocessor::KeyRange::default();
+        explicit_range.set_start(b"a".to_vec());
+        explicit_range.set_end(b"z".to_vec());
+        req.mut_ranges().push(explicit_range);
+        req.mut_ranges()
+            .push(kvproto::coprocessor::KeyRange::default());
+
+        check_and_rewrite_coprocessor_request_for_active_layout(&mut req).unwrap();
+
+        let mut expected_start = ActiveLayout::txn_keyspace_prefix(identity);
+        expected_start.extend_from_slice(b"a");
+        let mut expected_end = ActiveLayout::txn_keyspace_prefix(identity);
+        expected_end.extend_from_slice(b"z");
+        assert_eq!(req.get_ranges()[0].get_start(), expected_start);
+        assert_eq!(req.get_ranges()[0].get_end(), expected_end);
+        assert_eq!(
+            req.get_ranges()[1].get_start(),
+            ActiveLayout::keyspace_start_key(identity)
+        );
+        assert_eq!(
+            req.get_ranges()[1].get_end(),
+            ActiveLayout::keyspace_end_key(identity)
+        );
+    }
 
     #[test]
     fn test_poll_future_notify_with_slow_source() {

@@ -10,6 +10,8 @@ pub struct CloudReader {
     pub(crate) snapshot: kvengine::SnapAccess,
     fill_cache: bool,
     pub statistics: tikv_kv::Statistics,
+    lower_bound: Option<Key>,
+    upper_bound: Option<Key>,
     /// Cached EXTRA_CF iterator for reuse across multiple conflict checks
     cached_extra_cf_iter: Option<kvengine::read::Iterator>,
 }
@@ -20,8 +22,15 @@ impl CloudReader {
             snapshot,
             fill_cache,
             statistics: tikv_kv::Statistics::default(),
+            lower_bound: None,
+            upper_bound: None,
             cached_extra_cf_iter: None,
         }
+    }
+
+    pub fn set_range(&mut self, lower: Option<Key>, upper: Option<Key>) {
+        self.lower_bound = lower;
+        self.upper_bound = upper;
     }
 
     fn get_commit_by_item(
@@ -489,6 +498,9 @@ impl CloudReader {
         let mut it = self
             .snapshot
             .new_iterator(WRITE_CF, false, true, None, self.fill_cache);
+        if let (Some(lower), Some(upper)) = (&self.lower_bound, &self.upper_bound) {
+            it.set_range(Bytes::from(lower.to_raw()?), Bytes::from(upper.to_raw()?));
+        }
         it.rewind();
         while it.valid() {
             debug_assert!(!kvengine::table::is_deleted(it.meta()));

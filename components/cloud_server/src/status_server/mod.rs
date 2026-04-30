@@ -3773,6 +3773,7 @@ fn get_first_path_segment(path: &str) -> &str {
 
 #[cfg(test)]
 mod tests {
+    use api_version::ActiveLayout;
     use hyper::{Body, Request, header::CONTENT_TYPE};
 
     use super::get_first_path_segment;

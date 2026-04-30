@@ -226,18 +226,18 @@ impl<L: ApiLayout> KeyRewriter<L> {
         ctx: &Context,
         start_rpc: &[u8],
         end_rpc: &[u8],
-        reverse: bool,
+        _reverse: bool,
     ) -> (Key, Option<Key>) {
         #[cfg(feature = "api-v3-only")]
         {
             let identity = Self::identity_from_checked_context(ctx);
             let start_key = if start_rpc.is_empty() {
-                Self::keyspace_bound_key(identity, !reverse)
+                Self::keyspace_bound_key(identity, !_reverse)
             } else {
                 self.encode_key_with_identity(TXN_KEY_PREFIX, identity, start_rpc)
             };
             let end_key = if end_rpc.is_empty() {
-                Some(Self::keyspace_bound_key(identity, reverse))
+                Some(Self::keyspace_bound_key(identity, _reverse))
             } else {
                 Some(self.encode_key_with_identity(TXN_KEY_PREFIX, identity, end_rpc))
             };
@@ -276,6 +276,8 @@ impl<L: ApiLayout> KeyRewriter<L> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "api-v3-only")]
+    use kvproto::kvrpcpb::ApiVersion;
     use kvproto::kvrpcpb::Context;
 
     use super::*;
@@ -298,9 +300,16 @@ mod tests {
     #[cfg(feature = "api-v3-only")]
     #[test]
     fn test_v3_scan_range_scopes_empty_bounds_to_context_keyspace() {
+        let mut pb_identity = kvproto::apipb::KeyspaceIdentity::default();
+        pb_identity.set_namespace_id(1);
+        pb_identity.set_keyspace_id(7);
         let mut ctx = Context::default();
-        ctx.set_keyspace_id(7);
-        let identity = KeyspaceIdentity::from_keyspace_id(7).unwrap();
+        ctx.set_api_version(ApiVersion::V3);
+        ctx.set_keyspace_identity(pb_identity);
+        let identity = KeyspaceIdentity::new(
+            crate::NamespaceId::new(1),
+            crate::KeyspaceId::new(7).unwrap(),
+        );
         let mut rewriter = KeyRewriter::<ActiveLayout>::default();
 
         let (start_key, end_key) = rewriter.encode_txn_scan_range(&ctx, b"", b"", false);
