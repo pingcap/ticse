@@ -199,10 +199,26 @@ impl<S: Snapshot> super::Store for CloudStore<S> {
 }
 
 impl<S: Snapshot> CloudStore<S> {
+    #[inline]
     pub fn new(snapshot: S, start_ts: u64, bypass_locks: TsSet, fill_cache: bool) -> Self {
+        Self::new_with_kvengine_snap(
+            snapshot.get_kvengine_snap().unwrap().clone(),
+            start_ts,
+            bypass_locks,
+            fill_cache,
+        )
+    }
+
+    #[inline]
+    pub fn new_with_kvengine_snap(
+        kvengine_snap: SnapAccess,
+        start_ts: u64,
+        bypass_locks: TsSet,
+        fill_cache: bool,
+    ) -> Self {
         Self {
             marker: PhantomData,
-            snapshot: snapshot.get_kvengine_snap().unwrap().clone(),
+            snapshot: kvengine_snap,
             start_ts,
             bypass_locks,
             fill_cache,
