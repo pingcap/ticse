@@ -2746,7 +2746,21 @@ fn test_commit_primary_region_after_merge_reprewrite_with_source_rollback() {
         false,
         Duration::from_secs(10),
     );
-    std::thread::sleep(Duration::from_secs(10));
+    assert!(
+        try_wait(
+            || {
+                node_ids.iter().all(|&node_id| {
+                    cluster
+                        .get_kvengine(node_id)
+                        .get_shard_stat(source_region_id)
+                        .is_extra_cf_major_compacted()
+                })
+            },
+            10,
+        ),
+        "source region {} extra cf was not major compacted away",
+        source_region_id
+    );
 
     // Merge the source region into the secondary-side region after the
     // source-side rollback has been persisted and compacted away.
