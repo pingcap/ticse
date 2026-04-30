@@ -1890,27 +1890,23 @@ impl BackupCluster {
         }
         let mut leader_shards = HashMap::with_capacity(shard_peers.len());
         for (&id_ver, peers) in shard_peers.iter_mut() {
-            // As the backup is not performed on stores at the same time, it's possible that
-            // some followers have more up-to-date data than the leader. So we just choose
-            // the peer with largest preprocessed index, to reduce region change during
-            // preprocess. This is also mirror with the logic in merged engine.
+            // Since we enabled raft pre-vote, the correct leader must have the max term and
+            // then max last index.
             // Also sort by store_id (descending) to get peer with smallest store id as
             // leader, to make the result determined and improve efficiency for
             // retry.
             peers.sort_by(|a, b| {
-                let peer_a = (
-                    a.raft_state.get_last_preprocessed_index(),
-                    a.raft_state.get_last_index(),
+                let term_last_a = (
                     a.raft_state.get_term(),
+                    a.raft_state.get_last_index(),
                     !a.store_id,
                 );
-                let peer_b = (
-                    b.raft_state.get_last_preprocessed_index(),
-                    b.raft_state.get_last_index(),
+                let term_last_b = (
                     b.raft_state.get_term(),
+                    b.raft_state.get_last_index(),
                     !b.store_id,
                 );
-                peer_a.cmp(&peer_b)
+                term_last_a.cmp(&term_last_b)
             });
             let mut leader = peers.pop().unwrap();
             if leader.raft_state.get_commit() < leader.raft_state.get_last_index() {
