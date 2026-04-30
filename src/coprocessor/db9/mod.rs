@@ -3310,6 +3310,27 @@ fn temporal_values_support_equality_and_ordering() {
 
 #[cfg(test)]
 #[test]
+fn jsonb_equality_uses_pg_semantics_for_object_order_and_numbers() {
+    assert_eq!(
+        values_equal(
+            &StoredValue::Jsonb(r#"{"a":1,"b":2}"#.to_owned()),
+            &StoredValue::Jsonb(r#"{"b":2,"a":1}"#.to_owned()),
+        )
+        .unwrap(),
+        Some(true)
+    );
+    assert_eq!(
+        values_equal(
+            &StoredValue::Jsonb(r#"{"a":[1,{"b":1.0}]}"#.to_owned()),
+            &StoredValue::Jsonb(r#"{"a":[1,{"b":1}]}"#.to_owned()),
+        )
+        .unwrap(),
+        Some(true)
+    );
+}
+
+#[cfg(test)]
+#[test]
 fn string_functions_propagate_null_args() {
     assert_eq!(
         eval_trim_function(
@@ -6613,7 +6634,7 @@ fn values_equal(left: &StoredValue, right: &StoredValue) -> Result<Option<bool>>
         (StoredValue::Date(left), StoredValue::Date(right)) => left == right,
         (StoredValue::Uuid(left), StoredValue::Uuid(right)) => left == right,
         (StoredValue::Json(left), StoredValue::Json(right)) => left == right,
-        (StoredValue::Jsonb(left), StoredValue::Jsonb(right)) => left == right,
+        (StoredValue::Jsonb(left), StoredValue::Jsonb(right)) => jsonb_values_equal(left, right)?,
         (StoredValue::Numeric(left), StoredValue::Numeric(right)) => {
             compare_stored_decimals(left, right) == Ordering::Equal
         }
