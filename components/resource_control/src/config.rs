@@ -18,6 +18,8 @@ pub struct CpuThrottleSettings {
     pub enabled: bool,
     pub keyspace_cpu_quotas: String,
     pub estimated_cpu_per_request_us: u64,
+    pub low_priority_dag_global_enabled: bool,
+    pub low_priority_dag_global_ratio: f64,
     pub keyspace_estimated_cpu_per_request_us: String,
     pub enable_adaptive_estimated_cpu_per_request_us: bool,
     pub refill_interval: ReadableDuration,
@@ -49,6 +51,8 @@ impl Default for CpuThrottleSettings {
             enabled: false,
             keyspace_cpu_quotas: String::new(),
             estimated_cpu_per_request_us: 1000,
+            low_priority_dag_global_enabled: false,
+            low_priority_dag_global_ratio: 0.6,
             keyspace_estimated_cpu_per_request_us: String::new(),
             enable_adaptive_estimated_cpu_per_request_us: true,
             refill_interval: ReadableDuration::millis(100),
@@ -227,6 +231,11 @@ impl Config {
             if self.cpu_throttle.estimated_cpu_per_request_us == 0 {
                 return Err("cpu-throttle.estimated-cpu-per-request-us cannot be 0".into());
             }
+            if !(0.0..=1.0).contains(&self.cpu_throttle.low_priority_dag_global_ratio) {
+                return Err(
+                    "cpu-throttle.low-priority-dag-global-ratio must be in range [0.0, 1.0]".into(),
+                );
+            }
             if self.cpu_throttle.enable_pd_service_limit {
                 if self.cpu_throttle.pd_service_limit_fetch_interval.0 < Duration::from_millis(1) {
                     return Err(
@@ -277,6 +286,8 @@ impl Config {
             enabled: self.get_cpu_throttle_enabled(),
             keyspace_cpu_quotas: self.cpu_throttle.keyspace_cpu_quotas.clone(),
             estimated_cpu_per_request_us: self.cpu_throttle.estimated_cpu_per_request_us,
+            low_priority_dag_global_enabled: self.cpu_throttle.low_priority_dag_global_enabled,
+            low_priority_dag_global_ratio: self.cpu_throttle.low_priority_dag_global_ratio,
             keyspace_estimated_cpu_per_request_us: self
                 .cpu_throttle
                 .keyspace_estimated_cpu_per_request_us
