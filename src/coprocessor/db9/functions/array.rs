@@ -105,6 +105,18 @@ fn array_length_at_dimension(values: &[StoredValue], dim: i32) -> Option<i32> {
     saw_nested.then_some(expected).flatten()
 }
 
+fn array_cardinality(values: &[StoredValue]) -> Option<i32> {
+    let mut count = 0_i32;
+    for value in values {
+        let addend = match value {
+            StoredValue::Array(nested) => array_cardinality(nested)?,
+            _ => 1,
+        };
+        count = count.checked_add(addend)?;
+    }
+    Some(count)
+}
+
 pub(in super::super) fn eval_array_length_function(
     function_name: &str,
     args: Vec<StoredValue>,
@@ -190,7 +202,9 @@ pub(in super::super) fn eval_cardinality_function(
     args: Vec<StoredValue>,
 ) -> Result<StoredValue> {
     eval_unary_function(function_name, args, |value| match value {
-        StoredValue::Array(values) => Ok(StoredValue::Int32(values.len() as i32)),
+        StoredValue::Array(values) => Ok(array_cardinality(&values)
+            .map(StoredValue::Int32)
+            .unwrap_or(StoredValue::Null)),
         _ => Ok(StoredValue::Null),
     })
 }
@@ -608,6 +622,25 @@ mod tests {
             )
             .unwrap(),
             StoredValue::Null
+        );
+        assert_eq!(
+            eval_cardinality_function("cardinality", vec![nested_array()]).unwrap(),
+            StoredValue::Int32(4)
+        );
+        assert_eq!(
+            eval_cardinality_function(
+                "cardinality",
+                vec![StoredValue::Array(vec![
+                    StoredValue::Array(vec![StoredValue::Int32(1), StoredValue::Null]),
+                    StoredValue::Array(vec![StoredValue::Int32(3)]),
+                ])]
+            )
+            .unwrap(),
+            StoredValue::Int32(3)
+        );
+        assert_eq!(
+            eval_cardinality_function("cardinality", vec![StoredValue::Array(vec![])]).unwrap(),
+            StoredValue::Int32(0)
         );
         assert_eq!(
             eval_array_length_function(

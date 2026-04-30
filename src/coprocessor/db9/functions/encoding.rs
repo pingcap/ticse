@@ -79,6 +79,7 @@ pub(in super::super) fn eval_md5_function(
 ) -> Result<StoredValue> {
     eval_unary_function(function_name, args, |value| {
         let bytes = match value {
+            StoredValue::Null => return Ok(StoredValue::Null),
             StoredValue::Text(value) => value.into_bytes(),
             StoredValue::Bytes(value) => value,
             other => stored_value_to_string(&other)?.into_bytes(),
@@ -95,6 +96,7 @@ pub(in super::super) fn eval_sha256_function(
 
     eval_unary_function(function_name, args, |value| {
         let bytes = match value {
+            StoredValue::Null => return Ok(StoredValue::Null),
             StoredValue::Text(value) => value.into_bytes(),
             StoredValue::Bytes(value) => value,
             other => stored_value_to_string(&other)?.into_bytes(),

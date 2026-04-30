@@ -18,7 +18,8 @@ pub(in super::super) fn eval_concat_ws_function(args: Vec<StoredValue>) -> Resul
     let separator = match iter.next() {
         Some(StoredValue::Text(value)) => value,
         Some(StoredValue::Null) => return Ok(StoredValue::Null),
-        Some(_) | None => String::new(),
+        Some(other) => stored_value_to_string(&other)?,
+        None => String::new(),
     };
 
     let mut result = String::new();
