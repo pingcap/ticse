@@ -483,6 +483,7 @@ impl BgServiceWorker {
 
         let mut result = self.sub_compaction_pool.compact_epoch(
             self.dir.as_path(),
+            engine_id,
             self.rate_limiter.clone(),
             self.rlog_cache.clone(),
             self.rlog_file_size,
@@ -1377,6 +1378,7 @@ mod tests {
         let rlog_epoch = 3;
         let files = write_raft_log_files(
             worker.dir.as_path(),
+            worker.manifest.get_engine_id(),
             worker.rate_limiter.clone(),
             worker.rlog_cache.clone(),
             worker.rlog_file_size,
@@ -1523,6 +1525,7 @@ mod tests {
         // Hack wal file to let RfEngine::open pass.
         let mut wal_writer = WalWriter::new(
             tmp_path2,
+            AtomicU64::new(engine_id).into(),
             &cfg,
             AtomicU32::new(cs.epoch_id + 1).into(),
             WriterType::Sync,
@@ -1916,6 +1919,7 @@ mod tests {
         let rlog_epoch = 3;
         let files = write_raft_log_files(
             worker.dir.as_path(),
+            worker.manifest.get_engine_id(),
             worker.rate_limiter.clone(),
             worker.rlog_cache.clone(),
             worker.rlog_file_size,
@@ -1944,6 +1948,7 @@ mod tests {
         });
         let files = write_raft_log_files(
             worker.dir.as_path(),
+            worker.manifest.get_engine_id(),
             worker.rate_limiter.clone(),
             worker.rlog_cache.clone(),
             worker.rlog_file_size,
