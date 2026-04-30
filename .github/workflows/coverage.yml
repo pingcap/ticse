@@ -13,50 +13,98 @@ concurrency:
 jobs:
   coverage-report:
     name: Generate Coverage Report
-    runs-on: [amd64, coverage]
+    runs-on: [amd64, ci]
     env:
-      COVERAGE_OUTPUT_DIR: /var/www/html/reports/coverage
+      COVERAGE_BUCKET: ${{ vars.MINIO_COVERAGE_BUCKET }}
+      COVERAGE_OBJECT_PREFIX: cse
     steps:
-      - name: Check Update
-        id: check-update
-        run: |
-          set -euo pipefail
-
-          SHA_FILE="${COVERAGE_OUTPUT_DIR}/github_sha.txt"
-
-          if [[ -f "${SHA_FILE}" ]]; then
-            EXISTING_SHA="$(tr -d '\n\r' < "${SHA_FILE}")"
-            if [[ "${EXISTING_SHA}" == "${{ github.sha }}" ]]; then
-              echo "run=false" >> "$GITHUB_OUTPUT"
-              echo "Coverage report for ${{ github.sha }} already exists. Skipping job."
-              exit 0
-            fi
-          fi
-
-          echo "run=true" >> "$GITHUB_OUTPUT"
       - name: Check out Code
-        if: steps.check-update.outputs.run != 'false'
         uses: actions/checkout@v4
         with:
           token: ${{ secrets.GIT_ACTION_BOT }}
-      - name: Generate Coverage Report
-        if: steps.check-update.outputs.run != 'false'
+      - name: Install AWS CLI
         run: |
           set -euo pipefail
 
-          mkdir -p ${COVERAGE_OUTPUT_DIR}
-          rm -rf -- "${COVERAGE_OUTPUT_DIR:?}/"*
-
-          make coverage-report
-
-          printf '%s\n' "${{ github.sha }}" > "${COVERAGE_OUTPUT_DIR}/github_sha.txt"
-          chmod -R +r ${COVERAGE_OUTPUT_DIR}
-          find "${COVERAGE_OUTPUT_DIR}" -type d -exec chmod +x {} \;
-
-          echo "Coverage report for ${{ github.sha }} generated at ${COVERAGE_OUTPUT_DIR}"
+          python3 -m pip install --user awscli
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Prepare Coverage Run Metadata
+        run: ./scripts/coverage/prepare_run.sh
+      - name: Check Scheduled Duplicate
+        id: check-duplicate
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.MINIO_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.MINIO_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: us-east-1
+          AWS_EC2_METADATA_DISABLED: true
+          MINIO_ENDPOINT: ${{ secrets.MINIO_ENDPOINT }}
+        run: ./scripts/coverage/check_duplicate.sh
+      - name: Prepare Coverage Tooling
+        if: steps.check-duplicate.outputs.run != 'false'
+        run: make prepare-coverage-tooling
+      - name: Collect Unit Coverage Data
+        id: collect-unit-coverage
+        if: steps.check-duplicate.outputs.run != 'false'
+        continue-on-error: true
+        run: make collect-unit-coverage-data
+      - name: Collect Integration Coverage Data
+        id: collect-integration-coverage
+        if: steps.check-duplicate.outputs.run != 'false'
+        continue-on-error: true
+        run: make collect-integration-coverage-data
+      - name: Collect Random Coverage Data
+        id: collect-random-coverage
+        if: steps.check-duplicate.outputs.run != 'false'
+        continue-on-error: true
+        run: make collect-random-coverage-data
+      - name: Generate Coverage Report
+        if: steps.check-duplicate.outputs.run != 'false'
+        run: make post-coverage-report
+      - name: Package Coverage Report
+        if: steps.check-duplicate.outputs.run != 'false'
+        run: ./scripts/coverage/package_report.sh
+      - name: Build Coverage Manifest
+        if: steps.check-duplicate.outputs.run != 'false'
+        run: ./scripts/coverage/build_manifest.py
+      - name: Upload Coverage Report to MinIO
+        if: steps.check-duplicate.outputs.run != 'false'
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.MINIO_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.MINIO_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: us-east-1
+          AWS_EC2_METADATA_DISABLED: true
+          MINIO_ENDPOINT: ${{ secrets.MINIO_ENDPOINT }}
+        run: ./scripts/coverage/upload_to_minio.sh
       - name: Upload Coverage Report Artifact
-        if: steps.check-update.outputs.run != 'false'
+        if: steps.check-duplicate.outputs.run != 'false'
         uses: actions/upload-artifact@v4
         with:
-          name: coverage-report-${{ github.sha }}
+          name: coverage-report-${{ env.COVERAGE_SHORT_SHA }}-run-${{ github.run_id }}
+          path: ${{ env.COVERAGE_STAGE_DIR }}
+      - name: Upload Raw Coverage HTML Artifact
+        if: steps.check-duplicate.outputs.run != 'false'
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-html-${{ env.COVERAGE_SHORT_SHA }}-run-${{ github.run_id }}
           path: ${{ env.COVERAGE_OUTPUT_DIR }}
+      - name: Fail Coverage Job If Test Collection Failed
+        if: ${{ always() && steps.check-duplicate.outputs.run != 'false' }}
+        run: |
+          failed_steps=()
+
+          if [ "${{ steps.collect-unit-coverage.outcome }}" != "success" ]; then
+            failed_steps+=("Collect Unit Coverage Data")
+          fi
+
+          if [ "${{ steps.collect-integration-coverage.outcome }}" != "success" ]; then
+            failed_steps+=("Collect Integration Coverage Data")
+          fi
+
+          if [ "${{ steps.collect-random-coverage.outcome }}" != "success" ]; then
+            failed_steps+=("Collect Random Coverage Data")
+          fi
+
+          if [ "${#failed_steps[@]}" -gt 0 ]; then
+            printf 'Coverage collection failed in: %s\n' "${failed_steps[*]}" >&2
+            exit 1
+          fi
