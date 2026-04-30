@@ -2300,7 +2300,7 @@ impl Shard {
             api_version::KeyspaceIdentity::from_keyspace_id(self.keyspace_id)
                 .expect("keyspace id must fit in 24 bits"),
         );
-        if prefix_len > 0 {
+        if prefix_len > 0 && self.outer_start.len() >= prefix_len {
             return &self.outer_start[0..prefix_len];
         }
         &[]
@@ -4057,7 +4057,12 @@ impl ShardRange {
     }
 
     pub fn keyspace_prefix(&self) -> &[u8] {
-        &self.outer_start[..self.keyspace_prefix_len()]
+        let prefix_len = self.keyspace_prefix_len();
+        if self.outer_start.len() >= prefix_len {
+            &self.outer_start[..prefix_len]
+        } else {
+            &[]
+        }
     }
 
     pub(crate) fn keyspace_prefix_len(&self) -> usize {
@@ -4404,12 +4409,28 @@ mod tests {
 
     #[test]
     fn test_range_keyspace_id() {
-        let mut range = ShardRange::new(&[b'x', 0, 0, 1], &[b'x', 0, 0, 2]);
-        assert_eq!(range.keyspace_id, 1);
-        range = ShardRange::new(&[], GLOBAL_SHARD_END_KEY);
+        #[cfg(not(feature = "api-v3-only"))]
+        {
+            let range = ShardRange::new(&[b'x', 0, 0, 1], &[b'x', 0, 0, 2]);
+            assert_eq!(range.keyspace_id, 1);
+        }
+        #[cfg(feature = "api-v3-only")]
+        {
+            let identity = api_version::KeyspaceIdentity::new(
+                api_version::NamespaceId::new(1),
+                api_version::KeyspaceId::new(1).unwrap(),
+            );
+            let (start, end) = ActiveLayout::txn_keyspace_range(identity);
+            let range = ShardRange::new(&start, &end);
+            assert_eq!(range.keyspace_id, 1);
+            assert_eq!(range.keyspace_prefix(), start.as_slice());
+        }
+        let mut range = ShardRange::new(&[], GLOBAL_SHARD_END_KEY);
         assert_eq!(range.keyspace_id, 0);
+        assert_eq!(range.keyspace_prefix(), b"");
         range = ShardRange::new(&[b't', 0, 0, 0], &[]);
         assert_eq!(range.keyspace_id, 0);
+        assert_eq!(range.keyspace_prefix(), b"");
     }
 
     #[test]
