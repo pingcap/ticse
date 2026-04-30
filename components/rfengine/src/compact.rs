@@ -5,7 +5,6 @@ use std::{
     fs::File,
     path::Path,
     sync::{mpsc as std_mpsc, Arc, RwLock},
-    thread,
 };
 
 use bytes::BufMut;
@@ -34,7 +33,6 @@ struct BatchCompactionResult {
     metas: Vec<PeerMeta>,
     generated_files: u64,
     cached_files: u64,
-    delayed_files: Vec<File>,
 }
 
 pub(crate) struct WrittenRlogFile {
@@ -115,7 +113,6 @@ impl SubCompactionPool {
 
         let mut first_err = None;
         let mut metas = Vec::new();
-        let mut delayed_files = Vec::new();
         let mut generated_files = 0;
         let mut cached_files = 0;
         for _ in 0..spawned {
@@ -124,7 +121,6 @@ impl SubCompactionPool {
                     metas.extend(batch_result.metas);
                     generated_files += batch_result.generated_files;
                     cached_files += batch_result.cached_files;
-                    delayed_files.extend(batch_result.delayed_files);
                 }
                 Ok(Err(err)) => {
                     first_err.get_or_insert(err);
@@ -145,8 +141,6 @@ impl SubCompactionPool {
         if let Some(err) = spawn_err.or(first_err) {
             return Err(err);
         }
-
-        sync_files(delayed_files, self.worker.pool_size())?;
 
         Ok(EpochCompactionResult {
             metas,
@@ -205,52 +199,26 @@ fn compact_peer_batches(
         metas.push(peer_meta_pb);
     }
 
+    // A sub-compaction task only reports success after all of its delayed tail
+    // writes are durable. That removes the extra epoch-level delayed-sync
+    // aggregation step and keeps the epoch boundary focused on
+    // `sync_dir + manifest publish`.
+    sync_delayed_files(delayed_files)?;
+
     Ok(BatchCompactionResult {
         metas,
         generated_files,
         cached_files,
-        delayed_files,
     })
 }
 
-fn sync_files(mut files_to_sync: Vec<File>, sync_concurrency: usize) -> Result<()> {
+fn sync_delayed_files(files_to_sync: Vec<File>) -> Result<()> {
     if files_to_sync.is_empty() {
         return Ok(());
     }
 
-    // Keep the old "small files can be synced in a grouped way" behavior so
-    // intra-epoch parallelism does not regress into per-file sync storms.
-    let group_size = (files_to_sync.len() / sync_concurrency.max(1)) + 1;
-    let mut group_files = Vec::new();
-    let mut join_handles = Vec::new();
-    for file in files_to_sync.drain(..) {
-        group_files.push(file);
-        if group_files.len() == group_size {
-            let files = std::mem::take(&mut group_files);
-            let handle = thread::spawn(move || -> std::io::Result<()> {
-                for file in files {
-                    file.sync_data()?;
-                }
-                Ok(())
-            });
-            join_handles.push(handle);
-        }
-    }
-    if !group_files.is_empty() {
-        for file in group_files {
-            file.sync_data()?;
-        }
-    }
-    for handle in join_handles {
-        match handle.join() {
-            Ok(Ok(())) => {}
-            Ok(Err(err)) => return Err(err.into()),
-            Err(_) => {
-                return Err(crate::Error::Other(
-                    "sub compaction sync worker panicked".to_owned(),
-                ));
-            }
-        }
+    for file in files_to_sync {
+        file.sync_data()?;
     }
     Ok(())
 }

@@ -72,6 +72,13 @@ fn build_sub_batches_for_compaction(
         return vec![];
     }
 
+    // Keep the old compact-worker behavior: even if a decoded/cached peer batch
+    // still carries raft logs already covered by `truncated_idx`, trim them
+    // before we estimate work or write new `.rlog` files.
+    for peer_batch in &mut peer_batches {
+        peer_batch.truncate(peer_batch.truncated_idx);
+    }
+
     let compaction_batch_size = compaction_batch_size.max(1);
     let sub_batch_count = peer_batches.len().div_ceil(compaction_batch_size);
     if sub_batch_count <= 1 {
@@ -1538,6 +1545,22 @@ mod tests {
                 1
             );
         }
+    }
+
+    #[test]
+    fn test_build_sub_batches_trims_logs_covered_by_truncated_idx() {
+        let mut peer_batch = new_peer_batch_with_payload(1, 10, 8, 16);
+        peer_batch.meta.truncated_idx = 5;
+
+        let sub_batches = build_sub_batches_for_compaction(vec![peer_batch], 2);
+
+        assert_eq!(sub_batches.len(), 1);
+        assert_eq!(sub_batches[0].len(), 1);
+        let trimmed = &sub_batches[0][0];
+        assert_eq!(trimmed.truncated_idx, 5);
+        assert_eq!(trimmed.raft_logs.front().map(|log| log.index), Some(6));
+        assert_eq!(trimmed.raft_logs.back().map(|log| log.index), Some(8));
+        assert_eq!(trimmed.raft_logs.len(), 3);
     }
 
     #[test]
