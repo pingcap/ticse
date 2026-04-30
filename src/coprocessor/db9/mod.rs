@@ -2346,6 +2346,9 @@ fn bitwise_internal_functions_match_pg_semantics() {
 #[cfg(test)]
 #[test]
 fn json_functions_support_basic_cases() {
+    let high_precision_numeric =
+        StoredValue::Numeric(parse_stored_decimal("9007199254740993.123456789").unwrap());
+
     assert_eq!(
         eval_json_build_object_function(
             "json_build_object",
@@ -2368,6 +2371,43 @@ fn json_functions_support_basic_cases() {
         )
         .unwrap(),
         StoredValue::Json(r#"[1, "hello"]"#.to_owned())
+    );
+    assert_eq!(
+        eval_to_json_function("to_json", vec![high_precision_numeric.clone()], false).unwrap(),
+        StoredValue::Json("9007199254740993.123456789".to_owned())
+    );
+    assert_eq!(
+        eval_to_json_function("to_jsonb", vec![high_precision_numeric.clone()], true).unwrap(),
+        StoredValue::Jsonb("9007199254740993.123456789".to_owned())
+    );
+    assert_eq!(
+        eval_json_build_object_function(
+            "jsonb_build_object",
+            vec![
+                StoredValue::Text("n".to_owned()),
+                high_precision_numeric.clone()
+            ],
+            true,
+        )
+        .unwrap(),
+        StoredValue::Jsonb(r#"{"n":9007199254740993.123456789}"#.to_owned())
+    );
+    assert_eq!(
+        eval_json_build_array_function(
+            "jsonb_build_array",
+            vec![high_precision_numeric.clone()],
+            true,
+        )
+        .unwrap(),
+        StoredValue::Jsonb("[9007199254740993.123456789]".to_owned())
+    );
+    assert_eq!(
+        eval_row_to_json_function(
+            "row_to_json",
+            vec![StoredValue::Array(vec![high_precision_numeric])],
+        )
+        .unwrap(),
+        StoredValue::Json(r#"{"f1":9007199254740993.123456789}"#.to_owned())
     );
     assert_eq!(
         eval_json_pretty_function(
@@ -2943,6 +2983,30 @@ fn jsonb_set_matches_pg_sql_null_strictness() {
         .unwrap(),
         StoredValue::Null
     );
+    assert_eq!(
+        eval_jsonb_set_function(
+            "jsonb_set",
+            vec![
+                StoredValue::Jsonb(r#"{"a,b":1}"#.to_owned()),
+                StoredValue::Text(r#"{a\,b}"#.to_owned()),
+                StoredValue::Jsonb("42".to_owned()),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Jsonb(r#"{"a,b":42}"#.to_owned())
+    );
+    assert_eq!(
+        eval_jsonb_insert_function(
+            "jsonb_insert",
+            vec![
+                StoredValue::Jsonb(r#"{"a,b":[1]}"#.to_owned()),
+                StoredValue::Text(r#"{a\,b,1}"#.to_owned()),
+                StoredValue::Jsonb("2".to_owned()),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Jsonb(r#"{"a,b":[1,2]}"#.to_owned())
+    );
 }
 
 #[cfg(test)]
@@ -3156,6 +3220,30 @@ fn round_with_null_precision_returns_null() {
     assert_eq!(
         eval_round_function("round", vec![StoredValue::Float64(20.6)]).unwrap(),
         StoredValue::Float64(21.0)
+    );
+    assert!(
+        eval_round_function(
+            "round",
+            vec![
+                StoredValue::Float64(20.6),
+                StoredValue::Int64(i64::from(i32::MAX) + 1),
+            ],
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("precision is out of range for int4")
+    );
+    assert!(
+        eval_trunc_function(
+            "trunc",
+            vec![
+                StoredValue::Float64(20.6),
+                StoredValue::Int64(i64::from(i32::MAX) + 1),
+            ],
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("precision is out of range for int4")
     );
 }
 
