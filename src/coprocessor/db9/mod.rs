@@ -1541,6 +1541,57 @@ fn grouped_partial_aggregate_early_size_guard_uses_existing_error_contract() {
 }
 
 #[cfg(test)]
+#[test]
+fn partial_aggregate_int_states_report_overflow_instead_of_wrapping() {
+    let table = test_db9_table(&[Db9TypeKind::Db9TypeKindInt64]);
+    let row = StoredRow {
+        values: vec![StoredValue::Int64(1)],
+    };
+
+    let count_spec = test_db9_aggregate_spec("COUNT", None, &[Db9TypeKind::Db9TypeKindInt64]);
+    let mut count_state = PartialAggregateState::Count(i64::MAX);
+    let err = count_state.update(&count_spec, &table, &row).unwrap_err();
+    assert!(
+        err.to_string().contains("COUNT partial state overflowed"),
+        "unexpected error: {}",
+        err
+    );
+
+    let sum_spec = test_db9_aggregate_spec(
+        "SUM",
+        Some(test_db9_column_expr(0, Db9TypeKind::Db9TypeKindInt64)),
+        &[Db9TypeKind::Db9TypeKindInt64],
+    );
+    let mut sum_state = PartialAggregateState::SumInt64(Some(i64::MAX));
+    let err = sum_state.update(&sum_spec, &table, &row).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("SUM(int8) partial state overflowed"),
+        "unexpected error: {}",
+        err
+    );
+
+    let avg_spec = test_db9_aggregate_spec(
+        "AVG",
+        Some(test_db9_column_expr(0, Db9TypeKind::Db9TypeKindInt64)),
+        &[
+            Db9TypeKind::Db9TypeKindFloat64,
+            Db9TypeKind::Db9TypeKindInt64,
+        ],
+    );
+    let mut avg_state = PartialAggregateState::AvgFloat64 {
+        sum: 0.0,
+        count: i64::MAX,
+    };
+    let err = avg_state.update(&avg_spec, &table, &row).unwrap_err();
+    assert!(
+        err.to_string().contains("AVG partial count overflowed"),
+        "unexpected error: {}",
+        err
+    );
+}
+
+#[cfg(test)]
 fn test_db9_type(kind: Db9TypeKind) -> Db9Type {
     let mut data_type = Db9Type::default();
     data_type.set_kind(kind);
@@ -1659,6 +1710,23 @@ fn test_db9_cast_expr(expr: Db9Expr, target_kind: Db9TypeKind) -> Db9Expr {
     cast.set_target_type(test_db9_type(target_kind));
     out.set_cast(cast);
     out
+}
+
+#[cfg(test)]
+fn test_db9_aggregate_spec(
+    function_name: &str,
+    arg: Option<Db9Expr>,
+    partial_state_kinds: &[Db9TypeKind],
+) -> kvproto::db9_coprocessor::Db9AggregateSpec {
+    let mut spec = kvproto::db9_coprocessor::Db9AggregateSpec::default();
+    spec.set_function_name(function_name.to_owned());
+    if let Some(arg) = arg {
+        spec.set_arg(arg);
+    }
+    for kind in partial_state_kinds {
+        spec.mut_partial_state_types().push(test_db9_type(*kind));
+    }
+    spec
 }
 
 #[cfg(test)]
@@ -2119,6 +2187,35 @@ fn stored_value_to_string_uses_pg_hex_bytea_text() {
 
 #[cfg(test)]
 #[test]
+fn stored_value_to_string_formats_temporal_values_as_sql_text() {
+    assert_eq!(
+        stored_value_to_string(&StoredValue::Timestamp(1_700_000_000_000)).unwrap(),
+        "2023-11-14 22:13:20"
+    );
+    assert_eq!(
+        stored_value_to_string(&StoredValue::Timestamp(1_700_000_000_123)).unwrap(),
+        "2023-11-14 22:13:20.123000"
+    );
+    assert_eq!(
+        stored_value_to_string(&StoredValue::Time(3_723_004_005)).unwrap(),
+        "01:02:03.004005"
+    );
+    assert_eq!(
+        stored_value_to_string(&StoredValue::Date(19_724)).unwrap(),
+        "2024-01-02"
+    );
+    assert_eq!(
+        stored_value_to_string(&StoredValue::Interval(StoredIntervalValue {
+            months: 14,
+            millis: 90_061_000,
+        }))
+        .unwrap(),
+        "1 year 2 mons 1 day 01:01:01"
+    );
+}
+
+#[cfg(test)]
+#[test]
 fn regex_functions_support_basic_cases() {
     assert_eq!(
         eval_regex_predicate_function(
@@ -2381,6 +2478,19 @@ fn json_functions_support_basic_cases() {
         StoredValue::Jsonb("9007199254740993.123456789".to_owned())
     );
     assert_eq!(
+        eval_to_json_function(
+            "to_json",
+            vec![StoredValue::Timestamp(1_700_000_000_000)],
+            false
+        )
+        .unwrap(),
+        StoredValue::Json("\"2023-11-14 22:13:20\"".to_owned())
+    );
+    assert_eq!(
+        eval_to_json_function("to_jsonb", vec![StoredValue::Time(3_723_004_005)], true).unwrap(),
+        StoredValue::Jsonb("\"01:02:03.004005\"".to_owned())
+    );
+    assert_eq!(
         eval_json_build_object_function(
             "jsonb_build_object",
             vec![
@@ -2408,6 +2518,16 @@ fn json_functions_support_basic_cases() {
         )
         .unwrap(),
         StoredValue::Json(r#"{"f1":9007199254740993.123456789}"#.to_owned())
+    );
+    assert_eq!(
+        eval_row_to_json_function(
+            "row_to_json",
+            vec![StoredValue::Array(vec![StoredValue::Timestamp(
+                1_700_000_000_000
+            )])],
+        )
+        .unwrap(),
+        StoredValue::Json(r#"{"f1":"2023-11-14 22:13:20"}"#.to_owned())
     );
     assert_eq!(
         eval_json_pretty_function(
@@ -4713,18 +4833,29 @@ impl PartialAggregateState {
         match self {
             Self::Count(total) => {
                 if !value.is_null() {
-                    *total += 1;
+                    *total = total.checked_add(1).ok_or_else(|| {
+                        Error::Other("DB9 COUNT partial state overflowed".to_owned())
+                    })?;
                 }
                 Ok(())
             }
             Self::SumInt64(total) => match value {
                 StoredValue::Null => Ok(()),
                 StoredValue::Int32(value) => {
-                    *total = Some(total.unwrap_or(0) + i64::from(value));
+                    *total = Some(
+                        total
+                            .unwrap_or(0)
+                            .checked_add(i64::from(value))
+                            .ok_or_else(|| {
+                                Error::Other("DB9 SUM(int8) partial state overflowed".to_owned())
+                            })?,
+                    );
                     Ok(())
                 }
                 StoredValue::Int64(value) => {
-                    *total = Some(total.unwrap_or(0) + value);
+                    *total = Some(total.unwrap_or(0).checked_add(value).ok_or_else(|| {
+                        Error::Other("DB9 SUM(int8) partial state overflowed".to_owned())
+                    })?);
                     Ok(())
                 }
                 other => Err(Error::Other(format!(
@@ -4799,17 +4930,23 @@ impl PartialAggregateState {
                 StoredValue::Null => Ok(()),
                 StoredValue::Int32(value) => {
                     *sum += f64::from(value);
-                    *count += 1;
+                    *count = count.checked_add(1).ok_or_else(|| {
+                        Error::Other("DB9 AVG partial count overflowed".to_owned())
+                    })?;
                     Ok(())
                 }
                 StoredValue::Int64(value) => {
                     *sum += value as f64;
-                    *count += 1;
+                    *count = count.checked_add(1).ok_or_else(|| {
+                        Error::Other("DB9 AVG partial count overflowed".to_owned())
+                    })?;
                     Ok(())
                 }
                 StoredValue::Float64(value) => {
                     *sum += value;
-                    *count += 1;
+                    *count = count.checked_add(1).ok_or_else(|| {
+                        Error::Other("DB9 AVG partial count overflowed".to_owned())
+                    })?;
                     Ok(())
                 }
                 other => Err(Error::Other(format!(
@@ -5385,7 +5522,10 @@ fn stored_value_to_string(value: &StoredValue) -> Result<String> {
         StoredValue::Float64(value) => Ok(value.to_string()),
         StoredValue::Text(value) => Ok(value.clone()),
         StoredValue::Bytes(value) => Ok(format!("\\x{}", hex::encode(value))),
-        StoredValue::Timestamp(value) => Ok(value.to_string()),
+        StoredValue::Timestamp(value) => Ok(stored_timestamp_to_string(*value)),
+        StoredValue::Time(value) => Ok(stored_time_to_string(*value)),
+        StoredValue::Date(value) => Ok(stored_date_to_string(*value)),
+        StoredValue::Interval(value) => Ok(stored_interval_to_string(value)),
         StoredValue::Uuid(value) => Ok(uuid::Uuid::from_bytes(*value).to_string()),
         StoredValue::Json(value) | StoredValue::Jsonb(value) => Ok(value.clone()),
         StoredValue::Numeric(value) => Ok(stored_decimal_to_string(value)),
@@ -5394,6 +5534,95 @@ fn stored_value_to_string(value: &StoredValue) -> Result<String> {
             other.kind_name()
         ))),
     }
+}
+
+fn stored_timestamp_to_string(value: i64) -> String {
+    let seconds = value.div_euclid(1000);
+    let millis = value.rem_euclid(1000) as u32;
+    let nanos = millis * 1_000_000;
+    let Some(naive) = chrono::NaiveDateTime::from_timestamp_opt(seconds, nanos) else {
+        return value.to_string();
+    };
+    let dt = chrono::DateTime::<Utc>::from_utc(naive, Utc);
+    if millis == 0 {
+        dt.format("%Y-%m-%d %H:%M:%S").to_string()
+    } else {
+        dt.format("%Y-%m-%d %H:%M:%S%.6f").to_string()
+    }
+}
+
+fn stored_time_to_string(value: i64) -> String {
+    let total_secs = value / 1_000_000;
+    let hours = total_secs / 3600;
+    let mins = (total_secs % 3600) / 60;
+    let secs = total_secs % 60;
+    let micros = value % 1_000_000;
+    if micros > 0 {
+        format!("{hours:02}:{mins:02}:{secs:02}.{micros:06}")
+    } else {
+        format!("{hours:02}:{mins:02}:{secs:02}")
+    }
+}
+
+fn stored_date_to_string(days: i32) -> String {
+    let epoch =
+        chrono::NaiveDate::from_ymd_opt(1970, 1, 1).expect("unix epoch date should always exist");
+    epoch
+        .checked_add_signed(chrono::Duration::days(i64::from(days)))
+        .map(|date| date.format("%Y-%m-%d").to_string())
+        .unwrap_or_else(|| days.to_string())
+}
+
+fn stored_interval_to_string(interval: &StoredIntervalValue) -> String {
+    let mut parts = Vec::new();
+    if interval.months != 0 {
+        let years = interval.months / 12;
+        let months = interval.months % 12;
+        if years != 0 {
+            parts.push(format!(
+                "{} year{}",
+                years,
+                if years.abs() != 1 { "s" } else { "" }
+            ));
+        }
+        if months != 0 {
+            parts.push(format!(
+                "{} mon{}",
+                months,
+                if months.abs() != 1 { "s" } else { "" }
+            ));
+        }
+    }
+
+    let days = interval.millis / (1000 * 60 * 60 * 24);
+    let remaining = interval.millis % (1000 * 60 * 60 * 24);
+    if days != 0 {
+        parts.push(format!(
+            "{} day{}",
+            days,
+            if days.abs() != 1 { "s" } else { "" }
+        ));
+    }
+    if remaining != 0 || parts.is_empty() {
+        let negative = remaining < 0;
+        let abs_remaining = remaining.unsigned_abs();
+        let hours = abs_remaining / (1000_u64 * 60 * 60);
+        let mins = (abs_remaining % (1000_u64 * 60 * 60)) / (1000_u64 * 60);
+        let secs = (abs_remaining % (1000_u64 * 60)) / 1000_u64;
+        let millis = abs_remaining % 1000_u64;
+        let sign = if negative { "-" } else { "" };
+        if millis == 0 {
+            parts.push(format!("{sign}{hours:02}:{mins:02}:{secs:02}"));
+        } else {
+            let mut fraction = format!("{millis:03}");
+            while fraction.ends_with('0') {
+                fraction.pop();
+            }
+            parts.push(format!("{sign}{hours:02}:{mins:02}:{secs:02}.{fraction}"));
+        }
+    }
+
+    parts.join(" ")
 }
 
 fn stored_value_pg_display_name(value: &StoredValue) -> &'static str {
