@@ -22,6 +22,7 @@ use raftstore::coprocessor::{
 };
 use tikv_util::{config::ReadableSize, debug, error, info, warn, worker::Runnable};
 
+use super::metrics::*;
 use crate::{
     router::{RaftRouter, RaftStoreRouter},
     store::{Callback, CasualMessage},
@@ -549,6 +550,7 @@ impl Runner {
             "end_key" => log_wrappers::Value::key(&end_key),
             "policy" => ?policy,
         );
+        CHECK_SPLIT_COUNTER.all.inc();
 
         let mut host = SplitCheckerHost::new(region, &self.coprocessor.cfg, reason, policy);
         if host.skip() {
@@ -627,11 +629,14 @@ impl Runner {
                     source: source.into(),
                 },
             );
+            CHECK_SPLIT_COUNTER.success.inc();
         } else {
             debug!(
                 "no need to send, split key not found";
                 "region_id" => region_id,
             );
+
+            CHECK_SPLIT_COUNTER.ignore.inc();
         }
     }
 
@@ -649,6 +654,7 @@ impl Runner {
         end_key: &[u8],
         bucket_ranges: Option<Vec<BucketRange>>,
     ) -> Result<Vec<Vec<u8>>, String> {
+        let _timer = CHECK_SPLIT_HISTOGRAM.start_coarse_timer();
         let mut buckets = Vec::new();
         let mut bucket = Bucket::default();
         let empty_bucket = vec![];
