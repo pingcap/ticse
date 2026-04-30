@@ -695,6 +695,22 @@ pub(in super::super) fn db9_like_match(
     db9_like_match_impl(source, pattern, escape_char)
 }
 
+fn validate_like_pattern(pattern: &str, escape_char: Option<char>) -> Result<()> {
+    let Some(escape_char) = escape_char else {
+        return Ok(());
+    };
+
+    let mut chars = pattern.chars();
+    while let Some(ch) = chars.next() {
+        if ch == escape_char && chars.next().is_none() {
+            return Err(Error::Other(
+                "LIKE pattern must not end with escape character".to_owned(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub(in super::super) fn db9_like_match_impl(
     source: &str,
     pattern: &str,
@@ -724,13 +740,6 @@ pub(in super::super) fn db9_like_match_impl(
                             pattern_idx = pattern_after;
                             continue;
                         }
-                    }
-                } else if let Some((source_ch, source_next)) = next_char_at(source, source_idx) {
-                    let escape = escape_char.expect("checked is_some");
-                    if source_ch == escape {
-                        source_idx = source_next;
-                        pattern_idx = pattern_next;
-                        continue;
                     }
                 }
             } else if pattern_ch == '%' {
@@ -782,9 +791,6 @@ pub(in super::super) fn db9_like_match_impl(
             pattern_idx = pattern_next;
             continue;
         }
-        if escape_char.is_some_and(|escape| pattern_ch == escape) && pattern_next == pattern.len() {
-            return true;
-        }
         return false;
     }
 
@@ -835,6 +841,7 @@ pub(in super::super) fn eval_like_function(
             value.chars().next()
         }
     };
+    validate_like_pattern(&pattern, escape_char)?;
     let matched = db9_like_match(&source, &pattern, escape_char, case_insensitive);
     Ok(StoredValue::Boolean(if negate {
         !matched
@@ -975,20 +982,46 @@ pub(in super::super) fn eval_format_function(args: Vec<StoredValue>) -> Result<S
             idx += 1;
         }
 
-        let width_start = idx;
-        while idx < chars.len() && chars[idx].is_ascii_digit() {
+        let mut dynamic_width = false;
+        let mut dynamic_width_position = None;
+        let width = if idx < chars.len() && chars[idx] == '*' {
+            dynamic_width = true;
             idx += 1;
-        }
-        let width = if idx > width_start {
-            Some(
-                chars[width_start..idx]
+            let width_position_start = idx;
+            while idx < chars.len() && chars[idx].is_ascii_digit() {
+                idx += 1;
+            }
+            if idx < chars.len() && chars[idx] == '$' && idx > width_position_start {
+                let width_index: usize = chars[width_position_start..idx]
                     .iter()
                     .collect::<String>()
-                    .parse::<usize>()
-                    .map_err(|_| Error::Other("invalid format() width".to_owned()))?,
-            )
-        } else {
+                    .parse()
+                    .map_err(|_| Error::Other("invalid format() width".to_owned()))?;
+                if width_index == 0 {
+                    return Err(Error::Other(
+                        "format() argument index starts at 1".to_owned(),
+                    ));
+                }
+                dynamic_width_position = Some(width_index - 1);
+                idx += 1;
+            }
             None
+        } else {
+            let width_start = idx;
+            while idx < chars.len() && chars[idx].is_ascii_digit() {
+                idx += 1;
+            }
+            if idx > width_start {
+                Some(
+                    chars[width_start..idx]
+                        .iter()
+                        .collect::<String>()
+                        .parse::<usize>()
+                        .map_err(|_| Error::Other("invalid format() width".to_owned()))?,
+                )
+            } else {
+                None
+            }
         };
 
         if idx < chars.len() && chars[idx] == '.' {
@@ -1004,6 +1037,35 @@ pub(in super::super) fn eval_format_function(args: Vec<StoredValue>) -> Result<S
         idx += 1;
         if !matches!(specifier, 's' | 'I' | 'L') {
             return Err(format_specifier_error(specifier));
+        }
+
+        let mut width = width;
+        if dynamic_width {
+            let width_index = match dynamic_width_position {
+                Some(value) => {
+                    next_arg_index = next_arg_index.max(value.saturating_add(1));
+                    value
+                }
+                None => {
+                    let value = next_arg_index;
+                    next_arg_index += 1;
+                    value
+                }
+            };
+            let width_arg = format_args
+                .get(width_index)
+                .ok_or_else(|| Error::Other("too few arguments for format()".to_owned()))?;
+            let mut width_value = format_width_arg(width_arg)?;
+            if width_value < 0 {
+                left_align = true;
+                width_value = width_value
+                    .checked_neg()
+                    .ok_or_else(|| Error::Other("invalid format() width".to_owned()))?;
+            }
+            width = Some(
+                usize::try_from(width_value)
+                    .map_err(|_| Error::Other("invalid format() width".to_owned()))?,
+            );
         }
 
         let argument_index = match positional {
@@ -1039,6 +1101,16 @@ pub(in super::super) fn eval_format_function(args: Vec<StoredValue>) -> Result<S
     }
 
     Ok(StoredValue::Text(out))
+}
+
+fn format_width_arg(value: &StoredValue) -> Result<i64> {
+    match value {
+        StoredValue::Int32(value) => Ok(i64::from(*value)),
+        StoredValue::Int64(value) => Ok(*value),
+        _ => Err(Error::Other(
+            "format() width argument must be integer".to_owned(),
+        )),
+    }
 }
 
 #[cfg(test)]
@@ -1126,6 +1198,26 @@ mod tests {
             )
             .unwrap(),
             StoredValue::Text("abc\t".into())
+        );
+        assert_eq!(
+            eval_format_function(vec![
+                StoredValue::Text("|%*s|%-*s|".into()),
+                StoredValue::Int32(3),
+                StoredValue::Text("x".into()),
+                StoredValue::Int32(4),
+                StoredValue::Text("y".into()),
+            ])
+            .unwrap(),
+            StoredValue::Text("|  x|y   |".into())
+        );
+        assert_eq!(
+            eval_format_function(vec![
+                StoredValue::Text("|%1$*2$s|".into()),
+                StoredValue::Text("x".into()),
+                StoredValue::Int32(3),
+            ])
+            .unwrap(),
+            StoredValue::Text("|  x|".into())
         );
         assert_eq!(
             eval_substring_function(
@@ -1310,6 +1402,22 @@ mod tests {
         assert_eq!(
             overlay_err.to_string(),
             "negative substring length not allowed"
+        );
+
+        let like_err = eval_like_function(
+            "__db9_like",
+            vec![
+                StoredValue::Text("a\\".into()),
+                StoredValue::Text("a\\".into()),
+                StoredValue::Text("\\".into()),
+            ],
+            false,
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(
+            like_err.to_string(),
+            "LIKE pattern must not end with escape character"
         );
     }
 

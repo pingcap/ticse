@@ -375,6 +375,38 @@ pub(in super::super) fn jsonb_scalar_eq(
     }
 }
 
+pub(in super::super) fn jsonb_values_equal(left: &str, right: &str) -> Result<bool> {
+    let left = serde_json::from_str::<serde_json::Value>(left)
+        .map_err(|err| Error::Other(format!("Invalid JSONB value: {err}")))?;
+    let right = serde_json::from_str::<serde_json::Value>(right)
+        .map_err(|err| Error::Other(format!("Invalid JSONB value: {err}")))?;
+    Ok(jsonb_value_eq(&left, &right))
+}
+
+fn jsonb_value_eq(left: &serde_json::Value, right: &serde_json::Value) -> bool {
+    match (left, right) {
+        (serde_json::Value::Number(left), serde_json::Value::Number(right)) => {
+            json_number_eq(left, right)
+        }
+        (serde_json::Value::Array(left), serde_json::Value::Array(right)) => {
+            left.len() == right.len()
+                && left
+                    .iter()
+                    .zip(right.iter())
+                    .all(|(left, right)| jsonb_value_eq(left, right))
+        }
+        (serde_json::Value::Object(left), serde_json::Value::Object(right)) => {
+            left.len() == right.len()
+                && left.iter().all(|(key, left_value)| {
+                    right
+                        .get(key)
+                        .is_some_and(|right_value| jsonb_value_eq(left_value, right_value))
+                })
+        }
+        _ => left == right,
+    }
+}
+
 pub(in super::super) fn json_number_eq(
     left: &serde_json::Number,
     right: &serde_json::Number,
