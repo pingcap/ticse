@@ -240,8 +240,13 @@ impl TxnFile {
     }
 
     pub fn contains_key(&self, key: InnerKey<'_>) -> bool {
-        let mut outer_val_owner = Vec::new();
-        self.get_value(key, &mut outer_val_owner).1.is_valid()
+        if self.is_empty() || key < self.txn_ctx.lower_bound() || key >= self.txn_ctx.upper_bound()
+        {
+            return false;
+        }
+        self.chunks
+            .iter()
+            .any(|chunk| chunk.get_value(key).is_some())
     }
 
     pub fn key_hash_exists(&self, key_hashes: &[u64]) -> bool {

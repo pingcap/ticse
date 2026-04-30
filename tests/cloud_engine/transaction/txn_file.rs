@@ -3031,18 +3031,21 @@ fn request_lightweight_backup_to_all_stores(
         .enable_all()
         .build()
         .unwrap();
+    let client = hyper::Client::new();
 
     for &node_id in node_ids {
-        let (status, resp_body) = rt.block_on(async {
+        let client = client.clone();
+        let request_body = body.clone();
+        let (status, resp_body) = rt.block_on(async move {
             let req = hyper::Request::builder()
                 .method(Method::POST)
                 .uri(format!(
                     "http://{}/rfengine/backup",
                     cluster.status_addr(node_id)
                 ))
-                .body(hyper::Body::from(body.clone()))
+                .body(hyper::Body::from(request_body))
                 .unwrap();
-            let resp = hyper::Client::new().request(req).await.unwrap();
+            let resp = client.request(req).await.unwrap();
             let status = resp.status();
             let body = hyper::body::to_bytes(resp.into_body()).await.unwrap();
             (status, body)
