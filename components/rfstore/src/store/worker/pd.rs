@@ -6,7 +6,7 @@ use std::{
     mem,
     sync::{
         Arc,
-        atomic::Ordering,
+        atomic::{AtomicBool, Ordering},
         mpsc,
         mpsc::{Sender, SyncSender},
     },
@@ -18,7 +18,7 @@ use api_version::{
     ApiV2,
     api_v2::{is_one_or_multi_whole_keyspace_range, is_whole_keyspace_range},
 };
-use cloud_encryption::MasterKey;
+use cloud_encryption::{EncryptionMethod, KeyspaceEncryptionConfig, MasterKey, MasterKeyConfig};
 use collections::HashMap;
 use concurrency_manager::ConcurrencyManager;
 use fail::fail_point;
@@ -36,11 +36,12 @@ use kvengine::{
     table::{DataBound, InnerKey},
     table_id::get_table_id_from_data_bound,
 };
+use kvenginepb::EncryptionMeta;
 use kvproto::{
     metapb,
     metapb::Region,
     pdpb,
-    pdpb::DfsStatItem,
+    pdpb::{DfsStatItem, SplitReason},
     raft_cmdpb::{
         AdminCmdType, AdminRequest, ChangePeerRequest, ChangePeerV2Request, RaftCmdRequest,
         SplitRequest,
@@ -50,6 +51,7 @@ use kvproto::{
 };
 use pd_client::{BucketStat, PdClient, RegionStat, merge_bucket_stats, metrics::*};
 use prometheus::local::LocalHistogram;
+use protobuf::Message;
 use raft::{StateRole, eraftpb::ConfChangeType};
 use raftstore::store::{ReadStats, TxnExt, WriteStats, util, util::ConfChangeKind};
 use resource_control::TransferLeaderLimiter;
@@ -58,7 +60,7 @@ use schema::schema::StorageClass;
 use tikv_util::{
     GLOBAL_SERVER_READINESS,
     codec::bytes::decode_bytes,
-    debug, error, info,
+    debug, defer, error, info,
     metrics::ThreadInfoStatistics,
     store::QueryStats,
     sys::{SysQuota, disk, thread::StdThreadBuildWrapper},
@@ -69,15 +71,17 @@ use tikv_util::{
     warn,
     worker::{Runnable, Scheduler},
 };
-use txn_types::Key;
+use trace_event::types::TraceContext;
+use txn_types::{Key, NULL_KEYSPACE_ID};
 use yatp::Remote;
 
 use crate::{
     RaftRouter, RaftStoreRouter,
     store::{
         Callback, CasualMessage, Config as RfStoreConfig, CpuUtilCollector, PeerMsg, PeerTag,
-        RegionIdVer, RegionMap, StoreInfo, StoreMsg, encode_split_flag_encryption_keys,
-        raw_end_key, raw_start_key,
+        RegionIdVer, RegionMap, SplitValidator, StoreInfo, StoreMsg,
+        encode_split_flag_encryption_keys, encode_split_flag_encryption_metas, raw_end_key,
+        raw_start_key,
     },
 };
 
@@ -119,6 +123,7 @@ pub struct HeartbeatTask {
     pub approximate_size: u64,
     pub approximate_keys: u64,
     pub approximate_kv_size: u64,
+    pub approximate_ia_kv_size: Option<u64>,
     pub approximate_columnar_size: u64,
     pub approximate_columnar_kv_size: u64,
     pub replication_status: Option<RegionReplicationStatus>,
@@ -134,6 +139,7 @@ pub enum PdTask {
         // If true, right Region derives origin region_id.
         right_derive: bool,
         callback: Callback,
+        reason: SplitReason,
     },
     Heartbeat(HeartbeatTask),
     StoreHeartbeat {
@@ -163,7 +169,7 @@ pub enum PdTask {
         initial_status: u64,
         txn_ext: Arc<TxnExt>,
     },
-    UpdateSafeTs,
+    UpdateGcSafePoint,
     RoleChanged {
         region_id: u64,
         keyspace_id: Option<u32>,
@@ -306,6 +312,7 @@ pub struct PeerStat {
     pub approximate_keys: u64,
     pub approximate_size: u64,
     pub approximate_kv_size: u64,
+    pub approximate_ia_kv_size: Option<u64>,
     pub approximate_columnar_size: u64,
     pub approximate_columnar_kv_size: u64,
     pub role: StateRole,
@@ -414,7 +421,7 @@ impl Display for PdTask {
                 "update the max timestamp for region {} in the concurrency manager",
                 region_id
             ),
-            PdTask::UpdateSafeTs => write!(f, "update safe ts"),
+            PdTask::UpdateGcSafePoint => write!(f, "update GC safe point"),
             PdTask::RoleChanged {
                 region_id,
                 keyspace_id,
@@ -804,14 +811,23 @@ pub struct PdRunner {
 
     concurrency_manager: ConcurrencyManager,
     remote: Remote<yatp::task::future::TaskCell>,
+    background_worker_remote: Remote<yatp::task::future::TaskCell>,
     kv: kvengine::Engine,
     raft_cpu_collector: CpuUtilCollector,
     transfer_leader_limiter: TransferLeaderLimiter,
     skip_storage_size_metrics_threshold: u64,
+    #[allow(dead_code)]
+    enable_safe_point_v2: bool,
+    fallback_to_legacy_gc_api: Arc<AtomicBool>,
+    fallback_to_legacy_gc_api_start_time: Arc<std::sync::atomic::AtomicU64>,
+    legacy_gc_api_watch_started: Arc<AtomicBool>,
+    update_gc_safe_point_in_progress: Arc<AtomicBool>,
 
     stats_monitor: StatsMonitor<WrappedScheduler>,
     health_reporter: RfStoreReporter,
     _health_controller: HealthController,
+
+    split_validator: SplitValidator,
 }
 
 const HOTSPOT_KEY_RATE_THRESHOLD: u64 = 128;
@@ -853,10 +869,12 @@ impl PdRunner {
         scheduler: Scheduler<PdTask>,
         concurrency_manager: ConcurrencyManager,
         remote: Remote<yatp::task::future::TaskCell>,
+        background_worker_remote: Remote<yatp::task::future::TaskCell>,
         kv: kvengine::Engine,
         raft_cpu_collector: CpuUtilCollector,
         transfer_leader_limiter: TransferLeaderLimiter,
         skip_storage_size_metrics_threshold: u64,
+        enable_safe_point_v2: bool,
         health_controller: HealthController,
     ) -> PdRunner {
         // Initialize the `StoreStat` with the sepecified inpsecting threshold for CPU
@@ -900,14 +918,22 @@ impl PdRunner {
             region_cpu_records: HashMap::default(),
             concurrency_manager,
             remote,
+            background_worker_remote,
             kv,
             raft_cpu_collector,
             transfer_leader_limiter,
             skip_storage_size_metrics_threshold,
+            enable_safe_point_v2,
+            fallback_to_legacy_gc_api: Arc::new(AtomicBool::new(false)),
+            fallback_to_legacy_gc_api_start_time: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            legacy_gc_api_watch_started: Arc::new(AtomicBool::new(false)),
+            update_gc_safe_point_in_progress: Arc::new(AtomicBool::new(false)),
 
             stats_monitor,
             health_reporter,
             _health_controller: health_controller,
+
+            split_validator: SplitValidator::new(),
         }
     }
 
@@ -923,21 +949,29 @@ impl PdRunner {
         router: RaftRouter,
         _scheduler: Scheduler<PdTask>,
         pd_client: Arc<dyn PdClient>,
+        split_validator: SplitValidator,
         mut region: metapb::Region,
         split_keys: Vec<Vec<u8>>,
         peer: metapb::Peer,
         right_derive: bool,
         callback: Callback,
         task: String,
+        reason: SplitReason,
         remote: Remote<yatp::task::future::TaskCell>,
-        master_key: MasterKey,
+        kv: kvengine::Engine,
     ) {
         if split_keys.is_empty() {
             info!("empty split key, skip ask batch split";
                 "region" => tag);
             return;
         }
+        if reason != SplitReason::Admin && split_validator.is_disabled(region.get_id()) {
+            return;
+        }
+        let master_key = kv.get_master_key();
+        let dfs = kv.get_dfs();
         let mut encryption_keys = vec![];
+        let mut encryption_cfgs = vec![];
         for i in 0..=split_keys.len() {
             let raw_start = if i == 0 {
                 raw_start_key(&region)
@@ -972,31 +1006,85 @@ impl PdRunner {
                         return;
                     }
                     Ok(cfg) => {
-                        if cfg.enabled {
-                            if !master_key.is_valid() {
+                        let current_encryption_mode =
+                            kv.get_encryption_key_manager().current_mode();
+                        let encryption_mode = match resolve_encryption_method(
+                            keyspace_id,
+                            &cfg,
+                            current_encryption_mode,
+                            &master_key,
+                        ) {
+                            Ok(mode) => mode,
+                            Err(err) => {
                                 error!(
-                                    "keyspace encryption is enabled, but master key is invalid";
+                                    "split rejected due to encryption intent mismatch";
                                     "region" => tag,
                                     "keyspace_id" => keyspace_id,
+                                    "err" => %err,
+                                    "config" => ?cfg,
+                                    "current_encryption_mode" => ?current_encryption_mode,
                                 );
                                 return;
                             }
-                            let encryption_key = master_key.generate_encryption_key().export();
-                            info!(
-                                "keyspace generate encryption key";
-                                "keyspace_id" => keyspace_id,
-                                "encryption_key" => ?encryption_key,
-                            );
-                            encryption_keys.push((keyspace_id, encryption_key));
+                        };
+                        match encryption_mode {
+                            Some(EncryptionMethod::Metadata) => {
+                                info!(
+                                    "CMEK config found during keyspace split";
+                                    "keyspace_id" => keyspace_id,
+                                    "config" => format!("{:?}", cfg),
+                                );
+                                encryption_cfgs.push((keyspace_id, cfg));
+                            }
+                            Some(EncryptionMethod::Legacy) => {
+                                let encryption_key = master_key.generate_encryption_key().export();
+                                info!(
+                                    "legacy encryption enabled during keyspace split";
+                                    "keyspace_id" => keyspace_id,
+                                );
+                                encryption_keys.push((keyspace_id, encryption_key));
+                            }
+                            None => {}
                         }
                     }
                 }
             }
         }
-        let resp = pd_client.ask_batch_split(region.clone(), split_keys.len());
+
+        // CRITICAL: mixed encryption intents in one batch split can silently drop
+        // encryption info, because flag_data can only carry one payload kind
+        // (legacy keys OR metadata metas).
+        if let Some((legacy_keyspaces, meta_keyspaces)) =
+            mixed_batch_split_encryption_intents(&encryption_keys, &encryption_cfgs)
+        {
+            error!(
+                "reject batch split carrying mixed encryption intents";
+                "region" => tag,
+                "legacy_keyspaces" => ?legacy_keyspaces,
+                "meta_keyspaces" => ?meta_keyspaces,
+            );
+            return;
+        }
+
+        let resp = pd_client.ask_batch_split(region.clone(), split_keys.len(), reason);
         let f = async move {
             match resp.await {
                 Ok(mut resp) => {
+                    // No-op when no keyspace in this split batch needs new CMEK
+                    // metadata.
+                    let encryption_metas = match prepare_and_persist_encryption_metas(
+                        &pd_client,
+                        dfs,
+                        &encryption_cfgs,
+                    )
+                    .await
+                    {
+                        Ok(metas) => metas,
+                        Err(err) => {
+                            warn!("failed to prepare/persist CMEK encryption metas"; "err" => ?err);
+                            return;
+                        }
+                    };
                     info!(
                         "try to batch split region";
                         "region" => tag,
@@ -1013,11 +1101,16 @@ impl PdRunner {
                     let region_id = region.get_id();
                     let epoch = region.take_region_epoch();
                     let mut req = new_admin_command(region_id, epoch, peer, admin_req);
-                    if !encryption_keys.is_empty() {
+                    if !encryption_keys.is_empty() || !encryption_metas.is_empty() {
                         let header = req.mut_header();
-                        header.set_flag_data(encode_split_flag_encryption_keys(encryption_keys));
+                        let flag_data = if !encryption_metas.is_empty() {
+                            encode_split_flag_encryption_metas(encryption_metas)
+                        } else {
+                            encode_split_flag_encryption_keys(encryption_keys)
+                        };
+                        header.set_flag_data(flag_data);
                     }
-                    router.send_command(req, callback);
+                    router.send_command(req, TraceContext::default(), callback);
                 }
                 Err(e) => {
                     warn!(
@@ -1109,15 +1202,19 @@ impl PdRunner {
         let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(region.get_start_key());
         let shard = self.kv.get_shard(region.get_id());
         if !skip_storage_size_metric {
+            // `approximate_ia_kv_size = Some(_)` corresponds to
+            // `ia_kv_size_discount == 0.0`; otherwise peer_fsm already discounted the
+            // total kv size and cleared the IA split to keep legacy reporting.
             PdRunner::set_storage_size_metric(
                 region.id,
                 keyspace_id,
                 Some(region_stat.approximate_kv_size),
+                region_stat.approximate_ia_kv_size,
                 columnar_kv_size,
                 shard,
             );
         } else {
-            PdRunner::set_storage_size_metric(region.id, keyspace_id, None, None, shard);
+            PdRunner::set_storage_size_metric(region.id, keyspace_id, None, None, None, shard);
         }
 
         let changed = self
@@ -1169,6 +1266,7 @@ impl PdRunner {
         region_id: u64,
         keyspace_id: Option<u32>,
         kv_size: Option<u64>,
+        ia_kv_size: Option<u64>,
         columnar_kv_size: Option<u64>,
         shard: Option<Arc<Shard>>,
     ) {
@@ -1204,6 +1302,7 @@ impl PdRunner {
                     "region_id_str" => region_id_str,
                     "keyspace_id_str" => keyspace_id_str,
                     "kv_size"=> size,
+                    "ia_kv_size" => ia_kv_size,
                     "columnar_kv_size" => columnar_kv_size,
                 );
                 let storage_class = shard
@@ -1213,21 +1312,46 @@ impl PdRunner {
                         _ => "standard",
                     })
                     .unwrap_or("standard");
-                STORE_SIZE_GAUGE_VEC
-                    .with_label_values(&["used", region_id_str, keyspace_id_str, storage_class])
-                    .set(size as i64);
-
                 let other_storage_class = if storage_class == "ia" {
                     "standard"
                 } else {
                     "ia"
                 };
-                let _ = STORE_SIZE_GAUGE_VEC.remove_label_values(&[
-                    "used",
-                    region_id_str,
-                    keyspace_id_str,
-                    other_storage_class,
-                ]);
+
+                match ia_kv_size {
+                    Some(ia_kv_size) => {
+                        // `Some(ia_kv_size)` means `ia_kv_size_discount == 0.0` split-reporting
+                        // mode, so report both standard and IA sizes.
+                        let standard_kv_size = size.saturating_sub(ia_kv_size);
+                        STORE_SIZE_GAUGE_VEC
+                            .with_label_values(&[
+                                "used",
+                                region_id_str,
+                                keyspace_id_str,
+                                "standard",
+                            ])
+                            .set(standard_kv_size as i64);
+                        STORE_SIZE_GAUGE_VEC
+                            .with_label_values(&["used", region_id_str, keyspace_id_str, "ia"])
+                            .set(ia_kv_size as i64);
+                    }
+                    None => {
+                        STORE_SIZE_GAUGE_VEC
+                            .with_label_values(&[
+                                "used",
+                                region_id_str,
+                                keyspace_id_str,
+                                storage_class,
+                            ])
+                            .set(size as i64);
+                        let _ = STORE_SIZE_GAUGE_VEC.remove_label_values(&[
+                            "used",
+                            region_id_str,
+                            keyspace_id_str,
+                            other_storage_class,
+                        ]);
+                    }
+                }
 
                 match columnar_kv_size {
                     Some(size) => {
@@ -1308,6 +1432,16 @@ impl PdRunner {
                 self.store_stat.engine_last_available_size,
             )
         };
+        if capacity == 0 {
+            warn!(
+                "skip store heartbeat because disk capacity is unavailable";
+                "store_id" => stats.get_store_id(),
+                "available" => available,
+                "used_size" => used_size,
+                "has_store_info" => store_info.is_some(),
+            );
+            return;
+        }
         if available == 0 {
             warn!("no available space");
         }
@@ -1398,7 +1532,7 @@ impl PdRunner {
                     // TODO(x): support recovery plan.
                     if GLOBAL_SERVER_READINESS
                         .connected_to_pd
-                        .compare_exchange(false, true, Ordering::Relaxed, Ordering::Relaxed)
+                        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
                         .is_ok()
                     {
                         // Log when the server readiness condition changes.
@@ -1528,13 +1662,22 @@ impl PdRunner {
         let router = self.router.clone();
         let store_id = self.store_id;
         let transfer_leader_limiter = self.transfer_leader_limiter.clone();
+        let split_validator = self.split_validator.clone();
 
         let fut = self.pd_client
-            .handle_region_heartbeat_response(store_id, Box::new(move |mut resp: pdpb::RegionHeartbeatResponse| {
+            .handle_region_heartbeat_response(store_id, Box::new(move |mut resp| {
                 let region_id = resp.get_region_id();
                 let epoch = resp.take_region_epoch();
                 let peer = resp.take_target_peer();
                 let tag = PeerTag::new(store_id, RegionIdVer::new(region_id, epoch.version));
+
+                if resp.has_change_split() {
+                    if resp.get_change_split().get_auto_split_enabled() {
+                        split_validator.enable(region_id);
+                    } else {
+                        split_validator.disable(region_id);
+                    }
+                }
 
                 if resp.has_change_peer() {
                     PD_HEARTBEAT_COUNTER_VEC
@@ -1699,7 +1842,7 @@ impl PdRunner {
                 info!("remove peer statistic record in pd"; "region" => tag)
             }
         }
-        Self::set_storage_size_metric(region_id, keyspace_id, None, None, None);
+        Self::set_storage_size_metric(region_id, keyspace_id, None, None, None, None);
     }
 
     fn handle_store_infos(
@@ -1782,6 +1925,8 @@ impl PdRunner {
         }
     }
 
+    #[allow(deprecated)]
+    #[deprecated(note = "Legacy code kept for fallback.")]
     fn handle_update_safe_ts(&mut self) {
         let pd_client = self.pd_client.clone();
         let kv = self.kv.clone();
@@ -1798,6 +1943,115 @@ impl PdRunner {
             }
         };
         self.remote.spawn(f);
+    }
+
+    fn handle_update_gc_safe_point_with_cluster_gc_states(&mut self) {
+        // Avoid multiple concurrent updating process when PD responses slowly.
+        if self
+            .update_gc_safe_point_in_progress
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return;
+        }
+
+        let pd_client = self.pd_client.clone();
+        let kv = self.kv.clone();
+        let update_gc_safe_point_in_progress_flag = self.update_gc_safe_point_in_progress.clone();
+        let fallback_to_legacy_gc_api = self.fallback_to_legacy_gc_api.clone();
+        let fallback_to_legacy_gc_api_start_time =
+            self.fallback_to_legacy_gc_api_start_time.clone();
+        let legacy_gc_api_watch_started = self.legacy_gc_api_watch_started.clone();
+        let background_remote = self.background_worker_remote.clone();
+        let enable_safe_point_v2 = self.enable_safe_point_v2;
+        let f = async move {
+            defer!(update_gc_safe_point_in_progress_flag.store(false, Ordering::SeqCst));
+            match pd_client.get_all_keyspaces_gc_states().await {
+                Ok(cluster_gc_states) => {
+                    if let Some(gc_safe_point) = cluster_gc_states
+                        .keyspace_gc_states
+                        .get(&NULL_KEYSPACE_ID)
+                        .map(|s| s.gc_safe_point)
+                    {
+                        raftstore::store::metrics::AUTO_GC_SAFE_POINT_GAUGE
+                            .set(gc_safe_point.into_inner() as i64);
+                    }
+                    debug!(
+                        "updating gc_safe_point (keyspace, gc_safe_point)";
+                        "keyspace_gc_safe_points" => ?cluster_gc_states
+                            .keyspace_gc_states
+                            .iter()
+                            // Do not print null keyspace as it's actually never used in next gen.
+                            .filter(|(id, _)| **id != NULL_KEYSPACE_ID)
+                            .map(|(k, v)| (*k, v.gc_safe_point))
+                            .collect::<Vec<_>>(),
+                    );
+                    kv.update_cluster_gc_states_cache(cluster_gc_states);
+                }
+                Err(err)
+                    if matches!(err, pd_client::Error::Incompatible)
+                        || pd_client::grpc_error_is_unimplemented(&err) =>
+                {
+                    kv.set_fallback_to_legacy_gc_api(true);
+                    fallback_to_legacy_gc_api_start_time
+                        .store(UnixSecs::now().into_inner(), Ordering::Release);
+                    let first_fallback = !fallback_to_legacy_gc_api.swap(true, Ordering::AcqRel);
+                    if enable_safe_point_v2 {
+                        let watch_started =
+                            legacy_gc_api_watch_started.swap(true, Ordering::AcqRel);
+                        if !watch_started {
+                            // Start the watching loop if not started yet. For simplicity, never
+                            // stop it until restarting the node.
+                            let pd_client = pd_client.clone();
+                            background_remote.spawn(async move {
+                                pd_client.watch_gc_safepoint_v2().await;
+                            });
+                        }
+                    }
+                    warn!(
+                        "GetAllKeyspacesGCStates not supported by the current PD server, fallback to legacy GC API path";
+                        "err" => ?err,
+                        "first_fallback" => first_fallback,
+                    );
+                }
+                Err(err) => {
+                    warn!(
+                        "failed to update gc_safe_point (null_keyspace)";
+                        "err" => ?err
+                    );
+                }
+            }
+        };
+        self.remote.spawn(f);
+    }
+
+    fn handle_update_gc_safe_point(&mut self) {
+        if self.fallback_to_legacy_gc_api.load(Ordering::Acquire) {
+            let fallback_start_time = self
+                .fallback_to_legacy_gc_api_start_time
+                .load(Ordering::Acquire);
+            let fallback_expired = if fallback_start_time == 0 {
+                false
+            } else {
+                let fallback_started_at =
+                    std::time::UNIX_EPOCH + Duration::from_secs(fallback_start_time);
+                std::time::SystemTime::now()
+                    .duration_since(fallback_started_at)
+                    .is_ok_and(|elapsed| elapsed >= Duration::from_secs(600))
+            };
+            if fallback_expired {
+                self.kv.set_fallback_to_legacy_gc_api(false);
+                self.fallback_to_legacy_gc_api
+                    .store(false, Ordering::Release);
+                info!("retry accessing GC states API of PD");
+                self.handle_update_gc_safe_point_with_cluster_gc_states();
+                return;
+            }
+            #[allow(deprecated)]
+            self.handle_update_safe_ts();
+        } else {
+            self.handle_update_gc_safe_point_with_cluster_gc_states();
+        }
     }
 
     fn handle_report_region_buckets(&mut self, mut region_buckets: BucketStat) {
@@ -1867,7 +2121,7 @@ impl PdRunner {
         if role != StateRole::Leader {
             peer_stat.down_peers.clear();
             peer_stat.pending_peers.clear();
-            Self::set_storage_size_metric(region_id, keyspace_id, None, None, None)
+            Self::set_storage_size_metric(region_id, keyspace_id, None, None, None, None)
         }
     }
 
@@ -1879,6 +2133,7 @@ impl PdRunner {
             flush_store_inspect_slow_score_metrics(factor, score);
         }
         let id = slow_score_tick_result.tick_id;
+        let ttl = slow_score_tick_result.timeout_threshold;
         let scheduler = self.scheduler.clone();
 
         let inspector = {
@@ -1938,10 +2193,29 @@ impl PdRunner {
         let msg = StoreMsg::LatencyInspect {
             factor,
             send_time: TiInstant::now(),
+            ttl,
             inspector,
         };
         self.router.send_store(msg);
     }
+}
+
+fn mixed_batch_split_encryption_intents(
+    encryption_keys: &[(u32, Vec<u8>)],
+    encryption_cfgs: &[(u32, KeyspaceEncryptionConfig)],
+) -> Option<(Vec<u32>, Vec<u32>)> {
+    if encryption_keys.is_empty() || encryption_cfgs.is_empty() {
+        return None;
+    }
+    let legacy_keyspaces = encryption_keys
+        .iter()
+        .map(|(keyspace_id, _)| *keyspace_id)
+        .collect::<Vec<_>>();
+    let meta_keyspaces = encryption_cfgs
+        .iter()
+        .map(|(keyspace_id, _)| *keyspace_id)
+        .collect::<Vec<_>>();
+    Some((legacy_keyspaces, meta_keyspaces))
 }
 
 impl Runnable for PdRunner {
@@ -1961,19 +2235,22 @@ impl Runnable for PdRunner {
                 peer,
                 right_derive,
                 callback,
+                reason,
             } => Self::handle_ask_batch_split(
                 self.peer_tag(&region),
                 self.router.clone(),
                 self.scheduler.clone(),
                 self.pd_client.clone(),
+                self.split_validator.clone(),
                 region,
                 split_keys,
                 peer,
                 right_derive,
                 callback,
                 String::from("batch_split"),
+                reason,
                 self.remote.clone(),
-                self.kv.get_master_key(),
+                self.kv.clone(),
             ),
 
             PdTask::Heartbeat(hb_task) => {
@@ -2000,6 +2277,7 @@ impl Runnable for PdRunner {
                     peer_stat.approximate_size = hb_task.approximate_size;
                     peer_stat.approximate_keys = hb_task.approximate_keys;
                     peer_stat.approximate_kv_size = hb_task.approximate_kv_size;
+                    peer_stat.approximate_ia_kv_size = hb_task.approximate_ia_kv_size;
                     peer_stat.approximate_columnar_size = hb_task.approximate_columnar_size;
                     peer_stat.approximate_columnar_kv_size = hb_task.approximate_columnar_kv_size;
 
@@ -2067,6 +2345,7 @@ impl Runnable for PdRunner {
                         approximate_size: hb_task.approximate_size,
                         approximate_keys: hb_task.approximate_keys,
                         approximate_kv_size: hb_task.approximate_kv_size,
+                        approximate_ia_kv_size: hb_task.approximate_ia_kv_size,
                         approximate_columnar_size: hb_task.approximate_columnar_size,
                         approximate_columnar_kv_size: hb_task.approximate_columnar_kv_size,
                         last_report_ts,
@@ -2098,7 +2377,7 @@ impl Runnable for PdRunner {
                 initial_status,
                 txn_ext,
             } => self.handle_update_max_timestamp(region_id, initial_status, txn_ext),
-            PdTask::UpdateSafeTs => self.handle_update_safe_ts(),
+            PdTask::UpdateGcSafePoint => self.handle_update_gc_safe_point(),
             PdTask::RoleChanged {
                 region_id,
                 keyspace_id,
@@ -2208,6 +2487,72 @@ fn new_batch_split_region_request(
     req
 }
 
+fn reject_process_mode_mismatch(
+    keyspace_id: u32,
+    intended_mode: EncryptionMethod,
+    current_encryption_mode: EncryptionMethod,
+) -> Result<(), String> {
+    match (intended_mode, current_encryption_mode) {
+        (EncryptionMethod::Legacy, EncryptionMethod::Metadata) => Err(format!(
+            "keyspace {} split intends legacy encryption but the process already uses metadata mode",
+            keyspace_id
+        )),
+        (EncryptionMethod::Metadata, EncryptionMethod::Legacy) => Err(format!(
+            "keyspace {} split intends metadata encryption but the process already uses legacy mode",
+            keyspace_id
+        )),
+        // Both are covered above but keep it future-proof.
+        _ => Err(format!(
+            "keyspace {} split intends {:?} encryption but the process already uses {:?} mode",
+            keyspace_id, intended_mode, current_encryption_mode
+        )),
+    }
+}
+
+// Best-effort split-time gate for enabling encryption on a new keyspace. The
+// process signal is inferred from loaded shard properties or from
+// a real-vendor global master key at startup. Testexport builds may opt out of
+// the process-wide mixed-mode rejection per config via `bypass_mode_check` so
+// one run can exercise both legacy and metadata keyspaces in the same process
+// without relaxing the gate globally.
+fn resolve_encryption_method(
+    keyspace_id: u32,
+    cfg: &KeyspaceEncryptionConfig,
+    current_encryption_mode: Option<EncryptionMethod>,
+    master_key: &MasterKey,
+) -> Result<Option<EncryptionMethod>, String> {
+    let intended_mode = cfg.intended_encryption_method().map_err(|err| {
+        format!(
+            "invalid keyspace {} encryption config: {}",
+            keyspace_id, err
+        )
+    })?;
+
+    match intended_mode {
+        Some(EncryptionMethod::Legacy) if !master_key.is_valid() => Err(format!(
+            "keyspace {} split intends legacy encryption but the global master key is invalid",
+            keyspace_id
+        )),
+        Some(EncryptionMethod::Metadata) if master_key.uses_real_kms_vendor() => Err(format!(
+            "keyspace {} split intends metadata encryption but the cluster uses a real KMS-backed global master key",
+            keyspace_id
+        )),
+        _ => {
+            if let (Some(intended), Some(current)) = (intended_mode, current_encryption_mode) {
+                #[cfg(feature = "testexport")]
+                let bypass_mode_check = cfg.bypass_mode_check;
+                #[cfg(not(feature = "testexport"))]
+                let bypass_mode_check = false;
+
+                if intended != current && !bypass_mode_check {
+                    reject_process_mode_mismatch(keyspace_id, intended, current)?;
+                }
+            }
+            Ok(intended_mode)
+        }
+    }
+}
+
 fn new_transfer_leader_request(peer: metapb::Peer) -> AdminRequest {
     let mut req = AdminRequest::default();
     req.set_cmd_type(AdminCmdType::TransferLeader);
@@ -2246,7 +2591,7 @@ fn send_admin_request(
     callback: Callback,
 ) {
     let req = new_admin_command(region_id, epoch, peer, request);
-    router.send_command(req, callback);
+    router.send_command(req, TraceContext::default(), callback);
 }
 
 /// Sends a raft message to destroy the specified stale Peer
@@ -2315,4 +2660,234 @@ fn collect_report_read_peer_stats(
 
 fn get_read_query_num(stat: &pdpb::QueryStats) -> u64 {
     stat.get_get() + stat.get_coprocessor() + stat.get_scan()
+}
+
+pub async fn prepare_and_persist_encryption_metas(
+    pd: &Arc<dyn PdClient>,
+    dfs: Arc<dyn kvengine::dfs::Dfs>,
+    encryption_cfgs: &[(u32, KeyspaceEncryptionConfig)],
+) -> Result<Vec<EncryptionMeta>, String> {
+    if encryption_cfgs.is_empty() {
+        return Ok(Vec::new());
+    }
+    info!(
+        "generating and persisting CMEK encryption metas, encryption_cfgs={:?}",
+        encryption_cfgs
+    );
+    let count = encryption_cfgs.len();
+    let mut encryption_metas = Vec::with_capacity(count);
+    let tso = pd
+        .batch_get_tso(count as u32)
+        .await
+        .map_err(|err| format!("failed to get tso for encryption keys: {}", err))?;
+    let first_file_id = tso.into_inner() - count as u64 + 1;
+    let rt = dfs.get_runtime();
+
+    // Callers only pass keyspaces that already resolved to metadata mode.
+    for (idx, (keyspace_id, cfg)) in encryption_cfgs.iter().enumerate() {
+        let file_id = first_file_id + idx as u64;
+        let encryption_meta = build_encryption_meta(*keyspace_id, file_id, cfg, rt).await?;
+        encryption_metas.push(encryption_meta);
+    }
+
+    for encryption_meta in &encryption_metas {
+        let mut opts = kvengine::dfs::Options::default();
+        opts.file_type = kvengine::dfs::FileType::EncryptionDict;
+        let file_id = encryption_meta.current.as_ref().unwrap().get_file_id();
+        let content = encryption_meta.write_to_bytes().unwrap();
+        let dfs_clone = dfs.clone();
+        let write_res =
+            rt.spawn(async move { dfs_clone.create(file_id, content.into(), opts).await });
+        match write_res.await {
+            Ok(Ok(())) => info!("persisted CMEK encryption meta file in S3"; "file_id" => file_id),
+            Ok(Err(err)) => {
+                return Err(format!("failed to create file in S3: {}", err));
+            }
+            Err(err) => {
+                return Err(format!(
+                    "failed Tokio join error when writing to S3: {}",
+                    err
+                ));
+            }
+        }
+    }
+
+    Ok(encryption_metas)
+}
+
+pub async fn build_encryption_meta(
+    keyspace_id: u32,
+    file_id: u64,
+    cfg: &KeyspaceEncryptionConfig,
+    rt: &tokio::runtime::Runtime,
+) -> Result<EncryptionMeta, String> {
+    let master_key_config = MasterKeyConfig {
+        key_id: cfg.cmek_id.clone().unwrap_or_default(),
+        vendor: cfg.vendor.clone().unwrap_or_default(),
+        endpoint: cfg.endpoint.clone().unwrap_or_default(),
+        region: cfg.region.clone().unwrap_or_default(),
+        cipher_text: "".into(),
+    };
+    let config_for_spawn = master_key_config.clone();
+    match rt
+        .spawn(async move { config_for_spawn.generate_new_master_key().await })
+        .await
+    {
+        Ok(Ok((master_key, encrypted_master_key))) => {
+            info!(
+                "generated CMEK master key for keyspace";
+                "keyspace_id" => keyspace_id,
+            );
+
+            let data_key_id = cloud_encryption::generate_data_key_id();
+            let data_key = master_key
+                .generate_encryption_key_v2()
+                .with_key_id(data_key_id)
+                .map_err(|err| {
+                    format!(
+                        "failed to attach data key id for keyspace {}: {}",
+                        keyspace_id, err
+                    )
+                })?;
+            let encrypted_data_key = data_key.export();
+
+            let mut encryption_meta = EncryptionMeta::default();
+            encryption_meta.keyspace_id = keyspace_id;
+            encryption_meta.mut_current().set_file_id(file_id);
+            encryption_meta.mut_current().set_data_key_id(data_key_id);
+            encryption_meta
+                .mut_current()
+                .set_created_at(UnixSecs::now().into_inner());
+
+            let mut master_key_pb = kvenginepb::MasterKey::default();
+            master_key_pb.set_cmek_id(master_key_config.key_id.clone());
+            master_key_pb.set_vendor(master_key_config.vendor.clone());
+            master_key_pb.set_region(master_key_config.region.clone());
+            master_key_pb.set_endpoint(master_key_config.endpoint.clone());
+            master_key_pb.set_ciphertext(encrypted_master_key.to_vec());
+            encryption_meta.set_master_key(master_key_pb);
+
+            let mut data_key_pb = kvenginepb::DataKey::new();
+            data_key_pb.set_ciphertext(encrypted_data_key);
+            encryption_meta
+                .mut_data_keys()
+                .insert(data_key_id, data_key_pb);
+
+            Ok(encryption_meta)
+        }
+        Ok(Err(err)) => Err(format!(
+            "failed to generate master key, keyspace_id={} {}",
+            keyspace_id, err
+        )),
+        Err(err) => Err(format!(
+            "tokio join error during master key generation: {}",
+            err
+        )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use cloud_encryption::KmsVendor;
+
+    use super::*;
+
+    #[test]
+    fn test_batch_split_rejects_mixed_encryption_intents() {
+        // Simulate a batch split that spans multiple keyspaces with mixed intents:
+        // one legacy-intended and one metadata-intended.
+        let encryption_keys = vec![(11_u32, vec![1, 2, 3])];
+        let encryption_cfgs = vec![(
+            22_u32,
+            KeyspaceEncryptionConfig {
+                enabled: true,
+                cmek_id: Some("cmek-1".into()),
+                vendor: Some("aws".into()),
+                ..Default::default()
+            },
+        )];
+
+        let (legacy_keyspaces, meta_keyspaces) =
+            mixed_batch_split_encryption_intents(&encryption_keys, &encryption_cfgs)
+                .expect("mixed intents must be detected");
+        assert_eq!(legacy_keyspaces, vec![11]);
+        assert_eq!(meta_keyspaces, vec![22]);
+    }
+
+    #[test]
+    fn test_resolve_encryption_method_rejects_metadata_when_global_master_key_has_real_vendor() {
+        let cfg = KeyspaceEncryptionConfig {
+            enabled: true,
+            cmek_id: Some("cmek-1".into()),
+            vendor: Some("aws".into()),
+            ..Default::default()
+        };
+        let master_key = MasterKey::new_with_kms_vendor(&[7; 32], KmsVendor::Aws);
+
+        let err = resolve_encryption_method(11, &cfg, None, &master_key)
+            .expect_err("metadata intent should be rejected on legacy-preferred plain clusters");
+        assert!(err.contains("real KMS-backed global master key"));
+    }
+
+    #[test]
+    fn test_reject_process_mode_mismatch_rejects_metadata_when_process_uses_legacy_mode() {
+        let err = reject_process_mode_mismatch(
+            11,
+            EncryptionMethod::Metadata,
+            EncryptionMethod::Legacy,
+        )
+        .expect_err(
+            "metadata intent should not be allowed when the process already uses legacy mode",
+        );
+        assert!(err.contains("process already uses legacy mode"));
+    }
+
+    #[test]
+    fn test_reject_process_mode_mismatch_rejects_legacy_when_process_uses_metadata_mode() {
+        let err =
+            reject_process_mode_mismatch(11, EncryptionMethod::Legacy, EncryptionMethod::Metadata)
+                .expect_err(
+                    "legacy intent should be rejected after metadata mode is already in use",
+                );
+        assert!(err.contains("process already uses metadata mode"));
+    }
+
+    #[cfg(feature = "testexport")]
+    #[test]
+    fn test_resolve_encryption_method_skips_process_mode_gate_in_tests() {
+        let cfg = KeyspaceEncryptionConfig {
+            enabled: true,
+            cmek_id: Some("cmek-1".into()),
+            vendor: Some("aws".into()),
+            bypass_mode_check: true,
+            ..Default::default()
+        };
+
+        assert_eq!(
+            resolve_encryption_method(
+                11,
+                &cfg,
+                Some(EncryptionMethod::Legacy),
+                &MasterKey::new(&[3; 32]),
+            )
+            .unwrap(),
+            Some(EncryptionMethod::Metadata)
+        );
+    }
+
+    #[test]
+    fn test_resolve_encryption_method_allows_metadata_without_real_global_vendor() {
+        let cfg = KeyspaceEncryptionConfig {
+            enabled: true,
+            cmek_id: Some("cmek-1".into()),
+            vendor: Some("aws".into()),
+            ..Default::default()
+        };
+        let master_key = MasterKey::new_with_kms_vendor(&[9; 32], KmsVendor::Test);
+
+        assert_eq!(
+            resolve_encryption_method(11, &cfg, None, &master_key).unwrap(),
+            Some(EncryptionMethod::Metadata)
+        );
+    }
 }

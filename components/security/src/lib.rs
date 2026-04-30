@@ -15,8 +15,7 @@ use std::{
     time::SystemTime,
 };
 
-use cloud::KmsProvider;
-use cloud_encryption::MasterKey;
+use cloud_encryption::{EncryptionKeyError, MasterKey};
 use collections::HashSet;
 use encryption::EncryptionConfig;
 use grpcio::{
@@ -24,7 +23,6 @@ use grpcio::{
     RpcContext, RpcStatus, RpcStatusCode, ServerBuilder, ServerChecker, ServerCredentialsBuilder,
     ServerCredentialsFetcher,
 };
-use kvproto::encryptionpb::MasterKeyKms;
 use tikv_util::config::ReadableDuration;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -152,36 +150,9 @@ impl SecurityConfig {
         Ok(true)
     }
 
-    pub async fn new_master_key(&self) -> MasterKey {
-        if self.master_key.vendor == "aws" {
-            let mut kms_cfg = MasterKeyKms::default();
-            kms_cfg.key_id = self.master_key.key_id.clone();
-            kms_cfg.vendor = self.master_key.vendor.clone();
-            kms_cfg.endpoint = self.master_key.endpoint.clone();
-            kms_cfg.region = self.master_key.region.clone();
-            let conf = cloud::kms::Config::from_proto(kms_cfg).unwrap();
-            let aws_kms = aws::AwsKms::new(conf).unwrap();
-            let encrypted_key =
-                cloud::EncryptedKey::new(base64::decode(&self.master_key.cipher_text).unwrap())
-                    .unwrap();
-            let master_key_plain_text = aws_kms.decrypt_data_key(&encrypted_key).await.unwrap();
-            return MasterKey::new(&master_key_plain_text);
-        } else if self.master_key.vendor == "aliyun" {
-            let master_key_plain_text = aliyun::decrypt_master_key(&self.master_key).await.unwrap();
-            return MasterKey::new(&master_key_plain_text);
-        } else if self.master_key.vendor == "tencentcloud" {
-            let master_key_plain_text = tencentcloud::decrypt_master_key(&self.master_key)
-                .await
-                .unwrap();
-            return MasterKey::new(&master_key_plain_text);
-        } else if self.master_key.vendor == "test" {
-            let mut master_key = self.master_key.key_id.as_bytes().to_vec();
-            master_key.resize(32, 11);
-            return MasterKey::new(&master_key);
-        }
-        // The master key is not properly configured, use empty key to prevent
-        // creating invalid encryption key.
-        MasterKey::new(&[])
+    /// Decrypts and returns the configured master key.
+    pub async fn new_master_key(&self) -> Result<MasterKey, EncryptionKeyError> {
+        self.master_key.decrypt().await
     }
 
     pub fn override_from_env(&mut self) {
@@ -430,5 +401,31 @@ mod tests {
         writeln!(file, "something").unwrap();
         assert!(cfg.is_modified(&mut last).unwrap());
         assert!(!cfg.is_modified(&mut last).unwrap());
+    }
+
+    #[test]
+    fn test_new_master_key_returns_decrypt_error() {
+        let cfg = SecurityConfig {
+            master_key: cloud_encryption::MasterKeyConfig {
+                vendor: "aws".to_owned(),
+                key_id: "test-key".to_owned(),
+                cipher_text: "%%%not-base64%%%".to_owned(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        let err = match rt.block_on(cfg.new_master_key()) {
+            Ok(_) => panic!("invalid master key config should return error"),
+            Err(err) => err,
+        };
+        assert!(matches!(
+            err,
+            cloud_encryption::EncryptionKeyError::InvalidEncryptionMeta(_)
+        ));
     }
 }

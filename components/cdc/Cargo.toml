@@ -17,41 +17,42 @@ failpoints = ["tikv/failpoints"]
 
 [dependencies]
 api_version = { workspace = true }
-bitflags = "1.0"
+bitflags = { workspace = true }
 causal_ts = { workspace = true }
 collections = { workspace = true }
 concurrency_manager = { workspace = true }
 crossbeam = { workspace = true }
 engine_rocks = { workspace = true }
 engine_traits = { workspace = true }
-fail = "0.5"
-futures = "0.3"
-getset = "0.1"
+fail = { workspace = true }
+futures = { workspace = true }
+getset = { workspace = true }
 grpcio = { workspace = true }
 keys = { workspace = true }
 kvengine = { workspace = true }
 kvproto = { workspace = true }
-lazy_static = "1.3"
+lazy_static = { workspace = true }
 log_wrappers = { workspace = true }
 online_config = { workspace = true }
 pd_client = { workspace = true }
-prometheus = { version = "0.13", default-features = false, features = ["nightly"] }
-prometheus-static-metric = "0.5"
-protobuf = { version = "2.8", features = ["bytes"] }
+prometheus = { workspace = true }
+prometheus-static-metric = { workspace = true }
+protobuf = { workspace = true }
 raft = { workspace = true }
 raftstore = { workspace = true }
 resolved_ts = { workspace = true }
 rfstore = { workspace = true }
 security = { workspace = true }
-semver = "1.0"
+semver = { workspace = true }
 slog = { workspace = true }
 slog-global = { workspace = true }
-thiserror = "1.0"
+thiserror = { workspace = true }
 tikv = { workspace = true }
 tikv_kv = { workspace = true }
 tikv_util = { workspace = true }
-tokio = { version = "1.5", features = ["rt-multi-thread", "time"] }
+tokio = { workspace = true }
 txn_types = { workspace = true }
+workspace-hack = { version = "0.1", path = "../../workspace-hack" }
 
 [dev-dependencies]
 cloud_server = { workspace = true, features = ["testexport"] }
@@ -59,20 +60,21 @@ criterion = "0.3"
 engine_rocks = { workspace = true }
 engine_traits = { workspace = true }
 kvengine = { workspace = true, features = ["testexport"] }
-test_cloud_server = { workspace = true }
+test_cloud_server = { workspace = true, features = ["testexport"] }
 test_pd_client = { workspace = true }
 test_raftstore = { workspace = true }
+test_rfstore = { workspace = true }
 test_util = { workspace = true }
-# TODO: enable these tests after we cherry-pick test_rfstore.
-# Disabled test target: integrations
-# name = "integrations"
-# path = "tests/integrations/mod.rs"
-#
+
+[[test]]
+name = "integrations"
+path = "tests/integrations/mod.rs"
+
 # To avoid failpoints interfere with normal tests, we separate them.
-# Disabled test target: failpoints
-# name = "failpoints"
-# path = "tests/failpoints/mod.rs"
-# required-features = ["failpoints"]
+[[test]]
+name = "failpoints"
+path = "tests/failpoints/mod.rs"
+required-features = ["failpoints"]
 
 [[bench]]
 name = "cdc_event"
@@ -80,6 +82,6 @@ path = "benches/cdc_event.rs"
 harness = false
 
 [lints.rust]
-# The check_leader api is not fully tests and currently not used, so we use a 
+# The check_leader api is not fully tests and currently not used, so we use a
 # custom flag to skip to tests.
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(NO_NEXT_GEN_COMPATIBLE)'] }

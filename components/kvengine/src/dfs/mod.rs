@@ -86,6 +86,11 @@ pub trait Dfs: Any + Sync + Send {
     /// prefix returns the prefix used by the DFS.
     fn get_prefix(&self) -> String;
 
+    /// Returns the storage name (S3 bucket or Azure container).
+    fn get_storage_name(&self) -> String {
+        String::new()
+    }
+
     /// Copy object from `source_key` to `target_key`.
     ///
     /// "raw" means the source key will be directly put to `x-amz-copy-source`.
@@ -237,6 +242,9 @@ pub trait Dfs: Any + Sync + Send {
             FileType::FtsDedicatedFile => {
                 format!("{}/fts/{:02x}/{:016x}.ftsded", prefix, idx, file_id)
             }
+            FileType::EncryptionDict => {
+                format!("{}/encdict/{:02x}/{:016x}.encdict", prefix, idx, file_id)
+            }
         }
     }
 }
@@ -367,6 +375,7 @@ pub enum FileType {
     VectorIndex = 5,
     FtsPackedFile = 6,
     FtsDedicatedFile = 7,
+    EncryptionDict = 8,
 }
 
 impl FileType {
@@ -380,6 +389,7 @@ impl FileType {
             5 => Some(FileType::VectorIndex),
             6 => Some(FileType::FtsPackedFile),
             7 => Some(FileType::FtsDedicatedFile),
+            8 => Some(FileType::EncryptionDict),
             _ => None,
         }
     }
@@ -394,6 +404,7 @@ impl FileType {
             FileType::VectorIndex => "vec",
             FileType::FtsPackedFile => "ftspack",
             FileType::FtsDedicatedFile => "ftsded",
+            FileType::EncryptionDict => "encdict",
         }
     }
 
@@ -407,6 +418,7 @@ impl FileType {
             FileType::VectorIndex => unimplemented!(), // TODO
             FileType::FtsPackedFile => PackedFileFooter::footer_size(),
             FileType::FtsDedicatedFile => DedicatedFileFooter::footer_size(),
+            FileType::EncryptionDict => unimplemented!(), // TODO
         }
     }
 }
@@ -427,6 +439,7 @@ pub fn get_file_type_from_key(key: &str) -> &'static str {
         FileType::Schema,
         FileType::Columnar,
         FileType::VectorIndex,
+        FileType::EncryptionDict,
     ] {
         let suffix = file_type.suffix();
         if key.ends_with(&format!(".{}", suffix)) {
@@ -449,6 +462,7 @@ impl TryFrom<&str> for FileType {
             "vec" => FileType::VectorIndex,
             "ftspack" => FileType::FtsPackedFile,
             "ftsded" => FileType::FtsDedicatedFile,
+            "encdict" => FileType::EncryptionDict,
             _ => {
                 return Err(format!("invalid suffix: {value}"));
             }
@@ -478,6 +492,9 @@ impl LocalFs {
     pub fn local_vector_index_file_path(&self, file_id: u64) -> PathBuf {
         self.dir.join(self.vector_index_filename(file_id))
     }
+    pub fn local_encryption_dict_file_path(&self, file_id: u64) -> PathBuf {
+        self.dir.join(self.encryption_dict_filename(file_id))
+    }
     pub fn local_ftspack_file_path(&self, file_id: u64) -> PathBuf {
         self.dir.join(self.ftspack_filename(file_id))
     }
@@ -501,6 +518,9 @@ impl LocalFs {
     }
     pub fn ftspack_filename(&self, file_id: u64) -> PathBuf {
         PathBuf::from(format!("{:016x}.ftspack", file_id))
+    }
+    pub fn encryption_dict_filename(&self, file_id: u64) -> PathBuf {
+        PathBuf::from(format!("{:016x}.encdict", file_id))
     }
     pub fn tmp_file_path(&self, file_id: u64) -> PathBuf {
         let tmp_id = self
@@ -527,6 +547,7 @@ impl LocalFs {
             FileType::VectorIndex => self.local_vector_index_file_path(file_id),
             FileType::FtsPackedFile => self.local_ftspack_file_path(file_id),
             FileType::FtsDedicatedFile => self.local_ftsdedicated_file_path(file_id),
+            FileType::EncryptionDict => self.local_encryption_dict_file_path(file_id),
         }
     }
 }

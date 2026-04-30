@@ -16,7 +16,7 @@ use std::{
 
 use api_version::api_v2::KEYSPACE_PREFIX_LEN;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
-use cloud_encryption::EncryptionKey;
+use cloud_encryption::{EncryptionKey, KEY_TYPE_AES_256_CTR_LEGACY};
 use kvenginepb as pb;
 use kvenginepb::TxnFileRefs;
 use log_wrappers::Value as LogValue;
@@ -46,7 +46,7 @@ use crate::{
     limiter::RegionLimiter,
     metrics::*,
     table::{
-        AsyncMergeIterator, BoundedDataSet, ConstraintChecker, DataBound, InnerKey, IterStats,
+        AsyncMergeIterator, BoundedDataSet, DataBound, EntryChecker, InnerKey, IterStats,
         Iterator as TableIterator, OwnedInnerKey, SkipOpTxnFileIterator, SnapVersion, TxnFile,
         TxnFileIterator, Value,
         blobtable::{
@@ -66,6 +66,7 @@ use crate::{
         schema_file::{Schema, SchemaBuf, SchemaFile},
         sstable::{L0Table, SsTable},
         table,
+        txn_file::{OP_CHECK_NOT_EXIST, OP_INSERT},
         vector_index::{VectorDistanceProjector, VectorItemsReader},
     },
     table_id::encode_table_prefix_key,
@@ -123,6 +124,12 @@ impl Item<'_> {
             owned_val: Some(buf),
             owned_blob: None,
         }
+    }
+
+    /// Check if this item exists (has user metadata)
+    #[inline]
+    pub fn exists(&self) -> bool {
+        self.user_meta_len() > 0
     }
 }
 
@@ -214,8 +221,11 @@ impl SnapAccess {
             }
         };
 
-        let encryption_key = get_shard_property(ENCRYPTION_KEY, snap.get_properties())
-            .map(|v| ctx.master_key.decrypt_encryption_key(&v).unwrap());
+        let encryption_key = encryption_key_from_shard_properties(
+            snap.get_properties(),
+            ctx.encryption_key_manager.clone(),
+            &ctx.master_key,
+        );
 
         let shard_id = change_set.shard_id;
         let shard_ver = change_set.shard_ver;
@@ -378,6 +388,7 @@ pub struct SnapAccessCore {
     blob_table_prefetch_size: usize,
     deleting_prefixes: Arc<DeletePrefixes>,
     encryption_key: Option<EncryptionKey>,
+    encryption_meta_bytes: Option<Bytes>,
     fts_delta_cache: FtsDeltaCache,
     is_sync: bool,
     read_columnar: bool,
@@ -400,7 +411,8 @@ impl SnapAccessCore {
             get_hint: Mutex::new(Hint::new()),
             blob_table_prefetch_size: shard.opt.blob_prefetch_size,
             deleting_prefixes: shard.get_del_prefixes(),
-            encryption_key: shard.encryption_key.clone(),
+            encryption_key: shard.get_encryption_key(),
+            encryption_meta_bytes: shard.get_property(ENCRYPTION_META_KEY),
             fts_delta_cache: FtsDeltaCache::disabled(),
             is_sync,
             read_columnar: shard.opt.read_columnar,
@@ -931,6 +943,10 @@ impl SnapAccessCore {
         self.data.inner_key_off
     }
 
+    pub fn prepend_keyspace_id(&self) -> Option<u32> {
+        self.data.prepend_keyspace_id()
+    }
+
     pub fn get_tag(&self) -> ShardTag {
         self.tag
     }
@@ -1005,9 +1021,15 @@ impl SnapAccessCore {
         let snap = cs.mut_snapshot();
         let mut properties = pb::Properties::new();
         properties.shard_id = self.get_tag().id_ver.id;
-        if let Some(encryption_key) = &self.encryption_key {
+        if let Some(encryption_key) = &self.encryption_key
+            && encryption_key.key_type == KEY_TYPE_AES_256_CTR_LEGACY
+        {
             properties.mut_keys().push(ENCRYPTION_KEY.to_string());
             properties.mut_values().push(encryption_key.export());
+        }
+        if let Some(encryption_meta_bytes) = &self.encryption_meta_bytes {
+            properties.mut_keys().push(ENCRYPTION_META_KEY.to_string());
+            properties.mut_values().push(encryption_meta_bytes.to_vec());
         }
 
         snap.set_outer_start(self.get_start_key().to_vec());
@@ -1580,7 +1602,7 @@ impl SnapAccessCore {
         self.check_sync(WRITE_CF).await;
         let mut checker = TxnFileConstraintChecker::new(self, read_ts);
         txn_file
-            .iter_check_constraint_keys(self.data.data_bound(), &mut checker)
+            .iter_check_entries(self.data.data_bound(), &mut checker)
             .await;
         checker.already_exist_key
     }
@@ -3604,9 +3626,13 @@ impl<'a> TxnFileConstraintChecker<'a> {
 }
 
 #[maybe_async::async_trait]
-impl ConstraintChecker for TxnFileConstraintChecker<'_> {
+impl EntryChecker for TxnFileConstraintChecker<'_> {
+    fn should_check(&self, op: u8, _action: u8) -> bool {
+        op == OP_INSERT || op == OP_CHECK_NOT_EXIST
+    }
+
     #[maybe_async]
-    async fn check(&mut self, key: InnerKey<'_>) -> bool {
+    async fn check(&mut self, _op: u8, _action: u8, key: InnerKey<'_>) -> bool {
         self.item.path = AccessPath::default();
         self.item.val = self
             .snap
@@ -3653,8 +3679,8 @@ mod tests {
         read::MEM_DATA_FORMAT_V2,
         shard::ShardDataBuilder,
         table::{
-            self, InnerKey, OP_PUT, OwnedInnerKey, TxnChunk, TxnChunkBuilder, TxnCtx, TxnFile,
-            TxnFileId,
+            self, InnerKey, OP_PUT, OwnedInnerKey, PessimisticAction, TXN_FILE_FORMAT_V2, TxnChunk,
+            TxnChunkBuilder, TxnCtx, TxnFile, TxnFileId,
             columnar::{ColumnarMetaCache, new_int_handle_column_info, new_version_column_info},
             file::InMemFile,
             fts::{FtsCache, FtsDeltaCache},
@@ -3684,6 +3710,7 @@ mod tests {
             0,
             opt,
             &master_key,
+            Arc::new(cloud_encryption::EncryptionKeyManager::new()),
         );
 
         let mut vector_indexes = VectorIndexes::default();
@@ -3770,6 +3797,7 @@ mod tests {
             0,
             opt,
             &master_key,
+            Arc::new(cloud_encryption::EncryptionKeyManager::new()),
         );
         let mut builder = ShardDataBuilder::new(shard.get_data());
         create_snapshot_tables(
@@ -3929,6 +3957,7 @@ mod tests {
                     inner_key_off,
                     opt,
                     &master_key,
+                    Arc::new(cloud_encryption::EncryptionKeyManager::new()),
                 );
                 let mut builder = ShardDataBuilder::new(shard.get_data());
                 builder.set_mem_tbls(mem_tbls);
@@ -3956,6 +3985,7 @@ mod tests {
                 read_columnar: true,
                 meta_file_cache: new_meta_file_cache(1024),
                 columnar_meta_cache: ColumnarMetaCache::default(),
+                encryption_key_manager: Arc::new(cloud_encryption::EncryptionKeyManager::new()),
             };
             let mut snap_pb = kvenginepb::Snapshot::default();
             snap_pb.set_inner_key_off(KEYSPACE_PREFIX_LEN as u32);
@@ -4089,14 +4119,19 @@ mod tests {
                     let mut txn_chunks = vec![];
                     for chunk in is.chunks(3) {
                         next_txn_chunk_id += 1;
-                        let mut builder =
-                            TxnChunkBuilder::new(next_txn_chunk_id, 64, enc_key.cloned());
+                        let mut builder = TxnChunkBuilder::new(
+                            next_txn_chunk_id,
+                            64,
+                            enc_key.cloned(),
+                            TXN_FILE_FORMAT_V2,
+                        );
                         for &i in chunk {
                             let key = kb.i_to_inner_key(i);
                             let val = kb.i_to_val(start_ts as usize + i);
                             builder.add_entry(
                                 InnerKey::from_outer_key(&kb.i_to_key(i)),
                                 OP_PUT,
+                                PessimisticAction::SkipCheck,
                                 val.as_bytes(),
                             );
                             ref_store.put(key, commit_ts, val.clone());

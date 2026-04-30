@@ -32,6 +32,7 @@ use kvproto::{
     tikvpb::*,
 };
 use log_wrappers::hex_encode;
+use protobuf::Message;
 use rfstore::{
     Error as RaftStoreError,
     router::RaftStoreRouter,
@@ -61,6 +62,7 @@ use tikv_util::{
 use trace_event::types::TraceContext;
 use tracker::{
     GLOBAL_TRACKERS, RequestInfo, RequestType, Tracker, set_tls_trace_ctx, set_tls_tracker_token,
+    with_tls_tracker,
 };
 use txn_types::{self, Key};
 
@@ -774,10 +776,14 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
         cmd.set_requests(vec![inner_req].into());
 
         let (cb, f) = paired_future_callback();
+        let trace_ctx = TraceContext::from_proto(
+            req.get_context().get_trace_id(),
+            req.get_context().get_trace_control_flags(),
+        );
 
         // We must deal with all requests which acquire read-quorum in raftstore-thread,
         // so just send it as an command.
-        self.ch.send_command(cmd, Callback::read(cb));
+        self.ch.send_command(cmd, trace_ctx, Callback::read(cb));
 
         let task = async move {
             let mut res = f.await?;
@@ -978,13 +984,14 @@ impl<T: RaftStoreRouter + 'static, L: LockManager, F: KvFormat> Tikv for Service
     fn get_lock_wait_info(
         &mut self,
         ctx: RpcContext<'_>,
-        _request: GetLockWaitInfoRequest,
+        request: GetLockWaitInfoRequest,
         sink: UnarySink<GetLockWaitInfoResponse>,
     ) {
         let (cb, f) = paired_future_callback();
-        self.storage.dump_wait_for_entries(cb);
+        self.storage
+            .dump_wait_for_entries(request.get_context(), cb);
         let task = async move {
-            let res = f.await?;
+            let res = f.await??;
             let mut response = GetLockWaitInfoResponse::default();
             response.set_entries(RepeatedField::from_vec(res));
             sink.success(response).await?;
@@ -1769,6 +1776,7 @@ fn handle_measures_for_batch_commands(measures: &mut MeasuredBatchResponse) {
         GRPC_MSG_HISTOGRAM_STATIC
             .get(label)
             .observe(elapsed.as_secs_f64());
+        GRPC_BATCH_COMMANDS_WAIT_HISTOGRAM.observe(wait.as_secs_f64());
         record_request_source_metrics(source, elapsed);
         let exec_details = resp.cmd.as_mut().and_then(|cmd| match cmd {
             Get(resp) => Some(resp.mut_exec_details_v2()),
@@ -1834,6 +1842,9 @@ fn future_get<L: LockManager, F: KvFormat>(
         req.get_version(),
     )));
     set_tls_tracker_token(tracker);
+    with_tls_tracker(|tracker| {
+        tracker.metrics.grpc_req_size = req.compute_size() as u64;
+    });
     let start = Instant::now();
     let v = storage.get(
         req.take_context(),
@@ -1911,6 +1922,9 @@ fn future_scan<L: LockManager, F: KvFormat>(
         req.get_version(),
     )));
     set_tls_tracker_token(tracker);
+    with_tls_tracker(|tracker| {
+        tracker.metrics.grpc_req_size = req.compute_size() as u64;
+    });
     let end_key = Key::from_raw_maybe_unbounded(req.get_end_key());
     let rev_range = if req.reverse && req.version == u64::MAX {
         Some((req.start_key.clone(), req.end_key.clone()))
@@ -1985,6 +1999,9 @@ fn future_batch_get<L: LockManager, F: KvFormat>(
         req.get_version(),
     )));
     set_tls_tracker_token(tracker);
+    with_tls_tracker(|tracker| {
+        tracker.metrics.grpc_req_size = req.compute_size() as u64;
+    });
     let start = Instant::now();
     let keys: Vec<_> = req.get_keys().iter().map(|x| Key::from_raw(x)).collect();
     let num_keys = keys.len() as u64;
@@ -2046,6 +2063,9 @@ fn future_scan_lock<L: LockManager, F: KvFormat>(
         req.get_max_version(),
     )));
     set_tls_tracker_token(tracker);
+    with_tls_tracker(|tracker| {
+        tracker.metrics.grpc_req_size = req.compute_size() as u64;
+    });
     let start_key = Key::from_raw_maybe_unbounded(req.get_start_key());
     let end_key = Key::from_raw_maybe_unbounded(req.get_end_key());
 
@@ -2174,6 +2194,9 @@ macro_rules! txn_command_future {
                 0,
             )));
             set_tls_tracker_token($tracker);
+            with_tls_tracker(|tracker| {
+                tracker.metrics.grpc_req_size = $req.compute_size() as u64;
+            });
             let (cb, f) = paired_future_callback();
             let res = storage.sched_txn_command($req.into(), cb);
 

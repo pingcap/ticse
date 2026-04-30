@@ -18,7 +18,7 @@ use test_cloud_server::{
     ServerClusterBuilder, alloc_node_id_vec, keyspace::make_row_key, must_wait_result,
     oss::prepare_dfs, ticdc::KeyspaceTestService, try_wait,
 };
-use test_util::{alloc_port, init_log_for_test};
+use test_util::alloc_port;
 use tikv::config::TikvConfig;
 use tikv_util::{
     codec::{bytes::encode_bytes, number::NumberEncoder},
@@ -46,8 +46,6 @@ fn schema_version_key(keyspace_id: u32) -> Vec<u8> {
 
 #[test]
 fn test_replication_worker_ensure_pinned_shards_event_driven() {
-    init_log_for_test();
-
     let (_tmp_dir, mut oss, dfs_config) = prepare_dfs("test_replication_worker_ensure_pinned_");
     let nodes = alloc_node_id_vec(3);
     let mut cluster = ServerClusterBuilder::new(nodes, |_, conf: &mut TikvConfig| {

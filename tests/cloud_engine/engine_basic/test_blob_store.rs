@@ -11,17 +11,14 @@ use kvproto::{
 };
 use pd_client::PdClient;
 use rfstore::store::CustomBuilder;
-use test_cloud_server::ServerCluster;
+use test_cloud_server::{ServerCluster, util::request_major_compact_on_store};
 use test_pd_client::PdClientExt;
 use tikv_util::time::Instant;
 
-use crate::{
-    alloc_node_id, i_to_key_with_keyspace, i_to_val_with_size, request_major_compact_on_store,
-};
+use crate::{alloc_node_id, i_to_key_with_keyspace, i_to_val_with_size};
 
 #[test]
 fn test_per_keyspace_config() {
-    test_util::init_log_for_test();
     let mut nodes = vec![];
     let node_cnt = 3;
     for _ in 0..node_cnt {

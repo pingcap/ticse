@@ -17,8 +17,8 @@ use crossbeam::atomic::AtomicCell;
 use error_code::ErrorCodeExt;
 use fail::fail_point;
 use kvengine::{
-    ENCRYPTION_KEY, FilePrepareType, LARGE_NUM_COLUMNAR_TABLES_IN_SHARD, STORAGE_CLASS_KEY,
-    ShardMeta, get_shard_property,
+    ENCRYPTION_KEY, ENCRYPTION_META_KEY, FilePrepareType, LARGE_NUM_COLUMNAR_TABLES_IN_SHARD,
+    STORAGE_CLASS_KEY, ShardMeta, encryption_key_from_shard_properties,
     metrics::ENGINE_DUPLICATED_CHANGE_SET_COUNTER,
     set_shard_property,
     table::InnerKey,
@@ -69,16 +69,22 @@ use tikv_util::{
     worker::Scheduler,
 };
 use time::Timespec;
+use trace_event::types::TraceContext;
 use tracker::GLOBAL_TRACKERS;
 use txn_types::Key;
 use uuid::Uuid;
 
 use super::*;
-use crate::{RaftRouter, errors::*, store::metrics::STORE_RAFT_ENABLE_UNPERSISTED_APPLY_GAUGE};
+use crate::{
+    RaftRouter,
+    errors::*,
+    store::metrics::{STORE_RAFT_ENABLE_UNPERSISTED_APPLY_GAUGE, record_txn_file_split_denied},
+};
 
 const SHRINK_CACHE_CAPACITY: usize = 64;
 const MAX_COMMITTED_SIZE_PER_READY: u64 = 16 * 1024 * 1024;
 pub(crate) const SPLIT_FLAG_ENCRYPTION_KEYS: u64 = 0x01;
+pub(crate) const SPLIT_FLAG_ENCRYPTION_METAS: u64 = 0x02;
 pub(crate) const PENDING_CONF_CHANGE_ERR_MSG: &str = "pending conf change";
 const REGION_READ_PROGRESS_CAP: usize = 128;
 
@@ -263,6 +269,7 @@ pub struct PeerStat {
     pub approximate_size: u64,
     pub approximate_keys: u64,
     pub approximate_kv_size: u64,
+    pub approximate_ia_kv_size: Option<u64>,
     pub approximate_columnar_size: u64,
     pub approximate_columnar_kv_size: u64,
 }
@@ -508,6 +515,8 @@ pub(crate) struct Peer {
 
     /// preprocessed_index is used to avoid duplicated preprocess execution.
     pub(crate) preprocessed_index: u64,
+    /// Runtime-only token identifying the current in-memory applier lifetime.
+    pub(crate) apply_generation: u64,
 
     /// Indexes and term to trigger TiFlash acquiring latest snapshot after
     /// "restore_shard".
@@ -689,6 +698,7 @@ impl Peer {
             pending_snapshot_acks: HashMap::default(),
             wait_snapshot_ack_timeout,
             preprocessed_index: 0,
+            apply_generation: 0,
             learner_skip_idx: 0,
             pending_truncate: None,
             leader_lease: Lease::new(
@@ -847,6 +857,7 @@ impl Peer {
         PdRunner::set_storage_size_metric(
             self.region().get_id(),
             ApiV2::get_u32_keyspace_id_by_key(self.region().get_start_key()),
+            None,
             None,
             None,
             self.get_store()
@@ -1598,7 +1609,7 @@ impl Peer {
                     // A more recent read may happen on the old leader. So max ts should
                     // be updated after a peer becomes leader.
                     self.require_updating_max_ts(&ctx.global.pd_scheduler);
-                    self.heartbeat_pd(ctx);
+                    self.heartbeat_pd(ctx, true);
                 }
                 StateRole::Follower => {
                     if self.busy_on_apply.is_none() {
@@ -1612,6 +1623,7 @@ impl Peer {
                     PdRunner::set_storage_size_metric(
                         self.region().get_id(),
                         ApiV2::get_u32_keyspace_id_by_key(self.region().get_start_key()),
+                        None,
                         None,
                         None,
                         self.get_store()
@@ -1704,12 +1716,12 @@ impl Peer {
         None
     }
 
-    pub fn update_buckets(&mut self, ctx: &RaftContext) {
+    pub fn update_buckets(&mut self, ctx: &RaftContext) -> bool {
         if !ctx.cfg.enable_region_bucket {
-            return;
+            return false;
         }
         if !self.has_applied_to_current_term() {
-            return;
+            return false;
         }
         if let Some(shard) = ctx.global.engines.kv.get_shard(self.region_id) {
             // Update the buckets whenever the shard meta sequence change, so the bucket
@@ -1718,7 +1730,7 @@ impl Peer {
             if meta_sequence == self.last_bucket_update_meta_sequence {
                 debug!("{} update_buckets:skip", self.tag();
                     "last_bucket_update_meta_sequence" => self.last_bucket_update_meta_sequence);
-                return;
+                return false;
             }
             self.last_bucket_update_meta_sequence = meta_sequence;
             let origin_bucket_size = ctx.cfg.region_bucket_size.0;
@@ -1750,7 +1762,7 @@ impl Peer {
                 if old_buckets.meta.keys == bucket_keys {
                     // Skip update if the keys are same.
                     info!("{} skip update buckets for same keys", self.tag());
-                    return;
+                    return false;
                 }
             }
             let mut bucket_meta = BucketMeta::new(self.region(), bucket_keys, bucket_size);
@@ -1781,11 +1793,15 @@ impl Peer {
                 RegionChangeEvent::UpdateBuckets(bucket_meta),
                 self.get_role(),
             );
+            return true;
         }
+        false
     }
 
-    pub fn heartbeat_pd(&mut self, ctx: &RaftContext) {
-        self.update_buckets(ctx);
+    pub fn heartbeat_pd(&mut self, ctx: &RaftContext, enable_update_buckets: bool) {
+        if enable_update_buckets {
+            self.update_buckets(ctx);
+        }
         let bucket_stat = self.buckets.as_mut().map(|buckets| {
             let stats =
                 std::mem::replace(&mut buckets.stats, new_bucket_write_stats(&buckets.meta));
@@ -1824,6 +1840,7 @@ impl Peer {
             approximate_size: self.peer_stat.approximate_size,
             approximate_keys,
             approximate_kv_size: self.peer_stat.approximate_kv_size,
+            approximate_ia_kv_size: self.peer_stat.approximate_ia_kv_size,
             approximate_columnar_size: self.peer_stat.approximate_columnar_size,
             approximate_columnar_kv_size: self.peer_stat.approximate_columnar_kv_size,
             replication_status: None,
@@ -2013,7 +2030,7 @@ impl Peer {
 
         if let Some(ss) = ready.ss() {
             if ss.raft_state == raft::StateRole::Leader {
-                self.heartbeat_pd(ctx)
+                self.heartbeat_pd(ctx, true)
             }
         }
         let mut persist_messages = self.build_raft_messages(ctx, ready.take_persisted_messages());
@@ -2058,14 +2075,18 @@ impl Peer {
             self.report_commit_log_duration(pre_commit_index, &ctx.raft_metrics);
         }
 
-        let store = self.mut_store();
-        let is_snapshot_ready = store
+        let is_snapshot_ready = self
+            .get_store()
             .restored_snapshot
             .as_ref()
             .map(|(_, number)| *number == ready_number)
             .unwrap_or_default();
         if is_snapshot_ready {
-            let change_set = store.restored_snapshot.take().unwrap().0;
+            let change_set = self.mut_store().restored_snapshot.take().unwrap().0;
+            self.apply_generation = self
+                .apply_generation
+                .checked_add(1)
+                .unwrap_or_else(|| panic!("{} apply_generation overflow", self.tag()));
             let reg = MsgRegistration::new(self);
             ctx.apply_msgs.msgs.push(ApplyMsg::Registration(reg));
             ctx.apply_msgs.msgs.push(ApplyMsg::PrepareChangeSet {
@@ -2517,9 +2538,11 @@ impl PreprocessRef<'_> {
                 ctx.add_remove_dependent(parent_id, self.region_id());
             }
         }
+
+        let encryption_key = self.encryption_key.clone();
         ctx.apply_msgs.msgs.push(ApplyMsg::PrepareChangeSet {
             cs,
-            encryption_key: self.encryption_key.clone(),
+            encryption_key,
             reload_snap,
             prepare_type,
         });
@@ -2563,9 +2586,11 @@ impl PreprocessRef<'_> {
         // Peer's encryption_key should be updated when branching with encryption
         // enabled.
         if let Some(en) = ctx.kv() {
-            let master_key = en.get_master_key();
-            let encryption_key = get_shard_property(ENCRYPTION_KEY, snap.get_properties())
-                .map(|v| master_key.decrypt_encryption_key(&v).unwrap());
+            let encryption_key = encryption_key_from_shard_properties(
+                snap.get_properties(),
+                en.get_encryption_key_manager(),
+                &en.get_master_key(),
+            );
             *self.encryption_key = encryption_key;
         }
 
@@ -2605,6 +2630,13 @@ impl PreprocessRef<'_> {
             return Ok(());
         }
         if shard_meta.has_txn_file_locks() {
+            // Keep this path side-effect free. Periodic split-check ticks may
+            // schedule background active resolve, but preprocess is
+            // replay-sensitive and remains the final safety gate.
+            record_txn_file_split_denied(
+                "preprocess_pending_splits",
+                shard_meta.txn_file_locks().len(),
+            );
             warn!("{} preprocess_pending_splits denied, shard has txn file locks", tag;
                 "txn_file_locks" => %self.shard_meta().txn_file_locks(),
             );
@@ -2653,6 +2685,7 @@ impl PreprocessRef<'_> {
             entry.term,
             req.get_header(),
             shard_meta.get_property(ENCRYPTION_KEY),
+            shard_meta.get_property(ENCRYPTION_META_KEY),
             &properties_helper,
         );
         info!("{} preprocess_pending_splits, split: {:?}", tag, split);
@@ -2660,7 +2693,8 @@ impl PreprocessRef<'_> {
         let mut cs = shard_meta.to_change_set();
         cs.set_split(split);
         cs.set_sequence(entry.index);
-        ctx.apply_msgs.msgs.push(ApplyMsg::PendingSplit(cs));
+        let record_skip_new_shard_ids = matches!(ctx.scene, PreprocessScene::MergedEngine { .. });
+        let mut skip_new_shard_ids = Vec::new();
         for (new_meta, new_region) in new_metas.iter().zip(regions.iter()) {
             let new_peer_id = get_peer_id_by_store_id(new_region, self.peer.store_id).unwrap();
             if new_meta.id == self.region_id() {
@@ -2681,6 +2715,9 @@ impl PreprocessRef<'_> {
                         self.tag(),
                         new_region,
                     );
+                    if record_skip_new_shard_ids && !skip_new_shard_ids.contains(&new_meta.id) {
+                        skip_new_shard_ids.push(new_meta.id);
+                    }
                     continue;
                 }
                 write_peer_state(
@@ -2705,6 +2742,12 @@ impl PreprocessRef<'_> {
             ctx.raft
                 .add_dependent(self.region_id(), new_region.get_id());
         }
+        ctx.apply_msgs
+            .msgs
+            .push(ApplyMsg::PendingSplit(PendingSplit {
+                cs,
+                skip_new_shard_ids,
+            }));
         Ok(())
     }
 
@@ -2745,11 +2788,20 @@ impl PreprocessRef<'_> {
         // Update peer's encryption_key when split a whole keyspace with encryption
         // enabled.
         if let Some(en) = ctx.kv() {
-            let master_key = en.get_master_key();
-            let encryption_key = new_meta
-                .get_property(ENCRYPTION_KEY)
-                .map(|v| master_key.decrypt_encryption_key(&v).unwrap());
+            let encryption_key = encryption_key_from_shard_properties(
+                &new_meta.get_properties_pb(),
+                en.get_encryption_key_manager(),
+                &en.get_master_key(),
+            );
             *self.encryption_key = encryption_key;
+        }
+        let region_id = self.region_id();
+        if let Some(k) = self.encryption_key {
+            info!(
+                "[CMEK] PreprocessRef::update_meta_on_version_change region {} encryption key id {:?}",
+                region_id,
+                k.get_key_id()
+            );
         }
     }
 
@@ -2984,22 +3036,11 @@ impl PreprocessRef<'_> {
         self.mut_shard_meta()
             .merge_txn_file_ref(&txn_file_ref, entry.index);
 
-        let Some(kv) = ctx.kv() else {
-            // kv is none, we don't need to load txn file.
+        if ctx.kv().is_none() {
+            // Restore and merged-engine preprocess intentionally skip online
+            // txn-file preparation because kvengine is unavailable here.
             return Ok(());
         };
-        let chunk_manager = kv.get_txn_chunk_manager();
-        #[allow(unused_mut)] // Make clippy happy when failpoint disabled
-        let mut all_chunks_exist = chunk_manager.all_chunks_exists(txn_file_ref.get_chunk_ids());
-        (|| {
-            fail_point!("skip_check_txn_file_exists_when_preprocess", |_| {
-                all_chunks_exist = false;
-            })
-        })();
-        if all_chunks_exist {
-            return Ok(());
-        }
-
         ctx.apply_msgs.msgs.push(ApplyMsg::PrepareTxnFile {
             txn_file_ref,
             commit_index: entry.index,
@@ -3178,7 +3219,8 @@ impl Peer {
                 let (mut req, cb, _) = read.take_cmds().pop().unwrap();
                 assert_eq!(req.requests.len(), 1);
                 req.requests[0].set_read_index(*read_index);
-                let read_cmd = RaftCommand::new(req, cb);
+                // TODO: Pass a proper trace context here.
+                let read_cmd = RaftCommand::new(req, TraceContext::default(), cb);
                 info!(
                     "re-propose read index request because the response is lost";
                     "tag" => self.tag(),
@@ -3393,6 +3435,7 @@ impl Peer {
     pub fn propose(
         &mut self,
         ctx: &mut RaftContext,
+        trace_ctx: TraceContext,
         mut cb: Callback,
         req: RaftCmdRequest,
         mut err_resp: RaftCmdResponse,
@@ -3462,6 +3505,7 @@ impl Peer {
                     index: idx,
                     term: self.term(),
                     cb,
+                    trace_ctx,
                     propose_time: None,
                     must_pass_epoch_check: has_applied_to_current_term,
                 };
@@ -3889,6 +3933,8 @@ impl Peer {
                     index,
                     term: self.term(),
                     cb: Callback::None,
+                    // TODO: Pass a proper trace context here.
+                    trace_ctx: TraceContext::default(),
                     propose_time: Some(now),
                     must_pass_epoch_check: false,
                 };
@@ -4100,7 +4146,7 @@ impl Peer {
             req.write_to_vec(buf)?;
             let mut data =
                 Vec::with_capacity(4 + buf.len() + encryption_key.encryption_block_size());
-            data.put_u32(encryption_key.current_ver);
+            data.put_u32(encryption_key.encryption_header());
             encryption_key.encrypt(buf, self.region_id, propose_index as u32, &mut data);
             data
         } else {
@@ -4917,10 +4963,16 @@ impl<'a> PreprocessContext<'a> {
                     commit_index,
                 })
             }
-            PeerMsg::PrepareTxnFileResult { entry_index, .. } => self
-                .apply_msgs
-                .msgs
-                .push(ApplyMsg::ResumeTxnFile(entry_index)),
+            PeerMsg::PrepareTxnFileResult {
+                entry_index,
+                apply_generation,
+                txn_file,
+                ..
+            } => self.apply_msgs.msgs.push(ApplyMsg::ResumeTxnFile {
+                commit_index: entry_index,
+                apply_generation,
+                txn_file,
+            }),
             _ => {}
         }
     }
@@ -4943,6 +4995,9 @@ where
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+
+    use kvengine::table::{InnerKey, TxnCtx, TxnFile, TxnFileId};
     use kvenginepb::{IngestFiles, TableCreate};
     use kvproto::metapb::Region;
 
@@ -4966,6 +5021,21 @@ mod tests {
         ingest_files
     }
 
+    fn new_test_txn_file(start_ts: u64) -> TxnFile {
+        TxnFile::new(
+            TxnFileId::new(1, 1, start_ts),
+            vec![],
+            TxnCtx::new(
+                vec![].into(),
+                vec![].into(),
+                start_ts,
+                InnerKey::from_inner_buf(b"a"),
+                InnerKey::from_inner_buf(b"z"),
+            ),
+        )
+        .unwrap()
+    }
+
     #[test]
     fn test_check_ingest_files_bounds_ok() {
         let region = region_with_range(b"k10", b"k20");
@@ -4980,5 +5050,46 @@ mod tests {
         let err =
             check_ingest_files_bounds(&ingest_files, &region, |key| key.to_vec()).unwrap_err();
         assert!(matches!(err, Error::KeyNotInRegion(_, _)));
+    }
+
+    #[test]
+    fn test_build_prepared_msg_for_replication_preserves_apply_generation() {
+        let (engines, _tmp_dir) = crate::store::tests::new_test_engines();
+        let mut raft_wb = rfengine::WriteBatch::new();
+        let mut remove_dependents = vec![];
+        let mut apply_msgs = ApplyMsgs::default();
+        let cfg = Config::default();
+        let mut destroying = HashSet::default();
+        let txn_file = new_test_txn_file(9);
+
+        let mut ctx = PreprocessContext {
+            store_id: 1,
+            raft: &engines.raft,
+            raft_wb: &mut raft_wb,
+            remove_dependents: &mut remove_dependents,
+            apply_msgs: &mut apply_msgs,
+            cfg: &cfg,
+            destroying: &mut destroying,
+            scene: PreprocessScene::MergedEngine { router: None },
+        };
+        ctx.build_prepared_msg_for_replication(Box::new(PeerMsg::PrepareTxnFileResult {
+            entry_index: 123,
+            peer_id: 1,
+            apply_generation: 7,
+            txn_file: txn_file.clone(),
+        }));
+
+        match ctx.apply_msgs.msgs.pop() {
+            Some(ApplyMsg::ResumeTxnFile {
+                commit_index,
+                apply_generation,
+                txn_file: resumed_txn_file,
+            }) => {
+                assert_eq!(commit_index, 123);
+                assert_eq!(apply_generation, 7);
+                assert_eq!(resumed_txn_file.start_ts(), txn_file.start_ts());
+            }
+            other => panic!("unexpected apply msg: {:?}", other),
+        }
     }
 }

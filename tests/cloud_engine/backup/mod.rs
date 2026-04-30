@@ -85,7 +85,6 @@ fn assert_same_files(mut files1: Vec<kvproto::brpb::File>, mut files2: Vec<kvpro
 
 #[test]
 fn test_backup_and_import() {
-    test_util::init_log_for_test();
     let node_id = alloc_node_id();
     let update_conf = |_, conf: &mut TikvConfig| {
         conf.backup.sst_max_size = ReadableSize::kb(32);
@@ -96,6 +95,9 @@ fn test_backup_and_import() {
     let mut cluster1 = ServerClusterBuilder::new(vec![node_id], update_conf)
         .pd(pd1)
         .build();
+    // Wait until the initial region is applied. Otherwise the first backup can
+    // race with bootstrap and return an empty stream.
+    cluster1.wait_region_replicated(&[], 1);
     // Backup file should be empty.
     let tmp = Builder::new().tempdir().unwrap();
     let mut client1 = cluster1.new_client();
@@ -145,6 +147,7 @@ fn test_backup_and_import() {
     let mut cluster2 = ServerClusterBuilder::new(vec![node2_id], update_conf)
         .pd(pd2)
         .build();
+    cluster2.wait_region_replicated(&[], 1);
     let mut client2 = cluster2.new_client();
     let store_id = client2.get_stores().pop().unwrap();
     let region_id = client2.get_region_id(b"");

@@ -135,6 +135,15 @@ Rules of thumb:
 - Some properties must be persisted before advancing data sequence.
 - Some properties are intentionally skipped during initial flush.
 - Property handling is a common source of divergence after restore/split/merge.
+- Encryption properties are single-mode today:
+  - legacy regions use `ENCRYPTION_KEY`
+  - CMEK/keyspace-aware regions use `ENCRYPTION_META_KEY`
+  - mixed shard properties are something we avoid; if they appear
+    unexpectedly, the runtime prefers `ENCRYPTION_META_KEY` and warns
+  - the process latch is only a best-effort signal for enabling encryption on
+    new keyspaces; existing shard reads still follow shard properties
+  - that signal comes from loaded shard properties or, if startup sees only
+    plain shards, from a real-vendor global master key that seeds legacy mode
 
 ## 4. Key Encoding, Ranges, And Versioning
 
@@ -164,10 +173,10 @@ Why:
   in WriteBatch and is rewritten to SnapVersion.
 - `UserMeta` encodes (start_ts, commit_ts).
 - Extra CF stores auxiliary transaction status keys and other side data.
-- Extra CF txn-status key writer defaults to legacy
-  `raw_key + BigEndian(start_ts.reverse_bits())`.
-- During format transition, readers must stay compatible with both legacy and
-  TiKV-style descending timestamp suffixes.
+- Extra CF txn-status key writer uses TiKV-style descending timestamp encoding
+  `raw_key + BigEndian(!start_ts)`.
+- Readers remain backward-compatible with the legacy `reverse_bits` format
+  for historical data written before the encoding switch.
 - Value includes meta, user_meta_len, version, user_meta, and value bytes.
 
 Why:
@@ -280,12 +289,28 @@ Side effects of switching:
 ### 6.4 TxnFileRef Handling During Write
 
 - Txn file refs are stored in the `TXN_FILE_REF` property.
-- Write path loads txn files via TxnChunkManager.
+- Live rfstore apply can attach a prepared `TxnFile` directly to the
+  `WriteBatch`; `Engine::write()` rebases it to the final `SnapVersion` and
+  consumes it without another `TxnChunkManager` lookup.
+- Recovery, native BR, merged-engine replay, and direct callers can still fall
+  back to loading txn files via `TxnChunkManager`.
 - Locks are merged into shard state; commit entries go into memtables.
+- `TxnFileLocks` stores `start_ts -> lock_value_prefix` so shard metadata keeps
+  only the lock payload prefix and avoids duplicating full user keys.
+- For a live txn-file lock, `TxnFileLocks` must keep the latest applied
+  `lock_value_prefix` for that `start_ts`. Heartbeat and `check_txn_status`
+  updates are overwrite operations, not write-once metadata.
+- `TxnFileLocks::get_lock_infos` and
+  `TxnFileLocks::get_lock_infos_by_start_tss` reconstruct `LockInfo` on demand
+  from metadata plus a caller-provided raw key for routing.
+- `TxnFileLocks::get_key_errors` is derived from the same reconstructed
+  `LockInfo`, so rfstore split checks and background resolve use one source of
+  truth.
 
 Why:
 
 - Store large lock payloads outside the main LSM;
+- Keep metadata-backed resolve paths consistent with the latest live lock state;
 - Prevent lock-heavy workloads from bloating memtables/L0 files.
 
 ### 6.5 DeletePrefixes And Destroy Range
@@ -930,11 +955,21 @@ Invariants:
 - Manages local or in-memory storage of txn chunks.
 - Loads txn chunks from DFS when not cached locally.
 - Maintains a GC worker when chunks are in-memory.
+- `Shard.unapplied_pending_files` tracks not-yet-applied txn-file chunk ids by
+  raft log sequence while rfstore is waiting for async preparation or apply.
 
 Why:
 
 - Lock data is transient and does not need full SST semantics;
 - Separate management allows specialized retention policies.
+
+Cleanup rules that matter to correctness:
+
+- Normal apply progress can clean txn-file pending records by watermark because
+  the applier has already proven older log indexes are obsolete.
+- When an entire applier lifetime is abandoned (for example re-registration
+  after snapshot reset), rfstore may bulk-remove all txn-file pending records
+  for that old lifetime.
 
 ### 21.4 Lock Reads
 
@@ -947,7 +982,13 @@ Why:
 
 - rfstore issues a split ChangeSet after Raft commit.
 - kvengine creates new shards for each split range.
+- Merged-engine replay may pass a small skip list of child shard IDs whose
+  rfstore metadata write was intentionally skipped; kvengine must not
+  materialize those stale child shards during `Engine::split`.
 - New shards share parent files until initial flush completes.
+- Split metadata must stay in exactly one encryption format per request.
+  The code intentionally avoids mixing legacy-key and CMEK-metadata split
+  payloads instead of building a combined compatibility bundle.
 
 Key steps:
 
@@ -1032,7 +1073,8 @@ Why:
 ### 23.4 IA Manager
 
 - IaManager tracks cached segments using an S3-FIFO policy.
-- Enforces memory and disk caps with dynamic capacity.
+- Remote-read memory admission uses the configured small queue cap, plus a
+  fixed concurrent-read buffer with a small segment-size multiplier.
 - Stores a local "meta file" for quick access to table metadata.
 
 Why:
