@@ -89,7 +89,7 @@ impl SubCompactionPool {
             let dir = dir.to_path_buf();
             let rate_limiter = rate_limiter.clone();
             let rlog_cache = rlog_cache.clone();
-            match pool.spawn(async move {
+            let task = async move {
                 let res = compact_peer_batches(
                     &dir,
                     rate_limiter,
@@ -99,7 +99,8 @@ impl SubCompactionPool {
                     batch,
                 );
                 let _ = tx.send(res);
-            }) {
+            };
+            match pool.spawn(task) {
                 Ok(()) => spawned += 1,
                 Err(e) => {
                     spawn_err = Some(crate::Error::Other(format!(
