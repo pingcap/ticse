@@ -2,6 +2,7 @@
 
 //! Storage Transactions
 
+pub mod async_resolve_lock;
 pub mod commands;
 pub mod flow_controller;
 pub mod sched_pool;
@@ -35,6 +36,9 @@ pub use self::{
         },
         gc::gc,
         prewrite::{prewrite, prewrite_async, CommitKind, TransactionKind, TransactionProperties},
+    },
+    async_resolve_lock::{
+        AsyncResolveLockScheduleError, AsyncResolveLockScheduler, AsyncResolveLockTask,
     },
     cloud_store::{check_locks, CloudDeltaScanner, CloudStore, CloudStoreScanner},
     commands::{Command, RESOLVE_LOCK_BATCH_SIZE},

@@ -29,7 +29,7 @@ use std::{
     mem,
     sync::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
-        Arc,
+        Arc, Weak,
     },
     time::Duration,
     u64,
@@ -90,6 +90,10 @@ use crate::{
         metrics::*,
         mvcc::{Error as MvccError, ErrorInner as MvccErrorInner, ReleasedLock},
         txn::{
+            async_resolve_lock::{
+                AsyncResolveLockReceiver, AsyncResolveLockScheduler,
+                ASYNC_RESOLVE_LOCK_TICK_INTERVAL,
+            },
             commands::{
                 self, txn_file, txn_file::TxnFileCommand, Command, RawExt, ReleasedLocks,
                 ResponsePolicy, WriteContext, WriteResult, WriteResultLockInfo,
@@ -323,6 +327,8 @@ struct SchedulerInner<L: LockManager> {
     // background pool, introduced for deadline check tasks
     background_pool: Option<Arc<tokio::runtime::Runtime>>,
 
+    async_resolve_lock_scheduler: Option<AsyncResolveLockScheduler>,
+
     // used to control write flow
     running_write_bytes: CachePadded<AtomicUsize>,
 
@@ -501,6 +507,10 @@ impl<L: LockManager> SchedulerInner<L> {
 
 impl<L: LockManager> Drop for SchedulerInner<L> {
     fn drop(&mut self) {
+        // Close the async resolve lock channel before shutting down the
+        // background runtime. Otherwise the rx worker keeps waiting for new
+        // messages and runtime shutdown can block forever.
+        self.async_resolve_lock_scheduler.take();
         // SAFETY: won't access background pool after dropping.
         if let Some(pool) = self.background_pool.take()
             && let Some(runtime) = Arc::into_inner(pool)
@@ -566,6 +576,8 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                     .unwrap(),
             ))
         };
+        let (async_resolve_lock_scheduler, async_resolve_lock_rx) =
+            AsyncResolveLockScheduler::new();
 
         let inner = Arc::new(SchedulerInner {
             task_slots,
@@ -575,6 +587,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             sched_pending_write_threshold: config.scheduler_pending_write_threshold.0 as usize,
             worker_pool: scheduler_pool,
             background_pool,
+            async_resolve_lock_scheduler: Some(async_resolve_lock_scheduler),
             lock_mgr,
             concurrency_manager,
             pipelined_pessimistic_lock: dynamic_configs.pipelined_pessimistic_lock,
@@ -595,10 +608,19 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             t.saturating_elapsed(),
             "initialized the transaction scheduler"
         );
-        Scheduler {
+        let scheduler = Scheduler {
             inner,
             _engine: PhantomData,
-        }
+        };
+        scheduler.spawn_async_resolve_lock_worker(async_resolve_lock_rx);
+        scheduler
+    }
+
+    fn spawn_async_resolve_lock_worker(&self, rx: AsyncResolveLockReceiver) {
+        let inner = Arc::downgrade(&self.inner);
+        self.inner.spawn_background(async move {
+            run_async_resolve_lock_worker::<E, L>(inner, rx).await;
+        });
     }
 
     pub fn dump_wait_for_entries(
@@ -654,7 +676,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
     fn schedule_command(
         &self,
         specified_cid: Option<u64>,
-        cmd: Command,
+        mut cmd: Command,
         callback: SchedulerTaskCallback,
         prepared_latches: Option<Lock>,
     ) {
@@ -668,6 +690,16 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         );
         #[cfg(feature = "debug-trace-txn-tasks")]
         crate::storage::txn::debug::trace_txn_task(cid, &cmd);
+
+        if let Command::ResolveLockBackground(cmd) = &mut cmd {
+            cmd.set_async_resolve_lock_scheduler(
+                self.inner
+                    .async_resolve_lock_scheduler
+                    .as_ref()
+                    .unwrap()
+                    .clone(),
+            );
+        }
 
         let tag = cmd.tag();
         let priority_tag = get_priority_tag(cmd.priority());
@@ -1341,8 +1373,12 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
 
         let begin_instant = Instant::now();
         let cmd = task.cmd;
-        let pr = command_process_read!(cmd, snapshot, statistics)
-            .unwrap_or_else(|e| ProcessResult::Failed { err: e.into() });
+        let pr = if matches!(&cmd, Command::ResolveLockBackground(_)) {
+            cmd.process_read_async(snapshot, statistics).await
+        } else {
+            command_process_read!(cmd, snapshot, statistics)
+        }
+        .unwrap_or_else(|e| ProcessResult::Failed { err: e.into() });
         SCHED_PROCESSING_READ_HISTOGRAM_STATIC
             .get(tag)
             .observe(begin_instant.saturating_elapsed_secs());
@@ -2116,6 +2152,54 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
     }
 }
 
+async fn run_async_resolve_lock_worker<E: Engine, L: LockManager>(
+    scheduler_inner: Weak<SchedulerInner<L>>,
+    mut rx: AsyncResolveLockReceiver,
+) {
+    let mut ticker = tokio::time::interval_at(
+        tokio::time::Instant::now() + ASYNC_RESOLVE_LOCK_TICK_INTERVAL,
+        ASYNC_RESOLVE_LOCK_TICK_INTERVAL,
+    );
+    loop {
+        tokio::select! {
+            task = rx.recv() => {
+                let Some(task) = task else {
+                    break;
+                };
+                let region_id = task.region_id();
+                let txn_count = task.txn_count();
+                let cmd = task.into_command().cmd;
+                let Some(inner) = scheduler_inner.upgrade() else {
+                    break;
+                };
+                let scheduler = Scheduler::<E, L> {
+                    inner,
+                    _engine: PhantomData,
+                };
+                scheduler.schedule_command(
+                    None,
+                    cmd,
+                    SchedulerTaskCallback::NormalRequestCallback(StorageCallback::Boolean(Box::new(move |res| {
+                        if let Err(err) = res {
+                            warn!(
+                                "async resolve lock background task failed";
+                                "region_id" => region_id,
+                                "txn_count" => txn_count,
+                                "err" => ?err,
+                            );
+                        }
+                    }))),
+                    None,
+                );
+            }
+            _ = ticker.tick() => {
+                // TODO: Batch async resolve lock requests in the background, and
+                // trigger dispatch periodically or when enough tasks are pending.
+            }
+        }
+    }
+}
+
 pub async fn get_raw_ext(
     causal_ts_provider: Option<Arc<CausalTsProviderImpl>>,
     concurrency_manager: ConcurrencyManager,
@@ -2169,7 +2253,9 @@ mod tests {
     use std::thread;
 
     use futures_executor::block_on;
-    use kvproto::kvrpcpb::{BatchRollbackRequest, CheckTxnStatusRequest, Context};
+    use kvproto::kvrpcpb::{
+        BatchRollbackRequest, CheckTxnStatusRequest, Context, ResolveLockRequest,
+    };
     use raftstore::store::{ReadStats, WriteStats};
     use tikv_util::{config::ReadableSize, future::paired_future_callback};
     use txn_types::{Key, TimeStamp};
@@ -2182,6 +2268,7 @@ mod tests {
             kv::{Error as KvError, ErrorInner as KvErrorInner},
             lock_manager::{MockLockManager, WaitTimeout},
             mvcc::{self, Mutation},
+            test_util::latest_feature_gate,
             txn::{
                 commands,
                 commands::TypedCommand,
@@ -2237,6 +2324,47 @@ mod tests {
     fn new_read_pool_handle<E: Engine>(engine: E) -> ReadPoolHandle {
         let read_pool_cfg = UnifiedReadPoolConfig::default();
         build_tokio_pool(&read_pool_cfg, DummyReporter, engine.clone()).handle()
+    }
+
+    fn new_test_scheduler_with_separated_pool()
+    -> (Scheduler<RocksEngine, MockLockManager>, RocksEngine) {
+        let engine = TestEngineBuilder::new().build().unwrap();
+        let config = Config {
+            scheduler_concurrency: 1024,
+            scheduler_worker_pool_size: 1,
+            scheduler_pending_write_threshold: ReadableSize(100 * 1024 * 1024),
+            enable_async_apply_prewrite: false,
+            ..Default::default()
+        };
+        let sched_pool = SchedPool::new_yatp(
+            engine.clone(),
+            1,
+            DummyReporter,
+            latest_feature_gate(),
+            "test-sched-pool",
+        );
+        (
+            Scheduler::new(
+                engine.clone(),
+                MockLockManager::new(),
+                ConcurrencyManager::new(1.into()),
+                &config,
+                DynamicConfigs {
+                    pipelined_pessimistic_lock: Arc::new(AtomicBool::new(true)),
+                    in_memory_pessimistic_lock: Arc::new(AtomicBool::new(false)),
+                    wake_up_delay_duration_ms: Arc::new(AtomicU64::new(0)),
+                    in_memory_peer_size_limit: Arc::new(AtomicU64::new(512 << 10)),
+                    in_memory_instance_size_limit: Arc::new(AtomicU64::new(100 << 20)),
+                },
+                Arc::new(FlowController::Singleton(EngineFlowController::empty())),
+                None,
+                DummyReporter,
+                ResourceTagFactory::new_for_test(),
+                Arc::new(QuotaLimiter::default()),
+                SchedulerPool::Separated(sched_pool),
+            ),
+            engine,
+        )
     }
 
     #[test]
@@ -2489,6 +2617,38 @@ mod tests {
                 assert_eq!(unlocked, vec![id + 1]);
             }
         }
+    }
+
+    #[test]
+    fn test_resolve_lock_background_command_returns_after_dispatch() {
+        let (scheduler, _) = new_test_scheduler_with_separated_pool();
+        let mut req = ResolveLockRequest::default();
+        req.mut_context().set_region_id(1);
+        req.set_is_async(true);
+        req.set_start_version(10);
+        req.set_commit_version(20);
+
+        let cmd: TypedCommand<()> = req.into();
+        assert!(matches!(cmd.cmd, Command::ResolveLockBackground(_)));
+
+        let (cb, f) = paired_future_callback();
+        scheduler.run_cmd(cmd.cmd, StorageCallback::Boolean(cb));
+        block_on(f).unwrap().unwrap();
+    }
+
+    #[test]
+    fn test_resolve_lock_background_command_rejects_empty_txn_status() {
+        let (scheduler, _) = new_test_scheduler_with_separated_pool();
+        let mut req = ResolveLockRequest::default();
+        req.mut_context().set_region_id(1);
+        req.set_is_async(true);
+
+        let cmd: TypedCommand<()> = req.into();
+        assert!(matches!(cmd.cmd, Command::ResolveLockBackground(_)));
+
+        let (cb, f) = paired_future_callback();
+        scheduler.run_cmd(cmd.cmd, StorageCallback::Boolean(cb));
+        assert!(block_on(f).unwrap().is_err());
     }
 
     #[test]
