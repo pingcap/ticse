@@ -14,7 +14,7 @@ use std::{
     },
     thread,
     thread::JoinHandle,
-    time::Duration,
+    time::{Duration, Instant as StdInstant},
 };
 
 use arc_swap::ArcSwap;
@@ -62,6 +62,11 @@ pub(crate) struct WorkerHandle {
 struct PlannedSubBatch {
     peer_batches: Vec<PeerBatch>,
     estimated_size: usize,
+}
+
+enum RetryWaitOutcome {
+    RetryNow,
+    Closed,
 }
 
 fn build_sub_batches_for_compaction(
@@ -148,6 +153,8 @@ pub(crate) struct BgServiceWorker {
     // Pool for scheduling intra-epoch sub-compactions.
     sub_compaction_pool: SubCompactionPool,
     compaction_batch_size: usize,
+    deferred_tasks: VecDeque<Task>,
+    shutdown_requested: bool,
 
     statistic: Arc<DfsMeter>,
 }
@@ -201,6 +208,8 @@ impl BgServiceWorker {
             peer_rlog_files,
             sub_compaction_pool,
             compaction_batch_size,
+            deferred_tasks: VecDeque::new(),
+            shutdown_requested: false,
             statistic,
         }
     }
@@ -210,7 +219,7 @@ impl BgServiceWorker {
     }
 
     pub(crate) fn run(&mut self) {
-        while let Ok(task) = self.task_rx.recv() {
+        while let Some(task) = self.next_task() {
             match task {
                 Task::Compact {
                     epoch_id,
@@ -227,6 +236,17 @@ impl BgServiceWorker {
                     return;
                 }
             }
+            if self.shutdown_requested {
+                return;
+            }
+        }
+    }
+
+    fn next_task(&mut self) -> Option<Task> {
+        if let Some(task) = self.deferred_tasks.pop_front() {
+            Some(task)
+        } else {
+            self.task_rx.recv().ok()
         }
     }
 
@@ -237,6 +257,8 @@ impl BgServiceWorker {
     }
 
     fn handle_close(&mut self, force: bool) {
+        self.shutdown_requested = true;
+        self.deferred_tasks.clear();
         self.join_snapshot_task();
         if force {
             warn!(
@@ -280,6 +302,42 @@ impl BgServiceWorker {
         );
     }
 
+    fn wait_retry_delay(&mut self, delay: Duration) -> RetryWaitOutcome {
+        let deadline = StdInstant::now() + delay;
+        loop {
+            let now = StdInstant::now();
+            if now >= deadline {
+                return RetryWaitOutcome::RetryNow;
+            }
+            match self
+                .task_rx
+                .recv_timeout(deadline.saturating_duration_since(now))
+            {
+                Ok(task @ Task::Compact { .. }) => {
+                    // Preserve single in-flight epoch ordering: later compact
+                    // tasks must not overtake the retrying epoch, so keep them
+                    // in a local FIFO until this epoch reaches a terminal
+                    // outcome.
+                    self.deferred_tasks.push_back(task);
+                }
+                Ok(task @ Task::HeavyBackup(_)) => {
+                    // Heavy backup derives its WAL epoch from the manifest
+                    // state. Running it while an earlier epoch is still
+                    // retrying can observe a stale manifest and miss deferred
+                    // WAL epochs. Keep it behind the retrying epoch in FIFO
+                    // order, the same as later compactions.
+                    self.deferred_tasks.push_back(task);
+                }
+                Ok(Task::Snapshot) => self.handle_snapshot(),
+                Ok(Task::Close { force }) => {
+                    self.handle_close(force);
+                    return RetryWaitOutcome::Closed;
+                }
+                Err(_) => return RetryWaitOutcome::RetryNow,
+            }
+        }
+    }
+
     fn handle_compact(
         &mut self,
         epoch_id: u32,
@@ -321,7 +379,10 @@ impl BgServiceWorker {
                         "retry_attempt" => current_attempt,
                         "delay" => ?delay,
                     );
-                    thread::sleep(delay);
+                    if matches!(self.wait_retry_delay(delay), RetryWaitOutcome::Closed) {
+                        self.release_compact_wb_slot(has_wb);
+                        return;
+                    }
                 }
             }
         }
@@ -1052,10 +1113,14 @@ mod tests {
         collections::HashMap,
         fs, iter,
         panic::{self, AssertUnwindSafe},
-        sync::atomic::{AtomicU32, AtomicU64, AtomicUsize},
+        sync::{
+            atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering as AtomicOrdering},
+            Arc as StdArc,
+        },
     };
 
     use bytes::Buf;
+    use engine_traits::{GetObjectOptions, ListObjectContent, ObjectStorage};
     use kvproto::raft_serverpb::RegionLocalState;
     use protobuf::Message;
     use rand::{distributions::Alphanumeric, Rng};
@@ -1075,6 +1140,31 @@ mod tests {
     };
 
     const RANDOM_STR_MAX_LEN: usize = 1024;
+
+    struct DummyObjectStorage;
+
+    impl ObjectStorage for DummyObjectStorage {
+        fn put_objects(&self, _: Vec<(String, Bytes)>) -> std::result::Result<(), String> {
+            Ok(())
+        }
+
+        fn get_objects(
+            &self,
+            _: Vec<(String, GetObjectOptions)>,
+            _: Option<&engine_traits::ObjectCacheWithHook>,
+        ) -> std::result::Result<Vec<(String, Bytes)>, String> {
+            Ok(vec![])
+        }
+
+        fn list_objects(
+            &self,
+            _: &str,
+            _: Option<&str>,
+            _: Option<u32>,
+        ) -> std::result::Result<(Vec<ListObjectContent>, Option<String>), String> {
+            Ok((vec![], None))
+        }
+    }
 
     fn generate_random_str() -> Vec<u8> {
         let mut rng = rand::thread_rng();
@@ -1484,6 +1574,142 @@ mod tests {
         worker.handle_close(false);
         assert_eq!(worker.manifest.epoch_id, 0);
         assert_eq!(compacted_epoch.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn test_wait_retry_delay_defers_later_compacts() {
+        init_logger();
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let tmp_path = tmp_dir.path();
+        defer!(fs::remove_dir_all(tmp_path).unwrap());
+        let (tx, rx) = tikv_util::mpsc::unbounded();
+
+        let manifest = Manifest::open(tmp_path, AtomicU64::new(1).into()).unwrap();
+        let mut worker = BgServiceWorker::new(
+            tmp_path.to_path_buf(),
+            rx,
+            manifest,
+            AtomicU32::new(0).into(),
+            None,
+            None,
+            dfs_worker::Healthy::default(),
+            Arc::new(IoRateLimiter::new_for_test()),
+            Arc::new(AtomicUsize::default()),
+            u32::MAX,
+            Arc::new(ArcSwap::default()),
+            SubCompactionPool::new(1),
+            1,
+            Arc::default(),
+        );
+        tx.send(Task::Compact {
+            epoch_id: 7,
+            compact_wb: None,
+            require_snapshot: false,
+            attempt: 0,
+        })
+        .unwrap();
+
+        assert!(matches!(
+            worker.wait_retry_delay(Duration::from_millis(1)),
+            RetryWaitOutcome::RetryNow
+        ));
+        assert_eq!(worker.deferred_tasks.len(), 1);
+        match worker.deferred_tasks.pop_front().unwrap() {
+            Task::Compact {
+                epoch_id,
+                compact_wb,
+                require_snapshot,
+                attempt,
+            } => {
+                assert_eq!(epoch_id, 7);
+                assert!(compact_wb.is_none());
+                assert!(!require_snapshot);
+                assert_eq!(attempt, 0);
+            }
+            _ => panic!("unexpected deferred task variant"),
+        }
+    }
+
+    #[test]
+    fn test_wait_retry_delay_processes_close() {
+        init_logger();
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let tmp_path = tmp_dir.path();
+        defer!(fs::remove_dir_all(tmp_path).unwrap());
+        let (tx, rx) = tikv_util::mpsc::unbounded();
+
+        let manifest = Manifest::open(tmp_path, AtomicU64::new(1).into()).unwrap();
+        let mut worker = BgServiceWorker::new(
+            tmp_path.to_path_buf(),
+            rx,
+            manifest,
+            AtomicU32::new(0).into(),
+            None,
+            None,
+            dfs_worker::Healthy::default(),
+            Arc::new(IoRateLimiter::new_for_test()),
+            Arc::new(AtomicUsize::default()),
+            u32::MAX,
+            Arc::new(ArcSwap::default()),
+            SubCompactionPool::new(1),
+            1,
+            Arc::default(),
+        );
+        tx.send(Task::Close { force: true }).unwrap();
+
+        assert!(matches!(
+            worker.wait_retry_delay(Duration::from_secs(1)),
+            RetryWaitOutcome::Closed
+        ));
+        assert!(worker.shutdown_requested);
+    }
+
+    #[test]
+    fn test_wait_retry_delay_defers_heavy_backup() {
+        init_logger();
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let tmp_path = tmp_dir.path();
+        defer!(fs::remove_dir_all(tmp_path).unwrap());
+        let (tx, rx) = tikv_util::mpsc::unbounded();
+
+        let manifest = Manifest::open(tmp_path, AtomicU64::new(1).into()).unwrap();
+        let mut worker = BgServiceWorker::new(
+            tmp_path.to_path_buf(),
+            rx,
+            manifest,
+            AtomicU32::new(0).into(),
+            None,
+            None,
+            dfs_worker::Healthy::default(),
+            Arc::new(IoRateLimiter::new_for_test()),
+            Arc::new(AtomicUsize::default()),
+            u32::MAX,
+            Arc::new(ArcSwap::default()),
+            SubCompactionPool::new(1),
+            1,
+            Arc::default(),
+        );
+        let callback_called = StdArc::new(AtomicBool::new(false));
+        let callback_flag = callback_called.clone();
+        tx.send(Task::HeavyBackup(BackupTask::new(
+            Box::new(DummyObjectStorage),
+            Box::new(move |_| {
+                callback_flag.store(true, AtomicOrdering::SeqCst);
+            }),
+            BackupConfig::default(),
+        )))
+        .unwrap();
+
+        assert!(matches!(
+            worker.wait_retry_delay(Duration::from_millis(1)),
+            RetryWaitOutcome::RetryNow
+        ));
+        assert!(!callback_called.load(AtomicOrdering::SeqCst));
+        assert_eq!(worker.deferred_tasks.len(), 1);
+        match worker.deferred_tasks.pop_front().unwrap() {
+            Task::HeavyBackup(_) => {}
+            _ => panic!("unexpected deferred task variant"),
+        }
     }
 
     #[test]

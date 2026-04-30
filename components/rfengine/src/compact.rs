@@ -78,6 +78,10 @@ impl SubCompactionPool {
         }
 
         let pool = self.worker.pool();
+        // Use a channel to collect the results of the sub-compaction tasks.
+        // Although the channel is unbounded, the number of spawned tasks is
+        // limited by the number of peer batches, so the memory usage is expected to be
+        // low.
         let (tx, rx) = std_mpsc::channel();
         let mut spawned = 0;
         let mut spawn_err = None;
@@ -232,27 +236,28 @@ fn write_raft_log_file(
     raft_logs: &VecDeque<RaftLogOp>,
     start_idx: usize,
     count: usize,
+    encoded_payload_len: usize,
 ) -> Result<WrittenRlogFile> {
     let first = raft_logs[start_idx].index;
     let last = raft_logs[start_idx + count - 1].index;
     let last_term = raft_logs[start_idx + count - 1].term;
     let filename = raft_log_file_name(dir, peer_id, first, last);
 
-    let mut buf = vec![];
+    let mut buf = Vec::with_capacity(
+        RlogHeader::len() + count * std::mem::size_of::<u32>() + encoded_payload_len,
+    );
     let header = RlogHeader::new(count as u32);
     header.encode_to(&mut buf);
 
     // Write index first to make the file addressable.
     let mut log_end_off = 0;
-    for idx in start_idx..(start_idx + count) {
-        let rlog = &raft_logs[idx];
+    for rlog in raft_logs.iter().skip(start_idx).take(count) {
         log_end_off += rlog.encoded_len() as u32 + 4 /* checksum */;
         buf.put_u32_le(log_end_off);
     }
 
     // Payload + checksums
-    for idx in start_idx..(start_idx + count) {
-        let rlog = &raft_logs[idx];
+    for rlog in raft_logs.iter().skip(start_idx).take(count) {
         let origin_len = buf.len();
         rlog.encode_to(&mut buf);
         let checksum = crc32c::crc32c(&buf[origin_len..]);
@@ -275,11 +280,13 @@ fn write_raft_log_file(
         None
     };
 
-    let mut meta = RaftLogFile::default();
-    meta.first_index = first;
-    meta.last_index = last;
-    meta.last_term = last_term;
-    meta.epoch_id = epoch_id;
+    let meta = RaftLogFile {
+        first_index: first,
+        last_index: last,
+        last_term,
+        epoch_id,
+        ..Default::default()
+    };
 
     let is_cached = rlog_cache.write().unwrap().add_rlog(peer_id, &meta, &buf);
     Ok(WrittenRlogFile {
@@ -338,6 +345,7 @@ pub(crate) fn write_raft_log_files(
             &raft_logs,
             i,
             count,
+            log_end_off as usize,
         )?);
         i += count;
     }
