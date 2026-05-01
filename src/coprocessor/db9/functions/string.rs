@@ -436,6 +436,9 @@ pub(in super::super) fn eval_replace_function(
         _ => String::new(),
     };
 
+    if from.is_empty() {
+        return Ok(StoredValue::Text(text));
+    }
     Ok(StoredValue::Text(text.replace(&from, &to)))
 }
 
@@ -690,6 +693,7 @@ pub(in super::super) fn db9_like_match(
     case_insensitive: bool,
 ) -> bool {
     if case_insensitive {
+        let escape_char = escape_char.and_then(|ch| ch.to_lowercase().next());
         return db9_like_match_impl(&source.to_lowercase(), &pattern.to_lowercase(), escape_char);
     }
     db9_like_match_impl(source, pattern, escape_char)
@@ -1040,9 +1044,11 @@ pub(in super::super) fn eval_format_function(args: Vec<StoredValue>) -> Result<S
         }
 
         let mut width = width;
+        let mut consumed_positional_width = None;
         if dynamic_width {
             let width_index = match dynamic_width_position {
                 Some(value) => {
+                    consumed_positional_width = Some(value);
                     next_arg_index = next_arg_index.max(value.saturating_add(1));
                     value
                 }
@@ -1070,7 +1076,11 @@ pub(in super::super) fn eval_format_function(args: Vec<StoredValue>) -> Result<S
 
         let argument_index = match positional {
             Some(value) => {
-                next_arg_index = value.saturating_add(1);
+                next_arg_index = if consumed_positional_width.is_some() {
+                    next_arg_index.max(value.saturating_add(1))
+                } else {
+                    value.saturating_add(1)
+                };
                 value
             }
             None => {
@@ -1173,6 +1183,32 @@ mod tests {
             StoredValue::Text("aZabcdef".into())
         );
         assert_eq!(
+            eval_replace_function(
+                "replace",
+                vec![
+                    StoredValue::Text("abc".into()),
+                    StoredValue::Text(String::new()),
+                    StoredValue::Text("x".into()),
+                ],
+            )
+            .unwrap(),
+            StoredValue::Text("abc".into())
+        );
+        assert_eq!(
+            eval_like_function(
+                "__db9_ilike",
+                vec![
+                    StoredValue::Text("x_".into()),
+                    StoredValue::Text("xA_".into()),
+                    StoredValue::Text("A".into()),
+                ],
+                true,
+                false,
+            )
+            .unwrap(),
+            StoredValue::Boolean(true)
+        );
+        assert_eq!(
             eval_trim_function(
                 "trim",
                 vec![StoredValue::Text("\tabc\t".into())],
@@ -1218,6 +1254,16 @@ mod tests {
             ])
             .unwrap(),
             StoredValue::Text("|  x|".into())
+        );
+        assert_eq!(
+            eval_format_function(vec![
+                StoredValue::Text("|%1$*2$s|%s|".into()),
+                StoredValue::Text("x".into()),
+                StoredValue::Int32(3),
+                StoredValue::Text("y".into()),
+            ])
+            .unwrap(),
+            StoredValue::Text("|  x|y|".into())
         );
         assert_eq!(
             eval_substring_function(

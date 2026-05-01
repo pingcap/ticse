@@ -234,7 +234,7 @@ pub(in super::super) fn eval_encode_function(
     };
 
     let out = if fmt.eq_ignore_ascii_case("base64") {
-        base64::encode(&data)
+        pg_encode_base64(&data)
     } else if fmt.eq_ignore_ascii_case("hex") {
         hex::encode(&data)
     } else if fmt.eq_ignore_ascii_case("escape") {
@@ -243,6 +243,21 @@ pub(in super::super) fn eval_encode_function(
         return Err(pg_unknown_encoding_error(&fmt));
     };
     Ok(StoredValue::Text(out))
+}
+
+fn pg_encode_base64(data: &[u8]) -> String {
+    let encoded = base64::encode(data);
+    if encoded.len() <= 76 {
+        return encoded;
+    }
+    let mut out = String::with_capacity(encoded.len() + encoded.len() / 76);
+    for (idx, chunk) in encoded.as_bytes().chunks(76).enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        out.push_str(std::str::from_utf8(chunk).expect("base64 output is ASCII"));
+    }
+    out
 }
 
 pub(in super::super) fn eval_decode_function(
@@ -341,6 +356,17 @@ mod tests {
 
     #[test]
     fn decode_matches_pg_base64_and_hex_edge_semantics() {
+        assert_eq!(
+            eval_encode_function(
+                "encode",
+                vec![
+                    StoredValue::Bytes(vec![0; 58]),
+                    StoredValue::Text("base64".to_owned()),
+                ],
+            )
+            .unwrap(),
+            StoredValue::Text(format!("{}\nAA==", "A".repeat(76)))
+        );
         assert_eq!(
             eval_decode_function(
                 "decode",
