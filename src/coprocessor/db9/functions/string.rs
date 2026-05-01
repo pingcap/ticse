@@ -1044,11 +1044,9 @@ pub(in super::super) fn eval_format_function(args: Vec<StoredValue>) -> Result<S
         }
 
         let mut width = width;
-        let mut consumed_positional_width = None;
         if dynamic_width {
             let width_index = match dynamic_width_position {
                 Some(value) => {
-                    consumed_positional_width = Some(value);
                     next_arg_index = next_arg_index.max(value.saturating_add(1));
                     value
                 }
@@ -1076,11 +1074,7 @@ pub(in super::super) fn eval_format_function(args: Vec<StoredValue>) -> Result<S
 
         let argument_index = match positional {
             Some(value) => {
-                next_arg_index = if consumed_positional_width.is_some() {
-                    next_arg_index.max(value.saturating_add(1))
-                } else {
-                    value.saturating_add(1)
-                };
+                next_arg_index = value.saturating_add(1);
                 value
             }
             None => {
@@ -1257,13 +1251,57 @@ mod tests {
         );
         assert_eq!(
             eval_format_function(vec![
+                StoredValue::Text("%1$s|%s".into()),
+                StoredValue::Text("x".into()),
+                StoredValue::Text("y".into()),
+                StoredValue::Text("z".into()),
+            ])
+            .unwrap(),
+            StoredValue::Text("x|y".into())
+        );
+        assert_eq!(
+            eval_format_function(vec![
+                StoredValue::Text("%2$s|%s".into()),
+                StoredValue::Text("x".into()),
+                StoredValue::Text("y".into()),
+                StoredValue::Text("z".into()),
+            ])
+            .unwrap(),
+            StoredValue::Text("y|z".into())
+        );
+        assert_eq!(
+            eval_format_function(vec![
                 StoredValue::Text("|%1$*2$s|%s|".into()),
                 StoredValue::Text("x".into()),
                 StoredValue::Int32(3),
                 StoredValue::Text("y".into()),
             ])
             .unwrap(),
-            StoredValue::Text("|  x|y|".into())
+            StoredValue::Text("|  x|3|".into())
+        );
+        assert_eq!(
+            eval_quote_literal_function(
+                "quote_literal",
+                vec![StoredValue::Text("a\\b".to_owned())],
+            )
+            .unwrap(),
+            StoredValue::Text(r"E'a\\b'".to_owned())
+        );
+        assert_eq!(
+            eval_quote_nullable_function(
+                "quote_nullable",
+                vec![StoredValue::Text("a\\b".to_owned())],
+            )
+            .unwrap(),
+            StoredValue::Text(r"E'a\\b'".to_owned())
+        );
+        assert_eq!(
+            eval_format_function(vec![
+                StoredValue::Text("%L".into()),
+                StoredValue::Text("a\\b".into()),
+            ])
+            .unwrap(),
+            StoredValue::Text(r"E'a\\b'".to_owned())
         );
         assert_eq!(
             eval_substring_function(
