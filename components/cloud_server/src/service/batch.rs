@@ -210,25 +210,6 @@ impl ResponseBatchConsumer<Option<Vec<u8>>> for GetCommandResponseConsumer {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    #[cfg(feature = "api-v3-only")]
-    #[test]
-    fn test_api_v3_txn_prefix_from_context_uses_identity() {
-        let mut identity = kvproto::apipb::KeyspaceIdentity::default();
-        identity.set_namespace_id(0x0102_0304);
-        identity.set_keyspace_id(0x05_0607);
-        let mut ctx = kvproto::kvrpcpb::Context::default();
-        ctx.set_api_version(kvproto::kvrpcpb::ApiVersion::V3);
-        ctx.set_keyspace_identity(identity);
-
-        assert_eq!(
-            super::api_v3_txn_prefix_from_context(&ctx),
-            Some(vec![b'x', 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07])
-        );
-    }
-}
-
 fn future_batch_get_command<E: Engine, L: LockManager, F: KvFormat>(
     storage: &Storage<E, L, F>,
     requests: Vec<u64>,
@@ -289,4 +270,23 @@ fn future_batch_get_command<E: Engine, L: LockManager, F: KvFormat>(
         }
     };
     poll_future_notify(f);
+}
+
+#[cfg(test)]
+mod tests {
+    #[cfg(feature = "api-v3-only")]
+    #[test]
+    fn test_api_v3_txn_prefix_from_context_uses_identity() {
+        let mut identity = kvproto::apipb::KeyspaceIdentity::default();
+        identity.set_namespace_id(0x0102_0304);
+        identity.set_keyspace_id(0x05_0607);
+        let mut ctx = kvproto::kvrpcpb::Context::default();
+        ctx.set_api_version(kvproto::kvrpcpb::ApiVersion::V3);
+        ctx.set_keyspace_identity(identity);
+
+        assert_eq!(
+            super::api_v3_txn_prefix_from_context(&ctx),
+            Some(vec![b'x', 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07])
+        );
+    }
 }

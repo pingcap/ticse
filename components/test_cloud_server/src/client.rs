@@ -16,10 +16,7 @@ use std::{
     time::Duration,
 };
 
-use api_version::{
-    ActiveLayout, ApiV2, KeyMode, KvFormat,
-    api_v2::{self, TXN_KEY_PREFIX},
-};
+use api_version::{ActiveLayout, ApiV2, KeyMode, KvFormat, api_v2::TXN_KEY_PREFIX};
 use bstr::ByteSlice;
 use bytes::Bytes;
 use futures::executor::block_on;
