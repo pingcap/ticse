@@ -4383,22 +4383,37 @@ fn column_refs_follow_logical_table_mapping_before_wire_ordinal() {
 
 #[cfg(test)]
 #[test]
-fn abs_saturates_min_signed_values() {
+fn abs_errors_on_min_signed_values() {
     let row = StoredRow { values: vec![] };
-    let mut call = Db9FuncCallExpr::default();
-    call.set_function_name("abs".to_owned());
-    let mut arg = Db9Expr::default();
-    arg.set_return_type(test_db9_type(Db9TypeKind::Db9TypeKindInt64));
+    let table = test_db9_table(&[]);
+
+    let mut int32_call = Db9FuncCallExpr::default();
+    int32_call.set_function_name("abs".to_owned());
+    int32_call
+        .mut_args()
+        .push(test_db9_int32_const_expr(i32::MIN));
+    assert_eq!(
+        eval_function_call(&int32_call, &table, &row)
+            .unwrap_err()
+            .to_string(),
+        "integer out of range"
+    );
+
+    let mut int64_call = Db9FuncCallExpr::default();
+    int64_call.set_function_name("abs".to_owned());
+    let mut int64_arg = Db9Expr::default();
+    int64_arg.set_return_type(test_db9_type(Db9TypeKind::Db9TypeKindInt64));
     let mut constant = kvproto::db9_coprocessor::Db9ConstantExpr::default();
     let mut value = Db9Value::default();
     value.set_int64_value(i64::MIN);
     constant.set_value(value);
-    arg.set_constant(constant);
-    call.mut_args().push(arg);
-
+    int64_arg.set_constant(constant);
+    int64_call.mut_args().push(int64_arg);
     assert_eq!(
-        eval_function_call(&call, &test_db9_table(&[]), &row).unwrap(),
-        StoredValue::Int64(i64::MAX)
+        eval_function_call(&int64_call, &table, &row)
+            .unwrap_err()
+            .to_string(),
+        "bigint out of range"
     );
 }
 
@@ -5310,8 +5325,14 @@ fn eval_function_call(
         "left" => eval_left_function(&function_name, args),
         "right" => eval_right_function(&function_name, args),
         "abs" => eval_unary_function(&function_name, args, |value| match value {
-            StoredValue::Int32(value) => Ok(StoredValue::Int32(value.saturating_abs())),
-            StoredValue::Int64(value) => Ok(StoredValue::Int64(value.saturating_abs())),
+            StoredValue::Int32(value) => value
+                .checked_abs()
+                .map(StoredValue::Int32)
+                .ok_or_else(|| Error::Other("integer out of range".to_owned())),
+            StoredValue::Int64(value) => value
+                .checked_abs()
+                .map(StoredValue::Int64)
+                .ok_or_else(|| Error::Other("bigint out of range".to_owned())),
             StoredValue::Float64(value) => Ok(StoredValue::Float64(value.abs())),
             _ => Ok(StoredValue::Null),
         }),
