@@ -9231,6 +9231,13 @@ def ResourceControl() -> RowPanel:
                         ),
                         legend_format="{{ result }}",
                     ),
+                    target(
+                        expr=expr_sum_rate(
+                            "tikv_cpu_throttle_low_priority_dag_allocations_total",
+                            by_labels=["instance", "result"],
+                        ),
+                        legend_format="low-pri-{{ result }}",
+                    ),
                 ],
             ),
             graph_panel(
@@ -9366,6 +9373,13 @@ def ResourceControl() -> RowPanel:
                         ),
                         legend_format="{{ instance }}-KS{{ keyspace_id }}-{{ result }}",
                     ),
+                    target(
+                        expr=expr_histogram_avg(
+                            "tikv_cpu_throttle_low_priority_dag_cpu_token_wait_duration_seconds",
+                            by_labels=["instance", "result"],
+                        ),
+                        legend_format="low-pri-{{ instance }}-{{ result }}",
+                    ),
                 ],
             ),
             graph_panel(
@@ -9381,6 +9395,57 @@ def ResourceControl() -> RowPanel:
                             by_labels=["instance", "keyspace_id", "result"],
                         ),
                         legend_format="{{ instance }}-KS{{ keyspace_id }}-{{ result }}",
+                    ),
+                    target(
+                        expr=expr_histogram_quantile(
+                            0.99,
+                            "tikv_cpu_throttle_low_priority_dag_cpu_token_wait_duration_seconds",
+                            by_labels=["instance", "result"],
+                        ),
+                        legend_format="low-pri-{{ instance }}-{{ result }}",
+                    ),
+                ],
+            ),
+        ]
+    )
+    layout.row(
+        [
+            graph_panel(
+                title="Low-Priority DAG Wait Duration",
+                description="Success-path low-priority DAG wait duration split by total wait and keyspace wait",
+                yaxes=yaxes(left_format=UNITS.SECONDS),
+                targets=[
+                    target(
+                        expr=expr_histogram_avg(
+                            "tikv_cpu_throttle_low_priority_dag_wait_duration_seconds",
+                            label_selectors=['result="success"'],
+                            by_labels=["instance"],
+                        ),
+                        legend_format="total-avg-{{ instance }}",
+                    ),
+                    target(
+                        expr=expr_histogram_quantile(
+                            0.99,
+                            "tikv_cpu_throttle_low_priority_dag_wait_duration_seconds",
+                            label_selectors=['result="success"'],
+                            by_labels=["instance"],
+                        ),
+                        legend_format="total-p99-{{ instance }}",
+                    ),
+                    target(
+                        expr=expr_histogram_avg(
+                            "tikv_cpu_throttle_low_priority_dag_keyspace_wait_duration_seconds",
+                            by_labels=["instance"],
+                        ),
+                        legend_format="keyspace-avg-{{ instance }}",
+                    ),
+                    target(
+                        expr=expr_histogram_quantile(
+                            0.99,
+                            "tikv_cpu_throttle_low_priority_dag_keyspace_wait_duration_seconds",
+                            by_labels=["instance"],
+                        ),
+                        legend_format="keyspace-p99-{{ instance }}",
                     ),
                 ],
             ),
@@ -9406,6 +9471,20 @@ def ResourceControl() -> RowPanel:
                             ),
                         ),
                         legend_format="{{ instance }}",
+                    ),
+                    target(
+                        expr=expr_operator(
+                            expr_avg(
+                                "tikv_cpu_throttle_low_priority_dag_bucket_available_us",
+                                by_labels=["instance"],
+                            ),
+                            "/",
+                            expr_avg(
+                                "tikv_cpu_throttle_low_priority_dag_bucket_capacity_us",
+                                by_labels=["instance"],
+                            ),
+                        ),
+                        legend_format="low-pri-{{ instance }}",
                     ),
                 ],
             ),
@@ -9447,6 +9526,13 @@ def ResourceControl() -> RowPanel:
                             by_labels=["instance"],
                         ),
                         legend_format="{{ instance }}",
+                    ),
+                    target(
+                        expr=expr_avg(
+                            "tikv_cpu_throttle_low_priority_dag_refill_rate_us_per_interval",
+                            by_labels=["instance"],
+                        ),
+                        legend_format="low-pri-{{ instance }}",
                     ),
                 ],
             ),
@@ -9517,6 +9603,13 @@ def ResourceControl() -> RowPanel:
                         ),
                         legend_format="{{ instance }}-KS{{ keyspace_id }}",
                     ),
+                    target(
+                        expr=expr_histogram_avg(
+                            "tikv_cpu_throttle_low_priority_dag_request_cpu_time_seconds",
+                            by_labels=["instance"],
+                        ),
+                        legend_format="low-pri-{{ instance }}",
+                    ),
                 ],
             ),
             graph_panel(
@@ -9532,6 +9625,14 @@ def ResourceControl() -> RowPanel:
                             by_labels=["instance", "keyspace_id"],
                         ),
                         legend_format="{{ instance }}-KS{{ keyspace_id }}",
+                    ),
+                    target(
+                        expr=expr_histogram_quantile(
+                            0.99,
+                            "tikv_cpu_throttle_low_priority_dag_request_cpu_time_seconds",
+                            by_labels=["instance"],
+                        ),
+                        legend_format="low-pri-{{ instance }}",
                     ),
                 ],
             ),
@@ -9552,6 +9653,13 @@ def ResourceControl() -> RowPanel:
                         ),
                         legend_format="{{ instance }}-KS{{ keyspace_id }}",
                     ),
+                    target(
+                        expr=expr_histogram_avg(
+                            "tikv_cpu_throttle_low_priority_dag_actual_to_estimated_ratio",
+                            by_labels=["instance"],
+                        ),
+                        legend_format="low-pri-{{ instance }}",
+                    ),
                 ],
             ),
             graph_panel(
@@ -9567,6 +9675,14 @@ def ResourceControl() -> RowPanel:
                             by_labels=["instance", "keyspace_id"],
                         ),
                         legend_format="{{ instance }}-KS{{ keyspace_id }}",
+                    ),
+                    target(
+                        expr=expr_histogram_quantile(
+                            0.99,
+                            "tikv_cpu_throttle_low_priority_dag_actual_to_estimated_ratio",
+                            by_labels=["instance"],
+                        ),
+                        legend_format="low-pri-{{ instance }}",
                     ),
                 ],
             ),
