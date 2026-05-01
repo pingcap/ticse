@@ -6,9 +6,7 @@ pub(in super::super) fn stored_value_to_json(value: &StoredValue) -> serde_json:
         StoredValue::Boolean(value) => serde_json::Value::Bool(*value),
         StoredValue::Int32(value) => serde_json::Value::Number(serde_json::Number::from(*value)),
         StoredValue::Int64(value) => serde_json::Value::Number(serde_json::Number::from(*value)),
-        StoredValue::Float64(value) => serde_json::Number::from_f64(*value)
-            .map(serde_json::Value::Number)
-            .unwrap_or(serde_json::Value::Null),
+        StoredValue::Float64(value) => json_float64_value(*value),
         StoredValue::Text(value) => serde_json::Value::String(value.clone()),
         StoredValue::Json(value) | StoredValue::Jsonb(value) => {
             serde_json::from_str(value).unwrap_or_else(|_| serde_json::Value::String(value.clone()))
@@ -51,6 +49,20 @@ pub(in super::super) fn stored_value_to_json(value: &StoredValue) -> serde_json:
             serde_json::Value::String(value.clone())
         }
     }
+}
+
+fn json_float64_value(value: f64) -> serde_json::Value {
+    if let Some(number) = serde_json::Number::from_f64(value) {
+        return serde_json::Value::Number(number);
+    }
+    let rendered = if value.is_nan() {
+        "NaN"
+    } else if value.is_sign_positive() {
+        "Infinity"
+    } else {
+        "-Infinity"
+    };
+    serde_json::Value::String(rendered.to_owned())
 }
 
 pub(in super::super) fn render_json_text_pg_from_stored_value(value: &StoredValue) -> String {

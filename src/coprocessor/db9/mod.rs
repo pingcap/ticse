@@ -2491,6 +2491,24 @@ fn json_functions_support_basic_cases() {
         StoredValue::Jsonb("\"01:02:03.004005\"".to_owned())
     );
     assert_eq!(
+        eval_to_json_function("to_json", vec![StoredValue::Float64(f64::NAN)], false).unwrap(),
+        StoredValue::Json("\"NaN\"".to_owned())
+    );
+    assert_eq!(
+        eval_to_json_function("to_jsonb", vec![StoredValue::Float64(f64::INFINITY)], true,)
+            .unwrap(),
+        StoredValue::Jsonb("\"Infinity\"".to_owned())
+    );
+    assert_eq!(
+        eval_to_json_function(
+            "to_json",
+            vec![StoredValue::Float64(f64::NEG_INFINITY)],
+            false,
+        )
+        .unwrap(),
+        StoredValue::Json("\"-Infinity\"".to_owned())
+    );
+    assert_eq!(
         eval_json_build_object_function(
             "jsonb_build_object",
             vec![
@@ -4063,6 +4081,22 @@ fn extended_math_functions_match_server_semantics() {
     assert_eq!(
         eval_mod_function("mod", vec![StoredValue::Int64(27), StoredValue::Int64(4)]).unwrap(),
         StoredValue::Int64(3)
+    );
+    assert_eq!(
+        eval_mod_function(
+            "mod",
+            vec![StoredValue::Int32(i32::MIN), StoredValue::Int32(-1)],
+        )
+        .unwrap(),
+        StoredValue::Int32(0)
+    );
+    assert_eq!(
+        eval_mod_function(
+            "mod",
+            vec![StoredValue::Int64(i64::MIN), StoredValue::Int64(-1)],
+        )
+        .unwrap(),
+        StoredValue::Int64(0)
     );
     let err =
         eval_mod_function("mod", vec![StoredValue::Int64(5), StoredValue::Int64(0)]).unwrap_err();

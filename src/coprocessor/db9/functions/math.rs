@@ -493,10 +493,10 @@ pub(in super::super) fn eval_mod_function(
             Err(Error::Other("division by zero".to_owned()))
         }
         (StoredValue::Int32(left), StoredValue::Int32(right)) if right != 0 => {
-            Ok(StoredValue::Int32(left % right))
+            Ok(StoredValue::Int32(left.checked_rem(right).unwrap_or(0)))
         }
         (StoredValue::Int64(left), StoredValue::Int64(right)) if right != 0 => {
-            Ok(StoredValue::Int64(left % right))
+            Ok(StoredValue::Int64(left.checked_rem(right).unwrap_or(0)))
         }
         (StoredValue::Float64(left), StoredValue::Float64(right)) => {
             Ok(StoredValue::Float64(left % right))
