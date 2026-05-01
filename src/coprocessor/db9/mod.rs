@@ -4082,22 +4082,18 @@ fn extended_math_functions_match_server_semantics() {
         eval_mod_function("mod", vec![StoredValue::Int64(27), StoredValue::Int64(4)]).unwrap(),
         StoredValue::Int64(3)
     );
-    assert_eq!(
-        eval_mod_function(
-            "mod",
-            vec![StoredValue::Int32(i32::MIN), StoredValue::Int32(-1)],
-        )
-        .unwrap(),
-        StoredValue::Int32(0)
-    );
-    assert_eq!(
-        eval_mod_function(
-            "mod",
-            vec![StoredValue::Int64(i64::MIN), StoredValue::Int64(-1)],
-        )
-        .unwrap(),
-        StoredValue::Int64(0)
-    );
+    let int_min_mod = eval_mod_function(
+        "mod",
+        vec![StoredValue::Int32(i32::MIN), StoredValue::Int32(-1)],
+    )
+    .unwrap_err();
+    assert!(int_min_mod.to_string().contains("integer out of range"));
+    let bigint_min_mod = eval_mod_function(
+        "mod",
+        vec![StoredValue::Int64(i64::MIN), StoredValue::Int64(-1)],
+    )
+    .unwrap_err();
+    assert!(bigint_min_mod.to_string().contains("bigint out of range"));
     let err =
         eval_mod_function("mod", vec![StoredValue::Int64(5), StoredValue::Int64(0)]).unwrap_err();
     assert!(err.to_string().contains("division by zero"));
@@ -6380,7 +6376,23 @@ fn format_specifier_error(specifier: char) -> Error {
 }
 
 fn quote_literal_string(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "''"))
+    let mut escaped = String::with_capacity(value.len());
+    let mut has_backslash = false;
+    for ch in value.chars() {
+        match ch {
+            '\'' => escaped.push_str("''"),
+            '\\' => {
+                has_backslash = true;
+                escaped.push_str("\\\\");
+            }
+            _ => escaped.push(ch),
+        }
+    }
+    if has_backslash {
+        format!("E'{escaped}'")
+    } else {
+        format!("'{escaped}'")
+    }
 }
 
 fn quote_ident_string(ident: &str) -> String {
