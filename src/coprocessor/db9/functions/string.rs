@@ -1091,17 +1091,26 @@ pub(in super::super) fn eval_format_function(args: Vec<StoredValue>) -> Result<S
         if let Some(width) = width {
             let rendered_len = rendered.chars().count();
             if rendered_len < width {
-                let padding = " ".repeat(width - rendered_len);
+                let padding_len = width - rendered_len;
+                let padded_len = rendered.len().saturating_add(padding_len);
+                check_output_byte_size(out.len().saturating_add(padded_len))?;
+                let padding = " ".repeat(padding_len);
                 if left_align {
                     rendered.push_str(&padding);
                 } else {
-                    rendered = format!("{padding}{rendered}");
+                    let mut padded = String::with_capacity(padded_len);
+                    padded.push_str(&padding);
+                    padded.push_str(&rendered);
+                    rendered = padded;
                 }
+            } else {
+                check_output_byte_size(out.len().saturating_add(rendered.len()))?;
             }
+        } else {
+            check_output_byte_size(out.len().saturating_add(rendered.len()))?;
         }
 
         out.push_str(&rendered);
-        check_output_byte_size(out.len())?;
     }
 
     Ok(StoredValue::Text(out))
@@ -1279,6 +1288,19 @@ mod tests {
             .unwrap(),
             StoredValue::Text("|  x|3|".into())
         );
+        let err = eval_format_function(vec![
+            StoredValue::Text("%1073741824s".into()),
+            StoredValue::Text("x".into()),
+        ])
+        .unwrap_err();
+        assert!(err.to_string().contains("requested length too large"));
+        let err = eval_format_function(vec![
+            StoredValue::Text("%*s".into()),
+            StoredValue::Int64(1_073_741_824),
+            StoredValue::Text("x".into()),
+        ])
+        .unwrap_err();
+        assert!(err.to_string().contains("requested length too large"));
         assert_eq!(
             eval_quote_literal_function(
                 "quote_literal",
