@@ -216,6 +216,28 @@ fn numeric_value_out_of_range(message: &str) -> Error {
     Error::Other(message.to_owned())
 }
 
+fn checked_float_exp(value: f64) -> Result<f64> {
+    let result = value.exp();
+    if result.is_infinite() {
+        return Err(numeric_value_out_of_range("value overflows numeric format"));
+    }
+    Ok(result)
+}
+
+fn checked_float_power(base: f64, exponent: f64) -> Result<f64> {
+    if base.is_finite() && exponent.is_finite() && base < 0.0 && exponent.fract() != 0.0 {
+        return Err(invalid_argument_for_power_function(
+            "a negative number raised to a non-integer power yields a complex result",
+        ));
+    }
+
+    let result = base.powf(exponent);
+    if result.is_infinite() {
+        return Err(numeric_value_out_of_range("value overflows numeric format"));
+    }
+    Ok(result)
+}
+
 pub(in super::super) fn eval_sqrt_function(
     function_name: &str,
     args: Vec<StoredValue>,
@@ -400,7 +422,7 @@ pub(in super::super) fn eval_exp_function(
             Ok(StoredValue::Float64(result))
         }
         other => match numeric_value_as_f64(other)? {
-            Some(value) => Ok(StoredValue::Float64(value.exp())),
+            Some(value) => Ok(StoredValue::Float64(checked_float_exp(value)?)),
             None => Ok(StoredValue::Null),
         },
     })
@@ -466,7 +488,9 @@ pub(in super::super) fn eval_power_function(
     let base = numeric_value_as_f64(iter.next().unwrap())?;
     let exponent = numeric_value_as_f64(iter.next().unwrap())?;
     match (base, exponent) {
-        (Some(base), Some(exponent)) => Ok(StoredValue::Float64(base.powf(exponent))),
+        (Some(base), Some(exponent)) => {
+            Ok(StoredValue::Float64(checked_float_power(base, exponent)?))
+        }
         _ => Ok(StoredValue::Null),
     }
 }

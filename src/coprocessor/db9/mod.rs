@@ -4248,6 +4248,45 @@ fn math_domain_errors_match_db9_local_contract() {
             .to_string()
             .contains("value overflows numeric format")
     );
+
+    let exp_float_err = eval_exp_function("exp", vec![StoredValue::Float64(1000.0)]).unwrap_err();
+    assert!(
+        exp_float_err
+            .to_string()
+            .contains("value overflows numeric format")
+    );
+
+    let power_domain_err = eval_power_function(
+        "power",
+        vec![StoredValue::Float64(-1.0), StoredValue::Float64(0.5)],
+    )
+    .unwrap_err();
+    assert!(
+        power_domain_err
+            .to_string()
+            .contains("a negative number raised to a non-integer power yields a complex result")
+    );
+
+    let power_overflow_err = eval_power_function(
+        "power",
+        vec![StoredValue::Float64(10.0), StoredValue::Float64(400.0)],
+    )
+    .unwrap_err();
+    assert!(
+        power_overflow_err
+            .to_string()
+            .contains("value overflows numeric format")
+    );
+
+    let power_ok = eval_power_function(
+        "power",
+        vec![StoredValue::Float64(-2.0), StoredValue::Float64(3.0)],
+    )
+    .unwrap();
+    match power_ok {
+        StoredValue::Float64(value) => assert!((value + 8.0).abs() < 1e-12),
+        other => panic!("expected float64 power result, got {:?}", other),
+    }
 }
 
 #[cfg(test)]
