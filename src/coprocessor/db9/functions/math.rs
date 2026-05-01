@@ -218,7 +218,7 @@ fn numeric_value_out_of_range(message: &str) -> Error {
 
 fn checked_float_exp(value: f64) -> Result<f64> {
     let result = value.exp();
-    if result.is_infinite() {
+    if value.is_finite() && result.is_infinite() {
         return Err(numeric_value_out_of_range("value overflows numeric format"));
     }
     Ok(result)
@@ -232,7 +232,7 @@ fn checked_float_power(base: f64, exponent: f64) -> Result<f64> {
     }
 
     let result = base.powf(exponent);
-    if result.is_infinite() {
+    if base.is_finite() && exponent.is_finite() && result.is_infinite() {
         return Err(numeric_value_out_of_range("value overflows numeric format"));
     }
     Ok(result)
