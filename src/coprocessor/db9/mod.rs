@@ -68,6 +68,7 @@ const DB9_AGGREGATE_LIMIT_UNSUPPORTED: &str = "DB9 aggregate requests do not sup
 const DB9_AGGREGATE_PROJECTION_UNSUPPORTED: &str =
     "DB9 aggregate requests do not support projection lists";
 const DB9_JSONB_BINARY_MAGIC: &[u8] = b"\0db9jb1";
+const DB9_JSONB_TEXT_MAGIC: &[u8] = b"\0db9jb2";
 const MAX_DB9_REGEX_CACHE_SIZE: usize = 256;
 
 static DB9_REGEX_CACHE: std::sync::LazyLock<dashmap::DashMap<String, regex::Regex>> =
@@ -963,17 +964,23 @@ fn decode_text_wire_value(value: &str, expected_type: &Db9Type) -> Result<Stored
 }
 
 fn encode_jsonb_wire_bytes(value: &str) -> Result<Vec<u8>> {
-    let parsed: serde_json::Value = serde_json::from_str(value)
+    serde_json::from_str::<serde_json::Value>(value)
         .map_err(|err| Error::Other(format!("invalid DB9 jsonb payload '{value}': {err}")))?;
-    let payload = rmp_serde::to_vec(&parsed)
-        .map_err(|err| Error::Other(format!("failed to serialize DB9 jsonb payload: {err}")))?;
-    let mut encoded = Vec::with_capacity(DB9_JSONB_BINARY_MAGIC.len() + payload.len());
-    encoded.extend_from_slice(DB9_JSONB_BINARY_MAGIC);
-    encoded.extend_from_slice(&payload);
+    let mut encoded = Vec::with_capacity(DB9_JSONB_TEXT_MAGIC.len() + value.len());
+    encoded.extend_from_slice(DB9_JSONB_TEXT_MAGIC);
+    encoded.extend_from_slice(value.as_bytes());
     Ok(encoded)
 }
 
 fn decode_jsonb_wire_bytes(value: &[u8]) -> Result<String> {
+    if let Some(payload) = value.strip_prefix(DB9_JSONB_TEXT_MAGIC) {
+        let text = std::str::from_utf8(payload)
+            .map_err(|err| Error::Other(format!("invalid DB9 jsonb text payload: {err}")))?;
+        serde_json::from_str::<serde_json::Value>(text)
+            .map_err(|err| Error::Other(format!("invalid DB9 jsonb payload '{text}': {err}")))?;
+        return Ok(text.to_owned());
+    }
+
     if let Some(payload) = value.strip_prefix(DB9_JSONB_BINARY_MAGIC) {
         let parsed: serde_json::Value = rmp_serde::from_slice(payload)
             .map_err(|err| Error::Other(format!("invalid DB9 jsonb binary payload: {err}")))?;
@@ -2029,10 +2036,25 @@ fn uuid_and_jsonb_wire_values_use_bytes_payloads() {
     )
     .unwrap();
     assert!(jsonb.has_bytes_value());
-    assert!(jsonb.get_bytes_value().starts_with(DB9_JSONB_BINARY_MAGIC));
+    assert!(jsonb.get_bytes_value().starts_with(DB9_JSONB_TEXT_MAGIC));
     assert_eq!(
         decode_jsonb_wire_bytes(jsonb.get_bytes_value()).unwrap(),
         "{\"a\":1}"
+    );
+
+    let jsonb_numeric = encode_response_value(
+        StoredValue::Jsonb(r#"{"n":9007199254740993.123456789}"#.to_owned()),
+        &test_db9_type(Db9TypeKind::Db9TypeKindJsonb),
+    )
+    .unwrap();
+    assert!(
+        jsonb_numeric
+            .get_bytes_value()
+            .starts_with(DB9_JSONB_TEXT_MAGIC)
+    );
+    assert_eq!(
+        decode_jsonb_wire_bytes(jsonb_numeric.get_bytes_value()).unwrap(),
+        r#"{"n":9007199254740993.123456789}"#
     );
 
     let mut uuid_wire = Db9Value::default();
@@ -2044,12 +2066,9 @@ fn uuid_and_jsonb_wire_values_use_bytes_payloads() {
 
     let mut jsonb_wire = Db9Value::default();
     jsonb_wire.set_bytes_value(encode_jsonb_wire_bytes("{\"b\":2,\"a\":1}").unwrap());
-    let expected_jsonb = serde_json::from_str::<serde_json::Value>("{\"b\":2,\"a\":1}")
-        .unwrap()
-        .to_string();
     assert_eq!(
         decode_wire_value(&jsonb_wire, &test_db9_type(Db9TypeKind::Db9TypeKindJsonb)).unwrap(),
-        StoredValue::Jsonb(expected_jsonb)
+        StoredValue::Jsonb("{\"b\":2,\"a\":1}".to_owned())
     );
 }
 
@@ -4255,6 +4274,10 @@ fn math_domain_errors_match_db9_local_contract() {
             .to_string()
             .contains("value overflows numeric format")
     );
+    assert_eq!(
+        eval_exp_function("exp", vec![StoredValue::Float64(f64::INFINITY)]).unwrap(),
+        StoredValue::Float64(f64::INFINITY)
+    );
 
     let power_domain_err = eval_power_function(
         "power",
@@ -4276,6 +4299,17 @@ fn math_domain_errors_match_db9_local_contract() {
         power_overflow_err
             .to_string()
             .contains("value overflows numeric format")
+    );
+    assert_eq!(
+        eval_power_function(
+            "power",
+            vec![
+                StoredValue::Float64(f64::INFINITY),
+                StoredValue::Float64(2.0)
+            ],
+        )
+        .unwrap(),
+        StoredValue::Float64(f64::INFINITY)
     );
 
     let power_ok = eval_power_function(
