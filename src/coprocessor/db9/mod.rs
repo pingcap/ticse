@@ -53,7 +53,10 @@ pub(crate) const STREAMING_DB9_DAG_UNSUPPORTED: &str =
     "streaming DB9 DAG requests are not supported";
 
 const DB9_CODEC_VERSION: u32 = 1;
-const MAX_STRING_OUTPUT_BYTES: usize = 1_073_741_823; // 1GB - 1
+// Bound per-scalar allocations before the final row response-size check runs.
+// This mirrors the default coprocessor max response size and prevents helpers
+// such as repeat/lpad/rpad/format from constructing near-1GiB strings first.
+const MAX_STRING_OUTPUT_BYTES: usize = 32 * 1024 * 1024;
 const DB9_DATA_PREFIX: &[u8] = b"d_";
 const DB9_TABLE_DATA_PREFIX: &[u8] = b"t_";
 const DB9_TABLE_INDEX_PREFIX: &[u8] = b"i_";
@@ -2720,6 +2723,30 @@ fn json_internal_operators_match_pg_text_outputs() {
         )
         .unwrap(),
         StoredValue::Text(r#"{"x": 1, "y": 2}"#.to_owned())
+    );
+    assert_eq!(
+        eval_json_access_function(
+            "__db9_json_arrow",
+            vec![
+                StoredValue::Jsonb(r#"{"b":2,"a":{"y":2,"x":1}}"#.to_owned()),
+                StoredValue::Text("a".to_owned()),
+            ],
+            InternalJsonAccessOp::Arrow,
+        )
+        .unwrap(),
+        StoredValue::Jsonb(r#"{"x": 1, "y": 2}"#.to_owned())
+    );
+    assert_eq!(
+        eval_json_access_function(
+            "__db9_json_hash_arrow",
+            vec![
+                StoredValue::Jsonb(r#"{"b":2,"a":{"y":2,"x":1}}"#.to_owned()),
+                StoredValue::Text("{a}".to_owned()),
+            ],
+            InternalJsonAccessOp::HashArrow,
+        )
+        .unwrap(),
+        StoredValue::Jsonb(r#"{"x": 1, "y": 2}"#.to_owned())
     );
     assert_eq!(
         eval_json_access_function(

@@ -6,9 +6,16 @@ pub(in super::super) fn get_or_compile_db9_regex(pattern: &str) -> Result<::rege
     }
 
     let re = ::regex::Regex::new(pattern).map_err(|err| invalid_regular_expression_error(&err))?;
-    if DB9_REGEX_CACHE.len() < MAX_DB9_REGEX_CACHE_SIZE {
-        DB9_REGEX_CACHE.insert(pattern.to_owned(), re.clone());
+    if DB9_REGEX_CACHE.len() >= MAX_DB9_REGEX_CACHE_SIZE {
+        let key = {
+            let mut iter = DB9_REGEX_CACHE.iter();
+            iter.next().map(|entry| entry.key().clone())
+        };
+        if let Some(key) = key {
+            DB9_REGEX_CACHE.remove(&key);
+        }
     }
+    DB9_REGEX_CACHE.insert(pattern.to_owned(), re.clone());
     Ok(re)
 }
 
@@ -665,5 +672,22 @@ b"
                 StoredValue::Text("b".to_owned()),
             ])
         );
+    }
+
+    #[test]
+    fn regex_cache_evicts_instead_of_permanently_closing() {
+        DB9_REGEX_CACHE.clear();
+
+        for idx in 0..MAX_DB9_REGEX_CACHE_SIZE {
+            get_or_compile_db9_regex(&format!("^cached_{idx}$")).unwrap();
+        }
+        assert_eq!(DB9_REGEX_CACHE.len(), MAX_DB9_REGEX_CACHE_SIZE);
+
+        let hot_pattern = "^late_hot_pattern$";
+        get_or_compile_db9_regex(hot_pattern).unwrap();
+        assert!(DB9_REGEX_CACHE.contains_key(hot_pattern));
+        assert!(DB9_REGEX_CACHE.len() <= MAX_DB9_REGEX_CACHE_SIZE);
+
+        DB9_REGEX_CACHE.clear();
     }
 }
