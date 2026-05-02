@@ -457,20 +457,24 @@ pub(in super::super) fn json_number_eq(
 }
 
 pub(in super::super) fn json_float_equals_i64(value: f64, int_value: i64) -> bool {
+    const MAX_EXACT_F64_INT: i64 = 1_i64 << 53;
+
     if !value.is_finite() || value.fract() != 0.0 {
         return false;
     }
-    if value < (i64::MIN as f64) || value > (i64::MAX as f64) {
+    if !(-MAX_EXACT_F64_INT..=MAX_EXACT_F64_INT).contains(&int_value) {
         return false;
     }
     (value as i64) == int_value
 }
 
 pub(in super::super) fn json_float_equals_u64(value: f64, int_value: u64) -> bool {
+    const MAX_EXACT_F64_INT: u64 = 1_u64 << 53;
+
     if !value.is_finite() || value.fract() != 0.0 {
         return false;
     }
-    if value < 0.0 || value > (u64::MAX as f64) {
+    if value < 0.0 || int_value > MAX_EXACT_F64_INT {
         return false;
     }
     (value as u64) == int_value

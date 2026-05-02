@@ -823,7 +823,7 @@ pub(in super::super) fn eval_like_function(
         return Ok(StoredValue::Null);
     };
     let escape_char = match iter.next() {
-        None => None,
+        None => Some('\\'),
         Some(StoredValue::Null) => return Ok(StoredValue::Null),
         Some(StoredValue::Text(value)) => {
             if value.chars().count() > 1 {

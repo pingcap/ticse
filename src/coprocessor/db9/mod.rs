@@ -1618,6 +1618,18 @@ fn test_db9_text_const_expr(value: &str) -> Db9Expr {
 }
 
 #[cfg(test)]
+fn test_db9_bool_const_expr(value: bool) -> Db9Expr {
+    let mut expr = Db9Expr::default();
+    expr.set_return_type(test_db9_type(Db9TypeKind::Db9TypeKindBoolean));
+    let mut constant = kvproto::db9_coprocessor::Db9ConstantExpr::default();
+    let mut wire = Db9Value::default();
+    wire.set_bool_value(value);
+    constant.set_value(wire);
+    expr.set_constant(constant);
+    expr
+}
+
+#[cfg(test)]
 fn test_db9_int32_const_expr(value: i32) -> Db9Expr {
     let mut expr = Db9Expr::default();
     expr.set_return_type(test_db9_type(Db9TypeKind::Db9TypeKindInt32));
@@ -2306,6 +2318,46 @@ fn regex_functions_support_basic_cases() {
 #[cfg(test)]
 #[test]
 fn operator_internal_functions_match_pg_semantics() {
+    assert_eq!(
+        eval_like_function(
+            "__db9_like",
+            vec![
+                StoredValue::Text("A_20".to_owned()),
+                StoredValue::Text("A\\_20".to_owned()),
+            ],
+            false,
+            false,
+        )
+        .unwrap(),
+        StoredValue::Boolean(true)
+    );
+    assert_eq!(
+        eval_like_function(
+            "__db9_ilike",
+            vec![
+                StoredValue::Text("A%Twenty".to_owned()),
+                StoredValue::Text("a\\%twenty".to_owned()),
+            ],
+            true,
+            false,
+        )
+        .unwrap(),
+        StoredValue::Boolean(true)
+    );
+    assert_eq!(
+        eval_like_function(
+            "__db9_like",
+            vec![
+                StoredValue::Text("A_20".to_owned()),
+                StoredValue::Text("A\\_20".to_owned()),
+                StoredValue::Text(String::new()),
+            ],
+            false,
+            false,
+        )
+        .unwrap(),
+        StoredValue::Boolean(false)
+    );
     assert_eq!(
         eval_like_function(
             "__db9_ilike",
@@ -3363,6 +3415,14 @@ fn jsonb_equality_uses_pg_semantics_for_object_order_and_numbers() {
         )
         .unwrap(),
         Some(true)
+    );
+    assert_eq!(
+        values_equal(
+            &StoredValue::Jsonb("18446744073709551616".to_owned()),
+            &StoredValue::Jsonb("18446744073709551615".to_owned()),
+        )
+        .unwrap(),
+        Some(false)
     );
 }
 
@@ -4492,6 +4552,72 @@ fn abs_errors_on_min_signed_values() {
 
 #[cfg(test)]
 #[test]
+fn special_forms_short_circuit_guarded_domain_errors() {
+    let row = StoredRow { values: vec![] };
+    let table = test_db9_table(&[]);
+
+    let coalesce = test_db9_func_call(
+        "coalesce",
+        vec![
+            test_db9_text_const_expr("safe"),
+            test_db9_cast_expr(
+                test_db9_func_expr(
+                    "sqrt",
+                    Db9TypeKind::Db9TypeKindFloat64,
+                    vec![test_db9_float64_const_expr(-1.0)],
+                ),
+                Db9TypeKind::Db9TypeKindText,
+            ),
+        ],
+    );
+    assert_eq!(
+        eval_function_call(&coalesce, &table, &row).unwrap(),
+        StoredValue::Text("safe".to_owned())
+    );
+
+    fn sqrt_domain_error_predicate() -> Db9Expr {
+        let mut binary = kvproto::db9_coprocessor::Db9BinaryExpr::default();
+        binary.set_left(test_db9_func_expr(
+            "sqrt",
+            Db9TypeKind::Db9TypeKindFloat64,
+            vec![test_db9_float64_const_expr(-1.0)],
+        ));
+        binary.set_op(Db9BinaryOp::Db9BinaryOpGt);
+        binary.set_right(test_db9_float64_const_expr(0.0));
+
+        let mut expr = Db9Expr::default();
+        expr.set_return_type(test_db9_type(Db9TypeKind::Db9TypeKindBoolean));
+        expr.set_binary(binary);
+        expr
+    }
+
+    let mut and_binary = kvproto::db9_coprocessor::Db9BinaryExpr::default();
+    and_binary.set_left(test_db9_bool_const_expr(false));
+    and_binary.set_op(Db9BinaryOp::Db9BinaryOpAnd);
+    and_binary.set_right(sqrt_domain_error_predicate());
+    let mut and_expr = Db9Expr::default();
+    and_expr.set_return_type(test_db9_type(Db9TypeKind::Db9TypeKindBoolean));
+    and_expr.set_binary(and_binary);
+    assert_eq!(
+        eval_expr(&and_expr, &table, &row).unwrap(),
+        StoredValue::Boolean(false)
+    );
+
+    let mut or_binary = kvproto::db9_coprocessor::Db9BinaryExpr::default();
+    or_binary.set_left(test_db9_bool_const_expr(true));
+    or_binary.set_op(Db9BinaryOp::Db9BinaryOpOr);
+    or_binary.set_right(sqrt_domain_error_predicate());
+    let mut or_expr = Db9Expr::default();
+    or_expr.set_return_type(test_db9_type(Db9TypeKind::Db9TypeKindBoolean));
+    or_expr.set_binary(or_binary);
+    assert_eq!(
+        eval_expr(&or_expr, &table, &row).unwrap(),
+        StoredValue::Boolean(true)
+    );
+}
+
+#[cfg(test)]
+#[test]
 fn unary_minus_errors_on_min_signed_values() {
     let row = StoredRow { values: vec![] };
     let table = test_db9_table(&[]);
@@ -5370,12 +5496,22 @@ fn eval_function_call(
     table: &Db9TableInfo,
     row: &StoredRow,
 ) -> Result<StoredValue> {
+    let function_name = func_call.get_function_name().to_ascii_lowercase();
+    if function_name == "coalesce" {
+        for arg in func_call.get_args() {
+            let value = eval_expr(arg, table, row)?;
+            if !value.is_null() {
+                return Ok(value);
+            }
+        }
+        return Ok(StoredValue::Null);
+    }
+
     let args = func_call
         .get_args()
         .iter()
         .map(|arg| eval_expr(arg, table, row))
         .collect::<Result<Vec<_>>>()?;
-    let function_name = func_call.get_function_name().to_ascii_lowercase();
 
     match function_name.as_str() {
         "lower" => eval_unary_function(&function_name, args, |value| match value {
@@ -5409,10 +5545,6 @@ fn eval_function_call(
             StoredValue::Float64(value) => Ok(StoredValue::Float64(value.abs())),
             _ => Ok(StoredValue::Null),
         }),
-        "coalesce" => Ok(args
-            .into_iter()
-            .find(|value| !value.is_null())
-            .unwrap_or(StoredValue::Null)),
         "nullif" => {
             if args.len() != 2 {
                 return Err(Error::Other(format!(
@@ -6691,6 +6823,26 @@ fn eval_binary(
     row: &StoredRow,
 ) -> Result<StoredValue> {
     let left = eval_expr(left, table, row)?;
+    match op {
+        Db9BinaryOp::Db9BinaryOpAnd => {
+            let left_bool = left.as_sql_bool()?;
+            if matches!(left_bool, Some(false)) {
+                return Ok(StoredValue::Boolean(false));
+            }
+            let right = eval_expr(right, table, row)?;
+            return Ok(sql_bool(sql_and(left_bool, right.as_sql_bool()?)));
+        }
+        Db9BinaryOp::Db9BinaryOpOr => {
+            let left_bool = left.as_sql_bool()?;
+            if matches!(left_bool, Some(true)) {
+                return Ok(StoredValue::Boolean(true));
+            }
+            let right = eval_expr(right, table, row)?;
+            return Ok(sql_bool(sql_or(left_bool, right.as_sql_bool()?)));
+        }
+        _ => {}
+    }
+
     let right = eval_expr(right, table, row)?;
 
     let result = match op {
@@ -6710,8 +6862,7 @@ fn eval_binary(
             compare_values(&left, &right)?
                 .map(|ord| matches!(ord, Ordering::Greater | Ordering::Equal)),
         ),
-        Db9BinaryOp::Db9BinaryOpAnd => sql_bool(sql_and(left.as_sql_bool()?, right.as_sql_bool()?)),
-        Db9BinaryOp::Db9BinaryOpOr => sql_bool(sql_or(left.as_sql_bool()?, right.as_sql_bool()?)),
+        Db9BinaryOp::Db9BinaryOpAnd | Db9BinaryOp::Db9BinaryOpOr => unreachable!(),
         Db9BinaryOp::Db9BinaryOpUnspecified => {
             return Err(Error::Other(
                 "DB9 binary expression is missing operator".to_owned(),
