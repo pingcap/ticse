@@ -388,24 +388,64 @@ pub(in super::super) fn eval_array_to_string_function(
 
     let mut out = String::new();
     let mut first = true;
-    for value in array {
-        let Some(rendered) = (match value {
-            StoredValue::Null => Ok(null_text.clone()),
-            other => stored_scalar_text(&other, elem_type).map(Some),
-        })?
-        else {
-            continue;
-        };
-
-        if !first {
-            check_output_byte_size(out.len().saturating_add(delimiter.len()))?;
-            out.push_str(&delimiter);
-        }
-        check_output_byte_size(out.len().saturating_add(rendered.len()))?;
-        out.push_str(&rendered);
-        first = false;
-    }
+    append_array_to_string_parts(
+        &array,
+        elem_type,
+        &delimiter,
+        null_text.as_deref(),
+        &mut out,
+        &mut first,
+    )?;
     Ok(StoredValue::Text(out))
+}
+
+fn append_array_to_string_parts(
+    values: &[StoredValue],
+    elem_type: &Db9Type,
+    delimiter: &str,
+    null_text: Option<&str>,
+    out: &mut String,
+    first: &mut bool,
+) -> Result<()> {
+    for value in values {
+        match value {
+            StoredValue::Array(nested) => append_array_to_string_parts(
+                nested,
+                db9_array_next_nested_elem_type(elem_type),
+                delimiter,
+                null_text,
+                out,
+                first,
+            )?,
+            StoredValue::Null => {
+                let Some(rendered) = null_text else {
+                    continue;
+                };
+                append_array_to_string_part(out, first, delimiter, rendered)?;
+            }
+            other => {
+                let rendered = stored_scalar_text(other, elem_type)?;
+                append_array_to_string_part(out, first, delimiter, &rendered)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn append_array_to_string_part(
+    out: &mut String,
+    first: &mut bool,
+    delimiter: &str,
+    rendered: &str,
+) -> Result<()> {
+    if !*first {
+        check_output_byte_size(out.len().saturating_add(delimiter.len()))?;
+        out.push_str(delimiter);
+    }
+    check_output_byte_size(out.len().saturating_add(rendered.len()))?;
+    out.push_str(rendered);
+    *first = false;
+    Ok(())
 }
 
 pub(in super::super) fn eval_string_to_array_function(

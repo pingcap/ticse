@@ -97,6 +97,13 @@ fn db9_unpaired_function_name(function_name: &str) -> bool {
             | "__db9_json_hash_minus"
             | "__db9_json_contains"
             | "__db9_json_contained_by"
+            | "__db9_array_contains"
+            | "__db9_array_contained_by"
+            | "__db9_array_overlap"
+            | "regexp_replace"
+            | "regexp_match"
+            | "regexp_matches"
+            | "regexp_split_to_array"
             | "json_array_length"
             | "jsonb_array_length"
             | "json_typeof"
@@ -1899,7 +1906,7 @@ fn test_db9_projection_request(expr: Db9Expr) -> Db9DagRequest {
 
 #[cfg(test)]
 #[test]
-fn request_surface_rejects_unpaired_json_functions_and_operators() {
+fn request_surface_rejects_unpaired_functions_and_operators() {
     for (function_name, return_kind) in [
         ("jsonb_set", Db9TypeKind::Db9TypeKindJsonb),
         ("jsonb_insert", Db9TypeKind::Db9TypeKindJsonb),
@@ -1907,6 +1914,13 @@ fn request_surface_rejects_unpaired_json_functions_and_operators() {
         ("jsonb_exists", Db9TypeKind::Db9TypeKindBoolean),
         ("__db9_json_arrow", Db9TypeKind::Db9TypeKindJsonb),
         ("__db9_json_contains", Db9TypeKind::Db9TypeKindBoolean),
+        ("__db9_array_contains", Db9TypeKind::Db9TypeKindBoolean),
+        ("__db9_array_contained_by", Db9TypeKind::Db9TypeKindBoolean),
+        ("__db9_array_overlap", Db9TypeKind::Db9TypeKindBoolean),
+        ("regexp_replace", Db9TypeKind::Db9TypeKindText),
+        ("regexp_match", Db9TypeKind::Db9TypeKindArray),
+        ("regexp_matches", Db9TypeKind::Db9TypeKindArray),
+        ("regexp_split_to_array", Db9TypeKind::Db9TypeKindArray),
     ] {
         let request =
             test_db9_projection_request(test_db9_func_expr(function_name, return_kind, vec![]));
@@ -1927,36 +1941,18 @@ fn request_surface_rejects_unpaired_json_functions_and_operators() {
 
 #[cfg(test)]
 #[test]
-fn request_surface_rejects_regex_patterns_and_flags_outside_paired_gate() {
+fn request_surface_rejects_regex_patterns_outside_paired_gate() {
     let dynamic_pattern = test_db9_projection_request(test_db9_func_expr(
-        "regexp_replace",
-        Db9TypeKind::Db9TypeKindText,
+        "__db9_regex_match",
+        Db9TypeKind::Db9TypeKindBoolean,
         vec![
             test_db9_column_expr(0, Db9TypeKind::Db9TypeKindText),
             test_db9_column_expr(1, Db9TypeKind::Db9TypeKindText),
-            test_db9_text_const_expr("X"),
         ],
     ));
     let err = validate_db9_request_expression_surface(&dynamic_pattern).unwrap_err();
     assert!(
         err.to_string().contains("constant TEXT pattern"),
-        "unexpected error: {}",
-        err
-    );
-
-    let dynamic_flags = test_db9_projection_request(test_db9_func_expr(
-        "regexp_replace",
-        Db9TypeKind::Db9TypeKindText,
-        vec![
-            test_db9_column_expr(0, Db9TypeKind::Db9TypeKindText),
-            test_db9_text_const_expr("[ae]"),
-            test_db9_text_const_expr("X"),
-            test_db9_column_expr(2, Db9TypeKind::Db9TypeKindText),
-        ],
-    ));
-    let err = validate_db9_request_expression_surface(&dynamic_flags).unwrap_err();
-    assert!(
-        err.to_string().contains("constant TEXT flags"),
         "unexpected error: {}",
         err
     );
@@ -1977,13 +1973,11 @@ fn request_surface_rejects_regex_patterns_and_flags_outside_paired_gate() {
     );
 
     let paired_safe = test_db9_projection_request(test_db9_func_expr(
-        "regexp_replace",
-        Db9TypeKind::Db9TypeKindText,
+        "__db9_regex_imatch",
+        Db9TypeKind::Db9TypeKindBoolean,
         vec![
             test_db9_column_expr(0, Db9TypeKind::Db9TypeKindText),
             test_db9_text_const_expr("[ae]"),
-            test_db9_column_expr(1, Db9TypeKind::Db9TypeKindText),
-            test_db9_text_const_expr("gi"),
         ],
     ));
     validate_db9_request_expression_surface(&paired_safe).unwrap();
@@ -3742,6 +3736,33 @@ fn array_functions_match_pg_edge_cases() {
         )
         .unwrap(),
         StoredValue::Array(vec![])
+    );
+
+    let mut inner_array_type = test_db9_type(Db9TypeKind::Db9TypeKindArray);
+    inner_array_type.set_elem_type(test_db9_type(Db9TypeKind::Db9TypeKindInt32));
+    let mut outer_array_type = test_db9_type(Db9TypeKind::Db9TypeKindArray);
+    outer_array_type.set_elem_type(inner_array_type);
+    let mut nested_array_expr = Db9Expr::default();
+    nested_array_expr.set_return_type(outer_array_type);
+    assert_eq!(
+        eval_array_to_string_function(
+            "array_to_string",
+            &[nested_array_expr],
+            vec![
+                StoredValue::Array(vec![
+                    StoredValue::Array(vec![StoredValue::Int32(1), StoredValue::Int32(2)]),
+                    StoredValue::Array(vec![
+                        StoredValue::Null,
+                        StoredValue::Int32(3),
+                        StoredValue::Int32(4),
+                    ]),
+                ]),
+                StoredValue::Text(",".to_owned()),
+                StoredValue::Text("NULL".to_owned()),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Text("1,2,NULL,3,4".to_owned())
     );
 }
 
