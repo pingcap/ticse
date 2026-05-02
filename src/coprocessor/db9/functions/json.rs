@@ -90,11 +90,7 @@ pub(in super::super) fn render_json_text_pg_array(values: &[StoredValue]) -> Str
 
 fn render_jsonb_text_pg_from_stored_value(value: &StoredValue) -> String {
     match value {
-        StoredValue::Json(value) | StoredValue::Jsonb(value) => {
-            serde_json::from_str::<serde_json::Value>(value)
-                .map(|value| value.to_string())
-                .unwrap_or_else(|_| serde_json::Value::String(value.clone()).to_string())
-        }
+        StoredValue::Json(value) | StoredValue::Jsonb(value) => format_jsonb_pg_str(value),
         StoredValue::Array(values) => {
             let rendered: Vec<String> = values
                 .iter()
@@ -175,10 +171,68 @@ pub(in super::super) fn format_jsonb_pg(value: &serde_json::Value) -> String {
 }
 
 pub(in super::super) fn format_jsonb_pg_str(raw: &str) -> String {
-    match serde_json::from_str::<serde_json::Value>(raw) {
-        Ok(value) => format_jsonb_pg(&value),
-        Err(_) => raw.to_owned(),
+    try_format_jsonb_pg_raw_str(raw).unwrap_or_else(|_| raw.to_owned())
+}
+
+fn try_format_jsonb_pg_raw_str(raw: &str) -> std::result::Result<String, ()> {
+    let mut out = String::new();
+    write_jsonb_pg_raw(&mut out, raw.trim())?;
+    Ok(out)
+}
+
+fn write_jsonb_pg_raw(out: &mut String, raw: &str) -> std::result::Result<(), ()> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(());
     }
+
+    match trimmed.as_bytes()[0] {
+        b'n' if trimmed == "null" => out.push_str("null"),
+        b't' if trimmed == "true" => out.push_str("true"),
+        b'f' if trimmed == "false" => out.push_str("false"),
+        b'"' => {
+            let value = serde_json::from_str::<String>(trimmed).map_err(|_| ())?;
+            out.push_str(&serde_json::to_string(&value).map_err(|_| ())?);
+        }
+        b'-' | b'0'..=b'9' => {
+            let _: serde_json::Number = serde_json::from_str(trimmed).map_err(|_| ())?;
+            out.push_str(trimmed);
+        }
+        b'[' => {
+            let values = serde_json::from_str::<Vec<Box<RawValue>>>(trimmed).map_err(|_| ())?;
+            out.push('[');
+            for (index, value) in values.iter().enumerate() {
+                if index > 0 {
+                    out.push_str(", ");
+                }
+                write_jsonb_pg_raw(out, value.get())?;
+            }
+            out.push(']');
+        }
+        b'{' => {
+            let values =
+                serde_json::from_str::<BTreeMap<String, Box<RawValue>>>(trimmed).map_err(|_| ())?;
+            let mut items: Vec<(&String, &Box<RawValue>)> = values.iter().collect();
+            items.sort_by(|(left_key, _), (right_key, _)| {
+                match left_key.len().cmp(&right_key.len()) {
+                    std::cmp::Ordering::Equal => left_key.cmp(right_key),
+                    other => other,
+                }
+            });
+            out.push('{');
+            for (index, (key, value)) in items.iter().enumerate() {
+                if index > 0 {
+                    out.push_str(", ");
+                }
+                out.push_str(&serde_json::to_string(key).map_err(|_| ())?);
+                out.push_str(": ");
+                write_jsonb_pg_raw(out, value.get())?;
+            }
+            out.push('}');
+        }
+        _ => return Err(()),
+    }
+    Ok(())
 }
 
 pub(in super::super) fn sorted_jsonb_object_items(
@@ -959,7 +1013,8 @@ pub(in super::super) fn eval_json_build_object_function(
     }
 
     if jsonb_output {
-        Ok(StoredValue::Jsonb(format!("{{{}}}", json_pairs.join(","))))
+        let raw = format!("{{{}}}", json_pairs.join(","));
+        Ok(StoredValue::Jsonb(format_jsonb_pg_str(&raw)))
     } else {
         Ok(StoredValue::Json(format!("{{{}}}", json_pairs.join(", "))))
     }
@@ -975,7 +1030,8 @@ pub(in super::super) fn eval_json_build_array_function(
             .iter()
             .map(render_jsonb_text_pg_from_stored_value)
             .collect();
-        StoredValue::Jsonb(format!("[{}]", values.join(",")))
+        let raw = format!("[{}]", values.join(","));
+        StoredValue::Jsonb(format_jsonb_pg_str(&raw))
     } else {
         StoredValue::Json(render_json_text_pg_array(&args))
     })
