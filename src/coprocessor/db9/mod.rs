@@ -106,6 +106,8 @@ fn db9_unpaired_function_name(function_name: &str) -> bool {
             | "regexp_match"
             | "regexp_matches"
             | "regexp_split_to_array"
+            | "starts_with"
+            | "to_hex"
             | "json_array_length"
             | "jsonb_array_length"
             | "json_typeof"
@@ -2176,6 +2178,8 @@ fn request_surface_rejects_unpaired_functions_and_operators() {
         ("regexp_match", Db9TypeKind::Db9TypeKindArray),
         ("regexp_matches", Db9TypeKind::Db9TypeKindArray),
         ("regexp_split_to_array", Db9TypeKind::Db9TypeKindArray),
+        ("starts_with", Db9TypeKind::Db9TypeKindBoolean),
+        ("to_hex", Db9TypeKind::Db9TypeKindText),
     ] {
         let request =
             test_db9_projection_request(test_db9_func_expr(function_name, return_kind, vec![]));
