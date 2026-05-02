@@ -1583,6 +1583,9 @@ impl BackupCluster {
         // Fix backups before pull/1732 in which the `data_sequence` in meta is not
         // correct.
         if meta.has_parent() {
+            warn!("{} create_backup_shard: update data_sequence: {} -> {}",
+                tag, meta.get_snapshot().data_sequence, meta.sequence;
+                "peer_id" => peer_id, "meta" => ?meta);
             meta.mut_snapshot().data_sequence = meta.sequence;
         }
 
@@ -1590,9 +1593,11 @@ impl BackupCluster {
         let raft_last_index = rf.get_last_index(peer_id);
         let need_flush_mem_table = raft_last_index.is_some_and(|last_idx| {
             if last_idx < snap.get_data_sequence() {
-                // It should be a peer just restore from snapshot.
-                warn!("{} create_backup_shard: last_index < data_sequence", tag;
-                    "peer_id" => peer_id, "last_idx" => last_idx, "meta" => ?meta);
+                error!("{} create_backup_shard: last_index < data_sequence", tag;
+                    "peer_id" => peer_id, "last_idx" => last_idx, "meta" => ?meta,
+                    "turncated_index" => rf.get_truncated_index(peer_id),
+                );
+                panic!("create_backup_shard: raft last index {} is less than snapshot data sequence {}", last_idx, snap.get_data_sequence());
             }
             last_idx > snap.get_data_sequence()
         });
