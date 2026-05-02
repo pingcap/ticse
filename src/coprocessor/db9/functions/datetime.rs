@@ -14,7 +14,7 @@ pub(in super::super) fn eval_date_part_function(
 
     let mut iter = args.into_iter();
     let field = match iter.next().unwrap() {
-        StoredValue::Text(value) => value.to_uppercase(),
+        StoredValue::Text(value) => value.trim().to_uppercase(),
         StoredValue::Null => return Ok(StoredValue::Null),
         _ => return Ok(StoredValue::Null),
     };
@@ -430,7 +430,7 @@ pub(in super::super) fn eval_date_trunc_function(
 
     let mut iter = args.into_iter();
     let field = match iter.next().unwrap() {
-        StoredValue::Text(value) => value.to_lowercase(),
+        StoredValue::Text(value) => value.trim().to_lowercase(),
         StoredValue::Null => return Ok(StoredValue::Null),
         _ => return Ok(StoredValue::Null),
     };

@@ -5,10 +5,9 @@ pub(in super::super) fn eval_concat_function(args: Vec<StoredValue>) -> Result<S
     for value in args {
         match value {
             StoredValue::Null => {}
-            StoredValue::Text(text) => result.push_str(&text),
-            other => result.push_str(&stored_value_to_string(&other)?),
+            StoredValue::Text(text) => append_checked(&mut result, &text)?,
+            other => append_checked(&mut result, &stored_value_to_string(&other)?)?,
         }
-        check_output_byte_size(result.len())?;
     }
     Ok(StoredValue::Text(result))
 }
@@ -31,10 +30,9 @@ pub(in super::super) fn eval_concat_ws_function(args: Vec<StoredValue>) -> Resul
             other => stored_value_to_string(&other)?,
         };
         if !first {
-            result.push_str(&separator);
+            append_checked(&mut result, &separator)?;
         }
-        result.push_str(&rendered);
-        check_output_byte_size(result.len())?;
+        append_checked(&mut result, &rendered)?;
         first = false;
     }
 
@@ -478,12 +476,16 @@ pub(in super::super) fn eval_initcap_function(
             for ch in text.chars() {
                 if ch.is_whitespace() || !ch.is_alphanumeric() {
                     capitalize_next = true;
-                    result.push(ch);
+                    push_char_checked(&mut result, ch)?;
                 } else if capitalize_next {
-                    result.extend(ch.to_uppercase());
+                    for mapped in ch.to_uppercase() {
+                        push_char_checked(&mut result, mapped)?;
+                    }
                     capitalize_next = false;
                 } else {
-                    result.extend(ch.to_lowercase());
+                    for mapped in ch.to_lowercase() {
+                        push_char_checked(&mut result, mapped)?;
+                    }
                 }
             }
             Ok(StoredValue::Text(result))
@@ -625,16 +627,16 @@ pub(in super::super) fn eval_translate_function(
 
     let from_chars: Vec<char> = from.chars().collect();
     let to_chars: Vec<char> = to.chars().collect();
-    let result: String = text
-        .chars()
-        .filter_map(|ch| {
-            if let Some(position) = from_chars.iter().position(|candidate| *candidate == ch) {
-                to_chars.get(position).copied()
-            } else {
-                Some(ch)
+    let mut result = String::new();
+    for ch in text.chars() {
+        if let Some(position) = from_chars.iter().position(|candidate| *candidate == ch) {
+            if let Some(replacement) = to_chars.get(position).copied() {
+                push_char_checked(&mut result, replacement)?;
             }
-        })
-        .collect();
+        } else {
+            push_char_checked(&mut result, ch)?;
+        }
+    }
     Ok(StoredValue::Text(result))
 }
 
@@ -660,7 +662,7 @@ pub(in super::super) fn eval_quote_ident_function(
             )));
         }
     };
-    Ok(StoredValue::Text(quote_ident_string(value)))
+    Ok(StoredValue::Text(quote_ident_string(value)?))
 }
 
 pub(in super::super) fn eval_quote_literal_function(
@@ -669,8 +671,8 @@ pub(in super::super) fn eval_quote_literal_function(
 ) -> Result<StoredValue> {
     let value = match args.as_slice() {
         [StoredValue::Null] => return Ok(StoredValue::Null),
-        [StoredValue::Text(text)] => quote_literal_string(text),
-        [other] => quote_literal_string(&stored_value_to_string(other)?),
+        [StoredValue::Text(text)] => quote_literal_string(text)?,
+        [other] => quote_literal_string(&stored_value_to_string(other)?)?,
         _ => {
             return Err(Error::Other(format!(
                 "DB9 function '{}' expects 1 arg, got {}",
@@ -688,8 +690,8 @@ pub(in super::super) fn eval_quote_nullable_function(
 ) -> Result<StoredValue> {
     let value = match args.as_slice() {
         [] | [StoredValue::Null] => "NULL".to_owned(),
-        [StoredValue::Text(text)] => quote_literal_string(text),
-        [other] => quote_literal_string(&stored_value_to_string(other)?),
+        [StoredValue::Text(text)] => quote_literal_string(text)?,
+        [other] => quote_literal_string(&stored_value_to_string(other)?)?,
         _ => {
             return Err(Error::Other(format!(
                 "DB9 function '{}' expects 1 arg, got {}",
@@ -984,7 +986,7 @@ pub(in super::super) fn eval_format_function(args: Vec<StoredValue>) -> Result<S
 
     while idx < chars.len() {
         if chars[idx] != '%' {
-            out.push(chars[idx]);
+            push_char_checked(&mut out, chars[idx])?;
             idx += 1;
             continue;
         }
@@ -996,7 +998,7 @@ pub(in super::super) fn eval_format_function(args: Vec<StoredValue>) -> Result<S
             ));
         }
         if chars[idx] == '%' {
-            out.push('%');
+            push_char_checked(&mut out, '%')?;
             idx += 1;
             continue;
         }
@@ -1153,7 +1155,7 @@ pub(in super::super) fn eval_format_function(args: Vec<StoredValue>) -> Result<S
             check_output_byte_size(out.len().saturating_add(rendered.len()))?;
         }
 
-        out.push_str(&rendered);
+        push_str_checked(&mut out, &rendered)?;
     }
 
     Ok(StoredValue::Text(out))
@@ -1377,6 +1379,39 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("requested length too large"));
+        let err = eval_concat_function(vec![
+            StoredValue::Text("a".repeat(MAX_STRING_OUTPUT_BYTES)),
+            StoredValue::Text("a".into()),
+        ])
+        .unwrap_err();
+        assert!(err.to_string().contains("requested length too large"));
+        let err = eval_concat_ws_function(vec![
+            StoredValue::Text(",".into()),
+            StoredValue::Text("a".repeat(MAX_STRING_OUTPUT_BYTES)),
+            StoredValue::Text("a".into()),
+        ])
+        .unwrap_err();
+        assert!(err.to_string().contains("requested length too large"));
+        let four_byte_char = char::from_u32(0x10ffff).unwrap().to_string();
+        let err = eval_translate_function(
+            "translate",
+            vec![
+                StoredValue::Text("a".repeat(MAX_STRING_OUTPUT_BYTES / 4 + 1)),
+                StoredValue::Text("a".into()),
+                StoredValue::Text(four_byte_char),
+            ],
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("requested length too large"));
+        let expanding_lowercase = char::from_u32(0x0130).unwrap().to_string();
+        let err = eval_initcap_function(
+            "initcap",
+            vec![StoredValue::Text(
+                expanding_lowercase.repeat(MAX_STRING_OUTPUT_BYTES / 3 + 2),
+            )],
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("requested length too large"));
         let err = eval_overlay_function(
             "overlay",
             vec![
@@ -1412,6 +1447,45 @@ mod tests {
             .unwrap(),
             StoredValue::Text(r"E'a\\b'".to_owned())
         );
+        let too_many_identifier_quotes = "\"".repeat(MAX_STRING_OUTPUT_BYTES / 2);
+        let err = eval_quote_ident_function(
+            "quote_ident",
+            vec![StoredValue::Text(too_many_identifier_quotes.clone())],
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("requested length too large"));
+        let err = eval_format_function(vec![
+            StoredValue::Text("%I".into()),
+            StoredValue::Text(too_many_identifier_quotes),
+        ])
+        .unwrap_err();
+        assert!(err.to_string().contains("requested length too large"));
+        let err = eval_quote_ident_function(
+            "quote_ident",
+            vec![StoredValue::Text("a".repeat(MAX_STRING_OUTPUT_BYTES + 1))],
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("requested length too large"));
+
+        let too_many_literal_quotes = "'".repeat(MAX_STRING_OUTPUT_BYTES / 2);
+        let err = eval_quote_literal_function(
+            "quote_literal",
+            vec![StoredValue::Text(too_many_literal_quotes.clone())],
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("requested length too large"));
+        let err = eval_quote_nullable_function(
+            "quote_nullable",
+            vec![StoredValue::Text(too_many_literal_quotes.clone())],
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("requested length too large"));
+        let err = eval_format_function(vec![
+            StoredValue::Text("%L".into()),
+            StoredValue::Text(too_many_literal_quotes),
+        ])
+        .unwrap_err();
+        assert!(err.to_string().contains("requested length too large"));
         assert_eq!(
             eval_substring_function(
                 "substring",
