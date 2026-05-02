@@ -1,3 +1,8 @@
+use std::{collections::BTreeMap, str::FromStr};
+
+use bigdecimal::BigDecimal;
+use serde_json::value::RawValue;
+
 use super::super::*;
 
 pub(in super::super) fn stored_value_to_json(value: &StoredValue) -> serde_json::Value {
@@ -307,34 +312,6 @@ pub(in super::super) fn write_jsonb_pretty_pg(
     }
 }
 
-pub(in super::super) fn jsonb_contains(
-    container: &serde_json::Value,
-    containee: &serde_json::Value,
-) -> bool {
-    match (container, containee) {
-        (serde_json::Value::Object(container_obj), serde_json::Value::Object(containee_obj)) => {
-            containee_obj.iter().all(|(key, containee_value)| {
-                container_obj
-                    .get(key)
-                    .is_some_and(|container_value| jsonb_contains(container_value, containee_value))
-            })
-        }
-        (serde_json::Value::Array(container_arr), serde_json::Value::Array(containee_arr)) => {
-            containee_arr.iter().all(|containee_elem| {
-                container_arr
-                    .iter()
-                    .any(|container_elem| jsonb_contains(container_elem, containee_elem))
-            })
-        }
-        (serde_json::Value::Array(container_arr), containee) if !containee.is_object() => {
-            container_arr
-                .iter()
-                .any(|container_elem| jsonb_contains(container_elem, containee))
-        }
-        _ => jsonb_scalar_eq(container, containee),
-    }
-}
-
 pub(in super::super) fn jsonb_exists(json: &serde_json::Value, key: &str) -> bool {
     match json {
         serde_json::Value::Object(values) => values.contains_key(key),
@@ -375,109 +352,125 @@ where
     }
 }
 
-pub(in super::super) fn jsonb_scalar_eq(
-    left: &serde_json::Value,
-    right: &serde_json::Value,
-) -> bool {
-    match (left, right) {
-        (serde_json::Value::Number(left), serde_json::Value::Number(right)) => {
-            json_number_eq(left, right)
+pub(in super::super) fn jsonb_values_equal(left: &str, right: &str) -> Result<bool> {
+    let left = parse_jsonb_comparable_value(left)?;
+    let right = parse_jsonb_comparable_value(right)?;
+    Ok(jsonb_comparable_eq(&left, &right))
+}
+
+enum JsonbComparableValue {
+    Null,
+    Bool(bool),
+    Number(String),
+    String(String),
+    Array(Vec<JsonbComparableValue>),
+    Object(BTreeMap<String, JsonbComparableValue>),
+}
+
+fn parse_jsonb_comparable_value(raw: &str) -> Result<JsonbComparableValue> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(Error::Other("Invalid JSONB value: empty input".to_owned()));
+    }
+
+    match trimmed.as_bytes()[0] {
+        b'n' if trimmed == "null" => Ok(JsonbComparableValue::Null),
+        b't' if trimmed == "true" => Ok(JsonbComparableValue::Bool(true)),
+        b'f' if trimmed == "false" => Ok(JsonbComparableValue::Bool(false)),
+        b'"' => {
+            let value = serde_json::from_str(trimmed)
+                .map_err(|err| Error::Other(format!("Invalid JSONB value: {err}")))?;
+            Ok(JsonbComparableValue::String(value))
         }
-        _ => left == right,
+        b'[' => {
+            let values = serde_json::from_str::<Vec<Box<RawValue>>>(trimmed)
+                .map_err(|err| Error::Other(format!("Invalid JSONB value: {err}")))?;
+            values
+                .into_iter()
+                .map(|value| parse_jsonb_comparable_value(value.get()))
+                .collect::<Result<Vec<_>>>()
+                .map(JsonbComparableValue::Array)
+        }
+        b'{' => {
+            let values = serde_json::from_str::<BTreeMap<String, Box<RawValue>>>(trimmed)
+                .map_err(|err| Error::Other(format!("Invalid JSONB value: {err}")))?;
+            values
+                .into_iter()
+                .map(|(key, value)| Ok((key, parse_jsonb_comparable_value(value.get())?)))
+                .collect::<Result<BTreeMap<_, _>>>()
+                .map(JsonbComparableValue::Object)
+        }
+        b'-' | b'0'..=b'9' => {
+            let _: serde_json::Number = serde_json::from_str(trimmed)
+                .map_err(|err| Error::Other(format!("Invalid JSONB value: {err}")))?;
+            Ok(JsonbComparableValue::Number(trimmed.to_owned()))
+        }
+        _ => Err(Error::Other(format!("Invalid JSONB value: {trimmed}"))),
     }
 }
 
-pub(in super::super) fn jsonb_values_equal(left: &str, right: &str) -> Result<bool> {
-    let left = serde_json::from_str::<serde_json::Value>(left)
-        .map_err(|err| Error::Other(format!("Invalid JSONB value: {err}")))?;
-    let right = serde_json::from_str::<serde_json::Value>(right)
-        .map_err(|err| Error::Other(format!("Invalid JSONB value: {err}")))?;
-    Ok(jsonb_value_eq(&left, &right))
-}
-
-fn jsonb_value_eq(left: &serde_json::Value, right: &serde_json::Value) -> bool {
+fn jsonb_comparable_eq(left: &JsonbComparableValue, right: &JsonbComparableValue) -> bool {
     match (left, right) {
-        (serde_json::Value::Number(left), serde_json::Value::Number(right)) => {
-            json_number_eq(left, right)
+        (JsonbComparableValue::Null, JsonbComparableValue::Null) => true,
+        (JsonbComparableValue::Bool(left), JsonbComparableValue::Bool(right)) => left == right,
+        (JsonbComparableValue::Number(left), JsonbComparableValue::Number(right)) => {
+            json_number_text_eq(left, right)
         }
-        (serde_json::Value::Array(left), serde_json::Value::Array(right)) => {
+        (JsonbComparableValue::String(left), JsonbComparableValue::String(right)) => left == right,
+        (JsonbComparableValue::Array(left), JsonbComparableValue::Array(right)) => {
             left.len() == right.len()
                 && left
                     .iter()
                     .zip(right.iter())
-                    .all(|(left, right)| jsonb_value_eq(left, right))
+                    .all(|(left, right)| jsonb_comparable_eq(left, right))
         }
-        (serde_json::Value::Object(left), serde_json::Value::Object(right)) => {
+        (JsonbComparableValue::Object(left), JsonbComparableValue::Object(right)) => {
             left.len() == right.len()
-                && left.iter().all(|(key, left_value)| {
+                && left.iter().all(|(key, left)| {
                     right
                         .get(key)
-                        .is_some_and(|right_value| jsonb_value_eq(left_value, right_value))
+                        .is_some_and(|right| jsonb_comparable_eq(left, right))
                 })
         }
-        _ => left == right,
+        _ => false,
     }
 }
 
-pub(in super::super) fn json_number_eq(
-    left: &serde_json::Number,
-    right: &serde_json::Number,
+fn jsonb_comparable_contains(
+    container: &JsonbComparableValue,
+    containee: &JsonbComparableValue,
 ) -> bool {
-    if let (Some(left), Some(right)) = (left.as_i64(), right.as_i64()) {
-        return left == right;
+    match (container, containee) {
+        (JsonbComparableValue::Object(container), JsonbComparableValue::Object(containee)) => {
+            containee.iter().all(|(key, containee_value)| {
+                container.get(key).is_some_and(|container_value| {
+                    jsonb_comparable_contains(container_value, containee_value)
+                })
+            })
+        }
+        (JsonbComparableValue::Array(container), JsonbComparableValue::Array(containee)) => {
+            containee.iter().all(|containee_elem| {
+                container
+                    .iter()
+                    .any(|container_elem| jsonb_comparable_contains(container_elem, containee_elem))
+            })
+        }
+        (JsonbComparableValue::Array(container), containee)
+            if !matches!(containee, JsonbComparableValue::Object(_)) =>
+        {
+            container
+                .iter()
+                .any(|container_elem| jsonb_comparable_contains(container_elem, containee))
+        }
+        _ => jsonb_comparable_eq(container, containee),
     }
-    if let (Some(left), Some(right)) = (left.as_u64(), right.as_u64()) {
-        return left == right;
-    }
-    if let (Some(left), Some(right)) = (left.as_i64(), right.as_u64()) {
-        return left >= 0 && (left as u64) == right;
-    }
-    if let (Some(left), Some(right)) = (left.as_u64(), right.as_i64()) {
-        return right >= 0 && left == (right as u64);
-    }
-
-    let (Some(left_f64), Some(right_f64)) = (left.as_f64(), right.as_f64()) else {
-        return false;
-    };
-
-    if let Some(value) = left.as_i64() {
-        return json_float_equals_i64(right_f64, value);
-    }
-    if let Some(value) = right.as_i64() {
-        return json_float_equals_i64(left_f64, value);
-    }
-    if let Some(value) = left.as_u64() {
-        return json_float_equals_u64(right_f64, value);
-    }
-    if let Some(value) = right.as_u64() {
-        return json_float_equals_u64(left_f64, value);
-    }
-
-    left_f64 == right_f64
 }
 
-pub(in super::super) fn json_float_equals_i64(value: f64, int_value: i64) -> bool {
-    const MAX_EXACT_F64_INT: i64 = 1_i64 << 53;
-
-    if !value.is_finite() || value.fract() != 0.0 {
-        return false;
+fn json_number_text_eq(left: &str, right: &str) -> bool {
+    match (BigDecimal::from_str(left), BigDecimal::from_str(right)) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => false,
     }
-    if !(-MAX_EXACT_F64_INT..=MAX_EXACT_F64_INT).contains(&int_value) {
-        return false;
-    }
-    (value as i64) == int_value
-}
-
-pub(in super::super) fn json_float_equals_u64(value: f64, int_value: u64) -> bool {
-    const MAX_EXACT_F64_INT: u64 = 1_u64 << 53;
-
-    if !value.is_finite() || value.fract() != 0.0 {
-        return false;
-    }
-    if value < 0.0 || int_value > MAX_EXACT_F64_INT {
-        return false;
-    }
-    (value as u64) == int_value
 }
 
 pub(in super::super) fn parse_pg_text_array_literal(value: &str) -> Result<Vec<Option<String>>> {
@@ -830,33 +823,30 @@ pub(in super::super) fn eval_json_contains_function(
         return Ok(StoredValue::Boolean(true));
     }
 
-    let parse_json = |value: StoredValue| -> Result<serde_json::Value> {
-        let raw = match value {
+    let parse_json = |value: StoredValue| -> Result<JsonbComparableValue> {
+        match value {
             StoredValue::Text(value) | StoredValue::Json(value) | StoredValue::Jsonb(value) => {
-                value
+                parse_jsonb_comparable_value(&value).map_err(|err| {
+                    Error::Other(format!(
+                        "DB9 function '{}' received invalid JSON input: {err}",
+                        function_name
+                    ))
+                })
             }
-            other => {
-                return Err(Error::Other(format!(
-                    "DB9 function '{}' requires json/jsonb input, got {}",
-                    function_name,
-                    other.kind_name()
-                )));
-            }
-        };
-        serde_json::from_str(&raw).map_err(|err| {
-            Error::Other(format!(
-                "DB9 function '{}' received invalid JSON input: {err}",
-                function_name
-            ))
-        })
+            other => Err(Error::Other(format!(
+                "DB9 function '{}' requires json/jsonb input, got {}",
+                function_name,
+                other.kind_name()
+            ))),
+        }
     };
 
     let left_json = parse_json(left)?;
     let right_json = parse_json(right)?;
     let result = if contained_by {
-        jsonb_contains(&right_json, &left_json)
+        jsonb_comparable_contains(&right_json, &left_json)
     } else {
-        jsonb_contains(&left_json, &right_json)
+        jsonb_comparable_contains(&left_json, &right_json)
     };
     Ok(StoredValue::Boolean(result))
 }

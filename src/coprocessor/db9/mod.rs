@@ -2759,6 +2759,18 @@ fn json_internal_operators_match_pg_text_outputs() {
     );
     assert_eq!(
         eval_json_contains_function(
+            "__db9_json_contains",
+            vec![
+                StoredValue::Jsonb("[18446744073709551616]".to_owned()),
+                StoredValue::Jsonb("18446744073709551617".to_owned()),
+            ],
+            false,
+        )
+        .unwrap(),
+        StoredValue::Boolean(false)
+    );
+    assert_eq!(
+        eval_json_contains_function(
             "__db9_json_contained_by",
             vec![
                 StoredValue::Jsonb("1".to_owned()),
@@ -3423,6 +3435,30 @@ fn jsonb_equality_uses_pg_semantics_for_object_order_and_numbers() {
         )
         .unwrap(),
         Some(false)
+    );
+    assert_eq!(
+        values_equal(
+            &StoredValue::Jsonb("18446744073709551616".to_owned()),
+            &StoredValue::Jsonb("18446744073709551617".to_owned()),
+        )
+        .unwrap(),
+        Some(false)
+    );
+    assert_eq!(
+        values_equal(
+            &StoredValue::Jsonb("9007199254740992.0000000000000000001".to_owned()),
+            &StoredValue::Jsonb("9007199254740992.0000000000000000002".to_owned()),
+        )
+        .unwrap(),
+        Some(false)
+    );
+    assert_eq!(
+        values_equal(
+            &StoredValue::Jsonb(r#"{"a":[1.0,{"b":2}]}"#.to_owned()),
+            &StoredValue::Jsonb(r#"{"a":[1,{"b":2.0}]}"#.to_owned()),
+        )
+        .unwrap(),
+        Some(true)
     );
 }
 
