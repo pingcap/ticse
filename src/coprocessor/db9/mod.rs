@@ -106,9 +106,6 @@ fn db9_unpaired_function_name(function_name: &str) -> bool {
             | "regexp_match"
             | "regexp_matches"
             | "regexp_split_to_array"
-            | "extract"
-            | "date_trunc"
-            | "to_char"
             | "json_array_length"
             | "jsonb_array_length"
             | "json_typeof"
@@ -167,7 +164,7 @@ fn db9_expr_text_constant(expr: &Db9Expr) -> Result<Option<String>> {
         StoredValue::Text(value) => Ok(Some(value)),
         StoredValue::Null => Ok(None),
         other => Err(Error::Other(format!(
-            "DB9 regex option expected TEXT constant, got {}",
+            "DB9 expression expected TEXT constant, got {}",
             other.kind_name()
         ))),
     }
@@ -241,7 +238,11 @@ fn validate_db9_function_signature_surface(
     func_call: &Db9FuncCallExpr,
 ) -> Result<()> {
     match function_name {
-        "date_part" => validate_db9_date_part_request_surface(return_type, func_call),
+        "date_part" | "extract" => {
+            validate_db9_date_part_request_surface(function_name, return_type, func_call)
+        }
+        "date_trunc" => validate_db9_date_trunc_request_surface(return_type, func_call),
+        "to_char" => validate_db9_to_char_request_surface(return_type, func_call),
         "mod" => validate_db9_mod_request_surface(return_type, func_call),
         _ => Ok(()),
     }
@@ -252,47 +253,192 @@ fn db9_expr_type_kind(expr: &Db9Expr) -> Db9TypeKind {
 }
 
 fn validate_db9_date_part_request_surface(
+    function_name: &str,
     return_type: &Db9Type,
     func_call: &Db9FuncCallExpr,
 ) -> Result<()> {
     if return_type.get_kind() != Db9TypeKind::Db9TypeKindFloat64 {
         return Err(Error::Other(format!(
-            "DB9 function 'date_part' return type {:?} does not match Db9TypeKindFloat64",
+            "DB9 function '{}' return type {:?} does not match Db9TypeKindFloat64",
+            function_name,
             return_type.get_kind()
         )));
     }
     let args = func_call.get_args();
     if args.len() != 2 {
         return Err(Error::Other(format!(
-            "DB9 function 'date_part' is not supported by this codec surface for {} arguments",
+            "DB9 function '{}' is not supported by this codec surface for {} arguments",
+            function_name,
+            args.len(),
+        )));
+    }
+    let Some(field) = db9_expr_text_constant(&args[0])? else {
+        return Err(Error::Other(format!(
+            "DB9 function '{}' requires a constant TEXT field for this codec surface",
+            function_name
+        )));
+    };
+    let field = field.trim().to_ascii_lowercase();
+    let source_kind = db9_expr_type_kind(&args[1]);
+    let field_supported = match (function_name, source_kind) {
+        ("extract", Db9TypeKind::Db9TypeKindTimestamp) => db9_temporal_date_part_field(&field),
+        ("date_part", Db9TypeKind::Db9TypeKindTimestamp) => db9_temporal_date_part_field(&field),
+        ("date_part", Db9TypeKind::Db9TypeKindInterval) => db9_interval_date_part_field(&field),
+        _ => {
+            return Err(Error::Other(format!(
+                "DB9 function '{}' does not support {:?} input on this codec surface",
+                function_name, source_kind
+            )));
+        }
+    };
+    if !field_supported {
+        return Err(Error::Other(format!(
+            "DB9 function '{}' field '{}' is not supported by this codec surface",
+            function_name, field
+        )));
+    }
+    Ok(())
+}
+
+fn db9_interval_date_part_field(field: &str) -> bool {
+    matches!(
+        field,
+        "year" | "month" | "day" | "hour" | "minute" | "second" | "epoch"
+    )
+}
+
+fn db9_temporal_date_part_field(field: &str) -> bool {
+    matches!(
+        field,
+        "year"
+            | "month"
+            | "day"
+            | "hour"
+            | "minute"
+            | "second"
+            | "dow"
+            | "doy"
+            | "week"
+            | "quarter"
+            | "epoch"
+    )
+}
+
+fn validate_db9_date_trunc_request_surface(
+    return_type: &Db9Type,
+    func_call: &Db9FuncCallExpr,
+) -> Result<()> {
+    if return_type.get_kind() != Db9TypeKind::Db9TypeKindTimestamp {
+        return Err(Error::Other(format!(
+            "DB9 function 'date_trunc' return type {:?} does not match Db9TypeKindTimestamp",
+            return_type.get_kind()
+        )));
+    }
+    let args = func_call.get_args();
+    if args.len() != 2 {
+        return Err(Error::Other(format!(
+            "DB9 function 'date_trunc' is not supported by this codec surface for {} arguments",
             args.len()
         )));
     }
     let Some(field) = db9_expr_text_constant(&args[0])? else {
         return Err(Error::Other(
-            "DB9 function 'date_part' requires a constant TEXT field for this codec surface"
+            "DB9 function 'date_trunc' requires a constant TEXT field for this codec surface"
                 .to_owned(),
         ));
     };
+    let field = field.trim().to_ascii_lowercase();
     if !matches!(
-        field.trim().to_ascii_lowercase().as_str(),
-        "year" | "month" | "day" | "hour" | "minute" | "second" | "epoch"
+        field.as_str(),
+        "year" | "month" | "day" | "hour" | "minute" | "second"
     ) {
         return Err(Error::Other(format!(
-            "DB9 function 'date_part' field '{}' is not supported by this codec surface",
+            "DB9 function 'date_trunc' field '{}' is not supported by this codec surface",
             field
         )));
     }
-    if !matches!(
-        db9_expr_type_kind(&args[1]),
-        Db9TypeKind::Db9TypeKindInterval
-    ) {
-        return Err(Error::Other(
-            "DB9 function 'date_part' only supports INTERVAL input on this codec surface"
-                .to_owned(),
-        ));
+    let source_kind = db9_expr_type_kind(&args[1]);
+    if source_kind != Db9TypeKind::Db9TypeKindTimestamp {
+        return Err(Error::Other(format!(
+            "DB9 function 'date_trunc' does not support {:?} input on this codec surface",
+            source_kind
+        )));
     }
     Ok(())
+}
+
+fn validate_db9_to_char_request_surface(
+    return_type: &Db9Type,
+    func_call: &Db9FuncCallExpr,
+) -> Result<()> {
+    if return_type.get_kind() != Db9TypeKind::Db9TypeKindText {
+        return Err(Error::Other(format!(
+            "DB9 function 'to_char' return type {:?} does not match Db9TypeKindText",
+            return_type.get_kind()
+        )));
+    }
+    let args = func_call.get_args();
+    if args.len() != 2 {
+        return Err(Error::Other(format!(
+            "DB9 function 'to_char' is not supported by this codec surface for {} arguments",
+            args.len()
+        )));
+    }
+    let source_kind = db9_expr_type_kind(&args[0]);
+    if source_kind != Db9TypeKind::Db9TypeKindTimestamp {
+        return Err(Error::Other(format!(
+            "DB9 function 'to_char' does not support {:?} input on this codec surface",
+            source_kind
+        )));
+    }
+    let Some(pattern) = db9_expr_text_constant(&args[1])? else {
+        return Err(Error::Other(
+            "DB9 function 'to_char' requires a constant TEXT pattern for this codec surface"
+                .to_owned(),
+        ));
+    };
+    if !db9_to_char_pattern_supported(&pattern) {
+        return Err(Error::Other(format!(
+            "DB9 function 'to_char' pattern '{}' is not supported by this codec surface",
+            pattern
+        )));
+    }
+    Ok(())
+}
+
+fn db9_to_char_pattern_supported(pattern: &str) -> bool {
+    const TOKENS: [&str; 6] = ["HH24", "YYYY", "MM", "DD", "MI", "SS"];
+    let mut i = 0;
+    let mut in_quotes = false;
+    while i < pattern.len() {
+        let rest = &pattern[i..];
+        if rest.starts_with('"') {
+            in_quotes = !in_quotes;
+            i += 1;
+            continue;
+        }
+        if in_quotes {
+            let ch = rest.chars().next().expect("non-empty pattern suffix");
+            i += ch.len_utf8();
+            continue;
+        }
+        if let Some(token) = TOKENS.iter().find(|token| rest.starts_with(**token)) {
+            i += token.len();
+            continue;
+        }
+        let ch = rest.chars().next().expect("non-empty pattern suffix");
+        if ch.is_ascii_whitespace()
+            || matches!(
+                ch,
+                '-' | '/' | ':' | '.' | ',' | '_' | '(' | ')' | '[' | ']' | '+' | 'T'
+            )
+        {
+            i += ch.len_utf8();
+            continue;
+        }
+        return false;
+    }
+    !in_quotes
 }
 
 fn validate_db9_mod_request_surface(
@@ -2030,9 +2176,6 @@ fn request_surface_rejects_unpaired_functions_and_operators() {
         ("regexp_match", Db9TypeKind::Db9TypeKindArray),
         ("regexp_matches", Db9TypeKind::Db9TypeKindArray),
         ("regexp_split_to_array", Db9TypeKind::Db9TypeKindArray),
-        ("extract", Db9TypeKind::Db9TypeKindFloat64),
-        ("date_trunc", Db9TypeKind::Db9TypeKindTimestamp),
-        ("to_char", Db9TypeKind::Db9TypeKindText),
     ] {
         let request =
             test_db9_projection_request(test_db9_func_expr(function_name, return_kind, vec![]));
@@ -2125,26 +2268,50 @@ fn request_surface_rejects_aggregate_requests() {
 
 #[cfg(test)]
 #[test]
-fn request_surface_rejects_unsupported_temporal_signatures() {
-    for timestamp_kind in [
-        Db9TypeKind::Db9TypeKindTimestamp,
-        Db9TypeKind::Db9TypeKindTimestamptz,
-    ] {
-        let request = test_db9_projection_request(test_db9_func_expr(
+fn request_surface_validates_temporal_pushdown_contract() {
+    for request in [
+        test_db9_projection_request(test_db9_func_expr(
+            "extract",
+            Db9TypeKind::Db9TypeKindFloat64,
+            vec![
+                test_db9_text_const_expr("year"),
+                test_db9_column_expr(0, Db9TypeKind::Db9TypeKindTimestamp),
+            ],
+        )),
+        test_db9_projection_request(test_db9_func_expr(
+            "date_part",
+            Db9TypeKind::Db9TypeKindFloat64,
+            vec![
+                test_db9_text_const_expr("dow"),
+                test_db9_column_expr(0, Db9TypeKind::Db9TypeKindTimestamp),
+            ],
+        )),
+        test_db9_projection_request(test_db9_func_expr(
             "date_part",
             Db9TypeKind::Db9TypeKindFloat64,
             vec![
                 test_db9_text_const_expr("epoch"),
-                test_db9_column_expr(0, timestamp_kind),
+                test_db9_column_expr(0, Db9TypeKind::Db9TypeKindInterval),
             ],
-        ));
-        let err = validate_db9_request_expression_surface(&request).unwrap_err();
-        assert!(
-            err.to_string().contains("only supports INTERVAL input"),
-            "unexpected error for {:?}: {}",
-            timestamp_kind,
-            err
-        );
+        )),
+        test_db9_projection_request(test_db9_func_expr(
+            "date_trunc",
+            Db9TypeKind::Db9TypeKindTimestamp,
+            vec![
+                test_db9_text_const_expr("hour"),
+                test_db9_column_expr(0, Db9TypeKind::Db9TypeKindTimestamp),
+            ],
+        )),
+        test_db9_projection_request(test_db9_func_expr(
+            "to_char",
+            Db9TypeKind::Db9TypeKindText,
+            vec![
+                test_db9_column_expr(0, Db9TypeKind::Db9TypeKindTimestamp),
+                test_db9_text_const_expr("YYYY-MM-DD HH24:MI:SS"),
+            ],
+        )),
+    ] {
+        validate_db9_request_expression_surface(&request).unwrap();
     }
 
     let bad_return = test_db9_projection_request(test_db9_func_expr(
@@ -2162,15 +2329,95 @@ fn request_surface_rejects_unsupported_temporal_signatures() {
         err
     );
 
-    let interval_request = test_db9_projection_request(test_db9_func_expr(
+    let timestamptz_date_part = test_db9_projection_request(test_db9_func_expr(
         "date_part",
+        Db9TypeKind::Db9TypeKindFloat64,
+        vec![
+            test_db9_text_const_expr("epoch"),
+            test_db9_column_expr(0, Db9TypeKind::Db9TypeKindTimestamptz),
+        ],
+    ));
+    let err = validate_db9_request_expression_surface(&timestamptz_date_part).unwrap_err();
+    assert!(
+        err.to_string().contains("does not support"),
+        "unexpected error: {}",
+        err
+    );
+
+    let unsupported_extract_interval = test_db9_projection_request(test_db9_func_expr(
+        "extract",
         Db9TypeKind::Db9TypeKindFloat64,
         vec![
             test_db9_text_const_expr("epoch"),
             test_db9_column_expr(0, Db9TypeKind::Db9TypeKindInterval),
         ],
     ));
-    validate_db9_request_expression_surface(&interval_request).unwrap();
+    let err = validate_db9_request_expression_surface(&unsupported_extract_interval).unwrap_err();
+    assert!(
+        err.to_string().contains("does not support"),
+        "unexpected error: {}",
+        err
+    );
+
+    let unsupported_date_part_field = test_db9_projection_request(test_db9_func_expr(
+        "date_part",
+        Db9TypeKind::Db9TypeKindFloat64,
+        vec![
+            test_db9_text_const_expr("timezone"),
+            test_db9_column_expr(0, Db9TypeKind::Db9TypeKindTimestamp),
+        ],
+    ));
+    let err = validate_db9_request_expression_surface(&unsupported_date_part_field).unwrap_err();
+    assert!(
+        err.to_string().contains("field 'timezone'"),
+        "unexpected error: {}",
+        err
+    );
+
+    let unsupported_date_trunc_field = test_db9_projection_request(test_db9_func_expr(
+        "date_trunc",
+        Db9TypeKind::Db9TypeKindTimestamp,
+        vec![
+            test_db9_text_const_expr("week"),
+            test_db9_column_expr(0, Db9TypeKind::Db9TypeKindTimestamp),
+        ],
+    ));
+    let err = validate_db9_request_expression_surface(&unsupported_date_trunc_field).unwrap_err();
+    assert!(
+        err.to_string().contains("field 'week'"),
+        "unexpected error: {}",
+        err
+    );
+
+    let unsupported_to_char_pattern = test_db9_projection_request(test_db9_func_expr(
+        "to_char",
+        Db9TypeKind::Db9TypeKindText,
+        vec![
+            test_db9_column_expr(0, Db9TypeKind::Db9TypeKindTimestamp),
+            test_db9_text_const_expr("YYYY Mon DD"),
+        ],
+    ));
+    let err = validate_db9_request_expression_surface(&unsupported_to_char_pattern).unwrap_err();
+    assert!(
+        err.to_string().contains("pattern"),
+        "unexpected error: {}",
+        err
+    );
+
+    let unsupported_to_char_source = test_db9_projection_request(test_db9_func_expr(
+        "to_char",
+        Db9TypeKind::Db9TypeKindText,
+        vec![
+            test_db9_column_expr(0, Db9TypeKind::Db9TypeKindDate),
+            test_db9_text_const_expr("YYYY-MM-DD"),
+        ],
+    ));
+    let err = validate_db9_request_expression_surface(&unsupported_to_char_source).unwrap_err();
+    assert!(
+        err.to_string().contains("does not support"),
+        "unexpected error: {}",
+        err
+    );
 }
 
 #[cfg(test)]
