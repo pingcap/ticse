@@ -512,6 +512,7 @@ pub(in super::super) fn eval_mod_function(
     let right = iter.next().unwrap();
 
     match (left, right) {
+        (StoredValue::Null, _) | (_, StoredValue::Null) => Ok(StoredValue::Null),
         (StoredValue::Int32(_), StoredValue::Int32(0))
         | (StoredValue::Int64(_), StoredValue::Int64(0)) => {
             Err(Error::Other("division by zero".to_owned()))
@@ -527,7 +528,12 @@ pub(in super::super) fn eval_mod_function(
         (StoredValue::Float64(left), StoredValue::Float64(right)) => {
             Ok(StoredValue::Float64(left % right))
         }
-        _ => Ok(StoredValue::Null),
+        (left, right) => Err(Error::Other(format!(
+            "DB9 function '{}' does not support {} and {}",
+            function_name,
+            left.kind_name(),
+            right.kind_name()
+        ))),
     }
 }
 
