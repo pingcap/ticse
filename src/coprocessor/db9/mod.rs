@@ -534,7 +534,7 @@ fn db9_function_signature_supported_by_surface(
         "sign" => {
             args.len() == 1
                 && db9_numeric_type_supported(args[0].get_return_type())
-                && db9_type_compatible(args[0].get_return_type(), return_type)
+                && db9_sign_return_type_supported(args[0].get_return_type(), return_type)
         }
         "pi" => args.is_empty() && return_type.get_kind() == Db9TypeKind::Db9TypeKindFloat64,
         "width_bucket" => {
@@ -801,6 +801,20 @@ fn db9_primitive_numeric_type_supported(data_type: &Db9Type) -> bool {
 fn db9_numeric_type_supported(data_type: &Db9Type) -> bool {
     db9_primitive_numeric_type_supported(data_type)
         || data_type.get_kind() == Db9TypeKind::Db9TypeKindNumeric
+}
+
+fn db9_sign_return_type_supported(input_type: &Db9Type, return_type: &Db9Type) -> bool {
+    match input_type.get_kind() {
+        Db9TypeKind::Db9TypeKindInt32
+        | Db9TypeKind::Db9TypeKindInt64
+        | Db9TypeKind::Db9TypeKindFloat64 => {
+            return_type.get_kind() == Db9TypeKind::Db9TypeKindFloat64
+        }
+        Db9TypeKind::Db9TypeKindNumeric => {
+            return_type.get_kind() == Db9TypeKind::Db9TypeKindNumeric
+        }
+        _ => false,
+    }
 }
 
 fn db9_round_precision_type_supported(data_type: &Db9Type) -> bool {
@@ -2969,6 +2983,11 @@ fn request_surface_rejects_malformed_supported_function_signatures() {
             Db9TypeKind::Db9TypeKindBoolean,
             vec![test_db9_column_expr(0, Db9TypeKind::Db9TypeKindInt64)],
         )),
+        test_db9_projection_request(test_db9_func_expr(
+            "sign",
+            Db9TypeKind::Db9TypeKindInt32,
+            vec![test_db9_column_expr(0, Db9TypeKind::Db9TypeKindInt32)],
+        )),
     ] {
         let err = validate_db9_request_expression_surface(&request).unwrap_err();
         assert!(
@@ -2977,6 +2996,24 @@ fn request_surface_rejects_malformed_supported_function_signatures() {
             err
         );
     }
+}
+
+#[cfg(test)]
+#[test]
+fn request_surface_validates_sign_pg_return_contract() {
+    let int_sign = test_db9_projection_request(test_db9_func_expr(
+        "sign",
+        Db9TypeKind::Db9TypeKindFloat64,
+        vec![test_db9_column_expr(0, Db9TypeKind::Db9TypeKindInt32)],
+    ));
+    validate_db9_request_expression_surface(&int_sign).unwrap();
+
+    let numeric_sign = test_db9_projection_request(test_db9_func_expr(
+        "sign",
+        Db9TypeKind::Db9TypeKindNumeric,
+        vec![test_db9_column_expr(0, Db9TypeKind::Db9TypeKindNumeric)],
+    ));
+    validate_db9_request_expression_surface(&numeric_sign).unwrap();
 }
 
 #[cfg(test)]
@@ -6136,11 +6173,11 @@ fn extended_math_functions_match_server_semantics() {
     assert!(numeric_mod.to_string().contains("does not support"));
     assert_eq!(
         eval_sign_function("sign", vec![StoredValue::Int32(-7)]).unwrap(),
-        StoredValue::Int32(-1)
+        StoredValue::Float64(-1.0)
     );
     assert_eq!(
         eval_sign_function("sign", vec![StoredValue::Int64(0)]).unwrap(),
-        StoredValue::Int64(0)
+        StoredValue::Float64(0.0)
     );
     assert_eq!(
         eval_sign_function("sign", vec![StoredValue::Float64(2.5)]).unwrap(),
