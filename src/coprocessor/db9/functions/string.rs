@@ -439,7 +439,22 @@ pub(in super::super) fn eval_replace_function(
     if from.is_empty() {
         return Ok(StoredValue::Text(text));
     }
-    Ok(StoredValue::Text(text.replace(&from, &to)))
+
+    let mut out = String::new();
+    let mut last_end = 0usize;
+    for (matched_start, _) in text.match_indices(&from) {
+        append_checked(&mut out, &text[last_end..matched_start])?;
+        append_checked(&mut out, &to)?;
+        last_end = matched_start + from.len();
+    }
+    append_checked(&mut out, &text[last_end..])?;
+    Ok(StoredValue::Text(out))
+}
+
+fn append_checked(out: &mut String, value: &str) -> Result<()> {
+    check_output_byte_size(out.len().saturating_add(value.len()))?;
+    out.push_str(value);
+    Ok(())
 }
 
 pub(in super::super) fn eval_reverse_function(
@@ -887,6 +902,11 @@ pub(in super::super) fn eval_overlay_function(
             "negative substring length not allowed".to_owned(),
         ));
     }
+    if matches!(count, Some(count) if count < 0) {
+        return Err(Error::Other(
+            "negative substring length not allowed".to_owned(),
+        ));
+    }
 
     match (base, placing) {
         (StoredValue::Null, _) | (_, StoredValue::Null) => Ok(StoredValue::Null),
@@ -895,32 +915,55 @@ pub(in super::super) fn eval_overlay_function(
             let count = count.unwrap_or(replacement_len);
             let prefix = substring_text_positional(&base, 1, Some(start.saturating_sub(1)));
             let suffix = substring_text_positional(&base, start.saturating_add(count), None);
-            let mut result = String::with_capacity(prefix.len() + placing.len() + suffix.len());
+            let output_len = prefix
+                .len()
+                .saturating_add(placing.len())
+                .saturating_add(suffix.len());
+            check_output_byte_size(output_len)?;
+            let mut result = String::with_capacity(output_len);
             result.push_str(&prefix);
             result.push_str(&placing);
             result.push_str(&suffix);
-            check_output_byte_size(result.len())?;
             Ok(StoredValue::Text(result))
         }
         (StoredValue::Bytes(base), StoredValue::Bytes(placing)) => Ok(StoredValue::Bytes(
-            overlay_bytes(base, &placing, start, count),
+            overlay_bytes(base, &placing, start, count)?,
         )),
         _ => Ok(StoredValue::Null),
     }
 }
 
-fn overlay_bytes(base: Vec<u8>, placing: &[u8], start: i64, count: Option<i64>) -> Vec<u8> {
+fn overlay_bytes(base: Vec<u8>, placing: &[u8], start: i64, count: Option<i64>) -> Result<Vec<u8>> {
     if start <= 0 {
-        return base;
+        return Ok(base);
     }
 
     let replacement_len = i64::try_from(placing.len()).unwrap_or(i64::MAX);
     let count = count.unwrap_or(replacement_len);
-    let mut prefix = substring_bytes_positional(base.clone(), 1, Some(start.saturating_sub(1)));
-    let suffix = substring_bytes_positional(base, start.saturating_add(count), None);
-    prefix.extend_from_slice(placing);
-    prefix.extend_from_slice(&suffix);
-    prefix
+    let prefix_len = usize::try_from(start.saturating_sub(1))
+        .unwrap_or(usize::MAX)
+        .min(base.len());
+    let suffix_start = start.saturating_add(count);
+    let suffix_idx = if suffix_start <= 1 {
+        0usize
+    } else {
+        usize::try_from(suffix_start.saturating_sub(1)).unwrap_or(usize::MAX)
+    };
+    let suffix = if suffix_idx >= base.len() {
+        &[][..]
+    } else {
+        &base[suffix_idx..]
+    };
+    let output_len = prefix_len
+        .saturating_add(placing.len())
+        .saturating_add(suffix.len());
+    check_output_byte_size(output_len)?;
+
+    let mut out = Vec::with_capacity(output_len);
+    out.extend_from_slice(&base[..prefix_len]);
+    out.extend_from_slice(placing);
+    out.extend_from_slice(suffix);
+    Ok(out)
 }
 
 pub(in super::super) fn eval_format_function(args: Vec<StoredValue>) -> Result<StoredValue> {
@@ -1172,18 +1215,19 @@ mod tests {
             .unwrap(),
             StoredValue::Text("ab".into())
         );
+        let overlay_negative_count_err = eval_overlay_function(
+            "overlay",
+            vec![
+                StoredValue::Text("abcdef".into()),
+                StoredValue::Text("Z".into()),
+                StoredValue::Int32(2),
+                StoredValue::Int32(-1),
+            ],
+        )
+        .unwrap_err();
         assert_eq!(
-            eval_overlay_function(
-                "overlay",
-                vec![
-                    StoredValue::Text("abcdef".into()),
-                    StoredValue::Text("Z".into()),
-                    StoredValue::Int32(2),
-                    StoredValue::Int32(-1),
-                ],
-            )
-            .unwrap(),
-            StoredValue::Text("aZabcdef".into())
+            overlay_negative_count_err.to_string(),
+            "negative substring length not allowed"
         );
         assert_eq!(
             eval_replace_function(
@@ -1322,6 +1366,28 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("requested length too large"));
+        let too_large = "a".repeat(MAX_STRING_OUTPUT_BYTES + 1);
+        let err = eval_replace_function(
+            "replace",
+            vec![
+                StoredValue::Text(too_large),
+                StoredValue::Text("z".into()),
+                StoredValue::Text("zz".into()),
+            ],
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("requested length too large"));
+        let err = eval_overlay_function(
+            "overlay",
+            vec![
+                StoredValue::Bytes(vec![1]),
+                StoredValue::Bytes(vec![2; MAX_STRING_OUTPUT_BYTES + 1]),
+                StoredValue::Int32(1),
+                StoredValue::Int32(0),
+            ],
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("requested length too large"));
         assert_eq!(
             eval_quote_literal_function(
                 "quote_literal",
@@ -1395,18 +1461,19 @@ mod tests {
             .unwrap(),
             StoredValue::Bytes(vec![1, 0xaa, 0xbb, 4])
         );
+        let negative_count_err = eval_overlay_function(
+            "overlay",
+            vec![
+                StoredValue::Bytes(vec![1, 2, 3]),
+                StoredValue::Bytes(vec![0xff]),
+                StoredValue::Int32(2),
+                StoredValue::Int32(-1),
+            ],
+        )
+        .unwrap_err();
         assert_eq!(
-            eval_overlay_function(
-                "overlay",
-                vec![
-                    StoredValue::Bytes(vec![1, 2, 3]),
-                    StoredValue::Bytes(vec![0xff]),
-                    StoredValue::Int32(2),
-                    StoredValue::Int32(-1),
-                ],
-            )
-            .unwrap(),
-            StoredValue::Bytes(vec![1, 0xff, 1, 2, 3])
+            negative_count_err.to_string(),
+            "negative substring length not allowed"
         );
         let overlay_err = eval_overlay_function(
             "overlay",
@@ -1528,6 +1595,20 @@ mod tests {
         .unwrap_err();
         assert_eq!(
             overlay_err.to_string(),
+            "negative substring length not allowed"
+        );
+        let overlay_negative_count_err = eval_overlay_function(
+            "overlay",
+            vec![
+                StoredValue::Text("abcdef".into()),
+                StoredValue::Text("Z".into()),
+                StoredValue::Int32(2),
+                StoredValue::Int32(-1),
+            ],
+        )
+        .unwrap_err();
+        assert_eq!(
+            overlay_negative_count_err.to_string(),
             "negative substring length not allowed"
         );
 

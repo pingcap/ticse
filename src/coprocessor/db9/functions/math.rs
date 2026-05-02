@@ -753,19 +753,21 @@ pub(in super::super) fn eval_width_bucket_function(
     let count_f64 = f64::from(count);
     let bucket = if low < high {
         if operand < low {
-            0
+            0_i64
         } else if operand >= high {
-            count + 1
+            i64::from(count) + 1
         } else {
-            ((operand - low) * count_f64 / (high - low)).floor() as i32 + 1
+            ((operand - low) * count_f64 / (high - low)).floor() as i64 + 1
         }
     } else if operand > low {
-        0
+        0_i64
     } else if operand <= high {
-        count + 1
+        i64::from(count) + 1
     } else {
-        ((low - operand) * count_f64 / (low - high)).floor() as i32 + 1
+        ((low - operand) * count_f64 / (low - high)).floor() as i64 + 1
     };
+    let bucket = i32::try_from(bucket)
+        .map_err(|_| numeric_value_out_of_range("WIDTH_BUCKET bucket count is out of range"))?;
 
     Ok(StoredValue::Int32(bucket))
 }

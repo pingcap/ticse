@@ -201,32 +201,45 @@ fn apply_pg_regexp_replace(
     source: &str,
     replacement: &str,
     global: bool,
-) -> String {
+) -> Result<String> {
     if !global {
         if let Some(captures) = regex.captures(source) {
             if let Some(matched) = captures.get(0) {
-                let mut out = String::with_capacity(source.len() + replacement.len());
-                out.push_str(&source[..matched.start()]);
-                out.push_str(&expand_pg_regexp_replacement(replacement, &captures));
-                out.push_str(&source[matched.end()..]);
-                return out;
+                let mut out = String::new();
+                append_checked(&mut out, &source[..matched.start()])?;
+                append_checked(
+                    &mut out,
+                    &expand_pg_regexp_replacement(replacement, &captures),
+                )?;
+                append_checked(&mut out, &source[matched.end()..])?;
+                return Ok(out);
             }
         }
-        return source.to_owned();
+        check_output_byte_size(source.len())?;
+        return Ok(source.to_owned());
     }
 
-    let mut out = String::with_capacity(source.len() + replacement.len());
+    let mut out = String::new();
     let mut last_end = 0;
     for captures in regex.captures_iter(source) {
         let Some(matched) = captures.get(0) else {
             continue;
         };
-        out.push_str(&source[last_end..matched.start()]);
-        out.push_str(&expand_pg_regexp_replacement(replacement, &captures));
+        append_checked(&mut out, &source[last_end..matched.start()])?;
+        append_checked(
+            &mut out,
+            &expand_pg_regexp_replacement(replacement, &captures),
+        )?;
         last_end = matched.end();
     }
-    out.push_str(&source[last_end..]);
-    out
+    append_checked(&mut out, &source[last_end..])?;
+    Ok(out)
+}
+
+fn append_checked(out: &mut String, value: &str) -> Result<()> {
+    check_output_byte_size(out.len().saturating_add(value.len()))?;
+    out.push_str(value);
+    Ok(())
 }
 
 pub(in super::super) fn regex_arg_text(value: StoredValue) -> Result<Option<String>> {
@@ -310,7 +323,7 @@ pub(in super::super) fn eval_regexp_replace_function(
         None => String::new(),
     };
     let (regex, parsed_flags) = build_db9_regex(pattern, &flags, false, function_name)?;
-    let result = apply_pg_regexp_replace(&regex, &source, &replacement, parsed_flags.global);
+    let result = apply_pg_regexp_replace(&regex, &source, &replacement, parsed_flags.global)?;
     Ok(StoredValue::Text(result))
 }
 
@@ -526,6 +539,21 @@ mod tests {
             .unwrap(),
             StoredValue::Text("a0c".to_owned())
         );
+    }
+
+    #[test]
+    fn regexp_replace_checks_output_size_before_returning() {
+        let source = "a".repeat(MAX_STRING_OUTPUT_BYTES + 1);
+        let err = eval_regexp_replace_function(
+            "regexp_replace",
+            vec![
+                StoredValue::Text(source),
+                StoredValue::Text("^z".to_owned()),
+                StoredValue::Text("x".to_owned()),
+            ],
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("requested length too large"));
     }
 
     #[test]

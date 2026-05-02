@@ -2592,7 +2592,23 @@ fn json_functions_support_basic_cases() {
             true,
         )
         .unwrap(),
-        StoredValue::Jsonb(r#"{"n":9007199254740993.123456789}"#.to_owned())
+        StoredValue::Jsonb(r#"{"n": 9007199254740993.123456789}"#.to_owned())
+    );
+    assert_eq!(
+        eval_json_build_object_function(
+            "jsonb_build_object",
+            vec![
+                StoredValue::Text("b".to_owned()),
+                StoredValue::Int32(1),
+                StoredValue::Text("a".to_owned()),
+                StoredValue::Int32(2),
+                StoredValue::Text("b".to_owned()),
+                StoredValue::Int32(3),
+            ],
+            true,
+        )
+        .unwrap(),
+        StoredValue::Jsonb(r#"{"a": 2, "b": 3}"#.to_owned())
     );
     assert_eq!(
         eval_json_build_array_function(
@@ -4348,6 +4364,21 @@ fn extended_math_functions_match_server_semantics() {
     assert_float(atan2, std::f64::consts::FRAC_PI_4);
     assert_eq!(hashtext, StoredValue::Int32(-1_870_292_951));
     assert_eq!(width_bucket, StoredValue::Int32(3));
+    let width_bucket_overflow = eval_width_bucket_function(
+        "width_bucket",
+        vec![
+            StoredValue::Float64(10.0),
+            StoredValue::Float64(0.0),
+            StoredValue::Float64(1.0),
+            StoredValue::Int32(i32::MAX),
+        ],
+    )
+    .unwrap_err();
+    assert!(
+        width_bucket_overflow
+            .to_string()
+            .contains("WIDTH_BUCKET bucket count is out of range")
+    );
 }
 
 #[cfg(test)]
