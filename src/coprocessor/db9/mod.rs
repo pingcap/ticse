@@ -2250,6 +2250,23 @@ fn stored_value_to_string_formats_temporal_values_as_sql_text() {
 
 #[cfg(test)]
 #[test]
+fn stored_value_to_string_formats_float_special_values_as_pg_text() {
+    assert_eq!(
+        stored_value_to_string(&StoredValue::Float64(f64::INFINITY)).unwrap(),
+        "Infinity"
+    );
+    assert_eq!(
+        stored_value_to_string(&StoredValue::Float64(f64::NEG_INFINITY)).unwrap(),
+        "-Infinity"
+    );
+    assert_eq!(
+        stored_value_to_string(&StoredValue::Float64(f64::NAN)).unwrap(),
+        "NaN"
+    );
+}
+
+#[cfg(test)]
+#[test]
 fn regex_functions_support_basic_cases() {
     assert_eq!(
         eval_regex_predicate_function(
@@ -2766,6 +2783,30 @@ fn json_internal_operators_match_pg_text_outputs() {
     );
     assert_eq!(
         eval_json_access_function(
+            "__db9_json_arrow",
+            vec![
+                StoredValue::Jsonb(r#"{"n":9007199254740993.123456789}"#.to_owned()),
+                StoredValue::Text("n".to_owned()),
+            ],
+            InternalJsonAccessOp::Arrow,
+        )
+        .unwrap(),
+        StoredValue::Jsonb("9007199254740993.123456789".to_owned())
+    );
+    assert_eq!(
+        eval_json_access_function(
+            "__db9_json_long_arrow",
+            vec![
+                StoredValue::Jsonb(r#"{"n":9007199254740993.123456789}"#.to_owned()),
+                StoredValue::Text("n".to_owned()),
+            ],
+            InternalJsonAccessOp::LongArrow,
+        )
+        .unwrap(),
+        StoredValue::Text("9007199254740993.123456789".to_owned())
+    );
+    assert_eq!(
+        eval_json_access_function(
             "__db9_json_hash_minus",
             vec![
                 StoredValue::Jsonb("[1,2,3]".to_owned()),
@@ -2774,7 +2815,19 @@ fn json_internal_operators_match_pg_text_outputs() {
             InternalJsonAccessOp::HashMinus,
         )
         .unwrap(),
-        StoredValue::Jsonb("[1,3]".to_owned())
+        StoredValue::Jsonb("[1, 3]".to_owned())
+    );
+    assert_eq!(
+        eval_json_access_function(
+            "__db9_json_hash_minus",
+            vec![
+                StoredValue::Jsonb(r#"{"a":9007199254740993.123456789,"b":1}"#.to_owned()),
+                StoredValue::Text("{b}".to_owned()),
+            ],
+            InternalJsonAccessOp::HashMinus,
+        )
+        .unwrap(),
+        StoredValue::Jsonb(r#"{"a": 9007199254740993.123456789}"#.to_owned())
     );
     assert_eq!(
         eval_json_contains_function(
@@ -5890,7 +5943,7 @@ fn stored_value_to_string(value: &StoredValue) -> Result<String> {
         StoredValue::Boolean(value) => Ok(value.to_string()),
         StoredValue::Int32(value) => Ok(value.to_string()),
         StoredValue::Int64(value) => Ok(value.to_string()),
-        StoredValue::Float64(value) => Ok(value.to_string()),
+        StoredValue::Float64(value) => Ok(float64_to_pg_text(*value)),
         StoredValue::Text(value) => Ok(value.clone()),
         StoredValue::Bytes(value) => Ok(format!("\\x{}", hex::encode(value))),
         StoredValue::Timestamp(value) => Ok(stored_timestamp_to_string(*value)),
@@ -5904,6 +5957,18 @@ fn stored_value_to_string(value: &StoredValue) -> Result<String> {
             "DB9 string formatting for {} is not supported yet",
             other.kind_name()
         ))),
+    }
+}
+
+fn float64_to_pg_text(value: f64) -> String {
+    if value.is_nan() {
+        "NaN".to_owned()
+    } else if value == f64::INFINITY {
+        "Infinity".to_owned()
+    } else if value == f64::NEG_INFINITY {
+        "-Infinity".to_owned()
+    } else {
+        value.to_string()
     }
 }
 
