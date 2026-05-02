@@ -89,50 +89,126 @@ fn validate_codec_version(codec_version: u32) -> Result<()> {
     Ok(())
 }
 
-fn db9_unpaired_function_name(function_name: &str) -> bool {
+fn db9_function_name_supported_by_surface(function_name: &str) -> bool {
     matches!(
         function_name,
-        "__db9_json_arrow"
-            | "__db9_json_long_arrow"
-            | "__db9_json_hash_arrow"
-            | "__db9_json_hash_long_arrow"
-            | "__db9_json_hash_minus"
-            | "__db9_json_contains"
-            | "__db9_json_contained_by"
-            | "__db9_array_contains"
-            | "__db9_array_contained_by"
-            | "__db9_array_overlap"
-            | "regexp_replace"
-            | "regexp_match"
-            | "regexp_matches"
-            | "regexp_split_to_array"
-            | "starts_with"
-            | "to_hex"
-            | "json_array_length"
-            | "jsonb_array_length"
-            | "json_typeof"
-            | "jsonb_typeof"
-            | "json_build_object"
-            | "jsonb_build_object"
-            | "json_build_array"
-            | "jsonb_build_array"
-            | "json_object"
-            | "jsonb_object"
-            | "json_extract_path"
-            | "jsonb_extract_path"
-            | "json_extract_path_text"
-            | "jsonb_extract_path_text"
-            | "jsonb_pretty"
-            | "to_json"
-            | "to_jsonb"
-            | "row_to_json"
-            | "jsonb_set"
-            | "json_set"
-            | "jsonb_strip_nulls"
-            | "jsonb_insert"
-            | "jsonb_exists"
-            | "jsonb_exists_any"
-            | "jsonb_exists_all"
+        "__db9_between"
+            | "__db9_bitand"
+            | "__db9_bitnot"
+            | "__db9_bitor"
+            | "__db9_bitxor"
+            | "__db9_ilike"
+            | "__db9_in_list"
+            | "__db9_is_distinct_from"
+            | "__db9_is_false"
+            | "__db9_is_not_distinct_from"
+            | "__db9_is_not_false"
+            | "__db9_is_not_true"
+            | "__db9_is_not_unknown"
+            | "__db9_is_true"
+            | "__db9_is_unknown"
+            | "__db9_like"
+            | "__db9_make_array"
+            | "__db9_not_between"
+            | "__db9_not_ilike"
+            | "__db9_not_in_list"
+            | "__db9_not_like"
+            | "__db9_regex_imatch"
+            | "__db9_regex_match"
+            | "__db9_regex_not_imatch"
+            | "__db9_regex_not_match"
+            | "__db9_shl"
+            | "__db9_shr"
+            | "abs"
+            | "acos"
+            | "age"
+            | "array_append"
+            | "array_cat"
+            | "array_length"
+            | "array_lower"
+            | "array_position"
+            | "array_prepend"
+            | "array_remove"
+            | "array_to_string"
+            | "array_upper"
+            | "ascii"
+            | "asin"
+            | "atan"
+            | "atan2"
+            | "btrim"
+            | "cardinality"
+            | "cbrt"
+            | "ceil"
+            | "ceiling"
+            | "char_length"
+            | "character_length"
+            | "chr"
+            | "coalesce"
+            | "concat"
+            | "concat_ws"
+            | "cos"
+            | "date"
+            | "date_part"
+            | "date_trunc"
+            | "decode"
+            | "degrees"
+            | "digest"
+            | "encode"
+            | "exp"
+            | "extract"
+            | "floor"
+            | "format"
+            | "hashtext"
+            | "initcap"
+            | "left"
+            | "length"
+            | "ln"
+            | "log"
+            | "log10"
+            | "lower"
+            | "lpad"
+            | "ltrim"
+            | "make_date"
+            | "make_interval"
+            | "make_time"
+            | "make_timestamp"
+            | "md5"
+            | "mod"
+            | "nullif"
+            | "overlay"
+            | "pi"
+            | "position"
+            | "pow"
+            | "power"
+            | "quote_ident"
+            | "quote_literal"
+            | "quote_nullable"
+            | "radians"
+            | "repeat"
+            | "replace"
+            | "reverse"
+            | "right"
+            | "round"
+            | "rpad"
+            | "rtrim"
+            | "sha256"
+            | "sign"
+            | "sin"
+            | "split_part"
+            | "sqrt"
+            | "string_to_array"
+            | "strpos"
+            | "substr"
+            | "substring"
+            | "tan"
+            | "to_char"
+            | "to_timestamp"
+            | "translate"
+            | "trim"
+            | "trunc"
+            | "truncate"
+            | "upper"
+            | "width_bucket"
     )
 }
 
@@ -220,7 +296,7 @@ fn validate_db9_function_request_surface(
     func_call: &Db9FuncCallExpr,
 ) -> Result<()> {
     let function_name = func_call.get_function_name().to_ascii_lowercase();
-    if db9_unpaired_function_name(&function_name) {
+    if !db9_function_name_supported_by_surface(&function_name) {
         return Err(Error::Other(format!(
             "DB9 function '{}' is not supported by this codec surface",
             function_name
@@ -246,12 +322,649 @@ fn validate_db9_function_signature_surface(
         "date_trunc" => validate_db9_date_trunc_request_surface(return_type, func_call),
         "to_char" => validate_db9_to_char_request_surface(return_type, func_call),
         "mod" => validate_db9_mod_request_surface(return_type, func_call),
-        _ => Ok(()),
+        _ if db9_function_signature_supported_by_surface(return_type, function_name, func_call) => {
+            Ok(())
+        }
+        _ => Err(Error::Other(format!(
+            "DB9 function '{}' signature is not supported by this codec surface",
+            function_name
+        ))),
     }
 }
 
 fn db9_expr_type_kind(expr: &Db9Expr) -> Db9TypeKind {
     expr.get_return_type().get_kind()
+}
+
+fn db9_function_signature_supported_by_surface(
+    return_type: &Db9Type,
+    function_name: &str,
+    func_call: &Db9FuncCallExpr,
+) -> bool {
+    let args = func_call.get_args();
+    match function_name {
+        "coalesce" => {
+            !args.is_empty()
+                && args
+                    .iter()
+                    .all(|arg| db9_type_compatible(arg.get_return_type(), return_type))
+        }
+        "nullif" => {
+            args.len() == 2
+                && db9_type_compatible(args[0].get_return_type(), return_type)
+                && db9_equality_operand_types_supported(
+                    args[0].get_return_type(),
+                    args[1].get_return_type(),
+                )
+        }
+        "lower" | "upper" | "reverse" | "initcap" | "quote_ident" => {
+            args.len() == 1
+                && db9_text_like_type_supported(args[0].get_return_type())
+                && db9_text_like_type_supported(return_type)
+        }
+        "length" => {
+            args.len() == 1
+                && db9_length_input_type_supported(args[0].get_return_type())
+                && return_type.get_kind() == Db9TypeKind::Db9TypeKindInt32
+        }
+        "char_length" | "character_length" => {
+            args.len() == 1
+                && db9_text_like_type_supported(args[0].get_return_type())
+                && return_type.get_kind() == Db9TypeKind::Db9TypeKindInt32
+        }
+        "concat" => {
+            !args.is_empty()
+                && args.iter().all(|arg| {
+                    db9_non_temporal_string_renderable_type_supported(arg.get_return_type())
+                })
+                && db9_text_like_type_supported(return_type)
+        }
+        "concat_ws" => {
+            args.len() >= 2
+                && args.iter().all(|arg| {
+                    db9_non_temporal_string_renderable_type_supported(arg.get_return_type())
+                })
+                && db9_text_like_type_supported(return_type)
+        }
+        "left" | "right" | "repeat" => {
+            args.len() == 2
+                && db9_text_like_type_supported(args[0].get_return_type())
+                && args[1].get_return_type().get_kind() == Db9TypeKind::Db9TypeKindInt32
+                && db9_text_like_type_supported(return_type)
+        }
+        "substring" | "substr" => {
+            (2..=3).contains(&args.len())
+                && db9_string_or_bytes_type_supported(args[0].get_return_type())
+                && args[1].get_return_type().get_kind() == Db9TypeKind::Db9TypeKindInt32
+                && args.get(2).map_or(true, |arg| {
+                    arg.get_return_type().get_kind() == Db9TypeKind::Db9TypeKindInt32
+                })
+                && db9_same_string_family_return_type(args[0].get_return_type(), return_type)
+        }
+        "trim" | "btrim" | "ltrim" | "rtrim" => {
+            (1..=2).contains(&args.len())
+                && db9_text_like_type_supported(args[0].get_return_type())
+                && args.get(1).map_or(true, |arg| {
+                    db9_text_like_type_supported(arg.get_return_type())
+                })
+                && db9_text_like_type_supported(return_type)
+        }
+        "lpad" | "rpad" => {
+            (2..=3).contains(&args.len())
+                && db9_text_like_type_supported(args[0].get_return_type())
+                && args[1].get_return_type().get_kind() == Db9TypeKind::Db9TypeKindInt32
+                && args.get(2).map_or(true, |arg| {
+                    db9_text_like_type_supported(arg.get_return_type())
+                })
+                && db9_text_like_type_supported(return_type)
+        }
+        "replace" | "translate" => {
+            args.len() == 3
+                && args
+                    .iter()
+                    .all(|arg| db9_text_like_type_supported(arg.get_return_type()))
+                && db9_text_like_type_supported(return_type)
+        }
+        "ascii" => {
+            args.len() == 1
+                && db9_text_like_type_supported(args[0].get_return_type())
+                && return_type.get_kind() == Db9TypeKind::Db9TypeKindInt32
+        }
+        "chr" => {
+            args.len() == 1
+                && args[0].get_return_type().get_kind() == Db9TypeKind::Db9TypeKindInt32
+                && db9_text_like_type_supported(return_type)
+        }
+        "strpos" | "position" => {
+            args.len() == 2
+                && args
+                    .iter()
+                    .all(|arg| db9_text_like_type_supported(arg.get_return_type()))
+                && return_type.get_kind() == Db9TypeKind::Db9TypeKindInt32
+        }
+        "split_part" => {
+            args.len() == 3
+                && db9_text_like_type_supported(args[0].get_return_type())
+                && db9_text_like_type_supported(args[1].get_return_type())
+                && args[2].get_return_type().get_kind() == Db9TypeKind::Db9TypeKindInt32
+                && db9_text_like_type_supported(return_type)
+        }
+        "quote_literal" | "quote_nullable" => {
+            args.len() == 1
+                && db9_non_temporal_string_renderable_type_supported(args[0].get_return_type())
+                && db9_text_like_type_supported(return_type)
+        }
+        "overlay" => {
+            (3..=4).contains(&args.len())
+                && db9_overlay_input_types_supported(
+                    args[0].get_return_type(),
+                    args[1].get_return_type(),
+                )
+                && args[2].get_return_type().get_kind() == Db9TypeKind::Db9TypeKindInt32
+                && args.get(3).map_or(true, |arg| {
+                    arg.get_return_type().get_kind() == Db9TypeKind::Db9TypeKindInt32
+                })
+                && db9_same_string_family_return_type(args[0].get_return_type(), return_type)
+        }
+        "format" => {
+            !args.is_empty()
+                && args.iter().all(|arg| {
+                    db9_non_temporal_string_renderable_type_supported(arg.get_return_type())
+                })
+                && db9_text_like_type_supported(return_type)
+        }
+        "abs" => {
+            args.len() == 1
+                && db9_primitive_numeric_type_supported(args[0].get_return_type())
+                && db9_primitive_numeric_type_supported(return_type)
+        }
+        "ceil" | "ceiling" | "floor" => {
+            args.len() == 1
+                && db9_primitive_numeric_type_supported(args[0].get_return_type())
+                && db9_type_compatible(args[0].get_return_type(), return_type)
+        }
+        "round" | "trunc" | "truncate" => {
+            (1..=2).contains(&args.len())
+                && db9_primitive_numeric_type_supported(args[0].get_return_type())
+                && db9_type_compatible(args[0].get_return_type(), return_type)
+                && args.get(1).map_or(true, |arg| {
+                    db9_round_precision_type_supported(arg.get_return_type())
+                })
+        }
+        "sqrt" | "exp" | "ln" | "log" | "log10" | "cbrt" | "degrees" | "radians" | "sin"
+        | "cos" | "tan" | "atan" | "asin" | "acos" => {
+            args.len() == 1
+                && db9_numeric_type_supported(args[0].get_return_type())
+                && return_type.get_kind() == Db9TypeKind::Db9TypeKindFloat64
+        }
+        "atan2" | "power" | "pow" => {
+            args.len() == 2
+                && args
+                    .iter()
+                    .all(|arg| db9_numeric_type_supported(arg.get_return_type()))
+                && return_type.get_kind() == Db9TypeKind::Db9TypeKindFloat64
+        }
+        "sign" => {
+            args.len() == 1
+                && db9_numeric_type_supported(args[0].get_return_type())
+                && db9_type_compatible(args[0].get_return_type(), return_type)
+        }
+        "pi" => args.is_empty() && return_type.get_kind() == Db9TypeKind::Db9TypeKindFloat64,
+        "width_bucket" => {
+            args.len() == 4
+                && args[..3]
+                    .iter()
+                    .all(|arg| db9_numeric_type_supported(arg.get_return_type()))
+                && db9_round_precision_type_supported(args[3].get_return_type())
+                && return_type.get_kind() == Db9TypeKind::Db9TypeKindInt32
+        }
+        "hashtext" => {
+            args.len() == 1
+                && db9_text_like_type_supported(args[0].get_return_type())
+                && return_type.get_kind() == Db9TypeKind::Db9TypeKindInt32
+        }
+        "date" => {
+            args.len() == 1
+                && db9_date_input_type_supported(args[0].get_return_type())
+                && return_type.get_kind() == Db9TypeKind::Db9TypeKindDate
+        }
+        "age" => {
+            args.len() == 2
+                && args
+                    .iter()
+                    .all(|arg| db9_date_input_type_supported(arg.get_return_type()))
+                && return_type.get_kind() == Db9TypeKind::Db9TypeKindInterval
+        }
+        "make_date" => {
+            args.len() == 3
+                && args
+                    .iter()
+                    .all(|arg| arg.get_return_type().get_kind() == Db9TypeKind::Db9TypeKindInt32)
+                && return_type.get_kind() == Db9TypeKind::Db9TypeKindDate
+        }
+        "make_time" => {
+            args.len() == 3
+                && args[0].get_return_type().get_kind() == Db9TypeKind::Db9TypeKindInt32
+                && args[1].get_return_type().get_kind() == Db9TypeKind::Db9TypeKindInt32
+                && db9_numeric_type_supported(args[2].get_return_type())
+                && return_type.get_kind() == Db9TypeKind::Db9TypeKindTime
+        }
+        "make_timestamp" => {
+            args.len() == 6
+                && args[..5]
+                    .iter()
+                    .all(|arg| arg.get_return_type().get_kind() == Db9TypeKind::Db9TypeKindInt32)
+                && db9_numeric_type_supported(args[5].get_return_type())
+                && return_type.get_kind() == Db9TypeKind::Db9TypeKindTimestamp
+        }
+        "make_interval" => {
+            args.len() <= 7
+                && args
+                    .iter()
+                    .take(6)
+                    .all(|arg| arg.get_return_type().get_kind() == Db9TypeKind::Db9TypeKindInt32)
+                && args.get(6).map_or(true, |arg| {
+                    db9_numeric_type_supported(arg.get_return_type())
+                })
+                && return_type.get_kind() == Db9TypeKind::Db9TypeKindInterval
+        }
+        "to_timestamp" => {
+            args.len() == 1
+                && db9_numeric_type_supported(args[0].get_return_type())
+                && return_type.get_kind() == Db9TypeKind::Db9TypeKindTimestamptz
+        }
+        "__db9_like" | "__db9_ilike" | "__db9_not_like" | "__db9_not_ilike" => {
+            (2..=3).contains(&args.len())
+                && db9_text_like_type_supported(args[0].get_return_type())
+                && db9_text_like_type_supported(args[1].get_return_type())
+                && args.get(2).map_or(true, |arg| {
+                    db9_text_like_type_supported(arg.get_return_type())
+                })
+                && return_type.get_kind() == Db9TypeKind::Db9TypeKindBoolean
+        }
+        "__db9_regex_match"
+        | "__db9_regex_imatch"
+        | "__db9_regex_not_match"
+        | "__db9_regex_not_imatch" => {
+            args.len() == 2
+                && db9_text_like_type_supported(args[0].get_return_type())
+                && db9_text_like_type_supported(args[1].get_return_type())
+                && return_type.get_kind() == Db9TypeKind::Db9TypeKindBoolean
+        }
+        "__db9_between" | "__db9_not_between" => {
+            args.len() == 3
+                && db9_ordering_operand_types_supported(
+                    args[0].get_return_type(),
+                    args[1].get_return_type(),
+                )
+                && db9_ordering_operand_types_supported(
+                    args[0].get_return_type(),
+                    args[2].get_return_type(),
+                )
+                && return_type.get_kind() == Db9TypeKind::Db9TypeKindBoolean
+        }
+        "__db9_in_list" | "__db9_not_in_list" => {
+            args.len() >= 2
+                && args[1..].iter().all(|arg| {
+                    db9_equality_operand_types_supported(
+                        args[0].get_return_type(),
+                        arg.get_return_type(),
+                    )
+                })
+                && return_type.get_kind() == Db9TypeKind::Db9TypeKindBoolean
+        }
+        "__db9_is_true"
+        | "__db9_is_not_true"
+        | "__db9_is_false"
+        | "__db9_is_not_false"
+        | "__db9_is_unknown"
+        | "__db9_is_not_unknown" => {
+            args.len() == 1
+                && args[0].get_return_type().get_kind() == Db9TypeKind::Db9TypeKindBoolean
+                && return_type.get_kind() == Db9TypeKind::Db9TypeKindBoolean
+        }
+        "__db9_is_distinct_from" | "__db9_is_not_distinct_from" => {
+            args.len() == 2
+                && db9_equality_operand_types_supported(
+                    args[0].get_return_type(),
+                    args[1].get_return_type(),
+                )
+                && return_type.get_kind() == Db9TypeKind::Db9TypeKindBoolean
+        }
+        "__db9_bitand" | "__db9_bitor" | "__db9_bitxor" => {
+            args.len() == 2
+                && db9_bitwise_operand_type_supported(args[0].get_return_type())
+                && db9_type_compatible(args[0].get_return_type(), args[1].get_return_type())
+                && db9_type_compatible(args[0].get_return_type(), return_type)
+        }
+        "__db9_shl" | "__db9_shr" => {
+            args.len() == 2
+                && db9_bitwise_operand_type_supported(args[0].get_return_type())
+                && db9_bitwise_operand_type_supported(args[1].get_return_type())
+                && db9_type_compatible(args[0].get_return_type(), return_type)
+        }
+        "__db9_bitnot" => {
+            args.len() == 1
+                && db9_bitwise_operand_type_supported(args[0].get_return_type())
+                && db9_type_compatible(args[0].get_return_type(), return_type)
+        }
+        "__db9_make_array" => {
+            db9_array_type_supported(return_type)
+                && args.iter().all(|arg| {
+                    db9_array_element_type_matches(return_type, arg.get_return_type())
+                        && db9_array_projection_type_supported(arg.get_return_type())
+                })
+        }
+        "array_length" | "array_upper" | "array_lower" => {
+            args.len() == 2
+                && db9_array_type_supported(args[0].get_return_type())
+                && db9_array_dimension_type_supported(args[1].get_return_type())
+                && return_type.get_kind() == Db9TypeKind::Db9TypeKindInt32
+        }
+        "cardinality" => {
+            args.len() == 1
+                && db9_array_type_supported(args[0].get_return_type())
+                && return_type.get_kind() == Db9TypeKind::Db9TypeKindInt32
+        }
+        "array_position" => {
+            args.len() == 2
+                && db9_array_eq_type_supported(args[0].get_return_type())
+                && db9_array_element_type_matches(
+                    args[0].get_return_type(),
+                    args[1].get_return_type(),
+                )
+                && return_type.get_kind() == Db9TypeKind::Db9TypeKindInt32
+        }
+        "array_cat" => {
+            args.len() == 2
+                && db9_same_array_type(args[0].get_return_type(), args[1].get_return_type())
+                && db9_type_compatible(args[0].get_return_type(), return_type)
+        }
+        "array_append" | "array_remove" => {
+            args.len() == 2
+                && db9_array_type_supported(args[0].get_return_type())
+                && db9_array_element_type_matches(
+                    args[0].get_return_type(),
+                    args[1].get_return_type(),
+                )
+                && db9_type_compatible(args[0].get_return_type(), return_type)
+        }
+        "array_prepend" => {
+            args.len() == 2
+                && db9_array_type_supported(args[1].get_return_type())
+                && db9_array_element_type_matches(
+                    args[1].get_return_type(),
+                    args[0].get_return_type(),
+                )
+                && db9_type_compatible(args[1].get_return_type(), return_type)
+        }
+        "array_to_string" => {
+            (2..=3).contains(&args.len())
+                && db9_array_string_renderable_type_supported(args[0].get_return_type())
+                && db9_text_like_type_supported(args[1].get_return_type())
+                && args.get(2).map_or(true, |arg| {
+                    db9_text_like_type_supported(arg.get_return_type())
+                })
+                && db9_text_like_type_supported(return_type)
+        }
+        "string_to_array" => {
+            (2..=3).contains(&args.len())
+                && db9_text_like_type_supported(args[0].get_return_type())
+                && db9_text_like_type_supported(args[1].get_return_type())
+                && args.get(2).map_or(true, |arg| {
+                    db9_text_like_type_supported(arg.get_return_type())
+                })
+                && db9_text_array_type_supported(return_type)
+        }
+        "md5" => {
+            args.len() == 1
+                && db9_non_temporal_string_renderable_type_supported(args[0].get_return_type())
+                && db9_text_like_type_supported(return_type)
+        }
+        "sha256" => {
+            args.len() == 1
+                && db9_non_temporal_string_renderable_type_supported(args[0].get_return_type())
+                && return_type.get_kind() == Db9TypeKind::Db9TypeKindBytes
+        }
+        "digest" => {
+            args.len() == 2
+                && db9_non_temporal_string_renderable_type_supported(args[0].get_return_type())
+                && db9_text_like_type_supported(args[1].get_return_type())
+                && return_type.get_kind() == Db9TypeKind::Db9TypeKindBytes
+        }
+        "encode" => {
+            args.len() == 2
+                && args[0].get_return_type().get_kind() == Db9TypeKind::Db9TypeKindBytes
+                && db9_text_like_type_supported(args[1].get_return_type())
+                && db9_text_like_type_supported(return_type)
+        }
+        "decode" => {
+            args.len() == 2
+                && db9_text_like_type_supported(args[0].get_return_type())
+                && db9_text_like_type_supported(args[1].get_return_type())
+                && return_type.get_kind() == Db9TypeKind::Db9TypeKindBytes
+        }
+        _ => false,
+    }
+}
+
+fn db9_text_like_type_supported(data_type: &Db9Type) -> bool {
+    matches!(
+        data_type.get_kind(),
+        Db9TypeKind::Db9TypeKindText
+            | Db9TypeKind::Db9TypeKindName
+            | Db9TypeKind::Db9TypeKindVarchar
+            | Db9TypeKind::Db9TypeKindUserDefined
+    )
+}
+
+fn db9_length_input_type_supported(data_type: &Db9Type) -> bool {
+    db9_text_like_type_supported(data_type) || data_type.get_kind() == Db9TypeKind::Db9TypeKindBytes
+}
+
+fn db9_primitive_numeric_type_supported(data_type: &Db9Type) -> bool {
+    matches!(
+        data_type.get_kind(),
+        Db9TypeKind::Db9TypeKindInt32
+            | Db9TypeKind::Db9TypeKindInt64
+            | Db9TypeKind::Db9TypeKindFloat64
+    )
+}
+
+fn db9_numeric_type_supported(data_type: &Db9Type) -> bool {
+    db9_primitive_numeric_type_supported(data_type)
+        || data_type.get_kind() == Db9TypeKind::Db9TypeKindNumeric
+}
+
+fn db9_round_precision_type_supported(data_type: &Db9Type) -> bool {
+    matches!(
+        data_type.get_kind(),
+        Db9TypeKind::Db9TypeKindInt32 | Db9TypeKind::Db9TypeKindInt64
+    )
+}
+
+fn db9_bitwise_operand_type_supported(data_type: &Db9Type) -> bool {
+    matches!(
+        data_type.get_kind(),
+        Db9TypeKind::Db9TypeKindInt32 | Db9TypeKind::Db9TypeKindInt64
+    )
+}
+
+fn db9_date_input_type_supported(data_type: &Db9Type) -> bool {
+    db9_text_like_type_supported(data_type)
+        || matches!(
+            data_type.get_kind(),
+            Db9TypeKind::Db9TypeKindDate
+                | Db9TypeKind::Db9TypeKindTimestamp
+                | Db9TypeKind::Db9TypeKindTimestamptz
+        )
+}
+
+fn db9_non_temporal_string_renderable_type_supported(data_type: &Db9Type) -> bool {
+    db9_text_like_type_supported(data_type)
+        || matches!(
+            data_type.get_kind(),
+            Db9TypeKind::Db9TypeKindBoolean
+                | Db9TypeKind::Db9TypeKindInt32
+                | Db9TypeKind::Db9TypeKindInt64
+                | Db9TypeKind::Db9TypeKindFloat64
+        )
+}
+
+fn db9_string_renderable_type_supported(data_type: &Db9Type) -> bool {
+    db9_non_temporal_string_renderable_type_supported(data_type)
+        || matches!(
+            data_type.get_kind(),
+            Db9TypeKind::Db9TypeKindBytes
+                | Db9TypeKind::Db9TypeKindTimestamp
+                | Db9TypeKind::Db9TypeKindTimestamptz
+                | Db9TypeKind::Db9TypeKindUuid
+                | Db9TypeKind::Db9TypeKindJson
+                | Db9TypeKind::Db9TypeKindJsonb
+                | Db9TypeKind::Db9TypeKindNumeric
+        )
+}
+
+fn db9_string_or_bytes_type_supported(data_type: &Db9Type) -> bool {
+    db9_text_like_type_supported(data_type) || data_type.get_kind() == Db9TypeKind::Db9TypeKindBytes
+}
+
+fn db9_same_string_family_return_type(input_type: &Db9Type, return_type: &Db9Type) -> bool {
+    if input_type.get_kind() == Db9TypeKind::Db9TypeKindBytes {
+        return return_type.get_kind() == Db9TypeKind::Db9TypeKindBytes;
+    }
+    db9_text_like_type_supported(return_type)
+}
+
+fn db9_overlay_input_types_supported(left_type: &Db9Type, right_type: &Db9Type) -> bool {
+    left_type.get_kind() == Db9TypeKind::Db9TypeKindBytes
+        && right_type.get_kind() == Db9TypeKind::Db9TypeKindBytes
+        || db9_text_like_type_supported(left_type) && db9_text_like_type_supported(right_type)
+}
+
+fn db9_array_elem_type(data_type: &Db9Type) -> Option<&Db9Type> {
+    (data_type.get_kind() == Db9TypeKind::Db9TypeKindArray).then(|| data_type.get_elem_type())
+}
+
+fn db9_array_projection_type_supported(data_type: &Db9Type) -> bool {
+    db9_text_like_type_supported(data_type)
+        || matches!(
+            data_type.get_kind(),
+            Db9TypeKind::Db9TypeKindBoolean
+                | Db9TypeKind::Db9TypeKindInt32
+                | Db9TypeKind::Db9TypeKindInt64
+                | Db9TypeKind::Db9TypeKindFloat64
+                | Db9TypeKind::Db9TypeKindBytes
+                | Db9TypeKind::Db9TypeKindTime
+                | Db9TypeKind::Db9TypeKindDate
+                | Db9TypeKind::Db9TypeKindTimestamp
+                | Db9TypeKind::Db9TypeKindTimestamptz
+                | Db9TypeKind::Db9TypeKindUuid
+                | Db9TypeKind::Db9TypeKindJson
+                | Db9TypeKind::Db9TypeKindJsonb
+                | Db9TypeKind::Db9TypeKindNumeric
+        )
+        || db9_array_elem_type(data_type).is_some_and(db9_array_projection_type_supported)
+}
+
+fn db9_array_type_supported(data_type: &Db9Type) -> bool {
+    db9_array_elem_type(data_type).is_some_and(db9_array_projection_type_supported)
+}
+
+fn db9_array_dimension_type_supported(data_type: &Db9Type) -> bool {
+    matches!(
+        data_type.get_kind(),
+        Db9TypeKind::Db9TypeKindInt32 | Db9TypeKind::Db9TypeKindInt64
+    )
+}
+
+fn db9_text_array_type_supported(data_type: &Db9Type) -> bool {
+    db9_array_elem_type(data_type).is_some_and(db9_text_like_type_supported)
+}
+
+fn db9_array_eq_type_supported(data_type: &Db9Type) -> bool {
+    db9_array_elem_type(data_type).is_some_and(db9_array_projection_type_supported)
+}
+
+fn db9_array_string_renderable_type_supported(data_type: &Db9Type) -> bool {
+    db9_array_elem_type(data_type).is_some_and(|elem_type| {
+        db9_string_renderable_type_supported(elem_type)
+            || matches!(
+                elem_type.get_kind(),
+                Db9TypeKind::Db9TypeKindUuid
+                    | Db9TypeKind::Db9TypeKindJson
+                    | Db9TypeKind::Db9TypeKindJsonb
+                    | Db9TypeKind::Db9TypeKindNumeric
+            )
+    })
+}
+
+fn db9_type_compatible(left_type: &Db9Type, right_type: &Db9Type) -> bool {
+    if db9_text_like_type_supported(left_type) && db9_text_like_type_supported(right_type) {
+        return true;
+    }
+    match (
+        db9_array_elem_type(left_type),
+        db9_array_elem_type(right_type),
+    ) {
+        (Some(left_elem), Some(right_elem)) => db9_type_compatible(left_elem, right_elem),
+        (None, None) => left_type.get_kind() == right_type.get_kind(),
+        _ => false,
+    }
+}
+
+fn db9_same_array_type(left_type: &Db9Type, right_type: &Db9Type) -> bool {
+    matches!(
+        (db9_array_elem_type(left_type), db9_array_elem_type(right_type)),
+        (Some(left_elem), Some(right_elem)) if db9_type_compatible(left_elem, right_elem)
+    )
+}
+
+fn db9_array_element_type_matches(array_type: &Db9Type, elem_type: &Db9Type) -> bool {
+    db9_array_elem_type(array_type)
+        .is_some_and(|array_elem_type| db9_type_compatible(array_elem_type, elem_type))
+}
+
+fn db9_same_temporal_compare_type_supported(left_type: &Db9Type, right_type: &Db9Type) -> bool {
+    matches!(
+        (left_type.get_kind(), right_type.get_kind()),
+        (
+            Db9TypeKind::Db9TypeKindTimestamp,
+            Db9TypeKind::Db9TypeKindTimestamp
+        ) | (
+            Db9TypeKind::Db9TypeKindTimestamptz,
+            Db9TypeKind::Db9TypeKindTimestamptz
+        )
+    )
+}
+
+fn db9_equality_operand_types_supported(left_type: &Db9Type, right_type: &Db9Type) -> bool {
+    matches!(
+        (left_type.get_kind(), right_type.get_kind()),
+        (
+            Db9TypeKind::Db9TypeKindBoolean,
+            Db9TypeKind::Db9TypeKindBoolean
+        ) | (Db9TypeKind::Db9TypeKindBytes, Db9TypeKind::Db9TypeKindBytes)
+            | (Db9TypeKind::Db9TypeKindUuid, Db9TypeKind::Db9TypeKindUuid)
+            | (Db9TypeKind::Db9TypeKindDate, Db9TypeKind::Db9TypeKindDate)
+            | (Db9TypeKind::Db9TypeKindTime, Db9TypeKind::Db9TypeKindTime)
+    ) || db9_primitive_numeric_type_supported(left_type)
+        && db9_primitive_numeric_type_supported(right_type)
+        || db9_text_like_type_supported(left_type) && db9_text_like_type_supported(right_type)
+        || db9_same_temporal_compare_type_supported(left_type, right_type)
+        || db9_same_array_type(left_type, right_type) && db9_array_eq_type_supported(left_type)
+}
+
+fn db9_ordering_operand_types_supported(left_type: &Db9Type, right_type: &Db9Type) -> bool {
+    db9_primitive_numeric_type_supported(left_type)
+        && db9_primitive_numeric_type_supported(right_type)
+        || db9_text_like_type_supported(left_type) && db9_text_like_type_supported(right_type)
+        || db9_same_temporal_compare_type_supported(left_type, right_type)
+        || matches!(
+            (left_type.get_kind(), right_type.get_kind()),
+            (Db9TypeKind::Db9TypeKindDate, Db9TypeKind::Db9TypeKindDate)
+                | (Db9TypeKind::Db9TypeKindTime, Db9TypeKind::Db9TypeKindTime)
+        )
 }
 
 fn validate_db9_date_part_request_surface(
@@ -2180,6 +2893,12 @@ fn request_surface_rejects_unpaired_functions_and_operators() {
         ("regexp_split_to_array", Db9TypeKind::Db9TypeKindArray),
         ("starts_with", Db9TypeKind::Db9TypeKindBoolean),
         ("to_hex", Db9TypeKind::Db9TypeKindText),
+        ("random", Db9TypeKind::Db9TypeKindFloat64),
+        ("clock_timestamp", Db9TypeKind::Db9TypeKindTimestamptz),
+        ("gen_random_uuid", Db9TypeKind::Db9TypeKindUuid),
+        ("uuid_generate_v4", Db9TypeKind::Db9TypeKindUuid),
+        ("uuidv7", Db9TypeKind::Db9TypeKindUuid),
+        ("db9_unknown_function", Db9TypeKind::Db9TypeKindText),
     ] {
         let request =
             test_db9_projection_request(test_db9_func_expr(function_name, return_kind, vec![]));
@@ -2193,6 +2912,35 @@ fn request_surface_rejects_unpaired_functions_and_operators() {
             err.to_string()
                 .contains("not supported by this codec surface"),
             "unexpected error for {function_name}: {}",
+            err
+        );
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn request_surface_rejects_malformed_supported_function_signatures() {
+    for request in [
+        test_db9_projection_request(test_db9_func_expr(
+            "lower",
+            Db9TypeKind::Db9TypeKindText,
+            vec![],
+        )),
+        test_db9_projection_request(test_db9_func_expr(
+            "lower",
+            Db9TypeKind::Db9TypeKindText,
+            vec![test_db9_column_expr(0, Db9TypeKind::Db9TypeKindInt64)],
+        )),
+        test_db9_projection_request(test_db9_func_expr(
+            "__db9_in_list",
+            Db9TypeKind::Db9TypeKindBoolean,
+            vec![test_db9_column_expr(0, Db9TypeKind::Db9TypeKindInt64)],
+        )),
+    ] {
+        let err = validate_db9_request_expression_surface(&request).unwrap_err();
+        assert!(
+            err.to_string().contains("signature is not supported"),
+            "unexpected error: {}",
             err
         );
     }
@@ -2312,6 +3060,14 @@ fn request_surface_validates_temporal_pushdown_contract() {
             vec![
                 test_db9_column_expr(0, Db9TypeKind::Db9TypeKindTimestamp),
                 test_db9_text_const_expr("YYYY-MM-DD HH24:MI:SS"),
+            ],
+        )),
+        test_db9_projection_request(test_db9_func_expr(
+            "to_char",
+            Db9TypeKind::Db9TypeKindText,
+            vec![
+                test_db9_column_expr(0, Db9TypeKind::Db9TypeKindTimestamp),
+                test_db9_text_const_expr(r#"YYYY-MM-DD"T"HH24:MI:SS"Z""#),
             ],
         )),
     ] {
@@ -4595,6 +5351,39 @@ fn datetime_functions_evaluate_timestamp_inputs() {
         )
         .unwrap(),
         StoredValue::Text("2024-01-02 08:15:23".to_owned())
+    );
+    assert_eq!(
+        eval_to_char_function(
+            "to_char",
+            vec![
+                StoredValue::Timestamp(timestamp),
+                StoredValue::Text(r#"YYYY-MM-DD"T"HH24:MI:SS"Z""#.to_owned()),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Text("2024-01-02T12:34:56Z".to_owned())
+    );
+    assert_eq!(
+        eval_to_char_function(
+            "to_char",
+            vec![
+                StoredValue::Timestamp(timestamp),
+                StoredValue::Text(r#""YYYY" YYYY"#.to_owned()),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Text("YYYY 2024".to_owned())
+    );
+    assert_eq!(
+        eval_to_char_function(
+            "to_char",
+            vec![
+                StoredValue::Timestamp(timestamp),
+                StoredValue::Text(r#"YYYY"-"MM"-"DD"#.to_owned()),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Text("2024-01-02".to_owned())
     );
 }
 
