@@ -657,6 +657,14 @@ pub(in super::super) fn json_text_output(
     }
 }
 
+fn json_access_value_output(value: &serde_json::Value, jsonb_input: bool) -> StoredValue {
+    if jsonb_input {
+        StoredValue::Jsonb(format_jsonb_pg(value))
+    } else {
+        StoredValue::Json(value.to_string())
+    }
+}
+
 pub(in super::super) fn eval_json_access_function(
     function_name: &str,
     args: Vec<StoredValue>,
@@ -703,13 +711,7 @@ pub(in super::super) fn eval_json_access_function(
             };
             match operator {
                 InternalJsonAccessOp::HashArrow => Ok(match json_get_path(&json_value, &path) {
-                    Some(value) => {
-                        if jsonb_input {
-                            StoredValue::Jsonb(value.to_string())
-                        } else {
-                            StoredValue::Json(value.to_string())
-                        }
-                    }
+                    Some(value) => json_access_value_output(value, jsonb_input),
                     None => StoredValue::Null,
                 }),
                 InternalJsonAccessOp::HashLongArrow => {
@@ -768,11 +770,7 @@ pub(in super::super) fn eval_json_access_function(
             match accessed {
                 None => Ok(StoredValue::Null),
                 Some(value) => match operator {
-                    InternalJsonAccessOp::Arrow => Ok(if jsonb_input {
-                        StoredValue::Jsonb(value.to_string())
-                    } else {
-                        StoredValue::Json(value.to_string())
-                    }),
+                    InternalJsonAccessOp::Arrow => Ok(json_access_value_output(value, jsonb_input)),
                     InternalJsonAccessOp::LongArrow => Ok(json_text_output(value, jsonb_input)),
                     _ => unreachable!(),
                 },

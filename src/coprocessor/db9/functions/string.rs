@@ -1288,17 +1288,38 @@ mod tests {
             .unwrap(),
             StoredValue::Text("|  x|3|".into())
         );
+        let too_large_width = MAX_STRING_OUTPUT_BYTES + 1;
         let err = eval_format_function(vec![
-            StoredValue::Text("%1073741824s".into()),
+            StoredValue::Text(format!("%{too_large_width}s")),
             StoredValue::Text("x".into()),
         ])
         .unwrap_err();
         assert!(err.to_string().contains("requested length too large"));
         let err = eval_format_function(vec![
             StoredValue::Text("%*s".into()),
-            StoredValue::Int64(1_073_741_824),
+            StoredValue::Int64(i64::try_from(too_large_width).unwrap()),
             StoredValue::Text("x".into()),
         ])
+        .unwrap_err();
+        assert!(err.to_string().contains("requested length too large"));
+        let err = eval_repeat_function(
+            "repeat",
+            vec![
+                StoredValue::Text("x".into()),
+                StoredValue::Int64(i64::try_from(too_large_width).unwrap()),
+            ],
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("requested length too large"));
+        let err = eval_pad_function(
+            "lpad",
+            vec![
+                StoredValue::Text("x".into()),
+                StoredValue::Int64(i64::try_from(too_large_width).unwrap()),
+                StoredValue::Text(" ".into()),
+            ],
+            PadSide::Left,
+        )
         .unwrap_err();
         assert!(err.to_string().contains("requested length too large"));
         assert_eq!(
