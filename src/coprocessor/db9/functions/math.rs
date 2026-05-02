@@ -550,15 +550,15 @@ pub(in super::super) fn eval_sign_function(
     }
 
     match args.into_iter().next().unwrap() {
-        StoredValue::Int32(value) => Ok(StoredValue::Int32(match value.cmp(&0) {
-            std::cmp::Ordering::Greater => 1,
-            std::cmp::Ordering::Less => -1,
-            std::cmp::Ordering::Equal => 0,
+        StoredValue::Int32(value) => Ok(StoredValue::Float64(match value.cmp(&0) {
+            std::cmp::Ordering::Greater => 1.0,
+            std::cmp::Ordering::Less => -1.0,
+            std::cmp::Ordering::Equal => 0.0,
         })),
-        StoredValue::Int64(value) => Ok(StoredValue::Int64(match value.cmp(&0) {
-            std::cmp::Ordering::Greater => 1,
-            std::cmp::Ordering::Less => -1,
-            std::cmp::Ordering::Equal => 0,
+        StoredValue::Int64(value) => Ok(StoredValue::Float64(match value.cmp(&0) {
+            std::cmp::Ordering::Greater => 1.0,
+            std::cmp::Ordering::Less => -1.0,
+            std::cmp::Ordering::Equal => 0.0,
         })),
         StoredValue::Float64(value) => Ok(StoredValue::Float64(if value > 0.0 {
             1.0
