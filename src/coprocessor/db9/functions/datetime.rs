@@ -362,14 +362,58 @@ pub(in super::super) fn eval_to_char_function(
     }
 
     let dt = stored_value_to_naive_datetime(function_name, &value)?;
-    let chrono_pattern = pattern
-        .replace("HH24", "%H")
-        .replace("YYYY", "%Y")
-        .replace("MM", "%m")
-        .replace("DD", "%d")
-        .replace("MI", "%M")
-        .replace("SS", "%S");
+    let chrono_pattern = to_char_chrono_pattern(function_name, &pattern)?;
     Ok(StoredValue::Text(dt.format(&chrono_pattern).to_string()))
+}
+
+fn to_char_chrono_pattern(function_name: &str, pattern: &str) -> Result<String> {
+    const TOKENS: [(&str, &str); 6] = [
+        ("HH24", "%H"),
+        ("YYYY", "%Y"),
+        ("MM", "%m"),
+        ("DD", "%d"),
+        ("MI", "%M"),
+        ("SS", "%S"),
+    ];
+
+    let mut out = String::with_capacity(pattern.len());
+    let mut i = 0;
+    let mut in_quotes = false;
+    while i < pattern.len() {
+        let rest = &pattern[i..];
+        if rest.starts_with('"') {
+            in_quotes = !in_quotes;
+            i += 1;
+            continue;
+        }
+
+        if !in_quotes {
+            if let Some(&(token, replacement)) =
+                TOKENS.iter().find(|(token, _)| rest.starts_with(*token))
+            {
+                out.push_str(replacement);
+                i += token.len();
+                continue;
+            }
+        }
+
+        let ch = rest.chars().next().expect("non-empty pattern suffix");
+        if ch == '%' {
+            out.push_str("%%");
+        } else {
+            out.push(ch);
+        }
+        i += ch.len_utf8();
+    }
+
+    if in_quotes {
+        return Err(Error::Other(format!(
+            "DB9 function '{}' has an unterminated to_char literal",
+            function_name
+        )));
+    }
+
+    Ok(out)
 }
 
 pub(in super::super) fn eval_date_trunc_function(
