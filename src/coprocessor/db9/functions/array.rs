@@ -386,19 +386,26 @@ pub(in super::super) fn eval_array_to_string_function(
         .transpose()?
         .flatten();
 
-    let parts = array
-        .into_iter()
-        .map(|value| match value {
+    let mut out = String::new();
+    let mut first = true;
+    for value in array {
+        let Some(rendered) = (match value {
             StoredValue::Null => Ok(null_text.clone()),
             other => stored_scalar_text(&other, elem_type).map(Some),
-        })
-        .filter_map(|value| match value {
-            Ok(Some(value)) => Some(Ok(value)),
-            Ok(None) => None,
-            Err(err) => Some(Err(err)),
-        })
-        .collect::<Result<Vec<_>>>()?;
-    Ok(StoredValue::Text(parts.join(&delimiter)))
+        })?
+        else {
+            continue;
+        };
+
+        if !first {
+            check_output_byte_size(out.len().saturating_add(delimiter.len()))?;
+            out.push_str(&delimiter);
+        }
+        check_output_byte_size(out.len().saturating_add(rendered.len()))?;
+        out.push_str(&rendered);
+        first = false;
+    }
+    Ok(StoredValue::Text(out))
 }
 
 pub(in super::super) fn eval_string_to_array_function(
@@ -691,5 +698,21 @@ mod tests {
             .unwrap(),
             StoredValue::Null
         );
+    }
+
+    #[test]
+    fn test_array_to_string_checks_output_size_incrementally() {
+        let expr = Db9Expr::default();
+        let too_large = "a".repeat(MAX_STRING_OUTPUT_BYTES + 1);
+        let err = eval_array_to_string_function(
+            "array_to_string",
+            &[expr],
+            vec![
+                StoredValue::Array(vec![StoredValue::Text(too_large)]),
+                StoredValue::Text(",".to_owned()),
+            ],
+        )
+        .unwrap_err();
+        assert_eq!(err.to_string(), "requested length too large");
     }
 }
