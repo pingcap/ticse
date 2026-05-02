@@ -87,6 +87,180 @@ fn validate_codec_version(codec_version: u32) -> Result<()> {
     Ok(())
 }
 
+fn db9_unpaired_function_name(function_name: &str) -> bool {
+    matches!(
+        function_name,
+        "__db9_json_arrow"
+            | "__db9_json_long_arrow"
+            | "__db9_json_hash_arrow"
+            | "__db9_json_hash_long_arrow"
+            | "__db9_json_hash_minus"
+            | "__db9_json_contains"
+            | "__db9_json_contained_by"
+            | "json_array_length"
+            | "jsonb_array_length"
+            | "json_typeof"
+            | "jsonb_typeof"
+            | "json_build_object"
+            | "jsonb_build_object"
+            | "json_build_array"
+            | "jsonb_build_array"
+            | "json_object"
+            | "jsonb_object"
+            | "json_extract_path"
+            | "jsonb_extract_path"
+            | "json_extract_path_text"
+            | "jsonb_extract_path_text"
+            | "jsonb_pretty"
+            | "to_json"
+            | "to_jsonb"
+            | "row_to_json"
+            | "jsonb_set"
+            | "json_set"
+            | "jsonb_strip_nulls"
+            | "jsonb_insert"
+            | "jsonb_exists"
+            | "jsonb_exists_any"
+            | "jsonb_exists_all"
+    )
+}
+
+fn db9_regex_pattern_arg(function_name: &str) -> Option<usize> {
+    match function_name {
+        "__db9_regex_match"
+        | "__db9_regex_imatch"
+        | "__db9_regex_not_match"
+        | "__db9_regex_not_imatch"
+        | "regexp_replace"
+        | "regexp_match"
+        | "regexp_matches"
+        | "regexp_split_to_array" => Some(1),
+        _ => None,
+    }
+}
+
+fn db9_regex_flags_arg(function_name: &str) -> Option<usize> {
+    match function_name {
+        "regexp_replace" => Some(3),
+        "regexp_match" | "regexp_matches" | "regexp_split_to_array" => Some(2),
+        _ => None,
+    }
+}
+
+fn db9_expr_text_constant(expr: &Db9Expr) -> Result<Option<String>> {
+    let Some(Db9Expr_oneof_expr::Constant(constant)) = expr.expr.as_ref() else {
+        return Ok(None);
+    };
+    match decode_wire_value(constant.get_value(), expr.get_return_type())? {
+        StoredValue::Text(value) => Ok(Some(value)),
+        StoredValue::Null => Ok(None),
+        other => Err(Error::Other(format!(
+            "DB9 regex option expected TEXT constant, got {}",
+            other.kind_name()
+        ))),
+    }
+}
+
+fn validate_db9_regex_request_surface(
+    function_name: &str,
+    func_call: &Db9FuncCallExpr,
+) -> Result<()> {
+    if let Some(pattern_index) = db9_regex_pattern_arg(function_name) {
+        let pattern = func_call.get_args().get(pattern_index).ok_or_else(|| {
+            Error::Other(format!(
+                "DB9 regex function '{}' is missing pattern argument",
+                function_name
+            ))
+        })?;
+        let Some(pattern) = db9_expr_text_constant(pattern)? else {
+            return Err(Error::Other(format!(
+                "DB9 regex function '{}' requires a constant TEXT pattern for this codec surface",
+                function_name
+            )));
+        };
+        let flags = match db9_regex_flags_arg(function_name) {
+            Some(flags_index) => match func_call.get_args().get(flags_index) {
+                Some(flags) => {
+                    let Some(flags) = db9_expr_text_constant(flags)? else {
+                        return Err(Error::Other(format!(
+                            "DB9 regex function '{}' requires constant TEXT flags for this codec surface",
+                            function_name
+                        )));
+                    };
+                    flags
+                }
+                None => String::new(),
+            },
+            None if function_name == "__db9_regex_imatch"
+                || function_name == "__db9_regex_not_imatch" =>
+            {
+                "i".to_owned()
+            }
+            None => String::new(),
+        };
+        let reject_global = function_name != "regexp_replace";
+        validate_db9_regex_pattern_surface(function_name, &pattern, &flags, reject_global)?;
+    }
+    Ok(())
+}
+
+fn validate_db9_function_request_surface(func_call: &Db9FuncCallExpr) -> Result<()> {
+    let function_name = func_call.get_function_name().to_ascii_lowercase();
+    if db9_unpaired_function_name(&function_name) {
+        return Err(Error::Other(format!(
+            "DB9 function '{}' is not supported by this codec surface",
+            function_name
+        )));
+    }
+    validate_db9_regex_request_surface(&function_name, func_call)?;
+    for arg in func_call.get_args() {
+        validate_db9_expr_request_surface(arg)?;
+    }
+    Ok(())
+}
+
+fn validate_db9_expr_request_surface(expr: &Db9Expr) -> Result<()> {
+    match expr.expr.as_ref() {
+        Some(Db9Expr_oneof_expr::Constant(_)) | Some(Db9Expr_oneof_expr::ColumnRef(_)) => Ok(()),
+        Some(Db9Expr_oneof_expr::Binary(binary)) => {
+            validate_db9_expr_request_surface(binary.get_left())?;
+            validate_db9_expr_request_surface(binary.get_right())
+        }
+        Some(Db9Expr_oneof_expr::Unary(unary)) => {
+            validate_db9_expr_request_surface(unary.get_operand())
+        }
+        Some(Db9Expr_oneof_expr::IsNull(is_null)) => {
+            validate_db9_expr_request_surface(is_null.get_expr())
+        }
+        Some(Db9Expr_oneof_expr::Cast(cast)) => validate_db9_expr_request_surface(cast.get_expr()),
+        Some(Db9Expr_oneof_expr::FuncCall(func_call)) => {
+            validate_db9_function_request_surface(func_call)
+        }
+        None => Err(Error::Other("DB9 expression is missing payload".to_owned())),
+    }
+}
+
+fn validate_db9_request_expression_surface(request: &Db9DagRequest) -> Result<()> {
+    if request.has_selection() {
+        validate_db9_expr_request_surface(request.get_selection())?;
+    }
+    for projection in request.get_projections() {
+        validate_db9_expr_request_surface(projection.get_expr())?;
+    }
+    if request.has_aggregate() {
+        let aggregate = request.get_aggregate();
+        for group_key in aggregate.get_group_keys() {
+            validate_db9_expr_request_surface(group_key)?;
+        }
+        for spec in aggregate.get_aggregates() {
+            if spec.has_arg() {
+                validate_db9_expr_request_surface(spec.get_arg())?;
+            }
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[cfg_attr(test, derive(serde::Serialize))]
 struct StoredRow {
@@ -280,6 +454,7 @@ where
 
     fn validate_request(&self) -> Result<()> {
         validate_codec_version(self.req.get_codec_version())?;
+        validate_db9_request_expression_surface(&self.req)?;
         match self.req.get_scan().get_kind() {
             Db9ScanKind::Db9ScanKindTable => self.validate_aggregate_request(),
             Db9ScanKind::Db9ScanKindIndex
@@ -1710,6 +1885,108 @@ fn test_db9_func_expr(
     expr.set_return_type(test_db9_type(return_kind));
     expr.set_func_call(test_db9_func_call(function_name, args));
     expr
+}
+
+#[cfg(test)]
+fn test_db9_projection_request(expr: Db9Expr) -> Db9DagRequest {
+    let mut request = Db9DagRequest::default();
+    let mut projection = Db9NamedExpr::default();
+    projection.set_output_name("out".to_owned());
+    projection.set_expr(expr);
+    request.mut_projections().push(projection);
+    request
+}
+
+#[cfg(test)]
+#[test]
+fn request_surface_rejects_unpaired_json_functions_and_operators() {
+    for (function_name, return_kind) in [
+        ("jsonb_set", Db9TypeKind::Db9TypeKindJsonb),
+        ("jsonb_insert", Db9TypeKind::Db9TypeKindJsonb),
+        ("jsonb_strip_nulls", Db9TypeKind::Db9TypeKindJsonb),
+        ("jsonb_exists", Db9TypeKind::Db9TypeKindBoolean),
+        ("__db9_json_arrow", Db9TypeKind::Db9TypeKindJsonb),
+        ("__db9_json_contains", Db9TypeKind::Db9TypeKindBoolean),
+    ] {
+        let request =
+            test_db9_projection_request(test_db9_func_expr(function_name, return_kind, vec![]));
+        let err = validate_db9_request_expression_surface(&request).unwrap_err();
+        assert!(
+            err.to_string().contains(function_name),
+            "unexpected error for {function_name}: {}",
+            err
+        );
+        assert!(
+            err.to_string()
+                .contains("not supported by this codec surface"),
+            "unexpected error for {function_name}: {}",
+            err
+        );
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn request_surface_rejects_regex_patterns_and_flags_outside_paired_gate() {
+    let dynamic_pattern = test_db9_projection_request(test_db9_func_expr(
+        "regexp_replace",
+        Db9TypeKind::Db9TypeKindText,
+        vec![
+            test_db9_column_expr(0, Db9TypeKind::Db9TypeKindText),
+            test_db9_column_expr(1, Db9TypeKind::Db9TypeKindText),
+            test_db9_text_const_expr("X"),
+        ],
+    ));
+    let err = validate_db9_request_expression_surface(&dynamic_pattern).unwrap_err();
+    assert!(
+        err.to_string().contains("constant TEXT pattern"),
+        "unexpected error: {}",
+        err
+    );
+
+    let dynamic_flags = test_db9_projection_request(test_db9_func_expr(
+        "regexp_replace",
+        Db9TypeKind::Db9TypeKindText,
+        vec![
+            test_db9_column_expr(0, Db9TypeKind::Db9TypeKindText),
+            test_db9_text_const_expr("[ae]"),
+            test_db9_text_const_expr("X"),
+            test_db9_column_expr(2, Db9TypeKind::Db9TypeKindText),
+        ],
+    ));
+    let err = validate_db9_request_expression_surface(&dynamic_flags).unwrap_err();
+    assert!(
+        err.to_string().contains("constant TEXT flags"),
+        "unexpected error: {}",
+        err
+    );
+
+    let pg_only_backref = test_db9_projection_request(test_db9_func_expr(
+        "__db9_regex_match",
+        Db9TypeKind::Db9TypeKindBoolean,
+        vec![
+            test_db9_column_expr(0, Db9TypeKind::Db9TypeKindText),
+            test_db9_text_const_expr(r"(.)\1"),
+        ],
+    ));
+    let err = validate_db9_request_expression_surface(&pg_only_backref).unwrap_err();
+    assert!(
+        err.to_string().contains("invalid regular expression"),
+        "unexpected error: {}",
+        err
+    );
+
+    let paired_safe = test_db9_projection_request(test_db9_func_expr(
+        "regexp_replace",
+        Db9TypeKind::Db9TypeKindText,
+        vec![
+            test_db9_column_expr(0, Db9TypeKind::Db9TypeKindText),
+            test_db9_text_const_expr("[ae]"),
+            test_db9_column_expr(1, Db9TypeKind::Db9TypeKindText),
+            test_db9_text_const_expr("gi"),
+        ],
+    ));
+    validate_db9_request_expression_surface(&paired_safe).unwrap();
 }
 
 #[cfg(test)]

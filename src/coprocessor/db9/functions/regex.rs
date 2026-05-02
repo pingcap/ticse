@@ -261,6 +261,15 @@ fn build_db9_regex(
     get_or_compile_db9_regex(&pattern).map(|regex| (regex, parsed_flags))
 }
 
+pub(in super::super) fn validate_db9_regex_pattern_surface(
+    function_name: &str,
+    pattern: &str,
+    flags: &str,
+    reject_global: bool,
+) -> Result<()> {
+    build_db9_regex(pattern.to_owned(), flags, reject_global, function_name).map(|_| ())
+}
+
 pub(in super::super) fn eval_regex_predicate_function(
     function_name: &str,
     args: Vec<StoredValue>,
