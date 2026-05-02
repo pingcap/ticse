@@ -1,11 +1,21 @@
 use super::super::*;
 
-pub(in super::super) fn bytea_encode_escape(bytes: &[u8]) -> String {
+pub(in super::super) fn bytea_encode_escape(bytes: &[u8]) -> Result<String> {
     if bytes.iter().all(|&b| b != 0x00 && b != b'\\' && b < 0x80) {
-        return unsafe { String::from_utf8_unchecked(bytes.to_vec()) };
+        check_output_byte_size(bytes.len())?;
+        return Ok(unsafe { String::from_utf8_unchecked(bytes.to_vec()) });
     }
 
-    let mut out = Vec::with_capacity(bytes.len().saturating_mul(4));
+    let output_len = bytes.iter().fold(0usize, |len, &b| {
+        len.saturating_add(match b {
+            b'\\' => 2,
+            0x00 | 0x80..=0xff => 4,
+            _ => 1,
+        })
+    });
+    check_output_byte_size(output_len)?;
+
+    let mut out = Vec::with_capacity(output_len);
     for &b in bytes {
         match b {
             b'\\' => out.extend_from_slice(b"\\\\"),
@@ -18,7 +28,7 @@ pub(in super::super) fn bytea_encode_escape(bytes: &[u8]) -> String {
             _ => out.push(b),
         }
     }
-    unsafe { String::from_utf8_unchecked(out) }
+    Ok(unsafe { String::from_utf8_unchecked(out) })
 }
 
 pub(in super::super) fn bytea_decode_escape(input: &str) -> Result<Vec<u8>> {
@@ -143,25 +153,33 @@ fn pg_decode_base64(data: &str) -> Result<Vec<u8>> {
     let mut buf = 0_u32;
     let mut pos = 0;
     let mut end = 0;
+    let mut padding_started = false;
+    let mut finished = false;
 
     for ch in data.chars() {
         match ch {
             ' ' | '\t' | '\n' | '\r' => continue,
             '=' => {
-                if end == 0 {
-                    if pos == 2 {
-                        end = 1;
-                    } else if pos == 3 {
-                        end = 2;
-                    } else {
-                        return Err(Error::Other(
-                            "unexpected \"=\" while decoding base64 sequence".to_owned(),
-                        ));
-                    }
+                if finished {
+                    return Err(Error::Other("invalid base64 end sequence".to_owned()));
+                }
+                if !padding_started && pos == 2 {
+                    padding_started = true;
+                    end = 1;
+                } else if !padding_started && pos == 3 {
+                    padding_started = true;
+                    end = 2;
+                } else if !(padding_started && pos == 3 && end == 1) {
+                    return Err(Error::Other(
+                        "unexpected \"=\" while decoding base64 sequence".to_owned(),
+                    ));
                 }
                 buf <<= 6;
             }
             _ => {
+                if finished || padding_started {
+                    return Err(Error::Other("invalid base64 end sequence".to_owned()));
+                }
                 let value = pg_base64_value(ch).ok_or_else(|| {
                     Error::Other(format!(
                         "invalid symbol {} found while decoding base64 sequence",
@@ -183,6 +201,11 @@ fn pg_decode_base64(data: &str) -> Result<Vec<u8>> {
             }
             buf = 0;
             pos = 0;
+            if end != 0 {
+                finished = true;
+                end = 0;
+                padding_started = false;
+            }
         }
     }
 
@@ -234,21 +257,30 @@ pub(in super::super) fn eval_encode_function(
     };
 
     let out = if fmt.eq_ignore_ascii_case("base64") {
-        pg_encode_base64(&data)
+        pg_encode_base64(&data)?
     } else if fmt.eq_ignore_ascii_case("hex") {
+        check_output_byte_size(data.len().saturating_mul(2))?;
         hex::encode(&data)
     } else if fmt.eq_ignore_ascii_case("escape") {
-        bytea_encode_escape(&data)
+        bytea_encode_escape(&data)?
     } else {
         return Err(pg_unknown_encoding_error(&fmt));
     };
     Ok(StoredValue::Text(out))
 }
 
-fn pg_encode_base64(data: &[u8]) -> String {
+fn pg_encode_base64(data: &[u8]) -> Result<String> {
+    let encoded_len = (data.len().saturating_add(2) / 3).saturating_mul(4);
+    let newline_count = if encoded_len > 76 {
+        (encoded_len - 1) / 76
+    } else {
+        0
+    };
+    check_output_byte_size(encoded_len.saturating_add(newline_count))?;
+
     let encoded = base64::encode(data);
     if encoded.len() <= 76 {
-        return encoded;
+        return Ok(encoded);
     }
     let mut out = String::with_capacity(encoded.len() + encoded.len() / 76);
     for (idx, chunk) in encoded.as_bytes().chunks(76).enumerate() {
@@ -257,7 +289,7 @@ fn pg_encode_base64(data: &[u8]) -> String {
         }
         out.push_str(std::str::from_utf8(chunk).expect("base64 output is ASCII"));
     }
-    out
+    Ok(out)
 }
 
 pub(in super::super) fn eval_decode_function(
@@ -287,7 +319,7 @@ pub(in super::super) fn eval_decode_function(
     let out = if fmt.eq_ignore_ascii_case("base64") {
         pg_decode_base64(&data)?
     } else if fmt.eq_ignore_ascii_case("hex") {
-        hex::decode(data.trim()).map_err(pg_decode_hex_error)?
+        hex::decode(data).map_err(pg_decode_hex_error)?
     } else if fmt.eq_ignore_ascii_case("escape") {
         bytea_decode_escape(&data)?
     } else {
@@ -371,12 +403,36 @@ mod tests {
             eval_decode_function(
                 "decode",
                 vec![
-                    StoredValue::Text("QQ=Q".to_owned()),
+                    StoredValue::Text("QQ==".to_owned()),
                     StoredValue::Text("base64".to_owned()),
                 ],
             )
             .unwrap(),
             StoredValue::Bytes(vec![b'A'])
+        );
+        assert_eq!(
+            eval_decode_function(
+                "decode",
+                vec![
+                    StoredValue::Text("QQ=Q".to_owned()),
+                    StoredValue::Text("base64".to_owned()),
+                ],
+            )
+            .unwrap_err()
+            .to_string(),
+            "invalid base64 end sequence"
+        );
+        assert_eq!(
+            eval_decode_function(
+                "decode",
+                vec![
+                    StoredValue::Text("QQ==AA==".to_owned()),
+                    StoredValue::Text("base64".to_owned()),
+                ],
+            )
+            .unwrap_err()
+            .to_string(),
+            "invalid base64 end sequence"
         );
         assert_eq!(
             eval_decode_function(
@@ -394,6 +450,18 @@ mod tests {
             eval_decode_function(
                 "decode",
                 vec![
+                    StoredValue::Text(" 61 ".to_owned()),
+                    StoredValue::Text("hex".to_owned()),
+                ],
+            )
+            .unwrap_err()
+            .to_string(),
+            "invalid hexadecimal digit: \" \""
+        );
+        assert_eq!(
+            eval_decode_function(
+                "decode",
+                vec![
                     StoredValue::Text("QQ=".to_owned()),
                     StoredValue::Text("base64".to_owned()),
                 ],
@@ -402,6 +470,39 @@ mod tests {
             .to_string(),
             "invalid base64 end sequence"
         );
+    }
+
+    #[test]
+    fn encode_rejects_outputs_above_scalar_limit_before_allocating() {
+        let err = eval_encode_function(
+            "encode",
+            vec![
+                StoredValue::Bytes(vec![0; MAX_STRING_OUTPUT_BYTES / 2 + 1]),
+                StoredValue::Text("hex".to_owned()),
+            ],
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("requested length too large"));
+
+        let err = eval_encode_function(
+            "encode",
+            vec![
+                StoredValue::Bytes(vec![0; MAX_STRING_OUTPUT_BYTES / 4 * 3 + 1]),
+                StoredValue::Text("base64".to_owned()),
+            ],
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("requested length too large"));
+
+        let err = eval_encode_function(
+            "encode",
+            vec![
+                StoredValue::Bytes(vec![0xff; MAX_STRING_OUTPUT_BYTES / 4 + 1]),
+                StoredValue::Text("escape".to_owned()),
+            ],
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("requested length too large"));
     }
 
     #[test]

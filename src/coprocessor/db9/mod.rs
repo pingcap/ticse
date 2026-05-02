@@ -525,7 +525,7 @@ fn db9_function_signature_supported_by_surface(
         }
         "date" => {
             args.len() == 1
-                && db9_date_input_type_supported(args[0].get_return_type())
+                && db9_date_function_input_type_supported(args[0].get_return_type())
                 && return_type.get_kind() == Db9TypeKind::Db9TypeKindDate
         }
         "age" => {
@@ -546,7 +546,7 @@ fn db9_function_signature_supported_by_surface(
             args.len() == 3
                 && args[0].get_return_type().get_kind() == Db9TypeKind::Db9TypeKindInt32
                 && args[1].get_return_type().get_kind() == Db9TypeKind::Db9TypeKindInt32
-                && db9_numeric_type_supported(args[2].get_return_type())
+                && db9_primitive_numeric_type_supported(args[2].get_return_type())
                 && return_type.get_kind() == Db9TypeKind::Db9TypeKindTime
         }
         "make_timestamp" => {
@@ -554,7 +554,7 @@ fn db9_function_signature_supported_by_surface(
                 && args[..5]
                     .iter()
                     .all(|arg| arg.get_return_type().get_kind() == Db9TypeKind::Db9TypeKindInt32)
-                && db9_numeric_type_supported(args[5].get_return_type())
+                && db9_primitive_numeric_type_supported(args[5].get_return_type())
                 && return_type.get_kind() == Db9TypeKind::Db9TypeKindTimestamp
         }
         "make_interval" => {
@@ -564,13 +564,13 @@ fn db9_function_signature_supported_by_surface(
                     .take(6)
                     .all(|arg| arg.get_return_type().get_kind() == Db9TypeKind::Db9TypeKindInt32)
                 && args.get(6).map_or(true, |arg| {
-                    db9_numeric_type_supported(arg.get_return_type())
+                    db9_primitive_numeric_type_supported(arg.get_return_type())
                 })
                 && return_type.get_kind() == Db9TypeKind::Db9TypeKindInterval
         }
         "to_timestamp" => {
             args.len() == 1
-                && db9_numeric_type_supported(args[0].get_return_type())
+                && db9_primitive_numeric_type_supported(args[0].get_return_type())
                 && return_type.get_kind() == Db9TypeKind::Db9TypeKindTimestamptz
         }
         "__db9_like" | "__db9_ilike" | "__db9_not_like" | "__db9_not_ilike" => {
@@ -797,6 +797,14 @@ fn db9_date_input_type_supported(data_type: &Db9Type) -> bool {
             Db9TypeKind::Db9TypeKindDate
                 | Db9TypeKind::Db9TypeKindTimestamp
                 | Db9TypeKind::Db9TypeKindTimestamptz
+        )
+}
+
+fn db9_date_function_input_type_supported(data_type: &Db9Type) -> bool {
+    db9_text_like_type_supported(data_type)
+        || matches!(
+            data_type.get_kind(),
+            Db9TypeKind::Db9TypeKindDate | Db9TypeKind::Db9TypeKindTimestamp
         )
 }
 
@@ -3050,7 +3058,7 @@ fn request_surface_validates_temporal_pushdown_contract() {
             "date_trunc",
             Db9TypeKind::Db9TypeKindTimestamp,
             vec![
-                test_db9_text_const_expr("hour"),
+                test_db9_text_const_expr(" hour "),
                 test_db9_column_expr(0, Db9TypeKind::Db9TypeKindTimestamp),
             ],
         )),
@@ -3103,6 +3111,67 @@ fn request_surface_validates_temporal_pushdown_contract() {
         "unexpected error: {}",
         err
     );
+
+    let timestamptz_date = test_db9_projection_request(test_db9_func_expr(
+        "date",
+        Db9TypeKind::Db9TypeKindDate,
+        vec![test_db9_column_expr(0, Db9TypeKind::Db9TypeKindTimestamptz)],
+    ));
+    let err = validate_db9_request_expression_surface(&timestamptz_date).unwrap_err();
+    assert!(
+        err.to_string().contains("signature is not supported"),
+        "unexpected error: {}",
+        err
+    );
+
+    for request in [
+        test_db9_projection_request(test_db9_func_expr(
+            "make_time",
+            Db9TypeKind::Db9TypeKindTime,
+            vec![
+                test_db9_column_expr(0, Db9TypeKind::Db9TypeKindInt32),
+                test_db9_column_expr(1, Db9TypeKind::Db9TypeKindInt32),
+                test_db9_column_expr(2, Db9TypeKind::Db9TypeKindNumeric),
+            ],
+        )),
+        test_db9_projection_request(test_db9_func_expr(
+            "make_timestamp",
+            Db9TypeKind::Db9TypeKindTimestamp,
+            vec![
+                test_db9_column_expr(0, Db9TypeKind::Db9TypeKindInt32),
+                test_db9_column_expr(1, Db9TypeKind::Db9TypeKindInt32),
+                test_db9_column_expr(2, Db9TypeKind::Db9TypeKindInt32),
+                test_db9_column_expr(3, Db9TypeKind::Db9TypeKindInt32),
+                test_db9_column_expr(4, Db9TypeKind::Db9TypeKindInt32),
+                test_db9_column_expr(5, Db9TypeKind::Db9TypeKindNumeric),
+            ],
+        )),
+        test_db9_projection_request(test_db9_func_expr(
+            "make_interval",
+            Db9TypeKind::Db9TypeKindInterval,
+            vec![
+                test_db9_column_expr(0, Db9TypeKind::Db9TypeKindInt32),
+                test_db9_column_expr(1, Db9TypeKind::Db9TypeKindInt32),
+                test_db9_column_expr(2, Db9TypeKind::Db9TypeKindInt32),
+                test_db9_column_expr(3, Db9TypeKind::Db9TypeKindInt32),
+                test_db9_column_expr(4, Db9TypeKind::Db9TypeKindInt32),
+                test_db9_column_expr(5, Db9TypeKind::Db9TypeKindInt32),
+                test_db9_column_expr(6, Db9TypeKind::Db9TypeKindNumeric),
+            ],
+        )),
+        test_db9_projection_request(test_db9_func_expr(
+            "to_timestamp",
+            Db9TypeKind::Db9TypeKindTimestamptz,
+            vec![test_db9_column_expr(0, Db9TypeKind::Db9TypeKindNumeric)],
+        )),
+    ] {
+        let err = validate_db9_request_expression_surface(&request).unwrap_err();
+        assert!(
+            err.to_string().contains("signature is not supported"),
+            "unexpected error: {}",
+            err
+        );
+    }
 
     let unsupported_extract_interval = test_db9_projection_request(test_db9_func_expr(
         "extract",
@@ -5191,6 +5260,17 @@ fn datetime_functions_evaluate_timestamp_inputs() {
         eval_date_part_function(
             "date_part",
             vec![
+                StoredValue::Text(" day ".to_owned()),
+                StoredValue::Timestamp(timestamp),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Float64(2.0)
+    );
+    assert_eq!(
+        eval_date_part_function(
+            "date_part",
+            vec![
                 StoredValue::Text("second".to_owned()),
                 StoredValue::Timestamp(1_704_198_896_789),
             ],
@@ -5203,6 +5283,17 @@ fn datetime_functions_evaluate_timestamp_inputs() {
             "date_trunc",
             vec![
                 StoredValue::Text("hour".to_owned()),
+                StoredValue::Timestamp(timestamp),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Timestamp(1_704_196_800_000)
+    );
+    assert_eq!(
+        eval_date_trunc_function(
+            "date_trunc",
+            vec![
+                StoredValue::Text(" hour ".to_owned()),
                 StoredValue::Timestamp(timestamp),
             ],
         )
@@ -5304,6 +5395,20 @@ fn datetime_functions_evaluate_timestamp_inputs() {
         )
         .unwrap(),
         StoredValue::Float64(273_906.5)
+    );
+    assert_eq!(
+        eval_date_part_function(
+            "date_part",
+            vec![
+                StoredValue::Text("second".to_owned()),
+                StoredValue::Interval(StoredIntervalValue {
+                    months: 0,
+                    millis: 273_906_500,
+                }),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Float64(6.5)
     );
     assert_eq!(
         eval_age_function(
@@ -5658,6 +5763,27 @@ fn function_call_aliases_dispatch_to_existing_scalar_evaluators() {
         .unwrap(),
         StoredValue::Timestamp(expected_timestamptz)
     );
+}
+
+#[cfg(test)]
+#[test]
+fn lower_upper_reject_unicode_case_outputs_above_scalar_limit() {
+    let table = test_db9_table(&[]);
+    let row = StoredRow { values: vec![] };
+    let expanding_lowercase = char::from_u32(0x0130).unwrap().to_string();
+
+    let err = eval_function_call(
+        &test_db9_func_call(
+            "lower",
+            vec![test_db9_text_const_expr(
+                &expanding_lowercase.repeat(MAX_STRING_OUTPUT_BYTES / 3 + 2),
+            )],
+        ),
+        &table,
+        &row,
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("requested length too large"));
 }
 
 #[cfg(test)]
@@ -7277,11 +7403,11 @@ fn eval_function_call(
 
     match function_name.as_str() {
         "lower" => eval_unary_function(&function_name, args, |value| match value {
-            StoredValue::Text(text) => Ok(StoredValue::Text(text.to_lowercase())),
+            StoredValue::Text(text) => map_text_case_checked(&text, CaseMapping::Lower),
             other => Ok(other),
         }),
         "upper" => eval_unary_function(&function_name, args, |value| match value {
-            StoredValue::Text(text) => Ok(StoredValue::Text(text.to_uppercase())),
+            StoredValue::Text(text) => map_text_case_checked(&text, CaseMapping::Upper),
             other => Ok(other),
         }),
         "length" | "char_length" | "character_length" => {
@@ -8329,6 +8455,42 @@ fn check_output_byte_size(byte_len: usize) -> Result<()> {
     Ok(())
 }
 
+fn push_str_checked(out: &mut String, value: &str) -> Result<()> {
+    check_output_byte_size(out.len().saturating_add(value.len()))?;
+    out.push_str(value);
+    Ok(())
+}
+
+fn push_char_checked(out: &mut String, value: char) -> Result<()> {
+    check_output_byte_size(out.len().saturating_add(value.len_utf8()))?;
+    out.push(value);
+    Ok(())
+}
+
+enum CaseMapping {
+    Lower,
+    Upper,
+}
+
+fn map_text_case_checked(text: &str, mapping: CaseMapping) -> Result<StoredValue> {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match mapping {
+            CaseMapping::Lower => {
+                for mapped in ch.to_lowercase() {
+                    push_char_checked(&mut out, mapped)?;
+                }
+            }
+            CaseMapping::Upper => {
+                for mapped in ch.to_uppercase() {
+                    push_char_checked(&mut out, mapped)?;
+                }
+            }
+        }
+    }
+    Ok(StoredValue::Text(out))
+}
+
 fn check_pad_output_size(
     base_len: usize,
     needed: usize,
@@ -8357,13 +8519,13 @@ fn format_argument(value: &StoredValue, specifier: char) -> Result<String> {
             StoredValue::Null => Err(Error::Other(
                 "null values cannot be formatted as an SQL identifier".to_owned(),
             )),
-            StoredValue::Text(text) => Ok(quote_ident_string(text)),
-            other => Ok(quote_ident_string(&stored_value_to_string(other)?)),
+            StoredValue::Text(text) => quote_ident_string(text),
+            other => quote_ident_string(&stored_value_to_string(other)?),
         },
         'L' => match value {
             StoredValue::Null => Ok("NULL".to_owned()),
-            StoredValue::Text(text) => Ok(quote_literal_string(text)),
-            other => Ok(quote_literal_string(&stored_value_to_string(other)?)),
+            StoredValue::Text(text) => quote_literal_string(text),
+            other => quote_literal_string(&stored_value_to_string(other)?),
         },
         _ => Err(format_specifier_error(specifier)),
     }
@@ -8375,33 +8537,66 @@ fn format_specifier_error(specifier: char) -> Error {
     ))
 }
 
-fn quote_literal_string(value: &str) -> String {
-    let mut escaped = String::with_capacity(value.len());
+fn quote_literal_string(value: &str) -> Result<String> {
+    let mut escaped_len = 0usize;
     let mut has_backslash = false;
     for ch in value.chars() {
-        match ch {
-            '\'' => escaped.push_str("''"),
+        escaped_len = escaped_len.saturating_add(match ch {
+            '\'' => 2,
             '\\' => {
                 has_backslash = true;
-                escaped.push_str("\\\\");
+                2
             }
-            _ => escaped.push(ch),
+            _ => ch.len_utf8(),
+        });
+    }
+
+    let quote_prefix_len: usize = if has_backslash { 2 } else { 1 };
+    let output_len = quote_prefix_len
+        .saturating_add(escaped_len)
+        .saturating_add(1);
+    check_output_byte_size(output_len)?;
+
+    let mut out = String::with_capacity(output_len);
+    if has_backslash {
+        out.push('E');
+    }
+    out.push('\'');
+    for ch in value.chars() {
+        match ch {
+            '\'' => out.push_str("''"),
+            '\\' => out.push_str("\\\\"),
+            _ => out.push(ch),
         }
     }
-    if has_backslash {
-        format!("E'{escaped}'")
-    } else {
-        format!("'{escaped}'")
-    }
+    out.push('\'');
+    Ok(out)
 }
 
-fn quote_ident_string(ident: &str) -> String {
+fn quote_ident_string(ident: &str) -> Result<String> {
     let needs_quote = ident.is_empty() || !is_simple_unquoted_ident(ident) || is_sql_keyword(ident);
-    if needs_quote {
-        format!("\"{}\"", ident.replace('"', "\"\""))
-    } else {
-        ident.to_owned()
+    if !needs_quote {
+        check_output_byte_size(ident.len())?;
+        return Ok(ident.to_owned());
     }
+
+    let escaped_len = ident.chars().fold(0usize, |len, ch| {
+        len.saturating_add(if ch == '"' { 2 } else { ch.len_utf8() })
+    });
+    let output_len = escaped_len.saturating_add(2);
+    check_output_byte_size(output_len)?;
+
+    let mut out = String::with_capacity(output_len);
+    out.push('"');
+    for ch in ident.chars() {
+        if ch == '"' {
+            out.push_str("\"\"");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('"');
+    Ok(out)
 }
 
 fn is_simple_unquoted_ident(ident: &str) -> bool {
@@ -8416,10 +8611,9 @@ fn is_simple_unquoted_ident(ident: &str) -> bool {
 }
 
 fn is_sql_keyword(ident: &str) -> bool {
-    let upper = ident.to_ascii_uppercase();
     PG_NON_UNRESERVED_KEYWORDS
-        .binary_search(&upper.as_str())
-        .is_ok()
+        .iter()
+        .any(|keyword| ident.eq_ignore_ascii_case(keyword))
 }
 
 static PG_NON_UNRESERVED_KEYWORDS: &[&str] = &[
