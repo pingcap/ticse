@@ -70,6 +70,8 @@ const TABLE_SCAN_REQUIRED: &str = "DB9 table scan kind is required for engine MV
 const DB9_AGGREGATE_LIMIT_UNSUPPORTED: &str = "DB9 aggregate requests do not support LIMIT";
 const DB9_AGGREGATE_PROJECTION_UNSUPPORTED: &str =
     "DB9 aggregate requests do not support projection lists";
+const DB9_AGGREGATE_LOCAL_ONLY_UNSUPPORTED: &str =
+    "DB9 aggregate requests are not supported by this codec surface";
 const DB9_JSONB_BINARY_MAGIC: &[u8] = b"\0db9jb1";
 const DB9_JSONB_TEXT_MAGIC: &[u8] = b"\0db9jb2";
 const MAX_DB9_REGEX_CACHE_SIZE: usize = 256;
@@ -104,6 +106,9 @@ fn db9_unpaired_function_name(function_name: &str) -> bool {
             | "regexp_match"
             | "regexp_matches"
             | "regexp_split_to_array"
+            | "extract"
+            | "date_trunc"
+            | "to_char"
             | "json_array_length"
             | "jsonb_array_length"
             | "json_typeof"
@@ -211,7 +216,10 @@ fn validate_db9_regex_request_surface(
     Ok(())
 }
 
-fn validate_db9_function_request_surface(func_call: &Db9FuncCallExpr) -> Result<()> {
+fn validate_db9_function_request_surface(
+    return_type: &Db9Type,
+    func_call: &Db9FuncCallExpr,
+) -> Result<()> {
     let function_name = func_call.get_function_name().to_ascii_lowercase();
     if db9_unpaired_function_name(&function_name) {
         return Err(Error::Other(format!(
@@ -219,9 +227,114 @@ fn validate_db9_function_request_surface(func_call: &Db9FuncCallExpr) -> Result<
             function_name
         )));
     }
+    validate_db9_function_signature_surface(return_type, &function_name, func_call)?;
     validate_db9_regex_request_surface(&function_name, func_call)?;
     for arg in func_call.get_args() {
         validate_db9_expr_request_surface(arg)?;
+    }
+    Ok(())
+}
+
+fn validate_db9_function_signature_surface(
+    return_type: &Db9Type,
+    function_name: &str,
+    func_call: &Db9FuncCallExpr,
+) -> Result<()> {
+    match function_name {
+        "date_part" => validate_db9_date_part_request_surface(return_type, func_call),
+        "mod" => validate_db9_mod_request_surface(return_type, func_call),
+        _ => Ok(()),
+    }
+}
+
+fn db9_expr_type_kind(expr: &Db9Expr) -> Db9TypeKind {
+    expr.get_return_type().get_kind()
+}
+
+fn validate_db9_date_part_request_surface(
+    return_type: &Db9Type,
+    func_call: &Db9FuncCallExpr,
+) -> Result<()> {
+    if return_type.get_kind() != Db9TypeKind::Db9TypeKindFloat64 {
+        return Err(Error::Other(format!(
+            "DB9 function 'date_part' return type {:?} does not match Db9TypeKindFloat64",
+            return_type.get_kind()
+        )));
+    }
+    let args = func_call.get_args();
+    if args.len() != 2 {
+        return Err(Error::Other(format!(
+            "DB9 function 'date_part' is not supported by this codec surface for {} arguments",
+            args.len()
+        )));
+    }
+    let Some(field) = db9_expr_text_constant(&args[0])? else {
+        return Err(Error::Other(
+            "DB9 function 'date_part' requires a constant TEXT field for this codec surface"
+                .to_owned(),
+        ));
+    };
+    if !matches!(
+        field.trim().to_ascii_lowercase().as_str(),
+        "year" | "month" | "day" | "hour" | "minute" | "second" | "epoch"
+    ) {
+        return Err(Error::Other(format!(
+            "DB9 function 'date_part' field '{}' is not supported by this codec surface",
+            field
+        )));
+    }
+    if !matches!(
+        db9_expr_type_kind(&args[1]),
+        Db9TypeKind::Db9TypeKindInterval
+    ) {
+        return Err(Error::Other(
+            "DB9 function 'date_part' only supports INTERVAL input on this codec surface"
+                .to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_db9_mod_request_surface(
+    return_type: &Db9Type,
+    func_call: &Db9FuncCallExpr,
+) -> Result<()> {
+    let args = func_call.get_args();
+    if args.len() != 2 {
+        return Err(Error::Other(format!(
+            "DB9 function 'mod' expects 2 args, got {}",
+            args.len()
+        )));
+    }
+    let left = db9_expr_type_kind(&args[0]);
+    let right = db9_expr_type_kind(&args[1]);
+    let supported = matches!(
+        (left, right),
+        (Db9TypeKind::Db9TypeKindInt32, Db9TypeKind::Db9TypeKindInt32)
+            | (Db9TypeKind::Db9TypeKindInt64, Db9TypeKind::Db9TypeKindInt64)
+            | (
+                Db9TypeKind::Db9TypeKindFloat64,
+                Db9TypeKind::Db9TypeKindFloat64
+            )
+    );
+    if !supported {
+        return Err(Error::Other(format!(
+            "DB9 function 'mod' does not support {:?} and {:?} on this codec surface",
+            left, right
+        )));
+    }
+    let expected_return = match left {
+        Db9TypeKind::Db9TypeKindInt32 => Db9TypeKind::Db9TypeKindInt32,
+        Db9TypeKind::Db9TypeKindInt64 => Db9TypeKind::Db9TypeKindInt64,
+        Db9TypeKind::Db9TypeKindFloat64 => Db9TypeKind::Db9TypeKindFloat64,
+        _ => unreachable!("unsupported MOD signature already rejected"),
+    };
+    let return_kind = return_type.get_kind();
+    if return_kind != expected_return {
+        return Err(Error::Other(format!(
+            "DB9 function 'mod' return type {:?} does not match {:?}",
+            return_kind, expected_return
+        )));
     }
     Ok(())
 }
@@ -239,9 +352,11 @@ fn validate_db9_expr_request_surface(expr: &Db9Expr) -> Result<()> {
         Some(Db9Expr_oneof_expr::IsNull(is_null)) => {
             validate_db9_expr_request_surface(is_null.get_expr())
         }
-        Some(Db9Expr_oneof_expr::Cast(cast)) => validate_db9_expr_request_surface(cast.get_expr()),
+        Some(Db9Expr_oneof_expr::Cast(_)) => Err(Error::Other(
+            "DB9 CAST expressions are not supported by this codec surface".to_owned(),
+        )),
         Some(Db9Expr_oneof_expr::FuncCall(func_call)) => {
-            validate_db9_function_request_surface(func_call)
+            validate_db9_function_request_surface(expr.get_return_type(), func_call)
         }
         None => Err(Error::Other("DB9 expression is missing payload".to_owned())),
     }
@@ -255,15 +370,9 @@ fn validate_db9_request_expression_surface(request: &Db9DagRequest) -> Result<()
         validate_db9_expr_request_surface(projection.get_expr())?;
     }
     if request.has_aggregate() {
-        let aggregate = request.get_aggregate();
-        for group_key in aggregate.get_group_keys() {
-            validate_db9_expr_request_surface(group_key)?;
-        }
-        for spec in aggregate.get_aggregates() {
-            if spec.has_arg() {
-                validate_db9_expr_request_surface(spec.get_arg())?;
-            }
-        }
+        return Err(Error::Other(
+            DB9_AGGREGATE_LOCAL_ONLY_UNSUPPORTED.to_owned(),
+        ));
     }
     Ok(())
 }
@@ -1921,6 +2030,9 @@ fn request_surface_rejects_unpaired_functions_and_operators() {
         ("regexp_match", Db9TypeKind::Db9TypeKindArray),
         ("regexp_matches", Db9TypeKind::Db9TypeKindArray),
         ("regexp_split_to_array", Db9TypeKind::Db9TypeKindArray),
+        ("extract", Db9TypeKind::Db9TypeKindFloat64),
+        ("date_trunc", Db9TypeKind::Db9TypeKindTimestamp),
+        ("to_char", Db9TypeKind::Db9TypeKindText),
     ] {
         let request =
             test_db9_projection_request(test_db9_func_expr(function_name, return_kind, vec![]));
@@ -1981,6 +2093,143 @@ fn request_surface_rejects_regex_patterns_outside_paired_gate() {
         ],
     ));
     validate_db9_request_expression_surface(&paired_safe).unwrap();
+}
+
+#[cfg(test)]
+#[test]
+fn request_surface_rejects_cast_expressions() {
+    let request = test_db9_projection_request(test_db9_cast_expr(
+        test_db9_column_expr(0, Db9TypeKind::Db9TypeKindInt64),
+        Db9TypeKind::Db9TypeKindText,
+    ));
+    let err = validate_db9_request_expression_surface(&request).unwrap_err();
+    assert!(
+        err.to_string().contains("CAST expressions"),
+        "unexpected error: {}",
+        err
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn request_surface_rejects_aggregate_requests() {
+    let request = test_db9_grouped_count_request();
+    let err = validate_db9_request_expression_surface(&request).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("aggregate requests are not supported"),
+        "unexpected error: {}",
+        err
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn request_surface_rejects_unsupported_temporal_signatures() {
+    for timestamp_kind in [
+        Db9TypeKind::Db9TypeKindTimestamp,
+        Db9TypeKind::Db9TypeKindTimestamptz,
+    ] {
+        let request = test_db9_projection_request(test_db9_func_expr(
+            "date_part",
+            Db9TypeKind::Db9TypeKindFloat64,
+            vec![
+                test_db9_text_const_expr("epoch"),
+                test_db9_column_expr(0, timestamp_kind),
+            ],
+        ));
+        let err = validate_db9_request_expression_surface(&request).unwrap_err();
+        assert!(
+            err.to_string().contains("only supports INTERVAL input"),
+            "unexpected error for {:?}: {}",
+            timestamp_kind,
+            err
+        );
+    }
+
+    let bad_return = test_db9_projection_request(test_db9_func_expr(
+        "date_part",
+        Db9TypeKind::Db9TypeKindInt64,
+        vec![
+            test_db9_text_const_expr("epoch"),
+            test_db9_column_expr(0, Db9TypeKind::Db9TypeKindInterval),
+        ],
+    ));
+    let err = validate_db9_request_expression_surface(&bad_return).unwrap_err();
+    assert!(
+        err.to_string().contains("return type"),
+        "unexpected error: {}",
+        err
+    );
+
+    let interval_request = test_db9_projection_request(test_db9_func_expr(
+        "date_part",
+        Db9TypeKind::Db9TypeKindFloat64,
+        vec![
+            test_db9_text_const_expr("epoch"),
+            test_db9_column_expr(0, Db9TypeKind::Db9TypeKindInterval),
+        ],
+    ));
+    validate_db9_request_expression_surface(&interval_request).unwrap();
+}
+
+#[cfg(test)]
+#[test]
+fn request_surface_rejects_unsupported_mod_signatures() {
+    let mixed_width = test_db9_projection_request(test_db9_func_expr(
+        "mod",
+        Db9TypeKind::Db9TypeKindInt64,
+        vec![
+            test_db9_column_expr(0, Db9TypeKind::Db9TypeKindInt32),
+            test_db9_column_expr(1, Db9TypeKind::Db9TypeKindInt64),
+        ],
+    ));
+    let err = validate_db9_request_expression_surface(&mixed_width).unwrap_err();
+    assert!(
+        err.to_string().contains("does not support"),
+        "unexpected error: {}",
+        err
+    );
+
+    let numeric = test_db9_projection_request(test_db9_func_expr(
+        "mod",
+        Db9TypeKind::Db9TypeKindNumeric,
+        vec![
+            test_db9_column_expr(0, Db9TypeKind::Db9TypeKindNumeric),
+            test_db9_column_expr(1, Db9TypeKind::Db9TypeKindNumeric),
+        ],
+    ));
+    let err = validate_db9_request_expression_surface(&numeric).unwrap_err();
+    assert!(
+        err.to_string().contains("does not support"),
+        "unexpected error: {}",
+        err
+    );
+
+    let wrong_return = test_db9_projection_request(test_db9_func_expr(
+        "mod",
+        Db9TypeKind::Db9TypeKindInt64,
+        vec![
+            test_db9_column_expr(0, Db9TypeKind::Db9TypeKindInt32),
+            test_db9_column_expr(1, Db9TypeKind::Db9TypeKindInt32),
+        ],
+    ));
+    let err = validate_db9_request_expression_surface(&wrong_return).unwrap_err();
+    assert!(
+        err.to_string().contains("return type"),
+        "unexpected error: {}",
+        err
+    );
+
+    let supported = test_db9_projection_request(test_db9_func_expr(
+        "mod",
+        Db9TypeKind::Db9TypeKindInt64,
+        vec![
+            test_db9_column_expr(0, Db9TypeKind::Db9TypeKindInt64),
+            test_db9_column_expr(1, Db9TypeKind::Db9TypeKindInt64),
+        ],
+    ));
+    validate_db9_request_expression_surface(&supported).unwrap();
 }
 
 #[cfg(test)]
@@ -4620,6 +4869,34 @@ fn extended_math_functions_match_server_semantics() {
         compare_values(&float_mod_zero, &StoredValue::Float64(1.0)).unwrap(),
         Some(Ordering::Greater)
     );
+    assert_eq!(
+        eval_mod_function("mod", vec![StoredValue::Null, StoredValue::Int64(3)]).unwrap(),
+        StoredValue::Null
+    );
+    let mixed_mod =
+        eval_mod_function("mod", vec![StoredValue::Int32(7), StoredValue::Int64(3)]).unwrap_err();
+    assert!(mixed_mod.to_string().contains("does not support"));
+    let numeric_mod = eval_mod_function(
+        "mod",
+        vec![
+            StoredValue::Numeric(StoredDecimal {
+                lo: 7,
+                mid: 0,
+                hi: 0,
+                negative: false,
+                scale: 0,
+            }),
+            StoredValue::Numeric(StoredDecimal {
+                lo: 3,
+                mid: 0,
+                hi: 0,
+                negative: false,
+                scale: 0,
+            }),
+        ],
+    )
+    .unwrap_err();
+    assert!(numeric_mod.to_string().contains("does not support"));
     assert_eq!(
         eval_sign_function("sign", vec![StoredValue::Int32(-7)]).unwrap(),
         StoredValue::Int32(-1)
