@@ -16,7 +16,8 @@ use kvproto::{
     db9_coprocessor::{
         Db9AggregateMode, Db9BinaryOp, Db9ColumnRefExpr, Db9DagRequest, Db9Expr,
         Db9Expr_oneof_expr, Db9FuncCallExpr, Db9IndexInfo, Db9NamedExpr, Db9Null, Db9Row,
-        Db9ScanKind, Db9SelectResponse, Db9TableInfo, Db9Type, Db9TypeKind, Db9UnaryOp, Db9Value,
+        Db9ScanKind, Db9SelectResponse, Db9TableInfo, Db9Type, Db9TypeKind, Db9UnaryExpr,
+        Db9UnaryOp, Db9Value,
     },
     kvrpcpb,
 };
@@ -329,6 +330,32 @@ fn validate_db9_function_signature_surface(
             "DB9 function '{}' signature is not supported by this codec surface",
             function_name
         ))),
+    }
+}
+
+fn validate_db9_unary_request_surface(unary: &Db9UnaryExpr) -> Result<()> {
+    let operand = unary.get_operand();
+    validate_db9_expr_request_surface(operand)?;
+    let operand_type = operand.get_return_type();
+    let supported = match unary.get_op() {
+        Db9UnaryOp::Db9UnaryOpNot => operand_type.get_kind() == Db9TypeKind::Db9TypeKindBoolean,
+        Db9UnaryOp::Db9UnaryOpNeg | Db9UnaryOp::Db9UnaryOpPos => {
+            db9_primitive_numeric_type_supported(operand_type)
+        }
+        Db9UnaryOp::Db9UnaryOpUnspecified => {
+            return Err(Error::Other(
+                "DB9 unary expression is missing operator".to_owned(),
+            ));
+        }
+    };
+    if supported {
+        Ok(())
+    } else {
+        Err(Error::Other(format!(
+            "DB9 unary operator {:?} is not supported for {:?}",
+            unary.get_op(),
+            operand_type.get_kind()
+        )))
     }
 }
 
@@ -1215,9 +1242,7 @@ fn validate_db9_expr_request_surface(expr: &Db9Expr) -> Result<()> {
             validate_db9_expr_request_surface(binary.get_left())?;
             validate_db9_expr_request_surface(binary.get_right())
         }
-        Some(Db9Expr_oneof_expr::Unary(unary)) => {
-            validate_db9_expr_request_surface(unary.get_operand())
-        }
+        Some(Db9Expr_oneof_expr::Unary(unary)) => validate_db9_unary_request_surface(unary),
         Some(Db9Expr_oneof_expr::IsNull(is_null)) => {
             validate_db9_expr_request_surface(is_null.get_expr())
         }
@@ -3028,6 +3053,41 @@ fn request_surface_rejects_aggregate_requests() {
 
 #[cfg(test)]
 #[test]
+fn request_surface_validates_unary_operand_types() {
+    let valid = test_db9_projection_request(test_db9_unary_expr(
+        Db9UnaryOp::Db9UnaryOpNot,
+        Db9TypeKind::Db9TypeKindBoolean,
+        test_db9_bool_const_expr(true),
+    ));
+    validate_db9_request_expression_surface(&valid).unwrap();
+
+    let invalid_not = test_db9_projection_request(test_db9_unary_expr(
+        Db9UnaryOp::Db9UnaryOpNot,
+        Db9TypeKind::Db9TypeKindBoolean,
+        test_db9_int32_const_expr(1),
+    ));
+    let err = validate_db9_request_expression_surface(&invalid_not).unwrap_err();
+    assert!(
+        err.to_string().contains("not supported"),
+        "unexpected error: {}",
+        err
+    );
+
+    let invalid_neg = test_db9_projection_request(test_db9_unary_expr(
+        Db9UnaryOp::Db9UnaryOpNeg,
+        Db9TypeKind::Db9TypeKindInt32,
+        test_db9_text_const_expr("x"),
+    ));
+    let err = validate_db9_request_expression_surface(&invalid_neg).unwrap_err();
+    assert!(
+        err.to_string().contains("not supported"),
+        "unexpected error: {}",
+        err
+    );
+}
+
+#[cfg(test)]
+#[test]
 fn request_surface_validates_temporal_pushdown_contract() {
     for request in [
         test_db9_projection_request(test_db9_func_expr(
@@ -3327,6 +3387,17 @@ fn test_db9_cast_expr(expr: Db9Expr, target_kind: Db9TypeKind) -> Db9Expr {
     cast.set_expr(expr);
     cast.set_target_type(test_db9_type(target_kind));
     out.set_cast(cast);
+    out
+}
+
+#[cfg(test)]
+fn test_db9_unary_expr(op: Db9UnaryOp, return_kind: Db9TypeKind, operand: Db9Expr) -> Db9Expr {
+    let mut out = Db9Expr::default();
+    out.set_return_type(test_db9_type(return_kind));
+    let mut unary = Db9UnaryExpr::default();
+    unary.set_op(op);
+    unary.set_operand(operand);
+    out.set_unary(unary);
     out
 }
 
