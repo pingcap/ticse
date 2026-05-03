@@ -333,30 +333,121 @@ fn validate_db9_function_signature_surface(
     }
 }
 
-fn validate_db9_unary_request_surface(unary: &Db9UnaryExpr) -> Result<()> {
-    let operand = unary.get_operand();
-    validate_db9_expr_request_surface(operand)?;
-    let operand_type = operand.get_return_type();
-    let supported = match unary.get_op() {
-        Db9UnaryOp::Db9UnaryOpNot => operand_type.get_kind() == Db9TypeKind::Db9TypeKindBoolean,
-        Db9UnaryOp::Db9UnaryOpNeg | Db9UnaryOp::Db9UnaryOpPos => {
-            db9_primitive_numeric_type_supported(operand_type)
+fn validate_db9_binary_request_surface(
+    return_type: &Db9Type,
+    binary: &kvproto::db9_coprocessor::Db9BinaryExpr,
+) -> Result<()> {
+    let left = binary.get_left();
+    let right = binary.get_right();
+    let left_type = left.get_return_type();
+    let right_type = right.get_return_type();
+
+    match binary.get_op() {
+        Db9BinaryOp::Db9BinaryOpUnspecified => {
+            return Err(Error::Other(
+                "DB9 binary expression is missing operator".to_owned(),
+            ));
         }
+        Db9BinaryOp::Db9BinaryOpAnd | Db9BinaryOp::Db9BinaryOpOr => {
+            if return_type.get_kind() != Db9TypeKind::Db9TypeKindBoolean {
+                return Err(Error::Other(format!(
+                    "DB9 binary expression return type {:?} does not match Db9TypeKindBoolean",
+                    return_type.get_kind()
+                )));
+            }
+            if left_type.get_kind() != Db9TypeKind::Db9TypeKindBoolean
+                || right_type.get_kind() != Db9TypeKind::Db9TypeKindBoolean
+            {
+                return Err(Error::Other(format!(
+                    "DB9 binary expression {:?} requires BOOLEAN operands on this codec surface",
+                    binary.get_op()
+                )));
+            }
+        }
+        Db9BinaryOp::Db9BinaryOpEq | Db9BinaryOp::Db9BinaryOpNe => {
+            if return_type.get_kind() != Db9TypeKind::Db9TypeKindBoolean {
+                return Err(Error::Other(format!(
+                    "DB9 binary expression return type {:?} does not match Db9TypeKindBoolean",
+                    return_type.get_kind()
+                )));
+            }
+            if !db9_equality_operand_types_supported(left_type, right_type) {
+                return Err(Error::Other(format!(
+                    "DB9 binary expression {:?} does not support {:?} and {:?} on this codec surface",
+                    binary.get_op(),
+                    left_type.get_kind(),
+                    right_type.get_kind()
+                )));
+            }
+        }
+        Db9BinaryOp::Db9BinaryOpLt
+        | Db9BinaryOp::Db9BinaryOpLe
+        | Db9BinaryOp::Db9BinaryOpGt
+        | Db9BinaryOp::Db9BinaryOpGe => {
+            if return_type.get_kind() != Db9TypeKind::Db9TypeKindBoolean {
+                return Err(Error::Other(format!(
+                    "DB9 binary expression return type {:?} does not match Db9TypeKindBoolean",
+                    return_type.get_kind()
+                )));
+            }
+            if !db9_ordering_operand_types_supported(left_type, right_type) {
+                return Err(Error::Other(format!(
+                    "DB9 binary expression {:?} does not support {:?} and {:?} on this codec surface",
+                    binary.get_op(),
+                    left_type.get_kind(),
+                    right_type.get_kind()
+                )));
+            }
+        }
+    }
+
+    validate_db9_expr_request_surface(left)?;
+    validate_db9_expr_request_surface(right)?;
+    Ok(())
+}
+
+fn validate_db9_unary_request_surface(return_type: &Db9Type, unary: &Db9UnaryExpr) -> Result<()> {
+    let operand = unary.get_operand();
+    let operand_type = operand.get_return_type();
+
+    match unary.get_op() {
         Db9UnaryOp::Db9UnaryOpUnspecified => {
             return Err(Error::Other(
                 "DB9 unary expression is missing operator".to_owned(),
             ));
         }
-    };
-    if supported {
-        Ok(())
-    } else {
-        Err(Error::Other(format!(
-            "DB9 unary operator {:?} is not supported for {:?}",
-            unary.get_op(),
-            operand_type.get_kind()
-        )))
+        Db9UnaryOp::Db9UnaryOpNot => {
+            if return_type.get_kind() != Db9TypeKind::Db9TypeKindBoolean {
+                return Err(Error::Other(format!(
+                    "DB9 unary expression return type {:?} does not match Db9TypeKindBoolean",
+                    return_type.get_kind()
+                )));
+            }
+            if operand_type.get_kind() != Db9TypeKind::Db9TypeKindBoolean {
+                return Err(Error::Other(
+                    "DB9 unary NOT requires BOOLEAN operand on this codec surface".to_owned(),
+                ));
+            }
+        }
+        Db9UnaryOp::Db9UnaryOpNeg | Db9UnaryOp::Db9UnaryOpPos => {
+            if !db9_primitive_numeric_type_supported(operand_type) {
+                return Err(Error::Other(format!(
+                    "DB9 unary expression {:?} requires a primitive numeric operand on this codec surface",
+                    unary.get_op()
+                )));
+            }
+            if !db9_type_compatible(operand_type, return_type) {
+                return Err(Error::Other(format!(
+                    "DB9 unary expression return type {:?} does not match {:?}",
+                    return_type.get_kind(),
+                    operand_type.get_kind()
+                )));
+            }
+        }
     }
+
+    validate_db9_expr_request_surface(operand)?;
+    Ok(())
 }
 
 fn db9_expr_type_kind(expr: &Db9Expr) -> Db9TypeKind {
@@ -1282,10 +1373,11 @@ fn validate_db9_expr_request_surface(expr: &Db9Expr) -> Result<()> {
     match expr.expr.as_ref() {
         Some(Db9Expr_oneof_expr::Constant(_)) | Some(Db9Expr_oneof_expr::ColumnRef(_)) => Ok(()),
         Some(Db9Expr_oneof_expr::Binary(binary)) => {
-            validate_db9_expr_request_surface(binary.get_left())?;
-            validate_db9_expr_request_surface(binary.get_right())
+            validate_db9_binary_request_surface(expr.get_return_type(), binary)
         }
-        Some(Db9Expr_oneof_expr::Unary(unary)) => validate_db9_unary_request_surface(unary),
+        Some(Db9Expr_oneof_expr::Unary(unary)) => {
+            validate_db9_unary_request_surface(expr.get_return_type(), unary)
+        }
         Some(Db9Expr_oneof_expr::IsNull(is_null)) => {
             validate_db9_expr_request_surface(is_null.get_expr())
         }
@@ -2971,6 +3063,23 @@ fn test_db9_func_expr(
 }
 
 #[cfg(test)]
+fn test_db9_binary_expr(
+    op: Db9BinaryOp,
+    return_kind: Db9TypeKind,
+    left: Db9Expr,
+    right: Db9Expr,
+) -> Db9Expr {
+    let mut expr = Db9Expr::default();
+    expr.set_return_type(test_db9_type(return_kind));
+    let mut binary = kvproto::db9_coprocessor::Db9BinaryExpr::default();
+    binary.set_left(left);
+    binary.set_op(op);
+    binary.set_right(right);
+    expr.set_binary(binary);
+    expr
+}
+
+#[cfg(test)]
 fn test_db9_projection_request(expr: Db9Expr) -> Db9DagRequest {
     let mut request = Db9DagRequest::default();
     let mut projection = Db9NamedExpr::default();
@@ -3212,6 +3321,132 @@ fn request_surface_rejects_aggregate_requests() {
 
 #[cfg(test)]
 #[test]
+fn request_surface_validates_binary_expression_signatures() {
+    let valid_and = test_db9_projection_request(test_db9_binary_expr(
+        Db9BinaryOp::Db9BinaryOpAnd,
+        Db9TypeKind::Db9TypeKindBoolean,
+        test_db9_column_expr(0, Db9TypeKind::Db9TypeKindBoolean),
+        test_db9_bool_const_expr(true),
+    ));
+    validate_db9_request_expression_surface(&valid_and).unwrap();
+
+    let valid_text_equality = test_db9_projection_request(test_db9_binary_expr(
+        Db9BinaryOp::Db9BinaryOpEq,
+        Db9TypeKind::Db9TypeKindBoolean,
+        test_db9_column_expr(0, Db9TypeKind::Db9TypeKindText),
+        test_db9_text_const_expr("alpha"),
+    ));
+    validate_db9_request_expression_surface(&valid_text_equality).unwrap();
+
+    let valid_numeric_ordering = test_db9_projection_request(test_db9_binary_expr(
+        Db9BinaryOp::Db9BinaryOpLt,
+        Db9TypeKind::Db9TypeKindBoolean,
+        test_db9_column_expr(0, Db9TypeKind::Db9TypeKindInt32),
+        test_db9_float64_const_expr(1.0),
+    ));
+    validate_db9_request_expression_surface(&valid_numeric_ordering).unwrap();
+
+    let int_and = test_db9_projection_request(test_db9_binary_expr(
+        Db9BinaryOp::Db9BinaryOpAnd,
+        Db9TypeKind::Db9TypeKindBoolean,
+        test_db9_column_expr(0, Db9TypeKind::Db9TypeKindInt32),
+        test_db9_bool_const_expr(true),
+    ));
+    let err = validate_db9_request_expression_surface(&int_and).unwrap_err();
+    assert!(
+        err.to_string().contains("requires BOOLEAN operands"),
+        "unexpected error: {}",
+        err
+    );
+
+    let wrong_return = test_db9_projection_request(test_db9_binary_expr(
+        Db9BinaryOp::Db9BinaryOpEq,
+        Db9TypeKind::Db9TypeKindInt32,
+        test_db9_column_expr(0, Db9TypeKind::Db9TypeKindInt32),
+        test_db9_int32_const_expr(1),
+    ));
+    let err = validate_db9_request_expression_surface(&wrong_return).unwrap_err();
+    assert!(
+        err.to_string().contains("return type"),
+        "unexpected error: {}",
+        err
+    );
+
+    for kind in [Db9TypeKind::Db9TypeKindJson, Db9TypeKind::Db9TypeKindJsonb] {
+        let request = test_db9_projection_request(test_db9_binary_expr(
+            Db9BinaryOp::Db9BinaryOpEq,
+            Db9TypeKind::Db9TypeKindBoolean,
+            test_db9_column_expr(0, kind),
+            test_db9_column_expr(1, kind),
+        ));
+        let err = validate_db9_request_expression_surface(&request).unwrap_err();
+        assert!(
+            err.to_string().contains("does not support"),
+            "unexpected error for {kind:?}: {}",
+            err
+        );
+    }
+
+    let json_array_type = test_db9_array_type(Db9TypeKind::Db9TypeKindJson);
+    let mut left_json_array = test_db9_column_expr(0, Db9TypeKind::Db9TypeKindArray);
+    left_json_array.set_return_type(json_array_type.clone());
+    let mut right_json_array = test_db9_column_expr(1, Db9TypeKind::Db9TypeKindArray);
+    right_json_array.set_return_type(json_array_type);
+    let json_array_equality = test_db9_projection_request(test_db9_binary_expr(
+        Db9BinaryOp::Db9BinaryOpEq,
+        Db9TypeKind::Db9TypeKindBoolean,
+        left_json_array,
+        right_json_array,
+    ));
+    let err = validate_db9_request_expression_surface(&json_array_equality).unwrap_err();
+    assert!(
+        err.to_string().contains("does not support"),
+        "unexpected error: {}",
+        err
+    );
+
+    let bool_ordering = test_db9_projection_request(test_db9_binary_expr(
+        Db9BinaryOp::Db9BinaryOpLt,
+        Db9TypeKind::Db9TypeKindBoolean,
+        test_db9_column_expr(0, Db9TypeKind::Db9TypeKindBoolean),
+        test_db9_bool_const_expr(true),
+    ));
+    let err = validate_db9_request_expression_surface(&bool_ordering).unwrap_err();
+    assert!(
+        err.to_string().contains("does not support"),
+        "unexpected error: {}",
+        err
+    );
+
+    let array_ordering = test_db9_projection_request(test_db9_binary_expr(
+        Db9BinaryOp::Db9BinaryOpLt,
+        Db9TypeKind::Db9TypeKindBoolean,
+        test_db9_array_column_expr(0, Db9TypeKind::Db9TypeKindInt32),
+        test_db9_array_column_expr(1, Db9TypeKind::Db9TypeKindInt32),
+    ));
+    let err = validate_db9_request_expression_surface(&array_ordering).unwrap_err();
+    assert!(
+        err.to_string().contains("does not support"),
+        "unexpected error: {}",
+        err
+    );
+
+    let missing_operator = test_db9_projection_request(test_db9_binary_expr(
+        Db9BinaryOp::Db9BinaryOpUnspecified,
+        Db9TypeKind::Db9TypeKindBoolean,
+        test_db9_column_expr(0, Db9TypeKind::Db9TypeKindBoolean),
+        test_db9_bool_const_expr(true),
+    ));
+    let err = validate_db9_request_expression_surface(&missing_operator).unwrap_err();
+    assert!(
+        err.to_string().contains("missing operator"),
+        "unexpected error: {}",
+        err
+    );
+}
+
+#[cfg(test)]
+#[test]
 fn request_surface_validates_unary_operand_types() {
     let valid = test_db9_projection_request(test_db9_unary_expr(
         Db9UnaryOp::Db9UnaryOpNot,
@@ -3220,6 +3455,20 @@ fn request_surface_validates_unary_operand_types() {
     ));
     validate_db9_request_expression_surface(&valid).unwrap();
 
+    let valid_neg = test_db9_projection_request(test_db9_unary_expr(
+        Db9UnaryOp::Db9UnaryOpNeg,
+        Db9TypeKind::Db9TypeKindInt32,
+        test_db9_int32_const_expr(1),
+    ));
+    validate_db9_request_expression_surface(&valid_neg).unwrap();
+
+    let valid_pos = test_db9_projection_request(test_db9_unary_expr(
+        Db9UnaryOp::Db9UnaryOpPos,
+        Db9TypeKind::Db9TypeKindFloat64,
+        test_db9_float64_const_expr(1.0),
+    ));
+    validate_db9_request_expression_surface(&valid_pos).unwrap();
+
     let invalid_not = test_db9_projection_request(test_db9_unary_expr(
         Db9UnaryOp::Db9UnaryOpNot,
         Db9TypeKind::Db9TypeKindBoolean,
@@ -3227,7 +3476,19 @@ fn request_surface_validates_unary_operand_types() {
     ));
     let err = validate_db9_request_expression_surface(&invalid_not).unwrap_err();
     assert!(
-        err.to_string().contains("not supported"),
+        err.to_string().contains("requires BOOLEAN operand"),
+        "unexpected error: {}",
+        err
+    );
+
+    let invalid_not_return = test_db9_projection_request(test_db9_unary_expr(
+        Db9UnaryOp::Db9UnaryOpNot,
+        Db9TypeKind::Db9TypeKindInt32,
+        test_db9_bool_const_expr(true),
+    ));
+    let err = validate_db9_request_expression_surface(&invalid_not_return).unwrap_err();
+    assert!(
+        err.to_string().contains("return type"),
         "unexpected error: {}",
         err
     );
@@ -3239,7 +3500,31 @@ fn request_surface_validates_unary_operand_types() {
     ));
     let err = validate_db9_request_expression_surface(&invalid_neg).unwrap_err();
     assert!(
-        err.to_string().contains("not supported"),
+        err.to_string().contains("primitive numeric operand"),
+        "unexpected error: {}",
+        err
+    );
+
+    let invalid_neg_return = test_db9_projection_request(test_db9_unary_expr(
+        Db9UnaryOp::Db9UnaryOpNeg,
+        Db9TypeKind::Db9TypeKindFloat64,
+        test_db9_int32_const_expr(1),
+    ));
+    let err = validate_db9_request_expression_surface(&invalid_neg_return).unwrap_err();
+    assert!(
+        err.to_string().contains("return type"),
+        "unexpected error: {}",
+        err
+    );
+
+    let missing_operator = test_db9_projection_request(test_db9_unary_expr(
+        Db9UnaryOp::Db9UnaryOpUnspecified,
+        Db9TypeKind::Db9TypeKindInt32,
+        test_db9_int32_const_expr(1),
+    ));
+    let err = validate_db9_request_expression_surface(&missing_operator).unwrap_err();
+    assert!(
+        err.to_string().contains("missing operator"),
         "unexpected error: {}",
         err
     );
