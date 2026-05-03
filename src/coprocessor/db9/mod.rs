@@ -650,7 +650,7 @@ fn db9_function_signature_supported_by_surface(
             args.len() == 2
                 && args
                     .iter()
-                    .all(|arg| db9_date_input_type_supported(arg.get_return_type()))
+                    .all(|arg| db9_age_input_type_supported(arg.get_return_type()))
                 && return_type.get_kind() == Db9TypeKind::Db9TypeKindInterval
         }
         "make_date" => {
@@ -939,6 +939,11 @@ fn db9_date_input_type_supported(data_type: &Db9Type) -> bool {
                 | Db9TypeKind::Db9TypeKindTimestamp
                 | Db9TypeKind::Db9TypeKindTimestamptz
         )
+}
+
+fn db9_age_input_type_supported(data_type: &Db9Type) -> bool {
+    db9_date_input_type_supported(data_type)
+        && data_type.get_kind() != Db9TypeKind::Db9TypeKindTimestamptz
 }
 
 fn db9_date_function_input_type_supported(data_type: &Db9Type) -> bool {
@@ -3582,6 +3587,14 @@ fn request_surface_validates_temporal_pushdown_contract() {
                 test_db9_text_const_expr(r#"YYYY-MM-DD"T"HH24:MI:SS"Z""#),
             ],
         )),
+        test_db9_projection_request(test_db9_func_expr(
+            "age",
+            Db9TypeKind::Db9TypeKindInterval,
+            vec![
+                test_db9_column_expr(0, Db9TypeKind::Db9TypeKindTimestamp),
+                test_db9_text_const_expr("2024-01-01 00:00:00"),
+            ],
+        )),
     ] {
         validate_db9_request_expression_surface(&request).unwrap();
     }
@@ -3627,6 +3640,40 @@ fn request_surface_validates_temporal_pushdown_contract() {
         "unexpected error: {}",
         err
     );
+
+    for request in [
+        test_db9_projection_request(test_db9_func_expr(
+            "age",
+            Db9TypeKind::Db9TypeKindInterval,
+            vec![
+                test_db9_column_expr(0, Db9TypeKind::Db9TypeKindTimestamptz),
+                test_db9_text_const_expr("2024-01-01 00:00:00"),
+            ],
+        )),
+        test_db9_projection_request(test_db9_func_expr(
+            "age",
+            Db9TypeKind::Db9TypeKindInterval,
+            vec![
+                test_db9_column_expr(0, Db9TypeKind::Db9TypeKindTimestamp),
+                test_db9_column_expr(1, Db9TypeKind::Db9TypeKindTimestamptz),
+            ],
+        )),
+        test_db9_projection_request(test_db9_func_expr(
+            "age",
+            Db9TypeKind::Db9TypeKindInterval,
+            vec![
+                test_db9_column_expr(0, Db9TypeKind::Db9TypeKindTimestamptz),
+                test_db9_column_expr(1, Db9TypeKind::Db9TypeKindTimestamp),
+            ],
+        )),
+    ] {
+        let err = validate_db9_request_expression_surface(&request).unwrap_err();
+        assert!(
+            err.to_string().contains("signature is not supported"),
+            "unexpected error: {}",
+            err
+        );
+    }
 
     for request in [
         test_db9_projection_request(test_db9_func_expr(
