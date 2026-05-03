@@ -423,7 +423,7 @@ fn db9_function_signature_supported_by_surface(
             (2..=3).contains(&args.len())
                 && db9_string_or_bytes_type_supported(args[0].get_return_type())
                 && args[1].get_return_type().get_kind() == Db9TypeKind::Db9TypeKindInt32
-                && args.get(2).map_or(true, |arg| {
+                && args.get(2).is_none_or(|arg| {
                     arg.get_return_type().get_kind() == Db9TypeKind::Db9TypeKindInt32
                 })
                 && db9_same_string_family_return_type(args[0].get_return_type(), return_type)
@@ -431,18 +431,18 @@ fn db9_function_signature_supported_by_surface(
         "trim" | "btrim" | "ltrim" | "rtrim" => {
             (1..=2).contains(&args.len())
                 && db9_text_like_type_supported(args[0].get_return_type())
-                && args.get(1).map_or(true, |arg| {
-                    db9_text_like_type_supported(arg.get_return_type())
-                })
+                && args
+                    .get(1)
+                    .is_none_or(|arg| db9_text_like_type_supported(arg.get_return_type()))
                 && db9_text_like_type_supported(return_type)
         }
         "lpad" | "rpad" => {
             (2..=3).contains(&args.len())
                 && db9_text_like_type_supported(args[0].get_return_type())
                 && args[1].get_return_type().get_kind() == Db9TypeKind::Db9TypeKindInt32
-                && args.get(2).map_or(true, |arg| {
-                    db9_text_like_type_supported(arg.get_return_type())
-                })
+                && args
+                    .get(2)
+                    .is_none_or(|arg| db9_text_like_type_supported(arg.get_return_type()))
                 && db9_text_like_type_supported(return_type)
         }
         "replace" | "translate" => {
@@ -488,7 +488,7 @@ fn db9_function_signature_supported_by_surface(
                     args[1].get_return_type(),
                 )
                 && args[2].get_return_type().get_kind() == Db9TypeKind::Db9TypeKindInt32
-                && args.get(3).map_or(true, |arg| {
+                && args.get(3).is_none_or(|arg| {
                     arg.get_return_type().get_kind() == Db9TypeKind::Db9TypeKindInt32
                 })
                 && db9_same_string_family_return_type(args[0].get_return_type(), return_type)
@@ -514,9 +514,9 @@ fn db9_function_signature_supported_by_surface(
             (1..=2).contains(&args.len())
                 && db9_primitive_numeric_type_supported(args[0].get_return_type())
                 && db9_type_compatible(args[0].get_return_type(), return_type)
-                && args.get(1).map_or(true, |arg| {
-                    db9_round_precision_type_supported(arg.get_return_type())
-                })
+                && args
+                    .get(1)
+                    .is_none_or(|arg| db9_round_precision_type_supported(arg.get_return_type()))
         }
         "sqrt" | "exp" | "ln" | "log" | "log10" | "cbrt" | "degrees" | "radians" | "sin"
         | "cos" | "tan" | "atan" | "asin" | "acos" => {
@@ -590,9 +590,9 @@ fn db9_function_signature_supported_by_surface(
                     .iter()
                     .take(6)
                     .all(|arg| arg.get_return_type().get_kind() == Db9TypeKind::Db9TypeKindInt32)
-                && args.get(6).map_or(true, |arg| {
-                    db9_primitive_numeric_type_supported(arg.get_return_type())
-                })
+                && args
+                    .get(6)
+                    .is_none_or(|arg| db9_primitive_numeric_type_supported(arg.get_return_type()))
                 && return_type.get_kind() == Db9TypeKind::Db9TypeKindInterval
         }
         "to_timestamp" => {
@@ -604,9 +604,9 @@ fn db9_function_signature_supported_by_surface(
             (2..=3).contains(&args.len())
                 && db9_text_like_type_supported(args[0].get_return_type())
                 && db9_text_like_type_supported(args[1].get_return_type())
-                && args.get(2).map_or(true, |arg| {
-                    db9_text_like_type_supported(arg.get_return_type())
-                })
+                && args
+                    .get(2)
+                    .is_none_or(|arg| db9_text_like_type_supported(arg.get_return_type()))
                 && return_type.get_kind() == Db9TypeKind::Db9TypeKindBoolean
         }
         "__db9_regex_match"
@@ -738,18 +738,18 @@ fn db9_function_signature_supported_by_surface(
             (2..=3).contains(&args.len())
                 && db9_array_string_renderable_type_supported(args[0].get_return_type())
                 && db9_text_like_type_supported(args[1].get_return_type())
-                && args.get(2).map_or(true, |arg| {
-                    db9_text_like_type_supported(arg.get_return_type())
-                })
+                && args
+                    .get(2)
+                    .is_none_or(|arg| db9_text_like_type_supported(arg.get_return_type()))
                 && db9_text_like_type_supported(return_type)
         }
         "string_to_array" => {
             (2..=3).contains(&args.len())
                 && db9_text_like_type_supported(args[0].get_return_type())
                 && db9_text_like_type_supported(args[1].get_return_type())
-                && args.get(2).map_or(true, |arg| {
-                    db9_text_like_type_supported(arg.get_return_type())
-                })
+                && args
+                    .get(2)
+                    .is_none_or(|arg| db9_text_like_type_supported(arg.get_return_type()))
                 && db9_text_array_type_supported(return_type)
         }
         "md5" => {
