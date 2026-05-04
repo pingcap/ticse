@@ -6152,6 +6152,20 @@ fn datetime_functions_evaluate_timestamp_inputs() {
         StoredValue::Float64(6.5)
     );
     assert_eq!(
+        eval_date_part_function(
+            "date_part",
+            vec![
+                StoredValue::Text("epoch".to_owned()),
+                StoredValue::Interval(StoredIntervalValue {
+                    months: 12,
+                    millis: 0,
+                }),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Float64(31_557_600.0)
+    );
+    assert_eq!(
         eval_age_function(
             "age",
             vec![
@@ -8974,6 +8988,8 @@ fn extract_interval_date_part(
     const MILLIS_PER_MINUTE: i64 = 60 * 1000;
     const MILLIS_PER_HOUR: i64 = 60 * MILLIS_PER_MINUTE;
     const MILLIS_PER_DAY: i64 = 24 * MILLIS_PER_HOUR;
+    const SECONDS_PER_DAY: f64 = 86_400.0;
+    const DAYS_PER_MONTH: f64 = 365.25 / 12.0;
 
     let days = interval.millis / MILLIS_PER_DAY;
     let remaining_after_days = interval.millis % MILLIS_PER_DAY;
@@ -8991,8 +9007,8 @@ fn extract_interval_date_part(
         "MINUTE" => Ok(minutes as f64),
         "SECOND" => Ok(seconds),
         "EPOCH" => {
-            let approx_millis = i64::from(interval.months) * 30 * MILLIS_PER_DAY + interval.millis;
-            Ok(approx_millis as f64 / 1000.0)
+            let month_seconds = f64::from(interval.months) * DAYS_PER_MONTH * SECONDS_PER_DAY;
+            Ok(month_seconds + interval.millis as f64 / 1000.0)
         }
         _ => Err(Error::Other(format!(
             "DB9 function '{}' does not support field '{}'",
