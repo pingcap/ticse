@@ -6249,6 +6249,54 @@ fn datetime_functions_evaluate_timestamp_inputs() {
 
 #[cfg(test)]
 #[test]
+fn interval_epoch_uses_postgresql_symbolic_month_semantics() {
+    fn interval_epoch_seconds(months: i32, millis: i64) -> f64 {
+        match eval_date_part_function(
+            "date_part",
+            vec![
+                StoredValue::Text("epoch".to_owned()),
+                StoredValue::Interval(StoredIntervalValue { months, millis }),
+            ],
+        )
+        .unwrap()
+        {
+            StoredValue::Float64(value) => value,
+            other => panic!("expected epoch to be float64, got {:?}", other),
+        }
+    }
+
+    assert_eq!(interval_epoch_seconds(1, 0), 2_592_000.0);
+    assert_eq!(interval_epoch_seconds(11, 0), 28_512_000.0);
+    assert_eq!(interval_epoch_seconds(12, 0), 31_557_600.0);
+    assert_eq!(interval_epoch_seconds(13, 0), 34_149_600.0);
+    assert_eq!(interval_epoch_seconds(-1, 0), -2_592_000.0);
+    assert_eq!(interval_epoch_seconds(-13, 0), -34_149_600.0);
+
+    let mixed_interval = eval_make_interval_function(
+        "make_interval",
+        vec![
+            StoredValue::Int32(2),
+            StoredValue::Int32(3),
+            StoredValue::Int32(0),
+            StoredValue::Int32(1),
+            StoredValue::Int32(2),
+            StoredValue::Int32(3),
+            StoredValue::Float64(4.0),
+        ],
+    )
+    .unwrap();
+    assert_eq!(
+        eval_date_part_function(
+            "date_part",
+            vec![StoredValue::Text("epoch".to_owned()), mixed_interval],
+        )
+        .unwrap(),
+        StoredValue::Float64(70_984_984.0)
+    );
+}
+
+#[cfg(test)]
+#[test]
 fn cast_expr_supports_text_and_identity_targets() {
     let table = test_db9_table(&[Db9TypeKind::Db9TypeKindInt32]);
     let row = StoredRow {
@@ -8989,7 +9037,9 @@ fn extract_interval_date_part(
     const MILLIS_PER_HOUR: i64 = 60 * MILLIS_PER_MINUTE;
     const MILLIS_PER_DAY: i64 = 24 * MILLIS_PER_HOUR;
     const SECONDS_PER_DAY: f64 = 86_400.0;
-    const DAYS_PER_MONTH: f64 = 365.25 / 12.0;
+    const MONTHS_PER_YEAR: i32 = 12;
+    const DAYS_PER_YEAR: f64 = 365.25;
+    const DAYS_PER_MONTH: f64 = 30.0;
 
     let days = interval.millis / MILLIS_PER_DAY;
     let remaining_after_days = interval.millis % MILLIS_PER_DAY;
@@ -9007,8 +9057,12 @@ fn extract_interval_date_part(
         "MINUTE" => Ok(minutes as f64),
         "SECOND" => Ok(seconds),
         "EPOCH" => {
-            let month_seconds = f64::from(interval.months) * DAYS_PER_MONTH * SECONDS_PER_DAY;
-            Ok(month_seconds + interval.millis as f64 / 1000.0)
+            let years = interval.months / MONTHS_PER_YEAR;
+            let months = interval.months % MONTHS_PER_YEAR;
+            let symbolic_seconds = (f64::from(years) * DAYS_PER_YEAR
+                + f64::from(months) * DAYS_PER_MONTH)
+                * SECONDS_PER_DAY;
+            Ok(symbolic_seconds + interval.millis as f64 / 1000.0)
         }
         _ => Err(Error::Other(format!(
             "DB9 function '{}' does not support field '{}'",
