@@ -153,43 +153,33 @@ fn pg_decode_base64(data: &str) -> Result<Vec<u8>> {
     let mut buf = 0_u32;
     let mut pos = 0;
     let mut end = 0;
-    let mut padding_started = false;
-    let mut finished = false;
 
     for ch in data.chars() {
-        match ch {
+        let value = match ch {
             ' ' | '\t' | '\n' | '\r' => continue,
             '=' => {
-                if finished {
-                    return Err(Error::Other("invalid base64 end sequence".to_owned()));
+                if end == 0 {
+                    if pos == 2 {
+                        end = 1;
+                    } else if pos == 3 {
+                        end = 2;
+                    } else {
+                        return Err(Error::Other(
+                            "unexpected \"=\" while decoding base64 sequence".to_owned(),
+                        ));
+                    }
                 }
-                if !padding_started && pos == 2 {
-                    padding_started = true;
-                    end = 1;
-                } else if !padding_started && pos == 3 {
-                    padding_started = true;
-                    end = 2;
-                } else if !(padding_started && pos == 3 && end == 1) {
-                    return Err(Error::Other(
-                        "unexpected \"=\" while decoding base64 sequence".to_owned(),
-                    ));
-                }
-                buf <<= 6;
+                0
             }
-            _ => {
-                if finished || padding_started {
-                    return Err(Error::Other("invalid base64 end sequence".to_owned()));
-                }
-                let value = pg_base64_value(ch).ok_or_else(|| {
-                    Error::Other(format!(
-                        "invalid symbol {} found while decoding base64 sequence",
-                        pg_quoted_symbol(ch)
-                    ))
-                })?;
-                buf = (buf << 6) + u32::from(value);
-            }
-        }
+            _ => pg_base64_value(ch).ok_or_else(|| {
+                Error::Other(format!(
+                    "invalid symbol {} found while decoding base64 sequence",
+                    pg_quoted_symbol(ch)
+                ))
+            })?,
+        };
 
+        buf = (buf << 6) + u32::from(value);
         pos += 1;
         if pos == 4 {
             out.push(((buf >> 16) & 255) as u8);
@@ -201,11 +191,6 @@ fn pg_decode_base64(data: &str) -> Result<Vec<u8>> {
             }
             buf = 0;
             pos = 0;
-            if end != 0 {
-                finished = true;
-                end = 0;
-                padding_started = false;
-            }
         }
     }
 
@@ -418,9 +403,8 @@ mod tests {
                     StoredValue::Text("base64".to_owned()),
                 ],
             )
-            .unwrap_err()
-            .to_string(),
-            "invalid base64 end sequence"
+            .unwrap(),
+            StoredValue::Bytes(vec![b'A'])
         );
         assert_eq!(
             eval_decode_function(
@@ -430,9 +414,30 @@ mod tests {
                     StoredValue::Text("base64".to_owned()),
                 ],
             )
-            .unwrap_err()
-            .to_string(),
-            "invalid base64 end sequence"
+            .unwrap(),
+            StoredValue::Bytes(vec![b'A', 0])
+        );
+        assert_eq!(
+            eval_decode_function(
+                "decode",
+                vec![
+                    StoredValue::Text("QQ==A===".to_owned()),
+                    StoredValue::Text("base64".to_owned()),
+                ],
+            )
+            .unwrap(),
+            StoredValue::Bytes(vec![b'A', 0])
+        );
+        assert_eq!(
+            eval_decode_function(
+                "decode",
+                vec![
+                    StoredValue::Text("QQ==AAAA".to_owned()),
+                    StoredValue::Text("base64".to_owned()),
+                ],
+            )
+            .unwrap(),
+            StoredValue::Bytes(vec![b'A', 0])
         );
         assert_eq!(
             eval_decode_function(
@@ -469,6 +474,32 @@ mod tests {
             .unwrap_err()
             .to_string(),
             "invalid base64 end sequence"
+        );
+        for input in ["QQ====", "QQ==AA"] {
+            assert_eq!(
+                eval_decode_function(
+                    "decode",
+                    vec![
+                        StoredValue::Text(input.to_owned()),
+                        StoredValue::Text("base64".to_owned()),
+                    ],
+                )
+                .unwrap_err()
+                .to_string(),
+                "invalid base64 end sequence"
+            );
+        }
+        assert_eq!(
+            eval_decode_function(
+                "decode",
+                vec![
+                    StoredValue::Text("Q=Q=".to_owned()),
+                    StoredValue::Text("base64".to_owned()),
+                ],
+            )
+            .unwrap_err()
+            .to_string(),
+            "unexpected \"=\" while decoding base64 sequence"
         );
     }
 

@@ -5894,6 +5894,93 @@ fn datetime_functions_evaluate_timestamp_inputs() {
         .unwrap(),
         StoredValue::Time(29_723_500_000)
     );
+    assert_eq!(
+        eval_make_time_function(
+            "make_time",
+            vec![
+                StoredValue::Int32(0),
+                StoredValue::Int32(0),
+                StoredValue::Float64(60.0),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Time(60_000_000)
+    );
+    assert_eq!(
+        eval_make_time_function(
+            "make_time",
+            vec![
+                StoredValue::Int32(0),
+                StoredValue::Int32(0),
+                StoredValue::Float64(59.9999995),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Time(60_000_000)
+    );
+    assert_eq!(
+        eval_make_time_function(
+            "make_time",
+            vec![
+                StoredValue::Int32(23),
+                StoredValue::Int32(59),
+                StoredValue::Float64(60.0),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Time(86_400_000_000)
+    );
+    assert_eq!(
+        eval_make_time_function(
+            "make_time",
+            vec![
+                StoredValue::Int32(24),
+                StoredValue::Int32(0),
+                StoredValue::Float64(0.0),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Time(86_400_000_000)
+    );
+    assert_eq!(
+        eval_make_time_function(
+            "make_time",
+            vec![
+                StoredValue::Int32(0),
+                StoredValue::Int32(0),
+                StoredValue::Float64(-0.0000005),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Time(0)
+    );
+    eval_make_time_function(
+        "make_time",
+        vec![
+            StoredValue::Int32(0),
+            StoredValue::Int32(0),
+            StoredValue::Float64(-0.0000006),
+        ],
+    )
+    .unwrap_err();
+    eval_make_time_function(
+        "make_time",
+        vec![
+            StoredValue::Int32(24),
+            StoredValue::Int32(0),
+            StoredValue::Float64(0.000001),
+        ],
+    )
+    .unwrap_err();
+    eval_make_time_function(
+        "make_time",
+        vec![
+            StoredValue::Int32(0),
+            StoredValue::Int32(60),
+            StoredValue::Float64(0.0),
+        ],
+    )
+    .unwrap_err();
     let expected_timestamp = chrono::NaiveDate::from_ymd_opt(2024, 1, 2)
         .unwrap()
         .and_hms_micro_opt(8, 15, 23, 500_000)
@@ -5915,6 +6002,66 @@ fn datetime_functions_evaluate_timestamp_inputs() {
         .unwrap(),
         StoredValue::Timestamp(expected_timestamp)
     );
+    let carried_timestamp = chrono::NaiveDate::from_ymd_opt(2024, 1, 2)
+        .unwrap()
+        .and_hms_micro_opt(0, 0, 0, 0)
+        .unwrap()
+        .and_utc()
+        .timestamp_millis();
+    assert_eq!(
+        eval_make_timestamp_function(
+            "make_timestamp",
+            vec![
+                StoredValue::Int32(2024),
+                StoredValue::Int32(1),
+                StoredValue::Int32(1),
+                StoredValue::Int32(23),
+                StoredValue::Int32(59),
+                StoredValue::Float64(59.9999995),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Timestamp(carried_timestamp)
+    );
+    assert_eq!(
+        eval_make_timestamp_function(
+            "make_timestamp",
+            vec![
+                StoredValue::Int32(2024),
+                StoredValue::Int32(1),
+                StoredValue::Int32(1),
+                StoredValue::Int32(24),
+                StoredValue::Int32(0),
+                StoredValue::Float64(0.0),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Timestamp(carried_timestamp)
+    );
+    eval_make_timestamp_function(
+        "make_timestamp",
+        vec![
+            StoredValue::Int32(2024),
+            StoredValue::Int32(1),
+            StoredValue::Int32(1),
+            StoredValue::Int32(24),
+            StoredValue::Int32(0),
+            StoredValue::Float64(0.000001),
+        ],
+    )
+    .unwrap_err();
+    eval_make_timestamp_function(
+        "make_timestamp",
+        vec![
+            StoredValue::Int32(2024),
+            StoredValue::Int32(1),
+            StoredValue::Int32(1),
+            StoredValue::Int32(0),
+            StoredValue::Int32(60),
+            StoredValue::Float64(0.0),
+        ],
+    )
+    .unwrap_err();
     let expected_timestamptz = Utc
         .timestamp_opt(1_704_187_323, 500_000_000)
         .single()
@@ -8887,17 +9034,52 @@ fn interval_field_i32(
     }
 }
 
-fn split_seconds_field(function_name: &str, seconds: f64) -> Result<(i32, u32)> {
-    if !seconds.is_finite() || !(0.0..60.0).contains(&seconds) {
+fn split_seconds_field(function_name: &str, seconds: f64) -> Result<i64> {
+    if !seconds.is_finite() {
         return Err(Error::Other(format!(
             "DB9 function '{}' second field value out of range",
             function_name
         )));
     }
 
-    let whole_seconds = seconds.trunc() as i32;
-    let micros = ((seconds - f64::from(whole_seconds)) * 1_000_000.0).trunc() as u32;
-    Ok((whole_seconds, micros))
+    let micros = pg_round_to_microseconds(seconds);
+    if !(0..=60_000_000).contains(&micros) {
+        return Err(Error::Other(format!(
+            "DB9 function '{}' second field value out of range",
+            function_name
+        )));
+    }
+    Ok(micros)
+}
+
+fn time_fields_to_micros(
+    function_name: &str,
+    field_prefix: &str,
+    hour: i32,
+    minute: i32,
+    second: f64,
+) -> Result<i64> {
+    if !(0..=24).contains(&hour) || !(0..60).contains(&minute) {
+        return Err(Error::Other(format!(
+            "DB9 function '{}' {} field value out of range",
+            function_name, field_prefix
+        )));
+    }
+    let second_micros = split_seconds_field(function_name, second)?;
+    i64::from(hour)
+        .checked_mul(3_600_000_000)
+        .and_then(|value| value.checked_add(i64::from(minute) * 60_000_000))
+        .and_then(|value| value.checked_add(second_micros))
+        .ok_or_else(|| {
+            Error::Other(format!(
+                "DB9 function '{}' {} field value out of range",
+                function_name, field_prefix
+            ))
+        })
+}
+
+fn pg_round_to_microseconds(seconds: f64) -> i64 {
+    (seconds * 1_000_000.0 + 0.5).floor() as i64
 }
 
 fn checked_add_interval_millis(
