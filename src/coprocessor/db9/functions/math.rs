@@ -514,17 +514,23 @@ pub(in super::super) fn eval_mod_function(
     match (left, right) {
         (StoredValue::Null, _) | (_, StoredValue::Null) => Ok(StoredValue::Null),
         (StoredValue::Int32(_), StoredValue::Int32(0))
+        | (StoredValue::Int32(_), StoredValue::Int64(0))
+        | (StoredValue::Int64(_), StoredValue::Int32(0))
         | (StoredValue::Int64(_), StoredValue::Int64(0)) => {
             Err(Error::Other("division by zero".to_owned()))
         }
-        (StoredValue::Int32(left), StoredValue::Int32(right)) if right != 0 => left
-            .checked_rem(right)
-            .map(StoredValue::Int32)
-            .ok_or_else(|| numeric_value_out_of_range("integer out of range")),
-        (StoredValue::Int64(left), StoredValue::Int64(right)) if right != 0 => left
-            .checked_rem(right)
-            .map(StoredValue::Int64)
-            .ok_or_else(|| numeric_value_out_of_range("bigint out of range")),
+        (StoredValue::Int32(left), StoredValue::Int32(right)) if right != 0 => {
+            Ok(StoredValue::Int32(left.checked_rem(right).unwrap_or(0)))
+        }
+        (StoredValue::Int32(left), StoredValue::Int64(right)) if right != 0 => Ok(
+            StoredValue::Int64((left as i64).checked_rem(right).unwrap_or(0)),
+        ),
+        (StoredValue::Int64(left), StoredValue::Int32(right)) if right != 0 => Ok(
+            StoredValue::Int64(left.checked_rem(i64::from(right)).unwrap_or(0)),
+        ),
+        (StoredValue::Int64(left), StoredValue::Int64(right)) if right != 0 => {
+            Ok(StoredValue::Int64(left.checked_rem(right).unwrap_or(0)))
+        }
         (StoredValue::Float64(left), StoredValue::Float64(right)) => {
             Ok(StoredValue::Float64(left % right))
         }

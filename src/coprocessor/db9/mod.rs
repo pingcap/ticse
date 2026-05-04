@@ -1343,26 +1343,24 @@ fn validate_db9_mod_request_surface(
     }
     let left = db9_expr_type_kind(&args[0]);
     let right = db9_expr_type_kind(&args[1]);
-    let supported = matches!(
-        (left, right),
-        (Db9TypeKind::Db9TypeKindInt32, Db9TypeKind::Db9TypeKindInt32)
-            | (Db9TypeKind::Db9TypeKindInt64, Db9TypeKind::Db9TypeKindInt64)
-            | (
-                Db9TypeKind::Db9TypeKindFloat64,
-                Db9TypeKind::Db9TypeKindFloat64
-            )
-    );
-    if !supported {
-        return Err(Error::Other(format!(
-            "DB9 function 'mod' does not support {:?} and {:?} on this codec surface",
-            left, right
-        )));
-    }
-    let expected_return = match left {
-        Db9TypeKind::Db9TypeKindInt32 => Db9TypeKind::Db9TypeKindInt32,
-        Db9TypeKind::Db9TypeKindInt64 => Db9TypeKind::Db9TypeKindInt64,
-        Db9TypeKind::Db9TypeKindFloat64 => Db9TypeKind::Db9TypeKindFloat64,
-        _ => unreachable!("unsupported MOD signature already rejected"),
+    let expected_return = match (left, right) {
+        (Db9TypeKind::Db9TypeKindInt32, Db9TypeKind::Db9TypeKindInt32) => {
+            Db9TypeKind::Db9TypeKindInt32
+        }
+        (Db9TypeKind::Db9TypeKindInt32, Db9TypeKind::Db9TypeKindInt64)
+        | (Db9TypeKind::Db9TypeKindInt64, Db9TypeKind::Db9TypeKindInt32)
+        | (Db9TypeKind::Db9TypeKindInt64, Db9TypeKind::Db9TypeKindInt64) => {
+            Db9TypeKind::Db9TypeKindInt64
+        }
+        (Db9TypeKind::Db9TypeKindFloat64, Db9TypeKind::Db9TypeKindFloat64) => {
+            Db9TypeKind::Db9TypeKindFloat64
+        }
+        _ => {
+            return Err(Error::Other(format!(
+                "DB9 function 'mod' does not support {:?} and {:?} on this codec surface",
+                left, right
+            )));
+        }
     };
     let return_kind = return_type.get_kind();
     if return_kind != expected_return {
@@ -3802,7 +3800,7 @@ fn request_surface_validates_temporal_pushdown_contract() {
 
 #[cfg(test)]
 #[test]
-fn request_surface_rejects_unsupported_mod_signatures() {
+fn request_surface_validates_mod_signatures() {
     let mixed_width = test_db9_projection_request(test_db9_func_expr(
         "mod",
         Db9TypeKind::Db9TypeKindInt64,
@@ -3811,9 +3809,19 @@ fn request_surface_rejects_unsupported_mod_signatures() {
             test_db9_column_expr(1, Db9TypeKind::Db9TypeKindInt64),
         ],
     ));
-    let err = validate_db9_request_expression_surface(&mixed_width).unwrap_err();
+    validate_db9_request_expression_surface(&mixed_width).unwrap();
+
+    let mixed_width_wrong_return = test_db9_projection_request(test_db9_func_expr(
+        "mod",
+        Db9TypeKind::Db9TypeKindInt32,
+        vec![
+            test_db9_column_expr(0, Db9TypeKind::Db9TypeKindInt32),
+            test_db9_column_expr(1, Db9TypeKind::Db9TypeKindInt64),
+        ],
+    ));
+    let err = validate_db9_request_expression_surface(&mixed_width_wrong_return).unwrap_err();
     assert!(
-        err.to_string().contains("does not support"),
+        err.to_string().contains("return type"),
         "unexpected error: {}",
         err
     );
@@ -3848,7 +3856,7 @@ fn request_surface_rejects_unsupported_mod_signatures() {
         err
     );
 
-    let supported = test_db9_projection_request(test_db9_func_expr(
+    let supported_int64 = test_db9_projection_request(test_db9_func_expr(
         "mod",
         Db9TypeKind::Db9TypeKindInt64,
         vec![
@@ -3856,7 +3864,7 @@ fn request_surface_rejects_unsupported_mod_signatures() {
             test_db9_column_expr(1, Db9TypeKind::Db9TypeKindInt64),
         ],
     ));
-    validate_db9_request_expression_surface(&supported).unwrap();
+    validate_db9_request_expression_surface(&supported_int64).unwrap();
 }
 
 #[cfg(test)]
@@ -6739,18 +6747,22 @@ fn extended_math_functions_match_server_semantics() {
         eval_mod_function("mod", vec![StoredValue::Int64(27), StoredValue::Int64(4)]).unwrap(),
         StoredValue::Int64(3)
     );
-    let int_min_mod = eval_mod_function(
-        "mod",
-        vec![StoredValue::Int32(i32::MIN), StoredValue::Int32(-1)],
-    )
-    .unwrap_err();
-    assert!(int_min_mod.to_string().contains("integer out of range"));
-    let bigint_min_mod = eval_mod_function(
-        "mod",
-        vec![StoredValue::Int64(i64::MIN), StoredValue::Int64(-1)],
-    )
-    .unwrap_err();
-    assert!(bigint_min_mod.to_string().contains("bigint out of range"));
+    assert_eq!(
+        eval_mod_function(
+            "mod",
+            vec![StoredValue::Int32(i32::MIN), StoredValue::Int32(-1)],
+        )
+        .unwrap(),
+        StoredValue::Int32(0)
+    );
+    assert_eq!(
+        eval_mod_function(
+            "mod",
+            vec![StoredValue::Int64(i64::MIN), StoredValue::Int64(-1)],
+        )
+        .unwrap(),
+        StoredValue::Int64(0)
+    );
     let err =
         eval_mod_function("mod", vec![StoredValue::Int64(5), StoredValue::Int64(0)]).unwrap_err();
     assert!(err.to_string().contains("division by zero"));
@@ -6772,9 +6784,25 @@ fn extended_math_functions_match_server_semantics() {
         eval_mod_function("mod", vec![StoredValue::Null, StoredValue::Int64(3)]).unwrap(),
         StoredValue::Null
     );
-    let mixed_mod =
-        eval_mod_function("mod", vec![StoredValue::Int32(7), StoredValue::Int64(3)]).unwrap_err();
-    assert!(mixed_mod.to_string().contains("does not support"));
+    assert_eq!(
+        eval_mod_function("mod", vec![StoredValue::Int32(7), StoredValue::Int64(3)]).unwrap(),
+        StoredValue::Int64(1)
+    );
+    assert_eq!(
+        eval_mod_function("mod", vec![StoredValue::Int64(7), StoredValue::Int32(3)]).unwrap(),
+        StoredValue::Int64(1)
+    );
+    let mixed_zero =
+        eval_mod_function("mod", vec![StoredValue::Int32(7), StoredValue::Int64(0)]).unwrap_err();
+    assert!(mixed_zero.to_string().contains("division by zero"));
+    assert_eq!(
+        eval_mod_function(
+            "mod",
+            vec![StoredValue::Int64(i64::MIN), StoredValue::Int32(-1)],
+        )
+        .unwrap(),
+        StoredValue::Int64(0)
+    );
     let numeric_mod = eval_mod_function(
         "mod",
         vec![
