@@ -5922,6 +5922,30 @@ fn datetime_functions_evaluate_timestamp_inputs() {
         eval_make_time_function(
             "make_time",
             vec![
+                StoredValue::Int32(0),
+                StoredValue::Int32(0),
+                StoredValue::Float64(0.0000005),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Time(0)
+    );
+    assert_eq!(
+        eval_make_time_function(
+            "make_time",
+            vec![
+                StoredValue::Int32(0),
+                StoredValue::Int32(0),
+                StoredValue::Float64(0.0000025),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Time(2)
+    );
+    assert_eq!(
+        eval_make_time_function(
+            "make_time",
+            vec![
                 StoredValue::Int32(23),
                 StoredValue::Int32(59),
                 StoredValue::Float64(60.0),
@@ -9079,7 +9103,7 @@ fn time_fields_to_micros(
 }
 
 fn pg_round_to_microseconds(seconds: f64) -> i64 {
-    (seconds * 1_000_000.0 + 0.5).floor() as i64
+    (seconds * 1_000_000.0).round_ties_even() as i64
 }
 
 fn checked_add_interval_millis(
