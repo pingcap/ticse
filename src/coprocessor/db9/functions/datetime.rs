@@ -124,23 +124,14 @@ pub(in super::super) fn eval_make_time_function(
         return Ok(StoredValue::Null);
     };
 
-    let (whole_seconds, micros) = split_seconds_field(function_name, second)?;
-    let time = chrono::NaiveTime::from_hms_micro_opt(
-        hour as u32,
-        minute as u32,
-        whole_seconds as u32,
-        micros,
-    )
-    .ok_or_else(|| {
-        Error::Other(format!(
+    let time_micros = time_fields_to_micros(function_name, "time", hour, minute, second)?;
+    if !(0..=86_400_000_000).contains(&time_micros) {
+        return Err(Error::Other(format!(
             "DB9 function '{}' time field value out of range",
             function_name
-        ))
-    })?;
-    Ok(StoredValue::Time(
-        i64::from(time.num_seconds_from_midnight()) * 1_000_000
-            + i64::from(time.nanosecond() / 1000),
-    ))
+        )));
+    }
+    Ok(StoredValue::Time(time_micros))
 }
 
 pub(in super::super) fn eval_make_timestamp_function(
@@ -168,10 +159,22 @@ pub(in super::super) fn eval_make_timestamp_function(
         return Ok(StoredValue::Null);
     };
 
-    let (whole_seconds, micros) = split_seconds_field(function_name, second)?;
+    let time_micros = time_fields_to_micros(function_name, "timestamp", hour, minute, second)?;
+    if !(0..=86_400_000_000).contains(&time_micros) {
+        return Err(Error::Other(format!(
+            "DB9 function '{}' timestamp field value out of range",
+            function_name
+        )));
+    }
+
+    let carry_days = time_micros / 86_400_000_000;
+    let day_time_micros = time_micros % 86_400_000_000;
+    let seconds = (day_time_micros / 1_000_000) as u32;
+    let micros = (day_time_micros % 1_000_000) as u32;
     let timestamp = chrono::NaiveDate::from_ymd_opt(year, month as u32, day as u32)
+        .and_then(|date| date.checked_add_signed(chrono::Duration::days(carry_days)))
         .and_then(|date| {
-            date.and_hms_micro_opt(hour as u32, minute as u32, whole_seconds as u32, micros)
+            date.and_hms_micro_opt(seconds / 3600, (seconds % 3600) / 60, seconds % 60, micros)
         })
         .ok_or_else(|| {
             Error::Other(format!(
