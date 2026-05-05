@@ -130,7 +130,6 @@ fn db9_function_name_supported_by_surface(function_name: &str) -> bool {
             | "array_position"
             | "array_prepend"
             | "array_remove"
-            | "array_to_string"
             | "array_upper"
             | "ascii"
             | "asin"
@@ -145,8 +144,6 @@ fn db9_function_name_supported_by_surface(function_name: &str) -> bool {
             | "character_length"
             | "chr"
             | "coalesce"
-            | "concat"
-            | "concat_ws"
             | "cos"
             | "date"
             | "date_part"
@@ -154,20 +151,15 @@ fn db9_function_name_supported_by_surface(function_name: &str) -> bool {
             | "decode"
             | "degrees"
             | "digest"
-            | "encode"
             | "exp"
             | "extract"
             | "floor"
-            | "format"
             | "hashtext"
-            | "initcap"
             | "left"
             | "length"
             | "ln"
             | "log"
             | "log10"
-            | "lower"
-            | "lpad"
             | "ltrim"
             | "make_date"
             | "make_interval"
@@ -176,21 +168,14 @@ fn db9_function_name_supported_by_surface(function_name: &str) -> bool {
             | "md5"
             | "mod"
             | "nullif"
-            | "overlay"
             | "pi"
             | "position"
             | "pow"
             | "power"
-            | "quote_ident"
-            | "quote_literal"
-            | "quote_nullable"
             | "radians"
-            | "repeat"
-            | "replace"
             | "reverse"
             | "right"
             | "round"
-            | "rpad"
             | "rtrim"
             | "sha256"
             | "sign"
@@ -204,11 +189,9 @@ fn db9_function_name_supported_by_surface(function_name: &str) -> bool {
             | "tan"
             | "to_char"
             | "to_timestamp"
-            | "translate"
             | "trim"
             | "trunc"
             | "truncate"
-            | "upper"
             | "width_bucket"
     )
 }
@@ -481,7 +464,7 @@ fn db9_function_signature_supported_by_surface(
                     args[1].get_return_type(),
                 )
         }
-        "lower" | "upper" | "reverse" | "initcap" | "quote_ident" => {
+        "reverse" => {
             args.len() == 1
                 && db9_text_like_type_supported(args[0].get_return_type())
                 && db9_text_like_type_supported(return_type)
@@ -496,21 +479,7 @@ fn db9_function_signature_supported_by_surface(
                 && db9_text_like_type_supported(args[0].get_return_type())
                 && return_type.get_kind() == Db9TypeKind::Db9TypeKindInt32
         }
-        "concat" => {
-            !args.is_empty()
-                && args.iter().all(|arg| {
-                    db9_non_temporal_string_renderable_type_supported(arg.get_return_type())
-                })
-                && db9_text_like_type_supported(return_type)
-        }
-        "concat_ws" => {
-            args.len() >= 2
-                && args.iter().all(|arg| {
-                    db9_non_temporal_string_renderable_type_supported(arg.get_return_type())
-                })
-                && db9_text_like_type_supported(return_type)
-        }
-        "left" | "right" | "repeat" => {
+        "left" | "right" => {
             args.len() == 2
                 && db9_text_like_type_supported(args[0].get_return_type())
                 && args[1].get_return_type().get_kind() == Db9TypeKind::Db9TypeKindInt32
@@ -531,22 +500,6 @@ fn db9_function_signature_supported_by_surface(
                 && args
                     .get(1)
                     .is_none_or(|arg| db9_text_like_type_supported(arg.get_return_type()))
-                && db9_text_like_type_supported(return_type)
-        }
-        "lpad" | "rpad" => {
-            (2..=3).contains(&args.len())
-                && db9_text_like_type_supported(args[0].get_return_type())
-                && args[1].get_return_type().get_kind() == Db9TypeKind::Db9TypeKindInt32
-                && args
-                    .get(2)
-                    .is_none_or(|arg| db9_text_like_type_supported(arg.get_return_type()))
-                && db9_text_like_type_supported(return_type)
-        }
-        "replace" | "translate" => {
-            args.len() == 3
-                && args
-                    .iter()
-                    .all(|arg| db9_text_like_type_supported(arg.get_return_type()))
                 && db9_text_like_type_supported(return_type)
         }
         "ascii" => {
@@ -571,30 +524,6 @@ fn db9_function_signature_supported_by_surface(
                 && db9_text_like_type_supported(args[0].get_return_type())
                 && db9_text_like_type_supported(args[1].get_return_type())
                 && args[2].get_return_type().get_kind() == Db9TypeKind::Db9TypeKindInt32
-                && db9_text_like_type_supported(return_type)
-        }
-        "quote_literal" | "quote_nullable" => {
-            args.len() == 1
-                && db9_non_temporal_string_renderable_type_supported(args[0].get_return_type())
-                && db9_text_like_type_supported(return_type)
-        }
-        "overlay" => {
-            (3..=4).contains(&args.len())
-                && db9_overlay_input_types_supported(
-                    args[0].get_return_type(),
-                    args[1].get_return_type(),
-                )
-                && args[2].get_return_type().get_kind() == Db9TypeKind::Db9TypeKindInt32
-                && args.get(3).is_none_or(|arg| {
-                    arg.get_return_type().get_kind() == Db9TypeKind::Db9TypeKindInt32
-                })
-                && db9_same_string_family_return_type(args[0].get_return_type(), return_type)
-        }
-        "format" => {
-            !args.is_empty()
-                && args.iter().all(|arg| {
-                    db9_non_temporal_string_renderable_type_supported(arg.get_return_type())
-                })
                 && db9_text_like_type_supported(return_type)
         }
         "abs" => {
@@ -831,15 +760,6 @@ fn db9_function_signature_supported_by_surface(
                 )
                 && db9_type_compatible(args[1].get_return_type(), return_type)
         }
-        "array_to_string" => {
-            (2..=3).contains(&args.len())
-                && db9_array_string_renderable_type_supported(args[0].get_return_type())
-                && db9_text_like_type_supported(args[1].get_return_type())
-                && args
-                    .get(2)
-                    .is_none_or(|arg| db9_text_like_type_supported(arg.get_return_type()))
-                && db9_text_like_type_supported(return_type)
-        }
         "string_to_array" => {
             (2..=3).contains(&args.len())
                 && db9_text_like_type_supported(args[0].get_return_type())
@@ -864,12 +784,6 @@ fn db9_function_signature_supported_by_surface(
                 && db9_non_temporal_string_renderable_type_supported(args[0].get_return_type())
                 && db9_text_like_type_supported(args[1].get_return_type())
                 && return_type.get_kind() == Db9TypeKind::Db9TypeKindBytes
-        }
-        "encode" => {
-            args.len() == 2
-                && args[0].get_return_type().get_kind() == Db9TypeKind::Db9TypeKindBytes
-                && db9_text_like_type_supported(args[1].get_return_type())
-                && db9_text_like_type_supported(return_type)
         }
         "decode" => {
             args.len() == 2
@@ -970,20 +884,6 @@ fn db9_non_temporal_string_renderable_type_supported(data_type: &Db9Type) -> boo
         )
 }
 
-fn db9_string_renderable_type_supported(data_type: &Db9Type) -> bool {
-    db9_non_temporal_string_renderable_type_supported(data_type)
-        || matches!(
-            data_type.get_kind(),
-            Db9TypeKind::Db9TypeKindBytes
-                | Db9TypeKind::Db9TypeKindTimestamp
-                | Db9TypeKind::Db9TypeKindTimestamptz
-                | Db9TypeKind::Db9TypeKindUuid
-                | Db9TypeKind::Db9TypeKindJson
-                | Db9TypeKind::Db9TypeKindJsonb
-                | Db9TypeKind::Db9TypeKindNumeric
-        )
-}
-
 fn db9_string_or_bytes_type_supported(data_type: &Db9Type) -> bool {
     db9_text_like_type_supported(data_type) || data_type.get_kind() == Db9TypeKind::Db9TypeKindBytes
 }
@@ -993,12 +893,6 @@ fn db9_same_string_family_return_type(input_type: &Db9Type, return_type: &Db9Typ
         return return_type.get_kind() == Db9TypeKind::Db9TypeKindBytes;
     }
     db9_text_like_type_supported(return_type)
-}
-
-fn db9_overlay_input_types_supported(left_type: &Db9Type, right_type: &Db9Type) -> bool {
-    left_type.get_kind() == Db9TypeKind::Db9TypeKindBytes
-        && right_type.get_kind() == Db9TypeKind::Db9TypeKindBytes
-        || db9_text_like_type_supported(left_type) && db9_text_like_type_supported(right_type)
 }
 
 fn db9_array_elem_type(data_type: &Db9Type) -> Option<&Db9Type> {
@@ -1063,19 +957,6 @@ fn db9_array_eq_element_type_supported(data_type: &Db9Type) -> bool {
                 | Db9TypeKind::Db9TypeKindNumeric
         )
         || db9_array_elem_type(data_type).is_some_and(db9_array_eq_element_type_supported)
-}
-
-fn db9_array_string_renderable_type_supported(data_type: &Db9Type) -> bool {
-    db9_array_elem_type(data_type).is_some_and(|elem_type| {
-        db9_string_renderable_type_supported(elem_type)
-            || matches!(
-                elem_type.get_kind(),
-                Db9TypeKind::Db9TypeKindUuid
-                    | Db9TypeKind::Db9TypeKindJson
-                    | Db9TypeKind::Db9TypeKindJsonb
-                    | Db9TypeKind::Db9TypeKindNumeric
-            )
-    })
 }
 
 fn db9_type_compatible(left_type: &Db9Type, right_type: &Db9Type) -> bool {
@@ -2018,9 +1899,14 @@ fn decode_stored_row(data: &[u8]) -> Result<StoredRow> {
 fn encode_response_row(table: &Db9TableInfo, row: StoredRow) -> Result<Db9Row> {
     let mut out = Db9Row::default();
     // Old rows can still carry trailing values for columns that no longer
-    // exist in the current schema; full-row projection should return the
-    // current schema prefix instead of erroring.
-    for (value, column) in row.values.into_iter().zip(table.get_columns().iter()) {
+    // exist in the current schema, while rows written before an ADD COLUMN can
+    // be shorter. Full-row responses must still match the current schema width.
+    for (value, column) in row
+        .values
+        .into_iter()
+        .chain(std::iter::repeat(StoredValue::Null))
+        .zip(table.get_columns().iter())
+    {
         out.mut_values()
             .push(encode_response_value(value, column.get_data_type())?);
     }
@@ -3392,6 +3278,14 @@ fn request_surface_rejects_is_null_return_type_mismatch() {
 #[test]
 fn request_surface_rejects_unpaired_functions_and_operators() {
     for (function_name, return_kind) in [
+        ("lower", Db9TypeKind::Db9TypeKindText),
+        ("upper", Db9TypeKind::Db9TypeKindText),
+        ("concat", Db9TypeKind::Db9TypeKindText),
+        ("concat_ws", Db9TypeKind::Db9TypeKindText),
+        ("lpad", Db9TypeKind::Db9TypeKindText),
+        ("format", Db9TypeKind::Db9TypeKindText),
+        ("array_to_string", Db9TypeKind::Db9TypeKindText),
+        ("encode", Db9TypeKind::Db9TypeKindText),
         ("jsonb_set", Db9TypeKind::Db9TypeKindJsonb),
         ("jsonb_insert", Db9TypeKind::Db9TypeKindJsonb),
         ("jsonb_strip_nulls", Db9TypeKind::Db9TypeKindJsonb),
@@ -3442,16 +3336,6 @@ fn request_surface_rejects_unpaired_functions_and_operators() {
 #[test]
 fn request_surface_rejects_malformed_supported_function_signatures() {
     for request in [
-        test_db9_projection_request(test_db9_func_expr(
-            "lower",
-            Db9TypeKind::Db9TypeKindText,
-            vec![],
-        )),
-        test_db9_projection_request(test_db9_func_expr(
-            "lower",
-            Db9TypeKind::Db9TypeKindText,
-            vec![test_db9_column_expr(0, Db9TypeKind::Db9TypeKindInt64)],
-        )),
         test_db9_projection_request(test_db9_func_expr(
             "__db9_in_list",
             Db9TypeKind::Db9TypeKindBoolean,
@@ -3532,7 +3416,13 @@ fn request_surface_rejects_json_array_equality_functions() {
             test_db9_column_expr(1, Db9TypeKind::Db9TypeKindText),
         ],
     ));
-    validate_db9_request_expression_surface(&array_to_string).unwrap();
+    let err = validate_db9_request_expression_surface(&array_to_string).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("not supported by this codec surface"),
+        "unexpected error: {}",
+        err
+    );
 }
 
 #[cfg(test)]
@@ -4273,8 +4163,9 @@ fn encode_response_row_allows_short_physical_rows() {
     )
     .unwrap();
 
-    assert_eq!(encoded.get_values().len(), 1);
+    assert_eq!(encoded.get_values().len(), 2);
     assert_eq!(encoded.get_values()[0].get_int64_value(), 7);
+    assert!(encoded.get_values()[1].has_null_value());
 }
 
 #[cfg(test)]
