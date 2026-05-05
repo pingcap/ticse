@@ -1,4 +1,3 @@
-
 use kvproto::{kvrpcpb, kvrpcpb::KeyRange, metapb, pdpb::CheckPolicy};
 use pd_client::{BucketMeta, PdClient};
 use rfstore::store::RegionSnapshot;
@@ -96,7 +95,9 @@ fn test_extra_snapshot_override() {
         .snapshot(snap_ctx.clone())
         .err()
         .unwrap();
-    assert!(matches!(err, Error(box ErrorInner::Request(header)) if header.stale_command.is_some()));
+    assert!(
+        matches!(err, Error(box ErrorInner::Request(header)) if header.stale_command.is_some())
+    );
     snap_ctx.extra_region_override.as_mut().unwrap().check_term = None;
 
     // If `extra_snap_override`.`term` is set with a valid value, should return
@@ -124,7 +125,9 @@ fn test_extra_snapshot_override() {
         .snapshot(snap_ctx.clone())
         .err()
         .unwrap();
-    assert!(matches!(err, Error(box ErrorInner::Request(header)) if header.epoch_not_match.is_some()));
+    assert!(
+        matches!(err, Error(box ErrorInner::Request(header)) if header.epoch_not_match.is_some())
+    );
     snap_ctx
         .extra_region_override
         .as_mut()

@@ -528,7 +528,10 @@ mod tests {
 
             let memory_quota = rx.memory_quota.clone();
             let mut drain = rx.drain();
-            assert!(matches!(block_on(drain.next()), Some((CdcEvent::Event(_), _))));
+            assert!(matches!(
+                block_on(drain.next()),
+                Some((CdcEvent::Event(_), _))
+            ));
             assert_eq!(memory_quota.in_use(), size);
         }
         {
@@ -565,15 +568,27 @@ mod tests {
         let mut drain = rx.drain();
         brx1.recv_timeout(Duration::from_millis(100)).unwrap_err();
         brx2.recv_timeout(Duration::from_millis(100)).unwrap_err();
-        assert!(matches!(block_on(drain.next()), Some((CdcEvent::Event(_), _))));
+        assert!(matches!(
+            block_on(drain.next()),
+            Some((CdcEvent::Event(_), _))
+        ));
         brx1.recv_timeout(Duration::from_millis(100)).unwrap_err();
         brx2.recv_timeout(Duration::from_millis(100)).unwrap_err();
-        assert!(matches!(block_on(drain.next()), Some((CdcEvent::Barrier(_), _))));
+        assert!(matches!(
+            block_on(drain.next()),
+            Some((CdcEvent::Barrier(_), _))
+        ));
         brx1.recv_timeout(Duration::from_millis(100)).unwrap();
         brx2.recv_timeout(Duration::from_millis(100)).unwrap_err();
-        assert!(matches!(block_on(drain.next()), Some((CdcEvent::ResolvedTs(_), _))));
+        assert!(matches!(
+            block_on(drain.next()),
+            Some((CdcEvent::ResolvedTs(_), _))
+        ));
         brx2.recv_timeout(Duration::from_millis(100)).unwrap_err();
-        assert!(matches!(block_on(drain.next()), Some((CdcEvent::Barrier(_), _))));
+        assert!(matches!(
+            block_on(drain.next()),
+            Some((CdcEvent::Barrier(_), _))
+        ));
         brx2.recv_timeout(Duration::from_millis(100)).unwrap();
         brx1.recv_timeout(Duration::from_millis(100)).unwrap_err();
         brx2.recv_timeout(Duration::from_millis(100)).unwrap_err();
@@ -616,7 +631,10 @@ mod tests {
         for _ in 0..buffer {
             send(CdcEvent::Event(e.clone())).unwrap();
         }
-        assert!(matches!(send(CdcEvent::Event(e)).unwrap_err(), SendError::Congested));
+        assert!(matches!(
+            send(CdcEvent::Event(e)).unwrap_err(),
+            SendError::Congested
+        ));
     }
 
     #[test]
@@ -665,7 +683,10 @@ mod tests {
 
             let new_capacity = 1024 - event.size();
             memory_quota.set_capacity(new_capacity as usize);
-            assert!(matches!(send(CdcEvent::Event(e)).unwrap_err(), SendError::Congested));
+            assert!(matches!(
+                send(CdcEvent::Event(e)).unwrap_err(),
+                SendError::Congested
+            ));
             assert_eq!(memory_quota.capacity(), new_capacity as usize);
         }
     }
