@@ -179,6 +179,8 @@ mod tests {
         test_is_point_case(&[1], &[1, 0], true, true);
         test_is_point_case(&[255], &[255, 0], false, true);
         test_is_point_case(&[255], &[255, 0], true, true);
+        test_is_point_case(&[255, 255], &[255, 255, 0], false, true);
+        test_is_point_case(&[255, 255], &[255, 255, 0], true, true);
         test_is_point_case(&[1], &[2, 0], false, false);
         test_is_point_case(&[1], &[2, 0], true, false);
     }
