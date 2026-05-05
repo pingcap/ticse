@@ -1,6 +1,6 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{assert_matches::assert_matches, convert::TryInto, time::Duration};
+use std::{convert::TryInto, time::Duration};
 
 use bytes::Bytes;
 use futures::{executor::block_on, future::try_join_all};
@@ -226,7 +226,7 @@ fn test_write_conflict(#[case] enable_ia: bool, #[case] write_method: TxnWriteMe
     let err = client
         .kv_prewrite(key.clone(), None, txn_muts.clone(), ts0)
         .unwrap_err();
-    assert_matches!(err, ClientError::WriteConflict { .. });
+    assert!(matches!(err, ClientError::WriteConflict { .. }));
 
     client.put_kv_in_ref_store(vec![mutation]);
     client.verify_data_with_ref_store();
@@ -335,7 +335,7 @@ fn test_insert(#[case] enable_ia: bool, #[case] write_method: TxnWriteMethod) {
         let err = client
             .kv_prewrite(key.clone(), None, txn_muts, client.get_ts())
             .unwrap_err();
-        assert_matches!(err, ClientError::AlreadyExist { .. });
+        assert!(matches!(err, ClientError::AlreadyExist { .. }));
     }
 
     {
@@ -471,7 +471,7 @@ fn test_resolve_pessimistic_lock(#[case] enable_ia: bool, #[case] use_cleanup: b
                 MutateOptions::default(),
             )
             .unwrap_err();
-        assert_matches!(err, ClientError::KeyErrors(errs) if errs.iter().all(|e| e.has_locked()));
+        assert!(matches!(err, ClientError::KeyErrors(errs) if errs.iter().all(|e| e.has_locked())));
 
         if use_cleanup {
             // Retry as `lock_keys` would timeout before TTL expired.

@@ -992,7 +992,7 @@ pub fn prepare_builtin_dfs(prefix: &str) -> (TempDir, ObjectStorageService, DFSC
 
 #[cfg(test)]
 mod tests {
-    use std::{assert_matches::assert_matches, os::unix::fs::FileExt};
+    use std::os::unix::fs::FileExt;
 
     use bytes::Bytes;
     use chrono::TimeZone;
@@ -1503,7 +1503,7 @@ mod tests {
                 .create(2, data.clone(), Options::default())
                 .await
                 .unwrap_err();
-            assert_matches!(err, dfs::Error::ReadOnly);
+            assert!(matches!(err, dfs::Error::ReadOnly));
         });
 
         drop(s3fs);

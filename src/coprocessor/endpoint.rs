@@ -1265,7 +1265,7 @@ impl<E: Engine> Endpoint<E> {
     fn handle_unary_request(
         &self,
         r: ParseCopRequestResult<E::Snap>,
-    ) -> impl Future<Output = Result<MemoryTraceGuard<coppb::Response>>> + use<'_, E> {
+    ) -> impl Future<Output = Result<MemoryTraceGuard<coppb::Response>>> + use<E> {
         let req_ctx = r.req_ctx;
         let priority = req_ctx.context.get_priority();
         let keyspace_id = req_ctx.context.keyspace_id;
@@ -1338,7 +1338,7 @@ impl<E: Engine> Endpoint<E> {
         &self,
         mut req: coppb::Request,
         peer: Option<String>,
-    ) -> impl Future<Output = MemoryTraceGuard<coppb::Response>> {
+    ) -> impl Future<Output = MemoryTraceGuard<coppb::Response>> + use<E> {
         let overload_protector = self.overload_protector.clone();
         let start_ts = req.start_ts;
         if let Some(protector) = &overload_protector {
@@ -1443,7 +1443,7 @@ impl<E: Engine> Endpoint<E> {
         &self,
         req: &mut coppb::Request,
         peer: &Option<String>,
-    ) -> impl Future<Output = Vec<coppb::StoreBatchTaskResponse>> + use<'_, E> {
+    ) -> impl Future<Output = Vec<coppb::StoreBatchTaskResponse>> + use<E> {
         let mut batch_futs = Vec::with_capacity(req.tasks.len());
         let previous_tracker = get_tls_tracker_token();
         let batch_reqs: Vec<(coppb::Request, u64)> = req
@@ -1621,7 +1621,7 @@ impl<E: Engine> Endpoint<E> {
     fn handle_stream_request(
         &self,
         r: ParseCopRequestResult<E::Snap>,
-    ) -> Result<impl futures::stream::Stream<Item = Result<coppb::Response>>> {
+    ) -> Result<impl futures::stream::Stream<Item = Result<coppb::Response>> + use<E>> {
         let req_ctx = r.req_ctx;
         let (tx, rx) = mpsc::channel::<Result<coppb::Response>>(self.stream_channel_size);
         let priority = req_ctx.context.get_priority();
@@ -2478,7 +2478,6 @@ impl ThreadLocalKeyspaceCpuStats {
 #[cfg(test)]
 mod tests {
     use std::{
-        assert_matches::assert_matches,
         sync::{Mutex, atomic, mpsc},
         thread, vec,
     };

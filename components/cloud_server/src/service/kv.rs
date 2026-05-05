@@ -1827,7 +1827,7 @@ async fn future_handle_empty(
 fn future_get<L: LockManager, F: KvFormat>(
     storage: &Storage<RaftKv, L, F>,
     mut req: GetRequest,
-) -> impl Future<Output = ServerResult<GetResponse>> {
+) -> impl Future<Output = ServerResult<GetResponse>> + use<L, F> {
     if recovery::check_request_rejected(req.get_context().keyspace_id) {
         return future::ready(Err(box_err!("rejected in recovery mode"))).boxed();
     }
@@ -1907,7 +1907,7 @@ fn set_time_detail(
 fn future_scan<L: LockManager, F: KvFormat>(
     storage: &Storage<RaftKv, L, F>,
     mut req: ScanRequest,
-) -> impl Future<Output = ServerResult<ScanResponse>> {
+) -> impl Future<Output = ServerResult<ScanResponse>> + use<L, F> {
     if recovery::check_request_rejected(req.get_context().keyspace_id) {
         return future::ready(Err(box_err!("rejected in recovery mode"))).boxed();
     }
@@ -1984,7 +1984,7 @@ fn future_scan<L: LockManager, F: KvFormat>(
 fn future_batch_get<L: LockManager, F: KvFormat>(
     storage: &Storage<RaftKv, L, F>,
     mut req: BatchGetRequest,
-) -> impl Future<Output = ServerResult<BatchGetResponse>> {
+) -> impl Future<Output = ServerResult<BatchGetResponse>> + use<L, F> {
     if recovery::check_request_rejected(req.get_context().keyspace_id) {
         return future::ready(Err(box_err!("rejected in recovery mode"))).boxed();
     }
@@ -2048,7 +2048,7 @@ fn future_batch_get<L: LockManager, F: KvFormat>(
 fn future_scan_lock<L: LockManager, F: KvFormat>(
     storage: &Storage<RaftKv, L, F>,
     mut req: ScanLockRequest,
-) -> impl Future<Output = ServerResult<ScanLockResponse>> {
+) -> impl Future<Output = ServerResult<ScanLockResponse>> + use<L, F> {
     if recovery::check_request_rejected(req.get_context().keyspace_id) {
         return future::ready(Err(box_err!("rejected in recovery mode"))).boxed();
     }
@@ -2140,7 +2140,7 @@ fn future_copr<E: Engine>(
     copr: &Endpoint<E>,
     peer: Option<String>,
     req: Request,
-) -> impl Future<Output = ServerResult<MemoryTraceGuard<Response>>> {
+) -> impl Future<Output = ServerResult<MemoryTraceGuard<Response>>> + use<E> {
     if recovery::check_request_rejected(req.get_context().keyspace_id) {
         return future::ready(Err(box_err!("rejected in recovery mode"))).boxed();
     }
