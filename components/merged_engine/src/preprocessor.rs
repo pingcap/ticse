@@ -36,21 +36,13 @@ pub(crate) struct Preprocessor {
 }
 
 impl Preprocessor {
-    pub(crate) fn new(
+    pub(crate) fn from_shard_meta(
         raft: &rfengine::RfEngine,
         store_id: u64,
-        region_id: u64,
+        shard_meta: ShardMeta,
         master_key: &MasterKey,
         encryption_key_manager: Arc<cloud_encryption::EncryptionKeyManager>,
-    ) -> Option<Self> {
-        let shard_meta =
-            rfstore::store::load_engine_meta(raft, store_id, region_id).or_else(|| {
-                info!(
-                    "{}:{} new_preprocessor: no engine meta for region",
-                    store_id, region_id
-                );
-                None
-            })?;
+    ) -> Self {
         let encryption_key = encryption_key_from_shard_properties(
             &shard_meta.get_properties_pb(),
             encryption_key_manager,
@@ -91,7 +83,7 @@ impl Preprocessor {
             .has_merge_state()
             .then(|| region_state.take_merge_state());
 
-        Some(Self {
+        Self {
             preprocessed_index: raft_index,
             region,
             preprocessed_region: None,
@@ -105,7 +97,31 @@ impl Preprocessor {
             want_rollback_merge_peers: collections::HashSet::default(),
             learner_skip_idx: raft_index,
             encryption_key,
-        })
+        }
+    }
+
+    pub(crate) fn new(
+        raft: &rfengine::RfEngine,
+        store_id: u64,
+        region_id: u64,
+        master_key: &MasterKey,
+        encryption_key_manager: Arc<cloud_encryption::EncryptionKeyManager>,
+    ) -> Option<Self> {
+        let shard_meta =
+            rfstore::store::load_engine_meta(raft, store_id, region_id).or_else(|| {
+                info!(
+                    "{}:{} new_preprocessor: no engine meta for region",
+                    store_id, region_id
+                );
+                None
+            })?;
+        Some(Self::from_shard_meta(
+            raft,
+            store_id,
+            shard_meta,
+            master_key,
+            encryption_key_manager,
+        ))
     }
 
     pub(crate) fn tag(&self) -> ShardTag {
@@ -144,6 +160,10 @@ impl Preprocessor {
         false
     }
 
+    pub(crate) fn shard_meta(&self) -> Option<&ShardMeta> {
+        self.shard_meta.as_ref()
+    }
+
     pub(crate) fn mut_shard_meta(&mut self) -> Option<&mut ShardMeta> {
         self.shard_meta.as_mut()
     }
@@ -157,6 +177,7 @@ impl Preprocessor {
         &mut self,
         ctx: &mut PreprocessContext<'_>,
         progress: &mut RegionProgress,
+        exclusive_high_idx: u64,
     ) -> Result<()> {
         const FETCH_BATCH: u64 = 1024;
 
@@ -166,12 +187,8 @@ impl Preprocessor {
         };
         let tag = shard_meta.tag();
         let region_id = shard_meta.id;
-        // Recover from parent (if there is, as merge target region).
-        let persisted_idx = shard_meta.data_persisted_log_index();
-        progress.persist_progress.reset(persisted_idx);
-        let low_idx = persisted_idx.saturating_add(1);
-        let high_idx = progress.synced_index.saturating_add(1); // exclusive
-        if low_idx >= high_idx {
+        let low_idx = shard_meta.data_sequence.saturating_add(1);
+        if low_idx >= exclusive_high_idx {
             return Ok(());
         }
 
@@ -180,11 +197,13 @@ impl Preprocessor {
         let shard_ver = shard_meta.ver;
         let peer_tag = tag.into();
         let mut entry_buf: Vec<Entry> =
-            Vec::with_capacity((high_idx - low_idx).min(FETCH_BATCH) as usize);
+            Vec::with_capacity((exclusive_high_idx - low_idx).min(FETCH_BATCH) as usize);
         let mut txn_file_log_idxes = Vec::new();
         let mut fetch_low = low_idx;
-        while fetch_low < high_idx {
-            let fetch_high = fetch_low.saturating_add(FETCH_BATCH).min(high_idx);
+        while fetch_low < exclusive_high_idx {
+            let fetch_high = fetch_low
+                .saturating_add(FETCH_BATCH)
+                .min(exclusive_high_idx);
             entry_buf.clear();
             raft.fetch_raft_entries_to(
                 region_id,
@@ -238,7 +257,7 @@ impl Preprocessor {
             }
             fetch_low = fetch_high;
         }
-        debug!("{} Preprocessor.recover: [{}, {})", tag, low_idx, high_idx;
+        debug!("{} Preprocessor.recover: [{}, {})", tag, low_idx, exclusive_high_idx;
             "progress" => ?progress, "txn_file_log_idxes" => ?txn_file_log_idxes);
         Ok(())
     }
