@@ -295,6 +295,7 @@ fn validate_db9_regex_request_surface(
 fn validate_db9_function_request_surface(
     return_type: &Db9Type,
     func_call: &Db9FuncCallExpr,
+    table: &Db9TableInfo,
 ) -> Result<()> {
     let function_name = func_call.get_function_name().to_ascii_lowercase();
     if !db9_function_name_supported_by_surface(&function_name) {
@@ -306,7 +307,7 @@ fn validate_db9_function_request_surface(
     validate_db9_function_signature_surface(return_type, &function_name, func_call)?;
     validate_db9_regex_request_surface(&function_name, func_call)?;
     for arg in func_call.get_args() {
-        validate_db9_expr_request_surface(arg)?;
+        validate_db9_expr_request_surface(arg, table)?;
     }
     Ok(())
 }
@@ -336,6 +337,7 @@ fn validate_db9_function_signature_surface(
 fn validate_db9_binary_request_surface(
     return_type: &Db9Type,
     binary: &kvproto::db9_coprocessor::Db9BinaryExpr,
+    table: &Db9TableInfo,
 ) -> Result<()> {
     let left = binary.get_left();
     let right = binary.get_right();
@@ -401,12 +403,16 @@ fn validate_db9_binary_request_surface(
         }
     }
 
-    validate_db9_expr_request_surface(left)?;
-    validate_db9_expr_request_surface(right)?;
+    validate_db9_expr_request_surface(left, table)?;
+    validate_db9_expr_request_surface(right, table)?;
     Ok(())
 }
 
-fn validate_db9_unary_request_surface(return_type: &Db9Type, unary: &Db9UnaryExpr) -> Result<()> {
+fn validate_db9_unary_request_surface(
+    return_type: &Db9Type,
+    unary: &Db9UnaryExpr,
+    table: &Db9TableInfo,
+) -> Result<()> {
     let operand = unary.get_operand();
     let operand_type = operand.get_return_type();
 
@@ -446,7 +452,7 @@ fn validate_db9_unary_request_surface(return_type: &Db9Type, unary: &Db9UnaryExp
         }
     }
 
-    validate_db9_expr_request_surface(operand)?;
+    validate_db9_expr_request_surface(operand, table)?;
     Ok(())
 }
 
@@ -1371,23 +1377,165 @@ fn validate_db9_mod_request_surface(
     Ok(())
 }
 
-fn validate_db9_expr_request_surface(expr: &Db9Expr) -> Result<()> {
+fn db9_output_type_supported(data_type: &Db9Type) -> bool {
+    matches!(
+        data_type.get_kind(),
+        Db9TypeKind::Db9TypeKindBoolean
+            | Db9TypeKind::Db9TypeKindInt32
+            | Db9TypeKind::Db9TypeKindInt64
+            | Db9TypeKind::Db9TypeKindFloat64
+            | Db9TypeKind::Db9TypeKindText
+            | Db9TypeKind::Db9TypeKindBytes
+            | Db9TypeKind::Db9TypeKindTimestamp
+            | Db9TypeKind::Db9TypeKindTimestamptz
+            | Db9TypeKind::Db9TypeKindInterval
+            | Db9TypeKind::Db9TypeKindUuid
+            | Db9TypeKind::Db9TypeKindArray
+            | Db9TypeKind::Db9TypeKindJson
+            | Db9TypeKind::Db9TypeKindJsonb
+            | Db9TypeKind::Db9TypeKindTime
+            | Db9TypeKind::Db9TypeKindDate
+            | Db9TypeKind::Db9TypeKindNumeric
+            | Db9TypeKind::Db9TypeKindName
+            | Db9TypeKind::Db9TypeKindVarchar
+            | Db9TypeKind::Db9TypeKindUserDefined
+    )
+}
+
+fn validate_db9_output_type(data_type: &Db9Type) -> Result<()> {
+    if !db9_output_type_supported(data_type) {
+        return Err(Error::Other(format!(
+            "DB9 output type {:?} is not supported by this codec surface",
+            data_type.get_kind()
+        )));
+    }
+    if data_type.get_kind() == Db9TypeKind::Db9TypeKindArray {
+        validate_db9_output_type(data_type.get_elem_type())?;
+    }
+    Ok(())
+}
+
+fn db9_array_value_matches_elem_type(values: &[StoredValue], elem_type: &Db9Type) -> bool {
+    values.iter().all(|value| match value {
+        StoredValue::Null => true,
+        StoredValue::Array(values) => {
+            db9_array_value_matches_elem_type(values, db9_array_next_nested_elem_type(elem_type))
+        }
+        value => db9_stored_value_matches_type(value, elem_type),
+    })
+}
+
+fn db9_stored_value_matches_type(value: &StoredValue, data_type: &Db9Type) -> bool {
+    match value {
+        StoredValue::Null => true,
+        StoredValue::Boolean(_) => data_type.get_kind() == Db9TypeKind::Db9TypeKindBoolean,
+        StoredValue::Int32(_) => data_type.get_kind() == Db9TypeKind::Db9TypeKindInt32,
+        StoredValue::Int64(_) => data_type.get_kind() == Db9TypeKind::Db9TypeKindInt64,
+        StoredValue::Float64(_) => data_type.get_kind() == Db9TypeKind::Db9TypeKindFloat64,
+        StoredValue::Text(_) => db9_text_like_type_supported(data_type),
+        StoredValue::Bytes(_) => data_type.get_kind() == Db9TypeKind::Db9TypeKindBytes,
+        StoredValue::Timestamp(_) => matches!(
+            data_type.get_kind(),
+            Db9TypeKind::Db9TypeKindTimestamp | Db9TypeKind::Db9TypeKindTimestamptz
+        ),
+        StoredValue::Interval(_) => data_type.get_kind() == Db9TypeKind::Db9TypeKindInterval,
+        StoredValue::Uuid(_) => data_type.get_kind() == Db9TypeKind::Db9TypeKindUuid,
+        StoredValue::Array(values) => {
+            data_type.get_kind() == Db9TypeKind::Db9TypeKindArray
+                && db9_array_value_matches_elem_type(values, data_type.get_elem_type())
+        }
+        StoredValue::Vector(_) => false,
+        StoredValue::Json(_) => data_type.get_kind() == Db9TypeKind::Db9TypeKindJson,
+        StoredValue::Jsonb(_) => data_type.get_kind() == Db9TypeKind::Db9TypeKindJsonb,
+        StoredValue::Time(_) => data_type.get_kind() == Db9TypeKind::Db9TypeKindTime,
+        StoredValue::Date(_) => data_type.get_kind() == Db9TypeKind::Db9TypeKindDate,
+        StoredValue::Numeric(_) => data_type.get_kind() == Db9TypeKind::Db9TypeKindNumeric,
+        StoredValue::Tsvector(_) => data_type.get_kind() == Db9TypeKind::Db9TypeKindTsvector,
+        StoredValue::Tsquery(_) => data_type.get_kind() == Db9TypeKind::Db9TypeKindTsquery,
+    }
+}
+
+fn validate_db9_constant_request_surface(expr: &Db9Expr) -> Result<()> {
+    validate_db9_output_type(expr.get_return_type())?;
+    let Some(Db9Expr_oneof_expr::Constant(constant)) = expr.expr.as_ref() else {
+        return Err(Error::Other(
+            "DB9 constant expression is missing payload".to_owned(),
+        ));
+    };
+    let decoded = decode_wire_value(constant.get_value(), expr.get_return_type())?;
+    if db9_stored_value_matches_type(&decoded, expr.get_return_type()) {
+        return Ok(());
+    }
+    Err(Error::Other(format!(
+        "DB9 constant wire type {} does not match declared return type {:?}",
+        decoded.kind_name(),
+        expr.get_return_type().get_kind()
+    )))
+}
+
+fn db9_column_ref_type<'a>(
+    table: &'a Db9TableInfo,
+    column_ref: &Db9ColumnRefExpr,
+) -> Option<&'a Db9Type> {
+    find_column_index(table, column_ref.get_column_name())
+        .or_else(|| {
+            let column_index = column_ref.get_column_index() as usize;
+            table.get_columns().get(column_index).map(|_| column_index)
+        })
+        .map(|index| table.get_columns()[index].get_data_type())
+}
+
+fn validate_db9_column_ref_request_surface(
+    expr: &Db9Expr,
+    column_ref: &Db9ColumnRefExpr,
+    table: &Db9TableInfo,
+) -> Result<()> {
+    validate_db9_output_type(expr.get_return_type())?;
+    let Some(column_type) = db9_column_ref_type(table, column_ref) else {
+        return Err(Error::Other(format!(
+            "DB9 column reference '{}' at index {} does not exist in table metadata",
+            column_ref.get_column_name(),
+            column_ref.get_column_index()
+        )));
+    };
+    if db9_type_compatible(expr.get_return_type(), column_type) {
+        return Ok(());
+    }
+    Err(Error::Other(format!(
+        "DB9 column reference '{}' declared return type {:?} does not match table column type {:?}",
+        column_ref.get_column_name(),
+        expr.get_return_type().get_kind(),
+        column_type.get_kind()
+    )))
+}
+
+fn validate_db9_expr_request_surface(expr: &Db9Expr, table: &Db9TableInfo) -> Result<()> {
+    validate_db9_output_type(expr.get_return_type())?;
     match expr.expr.as_ref() {
-        Some(Db9Expr_oneof_expr::Constant(_)) | Some(Db9Expr_oneof_expr::ColumnRef(_)) => Ok(()),
+        Some(Db9Expr_oneof_expr::Constant(_)) => validate_db9_constant_request_surface(expr),
+        Some(Db9Expr_oneof_expr::ColumnRef(column_ref)) => {
+            validate_db9_column_ref_request_surface(expr, column_ref, table)
+        }
         Some(Db9Expr_oneof_expr::Binary(binary)) => {
-            validate_db9_binary_request_surface(expr.get_return_type(), binary)
+            validate_db9_binary_request_surface(expr.get_return_type(), binary, table)
         }
         Some(Db9Expr_oneof_expr::Unary(unary)) => {
-            validate_db9_unary_request_surface(expr.get_return_type(), unary)
+            validate_db9_unary_request_surface(expr.get_return_type(), unary, table)
         }
         Some(Db9Expr_oneof_expr::IsNull(is_null)) => {
-            validate_db9_expr_request_surface(is_null.get_expr())
+            if expr.get_return_type().get_kind() != Db9TypeKind::Db9TypeKindBoolean {
+                return Err(Error::Other(format!(
+                    "DB9 IS NULL expression must return BOOLEAN, got {:?}",
+                    expr.get_return_type().get_kind()
+                )));
+            }
+            validate_db9_expr_request_surface(is_null.get_expr(), table)
         }
         Some(Db9Expr_oneof_expr::Cast(_)) => Err(Error::Other(
             "DB9 CAST expressions are not supported by this codec surface".to_owned(),
         )),
         Some(Db9Expr_oneof_expr::FuncCall(func_call)) => {
-            validate_db9_function_request_surface(expr.get_return_type(), func_call)
+            validate_db9_function_request_surface(expr.get_return_type(), func_call, table)
         }
         None => Err(Error::Other("DB9 expression is missing payload".to_owned())),
     }
@@ -1395,10 +1543,21 @@ fn validate_db9_expr_request_surface(expr: &Db9Expr) -> Result<()> {
 
 fn validate_db9_request_expression_surface(request: &Db9DagRequest) -> Result<()> {
     if request.has_selection() {
-        validate_db9_expr_request_surface(request.get_selection())?;
+        validate_db9_expr_request_surface(request.get_selection(), request.get_table())?;
+        if request.get_selection().get_return_type().get_kind() != Db9TypeKind::Db9TypeKindBoolean {
+            return Err(Error::Other(format!(
+                "DB9 selection expression must return BOOLEAN, got {:?}",
+                request.get_selection().get_return_type().get_kind()
+            )));
+        }
+    }
+    if request.get_projections().is_empty() {
+        for column in request.get_table().get_columns() {
+            validate_db9_output_type(column.get_data_type())?;
+        }
     }
     for projection in request.get_projections() {
-        validate_db9_expr_request_surface(projection.get_expr())?;
+        validate_db9_expr_request_surface(projection.get_expr(), request.get_table())?;
     }
     if request.has_aggregate() {
         return Err(Error::Other(
@@ -1949,6 +2108,14 @@ fn stored_array_text(values: &[StoredValue], elem_type: &Db9Type) -> Result<Stri
 }
 
 fn encode_response_value(value: StoredValue, data_type: &Db9Type) -> Result<Db9Value> {
+    if !db9_stored_value_matches_type(&value, data_type) {
+        return Err(Error::Other(format!(
+            "DB9 response value type {} cannot be encoded as {:?}",
+            value.kind_name(),
+            data_type.get_kind()
+        )));
+    }
+
     let mut out = Db9Value::default();
     match value {
         StoredValue::Null => out.set_null_value(Db9Null::default()),
@@ -3084,11 +3251,141 @@ fn test_db9_binary_expr(
 #[cfg(test)]
 fn test_db9_projection_request(expr: Db9Expr) -> Db9DagRequest {
     let mut request = Db9DagRequest::default();
+    request.set_table(test_db9_table_for_expr(&expr));
     let mut projection = Db9NamedExpr::default();
     projection.set_output_name("out".to_owned());
     projection.set_expr(expr);
     request.mut_projections().push(projection);
     request
+}
+
+#[cfg(test)]
+fn test_db9_table_for_expr(expr: &Db9Expr) -> Db9TableInfo {
+    let mut columns = Vec::new();
+    collect_test_db9_column_refs(expr, &mut columns);
+
+    let mut table = Db9TableInfo::default();
+    for (idx, column) in columns.into_iter().enumerate() {
+        let (name, data_type) = column.unwrap_or_else(|| {
+            (
+                format!("c{idx}"),
+                test_db9_type(Db9TypeKind::Db9TypeKindInt64),
+            )
+        });
+        let mut column_info = kvproto::db9_coprocessor::Db9ColumnInfo::default();
+        column_info.set_name(name);
+        column_info.set_data_type(data_type);
+        table.mut_columns().push(column_info);
+    }
+    table
+}
+
+#[cfg(test)]
+fn collect_test_db9_column_refs(expr: &Db9Expr, columns: &mut Vec<Option<(String, Db9Type)>>) {
+    match expr.expr.as_ref() {
+        Some(Db9Expr_oneof_expr::ColumnRef(column_ref)) => {
+            let index = column_ref.get_column_index() as usize;
+            if columns.len() <= index {
+                columns.resize_with(index + 1, || None);
+            }
+            columns[index].get_or_insert_with(|| {
+                (
+                    column_ref.get_column_name().to_owned(),
+                    expr.get_return_type().clone(),
+                )
+            });
+        }
+        Some(Db9Expr_oneof_expr::Binary(binary)) => {
+            collect_test_db9_column_refs(binary.get_left(), columns);
+            collect_test_db9_column_refs(binary.get_right(), columns);
+        }
+        Some(Db9Expr_oneof_expr::Unary(unary)) => {
+            collect_test_db9_column_refs(unary.get_operand(), columns);
+        }
+        Some(Db9Expr_oneof_expr::Cast(cast)) => {
+            collect_test_db9_column_refs(cast.get_expr(), columns);
+        }
+        Some(Db9Expr_oneof_expr::FuncCall(func_call)) => {
+            for arg in func_call.get_args() {
+                collect_test_db9_column_refs(arg, columns);
+            }
+        }
+        Some(Db9Expr_oneof_expr::IsNull(is_null)) => {
+            collect_test_db9_column_refs(is_null.get_expr(), columns);
+        }
+        Some(Db9Expr_oneof_expr::Constant(_)) | None => {}
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn request_surface_rejects_leaf_type_confusion_before_execution() {
+    let mut bad_constant = test_db9_text_const_expr("not-used");
+    let mut constant = kvproto::db9_coprocessor::Db9ConstantExpr::default();
+    let mut wire = Db9Value::default();
+    wire.set_int64_value(7);
+    constant.set_value(wire);
+    bad_constant.set_constant(constant);
+
+    let err = validate_db9_request_expression_surface(&test_db9_projection_request(bad_constant))
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("does not match declared return type"),
+        "unexpected error: {}",
+        err
+    );
+
+    let mut request =
+        test_db9_projection_request(test_db9_column_expr(0, Db9TypeKind::Db9TypeKindText));
+    request.set_table(test_db9_table(&[Db9TypeKind::Db9TypeKindInt64]));
+    let err = validate_db9_request_expression_surface(&request).unwrap_err();
+    assert!(
+        err.to_string().contains("does not match table column type"),
+        "unexpected error: {}",
+        err
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn request_surface_rejects_unsupported_output_types_before_execution() {
+    let mut full_row = Db9DagRequest::default();
+    full_row.set_table(test_db9_table(&[Db9TypeKind::Db9TypeKindTsvector]));
+    let err = validate_db9_request_expression_surface(&full_row).unwrap_err();
+    assert!(
+        err.to_string().contains("not supported"),
+        "unexpected error: {}",
+        err
+    );
+
+    let mut expr = test_db9_text_const_expr("a");
+    expr.set_return_type(test_db9_type(Db9TypeKind::Db9TypeKindTsquery));
+    let err =
+        validate_db9_request_expression_surface(&test_db9_projection_request(expr)).unwrap_err();
+    assert!(
+        err.to_string().contains("not supported"),
+        "unexpected error: {}",
+        err
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn request_surface_rejects_is_null_return_type_mismatch() {
+    let mut is_null_expr = Db9Expr::default();
+    is_null_expr.set_return_type(test_db9_type(Db9TypeKind::Db9TypeKindText));
+    let mut is_null = kvproto::db9_coprocessor::Db9IsNullExpr::default();
+    is_null.set_expr(test_db9_text_const_expr("a"));
+    is_null_expr.set_is_null(is_null);
+
+    let err = validate_db9_request_expression_surface(&test_db9_projection_request(is_null_expr))
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("must return BOOLEAN"),
+        "unexpected error: {}",
+        err
+    );
 }
 
 #[cfg(test)]
@@ -3117,8 +3414,15 @@ fn request_surface_rejects_unpaired_functions_and_operators() {
         ("uuidv7", Db9TypeKind::Db9TypeKindUuid),
         ("db9_unknown_function", Db9TypeKind::Db9TypeKindText),
     ] {
-        let request =
-            test_db9_projection_request(test_db9_func_expr(function_name, return_kind, vec![]));
+        let return_type = match return_kind {
+            Db9TypeKind::Db9TypeKindArray => test_db9_array_type(Db9TypeKind::Db9TypeKindText),
+            _ => test_db9_type(return_kind),
+        };
+        let request = test_db9_projection_request(test_db9_array_func_expr(
+            function_name,
+            return_type,
+            vec![],
+        ));
         let err = validate_db9_request_expression_surface(&request).unwrap_err();
         assert!(
             err.to_string().contains(function_name),
@@ -4040,6 +4344,62 @@ fn encode_response_value_supports_timestamp_and_timestamptz() {
     assert!(interval.has_interval_value());
     assert_eq!(interval.get_interval_value().get_months(), 2);
     assert_eq!(interval.get_interval_value().get_millis(), 90_061_000);
+}
+
+#[cfg(test)]
+#[test]
+fn encode_response_value_rejects_declared_type_mismatches() {
+    let int_as_text = encode_response_value(
+        StoredValue::Int64(7),
+        &test_db9_type(Db9TypeKind::Db9TypeKindText),
+    )
+    .unwrap_err();
+    assert!(
+        int_as_text.to_string().contains("cannot be encoded as"),
+        "unexpected error: {}",
+        int_as_text
+    );
+
+    let bytes_as_text = encode_response_value(
+        StoredValue::Bytes(b"abc".to_vec()),
+        &test_db9_type(Db9TypeKind::Db9TypeKindText),
+    )
+    .unwrap_err();
+    assert!(
+        bytes_as_text.to_string().contains("cannot be encoded as"),
+        "unexpected error: {}",
+        bytes_as_text
+    );
+
+    let mut int_array_type = test_db9_type(Db9TypeKind::Db9TypeKindArray);
+    int_array_type.set_elem_type(test_db9_type(Db9TypeKind::Db9TypeKindInt64));
+    let text_as_int_array = encode_response_value(
+        StoredValue::Array(vec![StoredValue::Text("x".to_owned())]),
+        &int_array_type,
+    )
+    .unwrap_err();
+    assert!(
+        text_as_int_array
+            .to_string()
+            .contains("cannot be encoded as"),
+        "unexpected error: {}",
+        text_as_int_array
+    );
+
+    let nested_text_as_int_array = encode_response_value(
+        StoredValue::Array(vec![StoredValue::Array(vec![StoredValue::Text(
+            "x".to_owned(),
+        )])]),
+        &int_array_type,
+    )
+    .unwrap_err();
+    assert!(
+        nested_text_as_int_array
+            .to_string()
+            .contains("cannot be encoded as"),
+        "unexpected error: {}",
+        nested_text_as_int_array
+    );
 }
 
 #[cfg(test)]
