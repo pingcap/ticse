@@ -375,16 +375,14 @@ impl Display for PdTask {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         match self {
             PdTask::AskBatchSplit {
-                ref region,
-                ref split_keys,
-                ..
+                region, split_keys, ..
             } => write!(
                 f,
                 "ask split region {} with {}",
                 region.get_id(),
                 util::KeysInfoFormatter(split_keys.iter())
             ),
-            PdTask::Heartbeat(ref hb_task) => write!(
+            PdTask::Heartbeat(hb_task) => write!(
                 f,
                 "heartbeat for region {:?}, leader {}, replication status {:?}, bucket stat {:?}",
                 hb_task.region,
@@ -392,22 +390,21 @@ impl Display for PdTask {
                 hb_task.replication_status,
                 hb_task.bucket_stat,
             ),
-            PdTask::StoreHeartbeat { ref stats, .. } => {
+            PdTask::StoreHeartbeat { stats, .. } => {
                 write!(f, "store heartbeat stats: {:?}", stats)
             }
-            PdTask::ReportBatchSplit { ref regions } => write!(f, "report split {:?}", regions),
-            PdTask::ValidatePeer {
-                ref region,
-                ref peer,
-            } => write!(f, "validate peer {:?} with region {:?}", peer, region),
-            PdTask::ReadStats { ref read_stats } => {
+            PdTask::ReportBatchSplit { regions } => write!(f, "report split {:?}", regions),
+            PdTask::ValidatePeer { region, peer } => {
+                write!(f, "validate peer {:?} with region {:?}", peer, region)
+            }
+            PdTask::ReadStats { read_stats } => {
                 write!(f, "get the read statistics {:?}", read_stats)
             }
-            PdTask::WriteStats { ref write_stats } => {
+            PdTask::WriteStats { write_stats } => {
                 write!(f, "get the write statistics {:?}", write_stats)
             }
             PdTask::DestroyPeer {
-                ref region_id,
+                region_id,
                 keyspace_id,
             } => {
                 write!(
@@ -436,13 +433,13 @@ impl Display for PdTask {
                 )
             }
             PdTask::UpdateRaftCpuUtil => write!(f, "update raft cpu utilization"),
-            PdTask::RegionCpuRecords(ref cpu_records) => {
+            PdTask::RegionCpuRecords(cpu_records) => {
                 write!(f, "get region cpu records: {:?}", cpu_records)
             }
             PdTask::StoreInfos {
-                ref cpu_usages,
-                ref read_io_rates,
-                ref write_io_rates,
+                cpu_usages,
+                read_io_rates,
+                write_io_rates,
             } => write!(
                 f,
                 "get store's information: cpu_usages {:?}, read_io_rates {:?}, write_io_rates {:?}",
@@ -454,7 +451,7 @@ impl Display for PdTask {
             PdTask::UpdateSlowScore {
                 id,
                 factor,
-                ref duration,
+                duration,
             } => {
                 write!(
                     f,

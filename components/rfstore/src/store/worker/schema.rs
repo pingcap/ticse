@@ -32,8 +32,8 @@ impl Display for SchemaTask {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         match self {
             SchemaTask::StorageClass {
-                ref region,
-                ref schema_meta,
+                region,
+                schema_meta,
             } => {
                 write!(
                     f,

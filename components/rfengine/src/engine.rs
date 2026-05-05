@@ -1305,10 +1305,7 @@ fn now_unix_millis() -> i64 {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        assert_matches::assert_matches, collections::HashMap, fs::OpenOptions,
-        os::unix::prelude::FileExt, time::Duration,
-    };
+    use std::{collections::HashMap, fs::OpenOptions, os::unix::prelude::FileExt, time::Duration};
 
     use ::test_util::eventually;
     use eraftpb::{Entry, EntryType};
@@ -1599,10 +1596,10 @@ mod tests {
             );
             assert_eq!(buf, peer1_entries[..i as usize]);
         }
-        assert_matches!(
+        assert!(matches!(
             engine.fetch_raft_entries_to(1, 11, 12, None, &mut buf, None),
             Err(Error::EntriesUnavailable),
-        );
+        ));
         // Test `fetch_entries_to` limits size.
         let mut max_size = 0;
         for (i, entry) in peer1_entries.iter().enumerate() {

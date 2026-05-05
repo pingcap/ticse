@@ -1029,7 +1029,7 @@ mod tests {
         for idx in 0..TEST_COUNT {
             let options = Options::default();
             let file_id = loop {
-                let file_id = rng.gen::<u32>() as u64;
+                let file_id = rng.r#gen::<u32>() as u64;
                 if file_ids.insert(file_id) {
                     break file_id;
                 }
@@ -1246,7 +1246,7 @@ mod tests {
         let mut handles = Vec::with_capacity(TEST_COUNT);
         for _ in 0..TEST_COUNT {
             let options = Options::default();
-            let file_id = rng.gen::<u32>() as u64;
+            let file_id = rng.r#gen::<u32>() as u64;
             let write_data = {
                 let mut buf = [0u8; TEST_DATA_SIZE];
                 rng.fill(&mut buf);
@@ -1596,7 +1596,7 @@ mod tests {
 
         let runtime = s3fs.get_runtime();
         let mut rng = rand::thread_rng();
-        let file_id = rng.gen::<u32>() as u64;
+        let file_id = rng.r#gen::<u32>() as u64;
         let write_data = {
             let mut buf = [0u8; TEST_DATA_SIZE];
             rng.fill(&mut buf);

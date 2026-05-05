@@ -1372,7 +1372,9 @@ mod tests {
             );
             return;
         }
-        std::env::set_var("TIKV_DISABLE_SYSTEM_PROXY", "1");
+        unsafe {
+            std::env::set_var("TIKV_DISABLE_SYSTEM_PROXY", "1");
+        }
         let mut dfs_config = Config::default();
         dfs_config.override_from_env();
 
@@ -1380,7 +1382,7 @@ mod tests {
         let runtime = dfs.get_runtime();
 
         let mut rng = rand::thread_rng();
-        let list_prefix = format!("list-api-{}/", rng.gen::<u64>());
+        let list_prefix = format!("list-api-{}/", rng.r#gen::<u64>());
         let object_prefix = format!("{}/{}", dfs.get_prefix(), list_prefix);
         let object_names = ["obj-001", "obj-002", "obj-003"];
 
@@ -1469,7 +1471,9 @@ mod tests {
             eprintln!("skip azurite test; set TIKV_AZURITE_TEST=1 to enable");
             return;
         }
-        std::env::set_var("TIKV_DISABLE_SYSTEM_PROXY", "1");
+        unsafe {
+            std::env::set_var("TIKV_DISABLE_SYSTEM_PROXY", "1");
+        }
 
         let cfg = azurite_config();
         create_azurite_container(&cfg);
@@ -1642,7 +1646,9 @@ mod tests {
             eprintln!("skip azurite runtime-init test; set TIKV_AZURITE_TEST=1 to enable");
             return;
         }
-        std::env::set_var("TIKV_DISABLE_SYSTEM_PROXY", "1");
+        unsafe {
+            std::env::set_var("TIKV_DISABLE_SYSTEM_PROXY", "1");
+        }
 
         let cfg = azurite_config();
         create_azurite_container(&cfg);

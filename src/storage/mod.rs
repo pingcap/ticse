@@ -351,7 +351,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
     fn snapshot(
         engine: &mut E,
         ctx: SnapContext<'_>,
-    ) -> impl std::future::Future<Output = Result<E::Snap>> {
+    ) -> impl std::future::Future<Output = Result<E::Snap>> + use<E, L, F> {
         kv::snapshot(engine, ctx)
             .map_err(txn::Error::from)
             .map_err(Error::from)
@@ -577,7 +577,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         mut ctx: Context,
         key: Key,
         start_ts: TimeStamp,
-    ) -> impl Future<Output = Result<(Option<Value>, KvGetStatistics)>> {
+    ) -> impl Future<Output = Result<(Option<Value>, KvGetStatistics)>> + use<E, L, F> {
         txn_debug!(trace_event::types::Category::ReqResp,
             "Storage::get entry";
             "key" => %key,
@@ -782,7 +782,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         trackers: Vec<TrackerToken>,
         consumer: P,
         begin_instant: Instant,
-    ) -> impl Future<Output = Result<()>> {
+    ) -> impl Future<Output = Result<()>> + use<E, L, F, P> {
         const CMD: CommandKind = CommandKind::batch_get_command;
         // all requests in a batch have the same region, epoch, term, replica_read
         let priority = requests[0].get_context().get_priority();
@@ -953,7 +953,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         mut ctx: Context,
         keys: Vec<Key>,
         start_ts: TimeStamp,
-    ) -> impl Future<Output = Result<(Vec<Result<KvPair>>, KvGetStatistics)>> {
+    ) -> impl Future<Output = Result<(Vec<Result<KvPair>>, KvGetStatistics)>> + use<E, L, F> {
         let keys_count = keys.len();
         txn_debug!(trace_event::types::Category::ReqResp,
             "Storage::batch_get entry";
@@ -1174,7 +1174,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         start_ts: TimeStamp,
         key_only: bool,
         reverse_scan: bool,
-    ) -> impl Future<Output = Result<Vec<Result<KvPair>>>> {
+    ) -> impl Future<Output = Result<Vec<Result<KvPair>>>> + use<E, L, F> {
         let start_key_clone = start_key.clone();
         let end_key_clone = end_key.clone();
         txn_debug!(trace_event::types::Category::ReqResp,
@@ -1402,7 +1402,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         start_key: Option<Key>,
         end_key: Option<Key>,
         limit: usize,
-    ) -> impl Future<Output = Result<Vec<LockInfo>>> {
+    ) -> impl Future<Output = Result<Vec<LockInfo>>> + use<E, L, F> {
         txn_debug!(trace_event::types::Category::ReqResp,
             "Storage::scan_lock entry";
             "max_ts" => ?max_ts,

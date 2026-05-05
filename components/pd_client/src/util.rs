@@ -1332,7 +1332,7 @@ pub fn simple_merge_bucket_write_stats(cur: &mut BucketStat, incoming: &BucketSt
 }
 
 pub fn grpc_error_is_unimplemented(e: &Error) -> bool {
-    if let Error::Grpc(grpcio::Error::RpcFailure(ref status)) = e {
+    if let Error::Grpc(grpcio::Error::RpcFailure(status)) = e {
         status.code() == grpcio::RpcStatusCode::UNIMPLEMENTED
     } else {
         false

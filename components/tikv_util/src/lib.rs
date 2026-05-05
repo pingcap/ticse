@@ -3,9 +3,7 @@
 #![cfg_attr(test, feature(test))]
 #![feature(thread_id_value)]
 #![feature(box_patterns)]
-#![feature(vec_into_raw_parts)]
 #![feature(alloc_error_hook)]
-#![feature(let_chains)]
 #[cfg(test)]
 extern crate test;
 
@@ -686,7 +684,9 @@ pub fn set_panic_hook(panic_abort: bool, data_dir: &str) {
 /// Checks environment variables that affect TiKV.
 pub fn check_environment_variables() {
     if cfg!(unix) && env::var("TZ").is_err() {
-        env::set_var("TZ", ":/etc/localtime");
+        unsafe {
+            env::set_var("TZ", ":/etc/localtime");
+        }
         warn!("environment variable `TZ` is missing, using `/etc/localtime`");
     }
 

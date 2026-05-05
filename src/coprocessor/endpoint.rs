@@ -699,7 +699,7 @@ impl<E: Engine> Endpoint<E> {
     fn async_snapshot(
         engine: &mut E,
         req_ctx: &ReqContext,
-    ) -> impl std::future::Future<Output = Result<E::Snap>> {
+    ) -> impl std::future::Future<Output = Result<E::Snap>> + use<E> {
         let mut snap_ctx = SnapContext {
             pb_ctx: &req_ctx.context,
             start_ts: Some(req_ctx.txn_start_ts),
@@ -716,7 +716,7 @@ impl<E: Engine> Endpoint<E> {
         engine: &mut E,
         req_ctx: &ReqContext,
         extra: ExtraRegionOverride,
-    ) -> impl std::future::Future<Output = Result<E::Snap>> {
+    ) -> impl std::future::Future<Output = Result<E::Snap>> + use<E> {
         let snap_ctx = SnapContext {
             pb_ctx: &req_ctx.context,
             start_ts: Some(req_ctx.txn_start_ts),
@@ -1265,7 +1265,7 @@ impl<E: Engine> Endpoint<E> {
     fn handle_unary_request(
         &self,
         r: ParseCopRequestResult<E::Snap>,
-    ) -> impl Future<Output = Result<MemoryTraceGuard<coppb::Response>>> {
+    ) -> impl Future<Output = Result<MemoryTraceGuard<coppb::Response>>> + use<'_, E> {
         let req_ctx = r.req_ctx;
         let priority = req_ctx.context.get_priority();
         let keyspace_id = req_ctx.context.keyspace_id;
@@ -1443,7 +1443,7 @@ impl<E: Engine> Endpoint<E> {
         &self,
         req: &mut coppb::Request,
         peer: &Option<String>,
-    ) -> impl Future<Output = Vec<coppb::StoreBatchTaskResponse>> {
+    ) -> impl Future<Output = Vec<coppb::StoreBatchTaskResponse>> + use<'_, E> {
         let mut batch_futs = Vec::with_capacity(req.tasks.len());
         let previous_tracker = get_tls_tracker_token();
         let batch_reqs: Vec<(coppb::Request, u64)> = req
@@ -1665,7 +1665,7 @@ impl<E: Engine> Endpoint<E> {
         &self,
         req: coppb::Request,
         peer: Option<String>,
-    ) -> impl futures::stream::Stream<Item = coppb::Response> {
+    ) -> impl futures::stream::Stream<Item = coppb::Response> + use<E> {
         let result_of_stream = self
             .parse_request_and_check_memory_locks(req, peer, true, u64::MAX)
             .and_then(|r| self.handle_stream_request(r)); // Result<Stream<Resp, Error>, Error>
@@ -1679,7 +1679,7 @@ impl<E: Engine> Endpoint<E> {
     pub fn handle_delegate_request(
         &self,
         mut req: coppb::DelegateRequest,
-    ) -> impl Future<Output = coppb::DelegateResponse> {
+    ) -> impl Future<Output = coppb::DelegateResponse> + use<E> {
         let mut ranges = Vec::new();
         let key_ranges = req.take_ranges().into_vec();
         for key_range in key_ranges.clone() {
@@ -6219,10 +6219,10 @@ mod tests {
         .map_err(Error::from)
         .err()
         .unwrap();
-        assert_matches!(err, Error::Locked(LockInfo { key, .. }) if {
-            assert_eq!(key, b"key".to_vec());
-            true
-        });
+        match err {
+            Error::Locked(LockInfo { key, .. }) => assert_eq!(key, b"key".to_vec()),
+            _ => panic!("expected Error::Locked"),
+        };
     }
 
     #[test]
