@@ -524,21 +524,14 @@ impl Runner {
 
         let is_key_range = start_key.is_some() && end_key.is_some();
         let start_key = if is_key_range {
-            // This key is usually from a request, which should be encoded first.
-            ::keys::data_key(
-                txn_types::Key::from_raw(&start_key.unwrap())
-                    .as_encoded()
-                    .as_slice(),
-            )
+            // Keys from KeyRange are already encoded, just add data_key prefix.
+            ::keys::data_key(&start_key.unwrap().as_slice())
         } else {
             ::keys::enc_start_key(region)
         };
         let end_key = if is_key_range {
-            ::keys::data_end_key(
-                txn_types::Key::from_raw(&end_key.unwrap())
-                    .as_encoded()
-                    .as_slice(),
-            )
+            // Keys from KeyRange are already encoded, just add data_key prefix.
+            ::keys::data_end_key(&end_key.unwrap().as_slice())
         } else {
             ::keys::enc_end_key(region)
         };
@@ -1546,9 +1539,9 @@ mod integration_tests {
             None,
         ));
 
-        // Double encoding (in both this test and upstream's) excludes "0000" from
-        // the scan range, leaving 10 keys → 10 buckets → mid=5 → key "0006".
-        let expected_split_key = Key::from_raw(b"0006");
+        // After fixing double encoding, the scan range is correct, including "0000".
+        // This gives 11 keys (0000-0010) → 11 buckets → mid=5 → key "0005".
+        let expected_split_key = Key::from_raw(b"0005");
         must_split_at(&peer_receiver, vec![expected_split_key.into_encoded()]);
     }
 }
