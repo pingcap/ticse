@@ -128,6 +128,23 @@ impl ReadLimiter {
         self.cpu_throttle_manager.read().unwrap().is_some()
     }
 
+    pub fn is_low_priority_dag_cpu_throttle_enabled(&self) -> bool {
+        self.cpu_throttle_manager
+            .read()
+            .unwrap()
+            .as_ref()
+            .map(|manager| manager.is_low_priority_dag_cpu_throttle_enabled())
+            .unwrap_or(false)
+    }
+
+    pub fn cpu_throttle_refill_interval(&self) -> Option<Duration> {
+        self.cpu_throttle_manager
+            .read()
+            .unwrap()
+            .as_ref()
+            .map(|manager| Duration::from_millis(manager.refill_interval_ms().max(1)))
+    }
+
     pub fn set_service_limit_fetcher(&self, fetcher: Arc<ServiceLimitFetcher>) {
         let mut guard = self.service_limit_fetcher.write().unwrap();
         *guard = Some(fetcher);
@@ -163,7 +180,10 @@ impl ReadLimiter {
                     0, // interval_allocation_limit (0 = disabled)
                 )),
                 keyspace_bucket: None,
+                low_priority_bucket: None,
                 keyspace_inflight_allocated_us: None,
+                low_priority_allocated_us: std::sync::atomic::AtomicU64::new(0),
+                low_priority_inflight_allocated_us: None,
                 is_burst: std::sync::atomic::AtomicBool::new(false),
                 request_deadline,
                 skip_throttle: true,
@@ -179,6 +199,20 @@ impl ReadLimiter {
         }
     }
 
+    pub fn try_allocate_low_priority_dag_cpu(
+        &self,
+        keyspace_id: u32,
+        estimated_cpu_us: u64,
+        request_deadline: Instant,
+    ) -> Result<crate::CpuTokenHandle, ThrottleError> {
+        let guard = self.cpu_throttle_manager.read().unwrap();
+        if let Some(ref manager) = *guard {
+            manager.try_allocate_low_priority_dag(keyspace_id, estimated_cpu_us, request_deadline)
+        } else {
+            self.try_allocate_cpu(keyspace_id, estimated_cpu_us, request_deadline)
+        }
+    }
+
     /// Get the estimated CPU time per request for a keyspace
     /// Returns the configured value if CPU throttling is enabled, otherwise
     /// returns default value
@@ -189,6 +223,16 @@ impl ReadLimiter {
         } else {
             // Return default value when CPU throttling is not enabled
             1000 // 1ms default
+        }
+    }
+
+    /// Get the estimated CPU time per low-priority DAG request for a keyspace.
+    pub fn get_estimated_cpu_per_low_priority_dag_request_us(&self, keyspace_id: u32) -> u64 {
+        let guard = self.cpu_throttle_manager.read().unwrap();
+        if let Some(ref manager) = *guard {
+            manager.get_estimated_cpu_per_low_priority_dag_request_us(keyspace_id)
+        } else {
+            1000
         }
     }
 

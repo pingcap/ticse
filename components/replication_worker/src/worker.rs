@@ -89,6 +89,8 @@ use crate::{
 
 mod lazy_load;
 pub use lazy_load::LazyLoadConfig;
+#[path = "unsafe_recover.rs"]
+mod unsafe_recover;
 
 const MAX_INITIALIZE_SCAN_BATCH_BYTES: usize = 1024 * 1024;
 
@@ -482,6 +484,12 @@ impl ReplicationWorker {
         self.merged_engine.kv.clone()
     }
 
+    /// Returns downstream raft engine for test-only dependency injection.
+    #[cfg(feature = "testexport")]
+    pub fn test_raft_engine(&self) -> rfengine::RfEngine {
+        self.merged_engine.get_raft()
+    }
+
     pub fn run(&mut self) {
         let _enter = self.runtime.enter();
         info!("replication worker started");
@@ -705,6 +713,14 @@ impl ReplicationWorker {
                 cb,
             } => {
                 let res = self.handle_remove_task(keyspace_id, changefeed_id);
+                cb(res);
+            }
+            CdcMsg::UnsafeRecoverClear {
+                target,
+                dry_run,
+                cb,
+            } => {
+                let res = self.handle_unsafe_recover_clear(target, dry_run);
                 cb(res);
             }
             CdcMsg::Stop => {

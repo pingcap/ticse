@@ -406,6 +406,17 @@ lazy_static! {
         "Total memory size of IA manager segments",
     )
     .unwrap();
+    pub static ref ENGINE_IA_MANAGER_SEGMENTS_MEMORY_CAPACITY: IntGauge = register_int_gauge!(
+        "kv_engine_ia_manager_segments_memory_capacity",
+        "Memory admission capacity of IA manager segments",
+    )
+    .unwrap();
+    pub static ref ENGINE_IA_MANAGER_SEGMENTS_MEMORY_WAIT_DURATION: Histogram = register_histogram!(
+        "kv_engine_ia_manager_segments_memory_wait_duration_seconds",
+        "Histogram of wait duration when acquiring IA segment memory",
+        exponential_buckets(0.001, 2.0, 20).unwrap() // 1ms ~ 524s
+    )
+    .unwrap();
     pub static ref ENGINE_IA_MAIN_QUEUE_CAPACITY: IntGauge = register_int_gauge!(
         "kv_engine_ia_main_queue_capacity",
         "Capacity of IA main queue",

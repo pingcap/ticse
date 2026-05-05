@@ -102,6 +102,19 @@ pub fn new_test_engine_api_v2() -> (TestEngine, mpsc::Sender<ApplyTask>) {
     new_test_engine_opt(true, DEF_BLOCK_SIZE, "")
 }
 
+pub fn new_test_engine_default_options(
+    enable_inner_key_off: bool,
+) -> (TestEngine, mpsc::Sender<ApplyTask>) {
+    let tester = EngineTester::new_with_default_options(enable_inner_key_off);
+    build_test_engine_from_tester(
+        tester,
+        enable_inner_key_off,
+        "",
+        None,
+        MasterKey::new(&[1u8; 32]),
+    )
+}
+
 pub(crate) fn new_test_engine_opt(
     enable_inner_key_off: bool,
     block_size: usize,
@@ -237,18 +250,29 @@ impl EngineTester {
         Self::new_with_custom_options(enable_inner_key_off, block_size, |_| {})
     }
 
+    fn new_with_default_options(enable_inner_key_off: bool) -> Self {
+        let tmp_dir = TempDir::new().unwrap();
+        let mut opts = Options::default();
+        opts.local_dirs = vec![tmp_dir.path().to_path_buf()];
+        Self::new_with_options(enable_inner_key_off, tmp_dir, opts)
+    }
+
     fn new_with_custom_options(
         enable_inner_key_off: bool,
         block_size: usize,
         customize: impl FnOnce(&mut Options),
     ) -> Self {
+        let tmp_dir = TempDir::new().unwrap();
+        let mut opts = new_test_options(tmp_dir.path(), enable_inner_key_off, block_size);
+        customize(&mut opts);
+        Self::new_with_options(enable_inner_key_off, tmp_dir, opts)
+    }
+
+    fn new_with_options(enable_inner_key_off: bool, tmp_dir: TempDir, opts: Options) -> Self {
         let initial_cs = new_initial_cs(enable_inner_key_off);
         let initial_meta = ShardMeta::new(1, &initial_cs);
         let metas = dashmap::DashMap::new();
         metas.insert(1, Arc::new(initial_meta));
-        let tmp_dir = TempDir::new().unwrap();
-        let mut opts = new_test_options(tmp_dir.path(), enable_inner_key_off, block_size);
-        customize(&mut opts);
         let config = KvEngineConfig::default();
 
         Self {

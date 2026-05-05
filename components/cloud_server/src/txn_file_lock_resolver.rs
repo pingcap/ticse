@@ -214,7 +214,9 @@ impl Runnable for TxnFileLockResolverRunner {
         let shared = self.shared.clone();
         let runtime = self.runtime.as_ref().unwrap();
         runtime.spawn(async move {
-            match AssertUnwindSafe(shared.run_attempt(task, admission_permit, attempt_guard))
+            // Keep the region inflight until the attempt outcome has been recorded.
+            let _attempt_guard = attempt_guard;
+            match AssertUnwindSafe(shared.run_attempt(task, admission_permit))
                 .catch_unwind()
                 .await
             {
@@ -237,7 +239,6 @@ impl ResolverShared {
         self: Arc<Self>,
         task: ResolveTxnFileLocksTask,
         admission_permit: OwnedSemaphorePermit,
-        attempt_guard: rfstore::store::TxnFileLockResolveGuard,
     ) -> Result<usize> {
         let region_id = task.region_id;
         let executor = self.resolve_executor().await?;
@@ -245,7 +246,6 @@ impl ResolverShared {
         let permit = self.limiter.acquire().await?;
         self.before_task_start(region_id);
 
-        let _attempt_guard = attempt_guard;
         let _admission_permit = admission_permit;
         let _running_guard = RunningTaskGuard::new();
         let _permit = permit;
