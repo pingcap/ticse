@@ -678,6 +678,13 @@ pub enum CasualMessage {
         current_size: u64,
         callback: Callback,
     },
+    /// Feedback from split check worker with accurate region size and key
+    /// count.
+    RegionApproximateSize {
+        region_id: u64,
+        size: u64,
+        keys: u64,
+    },
 }
 
 impl fmt::Debug for CasualMessage {
@@ -745,6 +752,18 @@ impl fmt::Debug for CasualMessage {
             }
             CasualMessage::ForceSwitchMemTable { .. } => {
                 write!(fmt, "manual flush")
+            }
+            CasualMessage::RegionApproximateSize {
+                region_id,
+                size,
+                keys,
+                ..
+            } => {
+                write!(
+                    fmt,
+                    "region {} approximate size {}, keys {}",
+                    region_id, size, keys
+                )
             }
         }
     }

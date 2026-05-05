@@ -8,7 +8,6 @@ use std::{
     sync::{Arc, atomic::Ordering},
 };
 
-use bytes::Buf;
 use error_code::ErrorCodeExt;
 use fail::fail_point;
 use kvengine::{
@@ -374,6 +373,11 @@ impl<'a> PeerMsgHandler<'a> {
                 current_size,
                 callback,
             } => self.on_force_switch_mem_table(current_size, callback),
+            CasualMessage::RegionApproximateSize {
+                region_id: _,
+                size,
+                keys,
+            } => self.on_region_approximate_size(size, keys),
         }
     }
 
@@ -1470,8 +1474,6 @@ impl<'a> PeerMsgHandler<'a> {
     }
 
     fn on_split_region_check_tick(&mut self) -> bool /* should_split */ {
-        // Tests use this hook to observe ticker rescheduling independent of region
-        // state.
         fail_point!("on_split_region_check_tick");
         self.ticker.schedule(PEER_TICK_SPLIT_CHECK);
         if let Some(shard) = self.ctx.global.engines.kv.get_shard(self.region_id()) {
@@ -1501,27 +1503,17 @@ impl<'a> PeerMsgHandler<'a> {
             if !is_leader {
                 return false;
             }
-            // When Lightning or BR is importing data to TiKV, their ingest-request may fail
-            // because of region-epoch not matched. So we hope TiKV do not check
-            // region size and split region during importing.
             if self.ctx.global.importer.get_mode() == SwitchMode::Import {
                 return false;
             }
             if self.ctx.cfg.region_split_keys < 10 {
-                // For some tests to be effective, we need to split tiny regions.
-                // But tiny region only has mem-table, get_suggest_split_key will return None.
-                // So we handle it specially.
                 self.split_by_iterate(shard);
                 return true;
             }
-            if self.fsm.peer.last_bucket_update_meta_sequence != shard.get_meta_sequence() {
-                // In case the region is under heavy write, we need to update the bucket more
-                // frequently than pd heartbeat.
-                // If the bucket is updated, we need to heartbeat pd to update region size in
-                // pd, otherwise.
-                if self.fsm.peer.update_buckets(self.ctx) {
-                    self.fsm.peer.heartbeat_pd(self.ctx, false);
-                }
+            if self.fsm.peer.last_bucket_update_meta_sequence != shard.get_meta_sequence()
+                && self.fsm.peer.update_buckets(self.ctx)
+            {
+                self.fsm.peer.heartbeat_pd(self.ctx, false);
             }
             let mut region_max_size = self.ctx.cfg.region_split_size.0 * 3 / 2;
             let mut region_max_entries = self.ctx.cfg.region_split_keys * 3 / 2;
@@ -1547,26 +1539,31 @@ impl<'a> PeerMsgHandler<'a> {
             })
             .flatten()
             .unwrap_or(LARGE_NUM_COLUMNAR_TABLES_IN_SHARD * 3);
-            if estimated_size >= region_max_size
-                || estimated_entries >= region_max_entries
-                || table_count > max_tables_threshold
+
+            if estimated_size < region_max_size
+                && estimated_entries < region_max_entries
+                && table_count <= max_tables_threshold
             {
-                if let Some(k) = shard.get_suggest_split_key(self.ctx.cfg.region_bucket_size.0) {
-                    info!(
-                        "region {} split, estimated size {}, estimated entries {}, table count {}, max_size {}",
-                        self.peer.tag(),
-                        estimated_size,
-                        estimated_entries,
-                        table_count,
-                        region_max_size,
-                    );
-                    self.schedule_ask_split(
-                        vec![Key::from_raw(k.chunk()).into_encoded()],
-                        "auto_split",
-                        SplitReason::Size,
-                    );
-                    return true;
-                }
+                return false;
+            }
+
+            if self.fsm.peer.is_splitting() {
+                return false;
+            }
+
+            if self.ctx.global.split_check_scheduler.is_busy() {
+                return false;
+            }
+
+            use crate::store::worker::SplitCheckTask;
+            let task =
+                SplitCheckTask::split_check(self.region().clone(), true, CheckPolicy::Scan, None);
+            if let Err(e) = self.ctx.global.split_check_scheduler.schedule(task) {
+                error!(
+                    "failed to schedule split check";
+                    "tag" => self.peer.tag(),
+                    "err" => %e,
+                );
             }
         }
         false
@@ -1610,6 +1607,12 @@ impl<'a> PeerMsgHandler<'a> {
     ) -> u64 {
         estimated_kv_size.saturating_sub(estimated_ia_kv_size)
             + (estimated_ia_kv_size as f64 * ia_kv_size_discount) as u64
+    }
+
+    fn on_region_approximate_size(&mut self, size: u64, keys: u64) {
+        self.peer.peer_stat.approximate_size = cmp::max(size, 1);
+        self.peer.peer_stat.approximate_keys = keys;
+        self.ticker.schedule(PEER_TICK_SPLIT_CHECK);
     }
 
     fn schedule_ask_split(

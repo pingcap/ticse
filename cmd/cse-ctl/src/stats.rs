@@ -347,7 +347,7 @@ impl StatsWorker {
             .dfs
             .list_folders("", None)
             .await
-            .map_err(|e| Error::DfsError(e))?;
+            .map_err(Error::DfsError)?;
         let mut prefixes_len = prefixes.len();
         let strip_prefix = format!("{}/", self.dfs.get_prefix());
         for prefix in prefixes {
@@ -358,7 +358,7 @@ impl StatsWorker {
                         .dfs
                         .list_folders(&prefix, None)
                         .await
-                        .map_err(|e| Error::DfsError(e))?;
+                        .map_err(Error::DfsError)?;
                     let sub_prefixes_len = sub_prefixes.len();
                     info!("prefix {}, sub prefixes {}", prefix, sub_prefixes_len);
                     if sub_prefixes_len > 0 {
@@ -450,7 +450,7 @@ impl StatsWorker {
                 .dfs
                 .list(start_after.as_str(), Some(&prefix), None)
                 .await
-                .map_err(|e| Error::DfsError(e))?;
+                .map_err(Error::DfsError)?;
             info!("listed {} {} files", prefix, files.len());
             for obj in files {
                 let size = obj.size;

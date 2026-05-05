@@ -3335,7 +3335,7 @@ impl Peer {
     }
 
     #[inline]
-    fn is_splitting(&self) -> bool {
+    pub(crate) fn is_splitting(&self) -> bool {
         self.last_committed_split_idx > self.get_store().applied_index()
     }
 

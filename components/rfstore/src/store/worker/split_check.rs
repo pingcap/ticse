@@ -525,13 +525,13 @@ impl Runner {
         let is_key_range = start_key.is_some() && end_key.is_some();
         let start_key = if is_key_range {
             // Keys from KeyRange are already encoded, just add data_key prefix.
-            ::keys::data_key(&start_key.unwrap().as_slice())
+            ::keys::data_key(start_key.unwrap().as_slice())
         } else {
             ::keys::enc_start_key(region)
         };
         let end_key = if is_key_range {
             // Keys from KeyRange are already encoded, just add data_key prefix.
-            ::keys::data_end_key(&end_key.unwrap().as_slice())
+            ::keys::data_end_key(end_key.unwrap().as_slice())
         } else {
             ::keys::enc_end_key(region)
         };
@@ -765,6 +765,16 @@ impl Runner {
             self.on_buckets_created(&mut buckets, region, &ranges);
             // TODO: refresh_region_buckets — needs routing support in CSE
         }
+
+        // Send accurate size/keys back to peer for PD heartbeat reporting.
+        self.router.send_casual_msg(
+            region.get_id(),
+            CasualMessage::RegionApproximateSize {
+                region_id: region.get_id(),
+                size,
+                keys,
+            },
+        );
 
         Ok(split_keys)
     }
@@ -1329,6 +1339,19 @@ mod integration_tests {
         region
     }
 
+    // Drain RegionApproximateSize messages from the channel, asserting no split
+    // messages.
+    fn drain_approximate_size(rx: &tikv_util::mpsc::Receiver<(u64, Box<PeerMsg>)>) {
+        while let Ok((_, msg)) = rx.try_recv() {
+            match *msg {
+                PeerMsg::CasualMessage(crate::store::CasualMessage::RegionApproximateSize {
+                    ..
+                }) => {}
+                other => panic!("expected no split message, got {:?}", other),
+            }
+        }
+    }
+
     // Verify that the split keys match expected values
     fn must_split_at(
         rx: &tikv_util::mpsc::Receiver<(u64, Box<PeerMsg>)>,
@@ -1417,8 +1440,8 @@ mod integration_tests {
             CheckPolicy::Scan,
             None,
         );
-        // No split messages yet (channel should be empty)
-        peer_receiver.try_recv().unwrap_err();
+        // No split message, only approximate size feedback
+        drain_approximate_size(&peer_receiver);
 
         // Step 2: Write 4 more entries (keys 0007-0010), total 11 entries = ~110 bytes.
         for i in 7..11 {
