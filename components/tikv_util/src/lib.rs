@@ -683,12 +683,17 @@ pub fn set_panic_hook(panic_abort: bool, data_dir: &str) {
 
 /// Checks environment variables that affect TiKV.
 pub fn check_environment_variables() {
-    if cfg!(unix) && env::var("TZ").is_err() {
-        unsafe {
-            env::set_var("TZ", ":/etc/localtime");
+    static TZ_CHECK: std::sync::Once = std::sync::Once::new();
+    TZ_CHECK.call_once(|| {
+        if cfg!(unix) && env::var("TZ").is_err() {
+            // SAFETY: This is safe because it is only called once during process startup
+            // before multithreaded operations typically begin.
+            unsafe {
+                env::set_var("TZ", ":/etc/localtime");
+            }
+            warn!("environment variable `TZ` is missing, using `/etc/localtime`");
         }
-        warn!("environment variable `TZ` is missing, using `/etc/localtime`");
-    }
+    });
 
     if let Ok(var) = env::var("GRPC_POLL_STRATEGY") {
         info!(

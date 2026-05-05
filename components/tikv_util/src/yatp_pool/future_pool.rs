@@ -95,7 +95,8 @@ impl FuturePool {
     /// Spawns a future in the pool and returns a handle to the result of the
     /// future.
     ///
-    /// The future will not be executed if the handle is not polled.
+    /// The future will be executed immediately, and the handle can be polled to
+    /// get the result.
     pub fn spawn_handle<F>(
         &self,
         future: F,

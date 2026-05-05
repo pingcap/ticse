@@ -1206,9 +1206,11 @@ fn finalize_list_result(
 #[cfg(test)]
 mod tests {
     use std::sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     };
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
 
     use bytes::Bytes;
     use engine_traits::{GetObjectOptions, ListObjectContent, ObjectCache, ObjectCacheWithHook};
@@ -1372,6 +1374,7 @@ mod tests {
             );
             return;
         }
+        let _env_guard = ENV_LOCK.lock().unwrap();
         unsafe {
             std::env::set_var("TIKV_DISABLE_SYSTEM_PROXY", "1");
         }
@@ -1471,6 +1474,7 @@ mod tests {
             eprintln!("skip azurite test; set TIKV_AZURITE_TEST=1 to enable");
             return;
         }
+        let _env_guard = ENV_LOCK.lock().unwrap();
         unsafe {
             std::env::set_var("TIKV_DISABLE_SYSTEM_PROXY", "1");
         }
@@ -1646,6 +1650,7 @@ mod tests {
             eprintln!("skip azurite runtime-init test; set TIKV_AZURITE_TEST=1 to enable");
             return;
         }
+        let _env_guard = ENV_LOCK.lock().unwrap();
         unsafe {
             std::env::set_var("TIKV_DISABLE_SYSTEM_PROXY", "1");
         }
