@@ -947,11 +947,10 @@ fn db9_age_input_type_supported(data_type: &Db9Type) -> bool {
 }
 
 fn db9_date_function_input_type_supported(data_type: &Db9Type) -> bool {
-    db9_text_like_type_supported(data_type)
-        || matches!(
-            data_type.get_kind(),
-            Db9TypeKind::Db9TypeKindDate | Db9TypeKind::Db9TypeKindTimestamp
-        )
+    matches!(
+        data_type.get_kind(),
+        Db9TypeKind::Db9TypeKindDate | Db9TypeKind::Db9TypeKindTimestamp
+    )
 }
 
 fn db9_non_temporal_string_renderable_type_supported(data_type: &Db9Type) -> bool {
@@ -3593,6 +3592,11 @@ fn request_surface_validates_temporal_pushdown_contract() {
                 test_db9_text_const_expr("2024-01-01 00:00:00"),
             ],
         )),
+        test_db9_projection_request(test_db9_func_expr(
+            "date",
+            Db9TypeKind::Db9TypeKindDate,
+            vec![test_db9_column_expr(0, Db9TypeKind::Db9TypeKindTimestamp)],
+        )),
     ] {
         validate_db9_request_expression_surface(&request).unwrap();
     }
@@ -3633,6 +3637,18 @@ fn request_surface_validates_temporal_pushdown_contract() {
         vec![test_db9_column_expr(0, Db9TypeKind::Db9TypeKindTimestamptz)],
     ));
     let err = validate_db9_request_expression_surface(&timestamptz_date).unwrap_err();
+    assert!(
+        err.to_string().contains("signature is not supported"),
+        "unexpected error: {}",
+        err
+    );
+
+    let text_date = test_db9_projection_request(test_db9_func_expr(
+        "date",
+        Db9TypeKind::Db9TypeKindDate,
+        vec![test_db9_column_expr(0, Db9TypeKind::Db9TypeKindText)],
+    ));
+    let err = validate_db9_request_expression_surface(&text_date).unwrap_err();
     assert!(
         err.to_string().contains("signature is not supported"),
         "unexpected error: {}",
