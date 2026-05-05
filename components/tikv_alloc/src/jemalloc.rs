@@ -270,11 +270,7 @@ fn get_shared_arena_memory_distribution() -> HashMap<u32, (u64, u64, u64)> {
 
     for (_, (arena_index, ref_count)) in shared_map.iter() {
         let (resident, mapped, retained) = fetch_arena_stats(*arena_index);
-        let avg_per_thread = if *ref_count > 0 {
-            mapped / *ref_count
-        } else {
-            mapped // If no active threads, show total arena memory
-        };
+        let avg_per_thread = mapped.checked_div(*ref_count).unwrap_or(mapped);
         collected.insert(*arena_index, (resident, avg_per_thread, retained));
     }
     collected
