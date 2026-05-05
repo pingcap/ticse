@@ -68,10 +68,10 @@ impl MergeRanges {
 
     pub fn insert(&mut self, mut start: Vec<u8>, mut end: Vec<u8>) {
         let left = self.search_overlapped(&start);
-        if let Ok(idx) = left {
-            if end <= self.ranges[idx].end {
-                return;
-            }
+        if let Ok(idx) = left
+            && end <= self.ranges[idx].end
+        {
+            return;
         }
 
         let right = self.search_overlapped(&end);

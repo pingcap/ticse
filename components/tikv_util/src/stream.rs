@@ -141,12 +141,12 @@ where
 {
     const MAX_RETRY_DELAY: Duration = Duration::from_secs(32);
     const MAX_RETRY_TIMES: usize = 14;
-    let max_retry_times = (|| {
-        fail::fail_point!("retry_count", |t| t
-            .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(MAX_RETRY_TIMES));
+    let max_retry_times = {
+        // fail::fail_point!("retry_count", |t| t
+        //     .and_then(|v| v.parse::<usize>().ok())
+        //     .unwrap_or(MAX_RETRY_TIMES));
         MAX_RETRY_TIMES
-    })();
+    };
 
     let mut retry_wait_dur = Duration::from_secs(1);
     let mut retry_time = 0;

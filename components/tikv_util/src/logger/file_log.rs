@@ -17,12 +17,9 @@ use crate::{
 /// Opens log file with append mode. Creates a new log file if it doesn't exist.
 fn open_log_file(path: impl AsRef<Path>) -> io::Result<File> {
     let path = path.as_ref();
-    let parent = path.parent().ok_or_else(|| {
-        Error::new(
-            ErrorKind::Other,
-            "Unable to get parent directory of log file",
-        )
-    })?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| Error::other("Unable to get parent directory of log file"))?;
     if !parent.is_dir() {
         fs::create_dir_all(parent)?
     }
@@ -258,10 +255,10 @@ impl Runner {
         let mut logs = Vec::new();
         for f in fs::read_dir(&self.log_dir)? {
             let f = f?;
-            if f.file_type()?.is_file() {
-                if let Some(dt) = dt_from_file_name(f.path().as_path(), &self.file_name) {
-                    logs.push(LogInfo { f, dt });
-                }
+            if f.file_type()?.is_file()
+                && let Some(dt) = dt_from_file_name(f.path().as_path(), &self.file_name)
+            {
+                logs.push(LogInfo { f, dt });
             }
         }
         logs.sort_by(|l1, l2| l2.dt.cmp(&l1.dt));
