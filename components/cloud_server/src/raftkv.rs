@@ -881,16 +881,51 @@ fn append_shared_lock_modify(builder: &mut CustomBuilder, modify: Modify) {
 
 fn build_shared_lock_modifies(builder: &mut CustomBuilder, modifies: Vec<Modify>) {
     builder.set_type(rlog::CustomRaftLogType::SharedLockModifies);
-    let mut lock_updates = Vec::new();
+    let mut lock_cf_modifies = Vec::new();
 
+    // SharedLockModifies is a replay format for commands that may update both
+    // Write CF records and the shared-lock wrapper in Lock CF. It is not
+    // classifying whether a user mutation is a "put"; `Put(CF_WRITE)` means an
+    // MVCC write record is being appended.
+    //
+    // Keep all Write CF puts before Lock CF changes. This preserves the apply
+    // order when one batch contains both a commit/rollback write record and a
+    // shared-lock wrapper update for the same raw key.
     for modify in modifies {
-        if matches!(modify, Modify::Put(CF_WRITE, _, _)) {
-            append_shared_lock_modify(builder, modify);
-        } else {
-            lock_updates.push(modify);
+        match &modify {
+            Modify::Put(CF_WRITE, ..) => {
+                append_shared_lock_modify(builder, modify);
+            }
+            Modify::Put(CF_LOCK, ..) | Modify::Delete(CF_LOCK, ..) => {
+                lock_cf_modifies.push(modify);
+            }
+            Modify::Delete(CF_WRITE, _) => {
+                debug_assert!(
+                    false,
+                    "shared-lock modifies should not contain Delete(CF_WRITE): {:?}",
+                    modify
+                );
+                append_shared_lock_modify(builder, modify);
+            }
+            _ => {
+                debug_assert!(
+                    false,
+                    "unexpected shared-lock modify before ordering: {:?}",
+                    modify
+                );
+                append_shared_lock_modify(builder, modify);
+            }
         }
     }
-    for modify in lock_updates {
+    for modify in lock_cf_modifies {
+        debug_assert!(
+            matches!(
+                &modify,
+                Modify::Put(CF_LOCK, ..) | Modify::Delete(CF_LOCK, ..)
+            ),
+            "shared-lock deferred modifies should only contain Lock CF updates: {:?}",
+            modify
+        );
         append_shared_lock_modify(builder, modify);
     }
 }
