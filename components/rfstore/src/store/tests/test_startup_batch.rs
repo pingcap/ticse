@@ -10,6 +10,8 @@ use tikv_util::{
 
 use super::*;
 
+static STARTUP_BATCH_TEST_MUTEX: Mutex<()> = Mutex::new(());
+
 struct ReadinessGuard {
     startup_peer_activation_completed: bool,
     connected_to_pd: bool,
@@ -48,6 +50,7 @@ impl Drop for ReadinessGuard {
 
 #[test]
 fn test_startup_batch_activates_and_advances_on_connected() {
+    let _test_guard = STARTUP_BATCH_TEST_MUTEX.lock().unwrap();
     ::test_util::init_log_for_test();
     set_properties(Some(GroupProperties::default()));
     let _readiness_guard = ReadinessGuard::capture();
@@ -57,6 +60,7 @@ fn test_startup_batch_activates_and_advances_on_connected() {
 
     let (engines, _tmp_dir) = new_test_engines();
     let mut raft_ctx = new_test_raft_ctx(engines, None);
+    raft_ctx.global.store.set_id(1);
     raft_ctx.cfg.startup_peer_per_batch = 2;
     raft_ctx.cfg.startup_batch_region_threshold = 0;
     raft_ctx.cfg.startup_batch_connected_threshold_percent = 100;
@@ -112,10 +116,8 @@ fn test_startup_batch_activates_and_advances_on_connected() {
     }
 
     let mut handler = StoreMsgHandler::new(&mut store_fsm, &mut store_ctx);
-    let mut store = metapb::Store::default();
-    store.set_id(1);
 
-    handler.handle_msg(StoreMsg::Start { store });
+    handler.handle_msg(StoreMsg::Start);
     assert_eq!(
         handler.ctx.startup_batch_state.current_batch(),
         Some(first_batch)
@@ -207,6 +209,7 @@ fn test_startup_batch_activates_and_advances_on_connected() {
 
 #[test]
 fn test_startup_batch_final_batch_waits_for_peer_activation_before_ready() {
+    let _test_guard = STARTUP_BATCH_TEST_MUTEX.lock().unwrap();
     ::test_util::init_log_for_test();
     set_properties(Some(GroupProperties::default()));
     let _readiness_guard = ReadinessGuard::capture();
@@ -215,6 +218,7 @@ fn test_startup_batch_final_batch_waits_for_peer_activation_before_ready() {
         .store(false, Ordering::SeqCst);
     let (engines, _tmp_dir) = new_test_engines();
     let mut raft_ctx = new_test_raft_ctx(engines, None);
+    raft_ctx.global.store.set_id(1);
     raft_ctx.cfg.startup_peer_per_batch = 1;
     raft_ctx.cfg.startup_batch_region_threshold = 0;
 
@@ -273,10 +277,8 @@ fn test_startup_batch_final_batch_waits_for_peer_activation_before_ready() {
     }
 
     let mut handler = StoreMsgHandler::new(&mut store_fsm, &mut store_ctx);
-    let mut store = metapb::Store::default();
-    store.set_id(1);
 
-    handler.handle_msg(StoreMsg::Start { store });
+    handler.handle_msg(StoreMsg::Start);
     assert_eq!(
         handler.ctx.startup_batch_state.current_batch(),
         Some(batch_id)

@@ -421,9 +421,7 @@ impl RaftBatchSystem {
         self.init_store_usage_stats_task(engines, background_worker, &cfg.value());
         // Initialize disk stats before startup so the first store heartbeat does
         // not report a zero capacity.
-        self.router.send_store(StoreMsg::Start {
-            store: ctx.store.clone(),
-        });
+        self.router.send_store(StoreMsg::Start);
         Ok(())
     }
 
@@ -1536,7 +1534,6 @@ impl RaftContext {
 }
 
 pub(crate) struct StoreFsm {
-    pub(crate) id: u64,
     pub(crate) start_time: Option<Timespec>,
     pub(crate) receiver: Receiver<StoreMsg>,
     pub(crate) ticker: Ticker,
@@ -1549,7 +1546,6 @@ pub(crate) struct StoreFsm {
 impl StoreFsm {
     pub fn new(receiver: Receiver<StoreMsg>, cfg: &Config) -> Self {
         Self {
-            id: 0,
             start_time: None,
             receiver,
             ticker: Ticker::new_store(cfg),
@@ -1599,7 +1595,7 @@ impl<'a> StoreMsgHandler<'a> {
         let mut apply_region = None;
         match msg {
             StoreMsg::Tick => self.on_tick(),
-            StoreMsg::Start { store } => self.start(store),
+            StoreMsg::Start => self.start(),
             StoreMsg::StoreUnreachable { store_id } => self.on_store_unreachable(store_id),
             StoreMsg::GenerateEngineChangeSet(cs, cb) => {
                 self.on_generate_engine_meta_change(cs, cb)
@@ -1673,7 +1669,7 @@ impl<'a> StoreMsgHandler<'a> {
                             "failed to schedule disk check task";
                             "error" => ?e,
                             "factor" => ?factor,
-                            "store_id" => self.store.id
+                            "store_id" => self.ctx.store_id()
                         );
                     }
                 } else {
@@ -1781,7 +1777,7 @@ impl<'a> StoreMsgHandler<'a> {
         self.update_startup_batch_metrics();
         info!(
             "activate startup peer batch";
-            "store_id" => self.store.id,
+            "store_id" => self.ctx.store_id(),
             "batch_id" => batch_id,
             "batch_peers" => activated_peer_count,
             "local_peer_count" => self.ctx.startup_batch_state.local_peer_count,
@@ -1857,7 +1853,7 @@ impl<'a> StoreMsgHandler<'a> {
         match reason {
             StartupBatchAdvanceReason::ConnectedThreshold => info!(
                 "startup peer batch reached connected threshold";
-                "store_id" => self.store.id,
+                "store_id" => self.ctx.store_id(),
                 "batch_id" => batch_id,
                 "batch_peers" => batch_size,
                 "connected_peers" => connected_peers,
@@ -1871,7 +1867,7 @@ impl<'a> StoreMsgHandler<'a> {
             ),
             StartupBatchAdvanceReason::AllConnected => info!(
                 "startup peer batch completed";
-                "store_id" => self.store.id,
+                "store_id" => self.ctx.store_id(),
                 "batch_id" => batch_id,
                 "batch_peers" => batch_size,
                 "connected_peers" => connected_peers,
@@ -1881,7 +1877,7 @@ impl<'a> StoreMsgHandler<'a> {
             ),
             StartupBatchAdvanceReason::WaitTimeout => info!(
                 "startup peer batch timed out";
-                "store_id" => self.store.id,
+                "store_id" => self.ctx.store_id(),
                 "batch_id" => batch_id,
                 "batch_peers" => batch_size,
                 "connected_peers" => connected_peers,
@@ -1921,7 +1917,7 @@ impl<'a> StoreMsgHandler<'a> {
             self.ctx.startup_batch_state.arm_current_batch_wait(now);
             info!(
                 "startup peer batch fully activated";
-                "store_id" => self.store.id,
+                "store_id" => self.ctx.store_id(),
                 "batch_id" => batch_id,
                 "batch_peers" => self.ctx.startup_batch_state.current_batch_size(),
                 "final_batch" => wait_timeout.is_none(),
@@ -1932,7 +1928,7 @@ impl<'a> StoreMsgHandler<'a> {
         if wait_timeout.is_none() {
             info!(
                 "startup peer activation reached final batch";
-                "store_id" => self.store.id,
+                "store_id" => self.ctx.store_id(),
                 "batch_id" => batch_id,
             );
             self.mark_startup_activation_completed();
@@ -2044,7 +2040,7 @@ impl<'a> StoreMsgHandler<'a> {
 
         let mut stats = pdpb::StoreStats::default();
         stats.set_start_time(start_time);
-        stats.set_store_id(self.store.id);
+        stats.set_store_id(self.ctx.store_id());
         stats.set_region_count(self.ctx.store_meta.lock().unwrap().region_map.len() as u32);
 
         stats.set_bytes_written(self.ctx.global.engine_total_bytes_written.swap(0, SeqCst));
@@ -2102,7 +2098,7 @@ impl<'a> StoreMsgHandler<'a> {
         };
         if let Err(e) = self.ctx.global.pd_scheduler.schedule(task) {
             error!("notify pd failed";
-                "store_id" => self.store.id,
+                "store_id" => self.ctx.store_id(),
                 "err" => ?e
             );
         }
@@ -2123,7 +2119,7 @@ impl<'a> StoreMsgHandler<'a> {
             .schedule(PdTask::UpdateGcSafePoint)
         {
             error!("update GC safe point failed";
-                "store_id" => self.store.id,
+                "store_id" => self.ctx.store_id(),
                 "err" => ?e
             );
         }
@@ -2136,18 +2132,17 @@ impl<'a> StoreMsgHandler<'a> {
         fail_point!("on_local_file_gc");
         if let Err(e) = self.ctx.global.gc_scheduler.schedule(GcTask {}) {
             error!("local file gc failed";
-                "store_id" => self.store.id,
+                "store_id" => self.ctx.store_id(),
                 "err" => ?e
             );
         }
         self.store.ticker.schedule_store(STORE_TICK_LOCAL_FILE_GC);
     }
 
-    fn start(&mut self, store: metapb::Store) {
+    fn start(&mut self) {
         if self.store.start_time.is_some() {
             panic!("store unable to start again");
         }
-        self.store.id = store.id;
         self.store.start_time = Some(time::get_time());
         self.store_heartbeat_pd();
         self.store.ticker.schedule_store(STORE_TICK_PD_HEARTBEAT);
@@ -2164,7 +2159,7 @@ impl<'a> StoreMsgHandler<'a> {
             };
             info!(
                 "startup peer batching disabled";
-                "store_id" => self.store.id,
+                "store_id" => self.ctx.store_id(),
                 "local_peer_count" => self.ctx.startup_batch_state.local_peer_count,
                 "startup_peer_per_batch" => self.ctx.cfg.startup_peer_per_batch,
                 "startup_batch_count" => self.ctx.startup_batch_state.batch_count,
@@ -2182,7 +2177,7 @@ impl<'a> StoreMsgHandler<'a> {
 
         info!(
             "startup peer batching enabled";
-            "store_id" => self.store.id,
+            "store_id" => self.ctx.store_id(),
             "local_peer_count" => self.ctx.startup_batch_state.local_peer_count,
             "startup_peer_per_batch" => self.ctx.cfg.startup_peer_per_batch,
             "startup_batch_count" => self.ctx.startup_batch_state.batch_count,
@@ -2209,7 +2204,7 @@ impl<'a> StoreMsgHandler<'a> {
         }
         info!(
             "broadcasting unreachable";
-            "store_id" => self.store.id,
+            "store_id" => self.ctx.store_id(),
             "unreachable_store_id" => store_id,
         );
         self.store.last_unreachable_report.insert(store_id, now);
@@ -2238,7 +2233,7 @@ impl<'a> StoreMsgHandler<'a> {
             None => return Ok(CheckMsgStatus::NewPeerFirst),
         };
         let tag = PeerTag::new(
-            self.store.id,
+            self.ctx.store_id(),
             RegionIdVer::new(
                 region_id,
                 local_state.get_region().get_region_epoch().get_version(),
@@ -2386,7 +2381,7 @@ impl<'a> StoreMsgHandler<'a> {
         }
         let region_epoch = msg.get_region_epoch();
         let tag = PeerTag::new(
-            self.store.id,
+            self.ctx.store_id(),
             RegionIdVer::new(region_id, region_epoch.version),
         );
         info!("{} store handle raft message {}", tag, MsgDebug(&msg));
@@ -2478,7 +2473,7 @@ impl<'a> StoreMsgHandler<'a> {
         is_local_first: bool,
     ) -> bool {
         let tag = PeerTag::new(
-            self.store.id,
+            self.ctx.store_id(),
             RegionIdVer::new(region_id, region_epoch.version),
         );
         if !is_initial_msg(msg.get_message()) {
@@ -2619,7 +2614,7 @@ impl<'a> StoreMsgHandler<'a> {
 
         let mut new_peers = vec![];
         for new_region in regions {
-            let new_peer_id = get_peer_id_by_store_id(&new_region, self.store.id).unwrap();
+            let new_peer_id = get_peer_id_by_store_id(&new_region, self.ctx.store_id()).unwrap();
             let new_region_id = new_region.get_id();
 
             if new_region_id == region_id {
@@ -2815,7 +2810,7 @@ impl<'a> StoreMsgHandler<'a> {
                     }
                     peer_fsm.peer.remove_peer_from_cache(peer_id);
                     // We only care remove itself now.
-                    if self.store.id == store_id {
+                    if self.ctx.store_id() == store_id {
                         if peer_fsm.peer.peer_id() == peer_id {
                             remove_self = true;
                         } else {
@@ -3057,7 +3052,7 @@ impl<'a> StoreMsgHandler<'a> {
     fn on_apply_result(&mut self, region_id: u64, peer_id: u64) -> Option<u64> {
         let peer = self.try_get_peer(region_id);
         if peer.is_none() {
-            let peer_tag = PeerTag::new(self.store.id, RegionIdVer::new(region_id, 0));
+            let peer_tag = PeerTag::new(self.ctx.store_id(), RegionIdVer::new(region_id, 0));
             warn!("{} apply result peer doesn't exist", peer_tag);
             return None;
         }
