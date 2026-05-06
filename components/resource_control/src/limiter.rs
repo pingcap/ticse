@@ -387,6 +387,29 @@ impl KeyspaceReadLimiter {
         }
     }
 
+    fn update_recovery_time(&self, allowed_time: &AtomicTime, recovery_duration: Duration) {
+        // consume_duration returns the current recovery horizon, not an incremental
+        // debt. Convert it to an absolute time once so CAS retries do not
+        // re-anchor the same consumption to a later clock sample.
+        let recovery_time = Instant::now().add(recovery_duration);
+        let update = |allowed_time: Instant| {
+            let now = Instant::now();
+            if recovery_time <= allowed_time || recovery_time <= now {
+                return (None, Duration::default());
+            }
+            let base_time = if allowed_time > now {
+                allowed_time
+            } else {
+                now
+            };
+            (
+                Some(recovery_time),
+                recovery_time.saturating_duration_since(base_time),
+            )
+        };
+        self.update_allowed_time(allowed_time, update);
+    }
+
     pub fn take_wait_time(&self) -> Duration {
         let now = Instant::now();
         let update = |allowed_time: Instant| {
@@ -487,31 +510,13 @@ impl KeyspaceReadLimiter {
     /// Consumes one request unit for QPS limiting.
     pub fn consume_request(&self) {
         let dur = self.req_limiter.consume_duration(1);
-        let update = |allowed_time: Instant| {
-            let now = Instant::now();
-            let new_allowed_time = if allowed_time.duration_since(now).is_zero() {
-                now.add(dur)
-            } else {
-                allowed_time.add(dur)
-            };
-            (Some(new_allowed_time), dur)
-        };
-        self.update_allowed_time(&self.req_allowed_time, update);
+        self.update_recovery_time(&self.req_allowed_time, dur);
     }
 
     /// Consumes bytes for throughput limiting.
     pub fn consume_bytes(&self, bytes: usize) {
         let dur = self.bytes_limiter.consume_duration(bytes);
-        let update = |allowed_time: Instant| {
-            let now = Instant::now();
-            let new_allowed_time = if allowed_time.duration_since(now).is_zero() {
-                now.add(dur)
-            } else {
-                allowed_time.add(dur)
-            };
-            (Some(new_allowed_time), dur)
-        };
-        self.update_allowed_time(&self.bytes_allowed_time, update);
+        self.update_recovery_time(&self.bytes_allowed_time, dur);
     }
 
     /// Returns one request unit to the QPS limiter.
@@ -836,8 +841,26 @@ mod tests {
         both_limiter.consume_bytes(100);
         let both_wait = both_limiter.take_wait_time();
 
-        assert!(both_wait >= req_wait);
-        assert!(both_wait >= bytes_wait);
+        let tolerance = Duration::from_millis(1);
+        assert!(both_wait + tolerance >= req_wait);
+        assert!(both_wait + tolerance >= bytes_wait);
+    }
+
+    #[test]
+    fn test_keyspace_read_limiter_does_not_accumulate_recovery_duration() {
+        let limiter = KeyspaceReadLimiter::new(1, Duration::from_secs(1), MAX_WAIT_TIME);
+        limiter.set_speed_limit(Some(100.0), Some(f64::INFINITY));
+
+        for _ in 0..20 {
+            limiter.consume_request();
+        }
+
+        let wait_time = limiter.take_wait_time();
+        assert!(
+            wait_time < Duration::from_millis(500),
+            "wait_time should be bounded by the limiter recovery horizon, got {:?}",
+            wait_time
+        );
     }
 
     #[tokio::test]
