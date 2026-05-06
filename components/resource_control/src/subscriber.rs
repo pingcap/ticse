@@ -629,6 +629,7 @@ mod tests {
 
         let mut config = Config::default();
         config.enabled = true;
+        config.read_enabled = true;
         config.window_size = ReadableDuration(Duration::from_secs(1));
 
         let read_limiter = ReadLimiter::new(config.clone());
