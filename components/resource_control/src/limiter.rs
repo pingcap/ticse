@@ -391,9 +391,9 @@ impl KeyspaceReadLimiter {
         // consume_duration returns the current recovery horizon, not an incremental
         // debt. Convert it to an absolute time once so CAS retries do not
         // re-anchor the same consumption to a later clock sample.
-        let recovery_time = Instant::now().add(recovery_duration);
+        let now = Instant::now();
+        let recovery_time = now.add(recovery_duration);
         let update = |allowed_time: Instant| {
-            let now = Instant::now();
             if recovery_time <= allowed_time || recovery_time <= now {
                 return (None, Duration::default());
             }
