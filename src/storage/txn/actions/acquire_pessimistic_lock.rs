@@ -130,6 +130,7 @@ pub async fn acquire_pessimistic_lock<S: Snapshot>(
                         reader,
                         key,
                         primary,
+                        should_not_exist,
                         lock_ttl,
                         min_commit_ts,
                         for_update_ts,
@@ -481,6 +482,7 @@ async fn handle_existing_shared_lock<S: Snapshot>(
     reader: &mut SnapshotReader<S>,
     key: Key,
     primary: &[u8],
+    should_not_exist: bool,
     lock_ttl: u64,
     min_commit_ts: TimeStamp,
     for_update_ts: TimeStamp,
@@ -492,20 +494,40 @@ async fn handle_existing_shared_lock<S: Snapshot>(
 ) -> MvccResult<(PessimisticLockKeyResult, OldValue)> {
     debug_assert!(!allow_lock_with_conflict);
 
+    let mut val = None;
     let need_load_value = need_value || (need_check_existence && need_old_value);
-    let val = None;
 
     let (existing_for_update_ts, last_change_ts, versions_to_last_change) = {
         let sub_lock = shared_locks
             .get_lock(&reader.start_ts)
             .map_err(crate::storage::mvcc::Error::from)?
             .expect("shared lock entry must exist for the current transaction");
+        if sub_lock.lock_type != LockType::Pessimistic {
+            return Err(ErrorInner::LockTypeNotMatch {
+                start_ts: reader.start_ts,
+                key: key.clone().into_raw()?,
+                pessimistic: false,
+            }
+            .into());
+        }
         (
             sub_lock.for_update_ts,
             sub_lock.last_change_ts,
             sub_lock.versions_to_last_change,
         )
     };
+
+    if need_load_value || need_check_existence || should_not_exist {
+        let write = reader.get_write_with_commit_ts(&key, for_update_ts).await?;
+        if let Some((write, commit_ts)) = write {
+            check_data_constraint(reader, should_not_exist, &write, commit_ts, &key).await?;
+            if need_load_value {
+                val = Some(reader.load_data(&key, write)?);
+            } else if need_check_existence {
+                val = Some(vec![]);
+            }
+        }
+    }
 
     let old_value = load_old_value(
         need_old_value,
@@ -691,6 +713,50 @@ pub mod tests {
             PessimisticLockKeyResult::Empty => None,
             res => panic!("unexpected result: {:?}", res),
         }
+    }
+
+    #[cfg(test)]
+    fn acquire_shared_pessimistic_lock_impl<E: Engine>(
+        engine: &mut E,
+        key: &[u8],
+        pk: &[u8],
+        start_ts: impl Into<TimeStamp>,
+        should_not_exist: bool,
+        for_update_ts: impl Into<TimeStamp>,
+        need_value: bool,
+        need_check_existence: bool,
+        need_old_value: bool,
+    ) -> MvccResult<(PessimisticLockKeyResult, OldValue)> {
+        let ctx = Context::default();
+        let snapshot = engine.snapshot(Default::default()).unwrap();
+        let min_commit_ts = TimeStamp::zero();
+        let cm = ConcurrencyManager::new(min_commit_ts);
+        let start_ts = start_ts.into();
+        let mut txn = MvccTxn::new(start_ts, cm);
+        let mut reader = SnapshotReader::new(start_ts, snapshot, true);
+        let res = acquire_pessimistic_lock(
+            &mut txn,
+            &mut reader,
+            Key::from_raw(key),
+            pk,
+            should_not_exist,
+            1000,
+            for_update_ts.into(),
+            need_value,
+            need_check_existence,
+            min_commit_ts,
+            need_old_value,
+            false,
+            false,
+            true,
+        );
+        let modifies = txn.into_modifies();
+        if res.is_ok() && !modifies.is_empty() {
+            let mut data = WriteData::from_modifies(modifies);
+            data.extra.req_type = txn_types::ReqType::PessimisticLock;
+            engine.write(&ctx, data).unwrap();
+        }
+        res
     }
 
     pub fn must_succeed<E: Engine>(
@@ -1873,6 +1939,127 @@ pub mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn test_repeated_shared_lock_returns_value_and_existence() {
+        let mut engine = TestEngineBuilder::new().build().unwrap();
+
+        must_prewrite_put(&mut engine, b"k-value", b"v1", b"k-value", 5);
+        must_commit(&mut engine, b"k-value", 5, 20);
+
+        let (res, old_value) = acquire_shared_pessimistic_lock_impl(
+            &mut engine,
+            b"k-value",
+            b"pk",
+            30,
+            false,
+            30,
+            true,
+            false,
+            true,
+        )
+        .unwrap();
+        res.assert_value(Some(b"v1"));
+        assert_eq!(
+            old_value,
+            OldValue::Value {
+                value: b"v1".to_vec()
+            }
+        );
+
+        let (res, old_value) = acquire_shared_pessimistic_lock_impl(
+            &mut engine,
+            b"k-value",
+            b"pk",
+            30,
+            false,
+            30,
+            true,
+            false,
+            true,
+        )
+        .unwrap();
+        res.assert_value(Some(b"v1"));
+        assert_eq!(
+            old_value,
+            OldValue::Value {
+                value: b"v1".to_vec()
+            }
+        );
+
+        must_prewrite_put(&mut engine, b"k-exists", b"v2", b"k-exists", 6);
+        must_commit(&mut engine, b"k-exists", 6, 21);
+
+        let (res, old_value) = acquire_shared_pessimistic_lock_impl(
+            &mut engine,
+            b"k-exists",
+            b"pk",
+            40,
+            false,
+            40,
+            false,
+            true,
+            true,
+        )
+        .unwrap();
+        res.assert_existence(true);
+        assert_eq!(
+            old_value,
+            OldValue::Value {
+                value: b"v2".to_vec()
+            }
+        );
+
+        let (res, old_value) = acquire_shared_pessimistic_lock_impl(
+            &mut engine,
+            b"k-exists",
+            b"pk",
+            40,
+            false,
+            40,
+            false,
+            true,
+            true,
+        )
+        .unwrap();
+        res.assert_existence(true);
+        assert_eq!(
+            old_value,
+            OldValue::Value {
+                value: b"v2".to_vec()
+            }
+        );
+
+        let (res, old_value) = acquire_shared_pessimistic_lock_impl(
+            &mut engine,
+            b"k-missing",
+            b"pk",
+            50,
+            false,
+            50,
+            false,
+            true,
+            true,
+        )
+        .unwrap();
+        res.assert_existence(false);
+        assert_eq!(old_value, OldValue::None);
+
+        let (res, old_value) = acquire_shared_pessimistic_lock_impl(
+            &mut engine,
+            b"k-missing",
+            b"pk",
+            50,
+            false,
+            50,
+            false,
+            true,
+            true,
+        )
+        .unwrap();
+        res.assert_existence(false);
+        assert_eq!(old_value, OldValue::None);
     }
 
     #[test]

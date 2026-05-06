@@ -247,16 +247,23 @@ mod tests {
 
     use super::*;
     use crate::storage::{
-        TestEngineBuilder,
+        ProcessResult, TestEngineBuilder,
         kv::{Engine, Statistics},
         lock_manager::MockLockManager,
-        txn::{commands::WriteContext, txn_status_cache::TxnStatusCache},
+        txn::{
+            commands::WriteContext,
+            tests::{must_commit, must_prewrite_put},
+            txn_status_cache::TxnStatusCache,
+        },
     };
 
-    fn process_acquire_pessimistic_lock(
+    fn process_acquire_pessimistic_lock_with_options(
         engine: &mut impl Engine,
         key: &[u8],
         start_ts: u64,
+        for_update_ts: u64,
+        return_values: bool,
+        check_existence: bool,
         allow_lock_with_conflict: bool,
         is_shared_lock: bool,
     ) -> Result<WriteResult> {
@@ -270,11 +277,11 @@ mod tests {
             start_ts.into(),
             1000,
             false,
-            start_ts.into(),
+            for_update_ts.into(),
             None,
-            false,
+            return_values,
             TimeStamp::zero(),
-            false,
+            check_existence,
             false,
             allow_lock_with_conflict,
             Context::default(),
@@ -291,6 +298,32 @@ mod tests {
                 txn_status_cache: &txn_status_cache,
             },
         )
+    }
+
+    fn process_acquire_pessimistic_lock(
+        engine: &mut impl Engine,
+        key: &[u8],
+        start_ts: u64,
+        allow_lock_with_conflict: bool,
+        is_shared_lock: bool,
+    ) -> Result<WriteResult> {
+        process_acquire_pessimistic_lock_with_options(
+            engine,
+            key,
+            start_ts,
+            start_ts,
+            false,
+            false,
+            allow_lock_with_conflict,
+            is_shared_lock,
+        )
+    }
+
+    fn pessimistic_lock_results(result: &WriteResult) -> &PessimisticLockResults {
+        match &result.pr {
+            ProcessResult::PessimisticLockRes { res: Ok(res) } => res,
+            pr => panic!("unexpected process result: {:?}", pr),
+        }
     }
 
     #[test]
@@ -314,6 +347,75 @@ mod tests {
 
         let result = process_acquire_pessimistic_lock(&mut engine, b"k", 6, false, false).unwrap();
         assert!(result.to_be_write.extra.shared_lock_lifecycle);
+    }
+
+    #[test]
+    fn test_shared_lock_retry_preserves_return_value_and_existence() {
+        let mut engine = TestEngineBuilder::new().build().unwrap();
+
+        must_prewrite_put(&mut engine, b"k-value", b"v1", b"k-value", 5);
+        must_commit(&mut engine, b"k-value", 5, 20);
+
+        let result = process_acquire_pessimistic_lock_with_options(
+            &mut engine,
+            b"k-value",
+            30,
+            30,
+            true,
+            false,
+            false,
+            true,
+        )
+        .unwrap();
+        pessimistic_lock_results(&result).0[0].assert_value(Some(b"v1"));
+        engine
+            .write(&Context::default(), result.to_be_write)
+            .unwrap();
+
+        let retry = process_acquire_pessimistic_lock_with_options(
+            &mut engine,
+            b"k-value",
+            30,
+            30,
+            true,
+            false,
+            false,
+            true,
+        )
+        .unwrap();
+        pessimistic_lock_results(&retry).0[0].assert_value(Some(b"v1"));
+
+        must_prewrite_put(&mut engine, b"k-exists", b"v2", b"k-exists", 6);
+        must_commit(&mut engine, b"k-exists", 6, 21);
+
+        let result = process_acquire_pessimistic_lock_with_options(
+            &mut engine,
+            b"k-exists",
+            40,
+            40,
+            false,
+            true,
+            false,
+            true,
+        )
+        .unwrap();
+        pessimistic_lock_results(&result).0[0].assert_existence(true);
+        engine
+            .write(&Context::default(), result.to_be_write)
+            .unwrap();
+
+        let retry = process_acquire_pessimistic_lock_with_options(
+            &mut engine,
+            b"k-exists",
+            40,
+            40,
+            false,
+            true,
+            false,
+            true,
+        )
+        .unwrap();
+        pessimistic_lock_results(&retry).0[0].assert_existence(true);
     }
 
     #[test]
