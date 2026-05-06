@@ -329,20 +329,25 @@ impl ReadSubscriberData {
         }
 
         let keyspace_read_bytes_quota = active_bytes / active_pos as u64;
+        let limited_keyspace_read_bytes_quota = (keyspace_read_bytes_quota as f64 * factor) as u64;
         let window_secs = self.config.window_size.as_secs_f64();
         for (idx, (keyspace_id, bytes, qps)) in keyspace_usages.iter().enumerate() {
-            if idx >= active_pos {
-                break;
-            }
-            let mut target_bytes = (*bytes as f64 * self.config.smoothing_factor
-                + keyspace_read_bytes_quota as f64 * (1.0 - self.config.smoothing_factor))
-                / window_secs;
-            let qps = *qps as f64 * factor;
-            target_bytes = target_bytes.max(min_read_bytes_quota as f64 / window_secs) * factor;
-            info!(
-                "read subscriber active read quota, keyspace_id: {}, qps: {}, target_bytes: {}",
-                keyspace_id, qps, target_bytes
-            );
+            let (qps, target_bytes) = if idx < active_pos
+                && *bytes > limited_keyspace_read_bytes_quota
+            {
+                let mut target_bytes = (*bytes as f64 * self.config.smoothing_factor
+                    + keyspace_read_bytes_quota as f64 * (1.0 - self.config.smoothing_factor))
+                    / window_secs;
+                let qps = *qps as f64 * factor;
+                target_bytes = target_bytes.max(min_read_bytes_quota as f64 / window_secs) * factor;
+                info!(
+                    "read subscriber active read quota, keyspace_id: {}, qps: {}, target_bytes: {}",
+                    keyspace_id, qps, target_bytes
+                );
+                (qps, target_bytes)
+            } else {
+                (f64::INFINITY, f64::INFINITY)
+            };
             self.read_limiter
                 .update_limit(*keyspace_id, Some(qps), Some(target_bytes), now);
         }
@@ -623,7 +628,7 @@ mod tests {
     }
 
     #[test]
-    fn test_read_usages_only_update_active_keyspaces() {
+    fn test_read_usages_clear_inactive_keyspace_limits() {
         let active_keyspace_id = 991011;
         let inactive_keyspace_id = 991012;
 
@@ -636,6 +641,37 @@ mod tests {
         let mut data = ReadSubscriberData::new(read_limiter.clone(), config);
         data.cpu_severity = Severity::Critical;
         data.max_read_bytes = 100;
+
+        let initial_read_usages = Usages::Keyspace {
+            usages: KeyspaceInstantUsages {
+                resource_type: ResourceType::Read,
+                usages: vec![
+                    (
+                        active_keyspace_id,
+                        InstantUsages {
+                            usages: vec![InstantUsage {
+                                instant: Instant::now(),
+                                usage: ResourceValue::Bytes { value: 81 },
+                            }],
+                        },
+                    ),
+                    (
+                        inactive_keyspace_id,
+                        InstantUsages {
+                            usages: vec![InstantUsage {
+                                instant: Instant::now(),
+                                usage: ResourceValue::Bytes { value: 79 },
+                            }],
+                        },
+                    ),
+                ],
+            },
+        };
+
+        data.on_usages(&initial_read_usages);
+
+        assert!(read_limiter.get_limiter(active_keyspace_id).is_some());
+        assert!(read_limiter.get_limiter(inactive_keyspace_id).is_some());
 
         let read_usages = Usages::Keyspace {
             usages: KeyspaceInstantUsages {
