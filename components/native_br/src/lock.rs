@@ -406,6 +406,7 @@ impl LockResolver {
         lock: &Lock,
     ) -> Result<kvenginepb::TxnFileRef> {
         info!("native_br resolve_lock rolling back txn file transaction";
+            "tag" => self.tag.as_str(),
             "start_ts" => lock.ts,
             "lock_type" => ?lock.lock_type,
             "ttl" => lock.ttl,
@@ -414,8 +415,6 @@ impl LockResolver {
             "min_commit_ts" => lock.min_commit_ts,
             "lock_txn_file" => ?lock_txn_file,
         );
-        info!("{} rollback_txn_file_lock", self.tag;
-            "lock_txn_file" => ?lock_txn_file);
         self.build_txn_file_ref(snap, lock_txn_file, lock, TimeStamp::zero())
     }
 
