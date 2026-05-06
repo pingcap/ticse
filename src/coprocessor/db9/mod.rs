@@ -4634,6 +4634,28 @@ fn decode_function_supports_base64_hex_and_escape() {
         eval_decode_function(
             "decode",
             vec![
+                StoredValue::Text("AB CD".to_owned()),
+                StoredValue::Text("hex".to_owned()),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Bytes(vec![0xab, 0xcd])
+    );
+    assert_eq!(
+        eval_decode_function(
+            "decode",
+            vec![
+                StoredValue::Text(" 61\n62\t63\r".to_owned()),
+                StoredValue::Text("hex".to_owned()),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Bytes(b"abc".to_vec())
+    );
+    assert_eq!(
+        eval_decode_function(
+            "decode",
+            vec![
                 StoredValue::Text("a\\\\\\377".to_owned()),
                 StoredValue::Text("escape".to_owned()),
             ],
@@ -4925,9 +4947,8 @@ fn bitwise_internal_functions_match_pg_semantics() {
             "<<",
             true,
         )
-        .unwrap_err()
-        .to_string(),
-        "shift count 32 out of range for integer"
+        .unwrap(),
+        StoredValue::Int32(1)
     );
     assert_eq!(
         eval_shift_function(
@@ -4936,9 +4957,8 @@ fn bitwise_internal_functions_match_pg_semantics() {
             "<<",
             true,
         )
-        .unwrap_err()
-        .to_string(),
-        "shift count 33 out of range for integer"
+        .unwrap(),
+        StoredValue::Int32(2)
     );
     assert_eq!(
         eval_shift_function(
@@ -4947,9 +4967,8 @@ fn bitwise_internal_functions_match_pg_semantics() {
             ">>",
             false,
         )
-        .unwrap_err()
-        .to_string(),
-        "shift count 32 out of range for integer"
+        .unwrap(),
+        StoredValue::Int32(-1)
     );
     assert_eq!(
         eval_shift_function(
@@ -4958,9 +4977,28 @@ fn bitwise_internal_functions_match_pg_semantics() {
             "<<",
             true,
         )
-        .unwrap_err()
-        .to_string(),
-        "shift count -1 out of range for bigint"
+        .unwrap(),
+        StoredValue::Int64(0)
+    );
+    assert_eq!(
+        eval_shift_function(
+            "__db9_shl",
+            vec![StoredValue::Int32(1), StoredValue::Int32(-1)],
+            "<<",
+            true,
+        )
+        .unwrap(),
+        StoredValue::Int32(i32::MIN)
+    );
+    assert_eq!(
+        eval_shift_function(
+            "__db9_shr",
+            vec![StoredValue::Int64(1), StoredValue::Int64(64)],
+            ">>",
+            false,
+        )
+        .unwrap(),
+        StoredValue::Int64(1)
     );
 }
 
@@ -7248,6 +7286,32 @@ fn extended_math_functions_match_server_semantics() {
     assert_float(atan2, std::f64::consts::FRAC_PI_4);
     assert_eq!(hashtext, StoredValue::Int32(-1_870_292_951));
     assert_eq!(width_bucket, StoredValue::Int32(3));
+    assert_eq!(
+        eval_width_bucket_function(
+            "width_bucket",
+            vec![
+                StoredValue::Float64(f64::INFINITY),
+                StoredValue::Float64(0.0),
+                StoredValue::Float64(10.0),
+                StoredValue::Int32(4),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Int32(5)
+    );
+    assert_eq!(
+        eval_width_bucket_function(
+            "width_bucket",
+            vec![
+                StoredValue::Float64(f64::NEG_INFINITY),
+                StoredValue::Float64(0.0),
+                StoredValue::Float64(10.0),
+                StoredValue::Int32(4),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Int32(0)
+    );
     let width_bucket_overflow = eval_width_bucket_function(
         "width_bucket",
         vec![
@@ -7261,7 +7325,7 @@ fn extended_math_functions_match_server_semantics() {
     assert!(
         width_bucket_overflow
             .to_string()
-            .contains("WIDTH_BUCKET bucket count is out of range")
+            .contains("integer out of range")
     );
 }
 
@@ -7291,9 +7355,23 @@ fn math_domain_errors_match_db9_local_contract() {
 
     let asin_err = eval_asin_function("asin", vec![StoredValue::Float64(2.0)]).unwrap_err();
     assert!(asin_err.to_string().contains("input is out of range"));
+    let asin_inf_err =
+        eval_asin_function("asin", vec![StoredValue::Float64(f64::INFINITY)]).unwrap_err();
+    assert!(asin_inf_err.to_string().contains("input is out of range"));
+    match eval_asin_function("asin", vec![StoredValue::Float64(f64::NAN)]).unwrap() {
+        StoredValue::Float64(value) => assert!(value.is_nan()),
+        other => panic!("expected NaN float64 result, got {:?}", other),
+    }
 
     let acos_err = eval_acos_function("acos", vec![StoredValue::Float64(-2.0)]).unwrap_err();
     assert!(acos_err.to_string().contains("input is out of range"));
+    let acos_neg_inf_err =
+        eval_acos_function("acos", vec![StoredValue::Float64(f64::NEG_INFINITY)]).unwrap_err();
+    assert!(
+        acos_neg_inf_err
+            .to_string()
+            .contains("input is out of range")
+    );
 
     let exp_numeric_err = eval_exp_function(
         "exp",
@@ -7327,6 +7405,16 @@ fn math_domain_errors_match_db9_local_contract() {
             .to_string()
             .contains("a negative number raised to a non-integer power yields a complex result")
     );
+    let power_zero_negative_err = eval_power_function(
+        "power",
+        vec![StoredValue::Float64(0.0), StoredValue::Float64(-1.0)],
+    )
+    .unwrap_err();
+    assert!(
+        power_zero_negative_err
+            .to_string()
+            .contains("zero raised to a negative power is undefined")
+    );
 
     let power_overflow_err = eval_power_function(
         "power",
@@ -7359,6 +7447,70 @@ fn math_domain_errors_match_db9_local_contract() {
         StoredValue::Float64(value) => assert!((value + 8.0).abs() < 1e-12),
         other => panic!("expected float64 power result, got {:?}", other),
     }
+
+    let width_bucket_nan_err = eval_width_bucket_function(
+        "width_bucket",
+        vec![
+            StoredValue::Float64(f64::NAN),
+            StoredValue::Float64(0.0),
+            StoredValue::Float64(10.0),
+            StoredValue::Int32(4),
+        ],
+    )
+    .unwrap_err();
+    assert!(
+        width_bucket_nan_err
+            .to_string()
+            .contains("operand, lower bound, and upper bound cannot be NaN")
+    );
+
+    let width_bucket_infinite_bound_err = eval_width_bucket_function(
+        "width_bucket",
+        vec![
+            StoredValue::Float64(1.0),
+            StoredValue::Float64(f64::NEG_INFINITY),
+            StoredValue::Float64(10.0),
+            StoredValue::Int32(4),
+        ],
+    )
+    .unwrap_err();
+    assert!(
+        width_bucket_infinite_bound_err
+            .to_string()
+            .contains("lower and upper bounds must be finite")
+    );
+
+    let width_bucket_count_err = eval_width_bucket_function(
+        "width_bucket",
+        vec![
+            StoredValue::Float64(1.0),
+            StoredValue::Float64(0.0),
+            StoredValue::Float64(10.0),
+            StoredValue::Int32(0),
+        ],
+    )
+    .unwrap_err();
+    assert!(
+        width_bucket_count_err
+            .to_string()
+            .contains("count must be greater than zero")
+    );
+
+    let width_bucket_equal_bound_err = eval_width_bucket_function(
+        "width_bucket",
+        vec![
+            StoredValue::Float64(1.0),
+            StoredValue::Float64(10.0),
+            StoredValue::Float64(10.0),
+            StoredValue::Int32(4),
+        ],
+    )
+    .unwrap_err();
+    assert!(
+        width_bucket_equal_bound_err
+            .to_string()
+            .contains("lower bound cannot equal upper bound")
+    );
 }
 
 #[cfg(test)]

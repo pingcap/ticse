@@ -89,32 +89,20 @@ pub(in super::super) fn eval_shift_function(
 
     match left {
         StoredValue::Int32(value) => {
-            if !(0..32).contains(&shift) {
-                return Err(Error::Other(format!(
-                    "shift count {} out of range for integer",
-                    shift
-                )));
-            }
-            let shift = shift as u32;
+            let shift = (shift & 31) as u32;
             let result = if is_left {
-                value.checked_shl(shift).unwrap()
+                value.wrapping_shl(shift)
             } else {
-                value.checked_shr(shift).unwrap()
+                value.wrapping_shr(shift)
             };
             Ok(StoredValue::Int32(result))
         }
         StoredValue::Int64(value) => {
-            if !(0..64).contains(&shift) {
-                return Err(Error::Other(format!(
-                    "shift count {} out of range for bigint",
-                    shift
-                )));
-            }
-            let shift = shift as u32;
+            let shift = (shift & 63) as u32;
             let result = if is_left {
-                value.checked_shl(shift).unwrap()
+                value.wrapping_shl(shift)
             } else {
-                value.checked_shr(shift).unwrap()
+                value.wrapping_shr(shift)
             };
             Ok(StoredValue::Int64(result))
         }
@@ -216,6 +204,10 @@ fn numeric_value_out_of_range(message: &str) -> Error {
     Error::Other(message.to_owned())
 }
 
+fn trig_inverse_input_out_of_range(value: f64) -> bool {
+    !value.is_nan() && !(-1.0..=1.0).contains(&value)
+}
+
 fn checked_float_exp(value: f64) -> Result<f64> {
     let result = value.exp();
     if value.is_finite() && result.is_infinite() {
@@ -225,6 +217,11 @@ fn checked_float_exp(value: f64) -> Result<f64> {
 }
 
 fn checked_float_power(base: f64, exponent: f64) -> Result<f64> {
+    if base == 0.0 && exponent < 0.0 {
+        return Err(invalid_argument_for_power_function(
+            "zero raised to a negative power is undefined",
+        ));
+    }
     if base.is_finite() && exponent.is_finite() && base < 0.0 && exponent.fract() != 0.0 {
         return Err(invalid_argument_for_power_function(
             "a negative number raised to a non-integer power yields a complex result",
@@ -436,7 +433,7 @@ pub(in super::super) fn eval_asin_function(
         StoredValue::Null => Ok(StoredValue::Null),
         other => match numeric_value_as_f64(other)? {
             Some(value) => {
-                if value.is_finite() && !(-1.0..=1.0).contains(&value) {
+                if trig_inverse_input_out_of_range(value) {
                     return Err(numeric_value_out_of_range("input is out of range"));
                 }
                 Ok(StoredValue::Float64(value.asin()))
@@ -454,7 +451,7 @@ pub(in super::super) fn eval_acos_function(
         StoredValue::Null => Ok(StoredValue::Null),
         other => match numeric_value_as_f64(other)? {
             Some(value) => {
-                if value.is_finite() && !(-1.0..=1.0).contains(&value) {
+                if trig_inverse_input_out_of_range(value) {
                     return Err(numeric_value_out_of_range("input is out of range"));
                 }
                 Ok(StoredValue::Float64(value.acos()))
@@ -743,9 +740,15 @@ pub(in super::super) fn eval_width_bucket_function(
         return Ok(StoredValue::Null);
     };
 
-    if !operand.is_finite() || !low.is_finite() || !high.is_finite() {
+    if operand.is_nan() || low.is_nan() || high.is_nan() {
         return Err(Error::Other(format!(
-            "DB9 function '{}' arguments must be finite",
+            "DB9 function '{}' operand, lower bound, and upper bound cannot be NaN",
+            function_name
+        )));
+    }
+    if !low.is_finite() || !high.is_finite() {
+        return Err(Error::Other(format!(
+            "DB9 function '{}' lower and upper bounds must be finite",
             function_name
         )));
     }
@@ -757,7 +760,7 @@ pub(in super::super) fn eval_width_bucket_function(
     }
     if low == high {
         return Err(Error::Other(format!(
-            "DB9 function '{}' lower_bound and upper_bound must not be equal",
+            "DB9 function '{}' lower bound cannot equal upper bound",
             function_name
         )));
     }
@@ -778,8 +781,8 @@ pub(in super::super) fn eval_width_bucket_function(
     } else {
         ((low - operand) * count_f64 / (low - high)).floor() as i64 + 1
     };
-    let bucket = i32::try_from(bucket)
-        .map_err(|_| numeric_value_out_of_range("WIDTH_BUCKET bucket count is out of range"))?;
+    let bucket =
+        i32::try_from(bucket).map_err(|_| numeric_value_out_of_range("integer out of range"))?;
 
     Ok(StoredValue::Int32(bucket))
 }
