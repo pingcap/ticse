@@ -216,6 +216,7 @@ pub struct TableIterator {
     iter_state: IterState,
     block_buf: Vec<u8>,
     decryption_buf: Vec<u8>,
+    scan_stats: table::IteratorScanStats,
 }
 
 impl fmt::Debug for TableIterator {
@@ -253,6 +254,7 @@ impl TableIterator {
             iter_state: IterState::NewVersion,
             block_buf: vec![],
             decryption_buf: vec![],
+            scan_stats: table::IteratorScanStats::default(),
         }
     }
 
@@ -553,6 +555,8 @@ impl TableIterator {
 impl table::Iterator for TableIterator {
     #[maybe_async]
     async fn next(&mut self) {
+        self.scan_stats.leaf_next += 1;
+        self.scan_stats.table_next += 1;
         if !self.reversed {
             self.next_inner().await;
         } else {
@@ -576,6 +580,7 @@ impl table::Iterator for TableIterator {
 
     #[maybe_async]
     async fn next_version(&mut self) -> bool {
+        self.scan_stats.leaf_next_version += 1;
         if self.bi.old_ver == 0 {
             return false;
         }
@@ -661,6 +666,10 @@ impl table::Iterator for TableIterator {
 
     fn valid(&self) -> bool {
         self.err.is_none()
+    }
+
+    fn take_scan_stats(&mut self) -> table::IteratorScanStats {
+        std::mem::take(&mut self.scan_stats)
     }
 
     #[cfg(debug_assertions)]

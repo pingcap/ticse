@@ -15,8 +15,8 @@ use crate::{
         file::{File, TtlCache},
         search,
         sstable::{key_diff_idx, BlockCache, BlockCacheKey, EntrySlice},
-        BoundedDataSet, ChecksumType, DataBound, Error, InnerKey, Iterator, OwnedInnerKey, Result,
-        Value,
+        BoundedDataSet, ChecksumType, DataBound, Error, InnerKey, Iterator, IteratorScanStats,
+        OwnedInnerKey, Result, Value,
     },
     UserMeta, USER_META_SIZE,
 };
@@ -896,6 +896,10 @@ impl Iterator for SkipOpTxnFileIterator {
         self.inner.valid()
     }
 
+    fn take_scan_stats(&mut self) -> IteratorScanStats {
+        self.inner.take_scan_stats()
+    }
+
     #[cfg(debug_assertions)]
     fn tag(&self) -> String {
         format!("txn-op:{}", self.inner.file.chunk_ids().iter().join(","))
@@ -909,6 +913,7 @@ pub struct TxnFileIterator {
     chunk_idx: usize,
     val_buf: Vec<u8>,
     over_bounded: bool,
+    scan_stats: IteratorScanStats,
 }
 
 impl fmt::Debug for TxnFileIterator {
@@ -938,6 +943,7 @@ impl TxnFileIterator {
             chunk_idx: 0,
             val_buf,
             over_bounded: false,
+            scan_stats: IteratorScanStats::default(),
         }
     }
 
@@ -1014,6 +1020,8 @@ impl Iterator for TxnFileIterator {
         if !self.valid() {
             return;
         }
+        self.scan_stats.leaf_next += 1;
+        self.scan_stats.txn_file_next += 1;
         let chunk_iter = self.chunk_iter.as_mut().unwrap();
         chunk_iter.next();
         if !chunk_iter.valid() {
@@ -1101,6 +1109,10 @@ impl Iterator for TxnFileIterator {
                 .as_ref()
                 .map(|it| it.valid())
                 .unwrap_or_default()
+    }
+
+    fn take_scan_stats(&mut self) -> IteratorScanStats {
+        std::mem::take(&mut self.scan_stats)
     }
 
     #[cfg(debug_assertions)]

@@ -22,6 +22,28 @@ const STAT_SEEK_TOMBSTONE: &str = "seek_tombstone";
 const STAT_SEEK_FOR_PREV_TOMBSTONE: &str = "seek_for_prev_tombstone";
 /// Statistics of raw value tombstone by RawKV TTL expired or logical deleted.
 const STAT_RAW_VALUE_TOMBSTONE: &str = "raw_value_tombstone";
+const STAT_NEXT_MERGED_NEXT: &str = "next_merged_next";
+const STAT_SEEK_MERGED_NEXT: &str = "seek_merged_next";
+const STAT_NEXT_MERGED_NEXT_VERSION: &str = "next_merged_next_version";
+const STAT_SEEK_MERGED_NEXT_VERSION: &str = "seek_merged_next_version";
+const STAT_NEXT_INVISIBLE_VERSION: &str = "next_invisible_version";
+const STAT_SEEK_INVISIBLE_VERSION: &str = "seek_invisible_version";
+const STAT_NEXT_MERGE_CHILD_NEXT: &str = "next_merge_child_next";
+const STAT_SEEK_MERGE_CHILD_NEXT: &str = "seek_merge_child_next";
+const STAT_NEXT_MERGE_CHILD_NEXT_VERSION: &str = "next_merge_child_next_version";
+const STAT_SEEK_MERGE_CHILD_NEXT_VERSION: &str = "seek_merge_child_next_version";
+const STAT_NEXT_LEAF_NEXT: &str = "next_leaf_next";
+const STAT_SEEK_LEAF_NEXT: &str = "seek_leaf_next";
+const STAT_NEXT_LEAF_NEXT_VERSION: &str = "next_leaf_next_version";
+const STAT_SEEK_LEAF_NEXT_VERSION: &str = "seek_leaf_next_version";
+const STAT_NEXT_TABLE_NEXT: &str = "next_table_next";
+const STAT_SEEK_TABLE_NEXT: &str = "seek_table_next";
+const STAT_NEXT_MEMTABLE_NEXT: &str = "next_memtable_next";
+const STAT_SEEK_MEMTABLE_NEXT: &str = "seek_memtable_next";
+const STAT_NEXT_TXN_FILE_NEXT: &str = "next_txn_file_next";
+const STAT_SEEK_TXN_FILE_NEXT: &str = "seek_txn_file_next";
+const STAT_NEXT_CONCAT_TABLE_SWITCH: &str = "next_concat_table_switch";
+const STAT_SEEK_CONCAT_TABLE_SWITCH: &str = "seek_concat_table_switch";
 
 thread_local! {
     pub static RAW_VALUE_TOMBSTONE : RefCell<usize> = RefCell::new(0);
@@ -100,9 +122,32 @@ pub struct CfStatistics {
     pub seek_tombstone: usize,
     pub seek_for_prev_tombstone: usize,
     pub raw_value_tombstone: usize,
+
+    pub next_merged_next: usize,
+    pub seek_merged_next: usize,
+    pub next_merged_next_version: usize,
+    pub seek_merged_next_version: usize,
+    pub next_invisible_version: usize,
+    pub seek_invisible_version: usize,
+    pub next_merge_child_next: usize,
+    pub seek_merge_child_next: usize,
+    pub next_merge_child_next_version: usize,
+    pub seek_merge_child_next_version: usize,
+    pub next_leaf_next: usize,
+    pub seek_leaf_next: usize,
+    pub next_leaf_next_version: usize,
+    pub seek_leaf_next_version: usize,
+    pub next_table_next: usize,
+    pub seek_table_next: usize,
+    pub next_memtable_next: usize,
+    pub seek_memtable_next: usize,
+    pub next_txn_file_next: usize,
+    pub seek_txn_file_next: usize,
+    pub next_concat_table_switch: usize,
+    pub seek_concat_table_switch: usize,
 }
 
-const STATS_COUNT: usize = 12;
+const STATS_COUNT: usize = 34;
 
 impl CfStatistics {
     #[inline]
@@ -124,6 +169,34 @@ impl CfStatistics {
             (STAT_SEEK_TOMBSTONE, self.seek_tombstone),
             (STAT_SEEK_FOR_PREV_TOMBSTONE, self.seek_for_prev_tombstone),
             (STAT_RAW_VALUE_TOMBSTONE, self.raw_value_tombstone),
+            (STAT_NEXT_MERGED_NEXT, self.next_merged_next),
+            (STAT_SEEK_MERGED_NEXT, self.seek_merged_next),
+            (STAT_NEXT_MERGED_NEXT_VERSION, self.next_merged_next_version),
+            (STAT_SEEK_MERGED_NEXT_VERSION, self.seek_merged_next_version),
+            (STAT_NEXT_INVISIBLE_VERSION, self.next_invisible_version),
+            (STAT_SEEK_INVISIBLE_VERSION, self.seek_invisible_version),
+            (STAT_NEXT_MERGE_CHILD_NEXT, self.next_merge_child_next),
+            (STAT_SEEK_MERGE_CHILD_NEXT, self.seek_merge_child_next),
+            (
+                STAT_NEXT_MERGE_CHILD_NEXT_VERSION,
+                self.next_merge_child_next_version,
+            ),
+            (
+                STAT_SEEK_MERGE_CHILD_NEXT_VERSION,
+                self.seek_merge_child_next_version,
+            ),
+            (STAT_NEXT_LEAF_NEXT, self.next_leaf_next),
+            (STAT_SEEK_LEAF_NEXT, self.seek_leaf_next),
+            (STAT_NEXT_LEAF_NEXT_VERSION, self.next_leaf_next_version),
+            (STAT_SEEK_LEAF_NEXT_VERSION, self.seek_leaf_next_version),
+            (STAT_NEXT_TABLE_NEXT, self.next_table_next),
+            (STAT_SEEK_TABLE_NEXT, self.seek_table_next),
+            (STAT_NEXT_MEMTABLE_NEXT, self.next_memtable_next),
+            (STAT_SEEK_MEMTABLE_NEXT, self.seek_memtable_next),
+            (STAT_NEXT_TXN_FILE_NEXT, self.next_txn_file_next),
+            (STAT_SEEK_TXN_FILE_NEXT, self.seek_txn_file_next),
+            (STAT_NEXT_CONCAT_TABLE_SWITCH, self.next_concat_table_switch),
+            (STAT_SEEK_CONCAT_TABLE_SWITCH, self.seek_concat_table_switch),
         ]
     }
 
@@ -144,6 +217,64 @@ impl CfStatistics {
                 self.seek_for_prev_tombstone,
             ),
             (GcKeysDetail::raw_value_tombstone, self.raw_value_tombstone),
+            (GcKeysDetail::next_merged_next, self.next_merged_next),
+            (GcKeysDetail::seek_merged_next, self.seek_merged_next),
+            (
+                GcKeysDetail::next_merged_next_version,
+                self.next_merged_next_version,
+            ),
+            (
+                GcKeysDetail::seek_merged_next_version,
+                self.seek_merged_next_version,
+            ),
+            (
+                GcKeysDetail::next_invisible_version,
+                self.next_invisible_version,
+            ),
+            (
+                GcKeysDetail::seek_invisible_version,
+                self.seek_invisible_version,
+            ),
+            (
+                GcKeysDetail::next_merge_child_next,
+                self.next_merge_child_next,
+            ),
+            (
+                GcKeysDetail::seek_merge_child_next,
+                self.seek_merge_child_next,
+            ),
+            (
+                GcKeysDetail::next_merge_child_next_version,
+                self.next_merge_child_next_version,
+            ),
+            (
+                GcKeysDetail::seek_merge_child_next_version,
+                self.seek_merge_child_next_version,
+            ),
+            (GcKeysDetail::next_leaf_next, self.next_leaf_next),
+            (GcKeysDetail::seek_leaf_next, self.seek_leaf_next),
+            (
+                GcKeysDetail::next_leaf_next_version,
+                self.next_leaf_next_version,
+            ),
+            (
+                GcKeysDetail::seek_leaf_next_version,
+                self.seek_leaf_next_version,
+            ),
+            (GcKeysDetail::next_table_next, self.next_table_next),
+            (GcKeysDetail::seek_table_next, self.seek_table_next),
+            (GcKeysDetail::next_memtable_next, self.next_memtable_next),
+            (GcKeysDetail::seek_memtable_next, self.seek_memtable_next),
+            (GcKeysDetail::next_txn_file_next, self.next_txn_file_next),
+            (GcKeysDetail::seek_txn_file_next, self.seek_txn_file_next),
+            (
+                GcKeysDetail::next_concat_table_switch,
+                self.next_concat_table_switch,
+            ),
+            (
+                GcKeysDetail::seek_concat_table_switch,
+                self.seek_concat_table_switch,
+            ),
         ]
     }
 
@@ -165,6 +296,60 @@ impl CfStatistics {
         self.raw_value_tombstone = self
             .raw_value_tombstone
             .saturating_add(other.raw_value_tombstone);
+        self.next_merged_next = self.next_merged_next.saturating_add(other.next_merged_next);
+        self.seek_merged_next = self.seek_merged_next.saturating_add(other.seek_merged_next);
+        self.next_merged_next_version = self
+            .next_merged_next_version
+            .saturating_add(other.next_merged_next_version);
+        self.seek_merged_next_version = self
+            .seek_merged_next_version
+            .saturating_add(other.seek_merged_next_version);
+        self.next_invisible_version = self
+            .next_invisible_version
+            .saturating_add(other.next_invisible_version);
+        self.seek_invisible_version = self
+            .seek_invisible_version
+            .saturating_add(other.seek_invisible_version);
+        self.next_merge_child_next = self
+            .next_merge_child_next
+            .saturating_add(other.next_merge_child_next);
+        self.seek_merge_child_next = self
+            .seek_merge_child_next
+            .saturating_add(other.seek_merge_child_next);
+        self.next_merge_child_next_version = self
+            .next_merge_child_next_version
+            .saturating_add(other.next_merge_child_next_version);
+        self.seek_merge_child_next_version = self
+            .seek_merge_child_next_version
+            .saturating_add(other.seek_merge_child_next_version);
+        self.next_leaf_next = self.next_leaf_next.saturating_add(other.next_leaf_next);
+        self.seek_leaf_next = self.seek_leaf_next.saturating_add(other.seek_leaf_next);
+        self.next_leaf_next_version = self
+            .next_leaf_next_version
+            .saturating_add(other.next_leaf_next_version);
+        self.seek_leaf_next_version = self
+            .seek_leaf_next_version
+            .saturating_add(other.seek_leaf_next_version);
+        self.next_table_next = self.next_table_next.saturating_add(other.next_table_next);
+        self.seek_table_next = self.seek_table_next.saturating_add(other.seek_table_next);
+        self.next_memtable_next = self
+            .next_memtable_next
+            .saturating_add(other.next_memtable_next);
+        self.seek_memtable_next = self
+            .seek_memtable_next
+            .saturating_add(other.seek_memtable_next);
+        self.next_txn_file_next = self
+            .next_txn_file_next
+            .saturating_add(other.next_txn_file_next);
+        self.seek_txn_file_next = self
+            .seek_txn_file_next
+            .saturating_add(other.seek_txn_file_next);
+        self.next_concat_table_switch = self
+            .next_concat_table_switch
+            .saturating_add(other.next_concat_table_switch);
+        self.seek_concat_table_switch = self
+            .seek_concat_table_switch
+            .saturating_add(other.seek_concat_table_switch);
     }
 
     /// Deprecated

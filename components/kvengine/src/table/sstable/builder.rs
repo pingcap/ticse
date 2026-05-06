@@ -6,6 +6,7 @@ use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, BufMut};
 use cloud_encryption::EncryptionKey;
 use farmhash;
+use txn_types::Lock;
 use xorf::BinaryFuse8;
 
 use super::super::table::Value;
@@ -13,10 +14,10 @@ use crate::table::{
     blobtable::BlobRef, ChecksumType, Error, InnerKey, Result, BIT_HAS_OLD_VERSION,
     LZ4_COMPRESSION, NO_COMPRESSION, VALUE_VERSION_LEN, ZSTD_COMPRESSION,
 };
-
 pub const PROP_KEY_SMALLEST: &str = "smallest";
 pub const PROP_KEY_BIGGEST: &str = "biggest";
 pub const PROP_KEY_MAX_TS: &str = "max_ts";
+pub const PROP_KEY_MAX_LOCK_TS: &str = "max_lock_ts";
 pub const PROP_KEY_ENTRIES: &str = "entries";
 pub const PROP_KEY_OLD_ENTRIES: &str = "old_entries";
 pub const PROP_KEY_TOMBS: &str = "tombs";
@@ -176,6 +177,8 @@ pub struct Builder {
     /// library input limits (e.g., LZ4) and to prevent producing malformed
     /// blocks on disk.
     old_block_uncompressed_size_limit: usize,
+    is_lock_cf: bool,
+    max_lock_ts: u64,
 }
 
 impl Default for Builder {
@@ -197,6 +200,8 @@ impl Default for Builder {
             encryption_key: None,
             l0_version: 0,
             old_block_uncompressed_size_limit: DEFAULT_OLD_BLOCK_UNCOMPRESSED_SIZE_LIMIT,
+            is_lock_cf: false,
+            max_lock_ts: 0,
         }
     }
 }
@@ -227,6 +232,10 @@ impl Builder {
         self.l0_version = l0_version;
     }
 
+    pub fn set_is_lock_cf(&mut self) {
+        self.is_lock_cf = true;
+    }
+
     pub fn reset(&mut self, sst_fid: u64) {
         self.sst_fid = sst_fid;
         self.block_builder.reset_all();
@@ -235,6 +244,7 @@ impl Builder {
         self.smallest.truncate(0);
         self.biggest.truncate(0);
         self.max_ts = 0;
+        self.max_lock_ts = 0;
         self.tombs = 0;
         self.total_blob_size = 0;
         self.old_entries = 0;
@@ -309,6 +319,13 @@ impl Builder {
                 }
                 if self.max_ts < val.version {
                     self.max_ts = val.version;
+                }
+            }
+        }
+        if self.is_lock_cf {
+            if let Some(ts) = Lock::parse_ts(val.get_value()) {
+                if self.max_lock_ts < ts {
+                    self.max_lock_ts = ts;
                 }
             }
         }
@@ -439,6 +456,13 @@ impl Builder {
         Builder::add_property(buf, PROP_KEY_SMALLEST.as_bytes(), self.smallest.as_slice());
         Builder::add_property(buf, PROP_KEY_BIGGEST.as_bytes(), self.biggest.as_slice());
         Builder::add_property(buf, PROP_KEY_MAX_TS.as_bytes(), &self.max_ts.to_le_bytes());
+        if self.max_lock_ts > 0 {
+            Builder::add_property(
+                buf,
+                PROP_KEY_MAX_LOCK_TS.as_bytes(),
+                &self.max_lock_ts.to_le_bytes(),
+            );
+        }
         let entries = self.key_hashes.len() as u32;
         Builder::add_property(buf, PROP_KEY_ENTRIES.as_bytes(), &entries.to_le_bytes());
         Builder::add_property(
