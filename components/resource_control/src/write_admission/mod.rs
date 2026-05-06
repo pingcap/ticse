@@ -4,7 +4,7 @@ mod config;
 mod metrics;
 mod pressure;
 
-pub use config::{ProductMode, WriteAdmissionConfig};
+pub use config::WriteAdmissionConfig;
 pub use pressure::{
     HottestResource, PressureMonitor, PressureSignalAvailability, PressureSignals, PressureSnapshot,
 };

@@ -50,7 +50,7 @@ use usage::{GlobalInstantUsages, ResourceUsage, Usages};
 pub use util::{AtomicDuration, AtomicTime, TimeUnit};
 pub use write_admission::{
     HottestResource, PressureMonitor, PressureSignalAvailability, PressureSignals,
-    PressureSnapshot, ProductMode, WriteAdmissionConfig, WritePressureSource,
+    PressureSnapshot, WriteAdmissionConfig, WritePressureSource,
 };
 
 const MAX_BATCH_SIZE: usize = 1024 * 1024;

@@ -6,14 +6,6 @@ use online_config::OnlineConfig;
 use serde_derive::{Deserialize, Serialize};
 use tikv_util::config::{ReadableDuration, ReadableSize};
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum ProductMode {
-    Premium,
-    #[default]
-    Essential,
-}
-
 #[derive(Clone, Debug, Deserialize, OnlineConfig, PartialEq, Serialize)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
@@ -28,8 +20,6 @@ pub struct WriteAdmissionConfig {
     /// flag overrides this when set, so admission-side dry-run is the OR of
     /// the two.
     pub dry_run: bool,
-    #[online_config(skip)]
-    pub product_mode: ProductMode,
 
     pub base_cost_refill_rate: ReadableSize,
     pub budget_pressure_window: usize,
@@ -50,7 +40,6 @@ impl Default for WriteAdmissionConfig {
             enabled: false,
             pressure_monitor_enabled: true,
             dry_run: true,
-            product_mode: ProductMode::Essential,
             base_cost_refill_rate: ReadableSize::mb(100),
             budget_pressure_window: 5,
             wal_persist_p99_threshold: ReadableDuration::millis(20),
@@ -123,5 +112,12 @@ mod tests {
         assert_eq!(config.wal_batch_bytes_threshold, ReadableSize::mb(32));
         assert_eq!(config.wal_latency_sample_min_bytes, ReadableSize::kb(32));
         assert_eq!(config.wal_latency_min_samples, 9);
+    }
+
+    #[test]
+    fn product_mode_field_is_not_serialized() {
+        let value = serde_json::to_value(WriteAdmissionConfig::default()).unwrap();
+
+        assert!(value.get("product-mode").is_none());
     }
 }
