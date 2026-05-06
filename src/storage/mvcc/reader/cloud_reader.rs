@@ -218,9 +218,9 @@ impl CloudReader {
     }
 
     #[inline]
-    fn observe_extra_cf_scan_examined_entries(mode: &str, entries: usize) {
+    fn observe_extra_cf_scan_examined_entries(mode: ExtraCfScanMode, entries: usize) {
         EXTRA_CF_SCAN_EXAMINED_ENTRIES
-            .with_label_values(&[mode])
+            .with_label_values(&[mode.as_str()])
             .observe(entries as f64);
     }
 
@@ -523,7 +523,7 @@ impl CloudReader {
             extra_iter.next();
         }
         if observe_metrics {
-            Self::observe_extra_cf_scan_examined_entries("legacy", iterations);
+            Self::observe_extra_cf_scan_examined_entries(ExtraCfScanMode::Legacy, iterations);
         }
         self.cached_extra_cf_iter = Some(extra_iter);
         Ok(result)
@@ -555,7 +555,7 @@ impl CloudReader {
 
         if !extra_iter.valid() {
             if observe_metrics {
-                Self::observe_extra_cf_scan_examined_entries("pruned", 0);
+                Self::observe_extra_cf_scan_examined_entries(ExtraCfScanMode::Pruned, 0);
             }
             return Ok(None);
         }
@@ -590,21 +590,27 @@ impl CloudReader {
             if let Some(self_start_ts) = params.detect_self_rollback {
                 if um.is_rollback() && um.start_ts == self_start_ts.into_inner() {
                     if observe_metrics {
-                        Self::observe_extra_cf_scan_examined_entries("pruned", iterations);
+                        Self::observe_extra_cf_scan_examined_entries(
+                            ExtraCfScanMode::Pruned,
+                            iterations,
+                        );
                     }
                     return Ok(Some(um));
                 }
             }
             if !um.is_rollback() && um.commit_ts > conflict_threshold {
                 if observe_metrics {
-                    Self::observe_extra_cf_scan_examined_entries("pruned", iterations);
+                    Self::observe_extra_cf_scan_examined_entries(
+                        ExtraCfScanMode::Pruned,
+                        iterations,
+                    );
                 }
                 return Ok(Some(um));
             }
             extra_iter.next();
         }
         if observe_metrics {
-            Self::observe_extra_cf_scan_examined_entries("pruned", iterations);
+            Self::observe_extra_cf_scan_examined_entries(ExtraCfScanMode::Pruned, iterations);
         }
         Ok(None)
     }
