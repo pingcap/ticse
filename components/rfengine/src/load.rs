@@ -224,10 +224,12 @@ mod tests {
     use std::{
         fs::{self, OpenOptions},
         os::unix::fs::FileExt,
+        path::Path,
         sync::atomic::Ordering,
         time::Duration,
     };
 
+    use ::test_util::rfengine::{read_manifest_epoch, read_wal_slot_epoch};
     use bytes::Buf;
 
     use super::{config::Config, *};
@@ -431,6 +433,145 @@ mod tests {
             timeout.as_secs() as usize,
         );
         assert!(ok, "check async WAL failed");
+    }
+
+    #[test]
+    fn test_stale_manifest_restart_rewrites_newer_wal_and_temporarily_loses_probe_log() {
+        init_logger();
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let wal_size = 32 * 1024_usize;
+        let dir_path = tmp_dir.path();
+        let sync_wal_path = dir_path.join("wal-sync");
+        let manifest_path = dir_path.join("MANIFEST");
+        let stale_manifest_path = dir_path.join("MANIFEST.stale");
+        let good_manifest_path = dir_path.join("MANIFEST.good");
+        let mut cfg = Config::new(wal_size);
+        cfg.wal_sync_dir = sync_wal_path.to_str().unwrap().to_owned();
+
+        let engine = RfEngine::open(dir_path, &cfg, None, None).unwrap();
+        prepare_rfengine(&engine);
+
+        fs::copy(&manifest_path, &stale_manifest_path).unwrap();
+        let stale_manifest_epoch = read_manifest_epoch(&stale_manifest_path);
+        let skipped_epoch = stale_manifest_epoch + 1;
+
+        let mut setup_done = false;
+        let mut last_written_idx = 1050;
+        for idx in 1051..=4000 {
+            let mut wb = WriteBatch::new();
+            for peer_id in 1..=10_u64 {
+                let region_id = peer_id + 1;
+                wb.append_raft_log(peer_id, region_id, &make_log_data(idx, 128));
+                let (key, val) = make_state_kv(1, idx);
+                wb.set_state(peer_id, region_id, key.chunk(), val.chunk());
+            }
+            engine.write(wb).unwrap();
+            last_written_idx = idx;
+            if !wal_exists(&sync_wal_path, skipped_epoch)
+                && !wal_exists(&sync_wal_path, skipped_epoch + 1)
+                && read_wal_slot_epoch(&sync_wal_path, skipped_epoch)
+                    .map(|epoch| epoch > skipped_epoch)
+                    .unwrap_or(false)
+            {
+                setup_done = true;
+                break;
+            }
+        }
+        assert!(
+            setup_done,
+            "setup failed: stale manifest epoch {} never advanced far enough, last_written_idx {}",
+            stale_manifest_epoch, last_written_idx
+        );
+
+        engine.stop_worker(false);
+        drop(engine);
+        fs::copy(&manifest_path, &good_manifest_path).unwrap();
+
+        let overwritten_epoch = read_wal_slot_epoch(&sync_wal_path, skipped_epoch).unwrap();
+        assert!(
+            overwritten_epoch > skipped_epoch,
+            "expected WAL slot {} to be occupied by a newer epoch, got {}",
+            skipped_epoch,
+            overwritten_epoch
+        );
+        info!(
+            "stale manifest rollback setup: stale_manifest_epoch {}, skipped_epoch {}, overwritten_epoch {}, last_written_idx {}",
+            stale_manifest_epoch, skipped_epoch, overwritten_epoch, last_written_idx
+        );
+        assert!(
+            !wal_exists(&sync_wal_path, skipped_epoch + 1),
+            "load scan would keep advancing if epoch {} still looked present",
+            skipped_epoch + 1
+        );
+
+        let probe_index = read_peer_last_log_index(&sync_wal_path, overwritten_epoch, 1).unwrap();
+        let mut verify_cfg = cfg.clone();
+        verify_cfg.cli_mode = true;
+
+        let engine_before_bad_restart = RfEngine::open(dir_path, &verify_cfg, None, None).unwrap();
+        assert!(
+            engine_before_bad_restart
+                .get_raft_entry(1, probe_index)
+                .is_some(),
+            "probe log index {} in overwritten epoch {} should be readable before bad restart",
+            probe_index,
+            overwritten_epoch
+        );
+        drop(engine_before_bad_restart);
+
+        fs::copy(&stale_manifest_path, &manifest_path).unwrap();
+        let bad_engine = RfEngine::open(dir_path, &cfg, None, None).unwrap();
+        let bad_epoch = {
+            let writer = bad_engine.writer.lock().unwrap();
+            writer.get_epoch_id()
+        };
+        assert_eq!(bad_epoch, skipped_epoch);
+        assert!(
+            bad_engine.get_raft_entry(1, probe_index).is_none(),
+            "stale-manifest restart should lose probe log {} from overwritten epoch {}",
+            probe_index,
+            overwritten_epoch
+        );
+
+        assert_eq!(
+            read_wal_slot_epoch(&sync_wal_path, skipped_epoch),
+            Some(skipped_epoch),
+            "bad restart should rewrite the newer WAL slot header back to stale epoch {}",
+            skipped_epoch
+        );
+        let mut overwritten_it = WalIterator::new(&sync_wal_path, overwritten_epoch).unwrap();
+        assert!(
+            overwritten_it.iterate_batch(|_, _| {}).is_err(),
+            "overwritten newer WAL epoch {} should become unreadable after bad restart",
+            overwritten_epoch
+        );
+
+        drop(bad_engine);
+
+        fs::copy(&good_manifest_path, &manifest_path).unwrap();
+        let engine_after_manifest_restore = RfEngine::open(dir_path, &verify_cfg, None, None)
+            .expect("restoring the good manifest should make the probe log readable again");
+        assert!(
+            engine_after_manifest_restore
+                .get_raft_entry(1, probe_index)
+                .is_some(),
+            "restoring the good manifest should recover probe log {}",
+            probe_index
+        );
+    }
+
+    fn read_peer_last_log_index(wal_dir: &Path, epoch_id: u32, peer_id: u64) -> Option<u64> {
+        let mut last_log_index = None;
+        let mut it = WalIterator::new(wal_dir, epoch_id).ok()?;
+        it.iterate_write_batch(|wb| {
+            wb.read_peer_logs(peer_id, |logs| {
+                if let Some(log) = logs.back() {
+                    last_log_index = Some(log.index);
+                }
+            });
+        })
+        .ok()?;
+        last_log_index
     }
 
     #[test]

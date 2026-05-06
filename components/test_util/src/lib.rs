@@ -10,6 +10,7 @@ pub mod encryption;
 mod kv_generator;
 mod logging;
 mod macros;
+pub mod rfengine;
 mod runner;
 mod security;
 
