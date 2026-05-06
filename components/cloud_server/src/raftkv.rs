@@ -879,35 +879,18 @@ fn append_shared_lock_modify(builder: &mut CustomBuilder, modify: Modify) {
     }
 }
 
-#[cfg(debug_assertions)]
-fn debug_assert_shared_lock_modify_order(modifies: &[Modify]) {
-    let mut keys_with_lock_updates = std::collections::BTreeSet::new();
+fn build_shared_lock_modifies(builder: &mut CustomBuilder, modifies: Vec<Modify>) {
+    builder.set_type(rlog::CustomRaftLogType::SharedLockModifies);
+    let mut lock_updates = Vec::new();
+
     for modify in modifies {
-        match modify {
-            Modify::Put(CF_WRITE, key, _) => {
-                let key = key
-                    .clone()
-                    .truncate_ts()
-                    .expect("invariant: shared-lock write modify key is timestamped");
-                debug_assert!(
-                    !keys_with_lock_updates.contains(key.as_encoded()),
-                    "shared-lock WritePut must be encoded before lock updates for the same key: {:?}",
-                    key
-                );
-            }
-            Modify::Put(CF_LOCK, key, _) | Modify::Delete(CF_LOCK, key) => {
-                keys_with_lock_updates.insert(key.as_encoded().clone());
-            }
-            _ => {}
+        if matches!(modify, Modify::Put(CF_WRITE, _, _)) {
+            append_shared_lock_modify(builder, modify);
+        } else {
+            lock_updates.push(modify);
         }
     }
-}
-
-fn build_shared_lock_modifies(builder: &mut CustomBuilder, modifies: Vec<Modify>) {
-    #[cfg(debug_assertions)]
-    debug_assert_shared_lock_modify_order(&modifies);
-    builder.set_type(rlog::CustomRaftLogType::SharedLockModifies);
-    for modify in modifies {
+    for modify in lock_updates {
         append_shared_lock_modify(builder, modify);
     }
 }
@@ -2266,6 +2249,92 @@ mod tests {
         });
         assert!(seen_write_put);
         assert!(seen_lock_delete);
+    }
+
+    #[test]
+    fn test_shared_lock_modifies_orders_same_key_write_puts_before_lock_updates() {
+        let mut data = WriteData::from_modifies(vec![
+            Modify::Put(
+                CF_WRITE,
+                Key::from_raw(b"k1").append_ts(20.into()),
+                Write::new(WriteType::Lock, 10.into(), None)
+                    .as_ref()
+                    .to_bytes(),
+            ),
+            Modify::Put(CF_LOCK, Key::from_raw(b"k1"), b"remaining".to_vec()),
+            Modify::Put(
+                CF_WRITE,
+                Key::from_raw(b"k1").append_ts(11.into()),
+                Write::new(WriteType::Rollback, 11.into(), None)
+                    .as_ref()
+                    .to_bytes(),
+            ),
+            Modify::Delete(CF_LOCK, Key::from_raw(b"k1")),
+        ]);
+        data.set_req_type(ReqType::ResolveLock);
+        data.set_shared_lock_lifecycle(true);
+
+        let custom_req = modifies_to_requests(&Context::default(), &mut data);
+        let custom_log = rlog::CustomRaftLog::new_from_data(custom_req.get_data());
+        assert_eq!(
+            custom_log.get_type(),
+            rlog::CustomRaftLogType::SharedLockModifies
+        );
+
+        #[derive(Debug, PartialEq)]
+        enum Entry {
+            Write {
+                write_type: WriteType,
+                start_ts: u64,
+                commit_ts: u64,
+            },
+            LockPut,
+            LockDelete,
+        }
+
+        let mut entries = Vec::new();
+        custom_log.iterate_shared_lock_modifies(|modify| match modify {
+            rlog::SharedLockModifyRef::WritePut {
+                key,
+                commit_ts,
+                value,
+            } => {
+                assert_eq!(key, b"k1");
+                let write = WriteRef::parse(value).unwrap();
+                entries.push(Entry::Write {
+                    write_type: write.write_type,
+                    start_ts: write.start_ts.into_inner(),
+                    commit_ts,
+                });
+            }
+            rlog::SharedLockModifyRef::LockPut { key, value } => {
+                assert_eq!(key, b"k1");
+                assert_eq!(value, b"remaining");
+                entries.push(Entry::LockPut);
+            }
+            rlog::SharedLockModifyRef::LockDelete { key } => {
+                assert_eq!(key, b"k1");
+                entries.push(Entry::LockDelete);
+            }
+        });
+
+        assert_eq!(
+            entries,
+            vec![
+                Entry::Write {
+                    write_type: WriteType::Lock,
+                    start_ts: 10,
+                    commit_ts: 20
+                },
+                Entry::Write {
+                    write_type: WriteType::Rollback,
+                    start_ts: 11,
+                    commit_ts: 11
+                },
+                Entry::LockPut,
+                Entry::LockDelete
+            ]
+        );
     }
 
     #[test]

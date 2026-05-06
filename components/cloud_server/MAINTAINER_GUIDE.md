@@ -584,6 +584,9 @@ Common pitfalls.
 - Shared-lock commits, rollbacks, and resolve-lock batches cannot assume the
   final lock action is delete-only. If other holders remain, the custom log must
   preserve the updated shared-lock bytes so rfstore apply can write them back.
+- `SharedLockModifies` encodes write puts before lock updates. Some write-put
+  replay paths consult the current lock bytes, so lock updates must not
+  overwrite or delete those bytes before the write record is applied.
 - Mixed batches are intentional in the current design. A single logical request
   can contain an ordinary primary plus shared secondary keys. Once the batch is
   marked as shared-lock lifecycle, the whole batch goes through
