@@ -23,7 +23,6 @@ use std::{
     str::FromStr,
     sync::{Arc, Mutex, Once},
     thread,
-    time::{Duration as StdDuration, Instant as StdInstant},
 };
 
 use api_version::{KvFormat, dispatch_api_version};
@@ -145,13 +144,11 @@ const K8S_MIN_DISK_CAPACITY: u64 = ReadableSize::gb(50).0;
 const BLACKLIST_KEYSPACE_FILE: &str = "blacklist_keyspace.json";
 const WHITELIST_KEYSPACE_FILE: &str = "whitelist_keyspace.json";
 const MAX_WAL_PENDING_SAMPLE_MULTIPLIER: usize = 4;
-const MEMTABLE_PRESSURE_SAMPLE_INTERVAL: StdDuration = StdDuration::from_secs(2);
 pub type CloudServerTransport = ServerTransport<RaftRouter, resolve::PdStoreAddrResolver>;
 
 struct StorageWritePressureSource {
     kv_engine: kvengine::Engine,
     wal_latency_state: Mutex<WalLatencyPressureState>,
-    memtable_state: Mutex<MemtablePressureState>,
 }
 
 #[derive(Default)]
@@ -161,18 +158,11 @@ struct WalLatencyPressureState {
     pending_samples: Vec<f64>,
 }
 
-#[derive(Default)]
-struct MemtablePressureState {
-    last_sample_at: Option<StdInstant>,
-    memtable_bytes: u64,
-}
-
 impl StorageWritePressureSource {
     fn new(kv_engine: kvengine::Engine) -> Self {
         Self {
             kv_engine,
             wal_latency_state: Mutex::new(WalLatencyPressureState::default()),
-            memtable_state: Mutex::new(MemtablePressureState::default()),
         }
     }
 
@@ -254,36 +244,6 @@ impl StorageWritePressureSource {
         }
         (memtable_bytes as f64 / soft_limit as f64).clamp(0.0, 1.0)
     }
-
-    fn cached_memtable_bytes(
-        state: &mut MemtablePressureState,
-        now: StdInstant,
-        sample_interval: StdDuration,
-        sampler: impl FnOnce() -> u64,
-    ) -> u64 {
-        if let Some(last_sample_at) = state.last_sample_at {
-            if now.duration_since(last_sample_at) < sample_interval {
-                return state.memtable_bytes;
-            }
-        }
-        let memtable_bytes = sampler();
-        state.last_sample_at = Some(now);
-        state.memtable_bytes = memtable_bytes;
-        memtable_bytes
-    }
-
-    fn memtable_bytes(&self) -> u64 {
-        let mut state = self
-            .memtable_state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        Self::cached_memtable_bytes(
-            &mut state,
-            StdInstant::now(),
-            MEMTABLE_PRESSURE_SAMPLE_INTERVAL,
-            || self.kv_engine.memtables_usage(),
-        )
-    }
 }
 
 fn trim_wal_pending_samples(samples: &mut Vec<f64>, max_samples: usize) {
@@ -313,8 +273,10 @@ fn p99_latency_sample(samples: &[f64], min_samples: usize) -> Option<f64> {
 impl WritePressureSource for StorageWritePressureSource {
     fn sample(&self, config: &WriteAdmissionConfig) -> PressureSignals {
         let wal_pressure = self.wal_pressure(config);
-        let memtable_pressure =
-            Self::memtable_pressure(self.memtable_bytes(), self.kv_engine.memtables_soft_limit());
+        let memtable_pressure = Self::memtable_pressure(
+            self.kv_engine.memtables_usage(),
+            self.kv_engine.memtables_soft_limit(),
+        );
         PressureSignals::new(
             f64::NAN,
             f64::NAN,
@@ -2437,48 +2399,5 @@ mod tests {
         assert_eq!(pressure, 0.8);
         assert_eq!(StorageWritePressureSource::memtable_pressure(150, 100), 1.0);
         assert!(StorageWritePressureSource::memtable_pressure(150, 0).is_nan());
-    }
-
-    #[test]
-    fn write_pressure_memtable_usage_is_cached_between_sample_intervals() {
-        let mut state = MemtablePressureState::default();
-        let now = StdInstant::now();
-        let mut sample_count = 0;
-
-        let first = StorageWritePressureSource::cached_memtable_bytes(
-            &mut state,
-            now,
-            StdDuration::from_secs(2),
-            || {
-                sample_count += 1;
-                100
-            },
-        );
-        assert_eq!(first, 100);
-        assert_eq!(sample_count, 1);
-
-        let cached = StorageWritePressureSource::cached_memtable_bytes(
-            &mut state,
-            now + StdDuration::from_secs(1),
-            StdDuration::from_secs(2),
-            || {
-                sample_count += 1;
-                200
-            },
-        );
-        assert_eq!(cached, 100);
-        assert_eq!(sample_count, 1);
-
-        let refreshed = StorageWritePressureSource::cached_memtable_bytes(
-            &mut state,
-            now + StdDuration::from_secs(2),
-            StdDuration::from_secs(2),
-            || {
-                sample_count += 1;
-                300
-            },
-        );
-        assert_eq!(refreshed, 300);
-        assert_eq!(sample_count, 2);
     }
 }

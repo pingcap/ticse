@@ -213,6 +213,7 @@ impl Engine {
             ia_ctx,
             schema_files: Arc::new(DashMap::new()),
             dfs_load_limiter,
+            memtables_usage_bytes: AtomicU64::new(0),
             available_space_bytes: AtomicU64::new(u64::MAX),
             worker_handles: Default::default(),
             meta_pack_scheduler: recoverer.meta_pack_scheduler().cloned(),
@@ -445,6 +446,7 @@ impl Engine {
 
     /// Updates the memtables usages in bytes.
     pub fn update_memtables_usage(&self, size: u64) {
+        self.memtables_usage_bytes.store(size, Ordering::Relaxed);
         let tag = ShardTag::new(self.get_engine_id(), IdVer::default());
         self.store_limiter.update_usage(
             &tag,
@@ -455,7 +457,7 @@ impl Engine {
 
     /// Returns the current store-level memtable usage in bytes.
     pub fn memtables_usage(&self) -> u64 {
-        self.shards().map(|shard| shard.get_mem_table_size()).sum()
+        self.memtables_usage_bytes.load(Ordering::Relaxed)
     }
 
     /// Returns the soft limit of the memory usage of memtables.
@@ -504,6 +506,7 @@ pub struct EngineCore {
     pub(crate) schema_files: Arc<DashMap<u64, SchemaFile>>,
     pub(crate) dfs_load_limiter: DfsLoadLimiter,
     pub(crate) meta_pack_scheduler: Option<MetaPackScheduler>,
+    pub(crate) memtables_usage_bytes: AtomicU64, // Set during store stats heartbeat.
     pub(crate) available_space_bytes: AtomicU64, // Set during store heartbeat.
     pub(crate) worker_handles: Mutex<Vec<thread::JoinHandle<()>>>,
 }
@@ -1788,5 +1791,18 @@ mod tests {
         let mut retry_count = SAFE_COLLECT_ALL_SHARDS_MAX_RETRIES - 1;
         check_safe_collect_all_shards_retry(&mut retry_count, 1, 1, 2).unwrap();
         assert_eq!(retry_count, SAFE_COLLECT_ALL_SHARDS_MAX_RETRIES);
+    }
+
+    #[test]
+    fn memtables_usage_reads_store_stats_snapshot() {
+        let (engine, _) = crate::test_engine::new_test_engine();
+
+        assert_eq!(engine.memtables_usage(), 0);
+
+        engine.update_memtables_usage(123);
+        assert_eq!(engine.memtables_usage(), 123);
+
+        engine.update_memtables_usage(456);
+        assert_eq!(engine.memtables_usage(), 456);
     }
 }

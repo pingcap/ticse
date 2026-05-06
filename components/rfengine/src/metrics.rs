@@ -216,6 +216,9 @@ pub fn wal_write_latency_64k_samples_since(
     last_sequence: u64,
     min_written_bytes: u64,
 ) -> (u64, Vec<f64>) {
+    if WAL_LATENCY_SAMPLE_SEQUENCE.load(Relaxed) <= last_sequence {
+        return (last_sequence, Vec::new());
+    }
     let samples = WAL_LATENCY_SAMPLES
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -223,13 +226,69 @@ pub fn wal_write_latency_64k_samples_since(
         .back()
         .map(|sample| sample.sequence)
         .unwrap_or(last_sequence);
-    let latency_samples = samples
+    let latency_samples =
+        collect_wal_write_latency_64k_samples_since(&samples, last_sequence, min_written_bytes);
+    (latest_sequence, latency_samples)
+}
+
+fn collect_wal_write_latency_64k_samples_since(
+    samples: &VecDeque<WalWriteLatencySample>,
+    last_sequence: u64,
+    min_written_bytes: u64,
+) -> Vec<f64> {
+    let mut latency_samples = samples
         .iter()
-        .filter(|sample| sample.sequence > last_sequence)
+        .rev()
+        .take_while(|sample| sample.sequence > last_sequence)
         .filter(|sample| sample.written_bytes >= min_written_bytes)
         .map(|sample| sample.latency_64k_secs)
-        .collect();
-    (latest_sequence, latency_samples)
+        .collect::<Vec<_>>();
+    latency_samples.reverse();
+    latency_samples
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wal_write_latency_samples_since_collects_only_new_suffix() {
+        let samples = (1..=5)
+            .map(|sequence| WalWriteLatencySample {
+                sequence,
+                written_bytes: 64 * 1024,
+                latency_64k_secs: sequence as f64,
+            })
+            .collect::<VecDeque<_>>();
+
+        let latency_samples = collect_wal_write_latency_64k_samples_since(&samples, 3, 16 * 1024);
+
+        assert_eq!(latency_samples, vec![4.0, 5.0]);
+    }
+
+    #[test]
+    fn wal_write_latency_samples_since_filters_new_small_writes() {
+        let mut samples = VecDeque::new();
+        samples.push_back(WalWriteLatencySample {
+            sequence: 1,
+            written_bytes: 64 * 1024,
+            latency_64k_secs: 1.0,
+        });
+        samples.push_back(WalWriteLatencySample {
+            sequence: 2,
+            written_bytes: 4 * 1024,
+            latency_64k_secs: 2.0,
+        });
+        samples.push_back(WalWriteLatencySample {
+            sequence: 3,
+            written_bytes: 64 * 1024,
+            latency_64k_secs: 3.0,
+        });
+
+        let latency_samples = collect_wal_write_latency_64k_samples_since(&samples, 0, 16 * 1024);
+
+        assert_eq!(latency_samples, vec![1.0, 3.0]);
+    }
 }
 
 #[cfg(feature = "testexport")]
