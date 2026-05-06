@@ -624,11 +624,8 @@ impl TxnFileCommand {
             return Ok(false);
         }
 
-        let is_primary_txn_file = {
-            let primary_inner = InnerKey::from_outer_key(&lock.primary);
-            lock_txn_file.lower_bound() <= primary_inner
-                && primary_inner < lock_txn_file.upper_bound()
-        };
+        let is_primary_txn_file =
+            lock_txn_file.contains_key(InnerKey::from_outer_key(&lock.primary));
         if !is_primary_txn_file {
             let txn_lock_not_found = || -> mvcc::Error {
                 ErrorInner::TxnLockNotFound {
