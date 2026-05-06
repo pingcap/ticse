@@ -115,12 +115,9 @@ impl CloudReader {
         Self::new_with_scan_mode(snapshot, fill_cache, mode)
     }
 
+    #[inline]
     fn extra_cf_mode_label(mode: ExtraCfScanMode) -> &'static str {
-        match mode {
-            ExtraCfScanMode::Legacy => "legacy",
-            ExtraCfScanMode::Pruned => "pruned",
-            ExtraCfScanMode::Both => "both",
-        }
+        mode.as_str()
     }
 
     fn compare_both_mode_results(
@@ -220,12 +217,14 @@ impl CloudReader {
             .inc_by(count as u64);
     }
 
+    #[inline]
     fn observe_extra_cf_scan_examined_entries(mode: &str, entries: usize) {
         EXTRA_CF_SCAN_EXAMINED_ENTRIES
             .with_label_values(&[mode])
             .observe(entries as f64);
     }
 
+    #[inline]
     fn observe_extra_cf_conflict_check(mode: &str, strategy: &str, outcome: &str) {
         EXTRA_CF_CONFLICT_CHECK_COUNTER
             .with_label_values(&[mode, strategy, outcome])
