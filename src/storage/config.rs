@@ -312,11 +312,13 @@ impl Config {
         }
     }
 
+    #[inline]
     pub fn extra_cf_scan_mode(&self) -> ExtraCfScanMode {
         ExtraCfScanMode::try_from(self.extra_cf_scan_mode.as_str())
             .expect("storage.extra_cf_scan_mode should be validated before use")
     }
 
+    #[inline]
     pub fn extra_cf_pruning_enabled(&self) -> bool {
         matches!(self.extra_cf_scan_mode(), ExtraCfScanMode::Pruned)
     }
