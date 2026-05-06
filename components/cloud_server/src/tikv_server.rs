@@ -176,17 +176,29 @@ impl StorageWritePressureSource {
             config.wal_latency_sample_min_bytes.0,
         );
         state.last_sequence = latest_sequence;
-        state.pending_samples.extend(samples);
         let max_pending_samples = config
             .wal_latency_min_samples
             .saturating_mul(MAX_WAL_PENDING_SAMPLE_MULTIPLIER)
             .max(config.wal_latency_min_samples);
-        trim_wal_pending_samples(&mut state.pending_samples, max_pending_samples);
-        Self::wal_pressure_from_latency_samples(
+        Self::wal_pressure_from_new_latency_samples(
             &mut state,
+            samples,
             config.wal_latency_min_samples,
             max_pending_samples,
         )
+    }
+
+    fn wal_pressure_from_new_latency_samples(
+        state: &mut WalLatencyPressureState,
+        samples: Vec<f64>,
+        min_samples: usize,
+        max_pending_samples: usize,
+    ) -> f64 {
+        if samples.is_empty() {
+            return f64::NAN;
+        }
+        state.pending_samples.extend(samples);
+        Self::wal_pressure_from_latency_samples(state, min_samples, max_pending_samples)
     }
 
     fn update_wal_latency_baseline(
@@ -2389,6 +2401,37 @@ mod tests {
         state.pending_samples.extend([0.0013, 0.0014, 0.0015]);
         let _ = StorageWritePressureSource::wal_pressure_from_latency_samples(&mut state, 3, 4);
         assert_eq!(state.pending_samples, vec![0.0012, 0.0013, 0.0014, 0.0015]);
+    }
+
+    #[test]
+    fn write_pressure_wal_does_not_reuse_stale_pending_samples_without_new_samples() {
+        let mut state = WalLatencyPressureState {
+            last_sequence: 10,
+            baseline_p99_64k_secs: Some(0.001),
+            pending_samples: vec![0.004, 0.005, 0.006],
+        };
+
+        assert!(
+            StorageWritePressureSource::wal_pressure_from_new_latency_samples(
+                &mut state,
+                Vec::new(),
+                3,
+                4
+            )
+            .is_nan()
+        );
+        assert_eq!(state.pending_samples, vec![0.004, 0.005, 0.006]);
+        assert_eq!(state.baseline_p99_64k_secs, Some(0.001));
+
+        let pressure = StorageWritePressureSource::wal_pressure_from_new_latency_samples(
+            &mut state,
+            vec![0.0008, 0.0009, 0.001],
+            3,
+            3,
+        );
+        assert_eq!(pressure, 0.0);
+        assert_eq!(state.baseline_p99_64k_secs, Some(0.001));
+        assert_eq!(state.pending_samples, vec![0.0008, 0.0009, 0.001]);
     }
 
     #[test]
