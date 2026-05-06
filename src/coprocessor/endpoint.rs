@@ -421,6 +421,10 @@ impl<E: Engine> Endpoint<E> {
                         0 => None,
                         i => Some(i),
                     };
+                    let paging_size_bytes = match req.get_paging_size_bytes() {
+                        0 => None,
+                        i => Some(i),
+                    };
                     if let Some(handler) = try_remote_dag_handler(
                         snap.get_kvengine_snap(),
                         &dag,
@@ -456,6 +460,7 @@ impl<E: Engine> Endpoint<E> {
                         batch_row_limit,
                         req.get_is_cache_enabled(),
                         paging_size,
+                        paging_size_bytes,
                         max_resp_size,
                         quota_limiter,
                     )
@@ -1660,6 +1665,10 @@ pub async fn parse_request_and_handle_remote_cop_impl<
                 0 => None,
                 i => Some(i),
             };
+            let paging_size_bytes = match req.get_paging_size_bytes() {
+                0 => None,
+                i => Some(i),
+            };
 
             dag::DagHandlerBuilder::<_, _, F>::new(
                 dag,
@@ -1670,6 +1679,7 @@ pub async fn parse_request_and_handle_remote_cop_impl<
                 64,
                 req.get_is_cache_enabled(),
                 paging_size,
+                paging_size_bytes,
                 max_resp_size,
                 quota_limiter,
             )
