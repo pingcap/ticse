@@ -233,10 +233,16 @@ fn test_split_not_to_split_existing_tombstone_region() {
     assert_eq!(r1, 1);
 
     pd_client.must_add_peer(r1, new_peer(3, 3));
+    // Adding the next voter needs quorum with peer 3. `must_add_peer` only
+    // waits until PD observes the conf change, so wait for peer 3 to apply a
+    // normal write before scheduling another conf change.
+    cluster.must_put(b"k0", b"v0");
+    must_get_equal(&cluster.get_engine(3), r1, b"k0", b"v0");
     pd_client.must_add_peer(r1, new_peer(2, 2));
 
     cluster.must_put(b"k1", b"v1");
     cluster.must_put(b"k2", b"v2");
+    must_get_equal(&cluster.get_engine(2), r1, b"k1", b"v1");
 
     let region = pd_client.get_region(b"k1").unwrap();
     let split_key = Key::from_raw(b"k2");
