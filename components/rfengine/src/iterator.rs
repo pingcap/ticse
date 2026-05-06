@@ -11,7 +11,6 @@ use tikv_util::error;
 
 use crate::{
     bg_service_worker::wal_file_name,
-    load::is_last_wal,
     write_batch::PeerBatch,
     writer::{DmaBuffer, WalHeader, BATCH_HEADER_SIZE},
     Error, Result, WriteBatch,

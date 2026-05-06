@@ -1159,7 +1159,6 @@ mod tests {
         fn get_objects(
             &self,
             _: Vec<(String, GetObjectOptions)>,
-            _: Option<&engine_traits::ObjectCacheWithHook>,
         ) -> std::result::Result<Vec<(String, Bytes)>, String> {
             Ok(vec![])
         }

@@ -26,8 +26,7 @@ use tokio::task::JoinHandle;
 
 use crate::{
     bg_service_worker::Task as BackgroundServiceTask,
-    compress_lz4, decompress_lz4, decompress_lz4_to_buffer, get_integral_wal_chunks,
-    get_lz4_decompressed_size, last_wal_chunk_file_key,
+    compress_lz4, decompress_lz4, get_integral_wal_chunks, last_wal_chunk_file_key,
     manifest::Manifest,
     metrics::{self, RFENGINE_DFS_WORKER_HEALTHY_GAUGE},
     wal_chunk_file_key, wal_chunk_file_prefix, wal_file_name,
