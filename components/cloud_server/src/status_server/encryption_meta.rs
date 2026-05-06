@@ -1,6 +1,6 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::sync::Arc;
+use std::{collections::BTreeMap, sync::Arc};
 
 use hyper::StatusCode;
 use pd_client::PdClient;
@@ -29,6 +29,8 @@ pub enum EncryptionMetaGenMode {
         region: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         endpoint: Option<String>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        encryption_context: BTreeMap<String, String>,
     },
 }
 
@@ -43,7 +45,6 @@ impl Default for EncryptionMetaGenMode {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct EncryptionMetaGenResponse {
     pub file_id: u64,
-    pub data_key_id: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub new_data_key_generated: Option<bool>,
 }
@@ -182,6 +183,7 @@ pub async fn derive_enable_cmek(
     vendor: String,
     region: Option<String>,
     endpoint: Option<String>,
+    encryption_context: BTreeMap<String, String>,
     encryption_key_manager: &cloud_encryption::EncryptionKeyManager,
     pd_client: &Arc<dyn PdClient>,
 ) -> Result<DeriveResult, DeriveError> {
@@ -193,13 +195,13 @@ pub async fn derive_enable_cmek(
     }
 
     // Build encryption config
-    let encryption_cfg = cloud_encryption::KeyspaceEncryptionConfig {
-        enabled: true,
-        cmek_id: Some(cmek_id),
-        vendor: Some(vendor),
+    let encryption_cfg = cloud_encryption::KeyspaceEncryptionConfig::enabled(
+        Some(cmek_id),
+        Some(vendor),
         region,
         endpoint,
-    };
+        encryption_context,
+    );
 
     let file_id = pd_client
         .batch_get_tso(1)
@@ -208,13 +210,14 @@ pub async fn derive_enable_cmek(
         .into_inner();
 
     // Build encryption meta using the rfstore helper
-    let rt = encryption_key_manager.get_runtime().clone();
-    let meta =
-        rfstore::store::worker::build_encryption_meta(keyspace_id, file_id, &encryption_cfg, &rt)
-            .await
-            .map_err(|e| {
-                DeriveError::Internal(format!("failed to build encryption meta: {:#}", e))
-            })?;
+    let meta = rfstore::store::worker::build_encryption_meta(
+        keyspace_id,
+        file_id,
+        &encryption_cfg,
+        encryption_key_manager.get_runtime(),
+    )
+    .await
+    .map_err(|e| DeriveError::Internal(format!("failed to build encryption meta: {:#}", e)))?;
 
     let data_key_id = meta.get_current().get_data_key_id();
 

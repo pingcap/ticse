@@ -2373,6 +2373,7 @@ impl PdClient for TestPdClient {
         &self,
         keyspace_id: u32,
         config: StdHashMap<String, Option<String>>,
+        preconditions: Option<StdHashMap<String, Option<String>>>,
     ) -> PdFuture<()> {
         let keyspace_exists = self.cluster.rl().get_keyspace_info(keyspace_id).is_some();
         if !keyspace_exists {
@@ -2385,11 +2386,56 @@ impl PdClient for TestPdClient {
             let mut guard = self.keyspace_config.write().unwrap();
             let keyspace_config = guard.entry(keyspace_id).or_default();
             let mut keyspace_encryption = self.keyspace_encryption.write().unwrap();
+
+            // Atomically check preconditions (server-side CAS) before applying.
+            if let Some(ref preconditions) = preconditions {
+                for (k, expected) in preconditions {
+                    let actual = keyspace_config.get(k);
+                    match expected {
+                        Some(v) => {
+                            let matched = if k == "encryption" {
+                                match (actual, serde_json::from_str::<serde_json::Value>(v)) {
+                                    (Some(raw), Ok(expected_val)) => {
+                                        match serde_json::from_str::<serde_json::Value>(raw) {
+                                            Ok(actual_val) => actual_val == expected_val,
+                                            Err(_) => false,
+                                        }
+                                    }
+                                    _ => false,
+                                }
+                            } else {
+                                actual == Some(v)
+                            };
+                            if !matched {
+                                return Box::pin(err(Error::Other(
+                                    format!(
+                                        "keyspace config precondition failed: key={}, expected=Some({}), actual={:?}",
+                                        k, v, actual
+                                    )
+                                    .into(),
+                                )));
+                            }
+                        }
+                        None => {
+                            if actual.is_some() {
+                                return Box::pin(err(Error::Other(
+                                    format!(
+                                        "keyspace config precondition failed: key={}, expected=None, actual={:?}",
+                                        k, actual
+                                    )
+                                    .into(),
+                                )));
+                            }
+                        }
+                    }
+                }
+            }
+
             for (key, value) in config {
                 match value {
                     Some(value) => {
                         if key == "encryption" {
-                            let cfg = serde_json::from_str::<KeyspaceEncryptionConfig>(&value)
+                            let cfg = KeyspaceEncryptionConfig::from_pd_config_value(&value)
                                 .map_err(|e| {
                                     Error::Other(format!("parse keyspace encryption: {}", e).into())
                                 });

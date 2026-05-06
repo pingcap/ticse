@@ -25,7 +25,7 @@ use futures::{
     stream::StreamExt,
 };
 use grpcio::{ClientSStreamReceiver, EnvBuilder, Environment, WriteFlags};
-use http::Method;
+use http::{Method, StatusCode};
 use kvproto::{
     keyspacepb,
     keyspacepb_grpc::KeyspaceClient,
@@ -1485,8 +1485,17 @@ impl PdClient for RpcClient {
         check_resp_header(resp.get_header())?;
         if let Some(keyspace_meta) = resp.get_keyspaces().first() {
             if let Some(encryption_cfg) = keyspace_meta.get_config().get("encryption") {
-                let cfg: KeyspaceEncryptionConfig =
-                    serde_json::from_str(encryption_cfg).unwrap_or_default();
+                let cfg = KeyspaceEncryptionConfig::from_pd_config_value(encryption_cfg).map_err(
+                    |err| {
+                        Error::Other(
+                            format!(
+                                "invalid PD keyspace encryption config JSON for keyspace {}: {}",
+                                keyspace_id, err
+                            )
+                            .into(),
+                        )
+                    },
+                )?;
                 info!("got keyspace {} encryption config {:?}", keyspace_id, cfg);
                 return Ok(cfg);
             }
@@ -1534,6 +1543,7 @@ impl PdClient for RpcClient {
         &self,
         keyspace_id: u32,
         config: HashMap<String, Option<String>>,
+        preconditions: Option<HashMap<String, Option<String>>>,
     ) -> PdFuture<()> {
         let meta = match self.get_all_keyspaces(Some(keyspace_id), Some(1)) {
             Ok(mut metas) => match metas.pop() {
@@ -1573,16 +1583,43 @@ impl PdClient for RpcClient {
         Box::pin(async move {
             let client = RestfulClient::new("pd_keyspace_config", endpoints, security_mgr)
                 .map_err(Error::Other)?;
-            let body = serde_json::to_vec(&serde_json::json!({ "config": config }))
-                .map_err(|e| Error::Other(Box::new(e)))?;
-            let _ = client
-                .request(
+            let mut body_map = serde_json::Map::new();
+            body_map.insert(
+                "config".into(),
+                serde_json::to_value(&config).map_err(|e| Error::Other(Box::new(e)))?,
+            );
+            if let Some(ref preconditions) = preconditions {
+                if !preconditions.is_empty() {
+                    body_map.insert(
+                        "preconditions".into(),
+                        serde_json::to_value(preconditions)
+                            .map_err(|e| Error::Other(Box::new(e)))?,
+                    );
+                }
+            }
+            let body = serde_json::to_vec(&body_map).map_err(|e| Error::Other(Box::new(e)))?;
+            let (status, resp_body) = client
+                .request_with_status(
                     format!("pd/api/v2/keyspaces/{}/config", name),
                     Method::PATCH,
                     Some(Bytes::from(body)),
                 )
                 .await
                 .map_err(Error::Other)?;
+            if status == StatusCode::CONFLICT {
+                return Err(Error::Other(box_err!(
+                    "keyspace config precondition failed: {}",
+                    String::from_utf8_lossy(&resp_body)
+                )));
+            }
+            if !status.is_success() {
+                return Err(Error::Other(box_err!(
+                    "patch keyspace {} config failed: status={}, body={}",
+                    name,
+                    status,
+                    String::from_utf8_lossy(&resp_body)
+                )));
+            }
             Ok(())
         })
     }

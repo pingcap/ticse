@@ -1548,6 +1548,23 @@ impl FileMeta {
         self.file_type == FileType::Sst && self.level == 0 && self.l0_size > 0
     }
 
+    /// Size usable as a `Dfs::read_file_with_size_hint` argument. Returns
+    /// `None` for file types whose size is not carried in meta (Schema /
+    /// VectorIndex / EncryptionDict); callers should fall back to
+    /// `read_file` in that case. L1+ SST / Columnar / Blob:
+    /// `table_meta_off` is the body length, which undercounts the meta
+    /// section + footer by a few KB — acceptable against a GB-scale memory
+    /// limit budget.
+    pub fn size_hint_for_download(&self) -> Option<u64> {
+        if self.is_l0_sst_with_size() {
+            Some(self.l0_size as u64)
+        } else if self.table_meta_off > 0 {
+            Some(self.table_meta_off as u64)
+        } else {
+            None
+        }
+    }
+
     pub fn from_l0_table(table: &kvenginepb::L0Create) -> Self {
         Self::new(
             -1,

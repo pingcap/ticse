@@ -43,6 +43,7 @@ use tikv_util::{
     metrics::{dump, dump_to},
     quota_limiter::QuotaLimiter,
     time::Instant,
+    warn,
 };
 use tokio::io::{AsyncRead, AsyncWrite};
 
@@ -179,6 +180,8 @@ where
                         }
                         #[cfg(debug_assertions)]
                         "/debug/sleep" => handle_sleep(ctx).await,
+                        #[cfg(debug_assertions)]
+                        "/debug/load-data-sleep" => handle_load_data_sleep(ctx).await,
                         native_br::BACKUPS_API_PATH => {
                             native_br::handle_backup(ctx.br_manager.clone(), req).await
                         }
@@ -347,6 +350,19 @@ async fn handle_sleep(_ctx: Arc<Context>) -> hyper::Result<hyper::Response<hyper
     std::thread::sleep(Duration::from_secs(5));
     info!("sleep done");
     http_response!(http::StatusCode::OK, "OK")
+}
+
+#[cfg(debug_assertions)]
+async fn handle_load_data_sleep(ctx: Arc<Context>) -> hyper::Result<hyper::Response<hyper::Body>> {
+    let load_data_manager = ctx.load_manager.clone();
+    spawn_and_await(ctx.thread_pool.clone(), async move {
+        info!("sleep for 5 seconds on load-data worker runtime");
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        drop(load_data_manager);
+        info!("load-data worker runtime sleep done");
+        http_response!(http::StatusCode::OK, "OK")
+    })
+    .await
 }
 
 /// Ref: https://docs.pingcap.com/tidb/stable/tidb-configuration-file/#copr-req-timeout-new-in-v750
@@ -533,6 +549,19 @@ async fn handle_remote_coprocessor_internal(
     .await;
     drop(mem_limiter_guard);
     if let Err(err) = result {
+        // CacheFs memory quota wait timeouts surface as `Error::Other(String)`
+        // after passing through the coprocessor / iterator layers. Return HTTP
+        // 503 so TiKV's remote_dispatcher maps it to RemoteServiceUnavailable
+        // and retries with backoff. This is an expected fast-fail path, so log
+        // at warn level.
+        if is_cachefs_memory_quota_err(&err) {
+            warn!("remote coprocessor hit cachefs memory quota limit"; "tag" => tag, "err" => ?err);
+            let body = hyper::Body::from(format!("{}", err));
+            return Ok(hyper::Response::builder()
+                .status(StatusCode::SERVICE_UNAVAILABLE)
+                .body(body)
+                .unwrap());
+        }
         error!("{} remote coprocessor failed, error {:?}", tag, err);
         if accept_pb {
             let cop_resp = tikv::coprocessor::make_error_response(err);
@@ -601,6 +630,23 @@ async fn handle_remote_coprocessor_internal(
                 .unwrap())
         }
     }
+}
+
+// Detect CacheFs strict-memory-quota wait timeouts. These surface as
+// `Error::Other(String)` after passing through coprocessor / iterator layers,
+// so we match on the Display string. The string is deliberately unique
+// (component-prefixed) to avoid colliding with unrelated "memory" errors
+// elsewhere in the stack. If you change `dfs::Error::MemoryQuotaWaitTimeout`'s
+// Display, update the substring here.
+//
+// Note: per-task `kvengine::Error::MemoryLimitExceeded` (from `MemoryLimiter`)
+// is handled separately at `construct_snapshot` time via a typed `matches!`
+// check, not here.
+//
+// TODO: Replace string matching with a typed `MemoryQuotaExceeded` variant on
+// `coprocessor::Error`.
+fn is_cachefs_memory_quota_err<E: std::fmt::Display>(err: &E) -> bool {
+    format!("{}", err).contains("cachefs strict memory quota wait timeout")
 }
 
 fn get_dfs_remote_cache_addr(parts: &http::request::Parts) -> Option<&str> {

@@ -57,7 +57,7 @@ pub use server::get_cop_req_tag;
 use slog_global::{error, info, warn};
 use tikv_util::{
     config::{AbsoluteOrPercentSize, ReadableDuration, ReadableSize},
-    memory::MemoryLimiter,
+    memory::{MemoryLimiter, MemoryQuota},
     quota_limiter::QuotaLimiter,
     shutdown_runtimes,
     sys::{
@@ -66,8 +66,8 @@ use tikv_util::{
         SysQuota,
     },
     time::Instant,
+    AsyncSafeRuntime,
 };
-use tokio::runtime::Runtime;
 pub use txn_chunk::CreateTxnChunkResp;
 
 use crate::{
@@ -117,7 +117,7 @@ impl Future for ServerFuture {
 
 // Entry for `tikv_worker` binary.
 pub fn run_cloud_worker(config: Config, config_file_path: Option<PathBuf>, pd: Arc<dyn PdClient>) {
-    let thread_pool = Arc::new(
+    let thread_pool = Arc::new(AsyncSafeRuntime::new(
         tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .worker_threads(SysQuota::cpu_cores_quota() as usize)
@@ -125,17 +125,17 @@ pub fn run_cloud_worker(config: Config, config_file_path: Option<PathBuf>, pd: A
             .with_sys_hooks()
             .build()
             .unwrap(),
-    );
-    let hyper_runtime = Arc::new(
+    ));
+    let hyper_runtime = Arc::new(AsyncSafeRuntime::new(
         tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .thread_name("hyper-server")
             .build()
             .unwrap(),
-    );
+    ));
     let encryption_key_manager = Arc::new(cloud_encryption::EncryptionKeyManager::new());
     let running_ctl = RunningController::default();
-    let (server, _) = start_server(
+    let (server, ctx) = start_server(
         config,
         config_file_path,
         thread_pool.clone(),
@@ -159,6 +159,18 @@ pub fn run_cloud_worker(config: Config, config_file_path: Option<PathBuf>, pd: A
             _ = close_rx => {}
         }
     });
+    // Keep one synchronous owner of `Context` until the Hyper server future has
+    // fully exited. `Context` owns managers that in turn own Tokio runtimes.
+    // `shutdown_runtimes!` only closes the top-level worker runtimes if their
+    // `Arc` ownership has already become unique; it cannot prevent a later
+    // async-held `Arc<Context>` from becoming the last owner of a nested
+    // runtime. If that happened on a Hyper task, Tokio would panic with
+    // "Cannot drop a runtime in a context where blocking is not allowed".
+    // Drop `ctx` here, on the caller thread, before shutting down the top-level
+    // worker runtimes.
+    drop(running_ctl);
+    stop_services(&ctx);
+    drop(ctx);
     // Final shutdown sequence for all background tasks (centralized macro)
     shutdown_runtimes!(hyper_runtime, thread_pool);
 }
@@ -168,8 +180,8 @@ pub fn run_cloud_worker(config: Config, config_file_path: Option<PathBuf>, pd: A
 fn start_server(
     config: Config,
     config_file_path: Option<PathBuf>,
-    thread_pool: Arc<Runtime>,
-    hyper_runtime: Arc<Runtime>,
+    thread_pool: Arc<AsyncSafeRuntime>,
+    hyper_runtime: Arc<AsyncSafeRuntime>,
     pd: Arc<dyn PdClient>,
     running_ctl: &RunningController,
     encryption_key_manager: Arc<cloud_encryption::EncryptionKeyManager>,
@@ -190,9 +202,20 @@ fn start_server(
 
     // CacheFs is only used for remote coprocessor.
     let cache_fs = {
-        Arc::new(kvengine::dfs::CacheFs::new(
-            config.cop_cache_size.0,
+        let cache_size = config.cop_cache_size.as_memory_size();
+        let strict_memory_quota = config.cop_cache_strict_memory_quota.as_memory_size();
+        let quota = Arc::new(MemoryQuota::new(strict_memory_quota as usize));
+        let quota_wait_timeout = config.cop_cache_memory_quota_wait_timeout.0;
+        info!("cop-worker cachefs memory quota";
+            "cache_size" => cache_size,
+            "strict_memory_quota" => strict_memory_quota,
+            "quota_wait_timeout" => ?quota_wait_timeout,
+        );
+        Arc::new(kvengine::dfs::CacheFs::new_with_quota(
+            cache_size,
             s3fs.clone(),
+            Some(quota),
+            quota_wait_timeout,
         ))
     };
 
@@ -268,7 +291,7 @@ fn start_server(
         native_br_data_dir,
         config.clone(),
     ));
-    spawn_br_background_worker(br_manager.clone(), config_file_path);
+    spawn_br_background_worker(br_manager.clone(), config_file_path, running_ctl.handle());
 
     let txn_chunk_handler = Arc::new(TxnChunkHandler::new(config.txn_chunk_target_block_entries));
 
@@ -404,17 +427,21 @@ fn start_server(
             .unwrap()
             .to_string();
         let duration = config.update_interval.0;
+        // Keep the detached register thread under the worker running state so
+        // shutdown can stop it promptly instead of letting it outlive the
+        // synchronous shutdown path with its captured DFS state.
+        let running = running_ctl.handle();
         std::thread::Builder::new()
             .name("upd-remote-compact-worker".into())
             .spawn_wrapper(move || {
-                loop {
+                while running.get() {
                     register_compactor_to_all_stores(
                         pd.clone(),
                         s3fs.clone(),
                         remote_compact_url.clone(),
                         security_mgr.clone(),
                     );
-                    std::thread::sleep(duration);
+                    sleep_with_running(&running, duration);
                 }
             })
             .unwrap();
@@ -446,6 +473,22 @@ fn start_server(
     }
 
     (ServerFuture::new(server, cop_server_opt), ctx)
+}
+
+fn stop_services(ctx: &Arc<server::Context>) {
+    if let Some(rep_scheduler) = &ctx.replication_scheduler {
+        rep_scheduler.schedule(CdcMsg::Stop);
+    }
+}
+
+fn sleep_with_running(running: &Running, duration: Duration) {
+    let mut remaining = duration;
+    let tick = Duration::from_secs(1);
+    while running.get() && !remaining.is_zero() {
+        let sleep_dur = remaining.min(tick);
+        std::thread::sleep(sleep_dur);
+        remaining = remaining.saturating_sub(sleep_dur);
+    }
 }
 
 fn apply_redact_info_log(security: &SecurityConfig) {
@@ -523,8 +566,8 @@ fn run_local_gc(config: &Config, ia_ctx: &IaCtx, running: Running) {
 pub struct CloudWorker {
     config: Config,
     config_file_path: Option<PathBuf>,
-    thread_pool: Arc<Runtime>,
-    hyper_runtime: Arc<Runtime>,
+    thread_pool: Arc<AsyncSafeRuntime>,
+    hyper_runtime: Arc<AsyncSafeRuntime>,
     pd: Arc<dyn PdClient>,
 
     svc_handle: Option<thread::JoinHandle<()>>,
@@ -541,7 +584,7 @@ impl CloudWorker {
         threads_cnt: usize,
         pd: Arc<dyn PdClient>,
     ) -> Self {
-        let thread_pool = Arc::new(
+        let thread_pool = Arc::new(AsyncSafeRuntime::new(
             tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .worker_threads(threads_cnt)
@@ -549,14 +592,14 @@ impl CloudWorker {
                 .with_sys_hooks()
                 .build()
                 .unwrap(),
-        );
-        let hyper_runtime = Arc::new(
+        ));
+        let hyper_runtime = Arc::new(AsyncSafeRuntime::new(
             tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .thread_name("hyper-server")
                 .build()
                 .unwrap(),
-        );
+        ));
         let encryption_key_manager = Arc::new(cloud_encryption::EncryptionKeyManager::new());
         CloudWorker {
             config,
@@ -612,33 +655,46 @@ impl CloudWorker {
     }
 
     pub fn shutdown(mut self) {
-        if let Some(ctx) = self.ctx.take() {
-            if let Some(rep_scheduler) = &ctx.replication_scheduler {
-                rep_scheduler.schedule(CdcMsg::Stop);
-            }
-        }
+        self.running_ctl.stop();
         if let Some(handle) = self.svc_handle.take() {
             self.notify.notify_waiters();
             handle.join().unwrap();
         }
+        // Keep one synchronous owner of `Context` until the Hyper service
+        // thread has fully exited. `Context` owns managers such as
+        // `EncryptionKeyManager`, `LoadDataManager`, and `NativeBrManager`,
+        // which in turn own Tokio runtimes. `shutdown_runtimes!` only handles
+        // the top-level runtimes when their `Arc`s are unique; it does not fix
+        // a later async-held `Arc<Context>` becoming the last owner of a nested
+        // runtime. Drop `ctx` here so the final release happens on this
+        // synchronous shutdown path rather than inside a Hyper task.
+        let ctx = self.ctx.take();
+        if let Some(ctx) = ctx.as_ref() {
+            stop_services(ctx);
+        }
+        drop(ctx);
         // Final shutdown sequence for all background tasks (centralized macro)
         shutdown_runtimes!(self.hyper_runtime, self.thread_pool);
     }
 }
 
-fn spawn_br_background_worker(br_manager: Arc<NativeBrManager>, path: Option<PathBuf>) {
+fn spawn_br_background_worker(
+    br_manager: Arc<NativeBrManager>,
+    path: Option<PathBuf>,
+    running: Running,
+) {
     std::thread::Builder::new()
         .name("br-bg-worker".into())
         .spawn_wrapper(move || {
             info!("start br background worker");
-            loop {
+            while running.get() {
                 if let Some(path) = path.as_ref() {
                     update_native_br_config(br_manager.clone(), path.as_path());
                 }
 
                 br_manager.cleanup_expired_restores();
 
-                std::thread::sleep(BACKGROUND_WORKER_INTERVAL);
+                sleep_with_running(&running, BACKGROUND_WORKER_INTERVAL);
             }
         })
         .unwrap();
@@ -656,7 +712,7 @@ fn update_native_br_config(br_manager: Arc<NativeBrManager>, path: &Path) {
 
 fn get_rg_config_from_pd(
     pd_client: &Arc<dyn PdClient>,
-    runtime: &Arc<tokio::runtime::Runtime>,
+    runtime: &tokio::runtime::Runtime,
 ) -> Result<ResourceGroupConfig, error::Error> {
     let configs =
         runtime.block_on(pd_client.load_global_config_by_path(RG_CONFIG_PATH.to_string()))?;
@@ -673,7 +729,7 @@ fn get_rg_config_from_pd(
 fn init_load_data_config(
     config: &Config,
     pd_client: &Arc<dyn PdClient>,
-    runtime: &Arc<tokio::runtime::Runtime>,
+    runtime: &tokio::runtime::Runtime,
 ) -> LoadDataConfig {
     let mut load_data_config = LoadDataConfig::default();
     load_data_config.enable_checkpoint = config.enable_load_data_check_point;
@@ -803,7 +859,44 @@ pub struct Config {
     pub data_dir: String,
     pub register: bool,
     pub cop_addr: String,
-    pub cop_cache_size: ReadableSize,
+    /// Working-set size of the cop-worker file cache (CacheFs). Drives the
+    /// moka weight cap; moka starts evicting entries once total entry weight
+    /// exceeds this value. Accepts an absolute size (e.g. "8GiB") or a
+    /// percentage of total pod memory (e.g. "50%").
+    pub cop_cache_size: AbsoluteOrPercentSize,
+    /// Hard upper bound on total CacheFs-owned memory, including cached
+    /// entries, bytes evicted from the cache but still referenced by in-flight
+    /// cop tasks, and entries rejected from the cache due to LFU weight limit.
+    /// When this budget is reached, new downloads wait with backoff; if the
+    /// wait budget is exhausted, the request fails with HTTP 503 so TiKV
+    /// retries elsewhere. Must be >= `cop_cache_size`. Accepts "10GiB" or
+    /// "65%".
+    ///
+    /// Coverage: the quota only tracks reads whose caller provides a size
+    /// hint (SST downloads on the cop-worker path). Reads without a size
+    /// hint (Schema / VectorIndex / EncryptionDict) bypass the quota and
+    /// are counted by `kv_engine_cachefs_quota_nohint_fallback_total`.
+    /// These file types are expected to stay low-volume; sustained growth
+    /// on that counter means they now contribute meaningful bytes and the
+    /// quota no longer fully bounds total CacheFs memory.
+    pub cop_cache_strict_memory_quota: AbsoluteOrPercentSize,
+    /// Max time a CacheFs download waits for the strict memory quota to free
+    /// before failing the request with HTTP 503 so TiKV retries elsewhere.
+    /// Default 2 s is chosen as ~1–2 memory-quota turnover windows (typical
+    /// cop task holds a `Bytes` for 100 ms–several seconds): short enough to
+    /// shed load fast under sustained pressure, long enough to ride through
+    /// momentary spikes.
+    ///
+    /// The wait is per file, but `shard.rs::prepare_file` runs all files of
+    /// one cop task concurrently via `runtime.spawn`. So the per-task added
+    /// latency is `max` across files (~2 s), not `sum` (~N × 2 s). Tokio
+    /// scheduling overhead is sub-millisecond and well below 2 s, so total
+    /// added latency is on the order of a few seconds — far below the 60 s
+    /// cop deadline.
+    ///
+    /// If production metrics show `kv_engine_cachefs_quota_wait_timeout`
+    /// fires too often, raise this.
+    pub cop_cache_memory_quota_wait_timeout: ReadableDuration,
     pub cop_block_cache_size: ReadableSize,
     pub cop_block_cache_type: BlockCacheType,
     // Used to calculate block cache capacity of items. Should be the same as tikv-server.
@@ -867,13 +960,12 @@ impl Default for Config {
             native_br: NativeBrConfig::default(),
             cop_addr: String::from("0.0.0.0:9500"),
             // CacheFs is the only large resident memory consumer on cop worker.
-            // Default to 50% system memory since there is no disk I/O (no page
-            // cache needed), leaving the rest for runtime and safety margin.
-            // Note: moka cache can temporarily exceed this limit because
-            // evicted entries may still be referenced (held by Arc) until
-            // in-flight requests finish. The 50% headroom covers this
-            // overshoot plus tokio/gRPC runtime overhead.
-            cop_cache_size: ReadableSize(SysQuota::memory_limit_in_bytes() / 2),
+            // Default: cache-size 50% of pod memory (moka weight cap),
+            // strict-memory-quota 65% of pod memory (hard RSS budget including
+            // evicted-but-held bytes). Remaining 35% for gRPC, jemalloc, runtime.
+            cop_cache_size: AbsoluteOrPercentSize::Percent(50.0),
+            cop_cache_strict_memory_quota: AbsoluteOrPercentSize::Percent(65.0),
+            cop_cache_memory_quota_wait_timeout: ReadableDuration::secs(2),
             cop_block_cache_size: ReadableSize::default(),
             cop_block_cache_type: BlockCacheType::Moka,
             cop_block_size: ReadableSize::kb(32),
@@ -938,11 +1030,25 @@ impl Config {
         }
     }
 
-    pub fn validate(&self) -> Result<(), Box<dyn std::error::Error>> {
+    pub fn validate(&mut self) -> Result<(), Box<dyn std::error::Error>> {
         self.coprocessor_limiter.validate()?;
         self.compaction_limiter.validate()?;
         self.write_sst_limiter.validate()?;
         self.native_br.validate()?;
+        let cache_size = self.cop_cache_size.as_memory_size();
+        let strict_memory_quota = self.cop_cache_strict_memory_quota.as_memory_size();
+        if strict_memory_quota < cache_size {
+            // Raise to cop-cache-size and warn instead of rejecting startup.
+            // This keeps upgrades safe when the existing cop-cache-size is
+            // above the new cop-cache-strict-memory-quota default (65%).
+            warn!(
+                "cop-cache-strict-memory-quota ({}) < cop-cache-size ({}); \
+                 raising strict limit to match cache size. \
+                 Set cop-cache-strict-memory-quota explicitly to silence this.",
+                strict_memory_quota, cache_size
+            );
+            self.cop_cache_strict_memory_quota = self.cop_cache_size;
+        }
         Ok(())
     }
 
@@ -986,13 +1092,63 @@ mod tests {
     fn test_cop_cache_size_default() {
         let cfg = Config::default();
         let total_mem = SysQuota::memory_limit_in_bytes();
-        assert_eq!(cfg.cop_cache_size, ReadableSize(total_mem / 2));
+        assert_eq!(cfg.cop_cache_size.as_memory_size(), total_mem / 2);
+        assert_eq!(
+            cfg.cop_cache_strict_memory_quota.as_memory_size(),
+            (total_mem as f64 * 0.65) as u64
+        );
     }
 
     #[test]
     fn test_cop_cache_size_override() {
         let toml = r#"cop-cache-size = "1GiB""#;
         let cfg: Config = toml::from_str(toml).unwrap();
-        assert_eq!(cfg.cop_cache_size, ReadableSize::gb(1));
+        assert_eq!(cfg.cop_cache_size.as_memory_size(), ReadableSize::gb(1).0);
+    }
+
+    #[test]
+    fn test_cop_cache_strict_memory_quota_override() {
+        let toml = r#"
+            cop-cache-size = "8GiB"
+            cop-cache-strict-memory-quota = "10GiB"
+        "#;
+        let mut cfg: Config = toml::from_str(toml).unwrap();
+        assert_eq!(cfg.cop_cache_size.as_memory_size(), ReadableSize::gb(8).0);
+        assert_eq!(
+            cfg.cop_cache_strict_memory_quota.as_memory_size(),
+            ReadableSize::gb(10).0
+        );
+        cfg.validate().unwrap();
+    }
+
+    #[test]
+    fn test_cop_cache_strict_memory_quota_below_cache_size_clamped() {
+        // Upgrade-safety: a legacy config with a large cop-cache-size and a
+        // missing (or too small) cop-cache-strict-memory-quota must start,
+        // with the strict limit auto-raised to cop-cache-size.
+        let toml = r#"
+            cop-cache-size = "10GiB"
+            cop-cache-strict-memory-quota = "8GiB"
+        "#;
+        let mut cfg: Config = toml::from_str(toml).unwrap();
+        cfg.validate().unwrap();
+        assert_eq!(
+            cfg.cop_cache_strict_memory_quota.as_memory_size(),
+            ReadableSize::gb(10).0,
+        );
+    }
+
+    #[test]
+    fn test_cop_cache_size_backward_compat() {
+        // Legacy config without cop-cache-strict-memory-quota — serde(default)
+        // fills in 65%. If cop-cache-size is above 65%, validate() clamps the
+        // strict limit up to cop-cache-size so upgrade does not fail.
+        let toml = r#"cop-cache-size = "80%""#;
+        let mut cfg: Config = toml::from_str(toml).unwrap();
+        cfg.validate().unwrap();
+        assert_eq!(
+            cfg.cop_cache_strict_memory_quota.as_memory_size(),
+            cfg.cop_cache_size.as_memory_size(),
+        );
     }
 }

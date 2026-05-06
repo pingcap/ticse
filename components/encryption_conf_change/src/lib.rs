@@ -3,7 +3,7 @@
 mod metrics;
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     error::Error as StdError,
     fmt,
     sync::{
@@ -349,18 +349,6 @@ impl EncryptionConfChangeManager {
         let meta = self.load_keyspace_meta_from_pd(keyspace_id)?;
         let config = meta.get_config();
 
-        if let Some(invalid_key) = config.keys().find(|k| {
-            k.starts_with("encryption_meta_")
-                && k.as_str() != KEYSPACE_CONFIG_ENCRYPTION_META_CURRENT_FILE_ID
-                && k.as_str() != KEYSPACE_CONFIG_ENCRYPTION_META_NEXT_FILE_ID
-                && k.as_str() != KEYSPACE_CONFIG_ENCRYPTION_META_JOB_OWNER_STORE_ID
-        }) {
-            return Err(EncryptionConfChangeError::failed(format!(
-                "invalid legacy key in PD keyspace config: {}",
-                invalid_key
-            )));
-        }
-
         let current_file_id =
             parse_keyspace_config_u64(config, KEYSPACE_CONFIG_ENCRYPTION_META_CURRENT_FILE_ID)?
                 .unwrap_or(0);
@@ -372,9 +360,17 @@ impl EncryptionConfChangeManager {
             next_file_id,
         })?;
 
-        let encryption_config = config
-            .get(KEYSPACE_CONFIG_ENCRYPTION)
-            .and_then(|s| serde_json::from_str::<KeyspaceEncryptionConfig>(s).ok());
+        let encryption_config = match config.get(KEYSPACE_CONFIG_ENCRYPTION) {
+            None => None,
+            Some(value) => Some(
+                KeyspaceEncryptionConfig::from_pd_config_value(value).map_err(|err| {
+                    EncryptionConfChangeError::failed(format!(
+                        "invalid PD keyspace encryption config JSON for keyspace {}: {}",
+                        keyspace_id, err
+                    ))
+                })?,
+            ),
+        };
 
         let encryption_meta_job_owner_store_id =
             parse_keyspace_config_u64(config, KEYSPACE_CONFIG_ENCRYPTION_META_JOB_OWNER_STORE_ID)?
@@ -628,16 +624,12 @@ impl EncryptionConfChangeManager {
             vendor,
             region,
             endpoint,
+            encryption_context,
         } = mode
         {
-            let encryption_cfg = KeyspaceEncryptionConfig {
-                enabled: true,
-                cmek_id: Some(cmek_id.to_owned()),
-                vendor: Some(vendor.to_owned()),
-                region: region.clone(),
-                endpoint: endpoint.clone(),
-            };
-            let encryption_json = serde_json::to_string(&encryption_cfg).map_err(|e| {
+            let encryption_cfg =
+                build_enable_cmek_config(cmek_id, vendor, region, endpoint, encryption_context);
+            let encryption_json = encryption_cfg.to_pd_config_value().map_err(|e| {
                 EncryptionConfChangeError::failed(format!(
                     "failed to serialize encryption config: {}",
                     e
@@ -665,23 +657,55 @@ impl EncryptionConfChangeManager {
         req: GenMetaRequest,
     ) -> Result<GenMetaResult, EncryptionConfChangeError> {
         // Orchestrates a gen-meta operation:
-        // 1) precheck PD state (no pending `next_file_id`, etc)
-        // 2) resolve a target TiKV store to generate meta on (anchor region leader)
-        // 3) request gen-meta from that store's status endpoint
-        // 4) update PD keyspace config (file IDs, owner store id, and optional
-        //    encryption config)
+        // 1) treat as a no-op if EnableCmek matches the CMEK config in PD
+        // 2) reject if PD has a pending `next_file_id` from a previous run
+        // 3) ask the anchor region's leader store to gen-meta
+        // 4) persist the result into PD keyspace config
         let GenMetaRequest { keyspace_id, mode } = req;
 
-        let (pd_client, security_mgr, http_client) = self.build_pd_http_client()?;
         let status = self.load_keyspace_encryption_status_from_pd(keyspace_id)?;
         let pd_before = status.meta_state;
+
+        if let EncryptionMetaGenMode::EnableCmek {
+            cmek_id,
+            vendor,
+            region,
+            endpoint,
+            encryption_context,
+        } = &mode
+        {
+            if let Some(current_cfg) = status.encryption_config.as_ref() {
+                let requested_cfg =
+                    build_enable_cmek_config(cmek_id, vendor, region, endpoint, encryption_context);
+                if cmek_configs_match(current_cfg, &requested_cfg) {
+                    let file_id = if pd_before.next_file_id != 0 {
+                        pd_before.next_file_id
+                    } else {
+                        pd_before.current_file_id
+                    };
+                    return Ok(GenMetaResult {
+                        keyspace_id,
+                        pd_before,
+                        pd_after: pd_before,
+                        owner_store_id: status.encryption_meta_job_owner_store_id,
+                        gen_meta: EncryptionMetaGenResponse {
+                            file_id,
+                            new_data_key_generated: Some(pd_before.next_file_id != 0),
+                        },
+                        pd_updated: false,
+                    });
+                }
+            }
+        }
+
         if pd_before.next_file_id != 0 {
             return Err(EncryptionConfChangeError::failed(format!(
-                "keyspace {} already has a pending conf change: current_file_id={}, next_file_id={}",
-                keyspace_id, pd_before.current_file_id, pd_before.next_file_id
+                "keyspace {} already has pending next_file_id={}; finish or cancel the in-progress rollout before issuing another gen-meta",
+                keyspace_id, pd_before.next_file_id
             )));
         }
 
+        let (pd_client, security_mgr, http_client) = self.build_pd_http_client()?;
         let first_region = self
             .resolve_first_region_of_keyspace(pd_client.as_ref(), keyspace_id)
             .await?;
@@ -723,18 +747,17 @@ impl EncryptionConfChangeManager {
         target: PdEncryptionMetaState,
         extra_config: HashMap<String, Option<String>>,
     ) -> Result<PdEncryptionMetaState, EncryptionConfChangeError> {
-        // Updating PD keyspace config is not an atomic transaction, so we implement a
-        // best-effort compare-and-verify flow:
-        // 1) verify current PD state matches `expected`
-        // 2) patch config with `target` + `extra_config` (where `None` means clearing a
-        //    key)
-        // 3) reload and verify PD state matches `target`
+        // Patch PD keyspace config with server-side compare-and-swap semantics:
+        // 1) verify current PD state matches `expected`.
+        // 2) build `preconditions` pinned to PD's current raw values so the patch is
+        //    applied atomically only if PD state has not changed in between.
+        // 3) reload and verify PD state matches `target` as a defensive check (covers
+        //    older PD versions that ignore `preconditions`).
         let expected = validate_ids(expected)?;
         let target = validate_ids(target)?;
 
-        let current = self
-            .load_keyspace_encryption_status_from_pd(keyspace_id)?
-            .meta_state;
+        let meta = self.load_keyspace_meta_from_pd(keyspace_id)?;
+        let current = parse_pd_meta_state(meta.get_config())?;
         if current != expected {
             return Err(EncryptionConfChangeError::failed(format!(
                 "PD encryption meta file ID state changed concurrently: expected current_file_id={}, next_file_id={}, actual current_file_id={}, next_file_id={}",
@@ -744,13 +767,14 @@ impl EncryptionConfChangeManager {
                 current.next_file_id
             )));
         }
+        let preconditions = build_ids_preconditions(meta.get_config());
 
         let mut config = build_ids_config(target);
         config.extend(extra_config);
 
         self.inner
             .pd_client
-            .patch_keyspace_config(keyspace_id, config)
+            .patch_keyspace_config(keyspace_id, config, Some(preconditions))
             .await
             .map_err(|e| {
                 EncryptionConfChangeError::failed(format!("patch_keyspace_config failed: {}", e))
@@ -1233,16 +1257,22 @@ impl EncryptionConfChangeManager {
             return Err(EncryptionConfChangeError::Canceled);
         }
 
-        let final_check = self.load_keyspace_encryption_status_from_pd(keyspace_id)?;
-        if final_check.meta_state != meta_state {
+        let meta = self.load_keyspace_meta_from_pd(keyspace_id)?;
+        let current = parse_pd_meta_state(meta.get_config())?;
+        let expected = PdEncryptionMetaState {
+            current_file_id,
+            next_file_id,
+        };
+        if current != expected {
             return Err(EncryptionConfChangeError::failed(format!(
                 "PD keyspace config changed concurrently before finalize: expected current_file_id={}, next_file_id={}, actual current_file_id={}, next_file_id={}",
-                meta_state.current_file_id,
-                meta_state.next_file_id,
-                final_check.meta_state.current_file_id,
-                final_check.meta_state.next_file_id
+                expected.current_file_id,
+                expected.next_file_id,
+                current.current_file_id,
+                current.next_file_id
             )));
         }
+        let preconditions = build_ids_preconditions(meta.get_config());
 
         let mut config = HashMap::new();
         config.insert(
@@ -1259,7 +1289,7 @@ impl EncryptionConfChangeManager {
         );
 
         pd_client
-            .patch_keyspace_config(keyspace_id, config)
+            .patch_keyspace_config(keyspace_id, config, Some(preconditions))
             .await
             .map_err(|e| {
                 EncryptionConfChangeError::failed(format!("patch_keyspace_config failed: {}", e))
@@ -1351,6 +1381,31 @@ fn validate_ids(
     Ok(state)
 }
 
+fn build_enable_cmek_config(
+    cmek_id: &str,
+    vendor: &str,
+    region: &Option<String>,
+    endpoint: &Option<String>,
+    encryption_context: &BTreeMap<String, String>,
+) -> KeyspaceEncryptionConfig {
+    KeyspaceEncryptionConfig::enabled(
+        Some(cmek_id.to_owned()),
+        Some(vendor.to_owned()),
+        region.clone(),
+        endpoint.clone(),
+        encryption_context.clone(),
+    )
+}
+
+fn cmek_configs_match(lhs: &KeyspaceEncryptionConfig, rhs: &KeyspaceEncryptionConfig) -> bool {
+    lhs.enabled == rhs.enabled
+        && lhs.cmek_id == rhs.cmek_id
+        && lhs.vendor == rhs.vendor
+        && lhs.region == rhs.region
+        && lhs.endpoint == rhs.endpoint
+        && lhs.encryption_context == rhs.encryption_context
+}
+
 fn build_ids_config(state: PdEncryptionMetaState) -> HashMap<String, Option<String>> {
     let mut config = HashMap::new();
     config.insert(
@@ -1366,6 +1421,43 @@ fn build_ids_config(state: PdEncryptionMetaState) -> HashMap<String, Option<Stri
         },
     );
     config
+}
+
+/// Builds keyspace-config preconditions for a server-side CAS update by
+/// pinning the current raw values of the encryption meta ID keys observed in
+/// PD. Callers are responsible for verifying that those raw values match the
+/// expected state before submitting the patch.
+fn build_ids_preconditions(config: &HashMap<String, String>) -> HashMap<String, Option<String>> {
+    let mut preconditions = HashMap::new();
+    preconditions.insert(
+        KEYSPACE_CONFIG_ENCRYPTION_META_CURRENT_FILE_ID.to_owned(),
+        config
+            .get(KEYSPACE_CONFIG_ENCRYPTION_META_CURRENT_FILE_ID)
+            .cloned(),
+    );
+    preconditions.insert(
+        KEYSPACE_CONFIG_ENCRYPTION_META_NEXT_FILE_ID.to_owned(),
+        config
+            .get(KEYSPACE_CONFIG_ENCRYPTION_META_NEXT_FILE_ID)
+            .cloned(),
+    );
+    preconditions
+}
+
+/// Parses encryption meta ID state from the raw PD keyspace config map.
+fn parse_pd_meta_state(
+    config: &HashMap<String, String>,
+) -> Result<PdEncryptionMetaState, EncryptionConfChangeError> {
+    let current_file_id =
+        parse_keyspace_config_u64(config, KEYSPACE_CONFIG_ENCRYPTION_META_CURRENT_FILE_ID)?
+            .unwrap_or(0);
+    let next_file_id =
+        parse_keyspace_config_u64(config, KEYSPACE_CONFIG_ENCRYPTION_META_NEXT_FILE_ID)?
+            .unwrap_or(0);
+    Ok(PdEncryptionMetaState {
+        current_file_id,
+        next_file_id,
+    })
 }
 
 fn parse_keyspace_config_u64(
@@ -1430,13 +1522,14 @@ pub enum EncryptionMetaGenMode {
         region: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         endpoint: Option<String>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        encryption_context: BTreeMap<String, String>,
     },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct EncryptionMetaGenResponse {
     pub file_id: u64,
-    pub data_key_id: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub new_data_key_generated: Option<bool>,
 }
@@ -1723,6 +1816,8 @@ mod tests {
         keyspace_id: u32,
         current_file_id: u64,
         next_file_id: u64,
+        encryption_config: Option<KeyspaceEncryptionConfig>,
+        owner_store_id: Option<u64>,
     }
 
     impl GetSecurityManager for KeyspaceMetaPdClient {}
@@ -1744,6 +1839,18 @@ mod tests {
                 KEYSPACE_CONFIG_ENCRYPTION_META_NEXT_FILE_ID.to_owned(),
                 self.next_file_id.to_string(),
             );
+            if let Some(config) = self.encryption_config.as_ref() {
+                meta.mut_config().insert(
+                    KEYSPACE_CONFIG_ENCRYPTION.to_owned(),
+                    serde_json::to_string(config).unwrap(),
+                );
+            }
+            if let Some(owner_store_id) = self.owner_store_id {
+                meta.mut_config().insert(
+                    KEYSPACE_CONFIG_ENCRYPTION_META_JOB_OWNER_STORE_ID.to_owned(),
+                    owner_store_id.to_string(),
+                );
+            }
             Ok(vec![meta])
         }
     }
@@ -1819,6 +1926,131 @@ mod tests {
             }
             Err(e) => panic!("unexpected error: {}", e),
         }
+    }
+
+    #[test]
+    fn test_handle_gen_meta_rejects_pending_rotate() {
+        let rt = runtime();
+        rt.block_on(async {
+            let pd_client: Arc<dyn PdClient> = Arc::new(KeyspaceMetaPdClient {
+                keyspace_id: 9,
+                current_file_id: 100,
+                next_file_id: 200,
+                encryption_config: Some(KeyspaceEncryptionConfig {
+                    enabled: true,
+                    cmek_id: Some("cmek-a".to_owned()),
+                    vendor: Some("test".to_owned()),
+                    region: Some("us-west-2".to_owned()),
+                    endpoint: None,
+                    encryption_context: BTreeMap::new(),
+                }),
+                owner_store_id: Some(7),
+            });
+            let mgr = EncryptionConfChangeManager::new(pd_client, OwnerCheckMode::Disabled);
+
+            let err = mgr
+                .handle_gen_meta(GenMetaRequest {
+                    keyspace_id: 9,
+                    mode: EncryptionMetaGenMode::RotateDataKey {
+                        max_data_key_age: None,
+                    },
+                })
+                .await
+                .unwrap_err();
+
+            assert!(
+                err.to_string()
+                    .contains("already has pending next_file_id=200"),
+                "unexpected error: {}",
+                err
+            );
+        });
+    }
+
+    #[test]
+    fn test_handle_gen_meta_checks_pending_enable() {
+        let rt = runtime();
+        rt.block_on(async {
+            let pd_client: Arc<dyn PdClient> = Arc::new(KeyspaceMetaPdClient {
+                keyspace_id: 11,
+                current_file_id: 0,
+                next_file_id: 300,
+                encryption_config: Some(KeyspaceEncryptionConfig {
+                    enabled: true,
+                    cmek_id: Some("cmek-a".to_owned()),
+                    vendor: Some("test".to_owned()),
+                    region: Some("us-west-2".to_owned()),
+                    endpoint: Some("kms-endpoint".to_owned()),
+                    encryption_context: BTreeMap::new(),
+                }),
+                owner_store_id: Some(5),
+            });
+            let mgr = EncryptionConfChangeManager::new(pd_client, OwnerCheckMode::Disabled);
+
+            let result = mgr
+                .handle_gen_meta(GenMetaRequest {
+                    keyspace_id: 11,
+                    mode: EncryptionMetaGenMode::EnableCmek {
+                        cmek_id: "cmek-a".to_owned(),
+                        vendor: "test".to_owned(),
+                        region: Some("us-west-2".to_owned()),
+                        endpoint: Some("kms-endpoint".to_owned()),
+                        encryption_context: BTreeMap::new(),
+                    },
+                })
+                .await
+                .unwrap();
+
+            assert_eq!(
+                result.pd_before,
+                PdEncryptionMetaState {
+                    current_file_id: 0,
+                    next_file_id: 300,
+                }
+            );
+            assert_eq!(result.pd_after, result.pd_before);
+            assert_eq!(result.gen_meta.file_id, 300);
+            assert_eq!(result.gen_meta.new_data_key_generated, Some(true));
+            assert_eq!(result.owner_store_id, Some(5));
+            assert!(!result.pd_updated);
+
+            let pd_client: Arc<dyn PdClient> = Arc::new(KeyspaceMetaPdClient {
+                keyspace_id: 13,
+                current_file_id: 0,
+                next_file_id: 400,
+                encryption_config: Some(KeyspaceEncryptionConfig {
+                    enabled: true,
+                    cmek_id: Some("cmek-a".to_owned()),
+                    vendor: Some("test".to_owned()),
+                    region: Some("us-west-2".to_owned()),
+                    endpoint: None,
+                    encryption_context: BTreeMap::new(),
+                }),
+                owner_store_id: Some(8),
+            });
+            let mgr = EncryptionConfChangeManager::new(pd_client, OwnerCheckMode::Disabled);
+
+            let err = mgr
+                .handle_gen_meta(GenMetaRequest {
+                    keyspace_id: 13,
+                    mode: EncryptionMetaGenMode::EnableCmek {
+                        cmek_id: "cmek-b".to_owned(),
+                        vendor: "test".to_owned(),
+                        region: Some("us-west-2".to_owned()),
+                        endpoint: None,
+                        encryption_context: BTreeMap::new(),
+                    },
+                })
+                .await
+                .unwrap_err();
+
+            assert!(
+                err.to_string()
+                    .contains("already has pending next_file_id=400"),
+                "unexpected error: {}",
+                err
+            );
+        });
     }
 
     #[test]
@@ -1973,6 +2205,8 @@ mod tests {
                 keyspace_id: 7,
                 current_file_id: 100,
                 next_file_id: 200,
+                encryption_config: None,
+                owner_store_id: None,
             });
             let mgr = EncryptionConfChangeManager::new(pd_client, OwnerCheckMode::Disabled);
 

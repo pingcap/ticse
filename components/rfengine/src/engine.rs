@@ -180,8 +180,8 @@ pub struct RfEngineCore {
     /// Tracks the epoch ID that has been compacted.
     pub(crate) compacted_epoch: Arc<AtomicU32>,
 
-    /// Per-peer Rlog files, shared between RfEngineCore and CompactWorker.
-    /// Updated by the CompactWorker after compaction; read by RfEngineCore to
+    /// Per-peer Rlog files, shared between RfEngineCore and BgServiceWorker.
+    /// Updated by the BgServiceWorker after compaction; read by RfEngineCore to
     /// decide which raft entries to offload to disk. Uses `ArcSwap` for
     /// lock-free reads to avoid impacting RfEngineCore's write path.
     pub(crate) peer_rlog_files: Arc<ArcSwap<HashMap<u64, VecDeque<PeerFile>>>>,
@@ -219,6 +219,12 @@ impl RfEngineCore {
         if cfg.rlog_file_size.0 < MIN_RLOG_FILE_SIZE || cfg.rlog_file_size.0 > u32::MAX as u64 {
             return Err(Error::Other(
                 "invalid config: rlog_file_size must be between [16MB, 4GB]".to_owned(),
+            ));
+        }
+        if cfg.lightweight_backup && cfg.rlog_cache_size_threshold.0 == 0 {
+            return Err(Error::Other(
+                "invalid config: rlog_cache_size_threshold must be non-zero when lightweight_backup is enabled"
+                    .to_owned(),
             ));
         }
         let rlog_file_size = cfg.rlog_file_size.0 as u32;
@@ -344,7 +350,8 @@ impl RfEngineCore {
                 lightweight_backup_config,
                 dfs_worker_healthy,
                 compact_rate_limiter,
-                cfg.compact_wal_sync_concurrency,
+                cfg.compaction_concurrency,
+                cfg.compaction_batch_size,
                 rlog_file_size,
                 peer_rlog_files,
             );
@@ -1053,6 +1060,12 @@ impl RfEngineCore {
         let mut region_state = raft_serverpb::RegionLocalState::new();
         region_state.merge_from_bytes(&region_state_val).unwrap();
         Some(region_state)
+    }
+}
+
+impl Drop for RfEngineCore {
+    fn drop(&mut self) {
+        self.stop_worker(false);
     }
 }
 
@@ -1909,6 +1922,24 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn test_open_rejects_zero_rlog_cache_size_threshold_for_lightweight_backup() {
+        init_logger();
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config::new(128 * 1024_usize);
+        cfg.lightweight_backup = true;
+        cfg.rlog_cache_size_threshold = ReadableSize(0);
+
+        match RfEngine::open(tmp_dir.path(), &cfg, None, Some(DFSConfig::default())) {
+            Err(Error::Other(msg)) => assert_eq!(
+                msg,
+                "invalid config: rlog_cache_size_threshold must be non-zero when lightweight_backup is enabled"
+            ),
+            Ok(_) => panic!("expected open to reject zero rlog_cache_size_threshold"),
+            Err(err) => panic!("unexpected error: {:?}", err),
         }
     }
 

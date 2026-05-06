@@ -3,6 +3,7 @@
 mod metrics;
 
 use std::{
+    collections::BTreeMap,
     hash::Hasher,
     ops::Deref,
     sync::{Arc, Mutex, RwLock},
@@ -23,13 +24,12 @@ use rand::RngCore;
 use serde_derive::{Deserialize, Serialize};
 use strum::{Display, EnumString};
 use thiserror::Error;
-use tikv_util::{defer, info, time::Instant, warn};
+use tikv_util::{defer, info, time::Instant, warn, AsyncSafeRuntime};
 use zeroize::Zeroize;
 
 use crate::metrics::*;
 
 type Hmac256 = Hmac<sha2::Sha256>;
-use kvproto::encryptionpb::MasterKeyKms;
 
 // Legacy encryption key format (used in serverless).
 // - Exports a 64-byte encryption key.
@@ -80,12 +80,82 @@ pub enum EncryptionKeyError {
 }
 
 #[derive(Clone, Default, Debug, Serialize, Deserialize)]
+#[serde(default)]
 pub struct KeyspaceEncryptionConfig {
     pub enabled: bool,
     pub cmek_id: Option<String>,
     pub vendor: Option<String>,
     pub region: Option<String>,
     pub endpoint: Option<String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub encryption_context: BTreeMap<String, String>,
+}
+
+impl KeyspaceEncryptionConfig {
+    /// KMS encryption context is provided to cloud KMS APIs as a map, but our
+    /// control-plane wiring often represents it as a JSON object string.
+    ///
+    /// For operational safety, we cap the total JSON string length.
+    pub const MAX_ENCRYPTION_CONTEXT_JSON_LEN: usize = 8192;
+
+    pub fn validate_encryption_context(
+        encryption_context: &BTreeMap<String, String>,
+    ) -> std::result::Result<(), String> {
+        if encryption_context.is_empty() {
+            return Ok(());
+        }
+
+        let json = serde_json::to_string(encryption_context)
+            .map_err(|err| format!("failed to serialize encryption_context as JSON: {}", err))?;
+        if json.len() > Self::MAX_ENCRYPTION_CONTEXT_JSON_LEN {
+            return Err(format!(
+                "encryption_context JSON length must be <= {} chars, got {}",
+                Self::MAX_ENCRYPTION_CONTEXT_JSON_LEN,
+                json.len()
+            ));
+        }
+        Ok(())
+    }
+
+    /// Builds an enabled keyspace encryption config with the provided KMS
+    /// fields.
+    pub fn enabled(
+        cmek_id: Option<String>,
+        vendor: Option<String>,
+        region: Option<String>,
+        endpoint: Option<String>,
+        encryption_context: BTreeMap<String, String>,
+    ) -> Self {
+        Self {
+            enabled: true,
+            cmek_id,
+            vendor,
+            region,
+            endpoint,
+            encryption_context,
+        }
+    }
+
+    /// Parses the JSON payload stored in PD keyspace config under the
+    /// `encryption` key.
+    pub fn from_pd_config_value(value: &str) -> serde_json::Result<Self> {
+        use serde::de::Error as _;
+
+        let config: Self = serde_json::from_str(value)?;
+        Self::validate_encryption_context(&config.encryption_context)
+            .map_err(serde_json::Error::custom)?;
+        Ok(config)
+    }
+
+    /// Serializes the config into the JSON payload stored in PD keyspace config
+    /// under the `encryption` key.
+    pub fn to_pd_config_value(&self) -> serde_json::Result<String> {
+        use serde::ser::Error as _;
+
+        Self::validate_encryption_context(&self.encryption_context)
+            .map_err(serde_json::Error::custom)?;
+        serde_json::to_string(self)
+    }
 }
 #[derive(Clone)]
 pub struct EncryptionKey {
@@ -355,6 +425,8 @@ pub struct MasterKeyConfig {
     pub region: String,
     pub vendor: String,
     pub endpoint: String,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub encryption_context: BTreeMap<String, String>,
 }
 
 impl MasterKeyConfig {
@@ -371,6 +443,16 @@ impl MasterKeyConfig {
         }
     }
 
+    fn cloud_kms_config(&self) -> cloud::Result<cloud::kms::Config> {
+        cloud::kms::Config::from_parts(
+            self.key_id.clone(),
+            self.region.clone(),
+            self.endpoint.clone(),
+            self.vendor.clone(),
+            self.encryption_context.clone(),
+        )
+    }
+
     /// Generates a new master key and its encrypted form using the configured
     /// KMS vendor.
     pub async fn generate_new_master_key(&self) -> Result<(MasterKey, cloud::EncryptedKey)> {
@@ -381,14 +463,7 @@ impl MasterKeyConfig {
         let vendor = self.vendor.parse::<KmsVendor>();
         let result = match vendor {
             Ok(KmsVendor::Aws) => {
-                let mut kms_cfg = MasterKeyKms::default();
-                kms_cfg.key_id = self.key_id.clone();
-                kms_cfg.vendor = self.vendor.clone();
-                kms_cfg.endpoint = self.endpoint.clone();
-                kms_cfg.region = self.region.clone();
-
-                let conf = cloud::kms::Config::from_proto(kms_cfg).unwrap();
-                let kms = aws::AwsKms::new(conf).unwrap();
+                let kms = aws::AwsKms::new(self.cloud_kms_config()?)?;
                 let key_pair = kms.generate_data_key().await?;
 
                 let master_key = MasterKey::new(key_pair.plaintext.as_slice());
@@ -397,9 +472,10 @@ impl MasterKeyConfig {
                 Ok((master_key, master_key_ciphertext))
             }
             Ok(KmsVendor::Aliyun) => {
-                let key_pair = aliyun::generate_data_key(&self.key_id, &self.region)
-                    .await
-                    .map_err(|e| cloud::Error::KmsError(KmsError::Other(Box::new(e))))?;
+                let key_pair =
+                    aliyun::generate_data_key(&self.key_id, &self.region, &self.encryption_context)
+                        .await
+                        .map_err(|e| cloud::Error::KmsError(KmsError::Other(Box::new(e))))?;
                 let master_key = MasterKey::new(key_pair.plaintext.as_slice());
                 let master_key_ciphertext =
                     cloud::EncryptedKey::new(key_pair.encrypted.into_inner())?;
@@ -436,23 +512,20 @@ impl MasterKeyConfig {
         let vendor = self.vendor.parse::<KmsVendor>();
         let result = match vendor {
             Ok(KmsVendor::Aws) => {
-                let mut kms_cfg = MasterKeyKms::default();
-                kms_cfg.key_id = self.key_id.clone();
-                kms_cfg.vendor = self.vendor.clone();
-                kms_cfg.endpoint = self.endpoint.clone();
-                kms_cfg.region = self.region.clone();
-                let conf = cloud::kms::Config::from_proto(kms_cfg).unwrap();
-                let aws_kms = aws::AwsKms::new(conf).unwrap();
+                let aws_kms = aws::AwsKms::new(self.cloud_kms_config()?)?;
                 let encrypted_key =
                     cloud::EncryptedKey::new(base64::decode(&self.cipher_text).unwrap()).unwrap();
                 let master_key_plain_text = aws_kms.decrypt_data_key(&encrypted_key).await?;
                 Ok(MasterKey::new(&master_key_plain_text))
             }
             Ok(KmsVendor::Aliyun) => {
-                let master_key_plain_text =
-                    aliyun::decrypt_master_key(&self.cipher_text, &self.region)
-                        .await
-                        .map_err(|e| cloud::Error::KmsError(KmsError::Other(Box::new(e))))?;
+                let master_key_plain_text = aliyun::decrypt_master_key(
+                    &self.cipher_text,
+                    &self.region,
+                    &self.encryption_context,
+                )
+                .await
+                .map_err(|e| cloud::Error::KmsError(KmsError::Other(Box::new(e))))?;
                 Ok(MasterKey::new(&master_key_plain_text))
             }
             Ok(KmsVendor::Test) => {
@@ -476,6 +549,28 @@ impl MasterKeyConfig {
         }
         result
     }
+}
+
+pub fn master_key_encryption_context(
+    master_key: &kvenginepb::MasterKey,
+) -> BTreeMap<String, String> {
+    master_key
+        .get_encryption_context()
+        .iter()
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect()
+}
+
+pub fn set_master_key_encryption_context(
+    master_key: &mut kvenginepb::MasterKey,
+    encryption_context: &BTreeMap<String, String>,
+) {
+    master_key.set_encryption_context(
+        encryption_context
+            .iter()
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect(),
+    );
 }
 
 fn observe_master_key_failure(
@@ -616,7 +711,7 @@ pub fn current_data_key_from_encryption_meta_bytes(
 /// A singleton that manages encryption keys across all keyspaces.
 pub struct EncryptionKeyManager {
     // Tokio runtime for handling KMS operations (master key decryption).
-    runtime: Arc<tokio::runtime::Runtime>,
+    runtime: Arc<AsyncSafeRuntime>,
 
     // shard_id -> (keyspace_id, data_key_id)
     shard_to_current_key: DashMap<u64, EncryptionKeyRef>,
@@ -634,16 +729,27 @@ impl Default for EncryptionKeyManager {
     }
 }
 
+impl Drop for EncryptionKeyManager {
+    fn drop(&mut self) {
+        // Release cached keyspace entries before the owning runtime field is
+        // dropped, so the runtime can usually become uniquely owned and enter
+        // its shutdown path immediately when the manager is torn down.
+        self.keyspace_to_encryption_entry.clear();
+        self.shard_to_current_key.clear();
+        self.unencrypted_keyspaces.clear();
+    }
+}
+
 impl EncryptionKeyManager {
     pub fn new() -> Self {
-        let runtime = Arc::new(
+        let runtime = Arc::new(AsyncSafeRuntime::new(
             tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(1)
                 .thread_name("encryption-manager")
                 .enable_all()
                 .build()
                 .unwrap(),
-        );
+        ));
 
         Self {
             runtime,
@@ -807,8 +913,8 @@ impl EncryptionKeyManager {
     }
 
     /// Returns a reference to the internal runtime used for KMS operations.
-    pub fn get_runtime(&self) -> &Arc<tokio::runtime::Runtime> {
-        &self.runtime
+    pub fn get_runtime(&self) -> &tokio::runtime::Runtime {
+        self.runtime.as_ref()
     }
 
     /// Retrieves the data key for a given keyspace and encryption header.
@@ -848,7 +954,7 @@ struct KeyspaceEncryptionEntry {
     keyspace_id: u32,
 
     // Tokio runtime for handling KMS operations (master key decryption).
-    runtime: Arc<tokio::runtime::Runtime>,
+    runtime: Arc<AsyncSafeRuntime>,
 
     // meta is read-often, updated on rotation
     meta: RwLock<Arc<EncryptionMeta>>,
@@ -864,7 +970,7 @@ impl KeyspaceEncryptionEntry {
     pub fn new(
         keyspace_id: u32,
         encryption_meta: &EncryptionMeta,
-        rt: Arc<tokio::runtime::Runtime>,
+        rt: Arc<AsyncSafeRuntime>,
     ) -> Self {
         Self {
             keyspace_id,
@@ -1015,6 +1121,7 @@ impl KeyspaceEncryptionEntry {
             region: master_key.region.clone(),
             endpoint: master_key.endpoint.clone(),
             cipher_text: base64::encode(master_key.ciphertext.clone()),
+            encryption_context: master_key_encryption_context(&master_key),
         };
         let fut = master_key_config.decrypt(false /* is_legacy */);
         let master_key = if tokio::runtime::Handle::try_current().is_ok() {
@@ -1067,6 +1174,21 @@ mod tests {
             assert_eq!(expected, input.parse::<KmsVendor>().unwrap());
         }
     }
+
+    #[test]
+    fn test_master_key_encryption_context_round_trip() {
+        let mut master_key = kvenginepb::MasterKey::default();
+        let encryption_context = BTreeMap::from([
+            ("ExternalId".to_owned(), "customer-42".to_owned()),
+            ("tenant".to_owned(), "acme".to_owned()),
+        ]);
+        set_master_key_encryption_context(&mut master_key, &encryption_context);
+        assert_eq!(
+            master_key_encryption_context(&master_key),
+            encryption_context
+        );
+    }
+
     #[test]
     fn test_encryption() {
         let master_key_plain_text = rand::thread_rng().gen::<[u8; 32]>().to_vec();
@@ -1116,6 +1238,7 @@ mod tests {
         mk.region = config.region;
         mk.endpoint = config.endpoint;
         mk.ciphertext = master_key_ciphertext.to_vec();
+        set_master_key_encryption_context(&mut mk, &config.encryption_context);
         meta.set_master_key(mk);
 
         meta.mut_current().set_data_key_id(data_key.get_key_id());
@@ -1132,6 +1255,7 @@ mod tests {
             region: meta.get_master_key().get_region().to_owned(),
             endpoint: meta.get_master_key().get_endpoint().to_owned(),
             cipher_text: base64::encode(meta.get_master_key().get_ciphertext()),
+            encryption_context: master_key_encryption_context(meta.get_master_key()),
         };
         let master_key = new_test_runtime()
             .block_on(master_key.decrypt(false /* is_legacy */))
@@ -1366,6 +1490,54 @@ mod tests {
         let err = current_data_key_from_encryption_meta_bytes(mgr, b"not-a-valid-meta", None)
             .expect_err("invalid bytes should return error");
         assert!(matches!(err, EncryptionKeyError::InvalidEncryptionMeta(_)));
+    }
+
+    #[test]
+    fn test_keyspace_encryption_config_pd_value_round_trip() {
+        let encryption_context = BTreeMap::from([
+            ("ExternalId".to_owned(), "customer-42".to_owned()),
+            ("tenant".to_owned(), "acme".to_owned()),
+        ]);
+        let cfg = KeyspaceEncryptionConfig::enabled(
+            Some("arn:aws:kms:us-west-2:123456:key/abc-def".to_owned()),
+            Some("aws".to_owned()),
+            Some("us-west-2".to_owned()),
+            Some("https://kms.example".to_owned()),
+            encryption_context.clone(),
+        );
+
+        let pd_value = cfg.to_pd_config_value().unwrap();
+        let parsed = KeyspaceEncryptionConfig::from_pd_config_value(&pd_value).unwrap();
+
+        assert!(parsed.enabled);
+        assert_eq!(parsed.cmek_id, cfg.cmek_id);
+        assert_eq!(parsed.vendor, cfg.vendor);
+        assert_eq!(parsed.region, cfg.region);
+        assert_eq!(parsed.endpoint, cfg.endpoint);
+        assert_eq!(parsed.encryption_context, encryption_context);
+    }
+
+    #[test]
+    fn test_drop_unused_encryption_key_manager_in_async_context() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let mgr = EncryptionKeyManager::new();
+            drop(mgr);
+        });
+    }
+
+    #[test]
+    fn test_drop_encryption_key_manager_with_cached_entry_in_async_context() {
+        let (meta, _) = build_test_encryption_meta(888);
+        let meta_bytes = meta.write_to_bytes().unwrap();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let mgr = Arc::new(EncryptionKeyManager::new());
+            let key = current_data_key_from_encryption_meta_bytes(mgr.clone(), &meta_bytes, None)
+                .expect("should register encryption meta");
+            drop(key);
+            drop(mgr);
+        });
     }
 
     #[test]

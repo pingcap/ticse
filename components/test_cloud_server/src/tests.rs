@@ -28,6 +28,16 @@ use crate::{
     try_wait, try_wait_result_async, ServerCluster, ServerClusterBuilder, TikvWorkerOptions,
 };
 
+fn tikv_worker_shutdown_test_options() -> TikvWorkerOptions {
+    TikvWorkerOptions {
+        // The register thread loops forever and is unrelated to the runtime-drop
+        // regression under test here. Disable it so shutdown only exercises the
+        // worker runtime ownership path we care about.
+        register: false,
+        ..Default::default()
+    }
+}
+
 #[test]
 fn it_works() {
     test_util::init_log_for_test();
@@ -762,6 +772,114 @@ fn test_tikv_worker() {
 
         assert!(cloud_worker::REMOTE_COMPACT_REQ_HANDLE_HISTOGRAM.get_sample_count() > 0);
     });
+
+    cluster.stop();
+    oss.shutdown();
+}
+
+#[test]
+fn test_tikv_worker_shutdown_without_encryption_requests() {
+    test_util::init_log_for_test();
+
+    let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test_worker_shutdown_without_encryption");
+    let node_ids = alloc_node_id_vec(1);
+    let pd_wrapper = PdWrapper::new_test(1, &SecurityConfig::default(), None);
+    let mut cluster = ServerClusterBuilder::new(node_ids, |_, conf| {
+        conf.dfs = dfs_config.clone();
+    })
+    .pd(pd_wrapper)
+    .build();
+    cluster.start_tikv_workers(alloc_node_id_vec(1), tikv_worker_shutdown_test_options());
+
+    let rt = Runtime::new().unwrap();
+    rt.block_on(cluster.tikv_workers_must_healthy(Duration::from_secs(10)));
+
+    // No CMEK APIs are touched here. The worker still constructs
+    // `EncryptionKeyManager` during startup, so shutdown exercises the bug path
+    // we care about without relying on any encryption request.
+    cluster.stop_tikv_workers();
+    cluster.stop();
+    oss.shutdown();
+}
+
+#[test]
+fn test_tikv_worker_shutdown_with_register_enabled() {
+    test_util::init_log_for_test();
+
+    let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test_worker_shutdown_with_register");
+    let node_ids = alloc_node_id_vec(1);
+    let pd_wrapper = PdWrapper::new_test(1, &SecurityConfig::default(), None);
+    let mut cluster = ServerClusterBuilder::new(node_ids, |_, conf| {
+        conf.dfs = dfs_config.clone();
+    })
+    .pd(pd_wrapper)
+    .build();
+    cluster.start_tikv_workers(alloc_node_id_vec(1), TikvWorkerOptions::default());
+
+    let rt = Runtime::new().unwrap();
+    rt.block_on(cluster.tikv_workers_must_healthy(Duration::from_secs(10)));
+
+    // Validate the default lifecycle as well: `register=true` should not leave
+    // the remote-compactor registration thread running after shutdown starts.
+    cluster.stop_tikv_workers();
+    cluster.stop();
+    oss.shutdown();
+}
+
+#[test]
+fn test_tikv_worker_shutdown_with_inflight_request() {
+    test_util::init_log_for_test();
+
+    let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test_worker_shutdown_inflight_request");
+    let node_ids = alloc_node_id_vec(1);
+    let pd_wrapper = PdWrapper::new_test(1, &SecurityConfig::default(), None);
+    let mut cluster = ServerClusterBuilder::new(node_ids, |_, conf| {
+        conf.dfs = dfs_config.clone();
+    })
+    .pd(pd_wrapper)
+    .build();
+    cluster.start_tikv_workers(alloc_node_id_vec(1), tikv_worker_shutdown_test_options());
+
+    let rt = Runtime::new().unwrap();
+    rt.block_on(cluster.tikv_workers_must_healthy(Duration::from_secs(10)));
+
+    let endpoint = cluster.tikv_worker_endpoints().pop().unwrap();
+    let cli = RestfulClient::new(
+        "tikv-worker-debug-load-data-sleep",
+        vec![endpoint],
+        Arc::new(SecurityManager::default()),
+    )
+    .unwrap();
+    let req_handle = std::thread::spawn(move || {
+        let rt = Runtime::new().unwrap();
+        rt.block_on(async move {
+            match tokio::time::timeout(
+                Duration::from_secs(15),
+                cli.request("debug/load-data-sleep", Method::GET, None),
+            )
+            .await
+            {
+                Ok(Ok(_)) => Ok(()),
+                Ok(Err(err)) => {
+                    info!(
+                        "debug load-data sleep request finished with error during shutdown: {:?}",
+                        err
+                    );
+                    Ok(())
+                }
+                Err(_) => Err("debug load-data sleep request timed out during shutdown".to_owned()),
+            }
+        })
+    });
+
+    // Give Hyper time to dispatch the request onto the worker thread pool so
+    // `LoadDataManager` still owns the worker runtime when shutdown begins.
+    std::thread::sleep(Duration::from_secs(1));
+    cluster.stop_tikv_workers();
+    req_handle
+        .join()
+        .unwrap()
+        .unwrap_or_else(|err| panic!("{err}"));
 
     cluster.stop();
     oss.shutdown();
