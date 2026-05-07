@@ -7,6 +7,7 @@ mod error;
 mod manifest;
 mod metrics;
 mod preprocessor;
+mod unsafe_recover;
 mod util;
 
 use std::{
@@ -133,6 +134,7 @@ pub struct MergedEngineContext {
     pub master_key: MasterKey,
     pub config: MergedEngineConfig,
     pub security_config: Arc<SecurityConfig>,
+    pub encryption_key_manager: Arc<cloud_encryption::EncryptionKeyManager>,
 
     #[allow(dead_code)]
     pub force_stop: ForceStop, // For test purpose.
@@ -629,9 +631,13 @@ impl MergedEngine {
                 continue;
             }
             tikv_util::set_current_region(region_id);
-            let Some(mut processor) =
-                Preprocessor::new(&raft, merged_store_id, region_id, &ctx.master_key)
-            else {
+            let Some(mut processor) = Preprocessor::new(
+                &raft,
+                merged_store_id,
+                region_id,
+                &ctx.master_key,
+                ctx.encryption_key_manager.clone(),
+            ) else {
                 error!(
                     "{}:{} failed to create preprocessor",
                     merged_store_id, region_id
@@ -1878,9 +1884,12 @@ impl MergedEngine {
 
         if self.merged_bootstrap_exists(updated_region) {
             self.clear_cached_bootstrap(updated_region);
-        } else if self.install_installable_region_bootstrap(ctx, updated_region)? {
+        } else if let Some(bootstrap_shard_meta) =
+            self.install_installable_region_bootstrap(ctx, updated_region)?
+        {
             info!("{} sync_merged: installed pending live bootstrap", tag);
             self.flush_sync_region_wb(ctx, merged_wb, merged_wb_estimated_size);
+            self.try_load_live_bootstrap_shard(tag, &bootstrap_shard_meta)?;
         } else {
             // region is newly inserted, should process parent first.
             info!("{} sync_merged: postpone newly inserted region", tag);
@@ -1902,6 +1911,7 @@ impl MergedEngine {
                 ctx.store_id,
                 updated_region,
                 &self.ctx.master_key,
+                self.ctx.encryption_key_manager.clone(),
             ) else {
                 info!("{} sync_merged: region is merged or destroyed", tag);
                 return Ok(SyncRegionResult::Dropped);
@@ -1931,6 +1941,7 @@ impl MergedEngine {
             };
             let mut entry = raft_log.to_entry();
             let mut preprocess_cmd = update_entry(&mut entry, merged_store_id);
+            let is_preprocess_cmd = preprocess_cmd.is_some();
             let mut admin_req = preprocess_cmd
                 .as_mut()
                 .and_then(|req| req.has_admin_request().then(|| req.take_admin_request()));
@@ -1966,9 +1977,11 @@ impl MergedEngine {
                 }
                 PreprocessResult::Rejected { reason, report_err } => {
                     warn!("{} preprocess committed entry rejected", tag; "reason" => ?reason, "err" => ?report_err);
-                    // clear rejected command.
-                    admin_req = None;
-                    entry.set_data(Bytes::new());
+                    if is_preprocess_cmd {
+                        // clear rejected command.
+                        admin_req = None;
+                        entry.set_data(Bytes::new());
+                    }
                     false
                 }
             };
@@ -2404,8 +2417,15 @@ impl MergedEngine {
             .handle_apply_msgs_for_replication(applier, ctx.apply_ctx);
     }
 
+    /// Returns true when merged rfengine already has reusable local bootstrap
+    /// state for the region.
+    ///
+    /// `TRUNCATE_ALL_INDEX` means the local peer was cleared/destroyed. That is
+    /// not a usable bootstrap for later replay re-entry.
     fn merged_bootstrap_exists(&self, region_id: u64) -> bool {
-        self.raft.get_truncated_index(region_id).is_some()
+        self.raft
+            .get_truncated_index(region_id)
+            .is_some_and(|idx| idx != TRUNCATE_ALL_INDEX)
     }
 
     /// Cache an installable live bootstrap from origin WAL for a first-seen
@@ -2469,13 +2489,45 @@ impl MergedEngine {
         self.installable_region_bootstraps.remove(&region_id);
     }
 
+    fn try_load_live_bootstrap_shard(&self, tag: PeerTag, shard_meta: &ShardMeta) -> Result<()> {
+        if self.kv.get_shard(shard_meta.id).is_some() {
+            return Ok(());
+        }
+
+        let keyspace_id = shard_meta.range.keyspace_id;
+        if !self.manifest.keyspace_states.contains_key(&keyspace_id) {
+            debug!(
+                "{} install live bootstrap: skip shard load for inactive keyspace",
+                tag; "keyspace" => keyspace_id
+            );
+            return Ok(());
+        }
+
+        info!(
+            "{} install live bootstrap: load shard into kvengine",
+            tag; "keyspace" => keyspace_id
+        );
+        // `kv.load_shards` may prepare remote snapshot files on demand. Doing
+        // that directly from `sync_region` blocks the merged-engine main
+        // thread while replay is holding this sync round.
+        //
+        // TODO: Split this into an async prepare -> load pipeline so live
+        // bootstrap shard reload does not block `sync_merged` on remote file
+        // readiness.
+        let mut load_metas = StdHashMap::with_capacity(1);
+        load_metas.insert(shard_meta.id, shard_meta.clone());
+        self.kv
+            .load_shards(load_metas, self.recover_handler.clone(), None)?;
+        Ok(())
+    }
+
     fn install_installable_region_bootstrap(
         &mut self,
         ctx: &mut SyncRegionsContext<'_>,
         region_id: u64,
-    ) -> Result<bool> {
+    ) -> Result<Option<ShardMeta>> {
         let Some(bootstrap) = self.installable_region_bootstraps.remove(&region_id) else {
-            return Ok(false);
+            return Ok(None);
         };
         let keyspace_id = bootstrap.shard_meta.range.keyspace_id;
         write_engine_meta(ctx.raft_wb, region_id, &bootstrap.shard_meta);
@@ -2498,8 +2550,14 @@ impl MergedEngine {
             bootstrap.raft_state.get_last_preprocessed_index(),
         );
         progress.update_commit_index(bootstrap.raft_state.get_commit());
+        if bootstrap.truncated_index > progress.data_persisted_log_index() {
+            progress.persist_progress.reset(bootstrap.truncated_index);
+        }
         self.newly_bootstrapped_regions.push(region_id);
-        Ok(true)
+
+        info!("{} install live bootstrap", bootstrap.shard_meta.tag();
+            "bootstrap" => ?bootstrap, "progress" => ?progress);
+        Ok(Some(bootstrap.shard_meta))
     }
 }
 
@@ -2626,8 +2684,8 @@ fn update_peer_state_without_engine_meta(
     }
 }
 
-// Update the entry if needed and return RaftCmdRequest for further processing
-// if the entry is normal command.
+// Update the entry if needed and return RaftCmdRequest for further
+// pre-processing if the entry is normal command.
 // Note: Change `get_affect_memtable` if the logic here is changed.
 fn update_entry(entry: &mut Entry, merged_store_id: u64) -> Option<RaftCmdRequest> {
     if entry.get_entry_type() != raft_proto::eraftpb::EntryType::EntryNormal {

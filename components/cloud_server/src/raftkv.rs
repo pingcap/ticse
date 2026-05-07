@@ -549,9 +549,11 @@ impl Engine for RaftKv {
             );
 
             let cb = StoreCallback::write_ext(applied_cb, proposed_cb, committed_cb);
+            let trace_ctx =
+                TraceContext::from_proto(ctx.get_trace_id(), ctx.get_trace_control_flags());
 
             // TODO: do we need to support deadline?
-            self.router.send_command(cmd, cb);
+            self.router.send_command(cmd, trace_ctx, cb);
         } else {
             // Note that `on_applied` is not called in this case. We send a message to the
             // channel here to notify the caller that the writing ended, like
@@ -781,6 +783,9 @@ impl ReadIndexObserver for ReplicaReadLockChecker {
 ///
 /// commit
 /// modify:put cf_write + modify::del cf_lock
+/// note: if a commit batch also needs to clean up stale pessimistic locks, the
+/// command is routed through ResolveLock so it can reuse the existing
+/// delete-lock-only rollback entry format. See upstream tikv/tikv#14557.
 ///
 /// rollback
 /// modify:del cf_lock
@@ -884,22 +889,35 @@ fn build_prewrite(builder: &mut CustomBuilder, mut modifies: Vec<Modify>) {
     }
 }
 
-fn build_commit(builder: &mut CustomBuilder, modifies: Vec<Modify>) {
-    builder.set_type(rlog::CustomRaftLogType::Commit);
-    for m in modifies {
-        match m {
+// Append the legacy compact per-key commit entries. A top-level `Commit` log
+// and a top-level `ResolveLock` log both reuse this exact sub-entry encoding
+// for real committed writes, so apply sees the same `Commit { key, commit_ts }`
+// item format in both cases.
+fn append_compact_commit_entries(builder: &mut CustomBuilder, modifies: &[Modify]) {
+    for modify in modifies {
+        match modify {
             Modify::Put(CF_WRITE, key, _) => {
                 let commit_ts = key.decode_ts().unwrap();
-                let raw_key = key.into_raw().unwrap();
+                let raw_key = key.to_raw().unwrap();
                 builder.append_commit(&raw_key, commit_ts.into_inner());
                 // value will be fetched during applying.
             }
             Modify::Delete(CF_LOCK, _) => {
                 // lock will be deleted during applying.
             }
-            _ => unreachable!("unexpected modify: {:?}", m),
+            _ => unreachable!("unexpected modify: {:?}", modify),
         }
     }
+}
+
+fn build_commit(builder: &mut CustomBuilder, modifies: Vec<Modify>) {
+    // In the legacy compact `Commit` format, only `Put(CF_WRITE)` is persisted.
+    // The matching `Delete(CF_LOCK)` is implicit because apply replays the entry
+    // through `commit_lock()`, which writes CF_WRITE and deletes CF_LOCK as one
+    // operation.
+    //
+    builder.set_type(rlog::CustomRaftLogType::Commit);
+    append_compact_commit_entries(builder, &modifies);
 }
 
 fn build_one_pc(builder: &mut CustomBuilder, mut modifies: Vec<Modify>) {
@@ -1045,13 +1063,26 @@ fn build_resolve_lock(builder: &mut CustomBuilder, modifies: Vec<Modify>) {
         grouped.entry(k).or_default().push(m);
     }
     for (_, modifies) in grouped {
+        debug_assert!(
+            modifies.len() <= 2,
+            "unexpected ResolveLock modifies for one key: {:?}",
+            modifies
+        );
+        debug_assert!(
+            !is_reversed_resolve_lock_commit_group(&modifies),
+            "unexpected reversed ResolveLock commit group: {:?}",
+            modifies
+        );
         if modifies.len() == 2 {
             if let Modify::Put(CF_WRITE, _, v) = &modifies[0] {
                 let write = WriteRef::parse(v).unwrap();
                 if write.write_type != WriteType::Rollback {
                     assert!(matches!(&modifies[1], Modify::Delete(CF_LOCK, _)));
                     builder.append_type(rlog::CustomRaftLogType::Commit);
-                    build_commit(builder, modifies);
+                    // Reuse the compact Commit sub-entry inside ResolveLock so mixed
+                    // commit and stale-lock cleanup batches do not need a new persisted
+                    // log format.
+                    append_compact_commit_entries(builder, &modifies);
                     continue;
                 }
             }
@@ -1060,6 +1091,18 @@ fn build_resolve_lock(builder: &mut CustomBuilder, modifies: Vec<Modify>) {
         build_rollback(builder, modifies);
     }
     builder.set_type(rlog::CustomRaftLogType::ResolveLock);
+}
+
+fn is_reversed_resolve_lock_commit_group(modifies: &[Modify]) -> bool {
+    if modifies.len() != 2 || !matches!(&modifies[0], Modify::Delete(CF_LOCK, _)) {
+        return false;
+    }
+    match &modifies[1] {
+        Modify::Put(CF_WRITE, _, v) => {
+            WriteRef::parse(v).unwrap().write_type != WriteType::Rollback
+        }
+        _ => false,
+    }
 }
 
 fn build_heartbeat(builder: &mut CustomBuilder, modifies: Vec<Modify>) {
@@ -1774,5 +1817,148 @@ mod tests {
             cnt += 1
         });
         assert_eq!(cnt, 1);
+    }
+
+    #[test]
+    fn test_empty_commit_uses_legacy_commit_log() {
+        let mut data = WriteData::from_modifies(vec![]);
+        data.set_req_type(ReqType::Commit);
+
+        let custom_req = modifies_to_requests(&Context::default(), &mut data);
+        let custom_log = rlog::CustomRaftLog::new_from_data(custom_req.get_data());
+        assert_eq!(custom_log.get_type(), rlog::CustomRaftLogType::Commit);
+        let mut cnt = 0;
+        custom_log.iterate_commit(|_, _| cnt += 1);
+        assert_eq!(cnt, 0);
+    }
+
+    #[test]
+    fn test_normal_commit_uses_legacy_commit_log() {
+        let mut data = WriteData::from_modifies(vec![
+            Modify::Put(
+                CF_WRITE,
+                Key::from_raw(b"pk").append_ts(30.into()),
+                txn_types::Write::new(WriteType::Put, 10.into(), None)
+                    .as_ref()
+                    .to_bytes(),
+            ),
+            Modify::Delete(CF_LOCK, Key::from_raw(b"pk")),
+        ]);
+        data.set_req_type(ReqType::Commit);
+
+        let custom_req = modifies_to_requests(&Context::default(), &mut data);
+        let custom_log = rlog::CustomRaftLog::new_from_data(custom_req.get_data());
+        assert_eq!(custom_log.get_type(), rlog::CustomRaftLogType::Commit);
+        let mut entries = vec![];
+        custom_log.iterate_commit(|key, commit_ts| {
+            entries.push((key.to_vec(), commit_ts));
+        });
+        assert_eq!(entries, vec![(b"pk".to_vec(), 30)]);
+    }
+
+    #[test]
+    fn test_delete_lock_only_resolve_lock_log_uses_existing_encoding() {
+        let mut data =
+            WriteData::from_modifies(vec![Modify::Delete(CF_LOCK, Key::from_raw(b"stale"))]);
+        data.set_req_type(ReqType::ResolveLock);
+
+        let custom_req = modifies_to_requests(&Context::default(), &mut data);
+        let custom_log = rlog::CustomRaftLog::new_from_data(custom_req.get_data());
+        assert_eq!(custom_log.get_type(), rlog::CustomRaftLogType::ResolveLock);
+        let mut entries = vec![];
+        custom_log.iterate_resolve_lock(|tp, key, ts, del_lock| {
+            entries.push((tp, key.to_vec(), ts, del_lock));
+        });
+        assert_eq!(
+            entries,
+            vec![(
+                rlog::CustomRaftLogType::Rollback,
+                b"stale".to_vec(),
+                0,
+                true
+            )]
+        );
+    }
+
+    #[test]
+    fn test_mixed_commit_resolve_lock_log_uses_existing_encoding() {
+        let mut data = WriteData::from_modifies(vec![
+            Modify::Put(
+                CF_WRITE,
+                Key::from_raw(b"pk").append_ts(30.into()),
+                txn_types::Write::new(WriteType::Put, 10.into(), None)
+                    .as_ref()
+                    .to_bytes(),
+            ),
+            Modify::Delete(CF_LOCK, Key::from_raw(b"pk")),
+            Modify::Delete(CF_LOCK, Key::from_raw(b"stale")),
+        ]);
+        data.set_req_type(ReqType::ResolveLock);
+
+        let custom_req = modifies_to_requests(&Context::default(), &mut data);
+        let custom_log = rlog::CustomRaftLog::new_from_data(custom_req.get_data());
+        assert_eq!(custom_log.get_type(), rlog::CustomRaftLogType::ResolveLock);
+        let mut entries = vec![];
+        custom_log.iterate_resolve_lock(|tp, key, ts, del_lock| {
+            entries.push((tp, key.to_vec(), ts, del_lock));
+        });
+        entries.sort_by(|left, right| left.1.cmp(&right.1));
+        assert_eq!(
+            entries,
+            vec![
+                (rlog::CustomRaftLogType::Commit, b"pk".to_vec(), 30, true),
+                (
+                    rlog::CustomRaftLogType::Rollback,
+                    b"stale".to_vec(),
+                    0,
+                    true
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "unexpected reversed ResolveLock commit group")]
+    fn test_resolve_lock_debug_asserts_reversed_commit_group() {
+        let mut data = WriteData::from_modifies(vec![
+            Modify::Delete(CF_LOCK, Key::from_raw(b"pk")),
+            Modify::Put(
+                CF_WRITE,
+                Key::from_raw(b"pk").append_ts(30.into()),
+                txn_types::Write::new(WriteType::Put, 10.into(), None)
+                    .as_ref()
+                    .to_bytes(),
+            ),
+        ]);
+        data.set_req_type(ReqType::ResolveLock);
+
+        let _ = modifies_to_requests(&Context::default(), &mut data);
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "unexpected ResolveLock modifies for one key")]
+    fn test_resolve_lock_debug_asserts_unexpected_three_entry_group() {
+        let mut data = WriteData::from_modifies(vec![
+            Modify::Put(
+                CF_WRITE,
+                Key::from_raw(b"pk").append_ts(30.into()),
+                txn_types::Write::new(WriteType::Put, 10.into(), None)
+                    .as_ref()
+                    .to_bytes(),
+            ),
+            Modify::Delete(CF_LOCK, Key::from_raw(b"pk")),
+            Modify::Put(
+                CF_WRITE,
+                Key::from_raw(b"pk").append_ts(31.into()),
+                txn_types::Write::new(WriteType::Put, 10.into(), None)
+                    .as_ref()
+                    .to_bytes(),
+            ),
+        ]);
+        data.set_req_type(ReqType::ResolveLock);
+
+        let _ = modifies_to_requests(&Context::default(), &mut data);
     }
 }

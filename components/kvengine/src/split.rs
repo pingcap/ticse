@@ -41,7 +41,8 @@ pub struct CheckMergeResult {
     pub source_require_empty: bool,
     pub target_require_empty: bool,
 
-    // source and target shards belong to same keyspace but with different encryption key.
+    // source and target shards belong to same keyspace but with different
+    // encryption properties.
     pub inconsistent_encryption_key: bool,
     // source and target shards belong to same keyspace but with different storage class spec.
     pub inconsistent_storage_class_spec: bool,
@@ -110,6 +111,7 @@ impl Engine {
                 inner_key_off,
                 self.opts.clone(),
                 &self.master_key,
+                self.encryption_key_manager.clone(),
             );
             new_shard.parent_id = old_shard.id;
             if new_shard.id == old_shard.id {
@@ -338,19 +340,31 @@ impl Engine {
             &target_shard.outer_start,
         );
         // Check if the source and target shards belong to the same keyspace but have
-        // different encryption key property. This situation might occur during
+        // different encryption properties. This situation might occur during
         // keyspace restoration. In such cases, merging should be avoided.
-        // If the source and target shards are from different keyspaces, the encryption
-        // key property will be removed in `commit_merge`.
-        let inconsistent_encryption_key = belongs_to_same_keyspace
-            && source_shard
-                .encryption_key
+        // If the source and target shards are from different keyspaces, the
+        // encryption properties will be removed in `commit_merge`.
+        let inconsistent_encryption_key = if belongs_to_same_keyspace {
+            let encryption_key_mismatch = source_shard
+                .get_encryption_key()
                 .as_ref()
                 .map(|k| k.cipher_text.clone())
                 != target_shard
-                    .encryption_key
+                    .get_encryption_key()
                     .as_ref()
                     .map(|k| k.cipher_text.clone());
+            let source_meta = source_shard.get_property(ENCRYPTION_META_KEY);
+            let target_meta = target_shard.get_property(ENCRYPTION_META_KEY);
+            let encryption_meta_mismatch = match (&source_meta, &target_meta) {
+                (None, None) => false,
+                (Some(a), Some(b)) if !a.is_empty() && !b.is_empty() => a != b,
+                (Some(_), Some(_)) => true,
+                (Some(_), None) | (None, Some(_)) => true,
+            };
+            encryption_key_mismatch || encryption_meta_mismatch
+        } else {
+            false
+        };
 
         let inconsistent_sc_spec = if belongs_to_same_keyspace {
             if !source_sc_spec.is_specified() && !target_sc_spec.is_specified() {
@@ -453,6 +467,9 @@ impl Engine {
             ApiV2::is_belongs_to_same_keyspace(&source_snap.outer_start, &old_shard.outer_start);
         if !belongs_to_same_keyspace {
             old_shard.del_property(ENCRYPTION_KEY);
+            old_shard.del_property(ENCRYPTION_META_KEY);
+            self.encryption_key_manager
+                .deregister_current_key_for_shard(shard_id);
         }
 
         let (clear_source, clear_target) =
@@ -814,6 +831,7 @@ impl Engine {
             inner_key_off,
             old_shard.opt.clone(),
             &self.master_key,
+            self.encryption_key_manager.clone(),
         );
         new_shard.set_data_opt(old_shard.get_data(), false);
         new_shard.set_active(old_shard.is_active());

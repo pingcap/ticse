@@ -12,6 +12,8 @@ use std::{
 
 use api_version::{ApiV2, api_v2::KEYSPACE_PREFIX_LEN};
 use async_trait::async_trait;
+#[cfg(test)]
+use cloud_encryption::KmsVendor;
 use cloud_encryption::MasterKey;
 use file_system::IoRateLimiter;
 use kvenginepb as pb;
@@ -88,8 +90,29 @@ pub fn new_test_engine() -> (TestEngine, mpsc::Sender<ApplyTask>) {
     new_test_engine_opt(false, DEF_BLOCK_SIZE, "")
 }
 
+#[cfg(test)]
+pub(crate) fn new_test_engine_with_master_key(
+    master_key: MasterKey,
+) -> (TestEngine, mpsc::Sender<ApplyTask>) {
+    let tester = EngineTester::new(false, DEF_BLOCK_SIZE);
+    build_test_engine_from_tester(tester, false, "", None, master_key)
+}
+
 pub fn new_test_engine_api_v2() -> (TestEngine, mpsc::Sender<ApplyTask>) {
     new_test_engine_opt(true, DEF_BLOCK_SIZE, "")
+}
+
+pub fn new_test_engine_default_options(
+    enable_inner_key_off: bool,
+) -> (TestEngine, mpsc::Sender<ApplyTask>) {
+    let tester = EngineTester::new_with_default_options(enable_inner_key_off);
+    build_test_engine_from_tester(
+        tester,
+        enable_inner_key_off,
+        "",
+        None,
+        MasterKey::new(&[1u8; 32]),
+    )
 }
 
 pub(crate) fn new_test_engine_opt(
@@ -98,7 +121,13 @@ pub(crate) fn new_test_engine_opt(
     key_prefix: &str,
 ) -> (TestEngine, mpsc::Sender<ApplyTask>) {
     let tester = EngineTester::new(enable_inner_key_off, block_size);
-    build_test_engine_from_tester(tester, enable_inner_key_off, key_prefix, None)
+    build_test_engine_from_tester(
+        tester,
+        enable_inner_key_off,
+        key_prefix,
+        None,
+        MasterKey::new(&[1u8; 32]),
+    )
 }
 
 #[cfg(test)]
@@ -109,7 +138,13 @@ pub(crate) fn new_test_engine_opt_with_custom_options(
     customize: impl FnOnce(&mut Options),
 ) -> (TestEngine, mpsc::Sender<ApplyTask>) {
     let tester = EngineTester::new_with_custom_options(enable_inner_key_off, block_size, customize);
-    build_test_engine_from_tester(tester, enable_inner_key_off, key_prefix, None)
+    build_test_engine_from_tester(
+        tester,
+        enable_inner_key_off,
+        key_prefix,
+        None,
+        MasterKey::new(&[1u8; 32]),
+    )
 }
 
 #[cfg(test)]
@@ -126,6 +161,7 @@ pub(crate) fn new_test_engine_opt_with_legacy_gc_safe_point_cache(
         enable_inner_key_off,
         key_prefix,
         Some(legacy_gc_safe_point_cache),
+        MasterKey::new(&[1u8; 32]),
     )
 }
 
@@ -134,7 +170,10 @@ fn build_test_engine_from_tester(
     enable_inner_key_off: bool,
     key_prefix: &str,
     legacy_gc_safe_point_cache: Option<Arc<dashmap::DashMap<u32, u64>>>,
+    master_key: MasterKey,
 ) -> (TestEngine, mpsc::Sender<ApplyTask>) {
+    // Shared test constructor for the different EngineTester/master-key entry
+    // points so they all reuse the same Engine::open and listener wiring.
     let (listener_tx, listener_rx) = mpsc::unbounded();
     let meta_change_listener = Box::new(TestMetaChangeListener {
         sender: listener_tx,
@@ -153,7 +192,7 @@ fn build_test_engine_from_tester(
         rate_limiter,
         store_limiter,
         legacy_gc_safe_point_cache,
-        MasterKey::new(&[1u8; 32]),
+        master_key,
         Arc::new(SecurityManager::default()),
         true,
     )
@@ -211,18 +250,29 @@ impl EngineTester {
         Self::new_with_custom_options(enable_inner_key_off, block_size, |_| {})
     }
 
+    fn new_with_default_options(enable_inner_key_off: bool) -> Self {
+        let tmp_dir = TempDir::new().unwrap();
+        let mut opts = Options::default();
+        opts.local_dirs = vec![tmp_dir.path().to_path_buf()];
+        Self::new_with_options(enable_inner_key_off, tmp_dir, opts)
+    }
+
     fn new_with_custom_options(
         enable_inner_key_off: bool,
         block_size: usize,
         customize: impl FnOnce(&mut Options),
     ) -> Self {
+        let tmp_dir = TempDir::new().unwrap();
+        let mut opts = new_test_options(tmp_dir.path(), enable_inner_key_off, block_size);
+        customize(&mut opts);
+        Self::new_with_options(enable_inner_key_off, tmp_dir, opts)
+    }
+
+    fn new_with_options(enable_inner_key_off: bool, tmp_dir: TempDir, opts: Options) -> Self {
         let initial_cs = new_initial_cs(enable_inner_key_off);
         let initial_meta = ShardMeta::new(1, &initial_cs);
         let metas = dashmap::DashMap::new();
         metas.insert(1, Arc::new(initial_meta));
-        let tmp_dir = TempDir::new().unwrap();
-        let mut opts = new_test_options(tmp_dir.path(), enable_inner_key_off, block_size);
-        customize(&mut opts);
         let config = KvEngineConfig::default();
 
         Self {
@@ -513,4 +563,19 @@ pub fn new_test_options(
     opts.max_del_range_delay = Duration::from_secs(1);
     opts.read_columnar = true;
     opts
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_engine_bootstraps_legacy_mode_from_global_master_key_vendor() {
+        let master_key = MasterKey::new_with_kms_vendor(&[9u8; 32], KmsVendor::Aws);
+        let (engine, _) = new_test_engine_with_master_key(master_key);
+        assert_eq!(
+            engine.get_encryption_key_manager().current_mode(),
+            Some(cloud_encryption::EncryptionMethod::Legacy)
+        );
+    }
 }

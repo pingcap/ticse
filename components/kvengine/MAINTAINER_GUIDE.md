@@ -135,6 +135,15 @@ Rules of thumb:
 - Some properties must be persisted before advancing data sequence.
 - Some properties are intentionally skipped during initial flush.
 - Property handling is a common source of divergence after restore/split/merge.
+- Encryption properties are single-mode today:
+  - legacy regions use `ENCRYPTION_KEY`
+  - CMEK/keyspace-aware regions use `ENCRYPTION_META_KEY`
+  - mixed shard properties are something we avoid; if they appear
+    unexpectedly, the runtime prefers `ENCRYPTION_META_KEY` and warns
+  - the process latch is only a best-effort signal for enabling encryption on
+    new keyspaces; existing shard reads still follow shard properties
+  - that signal comes from loaded shard properties or, if startup sees only
+    plain shards, from a real-vendor global master key that seeds legacy mode
 
 ## 4. Key Encoding, Ranges, And Versioning
 
@@ -977,6 +986,9 @@ Cleanup rules that matter to correctness:
   rfstore metadata write was intentionally skipped; kvengine must not
   materialize those stale child shards during `Engine::split`.
 - New shards share parent files until initial flush completes.
+- Split metadata must stay in exactly one encryption format per request.
+  The code intentionally avoids mixing legacy-key and CMEK-metadata split
+  payloads instead of building a combined compatibility bundle.
 
 Key steps:
 
@@ -1061,7 +1073,8 @@ Why:
 ### 23.4 IA Manager
 
 - IaManager tracks cached segments using an S3-FIFO policy.
-- Enforces memory and disk caps with dynamic capacity.
+- Remote-read memory admission uses the configured small queue cap, plus a
+  fixed concurrent-read buffer with a small segment-size multiplier.
 - Stores a local "meta file" for quick access to table metadata.
 
 Why:
