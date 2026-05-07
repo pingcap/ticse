@@ -95,7 +95,7 @@ mod tests {
     fn prod_config_path() -> PathBuf {
         // The workspace root is two levels above `cmd/cse-ctl`.
         let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        manifest.join("../../prod-config.toml")
+        manifest.join("tests/tikv.toml")
     }
 
     /// Rewrite the TLS file paths in a config so that `security.validate()`
