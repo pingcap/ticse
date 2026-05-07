@@ -3296,8 +3296,6 @@ def UnifiedReadPool() -> RowPanel:
         ]
     )
 
-<<<<<<< HEAD
-=======
     # Row 4: EXTRA_CF scan iterations
     layout.row(
         [
@@ -3313,7 +3311,6 @@ def UnifiedReadPool() -> RowPanel:
         ]
     )
 
->>>>>>> 097d65495e (kvengine, cloud_reader: prune datasets in extra cf scanning (#4733))
     return layout.row_panel
 
 

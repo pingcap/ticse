@@ -44,7 +44,7 @@ use crate::{
         table,
         vector_index::VectorItemsReader,
         AsyncMergeIterator, BoundedDataSet, ConstraintChecker, DataBound, InnerKey,
-        Iterator as TableIterator, SkipOpTxnFileIterator, TxnFile, TxnFileIterator,
+        Iterator as TableIterator, OwnedInnerKey, SkipOpTxnFileIterator, TxnFile, TxnFileIterator,
     },
     txn_chunk_manager::TxnChunkManager,
     *,

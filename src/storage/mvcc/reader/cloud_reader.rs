@@ -1,23 +1,13 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
 
-<<<<<<< HEAD
-use bytes::Bytes;
-use kvengine::{UserMeta, EXTRA_CF, LOCK_CF, WRITE_CF};
-use txn_types::{Key, Lock, OldValue, TimeStamp, Value, Write, WriteType};
-
-use crate::storage::mvcc::{metrics::EXTRA_CF_SCAN_ITERATIONS, Result, TxnCommitRecord};
-=======
-use std::{ops::Deref, sync::Arc};
+use std::ops::Deref;
 
 use bytes::Bytes;
 use kvengine::{table::InnerKey, UserMeta, EXTRA_CF, LOCK_CF, WRITE_CF};
-use kvproto::errorpb::{self, EpochNotMatch, StaleCommand};
-use raftstore::store::TxnExt;
 use txn_types::{Key, Lock, OldValue, TimeStamp, Value, Write, WriteType};
 
 use crate::storage::{
     config::{current_extra_cf_scan_mode, ExtraCfScanMode},
-    kv::Error as KvError,
     mvcc::{
         metrics::{
             EXTRA_CF_CONFLICT_CHECK_COUNTER, EXTRA_CF_PRUNING_DATASETS_COUNTER,
@@ -26,34 +16,6 @@ use crate::storage::{
         Result, TxnCommitRecord,
     },
 };
-
-// context for scanning in-memory pessimistic locks.
-#[derive(Clone)]
-pub struct InMemoryLockContext {
-    pub txn_ext: Arc<TxnExt>,
-    pub term: u64,
-    pub version: u64,
-}
-
-impl InMemoryLockContext {
-    fn check_term_version_status(
-        &self,
-        locks: &raftstore::store::PeerPessimisticLocks,
-    ) -> Result<()> {
-        if self.term != 0 && locks.term != self.term {
-            let mut err = errorpb::Error::default();
-            err.set_stale_command(StaleCommand::default());
-            return Err(KvError::from(err).into());
-        }
-        if self.version != 0 && locks.version != self.version {
-            let mut err = errorpb::Error::default();
-            err.set_epoch_not_match(EpochNotMatch::default());
-            return Err(KvError::from(err).into());
-        }
-        Ok(())
-    }
-}
->>>>>>> 097d65495e (kvengine, cloud_reader: prune datasets in extra cf scanning (#4733))
 
 #[derive(Debug)]
 pub(crate) struct LockSourceProbe {
