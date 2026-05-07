@@ -2,7 +2,7 @@
 
 use std::{
     fs,
-    io::{Error, Result},
+    io::{Error, ErrorKind, Result},
     path::PathBuf,
     sync::Mutex,
 };
@@ -67,8 +67,7 @@ pub fn monitor_system_psi<S: Into<String>>(namespace: S) -> Result<()> {
         return Ok(());
     }
     let collector = PsiCollector::new(namespace.into());
-    prometheus::register(Box::new(collector))
-        .map_err(|e| Error::other(format!("{:?}", e)))
+    prometheus::register(Box::new(collector)).map_err(|e| Error::other(format!("{:?}", e)))
 }
 
 struct PsiMetrics {

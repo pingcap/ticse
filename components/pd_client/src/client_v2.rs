@@ -108,7 +108,7 @@ impl RawClient {
                     });
                 }
                 Err(e) => {
-                    if i as usize % ctx.cfg.retry_log_every == 0 {
+                    if (i as usize).is_multiple_of(ctx.cfg.retry_log_every) {
                         warn!("validate PD endpoints failed"; "err" => ?e);
                     }
                     let _ = GLOBAL_TIMER_HANDLE
@@ -324,11 +324,11 @@ impl CachedRawClient {
     /// Increases global version only when a new connection is established.
     /// Might panic if `wait_for_ready` isn't called up-front.
     async fn reconnect(&mut self) -> Result<bool> {
-        let force = (|| {
+        let force = {
             fail_point!("pd_client_force_reconnect", |_| true);
             self.channel().check_connectivity_state(true)
                 == ConnectivityState::GRPC_CHANNEL_SHUTDOWN
-        })();
+        };
         if self
             .cache
             .maybe_reconnect(&self.core.context, force)
@@ -405,13 +405,13 @@ async fn reconnect_loop(
         error!("failed to connect pd"; "err" => ?e);
         return;
     }
-    let backoff = (|| {
+    let backoff = {
         fail_point!("pd_client_v2_backoff", |s| {
             use std::str::FromStr;
             ReadableDuration::from_str(&s.unwrap()).unwrap().0
         });
         request_timeout()
-    })();
+    };
     let mut last_connect = StdInstant::now();
     loop {
         if client.channel().wait_for_connected(request_timeout()).await {

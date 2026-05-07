@@ -83,6 +83,7 @@ impl VectorFloat32Ref<'_> {
     }
 
     #[inline]
+    #[allow(clippy::wrong_self_convention)]
     pub fn to_owned(&self) -> VectorFloat32 {
         VectorFloat32 {
             value: self.value.to_owned(),
@@ -216,6 +217,7 @@ impl<'a> VectorFloat32RefMisaligned<'a> {
 
     /// It's safe to convert a misaligned ref to an aligned owned value. We will
     /// copy data with proper alignment.
+    #[allow(clippy::wrong_self_convention)]
     pub fn to_owned(&self) -> VectorFloat32 {
         let mut aligned_data: Vec<OrderedFloat<f32>> = Vec::new();
         aligned_data.resize(self.len(), OrderedFloat(0.0f32));
@@ -231,6 +233,7 @@ impl<'a> VectorFloat32RefMisaligned<'a> {
         }
     }
 
+    #[allow(clippy::wrong_self_convention)]
     pub fn to_aligned_ref(&'a self) -> Result<VectorFloat32Ref<'a>> {
         let align = std::mem::align_of::<f32>();
         let ptr = self.value.as_ptr();

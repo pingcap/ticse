@@ -77,8 +77,10 @@ impl GetObjectOptions {
         // For example:
         // The first 10 bytes: Range: bytes=0-9
         // The last 10 bytes: Range: bytes=-10
-        if self.start_off.is_none() && self.end_off.is_some() {
-            format!("-{}", self.end_off.unwrap())
+        if self.start_off.is_none()
+            && let Some(end_off) = self.end_off
+        {
+            format!("-{}", end_off)
         } else {
             format!(
                 "{}-{}",

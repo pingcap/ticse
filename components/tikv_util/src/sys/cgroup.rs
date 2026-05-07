@@ -275,7 +275,8 @@ fn parse_mountinfos_v2(infos: Vec<MountInfo>) -> HashMap<String, (String, PathBu
 fn build_path(path: &str, root: &str, mount_point: &Path) -> Option<PathBuf> {
     let abs_root = super::super::config::normalize_path(Path::new(root));
     let root = abs_root.to_str().unwrap();
-    if path.starts_with('/') && root.starts_with('/')
+    if path.starts_with('/')
+        && root.starts_with('/')
         && let Some(relative) = path.strip_prefix(root)
     {
         let mut absolute = mount_point.to_owned();

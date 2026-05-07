@@ -542,7 +542,7 @@ impl TxnFileLocks {
 /// Usually you should only use this for creating self-referencing structs, that
 /// bound the actual lifetime to self.
 pub unsafe fn extend_lifetime<'b, T: ?Sized>(r: &'b T) -> &'static T {
-    std::mem::transmute::<&'b T, &'static T>(r)
+    unsafe { std::mem::transmute::<&'b T, &'static T>(r) }
 }
 
 pub fn estimated_entries_by_table_count(table_count: usize) -> u64 {

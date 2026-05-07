@@ -479,6 +479,7 @@ impl Ord for ScalarValueRef<'_> {
     }
 }
 
+#[allow(clippy::non_canonical_partial_ord_impl)]
 impl PartialOrd for ScalarValueRef<'_> {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         match_template_evaltype! {

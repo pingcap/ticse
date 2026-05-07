@@ -3,7 +3,7 @@
 use std::{
     error,
     fmt::{Debug, Display},
-    io::{Error as IoError, ErrorKind},
+    io::Error as IoError,
     result,
 };
 
@@ -17,6 +17,7 @@ pub trait RetryCodedError: Debug + Display + ErrorCodeExt + RetryError + Send + 
 
 /// The error type for encryption.
 #[derive(Debug, Error)]
+#[allow(clippy::enum_variant_names)]
 pub enum Error {
     #[error("Other error {0}")]
     Other(#[from] Box<dyn error::Error + Sync + Send>),
@@ -66,7 +67,7 @@ impl From<Error> for IoError {
     fn from(err: Error) -> IoError {
         match err {
             Error::Io(e) => e,
-            other => IoError::new(ErrorKind::Other, format!("{}", other)),
+            other => IoError::other(format!("{}", other)),
         }
     }
 }

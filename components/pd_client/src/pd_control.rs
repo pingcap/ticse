@@ -19,6 +19,7 @@ use tikv_util::{
 use crate::Config;
 
 #[derive(Debug, thiserror::Error)]
+#[allow(clippy::enum_variant_names)]
 pub enum Error {
     #[error(transparent)]
     Http(HttpClientError),
@@ -692,6 +693,7 @@ impl Operator {
 // Ref: https://github.com/tidbcloud/pd-cse/blob/release-7.1-keyspace/pkg/schedule/operator/kind.go
 #[derive(Debug, PartialEq)]
 #[repr(u32)]
+#[allow(clippy::enum_variant_names)]
 pub enum OpKind {
     OpUnknown = 0,
     OpAdmin = 1 << 0,

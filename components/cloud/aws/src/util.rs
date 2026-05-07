@@ -181,13 +181,13 @@ impl rusoto_credential::ProvideAwsCredentials for RusotoCredentialsWrapper {
                 .map(|a| {
                     warn!(
                         "provide cred expire at {:?}",
-                        a.expiry().map(|t| DateTime::<Utc>::from(t))
+                        a.expiry().map(DateTime::<Utc>::from)
                     );
                     rusoto_credential::AwsCredentials::new(
                         a.access_key_id().to_string(),
                         a.secret_access_key().to_string(),
                         a.session_token().map(|s| s.to_string()),
-                        a.expiry().map(|t| DateTime::<Utc>::from(t)),
+                        a.expiry().map(DateTime::<Utc>::from),
                     )
                 })
                 .map_err(|e| {
@@ -247,7 +247,7 @@ impl ProvideCredentials for DefaultCredentialsProvider {
                     Box::pin(
                         self.default_provider
                             .provide_credentials()
-                            .map_err(|e| CredentialsErrorWrapper(e)),
+                            .map_err(CredentialsErrorWrapper),
                     )
                 },
                 "get_cred_on_premise",

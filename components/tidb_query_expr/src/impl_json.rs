@@ -246,8 +246,8 @@ pub fn json_merge_patch(args: &[Option<JsonRef>]) -> Result<Option<Json>> {
     let mut target = jsons[0].unwrap().to_owned();
 
     if jsons.len() > 1 {
-        for i in 1..jsons.len() {
-            target = Json::merge_patch(target.as_ref(), jsons[i].unwrap())?;
+        for json in jsons.iter().skip(1) {
+            target = Json::merge_patch(target.as_ref(), json.unwrap())?;
         }
     }
     Ok(Some(target.to_owned()))

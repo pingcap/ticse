@@ -147,6 +147,7 @@ impl<'a> JsonRef<'a> {
     }
 
     /// Returns an owned Json via copying
+    #[allow(clippy::wrong_self_convention)]
     pub fn to_owned(&self) -> Json {
         Json {
             type_code: self.type_code,

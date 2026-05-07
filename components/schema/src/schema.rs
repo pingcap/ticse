@@ -547,8 +547,7 @@ impl StorageClassSpec {
     }
 
     fn sort(&mut self) {
-        self.transit_rules
-            .sort_by(|a, b| a.transit_after.cmp(&b.transit_after));
+        self.transit_rules.sort_by_key(|a| a.transit_after);
     }
 
     pub fn target_storage_class(&self, elapsed: StdDuration) -> StorageClass {
@@ -763,14 +762,14 @@ fn decode_default_value_to_datum(ctx: &mut EvalContext, c: &ColumnInfo) -> Resul
         | FieldTypeTp::LongLong => {
             if field_flag as u32 & FieldTypeFlag::UNSIGNED.bits() == FieldTypeFlag::UNSIGNED.bits()
             {
-                default.parse::<u64>().map(|v| Datum::U64(v)).map_err(|e| {
+                default.parse::<u64>().map(Datum::U64).map_err(|e| {
                     tidb_query_datatype::codec::Error::InvalidDataType(format!(
                         "Invalid unsigned integer: {:?}",
                         e
                     ))
                 })
             } else {
-                default.parse::<i64>().map(|v| Datum::I64(v)).map_err(|e| {
+                default.parse::<i64>().map(Datum::I64).map_err(|e| {
                     tidb_query_datatype::codec::Error::InvalidDataType(format!(
                         "Invalid signed integer: {:?}",
                         e
@@ -778,7 +777,7 @@ fn decode_default_value_to_datum(ctx: &mut EvalContext, c: &ColumnInfo) -> Resul
                 })
             }
         }
-        FieldTypeTp::Year => default.parse::<u64>().map(|v| Datum::U64(v)).map_err(|e| {
+        FieldTypeTp::Year => default.parse::<u64>().map(Datum::U64).map_err(|e| {
             tidb_query_datatype::codec::Error::InvalidDataType(format!(
                 "Invalid signed integer: {:?}",
                 e
@@ -786,7 +785,7 @@ fn decode_default_value_to_datum(ctx: &mut EvalContext, c: &ColumnInfo) -> Resul
         }),
 
         FieldTypeTp::Float | FieldTypeTp::Double => {
-            default.parse::<f64>().map(|v| Datum::F64(v)).map_err(|e| {
+            default.parse::<f64>().map(Datum::F64).map_err(|e| {
                 tidb_query_datatype::codec::Error::InvalidDataType(format!(
                     "Invalid float number: {:?}",
                     e
@@ -809,7 +808,7 @@ fn decode_default_value_to_datum(ctx: &mut EvalContext, c: &ColumnInfo) -> Resul
                     c.field_type.decimal as i8,
                     false,
                 )
-                .map(|t| Datum::Time(t))
+                .map(Datum::Time)
                 .map_err(|e| {
                     tidb_query_datatype::codec::Error::InvalidDataType(format!(
                         "Invalid datetime: {:?}",
@@ -823,7 +822,7 @@ fn decode_default_value_to_datum(ctx: &mut EvalContext, c: &ColumnInfo) -> Resul
                     box_try!(TimeType::try_from(field_type_tp)),
                     c.field_type.decimal as i8,
                 )
-                .map(|t| Datum::Time(t))
+                .map(Datum::Time)
                 .map_err(|e| {
                     tidb_query_datatype::codec::Error::InvalidDataType(format!(
                         "Invalid datetime: {:?}",
@@ -838,7 +837,7 @@ fn decode_default_value_to_datum(ctx: &mut EvalContext, c: &ColumnInfo) -> Resul
                     c.field_type.decimal as i8,
                     false,
                 )
-                .map(|t| Datum::Time(t))
+                .map(Datum::Time)
                 .map_err(|e| {
                     tidb_query_datatype::codec::Error::InvalidDataType(format!(
                         "Invalid datetime: {:?}",
@@ -857,7 +856,7 @@ fn decode_default_value_to_datum(ctx: &mut EvalContext, c: &ColumnInfo) -> Resul
             Ok(Datum::Bytes(default.as_bytes().to_vec()))
         }
         FieldTypeTp::Duration => {
-            parse_duration(default.as_str(), c.field_type.decimal as i8).map(|v| Datum::Dur(v))
+            parse_duration(default.as_str(), c.field_type.decimal as i8).map(Datum::Dur)
         }
         FieldTypeTp::Enum => {
             let elems = c.field_type.elems.as_ref().ok_or_else(|| {

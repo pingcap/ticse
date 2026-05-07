@@ -65,8 +65,7 @@ impl ProcessCollector {
         if let Ok(boot_time) = procfs::boot_time_secs()
             && let Ok(p) = procfs::process::Process::myself()
         {
-            start_time
-                .set(p.stat.starttime as i64 / thread::ticks_per_second() + boot_time as i64);
+            start_time.set(p.stat.starttime as i64 / thread::ticks_per_second() + boot_time as i64);
         }
 
         Self {

@@ -133,6 +133,7 @@ mod parser {
         let (mut rest, hour) = number(input)?;
         hhmmss[0] = hour;
 
+        #[allow(clippy::needless_range_loop)]
         for i in 1..=2 {
             if let Ok((remain, _)) = colon(rest) {
                 let (remain, num) = number(remain)?;
@@ -631,6 +632,7 @@ impl PartialEq for Duration {
 
 impl Eq for Duration {}
 
+#[allow(clippy::non_canonical_partial_ord_impl)]
 impl PartialOrd for Duration {
     #[inline]
     fn partial_cmp(&self, rhs: &Duration) -> Option<Ordering> {

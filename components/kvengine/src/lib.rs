@@ -1,7 +1,6 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
 #![feature(core_intrinsics)]
-#![feature(cell_update)]
 #![feature(async_fn_track_caller)]
 #![feature(debug_closure_helpers)]
 #![feature(unboxed_closures)]
