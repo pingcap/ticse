@@ -2603,13 +2603,10 @@ impl ReplicationWorker {
         keyspace_regions.iter().for_each(|&region_id| {
             self.remove_region(region_id);
         });
-        let remove_res = self
-            .merged_engine
-            .remove_keyspace(keyspace_id)
-            .map_err(Error::from);
+        self.merged_engine.remove_keyspace(keyspace_id);
         self.runtime.spawn(async move {
-            let destroy_res = ks.destroy().await;
-            cb(remove_res.and(destroy_res));
+            let res = ks.destroy().await;
+            cb(res);
         });
     }
 
@@ -2623,7 +2620,7 @@ impl ReplicationWorker {
                 sp_mgr.remove_changefeed(keyspace_id, changefeed_id);
             }
             self.merged_engine
-                .set_keyspace_states(keyspace_id, ks.get_states().marshal())?
+                .set_keyspace_states(keyspace_id, ks.get_states().marshal());
         };
         Ok(())
     }

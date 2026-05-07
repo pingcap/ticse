@@ -103,9 +103,7 @@ fn test_merged_engine_once() {
     let mut keyspaces = HashMap::default();
     keyspaces.insert(keyspace_id, Bytes::new());
     merged_engine.load_all_shards(&keyspaces).unwrap();
-    merged_engine
-        .set_keyspace_states(keyspace_id, vec![0].into())
-        .unwrap();
+    merged_engine.set_keyspace_states(keyspace_id, vec![0].into());
     let all_shards = merged_kv.get_all_shard_id_vers();
     assert_eq!(all_shards.len(), 2);
     let mut ref_store = kv_engine_to_ref_store(&merged_kv);
