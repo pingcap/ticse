@@ -332,14 +332,33 @@ impl Drop for RecoverTxnFileLocksContext<'_> {
 
 #[cfg(test)]
 mod tests {
-    use bytes::Bytes;
-    use kvenginepb::{ChangeSet, TxnFileRef};
-    use kvproto::raft_cmdpb::{AdminCmdType, AdminRequest, RaftCmdRequest};
-    use protobuf::Message;
-    use raft_proto::eraftpb::{Entry, EntryType};
-    use rfstore::store::{AffectMemtable, CustomBuilder, PeerTag, ProposalContext, RegionIdVer};
+    use std::sync::Arc;
 
-    use super::get_affect_memtable_for_recover_entry;
+    use bytes::Bytes;
+    use cloud_encryption::{EncryptionKeyManager, MasterKey};
+    use kvengine::{GLOBAL_SHARD_END_KEY, ShardMeta};
+    use kvenginepb::{ChangeSet, Snapshot, TxnFileRef};
+    use kvproto::{
+        metapb,
+        raft_cmdpb::{AdminCmdType, AdminRequest, RaftCmdRequest},
+        raft_serverpb::{PeerState, RegionLocalState},
+    };
+    use protobuf::Message;
+    use raft_proto::eraftpb::{Entry, EntryType, HardState};
+    use rfengine::{RfEngine, WriteBatch, raft_state_key};
+    use rfstore::store::{
+        AffectMemtable, CustomBuilder, PeerTag, ProposalContext, RAFT_INIT_LOG_INDEX, RegionIdVer,
+        state::RaftState, write_engine_meta, write_peer_state,
+    };
+    use tempfile::TempDir;
+    use tikv_util::codec::bytes::encode_bytes;
+    use txn_types::LockType;
+
+    use super::{Preprocessor, RecoverTxnFileLocksContext, get_affect_memtable_for_recover_entry};
+    use crate::RegionProgress;
+
+    const TEST_STORE_ID: u64 = 1024;
+    const TEST_KEYSPACE_ID: u32 = 1;
 
     fn build_preprocess_entry(cmd: &RaftCmdRequest) -> Entry {
         let mut entry = Entry::default();
@@ -347,6 +366,169 @@ mod tests {
         entry.set_context(ProposalContext::PRE_PROCESS.to_vec().into());
         entry.set_data(Bytes::from(cmd.write_to_bytes().unwrap()));
         entry
+    }
+
+    fn build_txn_file_ref_entry(
+        log_index: u64,
+        shard_ver: u64,
+        start_ts: u64,
+        lock_val_prefix: Vec<u8>,
+        user_meta: Vec<u8>,
+    ) -> Entry {
+        let mut txn_file_ref = TxnFileRef::new();
+        txn_file_ref.set_start_ts(start_ts);
+        txn_file_ref.set_shard_ver(shard_ver);
+        txn_file_ref.set_chunk_ids(vec![log_index]);
+        txn_file_ref.set_inner_lower_bound(vec![]);
+        txn_file_ref.set_inner_upper_bound(GLOBAL_SHARD_END_KEY.to_vec());
+        if !lock_val_prefix.is_empty() {
+            txn_file_ref.set_lock_val_prefix(lock_val_prefix);
+        }
+        if !user_meta.is_empty() {
+            txn_file_ref.set_user_meta(user_meta);
+        }
+
+        let mut builder = CustomBuilder::new();
+        builder.set_txn_file(&txn_file_ref);
+        let mut cmd = RaftCmdRequest::default();
+        cmd.set_custom_request(builder.build());
+
+        let mut entry = build_preprocess_entry(&cmd);
+        entry.set_term(1);
+        entry.set_index(log_index);
+        entry
+    }
+
+    fn make_lock_prefix(primary: Vec<u8>, start_ts: u64) -> Vec<u8> {
+        let mut lock = txn_types::Lock::new(
+            LockType::Put,
+            primary,
+            start_ts.into(),
+            3_000,
+            None,
+            0.into(),
+            100,
+            (start_ts + 1).into(),
+        );
+        lock.is_txn_file = true;
+        lock.to_bytes()
+    }
+
+    fn new_region_state(region_id: u64, region_ver: u64) -> RegionLocalState {
+        let mut region = metapb::Region::default();
+        region.set_id(region_id);
+        region.set_start_key(encode_bytes(b"a"));
+        region.set_end_key(encode_bytes(b"z"));
+        region.mut_region_epoch().set_version(region_ver);
+        region.mut_region_epoch().set_conf_ver(1);
+        let mut peer = metapb::Peer::default();
+        peer.set_id(region_id);
+        peer.set_store_id(TEST_STORE_ID);
+        region.set_peers(vec![peer].into());
+
+        let mut state = RegionLocalState::default();
+        state.set_region(region);
+        state.set_state(PeerState::Normal);
+        state
+    }
+
+    fn new_shard_meta(region_id: u64, region_ver: u64) -> ShardMeta {
+        let mut snap = Snapshot::default();
+        snap.set_outer_start(b"a".to_vec());
+        snap.set_outer_end(b"z".to_vec());
+
+        let mut cs = ChangeSet::default();
+        cs.set_shard_id(region_id);
+        cs.set_shard_ver(region_ver);
+        cs.set_sequence(RAFT_INIT_LOG_INDEX);
+        cs.set_snapshot(snap);
+        let mut meta = ShardMeta::new(TEST_STORE_ID, &cs);
+        meta.seq = RAFT_INIT_LOG_INDEX;
+        meta.data_sequence = RAFT_INIT_LOG_INDEX;
+        meta
+    }
+
+    fn new_raft_state(peer_id: u64, last_index: u64, last_preprocessed_index: u64) -> RaftState {
+        let mut raft_state = RaftState::default();
+        let mut hs = HardState::default();
+        hs.set_term(7);
+        hs.set_vote(peer_id);
+        hs.set_commit(last_index);
+        raft_state.set_hard_state(&hs);
+        raft_state.set_last_index(last_index);
+        raft_state.set_last_preprocessed_index(last_preprocessed_index);
+        raft_state
+    }
+
+    fn encode_raft_state(raft_state: &RaftState) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(40);
+        let hs = raft_state.get_hard_state();
+        buf.extend_from_slice(&raft_state.get_term().to_le_bytes());
+        buf.extend_from_slice(&hs.get_vote().to_le_bytes());
+        buf.extend_from_slice(&raft_state.get_commit().to_le_bytes());
+        buf.extend_from_slice(&raft_state.get_last_index().to_le_bytes());
+        buf.extend_from_slice(&raft_state.get_last_preprocessed_index().to_le_bytes());
+        buf
+    }
+
+    struct RecoverTestEnv {
+        _dir: TempDir,
+        raft: RfEngine,
+        preprocessor: Preprocessor,
+        progress: RegionProgress,
+    }
+
+    fn seed_recover_test_peer(
+        region_id: u64,
+        region_ver: u64,
+        shard_meta: ShardMeta,
+        raft_state: RaftState,
+        entries: &[Entry],
+    ) -> RecoverTestEnv {
+        let dir = tempfile::Builder::new()
+            .prefix("merged_engine_preprocessor_recover_")
+            .tempdir()
+            .unwrap();
+        let raft =
+            RfEngine::open(dir.path(), &rfengine::RfEngineConfig::default(), None, None).unwrap();
+        raft.set_engine_id(TEST_STORE_ID);
+
+        let region_state = new_region_state(region_id, region_ver);
+        let mut wb = WriteBatch::new();
+        write_peer_state(
+            &mut wb,
+            region_id,
+            region_state.get_region(),
+            PeerState::Normal,
+            None,
+        );
+        write_engine_meta(&mut wb, region_id, &shard_meta);
+        wb.set_state(
+            region_id,
+            region_id,
+            TEST_KEYSPACE_ID,
+            &raft_state_key(region_ver),
+            &encode_raft_state(&raft_state),
+        );
+        for entry in entries {
+            wb.append_raft_log(region_id, region_id, TEST_KEYSPACE_ID, entry);
+        }
+        raft.write(wb).unwrap();
+
+        let preprocessor = Preprocessor::from_shard_meta(
+            &raft,
+            TEST_STORE_ID,
+            shard_meta,
+            &MasterKey::new(&[1u8; 32]),
+            Arc::new(EncryptionKeyManager::new()),
+        );
+
+        RecoverTestEnv {
+            _dir: dir,
+            raft,
+            preprocessor,
+            progress: RegionProgress::new(TEST_KEYSPACE_ID, region_id),
+        }
     }
 
     #[test]
@@ -455,5 +637,204 @@ mod tests {
             "mismatched shard version should be skipped in recover, got: {:?}",
             affect_memtable
         );
+    }
+
+    #[test]
+    fn test_recover_txn_file_locks_without_parent() {
+        let region_id = 11;
+        let region_ver = 1;
+        let start_ts = 100;
+        let expected_lock = make_lock_prefix(b"primary-a".to_vec(), start_ts);
+        let entry = build_txn_file_ref_entry(
+            RAFT_INIT_LOG_INDEX + 1,
+            region_ver,
+            start_ts,
+            expected_lock.clone(),
+            vec![],
+        );
+        let raft_state = new_raft_state(region_id, entry.index, entry.index);
+        let shard_meta = new_shard_meta(region_id, region_ver);
+        let mut env =
+            seed_recover_test_peer(region_id, region_ver, shard_meta, raft_state, &[entry]);
+        let mut ctx = RecoverTxnFileLocksContext::new(TEST_STORE_ID, &env.raft);
+
+        env.preprocessor
+            .recover(
+                &mut ctx.as_ref(),
+                &mut env.progress,
+                RAFT_INIT_LOG_INDEX + 2,
+            )
+            .unwrap();
+
+        let locks = env.preprocessor.shard_meta().unwrap().txn_file_locks();
+        assert!(env.preprocessor.shard_meta().unwrap().has_txn_file_locks());
+        assert_eq!(locks.len(), 1);
+        assert_eq!(locks.seq(), RAFT_INIT_LOG_INDEX + 1);
+        assert_eq!(
+            locks.get_locks().get(&start_ts).unwrap().as_ref(),
+            expected_lock.as_slice()
+        );
+        let lock_info = locks
+            .get_lock_infos_by_start_tss(b"target-key", [start_ts])
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert_eq!(lock_info.get_lock_version(), start_ts);
+        assert_eq!(lock_info.get_primary_lock(), b"primary-a");
+        assert!(lock_info.get_is_txn_file());
+    }
+
+    #[test]
+    fn test_recover_txn_file_locks_respects_exclusive_high_idx() {
+        let region_id = 12;
+        let region_ver = 1;
+        let first_start_ts = 101;
+        let second_start_ts = 202;
+        let first = build_txn_file_ref_entry(
+            RAFT_INIT_LOG_INDEX + 1,
+            region_ver,
+            first_start_ts,
+            make_lock_prefix(b"primary-a".to_vec(), first_start_ts),
+            vec![],
+        );
+        let second = build_txn_file_ref_entry(
+            RAFT_INIT_LOG_INDEX + 2,
+            region_ver,
+            second_start_ts,
+            make_lock_prefix(b"primary-b".to_vec(), second_start_ts),
+            vec![],
+        );
+        let raft_state = new_raft_state(region_id, second.index, second.index);
+        let shard_meta = new_shard_meta(region_id, region_ver);
+        let mut env = seed_recover_test_peer(
+            region_id,
+            region_ver,
+            shard_meta,
+            raft_state,
+            &[first, second],
+        );
+        let mut ctx = RecoverTxnFileLocksContext::new(TEST_STORE_ID, &env.raft);
+
+        env.preprocessor
+            .recover(
+                &mut ctx.as_ref(),
+                &mut env.progress,
+                RAFT_INIT_LOG_INDEX + 2,
+            )
+            .unwrap();
+
+        let locks = env.preprocessor.shard_meta().unwrap().txn_file_locks();
+        assert_eq!(locks.len(), 1);
+        assert_eq!(locks.seq(), RAFT_INIT_LOG_INDEX + 1);
+        assert!(locks.get_locks().contains_key(&first_start_ts));
+        assert!(!locks.get_locks().contains_key(&second_start_ts));
+    }
+
+    #[test]
+    fn test_recover_skips_mismatched_txn_file_ref_version() {
+        let region_id = 13;
+        let region_ver = 1;
+        let existing_start_ts = 301;
+        let existing_lock = make_lock_prefix(b"existing-primary".to_vec(), existing_start_ts);
+        let entry = build_txn_file_ref_entry(
+            RAFT_INIT_LOG_INDEX + 1,
+            region_ver + 1,
+            303,
+            make_lock_prefix(b"primary-a".to_vec(), 303),
+            vec![],
+        );
+        let raft_state = new_raft_state(region_id, entry.index, entry.index);
+        let mut shard_meta = new_shard_meta(region_id, region_ver);
+        let mut existing_ref = TxnFileRef::new();
+        existing_ref.set_start_ts(existing_start_ts);
+        existing_ref.set_lock_val_prefix(existing_lock.clone());
+        shard_meta.merge_txn_file_ref(&existing_ref, RAFT_INIT_LOG_INDEX);
+        let mut env =
+            seed_recover_test_peer(region_id, region_ver, shard_meta, raft_state, &[entry]);
+        let mut ctx = RecoverTxnFileLocksContext::new(TEST_STORE_ID, &env.raft);
+
+        env.preprocessor
+            .recover(
+                &mut ctx.as_ref(),
+                &mut env.progress,
+                RAFT_INIT_LOG_INDEX + 2,
+            )
+            .unwrap();
+
+        let shard_meta = env.preprocessor.shard_meta().unwrap();
+        assert!(shard_meta.has_txn_file_locks());
+        assert_eq!(shard_meta.txn_file_locks().len(), 1);
+        assert_eq!(shard_meta.txn_file_locks().seq(), RAFT_INIT_LOG_INDEX);
+        assert_eq!(
+            shard_meta
+                .txn_file_locks()
+                .get_locks()
+                .get(&existing_start_ts)
+                .unwrap()
+                .as_ref(),
+            existing_lock.as_slice()
+        );
+    }
+
+    #[test]
+    fn test_recover_parent_shard_meta_txn_file_locks() {
+        let region_id = 20;
+        let region_ver = 1;
+        let first_start_ts = 404;
+        let second_start_ts = 405;
+        let first = build_txn_file_ref_entry(
+            RAFT_INIT_LOG_INDEX + 1,
+            region_ver,
+            first_start_ts,
+            make_lock_prefix(b"parent-primary-a".to_vec(), first_start_ts),
+            vec![],
+        );
+        let second = build_txn_file_ref_entry(
+            RAFT_INIT_LOG_INDEX + 2,
+            region_ver,
+            second_start_ts,
+            make_lock_prefix(b"parent-primary-b".to_vec(), second_start_ts),
+            vec![],
+        );
+        let raft_state = new_raft_state(region_id, second.index, second.index);
+        let mut shard_meta = new_shard_meta(region_id, region_ver);
+        shard_meta.data_sequence = RAFT_INIT_LOG_INDEX + 2;
+        shard_meta.parent = Some(Box::new(new_shard_meta(region_id, region_ver)));
+        let parent_shard_meta = shard_meta.parent.as_deref().unwrap().clone();
+        let mut env = seed_recover_test_peer(
+            region_id,
+            region_ver,
+            shard_meta.clone(),
+            raft_state,
+            &[first, second],
+        );
+        env.preprocessor = Preprocessor::from_shard_meta(
+            &env.raft,
+            TEST_STORE_ID,
+            parent_shard_meta,
+            &MasterKey::new(&[1u8; 32]),
+            Arc::new(EncryptionKeyManager::new()),
+        );
+        let mut ctx = RecoverTxnFileLocksContext::new(TEST_STORE_ID, &env.raft);
+
+        env.preprocessor
+            .recover(
+                &mut ctx.as_ref(),
+                &mut env.progress,
+                shard_meta.data_sequence,
+            )
+            .unwrap();
+
+        let locks = env.preprocessor.shard_meta().unwrap().txn_file_locks();
+        assert_eq!(locks.len(), 1);
+        assert_eq!(locks.seq(), RAFT_INIT_LOG_INDEX + 1);
+        let lock_info = locks
+            .get_lock_infos_by_start_tss(b"target-key", [first_start_ts])
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert_eq!(lock_info.get_primary_lock(), b"parent-primary-a");
+        assert!(lock_info.get_is_txn_file());
+        assert!(!locks.get_locks().contains_key(&second_start_ts));
     }
 }
