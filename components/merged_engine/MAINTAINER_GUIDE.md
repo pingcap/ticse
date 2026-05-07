@@ -75,6 +75,9 @@
 - The manifest is persisted at the end of `sync_merged` after apply completes.
 - A crash before `sync_merged` simply discards in-memory WAL progress and
   triggers a fresh fetch on restart, which is safe.
+- Keyspace add/remove state is different: replication_worker persists keyspace
+  manifest state immediately on add/remove so lifecycle admission changes are
+  durable before success is reported.
 
 ### Preprocessor
 - Rewrites Raft entries so region metadata matches the merged store.
@@ -305,6 +308,8 @@
   and shard meta iteration.
 - `load_region_shard` loads a single region shard into kvengine using the
   latest shard meta persisted in merged rfengine (used by lazy shard loading).
+- `remove_keyspace` removes keyspace shards and durably removes manifest state
+  for that keyspace before returning success to replication_worker.
 - `register_region_change_observer` allows replication_worker to observe merged
   region create/update/destroy events via `CoprocessorHost`; destroy for merge
   sources is emitted at commit-merge acceptance (logical destroy), not delayed

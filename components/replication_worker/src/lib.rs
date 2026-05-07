@@ -247,6 +247,18 @@ pub trait KeyspaceService: Send {
     fn get_pd_client(&self) -> Arc<dyn PdClient>;
 }
 
+/// Worker-local lifecycle token for one keyspace add/remove generation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct KeyspaceIncarnation(pub u64);
+
+/// Exact identity for queued region work inside one keyspace lifecycle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RegionIdentity {
+    pub region_id: u64,
+    pub region_version: u64,
+    pub keyspace_incarnation: KeyspaceIncarnation,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PinnedLoadTrigger {
     /// Triggered by merged_engine region create/update events.
@@ -279,6 +291,9 @@ pub enum CdcMsg {
     },
     LoadRegionShard {
         region_id: u64,
+        region_version: u64,
+        keyspace_id: u32,
+        keyspace_incarnation: KeyspaceIncarnation,
         attempt_token: u64,
         prepare_res: Result<()>,
         permit: Option<tokio::sync::OwnedSemaphorePermit>,
@@ -299,11 +314,13 @@ pub enum CdcMsg {
     SpawnRegisterHandler {
         request: ChangeDataRequest,
         conn_id: ConnId,
+        identity: RegionIdentity,
         snap_access: SnapAccess,
     },
     ResumeRegister {
         conn_id: ConnId,
         request_id: RequestId,
+        identity: RegionIdentity,
         snap_access: SnapAccess,
         init_id: InitId,
     },
@@ -312,32 +329,42 @@ pub enum CdcMsg {
         conn_id: ConnId,
         request_id: RequestId,
         init_id: InitId,
+        identity: RegionIdentity,
         err_opt: Option<cdc::Error>,
     },
     SpawnScanLocks {
+        identity: RegionIdentity,
         snap_access: SnapAccess,
     },
     ScanLocksResult {
         region_id: u64,
+        identity: RegionIdentity,
         locks: Result<Vec<(Vec<u8>, TimeStamp)>>,
         snap_version: SnapVersion,
     },
     Applied {
         region_id: u64,
+        keyspace_incarnation: KeyspaceIncarnation,
         region_events: RegionEvents,
     },
     AppliedAdmin {
         region_id: u64,
         region_version: u64,
+        keyspace_id: u32,
+        keyspace_incarnation: Option<KeyspaceIncarnation>,
         admin: AdminRequest,
     },
     /// Region is logically destroyed by a topology change in merged_engine.
     RegionDestroyed {
         region_id: u64,
         region_version: u64,
+        keyspace_id: u32,
+        keyspace_incarnation: Option<KeyspaceIncarnation>,
     },
     EnsurePinnedShardLoaded {
         region_id: u64,
+        keyspace_id: u32,
+        keyspace_incarnation: KeyspaceIncarnation,
         trigger: PinnedLoadTrigger,
     },
     Deregister(Deregister),
@@ -389,6 +416,7 @@ struct ReplicationService {
     kv: kvengine::Engine,
     raft: RfEngine,
     scheduler: tikv_util::mpsc::Sender<CdcMsg>,
+    enabled_keyspaces: Arc<dashmap::DashMap<u32, KeyspaceIncarnation>>,
     load_shards_mode: LoadShardsMode,
     memory_quota: Arc<MemoryQuota>,
     runtime: tokio::runtime::Handle,
@@ -414,6 +442,7 @@ impl ReplicationService {
         kv: kvengine::Engine,
         raft: RfEngine,
         scheduler: tikv_util::mpsc::Sender<CdcMsg>,
+        enabled_keyspaces: Arc<dashmap::DashMap<u32, KeyspaceIncarnation>>,
         load_shards_mode: LoadShardsMode,
         runtime: tokio::runtime::Handle,
         pd_endpoints: Vec<String>,
@@ -446,6 +475,7 @@ impl ReplicationService {
             kv,
             raft,
             scheduler,
+            enabled_keyspaces,
             load_shards_mode,
             memory_quota: Arc::new(MemoryQuota::new(1024 * 1024 * 1024)),
             runtime,
@@ -545,9 +575,24 @@ impl ReplicationService {
             return None;
         }
 
-        let _ = self
-            .scheduler
-            .send(CdcMsg::EnsurePinnedShardLoaded { region_id, trigger });
+        let region_state = rfstore::store::load_last_peer_state(&self.raft, region_id)?;
+        if merged_engine::peer_is_skippable(&region_state) {
+            return None;
+        }
+        let region = region_state.get_region();
+        let keyspace_id =
+            ApiV2::get_u32_keyspace_id_by_key(region.get_start_key()).unwrap_or_default();
+        let keyspace_incarnation = self
+            .enabled_keyspaces
+            .get(&keyspace_id)
+            .map(|entry| *entry.value())?;
+
+        let _ = self.scheduler.send(CdcMsg::EnsurePinnedShardLoaded {
+            region_id,
+            keyspace_id,
+            keyspace_incarnation,
+            trigger,
+        });
 
         let mut region_err = kvproto::errorpb::Error::default();
         region_err

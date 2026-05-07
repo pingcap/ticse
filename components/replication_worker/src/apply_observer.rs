@@ -1,6 +1,6 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{collections::HashMap, fmt};
+use std::{collections::HashMap, fmt, sync::Arc};
 
 use api_version::ApiV2;
 use bytes::Buf;
@@ -23,12 +23,13 @@ use tikv_util::{debug, error, info, mpsc::Sender, trace};
 use tokio::task::JoinHandle;
 use txn_types::{Lock, LockType, TimeStamp};
 
-use crate::{CdcMsg, metrics::REP_TXN_FILE_COUNTER_VEC};
+use crate::{CdcMsg, KeyspaceIncarnation, metrics::REP_TXN_FILE_COUNTER_VEC};
 
 pub struct CdcApplyObserver {
     store_id: u64,
     kv: kvengine::Engine,
     sender: Sender<CdcMsg>,
+    enabled_keyspaces: Arc<dashmap::DashMap<u32, KeyspaceIncarnation>>,
     runtime: tokio::runtime::Handle,
     join_handles: HashMap<u64 /* region_id */, Vec<JoinHandle<EventBuilder>>>,
 }
@@ -56,19 +57,35 @@ impl CdcApplyObserver {
         sender: Sender<CdcMsg>,
         runtime: tokio::runtime::Handle,
     ) -> Self {
+        Self::new_with_enabled_keyspaces(kv, sender, Arc::new(dashmap::DashMap::new()), runtime)
+    }
+
+    pub(crate) fn new_with_enabled_keyspaces(
+        kv: kvengine::Engine,
+        sender: Sender<CdcMsg>,
+        enabled_keyspaces: Arc<dashmap::DashMap<u32, KeyspaceIncarnation>>,
+        runtime: tokio::runtime::Handle,
+    ) -> Self {
         let store_id = kv.get_engine_id();
         Self {
             store_id,
             kv,
             sender,
+            enabled_keyspaces,
             runtime,
             join_handles: HashMap::default(),
         }
     }
 
-    fn send_applied_msg(sender: &Sender<CdcMsg>, region_id: u64, region_events: RegionEvents) {
+    fn send_applied_msg(
+        sender: &Sender<CdcMsg>,
+        region_id: u64,
+        keyspace_incarnation: KeyspaceIncarnation,
+        region_events: RegionEvents,
+    ) {
         let msg = CdcMsg::Applied {
             region_id,
+            keyspace_incarnation,
             region_events,
         };
         if let Err(e) = sender.send(msg) {
@@ -79,18 +96,26 @@ impl CdcApplyObserver {
 
     async fn flush_region_async(&mut self, region_id: u64) {
         if let Some(handles) = self.join_handles.remove(&region_id) {
-            Self::flush_region_impl(region_id, handles, self.sender.clone()).await;
+            Self::flush_region_impl(
+                region_id,
+                handles,
+                self.enabled_keyspaces.clone(),
+                self.sender.clone(),
+            )
+            .await;
         };
     }
 
     async fn flush_region_impl(
         region_id: u64,
         handles: Vec<JoinHandle<EventBuilder>>,
+        enabled_keyspaces: Arc<dashmap::DashMap<u32, KeyspaceIncarnation>>,
         sender: Sender<CdcMsg>,
     ) {
         debug_assert!(!handles.is_empty());
 
         let mut events = RegionEvents::default();
+        let mut keyspace_id = None;
         for (idx, handle) in handles.into_iter().enumerate() {
             // It's verbose to handle the task cancelled here.
             // Make sure the replication worker is stopped before tokio runtime shutdown.
@@ -98,6 +123,7 @@ impl CdcApplyObserver {
 
             if idx == 0 {
                 events.region_version = event_builder.region_version();
+                keyspace_id = Some(event_builder.keyspace_id());
             } else {
                 debug_assert_eq!(
                     events.region_version,
@@ -105,22 +131,33 @@ impl CdcApplyObserver {
                     "region version changed, region_id: {}",
                     region_id,
                 );
+                debug_assert_eq!(keyspace_id, Some(event_builder.keyspace_id()));
             }
 
             events.events.push(event_builder.build_event());
             events.tracked_locks.extend(event_builder.tracked_locks);
         }
+        let Some(keyspace_id) = keyspace_id else {
+            return;
+        };
+        let Some(keyspace_incarnation) = enabled_keyspaces
+            .get(&keyspace_id)
+            .map(|entry| *entry.value())
+        else {
+            return;
+        };
         // Note: `sender` should be unbounded.
-        Self::send_applied_msg(&sender, region_id, events);
+        Self::send_applied_msg(&sender, region_id, keyspace_incarnation, events);
     }
 
     async fn flush_all(&mut self) {
         let mut join_set = tokio::task::JoinSet::new();
         for (region_id, handles) in self.join_handles.drain() {
             let sender = self.sender.clone();
+            let enabled_keyspaces = self.enabled_keyspaces.clone();
             join_set.spawn_on(
                 async move {
-                    Self::flush_region_impl(region_id, handles, sender).await;
+                    Self::flush_region_impl(region_id, handles, enabled_keyspaces, sender).await;
                 },
                 &self.runtime,
             );
@@ -182,9 +219,17 @@ impl ApplyObserver for CdcApplyObserver {
             let tag = ShardTag::new(self.store_id, IdVer::new(region_id, region_version));
             self.flush_region(region_id);
             info!("{} on apply admin {:?}", tag, admin; "log_index" => log_index);
+            let snap_access = self.kv.get_snap_access(region_id).unwrap();
+            let keyspace_id = snap_access.get_keyspace_id();
+            let keyspace_incarnation = self
+                .enabled_keyspaces
+                .get(&keyspace_id)
+                .map(|entry| *entry.value());
             let msg = CdcMsg::AppliedAdmin {
                 region_id,
                 region_version,
+                keyspace_id,
+                keyspace_incarnation,
                 admin: admin.clone(),
             };
             if let Err(e) = self.sender.send(msg) {
@@ -223,6 +268,10 @@ impl EventBuilder {
 
     fn region_version(&self) -> u64 {
         self.snap_access.get_version()
+    }
+
+    fn keyspace_id(&self) -> u32 {
+        self.snap_access.get_keyspace_id()
     }
 
     #[inline]

@@ -772,14 +772,20 @@ Add keyspace (simplified):
 1) Validate TiCDC endpoint readiness for the keyspace.
 2) Pause meta pack compaction to avoid racing with shard preparation.
 3) Prepare shard metadata twice to reduce WAL race windows.
-4) Load shards into merged_engine and persist keyspace state.
-5) Start reporting regions to the keyspace PD.
+4) Mint a fresh worker-local `KeyspaceIncarnation` for the keyspace id.
+5) Load shards into merged_engine and persist keyspace state.
+6) Start reporting regions to the keyspace PD.
+7) Publish the active incarnation for concurrent readers only after install is
+   durable.
 
 Remove keyspace (simplified):
 1) Reject if changefeeds still exist.
-2) Unregister from safepoint management.
-3) Remove regions and drop manifest state.
-4) Tear down PD and TiCDC services if in Kubernetes mode.
+2) Revoke the published incarnation before async cleanup can observe stale
+   state.
+3) Drain lazy pending work and delegates for that incarnation.
+4) Unregister from safepoint management.
+5) Remove regions and durably remove manifest state.
+6) Tear down PD and TiCDC services if in Kubernetes mode.
 
 Why the double preparation exists:
 - rfengine continues to append WAL during keyspace add.
@@ -798,6 +804,9 @@ Why this design exists:
 ### 14.3 Apply observer and resolved-ts
 
 - Apply observer converts applied write batches into CDC events.
+- Applied/admin/destroy work snapshots the currently published keyspace
+  incarnation so stale lifecycle work can be dropped later by exact-match
+  identity checks.
 - Lock scanning builds the resolver state for resolved-ts.
 - resolved-ts only advances when regions are synced and lock scans complete.
 
@@ -809,6 +818,9 @@ Resolved-ts timing detail:
 - last_update_ts advances only after merged_engine has applied a full target.
 - resolved-ts is derived from last_update_ts, not wall clock time.
 - region_is_synced gates emission to avoid outrunning WAL replay.
+- Delegate revalidation also checks that the published keyspace incarnation
+  still matches the delegate identity; stale delegates are actively removed
+  instead of being left for a later path to discover.
 
 Apply observer flush boundary:
 - Flushing before scans avoids duplicate events and lock mis-ordering.

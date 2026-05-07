@@ -115,6 +115,8 @@
 - The worker starts the keyspace service asynchronously on the runtime.
 - It validates that the keyspace TiCDC endpoint is ready before finishing the
   add flow.
+- Every successful add mints a fresh worker-local `KeyspaceIncarnation` for the
+  keyspace id.
 - In eager mode (default):
   - It pauses meta pack compaction to prevent prepared shard files from being
     compacted mid-load.
@@ -126,6 +128,8 @@
   - Shards are materialized per-region on CDC register.
 - It starts a periodic region-report loop to rep-pd for that keyspace.
 - It registers the keyspace with the safepoint manager.
+- Only after the runtime state is installed and manifest state is persisted does
+  the worker publish the active incarnation to concurrent readers.
 
 ### Load shard metas, why two passes
 - During keyspace add, rfengine continues to append WAL.
@@ -141,9 +145,15 @@
 ### Remove keyspace flow
 - The scheduler receives `DELETE /cdc/keyspace` and sends `CdcMsg::RemoveKeyspace`.
 - The worker rejects removal if any changefeeds remain in the keyspace state.
+- It revokes the published keyspace incarnation before draining async work.
+- It removes the authoritative worker-thread keyspace entry for that
+  incarnation.
+- It drains pending lazy registers and in-flight shard loads for that
+  incarnation with `region_not_found`.
+- It removes delegates that still belong to the removed incarnation.
 - It unregisters the keyspace from safepoint management.
-- It removes all regions from merged_engine and drops the keyspace manifest
-  state.
+- It removes all regions from merged_engine and durably removes the keyspace
+  manifest state before reporting success.
 - It destroys PD/CDC services (in Kubernetes mode) asynchronously.
 
 ### Keyspace state persistence
@@ -203,9 +213,12 @@
 - If `replication_worker.lazy_load.enabled = true` and the kvengine shard is
   missing at register:
   - The worker validates the region via rfengine and ensures the keyspace is
-    active.
+    active for the currently published `KeyspaceIncarnation`.
   - The request is recorded as pending and a per-region shard load is
     scheduled (deduplicated by region).
+  - Pending registers and in-flight shard loads carry the keyspace incarnation.
+    Work for an older incarnation or older region version is failed or dropped
+    instead of being resumed under the new lifecycle.
   - Shard prepare (remote file prefetch) runs in the background; load+recover
     runs synchronously on the worker loop.
   - If shard meta is still unavailable during prepare (`ShardMetaNotReady`),
@@ -221,6 +234,9 @@
   load semaphore, pending registers, and in-flight loads) is stored in a
   worker mode enum (`Eager` vs `Lazy`) so eager mode does not maintain lazy
   bookkeeping.
+- The concurrent publication is a `DashMap<keyspace_id, incarnation>` used by
+  observers and read-triggered pinned loads. It is an admission token only; the
+  worker thread remains authoritative.
 - Separately from CDC register-driven loads, the worker also pins TiDB meta
   shards per keyspace and schedules the same two-stage shard load so `kv_get`
   / `kv_scan` can serve TiDB schema/meta reads even when most table shards
@@ -286,10 +302,18 @@
 - `last_update_ts` must be non-zero (merged_engine has advanced).
 - The region must be present in merged_engine and in a synced state.
 - The resolver must have completed lock scanning.
+- The delegate's `KeyspaceIncarnation` must still match the currently
+  published incarnation for the keyspace.
 
 ### send_resolved_ts flow
 - For each region delegate, the resolver advances using
   `min(last_update_ts, safe_target_ts)`.
+- Before advancing, the worker revalidates the live shard version and the
+  currently published keyspace incarnation against the delegate identity.
+- Publication missing or incarnation mismatch removes the delegate with
+  `region_not_found`.
+- Shard missing or version mismatch in the same incarnation removes the
+  delegate with `epoch_not_match`.
 - Resolved-ts is recorded in the request state, and only advanced forward.
 - Blocked requests are resumed once their `checkpoint_ts` is <= `safe_target_ts`.
 - Resolved-ts events are grouped by `(ts, request)` so multiple regions can be
@@ -307,6 +331,9 @@
 - Lock CF changes as tracked lock updates for the resolver.
 - Admin commands that affect region topology (split/merge) to trigger
   delegate cleanup and PD reporting.
+- Applied/admin/destroy messages snapshot the currently published
+  `KeyspaceIncarnation` at enqueue time. Consumer-side handlers treat
+  incarnation or region-version mismatch as normal stale work.
 
 ### Asynchronous old value fetch
 - The observer defers fetching `old_value` to a runtime task.

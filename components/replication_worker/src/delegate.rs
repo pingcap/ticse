@@ -22,7 +22,7 @@ use resolved_ts::{Resolver, TsSource};
 use tikv_util::{debug, error, info, memory::MemoryQuota, warn};
 use txn_types::TimeStamp;
 
-use crate::{Error, error::Result, util::build_request_range};
+use crate::{Error, KeyspaceIncarnation, error::Result, util::build_request_range};
 
 /// An identifier of a ChangeDataRequest.
 ///
@@ -476,16 +476,23 @@ pub(crate) struct RegionDelegate {
     pub(crate) merged_store_id: u64,
     pub(crate) region_id: u64,
     pub(crate) region_ver: u64,
+    pub(crate) keyspace_incarnation: KeyspaceIncarnation,
     pub(crate) requests: RegionRequests,
     pub(crate) resolver: Option<RegionResolver>,
 }
 
 impl RegionDelegate {
-    pub(crate) fn new(merged_store_id: u64, region_id: u64, region_ver: u64) -> Self {
+    pub(crate) fn new(
+        merged_store_id: u64,
+        region_id: u64,
+        region_ver: u64,
+        keyspace_incarnation: KeyspaceIncarnation,
+    ) -> Self {
         Self {
             merged_store_id,
             region_id,
             region_ver,
+            keyspace_incarnation,
             requests: RegionRequests::default(),
             resolver: None,
         }

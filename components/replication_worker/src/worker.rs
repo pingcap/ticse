@@ -63,8 +63,8 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use txn_types::{LockType, TimeStamp};
 
 use crate::{
-    CdcMsg, Deregister, Error, KeyspaceService, KeyspaceStates, ReplicationScheduler,
-    ReplicationService, ReplicationWorkerConfig, Result,
+    CdcMsg, Deregister, Error, KeyspaceIncarnation, KeyspaceService, KeyspaceStates,
+    RegionIdentity, ReplicationScheduler, ReplicationService, ReplicationWorkerConfig, Result,
     apply_observer::{CdcApplyObserver, RegionEvents, is_index_key},
     delegate::{
         InitAlive, InitId, RegionDelegate, RegionResolver, RequestId, RequestInfo, RequestKey,
@@ -128,6 +128,8 @@ pub struct ReplicationWorker {
 
     keyspaces: HashMap<u32, Keyspace>,
     cdc_addrs: Arc<dashmap::DashMap<u32, String>>,
+    enabled_keyspaces: Arc<dashmap::DashMap<u32, KeyspaceIncarnation>>,
+    next_keyspace_incarnation: KeyspaceIncarnation,
 
     conns: HashMap<ConnId, Conn>,
 
@@ -174,6 +176,21 @@ impl Drop for ReplicationWorker {
 }
 
 impl ReplicationWorker {
+    fn current_keyspace_incarnation(&self, keyspace_id: u32) -> Option<KeyspaceIncarnation> {
+        self.keyspaces.get(&keyspace_id).map(|ks| ks.incarnation)
+    }
+
+    fn alloc_keyspace_incarnation(&mut self) -> Result<KeyspaceIncarnation> {
+        if self.next_keyspace_incarnation.0 == u64::MAX {
+            return Err(Error::OtherError(box_err!(
+                "keyspace incarnation allocator exhausted"
+            )));
+        }
+        let incarnation = self.next_keyspace_incarnation;
+        self.next_keyspace_incarnation.0 += 1;
+        Ok(incarnation)
+    }
+
     pub fn new(
         pd: Arc<dyn PdClient>,
         pd_endpoints: Vec<String>,
@@ -225,6 +242,18 @@ impl ReplicationWorker {
         let keyspace_ids = merged_engine.get_keyspaces();
         let mut keyspaces = HashMap::with_capacity(keyspace_ids.len());
         let cdc_addrs = Arc::new(dashmap::DashMap::new());
+        let enabled_keyspaces = Arc::new(dashmap::DashMap::new());
+        let mut next_keyspace_incarnation = 1u64;
+        let mut allocate_keyspace_incarnation = || -> Result<KeyspaceIncarnation> {
+            if next_keyspace_incarnation == u64::MAX {
+                return Err(Error::OtherError(box_err!(
+                    "keyspace incarnation allocator exhausted"
+                )));
+            }
+            let incarnation = KeyspaceIncarnation(next_keyspace_incarnation);
+            next_keyspace_incarnation += 1;
+            Ok(incarnation)
+        };
         let kube_api = if config.is_kube_mode() {
             info!("init k8s api");
             let api = runtime.block_on(KubeApi::new(
@@ -260,8 +289,10 @@ impl ReplicationWorker {
                 error!("keyspace start service error {:?}", err; "keyspace" => keyspace_id);
                 continue;
             }
+            let incarnation = allocate_keyspace_incarnation()?;
             cdc_addrs.insert(keyspace_id, cdc_addr);
-            keyspaces.insert(keyspace_id, Keyspace::from(task_service));
+            enabled_keyspaces.insert(keyspace_id, incarnation);
+            keyspaces.insert(keyspace_id, Keyspace::new(task_service, incarnation));
         }
         let gc_runner = GcRunner::new(merged_engine.get_kv(), None, config.local_file_gc_timeout.0);
         let gc_worker = worker::Builder::new("rep-gc-worker").create();
@@ -301,20 +332,23 @@ impl ReplicationWorker {
             None,
         );
         let (tx, rx) = tikv_util::mpsc::unbounded();
-        let apply_observer =
-            CdcApplyObserver::new(merged_engine.get_kv(), tx.clone(), runtime.handle().clone());
+        let apply_observer = CdcApplyObserver::new_with_enabled_keyspaces(
+            merged_engine.get_kv(),
+            tx.clone(),
+            enabled_keyspaces.clone(),
+            runtime.handle().clone(),
+        );
         apply_ctx.set_apply_observer(Box::new(apply_observer));
         merged_engine.register_region_change_observer(
             100,
-            BoxRegionChangeObserver::new(lazy_load::DestroyedRegionObserver::new(tx.clone())),
+            BoxRegionChangeObserver::new(lazy_load::DestroyedRegionObserver::new(
+                tx.clone(),
+                enabled_keyspaces.clone(),
+            )),
         );
 
         let shard_load_state = match &load_shards_mode {
             LoadShardsMode::Lazy { pinned_policy } => {
-                let enabled_keyspaces = Arc::new(dashmap::DashSet::new());
-                for &keyspace_id in keyspaces.keys() {
-                    enabled_keyspaces.insert(keyspace_id);
-                }
                 let shard_load_concurrency =
                     std::cmp::max(1, config.lazy_load.load_shard_concurrency_limit);
                 let shard_load_concurrency_limit = Arc::new(Semaphore::new(shard_load_concurrency));
@@ -328,7 +362,6 @@ impl ReplicationWorker {
                 );
                 lazy_load::ShardLoadState::Lazy(lazy_load::LazyLoadState::new(
                     pinned_policy.clone(),
-                    enabled_keyspaces,
                     shard_load_concurrency_limit,
                 ))
             }
@@ -349,6 +382,8 @@ impl ReplicationWorker {
             safepoint_mgr: Some(safepoint_mgr),
             keyspaces,
             cdc_addrs,
+            enabled_keyspaces: enabled_keyspaces.clone(),
+            next_keyspace_incarnation: KeyspaceIncarnation(next_keyspace_incarnation),
             conns: Default::default(),
             tx: tx.clone(),
             rx,
@@ -389,6 +424,7 @@ impl ReplicationWorker {
             worker.merged_engine.get_kv(),
             worker.merged_engine.get_raft(),
             tx.clone(),
+            worker.enabled_keyspaces.clone(),
             load_shards_mode,
             runtime.handle().clone(),
             worker.pd_endpoints.clone(),
@@ -585,6 +621,9 @@ impl ReplicationWorker {
             }
             CdcMsg::LoadRegionShard {
                 region_id,
+                region_version,
+                keyspace_id,
+                keyspace_incarnation,
                 attempt_token,
                 prepare_res,
                 permit,
@@ -593,6 +632,9 @@ impl ReplicationWorker {
                 tikv_util::set_current_region(region_id);
                 let res = self.handle_load_region_shard(
                     region_id,
+                    region_version,
+                    keyspace_id,
+                    keyspace_incarnation,
                     attempt_token,
                     prepare_res,
                     permit,
@@ -625,48 +667,57 @@ impl ReplicationWorker {
             CdcMsg::SpawnRegisterHandler {
                 request,
                 conn_id,
+                identity,
                 snap_access,
             } => {
                 tikv_util::set_current_region(request.region_id);
-                let res = self.handler_spawn_register_handler(request, conn_id, snap_access);
+                let res =
+                    self.handler_spawn_register_handler(request, conn_id, identity, snap_access);
                 self.handle_result(res, "spawn_register_handler");
             }
             CdcMsg::ResumeRegister {
                 conn_id,
                 request_id,
+                identity,
                 snap_access,
                 init_id,
             } => {
                 tikv_util::set_current_region(snap_access.get_id());
-                self.handle_resume_register(conn_id, request_id, snap_access, init_id);
+                self.handle_resume_register(conn_id, request_id, identity, snap_access, init_id);
             }
             CdcMsg::RegisterResult {
                 region_id,
                 conn_id,
                 request_id,
                 init_id,
+                identity,
                 err_opt,
             } => {
                 tikv_util::set_current_region(region_id);
-                let res =
-                    self.handle_register_result(region_id, conn_id, request_id, init_id, err_opt);
+                let res = self.handle_register_result(
+                    region_id, conn_id, request_id, init_id, identity, err_opt,
+                );
                 if let Err(err) = &res {
                     self.deregister_region_on_error(conn_id, request_id, region_id, err);
                 }
                 self.handle_result(res.map_err(Into::into), "register_result");
             }
-            CdcMsg::SpawnScanLocks { snap_access } => {
+            CdcMsg::SpawnScanLocks {
+                identity,
+                snap_access,
+            } => {
                 tikv_util::set_current_region(snap_access.get_id());
-                let res = self.handle_spawn_scan_locks(snap_access);
+                let res = self.handle_spawn_scan_locks(identity, snap_access);
                 self.handle_result(res, "spawn_scan_locks");
             }
             CdcMsg::ScanLocksResult {
                 region_id,
+                identity,
                 locks,
                 snap_version,
             } => {
                 tikv_util::set_current_region(region_id);
-                let res = self.handle_scan_locks_result(region_id, locks, snap_version);
+                let res = self.handle_scan_locks_result(region_id, identity, locks, snap_version);
                 self.handle_result(res, "scan_locks_result");
             }
             CdcMsg::Deregister(deregister) => {
@@ -674,10 +725,12 @@ impl ReplicationWorker {
             }
             CdcMsg::Applied {
                 region_id,
+                keyspace_incarnation,
                 region_events,
             } => {
                 tikv_util::set_current_region(region_id);
-                let sink_err_requests = self.handle_applied(region_id, region_events);
+                let sink_err_requests =
+                    self.handle_applied(region_id, keyspace_incarnation, region_events);
                 for (req_key, err) in sink_err_requests {
                     self.deregister_region_on_error(
                         req_key.conn_id,
@@ -690,21 +743,46 @@ impl ReplicationWorker {
             CdcMsg::AppliedAdmin {
                 region_id,
                 region_version,
+                keyspace_id,
+                keyspace_incarnation,
                 admin,
             } => {
                 tikv_util::set_current_region(region_id);
-                self.handle_applied_admin(region_id, region_version, admin);
+                self.handle_applied_admin(
+                    region_id,
+                    region_version,
+                    keyspace_id,
+                    keyspace_incarnation,
+                    admin,
+                );
             }
             CdcMsg::RegionDestroyed {
                 region_id,
                 region_version,
+                keyspace_id,
+                keyspace_incarnation,
             } => {
                 tikv_util::set_current_region(region_id);
-                self.handle_region_destroyed(region_id, region_version);
+                self.handle_region_destroyed(
+                    region_id,
+                    region_version,
+                    keyspace_id,
+                    keyspace_incarnation,
+                );
             }
-            CdcMsg::EnsurePinnedShardLoaded { region_id, trigger } => {
+            CdcMsg::EnsurePinnedShardLoaded {
+                region_id,
+                keyspace_id,
+                keyspace_incarnation,
+                trigger,
+            } => {
                 tikv_util::set_current_region(region_id);
-                let res = self.handle_ensure_pinned_shard_loaded(region_id, trigger);
+                let res = self.handle_ensure_pinned_shard_loaded(
+                    region_id,
+                    keyspace_id,
+                    keyspace_incarnation,
+                    trigger,
+                );
                 self.handle_result(res, "ensure_pinned_shard_loaded");
             }
             CdcMsg::RemoveTask {
@@ -892,6 +970,11 @@ impl ReplicationWorker {
     ) -> Result<()> {
         let region_id = request.region_id;
         let request_ver = request.get_region_epoch().get_version();
+        let Some(keyspace_incarnation) = self.current_keyspace_incarnation(shard.keyspace_id)
+        else {
+            self.send_region_not_found(conn_id, &request);
+            return Ok(());
+        };
         if shard.ver != request_ver {
             self.send_epoch_not_match(conn_id, &request);
             return Ok(());
@@ -900,18 +983,46 @@ impl ReplicationWorker {
         info!("{} cdc register", tag; "req" => ?request, "conn" => ?conn_id);
 
         let (need_scan_locks, need_incremental_scan) = if let Some(delegate) =
-            self.region_delegates.get(&region_id)
-        {
-            if delegate.region_ver != request_ver {
-                // Delegate is stale. Return error to let client retry.
-                warn!("{} cdc register: delegate is stale", tag; "req" => ?request, "conn" => ?conn_id,
-                    "delegate.ver" => delegate.region_ver, "request_ver" => request_ver);
-                self.send_server_is_busy(conn_id, &request, "delegate is stale".to_string());
+            self.region_delegates.get(&region_id).map(|delegate| {
+                (
+                    delegate.region_ver,
+                    delegate.keyspace_incarnation,
+                    delegate.resolver.is_none(),
+                    delegate.requests.check_duplicated(&request, conn_id),
+                )
+            }) {
+            let (
+                delegate_region_ver,
+                delegate_keyspace_incarnation,
+                need_scan_locks,
+                check_duplicated,
+            ) = delegate;
+            if delegate_keyspace_incarnation != keyspace_incarnation {
+                warn!("{} cdc register: delegate incarnation is stale", tag;
+                    "req" => ?request, "conn" => ?conn_id,
+                    "delegate.incarnation" => delegate_keyspace_incarnation.0,
+                    "current.incarnation" => keyspace_incarnation.0);
+                self.remove_stale_delegate(
+                    tag,
+                    region_id,
+                    Self::build_region_not_found_error(region_id),
+                );
+                self.send_region_not_found(conn_id, &request);
+                return Ok(());
+            }
+            if delegate_region_ver != request_ver {
+                warn!("{} cdc register: delegate version is stale", tag;
+                    "req" => ?request, "conn" => ?conn_id,
+                    "delegate.ver" => delegate_region_ver, "request_ver" => request_ver);
+                self.remove_stale_delegate(
+                    tag,
+                    region_id,
+                    self.build_epoch_not_match_error(region_id),
+                );
+                self.send_epoch_not_match(conn_id, &request);
                 return Ok(());
             }
 
-            let need_scan_locks = delegate.resolver.is_none();
-            let check_duplicated = delegate.requests.check_duplicated(&request, conn_id);
             if let Err(err) = &check_duplicated {
                 info!("{} cdc register: ignore duplicated request", tag; "err" => ?err);
             }
@@ -930,10 +1041,16 @@ impl ReplicationWorker {
         }
 
         let snap_access = shard.new_snap_access();
+        let identity = RegionIdentity {
+            region_id,
+            region_version: shard.ver,
+            keyspace_incarnation,
+        };
         if need_scan_locks
             && self
                 .tx
                 .send(CdcMsg::SpawnScanLocks {
+                    identity,
                     snap_access: snap_access.clone(),
                 })
                 .is_err()
@@ -949,6 +1066,7 @@ impl ReplicationWorker {
             if let Err(SendError(msg)) = self.tx.send(CdcMsg::SpawnRegisterHandler {
                 request,
                 conn_id,
+                identity,
                 snap_access,
             }) {
                 let CdcMsg::SpawnRegisterHandler {
@@ -972,6 +1090,7 @@ impl ReplicationWorker {
         &mut self,
         request: ChangeDataRequest,
         conn_id: ConnId,
+        identity: RegionIdentity,
         snap_access: SnapAccess,
     ) -> Result<()> {
         let tag = snap_access.get_tag();
@@ -992,12 +1111,26 @@ impl ReplicationWorker {
         let sink = conn.get_sink().clone();
 
         let delegate = self.region_delegates.entry(region_id).or_insert_with(|| {
-            RegionDelegate::new(merged_store_id, region_id, snap_access.get_version())
+            RegionDelegate::new(
+                merged_store_id,
+                region_id,
+                snap_access.get_version(),
+                identity.keyspace_incarnation,
+            )
         });
-        if delegate.region_ver != request.get_region_epoch().get_version() {
-            info!("{} cdc register: delegate version not match, skip", tag;
-                "conn" => ?conn_id, "request" => %request.request_id, "delegate.ver" => delegate.region_ver);
-            self.send_epoch_not_match(conn_id, &request);
+        if !Self::delegate_matches_identity(delegate, identity) {
+            info!("{} cdc register: queued identity is stale, skip", tag;
+                "conn" => ?conn_id,
+                "request" => %request.request_id,
+                "delegate.ver" => delegate.region_ver,
+                "delegate.incarnation" => delegate.keyspace_incarnation.0,
+                "identity.ver" => identity.region_version,
+                "identity.incarnation" => identity.keyspace_incarnation.0);
+            if delegate.keyspace_incarnation != identity.keyspace_incarnation {
+                self.send_region_not_found(conn_id, &request);
+            } else {
+                self.send_epoch_not_match(conn_id, &request);
+            }
             return Ok(());
         }
 
@@ -1039,6 +1172,7 @@ impl ReplicationWorker {
             let mut register_handler = RegisterHandler::new(
                 conn_id,
                 &request,
+                identity,
                 snap_access,
                 init_id,
                 init_alive,
@@ -1063,6 +1197,7 @@ impl ReplicationWorker {
         &mut self,
         conn_id: ConnId,
         request_id: RequestId,
+        identity: RegionIdentity,
         snap_access: SnapAccess,
         init_id: InitId,
     ) {
@@ -1087,6 +1222,19 @@ impl ReplicationWorker {
         let (request, init_id_, init_alive) = request_info.state.must_resume();
         debug_assert_eq!(init_id, init_id_);
         debug_assert_eq!(request.region_id, region_id);
+        let Some(delegate) = self.region_delegates.get(&region_id) else {
+            return;
+        };
+        if !Self::delegate_matches_identity(delegate, identity) {
+            info!("{} handle_resume_register: ignore stale identity", tag;
+                "conn" => ?conn_id,
+                "request" => %request_id,
+                "delegate.ver" => delegate.region_ver,
+                "delegate.incarnation" => delegate.keyspace_incarnation.0,
+                "identity.ver" => identity.region_version,
+                "identity.incarnation" => identity.keyspace_incarnation.0);
+            return;
+        }
         // Version has been checked in `send_resolved_ts`.
         debug_assert_eq!(
             request.get_region_epoch().get_version(),
@@ -1096,6 +1244,7 @@ impl ReplicationWorker {
         let mut register_handler = RegisterHandler::new(
             conn_id,
             &request,
+            identity,
             snap_access,
             init_id,
             init_alive,
@@ -1114,6 +1263,7 @@ impl ReplicationWorker {
         conn_id: ConnId,
         request_id: RequestId,
         init_id: InitId,
+        identity: RegionIdentity,
         err_opt: Option<cdc::Error>,
     ) -> cdc::Result<()> {
         let tag = self.get_region_tag(region_id, 0);
@@ -1121,6 +1271,16 @@ impl ReplicationWorker {
             info!("{} handle_register_result: ignore stale result", tag; "conn" => ?conn_id, "request" => %request_id);
             return Ok(());
         };
+        if !Self::delegate_matches_identity(delegate, identity) {
+            info!("{} handle_register_result: ignore stale identity", tag;
+                "conn" => ?conn_id,
+                "request" => %request_id,
+                "delegate.ver" => delegate.region_ver,
+                "delegate.incarnation" => delegate.keyspace_incarnation.0,
+                "identity.ver" => identity.region_version,
+                "identity.incarnation" => identity.keyspace_incarnation.0);
+            return Ok(());
+        }
         let Some(request_info) = delegate.mut_initializing_request(conn_id, request_id, init_id)
         else {
             info!("{} handle_register_result: ignore stale result", tag;
@@ -1155,19 +1315,29 @@ impl ReplicationWorker {
         Ok(())
     }
 
-    fn handle_spawn_scan_locks(&mut self, snap_access: SnapAccess) -> Result<()> {
+    fn handle_spawn_scan_locks(
+        &mut self,
+        identity: RegionIdentity,
+        snap_access: SnapAccess,
+    ) -> Result<()> {
         let tag = snap_access.get_tag();
         let merged_store_id = self.merged_store_id();
         let region_id = snap_access.get_id();
 
         let delegate = self.region_delegates.entry(region_id).or_insert_with(|| {
-            RegionDelegate::new(merged_store_id, region_id, snap_access.get_version())
+            RegionDelegate::new(
+                merged_store_id,
+                region_id,
+                snap_access.get_version(),
+                identity.keyspace_incarnation,
+            )
         });
-        if delegate.region_ver != snap_access.get_version() {
-            // There should be a coming `CdcMsg::AppliedAdmin` which will remove this stale
-            // delegate.
-            info!("{} handle_spawn_scan_locks: delegate is stale, skip", tag;
-                "delegate.ver" => delegate.region_ver);
+        if !Self::delegate_matches_identity(delegate, identity) {
+            info!("{} handle_spawn_scan_locks: queued identity is stale, skip", tag;
+                "delegate.ver" => delegate.region_ver,
+                "delegate.incarnation" => delegate.keyspace_incarnation.0,
+                "identity.ver" => identity.region_version,
+                "identity.incarnation" => identity.keyspace_incarnation.0);
             return Ok(());
         }
 
@@ -1176,7 +1346,7 @@ impl ReplicationWorker {
             delegate.resolver = Some(RegionResolver::new_pending(
                 snap_access.get_mem_table_snap_version(),
             ));
-            let mut locks_handler = ScanLocksHandler::new(snap_access, self.tx.clone());
+            let mut locks_handler = ScanLocksHandler::new(identity, snap_access, self.tx.clone());
             self.runtime.spawn_blocking(move || {
                 locks_handler.scan_locks();
             });
@@ -1189,6 +1359,7 @@ impl ReplicationWorker {
     fn handle_scan_locks_result(
         &mut self,
         region_id: u64,
+        identity: RegionIdentity,
         locks: Result<Vec<(Vec<u8>, TimeStamp)>>,
         snap_version: SnapVersion,
     ) -> Result<()> {
@@ -1199,6 +1370,14 @@ impl ReplicationWorker {
             );
             return Ok(());
         };
+        if !Self::delegate_matches_identity(delegate, identity) {
+            info!("{} handle_scan_locks_result: ignore stale identity", region_id;
+                "delegate.ver" => delegate.region_ver,
+                "delegate.incarnation" => delegate.keyspace_incarnation.0,
+                "identity.ver" => identity.region_version,
+                "identity.incarnation" => identity.keyspace_incarnation.0);
+            return Ok(());
+        }
 
         match locks {
             Ok(locks) => {
@@ -1227,22 +1406,44 @@ impl ReplicationWorker {
         }
     }
 
-    fn send_region_not_found(&self, conn_id: ConnId, request: &ChangeDataRequest) {
+    fn build_region_not_found_error(region_id: u64) -> cdcpb::Error {
         let mut error = cdcpb::Error::new();
+        error.mut_region_not_found().set_region_id(region_id);
         error
-            .mut_region_not_found()
-            .set_region_id(request.region_id);
+    }
+
+    fn build_epoch_not_match_error(&self, region_id: u64) -> cdcpb::Error {
+        let mut error = cdcpb::Error::new();
+        if let Some(rep_region) =
+            Self::get_region_for_rep(&self.merged_engine.get_raft(), region_id)
+        {
+            error
+                .mut_epoch_not_match()
+                .mut_current_regions()
+                .push(rep_region);
+        }
+        error
+    }
+
+    fn region_identity_from_delegate(delegate: &RegionDelegate) -> RegionIdentity {
+        RegionIdentity {
+            region_id: delegate.region_id,
+            region_version: delegate.region_ver,
+            keyspace_incarnation: delegate.keyspace_incarnation,
+        }
+    }
+
+    fn delegate_matches_identity(delegate: &RegionDelegate, identity: RegionIdentity) -> bool {
+        Self::region_identity_from_delegate(delegate) == identity
+    }
+
+    fn send_region_not_found(&self, conn_id: ConnId, request: &ChangeDataRequest) {
+        let error = Self::build_region_not_found_error(request.region_id);
         self.send_error_event(conn_id, request, error);
     }
 
     fn send_epoch_not_match(&self, conn_id: ConnId, request: &ChangeDataRequest) {
-        let mut error = cdcpb::Error::new();
-        let epoch_not_match = error.mut_epoch_not_match();
-        let rep_region =
-            Self::get_region_for_rep(&self.merged_engine.get_raft(), request.region_id);
-        if let Some(rep_region) = rep_region {
-            epoch_not_match.mut_current_regions().push(rep_region);
-        }
+        let error = self.build_epoch_not_match_error(request.region_id);
         self.send_error_event(conn_id, request, error);
     }
 
@@ -1382,10 +1583,56 @@ impl ReplicationWorker {
 
         self.resolved_regions.clear();
         let mut stats = ResolvedTsStats::default();
-        for (&region_id, delegate) in &mut self.region_delegates {
+        let region_ids = self.region_delegates.keys().cloned().collect::<Vec<_>>();
+        for region_id in region_ids {
             try_force_stop_err!(self);
             tikv_util::set_current_region(region_id);
             let tag = ShardTag::new(merged_store_id, IdVer::new(region_id, 0));
+            let Some((delegate_region_ver, delegate_keyspace_incarnation, delegate_resolved_ts)) =
+                self.region_delegates.get(&region_id).map(|delegate| {
+                    (
+                        delegate.region_ver,
+                        delegate.keyspace_incarnation,
+                        delegate.resolved_ts(),
+                    )
+                })
+            else {
+                continue;
+            };
+            let Some(keyspace_id) = self.get_keyspace_id(region_id) else {
+                let error = self.build_epoch_not_match_error(region_id);
+                self.remove_stale_delegate(tag, region_id, error);
+                continue;
+            };
+            let Some(current_incarnation) = self
+                .enabled_keyspaces
+                .get(&keyspace_id)
+                .map(|entry| *entry.value())
+            else {
+                self.remove_stale_delegate(
+                    tag,
+                    region_id,
+                    Self::build_region_not_found_error(region_id),
+                );
+                continue;
+            };
+            if current_incarnation != delegate_keyspace_incarnation {
+                self.remove_stale_delegate(
+                    tag,
+                    region_id,
+                    Self::build_region_not_found_error(region_id),
+                );
+                continue;
+            }
+            let kv = self.merged_engine.get_kv();
+            if kv
+                .get_shard_with_ver(region_id, delegate_region_ver)
+                .is_err()
+            {
+                let error = self.build_epoch_not_match_error(region_id);
+                self.remove_stale_delegate(tag, region_id, error);
+                continue;
+            }
 
             let Some(region_progress) = self.merged_engine.mut_region_progress(region_id) else {
                 // The region is newly inserted but not start to sync yet.
@@ -1393,13 +1640,17 @@ impl ReplicationWorker {
                     "{} send_resolved_ts: region not in merged_engine, skip",
                     tag
                 );
-                stats.record_unresolved_region(region_id);
+                if let Some(ts) = delegate_resolved_ts {
+                    stats.record_resolved_region(region_id, ts);
+                } else {
+                    stats.record_unresolved_region(region_id);
+                }
                 continue;
             };
             if !region_progress.is_synced() {
                 info!("{} send_resolved_ts: region is not synced, skip", tag;
                     "progress" => ?region_progress);
-                if let Some(ts) = delegate.resolved_ts() {
+                if let Some(ts) = delegate_resolved_ts {
                     stats.record_resolved_region(region_id, ts);
                 } else {
                     stats.record_unresolved_region(region_id);
@@ -1408,6 +1659,9 @@ impl ReplicationWorker {
             }
 
             let safe_target_ts = region_progress.update_safe_target_ts(tag, self.last_update_ts);
+            let Some(delegate) = self.region_delegates.get_mut(&region_id) else {
+                continue;
+            };
             let Some(ts) = delegate
                 .resolver
                 .as_mut()
@@ -1448,6 +1702,11 @@ impl ReplicationWorker {
                     self.apply_ctx.flush_observer_region(region_id);
 
                     let snap_access = shard.new_snap_access();
+                    let identity = RegionIdentity {
+                        region_id,
+                        region_version: delegate_region_ver,
+                        keyspace_incarnation: delegate_keyspace_incarnation,
+                    };
                     for (req_key, init_id) in resume_reqs {
                         let conn_id = req_key.conn_id;
                         let request_id = req_key.request_id;
@@ -1456,6 +1715,7 @@ impl ReplicationWorker {
                             .send(CdcMsg::ResumeRegister {
                                 conn_id,
                                 request_id,
+                                identity,
                                 snap_access: snap_access.clone(),
                                 init_id,
                             })
@@ -2237,9 +2497,11 @@ impl ReplicationWorker {
             )
             .await
         });
+        let incarnation = self.alloc_keyspace_incarnation()?;
         let ks = Keyspace {
             service: task_service,
             report_loop: Some(report_loop),
+            incarnation,
         };
         if let Some(sp_mgr) = self.safepoint_mgr.as_ref() {
             sp_mgr.add_keyspace(
@@ -2249,11 +2511,9 @@ impl ReplicationWorker {
             );
         }
         self.keyspaces.insert(keyspace_id, ks);
-        if let lazy_load::ShardLoadState::Lazy(state) = &self.shard_load_state {
-            state.enabled_keyspaces.insert(keyspace_id);
-        }
         self.merged_engine
             .set_keyspace_states(keyspace_id, states)?;
+        self.enabled_keyspaces.insert(keyspace_id, incarnation);
         Ok(())
     }
 
@@ -2293,7 +2553,7 @@ impl ReplicationWorker {
         cb: Box<dyn FnOnce(Result<()>) + Send>,
     ) {
         info!("remove_keyspace"; "keyspace" => keyspace_id);
-        let ks = match self.keyspaces.entry(keyspace_id) {
+        let (ks, incarnation) = match self.keyspaces.entry(keyspace_id) {
             HashMapEntry::Vacant(_) => {
                 // Accept duplicated remove_keyspace request.
                 info!("remove_keyspace: keyspace not found"; "keyspace" => keyspace_id);
@@ -2315,24 +2575,41 @@ impl ReplicationWorker {
                         return;
                     }
                 }
-                e.remove()
+                let incarnation = e.get().incarnation;
+                self.enabled_keyspaces.remove(&keyspace_id);
+                (e.remove(), incarnation)
             }
         };
-        if let lazy_load::ShardLoadState::Lazy(state) = &self.shard_load_state {
-            state.enabled_keyspaces.remove(&keyspace_id);
-        }
         if let Some(sp_mgr) = self.safepoint_mgr.as_ref() {
             sp_mgr.remove_keyspace(keyspace_id);
         }
         self.cdc_addrs.remove(&keyspace_id);
+        self.handle_keyspace_removed_in_lazy_state(keyspace_id, incarnation);
+        let stale_delegate_regions = self
+            .region_delegates
+            .iter()
+            .filter_map(|(&region_id, delegate)| {
+                (delegate.keyspace_incarnation == incarnation).then_some(region_id)
+            })
+            .collect::<Vec<_>>();
+        for region_id in stale_delegate_regions {
+            self.remove_stale_delegate(
+                self.get_region_tag(region_id, 0),
+                region_id,
+                Self::build_region_not_found_error(region_id),
+            );
+        }
         let keyspace_regions = self.merged_engine.get_keyspace_regions(keyspace_id);
         keyspace_regions.iter().for_each(|&region_id| {
             self.remove_region(region_id);
         });
-        self.merged_engine.remove_keyspace(keyspace_id);
+        let remove_res = self
+            .merged_engine
+            .remove_keyspace(keyspace_id)
+            .map_err(Error::from);
         self.runtime.spawn(async move {
-            let res = ks.destroy().await;
-            cb(res);
+            let destroy_res = ks.destroy().await;
+            cb(remove_res.and(destroy_res));
         });
     }
 
@@ -2354,6 +2631,7 @@ impl ReplicationWorker {
     fn handle_applied(
         &mut self,
         region_id: u64,
+        keyspace_incarnation: KeyspaceIncarnation,
         region_events: RegionEvents,
     ) -> Vec<(RequestKey, cdc::Error)> /* sink_err_requests */ {
         let tag = self.get_region_tag(region_id, 0);
@@ -2364,13 +2642,17 @@ impl ReplicationWorker {
             return sink_err_requests;
         };
         let tag = tag.with_region_version(delegate.region_ver);
+        if delegate.keyspace_incarnation != keyspace_incarnation {
+            debug!("{} handle_applied: incarnation mismatch, drop", tag;
+                "events.incarnation" => keyspace_incarnation.0,
+                "delegate.incarnation" => delegate.keyspace_incarnation.0);
+            return sink_err_requests;
+        }
         if region_events.region_version != delegate.region_ver {
             warn!("{} handle_applied: version not match", tag; "events.version" => region_events.region_version);
-            debug_assert!(
-                false,
-                "{} version not match, events: {:?}",
-                tag, region_events.events
-            );
+            let error = self.build_epoch_not_match_error(region_id);
+            self.remove_stale_delegate(tag, region_id, error);
+            return sink_err_requests;
         }
 
         for (req_key, req_info) in delegate.requests.iter_mut() {
@@ -2437,7 +2719,14 @@ impl ReplicationWorker {
         sink_err_requests
     }
 
-    fn handle_applied_admin(&mut self, region_id: u64, region_version: u64, admin: AdminRequest) {
+    fn handle_applied_admin(
+        &mut self,
+        region_id: u64,
+        region_version: u64,
+        _keyspace_id: u32,
+        keyspace_incarnation: Option<KeyspaceIncarnation>,
+        admin: AdminRequest,
+    ) {
         let tag = self.get_region_tag(region_id, region_version);
         let raft = self.merged_engine.get_raft();
         let rep_region_opt = Self::get_region_for_rep(&raft, region_id);
@@ -2479,32 +2768,53 @@ impl ReplicationWorker {
             info!("{} handle_applied_admin: region is merged", tag);
         }
 
-        let mut error = cdcpb::Error::new();
-        if let Some(rep_region) = rep_region_opt {
-            error
-                .mut_epoch_not_match()
-                .mut_current_regions()
-                .push(rep_region);
-        } else {
-            error.mut_region_not_found().set_region_id(region_id);
+        let Some(delegate) = self.region_delegates.get(&region_id) else {
+            return;
+        };
+        if keyspace_incarnation != Some(delegate.keyspace_incarnation)
+            || region_version != delegate.region_ver
+        {
+            return;
         }
+
+        let error = if rep_region_opt.is_some() {
+            self.build_epoch_not_match_error(region_id)
+        } else {
+            Self::build_region_not_found_error(region_id)
+        };
 
         self.remove_stale_delegate(tag, region_id, error);
     }
 
-    fn handle_region_destroyed(&mut self, region_id: u64, region_version: u64) {
+    fn handle_region_destroyed(
+        &mut self,
+        region_id: u64,
+        region_version: u64,
+        _keyspace_id: u32,
+        keyspace_incarnation: Option<KeyspaceIncarnation>,
+    ) {
         let tag = self.get_region_tag(region_id, region_version);
         info!("{} handle_region_destroyed", tag);
 
-        self.handle_region_destroyed_in_lazy_state(region_id);
-
-        let mut error = cdcpb::Error::new();
-        error.mut_region_not_found().set_region_id(region_id);
-        if self.region_delegates.contains_key(&region_id) {
-            self.remove_stale_delegate(tag, region_id, error);
-        } else {
-            self.remove_region(region_id);
+        let Some(keyspace_incarnation) = keyspace_incarnation else {
+            return;
+        };
+        if let Some(delegate) = self.region_delegates.get(&region_id) {
+            if delegate.keyspace_incarnation != keyspace_incarnation
+                || delegate.region_ver != region_version
+            {
+                return;
+            }
+            self.handle_region_destroyed_in_lazy_state(region_id);
+            self.remove_stale_delegate(
+                tag,
+                region_id,
+                Self::build_region_not_found_error(region_id),
+            );
+            return;
         }
+        self.handle_region_destroyed_in_lazy_state(region_id);
+        self.remove_region(region_id);
     }
 
     fn remove_stale_delegate(&mut self, tag: ShardTag, region_id: u64, error: cdcpb::Error) {
@@ -2598,6 +2908,7 @@ struct CollectRegions {
 struct RegisterHandler {
     conn_id: ConnId,
     request_id: RequestId,
+    identity: RegionIdentity,
     snap_access: SnapAccess,
     sender: Sender<CdcMsg>,
     sink: cdc::Sink,
@@ -2615,6 +2926,7 @@ impl RegisterHandler {
     fn new(
         conn_id: ConnId,
         request: &ChangeDataRequest,
+        identity: RegionIdentity,
         snap_access: SnapAccess,
         init_id: InitId,
         init_alive: InitAlive,
@@ -2629,6 +2941,7 @@ impl RegisterHandler {
         Self {
             conn_id,
             request_id,
+            identity,
             snap_access,
             sender,
             sink,
@@ -2815,6 +3128,7 @@ impl RegisterHandler {
                 conn_id: self.conn_id,
                 request_id: self.request_id,
                 init_id: self.init_id,
+                identity: self.identity,
                 err_opt,
             })
             .is_ok()
@@ -2841,14 +3155,16 @@ impl RegisterHandler {
 }
 
 struct ScanLocksHandler {
+    identity: RegionIdentity,
     snap_access: SnapAccess,
     sender: Sender<CdcMsg>,
     locks: Vec<(Vec<u8>, TimeStamp)>,
 }
 
 impl ScanLocksHandler {
-    fn new(snap_access: SnapAccess, sender: Sender<CdcMsg>) -> Self {
+    fn new(identity: RegionIdentity, snap_access: SnapAccess, sender: Sender<CdcMsg>) -> Self {
         Self {
+            identity,
             snap_access,
             sender,
             locks: vec![],
@@ -2870,6 +3186,7 @@ impl ScanLocksHandler {
         let snap_version = self.snap_access.get_mem_table_snap_version();
         if let Err(e) = self.sender.send(CdcMsg::ScanLocksResult {
             region_id,
+            identity: self.identity,
             locks,
             snap_version,
         }) {
@@ -2922,15 +3239,7 @@ impl ScanLocksHandler {
 struct Keyspace {
     service: Box<dyn KeyspaceService>,
     report_loop: Option<tokio::task::JoinHandle<()>>,
-}
-
-impl From<Box<dyn KeyspaceService>> for Keyspace {
-    fn from(service: Box<dyn KeyspaceService>) -> Self {
-        Self {
-            service,
-            report_loop: None,
-        }
-    }
+    incarnation: KeyspaceIncarnation,
 }
 
 impl ops::Deref for Keyspace {
@@ -2948,10 +3257,19 @@ impl ops::DerefMut for Keyspace {
 }
 
 impl Keyspace {
+    fn new(service: Box<dyn KeyspaceService>, incarnation: KeyspaceIncarnation) -> Self {
+        Self {
+            service,
+            report_loop: None,
+            incarnation,
+        }
+    }
+
     async fn destroy(self) -> Result<()> {
         let Self {
             mut service,
             report_loop,
+            incarnation: _,
         } = self;
         let stop_report_loop = async {
             if let Some(report_loop) = report_loop {

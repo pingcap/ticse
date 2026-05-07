@@ -805,12 +805,13 @@ impl MergedEngine {
         self.manifest.persist()
     }
 
-    pub fn remove_keyspace(&mut self, keyspace_id: u32) {
+    pub fn remove_keyspace(&mut self, keyspace_id: u32) -> Result<()> {
         let shards = self.kv.remove_keyspace_shards(keyspace_id);
         for shard_id in shards.into_iter().flatten() {
             self.appliers.remove(&shard_id);
         }
-        self.manifest.keyspace_states.remove(&keyspace_id);
+        self.manifest.remove_keyspace_states(keyspace_id);
+        self.manifest.persist()
     }
 
     pub fn get_keyspaces(&self) -> Vec<u32> {

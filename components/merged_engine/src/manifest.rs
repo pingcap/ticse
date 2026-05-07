@@ -175,6 +175,10 @@ impl Manifest {
     pub(crate) fn set_keyspace_states(&mut self, keyspace_id: u32, states: Bytes) -> Option<Bytes> {
         self.keyspace_states.insert(keyspace_id, states)
     }
+
+    pub(crate) fn remove_keyspace_states(&mut self, keyspace_id: u32) -> Option<Bytes> {
+        self.keyspace_states.remove(&keyspace_id)
+    }
 }
 
 #[derive(Default)]
@@ -339,6 +343,27 @@ mod tests {
             );
             assert_eq!(manifest.synced_target_ts.into_inner(), 2000);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn test_manifest_remove_keyspace() -> Result<()> {
+        let dir = tempfile::Builder::new().prefix("manifest_test").tempdir()?;
+
+        let mut manifest = Manifest::open(dir.path())?;
+        manifest.set_keyspace_states(4, "abc".into());
+        manifest.set_keyspace_states(5, "def".into());
+        manifest.persist()?;
+
+        let mut manifest = Manifest::open(dir.path())?;
+        assert_eq!(manifest.keyspace_states.len(), 2);
+        assert_eq!(manifest.remove_keyspace_states(4).unwrap().chunk(), b"abc");
+        manifest.persist()?;
+
+        let manifest = Manifest::open(dir.path())?;
+        assert_eq!(manifest.keyspace_states.len(), 1);
+        assert!(!manifest.keyspace_states.contains_key(&4));
+        assert_eq!(manifest.keyspace_states.get(&5).unwrap().chunk(), b"def");
         Ok(())
     }
 
