@@ -3,7 +3,7 @@
 use std::{
     fmt::{self, Display, Formatter},
     fs::{self, DirEntry, File, OpenOptions},
-    io::{self, Error, ErrorKind, Write},
+    io::{self, Error, Write},
     path::{Path, PathBuf},
 };
 
@@ -297,7 +297,7 @@ impl Runnable for Runner {
 
 #[cfg(test)]
 mod tests {
-    use std::{ffi::OsStr, ops::Add, time::Duration};
+    use std::{ffi::OsStr, io::ErrorKind, ops::Add, time::Duration};
 
     use tempfile::TempDir;
 

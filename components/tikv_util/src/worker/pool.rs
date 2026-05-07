@@ -583,6 +583,7 @@ impl Worker {
     }
 }
 
+#[cfg(test)]
 mod tests {
 
     use std::{
