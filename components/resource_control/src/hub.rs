@@ -15,7 +15,7 @@ use tikv_util::info;
 use crate::{
     AtomicDuration, Config, CpuType, GlobalInstantUsages, HottestResource, Metric, PressureMonitor,
     PressureSignals, PressureSnapshot, ResourceEvent, ResourceSubscriber, ResourceType,
-    ResourceUsage, Scope, TimeUnit, Usages, WritePressureSource,
+    ResourceUsage, Scope, TimeUnit, Usages, WriteAdmissionController, WritePressureSource,
 };
 
 #[async_trait::async_trait]
@@ -74,6 +74,7 @@ pub struct EventHubData {
 }
 
 pub(crate) struct WritePressureRuntime {
+    controller: Option<WriteAdmissionController>,
     monitor: PressureMonitor,
     pressure_source: Arc<dyn WritePressureSource>,
     last_debug_log: Option<Instant>,
@@ -82,9 +83,11 @@ pub(crate) struct WritePressureRuntime {
 impl WritePressureRuntime {
     fn new(
         config: &crate::WriteAdmissionConfig,
+        controller: Option<WriteAdmissionController>,
         pressure_source: Arc<dyn WritePressureSource>,
     ) -> Self {
         Self {
+            controller,
             monitor: PressureMonitor::new(config.budget_pressure_window),
             pressure_source,
             last_debug_log: None,
@@ -230,6 +233,10 @@ impl EventHubData {
         } else {
             PressureSignals::unavailable()
         };
+        if let Some(controller) = &runtime.controller {
+            controller.tick_with_pressure(signals);
+            return;
+        }
         let snapshot = runtime.monitor.observe(signals);
         log_pressure_snapshot_if_needed(runtime, &snapshot, &config);
     }
@@ -376,10 +383,29 @@ impl EventHub {
     }
 
     pub(crate) fn set_write_pressure_runtime(&self, pressure_source: Arc<dyn WritePressureSource>) {
+        self.set_write_admission_runtime(None, pressure_source);
+    }
+
+    pub(crate) fn set_write_admission_runtime(
+        &self,
+        controller: Option<WriteAdmissionController>,
+        pressure_source: Arc<dyn WritePressureSource>,
+    ) {
         let mut data = self.data.write().unwrap();
         let config = data.config.to_write_admission_config();
         pressure_source.update_recording_enabled(config.pressure_monitor_enabled);
-        data.write_pressure = Some(WritePressureRuntime::new(&config, pressure_source));
+        data.write_pressure = Some(WritePressureRuntime::new(
+            &config,
+            controller,
+            pressure_source,
+        ));
+    }
+
+    pub(crate) fn write_admission_controller(&self) -> Option<WriteAdmissionController> {
+        let data = self.data.read().unwrap();
+        data.write_pressure
+            .as_ref()
+            .and_then(|runtime| runtime.controller.clone())
     }
 
     #[allow(dead_code)]
@@ -470,6 +496,16 @@ impl EventHub {
                 runtime
                     .pressure_source
                     .update_recording_enabled(new_pressure_monitor_enabled);
+            }
+        }
+        if let Some(runtime) = data.write_pressure.as_mut() {
+            if let Some(controller) = &runtime.controller {
+                if let Err(err) = controller.update_config(&config.to_write_admission_config()) {
+                    info!(
+                        "[write admission] skip invalid online config update";
+                        "error" => %err
+                    );
+                }
             }
         }
         data.config = config;
@@ -579,6 +615,7 @@ mod tests {
         let mut data = EventHubData::new(config.clone(), usage);
         data.write_pressure = Some(WritePressureRuntime::new(
             &config.to_write_admission_config(),
+            None,
             pressure_source,
         ));
         data

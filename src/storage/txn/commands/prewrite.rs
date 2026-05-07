@@ -251,6 +251,10 @@ impl CommandExt for Prewrite {
         bytes
     }
 
+    fn write_key_count(&self) -> usize {
+        self.mutations.len()
+    }
+
     gen_lock!(mutations: multiple(|x| x.key()));
 
     fn can_build_txn_file(&self) -> bool {
@@ -425,6 +429,10 @@ impl CommandExt for PrewritePessimistic {
             }
         }
         bytes
+    }
+
+    fn write_key_count(&self) -> usize {
+        self.mutations.len()
     }
 
     gen_lock!(mutations: multiple(|(x, _)| x.key()));

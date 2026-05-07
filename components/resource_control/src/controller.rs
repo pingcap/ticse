@@ -7,7 +7,7 @@ use tikv_util::{info, mpsc};
 use crate::{
     Config, EventHub, EventPublisher, MAX_BATCH_SIZE, ReadLimiter, ResourceCollector,
     ResourceEvent, ResourceHub, ResourcePublisher, ResourceSubscriber, ResourceType, ResourceUsage,
-    TransferLeaderLimiter, WritePressureSource,
+    TransferLeaderLimiter, WriteAdmissionController, WritePressureSource,
 };
 
 #[derive(Clone)]
@@ -70,6 +70,30 @@ impl ResourceController {
 
     pub fn set_write_pressure_runtime(&self, pressure_source: Arc<dyn WritePressureSource>) {
         self.event_hub.set_write_pressure_runtime(pressure_source);
+    }
+
+    pub fn set_write_admission_runtime(
+        &self,
+        controller: WriteAdmissionController,
+        pressure_source: Arc<dyn WritePressureSource>,
+    ) {
+        let event_hub = self.event_hub.clone();
+        let admission_controller = controller.clone();
+        thread::spawn(move || {
+            loop {
+                thread::sleep(admission_controller.admission_tick_interval());
+                if event_hub.get_stopped() {
+                    break;
+                }
+                admission_controller.tick_admission_queue();
+            }
+        });
+        self.event_hub
+            .set_write_admission_runtime(Some(controller), pressure_source);
+    }
+
+    pub fn write_admission_controller(&self) -> Option<WriteAdmissionController> {
+        self.event_hub.write_admission_controller()
     }
 
     pub fn register_subscriber(

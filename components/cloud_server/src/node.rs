@@ -15,7 +15,7 @@ use protobuf::Message;
 use raftstore::{
     RegionInfoAccessor, coprocessor::dispatcher::CoprocessorHost, store::FlowStatsReporter,
 };
-use resource_control::ResourceController;
+use resource_control::{ResourceController, WriteAdmissionController};
 use resource_metering::ResourceTagFactory;
 use rfstore::{
     RaftRouter,
@@ -59,6 +59,7 @@ pub fn create_raft_storage<R: FlowStatsReporter, F: KvFormat>(
     quota_limiter: Arc<QuotaLimiter>,
     feature_gate: FeatureGate,
     region_info_accessor: Option<RegionInfoAccessor>,
+    write_admission_controller: Option<WriteAdmissionController>,
 ) -> Result<Storage<RaftKv, LockManager, F>> {
     let store = Storage::from_engine(
         engine,
@@ -74,6 +75,7 @@ pub fn create_raft_storage<R: FlowStatsReporter, F: KvFormat>(
         quota_limiter,
         feature_gate,
         region_info_accessor,
+        write_admission_controller,
     )?;
     Ok(store)
 }

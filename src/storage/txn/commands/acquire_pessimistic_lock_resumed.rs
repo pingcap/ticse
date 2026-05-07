@@ -74,6 +74,10 @@ impl CommandExt for AcquirePessimisticLockResumed {
             .sum()
     }
 
+    fn write_key_count(&self) -> usize {
+        self.items.len()
+    }
+
     gen_lock!(items: multiple(|x| &x.key));
 }
 

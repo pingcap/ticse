@@ -1139,6 +1139,13 @@ impl CommandExt for TxnFileCommand {
         bytes
     }
 
+    fn write_key_count(&self) -> usize {
+        self.inner_cmd
+            .as_ref()
+            .map(|cmd| cmd.write_key_count())
+            .unwrap_or(1)
+    }
+
     fn gen_lock(&self) -> Lock {
         Lock {
             required_hashes: vec![],

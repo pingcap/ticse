@@ -581,6 +581,10 @@ pub trait CommandExt: Display {
 
     fn write_bytes(&self) -> usize;
 
+    fn write_key_count(&self) -> usize {
+        usize::from(self.write_bytes() > 0)
+    }
+
     fn gen_lock(&self) -> latch::Lock;
 
     fn can_build_txn_file(&self) -> bool {
@@ -761,6 +765,10 @@ impl Command {
 
     pub fn write_bytes(&self) -> usize {
         self.command_ext().write_bytes()
+    }
+
+    pub fn write_key_count(&self) -> usize {
+        self.command_ext().write_key_count()
     }
 
     pub fn gen_lock(&self) -> latch::Lock {

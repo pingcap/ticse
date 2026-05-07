@@ -38,7 +38,12 @@ use collections::HashMap;
 use concurrency_manager::{ConcurrencyManager, KeyHandleGuard, TrackedBackupTs};
 use crossbeam::utils::CachePadded;
 use engine_traits::{CF_DEFAULT, CF_LOCK, CF_WRITE};
-use futures::{StreamExt, compat::Future01CompatExt};
+use futures::{
+    StreamExt,
+    compat::Future01CompatExt,
+    future::{Either, select},
+    pin_mut,
+};
 use kvproto::{
     deadlock::WaitForEntry,
     kvrpcpb::{self, CommandPri, Context, DiskFullOpt, ExtraOp},
@@ -51,6 +56,9 @@ use raftstore::{
     RegionInfoAccessor,
     coprocessor::RegionInfoProvider,
     store::{FlowStatsReporter, TxnExt},
+};
+use resource_control::{
+    AdmitResult, DispatchResult, WriteAdmissionController, WriteAdmissionPermit,
 };
 use resource_metering::{
     FutureExt, ResourceTagFactory, record_logical_read_bytes, record_logical_write_bytes,
@@ -221,6 +229,7 @@ struct TaskContext {
     latch_timer: Instant,
     // Total duration of a command.
     _cmd_timer: CmdTimer,
+    write_admission_permit: Option<WriteAdmissionPermit>,
 }
 
 impl TaskContext {
@@ -228,6 +237,7 @@ impl TaskContext {
         mut task: Task,
         cb: SchedulerTaskCallback,
         prepared_latches: Option<Lock>,
+        write_admission_permit: Option<WriteAdmissionPermit>,
     ) -> TaskContext {
         let tag = task.cmd.tag();
         let keyspace_id = task.cmd.ctx().get_keyspace_id();
@@ -261,6 +271,7 @@ impl TaskContext {
                 tag,
                 begin: Instant::now(),
             },
+            write_admission_permit,
         }
     }
 
@@ -338,6 +349,8 @@ struct SchedulerInner<L: LockManager> {
 
     // background pool, introduced for deadline check tasks
     background_pool: Arc<tikv_util::worker_pool::WorkerPool>,
+
+    write_admission_controller: Option<WriteAdmissionController>,
 
     // used to control write flow
     running_write_bytes: CachePadded<AtomicUsize>,
@@ -444,8 +457,9 @@ impl<L: LockManager> SchedulerInner<L> {
         task: Task,
         callback: SchedulerTaskCallback,
         prepared_latches: Option<Lock>,
+        write_admission_permit: Option<WriteAdmissionPermit>,
     ) -> TaskContext {
-        let tctx = TaskContext::new(task, callback, prepared_latches);
+        let tctx = TaskContext::new(task, callback, prepared_latches, write_admission_permit);
         let (running_write_bytes, _) =
             self.inc_running_write_bytes(tctx.keyspace_id, tctx.write_bytes);
         SCHED_WRITING_BYTES_GAUGE.set(running_write_bytes as i64);
@@ -611,6 +625,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         feature_gate: FeatureGate,
         scheduler_pool: SchedulerPool,
         region_info_accessor: Option<RegionInfoAccessor>,
+        write_admission_controller: Option<WriteAdmissionController>,
     ) -> Self {
         let t = Instant::now_coarse();
         let mut task_slots = Vec::with_capacity(TASKS_SLOTS_NUM);
@@ -654,6 +669,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             sched_pending_write_threshold_per_keyspace,
             worker_pool: scheduler_pool,
             background_pool: Arc::new(background_pool.into()),
+            write_admission_controller,
             lock_mgr,
             concurrency_manager,
             pipelined_pessimistic_lock: dynamic_configs.pipelined_pessimistic_lock,
@@ -750,12 +766,85 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             return;
         }
 
+        let write_admission_permit = match self.admit_write_command(&cmd) {
+            Some((AdmitResult::Admitted(permit), _)) => Some(permit),
+            Some((AdmitResult::Queued(receiver), max_admission_wait)) => {
+                let sched = self.clone();
+                let callback = SchedulerTaskCallback::NormalRequestCallback(callback);
+                let timeout_at = (std::time::Instant::now() + max_admission_wait)
+                    .min(cmd.deadline().to_std_instant());
+                self.inner.spawn_background(async move {
+                    let timeout = GLOBAL_TIMER_HANDLE.delay(timeout_at).compat();
+                    pin_mut!(receiver);
+                    pin_mut!(timeout);
+                    match select(receiver, timeout).await {
+                        Either::Left((result, _timeout)) => match result {
+                            Ok(DispatchResult::Admitted(permit)) => {
+                                sched.schedule_command(None, cmd, callback, None, Some(permit));
+                            }
+                            Ok(DispatchResult::Rejected(err)) => {
+                                debug!(
+                                    "[write admission] queued request rejected";
+                                    "reason" => err.reason().as_str(),
+                                    "error" => %err
+                                );
+                                callback.execute(ProcessResult::Failed {
+                                    err: StorageError::from(StorageErrorInner::SchedTooBusy),
+                                });
+                            }
+                            Err(_) => {
+                                callback.execute(ProcessResult::Failed {
+                                    err: StorageError::from(StorageErrorInner::SchedTooBusy),
+                                });
+                            }
+                        },
+                        Either::Right((_timer_result, _receiver)) => {
+                            callback.execute(ProcessResult::Failed {
+                                err: StorageError::from(StorageErrorInner::SchedTooBusy),
+                            });
+                        }
+                    }
+                });
+                return;
+            }
+            Some((AdmitResult::Rejected(err), _)) => {
+                debug!(
+                    "[write admission] request rejected";
+                    "reason" => err.reason().as_str(),
+                    "error" => %err
+                );
+                callback.execute(ProcessResult::Failed {
+                    err: StorageError::from(StorageErrorInner::SchedTooBusy),
+                });
+                return;
+            }
+            None => None,
+        };
+
         self.schedule_command(
             None,
             cmd,
             SchedulerTaskCallback::NormalRequestCallback(callback),
             None,
+            write_admission_permit,
         );
+    }
+
+    fn admit_write_command(&self, cmd: &Command) -> Option<(AdmitResult, Duration)> {
+        if !cmd.need_flow_control() {
+            return None;
+        }
+        let controller = self.inner.write_admission_controller.as_ref()?;
+        Some((
+            controller.admit(
+                cmd.ctx().get_keyspace_id(),
+                cmd.tag().get_str(),
+                cmd.write_bytes() as u64,
+                cmd.write_key_count() as u64,
+                cmd.deadline(),
+            ),
+            controller.max_admission_wait(),
+        ))
     }
 
     fn check_leader(&self, region_id: u64) -> kv::Result<()> {
@@ -812,6 +901,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         cmd: Command,
         callback: SchedulerTaskCallback,
         prepared_latches: Option<Lock>,
+        write_admission_permit: Option<WriteAdmissionPermit>,
     ) {
         let cid = specified_cid.unwrap_or_else(|| self.inner.gen_id());
         let tracker = get_tls_tracker_token();
@@ -845,6 +935,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                 Task::new(cid, tracker, trace_id, cmd),
                 callback,
                 prepared_latches,
+                write_admission_permit,
             )
         });
         tctx.lock.set_region_id_start_ts(region_id, ts);
@@ -992,6 +1083,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             cmd.into(),
             SchedulerTaskCallback::LockKeyCallbacks(key_callbacks),
             prepared_latches,
+            None,
         );
     }
 
@@ -1160,10 +1252,16 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             "Scheduler::on_read_finished";
             "cid" => cid, "tag" => ?tag, "result" => ?pr
         );
-        let tctx = self.inner.dequeue_task_context(cid);
+        let mut tctx = self.inner.dequeue_task_context(cid);
         if let ProcessResult::NextCommand { cmd } = pr {
             SCHED_STAGE_COUNTER_VEC.get(tag).next_cmd.inc();
-            self.schedule_command(None, cmd, tctx.cb.unwrap(), None);
+            self.schedule_command(
+                None,
+                cmd,
+                tctx.cb.unwrap(),
+                None,
+                tctx.write_admission_permit.take(),
+            );
         } else {
             tctx.cb.unwrap().execute(pr);
         }
@@ -1216,13 +1314,14 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             }
         }
 
-        let tctx = self.inner.dequeue_task_context(cid);
+        let mut tctx = self.inner.dequeue_task_context(cid);
 
         let mut do_wake_up = !tctx.woken_up_resumable_lock_requests.is_empty();
         // If pipelined pessimistic lock or async apply prewrite takes effect, it's not
         // guaranteed that the proposed or committed callback is surely invoked, which
         // takes and invokes `tctx.cb(tctx.pr)`.
         if let Some(cb) = tctx.cb {
+            let write_succeeded = result.is_ok();
             let pr = match result {
                 Ok(()) => pr.or(tctx.pr).unwrap(),
                 Err(e) => {
@@ -1241,8 +1340,22 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             };
             if let ProcessResult::NextCommand { cmd } = pr {
                 SCHED_STAGE_COUNTER_VEC.get(tag).next_cmd.inc();
-                self.schedule_command(None, cmd, cb, None);
+                self.schedule_command(None, cmd, cb, None, tctx.write_admission_permit.take());
             } else {
+                if write_succeeded {
+                    if let Some(permit) = &tctx.write_admission_permit {
+                        // TODO(write-admission): reconcile with the actual
+                        // write bytes and key count once the scheduler can
+                        // carry them through next-command chains. For the
+                        // stage-2 minimum path, estimated cost is used to
+                        // release inflight accounting without adding EWMA debt
+                        // from partial command results.
+                        let _ = permit.reconcile(
+                            permit.estimated_write_bytes(),
+                            permit.estimated_key_count(),
+                        );
+                    }
+                }
                 cb.execute(pr);
             }
         } else {
@@ -2306,7 +2419,13 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                             }
                         };
                         txn_file_cmd.incr_cmd_metric();
-                        sched.schedule_command(Some(cid), txn_file_cmd, callback, prepared_latches);
+                        sched.schedule_command(
+                            Some(cid),
+                            txn_file_cmd,
+                            callback,
+                            prepared_latches,
+                            None,
+                        );
                     }
                     Err(err) => {
                         SCHED_STAGE_COUNTER_VEC.get(tag).snapshot_err.inc();
@@ -2417,6 +2536,7 @@ mod tests {
                 latest_feature_gate(),
                 SchedulerPool::Merged(new_read_pool_handle(engine.clone())),
                 None,
+                None,
             ),
             engine,
         )
@@ -2451,6 +2571,7 @@ mod tests {
                 Arc::new(QuotaLimiter::default()),
                 latest_feature_gate(),
                 SchedulerPool::Merged(new_read_pool_handle(engine.clone())),
+                None,
                 None,
             ),
             engine,
@@ -2635,6 +2756,7 @@ mod tests {
             latest_feature_gate(),
             SchedulerPool::Merged(read_pool),
             None,
+            None,
         );
 
         let mut lock = Lock::new(0, &[Key::from_raw(b"b")], None);
@@ -2743,6 +2865,7 @@ mod tests {
             latest_feature_gate(),
             SchedulerPool::Merged(read_pool),
             None,
+            None,
         );
 
         // Spawn a task that sleeps for 500ms to occupy the pool. The next request
@@ -2808,6 +2931,7 @@ mod tests {
             Arc::new(QuotaLimiter::default()),
             latest_feature_gate(),
             SchedulerPool::Merged(read_pool),
+            None,
             None,
         );
 
@@ -2878,6 +3002,7 @@ mod tests {
             Arc::new(QuotaLimiter::default()),
             latest_feature_gate(),
             SchedulerPool::Merged(read_pool),
+            None,
             None,
         );
 
@@ -3078,6 +3203,7 @@ mod tests {
             Arc::new(QuotaLimiter::default()),
             feature_gate.clone(),
             SchedulerPool::Merged(read_pool),
+            None,
             None,
         );
         // Use sync mode if pipelined_pessimistic_lock is false.

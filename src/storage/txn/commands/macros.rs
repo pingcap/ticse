@@ -152,10 +152,18 @@ macro_rules! write_bytes {
         fn write_bytes(&self) -> usize {
             self.$field.as_encoded().len()
         }
+
+        fn write_key_count(&self) -> usize {
+            1
+        }
     };
     ($field:ident : multiple) => {
         fn write_bytes(&self) -> usize {
             self.$field.iter().map(|x| x.as_encoded().len()).sum()
+        }
+
+        fn write_key_count(&self) -> usize {
+            self.$field.len()
         }
     };
 }
