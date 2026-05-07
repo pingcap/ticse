@@ -516,6 +516,10 @@ pub(in super::super) fn eval_mod_function(
         | (StoredValue::Int64(_), StoredValue::Int64(0)) => {
             Err(Error::Other("division by zero".to_owned()))
         }
+        (StoredValue::Int32(_), StoredValue::Int32(-1)) => Ok(StoredValue::Int32(0)),
+        (StoredValue::Int32(_), StoredValue::Int64(-1)) => Ok(StoredValue::Int64(0)),
+        (StoredValue::Int64(_), StoredValue::Int32(-1)) => Ok(StoredValue::Int64(0)),
+        (StoredValue::Int64(_), StoredValue::Int64(-1)) => Ok(StoredValue::Int64(0)),
         (StoredValue::Int32(left), StoredValue::Int32(right)) if right != 0 => left
             .checked_rem(right)
             .map(StoredValue::Int32)

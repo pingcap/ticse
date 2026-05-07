@@ -7126,24 +7126,30 @@ fn extended_math_functions_match_server_semantics() {
         eval_mod_function("mod", vec![StoredValue::Int64(27), StoredValue::Int64(4)]).unwrap(),
         StoredValue::Int64(3)
     );
-    let int32_overflow = eval_mod_function(
-        "mod",
-        vec![StoredValue::Int32(i32::MIN), StoredValue::Int32(-1)],
-    )
-    .unwrap_err();
-    assert_eq!(int32_overflow.to_string(), "integer out of range");
-    let int64_overflow = eval_mod_function(
-        "mod",
-        vec![StoredValue::Int64(i64::MIN), StoredValue::Int64(-1)],
-    )
-    .unwrap_err();
-    assert_eq!(int64_overflow.to_string(), "bigint out of range");
-    let mixed_overflow = eval_mod_function(
-        "mod",
-        vec![StoredValue::Int64(i64::MIN), StoredValue::Int32(-1)],
-    )
-    .unwrap_err();
-    assert_eq!(mixed_overflow.to_string(), "bigint out of range");
+    assert_eq!(
+        eval_mod_function(
+            "mod",
+            vec![StoredValue::Int32(i32::MIN), StoredValue::Int32(-1)],
+        )
+        .unwrap(),
+        StoredValue::Int32(0)
+    );
+    assert_eq!(
+        eval_mod_function(
+            "mod",
+            vec![StoredValue::Int64(i64::MIN), StoredValue::Int64(-1)],
+        )
+        .unwrap(),
+        StoredValue::Int64(0)
+    );
+    assert_eq!(
+        eval_mod_function(
+            "mod",
+            vec![StoredValue::Int64(i64::MIN), StoredValue::Int32(-1)],
+        )
+        .unwrap(),
+        StoredValue::Int64(0)
+    );
     let err =
         eval_mod_function("mod", vec![StoredValue::Int64(5), StoredValue::Int64(0)]).unwrap_err();
     assert!(err.to_string().contains("division by zero"));
@@ -7168,12 +7174,14 @@ fn extended_math_functions_match_server_semantics() {
     let mixed_zero =
         eval_mod_function("mod", vec![StoredValue::Int32(7), StoredValue::Int64(0)]).unwrap_err();
     assert!(mixed_zero.to_string().contains("division by zero"));
-    let mixed_overflow = eval_mod_function(
-        "mod",
-        vec![StoredValue::Int64(i64::MIN), StoredValue::Int32(-1)],
-    )
-    .unwrap_err();
-    assert_eq!(mixed_overflow.to_string(), "bigint out of range");
+    assert_eq!(
+        eval_mod_function(
+            "mod",
+            vec![StoredValue::Int64(i64::MIN), StoredValue::Int32(-1)],
+        )
+        .unwrap(),
+        StoredValue::Int64(0)
+    );
     let numeric_mod = eval_mod_function(
         "mod",
         vec![
