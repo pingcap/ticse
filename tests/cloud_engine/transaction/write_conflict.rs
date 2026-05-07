@@ -25,16 +25,16 @@
 //! - WRITE_CF: Checks if commit_ts >= start_ts (lock was lost)
 //!
 //! ### 3. Acquire Pessimistic Lock (acquire_pessimistic_lock.rs)
-//! - EXTRA_CF: Uses self-rollback point get plus a pruned scan for newer LOCKs
-//!   - Self-rollback: Checks exact start_ts match with commit_ts == 0
+//! - EXTRA_CF: Uses CloudReader's strategy heuristic
+//!   - Self-rollback does not necessarily precede newer conflicts in unified
+//!     scan
 //!   - Newer conflicts: Checks for LOCKs with commit_ts > for_update_ts
 //! - Can allow lock with conflict if configured (locked_with_conflict_ts)
 //!
 //! ## Key Implementation Patterns:
-//! - CloudReader::find_extra_cf_conflict_record() checks self-rollback first,
-//!   then scans pruned candidates
+//! - CloudReader::find_extra_cf_conflict_record() returns the first blocking
+//!   EXTRA_CF record found by the selected strategy
 //! - WRITE_CF checking was pre-existing; recent commits added EXTRA_CF checking
-//! - Self-rollback always checked first (priority 1) before newer conflicts
 
 use super::util::{PessimisticAction, *};
 

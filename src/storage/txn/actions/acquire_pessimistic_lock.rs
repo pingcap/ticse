@@ -215,7 +215,7 @@ pub async fn acquire_pessimistic_lock<S: Snapshot>(
     let (prev_write_loaded, mut prev_write) = (true, None);
     let (mut last_change_ts, mut versions_to_last_change);
 
-    // Check EXTRA_CF for cloud_reader using self-rollback point get + pruned scan
+    // Check EXTRA_CF using CloudReader's rollout mode and strategy heuristic.
     if let Some(user_meta) =
         reader
             .cloud_reader

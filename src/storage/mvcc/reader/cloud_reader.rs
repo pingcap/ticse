@@ -360,6 +360,10 @@ impl CloudReader {
 
     /// Check for write conflicts in EXTRA_CF.
     /// Returns the first conflict found (either self-rollback or newer write).
+    /// Self-rollback is not a global priority over newer conflicts: in the
+    /// unified strategy it is detected inline and follows EXTRA_CF iteration
+    /// order. The two-step strategy performs the exact self-rollback lookup
+    /// before scanning for newer conflicts.
     ///
     /// Uses a heuristic to choose between two strategies:
     /// - **Unified scan** (when `max_allowed_write` is close to `start_ts`):
