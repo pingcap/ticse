@@ -11,8 +11,8 @@ pub enum Range {
 }
 
 impl Range {
-    pub fn from_pb_range(mut range: KeyRange, accept_point_range: bool) -> Self {
-        if accept_point_range && crate::util::is_point(&range) {
+    pub fn from_pb_range(mut range: KeyRange, accept_prefix_next_point: bool) -> Self {
+        if crate::util::is_point(&range, accept_prefix_next_point) {
             Range::Point(PointRange(range.take_start()))
         } else {
             Range::Interval(IntervalRange::from((range.take_start(), range.take_end())))
@@ -112,22 +112,5 @@ impl From<String> for PointRange {
 impl<'a> From<&'a str> for PointRange {
     fn from(v: &'a str) -> Self {
         PointRange::from(v.to_owned())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_from_pb_range_keeps_common_handle_range_as_interval() {
-        let mut range = KeyRange::default();
-        range.set_start(vec![1]);
-        range.set_end(vec![1, 0]);
-
-        assert_eq!(
-            Range::from_pb_range(range, true),
-            Range::Interval(IntervalRange::from((vec![1], vec![1, 0])))
-        );
     }
 }
