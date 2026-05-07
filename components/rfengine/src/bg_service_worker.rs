@@ -1,5 +1,7 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
+#[cfg(test)]
+use std::io::Write;
 #[cfg(any(test, feature = "testexport"))]
 use std::sync::atomic::AtomicBool;
 use std::{
@@ -7,7 +9,7 @@ use std::{
     collections::{HashMap, VecDeque},
     fmt, fs,
     fs::File,
-    io::{BufReader, Read, Seek, SeekFrom, Write},
+    io::{BufReader, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     sync::{
         Arc, RwLock,
@@ -68,6 +70,7 @@ use crate::{
 const MAX_SNAPSHOT_SIZE: u64 = 4500 * 1024 * 1024; // 4.5 GiB
 
 const COMPACT_RETRY_TIMES: usize = 30;
+#[cfg(test)]
 const WRITE_RLOG_BATCH_SIZE: usize = 256 * 1024;
 
 pub(crate) struct WorkerHandle {
@@ -153,6 +156,7 @@ pub(crate) struct CompactWorker {
     manifest: Manifest,
     task_rx: Receiver<CompactTask>,
     snap_tx: Sender<ObjectStorageTask>,
+    #[cfg(test)]
     buf: Vec<u8>,
     compacted_epoch: Arc<AtomicU32>,
     epoch_rotate_len: usize,
@@ -223,6 +227,7 @@ impl CompactWorker {
             manifest,
             task_rx,
             snap_tx,
+            #[cfg(test)]
             buf: vec![],
             compacted_epoch,
             epoch_rotate_len,
@@ -505,6 +510,7 @@ impl CompactWorker {
 
     // rfenginepb::RaftLogFile format:
     // RlogHeader + [endoffset] + [RaftLogOp + checksum]
+    #[cfg(test)]
     fn write_raft_log_files(
         &mut self,
         peer_batch: PeerBatch,
@@ -548,6 +554,7 @@ impl CompactWorker {
         Ok(res)
     }
 
+    #[cfg(test)]
     fn write_raft_log_file(
         &mut self,
         peer_id: u64,
