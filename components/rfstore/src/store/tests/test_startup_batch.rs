@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex, MutexGuard, atomic::Ordering};
 use kvproto::metapb;
 use tikv_util::{
     GLOBAL_SERVER_READINESS,
-    thread_group::{GroupProperties, mark_shutdown, set_properties},
+    thread_group::{GroupProperties, current_properties, mark_shutdown, set_properties},
 };
 
 use super::*;
@@ -16,6 +16,7 @@ struct StartupBatchTestGuard {
     // Fields drop in declaration order, so restore readiness before releasing
     // the test mutex.
     _readiness_guard: ReadinessGuard,
+    _properties_guard: ThreadGroupPropertiesGuard,
     _mutex_guard: MutexGuard<'static, ()>,
 }
 
@@ -23,6 +24,8 @@ impl StartupBatchTestGuard {
     fn new() -> Self {
         let mutex_guard = STARTUP_BATCH_TEST_MUTEX.lock().unwrap();
         ::test_util::init_log_for_test();
+
+        let properties_guard = ThreadGroupPropertiesGuard::capture();
         set_properties(Some(GroupProperties::default()));
 
         let readiness_guard = ReadinessGuard::capture();
@@ -32,8 +35,27 @@ impl StartupBatchTestGuard {
 
         Self {
             _readiness_guard: readiness_guard,
+            _properties_guard: properties_guard,
             _mutex_guard: mutex_guard,
         }
+    }
+}
+
+struct ThreadGroupPropertiesGuard {
+    properties: Option<GroupProperties>,
+}
+
+impl ThreadGroupPropertiesGuard {
+    fn capture() -> Self {
+        Self {
+            properties: current_properties(),
+        }
+    }
+}
+
+impl Drop for ThreadGroupPropertiesGuard {
+    fn drop(&mut self) {
+        set_properties(self.properties.take());
     }
 }
 
