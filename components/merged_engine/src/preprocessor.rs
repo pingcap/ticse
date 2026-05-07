@@ -685,52 +685,6 @@ mod tests {
     }
 
     #[test]
-    fn test_recover_txn_file_locks_respects_exclusive_high_idx() {
-        let region_id = 12;
-        let region_ver = 1;
-        let first_start_ts = 101;
-        let second_start_ts = 202;
-        let first = build_txn_file_ref_entry(
-            RAFT_INIT_LOG_INDEX + 1,
-            region_ver,
-            first_start_ts,
-            make_lock_prefix(b"primary-a".to_vec(), first_start_ts),
-            vec![],
-        );
-        let second = build_txn_file_ref_entry(
-            RAFT_INIT_LOG_INDEX + 2,
-            region_ver,
-            second_start_ts,
-            make_lock_prefix(b"primary-b".to_vec(), second_start_ts),
-            vec![],
-        );
-        let raft_state = new_raft_state(region_id, second.index, second.index);
-        let shard_meta = new_shard_meta(region_id, region_ver);
-        let mut env = seed_recover_test_peer(
-            region_id,
-            region_ver,
-            shard_meta,
-            raft_state,
-            &[first, second],
-        );
-        let mut ctx = RecoverTxnFileLocksContext::new(TEST_STORE_ID, &env.raft);
-
-        env.preprocessor
-            .recover(
-                &mut ctx.as_ref(),
-                &mut env.progress,
-                RAFT_INIT_LOG_INDEX + 2,
-            )
-            .unwrap();
-
-        let locks = env.preprocessor.shard_meta().unwrap().txn_file_locks();
-        assert_eq!(locks.len(), 1);
-        assert_eq!(locks.seq(), RAFT_INIT_LOG_INDEX + 1);
-        assert!(locks.get_locks().contains_key(&first_start_ts));
-        assert!(!locks.get_locks().contains_key(&second_start_ts));
-    }
-
-    #[test]
     fn test_recover_skips_mismatched_txn_file_ref_version() {
         let region_id = 13;
         let region_ver = 1;

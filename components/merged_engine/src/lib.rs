@@ -673,12 +673,13 @@ impl MergedEngine {
                         shard_meta.data_sequence
                     ));
                 }
+
+                box_try!(processor.recover(
+                    &mut recover_pre_ctx,
+                    progress,
+                    progress.synced_index.saturating_add(1)
+                ));
             }
-            box_try!(processor.recover(
-                &mut recover_pre_ctx,
-                progress,
-                progress.synced_index.saturating_add(1)
-            ));
 
             if progress.data_persisted_log_index()
                 > raft
