@@ -761,9 +761,7 @@ impl Applier {
                 self.delete_pessimistic_locks_from_txn_file(&snap, wb, &lock_txn_file);
             }
             let primary_key = lock.primary.as_slice();
-            let inner_primary_key = InnerKey::from_outer_key(primary_key);
-            let is_primary = lock_txn_file.lower_bound() <= inner_primary_key
-                && inner_primary_key < lock_txn_file.upper_bound();
+            let is_primary = lock_txn_file.contains_key(InnerKey::from_outer_key(primary_key));
             if is_primary {
                 if txn_file_um.is_rollback() {
                     let rollback_key = encode_extra_txn_status_key(primary_key, start_ts);
