@@ -921,8 +921,7 @@ impl SizeChecker {
     }
 }
 
-// Half-split checker, ported from tikv HalfCheckObserver.
-const BUCKET_NUMBER_LIMIT: usize = 1024;
+const BUCKET_NUMBER_LIMIT: usize = 4096;
 const BUCKET_SIZE_LIMIT_MB: u64 = 512;
 
 fn half_split_bucket_size(region_max_size: u64) -> u64 {
