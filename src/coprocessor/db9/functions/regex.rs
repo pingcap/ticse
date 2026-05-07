@@ -168,6 +168,10 @@ fn build_pg_regex_pattern(pattern: &str, flags: RegexpFlags) -> String {
     }
 }
 
+fn regex_pattern_has_rust_named_capture(pattern: &str) -> bool {
+    pattern.contains("(?P<") || pattern.contains("(?<") || pattern.contains("(?'")
+}
+
 fn expand_pg_regexp_replacement(replacement: &str, captures: &regex::Captures<'_>) -> String {
     let mut expanded = String::with_capacity(replacement.len());
     let mut chars = replacement.chars().peekable();
@@ -257,6 +261,11 @@ fn build_db9_regex(
     function_name: &str,
 ) -> Result<(::regex::Regex, RegexpFlags)> {
     let parsed_flags = parse_regexp_pattern_flags(flags, function_name, reject_global)?;
+    if !parsed_flags.literal_pattern && regex_pattern_has_rust_named_capture(&pattern) {
+        return Err(Error::Other(
+            "invalid regular expression: invalid embedded option".to_owned(),
+        ));
+    }
     let pattern = build_pg_regex_pattern(&pattern, parsed_flags);
     get_or_compile_db9_regex(&pattern).map(|regex| (regex, parsed_flags))
 }

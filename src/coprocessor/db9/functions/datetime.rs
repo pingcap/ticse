@@ -1,5 +1,27 @@
 use super::super::*;
 
+// PostgreSQL SQL years have no year zero; Chrono uses astronomical year
+// numbering.
+fn sql_year_to_chrono_year(function_name: &str, temporal_kind: &str, year: i32) -> Result<i32> {
+    if year == 0 {
+        return Err(Error::Other(format!(
+            "DB9 function '{}' {} field value out of range",
+            function_name, temporal_kind
+        )));
+    }
+
+    if year < 0 {
+        return year.checked_add(1).ok_or_else(|| {
+            Error::Other(format!(
+                "DB9 function '{}' {} field value out of range",
+                function_name, temporal_kind
+            ))
+        });
+    }
+
+    Ok(year)
+}
+
 pub(in super::super) fn eval_date_part_function(
     function_name: &str,
     args: Vec<StoredValue>,
@@ -94,6 +116,7 @@ pub(in super::super) fn eval_make_date_function(
         return Ok(StoredValue::Null);
     };
 
+    let year = sql_year_to_chrono_year(function_name, "date", year)?;
     let date =
         chrono::NaiveDate::from_ymd_opt(year, month as u32, day as u32).ok_or_else(|| {
             Error::Other(format!(
@@ -159,10 +182,10 @@ pub(in super::super) fn eval_make_timestamp_function(
         return Ok(StoredValue::Null);
     };
 
-    let time_micros = time_fields_to_micros(function_name, "timestamp", hour, minute, second)?;
+    let time_micros = time_fields_to_micros(function_name, "time", hour, minute, second)?;
     if !(0..=86_400_000_000).contains(&time_micros) {
         return Err(Error::Other(format!(
-            "DB9 function '{}' timestamp field value out of range",
+            "DB9 function '{}' time field value out of range",
             function_name
         )));
     }
@@ -171,6 +194,7 @@ pub(in super::super) fn eval_make_timestamp_function(
     let day_time_micros = time_micros % 86_400_000_000;
     let seconds = (day_time_micros / 1_000_000) as u32;
     let micros = (day_time_micros % 1_000_000) as u32;
+    let year = sql_year_to_chrono_year(function_name, "date", year)?;
     let timestamp = chrono::NaiveDate::from_ymd_opt(year, month as u32, day as u32)
         .and_then(|date| date.checked_add_signed(chrono::Duration::days(carry_days)))
         .and_then(|date| {
@@ -178,7 +202,7 @@ pub(in super::super) fn eval_make_timestamp_function(
         })
         .ok_or_else(|| {
             Error::Other(format!(
-                "DB9 function '{}' timestamp field value out of range",
+                "DB9 function '{}' date field value out of range",
                 function_name
             ))
         })?;
@@ -203,9 +227,21 @@ pub(in super::super) fn eval_to_timestamp_function(
     let Some(epoch_seconds) = epoch_seconds else {
         return Ok(StoredValue::Null);
     };
+    if epoch_seconds.is_nan() {
+        return Err(Error::Other(format!(
+            "DB9 function '{}' timestamp cannot be NaN",
+            function_name
+        )));
+    }
+    if epoch_seconds == f64::INFINITY {
+        return Ok(StoredValue::Timestamp(i64::MAX));
+    }
+    if epoch_seconds == f64::NEG_INFINITY {
+        return Ok(StoredValue::Timestamp(i64::MIN));
+    }
     if !epoch_seconds.is_finite() {
         return Err(Error::Other(format!(
-            "DB9 function '{}' epoch must be finite",
+            "DB9 function '{}' timestamp out of range",
             function_name
         )));
     }
@@ -217,7 +253,7 @@ pub(in super::super) fn eval_to_timestamp_function(
         .single()
         .ok_or_else(|| {
             Error::Other(format!(
-                "DB9 function '{}' timestamp is out of range",
+                "DB9 function '{}' timestamp out of range",
                 function_name
             ))
         })?;

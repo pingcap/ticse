@@ -1,3 +1,7 @@
+use std::str::FromStr;
+
+use bigdecimal::{BigDecimal, ToPrimitive};
+
 use super::super::*;
 
 pub(in super::super) fn stored_value_to_i64(value: &StoredValue) -> Option<i64> {
@@ -736,6 +740,16 @@ pub(in super::super) fn eval_width_bucket_function(
         )));
     }
 
+    let use_float_path = args[..3]
+        .iter()
+        .any(|arg| matches!(arg, StoredValue::Float64(_)));
+    let use_numeric_path = args[..3]
+        .iter()
+        .any(|arg| matches!(arg, StoredValue::Numeric(_)));
+    if use_numeric_path && !use_float_path {
+        return eval_width_bucket_numeric_function(function_name, args);
+    }
+
     let mut iter = args.into_iter();
     let operand = numeric_value_as_f64_strict(function_name, "operand", iter.next().unwrap())?;
     let low = numeric_value_as_f64_strict(function_name, "lower_bound", iter.next().unwrap())?;
@@ -790,6 +804,85 @@ pub(in super::super) fn eval_width_bucket_function(
         i32::try_from(bucket).map_err(|_| numeric_value_out_of_range("integer out of range"))?;
 
     Ok(StoredValue::Int32(bucket))
+}
+
+fn eval_width_bucket_numeric_function(
+    function_name: &str,
+    args: Vec<StoredValue>,
+) -> Result<StoredValue> {
+    fn numeric_value_as_decimal(
+        function_name: &str,
+        field_name: &str,
+        value: StoredValue,
+    ) -> Result<Option<BigDecimal>> {
+        match value {
+            StoredValue::Null => Ok(None),
+            StoredValue::Int32(value) => Ok(Some(BigDecimal::from(value))),
+            StoredValue::Int64(value) => Ok(Some(BigDecimal::from(value))),
+            StoredValue::Numeric(value) => BigDecimal::from_str(&stored_decimal_to_string(&value))
+                .map(Some)
+                .map_err(|_| Error::Other("DB9 numeric value is out of range".to_owned())),
+            other => Err(Error::Other(format!(
+                "DB9 function '{}' {} must be numeric, got {}",
+                function_name,
+                field_name,
+                stored_value_pg_display_name(&other)
+            ))),
+        }
+    }
+    fn bucket_to_i32(bucket: BigDecimal) -> Result<i32> {
+        let bucket = bucket
+            .to_i64()
+            .ok_or_else(|| numeric_value_out_of_range("integer out of range"))?;
+        i32::try_from(bucket).map_err(|_| numeric_value_out_of_range("integer out of range"))
+    }
+
+    let mut iter = args.into_iter();
+    let operand = numeric_value_as_decimal(function_name, "operand", iter.next().unwrap())?;
+    let low = numeric_value_as_decimal(function_name, "lower_bound", iter.next().unwrap())?;
+    let high = numeric_value_as_decimal(function_name, "upper_bound", iter.next().unwrap())?;
+    let count = integer_value_as_i32(function_name, "count", iter.next().unwrap())?;
+    let (Some(operand), Some(low), Some(high), Some(count)) = (operand, low, high, count) else {
+        return Ok(StoredValue::Null);
+    };
+
+    if count <= 0 {
+        return Err(Error::Other(format!(
+            "DB9 function '{}' count must be greater than zero",
+            function_name
+        )));
+    }
+    if low == high {
+        return Err(Error::Other(format!(
+            "DB9 function '{}' lower bound cannot equal upper bound",
+            function_name
+        )));
+    }
+
+    let count_decimal = BigDecimal::from(count);
+    let bucket = if low < high {
+        if operand < low {
+            BigDecimal::from(0)
+        } else if operand >= high {
+            BigDecimal::from(i64::from(count) + 1)
+        } else {
+            ((operand - low.clone()) * count_decimal / (high - low))
+                .to_i64()
+                .map(|value| BigDecimal::from(value) + BigDecimal::from(1))
+                .ok_or_else(|| numeric_value_out_of_range("integer out of range"))?
+        }
+    } else if operand > low {
+        BigDecimal::from(0)
+    } else if operand <= high {
+        BigDecimal::from(i64::from(count) + 1)
+    } else {
+        ((low.clone() - operand) * count_decimal / (low - high))
+            .to_i64()
+            .map(|value| BigDecimal::from(value) + BigDecimal::from(1))
+            .ok_or_else(|| numeric_value_out_of_range("integer out of range"))?
+    };
+
+    Ok(StoredValue::Int32(bucket_to_i32(bucket)?))
 }
 
 pub(in super::super) fn eval_pi_function(
