@@ -796,7 +796,9 @@ pub(in super::super) fn db9_like_match_impl(
     while pattern_idx < pattern.len() {
         let (pattern_ch, pattern_next) = next_char_at(pattern, pattern_idx).expect("pattern_idx");
         if escape_char.is_some_and(|escape| pattern_ch == escape) {
-            return Ok(false);
+            return Err(Error::Other(
+                "LIKE pattern must not end with escape character".to_owned(),
+            ));
         }
         if pattern_ch == '%' {
             pattern_idx = pattern_next;
@@ -1675,19 +1677,20 @@ mod tests {
             "negative substring length not allowed"
         );
 
+        let like_tail_escape_err = eval_like_function(
+            "__db9_like",
+            vec![
+                StoredValue::Text("a".into()),
+                StoredValue::Text("a\\".into()),
+                StoredValue::Text("\\".into()),
+            ],
+            false,
+            false,
+        )
+        .unwrap_err();
         assert_eq!(
-            eval_like_function(
-                "__db9_like",
-                vec![
-                    StoredValue::Text("a".into()),
-                    StoredValue::Text("a\\".into()),
-                    StoredValue::Text("\\".into()),
-                ],
-                false,
-                false,
-            )
-            .unwrap(),
-            StoredValue::Boolean(false)
+            like_tail_escape_err.to_string(),
+            "LIKE pattern must not end with escape character"
         );
 
         let like_err = eval_like_function(
@@ -1703,6 +1706,22 @@ mod tests {
         .unwrap_err();
         assert_eq!(
             like_err.to_string(),
+            "LIKE pattern must not end with escape character"
+        );
+
+        let like_empty_source_err = eval_like_function(
+            "__db9_like",
+            vec![
+                StoredValue::Text(String::new()),
+                StoredValue::Text("\\".into()),
+                StoredValue::Text("\\".into()),
+            ],
+            false,
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(
+            like_empty_source_err.to_string(),
             "LIKE pattern must not end with escape character"
         );
     }
