@@ -91,8 +91,9 @@ use crate::{
         mvcc::{Error as MvccError, ErrorInner as MvccErrorInner, ReleasedLock},
         txn::{
             async_resolve_lock::{
+                AsyncResolveLockBatch, AsyncResolveLockInflightToken, AsyncResolveLockQueue,
                 AsyncResolveLockReceiver, AsyncResolveLockScheduler,
-                ASYNC_RESOLVE_LOCK_TICK_INTERVAL,
+                ASYNC_RESOLVE_LOCK_INFLIGHT_CHECK_INTERVAL, ASYNC_RESOLVE_LOCK_TICK_INTERVAL,
             },
             commands::{
                 self, txn_file, txn_file::TxnFileCommand, Command, RawExt, ReleasedLocks,
@@ -2156,48 +2157,140 @@ async fn run_async_resolve_lock_worker<E: Engine, L: LockManager>(
     scheduler_inner: Weak<SchedulerInner<L>>,
     mut rx: AsyncResolveLockReceiver,
 ) {
+    let mut queue = AsyncResolveLockQueue::default();
+    let (completion_tx, mut completion_rx) =
+        tokio::sync::mpsc::unbounded_channel::<AsyncResolveLockInflightToken>();
     let mut ticker = tokio::time::interval_at(
         tokio::time::Instant::now() + ASYNC_RESOLVE_LOCK_TICK_INTERVAL,
         ASYNC_RESOLVE_LOCK_TICK_INTERVAL,
     );
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut inflight_check_ticker = tokio::time::interval_at(
+        tokio::time::Instant::now() + ASYNC_RESOLVE_LOCK_INFLIGHT_CHECK_INTERVAL,
+        ASYNC_RESOLVE_LOCK_INFLIGHT_CHECK_INTERVAL,
+    );
+    inflight_check_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {
             task = rx.recv() => {
                 let Some(task) = task else {
                     break;
                 };
-                let region_id = task.region_id();
-                let txn_count = task.txn_count();
-                let cmd = task.into_command().cmd;
-                let Some(inner) = scheduler_inner.upgrade() else {
+                if let Some(batch) = queue.insert(task, std::time::Instant::now())
+                    && !dispatch_async_resolve_lock_batch::<E, L>(
+                        &scheduler_inner,
+                        completion_tx.clone(),
+                        &mut queue,
+                        batch,
+                    )
+                {
+                    break;
+                }
+            }
+            completed = completion_rx.recv() => {
+                let Some(inflight_token) = completed else {
                     break;
                 };
-                let scheduler = Scheduler::<E, L> {
-                    inner,
-                    _engine: PhantomData,
-                };
-                scheduler.schedule_command(
-                    None,
-                    cmd,
-                    SchedulerTaskCallback::NormalRequestCallback(StorageCallback::Boolean(Box::new(move |res| {
-                        if let Err(err) = res {
-                            warn!(
-                                "async resolve lock background task failed";
-                                "region_id" => region_id,
-                                "txn_count" => txn_count,
-                                "err" => ?err,
-                            );
-                        }
-                    }))),
-                    None,
-                );
+                queue.complete_inflight(&inflight_token);
+                if !dispatch_ready_async_resolve_lock_batches::<E, L>(
+                    &scheduler_inner,
+                    completion_tx.clone(),
+                    &mut queue,
+                ) {
+                    break;
+                }
+            }
+            _ = inflight_check_ticker.tick() => {
+                queue.log_inflight_health(std::time::Instant::now());
             }
             _ = ticker.tick() => {
-                // TODO: Batch async resolve lock requests in the background, and
-                // trigger dispatch periodically or when enough tasks are pending.
+                if !dispatch_ready_async_resolve_lock_batches::<E, L>(
+                    &scheduler_inner,
+                    completion_tx.clone(),
+                    &mut queue,
+                ) {
+                    break;
+                }
             }
         }
     }
+}
+
+/// Dispatches every async resolve batch that is ready at the current tick.
+///
+/// The queue decides whether a batch is ready by size, idle wait, or busy wait.
+/// This helper only turns ready batches into scheduler commands.
+fn dispatch_ready_async_resolve_lock_batches<E: Engine, L: LockManager>(
+    scheduler_inner: &Weak<SchedulerInner<L>>,
+    completion_tx: tokio::sync::mpsc::UnboundedSender<AsyncResolveLockInflightToken>,
+    queue: &mut AsyncResolveLockQueue,
+) -> bool {
+    let now = std::time::Instant::now();
+    while let Some(batch) = queue.pop_ready_batch(now) {
+        if !dispatch_async_resolve_lock_batch::<E, L>(
+            scheduler_inner,
+            completion_tx.clone(),
+            queue,
+            batch,
+        ) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Schedules one async resolve batch through the existing transaction
+/// scheduler.
+///
+/// The batch is marked inflight before scheduling. The storage callback sends a
+/// completion token back to the worker, so inflight state is still mutated only
+/// by the worker task.
+fn dispatch_async_resolve_lock_batch<E: Engine, L: LockManager>(
+    scheduler_inner: &Weak<SchedulerInner<L>>,
+    completion_tx: tokio::sync::mpsc::UnboundedSender<AsyncResolveLockInflightToken>,
+    queue: &mut AsyncResolveLockQueue,
+    batch: AsyncResolveLockBatch,
+) -> bool {
+    let Some(inner) = scheduler_inner.upgrade() else {
+        return false;
+    };
+    let region_id = batch.region_id();
+    let txn_count = batch.txn_count();
+    let inflight_token = queue.mark_inflight(&batch, std::time::Instant::now());
+    let cmd = batch.into_command().cmd;
+    let scheduler = Scheduler::<E, L> {
+        inner,
+        _engine: PhantomData,
+    };
+    scheduler.schedule_command(
+        None,
+        cmd,
+        SchedulerTaskCallback::NormalRequestCallback(StorageCallback::Boolean(Box::new({
+            let token_for_log = inflight_token.clone();
+            let token_for_completion = inflight_token;
+            move |res| {
+                if let Err(err) = res {
+                    warn!(
+                        "async resolve lock background task failed";
+                        "inflight_token" => ?token_for_log,
+                        "region_id" => region_id,
+                        "txn_count" => txn_count,
+                        "err" => ?err,
+                    );
+                }
+                if completion_tx.send(token_for_completion).is_err() {
+                    warn!(
+                        "async resolve lock worker completion receiver is closed";
+                        "inflight_token" => ?token_for_log,
+                        "region_id" => region_id,
+                        "txn_count" => txn_count,
+                    );
+                }
+            }
+        }))),
+        None,
+    );
+    true
 }
 
 pub async fn get_raw_ext(
