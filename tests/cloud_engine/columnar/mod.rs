@@ -1116,6 +1116,7 @@ fn test_region_split_by_max_columnar_tables() {
         conf.kvengine.build_columnar = true;
         conf.kvengine.read_columnar = true;
         conf.kvengine.max_del_range_delay = ReadableDuration(Duration::from_secs(1));
+        conf.coprocessor.region_split_size = ReadableSize::mb(96);
         conf.coprocessor.region_max_keys = Some(10000);
         conf.coprocessor.region_split_keys = Some(10000);
     });
