@@ -3473,6 +3473,21 @@ fn request_surface_rejects_regex_patterns_outside_paired_gate() {
         err
     );
 
+    let rust_named_capture = test_db9_projection_request(test_db9_func_expr(
+        "__db9_regex_match",
+        Db9TypeKind::Db9TypeKindBoolean,
+        vec![
+            test_db9_column_expr(0, Db9TypeKind::Db9TypeKindText),
+            test_db9_text_const_expr("(?P<x>a)"),
+        ],
+    ));
+    let err = validate_db9_request_expression_surface(&rust_named_capture).unwrap_err();
+    assert!(
+        err.to_string().contains("invalid embedded option"),
+        "unexpected error: {}",
+        err
+    );
+
     let paired_safe = test_db9_projection_request(test_db9_func_expr(
         "__db9_regex_imatch",
         Db9TypeKind::Db9TypeKindBoolean,
@@ -6422,6 +6437,27 @@ fn datetime_functions_evaluate_timestamp_inputs() {
         StoredValue::Timestamp(expected_timestamptz)
     );
     assert_eq!(
+        eval_to_timestamp_function("to_timestamp", vec![StoredValue::Float64(f64::INFINITY)])
+            .unwrap(),
+        StoredValue::Timestamp(i64::MAX)
+    );
+    assert_eq!(stored_timestamp_to_string(i64::MAX), "infinity");
+    assert_eq!(
+        eval_to_timestamp_function(
+            "to_timestamp",
+            vec![StoredValue::Float64(f64::NEG_INFINITY)]
+        )
+        .unwrap(),
+        StoredValue::Timestamp(i64::MIN)
+    );
+    assert_eq!(stored_timestamp_to_string(i64::MIN), "-infinity");
+    assert!(
+        eval_to_timestamp_function("to_timestamp", vec![StoredValue::Float64(f64::NAN)])
+            .unwrap_err()
+            .to_string()
+            .contains("timestamp cannot be NaN")
+    );
+    assert_eq!(
         eval_make_interval_function(
             "make_interval",
             vec![
@@ -6562,6 +6598,116 @@ fn datetime_functions_evaluate_timestamp_inputs() {
         .unwrap(),
         StoredValue::Text("2024-01-02".to_owned())
     );
+}
+
+#[cfg(test)]
+#[test]
+fn make_date_and_timestamp_use_postgresql_sql_year_semantics() {
+    let year_zero_date_err = eval_make_date_function(
+        "make_date",
+        vec![
+            StoredValue::Int32(0),
+            StoredValue::Int32(1),
+            StoredValue::Int32(1),
+        ],
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(year_zero_date_err.contains("date field value out of range"));
+
+    let year_zero_timestamp_err = eval_make_timestamp_function(
+        "make_timestamp",
+        vec![
+            StoredValue::Int32(0),
+            StoredValue::Int32(1),
+            StoredValue::Int32(1),
+            StoredValue::Int32(0),
+            StoredValue::Int32(0),
+            StoredValue::Float64(0.0),
+        ],
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(year_zero_timestamp_err.contains("date field value out of range"));
+
+    let one_bc_date = chrono::NaiveDate::from_ymd_opt(0, 1, 1).unwrap();
+    assert_eq!(
+        eval_make_date_function(
+            "make_date",
+            vec![
+                StoredValue::Int32(-1),
+                StoredValue::Int32(1),
+                StoredValue::Int32(1),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Date(naive_date_to_days(one_bc_date).unwrap())
+    );
+
+    let forty_four_bc_date = chrono::NaiveDate::from_ymd_opt(-43, 3, 15).unwrap();
+    assert_eq!(
+        eval_make_date_function(
+            "make_date",
+            vec![
+                StoredValue::Int32(-44),
+                StoredValue::Int32(3),
+                StoredValue::Int32(15),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Date(naive_date_to_days(forty_four_bc_date).unwrap())
+    );
+
+    let one_bc_timestamp = one_bc_date
+        .and_hms_micro_opt(0, 0, 0, 0)
+        .unwrap()
+        .and_utc()
+        .timestamp_millis();
+    assert_eq!(
+        eval_make_timestamp_function(
+            "make_timestamp",
+            vec![
+                StoredValue::Int32(-1),
+                StoredValue::Int32(1),
+                StoredValue::Int32(1),
+                StoredValue::Int32(0),
+                StoredValue::Int32(0),
+                StoredValue::Float64(0.0),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Timestamp(one_bc_timestamp)
+    );
+
+    let invalid_date_err = eval_make_timestamp_function(
+        "make_timestamp",
+        vec![
+            StoredValue::Int32(2024),
+            StoredValue::Int32(2),
+            StoredValue::Int32(30),
+            StoredValue::Int32(0),
+            StoredValue::Int32(0),
+            StoredValue::Float64(0.0),
+        ],
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(invalid_date_err.contains("date field value out of range"));
+
+    let invalid_time_err = eval_make_timestamp_function(
+        "make_timestamp",
+        vec![
+            StoredValue::Int32(2024),
+            StoredValue::Int32(1),
+            StoredValue::Int32(1),
+            StoredValue::Int32(24),
+            StoredValue::Int32(0),
+            StoredValue::Float64(0.000001),
+        ],
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(invalid_time_err.contains("time field value out of range"));
 }
 
 #[cfg(test)]
@@ -7338,6 +7484,19 @@ fn extended_math_functions_match_server_semantics() {
         width_bucket_overflow
             .to_string()
             .contains("integer out of range")
+    );
+    assert_eq!(
+        eval_width_bucket_function(
+            "width_bucket",
+            vec![
+                StoredValue::Numeric(parse_stored_decimal("9007199254740993").unwrap()),
+                StoredValue::Numeric(parse_stored_decimal("9007199254740992").unwrap()),
+                StoredValue::Numeric(parse_stored_decimal("9007199254740994").unwrap()),
+                StoredValue::Int32(2),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Int32(2)
     );
 }
 
@@ -8968,6 +9127,13 @@ fn float64_to_pg_text(value: f64) -> String {
 }
 
 fn stored_timestamp_to_string(value: i64) -> String {
+    if value == i64::MAX {
+        return "infinity".to_owned();
+    }
+    if value == i64::MIN {
+        return "-infinity".to_owned();
+    }
+
     let seconds = value.div_euclid(1000);
     let millis = value.rem_euclid(1000) as u32;
     let nanos = millis * 1_000_000;

@@ -216,6 +216,41 @@ fn pg_decode_hex_error(err: hex::FromHexError) -> Error {
     }
 }
 
+fn pg_decode_hex(data: &str) -> Result<Vec<u8>> {
+    let mut hex_input = String::with_capacity(data.len());
+    let mut digits_in_pair = 0usize;
+
+    for ch in data.chars() {
+        if ch.is_ascii_whitespace() {
+            if digits_in_pair == 1 {
+                return Err(Error::Other(format!(
+                    "invalid hexadecimal digit: {}",
+                    pg_quoted_symbol(ch)
+                )));
+            }
+            continue;
+        }
+
+        if !ch.is_ascii_hexdigit() {
+            return Err(Error::Other(format!(
+                "invalid hexadecimal digit: {}",
+                pg_quoted_symbol(ch)
+            )));
+        }
+
+        hex_input.push(ch);
+        digits_in_pair = (digits_in_pair + 1) % 2;
+    }
+
+    if digits_in_pair == 1 {
+        return Err(Error::Other(
+            "invalid hexadecimal data: odd number of digits".to_owned(),
+        ));
+    }
+
+    hex::decode(hex_input).map_err(pg_decode_hex_error)
+}
+
 pub(in super::super) fn eval_encode_function(
     function_name: &str,
     args: Vec<StoredValue>,
@@ -304,7 +339,7 @@ pub(in super::super) fn eval_decode_function(
     let out = if fmt.eq_ignore_ascii_case("base64") {
         pg_decode_base64(&data)?
     } else if fmt.eq_ignore_ascii_case("hex") {
-        hex::decode(data).map_err(pg_decode_hex_error)?
+        pg_decode_hex(&data)?
     } else if fmt.eq_ignore_ascii_case("escape") {
         bytea_decode_escape(&data)?
     } else {
@@ -456,6 +491,28 @@ mod tests {
                 "decode",
                 vec![
                     StoredValue::Text(" 61 ".to_owned()),
+                    StoredValue::Text("hex".to_owned()),
+                ],
+            )
+            .unwrap(),
+            StoredValue::Bytes(vec![0x61])
+        );
+        assert_eq!(
+            eval_decode_function(
+                "decode",
+                vec![
+                    StoredValue::Text("61 62".to_owned()),
+                    StoredValue::Text("hex".to_owned()),
+                ],
+            )
+            .unwrap(),
+            StoredValue::Bytes(b"ab".to_vec())
+        );
+        assert_eq!(
+            eval_decode_function(
+                "decode",
+                vec![
+                    StoredValue::Text("6 1".to_owned()),
                     StoredValue::Text("hex".to_owned()),
                 ],
             )
