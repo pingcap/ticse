@@ -1,7 +1,7 @@
 // Copyright 2017 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    io::{Error, ErrorKind, Result},
+    io::{Error, Result},
     sync::Mutex,
     time::Duration,
 };
@@ -247,33 +247,33 @@ impl Collector for ThreadsCollector {
                     .set(blkio_delay);
 
                 // Scheduler statistics: runtime, run delay, timeslices.
-                if let Ok(task) = Task::new(self.pid, tid) {
-                    if let Ok(schedstat) = task.schedstat() {
-                        let exec_seconds = schedstat.sum_exec_runtime as f64 / 1e9;
-                        let run_delay_seconds = schedstat.run_delay as f64 / 1e9;
+                if let Ok(task) = Task::new(self.pid, tid)
+                    && let Ok(schedstat) = task.schedstat()
+                {
+                    let exec_seconds = schedstat.sum_exec_runtime as f64 / 1e9;
+                    let run_delay_seconds = schedstat.run_delay as f64 / 1e9;
 
-                        let sched_runtime = metrics
-                            .sched_runtime_totals
-                            .get_metric_with_label_values(&[&name, &format!("{}", tid)])
-                            .unwrap();
-                        sched_runtime.set(exec_seconds);
+                    let sched_runtime = metrics
+                        .sched_runtime_totals
+                        .get_metric_with_label_values(&[&name, &format!("{}", tid)])
+                        .unwrap();
+                    sched_runtime.set(exec_seconds);
 
-                        metrics
-                            .cpu_detail_totals
-                            .get_metric_with_label_values(&[
-                                &name,
-                                &format!("{}", tid),
-                                "run_queue_wait",
-                            ])
-                            .unwrap()
-                            .set(run_delay_seconds);
+                    metrics
+                        .cpu_detail_totals
+                        .get_metric_with_label_values(&[
+                            &name,
+                            &format!("{}", tid),
+                            "run_queue_wait",
+                        ])
+                        .unwrap()
+                        .set(run_delay_seconds);
 
-                        let sched_timeslices = metrics
-                            .sched_timeslices
-                            .get_metric_with_label_values(&[&name, &format!("{}", tid)])
-                            .unwrap();
-                        sched_timeslices.set(schedstat.pcount as i64);
-                    }
+                    let sched_timeslices = metrics
+                        .sched_timeslices
+                        .get_metric_with_label_values(&[&name, &format!("{}", tid)])
+                        .unwrap();
+                    sched_timeslices.set(schedstat.pcount as i64);
                 }
 
                 if let Ok(status) = pid::status_task(self.pid, tid) {
@@ -358,7 +358,7 @@ fn state_to_str(state: &pid::State) -> &str {
 }
 
 fn to_io_err(s: String) -> Error {
-    Error::new(ErrorKind::Other, s)
+    Error::other(s)
 }
 
 #[inline]

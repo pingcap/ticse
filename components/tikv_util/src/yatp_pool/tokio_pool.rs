@@ -59,8 +59,8 @@ impl ScalableTokioRuntime {
         }
 
         // spawn some blocking tasks to pause the extra threads.
-        for i in active_thread_count..max_thread_count {
-            let fut = thread_pausers[i].pause();
+        for pauser in &thread_pausers[active_thread_count..] {
+            let fut = pauser.pause();
             runtime.spawn(fut);
         }
 

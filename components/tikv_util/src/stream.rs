@@ -107,6 +107,7 @@ pub struct RetryExt<E> {
     // NOTE: we can move `MAX_RETRY_DELAY` and `MAX_RETRY_TIMES`
     // to here, for making the retry more configurable.
     // However those are constant for now and no place for configure them.
+    #[allow(clippy::type_complexity)]
     on_failure: Option<Box<dyn FnMut(&E) + Send + Sync + 'static>>,
 }
 
