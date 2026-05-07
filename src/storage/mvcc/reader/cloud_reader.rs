@@ -367,8 +367,8 @@ impl CloudReader {
     ///
     /// Uses a heuristic to choose between two strategies:
     /// - **Unified scan** (when `max_allowed_write` is close to `start_ts`):
-    ///   single scan with `threshold = start_ts - 1`, detecting self-rollback
-    ///   inline. Saves one point GET in the common no-conflict path.
+    ///   single scan with conservative pruning, detecting self-rollback inline.
+    ///   Saves one point GET in the common no-conflict path.
     /// - **Two-step** (when `max_allowed_write >> start_ts`): separate point
     ///   GET for self-rollback, then scan with `threshold = max_allowed_write`
     ///   for better pruning.
@@ -427,19 +427,24 @@ impl CloudReader {
         Ok(result)
     }
 
-    /// Unified strategy: single scan with `start_ts - 1` as the pruning
-    /// threshold, detecting both self-rollback and write conflicts inline.
-    ///
-    /// Note: `start_ts - 1` is used for dataset pruning, but the conflict
-    /// condition still checks `commit_ts > max_allowed_write` to preserve
-    /// correct semantics.
+    /// Unified strategy: single scan that detects both self-rollback and write
+    /// conflicts inline.
     fn find_extra_cf_conflict_unified(
         &mut self,
         key: &Key,
         start_ts: TimeStamp,
         max_allowed_write: TimeStamp,
     ) -> Result<Option<UserMeta>> {
-        let pruning_threshold = start_ts.prev();
+        let pruning_threshold = if max_allowed_write < start_ts {
+            warn!(
+                "unexpected EXTRA_CF conflict check threshold below start_ts";
+                "start_ts" => start_ts,
+                "max_allowed_write" => max_allowed_write,
+            );
+            max_allowed_write
+        } else {
+            start_ts.prev()
+        };
         let params = ScanParams {
             pruning_threshold,
             conflict_threshold: max_allowed_write,
