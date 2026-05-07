@@ -421,7 +421,9 @@ impl RaftBatchSystem {
         self.init_store_usage_stats_task(engines, background_worker, &cfg.value());
         // Initialize disk stats before startup so the first store heartbeat does
         // not report a zero capacity.
-        self.router.send_store(StoreMsg::Start);
+        self.router.send_store(StoreMsg::Start {
+            store: ctx.store.clone(),
+        });
         Ok(())
     }
 
@@ -1595,7 +1597,7 @@ impl<'a> StoreMsgHandler<'a> {
         let mut apply_region = None;
         match msg {
             StoreMsg::Tick => self.on_tick(),
-            StoreMsg::Start => self.start(),
+            StoreMsg::Start { store } => self.start(store),
             StoreMsg::StoreUnreachable { store_id } => self.on_store_unreachable(store_id),
             StoreMsg::GenerateEngineChangeSet(cs, cb) => {
                 self.on_generate_engine_meta_change(cs, cb)
@@ -2139,10 +2141,11 @@ impl<'a> StoreMsgHandler<'a> {
         self.store.ticker.schedule_store(STORE_TICK_LOCAL_FILE_GC);
     }
 
-    fn start(&mut self) {
+    fn start(&mut self, store: metapb::Store) {
         if self.store.start_time.is_some() {
             panic!("store unable to start again");
         }
+        assert_eq!(self.ctx.store_id(), store.id);
         self.store.start_time = Some(time::get_time());
         self.store_heartbeat_pd();
         self.store.ticker.schedule_store(STORE_TICK_PD_HEARTBEAT);

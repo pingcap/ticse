@@ -231,7 +231,9 @@ impl ApplyMsg {
 
 pub enum StoreMsg {
     Tick,
-    Start,
+    Start {
+        store: metapb::Store,
+    },
     StoreUnreachable {
         store_id: u64,
     },

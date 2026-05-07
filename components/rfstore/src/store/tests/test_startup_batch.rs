@@ -135,8 +135,10 @@ fn test_startup_batch_activates_and_advances_on_connected() {
     }
 
     let mut handler = StoreMsgHandler::new(&mut store_fsm, &mut store_ctx);
+    let mut store = metapb::Store::default();
+    store.set_id(1);
 
-    handler.handle_msg(StoreMsg::Start);
+    handler.handle_msg(StoreMsg::Start { store });
     assert_eq!(
         handler.ctx.startup_batch_state.current_batch(),
         Some(first_batch)
@@ -291,8 +293,10 @@ fn test_startup_batch_final_batch_waits_for_peer_activation_before_ready() {
     }
 
     let mut handler = StoreMsgHandler::new(&mut store_fsm, &mut store_ctx);
+    let mut store = metapb::Store::default();
+    store.set_id(1);
 
-    handler.handle_msg(StoreMsg::Start);
+    handler.handle_msg(StoreMsg::Start { store });
     assert_eq!(
         handler.ctx.startup_batch_state.current_batch(),
         Some(batch_id)
