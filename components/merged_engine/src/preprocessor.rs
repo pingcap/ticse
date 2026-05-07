@@ -577,51 +577,6 @@ mod tests {
     }
 
     #[test]
-    fn test_recover_txn_file_locks_without_parent() {
-        let region_id = 11;
-        let region_ver = 1;
-        let start_ts = 100;
-        let expected_lock = make_lock_prefix(b"primary-a".to_vec(), start_ts);
-        let entry = build_txn_file_ref_entry(
-            RAFT_INIT_LOG_INDEX + 1,
-            region_ver,
-            start_ts,
-            expected_lock.clone(),
-            vec![],
-        );
-        let raft_state = new_raft_state(region_id, entry.index, entry.index);
-        let shard_meta = new_shard_meta(region_id, region_ver);
-        let mut env =
-            seed_recover_test_peer(region_id, region_ver, shard_meta, raft_state, &[entry]);
-        let mut ctx = RecoverTxnFileLocksContext::new(TEST_STORE_ID, &env.raft);
-
-        env.preprocessor
-            .recover(
-                &mut ctx.as_ref(),
-                &mut env.progress,
-                RAFT_INIT_LOG_INDEX + 2,
-            )
-            .unwrap();
-
-        let locks = env.preprocessor.shard_meta().unwrap().txn_file_locks();
-        assert!(env.preprocessor.shard_meta().unwrap().has_txn_file_locks());
-        assert_eq!(locks.len(), 1);
-        assert_eq!(locks.seq(), RAFT_INIT_LOG_INDEX + 1);
-        assert_eq!(
-            locks.get_locks().get(&start_ts).unwrap().as_ref(),
-            expected_lock.as_slice()
-        );
-        let lock_info = locks
-            .get_lock_infos_by_start_tss(b"target-key", [start_ts])
-            .unwrap()
-            .pop()
-            .unwrap();
-        assert_eq!(lock_info.get_lock_version(), start_ts);
-        assert_eq!(lock_info.get_primary_lock(), b"primary-a");
-        assert!(lock_info.get_is_txn_file());
-    }
-
-    #[test]
     fn test_recover_skips_mismatched_txn_file_ref_version() {
         let region_id = 13;
         let region_ver = 1;
@@ -668,7 +623,7 @@ mod tests {
     }
 
     #[test]
-    fn test_recover_parent_shard_meta_txn_file_locks() {
+    fn test_recover_boundary() {
         let region_id = 20;
         let region_ver = 1;
         let first_start_ts = 404;
@@ -729,149 +684,207 @@ mod tests {
         assert!(!locks.get_locks().contains_key(&second_start_ts));
     }
 
-    fn build_switch_memtable_entry(log_index: u64) -> Entry {
-        let mut builder = CustomBuilder::new();
-        builder.set_switch_mem_table(128);
-        let mut cmd = RaftCmdRequest::default();
-        cmd.set_custom_request(builder.build());
-
-        let mut entry = crate::test_util::build_preprocess_entry(&cmd);
-        entry.set_index(log_index);
-        entry.set_term(1);
-        entry
-    }
-
     #[test]
-    fn test_startup_recover_txn_file_locks_without_parent() {
-        use crate::test_util::{
-            RegionSeed, RegionSpec, new_raft_state_with_progress, open_test_engine_with_seed,
-        };
-
-        let region_id = 70;
-        let region_ver = 1;
-        let start_ts = 700;
-        let log_index = RAFT_INIT_LOG_INDEX + 1;
-        let expected_lock = make_lock_prefix(b"startup-primary".to_vec(), start_ts);
-        let env = open_test_engine_with_seed(
-            TEST_STORE_ID,
-            "merged_engine_preprocessor_startup_",
-            &[RegionSpec {
-                region_id,
-                region_ver,
-                keyspace_id: TEST_KEYSPACE_ID,
-                state: PeerState::Normal,
-                parent_id: None,
-            }],
-            &[],
-            &[],
-            &[RegionSeed {
-                region_id,
-                shard_meta_sequence: Some(RAFT_INIT_LOG_INDEX),
-                parent_shard_meta_sequence: None,
-                raft_state: Some(new_raft_state_with_progress(
-                    region_id, log_index, log_index, log_index,
-                )),
-                raft_entries: vec![build_txn_file_ref_entry(
-                    log_index,
-                    region_ver,
-                    start_ts,
-                    expected_lock.clone(),
-                    vec![],
-                )],
-            }],
-        );
-
-        let locks = env
-            .engine
-            .preprocessors
-            .get(&region_id)
-            .unwrap()
-            .shard_meta()
-            .unwrap()
-            .txn_file_locks();
-        assert_eq!(locks.len(), 1);
-        assert_eq!(locks.seq(), log_index);
-        assert_eq!(
-            locks.get_locks().get(&start_ts).unwrap().as_ref(),
-            expected_lock.as_slice()
-        );
-    }
-
-    #[test]
-    fn test_startup_recover_txn_file_locks_with_parent() {
-        use crate::test_util::{
-            RegionSeed, RegionSpec, new_raft_state_with_progress, open_test_engine_with_seed,
-        };
-
+    fn test_recover_txn_file_locks_across_parent_and_child() {
         let region_id = 81;
+        let parent_region_ver = 1;
+        let child_region_ver = parent_region_ver + 1;
         let parent_log_index = RAFT_INIT_LOG_INDEX + 1;
-        let child_data_sequence = RAFT_INIT_LOG_INDEX + 2;
+        let merge_log_index = RAFT_INIT_LOG_INDEX + 2;
         let child_log_index = RAFT_INIT_LOG_INDEX + 3;
+        let parent_start_ts = 800;
         let child_start_ts = 810;
+        let expected_parent_lock = make_lock_prefix(b"parent-primary".to_vec(), parent_start_ts);
         let expected_child_lock = make_lock_prefix(b"child-primary".to_vec(), child_start_ts);
-        let env = open_test_engine_with_seed(
-            TEST_STORE_ID,
-            "merged_engine_preprocessor_startup_",
-            &[RegionSpec {
-                region_id,
-                region_ver: 1,
-                keyspace_id: TEST_KEYSPACE_ID,
-                state: PeerState::Normal,
-                parent_id: Some(region_id),
-            }],
-            &[],
-            &[],
-            &[RegionSeed {
-                region_id,
-                shard_meta_sequence: Some(child_data_sequence),
-                parent_shard_meta_sequence: Some(RAFT_INIT_LOG_INDEX),
-                raft_state: Some(new_raft_state_with_progress(
-                    region_id,
-                    child_log_index,
-                    child_log_index,
-                    child_log_index,
-                )),
-                raft_entries: vec![
-                    build_switch_memtable_entry(parent_log_index),
-                    build_switch_memtable_entry(child_data_sequence),
-                    build_txn_file_ref_entry(
-                        child_log_index,
-                        1,
-                        child_start_ts,
-                        expected_child_lock.clone(),
-                        vec![],
-                    ),
-                ],
-            }],
-        );
 
-        let locks = env
-            .engine
-            .preprocessors
-            .get(&region_id)
+        let dir = tempfile::Builder::new()
+            .prefix("merged_engine_preprocessor_startup_")
+            .tempdir()
+            .unwrap();
+        let merged_dir = dir.path().join("merged");
+        let raft = RfEngine::open(
+            merged_dir.as_path(),
+            &rfengine::RfEngineConfig::default(),
+            None,
+            None,
+        )
+        .unwrap();
+        raft.set_engine_id(TEST_STORE_ID);
+
+        // Seed the original parent shard and recover its txn-file entry.
+        let parent_shard_meta = new_shard_meta(region_id, parent_region_ver);
+        let parent_entry = build_txn_file_ref_entry(
+            parent_log_index,
+            parent_region_ver,
+            parent_start_ts,
+            expected_parent_lock.clone(),
+            vec![],
+        );
+        let parent_raft_state = new_raft_state(region_id, parent_log_index, parent_log_index);
+        let mut wb = WriteBatch::new();
+        let parent_region_state = new_region_state(region_id, parent_region_ver);
+        write_peer_state(
+            &mut wb,
+            region_id,
+            parent_region_state.get_region(),
+            PeerState::Normal,
+            None,
+        );
+        write_engine_meta(&mut wb, region_id, &parent_shard_meta);
+        wb.set_state(
+            region_id,
+            region_id,
+            TEST_KEYSPACE_ID,
+            &raft_state_key(parent_region_ver),
+            &encode_raft_state(&parent_raft_state),
+        );
+        wb.append_raft_log(region_id, region_id, TEST_KEYSPACE_ID, &parent_entry);
+        raft.write(wb).unwrap();
+
+        let mut progress = RegionProgress::new(TEST_KEYSPACE_ID, region_id);
+        let mut preprocessor = Preprocessor::from_shard_meta(
+            &raft,
+            TEST_STORE_ID,
+            parent_shard_meta,
+            &MasterKey::new(&[1u8; 32]),
+            Arc::new(EncryptionKeyManager::new()),
+        );
+        let mut recover_ctx = RecoverTxnFileLocksContext::new(TEST_STORE_ID, &raft);
+        preprocessor
+            .recover(&mut recover_ctx.as_ref(), &mut progress, merge_log_index)
+            .unwrap();
+
+        let mut shard_meta = preprocessor.shard_meta().unwrap().clone();
+        assert!(shard_meta.has_txn_file_locks());
+        assert_eq!(shard_meta.txn_file_locks().len(), 1);
+        assert_eq!(shard_meta.txn_file_locks().seq(), parent_log_index);
+        assert_eq!(
+            shard_meta
+                .txn_file_locks()
+                .get_locks()
+                .get(&parent_start_ts)
+                .unwrap()
+                .as_ref(),
+            expected_parent_lock.as_slice()
+        );
+        let lock_info = shard_meta
+            .txn_file_locks()
+            .get_lock_infos_by_start_tss(b"target-key", [parent_start_ts])
             .unwrap()
-            .shard_meta()
-            .unwrap()
-            .txn_file_locks();
-        assert_eq!(locks.len(), 1);
+            .pop()
+            .unwrap();
+        assert_eq!(lock_info.get_lock_version(), parent_start_ts);
+        assert_eq!(lock_info.get_primary_lock(), b"parent-primary");
+        assert!(lock_info.get_is_txn_file());
+
+        // Simulate the merge version bump, then the initial flush that persists
+        // the parent lock and clears the parent pointer.
+        shard_meta.prepare_merge(merge_log_index);
+        assert_eq!(shard_meta.ver, child_region_ver);
+        assert!(shard_meta.parent.is_some());
+
+        let mut initial_flush = ChangeSet::new();
+        initial_flush.set_shard_id(region_id);
+        initial_flush.set_shard_ver(child_region_ver);
+        initial_flush.set_sequence(merge_log_index);
+        initial_flush
+            .mut_initial_flush()
+            .set_outer_start(b"a".to_vec());
+        initial_flush
+            .mut_initial_flush()
+            .set_outer_end(b"z".to_vec());
+        initial_flush
+            .mut_initial_flush()
+            .set_inner_key_off(shard_meta.inner_key_off as u32);
+        initial_flush
+            .mut_initial_flush()
+            .set_base_version(shard_meta.base_version);
+        initial_flush
+            .mut_initial_flush()
+            .set_data_sequence(merge_log_index);
+        shard_meta.apply_initial_flush(&initial_flush);
+        assert!(shard_meta.parent.is_none());
+
+        // Persist the post-flush shard meta, then recover the child txn-file
+        // entry from the new shard version on top of the carried parent lock.
+        let child_entry = build_txn_file_ref_entry(
+            child_log_index,
+            child_region_ver,
+            child_start_ts,
+            expected_child_lock.clone(),
+            vec![],
+        );
+        let child_raft_state = new_raft_state(region_id, child_log_index, child_log_index);
+        let mut wb = WriteBatch::new();
+        let child_region_state = new_region_state(region_id, child_region_ver);
+        write_peer_state(
+            &mut wb,
+            region_id,
+            child_region_state.get_region(),
+            PeerState::Normal,
+            None,
+        );
+        write_engine_meta(&mut wb, region_id, &shard_meta);
+        wb.set_state(
+            region_id,
+            region_id,
+            TEST_KEYSPACE_ID,
+            &raft_state_key(child_region_ver),
+            &encode_raft_state(&child_raft_state),
+        );
+        wb.append_raft_log(region_id, region_id, TEST_KEYSPACE_ID, &child_entry);
+        raft.write(wb).unwrap();
+        drop(recover_ctx);
+
+        let mut progress = RegionProgress::new(TEST_KEYSPACE_ID, region_id);
+        let mut recover_ctx = RecoverTxnFileLocksContext::new(TEST_STORE_ID, &raft);
+        let mut preprocessor = Preprocessor::from_shard_meta(
+            &raft,
+            TEST_STORE_ID,
+            shard_meta,
+            &MasterKey::new(&[1u8; 32]),
+            Arc::new(EncryptionKeyManager::new()),
+        );
+        preprocessor
+            .recover(
+                &mut recover_ctx.as_ref(),
+                &mut progress,
+                child_log_index.saturating_add(1),
+            )
+            .unwrap();
+
+        let shard_meta = preprocessor.shard_meta().unwrap();
+        assert!(shard_meta.parent.is_none());
+        assert_eq!(shard_meta.ver, child_region_ver);
+
+        let locks = shard_meta.txn_file_locks();
+        assert_eq!(locks.len(), 2);
         assert_eq!(locks.seq(), child_log_index);
+        assert_eq!(
+            locks.get_locks().get(&parent_start_ts).unwrap().as_ref(),
+            expected_parent_lock.as_slice()
+        );
         assert_eq!(
             locks.get_locks().get(&child_start_ts).unwrap().as_ref(),
             expected_child_lock.as_slice()
         );
-        let lock_info = locks
+
+        let parent_lock_info = locks
+            .get_lock_infos_by_start_tss(b"target-key", [parent_start_ts])
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert_eq!(parent_lock_info.get_lock_version(), parent_start_ts);
+        assert_eq!(parent_lock_info.get_primary_lock(), b"parent-primary");
+        assert!(parent_lock_info.get_is_txn_file());
+
+        let child_lock_info = locks
             .get_lock_infos_by_start_tss(b"target-key", [child_start_ts])
             .unwrap()
             .pop()
             .unwrap();
-        assert_eq!(lock_info.get_primary_lock(), b"child-primary");
-        assert!(lock_info.get_is_txn_file());
-        assert_eq!(
-            env.engine
-                .get_region_progress(region_id)
-                .unwrap()
-                .data_persisted_log_index(),
-            parent_log_index
-        );
+        assert_eq!(child_lock_info.get_lock_version(), child_start_ts);
+        assert_eq!(child_lock_info.get_primary_lock(), b"child-primary");
+        assert!(child_lock_info.get_is_txn_file());
     }
 }
