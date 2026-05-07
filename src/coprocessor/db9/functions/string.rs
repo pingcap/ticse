@@ -708,7 +708,7 @@ pub(in super::super) fn db9_like_match(
     pattern: &str,
     escape_char: Option<char>,
     case_insensitive: bool,
-) -> bool {
+) -> Result<bool> {
     if case_insensitive {
         let escape_char = escape_char.and_then(|ch| ch.to_lowercase().next());
         return db9_like_match_impl(&source.to_lowercase(), &pattern.to_lowercase(), escape_char);
@@ -716,27 +716,11 @@ pub(in super::super) fn db9_like_match(
     db9_like_match_impl(source, pattern, escape_char)
 }
 
-fn validate_like_pattern(pattern: &str, escape_char: Option<char>) -> Result<()> {
-    let Some(escape_char) = escape_char else {
-        return Ok(());
-    };
-
-    let mut chars = pattern.chars();
-    while let Some(ch) = chars.next() {
-        if ch == escape_char && chars.next().is_none() {
-            return Err(Error::Other(
-                "LIKE pattern must not end with escape character".to_owned(),
-            ));
-        }
-    }
-    Ok(())
-}
-
 pub(in super::super) fn db9_like_match_impl(
     source: &str,
     pattern: &str,
     escape_char: Option<char>,
-) -> bool {
+) -> Result<bool> {
     #[inline]
     fn next_char_at(value: &str, idx: usize) -> Option<(char, usize)> {
         let ch = value[idx..].chars().next()?;
@@ -754,13 +738,16 @@ pub(in super::super) fn db9_like_match_impl(
                 next_char_at(pattern, pattern_idx).expect("pattern_idx < len");
 
             if escape_char.is_some_and(|escape| pattern_ch == escape) {
-                if let Some((literal, pattern_after)) = next_char_at(pattern, pattern_next) {
-                    if let Some((source_ch, source_next)) = next_char_at(source, source_idx) {
-                        if source_ch == literal {
-                            source_idx = source_next;
-                            pattern_idx = pattern_after;
-                            continue;
-                        }
+                let Some((literal, pattern_after)) = next_char_at(pattern, pattern_next) else {
+                    return Err(Error::Other(
+                        "LIKE pattern must not end with escape character".to_owned(),
+                    ));
+                };
+                if let Some((source_ch, source_next)) = next_char_at(source, source_idx) {
+                    if source_ch == literal {
+                        source_idx = source_next;
+                        pattern_idx = pattern_after;
+                        continue;
                     }
                 }
             } else if pattern_ch == '%' {
@@ -803,19 +790,22 @@ pub(in super::super) fn db9_like_match_impl(
             }
         }
 
-        return false;
+        return Ok(false);
     }
 
     while pattern_idx < pattern.len() {
         let (pattern_ch, pattern_next) = next_char_at(pattern, pattern_idx).expect("pattern_idx");
+        if escape_char.is_some_and(|escape| pattern_ch == escape) {
+            return Ok(false);
+        }
         if pattern_ch == '%' {
             pattern_idx = pattern_next;
             continue;
         }
-        return false;
+        return Ok(false);
     }
 
-    true
+    Ok(true)
 }
 
 pub(in super::super) fn eval_like_function(
@@ -862,8 +852,7 @@ pub(in super::super) fn eval_like_function(
             value.chars().next()
         }
     };
-    validate_like_pattern(&pattern, escape_char)?;
-    let matched = db9_like_match(&source, &pattern, escape_char, case_insensitive);
+    let matched = db9_like_match(&source, &pattern, escape_char, case_insensitive)?;
     Ok(StoredValue::Boolean(if negate {
         !matched
     } else {
@@ -1684,6 +1673,21 @@ mod tests {
         assert_eq!(
             overlay_negative_count_err.to_string(),
             "negative substring length not allowed"
+        );
+
+        assert_eq!(
+            eval_like_function(
+                "__db9_like",
+                vec![
+                    StoredValue::Text("a".into()),
+                    StoredValue::Text("a\\".into()),
+                    StoredValue::Text("\\".into()),
+                ],
+                false,
+                false,
+            )
+            .unwrap(),
+            StoredValue::Boolean(false)
         );
 
         let like_err = eval_like_function(
