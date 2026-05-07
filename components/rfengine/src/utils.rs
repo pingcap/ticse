@@ -415,10 +415,10 @@ impl quick_cache::Weighter<RlogCacheKey, RlogCacheValue> for RlogWeighter {
 struct RlogCacheKey {
     peer_id: u64,
     first_index: u64,
+    last_index: u64,
 }
 
 struct RlogCacheValue {
-    last_index: u64, // For verification.
     data: Bytes,
 }
 
@@ -450,6 +450,7 @@ impl RlogCache {
             let k = RlogCacheKey {
                 peer_id,
                 first_index: rlog.first_index,
+                last_index: rlog.last_index,
             };
 
             if rlog_data.len() > self.size_threshold {
@@ -460,7 +461,6 @@ impl RlogCache {
             }
 
             let v = RlogCacheValue {
-                last_index: rlog.last_index,
                 data: Bytes::copy_from_slice(rlog_data),
             };
             inner.insert(k, v);
@@ -480,18 +480,9 @@ impl RlogCache {
         let k = RlogCacheKey {
             peer_id,
             first_index: rlog.first_index,
+            last_index: rlog.last_index,
         };
-        let v = inner.get(&k)?;
-        if v.last_index == rlog.last_index {
-            Some(&v.data)
-        } else {
-            debug_assert!(
-                false,
-                "rlog cache: last_index not match, peer_id {}, rlog {:?}, cache.last_index {}",
-                peer_id, rlog, v.last_index
-            );
-            None
-        }
+        inner.get(&k).map(|v| v.data.as_ref())
     }
 }
 
