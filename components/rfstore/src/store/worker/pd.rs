@@ -1961,14 +1961,7 @@ impl PdRunner {
                 info!("remove peer statistic record in pd"; "region" => tag)
             }
         }
-        self.update_region_storage_size_metric(
-            region_id,
-            keyspace_id,
-            None,
-            None,
-            None,
-            None,
-        );
+        self.update_region_storage_size_metric(region_id, keyspace_id, None, None, None, None);
     }
 
     fn handle_store_infos(
@@ -2247,14 +2240,7 @@ impl PdRunner {
         if role != StateRole::Leader {
             peer_stat.down_peers.clear();
             peer_stat.pending_peers.clear();
-            self.update_region_storage_size_metric(
-                region_id,
-                keyspace_id,
-                None,
-                None,
-                None,
-                None,
-            )
+            self.update_region_storage_size_metric(region_id, keyspace_id, None, None, None, None)
         }
     }
 
