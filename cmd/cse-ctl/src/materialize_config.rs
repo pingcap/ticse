@@ -8,6 +8,7 @@
 
 use std::{
     error::Error,
+    io::{Error as IoError, ErrorKind},
     path::{Path, PathBuf},
 };
 
@@ -37,11 +38,27 @@ pub struct MaterializeConfigArgs {
     pub output: Option<PathBuf>,
 }
 
+fn ensure_no_unrecognized_config(unrecognized_keys: &[String]) -> Result<(), IoError> {
+    if unrecognized_keys.is_empty() {
+        return Ok(());
+    }
+
+    Err(IoError::new(
+        ErrorKind::InvalidInput,
+        format!(
+            "unknown configuration options: {}",
+            unrecognized_keys.join(", ")
+        ),
+    ))
+}
+
 /// Load, adjust, validate, and serialize a [`TikvConfig`] from `config_path`.
 ///
 /// Returns the pretty-printed TOML string of the fully-materialized config.
 fn materialize(config_path: &Path) -> Result<String, Box<dyn Error>> {
-    let mut cfg = TikvConfig::from_file(config_path, None)?;
+    let mut unrecognized_keys = Vec::new();
+    let mut cfg = TikvConfig::from_file(config_path, Some(&mut unrecognized_keys))?;
+    ensure_no_unrecognized_config(&unrecognized_keys)?;
     cfg.logger_compatible_adjust();
     cfg.compatible_adjust();
     cfg.validate()?;
@@ -91,45 +108,18 @@ mod tests {
 
     use super::*;
 
-    /// Path to the prod-config.toml fixture at the workspace root.
-    fn prod_config_path() -> PathBuf {
-        // The workspace root is two levels above `cmd/cse-ctl`.
-        let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        manifest.join("tests/tikv.toml")
+    fn new_test_config(tmp: &TempDir) -> TikvConfig {
+        let data_dir = tmp.path().join("data");
+        fs::create_dir_all(&data_dir).unwrap();
+
+        let mut cfg = TikvConfig::default();
+        cfg.storage.data_dir = data_dir.display().to_string();
+        cfg
     }
 
-    /// Rewrite the TLS file paths in a config so that `security.validate()`
-    /// succeeds: replace the placeholder paths with real (empty) temp files.
-    fn rewrite_tls_paths(toml_str: &str, tmp: &TempDir) -> String {
-        let ca = tmp.path().join("ca.pem");
-        let cert = tmp.path().join("cert.pem");
-        let key = tmp.path().join("key.pem");
-        fs::write(&ca, b"").unwrap();
-        fs::write(&cert, b"").unwrap();
-        fs::write(&key, b"").unwrap();
-
-        toml_str
-            .replace(
-                r#"ca-path = "/server-cert/ca""#,
-                &format!("ca-path = {:?}", ca.display().to_string()),
-            )
-            .replace(
-                r#"cert-path = "/server-cert/cert""#,
-                &format!("cert-path = {:?}", cert.display().to_string()),
-            )
-            .replace(
-                r#"key-path = "/server-cert/key""#,
-                &format!("key-path = {:?}", key.display().to_string()),
-            )
-    }
-
-    /// Write a modified prod-config to a temp file and return its path.
-    fn write_patched_config(tmp: &TempDir) -> PathBuf {
-        let original = fs::read_to_string(prod_config_path())
-            .expect("prod-config.toml must exist at workspace root");
-        let patched = rewrite_tls_paths(&original, tmp);
+    fn write_test_config(tmp: &TempDir, cfg: &TikvConfig) -> PathBuf {
         let config_path = tmp.path().join("tikv.toml");
-        fs::write(&config_path, patched).unwrap();
+        fs::write(&config_path, toml::to_string(cfg).unwrap()).unwrap();
         config_path
     }
 
@@ -160,9 +150,9 @@ mod tests {
     }
 
     #[test]
-    fn test_materialize_prod_config_to_temp_file() {
+    fn test_materialize_config_to_temp_file() {
         let tmp = TempDir::new().unwrap();
-        let config_path = write_patched_config(&tmp);
+        let config_path = write_test_config(&tmp, &new_test_config(&tmp));
         let output_path = tmp.path().join("out").join("materialized.toml");
 
         let content = materialize(&config_path).expect("materialize should succeed");
@@ -181,5 +171,21 @@ mod tests {
         let nested = tmp.path().join("a").join("b").join("c").join("out.toml");
         write_output(&nested, "hello").unwrap();
         assert_eq!(fs::read_to_string(&nested).unwrap(), "hello");
+    }
+
+    #[test]
+    fn test_materialize_rejects_unknown_keys() {
+        let tmp = TempDir::new().unwrap();
+        let cfg = new_test_config(&tmp);
+        let config_path = tmp.path().join("tikv.toml");
+        let mut content = toml::to_string(&cfg).unwrap();
+        content.push_str("\n[definitely-unknown-section]\nvalue = true\n");
+        fs::write(&config_path, content).unwrap();
+
+        let err = materialize(&config_path).unwrap_err().to_string();
+        assert!(
+            err.contains("definitely-unknown-section"),
+            "unexpected error: {err}"
+        );
     }
 }
