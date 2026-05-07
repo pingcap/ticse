@@ -895,11 +895,6 @@ pub(in super::super) fn eval_overlay_function(
             "negative substring length not allowed".to_owned(),
         ));
     }
-    if matches!(count, Some(count) if count < 0) {
-        return Err(Error::Other(
-            "negative substring length not allowed".to_owned(),
-        ));
-    }
 
     match (base, placing) {
         (StoredValue::Null, _) | (_, StoredValue::Null) => Ok(StoredValue::Null),
@@ -1208,19 +1203,18 @@ mod tests {
             .unwrap(),
             StoredValue::Text("ab".into())
         );
-        let overlay_negative_count_err = eval_overlay_function(
-            "overlay",
-            vec![
-                StoredValue::Text("abcdef".into()),
-                StoredValue::Text("Z".into()),
-                StoredValue::Int32(2),
-                StoredValue::Int32(-1),
-            ],
-        )
-        .unwrap_err();
         assert_eq!(
-            overlay_negative_count_err.to_string(),
-            "negative substring length not allowed"
+            eval_overlay_function(
+                "overlay",
+                vec![
+                    StoredValue::Text("abcdef".into()),
+                    StoredValue::Text("Z".into()),
+                    StoredValue::Int32(2),
+                    StoredValue::Int32(-1),
+                ],
+            )
+            .unwrap(),
+            StoredValue::Text("aZabcdef".into())
         );
         assert_eq!(
             eval_replace_function(
@@ -1526,19 +1520,18 @@ mod tests {
             .unwrap(),
             StoredValue::Bytes(vec![1, 0xaa, 0xbb, 4])
         );
-        let negative_count_err = eval_overlay_function(
-            "overlay",
-            vec![
-                StoredValue::Bytes(vec![1, 2, 3]),
-                StoredValue::Bytes(vec![0xff]),
-                StoredValue::Int32(2),
-                StoredValue::Int32(-1),
-            ],
-        )
-        .unwrap_err();
         assert_eq!(
-            negative_count_err.to_string(),
-            "negative substring length not allowed"
+            eval_overlay_function(
+                "overlay",
+                vec![
+                    StoredValue::Bytes(vec![1, 2, 3]),
+                    StoredValue::Bytes(vec![0xff]),
+                    StoredValue::Int32(2),
+                    StoredValue::Int32(-1),
+                ],
+            )
+            .unwrap(),
+            StoredValue::Bytes(vec![1, 0xff, 1, 2, 3])
         );
         let overlay_err = eval_overlay_function(
             "overlay",
@@ -1662,19 +1655,18 @@ mod tests {
             overlay_err.to_string(),
             "negative substring length not allowed"
         );
-        let overlay_negative_count_err = eval_overlay_function(
-            "overlay",
-            vec![
-                StoredValue::Text("abcdef".into()),
-                StoredValue::Text("Z".into()),
-                StoredValue::Int32(2),
-                StoredValue::Int32(-1),
-            ],
-        )
-        .unwrap_err();
         assert_eq!(
-            overlay_negative_count_err.to_string(),
-            "negative substring length not allowed"
+            eval_overlay_function(
+                "overlay",
+                vec![
+                    StoredValue::Text("abcdef".into()),
+                    StoredValue::Text("Z".into()),
+                    StoredValue::Int32(2),
+                    StoredValue::Int32(-1),
+                ],
+            )
+            .unwrap(),
+            StoredValue::Text("aZabcdef".into())
         );
 
         let like_tail_escape_err = eval_like_function(
