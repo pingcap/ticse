@@ -1,6 +1,6 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::sync::{Arc, Mutex, atomic::Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, atomic::Ordering};
 
 use kvproto::metapb;
 use tikv_util::{
@@ -11,6 +11,31 @@ use tikv_util::{
 use super::*;
 
 static STARTUP_BATCH_TEST_MUTEX: Mutex<()> = Mutex::new(());
+
+struct StartupBatchTestGuard {
+    // Fields drop in declaration order, so restore readiness before releasing
+    // the test mutex.
+    _readiness_guard: ReadinessGuard,
+    _mutex_guard: MutexGuard<'static, ()>,
+}
+
+impl StartupBatchTestGuard {
+    fn new() -> Self {
+        let mutex_guard = STARTUP_BATCH_TEST_MUTEX.lock().unwrap();
+        ::test_util::init_log_for_test();
+        set_properties(Some(GroupProperties::default()));
+
+        let readiness_guard = ReadinessGuard::capture();
+        GLOBAL_SERVER_READINESS
+            .startup_peer_activation_completed
+            .store(false, Ordering::SeqCst);
+
+        Self {
+            _readiness_guard: readiness_guard,
+            _mutex_guard: mutex_guard,
+        }
+    }
+}
 
 struct ReadinessGuard {
     startup_peer_activation_completed: bool,
@@ -50,13 +75,7 @@ impl Drop for ReadinessGuard {
 
 #[test]
 fn test_startup_batch_activates_and_advances_on_connected() {
-    let _test_guard = STARTUP_BATCH_TEST_MUTEX.lock().unwrap();
-    ::test_util::init_log_for_test();
-    set_properties(Some(GroupProperties::default()));
-    let _readiness_guard = ReadinessGuard::capture();
-    GLOBAL_SERVER_READINESS
-        .startup_peer_activation_completed
-        .store(false, Ordering::SeqCst);
+    let _test_guard = StartupBatchTestGuard::new();
 
     let (engines, _tmp_dir) = new_test_engines();
     let mut raft_ctx = new_test_raft_ctx(engines, None);
@@ -209,13 +228,8 @@ fn test_startup_batch_activates_and_advances_on_connected() {
 
 #[test]
 fn test_startup_batch_final_batch_waits_for_peer_activation_before_ready() {
-    let _test_guard = STARTUP_BATCH_TEST_MUTEX.lock().unwrap();
-    ::test_util::init_log_for_test();
-    set_properties(Some(GroupProperties::default()));
-    let _readiness_guard = ReadinessGuard::capture();
-    GLOBAL_SERVER_READINESS
-        .startup_peer_activation_completed
-        .store(false, Ordering::SeqCst);
+    let _test_guard = StartupBatchTestGuard::new();
+
     let (engines, _tmp_dir) = new_test_engines();
     let mut raft_ctx = new_test_raft_ctx(engines, None);
     raft_ctx.global.store.set_id(1);
