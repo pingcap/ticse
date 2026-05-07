@@ -1556,8 +1556,34 @@ impl<'a> PeerMsgHandler<'a> {
             }
 
             use crate::store::worker::SplitCheckTask;
-            let task =
-                SplitCheckTask::split_check(self.region().clone(), true, CheckPolicy::Scan, None);
+            // Use Load reason when only the table count is exceeded so the
+            // half-checker is active and can find a midpoint split key even for
+            // small shards. Size and entries overflows already guarantee enough
+            // data for the SizeChecker, so Size reason is fine there.
+            let only_table_count_exceeded =
+                estimated_size < region_max_size && estimated_entries < region_max_entries;
+            let reason = if only_table_count_exceeded {
+                SplitReason::Load
+            } else {
+                SplitReason::Size
+            };
+            info!(
+                "scheduling split check";
+                "tag" => self.peer.tag(),
+                "reason" => ?reason,
+                "table_count" => table_count,
+                "max_tables_threshold" => max_tables_threshold,
+                "estimated_size" => estimated_size,
+                "region_max_size" => region_max_size,
+            );
+            let task = SplitCheckTask::split_check_key_range(
+                self.region().clone(),
+                None,
+                None,
+                reason,
+                CheckPolicy::Scan,
+                None,
+            );
             if let Err(e) = self.ctx.global.split_check_scheduler.schedule(task) {
                 error!(
                     "failed to schedule split check";

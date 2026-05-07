@@ -550,6 +550,7 @@ impl Runner {
             "start_key" => log_wrappers::Value::key(&start_key),
             "end_key" => log_wrappers::Value::key(&end_key),
             "policy" => ?policy,
+            "reason" => ?reason,
         );
         CHECK_SPLIT_COUNTER.all.inc();
 
@@ -762,6 +763,7 @@ impl Runner {
             "keys" => keys,
             "bucket_count" => buckets.len(),
             "bucket_size" => bucket_size,
+            "split_keys_count" => split_keys.len(),
         );
 
         if host.enable_region_bucket() {
