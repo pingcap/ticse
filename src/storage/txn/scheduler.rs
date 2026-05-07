@@ -194,6 +194,18 @@ struct CmdTimer {
     begin: Instant,
 }
 
+fn can_move_to_in_memory_pessimistic_lock_table(to_be_write: &WriteData) -> bool {
+    // The in-memory lock table stores `PessimisticLock` structs only. Shared
+    // pessimistic lock acquisition goes through `MvccTxn::put_shared_locks`,
+    // which emits `Modify::Put(CF_LOCK, ..., SharedLocks::to_bytes())`. Reject
+    // those modifies here so shared locks always fall back to raft proposal and
+    // are persisted by every peer.
+    to_be_write
+        .modifies
+        .iter()
+        .all(|modify| matches!(modify, Modify::PessimisticLock(..)))
+}
+
 impl Drop for CmdTimer {
     fn drop(&mut self) {
         SCHED_HISTOGRAM_VEC_STATIC
@@ -2038,6 +2050,9 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             Some(txn_ext) => txn_ext,
             None => return false,
         };
+        if !can_move_to_in_memory_pessimistic_lock_table(to_be_write) {
+            return false;
+        }
         let mut pessimistic_locks = txn_ext.pessimistic_locks.write();
         // When not writable, it only means we cannot write locks to the in-memory lock
         // table, but it is still possible for the region to propose request.
@@ -2406,7 +2421,7 @@ mod tests {
     use kvproto::kvrpcpb::{BatchRollbackRequest, CheckTxnStatusRequest, Context};
     use raftstore::store::{ReadStats, WriteStats};
     use tikv_util::{config::ReadableSize, future::paired_future_callback};
-    use txn_types::{Key, TimeStamp};
+    use txn_types::{Key, PessimisticLock, TimeStamp};
 
     use super::*;
     use crate::{
@@ -3154,5 +3169,32 @@ mod tests {
             scheduler.pessimistic_lock_mode(),
             PessimisticLockMode::Pipelined
         );
+    }
+
+    #[test]
+    fn test_in_memory_pessimistic_lock_accepts_only_pessimistic_lock_modifies() {
+        let key = Key::from_raw(b"k");
+        let lock = PessimisticLock {
+            primary: Box::new(*b"pk"),
+            start_ts: 10.into(),
+            ttl: 3000,
+            for_update_ts: 10.into(),
+            min_commit_ts: 11.into(),
+            last_change_ts: TimeStamp::zero(),
+            versions_to_last_change: 1,
+        };
+        let write_data = WriteData::new(
+            vec![Modify::PessimisticLock(key.clone(), lock)],
+            txn_types::TxnExtra::default(),
+            None,
+        );
+        assert!(can_move_to_in_memory_pessimistic_lock_table(&write_data));
+
+        let write_data = WriteData::new(
+            vec![Modify::Put(CF_LOCK, key, vec![b'H'])],
+            txn_types::TxnExtra::default(),
+            None,
+        );
+        assert!(!can_move_to_in_memory_pessimistic_lock_table(&write_data));
     }
 }

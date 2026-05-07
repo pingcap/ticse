@@ -7723,6 +7723,58 @@ mod tests {
     }
 
     #[test]
+    fn test_in_memory_pessimistic_lock_persists_shared_lock() {
+        let txn_ext = Arc::new(TxnExt::default());
+        let mut storage = TestStorageBuilderApiV1::new(MockLockManager::new())
+            .pipelined_pessimistic_lock(true)
+            .in_memory_pessimistic_lock(true)
+            .build_for_txn(txn_ext.clone())
+            .unwrap();
+        let (tx, rx) = channel();
+
+        let key = Key::from_raw(b"shared-k");
+        storage
+            .sched_txn_command(
+                commands::AcquirePessimisticLock::new(
+                    vec![(key.clone(), false, true)],
+                    b"pk".to_vec(),
+                    10.into(),
+                    3000,
+                    false,
+                    10.into(),
+                    Some(WaitTimeout::Default),
+                    false,
+                    11.into(),
+                    false,
+                    false,
+                    false,
+                    Context::default(),
+                ),
+                expect_ok_callback(tx, 0),
+            )
+            .unwrap();
+        rx.recv().unwrap();
+
+        assert!(txn_ext.pessimistic_locks.read().get(&key).is_none());
+
+        let snapshot = storage.engine.snapshot(Default::default()).unwrap();
+        let mut reader = mvcc::MvccReader::new(snapshot, None, true);
+        let mut shared_locks = reader
+            .load_lock(&key)
+            .unwrap()
+            .unwrap()
+            .right()
+            .expect("expected persisted shared locks");
+        let lock = shared_locks
+            .get_lock(&10.into())
+            .unwrap()
+            .expect("expected shared pessimistic lock");
+        assert_eq!(lock.lock_type, LockType::Pessimistic);
+        assert_eq!(lock.primary, b"pk".to_vec());
+        assert_eq!(lock.for_update_ts, TimeStamp::from(10));
+    }
+
+    #[test]
     fn test_disable_in_memory_pessimistic_locks() {
         let txn_ext = Arc::new(TxnExt::default());
         let storage = TestStorageBuilderApiV1::new(MockLockManager::new())
