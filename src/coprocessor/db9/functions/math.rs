@@ -528,9 +528,6 @@ pub(in super::super) fn eval_mod_function(
         (StoredValue::Int64(left), StoredValue::Int64(right)) if right != 0 => {
             Ok(StoredValue::Int64(left.checked_rem(right).unwrap_or(0)))
         }
-        (StoredValue::Float64(left), StoredValue::Float64(right)) => {
-            Ok(StoredValue::Float64(left % right))
-        }
         (left, right) => Err(Error::Other(format!(
             "DB9 function '{}' does not support {} and {}",
             function_name,

@@ -1238,9 +1238,6 @@ fn validate_db9_mod_request_surface(
         | (Db9TypeKind::Db9TypeKindInt64, Db9TypeKind::Db9TypeKindInt64) => {
             Db9TypeKind::Db9TypeKindInt64
         }
-        (Db9TypeKind::Db9TypeKindFloat64, Db9TypeKind::Db9TypeKindFloat64) => {
-            Db9TypeKind::Db9TypeKindFloat64
-        }
         _ => {
             return Err(Error::Other(format!(
                 "DB9 function 'mod' does not support {:?} and {:?} on this codec surface",
@@ -4045,6 +4042,21 @@ fn request_surface_validates_mod_signatures() {
         ],
     ));
     let err = validate_db9_request_expression_surface(&numeric).unwrap_err();
+    assert!(
+        err.to_string().contains("does not support"),
+        "unexpected error: {}",
+        err
+    );
+
+    let float64 = test_db9_projection_request(test_db9_func_expr(
+        "mod",
+        Db9TypeKind::Db9TypeKindFloat64,
+        vec![
+            test_db9_column_expr(0, Db9TypeKind::Db9TypeKindFloat64),
+            test_db9_column_expr(1, Db9TypeKind::Db9TypeKindFloat64),
+        ],
+    ));
+    let err = validate_db9_request_expression_surface(&float64).unwrap_err();
     assert!(
         err.to_string().contains("does not support"),
         "unexpected error: {}",
@@ -7133,20 +7145,12 @@ fn extended_math_functions_match_server_semantics() {
     let err =
         eval_mod_function("mod", vec![StoredValue::Int64(5), StoredValue::Int64(0)]).unwrap_err();
     assert!(err.to_string().contains("division by zero"));
-    let float_mod_zero = eval_mod_function(
+    let float_mod = eval_mod_function(
         "mod",
-        vec![StoredValue::Float64(5.0), StoredValue::Float64(0.0)],
+        vec![StoredValue::Float64(5.0), StoredValue::Float64(2.0)],
     )
-    .unwrap();
-    assert!(matches!(float_mod_zero, StoredValue::Float64(value) if value.is_nan()));
-    assert_eq!(
-        values_equal(&float_mod_zero, &float_mod_zero).unwrap(),
-        Some(true)
-    );
-    assert_eq!(
-        compare_values(&float_mod_zero, &StoredValue::Float64(1.0)).unwrap(),
-        Some(Ordering::Greater)
-    );
+    .unwrap_err();
+    assert!(float_mod.to_string().contains("does not support"));
     assert_eq!(
         eval_mod_function("mod", vec![StoredValue::Null, StoredValue::Int64(3)]).unwrap(),
         StoredValue::Null
