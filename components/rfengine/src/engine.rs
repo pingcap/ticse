@@ -256,13 +256,20 @@ impl RfEngineCore {
         } else {
             WriterType::Sync
         };
-        let writer = WalWriter::new(wal_dir, cfg, compacted_epoch.clone(), writer_type);
+        let writer = WalWriter::new(
+            wal_dir,
+            engine_id.clone(),
+            cfg,
+            compacted_epoch.clone(),
+            writer_type,
+        );
         let writer_ext = if cfg.wal_secondary_dir.is_empty() {
             WalWriterExt::SingleWriter(writer)
         } else {
             let wal_secondary_dir = PathBuf::from(&cfg.wal_secondary_dir);
             let secondary_writer = WalWriter::new(
                 &wal_secondary_dir,
+                engine_id.clone(),
                 cfg,
                 compacted_epoch.clone(),
                 writer_type,
@@ -283,7 +290,7 @@ impl RfEngineCore {
             writer: Mutex::new(writer_ext),
             task_sender: service_tx,
             service_worker_handle: Mutex::new(None),
-            engine_id,
+            engine_id: engine_id.clone(),
             lightweight: cfg.lightweight_backup,
             current_epoch_id: Arc::new(AtomicU32::new(0)),
             compacted_epoch: compacted_epoch.clone(),
@@ -301,8 +308,13 @@ impl RfEngineCore {
         }
         {
             let async_wal_writer = if en.is_async_wal_enabled() {
-                let mut async_wal_writer =
-                    WalWriter::new(dir, cfg, compacted_epoch.clone(), WriterType::Async);
+                let mut async_wal_writer = WalWriter::new(
+                    dir,
+                    engine_id.clone(),
+                    cfg,
+                    compacted_epoch.clone(),
+                    WriterType::Async,
+                );
                 async_wal_writer.open_file(manifest.epoch_id + 1, async_offset)?;
                 Some(async_wal_writer)
             } else {

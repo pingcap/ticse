@@ -8,6 +8,7 @@ use std::{
 };
 
 use bytes::BufMut;
+use fail::fail_point;
 use file_system::IoRateLimiter;
 use rfenginepb::{PeerMeta, RaftLogFile};
 use tikv_util::{
@@ -61,6 +62,7 @@ impl SubCompactionPool {
     pub(crate) fn compact_epoch(
         &self,
         dir: &Path,
+        engine_id: u64,
         rate_limiter: Arc<IoRateLimiter>,
         rlog_cache: Arc<RwLock<RlogCache>>,
         rlog_file_size: u32,
@@ -92,6 +94,7 @@ impl SubCompactionPool {
             let task = async move {
                 let res = compact_peer_batches(
                     &dir,
+                    engine_id,
                     rate_limiter,
                     rlog_cache,
                     rlog_file_size,
@@ -158,6 +161,7 @@ impl SubCompactionPool {
 
 fn compact_peer_batches(
     dir: &Path,
+    engine_id: u64,
     rate_limiter: Arc<IoRateLimiter>,
     rlog_cache: Arc<RwLock<RlogCache>>,
     rlog_file_size: u32,
@@ -182,6 +186,7 @@ fn compact_peer_batches(
         if !peer_batch.raft_logs.is_empty() {
             let files = write_raft_log_files(
                 dir,
+                engine_id,
                 rate_limiter.clone(),
                 rlog_cache.clone(),
                 rlog_file_size,
@@ -206,6 +211,7 @@ fn compact_peer_batches(
 
 fn write_raft_log_file(
     dir: &Path,
+    #[cfg_attr(not(feature = "failpoints"), allow(unused_variables))] engine_id: u64,
     rate_limiter: Arc<IoRateLimiter>,
     rlog_cache: Arc<RwLock<RlogCache>>,
     peer_id: u64,
@@ -241,6 +247,11 @@ fn write_raft_log_file(
         buf.put_u32_le(checksum);
     }
     let mut file = File::create(filename)?;
+    fail_point!(
+        "rfengine::compact_write_rlog_before_write_on_store_1",
+        engine_id == 1,
+        |_| unreachable!("this failpoint is only used for sleep injection")
+    );
     let synced_size = file_system::write_all_with_rate_limiter(
         &mut file,
         &buf,
@@ -272,6 +283,7 @@ fn write_raft_log_file(
 // [RaftLogOp + checksum]
 pub(crate) fn write_raft_log_files(
     dir: &Path,
+    engine_id: u64,
     rate_limiter: Arc<IoRateLimiter>,
     rlog_cache: Arc<RwLock<RlogCache>>,
     rlog_file_size: u32, // Max size is limited to 4GiB
@@ -310,6 +322,7 @@ pub(crate) fn write_raft_log_files(
         }
         res.push(write_raft_log_file(
             dir,
+            engine_id,
             rate_limiter.clone(),
             rlog_cache.clone(),
             peer_id,
@@ -342,6 +355,7 @@ mod tests {
         let result = pool
             .compact_epoch(
                 dir.path(),
+                0,
                 rate_limiter,
                 rlog_cache,
                 1024 * 1024,
@@ -374,6 +388,7 @@ mod tests {
         let result = pool
             .compact_epoch(
                 dir.path(),
+                0,
                 rate_limiter,
                 rlog_cache,
                 1024 * 1024,
@@ -407,6 +422,7 @@ mod tests {
         let err = pool
             .compact_epoch(
                 &missing_dir,
+                0,
                 rate_limiter,
                 rlog_cache,
                 16 * 1024,
