@@ -96,13 +96,7 @@ pub fn new_test_engine_default_options(
     enable_inner_key_off: bool,
 ) -> (TestEngine, mpsc::Sender<ApplyTask>) {
     let tester = EngineTester::new_with_default_options(enable_inner_key_off);
-    build_test_engine_from_tester(
-        tester,
-        enable_inner_key_off,
-        "",
-        None,
-        MasterKey::new(&[1u8; 32]),
-    )
+    build_test_engine_from_tester(tester, enable_inner_key_off, "")
 }
 
 pub(crate) fn new_test_engine_opt(
