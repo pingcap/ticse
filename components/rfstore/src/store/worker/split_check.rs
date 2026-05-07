@@ -21,11 +21,15 @@ use raftstore::coprocessor::{
     split_observer::{is_valid_split_key, strip_timestamp_if_exists},
 };
 use tikv_util::{config::ReadableSize, debug, error, info, warn, worker::Runnable};
+use txn_types::Key;
 
 use super::metrics::*;
 use crate::{
     router::{RaftRouter, RaftStoreRouter},
-    store::{Callback, CasualMessage},
+    store::{
+        Callback, CasualMessage,
+        util::{raw_end_key, raw_start_key},
+    },
 };
 
 #[derive(PartialEq, Eq)]
@@ -523,17 +527,21 @@ impl Runner {
         };
 
         let is_key_range = start_key.is_some() && end_key.is_some();
+        // kvengine stores data as raw keys (no 'z' prefix, no memcomparable encoding).
+        // Convert encoded keys from PD / split-controller to raw format for scanning.
         let start_key = if is_key_range {
-            // Keys from KeyRange are already encoded, just add data_key prefix.
-            ::keys::data_key(start_key.unwrap().as_slice())
+            Key::from_encoded(start_key.unwrap())
+                .into_raw()
+                .unwrap_or_default()
         } else {
-            ::keys::enc_start_key(region)
+            raw_start_key(region)
         };
         let end_key = if is_key_range {
-            // Keys from KeyRange are already encoded, just add data_key prefix.
-            ::keys::data_end_key(end_key.unwrap().as_slice())
+            Key::from_encoded(end_key.unwrap())
+                .into_raw()
+                .unwrap_or_default()
         } else {
-            ::keys::enc_end_key(region)
+            raw_end_key(region)
         };
         debug!(
             "executing task";
@@ -685,20 +693,21 @@ impl Runner {
             size += e.entry_size() as u64;
             keys += 1;
             if !skip_check_bucket {
-                let origin_key = ::keys::origin_key(e.key());
+                // Iterator returns raw keys (kvengine stores raw keys).
+                let raw_key = e.key();
                 // generate buckets for the whole region,
                 // skip checking bucket range
                 if bucket_range_list.is_empty() {
                     bucket_size += e.entry_size() as u64;
                     if bucket_size >= host.region_bucket_size() {
-                        bucket.keys.push(origin_key.to_vec());
+                        bucket.keys.push(raw_key.to_vec());
                         bucket.size += bucket_size;
                         bucket_size = 0;
                     }
                 } else {
                     // find proper bucket range that covers e.key
                     while bucket_range_idx < bucket_range_list.len()
-                        && origin_key >= bucket_range_list[bucket_range_idx].1.as_slice()
+                        && raw_key >= bucket_range_list[bucket_range_idx].1.as_slice()
                         && !bucket_range_list[bucket_range_idx].1.is_empty()
                     {
                         bucket_range_idx += 1;
@@ -710,12 +719,12 @@ impl Runner {
                     }
                     if bucket_range_idx == bucket_range_list.len() {
                         skip_check_bucket = true;
-                    } else if origin_key >= bucket_range_list[bucket_range_idx].0.as_slice() {
+                    } else if raw_key >= bucket_range_list[bucket_range_idx].0.as_slice() {
                         // e.key() is between bucket_range_list[bucket_range_idx].0,
                         // bucket_range_list[bucket_range_idx].1
                         bucket_size += e.entry_size() as u64;
                         if bucket_size >= host.region_bucket_size() {
-                            bucket.keys.push(origin_key.to_vec());
+                            bucket.keys.push(raw_key.to_vec());
                             bucket.size += bucket_size;
                             bucket_size = 0;
                         }
@@ -888,7 +897,7 @@ impl SizeChecker {
         let mut over_limit = self.split_keys.len() as u64 >= self.batch_split_limit;
         if self.current_size > self.split_size && !over_limit {
             self.split_keys
-                .push(::keys::origin_key(entry.key()).to_vec());
+                .push(Key::from_raw(entry.key()).into_encoded());
             self.current_size = size;
             over_limit = self.split_keys.len() as u64 >= self.batch_split_limit;
         }
@@ -958,9 +967,8 @@ impl Checker {
         if mid == 0 {
             vec![]
         } else {
-            let data_key = self.buckets.swap_remove(mid);
-            let key = ::keys::origin_key(&data_key).to_vec();
-            vec![key]
+            let raw_key = self.buckets.swap_remove(mid);
+            vec![Key::from_raw(&raw_key).into_encoded()]
         }
     }
 
@@ -1287,17 +1295,17 @@ mod tests {
     #[test]
     fn test_half_checker_finds_midpoint() {
         let mut checker = Checker::new(1, CheckPolicy::Scan);
-        // Feed 11 keys, each 1 byte. Bucket size = 1024/1024 = 1.
-        // So every key starts a new bucket → 11 buckets.
+        // Feed 11 raw keys (matching kvengine storage format).
+        // Bucket size = 1 → every key starts a new bucket → 11 buckets.
         // Midpoint = 11/2 = 5 → bucket[5] = key 5.
         for i in 0..11u8 {
-            let entry = KeyEntry::new(vec![b'z', i], 0, 1, WRITE_CF);
+            let entry = KeyEntry::new(vec![i], 0, 1, WRITE_CF);
             checker.on_kv(&entry);
         }
         let keys = checker.split_keys();
         assert_eq!(keys.len(), 1);
-        // origin_key of data_key "z\x05" = "\x05"
-        assert_eq!(keys[0], vec![5u8]);
+        // split_keys() encodes raw key → Key::from_raw(\x05).into_encoded()
+        assert_eq!(keys[0], Key::from_raw(&[5u8]).into_encoded());
     }
 
     #[test]
@@ -1310,8 +1318,8 @@ mod tests {
     #[test]
     fn test_half_checker_single_bucket_returns_no_key() {
         let mut checker = Checker::new(1, CheckPolicy::Scan);
-        // Only 1 entry → 1 bucket, mid = 0 → no split key
-        let entry = KeyEntry::new(vec![b'z', 0], 0, 1, WRITE_CF);
+        // Only 1 raw key → 1 bucket, mid = 0 → no split key
+        let entry = KeyEntry::new(vec![0u8], 0, 1, WRITE_CF);
         checker.on_kv(&entry);
         assert!(checker.split_keys().is_empty());
     }
@@ -1388,11 +1396,10 @@ mod integration_tests {
     //
     // Test logic:
     // - region_max_size = 100, region_split_size = 60
-    // - Each key-value pair: key = data_key("0000") = "z0000" (5 bytes), value =
-    //   "z0000" (5 bytes) → entry_size = 10 bytes
-    // - After 6 entries: size = 60 (== split_size, no split yet)
-    // - After 7 entries: size = 70 (> 60, split at entry 6 → "z0006")
-    // - origin_key("z0006") = "0006"
+    // - Each key-value pair: raw key "0000" (4 bytes), value "valval" (6 bytes) →
+    //   entry_size = 10 bytes
+    // - After 7 entries: size = 70 (> split_size 60, split at entry 6 → "0006")
+    // - Split key output is encoded via Key::from_raw(key).into_encoded()
     //
     // Note: Uses LOCK_CF (1) for data writes since CF_MANAGED[LOCK_CF] = false (no
     // version needed)
@@ -1420,18 +1427,21 @@ mod integration_tests {
 
         let mut runner = Runner::new(engine.clone(), router, coprocessor);
 
-        // Step 1: Write 7 entries (keys 0000-0006).
-        // Each entry is ~10 bytes (key "zXXXX" + value "zXXXX"), total ~70 bytes.
-        // This crosses split_size of 60, but max_size is 100, so no split yet.
+        let val = b"valval"; // 6 bytes → entry_size = 4 + 6 = 10
+
+        // Step 1: Write 7 entries (raw keys "0000"-"0006").
+        // Total 70 bytes. After entry 6: size = 70 > split_size 60, but max_size is
+        // 100.
         for i in 0..7 {
-            let key = ::keys::data_key(format!("{:04}", i).as_bytes());
+            let key = format!("{:04}", i).into_bytes();
             let mut wb = WriteBatch::default();
             wb.reset(1);
-            wb.put(LOCK_CF, &key, &key, 0, &[], 0);
+            wb.put(LOCK_CF, &key, val, 0, &[], 0);
             engine.write(&mut wb, &[]);
         }
 
-        // Run split check - no split yet (size hasn't reached max_size)
+        // Run split check - no split yet (remaining size after split would be <
+        // max_size)
         runner.check_split_and_bucket(
             &region,
             None,
@@ -1440,19 +1450,19 @@ mod integration_tests {
             CheckPolicy::Scan,
             None,
         );
-        // No split message, only approximate size feedback
         drain_approximate_size(&peer_receiver);
 
-        // Step 2: Write 4 more entries (keys 0007-0010), total 11 entries = ~110 bytes.
+        // Step 2: Write 4 more entries (raw keys "0007"-"0010"), total 11 entries = 110
+        // bytes.
         for i in 7..11 {
-            let key = ::keys::data_key(format!("{:04}", i).as_bytes());
+            let key = format!("{:04}", i).into_bytes();
             let mut wb = WriteBatch::default();
             wb.reset(1);
-            wb.put(LOCK_CF, &key, &key, 0, &[], 0);
+            wb.put(LOCK_CF, &key, val, 0, &[], 0);
             engine.write(&mut wb, &[]);
         }
 
-        // Run split check - should split at "0006" (origin_key of "z0006")
+        // Run split check - should split at encoded "0006"
         runner.check_split_and_bucket(
             &region,
             None,
@@ -1461,14 +1471,14 @@ mod integration_tests {
             CheckPolicy::Scan,
             None,
         );
-        must_split_at(&peer_receiver, vec![b"0006".to_vec()]);
+        must_split_at(&peer_receiver, vec![Key::from_raw(b"0006").into_encoded()]);
 
         // Write 8 more entries (keys 0011-0018), total 19 entries.
         for i in 11..19 {
-            let key = ::keys::data_key(format!("{:04}", i).as_bytes());
+            let key = format!("{:04}", i).into_bytes();
             let mut wb = WriteBatch::default();
             wb.reset(1);
-            wb.put(LOCK_CF, &key, &key, 0, &[], 0);
+            wb.put(LOCK_CF, &key, val, 0, &[], 0);
             engine.write(&mut wb, &[]);
         }
 
@@ -1480,37 +1490,42 @@ mod integration_tests {
             CheckPolicy::Scan,
             None,
         );
-        // Should split at "0006" and "0012"
-        must_split_at(&peer_receiver, vec![b"0006".to_vec(), b"0012".to_vec()]);
-
-        // Write 22 more entries (keys 0019-0040) to test batch_split_limit.
-        // With batch_split_limit = 5, we should get at most 5 split keys.
-        for i in 19..41 {
-            let key = ::keys::data_key(format!("{:04}", i).as_bytes());
-            let mut wb = WriteBatch::default();
-            wb.reset(1);
-            wb.put(LOCK_CF, &key, &key, 0, &[], 0);
-            engine.write(&mut wb, &[]);
-        }
-
-        runner.check_split_and_bucket(
-            &region,
-            None,
-            None,
-            SplitReason::Size,
-            CheckPolicy::Scan,
-            None,
-        );
-        // Should split at "0006", "0012", "0018", "0024", "0030" (5 splits =
-        // batch_split_limit)
+        // Should split at encoded "0006" and "0012"
         must_split_at(
             &peer_receiver,
             vec![
-                b"0006".to_vec(),
-                b"0012".to_vec(),
-                b"0018".to_vec(),
-                b"0024".to_vec(),
-                b"0030".to_vec(),
+                Key::from_raw(b"0006").into_encoded(),
+                Key::from_raw(b"0012").into_encoded(),
+            ],
+        );
+
+        // Write 22 more entries (keys 0019-0040) to test batch_split_limit.
+        for i in 19..41 {
+            let key = format!("{:04}", i).into_bytes();
+            let mut wb = WriteBatch::default();
+            wb.reset(1);
+            wb.put(LOCK_CF, &key, val, 0, &[], 0);
+            engine.write(&mut wb, &[]);
+        }
+
+        runner.check_split_and_bucket(
+            &region,
+            None,
+            None,
+            SplitReason::Size,
+            CheckPolicy::Scan,
+            None,
+        );
+        // Should split at encoded "0006", "0012", "0018", "0024", "0030"
+        // (5 splits = batch_split_limit)
+        must_split_at(
+            &peer_receiver,
+            vec![
+                Key::from_raw(b"0006").into_encoded(),
+                Key::from_raw(b"0012").into_encoded(),
+                Key::from_raw(b"0018").into_encoded(),
+                Key::from_raw(b"0024").into_encoded(),
+                Key::from_raw(b"0030").into_encoded(),
             ],
         );
     }
@@ -1519,8 +1534,6 @@ mod integration_tests {
     /// Adapted from upstream tikv's `test_load_split_finds_correct_split_key`.
     #[test]
     fn test_load_split_finds_correct_split_key() {
-        use txn_types::Key;
-
         let (engines, _tmp_dir) = crate::store::tests::new_test_engines();
         let engine = engines.kv;
 
@@ -1542,15 +1555,16 @@ mod integration_tests {
 
         let mut runner = Runner::new(engine.clone(), router, coprocessor);
 
+        // Write 11 raw keys (matching production kvengine storage format).
         for i in 0..11u32 {
             let k = format!("{:04}", i).into_bytes();
-            let k = ::keys::data_key(Key::from_raw(&k).as_encoded());
             let mut wb = WriteBatch::default();
             wb.reset(1);
             wb.put(LOCK_CF, &k, &k, 0, &[], 0);
             engine.write(&mut wb, &[]);
         }
 
+        // Pass encoded keys (matching split_controller format).
         let start_key = Key::from_raw(b"0000").into_encoded();
         let end_key = Key::from_raw(b"0010").into_encoded();
         runner.run(Task::split_check_key_range(
@@ -1562,8 +1576,8 @@ mod integration_tests {
             None,
         ));
 
-        // After fixing double encoding, the scan range is correct, including "0000".
-        // This gives 11 keys (0000-0010) → 11 buckets → mid=5 → key "0005".
+        // 11 keys (0000-0010) → 11 buckets → mid=5 → raw key "0005"
+        // → encoded via Key::from_raw(b"0005").into_encoded()
         let expected_split_key = Key::from_raw(b"0005");
         must_split_at(&peer_receiver, vec![expected_split_key.into_encoded()]);
     }
