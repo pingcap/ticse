@@ -516,18 +516,22 @@ pub(in super::super) fn eval_mod_function(
         | (StoredValue::Int64(_), StoredValue::Int64(0)) => {
             Err(Error::Other("division by zero".to_owned()))
         }
-        (StoredValue::Int32(left), StoredValue::Int32(right)) if right != 0 => {
-            Ok(StoredValue::Int32(left.checked_rem(right).unwrap_or(0)))
-        }
-        (StoredValue::Int32(left), StoredValue::Int64(right)) if right != 0 => Ok(
-            StoredValue::Int64((left as i64).checked_rem(right).unwrap_or(0)),
-        ),
-        (StoredValue::Int64(left), StoredValue::Int32(right)) if right != 0 => Ok(
-            StoredValue::Int64(left.checked_rem(i64::from(right)).unwrap_or(0)),
-        ),
-        (StoredValue::Int64(left), StoredValue::Int64(right)) if right != 0 => {
-            Ok(StoredValue::Int64(left.checked_rem(right).unwrap_or(0)))
-        }
+        (StoredValue::Int32(left), StoredValue::Int32(right)) if right != 0 => left
+            .checked_rem(right)
+            .map(StoredValue::Int32)
+            .ok_or_else(|| Error::Other("integer out of range".to_owned())),
+        (StoredValue::Int32(left), StoredValue::Int64(right)) if right != 0 => i64::from(left)
+            .checked_rem(right)
+            .map(StoredValue::Int64)
+            .ok_or_else(|| Error::Other("bigint out of range".to_owned())),
+        (StoredValue::Int64(left), StoredValue::Int32(right)) if right != 0 => left
+            .checked_rem(i64::from(right))
+            .map(StoredValue::Int64)
+            .ok_or_else(|| Error::Other("bigint out of range".to_owned())),
+        (StoredValue::Int64(left), StoredValue::Int64(right)) if right != 0 => left
+            .checked_rem(right)
+            .map(StoredValue::Int64)
+            .ok_or_else(|| Error::Other("bigint out of range".to_owned())),
         (left, right) => Err(Error::Other(format!(
             "DB9 function '{}' does not support {} and {}",
             function_name,
