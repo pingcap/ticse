@@ -336,83 +336,31 @@ mod tests {
 
     use bytes::Bytes;
     use cloud_encryption::{EncryptionKeyManager, MasterKey};
-    use kvengine::{GLOBAL_SHARD_END_KEY, ShardMeta};
+    use kvengine::ShardMeta;
     use kvenginepb::{ChangeSet, Snapshot, TxnFileRef};
     use kvproto::{
         metapb,
         raft_cmdpb::{AdminCmdType, AdminRequest, RaftCmdRequest},
         raft_serverpb::{PeerState, RegionLocalState},
     };
-    use protobuf::Message;
     use raft_proto::eraftpb::{Entry, EntryType, HardState};
     use rfengine::{RfEngine, WriteBatch, raft_state_key};
     use rfstore::store::{
-        AffectMemtable, CustomBuilder, PeerTag, ProposalContext, RAFT_INIT_LOG_INDEX, RegionIdVer,
-        state::RaftState, write_engine_meta, write_peer_state,
+        AffectMemtable, CustomBuilder, PeerTag, RAFT_INIT_LOG_INDEX, RegionIdVer, state::RaftState,
+        write_engine_meta, write_peer_state,
     };
-    use tempfile::TempDir;
     use tikv_util::codec::bytes::encode_bytes;
-    use txn_types::LockType;
 
     use super::{Preprocessor, RecoverTxnFileLocksContext, get_affect_memtable_for_recover_entry};
-    use crate::RegionProgress;
+    use crate::{
+        RegionProgress,
+        test_util::{
+            build_preprocess_entry, build_txn_file_ref_entry, encode_raft_state, make_lock_prefix,
+        },
+    };
 
     const TEST_STORE_ID: u64 = 1024;
     const TEST_KEYSPACE_ID: u32 = 1;
-
-    fn build_preprocess_entry(cmd: &RaftCmdRequest) -> Entry {
-        let mut entry = Entry::default();
-        entry.set_entry_type(EntryType::EntryNormal);
-        entry.set_context(ProposalContext::PRE_PROCESS.to_vec().into());
-        entry.set_data(Bytes::from(cmd.write_to_bytes().unwrap()));
-        entry
-    }
-
-    fn build_txn_file_ref_entry(
-        log_index: u64,
-        shard_ver: u64,
-        start_ts: u64,
-        lock_val_prefix: Vec<u8>,
-        user_meta: Vec<u8>,
-    ) -> Entry {
-        let mut txn_file_ref = TxnFileRef::new();
-        txn_file_ref.set_start_ts(start_ts);
-        txn_file_ref.set_shard_ver(shard_ver);
-        txn_file_ref.set_chunk_ids(vec![log_index]);
-        txn_file_ref.set_inner_lower_bound(vec![]);
-        txn_file_ref.set_inner_upper_bound(GLOBAL_SHARD_END_KEY.to_vec());
-        if !lock_val_prefix.is_empty() {
-            txn_file_ref.set_lock_val_prefix(lock_val_prefix);
-        }
-        if !user_meta.is_empty() {
-            txn_file_ref.set_user_meta(user_meta);
-        }
-
-        let mut builder = CustomBuilder::new();
-        builder.set_txn_file(&txn_file_ref);
-        let mut cmd = RaftCmdRequest::default();
-        cmd.set_custom_request(builder.build());
-
-        let mut entry = build_preprocess_entry(&cmd);
-        entry.set_term(1);
-        entry.set_index(log_index);
-        entry
-    }
-
-    fn make_lock_prefix(primary: Vec<u8>, start_ts: u64) -> Vec<u8> {
-        let mut lock = txn_types::Lock::new(
-            LockType::Put,
-            primary,
-            start_ts.into(),
-            3_000,
-            None,
-            0.into(),
-            100,
-            (start_ts + 1).into(),
-        );
-        lock.is_txn_file = true;
-        lock.to_bytes()
-    }
 
     fn new_region_state(region_id: u64, region_ver: u64) -> RegionLocalState {
         let mut region = metapb::Region::default();
@@ -460,19 +408,8 @@ mod tests {
         raft_state
     }
 
-    fn encode_raft_state(raft_state: &RaftState) -> Vec<u8> {
-        let mut buf = Vec::with_capacity(40);
-        let hs = raft_state.get_hard_state();
-        buf.extend_from_slice(&raft_state.get_term().to_le_bytes());
-        buf.extend_from_slice(&hs.get_vote().to_le_bytes());
-        buf.extend_from_slice(&raft_state.get_commit().to_le_bytes());
-        buf.extend_from_slice(&raft_state.get_last_index().to_le_bytes());
-        buf.extend_from_slice(&raft_state.get_last_preprocessed_index().to_le_bytes());
-        buf
-    }
-
     struct RecoverTestEnv {
-        _dir: TempDir,
+        _dir: tempfile::TempDir,
         raft: RfEngine,
         preprocessor: Preprocessor,
         progress: RegionProgress,
@@ -790,5 +727,151 @@ mod tests {
         assert_eq!(lock_info.get_primary_lock(), b"parent-primary-a");
         assert!(lock_info.get_is_txn_file());
         assert!(!locks.get_locks().contains_key(&second_start_ts));
+    }
+
+    fn build_switch_memtable_entry(log_index: u64) -> Entry {
+        let mut builder = CustomBuilder::new();
+        builder.set_switch_mem_table(128);
+        let mut cmd = RaftCmdRequest::default();
+        cmd.set_custom_request(builder.build());
+
+        let mut entry = crate::test_util::build_preprocess_entry(&cmd);
+        entry.set_index(log_index);
+        entry.set_term(1);
+        entry
+    }
+
+    #[test]
+    fn test_startup_recover_txn_file_locks_without_parent() {
+        use crate::test_util::{
+            RegionSeed, RegionSpec, new_raft_state_with_progress, open_test_engine_with_seed,
+        };
+
+        let region_id = 70;
+        let region_ver = 1;
+        let start_ts = 700;
+        let log_index = RAFT_INIT_LOG_INDEX + 1;
+        let expected_lock = make_lock_prefix(b"startup-primary".to_vec(), start_ts);
+        let env = open_test_engine_with_seed(
+            TEST_STORE_ID,
+            "merged_engine_preprocessor_startup_",
+            &[RegionSpec {
+                region_id,
+                region_ver,
+                keyspace_id: TEST_KEYSPACE_ID,
+                state: PeerState::Normal,
+                parent_id: None,
+            }],
+            &[],
+            &[],
+            &[RegionSeed {
+                region_id,
+                shard_meta_sequence: Some(RAFT_INIT_LOG_INDEX),
+                parent_shard_meta_sequence: None,
+                raft_state: Some(new_raft_state_with_progress(
+                    region_id, log_index, log_index, log_index,
+                )),
+                raft_entries: vec![build_txn_file_ref_entry(
+                    log_index,
+                    region_ver,
+                    start_ts,
+                    expected_lock.clone(),
+                    vec![],
+                )],
+            }],
+        );
+
+        let locks = env
+            .engine
+            .preprocessors
+            .get(&region_id)
+            .unwrap()
+            .shard_meta()
+            .unwrap()
+            .txn_file_locks();
+        assert_eq!(locks.len(), 1);
+        assert_eq!(locks.seq(), log_index);
+        assert_eq!(
+            locks.get_locks().get(&start_ts).unwrap().as_ref(),
+            expected_lock.as_slice()
+        );
+    }
+
+    #[test]
+    fn test_startup_recover_txn_file_locks_with_parent() {
+        use crate::test_util::{
+            RegionSeed, RegionSpec, new_raft_state_with_progress, open_test_engine_with_seed,
+        };
+
+        let region_id = 81;
+        let parent_log_index = RAFT_INIT_LOG_INDEX + 1;
+        let child_data_sequence = RAFT_INIT_LOG_INDEX + 2;
+        let child_log_index = RAFT_INIT_LOG_INDEX + 3;
+        let child_start_ts = 810;
+        let expected_child_lock = make_lock_prefix(b"child-primary".to_vec(), child_start_ts);
+        let env = open_test_engine_with_seed(
+            TEST_STORE_ID,
+            "merged_engine_preprocessor_startup_",
+            &[RegionSpec {
+                region_id,
+                region_ver: 1,
+                keyspace_id: TEST_KEYSPACE_ID,
+                state: PeerState::Normal,
+                parent_id: Some(region_id),
+            }],
+            &[],
+            &[],
+            &[RegionSeed {
+                region_id,
+                shard_meta_sequence: Some(child_data_sequence),
+                parent_shard_meta_sequence: Some(RAFT_INIT_LOG_INDEX),
+                raft_state: Some(new_raft_state_with_progress(
+                    region_id,
+                    child_log_index,
+                    child_log_index,
+                    child_log_index,
+                )),
+                raft_entries: vec![
+                    build_switch_memtable_entry(parent_log_index),
+                    build_switch_memtable_entry(child_data_sequence),
+                    build_txn_file_ref_entry(
+                        child_log_index,
+                        1,
+                        child_start_ts,
+                        expected_child_lock.clone(),
+                        vec![],
+                    ),
+                ],
+            }],
+        );
+
+        let locks = env
+            .engine
+            .preprocessors
+            .get(&region_id)
+            .unwrap()
+            .shard_meta()
+            .unwrap()
+            .txn_file_locks();
+        assert_eq!(locks.len(), 1);
+        assert_eq!(locks.seq(), child_log_index);
+        assert_eq!(
+            locks.get_locks().get(&child_start_ts).unwrap().as_ref(),
+            expected_child_lock.as_slice()
+        );
+        let lock_info = locks
+            .get_lock_infos_by_start_tss(b"target-key", [child_start_ts])
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert_eq!(lock_info.get_primary_lock(), b"child-primary");
+        assert!(lock_info.get_is_txn_file());
+        assert_eq!(
+            env.engine
+                .get_region_progress(region_id)
+                .unwrap()
+                .data_persisted_log_index(),
+            parent_log_index
+        );
     }
 }

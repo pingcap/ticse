@@ -7,6 +7,8 @@ mod error;
 mod manifest;
 mod metrics;
 mod preprocessor;
+#[cfg(test)]
+mod test_util;
 mod unsafe_recover;
 mod util;
 
