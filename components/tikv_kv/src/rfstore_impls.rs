@@ -25,7 +25,7 @@ pub struct RegionSnapshotExt<'a> {
 impl SnapshotExt for RegionSnapshotExt<'_> {
     #[inline]
     fn get_data_version(&self) -> Option<u64> {
-        None
+        Some(self.snapshot.get_applied_index())
     }
 
     fn is_max_ts_synced(&self) -> bool {
@@ -141,5 +141,46 @@ impl Iterator for rfstore::store::RegionSnapshotIterator {
 
     fn value(&self) -> &[u8] {
         unreachable!()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use kvengine::{WRITE_CF, WriteBatch};
+    use kvproto::metapb::Region;
+    use tikv_util::mpsc;
+
+    use super::*;
+
+    #[test]
+    fn test_rfstore_snapshot_data_version_changes_after_write() {
+        let (engine, applier_tx) = kvengine::test_engine::new_test_engine();
+        let mut region = Region::default();
+        region.set_id(1);
+
+        let old_snap = rfstore::store::RegionSnapshot::from_raw(&engine, &region);
+        let old_applied_index = old_snap.get_applied_index();
+        assert_eq!(old_snap.ext().get_data_version(), Some(old_applied_index));
+
+        let mut wb = WriteBatch::default();
+        wb.reset(region.get_id());
+        wb.put(WRITE_CF, b"key", b"value", 0, &[], 1);
+        let write_sequence = write_data(wb, &applier_tx);
+
+        let new_snap = rfstore::store::RegionSnapshot::from_raw(&engine, &region);
+        assert!(new_snap.get_applied_index() > old_applied_index);
+        assert_eq!(new_snap.get_applied_index(), write_sequence);
+        assert_eq!(new_snap.ext().get_data_version(), Some(write_sequence));
+    }
+
+    fn write_data(
+        wb: WriteBatch,
+        applier_tx: &mpsc::Sender<kvengine::test_engine::ApplyTask>,
+    ) -> u64 {
+        let (result_tx, result_rx) = mpsc::bounded(1);
+        applier_tx
+            .send(kvengine::test_engine::ApplyTask::new_wb(wb, result_tx))
+            .unwrap();
+        result_rx.recv().unwrap().unwrap()
     }
 }
