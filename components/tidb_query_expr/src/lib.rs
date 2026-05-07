@@ -47,7 +47,6 @@ use tidb_query_datatype::{
     Charset, Collation, FieldTypeAccessor, FieldTypeFlag,
     codec::{
         collation::{Charset as _, Collator},
-        data_type::*,
     },
     match_template_charset, match_template_collator, match_template_multiple_collators,
 };

@@ -2,7 +2,7 @@
 
 use std::{
     fs,
-    io::{Error, ErrorKind, Result},
+    io::{Error, Result},
     path::PathBuf,
     sync::Mutex,
 };
@@ -68,7 +68,7 @@ pub fn monitor_system_psi<S: Into<String>>(namespace: S) -> Result<()> {
     }
     let collector = PsiCollector::new(namespace.into());
     prometheus::register(Box::new(collector))
-        .map_err(|e| Error::new(ErrorKind::Other, format!("{:?}", e)))
+        .map_err(|e| Error::other(format!("{:?}", e)))
 }
 
 struct PsiMetrics {
@@ -150,16 +150,16 @@ fn read_psi(resource: &'static str) -> Result<Vec<PsiEntry>> {
         };
 
         for part in parts {
-            if let Some((k, v)) = part.split_once('=') {
-                if let Ok(val) = v.parse::<f64>() {
-                    match k {
-                        "avg10" => entry.avg10 = val,
-                        "avg60" => entry.avg60 = val,
-                        "avg300" => entry.avg300 = val,
-                        "total" => entry.total_seconds = val / 1_000_000.0, // microseconds ->
-                        // seconds
-                        _ => {}
-                    }
+            if let Some((k, v)) = part.split_once('=')
+                && let Ok(val) = v.parse::<f64>()
+            {
+                match k {
+                    "avg10" => entry.avg10 = val,
+                    "avg60" => entry.avg60 = val,
+                    "avg300" => entry.avg300 = val,
+                    "total" => entry.total_seconds = val / 1_000_000.0, // microseconds ->
+                    // seconds
+                    _ => {}
                 }
             }
         }
