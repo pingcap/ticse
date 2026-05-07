@@ -216,12 +216,6 @@ fn pg_decode_hex_error(err: hex::FromHexError) -> Error {
     }
 }
 
-fn pg_decode_hex_input(data: &str) -> String {
-    data.chars()
-        .filter(|ch| !ch.is_ascii_whitespace())
-        .collect()
-}
-
 pub(in super::super) fn eval_encode_function(
     function_name: &str,
     args: Vec<StoredValue>,
@@ -310,7 +304,7 @@ pub(in super::super) fn eval_decode_function(
     let out = if fmt.eq_ignore_ascii_case("base64") {
         pg_decode_base64(&data)?
     } else if fmt.eq_ignore_ascii_case("hex") {
-        hex::decode(pg_decode_hex_input(&data)).map_err(pg_decode_hex_error)?
+        hex::decode(data).map_err(pg_decode_hex_error)?
     } else if fmt.eq_ignore_ascii_case("escape") {
         bytea_decode_escape(&data)?
     } else {
