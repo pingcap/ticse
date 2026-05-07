@@ -648,9 +648,7 @@ fn test_cdc_scan_impl<F: KvFormat>() {
     // `presplit_magic_keyspace()` updates PD first and stores apply the split
     // asynchronously. Query the cluster view instead of taking a one-shot PD
     // lookup so the test starts from the region that has already become usable.
-    // Wait until that region and its leader stop changing before writing to it.
-    let (region, _) = must_get_stable_region_and_leader(&mut suite, b"xkey1");
-    let region_id = region.get_id();
+    let region_id = suite.cluster.get_region(b"xkey1").id;
 
     let (k, v) = (b"xkey1".to_vec(), b"value".to_vec());
     // Prewrite
@@ -2081,9 +2079,7 @@ fn test_cdc_scan_ignore_gc_fence_impl<F: KvFormat>() {
     // This case is similar to `test_cdc_scan` but constructs a case with GC Fence.
     let mut suite = TestSuite::new(1, F::TAG);
 
-    // Wait until the split region and its leader settle before issuing writes.
-    let (region, _) = must_get_stable_region_and_leader(&mut suite, b"xkey1");
-    let region_id = region.get_id();
+    let region_id = suite.cluster.get_region(b"xkey1").id;
     let (key, v1, v2) = (b"xkey1", b"value1", b"value2");
 
     // Write two versions to the key.
