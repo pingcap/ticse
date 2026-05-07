@@ -3,14 +3,14 @@
 // #[PerformanceCriticalPath]
 use std::mem;
 
-use tikv_util::Either;
+use tikv_util::{Either, box_err};
 use txn_types::{Key, LockType, ReqType, TimeStamp};
 
 use crate::storage::{
     ProcessResult, Result as StorageResult, Snapshot,
     kv::WriteData,
     lock_manager::LockManager,
-    mvcc::{MvccTxn, Result as MvccResult, SnapshotReader},
+    mvcc::{ErrorInner as MvccErrorInner, MvccTxn, Result as MvccResult, SnapshotReader},
     txn::{
         Result,
         commands::{
@@ -77,46 +77,57 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for PessimisticRo
                 ))
                 .into()
             ));
-            let released_lock: MvccResult<_> =
-                if let Some(lock_or_shared) = reader.load_lock(&key)? {
-                    match lock_or_shared {
-                        Either::Left(lock)
-                            if lock.lock_type == LockType::Pessimistic
-                                && lock.ts == self.start_ts
-                                && lock.for_update_ts <= self.for_update_ts =>
+            let released_lock: MvccResult<_> = if let Some(lock_or_shared) =
+                reader.load_lock(&key)?
+            {
+                match lock_or_shared {
+                    Either::Left(lock)
+                        if lock.lock_type == LockType::Pessimistic
+                            && lock.ts == self.start_ts
+                            && lock.for_update_ts <= self.for_update_ts =>
+                    {
+                        Ok(txn.unlock_key(key, true, TimeStamp::zero()))
+                    }
+                    Either::Left(_) => Ok(None),
+                    Either::Right(mut shared_locks) => {
+                        txn.mark_shared_lock_lifecycle();
+                        let should_rollback = match shared_locks
+                            .get_lock(&self.start_ts)
+                            .map_err(crate::storage::mvcc::Error::from)?
                         {
-                            Ok(txn.unlock_key(key, true, TimeStamp::zero()))
-                        }
-                        Either::Left(_) => Ok(None),
-                        Either::Right(mut shared_locks) => {
-                            txn.mark_shared_lock_lifecycle();
-                            let should_rollback = shared_locks
-                                .get_lock(&self.start_ts)
-                                .map_err(crate::storage::mvcc::Error::from)?
-                                .map(|lock| {
-                                    lock.lock_type == LockType::Pessimistic
-                                        && lock.for_update_ts <= self.for_update_ts
-                                })
-                                .unwrap_or(false);
+                            Some(lock) if key.is_encoded_from(&lock.primary) => {
+                                return Err(crate::storage::mvcc::Error::from(
+                                        MvccErrorInner::Other(box_err!(
+                                            "shared pessimistic lock must not be used as transaction primary"
+                                        )),
+                                    )
+                                    .into());
+                            }
+                            Some(lock) => {
+                                lock.lock_type == LockType::Pessimistic
+                                    && lock.for_update_ts <= self.for_update_ts
+                            }
+                            None => false,
+                        };
 
-                            if should_rollback {
-                                shared_locks
-                                    .remove_lock(&self.start_ts)
-                                    .map_err(crate::storage::mvcc::Error::from)?;
-                                if shared_locks.is_empty() {
-                                    Ok(txn.unlock_key(key, true, TimeStamp::zero()))
-                                } else {
-                                    txn.put_shared_locks(key, &shared_locks, false);
-                                    Ok(None)
-                                }
+                        if should_rollback {
+                            shared_locks
+                                .remove_lock(&self.start_ts)
+                                .map_err(crate::storage::mvcc::Error::from)?;
+                            if shared_locks.is_empty() {
+                                Ok(txn.unlock_key(key, true, TimeStamp::zero()))
                             } else {
+                                txn.put_shared_locks(key, &shared_locks, false);
                                 Ok(None)
                             }
+                        } else {
+                            Ok(None)
                         }
                     }
-                } else {
-                    Ok(None)
-                };
+                }
+            } else {
+                Ok(None)
+            };
             released_locks.push(released_lock?);
         }
 
@@ -255,6 +266,40 @@ pub mod tests {
         write(engine, &ctx, data);
     }
 
+    pub fn must_err<E: Engine>(
+        engine: &mut E,
+        key: &[u8],
+        start_ts: impl Into<TimeStamp>,
+        for_update_ts: impl Into<TimeStamp>,
+    ) -> crate::storage::txn::Error {
+        let ctx = Context::default();
+        let snapshot = engine.snapshot(Default::default()).unwrap();
+        let for_update_ts = for_update_ts.into();
+        let cm = ConcurrencyManager::new(for_update_ts);
+        let start_ts = start_ts.into();
+        let command = crate::storage::txn::commands::PessimisticRollback {
+            ctx: ctx.clone(),
+            keys: vec![Key::from_raw(key)],
+            start_ts,
+            for_update_ts,
+            deadline: Deadline::from_now(DEFAULT_EXECUTION_DURATION_LIMIT),
+            scan_key: None,
+        };
+        let lock_mgr = MockLockManager::new();
+        let write_context = WriteContext {
+            lock_mgr: &lock_mgr,
+            concurrency_manager: cm,
+            extra_op: Default::default(),
+            statistics: &mut Default::default(),
+            async_apply_prewrite: false,
+            txn_status_cache: &TxnStatusCache::new_for_test(),
+        };
+        match command.process_write(snapshot, write_context) {
+            Ok(_) => panic!("expected pessimistic rollback to fail"),
+            Err(err) => err,
+        }
+    }
+
     #[test]
     fn test_pessimistic_rollback() {
         let mut engine = TestEngineBuilder::new().build().unwrap();
@@ -335,5 +380,26 @@ pub mod tests {
         must_success(&mut engine, key, 20, 25);
         must_unlocked(&mut engine, key);
         must_get_commit_ts_none(&mut engine, key, 20);
+    }
+
+    #[test]
+    fn test_pessimistic_rollback_rejects_shared_lock_primary() {
+        let mut engine = TestEngineBuilder::new().build().unwrap();
+        let key = b"k-shared-pessimistic-rollback-primary";
+        write_shared_pessimistic_locks(&engine, key, key, &[(10, 15)]);
+
+        let err = must_err(&mut engine, key, 10, 15);
+        match err {
+            crate::storage::txn::Error(box crate::storage::txn::ErrorInner::Mvcc(
+                crate::storage::mvcc::Error(box MvccErrorInner::Other(err)),
+            )) => {
+                assert!(
+                    err.to_string().contains(
+                        "shared pessimistic lock must not be used as transaction primary"
+                    )
+                );
+            }
+            err => panic!("unexpected error: {:?}", err),
+        }
     }
 }

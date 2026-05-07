@@ -96,6 +96,11 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for AcquirePessim
         let need_old_value = context.extra_op == ExtraOp::ReadOldValue;
         let mut old_values = OldValues::default();
         for (k, should_not_exist, is_shared_lock) in keys {
+            if is_shared_lock && k.is_encoded_from(&self.primary) {
+                return Err(Error::from(ErrorInner::Other(box_err!(
+                    "shared pessimistic lock must not be used as transaction primary"
+                ))));
+            }
             match acquire_pessimistic_lock(
                 &mut txn,
                 &mut reader,
@@ -267,13 +272,37 @@ mod tests {
         allow_lock_with_conflict: bool,
         is_shared_lock: bool,
     ) -> Result<WriteResult> {
+        process_acquire_pessimistic_lock_with_primary_and_options(
+            engine,
+            key,
+            b"pk",
+            start_ts,
+            for_update_ts,
+            return_values,
+            check_existence,
+            allow_lock_with_conflict,
+            is_shared_lock,
+        )
+    }
+
+    fn process_acquire_pessimistic_lock_with_primary_and_options(
+        engine: &mut impl Engine,
+        key: &[u8],
+        primary: &[u8],
+        start_ts: u64,
+        for_update_ts: u64,
+        return_values: bool,
+        check_existence: bool,
+        allow_lock_with_conflict: bool,
+        is_shared_lock: bool,
+    ) -> Result<WriteResult> {
         let snapshot = engine.snapshot(Default::default()).unwrap();
         let lock_mgr = MockLockManager::new();
         let txn_status_cache = TxnStatusCache::new_for_test();
         let mut statistics = Statistics::default();
         AcquirePessimisticLock::new(
             vec![(Key::from_raw(key), false, is_shared_lock)],
-            b"pk".to_vec(),
+            primary.to_vec(),
             start_ts.into(),
             1000,
             false,
@@ -430,6 +459,37 @@ mod tests {
                 assert!(
                     err.to_string()
                         .contains("allow_lock_with_conflict is not supported on cloud-engine"),
+                    "unexpected error: {:?}",
+                    err
+                );
+            }
+            err => panic!("unexpected error: {:?}", err),
+        }
+    }
+
+    #[test]
+    fn test_shared_lock_acquire_rejects_primary_key() {
+        let mut engine = TestEngineBuilder::new().build().unwrap();
+        let err = match process_acquire_pessimistic_lock_with_primary_and_options(
+            &mut engine,
+            b"k",
+            b"k",
+            5,
+            5,
+            false,
+            false,
+            false,
+            true,
+        ) {
+            Ok(_) => panic!("expected shared pessimistic lock primary to be rejected"),
+            Err(err) => err,
+        };
+        match err {
+            Error(box ErrorInner::Other(err)) => {
+                assert!(
+                    err.to_string().contains(
+                        "shared pessimistic lock must not be used as transaction primary"
+                    ),
                     "unexpected error: {:?}",
                     err
                 );

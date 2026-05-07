@@ -279,6 +279,36 @@ pub mod tests {
         types::TxnStatus,
     };
 
+    fn write_shared_locks<E: Engine>(
+        engine: &E,
+        key: &[u8],
+        primary: &[u8],
+        start_ts: impl Into<TimeStamp>,
+    ) {
+        let mut shared_locks = txn_types::SharedLocks::new();
+        shared_locks
+            .insert_lock(txn_types::Lock::new(
+                txn_types::LockType::Lock,
+                primary.to_vec(),
+                start_ts.into(),
+                3000,
+                None,
+                TimeStamp::zero(),
+                1,
+                TimeStamp::zero(),
+            ))
+            .unwrap();
+        write(
+            engine,
+            &Context::default(),
+            tikv_kv::WriteData::from_modifies(vec![tikv_kv::Modify::Put(
+                engine_traits::CF_LOCK,
+                Key::from_raw(key),
+                shared_locks.to_bytes(),
+            )]),
+        );
+    }
+
     pub fn must_success<E: Engine>(
         engine: &mut E,
         primary_key: &[u8],
@@ -1394,7 +1424,17 @@ pub mod tests {
             txn::Error(box txn::ErrorInner::Mvcc(mvcc::Error(
                 box mvcc::ErrorInner::PrimaryMismatch(lock_info),
             ))) => {
-                check_lock(lock_info, key, primary, lock_type);
+                if lock_type == kvrpcpb::Op::SharedLock {
+                    assert_eq!(&lock_info.key, key);
+                    assert_eq!(lock_info.lock_type, lock_type);
+                    assert_eq!(lock_info.get_shared_lock_infos().len(), 1);
+                    assert_eq!(
+                        lock_info.get_shared_lock_infos()[0].get_primary_lock(),
+                        primary
+                    );
+                } else {
+                    check_lock(lock_info, key, primary, lock_type);
+                }
             }
             e => panic!("unexpected error: {:?}", e),
         };
@@ -1420,5 +1460,9 @@ pub mod tests {
             b"k2",
             kvrpcpb::Op::Put,
         );
+
+        write_shared_locks(&engine, b"k3", b"k4", 2);
+        let e = must_err(&mut engine, b"k3", 2, 2, 0, true, false, false);
+        check_error(e, b"k3", b"k4", kvrpcpb::Op::SharedLock);
     }
 }

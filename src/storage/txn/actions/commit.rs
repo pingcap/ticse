@@ -1,7 +1,7 @@
 // Copyright 2020 TiKV Project Authors. Licensed under Apache-2.0.
 
 // #[PerformanceCriticalPath]
-use tikv_util::Either;
+use tikv_util::{Either, box_err};
 use txn_types::{Key, TimeStamp, Write, WriteType};
 
 use crate::storage::{
@@ -98,6 +98,16 @@ pub async fn commit<S: Snapshot>(
             };
         }
     };
+
+    if shared_locks.is_some() && key.is_encoded_from(&lock.primary) {
+        return Err(ErrorInner::Other(box_err!(
+            "shared lock must not be used as transaction primary"
+        ))
+        .into());
+    }
+    if shared_locks.is_some() && lock.use_async_commit {
+        return Err(ErrorInner::Other(box_err!("shared lock must not use async-commit")).into());
+    }
 
     let mut min_commit_ts = lock.min_commit_ts;
     let mut reject_by_backup_ts = false;
@@ -270,13 +280,13 @@ pub mod tests {
         key: &[u8],
         start_ts: impl Into<TimeStamp>,
         commit_ts: impl Into<TimeStamp>,
-    ) {
+    ) -> crate::storage::mvcc::Error {
         let snapshot = engine.snapshot(Default::default()).unwrap();
         let start_ts = start_ts.into();
         let cm = ConcurrencyManager::new(start_ts);
         let mut txn = MvccTxn::new(start_ts, cm);
         let mut reader = SnapshotReader::new(start_ts, snapshot, true);
-        commit(&mut txn, &mut reader, Key::from_raw(key), commit_ts.into()).unwrap_err();
+        commit(&mut txn, &mut reader, Key::from_raw(key), commit_ts.into()).unwrap_err()
     }
 
     #[cfg(test)]
@@ -286,20 +296,34 @@ pub mod tests {
         primary: &[u8],
         holders: &[(u64, u64)],
     ) {
+        write_shared_prewrite_locks_with_flags(engine, key, primary, holders, false);
+    }
+
+    #[cfg(test)]
+    fn write_shared_prewrite_locks_with_flags<E: Engine>(
+        engine: &E,
+        key: &[u8],
+        primary: &[u8],
+        holders: &[(u64, u64)],
+        use_async_commit: bool,
+    ) {
         let mut shared_locks = txn_types::SharedLocks::new();
         for (start_ts, min_commit_ts) in holders {
-            shared_locks
-                .insert_lock(txn_types::Lock::new(
-                    txn_types::LockType::Lock,
-                    primary.to_vec(),
-                    (*start_ts).into(),
-                    3000,
-                    None,
-                    TimeStamp::zero(),
-                    1,
-                    (*min_commit_ts).into(),
-                ))
-                .unwrap();
+            let mut lock = txn_types::Lock::new(
+                txn_types::LockType::Lock,
+                primary.to_vec(),
+                (*start_ts).into(),
+                3000,
+                None,
+                TimeStamp::zero(),
+                1,
+                (*min_commit_ts).into(),
+            );
+            lock.use_async_commit = use_async_commit;
+            if use_async_commit {
+                lock.secondaries = vec![b"secondary".to_vec()];
+            }
+            shared_locks.insert_lock(lock).unwrap();
         }
         write(
             engine,
@@ -423,6 +447,45 @@ pub mod tests {
         must_succeed(&mut engine, key, 10, 20);
         must_unlocked(&mut engine, key);
         must_written(&mut engine, key, 10, 20, WriteType::Lock);
+    }
+
+    #[test]
+    fn test_commit_rejects_shared_lock_primary() {
+        let mut engine = TestEngineBuilder::new().build().unwrap();
+        let key = b"k-shared-commit-primary";
+        write_shared_prewrite_locks(&engine, key, key, &[(10, 20)]);
+
+        let err = must_err(&mut engine, key, 10, 20);
+        match err {
+            crate::storage::mvcc::Error(box ErrorInner::Other(err)) => {
+                assert!(
+                    err.to_string()
+                        .contains("shared lock must not be used as transaction primary")
+                );
+            }
+            err => panic!("unexpected error: {:?}", err),
+        }
+    }
+
+    #[test]
+    fn test_commit_rejects_async_commit_shared_lock() {
+        let mut engine = TestEngineBuilder::new().build().unwrap();
+        let key = b"k-shared-commit-async";
+        let primary = b"pk-shared-commit-async";
+        write_shared_prewrite_locks_with_flags(&engine, key, primary, &[(10, 20)], true);
+
+        let err = must_err(&mut engine, key, 10, 20);
+        match err {
+            crate::storage::mvcc::Error(box ErrorInner::Other(err)) => {
+                assert!(
+                    err.to_string()
+                        .contains("shared lock must not use async-commit"),
+                    "unexpected error: {:?}",
+                    err
+                );
+            }
+            err => panic!("unexpected error: {:?}", err),
+        }
     }
 
     #[test]

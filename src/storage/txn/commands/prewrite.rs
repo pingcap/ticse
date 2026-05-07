@@ -264,6 +264,16 @@ impl CommandExt for Prewrite {
 impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for Prewrite {
     #[maybe_async]
     async fn process_write(self, snapshot: S, context: WriteContext<'_, L>) -> Result<WriteResult> {
+        if !self.txn_file_chunks.is_empty()
+            && self
+                .mutations
+                .iter()
+                .any(|mutation| matches!(mutation, Mutation::SharedLock(..)))
+        {
+            return Err(
+                ErrorInner::Other(box_err!("shared lock prewrite cannot use txn-file")).into(),
+            );
+        }
         self.into_prewriter().process_write(snapshot, context).await
     }
 }
@@ -442,6 +452,16 @@ impl CommandExt for PrewritePessimistic {
 impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for PrewritePessimistic {
     #[maybe_async]
     async fn process_write(self, snapshot: S, context: WriteContext<'_, L>) -> Result<WriteResult> {
+        if !self.txn_file_chunks.is_empty()
+            && self
+                .mutations
+                .iter()
+                .any(|(mutation, _)| matches!(mutation, Mutation::SharedLock(..)))
+        {
+            return Err(
+                ErrorInner::Other(box_err!("shared lock prewrite cannot use txn-file")).into(),
+            );
+        }
         self.into_prewriter().process_write(snapshot, context).await
     }
 }
@@ -1599,7 +1619,7 @@ mod tests {
             &mut statistics,
             super::Prewrite::new(
                 vec![mutation.clone()],
-                key.to_vec(),
+                b"pk".to_vec(),
                 10.into(),
                 0,
                 false,
@@ -1623,7 +1643,7 @@ mod tests {
             &mut statistics,
             super::PrewritePessimistic::new(
                 vec![(mutation.clone(), DoPessimisticCheck)],
-                key.to_vec(),
+                b"pk".to_vec(),
                 20.into(),
                 0,
                 20.into(),
@@ -1647,7 +1667,7 @@ mod tests {
             &mut statistics,
             super::Prewrite::new(
                 vec![mutation],
-                key.to_vec(),
+                b"pk".to_vec(),
                 30.into(),
                 0,
                 false,
@@ -1666,6 +1686,62 @@ mod tests {
             err,
             "shared lock prewrite is incompatible with one-phase commit",
         );
+    }
+
+    #[test]
+    fn test_shared_lock_prewrite_rejects_txn_file_chunks() {
+        let mut engine = TestEngineBuilder::new().build().unwrap();
+        let cm = concurrency_manager::ConcurrencyManager::new(1.into());
+        let key = b"shared-txn-file";
+        let mutation = Mutation::make_shared_lock(Key::from_raw(key));
+
+        let mut statistics = Statistics::default();
+        let err = prewrite_command(
+            &mut engine,
+            cm.clone(),
+            &mut statistics,
+            super::Prewrite::new(
+                vec![mutation.clone()],
+                b"pk".to_vec(),
+                10.into(),
+                0,
+                false,
+                1,
+                TimeStamp::default(),
+                TimeStamp::default(),
+                None,
+                false,
+                AssertionLevel::Off,
+                vec![1],
+                Context::default(),
+            ),
+        )
+        .unwrap_err();
+        assert_other_error_contains(err, "shared lock prewrite cannot use txn-file");
+
+        let mut statistics = Statistics::default();
+        let err = prewrite_command(
+            &mut engine,
+            cm,
+            &mut statistics,
+            super::PrewritePessimistic::new(
+                vec![(mutation, DoPessimisticCheck)],
+                b"pk".to_vec(),
+                20.into(),
+                0,
+                20.into(),
+                1,
+                TimeStamp::default(),
+                TimeStamp::default(),
+                None,
+                false,
+                AssertionLevel::Off,
+                vec![1],
+                Context::default(),
+            ),
+        )
+        .unwrap_err();
+        assert_other_error_contains(err, "shared lock prewrite cannot use txn-file");
     }
 
     #[test]

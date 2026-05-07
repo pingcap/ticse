@@ -1,6 +1,7 @@
 // Copyright 2020 TiKV Project Authors. Licensed under Apache-2.0.
 
 // #[PerformanceCriticalPath]
+use tikv_util::box_err;
 use txn_types::{Key, Lock, SharedLocks, TimeStamp, Write, WriteType};
 
 use crate::storage::{
@@ -232,7 +233,15 @@ pub async fn rollback_shared_lock(
 
     // Shared locks are secondary-only, so rolling one back should never target
     // the transaction primary key.
-    assert!(!key.is_encoded_from(&lock.primary));
+    if key.is_encoded_from(&lock.primary) {
+        return Err(ErrorInner::Other(box_err!(
+            "shared lock must not be used as transaction primary"
+        ))
+        .into());
+    }
+    if lock.use_async_commit {
+        return Err(ErrorInner::Other(box_err!("shared lock must not use async-commit")).into());
+    }
     if let Some(write) = make_rollback(reader.start_ts, false, overlapped_write) {
         txn.put_write(key.clone(), reader.start_ts, write.as_ref().to_bytes());
     }

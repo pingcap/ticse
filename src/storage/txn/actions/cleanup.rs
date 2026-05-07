@@ -154,20 +154,34 @@ pub mod tests {
         primary: &[u8],
         holders: &[u64],
     ) {
+        write_shared_prewrite_locks_with_flags(engine, key, primary, holders, false);
+    }
+
+    #[cfg(test)]
+    fn write_shared_prewrite_locks_with_flags<E: Engine>(
+        engine: &E,
+        key: &[u8],
+        primary: &[u8],
+        holders: &[u64],
+        use_async_commit: bool,
+    ) {
         let mut shared_locks = txn_types::SharedLocks::new();
         for start_ts in holders {
-            shared_locks
-                .insert_lock(txn_types::Lock::new(
-                    txn_types::LockType::Lock,
-                    primary.to_vec(),
-                    (*start_ts).into(),
-                    3000,
-                    None,
-                    TimeStamp::zero(),
-                    1,
-                    TimeStamp::zero(),
-                ))
-                .unwrap();
+            let mut lock = txn_types::Lock::new(
+                txn_types::LockType::Lock,
+                primary.to_vec(),
+                (*start_ts).into(),
+                3000,
+                None,
+                TimeStamp::zero(),
+                1,
+                TimeStamp::zero(),
+            );
+            lock.use_async_commit = use_async_commit;
+            if use_async_commit {
+                lock.secondaries = vec![b"secondary".to_vec()];
+            }
+            shared_locks.insert_lock(lock).unwrap();
         }
         write(
             engine,
@@ -358,5 +372,44 @@ pub mod tests {
         must_succeed(&mut engine, key, 20, 0);
         must_unlocked(&mut engine, key);
         must_get_rollback_ts(&mut engine, key, 20);
+    }
+
+    #[test]
+    fn test_cleanup_rejects_shared_lock_primary() {
+        let mut engine = TestEngineBuilder::new().build().unwrap();
+        let key = b"k-shared-cleanup-primary";
+        write_shared_prewrite_locks(&engine, key, key, &[10]);
+
+        let err = must_err(&mut engine, key, 10, 0);
+        match err {
+            MvccError(box ErrorInner::Other(err)) => {
+                assert!(
+                    err.to_string()
+                        .contains("shared lock must not be used as transaction primary")
+                );
+            }
+            err => panic!("unexpected error: {:?}", err),
+        }
+    }
+
+    #[test]
+    fn test_cleanup_rejects_async_commit_shared_lock() {
+        let mut engine = TestEngineBuilder::new().build().unwrap();
+        let key = b"k-shared-cleanup-async";
+        let primary = b"pk-shared-cleanup-async";
+        write_shared_prewrite_locks_with_flags(&engine, key, primary, &[10], true);
+
+        let err = must_err(&mut engine, key, 10, 0);
+        match err {
+            MvccError(box ErrorInner::Other(err)) => {
+                assert!(
+                    err.to_string()
+                        .contains("shared lock must not use async-commit"),
+                    "unexpected error: {:?}",
+                    err
+                );
+            }
+            err => panic!("unexpected error: {:?}", err),
+        }
     }
 }

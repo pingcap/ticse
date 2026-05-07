@@ -2,7 +2,7 @@
 
 use kvproto::kvrpcpb::WriteConflictReason;
 // #[PerformanceCriticalPath]
-use tikv_util::Either;
+use tikv_util::{Either, box_err};
 use txn_types::{
     Key, LockType, OldValue, PessimisticLock, SharedLocks, TimeStamp, Value, Write, WriteType,
 };
@@ -60,6 +60,12 @@ pub async fn acquire_pessimistic_lock<S: Snapshot>(
     fail_point!("acquire_pessimistic_lock", |err| Err(
         crate::storage::mvcc::txn::make_txn_error(err, &key, reader.start_ts).into()
     ));
+    if is_shared_lock_req && key.is_encoded_from(primary) {
+        return Err(ErrorInner::Other(box_err!(
+            "shared pessimistic lock must not be used as transaction primary"
+        ))
+        .into());
+    }
     if lock_only_if_exists && !need_value {
         error!(
             "lock_only_if_exists of a pessimistic lock request is set to true, but return_value is not";
@@ -2060,6 +2066,37 @@ pub mod tests {
         .unwrap();
         res.assert_existence(false);
         assert_eq!(old_value, OldValue::None);
+    }
+
+    #[test]
+    fn test_shared_lock_acquire_action_rejects_primary_key() {
+        let mut engine = TestEngineBuilder::new().build().unwrap();
+
+        let err = acquire_shared_pessimistic_lock_impl(
+            &mut engine,
+            b"k-shared-action-primary",
+            b"k-shared-action-primary",
+            30,
+            false,
+            30,
+            false,
+            false,
+            false,
+        )
+        .unwrap_err();
+
+        match err {
+            MvccError(box ErrorInner::Other(err)) => {
+                assert!(
+                    err.to_string().contains(
+                        "shared pessimistic lock must not be used as transaction primary"
+                    ),
+                    "unexpected error: {:?}",
+                    err
+                );
+            }
+            err => panic!("unexpected error: {:?}", err),
+        }
     }
 
     #[test]

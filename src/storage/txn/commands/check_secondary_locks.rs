@@ -113,11 +113,24 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for CheckSecondar
                 // This intentionally diverges from upstream because cloud
                 // engine rejects shared-lock async-commit at prewrite, so
                 // reaching this path indicates an invariant violation.
-                Some(Either::Right(shared_locks))
+                Some(Either::Right(mut shared_locks))
                     if shared_locks.contains_start_ts(self.start_ts) =>
                 {
+                    let lock = shared_locks
+                        .get_lock(&self.start_ts)
+                        .map_err(crate::storage::mvcc::Error::from)?
+                        .ok_or_else(|| {
+                            crate::storage::txn::ErrorInner::Other(box_err!(
+                                "missing shared lock holder after start-ts check"
+                            ))
+                        })?;
+                    debug_assert!(matches!(
+                        lock.lock_type,
+                        LockType::Lock | LockType::Pessimistic
+                    ));
                     return Err(crate::storage::txn::ErrorInner::Other(box_err!(
-                        "unexpected check-secondary-locks on shared lock: shared lock transactions cannot use async-commit"
+                        "unexpected check-secondary-locks on shared lock holder {:?}: shared lock transactions cannot use async-commit",
+                        lock.lock_type
                     ))
                     .into());
                 }
@@ -262,11 +275,21 @@ pub mod tests {
 
     #[cfg(test)]
     fn write_shared_locks<E: Engine>(engine: &E, key: &[u8], start_ts: impl Into<TimeStamp>) {
+        write_shared_locks_with_type(engine, key, start_ts, LockType::Lock);
+    }
+
+    #[cfg(test)]
+    fn write_shared_locks_with_type<E: Engine>(
+        engine: &E,
+        key: &[u8],
+        start_ts: impl Into<TimeStamp>,
+        lock_type: LockType,
+    ) {
         let mut shared_locks = txn_types::SharedLocks::new();
         let start_ts = start_ts.into();
         shared_locks
             .insert_lock(Lock::new(
-                LockType::Lock,
+                lock_type,
                 b"primary".to_vec(),
                 start_ts,
                 3000,
@@ -371,6 +394,32 @@ pub mod tests {
                 let message = err.to_string();
                 assert!(
                     message.contains("unexpected check-secondary-locks on shared lock"),
+                    "unexpected error: {:?}",
+                    message
+                );
+            }
+            err => panic!("unexpected error: {:?}", err),
+        }
+        must_not_have_write(&mut engine, key, 10);
+    }
+
+    #[test]
+    fn test_check_secondary_locks_rejects_target_shared_pessimistic_lock() {
+        let mut engine = TestEngineBuilder::new().build().unwrap();
+        let key = b"k-shared-pessimistic-secondary";
+        write_shared_locks_with_type(&engine, key, 10, LockType::Pessimistic);
+
+        let err = check_secondary_err(&mut engine, key, 10);
+        match err {
+            crate::storage::txn::Error(box crate::storage::txn::ErrorInner::Other(err)) => {
+                let message = err.to_string();
+                assert!(
+                    message.contains("unexpected check-secondary-locks on shared lock holder"),
+                    "unexpected error: {:?}",
+                    message
+                );
+                assert!(
+                    message.contains("Pessimistic"),
                     "unexpected error: {:?}",
                     message
                 );

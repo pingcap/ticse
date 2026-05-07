@@ -18,7 +18,7 @@ use crate::storage::{
     },
     mvcc::{Error as MvccError, ErrorInner as MvccErrorInner, MvccTxn, SnapshotReader},
     txn::{
-        Error, Result, acquire_pessimistic_lock, acquire_pessimistic_lock_async,
+        Error, ErrorInner, Result, acquire_pessimistic_lock, acquire_pessimistic_lock_async,
         commands::{
             Command, CommandExt, ReleasedLocks, ResponsePolicy, TypedCommand, WriteCommand,
             WriteContext, WriteResult, WriteResultLockInfo,
@@ -31,6 +31,9 @@ use crate::storage::{
 pub struct ResumedPessimisticLockItem {
     pub key: Key,
     pub should_not_exist: bool,
+    /// Whether the original waiting request was trying to acquire a shared
+    /// lock.
+    pub is_shared_lock: bool,
     pub params: PessimisticLockParameters,
     pub lock_wait_token: LockWaitToken,
     pub req_states: Arc<LockWaitContextSharedState>,
@@ -41,6 +44,7 @@ impl Debug for ResumedPessimisticLockItem {
         f.debug_struct("ResumedPessimisticLockItem")
             .field("key", &self.key)
             .field("should_not_exist", &self.should_not_exist)
+            .field("is_shared_lock", &self.is_shared_lock)
             .field("params", &self.params)
             .field("lock_wait_token", &self.lock_wait_token)
             .finish()
@@ -82,6 +86,14 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for AcquirePessim
     #[maybe_async]
     async fn process_write(self, snapshot: S, context: WriteContext<'_, L>) -> Result<WriteResult> {
         fail_point!("acquire_pessimistic_lock_resumed_before_process_write");
+        // Shared locks do not support fair-lock resuming. Reject defensively
+        // instead of replaying the shared waiter as an exclusive lock request.
+        if self.items.iter().any(|item| item.is_shared_lock) {
+            return Err(Error::from(ErrorInner::Other(box_err!(
+                "shared pessimistic lock must not be resumed through fair-lock path"
+            ))));
+        }
+
         let mut modifies = vec![];
         let mut txn = None;
         let mut reader: Option<SnapshotReader<S>> = None;
@@ -99,10 +111,12 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for AcquirePessim
             let ResumedPessimisticLockItem {
                 key,
                 should_not_exist,
+                is_shared_lock,
                 params,
                 lock_wait_token,
                 req_states,
             } = item;
+            debug_assert!(!is_shared_lock);
 
             // TODO: Refine the code for rebuilding txn state.
             if txn
@@ -217,6 +231,7 @@ impl AcquirePessimisticLockResumed {
                 ResumedPessimisticLockItem {
                     key: item.key,
                     should_not_exist: item.should_not_exist,
+                    is_shared_lock: item.is_shared_lock,
                     params: item.parameters,
                     lock_wait_token: item.lock_wait_token,
                     req_states: item.req_states,
@@ -244,7 +259,7 @@ mod tests {
     use crate::storage::{
         TestEngineBuilder,
         lock_manager::{MockLockManager, WaitTimeout},
-        mvcc::tests::{must_locked, write},
+        mvcc::tests::{must_locked, must_unlocked, write},
         txn::{
             commands::pessimistic_rollback::tests::must_success as must_pessimistic_rollback,
             tests::{must_commit, must_pessimistic_locked, must_prewrite_put, must_rollback},
@@ -358,6 +373,45 @@ mod tests {
             key_cb: None,
         };
         Box::new(entry)
+    }
+
+    #[test]
+    fn test_shared_lock_resumed_request_is_rejected() {
+        let mut engine = TestEngineBuilder::new().build().unwrap();
+        let mut entry = make_lock_waiting(b"k1", 10, 15, false, false);
+        entry.is_shared_lock = true;
+
+        let snapshot = engine.snapshot(Default::default()).unwrap();
+        let cm = ConcurrencyManager::new(TimeStamp::zero());
+        let command = AcquirePessimisticLockResumed::from_lock_wait_entries(vec![entry]).cmd;
+
+        let err = match command.process_write(
+            snapshot,
+            WriteContext {
+                lock_mgr: &MockLockManager::new(),
+                concurrency_manager: cm,
+                extra_op: Default::default(),
+                statistics: &mut Default::default(),
+                async_apply_prewrite: false,
+                txn_status_cache: &TxnStatusCache::new_for_test(),
+            },
+        ) {
+            Ok(_) => panic!("expected shared resumed pessimistic lock to be rejected"),
+            Err(err) => err,
+        };
+
+        match err {
+            Error(box ErrorInner::Other(err)) => {
+                assert!(
+                    err.to_string()
+                        .contains("shared pessimistic lock must not be resumed"),
+                    "unexpected error: {:?}",
+                    err
+                );
+            }
+            err => panic!("unexpected error: {:?}", err),
+        }
+        must_unlocked(&mut engine, b"k1");
     }
 
     #[test]
