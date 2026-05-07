@@ -1251,41 +1251,6 @@ mod tests {
         )
     }
 
-    fn new_test_encryption_meta_bytes(
-        keyspace_id: u32,
-        current_data_key_id: u32,
-        key_id: &str,
-    ) -> Vec<u8> {
-        let config = MasterKeyConfig {
-            vendor: "test".to_owned(),
-            key_id: key_id.to_owned(),
-            ..Default::default()
-        };
-        let (master_key, master_key_ciphertext) = new_test_runtime()
-            .block_on(config.generate_new_master_key())
-            .unwrap();
-        let data_key = master_key
-            .generate_encryption_key_v2()
-            .with_key_id(current_data_key_id)
-            .unwrap();
-
-        let mut meta = kvenginepb::EncryptionMeta::default();
-        meta.set_keyspace_id(keyspace_id);
-        meta.mut_current().data_key_id = current_data_key_id;
-
-        let mut master_key_pb = kvenginepb::MasterKey::default();
-        master_key_pb.vendor = config.vendor;
-        master_key_pb.cmek_id = config.key_id;
-        master_key_pb.ciphertext = master_key_ciphertext.to_vec();
-        meta.set_master_key(master_key_pb);
-
-        let mut data_key_pb = kvenginepb::DataKey::default();
-        data_key_pb.set_ciphertext(data_key.export());
-        meta.mut_data_keys()
-            .insert(current_data_key_id, data_key_pb);
-        meta.write_to_bytes().unwrap()
-    }
-
     #[test]
     fn test_master_key_gen() {
         let mut config = MasterKeyConfig::default();
