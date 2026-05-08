@@ -3308,6 +3308,11 @@ fn request_surface_rejects_malformed_supported_function_signatures() {
             vec![test_db9_column_expr(0, Db9TypeKind::Db9TypeKindNumeric)],
         )),
         test_db9_projection_request(test_db9_func_expr(
+            "cbrt",
+            Db9TypeKind::Db9TypeKindFloat64,
+            vec![test_db9_column_expr(0, Db9TypeKind::Db9TypeKindNumeric)],
+        )),
+        test_db9_projection_request(test_db9_func_expr(
             "length",
             Db9TypeKind::Db9TypeKindInt32,
             vec![test_db9_column_expr(0, Db9TypeKind::Db9TypeKindUserDefined)],
