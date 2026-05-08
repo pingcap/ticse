@@ -10,6 +10,14 @@ pub(in super::super) fn array_element_matches(
     Ok(matches!(values_equal(left, right)?, Some(true)))
 }
 
+fn function_not_found(function_name: &str, arg_types: impl Into<String>) -> Error {
+    Error::Other(format!(
+        "function {}({}) does not exist",
+        function_name,
+        arg_types.into()
+    ))
+}
+
 fn array_contains_element_like_pg(
     container: &[StoredValue],
     candidate: &StoredValue,
@@ -248,16 +256,74 @@ pub(in super::super) fn eval_array_cat_function(
         )));
     }
 
+    fn array_value_element_type_name(values: &[StoredValue]) -> Option<&'static str> {
+        values
+            .iter()
+            .find(|value| !value.is_null())
+            .map(stored_value_pg_display_name)
+    }
+
+    fn array_value_type_name(values: &[StoredValue]) -> String {
+        array_value_element_type_name(values)
+            .map(|name| format!("{name}[]"))
+            .unwrap_or_else(|| "text[]".to_owned())
+    }
+
+    fn array_cat_common_element_type(left: &str, right: &str) -> Option<String> {
+        if left == right {
+            return Some(left.to_owned());
+        }
+        match (left, right) {
+            ("integer", "bigint") | ("bigint", "integer") => Some("bigint".to_owned()),
+            ("integer", "double precision") | ("double precision", "integer") => {
+                Some("double precision".to_owned())
+            }
+            ("bigint", "double precision") | ("double precision", "bigint") => {
+                Some("double precision".to_owned())
+            }
+            ("integer", "numeric") | ("numeric", "integer") => Some("numeric".to_owned()),
+            ("bigint", "numeric") | ("numeric", "bigint") => Some("numeric".to_owned()),
+            _ => None,
+        }
+    }
+
+    fn array_cat_arg_signature(value: &StoredValue) -> String {
+        match value {
+            StoredValue::Array(values) => array_value_type_name(values),
+            StoredValue::Null => "unknown".to_owned(),
+            other => stored_value_pg_display_name(other).to_owned(),
+        }
+    }
+
+    let arg_types = args.iter().map(array_cat_arg_signature).collect::<Vec<_>>();
     let mut result = Vec::new();
     let mut has_array = false;
+    let mut expected_array_type: Option<String> = None;
     for arg in args {
         match arg {
             StoredValue::Array(values) => {
+                if let Some(array_type) = array_value_element_type_name(&values) {
+                    match expected_array_type.as_ref() {
+                        Some(expected)
+                            if array_cat_common_element_type(expected, array_type).is_none() =>
+                        {
+                            return Err(function_not_found(function_name, arg_types.join(", ")));
+                        }
+                        Some(expected) => {
+                            if let Some(common) =
+                                array_cat_common_element_type(expected, array_type)
+                            {
+                                expected_array_type = Some(common);
+                            }
+                        }
+                        None => expected_array_type = Some(array_type.to_owned()),
+                    }
+                }
                 result.extend(values);
                 has_array = true;
             }
             StoredValue::Null => {}
-            _ => return Ok(StoredValue::Null),
+            _ => return Err(function_not_found(function_name, arg_types.join(", "))),
         }
     }
     if !has_array {

@@ -238,6 +238,34 @@ fn translate_pg_regex_escapes(pattern: &str) -> Result<String> {
                 chars.next();
                 translated.push('\u{0008}');
             }
+            Some('y') if slash_count % 2 == 1 => {
+                for _ in 0..slash_count - 1 {
+                    translated.push('\\');
+                }
+                chars.next();
+                translated.push_str(r"\b");
+            }
+            Some('Y') if slash_count % 2 == 1 => {
+                for _ in 0..slash_count - 1 {
+                    translated.push('\\');
+                }
+                chars.next();
+                translated.push_str(r"\B");
+            }
+            Some('m') if slash_count % 2 == 1 => {
+                for _ in 0..slash_count - 1 {
+                    translated.push('\\');
+                }
+                chars.next();
+                translated.push_str(r"\b(?=\w)");
+            }
+            Some('M') if slash_count % 2 == 1 => {
+                for _ in 0..slash_count - 1 {
+                    translated.push('\\');
+                }
+                chars.next();
+                translated.push_str(r"(?<=\w)\b");
+            }
             _ => {
                 for _ in 0..slash_count {
                     translated.push('\\');
@@ -814,6 +842,49 @@ mod tests {
             )
             .unwrap(),
             StoredValue::Boolean(true)
+        );
+    }
+
+    #[test]
+    fn regex_predicates_support_pg_word_boundaries() {
+        assert_eq!(
+            eval_regex_predicate_function(
+                "__db9_regex_match",
+                vec![
+                    StoredValue::Text("foo".to_owned()),
+                    StoredValue::Text(r"\mfoo\M".to_owned()),
+                ],
+                false,
+                false,
+            )
+            .unwrap(),
+            StoredValue::Boolean(true)
+        );
+        assert_eq!(
+            eval_regex_predicate_function(
+                "__db9_regex_match",
+                vec![
+                    StoredValue::Text("foo!".to_owned()),
+                    StoredValue::Text(r"foo\y".to_owned()),
+                ],
+                false,
+                false,
+            )
+            .unwrap(),
+            StoredValue::Boolean(true)
+        );
+        assert_eq!(
+            eval_regex_predicate_function(
+                "__db9_regex_match",
+                vec![
+                    StoredValue::Text("foo!".to_owned()),
+                    StoredValue::Text(r"foo\Y".to_owned()),
+                ],
+                false,
+                false,
+            )
+            .unwrap(),
+            StoredValue::Boolean(false)
         );
     }
 
