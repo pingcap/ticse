@@ -825,34 +825,32 @@ pub(in super::super) fn eval_like_function(
     }
 
     let mut iter = args.into_iter();
-    let Some(source) = super::regex::regex_arg_text(iter.next().unwrap())? else {
-        return Ok(StoredValue::Null);
-    };
+    let source = super::regex::regex_arg_text(iter.next().unwrap())?;
     let Some(pattern) = super::regex::regex_arg_text(iter.next().unwrap())? else {
         return Ok(StoredValue::Null);
     };
+    // PostgreSQL raises `invalid escape string` for malformed ESCAPE values
+    // even when the source input is NULL, but still lets a NULL pattern
+    // short-circuit.
     let escape_char = match iter.next() {
         None => Some('\\'),
         Some(StoredValue::Null) => return Ok(StoredValue::Null),
         Some(StoredValue::Text(value)) => {
             if value.chars().count() > 1 {
-                return Err(Error::Other(format!(
-                    "DB9 function '{}' ESCAPE must be empty or one character",
-                    function_name
-                )));
+                return Err(Error::Other("invalid escape string".to_owned()));
             }
             value.chars().next()
         }
         Some(other) => {
             let value = stored_value_to_string(&other)?;
             if value.chars().count() > 1 {
-                return Err(Error::Other(format!(
-                    "DB9 function '{}' ESCAPE must be empty or one character",
-                    function_name
-                )));
+                return Err(Error::Other("invalid escape string".to_owned()));
             }
             value.chars().next()
         }
+    };
+    let Some(source) = source else {
+        return Ok(StoredValue::Null);
     };
     let matched = db9_like_match(&source, &pattern, escape_char, case_insensitive)?;
     Ok(StoredValue::Boolean(if negate {
@@ -1715,6 +1713,69 @@ mod tests {
         assert_eq!(
             like_empty_source_err.to_string(),
             "LIKE pattern must not end with escape character"
+        );
+    }
+
+    #[test]
+    fn test_pg18_like_escape_validation_order_and_surface() {
+        assert_eq!(
+            eval_like_function(
+                "__db9_ilike",
+                vec![
+                    StoredValue::Text("A_b".into()),
+                    StoredValue::Text("a!_b".into()),
+                    StoredValue::Text("!".into()),
+                ],
+                true,
+                false,
+            )
+            .unwrap(),
+            StoredValue::Boolean(true)
+        );
+        assert_eq!(
+            eval_like_function(
+                "__db9_like",
+                vec![
+                    StoredValue::Text("A_b".into()),
+                    StoredValue::Text("A_b".into()),
+                    StoredValue::Text(String::new()),
+                ],
+                false,
+                false,
+            )
+            .unwrap(),
+            StoredValue::Boolean(true)
+        );
+
+        let source_null_invalid_escape_err = eval_like_function(
+            "__db9_like",
+            vec![
+                StoredValue::Null,
+                StoredValue::Text("a".into()),
+                StoredValue::Text("xx".into()),
+            ],
+            false,
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(
+            source_null_invalid_escape_err.to_string(),
+            "invalid escape string"
+        );
+
+        assert_eq!(
+            eval_like_function(
+                "__db9_like",
+                vec![
+                    StoredValue::Text("a".into()),
+                    StoredValue::Null,
+                    StoredValue::Text("xx".into()),
+                ],
+                false,
+                false,
+            )
+            .unwrap(),
+            StoredValue::Null
         );
     }
 

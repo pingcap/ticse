@@ -65,6 +65,9 @@ pub(in super::super) fn bytea_decode_escape(input: &str) -> Result<Vec<u8>> {
                 let oct = u16::from(bytes[idx + 1] - b'0') << 6
                     | u16::from(bytes[idx + 2] - b'0') << 3
                     | u16::from(bytes[idx + 3] - b'0');
+                if oct > u16::from(u8::MAX) {
+                    return Err(invalid_bytea_input());
+                }
                 out.push(oct as u8);
                 idx += 4;
             }
@@ -707,7 +710,7 @@ mod tests {
     fn decode_escape_matches_pg18_strict_semantics() {
         assert_eq!(bytea_decode_escape(r"\123").unwrap(), vec![0o123]);
         assert_eq!(bytea_decode_escape(r"\\").unwrap(), br"\".to_vec());
-        for input in [r"\1", r"\12", r"\x", r"\", r"\8", r"\999"] {
+        for input in [r"\1", r"\12", r"\400", r"\777", r"\x", r"\", r"\8", r"\999"] {
             assert_eq!(
                 bytea_decode_escape(input).unwrap_err().to_string(),
                 "invalid input syntax for type bytea"
