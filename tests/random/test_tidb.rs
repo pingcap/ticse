@@ -467,6 +467,12 @@ pub(crate) fn generate_update_conf_fn<'a>(
             conf.kvengine.remote_coprocessor_addr = cop_worker_url;
             conf.kvengine.remote_coprocessor_min_blocks_size = switches.remote_cop_min_block_size;
         }
+
+        if switches.for_serverless {
+            conf.cdc.enable = false;
+            conf.kvengine.gc_lock_extra_cf = true;
+            conf.raft_store.enable_kv_engine_meta_diff = true;
+        }
     }
 }
 
@@ -1084,6 +1090,7 @@ async fn query_table_meta(
 
 #[derive(Clone, Debug)]
 pub(crate) struct Switches {
+    pub for_serverless: bool,
     pub remote_cop_min_block_size: usize,
     pub columnar_switch_on: bool,
     pub tiflash_switch_on: bool,
@@ -1118,6 +1125,7 @@ impl Switches {
     pub fn from_env() -> Self {
         let mut rng = thread_rng();
 
+        let for_serverless = env_switch("FOR_SERVERLESS");
         // Random min block size to generate more or less workloads for cop workers.
         let remote_cop_min_block_size = env_switch(USE_REMOTE_COP_ENV_KEY) as usize
             * (*REMOTE_COP_MIN_BLOCK_SIZE_OPTIONS.choose(&mut rng).unwrap());
@@ -1153,6 +1161,7 @@ impl Switches {
             env_param("REP_RESOLVE_LOCKS_FP_RATIO", 0.05f64).clamp(0.0, 1.0);
         let rep_lazy_load_shards = rng.gen_bool(0.5);
         Self {
+            for_serverless,
             remote_cop_min_block_size,
             columnar_switch_on,
             tiflash_switch_on,

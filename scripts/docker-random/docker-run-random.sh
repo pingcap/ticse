@@ -35,6 +35,7 @@ show_help() {
 	echo "  --no-rebuild-image                     Do NOT rebuild the testing Docker image"
 	echo "  --keep-tmp-on-error                    Keep temporary data on error for debugging"
 	echo "  --memory-profile                       Enable memory profiling"
+	echo "  --serverless   <0/1>                   Set FOR_SERVERLESS for random tests (default: 1)"
 	echo "  --test-duration 600                    Set the duration of test in seconds"
 }
 
@@ -59,6 +60,10 @@ while [[ $# -gt 0 ]]; do
 		;;
 	--test-duration)
 		RUN_ARGS+=("--test-duration" "$2")
+		shift
+		;;
+	--serverless)
+		RUN_ARGS+=("--serverless" "$2")
 		shift
 		;;
 	--tidb-version)
