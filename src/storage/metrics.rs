@@ -185,6 +185,11 @@ make_auto_flush_static_metric! {
         wakeup_deadline_exceeded,
     }
 
+    pub label_enum CommandSourceKind {
+        external,
+        internal,
+    }
+
     pub label_enum CommandPriority {
         low,
         normal,
@@ -242,6 +247,7 @@ make_auto_flush_static_metric! {
 
     pub struct KvCommandCounterVec: LocalIntCounter {
         "type" => CommandKind,
+        "source" => CommandSourceKind,
     }
 
     pub struct SchedStageCounterVec: LocalIntCounter {
@@ -394,7 +400,7 @@ lazy_static! {
     pub static ref KV_COMMAND_COUNTER_VEC: IntCounterVec = register_int_counter_vec!(
         "tikv_storage_command_total",
         "Total number of commands received.",
-        &["type"]
+        &["type", "source"]
     )
     .unwrap();
     pub static ref KV_COMMAND_COUNTER_VEC_STATIC: KvCommandCounterVec =

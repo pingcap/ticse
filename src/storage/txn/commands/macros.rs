@@ -134,6 +134,7 @@ macro_rules! tag {
         fn incr_cmd_metric(&self) {
             crate::storage::metrics::KV_COMMAND_COUNTER_VEC_STATIC
                 .$tag
+                .external
                 .inc();
         }
     };

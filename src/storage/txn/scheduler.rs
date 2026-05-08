@@ -2258,6 +2258,10 @@ fn dispatch_async_resolve_lock_batch<E: Engine, L: LockManager>(
     let txn_count = batch.txn_count();
     let inflight_token = queue.mark_inflight(&batch, std::time::Instant::now());
     let cmd = batch.into_command().cmd;
+    KV_COMMAND_COUNTER_VEC_STATIC
+        .get(cmd.tag())
+        .get(CommandSourceKind::internal)
+        .inc();
     let scheduler = Scheduler::<E, L> {
         inner,
         _engine: PhantomData,
