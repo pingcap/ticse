@@ -292,6 +292,7 @@ impl<S: Snapshot> CloudStore<S> {
             .new_iterator(LOCK_CF, false, false, None, self.fill_cache);
         if iter.set_range(lower_bound, upper_bound) {
             stats.lock.seek += 1;
+            stats.lock.seek_tombstone += iter.take_skipped_tombstones();
         }
         check_locks(&mut iter, &self.bypass_locks, self.start_ts, &mut stats)?;
         Ok(())
@@ -336,7 +337,6 @@ pub fn check_locks(
         let key = Key::from_raw(raw_key);
         let raw_key_len = raw_key.len();
         let val = lock_iter.val();
-        stats.lock.next += 1;
         stats.lock.flow_stats.read_keys += 1;
         stats.lock.flow_stats.read_bytes += raw_key_len + val.len();
         stats.lock.processed_keys += 1;
@@ -349,6 +349,8 @@ pub fn check_locks(
             IsolationLevel::Si,
         )?;
         lock_iter.next();
+        stats.lock.next += 1;
+        stats.lock.next_tombstone += lock_iter.take_skipped_tombstones();
     }
     Ok(())
 }
@@ -763,6 +765,7 @@ impl CloudStoreScanner {
             .set_range(self.lower_bound.clone(), self.upper_bound.clone())
         {
             self.stats.lock.seek += 1;
+            self.stats.lock.seek_tombstone += self.lock_iter.take_skipped_tombstones();
         };
         check_locks(
             &mut self.lock_iter,

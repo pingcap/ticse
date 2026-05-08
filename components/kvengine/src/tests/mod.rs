@@ -347,6 +347,48 @@ async fn test_read_iterator_all_versions() {
     }
 }
 
+#[maybe_async::test]
+async fn test_read_iterator_tombstone_stats() {
+    ::test_util::init_log_for_test();
+    let (engine, _) = new_test_engine();
+    let shard = engine.get_shard(1).unwrap();
+    let cf = 0;
+
+    let mut cf_builder = ShardCfBuilder::new(cf);
+    let mut saved_vals: Vec<Rc<Vec<u8>>> = Vec::new();
+    cf_builder.add_table(
+        new_table(&engine, 21, 0, 5, 101, true, &mut saved_vals).await,
+        1,
+    );
+    cf_builder.add_table(
+        new_table(&engine, 22, 5, 6, 101, false, &mut saved_vals).await,
+        1,
+    );
+    cf_builder.add_table(
+        new_table(&engine, 23, 6, 9, 101, true, &mut saved_vals).await,
+        1,
+    );
+    cf_builder.add_table(
+        new_table(&engine, 24, 9, 10, 101, false, &mut saved_vals).await,
+        1,
+    );
+
+    let mut builder = ShardDataBuilder::new(shard.get_data());
+    builder.set_cfs([cf_builder.build(), ShardCf::new(1), ShardCf::new(2)]);
+    shard.set_data(builder.build());
+
+    let snap = SnapAccess::new(&shard);
+    let mut iter = snap.new_iterator(cf, false, false, None, false).await;
+    iter.seek(shard.outer_start.chunk()).await;
+    assert_eq!(iter.key(), engine.key_builder.i_to_outer_key(5));
+    assert_eq!(iter.take_skipped_tombstones(), 5);
+
+    iter.next().await;
+    assert_eq!(iter.key(), engine.key_builder.i_to_outer_key(9));
+    assert_eq!(iter.take_skipped_tombstones(), 3);
+    assert_eq!(iter.take_skipped_tombstones(), 0);
+}
+
 // Basic sanity for SnapAccess::new_delta_iterator over WRITE_CF.
 // Build two versions of the same key range and verify:
 // - since_ts = 0 returns both versions (2x keys)

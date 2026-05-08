@@ -465,6 +465,7 @@ impl CloudReader {
         };
         if lock_iter.set_range(lower_bound, upper_bound) {
             self.statistics.lock.seek += 1;
+            self.statistics.lock.seek_tombstone += lock_iter.take_skipped_tombstones();
         }
         Ok(lock_iter)
     }
@@ -512,6 +513,7 @@ impl CloudReader {
             }
             lock_iter.next();
             self.statistics.lock.next += 1;
+            self.statistics.lock.next_tombstone += lock_iter.take_skipped_tombstones();
         }
         Ok((locks, false))
     }
@@ -575,6 +577,7 @@ impl CloudReader {
                 // returning.
                 lock_iter.next();
                 self.statistics.lock.next += 1;
+                self.statistics.lock.next_tombstone += lock_iter.take_skipped_tombstones();
 
                 if filter(&lock) {
                     self.statistics.lock.processed_keys += 1;
