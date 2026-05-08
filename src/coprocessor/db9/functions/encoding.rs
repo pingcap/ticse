@@ -32,6 +32,10 @@ pub(in super::super) fn bytea_encode_escape(bytes: &[u8]) -> Result<String> {
 }
 
 pub(in super::super) fn bytea_decode_escape(input: &str) -> Result<Vec<u8>> {
+    fn invalid_bytea_input() -> Error {
+        Error::Other("invalid input syntax for type bytea".to_owned())
+    }
+
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut idx = 0usize;
@@ -43,8 +47,7 @@ pub(in super::super) fn bytea_decode_escape(input: &str) -> Result<Vec<u8>> {
         }
 
         if idx + 1 >= bytes.len() {
-            out.push(b'\\');
-            break;
+            return Err(invalid_bytea_input());
         }
 
         match bytes[idx + 1] {
@@ -52,35 +55,55 @@ pub(in super::super) fn bytea_decode_escape(input: &str) -> Result<Vec<u8>> {
                 out.push(b'\\');
                 idx += 2;
             }
-            b'0'..=b'9' => {
-                let mut oct = 0u16;
-                let mut digits = 0u8;
-                let mut j = idx + 1;
-                while j < bytes.len() && digits < 3 {
-                    let d = bytes[j];
-                    if !d.is_ascii_digit() {
-                        break;
-                    }
-                    if d > b'7' {
-                        return Err(Error::Other("invalid escape sequence".to_owned()));
-                    }
-                    oct = (oct << 3) | u16::from(d - b'0');
-                    digits += 1;
-                    j += 1;
+            b'0'..=b'7' => {
+                if idx + 3 >= bytes.len()
+                    || !matches!(bytes[idx + 2], b'0'..=b'7')
+                    || !matches!(bytes[idx + 3], b'0'..=b'7')
+                {
+                    return Err(invalid_bytea_input());
                 }
-                if digits == 0 || oct > 0xff {
-                    return Err(Error::Other("invalid escape sequence".to_owned()));
-                }
+                let oct = u16::from(bytes[idx + 1] - b'0') << 6
+                    | u16::from(bytes[idx + 2] - b'0') << 3
+                    | u16::from(bytes[idx + 3] - b'0');
                 out.push(oct as u8);
-                idx = j;
+                idx += 4;
             }
-            _ => {
-                out.push(b'\\');
-                idx += 1;
-            }
+            _ => return Err(invalid_bytea_input()),
         }
     }
     Ok(out)
+}
+
+fn pg_function_type_name(value: &StoredValue) -> &'static str {
+    match value {
+        StoredValue::Null => "unknown",
+        StoredValue::Boolean(_) => "boolean",
+        StoredValue::Int32(_) => "integer",
+        StoredValue::Int64(_) => "bigint",
+        StoredValue::Float64(_) => "double precision",
+        StoredValue::Text(_) => "text",
+        StoredValue::Bytes(_) => "bytea",
+        StoredValue::Timestamp(_) => "timestamp without time zone",
+        StoredValue::Interval(_) => "interval",
+        StoredValue::Uuid(_) => "uuid",
+        StoredValue::Array(_) => "array",
+        StoredValue::Vector(_) => "vector",
+        StoredValue::Json(_) => "json",
+        StoredValue::Jsonb(_) => "jsonb",
+        StoredValue::Time(_) => "time without time zone",
+        StoredValue::Date(_) => "date",
+        StoredValue::Numeric(_) => "numeric",
+        StoredValue::Tsvector(_) => "tsvector",
+        StoredValue::Tsquery(_) => "tsquery",
+    }
+}
+
+fn function_not_found(function_name: &str, arg_types: impl Into<String>) -> Error {
+    Error::Other(format!(
+        "function {}({}) does not exist",
+        function_name,
+        arg_types.into()
+    ))
 }
 
 pub(in super::super) fn eval_md5_function(
@@ -92,7 +115,12 @@ pub(in super::super) fn eval_md5_function(
             StoredValue::Null => return Ok(StoredValue::Null),
             StoredValue::Text(value) => value.into_bytes(),
             StoredValue::Bytes(value) => value,
-            other => stored_value_to_string(&other)?.into_bytes(),
+            other => {
+                return Err(function_not_found(
+                    function_name,
+                    pg_function_type_name(&other),
+                ));
+            }
         };
         Ok(StoredValue::Text(format!("{:x}", md5::compute(bytes))))
     })
@@ -107,9 +135,13 @@ pub(in super::super) fn eval_sha256_function(
     eval_unary_function(function_name, args, |value| {
         let bytes = match value {
             StoredValue::Null => return Ok(StoredValue::Null),
-            StoredValue::Text(value) => value.into_bytes(),
             StoredValue::Bytes(value) => value,
-            other => stored_value_to_string(&other)?.into_bytes(),
+            other => {
+                return Err(function_not_found(
+                    function_name,
+                    pg_function_type_name(&other),
+                ));
+            }
         };
         Ok(StoredValue::Bytes(Sha256::digest(bytes).to_vec()))
     })
@@ -365,12 +397,22 @@ pub(in super::super) fn eval_digest_function(
         StoredValue::Null => return Ok(StoredValue::Null),
         StoredValue::Bytes(value) => value,
         StoredValue::Text(value) => value.into_bytes(),
-        other => stored_value_to_string(&other)?.into_bytes(),
+        other => {
+            return Err(function_not_found(
+                function_name,
+                format!("{}, text", pg_function_type_name(&other)),
+            ));
+        }
     };
     let algorithm = match iter.next().unwrap() {
         StoredValue::Null => return Ok(StoredValue::Null),
         StoredValue::Text(value) => value,
-        other => stored_value_to_string(&other)?,
+        other => {
+            return Err(function_not_found(
+                function_name,
+                format!("{}, {}", "bytea", pg_function_type_name(&other)),
+            ));
+        }
     };
     let algorithm_lower = algorithm.to_ascii_lowercase();
 
@@ -634,13 +676,42 @@ mod tests {
     }
 
     #[test]
-    fn decode_escape_matches_db9_local_lenient_semantics() {
-        assert_eq!(bytea_decode_escape(r"\1").unwrap(), vec![1]);
-        assert_eq!(bytea_decode_escape(r"\12").unwrap(), vec![0o12]);
+    fn hash_functions_reject_pg_unsupported_overloads() {
+        assert_eq!(
+            eval_md5_function("md5", vec![StoredValue::Int32(7)])
+                .unwrap_err()
+                .to_string(),
+            "function md5(integer) does not exist"
+        );
+        assert_eq!(
+            eval_sha256_function("sha256", vec![StoredValue::Text("hello".to_owned())])
+                .unwrap_err()
+                .to_string(),
+            "function sha256(text) does not exist"
+        );
+        assert_eq!(
+            eval_digest_function(
+                "digest",
+                vec![
+                    StoredValue::Int32(7),
+                    StoredValue::Text("sha256".to_owned())
+                ],
+            )
+            .unwrap_err()
+            .to_string(),
+            "function digest(integer, text) does not exist"
+        );
+    }
+
+    #[test]
+    fn decode_escape_matches_pg18_strict_semantics() {
         assert_eq!(bytea_decode_escape(r"\123").unwrap(), vec![0o123]);
-        assert_eq!(bytea_decode_escape(r"\x").unwrap(), br"\x".to_vec());
-        assert_eq!(bytea_decode_escape(r"\").unwrap(), br"\".to_vec());
-        bytea_decode_escape(r"\8").unwrap_err();
-        bytea_decode_escape(r"\999").unwrap_err();
+        assert_eq!(bytea_decode_escape(r"\\").unwrap(), br"\".to_vec());
+        for input in [r"\1", r"\12", r"\x", r"\", r"\8", r"\999"] {
+            assert_eq!(
+                bytea_decode_escape(input).unwrap_err().to_string(),
+                "invalid input syntax for type bytea"
+            );
+        }
     }
 }

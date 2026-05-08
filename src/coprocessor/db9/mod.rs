@@ -191,7 +191,6 @@ fn db9_function_name_supported_by_surface(function_name: &str) -> bool {
             | "to_timestamp"
             | "trim"
             | "trunc"
-            | "truncate"
             | "width_bucket"
     )
 }
@@ -534,15 +533,12 @@ fn db9_function_signature_supported_by_surface(
         "ceil" | "ceiling" | "floor" => {
             args.len() == 1
                 && db9_primitive_numeric_type_supported(args[0].get_return_type())
-                && db9_type_compatible(args[0].get_return_type(), return_type)
+                && return_type.get_kind() == Db9TypeKind::Db9TypeKindFloat64
         }
-        "round" | "trunc" | "truncate" => {
-            (1..=2).contains(&args.len())
+        "round" | "trunc" => {
+            args.len() == 1
                 && db9_primitive_numeric_type_supported(args[0].get_return_type())
-                && db9_type_compatible(args[0].get_return_type(), return_type)
-                && args
-                    .get(1)
-                    .is_none_or(|arg| db9_round_precision_type_supported(arg.get_return_type()))
+                && return_type.get_kind() == Db9TypeKind::Db9TypeKindFloat64
         }
         "sqrt" | "exp" | "ln" | "log" | "log10" | "cbrt" | "degrees" | "radians" | "sin"
         | "cos" | "tan" | "atan" | "asin" | "acos" => {
@@ -771,17 +767,17 @@ fn db9_function_signature_supported_by_surface(
         }
         "md5" => {
             args.len() == 1
-                && db9_non_temporal_string_renderable_type_supported(args[0].get_return_type())
+                && db9_hash_data_type_supported(args[0].get_return_type())
                 && db9_text_like_type_supported(return_type)
         }
         "sha256" => {
             args.len() == 1
-                && db9_non_temporal_string_renderable_type_supported(args[0].get_return_type())
+                && args[0].get_return_type().get_kind() == Db9TypeKind::Db9TypeKindBytes
                 && return_type.get_kind() == Db9TypeKind::Db9TypeKindBytes
         }
         "digest" => {
             args.len() == 2
-                && db9_non_temporal_string_renderable_type_supported(args[0].get_return_type())
+                && db9_hash_data_type_supported(args[0].get_return_type())
                 && db9_text_like_type_supported(args[1].get_return_type())
                 && return_type.get_kind() == Db9TypeKind::Db9TypeKindBytes
         }
@@ -844,6 +840,10 @@ fn db9_round_precision_type_supported(data_type: &Db9Type) -> bool {
     )
 }
 
+fn db9_hash_data_type_supported(data_type: &Db9Type) -> bool {
+    db9_text_like_type_supported(data_type) || data_type.get_kind() == Db9TypeKind::Db9TypeKindBytes
+}
+
 fn db9_bitwise_operand_type_supported(data_type: &Db9Type) -> bool {
     matches!(
         data_type.get_kind(),
@@ -871,17 +871,6 @@ fn db9_date_function_input_type_supported(data_type: &Db9Type) -> bool {
         data_type.get_kind(),
         Db9TypeKind::Db9TypeKindDate | Db9TypeKind::Db9TypeKindTimestamp
     )
-}
-
-fn db9_non_temporal_string_renderable_type_supported(data_type: &Db9Type) -> bool {
-    db9_text_like_type_supported(data_type)
-        || matches!(
-            data_type.get_kind(),
-            Db9TypeKind::Db9TypeKindBoolean
-                | Db9TypeKind::Db9TypeKindInt32
-                | Db9TypeKind::Db9TypeKindInt64
-                | Db9TypeKind::Db9TypeKindFloat64
-        )
 }
 
 fn db9_string_or_bytes_type_supported(data_type: &Db9Type) -> bool {
@@ -4573,7 +4562,7 @@ fn encoding_and_hashing_functions_match_expected_outputs() {
         StoredValue::Null
     );
     assert_eq!(
-        eval_sha256_function("sha256", vec![StoredValue::Text("hello".to_owned())]).unwrap(),
+        eval_sha256_function("sha256", vec![StoredValue::Bytes(b"hello".to_vec())]).unwrap(),
         StoredValue::Bytes(
             hex::decode("2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824")
                 .unwrap()
@@ -6107,38 +6096,28 @@ fn string_functions_propagate_null_args() {
 
 #[cfg(test)]
 #[test]
-fn round_with_null_precision_returns_null() {
-    assert_eq!(
-        eval_round_function("round", vec![StoredValue::Float64(20.6), StoredValue::Null]).unwrap(),
-        StoredValue::Null
-    );
+fn round_and_trunc_follow_supported_pg_float8_surface() {
     assert_eq!(
         eval_round_function("round", vec![StoredValue::Float64(20.6)]).unwrap(),
         StoredValue::Float64(21.0)
     );
-    assert!(
-        eval_round_function(
-            "round",
-            vec![
-                StoredValue::Float64(20.6),
-                StoredValue::Int64(i64::from(i32::MAX) + 1),
-            ],
-        )
-        .unwrap_err()
-        .to_string()
-        .contains("precision is out of range for int4")
+    assert_eq!(
+        eval_round_function("round", vec![StoredValue::Int32(20)]).unwrap(),
+        StoredValue::Float64(20.0)
     );
-    assert!(
-        eval_trunc_function(
-            "trunc",
-            vec![
-                StoredValue::Float64(20.6),
-                StoredValue::Int64(i64::from(i32::MAX) + 1),
-            ],
-        )
-        .unwrap_err()
-        .to_string()
-        .contains("precision is out of range for int4")
+    assert_eq!(
+        eval_trunc_function("trunc", vec![StoredValue::Float64(20.6)]).unwrap(),
+        StoredValue::Float64(20.0)
+    );
+    assert_eq!(
+        eval_trunc_function("trunc", vec![StoredValue::Int64(20)]).unwrap(),
+        StoredValue::Float64(20.0)
+    );
+    assert_eq!(
+        eval_round_function("round", vec![StoredValue::Float64(20.6), StoredValue::Null])
+            .unwrap_err()
+            .to_string(),
+        "DB9 function 'round' expects 1 args, got 2"
     );
 }
 
@@ -7261,12 +7240,8 @@ fn extended_math_functions_match_server_semantics() {
         StoredValue::Float64(8.0)
     );
     assert_eq!(
-        eval_trunc_function(
-            "trunc",
-            vec![StoredValue::Float64(8.75), StoredValue::Int32(1)],
-        )
-        .unwrap(),
-        StoredValue::Float64(8.7)
+        eval_round_function("round", vec![StoredValue::Int32(8)]).unwrap(),
+        StoredValue::Float64(8.0)
     );
     assert_eq!(
         eval_mod_function("mod", vec![StoredValue::Int64(27), StoredValue::Int64(4)]).unwrap(),
@@ -8991,17 +8966,17 @@ fn eval_function_call(
         "format" => eval_format_function(args),
         "ceil" | "ceiling" => eval_unary_function(&function_name, args, |value| match value {
             StoredValue::Float64(value) => Ok(StoredValue::Float64(value.ceil())),
-            StoredValue::Int32(value) => Ok(StoredValue::Int32(value)),
-            StoredValue::Int64(value) => Ok(StoredValue::Int64(value)),
+            StoredValue::Int32(value) => Ok(StoredValue::Float64((value as f64).ceil())),
+            StoredValue::Int64(value) => Ok(StoredValue::Float64((value as f64).ceil())),
             _ => Ok(StoredValue::Null),
         }),
         "floor" => eval_unary_function(&function_name, args, |value| match value {
             StoredValue::Float64(value) => Ok(StoredValue::Float64(value.floor())),
-            StoredValue::Int32(value) => Ok(StoredValue::Int32(value)),
-            StoredValue::Int64(value) => Ok(StoredValue::Int64(value)),
+            StoredValue::Int32(value) => Ok(StoredValue::Float64((value as f64).floor())),
+            StoredValue::Int64(value) => Ok(StoredValue::Float64((value as f64).floor())),
             _ => Ok(StoredValue::Null),
         }),
-        "trunc" | "truncate" => eval_trunc_function(&function_name, args),
+        "trunc" => eval_trunc_function(&function_name, args),
         "sqrt" => eval_sqrt_function(&function_name, args),
         "cbrt" => eval_float64_unary_math_function(&function_name, args, pg_like_cbrt),
         "power" | "pow" => eval_power_function(&function_name, args),
