@@ -1,16 +1,14 @@
 // Copyright 2019 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{cmp::Ordering, iter, str};
+use std::{cmp::Ordering, convert::TryFrom, iter, str};
 
 use bstr::ByteSlice;
 use tidb_query_codegen::rpn_fn;
-use tidb_query_common::Result;
+use tidb_query_common::{Result, error::EvaluateError};
 use tidb_query_datatype::{
     codec::{collation::*, data_type::*},
     *,
 };
-
-use crate::impl_math::i64_to_usize;
 
 const SPACE: u8 = 0o40u8;
 const MAX_BLOB_WIDTH: i32 = 16_777_216; // FIXME: Should be isize
@@ -210,12 +208,12 @@ pub fn concat_ws(args: &[Option<BytesRef>]) -> Result<Option<Bytes>> {
 #[rpn_fn]
 #[inline]
 pub fn ascii(arg: BytesRef) -> Result<Option<i64>> {
-    let result = match arg.is_empty() {
-        true => 0,
-        false => i64::from(arg[0]),
-    };
+    if arg.is_empty() {
+        return Ok(Some(0));
+    }
 
-    Ok(Some(result))
+    let ch = str::from_utf8(arg)?.chars().next().unwrap();
+    Ok(Some(i64::from(u32::from(ch))))
 }
 
 #[rpn_fn(writer)]
@@ -436,30 +434,17 @@ pub fn replace(
 #[rpn_fn(writer)]
 #[inline]
 pub fn left(lhs: BytesRef, rhs: &Int, writer: BytesWriter) -> Result<BytesGuard> {
-    if *rhs <= 0 {
+    if *rhs == 0 {
         return Ok(writer.write_ref(Some(b"")));
     }
-    let rhs = *rhs as usize;
-    let result = if lhs.len() < rhs { lhs } else { &lhs[..rhs] };
-
-    Ok(writer.write_ref(Some(result)))
-}
-
-#[rpn_fn(writer)]
-#[inline]
-pub fn left_utf8(lhs: BytesRef, rhs: &Int, writer: BytesWriter) -> Result<BytesGuard> {
-    if *rhs <= 0 {
-        return Ok(writer.write_ref(Some(b"")));
-    }
-    let s = str::from_utf8(lhs)?;
-
-    let rhs = *rhs as usize;
-    let len = s.chars().count();
-    let result = if len > rhs {
-        let idx = get_utf8_byte_index(s, rhs);
-        &s.as_bytes()[..idx]
+    let len = lhs.len();
+    let result = if *rhs > 0 {
+        let rhs = usize::try_from(*rhs).unwrap_or(usize::MAX).min(len);
+        &lhs[..rhs]
     } else {
-        s.as_bytes()
+        let trim = usize::try_from(rhs.unsigned_abs()).unwrap_or(usize::MAX);
+        let keep = len.saturating_sub(trim);
+        &lhs[..keep]
     };
 
     Ok(writer.write_ref(Some(result)))
@@ -467,15 +452,37 @@ pub fn left_utf8(lhs: BytesRef, rhs: &Int, writer: BytesWriter) -> Result<BytesG
 
 #[rpn_fn(writer)]
 #[inline]
-pub fn right(lhs: BytesRef, rhs: &Int, writer: BytesWriter) -> Result<BytesGuard> {
-    if *rhs <= 0 {
+pub fn left_utf8(lhs: BytesRef, rhs: &Int, writer: BytesWriter) -> Result<BytesGuard> {
+    if *rhs == 0 {
         return Ok(writer.write_ref(Some(b"")));
     }
-    let rhs = *rhs as usize;
-    let result = if lhs.len() < rhs {
-        lhs
+    let s = str::from_utf8(lhs)?;
+    let len = s.chars().count();
+    let keep = if *rhs > 0 {
+        usize::try_from(*rhs).unwrap_or(usize::MAX).min(len)
     } else {
-        &lhs[(lhs.len() - rhs)..]
+        let trim = usize::try_from(rhs.unsigned_abs()).unwrap_or(usize::MAX);
+        len.saturating_sub(trim)
+    };
+
+    Ok(writer.write_from_char_iter(s.chars().take(keep)))
+}
+
+#[rpn_fn(writer)]
+#[inline]
+pub fn right(lhs: BytesRef, rhs: &Int, writer: BytesWriter) -> Result<BytesGuard> {
+    if *rhs == 0 {
+        return Ok(writer.write_ref(Some(b"")));
+    }
+    let len = lhs.len();
+    let result = if *rhs > 0 {
+        let rhs = usize::try_from(*rhs).unwrap_or(usize::MAX).min(len);
+        &lhs[len.saturating_sub(rhs)..]
+    } else {
+        let skip = usize::try_from(rhs.unsigned_abs())
+            .unwrap_or(usize::MAX)
+            .min(len);
+        &lhs[skip..]
     };
 
     Ok(writer.write_ref(Some(result)))
@@ -539,22 +546,22 @@ pub fn insert_utf8(
 #[rpn_fn(writer)]
 #[inline]
 pub fn right_utf8(lhs: BytesRef, rhs: &Int, writer: BytesWriter) -> Result<BytesGuard> {
-    if *rhs <= 0 {
+    if *rhs == 0 {
         return Ok(writer.write_ref(Some(b"")));
     }
 
     let s = str::from_utf8(lhs)?;
-
-    let rhs = *rhs as usize;
     let len = s.chars().count();
-    let result = if len > rhs {
-        let idx = get_utf8_byte_index(s, len - rhs);
-        &s.as_bytes()[idx..]
+    let skip = if *rhs > 0 {
+        let rhs = usize::try_from(*rhs).unwrap_or(usize::MAX).min(len);
+        len.saturating_sub(rhs)
     } else {
-        s.as_bytes()
+        usize::try_from(rhs.unsigned_abs())
+            .unwrap_or(usize::MAX)
+            .min(len)
     };
 
-    Ok(writer.write_ref(Some(result)))
+    Ok(writer.write_from_char_iter(s.chars().skip(skip)))
 }
 
 #[rpn_fn(writer)]
@@ -1060,7 +1067,7 @@ pub fn substring_2_args_utf8(
     pos: &Int,
     writer: BytesWriter,
 ) -> Result<BytesGuard> {
-    substring_utf8(input, *pos, Int::MAX, writer)
+    substring_utf8_no_len(input, *pos, writer)
 }
 
 #[rpn_fn(writer)]
@@ -1071,31 +1078,63 @@ pub fn substring_3_args_utf8(
     len: &Int,
     writer: BytesWriter,
 ) -> Result<BytesGuard> {
-    substring_utf8(input, *pos, *len, writer)
+    substring_utf8_with_len(input, *pos, *len, writer)
 }
 
 #[inline]
-fn substring_utf8(input: BytesRef, pos: Int, len: Int, writer: BytesWriter) -> Result<BytesGuard> {
-    let (pos, pos_positive) = i64_to_usize(pos, pos > 0);
-    let (len, len_positive) = i64_to_usize(len, len > 0);
-    if pos == 0 || len == 0 || !len_positive {
+fn substring_utf8_no_len(input: BytesRef, pos: Int, writer: BytesWriter) -> Result<BytesGuard> {
+    let input = str::from_utf8(input)?;
+    let char_len = input.chars().count();
+    let start = if pos <= 1 {
+        0
+    } else {
+        usize::try_from(pos.saturating_sub(1))
+            .unwrap_or(usize::MAX)
+            .min(char_len)
+    };
+    Ok(writer.write_from_char_iter(input.chars().skip(start)))
+}
+
+#[inline]
+fn substring_utf8_with_len(
+    input: BytesRef,
+    pos: Int,
+    len: Int,
+    writer: BytesWriter,
+) -> Result<BytesGuard> {
+    if len < 0 {
+        return Err(
+            EvaluateError::Other("negative substring length not allowed".to_owned()).into(),
+        );
+    }
+    if len == 0 {
         return Ok(writer.write_ref(Some(b"")));
     }
 
     let input = str::from_utf8(input)?;
     let char_len = input.chars().count();
-    let start = if pos_positive {
-        (pos - 1).min(char_len)
-    } else {
-        char_len.checked_sub(pos).unwrap_or(char_len)
-    };
-    Ok(writer.write_from_char_iter(input.chars().skip(start).take(len)))
+    if pos <= 0 {
+        let end = pos.saturating_add(len);
+        if end <= 1 {
+            return Ok(writer.write_ref(Some(b"")));
+        }
+        let take = usize::try_from(end - 1).unwrap_or(usize::MAX).min(char_len);
+        return Ok(writer.write_from_char_iter(input.chars().take(take)));
+    }
+
+    let start = usize::try_from(pos.saturating_sub(1))
+        .unwrap_or(usize::MAX)
+        .min(char_len);
+    let take = usize::try_from(len)
+        .unwrap_or(usize::MAX)
+        .min(char_len.saturating_sub(start));
+    Ok(writer.write_from_char_iter(input.chars().skip(start).take(take)))
 }
 
 #[rpn_fn(writer)]
 #[inline]
 pub fn substring_2_args(input: BytesRef, pos: &Int, writer: BytesWriter) -> Result<BytesGuard> {
-    substring(input, *pos, input.len() as Int, writer)
+    substring_no_len(input, *pos, writer)
 }
 
 #[rpn_fn(writer)]
@@ -1106,24 +1145,55 @@ pub fn substring_3_args(
     len: &Int,
     writer: BytesWriter,
 ) -> Result<BytesGuard> {
-    substring(input, *pos, *len, writer)
+    substring_with_len(input, *pos, *len, writer)
 }
 
 #[inline]
-fn substring(input: BytesRef, pos: Int, len: Int, writer: BytesWriter) -> Result<BytesGuard> {
-    let (pos, pos_positive) = i64_to_usize(pos, pos > 0);
-    let (len, len_positive) = i64_to_usize(len, len > 0);
-    if pos == 0 || len == 0 || !len_positive {
+fn substring_no_len(input: BytesRef, pos: Int, writer: BytesWriter) -> Result<BytesGuard> {
+    let start = if pos <= 1 {
+        0
+    } else {
+        usize::try_from(pos.saturating_sub(1))
+            .unwrap_or(usize::MAX)
+            .min(input.len())
+    };
+    Ok(writer.write_ref(Some(&input[start..])))
+}
+
+#[inline]
+fn substring_with_len(
+    input: BytesRef,
+    pos: Int,
+    len: Int,
+    writer: BytesWriter,
+) -> Result<BytesGuard> {
+    if len < 0 {
+        return Err(
+            EvaluateError::Other("negative substring length not allowed".to_owned()).into(),
+        );
+    }
+    if len == 0 {
         return Ok(writer.write_ref(Some(b"")));
     }
 
-    let start = if pos_positive {
-        (pos - 1).min(input.len())
-    } else {
-        input.len().checked_sub(pos).unwrap_or(input.len())
-    };
-    let end = start.saturating_add(len).min(input.len());
-    Ok(writer.write_ref(Some(&input[start..end])))
+    if pos <= 0 {
+        let end = pos.saturating_add(len);
+        if end <= 1 {
+            return Ok(writer.write_ref(Some(b"")));
+        }
+        let take = usize::try_from(end - 1)
+            .unwrap_or(usize::MAX)
+            .min(input.len());
+        return Ok(writer.write_ref(Some(&input[..take])));
+    }
+
+    let start = usize::try_from(pos.saturating_sub(1))
+        .unwrap_or(usize::MAX)
+        .min(input.len());
+    let take = usize::try_from(len)
+        .unwrap_or(usize::MAX)
+        .min(input.len().saturating_sub(start));
+    Ok(writer.write_ref(Some(&input[start..start + take])))
 }
 
 #[cfg(test)]
@@ -1926,9 +1996,11 @@ mod tests {
             (Some(b"hello".to_vec()), Some(104i64)),
             (Some("Grüße".as_bytes().to_vec()), Some(71i64)),
             (Some("München".as_bytes().to_vec()), Some(77i64)),
-            (Some("数据库".as_bytes().to_vec()), Some(230i64)),
-            (Some("忠犬ハチ公".as_bytes().to_vec()), Some(229i64)),
-            (Some("Αθήνα".as_bytes().to_vec()), Some(206i64)),
+            (Some("数据库".as_bytes().to_vec()), Some(25_968i64)),
+            (Some("忠犬ハチ公".as_bytes().to_vec()), Some(24_544i64)),
+            (Some("Αθήνα".as_bytes().to_vec()), Some(913i64)),
+            (Some("é".as_bytes().to_vec()), Some(233i64)),
+            (Some("𐍈".as_bytes().to_vec()), Some(66_376i64)),
         ];
 
         for (arg, expect_output) in test_cases {
@@ -2482,8 +2554,9 @@ mod tests {
             (
                 Some("数据库".as_bytes().to_vec()),
                 Some(-1),
-                Some(b"".to_vec()),
+                Some(vec![230u8, 149u8, 176u8, 230u8, 141u8, 174u8, 229u8, 186u8]),
             ),
+            (Some(b"abcdef".to_vec()), Some(-2), Some(b"abcd".to_vec())),
             (
                 Some("数据库".as_bytes().to_vec()),
                 Some(i64::MAX),
@@ -2527,7 +2600,12 @@ mod tests {
             (
                 Some("数据库".as_bytes().to_vec()),
                 Some(-1i64),
-                Some(b"".to_vec()),
+                Some("数据".as_bytes().to_vec()),
+            ),
+            (
+                Some(b"abcdef".to_vec()),
+                Some(-2i64),
+                Some(b"abcd".to_vec()),
             ),
             (
                 Some("数据库".as_bytes().to_vec()),
@@ -2572,8 +2650,9 @@ mod tests {
             (
                 Some("数据库".as_bytes().to_vec()),
                 Some(-1),
-                Some(b"".to_vec()),
+                Some(vec![149u8, 176u8, 230u8, 141u8, 174u8, 229u8, 186u8, 147u8]),
             ),
+            (Some(b"abcdef".to_vec()), Some(-2), Some(b"cdef".to_vec())),
             (
                 Some("数据库".as_bytes().to_vec()),
                 Some(i64::MAX),
@@ -2817,8 +2896,9 @@ mod tests {
             (
                 Some("数据库".as_bytes().to_vec()),
                 Some(-1),
-                Some(b"".to_vec()),
+                Some("据库".as_bytes().to_vec()),
             ),
+            (Some(b"abcdef".to_vec()), Some(-2), Some(b"cdef".to_vec())),
             (
                 Some("数据库".as_bytes().to_vec()),
                 Some(i64::MAX),
@@ -4477,12 +4557,12 @@ mod tests {
             (
                 Some("中文a测试".as_bytes().to_vec()),
                 Some(-3),
-                Some("试".as_bytes().to_vec()),
+                Some("中文a测试".as_bytes().to_vec()),
             ),
             (
                 Some("\x61\x76\x5e\x38\x2f\x35".as_bytes().to_vec()),
                 Some(-1),
-                Some("\x35".as_bytes().to_vec()),
+                Some("\x61\x76\x5e\x38\x2f\x35".as_bytes().to_vec()),
             ),
             (
                 Some("\x61\x76\x5e\x38\x2f\x35".as_bytes().to_vec()),
@@ -4502,12 +4582,12 @@ mod tests {
             (
                 Some("Sakila".as_bytes().to_vec()),
                 Some(-3),
-                Some("ila".as_bytes().to_vec()),
+                Some("Sakila".as_bytes().to_vec()),
             ),
             (
                 Some("Sakila".as_bytes().to_vec()),
                 Some(0),
-                Some("".as_bytes().to_vec()),
+                Some("Sakila".as_bytes().to_vec()),
             ),
             (
                 Some("Sakila".as_bytes().to_vec()),
@@ -4517,7 +4597,7 @@ mod tests {
             (
                 Some("Sakila".as_bytes().to_vec()),
                 Some(-100),
-                Some("".as_bytes().to_vec()),
+                Some("Sakila".as_bytes().to_vec()),
             ),
             (
                 Some("Sakila".as_bytes().to_vec()),
@@ -4527,7 +4607,7 @@ mod tests {
             (
                 Some("Sakila".as_bytes().to_vec()),
                 Some(i64::MIN),
-                Some("".as_bytes().to_vec()),
+                Some("Sakila".as_bytes().to_vec()),
             ),
             (
                 Some("".as_bytes().to_vec()),
@@ -4564,7 +4644,7 @@ mod tests {
                 Some("Sakila".as_bytes().to_vec()),
                 Some(-5),
                 Some(3),
-                Some("aki".as_bytes().to_vec()),
+                Some("".as_bytes().to_vec()),
             ),
             (
                 Some("Sakila".as_bytes().to_vec()),
@@ -4574,9 +4654,15 @@ mod tests {
             ),
             (
                 Some("Sakila".as_bytes().to_vec()),
-                Some(2),
+                Some(0),
+                Some(3),
+                Some("Sa".as_bytes().to_vec()),
+            ),
+            (
+                Some("Sakila".as_bytes().to_vec()),
                 Some(-1),
-                Some("".as_bytes().to_vec()),
+                Some(3),
+                Some("S".as_bytes().to_vec()),
             ),
             (
                 Some("Sakila".as_bytes().to_vec()),
@@ -4612,7 +4698,7 @@ mod tests {
                 Some("中文a测a试".as_bytes().to_vec()),
                 Some(-3),
                 Some(3),
-                Some("试".as_bytes().to_vec()),
+                Some("".as_bytes().to_vec()),
             ),
             (
                 Some("".as_bytes().to_vec()),
@@ -4636,13 +4722,13 @@ mod tests {
                 Some("\x61\x76\x5e\x38\x2f\x35".as_bytes().to_vec()),
                 Some(-1),
                 Some(2),
-                Some("\x35".as_bytes().to_vec()),
+                Some("".as_bytes().to_vec()),
             ),
             (
                 Some("\x61\x76\x5e\x38\x2f\x35".as_bytes().to_vec()),
                 Some(-2),
                 Some(2),
-                Some("\x2f\x35".as_bytes().to_vec()),
+                Some("".as_bytes().to_vec()),
             ),
         ];
 
@@ -4655,6 +4741,19 @@ mod tests {
                 .unwrap();
             assert_eq!(output, exp);
         }
+
+        let err = RpnFnScalarEvaluator::new()
+            .push_param(Some("Sakila".as_bytes().to_vec()))
+            .push_param(Some(2))
+            .push_param(Some(-1))
+            .evaluate::<Bytes>(ScalarFuncSig::Substring3Args)
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("negative substring length not allowed"),
+            "unexpected error: {}",
+            err
+        );
     }
 
     #[test]
@@ -4668,12 +4767,12 @@ mod tests {
             (
                 Some("中文a测试".as_bytes().to_vec()),
                 Some(-3),
-                Some("a测试".as_bytes().to_vec()),
+                Some("中文a测试".as_bytes().to_vec()),
             ),
             (
                 Some("\x61\x76\x5e\x38\x2f\x35".as_bytes().to_vec()),
                 Some(-1),
-                Some("\x35".as_bytes().to_vec()),
+                Some("\x61\x76\x5e\x38\x2f\x35".as_bytes().to_vec()),
             ),
             (
                 Some("\x61\x76\x5e\x38\x2f\x35".as_bytes().to_vec()),
@@ -4693,12 +4792,12 @@ mod tests {
             (
                 Some("Sakila".as_bytes().to_vec()),
                 Some(-3),
-                Some("ila".as_bytes().to_vec()),
+                Some("Sakila".as_bytes().to_vec()),
             ),
             (
                 Some("Sakila".as_bytes().to_vec()),
                 Some(0),
-                Some("".as_bytes().to_vec()),
+                Some("Sakila".as_bytes().to_vec()),
             ),
             (
                 Some("Sakila".as_bytes().to_vec()),
@@ -4708,7 +4807,7 @@ mod tests {
             (
                 Some("Sakila".as_bytes().to_vec()),
                 Some(-100),
-                Some("".as_bytes().to_vec()),
+                Some("Sakila".as_bytes().to_vec()),
             ),
             (
                 Some("Sakila".as_bytes().to_vec()),
@@ -4718,7 +4817,7 @@ mod tests {
             (
                 Some("Sakila".as_bytes().to_vec()),
                 Some(i64::MIN),
-                Some("".as_bytes().to_vec()),
+                Some("Sakila".as_bytes().to_vec()),
             ),
             (
                 Some("".as_bytes().to_vec()),
@@ -4755,7 +4854,7 @@ mod tests {
                 Some("Sakila".as_bytes().to_vec()),
                 Some(-5),
                 Some(3),
-                Some("aki".as_bytes().to_vec()),
+                Some("".as_bytes().to_vec()),
             ),
             (
                 Some("Sakila".as_bytes().to_vec()),
@@ -4765,9 +4864,15 @@ mod tests {
             ),
             (
                 Some("Sakila".as_bytes().to_vec()),
-                Some(2),
+                Some(0),
+                Some(3),
+                Some("Sa".as_bytes().to_vec()),
+            ),
+            (
+                Some("Sakila".as_bytes().to_vec()),
                 Some(-1),
-                Some("".as_bytes().to_vec()),
+                Some(3),
+                Some("S".as_bytes().to_vec()),
             ),
             (
                 Some("Sakila".as_bytes().to_vec()),
@@ -4808,12 +4913,6 @@ mod tests {
             (
                 Some("中文a测a试".as_bytes().to_vec()),
                 Some(100),
-                Some(i64::MIN),
-                Some("".as_bytes().to_vec()),
-            ),
-            (
-                Some("中文a测a试".as_bytes().to_vec()),
-                Some(100),
                 Some(i64::MAX),
                 Some("".as_bytes().to_vec()),
             ),
@@ -4839,13 +4938,13 @@ mod tests {
                 Some("中文a测a试".as_bytes().to_vec()),
                 Some(-3),
                 Some(3),
-                Some("测a试".as_bytes().to_vec()),
+                Some("".as_bytes().to_vec()),
             ),
             (
                 Some("中文a测a试".as_bytes().to_vec()),
                 Some(0),
                 Some(3),
-                Some("".as_bytes().to_vec()),
+                Some("中文".as_bytes().to_vec()),
             ),
             (
                 Some("中文a测a试".as_bytes().to_vec()),
@@ -4870,5 +4969,18 @@ mod tests {
                 .unwrap();
             assert_eq!(output, exp);
         }
+
+        let err = RpnFnScalarEvaluator::new()
+            .push_param(Some("Sakila".as_bytes().to_vec()))
+            .push_param(Some(2))
+            .push_param(Some(-1))
+            .evaluate::<Bytes>(ScalarFuncSig::Substring3ArgsUtf8)
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("negative substring length not allowed"),
+            "unexpected error: {}",
+            err
+        );
     }
 }

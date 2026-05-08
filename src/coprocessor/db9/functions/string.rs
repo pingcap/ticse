@@ -478,14 +478,10 @@ pub(in super::super) fn eval_initcap_function(
                     capitalize_next = true;
                     push_char_checked(&mut result, ch)?;
                 } else if capitalize_next {
-                    for mapped in ch.to_uppercase() {
-                        push_char_checked(&mut result, mapped)?;
-                    }
+                    push_char_checked(&mut result, simple_unicode_upper_char(ch))?;
                     capitalize_next = false;
                 } else {
-                    for mapped in ch.to_lowercase() {
-                        push_char_checked(&mut result, mapped)?;
-                    }
+                    push_char_checked(&mut result, simple_unicode_lower_char(ch))?;
                 }
             }
             Ok(StoredValue::Text(result))
@@ -724,21 +720,7 @@ fn db9_like_char_eq(left: char, right: char, case_insensitive: bool) -> bool {
     if !case_insensitive {
         return false;
     }
-    if left.is_ascii() && right.is_ascii() {
-        return left.eq_ignore_ascii_case(&right);
-    }
-
-    let mut left_lower = left.to_lowercase();
-    let mut right_lower = right.to_lowercase();
-    matches!(
-        (
-            left_lower.next(),
-            right_lower.next(),
-            left_lower.next(),
-            right_lower.next(),
-        ),
-        (Some(left), Some(right), None, None) if left == right
-    )
+    simple_unicode_lower_char(left) == simple_unicode_lower_char(right)
 }
 
 pub(in super::super) fn db9_like_match_impl(
@@ -1826,6 +1808,34 @@ mod tests {
             )
             .unwrap(),
             StoredValue::Boolean(false)
+        );
+        assert_eq!(
+            eval_like_function(
+                "__db9_ilike",
+                vec![
+                    StoredValue::Text("\u{00DF}".into()),
+                    StoredValue::Text("ss".into()),
+                    StoredValue::Text("\\".into()),
+                ],
+                true,
+                false,
+            )
+            .unwrap(),
+            StoredValue::Boolean(false)
+        );
+        assert_eq!(
+            eval_like_function(
+                "__db9_ilike",
+                vec![
+                    StoredValue::Text("\u{03A3}".into()),
+                    StoredValue::Text("\u{03C3}".into()),
+                    StoredValue::Text("\\".into()),
+                ],
+                true,
+                false,
+            )
+            .unwrap(),
+            StoredValue::Boolean(true)
         );
     }
 
