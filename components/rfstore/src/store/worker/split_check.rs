@@ -527,19 +527,17 @@ impl Runner {
         };
 
         let is_key_range = start_key.is_some() && end_key.is_some();
-        // kvengine stores data as raw keys (no 'z' prefix, no memcomparable encoding).
-        // Convert encoded keys from PD / split-controller to raw format for scanning.
+        // kvengine stores raw user keys (no 'z' prefix, no memcomparable encoding).
+        // The hottest_key_range keys come from coprocessor request ranges, which are
+        // raw user keys — the same format kvengine uses. No conversion needed, unlike
+        // TiKV which must apply Key::from_raw().as_encoded() + data_key() for RocksDB.
         let start_key = if is_key_range {
-            Key::from_encoded(start_key.unwrap())
-                .into_raw()
-                .unwrap_or_default()
+            start_key.unwrap()
         } else {
             raw_start_key(region)
         };
         let end_key = if is_key_range {
-            Key::from_encoded(end_key.unwrap())
-                .into_raw()
-                .unwrap_or_default()
+            end_key.unwrap()
         } else {
             raw_end_key(region)
         };
@@ -1565,9 +1563,10 @@ mod integration_tests {
             engine.write(&mut wb, &[]);
         }
 
-        // Pass encoded keys (matching split_controller format).
-        let start_key = Key::from_raw(b"0000").into_encoded();
-        let end_key = Key::from_raw(b"0010").into_encoded();
+        // Pass raw user keys — the same format the split controller produces from
+        // coprocessor request ranges, and the same format kvengine stores.
+        let start_key = b"0000".to_vec();
+        let end_key = b"0010".to_vec();
         runner.run(Task::split_check_key_range(
             region.clone(),
             Some(start_key),
