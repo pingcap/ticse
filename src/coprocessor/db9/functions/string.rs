@@ -714,17 +714,38 @@ pub(in super::super) fn db9_like_match(
     escape_char: Option<char>,
     case_insensitive: bool,
 ) -> Result<bool> {
-    if case_insensitive {
-        let escape_char = escape_char.and_then(|ch| ch.to_lowercase().next());
-        return db9_like_match_impl(&source.to_lowercase(), &pattern.to_lowercase(), escape_char);
+    db9_like_match_impl(source, pattern, escape_char, case_insensitive)
+}
+
+fn db9_like_char_eq(left: char, right: char, case_insensitive: bool) -> bool {
+    if left == right {
+        return true;
     }
-    db9_like_match_impl(source, pattern, escape_char)
+    if !case_insensitive {
+        return false;
+    }
+    if left.is_ascii() && right.is_ascii() {
+        return left.eq_ignore_ascii_case(&right);
+    }
+
+    let mut left_lower = left.to_lowercase();
+    let mut right_lower = right.to_lowercase();
+    matches!(
+        (
+            left_lower.next(),
+            right_lower.next(),
+            left_lower.next(),
+            right_lower.next(),
+        ),
+        (Some(left), Some(right), None, None) if left == right
+    )
 }
 
 pub(in super::super) fn db9_like_match_impl(
     source: &str,
     pattern: &str,
     escape_char: Option<char>,
+    case_insensitive: bool,
 ) -> Result<bool> {
     #[inline]
     fn next_char_at(value: &str, idx: usize) -> Option<(char, usize)> {
@@ -742,14 +763,16 @@ pub(in super::super) fn db9_like_match_impl(
             let (pattern_ch, pattern_next) =
                 next_char_at(pattern, pattern_idx).expect("pattern_idx < len");
 
-            if escape_char.is_some_and(|escape| pattern_ch == escape) {
+            if escape_char
+                .is_some_and(|escape| db9_like_char_eq(pattern_ch, escape, case_insensitive))
+            {
                 let Some((literal, pattern_after)) = next_char_at(pattern, pattern_next) else {
                     return Err(Error::Other(
                         "LIKE pattern must not end with escape character".to_owned(),
                     ));
                 };
                 if let Some((source_ch, source_next)) = next_char_at(source, source_idx) {
-                    if source_ch == literal {
+                    if db9_like_char_eq(source_ch, literal, case_insensitive) {
                         source_idx = source_next;
                         pattern_idx = pattern_after;
                         continue;
@@ -776,7 +799,7 @@ pub(in super::super) fn db9_like_match_impl(
                     continue;
                 }
             } else if let Some((source_ch, source_next)) = next_char_at(source, source_idx) {
-                if source_ch == pattern_ch {
+                if db9_like_char_eq(source_ch, pattern_ch, case_insensitive) {
                     source_idx = source_next;
                     pattern_idx = pattern_next;
                     continue;
@@ -800,10 +823,9 @@ pub(in super::super) fn db9_like_match_impl(
 
     while pattern_idx < pattern.len() {
         let (pattern_ch, pattern_next) = next_char_at(pattern, pattern_idx).expect("pattern_idx");
-        if escape_char.is_some_and(|escape| pattern_ch == escape) {
-            return Err(Error::Other(
-                "LIKE pattern must not end with escape character".to_owned(),
-            ));
+        if escape_char.is_some_and(|escape| db9_like_char_eq(pattern_ch, escape, case_insensitive))
+        {
+            return Ok(false);
         }
         if pattern_ch == '%' {
             pattern_idx = pattern_next;
@@ -1672,7 +1694,7 @@ mod tests {
             StoredValue::Text("aZabcdef".into())
         );
 
-        let like_tail_escape_err = eval_like_function(
+        let like_tail_escape = eval_like_function(
             "__db9_like",
             vec![
                 StoredValue::Text("a".into()),
@@ -1682,11 +1704,8 @@ mod tests {
             false,
             false,
         )
-        .unwrap_err();
-        assert_eq!(
-            like_tail_escape_err.to_string(),
-            "LIKE pattern must not end with escape character"
-        );
+        .unwrap();
+        assert_eq!(like_tail_escape, StoredValue::Boolean(false));
 
         let like_err = eval_like_function(
             "__db9_like",
@@ -1704,7 +1723,7 @@ mod tests {
             "LIKE pattern must not end with escape character"
         );
 
-        let like_empty_source_err = eval_like_function(
+        let like_empty_source = eval_like_function(
             "__db9_like",
             vec![
                 StoredValue::Text(String::new()),
@@ -1714,11 +1733,8 @@ mod tests {
             false,
             false,
         )
-        .unwrap_err();
-        assert_eq!(
-            like_empty_source_err.to_string(),
-            "LIKE pattern must not end with escape character"
-        );
+        .unwrap();
+        assert_eq!(like_empty_source, StoredValue::Boolean(false));
     }
 
     #[test]
@@ -1781,6 +1797,38 @@ mod tests {
             )
             .unwrap(),
             StoredValue::Null
+        );
+    }
+
+    #[test]
+    fn test_pg18_ilike_does_not_expand_unicode_characters() {
+        assert_eq!(
+            eval_like_function(
+                "__db9_ilike",
+                vec![
+                    StoredValue::Text("\u{0130}".into()),
+                    StoredValue::Text("_".into()),
+                    StoredValue::Text("\\".into()),
+                ],
+                true,
+                false,
+            )
+            .unwrap(),
+            StoredValue::Boolean(true)
+        );
+        assert_eq!(
+            eval_like_function(
+                "__db9_ilike",
+                vec![
+                    StoredValue::Text("\u{0130}".into()),
+                    StoredValue::Text("i_".into()),
+                    StoredValue::Text("\\".into()),
+                ],
+                true,
+                false,
+            )
+            .unwrap(),
+            StoredValue::Boolean(false)
         );
     }
 
