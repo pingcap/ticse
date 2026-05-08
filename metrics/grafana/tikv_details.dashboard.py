@@ -3296,6 +3296,21 @@ def UnifiedReadPool() -> RowPanel:
         ]
     )
 
+    # Row 4: EXTRA_CF scan iterations
+    layout.row(
+        [
+            graph_panel_histogram_quantiles(
+                title="EXTRA CF Scan Examined Entries",
+                description="Histogram of entries examined during EXTRA_CF conflict checks",
+                yaxes=yaxes(
+                    left_format=UNITS.NONE_FORMAT, right_format=UNITS.OPS_PER_SEC
+                ),
+                metric="tikv_storage_extra_cf_scan_examined_entries",
+                hide_p9999=True,
+            ),
+        ]
+    )
+
     return layout.row_panel
 
 
