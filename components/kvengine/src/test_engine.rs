@@ -12,6 +12,7 @@ use std::{
 
 use api_version::{api_v2::KEYSPACE_PREFIX_LEN, ApiV2};
 use async_trait::async_trait;
+use bytes::Bytes;
 use cloud_encryption::MasterKey;
 use file_system::IoRateLimiter;
 use kvenginepb as pb;
@@ -20,7 +21,17 @@ use tempfile::TempDir;
 use tikv_util::mpsc;
 use util::test_util::KeyBuilder;
 
-use crate::{dfs::InMemFs, limiter::StoreLimiter, *};
+use crate::{
+    dfs::InMemFs,
+    limiter::StoreLimiter,
+    shard::{ShardCfBuilder, ShardDataBuilder},
+    table::{
+        file::InMemFile,
+        sstable::{BlockCache, SsTable},
+        ChecksumType, BIT_DELETE,
+    },
+    *,
+};
 
 macro_rules! unwrap_or_return {
     ($e:expr, $m:expr) => {
@@ -100,6 +111,52 @@ pub fn new_test_engine_opt(
         enable_inner_key_off,
         key_prefix,
     )
+}
+
+/// Replaces shard 1's LOCK_CF with one deterministic SST table.
+///
+/// Each `(key_index, value)` entry maps to
+/// `key_builder.i_to_inner_key(key_index)`. Empty values are encoded as
+/// internal tombstones.
+pub fn install_lock_cf_test_table(
+    engine: &TestEngine,
+    table_id: u64,
+    entries: &[(usize, Vec<u8>)],
+) {
+    let shard = engine.get_shard(1).unwrap();
+    let block_size = engine.opts.table_builder_options.block_size;
+    let comp_tp = engine.opts.table_builder_options.compression_tps[0];
+    let comp_lvl = engine.opts.table_builder_options.compression_lvl;
+    let mut table_builder = table::sstable::builder::Builder::new(
+        table_id,
+        block_size,
+        comp_tp,
+        comp_lvl,
+        ChecksumType::Crc32,
+        None,
+    );
+    for (key_index, value) in entries {
+        let key = engine.key_builder.i_to_inner_key(*key_index);
+        let value = if value.is_empty() {
+            table::Value::new_with_meta_version(BIT_DELETE, 1, 0, &[])
+        } else {
+            table::Value::new_with_meta_version(0, 1, 0, value)
+        };
+        table_builder.add(key.as_ref(), &value, None).unwrap();
+    }
+    let mut data_buf = Vec::new();
+    table_builder.finish(0, &mut data_buf).unwrap();
+    let data = Bytes::from(data_buf);
+    let file = InMemFile::new(table_id, data);
+    let table = SsTable::new(Arc::new(file), BlockCache::None, None).unwrap();
+
+    let mut cf_builder = ShardCfBuilder::new(LOCK_CF);
+    cf_builder.add_table(table, 1);
+    let mut cfs = shard.get_data().cfs.clone();
+    cfs[LOCK_CF] = cf_builder.build();
+    let mut data_builder = ShardDataBuilder::new(shard.get_data());
+    data_builder.set_cfs(cfs);
+    shard.set_data(data_builder.build());
 }
 
 fn new_test_engine_with_tester(

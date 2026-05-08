@@ -487,6 +487,7 @@ impl SnapAccessCore {
             read_ts,
             key,
             val: table::Value::new(),
+            skipped_tombstones: 0,
             inner: self
                 .new_table_iterator(cf, reversed, fill_cache, None)
                 .await,
@@ -519,6 +520,7 @@ impl SnapAccessCore {
             read_ts: self.get_read_ts(cf, read_ts),
             key,
             val: table::Value::new(),
+            skipped_tombstones: 0,
             inner: self
                 .new_table_iterator(cf, reversed, fill_cache, None)
                 .await,
@@ -544,6 +546,7 @@ impl SnapAccessCore {
             read_ts: self.get_read_ts(cf, read_ts),
             key,
             val: table::Value::new(),
+            skipped_tombstones: 0,
             inner: self.new_mem_table_iterator(cf, reversed),
             blob_prefetcher: None,
             data,
@@ -566,6 +569,7 @@ impl SnapAccessCore {
             read_ts: self.get_read_ts(WRITE_CF, None),
             key,
             val: table::Value::new(),
+            skipped_tombstones: 0,
             inner: self.new_delta_write_iterator(since_ts),
             blob_prefetcher,
             data,
@@ -1285,6 +1289,7 @@ impl SnapAccessCore {
             read_ts: start_ts,
             key,
             val: table::Value::new(),
+            skipped_tombstones: 0,
             inner: merge_iter,
             blob_prefetcher: None,
             data,
@@ -1885,6 +1890,7 @@ pub struct Iterator {
     read_ts: u64,
     pub(crate) key: BytesMut,
     val: table::Value,
+    skipped_tombstones: usize,
     pub(crate) inner: Box<dyn table::Iterator>,
     blob_prefetcher: Option<BlobPrefetcher>,
     data: ShardData,
@@ -1928,6 +1934,16 @@ impl Iterator {
         self.key.starts_with(prefix)
     }
 
+    /// Returns and clears the number of internal tombstones skipped since the
+    /// previous call.
+    ///
+    /// Call this right after seek/range-positioning or next-style operations so
+    /// the caller can attribute the skipped tombstones to the matching scan
+    /// statistic bucket.
+    pub fn take_skipped_tombstones(&mut self) -> usize {
+        std::mem::take(&mut self.skipped_tombstones)
+    }
+
     #[maybe_async::both]
     pub async fn next(&mut self) {
         let timer = Instant::now();
@@ -1966,6 +1982,7 @@ impl Iterator {
                 continue;
             }
             if self.inner.value().is_deleted() {
+                self.skipped_tombstones += 1;
                 next!(self.inner).await;
                 continue;
             }
