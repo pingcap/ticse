@@ -69,6 +69,69 @@ pub(in super::super) fn arrays_overlap_like_pg(
     Ok(false)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ArrayShape {
+    dims: Vec<usize>,
+}
+
+impl ArrayShape {
+    fn ndims(&self) -> usize {
+        self.dims.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.dims.is_empty()
+    }
+}
+
+fn array_shape(values: &[StoredValue]) -> Option<ArrayShape> {
+    array_shape_inner(values, false).map(|dims| ArrayShape { dims })
+}
+
+fn array_shape_inner(values: &[StoredValue], nested: bool) -> Option<Vec<usize>> {
+    if values.is_empty() {
+        return Some(if nested { vec![0] } else { vec![] });
+    }
+
+    let mut saw_array = false;
+    let mut saw_scalar = false;
+    let mut child_shape: Option<Vec<usize>> = None;
+
+    for value in values {
+        match value {
+            StoredValue::Array(nested_values) => {
+                if saw_scalar {
+                    return None;
+                }
+                saw_array = true;
+                let nested_shape = array_shape_inner(nested_values, true)?;
+                match child_shape.as_ref() {
+                    Some(expected) if *expected != nested_shape => return None,
+                    None => child_shape = Some(nested_shape),
+                    _ => {}
+                }
+            }
+            StoredValue::Null => {}
+            _ => {
+                if saw_array {
+                    return None;
+                }
+                saw_scalar = true;
+            }
+        }
+    }
+
+    if saw_array {
+        let child_shape = child_shape?;
+        let mut dims = Vec::with_capacity(1 + child_shape.len());
+        dims.push(values.len());
+        dims.extend(child_shape);
+        Some(dims)
+    } else {
+        Some(vec![values.len()])
+    }
+}
+
 pub(in super::super) fn array_dimension_arg(value: Option<StoredValue>) -> Option<i32> {
     match value {
         Some(StoredValue::Int32(value)) => Some(value),
@@ -235,6 +298,12 @@ pub(in super::super) fn eval_array_position_function(
         StoredValue::Null => return Ok(StoredValue::Null),
         _ => return Ok(StoredValue::Null),
     };
+    let Some(shape) = array_shape(&array) else {
+        return Err(array_multidimensional_unsupported_error(true));
+    };
+    if shape.ndims() > 1 {
+        return Err(array_multidimensional_unsupported_error(true));
+    }
     let needle = iter.next().unwrap();
     for (index, value) in array.iter().enumerate() {
         if array_element_matches(value, &needle)? {
@@ -256,17 +325,28 @@ pub(in super::super) fn eval_array_cat_function(
         )));
     }
 
-    fn array_value_element_type_name(values: &[StoredValue]) -> Option<&'static str> {
-        values
-            .iter()
-            .find(|value| !value.is_null())
-            .map(stored_value_pg_display_name)
+    fn array_value_leaf_type_name(values: &[StoredValue]) -> Option<&'static str> {
+        for value in values {
+            match value {
+                StoredValue::Array(nested) => {
+                    if let Some(data_type) = array_value_leaf_type_name(nested) {
+                        return Some(data_type);
+                    }
+                }
+                StoredValue::Null => {}
+                other => return Some(stored_value_pg_display_name(other)),
+            }
+        }
+        None
     }
 
     fn array_value_type_name(values: &[StoredValue]) -> String {
-        array_value_element_type_name(values)
-            .map(|name| format!("{name}[]"))
-            .unwrap_or_else(|| "text[]".to_owned())
+        let base = array_value_leaf_type_name(values).unwrap_or("text");
+        let rank = array_shape(values)
+            .map(|shape| shape.ndims())
+            .unwrap_or(1)
+            .max(1);
+        format!("{}{}", base, "[]".repeat(rank))
     }
 
     fn array_cat_common_element_type(left: &str, right: &str) -> Option<String> {
@@ -296,30 +376,64 @@ pub(in super::super) fn eval_array_cat_function(
     }
 
     let arg_types = args.iter().map(array_cat_arg_signature).collect::<Vec<_>>();
-    let mut result = Vec::new();
+    let mut result: Option<(Vec<StoredValue>, Vec<usize>, Option<String>)> = None;
     let mut has_array = false;
-    let mut expected_array_type: Option<String> = None;
     for arg in args {
         match arg {
             StoredValue::Array(values) => {
-                if let Some(array_type) = array_value_element_type_name(&values) {
-                    match expected_array_type.as_ref() {
-                        Some(expected)
-                            if array_cat_common_element_type(expected, array_type).is_none() =>
-                        {
-                            return Err(function_not_found(function_name, arg_types.join(", ")));
+                let Some(shape) = array_shape(&values) else {
+                    return Err(array_cat_incompatible_arrays());
+                };
+                let array_type = array_value_leaf_type_name(&values).map(str::to_owned);
+                match result.as_mut() {
+                    None => {
+                        result = Some((values, shape.dims, array_type));
+                    }
+                    Some((existing, existing_shape, existing_type)) => {
+                        if existing_shape.is_empty() {
+                            if shape.is_empty() {
+                                continue;
+                            }
+                            *existing = values;
+                            *existing_shape = shape.dims;
+                            *existing_type = array_type;
+                            continue;
                         }
-                        Some(expected) => {
-                            if let Some(common) =
-                                array_cat_common_element_type(expected, array_type)
-                            {
-                                expected_array_type = Some(common);
+                        if shape.is_empty() {
+                            continue;
+                        }
+                        if let (Some(left), Some(right)) =
+                            (existing_type.as_ref(), array_type.as_ref())
+                        {
+                            if array_cat_common_element_type(left, right).is_none() {
+                                return Err(function_not_found(
+                                    function_name,
+                                    arg_types.join(", "),
+                                ));
                             }
                         }
-                        None => expected_array_type = Some(array_type.to_owned()),
+                        let existing_values = std::mem::take(existing);
+                        let existing_shape_values = std::mem::take(existing_shape);
+                        let Some((merged, merged_shape)) = array_cat_merge_shapes(
+                            existing_values,
+                            existing_shape_values,
+                            values,
+                            shape.dims,
+                        ) else {
+                            return Err(array_cat_incompatible_arrays());
+                        };
+                        *existing = merged;
+                        *existing_shape = merged_shape;
+                        *existing_type = match (existing_type.take(), array_type) {
+                            (Some(left), Some(right)) => {
+                                array_cat_common_element_type(&left, &right).or(Some(left))
+                            }
+                            (Some(left), None) => Some(left),
+                            (None, Some(right)) => Some(right),
+                            (None, None) => None,
+                        };
                     }
                 }
-                result.extend(values);
                 has_array = true;
             }
             StoredValue::Null => {}
@@ -329,7 +443,75 @@ pub(in super::super) fn eval_array_cat_function(
     if !has_array {
         Ok(StoredValue::Null)
     } else {
-        Ok(StoredValue::Array(result))
+        Ok(StoredValue::Array(
+            result.map(|(values, ..)| values).unwrap_or_default(),
+        ))
+    }
+}
+
+fn array_cat_incompatible_arrays() -> Error {
+    Error::Other("cannot concatenate incompatible arrays".to_owned())
+}
+
+fn array_append_prepend_error() -> Error {
+    Error::Other("argument must be empty or one-dimensional array".to_owned())
+}
+
+fn array_multidimensional_unsupported_error(searching: bool) -> Error {
+    let message = if searching {
+        "searching for elements in multidimensional arrays is not supported"
+    } else {
+        "removing elements from multidimensional arrays is not supported"
+    };
+    Error::Other(message.to_owned())
+}
+
+fn array_cat_merge_shapes(
+    left: Vec<StoredValue>,
+    left_shape: Vec<usize>,
+    right: Vec<StoredValue>,
+    right_shape: Vec<usize>,
+) -> Option<(Vec<StoredValue>, Vec<usize>)> {
+    if left_shape.is_empty() {
+        return Some((right, right_shape));
+    }
+    if right_shape.is_empty() {
+        return Some((left, left_shape));
+    }
+
+    match left_shape.len().cmp(&right_shape.len()) {
+        std::cmp::Ordering::Equal => {
+            if left_shape.len() > 1 && left_shape[1..] != right_shape[1..] {
+                return None;
+            }
+            let mut result = left;
+            result.extend(right);
+            let mut shape = left_shape;
+            shape[0] += right_shape[0];
+            Some((result, shape))
+        }
+        std::cmp::Ordering::Less if left_shape.len() + 1 == right_shape.len() => {
+            if left_shape != right_shape[1..] {
+                return None;
+            }
+            let mut result = Vec::with_capacity(left.len() + right.len());
+            result.push(StoredValue::Array(left));
+            result.extend(right);
+            let mut shape = right_shape;
+            shape[0] += 1;
+            Some((result, shape))
+        }
+        std::cmp::Ordering::Greater if right_shape.len() + 1 == left_shape.len() => {
+            if right_shape != left_shape[1..] {
+                return None;
+            }
+            let mut result = left;
+            result.push(StoredValue::Array(right));
+            let mut shape = left_shape;
+            shape[0] += 1;
+            Some((result, shape))
+        }
+        _ => None,
     }
 }
 
@@ -351,6 +533,12 @@ pub(in super::super) fn eval_array_append_function(
         StoredValue::Null => Vec::new(),
         _ => return Ok(StoredValue::Null),
     };
+    let Some(shape) = array_shape(&array) else {
+        return Err(array_append_prepend_error());
+    };
+    if shape.ndims() > 1 {
+        return Err(array_append_prepend_error());
+    }
     array.push(iter.next().unwrap());
     Ok(StoredValue::Array(array))
 }
@@ -374,6 +562,12 @@ pub(in super::super) fn eval_array_prepend_function(
         StoredValue::Null => Vec::new(),
         _ => return Ok(StoredValue::Null),
     };
+    let Some(shape) = array_shape(&array) else {
+        return Err(array_append_prepend_error());
+    };
+    if shape.ndims() > 1 {
+        return Err(array_append_prepend_error());
+    }
     array.insert(0, value);
     Ok(StoredValue::Array(array))
 }
@@ -396,6 +590,12 @@ pub(in super::super) fn eval_array_remove_function(
         StoredValue::Null => return Ok(StoredValue::Null),
         _ => return Ok(StoredValue::Null),
     };
+    let Some(shape) = array_shape(&array) else {
+        return Err(array_multidimensional_unsupported_error(false));
+    };
+    if shape.ndims() > 1 {
+        return Err(array_multidimensional_unsupported_error(false));
+    }
     let needle = iter.next().unwrap();
     let mut result = Vec::with_capacity(array.len());
     for value in array {

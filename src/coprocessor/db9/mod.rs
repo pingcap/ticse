@@ -114,9 +114,7 @@ fn db9_function_name_supported_by_surface(function_name: &str) -> bool {
             | "__db9_not_ilike"
             | "__db9_not_in_list"
             | "__db9_not_like"
-            | "__db9_regex_imatch"
             | "__db9_regex_match"
-            | "__db9_regex_not_imatch"
             | "__db9_regex_not_match"
             | "__db9_shl"
             | "__db9_shr"
@@ -607,10 +605,7 @@ fn db9_function_signature_supported_by_surface(
                     .is_none_or(|arg| db9_text_like_type_supported(arg.get_return_type()))
                 && return_type.get_kind() == Db9TypeKind::Db9TypeKindBoolean
         }
-        "__db9_regex_match"
-        | "__db9_regex_imatch"
-        | "__db9_regex_not_match"
-        | "__db9_regex_not_imatch" => {
+        "__db9_regex_match" | "__db9_regex_not_match" => {
             args.len() == 2
                 && db9_text_like_type_supported(args[0].get_return_type())
                 && db9_text_like_type_supported(args[1].get_return_type())
@@ -693,7 +688,7 @@ fn db9_function_signature_supported_by_surface(
         }
         "array_position" => {
             args.len() == 2
-                && db9_array_eq_type_supported(args[0].get_return_type())
+                && db9_one_dimensional_array_eq_type_supported(args[0].get_return_type())
                 && db9_array_element_type_matches(
                     args[0].get_return_type(),
                     args[1].get_return_type(),
@@ -702,35 +697,38 @@ fn db9_function_signature_supported_by_surface(
         }
         "array_cat" => {
             args.len() == 2
-                && db9_same_array_type(args[0].get_return_type(), args[1].get_return_type())
-                && db9_type_compatible(args[0].get_return_type(), return_type)
+                && db9_same_one_dimensional_array_type(
+                    args[0].get_return_type(),
+                    args[1].get_return_type(),
+                )
+                && args[0].get_return_type() == return_type
         }
         "array_append" => {
             args.len() == 2
-                && db9_array_type_supported(args[0].get_return_type())
+                && db9_one_dimensional_array_type_supported(args[0].get_return_type())
                 && db9_array_element_type_matches(
                     args[0].get_return_type(),
                     args[1].get_return_type(),
                 )
-                && db9_type_compatible(args[0].get_return_type(), return_type)
+                && args[0].get_return_type() == return_type
         }
         "array_remove" => {
             args.len() == 2
-                && db9_array_eq_type_supported(args[0].get_return_type())
+                && db9_one_dimensional_array_eq_type_supported(args[0].get_return_type())
                 && db9_array_element_type_matches(
                     args[0].get_return_type(),
                     args[1].get_return_type(),
                 )
-                && db9_type_compatible(args[0].get_return_type(), return_type)
+                && args[0].get_return_type() == return_type
         }
         "array_prepend" => {
             args.len() == 2
-                && db9_array_type_supported(args[1].get_return_type())
+                && db9_one_dimensional_array_type_supported(args[1].get_return_type())
                 && db9_array_element_type_matches(
                     args[1].get_return_type(),
                     args[0].get_return_type(),
                 )
-                && db9_type_compatible(args[1].get_return_type(), return_type)
+                && args[1].get_return_type() == return_type
         }
         "string_to_array" => {
             (2..=3).contains(&args.len())
@@ -945,9 +943,23 @@ fn db9_same_array_type(left_type: &Db9Type, right_type: &Db9Type) -> bool {
     )
 }
 
+fn db9_one_dimensional_array_type_supported(data_type: &Db9Type) -> bool {
+    data_type.get_kind() == Db9TypeKind::Db9TypeKindArray
+        && data_type.get_elem_type().get_kind() != Db9TypeKind::Db9TypeKindArray
+        && db9_array_type_supported(data_type)
+}
+
+fn db9_one_dimensional_array_eq_type_supported(data_type: &Db9Type) -> bool {
+    db9_one_dimensional_array_type_supported(data_type) && db9_array_eq_type_supported(data_type)
+}
+
+fn db9_same_one_dimensional_array_type(left_type: &Db9Type, right_type: &Db9Type) -> bool {
+    db9_one_dimensional_array_type_supported(left_type)
+        && db9_same_array_type(left_type, right_type)
+}
+
 fn db9_array_element_type_matches(array_type: &Db9Type, elem_type: &Db9Type) -> bool {
-    db9_array_elem_type(array_type)
-        .is_some_and(|array_elem_type| db9_type_compatible(array_elem_type, elem_type))
+    db9_array_elem_type(array_type).is_some_and(|array_elem_type| array_elem_type == elem_type)
 }
 
 fn db9_same_temporal_compare_type_supported(left_type: &Db9Type, right_type: &Db9Type) -> bool {
@@ -3381,6 +3393,87 @@ fn request_surface_rejects_json_array_equality_functions() {
 
 #[cfg(test)]
 #[test]
+fn request_surface_keeps_array_cat_to_one_dimensional_contract() {
+    let int_array = test_db9_array_type(Db9TypeKind::Db9TypeKindInt32);
+    let mut int_matrix = test_db9_type(Db9TypeKind::Db9TypeKindArray);
+    int_matrix.set_elem_type(int_array.clone());
+
+    let array_arg = test_db9_array_column_expr(0, Db9TypeKind::Db9TypeKindInt32);
+    let mut matrix_arg = test_db9_column_expr(1, Db9TypeKind::Db9TypeKindArray);
+    matrix_arg.set_return_type(int_matrix.clone());
+
+    let one_dimensional = test_db9_projection_request(test_db9_array_func_expr(
+        "array_cat",
+        int_array.clone(),
+        vec![array_arg.clone(), array_arg.clone()],
+    ));
+    validate_db9_request_expression_surface(&one_dimensional).unwrap();
+
+    for args in [
+        vec![array_arg.clone(), matrix_arg.clone()],
+        vec![matrix_arg.clone(), array_arg.clone()],
+        vec![matrix_arg.clone(), matrix_arg],
+    ] {
+        let request = test_db9_projection_request(test_db9_array_func_expr(
+            "array_cat",
+            int_matrix.clone(),
+            args,
+        ));
+        let err = validate_db9_request_expression_surface(&request).unwrap_err();
+        assert!(
+            err.to_string().contains("signature is not supported"),
+            "unexpected error: {}",
+            err
+        );
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn request_surface_rejects_multidimensional_array_element_helpers() {
+    let int_array = test_db9_array_type(Db9TypeKind::Db9TypeKindInt32);
+    let mut int_matrix = test_db9_type(Db9TypeKind::Db9TypeKindArray);
+    int_matrix.set_elem_type(int_array.clone());
+
+    let mut matrix_arg = test_db9_column_expr(0, Db9TypeKind::Db9TypeKindArray);
+    matrix_arg.set_return_type(int_matrix.clone());
+    let elem_arg = test_db9_array_column_expr(1, Db9TypeKind::Db9TypeKindInt32);
+
+    for (function_name, return_type, args) in [
+        (
+            "array_position",
+            test_db9_type(Db9TypeKind::Db9TypeKindInt32),
+            vec![matrix_arg.clone(), elem_arg.clone()],
+        ),
+        (
+            "array_remove",
+            int_matrix.clone(),
+            vec![matrix_arg.clone(), elem_arg.clone()],
+        ),
+        (
+            "array_append",
+            int_matrix.clone(),
+            vec![matrix_arg.clone(), elem_arg.clone()],
+        ),
+        (
+            "array_prepend",
+            int_matrix.clone(),
+            vec![elem_arg, matrix_arg],
+        ),
+    ] {
+        let request =
+            test_db9_projection_request(test_db9_array_func_expr(function_name, return_type, args));
+        let err = validate_db9_request_expression_surface(&request).unwrap_err();
+        assert!(
+            err.to_string().contains("signature is not supported"),
+            "unexpected error for {function_name}: {}",
+            err
+        );
+    }
+}
+
+#[cfg(test)]
+#[test]
 fn request_surface_validates_sign_pg_return_contract() {
     let int_sign = test_db9_projection_request(test_db9_func_expr(
         "sign",
@@ -3440,7 +3533,7 @@ fn request_surface_accepts_pg_regex_backrefs_and_rejects_rust_named_captures() {
         err
     );
 
-    let paired_safe = test_db9_projection_request(test_db9_func_expr(
+    let imatch = test_db9_projection_request(test_db9_func_expr(
         "__db9_regex_imatch",
         Db9TypeKind::Db9TypeKindBoolean,
         vec![
@@ -3448,7 +3541,13 @@ fn request_surface_accepts_pg_regex_backrefs_and_rejects_rust_named_captures() {
             test_db9_text_const_expr("[ae]"),
         ],
     ));
-    validate_db9_request_expression_surface(&paired_safe).unwrap();
+    let err = validate_db9_request_expression_surface(&imatch).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("not supported by this codec surface"),
+        "case-insensitive regex aliases must stay local until CSE matches PostgreSQL regex case arcs: {}",
+        err
+    );
 }
 
 #[cfg(test)]
@@ -5875,6 +5974,145 @@ fn array_functions_match_pg_edge_cases() {
         StoredValue::Array(vec![StoredValue::Int32(1), StoredValue::Int64(2)])
     );
     assert_eq!(
+        eval_array_cat_function(
+            "array_cat",
+            vec![
+                StoredValue::Array(vec![StoredValue::Int32(1), StoredValue::Int32(2)]),
+                StoredValue::Array(vec![
+                    StoredValue::Array(vec![StoredValue::Int32(3), StoredValue::Int32(4)]),
+                    StoredValue::Array(vec![StoredValue::Int32(5), StoredValue::Int32(6)]),
+                ]),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Array(vec![
+            StoredValue::Array(vec![StoredValue::Int32(1), StoredValue::Int32(2)]),
+            StoredValue::Array(vec![StoredValue::Int32(3), StoredValue::Int32(4)]),
+            StoredValue::Array(vec![StoredValue::Int32(5), StoredValue::Int32(6)]),
+        ])
+    );
+    assert_eq!(
+        eval_array_cat_function(
+            "array_cat",
+            vec![
+                StoredValue::Array(vec![
+                    StoredValue::Array(vec![StoredValue::Int32(3), StoredValue::Int32(4)]),
+                    StoredValue::Array(vec![StoredValue::Int32(5), StoredValue::Int32(6)]),
+                ]),
+                StoredValue::Array(vec![StoredValue::Int32(1), StoredValue::Int32(2)]),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Array(vec![
+            StoredValue::Array(vec![StoredValue::Int32(3), StoredValue::Int32(4)]),
+            StoredValue::Array(vec![StoredValue::Int32(5), StoredValue::Int32(6)]),
+            StoredValue::Array(vec![StoredValue::Int32(1), StoredValue::Int32(2)]),
+        ])
+    );
+    assert_eq!(
+        eval_array_cat_function(
+            "array_cat",
+            vec![
+                StoredValue::Array(vec![]),
+                StoredValue::Array(vec![
+                    StoredValue::Array(vec![StoredValue::Int32(1), StoredValue::Int32(2)]),
+                    StoredValue::Array(vec![StoredValue::Int32(3), StoredValue::Int32(4)]),
+                ]),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Array(vec![
+            StoredValue::Array(vec![StoredValue::Int32(1), StoredValue::Int32(2)]),
+            StoredValue::Array(vec![StoredValue::Int32(3), StoredValue::Int32(4)]),
+        ])
+    );
+    assert_eq!(
+        eval_array_cat_function(
+            "array_cat",
+            vec![
+                StoredValue::Array(vec![
+                    StoredValue::Array(vec![StoredValue::Int32(1), StoredValue::Int32(2)]),
+                    StoredValue::Array(vec![StoredValue::Int32(3), StoredValue::Int32(4)]),
+                ]),
+                StoredValue::Array(vec![
+                    StoredValue::Array(vec![
+                        StoredValue::Int32(5),
+                        StoredValue::Int32(6),
+                        StoredValue::Int32(7)
+                    ]),
+                    StoredValue::Array(vec![
+                        StoredValue::Int32(8),
+                        StoredValue::Int32(9),
+                        StoredValue::Int32(10)
+                    ]),
+                ]),
+            ],
+        )
+        .unwrap_err()
+        .to_string(),
+        "cannot concatenate incompatible arrays"
+    );
+    assert_eq!(
+        eval_array_position_function(
+            "array_position",
+            vec![
+                StoredValue::Array(vec![
+                    StoredValue::Array(vec![StoredValue::Int32(1), StoredValue::Int32(2)]),
+                    StoredValue::Array(vec![StoredValue::Int32(3), StoredValue::Int32(4)]),
+                ]),
+                StoredValue::Int32(1),
+            ],
+        )
+        .unwrap_err()
+        .to_string(),
+        "searching for elements in multidimensional arrays is not supported"
+    );
+    assert_eq!(
+        eval_array_remove_function(
+            "array_remove",
+            vec![
+                StoredValue::Array(vec![
+                    StoredValue::Array(vec![StoredValue::Int32(1), StoredValue::Int32(2)]),
+                    StoredValue::Array(vec![StoredValue::Int32(3), StoredValue::Int32(4)]),
+                ]),
+                StoredValue::Int32(1),
+            ],
+        )
+        .unwrap_err()
+        .to_string(),
+        "removing elements from multidimensional arrays is not supported"
+    );
+    assert_eq!(
+        eval_array_append_function(
+            "array_append",
+            vec![
+                StoredValue::Array(vec![
+                    StoredValue::Array(vec![StoredValue::Int32(1), StoredValue::Int32(2)]),
+                    StoredValue::Array(vec![StoredValue::Int32(3), StoredValue::Int32(4)]),
+                ]),
+                StoredValue::Int32(5),
+            ],
+        )
+        .unwrap_err()
+        .to_string(),
+        "argument must be empty or one-dimensional array"
+    );
+    assert_eq!(
+        eval_array_prepend_function(
+            "array_prepend",
+            vec![
+                StoredValue::Int32(5),
+                StoredValue::Array(vec![
+                    StoredValue::Array(vec![StoredValue::Int32(1), StoredValue::Int32(2)]),
+                    StoredValue::Array(vec![StoredValue::Int32(3), StoredValue::Int32(4)]),
+                ]),
+            ],
+        )
+        .unwrap_err()
+        .to_string(),
+        "argument must be empty or one-dimensional array"
+    );
+    assert_eq!(
         eval_array_position_function(
             "array_position",
             vec![
@@ -7057,23 +7295,45 @@ fn function_call_aliases_dispatch_to_existing_scalar_evaluators() {
 
 #[cfg(test)]
 #[test]
-fn lower_upper_reject_unicode_case_outputs_above_scalar_limit() {
+fn lower_upper_use_pg_simple_unicode_case_mapping() {
     let table = test_db9_table(&[]);
     let row = StoredRow { values: vec![] };
-    let expanding_lowercase = char::from_u32(0x0130).unwrap().to_string();
 
-    let err = eval_function_call(
-        &test_db9_func_call(
-            "lower",
-            vec![test_db9_text_const_expr(
-                &expanding_lowercase.repeat(MAX_STRING_OUTPUT_BYTES / 3 + 2),
-            )],
-        ),
-        &table,
-        &row,
-    )
-    .unwrap_err();
-    assert!(err.to_string().contains("requested length too large"));
+    assert_eq!(
+        eval_function_call(
+            &test_db9_func_call("lower", vec![test_db9_text_const_expr("\u{0130}\u{03A3}")],),
+            &table,
+            &row,
+        )
+        .unwrap(),
+        StoredValue::Text("i\u{03C3}".to_owned())
+    );
+    assert_eq!(
+        eval_function_call(
+            &test_db9_func_call(
+                "upper",
+                vec![test_db9_text_const_expr("\u{00DF}\u{FB03}\u{03C3}")],
+            ),
+            &table,
+            &row,
+        )
+        .unwrap(),
+        StoredValue::Text("\u{00DF}\u{FB03}\u{03A3}".to_owned())
+    );
+    assert_eq!(
+        eval_function_call(
+            &test_db9_func_call(
+                "initcap",
+                vec![test_db9_text_const_expr(
+                    "\u{0130}\u{00DF} \u{0149} \u{FB03} \u{03C3}\u{03A3}",
+                )],
+            ),
+            &table,
+            &row,
+        )
+        .unwrap(),
+        StoredValue::Text("\u{0130}\u{00DF} \u{0149} \u{FB03} \u{03A3}\u{03C3}".to_owned())
+    );
 }
 
 #[cfg(test)]
@@ -9950,6 +10210,18 @@ fn push_char_checked(out: &mut String, value: char) -> Result<()> {
     Ok(())
 }
 
+fn simple_unicode_lower_char(ch: char) -> char {
+    ch.to_lowercase().next().unwrap_or(ch)
+}
+
+fn simple_unicode_upper_char(ch: char) -> char {
+    let mut mapped = ch.to_uppercase();
+    match (mapped.next(), mapped.next()) {
+        (Some(single), None) => single,
+        _ => ch,
+    }
+}
+
 enum CaseMapping {
     Lower,
     Upper,
@@ -9959,16 +10231,8 @@ fn map_text_case_checked(text: &str, mapping: CaseMapping) -> Result<StoredValue
     let mut out = String::with_capacity(text.len());
     for ch in text.chars() {
         match mapping {
-            CaseMapping::Lower => {
-                for mapped in ch.to_lowercase() {
-                    push_char_checked(&mut out, mapped)?;
-                }
-            }
-            CaseMapping::Upper => {
-                for mapped in ch.to_uppercase() {
-                    push_char_checked(&mut out, mapped)?;
-                }
-            }
+            CaseMapping::Lower => push_char_checked(&mut out, simple_unicode_lower_char(ch))?,
+            CaseMapping::Upper => push_char_checked(&mut out, simple_unicode_upper_char(ch))?,
         }
     }
     Ok(StoredValue::Text(out))
