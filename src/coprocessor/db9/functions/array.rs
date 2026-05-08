@@ -489,9 +489,28 @@ pub(in super::super) fn eval_string_to_array_function(
     let parts = match delimiter {
         None => text
             .chars()
-            .map(|ch| StoredValue::Text(ch.to_string()))
+            .map(|ch| {
+                let part = ch.to_string();
+                if null_text
+                    .as_ref()
+                    .is_some_and(|null_text| &part == null_text)
+                {
+                    StoredValue::Null
+                } else {
+                    StoredValue::Text(part)
+                }
+            })
             .collect(),
-        Some(delimiter) if delimiter.is_empty() => vec![StoredValue::Text(text)],
+        Some(delimiter) if delimiter.is_empty() => {
+            if null_text
+                .as_ref()
+                .is_some_and(|null_text| &text == null_text)
+            {
+                vec![StoredValue::Null]
+            } else {
+                vec![StoredValue::Text(text)]
+            }
+        }
         Some(delimiter) => text
             .split(&delimiter)
             .map(|part| {

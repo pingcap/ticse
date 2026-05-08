@@ -1,11 +1,12 @@
 use super::super::*;
 
-pub(in super::super) fn get_or_compile_db9_regex(pattern: &str) -> Result<::regex::Regex> {
+pub(in super::super) fn get_or_compile_db9_regex(pattern: &str) -> Result<fancy_regex::Regex> {
     if let Some(re) = DB9_REGEX_CACHE.get(pattern) {
         return Ok(re.clone());
     }
 
-    let re = ::regex::Regex::new(pattern).map_err(|err| invalid_regular_expression_error(&err))?;
+    let re = fancy_regex::Regex::new(pattern)
+        .map_err(|err| invalid_fancy_regular_expression_error(&err))?;
     if DB9_REGEX_CACHE.len() >= MAX_DB9_REGEX_CACHE_SIZE {
         let key = {
             let mut iter = DB9_REGEX_CACHE.iter();
@@ -19,26 +20,30 @@ pub(in super::super) fn get_or_compile_db9_regex(pattern: &str) -> Result<::rege
     Ok(re)
 }
 
-fn summarize_regex_error(err: &regex::Error) -> String {
-    let text = err.to_string();
-    let last_line = text
-        .lines()
-        .rev()
-        .find(|line| !line.trim().is_empty())
-        .unwrap_or(text.as_str())
-        .trim();
-    match last_line.strip_prefix("error: ").unwrap_or(last_line) {
-        "unclosed group" => "parentheses () not balanced".to_owned(),
-        "unclosed character class" => "brackets [] not balanced".to_owned(),
-        other => other.to_owned(),
+fn summarize_fancy_regex_error(err: &fancy_regex::Error) -> String {
+    match err {
+        fancy_regex::Error::ParseError(_, parse_error) => match parse_error {
+            fancy_regex::ParseError::UnclosedOpenParen => "parentheses () not balanced".to_owned(),
+            fancy_regex::ParseError::InvalidClass => "brackets [] not balanced".to_owned(),
+            _ => err.to_string(),
+        },
+        other => other.to_string(),
     }
 }
 
-fn invalid_regular_expression_error(err: &regex::Error) -> Error {
+fn invalid_fancy_regular_expression_error(err: &fancy_regex::Error) -> Error {
     Error::Other(format!(
         "invalid regular expression: {}",
-        summarize_regex_error(err)
+        summarize_fancy_regex_error(err)
     ))
+}
+
+fn pg_regex_invalid_escape_sequence_error() -> Error {
+    Error::Other("invalid regular expression: invalid escape \\ sequence".to_owned())
+}
+
+fn pg_regex_invalid_embedded_option_error() -> Error {
+    Error::Other("invalid regular expression: invalid embedded option".to_owned())
 }
 
 fn invalid_regex_option_error(flag: char) -> Error {
@@ -106,7 +111,110 @@ fn build_pg_regex_inline_flags(
     inline_flags
 }
 
-fn translate_pg_regex_backspace_escapes(pattern: &str) -> String {
+fn pg_regex_has_pg_invalid_escape(pattern: &str) -> bool {
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut idx = 0usize;
+
+    while idx < chars.len() {
+        if chars[idx] != '\\' {
+            idx += 1;
+            continue;
+        }
+
+        let slash_start = idx;
+        while idx < chars.len() && chars[idx] == '\\' {
+            idx += 1;
+        }
+        let slash_count = idx - slash_start;
+        if slash_count % 2 == 0 || idx >= chars.len() {
+            continue;
+        }
+
+        match chars[idx] {
+            'p' | 'P' => return true,
+            'x' if matches!(chars.get(idx + 1), Some('{')) => return true,
+            _ => {}
+        }
+        idx += 1;
+    }
+
+    false
+}
+
+fn validate_pg_regex_embedded_options(pattern: &str) -> Result<()> {
+    const PG_INLINE_OPTION_FLAGS: &str = "bceimnpqstwx";
+
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut idx = 0usize;
+    let mut escaped = false;
+    let mut in_class = false;
+    let mut saw_prefix_options = false;
+
+    while idx < chars.len() {
+        let ch = chars[idx];
+        if escaped {
+            escaped = false;
+            idx += 1;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+            idx += 1;
+            continue;
+        }
+        if in_class {
+            if ch == ']' {
+                in_class = false;
+            }
+            idx += 1;
+            continue;
+        }
+        if ch == '[' {
+            in_class = true;
+            idx += 1;
+            continue;
+        }
+        if ch != '(' || !matches!(chars.get(idx + 1), Some('?')) {
+            idx += 1;
+            continue;
+        }
+
+        match chars.get(idx + 2).copied() {
+            Some(':') | Some('=') | Some('!') => {}
+            Some('<') if matches!(chars.get(idx + 3), Some('=') | Some('!')) => {}
+            Some('<') | Some('P') => return Err(pg_regex_invalid_embedded_option_error()),
+            Some(flag) if flag.is_ascii_alphabetic() || flag == '-' => {
+                let mut end = idx + 2;
+                while end < chars.len() && chars[end] != ')' && chars[end] != ':' {
+                    if !PG_INLINE_OPTION_FLAGS.contains(chars[end]) {
+                        return Err(pg_regex_invalid_embedded_option_error());
+                    }
+                    end += 1;
+                }
+                if matches!(chars.get(end), Some(':')) {
+                    return Err(pg_regex_invalid_embedded_option_error());
+                }
+                if matches!(chars.get(end), Some(')')) {
+                    if idx != 0 || saw_prefix_options {
+                        return Err(pg_regex_invalid_embedded_option_error());
+                    }
+                    saw_prefix_options = true;
+                }
+            }
+            _ => {}
+        }
+        idx += 1;
+    }
+
+    Ok(())
+}
+
+fn translate_pg_regex_escapes(pattern: &str) -> Result<String> {
+    if pg_regex_has_pg_invalid_escape(pattern) {
+        return Err(pg_regex_invalid_escape_sequence_error());
+    }
+    validate_pg_regex_embedded_options(pattern)?;
+
     let mut translated = String::with_capacity(pattern.len());
     let mut chars = pattern.chars().peekable();
 
@@ -138,7 +246,7 @@ fn translate_pg_regex_backspace_escapes(pattern: &str) -> String {
         }
     }
 
-    translated
+    Ok(translated)
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -184,11 +292,11 @@ fn parse_regexp_pattern_flags(
     Ok(parsed)
 }
 
-fn build_pg_regex_pattern(pattern: &str, flags: RegexpFlags) -> String {
+fn build_pg_regex_pattern(pattern: &str, flags: RegexpFlags) -> Result<String> {
     let pattern = if flags.literal_pattern {
         regex::escape(pattern)
     } else {
-        translate_pg_regex_backspace_escapes(pattern)
+        translate_pg_regex_escapes(pattern)?
     };
     let inline_flags = build_pg_regex_inline_flags(
         flags.case_insensitive,
@@ -196,18 +304,14 @@ fn build_pg_regex_pattern(pattern: &str, flags: RegexpFlags) -> String {
         flags.dot_matches_new_line,
         flags.ignore_whitespace,
     );
-    if inline_flags.is_empty() {
+    Ok(if inline_flags.is_empty() {
         pattern
     } else {
         format!("(?{inline_flags}){pattern}")
-    }
+    })
 }
 
-fn regex_pattern_has_rust_named_capture(pattern: &str) -> bool {
-    pattern.contains("(?P<") || pattern.contains("(?<") || pattern.contains("(?'")
-}
-
-fn expand_pg_regexp_replacement(replacement: &str, captures: &regex::Captures<'_>) -> String {
+fn expand_pg_regexp_replacement(replacement: &str, captures: &fancy_regex::Captures<'_>) -> String {
     let mut expanded = String::with_capacity(replacement.len());
     let mut chars = replacement.chars().peekable();
 
@@ -236,13 +340,16 @@ fn expand_pg_regexp_replacement(replacement: &str, captures: &regex::Captures<'_
 }
 
 fn apply_pg_regexp_replace(
-    regex: &regex::Regex,
+    regex: &fancy_regex::Regex,
     source: &str,
     replacement: &str,
     global: bool,
 ) -> Result<String> {
     if !global {
-        if let Some(captures) = regex.captures(source) {
+        if let Some(captures) = regex
+            .captures(source)
+            .map_err(|err| invalid_fancy_regular_expression_error(&err))?
+        {
             if let Some(matched) = captures.get(0) {
                 let mut out = String::new();
                 append_checked(&mut out, &source[..matched.start()])?;
@@ -261,6 +368,7 @@ fn apply_pg_regexp_replace(
     let mut out = String::new();
     let mut last_end = 0;
     for captures in regex.captures_iter(source) {
+        let captures = captures.map_err(|err| invalid_fancy_regular_expression_error(&err))?;
         let Some(matched) = captures.get(0) else {
             continue;
         };
@@ -294,14 +402,9 @@ fn build_db9_regex(
     flags: &str,
     reject_global: bool,
     function_name: &str,
-) -> Result<(::regex::Regex, RegexpFlags)> {
+) -> Result<(fancy_regex::Regex, RegexpFlags)> {
     let parsed_flags = parse_regexp_pattern_flags(flags, function_name, reject_global)?;
-    if !parsed_flags.literal_pattern && regex_pattern_has_rust_named_capture(&pattern) {
-        return Err(Error::Other(
-            "invalid regular expression: invalid embedded option".to_owned(),
-        ));
-    }
-    let pattern = build_pg_regex_pattern(&pattern, parsed_flags);
+    let pattern = build_pg_regex_pattern(&pattern, parsed_flags)?;
     get_or_compile_db9_regex(&pattern).map(|regex| (regex, parsed_flags))
 }
 
@@ -337,7 +440,9 @@ pub(in super::super) fn eval_regex_predicate_function(
     };
     let flags = if case_insensitive { "i" } else { "" };
     let (regex, _) = build_db9_regex(pattern, flags, true, function_name)?;
-    let matched = regex.is_match(&source);
+    let matched = regex
+        .is_match(&source)
+        .map_err(|err| invalid_fancy_regular_expression_error(&err))?;
     Ok(StoredValue::Boolean(if negate {
         !matched
     } else {
@@ -406,7 +511,10 @@ pub(in super::super) fn eval_regexp_matches_function(
         None => String::new(),
     };
     let (regex, _) = build_db9_regex(pattern, &flags, true, function_name)?;
-    let Some(captures) = regex.captures(&source) else {
+    let Some(captures) = regex
+        .captures(&source)
+        .map_err(|err| invalid_fancy_regular_expression_error(&err))?
+    else {
         return Ok(StoredValue::Null);
     };
 
@@ -457,16 +565,31 @@ pub(in super::super) fn eval_regexp_split_to_array_function(
         None => String::new(),
     };
     let (regex, _) = build_db9_regex(pattern, &flags, true, function_name)?;
-    let mut parts: Vec<String> = regex.split(&source).map(|part| part.to_owned()).collect();
+    let mut parts: Vec<String> = regex
+        .split(&source)
+        .map(|part| {
+            part.map(|value| value.to_owned())
+                .map_err(|err| invalid_fancy_regular_expression_error(&err))
+        })
+        .collect::<Result<Vec<_>>>()?;
 
     // PostgreSQL suppresses boundary empties from zero-width matches at the
     // start/end of the input while preserving interior zero-width splits.
-    if matches!(regex.find(&source), Some(m) if m.start() == 0 && m.end() == 0)
-        && matches!(parts.first(), Some(s) if s.is_empty())
+    if matches!(
+        regex
+            .find(&source)
+            .map_err(|err| invalid_fancy_regular_expression_error(&err))?,
+        Some(m) if m.start() == 0 && m.end() == 0
+    ) && matches!(parts.first(), Some(s) if s.is_empty())
     {
         parts.remove(0);
     }
-    if matches!(regex.find_iter(&source).last(), Some(m) if m.start() == source.len() && m.end() == source.len())
+    let last_match = regex
+        .find_iter(&source)
+        .last()
+        .transpose()
+        .map_err(|err| invalid_fancy_regular_expression_error(&err))?;
+    if matches!(last_match, Some(m) if m.start() == source.len() && m.end() == source.len())
         && matches!(parts.last(), Some(s) if s.is_empty())
     {
         parts.pop();
@@ -692,6 +815,74 @@ mod tests {
             .unwrap(),
             StoredValue::Boolean(true)
         );
+    }
+
+    #[test]
+    fn regex_predicates_support_pg_lookaround_and_backrefs() {
+        assert_eq!(
+            eval_regex_predicate_function(
+                "__db9_regex_match",
+                vec![
+                    StoredValue::Text("ab".to_owned()),
+                    StoredValue::Text("a(?=b)".to_owned()),
+                ],
+                false,
+                false,
+            )
+            .unwrap(),
+            StoredValue::Boolean(true)
+        );
+        assert_eq!(
+            eval_regex_predicate_function(
+                "__db9_regex_match",
+                vec![
+                    StoredValue::Text("aa".to_owned()),
+                    StoredValue::Text(r"(.)\1".to_owned()),
+                ],
+                false,
+                false,
+            )
+            .unwrap(),
+            StoredValue::Boolean(true)
+        );
+    }
+
+    #[test]
+    fn regexp_functions_reject_pg_invalid_rust_regex_syntax() {
+        for (pattern, expected) in [
+            (
+                r"(?i:a)",
+                "invalid regular expression: invalid embedded option",
+            ),
+            (
+                r"(?U)a+",
+                "invalid regular expression: invalid embedded option",
+            ),
+            (
+                r"\p{L}",
+                "invalid regular expression: invalid escape \\ sequence",
+            ),
+            (
+                r"\x{41}",
+                "invalid regular expression: invalid escape \\ sequence",
+            ),
+            (
+                r"(?P<x>a)",
+                "invalid regular expression: invalid embedded option",
+            ),
+        ] {
+            let err = eval_regex_predicate_function(
+                "__db9_regex_match",
+                vec![
+                    StoredValue::Text("A".to_owned()),
+                    StoredValue::Text(pattern.to_owned()),
+                ],
+                false,
+                false,
+            )
+            .unwrap_err();
+            assert_eq!(err.to_string(), expected);
+        }
     }
 
     #[test]

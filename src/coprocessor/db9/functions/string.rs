@@ -763,9 +763,7 @@ pub(in super::super) fn db9_like_match_impl(
             let (pattern_ch, pattern_next) =
                 next_char_at(pattern, pattern_idx).expect("pattern_idx < len");
 
-            if escape_char
-                .is_some_and(|escape| db9_like_char_eq(pattern_ch, escape, case_insensitive))
-            {
+            if escape_char.is_some_and(|escape| pattern_ch == escape) {
                 let Some((literal, pattern_after)) = next_char_at(pattern, pattern_next) else {
                     return Err(Error::Other(
                         "LIKE pattern must not end with escape character".to_owned(),
@@ -823,8 +821,7 @@ pub(in super::super) fn db9_like_match_impl(
 
     while pattern_idx < pattern.len() {
         let (pattern_ch, pattern_next) = next_char_at(pattern, pattern_idx).expect("pattern_idx");
-        if escape_char.is_some_and(|escape| db9_like_char_eq(pattern_ch, escape, case_insensitive))
-        {
+        if escape_char.is_some_and(|escape| pattern_ch == escape) {
             return Ok(false);
         }
         if pattern_ch == '%' {
@@ -1829,6 +1826,24 @@ mod tests {
             )
             .unwrap(),
             StoredValue::Boolean(false)
+        );
+    }
+
+    #[test]
+    fn test_pg18_ilike_escape_character_is_case_sensitive() {
+        assert_eq!(
+            eval_like_function(
+                "__db9_ilike",
+                vec![
+                    StoredValue::Text("xyz".into()),
+                    StoredValue::Text("x%".into()),
+                    StoredValue::Text("X".into()),
+                ],
+                true,
+                false,
+            )
+            .unwrap(),
+            StoredValue::Boolean(true)
         );
     }
 

@@ -134,6 +134,7 @@ raftstore = { workspace = true }
 rand = "0.8.3"
 recovery = { workspace = true }
 regex = { workspace = true }
+fancy-regex = "0.18.0"
 resource_control = { workspace = true }
 resource_metering = { workspace = true }
 rev_lines = { workspace = true }
