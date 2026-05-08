@@ -69,4 +69,10 @@ lazy_static! {
         exponential_buckets(0.00001, 2.0, 26).unwrap()
     )
     .unwrap();
+    pub static ref HALF_SPLIT_BUCKET_COUNT: Histogram = register_histogram!(
+        "rfstore_half_split_bucket_count",
+        "Bucketed histogram of half split checker internal bucket count",
+        exponential_buckets(1.0, 2.0, 17).unwrap()
+    )
+    .unwrap();
 }

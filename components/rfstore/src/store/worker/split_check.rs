@@ -1086,6 +1086,8 @@ impl<'a> SplitCheckerHost<'a> {
     pub fn split_keys(&mut self) -> Vec<Vec<u8>> {
         // Prefer half-split keys (midpoint) for load-based splits.
         if let Some(c) = &mut self.half_checker {
+            let bucket_count = c.buckets.len();
+            HALF_SPLIT_BUCKET_COUNT.observe(bucket_count as f64);
             let keys = c.split_keys();
             if !keys.is_empty() {
                 return keys;
