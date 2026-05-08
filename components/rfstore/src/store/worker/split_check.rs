@@ -527,17 +527,28 @@ impl Runner {
         };
 
         let is_key_range = start_key.is_some() && end_key.is_some();
-        // kvengine stores raw user keys (no 'z' prefix, no memcomparable encoding).
-        // The hottest_key_range keys come from coprocessor request ranges, which are
-        // raw user keys — the same format kvengine uses. No conversion needed, unlike
-        // TiKV which must apply Key::from_raw().as_encoded() + data_key() for RocksDB.
+        // Key ranges arriving via HalfSplitRegion are always encoded
+        // (Key::from_raw(k).into_encoded()), both from storage read resource tags
+        // and from coprocessor request ranges.  kvengine stores raw user keys, so
+        // decode before scanning.  Decoding should never fail for well-formed input;
+        // on error warn and fall back to the region boundary.
         let start_key = if is_key_range {
-            start_key.unwrap()
+            let k = start_key.unwrap();
+            Key::from_encoded_slice(&k).to_raw().unwrap_or_else(|e| {
+                warn!("split check: failed to decode start key, using region start";
+                    "region_id" => region_id, "err" => %e);
+                raw_start_key(region)
+            })
         } else {
             raw_start_key(region)
         };
         let end_key = if is_key_range {
-            end_key.unwrap()
+            let k = end_key.unwrap();
+            Key::from_encoded_slice(&k).to_raw().unwrap_or_else(|e| {
+                warn!("split check: failed to decode end key, using region end";
+                    "region_id" => region_id, "err" => %e);
+                raw_end_key(region)
+            })
         } else {
             raw_end_key(region)
         };
@@ -563,7 +574,7 @@ impl Runner {
             return;
         }
 
-        let split_keys = match host.policy() {
+        let (split_keys, scan_keys, scan_size, bucket_count) = match host.policy() {
             CheckPolicy::Scan => match self.scan_split_keys(
                 &mut host,
                 &snap,
@@ -573,7 +584,7 @@ impl Runner {
                 &end_key,
                 bucket_ranges,
             ) {
-                Ok(keys) => keys,
+                Ok(result) => result,
                 Err(e) => {
                     error!("failed to scan split key";
                         "err" => %e,
@@ -597,7 +608,7 @@ impl Runner {
                     &end_key,
                     bucket_ranges,
                 ) {
-                    Ok(keys) => keys,
+                    Ok(result) => result,
                     Err(e) => {
                         error!("failed to scan split key";
                             "err" => %e,
@@ -610,7 +621,7 @@ impl Runner {
                     }
                 }
             }
-            CheckPolicy::Usekey => vec![], // Handled by pd worker directly.
+            CheckPolicy::Usekey => (vec![], 0u64, 0u64, 0usize), // Handled by pd worker directly.
         };
 
         if !split_keys.is_empty() {
@@ -631,15 +642,29 @@ impl Runner {
             );
             CHECK_SPLIT_COUNTER.success.inc();
         } else {
-            debug!(
-                "no need to send, split key not found";
-                "region_id" => region_id,
-                "start_key" => log_wrappers::Value::key(&start_key),
-                "end_key" => log_wrappers::Value::key(&end_key),
-                "reason" => ?reason,
-                "policy" => ?policy,
-            );
-
+            if is_key_range {
+                info!(
+                    "split key not found for key-range load split";
+                    "region_id" => region_id,
+                    "reason" => ?reason,
+                    "policy" => ?policy,
+                    "is_key_range" => is_key_range,
+                    "start_key" => log_wrappers::Value::key(&start_key),
+                    "end_key" => log_wrappers::Value::key(&end_key),
+                    "scanned_keys" => scan_keys,
+                    "scanned_size" => scan_size,
+                    "bucket_count" => bucket_count,
+                );
+            } else {
+                debug!(
+                    "no need to send, split key not found";
+                    "region_id" => region_id,
+                    "start_key" => log_wrappers::Value::key(&start_key),
+                    "end_key" => log_wrappers::Value::key(&end_key),
+                    "reason" => ?reason,
+                    "policy" => ?policy,
+                );
+            }
             CHECK_SPLIT_COUNTER.ignore.inc();
         }
     }
@@ -657,7 +682,7 @@ impl Runner {
         start_key: &[u8],
         end_key: &[u8],
         bucket_ranges: Option<Vec<BucketRange>>,
-    ) -> Result<Vec<Vec<u8>>, String> {
+    ) -> Result<(Vec<Vec<u8>>, u64, u64, usize), String> {
         let _timer = CHECK_SPLIT_HISTOGRAM.start_coarse_timer();
         let mut buckets = Vec::new();
         let mut bucket = Bucket::default();
@@ -684,7 +709,7 @@ impl Runner {
         while let Some(e) = iter.next() {
             if skip_on_kv && skip_check_bucket {
                 split_keys = host.split_keys();
-                return Ok(split_keys);
+                return Ok((split_keys, keys, size, buckets.len()));
             }
             if !skip_on_kv && host.on_kv(region, &e) {
                 skip_on_kv = true;
@@ -752,7 +777,7 @@ impl Runner {
         // if we scan the whole range, we can update approximate size and keys with
         // accurate value.
         if is_key_range {
-            return Ok(split_keys);
+            return Ok((split_keys, keys, size, buckets.len()));
         }
         info!(
             "update approximate size and keys with accurate value";
@@ -785,7 +810,7 @@ impl Runner {
             },
         );
 
-        Ok(split_keys)
+        Ok((split_keys, keys, size, buckets.len()))
     }
 
     fn change_cfg(&mut self, change: ConfigChange) {
@@ -1563,10 +1588,10 @@ mod integration_tests {
             engine.write(&mut wb, &[]);
         }
 
-        // Pass raw user keys — the same format the split controller produces from
-        // coprocessor request ranges, and the same format kvengine stores.
-        let start_key = b"0000".to_vec();
-        let end_key = b"0010".to_vec();
+        // Pass encoded keys — the same format the split controller produces from
+        // storage resource tags (Key::from_raw(k).into_encoded()).
+        let start_key = Key::from_raw(b"0000").into_encoded();
+        let end_key = Key::from_raw(b"0010").into_encoded();
         runner.run(Task::split_check_key_range(
             region.clone(),
             Some(start_key),

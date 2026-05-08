@@ -1948,11 +1948,6 @@ impl PdRunner {
     fn handle_auto_split(&self, split_infos: Vec<SplitInfo>) {
         let pd_client = self.pd_client.clone();
         let router = self.router.clone();
-        let scheduler = self.scheduler.clone();
-        let remote = self.remote.clone();
-        let split_validator = self.split_validator.clone();
-        let kv = self.kv.clone();
-        let store_id = self.store_id;
 
         let f = async move {
             for split_info in split_infos {
@@ -1961,22 +1956,19 @@ impl PdRunner {
                     continue;
                 };
                 if let Some(split_key) = split_info.split_key {
-                    Self::handle_ask_batch_split(
-                        PeerTag::new(store_id, RegionIdVer::from_region(&region)),
-                        router.clone(),
-                        scheduler.clone(),
-                        pd_client.clone(),
-                        split_validator.clone(),
-                        region,
-                        vec![split_key],
-                        split_info.peer,
-                        true,
-                        Callback::None,
-                        String::from("auto_split"),
-                        pdpb::SplitReason::Load,
-                        remote.clone(),
-                        kv.clone(),
-                    );
+                    // Route through the peer-side SplitRegion path so that
+                    // validate_split_region runs its full set of guards
+                    // (leader/epoch, initial_flushed, has_txn_file_locks) before
+                    // asking PD to split.  Calling handle_ask_batch_split directly
+                    // would bypass those checks.
+                    let region_id = region.get_id();
+                    let msg = CasualMessage::SplitRegion {
+                        region_epoch: region.get_region_epoch().clone(),
+                        split_keys: vec![split_key],
+                        callback: Callback::None,
+                        source: "split_checker_by_load".into(),
+                    };
+                    router.send(region_id, PeerMsg::CasualMessage(msg));
                 } else if split_info.start_key.is_some() && split_info.end_key.is_some() {
                     let region_id = region.get_id();
                     let msg = CasualMessage::HalfSplitRegion {

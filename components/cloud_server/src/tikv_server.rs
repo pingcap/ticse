@@ -1110,8 +1110,10 @@ impl TikvServer {
             Box::new(server.transport())
         };
         let transport_idle = Box::new(server.transport_idle());
+        let mut split_config = self.config.split.clone();
+        split_config.optimize_for(self.config.coprocessor.region_split_size);
         let split_config_manager =
-            SplitConfigManager::new(Arc::new(VersionTrack::new(self.config.split.clone())));
+            SplitConfigManager::new(Arc::new(VersionTrack::new(split_config)));
         cfg_controller.register(
             tikv::config::Module::Split,
             Box::new(split_config_manager.clone()),

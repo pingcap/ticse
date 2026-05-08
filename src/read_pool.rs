@@ -638,10 +638,7 @@ impl ReadPoolConfigRunner {
     }
 
     fn adjust_pool_size(&mut self) {
-        if !(self.auto_adjust && self.support_auto_adjust())
-            || (self.cur_thread_count == self.max_thread_count
-                && self.core_thread_count == self.max_thread_count)
-        {
+        if !(self.auto_adjust && self.support_auto_adjust()) {
             return;
         }
 
@@ -655,6 +652,14 @@ impl ReadPoolConfigRunner {
             }
         };
         let cpu_quota = SysQuota::cpu_cores_quota();
+        // When cpu_threshold > 0, cap the scale-out to that fraction of total CPU
+        // cores instead of the full quota. Matches upstream TiKV's use of
+        // cpu_threshold as a process-level CPU ceiling for the read pool.
+        let target_cpu_cores = if self.cpu_threshold > 0.0 {
+            self.cpu_threshold * cpu_quota
+        } else {
+            cpu_quota
+        };
 
         // scale out the thread pool size by 1 iff:
         // - current thread count is small than the maximum thread count
@@ -667,7 +672,7 @@ impl ReadPoolConfigRunner {
         // - the running tasks in the scheduling queue is under the threshold
         let new_thread_count = if self.cur_thread_count < self.max_thread_count
             && process_cpu * (self.cur_thread_count as f64 + 1.0) / (self.cur_thread_count as f64)
-                < cpu_quota
+                < target_cpu_cores
             && read_pool_cpu > self.cur_thread_count as f64 * READ_POOL_THREAD_HIGH_THRESHOLD
             && running_tasks > self.cur_thread_count as i64 * RUNNING_TASKS_PER_THREAD_THRESHOLD
         {
