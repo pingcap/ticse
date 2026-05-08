@@ -237,7 +237,7 @@ fn checked_float_power(base: f64, exponent: f64) -> Result<f64> {
             "zero raised to a negative power is undefined",
         ));
     }
-    if base.is_finite() && exponent.is_finite() && base < 0.0 && exponent.fract() != 0.0 {
+    if !base.is_nan() && exponent.is_finite() && base < 0.0 && exponent.fract() != 0.0 {
         return Err(invalid_argument_for_power_function(
             "a negative number raised to a non-integer power yields a complex result",
         ));

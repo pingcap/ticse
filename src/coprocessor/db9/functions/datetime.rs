@@ -40,6 +40,7 @@ pub(in super::super) fn eval_date_part_function(
         StoredValue::Null => return Ok(StoredValue::Null),
         _ => return Ok(StoredValue::Null),
     };
+    let return_numeric = function_name.eq_ignore_ascii_case("extract");
     let out = match iter.next().unwrap() {
         StoredValue::Timestamp(timestamp) => {
             let dt = Utc
@@ -48,17 +49,20 @@ pub(in super::super) fn eval_date_part_function(
                 .ok_or_else(|| Error::Other("invalid DB9 timestamp value".to_owned()))?;
 
             match field.as_str() {
-                "YEAR" => dt.year() as f64,
-                "MONTH" => dt.month() as f64,
-                "DAY" => dt.day() as f64,
-                "HOUR" => dt.hour() as f64,
-                "MINUTE" => dt.minute() as f64,
-                "SECOND" => dt.second() as f64 + f64::from(dt.timestamp_subsec_millis()) / 1000.0,
-                "DOW" => dt.weekday().num_days_from_sunday() as f64,
-                "DOY" => dt.ordinal() as f64,
-                "WEEK" => dt.iso_week().week() as f64,
-                "QUARTER" => ((dt.month() - 1) / 3 + 1) as f64,
-                "EPOCH" => timestamp as f64 / 1000.0,
+                "YEAR" => DatePartResult::Integer(sql_year_from_chrono_year(dt.year())),
+                "MONTH" => DatePartResult::Integer(i64::from(dt.month())),
+                "DAY" => DatePartResult::Integer(i64::from(dt.day())),
+                "HOUR" => DatePartResult::Integer(i64::from(dt.hour())),
+                "MINUTE" => DatePartResult::Integer(i64::from(dt.minute())),
+                "SECOND" => DatePartResult::Micros(
+                    i128::from(dt.second()) * 1_000_000
+                        + i128::from(dt.timestamp_subsec_millis()) * 1000,
+                ),
+                "DOW" => DatePartResult::Integer(i64::from(dt.weekday().num_days_from_sunday())),
+                "DOY" => DatePartResult::Integer(i64::from(dt.ordinal())),
+                "WEEK" => DatePartResult::Integer(i64::from(dt.iso_week().week())),
+                "QUARTER" => DatePartResult::Integer(i64::from((dt.month() - 1) / 3 + 1)),
+                "EPOCH" => DatePartResult::Micros(i128::from(timestamp) * 1000),
                 _ => {
                     return Err(Error::Other(format!(
                         "DB9 function '{}' does not support field '{}'",
@@ -68,13 +72,97 @@ pub(in super::super) fn eval_date_part_function(
             }
         }
         StoredValue::Interval(interval) => {
-            extract_interval_date_part(function_name, &field, &interval)?
+            interval_date_part_result(function_name, &field, &interval)?
         }
         StoredValue::Null => return Ok(StoredValue::Null),
         _ => return Ok(StoredValue::Null),
     };
 
-    Ok(StoredValue::Float64(out))
+    if return_numeric {
+        out.to_numeric().map(StoredValue::Numeric)
+    } else {
+        Ok(StoredValue::Float64(out.to_float()))
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum DatePartResult {
+    Integer(i64),
+    Micros(i128),
+}
+
+impl DatePartResult {
+    fn to_float(self) -> f64 {
+        match self {
+            DatePartResult::Integer(value) => value as f64,
+            DatePartResult::Micros(value) => value as f64 / 1_000_000.0,
+        }
+    }
+
+    fn to_numeric(self) -> Result<StoredDecimal> {
+        match self {
+            DatePartResult::Integer(value) => parse_stored_decimal(&value.to_string()),
+            DatePartResult::Micros(value) => decimal_micros_to_stored_decimal(value),
+        }
+    }
+}
+
+fn sql_year_from_chrono_year(year: i32) -> i64 {
+    if year > 0 {
+        i64::from(year)
+    } else {
+        i64::from(year) - 1
+    }
+}
+
+fn decimal_micros_to_stored_decimal(micros: i128) -> Result<StoredDecimal> {
+    let negative = micros < 0;
+    let abs = micros.abs();
+    let whole = abs / 1_000_000;
+    let frac = abs % 1_000_000;
+    let sign = if negative { "-" } else { "" };
+    parse_stored_decimal(&format!("{sign}{whole}.{frac:06}"))
+}
+
+fn interval_date_part_result(
+    function_name: &str,
+    field: &str,
+    interval: &StoredIntervalValue,
+) -> Result<DatePartResult> {
+    const MILLIS_PER_MINUTE: i64 = 60 * 1000;
+    const MILLIS_PER_HOUR: i64 = 60 * MILLIS_PER_MINUTE;
+    const MILLIS_PER_DAY: i64 = 24 * MILLIS_PER_HOUR;
+
+    let days = interval.millis / MILLIS_PER_DAY;
+    let remaining_after_days = interval.millis % MILLIS_PER_DAY;
+    let hours = remaining_after_days / MILLIS_PER_HOUR;
+    let remaining_after_hours = remaining_after_days % MILLIS_PER_HOUR;
+    let minutes = remaining_after_hours / MILLIS_PER_MINUTE;
+    let remaining_after_minutes = remaining_after_hours % MILLIS_PER_MINUTE;
+
+    match field {
+        "YEAR" => Ok(DatePartResult::Integer(i64::from(interval.months / 12))),
+        "MONTH" => Ok(DatePartResult::Integer(i64::from(interval.months % 12))),
+        "DAY" => Ok(DatePartResult::Integer(days)),
+        "HOUR" => Ok(DatePartResult::Integer(hours)),
+        "MINUTE" => Ok(DatePartResult::Integer(minutes)),
+        "SECOND" => Ok(DatePartResult::Micros(
+            i128::from(remaining_after_minutes) * 1000,
+        )),
+        "EPOCH" => {
+            let years = interval.months / 12;
+            let months = interval.months % 12;
+            let symbolic_micros = i128::from(years) * 31_557_600_000_000_i128
+                + i128::from(months) * 2_592_000_000_000_i128;
+            Ok(DatePartResult::Micros(
+                symbolic_micros + i128::from(interval.millis) * 1000,
+            ))
+        }
+        _ => Err(Error::Other(format!(
+            "DB9 function '{}' does not support field '{}'",
+            function_name, field
+        ))),
+    }
 }
 
 pub(in super::super) fn eval_date_function(
