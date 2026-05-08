@@ -3018,6 +3018,18 @@ fn test_db9_float64_const_expr(value: f64) -> Db9Expr {
 }
 
 #[cfg(test)]
+fn test_db9_null_const_expr(kind: Db9TypeKind) -> Db9Expr {
+    let mut expr = Db9Expr::default();
+    expr.set_return_type(test_db9_type(kind));
+    let mut constant = kvproto::db9_coprocessor::Db9ConstantExpr::default();
+    let mut wire = Db9Value::default();
+    wire.set_null_value(Db9Null::default());
+    constant.set_value(wire);
+    expr.set_constant(constant);
+    expr
+}
+
+#[cfg(test)]
 fn test_db9_numeric_const_expr(value: &str) -> Db9Expr {
     let mut expr = Db9Expr::default();
     expr.set_return_type(test_db9_type(Db9TypeKind::Db9TypeKindNumeric));
@@ -8428,6 +8440,97 @@ fn special_forms_short_circuit_guarded_domain_errors() {
         "cannot take square root of a negative number"
     );
 
+    let between_false = test_db9_func_call(
+        "__db9_between",
+        vec![
+            test_db9_int32_const_expr(1),
+            test_db9_int32_const_expr(10),
+            test_db9_func_expr(
+                "sqrt",
+                Db9TypeKind::Db9TypeKindFloat64,
+                vec![test_db9_float64_const_expr(-1.0)],
+            ),
+        ],
+    );
+    assert_eq!(
+        eval_function_call(&between_false, &table, &row).unwrap(),
+        StoredValue::Boolean(false)
+    );
+
+    let not_between_true = test_db9_func_call(
+        "__db9_not_between",
+        vec![
+            test_db9_int32_const_expr(1),
+            test_db9_int32_const_expr(10),
+            test_db9_func_expr(
+                "sqrt",
+                Db9TypeKind::Db9TypeKindFloat64,
+                vec![test_db9_float64_const_expr(-1.0)],
+            ),
+        ],
+    );
+    assert_eq!(
+        eval_function_call(&not_between_true, &table, &row).unwrap(),
+        StoredValue::Boolean(true)
+    );
+
+    let between_high_error = test_db9_func_call(
+        "__db9_between",
+        vec![
+            test_db9_int32_const_expr(20),
+            test_db9_int32_const_expr(10),
+            test_db9_func_expr(
+                "sqrt",
+                Db9TypeKind::Db9TypeKindFloat64,
+                vec![test_db9_float64_const_expr(-1.0)],
+            ),
+        ],
+    );
+    assert_eq!(
+        eval_function_call(&between_high_error, &table, &row)
+            .unwrap_err()
+            .to_string(),
+        "cannot take square root of a negative number"
+    );
+
+    let null_low_high_error = test_db9_func_call(
+        "__db9_between",
+        vec![
+            test_db9_int32_const_expr(1),
+            test_db9_null_const_expr(Db9TypeKind::Db9TypeKindInt32),
+            test_db9_func_expr(
+                "sqrt",
+                Db9TypeKind::Db9TypeKindFloat64,
+                vec![test_db9_float64_const_expr(-1.0)],
+            ),
+        ],
+    );
+    assert_eq!(
+        eval_function_call(&null_low_high_error, &table, &row)
+            .unwrap_err()
+            .to_string(),
+        "cannot take square root of a negative number"
+    );
+
+    let null_value_high_error = test_db9_func_call(
+        "__db9_between",
+        vec![
+            test_db9_null_const_expr(Db9TypeKind::Db9TypeKindInt32),
+            test_db9_int32_const_expr(10),
+            test_db9_func_expr(
+                "sqrt",
+                Db9TypeKind::Db9TypeKindFloat64,
+                vec![test_db9_float64_const_expr(-1.0)],
+            ),
+        ],
+    );
+    assert_eq!(
+        eval_function_call(&null_value_high_error, &table, &row)
+            .unwrap_err()
+            .to_string(),
+        "cannot take square root of a negative number"
+    );
+
     let float_table = test_db9_table(&[Db9TypeKind::Db9TypeKindFloat64]);
     let negative_float_row = StoredRow {
         values: vec![StoredValue::Float64(-1.0)],
@@ -9339,6 +9442,55 @@ fn eval_cast_expr(
     }
 }
 
+fn eval_between_function_call(
+    function_name: &str,
+    func_call: &Db9FuncCallExpr,
+    table: &Db9TableInfo,
+    row: &StoredRow,
+    negated: bool,
+) -> Result<StoredValue> {
+    let args = func_call.get_args();
+    if args.len() != 3 {
+        return Err(Error::Other(format!(
+            "DB9 function '{}' expects 3 args, got {}",
+            function_name,
+            args.len()
+        )));
+    }
+
+    let value = eval_expr(&args[0], table, row)?;
+    let low = eval_expr(&args[1], table, row)?;
+    let ge_low = match compare_values(&value, &low)? {
+        Some(Ordering::Greater | Ordering::Equal) => Some(true),
+        Some(Ordering::Less) => Some(false),
+        None => None,
+    };
+
+    // PostgreSQL lowers BETWEEN to left-to-right boolean comparisons, so the
+    // upper bound is skipped once the lower comparison already determines the
+    // result.
+    if matches!(ge_low, Some(false)) {
+        return Ok(StoredValue::Boolean(negated));
+    }
+
+    let high = eval_expr(&args[2], table, row)?;
+    let le_high = match compare_values(&value, &high)? {
+        Some(Ordering::Less | Ordering::Equal) => Some(true),
+        Some(Ordering::Greater) => Some(false),
+        None => None,
+    };
+    let result = match (ge_low, le_high) {
+        (_, Some(false)) => Some(false),
+        (Some(true), Some(true)) => Some(true),
+        _ => None,
+    };
+
+    match result {
+        Some(result) => Ok(StoredValue::Boolean(if negated { !result } else { result })),
+        None => Ok(StoredValue::Null),
+    }
+}
+
 fn eval_function_call(
     func_call: &Db9FuncCallExpr,
     table: &Db9TableInfo,
@@ -9355,6 +9507,13 @@ fn eval_function_call(
             }
         }
         return Ok(StoredValue::Null);
+    }
+
+    if function_name == "__db9_between" {
+        return eval_between_function_call(&function_name, func_call, table, row, false);
+    }
+    if function_name == "__db9_not_between" {
+        return eval_between_function_call(&function_name, func_call, table, row, true);
     }
 
     let args = func_call
