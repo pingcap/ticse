@@ -77,7 +77,7 @@ const DB9_JSONB_BINARY_MAGIC: &[u8] = b"\0db9jb1";
 const DB9_JSONB_TEXT_MAGIC: &[u8] = b"\0db9jb2";
 const MAX_DB9_REGEX_CACHE_SIZE: usize = 256;
 
-static DB9_REGEX_CACHE: std::sync::LazyLock<dashmap::DashMap<String, regex::Regex>> =
+static DB9_REGEX_CACHE: std::sync::LazyLock<dashmap::DashMap<String, fancy_regex::Regex>> =
     std::sync::LazyLock::new(dashmap::DashMap::new);
 
 fn validate_codec_version(codec_version: u32) -> Result<()> {
@@ -598,30 +598,6 @@ fn db9_function_signature_supported_by_surface(
                 && db9_primitive_numeric_type_supported(args[2].get_return_type())
                 && return_type.get_kind() == Db9TypeKind::Db9TypeKindTime
         }
-        "make_timestamp" => {
-            args.len() == 6
-                && args[..5]
-                    .iter()
-                    .all(|arg| arg.get_return_type().get_kind() == Db9TypeKind::Db9TypeKindInt32)
-                && db9_primitive_numeric_type_supported(args[5].get_return_type())
-                && return_type.get_kind() == Db9TypeKind::Db9TypeKindTimestamp
-        }
-        "make_interval" => {
-            args.len() <= 7
-                && args
-                    .iter()
-                    .take(6)
-                    .all(|arg| arg.get_return_type().get_kind() == Db9TypeKind::Db9TypeKindInt32)
-                && args
-                    .get(6)
-                    .is_none_or(|arg| db9_primitive_numeric_type_supported(arg.get_return_type()))
-                && return_type.get_kind() == Db9TypeKind::Db9TypeKindInterval
-        }
-        "to_timestamp" => {
-            args.len() == 1
-                && db9_primitive_numeric_type_supported(args[0].get_return_type())
-                && return_type.get_kind() == Db9TypeKind::Db9TypeKindTimestamptz
-        }
         "__db9_like" | "__db9_ilike" | "__db9_not_like" | "__db9_not_ilike" => {
             (2..=3).contains(&args.len())
                 && db9_text_like_type_supported(args[0].get_return_type())
@@ -1047,7 +1023,6 @@ fn validate_db9_date_part_request_surface(
     let field_supported = match (function_name, source_kind) {
         ("extract", Db9TypeKind::Db9TypeKindTimestamp) => db9_temporal_date_part_field(&field),
         ("date_part", Db9TypeKind::Db9TypeKindTimestamp) => db9_temporal_date_part_field(&field),
-        ("date_part", Db9TypeKind::Db9TypeKindInterval) => db9_interval_date_part_field(&field),
         _ => {
             return Err(Error::Other(format!(
                 "DB9 function '{}' does not support {:?} input on this codec surface",
@@ -1062,13 +1037,6 @@ fn validate_db9_date_part_request_surface(
         )));
     }
     Ok(())
-}
-
-fn db9_interval_date_part_field(field: &str) -> bool {
-    matches!(
-        field,
-        "year" | "month" | "day" | "hour" | "minute" | "second" | "epoch"
-    )
 }
 
 fn db9_temporal_date_part_field(field: &str) -> bool {
@@ -3431,7 +3399,7 @@ fn request_surface_validates_sign_pg_return_contract() {
 
 #[cfg(test)]
 #[test]
-fn request_surface_rejects_regex_patterns_outside_paired_gate() {
+fn request_surface_accepts_pg_regex_backrefs_and_rejects_rust_named_captures() {
     let dynamic_pattern = test_db9_projection_request(test_db9_func_expr(
         "__db9_regex_match",
         Db9TypeKind::Db9TypeKindBoolean,
@@ -3455,12 +3423,7 @@ fn request_surface_rejects_regex_patterns_outside_paired_gate() {
             test_db9_text_const_expr(r"(.)\1"),
         ],
     ));
-    let err = validate_db9_request_expression_surface(&pg_only_backref).unwrap_err();
-    assert!(
-        err.to_string().contains("invalid regular expression"),
-        "unexpected error: {}",
-        err
-    );
+    validate_db9_request_expression_surface(&pg_only_backref).unwrap();
 
     let rust_named_capture = test_db9_projection_request(test_db9_func_expr(
         "__db9_regex_match",
@@ -3748,14 +3711,6 @@ fn request_surface_validates_temporal_pushdown_contract() {
             ],
         )),
         test_db9_projection_request(test_db9_func_expr(
-            "date_part",
-            Db9TypeKind::Db9TypeKindFloat64,
-            vec![
-                test_db9_text_const_expr("epoch"),
-                test_db9_column_expr(0, Db9TypeKind::Db9TypeKindInterval),
-            ],
-        )),
-        test_db9_projection_request(test_db9_func_expr(
             "date_trunc",
             Db9TypeKind::Db9TypeKindTimestamp,
             vec![
@@ -3807,6 +3762,21 @@ fn request_surface_validates_temporal_pushdown_contract() {
     let err = validate_db9_request_expression_surface(&bad_return).unwrap_err();
     assert!(
         err.to_string().contains("return type"),
+        "unexpected error: {}",
+        err
+    );
+
+    let interval_date_part = test_db9_projection_request(test_db9_func_expr(
+        "date_part",
+        Db9TypeKind::Db9TypeKindFloat64,
+        vec![
+            test_db9_text_const_expr("epoch"),
+            test_db9_column_expr(0, Db9TypeKind::Db9TypeKindInterval),
+        ],
+    ));
+    let err = validate_db9_request_expression_surface(&interval_date_part).unwrap_err();
+    assert!(
+        err.to_string().contains("does not support"),
         "unexpected error: {}",
         err
     );
@@ -5952,6 +5922,34 @@ fn array_functions_match_pg_edge_cases() {
         )
         .unwrap(),
         StoredValue::Array(vec![])
+    );
+    assert_eq!(
+        eval_string_to_array_function(
+            "string_to_array",
+            vec![
+                StoredValue::Text("abc".to_owned()),
+                StoredValue::Null,
+                StoredValue::Text("b".to_owned()),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Array(vec![
+            StoredValue::Text("a".to_owned()),
+            StoredValue::Null,
+            StoredValue::Text("c".to_owned()),
+        ])
+    );
+    assert_eq!(
+        eval_string_to_array_function(
+            "string_to_array",
+            vec![
+                StoredValue::Text("abc".to_owned()),
+                StoredValue::Text(String::new()),
+                StoredValue::Text("abc".to_owned()),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Array(vec![StoredValue::Null])
     );
 
     let mut inner_array_type = test_db9_type(Db9TypeKind::Db9TypeKindArray);
