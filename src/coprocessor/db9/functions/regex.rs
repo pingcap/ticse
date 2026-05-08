@@ -106,6 +106,41 @@ fn build_pg_regex_inline_flags(
     inline_flags
 }
 
+fn translate_pg_regex_backspace_escapes(pattern: &str) -> String {
+    let mut translated = String::with_capacity(pattern.len());
+    let mut chars = pattern.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            translated.push(ch);
+            continue;
+        }
+
+        let mut slash_count = 1usize;
+        while matches!(chars.peek(), Some('\\')) {
+            chars.next();
+            slash_count += 1;
+        }
+
+        match chars.peek().copied() {
+            Some('b') if slash_count % 2 == 1 => {
+                for _ in 0..slash_count - 1 {
+                    translated.push('\\');
+                }
+                chars.next();
+                translated.push('\u{0008}');
+            }
+            _ => {
+                for _ in 0..slash_count {
+                    translated.push('\\');
+                }
+            }
+        }
+    }
+
+    translated
+}
+
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 struct RegexpFlags {
     global: bool,
@@ -153,7 +188,7 @@ fn build_pg_regex_pattern(pattern: &str, flags: RegexpFlags) -> String {
     let pattern = if flags.literal_pattern {
         regex::escape(pattern)
     } else {
-        pattern.to_owned()
+        translate_pg_regex_backspace_escapes(pattern)
     };
     let inline_flags = build_pg_regex_inline_flags(
         flags.case_insensitive,
@@ -626,6 +661,36 @@ mod tests {
             .unwrap_err()
             .to_string(),
             "regexp_matches() does not support the \"global\" option"
+        );
+    }
+
+    #[test]
+    fn regex_predicates_treat_pg_b_escape_as_backspace() {
+        assert_eq!(
+            eval_regex_predicate_function(
+                "__db9_regex_match",
+                vec![
+                    StoredValue::Text("foo".to_owned()),
+                    StoredValue::Text(r"\bfoo\b".to_owned()),
+                ],
+                false,
+                false,
+            )
+            .unwrap(),
+            StoredValue::Boolean(false)
+        );
+        assert_eq!(
+            eval_regex_predicate_function(
+                "__db9_regex_match",
+                vec![
+                    StoredValue::Text("\u{0008}foo\u{0008}".to_owned()),
+                    StoredValue::Text(r"\bfoo\b".to_owned()),
+                ],
+                false,
+                false,
+            )
+            .unwrap(),
+            StoredValue::Boolean(true)
         );
     }
 

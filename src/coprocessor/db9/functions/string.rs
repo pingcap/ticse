@@ -532,9 +532,14 @@ fn chr_from_code(code: i64) -> Result<StoredValue> {
             "requested character too large for encoding: {code}"
         ))
     })?;
+    if codepoint > 0x10FFFF {
+        return Err(Error::Other(format!(
+            "requested character too large for encoding: {code}"
+        )));
+    }
     let ch = char::from_u32(codepoint).ok_or_else(|| {
         Error::Other(format!(
-            "requested character too large for encoding: {code}"
+            "requested character not valid for encoding: {code}"
         ))
     })?;
     Ok(StoredValue::Text(ch.to_string()))
@@ -1796,6 +1801,12 @@ mod tests {
                 .unwrap_err()
                 .to_string(),
             "character number must be positive"
+        );
+        assert_eq!(
+            eval_chr_function("chr", vec![StoredValue::Int32(55_296)])
+                .unwrap_err()
+                .to_string(),
+            "requested character not valid for encoding: 55296"
         );
         assert_eq!(
             eval_chr_function("chr", vec![StoredValue::Int64(1_114_112)])

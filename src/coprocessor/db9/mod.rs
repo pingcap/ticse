@@ -6098,8 +6098,20 @@ fn string_functions_propagate_null_args() {
 #[test]
 fn round_and_trunc_follow_supported_pg_float8_surface() {
     assert_eq!(
-        eval_round_function("round", vec![StoredValue::Float64(20.6)]).unwrap(),
-        StoredValue::Float64(21.0)
+        eval_round_function("round", vec![StoredValue::Float64(2.5)]).unwrap(),
+        StoredValue::Float64(2.0)
+    );
+    assert_eq!(
+        eval_round_function("round", vec![StoredValue::Float64(3.5)]).unwrap(),
+        StoredValue::Float64(4.0)
+    );
+    assert_eq!(
+        eval_round_function("round", vec![StoredValue::Float64(-2.5)]).unwrap(),
+        StoredValue::Float64(-2.0)
+    );
+    assert_eq!(
+        eval_round_function("round", vec![StoredValue::Float64(-3.5)]).unwrap(),
+        StoredValue::Float64(-4.0)
     );
     assert_eq!(
         eval_round_function("round", vec![StoredValue::Int32(20)]).unwrap(),

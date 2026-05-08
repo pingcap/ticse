@@ -884,6 +884,11 @@ pub(in super::super) fn eval_pi_function(
     Ok(StoredValue::Float64(std::f64::consts::PI))
 }
 
+fn round_float8_pg(value: f64) -> f64 {
+    // PostgreSQL float8 round follows the platform rint/nearbyint tie-to-even rule.
+    value.round_ties_even()
+}
+
 pub(in super::super) fn eval_round_function(
     function_name: &str,
     args: Vec<StoredValue>,
@@ -900,9 +905,9 @@ pub(in super::super) fn eval_round_function(
     let value = iter.next().unwrap();
 
     match value {
-        StoredValue::Float64(value) => Ok(StoredValue::Float64(value.round())),
-        StoredValue::Int32(value) => Ok(StoredValue::Float64((value as f64).round())),
-        StoredValue::Int64(value) => Ok(StoredValue::Float64((value as f64).round())),
+        StoredValue::Float64(value) => Ok(StoredValue::Float64(round_float8_pg(value))),
+        StoredValue::Int32(value) => Ok(StoredValue::Float64(round_float8_pg(value as f64))),
+        StoredValue::Int64(value) => Ok(StoredValue::Float64(round_float8_pg(value as f64))),
         _ => Ok(StoredValue::Null),
     }
 }
