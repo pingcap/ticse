@@ -472,15 +472,20 @@ pub(in super::super) fn eval_initcap_function(
     eval_unary_function(function_name, args, |value| match value {
         StoredValue::Text(text) => {
             let mut result = String::with_capacity(text.len());
+            let mut projected_len = 0usize;
             let mut capitalize_next = true;
             for ch in text.chars() {
                 if ch.is_whitespace() || !ch.is_alphanumeric() {
+                    add_initcap_projected_len(&mut projected_len, ch.len_utf8())?;
                     capitalize_next = true;
                     push_char_checked(&mut result, ch)?;
                 } else if capitalize_next {
-                    push_char_checked(&mut result, simple_unicode_upper_char(ch))?;
+                    let mapped = simple_unicode_upper_char(ch);
+                    add_initcap_projected_len(&mut projected_len, mapped.len_utf8())?;
+                    push_char_checked(&mut result, mapped)?;
                     capitalize_next = false;
                 } else {
+                    add_initcap_projected_len(&mut projected_len, full_lowercase_len_utf8(ch))?;
                     push_char_checked(&mut result, simple_unicode_lower_char(ch))?;
                 }
             }
@@ -488,6 +493,18 @@ pub(in super::super) fn eval_initcap_function(
         }
         _ => Ok(StoredValue::Null),
     })
+}
+
+fn add_initcap_projected_len(projected_len: &mut usize, mapped_len: usize) -> Result<()> {
+    let next_len = projected_len.saturating_add(mapped_len);
+    check_output_byte_size(next_len)?;
+    *projected_len = next_len;
+    Ok(())
+}
+
+fn full_lowercase_len_utf8(ch: char) -> usize {
+    ch.to_lowercase()
+        .fold(0usize, |len, mapped| len.saturating_add(mapped.len_utf8()))
 }
 
 pub(in super::super) fn eval_ascii_function(

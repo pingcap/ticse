@@ -42,6 +42,16 @@ pub(in super::super) fn eval_date_part_function(
     };
     let return_numeric = function_name.eq_ignore_ascii_case("extract");
     let out = match iter.next().unwrap() {
+        StoredValue::Timestamp(timestamp) if timestamp == i64::MAX || timestamp == i64::MIN => {
+            match non_finite_timestamp_date_part_result(
+                function_name,
+                &field,
+                timestamp == i64::MIN,
+            )? {
+                Some(result) => result,
+                None => return Ok(StoredValue::Null),
+            }
+        }
         StoredValue::Timestamp(timestamp) => {
             let dt = Utc
                 .timestamp_millis_opt(timestamp)
@@ -89,6 +99,7 @@ pub(in super::super) fn eval_date_part_function(
 enum DatePartResult {
     Integer(i64),
     Micros(i128),
+    Infinity { negative: bool },
 }
 
 impl DatePartResult {
@@ -96,6 +107,13 @@ impl DatePartResult {
         match self {
             DatePartResult::Integer(value) => value as f64,
             DatePartResult::Micros(value) => value as f64 / 1_000_000.0,
+            DatePartResult::Infinity { negative } => {
+                if negative {
+                    f64::NEG_INFINITY
+                } else {
+                    f64::INFINITY
+                }
+            }
         }
     }
 
@@ -103,6 +121,7 @@ impl DatePartResult {
         match self {
             DatePartResult::Integer(value) => parse_stored_decimal(&value.to_string()),
             DatePartResult::Micros(value) => decimal_micros_to_stored_decimal(value),
+            DatePartResult::Infinity { negative } => Ok(stored_decimal_infinity(negative)),
         }
     }
 }
@@ -122,6 +141,23 @@ fn decimal_micros_to_stored_decimal(micros: i128) -> Result<StoredDecimal> {
     let frac = abs % 1_000_000;
     let sign = if negative { "-" } else { "" };
     parse_stored_decimal(&format!("{sign}{whole}.{frac:06}"))
+}
+
+fn non_finite_timestamp_date_part_result(
+    function_name: &str,
+    field: &str,
+    negative: bool,
+) -> Result<Option<DatePartResult>> {
+    match field {
+        "YEAR" | "EPOCH" => Ok(Some(DatePartResult::Infinity { negative })),
+        "MONTH" | "DAY" | "HOUR" | "MINUTE" | "SECOND" | "DOW" | "DOY" | "WEEK" | "QUARTER" => {
+            Ok(None)
+        }
+        _ => Err(Error::Other(format!(
+            "DB9 function '{}' does not support field '{}'",
+            function_name, field
+        ))),
+    }
 }
 
 fn interval_date_part_result(
@@ -448,6 +484,10 @@ pub(in super::super) fn eval_age_function(
         return Ok(StoredValue::Null);
     }
 
+    if let Some(interval) = age_infinite_interval(&args)? {
+        return Ok(StoredValue::Interval(interval));
+    }
+
     let end_ts = stored_value_to_naive_datetime(function_name, &args[0])?;
     let start_ts = stored_value_to_naive_datetime(function_name, &args[1])?;
 
@@ -456,6 +496,46 @@ pub(in super::super) fn eval_age_function(
         end_ts,
         start_ts,
     )?))
+}
+
+pub(in super::super) fn age_infinite_interval(
+    args: &[StoredValue],
+) -> Result<Option<StoredIntervalValue>> {
+    let end_sign = temporal_infinity_sign(&args[0])?;
+    let start_sign = if args.len() == 2 {
+        temporal_infinity_sign(&args[1])?
+    } else {
+        None
+    };
+
+    match (end_sign, start_sign) {
+        (Some(end_negative), Some(start_negative)) => {
+            if end_negative == start_negative {
+                return Err(Error::Other(
+                    "DB9 function 'age' interval is out of range".to_owned(),
+                ));
+            }
+            Ok(Some(stored_interval_infinity(end_negative)))
+        }
+        (Some(end_negative), None) => Ok(Some(stored_interval_infinity(end_negative))),
+        (None, Some(start_negative)) => Ok(Some(stored_interval_infinity(!start_negative))),
+        (None, None) => Ok(None),
+    }
+}
+
+fn temporal_infinity_sign(value: &StoredValue) -> Result<Option<bool>> {
+    Ok(match value {
+        StoredValue::Timestamp(ts) if *ts == i64::MAX => Some(false),
+        StoredValue::Timestamp(ts) if *ts == i64::MIN => Some(true),
+        StoredValue::Date(days) if *days == DATE_POS_INFINITY_DAYS => Some(false),
+        StoredValue::Date(days) if *days == DATE_NEG_INFINITY_DAYS => Some(true),
+        StoredValue::Text(s) => match parse_timestamp_millis(s)? {
+            i64::MAX => Some(false),
+            i64::MIN => Some(true),
+            _ => None,
+        },
+        _ => None,
+    })
 }
 
 pub(in super::super) fn eval_to_char_function(
@@ -485,6 +565,13 @@ pub(in super::super) fn eval_to_char_function(
     };
 
     if matches!(value, StoredValue::Null) {
+        return Ok(StoredValue::Null);
+    }
+    if matches!(
+        value,
+        StoredValue::Timestamp(i64::MAX | i64::MIN)
+            | StoredValue::Date(DATE_POS_INFINITY_DAYS | DATE_NEG_INFINITY_DAYS)
+    ) {
         return Ok(StoredValue::Null);
     }
 
@@ -566,6 +653,18 @@ pub(in super::super) fn eval_date_trunc_function(
         StoredValue::Null => return Ok(StoredValue::Null),
         _ => return Ok(StoredValue::Null),
     };
+
+    if timestamp == i64::MAX || timestamp == i64::MIN {
+        return match field.as_str() {
+            "year" | "month" | "day" | "hour" | "minute" | "second" => {
+                Ok(StoredValue::Timestamp(timestamp))
+            }
+            _ => Err(Error::Other(format!(
+                "DB9 function '{}' does not support field '{}'",
+                function_name, field
+            ))),
+        };
+    }
 
     if field == "second" {
         return Ok(StoredValue::Timestamp(timestamp.div_euclid(1000) * 1000));

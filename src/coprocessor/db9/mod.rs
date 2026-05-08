@@ -58,6 +58,8 @@ const DB9_CODEC_VERSION: u32 = 1;
 // This mirrors the default coprocessor max response size and prevents helpers
 // such as repeat/lpad/rpad/format from constructing near-1GiB strings first.
 const MAX_STRING_OUTPUT_BYTES: usize = 32 * 1024 * 1024;
+const DATE_NEG_INFINITY_DAYS: i32 = i32::MIN;
+const DATE_POS_INFINITY_DAYS: i32 = i32::MAX;
 const DB9_DATA_PREFIX: &[u8] = b"d_";
 const DB9_TABLE_DATA_PREFIX: &[u8] = b"t_";
 const DB9_TABLE_INDEX_PREFIX: &[u8] = b"i_";
@@ -1432,11 +1434,18 @@ struct StoredRow {
     values: Vec<StoredValue>,
 }
 
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
 #[cfg_attr(test, derive(serde::Serialize))]
 struct StoredIntervalValue {
     months: i32,
     millis: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[cfg_attr(test, derive(serde::Serialize))]
+enum StoredDecimalSpecial {
+    NegativeInfinity,
+    Infinity,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -1447,6 +1456,8 @@ struct StoredDecimal {
     hi: u32,
     negative: bool,
     scale: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    special: Option<StoredDecimalSpecial>,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -2078,25 +2089,11 @@ fn encode_response_value(value: StoredValue, data_type: &Db9Type) -> Result<Db9V
                 )));
             }
         },
-        StoredValue::Numeric(StoredDecimal {
-            lo,
-            mid,
-            hi,
-            negative,
-            scale,
-        }) => match data_type.get_kind() {
-            Db9TypeKind::Db9TypeKindNumeric => {
-                out.set_text_value(stored_decimal_to_string(&StoredDecimal {
-                    lo,
-                    mid,
-                    hi,
-                    negative,
-                    scale,
-                }))
-            }
+        StoredValue::Numeric(value) => match data_type.get_kind() {
+            Db9TypeKind::Db9TypeKindNumeric => out.set_text_value(stored_decimal_to_string(&value)),
             other => {
                 return Err(Error::Other(format!(
-                    "DB9 numeric value cannot be encoded as {:?} (lo={lo}, mid={mid}, hi={hi}, negative={negative}, scale={scale})",
+                    "DB9 numeric value cannot be encoded as {:?}",
                     other
                 )));
             }
@@ -4641,7 +4638,28 @@ fn decode_wire_value_supports_numeric_text_constants() {
             hi: 0,
             negative: false,
             scale: 1,
+            special: None,
         })
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn decode_wire_value_supports_numeric_infinity_text_constants() {
+    let numeric_type = test_db9_type(Db9TypeKind::Db9TypeKindNumeric);
+
+    let mut positive = Db9Value::default();
+    positive.set_text_value("Infinity".to_owned());
+    assert_eq!(
+        decode_wire_value(&positive, &numeric_type).unwrap(),
+        StoredValue::Numeric(stored_decimal_infinity(false))
+    );
+
+    let mut negative = Db9Value::default();
+    negative.set_text_value("-Infinity".to_owned());
+    assert_eq!(
+        decode_wire_value(&negative, &numeric_type).unwrap(),
+        StoredValue::Numeric(stored_decimal_infinity(true))
     );
 }
 
@@ -4937,6 +4955,14 @@ fn stored_value_to_string_formats_temporal_values_as_sql_text() {
         "2024-01-02"
     );
     assert_eq!(
+        stored_value_to_string(&StoredValue::Date(DATE_POS_INFINITY_DAYS)).unwrap(),
+        "infinity"
+    );
+    assert_eq!(
+        stored_value_to_string(&StoredValue::Date(DATE_NEG_INFINITY_DAYS)).unwrap(),
+        "-infinity"
+    );
+    assert_eq!(
         stored_value_to_string(&StoredValue::Interval(StoredIntervalValue {
             months: 14,
             millis: 90_061_000,
@@ -4960,6 +4986,19 @@ fn stored_value_to_string_formats_float_special_values_as_pg_text() {
     assert_eq!(
         stored_value_to_string(&StoredValue::Float64(f64::NAN)).unwrap(),
         "NaN"
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn stored_value_to_string_formats_numeric_infinity_as_pg_text() {
+    assert_eq!(
+        stored_value_to_string(&StoredValue::Numeric(stored_decimal_infinity(false))).unwrap(),
+        "Infinity"
+    );
+    assert_eq!(
+        stored_value_to_string(&StoredValue::Numeric(stored_decimal_infinity(true))).unwrap(),
+        "-Infinity"
     );
 }
 
@@ -6681,6 +6720,72 @@ fn datetime_functions_evaluate_timestamp_inputs() {
         StoredValue::Numeric(parse_stored_decimal("-1").unwrap())
     );
     assert_eq!(
+        eval_date_part_function(
+            "date_part",
+            vec![
+                StoredValue::Text("year".to_owned()),
+                StoredValue::Timestamp(i64::MAX),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Float64(f64::INFINITY)
+    );
+    assert_eq!(
+        eval_date_part_function(
+            "date_part",
+            vec![
+                StoredValue::Text("epoch".to_owned()),
+                StoredValue::Timestamp(i64::MIN),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Float64(f64::NEG_INFINITY)
+    );
+    assert_eq!(
+        eval_date_part_function(
+            "date_part",
+            vec![
+                StoredValue::Text("month".to_owned()),
+                StoredValue::Timestamp(i64::MAX),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Null
+    );
+    assert_eq!(
+        eval_date_part_function(
+            "extract",
+            vec![
+                StoredValue::Text("year".to_owned()),
+                StoredValue::Timestamp(i64::MAX),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Numeric(stored_decimal_infinity(false))
+    );
+    assert_eq!(
+        eval_date_part_function(
+            "extract",
+            vec![
+                StoredValue::Text("epoch".to_owned()),
+                StoredValue::Timestamp(i64::MIN),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Numeric(stored_decimal_infinity(true))
+    );
+    assert_eq!(
+        eval_date_part_function(
+            "extract",
+            vec![
+                StoredValue::Text("quarter".to_owned()),
+                StoredValue::Timestamp(i64::MIN),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Null
+    );
+    assert_eq!(
         eval_date_trunc_function(
             "date_trunc",
             vec![
@@ -6703,8 +6808,38 @@ fn datetime_functions_evaluate_timestamp_inputs() {
         StoredValue::Timestamp(1_704_196_800_000)
     );
     assert_eq!(
+        eval_date_trunc_function(
+            "date_trunc",
+            vec![
+                StoredValue::Text("day".to_owned()),
+                StoredValue::Timestamp(i64::MAX),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Timestamp(i64::MAX)
+    );
+    assert_eq!(
+        eval_date_trunc_function(
+            "date_trunc",
+            vec![
+                StoredValue::Text("second".to_owned()),
+                StoredValue::Timestamp(i64::MIN),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Timestamp(i64::MIN)
+    );
+    assert_eq!(
         eval_date_function("date", vec![StoredValue::Timestamp(timestamp)]).unwrap(),
         StoredValue::Date(19_724)
+    );
+    assert_eq!(
+        eval_date_function("date", vec![StoredValue::Timestamp(i64::MAX)]).unwrap(),
+        StoredValue::Date(DATE_POS_INFINITY_DAYS)
+    );
+    assert_eq!(
+        eval_date_function("date", vec![StoredValue::Timestamp(i64::MIN)]).unwrap(),
+        StoredValue::Date(DATE_NEG_INFINITY_DAYS)
     );
     assert_eq!(
         eval_date_function("date", vec![StoredValue::Text("2024-01-02".to_owned())]).unwrap(),
@@ -7047,6 +7182,48 @@ fn datetime_functions_evaluate_timestamp_inputs() {
         })
     );
     assert_eq!(
+        eval_age_function(
+            "age",
+            vec![
+                StoredValue::Timestamp(i64::MAX),
+                StoredValue::Timestamp(timestamp),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Interval(stored_interval_infinity(false))
+    );
+    assert_eq!(
+        eval_age_function(
+            "age",
+            vec![
+                StoredValue::Timestamp(timestamp),
+                StoredValue::Timestamp(i64::MAX),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Interval(stored_interval_infinity(true))
+    );
+    assert_eq!(
+        eval_age_function(
+            "age",
+            vec![
+                StoredValue::Timestamp(i64::MIN),
+                StoredValue::Timestamp(i64::MAX),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Interval(stored_interval_infinity(true))
+    );
+    let err = eval_age_function(
+        "age",
+        vec![
+            StoredValue::Timestamp(i64::MAX),
+            StoredValue::Timestamp(i64::MAX),
+        ],
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("interval is out of range"));
+    assert_eq!(
         eval_to_char_function(
             "to_char",
             vec![
@@ -7067,6 +7244,28 @@ fn datetime_functions_evaluate_timestamp_inputs() {
         )
         .unwrap(),
         StoredValue::Text("2024-01-02".to_owned())
+    );
+    assert_eq!(
+        eval_to_char_function(
+            "to_char",
+            vec![
+                StoredValue::Timestamp(i64::MAX),
+                StoredValue::Text("YYYY".to_owned()),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Null
+    );
+    assert_eq!(
+        eval_to_char_function(
+            "to_char",
+            vec![
+                StoredValue::Date(DATE_NEG_INFINITY_DAYS),
+                StoredValue::Text("YYYY".to_owned()),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Null
     );
     assert_eq!(
         eval_to_char_function(
@@ -7869,6 +8068,7 @@ fn extended_math_functions_match_server_semantics() {
                 hi: 0,
                 negative: false,
                 scale: 0,
+                special: None,
             }),
             StoredValue::Numeric(StoredDecimal {
                 lo: 3,
@@ -7876,6 +8076,7 @@ fn extended_math_functions_match_server_semantics() {
                 hi: 0,
                 negative: false,
                 scale: 0,
+                special: None,
             }),
         ],
     )
@@ -10008,6 +10209,13 @@ fn stored_time_to_string(value: i64) -> String {
 }
 
 fn stored_date_to_string(days: i32) -> String {
+    if days == DATE_POS_INFINITY_DAYS {
+        return "infinity".to_owned();
+    }
+    if days == DATE_NEG_INFINITY_DAYS {
+        return "-infinity".to_owned();
+    }
+
     let epoch =
         chrono::NaiveDate::from_ymd_opt(1970, 1, 1).expect("unix epoch date should always exist");
     epoch
@@ -10017,6 +10225,13 @@ fn stored_date_to_string(days: i32) -> String {
 }
 
 fn stored_interval_to_string(interval: &StoredIntervalValue) -> String {
+    if *interval == stored_interval_infinity(false) {
+        return "infinity".to_owned();
+    }
+    if *interval == stored_interval_infinity(true) {
+        return "-infinity".to_owned();
+    }
+
     let mut parts = Vec::new();
     if interval.months != 0 {
         let years = interval.months / 12;
@@ -10066,6 +10281,20 @@ fn stored_interval_to_string(interval: &StoredIntervalValue) -> String {
     }
 
     parts.join(" ")
+}
+
+fn stored_interval_infinity(negative: bool) -> StoredIntervalValue {
+    if negative {
+        StoredIntervalValue {
+            months: i32::MIN,
+            millis: i64::MIN,
+        }
+    } else {
+        StoredIntervalValue {
+            months: i32::MAX,
+            millis: i64::MAX,
+        }
+    }
 }
 
 fn stored_value_pg_display_name(value: &StoredValue) -> &'static str {
@@ -10306,6 +10535,40 @@ fn stored_decimal_mantissa(decimal: &StoredDecimal) -> u128 {
     u128::from(decimal.lo) | (u128::from(decimal.mid) << 32) | (u128::from(decimal.hi) << 64)
 }
 
+fn stored_decimal_infinity(negative: bool) -> StoredDecimal {
+    let special = if negative {
+        StoredDecimalSpecial::NegativeInfinity
+    } else {
+        StoredDecimalSpecial::Infinity
+    };
+    StoredDecimal {
+        lo: 0,
+        mid: 0,
+        hi: 0,
+        negative,
+        scale: 0,
+        special: Some(special),
+    }
+}
+
+fn stored_decimal_special_value(decimal: &StoredDecimal) -> Option<StoredDecimalSpecial> {
+    decimal.special
+}
+
+fn stored_decimal_special_to_string(special: StoredDecimalSpecial) -> &'static str {
+    match special {
+        StoredDecimalSpecial::NegativeInfinity => "-Infinity",
+        StoredDecimalSpecial::Infinity => "Infinity",
+    }
+}
+
+fn stored_decimal_special_to_f64(special: StoredDecimalSpecial) -> f64 {
+    match special {
+        StoredDecimalSpecial::NegativeInfinity => f64::NEG_INFINITY,
+        StoredDecimalSpecial::Infinity => f64::INFINITY,
+    }
+}
+
 fn max_stored_decimal_mantissa() -> u128 {
     u128::from(u32::MAX) | (u128::from(u32::MAX) << 32) | (u128::from(u32::MAX) << 64)
 }
@@ -10325,6 +10588,9 @@ fn parse_stored_decimal(value: &str) -> Result<StoredDecimal> {
         return Err(Error::Other(format!(
             "invalid DB9 numeric literal '{value}'"
         )));
+    }
+    if unsigned.eq_ignore_ascii_case("Infinity") {
+        return Ok(stored_decimal_infinity(negative));
     }
 
     let (int_part, frac_part) = match unsigned.split_once('.') {
@@ -10367,10 +10633,15 @@ fn parse_stored_decimal(value: &str) -> Result<StoredDecimal> {
         hi: (mantissa >> 64) as u32,
         negative: negative && mantissa != 0,
         scale,
+        special: None,
     })
 }
 
 fn stored_decimal_to_string(decimal: &StoredDecimal) -> String {
+    if let Some(special) = stored_decimal_special_value(decimal) {
+        return stored_decimal_special_to_string(special).to_owned();
+    }
+
     let mantissa = stored_decimal_mantissa(decimal);
     let mut digits = mantissa.to_string();
     if decimal.scale > 0 {
@@ -10390,10 +10661,14 @@ fn stored_decimal_to_string(decimal: &StoredDecimal) -> String {
 }
 
 fn stored_decimal_is_zero(decimal: &StoredDecimal) -> bool {
-    stored_decimal_mantissa(decimal) == 0
+    stored_decimal_special_value(decimal).is_none() && stored_decimal_mantissa(decimal) == 0
 }
 
 fn stored_decimal_to_f64(decimal: &StoredDecimal) -> Result<f64> {
+    if let Some(special) = stored_decimal_special_value(decimal) {
+        return Ok(stored_decimal_special_to_f64(special));
+    }
+
     stored_decimal_to_string(decimal)
         .parse::<f64>()
         .map_err(|_| Error::Other("DB9 numeric value is out of range for f64".to_owned()))
@@ -10425,6 +10700,22 @@ fn compare_decimal_parts(left: &str, right: &str) -> Ordering {
 }
 
 fn compare_stored_decimals(left: &StoredDecimal, right: &StoredDecimal) -> Ordering {
+    match (
+        stored_decimal_special_value(left),
+        stored_decimal_special_value(right),
+    ) {
+        (Some(left), Some(right)) => {
+            return stored_decimal_special_to_f64(left)
+                .partial_cmp(&stored_decimal_special_to_f64(right))
+                .expect("numeric infinity values are comparable");
+        }
+        (Some(StoredDecimalSpecial::NegativeInfinity), None)
+        | (None, Some(StoredDecimalSpecial::Infinity)) => return Ordering::Less,
+        (Some(StoredDecimalSpecial::Infinity), None)
+        | (None, Some(StoredDecimalSpecial::NegativeInfinity)) => return Ordering::Greater,
+        (None, None) => {}
+    }
+
     let (left_negative, left_int, left_frac) = normalize_decimal_parts(left);
     let (right_negative, right_int, right_frac) = normalize_decimal_parts(right);
 
@@ -10638,6 +10929,12 @@ fn seconds_to_interval_millis(function_name: &str, seconds: f64) -> Result<i64> 
 
 fn parse_timestamp_millis(value: &str) -> Result<i64> {
     let trimmed = value.trim();
+    if trimmed.eq_ignore_ascii_case("infinity") {
+        return Ok(i64::MAX);
+    }
+    if trimmed.eq_ignore_ascii_case("-infinity") {
+        return Ok(i64::MIN);
+    }
 
     if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(trimmed) {
         return Ok(dt.timestamp_millis());
@@ -11544,6 +11841,13 @@ fn decode_wire_value(value: &Db9Value, expected_type: &Db9Type) -> Result<Stored
 }
 
 fn timestamp_millis_to_date_days(ts_millis: i64) -> Result<i32> {
+    if ts_millis == i64::MAX {
+        return Ok(DATE_POS_INFINITY_DAYS);
+    }
+    if ts_millis == i64::MIN {
+        return Ok(DATE_NEG_INFINITY_DAYS);
+    }
+
     let dt = Utc
         .timestamp_millis_opt(ts_millis)
         .single()
@@ -11552,12 +11856,27 @@ fn timestamp_millis_to_date_days(ts_millis: i64) -> Result<i32> {
 }
 
 fn parse_date_days(value: &str) -> Result<i32> {
-    let date = chrono::NaiveDate::parse_from_str(value.trim(), "%Y-%m-%d")
+    let trimmed = value.trim();
+    if trimmed.eq_ignore_ascii_case("infinity") {
+        return Ok(DATE_POS_INFINITY_DAYS);
+    }
+    if trimmed.eq_ignore_ascii_case("-infinity") {
+        return Ok(DATE_NEG_INFINITY_DAYS);
+    }
+
+    let date = chrono::NaiveDate::parse_from_str(trimmed, "%Y-%m-%d")
         .map_err(|_| Error::Other(format!("invalid DB9 date literal '{value}'")))?;
     naive_date_to_days(date)
 }
 
 fn date_days_to_timestamp_millis(days: i32) -> Result<i64> {
+    if days == DATE_POS_INFINITY_DAYS {
+        return Ok(i64::MAX);
+    }
+    if days == DATE_NEG_INFINITY_DAYS {
+        return Ok(i64::MIN);
+    }
+
     let epoch = chrono::NaiveDate::from_ymd_opt(1970, 1, 1)
         .ok_or_else(|| Error::Other("failed to construct DB9 date epoch".to_owned()))?;
     let date = epoch
