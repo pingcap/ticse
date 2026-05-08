@@ -67,7 +67,7 @@ pub struct ScanExecutorOptions<S, I> {
     pub key_ranges: Vec<KeyRange>,
     pub is_backward: bool,
     pub is_key_only: bool,
-    pub accept_point_range: bool,
+    pub accept_prefix_next_point: bool,
     /// Optional limiter applied after each scanned batch.
     pub scan_limiter: Option<Arc<dyn ScanLimiter>>,
 }
@@ -80,7 +80,7 @@ impl<S: Storage, I: ScanExecutorImpl, F: KvFormat> ScanExecutor<S, I, F> {
             mut key_ranges,
             is_backward,
             is_key_only,
-            accept_point_range,
+            accept_prefix_next_point,
             scan_limiter,
         }: ScanExecutorOptions<S, I>,
         columnar_scanner: Option<ColumnarScanner>,
@@ -95,7 +95,7 @@ impl<S: Storage, I: ScanExecutorImpl, F: KvFormat> ScanExecutor<S, I, F> {
                 storage,
                 ranges: key_ranges
                     .into_iter()
-                    .map(|r| Range::from_pb_range(r, accept_point_range))
+                    .map(|r| Range::from_pb_range(r, accept_prefix_next_point))
                     .collect(),
                 scan_backward_in_range: is_backward,
                 is_key_only,
