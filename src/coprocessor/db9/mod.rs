@@ -98,6 +98,7 @@ fn db9_function_name_supported_by_surface(function_name: &str) -> bool {
             | "__db9_bitnot"
             | "__db9_bitor"
             | "__db9_bitxor"
+            | "__db9_eq_any"
             | "__db9_ilike"
             | "__db9_in_list"
             | "__db9_is_distinct_from"
@@ -633,6 +634,15 @@ fn db9_function_signature_supported_by_surface(
                 })
                 && return_type.get_kind() == Db9TypeKind::Db9TypeKindBoolean
         }
+        "__db9_eq_any" => {
+            args.len() == 2
+                && db9_one_dimensional_array_type_supported(args[0].get_return_type())
+                && db9_array_eq_any_types_supported(
+                    args[0].get_return_type(),
+                    args[1].get_return_type(),
+                )
+                && return_type.get_kind() == Db9TypeKind::Db9TypeKindBoolean
+        }
         "__db9_is_true"
         | "__db9_is_not_true"
         | "__db9_is_false"
@@ -952,6 +962,12 @@ fn db9_array_element_type_matches(array_type: &Db9Type, elem_type: &Db9Type) -> 
     db9_array_elem_type(array_type).is_some_and(|array_elem_type| array_elem_type == elem_type)
 }
 
+fn db9_array_eq_any_types_supported(array_type: &Db9Type, needle_type: &Db9Type) -> bool {
+    db9_array_elem_type(array_type).is_some_and(|array_elem_type| {
+        db9_equality_operand_types_supported(array_elem_type, needle_type)
+    })
+}
+
 fn db9_same_temporal_compare_type_supported(left_type: &Db9Type, right_type: &Db9Type) -> bool {
     matches!(
         (left_type.get_kind(), right_type.get_kind()),
@@ -999,11 +1015,17 @@ fn validate_db9_date_part_request_surface(
     return_type: &Db9Type,
     func_call: &Db9FuncCallExpr,
 ) -> Result<()> {
-    if return_type.get_kind() != Db9TypeKind::Db9TypeKindFloat64 {
+    let expected_return = if function_name == "extract" {
+        Db9TypeKind::Db9TypeKindNumeric
+    } else {
+        Db9TypeKind::Db9TypeKindFloat64
+    };
+    if return_type.get_kind() != expected_return {
         return Err(Error::Other(format!(
-            "DB9 function '{}' return type {:?} does not match Db9TypeKindFloat64",
+            "DB9 function '{}' return type {:?} does not match {:?}",
             function_name,
-            return_type.get_kind()
+            return_type.get_kind(),
+            expected_return
         )));
     }
     let args = func_call.get_args();
@@ -3839,7 +3861,7 @@ fn request_surface_validates_temporal_pushdown_contract() {
     for request in [
         test_db9_projection_request(test_db9_func_expr(
             "extract",
-            Db9TypeKind::Db9TypeKindFloat64,
+            Db9TypeKind::Db9TypeKindNumeric,
             vec![
                 test_db9_text_const_expr("year"),
                 test_db9_column_expr(0, Db9TypeKind::Db9TypeKindTimestamp),
@@ -4056,7 +4078,7 @@ fn request_surface_validates_temporal_pushdown_contract() {
 
     let unsupported_extract_interval = test_db9_projection_request(test_db9_func_expr(
         "extract",
-        Db9TypeKind::Db9TypeKindFloat64,
+        Db9TypeKind::Db9TypeKindNumeric,
         vec![
             test_db9_text_const_expr("epoch"),
             test_db9_column_expr(0, Db9TypeKind::Db9TypeKindInterval),
@@ -6264,6 +6286,47 @@ fn array_functions_match_pg_edge_cases() {
         StoredValue::Int32(2)
     );
     assert_eq!(
+        eval_eq_any_function(
+            "__db9_eq_any",
+            vec![
+                StoredValue::Array(vec![StoredValue::Int32(1), StoredValue::Null]),
+                StoredValue::Int32(1),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Boolean(true)
+    );
+    assert_eq!(
+        eval_eq_any_function(
+            "__db9_eq_any",
+            vec![
+                StoredValue::Array(vec![StoredValue::Null, StoredValue::Int32(2)]),
+                StoredValue::Int32(1),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Null
+    );
+    assert_eq!(
+        eval_eq_any_function(
+            "__db9_eq_any",
+            vec![
+                StoredValue::Array(vec![StoredValue::Null]),
+                StoredValue::Null,
+            ],
+        )
+        .unwrap(),
+        StoredValue::Null
+    );
+    assert_eq!(
+        eval_eq_any_function(
+            "__db9_eq_any",
+            vec![StoredValue::Array(vec![]), StoredValue::Null],
+        )
+        .unwrap(),
+        StoredValue::Boolean(false)
+    );
+    assert_eq!(
         eval_array_remove_function(
             "array_remove",
             vec![
@@ -6577,6 +6640,45 @@ fn datetime_functions_evaluate_timestamp_inputs() {
         )
         .unwrap(),
         StoredValue::Float64(56.789)
+    );
+    assert_eq!(
+        eval_date_part_function(
+            "extract",
+            vec![
+                StoredValue::Text("second".to_owned()),
+                StoredValue::Timestamp(1_704_198_896_789),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Numeric(parse_stored_decimal("56.789000").unwrap())
+    );
+    let one_bc_timestamp = chrono::NaiveDate::from_ymd_opt(0, 1, 1)
+        .unwrap()
+        .and_hms_opt(0, 0, 0)
+        .unwrap()
+        .and_utc()
+        .timestamp_millis();
+    assert_eq!(
+        eval_date_part_function(
+            "date_part",
+            vec![
+                StoredValue::Text("year".to_owned()),
+                StoredValue::Timestamp(one_bc_timestamp),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Float64(-1.0)
+    );
+    assert_eq!(
+        eval_date_part_function(
+            "extract",
+            vec![
+                StoredValue::Text("year".to_owned()),
+                StoredValue::Timestamp(one_bc_timestamp),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Numeric(parse_stored_decimal("-1").unwrap())
     );
     assert_eq!(
         eval_date_trunc_function(
@@ -6901,6 +7003,20 @@ fn datetime_functions_evaluate_timestamp_inputs() {
         )
         .unwrap(),
         StoredValue::Float64(6.5)
+    );
+    assert_eq!(
+        eval_date_part_function(
+            "extract",
+            vec![
+                StoredValue::Text("second".to_owned()),
+                StoredValue::Interval(StoredIntervalValue {
+                    months: 0,
+                    millis: 273_906_500,
+                }),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Numeric(parse_stored_decimal("6.500000").unwrap())
     );
     assert_eq!(
         eval_date_part_function(
@@ -7342,7 +7458,7 @@ fn function_call_aliases_dispatch_to_existing_scalar_evaluators() {
             &row,
         )
         .unwrap(),
-        StoredValue::Float64(2.0)
+        StoredValue::Numeric(parse_stored_decimal("2").unwrap())
     );
     assert_eq!(
         eval_function_call(
@@ -7989,6 +8105,19 @@ fn math_domain_errors_match_db9_local_contract() {
     .unwrap_err();
     assert!(
         power_domain_err
+            .to_string()
+            .contains("a negative number raised to a non-integer power yields a complex result")
+    );
+    let power_negative_infinity_domain_err = eval_power_function(
+        "power",
+        vec![
+            StoredValue::Float64(f64::NEG_INFINITY),
+            StoredValue::Float64(0.5),
+        ],
+    )
+    .unwrap_err();
+    assert!(
+        power_negative_infinity_domain_err
             .to_string()
             .contains("a negative number raised to a non-integer power yields a complex result")
     );
@@ -9687,6 +9816,7 @@ fn eval_function_call(
         "array_lower" => eval_array_lower_function(&function_name, args),
         "cardinality" => eval_cardinality_function(&function_name, args),
         "array_position" => eval_array_position_function(&function_name, args),
+        "__db9_eq_any" => eval_eq_any_function(&function_name, args),
         "array_cat" => eval_array_cat_function(&function_name, args),
         "array_append" => eval_array_append_function(&function_name, args),
         "array_prepend" => eval_array_prepend_function(&function_name, args),
@@ -10339,49 +10469,6 @@ fn compare_array_elements(left: &StoredValue, right: &StoredValue) -> Result<Ord
             right.kind_name()
         ))
     })
-}
-
-fn extract_interval_date_part(
-    function_name: &str,
-    field: &str,
-    interval: &StoredIntervalValue,
-) -> Result<f64> {
-    const MILLIS_PER_MINUTE: i64 = 60 * 1000;
-    const MILLIS_PER_HOUR: i64 = 60 * MILLIS_PER_MINUTE;
-    const MILLIS_PER_DAY: i64 = 24 * MILLIS_PER_HOUR;
-    const SECONDS_PER_DAY: f64 = 86_400.0;
-    const MONTHS_PER_YEAR: i32 = 12;
-    const DAYS_PER_YEAR: f64 = 365.25;
-    const DAYS_PER_MONTH: f64 = 30.0;
-
-    let days = interval.millis / MILLIS_PER_DAY;
-    let remaining_after_days = interval.millis % MILLIS_PER_DAY;
-    let hours = remaining_after_days / MILLIS_PER_HOUR;
-    let remaining_after_hours = remaining_after_days % MILLIS_PER_HOUR;
-    let minutes = remaining_after_hours / MILLIS_PER_MINUTE;
-    let remaining_after_minutes = remaining_after_hours % MILLIS_PER_MINUTE;
-    let seconds = remaining_after_minutes as f64 / 1000.0;
-
-    match field {
-        "YEAR" => Ok((interval.months / 12) as f64),
-        "MONTH" => Ok((interval.months % 12) as f64),
-        "DAY" => Ok(days as f64),
-        "HOUR" => Ok(hours as f64),
-        "MINUTE" => Ok(minutes as f64),
-        "SECOND" => Ok(seconds),
-        "EPOCH" => {
-            let years = interval.months / MONTHS_PER_YEAR;
-            let months = interval.months % MONTHS_PER_YEAR;
-            let symbolic_seconds = (f64::from(years) * DAYS_PER_YEAR
-                + f64::from(months) * DAYS_PER_MONTH)
-                * SECONDS_PER_DAY;
-            Ok(symbolic_seconds + interval.millis as f64 / 1000.0)
-        }
-        _ => Err(Error::Other(format!(
-            "DB9 function '{}' does not support field '{}'",
-            function_name, field
-        ))),
-    }
 }
 
 fn numeric_value_as_f64(value: StoredValue) -> Result<Option<f64>> {

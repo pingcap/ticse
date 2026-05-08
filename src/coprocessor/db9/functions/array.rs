@@ -313,6 +313,48 @@ pub(in super::super) fn eval_array_position_function(
     Ok(StoredValue::Null)
 }
 
+pub(in super::super) fn eval_eq_any_function(
+    function_name: &str,
+    args: Vec<StoredValue>,
+) -> Result<StoredValue> {
+    if args.len() != 2 {
+        return Err(Error::Other(format!(
+            "DB9 function '{}' expects 2 args, got {}",
+            function_name,
+            args.len()
+        )));
+    }
+
+    let mut iter = args.into_iter();
+    let array = match iter.next().unwrap() {
+        StoredValue::Array(values) => values,
+        StoredValue::Null => return Ok(StoredValue::Null),
+        _ => return Ok(StoredValue::Null),
+    };
+    let needle = iter.next().unwrap();
+
+    if array.is_empty() {
+        return Ok(StoredValue::Boolean(false));
+    }
+
+    let mut has_null = false;
+    for value in &array {
+        if needle.is_null() || value.is_null() {
+            has_null = true;
+            continue;
+        }
+        if matches!(values_equal(value, &needle)?, Some(true)) {
+            return Ok(StoredValue::Boolean(true));
+        }
+    }
+
+    if has_null {
+        Ok(StoredValue::Null)
+    } else {
+        Ok(StoredValue::Boolean(false))
+    }
+}
+
 pub(in super::super) fn eval_array_cat_function(
     function_name: &str,
     args: Vec<StoredValue>,
