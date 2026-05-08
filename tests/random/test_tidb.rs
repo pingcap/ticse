@@ -377,6 +377,9 @@ pub(crate) fn generate_update_conf_fn<'a>(
 
     move |_node_id: u16, conf: &mut TikvConfig| {
         let mut rng = thread_rng();
+        if switches.for_serverless {
+            apply_serverless_tikv_config(conf);
+        }
         conf.dfs = dfs_config.clone();
         conf.dfs.allow_fallback_local = false;
         conf.server.grpc_concurrency = (cpu_cores as usize / tikv_server_nodes_count).max(2);
@@ -466,12 +469,6 @@ pub(crate) fn generate_update_conf_fn<'a>(
             conf.kvengine.remote_worker_addr = cop_worker_url.clone();
             conf.kvengine.remote_coprocessor_addr = cop_worker_url;
             conf.kvengine.remote_coprocessor_min_blocks_size = switches.remote_cop_min_block_size;
-        }
-
-        if switches.for_serverless {
-            conf.cdc.enable = false;
-            conf.kvengine.gc_lock_extra_cf = true;
-            conf.raft_store.enable_kv_engine_meta_diff = true;
         }
     }
 }

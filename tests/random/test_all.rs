@@ -440,6 +440,9 @@ fn prepare_cluster(
     let enable_ia = switches.ia_table_ratio > 0.0;
     let update_conf_fn = move |_, conf: &mut TikvConfig| {
         let mut rng = rand::thread_rng();
+        if switches.for_serverless {
+            apply_serverless_tikv_config(conf);
+        }
         conf.dfs = dfs.clone();
         conf.dfs.allow_fallback_local = false;
         conf.server.grpc_concurrency = (cpu_cores / nodes_count).max(2);
@@ -507,12 +510,6 @@ fn prepare_cluster(
         conf.storage.flow_control.max_region_speed_limit = ReadableSize::mb(1);
         conf.storage.scheduler_worker_pool_size = cpu_cores;
         conf.storage.check_backup_ts = switches.txn_check_backup_ts;
-
-        if switches.for_serverless {
-            conf.cdc.enable = false;
-            conf.kvengine.gc_lock_extra_cf = true;
-            conf.raft_store.enable_kv_engine_meta_diff = true;
-        }
     };
     let pd_wrapper = PdWrapper::new_test(1, security_conf, None);
     let mut cluster = ServerClusterBuilder::new(nodes, update_conf_fn)
