@@ -1511,6 +1511,7 @@ impl BackupCluster {
             if region_id == 0 {
                 continue;
             }
+            tikv_util::set_current_region_thread_local(region_id);
             let meta = match load_raft_engine_meta(rf, peer_id) {
                 Some(meta) => meta,
                 None => {
@@ -1549,6 +1550,7 @@ impl BackupCluster {
             if region_id == 0 {
                 continue;
             }
+            tikv_util::set_current_region_thread_local(region_id);
             let meta = match load_raft_engine_meta(rf, peer_id) {
                 Some(meta) => meta,
                 None => {
@@ -1931,6 +1933,7 @@ impl BackupCluster {
         let mut has_new_peer = false;
         let mut ver_changed = vec![];
         for (&id_ver, shard) in leader_shards.iter_mut() {
+            tikv_util::set_current_region_thread_local(shard.region_id);
             // Preprocess if needed.
             if shard.raft_state.get_commit() > shard.raft_state.get_last_preprocessed_index() {
                 info!(
