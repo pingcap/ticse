@@ -1016,20 +1016,37 @@ fn test_duplicate_subscribe_impl<F: KvFormat>() {
     let req = suite.new_changedata_request(region_id);
     let (mut req_tx, event_feed_wrap, receive_event) =
         new_event_feed(suite.get_region_cdc_client(region_id));
-    block_on(req_tx.send((req.clone(), WriteFlags::default()))).unwrap();
-    // Make sure region 1 is registered.
-    let mut events = receive_event(false).events.to_vec();
-    assert_eq!(events.len(), 1);
-    match events.pop().unwrap().event.unwrap() {
-        // Even if there is no write,
-        // it should always outputs an Initialized event.
-        Event_oneof_event::Entries(es) => {
-            assert!(es.entries.len() == 1, "{:?}", es);
-            let e = &es.entries[0];
-            assert_eq!(e.get_type(), EventLogType::Initialized, "{:?}", es);
+    suite.cluster.wait_region_info_ready(&region);
+    let mut subscribe_until_initialized = |req: ChangeDataRequest| {
+        let region_id = req.get_region_id();
+        let timer = Instant::now();
+        loop {
+            block_on(req_tx.send((req.clone(), WriteFlags::default()))).unwrap();
+            let mut events = receive_event(false).events.to_vec();
+            assert_eq!(events.len(), 1);
+            match events.pop().unwrap().event.unwrap() {
+                // Even if there is no write,
+                // it should always outputs an Initialized event.
+                Event_oneof_event::Entries(es) => {
+                    assert!(es.entries.len() == 1, "{:?}", es);
+                    let e = &es.entries[0];
+                    assert_eq!(e.get_type(), EventLogType::Initialized, "{:?}", es);
+                    return;
+                }
+                Event_oneof_event::Error(err) if err.has_region_not_found() => {
+                    assert!(
+                        timer.elapsed() <= Duration::from_secs(5),
+                        "timed out waiting for region {} to initialize; last error = {:?}",
+                        region_id,
+                        err
+                    );
+                    sleep_ms(20);
+                }
+                other => panic!("unknown event {:?}", other),
+            }
         }
-        other => panic!("unknown event {:?}", other),
-    }
+    };
+    subscribe_until_initialized(req.clone());
     // Try to subscribe again.
     block_on(req_tx.send((req, WriteFlags::default()))).unwrap();
     let mut events = receive_event(false).events.to_vec();
