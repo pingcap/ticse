@@ -5840,6 +5840,41 @@ fn array_functions_match_pg_edge_cases() {
         StoredValue::Array(vec![StoredValue::Int32(1), StoredValue::Int32(2)])
     );
     assert_eq!(
+        eval_array_cat_function(
+            "array_cat",
+            vec![
+                StoredValue::Array(vec![StoredValue::Int32(1)]),
+                StoredValue::Int32(3),
+            ],
+        )
+        .unwrap_err()
+        .to_string(),
+        "function array_cat(integer[], integer) does not exist"
+    );
+    assert_eq!(
+        eval_array_cat_function(
+            "array_cat",
+            vec![
+                StoredValue::Array(vec![StoredValue::Null]),
+                StoredValue::Int32(3)
+            ],
+        )
+        .unwrap_err()
+        .to_string(),
+        "function array_cat(text[], integer) does not exist"
+    );
+    assert_eq!(
+        eval_array_cat_function(
+            "array_cat",
+            vec![
+                StoredValue::Array(vec![StoredValue::Int32(1)]),
+                StoredValue::Array(vec![StoredValue::Int64(2)]),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Array(vec![StoredValue::Int32(1), StoredValue::Int64(2)])
+    );
+    assert_eq!(
         eval_array_position_function(
             "array_position",
             vec![
