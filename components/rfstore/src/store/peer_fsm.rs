@@ -8,6 +8,7 @@ use std::{
     sync::{Arc, atomic::Ordering},
 };
 
+use bytes::Buf;
 use error_code::ErrorCodeExt;
 use fail::fail_point;
 use kvengine::{
@@ -1540,56 +1541,26 @@ impl<'a> PeerMsgHandler<'a> {
             .flatten()
             .unwrap_or(LARGE_NUM_COLUMNAR_TABLES_IN_SHARD * 3);
 
-            if estimated_size < region_max_size
-                && estimated_entries < region_max_entries
-                && table_count <= max_tables_threshold
+            if estimated_size >= region_max_size
+                || estimated_entries >= region_max_entries
+                || table_count > max_tables_threshold
             {
-                return false;
-            }
-
-            if self.fsm.peer.is_splitting() {
-                return false;
-            }
-
-            if self.ctx.global.split_check_scheduler.is_busy() {
-                return false;
-            }
-
-            use crate::store::worker::SplitCheckTask;
-            // Use Load reason when only the table count is exceeded so the
-            // half-checker is active and can find a midpoint split key even for
-            // small shards. Size and entries overflows already guarantee enough
-            // data for the SizeChecker, so Size reason is fine there.
-            let only_table_count_exceeded =
-                estimated_size < region_max_size && estimated_entries < region_max_entries;
-            let reason = if only_table_count_exceeded {
-                SplitReason::Load
-            } else {
-                SplitReason::Size
-            };
-            info!(
-                "scheduling split check";
-                "tag" => self.peer.tag(),
-                "reason" => ?reason,
-                "table_count" => table_count,
-                "max_tables_threshold" => max_tables_threshold,
-                "estimated_size" => estimated_size,
-                "region_max_size" => region_max_size,
-            );
-            let task = SplitCheckTask::split_check_key_range(
-                self.region().clone(),
-                None,
-                None,
-                reason,
-                CheckPolicy::Scan,
-                None,
-            );
-            if let Err(e) = self.ctx.global.split_check_scheduler.schedule(task) {
-                error!(
-                    "failed to schedule split check";
-                    "tag" => self.peer.tag(),
-                    "err" => %e,
-                );
+                if let Some(k) = shard.get_suggest_split_key(self.ctx.cfg.region_bucket_size.0) {
+                    info!(
+                        "region split, estimated size {}, estimated entries {}, table count {}, max_size {}",
+                        estimated_size,
+                        estimated_entries,
+                        table_count,
+                        region_max_size;
+                        "tag" => self.peer.tag(),
+                    );
+                    self.schedule_ask_split(
+                        vec![Key::from_raw(k.chunk()).into_encoded()],
+                        "auto_split",
+                        SplitReason::Size,
+                    );
+                    return true;
+                }
             }
         }
         false
