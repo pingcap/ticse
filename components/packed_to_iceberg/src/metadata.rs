@@ -31,14 +31,9 @@ use tokio::sync::mpsc;
 use url::Url;
 use uuid::Uuid;
 
-#[cfg(test)]
-use crate::export::{
-    PackedExportByteSplitRange, PackedExportRowKeyKind, byte_split_table_row_key_ranges,
-};
 use crate::{
     ErrorKind, ExportColumns, ExportRowSchema, IcebergColumnBatch, IcebergDataFileFacts,
-    PackedExportRowKeyRange, PackedExportTableSplitPlan, ResolvedExportTable, Result,
-    ResultContext,
+    ResolvedExportTable, Result, ResultContext,
     context::{PackedExportContext, PackedExportObjectWriter, ScannedExportColumnChunk},
     export::TableRowKeyRange,
     row_schema::ExportRowDecoder,
@@ -482,35 +477,6 @@ fn validate_playground_initial_data_file_concurrency(kind: &str, value: usize) -
 pub struct PackedExportPublishReport {
     /// Per-row-chunk data file timings, sorted by publish part index.
     pub data_files: Vec<PackedExportDataFileTiming>,
-    /// Row-key split planning facts when publish used planned key ranges.
-    pub row_key_split_plan: Option<PackedExportRowKeySplitPublishReport>,
-}
-
-/// Compact planning facts for one row-key-split-backed publish.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PackedExportRowKeySplitPublishReport {
-    /// Desired maximum row count for each planned subrange.
-    pub target_rows_per_range: u64,
-    /// Number of shard-aligned table ranges considered by the planner.
-    pub shard_count: usize,
-    /// Number of row-key ranges handed to publish scan workers.
-    pub range_count: usize,
-    /// Total visible rows counted while planning.
-    pub row_count: u64,
-    /// Time spent deriving safe row-key ranges before data-file scanning.
-    pub elapsed: Duration,
-}
-
-impl PackedExportRowKeySplitPublishReport {
-    fn from_plan(plan: &PackedExportTableSplitPlan, elapsed: Duration) -> Self {
-        Self {
-            target_rows_per_range: plan.target_rows_per_range,
-            shard_count: plan.shard_count,
-            range_count: plan.ranges.len(),
-            row_count: plan.row_count,
-            elapsed,
-        }
-    }
 }
 
 /// Timing facts for one row chunk that became one Iceberg Parquet data file.
@@ -578,21 +544,6 @@ struct InitialDataFilePartResult {
 struct InitialDataFileDescriptors {
     descriptors: Vec<IcebergSpecDataFile>,
     timing_report: PackedExportPublishReport,
-}
-
-struct InitialDataFileScanTasks {
-    tasks: Vec<InitialShardScanTask>,
-    row_key_split_plan: Option<PackedExportRowKeySplitPublishReport>,
-}
-
-#[derive(Clone, Copy)]
-enum InitialDataFileScanTaskSource<'a> {
-    ContextIntent,
-    SuppliedRowKeySplitPlan(&'a PackedExportTableSplitPlan),
-    #[cfg(test)]
-    ByteSplitRanges {
-        ranges_per_shard: usize,
-    },
 }
 
 struct InitialShardScanRange<'a> {
@@ -668,234 +619,6 @@ impl InitialDataFileScanQueue {
         }
         Ok(())
     }
-}
-
-fn initial_scan_tasks_from_split_plan(
-    plan: PackedExportTableSplitPlan,
-) -> Vec<InitialShardScanTask> {
-    let ranges = plan
-        .ranges
-        .into_iter()
-        .map(|range| {
-            (
-                range.shard_index,
-                TableRowKeyRange::from_bounds(range.start_key, range.end_key),
-            )
-        })
-        .collect::<Vec<_>>();
-    initial_scan_tasks_from_shard_ranges(plan.shard_count, ranges)
-}
-
-#[cfg(test)]
-fn initial_scan_tasks_from_byte_split_ranges(
-    shard_count: usize,
-    ranges: Vec<PackedExportByteSplitRange>,
-) -> Vec<InitialShardScanTask> {
-    let ranges = ranges
-        .into_iter()
-        .map(|range| {
-            (
-                range.shard_index,
-                TableRowKeyRange::from_bounds(range.start_key, range.end_key),
-            )
-        })
-        .collect::<Vec<_>>();
-    initial_scan_tasks_from_shard_ranges(shard_count, ranges)
-}
-
-fn initial_scan_tasks_from_shard_ranges(
-    shard_count: usize,
-    ranges: Vec<(usize, TableRowKeyRange)>,
-) -> Vec<InitialShardScanTask> {
-    let mut ranges_by_shard = (0..shard_count).map(|_| Vec::new()).collect::<Vec<_>>();
-    for (shard_index, range) in ranges {
-        ranges_by_shard[shard_index].push(InitialShardScanTask {
-            shard_idx: shard_index,
-            range,
-        });
-    }
-    // Feed the dynamic scan queue in shard rounds: workers start on different
-    // shards, then any worker that finishes early can take the next range.
-    interleave_initial_scan_tasks_by_shard(ranges_by_shard)
-}
-
-fn interleave_initial_scan_tasks_by_shard(
-    ranges_by_shard: Vec<Vec<InitialShardScanTask>>,
-) -> Vec<InitialShardScanTask> {
-    let task_count = ranges_by_shard.iter().map(Vec::len).sum();
-    let mut shard_iters = ranges_by_shard
-        .into_iter()
-        .map(Vec::into_iter)
-        .collect::<Vec<_>>();
-    let mut tasks = Vec::with_capacity(task_count);
-    loop {
-        let task_count_before_round = tasks.len();
-        for shard in &mut shard_iters {
-            if let Some(task) = shard.next() {
-                tasks.push(task);
-            }
-        }
-        if tasks.len() == task_count_before_round {
-            return tasks;
-        }
-    }
-}
-
-fn validate_supplied_row_key_split_plan(
-    table: &ResolvedExportTable,
-    plan: &PackedExportTableSplitPlan,
-    shard_ranges: &[TableRowKeyRange],
-) -> Result<()> {
-    validate_supplied_row_key_split_plan_header(table, plan, shard_ranges)?;
-    let mut ranges_by_shard = (0..shard_ranges.len())
-        .map(|_| Vec::new())
-        .collect::<Vec<_>>();
-    for range in &plan.ranges {
-        validate_supplied_row_key_split_range(range, shard_ranges)?;
-        ranges_by_shard[range.shard_index].push(range);
-    }
-    if plan.row_count > 0 {
-        validate_supplied_row_key_split_shard_coverage(&ranges_by_shard)?;
-    }
-    for (shard_index, ranges) in ranges_by_shard.iter().enumerate() {
-        validate_supplied_row_key_split_shard_chain(
-            shard_index,
-            ranges,
-            &shard_ranges[shard_index],
-        )?;
-    }
-    Ok(())
-}
-
-fn validate_supplied_row_key_split_plan_header(
-    table: &ResolvedExportTable,
-    plan: &PackedExportTableSplitPlan,
-    shard_ranges: &[TableRowKeyRange],
-) -> Result<()> {
-    if !plan
-        .database_name
-        .eq_ignore_ascii_case(&table.database_name)
-        || !plan
-            .table_name
-            .eq_ignore_ascii_case(&table.table_info.name.o)
-    {
-        return Err(invalid_supplied_row_key_split_plan(format_args!(
-            "plan is for {}.{}, not {}.{}",
-            plan.database_name, plan.table_name, table.database_name, table.table_info.name.o
-        )));
-    }
-    if plan.shard_count != shard_ranges.len() {
-        return Err(invalid_supplied_row_key_split_plan(format_args!(
-            "plan shard_count {} does not match current shard_count {}",
-            plan.shard_count,
-            shard_ranges.len()
-        )));
-    }
-    if plan.target_rows_per_range == 0 {
-        return Err(invalid_supplied_row_key_split_plan(format_args!(
-            "target_rows_per_range must be positive"
-        )));
-    }
-    validate_supplied_row_key_split_row_count(plan)
-}
-
-fn validate_supplied_row_key_split_row_count(plan: &PackedExportTableSplitPlan) -> Result<()> {
-    let mut row_count = 0u64;
-    for range in &plan.ranges {
-        row_count = row_count.checked_add(range.row_count).ok_or_else(|| {
-            invalid_supplied_row_key_split_plan(format_args!("row_count overflow"))
-        })?;
-    }
-    if row_count != plan.row_count {
-        return Err(invalid_supplied_row_key_split_plan(format_args!(
-            "range row_count sum {} does not match plan row_count {}",
-            row_count, plan.row_count
-        )));
-    }
-    Ok(())
-}
-
-fn validate_supplied_row_key_split_range(
-    range: &PackedExportRowKeyRange,
-    shard_ranges: &[TableRowKeyRange],
-) -> Result<()> {
-    let Some(shard_range) = shard_ranges.get(range.shard_index) else {
-        return Err(invalid_supplied_row_key_split_plan(format_args!(
-            "range references missing shard {}",
-            range.shard_index
-        )));
-    };
-    if range.start_key.as_slice() >= range.end_key.as_slice() {
-        return Err(invalid_supplied_row_key_split_plan(format_args!(
-            "shard {} split {} has an empty or reversed key range",
-            range.shard_index, range.split_index
-        )));
-    }
-    if range.start_key.as_slice() < shard_range.start()
-        || range.end_key.as_slice() > shard_range.end()
-    {
-        return Err(invalid_supplied_row_key_split_plan(format_args!(
-            "shard {} split {} is outside the current table shard bounds",
-            range.shard_index, range.split_index
-        )));
-    }
-    Ok(())
-}
-
-fn validate_supplied_row_key_split_shard_coverage(
-    ranges_by_shard: &[Vec<&PackedExportRowKeyRange>],
-) -> Result<()> {
-    if let Some(shard_index) = ranges_by_shard.iter().position(Vec::is_empty) {
-        return Err(invalid_supplied_row_key_split_plan(format_args!(
-            "non-empty plan does not cover shard {}",
-            shard_index
-        )));
-    }
-    Ok(())
-}
-
-fn validate_supplied_row_key_split_shard_chain(
-    shard_index: usize,
-    ranges: &[&PackedExportRowKeyRange],
-    shard_range: &TableRowKeyRange,
-) -> Result<()> {
-    let Some(first) = ranges.first() else {
-        return Ok(());
-    };
-    if first.start_key.as_slice() != shard_range.start() {
-        return Err(invalid_supplied_row_key_split_plan(format_args!(
-            "shard {} first split does not start at the current shard bound",
-            shard_index
-        )));
-    }
-    for (expected_split_index, range) in ranges.iter().enumerate() {
-        if range.split_index != expected_split_index {
-            return Err(invalid_supplied_row_key_split_plan(format_args!(
-                "shard {} split index {} should be {}",
-                shard_index, range.split_index, expected_split_index
-            )));
-        }
-    }
-    for pair in ranges.windows(2) {
-        if pair[0].end_key.as_slice() != pair[1].start_key.as_slice() {
-            return Err(invalid_supplied_row_key_split_plan(format_args!(
-                "shard {} split ranges do not form a contiguous chain",
-                shard_index
-            )));
-        }
-    }
-    if ranges.last().unwrap().end_key.as_slice() != shard_range.end() {
-        return Err(invalid_supplied_row_key_split_plan(format_args!(
-            "shard {} last split does not end at the current shard bound",
-            shard_index
-        )));
-    }
-    Ok(())
-}
-
-fn invalid_supplied_row_key_split_plan(reason: std::fmt::Arguments<'_>) -> crate::Error {
-    ErrorKind::RawMessage(format_args!("invalid supplied row-key split plan: {reason}").to_string())
-        .into()
 }
 
 struct InitialShardScanTaskQueue {
@@ -1220,10 +943,7 @@ fn initial_data_file_descriptors_from_results(
     }
     InitialDataFileDescriptors {
         descriptors,
-        timing_report: PackedExportPublishReport {
-            data_files,
-            ..Default::default()
-        },
+        timing_report: PackedExportPublishReport { data_files },
     }
 }
 
@@ -1289,48 +1009,14 @@ impl PackedExportContext {
         table: &ResolvedExportTable,
         table_object_key: String,
     ) -> Result<IcebergMetadataFileFacts> {
-        self.publish_initial_table_by_shard_from_scan_source(
-            table,
-            table_object_key,
-            InitialDataFileScanTaskSource::ContextIntent,
-        )
-        .await
+        self.publish_initial_table_by_shard_inner(table, table_object_key)
+            .await
     }
 
-    pub(crate) async fn publish_initial_table_by_shard_with_row_key_split_plan(
+    async fn publish_initial_table_by_shard_inner(
         &mut self,
         table: &ResolvedExportTable,
         table_object_key: String,
-        plan: &PackedExportTableSplitPlan,
-    ) -> Result<IcebergMetadataFileFacts> {
-        self.publish_initial_table_by_shard_from_scan_source(
-            table,
-            table_object_key,
-            InitialDataFileScanTaskSource::SuppliedRowKeySplitPlan(plan),
-        )
-        .await
-    }
-
-    #[cfg(test)]
-    pub(crate) async fn publish_initial_table_under_with_byte_splits_for_playground(
-        &mut self,
-        table: &ResolvedExportTable,
-        warehouse_root_object_key: impl AsRef<str>,
-        ranges_per_shard: usize,
-    ) -> Result<IcebergMetadataFileFacts> {
-        self.publish_initial_table_by_shard_from_scan_source(
-            table,
-            table.table_object_key_under(warehouse_root_object_key)?,
-            InitialDataFileScanTaskSource::ByteSplitRanges { ranges_per_shard },
-        )
-        .await
-    }
-
-    async fn publish_initial_table_by_shard_from_scan_source(
-        &mut self,
-        table: &ResolvedExportTable,
-        table_object_key: String,
-        scan_task_source: InitialDataFileScanTaskSource<'_>,
     ) -> Result<IcebergMetadataFileFacts> {
         self.clear_last_publish_report();
         let schema_batch = table
@@ -1342,12 +1028,7 @@ impl PackedExportContext {
             descriptors,
             timing_report,
         } = self
-            .write_initial_shard_data_file_descriptors(
-                table,
-                &table_root,
-                &schema_batch,
-                scan_task_source,
-            )
+            .write_initial_shard_data_file_descriptors(table, &table_root, &schema_batch)
             .await?;
         self.set_last_publish_report(timing_report);
         let metadata = schema_batch.build_initial_table_metadata(table_location.location())?;
@@ -1465,22 +1146,15 @@ impl PackedExportContext {
         table: &ResolvedExportTable,
         table_root: &IcebergTableLocation,
         schema_batch: &IcebergColumnBatch,
-        scan_task_source: InitialDataFileScanTaskSource<'_>,
     ) -> Result<InitialDataFileDescriptors> {
         if tokio::runtime::Handle::try_current().is_ok() {
-            self.write_initial_shard_data_file_descriptors_parallel(
-                table,
-                table_root,
-                schema_batch,
-                scan_task_source,
-            )
-            .await
+            self.write_initial_shard_data_file_descriptors_parallel(table, table_root, schema_batch)
+                .await
         } else {
             self.write_initial_shard_data_file_descriptors_sequential(
                 table,
                 table_root,
                 schema_batch,
-                scan_task_source,
             )
             .await
         }
@@ -1491,14 +1165,8 @@ impl PackedExportContext {
         table: &ResolvedExportTable,
         table_root: &IcebergTableLocation,
         schema_batch: &IcebergColumnBatch,
-        scan_task_source: InitialDataFileScanTaskSource<'_>,
     ) -> Result<InitialDataFileDescriptors> {
-        let InitialDataFileScanTasks {
-            tasks,
-            row_key_split_plan,
-        } = self
-            .initial_data_file_scan_tasks(table, scan_task_source)
-            .await?;
+        let tasks = self.initial_data_file_scan_tasks_from_shards(table);
         let concurrency = self.initial_data_file_concurrency_limits();
         let mut scans = InitialDataFileScanQueue::spawn(
             self.scanner(),
@@ -1523,7 +1191,6 @@ impl PackedExportContext {
         }
         scans.finish().await?;
         let mut published = writes.finish().await?;
-        published.timing_report.row_key_split_plan = row_key_split_plan;
         if published.descriptors.is_empty() {
             published.descriptors.push(
                 self.write_initial_batch_data_file(table_root, 0, 1, schema_batch)
@@ -1538,14 +1205,8 @@ impl PackedExportContext {
         table: &ResolvedExportTable,
         table_root: &IcebergTableLocation,
         schema_batch: &IcebergColumnBatch,
-        scan_task_source: InitialDataFileScanTaskSource<'_>,
     ) -> Result<InitialDataFileDescriptors> {
-        let InitialDataFileScanTasks {
-            tasks,
-            row_key_split_plan,
-        } = self
-            .initial_data_file_scan_tasks(table, scan_task_source)
-            .await?;
+        let tasks = self.initial_data_file_scan_tasks_from_shards(table);
         let mut results = Vec::with_capacity(tasks.len().max(1));
         let mut part_idx = 0;
         for task in &tasks {
@@ -1563,7 +1224,6 @@ impl PackedExportContext {
             .await?;
         }
         let mut published = initial_data_file_descriptors_from_results(results);
-        published.timing_report.row_key_split_plan = row_key_split_plan;
         if published.descriptors.is_empty() {
             published.descriptors.push(
                 self.write_initial_batch_data_file(table_root, 0, 1, schema_batch)
@@ -1573,101 +1233,16 @@ impl PackedExportContext {
         Ok(published)
     }
 
-    async fn initial_data_file_scan_tasks(
-        &mut self,
-        table: &ResolvedExportTable,
-        scan_task_source: InitialDataFileScanTaskSource<'_>,
-    ) -> Result<InitialDataFileScanTasks> {
-        match scan_task_source {
-            InitialDataFileScanTaskSource::ContextIntent => {
-                self.initial_data_file_scan_tasks_from_context_intent(table)
-                    .await
-            }
-            InitialDataFileScanTaskSource::SuppliedRowKeySplitPlan(plan) => {
-                self.initial_data_file_scan_tasks_from_supplied_split_plan(table, plan)
-            }
-            #[cfg(test)]
-            InitialDataFileScanTaskSource::ByteSplitRanges { ranges_per_shard } => {
-                self.initial_data_file_scan_tasks_from_byte_split_ranges(table, ranges_per_shard)
-            }
-        }
-    }
-
-    async fn initial_data_file_scan_tasks_from_context_intent(
-        &mut self,
-        table: &ResolvedExportTable,
-    ) -> Result<InitialDataFileScanTasks> {
-        if let Some(target_rows) = self.publish_row_key_split_target_rows() {
-            let started = Instant::now();
-            let plan = self.plan_table_row_key_splits(table, target_rows).await?;
-            let row_key_split_plan = Some(PackedExportRowKeySplitPublishReport::from_plan(
-                &plan,
-                started.elapsed(),
-            ));
-            let tasks = initial_scan_tasks_from_split_plan(plan);
-            return Ok(InitialDataFileScanTasks {
-                tasks,
-                row_key_split_plan,
-            });
-        }
-        self.initial_data_file_scan_tasks_from_shards(table)
-    }
-
-    fn initial_data_file_scan_tasks_from_supplied_split_plan(
-        &self,
-        table: &ResolvedExportTable,
-        plan: &PackedExportTableSplitPlan,
-    ) -> Result<InitialDataFileScanTasks> {
-        let table_range = TableRowKeyRange::new(self.keyspace_id(), table.table_info.id);
-        let shard_ranges = self.shard_scan_ranges(&table_range);
-        validate_supplied_row_key_split_plan(table, plan, &shard_ranges)?;
-        let row_key_split_plan = Some(PackedExportRowKeySplitPublishReport::from_plan(
-            plan,
-            Duration::ZERO,
-        ));
-        let tasks = initial_scan_tasks_from_split_plan(plan.clone());
-        Ok(InitialDataFileScanTasks {
-            tasks,
-            row_key_split_plan,
-        })
-    }
-
-    #[cfg(test)]
-    fn initial_data_file_scan_tasks_from_byte_split_ranges(
-        &self,
-        table: &ResolvedExportTable,
-        ranges_per_shard: usize,
-    ) -> Result<InitialDataFileScanTasks> {
-        let table_range = TableRowKeyRange::new(self.keyspace_id(), table.table_info.id);
-        let shard_ranges = self.shard_scan_ranges(&table_range);
-        let split_ranges = byte_split_table_row_key_ranges(
-            &table_range,
-            &shard_ranges,
-            ranges_per_shard,
-            PackedExportRowKeyKind::from_table_info(&table.table_info),
-        )?;
-        let tasks = initial_scan_tasks_from_byte_split_ranges(shard_ranges.len(), split_ranges);
-        Ok(InitialDataFileScanTasks {
-            tasks,
-            row_key_split_plan: None,
-        })
-    }
-
     fn initial_data_file_scan_tasks_from_shards(
         &self,
         table: &ResolvedExportTable,
-    ) -> Result<InitialDataFileScanTasks> {
+    ) -> Vec<InitialShardScanTask> {
         let range = TableRowKeyRange::new(self.keyspace_id(), table.table_info.id);
-        let tasks = self
-            .shard_scan_ranges(&range)
+        self.shard_scan_ranges(&range)
             .into_iter()
             .enumerate()
             .map(|(shard_idx, range)| InitialShardScanTask { shard_idx, range })
-            .collect();
-        Ok(InitialDataFileScanTasks {
-            tasks,
-            row_key_split_plan: None,
-        })
+            .collect()
     }
 
     async fn write_initial_shard_range_data_files(

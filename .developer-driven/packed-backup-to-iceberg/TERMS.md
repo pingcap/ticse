@@ -121,38 +121,11 @@ A bounded shard scan queue has scan-worker coverage for a table when its scan wo
 Persistent Shard Scan
 A shard worker scans one shard-aligned table range with one `SnapshotKvScanner::for_each_visible_kv_in_range` pass and yields row-limited chunks from that pass, instead of reopening the same shard range once per row chunk.
 
-Row-Key Split Plan
-A `PackedExportContext`-derived in-memory plan whose split points are actual visible row keys from the packed snapshot. Each planned range is half-open `[start_key, end_key)`, carries its counted visible rows, and can be handed to a later scan without overlap or gap.
-
-Row-Key Split Publish
-An opt-in `PackedExportContext` publish mode that first derives a Row-Key Split Plan, then gives those planned ranges to the bounded scan queue. Its planning cost and range count are reported in the Packed Export Publish Report; default publish remains shard-aligned until the caller enables this mode.
-
-Shard-Interleaved Split Publish
-Row-Key Split Publish 之 scheduling order：先按 shard 聚其 planned ranges，再以 shard round 交错成 scan task list，使 bounded scan workers 起步即覆盖不同 shards，而非同赴 shard 0。
-
-Reusable Row-Key Split Plan
-已由 `PackedExportContext::plan_table_row_key_splits` 取成之 in-memory range map，后续 publish 可复用之而不在 publish call 内重扫 visible row keys；其 ranges 仍须由同一 packed snapshot、同一 table 而来。
-
-Lexicographic Byte Split
-不先扫 visible row keys，只据 table+shard 既有 key bounds 取若干 byte-order split point。其半开 ranges 必须 chain 成原 bounds；row count 需另行 probe，且可大不均。
-
-Common-Handle Integer Byte Split
-`Lexicographic Byte Split` 之一种 TiDB row-key aware refine：若 shard bounds 现出 common handle 首个 integer datum（`INT_FLAG + ordered i64`），则于此 integer payload 内取 split point；首 shard 可由 table prefix 至首 boundary，尾 shard 可借前一 exact span 估尾界，仍不扫 visible keys。
-
-Int-Handle Positive Window Byte Split
-A `Lexicographic Byte Split` refine for TiDB record keys whose handle is the row-key suffix itself. When a one-shard table range only exposes the table prefix and next table prefix, the playground byte-split planner inserts ordered positive-int-handle split points at a fixed one-million-handle cadence, so tables such as TPCC `history` can feed several scan tasks without a visible-key prepass.
-
-Common-Handle Positive Window Byte Split
-A `Lexicographic Byte Split` refine for common-handle TiDB record keys whose first primary-key datum is a signed integer. When a one-shard table range only exposes the table prefix and next table prefix, the playground byte-split planner inserts `INT_FLAG + ordered i64` split points inside the first datum's low-byte window, so tables such as TPCC `orders` can feed several scan tasks without a visible-key prepass.
-
-Byte-Split Publish
-Playground-only publish experiment that feeds no-prepass byte split ranges into the existing bounded scan queue. It derives scan tasks from table/shard key bounds, not visible row-key planning, and remains non-default.
-
 Playground Publish Concurrency
 Test-only worker limits for the streamed publish pipeline. `PACKED_TO_ICEBERG_PLAYGROUND_PUBLISH_SCAN_CONCURRENCY` bounds scan/decode workers, while `PACKED_TO_ICEBERG_PLAYGROUND_PUBLISH_WRITE_CONCURRENCY` bounds Parquet encode plus DFS write workers; both remain opt-in and capped at the ten-core playground budget.
 
 Table-Level Overlap Playground
-Ignored real playground that runs two or more TPCC table publishes at the same time. Each table gets its own normally constructed `PackedExportContext`, and `PACKED_TO_ICEBERG_PLAYGROUND_OVERLAP_TABLES` names per-table `table:scan_workers:write_workers:ranges_per_shard` slots whose total must stay within the ten-core playground cap.
+Ignored real playground that runs two or more TPCC table publishes at the same time. Each table gets its own normally constructed `PackedExportContext`, and `PACKED_TO_ICEBERG_PLAYGROUND_OVERLAP_TABLES` names per-table `table:scan_workers:write_workers` slots whose total must stay within the ten-core playground cap.
 
 Scan/Decode CPU Profile Playground
 Ignored real TPCC playground that reads a bounded selected-table sample through `PackedExportContext` and prints CPU-side timing buckets for scanner time outside the KV callback, callback time, keyspace strip, row-key checks/handle decode, row-value cut, column materialization, column append, and in-memory Parquet encode. It writes no Iceberg objects; its purpose is root-cause evidence, not publish scheduling.

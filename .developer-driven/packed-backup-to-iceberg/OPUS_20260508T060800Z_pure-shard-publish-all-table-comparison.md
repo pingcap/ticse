@@ -59,4 +59,4 @@ Memory deltas:
 
 ## Recommendation
 
-Pure shard-level publish passes comfortably under the 16 GiB virtual memory cap and is much faster than row-key split 200k, but it does not beat the byte split 8 ranges/shard baseline. Keep byte split 8/shard as the current best throughput shape for this all-table 10 CPU / 16 GiB / 5x5 / max-file-rows=200000 profile; use pure shard-only as a simpler fallback when avoiding intra-shard splitting is preferred over peak elapsed time.
+Pure shard-level publish passes comfortably under the 16 GiB virtual memory cap and keeps the library surface simple: no public split planner, no supplied-plan publish path, and no playground byte-range knob. Even though the historical byte-range experiment was faster in this fixture, it was hacky and is no longer kept in the repository. The kept path is shard-only publish plus row-chunking and `max_file_rows` for memory control.

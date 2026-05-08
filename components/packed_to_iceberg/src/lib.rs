@@ -22,12 +22,12 @@ pub use error::{
 };
 pub use export::{
     ExportColumn, ExportColumns, ExportTableTarget, IcebergColumn, IcebergColumnBatch,
-    PackedExportRowKeyRange, PackedExportTableSplitPlan, ResolvedExportTable,
+    ResolvedExportTable,
 };
 pub use metadata::{
     IcebergMetadataFileFacts, IcebergSnapshotManifestFacts, IcebergTableMetadataExt,
     PackedExportDataFileTiming, PackedExportProgressObserver, PackedExportPublishReport,
-    PackedExportRowKeySplitPublishReport, WrittenIcebergObject,
+    WrittenIcebergObject,
 };
 pub use parquet::{IcebergDataFileFacts, IcebergParquetBytes};
 pub use row_schema::ExportRowSchema;
