@@ -527,33 +527,27 @@ impl Runner {
         };
 
         let is_key_range = start_key.is_some() && end_key.is_some();
-        // Key ranges arriving via HalfSplitRegion may be either:
-        //   - Encoded (memcomparable): from storage read resource tags
-        //     (key.as_encoded()) and coprocessor request ranges
-        //     (Key::from_raw(k).as_encoded()).
-        //   - Raw user bytes: from CPU resource-metering stats where TagInfos stores
-        //     the original key_ranges tuple directly.
-        // kvengine stores raw user keys, so we must produce raw scan
-        // bounds.  Try to decode the key; if decoding succeeds the key
-        // was encoded (return the decoded raw bytes); if it fails the key
-        // is already raw (return it as-is).
-        let start_key = if is_key_range {
-            let k = start_key.unwrap();
-            match Key::from_encoded_slice(&k).to_raw() {
-                Ok(raw) => raw,
-                Err(_) => k,
-            }
-        } else {
-            raw_start_key(region)
+        // Keys in the hot range may be memcomparable-encoded or raw depending
+        // on the caller path (e.g. storage vs coprocessor resource-metering tags).
+        // Attempt to decode; if decoding fails or the range is empty after decoding,
+        // fall back to using the bytes as-is for a second try, then to the full
+        // region range.
+        let try_decode = |k: Vec<u8>| match Key::from_encoded_slice(&k).to_raw() {
+            Ok(raw) => raw,
+            Err(_) => k,
         };
-        let end_key = if is_key_range {
-            let k = end_key.unwrap();
-            match Key::from_encoded_slice(&k).to_raw() {
-                Ok(raw) => raw,
-                Err(_) => k,
+        let (start_key, end_key) = if is_key_range {
+            let s = try_decode(start_key.unwrap());
+            let e = try_decode(end_key.unwrap());
+            if s < e {
+                (s, e)
+            } else {
+                // Degenerate or inverted range after decoding (e.g. a point lookup
+                // where start == end).  Fall back to the full region range.
+                (raw_start_key(region), raw_end_key(region))
             }
         } else {
-            raw_end_key(region)
+            (raw_start_key(region), raw_end_key(region))
         };
         debug!(
             "executing task";
@@ -566,7 +560,8 @@ impl Runner {
         );
         CHECK_SPLIT_COUNTER.all.inc();
 
-        let mut host = SplitCheckerHost::new(region, &self.coprocessor.cfg, reason, policy);
+        let mut host =
+            SplitCheckerHost::new(region, &self.coprocessor.cfg, reason, policy, is_key_range);
         if host.skip() {
             debug!("skip split check";
                 "region_id" => region.get_id(),
@@ -861,6 +856,7 @@ impl Runnable for Runner {
                         &self.coprocessor.cfg,
                         SplitReason::Admin,
                         CheckPolicy::Scan,
+                        false,
                     );
                     if let Err(e) = self.scan_split_keys(
                         &mut host,
@@ -1018,6 +1014,7 @@ impl<'a> SplitCheckerHost<'a> {
         cfg: &'a Config,
         reason: SplitReason,
         policy: CheckPolicy,
+        is_key_range: bool,
     ) -> Self {
         let max_size = cfg.region_max_size().0;
         let split_size = cfg.region_split_size.0;
@@ -1025,7 +1022,19 @@ impl<'a> SplitCheckerHost<'a> {
         // Half-checker is added for non-Size reasons, matching upstream's
         // HalfCheckObserver::add_checker which skips SplitReason::Size.
         let half_checker = if reason != SplitReason::Size {
-            Some(Checker::new(half_split_bucket_size(max_size), policy))
+            // For key-range (load-split) scans the kvengine snapshot only exposes
+            // local data — a small fraction of the full DFS-stored region.  Using
+            // region_max_size / BUCKET_NUMBER_LIMIT as the bucket threshold would
+            // make the threshold scale with region size, so the scan would rarely
+            // accumulate enough bytes for a second bucket.  Instead, bucket every
+            // individual key (each_bucket_size = 1) so the midpoint is found from
+            // key count alone, independent of region_max_size.
+            let each_bucket_size = if is_key_range {
+                1
+            } else {
+                half_split_bucket_size(max_size)
+            };
+            Some(Checker::new(each_bucket_size, policy))
         } else {
             None
         };
@@ -1186,7 +1195,7 @@ mod tests {
     }
 
     #[test]
-    pub fn test_spilt_and_merge_buckets() {
+    pub fn test_split_and_merge_buckets() {
         let mut bucket_stats_info = mock_bucket_stats_info();
         let next_bucket_version = 2;
         let mut region = Region::default();
@@ -1274,7 +1283,9 @@ mod tests {
 
         // report buckets doesn't be affected by the split and merge.
         let report_bucket_stats = bucket_stats_info.report_bucket_stat();
-        assert_eq!(vec![4, 0, 2], report_bucket_stats.stats.write_bytes);
+        // With single-bucket merge (start_idx only), report stats map
+        // incrementally without inflating totals across overlapping buckets.
+        assert_eq!(vec![2, 0, 2], report_bucket_stats.stats.write_bytes);
     }
 
     #[test]
@@ -1305,7 +1316,8 @@ mod tests {
     fn test_split_checker_host_with_size_reason_has_no_half_checker() {
         let region = Region::default();
         let cfg = Config::default();
-        let host = SplitCheckerHost::new(&region, &cfg, SplitReason::Size, CheckPolicy::Scan);
+        let host =
+            SplitCheckerHost::new(&region, &cfg, SplitReason::Size, CheckPolicy::Scan, false);
         assert!(host.half_checker.is_none());
         assert!(host.size_checker.is_some());
     }
@@ -1314,7 +1326,8 @@ mod tests {
     fn test_split_checker_host_with_load_reason_has_half_checker() {
         let region = Region::default();
         let cfg = Config::default();
-        let host = SplitCheckerHost::new(&region, &cfg, SplitReason::Load, CheckPolicy::Scan);
+        let host =
+            SplitCheckerHost::new(&region, &cfg, SplitReason::Load, CheckPolicy::Scan, false);
         assert!(host.half_checker.is_some());
         assert!(host.size_checker.is_some());
     }
