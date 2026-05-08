@@ -8280,6 +8280,75 @@ fn special_forms_short_circuit_guarded_domain_errors() {
         StoredValue::Text("safe".to_owned())
     );
 
+    let row_with_text = StoredRow {
+        values: vec![StoredValue::Text("safe".to_owned())],
+    };
+    let table_with_text = test_db9_table(&[Db9TypeKind::Db9TypeKindText]);
+    let coalesce_with_runtime_guard = test_db9_func_call(
+        "coalesce",
+        vec![
+            test_db9_column_expr(0, Db9TypeKind::Db9TypeKindText),
+            test_db9_func_expr(
+                "chr",
+                Db9TypeKind::Db9TypeKindText,
+                vec![test_db9_int32_const_expr(-1)],
+            ),
+        ],
+    );
+    let err = eval_function_call(
+        &coalesce_with_runtime_guard,
+        &table_with_text,
+        &row_with_text,
+    )
+    .unwrap_err();
+    assert_eq!(err.to_string(), "character number must be positive");
+
+    let coalesce_with_nested_fold_error = test_db9_func_call(
+        "coalesce",
+        vec![
+            test_db9_column_expr(0, Db9TypeKind::Db9TypeKindText),
+            test_db9_func_expr(
+                "left",
+                Db9TypeKind::Db9TypeKindText,
+                vec![
+                    test_db9_column_expr(0, Db9TypeKind::Db9TypeKindText),
+                    test_db9_func_expr(
+                        "abs",
+                        Db9TypeKind::Db9TypeKindInt32,
+                        vec![test_db9_int32_const_expr(i32::MIN)],
+                    ),
+                ],
+            ),
+        ],
+    );
+    let err = eval_function_call(
+        &coalesce_with_nested_fold_error,
+        &table_with_text,
+        &row_with_text,
+    )
+    .unwrap_err();
+    assert_eq!(err.to_string(), "integer out of range");
+
+    let in_list_with_runtime_match = test_db9_func_call(
+        "__db9_in_list",
+        vec![
+            test_db9_column_expr(0, Db9TypeKind::Db9TypeKindText),
+            test_db9_text_const_expr("safe"),
+            test_db9_func_expr(
+                "chr",
+                Db9TypeKind::Db9TypeKindText,
+                vec![test_db9_int32_const_expr(-1)],
+            ),
+        ],
+    );
+    let err = eval_function_call(
+        &in_list_with_runtime_match,
+        &table_with_text,
+        &row_with_text,
+    )
+    .unwrap_err();
+    assert_eq!(err.to_string(), "character number must be positive");
+
     fn sqrt_domain_error_predicate() -> Db9Expr {
         let mut binary = kvproto::db9_coprocessor::Db9BinaryExpr::default();
         binary.set_left(test_db9_func_expr(
@@ -8317,6 +8386,80 @@ fn special_forms_short_circuit_guarded_domain_errors() {
     or_expr.set_binary(or_binary);
     assert_eq!(
         eval_expr(&or_expr, &table, &row).unwrap(),
+        StoredValue::Boolean(true)
+    );
+
+    let bool_table = test_db9_table(&[Db9TypeKind::Db9TypeKindBoolean]);
+    let runtime_and = test_db9_binary_expr(
+        Db9BinaryOp::Db9BinaryOpAnd,
+        Db9TypeKind::Db9TypeKindBoolean,
+        test_db9_column_expr(0, Db9TypeKind::Db9TypeKindBoolean),
+        sqrt_domain_error_predicate(),
+    );
+    let err = eval_expr(
+        &runtime_and,
+        &bool_table,
+        &StoredRow {
+            values: vec![StoredValue::Boolean(false)],
+        },
+    )
+    .unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "cannot take square root of a negative number"
+    );
+
+    let runtime_or = test_db9_binary_expr(
+        Db9BinaryOp::Db9BinaryOpOr,
+        Db9TypeKind::Db9TypeKindBoolean,
+        test_db9_column_expr(0, Db9TypeKind::Db9TypeKindBoolean),
+        sqrt_domain_error_predicate(),
+    );
+    let err = eval_expr(
+        &runtime_or,
+        &bool_table,
+        &StoredRow {
+            values: vec![StoredValue::Boolean(true)],
+        },
+    )
+    .unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "cannot take square root of a negative number"
+    );
+
+    let float_table = test_db9_table(&[Db9TypeKind::Db9TypeKindFloat64]);
+    let negative_float_row = StoredRow {
+        values: vec![StoredValue::Float64(-1.0)],
+    };
+    let runtime_sqrt_predicate = test_db9_binary_expr(
+        Db9BinaryOp::Db9BinaryOpGt,
+        Db9TypeKind::Db9TypeKindBoolean,
+        test_db9_func_expr(
+            "sqrt",
+            Db9TypeKind::Db9TypeKindFloat64,
+            vec![test_db9_column_expr(0, Db9TypeKind::Db9TypeKindFloat64)],
+        ),
+        test_db9_float64_const_expr(0.0),
+    );
+    let and_false = test_db9_binary_expr(
+        Db9BinaryOp::Db9BinaryOpAnd,
+        Db9TypeKind::Db9TypeKindBoolean,
+        runtime_sqrt_predicate.clone(),
+        test_db9_bool_const_expr(false),
+    );
+    assert_eq!(
+        eval_expr(&and_false, &float_table, &negative_float_row).unwrap(),
+        StoredValue::Boolean(false)
+    );
+    let or_true = test_db9_binary_expr(
+        Db9BinaryOp::Db9BinaryOpOr,
+        Db9TypeKind::Db9TypeKindBoolean,
+        runtime_sqrt_predicate,
+        test_db9_bool_const_expr(true),
+    );
+    assert_eq!(
+        eval_expr(&or_true, &float_table, &negative_float_row).unwrap(),
         StoredValue::Boolean(true)
     );
 }
@@ -9203,6 +9346,8 @@ fn eval_function_call(
 ) -> Result<StoredValue> {
     let function_name = func_call.get_function_name().to_ascii_lowercase();
     if function_name == "coalesce" {
+        db9_precheck_coalesce_fold_candidates(func_call.get_args(), table, row)?;
+
         for arg in func_call.get_args() {
             let value = eval_expr(arg, table, row)?;
             if !value.is_null() {
@@ -10669,6 +10814,10 @@ fn eval_binary(
     table: &Db9TableInfo,
     row: &StoredRow,
 ) -> Result<StoredValue> {
+    if let Some(value) = db9_bool_fold_short_circuit_value(left, op, right, table, row)? {
+        return Ok(value);
+    }
+
     let left = eval_expr(left, table, row)?;
     match op {
         Db9BinaryOp::Db9BinaryOpAnd => {
@@ -10741,6 +10890,148 @@ fn sql_or(left: Option<bool>, right: Option<bool>) -> Option<bool> {
         (Some(false), Some(false)) => Some(false),
         _ => None,
     }
+}
+
+fn db9_expr_is_fold_candidate(expr: &Db9Expr) -> bool {
+    match expr.expr.as_ref() {
+        Some(Db9Expr_oneof_expr::Constant(_)) => true,
+        Some(Db9Expr_oneof_expr::ColumnRef(_)) | None => false,
+        Some(Db9Expr_oneof_expr::Binary(binary)) => {
+            db9_expr_is_fold_candidate(binary.get_left())
+                && db9_expr_is_fold_candidate(binary.get_right())
+        }
+        Some(Db9Expr_oneof_expr::Unary(unary)) => db9_expr_is_fold_candidate(unary.get_operand()),
+        Some(Db9Expr_oneof_expr::IsNull(is_null)) => db9_expr_is_fold_candidate(is_null.get_expr()),
+        Some(Db9Expr_oneof_expr::Cast(cast)) => db9_expr_is_fold_candidate(cast.get_expr()),
+        Some(Db9Expr_oneof_expr::FuncCall(func_call)) => {
+            func_call.get_args().iter().all(db9_expr_is_fold_candidate)
+        }
+    }
+}
+
+fn db9_precheck_fold_candidates(
+    expr: &Db9Expr,
+    table: &Db9TableInfo,
+    row: &StoredRow,
+) -> Result<()> {
+    if db9_expr_is_fold_candidate(expr) {
+        eval_expr(expr, table, row)?;
+        return Ok(());
+    }
+
+    match expr.expr.as_ref() {
+        Some(Db9Expr_oneof_expr::Binary(binary))
+            if matches!(
+                binary.get_op(),
+                Db9BinaryOp::Db9BinaryOpAnd | Db9BinaryOp::Db9BinaryOpOr
+            ) =>
+        {
+            let _ = db9_bool_fold_short_circuit_value(
+                binary.get_left(),
+                binary.get_op(),
+                binary.get_right(),
+                table,
+                row,
+            )?;
+            Ok(())
+        }
+        Some(Db9Expr_oneof_expr::Binary(binary)) => {
+            db9_precheck_fold_candidates(binary.get_left(), table, row)?;
+            db9_precheck_fold_candidates(binary.get_right(), table, row)
+        }
+        Some(Db9Expr_oneof_expr::Unary(unary)) => {
+            db9_precheck_fold_candidates(unary.get_operand(), table, row)
+        }
+        Some(Db9Expr_oneof_expr::IsNull(is_null)) => {
+            db9_precheck_fold_candidates(is_null.get_expr(), table, row)
+        }
+        Some(Db9Expr_oneof_expr::Cast(cast)) => {
+            db9_precheck_fold_candidates(cast.get_expr(), table, row)
+        }
+        Some(Db9Expr_oneof_expr::FuncCall(func_call)) => {
+            if func_call
+                .get_function_name()
+                .eq_ignore_ascii_case("coalesce")
+            {
+                db9_precheck_coalesce_fold_candidates(func_call.get_args(), table, row)
+            } else {
+                for arg in func_call.get_args() {
+                    db9_precheck_fold_candidates(arg, table, row)?;
+                }
+                Ok(())
+            }
+        }
+        Some(Db9Expr_oneof_expr::Constant(_)) | Some(Db9Expr_oneof_expr::ColumnRef(_)) | None => {
+            Ok(())
+        }
+    }
+}
+
+fn db9_precheck_coalesce_fold_candidates(
+    args: &[Db9Expr],
+    table: &Db9TableInfo,
+    row: &StoredRow,
+) -> Result<()> {
+    for arg in args {
+        if db9_expr_is_fold_candidate(arg) {
+            let value = eval_expr(arg, table, row)?;
+            if !value.is_null() {
+                break;
+            }
+        } else {
+            db9_precheck_fold_candidates(arg, table, row)?;
+        }
+    }
+    Ok(())
+}
+
+fn db9_bool_fold_short_circuit_value(
+    left: &Db9Expr,
+    op: Db9BinaryOp,
+    right: &Db9Expr,
+    table: &Db9TableInfo,
+    row: &StoredRow,
+) -> Result<Option<StoredValue>> {
+    if !matches!(op, Db9BinaryOp::Db9BinaryOpAnd | Db9BinaryOp::Db9BinaryOpOr) {
+        return Ok(None);
+    }
+    if let Some(value) = db9_bool_fold_arg(left, op, table, row)? {
+        return Ok(Some(value));
+    }
+    db9_bool_fold_arg(right, op, table, row)
+}
+
+fn db9_bool_fold_arg(
+    expr: &Db9Expr,
+    op: Db9BinaryOp,
+    table: &Db9TableInfo,
+    row: &StoredRow,
+) -> Result<Option<StoredValue>> {
+    if let Some(Db9Expr_oneof_expr::Binary(binary)) = expr.expr.as_ref() {
+        if binary.get_op() == op {
+            return db9_bool_fold_short_circuit_value(
+                binary.get_left(),
+                op,
+                binary.get_right(),
+                table,
+                row,
+            );
+        }
+    }
+
+    if db9_expr_is_fold_candidate(expr) {
+        let value = eval_expr(expr, table, row)?;
+        let value_bool = value.as_sql_bool()?;
+        let determines = match (op, value_bool) {
+            (Db9BinaryOp::Db9BinaryOpAnd, Some(false)) => true,
+            (Db9BinaryOp::Db9BinaryOpOr, Some(true)) => true,
+            _ => false,
+        };
+        return Ok(determines.then_some(value));
+    }
+
+    db9_precheck_fold_candidates(expr, table, row)?;
+    Ok(None)
 }
 
 fn values_equal(left: &StoredValue, right: &StoredValue) -> Result<Option<bool>> {
