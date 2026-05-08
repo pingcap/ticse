@@ -146,9 +146,9 @@ pub(in super::super) fn eval_trunc_function(
     function_name: &str,
     args: Vec<StoredValue>,
 ) -> Result<StoredValue> {
-    if !(1..=2).contains(&args.len()) {
+    if args.len() != 1 {
         return Err(Error::Other(format!(
-            "DB9 function '{}' expects 1 or 2 args, got {}",
+            "DB9 function '{}' expects 1 args, got {}",
             function_name,
             args.len()
         )));
@@ -156,26 +156,11 @@ pub(in super::super) fn eval_trunc_function(
 
     let mut iter = args.into_iter();
     let value = iter.next().unwrap();
-    let precision = match iter.next() {
-        None => 0,
-        Some(StoredValue::Null) => return Ok(StoredValue::Null),
-        Some(StoredValue::Int32(value)) => value,
-        Some(value @ StoredValue::Int64(_)) => {
-            let Some(value) = integer_value_as_i32(function_name, "precision", value)? else {
-                return Ok(StoredValue::Null);
-            };
-            value
-        }
-        Some(_) => return Ok(StoredValue::Null),
-    };
 
     match value {
-        StoredValue::Float64(value) => {
-            let factor = 10_f64.powi(precision);
-            Ok(StoredValue::Float64((value * factor).trunc() / factor))
-        }
-        StoredValue::Int32(value) => Ok(StoredValue::Int32(value)),
-        StoredValue::Int64(value) => Ok(StoredValue::Int64(value)),
+        StoredValue::Float64(value) => Ok(StoredValue::Float64(value.trunc())),
+        StoredValue::Int32(value) => Ok(StoredValue::Float64((value as f64).trunc())),
+        StoredValue::Int64(value) => Ok(StoredValue::Float64((value as f64).trunc())),
         _ => Ok(StoredValue::Null),
     }
 }
@@ -903,9 +888,9 @@ pub(in super::super) fn eval_round_function(
     function_name: &str,
     args: Vec<StoredValue>,
 ) -> Result<StoredValue> {
-    if !(1..=2).contains(&args.len()) {
+    if args.len() != 1 {
         return Err(Error::Other(format!(
-            "DB9 function '{}' expects 1 or 2 args, got {}",
+            "DB9 function '{}' expects 1 args, got {}",
             function_name,
             args.len()
         )));
@@ -913,26 +898,11 @@ pub(in super::super) fn eval_round_function(
 
     let mut iter = args.into_iter();
     let value = iter.next().unwrap();
-    let precision = match iter.next() {
-        None => 0,
-        Some(StoredValue::Null) => return Ok(StoredValue::Null),
-        Some(StoredValue::Int32(value)) => value,
-        Some(value @ StoredValue::Int64(_)) => {
-            let Some(value) = integer_value_as_i32(function_name, "precision", value)? else {
-                return Ok(StoredValue::Null);
-            };
-            value
-        }
-        Some(_) => return Ok(StoredValue::Null),
-    };
 
     match value {
-        StoredValue::Float64(value) => {
-            let factor = 10_f64.powi(precision);
-            Ok(StoredValue::Float64((value * factor).round() / factor))
-        }
-        StoredValue::Int32(value) => Ok(StoredValue::Int32(value)),
-        StoredValue::Int64(value) => Ok(StoredValue::Int64(value)),
+        StoredValue::Float64(value) => Ok(StoredValue::Float64(value.round())),
+        StoredValue::Int32(value) => Ok(StoredValue::Float64((value as f64).round())),
+        StoredValue::Int64(value) => Ok(StoredValue::Float64((value as f64).round())),
         _ => Ok(StoredValue::Null),
     }
 }
