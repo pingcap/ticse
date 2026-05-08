@@ -664,7 +664,10 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                     record_network_in_bytes(tracker.metrics.grpc_req_size);
                 });
 
-                KV_COMMAND_COUNTER_VEC_STATIC.get(CMD).inc();
+                KV_COMMAND_COUNTER_VEC_STATIC
+                    .get(CMD)
+                    .get(CommandSourceKind::external)
+                    .inc();
                 SCHED_COMMANDS_PRI_COUNTER_VEC_STATIC
                     .get(priority_tag)
                     .inc();
@@ -832,7 +835,10 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         clear_tls_tracker_token();
         let res = self.read_pool.spawn_handle(
             async move {
-                KV_COMMAND_COUNTER_VEC_STATIC.get(CMD).inc();
+                KV_COMMAND_COUNTER_VEC_STATIC
+                    .get(CMD)
+                    .get(CommandSourceKind::external)
+                    .inc();
                 KV_COMMAND_KEYREAD_HISTOGRAM_STATIC
                     .get(CMD)
                     .observe(requests.len() as f64);
@@ -1065,7 +1071,10 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                     record_network_in_bytes(tracker.metrics.grpc_req_size);
                 });
 
-                KV_COMMAND_COUNTER_VEC_STATIC.get(CMD).inc();
+                KV_COMMAND_COUNTER_VEC_STATIC
+                    .get(CMD)
+                    .get(CommandSourceKind::external)
+                    .inc();
                 SCHED_COMMANDS_PRI_COUNTER_VEC_STATIC
                     .get(priority_tag)
                     .inc();
@@ -1294,7 +1303,10 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                         record_network_in_bytes(tracker.metrics.grpc_req_size);
                     });
                 }
-                KV_COMMAND_COUNTER_VEC_STATIC.get(CMD).inc();
+                KV_COMMAND_COUNTER_VEC_STATIC
+                    .get(CMD)
+                    .get(CommandSourceKind::external)
+                    .inc();
                 SCHED_COMMANDS_PRI_COUNTER_VEC_STATIC
                     .get(priority_tag)
                     .inc();
@@ -1530,7 +1542,10 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                     });
                 }
 
-                KV_COMMAND_COUNTER_VEC_STATIC.get(CMD).inc();
+                KV_COMMAND_COUNTER_VEC_STATIC
+                    .get(CMD)
+                    .get(CommandSourceKind::external)
+                    .inc();
                 SCHED_COMMANDS_PRI_COUNTER_VEC_STATIC
                     .get(priority_tag)
                     .inc();
@@ -1908,7 +1923,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         if let Some(Some(Err(e))) = try_poll(res) {
             return Err(Error::from(e));
         }
-        KV_COMMAND_COUNTER_VEC_STATIC.delete_range.inc();
+        KV_COMMAND_COUNTER_VEC_STATIC.delete_range.external.inc();
         Ok(())
     }
 
@@ -1929,7 +1944,10 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
 
         let res = self.read_pool.spawn_handle(
             async move {
-                KV_COMMAND_COUNTER_VEC_STATIC.get(CMD).inc();
+                KV_COMMAND_COUNTER_VEC_STATIC
+                    .get(CMD)
+                    .get(CommandSourceKind::external)
+                    .inc();
                 SCHED_COMMANDS_PRI_COUNTER_VEC_STATIC
                     .get(priority_tag)
                     .inc();
@@ -2019,7 +2037,10 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
 
         let res = self.read_pool.spawn_handle(
             async move {
-                KV_COMMAND_COUNTER_VEC_STATIC.get(CMD).inc();
+                KV_COMMAND_COUNTER_VEC_STATIC
+                    .get(CMD)
+                    .get(CommandSourceKind::external)
+                    .inc();
                 SCHED_COMMANDS_PRI_COUNTER_VEC_STATIC
                     .get(priority_tag)
                     .inc();
@@ -2146,7 +2167,10 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         let res = self.read_pool.spawn_handle(
             async move {
                 let mut key_ranges = vec![];
-                KV_COMMAND_COUNTER_VEC_STATIC.get(CMD).inc();
+                KV_COMMAND_COUNTER_VEC_STATIC
+                    .get(CMD)
+                    .get(CommandSourceKind::external)
+                    .inc();
                 SCHED_COMMANDS_PRI_COUNTER_VEC_STATIC
                     .get(priority_tag)
                     .inc();
@@ -2321,7 +2345,10 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                     .unwrap_or_else(|| Err(box_err!("stale command")))
                     .map_err(Error::from),
             );
-            KV_COMMAND_COUNTER_VEC_STATIC.get(CMD).inc();
+            KV_COMMAND_COUNTER_VEC_STATIC
+                .get(CMD)
+                .get(CommandSourceKind::external)
+                .inc();
             SCHED_STAGE_COUNTER_VEC.get(CMD).write_finish.inc();
             SCHED_HISTOGRAM_VEC_STATIC
                 .get(CMD)
@@ -2422,7 +2449,10 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                     .unwrap_or_else(|| Err(box_err!("stale command")))
                     .map_err(Error::from),
             );
-            KV_COMMAND_COUNTER_VEC_STATIC.get(CMD).inc();
+            KV_COMMAND_COUNTER_VEC_STATIC
+                .get(CMD)
+                .get(CommandSourceKind::external)
+                .inc();
             SCHED_STAGE_COUNTER_VEC.get(CMD).write_finish.inc();
             SCHED_HISTOGRAM_VEC_STATIC
                 .get(CMD)
@@ -2484,7 +2514,10 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                     .unwrap_or_else(|| Err(box_err!("stale command")))
                     .map_err(Error::from),
             );
-            KV_COMMAND_COUNTER_VEC_STATIC.get(CMD).inc();
+            KV_COMMAND_COUNTER_VEC_STATIC
+                .get(CMD)
+                .get(CommandSourceKind::external)
+                .inc();
             SCHED_STAGE_COUNTER_VEC.get(CMD).write_finish.inc();
             SCHED_HISTOGRAM_VEC_STATIC
                 .get(CMD)
@@ -2535,7 +2568,10 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                     .unwrap_or_else(|| Err(box_err!("stale command")))
                     .map_err(Error::from),
             );
-            KV_COMMAND_COUNTER_VEC_STATIC.get(CMD).inc();
+            KV_COMMAND_COUNTER_VEC_STATIC
+                .get(CMD)
+                .get(CommandSourceKind::external)
+                .inc();
             SCHED_STAGE_COUNTER_VEC.get(CMD).write_finish.inc();
             SCHED_HISTOGRAM_VEC_STATIC
                 .get(CMD)
@@ -2593,7 +2629,10 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                     .unwrap_or_else(|| Err(box_err!("stale command")))
                     .map_err(Error::from),
             );
-            KV_COMMAND_COUNTER_VEC_STATIC.get(CMD).inc();
+            KV_COMMAND_COUNTER_VEC_STATIC
+                .get(CMD)
+                .get(CommandSourceKind::external)
+                .inc();
             SCHED_STAGE_COUNTER_VEC.get(CMD).write_finish.inc();
             SCHED_HISTOGRAM_VEC_STATIC
                 .get(CMD)
@@ -2631,7 +2670,10 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
 
         let res = self.read_pool.spawn_handle(
             async move {
-                KV_COMMAND_COUNTER_VEC_STATIC.get(CMD).inc();
+                KV_COMMAND_COUNTER_VEC_STATIC
+                    .get(CMD)
+                    .get(CommandSourceKind::external)
+                    .inc();
                 SCHED_COMMANDS_PRI_COUNTER_VEC_STATIC
                     .get(priority_tag)
                     .inc();
@@ -2768,7 +2810,10 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
 
         let res = self.read_pool.spawn_handle(
             async move {
-                KV_COMMAND_COUNTER_VEC_STATIC.get(CMD).inc();
+                KV_COMMAND_COUNTER_VEC_STATIC
+                    .get(CMD)
+                    .get(CommandSourceKind::external)
+                    .inc();
                 SCHED_COMMANDS_PRI_COUNTER_VEC_STATIC
                     .get(priority_tag)
                     .inc();
@@ -2920,7 +2965,10 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
 
         let res = self.read_pool.spawn_handle(
             async move {
-                KV_COMMAND_COUNTER_VEC_STATIC.get(CMD).inc();
+                KV_COMMAND_COUNTER_VEC_STATIC
+                    .get(CMD)
+                    .get(CommandSourceKind::external)
+                    .inc();
                 SCHED_COMMANDS_PRI_COUNTER_VEC_STATIC
                     .get(priority_tag)
                     .inc();
@@ -3093,7 +3141,10 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
 
         let res = self.read_pool.spawn_handle(
             async move {
-                KV_COMMAND_COUNTER_VEC_STATIC.get(CMD).inc();
+                KV_COMMAND_COUNTER_VEC_STATIC
+                    .get(CMD)
+                    .get(CommandSourceKind::external)
+                    .inc();
                 SCHED_COMMANDS_PRI_COUNTER_VEC_STATIC
                     .get(priority_tag)
                     .inc();

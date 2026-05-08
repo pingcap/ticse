@@ -21,6 +21,7 @@ pub(crate) mod pessimistic_rollback;
 pub(crate) mod pessimistic_rollback_read_phase;
 pub(crate) mod prewrite;
 pub(crate) mod resolve_lock;
+pub(crate) mod resolve_lock_background;
 pub(crate) mod resolve_lock_lite;
 pub(crate) mod resolve_lock_readphase;
 pub(crate) mod rollback;
@@ -58,6 +59,7 @@ pub use pessimistic_rollback::PessimisticRollback;
 pub use pessimistic_rollback_read_phase::PessimisticRollbackReadPhase;
 pub use prewrite::{one_pc_commit, Prewrite, PrewritePessimistic};
 pub use resolve_lock::{ResolveLock, RESOLVE_LOCK_BATCH_SIZE};
+pub use resolve_lock_background::ResolveLockBackground;
 pub use resolve_lock_lite::ResolveLockLite;
 pub use resolve_lock_readphase::ResolveLockReadPhase;
 pub use rollback::Rollback;
@@ -106,6 +108,7 @@ pub enum Command {
     TxnHeartBeat(TxnHeartBeat),
     CheckTxnStatus(CheckTxnStatus),
     CheckSecondaryLocks(CheckSecondaryLocks),
+    ResolveLockBackground(ResolveLockBackground),
     ResolveLockReadPhase(ResolveLockReadPhase),
     ResolveLock(ResolveLock),
     ResolveLockLite(ResolveLockLite),
@@ -393,7 +396,13 @@ impl From<ResolveLockRequest> for TypedCommand<()> {
                 .map(|info| (info.txn.into(), info.status.into()))
                 .collect()
         };
-        if !txn_file_status.is_empty() {
+        if req.get_is_async()
+            && resolve_keys.is_empty()
+            && !req.get_is_txn_file()
+            && txn_file_status.is_empty()
+        {
+            ResolveLockBackground::new(txn_status, None, req.take_context())
+        } else if !txn_file_status.is_empty() {
             ResolveLock::new(
                 txn_status,
                 None,
@@ -684,6 +693,7 @@ impl Command {
             Command::TxnHeartBeat(t) => t,
             Command::CheckTxnStatus(t) => t,
             Command::CheckSecondaryLocks(t) => t,
+            Command::ResolveLockBackground(t) => t,
             Command::ResolveLockReadPhase(t) => t,
             Command::ResolveLock(t) => t,
             Command::ResolveLockLite(t) => t,
@@ -712,6 +722,7 @@ impl Command {
             Command::TxnHeartBeat(t) => t,
             Command::CheckTxnStatus(t) => t,
             Command::CheckSecondaryLocks(t) => t,
+            Command::ResolveLockBackground(t) => t,
             Command::ResolveLockReadPhase(t) => t,
             Command::ResolveLock(t) => t,
             Command::ResolveLockLite(t) => t,
@@ -733,6 +744,7 @@ impl Command {
         statistics: &mut Statistics,
     ) -> Result<ProcessResult> {
         match self {
+            Command::ResolveLockBackground(t) => t.process_read(snapshot, statistics).await,
             Command::ResolveLockReadPhase(t) => t.process_read(snapshot, statistics).await,
             Command::MvccByKey(t) => t.process_read(snapshot, statistics).await,
             Command::MvccByStartTs(t) => t.process_read(snapshot, statistics).await,
