@@ -22,6 +22,14 @@ jobs:
       LOG_LEVEL: INFO
       EXTRA_CARGO_ARGS: --no-run
       CARGO_UNSTABLE_SPARSE_REGISTRY: true
+      RUSTC_WRAPPER: sccache
+      SCCACHE_BUCKET: ${{ vars.MINIO_SCCACHE_BUCKET }}
+      SCCACHE_ENDPOINT: ${{ secrets.MINIO_ENDPOINT }}
+      SCCACHE_REGION: us-east-1
+      SCCACHE_S3_USE_SSL: "false"
+      SCCACHE_S3_KEY_PREFIX: ${{ vars.MINIO_SCCACHE_PREFIX }}
+      AWS_ACCESS_KEY_ID: ${{ secrets.MINIO_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.MINIO_SECRET_ACCESS_KEY }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -49,6 +57,8 @@ jobs:
           [source.aliyun]
           registry = "sparse+https://mirrors.aliyun.com/crates.io-index/"
           EOF
+      - name: Set up sccache
+        uses: mozilla-actions/sccache-action@v0.0.10
       - name: Run random tests
         env:
           CARGO_INCREMENTAL: "0"
