@@ -592,6 +592,7 @@ impl Runnable for ReadPoolConfigRunner {
                 if s != self.core_thread_count {
                     self.handle.scale_pool_size(s);
                     self.core_thread_count = s;
+                    self.max_thread_count = s;
                     self.cur_thread_count = s;
                     self.notify_pool_size_change(s);
                 }

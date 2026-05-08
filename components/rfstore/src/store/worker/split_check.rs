@@ -527,28 +527,31 @@ impl Runner {
         };
 
         let is_key_range = start_key.is_some() && end_key.is_some();
-        // Key ranges arriving via HalfSplitRegion are always encoded
-        // (Key::from_raw(k).into_encoded()), both from storage read resource tags
-        // and from coprocessor request ranges.  kvengine stores raw user keys, so
-        // decode before scanning.  Decoding should never fail for well-formed input;
-        // on error warn and fall back to the region boundary.
+        // Key ranges arriving via HalfSplitRegion may be either:
+        //   - Encoded (memcomparable): from storage read resource tags
+        //     (key.as_encoded()) and coprocessor request ranges
+        //     (Key::from_raw(k).as_encoded()).
+        //   - Raw user bytes: from CPU resource-metering stats where TagInfos stores
+        //     the original key_ranges tuple directly.
+        // kvengine stores raw user keys, so we must produce raw scan
+        // bounds.  Try to decode the key; if decoding succeeds the key
+        // was encoded (return the decoded raw bytes); if it fails the key
+        // is already raw (return it as-is).
         let start_key = if is_key_range {
             let k = start_key.unwrap();
-            Key::from_encoded_slice(&k).to_raw().unwrap_or_else(|e| {
-                warn!("split check: failed to decode start key, using region start";
-                    "region_id" => region_id, "err" => %e);
-                raw_start_key(region)
-            })
+            match Key::from_encoded_slice(&k).to_raw() {
+                Ok(raw) => raw,
+                Err(_) => k,
+            }
         } else {
             raw_start_key(region)
         };
         let end_key = if is_key_range {
             let k = end_key.unwrap();
-            Key::from_encoded_slice(&k).to_raw().unwrap_or_else(|e| {
-                warn!("split check: failed to decode end key, using region end";
-                    "region_id" => region_id, "err" => %e);
-                raw_end_key(region)
-            })
+            match Key::from_encoded_slice(&k).to_raw() {
+                Ok(raw) => raw,
+                Err(_) => k,
+            }
         } else {
             raw_end_key(region)
         };

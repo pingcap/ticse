@@ -1293,18 +1293,18 @@ pub fn merge_bucket_stats<C: AsRef<[u8]>, I: AsRef<[u8]>>(
     for new_idx in 0..(incoming.len() - 1) {
         let start = &incoming[new_idx];
         let end = &incoming[new_idx + 1];
-        if let Some((start_idx, end_idx)) = find_overlay_ranges((start.as_ref(), end.as_ref()), cur)
+        if let Some((start_idx, _end_idx)) =
+            find_overlay_ranges((start.as_ref(), end.as_ref()), cur)
         {
-            for cur_idx in start_idx..=end_idx {
-                stats_add!(cur_stats, cur_idx, delta_stats, new_idx, read_bytes);
-                stats_add!(cur_stats, cur_idx, delta_stats, new_idx, write_bytes);
+            let cur_idx = start_idx;
+            stats_add!(cur_stats, cur_idx, delta_stats, new_idx, read_bytes);
+            stats_add!(cur_stats, cur_idx, delta_stats, new_idx, write_bytes);
 
-                stats_add!(cur_stats, cur_idx, delta_stats, new_idx, read_qps);
-                stats_add!(cur_stats, cur_idx, delta_stats, new_idx, write_qps);
+            stats_add!(cur_stats, cur_idx, delta_stats, new_idx, read_qps);
+            stats_add!(cur_stats, cur_idx, delta_stats, new_idx, write_qps);
 
-                stats_add!(cur_stats, cur_idx, delta_stats, new_idx, read_keys);
-                stats_add!(cur_stats, cur_idx, delta_stats, new_idx, write_keys);
-            }
+            stats_add!(cur_stats, cur_idx, delta_stats, new_idx, read_keys);
+            stats_add!(cur_stats, cur_idx, delta_stats, new_idx, write_keys);
         }
     }
 }
@@ -1332,7 +1332,7 @@ pub fn simple_merge_bucket_write_stats(cur: &mut BucketStat, incoming: &BucketSt
 }
 
 pub fn grpc_error_is_unimplemented(e: &Error) -> bool {
-    if let Error::Grpc(grpcio::Error::RpcFailure(ref status)) = e {
+    if let Error::Grpc(grpcio::Error::RpcFailure(status)) = e {
         status.code() == grpcio::RpcStatusCode::UNIMPLEMENTED
     } else {
         false
@@ -1527,7 +1527,7 @@ mod test {
             (
                 (vec![b"k1", b"k3", b"k5", b"k7", b"k9"], vec![1, 1, 1, 1]),
                 (vec![b"k0", b"k6", b"k8"], vec![1, 1]),
-                vec![2, 2, 3, 2],
+                vec![2, 1, 2, 1],
             ),
             (
                 (vec![b"k0", b"k6", b"k8"], vec![1, 1]),
@@ -1535,7 +1535,7 @@ mod test {
                     vec![b"k1", b"k3", b"k5", b"k7", b"k9", b"ka"],
                     vec![1, 1, 1, 1, 1],
                 ),
-                vec![4, 3],
+                vec![4, 2],
             ),
             (
                 (vec![b"k4", b"k6", b"kb"], vec![1, 1]),
@@ -1543,7 +1543,7 @@ mod test {
                     vec![b"k1", b"k3", b"k5", b"k7", b"k9", b"ka"],
                     vec![1, 1, 1, 1, 1],
                 ),
-                vec![3, 4],
+                vec![3, 3],
             ),
             (
                 (vec![b"k3", b"k5", b"k7"], vec![1, 1]),
@@ -1558,7 +1558,7 @@ mod test {
             (
                 (vec![b"", b"k1", b""], vec![1, 1]),
                 (vec![b"", b"k2", b""], vec![1, 1]),
-                vec![2, 3],
+                vec![2, 2],
             ),
             (
                 (vec![b"", b""], vec![1]),
@@ -1568,7 +1568,7 @@ mod test {
             (
                 (vec![b"", b"k1", b""], vec![1, 1]),
                 (vec![b"", b""], vec![1]),
-                vec![2, 2],
+                vec![2, 1],
             ),
             (
                 (vec![b"", b"k1", b""], vec![1, 1]),
