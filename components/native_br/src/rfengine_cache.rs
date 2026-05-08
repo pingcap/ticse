@@ -22,6 +22,7 @@ const CONSERVATIVE_MIN_GC_DURATION: Duration = Duration::from_secs(8 * 60);
 
 use crate::{
     archive::get_cluster_backup_file_and_meta,
+    common::StoreRlogSourceInventory,
     error::Error,
     metrics::{NATIVE_BR_RFENGINE_CACHE_HIT, NATIVE_BR_RFENGINE_CACHE_MISS},
     restore::RestoreConfig,
@@ -50,6 +51,7 @@ impl RfEngineCache {
                 backup_ts: 0,
                 conservative_safe_ts: 0,
                 engines: HashMap::new(),
+                source_inventories: HashMap::new(),
                 keyspace_ids: Vec::new(),
             })),
             keyspace_tasks: Arc::new(RwLock::new(HashMap::new())),
@@ -65,6 +67,7 @@ struct RfEngineCacheCore {
     backup_ts: u64,
     conservative_safe_ts: u64,
     engines: HashMap<u64, RfEngine>,
+    source_inventories: HashMap<u64, StoreRlogSourceInventory>,
     keyspace_ids: Vec<u32>,
 }
 
@@ -79,7 +82,7 @@ impl RfEngineCache {
         keyspace_id: u32,
         truncate_ts: u64,
         dir: &Path,
-    ) -> Option<RfEngine> {
+    ) -> Option<(RfEngine, StoreRlogSourceInventory)> {
         let core = self.core.read().unwrap();
         if truncate_ts > core.backup_ts || truncate_ts < core.conservative_safe_ts {
             info!(
@@ -108,6 +111,17 @@ impl RfEngineCache {
                 return None;
             }
         };
+        let source_inventory = match core.source_inventories.get(&store_id).cloned() {
+            Some(source_inventory) => source_inventory,
+            None => {
+                info!(
+                    "RfengineCache miss for keyspace {}, store {} source inventory not found",
+                    keyspace_id, store_id,
+                );
+                NATIVE_BR_RFENGINE_CACHE_MISS.inc();
+                return None;
+            }
+        };
         let mut cfg = RfEngineConfig::default();
         // As we may need to truncate some peers during recover, so write maybe called.
         // Use a small value to reduce disk usage.
@@ -124,7 +138,7 @@ impl RfEngineCache {
         } else {
             NATIVE_BR_RFENGINE_CACHE_MISS.inc();
         }
-        cloned
+        cloned.map(|engine| (engine, source_inventory))
     }
 
     pub fn register_keyspace(&self, keyspace_id: u32, truncate_ts: u64) {
@@ -179,6 +193,7 @@ impl RfEngineCache {
         for (_, engine) in core.engines.drain() {
             let _ = fs::remove_dir_all(engine.dir.as_path());
         }
+        core.source_inventories.clear();
         for store_meta in backup_meta.get_stores() {
             let store_keyspace_ids = self.get_store_keyspace_ids(store_meta, &keyspace_ids);
             if store_keyspace_ids.is_empty() {
@@ -195,7 +210,7 @@ impl RfEngineCache {
             config.raft_store.raftdb_path = rf_engine_path.to_str().unwrap().to_string();
             config.rfengine.disable_compaction = true;
             config.rfengine.cli_mode = true;
-            let rfengine = BackupCluster::setup_raft_engine_for_lightweight(
+            let (rfengine, source_inventory) = BackupCluster::setup_raft_engine_for_lightweight(
                 &tag,
                 store_meta.get_store_id(),
                 store_keyspace_ids,
@@ -210,6 +225,7 @@ impl RfEngineCache {
                 false,
             )?;
             core.engines.insert(store_id, rfengine);
+            core.source_inventories.insert(store_id, source_inventory);
         }
         core.backup_ts = backup_meta.get_backup_ts();
         core.conservative_safe_ts =
