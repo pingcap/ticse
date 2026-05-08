@@ -614,6 +614,8 @@ impl CloudDeltaScanner {
                         self.lock_iter.next().await;
                         self.stats.lock.next_tombstone += self.lock_iter.take_skipped_tombstones();
                         self.stats.lock.next += 1;
+                        self.stats.lock.flow_stats.read_keys += 1;
+                        self.stats.lock.flow_stats.read_bytes += raw_key_len + val_len;
                         continue;
                     }
 
@@ -1028,7 +1030,8 @@ mod tests {
         let active_key = kb.i_to_outer_key(203);
         let filtered_lock = lock_bytes_with_type(&filtered_key, 20, LockType::Lock);
         let active_lock = lock_bytes(&active_key, 21);
-        let expected_read_bytes = active_key.len() + active_lock.len();
+        let expected_read_bytes =
+            filtered_key.len() + filtered_lock.len() + active_key.len() + active_lock.len();
 
         // The first visible entry is a lock-only prewrite. It should be read
         // and counted in CfStatistics, but filtered out from scanner output.
@@ -1065,7 +1068,7 @@ mod tests {
         let stats = scanner.take_statistics();
         assert_eq!(stats.lock.next, 2);
         assert_eq!(stats.lock.next_tombstone, 2);
-        assert_eq!(stats.lock.flow_stats.read_keys, 1);
+        assert_eq!(stats.lock.flow_stats.read_keys, 2);
         assert_eq!(stats.lock.flow_stats.read_bytes, expected_read_bytes);
         assert_eq!(stats.lock.processed_keys, 1);
     }

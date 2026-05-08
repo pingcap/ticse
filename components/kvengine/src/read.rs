@@ -1934,6 +1934,12 @@ impl Iterator {
         self.key.starts_with(prefix)
     }
 
+    /// Returns and clears the number of internal tombstones skipped since the
+    /// previous call.
+    ///
+    /// Call this right after seek/range-positioning or next-style operations so
+    /// the caller can attribute the skipped tombstones to the matching scan
+    /// statistic bucket.
     pub fn take_skipped_tombstones(&mut self) -> usize {
         std::mem::take(&mut self.skipped_tombstones)
     }
