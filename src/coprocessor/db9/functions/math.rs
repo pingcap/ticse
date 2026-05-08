@@ -83,13 +83,16 @@ pub(in super::super) fn eval_shift_function(
         return Ok(StoredValue::Null);
     }
 
-    let shift = stored_value_to_i64(&right).ok_or_else(|| {
-        Error::Other(format!(
-            "DB9 bitwise {} not supported for {}",
-            op_name,
-            right.kind_name()
-        ))
-    })?;
+    let shift = match right {
+        StoredValue::Int32(value) => value,
+        other => {
+            return Err(Error::Other(format!(
+                "DB9 bitwise {} requires Int32 shift count, got {}",
+                op_name,
+                other.kind_name()
+            )));
+        }
+    };
 
     match left {
         StoredValue::Int32(value) => {
@@ -181,6 +184,22 @@ where
     })
 }
 
+pub(in super::super) fn eval_float64_checked_unary_math_function<F>(
+    function_name: &str,
+    args: Vec<StoredValue>,
+    f: F,
+) -> Result<StoredValue>
+where
+    F: FnOnce(f64) -> Result<f64>,
+{
+    eval_unary_function(function_name, args, |value| {
+        match numeric_value_as_f64(value)? {
+            Some(value) => Ok(StoredValue::Float64(f(value)?)),
+            None => Ok(StoredValue::Null),
+        }
+    })
+}
+
 fn invalid_argument_for_power_function(message: &str) -> Error {
     Error::Other(message.to_owned())
 }
@@ -193,6 +212,10 @@ fn numeric_value_out_of_range(message: &str) -> Error {
     Error::Other(message.to_owned())
 }
 
+fn float_underflow_error() -> Error {
+    numeric_value_out_of_range("value out of range: underflow")
+}
+
 fn trig_inverse_input_out_of_range(value: f64) -> bool {
     !value.is_nan() && !(-1.0..=1.0).contains(&value)
 }
@@ -201,6 +224,9 @@ fn checked_float_exp(value: f64) -> Result<f64> {
     let result = value.exp();
     if value.is_finite() && result.is_infinite() {
         return Err(numeric_value_out_of_range("value overflows numeric format"));
+    }
+    if value.is_finite() && result == 0.0 {
+        return Err(float_underflow_error());
     }
     Ok(result)
 }
@@ -219,6 +245,97 @@ fn checked_float_power(base: f64, exponent: f64) -> Result<f64> {
 
     let result = base.powf(exponent);
     if base.is_finite() && exponent.is_finite() && result.is_infinite() {
+        return Err(numeric_value_out_of_range("value overflows numeric format"));
+    }
+    if base.is_finite() && exponent.is_finite() && result == 0.0 && base != 0.0 {
+        return Err(float_underflow_error());
+    }
+    Ok(result)
+}
+
+fn checked_float_sqrt(value: f64) -> Result<f64> {
+    if value < 0.0 {
+        return Err(invalid_argument_for_power_function(
+            "cannot take square root of a negative number",
+        ));
+    }
+    let result = value.sqrt();
+    if result.is_infinite() && !value.is_infinite() {
+        return Err(numeric_value_out_of_range("value overflows numeric format"));
+    }
+    if result == 0.0 && value != 0.0 {
+        return Err(float_underflow_error());
+    }
+    Ok(result)
+}
+
+fn checked_float_log(value: f64, f: impl FnOnce(f64) -> f64) -> Result<f64> {
+    if value == 0.0 {
+        return Err(invalid_argument_for_logarithm(
+            "cannot take logarithm of zero",
+        ));
+    }
+    if value < 0.0 {
+        return Err(invalid_argument_for_logarithm(
+            "cannot take logarithm of a negative number",
+        ));
+    }
+    let result = f(value);
+    if result.is_infinite() && !value.is_infinite() {
+        return Err(numeric_value_out_of_range("value overflows numeric format"));
+    }
+    if result == 0.0 && value != 1.0 {
+        return Err(float_underflow_error());
+    }
+    Ok(result)
+}
+
+pub(in super::super) fn checked_float_cbrt(value: f64) -> Result<f64> {
+    let result = pg_like_cbrt(value);
+    if result.is_infinite() && !value.is_infinite() {
+        return Err(numeric_value_out_of_range("value overflows numeric format"));
+    }
+    if result == 0.0 && value != 0.0 {
+        return Err(float_underflow_error());
+    }
+    Ok(result)
+}
+
+pub(in super::super) fn checked_float_degrees(value: f64) -> Result<f64> {
+    let result = value.to_degrees();
+    if result.is_infinite() && !value.is_infinite() {
+        return Err(numeric_value_out_of_range("value overflows numeric format"));
+    }
+    if result == 0.0 && value != 0.0 {
+        return Err(float_underflow_error());
+    }
+    Ok(result)
+}
+
+pub(in super::super) fn checked_float_radians(value: f64) -> Result<f64> {
+    let result = value.to_radians();
+    if result.is_infinite() && !value.is_infinite() {
+        return Err(numeric_value_out_of_range("value overflows numeric format"));
+    }
+    if result == 0.0 && value != 0.0 {
+        return Err(float_underflow_error());
+    }
+    Ok(result)
+}
+
+pub(in super::super) fn checked_float_trig(
+    value: f64,
+    f: impl FnOnce(f64) -> f64,
+    check_inf_result: bool,
+) -> Result<f64> {
+    if value.is_nan() {
+        return Ok(f64::NAN);
+    }
+    let result = f(value);
+    if value.is_infinite() {
+        return Err(numeric_value_out_of_range("input is out of range"));
+    }
+    if check_inf_result && result.is_infinite() {
         return Err(numeric_value_out_of_range("value overflows numeric format"));
     }
     Ok(result)
@@ -246,22 +363,10 @@ pub(in super::super) fn eval_sqrt_function(
             }
             Ok(StoredValue::Float64((value as f64).sqrt()))
         }
-        StoredValue::Float64(value) => {
-            if value < 0.0 {
-                return Err(invalid_argument_for_power_function(
-                    "cannot take square root of a negative number",
-                ));
-            }
-            Ok(StoredValue::Float64(value.sqrt()))
-        }
+        StoredValue::Float64(value) => Ok(StoredValue::Float64(checked_float_sqrt(value)?)),
         StoredValue::Numeric(value) => {
             let value = stored_decimal_to_f64(&value)?;
-            if value < 0.0 {
-                return Err(invalid_argument_for_power_function(
-                    "cannot take square root of a negative number",
-                ));
-            }
-            Ok(StoredValue::Float64(value.sqrt()))
+            Ok(StoredValue::Float64(checked_float_sqrt(value)?))
         }
         _ => Ok(StoredValue::Null),
     })
@@ -299,32 +404,10 @@ pub(in super::super) fn eval_ln_function(
             }
             Ok(StoredValue::Float64((value as f64).ln()))
         }
-        StoredValue::Float64(value) => {
-            if value == 0.0 {
-                return Err(invalid_argument_for_logarithm(
-                    "cannot take logarithm of zero",
-                ));
-            }
-            if value < 0.0 {
-                return Err(invalid_argument_for_logarithm(
-                    "cannot take logarithm of a negative number",
-                ));
-            }
-            Ok(StoredValue::Float64(value.ln()))
-        }
+        StoredValue::Float64(value) => Ok(StoredValue::Float64(checked_float_log(value, f64::ln)?)),
         StoredValue::Numeric(value) => {
             let value = stored_decimal_to_f64(&value)?;
-            if value == 0.0 {
-                return Err(invalid_argument_for_logarithm(
-                    "cannot take logarithm of zero",
-                ));
-            }
-            if value < 0.0 {
-                return Err(invalid_argument_for_logarithm(
-                    "cannot take logarithm of a negative number",
-                ));
-            }
-            Ok(StoredValue::Float64(value.ln()))
+            Ok(StoredValue::Float64(checked_float_log(value, f64::ln)?))
         }
         _ => Ok(StoredValue::Null),
     })
@@ -363,31 +446,11 @@ pub(in super::super) fn eval_log10_function(
             Ok(StoredValue::Float64((value as f64).log10()))
         }
         StoredValue::Float64(value) => {
-            if value == 0.0 {
-                return Err(invalid_argument_for_logarithm(
-                    "cannot take logarithm of zero",
-                ));
-            }
-            if value < 0.0 {
-                return Err(invalid_argument_for_logarithm(
-                    "cannot take logarithm of a negative number",
-                ));
-            }
-            Ok(StoredValue::Float64(value.log10()))
+            Ok(StoredValue::Float64(checked_float_log(value, f64::log10)?))
         }
         StoredValue::Numeric(value) => {
             let value = stored_decimal_to_f64(&value)?;
-            if value == 0.0 {
-                return Err(invalid_argument_for_logarithm(
-                    "cannot take logarithm of zero",
-                ));
-            }
-            if value < 0.0 {
-                return Err(invalid_argument_for_logarithm(
-                    "cannot take logarithm of a negative number",
-                ));
-            }
-            Ok(StoredValue::Float64(value.log10()))
+            Ok(StoredValue::Float64(checked_float_log(value, f64::log10)?))
         }
         _ => Ok(StoredValue::Null),
     })
@@ -401,11 +464,7 @@ pub(in super::super) fn eval_exp_function(
         StoredValue::Null => Ok(StoredValue::Null),
         StoredValue::Numeric(value) => {
             let value = stored_decimal_to_f64(&value)?;
-            let result = value.exp();
-            if !result.is_finite() {
-                return Err(numeric_value_out_of_range("value overflows numeric format"));
-            }
-            Ok(StoredValue::Float64(result))
+            Ok(StoredValue::Float64(checked_float_exp(value)?))
         }
         other => match numeric_value_as_f64(other)? {
             Some(value) => Ok(StoredValue::Float64(checked_float_exp(value)?)),
@@ -776,14 +835,26 @@ pub(in super::super) fn eval_width_bucket_function(
         } else if operand >= high {
             i64::from(count) + 1
         } else {
-            ((operand - low) * count_f64 / (high - low)).floor() as i64 + 1
+            let quotient = if (high - low).is_infinite() {
+                (operand / 2.0 - low / 2.0) / (high / 2.0 - low / 2.0)
+            } else {
+                (operand - low) / (high - low)
+            };
+            let bucket = (count_f64 * quotient).floor() as i64;
+            bucket.min(i64::from(count - 1)) + 1
         }
     } else if operand > low {
         0_i64
     } else if operand <= high {
         i64::from(count) + 1
     } else {
-        ((low - operand) * count_f64 / (low - high)).floor() as i64 + 1
+        let quotient = if (low - high).is_infinite() {
+            (low / 2.0 - operand / 2.0) / (low / 2.0 - high / 2.0)
+        } else {
+            (low - operand) / (low - high)
+        };
+        let bucket = (count_f64 * quotient).floor() as i64;
+        bucket.min(i64::from(count - 1)) + 1
     };
     let bucket =
         i32::try_from(bucket).map_err(|_| numeric_value_out_of_range("integer out of range"))?;

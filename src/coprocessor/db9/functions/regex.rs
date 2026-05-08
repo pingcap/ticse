@@ -46,6 +46,13 @@ fn pg_regex_invalid_embedded_option_error() -> Error {
     Error::Other("invalid regular expression: invalid embedded option".to_owned())
 }
 
+fn unsupported_pg_regex_bracket_construct_error(function_name: &str) -> Error {
+    Error::Other(format!(
+        "DB9 function '{}' regex pattern uses PostgreSQL bracket expression syntax unsupported by this codec surface",
+        function_name
+    ))
+}
+
 fn invalid_regex_option_error(flag: char) -> Error {
     Error::Other(format!(
         "invalid regular expression option: \"{}\"",
@@ -138,6 +145,27 @@ fn pg_regex_has_pg_invalid_escape(pattern: &str) -> bool {
         idx += 1;
     }
 
+    false
+}
+
+fn pg_regex_has_pg_bracket_construct(pattern: &str) -> bool {
+    let mut escaped = false;
+    for (index, ch) in pattern.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if ch == '[' {
+            let rest = &pattern[index..];
+            if rest.starts_with("[:") || rest.starts_with("[.") || rest.starts_with("[=") {
+                return true;
+            }
+        }
+    }
     false
 }
 
@@ -432,6 +460,9 @@ fn build_db9_regex(
     function_name: &str,
 ) -> Result<(fancy_regex::Regex, RegexpFlags)> {
     let parsed_flags = parse_regexp_pattern_flags(flags, function_name, reject_global)?;
+    if !parsed_flags.literal_pattern && pg_regex_has_pg_bracket_construct(&pattern) {
+        return Err(unsupported_pg_regex_bracket_construct_error(function_name));
+    }
     let pattern = build_pg_regex_pattern(&pattern, parsed_flags)?;
     get_or_compile_db9_regex(&pattern).map(|regex| (regex, parsed_flags))
 }

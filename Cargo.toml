@@ -74,6 +74,7 @@ engine_rocks = { workspace = true }
 engine_traits = { workspace = true }
 error_code = { workspace = true }
 fail = { workspace = true }
+fancy-regex = "0.18.0"
 farmhash = { workspace = true }
 file_system = { workspace = true }
 flate2 = { workspace = true }
@@ -134,7 +135,6 @@ raftstore = { workspace = true }
 rand = "0.8.3"
 recovery = { workspace = true }
 regex = { workspace = true }
-fancy-regex = "0.18.0"
 resource_control = { workspace = true }
 resource_metering = { workspace = true }
 rev_lines = { workspace = true }

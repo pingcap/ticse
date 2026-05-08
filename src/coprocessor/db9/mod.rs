@@ -541,14 +541,14 @@ fn db9_function_signature_supported_by_surface(
         "sqrt" | "exp" | "ln" | "log" | "log10" | "cbrt" | "degrees" | "radians" | "sin"
         | "cos" | "tan" | "atan" | "asin" | "acos" => {
             args.len() == 1
-                && db9_numeric_type_supported(args[0].get_return_type())
+                && db9_float_math_type_supported(args[0].get_return_type())
                 && return_type.get_kind() == Db9TypeKind::Db9TypeKindFloat64
         }
         "atan2" | "power" | "pow" => {
             args.len() == 2
                 && args
                     .iter()
-                    .all(|arg| db9_numeric_type_supported(arg.get_return_type()))
+                    .all(|arg| db9_float_math_type_supported(arg.get_return_type()))
                 && return_type.get_kind() == Db9TypeKind::Db9TypeKindFloat64
         }
         "sign" => {
@@ -660,7 +660,8 @@ fn db9_function_signature_supported_by_surface(
         "__db9_shl" | "__db9_shr" => {
             args.len() == 2
                 && db9_bitwise_operand_type_supported(args[0].get_return_type())
-                && db9_bitwise_operand_type_supported(args[1].get_return_type())
+                // PostgreSQL shift signatures use int4 for the shift count.
+                && args[1].get_return_type().get_kind() == Db9TypeKind::Db9TypeKindInt32
                 && db9_type_compatible(args[0].get_return_type(), return_type)
         }
         "__db9_bitnot" => {
@@ -771,7 +772,6 @@ fn db9_text_like_type_supported(data_type: &Db9Type) -> bool {
         Db9TypeKind::Db9TypeKindText
             | Db9TypeKind::Db9TypeKindName
             | Db9TypeKind::Db9TypeKindVarchar
-            | Db9TypeKind::Db9TypeKindUserDefined
     )
 }
 
@@ -793,6 +793,10 @@ fn db9_numeric_type_supported(data_type: &Db9Type) -> bool {
         || data_type.get_kind() == Db9TypeKind::Db9TypeKindNumeric
 }
 
+fn db9_float_math_type_supported(data_type: &Db9Type) -> bool {
+    db9_primitive_numeric_type_supported(data_type)
+}
+
 fn db9_sign_return_type_supported(input_type: &Db9Type, return_type: &Db9Type) -> bool {
     match input_type.get_kind() {
         Db9TypeKind::Db9TypeKindInt32
@@ -808,10 +812,7 @@ fn db9_sign_return_type_supported(input_type: &Db9Type, return_type: &Db9Type) -
 }
 
 fn db9_round_precision_type_supported(data_type: &Db9Type) -> bool {
-    matches!(
-        data_type.get_kind(),
-        Db9TypeKind::Db9TypeKindInt32 | Db9TypeKind::Db9TypeKindInt64
-    )
+    data_type.get_kind() == Db9TypeKind::Db9TypeKindInt32
 }
 
 fn db9_hash_data_type_supported(data_type: &Db9Type) -> bool {
@@ -825,19 +826,11 @@ fn db9_bitwise_operand_type_supported(data_type: &Db9Type) -> bool {
     )
 }
 
-fn db9_date_input_type_supported(data_type: &Db9Type) -> bool {
-    db9_text_like_type_supported(data_type)
-        || matches!(
-            data_type.get_kind(),
-            Db9TypeKind::Db9TypeKindDate
-                | Db9TypeKind::Db9TypeKindTimestamp
-                | Db9TypeKind::Db9TypeKindTimestamptz
-        )
-}
-
 fn db9_age_input_type_supported(data_type: &Db9Type) -> bool {
-    db9_date_input_type_supported(data_type)
-        && data_type.get_kind() != Db9TypeKind::Db9TypeKindTimestamptz
+    matches!(
+        data_type.get_kind(),
+        Db9TypeKind::Db9TypeKindDate | Db9TypeKind::Db9TypeKindTimestamp
+    )
 }
 
 fn db9_date_function_input_type_supported(data_type: &Db9Type) -> bool {
@@ -888,10 +881,7 @@ fn db9_array_type_supported(data_type: &Db9Type) -> bool {
 }
 
 fn db9_array_dimension_type_supported(data_type: &Db9Type) -> bool {
-    matches!(
-        data_type.get_kind(),
-        Db9TypeKind::Db9TypeKindInt32 | Db9TypeKind::Db9TypeKindInt64
-    )
+    data_type.get_kind() == Db9TypeKind::Db9TypeKindInt32
 }
 
 fn db9_text_array_type_supported(data_type: &Db9Type) -> bool {
@@ -1174,7 +1164,7 @@ fn db9_to_char_pattern_supported(pattern: &str) -> bool {
         if ch.is_ascii_whitespace()
             || matches!(
                 ch,
-                '-' | '/' | ':' | '.' | ',' | '_' | '(' | ')' | '[' | ']' | '+' | 'T'
+                '-' | '/' | ':' | '.' | ',' | '_' | '(' | ')' | '[' | ']' | '+'
             )
         {
             i += ch.len_utf8();
@@ -3312,6 +3302,26 @@ fn request_surface_rejects_malformed_supported_function_signatures() {
             Db9TypeKind::Db9TypeKindInt32,
             vec![test_db9_column_expr(0, Db9TypeKind::Db9TypeKindInt32)],
         )),
+        test_db9_projection_request(test_db9_func_expr(
+            "sqrt",
+            Db9TypeKind::Db9TypeKindFloat64,
+            vec![test_db9_column_expr(0, Db9TypeKind::Db9TypeKindNumeric)],
+        )),
+        test_db9_projection_request(test_db9_func_expr(
+            "length",
+            Db9TypeKind::Db9TypeKindInt32,
+            vec![test_db9_column_expr(0, Db9TypeKind::Db9TypeKindUserDefined)],
+        )),
+        test_db9_projection_request(test_db9_func_expr(
+            "width_bucket",
+            Db9TypeKind::Db9TypeKindInt32,
+            vec![
+                test_db9_column_expr(0, Db9TypeKind::Db9TypeKindFloat64),
+                test_db9_column_expr(1, Db9TypeKind::Db9TypeKindFloat64),
+                test_db9_column_expr(2, Db9TypeKind::Db9TypeKindFloat64),
+                test_db9_column_expr(3, Db9TypeKind::Db9TypeKindInt64),
+            ],
+        )),
     ] {
         let err = validate_db9_request_expression_surface(&request).unwrap_err();
         assert!(
@@ -3532,6 +3542,23 @@ fn request_surface_accepts_pg_regex_backrefs_and_rejects_rust_named_captures() {
         "unexpected error: {}",
         err
     );
+
+    for pattern in ["[[:<:]]abc[[:>:]]", "^[[:alpha:]]$"] {
+        let pg_posix_bracket_pattern = test_db9_projection_request(test_db9_func_expr(
+            "__db9_regex_match",
+            Db9TypeKind::Db9TypeKindBoolean,
+            vec![
+                test_db9_column_expr(0, Db9TypeKind::Db9TypeKindText),
+                test_db9_text_const_expr(pattern),
+            ],
+        ));
+        let err = validate_db9_request_expression_surface(&pg_posix_bracket_pattern).unwrap_err();
+        assert!(
+            err.to_string().contains("PostgreSQL bracket expression"),
+            "unexpected error for pattern {pattern}: {}",
+            err
+        );
+    }
 
     let imatch = test_db9_projection_request(test_db9_func_expr(
         "__db9_regex_imatch",
@@ -3838,7 +3865,7 @@ fn request_surface_validates_temporal_pushdown_contract() {
             Db9TypeKind::Db9TypeKindInterval,
             vec![
                 test_db9_column_expr(0, Db9TypeKind::Db9TypeKindTimestamp),
-                test_db9_text_const_expr("2024-01-01 00:00:00"),
+                test_db9_timestamp_const_expr(1_704_067_200_000),
             ],
         )),
         test_db9_projection_request(test_db9_func_expr(
@@ -3925,7 +3952,15 @@ fn request_surface_validates_temporal_pushdown_contract() {
             Db9TypeKind::Db9TypeKindInterval,
             vec![
                 test_db9_column_expr(0, Db9TypeKind::Db9TypeKindTimestamptz),
-                test_db9_text_const_expr("2024-01-01 00:00:00"),
+                test_db9_timestamp_const_expr(1_704_067_200_000),
+            ],
+        )),
+        test_db9_projection_request(test_db9_func_expr(
+            "age",
+            Db9TypeKind::Db9TypeKindInterval,
+            vec![
+                test_db9_column_expr(0, Db9TypeKind::Db9TypeKindText),
+                test_db9_column_expr(1, Db9TypeKind::Db9TypeKindText),
             ],
         )),
         test_db9_projection_request(test_db9_func_expr(
@@ -4062,6 +4097,21 @@ fn request_surface_validates_temporal_pushdown_contract() {
         err
     );
 
+    let unsupported_to_char_bare_t = test_db9_projection_request(test_db9_func_expr(
+        "to_char",
+        Db9TypeKind::Db9TypeKindText,
+        vec![
+            test_db9_column_expr(0, Db9TypeKind::Db9TypeKindTimestamp),
+            test_db9_text_const_expr("YYYY-MM-DDTHH24:MI:SS"),
+        ],
+    ));
+    let err = validate_db9_request_expression_surface(&unsupported_to_char_bare_t).unwrap_err();
+    assert!(
+        err.to_string().contains("pattern"),
+        "unexpected error: {}",
+        err
+    );
+
     let unsupported_to_char_source = test_db9_projection_request(test_db9_func_expr(
         "to_char",
         Db9TypeKind::Db9TypeKindText,
@@ -4160,6 +4210,75 @@ fn request_surface_validates_mod_signatures() {
         ],
     ));
     validate_db9_request_expression_surface(&supported_int64).unwrap();
+}
+
+#[cfg(test)]
+#[test]
+fn request_surface_validates_shift_signatures() {
+    for function_name in ["__db9_shl", "__db9_shr"] {
+        let supported_int32 = test_db9_projection_request(test_db9_func_expr(
+            function_name,
+            Db9TypeKind::Db9TypeKindInt32,
+            vec![
+                test_db9_column_expr(0, Db9TypeKind::Db9TypeKindInt32),
+                test_db9_column_expr(1, Db9TypeKind::Db9TypeKindInt32),
+            ],
+        ));
+        validate_db9_request_expression_surface(&supported_int32).unwrap();
+
+        let supported_int64 = test_db9_projection_request(test_db9_func_expr(
+            function_name,
+            Db9TypeKind::Db9TypeKindInt64,
+            vec![
+                test_db9_column_expr(0, Db9TypeKind::Db9TypeKindInt64),
+                test_db9_column_expr(1, Db9TypeKind::Db9TypeKindInt32),
+            ],
+        ));
+        validate_db9_request_expression_surface(&supported_int64).unwrap();
+
+        for (return_kind, left_kind, right_kind) in [
+            (
+                Db9TypeKind::Db9TypeKindInt32,
+                Db9TypeKind::Db9TypeKindInt32,
+                Db9TypeKind::Db9TypeKindInt64,
+            ),
+            (
+                Db9TypeKind::Db9TypeKindInt64,
+                Db9TypeKind::Db9TypeKindInt64,
+                Db9TypeKind::Db9TypeKindInt64,
+            ),
+        ] {
+            let unsupported_count = test_db9_projection_request(test_db9_func_expr(
+                function_name,
+                return_kind,
+                vec![
+                    test_db9_column_expr(0, left_kind),
+                    test_db9_column_expr(1, right_kind),
+                ],
+            ));
+            let err = validate_db9_request_expression_surface(&unsupported_count).unwrap_err();
+            assert!(
+                err.to_string().contains("signature"),
+                "unexpected error: {}",
+                err
+            );
+        }
+
+        let wrong_return = test_db9_projection_request(test_db9_func_expr(
+            function_name,
+            Db9TypeKind::Db9TypeKindInt32,
+            vec![
+                test_db9_column_expr(0, Db9TypeKind::Db9TypeKindInt64),
+                test_db9_column_expr(1, Db9TypeKind::Db9TypeKindInt32),
+            ],
+        ));
+        let err = validate_db9_request_expression_surface(&wrong_return).unwrap_err();
+        assert!(
+            err.to_string().contains("signature"),
+            "unexpected error: {}",
+            err
+        );
+    }
 }
 
 #[cfg(test)]
@@ -5018,7 +5137,7 @@ fn bitwise_internal_functions_match_pg_semantics() {
     assert_eq!(
         eval_shift_function(
             "__db9_shl",
-            vec![StoredValue::Int64(1), StoredValue::Int64(63)],
+            vec![StoredValue::Int64(1), StoredValue::Int32(63)],
             "<<",
             true,
         )
@@ -5058,7 +5177,7 @@ fn bitwise_internal_functions_match_pg_semantics() {
     assert_eq!(
         eval_shift_function(
             "__db9_shl",
-            vec![StoredValue::Int64(42), StoredValue::Int64(-1)],
+            vec![StoredValue::Int64(42), StoredValue::Int32(-1)],
             "<<",
             true,
         )
@@ -5078,7 +5197,7 @@ fn bitwise_internal_functions_match_pg_semantics() {
     assert_eq!(
         eval_shift_function(
             "__db9_shr",
-            vec![StoredValue::Int64(1), StoredValue::Int64(64)],
+            vec![StoredValue::Int64(1), StoredValue::Int32(64)],
             ">>",
             false,
         )
@@ -9283,7 +9402,9 @@ fn eval_function_call(
         }),
         "trunc" => eval_trunc_function(&function_name, args),
         "sqrt" => eval_sqrt_function(&function_name, args),
-        "cbrt" => eval_float64_unary_math_function(&function_name, args, pg_like_cbrt),
+        "cbrt" => {
+            eval_float64_checked_unary_math_function(&function_name, args, checked_float_cbrt)
+        }
         "power" | "pow" => eval_power_function(&function_name, args),
         "exp" => eval_exp_function(&function_name, args),
         "ln" => eval_ln_function(&function_name, args),
@@ -9291,14 +9412,20 @@ fn eval_function_call(
         "mod" => eval_mod_function(&function_name, args),
         "sign" => eval_sign_function(&function_name, args),
         "degrees" => {
-            eval_float64_unary_math_function(&function_name, args, |value| value.to_degrees())
+            eval_float64_checked_unary_math_function(&function_name, args, checked_float_degrees)
         }
         "radians" => {
-            eval_float64_unary_math_function(&function_name, args, |value| value.to_radians())
+            eval_float64_checked_unary_math_function(&function_name, args, checked_float_radians)
         }
-        "sin" => eval_float64_unary_math_function(&function_name, args, |value| value.sin()),
-        "cos" => eval_float64_unary_math_function(&function_name, args, |value| value.cos()),
-        "tan" => eval_float64_unary_math_function(&function_name, args, |value| value.tan()),
+        "sin" => eval_float64_checked_unary_math_function(&function_name, args, |value| {
+            checked_float_trig(value, f64::sin, true)
+        }),
+        "cos" => eval_float64_checked_unary_math_function(&function_name, args, |value| {
+            checked_float_trig(value, f64::cos, true)
+        }),
+        "tan" => eval_float64_checked_unary_math_function(&function_name, args, |value| {
+            checked_float_trig(value, f64::tan, false)
+        }),
         "asin" => eval_asin_function(&function_name, args),
         "acos" => eval_acos_function(&function_name, args),
         "atan" => eval_float64_unary_math_function(&function_name, args, |value| value.atan()),
