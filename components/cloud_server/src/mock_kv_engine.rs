@@ -19,7 +19,9 @@ use futures::{
     channel::{mpsc, oneshot},
     stream, Future, Stream,
 };
-use kvengine::test_engine::{new_test_engine_api_v2, ApplyTask};
+use kvengine::test_engine::{
+    new_test_engine_api_v2, new_test_engine_default_options, ApplyTask, TestEngine,
+};
 use kvproto::kvrpcpb::Context;
 use rfstore::store::{Applier, ApplyContext, CustomRaftLog, RegionSnapshot};
 use tikv_kv::{
@@ -117,11 +119,21 @@ pub struct TestKvEngine {
 struct EngineExtras {
     _sender: tikv_util::mpsc::Sender<ApplyTask>,
     worker: Worker,
+    test_engine: Option<TestEngine>,
 }
 
 impl TestKvEngine {
     pub fn new() -> EngineResult<Self> {
-        let (engine, sender) = new_test_engine_api_v2();
+        Self::from_test_engine(new_test_engine_api_v2())
+    }
+
+    pub fn new_default_api_v2() -> EngineResult<Self> {
+        Self::from_test_engine(new_test_engine_default_options(true))
+    }
+
+    fn from_test_engine(
+        (engine, sender): (TestEngine, tikv_util::mpsc::Sender<ApplyTask>),
+    ) -> EngineResult<Self> {
         let worker = Worker::new("engine-test-kvengine");
         let applier = Arc::new(Mutex::new(TestApplier::new(engine.clone())));
         let runner = Runner {
@@ -132,9 +144,18 @@ impl TestKvEngine {
         let extras = Arc::new(Mutex::new(EngineExtras {
             _sender: sender,
             worker,
+            test_engine: Some(engine),
         }));
+        let engine = extras
+            .lock()
+            .unwrap()
+            .test_engine
+            .as_ref()
+            .unwrap()
+            .engine
+            .clone();
         Ok(Self {
-            engine: engine.engine.clone(),
+            engine,
             applier,
             sched,
             extras,
@@ -142,8 +163,9 @@ impl TestKvEngine {
     }
 
     pub fn stop(&self) {
-        self.extras.lock().unwrap().worker.stop();
-        self.engine.close();
+        let mut extras = self.extras.lock().unwrap();
+        extras.worker.stop();
+        let _ = extras.test_engine.take();
     }
 }
 
