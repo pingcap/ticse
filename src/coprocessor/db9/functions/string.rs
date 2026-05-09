@@ -61,16 +61,16 @@ pub(in super::super) fn eval_left_function(
         _ => return Ok(StoredValue::Null),
     };
 
-    let chars: Vec<char> = text.chars().collect();
-    let out = if len >= 0 {
-        let keep = usize::try_from(len).unwrap_or(usize::MAX).min(chars.len());
-        chars[..keep].iter().collect()
+    Ok(StoredValue::Text(if len >= 0 {
+        text.chars()
+            .take(usize::try_from(len).unwrap_or(usize::MAX))
+            .collect()
     } else {
         let trim = usize::try_from(len.unsigned_abs()).unwrap_or(usize::MAX);
-        let keep = chars.len().saturating_sub(trim);
-        chars[..keep].iter().collect()
-    };
-    Ok(StoredValue::Text(out))
+        let char_count = text.chars().count();
+        let keep = char_count.saturating_sub(trim);
+        text.chars().take(keep).collect()
+    }))
 }
 
 pub(in super::super) fn eval_right_function(
@@ -95,16 +95,16 @@ pub(in super::super) fn eval_right_function(
         _ => return Ok(StoredValue::Null),
     };
 
-    let chars: Vec<char> = text.chars().collect();
+    let char_count = text.chars().count();
     let start = if len >= 0 {
         let len = usize::try_from(len).unwrap_or(usize::MAX);
-        chars.len().saturating_sub(len)
+        char_count.saturating_sub(len)
     } else {
         usize::try_from(len.unsigned_abs())
             .unwrap_or(usize::MAX)
-            .min(chars.len())
+            .min(char_count)
     };
-    Ok(StoredValue::Text(chars[start..].iter().collect()))
+    Ok(StoredValue::Text(text.chars().skip(start).collect()))
 }
 
 pub(in super::super) fn eval_trim_function(
@@ -319,7 +319,6 @@ pub(in super::super) fn substring_position_arg(value: &StoredValue) -> Result<Op
 }
 
 fn substring_text_positional(text: &str, start: i64, len: Option<i64>) -> String {
-    let chars: Vec<char> = text.chars().collect();
     let start_idx = if start <= 1 {
         0
     } else {
@@ -333,18 +332,17 @@ fn substring_text_positional(text: &str, start: i64, len: Option<i64>) -> String
             if adjusted <= 0 {
                 String::new()
             } else {
-                chars
-                    .iter()
+                text.chars()
                     .take(usize::try_from(adjusted).unwrap_or(usize::MAX))
                     .collect()
             }
         }
-        Some(len) => chars
-            .iter()
+        Some(len) => text
+            .chars()
             .skip(start_idx)
             .take(usize::try_from(len).unwrap_or(usize::MAX))
             .collect(),
-        None => chars.iter().skip(start_idx).collect(),
+        None => text.chars().skip(start_idx).collect(),
     }
 }
 

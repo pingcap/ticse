@@ -1,3 +1,5 @@
+use tikv_util::lru::GetTailEntry;
+
 use super::super::*;
 
 pub(in super::super) fn get_or_compile_db9_regex(pattern: &str) -> Result<fancy_regex::Regex> {
@@ -11,6 +13,11 @@ pub(in super::super) fn get_or_compile_db9_regex(pattern: &str) -> Result<fancy_
     let mut cache = DB9_REGEX_CACHE.lock().unwrap();
     if let Some(re) = cache.get(&key).cloned() {
         return Ok(re);
+    }
+    if cache.len() >= MAX_DB9_REGEX_CACHE_SIZE {
+        if let Some(key) = cache.get_tail_entry().map(|(key, _)| key.clone()) {
+            cache.remove(&key);
+        }
     }
     cache.insert(key, re.clone());
     Ok(re)

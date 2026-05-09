@@ -1376,7 +1376,7 @@ fn build_json_object_value(pairs: &[(String, Option<String>)], jsonb_output: boo
                 },
             );
         }
-        StoredValue::Jsonb(serde_json::Value::Object(object).to_string())
+        StoredValue::Jsonb(format_jsonb_pg(&serde_json::Value::Object(object)))
     } else {
         let rendered: Vec<String> = pairs
             .iter()
@@ -1460,7 +1460,7 @@ pub(in super::super) fn eval_json_extract_path_function(
     }
 
     Ok(if jsonb_output {
-        StoredValue::Jsonb(json_value.to_string())
+        StoredValue::Jsonb(format_jsonb_pg(&json_value))
     } else {
         StoredValue::Json(json_value.to_string())
     })
@@ -1611,7 +1611,7 @@ pub(in super::super) fn eval_jsonb_strip_nulls_function(
         ))
     })?;
     strip_json_nulls(&mut json_value, strip_in_arrays);
-    Ok(StoredValue::Jsonb(json_value.to_string()))
+    Ok(StoredValue::Jsonb(format_jsonb_pg(&json_value)))
 }
 
 pub(in super::super) fn eval_to_json_function(
@@ -2104,17 +2104,21 @@ pub(in super::super) fn eval_json_exists_any_function(
                     }),
                 )
             } else {
-                values.iter().any(|value| {
-                    if let StoredValue::Null = value {
-                        return false;
+                let mut found = false;
+                for value in values {
+                    if let StoredValue::Null = &value {
+                        continue;
                     }
-                    match value {
-                        StoredValue::Text(value) => jsonb_exists(&json_value, value),
-                        other => stored_value_to_string(other)
-                            .map(|value| jsonb_exists(&json_value, &value))
-                            .unwrap_or(false),
+                    let key = match value {
+                        StoredValue::Text(value) => value,
+                        other => stored_value_to_string(&other)?,
+                    };
+                    if jsonb_exists(&json_value, &key) {
+                        found = true;
+                        break;
                     }
-                })
+                }
+                found
             }
         }
         StoredValue::Null => return Ok(StoredValue::Null),
@@ -2165,17 +2169,21 @@ pub(in super::super) fn eval_json_exists_all_function(
                     }),
                 )
             } else {
-                values.iter().all(|value| {
-                    if let StoredValue::Null = value {
-                        return true;
+                let mut all_present = true;
+                for value in values {
+                    if let StoredValue::Null = &value {
+                        continue;
                     }
-                    match value {
-                        StoredValue::Text(value) => jsonb_exists(&json_value, value),
-                        other => stored_value_to_string(other)
-                            .map(|value| jsonb_exists(&json_value, &value))
-                            .unwrap_or(false),
+                    let key = match value {
+                        StoredValue::Text(value) => value,
+                        other => stored_value_to_string(&other)?,
+                    };
+                    if !jsonb_exists(&json_value, &key) {
+                        all_present = false;
+                        break;
                     }
-                })
+                }
+                all_present
             }
         }
         StoredValue::Null => return Ok(StoredValue::Null),

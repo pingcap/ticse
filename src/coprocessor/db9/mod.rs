@@ -5454,6 +5454,18 @@ fn json_functions_support_basic_cases() {
         StoredValue::Text(r#"{"x": 1, "y": 2}"#.to_owned())
     );
     assert_eq!(
+        eval_json_extract_path_function(
+            "jsonb_extract_path",
+            vec![
+                StoredValue::Jsonb(r#"{"b":2,"a":{"y":2,"x":1}}"#.to_owned()),
+                StoredValue::Text("a".to_owned()),
+            ],
+            true,
+        )
+        .unwrap(),
+        StoredValue::Jsonb(r#"{"x": 1, "y": 2}"#.to_owned())
+    );
+    assert_eq!(
         eval_json_exists_any_function(
             "jsonb_exists_any",
             vec![
@@ -5478,6 +5490,56 @@ fn json_functions_support_basic_cases() {
         )
         .unwrap(),
         StoredValue::Jsonb("[1, 2, 42]".to_owned())
+    );
+    assert_eq!(
+        eval_json_exists_any_function(
+            "jsonb_exists_any",
+            vec![
+                StoredValue::Jsonb(r#"{"a":1}"#.to_owned()),
+                StoredValue::Array(vec![StoredValue::Null, StoredValue::Text("a".to_owned()),]),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Boolean(true)
+    );
+    assert_eq!(
+        eval_json_exists_all_function(
+            "jsonb_exists_all",
+            vec![
+                StoredValue::Jsonb(r#"{"a":1}"#.to_owned()),
+                StoredValue::Array(vec![StoredValue::Null, StoredValue::Text("a".to_owned()),]),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Boolean(true)
+    );
+    let err = eval_json_exists_any_function(
+        "jsonb_exists_any",
+        vec![
+            StoredValue::Jsonb(r#"{"a":1}"#.to_owned()),
+            StoredValue::Array(vec![StoredValue::Array(vec![StoredValue::Text(
+                "x".to_owned(),
+            )])]),
+        ],
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("DB9 string formatting for ARRAY is not supported yet")
+    );
+    let err = eval_json_exists_all_function(
+        "jsonb_exists_all",
+        vec![
+            StoredValue::Jsonb(r#"{"a":1}"#.to_owned()),
+            StoredValue::Array(vec![StoredValue::Array(vec![StoredValue::Text(
+                "x".to_owned(),
+            )])]),
+        ],
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("DB9 string formatting for ARRAY is not supported yet")
     );
     assert_eq!(
         eval_row_to_json_function(
@@ -5863,7 +5925,7 @@ fn jsonb_strip_nulls_matches_pg_edge_cases() {
             )],
         )
         .unwrap(),
-        StoredValue::Jsonb(r#"{"a":1,"c":{"e":2},"f":[1,null,{"h":3}]}"#.to_owned())
+        StoredValue::Jsonb(r#"{"a": 1, "c": {"e": 2}, "f": [1, null, {"h": 3}]}"#.to_owned())
     );
     assert_eq!(
         eval_jsonb_strip_nulls_function(
@@ -5874,7 +5936,7 @@ fn jsonb_strip_nulls_matches_pg_edge_cases() {
             ],
         )
         .unwrap(),
-        StoredValue::Jsonb(r#"[1,{"b":2}]"#.to_owned())
+        StoredValue::Jsonb(r#"[1, {"b": 2}]"#.to_owned())
     );
     assert_eq!(
         eval_jsonb_strip_nulls_function(
@@ -5885,7 +5947,7 @@ fn jsonb_strip_nulls_matches_pg_edge_cases() {
             ],
         )
         .unwrap(),
-        StoredValue::Jsonb(r#"[1,null,{"b":2}]"#.to_owned())
+        StoredValue::Jsonb(r#"[1, null, {"b": 2}]"#.to_owned())
     );
     assert_eq!(
         eval_jsonb_strip_nulls_function(
