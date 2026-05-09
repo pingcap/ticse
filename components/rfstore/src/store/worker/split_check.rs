@@ -842,7 +842,12 @@ impl Runnable for Runner {
                 policy,
                 bucket_ranges,
             ),
+            // Not currently dispatched by rfstore — reserved for future online
+            // coprocessor config support.
             Task::ChangeConfig(c) => self.change_cfg(c),
+            // Not currently dispatched by rfstore — reserved for future
+            // region-bucket integration. If enabled, wire via split_check_scheduler
+            // in peer_fsm.rs.
             Task::ApproximateBuckets(region) => {
                 if self.coprocessor.cfg.enable_region_bucket {
                     let region_id = region.get_id();
@@ -851,6 +856,7 @@ impl Runnable for Runner {
                         None => return,
                     };
                     // Approximate bucket check — fall back to scan for now.
+                    // Use raw local key bounds (kvengine stores raw keys).
                     let mut host = SplitCheckerHost::new(
                         &region,
                         &self.coprocessor.cfg,
@@ -863,8 +869,8 @@ impl Runnable for Runner {
                         &snap,
                         &region,
                         false,
-                        &::keys::enc_start_key(&region),
-                        &::keys::enc_end_key(&region),
+                        &raw_start_key(&region),
+                        &raw_end_key(&region),
                         None,
                     ) {
                         error!("approximate_check_bucket failed";
