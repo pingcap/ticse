@@ -452,6 +452,7 @@ pub fn left_utf8(lhs: BytesRef, rhs: &Int, writer: BytesWriter) -> Result<BytesG
         return Ok(writer.write_ref(Some(b"")));
     }
     let s = str::from_utf8(lhs)?;
+
     let rhs = *rhs as usize;
     let len = s.chars().count();
     let result = if len > rhs {
@@ -543,6 +544,7 @@ pub fn right_utf8(lhs: BytesRef, rhs: &Int, writer: BytesWriter) -> Result<Bytes
     }
 
     let s = str::from_utf8(lhs)?;
+
     let rhs = *rhs as usize;
     let len = s.chars().count();
     let result = if len > rhs {
