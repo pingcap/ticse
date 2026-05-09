@@ -920,13 +920,13 @@ impl EncryptionKeyManager {
             unencrypted: k.get_type() == KEY_TYPE_UNENCRYPTED,
         };
         match self.shard_to_current_key.insert(shard_id, key_ref.clone()) {
+            Some(previous) if previous.keyspace_id == keyspace_id => {}
             Some(previous) => {
-                debug_assert_eq!(previous.keyspace_id, keyspace_id);
+                self.decrement_keyspace_active_shard_count(previous.keyspace_id);
+                self.increment_keyspace_active_shard_count(keyspace_id);
             }
             None => match self.keyspace_active_shard_counts.entry(keyspace_id) {
-                Entry::Occupied(mut entry) => {
-                    *entry.get_mut() += 1;
-                }
+                Entry::Occupied(mut entry) => *entry.get_mut() += 1,
                 Entry::Vacant(entry) => {
                     entry.insert(1);
                 }
@@ -964,17 +964,30 @@ impl EncryptionKeyManager {
     /// Deregisters the encryption key associated with a shard.
     pub fn deregister_current_key_for_shard(&self, shard_id: u64) {
         if let Some((_, key_ref)) = self.shard_to_current_key.remove(&shard_id) {
-            match self.keyspace_active_shard_counts.entry(key_ref.keyspace_id) {
-                Entry::Occupied(mut entry) => {
-                    if *entry.get() == 1 {
-                        entry.remove();
-                    } else {
-                        *entry.get_mut() -= 1;
-                    }
-                }
-                Entry::Vacant(_) => {}
-            }
+            self.decrement_keyspace_active_shard_count(key_ref.keyspace_id);
             self.update_encryption_stats();
+        }
+    }
+
+    fn increment_keyspace_active_shard_count(&self, keyspace_id: u32) {
+        match self.keyspace_active_shard_counts.entry(keyspace_id) {
+            Entry::Occupied(mut entry) => *entry.get_mut() += 1,
+            Entry::Vacant(entry) => {
+                entry.insert(1);
+            }
+        }
+    }
+
+    fn decrement_keyspace_active_shard_count(&self, keyspace_id: u32) {
+        match self.keyspace_active_shard_counts.entry(keyspace_id) {
+            Entry::Occupied(mut entry) => {
+                if *entry.get() == 1 {
+                    entry.remove();
+                } else {
+                    *entry.get_mut() -= 1;
+                }
+            }
+            Entry::Vacant(_) => {}
         }
     }
 
