@@ -11620,11 +11620,10 @@ fn db9_bool_fold_arg(
     if db9_expr_is_fold_candidate(expr) {
         let value = eval_expr(expr, table, row)?;
         let value_bool = value.as_sql_bool()?;
-        let determines = match (op, value_bool) {
-            (Db9BinaryOp::Db9BinaryOpAnd, Some(false)) => true,
-            (Db9BinaryOp::Db9BinaryOpOr, Some(true)) => true,
-            _ => false,
-        };
+        let determines = matches!(
+            (op, value_bool),
+            (Db9BinaryOp::Db9BinaryOpAnd, Some(false)) | (Db9BinaryOp::Db9BinaryOpOr, Some(true))
+        );
         return Ok(determines.then_some(value));
     }
 
