@@ -1846,12 +1846,8 @@ pub(in super::super) fn eval_jsonb_set_function(
         return Ok(StoredValue::Jsonb(json_str));
     }
 
-    let original_json = json_value.clone();
-    if set_at_path(&mut json_value, &path, new_value, create_missing)? {
-        Ok(StoredValue::Jsonb(json_value.to_string()))
-    } else {
-        Ok(StoredValue::Jsonb(original_json.to_string()))
-    }
+    set_at_path(&mut json_value, &path, new_value, create_missing)?;
+    Ok(StoredValue::Jsonb(format_jsonb_pg(&json_value)))
 }
 
 pub(in super::super) fn eval_jsonb_insert_function(
@@ -2030,12 +2026,8 @@ pub(in super::super) fn eval_jsonb_insert_function(
         return Ok(StoredValue::Jsonb(json_str));
     }
 
-    let original_json = json_value.clone();
-    if insert_at_path(&mut json_value, &path, new_value, insert_after, 0)? {
-        Ok(StoredValue::Jsonb(json_value.to_string()))
-    } else {
-        Ok(StoredValue::Jsonb(original_json.to_string()))
-    }
+    insert_at_path(&mut json_value, &path, new_value, insert_after, 0)?;
+    Ok(StoredValue::Jsonb(format_jsonb_pg(&json_value)))
 }
 
 pub(in super::super) fn eval_json_exists_function(

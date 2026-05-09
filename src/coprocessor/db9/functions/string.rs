@@ -1030,11 +1030,16 @@ pub(in super::super) fn eval_format_function(args: Vec<StoredValue>) -> Result<S
             idx += 1;
         }
         if idx < chars.len() && chars[idx] == '$' && idx > positional_start {
-            let argument_index: usize = chars[positional_start..idx]
-                .iter()
-                .collect::<String>()
-                .parse()
-                .map_err(|_| Error::Other("invalid format() argument index".to_owned()))?;
+            let argument_index =
+                chars[positional_start..idx]
+                    .iter()
+                    .try_fold(0usize, |acc, &c| {
+                        acc.checked_mul(10)
+                            .and_then(|value| value.checked_add(c.to_digit(10).unwrap() as usize))
+                            .ok_or_else(|| {
+                                Error::Other("invalid format() argument index".to_owned())
+                            })
+                    })?;
             if argument_index == 0 {
                 return Err(Error::Other(
                     "format() argument index starts at 1".to_owned(),
