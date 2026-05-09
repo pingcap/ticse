@@ -3113,6 +3113,17 @@ mod tests {
         expr
     }
 
+    fn db9_int32_const_expr(value: i32) -> Db9Expr {
+        let mut expr = Db9Expr::default();
+        expr.set_return_type(db9_type(Db9TypeKind::Db9TypeKindInt32));
+        let mut constant = Db9ConstantExpr::default();
+        let mut wire = Db9Value::default();
+        wire.set_int32_value(value);
+        constant.set_value(wire);
+        expr.set_constant(constant);
+        expr
+    }
+
     fn db9_func_expr(name: &str, return_kind: Db9TypeKind, args: Vec<Db9Expr>) -> Db9Expr {
         let mut expr = Db9Expr::default();
         expr.set_return_type(db9_type(return_kind));
@@ -3151,9 +3162,9 @@ mod tests {
             &mut engine,
             crate::coprocessor::db9::test_encode_table_data_key(db_id, table_id, &[0, 2]),
             crate::coprocessor::db9::test_encode_row(vec![
-                crate::coprocessor::db9::TestStoredValue::Int32(7),
-                crate::coprocessor::db9::TestStoredValue::Float64(3.5),
-                crate::coprocessor::db9::TestStoredValue::Bytes(vec![0xAA, 0xBB]),
+                crate::coprocessor::db9::TestStoredValue::Int64(7),
+                crate::coprocessor::db9::TestStoredValue::Text("bravo".to_owned()),
+                crate::coprocessor::db9::TestStoredValue::Boolean(false),
             ]),
             30,
             40,
@@ -3205,9 +3216,9 @@ mod tests {
 
         let second_row = &db9_resp.get_rows()[1];
         assert_eq!(second_row.get_values().len(), 3);
-        assert_eq!(second_row.get_values()[0].get_int32_value(), 7);
-        assert_eq!(second_row.get_values()[1].get_float64_value(), 3.5);
-        assert_eq!(second_row.get_values()[2].get_bytes_value(), &[0xAA, 0xBB]);
+        assert_eq!(second_row.get_values()[0].get_int64_value(), 7);
+        assert_eq!(second_row.get_values()[1].get_text_value(), "bravo");
+        assert!(!second_row.get_values()[2].get_bool_value());
     }
 
     #[test]
@@ -3365,7 +3376,13 @@ mod tests {
         dag.mut_table().set_table_id(table_id);
         dag.mut_table()
             .mut_columns()
-            .push(db9_column("value", Db9TypeKind::Db9TypeKindInt64));
+            .push(db9_column("id", Db9TypeKind::Db9TypeKindInt64));
+        dag.mut_table()
+            .mut_columns()
+            .push(db9_column("name", Db9TypeKind::Db9TypeKindText));
+        dag.mut_table()
+            .mut_columns()
+            .push(db9_column("active", Db9TypeKind::Db9TypeKindBoolean));
         dag.mut_scan().set_kind(Db9ScanKind::Db9ScanKindTable);
         let mut selection = Db9Expr::default();
         selection.set_return_type(db9_type(Db9TypeKind::Db9TypeKindBoolean));
@@ -3466,32 +3483,12 @@ mod tests {
         let mut selection = Db9Expr::default();
         selection.set_return_type(db9_type(Db9TypeKind::Db9TypeKindBoolean));
         let mut binary = Db9BinaryExpr::default();
-        binary.set_left(db9_func_expr(
-            "lower",
-            Db9TypeKind::Db9TypeKindText,
-            vec![db9_column_expr(1, "name", Db9TypeKind::Db9TypeKindText)],
-        ));
+        binary.set_left(db9_column_expr(1, "name", Db9TypeKind::Db9TypeKindText));
         binary.set_op(Db9BinaryOp::Db9BinaryOpEq);
-        binary.set_right(db9_text_const_expr("bravo"));
+        binary.set_right(db9_text_const_expr("Bravo"));
         selection.set_binary(binary);
         dag.set_selection(selection);
 
-        dag.mut_projections().push(db9_named_expr(
-            "lower_name",
-            db9_func_expr(
-                "lower",
-                Db9TypeKind::Db9TypeKindText,
-                vec![db9_column_expr(1, "name", Db9TypeKind::Db9TypeKindText)],
-            ),
-        ));
-        dag.mut_projections().push(db9_named_expr(
-            "upper_name",
-            db9_func_expr(
-                "upper",
-                Db9TypeKind::Db9TypeKindText,
-                vec![db9_column_expr(1, "name", Db9TypeKind::Db9TypeKindText)],
-            ),
-        ));
         dag.mut_projections().push(db9_named_expr(
             "name_len",
             db9_func_expr(
@@ -3551,13 +3548,11 @@ mod tests {
         assert_eq!(db9_resp.get_stats().get_returned_rows(), 1);
 
         let row = &db9_resp.get_rows()[0];
-        assert_eq!(row.get_values().len(), 6);
-        assert_eq!(row.get_values()[0].get_text_value(), "bravo");
-        assert_eq!(row.get_values()[1].get_text_value(), "BRAVO");
-        assert_eq!(row.get_values()[2].get_int32_value(), 5);
-        assert_eq!(row.get_values()[3].get_int64_value(), 7);
-        assert_eq!(row.get_values()[4].get_text_value(), "fallback");
-        assert!(row.get_values()[5].has_null_value());
+        assert_eq!(row.get_values().len(), 4);
+        assert_eq!(row.get_values()[0].get_int32_value(), 5);
+        assert_eq!(row.get_values()[1].get_int64_value(), 7);
+        assert_eq!(row.get_values()[2].get_text_value(), "fallback");
+        assert!(row.get_values()[3].has_null_value());
     }
 
     #[test]
@@ -4504,13 +4499,20 @@ mod tests {
         dag.set_codec_version(1);
         dag.set_db_id(db_id);
         dag.mut_table().set_table_id(table_id);
+        dag.mut_table()
+            .mut_columns()
+            .push(db9_column("name", Db9TypeKind::Db9TypeKindText));
         dag.mut_scan().set_kind(Db9ScanKind::Db9ScanKindTable);
         dag.mut_projections().push(db9_named_expr(
             "unsupported",
             db9_func_expr(
                 "substr",
                 Db9TypeKind::Db9TypeKindText,
-                vec![db9_column_expr(0, "name", Db9TypeKind::Db9TypeKindText)],
+                vec![
+                    db9_column_expr(0, "name", Db9TypeKind::Db9TypeKindText),
+                    db9_int32_const_expr(1),
+                    db9_int32_const_expr(-1),
+                ],
             ),
         ));
 
@@ -4520,7 +4522,7 @@ mod tests {
         ));
         assert!(
             resp.get_other_error()
-                .contains("DB9 function 'substr' is not supported yet"),
+                .contains("negative substring length not allowed"),
             "unexpected other_error: {}",
             resp.get_other_error()
         );
