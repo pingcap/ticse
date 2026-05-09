@@ -211,6 +211,7 @@ impl ConfigManager for SplitConfigManager {
             self.0
                 .update(move |cfg: &mut SplitConfig| cfg.update(change))?;
         }
+        self.0.value().validate()?;
         info!(
             "load base split config changed";
             "change" => ?change,

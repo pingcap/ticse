@@ -2867,6 +2867,7 @@ impl TikvConfig {
         self.resolved_ts.validate()?;
         self.resource_metering.validate()?;
         self.quota.validate()?;
+        self.split.validate()?;
         self.memory_profile_auto_dump.validate()?;
         self.kvengine.validate()?;
 
