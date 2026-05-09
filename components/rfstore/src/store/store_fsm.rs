@@ -96,7 +96,7 @@ struct Workers {
     schema_worker: LazyWorker<SchemaTask>,
     read_worker: tikv_util::worker::Worker,
     disk_check_dispatch_worker: tikv_util::worker::Worker,
-    _split_check_worker: tikv_util::worker::Worker,
+    split_check_worker: tikv_util::worker::Worker,
     coprocessor_host: CoprocessorHost,
 }
 
@@ -264,7 +264,7 @@ impl RaftBatchSystem {
             schema_worker,
             read_worker,
             disk_check_dispatch_worker,
-            _split_check_worker: split_check_worker,
+            split_check_worker,
             coprocessor_host: coprocessor_host.clone(),
         };
         let pd_scheduler = workers.pd_worker.scheduler();
@@ -477,6 +477,7 @@ impl RaftBatchSystem {
         workers.schema_worker.stop();
         workers.read_worker.stop();
         workers.disk_check_dispatch_worker.stop();
+        workers.split_check_worker.stop();
         fail_point!("after_shutdown_apply");
         workers.coprocessor_host.shutdown();
     }
