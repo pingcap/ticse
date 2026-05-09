@@ -8298,6 +8298,13 @@ fn math_domain_errors_match_db9_local_contract() {
             .contains("cannot take logarithm of a negative number")
     );
 
+    let ln_zero_err = eval_ln_function("ln", vec![StoredValue::Float64(0.0)]).unwrap_err();
+    assert!(
+        ln_zero_err
+            .to_string()
+            .contains("cannot take logarithm of zero")
+    );
+
     let log10_err = eval_log10_function("log10", vec![StoredValue::Float64(0.0)]).unwrap_err();
     assert!(
         log10_err
