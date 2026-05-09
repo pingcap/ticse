@@ -361,6 +361,7 @@ impl BucketStatsInfo {
 pub enum Task {
     SplitCheckTask {
         region: Region,
+        // Boundaries must be Memcomparable Encoded Keys.
         start_key: Option<Vec<u8>>,
         end_key: Option<Vec<u8>>,
         split_reason: SplitReason,
@@ -527,24 +528,21 @@ impl Runner {
         };
 
         let is_key_range = start_key.is_some() && end_key.is_some();
-        // Keys in the hot range may be memcomparable-encoded or raw depending
-        // on the caller path (e.g. storage vs coprocessor resource-metering tags).
-        // Attempt to decode; if decoding fails or the range is empty after decoding,
-        // fall back to using the bytes as-is for a second try, then to the full
-        // region range.
-        let try_decode = |k: Vec<u8>| match Key::from_encoded_slice(&k).to_raw() {
-            Ok(raw) => raw,
-            Err(_) => k,
-        };
         let (start_key, end_key) = if is_key_range {
-            let s = try_decode(start_key.unwrap());
-            let e = try_decode(end_key.unwrap());
-            if s < e {
-                (s, e)
-            } else {
-                // Degenerate or inverted range after decoding (e.g. a point lookup
-                // where start == end).  Fall back to the full region range.
-                (raw_start_key(region), raw_end_key(region))
+            let s_bytes = start_key.unwrap();
+            let e_bytes = end_key.unwrap();
+            let s_raw = Key::from_encoded_slice(&s_bytes).to_raw();
+            let e_raw = Key::from_encoded_slice(&e_bytes).to_raw();
+
+            match (s_raw, e_raw) {
+                (Ok(s), Ok(e)) => (s, e),
+                _ => {
+                    warn!(
+                        "split check key range boundaries must be encoded keys, using raw bytes directly";
+                        "region_id" => region_id,
+                    );
+                    (s_bytes, e_bytes)
+                }
             }
         } else {
             (raw_start_key(region), raw_end_key(region))
@@ -1631,11 +1629,11 @@ mod integration_tests {
         must_split_at(&peer_receiver, vec![expected_split_key.into_encoded()]);
     }
 
-    /// Raw key range: start/end are raw bytes that cannot be decoded as
-    /// memcomparable. try_decode fails to decode them, so they are used
-    /// as-is as kvengine scan bounds.
+    /// Invalid encoded key range: start/end are raw bytes that cannot be
+    /// decoded as memcomparable. The explicit decoding fails, so it logs a
+    /// warning and uses them directly as raw kvengine bounds.
     #[test]
-    fn test_load_split_raw_key_range() {
+    fn test_load_split_invalid_encoded_key_uses_raw_bytes() {
         let (engines, _tmp_dir) = crate::store::tests::new_test_engines();
         let engine = engines.kv;
 
@@ -1652,7 +1650,7 @@ mod integration_tests {
         let mut runner = Runner::new(engine.clone(), router, coprocessor);
 
         // Single-byte keys 0x00..=0x0A are not valid memcomparable encoding,
-        // so try_decode returns Err and uses them as-is (raw kvengine bounds).
+        // so decoding returns Err and it uses them directly as raw keys.
         for i in 0..11u8 {
             let key = vec![i];
             let mut wb = WriteBatch::default();
@@ -1678,10 +1676,10 @@ mod integration_tests {
         must_split_at(&peer_receiver, vec![expected]);
     }
 
-    /// Point range: start_key == end_key after try_decode → falls back to full
-    /// region scan.
+    /// Point range: start_key == end_key after decoding → produces empty scan
+    /// and does not split.
     #[test]
-    fn test_load_split_point_range_falls_back_to_region() {
+    fn test_load_split_point_range_produces_no_split() {
         let (engines, _tmp_dir) = crate::store::tests::new_test_engines();
         let engine = engines.kv;
 
@@ -1705,7 +1703,7 @@ mod integration_tests {
             engine.write(&mut wb, &[]);
         }
 
-        // Encoded start == encoded end → point range → falls back to full region.
+        // Encoded start == encoded end → point range → empty scan
         let point_key = Key::from_raw(b"0005").into_encoded();
         runner.run(Task::split_check_key_range(
             region.clone(),
@@ -1716,9 +1714,8 @@ mod integration_tests {
             None,
         ));
 
-        // Full region: 11 keys (0000-0010) → 11 buckets → mid=5 → "0005"
-        let expected = Key::from_raw(b"0005").into_encoded();
-        must_split_at(&peer_receiver, vec![expected]);
+        // Should not produce any split messages
+        peer_receiver.try_recv().unwrap_err();
     }
 
     /// Small key range: with each_bucket_size=1, ≥2 keys in the range produce a
