@@ -485,8 +485,9 @@ pub(in super::super) fn eval_initcap_function(
                     push_char_checked(&mut result, mapped)?;
                     capitalize_next = false;
                 } else {
-                    add_initcap_projected_len(&mut projected_len, full_lowercase_len_utf8(ch))?;
-                    push_char_checked(&mut result, simple_unicode_lower_char(ch))?;
+                    let mapped = simple_unicode_lower_char(ch);
+                    add_initcap_projected_len(&mut projected_len, mapped.len_utf8())?;
+                    push_char_checked(&mut result, mapped)?;
                 }
             }
             Ok(StoredValue::Text(result))
@@ -500,11 +501,6 @@ fn add_initcap_projected_len(projected_len: &mut usize, mapped_len: usize) -> Re
     check_output_byte_size(next_len)?;
     *projected_len = next_len;
     Ok(())
-}
-
-fn full_lowercase_len_utf8(ch: char) -> usize {
-    ch.to_lowercase()
-        .fold(0usize, |len, mapped| len.saturating_add(mapped.len_utf8()))
 }
 
 pub(in super::super) fn eval_ascii_function(
@@ -1429,14 +1425,15 @@ mod tests {
         .unwrap_err();
         assert!(err.to_string().contains("requested length too large"));
         let expanding_lowercase = char::from_u32(0x0130).unwrap().to_string();
-        let err = eval_initcap_function(
-            "initcap",
-            vec![StoredValue::Text(
-                expanding_lowercase.repeat(MAX_STRING_OUTPUT_BYTES / 3 + 2),
-            )],
-        )
-        .unwrap_err();
-        assert!(err.to_string().contains("requested length too large"));
+        let initcap_count = MAX_STRING_OUTPUT_BYTES / 3 + 2;
+        assert_eq!(
+            eval_initcap_function(
+                "initcap",
+                vec![StoredValue::Text(expanding_lowercase.repeat(initcap_count))],
+            )
+            .unwrap(),
+            StoredValue::Text("i".repeat(initcap_count))
+        );
         let err = eval_overlay_function(
             "overlay",
             vec![

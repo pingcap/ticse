@@ -4,7 +4,7 @@ use std::{
     cmp::Ordering,
     collections::HashMap,
     convert::{TryFrom, TryInto},
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::Instant,
 };
 
@@ -33,6 +33,7 @@ use tidb_query_common::{
 };
 use tikv_alloc::trace::MemoryTraceGuard;
 use tikv_util::{
+    lru::LruCache,
     metrics::{NON_TXN_COMMAND_THROTTLE_TIME_COUNTER_VEC_STATIC, ThrottleType},
     quota_limiter::QuotaLimiter,
 };
@@ -79,8 +80,8 @@ const DB9_JSONB_BINARY_MAGIC: &[u8] = b"\0db9jb1";
 const DB9_JSONB_TEXT_MAGIC: &[u8] = b"\0db9jb2";
 const MAX_DB9_REGEX_CACHE_SIZE: usize = 256;
 
-static DB9_REGEX_CACHE: std::sync::LazyLock<dashmap::DashMap<String, fancy_regex::Regex>> =
-    std::sync::LazyLock::new(dashmap::DashMap::new);
+static DB9_REGEX_CACHE: std::sync::LazyLock<Mutex<LruCache<String, fancy_regex::Regex>>> =
+    std::sync::LazyLock::new(|| Mutex::new(LruCache::with_capacity(MAX_DB9_REGEX_CACHE_SIZE)));
 
 fn validate_codec_version(codec_version: u32) -> Result<()> {
     if codec_version != DB9_CODEC_VERSION {
@@ -5249,8 +5250,9 @@ fn bitwise_internal_functions_match_pg_semantics() {
             "<<",
             true,
         )
-        .unwrap(),
-        StoredValue::Int32(1)
+        .unwrap_err()
+        .to_string(),
+        "shift count out of range"
     );
     assert_eq!(
         eval_shift_function(
@@ -5259,8 +5261,9 @@ fn bitwise_internal_functions_match_pg_semantics() {
             "<<",
             true,
         )
-        .unwrap(),
-        StoredValue::Int32(2)
+        .unwrap_err()
+        .to_string(),
+        "shift count out of range"
     );
     assert_eq!(
         eval_shift_function(
@@ -5269,8 +5272,9 @@ fn bitwise_internal_functions_match_pg_semantics() {
             ">>",
             false,
         )
-        .unwrap(),
-        StoredValue::Int32(-1)
+        .unwrap_err()
+        .to_string(),
+        "shift count out of range"
     );
     assert_eq!(
         eval_shift_function(
@@ -5279,8 +5283,9 @@ fn bitwise_internal_functions_match_pg_semantics() {
             "<<",
             true,
         )
-        .unwrap(),
-        StoredValue::Int64(0)
+        .unwrap_err()
+        .to_string(),
+        "shift count out of range"
     );
     assert_eq!(
         eval_shift_function(
@@ -5289,8 +5294,9 @@ fn bitwise_internal_functions_match_pg_semantics() {
             "<<",
             true,
         )
-        .unwrap(),
-        StoredValue::Int32(i32::MIN)
+        .unwrap_err()
+        .to_string(),
+        "shift count out of range"
     );
     assert_eq!(
         eval_shift_function(
@@ -5299,8 +5305,9 @@ fn bitwise_internal_functions_match_pg_semantics() {
             ">>",
             false,
         )
-        .unwrap(),
-        StoredValue::Int64(1)
+        .unwrap_err()
+        .to_string(),
+        "shift count out of range"
     );
 }
 
@@ -6128,6 +6135,40 @@ fn jsonb_set_matches_pg_sql_null_strictness() {
 
 #[cfg(test)]
 #[test]
+fn jsonb_set_and_insert_preserve_high_precision_numeric_values() {
+    let precise_number = StoredValue::Jsonb("9007199254740993.123456789".to_owned());
+
+    assert_eq!(
+        eval_jsonb_set_function(
+            "jsonb_set",
+            vec![
+                StoredValue::Jsonb("{}".to_owned()),
+                StoredValue::Array(vec![StoredValue::Text("n".to_owned())]),
+                precise_number.clone(),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Jsonb(r#"{"n": 9007199254740993.123456789}"#.to_owned())
+    );
+    assert_eq!(
+        eval_jsonb_insert_function(
+            "jsonb_insert",
+            vec![
+                StoredValue::Jsonb(r#"{"a":[1]}"#.to_owned()),
+                StoredValue::Array(vec![
+                    StoredValue::Text("a".to_owned()),
+                    StoredValue::Text("1".to_owned()),
+                ]),
+                precise_number,
+            ],
+        )
+        .unwrap(),
+        StoredValue::Jsonb(r#"{"a": [1, 9007199254740993.123456789]}"#.to_owned())
+    );
+}
+
+#[cfg(test)]
+#[test]
 fn jsonb_set_empty_path_matches_pg_behavior() {
     assert_eq!(
         eval_jsonb_set_function(
@@ -6251,6 +6292,24 @@ fn array_functions_match_pg_edge_cases() {
             StoredValue::Array(vec![StoredValue::Int32(3), StoredValue::Int32(4)]),
             StoredValue::Array(vec![StoredValue::Int32(5), StoredValue::Int32(6)]),
             StoredValue::Array(vec![StoredValue::Int32(1), StoredValue::Int32(2)]),
+        ])
+    );
+    assert_eq!(
+        eval_array_cat_function(
+            "array_cat",
+            vec![
+                StoredValue::Array(vec![StoredValue::Int32(1)]),
+                StoredValue::Array(vec![
+                    StoredValue::Array(vec![StoredValue::Int32(2)]),
+                    StoredValue::Array(vec![StoredValue::Int32(3)]),
+                ]),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Array(vec![
+            StoredValue::Array(vec![StoredValue::Int32(1)]),
+            StoredValue::Array(vec![StoredValue::Int32(2)]),
+            StoredValue::Array(vec![StoredValue::Int32(3)]),
         ])
     );
     assert_eq!(

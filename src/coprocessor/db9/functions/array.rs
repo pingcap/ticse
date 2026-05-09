@@ -18,14 +18,25 @@ fn function_not_found(function_name: &str, arg_types: impl Into<String>) -> Erro
     ))
 }
 
+// Guard nested array traversal so adversarial inputs cannot blow the stack.
+const MAX_ARRAY_RECURSION_DEPTH: usize = 64;
+
+fn array_nesting_depth_error() -> Error {
+    Error::Other("array nesting depth exceeded".to_owned())
+}
+
 fn array_contains_element_like_pg(
     container: &[StoredValue],
     candidate: &StoredValue,
+    depth: usize,
 ) -> Result<bool> {
+    if depth >= MAX_ARRAY_RECURSION_DEPTH {
+        return Err(array_nesting_depth_error());
+    }
     match candidate {
         StoredValue::Array(values) => {
             for value in values {
-                if !array_contains_element_like_pg(container, value)? {
+                if !array_contains_element_like_pg(container, value, depth + 1)? {
                     return Ok(false);
                 }
             }
@@ -36,7 +47,7 @@ fn array_contains_element_like_pg(
             for value in container {
                 match value {
                     StoredValue::Array(values) => {
-                        if array_contains_element_like_pg(values, candidate)? {
+                        if array_contains_element_like_pg(values, candidate, depth + 1)? {
                             return Ok(true);
                         }
                     }
@@ -53,16 +64,20 @@ fn array_contains_element_like_pg(
 pub(in super::super) fn arrays_overlap_like_pg(
     left: &[StoredValue],
     right: &[StoredValue],
+    depth: usize,
 ) -> Result<bool> {
+    if depth >= MAX_ARRAY_RECURSION_DEPTH {
+        return Err(array_nesting_depth_error());
+    }
     for right_value in right {
         match right_value {
             StoredValue::Array(values) => {
-                if arrays_overlap_like_pg(left, values)? {
+                if arrays_overlap_like_pg(left, values, depth + 1)? {
                     return Ok(true);
                 }
             }
             StoredValue::Null => continue,
-            _ if array_contains_element_like_pg(left, right_value)? => return Ok(true),
+            _ if array_contains_element_like_pg(left, right_value, depth + 1)? => return Ok(true),
             _ => {}
         }
     }
@@ -85,10 +100,13 @@ impl ArrayShape {
 }
 
 fn array_shape(values: &[StoredValue]) -> Option<ArrayShape> {
-    array_shape_inner(values, false).map(|dims| ArrayShape { dims })
+    array_shape_inner(values, false, 0).map(|dims| ArrayShape { dims })
 }
 
-fn array_shape_inner(values: &[StoredValue], nested: bool) -> Option<Vec<usize>> {
+fn array_shape_inner(values: &[StoredValue], nested: bool, depth: usize) -> Option<Vec<usize>> {
+    if depth >= MAX_ARRAY_RECURSION_DEPTH {
+        return None;
+    }
     if values.is_empty() {
         return Some(if nested { vec![0] } else { vec![] });
     }
@@ -104,7 +122,7 @@ fn array_shape_inner(values: &[StoredValue], nested: bool) -> Option<Vec<usize>>
                     return None;
                 }
                 saw_array = true;
-                let nested_shape = array_shape_inner(nested_values, true)?;
+                let nested_shape = array_shape_inner(nested_values, true, depth + 1)?;
                 match child_shape.as_ref() {
                     Some(expected) if *expected != nested_shape => return None,
                     None => child_shape = Some(nested_shape),
@@ -145,7 +163,10 @@ pub(in super::super) fn eval_make_array_function(args: Vec<StoredValue>) -> Resu
     Ok(StoredValue::Array(args))
 }
 
-fn array_length_at_dimension(values: &[StoredValue], dim: i32) -> Option<i32> {
+fn array_length_at_dimension(values: &[StoredValue], dim: i32, depth: usize) -> Option<i32> {
+    if depth >= MAX_ARRAY_RECURSION_DEPTH {
+        return None;
+    }
     if dim <= 0 {
         return None;
     }
@@ -162,7 +183,7 @@ fn array_length_at_dimension(values: &[StoredValue], dim: i32) -> Option<i32> {
         match value {
             StoredValue::Array(nested) => {
                 saw_nested = true;
-                let length = array_length_at_dimension(nested, dim - 1)?;
+                let length = array_length_at_dimension(nested, dim - 1, depth + 1)?;
                 if expected.is_some_and(|previous| previous != length) {
                     return None;
                 }
@@ -176,11 +197,14 @@ fn array_length_at_dimension(values: &[StoredValue], dim: i32) -> Option<i32> {
     saw_nested.then_some(expected).flatten()
 }
 
-fn array_cardinality(values: &[StoredValue]) -> Option<i32> {
+fn array_cardinality(values: &[StoredValue], depth: usize) -> Option<i32> {
+    if depth >= MAX_ARRAY_RECURSION_DEPTH {
+        return None;
+    }
     let mut count = 0_i32;
     for value in values {
         let addend = match value {
-            StoredValue::Array(nested) => array_cardinality(nested)?,
+            StoredValue::Array(nested) => array_cardinality(nested, depth + 1)?,
             _ => 1,
         };
         count = count.checked_add(addend)?;
@@ -209,7 +233,7 @@ pub(in super::super) fn eval_array_length_function(
     let Some(dim) = array_dimension_arg(iter.next()) else {
         return Ok(StoredValue::Null);
     };
-    Ok(array_length_at_dimension(&array, dim)
+    Ok(array_length_at_dimension(&array, dim, 0)
         .map(StoredValue::Int32)
         .unwrap_or(StoredValue::Null))
 }
@@ -235,7 +259,7 @@ pub(in super::super) fn eval_array_upper_function(
     let Some(dim) = array_dimension_arg(iter.next()) else {
         return Ok(StoredValue::Null);
     };
-    Ok(array_length_at_dimension(&array, dim)
+    Ok(array_length_at_dimension(&array, dim, 0)
         .filter(|length| *length > 0)
         .map(StoredValue::Int32)
         .unwrap_or(StoredValue::Null))
@@ -262,7 +286,7 @@ pub(in super::super) fn eval_array_lower_function(
     let Some(dim) = array_dimension_arg(iter.next()) else {
         return Ok(StoredValue::Null);
     };
-    Ok(array_length_at_dimension(&array, dim)
+    Ok(array_length_at_dimension(&array, dim, 0)
         .filter(|length| *length > 0)
         .map(|_| StoredValue::Int32(1))
         .unwrap_or(StoredValue::Null))
@@ -273,7 +297,7 @@ pub(in super::super) fn eval_cardinality_function(
     args: Vec<StoredValue>,
 ) -> Result<StoredValue> {
     eval_unary_function(function_name, args, |value| match value {
-        StoredValue::Array(values) => Ok(array_cardinality(&values)
+        StoredValue::Array(values) => Ok(array_cardinality(&values, 0)
             .map(StoredValue::Int32)
             .unwrap_or(StoredValue::Null)),
         _ => Ok(StoredValue::Null),
@@ -367,11 +391,14 @@ pub(in super::super) fn eval_array_cat_function(
         )));
     }
 
-    fn array_value_leaf_type_name(values: &[StoredValue]) -> Option<&'static str> {
+    fn array_value_leaf_type_name(values: &[StoredValue], depth: usize) -> Option<&'static str> {
+        if depth >= MAX_ARRAY_RECURSION_DEPTH {
+            return None;
+        }
         for value in values {
             match value {
                 StoredValue::Array(nested) => {
-                    if let Some(data_type) = array_value_leaf_type_name(nested) {
+                    if let Some(data_type) = array_value_leaf_type_name(nested, depth + 1) {
                         return Some(data_type);
                     }
                 }
@@ -383,7 +410,7 @@ pub(in super::super) fn eval_array_cat_function(
     }
 
     fn array_value_type_name(values: &[StoredValue]) -> String {
-        let base = array_value_leaf_type_name(values).unwrap_or("text");
+        let base = array_value_leaf_type_name(values, 0).unwrap_or("text");
         let rank = array_shape(values)
             .map(|shape| shape.ndims())
             .unwrap_or(1)
@@ -426,7 +453,7 @@ pub(in super::super) fn eval_array_cat_function(
                 let Some(shape) = array_shape(&values) else {
                     return Err(array_cat_incompatible_arrays());
                 };
-                let array_type = array_value_leaf_type_name(&values).map(str::to_owned);
+                let array_type = array_value_leaf_type_name(&values, 0).map(str::to_owned);
                 match result.as_mut() {
                     None => {
                         result = Some((values, shape.dims, array_type));
@@ -521,6 +548,8 @@ fn array_cat_merge_shapes(
         return Some((left, left_shape));
     }
 
+    // PostgreSQL array_cat accepts equal ranks and ranks that differ by one;
+    // the lower-ranked array becomes one element on the outer dimension.
     match left_shape.len().cmp(&right_shape.len()) {
         std::cmp::Ordering::Equal => {
             if left_shape.len() > 1 && left_shape[1..] != right_shape[1..] {
@@ -703,6 +732,7 @@ pub(in super::super) fn eval_array_to_string_function(
         null_text.as_deref(),
         &mut out,
         &mut first,
+        0,
     )?;
     Ok(StoredValue::Text(out))
 }
@@ -714,7 +744,11 @@ fn append_array_to_string_parts(
     null_text: Option<&str>,
     out: &mut String,
     first: &mut bool,
+    depth: usize,
 ) -> Result<()> {
+    if depth >= MAX_ARRAY_RECURSION_DEPTH {
+        return Err(array_nesting_depth_error());
+    }
     for value in values {
         match value {
             StoredValue::Array(nested) => append_array_to_string_parts(
@@ -724,6 +758,7 @@ fn append_array_to_string_parts(
                 null_text,
                 out,
                 first,
+                depth + 1,
             )?,
             StoredValue::Null => {
                 let Some(rendered) = null_text else {
@@ -879,9 +914,9 @@ pub(in super::super) fn eval_array_contains_function(
     };
 
     let result = if contained_by {
-        array_contains_element_like_pg(right_values, &left)?
+        array_contains_element_like_pg(right_values, &left, 0)?
     } else {
-        array_contains_element_like_pg(left_values, &right)?
+        array_contains_element_like_pg(left_values, &right, 0)?
     };
     Ok(StoredValue::Boolean(result))
 }
@@ -930,6 +965,7 @@ pub(in super::super) fn eval_array_overlap_function(
     Ok(StoredValue::Boolean(arrays_overlap_like_pg(
         &left_values,
         &right_values,
+        0,
     )?))
 }
 
@@ -942,6 +978,14 @@ mod tests {
             StoredValue::Array(vec![StoredValue::Int32(1), StoredValue::Int32(2)]),
             StoredValue::Array(vec![StoredValue::Int32(3), StoredValue::Int32(4)]),
         ])
+    }
+
+    fn deeply_nested_array(depth: usize) -> StoredValue {
+        let mut value = StoredValue::Int32(1);
+        for _ in 0..depth {
+            value = StoredValue::Array(vec![value]);
+        }
+        value
     }
 
     #[test]
@@ -1043,6 +1087,43 @@ mod tests {
             )
             .unwrap(),
             StoredValue::Null
+        );
+    }
+
+    #[test]
+    fn deeply_nested_array_processing_is_bounded() {
+        let deep_array = deeply_nested_array(MAX_ARRAY_RECURSION_DEPTH + 1);
+
+        assert_eq!(
+            eval_cardinality_function("cardinality", vec![deep_array.clone()]).unwrap(),
+            StoredValue::Null
+        );
+        assert_eq!(
+            eval_array_append_function(
+                "array_append",
+                vec![deep_array.clone(), StoredValue::Int32(2)]
+            )
+            .unwrap_err()
+            .to_string(),
+            "argument must be empty or one-dimensional array"
+        );
+        assert_eq!(
+            eval_array_overlap_function("&&", vec![deep_array.clone(), deep_array.clone()])
+                .unwrap_err()
+                .to_string(),
+            "array nesting depth exceeded"
+        );
+
+        let expr = Db9Expr::default();
+        assert_eq!(
+            eval_array_to_string_function(
+                "array_to_string",
+                &[expr],
+                vec![deep_array, StoredValue::Text(",".to_owned())],
+            )
+            .unwrap_err()
+            .to_string(),
+            "array nesting depth exceeded"
         );
     }
 

@@ -96,7 +96,10 @@ pub(in super::super) fn eval_shift_function(
 
     match left {
         StoredValue::Int32(value) => {
-            let shift = (shift & 31) as u32;
+            if !(0..32).contains(&shift) {
+                return Err(Error::Other("shift count out of range".to_owned()));
+            }
+            let shift = shift as u32;
             let result = if is_left {
                 value.wrapping_shl(shift)
             } else {
@@ -105,7 +108,10 @@ pub(in super::super) fn eval_shift_function(
             Ok(StoredValue::Int32(result))
         }
         StoredValue::Int64(value) => {
-            let shift = (shift & 63) as u32;
+            if !(0..64).contains(&shift) {
+                return Err(Error::Other("shift count out of range".to_owned()));
+            }
+            let shift = shift as u32;
             let result = if is_left {
                 value.wrapping_shl(shift)
             } else {
@@ -892,15 +898,24 @@ fn eval_width_bucket_numeric_function(
             .ok_or_else(|| numeric_value_out_of_range("integer out of range"))?;
         i32::try_from(bucket).map_err(|_| numeric_value_out_of_range("integer out of range"))
     }
+    fn numeric_special_value(value: &StoredValue) -> Option<StoredDecimalSpecial> {
+        match value {
+            StoredValue::Numeric(value) => stored_decimal_special_value(value),
+            _ => None,
+        }
+    }
 
     let mut iter = args.into_iter();
-    let operand = numeric_value_as_decimal(function_name, "operand", iter.next().unwrap())?;
-    let low = numeric_value_as_decimal(function_name, "lower_bound", iter.next().unwrap())?;
-    let high = numeric_value_as_decimal(function_name, "upper_bound", iter.next().unwrap())?;
+    let operand = iter.next().unwrap();
+    let low = iter.next().unwrap();
+    let high = iter.next().unwrap();
     let count = integer_value_as_i32(function_name, "count", iter.next().unwrap())?;
-    let (Some(operand), Some(low), Some(high), Some(count)) = (operand, low, high, count) else {
+    let Some(count) = count else {
         return Ok(StoredValue::Null);
     };
+    if operand.is_null() || low.is_null() || high.is_null() {
+        return Ok(StoredValue::Null);
+    }
 
     if count <= 0 {
         return Err(Error::Other(format!(
@@ -908,6 +923,22 @@ fn eval_width_bucket_numeric_function(
             function_name
         )));
     }
+
+    let operand_special = numeric_special_value(&operand);
+    let low_special = numeric_special_value(&low);
+    let high_special = numeric_special_value(&high);
+    if low_special.is_some() || high_special.is_some() {
+        return Err(Error::Other(format!(
+            "DB9 function '{}' lower and upper bounds must be finite",
+            function_name
+        )));
+    }
+
+    let low = numeric_value_as_decimal(function_name, "lower_bound", low)?;
+    let high = numeric_value_as_decimal(function_name, "upper_bound", high)?;
+    let (Some(low), Some(high)) = (low, high) else {
+        return Ok(StoredValue::Null);
+    };
     if low == high {
         return Err(Error::Other(format!(
             "DB9 function '{}' lower bound cannot equal upper bound",
@@ -916,6 +947,26 @@ fn eval_width_bucket_numeric_function(
     }
 
     let count_decimal = BigDecimal::from(count);
+    if let Some(operand_special) = operand_special {
+        let bucket = if low < high {
+            match operand_special {
+                StoredDecimalSpecial::NegativeInfinity => BigDecimal::from(0),
+                StoredDecimalSpecial::Infinity => BigDecimal::from(i64::from(count) + 1),
+            }
+        } else {
+            match operand_special {
+                StoredDecimalSpecial::NegativeInfinity => BigDecimal::from(i64::from(count) + 1),
+                StoredDecimalSpecial::Infinity => BigDecimal::from(0),
+            }
+        };
+        return Ok(StoredValue::Int32(bucket_to_i32(bucket)?));
+    }
+
+    let operand = numeric_value_as_decimal(function_name, "operand", operand)?;
+    let Some(operand) = operand else {
+        return Ok(StoredValue::Null);
+    };
+
     let bucket = if low < high {
         if operand < low {
             BigDecimal::from(0)
@@ -980,5 +1031,82 @@ pub(in super::super) fn eval_round_function(
         StoredValue::Int32(value) => Ok(StoredValue::Float64(round_float8_pg(value as f64))),
         StoredValue::Int64(value) => Ok(StoredValue::Float64(round_float8_pg(value as f64))),
         _ => Ok(StoredValue::Null),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn width_bucket_numeric_infinity_matches_pg_boundary_semantics() {
+        assert_eq!(
+            eval_width_bucket_function(
+                "width_bucket",
+                vec![
+                    StoredValue::Numeric(stored_decimal_infinity(false)),
+                    StoredValue::Numeric(parse_stored_decimal("0").unwrap()),
+                    StoredValue::Numeric(parse_stored_decimal("10").unwrap()),
+                    StoredValue::Int32(4),
+                ],
+            )
+            .unwrap(),
+            StoredValue::Int32(5)
+        );
+        assert_eq!(
+            eval_width_bucket_function(
+                "width_bucket",
+                vec![
+                    StoredValue::Numeric(stored_decimal_infinity(true)),
+                    StoredValue::Numeric(parse_stored_decimal("0").unwrap()),
+                    StoredValue::Numeric(parse_stored_decimal("10").unwrap()),
+                    StoredValue::Int32(4),
+                ],
+            )
+            .unwrap(),
+            StoredValue::Int32(0)
+        );
+        assert_eq!(
+            eval_width_bucket_function(
+                "width_bucket",
+                vec![
+                    StoredValue::Numeric(stored_decimal_infinity(false)),
+                    StoredValue::Numeric(parse_stored_decimal("10").unwrap()),
+                    StoredValue::Numeric(parse_stored_decimal("0").unwrap()),
+                    StoredValue::Int32(4),
+                ],
+            )
+            .unwrap(),
+            StoredValue::Int32(0)
+        );
+        assert_eq!(
+            eval_width_bucket_function(
+                "width_bucket",
+                vec![
+                    StoredValue::Numeric(stored_decimal_infinity(true)),
+                    StoredValue::Numeric(parse_stored_decimal("10").unwrap()),
+                    StoredValue::Numeric(parse_stored_decimal("0").unwrap()),
+                    StoredValue::Int32(4),
+                ],
+            )
+            .unwrap(),
+            StoredValue::Int32(5)
+        );
+
+        let bound_err = eval_width_bucket_function(
+            "width_bucket",
+            vec![
+                StoredValue::Numeric(parse_stored_decimal("1").unwrap()),
+                StoredValue::Numeric(stored_decimal_infinity(false)),
+                StoredValue::Numeric(parse_stored_decimal("10").unwrap()),
+                StoredValue::Int32(4),
+            ],
+        )
+        .unwrap_err();
+        assert!(
+            bound_err
+                .to_string()
+                .contains("lower and upper bounds must be finite")
+        );
     }
 }

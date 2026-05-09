@@ -1,22 +1,18 @@
 use super::super::*;
 
 pub(in super::super) fn get_or_compile_db9_regex(pattern: &str) -> Result<fancy_regex::Regex> {
-    if let Some(re) = DB9_REGEX_CACHE.get(pattern) {
-        return Ok(re.clone());
+    let key = pattern.to_owned();
+    if let Some(re) = DB9_REGEX_CACHE.lock().unwrap().get(&key).cloned() {
+        return Ok(re);
     }
 
     let re = fancy_regex::Regex::new(pattern)
         .map_err(|err| invalid_fancy_regular_expression_error(&err))?;
-    if DB9_REGEX_CACHE.len() >= MAX_DB9_REGEX_CACHE_SIZE {
-        let key = {
-            let mut iter = DB9_REGEX_CACHE.iter();
-            iter.next().map(|entry| entry.key().clone())
-        };
-        if let Some(key) = key {
-            DB9_REGEX_CACHE.remove(&key);
-        }
+    let mut cache = DB9_REGEX_CACHE.lock().unwrap();
+    if let Some(re) = cache.get(&key).cloned() {
+        return Ok(re);
     }
-    DB9_REGEX_CACHE.insert(pattern.to_owned(), re.clone());
+    cache.insert(key, re.clone());
     Ok(re)
 }
 
@@ -1080,18 +1076,28 @@ b"
 
     #[test]
     fn regex_cache_evicts_instead_of_permanently_closing() {
-        DB9_REGEX_CACHE.clear();
+        DB9_REGEX_CACHE.lock().unwrap().clear();
 
         for idx in 0..MAX_DB9_REGEX_CACHE_SIZE {
             get_or_compile_db9_regex(&format!("^cached_{idx}$")).unwrap();
         }
-        assert_eq!(DB9_REGEX_CACHE.len(), MAX_DB9_REGEX_CACHE_SIZE);
+        assert_eq!(
+            DB9_REGEX_CACHE.lock().unwrap().len(),
+            MAX_DB9_REGEX_CACHE_SIZE
+        );
 
+        let promoted_pattern = "^cached_0$";
+        let evicted_pattern = "^cached_1$";
         let hot_pattern = "^late_hot_pattern$";
+        get_or_compile_db9_regex(promoted_pattern).unwrap();
         get_or_compile_db9_regex(hot_pattern).unwrap();
-        assert!(DB9_REGEX_CACHE.contains_key(hot_pattern));
-        assert!(DB9_REGEX_CACHE.len() <= MAX_DB9_REGEX_CACHE_SIZE);
+        let cache = DB9_REGEX_CACHE.lock().unwrap();
+        assert!(cache.get_no_promote(&promoted_pattern.to_owned()).is_some());
+        assert!(cache.get_no_promote(&hot_pattern.to_owned()).is_some());
+        assert!(cache.get_no_promote(&evicted_pattern.to_owned()).is_none());
+        assert!(cache.len() <= MAX_DB9_REGEX_CACHE_SIZE);
+        drop(cache);
 
-        DB9_REGEX_CACHE.clear();
+        DB9_REGEX_CACHE.lock().unwrap().clear();
     }
 }
