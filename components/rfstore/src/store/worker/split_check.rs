@@ -1630,4 +1630,133 @@ mod integration_tests {
         let expected_split_key = Key::from_raw(b"0005");
         must_split_at(&peer_receiver, vec![expected_split_key.into_encoded()]);
     }
+
+    /// Raw key range: start/end are raw bytes that cannot be decoded as memcomparable.
+    /// try_decode fails to decode them, so they are used as-is as kvengine scan bounds.
+    #[test]
+    fn test_load_split_raw_key_range() {
+        let (engines, _tmp_dir) = crate::store::tests::new_test_engines();
+        let engine = engines.kv;
+
+        let region = create_test_region(1, b"", b"");
+        let (peer_sender, peer_receiver) = tikv_util::mpsc::unbounded();
+        let (store_sender, _) = tikv_util::mpsc::unbounded();
+        let router = crate::router::RaftRouter::new(peer_sender, store_sender);
+
+        let cfg = Config {
+            region_max_size: Some(tikv_util::config::ReadableSize(100)),
+            ..Default::default()
+        };
+        let coprocessor = raftstore::coprocessor::CoprocessorHost::new(cfg);
+        let mut runner = Runner::new(engine.clone(), router, coprocessor);
+
+        // Single-byte keys 0x00..=0x0A are not valid memcomparable encoding,
+        // so try_decode returns Err and uses them as-is (raw kvengine bounds).
+        for i in 0..11u8 {
+            let key = vec![i];
+            let mut wb = WriteBatch::default();
+            wb.reset(1);
+            wb.put(LOCK_CF, &key, &key, 0, &[], 0);
+            engine.write(&mut wb, &[]);
+        }
+
+        let start_key = vec![0x00u8];
+        let end_key = vec![0x0Au8];
+        runner.run(Task::split_check_key_range(
+            region.clone(),
+            Some(start_key),
+            Some(end_key),
+            SplitReason::Load,
+            CheckPolicy::Scan,
+            None,
+        ));
+
+        // 11 keys → 11 buckets → mid=5 → raw key [5]
+        let expected = Key::from_raw(&[5u8]).into_encoded();
+        must_split_at(&peer_receiver, vec![expected]);
+    }
+
+    /// Point range: start_key == end_key after try_decode → falls back to full region scan.
+    #[test]
+    fn test_load_split_point_range_falls_back_to_region() {
+        let (engines, _tmp_dir) = crate::store::tests::new_test_engines();
+        let engine = engines.kv;
+
+        let region = create_test_region(1, b"", b"");
+        let (peer_sender, peer_receiver) = tikv_util::mpsc::unbounded();
+        let (store_sender, _) = tikv_util::mpsc::unbounded();
+        let router = crate::router::RaftRouter::new(peer_sender, store_sender);
+
+        let cfg = Config {
+            region_max_size: Some(tikv_util::config::ReadableSize(100)),
+            ..Default::default()
+        };
+        let coprocessor = raftstore::coprocessor::CoprocessorHost::new(cfg);
+        let mut runner = Runner::new(engine.clone(), router, coprocessor);
+
+        for i in 0..11u32 {
+            let k = format!("{:04}", i).into_bytes();
+            let mut wb = WriteBatch::default();
+            wb.reset(1);
+            wb.put(LOCK_CF, &k, &k, 0, &[], 0);
+            engine.write(&mut wb, &[]);
+        }
+
+        // Encoded start == encoded end → point range → falls back to full region.
+        let point_key = Key::from_raw(b"0005").into_encoded();
+        runner.run(Task::split_check_key_range(
+            region.clone(),
+            Some(point_key.clone()),
+            Some(point_key),
+            SplitReason::Load,
+            CheckPolicy::Scan,
+            None,
+        ));
+
+        // Full region: 11 keys (0000-0010) → 11 buckets → mid=5 → "0005"
+        let expected = Key::from_raw(b"0005").into_encoded();
+        must_split_at(&peer_receiver, vec![expected]);
+    }
+
+    /// Small key range: with each_bucket_size=1, ≥2 keys in the range produce a split.
+    #[test]
+    fn test_load_split_small_key_range_produces_split() {
+        let (engines, _tmp_dir) = crate::store::tests::new_test_engines();
+        let engine = engines.kv;
+
+        let region = create_test_region(1, b"", b"");
+        let (peer_sender, peer_receiver) = tikv_util::mpsc::unbounded();
+        let (store_sender, _) = tikv_util::mpsc::unbounded();
+        let router = crate::router::RaftRouter::new(peer_sender, store_sender);
+
+        let cfg = Config {
+            region_max_size: Some(tikv_util::config::ReadableSize(100)),
+            ..Default::default()
+        };
+        let coprocessor = raftstore::coprocessor::CoprocessorHost::new(cfg);
+        let mut runner = Runner::new(engine.clone(), router, coprocessor);
+
+        // Write only 3 keys — a very small hot range.
+        for k in [b"aaa".as_ref(), b"bbb", b"ccc"] {
+            let mut wb = WriteBatch::default();
+            wb.reset(1);
+            wb.put(LOCK_CF, k, k, 0, &[], 0);
+            engine.write(&mut wb, &[]);
+        }
+
+        let start_key = Key::from_raw(b"aaa").into_encoded();
+        let end_key = Key::from_raw(b"ccc").into_encoded();
+        runner.run(Task::split_check_key_range(
+            region.clone(),
+            Some(start_key),
+            Some(end_key),
+            SplitReason::Load,
+            CheckPolicy::Scan,
+            None,
+        ));
+
+        // 3 keys, each_bucket_size=1 → 3 buckets → mid=1 → raw key "bbb"
+        let expected = Key::from_raw(b"bbb").into_encoded();
+        must_split_at(&peer_receiver, vec![expected]);
+    }
 }
