@@ -34,7 +34,7 @@ use uuid::Uuid;
 use crate::{
     ErrorKind, ExportColumns, ExportRowSchema, IcebergColumnBatch, IcebergDataFileFacts,
     ResolvedExportTable, Result, ResultContext,
-    context::{PackedExportContext, PackedExportObjectWriter, ScannedExportColumnChunk},
+    context::{PackedExportContext, PackedExportObjectWriter},
     export::TableRowKeyRange,
     row_schema::ExportRowDecoder,
 };
@@ -507,32 +507,8 @@ fn export_columns_are_empty(columns: &ExportColumns) -> bool {
 
 struct ScannedInitialDataBatch {
     batch: IcebergColumnBatch,
-    next_start: Option<Vec<u8>>,
     row_count: u64,
     scan_decode_elapsed: Duration,
-}
-
-struct InitialDataFilePartTiming {
-    part_idx: usize,
-    shard_idx: usize,
-    row_count: u64,
-    scan_decode_elapsed: Duration,
-    parquet_encode_elapsed: Duration,
-    dfs_write_elapsed: Duration,
-}
-
-impl InitialDataFilePartTiming {
-    fn into_public_timing(self, parquet_bytes: u64) -> PackedExportDataFileTiming {
-        PackedExportDataFileTiming {
-            part_index: self.part_idx,
-            shard_index: self.shard_idx,
-            row_count: self.row_count,
-            parquet_bytes,
-            scan_decode_elapsed: self.scan_decode_elapsed,
-            parquet_encode_elapsed: self.parquet_encode_elapsed,
-            dfs_write_elapsed: self.dfs_write_elapsed,
-        }
-    }
 }
 
 struct InitialDataFilePartResult {
@@ -544,11 +520,6 @@ struct InitialDataFilePartResult {
 struct InitialDataFileDescriptors {
     descriptors: Vec<IcebergSpecDataFile>,
     timing_report: PackedExportPublishReport,
-}
-
-struct InitialShardScanRange<'a> {
-    idx: usize,
-    range: &'a TableRowKeyRange,
 }
 
 struct InitialShardScanTask {
@@ -904,10 +875,11 @@ async fn write_initial_data_file_part_task(
     let dfs_write_elapsed = write_started.elapsed();
 
     build_initial_data_file_part_result(
-        InitialDataFilePartTiming {
-            part_idx,
-            shard_idx,
+        PackedExportDataFileTiming {
+            part_index: part_idx,
+            shard_index: shard_idx,
             row_count: scanned.row_count,
+            parquet_bytes: parquet_facts.file_size_bytes,
             scan_decode_elapsed: scanned.scan_decode_elapsed,
             parquet_encode_elapsed,
             dfs_write_elapsed,
@@ -918,14 +890,12 @@ async fn write_initial_data_file_part_task(
 }
 
 fn build_initial_data_file_part_result(
-    timing: InitialDataFilePartTiming,
+    timing: PackedExportDataFileTiming,
     parquet_facts: IcebergDataFileFacts,
     data_location: ObjectLocation,
 ) -> Result<InitialDataFilePartResult> {
-    let part_idx = timing.part_idx;
-    let timing = timing.into_public_timing(parquet_facts.file_size_bytes);
     Ok(InitialDataFilePartResult {
-        part_idx,
+        part_idx: timing.part_index,
         descriptor: parquet_facts.describe_at_location(data_location.location())?,
         timing,
     })
@@ -959,24 +929,6 @@ fn initial_data_file_scan_join_error(error: tokio::task::JoinError) -> crate::Er
         .into()
 }
 
-fn build_scanned_initial_data_batch(
-    table: &ResolvedExportTable,
-    schema_batch: &IcebergColumnBatch,
-    chunk: ScannedExportColumnChunk,
-    scan_decode_elapsed: Duration,
-) -> Result<Option<ScannedInitialDataBatch>> {
-    let mut scanned = build_scanned_initial_data_batch_from_columns(
-        table,
-        schema_batch,
-        chunk.columns,
-        scan_decode_elapsed,
-    )?;
-    if let Some(scanned) = &mut scanned {
-        scanned.next_start = chunk.next_start;
-    }
-    Ok(scanned)
-}
-
 fn build_scanned_initial_data_batch_from_columns(
     table: &ResolvedExportTable,
     schema_batch: &IcebergColumnBatch,
@@ -997,7 +949,6 @@ fn build_scanned_initial_data_batch_from_columns(
     schema_batch.validate_same_publish_schema(&batch)?;
     Ok(Some(ScannedInitialDataBatch {
         batch,
-        next_start: None,
         row_count,
         scan_decode_elapsed,
     }))
@@ -1009,8 +960,15 @@ impl PackedExportContext {
         table: &ResolvedExportTable,
         table_object_key: String,
     ) -> Result<IcebergMetadataFileFacts> {
-        self.publish_initial_table_by_shard_inner(table, table_object_key)
-            .await
+        if tokio::runtime::Handle::try_current().is_ok() {
+            self.publish_initial_table_by_shard_inner(table, table_object_key)
+                .await
+        } else {
+            let object_dfs = self.object_dfs();
+            object_dfs
+                .get_runtime()
+                .block_on(self.publish_initial_table_by_shard_inner(table, table_object_key))
+        }
     }
 
     async fn publish_initial_table_by_shard_inner(
@@ -1147,17 +1105,8 @@ impl PackedExportContext {
         table_root: &IcebergTableLocation,
         schema_batch: &IcebergColumnBatch,
     ) -> Result<InitialDataFileDescriptors> {
-        if tokio::runtime::Handle::try_current().is_ok() {
-            self.write_initial_shard_data_file_descriptors_parallel(table, table_root, schema_batch)
-                .await
-        } else {
-            self.write_initial_shard_data_file_descriptors_sequential(
-                table,
-                table_root,
-                schema_batch,
-            )
+        self.write_initial_shard_data_file_descriptors_parallel(table, table_root, schema_batch)
             .await
-        }
     }
 
     async fn write_initial_shard_data_file_descriptors_parallel(
@@ -1200,39 +1149,6 @@ impl PackedExportContext {
         Ok(published)
     }
 
-    async fn write_initial_shard_data_file_descriptors_sequential(
-        &mut self,
-        table: &ResolvedExportTable,
-        table_root: &IcebergTableLocation,
-        schema_batch: &IcebergColumnBatch,
-    ) -> Result<InitialDataFileDescriptors> {
-        let tasks = self.initial_data_file_scan_tasks_from_shards(table);
-        let mut results = Vec::with_capacity(tasks.len().max(1));
-        let mut part_idx = 0;
-        for task in &tasks {
-            self.write_initial_shard_range_data_files(
-                table,
-                table_root,
-                schema_batch,
-                InitialShardScanRange {
-                    idx: task.shard_idx,
-                    range: &task.range,
-                },
-                &mut part_idx,
-                &mut results,
-            )
-            .await?;
-        }
-        let mut published = initial_data_file_descriptors_from_results(results);
-        if published.descriptors.is_empty() {
-            published.descriptors.push(
-                self.write_initial_batch_data_file(table_root, 0, 1, schema_batch)
-                    .await?,
-            );
-        }
-        Ok(published)
-    }
-
     fn initial_data_file_scan_tasks_from_shards(
         &self,
         table: &ResolvedExportTable,
@@ -1245,49 +1161,6 @@ impl PackedExportContext {
             .collect()
     }
 
-    async fn write_initial_shard_range_data_files(
-        &mut self,
-        table: &ResolvedExportTable,
-        table_root: &IcebergTableLocation,
-        schema_batch: &IcebergColumnBatch,
-        shard: InitialShardScanRange<'_>,
-        part_idx: &mut usize,
-        results: &mut Vec<InitialDataFilePartResult>,
-    ) -> Result<()> {
-        let mut next_start = Some(shard.range.start().to_vec());
-        while let Some(start) = next_start {
-            let range = TableRowKeyRange::from_bounds(start, shard.range.end().to_vec());
-            let Some(mut scanned) = self
-                .scan_next_initial_data_batch(table, schema_batch, &range)
-                .await?
-            else {
-                break;
-            };
-            let next = scanned.next_start.take();
-            let result = self
-                .write_initial_data_file_part(table_root, *part_idx, shard.idx, scanned)
-                .await?;
-            self.observe_publish_data_file(&result.timing);
-            results.push(result);
-            *part_idx += 1;
-            next_start = next;
-        }
-        Ok(())
-    }
-
-    async fn scan_next_initial_data_batch(
-        &mut self,
-        table: &ResolvedExportTable,
-        schema_batch: &IcebergColumnBatch,
-        range: &TableRowKeyRange,
-    ) -> Result<Option<ScannedInitialDataBatch>> {
-        let scan_started = Instant::now();
-        let chunk = self
-            .scan_table_column_chunk_in_range(table, range, self.initial_data_file_row_limit())
-            .await?;
-        build_scanned_initial_data_batch(table, schema_batch, chunk, scan_started.elapsed())
-    }
-
     async fn write_initial_batch_data_file(
         &mut self,
         table_root: &IcebergTableLocation,
@@ -1297,36 +1170,6 @@ impl PackedExportContext {
     ) -> Result<IcebergSpecDataFile> {
         let data_location = table_root.initial_data_location_for_batch(batch_idx, batch_count);
         self.write_initial_data_file_at(data_location, batch).await
-    }
-
-    async fn write_initial_data_file_part(
-        &mut self,
-        table_root: &IcebergTableLocation,
-        part_idx: usize,
-        shard_idx: usize,
-        scanned: ScannedInitialDataBatch,
-    ) -> Result<InitialDataFilePartResult> {
-        let data_location = table_root.initial_data_location_for_part(part_idx);
-        let encode_started = Instant::now();
-        let parquet = scanned.batch.encode_parquet_bytes()?;
-        let parquet_encode_elapsed = encode_started.elapsed();
-        let write_started = Instant::now();
-        let parquet_facts = self
-            .write_parquet_object(&parquet, data_location.key())
-            .await?;
-        let dfs_write_elapsed = write_started.elapsed();
-        build_initial_data_file_part_result(
-            InitialDataFilePartTiming {
-                part_idx,
-                shard_idx,
-                row_count: scanned.row_count,
-                scan_decode_elapsed: scanned.scan_decode_elapsed,
-                parquet_encode_elapsed,
-                dfs_write_elapsed,
-            },
-            parquet_facts,
-            data_location,
-        )
     }
 
     async fn write_initial_data_file_at(

@@ -16,7 +16,6 @@ use native_br::snapshot_reader::{
     SnapshotKvScanner, new_default_snapshot_read_ctx, new_default_snapshot_txn_chunk_manager,
 };
 use schema::{KvScanner, load_schema, schema::DbInfo};
-use tikv_util::sys::thread::StdThreadBuildWrapper;
 use txn_types::TimeStamp;
 
 use crate::{
@@ -43,11 +42,6 @@ pub struct PackedExportContext {
     publish_progress_observer: Option<Arc<PackedExportProgressObserver>>,
     initial_data_file_row_limit: usize,
     initial_data_file_concurrency_limits: InitialDataFileConcurrencyLimits,
-}
-
-pub(crate) struct ScannedExportColumnChunk {
-    pub(crate) columns: ExportColumns,
-    pub(crate) next_start: Option<Vec<u8>>,
 }
 
 /// Internal cloneable I/O handle used by bounded publish workers without
@@ -290,12 +284,6 @@ impl PackedExportContext {
         Ok(())
     }
 
-    pub(crate) fn observe_publish_data_file(&self, timing: &PackedExportDataFileTiming) {
-        if let Some(observer) = &self.publish_progress_observer {
-            observer(timing);
-        }
-    }
-
     pub(crate) fn clear_last_publish_report(&mut self) {
         self.last_publish_report = None;
     }
@@ -335,22 +323,25 @@ impl PackedExportContext {
         &mut self,
         targets: &[ExportTableTarget],
     ) -> Result<Vec<ResolvedExportTable>> {
-        let keyspace_prefix = ApiV2::get_keyspace_prefix_by_id(self.keyspace_id());
-        let scanner: Arc<dyn KvScanner> = self.scanner();
-        let dbs = load_schema(scanner, &keyspace_prefix, self.read_ts())
-            .await
-            .map_err(|e| ErrorKind::RawMessage(e.to_string()))?;
-        dbs.resolve_export_tables(targets)
+        self.load_schema().await?.resolve_export_tables(targets)
     }
 
     /// Load all TiDB schema metadata visible in this packed snapshot.
     pub async fn load_schema(&mut self) -> Result<Vec<DbInfo>> {
         let keyspace_prefix = ApiV2::get_keyspace_prefix_by_id(self.keyspace_id());
         let scanner: Arc<dyn KvScanner> = self.scanner();
-        let dbs = load_schema(scanner, &keyspace_prefix, self.read_ts())
-            .await
-            .map_err(|e| ErrorKind::RawMessage(e.to_string()))?;
-        Ok(dbs)
+        let read_ts = self.read_ts();
+        let load = async move {
+            load_schema(scanner, &keyspace_prefix, read_ts)
+                .await
+                .map_err(|e| ErrorKind::RawMessage(e.to_string()))
+                .map_err(Into::into)
+        };
+        if tokio::runtime::Handle::try_current().is_ok() {
+            load.await
+        } else {
+            self.io.object_dfs.get_runtime().block_on(load)
+        }
     }
 
     /// Scan and decode one resolved table's visible values as columns.
@@ -405,27 +396,12 @@ impl PackedExportContext {
         table: &ResolvedExportTable,
         range: &TableRowKeyRange,
     ) -> Result<ExportColumns> {
-        let result = scan_table_columns_across_runtime_boundary(
-            self.scanner(),
-            table.clone(),
-            range.clone(),
-        );
-        std::future::ready(result).await
-    }
-
-    pub(crate) async fn scan_table_column_chunk_in_range(
-        &mut self,
-        table: &ResolvedExportTable,
-        range: &TableRowKeyRange,
-        row_limit: usize,
-    ) -> Result<ScannedExportColumnChunk> {
-        let result = scan_table_column_chunk_across_runtime_boundary(
-            self.scanner(),
-            table.clone(),
-            range.clone(),
-            row_limit,
-        );
-        std::future::ready(result).await
+        let scan = scan_table_columns(self.scanner(), table.clone(), range.clone());
+        if tokio::runtime::Handle::try_current().is_ok() {
+            scan.await
+        } else {
+            self.io.object_dfs.get_runtime().block_on(scan)
+        }
     }
 
     pub(crate) fn shard_count(&self, range: &TableRowKeyRange) -> usize {
@@ -450,6 +426,10 @@ impl PackedExportContext {
 
     pub(crate) fn object_writer(&self) -> PackedExportObjectWriter {
         PackedExportObjectWriter::new(self.io.clone())
+    }
+
+    pub(crate) fn object_dfs(&self) -> Arc<dyn Dfs> {
+        self.io.object_dfs.clone()
     }
 
     pub(crate) async fn put_object(&mut self, object_key: String, data: Bytes) -> Result<()> {
@@ -497,113 +477,19 @@ impl PackedExportContext {
     }
 }
 
-fn scan_table_columns_across_runtime_boundary(
+async fn scan_table_columns(
     scanner: Arc<SnapshotKvScanner>,
     table: ResolvedExportTable,
     range: TableRowKeyRange,
-) -> Result<ExportColumns> {
-    if tokio::runtime::Handle::try_current().is_ok() {
-        let worker = std::thread::Builder::new()
-            .name("packed-export-scan".to_owned())
-            .spawn_wrapper(move || scan_table_columns_sync(&scanner, &table, &range))
-            .map_err(|e| {
-                ErrorKind::RawMessage(
-                    format_args!("failed to spawn packed export scan worker: {e}").to_string(),
-                )
-            })?;
-        worker
-            .join()
-            .map_err(|_| ErrorKind::RawMessage("packed export scan worker panicked".to_string()))?
-    } else {
-        scan_table_columns_sync(&scanner, &table, &range)
-    }
-}
-
-fn scan_table_column_chunk_across_runtime_boundary(
-    scanner: Arc<SnapshotKvScanner>,
-    table: ResolvedExportTable,
-    range: TableRowKeyRange,
-    row_limit: usize,
-) -> Result<ScannedExportColumnChunk> {
-    if tokio::runtime::Handle::try_current().is_ok() {
-        let worker = std::thread::Builder::new()
-            .name("packed-export-scan".to_owned())
-            .spawn_wrapper(move || {
-                scan_table_column_chunk_sync(&scanner, &table, &range, row_limit)
-            })
-            .map_err(|e| {
-                ErrorKind::RawMessage(
-                    format_args!("failed to spawn packed export scan worker: {e}").to_string(),
-                )
-            })?;
-        worker
-            .join()
-            .map_err(|_| ErrorKind::RawMessage("packed export scan worker panicked".to_string()))?
-    } else {
-        scan_table_column_chunk_sync(&scanner, &table, &range, row_limit)
-    }
-}
-
-fn scan_table_columns_sync(
-    scanner: &SnapshotKvScanner,
-    table: &ResolvedExportTable,
-    range: &TableRowKeyRange,
 ) -> Result<ExportColumns> {
     let row_schema = crate::ExportRowSchema::new(&table.table_info)?;
     let mut pairs = Vec::new();
     scanner
-        .for_each_visible_kv_in_range(range.start(), range.end(), |key, _, value| {
+        .for_each_visible_kv_in_range_async(range.start(), range.end(), |key, _, value| {
             pairs.push((key.to_vec(), value.to_vec()));
             true
         })
+        .await
         .map_err(|e| ErrorKind::RawMessage(e.to_string()))?;
     table.decode_columns(row_schema, pairs)
-}
-
-fn scan_table_column_chunk_sync(
-    scanner: &SnapshotKvScanner,
-    table: &ResolvedExportTable,
-    range: &TableRowKeyRange,
-    row_limit: usize,
-) -> Result<ScannedExportColumnChunk> {
-    assert!(row_limit > 0, "row_limit must be positive");
-    let row_schema = crate::ExportRowSchema::new(&table.table_info)?;
-    let mut columns = ExportColumns::from_schema_with_capacity(&row_schema, row_limit.min(16_384));
-    let mut row_decoder = row_schema.into_decoder();
-    let mut row_count = 0usize;
-    let mut last_key = None;
-    let mut decode_error = None;
-    scanner
-        .for_each_visible_kv_in_range(range.start(), range.end(), |key, _, value| {
-            match columns.push_visible_key_value_with_decoder(&mut row_decoder, key, value) {
-                Ok(()) => {
-                    row_count += 1;
-                    last_key = Some(key.to_vec());
-                    row_count < row_limit
-                }
-                Err(err) => {
-                    decode_error = Some(err);
-                    false
-                }
-            }
-        })
-        .map_err(|e| ErrorKind::RawMessage(e.to_string()))?;
-    if let Some(err) = decode_error {
-        return Err(err);
-    }
-    let next_start = if row_count == row_limit {
-        let next = exclusive_next_key(last_key.expect("limited chunk must have a last key"));
-        (next.as_slice() < range.end()).then_some(next)
-    } else {
-        None
-    };
-    Ok(ScannedExportColumnChunk {
-        columns,
-        next_start,
-    })
-}
-
-fn exclusive_next_key(mut key: Vec<u8>) -> Vec<u8> {
-    key.push(0);
-    key
 }

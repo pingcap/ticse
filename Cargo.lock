@@ -6701,6 +6701,7 @@ dependencies = [
  "kvproto",
  "lazy_static",
  "log_wrappers",
+ "maybe-async",
  "parking_lot 0.12.5",
  "parquet",
  "pd_client",

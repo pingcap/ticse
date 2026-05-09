@@ -108,7 +108,8 @@ impl SnapshotKvScanner {
         self.read_ts
     }
 
-    pub fn for_each_visible_kv_in_range<F>(
+    #[maybe_async::both]
+    pub async fn for_each_visible_kv_in_range<F>(
         &self,
         start: &[u8],
         end: &[u8],
@@ -130,9 +131,11 @@ impl SnapshotKvScanner {
             if meta.range.outer_start.chunk() >= end {
                 return Ok(());
             }
-            let snap = self.get_snap(meta)?;
-            let mut it = snap.new_iterator(0, false, false, Some(self.read_ts.into_inner()), false);
-            it.seek(seek_key);
+            let snap = self.get_snap(meta).await?;
+            let mut it = snap
+                .new_iterator(0, false, false, Some(self.read_ts.into_inner()), false)
+                .await;
+            it.seek(seek_key).await;
             while it.valid() {
                 if it.key() >= end {
                     return Ok(());
@@ -144,7 +147,7 @@ impl SnapshotKvScanner {
                 if !val.is_empty() && !f(&key_buf, user_meta, val) {
                     return Ok(());
                 }
-                it.next();
+                it.next().await;
             }
             seek_key = meta.range.outer_end.chunk();
         }
@@ -195,7 +198,8 @@ impl SnapshotKvScanner {
         ranges
     }
 
-    fn get_snap(&self, meta: &ShardMeta) -> Result<SnapAccess, String> {
+    #[maybe_async::both]
+    async fn get_snap(&self, meta: &ShardMeta) -> Result<SnapAccess, String> {
         if let Some(kv) = &self.kv
             && let Some(shard) = kv.get_shard(meta.id)
         {
@@ -217,19 +221,33 @@ impl SnapshotKvScanner {
                 return Ok(snap);
             }
         }
+        let snap = self.load_snap_from_change_set_async(meta).await?;
+        let mut guard = self.snap_cache.lock().unwrap();
+        *guard = Some(snap.clone());
+        Ok(snap)
+    }
+
+    fn load_snap_from_change_set(&self, meta: &ShardMeta) -> Result<SnapAccess, String> {
         let runtime = self.snap_ctx.dfs.get_runtime();
         let tag = format!("snapshot_kv_scanner_{}", meta.tag());
-        let snap = runtime
+        runtime
             .block_on(SnapAccess::from_change_set(
                 &tag,
                 &self.snap_ctx,
                 meta.to_change_set(),
                 true,
             ))
-            .map_err(|e| format!("failed to load snapshot for shard {}: {e}", meta.id))?;
-        let mut guard = self.snap_cache.lock().unwrap();
-        *guard = Some(snap.clone());
-        Ok(snap)
+            .map_err(|e| format!("failed to load snapshot for shard {}: {e}", meta.id))
+    }
+
+    async fn load_snap_from_change_set_async(
+        &self,
+        meta: &ShardMeta,
+    ) -> Result<SnapAccess, String> {
+        let tag = format!("snapshot_kv_scanner_{}", meta.tag());
+        SnapAccess::from_change_set(&tag, &self.snap_ctx, meta.to_change_set(), true)
+            .await
+            .map_err(|e| format!("failed to load snapshot for shard {}: {e}", meta.id))
     }
 }
 
@@ -249,10 +267,11 @@ impl KvScanner for SnapshotKvScanner {
             ));
         }
         let mut pairs = vec![];
-        self.for_each_visible_kv_in_range(start, end, |key, _, val| {
+        self.for_each_visible_kv_in_range_async(start, end, |key, _, val| {
             pairs.push((key.to_vec(), val.to_vec()));
             true
-        })?;
+        })
+        .await?;
         Ok(pairs)
     }
 }

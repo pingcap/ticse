@@ -39,6 +39,7 @@ kvenginepb = { workspace = true }
 kvproto = { workspace = true }
 lazy_static = { workspace = true }
 log_wrappers = { workspace = true }
+maybe-async = { workspace = true }
 parking_lot = { workspace = true }
 parquet = { workspace = true }
 pd_client = { workspace = true }
