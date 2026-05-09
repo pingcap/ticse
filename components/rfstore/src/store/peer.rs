@@ -1837,7 +1837,17 @@ impl Peer {
             pending_peers: self.collect_pending_peers(),
             written_bytes: self.peer_stat.written_bytes,
             written_keys: self.peer_stat.written_keys,
-            approximate_size: self.peer_stat.approximate_size,
+            // PD's emptyFilter blocks regions reporting <= 1 MiB (integer
+            // division by 1 MiB must exceed 1). CSE regions are more compact
+            // than TiKV/RocksDB (no MVCC inflation), so legitimately non-empty
+            // regions can fall below that threshold. Clamp to 2 MiB when the
+            // size is known (> 0); leave 0 as-is so PD inherits from the
+            // parent region for uninitialized peers.
+            approximate_size: if self.peer_stat.approximate_size > 0 {
+                self.peer_stat.approximate_size.max(2 * 1024 * 1024)
+            } else {
+                0
+            },
             approximate_keys,
             approximate_kv_size: self.peer_stat.approximate_kv_size,
             approximate_ia_kv_size: self.peer_stat.approximate_ia_kv_size,
