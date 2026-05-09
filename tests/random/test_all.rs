@@ -440,6 +440,9 @@ fn prepare_cluster(
     let enable_ia = switches.ia_table_ratio > 0.0;
     let update_conf_fn = move |_, conf: &mut TikvConfig| {
         let mut rng = rand::thread_rng();
+        if switches.for_serverless {
+            apply_serverless_tikv_config(conf);
+        }
         conf.dfs = dfs.clone();
         conf.dfs.allow_fallback_local = false;
         conf.server.grpc_concurrency = (cpu_cores / nodes_count).max(2);
@@ -683,6 +686,7 @@ async fn verify_cluster(cluster: &mut ServerCluster, use_builtin_dfs: bool) -> u
 
 #[derive(Debug)]
 pub(crate) struct Switches {
+    pub for_serverless: bool,
     pub ia_table_ratio: f64,
     pub enable_oss_chaos: bool,
     pub txn_check_backup_ts: bool,
@@ -695,6 +699,7 @@ pub(crate) struct Switches {
 impl Switches {
     pub fn from_env() -> Self {
         let mut rng = thread_rng();
+        let for_serverless = env_switch("FOR_SERVERLESS");
         let ia_table_ratio: f64 = env_param("IA_TABLE_RATIO", 0.5);
         let enable_oss_chaos = rng.gen_bool(env_param("OSS_CHAOS_RATIO", 0.2));
         let txn_check_backup_ts = env_switch("TXN_CHECK_BACKUP_TS");
@@ -704,6 +709,7 @@ impl Switches {
         let lower_memory = rng.gen_bool(0.5);
 
         Self {
+            for_serverless,
             ia_table_ratio,
             enable_oss_chaos,
             txn_check_backup_ts,
