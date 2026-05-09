@@ -1829,6 +1829,7 @@ impl StatusServer {
                 vendor,
                 region,
                 endpoint,
+                encryption_context,
             } => {
                 encryption_meta::derive_switch_cmek(
                     existing_meta,
@@ -1837,6 +1838,7 @@ impl StatusServer {
                     vendor,
                     region,
                     endpoint,
+                    encryption_context,
                     encryption_key_manager.as_ref(),
                     &pd_client,
                 )

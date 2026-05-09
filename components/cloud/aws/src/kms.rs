@@ -130,7 +130,7 @@ impl KmsProvider for AwsKms {
             })
     }
 
-    async fn encrypt_key(&self, plaintext: &[u8]) -> Result<EncryptedKey> {
+    async fn encrypt_data_key(&self, plaintext: &[u8]) -> Result<EncryptedKey> {
         let mut request = self
             .client
             .encrypt()
@@ -346,9 +346,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_aws_kms_encrypt_key() {
+    async fn test_aws_kms_encrypt_data_key() {
         let plaintext = vec![9u8; 32];
         let ciphertext = b"ciphertext-blob";
+        let encryption_context =
+            BTreeMap::from([("ExternalId".to_string(), "customer-84".to_string())]);
         let config = Config {
             key_id: KeyId::new("test_key_id".to_string()).unwrap(),
             vendor: String::new(),
@@ -356,11 +358,11 @@ mod tests {
                 region: "cn-north-1".to_string(),
                 endpoint: String::new(),
             },
-            encryption_context: BTreeMap::new(),
+            encryption_context,
         };
 
         let req = format!(
-            "{{\"KeyId\":\"test_key_id\",\"Plaintext\":\"{}\"}}",
+            "{{\"EncryptionContext\":{{\"ExternalId\":\"customer-84\"}},\"KeyId\":\"test_key_id\",\"Plaintext\":\"{}\"}}",
             base64::encode(plaintext.clone())
         );
         let resp = format!(
@@ -383,7 +385,7 @@ mod tests {
         let creds = Credentials::from_keys("abc", "xyz", None);
         let aws_kms = AwsKms::new_with_creds_client(config, client.clone(), creds).unwrap();
 
-        let encrypted = aws_kms.encrypt_key(&plaintext).await.unwrap();
+        let encrypted = aws_kms.encrypt_data_key(&plaintext).await.unwrap();
         assert_eq!(encrypted, EncryptedKey::new(ciphertext.to_vec()).unwrap());
 
         client.assert_requests_match(&[]);

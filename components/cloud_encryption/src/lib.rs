@@ -495,12 +495,9 @@ impl MasterKeyConfig {
         result
     }
 
-    /// Encrypts an existing master key plaintext using the configured KMS
+    /// Rewraps an existing master key plaintext using the configured KMS
     /// vendor.
-    pub async fn encrypt_existing_master_key(
-        &self,
-        plain_text: &[u8],
-    ) -> Result<cloud::EncryptedKey> {
+    pub async fn rewrap_master_key(&self, plain_text: &[u8]) -> Result<cloud::EncryptedKey> {
         let start = Instant::now_coarse();
         defer! {
             MASTER_KEY_OPS_DURATION.generate.observe(start.saturating_elapsed().as_secs_f64())
@@ -509,7 +506,7 @@ impl MasterKeyConfig {
         match vendor {
             Ok(KmsVendor::Aws) => {
                 let kms = aws::AwsKms::new(self.cloud_kms_config()?)?;
-                kms.encrypt_key(plain_text).await.map_err(Into::into)
+                kms.encrypt_data_key(plain_text).await.map_err(Into::into)
             }
             Ok(KmsVendor::Aliyun) => {
                 // TODO: support Aliyun master key encryption.
@@ -1313,14 +1310,14 @@ mod tests {
     }
 
     #[test]
-    fn test_encrypt_existing_master_key() {
+    fn test_rewrap_master_key() {
         let mut config = MasterKeyConfig::default();
         config.vendor = "test".to_owned();
         config.key_id = "new-cmek".to_owned();
         let runtime = new_test_runtime();
         let master_key_plaintext = vec![7u8; 32];
         let encrypted_key = runtime
-            .block_on(config.encrypt_existing_master_key(&master_key_plaintext))
+            .block_on(config.rewrap_master_key(&master_key_plaintext))
             .unwrap();
         config.cipher_text = base64::encode(encrypted_key.to_vec());
 

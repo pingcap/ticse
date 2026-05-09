@@ -845,6 +845,8 @@ fn test_sync_latest_encryption_meta_switch_cmek() {
     let keyspace_id = 1u32;
     let encryption_context =
         std::collections::BTreeMap::from([("ExternalId".to_owned(), "customer-42".to_owned())]);
+    let new_encryption_context =
+        std::collections::BTreeMap::from([("ExternalId".to_owned(), "customer-84".to_owned())]);
     let (_base_dir, mut oss, dfs_config) = prepare_dfs("test_sync_latest_encryption_meta_switch");
     let nodes = alloc_node_id_vec(1);
     let dfs_config_clone = dfs_config.clone();
@@ -928,7 +930,8 @@ fn test_sync_latest_encryption_meta_switch_cmek() {
         "cmek_id": "random-2",
         "vendor": "test",
         "region": "us-east-1",
-        "endpoint": "test-endpoint-2"
+        "endpoint": "test-endpoint-2",
+        "encryption_context": new_encryption_context.clone()
     });
 
     let gen_resp = runtime.block_on(async {
@@ -972,7 +975,7 @@ fn test_sync_latest_encryption_meta_switch_cmek() {
     assert_eq!(new_meta.get_current().get_created_at(), current_created_at);
     assert_eq!(
         cloud_encryption::master_key_encryption_context(new_meta.get_master_key()),
-        encryption_context
+        new_encryption_context
     );
     assert_eq!(new_meta.get_master_key().get_cmek_id(), "random-2");
     assert_eq!(new_meta.get_master_key().get_region(), "us-east-1");

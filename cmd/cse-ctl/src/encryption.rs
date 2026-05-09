@@ -145,7 +145,7 @@ pub struct GenMetaArgs {
     /// If you are embedding the encryption config JSON inside another JSON
     /// payload (e.g. PD create-keyspace API where `config["encryption"]` is a
     /// JSON string), the inner quotes will be escaped by the outer JSON
-    /// encoder. Optional for `enable-cmek` mode.
+    /// encoder. Optional for `enable-cmek` and `switch-cmek` modes.
     #[clap(long)]
     encryption_context: Option<String>,
 }
@@ -773,6 +773,7 @@ fn build_gen_meta_output(
             vendor,
             region,
             endpoint,
+            encryption_context,
         } => {
             output["encryption_config"] = serde_json::json!({
                 "enabled": true,
@@ -780,6 +781,7 @@ fn build_gen_meta_output(
                 "vendor": vendor,
                 "region": region,
                 "endpoint": endpoint,
+                "encryption_context": (!encryption_context.is_empty()).then_some(encryption_context),
             });
         }
         EncryptionMetaGenMode::RotateDataKey { .. } => {}
@@ -855,16 +857,14 @@ fn build_gen_meta_mode(args: &GenMetaArgs) -> Result<EncryptionMetaGenMode, Stri
             if args.endpoint.is_some() {
                 invalid_flags.push("--endpoint");
             }
+            if args.encryption_context.is_some() {
+                invalid_flags.push("--encryption-context");
+            }
             if !invalid_flags.is_empty() {
                 return Err(format!(
                     "{} can only be used with --mode enable-cmek or --mode switch-cmek",
                     invalid_flags.join(", ")
                 ));
-            }
-            if args.encryption_context.is_some() {
-                return Err(
-                    "--encryption-context can only be used with --mode enable-cmek".to_owned(),
-                );
             }
             Ok(EncryptionMetaGenMode::RotateDataKey {
                 max_data_key_age: args.max_data_key_age,
@@ -899,24 +899,20 @@ fn build_gen_meta_mode(args: &GenMetaArgs) -> Result<EncryptionMetaGenMode, Stri
                     "--max-data-key-age can only be used with --mode rotate-data-key".to_owned(),
                 );
             }
-            if args.encryption_context.is_some() {
-                return Err(
-                    "--encryption-context can only be used with --mode enable-cmek".to_owned(),
-                );
-            }
-
             let cmek_id = option_non_empty("cmek-id", &args.cmek_id)?
                 .ok_or_else(|| "--cmek-id is required when --mode switch-cmek".to_owned())?;
             let vendor = option_non_empty("vendor", &args.vendor)?
                 .ok_or_else(|| "--vendor is required when --mode switch-cmek".to_owned())?;
             let region = option_non_empty("region", &args.region)?;
             let endpoint = option_non_empty("endpoint", &args.endpoint)?;
+            let encryption_context = parse_encryption_context_arg(&args.encryption_context)?;
 
             Ok(EncryptionMetaGenMode::SwitchCmek {
                 cmek_id,
                 vendor,
                 region,
                 endpoint,
+                encryption_context,
             })
         }
     }
@@ -1244,6 +1240,7 @@ mod tests {
         args.cmek_id = Some("k2".to_owned());
         args.vendor = Some("aws".to_owned());
         args.region = Some("us-east-1".to_owned());
+        args.encryption_context = Some(r#"{"tenant":"acme"}"#.to_owned());
 
         match build_gen_meta_mode(&args).unwrap() {
             EncryptionMetaGenMode::SwitchCmek {
@@ -1251,28 +1248,20 @@ mod tests {
                 vendor,
                 region,
                 endpoint,
+                encryption_context,
             } => {
                 assert_eq!(cmek_id, "k2");
                 assert_eq!(vendor, "aws");
                 assert_eq!(region.as_deref(), Some("us-east-1"));
                 assert!(endpoint.is_none());
+                assert_eq!(
+                    encryption_context,
+                    BTreeMap::from([("tenant".to_owned(), "acme".to_owned())])
+                );
             }
             EncryptionMetaGenMode::RotateDataKey { .. }
             | EncryptionMetaGenMode::EnableCmek { .. } => panic!("unexpected mode"),
         }
-    }
-
-    #[test]
-    fn test_build_gen_meta_mode_switch_rejects_encryption_context() {
-        let mut args = base_gen_meta_args();
-        args.mode = GenMetaMode::SwitchCmek;
-        args.cmek_id = Some("k2".to_owned());
-        args.vendor = Some("aws".to_owned());
-        args.encryption_context = Some(r#"{"tenant":"acme"}"#.to_owned());
-
-        let err = build_gen_meta_mode(&args).unwrap_err();
-        assert!(err.contains("--encryption-context"));
-        assert!(err.contains("enable-cmek"));
     }
 
     #[test]

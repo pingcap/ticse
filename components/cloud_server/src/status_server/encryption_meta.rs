@@ -39,6 +39,8 @@ pub enum EncryptionMetaGenMode {
         region: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         endpoint: Option<String>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        encryption_context: BTreeMap<String, String>,
     },
 }
 
@@ -244,6 +246,7 @@ pub async fn derive_switch_cmek(
     vendor: String,
     region: Option<String>,
     endpoint: Option<String>,
+    encryption_context: BTreeMap<String, String>,
     encryption_key_manager: &cloud_encryption::EncryptionKeyManager,
     pd_client: &Arc<dyn PdClient>,
 ) -> Result<DeriveResult, DeriveError> {
@@ -262,7 +265,6 @@ pub async fn derive_switch_cmek(
         .get_or_decrypt_master_key(&meta)
         .map_err(|e| DeriveError::Internal(format!("failed to decrypt master key: {}", e)))?;
     let old_master_key_plaintext = old_master_key.export();
-    let encryption_context = cloud_encryption::master_key_encryption_context(meta.get_master_key());
 
     let new_master_key_cfg = cloud_encryption::MasterKeyConfig {
         key_id: cmek_id.clone(),
@@ -273,7 +275,7 @@ pub async fn derive_switch_cmek(
         encryption_context: encryption_context.clone(),
     };
     let encrypted_master_key = new_master_key_cfg
-        .encrypt_existing_master_key(old_master_key_plaintext.as_ref())
+        .rewrap_master_key(old_master_key_plaintext.as_ref())
         .await
         .map_err(|e| {
             DeriveError::Internal(format!("failed to encrypt master key with new CMEK: {}", e))

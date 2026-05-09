@@ -334,6 +334,7 @@ fn test_switch_cmek_meta_missing_does_not_allocate_tso() {
         "test".to_string(),
         Some("us-east-1".to_string()),
         Some("test-endpoint-2".to_string()),
+        BTreeMap::new(),
         &encryption_key_manager,
         &pd_client_dyn,
     )) {
@@ -362,6 +363,8 @@ fn test_switch_cmek_success_rewrites_only_master_key() {
     let old_current = base_meta.get_current().clone();
     let old_data_keys = base_meta.get_data_keys().clone();
     let old_master_key = base_meta.get_master_key().clone();
+    let new_encryption_context =
+        BTreeMap::from([("ExternalId".to_string(), "customer-84".to_string())]);
 
     let res = match block_on(encryption_meta::derive_switch_cmek(
         Some(base_meta),
@@ -370,6 +373,7 @@ fn test_switch_cmek_success_rewrites_only_master_key() {
         "test".to_string(),
         Some("us-east-1".to_string()),
         Some("test-endpoint-2".to_string()),
+        new_encryption_context.clone(),
         &encryption_key_manager,
         &pd_client_dyn,
     )) {
@@ -412,7 +416,7 @@ fn test_switch_cmek_success_rewrites_only_master_key() {
             assert_eq!(meta.get_master_key().get_endpoint(), "test-endpoint-2");
             assert_eq!(
                 master_key_encryption_context(meta.get_master_key()),
-                master_key_encryption_context(&old_master_key)
+                new_encryption_context
             );
 
             let old_plaintext = encryption_key_manager
@@ -502,7 +506,7 @@ fn test_request_deserialization_enable_cmek() {
 #[test]
 fn test_request_deserialization_switch_cmek() {
     let request: EncryptionMetaGenRequest = serde_json::from_str(
-        r#"{"keyspace_id":1,"region_id":2,"mode":"switch_cmek","cmek_id":"k2","vendor":"test","region":"us-east-1","endpoint":"e2"}"#,
+        r#"{"keyspace_id":1,"region_id":2,"mode":"switch_cmek","cmek_id":"k2","vendor":"test","region":"us-east-1","endpoint":"e2","encryption_context":{"ExternalId":"customer-84"}}"#,
     )
     .unwrap();
     assert_eq!(request.keyspace_id, 1);
@@ -513,11 +517,16 @@ fn test_request_deserialization_switch_cmek() {
             vendor,
             region,
             endpoint,
+            encryption_context,
         } => {
             assert_eq!(cmek_id, "k2");
             assert_eq!(vendor, "test");
             assert_eq!(region.as_deref(), Some("us-east-1"));
             assert_eq!(endpoint.as_deref(), Some("e2"));
+            assert_eq!(
+                encryption_context,
+                BTreeMap::from([("ExternalId".to_string(), "customer-84".to_string())])
+            );
         }
         EncryptionMetaGenMode::RotateDataKey { .. } | EncryptionMetaGenMode::EnableCmek { .. } => {
             panic!("unexpected mode")

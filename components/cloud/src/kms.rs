@@ -117,6 +117,7 @@ pub struct DataKeyPair {
 pub trait KmsProvider: Sync + Send + 'static + std::fmt::Debug {
     async fn generate_data_key(&self) -> Result<DataKeyPair>;
     async fn decrypt_data_key(&self, data_key: &EncryptedKey) -> Result<Vec<u8>>;
-    async fn encrypt_key(&self, plaintext: &[u8]) -> Result<EncryptedKey>;
+    /// Re-encrypts existing data-key plaintext during CMEK rewrap.
+    async fn encrypt_data_key(&self, plaintext: &[u8]) -> Result<EncryptedKey>;
     fn name(&self) -> &str;
 }

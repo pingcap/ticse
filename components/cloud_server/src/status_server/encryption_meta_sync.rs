@@ -563,10 +563,9 @@ mod tests {
             cipher_text: String::new(),
             encryption_context: encryption_context.clone(),
         };
-        let encrypted_master_key = block_on(
-            new_master_key_cfg.encrypt_existing_master_key(old_master_key_plaintext.as_ref()),
-        )
-        .unwrap();
+        let encrypted_master_key =
+            block_on(new_master_key_cfg.rewrap_master_key(old_master_key_plaintext.as_ref()))
+                .unwrap();
 
         let mut meta = base_meta.clone();
         let mut current = meta.get_current().clone();

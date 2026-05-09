@@ -572,7 +572,6 @@ impl EncryptionConfChangeManager {
         keyspace_id: u32,
         pd_before: PdEncryptionMetaState,
         effective_current_file_id: u64,
-        current_encryption_config: Option<&KeyspaceEncryptionConfig>,
         owner_store_id: u64,
         mode: &EncryptionMetaGenMode,
         gen_resp: EncryptionMetaGenResponse,
@@ -641,12 +640,13 @@ impl EncryptionConfChangeManager {
                 vendor,
                 region,
                 endpoint,
+                encryption_context,
             } => Some(build_switch_cmek_config(
-                current_encryption_config,
                 cmek_id,
                 vendor,
                 region,
                 endpoint,
+                encryption_context,
             )),
             EncryptionMetaGenMode::RotateDataKey { .. } => None,
         };
@@ -680,7 +680,7 @@ impl EncryptionConfChangeManager {
         req: GenMetaRequest,
     ) -> Result<GenMetaResult, EncryptionConfChangeError> {
         // Orchestrates a gen-meta operation:
-        // 1) treat as a no-op if EnableCmek matches the CMEK config in PD
+        // 1) treat as a no-op if the requested CMEK config already matches PD
         // 2) reject if PD has a pending `next_file_id` from a previous run
         // 3) ask the anchor region's leader store to gen-meta
         // 4) persist the result into PD keyspace config
@@ -689,35 +689,27 @@ impl EncryptionConfChangeManager {
         let status = self.load_keyspace_encryption_status_from_pd(keyspace_id)?;
         let pd_before = status.meta_state;
 
-        if let EncryptionMetaGenMode::EnableCmek {
-            cmek_id,
-            vendor,
-            region,
-            endpoint,
-            encryption_context,
-        } = &mode
-        {
-            if let Some(current_cfg) = status.encryption_config.as_ref() {
-                let requested_cfg =
-                    build_enable_cmek_config(cmek_id, vendor, region, endpoint, encryption_context);
-                if cmek_configs_match(current_cfg, &requested_cfg) {
-                    let file_id = if pd_before.next_file_id != 0 {
-                        pd_before.next_file_id
-                    } else {
-                        pd_before.current_file_id
-                    };
-                    return Ok(GenMetaResult {
-                        keyspace_id,
-                        pd_before,
-                        pd_after: pd_before,
-                        owner_store_id: status.encryption_meta_job_owner_store_id,
-                        gen_meta: EncryptionMetaGenResponse {
-                            file_id,
-                            new_data_key_generated: Some(pd_before.next_file_id != 0),
-                        },
-                        pd_updated: false,
-                    });
-                }
+        if let (Some(current_cfg), Some(requested_cfg)) = (
+            status.encryption_config.as_ref(),
+            build_requested_cmek_config(&mode),
+        ) {
+            if cmek_configs_match(current_cfg, &requested_cfg) {
+                let file_id = if pd_before.next_file_id != 0 {
+                    pd_before.next_file_id
+                } else {
+                    pd_before.current_file_id
+                };
+                return Ok(GenMetaResult {
+                    keyspace_id,
+                    pd_before,
+                    pd_after: pd_before,
+                    owner_store_id: status.encryption_meta_job_owner_store_id,
+                    gen_meta: EncryptionMetaGenResponse {
+                        file_id,
+                        new_data_key_generated: Some(pd_before.next_file_id != 0),
+                    },
+                    pd_updated: false,
+                });
             }
         }
 
@@ -756,7 +748,6 @@ impl EncryptionConfChangeManager {
             keyspace_id,
             pd_before,
             effective_current_file_id,
-            status.encryption_config.as_ref(),
             first_region.store_id,
             &mode,
             gen_resp,
@@ -1422,21 +1413,51 @@ fn build_enable_cmek_config(
 }
 
 fn build_switch_cmek_config(
-    current: Option<&KeyspaceEncryptionConfig>,
     cmek_id: &str,
     vendor: &str,
     region: &Option<String>,
     endpoint: &Option<String>,
+    encryption_context: &BTreeMap<String, String>,
 ) -> KeyspaceEncryptionConfig {
     KeyspaceEncryptionConfig::enabled(
         Some(cmek_id.to_owned()),
         Some(vendor.to_owned()),
         region.clone(),
         endpoint.clone(),
-        current
-            .map(|cfg| cfg.encryption_context.clone())
-            .unwrap_or_default(),
+        encryption_context.clone(),
     )
+}
+
+fn build_requested_cmek_config(mode: &EncryptionMetaGenMode) -> Option<KeyspaceEncryptionConfig> {
+    match mode {
+        EncryptionMetaGenMode::EnableCmek {
+            cmek_id,
+            vendor,
+            region,
+            endpoint,
+            encryption_context,
+        } => Some(build_enable_cmek_config(
+            cmek_id,
+            vendor,
+            region,
+            endpoint,
+            encryption_context,
+        )),
+        EncryptionMetaGenMode::SwitchCmek {
+            cmek_id,
+            vendor,
+            region,
+            endpoint,
+            encryption_context,
+        } => Some(build_switch_cmek_config(
+            cmek_id,
+            vendor,
+            region,
+            endpoint,
+            encryption_context,
+        )),
+        EncryptionMetaGenMode::RotateDataKey { .. } => None,
+    }
 }
 
 fn cmek_configs_match(lhs: &KeyspaceEncryptionConfig, rhs: &KeyspaceEncryptionConfig) -> bool {
@@ -1574,6 +1595,8 @@ pub enum EncryptionMetaGenMode {
         region: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         endpoint: Option<String>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        encryption_context: BTreeMap<String, String>,
     },
 }
 
@@ -1948,32 +1971,23 @@ mod tests {
     }
 
     #[test]
-    fn test_build_switch_cmek_config_preserves_encryption_context() {
-        let current = KeyspaceEncryptionConfig {
-            enabled: true,
-            cmek_id: Some("cmek-a".to_owned()),
-            vendor: Some("test".to_owned()),
-            region: Some("us-west-2".to_owned()),
-            endpoint: Some("endpoint-a".to_owned()),
-            encryption_context: BTreeMap::from([(
-                "ExternalId".to_owned(),
-                "customer-42".to_owned(),
-            )]),
-        };
+    fn test_build_switch_cmek_config_uses_requested_encryption_context() {
+        let encryption_context =
+            BTreeMap::from([("ExternalId".to_owned(), "customer-84".to_owned())]);
 
         let switched = build_switch_cmek_config(
-            Some(&current),
             "cmek-b",
             "test",
             &Some("us-east-1".to_owned()),
             &Some("endpoint-b".to_owned()),
+            &encryption_context,
         );
 
         assert_eq!(switched.cmek_id.as_deref(), Some("cmek-b"));
         assert_eq!(switched.vendor.as_deref(), Some("test"));
         assert_eq!(switched.region.as_deref(), Some("us-east-1"));
         assert_eq!(switched.endpoint.as_deref(), Some("endpoint-b"));
-        assert_eq!(switched.encryption_context, current.encryption_context);
+        assert_eq!(switched.encryption_context, encryption_context);
     }
 
     #[test]
