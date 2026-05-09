@@ -581,6 +581,8 @@ struct ReadPoolConfigRunner {
     // the current active thread count
     cur_thread_count: usize,
     auto_adjust: bool,
+    // scale-out cap: when > 0, process_cpu is compared against cpu_threshold *
+    // cpu_quota instead of cpu_quota; does not participate in scale-in.
     cpu_threshold: f64,
 }
 
@@ -603,6 +605,7 @@ impl Runnable for ReadPoolConfigRunner {
                 if !s && self.cur_thread_count != self.core_thread_count {
                     self.handle.scale_pool_size(self.core_thread_count);
                     self.cur_thread_count = self.core_thread_count;
+                    self.notify_pool_size_change(self.core_thread_count);
                 }
             }
             Task::MaxTasksPerWorker(s) => {
@@ -653,9 +656,10 @@ impl ReadPoolConfigRunner {
             }
         };
         let cpu_quota = SysQuota::cpu_cores_quota();
-        // When cpu_threshold > 0, cap the scale-out to that fraction of total CPU
-        // cores instead of the full quota. Matches upstream TiKV's use of
-        // cpu_threshold as a process-level CPU ceiling for the read pool.
+        // When cpu_threshold > 0, cap the scale-out target to that fraction of
+        // total CPU cores. This only affects scale-out; scale-in still uses the
+        // low-CPU / low-tasks thresholds below. Set cpu_threshold = 0 to use
+        // the full cpu_quota for scale-out decisions.
         let target_cpu_cores = if self.cpu_threshold > 0.0 {
             self.cpu_threshold * cpu_quota
         } else {
