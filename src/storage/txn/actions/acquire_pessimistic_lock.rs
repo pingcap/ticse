@@ -215,12 +215,12 @@ pub async fn acquire_pessimistic_lock<S: Snapshot>(
     let (prev_write_loaded, mut prev_write) = (true, None);
     let (mut last_change_ts, mut versions_to_last_change);
 
-    // Check EXTRA_CF for cloud_reader using optimized single scan
-    if let Some(user_meta) = reader.cloud_reader.find_extra_cf_conflict_record(
-        &key,
-        Some(reader.start_ts),
-        Some(for_update_ts),
-    )? {
+    // Check EXTRA_CF using CloudReader's rollout mode and strategy heuristic.
+    if let Some(user_meta) =
+        reader
+            .cloud_reader
+            .find_extra_cf_conflict_record(&key, reader.start_ts, for_update_ts)?
+    {
         if user_meta.is_rollback() {
             // Transaction was rolled back
             return Err(ErrorInner::PessimisticLockRolledBack {
