@@ -521,6 +521,8 @@ fn array_cat_merge_shapes(
         return Some((left, left_shape));
     }
 
+    // PostgreSQL array_cat accepts equal ranks and ranks that differ by one;
+    // the lower-ranked array becomes one element on the outer dimension.
     match left_shape.len().cmp(&right_shape.len()) {
         std::cmp::Ordering::Equal => {
             if left_shape.len() > 1 && left_shape[1..] != right_shape[1..] {

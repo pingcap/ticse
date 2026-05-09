@@ -1207,7 +1207,7 @@ pub(in super::super) fn eval_json_build_object_function(
     args: Vec<StoredValue>,
     jsonb_output: bool,
 ) -> Result<StoredValue> {
-    if !args.len().is_multiple_of(2) {
+    if args.len() % 2 != 0 {
         return Err(Error::Other(format!(
             "DB9 function '{}' argument list must have even number of elements",
             function_name
@@ -1309,7 +1309,7 @@ fn json_object_pairs_from_single_array(
         return Ok(pairs);
     }
 
-    if !values.len().is_multiple_of(2) {
+    if values.len() % 2 != 0 {
         return Err(Error::Other(
             "array must have even number of elements".to_owned(),
         ));

@@ -4,7 +4,7 @@ use std::{
     cmp::Ordering,
     collections::HashMap,
     convert::{TryFrom, TryInto},
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::Instant,
 };
 
@@ -33,6 +33,7 @@ use tidb_query_common::{
 };
 use tikv_alloc::trace::MemoryTraceGuard;
 use tikv_util::{
+    lru::LruCache,
     metrics::{NON_TXN_COMMAND_THROTTLE_TIME_COUNTER_VEC_STATIC, ThrottleType},
     quota_limiter::QuotaLimiter,
 };
@@ -79,8 +80,8 @@ const DB9_JSONB_BINARY_MAGIC: &[u8] = b"\0db9jb1";
 const DB9_JSONB_TEXT_MAGIC: &[u8] = b"\0db9jb2";
 const MAX_DB9_REGEX_CACHE_SIZE: usize = 256;
 
-static DB9_REGEX_CACHE: std::sync::LazyLock<dashmap::DashMap<String, fancy_regex::Regex>> =
-    std::sync::LazyLock::new(dashmap::DashMap::new);
+static DB9_REGEX_CACHE: std::sync::LazyLock<Mutex<LruCache<String, fancy_regex::Regex>>> =
+    std::sync::LazyLock::new(|| Mutex::new(LruCache::with_capacity(MAX_DB9_REGEX_CACHE_SIZE)));
 
 fn validate_codec_version(codec_version: u32) -> Result<()> {
     if codec_version != DB9_CODEC_VERSION {
@@ -6224,6 +6225,24 @@ fn array_functions_match_pg_edge_cases() {
             StoredValue::Array(vec![StoredValue::Int32(3), StoredValue::Int32(4)]),
             StoredValue::Array(vec![StoredValue::Int32(5), StoredValue::Int32(6)]),
             StoredValue::Array(vec![StoredValue::Int32(1), StoredValue::Int32(2)]),
+        ])
+    );
+    assert_eq!(
+        eval_array_cat_function(
+            "array_cat",
+            vec![
+                StoredValue::Array(vec![StoredValue::Int32(1)]),
+                StoredValue::Array(vec![
+                    StoredValue::Array(vec![StoredValue::Int32(2)]),
+                    StoredValue::Array(vec![StoredValue::Int32(3)]),
+                ]),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Array(vec![
+            StoredValue::Array(vec![StoredValue::Int32(1)]),
+            StoredValue::Array(vec![StoredValue::Int32(2)]),
+            StoredValue::Array(vec![StoredValue::Int32(3)]),
         ])
     );
     assert_eq!(
