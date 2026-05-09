@@ -1631,8 +1631,9 @@ mod integration_tests {
         must_split_at(&peer_receiver, vec![expected_split_key.into_encoded()]);
     }
 
-    /// Raw key range: start/end are raw bytes that cannot be decoded as memcomparable.
-    /// try_decode fails to decode them, so they are used as-is as kvengine scan bounds.
+    /// Raw key range: start/end are raw bytes that cannot be decoded as
+    /// memcomparable. try_decode fails to decode them, so they are used
+    /// as-is as kvengine scan bounds.
     #[test]
     fn test_load_split_raw_key_range() {
         let (engines, _tmp_dir) = crate::store::tests::new_test_engines();
@@ -1676,7 +1677,8 @@ mod integration_tests {
         must_split_at(&peer_receiver, vec![expected]);
     }
 
-    /// Point range: start_key == end_key after try_decode → falls back to full region scan.
+    /// Point range: start_key == end_key after try_decode → falls back to full
+    /// region scan.
     #[test]
     fn test_load_split_point_range_falls_back_to_region() {
         let (engines, _tmp_dir) = crate::store::tests::new_test_engines();
@@ -1718,7 +1720,8 @@ mod integration_tests {
         must_split_at(&peer_receiver, vec![expected]);
     }
 
-    /// Small key range: with each_bucket_size=1, ≥2 keys in the range produce a split.
+    /// Small key range: with each_bucket_size=1, ≥2 keys in the range produce a
+    /// split.
     #[test]
     fn test_load_split_small_key_range_produces_split() {
         let (engines, _tmp_dir) = crate::store::tests::new_test_engines();
