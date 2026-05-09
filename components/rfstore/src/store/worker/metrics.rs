@@ -2,24 +2,11 @@
 
 use lazy_static::lazy_static;
 use prometheus::*;
-use prometheus_static_metric::*;
-
-make_auto_flush_static_metric! {
-    pub label_enum CheckSplitStatus {
-        all,
-        start,
-        success,
-        abort,
-        fail,
-        delay,
-        ignore,
-        ingest_delay,
-    }
-
-    pub struct CheckSplitCounter: LocalIntCounter {
-        "type" => CheckSplitStatus,
-    }
-}
+// Reuse raftstore's split-check counters to avoid double-registration when
+// both crates are linked into the same process.
+pub use raftstore::store::worker::metrics::{
+    CHECK_SPILT_COUNTER as CHECK_SPLIT_COUNTER, CHECK_SPILT_HISTOGRAM as CHECK_SPLIT_HISTOGRAM,
+};
 
 lazy_static! {
     pub static ref LOCAL_FILES: IntGauge = register_int_gauge!(
@@ -53,20 +40,6 @@ lazy_static! {
         "rfstore_local_file_error_total",
         "Total number of rfstore local file gc errors.",
         &["type"]
-    )
-    .unwrap();
-    pub static ref CHECK_SPLIT_COUNTER_VEC: IntCounterVec = register_int_counter_vec!(
-        "tikv_raftstore_check_split_total",
-        "Total number of raftstore split check.",
-        &["type"]
-    )
-    .unwrap();
-    pub static ref CHECK_SPLIT_COUNTER: CheckSplitCounter =
-        auto_flush_from!(CHECK_SPLIT_COUNTER_VEC, CheckSplitCounter);
-    pub static ref CHECK_SPLIT_HISTOGRAM: Histogram = register_histogram!(
-        "tikv_raftstore_check_split_duration_seconds",
-        "Bucketed histogram of raftstore split check duration",
-        exponential_buckets(0.00001, 2.0, 26).unwrap()
     )
     .unwrap();
     pub static ref HALF_SPLIT_BUCKET_COUNT: Histogram = register_histogram!(
