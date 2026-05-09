@@ -922,8 +922,9 @@ pub(in super::super) fn eval_overlay_function(
         (StoredValue::Text(base), StoredValue::Text(placing)) => {
             let replacement_len = i64::try_from(placing.chars().count()).unwrap_or(i64::MAX);
             let count = count.unwrap_or(replacement_len);
+            let suffix_start = overlay_suffix_start(start, count)?;
             let prefix = substring_text_positional(&base, 1, Some(start.saturating_sub(1)));
-            let suffix = substring_text_positional(&base, start.saturating_add(count), None);
+            let suffix = substring_text_positional(&base, suffix_start, None);
             let output_len = prefix
                 .len()
                 .saturating_add(placing.len())
@@ -944,15 +945,17 @@ pub(in super::super) fn eval_overlay_function(
 
 fn overlay_bytes(base: Vec<u8>, placing: &[u8], start: i64, count: Option<i64>) -> Result<Vec<u8>> {
     if start <= 0 {
-        return Ok(base);
+        return Err(Error::Other(
+            "negative substring length not allowed".to_owned(),
+        ));
     }
 
     let replacement_len = i64::try_from(placing.len()).unwrap_or(i64::MAX);
     let count = count.unwrap_or(replacement_len);
+    let suffix_start = overlay_suffix_start(start, count)?;
     let prefix_len = usize::try_from(start.saturating_sub(1))
         .unwrap_or(usize::MAX)
         .min(base.len());
-    let suffix_start = start.saturating_add(count);
     let suffix_idx = if suffix_start <= 1 {
         0usize
     } else {
@@ -973,6 +976,17 @@ fn overlay_bytes(base: Vec<u8>, placing: &[u8], start: i64, count: Option<i64>) 
     out.extend_from_slice(placing);
     out.extend_from_slice(suffix);
     Ok(out)
+}
+
+fn overlay_suffix_start(start: i64, count: i64) -> Result<i64> {
+    let start =
+        i32::try_from(start).map_err(|_| Error::Other("integer out of range".to_owned()))?;
+    let count =
+        i32::try_from(count).map_err(|_| Error::Other("integer out of range".to_owned()))?;
+    let suffix_start = start
+        .checked_add(count)
+        .ok_or_else(|| Error::Other("integer out of range".to_owned()))?;
+    Ok(i64::from(suffix_start))
 }
 
 pub(in super::super) fn eval_format_function(args: Vec<StoredValue>) -> Result<StoredValue> {
@@ -1567,6 +1581,18 @@ mod tests {
             overlay_err.to_string(),
             "negative substring length not allowed"
         );
+        let overlay_overflow = eval_overlay_function(
+            "overlay",
+            vec![
+                StoredValue::Bytes(vec![1, 2, 3]),
+                StoredValue::Bytes(vec![0xff]),
+                StoredValue::Int32(i32::MAX),
+                StoredValue::Int32(1),
+            ],
+        )
+        .unwrap_err();
+        assert_eq!(overlay_overflow.to_string(), "integer out of range");
+        assert!(matches!(overlay_overflow, Error::Other(ref msg) if msg == "integer out of range"));
     }
 
     #[test]
@@ -1689,6 +1715,19 @@ mod tests {
             .unwrap(),
             StoredValue::Text("aZabcdef".into())
         );
+
+        let overlay_overflow = eval_overlay_function(
+            "overlay",
+            vec![
+                StoredValue::Text("abcdef".into()),
+                StoredValue::Text("Z".into()),
+                StoredValue::Int32(i32::MAX),
+                StoredValue::Int32(1),
+            ],
+        )
+        .unwrap_err();
+        assert_eq!(overlay_overflow.to_string(), "integer out of range");
+        assert!(matches!(overlay_overflow, Error::Other(ref msg) if msg == "integer out of range"));
 
         let like_tail_escape = eval_like_function(
             "__db9_like",
