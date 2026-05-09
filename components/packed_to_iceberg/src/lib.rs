@@ -14,6 +14,8 @@ pub(crate) mod type_codec;
 pub(crate) mod snapshot_reader {
     pub use native_br::snapshot_reader::*;
 }
+#[cfg(test)]
+pub(crate) mod test_util;
 
 pub use context::PackedExportContext;
 pub use error::{
@@ -33,4 +35,4 @@ pub use parquet::{IcebergDataFileFacts, IcebergParquetBytes};
 pub use row_schema::ExportRowSchema;
 
 #[cfg(test)]
-mod tests;
+mod playgrounds;

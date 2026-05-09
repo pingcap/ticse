@@ -592,3 +592,129 @@ impl TryFrom<&IcebergColumn> for ParquetVals<ByteArrayType> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use ::parquet::{
+        file::reader::{FileReader, SerializedFileReader},
+        record::{Field, RowAccessor},
+    };
+    use engine_traits::GetObjectOptions;
+    use futures::executor::block_on;
+    use iceberg::spec::PrimitiveType as IcebergSpecPrimitiveType;
+    use kvengine::dfs::Dfs;
+    use tidb_query_datatype::codec::Datum;
+
+    use super::*;
+    use crate::test_util::*;
+
+    #[test]
+    fn encode_iceberg_table_batch_as_parquet_bytes() {
+        let batch = IcebergColumnBatch {
+            database_name: "Analytics".to_owned(),
+            table_name: "Orders".to_owned(),
+            columns: vec![
+                test_iceberg_column(
+                    test_iceberg_field(1, "id", true, IcebergSpecPrimitiveType::Long),
+                    vec![Datum::I64(7), Datum::I64(8)],
+                ),
+                test_iceberg_column(
+                    test_iceberg_field(2, "name", false, IcebergSpecPrimitiveType::String),
+                    vec![Datum::Bytes(b"alice".to_vec()), Datum::Null],
+                ),
+            ],
+        };
+
+        let parquet = batch.encode_parquet_bytes().unwrap();
+        let reader = SerializedFileReader::new(parquet.bytes.clone()).unwrap();
+        let schema_fields = reader.metadata().file_metadata().schema().get_fields();
+        let mut rows = reader.get_row_iter(None).unwrap();
+        let first = rows.next().unwrap().unwrap();
+        let second = rows.next().unwrap().unwrap();
+
+        assert_eq!(parquet.row_count, 2);
+        assert_eq!(reader.metadata().file_metadata().num_rows(), 2);
+        assert!(
+            reader
+                .metadata()
+                .row_group(0)
+                .columns()
+                .iter()
+                .all(|column| column.compression() == ParquetCompression::SNAPPY)
+        );
+        assert_eq!(schema_fields[0].get_basic_info().id(), 1);
+        assert_eq!(schema_fields[1].get_basic_info().id(), 2);
+        assert_eq!(first.get_long(0).unwrap(), 7);
+        assert_eq!(first.get_string(1).unwrap(), "alice");
+        assert!(matches!(
+            second.get_column_iter().nth(1).unwrap().1,
+            Field::Null
+        ));
+        assert!(rows.next().is_none());
+    }
+
+    #[test]
+    fn parquet_encoding_reports_structured_datum_type_mismatch() {
+        let batch = IcebergColumnBatch {
+            database_name: "Analytics".to_owned(),
+            table_name: "Orders".to_owned(),
+            columns: vec![test_iceberg_column(
+                test_iceberg_field(1, "id", true, IcebergSpecPrimitiveType::Long),
+                vec![Datum::Bytes(b"not an integer".to_vec())],
+            )],
+        };
+
+        let err = batch.encode_parquet_bytes().unwrap_err();
+
+        match err.kind() {
+            ErrorKind::ParquetTypeConversion(ParquetTypeConversionError::UnexpectedDatum {
+                row_idx,
+                column_name,
+                expected,
+                actual,
+            }) => {
+                assert_eq!(*row_idx, 0);
+                assert_eq!(column_name, "id");
+                assert_eq!(*expected, ParquetDatumExpectation::Integer);
+                assert_eq!(*actual, TidbDatumType::Bytes);
+            }
+            other => panic!("expected structured parquet conversion error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn write_iceberg_parquet_bytes_to_object_key() {
+        let batch = IcebergColumnBatch {
+            database_name: "Analytics".to_owned(),
+            table_name: "Orders".to_owned(),
+            columns: vec![
+                test_iceberg_column(
+                    test_iceberg_field(1, "id", true, IcebergSpecPrimitiveType::Long),
+                    vec![Datum::I64(7), Datum::I64(8)],
+                ),
+                test_iceberg_column(
+                    test_iceberg_field(2, "name", false, IcebergSpecPrimitiveType::String),
+                    vec![Datum::Bytes(b"alice".to_vec()), Datum::Null],
+                ),
+            ],
+        };
+        let parquet = batch.encode_parquet_bytes().unwrap();
+        let dfs = Arc::new(MockObjectDfs::new());
+        let mut ctx = test_io_context(dfs.clone());
+        let object_key = "tmp/packed-to-iceberg/analytics/orders.parquet".to_owned();
+        let facts = block_on(ctx.write_parquet_object(&parquet, object_key.clone())).unwrap();
+        let stored = block_on(dfs.get_object(
+            object_key.clone(),
+            object_key.clone(),
+            GetObjectOptions::default(),
+        ))
+        .unwrap();
+
+        assert_eq!(facts.object_key, object_key);
+        assert_eq!(facts.file_size_bytes, parquet.bytes.len() as u64);
+        assert_eq!(facts.row_count, parquet.row_count);
+        assert_eq!(stored, parquet.bytes);
+    }
+}

@@ -1596,3 +1596,497 @@ impl IcebergTableLocation {
         self.table_location.child(child_dir, file_name)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use ::parquet::file::reader::{FileReader, SerializedFileReader};
+    use engine_traits::GetObjectOptions;
+    use futures::executor::block_on;
+    use iceberg::spec::{
+        DataContentType as IcebergSpecDataContentType, DataFileFormat as IcebergSpecDataFileFormat,
+        MAIN_BRANCH as ICEBERG_MAIN_BRANCH, Operation as IcebergSpecOperation,
+        PrimitiveType as IcebergSpecPrimitiveType, TableMetadata as IcebergSpecTableMetadata,
+        TableMetadataBuilder as IcebergSpecTableMetadataBuilder, Type as IcebergSpecType,
+    };
+    use kvengine::dfs::Dfs;
+    use tidb_query_datatype::codec::Datum;
+    use uuid::Uuid;
+
+    use super::*;
+    use crate::test_util::*;
+
+    #[test]
+    fn publish_max_file_rows_caps_snapshot_chunks() {
+        let mut fixture = SnapshotOrdersFixture::with_order_rows(
+            &[
+                (1, b"alice".as_ref()),
+                (2, b"bob".as_ref()),
+                (3, b"carol".as_ref()),
+            ],
+            false,
+        );
+        fixture
+            .ctx
+            .set_playground_initial_data_file_row_limit(2)
+            .unwrap();
+
+        let facts = fixture.publish_orders_under("warehouse/max-file-rows");
+        let published = StoredPublishedIcebergTable::load(fixture.object_dfs.as_ref(), facts);
+        let publish_report = fixture.ctx.last_publish_report().unwrap();
+
+        published.assert_manifest_record_counts(&[2, 1]);
+        assert_eq!(
+            publish_report
+                .data_files
+                .iter()
+                .map(|timing| timing.row_count)
+                .collect::<Vec<_>>(),
+            vec![2, 1]
+        );
+    }
+
+    #[test]
+    fn iceberg_table_batch_converts_to_official_schema() {
+        let batch = IcebergColumnBatch {
+            database_name: "Analytics".to_owned(),
+            table_name: "Orders".to_owned(),
+            columns: vec![
+                test_iceberg_column(
+                    test_iceberg_field(1, "id", true, IcebergSpecPrimitiveType::Long),
+                    vec![],
+                ),
+                test_iceberg_column(
+                    test_iceberg_field(2, "name", false, IcebergSpecPrimitiveType::String),
+                    vec![],
+                ),
+            ],
+        };
+
+        let schema = batch.to_iceberg_schema().unwrap();
+        let id = schema.field_by_id(1).unwrap();
+        let name = schema.field_by_id(2).unwrap();
+
+        assert_eq!(schema.highest_field_id(), 2);
+        assert_eq!(id.name, "id");
+        assert!(id.required);
+        assert_eq!(
+            id.field_type.as_ref(),
+            &IcebergSpecType::Primitive(IcebergSpecPrimitiveType::Long)
+        );
+        assert_eq!(name.name, "name");
+        assert!(!name.required);
+        assert_eq!(
+            name.field_type.as_ref(),
+            &IcebergSpecType::Primitive(IcebergSpecPrimitiveType::String)
+        );
+    }
+
+    #[test]
+    fn fresh_iceberg_field_ids_match_parquet_and_new_table_metadata() {
+        let batch = IcebergColumnBatch {
+            database_name: "Analytics".to_owned(),
+            table_name: "Orders".to_owned(),
+            columns: vec![
+                test_iceberg_column(
+                    test_iceberg_field(101, "id", true, IcebergSpecPrimitiveType::Long),
+                    vec![],
+                ),
+                test_iceberg_column(
+                    test_iceberg_field(205, "name", false, IcebergSpecPrimitiveType::String),
+                    vec![],
+                ),
+            ],
+        };
+        let table_location = "s3://mock-bucket/warehouse/analytics/orders".to_owned();
+
+        let drifted_metadata = IcebergSpecTableMetadataBuilder::from_table_creation(
+            batch
+                .to_iceberg_table_creation(table_location.clone())
+                .unwrap(),
+        )
+        .unwrap()
+        .build()
+        .unwrap()
+        .metadata;
+        assert!(drifted_metadata.current_schema().field_by_id(101).is_none());
+
+        let fresh = batch.with_fresh_field_ids().unwrap();
+        let parquet = fresh.encode_parquet_bytes().unwrap();
+        let parquet_reader = SerializedFileReader::new(parquet.bytes.clone()).unwrap();
+        let parquet_fields = parquet_reader
+            .metadata()
+            .file_metadata()
+            .schema()
+            .get_fields();
+        let metadata = IcebergSpecTableMetadataBuilder::from_table_creation(
+            fresh
+                .to_iceberg_table_creation(table_location.clone())
+                .unwrap(),
+        )
+        .unwrap()
+        .build()
+        .unwrap()
+        .metadata;
+
+        assert_eq!(fresh.columns[0].field.id, 1);
+        assert_eq!(fresh.columns[1].field.id, 2);
+        assert_eq!(
+            parquet_fields[0].get_basic_info().id(),
+            fresh.columns[0].field.id
+        );
+        assert_eq!(
+            parquet_fields[1].get_basic_info().id(),
+            fresh.columns[1].field.id
+        );
+        assert_eq!(metadata.current_schema().field_by_id(1).unwrap().name, "id");
+        assert_eq!(
+            metadata.current_schema().field_by_id(2).unwrap().name,
+            "name"
+        );
+        assert_eq!(metadata.current_schema().highest_field_id(), 2);
+        assert_eq!(metadata.location(), table_location.as_str());
+    }
+
+    #[test]
+    fn build_initial_iceberg_table_metadata_artifact() {
+        let batch = IcebergColumnBatch {
+            database_name: "Analytics".to_owned(),
+            table_name: "Orders".to_owned(),
+            columns: vec![
+                test_iceberg_column(
+                    test_iceberg_field(101, "id", true, IcebergSpecPrimitiveType::Long),
+                    vec![Datum::I64(7)],
+                ),
+                test_iceberg_column(
+                    test_iceberg_field(205, "name", false, IcebergSpecPrimitiveType::String),
+                    vec![Datum::Bytes(b"alice".to_vec())],
+                ),
+            ],
+        };
+        let table_location = "s3://mock-bucket/warehouse/analytics/orders".to_owned();
+
+        let metadata = batch
+            .build_initial_table_metadata(table_location.clone())
+            .unwrap();
+        let json_bytes = serde_json::to_vec(&metadata).unwrap();
+        let parsed = serde_json::from_slice::<IcebergSpecTableMetadata>(&json_bytes).unwrap();
+        let metadata_json = serde_json::from_slice::<serde_json::Value>(&json_bytes).unwrap();
+
+        assert_eq!(metadata, parsed);
+        assert!(metadata.current_schema().field_by_id(101).is_none());
+        assert_eq!(metadata.current_schema().field_by_id(1).unwrap().name, "id");
+        assert_eq!(
+            metadata.current_schema().field_by_id(2).unwrap().name,
+            "name"
+        );
+        assert_eq!(metadata.current_schema().highest_field_id(), 2);
+        assert_eq!(metadata.location(), table_location.as_str());
+        assert_eq!(metadata_json["format-version"], 2);
+        assert_eq!(metadata_json["location"], table_location);
+        assert_eq!(metadata_json["last-column-id"], 2);
+    }
+
+    #[test]
+    fn add_initial_append_snapshot_to_iceberg_table_metadata_artifact() {
+        let batch = IcebergColumnBatch {
+            database_name: "Analytics".to_owned(),
+            table_name: "Orders".to_owned(),
+            columns: vec![
+                test_iceberg_column(
+                    test_iceberg_field(101, "id", true, IcebergSpecPrimitiveType::Long),
+                    vec![Datum::I64(7), Datum::I64(8)],
+                ),
+                test_iceberg_column(
+                    test_iceberg_field(205, "name", false, IcebergSpecPrimitiveType::String),
+                    vec![Datum::Bytes(b"alice".to_vec()), Datum::Null],
+                ),
+            ],
+        };
+        let metadata = batch
+            .build_initial_table_metadata("s3://mock-bucket/warehouse/analytics/orders".to_owned())
+            .unwrap();
+        let descriptor = IcebergDataFileFacts {
+            object_key: "warehouse/analytics/orders/data/00000.parquet".to_owned(),
+            file_size_bytes: 517,
+            row_count: 2,
+        }
+        .describe_at_location("s3://mock-bucket/warehouse/analytics/orders/data/00000.parquet")
+        .unwrap();
+
+        let appended = metadata
+            .with_initial_append_snapshot_files(std::slice::from_ref(&descriptor))
+            .unwrap();
+        let json_bytes = serde_json::to_vec(&appended).unwrap();
+        let parsed = serde_json::from_slice::<IcebergSpecTableMetadata>(&json_bytes).unwrap();
+        let snapshot = appended.current_snapshot().unwrap();
+        let manifest_file_name = snapshot.manifest_list().rsplit('/').next().unwrap();
+
+        assert_eq!(appended, parsed);
+        assert_eq!(appended.current_snapshot_id(), Some(snapshot.snapshot_id()));
+        assert_eq!(appended.history().len(), 1);
+        assert_eq!(
+            appended
+                .snapshot_for_ref(ICEBERG_MAIN_BRANCH)
+                .unwrap()
+                .snapshot_id(),
+            snapshot.snapshot_id()
+        );
+        assert_eq!(snapshot.sequence_number(), 1);
+        assert_eq!(snapshot.schema_id(), Some(appended.current_schema_id()));
+        assert_eq!(snapshot.summary().operation, IcebergSpecOperation::Append);
+        assert_eq!(
+            snapshot
+                .summary()
+                .additional_properties
+                .get("added-data-files")
+                .unwrap(),
+            "1"
+        );
+        assert_eq!(
+            snapshot
+                .summary()
+                .additional_properties
+                .get("added-records")
+                .unwrap(),
+            "2"
+        );
+        assert_eq!(
+            snapshot
+                .summary()
+                .additional_properties
+                .get("added-files-size")
+                .unwrap(),
+            "517"
+        );
+        assert!(
+            snapshot
+                .manifest_list()
+                .starts_with("s3://mock-bucket/warehouse/analytics/orders/metadata/snap-")
+        );
+        assert!(manifest_file_name.starts_with(&format!("snap-{}-1-", snapshot.snapshot_id())));
+        assert!(manifest_file_name.ends_with(".avro"));
+    }
+
+    #[test]
+    fn write_initial_iceberg_table_metadata_for_s3_dfs() {
+        let batch = IcebergColumnBatch {
+            database_name: "Analytics".to_owned(),
+            table_name: "Orders".to_owned(),
+            columns: vec![
+                test_iceberg_column(
+                    test_iceberg_field(101, "id", true, IcebergSpecPrimitiveType::Long),
+                    vec![Datum::I64(7)],
+                ),
+                test_iceberg_column(
+                    test_iceberg_field(205, "name", false, IcebergSpecPrimitiveType::String),
+                    vec![Datum::Bytes(b"alice".to_vec())],
+                ),
+            ],
+        };
+        let metadata = batch
+            .build_initial_table_metadata("s3://mock-bucket/warehouse/analytics/orders".to_owned())
+            .unwrap();
+        let dfs = Arc::new(MockObjectDfs::new());
+        let mut ctx = test_io_context(dfs.clone());
+
+        let facts = block_on(ctx.write_initial_metadata(&metadata)).unwrap();
+        let stored = block_on(dfs.get_object(
+            facts.metadata_file.object_key.clone(),
+            facts.metadata_file.object_key.clone(),
+            GetObjectOptions::default(),
+        ))
+        .unwrap();
+        let file_name = facts.metadata_file.object_key.rsplit('/').next().unwrap();
+        let metadata_uuid = file_name
+            .strip_prefix("00000-")
+            .unwrap()
+            .strip_suffix(".metadata.json")
+            .unwrap();
+
+        assert_eq!(
+            serde_json::from_slice::<IcebergSpecTableMetadata>(&stored).unwrap(),
+            metadata
+        );
+        assert!(
+            facts
+                .metadata_file
+                .object_key
+                .starts_with("warehouse/analytics/orders/metadata/00000-")
+        );
+        assert!(facts.metadata_file.object_key.ends_with(".metadata.json"));
+        Uuid::parse_str(metadata_uuid).unwrap();
+        assert_eq!(
+            facts.metadata_file.location,
+            format!("s3://mock-bucket/{}", facts.metadata_file.object_key)
+        );
+        assert_eq!(
+            facts.metadata_file.file_size_bytes,
+            serde_json::to_vec(&metadata).unwrap().len() as u64
+        );
+    }
+
+    #[test]
+    fn write_initial_iceberg_snapshot_manifests_for_s3_dfs() {
+        let batch = IcebergColumnBatch {
+            database_name: "Analytics".to_owned(),
+            table_name: "Orders".to_owned(),
+            columns: vec![
+                test_iceberg_column(
+                    test_iceberg_field(101, "id", true, IcebergSpecPrimitiveType::Long),
+                    vec![Datum::I64(7), Datum::I64(8)],
+                ),
+                test_iceberg_column(
+                    test_iceberg_field(205, "name", false, IcebergSpecPrimitiveType::String),
+                    vec![Datum::Bytes(b"alice".to_vec()), Datum::Null],
+                ),
+            ],
+        };
+        let descriptor = IcebergDataFileFacts {
+            object_key: "warehouse/analytics/orders/data/00000.parquet".to_owned(),
+            file_size_bytes: 517,
+            row_count: 2,
+        }
+        .describe_at_location("s3://mock-bucket/warehouse/analytics/orders/data/00000.parquet")
+        .unwrap();
+        let appended = batch
+            .build_initial_table_metadata("s3://mock-bucket/warehouse/analytics/orders".to_owned())
+            .unwrap()
+            .with_initial_append_snapshot_files(std::slice::from_ref(&descriptor))
+            .unwrap();
+        let dfs = Arc::new(MockObjectDfs::new());
+        let mut ctx = test_io_context(dfs.clone());
+
+        let facts = block_on(
+            ctx.write_initial_snapshot_manifest_files(&appended, std::slice::from_ref(&descriptor)),
+        )
+        .unwrap();
+        let snapshot = appended.current_snapshot().unwrap();
+        let stored = StoredSnapshotManifests::load(dfs.as_ref(), &facts, &appended);
+
+        stored.assert_written_locations(&facts, snapshot);
+        stored.assert_single_added_file(&facts, snapshot, &descriptor);
+    }
+
+    #[test]
+    fn publish_initial_iceberg_table_to_s3_dfs() {
+        let batch = IcebergColumnBatch {
+            database_name: "Analytics".to_owned(),
+            table_name: "Orders".to_owned(),
+            columns: vec![
+                test_iceberg_column(
+                    test_iceberg_field(101, "id", true, IcebergSpecPrimitiveType::Long),
+                    vec![Datum::I64(7), Datum::I64(8)],
+                ),
+                test_iceberg_column(
+                    test_iceberg_field(205, "name", false, IcebergSpecPrimitiveType::String),
+                    vec![Datum::Bytes(b"alice".to_vec()), Datum::Null],
+                ),
+            ],
+        };
+        let dfs = Arc::new(MockObjectDfs::new());
+        let mut ctx = test_io_context(dfs.clone());
+
+        let facts = block_on(ctx.publish_initial_table_batches(
+            std::slice::from_ref(&batch),
+            "warehouse/analytics/orders",
+        ))
+        .unwrap();
+        let published = StoredPublishedIcebergTable::load(dfs.as_ref(), facts);
+
+        published.assert_initial_metadata_file(
+            "mock-bucket",
+            "warehouse/analytics/orders/metadata/00000-",
+        );
+        published.assert_schema_uses_fresh_field_ids(2, 101);
+        published.assert_single_parquet_file(
+            dfs.as_ref(),
+            "warehouse/analytics/orders/data/00000-",
+            2,
+            &[1, 2],
+        );
+    }
+
+    #[test]
+    fn publish_initial_iceberg_table_batches_to_s3_dfs() {
+        let batch = IcebergColumnBatch {
+            database_name: "Analytics".to_owned(),
+            table_name: "Orders".to_owned(),
+            columns: vec![
+                test_iceberg_column(
+                    test_iceberg_field(101, "id", true, IcebergSpecPrimitiveType::Long),
+                    vec![Datum::I64(7), Datum::I64(8), Datum::I64(9)],
+                ),
+                test_iceberg_column(
+                    test_iceberg_field(205, "name", false, IcebergSpecPrimitiveType::String),
+                    vec![
+                        Datum::Bytes(b"alice".to_vec()),
+                        Datum::Null,
+                        Datum::Bytes(b"carol".to_vec()),
+                    ],
+                ),
+            ],
+        };
+        let batches = split_iceberg_columnar_batch(&batch, 2);
+        let dfs = Arc::new(MockObjectDfs::new());
+        let mut ctx = test_io_context(dfs.clone());
+
+        let facts =
+            block_on(ctx.publish_initial_table_batches(&batches, "warehouse/analytics/orders"))
+                .unwrap();
+        let storage_name = dfs.get_storage_name();
+        let published = StoredPublishedIcebergTable::load(dfs.as_ref(), facts);
+
+        assert_eq!(published.snapshot_summary_value("added-data-files"), "2");
+        assert_eq!(published.snapshot_summary_value("added-records"), "3");
+        published.assert_manifest_counts(1, 2);
+        published.assert_manifest_record_counts(&[2, 1]);
+        published.assert_parquet_object_keys_under(
+            &storage_name,
+            "warehouse/analytics/orders/data/00000-",
+        );
+    }
+
+    #[test]
+    fn describe_iceberg_data_file_for_s3_dfs() {
+        let facts = IcebergDataFileFacts {
+            object_key: "tmp/packed to iceberg/analytics/orders.parquet".to_owned(),
+            file_size_bytes: 517,
+            row_count: 2,
+        };
+        let dfs = Arc::new(MockObjectDfs::new());
+        let ctx = test_io_context(dfs.clone());
+
+        let descriptor = ctx.describe_data_file(&facts).unwrap();
+
+        assert_eq!(
+            descriptor.file_path(),
+            "s3://mock-bucket/tmp/packed%20to%20iceberg/analytics/orders.parquet"
+        );
+        assert_eq!(descriptor.file_format(), IcebergSpecDataFileFormat::Parquet);
+        assert_eq!(descriptor.file_size_in_bytes(), 517);
+        assert_eq!(descriptor.record_count(), 2);
+    }
+
+    #[test]
+    fn iceberg_data_file_descriptor_converts_to_official_data_file() {
+        let data_file = IcebergDataFileFacts {
+            object_key: "tmp/packed-to-iceberg/orders.parquet".to_owned(),
+            file_size_bytes: 517,
+            row_count: 2,
+        }
+        .describe_at_location("s3://mock-bucket/tmp/packed-to-iceberg/orders.parquet")
+        .unwrap();
+
+        assert_eq!(data_file.content_type(), IcebergSpecDataContentType::Data);
+        assert_eq!(
+            data_file.file_path(),
+            "s3://mock-bucket/tmp/packed-to-iceberg/orders.parquet"
+        );
+        assert_eq!(data_file.file_format(), IcebergSpecDataFileFormat::Parquet);
+        assert_eq!(data_file.file_size_in_bytes(), 517);
+        assert_eq!(data_file.record_count(), 2);
+        assert!(data_file.partition().fields().is_empty());
+    }
+}

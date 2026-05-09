@@ -493,3 +493,268 @@ async fn scan_table_columns(
         .map_err(|e| ErrorKind::RawMessage(e.to_string()))?;
     table.decode_columns(row_schema, pairs)
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use api_version::ApiV2;
+    use bytes::Bytes;
+    use cloud_encryption::MasterKey;
+    use futures::executor::block_on;
+    use iceberg::spec::PrimitiveType as IcebergSpecPrimitiveType;
+    use kvengine::{
+        ShardMeta, UserMeta, WRITE_CF, WriteBatch,
+        dfs::{Dfs, FileType, InMemFs, Options},
+        table::sstable::BlockCache,
+        test_engine::{KEYSPACE_ID, new_test_engine_api_v2},
+        txn_chunk_manager::{TxnChunkManager, TxnChunkManagerConfig, with_pool_size},
+    };
+    use kvenginepb::PackedBackup;
+    use schema::KvScanner;
+    use tidb_query_datatype::{
+        codec::{
+            Datum, datum,
+            table::{append_common_handle_row_key, append_row_key, encode_row_key},
+        },
+        expr::EvalContext,
+    };
+    use txn_types::TimeStamp;
+
+    use super::*;
+    use crate::{
+        export::TableRowKeyRange,
+        snapshot_reader::{SnapshotKvScanner, new_default_snapshot_read_ctx},
+        test_util::*,
+    };
+
+    #[test]
+    fn packed_export_context_uses_packed_backup_snapshot_scanner() {
+        let keyspace_start = ApiV2::get_keyspace_prefix_by_id(KEYSPACE_ID);
+        let mut mid = keyspace_start.clone();
+        mid.extend_from_slice(b"m");
+        let keyspace_end = ApiV2::get_keyspace_end_by_id(KEYSPACE_ID);
+        let mut packed = PackedBackup::new();
+        packed.keyspace_id = KEYSPACE_ID;
+        packed.backup_ts = 123;
+        packed
+            .shards
+            .push(test_packed_shard(11, keyspace_start.clone(), mid.clone()));
+        packed
+            .shards
+            .push(test_packed_shard(12, mid.clone(), keyspace_end.clone()));
+
+        let dfs: Arc<dyn Dfs> = Arc::new(InMemFs::new());
+        let ctx = PackedExportContext::from_packed_backup(&packed, dfs, MasterKey::new(&[7u8; 32]));
+
+        assert_eq!(ctx.keyspace_id(), KEYSPACE_ID);
+        assert_eq!(ctx.read_ts(), TimeStamp::new(123));
+        assert_eq!(
+            ctx.shard_count(&TableRowKeyRange::from_bounds(keyspace_start, keyspace_end)),
+            2
+        );
+    }
+
+    #[test]
+    fn packed_content_dfs_uses_only_recorded_file_ref_paths() {
+        let stripped_key = "tpcc300/7628844331459966093/75/06763e214b4c001f.sst";
+        let recorded_key = format!("backup/{stripped_key}");
+        let inner = Arc::new(MockObjectDfs::new());
+        inner.insert_object(&recorded_key, Bytes::from_static(b"recorded-path"));
+        inner.insert_object(stripped_key, Bytes::from_static(b"stripped-path"));
+
+        let mut packed = PackedBackup::new();
+        let mut file_ref = kvenginepb::FileRef::new();
+        file_ref.file_id = 7;
+        file_ref.file_type = FileType::Sst as u32;
+        file_ref.file_abs_path = recorded_key.clone();
+        packed.content_file_refs.push(file_ref);
+
+        let mut ctx = PackedExportContext::from_packed_backup(
+            &packed,
+            inner.clone(),
+            MasterKey::new(&[7u8; 32]),
+        );
+        let data = inner
+            .get_runtime()
+            .block_on(ctx.read_content_file(
+                7,
+                Options {
+                    file_type: FileType::Sst,
+                    ..Default::default()
+                },
+            ))
+            .unwrap();
+
+        assert_eq!(data, Bytes::from_static(b"recorded-path"));
+    }
+
+    #[test]
+    fn packed_content_dfs_requires_a_recorded_file_ref_path() {
+        let inner = Arc::new(MockObjectDfs::new());
+        let derived_key = inner.file_key(7, FileType::Sst);
+        inner.insert_object(&derived_key, Bytes::from_static(b"derived-path"));
+
+        let mut ctx = PackedExportContext::from_packed_backup(
+            &PackedBackup::new(),
+            inner.clone(),
+            MasterKey::new(&[7u8; 32]),
+        );
+        let err = inner
+            .get_runtime()
+            .block_on(ctx.read_content_file(
+                7,
+                Options {
+                    file_type: FileType::Sst,
+                    ..Default::default()
+                },
+            ))
+            .unwrap_err();
+
+        match err {
+            dfs::Error::Other(msg) => assert!(msg.contains("packed backup missing object key")),
+            other => panic!("unexpected error: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn scan_table_row_key_range_from_snapshot() {
+        let table_id = 42;
+        let other_table_id = 43;
+        let (engine, applier_tx) = new_test_engine_api_v2();
+        let mut common_handle_row_key = ApiV2::get_keyspace_prefix_by_id(KEYSPACE_ID);
+        let common_handle = datum::encode_key(
+            &mut EvalContext::default(),
+            &[Datum::Bytes(b"tenant-a".to_vec())],
+        )
+        .unwrap();
+        append_common_handle_row_key(&mut common_handle_row_key, table_id, &common_handle).unwrap();
+        let mut other_table_row_key = ApiV2::get_keyspace_prefix_by_id(KEYSPACE_ID);
+        append_row_key(&mut other_table_row_key, other_table_id, 7).unwrap();
+
+        let mut wb = WriteBatch::default();
+        wb.reset(1);
+        let user_meta = UserMeta::new(1, 1).to_array();
+        wb.put(
+            WRITE_CF,
+            &common_handle_row_key,
+            b"row-42",
+            0,
+            &user_meta,
+            1,
+        );
+        wb.put(WRITE_CF, &other_table_row_key, b"row-43", 0, &user_meta, 1);
+        write_data(wb, &applier_tx);
+
+        let shard = engine.get_shard(1).unwrap();
+        let meta = ShardMeta::new(1, &shard.new_snap_access().display());
+        let dfs: Arc<dyn Dfs> = Arc::new(InMemFs::new());
+        let txn_chunk_manager = TxnChunkManager::new(
+            vec![],
+            dfs.clone(),
+            BlockCache::None,
+            None,
+            with_pool_size(1),
+            TxnChunkManagerConfig::default(),
+        );
+        let scanner = SnapshotKvScanner::new(
+            TimeStamp::new(1),
+            engine.clone(),
+            vec![meta],
+            new_default_snapshot_read_ctx(dfs, MasterKey::new(&[7u8; 32]), txn_chunk_manager),
+        );
+
+        let mut broad_start = ApiV2::get_keyspace_prefix_by_id(KEYSPACE_ID);
+        broad_start.extend_from_slice(&encode_row_key(table_id, i64::MIN));
+        let broad_pairs = block_on(<SnapshotKvScanner as KvScanner>::scan(
+            &scanner,
+            &broad_start,
+            &ApiV2::get_keyspace_end_by_id(KEYSPACE_ID),
+            TimeStamp::new(1),
+        ))
+        .unwrap();
+
+        let (start, end) = TableRowKeyRange::new(KEYSPACE_ID, table_id).into_bounds();
+        let pairs = block_on(<SnapshotKvScanner as KvScanner>::scan(
+            &scanner,
+            &start,
+            &end,
+            TimeStamp::new(1),
+        ))
+        .unwrap();
+
+        assert_eq!(
+            broad_pairs,
+            vec![
+                (common_handle_row_key.clone(), b"row-42".to_vec()),
+                (other_table_row_key, b"row-43".to_vec()),
+            ]
+        );
+        assert_eq!(pairs, vec![(common_handle_row_key, b"row-42".to_vec())]);
+    }
+
+    #[test]
+    fn scan_export_table_columns_from_snapshot() {
+        let mut fixture = SnapshotOrdersFixture::new(true);
+        let columns = fixture.scan_order_columns();
+
+        assert_eq!(
+            export_column_names(&columns),
+            vec!["id".to_owned(), "name".to_owned()]
+        );
+        assert_eq!(columns.columns[0].values.len(), 1);
+        assert_eq!(columns.columns[0].values, vec![Datum::I64(7)]);
+        assert_eq!(
+            columns.columns[1].values,
+            vec![Datum::Bytes(b"alice".to_vec())]
+        );
+    }
+
+    #[test]
+    fn build_iceberg_table_batch_from_packed_export_context() {
+        let mut fixture = SnapshotOrdersFixture::new(false);
+        let observed_timings = Arc::new(Mutex::new(Vec::new()));
+        fixture.ctx.set_publish_progress_observer({
+            let observed_timings = observed_timings.clone();
+            move |timing| observed_timings.lock().unwrap().push(timing.clone())
+        });
+        let batch = fixture.build_orders_batch();
+        let published = fixture.publish_orders_under("warehouse");
+        fixture.ctx.clear_publish_progress_observer();
+        let publish_report = fixture
+            .ctx
+            .last_publish_report()
+            .unwrap()
+            .data_files
+            .clone();
+        let observed_timings = observed_timings.lock().unwrap().clone();
+
+        assert_eq!(batch.database_name, "Analytics");
+        assert_eq!(batch.table_name, "Orders");
+        assert_eq!(
+            iceberg_fields(&batch),
+            vec![
+                test_iceberg_field(1, "id", true, IcebergSpecPrimitiveType::Long),
+                test_iceberg_field(2, "name", false, IcebergSpecPrimitiveType::String),
+            ]
+        );
+        assert_eq!(batch.row_count(), 1);
+        assert_eq!(batch.columns[0].values, vec![Datum::I64(7)]);
+        assert_eq!(
+            batch.columns[1].values,
+            vec![Datum::Bytes(b"alice".to_vec())]
+        );
+        assert_eq!(observed_timings.len(), 1);
+        assert_eq!(observed_timings, publish_report);
+        assert!(
+            published
+                .metadata_file
+                .object_key
+                .starts_with("warehouse/analytics/orders/metadata/00000-")
+        );
+        assert_eq!(
+            published.metadata_file.location,
+            format!("s3://mock-bucket/{}", published.metadata_file.object_key)
+        );
+    }
+}

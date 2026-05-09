@@ -309,3 +309,33 @@ impl std::error::Error for Error {
         self.kind.source()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use kvengine::dfs;
+
+    use super::*;
+
+    #[test]
+    fn error_context_preserves_source_and_context_stack() {
+        let origin: Error = ErrorKind::RawMessage("bad warehouse root".to_string()).into();
+        assert!(matches!(origin.kind(), ErrorKind::RawMessage(_)));
+
+        let source = dfs::Error::Other("put failed".to_owned());
+        let wrapped = Err::<(), _>(source)
+            .with_context("failed to write data file")
+            .with_context("failed to publish table")
+            .unwrap_err();
+        assert!(matches!(wrapped.kind(), ErrorKind::Dfs(_)));
+        assert!(std::error::Error::source(&wrapped).is_some());
+        assert_eq!(
+            wrapped
+                .contexts()
+                .iter()
+                .map(|ctx| ctx.as_str())
+                .collect::<Vec<_>>(),
+            vec!["failed to write data file", "failed to publish table"]
+        );
+        assert_eq!(wrapped.to_string(), "failed to publish table");
+    }
+}

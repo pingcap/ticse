@@ -385,3 +385,277 @@ impl ExportTableResolver for [DbInfo] {
         Ok(resolved)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use ::parquet::{
+        basic::{LogicalType as ParquetLogicalType, TimeUnit as ParquetTimeUnit},
+        file::reader::{FileReader, SerializedFileReader},
+        record::RowAccessor,
+    };
+    use api_version::ApiV2;
+    use chrono::NaiveDateTime;
+    use futures::executor::block_on;
+    use iceberg::spec::{PrimitiveType as IcebergSpecPrimitiveType, Type as IcebergSpecType};
+    use schema::load_schema;
+    use tidb_query_datatype::{FieldTypeFlag, FieldTypeTp, codec::Datum, expr::EvalContext};
+    use txn_types::TimeStamp;
+
+    use super::*;
+    use crate::test_util::*;
+
+    #[test]
+    fn load_resolved_export_tables_from_tidb_meta() {
+        let keyspace_id = 42;
+        let dbs = vec![test_db(
+            7,
+            "Analytics",
+            vec![test_named_table(
+                19,
+                "Orders",
+                vec![test_column(1, 0, "id", FieldTypeTp::LongLong, 0)],
+            )],
+        )];
+        let loaded = block_on(load_schema(
+            Arc::new(MockKvScanner {
+                pairs: schema_pairs(keyspace_id, &dbs),
+            }),
+            &ApiV2::get_keyspace_prefix_by_id(keyspace_id),
+            TimeStamp::new(123),
+        ))
+        .unwrap();
+        let resolved = loaded
+            .as_slice()
+            .resolve_export_tables(&[ExportTableTarget::new("analytics", "orders")])
+            .unwrap();
+
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved[0].database_id, 7);
+        assert_eq!(resolved[0].database_name, "Analytics");
+        assert_eq!(resolved[0].table_info.id, 19);
+        assert_eq!(resolved[0].table_info.name.o, "Orders");
+    }
+
+    #[test]
+    fn resolved_table_object_key_under_appends_normalized_names() {
+        let table = ResolvedExportTable {
+            database_id: 7,
+            database_name: "Analytics".to_owned(),
+            table_info: test_named_table(
+                42,
+                "Orders",
+                vec![test_column(1, 0, "id", FieldTypeTp::LongLong, 0)],
+            ),
+        };
+
+        assert_eq!(
+            table.table_object_key_under("warehouse/exports").unwrap(),
+            "warehouse/exports/analytics/orders"
+        );
+        table
+            .table_object_key_under("warehouse//exports")
+            .unwrap_err();
+    }
+
+    #[test]
+    fn build_iceberg_table_batch_maps_time_columns_to_timestamp_micros() {
+        let table = ResolvedExportTable {
+            database_id: 7,
+            database_name: "tpcc".to_owned(),
+            table_info: test_named_table(
+                42,
+                "orders",
+                vec![
+                    test_column(
+                        1,
+                        0,
+                        "o_id",
+                        FieldTypeTp::LongLong,
+                        FieldTypeFlag::NOT_NULL.bits(),
+                    ),
+                    test_column(
+                        2,
+                        1,
+                        "o_entry_d",
+                        FieldTypeTp::DateTime,
+                        FieldTypeFlag::NOT_NULL.bits(),
+                    ),
+                    test_column(
+                        3,
+                        2,
+                        "o_modified_at",
+                        FieldTypeTp::Timestamp,
+                        FieldTypeFlag::NOT_NULL.bits(),
+                    ),
+                ],
+            ),
+        };
+        let datetime = tidb_query_datatype::codec::mysql::Time::parse_datetime(
+            &mut EvalContext::default(),
+            "2024-04-20 13:14:15.123456",
+            6,
+            false,
+        )
+        .unwrap();
+        let table_columns = table.table_info.cols.as_ref().unwrap();
+        let rows = ExportColumns {
+            columns: vec![
+                export_column(table_columns[0].clone(), vec![Datum::I64(1)]),
+                export_column(table_columns[1].clone(), vec![Datum::Time(datetime)]),
+                export_column(table_columns[2].clone(), vec![Datum::Time(datetime)]),
+            ],
+        };
+
+        let batch = table.build_iceberg_table_batch(rows).unwrap();
+        let fresh = batch.with_fresh_field_ids().unwrap();
+        let parquet = fresh.encode_parquet_bytes().unwrap();
+        let reader = SerializedFileReader::new(parquet.bytes.clone()).unwrap();
+        let schema_fields = reader.metadata().file_metadata().schema().get_fields();
+        let row = reader.get_row_iter(None).unwrap().next().unwrap().unwrap();
+        let expected_micros =
+            NaiveDateTime::parse_from_str("2024-04-20 13:14:15.123456", "%Y-%m-%d %H:%M:%S%.f")
+                .unwrap()
+                .and_utc()
+                .timestamp_micros();
+
+        for field_idx in [1, 2] {
+            assert_eq!(
+                batch.columns[field_idx].field.field_type.as_ref(),
+                &IcebergSpecType::Primitive(IcebergSpecPrimitiveType::Timestamp)
+            );
+            assert_eq!(batch.columns[field_idx].values[0], Datum::Time(datetime));
+            assert_eq!(
+                row.get_timestamp_micros(field_idx).unwrap(),
+                expected_micros
+            );
+            assert_eq!(
+                schema_fields[field_idx].get_basic_info().logical_type(),
+                Some(ParquetLogicalType::Timestamp {
+                    is_adjusted_to_u_t_c: false,
+                    unit: ParquetTimeUnit::MICROS(Default::default()),
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn build_iceberg_table_batch_from_export_columns() {
+        let resolved = ResolvedExportTable {
+            database_id: 7,
+            database_name: "Analytics".to_owned(),
+            table_info: TableInfo {
+                pk_is_handle: true,
+                ..test_named_table(
+                    19,
+                    "Orders",
+                    vec![
+                        test_column(
+                            1,
+                            0,
+                            "id",
+                            FieldTypeTp::LongLong,
+                            (FieldTypeFlag::PRIMARY_KEY | FieldTypeFlag::NOT_NULL).bits(),
+                        ),
+                        test_column(2, 1, "tax", FieldTypeTp::NewDecimal, 0),
+                        test_column(3, 2, "name", FieldTypeTp::VarChar, 0),
+                    ],
+                )
+            },
+        };
+        let table_columns = resolved.table_info.cols.as_ref().unwrap();
+        let batch = resolved
+            .build_iceberg_table_batch(ExportColumns {
+                columns: vec![
+                    export_column(table_columns[0].clone(), vec![Datum::I64(7)]),
+                    export_column(
+                        table_columns[1].clone(),
+                        vec![Datum::Dec("0.0725".parse().unwrap())],
+                    ),
+                    export_column(
+                        table_columns[2].clone(),
+                        vec![Datum::Bytes(b"alice".to_vec())],
+                    ),
+                ],
+            })
+            .unwrap();
+
+        assert_eq!(batch.database_name, "Analytics");
+        assert_eq!(batch.table_name, "Orders");
+        assert_eq!(
+            iceberg_fields(&batch),
+            vec![
+                test_iceberg_field(1, "id", true, IcebergSpecPrimitiveType::Long),
+                test_iceberg_field(2, "tax", false, IcebergSpecPrimitiveType::String),
+                test_iceberg_field(3, "name", false, IcebergSpecPrimitiveType::String),
+            ]
+        );
+        assert_eq!(batch.row_count(), 1);
+        assert_eq!(batch.columns[0].values, vec![Datum::I64(7)]);
+        assert_eq!(
+            batch.columns[1].values,
+            vec![Datum::Dec("0.0725".parse().unwrap())]
+        );
+        assert_eq!(
+            batch.columns[2].values,
+            vec![Datum::Bytes(b"alice".to_vec())]
+        );
+    }
+
+    #[test]
+    fn build_iceberg_table_batch_rejects_reordered_columns() {
+        let resolved = ResolvedExportTable {
+            database_id: 7,
+            database_name: "Analytics".to_owned(),
+            table_info: TableInfo {
+                pk_is_handle: true,
+                ..test_named_table(
+                    19,
+                    "Orders",
+                    vec![
+                        test_column(1, 0, "id", FieldTypeTp::LongLong, 0),
+                        test_column(2, 1, "name", FieldTypeTp::VarChar, 0),
+                    ],
+                )
+            },
+        };
+
+        let table_columns = resolved.table_info.cols.as_ref().unwrap();
+        let err = resolved
+            .build_iceberg_table_batch(ExportColumns {
+                columns: vec![
+                    export_column(
+                        table_columns[1].clone(),
+                        vec![Datum::Bytes(b"alice".to_vec())],
+                    ),
+                    export_column(table_columns[0].clone(), vec![Datum::I64(7)]),
+                ],
+            })
+            .unwrap_err();
+
+        assert_eq!(
+            err.to_string(),
+            "row columns [\"name\", \"id\"] do not match resolved table columns [\"id\", \"name\"]"
+        );
+    }
+
+    #[test]
+    fn resolve_export_tables_rejects_missing_table() {
+        let loaded = vec![test_db(
+            7,
+            "Analytics",
+            vec![test_named_table(
+                19,
+                "Orders",
+                vec![test_column(1, 0, "id", FieldTypeTp::LongLong, 0)],
+            )],
+        )];
+        let err = loaded
+            .as_slice()
+            .resolve_export_tables(&[ExportTableTarget::new("analytics", "payments")])
+            .unwrap_err();
+
+        assert_eq!(err.to_string(), "table analytics.payments not found");
+    }
+}

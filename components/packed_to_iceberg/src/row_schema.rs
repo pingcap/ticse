@@ -1245,3 +1245,175 @@ impl ColumnInfoExportExt for ColumnInfo {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use tidb_query_datatype::{
+        FieldTypeFlag, FieldTypeTp,
+        codec::{
+            Datum,
+            data_type::ScalarValue,
+            datum,
+            row::v2::encoder_for_test::Column as RowV2Column,
+            table::{append_common_handle_row_key, append_row_key, encode_row},
+        },
+        expr::EvalContext,
+    };
+
+    use super::*;
+    use crate::{ExportColumns, test_util::*};
+
+    #[test]
+    fn decode_row_reconstructs_pk_handle_column() {
+        let table = TableInfo {
+            pk_is_handle: true,
+            ..test_table(vec![
+                test_column(
+                    1,
+                    0,
+                    "id",
+                    FieldTypeTp::LongLong,
+                    (FieldTypeFlag::PRIMARY_KEY | FieldTypeFlag::NOT_NULL).bits(),
+                ),
+                test_column(2, 1, "name", FieldTypeTp::VarChar, 0),
+            ])
+        };
+        let schema = ExportRowSchema::new(&table).unwrap();
+        let value = encode_row(
+            &mut EvalContext::default(),
+            vec![Datum::Bytes(b"alice".to_vec())],
+            &[2],
+        )
+        .unwrap();
+        let mut key = Vec::new();
+        append_row_key(&mut key, 42, 7).unwrap();
+
+        assert_eq!(
+            schema.decode_record_key_value(&key, &value).unwrap(),
+            vec![Datum::I64(7), Datum::Bytes(b"alice".to_vec())]
+        );
+    }
+
+    #[test]
+    fn decode_row_reconstructs_row_format_v2_values() {
+        let pk_flag = FieldTypeFlag::PRIMARY_KEY.bits();
+        let table = TableInfo {
+            pk_is_handle: true,
+            ..test_table(vec![
+                test_column(1, 0, "id", FieldTypeTp::LongLong, pk_flag),
+                test_column(2, 1, "name", FieldTypeTp::VarChar, 0),
+                test_column(3, 2, "quantity", FieldTypeTp::LongLong, 0),
+                test_column(4, 3, "note", FieldTypeTp::VarChar, 0),
+                test_column(5, 4, "missing", FieldTypeTp::VarChar, 0),
+            ])
+        };
+        let schema = ExportRowSchema::new(&table).unwrap();
+        let value = encode_row_v2_for_test(vec![
+            RowV2Column::new(2, "alice").with_tp(FieldTypeTp::VarChar),
+            RowV2Column::new(3, 17).with_tp(FieldTypeTp::LongLong),
+            RowV2Column::new(4, ScalarValue::Bytes(None)).with_tp(FieldTypeTp::VarChar),
+        ]);
+        let mut key = Vec::new();
+        append_row_key(&mut key, 42, 7).unwrap();
+
+        assert_eq!(
+            schema.decode_record_key_value(&key, &value).unwrap(),
+            vec![
+                Datum::I64(7),
+                Datum::Bytes(b"alice".to_vec()),
+                Datum::I64(17),
+                Datum::Null,
+                Datum::Null,
+            ]
+        );
+    }
+
+    fn row_append_rollback_test_table() -> TableInfo {
+        TableInfo {
+            pk_is_handle: true,
+            ..test_table(vec![
+                test_column(
+                    1,
+                    0,
+                    "id",
+                    FieldTypeTp::LongLong,
+                    FieldTypeFlag::PRIMARY_KEY.bits(),
+                ),
+                test_column(2, 1, "name", FieldTypeTp::VarChar, 0),
+                test_column(3, 2, "unsupported", FieldTypeTp::Enum, 0),
+            ])
+        }
+    }
+
+    #[test]
+    fn direct_row_append_rolls_back_partial_values_on_decode_error() {
+        let table = row_append_rollback_test_table();
+        let row_schema = ExportRowSchema::new(&table).unwrap();
+        let mut columns = ExportColumns::from_schema_with_capacity(&row_schema, 2);
+        let mut row_decoder = row_schema.into_decoder();
+
+        columns
+            .push_visible_key_value_with_decoder(
+                &mut row_decoder,
+                &visible_test_row_key(1),
+                &encode_row_v1_for_test(vec![Datum::Bytes(b"ok".to_vec())], &[2]),
+            )
+            .unwrap();
+
+        let bad_row =
+            encode_row_v1_for_test(vec![Datum::Bytes(b"bad".to_vec()), Datum::I64(1)], &[2, 3]);
+        columns
+            .push_visible_key_value_with_decoder(
+                &mut row_decoder,
+                &visible_test_row_key(2),
+                &bad_row,
+            )
+            .unwrap_err();
+
+        assert_eq!(columns.columns[0].values, vec![Datum::I64(1)]);
+        assert_eq!(
+            columns.columns[1].values,
+            vec![Datum::Bytes(b"ok".to_vec())]
+        );
+        assert_eq!(columns.columns[2].values, vec![Datum::Null]);
+    }
+
+    #[test]
+    fn decode_row_reconstructs_common_handle_columns() {
+        let table = TableInfo {
+            is_common_handle: true,
+            index_info: Some(vec![test_primary_index(vec![
+                test_index_column(0, "tenant"),
+                test_index_column(1, "id"),
+            ])]),
+            ..test_table(vec![
+                test_column(1, 0, "tenant", FieldTypeTp::VarChar, 0),
+                test_column(2, 1, "id", FieldTypeTp::LongLong, 0),
+                test_column(3, 2, "name", FieldTypeTp::VarChar, 0),
+            ])
+        };
+        let schema = ExportRowSchema::new(&table).unwrap();
+        let handle = datum::encode_key(
+            &mut EvalContext::default(),
+            &[Datum::Bytes(b"acme".to_vec()), Datum::I64(9)],
+        )
+        .unwrap();
+        let value = encode_row(
+            &mut EvalContext::default(),
+            vec![Datum::Bytes(b"bob".to_vec())],
+            &[3],
+        )
+        .unwrap();
+        let mut key = Vec::new();
+        append_common_handle_row_key(&mut key, 42, &handle).unwrap();
+
+        assert_eq!(
+            schema.decode_record_key_value(&key, &value).unwrap(),
+            vec![
+                Datum::Bytes(b"acme".to_vec()),
+                Datum::I64(9),
+                Datum::Bytes(b"bob".to_vec())
+            ]
+        );
+    }
+}
