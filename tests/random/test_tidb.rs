@@ -377,6 +377,9 @@ pub(crate) fn generate_update_conf_fn<'a>(
 
     move |_node_id: u16, conf: &mut TikvConfig| {
         let mut rng = thread_rng();
+        if switches.for_serverless {
+            apply_serverless_tikv_config(conf);
+        }
         conf.dfs = dfs_config.clone();
         conf.dfs.allow_fallback_local = false;
         conf.server.grpc_concurrency = (cpu_cores as usize / tikv_server_nodes_count).max(2);
@@ -1084,6 +1087,7 @@ async fn query_table_meta(
 
 #[derive(Clone, Debug)]
 pub(crate) struct Switches {
+    pub for_serverless: bool,
     pub remote_cop_min_block_size: usize,
     pub columnar_switch_on: bool,
     pub tiflash_switch_on: bool,
@@ -1118,6 +1122,7 @@ impl Switches {
     pub fn from_env() -> Self {
         let mut rng = thread_rng();
 
+        let for_serverless = env_switch("FOR_SERVERLESS");
         // Random min block size to generate more or less workloads for cop workers.
         let remote_cop_min_block_size = env_switch(USE_REMOTE_COP_ENV_KEY) as usize
             * (*REMOTE_COP_MIN_BLOCK_SIZE_OPTIONS.choose(&mut rng).unwrap());
@@ -1153,6 +1158,7 @@ impl Switches {
             env_param("REP_RESOLVE_LOCKS_FP_RATIO", 0.05f64).clamp(0.0, 1.0);
         let rep_lazy_load_shards = rng.gen_bool(0.5);
         Self {
+            for_serverless,
             remote_cop_min_block_size,
             columnar_switch_on,
             tiflash_switch_on,
