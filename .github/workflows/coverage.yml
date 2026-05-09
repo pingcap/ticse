@@ -17,6 +17,13 @@ jobs:
     env:
       COVERAGE_BUCKET: ${{ vars.MINIO_COVERAGE_BUCKET }}
       COVERAGE_OBJECT_PREFIX: cse
+      RUSTFLAGS: "-Dwarnings -Clink-arg=-fuse-ld=lld"
+      FAIL_POINT: "1"
+      ROCKSDB_SYS_SSE: "1"
+      RUST_BACKTRACE: "1"
+      LOG_LEVEL: INFO
+      EXTRA_CARGO_ARGS: --no-run
+      CARGO_UNSTABLE_SPARSE_REGISTRY: true
       RUSTC_WRAPPER: sccache
       SCCACHE_IDLE_TIMEOUT: "1800"
       SCCACHE_BUCKET: ${{ vars.MINIO_SCCACHE_BUCKET }}

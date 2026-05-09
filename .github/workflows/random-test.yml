@@ -15,7 +15,7 @@ jobs:
     name: Run random tests
     runs-on: [amd64, ci]
     env:
-      RUSTFLAGS: -Dwarnings
+      RUSTFLAGS: "-Dwarnings -Clink-arg=-fuse-ld=lld"
       FAIL_POINT: "1"
       ROCKSDB_SYS_SSE: "1"
       RUST_BACKTRACE: "1"
