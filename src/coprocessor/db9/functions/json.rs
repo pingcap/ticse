@@ -42,13 +42,7 @@ pub(in super::super) fn stored_value_to_json(value: &StoredValue) -> serde_json:
         StoredValue::Date(value) => serde_json::Value::String(stored_date_to_string(*value)),
         StoredValue::Numeric(value) => {
             let rendered = stored_decimal_to_string(value);
-            if let Ok(parsed) = rendered.parse::<i64>() {
-                return serde_json::Value::Number(serde_json::Number::from(parsed));
-            }
-            if let Ok(parsed) = rendered.parse::<u64>() {
-                return serde_json::Value::Number(serde_json::Number::from(parsed));
-            }
-            serde_json::Value::String(rendered)
+            serde_json::Value::Number(serde_json::Number::from_string_unchecked(rendered))
         }
         StoredValue::Tsvector(value) | StoredValue::Tsquery(value) => {
             serde_json::Value::String(value.clone())
@@ -719,181 +713,18 @@ fn json_access_value_output(value: &serde_json::Value, jsonb_input: bool) -> Sto
     }
 }
 
-fn json_text_output_raw(raw: &str, jsonb_text: bool) -> StoredValue {
-    let trimmed = raw.trim();
-    if trimmed == "null" {
-        return StoredValue::Null;
-    }
-    if trimmed.starts_with('"') {
-        return serde_json::from_str::<String>(trimmed)
-            .map(StoredValue::Text)
-            .unwrap_or_else(|_| StoredValue::Text(trimmed.to_owned()));
-    }
-    StoredValue::Text(if jsonb_text {
-        format_jsonb_pg_str(trimmed)
-    } else {
-        trimmed.to_owned()
-    })
-}
-
-fn json_raw_array_index(index: i64, len: usize) -> Option<usize> {
-    let normalized = if index < 0 { len as i64 + index } else { index };
-    if normalized < 0 {
-        return None;
-    }
-    let normalized = usize::try_from(normalized).ok()?;
-    (normalized < len).then_some(normalized)
-}
-
-fn jsonb_raw_object_key(raw: &str, key: &str) -> Result<Option<String>> {
-    let trimmed = raw.trim();
-    if !matches!(trimmed.as_bytes().first(), Some(b'{')) {
-        return Ok(None);
-    }
-    let values = serde_json::from_str::<BTreeMap<String, Box<RawValue>>>(trimmed)
-        .map_err(|err| Error::Other(format!("Invalid JSONB value: {err}")))?;
-    Ok(values.get(key).map(|value| value.get().trim().to_owned()))
-}
-
-fn jsonb_raw_array_item(raw: &str, index: i64) -> Result<Option<String>> {
-    let trimmed = raw.trim();
-    if !matches!(trimmed.as_bytes().first(), Some(b'[')) {
-        return Ok(None);
-    }
-    let values = serde_json::from_str::<Vec<Box<RawValue>>>(trimmed)
-        .map_err(|err| Error::Other(format!("Invalid JSONB value: {err}")))?;
-    Ok(
-        json_raw_array_index(index, values.len())
-            .map(|index| values[index].get().trim().to_owned()),
-    )
-}
-
-fn jsonb_raw_path_part(raw: &str, key: &str) -> Result<Option<String>> {
-    let trimmed = raw.trim();
-    match trimmed.as_bytes().first().copied() {
-        Some(b'{') => jsonb_raw_object_key(trimmed, key),
-        Some(b'[') => match key.parse::<i64>() {
-            Ok(index) => jsonb_raw_array_item(trimmed, index),
-            Err(_) => Ok(None),
-        },
-        _ => Ok(None),
-    }
-}
-
-fn jsonb_raw_path(raw: &str, path: &[String]) -> Result<Option<String>> {
-    let mut current = raw.trim().to_owned();
-    for key in path {
-        let Some(next) = jsonb_raw_path_part(&current, key)? else {
-            return Ok(None);
-        };
-        current = next;
-    }
-    Ok(Some(current))
-}
-
-fn render_jsonb_raw_object(values: &BTreeMap<String, String>) -> Result<String> {
-    let mut out = String::from("{");
-    for (index, (key, value)) in values.iter().enumerate() {
-        if index > 0 {
-            out.push(',');
-        }
-        out.push_str(
-            &serde_json::to_string(key)
-                .map_err(|err| Error::Other(format!("Failed to render JSONB object key: {err}")))?,
-        );
-        out.push(':');
-        out.push_str(value);
-    }
-    out.push('}');
-    Ok(out)
-}
-
-fn render_jsonb_raw_array(values: &[String]) -> String {
-    format!("[{}]", values.join(","))
-}
-
-fn jsonb_delete_path_raw_inner(raw: &str, path: &[String]) -> Result<Option<String>> {
-    if path.is_empty() {
-        return Ok(None);
-    }
-
-    let trimmed = raw.trim();
-    match trimmed.as_bytes().first().copied() {
-        Some(b'{') => {
-            let parsed = serde_json::from_str::<BTreeMap<String, Box<RawValue>>>(trimmed)
-                .map_err(|err| Error::Other(format!("Invalid JSONB value: {err}")))?;
-            let mut values: BTreeMap<String, String> = parsed
-                .into_iter()
-                .map(|(key, value)| (key, value.get().trim().to_owned()))
-                .collect();
-            let key = &path[0];
-            if path.len() == 1 {
-                if values.remove(key).is_some() {
-                    return render_jsonb_raw_object(&values).map(Some);
-                }
-                return Ok(None);
-            }
-            let Some(child) = values.get(key).cloned() else {
-                return Ok(None);
-            };
-            let Some(new_child) = jsonb_delete_path_raw_inner(&child, &path[1..])? else {
-                return Ok(None);
-            };
-            values.insert(key.clone(), new_child);
-            render_jsonb_raw_object(&values).map(Some)
-        }
-        Some(b'[') => {
-            let parsed = serde_json::from_str::<Vec<Box<RawValue>>>(trimmed)
-                .map_err(|err| Error::Other(format!("Invalid JSONB value: {err}")))?;
-            let mut values: Vec<String> = parsed
-                .into_iter()
-                .map(|value| value.get().trim().to_owned())
-                .collect();
-            let Ok(index) = path[0].parse::<i64>() else {
-                return Ok(None);
-            };
-            let Some(index) = json_raw_array_index(index, values.len()) else {
-                return Ok(None);
-            };
-            if path.len() == 1 {
-                values.remove(index);
-                return Ok(Some(render_jsonb_raw_array(&values)));
-            }
-            let Some(new_child) = jsonb_delete_path_raw_inner(&values[index], &path[1..])? else {
-                return Ok(None);
-            };
-            values[index] = new_child;
-            Ok(Some(render_jsonb_raw_array(&values)))
-        }
-        _ => Ok(None),
-    }
-}
-
-fn jsonb_delete_path_raw(raw: &str, path: &[String]) -> Result<String> {
-    match jsonb_delete_path_raw_inner(raw, path)? {
-        Some(updated) => Ok(format_jsonb_pg_str(&updated)),
-        None => Ok(format_jsonb_pg_str(raw)),
-    }
-}
-
-fn validate_jsonb_raw(function_name: &str, raw: &str) -> Result<()> {
-    serde_json::from_str::<Box<RawValue>>(raw)
-        .map(|_| ())
-        .map_err(|err| {
-            Error::Other(format!(
-                "DB9 function '{}' received invalid JSON input: {err}",
-                function_name
-            ))
-        })
-}
-
 fn eval_jsonb_access_raw_function(
     function_name: &str,
     json_str: &str,
     right: StoredValue,
     operator: InternalJsonAccessOp,
 ) -> Result<StoredValue> {
-    validate_jsonb_raw(function_name, json_str)?;
+    let mut json_value: serde_json::Value = serde_json::from_str(json_str).map_err(|err| {
+        Error::Other(format!(
+            "DB9 function '{}' received invalid JSON input: {err}",
+            function_name
+        ))
+    })?;
 
     match operator {
         InternalJsonAccessOp::HashArrow
@@ -903,16 +734,19 @@ fn eval_jsonb_access_raw_function(
                 return Ok(StoredValue::Null);
             };
             match operator {
-                InternalJsonAccessOp::HashArrow => Ok(match jsonb_raw_path(json_str, &path)? {
-                    Some(raw) => StoredValue::Jsonb(format_jsonb_pg_str(&raw)),
+                InternalJsonAccessOp::HashArrow => Ok(match json_get_path(&json_value, &path) {
+                    Some(value) => json_access_value_output(value, true),
                     None => StoredValue::Null,
                 }),
-                InternalJsonAccessOp::HashLongArrow => Ok(match jsonb_raw_path(json_str, &path)? {
-                    Some(raw) => json_text_output_raw(&raw, true),
-                    None => StoredValue::Null,
-                }),
+                InternalJsonAccessOp::HashLongArrow => {
+                    Ok(match json_get_path(&json_value, &path) {
+                        Some(value) => json_text_output(value, true),
+                        None => StoredValue::Null,
+                    })
+                }
                 InternalJsonAccessOp::HashMinus => {
-                    Ok(StoredValue::Jsonb(jsonb_delete_path_raw(json_str, &path)?))
+                    json_delete_path(&mut json_value, &path);
+                    Ok(StoredValue::Jsonb(format_jsonb_pg(&json_value)))
                 }
                 _ => unreachable!(),
             }
@@ -922,9 +756,31 @@ fn eval_jsonb_access_raw_function(
                 return Ok(StoredValue::Null);
             }
             let accessed = match right {
-                StoredValue::Text(key) => jsonb_raw_object_key(json_str, &key)?,
-                StoredValue::Int32(index) => jsonb_raw_array_item(json_str, i64::from(index))?,
-                StoredValue::Int64(index) => jsonb_raw_array_item(json_str, index)?,
+                StoredValue::Text(key) => json_value.get(&key),
+                StoredValue::Int32(index) => {
+                    if let Some(values) = json_value.as_array() {
+                        let index = if index < 0 {
+                            (values.len() as i32 + index) as usize
+                        } else {
+                            index as usize
+                        };
+                        values.get(index)
+                    } else {
+                        None
+                    }
+                }
+                StoredValue::Int64(index) => {
+                    if let Some(values) = json_value.as_array() {
+                        let index = if index < 0 {
+                            (values.len() as i64 + index) as usize
+                        } else {
+                            index as usize
+                        };
+                        values.get(index)
+                    } else {
+                        None
+                    }
+                }
                 other => {
                     return Err(Error::Other(format!(
                         "DB9 function '{}' JSON key must be text or integer, got {}",
@@ -937,8 +793,8 @@ fn eval_jsonb_access_raw_function(
             Ok(match accessed {
                 None => StoredValue::Null,
                 Some(raw) => match operator {
-                    InternalJsonAccessOp::Arrow => StoredValue::Jsonb(format_jsonb_pg_str(&raw)),
-                    InternalJsonAccessOp::LongArrow => json_text_output_raw(&raw, true),
+                    InternalJsonAccessOp::Arrow => json_access_value_output(raw, true),
+                    InternalJsonAccessOp::LongArrow => json_text_output(raw, true),
                     _ => unreachable!(),
                 },
             })

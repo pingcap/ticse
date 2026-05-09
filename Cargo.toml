@@ -656,6 +656,7 @@ serde_derive = { version = "1.0", default-features = true }
 serde_ignored = { version = "0.1", default-features = true }
 serde_json = { version = "1.0.140", features = [
     "preserve_order",
+    "arbitrary_precision",
     "raw_value",
 ], default-features = true }
 sha1 = { version = "0.10.6", default-features = true }

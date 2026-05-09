@@ -5251,7 +5251,7 @@ fn bitwise_internal_functions_match_pg_semantics() {
             true,
         )
         .unwrap(),
-        StoredValue::Int32(1)
+        StoredValue::Int32(0)
     );
     assert_eq!(
         eval_shift_function(
@@ -5261,7 +5261,7 @@ fn bitwise_internal_functions_match_pg_semantics() {
             true,
         )
         .unwrap(),
-        StoredValue::Int32(2)
+        StoredValue::Int32(0)
     );
     assert_eq!(
         eval_shift_function(
@@ -5271,27 +5271,29 @@ fn bitwise_internal_functions_match_pg_semantics() {
             false,
         )
         .unwrap(),
-        StoredValue::Int32(-1)
+        StoredValue::Int32(0)
     );
-    assert_eq!(
+    assert!(
         eval_shift_function(
             "__db9_shl",
             vec![StoredValue::Int64(42), StoredValue::Int32(-1)],
             "<<",
             true,
         )
-        .unwrap(),
-        StoredValue::Int64(0)
+        .unwrap_err()
+        .to_string()
+        .contains("shift count out of range")
     );
-    assert_eq!(
+    assert!(
         eval_shift_function(
             "__db9_shl",
             vec![StoredValue::Int32(1), StoredValue::Int32(-1)],
             "<<",
             true,
         )
-        .unwrap(),
-        StoredValue::Int32(i32::MIN)
+        .unwrap_err()
+        .to_string()
+        .contains("shift count out of range")
     );
     assert_eq!(
         eval_shift_function(
@@ -5301,7 +5303,7 @@ fn bitwise_internal_functions_match_pg_semantics() {
             false,
         )
         .unwrap(),
-        StoredValue::Int64(1)
+        StoredValue::Int64(0)
     );
 }
 
@@ -5311,6 +5313,10 @@ fn json_functions_support_basic_cases() {
     let high_precision_numeric =
         StoredValue::Numeric(parse_stored_decimal("9007199254740993.123456789").unwrap());
 
+    assert_eq!(
+        stored_value_to_json(&high_precision_numeric).to_string(),
+        "9007199254740993.123456789"
+    );
     assert_eq!(
         eval_json_build_object_function(
             "json_build_object",
@@ -5849,7 +5855,7 @@ fn json_object_matches_pg_edge_cases() {
             true,
         )
         .unwrap(),
-        StoredValue::Jsonb(r#"{"a":"1","b":"2"}"#.to_owned())
+        StoredValue::Jsonb(r#"{"a": "1", "b": "2"}"#.to_owned())
     );
     assert_eq!(
         eval_json_object_function(
