@@ -531,6 +531,16 @@ impl ShardStats {
             && bottom_most_level.num_tables != 0
     }
 
+    pub fn is_extra_cf_major_compacted(&self) -> bool {
+        self.mem_table_size == 0
+            && self.mem_table_count == 1
+            && self.l0_table_count == 0
+            && self.cfs[EXTRA_CF]
+                .levels
+                .iter()
+                .all(|lv| lv.num_tables == 0)
+    }
+
     pub fn write_cf_level_n_is_empty(&self) -> bool {
         self.cfs[WRITE_CF]
             .levels

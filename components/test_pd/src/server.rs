@@ -335,8 +335,9 @@ impl<C: PdMocker + Send + Sync + 'static> Pd for PdMock<C> {
                 }
             });
             let mut sink = sink.sink_map_err(PdError::from);
-            let _ = sink.send_all(&mut stream).await;
-            let _ = sink.close().await;
+            if sink.send_all(&mut stream).await.is_ok() {
+                let _ = sink.close().await;
+            }
         });
     }
 

@@ -128,6 +128,23 @@ impl ReadLimiter {
         self.cpu_throttle_manager.read().unwrap().is_some()
     }
 
+    pub fn is_low_priority_dag_cpu_throttle_enabled(&self) -> bool {
+        self.cpu_throttle_manager
+            .read()
+            .unwrap()
+            .as_ref()
+            .map(|manager| manager.is_low_priority_dag_cpu_throttle_enabled())
+            .unwrap_or(false)
+    }
+
+    pub fn cpu_throttle_refill_interval(&self) -> Option<Duration> {
+        self.cpu_throttle_manager
+            .read()
+            .unwrap()
+            .as_ref()
+            .map(|manager| Duration::from_millis(manager.refill_interval_ms().max(1)))
+    }
+
     pub fn set_service_limit_fetcher(&self, fetcher: Arc<ServiceLimitFetcher>) {
         let mut guard = self.service_limit_fetcher.write().unwrap();
         *guard = Some(fetcher);
@@ -163,7 +180,10 @@ impl ReadLimiter {
                     0, // interval_allocation_limit (0 = disabled)
                 )),
                 keyspace_bucket: None,
+                low_priority_bucket: None,
                 keyspace_inflight_allocated_us: None,
+                low_priority_allocated_us: std::sync::atomic::AtomicU64::new(0),
+                low_priority_inflight_allocated_us: None,
                 is_burst: std::sync::atomic::AtomicBool::new(false),
                 request_deadline,
                 skip_throttle: true,
@@ -179,6 +199,20 @@ impl ReadLimiter {
         }
     }
 
+    pub fn try_allocate_low_priority_dag_cpu(
+        &self,
+        keyspace_id: u32,
+        estimated_cpu_us: u64,
+        request_deadline: Instant,
+    ) -> Result<crate::CpuTokenHandle, ThrottleError> {
+        let guard = self.cpu_throttle_manager.read().unwrap();
+        if let Some(ref manager) = *guard {
+            manager.try_allocate_low_priority_dag(keyspace_id, estimated_cpu_us, request_deadline)
+        } else {
+            self.try_allocate_cpu(keyspace_id, estimated_cpu_us, request_deadline)
+        }
+    }
+
     /// Get the estimated CPU time per request for a keyspace
     /// Returns the configured value if CPU throttling is enabled, otherwise
     /// returns default value
@@ -189,6 +223,16 @@ impl ReadLimiter {
         } else {
             // Return default value when CPU throttling is not enabled
             1000 // 1ms default
+        }
+    }
+
+    /// Get the estimated CPU time per low-priority DAG request for a keyspace.
+    pub fn get_estimated_cpu_per_low_priority_dag_request_us(&self, keyspace_id: u32) -> u64 {
+        let guard = self.cpu_throttle_manager.read().unwrap();
+        if let Some(ref manager) = *guard {
+            manager.get_estimated_cpu_per_low_priority_dag_request_us(keyspace_id)
+        } else {
+            1000
         }
     }
 
@@ -387,6 +431,29 @@ impl KeyspaceReadLimiter {
         }
     }
 
+    fn update_recovery_time(&self, allowed_time: &AtomicTime, recovery_duration: Duration) {
+        // consume_duration returns the current recovery horizon, not an incremental
+        // debt. Convert it to an absolute time once so CAS retries do not
+        // re-anchor the same consumption to a later clock sample.
+        let now = Instant::now();
+        let recovery_time = now.add(recovery_duration);
+        let update = |allowed_time: Instant| {
+            if recovery_time <= allowed_time || recovery_time <= now {
+                return (None, Duration::default());
+            }
+            let base_time = if allowed_time > now {
+                allowed_time
+            } else {
+                now
+            };
+            (
+                Some(recovery_time),
+                recovery_time.saturating_duration_since(base_time),
+            )
+        };
+        self.update_allowed_time(allowed_time, update);
+    }
+
     pub fn take_wait_time(&self) -> Duration {
         let now = Instant::now();
         let update = |allowed_time: Instant| {
@@ -487,31 +554,13 @@ impl KeyspaceReadLimiter {
     /// Consumes one request unit for QPS limiting.
     pub fn consume_request(&self) {
         let dur = self.req_limiter.consume_duration(1);
-        let update = |allowed_time: Instant| {
-            let now = Instant::now();
-            let new_allowed_time = if allowed_time.duration_since(now).is_zero() {
-                now.add(dur)
-            } else {
-                allowed_time.add(dur)
-            };
-            (Some(new_allowed_time), dur)
-        };
-        self.update_allowed_time(&self.req_allowed_time, update);
+        self.update_recovery_time(&self.req_allowed_time, dur);
     }
 
     /// Consumes bytes for throughput limiting.
     pub fn consume_bytes(&self, bytes: usize) {
         let dur = self.bytes_limiter.consume_duration(bytes);
-        let update = |allowed_time: Instant| {
-            let now = Instant::now();
-            let new_allowed_time = if allowed_time.duration_since(now).is_zero() {
-                now.add(dur)
-            } else {
-                allowed_time.add(dur)
-            };
-            (Some(new_allowed_time), dur)
-        };
-        self.update_allowed_time(&self.bytes_allowed_time, update);
+        self.update_recovery_time(&self.bytes_allowed_time, dur);
     }
 
     /// Returns one request unit to the QPS limiter.
@@ -836,8 +885,26 @@ mod tests {
         both_limiter.consume_bytes(100);
         let both_wait = both_limiter.take_wait_time();
 
-        assert!(both_wait >= req_wait);
-        assert!(both_wait >= bytes_wait);
+        let tolerance = Duration::from_millis(1);
+        assert!(both_wait + tolerance >= req_wait);
+        assert!(both_wait + tolerance >= bytes_wait);
+    }
+
+    #[test]
+    fn test_keyspace_read_limiter_does_not_accumulate_recovery_duration() {
+        let limiter = KeyspaceReadLimiter::new(1, Duration::from_secs(1), MAX_WAIT_TIME);
+        limiter.set_speed_limit(Some(100.0), Some(f64::INFINITY));
+
+        for _ in 0..20 {
+            limiter.consume_request();
+        }
+
+        let wait_time = limiter.take_wait_time();
+        assert!(
+            wait_time < Duration::from_millis(500),
+            "wait_time should be bounded by the limiter recovery horizon, got {:?}",
+            wait_time
+        );
     }
 
     #[tokio::test]

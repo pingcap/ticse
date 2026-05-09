@@ -2575,6 +2575,7 @@ dependencies = [
  "slog",
  "slog-global",
  "slog-term",
+ "tempfile",
  "test_util",
  "tidb_query_datatype",
  "tikv",
@@ -5290,7 +5291,7 @@ dependencies = [
 [[package]]
 name = "librocksdb_sys"
 version = "0.1.0"
-source = "git+https://github.com/tikv/rust-rocksdb.git#97a9365f0892ae923828591872b310ab8955afa6"
+source = "git+https://github.com/tikv/rust-rocksdb.git#c9aefbe69f89ade0bda6a51b614a46eee184515a"
 dependencies = [
  "bindgen 0.65.1",
  "bzip2-sys",
@@ -5309,7 +5310,7 @@ dependencies = [
 [[package]]
 name = "libtitan_sys"
 version = "0.0.1"
-source = "git+https://github.com/tikv/rust-rocksdb.git#97a9365f0892ae923828591872b310ab8955afa6"
+source = "git+https://github.com/tikv/rust-rocksdb.git#c9aefbe69f89ade0bda6a51b614a46eee184515a"
 dependencies = [
  "bzip2-sys",
  "cc",
@@ -8319,7 +8320,7 @@ checksum = "3582f63211428f83597b51b2ddb88e2a91a9d52d12831f9d08f5e624e8977422"
 [[package]]
 name = "rocksdb"
 version = "0.3.0"
-source = "git+https://github.com/tikv/rust-rocksdb.git#97a9365f0892ae923828591872b310ab8955afa6"
+source = "git+https://github.com/tikv/rust-rocksdb.git#c9aefbe69f89ade0bda6a51b614a46eee184515a"
 dependencies = [
  "libc 0.2.174",
  "librocksdb_sys",
