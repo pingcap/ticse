@@ -5250,9 +5250,8 @@ fn bitwise_internal_functions_match_pg_semantics() {
             "<<",
             true,
         )
-        .unwrap_err()
-        .to_string(),
-        "shift count out of range"
+        .unwrap(),
+        StoredValue::Int32(0)
     );
     assert_eq!(
         eval_shift_function(
@@ -5261,9 +5260,8 @@ fn bitwise_internal_functions_match_pg_semantics() {
             "<<",
             true,
         )
-        .unwrap_err()
-        .to_string(),
-        "shift count out of range"
+        .unwrap(),
+        StoredValue::Int32(0)
     );
     assert_eq!(
         eval_shift_function(
@@ -5272,9 +5270,8 @@ fn bitwise_internal_functions_match_pg_semantics() {
             ">>",
             false,
         )
-        .unwrap_err()
-        .to_string(),
-        "shift count out of range"
+        .unwrap(),
+        StoredValue::Int32(0)
     );
     assert_eq!(
         eval_shift_function(
@@ -5305,9 +5302,8 @@ fn bitwise_internal_functions_match_pg_semantics() {
             ">>",
             false,
         )
-        .unwrap_err()
-        .to_string(),
-        "shift count out of range"
+        .unwrap(),
+        StoredValue::Int64(0)
     );
 }
 
@@ -5317,6 +5313,10 @@ fn json_functions_support_basic_cases() {
     let high_precision_numeric =
         StoredValue::Numeric(parse_stored_decimal("9007199254740993.123456789").unwrap());
 
+    assert_eq!(
+        stored_value_to_json(&high_precision_numeric).to_string(),
+        "9007199254740993.123456789"
+    );
     assert_eq!(
         eval_json_build_object_function(
             "json_build_object",

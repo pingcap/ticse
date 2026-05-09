@@ -96,26 +96,32 @@ pub(in super::super) fn eval_shift_function(
 
     match left {
         StoredValue::Int32(value) => {
-            if !(0..32).contains(&shift) {
+            if shift < 0 {
                 return Err(Error::Other("shift count out of range".to_owned()));
+            }
+            if shift >= 32 {
+                return Ok(StoredValue::Int32(0));
             }
             let shift = shift as u32;
             let result = if is_left {
-                value.wrapping_shl(shift)
+                value << shift
             } else {
-                value.wrapping_shr(shift)
+                value >> shift
             };
             Ok(StoredValue::Int32(result))
         }
         StoredValue::Int64(value) => {
-            if !(0..64).contains(&shift) {
+            if shift < 0 {
                 return Err(Error::Other("shift count out of range".to_owned()));
+            }
+            if shift >= 64 {
+                return Ok(StoredValue::Int64(0));
             }
             let shift = shift as u32;
             let result = if is_left {
-                value.wrapping_shl(shift)
+                value << shift
             } else {
-                value.wrapping_shr(shift)
+                value >> shift
             };
             Ok(StoredValue::Int64(result))
         }
