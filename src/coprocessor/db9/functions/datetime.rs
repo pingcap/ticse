@@ -576,20 +576,28 @@ pub(in super::super) fn eval_to_char_function(
     }
 
     let dt = stored_value_to_naive_datetime(function_name, &value)?;
-    let chrono_pattern = to_char_chrono_pattern(function_name, &pattern)?;
-    Ok(StoredValue::Text(dt.format(&chrono_pattern).to_string()))
+    Ok(StoredValue::Text(format_to_char_pattern(
+        function_name,
+        &pattern,
+        &dt,
+    )?))
 }
 
-fn to_char_chrono_pattern(function_name: &str, pattern: &str) -> Result<String> {
-    const TOKENS: [(&str, &str); 6] = [
-        ("HH24", "%H"),
-        ("YYYY", "%Y"),
-        ("MM", "%m"),
-        ("DD", "%d"),
-        ("MI", "%M"),
-        ("SS", "%S"),
-    ];
+#[derive(Clone, Copy)]
+enum ToCharField {
+    Year,
+    Month,
+    Day,
+    Hour,
+    Minute,
+    Second,
+}
 
+fn format_to_char_pattern(
+    function_name: &str,
+    pattern: &str,
+    dt: &chrono::NaiveDateTime,
+) -> Result<String> {
     let mut out = String::with_capacity(pattern.len());
     let mut i = 0;
     let mut in_quotes = false;
@@ -602,21 +610,40 @@ fn to_char_chrono_pattern(function_name: &str, pattern: &str) -> Result<String> 
         }
 
         if !in_quotes {
-            if let Some(&(token, replacement)) =
-                TOKENS.iter().find(|(token, _)| rest.starts_with(*token))
-            {
-                out.push_str(replacement);
-                i += token.len();
+            if starts_with_to_char_token(rest, "HH24") {
+                out.push_str(&format_to_char_field(dt, ToCharField::Hour));
+                i += 4;
+                continue;
+            }
+            if starts_with_to_char_token(rest, "YYYY") {
+                out.push_str(&format_to_char_field(dt, ToCharField::Year));
+                i += 4;
+                continue;
+            }
+            if starts_with_to_char_token(rest, "MM") {
+                out.push_str(&format_to_char_field(dt, ToCharField::Month));
+                i += 2;
+                continue;
+            }
+            if starts_with_to_char_token(rest, "DD") {
+                out.push_str(&format_to_char_field(dt, ToCharField::Day));
+                i += 2;
+                continue;
+            }
+            if starts_with_to_char_token(rest, "MI") {
+                out.push_str(&format_to_char_field(dt, ToCharField::Minute));
+                i += 2;
+                continue;
+            }
+            if starts_with_to_char_token(rest, "SS") {
+                out.push_str(&format_to_char_field(dt, ToCharField::Second));
+                i += 2;
                 continue;
             }
         }
 
         let ch = rest.chars().next().expect("non-empty pattern suffix");
-        if ch == '%' {
-            out.push_str("%%");
-        } else {
-            out.push(ch);
-        }
+        out.push(ch);
         i += ch.len_utf8();
     }
 
@@ -628,6 +655,32 @@ fn to_char_chrono_pattern(function_name: &str, pattern: &str) -> Result<String> 
     }
 
     Ok(out)
+}
+
+fn format_to_char_field(dt: &chrono::NaiveDateTime, field: ToCharField) -> String {
+    if let ToCharField::Year = field {
+        return format!(
+            "{:0width$}",
+            sql_year_from_chrono_year(dt.year()).unsigned_abs(),
+            width = 4
+        );
+    }
+
+    let value = match field {
+        ToCharField::Year => unreachable!("handled above"),
+        ToCharField::Month => i64::from(dt.month()),
+        ToCharField::Day => i64::from(dt.day()),
+        ToCharField::Hour => i64::from(dt.hour()),
+        ToCharField::Minute => i64::from(dt.minute()),
+        ToCharField::Second => i64::from(dt.second()),
+    };
+    format!("{:0width$}", value, width = 2)
+}
+
+fn starts_with_to_char_token(rest: &str, token: &str) -> bool {
+    let rest = rest.as_bytes();
+    let token = token.as_bytes();
+    rest.len() >= token.len() && rest[..token.len()].eq_ignore_ascii_case(token)
 }
 
 pub(in super::super) fn eval_date_trunc_function(
