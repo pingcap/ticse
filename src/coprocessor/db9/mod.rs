@@ -1180,7 +1180,10 @@ fn db9_to_char_pattern_supported(pattern: &str) -> bool {
             i += ch.len_utf8();
             continue;
         }
-        if let Some(token) = TOKENS.iter().find(|token| rest.starts_with(**token)) {
+        if let Some(token) = TOKENS
+            .iter()
+            .find(|token| starts_with_to_char_token(rest, token))
+        {
             i += token.len();
             continue;
         }
@@ -1197,6 +1200,12 @@ fn db9_to_char_pattern_supported(pattern: &str) -> bool {
         return false;
     }
     !in_quotes
+}
+
+fn starts_with_to_char_token(rest: &str, token: &str) -> bool {
+    let rest = rest.as_bytes();
+    let token = token.as_bytes();
+    rest.len() >= token.len() && rest[..token.len()].eq_ignore_ascii_case(token)
 }
 
 fn validate_db9_mod_request_surface(
@@ -4132,6 +4141,17 @@ fn request_surface_validates_temporal_pushdown_contract() {
         "unexpected error: {}",
         err
     );
+
+    let lowercase_to_char_pattern = test_db9_projection_request(test_db9_func_expr(
+        "to_char",
+        Db9TypeKind::Db9TypeKindText,
+        vec![
+            test_db9_column_expr(0, Db9TypeKind::Db9TypeKindTimestamp),
+            test_db9_text_const_expr("yyyy-mm-dd hh24:mi:ss"),
+        ],
+    ));
+    validate_db9_request_expression_surface(&lowercase_to_char_pattern)
+        .expect("lowercase to_char pattern should be accepted");
 
     let unsupported_to_char_bare_t = test_db9_projection_request(test_db9_func_expr(
         "to_char",
@@ -7238,12 +7258,40 @@ fn datetime_functions_evaluate_timestamp_inputs() {
         eval_to_char_function(
             "to_char",
             vec![
+                StoredValue::Timestamp(timestamp),
+                StoredValue::Text("yyyy-mm-dd hh24:mi:ss".to_owned()),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Text("2024-01-02 12:34:56".to_owned())
+    );
+    assert_eq!(
+        eval_to_char_function(
+            "to_char",
+            vec![
                 StoredValue::Date(19_724),
                 StoredValue::Text("YYYY-MM-DD".to_owned()),
             ],
         )
         .unwrap(),
         StoredValue::Text("2024-01-02".to_owned())
+    );
+    let one_bc_timestamp = chrono::NaiveDate::from_ymd_opt(0, 1, 1)
+        .unwrap()
+        .and_hms_opt(0, 0, 0)
+        .unwrap()
+        .and_utc()
+        .timestamp_millis();
+    assert_eq!(
+        eval_to_char_function(
+            "to_char",
+            vec![
+                StoredValue::Timestamp(one_bc_timestamp),
+                StoredValue::Text("YYYY-MM-DD".to_owned()),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Text("0001-01-01".to_owned())
     );
     assert_eq!(
         eval_to_char_function(
