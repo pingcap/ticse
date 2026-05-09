@@ -567,12 +567,12 @@ pub(in super::super) fn eval_to_char_function(
     if matches!(value, StoredValue::Null) {
         return Ok(StoredValue::Null);
     }
-    if matches!(
-        value,
-        StoredValue::Timestamp(i64::MAX | i64::MIN)
-            | StoredValue::Date(DATE_POS_INFINITY_DAYS | DATE_NEG_INFINITY_DAYS)
-    ) {
-        return Ok(StoredValue::Null);
+    if let Some(negative) = temporal_infinity_sign(&value)? {
+        return Ok(StoredValue::Text(if negative {
+            "-infinity".to_owned()
+        } else {
+            "infinity".to_owned()
+        }));
     }
 
     let dt = stored_value_to_naive_datetime(function_name, &value)?;
@@ -604,8 +604,13 @@ fn format_to_char_pattern(
     while i < pattern.len() {
         let rest = &pattern[i..];
         if rest.starts_with('"') {
-            in_quotes = !in_quotes;
-            i += 1;
+            if in_quotes && rest.starts_with("\"\"") {
+                out.push('"');
+                i += 2;
+            } else {
+                in_quotes = !in_quotes;
+                i += 1;
+            }
             continue;
         }
 

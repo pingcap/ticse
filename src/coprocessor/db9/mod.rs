@@ -5476,7 +5476,7 @@ fn json_functions_support_basic_cases() {
             ],
         )
         .unwrap(),
-        StoredValue::Jsonb("[1,2,42]".to_owned())
+        StoredValue::Jsonb("[1, 2, 42]".to_owned())
     );
     assert_eq!(
         eval_row_to_json_function(
@@ -5912,7 +5912,7 @@ fn jsonb_insert_matches_pg_edge_cases() {
             ],
         )
         .unwrap(),
-        StoredValue::Jsonb(r#"{"a":[1,9,2]}"#.to_owned())
+        StoredValue::Jsonb(r#"{"a": [1, 9, 2]}"#.to_owned())
     );
     assert_eq!(
         eval_jsonb_insert_function(
@@ -5928,7 +5928,7 @@ fn jsonb_insert_matches_pg_edge_cases() {
             ],
         )
         .unwrap(),
-        StoredValue::Jsonb(r#"{"a":[1,2,9]}"#.to_owned())
+        StoredValue::Jsonb(r#"{"a": [1, 2, 9]}"#.to_owned())
     );
     assert_eq!(
         eval_jsonb_insert_function(
@@ -5943,7 +5943,7 @@ fn jsonb_insert_matches_pg_edge_cases() {
             ],
         )
         .unwrap(),
-        StoredValue::Jsonb(r#"{"a":[9,1,2]}"#.to_owned())
+        StoredValue::Jsonb(r#"{"a": [9, 1, 2]}"#.to_owned())
     );
     assert_eq!(
         eval_jsonb_insert_function(
@@ -5959,7 +5959,22 @@ fn jsonb_insert_matches_pg_edge_cases() {
             ],
         )
         .unwrap(),
-        StoredValue::Jsonb(r#"{"a":{}}"#.to_owned())
+        StoredValue::Jsonb(r#"{"a": {}}"#.to_owned())
+    );
+    assert_eq!(
+        eval_jsonb_insert_function(
+            "jsonb_insert",
+            vec![
+                StoredValue::Jsonb(r#"{"aa":0,"b":[1]}"#.to_owned()),
+                StoredValue::Array(vec![
+                    StoredValue::Text("b".to_owned()),
+                    StoredValue::Text("1".to_owned()),
+                ]),
+                StoredValue::Jsonb("2".to_owned()),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Jsonb(r#"{"b": [1, 2], "aa": 0}"#.to_owned())
     );
     assert_eq!(
         eval_jsonb_insert_function(
@@ -6083,7 +6098,19 @@ fn jsonb_set_matches_pg_sql_null_strictness() {
             ],
         )
         .unwrap(),
-        StoredValue::Jsonb(r#"{"a,b":42}"#.to_owned())
+        StoredValue::Jsonb(r#"{"a,b": 42}"#.to_owned())
+    );
+    assert_eq!(
+        eval_jsonb_set_function(
+            "jsonb_set",
+            vec![
+                StoredValue::Jsonb(r#"{"aa":1,"b":2}"#.to_owned()),
+                StoredValue::Array(vec![StoredValue::Text("b".to_owned())]),
+                StoredValue::Jsonb("9".to_owned()),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Jsonb(r#"{"b": 9, "aa": 1}"#.to_owned())
     );
     assert_eq!(
         eval_jsonb_insert_function(
@@ -6095,7 +6122,7 @@ fn jsonb_set_matches_pg_sql_null_strictness() {
             ],
         )
         .unwrap(),
-        StoredValue::Jsonb(r#"{"a,b":[1,2]}"#.to_owned())
+        StoredValue::Jsonb(r#"{"a,b": [1, 2]}"#.to_owned())
     );
 }
 
@@ -7302,7 +7329,29 @@ fn datetime_functions_evaluate_timestamp_inputs() {
             ],
         )
         .unwrap(),
-        StoredValue::Null
+        StoredValue::Text("infinity".to_owned())
+    );
+    assert_eq!(
+        eval_to_char_function(
+            "to_char",
+            vec![
+                StoredValue::Timestamp(i64::MIN),
+                StoredValue::Text("YYYY".to_owned()),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Text("-infinity".to_owned())
+    );
+    assert_eq!(
+        eval_to_char_function(
+            "to_char",
+            vec![
+                StoredValue::Date(DATE_POS_INFINITY_DAYS),
+                StoredValue::Text("YYYY".to_owned()),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Text("infinity".to_owned())
     );
     assert_eq!(
         eval_to_char_function(
@@ -7313,7 +7362,7 @@ fn datetime_functions_evaluate_timestamp_inputs() {
             ],
         )
         .unwrap(),
-        StoredValue::Null
+        StoredValue::Text("-infinity".to_owned())
     );
     assert_eq!(
         eval_to_char_function(
@@ -7358,6 +7407,17 @@ fn datetime_functions_evaluate_timestamp_inputs() {
         )
         .unwrap(),
         StoredValue::Text("2024-01-02".to_owned())
+    );
+    assert_eq!(
+        eval_to_char_function(
+            "to_char",
+            vec![
+                StoredValue::Timestamp(timestamp),
+                StoredValue::Text(r#"YYYY"ab""cd"MM"#.to_owned()),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Text(r#"2024ab"cd01"#.to_owned())
     );
 }
 
