@@ -1672,7 +1672,8 @@ mod integration_tests {
             None,
         ));
 
-        // 11 keys → 11 buckets → mid=5 → raw key [5]
+        // 10 keys ([0x00]–[0x09], end 0x0A exclusive) → 10 buckets → mid=5 → raw key
+        // [5]
         let expected = Key::from_raw(&[5u8]).into_encoded();
         must_split_at(&peer_receiver, vec![expected]);
     }
@@ -1758,7 +1759,7 @@ mod integration_tests {
             None,
         ));
 
-        // 3 keys, each_bucket_size=1 → 3 buckets → mid=1 → raw key "bbb"
+        // 2 keys visible ([aaa, ccc) exclusive end) → 2 buckets → mid=1 → raw key "bbb"
         let expected = Key::from_raw(b"bbb").into_encoded();
         must_split_at(&peer_receiver, vec![expected]);
     }
