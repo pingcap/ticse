@@ -2580,6 +2580,7 @@ dependencies = [
  "slog",
  "slog-global",
  "slog-term",
+ "tempfile",
  "test_util",
  "tidb_query_datatype",
  "tikv",
