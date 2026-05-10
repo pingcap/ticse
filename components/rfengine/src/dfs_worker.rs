@@ -1385,7 +1385,7 @@ mod tests {
         let mut random_bytes = Vec::with_capacity(size);
 
         for _ in 0..size {
-            random_bytes.push(rng.gen::<u8>());
+            random_bytes.push(rng.r#gen::<u8>());
         }
 
         random_bytes

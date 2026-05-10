@@ -467,10 +467,10 @@ impl RegionCollector {
     /// regions will be removed from the collection.
     fn check_region_range(&mut self, region: &Region, clear_regions_in_range: bool) -> bool {
         let guard = self.regions.guard();
-        if let Some(region_with_same_id) = self.regions.get(&region.get_id(), &guard) {
-            if self.is_region_epoch_stale(region, &region_with_same_id.region) {
-                return false;
-            }
+        if let Some(region_with_same_id) = self.regions.get(&region.get_id(), &guard)
+            && self.is_region_epoch_stale(region, &region_with_same_id.region)
+        {
+            return false;
         }
 
         let mut stale_regions_in_range = vec![];

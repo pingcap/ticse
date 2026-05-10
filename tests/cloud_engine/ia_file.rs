@@ -1,6 +1,6 @@
 // Copyright 2024 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{assert_matches::assert_matches, fs, path::PathBuf, sync::Arc, time::Duration};
+use std::{fs, path::PathBuf, sync::Arc, time::Duration};
 
 use bytes::{Buf, Bytes};
 use kvengine::{
@@ -260,7 +260,7 @@ fn test_init() {
                 .zip(expected_segments.into_iter())
             {
                 assert_eq!(ident, expected);
-                assert_matches!(segment, FileSegmentData::InStore);
+                assert!(matches!(segment, FileSegmentData::InStore));
             }
 
             // Open file to verify meta exist.

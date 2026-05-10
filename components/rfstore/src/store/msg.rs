@@ -681,9 +681,7 @@ impl fmt::Debug for CasualMessage {
     fn fmt(&self, fmt: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             CasualMessage::SplitRegion {
-                ref split_keys,
-                source,
-                ..
+                split_keys, source, ..
             } => write!(
                 fmt,
                 "Split region with {} from {}",

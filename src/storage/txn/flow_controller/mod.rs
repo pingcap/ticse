@@ -14,7 +14,7 @@ macro_rules! flow_controller_fn {
         pub fn $fn_name(&self, $region_id: u64) -> $type {
             match self {
                 FlowController::NoLimit => $type::default(),
-                FlowController::Cloud(ref controller) => controller.$fn_name($region_id),
+                FlowController::Cloud(controller) => controller.$fn_name($region_id),
             }
         }
     };
@@ -22,7 +22,7 @@ macro_rules! flow_controller_fn {
         pub fn $fn_name(&self, $region_id: u64, $bytes: usize) -> $type {
             match self {
                 FlowController::NoLimit => $type::default(),
-                FlowController::Cloud(ref controller) => controller.$fn_name($region_id, $bytes),
+                FlowController::Cloud(controller) => controller.$fn_name($region_id, $bytes),
             }
         }
     };
@@ -40,20 +40,20 @@ impl FlowController {
     pub fn unconsume(&self, region_id: u64, bytes: usize) {
         match self {
             FlowController::NoLimit => {}
-            FlowController::Cloud(ref controller) => controller.unconsume(region_id, bytes),
+            FlowController::Cloud(controller) => controller.unconsume(region_id, bytes),
         }
     }
     pub fn enable(&self, enable: bool) {
         match self {
             FlowController::NoLimit => {}
-            FlowController::Cloud(ref controller) => controller.enable(enable),
+            FlowController::Cloud(controller) => controller.enable(enable),
         }
     }
 
     pub fn enabled(&self) -> bool {
         match self {
             FlowController::NoLimit => false,
-            FlowController::Cloud(ref controller) => controller.enabled(),
+            FlowController::Cloud(controller) => controller.enabled(),
         }
     }
 
@@ -61,9 +61,7 @@ impl FlowController {
     pub fn set_speed_limit(&self, region_id: u64, speed_limit: f64) {
         match self {
             FlowController::NoLimit => {}
-            FlowController::Cloud(ref controller) => {
-                controller.set_speed_limit(region_id, speed_limit)
-            }
+            FlowController::Cloud(controller) => controller.set_speed_limit(region_id, speed_limit),
         }
     }
 }

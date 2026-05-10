@@ -1,7 +1,6 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    assert_matches::assert_matches,
     collections::HashMap,
     ops::Range,
     sync::{Arc, Barrier},
@@ -1065,7 +1064,7 @@ fn test_txn_file_abnormal(#[case] data_count: usize, #[case] use_txn_file: bool)
         let err = client
             .kv_prewrite(txn_muts1.primary(), None, txn_muts1, start_ts1)
             .unwrap_err();
-        assert_matches!(err, ClientError::AlreadyExist(_));
+        assert!(matches!(err, ClientError::AlreadyExist(_)));
         client.verify_data_with_ref_store();
     }
 
@@ -1140,7 +1139,7 @@ fn test_txn_file_abnormal(#[case] data_count: usize, #[case] use_txn_file: bool)
         let err = client
             .kv_prewrite(txn_muts1.primary(), None, txn_muts1, start_ts1)
             .unwrap_err();
-        assert_matches!(err, ClientError::WriteConflict(_));
+        assert!(matches!(err, ClientError::WriteConflict(_)));
 
         let _new_commit_ts0 = rt.block_on(txn0).unwrap();
         client.put_kv_in_ref_store(muts0);
@@ -1175,7 +1174,7 @@ fn test_txn_file_abnormal(#[case] data_count: usize, #[case] use_txn_file: bool)
             let err = client
                 .kv_prewrite(txn_muts.primary(), None, txn_muts.clone(), start_ts)
                 .unwrap_err();
-            assert_matches!(err, ClientError::WriteConflict(_));
+            assert!(matches!(err, ClientError::WriteConflict(_)));
             start_ts = client.get_ts();
         }
         client
@@ -1190,7 +1189,7 @@ fn test_txn_file_abnormal(#[case] data_count: usize, #[case] use_txn_file: bool)
         let err = client
             .kv_prewrite(txn_muts.primary(), None, txn_muts.clone(), start_ts)
             .unwrap_err();
-        assert_matches!(err, ClientError::WriteConflict(_));
+        assert!(matches!(err, ClientError::WriteConflict(_)));
 
         // Commit after rollback.
         let commit_ts = client.get_ts();
@@ -1233,7 +1232,7 @@ fn test_txn_file_abnormal(#[case] data_count: usize, #[case] use_txn_file: bool)
             let err = client
                 .kv_prewrite(txn_muts.primary(), None, txn_muts.clone(), start_ts)
                 .unwrap_err();
-            assert_matches!(err, ClientError::WriteConflict(_));
+            assert!(matches!(err, ClientError::WriteConflict(_)));
             start_ts = client.get_ts();
         }
         client
@@ -1253,7 +1252,7 @@ fn test_txn_file_abnormal(#[case] data_count: usize, #[case] use_txn_file: bool)
         let err = client
             .kv_prewrite(txn_muts.primary(), None, txn_muts.clone(), start_ts)
             .unwrap_err();
-        assert_matches!(err, ClientError::WriteConflict(_));
+        assert!(matches!(err, ClientError::WriteConflict(_)));
 
         // Commit after rollback.
         let commit_ts = client.get_ts();
@@ -1500,7 +1499,7 @@ fn test_txn_file_abnormal_pessimistic(
         assert!(key_errors.is_empty(), "key_errors {:?}", key_errors);
         let err =
             pessimistic_prewrite(&mut client, txn_muts1, start_ts1, for_update_ts1).unwrap_err();
-        assert_matches!(err, ClientError::AlreadyExist(_));
+        assert!(matches!(err, ClientError::AlreadyExist(_)));
         client.verify_data_with_ref_store();
     }
 
@@ -1601,7 +1600,7 @@ fn test_txn_file_abnormal_pessimistic(
         let err = client
             .kv_prewrite(txn_muts1.primary(), None, txn_muts1, start_ts1)
             .unwrap_err();
-        assert_matches!(err, ClientError::WriteConflict(_));
+        assert!(matches!(err, ClientError::WriteConflict(_)));
 
         let _new_commit_ts0 = rt.block_on(txn0).unwrap();
         client.put_kv_in_ref_store(muts0);

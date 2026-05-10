@@ -1425,14 +1425,14 @@ impl ArchiveWriter {
             let tx = result_tx.clone();
             let limiter = self.limiter.clone();
             self.dfs.get_runtime().spawn(async move {
-                if let Some(ref limiter) = &limiter {
+                if let Some(limiter) = &limiter {
                     limiter.consume(f.size).await;
                 }
                 let res = dfs
                     .read_file(f.id, Options::default().with_type(f.ftype))
                     .await;
                 if res.is_err() {
-                    if let Some(ref limiter) = &limiter {
+                    if let Some(limiter) = &limiter {
                         limiter.unconsume(f.size);
                     }
                 }
@@ -1448,7 +1448,7 @@ impl ArchiveWriter {
             self.recv_table_file_data(&result_rx)?;
         }
         for f in vec_files {
-            if let Some(ref limiter) = &self.limiter {
+            if let Some(limiter) = &self.limiter {
                 self.dfs.get_runtime().block_on(limiter.consume(f.size));
             }
             let res = self.dfs.get_runtime().block_on(
@@ -1456,7 +1456,7 @@ impl ArchiveWriter {
                     .read_file(f.id, Options::default().with_type(f.ftype)),
             );
             if res.is_err() {
-                if let Some(ref limiter) = &self.limiter {
+                if let Some(limiter) = &self.limiter {
                     limiter.unconsume(f.size);
                 }
             }

@@ -297,8 +297,8 @@ fn for_each_row_by_logical_rows(
             for row_index in logical_rows {
                 decode_bitmap[*row_index] = true;
             }
-            for i in 0..raw_vec_len {
-                f(i, decode_bitmap[i])?;
+            for (i, &val) in decode_bitmap.iter().enumerate() {
+                f(i, val)?;
             }
         }
     }

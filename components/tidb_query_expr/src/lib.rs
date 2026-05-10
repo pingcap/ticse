@@ -43,12 +43,11 @@ pub mod impl_time;
 pub mod impl_vec;
 
 use tidb_query_common::Result;
+#[allow(unused_imports)]
+use tidb_query_datatype::codec::data_type::*;
 use tidb_query_datatype::{
     Charset, Collation, FieldTypeAccessor, FieldTypeFlag,
-    codec::{
-        collation::{Charset as _, Collator},
-        data_type::*,
-    },
+    codec::collation::{Charset as _, Collator},
     match_template_charset, match_template_collator, match_template_multiple_collators,
 };
 use tipb::{Expr, FieldType, ScalarFuncSig};

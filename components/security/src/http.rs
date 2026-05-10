@@ -218,7 +218,7 @@ fn error<E>(err: E) -> io::Error
 where
     E: Into<Box<dyn StdError + Send + Sync>>,
 {
-    io::Error::new(io::ErrorKind::Other, err)
+    io::Error::other(err)
 }
 
 fn load_certs(filename: &str) -> io::Result<Vec<rustls::Certificate>> {

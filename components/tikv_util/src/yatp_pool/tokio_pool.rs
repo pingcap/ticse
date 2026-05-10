@@ -20,7 +20,7 @@ impl ThreadPauser {
     fn pause(&self) -> impl Future<Output = ()> + Send + Sync + 'static {
         {
             let mut paused = self.0.0.lock().unwrap();
-            assert_eq!(*paused, false);
+            assert!(!(*paused));
             *paused = true;
         }
 
@@ -36,7 +36,7 @@ impl ThreadPauser {
 
     fn resume(&self) {
         let mut is_paused = self.0.0.lock().unwrap();
-        assert_eq!(*is_paused, true);
+        assert!(*is_paused);
         *is_paused = false;
         self.0.1.notify_one();
     }
@@ -59,8 +59,8 @@ impl ScalableTokioRuntime {
         }
 
         // spawn some blocking tasks to pause the extra threads.
-        for i in active_thread_count..max_thread_count {
-            let fut = thread_pausers[i].pause();
+        for pauser in &thread_pausers[active_thread_count..] {
+            let fut = pauser.pause();
             runtime.spawn(fut);
         }
 

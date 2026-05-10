@@ -87,6 +87,7 @@ impl RocksSstIterator<'_> {
         self.0.seek(rocksdb::SeekKey::End).map_err(r2e)
     }
 
+    #[allow(clippy::should_implement_trait)]
     pub fn next(&mut self) -> Result<bool> {
         #[cfg(not(feature = "nortcheck"))]
         if !self.valid()? {

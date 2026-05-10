@@ -1,6 +1,6 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{assert_matches::assert_matches, fs, sync::Arc, time::Duration};
+use std::{fs, sync::Arc, time::Duration};
 
 use api_version::ApiV2;
 use futures::executor::block_on;
@@ -120,7 +120,7 @@ fn test_load_data() {
 
     // Build. Must be timeout due to low space.
     let res = build(&scheduler, COMPRESSION_TYPE, Duration::from_secs(5));
-    assert_matches!(res.unwrap_err(), LoadDataError::Timeout(_));
+    assert!(matches!(res.unwrap_err(), LoadDataError::Timeout(_)));
 
     // Remove fp and retry again.
     fail::remove(low_space_fp);

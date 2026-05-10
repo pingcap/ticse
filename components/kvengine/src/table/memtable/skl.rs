@@ -1325,8 +1325,8 @@ mod tests {
         let mut key = vec![];
         key.put_u8(b't');
         let mut rng = rand::thread_rng();
-        let n1 = rng.gen::<u32>();
-        let n2 = rng.gen::<u32>();
+        let n1 = rng.r#gen::<u32>();
+        let n2 = rng.r#gen::<u32>();
         key.put_u32_le(n1);
         key.put_u32_le(n2);
         key

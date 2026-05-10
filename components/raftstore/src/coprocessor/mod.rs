@@ -476,9 +476,7 @@ impl CmdBatch {
         let mut cmd_bytes = 0;
         for cmd in self.cmds.iter() {
             let Cmd {
-                ref request,
-                ref response,
-                ..
+                request, response, ..
             } = cmd;
             if !response.get_header().has_error() && !request.has_admin_request() {
                 for req in request.requests.iter() {

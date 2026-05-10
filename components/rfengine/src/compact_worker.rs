@@ -1139,7 +1139,7 @@ mod tests {
 
     fn generate_random_str() -> Vec<u8> {
         let mut rng = rand::thread_rng();
-        let len = rng.gen::<usize>() % RANDOM_STR_MAX_LEN + 1;
+        let len = rng.r#gen::<usize>() % RANDOM_STR_MAX_LEN + 1;
         iter::repeat(())
             .map(|()| rng.sample(Alphanumeric))
             .take(len)

@@ -1,5 +1,4 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
-#![feature(let_chains)]
 #![feature(box_patterns)]
 
 mod bootstrap;

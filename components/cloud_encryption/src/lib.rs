@@ -1082,7 +1082,7 @@ mod tests {
     }
     #[test]
     fn test_encryption() {
-        let master_key_plain_text = rand::thread_rng().gen::<[u8; 32]>().to_vec();
+        let master_key_plain_text = rand::thread_rng().r#gen::<[u8; 32]>().to_vec();
         let master_key = MasterKey::new(&master_key_plain_text);
         for encryption_key in [
             master_key.generate_encryption_key(),
@@ -1142,7 +1142,7 @@ mod tests {
 
     #[test]
     fn test_generate_encryption_key_default_and_v2_types() {
-        let master_key_plain_text = rand::thread_rng().gen::<[u8; 32]>().to_vec();
+        let master_key_plain_text = rand::thread_rng().r#gen::<[u8; 32]>().to_vec();
         let master_key = MasterKey::new(&master_key_plain_text);
 
         let legacy_key = master_key.generate_encryption_key();
@@ -1162,7 +1162,7 @@ mod tests {
 
     #[test]
     fn test_decrypt_encryption_key_rejects_empty_exported_key() {
-        let master_key_plain_text = rand::thread_rng().gen::<[u8; 32]>().to_vec();
+        let master_key_plain_text = rand::thread_rng().r#gen::<[u8; 32]>().to_vec();
         let master_key = MasterKey::new(&master_key_plain_text);
 
         let err = master_key
@@ -1176,7 +1176,7 @@ mod tests {
 
     #[test]
     fn test_decrypt_encryption_key_rejects_invalid_legacy_version() {
-        let master_key_plain_text = rand::thread_rng().gen::<[u8; 32]>().to_vec();
+        let master_key_plain_text = rand::thread_rng().r#gen::<[u8; 32]>().to_vec();
         let master_key = MasterKey::new(&master_key_plain_text);
         let legacy_key = master_key.generate_encryption_key();
         let mut exported = legacy_key.export();
@@ -1194,7 +1194,7 @@ mod tests {
 
     #[test]
     fn test_v2_encryption_header_requires_bound_data_key_id() {
-        let master_key_plain_text = rand::thread_rng().gen::<[u8; 32]>().to_vec();
+        let master_key_plain_text = rand::thread_rng().r#gen::<[u8; 32]>().to_vec();
         let master_key = MasterKey::new(&master_key_plain_text);
         let data_key = master_key.generate_encryption_key_v2();
 
@@ -1211,7 +1211,7 @@ mod tests {
 
     #[test]
     fn test_with_key_id_rejects_out_of_range_ids() {
-        let master_key_plain_text = rand::thread_rng().gen::<[u8; 32]>().to_vec();
+        let master_key_plain_text = rand::thread_rng().r#gen::<[u8; 32]>().to_vec();
         let master_key = MasterKey::new(&master_key_plain_text);
         let data_key = master_key.generate_encryption_key_v2();
 
@@ -1369,7 +1369,7 @@ mod tests {
 
     #[test]
     fn test_encryption_key_manager_uses_meta_data_key_id_for_rewrapped_key() {
-        let original_master_key_plain_text = rand::thread_rng().gen::<[u8; 32]>().to_vec();
+        let original_master_key_plain_text = rand::thread_rng().r#gen::<[u8; 32]>().to_vec();
         let original_master_key = MasterKey::new(&original_master_key_plain_text);
 
         let mut rewrap_config = MasterKeyConfig::default();
@@ -1430,7 +1430,7 @@ mod tests {
 
     #[test]
     fn test_switch_if_header_mismatch_requires_key_manager() {
-        let master_key_plain_text = rand::thread_rng().gen::<[u8; 32]>().to_vec();
+        let master_key_plain_text = rand::thread_rng().r#gen::<[u8; 32]>().to_vec();
         let master_key = MasterKey::new(&master_key_plain_text);
         let encryption_key = master_key
             .generate_encryption_key_v2()
@@ -1445,7 +1445,7 @@ mod tests {
 
     #[test]
     fn test_register_current_key_for_shard_requires_keyspace_id() {
-        let master_key_plain_text = rand::thread_rng().gen::<[u8; 32]>().to_vec();
+        let master_key_plain_text = rand::thread_rng().r#gen::<[u8; 32]>().to_vec();
         let master_key = MasterKey::new(&master_key_plain_text);
         let encryption_key = master_key.generate_encryption_key_v2();
         let mgr = EncryptionKeyManager::new();

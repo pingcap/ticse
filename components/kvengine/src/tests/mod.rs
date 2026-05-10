@@ -1804,7 +1804,7 @@ where
 }
 
 pub(crate) fn generate_encryption_key() -> EncryptionKey {
-    let master_key_plain_text = thread_rng().gen::<[u8; 32]>().to_vec();
+    let master_key_plain_text = thread_rng().r#gen::<[u8; 32]>().to_vec();
     let master_key = MasterKey::new(&master_key_plain_text);
     master_key.generate_encryption_key()
 }

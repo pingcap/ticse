@@ -93,7 +93,7 @@ impl<S: Store> Storage for TikvStorage<S> {
             .await
             .map_err(Error::from)?;
         let kv = kv.map(|(k, v)| (k.into_raw().unwrap(), v));
-        if let Some((ref key, ref value)) = kv.as_ref() {
+        if let Some((key, value)) = kv.as_ref() {
             let read_ts = self.store.get_read_ts();
             let snap_info = self
                 .get_kvengine_snap()

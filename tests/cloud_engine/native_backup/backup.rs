@@ -1,7 +1,6 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    assert_matches::assert_matches,
     iter::FromIterator,
     path::{Path, PathBuf},
     sync::Arc,
@@ -437,7 +436,7 @@ fn test_backup_worker_stop() {
         while let Some(r) = js.join_next().await {
             match r.unwrap().unwrap_err() {
                 BrError::SharedError(e) => {
-                    assert_matches!(e.inner(), BrError::Stopped);
+                    assert!(matches!(e.inner(), BrError::Stopped));
                     shared_stopped = true;
                 }
                 BrError::Stopped => {

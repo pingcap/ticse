@@ -215,12 +215,8 @@ impl std::fmt::Debug for TxnEntry {
 impl TxnEntry {
     pub fn old_value(&mut self) -> &mut OldValue {
         match self {
-            TxnEntry::Prewrite {
-                ref mut old_value, ..
-            } => old_value,
-            TxnEntry::Commit {
-                ref mut old_value, ..
-            } => old_value,
+            TxnEntry::Prewrite { old_value, .. } => old_value,
+            TxnEntry::Commit { old_value, .. } => old_value,
         }
     }
 

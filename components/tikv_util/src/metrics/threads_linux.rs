@@ -1,7 +1,7 @@
 // Copyright 2017 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    io::{Error, ErrorKind, Result},
+    io::{Error, Result},
     sync::Mutex,
     time::Duration,
 };
@@ -247,33 +247,33 @@ impl Collector for ThreadsCollector {
                     .set(blkio_delay);
 
                 // Scheduler statistics: runtime, run delay, timeslices.
-                if let Ok(task) = Task::new(self.pid, tid) {
-                    if let Ok(schedstat) = task.schedstat() {
-                        let exec_seconds = schedstat.sum_exec_runtime as f64 / 1e9;
-                        let run_delay_seconds = schedstat.run_delay as f64 / 1e9;
+                if let Ok(task) = Task::new(self.pid, tid)
+                    && let Ok(schedstat) = task.schedstat()
+                {
+                    let exec_seconds = schedstat.sum_exec_runtime as f64 / 1e9;
+                    let run_delay_seconds = schedstat.run_delay as f64 / 1e9;
 
-                        let sched_runtime = metrics
-                            .sched_runtime_totals
-                            .get_metric_with_label_values(&[&name, &format!("{}", tid)])
-                            .unwrap();
-                        sched_runtime.set(exec_seconds);
+                    let sched_runtime = metrics
+                        .sched_runtime_totals
+                        .get_metric_with_label_values(&[&name, &format!("{}", tid)])
+                        .unwrap();
+                    sched_runtime.set(exec_seconds);
 
-                        metrics
-                            .cpu_detail_totals
-                            .get_metric_with_label_values(&[
-                                &name,
-                                &format!("{}", tid),
-                                "run_queue_wait",
-                            ])
-                            .unwrap()
-                            .set(run_delay_seconds);
+                    metrics
+                        .cpu_detail_totals
+                        .get_metric_with_label_values(&[
+                            &name,
+                            &format!("{}", tid),
+                            "run_queue_wait",
+                        ])
+                        .unwrap()
+                        .set(run_delay_seconds);
 
-                        let sched_timeslices = metrics
-                            .sched_timeslices
-                            .get_metric_with_label_values(&[&name, &format!("{}", tid)])
-                            .unwrap();
-                        sched_timeslices.set(schedstat.pcount as i64);
-                    }
+                    let sched_timeslices = metrics
+                        .sched_timeslices
+                        .get_metric_with_label_values(&[&name, &format!("{}", tid)])
+                        .unwrap();
+                    sched_timeslices.set(schedstat.pcount as i64);
                 }
 
                 if let Ok(status) = pid::status_task(self.pid, tid) {
@@ -358,7 +358,7 @@ fn state_to_str(state: &pid::State) -> &str {
 }
 
 fn to_io_err(s: String) -> Error {
-    Error::new(ErrorKind::Other, s)
+    Error::other(s)
 }
 
 #[inline]
@@ -672,36 +672,36 @@ mod tests {
         let pid = thread::process_id();
         let tids: Vec<_> = thread::thread_ids(pid).unwrap();
         for tid in tids {
-            if let Ok(stat) = thread::full_thread_stat(pid, tid) {
-                if stat.command.starts_with(s1) {
-                    rx1.recv().unwrap();
-                    thread_info.record();
-                    {
-                        let write_io = thread_info
-                            .metrics_total
-                            .write_ios
-                            .entry(tid)
-                            .or_insert(0.0);
-                        assert_eq!(*write_io as u64, page_size);
-                    }
-
-                    tx.send(()).unwrap();
-
-                    rx1.recv().unwrap();
-                    thread_info.record();
-                    {
-                        let write_io = thread_info
-                            .metrics_total
-                            .write_ios
-                            .entry(tid)
-                            .or_insert(0.0);
-                        assert_eq!(*write_io as u64, page_size * 2);
-                    }
-
-                    tx.send(()).unwrap();
-                    rx1.recv().unwrap();
-                    return;
+            if let Ok(stat) = thread::full_thread_stat(pid, tid)
+                && stat.command.starts_with(s1)
+            {
+                rx1.recv().unwrap();
+                thread_info.record();
+                {
+                    let write_io = thread_info
+                        .metrics_total
+                        .write_ios
+                        .entry(tid)
+                        .or_insert(0.0);
+                    assert_eq!(*write_io as u64, page_size);
                 }
+
+                tx.send(()).unwrap();
+
+                rx1.recv().unwrap();
+                thread_info.record();
+                {
+                    let write_io = thread_info
+                        .metrics_total
+                        .write_ios
+                        .entry(tid)
+                        .or_insert(0.0);
+                    assert_eq!(*write_io as u64, page_size * 2);
+                }
+
+                tx.send(()).unwrap();
+                rx1.recv().unwrap();
+                return;
             }
         }
         panic!();
@@ -746,21 +746,21 @@ mod tests {
         let pid = thread::process_id();
         let tids: Vec<_> = thread::thread_ids(pid).unwrap();
         for tid in tids {
-            if let Ok(stat) = thread::full_thread_stat(pid, tid) {
-                if stat.command.starts_with(tn) {
-                    rx.recv().unwrap();
-                    thread_info.record();
+            if let Ok(stat) = thread::full_thread_stat(pid, tid)
+                && stat.command.starts_with(tn)
+            {
+                rx.recv().unwrap();
+                thread_info.record();
 
-                    let mut cpu_usages = thread_info.get_cpu_usages();
-                    let cpu_usage = cpu_usages.entry(stat.command).or_insert(0);
-                    assert!(*cpu_usage < 110); // Consider the error of statistics
-                    if *cpu_usage < 50 {
-                        panic!("the load must be heavy than 0.5, but got {}", *cpu_usage);
-                    }
-
-                    tx.send(()).unwrap();
-                    return;
+                let mut cpu_usages = thread_info.get_cpu_usages();
+                let cpu_usage = cpu_usages.entry(stat.command).or_insert(0);
+                assert!(*cpu_usage < 110); // Consider the error of statistics
+                if *cpu_usage < 50 {
+                    panic!("the load must be heavy than 0.5, but got {}", *cpu_usage);
                 }
+
+                tx.send(()).unwrap();
+                return;
             }
         }
         panic!();

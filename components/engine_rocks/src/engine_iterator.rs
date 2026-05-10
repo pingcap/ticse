@@ -44,6 +44,7 @@ impl RocksEngineIterator {
         self.0.prev().map_err(r2e)
     }
 
+    #[allow(clippy::should_implement_trait)]
     pub fn next(&mut self) -> Result<bool> {
         #[cfg(not(feature = "nortcheck"))]
         if !self.valid()? {

@@ -231,8 +231,8 @@ impl PeerInbox {
         if let Some(min_index) = statistics
             .iter()
             .enumerate()
-            .filter(|(_, &stat)| stat.elapsed < elapsed)
-            .min_by_key(|&(_, &val)| val.elapsed)
+            .filter(|(_, stat)| stat.elapsed < elapsed)
+            .min_by_key(|(_, val)| val.elapsed)
             .map(|(i, _)| i)
         {
             let stat = &mut statistics[min_index];

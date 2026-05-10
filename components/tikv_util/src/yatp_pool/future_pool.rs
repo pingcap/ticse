@@ -95,11 +95,12 @@ impl FuturePool {
     /// Spawns a future in the pool and returns a handle to the result of the
     /// future.
     ///
-    /// The future will not be executed if the handle is not polled.
+    /// The future will be executed immediately, and the handle can be polled to
+    /// get the result.
     pub fn spawn_handle<F>(
         &self,
         future: F,
-    ) -> Result<impl Future<Output = Result<F::Output, Canceled>>, Full>
+    ) -> Result<impl Future<Output = Result<F::Output, Canceled>> + use<F>, Full>
     where
         F: Future + Send + 'static,
         F::Output: Send,
@@ -190,7 +191,7 @@ impl PoolInner {
     fn spawn_handle<F>(
         &self,
         future: F,
-    ) -> Result<impl Future<Output = Result<F::Output, Canceled>>, Full>
+    ) -> Result<impl Future<Output = Result<F::Output, Canceled>> + use<F>, Full>
     where
         F: Future + Send + 'static,
         F::Output: Send,
@@ -428,14 +429,16 @@ mod tests {
     }
 
     fn spawn_long_time_future(
-        pool: &FuturePool,
+        pool: FuturePool,
         id: u64,
         future_duration_ms: u64,
     ) -> Result<impl Future<Output = Result<u64, Canceled>>, Full> {
-        pool.spawn_handle(async move {
+        let (tx, rx) = oneshot::channel();
+        pool.spawn(async move {
             thread::sleep(Duration::from_millis(future_duration_ms));
-            id
-        })
+            let _ = tx.send(id);
+        })?;
+        Ok(rx)
     }
 
     fn wait_on_new_thread<F>(sender: mpsc::Sender<F::Output>, future: F)
@@ -461,44 +464,44 @@ mod tests {
 
         wait_on_new_thread(
             tx.clone(),
-            spawn_long_time_future(&read_pool, 0, 5).unwrap(),
+            spawn_long_time_future(read_pool.clone(), 0, 5).unwrap(),
         );
         // not full
         assert_eq!(rx.recv().unwrap(), Ok(0));
 
         wait_on_new_thread(
             tx.clone(),
-            spawn_long_time_future(&read_pool, 1, 100).unwrap(),
+            spawn_long_time_future(read_pool.clone(), 1, 100).unwrap(),
         );
         wait_on_new_thread(
             tx.clone(),
-            spawn_long_time_future(&read_pool, 2, 200).unwrap(),
+            spawn_long_time_future(read_pool.clone(), 2, 200).unwrap(),
         );
         wait_on_new_thread(
             tx.clone(),
-            spawn_long_time_future(&read_pool, 3, 300).unwrap(),
+            spawn_long_time_future(read_pool.clone(), 3, 300).unwrap(),
         );
         wait_on_new_thread(
             tx.clone(),
-            spawn_long_time_future(&read_pool, 4, 400).unwrap(),
+            spawn_long_time_future(read_pool.clone(), 4, 400).unwrap(),
         );
         // no available results (running = 4)
         rx.recv_timeout(Duration::from_millis(50)).unwrap_err();
 
         // full
-        assert!(spawn_long_time_future(&read_pool, 5, 100).is_err());
+        assert!(spawn_long_time_future(read_pool.clone(), 5, 100).is_err());
 
         // full
-        assert!(spawn_long_time_future(&read_pool, 6, 100).is_err());
+        assert!(spawn_long_time_future(read_pool.clone(), 6, 100).is_err());
 
         // wait a future completes (running = 3)
         assert_eq!(rx.recv().unwrap(), Ok(1));
 
         // add new (running = 4)
-        wait_on_new_thread(tx, spawn_long_time_future(&read_pool, 7, 5).unwrap());
+        wait_on_new_thread(tx, spawn_long_time_future(read_pool.clone(), 7, 5).unwrap());
 
         // full
-        assert!(spawn_long_time_future(&read_pool, 8, 100).is_err());
+        assert!(spawn_long_time_future(read_pool.clone(), 8, 100).is_err());
 
         rx.recv().unwrap().unwrap();
         rx.recv().unwrap().unwrap();

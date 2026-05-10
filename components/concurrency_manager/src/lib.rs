@@ -102,6 +102,7 @@ impl TsoProvider for PdClientTsoProviderWrapper {
 
 // Extension trait to convert Arc<dyn PdClient> to Arc<dyn TsoProvider>
 pub trait PdClientToTsoProvider {
+    #[allow(clippy::wrong_self_convention)]
     fn as_tso_provider(self) -> Arc<dyn TsoProvider>;
 }
 

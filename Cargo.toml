@@ -8,7 +8,7 @@ keywords = ["KV", "distributed-systems", "raft"]
 homepage = "https://tikv.org"
 repository = "https://github.com/tidbcloud/cloud-storage-engine/"
 readme = "README.md"
-edition = "2018"
+edition = "2024"
 publish = false
 
 [features]

@@ -23,7 +23,7 @@ pub(crate) unsafe fn lz4_compress_checked(
     dst: *mut libc::c_char,
     dst_capacity: i32,
 ) -> Result<usize> {
-    let size = lz4::liblz4::LZ4_compress_default(src, dst, src_len, dst_capacity);
+    let size = unsafe { lz4::liblz4::LZ4_compress_default(src, dst, src_len, dst_capacity) };
     if size <= 0 {
         return Err(Error::Lz4CompressionFailed {
             input_size: src_len as usize,
@@ -76,10 +76,10 @@ pub(crate) unsafe fn zstd_compress_checked(
     dst_capacity: usize,
     compression_lvl: libc::c_int,
 ) -> Result<usize> {
-    let size = zstd_sys::ZSTD_compress(dst, dst_capacity, src, src_len, compression_lvl);
-    if zstd_sys::ZSTD_isError(size) != 0u32 {
-        let err_name_ptr = zstd_sys::ZSTD_getErrorName(size);
-        let reason = std::ffi::CStr::from_ptr(err_name_ptr)
+    let size = unsafe { zstd_sys::ZSTD_compress(dst, dst_capacity, src, src_len, compression_lvl) };
+    if unsafe { zstd_sys::ZSTD_isError(size) } != 0u32 {
+        let err_name_ptr = unsafe { zstd_sys::ZSTD_getErrorName(size) };
+        let reason = unsafe { std::ffi::CStr::from_ptr(err_name_ptr) }
             .to_string_lossy()
             .into_owned();
         return Err(Error::ZstdCompressionFailed {

@@ -296,6 +296,7 @@ impl RegionIterator {
         self.iter.prev().map_err(Error::from)
     }
 
+    #[allow(clippy::should_implement_trait)]
     pub fn next(&mut self) -> Result<bool> {
         self.iter.next().map_err(Error::from)
     }

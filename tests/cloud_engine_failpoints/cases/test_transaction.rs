@@ -1,7 +1,5 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::assert_matches::assert_matches;
-
 use cloud_server::ASYNC_WRITE_CALLBACK_DROPPED_ERR_MSG;
 use kvproto::kvrpcpb::Op;
 use test_cloud_server::{
@@ -36,14 +34,16 @@ fn test_undetermined_write_err() {
             start_ts,
         )
         .unwrap_err();
-    assert_matches!(err, ClientError::RegionError(ref region_err) if {
-        assert!(region_err.has_undetermined_result());
-        assert_eq!(
-            region_err.get_undetermined_result().get_message(),
-            ASYNC_WRITE_CALLBACK_DROPPED_ERR_MSG,
-        );
-        true
-    });
+    match err {
+        ClientError::RegionError(ref region_err) => {
+            assert!(region_err.has_undetermined_result());
+            assert_eq!(
+                region_err.get_undetermined_result().get_message(),
+                ASYNC_WRITE_CALLBACK_DROPPED_ERR_MSG,
+            );
+        }
+        _ => panic!("unexpected error {:?}", err),
+    }
     fail::remove("applied_cb_return_undetermined_err");
 }
 

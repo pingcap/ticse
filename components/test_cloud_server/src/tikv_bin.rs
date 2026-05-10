@@ -127,7 +127,7 @@ impl TikvServers {
     pub fn random_restart_node(&self, rng: &mut ThreadRng) -> std::result::Result<u16, ExitStatus> {
         let node_id = *self.get_all_nodes().choose(rng).unwrap();
         let stop_sec = rng.gen_range(0..3);
-        let force = rng.gen();
+        let force = rng.r#gen();
 
         let exit_status = self.stop_node(node_id, force);
         // The exit status of force kill must be 9.

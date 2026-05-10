@@ -234,7 +234,7 @@ impl ReadPoolHandle {
         f: F,
         priority: CommandPri,
         task_id: u64,
-    ) -> impl Future<Output = Result<T, ReadPoolError>>
+    ) -> impl Future<Output = Result<T, ReadPoolError>> + use<F, T>
     where
         F: Future<Output = T> + Send + 'static,
         T: Send + 'static,

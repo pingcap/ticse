@@ -226,7 +226,7 @@ impl RpcClient {
                     return Ok(rpc_client);
                 }
                 Err(e) => {
-                    if i as usize % cfg.retry_log_every == 0 {
+                    if (i as usize).is_multiple_of(cfg.retry_log_every) {
                         warn!("validate PD endpoints failed"; "err" => ?e);
                     }
                     let _ = GLOBAL_TIMER_HANDLE
@@ -1567,13 +1567,13 @@ impl PdClient for RpcClient {
             keyspace_client.get_all_keyspaces_opt(&req, option)
         })?;
         check_resp_header(resp.get_header())?;
-        if let Some(keyspace_meta) = resp.get_keyspaces().first() {
-            if let Some(encryption_cfg) = keyspace_meta.get_config().get("encryption") {
-                let cfg: KeyspaceEncryptionConfig =
-                    serde_json::from_str(encryption_cfg).unwrap_or_default();
-                info!("got keyspace {} encryption config {:?}", keyspace_id, cfg);
-                return Ok(cfg);
-            }
+        if let Some(keyspace_meta) = resp.get_keyspaces().first()
+            && let Some(encryption_cfg) = keyspace_meta.get_config().get("encryption")
+        {
+            let cfg: KeyspaceEncryptionConfig =
+                serde_json::from_str(encryption_cfg).unwrap_or_default();
+            info!("got keyspace {} encryption config {:?}", keyspace_id, cfg);
+            return Ok(cfg);
         }
         Ok(KeyspaceEncryptionConfig::default())
     }

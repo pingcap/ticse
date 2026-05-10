@@ -1876,13 +1876,13 @@ impl ColumnarRowTableReader {
             Datum::I64(v) => {
                 col_buf.push_value(&v.to_le_bytes());
             }
-            Datum::Dur(ref d) => {
+            Datum::Dur(d) => {
                 col_buf.push_value(&d.to_nanos().to_le_bytes());
             }
             Datum::U64(v) => {
                 col_buf.push_value(&v.to_le_bytes());
             }
-            Datum::Bytes(ref bs) => {
+            Datum::Bytes(bs) => {
                 col_buf.push_value(bs);
             }
             Datum::Null => {
@@ -1891,15 +1891,15 @@ impl ColumnarRowTableReader {
             Datum::F64(v) => {
                 col_buf.push_value(&v.to_le_bytes());
             }
-            Datum::Dec(ref d) => {
+            Datum::Dec(d) => {
                 col_buf.push_value(&decode_decimal_as_int(col_info, d));
             }
-            Datum::VectorFloat32(ref v) => {
+            Datum::VectorFloat32(v) => {
                 let mut buf = vec![];
                 buf.write_vector_float32(v.as_ref()).unwrap();
                 col_buf.push_value(&buf);
             }
-            Datum::Json(ref j) => {
+            Datum::Json(j) => {
                 let mut buf = vec![];
                 buf.write_json(j.as_ref()).unwrap();
                 col_buf.push_value(&buf);

@@ -23,18 +23,18 @@ impl<T: Clone> Clone for Entry<T> {
     }
 }
 
-pub trait ClonableObserver: 'static + Send {
+pub trait ClonableObserver: 'static + Send + Sync {
     type Ob: ?Sized + Send;
     fn inner(&self) -> &Self::Ob;
     fn inner_mut(&mut self) -> &mut Self::Ob;
-    fn box_clone(&self) -> Box<dyn ClonableObserver<Ob = Self::Ob> + Send>;
+    fn box_clone(&self) -> Box<dyn ClonableObserver<Ob = Self::Ob> + Send + Sync>;
 }
 
 macro_rules! impl_box_observer {
     ($name:ident, $ob:ident, $wrapper:ident) => {
-        pub struct $name(Box<dyn ClonableObserver<Ob = dyn $ob> + Send>);
+        pub struct $name(Box<dyn ClonableObserver<Ob = dyn $ob> + Send + Sync>);
         impl $name {
-            pub fn new<T: 'static + $ob + Clone>(observer: T) -> $name {
+            pub fn new<T: 'static + $ob + Clone + Sync>(observer: T) -> $name {
                 $name(Box::new($wrapper { inner: observer }))
             }
         }
@@ -44,9 +44,9 @@ macro_rules! impl_box_observer {
             }
         }
         impl Deref for $name {
-            type Target = Box<dyn ClonableObserver<Ob = dyn $ob> + Send>;
+            type Target = Box<dyn ClonableObserver<Ob = dyn $ob> + Send + Sync>;
 
-            fn deref(&self) -> &Box<dyn ClonableObserver<Ob = dyn $ob> + Send> {
+            fn deref(&self) -> &Box<dyn ClonableObserver<Ob = dyn $ob> + Send + Sync> {
                 &self.0
             }
         }
@@ -54,7 +54,7 @@ macro_rules! impl_box_observer {
         struct $wrapper<T: $ob + Clone> {
             inner: T,
         }
-        impl<T: 'static + $ob + Clone> ClonableObserver for $wrapper<T> {
+        impl<T: 'static + $ob + Clone + Sync> ClonableObserver for $wrapper<T> {
             type Ob = dyn $ob;
             fn inner(&self) -> &Self::Ob {
                 &self.inner as _
@@ -64,7 +64,7 @@ macro_rules! impl_box_observer {
                 &mut self.inner as _
             }
 
-            fn box_clone(&self) -> Box<dyn ClonableObserver<Ob = Self::Ob> + Send> {
+            fn box_clone(&self) -> Box<dyn ClonableObserver<Ob = Self::Ob> + Send + Sync> {
                 Box::new($wrapper {
                     inner: self.inner.clone(),
                 })

@@ -64,11 +64,11 @@ pub fn has_consistent_tracked_fts_indexes(
     let max_table_id = std::cmp::min(max_source_table_id, max_target_table_id);
     source_indexes
         .iter()
-        .filter(|(&table_id, _)| table_id >= min_table_id && table_id <= max_table_id)
+        .filter(|&(&table_id, _)| table_id >= min_table_id && table_id <= max_table_id)
         .all(|(table_id, source_indexes)| target_indexes.get(table_id) == Some(source_indexes))
         && target_indexes
             .iter()
-            .filter(|(&table_id, _)| table_id >= min_table_id && table_id <= max_table_id)
+            .filter(|&(&table_id, _)| table_id >= min_table_id && table_id <= max_table_id)
             .all(|(table_id, target_indexes)| source_indexes.get(table_id) == Some(target_indexes))
 }
 
