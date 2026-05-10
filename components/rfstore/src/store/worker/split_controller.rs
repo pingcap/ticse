@@ -126,7 +126,7 @@ where
         let key_ranges = key_ranges_getter(&mut key_ranges_providers[i]);
         if !key_ranges.is_empty() {
             let j = rng.gen_range(0..key_ranges.len());
-            sampled_key_ranges.push(key_ranges.remove(j)); // Sampling without replacement
+            sampled_key_ranges.push(key_ranges.swap_remove(j)); // Sampling without replacement
             // After removal, remove empty providers and recompute prefix sums
             // to keep selection probabilities correct and avoid wasting iterations
             // on empty providers.
