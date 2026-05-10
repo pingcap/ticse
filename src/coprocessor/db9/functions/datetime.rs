@@ -371,6 +371,14 @@ pub(in super::super) fn eval_to_timestamp_function(
     }
 
     let seconds = epoch_seconds.floor();
+    const I64_MIN_AS_F64: f64 = -9_223_372_036_854_775_808.0;
+    const I64_MAX_EXCLUSIVE_AS_F64: f64 = 9_223_372_036_854_775_808.0;
+    if !(I64_MIN_AS_F64..I64_MAX_EXCLUSIVE_AS_F64).contains(&seconds) {
+        return Err(Error::Other(format!(
+            "DB9 function '{}' timestamp out of range",
+            function_name
+        )));
+    }
     let nanos = ((epoch_seconds - seconds) * 1_000_000_000.0).trunc() as u32;
     let dt = Utc
         .timestamp_opt(seconds as i64, nanos)

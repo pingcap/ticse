@@ -316,6 +316,8 @@ fn parse_regexp_pattern_flags(
     function_name: &str,
     reject_global: bool,
 ) -> Result<RegexpFlags> {
+    // PostgreSQL defaults to the non-newline-sensitive "s" mode, so dot
+    // matches newline unless the caller explicitly asks for n/p behavior.
     let mut parsed = RegexpFlags {
         dot_matches_new_line: true,
         ..RegexpFlags::default()
@@ -363,8 +365,11 @@ fn build_pg_regex_pattern(pattern: &str, flags: RegexpFlags) -> Result<String> {
     })
 }
 
-fn expand_pg_regexp_replacement(replacement: &str, captures: &fancy_regex::Captures<'_>) -> String {
-    let mut expanded = String::with_capacity(replacement.len());
+fn expand_pg_regexp_replacement(
+    out: &mut String,
+    replacement: &str,
+    captures: &fancy_regex::Captures<'_>,
+) -> Result<()> {
     let mut chars = replacement.chars().peekable();
 
     while let Some(ch) = chars.next() {
@@ -372,27 +377,26 @@ fn expand_pg_regexp_replacement(replacement: &str, captures: &fancy_regex::Captu
             '\\' => match chars.next() {
                 Some('&') => {
                     if let Some(matched) = captures.get(0) {
-                        expanded.push_str(matched.as_str());
+                        append_checked(out, matched.as_str())?;
                     }
                 }
                 Some('0') => {
-                    expanded.push('\\');
-                    expanded.push('0');
+                    append_checked(out, "\\0")?;
                 }
                 Some(digit @ '1'..='9') => {
                     if let Some(group) = captures.get(digit.to_digit(10).unwrap() as usize) {
-                        expanded.push_str(group.as_str());
+                        append_checked(out, group.as_str())?;
                     }
                 }
-                Some('\\') => expanded.push('\\'),
-                Some(other) => expanded.push(other),
-                None => expanded.push('\\'),
+                Some('\\') => append_checked(out, "\\")?,
+                Some(other) => push_char_checked(out, other)?,
+                None => append_checked(out, "\\")?,
             },
-            other => expanded.push(other),
+            other => push_char_checked(out, other)?,
         }
     }
 
-    expanded
+    Ok(())
 }
 
 fn apply_pg_regexp_replace(
@@ -409,10 +413,7 @@ fn apply_pg_regexp_replace(
             if let Some(matched) = captures.get(0) {
                 let mut out = String::new();
                 append_checked(&mut out, &source[..matched.start()])?;
-                append_checked(
-                    &mut out,
-                    &expand_pg_regexp_replacement(replacement, &captures),
-                )?;
+                expand_pg_regexp_replacement(&mut out, replacement, &captures)?;
                 append_checked(&mut out, &source[matched.end()..])?;
                 return Ok(out);
             }
@@ -429,10 +430,7 @@ fn apply_pg_regexp_replace(
             continue;
         };
         append_checked(&mut out, &source[last_end..matched.start()])?;
-        append_checked(
-            &mut out,
-            &expand_pg_regexp_replacement(replacement, &captures),
-        )?;
+        expand_pg_regexp_replacement(&mut out, replacement, &captures)?;
         last_end = matched.end();
     }
     append_checked(&mut out, &source[last_end..])?;
@@ -797,6 +795,21 @@ mod tests {
                 StoredValue::Text(source),
                 StoredValue::Text("^z".to_owned()),
                 StoredValue::Text("x".to_owned()),
+            ],
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("requested length too large"));
+    }
+
+    #[test]
+    fn regexp_replace_checks_output_size_during_replacement_expansion() {
+        let source = "a".repeat(MAX_STRING_OUTPUT_BYTES / 2 + 1);
+        let err = eval_regexp_replace_function(
+            "regexp_replace",
+            vec![
+                StoredValue::Text(source),
+                StoredValue::Text("(a+)".to_owned()),
+                StoredValue::Text("\\1\\1".to_owned()),
             ],
         )
         .unwrap_err();

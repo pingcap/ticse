@@ -124,11 +124,17 @@ fn render_json_text_pg_array_inner(values: &[StoredValue], depth: usize) -> Resu
         return Err(json_recursion_depth_error());
     }
 
-    let rendered: Vec<String> = values
-        .iter()
-        .map(|value| render_json_text_pg_from_stored_value_inner(value, depth + 1))
-        .collect::<Result<Vec<_>>>()?;
-    Ok(format!("[{}]", rendered.join(", ")))
+    let mut out = String::new();
+    push_char_checked(&mut out, '[')?;
+    for (index, value) in values.iter().enumerate() {
+        if index > 0 {
+            push_str_checked(&mut out, ", ")?;
+        }
+        let rendered = render_json_text_pg_from_stored_value_inner(value, depth + 1)?;
+        push_str_checked(&mut out, &rendered)?;
+    }
+    push_char_checked(&mut out, ']')?;
+    Ok(out)
 }
 
 fn render_jsonb_text_pg_from_stored_value(value: &StoredValue) -> Result<String> {
@@ -2385,6 +2391,20 @@ mod tests {
             .unwrap_err();
             assert!(err.to_string().contains("requested length too large"));
         }
+    }
+
+    #[test]
+    fn json_build_array_rejects_outputs_above_scalar_limit() {
+        let err = eval_json_build_array_function(
+            "json_build_array",
+            vec![
+                StoredValue::Text("a".repeat(MAX_STRING_OUTPUT_BYTES / 2 + 1)),
+                StoredValue::Text("b".repeat(MAX_STRING_OUTPUT_BYTES / 2 + 1)),
+            ],
+            false,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("requested length too large"));
     }
 
     #[test]

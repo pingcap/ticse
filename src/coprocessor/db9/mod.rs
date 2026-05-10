@@ -7481,6 +7481,12 @@ fn datetime_functions_evaluate_timestamp_inputs() {
             .to_string()
             .contains("timestamp cannot be NaN")
     );
+    assert!(
+        eval_to_timestamp_function("to_timestamp", vec![StoredValue::Float64(1.0e20)])
+            .unwrap_err()
+            .to_string()
+            .contains("timestamp out of range")
+    );
     assert_eq!(
         eval_make_interval_function(
             "make_interval",
