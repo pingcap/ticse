@@ -458,7 +458,6 @@ fn test_local_gc() {
 
         let meta_path_1 = get_local_dir(&meta_paths, 1);
         let meta_file_path_1 = table_meta_file_local_path(1, file_type, meta_path_1);
-        let table_meta_off_1 = files.iter().find(|(file_id, ..)| *file_id == 1).unwrap().2;
         let ia1 = IaFile::open_in_path(1, &fm, meta_path_1, mgr.clone()).unwrap();
         let data1_5_10 = ia1.multi_read_async(5, 10).await.unwrap();
         assert_eq!(ia1.multi_read_async(5, 10).await.unwrap(), data1_5_10);
@@ -490,40 +489,19 @@ fn test_local_gc() {
             assert!(meta_file_path_1.exists());
         }
 
-        // Live metas are also allowed to expire. A later live access should be
-        // able to load the meta from DFS again.
+        // Live metas stay protected even if the live lifetime is zero.
         {
             let config = IaGcConfig {
                 live_meta_lifetime: ReadableDuration::ZERO,
                 ..Default::default()
             };
             let mut gc_runner = IaGcRunner::new(config, mgr.clone(), Arc::new(meta_paths.clone()));
-            assert_eq!(gc_runner.meta_file_gc(file_1_live).unwrap(), 1);
-            assert!(!meta_file_path_1.exists());
+            assert_eq!(gc_runner.meta_file_gc(file_1_live).unwrap(), 0);
+            assert!(meta_file_path_1.exists());
 
             // Opened IA files are not affected.
             assert_eq!(ia1.multi_read_async(5, 10).await.unwrap(), data1_5_10);
             assert_eq!(ia2.multi_read_async(100, 64).await.unwrap(), data2_100_64);
-
-            let table_meta_data = IaFile::prepare_table_meta(
-                1,
-                file_type,
-                table_meta_off_1,
-                meta_path_1,
-                &dfs_opts,
-                &mgr,
-                None,
-            )
-            .await
-            .unwrap();
-            assert!(!table_meta_data.is_empty());
-            assert!(meta_file_path_1.exists());
-
-            let ia1_reopen = IaFile::open_in_path(1, &fm, meta_path_1, mgr.clone()).unwrap();
-            assert_eq!(
-                ia1_reopen.multi_read_async(5, 10).await.unwrap(),
-                data1_5_10
-            );
         }
 
         // No segment is GCed.

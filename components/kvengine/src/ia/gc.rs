@@ -184,9 +184,11 @@ impl IaGcRunner {
             return Ok(false);
         };
         let lifetime = match state_of(file_id) {
-            IaFileGcState::Live => self.config.live_meta_lifetime.0,
+            // Live table meta is still part of the active read path. Keep it
+            // out of GC until that path can recreate a missing local meta file
+            // transparently.
+            IaFileGcState::Live | IaFileGcState::Protected => return Ok(false),
             IaFileGcState::NotLive => self.config.not_live_meta_lifetime.0,
-            IaFileGcState::Protected => return Ok(false),
         };
         let metadata = try_exists!(entry.metadata()).ctx("gc.metadata")?;
         let modified_dur = metadata
