@@ -900,6 +900,8 @@ pub(in super::super) fn eval_overlay_function(
         Some(_) => return Ok(StoredValue::Null),
         None => None,
     };
+    // PostgreSQL reports "negative substring length" for non-positive start
+    // positions here instead of clamping them to one.
     if start <= 0 {
         return Err(Error::Other(
             "negative substring length not allowed".to_owned(),
@@ -933,6 +935,8 @@ pub(in super::super) fn eval_overlay_function(
 }
 
 fn overlay_bytes(base: Vec<u8>, placing: &[u8], start: i64, count: Option<i64>) -> Result<Vec<u8>> {
+    // PostgreSQL reports "negative substring length" for non-positive start
+    // positions here instead of clamping them to one.
     if start <= 0 {
         return Err(Error::Other(
             "negative substring length not allowed".to_owned(),

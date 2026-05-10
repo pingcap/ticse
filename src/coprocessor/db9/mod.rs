@@ -5694,6 +5694,19 @@ fn json_internal_operators_match_pg_text_outputs() {
         .unwrap(),
         StoredValue::Jsonb("[1, 3]".to_owned())
     );
+    assert!(
+        eval_json_access_function(
+            "__db9_json_hash_minus",
+            vec![
+                StoredValue::Json(r#"{"a":1,"b":2}"#.to_owned()),
+                StoredValue::Text("{a}".to_owned()),
+            ],
+            InternalJsonAccessOp::HashMinus,
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("requires jsonb input for #-")
+    );
     assert_eq!(
         eval_json_access_function(
             "__db9_json_hash_minus",

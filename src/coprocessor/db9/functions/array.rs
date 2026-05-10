@@ -818,6 +818,8 @@ pub(in super::super) fn eval_string_to_array_function(
                 }
             })
             .collect(),
+        // PostgreSQL treats an empty delimiter as "do not split"; only a NULL
+        // delimiter splits the string into characters.
         Some(delimiter) if delimiter.is_empty() => {
             if null_text
                 .as_ref()

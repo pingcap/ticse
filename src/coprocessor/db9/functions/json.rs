@@ -867,12 +867,18 @@ pub(in super::super) fn eval_json_access_function(
             )));
         }
     };
+    if !jsonb_input && matches!(operator, InternalJsonAccessOp::HashMinus) {
+        return Err(Error::Other(format!(
+            "DB9 function '{}' requires jsonb input for #-",
+            function_name
+        )));
+    }
 
     if jsonb_input {
         return eval_jsonb_access_raw_function(function_name, &json_str, right, operator);
     }
 
-    let mut json_value: serde_json::Value = serde_json::from_str(&json_str).map_err(|err| {
+    let json_value: serde_json::Value = serde_json::from_str(&json_str).map_err(|err| {
         Error::Other(format!(
             "DB9 function '{}' received invalid JSON input: {err}",
             function_name
@@ -897,10 +903,7 @@ pub(in super::super) fn eval_json_access_function(
                         None => StoredValue::Null,
                     })
                 }
-                InternalJsonAccessOp::HashMinus => {
-                    json_delete_path(&mut json_value, &path);
-                    Ok(StoredValue::Jsonb(json_value.to_string()))
-                }
+                InternalJsonAccessOp::HashMinus => unreachable!("json #- is rejected above"),
                 _ => unreachable!(),
             }
         }
