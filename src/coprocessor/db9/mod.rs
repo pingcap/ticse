@@ -7278,6 +7278,45 @@ fn datetime_functions_evaluate_timestamp_inputs() {
         ],
     )
     .unwrap_err();
+    assert!(
+        eval_make_time_function(
+            "make_time",
+            vec![
+                StoredValue::Int32(25),
+                StoredValue::Int32(0),
+                StoredValue::Float64(0.0),
+            ],
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("field value out of range")
+    );
+    assert!(
+        eval_make_time_function(
+            "make_time",
+            vec![
+                StoredValue::Int32(0),
+                StoredValue::Int32(0),
+                StoredValue::Float64(-1.0),
+            ],
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("field value out of range")
+    );
+    assert!(
+        eval_make_time_function(
+            "make_time",
+            vec![
+                StoredValue::Int32(0),
+                StoredValue::Int32(0),
+                StoredValue::Float64(f64::NAN),
+            ],
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("field value out of range")
+    );
     let expected_timestamp = chrono::NaiveDate::from_ymd_opt(2024, 1, 2)
         .unwrap()
         .and_hms_micro_opt(8, 15, 23, 500_000)
@@ -7347,6 +7386,22 @@ fn datetime_functions_evaluate_timestamp_inputs() {
         ],
     )
     .unwrap_err();
+    assert!(
+        eval_make_timestamp_function(
+            "make_timestamp",
+            vec![
+                StoredValue::Int32(2024),
+                StoredValue::Int32(1),
+                StoredValue::Int32(1),
+                StoredValue::Int32(0),
+                StoredValue::Int32(0),
+                StoredValue::Float64(f64::NAN),
+            ],
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("field value out of range")
+    );
     eval_make_timestamp_function(
         "make_timestamp",
         vec![
@@ -11238,6 +11293,10 @@ fn time_fields_to_micros(
     minute: i32,
     second: f64,
 ) -> Result<i64> {
+    // Matches PostgreSQL make_time/make_timestamp overflow checks: boundary
+    // values such as 24:00:00 and rounded 60 seconds are accepted only when the
+    // total is within one day; arbitrary negative or overflowed fields are not
+    // normalized.
     if !(0..=24).contains(&hour) || !(0..60).contains(&minute) {
         return Err(Error::Other(format!(
             "DB9 function '{}' {} field value out of range",

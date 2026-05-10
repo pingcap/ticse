@@ -40,7 +40,7 @@ fn array_values_equal_inner(
             (StoredValue::Array(left), StoredValue::Array(right)) => {
                 array_values_equal_inner(left, right, depth + 1)?
             }
-            _ => matches!(values_equal(left, right)?, Some(true)),
+            _ => array_element_matches(left, right)?,
         };
         if !equal {
             return Ok(false);
@@ -1172,6 +1172,18 @@ mod tests {
             )
             .unwrap(),
             StoredValue::Boolean(true)
+        );
+    }
+
+    #[test]
+    fn array_values_equal_treats_null_elements_as_equal() {
+        assert!(array_values_equal(&[StoredValue::Null], &[StoredValue::Null]).unwrap());
+        assert!(
+            array_values_equal(
+                &[StoredValue::Array(vec![StoredValue::Null])],
+                &[StoredValue::Array(vec![StoredValue::Null])],
+            )
+            .unwrap()
         );
     }
 
