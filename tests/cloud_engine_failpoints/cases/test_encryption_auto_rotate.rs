@@ -4,7 +4,8 @@ use std::{thread, time::Duration};
 
 use cloud_encryption::KeyspaceEncryptionConfig;
 use encryption_conf_change::{
-    EncryptionConfChangeManager, OwnerCheckMode, KEYSPACE_CONFIG_CMEK_DATA_KEY_ROTATION_PERIOD,
+    EncryptionConfChangeManager, OwnerCheckMode,
+    KEYSPACE_CONFIG_ENCRYPTION_META_DATA_ROTATION_PERIOD,
 };
 use kvenginepb::EncryptionMeta;
 use pd_client::PdClient;
@@ -19,6 +20,7 @@ use tokio::runtime::Runtime;
 use super::new_security_config;
 
 const AUTO_ROTATE_FAILPOINT: &str = "mock_cmek_auto_rotate_check_interval";
+const AUTO_ROTATE_MIN_PERIOD_FAILPOINT: &str = "mock_cmek_auto_rotate_min_rotation_period";
 
 fn create_keyspace_meta(cluster: &ServerCluster, keyspace_id: u32, runtime: &Runtime) {
     runtime.block_on(cluster.keyspace_manager().create_single_keyspace(
@@ -77,8 +79,8 @@ fn read_shard_current_file_id(cluster: &ServerCluster, node_id: u16, region_id: 
 ///    keyspace's initial encryption meta has `current_file_id = F0`.
 /// 3. Wait a little over the rotation period so the data key is old enough to
 ///    exceed `max_data_key_age` when the loop asks to rotate.
-/// 4. Write `cmek_data_key_rotation_period=1s` into PD — this is the only
-///    switch that turns auto rotation on for the keyspace.
+/// 4. Write `encryption_meta_data_rotation_period=1s` into PD — this is the
+///    only switch that turns auto rotation on for the keyspace.
 /// 5. Assert the auto loop rotates at least once: PD's `current_file_id`
 ///    advances past `F0` and `next_file_id` falls back to 0 (finalized).
 /// 6. Assert the shard picks up the new `current_file_id` too.
@@ -95,6 +97,7 @@ fn test_cmek_data_key_auto_rotate_end_to_end() {
     // anchor-region leader's auto-rotate loop caps both its first wake-up and
     // later cadence at 50ms instead of the production 24-hour interval.
     fail::cfg(AUTO_ROTATE_FAILPOINT, "return(50)").unwrap();
+    fail::cfg(AUTO_ROTATE_MIN_PERIOD_FAILPOINT, "return(0)").unwrap();
 
     let (_base_dir, mut oss, dfs_config) = prepare_dfs("test_cmek_auto_rotate");
     let nodes = alloc_node_id_vec(1);
@@ -145,7 +148,7 @@ fn test_cmek_data_key_auto_rotate_end_to_end() {
 
     let mut patch = std::collections::HashMap::new();
     patch.insert(
-        KEYSPACE_CONFIG_CMEK_DATA_KEY_ROTATION_PERIOD.to_owned(),
+        KEYSPACE_CONFIG_ENCRYPTION_META_DATA_ROTATION_PERIOD.to_owned(),
         Some("1s".to_owned()),
     );
     runtime
@@ -184,6 +187,7 @@ fn test_cmek_data_key_auto_rotate_end_to_end() {
     assert!(shard_ok, "shard current_file_id should track PD");
 
     fail::remove(AUTO_ROTATE_FAILPOINT);
+    fail::remove(AUTO_ROTATE_MIN_PERIOD_FAILPOINT);
 
     drop(cluster);
     oss.graceful_shutdown();
@@ -201,6 +205,7 @@ fn test_cmek_data_key_auto_rotate_idle_check_uses_rotation_period() {
     // Start with a short cadence so the first wake-up happens quickly and the
     // loop is definitely running before we stretch later checks out.
     fail::cfg(AUTO_ROTATE_FAILPOINT, "return(50)").unwrap();
+    fail::cfg(AUTO_ROTATE_MIN_PERIOD_FAILPOINT, "return(0)").unwrap();
 
     let (_base_dir, mut oss, dfs_config) =
         prepare_dfs("test_cmek_auto_rotate_idle_check_uses_rotation_period");
@@ -245,7 +250,7 @@ fn test_cmek_data_key_auto_rotate_idle_check_uses_rotation_period() {
 
     let mut patch = std::collections::HashMap::new();
     patch.insert(
-        KEYSPACE_CONFIG_CMEK_DATA_KEY_ROTATION_PERIOD.to_owned(),
+        KEYSPACE_CONFIG_ENCRYPTION_META_DATA_ROTATION_PERIOD.to_owned(),
         Some("1s".to_owned()),
     );
     runtime
@@ -270,6 +275,7 @@ fn test_cmek_data_key_auto_rotate_idle_check_uses_rotation_period() {
     );
 
     fail::remove(AUTO_ROTATE_FAILPOINT);
+    fail::remove(AUTO_ROTATE_MIN_PERIOD_FAILPOINT);
 
     drop(cluster);
     oss.graceful_shutdown();

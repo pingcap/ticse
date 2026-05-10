@@ -61,11 +61,7 @@ use tikv_util::{
     debug, defer, error, info,
     metrics::ThreadInfoStatistics,
     store::{find_peer, QueryStats},
-    sys::{
-        disk,
-        thread::{StdThreadBuildWrapper, ThreadBuildWrapper},
-        SysQuota,
-    },
+    sys::{disk, thread::StdThreadBuildWrapper, SysQuota},
     thd_name,
     time::{Instant as TiInstant, UnixSecs},
     timer::GLOBAL_TIMER_HANDLE,
@@ -74,7 +70,7 @@ use tikv_util::{
     worker::{Runnable, Scheduler},
     Either, GLOBAL_SERVER_READINESS,
 };
-use tokio::{runtime::Runtime, sync::watch};
+use tokio::sync::watch;
 use trace_event::types::TraceContext;
 use txn_types::{Key, NULL_KEYSPACE_ID};
 use yatp::Remote;
@@ -322,13 +318,11 @@ const DEFAULT_COLLECT_TICK_INTERVAL: Duration = Duration::from_secs(1);
 /// key rotation should be triggered. Production value; tests may override via
 /// the `mock_cmek_auto_rotate_check_interval` failpoint.
 const CMEK_AUTO_ROTATE_CHECK_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
-/// Spread the first auto-rotate tick across a short window so that startup or
-/// bulk leadership transfer does not fan out all PD reads in the same runtime
-/// tick.
-const CMEK_AUTO_ROTATE_FIRST_CHECK_JITTER_MAX: Duration = Duration::from_secs(60);
-/// Retry quickly while recovering from transient failures or while PD still
-/// shows a pending rollout (`next_file_id != 0`).
-const CMEK_AUTO_ROTATE_RETRY_INTERVAL: Duration = Duration::from_secs(60);
+const CMEK_AUTO_ROTATE_MIN_ROTATION_PERIOD: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+/// Spread the first auto-rotate tick so startup or bulk leadership transfer
+/// does not fan out all PD reads in the same runtime tick.
+const CMEK_AUTO_ROTATE_FIRST_CHECK_JITTER_MAX: Duration = Duration::from_secs(10 * 60);
+const SYSTEM_KEYSPACE_NAME: &str = "SYSTEM";
 
 fn default_collect_tick_interval() -> Duration {
     fail_point!("mock_collect_tick_interval", |_| {
@@ -344,6 +338,14 @@ fn cmek_auto_rotate_check_interval() -> Duration {
         Duration::from_millis(millis)
     });
     CMEK_AUTO_ROTATE_CHECK_INTERVAL
+}
+
+fn cmek_auto_rotate_min_rotation_period() -> Duration {
+    fail_point!("mock_cmek_auto_rotate_min_rotation_period", |v| {
+        let millis = v.and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+        Duration::from_millis(millis)
+    });
+    CMEK_AUTO_ROTATE_MIN_ROTATION_PERIOD
 }
 
 /// Determines the minimal interval for latency inspection ticks based on raft
@@ -809,8 +811,8 @@ impl ReportBucket {
     }
 }
 
-/// Handle for a per-keyspace CMEK auto-rotate background loop spawned on the
-/// dedicated CMEK control-plane tokio runtime. Dropping the handle (via
+/// Handle for a per-keyspace CMEK auto-rotate background loop. Dropping the
+/// handle (via
 /// `stop_cmek_auto_rotate_task`) signals cancellation through `cancel_tx` and
 /// aborts the task.
 struct CmekAutoRotateTask {
@@ -825,9 +827,6 @@ pub struct PdRunner {
     /// Shared conf-change manager used by both manual paths (status server)
     /// and the local auto-rotate loops.
     encryption_conf_change_mgr: EncryptionConfChangeManager,
-    /// Dedicated runtime for CMEK control-plane polling so PD reads do not
-    /// contend with DFS work on `kv.fs`.
-    cmek_auto_rotate_runtime: Runtime,
     /// Active auto-rotate loops keyed by `keyspace_id`. Only populated on the
     /// anchor region's leader and cleared when leadership moves away.
     cmek_auto_rotate_tasks: HashMap<u32, CmekAutoRotateTask>,
@@ -938,19 +937,11 @@ impl PdRunner {
                 owner_store_id: store_id,
             },
         );
-        let cmek_auto_rotate_runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .thread_name("cmek-auto-rotate")
-            .enable_all()
-            .with_sys_hooks()
-            .build()
-            .unwrap();
         PdRunner {
             store_id,
             cluster_id,
             pd_client,
             encryption_conf_change_mgr,
-            cmek_auto_rotate_runtime,
             cmek_auto_rotate_tasks: HashMap::default(),
             router,
             is_hb_receiver_scheduled: false,
@@ -988,8 +979,8 @@ impl PdRunner {
         raw_start_key(region) == ApiV2::get_keyspace_prefix_by_id(keyspace_id)
     }
 
-    /// Spawns the per-keyspace CMEK auto-rotate loop on the dedicated tokio
-    /// runtime, unless one is already active. Safe to call repeatedly — a
+    /// Spawns the per-keyspace CMEK auto-rotate loop unless one is already
+    /// active. Safe to call repeatedly — a
     /// missing or already-finished task is (re)created.
     fn ensure_cmek_auto_rotate_task(&mut self, keyspace_id: u32) {
         if keyspace_id == 0 || keyspace_id == NULL_KEYSPACE_ID {
@@ -1006,7 +997,8 @@ impl PdRunner {
         let mgr = self.encryption_conf_change_mgr.clone();
         let store_id = self.store_id;
 
-        let join_handle = self.cmek_auto_rotate_runtime.spawn(async move {
+        let encryption_key_manager = self.kv.get_encryption_key_manager();
+        let join_handle = encryption_key_manager.get_runtime().spawn(async move {
             run_cmek_auto_rotate_loop(mgr, keyspace_id, store_id, cancel_rx).await;
         });
 
@@ -2199,9 +2191,8 @@ async fn run_cmek_auto_rotate_loop(
         let mut idle_interval = regular_interval;
 
         // The underlying PD RPC is synchronous/blocking. Offload it to the
-        // tokio blocking pool so a slow PD call for one keyspace cannot
-        // starve other auto-rotate loops sharing the single-worker
-        // `cmek-auto-rotate` runtime.
+        // tokio blocking pool so a slow PD call for one keyspace cannot starve
+        // other auto-rotate loops.
         let status_res = {
             let mgr = mgr.clone();
             tokio::task::spawn_blocking(move || {
@@ -2217,7 +2208,7 @@ async fn run_cmek_auto_rotate_loop(
                     "keyspace_id" => keyspace_id,
                     "err" => %e,
                 );
-                delay = CMEK_AUTO_ROTATE_RETRY_INTERVAL;
+                delay = regular_interval;
                 continue;
             }
             Err(e) => {
@@ -2226,11 +2217,14 @@ async fn run_cmek_auto_rotate_loop(
                     "keyspace_id" => keyspace_id,
                     "err" => %e,
                 );
-                delay = CMEK_AUTO_ROTATE_RETRY_INTERVAL;
+                delay = regular_interval;
                 continue;
             }
         };
         if *cancel_rx.borrow() {
+            return;
+        }
+        if status.keyspace_name == SYSTEM_KEYSPACE_NAME {
             return;
         }
 
@@ -2250,7 +2244,12 @@ async fn run_cmek_auto_rotate_loop(
             // meta when PD shows 0 (CMEK-born keyspaces), so the auto loop
             // can drive the first rotation too.
             if encryption_enabled && rotation_secs != 0 {
-                idle_interval = cmp::min(Duration::from_secs(rotation_secs), regular_interval);
+                let rotation_period = cmp::max(
+                    Duration::from_secs(rotation_secs),
+                    cmek_auto_rotate_min_rotation_period(),
+                );
+                let rotation_secs = rotation_period.as_secs();
+                idle_interval = cmp::min(rotation_period, regular_interval);
                 let mode = EncryptionMetaGenMode::RotateDataKey {
                     max_data_key_age: Some(rotation_secs),
                 };
@@ -2277,7 +2276,7 @@ async fn run_cmek_auto_rotate_loop(
                             "keyspace_id" => keyspace_id,
                             "err" => %e,
                         );
-                        delay = CMEK_AUTO_ROTATE_RETRY_INTERVAL;
+                        delay = idle_interval;
                         continue;
                     }
                 }
@@ -2309,7 +2308,7 @@ async fn run_cmek_auto_rotate_loop(
                 );
             }
         }
-        delay = CMEK_AUTO_ROTATE_RETRY_INTERVAL;
+        delay = regular_interval;
     }
 }
 

@@ -43,7 +43,8 @@ const KEYSPACE_CONFIG_ENCRYPTION_META_CURRENT_FILE_ID: &str = "encryption_meta_c
 const KEYSPACE_CONFIG_ENCRYPTION_META_NEXT_FILE_ID: &str = "encryption_meta_next_file_id";
 const KEYSPACE_CONFIG_ENCRYPTION_META_JOB_OWNER_STORE_ID: &str =
     "encryption_meta_job_owner_store_id";
-pub const KEYSPACE_CONFIG_CMEK_DATA_KEY_ROTATION_PERIOD: &str = "cmek_data_key_rotation_period";
+pub const KEYSPACE_CONFIG_ENCRYPTION_META_DATA_ROTATION_PERIOD: &str =
+    "encryption_meta_data_rotation_period";
 const KEYSPACE_CONFIG_ENCRYPTION: &str = "encryption";
 
 /// Controls whether this store should enforce the "rollout job owner" recorded
@@ -201,7 +202,7 @@ pub struct PdKeyspaceEncryptionStatus {
     pub keyspace_name: String,
     pub encryption_config: Option<KeyspaceEncryptionConfig>,
     /// Per-keyspace CMEK data key rotation period, parsed from the keyspace
-    /// config key `cmek_data_key_rotation_period`.
+    /// config key `encryption_meta_data_rotation_period`.
     ///
     /// Accepted formats: plain integer seconds (e.g. `"3600"`), or an integer
     /// with an `s|h|d` unit suffix (e.g. `"24h"`, `"7d"`).
@@ -386,8 +387,10 @@ impl EncryptionConfChangeManager {
             parse_keyspace_config_u64(config, KEYSPACE_CONFIG_ENCRYPTION_META_JOB_OWNER_STORE_ID)?
                 .filter(|id| *id != 0);
 
-        let cmek_data_key_rotation_period =
-            parse_keyspace_config_duration(config, KEYSPACE_CONFIG_CMEK_DATA_KEY_ROTATION_PERIOD)?;
+        let cmek_data_key_rotation_period = parse_keyspace_config_duration(
+            config,
+            KEYSPACE_CONFIG_ENCRYPTION_META_DATA_ROTATION_PERIOD,
+        )?;
 
         Ok(PdKeyspaceEncryptionStatus {
             keyspace_id: meta.get_id(),
