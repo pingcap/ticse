@@ -739,6 +739,7 @@ where
         fn is_enable_tick(timer_cnt: u64, interval: u64) -> bool {
             interval != 0 && timer_cnt % interval == 0
         }
+        let load_base_split_check_interval_duration = self.load_base_split_check_interval;
         let h = std::thread::Builder::new()
             .name(thd_name!("stats-monitor"))
             .spawn_wrapper(move || {
@@ -779,6 +780,7 @@ where
                             &collector_reg_handle,
                             &mut region_cpu_records_collector,
                             &split_validator,
+                            load_base_split_check_interval_duration,
                         );
                     }
                     if is_enable_tick(timer_cnt, update_raftdisk_latency_stats_interval) {
@@ -817,6 +819,7 @@ where
         collector_reg_handle: &CollectorRegHandle,
         region_cpu_records_collector: &mut Option<CollectorGuard>,
         split_validator: &SplitValidator,
+        check_interval: Duration,
     ) {
         let start_time = TiInstant::now();
         match auto_split_controller.refresh_and_check_cfg() {
@@ -838,7 +841,7 @@ where
             thread_stats,
             split_validator,
         );
-        auto_split_controller.clear();
+        auto_split_controller.clear(check_interval);
         auto_split_controller_ctx.maybe_gc();
         reporter.auto_split(split_infos);
         let mut top_qps = top_qps;

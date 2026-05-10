@@ -617,6 +617,10 @@ impl AutoSplitController {
                 continue;
             }
             let qps: usize = region_infos.iter().map(RegionInfo::get_read_qps).sum();
+            top_qps.push(Reverse(qps));
+            if top_qps.len() > TOP_N {
+                top_qps.pop();
+            }
             let byte = region_infos
                 .iter()
                 .fold(0, |flow, region_info| flow + region_info.flow.read_bytes);
@@ -699,11 +703,6 @@ impl AutoSplitController {
             } else {
                 LOAD_BASE_SPLIT_EVENT.not_ready_to_split.inc();
             }
-
-            top_qps.push(Reverse(qps));
-            if top_qps.len() > TOP_N {
-                top_qps.pop();
-            }
         }
 
         // Check if the top CPU usage region could be split.
@@ -749,8 +748,8 @@ impl AutoSplitController {
         (top_qps, split_infos)
     }
 
-    pub fn clear(&mut self) {
-        let interval = Duration::from_secs(self.cfg.detect_times * 2);
+    pub fn clear(&mut self, tick_interval: Duration) {
+        let interval = tick_interval * self.cfg.detect_times as u32 * 2;
         self.recorders
             .retain(|_, recorder| match recorder.create_time.elapsed() {
                 Ok(life_time) => life_time < interval,
@@ -775,7 +774,7 @@ impl AutoSplitController {
         }
         // Adjust with the size change of the Unified Read Pool.
         if let Some(rx) = &self.unified_read_pool_scale_receiver {
-            if let Ok(max_thread_count) = rx.try_recv() {
+            while let Ok(max_thread_count) = rx.try_recv() {
                 self.max_unified_read_pool_thread_count = max_thread_count;
             }
         }

@@ -617,7 +617,17 @@ impl Runner {
                     }
                 }
             }
-            CheckPolicy::Usekey => (vec![], 0u64, 0u64, 0usize), // Handled by pd worker directly.
+            CheckPolicy::Usekey => {
+                let split_keys = if let Some(shard) = self.engine.get_shard(region_id) {
+                    shard
+                        .get_suggest_split_key(self.coprocessor.cfg.region_bucket_size.0)
+                        .map(|k| vec![Key::from_raw(&k).into_encoded()])
+                        .unwrap_or_default()
+                } else {
+                    vec![]
+                };
+                (split_keys, 0u64, 0u64, 0usize)
+            }
         };
 
         if !split_keys.is_empty() {
@@ -693,6 +703,18 @@ impl Runner {
                 (!host.enable_region_bucket(), &empty_bucket)
             };
         let split_keys;
+        let decoded_bucket_range_list: Vec<(Vec<u8>, Vec<u8>)> = bucket_range_list
+            .iter()
+            .map(|r| {
+                let start = Key::from_encoded_slice(&r.0)
+                    .to_raw()
+                    .unwrap_or_else(|_| r.0.clone());
+                let end = Key::from_encoded_slice(&r.1)
+                    .to_raw()
+                    .unwrap_or_else(|_| r.1.clone());
+                (start, end)
+            })
+            .collect();
         let mut iter =
             MergedIterator::new(snap, &[WRITE_CF, LOCK_CF, EXTRA_CF], start_key, end_key);
 
@@ -726,9 +748,9 @@ impl Runner {
                     }
                 } else {
                     // find proper bucket range that covers e.key
-                    while bucket_range_idx < bucket_range_list.len()
-                        && raw_key >= bucket_range_list[bucket_range_idx].1.as_slice()
-                        && !bucket_range_list[bucket_range_idx].1.is_empty()
+                    while bucket_range_idx < decoded_bucket_range_list.len()
+                        && raw_key >= decoded_bucket_range_list[bucket_range_idx].1.as_slice()
+                        && !decoded_bucket_range_list[bucket_range_idx].1.is_empty()
                     {
                         bucket_range_idx += 1;
                         bucket_size = 0;
@@ -737,9 +759,9 @@ impl Runner {
                             bucket = Bucket::default();
                         }
                     }
-                    if bucket_range_idx == bucket_range_list.len() {
+                    if bucket_range_idx == decoded_bucket_range_list.len() {
                         skip_check_bucket = true;
-                    } else if raw_key >= bucket_range_list[bucket_range_idx].0.as_slice() {
+                    } else if raw_key >= decoded_bucket_range_list[bucket_range_idx].0.as_slice() {
                         // e.key() is between bucket_range_list[bucket_range_idx].0,
                         // bucket_range_list[bucket_range_idx].1
                         bucket_size += e.entry_size() as u64;
