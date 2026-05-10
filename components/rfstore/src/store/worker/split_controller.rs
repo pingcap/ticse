@@ -867,9 +867,7 @@ mod tests {
 
     use kvproto::pdpb::QueryKind;
     use online_config::{ConfigChange, ConfigManager, ConfigValue};
-    use raftstore::store::worker::split_config::{
-        BIG_REGION_CPU_OVERLOAD_THRESHOLD_RATIO, DEFAULT_SAMPLE_NUM,
-    };
+    use raftstore::store::worker::split_config::DEFAULT_SAMPLE_NUM;
     use resource_metering::{RawRecord, TagInfos};
     use tikv_util::config::{ReadableSize, VersionTrack};
     use txn_types::Key;
@@ -1609,7 +1607,23 @@ mod tests {
             auto_split_controller
                 .cfg
                 .region_cpu_overload_threshold_ratio(),
-            BIG_REGION_CPU_OVERLOAD_THRESHOLD_RATIO
+            0.0
+        );
+        // Set to non-zero.
+        dispatch_split_cfg_change(
+            &mut split_cfg_manager,
+            "region_cpu_overload_threshold_ratio",
+            ConfigValue::F64(0.1),
+        );
+        assert_eq!(
+            auto_split_controller.refresh_and_check_cfg(),
+            SplitConfigChange::UpdateRegionCpuCollector(true),
+        );
+        assert_eq!(
+            auto_split_controller
+                .cfg
+                .region_cpu_overload_threshold_ratio(),
+            0.1
         );
         // Set to zero.
         dispatch_split_cfg_change(
@@ -1666,6 +1680,9 @@ mod tests {
     #[test]
     fn test_collect_cpu_stats() {
         let mut auto_split_controller = AutoSplitController::default();
+        auto_split_controller
+            .cfg
+            .region_cpu_overload_threshold_ratio = Some(0.1);
 
         let (mut ctx, _, cpu_stats_receiver) = new_auto_split_controller_ctx(vec![], vec![]);
         let region_cpu_map = auto_split_controller.collect_cpu_stats(&mut ctx, &cpu_stats_receiver);
