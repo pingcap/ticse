@@ -71,7 +71,7 @@ reqwest = { version = "0.11", features = ["blocking", "json", "rustls-tls", "str
 rustls = { version = "0.21" }
 serde = { version = "1", features = ["alloc", "derive"] }
 serde_core = { version = "1", default-features = false, features = ["alloc", "result", "std"] }
-serde_json = { version = "1", features = ["alloc", "preserve_order", "raw_value"] }
+serde_json = { version = "1", features = ["alloc", "arbitrary_precision", "preserve_order", "raw_value"] }
 slog = { version = "2", features = ["max_level_trace", "release_max_level_debug"] }
 smallvec = { version = "1", default-features = false, features = ["union"] }
 strum = { version = "0.27", features = ["derive"] }
@@ -154,7 +154,7 @@ reqwest = { version = "0.11", features = ["blocking", "json", "rustls-tls", "str
 rustls = { version = "0.21" }
 serde = { version = "1", features = ["alloc", "derive"] }
 serde_core = { version = "1", default-features = false, features = ["alloc", "result", "std"] }
-serde_json = { version = "1", features = ["alloc", "preserve_order", "raw_value"] }
+serde_json = { version = "1", features = ["alloc", "arbitrary_precision", "preserve_order", "raw_value"] }
 slog = { version = "2", features = ["max_level_trace", "release_max_level_debug"] }
 smallvec = { version = "1", default-features = false, features = ["union"] }
 strum = { version = "0.27", features = ["derive"] }
