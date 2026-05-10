@@ -7636,12 +7636,12 @@ fn interval_epoch_uses_postgresql_symbolic_month_semantics() {
         }
     }
 
-    assert_eq!(interval_epoch_seconds(1, 0), 2_629_800.0);
-    assert_eq!(interval_epoch_seconds(11, 0), 28_927_800.0);
+    assert_eq!(interval_epoch_seconds(1, 0), 2_592_000.0);
+    assert_eq!(interval_epoch_seconds(11, 0), 28_512_000.0);
     assert_eq!(interval_epoch_seconds(12, 0), 31_557_600.0);
-    assert_eq!(interval_epoch_seconds(13, 0), 34_187_400.0);
-    assert_eq!(interval_epoch_seconds(-1, 0), -2_629_800.0);
-    assert_eq!(interval_epoch_seconds(-13, 0), -34_187_400.0);
+    assert_eq!(interval_epoch_seconds(13, 0), 34_149_600.0);
+    assert_eq!(interval_epoch_seconds(-1, 0), -2_592_000.0);
+    assert_eq!(interval_epoch_seconds(-13, 0), -34_149_600.0);
 
     let mixed_interval = eval_make_interval_function(
         "make_interval",
@@ -7662,7 +7662,7 @@ fn interval_epoch_uses_postgresql_symbolic_month_semantics() {
             vec![StoredValue::Text("epoch".to_owned()), mixed_interval],
         )
         .unwrap(),
-        StoredValue::Float64(71_098_384.0)
+        StoredValue::Float64(70_984_984.0)
     );
 }
 

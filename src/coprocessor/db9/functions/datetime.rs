@@ -185,10 +185,15 @@ fn interval_date_part_result(
         "SECOND" => Ok(DatePartResult::Micros(
             i128::from(remaining_after_minutes) * 1000,
         )),
-        "EPOCH" => Ok(DatePartResult::Micros(
-            i128::from(interval.months) * 2_629_800_000_000_i128
-                + i128::from(interval.millis) * 1000,
-        )),
+        "EPOCH" => {
+            let years = i128::from(interval.months / 12);
+            let months = i128::from(interval.months % 12);
+            Ok(DatePartResult::Micros(
+                years * 31_557_600_000_000_i128
+                    + months * 2_592_000_000_000_i128
+                    + i128::from(interval.millis) * 1000,
+            ))
+        }
         _ => Err(Error::Other(format!(
             "DB9 function '{}' does not support field '{}'",
             function_name, field

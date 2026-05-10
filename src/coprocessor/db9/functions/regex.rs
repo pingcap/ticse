@@ -375,7 +375,11 @@ fn expand_pg_regexp_replacement(replacement: &str, captures: &fancy_regex::Captu
                         expanded.push_str(matched.as_str());
                     }
                 }
-                Some(digit @ '0'..='9') => {
+                Some('0') => {
+                    expanded.push('\\');
+                    expanded.push('0');
+                }
+                Some(digit @ '1'..='9') => {
                     if let Some(group) = captures.get(digit.to_digit(10).unwrap() as usize) {
                         expanded.push_str(group.as_str());
                     }
@@ -769,6 +773,18 @@ mod tests {
             )
             .unwrap(),
             StoredValue::Text("a0c".to_owned())
+        );
+        assert_eq!(
+            eval_regexp_replace_function(
+                "regexp_replace",
+                vec![
+                    StoredValue::Text("abc".to_owned()),
+                    StoredValue::Text("(.)".to_owned()),
+                    StoredValue::Text("\\0".to_owned()),
+                ],
+            )
+            .unwrap(),
+            StoredValue::Text("\\0bc".to_owned())
         );
     }
 
