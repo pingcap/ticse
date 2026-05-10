@@ -124,16 +124,17 @@ where
         if !key_ranges.is_empty() {
             let j = rng.gen_range(0..key_ranges.len());
             sampled_key_ranges.push(key_ranges.remove(j)); // Sampling without replacement
-            // Recompute prefix sums after removal to keep selection probabilities correct.
-            let mut remaining = 0;
-            for (idx, provider) in key_ranges_providers.iter_mut().enumerate() {
-                remaining += key_ranges_getter(provider).len();
-                prefix_sum[idx] = remaining;
-            }
-            all_key_ranges_num = remaining;
-            if all_key_ranges_num == 0 {
+            // After removal, remove empty providers and recompute prefix sums
+            // to keep selection probabilities correct and avoid wasting iterations
+            // on empty providers.
+            key_ranges_providers.retain_mut(|p| !key_ranges_getter(p).is_empty());
+            if key_ranges_providers.is_empty() {
                 break;
             }
+            prefix_sum = prefix_sum_mut(key_ranges_providers.iter_mut(), |p| {
+                key_ranges_getter(p).len()
+            });
+            all_key_ranges_num = *prefix_sum.last().unwrap();
         }
     }
     if sample_loop_count == 0 {

@@ -91,7 +91,7 @@ impl MergedIterator {
         let mut iters = Vec::with_capacity(cfs.len());
         let mut heap = BinaryHeap::with_capacity(cfs.len());
         for (pos, &cf) in cfs.iter().enumerate() {
-            let mut iter = snap.new_iterator(cf, false, false, None, true);
+            let mut iter = snap.new_iterator(cf, false, false, None, false);
             iter.set_range(start_key.to_vec().into(), end_key.to_vec().into());
             iter.seek(start_key);
             if iter.valid() {
@@ -474,7 +474,7 @@ impl Runner {
                 .into_iter()
                 .enumerate()
                 .filter_map(|(i, key)| {
-                    let key = strip_timestamp_if_exists(key);
+                    let key = Key::from_raw(&strip_timestamp_if_exists(key)).into_encoded();
                     if is_valid_split_key(&key, i, &bucket_region) {
                         assert!(
                             is_valid_split_key(&key, i, region),

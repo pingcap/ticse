@@ -1950,38 +1950,38 @@ impl PdRunner {
         let router = self.router.clone();
 
         let f = async move {
-            for split_info in split_infos {
-                let Ok(Some(region)) = pd_client.get_region_by_id(split_info.region_id).await
-                else {
-                    continue;
-                };
-                if let Some(split_key) = split_info.split_key {
-                    // Route through the peer-side SplitRegion path so that
-                    // validate_split_region runs its full set of guards
-                    // (leader/epoch, initial_flushed, has_txn_file_locks) before
-                    // asking PD to split.  Calling handle_ask_batch_split directly
-                    // would bypass those checks.
-                    let region_id = region.get_id();
-                    let msg = CasualMessage::SplitRegion {
-                        region_epoch: region.get_region_epoch().clone(),
-                        split_keys: vec![split_key],
-                        callback: Callback::None,
-                        source: "split_checker_by_load".into(),
+            let futures = split_infos.into_iter().map(|split_info| {
+                let pd_client = pd_client.clone();
+                let router = router.clone();
+                async move {
+                    let Ok(Some(region)) = pd_client.get_region_by_id(split_info.region_id).await
+                    else {
+                        return;
                     };
-                    router.send(region_id, PeerMsg::CasualMessage(msg));
-                } else if split_info.start_key.is_some() && split_info.end_key.is_some() {
-                    let region_id = region.get_id();
-                    let msg = CasualMessage::HalfSplitRegion {
-                        region_epoch: region.get_region_epoch().clone(),
-                        start_key: split_info.start_key,
-                        end_key: split_info.end_key,
-                        policy: pdpb::CheckPolicy::Scan,
-                        source: "auto_split",
-                        callback: Callback::None,
-                    };
-                    router.send(region_id, PeerMsg::CasualMessage(msg));
+                    if let Some(split_key) = split_info.split_key {
+                        let region_id = region.get_id();
+                        let msg = CasualMessage::SplitRegion {
+                            region_epoch: region.get_region_epoch().clone(),
+                            split_keys: vec![split_key],
+                            callback: Callback::None,
+                            source: "split_checker_by_load".into(),
+                        };
+                        router.send(region_id, PeerMsg::CasualMessage(msg));
+                    } else if split_info.start_key.is_some() && split_info.end_key.is_some() {
+                        let region_id = region.get_id();
+                        let msg = CasualMessage::HalfSplitRegion {
+                            region_epoch: region.get_region_epoch().clone(),
+                            start_key: split_info.start_key,
+                            end_key: split_info.end_key,
+                            policy: pdpb::CheckPolicy::Scan,
+                            source: "auto_split",
+                            callback: Callback::None,
+                        };
+                        router.send(region_id, PeerMsg::CasualMessage(msg));
+                    }
                 }
-            }
+            });
+            futures::future::join_all(futures).await;
         };
         self.remote.spawn(f);
     }
