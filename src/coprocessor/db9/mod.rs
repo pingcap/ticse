@@ -5779,6 +5779,42 @@ fn json_internal_operators_match_pg_text_outputs() {
         .unwrap(),
         StoredValue::Boolean(false)
     );
+    assert_eq!(
+        eval_json_contains_function(
+            "__db9_json_contains",
+            vec![
+                StoredValue::Jsonb(r#"[{"a":1,"b":2}]"#.to_owned()),
+                StoredValue::Jsonb(r#"[{"a":1}]"#.to_owned()),
+            ],
+            false,
+        )
+        .unwrap(),
+        StoredValue::Boolean(true)
+    );
+    assert_eq!(
+        eval_json_contains_function(
+            "__db9_json_contains",
+            vec![
+                StoredValue::Jsonb("[[1,2]]".to_owned()),
+                StoredValue::Jsonb("[1,2]".to_owned()),
+            ],
+            false,
+        )
+        .unwrap(),
+        StoredValue::Boolean(false)
+    );
+    assert_eq!(
+        eval_json_contains_function(
+            "__db9_json_contains",
+            vec![
+                StoredValue::Jsonb("[[1,2]]".to_owned()),
+                StoredValue::Jsonb("[[1]]".to_owned()),
+            ],
+            false,
+        )
+        .unwrap(),
+        StoredValue::Boolean(true)
+    );
 }
 
 #[cfg(test)]
@@ -6240,6 +6276,19 @@ fn jsonb_set_matches_pg_sql_null_strictness() {
         )
         .unwrap(),
         StoredValue::Jsonb(r#"{"a,b": [1, 2]}"#.to_owned())
+    );
+    assert_eq!(
+        eval_jsonb_set_function(
+            "jsonb_set",
+            vec![
+                StoredValue::Jsonb(r#"{"a":1}"#.to_owned()),
+                StoredValue::Text("'{a}'".to_owned()),
+                StoredValue::Jsonb("42".to_owned()),
+            ],
+        )
+        .unwrap_err()
+        .to_string(),
+        "invalid text[] path literal"
     );
 }
 

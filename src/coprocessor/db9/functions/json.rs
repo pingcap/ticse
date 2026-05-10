@@ -512,20 +512,42 @@ fn jsonb_comparable_contains(
             })
         }
         (JsonbComparableValue::Array(container), JsonbComparableValue::Array(containee)) => {
-            containee.iter().all(|containee_elem| {
-                container
-                    .iter()
-                    .any(|container_elem| jsonb_comparable_contains(container_elem, containee_elem))
+            containee
+                .iter()
+                .all(|containee_elem| jsonb_array_member_contains(container, containee_elem))
+        }
+        (JsonbComparableValue::Array(container), containee) => match containee {
+            JsonbComparableValue::Object(_) => false,
+            _ => jsonb_array_member_contains(container, containee),
+        },
+        _ => jsonb_comparable_eq(container, containee),
+    }
+}
+
+fn jsonb_array_member_contains(
+    container: &[JsonbComparableValue],
+    containee: &JsonbComparableValue,
+) -> bool {
+    match containee {
+        JsonbComparableValue::Array(_) => {
+            container.iter().any(|container_elem| match container_elem {
+                JsonbComparableValue::Array(_) => {
+                    jsonb_comparable_contains(container_elem, containee)
+                }
+                _ => false,
             })
         }
-        (JsonbComparableValue::Array(container), containee)
-            if !matches!(containee, JsonbComparableValue::Object(_)) =>
-        {
-            container
-                .iter()
-                .any(|container_elem| jsonb_comparable_contains(container_elem, containee))
+        JsonbComparableValue::Object(_) => {
+            container.iter().any(|container_elem| match container_elem {
+                JsonbComparableValue::Object(_) => {
+                    jsonb_comparable_contains(container_elem, containee)
+                }
+                _ => false,
+            })
         }
-        _ => jsonb_comparable_eq(container, containee),
+        _ => container
+            .iter()
+            .any(|container_elem| jsonb_comparable_eq(container_elem, containee)),
     }
 }
 
@@ -1588,10 +1610,7 @@ pub(in super::super) fn eval_row_to_json_function(
 }
 
 pub(in super::super) fn parse_jsonb_set_text_path(path: &str) -> Result<Vec<StoredValue>> {
-    let mut path = path.trim();
-    if path.len() >= 2 && path.starts_with('\'') && path.ends_with('\'') {
-        path = &path[1..path.len() - 1];
-    }
+    let path = path.trim();
     if !path.starts_with('{') || !path.ends_with('}') {
         return Err(Error::Other("invalid text[] path literal".to_owned()));
     }

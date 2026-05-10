@@ -242,7 +242,12 @@ pub(in super::super) fn eval_substring_function(
                 Some(StoredValue::Null) => return Ok(StoredValue::Null),
                 Some(StoredValue::Int32(value)) => Some(i64::from(value)),
                 Some(StoredValue::Int64(value)) => Some(value),
-                Some(_) => None,
+                Some(other) => {
+                    return Err(Error::Other(format!(
+                        "DB9 substring length must be integer, got {}",
+                        other.kind_name()
+                    )));
+                }
                 None => None,
             };
             if matches!(len, Some(value) if value < 0) {
@@ -264,7 +269,12 @@ pub(in super::super) fn eval_substring_function(
                 Some(StoredValue::Null) => return Ok(StoredValue::Null),
                 Some(StoredValue::Int32(value)) => Some(i64::from(value)),
                 Some(StoredValue::Int64(value)) => Some(value),
-                Some(_) => None,
+                Some(other) => {
+                    return Err(Error::Other(format!(
+                        "DB9 substring length must be integer, got {}",
+                        other.kind_name()
+                    )));
+                }
                 None => None,
             };
             if matches!(len, Some(value) if value < 0) {
@@ -314,7 +324,10 @@ pub(in super::super) fn substring_position_arg(value: &StoredValue) -> Result<Op
         StoredValue::Text(_) => Err(Error::Other(
             "DB9 substring regex mode is not supported yet".to_owned(),
         )),
-        _ => Ok(Some(0)),
+        other => Err(Error::Other(format!(
+            "DB9 substring position must be integer, got {}",
+            other.kind_name()
+        ))),
     }
 }
 
@@ -891,13 +904,25 @@ pub(in super::super) fn eval_overlay_function(
         StoredValue::Int32(value) => i64::from(value),
         StoredValue::Int64(value) => value,
         StoredValue::Null => return Ok(StoredValue::Null),
-        _ => return Ok(StoredValue::Null),
+        other => {
+            return Err(Error::Other(format!(
+                "DB9 function '{}' requires integer start argument, got {}",
+                function_name,
+                other.kind_name()
+            )));
+        }
     };
     let count = match iter.next() {
         Some(StoredValue::Int32(value)) => Some(i64::from(value)),
         Some(StoredValue::Int64(value)) => Some(value),
         Some(StoredValue::Null) => return Ok(StoredValue::Null),
-        Some(_) => return Ok(StoredValue::Null),
+        Some(other) => {
+            return Err(Error::Other(format!(
+                "DB9 function '{}' requires integer count argument, got {}",
+                function_name,
+                other.kind_name()
+            )));
+        }
         None => None,
     };
     // PostgreSQL reports "negative substring length" for non-positive start
@@ -1692,6 +1717,16 @@ mod tests {
             substring_err.to_string(),
             "negative substring length not allowed"
         );
+        let substring_type_err = eval_substring_function(
+            "substring",
+            vec![StoredValue::Text("abc".into()), StoredValue::Boolean(true)],
+        )
+        .unwrap_err();
+        assert!(
+            substring_type_err
+                .to_string()
+                .contains("substring position must be integer")
+        );
 
         let overlay_err = eval_overlay_function(
             "overlay",
@@ -1705,6 +1740,20 @@ mod tests {
         assert_eq!(
             overlay_err.to_string(),
             "negative substring length not allowed"
+        );
+        let overlay_type_err = eval_overlay_function(
+            "overlay",
+            vec![
+                StoredValue::Text("abcdef".into()),
+                StoredValue::Text("Z".into()),
+                StoredValue::Boolean(true),
+            ],
+        )
+        .unwrap_err();
+        assert!(
+            overlay_type_err
+                .to_string()
+                .contains("requires integer start argument")
         );
         assert_eq!(
             eval_overlay_function(
