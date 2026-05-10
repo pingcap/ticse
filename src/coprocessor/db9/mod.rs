@@ -5318,6 +5318,14 @@ fn json_functions_support_basic_cases() {
         "9007199254740993.123456789"
     );
     assert_eq!(
+        stored_value_to_json(&StoredValue::Numeric(stored_decimal_infinity(false))).to_string(),
+        r#""Infinity""#
+    );
+    assert_eq!(
+        stored_value_to_json(&StoredValue::Numeric(stored_decimal_infinity(true))).to_string(),
+        r#""-Infinity""#
+    );
+    assert_eq!(
         eval_json_build_object_function(
             "json_build_object",
             vec![
@@ -5380,6 +5388,24 @@ fn json_functions_support_basic_cases() {
         StoredValue::Json("\"-Infinity\"".to_owned())
     );
     assert_eq!(
+        eval_to_json_function(
+            "to_json",
+            vec![StoredValue::Numeric(stored_decimal_infinity(false))],
+            false,
+        )
+        .unwrap(),
+        StoredValue::Json("\"Infinity\"".to_owned())
+    );
+    assert_eq!(
+        eval_to_json_function(
+            "to_jsonb",
+            vec![StoredValue::Numeric(stored_decimal_infinity(true))],
+            true,
+        )
+        .unwrap(),
+        StoredValue::Jsonb("\"-Infinity\"".to_owned())
+    );
+    assert_eq!(
         eval_json_build_object_function(
             "jsonb_build_object",
             vec![
@@ -5415,6 +5441,15 @@ fn json_functions_support_basic_cases() {
         )
         .unwrap(),
         StoredValue::Jsonb("[9007199254740993.123456789]".to_owned())
+    );
+    assert_eq!(
+        eval_json_build_array_function(
+            "jsonb_build_array",
+            vec![StoredValue::Numeric(stored_decimal_infinity(false))],
+            true,
+        )
+        .unwrap(),
+        StoredValue::Jsonb(r#"["Infinity"]"#.to_owned())
     );
     assert_eq!(
         eval_row_to_json_function(

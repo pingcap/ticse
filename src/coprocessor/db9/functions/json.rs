@@ -42,10 +42,7 @@ pub(in super::super) fn stored_value_to_json(value: &StoredValue) -> serde_json:
             stored_value_to_string(value).unwrap_or_else(|_| value.kind_name().to_owned()),
         ),
         StoredValue::Date(value) => serde_json::Value::String(stored_date_to_string(*value)),
-        StoredValue::Numeric(value) => {
-            let rendered = stored_decimal_to_string(value);
-            serde_json::Value::Number(serde_json::Number::from_string_unchecked(rendered))
-        }
+        StoredValue::Numeric(value) => json_numeric_value(value),
         StoredValue::Tsvector(value) | StoredValue::Tsquery(value) => {
             serde_json::Value::String(value.clone())
         }
@@ -66,12 +63,28 @@ fn json_float64_value(value: f64) -> serde_json::Value {
     serde_json::Value::String(rendered.to_owned())
 }
 
+fn json_numeric_value(value: &StoredDecimal) -> serde_json::Value {
+    let rendered = stored_decimal_to_string(value);
+    if stored_decimal_special_value(value).is_some() {
+        return serde_json::Value::String(rendered);
+    }
+    serde_json::Value::Number(serde_json::Number::from_string_unchecked(rendered))
+}
+
+fn render_json_numeric_text_pg(value: &StoredDecimal) -> String {
+    match json_numeric_value(value) {
+        serde_json::Value::Number(number) => number.to_string(),
+        serde_json::Value::String(value) => serde_json::Value::String(value).to_string(),
+        _ => unreachable!("numeric JSON helper only returns number or string"),
+    }
+}
+
 pub(in super::super) fn render_json_text_pg_from_stored_value(value: &StoredValue) -> String {
     match value {
         StoredValue::Json(value) => value.clone(),
         StoredValue::Jsonb(value) => format_jsonb_pg_str(value),
         StoredValue::Array(values) => render_json_text_pg_array(values),
-        StoredValue::Numeric(value) => stored_decimal_to_string(value),
+        StoredValue::Numeric(value) => render_json_numeric_text_pg(value),
         other => stored_value_to_json(other).to_string(),
     }
 }
@@ -94,7 +107,7 @@ fn render_jsonb_text_pg_from_stored_value(value: &StoredValue) -> String {
                 .collect();
             format!("[{}]", rendered.join(","))
         }
-        StoredValue::Numeric(value) => stored_decimal_to_string(value),
+        StoredValue::Numeric(value) => render_json_numeric_text_pg(value),
         other => stored_value_to_json(other).to_string(),
     }
 }
