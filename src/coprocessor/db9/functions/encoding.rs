@@ -183,8 +183,20 @@ fn pg_base64_value(ch: char) -> Option<u8> {
     }
 }
 
+fn base64_decoded_output_upper_bound(data: &str) -> usize {
+    let non_whitespace_len = data.chars().filter(|ch| !ch.is_ascii_whitespace()).count();
+    non_whitespace_len.saturating_add(3) / 4 * 3
+}
+
+fn hex_decoded_output_upper_bound(data: &str) -> usize {
+    data.chars().filter(|ch| !ch.is_ascii_whitespace()).count() / 2
+}
+
 fn pg_decode_base64(data: &str) -> Result<Vec<u8>> {
-    let mut out = Vec::with_capacity(data.len() * 3 / 4);
+    let output_len = base64_decoded_output_upper_bound(data);
+    check_output_byte_size(output_len)?;
+
+    let mut out = Vec::with_capacity(output_len);
     let mut buf = 0_u32;
     let mut pos = 0;
     let mut end = 0;
@@ -252,7 +264,10 @@ fn pg_decode_hex_error(err: hex::FromHexError) -> Error {
 }
 
 fn pg_decode_hex(data: &str) -> Result<Vec<u8>> {
-    let mut hex_input = String::with_capacity(data.len());
+    let output_len = hex_decoded_output_upper_bound(data);
+    check_output_byte_size(output_len)?;
+
+    let mut hex_input = String::with_capacity(output_len.saturating_mul(2));
     let mut digits_in_pair = 0usize;
 
     for ch in data.chars() {
@@ -376,6 +391,7 @@ pub(in super::super) fn eval_decode_function(
     } else if fmt.eq_ignore_ascii_case("hex") {
         pg_decode_hex(&data)?
     } else if fmt.eq_ignore_ascii_case("escape") {
+        check_output_byte_size(data.len())?;
         bytea_decode_escape(&data)?
     } else {
         return Err(pg_unknown_encoding_error(&fmt));
@@ -676,6 +692,17 @@ mod tests {
             .to_string(),
             "Cannot use \" sha256 \": No such hash algorithm"
         );
+    }
+
+    #[test]
+    fn decode_output_size_projection_is_bounded() {
+        assert_eq!(base64_decoded_output_upper_bound("AAAA"), 3);
+        assert_eq!(base64_decoded_output_upper_bound("A A\nA\tA"), 3);
+        assert_eq!(hex_decoded_output_upper_bound("AB CD"), 2);
+        check_output_byte_size(MAX_STRING_OUTPUT_BYTES).unwrap();
+
+        let err = check_output_byte_size(MAX_STRING_OUTPUT_BYTES + 1).unwrap_err();
+        assert!(err.to_string().contains("requested length too large"));
     }
 
     #[test]

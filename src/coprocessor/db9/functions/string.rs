@@ -470,21 +470,16 @@ pub(in super::super) fn eval_initcap_function(
     eval_unary_function(function_name, args, |value| match value {
         StoredValue::Text(text) => {
             let mut result = String::with_capacity(text.len());
-            let mut projected_len = 0usize;
             let mut capitalize_next = true;
             for ch in text.chars() {
                 if ch.is_whitespace() || !ch.is_alphanumeric() {
-                    add_initcap_projected_len(&mut projected_len, ch.len_utf8())?;
                     capitalize_next = true;
                     push_char_checked(&mut result, ch)?;
                 } else if capitalize_next {
-                    let mapped = simple_unicode_upper_char(ch);
-                    add_initcap_projected_len(&mut projected_len, mapped.len_utf8())?;
-                    push_char_checked(&mut result, mapped)?;
+                    push_case_mapping_checked(&mut result, ch.to_uppercase())?;
                     capitalize_next = false;
                 } else {
-                    add_initcap_projected_len(&mut projected_len, full_lowercase_len_utf8(ch))?;
-                    push_char_checked(&mut result, simple_unicode_lower_char(ch))?;
+                    push_case_mapping_checked(&mut result, ch.to_lowercase())?;
                 }
             }
             Ok(StoredValue::Text(result))
@@ -493,16 +488,11 @@ pub(in super::super) fn eval_initcap_function(
     })
 }
 
-fn add_initcap_projected_len(projected_len: &mut usize, mapped_len: usize) -> Result<()> {
-    let next_len = projected_len.saturating_add(mapped_len);
-    check_output_byte_size(next_len)?;
-    *projected_len = next_len;
+fn push_case_mapping_checked(out: &mut String, mapping: impl Iterator<Item = char>) -> Result<()> {
+    for mapped in mapping {
+        push_char_checked(out, mapped)?;
+    }
     Ok(())
-}
-
-fn full_lowercase_len_utf8(ch: char) -> usize {
-    ch.to_lowercase()
-        .fold(0usize, |len, mapped| len.saturating_add(mapped.len_utf8()))
 }
 
 pub(in super::super) fn eval_ascii_function(
@@ -594,7 +584,7 @@ pub(in super::super) fn split_part_impl(
         return Err(Error::Other("field position must not be zero".to_owned()));
     }
     if delimiter.is_empty() {
-        return Ok(if field_num == 1 || field_num == -1 {
+        return Ok(if field_num.abs() == 1 {
             text.to_owned()
         } else {
             String::new()
@@ -605,7 +595,8 @@ pub(in super::super) fn split_part_impl(
     let index = if field_num > 0 {
         field_num - 1
     } else {
-        (parts.len() as i64).saturating_add(field_num)
+        // PostgreSQL 14+ supports negative field positions from the end.
+        parts.len() as i64 + field_num
     };
     Ok(if index < 0 {
         String::new()
@@ -1596,6 +1587,12 @@ mod tests {
         .unwrap_err();
         assert_eq!(overlay_overflow.to_string(), "integer out of range");
         assert!(matches!(overlay_overflow, Error::Other(ref msg) if msg == "integer out of range"));
+        assert_eq!(
+            eval_initcap_function("initcap", vec![StoredValue::Text("ßa".into())]).unwrap(),
+            StoredValue::Text("SSa".into())
+        );
+        assert_eq!(split_part_impl("a,b,c", ",", -1).unwrap(), "c");
+        assert_eq!(split_part_impl("a,b,c", ",", 2).unwrap(), "b");
     }
 
     #[test]
@@ -1913,6 +1910,100 @@ mod tests {
             )
             .unwrap(),
             StoredValue::Boolean(true)
+        );
+    }
+
+    #[test]
+    fn test_split_part_matches_pg_negative_index_semantics() {
+        assert_eq!(
+            eval_split_part_function(
+                "split_part",
+                vec![
+                    StoredValue::Text("a,b,c".into()),
+                    StoredValue::Text(",".into()),
+                    StoredValue::Int32(-1),
+                ],
+            )
+            .unwrap(),
+            StoredValue::Text("c".into())
+        );
+        assert_eq!(
+            eval_split_part_function(
+                "split_part",
+                vec![
+                    StoredValue::Text("a,b,c".into()),
+                    StoredValue::Text(",".into()),
+                    StoredValue::Int32(-2),
+                ],
+            )
+            .unwrap(),
+            StoredValue::Text("b".into())
+        );
+        assert_eq!(
+            eval_split_part_function(
+                "split_part",
+                vec![
+                    StoredValue::Text("a,b,c".into()),
+                    StoredValue::Text(",".into()),
+                    StoredValue::Int32(-4),
+                ],
+            )
+            .unwrap(),
+            StoredValue::Text(String::new())
+        );
+    }
+
+    #[test]
+    fn test_split_part_zero_rejects_with_pg_error() {
+        let err = eval_split_part_function(
+            "split_part",
+            vec![
+                StoredValue::Text("a,b,c".into()),
+                StoredValue::Text(",".into()),
+                StoredValue::Int32(0),
+            ],
+        )
+        .unwrap_err();
+        assert_eq!(err.to_string(), "field position must not be zero");
+    }
+
+    #[test]
+    fn test_split_part_empty_delimiter_matches_pg() {
+        assert_eq!(
+            eval_split_part_function(
+                "split_part",
+                vec![
+                    StoredValue::Text("abc".into()),
+                    StoredValue::Text(String::new()),
+                    StoredValue::Int32(1),
+                ],
+            )
+            .unwrap(),
+            StoredValue::Text("abc".into())
+        );
+        assert_eq!(
+            eval_split_part_function(
+                "split_part",
+                vec![
+                    StoredValue::Text("abc".into()),
+                    StoredValue::Text(String::new()),
+                    StoredValue::Int32(2),
+                ],
+            )
+            .unwrap(),
+            StoredValue::Text(String::new())
+        );
+        assert_eq!(
+            eval_split_part_function(
+                "split_part",
+                vec![
+                    StoredValue::Text("abc".into()),
+                    StoredValue::Text(String::new()),
+                    StoredValue::Int32(-1),
+                ],
+            )
+            .unwrap(),
+            StoredValue::Text("abc".into())
         );
     }
 

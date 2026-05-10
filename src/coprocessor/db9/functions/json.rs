@@ -5,6 +5,8 @@ use serde_json::value::RawValue;
 
 use super::super::*;
 
+const MAX_JSON_PATH_RECURSION_DEPTH: usize = 64;
+
 pub(in super::super) fn stored_value_to_json(value: &StoredValue) -> serde_json::Value {
     match value {
         StoredValue::Null => serde_json::Value::Null,
@@ -533,6 +535,7 @@ pub(in super::super) fn parse_pg_text_array_literal(value: &str) -> Result<Vec<O
         let mut in_quotes = false;
         let mut escape_next = false;
         let mut quoted = false;
+        let mut after_quoted = false;
 
         for ch in inner.chars() {
             if escape_next {
@@ -544,15 +547,32 @@ pub(in super::super) fn parse_pg_text_array_literal(value: &str) -> Result<Vec<O
             if in_quotes {
                 match ch {
                     '\\' => escape_next = true,
-                    '"' => in_quotes = false,
+                    '"' => {
+                        in_quotes = false;
+                        after_quoted = true;
+                    }
                     other => current.push(other),
+                }
+                continue;
+            }
+
+            if after_quoted {
+                match ch {
+                    ',' => {
+                        out.push(parse_pg_text_array_element(&current, true)?);
+                        current.clear();
+                        quoted = false;
+                        after_quoted = false;
+                    }
+                    whitespace if whitespace.is_whitespace() => {}
+                    _ => return Err(Error::Other("invalid text[] path literal".to_owned())),
                 }
                 continue;
             }
 
             match ch {
                 ',' => {
-                    out.push(parse_pg_text_array_element(&current, quoted));
+                    out.push(parse_pg_text_array_element(&current, quoted)?);
                     current.clear();
                     quoted = false;
                 }
@@ -561,6 +581,7 @@ pub(in super::super) fn parse_pg_text_array_literal(value: &str) -> Result<Vec<O
                     in_quotes = true;
                     quoted = true;
                 }
+                '"' => return Err(Error::Other("invalid text[] path literal".to_owned())),
                 '\\' => escape_next = true,
                 whitespace if quoted && whitespace.is_whitespace() => {}
                 other => {
@@ -573,21 +594,23 @@ pub(in super::super) fn parse_pg_text_array_literal(value: &str) -> Result<Vec<O
             return Err(Error::Other("invalid text[] path literal".to_owned()));
         }
 
-        out.push(parse_pg_text_array_element(&current, quoted));
+        out.push(parse_pg_text_array_element(&current, quoted)?);
         return Ok(out);
     }
     Ok(vec![Some(trimmed.to_owned())])
 }
 
-fn parse_pg_text_array_element(value: &str, quoted: bool) -> Option<String> {
+fn parse_pg_text_array_element(value: &str, quoted: bool) -> Result<Option<String>> {
     if quoted {
-        Some(value.to_owned())
+        Ok(Some(value.to_owned()))
     } else {
         let trimmed = value.trim();
         if trimmed.eq_ignore_ascii_case("NULL") {
-            None
+            Ok(None)
+        } else if trimmed.is_empty() {
+            Err(Error::Other("invalid text[] path literal".to_owned()))
         } else {
-            Some(trimmed.to_owned())
+            Ok(Some(trimmed.to_owned()))
         }
     }
 }
@@ -1070,7 +1093,7 @@ pub(in super::super) fn eval_json_build_object_function(
         )));
     }
 
-    let mut json_pairs = Vec::with_capacity(args.len() / 2);
+    let mut raw = String::from("{");
     for (index, chunk) in args.chunks(2).enumerate() {
         if matches!(chunk[0], StoredValue::Null) {
             return Err(Error::Other(format!(
@@ -1084,26 +1107,52 @@ pub(in super::super) fn eval_json_build_object_function(
             StoredValue::Text(value) => value.clone(),
             other => stored_value_to_string(other)?,
         };
+        let key_rendered = serde_json::Value::String(key).to_string();
         if jsonb_output {
-            json_pairs.push(format!(
-                "{}:{}",
-                serde_json::Value::String(key),
-                render_jsonb_text_pg_from_stored_value(&chunk[1])
-            ));
+            let value_rendered = render_jsonb_text_pg_from_stored_value(&chunk[1]);
+            let separator_len = usize::from(index > 0);
+            check_output_byte_size(raw.len().saturating_add(separator_len))?;
+            if index > 0 {
+                raw.push(',');
+            }
+            check_output_byte_size(
+                raw.len()
+                    .saturating_add(key_rendered.len())
+                    .saturating_add(1)
+                    .saturating_add(value_rendered.len()),
+            )?;
+            raw.push_str(&key_rendered);
+            raw.push(':');
+            raw.push_str(&value_rendered);
         } else {
-            json_pairs.push(format!(
-                "{} : {}",
-                serde_json::Value::String(key),
-                render_json_text_pg_from_stored_value(&chunk[1])
-            ));
+            let value_rendered = render_json_text_pg_from_stored_value(&chunk[1]);
+            let separator_len = if index > 0 { 2 } else { 0 };
+            check_output_byte_size(raw.len().saturating_add(separator_len))?;
+            if index > 0 {
+                raw.push_str(", ");
+            }
+            check_output_byte_size(
+                raw.len()
+                    .saturating_add(key_rendered.len())
+                    .saturating_add(3)
+                    .saturating_add(value_rendered.len()),
+            )?;
+            raw.push_str(&key_rendered);
+            raw.push_str(" : ");
+            raw.push_str(&value_rendered);
         }
     }
 
     if jsonb_output {
-        let raw = format!("{{{}}}", json_pairs.join(","));
-        Ok(StoredValue::Jsonb(format_jsonb_pg_str(&raw)))
+        check_output_byte_size(raw.len().saturating_add(1))?;
+        raw.push('}');
+        let formatted = format_jsonb_pg_str(&raw);
+        check_output_byte_size(formatted.len())?;
+        Ok(StoredValue::Jsonb(formatted))
     } else {
-        Ok(StoredValue::Json(format!("{{{}}}", json_pairs.join(", "))))
+        check_output_byte_size(raw.len().saturating_add(1))?;
+        raw.push('}');
+        Ok(StoredValue::Json(raw))
     }
 }
 
@@ -1616,9 +1665,13 @@ pub(in super::super) fn eval_jsonb_set_function(
         path: &[StoredValue],
         new_value: serde_json::Value,
         create_missing: bool,
+        path_offset: usize,
     ) -> Result<bool> {
         if path.is_empty() {
             return Ok(false);
+        }
+        if path_offset >= MAX_JSON_PATH_RECURSION_DEPTH {
+            return Err(Error::Other("json path is too deep".to_owned()));
         }
         let key = match &path[0] {
             StoredValue::Text(value) => value.clone(),
@@ -1632,7 +1685,13 @@ pub(in super::super) fn eval_jsonb_set_function(
                         return Ok(true);
                     }
                 } else if let Some(child) = values.get_mut(&key) {
-                    return set_at_path(child, &path[1..], new_value, create_missing);
+                    return set_at_path(
+                        child,
+                        &path[1..],
+                        new_value,
+                        create_missing,
+                        path_offset + 1,
+                    );
                 }
             }
             serde_json::Value::Array(values) => {
@@ -1671,6 +1730,7 @@ pub(in super::super) fn eval_jsonb_set_function(
                             &path[1..],
                             new_value,
                             create_missing,
+                            path_offset + 1,
                         );
                     }
                 }
@@ -1690,19 +1750,10 @@ pub(in super::super) fn eval_jsonb_set_function(
     }
 
     if path.is_empty() {
-        if matches!(
-            json_value,
-            serde_json::Value::Null
-                | serde_json::Value::Bool(_)
-                | serde_json::Value::Number(_)
-                | serde_json::Value::String(_)
-        ) {
-            return Err(Error::Other("cannot set path in scalar".to_owned()));
-        }
-        return Ok(StoredValue::Jsonb(json_str));
+        return Ok(StoredValue::Jsonb(format_jsonb_pg(&new_value)));
     }
 
-    set_at_path(&mut json_value, &path, new_value, create_missing)?;
+    set_at_path(&mut json_value, &path, new_value, create_missing, 0)?;
     Ok(StoredValue::Jsonb(format_jsonb_pg(&json_value)))
 }
 
@@ -1782,6 +1833,9 @@ pub(in super::super) fn eval_jsonb_insert_function(
     ) -> Result<bool> {
         if path.is_empty() {
             return Ok(false);
+        }
+        if path_offset >= MAX_JSON_PATH_RECURSION_DEPTH {
+            return Err(Error::Other("json path is too deep".to_owned()));
         }
         let key = match &path[0] {
             StoredValue::Text(value) => value.clone(),
@@ -1870,16 +1924,7 @@ pub(in super::super) fn eval_jsonb_insert_function(
     }
 
     if path.is_empty() {
-        if matches!(
-            json_value,
-            serde_json::Value::Null
-                | serde_json::Value::Bool(_)
-                | serde_json::Value::Number(_)
-                | serde_json::Value::String(_)
-        ) {
-            return Err(Error::Other("cannot set path in scalar".to_owned()));
-        }
-        return Ok(StoredValue::Jsonb(json_str));
+        return Ok(StoredValue::Jsonb(format_jsonb_pg(&new_value)));
     }
 
     insert_at_path(&mut json_value, &path, new_value, insert_after, 0)?;
@@ -2047,4 +2092,127 @@ pub(in super::super) fn eval_json_exists_all_function(
     };
 
     Ok(StoredValue::Boolean(exists_all))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn nested_json_object(depth: usize) -> String {
+        let mut json = "0".to_owned();
+        for _ in 0..depth {
+            json = format!("{{\"a\":{}}}", json);
+        }
+        json
+    }
+
+    fn repeated_json_path(depth: usize) -> StoredValue {
+        StoredValue::Array(
+            (0..depth)
+                .map(|_| StoredValue::Text("a".to_owned()))
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn jsonb_set_and_insert_reject_excessive_path_depth() {
+        let deep_json = StoredValue::Jsonb(nested_json_object(MAX_JSON_PATH_RECURSION_DEPTH + 1));
+        let deep_path = repeated_json_path(MAX_JSON_PATH_RECURSION_DEPTH + 1);
+
+        let err = eval_jsonb_set_function(
+            "jsonb_set",
+            vec![
+                deep_json.clone(),
+                deep_path.clone(),
+                StoredValue::Jsonb("1".to_owned()),
+            ],
+        )
+        .unwrap_err();
+        assert_eq!(err.to_string(), "json path is too deep");
+
+        let err = eval_jsonb_insert_function(
+            "jsonb_insert",
+            vec![deep_json, deep_path, StoredValue::Jsonb("1".to_owned())],
+        )
+        .unwrap_err();
+        assert_eq!(err.to_string(), "json path is too deep");
+    }
+
+    #[test]
+    fn jsonb_set_and_insert_empty_path_return_new_value() {
+        assert_eq!(
+            eval_jsonb_set_function(
+                "jsonb_set",
+                vec![
+                    StoredValue::Jsonb("{\"a\":1}".to_owned()),
+                    StoredValue::Array(vec![]),
+                    StoredValue::Jsonb("2".to_owned()),
+                ],
+            )
+            .unwrap(),
+            StoredValue::Jsonb("2".to_owned())
+        );
+        assert_eq!(
+            eval_jsonb_insert_function(
+                "jsonb_insert",
+                vec![
+                    StoredValue::Jsonb("{\"a\":1}".to_owned()),
+                    StoredValue::Array(vec![]),
+                    StoredValue::Jsonb("2".to_owned()),
+                ],
+            )
+            .unwrap(),
+            StoredValue::Jsonb("2".to_owned())
+        );
+        assert_eq!(
+            eval_jsonb_set_function(
+                "jsonb_set",
+                vec![
+                    StoredValue::Jsonb("1".to_owned()),
+                    StoredValue::Array(vec![]),
+                    StoredValue::Jsonb("2".to_owned()),
+                ],
+            )
+            .unwrap(),
+            StoredValue::Jsonb("2".to_owned())
+        );
+        assert_eq!(
+            eval_jsonb_insert_function(
+                "jsonb_insert",
+                vec![
+                    StoredValue::Jsonb("1".to_owned()),
+                    StoredValue::Array(vec![]),
+                    StoredValue::Jsonb("2".to_owned()),
+                ],
+            )
+            .unwrap(),
+            StoredValue::Jsonb("2".to_owned())
+        );
+    }
+
+    #[test]
+    fn json_build_object_rejects_outputs_above_scalar_limit() {
+        for jsonb_output in [false, true] {
+            let err = eval_json_build_object_function(
+                "json_build_object",
+                vec![
+                    StoredValue::Text("k".to_owned()),
+                    StoredValue::Text("a".repeat(MAX_STRING_OUTPUT_BYTES)),
+                ],
+                jsonb_output,
+            )
+            .unwrap_err();
+            assert!(err.to_string().contains("requested length too large"));
+        }
+    }
+
+    #[test]
+    fn parse_pg_text_array_literal_rejects_trailing_junk_after_quoted_items() {
+        assert_eq!(
+            parse_pg_text_array_literal("{\"a\",NULL,\"b,c\"}").unwrap(),
+            vec![Some("a".to_owned()), None, Some("b,c".to_owned())]
+        );
+        parse_pg_text_array_literal("{\"a\"b}").unwrap_err();
+        parse_pg_text_array_literal("{,}").unwrap_err();
+    }
 }

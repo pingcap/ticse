@@ -522,11 +522,7 @@ pub(in super::super) fn eval_acos_function(
 }
 
 pub(in super::super) fn pg_like_cbrt(value: f64) -> f64 {
-    if value == 0.0 {
-        0.0
-    } else {
-        value.signum() * ((value.abs().ln() / 3.0).exp())
-    }
+    value.cbrt()
 }
 
 pub(in super::super) fn eval_power_function(
@@ -992,5 +988,17 @@ pub(in super::super) fn eval_round_function(
         StoredValue::Int32(value) => Ok(StoredValue::Float64(round_float8_pg(value as f64))),
         StoredValue::Int64(value) => Ok(StoredValue::Float64(round_float8_pg(value as f64))),
         _ => Ok(StoredValue::Null),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pg_like_cbrt_matches_standard_library() {
+        assert_eq!(pg_like_cbrt(27.0), 3.0);
+        assert_eq!(pg_like_cbrt(-8.0), -2.0);
+        assert_eq!(pg_like_cbrt(0.0), 0.0);
     }
 }
