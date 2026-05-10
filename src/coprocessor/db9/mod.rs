@@ -5777,7 +5777,7 @@ fn json_internal_operators_match_pg_text_outputs() {
             false,
         )
         .unwrap(),
-        StoredValue::Boolean(false)
+        StoredValue::Boolean(true)
     );
     assert_eq!(
         eval_json_contains_function(

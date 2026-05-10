@@ -184,64 +184,8 @@ pub(in super::super) fn format_jsonb_pg_str(raw: &str) -> String {
 }
 
 fn try_format_jsonb_pg_raw_str(raw: &str) -> std::result::Result<String, ()> {
-    let mut out = String::new();
-    write_jsonb_pg_raw(&mut out, raw.trim())?;
-    Ok(out)
-}
-
-fn write_jsonb_pg_raw(out: &mut String, raw: &str) -> std::result::Result<(), ()> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err(());
-    }
-
-    match trimmed.as_bytes()[0] {
-        b'n' if trimmed == "null" => out.push_str("null"),
-        b't' if trimmed == "true" => out.push_str("true"),
-        b'f' if trimmed == "false" => out.push_str("false"),
-        b'"' => {
-            let value = serde_json::from_str::<String>(trimmed).map_err(|_| ())?;
-            out.push_str(&serde_json::to_string(&value).map_err(|_| ())?);
-        }
-        b'-' | b'0'..=b'9' => {
-            let _: serde_json::Number = serde_json::from_str(trimmed).map_err(|_| ())?;
-            out.push_str(trimmed);
-        }
-        b'[' => {
-            let values = serde_json::from_str::<Vec<Box<RawValue>>>(trimmed).map_err(|_| ())?;
-            out.push('[');
-            for (index, value) in values.iter().enumerate() {
-                if index > 0 {
-                    out.push_str(", ");
-                }
-                write_jsonb_pg_raw(out, value.get())?;
-            }
-            out.push(']');
-        }
-        b'{' => {
-            let values =
-                serde_json::from_str::<BTreeMap<String, Box<RawValue>>>(trimmed).map_err(|_| ())?;
-            let mut items: Vec<(&String, &Box<RawValue>)> = values.iter().collect();
-            items.sort_by(|(left_key, _), (right_key, _)| {
-                match left_key.len().cmp(&right_key.len()) {
-                    std::cmp::Ordering::Equal => left_key.cmp(right_key),
-                    other => other,
-                }
-            });
-            out.push('{');
-            for (index, (key, value)) in items.iter().enumerate() {
-                if index > 0 {
-                    out.push_str(", ");
-                }
-                out.push_str(&serde_json::to_string(key).map_err(|_| ())?);
-                out.push_str(": ");
-                write_jsonb_pg_raw(out, value.get())?;
-            }
-            out.push('}');
-        }
-        _ => return Err(()),
-    }
-    Ok(())
+    let value = serde_json::from_str::<serde_json::Value>(raw.trim()).map_err(|_| ())?;
+    Ok(format_jsonb_pg(&value))
 }
 
 pub(in super::super) fn sorted_jsonb_object_items(
@@ -516,10 +460,9 @@ fn jsonb_comparable_contains(
                 .iter()
                 .all(|containee_elem| jsonb_array_member_contains(container, containee_elem))
         }
-        (JsonbComparableValue::Array(container), containee) => match containee {
-            JsonbComparableValue::Object(_) => false,
-            _ => jsonb_array_member_contains(container, containee),
-        },
+        (JsonbComparableValue::Array(container), containee) => {
+            jsonb_array_member_contains(container, containee)
+        }
         _ => jsonb_comparable_eq(container, containee),
     }
 }
@@ -2246,6 +2189,15 @@ mod tests {
             .unwrap_err();
             assert!(err.to_string().contains("requested length too large"));
         }
+    }
+
+    #[test]
+    fn format_jsonb_pg_str_formats_nested_json_and_preserves_invalid_input() {
+        assert_eq!(
+            format_jsonb_pg_str(r#"{"b":{"d":1,"c":2},"a":[3,2]}"#),
+            r#"{"a": [3, 2], "b": {"c": 2, "d": 1}}"#
+        );
+        assert_eq!(format_jsonb_pg_str("not json"), "not json");
     }
 
     #[test]
