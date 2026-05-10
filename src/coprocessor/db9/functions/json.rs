@@ -1206,6 +1206,28 @@ pub(in super::super) fn eval_json_build_object_function(
         )));
     }
 
+    if jsonb_output {
+        let mut object = serde_json::Map::new();
+        for (index, chunk) in args.chunks(2).enumerate() {
+            if matches!(chunk[0], StoredValue::Null) {
+                return Err(Error::Other(format!(
+                    "DB9 function '{}' argument {}: key must not be null",
+                    function_name,
+                    index * 2 + 1
+                )));
+            }
+
+            let key = match &chunk[0] {
+                StoredValue::Text(value) => value.clone(),
+                other => stored_value_to_string(other)?,
+            };
+            object.insert(key, stored_value_to_json(&chunk[1])?);
+        }
+        let formatted = format_jsonb_pg(&serde_json::Value::Object(object))?;
+        check_output_byte_size(formatted.len())?;
+        return Ok(StoredValue::Jsonb(formatted));
+    }
+
     let mut raw = String::from("{");
     for (index, chunk) in args.chunks(2).enumerate() {
         if matches!(chunk[0], StoredValue::Null) {
@@ -1221,52 +1243,26 @@ pub(in super::super) fn eval_json_build_object_function(
             other => stored_value_to_string(other)?,
         };
         let key_rendered = serde_json::Value::String(key).to_string();
-        if jsonb_output {
-            let value_rendered = render_jsonb_text_pg_from_stored_value(&chunk[1])?;
-            let separator_len = usize::from(index > 0);
-            check_output_byte_size(raw.len().saturating_add(separator_len))?;
-            if index > 0 {
-                raw.push(',');
-            }
-            check_output_byte_size(
-                raw.len()
-                    .saturating_add(key_rendered.len())
-                    .saturating_add(1)
-                    .saturating_add(value_rendered.len()),
-            )?;
-            raw.push_str(&key_rendered);
-            raw.push(':');
-            raw.push_str(&value_rendered);
-        } else {
-            let value_rendered = render_json_text_pg_from_stored_value(&chunk[1])?;
-            let separator_len = if index > 0 { 2 } else { 0 };
-            check_output_byte_size(raw.len().saturating_add(separator_len))?;
-            if index > 0 {
-                raw.push_str(", ");
-            }
-            check_output_byte_size(
-                raw.len()
-                    .saturating_add(key_rendered.len())
-                    .saturating_add(3)
-                    .saturating_add(value_rendered.len()),
-            )?;
-            raw.push_str(&key_rendered);
-            raw.push_str(" : ");
-            raw.push_str(&value_rendered);
+        let value_rendered = render_json_text_pg_from_stored_value(&chunk[1])?;
+        let separator_len = if index > 0 { 2 } else { 0 };
+        check_output_byte_size(raw.len().saturating_add(separator_len))?;
+        if index > 0 {
+            raw.push_str(", ");
         }
+        check_output_byte_size(
+            raw.len()
+                .saturating_add(key_rendered.len())
+                .saturating_add(3)
+                .saturating_add(value_rendered.len()),
+        )?;
+        raw.push_str(&key_rendered);
+        raw.push_str(" : ");
+        raw.push_str(&value_rendered);
     }
 
-    if jsonb_output {
-        check_output_byte_size(raw.len().saturating_add(1))?;
-        raw.push('}');
-        let formatted = format_jsonb_pg_str(&raw);
-        check_output_byte_size(formatted.len())?;
-        Ok(StoredValue::Jsonb(formatted))
-    } else {
-        check_output_byte_size(raw.len().saturating_add(1))?;
-        raw.push('}');
-        Ok(StoredValue::Json(raw))
-    }
+    check_output_byte_size(raw.len().saturating_add(1))?;
+    raw.push('}');
+    Ok(StoredValue::Json(raw))
 }
 
 pub(in super::super) fn eval_json_build_array_function(
@@ -1275,12 +1271,13 @@ pub(in super::super) fn eval_json_build_array_function(
     jsonb_output: bool,
 ) -> Result<StoredValue> {
     Ok(if jsonb_output {
-        let values: Vec<String> = args
+        let values: Vec<serde_json::Value> = args
             .iter()
-            .map(render_jsonb_text_pg_from_stored_value)
+            .map(stored_value_to_json)
             .collect::<Result<Vec<_>>>()?;
-        let raw = format!("[{}]", values.join(","));
-        StoredValue::Jsonb(format_jsonb_pg_str(&raw))
+        let formatted = format_jsonb_pg(&serde_json::Value::Array(values))?;
+        check_output_byte_size(formatted.len())?;
+        StoredValue::Jsonb(formatted)
     } else {
         StoredValue::Json(render_json_text_pg_array(&args)?)
     })
