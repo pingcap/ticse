@@ -1731,6 +1731,14 @@ fn jsonb_insert_existing_key_message() -> String {
         .to_owned()
 }
 
+fn jsonb_path_not_integer_message(path_offset: usize, key: &str) -> String {
+    format!(
+        "path element at position {} is not an integer: \"{}\"",
+        path_offset + 1,
+        key
+    )
+}
+
 pub(in super::super) fn eval_jsonb_set_function(
     function_name: &str,
     args: Vec<StoredValue>,
@@ -1833,9 +1841,9 @@ pub(in super::super) fn eval_jsonb_set_function(
                 }
             }
             serde_json::Value::Array(values) => {
-                let raw_index = key.parse::<isize>().map_err(|_| {
-                    Error::Other(format!("invalid input syntax for type integer: \"{key}\""))
-                })?;
+                let raw_index = key
+                    .parse::<isize>()
+                    .map_err(|_| Error::Other(jsonb_path_not_integer_message(path_offset, &key)))?;
                 let index = if raw_index >= 0 {
                     Some(raw_index as usize)
                 } else {
@@ -1888,12 +1896,7 @@ pub(in super::super) fn eval_jsonb_set_function(
     }
 
     if path.is_empty() {
-        return match json_value {
-            serde_json::Value::Object(_) | serde_json::Value::Array(_) => {
-                Ok(StoredValue::Jsonb(format_jsonb_pg(&json_value)?))
-            }
-            _ => Err(Error::Other("cannot set path in scalar".to_owned())),
-        };
+        return Ok(StoredValue::Jsonb(format_jsonb_pg(&new_value)?));
     }
 
     set_at_path(&mut json_value, &path, new_value, create_missing, 0)?;
@@ -2003,13 +2006,9 @@ pub(in super::super) fn eval_jsonb_insert_function(
                 }
             }
             serde_json::Value::Array(values) => {
-                let raw_index = key.parse::<isize>().map_err(|_| {
-                    Error::Other(format!(
-                        "path element at position {} is not an integer: \"{}\"",
-                        path_offset + 1,
-                        key
-                    ))
-                })?;
+                let raw_index = key
+                    .parse::<isize>()
+                    .map_err(|_| Error::Other(jsonb_path_not_integer_message(path_offset, &key)))?;
                 let len = values.len();
                 let access_index = if raw_index >= 0 {
                     ((raw_index as usize) < len).then_some(raw_index as usize)
@@ -2331,7 +2330,7 @@ mod tests {
     }
 
     #[test]
-    fn jsonb_set_and_insert_empty_path_match_pg_behavior() {
+    fn jsonb_set_empty_path_returns_new_value_and_insert_keeps_existing_behavior() {
         assert_eq!(
             eval_jsonb_set_function(
                 "jsonb_set",
@@ -2342,7 +2341,19 @@ mod tests {
                 ],
             )
             .unwrap(),
-            StoredValue::Jsonb("{\"a\": 1}".to_owned())
+            StoredValue::Jsonb("2".to_owned())
+        );
+        assert_eq!(
+            eval_jsonb_set_function(
+                "jsonb_set",
+                vec![
+                    StoredValue::Jsonb("1".to_owned()),
+                    StoredValue::Array(vec![]),
+                    StoredValue::Jsonb("2".to_owned()),
+                ],
+            )
+            .unwrap(),
+            StoredValue::Jsonb("2".to_owned())
         );
         assert_eq!(
             eval_jsonb_insert_function(
@@ -2356,16 +2367,6 @@ mod tests {
             .unwrap(),
             StoredValue::Jsonb("{\"a\": 1}".to_owned())
         );
-        let err = eval_jsonb_set_function(
-            "jsonb_set",
-            vec![
-                StoredValue::Jsonb("1".to_owned()),
-                StoredValue::Array(vec![]),
-                StoredValue::Jsonb("2".to_owned()),
-            ],
-        )
-        .unwrap_err();
-        assert_eq!(err.to_string(), "cannot set path in scalar");
 
         let err = eval_jsonb_insert_function(
             "jsonb_insert",
@@ -2377,6 +2378,23 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.to_string(), "cannot set path in scalar");
+    }
+
+    #[test]
+    fn jsonb_set_rejects_non_integer_array_path_with_pg_like_message() {
+        let err = eval_jsonb_set_function(
+            "jsonb_set",
+            vec![
+                StoredValue::Jsonb("[1,2,3]".to_owned()),
+                StoredValue::Array(vec![StoredValue::Text("x".to_owned())]),
+                StoredValue::Jsonb("42".to_owned()),
+            ],
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            r#"path element at position 1 is not an integer: "x""#
+        );
     }
 
     #[test]
