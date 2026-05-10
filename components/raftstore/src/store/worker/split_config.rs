@@ -124,7 +124,8 @@ impl SplitConfig {
                 ("split_balance_score or split_contained_score should be between 0 and 1.").into(),
             );
         }
-        if self.sample_num >= self.qps_threshold() {
+        // Skip this check when qps_threshold is 0 (QPS-based splitting disabled).
+        if self.qps_threshold() > 0 && self.sample_num >= self.qps_threshold() {
             return Err(
                 ("sample_num should be less than qps_threshold for load-base-split.").into(),
             );

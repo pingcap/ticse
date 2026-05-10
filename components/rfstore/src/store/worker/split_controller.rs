@@ -83,11 +83,11 @@ where
     if key_ranges_providers.is_empty() {
         return sampled_key_ranges;
     }
-    let prefix_sum = prefix_sum_mut(key_ranges_providers.iter_mut(), |key_ranges_provider| {
+    let mut prefix_sum = prefix_sum_mut(key_ranges_providers.iter_mut(), |key_ranges_provider| {
         key_ranges_getter(key_ranges_provider).len()
     });
     // The last sum is the number of all the key ranges.
-    let all_key_ranges_num = *prefix_sum.last().unwrap();
+    let mut all_key_ranges_num = *prefix_sum.last().unwrap();
     if all_key_ranges_num == 0 {
         return sampled_key_ranges;
     }
@@ -124,6 +124,16 @@ where
         if !key_ranges.is_empty() {
             let j = rng.gen_range(0..key_ranges.len());
             sampled_key_ranges.push(key_ranges.remove(j)); // Sampling without replacement
+            // Recompute prefix sums after removal to keep selection probabilities correct.
+            let mut remaining = 0;
+            for (idx, provider) in key_ranges_providers.iter_mut().enumerate() {
+                remaining += key_ranges_getter(provider).len();
+                prefix_sum[idx] = remaining;
+            }
+            all_key_ranges_num = remaining;
+            if all_key_ranges_num == 0 {
+                break;
+            }
         }
     }
     if sample_loop_count == 0 {
@@ -627,12 +637,13 @@ impl AutoSplitController {
                 .with_label_values(&["read"])
                 .observe(qps as f64);
 
-            // 1. If the QPS or the byte does not meet the threshold, skip.
+            // 1. If the QPS or the byte does not meet the threshold, skip. A threshold of 0
+            //    means the corresponding trigger is disabled, so the region always passes
+            //    that check.
             // 2. If the Unified Read Pool or the region is not hot enough, skip.
-            if qps < self.cfg.qps_threshold()
-                && byte < self.cfg.byte_threshold()
-                && (!is_unified_read_pool_busy || !is_region_busy)
-            {
+            let qps_hot = self.cfg.qps_threshold() > 0 && qps >= self.cfg.qps_threshold();
+            let byte_hot = self.cfg.byte_threshold() > 0 && byte >= self.cfg.byte_threshold();
+            if !qps_hot && !byte_hot && (!is_unified_read_pool_busy || !is_region_busy) {
                 self.recorders.remove_entry(&region_id);
                 continue;
             }

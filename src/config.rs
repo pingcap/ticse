@@ -1429,8 +1429,10 @@ pub struct UnifiedReadPoolConfig {
     #[online_config(skip)]
     pub max_tasks_per_worker: usize,
     pub auto_adjust_pool_size: bool,
-    /// Maximum CPU usage percentage for the unified read pool (0.0-1.0).
-    /// When set to 0, uses the busy thread scaling algorithm only.
+    /// Maximum CPU usage fraction for the unified read pool scale-out cap
+    /// (0.0-1.0). When > 0, the scale-out target is capped to
+    /// `cpu_threshold * cpu_quota` cores. When set to 0, the full cpu_quota
+    /// is used for scale-out decisions (no cap).
     pub cpu_threshold: f64,
     // FIXME: Add more configs when they are effective in yatp
     pub use_tokio: bool,
@@ -1469,7 +1471,7 @@ impl UnifiedReadPoolConfig {
         }
         // disable auto_adjust_pool_size when tokio is used.
         if self.use_tokio && self.auto_adjust_pool_size {
-            return Err("aauto_adjust_pool_size is not supported when tokio is used".into());
+            return Err("auto_adjust_pool_size is not supported when tokio is used".into());
         }
         Ok(())
     }
