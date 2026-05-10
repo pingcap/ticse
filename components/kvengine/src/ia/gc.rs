@@ -46,7 +46,17 @@ pub type Result<T> = std::result::Result<T, Error>;
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
 pub struct IaGcConfig {
-    pub meta_lifetime: ReadableDuration,
+    /// The lifetime of live local table meta files.
+    ///
+    /// Access paths refresh the local file mtime at a throttled interval. If a
+    /// live table meta is removed after this lifetime, later access can reload
+    /// it from DFS.
+    #[serde(alias = "meta-lifetime")]
+    pub live_meta_lifetime: ReadableDuration,
+    /// The lifetime of not-live local table meta files.
+    ///
+    /// This is set by rfstore from `local_file_gc_timeout`.
+    pub not_live_meta_lifetime: ReadableDuration,
     pub segment_interval: ReadableDuration,
     pub tmp_lifetime: ReadableDuration,
 }
@@ -54,7 +64,8 @@ pub struct IaGcConfig {
 impl Default for IaGcConfig {
     fn default() -> Self {
         Self {
-            meta_lifetime: ReadableDuration::days(1),
+            live_meta_lifetime: ReadableDuration::days(1),
+            not_live_meta_lifetime: ReadableDuration::minutes(30),
             segment_interval: ReadableDuration::days(1),
             tmp_lifetime: ReadableDuration::minutes(1),
         }
@@ -65,11 +76,22 @@ impl Default for IaGcConfig {
 impl IaGcConfig {
     pub fn new_for_test() -> Self {
         Self {
-            meta_lifetime: ReadableDuration::secs(30),
+            live_meta_lifetime: ReadableDuration::secs(30),
+            not_live_meta_lifetime: ReadableDuration::secs(30),
             segment_interval: ReadableDuration::secs(0), // Run on every `interval`.
             tmp_lifetime: ReadableDuration::secs(10),
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IaFileGcState {
+    /// The file is still referenced by current shard metadata.
+    Live,
+    /// The file is no longer referenced by current shard metadata.
+    NotLive,
+    /// The file may still be used by pending operations and must not be GCed.
+    Protected,
 }
 
 macro_rules! try_exists {
@@ -107,18 +129,22 @@ impl IaGcRunner {
         }
     }
 
-    pub fn run(&mut self, ignore: impl Fn(u64) -> bool) {
-        if let Err(err) = self.meta_file_gc(&ignore) {
+    pub fn set_config(&mut self, config: IaGcConfig) {
+        self.config = config;
+    }
+
+    pub fn run(&mut self, state_of: impl Fn(u64) -> IaFileGcState) {
+        if let Err(err) = self.meta_file_gc(&state_of) {
             error!("ia gc: meta file gc failed"; "err" => ?err);
             debug_assert!(false, "meta file gc failed: {:?}", err);
         }
-        if let Err(err) = self.segment_gc(ignore) {
+        if let Err(err) = self.segment_gc(state_of) {
             error!("ia gc: segment gc failed"; "err" => ?err);
             debug_assert!(false, "segment gc failed: {:?}", err);
         }
     }
 
-    pub fn meta_file_gc(&mut self, ignore: impl Fn(u64) -> bool) -> Result<usize> {
+    pub fn meta_file_gc(&mut self, state_of: impl Fn(u64) -> IaFileGcState) -> Result<usize> {
         let mut removed_count = 0;
         for meta_path in self.meta_paths.iter() {
             removed_count += Self::walk_dir(
@@ -126,7 +152,7 @@ impl IaGcRunner {
                 &[TABLE_META_LOCAL_FILE_SUFFIX, TEMPORARY_FILE_SUFFIX],
                 |extension, path, entry| {
                     if extension == TABLE_META_LOCAL_FILE_SUFFIX {
-                        self.handle_meta_file(path, &entry, &ignore)
+                        self.handle_meta_file(path, &entry, &state_of)
                     } else if extension == TEMPORARY_FILE_SUFFIX {
                         self.handle_temp(path, &entry)
                     } else {
@@ -142,7 +168,7 @@ impl IaGcRunner {
         &self,
         path: &Path,
         entry: &DirEntry,
-        ignore: impl Fn(u64) -> bool,
+        state_of: impl Fn(u64) -> IaFileGcState,
     ) -> Result<bool /* is_removed */> {
         let filename = path
             .file_name()
@@ -153,16 +179,18 @@ impl IaGcRunner {
             warn!("ia gc: invalid filename of table meta"; "path" => ?path);
             return Ok(false);
         };
-        if ignore(file_id) {
-            return Ok(false);
-        }
+        let lifetime = match state_of(file_id) {
+            IaFileGcState::Live => self.config.live_meta_lifetime.0,
+            IaFileGcState::NotLive => self.config.not_live_meta_lifetime.0,
+            IaFileGcState::Protected => return Ok(false),
+        };
         let metadata = try_exists!(entry.metadata()).ctx("gc.metadata")?;
         let modified_dur = metadata
             .modified()
             .ctx("gc.modified")?
             .elapsed()
             .unwrap_or_default();
-        if modified_dur > self.config.meta_lifetime.0 {
+        if modified_dur > lifetime {
             self.ia_mgr.remove_table_meta(file_id);
             let is_removed = self
                 .remove_file(path)
@@ -173,7 +201,7 @@ impl IaGcRunner {
         Ok(false)
     }
 
-    pub fn segment_gc(&mut self, ignore: impl Fn(u64) -> bool) -> Result<usize> {
+    pub fn segment_gc(&mut self, state_of: impl Fn(u64) -> IaFileGcState) -> Result<usize> {
         if self.segment_paths.is_empty() {
             return Ok(0);
         };
@@ -189,7 +217,7 @@ impl IaGcRunner {
                 &[SEGMENT_LOCAL_FILE_SUFFIX, TEMPORARY_FILE_SUFFIX],
                 |extension, path, entry| {
                     if extension == SEGMENT_LOCAL_FILE_SUFFIX {
-                        self.handle_segment(path, &ignore)
+                        self.handle_segment(path, &state_of)
                     } else if extension == TEMPORARY_FILE_SUFFIX {
                         self.handle_temp(path, &entry)
                     } else {
@@ -204,7 +232,7 @@ impl IaGcRunner {
     fn handle_segment(
         &self,
         path: &Path,
-        ignore: impl Fn(u64) -> bool,
+        state_of: impl Fn(u64) -> IaFileGcState,
     ) -> Result<bool /* is_removed */> {
         let file_name = path
             .file_name()
@@ -214,7 +242,7 @@ impl IaGcRunner {
             debug_assert!(false, "illegal segment file name: {:?}", file_name.as_ref());
             return Ok(false);
         };
-        if ignore(segment_ident.file_id) {
+        if state_of(segment_ident.file_id) != IaFileGcState::NotLive {
             return Ok(false);
         }
         if !self.ia_mgr.contains_segment(segment_ident) {

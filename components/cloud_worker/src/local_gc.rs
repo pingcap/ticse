@@ -3,7 +3,7 @@
 use std::{path::PathBuf, sync::Arc};
 
 use kvengine::ia::{
-    gc::{IaGcConfig, IaGcRunner},
+    gc::{IaFileGcState, IaGcConfig, IaGcRunner},
     manager::IaManager,
 };
 use tikv_util::{config::ReadableDuration, info};
@@ -42,7 +42,7 @@ impl LocalGcRunner {
         info!("worker gc runner start"; "config" => ?self.config);
 
         while running.get() {
-            self.ia_runner.run(|_| false);
+            self.ia_runner.run(|_| IaFileGcState::NotLive);
 
             std::thread::sleep(self.config.interval.0);
         }
