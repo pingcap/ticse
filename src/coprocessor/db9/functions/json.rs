@@ -430,7 +430,7 @@ pub(in super::super) fn jsonb_values_equal(left: &str, right: &str) -> Result<bo
 enum JsonbComparableValue {
     Null,
     Bool(bool),
-    Number(String),
+    Number(BigDecimal),
     String(String),
     Array(Vec<JsonbComparableValue>),
     Object(BTreeMap<String, JsonbComparableValue>),
@@ -487,7 +487,9 @@ fn parse_jsonb_comparable_value_inner(raw: &str, depth: usize) -> Result<JsonbCo
         b'-' | b'0'..=b'9' => {
             let _: serde_json::Number = serde_json::from_str(trimmed)
                 .map_err(|err| Error::Other(format!("Invalid JSONB value: {err}")))?;
-            Ok(JsonbComparableValue::Number(trimmed.to_owned()))
+            BigDecimal::from_str(trimmed)
+                .map(JsonbComparableValue::Number)
+                .map_err(|err| Error::Other(format!("Invalid JSONB value: {err}")))
         }
         _ => Err(Error::Other(format!("Invalid JSONB value: {trimmed}"))),
     }
@@ -502,7 +504,7 @@ fn jsonb_comparable_eq(
         (JsonbComparableValue::Null, JsonbComparableValue::Null) => Ok(true),
         (JsonbComparableValue::Bool(left), JsonbComparableValue::Bool(right)) => Ok(left == right),
         (JsonbComparableValue::Number(left), JsonbComparableValue::Number(right)) => {
-            Ok(json_number_text_eq(left, right))
+            Ok(left == right)
         }
         (JsonbComparableValue::String(left), JsonbComparableValue::String(right)) => {
             Ok(left == right)
@@ -627,13 +629,6 @@ fn jsonb_array_member_contains_inner(
             }
             Ok(false)
         }
-    }
-}
-
-fn json_number_text_eq(left: &str, right: &str) -> bool {
-    match (BigDecimal::from_str(left), BigDecimal::from_str(right)) {
-        (Ok(left), Ok(right)) => left == right,
-        _ => false,
     }
 }
 
@@ -1871,12 +1866,9 @@ pub(in super::super) fn eval_jsonb_set_function(
         Ok(false)
     }
 
-    for (index, value) in path.iter().enumerate() {
+    for value in &path {
         if matches!(value, StoredValue::Null) {
-            return Err(Error::Other(format!(
-                "path element at position {} is null",
-                index + 1
-            )));
+            return Ok(StoredValue::Null);
         }
     }
 
@@ -2041,12 +2033,9 @@ pub(in super::super) fn eval_jsonb_insert_function(
         Ok(false)
     }
 
-    for (index, value) in path.iter().enumerate() {
+    for value in &path {
         if matches!(value, StoredValue::Null) {
-            return Err(Error::Other(format!(
-                "path element at position {} is null",
-                index + 1
-            )));
+            return Ok(StoredValue::Null);
         }
     }
 

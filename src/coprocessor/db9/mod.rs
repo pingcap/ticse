@@ -6300,6 +6300,18 @@ fn jsonb_set_matches_pg_sql_null_strictness() {
         eval_jsonb_set_function(
             "jsonb_set",
             vec![
+                StoredValue::Jsonb(r#"{"a":1}"#.to_owned()),
+                StoredValue::Array(vec![StoredValue::Null]),
+                StoredValue::Jsonb("42".to_owned()),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Null
+    );
+    assert_eq!(
+        eval_jsonb_set_function(
+            "jsonb_set",
+            vec![
                 StoredValue::Jsonb(r#"{"a,b":1}"#.to_owned()),
                 StoredValue::Text(r#"{a\,b}"#.to_owned()),
                 StoredValue::Jsonb("42".to_owned()),
@@ -6331,6 +6343,18 @@ fn jsonb_set_matches_pg_sql_null_strictness() {
         )
         .unwrap(),
         StoredValue::Jsonb(r#"{"a,b": [1, 2]}"#.to_owned())
+    );
+    assert_eq!(
+        eval_jsonb_insert_function(
+            "jsonb_insert",
+            vec![
+                StoredValue::Jsonb(r#"{"a":[1]}"#.to_owned()),
+                StoredValue::Array(vec![StoredValue::Text("a".to_owned()), StoredValue::Null,]),
+                StoredValue::Jsonb("2".to_owned()),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Null
     );
     assert_eq!(
         eval_jsonb_set_function(
