@@ -1750,7 +1750,12 @@ pub(in super::super) fn eval_jsonb_set_function(
     }
 
     if path.is_empty() {
-        return Ok(StoredValue::Jsonb(format_jsonb_pg(&new_value)));
+        return match json_value {
+            serde_json::Value::Object(_) | serde_json::Value::Array(_) => {
+                Ok(StoredValue::Jsonb(format_jsonb_pg(&json_value)))
+            }
+            _ => Err(Error::Other("cannot set path in scalar".to_owned())),
+        };
     }
 
     set_at_path(&mut json_value, &path, new_value, create_missing, 0)?;
@@ -1924,7 +1929,12 @@ pub(in super::super) fn eval_jsonb_insert_function(
     }
 
     if path.is_empty() {
-        return Ok(StoredValue::Jsonb(format_jsonb_pg(&new_value)));
+        return match json_value {
+            serde_json::Value::Object(_) | serde_json::Value::Array(_) => {
+                Ok(StoredValue::Jsonb(format_jsonb_pg(&json_value)))
+            }
+            _ => Err(Error::Other("cannot set path in scalar".to_owned())),
+        };
     }
 
     insert_at_path(&mut json_value, &path, new_value, insert_after, 0)?;
@@ -2139,7 +2149,7 @@ mod tests {
     }
 
     #[test]
-    fn jsonb_set_and_insert_empty_path_return_new_value() {
+    fn jsonb_set_and_insert_empty_path_match_pg_behavior() {
         assert_eq!(
             eval_jsonb_set_function(
                 "jsonb_set",
@@ -2150,7 +2160,7 @@ mod tests {
                 ],
             )
             .unwrap(),
-            StoredValue::Jsonb("2".to_owned())
+            StoredValue::Jsonb("{\"a\": 1}".to_owned())
         );
         assert_eq!(
             eval_jsonb_insert_function(
@@ -2162,32 +2172,29 @@ mod tests {
                 ],
             )
             .unwrap(),
-            StoredValue::Jsonb("2".to_owned())
+            StoredValue::Jsonb("{\"a\": 1}".to_owned())
         );
-        assert_eq!(
-            eval_jsonb_set_function(
-                "jsonb_set",
-                vec![
-                    StoredValue::Jsonb("1".to_owned()),
-                    StoredValue::Array(vec![]),
-                    StoredValue::Jsonb("2".to_owned()),
-                ],
-            )
-            .unwrap(),
-            StoredValue::Jsonb("2".to_owned())
-        );
-        assert_eq!(
-            eval_jsonb_insert_function(
-                "jsonb_insert",
-                vec![
-                    StoredValue::Jsonb("1".to_owned()),
-                    StoredValue::Array(vec![]),
-                    StoredValue::Jsonb("2".to_owned()),
-                ],
-            )
-            .unwrap(),
-            StoredValue::Jsonb("2".to_owned())
-        );
+        let err = eval_jsonb_set_function(
+            "jsonb_set",
+            vec![
+                StoredValue::Jsonb("1".to_owned()),
+                StoredValue::Array(vec![]),
+                StoredValue::Jsonb("2".to_owned()),
+            ],
+        )
+        .unwrap_err();
+        assert_eq!(err.to_string(), "cannot set path in scalar");
+
+        let err = eval_jsonb_insert_function(
+            "jsonb_insert",
+            vec![
+                StoredValue::Jsonb("1".to_owned()),
+                StoredValue::Array(vec![]),
+                StoredValue::Jsonb("2".to_owned()),
+            ],
+        )
+        .unwrap_err();
+        assert_eq!(err.to_string(), "cannot set path in scalar");
     }
 
     #[test]

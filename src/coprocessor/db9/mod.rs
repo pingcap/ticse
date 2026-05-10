@@ -6208,7 +6208,7 @@ fn jsonb_set_empty_path_matches_pg_behavior() {
             ],
         )
         .unwrap(),
-        StoredValue::Jsonb(r#"{"a":1}"#.to_owned())
+        StoredValue::Jsonb(r#"{"a": 1}"#.to_owned())
     );
     assert_eq!(
         eval_jsonb_set_function(
