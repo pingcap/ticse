@@ -200,8 +200,16 @@ fn pg_decode_base64(data: &str) -> Result<Vec<u8>> {
     let mut buf = 0_u32;
     let mut pos = 0;
     let mut end = 0;
+    let mut seen_padded_block = false;
 
     for ch in data.chars() {
+        if seen_padded_block {
+            match ch {
+                ' ' | '\t' | '\n' | '\r' => continue,
+                _ => return Err(Error::Other("invalid base64 end sequence".to_owned())),
+            }
+        }
+
         let value = match ch {
             ' ' | '\t' | '\n' | '\r' => continue,
             '=' => {
@@ -236,8 +244,10 @@ fn pg_decode_base64(data: &str) -> Result<Vec<u8>> {
             if end == 0 || end > 2 {
                 out.push((buf & 255) as u8);
             }
+            seen_padded_block = end != 0;
             buf = 0;
             pos = 0;
+            end = 0;
         }
     }
 
@@ -502,39 +512,20 @@ mod tests {
             .unwrap(),
             StoredValue::Bytes(vec![b'A'])
         );
-        assert_eq!(
-            eval_decode_function(
-                "decode",
-                vec![
-                    StoredValue::Text("QQ==AA==".to_owned()),
-                    StoredValue::Text("base64".to_owned()),
-                ],
-            )
-            .unwrap(),
-            StoredValue::Bytes(vec![b'A', 0])
-        );
-        assert_eq!(
-            eval_decode_function(
-                "decode",
-                vec![
-                    StoredValue::Text("QQ==A===".to_owned()),
-                    StoredValue::Text("base64".to_owned()),
-                ],
-            )
-            .unwrap(),
-            StoredValue::Bytes(vec![b'A', 0])
-        );
-        assert_eq!(
-            eval_decode_function(
-                "decode",
-                vec![
-                    StoredValue::Text("QQ==AAAA".to_owned()),
-                    StoredValue::Text("base64".to_owned()),
-                ],
-            )
-            .unwrap(),
-            StoredValue::Bytes(vec![b'A', 0])
-        );
+        for input in ["QQ==AA==", "QQ==A===", "QQ==AAAA"] {
+            assert_eq!(
+                eval_decode_function(
+                    "decode",
+                    vec![
+                        StoredValue::Text(input.to_owned()),
+                        StoredValue::Text("base64".to_owned()),
+                    ],
+                )
+                .unwrap_err()
+                .to_string(),
+                "invalid base64 end sequence"
+            );
+        }
         assert_eq!(
             eval_decode_function(
                 "decode",
