@@ -539,7 +539,7 @@ fn test_local_gc() {
             assert_eq!(ia2.multi_read_async(100, 64).await.unwrap(), data2_100_64);
         }
 
-        // All segments are GCed.
+        // Leaked segments are GCed even if their file id is still marked live.
         let mut seg_count = 0;
         for i in 0..local_paths.len() {
             let segment_path = &segment_paths[i];
@@ -567,7 +567,7 @@ fn test_local_gc() {
         };
         let mut gc_runner = IaGcRunner::new(config, mgr.clone(), Arc::new(meta_paths.clone()));
         gc_runner.set_segment_path(segment_paths.clone()); // Change to original path which has segments.
-        assert!(gc_runner.segment_gc(not_live).unwrap() > 0); // The number of segments is not determined.
+        assert!(gc_runner.segment_gc(file_1_live).unwrap() > 0); // The number of segments is not determined.
 
         for segment_path in &segment_paths {
             assert!(fs::read_dir(segment_path).unwrap().next().is_none());

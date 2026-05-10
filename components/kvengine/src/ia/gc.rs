@@ -133,6 +133,10 @@ impl IaGcRunner {
         self.config = config;
     }
 
+    pub fn set_not_live_meta_lifetime(&mut self, lifetime: ReadableDuration) {
+        self.config.not_live_meta_lifetime = lifetime;
+    }
+
     pub fn run(&mut self, state_of: impl Fn(u64) -> IaFileGcState) {
         if let Err(err) = self.meta_file_gc(&state_of) {
             error!("ia gc: meta file gc failed"; "err" => ?err);
@@ -242,7 +246,9 @@ impl IaGcRunner {
             debug_assert!(false, "illegal segment file name: {:?}", file_name.as_ref());
             return Ok(false);
         };
-        if state_of(segment_ident.file_id) != IaFileGcState::NotLive {
+        // Pending/blacklisted files must not be touched. Other orphaned
+        // segments are safe to drop once IA manager no longer tracks them.
+        if state_of(segment_ident.file_id) == IaFileGcState::Protected {
             return Ok(false);
         }
         if !self.ia_mgr.contains_segment(segment_ident) {

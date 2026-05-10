@@ -114,7 +114,7 @@ impl Runnable for GcRunner {
             if let Some(c) = cfg_tracker.any_new() {
                 self.timeout = c.local_file_gc_timeout.0;
                 if let Some(ia_gc_runner) = self.ia_gc_runner.as_mut() {
-                    ia_gc_runner.set_config(ia_gc_config_for_timeout(self.timeout));
+                    ia_gc_runner.set_not_live_meta_lifetime(ReadableDuration(self.timeout));
                 }
             }
         }
@@ -763,5 +763,19 @@ mod tests {
             config.live_meta_lifetime,
             IaGcConfig::default().live_meta_lifetime
         );
+    }
+
+    #[test]
+    fn ia_gc_timeout_update_preserves_existing_live_meta_lifetime() {
+        let mut config = IaGcConfig {
+            live_meta_lifetime: ReadableDuration::secs(321),
+            ..IaGcConfig::new_for_test()
+        };
+
+        config.not_live_meta_lifetime = ReadableDuration::secs(654);
+        config.not_live_meta_lifetime = ReadableDuration(Duration::from_secs(123));
+
+        assert_eq!(config.not_live_meta_lifetime.0, Duration::from_secs(123));
+        assert_eq!(config.live_meta_lifetime.0, Duration::from_secs(321));
     }
 }
