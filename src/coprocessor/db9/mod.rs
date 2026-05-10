@@ -5845,6 +5845,35 @@ fn json_internal_operators_match_pg_text_outputs() {
 
 #[cfg(test)]
 #[test]
+fn json_contains_array_inputs_treat_nulls_as_equal() {
+    assert_eq!(
+        eval_json_contains_function(
+            "__db9_json_contains",
+            vec![
+                StoredValue::Array(vec![StoredValue::Int32(1), StoredValue::Null]),
+                StoredValue::Array(vec![StoredValue::Null]),
+            ],
+            false,
+        )
+        .unwrap(),
+        StoredValue::Boolean(true)
+    );
+    assert_eq!(
+        eval_json_contains_function(
+            "__db9_json_contained_by",
+            vec![
+                StoredValue::Array(vec![StoredValue::Null]),
+                StoredValue::Array(vec![StoredValue::Int32(1), StoredValue::Null]),
+            ],
+            true,
+        )
+        .unwrap(),
+        StoredValue::Boolean(true)
+    );
+}
+
+#[cfg(test)]
+#[test]
 fn array_internal_operators_match_pg_edge_cases() {
     assert_eq!(
         eval_array_contains_function(

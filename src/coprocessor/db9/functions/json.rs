@@ -1090,24 +1090,12 @@ pub(in super::super) fn eval_json_contains_function(
     }
 
     if let (StoredValue::Array(left_values), StoredValue::Array(right_values)) = (&left, &right) {
-        let (container, containee) = if contained_by {
-            (right_values, left_values)
+        let result = if contained_by {
+            array_contains_element_like_pg(right_values, &left)?
         } else {
-            (left_values, right_values)
+            array_contains_element_like_pg(left_values, &right)?
         };
-        for candidate in containee {
-            let mut found = false;
-            for value in container.iter() {
-                if matches!(values_equal(value, candidate)?, Some(true)) {
-                    found = true;
-                    break;
-                }
-            }
-            if !found {
-                return Ok(StoredValue::Boolean(false));
-            }
-        }
-        return Ok(StoredValue::Boolean(true));
+        return Ok(StoredValue::Boolean(result));
     }
 
     let parse_json = |value: StoredValue| -> Result<JsonbComparableValue> {

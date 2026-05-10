@@ -58,7 +58,7 @@ fn function_not_found(function_name: &str, arg_types: impl Into<String>) -> Erro
     ))
 }
 
-fn array_contains_element_like_pg(
+pub(in super::super) fn array_contains_element_like_pg(
     container: &[StoredValue],
     candidate: &StoredValue,
 ) -> Result<bool> {
