@@ -1951,7 +1951,7 @@ fn stored_scalar_text(value: &StoredValue, data_type: &Db9Type) -> Result<String
         (StoredValue::Json(value), Db9TypeKind::Db9TypeKindJson) => Ok(value.clone()),
         (StoredValue::Jsonb(value), Db9TypeKind::Db9TypeKindJsonb) => Ok(value.clone()),
         (StoredValue::Array(values), Db9TypeKind::Db9TypeKindArray) => {
-            stored_array_text(values, data_type.get_elem_type())
+            stored_array_text(values, data_type.get_elem_type(), 0)
         }
         (StoredValue::Numeric(value), Db9TypeKind::Db9TypeKindNumeric) => {
             Ok(stored_decimal_to_string(value))
@@ -1967,13 +1967,29 @@ fn db9_array_next_nested_elem_type(elem_type: &Db9Type) -> &Db9Type {
     }
 }
 
-fn stored_array_element_text(value: &StoredValue, elem_type: &Db9Type) -> Result<String> {
+fn array_text_recursion_depth_error() -> Error {
+    Error::Other("array value is too deep".to_owned())
+}
+
+fn stored_array_element_text(
+    value: &StoredValue,
+    elem_type: &Db9Type,
+    depth: usize,
+) -> Result<String> {
+    if depth >= MAX_ARRAY_RECURSION_DEPTH {
+        return Err(array_text_recursion_depth_error());
+    }
+
     if matches!(value, StoredValue::Null) {
         return Ok("NULL".to_owned());
     }
 
     if let StoredValue::Array(values) = value {
-        return stored_array_text(values, db9_array_next_nested_elem_type(elem_type));
+        return stored_array_text(
+            values,
+            db9_array_next_nested_elem_type(elem_type),
+            depth + 1,
+        );
     }
 
     let raw = stored_scalar_text(value, elem_type)?;
@@ -1984,10 +2000,14 @@ fn stored_array_element_text(value: &StoredValue, elem_type: &Db9Type) -> Result
     }
 }
 
-fn stored_array_text(values: &[StoredValue], elem_type: &Db9Type) -> Result<String> {
+fn stored_array_text(values: &[StoredValue], elem_type: &Db9Type, depth: usize) -> Result<String> {
+    if depth >= MAX_ARRAY_RECURSION_DEPTH {
+        return Err(array_text_recursion_depth_error());
+    }
+
     let rendered = values
         .iter()
-        .map(|value| stored_array_element_text(value, elem_type))
+        .map(|value| stored_array_element_text(value, elem_type, depth))
         .collect::<Result<Vec<_>>>()?;
     Ok(format!("{{{}}}", rendered.join(",")))
 }
@@ -2066,7 +2086,7 @@ fn encode_response_value(value: StoredValue, data_type: &Db9Type) -> Result<Db9V
         },
         StoredValue::Array(values) => match data_type.get_kind() {
             Db9TypeKind::Db9TypeKindArray => {
-                out.set_text_value(stored_array_text(&values, data_type.get_elem_type())?);
+                out.set_text_value(stored_array_text(&values, data_type.get_elem_type(), 0)?);
             }
             other => {
                 return Err(Error::Other(format!(
@@ -5314,15 +5334,21 @@ fn json_functions_support_basic_cases() {
         StoredValue::Numeric(parse_stored_decimal("9007199254740993.123456789").unwrap());
 
     assert_eq!(
-        stored_value_to_json(&high_precision_numeric).to_string(),
+        stored_value_to_json(&high_precision_numeric)
+            .unwrap()
+            .to_string(),
         "9007199254740993.123456789"
     );
     assert_eq!(
-        stored_value_to_json(&StoredValue::Numeric(stored_decimal_infinity(false))).to_string(),
+        stored_value_to_json(&StoredValue::Numeric(stored_decimal_infinity(false)))
+            .unwrap()
+            .to_string(),
         r#""Infinity""#
     );
     assert_eq!(
-        stored_value_to_json(&StoredValue::Numeric(stored_decimal_infinity(true))).to_string(),
+        stored_value_to_json(&StoredValue::Numeric(stored_decimal_infinity(true)))
+            .unwrap()
+            .to_string(),
         r#""-Infinity""#
     );
     assert_eq!(
@@ -11908,20 +11934,7 @@ fn values_equal(left: &StoredValue, right: &StoredValue) -> Result<Option<bool>>
         (StoredValue::Numeric(left), StoredValue::Numeric(right)) => {
             compare_stored_decimals(left, right) == Ordering::Equal
         }
-        (StoredValue::Array(left), StoredValue::Array(right)) => {
-            if left.len() != right.len() {
-                false
-            } else {
-                let mut equal = true;
-                for (left, right) in left.iter().zip(right.iter()) {
-                    if !array_element_matches(left, right)? {
-                        equal = false;
-                        break;
-                    }
-                }
-                equal
-            }
-        }
+        (StoredValue::Array(left), StoredValue::Array(right)) => array_values_equal(left, right)?,
         _ => {
             return Err(Error::Other(format!(
                 "DB9 cannot compare {} with {}",

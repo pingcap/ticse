@@ -1,6 +1,6 @@
 use super::super::*;
 
-const MAX_ARRAY_RECURSION_DEPTH: usize = 64;
+pub(in super::super) const MAX_ARRAY_RECURSION_DEPTH: usize = 64;
 
 pub(in super::super) fn array_element_matches(
     left: &StoredValue,
@@ -10,6 +10,44 @@ pub(in super::super) fn array_element_matches(
         return Ok(true);
     }
     Ok(matches!(values_equal(left, right)?, Some(true)))
+}
+
+fn array_recursion_depth_error() -> Error {
+    Error::Other("array value is too deep".to_owned())
+}
+
+pub(in super::super) fn array_values_equal(
+    left: &[StoredValue],
+    right: &[StoredValue],
+) -> Result<bool> {
+    array_values_equal_inner(left, right, 0)
+}
+
+fn array_values_equal_inner(
+    left: &[StoredValue],
+    right: &[StoredValue],
+    depth: usize,
+) -> Result<bool> {
+    if depth >= MAX_ARRAY_RECURSION_DEPTH {
+        return Err(array_recursion_depth_error());
+    }
+    if left.len() != right.len() {
+        return Ok(false);
+    }
+
+    for (left, right) in left.iter().zip(right.iter()) {
+        let equal = match (left, right) {
+            (StoredValue::Array(left), StoredValue::Array(right)) => {
+                array_values_equal_inner(left, right, depth + 1)?
+            }
+            _ => matches!(values_equal(left, right)?, Some(true)),
+        };
+        if !equal {
+            return Ok(false);
+        }
+    }
+
+    Ok(true)
 }
 
 fn function_not_found(function_name: &str, arg_types: impl Into<String>) -> Error {
@@ -712,6 +750,7 @@ pub(in super::super) fn eval_array_to_string_function(
         null_text.as_deref(),
         &mut out,
         &mut first,
+        0,
     )?;
     Ok(StoredValue::Text(out))
 }
@@ -723,7 +762,12 @@ fn append_array_to_string_parts(
     null_text: Option<&str>,
     out: &mut String,
     first: &mut bool,
+    depth: usize,
 ) -> Result<()> {
+    if depth >= MAX_ARRAY_RECURSION_DEPTH {
+        return Err(array_recursion_depth_error());
+    }
+
     for value in values {
         match value {
             StoredValue::Array(nested) => append_array_to_string_parts(
@@ -733,6 +777,7 @@ fn append_array_to_string_parts(
                 null_text,
                 out,
                 first,
+                depth + 1,
             )?,
             StoredValue::Null => {
                 let Some(rendered) = null_text else {
@@ -955,6 +1000,14 @@ mod tests {
         ])
     }
 
+    fn deeply_nested_array(depth: usize) -> StoredValue {
+        let mut value = StoredValue::Int32(1);
+        for _ in 0..depth {
+            value = StoredValue::Array(vec![value]);
+        }
+        value
+    }
+
     #[test]
     fn array_dimension_functions_support_nested_dimensions() {
         assert_eq!(
@@ -1155,6 +1208,25 @@ mod tests {
             err.to_string(),
             "searching for elements in multidimensional arrays is not supported"
         );
+    }
+
+    #[test]
+    fn array_to_string_and_contains_reject_excessive_recursion_depth() {
+        let deep = deeply_nested_array(MAX_ARRAY_RECURSION_DEPTH + 1);
+
+        let err = eval_array_to_string_function(
+            "array_to_string",
+            &[Db9Expr::default()],
+            vec![deep.clone(), StoredValue::Text(",".to_owned())],
+        )
+        .unwrap_err();
+        assert_eq!(err.to_string(), "array value is too deep");
+
+        let StoredValue::Array(values) = deep.clone() else {
+            unreachable!();
+        };
+        let err = array_values_equal(&values, &values).unwrap_err();
+        assert_eq!(err.to_string(), "array value is too deep");
     }
 
     #[test]

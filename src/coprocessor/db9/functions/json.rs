@@ -6,9 +6,18 @@ use serde_json::value::RawValue;
 use super::super::*;
 
 const MAX_JSON_PATH_RECURSION_DEPTH: usize = 64;
+const MAX_JSON_RECURSION_DEPTH: usize = 64;
 
-pub(in super::super) fn stored_value_to_json(value: &StoredValue) -> serde_json::Value {
-    match value {
+fn json_recursion_depth_error() -> Error {
+    Error::Other("json value is too deep".to_owned())
+}
+
+pub(in super::super) fn stored_value_to_json(value: &StoredValue) -> Result<serde_json::Value> {
+    stored_value_to_json_inner(value, 0)
+}
+
+fn stored_value_to_json_inner(value: &StoredValue, depth: usize) -> Result<serde_json::Value> {
+    Ok(match value {
         StoredValue::Null => serde_json::Value::Null,
         StoredValue::Boolean(value) => serde_json::Value::Bool(*value),
         StoredValue::Int32(value) => serde_json::Value::Number(serde_json::Number::from(*value)),
@@ -19,7 +28,15 @@ pub(in super::super) fn stored_value_to_json(value: &StoredValue) -> serde_json:
             serde_json::from_str(value).unwrap_or_else(|_| serde_json::Value::String(value.clone()))
         }
         StoredValue::Array(values) => {
-            serde_json::Value::Array(values.iter().map(stored_value_to_json).collect())
+            if depth >= MAX_JSON_RECURSION_DEPTH {
+                return Err(json_recursion_depth_error());
+            }
+            serde_json::Value::Array(
+                values
+                    .iter()
+                    .map(|value| stored_value_to_json_inner(value, depth + 1))
+                    .collect::<Result<Vec<_>>>()?,
+            )
         }
         StoredValue::Timestamp(_) => serde_json::Value::String(
             stored_value_to_string(value).unwrap_or_else(|_| value.kind_name().to_owned()),
@@ -46,7 +63,7 @@ pub(in super::super) fn stored_value_to_json(value: &StoredValue) -> serde_json:
         StoredValue::Tsvector(value) | StoredValue::Tsquery(value) => {
             serde_json::Value::String(value.clone())
         }
-    }
+    })
 }
 
 fn json_float64_value(value: f64) -> serde_json::Value {
@@ -79,36 +96,63 @@ fn render_json_numeric_text_pg(value: &StoredDecimal) -> String {
     }
 }
 
-pub(in super::super) fn render_json_text_pg_from_stored_value(value: &StoredValue) -> String {
+pub(in super::super) fn render_json_text_pg_from_stored_value(
+    value: &StoredValue,
+) -> Result<String> {
+    render_json_text_pg_from_stored_value_inner(value, 0)
+}
+
+fn render_json_text_pg_from_stored_value_inner(
+    value: &StoredValue,
+    depth: usize,
+) -> Result<String> {
     match value {
-        StoredValue::Json(value) => value.clone(),
-        StoredValue::Jsonb(value) => format_jsonb_pg_str(value),
-        StoredValue::Array(values) => render_json_text_pg_array(values),
-        StoredValue::Numeric(value) => render_json_numeric_text_pg(value),
-        other => stored_value_to_json(other).to_string(),
+        StoredValue::Json(value) => Ok(value.clone()),
+        StoredValue::Jsonb(value) => Ok(format_jsonb_pg_str(value)),
+        StoredValue::Array(values) => render_json_text_pg_array_inner(values, depth),
+        StoredValue::Numeric(value) => Ok(render_json_numeric_text_pg(value)),
+        other => Ok(stored_value_to_json(other)?.to_string()),
     }
 }
 
-pub(in super::super) fn render_json_text_pg_array(values: &[StoredValue]) -> String {
-    let rendered: Vec<String> = values
-        .iter()
-        .map(render_json_text_pg_from_stored_value)
-        .collect();
-    format!("[{}]", rendered.join(", "))
+pub(in super::super) fn render_json_text_pg_array(values: &[StoredValue]) -> Result<String> {
+    render_json_text_pg_array_inner(values, 0)
 }
 
-fn render_jsonb_text_pg_from_stored_value(value: &StoredValue) -> String {
+fn render_json_text_pg_array_inner(values: &[StoredValue], depth: usize) -> Result<String> {
+    if depth >= MAX_JSON_RECURSION_DEPTH {
+        return Err(json_recursion_depth_error());
+    }
+
+    let rendered: Vec<String> = values
+        .iter()
+        .map(|value| render_json_text_pg_from_stored_value_inner(value, depth + 1))
+        .collect::<Result<Vec<_>>>()?;
+    Ok(format!("[{}]", rendered.join(", ")))
+}
+
+fn render_jsonb_text_pg_from_stored_value(value: &StoredValue) -> Result<String> {
+    render_jsonb_text_pg_from_stored_value_inner(value, 0)
+}
+
+fn render_jsonb_text_pg_from_stored_value_inner(
+    value: &StoredValue,
+    depth: usize,
+) -> Result<String> {
     match value {
-        StoredValue::Json(value) | StoredValue::Jsonb(value) => format_jsonb_pg_str(value),
+        StoredValue::Json(value) | StoredValue::Jsonb(value) => Ok(format_jsonb_pg_str(value)),
         StoredValue::Array(values) => {
+            if depth >= MAX_JSON_RECURSION_DEPTH {
+                return Err(json_recursion_depth_error());
+            }
             let rendered: Vec<String> = values
                 .iter()
-                .map(render_jsonb_text_pg_from_stored_value)
-                .collect();
-            format!("[{}]", rendered.join(","))
+                .map(|value| render_jsonb_text_pg_from_stored_value_inner(value, depth + 1))
+                .collect::<Result<Vec<_>>>()?;
+            Ok(format!("[{}]", rendered.join(",")))
         }
-        StoredValue::Numeric(value) => render_json_numeric_text_pg(value),
-        other => stored_value_to_json(other).to_string(),
+        StoredValue::Numeric(value) => Ok(render_json_numeric_text_pg(value)),
+        other => Ok(stored_value_to_json(other)?.to_string()),
     }
 }
 
@@ -173,10 +217,10 @@ fn stored_date_to_string(days: i32) -> String {
         .unwrap_or_else(|| days.to_string())
 }
 
-pub(in super::super) fn format_jsonb_pg(value: &serde_json::Value) -> String {
+pub(in super::super) fn format_jsonb_pg(value: &serde_json::Value) -> Result<String> {
     let mut out = String::new();
-    write_jsonb_pg(&mut out, value);
-    out
+    write_jsonb_pg(&mut out, value, 0)?;
+    Ok(out)
 }
 
 pub(in super::super) fn format_jsonb_pg_str(raw: &str) -> String {
@@ -185,7 +229,7 @@ pub(in super::super) fn format_jsonb_pg_str(raw: &str) -> String {
 
 fn try_format_jsonb_pg_raw_str(raw: &str) -> std::result::Result<String, ()> {
     let value = serde_json::from_str::<serde_json::Value>(raw.trim()).map_err(|_| ())?;
-    Ok(format_jsonb_pg(&value))
+    format_jsonb_pg(&value).map_err(|_| ())
 }
 
 pub(in super::super) fn sorted_jsonb_object_items(
@@ -203,7 +247,11 @@ pub(in super::super) fn sorted_jsonb_object_items(
     items
 }
 
-pub(in super::super) fn write_jsonb_pg(out: &mut String, value: &serde_json::Value) {
+pub(in super::super) fn write_jsonb_pg(
+    out: &mut String,
+    value: &serde_json::Value,
+    depth: usize,
+) -> Result<()> {
     match value {
         serde_json::Value::Null => out.push_str("null"),
         serde_json::Value::Bool(value) => out.push_str(if *value { "true" } else { "false" }),
@@ -216,16 +264,22 @@ pub(in super::super) fn write_jsonb_pg(out: &mut String, value: &serde_json::Val
             }
         }
         serde_json::Value::Array(values) => {
+            if depth >= MAX_JSON_RECURSION_DEPTH {
+                return Err(json_recursion_depth_error());
+            }
             out.push('[');
             for (index, item) in values.iter().enumerate() {
                 if index > 0 {
                     out.push_str(", ");
                 }
-                write_jsonb_pg(out, item);
+                write_jsonb_pg(out, item, depth + 1)?;
             }
             out.push(']');
         }
         serde_json::Value::Object(values) => {
+            if depth >= MAX_JSON_RECURSION_DEPTH {
+                return Err(json_recursion_depth_error());
+            }
             use std::cmp::Ordering;
 
             let mut items: Vec<(&String, &serde_json::Value)> = values.iter().collect();
@@ -247,17 +301,18 @@ pub(in super::super) fn write_jsonb_pg(out: &mut String, value: &serde_json::Val
                     out.push_str("\"\"");
                 }
                 out.push_str(": ");
-                write_jsonb_pg(out, value);
+                write_jsonb_pg(out, value, depth + 1)?;
             }
             out.push('}');
         }
     }
+    Ok(())
 }
 
-pub(in super::super) fn format_jsonb_pretty_pg(value: &serde_json::Value) -> String {
+pub(in super::super) fn format_jsonb_pretty_pg(value: &serde_json::Value) -> Result<String> {
     let mut out = String::new();
-    write_jsonb_pretty_pg(&mut out, value, 0);
-    out
+    write_jsonb_pretty_pg(&mut out, value, 0)?;
+    Ok(out)
 }
 
 pub(in super::super) fn write_jsonb_pretty_indent(out: &mut String, depth: usize) {
@@ -270,18 +325,21 @@ pub(in super::super) fn write_jsonb_pretty_pg(
     out: &mut String,
     value: &serde_json::Value,
     depth: usize,
-) {
+) -> Result<()> {
     match value {
         serde_json::Value::Array(values) => {
+            if depth >= MAX_JSON_RECURSION_DEPTH {
+                return Err(json_recursion_depth_error());
+            }
             if values.is_empty() {
                 out.push_str("[]");
-                return;
+                return Ok(());
             }
 
             out.push_str("[\n");
             for (index, item) in values.iter().enumerate() {
                 write_jsonb_pretty_indent(out, depth + 1);
-                write_jsonb_pretty_pg(out, item, depth + 1);
+                write_jsonb_pretty_pg(out, item, depth + 1)?;
                 if index + 1 < values.len() {
                     out.push(',');
                 }
@@ -291,9 +349,12 @@ pub(in super::super) fn write_jsonb_pretty_pg(
             out.push(']');
         }
         serde_json::Value::Object(values) => {
+            if depth >= MAX_JSON_RECURSION_DEPTH {
+                return Err(json_recursion_depth_error());
+            }
             if values.is_empty() {
                 out.push_str("{}");
-                return;
+                return Ok(());
             }
 
             out.push_str("{\n");
@@ -306,7 +367,7 @@ pub(in super::super) fn write_jsonb_pretty_pg(
                     out.push_str("\"\"");
                 }
                 out.push_str(": ");
-                write_jsonb_pretty_pg(out, value, depth + 1);
+                write_jsonb_pretty_pg(out, value, depth + 1)?;
                 if index + 1 < items.len() {
                     out.push(',');
                 }
@@ -315,8 +376,9 @@ pub(in super::super) fn write_jsonb_pretty_pg(
             write_jsonb_pretty_indent(out, depth);
             out.push('}');
         }
-        _ => write_jsonb_pg(out, value),
+        _ => write_jsonb_pg(out, value, depth)?,
     }
+    Ok(())
 }
 
 pub(in super::super) fn jsonb_exists(json: &serde_json::Value, key: &str) -> bool {
@@ -362,7 +424,7 @@ where
 pub(in super::super) fn jsonb_values_equal(left: &str, right: &str) -> Result<bool> {
     let left = parse_jsonb_comparable_value(left)?;
     let right = parse_jsonb_comparable_value(right)?;
-    Ok(jsonb_comparable_eq(&left, &right))
+    jsonb_comparable_eq(&left, &right, 0)
 }
 
 enum JsonbComparableValue {
@@ -375,6 +437,10 @@ enum JsonbComparableValue {
 }
 
 fn parse_jsonb_comparable_value(raw: &str) -> Result<JsonbComparableValue> {
+    parse_jsonb_comparable_value_inner(raw, 0)
+}
+
+fn parse_jsonb_comparable_value_inner(raw: &str, depth: usize) -> Result<JsonbComparableValue> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(Error::Other("Invalid JSONB value: empty input".to_owned()));
@@ -390,20 +456,31 @@ fn parse_jsonb_comparable_value(raw: &str) -> Result<JsonbComparableValue> {
             Ok(JsonbComparableValue::String(value))
         }
         b'[' => {
+            if depth >= MAX_JSON_RECURSION_DEPTH {
+                return Err(json_recursion_depth_error());
+            }
             let values = serde_json::from_str::<Vec<Box<RawValue>>>(trimmed)
                 .map_err(|err| Error::Other(format!("Invalid JSONB value: {err}")))?;
             values
                 .into_iter()
-                .map(|value| parse_jsonb_comparable_value(value.get()))
+                .map(|value| parse_jsonb_comparable_value_inner(value.get(), depth + 1))
                 .collect::<Result<Vec<_>>>()
                 .map(JsonbComparableValue::Array)
         }
         b'{' => {
+            if depth >= MAX_JSON_RECURSION_DEPTH {
+                return Err(json_recursion_depth_error());
+            }
             let values = serde_json::from_str::<BTreeMap<String, Box<RawValue>>>(trimmed)
                 .map_err(|err| Error::Other(format!("Invalid JSONB value: {err}")))?;
             values
                 .into_iter()
-                .map(|(key, value)| Ok((key, parse_jsonb_comparable_value(value.get())?)))
+                .map(|(key, value)| {
+                    Ok((
+                        key,
+                        parse_jsonb_comparable_value_inner(value.get(), depth + 1)?,
+                    ))
+                })
                 .collect::<Result<BTreeMap<_, _>>>()
                 .map(JsonbComparableValue::Object)
         }
@@ -416,81 +493,140 @@ fn parse_jsonb_comparable_value(raw: &str) -> Result<JsonbComparableValue> {
     }
 }
 
-fn jsonb_comparable_eq(left: &JsonbComparableValue, right: &JsonbComparableValue) -> bool {
+fn jsonb_comparable_eq(
+    left: &JsonbComparableValue,
+    right: &JsonbComparableValue,
+    depth: usize,
+) -> Result<bool> {
     match (left, right) {
-        (JsonbComparableValue::Null, JsonbComparableValue::Null) => true,
-        (JsonbComparableValue::Bool(left), JsonbComparableValue::Bool(right)) => left == right,
+        (JsonbComparableValue::Null, JsonbComparableValue::Null) => Ok(true),
+        (JsonbComparableValue::Bool(left), JsonbComparableValue::Bool(right)) => Ok(left == right),
         (JsonbComparableValue::Number(left), JsonbComparableValue::Number(right)) => {
-            json_number_text_eq(left, right)
+            Ok(json_number_text_eq(left, right))
         }
-        (JsonbComparableValue::String(left), JsonbComparableValue::String(right)) => left == right,
+        (JsonbComparableValue::String(left), JsonbComparableValue::String(right)) => {
+            Ok(left == right)
+        }
         (JsonbComparableValue::Array(left), JsonbComparableValue::Array(right)) => {
-            left.len() == right.len()
-                && left
-                    .iter()
-                    .zip(right.iter())
-                    .all(|(left, right)| jsonb_comparable_eq(left, right))
+            if depth >= MAX_JSON_RECURSION_DEPTH {
+                return Err(json_recursion_depth_error());
+            }
+            if left.len() != right.len() {
+                return Ok(false);
+            }
+            for (left, right) in left.iter().zip(right.iter()) {
+                if !jsonb_comparable_eq(left, right, depth + 1)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
         }
         (JsonbComparableValue::Object(left), JsonbComparableValue::Object(right)) => {
-            left.len() == right.len()
-                && left.iter().all(|(key, left)| {
-                    right
-                        .get(key)
-                        .is_some_and(|right| jsonb_comparable_eq(left, right))
-                })
+            if depth >= MAX_JSON_RECURSION_DEPTH {
+                return Err(json_recursion_depth_error());
+            }
+            if left.len() != right.len() {
+                return Ok(false);
+            }
+            for (key, left) in left.iter() {
+                let Some(right) = right.get(key) else {
+                    return Ok(false);
+                };
+                if !jsonb_comparable_eq(left, right, depth + 1)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
         }
-        _ => false,
+        _ => Ok(false),
     }
 }
 
 fn jsonb_comparable_contains(
     container: &JsonbComparableValue,
     containee: &JsonbComparableValue,
-) -> bool {
+) -> Result<bool> {
+    jsonb_comparable_contains_inner(container, containee, 0)
+}
+
+fn jsonb_comparable_contains_inner(
+    container: &JsonbComparableValue,
+    containee: &JsonbComparableValue,
+    depth: usize,
+) -> Result<bool> {
     match (container, containee) {
         (JsonbComparableValue::Object(container), JsonbComparableValue::Object(containee)) => {
-            containee.iter().all(|(key, containee_value)| {
-                container.get(key).is_some_and(|container_value| {
-                    jsonb_comparable_contains(container_value, containee_value)
-                })
-            })
+            if depth >= MAX_JSON_RECURSION_DEPTH {
+                return Err(json_recursion_depth_error());
+            }
+            for (key, containee_value) in containee {
+                let Some(container_value) = container.get(key) else {
+                    return Ok(false);
+                };
+                if !jsonb_comparable_contains_inner(container_value, containee_value, depth + 1)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
         }
         (JsonbComparableValue::Array(container), JsonbComparableValue::Array(containee)) => {
-            containee
-                .iter()
-                .all(|containee_elem| jsonb_array_member_contains(container, containee_elem))
+            if depth >= MAX_JSON_RECURSION_DEPTH {
+                return Err(json_recursion_depth_error());
+            }
+            for containee_elem in containee {
+                if !jsonb_array_member_contains_inner(container, containee_elem, depth + 1)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
         }
         (JsonbComparableValue::Array(container), containee) => {
-            jsonb_array_member_contains(container, containee)
+            jsonb_array_member_contains_inner(container, containee, depth + 1)
         }
-        _ => jsonb_comparable_eq(container, containee),
+        _ => jsonb_comparable_eq(container, containee, depth + 1),
     }
 }
 
-fn jsonb_array_member_contains(
+fn jsonb_array_member_contains_inner(
     container: &[JsonbComparableValue],
     containee: &JsonbComparableValue,
-) -> bool {
+    depth: usize,
+) -> Result<bool> {
     match containee {
         JsonbComparableValue::Array(_) => {
-            container.iter().any(|container_elem| match container_elem {
-                JsonbComparableValue::Array(_) => {
-                    jsonb_comparable_contains(container_elem, containee)
+            if depth >= MAX_JSON_RECURSION_DEPTH {
+                return Err(json_recursion_depth_error());
+            }
+            for container_elem in container {
+                if let JsonbComparableValue::Array(_) = container_elem {
+                    if jsonb_comparable_contains_inner(container_elem, containee, depth + 1)? {
+                        return Ok(true);
+                    }
                 }
-                _ => false,
-            })
+            }
+            Ok(false)
         }
         JsonbComparableValue::Object(_) => {
-            container.iter().any(|container_elem| match container_elem {
-                JsonbComparableValue::Object(_) => {
-                    jsonb_comparable_contains(container_elem, containee)
+            if depth >= MAX_JSON_RECURSION_DEPTH {
+                return Err(json_recursion_depth_error());
+            }
+            for container_elem in container {
+                if let JsonbComparableValue::Object(_) = container_elem {
+                    if jsonb_comparable_contains_inner(container_elem, containee, depth + 1)? {
+                        return Ok(true);
+                    }
                 }
-                _ => false,
-            })
+            }
+            Ok(false)
         }
-        _ => container
-            .iter()
-            .any(|container_elem| jsonb_comparable_eq(container_elem, containee)),
+        _ => {
+            for container_elem in container {
+                if jsonb_comparable_eq(container_elem, containee, depth + 1)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
     }
 }
 
@@ -641,13 +777,20 @@ pub(in super::super) fn json_get_path<'a>(
     Some(current)
 }
 
-pub(in super::super) fn json_delete_path(current: &mut serde_json::Value, path: &[String]) -> bool {
-    if path.is_empty() {
-        return false;
+pub(in super::super) fn json_delete_path(
+    current: &mut serde_json::Value,
+    path: &[String],
+    depth: usize,
+) -> Result<bool> {
+    if depth >= MAX_JSON_PATH_RECURSION_DEPTH {
+        return Err(Error::Other("json path is too deep".to_owned()));
     }
+    if path.is_empty() {
+        return Ok(false);
+    }
+    let key = &path[0];
     if path.len() == 1 {
-        let key = &path[0];
-        match current {
+        return Ok(match current {
             serde_json::Value::Object(values) => values.remove(key).is_some(),
             serde_json::Value::Array(values) => {
                 if let Ok(index) = key.parse::<i64>() {
@@ -658,59 +801,64 @@ pub(in super::super) fn json_delete_path(current: &mut serde_json::Value, path: 
                     };
                     if index >= 0 && (index as usize) < values.len() {
                         values.remove(index as usize);
-                        return true;
+                        true
+                    } else {
+                        false
                     }
-                }
-                false
-            }
-            _ => false,
-        }
-    } else {
-        let key = &path[0];
-        match current {
-            serde_json::Value::Object(values) => values
-                .get_mut(key)
-                .is_some_and(|child| json_delete_path(child, &path[1..])),
-            serde_json::Value::Array(values) => {
-                let Ok(index) = key.parse::<i64>() else {
-                    return false;
-                };
-                let index = if index < 0 {
-                    values.len() as i64 + index
-                } else {
-                    index
-                };
-                if index >= 0 && (index as usize) < values.len() {
-                    json_delete_path(&mut values[index as usize], &path[1..])
                 } else {
                     false
                 }
             }
             _ => false,
+        });
+    }
+
+    match current {
+        serde_json::Value::Object(values) => {
+            let Some(child) = values.get_mut(key) else {
+                return Ok(false);
+            };
+            json_delete_path(child, &path[1..], depth + 1)
         }
+        serde_json::Value::Array(values) => {
+            let Ok(index) = key.parse::<i64>() else {
+                return Ok(false);
+            };
+            let index = if index < 0 {
+                values.len() as i64 + index
+            } else {
+                index
+            };
+            if index >= 0 && (index as usize) < values.len() {
+                json_delete_path(&mut values[index as usize], &path[1..], depth + 1)
+            } else {
+                Ok(false)
+            }
+        }
+        _ => Ok(false),
     }
 }
 
 pub(in super::super) fn json_text_output(
     value: &serde_json::Value,
     jsonb_text: bool,
-) -> StoredValue {
+) -> Result<StoredValue> {
     match value {
-        serde_json::Value::Null => StoredValue::Null,
-        serde_json::Value::String(value) => StoredValue::Text(value.clone()),
-        other => StoredValue::Text(if jsonb_text {
-            format_jsonb_pg(other)
+        serde_json::Value::Null => Ok(StoredValue::Null),
+        serde_json::Value::String(value) => Ok(StoredValue::Text(value.clone())),
+        other => Ok(StoredValue::Text(if jsonb_text {
+            format_jsonb_pg(other)?
         } else {
             other.to_string()
-        }),
+        })),
     }
 }
 
-fn json_access_value_output(value: &serde_json::Value, jsonb_input: bool) -> StoredValue {
+fn json_access_value_output(value: &serde_json::Value, jsonb_input: bool) -> Result<StoredValue> {
     if jsonb_input {
-        StoredValue::Jsonb(format_jsonb_pg(value))
+        Ok(StoredValue::Jsonb(format_jsonb_pg(value)?))
     } else {
-        StoredValue::Json(value.to_string())
+        Ok(StoredValue::Json(value.to_string()))
     }
 }
 
@@ -735,19 +883,17 @@ fn eval_jsonb_access_raw_function(
                 return Ok(StoredValue::Null);
             };
             match operator {
-                InternalJsonAccessOp::HashArrow => Ok(match json_get_path(&json_value, &path) {
+                InternalJsonAccessOp::HashArrow => match json_get_path(&json_value, &path) {
                     Some(value) => json_access_value_output(value, true),
-                    None => StoredValue::Null,
-                }),
-                InternalJsonAccessOp::HashLongArrow => {
-                    Ok(match json_get_path(&json_value, &path) {
-                        Some(value) => json_text_output(value, true),
-                        None => StoredValue::Null,
-                    })
-                }
+                    None => Ok(StoredValue::Null),
+                },
+                InternalJsonAccessOp::HashLongArrow => match json_get_path(&json_value, &path) {
+                    Some(value) => json_text_output(value, true),
+                    None => Ok(StoredValue::Null),
+                },
                 InternalJsonAccessOp::HashMinus => {
-                    json_delete_path(&mut json_value, &path);
-                    Ok(StoredValue::Jsonb(format_jsonb_pg(&json_value)))
+                    json_delete_path(&mut json_value, &path, 0)?;
+                    Ok(StoredValue::Jsonb(format_jsonb_pg(&json_value)?))
                 }
                 _ => unreachable!(),
             }
@@ -791,14 +937,14 @@ fn eval_jsonb_access_raw_function(
                 }
             };
 
-            Ok(match accessed {
-                None => StoredValue::Null,
+            match accessed {
+                None => Ok(StoredValue::Null),
                 Some(raw) => match operator {
                     InternalJsonAccessOp::Arrow => json_access_value_output(raw, true),
                     InternalJsonAccessOp::LongArrow => json_text_output(raw, true),
                     _ => unreachable!(),
                 },
-            })
+            }
         }
     }
 }
@@ -858,16 +1004,14 @@ pub(in super::super) fn eval_json_access_function(
                 return Ok(StoredValue::Null);
             };
             match operator {
-                InternalJsonAccessOp::HashArrow => Ok(match json_get_path(&json_value, &path) {
+                InternalJsonAccessOp::HashArrow => match json_get_path(&json_value, &path) {
                     Some(value) => json_access_value_output(value, jsonb_input),
-                    None => StoredValue::Null,
-                }),
-                InternalJsonAccessOp::HashLongArrow => {
-                    Ok(match json_get_path(&json_value, &path) {
-                        Some(value) => json_text_output(value, jsonb_input),
-                        None => StoredValue::Null,
-                    })
-                }
+                    None => Ok(StoredValue::Null),
+                },
+                InternalJsonAccessOp::HashLongArrow => match json_get_path(&json_value, &path) {
+                    Some(value) => json_text_output(value, jsonb_input),
+                    None => Ok(StoredValue::Null),
+                },
                 InternalJsonAccessOp::HashMinus => unreachable!("json #- is rejected above"),
                 _ => unreachable!(),
             }
@@ -915,8 +1059,8 @@ pub(in super::super) fn eval_json_access_function(
             match accessed {
                 None => Ok(StoredValue::Null),
                 Some(value) => match operator {
-                    InternalJsonAccessOp::Arrow => Ok(json_access_value_output(value, jsonb_input)),
-                    InternalJsonAccessOp::LongArrow => Ok(json_text_output(value, jsonb_input)),
+                    InternalJsonAccessOp::Arrow => json_access_value_output(value, jsonb_input),
+                    InternalJsonAccessOp::LongArrow => json_text_output(value, jsonb_input),
                     _ => unreachable!(),
                 },
             }
@@ -987,9 +1131,9 @@ pub(in super::super) fn eval_json_contains_function(
     let left_json = parse_json(left)?;
     let right_json = parse_json(right)?;
     let result = if contained_by {
-        jsonb_comparable_contains(&right_json, &left_json)
+        jsonb_comparable_contains(&right_json, &left_json)?
     } else {
-        jsonb_comparable_contains(&left_json, &right_json)
+        jsonb_comparable_contains(&left_json, &right_json)?
     };
     Ok(StoredValue::Boolean(result))
 }
@@ -1090,7 +1234,7 @@ pub(in super::super) fn eval_json_build_object_function(
         };
         let key_rendered = serde_json::Value::String(key).to_string();
         if jsonb_output {
-            let value_rendered = render_jsonb_text_pg_from_stored_value(&chunk[1]);
+            let value_rendered = render_jsonb_text_pg_from_stored_value(&chunk[1])?;
             let separator_len = usize::from(index > 0);
             check_output_byte_size(raw.len().saturating_add(separator_len))?;
             if index > 0 {
@@ -1106,7 +1250,7 @@ pub(in super::super) fn eval_json_build_object_function(
             raw.push(':');
             raw.push_str(&value_rendered);
         } else {
-            let value_rendered = render_json_text_pg_from_stored_value(&chunk[1]);
+            let value_rendered = render_json_text_pg_from_stored_value(&chunk[1])?;
             let separator_len = if index > 0 { 2 } else { 0 };
             check_output_byte_size(raw.len().saturating_add(separator_len))?;
             if index > 0 {
@@ -1146,11 +1290,11 @@ pub(in super::super) fn eval_json_build_array_function(
         let values: Vec<String> = args
             .iter()
             .map(render_jsonb_text_pg_from_stored_value)
-            .collect();
+            .collect::<Result<Vec<_>>>()?;
         let raw = format!("[{}]", values.join(","));
         StoredValue::Jsonb(format_jsonb_pg_str(&raw))
     } else {
-        StoredValue::Json(render_json_text_pg_array(&args))
+        StoredValue::Json(render_json_text_pg_array(&args)?)
     })
 }
 
@@ -1250,7 +1394,10 @@ fn json_object_pairs_from_two_arrays(
     Ok(pairs)
 }
 
-fn build_json_object_value(pairs: &[(String, Option<String>)], jsonb_output: bool) -> StoredValue {
+fn build_json_object_value(
+    pairs: &[(String, Option<String>)],
+    jsonb_output: bool,
+) -> Result<StoredValue> {
     if jsonb_output {
         let mut object = serde_json::Map::new();
         for (key, value) in pairs {
@@ -1262,7 +1409,9 @@ fn build_json_object_value(pairs: &[(String, Option<String>)], jsonb_output: boo
                 },
             );
         }
-        StoredValue::Jsonb(format_jsonb_pg(&serde_json::Value::Object(object)))
+        Ok(StoredValue::Jsonb(format_jsonb_pg(
+            &serde_json::Value::Object(object),
+        )?))
     } else {
         let rendered: Vec<String> = pairs
             .iter()
@@ -1274,7 +1423,7 @@ fn build_json_object_value(pairs: &[(String, Option<String>)], jsonb_output: boo
                 format!("{} : {}", serde_json::Value::String(key.clone()), value)
             })
             .collect();
-        StoredValue::Json(format!("{{{}}}", rendered.join(", ")))
+        Ok(StoredValue::Json(format!("{{{}}}", rendered.join(", "))))
     }
 }
 
@@ -1297,7 +1446,7 @@ pub(in super::super) fn eval_json_object_function(
             )));
         }
     };
-    Ok(build_json_object_value(&pairs, jsonb_output))
+    build_json_object_value(&pairs, jsonb_output)
 }
 
 pub(in super::super) fn eval_json_extract_path_function(
@@ -1346,7 +1495,7 @@ pub(in super::super) fn eval_json_extract_path_function(
     }
 
     Ok(if jsonb_output {
-        StoredValue::Jsonb(format_jsonb_pg(&json_value))
+        StoredValue::Jsonb(format_jsonb_pg(&json_value)?)
     } else {
         StoredValue::Json(json_value.to_string())
     })
@@ -1397,7 +1546,7 @@ pub(in super::super) fn eval_json_extract_path_text_function(
         };
     }
 
-    Ok(json_text_output(&json_value, jsonb_text))
+    json_text_output(&json_value, jsonb_text)
 }
 
 fn parse_json_path_index(value: &str, len: usize) -> Option<usize> {
@@ -1437,20 +1586,30 @@ pub(in super::super) fn eval_json_pretty_function(
             function_name
         ))
     })?;
-    Ok(StoredValue::Text(format_jsonb_pretty_pg(&json_value)))
+    Ok(StoredValue::Text(format_jsonb_pretty_pg(&json_value)?))
 }
 
-fn strip_json_nulls(json_value: &mut serde_json::Value, strip_in_arrays: bool) {
+fn strip_json_nulls(
+    json_value: &mut serde_json::Value,
+    strip_in_arrays: bool,
+    depth: usize,
+) -> Result<()> {
     match json_value {
         serde_json::Value::Object(values) => {
+            if depth >= MAX_JSON_RECURSION_DEPTH {
+                return Err(json_recursion_depth_error());
+            }
             for value in values.values_mut() {
-                strip_json_nulls(value, strip_in_arrays);
+                strip_json_nulls(value, strip_in_arrays, depth + 1)?;
             }
             values.retain(|_, value| !value.is_null());
         }
         serde_json::Value::Array(values) => {
+            if depth >= MAX_JSON_RECURSION_DEPTH {
+                return Err(json_recursion_depth_error());
+            }
             for value in values.iter_mut() {
-                strip_json_nulls(value, strip_in_arrays);
+                strip_json_nulls(value, strip_in_arrays, depth + 1)?;
             }
             if strip_in_arrays {
                 values.retain(|value| !value.is_null());
@@ -1458,6 +1617,7 @@ fn strip_json_nulls(json_value: &mut serde_json::Value, strip_in_arrays: bool) {
         }
         _ => {}
     }
+    Ok(())
 }
 
 pub(in super::super) fn eval_jsonb_strip_nulls_function(
@@ -1496,8 +1656,8 @@ pub(in super::super) fn eval_jsonb_strip_nulls_function(
             function_name
         ))
     })?;
-    strip_json_nulls(&mut json_value, strip_in_arrays);
-    Ok(StoredValue::Jsonb(format_jsonb_pg(&json_value)))
+    strip_json_nulls(&mut json_value, strip_in_arrays, 0)?;
+    Ok(StoredValue::Jsonb(format_jsonb_pg(&json_value)?))
 }
 
 pub(in super::super) fn eval_to_json_function(
@@ -1513,7 +1673,7 @@ pub(in super::super) fn eval_to_json_function(
         )));
     }
 
-    let rendered = render_jsonb_text_pg_from_stored_value(&args[0]);
+    let rendered = render_jsonb_text_pg_from_stored_value(&args[0])?;
     Ok(if jsonb_output {
         StoredValue::Jsonb(rendered)
     } else {
@@ -1541,14 +1701,14 @@ pub(in super::super) fn eval_row_to_json_function(
                 fields.push(format!(
                     "{}:{}",
                     serde_json::Value::String(format!("f{}", index + 1)),
-                    render_jsonb_text_pg_from_stored_value(value)
+                    render_jsonb_text_pg_from_stored_value(value)?
                 ));
             }
             Ok(StoredValue::Json(format!("{{{}}}", fields.join(","))))
         }
         other => Ok(StoredValue::Json(render_jsonb_text_pg_from_stored_value(
             other,
-        ))),
+        )?)),
     }
 }
 
@@ -1730,14 +1890,14 @@ pub(in super::super) fn eval_jsonb_set_function(
     if path.is_empty() {
         return match json_value {
             serde_json::Value::Object(_) | serde_json::Value::Array(_) => {
-                Ok(StoredValue::Jsonb(format_jsonb_pg(&json_value)))
+                Ok(StoredValue::Jsonb(format_jsonb_pg(&json_value)?))
             }
             _ => Err(Error::Other("cannot set path in scalar".to_owned())),
         };
     }
 
     set_at_path(&mut json_value, &path, new_value, create_missing, 0)?;
-    Ok(StoredValue::Jsonb(format_jsonb_pg(&json_value)))
+    Ok(StoredValue::Jsonb(format_jsonb_pg(&json_value)?))
 }
 
 pub(in super::super) fn eval_jsonb_insert_function(
@@ -1909,14 +2069,14 @@ pub(in super::super) fn eval_jsonb_insert_function(
     if path.is_empty() {
         return match json_value {
             serde_json::Value::Object(_) | serde_json::Value::Array(_) => {
-                Ok(StoredValue::Jsonb(format_jsonb_pg(&json_value)))
+                Ok(StoredValue::Jsonb(format_jsonb_pg(&json_value)?))
             }
             _ => Err(Error::Other("cannot set path in scalar".to_owned())),
         };
     }
 
     insert_at_path(&mut json_value, &path, new_value, insert_after, 0)?;
-    Ok(StoredValue::Jsonb(format_jsonb_pg(&json_value)))
+    Ok(StoredValue::Jsonb(format_jsonb_pg(&json_value)?))
 }
 
 pub(in super::super) fn eval_json_exists_function(
@@ -2102,6 +2262,14 @@ mod tests {
         )
     }
 
+    fn deeply_nested_array(depth: usize) -> StoredValue {
+        let mut value = StoredValue::Int32(1);
+        for _ in 0..depth {
+            value = StoredValue::Array(vec![value]);
+        }
+        value
+    }
+
     #[test]
     fn jsonb_set_and_insert_reject_excessive_path_depth() {
         let deep_json = StoredValue::Jsonb(nested_json_object(MAX_JSON_PATH_RECURSION_DEPTH + 1));
@@ -2121,6 +2289,42 @@ mod tests {
         let err = eval_jsonb_insert_function(
             "jsonb_insert",
             vec![deep_json, deep_path, StoredValue::Jsonb("1".to_owned())],
+        )
+        .unwrap_err();
+        assert_eq!(err.to_string(), "json path is too deep");
+    }
+
+    #[test]
+    fn json_recursive_helpers_reject_excessive_depth() {
+        let deep_array = deeply_nested_array(MAX_JSON_RECURSION_DEPTH + 1);
+        let err = eval_to_json_function("to_jsonb", vec![deep_array], true).unwrap_err();
+        assert_eq!(err.to_string(), "json value is too deep");
+
+        let deep_json = nested_json_object(MAX_JSON_RECURSION_DEPTH + 1);
+        let parsed = serde_json::from_str::<serde_json::Value>(&deep_json).unwrap();
+        let err = format_jsonb_pg(&parsed).unwrap_err();
+        assert_eq!(err.to_string(), "json value is too deep");
+
+        let err = jsonb_values_equal(&deep_json, &deep_json).unwrap_err();
+        assert_eq!(err.to_string(), "json value is too deep");
+
+        let err = eval_jsonb_strip_nulls_function(
+            "jsonb_strip_nulls",
+            vec![
+                StoredValue::Jsonb(deep_json.clone()),
+                StoredValue::Boolean(true),
+            ],
+        )
+        .unwrap_err();
+        assert_eq!(err.to_string(), "json value is too deep");
+
+        let err = eval_json_access_function(
+            "jsonb #-",
+            vec![
+                StoredValue::Jsonb(deep_json),
+                repeated_json_path(MAX_JSON_PATH_RECURSION_DEPTH + 1),
+            ],
+            InternalJsonAccessOp::HashMinus,
         )
         .unwrap_err();
         assert_eq!(err.to_string(), "json path is too deep");
