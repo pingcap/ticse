@@ -6718,6 +6718,18 @@ fn array_functions_match_pg_edge_cases() {
             "string_to_array",
             vec![
                 StoredValue::Text(String::new()),
+                StoredValue::Text(",".to_owned()),
+                StoredValue::Text(String::new()),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Array(vec![StoredValue::Null])
+    );
+    assert_eq!(
+        eval_string_to_array_function(
+            "string_to_array",
+            vec![
+                StoredValue::Text(String::new()),
                 StoredValue::Text(String::new()),
             ],
         )

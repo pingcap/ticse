@@ -1163,6 +1163,8 @@ pub(in super::super) fn eval_format_function(args: Vec<StoredValue>) -> Result<S
 
         let argument_index = match positional {
             Some(value) => {
+                // PostgreSQL resets the implicit cursor after the value
+                // argument, even if a positional width argument was consumed.
                 next_arg_index = value.saturating_add(1);
                 value
             }

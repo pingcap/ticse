@@ -828,9 +828,6 @@ pub(in super::super) fn eval_string_to_array_function(
         StoredValue::Null => return Ok(StoredValue::Null),
         other => stored_value_to_string(&other)?,
     };
-    if text.is_empty() {
-        return Ok(StoredValue::Array(Vec::new()));
-    }
     let delimiter = match iter.next().unwrap() {
         StoredValue::Text(value) => Some(value),
         StoredValue::Null => None,
@@ -847,6 +844,13 @@ pub(in super::super) fn eval_string_to_array_function(
         })
         .transpose()?
         .flatten();
+
+    if text.is_empty() {
+        if null_text.as_ref().is_some_and(|value| value.is_empty()) {
+            return Ok(StoredValue::Array(vec![StoredValue::Null]));
+        }
+        return Ok(StoredValue::Array(Vec::new()));
+    }
 
     let parts = match delimiter {
         None => text
