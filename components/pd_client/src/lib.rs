@@ -924,9 +924,9 @@ impl RegionWriteCfCopDetail {
 
     pub fn sub(&self, other: &RegionWriteCfCopDetail) -> Self {
         Self::new(
-            self.next - other.next,
-            self.prev - other.prev,
-            self.processed_keys - other.processed_keys,
+            self.next.saturating_sub(other.next),
+            self.prev.saturating_sub(other.prev),
+            self.processed_keys.saturating_sub(other.processed_keys),
         )
     }
 

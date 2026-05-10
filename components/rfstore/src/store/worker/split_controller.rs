@@ -1,7 +1,9 @@
+#[cfg(test)]
+use std::slice::Iter;
 use std::{
-    cmp::{Ordering, min},
+    cmp::{Ordering, Reverse, min},
     collections::{BinaryHeap, HashSet},
-    slice::{Iter, IterMut},
+    slice::IterMut,
     sync::{Arc, mpsc::Receiver},
     time::{Duration, SystemTime},
 };
@@ -36,6 +38,7 @@ pub const TOP_N: usize = 10;
 
 // It will return prefix sum of the given iter,
 // `read` is a function to process the item from the iter.
+#[cfg(test)]
 #[inline(always)]
 fn prefix_sum<F, T>(iter: Iter<'_, T>, read: F) -> Vec<usize>
 where
@@ -138,7 +141,7 @@ where
         }
     }
     if sample_loop_count == 0 {
-        warn!("the number of sampled key ranges could be less than the sample_num, the sampling may fall into a dead loop before";
+        warn!("sampling stopped early (loop limit reached); sampled fewer key ranges than requested";
             "sampled_key_ranges_length" => sampled_key_ranges.len(),
             "sample_num" => sample_num,
         );
@@ -581,7 +584,7 @@ impl AutoSplitController {
         split_validator: &SplitValidator,
     ) -> (Vec<usize>, Vec<SplitInfo>) {
         let mut top_cpu_usage = vec![];
-        let mut top_qps = BinaryHeap::with_capacity(TOP_N);
+        let mut top_qps: BinaryHeap<Reverse<usize>> = BinaryHeap::with_capacity(TOP_N + 1);
         let region_infos_map = Self::collect_read_stats(ctx, read_stats_receiver);
         let region_cpu_map = self.collect_cpu_stats(ctx, cpu_stats_receiver);
         // Prepare some diagnostic info.
@@ -613,9 +616,7 @@ impl AutoSplitController {
             if split_validator.is_disabled(region_id) {
                 continue;
             }
-            let qps_prefix_sum = prefix_sum(region_infos.iter(), RegionInfo::get_read_qps);
-            // region_infos is not empty, so it's safe to unwrap here.
-            let qps = *qps_prefix_sum.last().unwrap();
+            let qps: usize = region_infos.iter().map(RegionInfo::get_read_qps).sum();
             let byte = region_infos
                 .iter()
                 .fold(0, |flow, region_info| flow + region_info.flow.read_bytes);
@@ -699,7 +700,10 @@ impl AutoSplitController {
                 LOAD_BASE_SPLIT_EVENT.not_ready_to_split.inc();
             }
 
-            top_qps.push(qps);
+            top_qps.push(Reverse(qps));
+            if top_qps.len() > TOP_N {
+                top_qps.pop();
+            }
         }
 
         // Check if the top CPU usage region could be split.
@@ -741,7 +745,8 @@ impl AutoSplitController {
             }
         }
 
-        (top_qps.into_vec(), split_infos)
+        let top_qps: Vec<usize> = top_qps.into_vec().into_iter().map(|r| r.0).collect();
+        (top_qps, split_infos)
     }
 
     pub fn clear(&mut self) {
