@@ -843,7 +843,9 @@ where
         );
         auto_split_controller.clear(check_interval);
         auto_split_controller_ctx.maybe_gc();
-        reporter.auto_split(split_infos);
+        if !split_infos.is_empty() {
+            reporter.auto_split(split_infos);
+        }
         let mut top_qps = top_qps;
         top_qps.sort_by(|a, b| b.cmp(a));
         for i in 0..TOP_N {
@@ -1869,7 +1871,6 @@ impl PdRunner {
                             end_key: None,
                             policy: split_region.get_policy(),
                             source: "pd",
-                            callback: Callback::None,
                         }
                     };
                     router.send(region_id, PeerMsg::CasualMessage(msg));
@@ -1978,7 +1979,6 @@ impl PdRunner {
                             end_key: split_info.end_key,
                             policy: pdpb::CheckPolicy::Scan,
                             source: "auto_split",
-                            callback: Callback::None,
                         };
                         router.send(region_id, PeerMsg::CasualMessage(msg));
                     }

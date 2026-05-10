@@ -497,7 +497,7 @@ impl Runner {
                         Err((prev, curr))
                     } else {
                         warn!(
-                            "skip invalid split key: key should not be larger than the previous.";
+                            "skip invalid split key: current key should be larger than previous";
                             "region_id" => region.id,
                             "key" => log_wrappers::Value::key(&curr),
                             "previous" => log_wrappers::Value::key(&prev),
@@ -531,19 +531,39 @@ impl Runner {
         let (start_key, end_key) = if is_key_range {
             let s_bytes = start_key.unwrap();
             let e_bytes = end_key.unwrap();
-            let s_raw = Key::from_encoded_slice(&s_bytes).to_raw();
-            let e_raw = Key::from_encoded_slice(&e_bytes).to_raw();
 
-            match (s_raw, e_raw) {
-                (Ok(s), Ok(e)) => (s, e),
-                _ => {
+            let start_key = match Key::from_encoded_slice(&s_bytes).to_raw() {
+                Ok(s) => s,
+                Err(_) => {
                     warn!(
-                        "split check key range boundaries must be encoded keys, using raw bytes directly";
+                        "split check key range start_key must be encoded, using raw bytes directly";
                         "region_id" => region_id,
+                        "start_key" => log_wrappers::Value::key(&s_bytes),
                     );
-                    (s_bytes, e_bytes)
+                    s_bytes
                 }
-            }
+            };
+
+            let end_key = match Key::from_encoded_slice(&e_bytes).to_raw() {
+                Ok(e) => e,
+                Err(_) => {
+                    if e_bytes.is_empty() {
+                        warn!(
+                            "split check key range end_key is empty";
+                            "region_id" => region_id,
+                        );
+                    } else {
+                        warn!(
+                            "split check key range end_key must be encoded, using raw bytes directly";
+                            "region_id" => region_id,
+                            "end_key" => log_wrappers::Value::key(&e_bytes),
+                        );
+                    }
+                    e_bytes
+                }
+            };
+
+            (start_key, end_key)
         } else {
             (raw_start_key(region), raw_end_key(region))
         };
@@ -753,6 +773,7 @@ impl Runner {
                         && !decoded_bucket_range_list[bucket_range_idx].1.is_empty()
                     {
                         bucket_range_idx += 1;
+                        bucket.size += bucket_size;
                         bucket_size = 0;
                         if buckets.len() < bucket_range_idx {
                             buckets.push(bucket);
@@ -778,6 +799,8 @@ impl Runner {
         if buckets.len() < bucket_range_list.len()
             || bucket_range_list.is_empty() && !skip_check_bucket
         {
+            bucket.size += bucket_size;
+            bucket_size = 0;
             buckets.push(bucket);
             // in case some range's data in bucket_range_list is deleted
             if buckets.len() < bucket_range_list.len() {
@@ -1317,6 +1340,44 @@ mod tests {
     }
 
     #[test]
+    fn test_bucket_remainder_size_is_preserved_when_reported() {
+        let mut bucket_stats_info = mock_bucket_stats_info();
+        let cfg = Config::default();
+        let bucket_size = cfg.region_bucket_size.0;
+        let region_epoch = bucket_stats_info
+            .bucket_stat()
+            .unwrap()
+            .meta
+            .region_epoch
+            .clone();
+
+        let mut region = Region::default();
+        region.set_id(1);
+
+        let bucket_ranges = Some(vec![BucketRange(vec![], vec![100])]);
+        let mut bucket = Bucket::default();
+        bucket.keys = vec![vec![50]];
+        bucket.size = bucket_size;
+
+        let changed = bucket_stats_info.on_refresh_region_buckets(
+            &cfg,
+            2,
+            vec![bucket],
+            region_epoch,
+            &region,
+            bucket_ranges,
+        );
+
+        assert!(changed);
+        let bucket_stat = bucket_stats_info.bucket_stat().unwrap();
+        // The bucket size was split into two buckets [0-50] and [50-100].
+        // meta.sizes[meta_idx] = bucket.size / (bucket.keys.len() + 1)
+        // bucket_size / 2 = bucket_size / 2
+        assert_eq!(bucket_size / 2, bucket_stat.meta.sizes[0]);
+        assert_eq!(bucket_size / 2, bucket_stat.meta.sizes[1]);
+    }
+
+    #[test]
     fn test_size_checker_with_same_max_and_split_size() {
         let mut checker = SizeChecker::new(24, 24, 1, CheckPolicy::Scan);
         loop {
@@ -1780,6 +1841,51 @@ mod integration_tests {
 
         // 2 keys visible ([aaa, ccc) exclusive end) → 2 buckets → mid=1 → raw key "bbb"
         let expected = Key::from_raw(b"bbb").into_encoded();
+        must_split_at(&peer_receiver, vec![expected]);
+    }
+
+    /// Empty end key in key range: should scan until the end of the shard.
+    #[test]
+    fn test_load_split_empty_end_key_scans_to_end() {
+        let (engines, _tmp_dir) = crate::store::tests::new_test_engines();
+        let engine = engines.kv;
+
+        let region = create_test_region(1, b"", b"");
+        let (peer_sender, peer_receiver) = tikv_util::mpsc::unbounded();
+        let (store_sender, _) = tikv_util::mpsc::unbounded();
+        let router = crate::router::RaftRouter::new(peer_sender, store_sender);
+
+        let cfg = Config {
+            region_max_size: Some(tikv_util::config::ReadableSize(100)),
+            ..Default::default()
+        };
+        let coprocessor = raftstore::coprocessor::CoprocessorHost::new(cfg);
+        let mut runner = Runner::new(engine.clone(), router, coprocessor);
+
+        // Write 11 keys.
+        for i in 0..11u32 {
+            let k = format!("{:04}", i).into_bytes();
+            let mut wb = WriteBatch::default();
+            wb.reset(1);
+            wb.put(LOCK_CF, &k, &k, 0, &[], 0);
+            engine.write(&mut wb, &[]);
+        }
+
+        // Pass empty end_key.
+        let start_key = Key::from_raw(b"0000").into_encoded();
+        runner.run(Task::split_check_key_range(
+            region.clone(),
+            Some(start_key),
+            Some(vec![]),
+            SplitReason::Load,
+            CheckPolicy::Scan,
+            None,
+        ));
+
+        // Scanning with empty end_key on kvengine should scan until the end of the
+        // shard. There are 11 keys (0000-0010) -> 11 buckets -> mid=5 -> raw
+        // key "0005".
+        let expected = Key::from_raw(b"0005").into_encoded();
         must_split_at(&peer_receiver, vec![expected]);
     }
 }

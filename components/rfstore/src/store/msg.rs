@@ -642,7 +642,6 @@ pub enum CasualMessage {
         end_key: Option<Vec<u8>>,
         policy: pdpb::CheckPolicy,
         source: &'static str,
-        callback: Callback,
     },
     DeletePrefix {
         region_version: u64,

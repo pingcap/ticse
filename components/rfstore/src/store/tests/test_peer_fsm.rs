@@ -571,7 +571,6 @@ fn test_half_split_region() {
             None,
             CheckPolicy::Usekey,
             "pd",
-            Callback::None,
         );
         assert!(
             split_check_rx
@@ -597,7 +596,6 @@ fn test_half_split_region() {
             None,
             CheckPolicy::Usekey,
             "pd",
-            Callback::None,
         );
         assert!(
             split_check_rx
@@ -620,7 +618,6 @@ fn test_half_split_region() {
             None,
             CheckPolicy::Usekey,
             "bucket",
-            Callback::None,
         );
         assert!(
             split_check_rx
@@ -643,7 +640,6 @@ fn test_half_split_region() {
             None,
             CheckPolicy::Scan,
             "pd",
-            Callback::None,
         );
         let task = split_check_rx
             .recv_timeout(TASK_RECV_TIMEOUT)
@@ -678,7 +674,6 @@ fn test_half_split_region() {
             Some(end_key.clone()),
             CheckPolicy::Scan,
             "auto_split",
-            Callback::None,
         );
         let task = split_check_rx
             .recv_timeout(TASK_RECV_TIMEOUT)

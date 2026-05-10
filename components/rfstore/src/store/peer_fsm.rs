@@ -334,7 +334,6 @@ impl<'a> PeerMsgHandler<'a> {
                 end_key,
                 policy,
                 source,
-                callback,
             } => {
                 self.on_schedule_half_split_region(
                     region_epoch,
@@ -342,7 +341,6 @@ impl<'a> PeerMsgHandler<'a> {
                     end_key,
                     policy,
                     source,
-                    callback,
                 );
             }
             CasualMessage::DeletePrefix {
@@ -1409,7 +1407,6 @@ impl<'a> PeerMsgHandler<'a> {
         end_key: Option<Vec<u8>>,
         policy: CheckPolicy,
         source: &str,
-        _callback: Callback,
     ) {
         let is_key_range = start_key.is_some() && end_key.is_some();
         info!(
