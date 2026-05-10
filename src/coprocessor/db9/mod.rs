@@ -6373,7 +6373,7 @@ fn jsonb_set_matches_pg_sql_null_strictness() {
 
 #[cfg(test)]
 #[test]
-fn jsonb_set_empty_path_returns_new_value() {
+fn jsonb_set_empty_path_returns_original_value() {
     assert_eq!(
         eval_jsonb_set_function(
             "jsonb_set",
@@ -6384,7 +6384,19 @@ fn jsonb_set_empty_path_returns_new_value() {
             ],
         )
         .unwrap(),
-        StoredValue::Jsonb("2".to_owned())
+        StoredValue::Jsonb(r#"{"a": 1}"#.to_owned())
+    );
+    assert_eq!(
+        eval_jsonb_set_function(
+            "jsonb_set",
+            vec![
+                StoredValue::Jsonb("[1,2,3]".to_owned()),
+                StoredValue::Array(vec![]),
+                StoredValue::Jsonb("2".to_owned()),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Jsonb("[1, 2, 3]".to_owned())
     );
     assert_eq!(
         eval_jsonb_set_function(
@@ -6395,21 +6407,25 @@ fn jsonb_set_empty_path_returns_new_value() {
                 StoredValue::Jsonb("2".to_owned()),
             ],
         )
-        .unwrap(),
-        StoredValue::Jsonb("2".to_owned())
+        .unwrap_err()
+        .to_string(),
+        "cannot set path in scalar"
     );
     assert_eq!(
         eval_jsonb_set_function(
             "jsonb_set",
             vec![
-                StoredValue::Jsonb("[1,2,3]".to_owned()),
-                StoredValue::Array(vec![StoredValue::Text("x".to_owned())]),
+                StoredValue::Jsonb(r#"{"a":[1,2,3]}"#.to_owned()),
+                StoredValue::Array(vec![
+                    StoredValue::Text("a".to_owned()),
+                    StoredValue::Text("x".to_owned()),
+                ]),
                 StoredValue::Jsonb("42".to_owned()),
             ],
         )
         .unwrap_err()
         .to_string(),
-        r#"path element at position 1 is not an integer: "x""#
+        r#"path element at position 2 is not an integer: "x""#
     );
 }
 

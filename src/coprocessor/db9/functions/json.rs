@@ -1879,7 +1879,12 @@ pub(in super::super) fn eval_jsonb_set_function(
     }
 
     if path.is_empty() {
-        return Ok(StoredValue::Jsonb(format_jsonb_pg(&new_value)?));
+        return match &json_value {
+            serde_json::Value::Object(_) | serde_json::Value::Array(_) => {
+                Ok(StoredValue::Jsonb(format_jsonb_pg(&json_value)?))
+            }
+            _ => Err(Error::Other("cannot set path in scalar".to_owned())),
+        };
     }
 
     set_at_path(&mut json_value, &path, new_value, create_missing, 0)?;
