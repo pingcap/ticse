@@ -259,6 +259,80 @@ fn test_get_gc_safe_point_handles_keyspace_level_and_unified_gc() {
 }
 
 #[test]
+fn test_new_shard_version_keeps_store_usage_stats() {
+    ::test_util::init_log_for_test();
+    let (engine, applier_tx) = new_test_engine();
+    load_data(
+        0,
+        1000,
+        1,
+        applier_tx,
+        engine.opts.blob_table_build_options.min_blob_size,
+    );
+    wait_for_compact_to_level_1_plus(&engine, 0, Duration::from_secs(10));
+
+    let old_stats = engine.collect_store_usage_stats();
+    assert!(
+        old_stats.total_data_size > 0,
+        "expected persisted data before cloning shard version: {:?}",
+        old_stats
+    );
+
+    let shard = engine.get_shard(1).unwrap();
+    let new_shard = engine.new_shard_version(&shard, shard.get_write_sequence() + 1);
+    engine.insert_shard(Arc::new(new_shard));
+
+    let new_stats = engine.collect_store_usage_stats();
+    assert_eq!(new_stats.mem_tables_size, old_stats.mem_tables_size);
+    assert_eq!(new_stats.total_data_size, old_stats.total_data_size);
+    assert_eq!(new_stats.in_mem_index_size, old_stats.in_mem_index_size);
+    assert_eq!(new_stats.in_mem_filter_size, old_stats.in_mem_filter_size);
+    assert_eq!(new_stats.ia, old_stats.ia);
+    assert_eq!(new_stats.cf_level_sizes, old_stats.cf_level_sizes);
+}
+
+#[test]
+fn test_collect_store_usage_stats_matches_full_stats() {
+    ::test_util::init_log_for_test();
+    let (engine, applier_tx) = new_test_engine();
+    load_data(
+        0,
+        1000,
+        1,
+        applier_tx.clone(),
+        engine.opts.blob_table_build_options.min_blob_size,
+    );
+    wait_for_compact_to_level_1_plus(&engine, 0, Duration::from_secs(10));
+
+    load_data(
+        1000,
+        1050,
+        2,
+        applier_tx,
+        engine.opts.blob_table_build_options.min_blob_size,
+    );
+
+    let ok = try_wait(
+        || {
+            let store_usage_stats = engine.collect_store_usage_stats();
+            let all_shard_stats = engine.get_all_shard_stats();
+            let engine_stats = engine.get_engine_stats(all_shard_stats);
+            store_usage_stats.mem_tables_size == engine_stats.mem_tables_size
+                && store_usage_stats.total_data_size == engine_stats.total_data_size
+                && store_usage_stats.in_mem_index_size == engine_stats.in_mem_index_size
+                && store_usage_stats.in_mem_filter_size == engine_stats.in_mem_filter_size
+                && store_usage_stats.ia == engine_stats.ia
+                && (0..NUM_CFS).all(|cf| {
+                    store_usage_stats.cf_level_sizes[cf][..CF_LEVELS[cf]]
+                        == engine_stats.cf_level_sizes[cf].as_slice()[..]
+                })
+        },
+        10,
+    );
+    assert!(ok, "store usage stats should match full engine stats");
+}
+
+#[test]
 fn test_get_gc_safe_point_uses_legacy_cache_only_after_fallback() {
     ::test_util::init_log_for_test();
     let ks_safe_point_v2_cache = Arc::new(DashMap::new());

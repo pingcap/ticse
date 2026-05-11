@@ -852,6 +852,8 @@ impl Engine {
             &new_shard.estimated_ia_kv_size,
             old_shard.get_estimated_ia_kv_size(),
         );
+        *new_shard.store_usage_stats.write().unwrap() =
+            old_shard.store_usage_stats.read().unwrap().clone();
         new_shard
     }
 }
