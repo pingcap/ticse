@@ -20,7 +20,7 @@ use ::tracker::{
 };
 use anyhow::anyhow;
 use api_version::{KvFormat, dispatch_api_version};
-use async_stream::try_stream;
+use async_stream::{stream, try_stream};
 use concurrency_manager::ConcurrencyManager;
 use futures::{channel::mpsc, prelude::*};
 use futures_util::future::try_join_all;
@@ -1128,14 +1128,36 @@ impl<E: Engine> Endpoint<E> {
         req: coppb::Request,
         peer: Option<String>,
     ) -> impl futures::stream::Stream<Item = coppb::Response> {
+        let tracker = GLOBAL_TRACKERS.insert(::tracker::Tracker::new(RequestInfo::new(
+            req.get_context(),
+            RequestType::Unknown,
+            req.start_ts,
+        )));
+        let tracker_guard = CopTrackerGuard::new(tracker);
+        set_tls_tracker_token(tracker);
         let result_of_stream = self
             .parse_request_and_check_memory_locks(req, peer, true, u64::MAX)
             .and_then(|r| self.handle_stream_request(r)); // Result<Stream<Resp, Error>, Error>
+        clear_tls_tracker_token();
 
-        futures::stream::once(futures::future::ready(result_of_stream)) // Stream<Stream<Resp, Error>, Error>
-            .try_flatten() // Stream<Resp, Error>
-            .or_else(|e| futures::future::ok(make_error_response(e))) // Stream<Resp, ()>
-            .map(|item: std::result::Result<_, ()>| item.unwrap())
+        Box::pin(stream! {
+            let _tracker_guard = tracker_guard;
+            match result_of_stream {
+                Ok(stream) => {
+                    futures::pin_mut!(stream);
+                    while let Some(item) = stream.next().await {
+                        match item {
+                            Ok(resp) => yield resp,
+                            Err(e) => {
+                                yield make_error_response(e);
+                                break;
+                            }
+                        }
+                    }
+                }
+                Err(e) => yield make_error_response(e),
+            }
+        })
     }
 
     pub fn handle_delegate_request(
