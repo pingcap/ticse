@@ -147,9 +147,20 @@ pub async fn commit<S: Snapshot>(
     }
 
     if lock.lock_type == LockType::Pessimistic {
-        let (_, writes, _) = find_mvcc_infos_by_key(reader, &key, TimeStamp::max())
-            .await
-            .unwrap();
+        let writes = match find_mvcc_infos_by_key(reader, &key, TimeStamp::max()).await {
+            Ok((_, writes, _)) => Some(writes),
+            Err(err) => {
+                warn!(
+                    "failed to inspect mvcc infos when trying to commit pessimistic lock";
+                    "key" => %key,
+                    "start_ts" => reader.start_ts,
+                    "commit_ts" => commit_ts,
+                    "lock" => ?lock,
+                    "error" => ?err,
+                );
+                None
+            }
+        };
         warn!(
             "rollback a pessimistic lock when trying to commit";
             "key" => %key,
