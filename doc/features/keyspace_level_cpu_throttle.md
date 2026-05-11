@@ -440,6 +440,10 @@ impl KeyspaceCpuThrottler {
 - If `enable-adaptive-estimated-cpu-per-request-us` is enabled, each
   keyspace estimate is updated once per `stats-interval` using an EMA over
   observed per-request CPU time.
+- Low-priority DAG requests use a dedicated estimator seeded by the existing
+  `estimated-cpu-per-request-us` and `keyspace-estimated-cpu-per-request-us`
+  settings, so foreground DAG traffic cannot dilute low-priority scan
+  estimates.
 
 # Configuration
 

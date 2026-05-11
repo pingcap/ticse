@@ -344,6 +344,10 @@ impl CpuThrottleConfig {
             ));
         }
 
+        if self.estimated_cpu_per_request_us == 0 {
+            return Err("estimated_cpu_per_request_us must be greater than 0".to_string());
+        }
+
         if self.refill_interval_ms == 0 {
             return Err("refill_interval_ms must be greater than 0".to_string());
         }
@@ -477,6 +481,10 @@ mod tests {
 
         config = CpuThrottleConfig::default();
         config.refill_interval_ms = 0;
+        assert!(config.validate().is_err());
+
+        config = CpuThrottleConfig::default();
+        config.estimated_cpu_per_request_us = 0;
         assert!(config.validate().is_err());
     }
 
