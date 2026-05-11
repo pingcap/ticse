@@ -90,6 +90,27 @@ const LIGHT_TASK_THRESHOLD: Duration = Duration::from_millis(5);
 /// Modify the size to reduce RU consumption.
 const SIZE_DISCOUNT_PERCENT: usize = 50;
 
+struct CopTrackerGuard {
+    token: TrackerToken,
+}
+
+impl CopTrackerGuard {
+    fn new(token: TrackerToken) -> Self {
+        Self { token }
+    }
+
+    fn token(&self) -> TrackerToken {
+        self.token
+    }
+}
+
+impl Drop for CopTrackerGuard {
+    fn drop(&mut self) {
+        clear_tls_tracker_token();
+        GLOBAL_TRACKERS.remove(self.token);
+    }
+}
+
 /// A pool to build and run Coprocessor request handlers.
 #[derive(Clone)]
 pub struct Endpoint<E: Engine> {
@@ -847,6 +868,7 @@ impl<E: Engine> Endpoint<E> {
             RequestType::Unknown,
             req.start_ts,
         )));
+        let tracker_guard = CopTrackerGuard::new(tracker);
         let result_of_batch = self.process_batch_tasks(&mut req, &peer);
         set_tls_tracker_token(tracker);
         let result_of_future = self
@@ -857,7 +879,10 @@ impl<E: Engine> Endpoint<E> {
                 self.max_resp_size.load(Ordering::Relaxed),
             )
             .map(|r| self.handle_unary_request(r));
+        clear_tls_tracker_token();
         async move {
+            let tracker = tracker_guard.token();
+            let _tracker_guard = tracker_guard;
             let res = match result_of_future {
                 Err(e) => {
                     let mut res = make_error_response(e);
@@ -879,7 +904,6 @@ impl<E: Engine> Endpoint<E> {
                     res
                 }
             };
-            GLOBAL_TRACKERS.remove(tracker);
             res
         }
         .boxed()
@@ -927,9 +951,13 @@ impl<E: Engine> Endpoint<E> {
             ) {
                 Ok(r) => {
                     let cur_tracker = GLOBAL_TRACKERS.insert(::tracker::Tracker::new(request_info));
+                    let cur_tracker_guard = CopTrackerGuard::new(cur_tracker);
                     set_tls_tracker_token(cur_tracker);
                     let fut = self.handle_unary_request(r);
+                    clear_tls_tracker_token();
                     let fut = async move {
+                        let cur_tracker = cur_tracker_guard.token();
+                        let _cur_tracker_guard = cur_tracker_guard;
                         let res = fut.await;
                         match res {
                             Ok(mut resp) => {
@@ -953,7 +981,6 @@ impl<E: Engine> Endpoint<E> {
                                 make_error_batch_response(&mut response, e);
                             }
                         }
-                        GLOBAL_TRACKERS.remove(cur_tracker);
                         response
                     };
 

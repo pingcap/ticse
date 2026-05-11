@@ -60,8 +60,8 @@ use tikv_util::{
 };
 use trace_event::types::TraceContext;
 use tracker::{
-    GLOBAL_TRACKERS, RequestInfo, RequestType, TrackedFuture, Tracker, set_tls_trace_ctx,
-    set_tls_tracker_token,
+    GLOBAL_TRACKERS, RequestInfo, RequestType, TrackedFuture, Tracker, TrackerToken,
+    clear_tls_tracker_token, set_tls_trace_ctx, set_tls_tracker_token,
 };
 use txn_types::{self, Key};
 
@@ -71,6 +71,27 @@ use crate::server::{Error, Result as ServerResult};
 const GRPC_MSG_MAX_BATCH_SIZE: usize = 128;
 const GRPC_MSG_NOTIFY_SIZE: usize = 8;
 const UNIMPLEMENTED_MSG: &str = "not implemented";
+
+struct RequestTrackerGuard {
+    token: TrackerToken,
+}
+
+impl RequestTrackerGuard {
+    fn new(token: TrackerToken) -> Self {
+        Self { token }
+    }
+
+    fn token(&self) -> TrackerToken {
+        self.token
+    }
+}
+
+impl Drop for RequestTrackerGuard {
+    fn drop(&mut self) {
+        clear_tls_tracker_token();
+        GLOBAL_TRACKERS.remove(self.token);
+    }
+}
 
 macro_rules! has_data_in_prefix {
     ($snap:expr, $prefix:expr) => {{
@@ -1768,6 +1789,7 @@ fn future_get<L: LockManager, F: KvFormat>(
         req.get_version(),
     )));
     set_tls_tracker_token(tracker);
+    let tracker_guard = RequestTrackerGuard::new(tracker);
     let start = Instant::now();
     let v = storage.get(
         req.take_context(),
@@ -1775,7 +1797,9 @@ fn future_get<L: LockManager, F: KvFormat>(
         req.get_version().into(),
     );
 
-    async move {
+    let future = TrackedFuture::new(async move {
+        let tracker = tracker_guard.token();
+        let _tracker_guard = tracker_guard;
         let v = v.await;
         let duration = start.saturating_elapsed();
         let mut resp = GetResponse::default();
@@ -1801,10 +1825,10 @@ fn future_get<L: LockManager, F: KvFormat>(
                 Err(e) => resp.set_error(extract_key_error(&e)),
             }
         }
-        GLOBAL_TRACKERS.remove(tracker);
         Ok(resp)
-    }
-    .boxed()
+    });
+    clear_tls_tracker_token();
+    future.boxed()
 }
 
 fn set_time_detail(
@@ -1913,12 +1937,15 @@ fn future_batch_get<L: LockManager, F: KvFormat>(
         req.get_version(),
     )));
     set_tls_tracker_token(tracker);
+    let tracker_guard = RequestTrackerGuard::new(tracker);
     let start = Instant::now();
     let keys: Vec<_> = req.get_keys().iter().map(|x| Key::from_raw(x)).collect();
     let num_keys = keys.len() as u64;
     let v = storage.batch_get(req.take_context(), keys, req.get_version().into());
 
-    TrackedFuture::new(async move {
+    let future = TrackedFuture::new(async move {
+        let tracker = tracker_guard.token();
+        let _tracker_guard = tracker_guard;
         let v = v.await;
         let duration = start.saturating_elapsed();
         let mut resp = BatchGetResponse::default();
@@ -1951,10 +1978,10 @@ fn future_batch_get<L: LockManager, F: KvFormat>(
                 }
             }
         }
-        GLOBAL_TRACKERS.remove(tracker);
         Ok(resp)
-    })
-    .boxed()
+    });
+    clear_tls_tracker_token();
+    future.boxed()
 }
 
 fn future_scan_lock<L: LockManager, F: KvFormat>(
