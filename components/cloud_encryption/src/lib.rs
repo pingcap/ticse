@@ -925,12 +925,7 @@ impl EncryptionKeyManager {
                 self.decrement_keyspace_active_shard_count(previous.keyspace_id);
                 self.increment_keyspace_active_shard_count(keyspace_id);
             }
-            None => match self.keyspace_active_shard_counts.entry(keyspace_id) {
-                Entry::Occupied(mut entry) => *entry.get_mut() += 1,
-                Entry::Vacant(entry) => {
-                    entry.insert(1);
-                }
-            },
+            None => self.increment_keyspace_active_shard_count(keyspace_id),
         }
         self.update_encryption_stats();
         Ok(())
