@@ -397,7 +397,6 @@ mod tests {
     };
     use api_version::ApiV2;
     use chrono::NaiveDateTime;
-    use futures::executor::block_on;
     use iceberg::spec::{PrimitiveType as IcebergSpecPrimitiveType, Type as IcebergSpecType};
     use schema::load_schema;
     use tidb_query_datatype::{FieldTypeFlag, FieldTypeTp, codec::Datum, expr::EvalContext};

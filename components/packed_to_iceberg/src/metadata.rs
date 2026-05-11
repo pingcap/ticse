@@ -960,15 +960,8 @@ impl PackedExportContext {
         table: &ResolvedExportTable,
         table_object_key: String,
     ) -> Result<IcebergMetadataFileFacts> {
-        if tokio::runtime::Handle::try_current().is_ok() {
-            self.publish_initial_table_by_shard_inner(table, table_object_key)
-                .await
-        } else {
-            let object_dfs = self.object_dfs();
-            object_dfs
-                .get_runtime()
-                .block_on(self.publish_initial_table_by_shard_inner(table, table_object_key))
-        }
+        self.publish_initial_table_by_shard_inner(table, table_object_key)
+            .await
     }
 
     async fn publish_initial_table_by_shard_inner(
@@ -1603,7 +1596,6 @@ mod tests {
 
     use ::parquet::file::reader::{FileReader, SerializedFileReader};
     use engine_traits::GetObjectOptions;
-    use futures::executor::block_on;
     use iceberg::spec::{
         DataContentType as IcebergSpecDataContentType, DataFileFormat as IcebergSpecDataFileFormat,
         MAIN_BRANCH as ICEBERG_MAIN_BRANCH, Operation as IcebergSpecOperation,

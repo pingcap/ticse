@@ -2,6 +2,7 @@
 
 use std::{
     collections::HashMap,
+    future::Future,
     sync::{Arc, Mutex},
 };
 
@@ -11,7 +12,6 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use cloud_encryption::MasterKey;
 use engine_traits::GetObjectOptions;
-use futures::executor::block_on;
 use iceberg::spec::{
     DataFileFormat as IcebergSpecDataFileFormat, Manifest as IcebergSpecManifest,
     ManifestList as IcebergSpecManifestList, ManifestStatus as IcebergSpecManifestStatus,
@@ -51,6 +51,22 @@ use crate::{
     metadata::{IcebergSnapshotManifestFacts, ObjectLocation},
     snapshot_reader::{SnapshotKvScanner, new_default_snapshot_read_ctx},
 };
+
+/// Run test and playground async work on Tokio.
+///
+/// `packed_to_iceberg` async APIs assume their caller has already entered a
+/// Tokio runtime. Synchronous tests and playgrounds should enter Tokio at this
+/// boundary instead of adding executor fallback branches inside async methods.
+pub(crate) fn block_on<F>(future: F) -> F::Output
+where
+    F: Future,
+{
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(future)
+}
 
 pub(crate) fn test_column(
     id: i64,

@@ -602,7 +602,6 @@ mod tests {
         record::{Field, RowAccessor},
     };
     use engine_traits::GetObjectOptions;
-    use futures::executor::block_on;
     use iceberg::spec::PrimitiveType as IcebergSpecPrimitiveType;
     use kvengine::dfs::Dfs;
     use tidb_query_datatype::codec::Datum;

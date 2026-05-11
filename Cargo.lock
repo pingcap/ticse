@@ -7276,7 +7276,6 @@ dependencies = [
  "cloud_encryption",
  "collections",
  "engine_traits",
- "futures 0.3.28",
  "iceberg",
  "kvengine",
  "kvenginepb",

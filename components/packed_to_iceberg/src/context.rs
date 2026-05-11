@@ -331,17 +331,10 @@ impl PackedExportContext {
         let keyspace_prefix = ApiV2::get_keyspace_prefix_by_id(self.keyspace_id());
         let scanner: Arc<dyn KvScanner> = self.scanner();
         let read_ts = self.read_ts();
-        let load = async move {
-            load_schema(scanner, &keyspace_prefix, read_ts)
-                .await
-                .map_err(|e| ErrorKind::RawMessage(e.to_string()))
-                .map_err(Into::into)
-        };
-        if tokio::runtime::Handle::try_current().is_ok() {
-            load.await
-        } else {
-            self.io.object_dfs.get_runtime().block_on(load)
-        }
+        load_schema(scanner, &keyspace_prefix, read_ts)
+            .await
+            .map_err(|e| ErrorKind::RawMessage(e.to_string()))
+            .map_err(Into::into)
     }
 
     /// Scan and decode one resolved table's visible values as columns.
@@ -396,12 +389,7 @@ impl PackedExportContext {
         table: &ResolvedExportTable,
         range: &TableRowKeyRange,
     ) -> Result<ExportColumns> {
-        let scan = scan_table_columns(self.scanner(), table.clone(), range.clone());
-        if tokio::runtime::Handle::try_current().is_ok() {
-            scan.await
-        } else {
-            self.io.object_dfs.get_runtime().block_on(scan)
-        }
+        scan_table_columns(self.scanner(), table.clone(), range.clone()).await
     }
 
     pub(crate) fn shard_count(&self, range: &TableRowKeyRange) -> usize {
@@ -426,10 +414,6 @@ impl PackedExportContext {
 
     pub(crate) fn object_writer(&self) -> PackedExportObjectWriter {
         PackedExportObjectWriter::new(self.io.clone())
-    }
-
-    pub(crate) fn object_dfs(&self) -> Arc<dyn Dfs> {
-        self.io.object_dfs.clone()
     }
 
     pub(crate) async fn put_object(&mut self, object_key: String, data: Bytes) -> Result<()> {
@@ -501,7 +485,6 @@ mod tests {
     use api_version::ApiV2;
     use bytes::Bytes;
     use cloud_encryption::MasterKey;
-    use futures::executor::block_on;
     use iceberg::spec::PrimitiveType as IcebergSpecPrimitiveType;
     use kvengine::{
         ShardMeta, UserMeta, WRITE_CF, WriteBatch,

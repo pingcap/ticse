@@ -10,7 +10,6 @@ use ::parquet::file::reader::{FileReader, SerializedFileReader};
 use ::test_util as tikv_test_util;
 use cloud_encryption::MasterKey;
 use engine_traits::GetObjectOptions;
-use futures::executor::block_on;
 use iceberg::spec::{
     DataFileFormat as IcebergSpecDataFileFormat, Operation as IcebergSpecOperation,
     PrimitiveType as IcebergSpecPrimitiveType, TableMetadata as IcebergSpecTableMetadata,
@@ -28,7 +27,8 @@ use crate::{
     parquet::PlaygroundParquetEncodeProfile,
     row_schema::{PlaygroundScanDecodeProfile, PlaygroundScanDecodeProfileMode},
     test_util::{
-        StoredPublishedIcebergTable, StoredSnapshotManifests, split_iceberg_columnar_batch,
+        StoredPublishedIcebergTable, StoredSnapshotManifests, block_on,
+        split_iceberg_columnar_batch,
     },
     type_codec::TypeCodec,
 };
