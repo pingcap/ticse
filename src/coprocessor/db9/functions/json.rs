@@ -2315,7 +2315,7 @@ mod tests {
     }
 
     #[test]
-    fn jsonb_set_empty_path_returns_new_value_and_insert_keeps_existing_behavior() {
+    fn jsonb_set_empty_path_returns_original_value_and_insert_keeps_existing_behavior() {
         assert_eq!(
             eval_jsonb_set_function(
                 "jsonb_set",
@@ -2326,7 +2326,7 @@ mod tests {
                 ],
             )
             .unwrap(),
-            StoredValue::Jsonb("2".to_owned())
+            StoredValue::Jsonb("{\"a\": 1}".to_owned())
         );
         assert_eq!(
             eval_jsonb_set_function(
@@ -2337,8 +2337,9 @@ mod tests {
                     StoredValue::Jsonb("2".to_owned()),
                 ],
             )
-            .unwrap(),
-            StoredValue::Jsonb("2".to_owned())
+            .unwrap_err()
+            .to_string(),
+            "cannot set path in scalar"
         );
         assert_eq!(
             eval_jsonb_insert_function(
