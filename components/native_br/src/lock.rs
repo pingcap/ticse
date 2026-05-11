@@ -14,7 +14,7 @@ use tikv::storage::{
     kv::{TxnFileWriteData, WriteData},
     mvcc::{CloudReader, Key, MvccTxn, TxnCommitRecord, WriteType},
 };
-use tikv_util::{box_err, debug, info, warn};
+use tikv_util::{Either, box_err, debug, info, warn};
 use tokio::sync::{Mutex, OwnedMutexGuard, RwLock};
 use txn_types::{Lock, LockType, ReqType, TimeStamp};
 
@@ -171,6 +171,12 @@ impl LockResolver {
     async fn resolve_shard_normal_locks(&self, shard_id: u64) -> Result<usize /* locks_cnt */> {
         let mut locks_cnt = 0;
         let mut mvcc_txn = MvccTxn::new(TimeStamp::zero(), self.cm.clone());
+        // Once a batch sees any shared-lock lifecycle work, keep the batch on
+        // the shared-lock replay path until it is flushed. This may taint later
+        // ordinary lock deletes in the same in-memory batch, but that replay is
+        // functionally equivalent and preserves the invariant that shared-lock
+        // work is not routed through the legacy non-shared builder.
+        let mut shared_lock_lifecycle = false;
 
         let shard = self.en.get_shard(shard_id).unwrap();
         let snap = shard.new_snap_access();
@@ -200,7 +206,53 @@ impl LockResolver {
                 start = Key::from_raw(&raw_last);
             }
 
-            for (key, lock) in kv_pairs {
+            for (key, lock_or_shared) in kv_pairs {
+                let lock = match lock_or_shared {
+                    Either::Left(lock) => lock,
+                    Either::Right(shared_locks) => {
+                        // Shared locks are pure lock-mode metadata and carry no
+                        // user value. Native BR restore only needs to remove
+                        // the lock-CF wrapper so the restored keyspace does not
+                        // retain invalid in-flight lock state.
+                        //
+                        // Intentionally do not distinguish shared pessimistic
+                        // holders from shared prewrite holders here. Unlike
+                        // the online txn path, native BR restore does not try
+                        // to reconstruct exact shared-lock rollback/commit
+                        // metadata; it only clears stale lock-CF state while
+                        // preserving restored user-visible data.
+                        //
+                        // In other words, this branch is correct exactly
+                        // because restore only needs "no invalid shared-lock
+                        // wrapper remains after restore", not "replay the exact
+                        // online shared-lock lifecycle".
+                        let shared_lock_count = shared_locks.len();
+                        info!(
+                            "{} remove shared locks during native BR lock resolution",
+                            self.tag;
+                            "key" => ?key,
+                            "shared_lock_count" => shared_lock_count,
+                        );
+                        shared_lock_lifecycle = true;
+                        Self::rollback(&self.tag, &mut mvcc_txn, key)?;
+                        // Count each removed shared holder here. That is more
+                        // fine-grained than "one physical LOCK_CF key = one
+                        // lock", but better reflects how many stale shared
+                        // entries native BR cleaned up.
+                        locks_cnt += shared_lock_count;
+
+                        if mvcc_txn.write_size() >= DEFAULT_TXN_BATCH_SIZE {
+                            let mt = std::mem::replace(
+                                &mut mvcc_txn,
+                                MvccTxn::new(TimeStamp::zero(), self.cm.clone()),
+                            );
+                            self.apply(&shard, Some(mt), None, shared_lock_lifecycle)
+                                .await?;
+                            shared_lock_lifecycle = false;
+                        }
+                        continue;
+                    }
+                };
                 let commit_ts = if lock.ts.into_inner() < self.truncate_ts {
                     self.txn_status.check_txn_status(&self.tag, &lock).await?
                 } else {
@@ -220,7 +272,9 @@ impl LockResolver {
                         &mut mvcc_txn,
                         MvccTxn::new(TimeStamp::zero(), self.cm.clone()),
                     );
-                    self.apply(&shard, Some(mt), None).await?;
+                    self.apply(&shard, Some(mt), None, shared_lock_lifecycle)
+                        .await?;
+                    shared_lock_lifecycle = false;
                 }
             }
 
@@ -230,7 +284,8 @@ impl LockResolver {
         }
 
         if !mvcc_txn.is_empty() {
-            self.apply(&shard, Some(mvcc_txn), None).await?;
+            self.apply(&shard, Some(mvcc_txn), None, shared_lock_lifecycle)
+                .await?;
         }
 
         Ok(locks_cnt)
@@ -274,6 +329,7 @@ impl LockResolver {
         shard: &Shard,
         txn: Option<MvccTxn>,
         txn_file_ref: Option<kvenginepb::TxnFileRef>,
+        force_shared_lock_lifecycle: bool,
     ) -> Result<()> {
         let store_id = self.en.get_engine_id();
         let region_meta = self
@@ -290,8 +346,11 @@ impl LockResolver {
             )?;
 
         let mut write_data = if let Some(txn) = txn {
+            let shared_lock_lifecycle =
+                force_shared_lock_lifecycle || txn.has_shared_lock_lifecycle();
             let mut write_data = WriteData::from_modifies(txn.into_modifies());
             write_data.set_req_type(ReqType::ResolveLock);
+            write_data.set_shared_lock_lifecycle(shared_lock_lifecycle);
             write_data
         } else if let Some(txn_file_ref) = txn_file_ref {
             let mut write_data = WriteData::default();
@@ -334,8 +393,13 @@ impl LockResolver {
 
         let lock_txn_files = snap.get_lock_txn_files();
         for lock_txn_file in lock_txn_files {
-            let lock =
-                Lock::parse(lock_txn_file.get_lock_val_prefix()).map_err(|err| -> Error {
+            // NOTE: txn-file shared locks are intentionally out of scope for
+            // the current shared-lock rollout. If txn-file shared locks are
+            // ever supported, this raw parse site must be upgraded to
+            // `parse_lock` + `Either` dispatch before such data can be safely
+            // replayed here.
+            let lock = txn_types::parse_non_shared_lock(lock_txn_file.get_lock_val_prefix())
+                .map_err(|err| -> Error {
                     box_err!(
                         "{} parse lock error: shard_id {}, lock_txn_file {:?}, err {:?}",
                         self.tag,
@@ -354,7 +418,7 @@ impl LockResolver {
             } else {
                 self.rollback_txn_file_lock(&snap, lock_txn_file, &lock)?
             };
-            self.apply(&shard, None, Some(txn_file_ref)).await?;
+            self.apply(&shard, None, Some(txn_file_ref), false).await?;
         }
         Ok(lock_txn_files.len())
     }
@@ -506,14 +570,34 @@ impl TxnStatus {
             .load_cloud_reader_by_key(&lock.primary, lock, &mut reader_cache)
             .await?;
         let primary_key = Key::from_raw(&lock.primary);
-        if let Some(pk_lock) = cloud_reader.load_lock(&primary_key).unwrap() {
-            if lock.ts == pk_lock.ts {
-                return if pk_lock.use_async_commit {
-                    self.check_secondary_locks(&pk_lock, &mut reader_cache)
-                        .await
-                } else {
-                    Ok(0)
-                };
+        if let Some(lock_or_shared) = cloud_reader.load_lock(&primary_key).unwrap() {
+            match lock_or_shared {
+                Either::Left(pk_lock) if lock.ts == pk_lock.ts => {
+                    return if pk_lock.use_async_commit {
+                        self.check_secondary_locks(&pk_lock, &mut reader_cache)
+                            .await
+                    } else {
+                        Ok(0)
+                    };
+                }
+                Either::Right(shared_locks) => {
+                    if shared_locks.contains_start_ts(lock.ts) {
+                        return Err(box_err!(
+                            "unexpected shared-lock primary in native BR txn-status check: {:?}",
+                            primary_key
+                        ));
+                    }
+                    // Shared locks cannot be primary keys. If a shared-lock
+                    // wrapper exists here, it belongs to another transaction
+                    // and should not decide the target transaction status.
+                    //
+                    // Intentionally do not distinguish whether those foreign
+                    // holders are still shared pessimistic locks or already
+                    // shared prewrite locks: once the target `start_ts` is not
+                    // inside the wrapper, their stage is irrelevant to the
+                    // target transaction's commit/rollback status.
+                }
+                Either::Left(_) => {}
             }
         }
         Self::get_txn_status_from_cloud_reader(cloud_reader, &primary_key, lock.ts).await
@@ -586,10 +670,28 @@ impl TxnStatus {
                 // Here check the lock type is necessary.
                 // Pessimistic locks may have the same `start_ts` with Put locks.
                 // Also See https://github.com/tidbcloud/cloud-storage-engine/issues/2596
-                Some(lock) if lock.ts == pk_lock.ts && lock.lock_type != LockType::Pessimistic => {
+                Some(Either::Left(lock))
+                    if lock.ts == pk_lock.ts && lock.lock_type != LockType::Pessimistic =>
+                {
                     if commit_ts < lock.min_commit_ts {
                         commit_ts = lock.min_commit_ts;
                     }
+                }
+                Some(Either::Right(shared_locks)) => {
+                    if shared_locks.contains_start_ts(pk_lock.ts) {
+                        return Err(box_err!(
+                            "unexpected shared-lock secondary in async-commit native BR status check: {:?}",
+                            key
+                        ));
+                    }
+                    // Shared-lock transactions do not use async-commit
+                    // secondaries. If this wrapper belongs to some other
+                    // transaction, ignore it regardless of whether its holders
+                    // are still shared pessimistic locks or already shared
+                    // prewrite locks, and reconstruct the target transaction
+                    // status from write CF instead.
+                    return Self::get_txn_status_from_cloud_reader(cloud_reader, &key, pk_lock.ts)
+                        .await;
                 }
                 _ => {
                     return Self::get_txn_status_from_cloud_reader(cloud_reader, &key, pk_lock.ts)
