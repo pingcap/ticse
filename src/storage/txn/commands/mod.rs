@@ -540,7 +540,7 @@ pub(crate) async fn find_mvcc_infos_by_key<S: Snapshot>(
             }
         });
     if let Some(reader) = reader.cloud_reader.as_mut() {
-        writes = reader.scan_write_for_key(key, ts)?;
+        writes = reader.scan_write_for_key(key, ts).await?;
         writes.extend(reader.get_extras(key));
     } else {
         loop {
