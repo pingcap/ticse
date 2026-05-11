@@ -60,7 +60,7 @@ use raftstore::{
 use rand::Rng;
 use tikv_alloc::TraceEvent;
 use tikv_util::{
-    box_err, debug, error, info,
+    Either, box_err, debug, error, info,
     memory::HeapSize,
     spawn_anonymous_thread_with,
     store::{find_peer, find_peer_mut, remove_peer},
@@ -70,7 +70,7 @@ use tikv_util::{
 };
 use time::Timespec;
 use tracker::GLOBAL_TRACKERS;
-use txn_types::{Key, LockType, Write, WriteType};
+use txn_types::{Key, LockType, Write, WriteRef, WriteType};
 
 use self::memory::MEMTRACE_APPLYS;
 use super::*;
@@ -587,12 +587,29 @@ impl Applier {
         if lock_val.is_empty() {
             return;
         }
-        let lock = txn_types::Lock::parse(&lock_val).unwrap_or_else(|x| {
+        // Shared-lock lifecycle batches must replay through SharedLockModifies.
+        // If shared-lock bytes reach this legacy compact commit path, panic so
+        // apply keeps the existing fatal invariant handling.
+        let lock = match txn_types::parse_lock(&lock_val).unwrap_or_else(|err| {
             panic!(
-                "failed to parse lock value {:?}, local_val {:?}",
-                x, &lock_val
+                "unexpected legacy commit replay error: expected an ordinary lock value in lock CF for key {:?}, commit_ts {}, log_index {}; seen malformed lock value, value_len {}, parse_err {:?}",
+                Value::key(key),
+                commit_ts,
+                log_index,
+                lock_val.len(),
+                err
             );
-        });
+        }) {
+            Either::Left(lock) => lock,
+            Either::Right(_) => {
+                panic!(
+                    "unexpected legacy commit replay error: expected an ordinary lock value in lock CF for key {:?}, commit_ts {}, log_index {}; seen shared-lock bytes, which must replay through SharedLockModifies",
+                    Value::key(key),
+                    commit_ts,
+                    log_index
+                );
+            }
+        };
         let start_ts = lock.ts.into_inner();
         let user_meta = &UserMeta::new(start_ts, commit_ts).to_array()[..];
         match lock.lock_type {
@@ -613,6 +630,14 @@ impl Applier {
             }
             LockType::Delete => {
                 wb.put(mvcc::WRITE_CF, key, &[], 0, user_meta, commit_ts);
+            }
+            LockType::Shared => {
+                panic!(
+                    "unexpected legacy commit replay error: expected ordinary lock type Lock/Pessimistic/Put/Delete for key {:?}, commit_ts {}, log_index {}; seen top-level LockType::Shared",
+                    Value::key(key),
+                    commit_ts,
+                    log_index
+                );
             }
         }
         wb.delete(mvcc::LOCK_CF, key, 0);
@@ -713,6 +738,93 @@ impl Applier {
         }
     }
 
+    fn apply_shared_lock_write_put(
+        &mut self,
+        kv: &kvengine::Engine,
+        wb: &mut kvengine::WriteBatch,
+        key: &[u8],
+        commit_ts: u64,
+        value: &[u8],
+        log_index: u64,
+    ) {
+        let write = WriteRef::parse(value).unwrap_or_else(|err| {
+            panic!(
+                "{} unexpected shared-lock write-put replay error: expected a valid WriteRef payload for key {:?}, commit_ts {}; seen malformed value, value_len {}, parse_err {:?}",
+                self.tag(),
+                Value::key(key),
+                commit_ts,
+                value.len(),
+                err
+            );
+        });
+        let start_ts = write.start_ts.into_inner();
+        match write.write_type {
+            WriteType::Lock => {
+                let user_meta = UserMeta::new(start_ts, commit_ts).to_array();
+                let op_lock_key = mvcc::encode_extra_txn_status_key(key, start_ts);
+                wb.put(
+                    mvcc::EXTRA_CF,
+                    op_lock_key.chunk(),
+                    &[0],
+                    0,
+                    &user_meta,
+                    commit_ts,
+                );
+            }
+            WriteType::Rollback => {
+                if commit_ts != start_ts {
+                    panic!(
+                        "{} unexpected shared-lock write-put replay error: expected rollback WriteRef commit_ts to equal start_ts for key {:?}; seen commit_ts {}, start_ts {}",
+                        self.tag(),
+                        Value::key(key),
+                        commit_ts,
+                        start_ts
+                    );
+                }
+                self.rollback(wb, key, start_ts, false);
+            }
+            WriteType::Delete => {
+                let user_meta = UserMeta::new(start_ts, commit_ts).to_array();
+                wb.put(mvcc::WRITE_CF, key, &[], 0, &user_meta, commit_ts);
+            }
+            WriteType::Put => {
+                let Some(short_value) = write.short_value else {
+                    // Shared-lock replay can carry a normal commit entry from a mixed
+                    // transaction batch. Reuse the compact commit path so ordinary Put
+                    // commits keep their existing lock-based apply behavior.
+                    self.commit_lock(kv, wb, key, commit_ts, log_index);
+                    return;
+                };
+                let user_meta = UserMeta::new(start_ts, commit_ts).to_array();
+                wb.put(mvcc::WRITE_CF, key, short_value, 0, &user_meta, commit_ts);
+            }
+        }
+    }
+
+    fn apply_shared_lock_modify(
+        &mut self,
+        kv: &kvengine::Engine,
+        wb: &mut kvengine::WriteBatch,
+        modify: SharedLockModifyRef<'_>,
+        log_index: u64,
+    ) {
+        match modify {
+            SharedLockModifyRef::WritePut {
+                key,
+                commit_ts,
+                value,
+            } => self.apply_shared_lock_write_put(kv, wb, key, commit_ts, value, log_index),
+            SharedLockModifyRef::LockPut { key, value } => {
+                wb.put(mvcc::LOCK_CF, key, value, 0, &[], 0);
+                self.lock_cache.insert(key.to_vec(), value.to_vec());
+            }
+            SharedLockModifyRef::LockDelete { key } => {
+                wb.delete(mvcc::LOCK_CF, key, 0);
+                self.lock_cache.remove(key);
+            }
+        }
+    }
+
     fn delete_pessimistic_locks_from_txn_file(
         &self,
         snap: &SnapAccess,
@@ -753,7 +865,8 @@ impl Applier {
                 return;
             }
             let lock_txn_file = lock_txn_file_opt.unwrap();
-            let lock = txn_types::Lock::parse(lock_txn_file.get_lock_val_prefix()).unwrap();
+            let lock =
+                txn_types::parse_non_shared_lock(lock_txn_file.get_lock_val_prefix()).unwrap();
             // Cleanup pessimistic locks in the txn-file final phase so prewrite
             // does not create a same-version lock tombstone.
             if !lock.for_update_ts.is_zero() {
@@ -776,7 +889,7 @@ impl Applier {
                 } else {
                     let item = snap.get(LOCK_CF, primary_key, 0);
                     let primary_lock =
-                        txn_types::Lock::parse(item.get_value()).unwrap_or_else(|err| {
+                        txn_types::parse_non_shared_lock(item.get_value()).unwrap_or_else(|err| {
                             panic!(
                                 "{} apply txn file ref: parse lock error: {:?}, value {}, primary_key {}, start_ts {}, lock_txn_file {:?}",
                                 self.tag(),
@@ -919,6 +1032,9 @@ impl Applier {
             CustomRaftLogType::Commit => cl.iterate_commit(|k, commit_ts| {
                 self.commit_lock(engine, wb, k, commit_ts, log_index);
             }),
+            CustomRaftLogType::SharedLockModifies => cl.iterate_shared_lock_modifies(|modify| {
+                self.apply_shared_lock_modify(engine, wb, modify, log_index);
+            }),
             CustomRaftLogType::OnePc => {
                 cl.iterate_one_pc(|k, v, is_extra, del_lock, start_ts, commit_ts| {
                     self.record_write_stat(k, v);
@@ -940,6 +1056,7 @@ impl Applier {
             CustomRaftLogType::PessimisticRollback => {
                 cl.iterate_del_lock(|k| {
                     wb.delete(mvcc::LOCK_CF, k, 0);
+                    self.lock_cache.remove(k);
                 });
             }
             CustomRaftLogType::EngineMeta => {
@@ -961,10 +1078,18 @@ impl Applier {
                 }
             }
             CustomRaftLogType::ResolveLock => {
-                cl.iterate_resolve_lock(|tp, k, ts, del_lock| match tp {
-                    CustomRaftLogType::Commit => self.commit_lock(engine, wb, k, ts, log_index),
-                    CustomRaftLogType::Rollback => self.rollback(wb, k, ts, del_lock),
-                    _ => unreachable!("unexpected custom log type: {:?}", tp),
+                cl.iterate_resolve_lock_entries(|entry| match entry {
+                    ResolveLockLogEntry::Commit { key, commit_ts } => {
+                        self.commit_lock(engine, wb, key, commit_ts, log_index)
+                    }
+                    ResolveLockLogEntry::Rollback {
+                        key,
+                        start_ts,
+                        delete_lock,
+                    } => self.rollback(wb, key, start_ts, delete_lock),
+                    ResolveLockLogEntry::SharedLockModify(modify) => {
+                        self.apply_shared_lock_modify(engine, wb, modify, log_index)
+                    }
                 })
             }
             CustomRaftLogType::SwitchMemTable => {
@@ -981,6 +1106,11 @@ impl Applier {
                 let txn_file_ref = cl.get_txn_file_ref().unwrap();
                 let prepared_txn_file = self.take_prepared_txn_file(log_index);
                 self.exec_txn_file_ref(engine, wb, txn_file_ref, prepared_txn_file);
+            }
+            CustomRaftLogType::SharedLockWritePut
+            | CustomRaftLogType::SharedLockLockPut
+            | CustomRaftLogType::SharedLockLockDelete => {
+                self.apply_shared_lock_modify(engine, wb, cl.get_shared_lock_modify(), log_index)
             }
         }
         let writable_mem_tbl_state = ctx.engine.write(wb, cl.get_raw());
@@ -3200,6 +3330,10 @@ fn inc_apply_custom_log_metric(tp: CustomRaftLogType) {
         CustomRaftLogType::TriggerTrimOverBound => {
             PEER_WRITE_CMD_COUNTER.trigger_trim_over_bound.inc();
         }
+        CustomRaftLogType::SharedLockModifies
+        | CustomRaftLogType::SharedLockWritePut
+        | CustomRaftLogType::SharedLockLockPut
+        | CustomRaftLogType::SharedLockLockDelete => {}
         CustomRaftLogType::TxnFileRef => {
             PEER_WRITE_CMD_COUNTER.txn_file_ref.inc();
         }
@@ -3988,7 +4122,8 @@ mod tests {
         );
 
         let snap = engine.get_shard(1).unwrap().new_snap_access();
-        let lock = txn_types::Lock::parse(snap.get(LOCK_CF, &secondary, 0).get_value()).unwrap();
+        let lock =
+            txn_types::parse_non_shared_lock(snap.get(LOCK_CF, &secondary, 0).get_value()).unwrap();
         assert!(lock.is_txn_file);
         assert_eq!(lock.for_update_ts, for_update_ts.into());
         assert!(snap.get_lock_txn_file(start_ts).is_some());
@@ -4010,5 +4145,257 @@ mod tests {
         assert!(snap.get(LOCK_CF, &secondary, 0).is_value_empty());
         assert!(snap.get_lock_txn_file(start_ts).is_none());
         assert!(shard.get_property(TXN_FILE_REF).unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_shared_lock_modifies_replay_applies_write_and_lock_updates() {
+        let (engines, _tmp_dir) = new_test_engines();
+        let engine = engines.kv.clone();
+        let primary = b"k-primary-shared-replay".to_vec();
+        let shared = b"k-shared-replay".to_vec();
+        let primary_start_ts = 10;
+        let shared_start_ts = 20;
+        let remaining_start_ts = 30;
+        let commit_ts = 40;
+        let value = b"value-from-prewrite-lock".to_vec();
+
+        let primary_lock = txn_types::Lock::new(
+            LockType::Put,
+            primary.clone(),
+            primary_start_ts.into(),
+            3000,
+            Some(value.clone()),
+            txn_types::TimeStamp::zero(),
+            2,
+            txn_types::TimeStamp::zero(),
+        );
+        let mut initial_shared_locks = txn_types::SharedLocks::new();
+        initial_shared_locks
+            .insert_lock(txn_types::Lock::new(
+                LockType::Lock,
+                b"primary-1".to_vec(),
+                shared_start_ts.into(),
+                3000,
+                None,
+                txn_types::TimeStamp::zero(),
+                2,
+                txn_types::TimeStamp::zero(),
+            ))
+            .unwrap();
+        initial_shared_locks
+            .insert_lock(txn_types::Lock::new(
+                LockType::Lock,
+                b"primary-2".to_vec(),
+                remaining_start_ts.into(),
+                3000,
+                None,
+                txn_types::TimeStamp::zero(),
+                2,
+                txn_types::TimeStamp::zero(),
+            ))
+            .unwrap();
+        let mut remaining_shared_locks = txn_types::SharedLocks::new();
+        remaining_shared_locks
+            .insert_lock(txn_types::Lock::new(
+                LockType::Lock,
+                b"primary-2".to_vec(),
+                remaining_start_ts.into(),
+                3000,
+                None,
+                txn_types::TimeStamp::zero(),
+                2,
+                txn_types::TimeStamp::zero(),
+            ))
+            .unwrap();
+
+        let mut wb = WriteBatch::default();
+        wb.reset(1);
+        wb.put(LOCK_CF, &primary, &primary_lock.to_bytes(), 0, &[], 0);
+        wb.put(
+            LOCK_CF,
+            &shared,
+            &initial_shared_locks.to_bytes(),
+            0,
+            &[],
+            0,
+        );
+        engine.write(&mut wb, &[]);
+
+        let primary_write = Write::new(WriteType::Put, primary_start_ts.into(), None)
+            .as_ref()
+            .to_bytes();
+        let shared_write = Write::new(WriteType::Lock, shared_start_ts.into(), None)
+            .as_ref()
+            .to_bytes();
+        let mut builder = crate::store::rlog::CustomBuilder::new();
+        builder.set_type(crate::store::rlog::CustomRaftLogType::SharedLockModifies);
+        builder.append_shared_lock_modify_write_put(&primary, commit_ts, &primary_write);
+        builder.append_shared_lock_modify_lock_delete(&primary);
+        builder.append_shared_lock_modify_write_put(&shared, commit_ts, &shared_write);
+        builder.append_shared_lock_modify_lock_put(&shared, &remaining_shared_locks.to_bytes());
+        let req = builder.build();
+        let cl = crate::store::rlog::CustomRaftLog::new_from_data(req.get_data());
+
+        let mut applier = Applier::new_for_test();
+        applier.region.mut_region_epoch().set_version(1);
+        let mut ctx = ApplyContext::new(engine.clone(), None, None);
+        ctx.exec_log_index = 7;
+        ctx.exec_log_term = 1;
+        applier
+            .exec_custom_log(&mut ctx, TraceContext::default(), &cl, None)
+            .unwrap();
+        {
+            let mut wb = ctx.wb.borrow_mut();
+            engine.write(&mut wb, &[]);
+        }
+
+        let snap = engine.get_shard(1).unwrap().new_snap_access();
+        assert!(snap.get(LOCK_CF, &primary, 0).is_value_empty());
+
+        let primary_item = snap.get(WRITE_CF, &primary, u64::MAX);
+        assert_eq!(primary_item.get_value(), value.as_slice());
+        let primary_meta = UserMeta::from_slice(primary_item.user_meta());
+        assert_eq!(primary_meta.start_ts, primary_start_ts);
+        assert_eq!(primary_meta.commit_ts, commit_ts);
+
+        let shared_lock =
+            match txn_types::parse_lock(snap.get(LOCK_CF, &shared, 0).get_value()).unwrap() {
+                Either::Right(shared_locks) => shared_locks,
+                Either::Left(lock) => panic!("expected remaining shared locks, got {:?}", lock),
+            };
+        assert!(!shared_lock.contains_start_ts(shared_start_ts.into()));
+        assert!(shared_lock.contains_start_ts(remaining_start_ts.into()));
+
+        let extra_key = mvcc::encode_extra_txn_status_key(&shared, shared_start_ts);
+        let extra_item = snap.get(EXTRA_CF, extra_key.chunk(), u64::MAX);
+        assert_eq!(extra_item.get_value(), &[0]);
+        let extra_meta = UserMeta::from_slice(extra_item.user_meta());
+        assert_eq!(extra_meta.start_ts, shared_start_ts);
+        assert_eq!(extra_meta.commit_ts, commit_ts);
+    }
+
+    #[test]
+    fn test_top_level_shared_lock_modify_replay_applies_lock_updates() {
+        let (engines, _tmp_dir) = new_test_engines();
+        let engine = engines.kv.clone();
+        let key = b"k-top-level-shared-lock-replay".to_vec();
+        let start_ts = 10;
+
+        let mut shared_locks = txn_types::SharedLocks::new();
+        shared_locks
+            .insert_lock(txn_types::Lock::new(
+                LockType::Lock,
+                b"primary".to_vec(),
+                start_ts.into(),
+                3000,
+                None,
+                txn_types::TimeStamp::zero(),
+                1,
+                txn_types::TimeStamp::zero(),
+            ))
+            .unwrap();
+
+        let mut applier = Applier::new_for_test();
+        applier.region.mut_region_epoch().set_version(1);
+        let mut builder = crate::store::rlog::CustomBuilder::new();
+        builder.set_type(crate::store::rlog::CustomRaftLogType::SharedLockLockPut);
+        builder.append_shared_lock_lock_put(&key, &shared_locks.to_bytes());
+        let req = builder.build();
+        let cl = crate::store::rlog::CustomRaftLog::new_from_data(req.get_data());
+
+        let mut ctx = ApplyContext::new(engine.clone(), None, None);
+        ctx.exec_log_index = 7;
+        ctx.exec_log_term = 1;
+        applier
+            .exec_custom_log(&mut ctx, TraceContext::default(), &cl, None)
+            .unwrap();
+        {
+            let mut wb = ctx.wb.borrow_mut();
+            engine.write(&mut wb, &[]);
+        }
+
+        let snap = engine.get_shard(1).unwrap().new_snap_access();
+        match txn_types::parse_lock(snap.get(LOCK_CF, &key, 0).get_value()).unwrap() {
+            Either::Right(shared_locks) => {
+                assert!(shared_locks.contains_start_ts(start_ts.into()));
+            }
+            Either::Left(lock) => panic!("expected shared locks, got {:?}", lock),
+        }
+
+        let mut builder = crate::store::rlog::CustomBuilder::new();
+        builder.set_type(crate::store::rlog::CustomRaftLogType::SharedLockLockDelete);
+        builder.append_shared_lock_lock_delete(&key);
+        let req = builder.build();
+        let cl = crate::store::rlog::CustomRaftLog::new_from_data(req.get_data());
+
+        let mut ctx = ApplyContext::new(engine.clone(), None, None);
+        ctx.exec_log_index = 8;
+        ctx.exec_log_term = 1;
+        applier
+            .exec_custom_log(&mut ctx, TraceContext::default(), &cl, None)
+            .unwrap();
+        {
+            let mut wb = ctx.wb.borrow_mut();
+            engine.write(&mut wb, &[]);
+        }
+
+        let snap = engine.get_shard(1).unwrap().new_snap_access();
+        assert!(snap.get(LOCK_CF, &key, 0).is_value_empty());
+    }
+
+    #[test]
+    fn test_legacy_commit_replay_rejects_shared_lock_bytes() {
+        let (engines, _tmp_dir) = new_test_engines();
+        let engine = engines.kv.clone();
+        let key = b"k-shared-commit".to_vec();
+
+        let mut shared_locks = txn_types::SharedLocks::new();
+        shared_locks
+            .insert_lock(txn_types::Lock::new(
+                LockType::Lock,
+                b"primary".to_vec(),
+                5.into(),
+                3000,
+                None,
+                txn_types::TimeStamp::zero(),
+                1,
+                txn_types::TimeStamp::zero(),
+            ))
+            .unwrap();
+
+        let mut wb = WriteBatch::default();
+        wb.reset(1);
+        wb.put(LOCK_CF, &key, &shared_locks.to_bytes(), 0, &[], 0);
+        engine.write(&mut wb, &[]);
+
+        let mut applier = Applier::new_for_test();
+        applier.region.mut_region_epoch().set_version(1);
+
+        let mut builder = crate::store::rlog::CustomBuilder::new();
+        builder.set_type(crate::store::rlog::CustomRaftLogType::Commit);
+        builder.append_commit(&key, 10);
+        let req = builder.build();
+        let cl = crate::store::rlog::CustomRaftLog::new_from_data(req.get_data());
+
+        let mut ctx = ApplyContext::new(engine, None, None);
+        ctx.exec_log_index = 6;
+        ctx.exec_log_term = 1;
+
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = applier.exec_custom_log(&mut ctx, TraceContext::default(), &cl, None);
+        }))
+        .unwrap_err();
+        let panic_message = if let Some(msg) = panic.downcast_ref::<String>() {
+            msg.as_str()
+        } else if let Some(msg) = panic.downcast_ref::<&str>() {
+            msg
+        } else {
+            panic!("unexpected panic payload: {:?}", panic);
+        };
+        assert!(
+            panic_message.contains("unexpected legacy commit replay error"),
+            "unexpected panic: {:?}",
+            panic_message
+        );
     }
 }

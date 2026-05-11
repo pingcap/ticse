@@ -9,7 +9,10 @@ use kvproto::{
     kvrpcpb::Context,
 };
 use tikv_kv::{SEEK_BOUND, SnapshotExt};
-use txn_types::{Key, Lock, OldValue, TimeStamp, Value, Write, WriteRef, WriteType};
+use tikv_util::Either;
+use txn_types::{
+    Key, Lock, LockOrSharedLocks, OldValue, TimeStamp, Value, Write, WriteRef, WriteType,
+};
 
 use crate::storage::{
     kv::{
@@ -75,7 +78,7 @@ impl<S: EngineSnapshot> SnapshotReader<S> {
     }
 
     #[inline(always)]
-    pub fn load_lock(&mut self, key: &Key) -> Result<Option<Lock>> {
+    pub fn load_lock(&mut self, key: &Key) -> Result<Option<LockOrSharedLocks>> {
         if self.cloud_reader.is_some() {
             return self.cloud_reader.as_mut().unwrap().load_lock(key);
         }
@@ -238,7 +241,7 @@ impl<S: EngineSnapshot> SnapshotReader<S> {
         end: Option<&Key>,
         filter: F,
         limit: usize,
-    ) -> Result<(Vec<(Key, Lock)>, bool)>
+    ) -> Result<(Vec<(Key, LockOrSharedLocks)>, bool)>
     where
         F: Fn(&Lock) -> bool,
     {
@@ -357,9 +360,9 @@ impl<S: EngineSnapshot> MvccReader<S> {
         }
     }
 
-    pub fn load_lock(&mut self, key: &Key) -> Result<Option<Lock>> {
+    pub fn load_lock(&mut self, key: &Key) -> Result<Option<LockOrSharedLocks>> {
         if let Some(pessimistic_lock) = self.load_in_memory_pessimistic_lock(key)? {
-            return Ok(Some(pessimistic_lock));
+            return Ok(Some(Either::Left(pessimistic_lock)));
         }
 
         if self.scan_mode.is_some() {
@@ -368,13 +371,13 @@ impl<S: EngineSnapshot> MvccReader<S> {
 
         let res = if let Some(ref mut cursor) = self.lock_cursor {
             match cursor.get(key, &mut self.statistics.lock)? {
-                Some(v) => Some(Lock::parse(v)?),
+                Some(v) => Some(txn_types::parse_lock(v)?),
                 None => None,
             }
         } else {
             self.statistics.lock.get += 1;
             match self.snapshot.get_cf(CF_LOCK, key)? {
-                Some(v) => Some(Lock::parse(&v)?),
+                Some(v) => Some(txn_types::parse_lock(&v)?),
                 None => None,
             }
         };
@@ -671,7 +674,7 @@ impl<S: EngineSnapshot> MvccReader<S> {
         end: Option<&Key>,
         filter: F,
         limit: usize,
-    ) -> Result<(Vec<(Key, Lock)>, bool)>
+    ) -> Result<(Vec<(Key, LockOrSharedLocks)>, bool)>
     where
         F: Fn(&Lock) -> bool,
     {
@@ -685,6 +688,7 @@ impl<S: EngineSnapshot> MvccReader<S> {
             return Ok((vec![], false));
         }
         let mut locks = Vec::with_capacity(limit);
+        let mut lock_count = 0usize;
         let mut has_remain = false;
         while cursor.valid()? {
             let key = Key::from_encoded_slice(cursor.key(&mut self.statistics.lock));
@@ -695,17 +699,41 @@ impl<S: EngineSnapshot> MvccReader<S> {
                 }
             }
 
-            let lock = Lock::parse(cursor.value(&mut self.statistics.lock))?;
-            if filter(&lock) {
-                locks.push((key, lock));
-                if limit > 0 && locks.len() == limit {
-                    has_remain = true;
-                    break;
+            let mut lock_or_shared_locks =
+                txn_types::parse_lock(cursor.value(&mut self.statistics.lock))?;
+            match &mut lock_or_shared_locks {
+                Either::Left(lock) => {
+                    if filter(lock) {
+                        lock_count += 1;
+                        locks.push((key, lock_or_shared_locks));
+                    }
                 }
+                Either::Right(shared_locks) => {
+                    shared_locks.filter_shared_locks(|lock| filter(lock))?;
+                    if !shared_locks.is_empty() {
+                        if limit > 0 {
+                            let remaining = limit.saturating_sub(lock_count);
+                            if remaining == 0 {
+                                has_remain = true;
+                                break;
+                            }
+                            if shared_locks.len() > remaining {
+                                shared_locks.truncate_to(remaining);
+                                has_remain = true;
+                            }
+                        }
+                        lock_count += shared_locks.len();
+                        locks.push((key, lock_or_shared_locks));
+                    }
+                }
+            }
+            if limit > 0 && lock_count >= limit {
+                has_remain = true;
+                break;
             }
             cursor.next(&mut self.statistics.lock);
         }
-        self.statistics.lock.processed_keys += locks.len();
+        self.statistics.lock.processed_keys += lock_count;
         Ok((locks, has_remain))
     }
 
@@ -1066,6 +1094,7 @@ pub mod tests {
                 false,
                 TimeStamp::zero(),
                 true,
+                false,
                 false,
                 false,
             )
@@ -1740,7 +1769,17 @@ pub mod tests {
                     limit,
                 )
                 .unwrap();
-            assert_eq!(res.0, expect_res);
+            let locks: Vec<_> = res
+                .0
+                .into_iter()
+                .map(|(key, lock)| {
+                    (
+                        key,
+                        lock.left().expect("expected non-shared locks in this test"),
+                    )
+                })
+                .collect();
+            assert_eq!(locks, expect_res);
             assert_eq!(res.1, expect_is_remain);
         };
 

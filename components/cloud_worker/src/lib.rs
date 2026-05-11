@@ -1,6 +1,7 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
 
 mod common;
+mod encryption;
 mod error;
 mod load_data;
 pub mod local_gc;

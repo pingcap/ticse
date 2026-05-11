@@ -6,7 +6,7 @@ use bytes::{Buf, Bytes};
 use kvengine::{Item, SnapAccess, UserMeta, ValueCacheValue, read};
 use kvproto::kvrpcpb::IsolationLevel;
 use tikv_kv::{Snapshot, Statistics};
-use tikv_util::txn_debug;
+use tikv_util::{Either, txn_debug};
 use txn_types::{
     Key, Lock, LockType, OldValue, SHORT_VALUE_MAX_LEN, TimeStamp, TsSet, Value, Write, WriteType,
     is_short_value,
@@ -241,9 +241,9 @@ impl<S: Snapshot> CloudStore<S> {
         statistics.lock.processed_keys += 1;
         let has_lock = item.value_len() > 0;
         if has_lock {
-            let lock = Lock::parse(item.get_value()).unwrap();
-            Lock::check_ts_conflict(
-                Cow::Borrowed(&lock),
+            let lock_or_shared_locks = txn_types::parse_lock(item.get_value())?;
+            txn_types::check_ts_conflict(
+                Cow::Borrowed(&lock_or_shared_locks),
                 user_key,
                 TimeStamp::new(start_ts),
                 bypass_locks,
@@ -390,9 +390,9 @@ pub fn check_locks(
         stats.lock.flow_stats.read_keys += 1;
         stats.lock.flow_stats.read_bytes += raw_key_len + val.len();
         stats.lock.processed_keys += 1;
-        let lock = Lock::parse(val)?;
-        Lock::check_ts_conflict(
-            Cow::Borrowed(&lock),
+        let lock_or_shared_locks = txn_types::parse_lock(val)?;
+        txn_types::check_ts_conflict(
+            Cow::Borrowed(&lock_or_shared_locks),
             &key,
             start_ts.into(),
             bypass_locks,
@@ -655,7 +655,15 @@ impl CloudDeltaScanner {
                     // or it exceeds the lock iter. (We should yield Prewrite records before Commits.)
                     || self.lock_iter.key() <= self.current_raw_key.as_slice()
                 {
-                    let lock = Lock::parse(self.lock_iter.val()).map_err(Error::from_mvcc)?;
+                    let lock = match txn_types::parse_lock(self.lock_iter.val())
+                        .map_err(Error::from_mvcc)?
+                    {
+                        Either::Left(lock) => lock,
+                        Either::Right(_) => {
+                            self.lock_iter.next().await;
+                            continue;
+                        }
+                    };
                     // ignore pessimistic or SELECT FOR UPDATE lock.
                     if lock.lock_type == LockType::Pessimistic || lock.lock_type == LockType::Lock {
                         self.lock_iter.next().await;
