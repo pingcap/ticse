@@ -2861,6 +2861,9 @@ impl CpuThrottleManager {
                 .copied()
                 .unwrap_or(self.config.estimated_cpu_per_request_us)
         };
+        // Floor to the default estimate to prevent the adaptive estimate from
+        // drifting too low when some low-priority scans happen to be fast.
+        let estimated = estimated.max(self.config.estimated_cpu_per_request_us);
         let cap = self.get_low_priority_dag_capacity_cap(keyspace_id);
         let estimated = estimated.min(cap).max(1);
 
