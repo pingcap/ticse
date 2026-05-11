@@ -64,8 +64,10 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for Cleanup {
         // [issue #7364](https://github.com/tikv/tikv/issues/7364)
         released_locks.push(cleanup(&mut txn, &mut reader, self.key, self.current_ts, true).await?);
 
+        let shared_lock_lifecycle = txn.has_shared_lock_lifecycle();
         let mut write_data = WriteData::from_modifies(txn.into_modifies());
         write_data.set_req_type(ReqType::Rollback);
+        write_data.set_shared_lock_lifecycle(shared_lock_lifecycle);
         write_data.set_allowed_on_disk_almost_full();
         Ok(WriteResult {
             ctx: self.ctx,
@@ -74,6 +76,7 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for Cleanup {
             pr: ProcessResult::Res,
             lock_info: vec![],
             released_locks,
+            new_acquired_locks: vec![],
             lock_guards: vec![],
             response_policy: ResponsePolicy::OnApplied,
             known_txn_status: vec![],
