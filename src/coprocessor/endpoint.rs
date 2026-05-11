@@ -15,12 +15,12 @@ use std::{
 };
 
 use ::tracker::{
-    GLOBAL_TRACKERS, RequestInfo, RequestType, TrackedFuture, TrackerToken, get_tls_tracker_token,
-    set_tls_tracker_token, with_tls_tracker,
+    GLOBAL_TRACKERS, RequestInfo, RequestType, TrackedFuture, TrackerToken,
+    clear_tls_tracker_token, get_tls_tracker_token, set_tls_tracker_token, with_tls_tracker,
 };
 use anyhow::anyhow;
 use api_version::{KvFormat, dispatch_api_version};
-use async_stream::try_stream;
+use async_stream::{stream, try_stream};
 use concurrency_manager::ConcurrencyManager;
 use futures::{channel::mpsc, prelude::*};
 use futures_util::future::try_join_all;
@@ -89,6 +89,27 @@ const LIGHT_TASK_THRESHOLD: Duration = Duration::from_millis(5);
 /// Coprocessor runs on the cop-worker is much cheaper than on the tikv-server.
 /// Modify the size to reduce RU consumption.
 const SIZE_DISCOUNT_PERCENT: usize = 50;
+
+struct CopTrackerGuard {
+    token: TrackerToken,
+}
+
+impl CopTrackerGuard {
+    fn new(token: TrackerToken) -> Self {
+        Self { token }
+    }
+
+    fn token(&self) -> TrackerToken {
+        self.token
+    }
+}
+
+impl Drop for CopTrackerGuard {
+    fn drop(&mut self) {
+        clear_tls_tracker_token();
+        GLOBAL_TRACKERS.remove(self.token);
+    }
+}
 
 /// A pool to build and run Coprocessor request handlers.
 #[derive(Clone)]
@@ -707,6 +728,9 @@ impl<E: Engine> Endpoint<E> {
         if !resp.has_exec_details_v2() {
             resp.set_exec_details_v2(exec_details_v2);
         }
+        // Fill RUV2 coprocessor-specific fields.
+        let resp_bytes = resp.get_data().len() as u64;
+        handler.set_ru_v2_metrics(resp.mut_exec_details_v2().mut_ru_v2(), resp_bytes);
         resp.set_latest_buckets_version(buckets_version);
         if let Some(resource_publisher) = &resource_publisher
             && !is_remote
@@ -844,6 +868,7 @@ impl<E: Engine> Endpoint<E> {
             RequestType::Unknown,
             req.start_ts,
         )));
+        let tracker_guard = CopTrackerGuard::new(tracker);
         let result_of_batch = self.process_batch_tasks(&mut req, &peer);
         set_tls_tracker_token(tracker);
         let result_of_future = self
@@ -854,7 +879,10 @@ impl<E: Engine> Endpoint<E> {
                 self.max_resp_size.load(Ordering::Relaxed),
             )
             .map(|r| self.handle_unary_request(r));
+        clear_tls_tracker_token();
         async move {
+            let tracker = tracker_guard.token();
+            let _tracker_guard = tracker_guard;
             let res = match result_of_future {
                 Err(e) => {
                     let mut res = make_error_response(e);
@@ -876,7 +904,6 @@ impl<E: Engine> Endpoint<E> {
                     res
                 }
             };
-            GLOBAL_TRACKERS.remove(tracker);
             res
         }
         .boxed()
@@ -924,9 +951,13 @@ impl<E: Engine> Endpoint<E> {
             ) {
                 Ok(r) => {
                     let cur_tracker = GLOBAL_TRACKERS.insert(::tracker::Tracker::new(request_info));
+                    let cur_tracker_guard = CopTrackerGuard::new(cur_tracker);
                     set_tls_tracker_token(cur_tracker);
                     let fut = self.handle_unary_request(r);
+                    clear_tls_tracker_token();
                     let fut = async move {
+                        let cur_tracker = cur_tracker_guard.token();
+                        let _cur_tracker_guard = cur_tracker_guard;
                         let res = fut.await;
                         match res {
                             Ok(mut resp) => {
@@ -950,7 +981,6 @@ impl<E: Engine> Endpoint<E> {
                                 make_error_batch_response(&mut response, e);
                             }
                         }
-                        GLOBAL_TRACKERS.remove(cur_tracker);
                         response
                     };
 
@@ -1023,6 +1053,8 @@ impl<E: Engine> Endpoint<E> {
                         let mut resp = make_error_response(e);
                         resp.set_exec_details(exec_details);
                         resp.set_exec_details_v2(exec_details_v2);
+                        let resp_bytes = resp.get_data().len() as u64;
+                        handler.set_ru_v2_metrics(resp.mut_exec_details_v2().mut_ru_v2(), resp_bytes);
                         yield resp;
                         break;
                     },
@@ -1031,6 +1063,8 @@ impl<E: Engine> Endpoint<E> {
                         COPR_RESP_SIZE.inc_by(resp.data.len() as u64);
                         resp.set_exec_details(exec_details);
                         resp.set_exec_details_v2(exec_details_v2);
+                        let resp_bytes = resp.get_data().len() as u64;
+                        handler.set_ru_v2_metrics(resp.mut_exec_details_v2().mut_ru_v2(), resp_bytes);
                         yield resp;
                         if finished {
                             break;
@@ -1094,14 +1128,36 @@ impl<E: Engine> Endpoint<E> {
         req: coppb::Request,
         peer: Option<String>,
     ) -> impl futures::stream::Stream<Item = coppb::Response> {
+        let tracker = GLOBAL_TRACKERS.insert(::tracker::Tracker::new(RequestInfo::new(
+            req.get_context(),
+            RequestType::Unknown,
+            req.start_ts,
+        )));
+        let tracker_guard = CopTrackerGuard::new(tracker);
+        set_tls_tracker_token(tracker);
         let result_of_stream = self
             .parse_request_and_check_memory_locks(req, peer, true, u64::MAX)
             .and_then(|r| self.handle_stream_request(r)); // Result<Stream<Resp, Error>, Error>
+        clear_tls_tracker_token();
 
-        futures::stream::once(futures::future::ready(result_of_stream)) // Stream<Stream<Resp, Error>, Error>
-            .try_flatten() // Stream<Resp, Error>
-            .or_else(|e| futures::future::ok(make_error_response(e))) // Stream<Resp, ()>
-            .map(|item: std::result::Result<_, ()>| item.unwrap())
+        Box::pin(stream! {
+            let _tracker_guard = tracker_guard;
+            match result_of_stream {
+                Ok(stream) => {
+                    futures::pin_mut!(stream);
+                    while let Some(item) = stream.next().await {
+                        match item {
+                            Ok(resp) => yield resp,
+                            Err(e) => {
+                                yield make_error_response(e);
+                                break;
+                            }
+                        }
+                    }
+                }
+                Err(e) => yield make_error_response(e),
+            }
+        })
     }
 
     pub fn handle_delegate_request(
@@ -1235,6 +1291,17 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
     quota_limiter: Arc<QuotaLimiter>,
     snap: S,
 ) -> Result<MemoryTraceGuard<coppb::Response>> {
+    struct RemoteCopTrackerGuard {
+        token: TrackerToken,
+    }
+
+    impl Drop for RemoteCopTrackerGuard {
+        fn drop(&mut self) {
+            clear_tls_tracker_token();
+            GLOBAL_TRACKERS.remove(self.token);
+        }
+    }
+
     let (context, data, ranges, mut start_ts) = (
         req.take_context(),
         req.take_data(),
@@ -1384,7 +1451,24 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
         }
         tp => return Err(Error::Other(format!("unsupported tp {}", tp))),
     };
-    let mut resp = handler.handle_request().await?;
+    let deadline = Deadline::from_now(max_handle_duration);
+    // Set up a TLS tracker for the remote coprocessor request so that
+    // kv_engine_cache_miss can be accumulated during execution.
+    let tracker_token = GLOBAL_TRACKERS.insert(::tracker::Tracker::new(RequestInfo::new(
+        &req_ctx.context,
+        RequestType::CoprocessorDag,
+        start_ts,
+    )));
+    let _tracker_guard = RemoteCopTrackerGuard {
+        token: tracker_token,
+    };
+    let handle_request_future = {
+        set_tls_tracker_token(tracker_token);
+        let future = TrackedFuture::new(check_deadline(handler.handle_request(), deadline));
+        clear_tls_tracker_token();
+        future
+    };
+    let mut resp = handle_request_future.await??;
 
     let mut exec_summary = ExecSummary::default();
     handler.collect_scan_summary(&mut exec_summary);
@@ -1412,8 +1496,15 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
     exec_details_v2.set_scan_detail_v2(detail_v2);
     exec_details_v2.set_time_detail(time_detail);
     exec_details_v2.set_time_detail_v2(time_detail_v2);
+    // Fill RUV2 for remote coprocessor.
+    handler.set_ru_v2_metrics(exec_details_v2.mut_ru_v2(), resp.get_data().len() as u64);
+    write_tracker_ru_v2(tracker_token, exec_details_v2.mut_ru_v2());
     resp.set_exec_details_v2(exec_details_v2);
     Ok(resp)
+}
+
+fn write_tracker_ru_v2(tracker_token: TrackerToken, ru_v2: &mut kvrpcpb::Ruv2) {
+    GLOBAL_TRACKERS.with_tracker(tracker_token, |tracker| tracker.write_ru_v2(ru_v2));
 }
 
 pub async fn prefetch_ia_remote_segments(
@@ -2934,6 +3025,33 @@ mod tests {
             region_err.get_message(),
             "Coprocessor task terminated due to exceeding the deadline"
         );
+    }
+
+    #[test]
+    fn test_write_tracker_ru_v2_without_tls_binding() {
+        clear_tls_tracker_token();
+
+        let tracker = GLOBAL_TRACKERS.insert(::tracker::Tracker::new(RequestInfo::new(
+            &kvrpcpb::Context::default(),
+            RequestType::CoprocessorDag,
+            42,
+        )));
+        defer! {
+            {
+                clear_tls_tracker_token();
+                GLOBAL_TRACKERS.remove(tracker);
+            }
+        }
+
+        GLOBAL_TRACKERS.with_tracker(tracker, |tracker| {
+            tracker.metrics.kv_engine_cache_miss = 7;
+        });
+
+        let mut ru_v2 = kvrpcpb::Ruv2::default();
+        write_tracker_ru_v2(tracker, &mut ru_v2);
+
+        assert_eq!(get_tls_tracker_token(), ::tracker::INVALID_TRACKER_TOKEN);
+        assert_eq!(ru_v2.get_kv_engine_cache_miss(), 7);
     }
 
     // A default ReqContext that support to access another snapshot in a
