@@ -239,6 +239,16 @@ impl TxnFile {
         (0, Value::new())
     }
 
+    pub fn contains_key(&self, key: InnerKey<'_>) -> bool {
+        if self.is_empty() || key < self.txn_ctx.lower_bound() || key >= self.txn_ctx.upper_bound()
+        {
+            return false;
+        }
+        self.chunks
+            .iter()
+            .any(|chunk| chunk.get_value(key).is_some())
+    }
+
     pub fn key_hash_exists(&self, key_hashes: &[u64]) -> bool {
         for chunk in &self.chunks {
             let hash_index = chunk.load_hash_index().unwrap();
@@ -253,6 +263,42 @@ impl TxnFile {
         for chunk in &self.chunks {
             chunk.hash_index.expire(0);
         }
+    }
+
+    /// Clones this txn file with a rebuilt transaction context derived from the
+    /// given reference while reusing the already-loaded chunk handles.
+    pub fn clone_with_ref(&self, txn_file_ref: &kvenginepb::TxnFileRef) -> Result<Self> {
+        if txn_file_ref.start_ts != self.start_ts() {
+            return Err(Error::Other(format!(
+                "txn file start_ts changed: {} -> {}",
+                self.start_ts(),
+                txn_file_ref.start_ts
+            )));
+        }
+        if txn_file_ref.shard_ver != self.shard_ver() {
+            return Err(Error::Other(format!(
+                "txn file shard_ver changed: {} -> {}",
+                self.shard_ver(),
+                txn_file_ref.shard_ver
+            )));
+        }
+        if !self
+            .chunks
+            .iter()
+            .map(|chunk| chunk.id())
+            .eq(txn_file_ref.chunk_ids.iter().copied())
+        {
+            return Err(Error::Other(format!(
+                "txn file chunk_ids changed: {:?} -> {:?}",
+                self.chunk_ids(),
+                txn_file_ref.get_chunk_ids()
+            )));
+        }
+        Self::new(
+            self.id,
+            self.chunks.clone(),
+            TxnCtx::from_txn_file_ref(txn_file_ref),
+        )
     }
 
     pub fn get_lock_val_prefix(&self) -> &[u8] {
@@ -823,13 +869,10 @@ impl TxnChunkInner {
             decryption_buf.resize(length, 0);
             self.file.read_at(decryption_buf, offset)?;
             let mut block = Vec::with_capacity(length + encryption_key.encryption_block_size());
-            encryption_key.decrypt(
-                decryption_buf,
-                self.file.id(),
-                offset as u32,
-                self.encryption_ver,
-                &mut block,
-            );
+            let encryption_key = encryption_key
+                .switch_if_header_mismatch(self.encryption_ver)
+                .unwrap();
+            encryption_key.decrypt(decryption_buf, self.file.id(), offset as u32, &mut block);
             Bytes::from(block)
         } else {
             self.file.read(offset, length)?
@@ -2007,6 +2050,7 @@ mod tests {
 
     use bstr::ByteSlice;
     use cloud_encryption::EncryptionKey;
+    use kvenginepb::TxnFileRef;
     use proptest::prelude::*;
     use rand::prelude::*;
     use rstest::rstest;
@@ -2235,6 +2279,42 @@ mod tests {
 
     fn build_txn_chunk(start: usize, end: usize, id: u64) -> TxnChunk {
         build_txn_chunk_ext(start, end, id, |_| OP_PUT, None, BLOCK_SIZE_DEF)
+    }
+
+    fn new_clone_with_ref_test_txn_file() -> TxnFile {
+        let id = TxnFileId::new(10, 1, 3);
+        let txn_ctx = TxnCtx::new(
+            UserMeta::new(3, 5).to_array().to_vec().into(),
+            Default::default(),
+            3,
+            InnerKey::from_inner_buf(b""),
+            InnerKey::from_inner_buf(GLOBAL_SHARD_END_KEY),
+        );
+        TxnFile::new(
+            id,
+            vec![
+                build_txn_chunk(0, 100, 1),
+                build_txn_chunk(100, 200, 2),
+                build_txn_chunk(200, 300, 3),
+            ],
+            txn_ctx,
+        )
+        .unwrap()
+    }
+
+    fn new_clone_with_ref_test_ref(
+        start_ts: u64,
+        shard_ver: u64,
+        chunk_ids: Vec<u64>,
+    ) -> TxnFileRef {
+        let mut txn_file_ref = TxnFileRef::new();
+        txn_file_ref.set_start_ts(start_ts);
+        txn_file_ref.set_shard_ver(shard_ver);
+        txn_file_ref.set_chunk_ids(chunk_ids);
+        txn_file_ref.set_user_meta(UserMeta::new(start_ts, 8).to_array().to_vec());
+        txn_file_ref.set_inner_lower_bound(vec![]);
+        txn_file_ref.set_inner_upper_bound(GLOBAL_SHARD_END_KEY.to_vec());
+        txn_file_ref
     }
 
     fn build_txn_chunk_ext<F>(
@@ -2576,6 +2656,33 @@ mod tests {
         }
     }
 
+    #[test]
+    fn test_txn_file_clone_with_ref_rejects_mismatched_ref_metadata() {
+        let cases = [
+            (
+                "start_ts",
+                new_clone_with_ref_test_ref(4, 1, vec![1, 2, 3]),
+                "start_ts changed",
+            ),
+            (
+                "shard_ver",
+                new_clone_with_ref_test_ref(3, 2, vec![1, 2, 3]),
+                "shard_ver changed",
+            ),
+            (
+                "chunk_ids",
+                new_clone_with_ref_test_ref(3, 1, vec![2, 1, 3]),
+                "chunk_ids changed",
+            ),
+        ];
+
+        for (case, txn_file_ref, expected_err) in cases {
+            let txn_file = new_clone_with_ref_test_txn_file();
+            let err = txn_file.clone_with_ref(&txn_file_ref).unwrap_err();
+            assert!(err.to_string().contains(expected_err), "{}: {}", case, err);
+        }
+    }
+
     #[derive(Debug)]
     struct ArbitraryChunks {
         chunks_start: usize,
@@ -2691,6 +2798,7 @@ mod tests {
 
                     {
                         let (op, got_val) = txn_file.get_value(key.as_ref(), &mut outer_owner);
+                        prop_assert_eq!(txn_file.contains_key(key.as_ref()), got_val.is_valid());
                         if let Some(r) = chunk_ref.get_value(key.as_ref()) {
                             prop_assert!(got_val.is_valid());
                             prop_assert_eq!(got_val.get_value(), r.val.as_bytes());
@@ -2787,6 +2895,27 @@ mod tests {
                 expect
             );
         }
+    }
+
+    #[test]
+    fn test_txn_file_contains_key() {
+        let kb = new_key_builder();
+        let chunk = build_txn_chunk(0, 50, 1);
+        let id = TxnFileId::new(10, 1, 3);
+        let txn_ctx = TxnCtx::new(
+            UserMeta::new(3, 5).to_array().to_vec().into(),
+            Default::default(),
+            3,
+            kb.i_to_inner_key(10).as_ref(),
+            kb.i_to_inner_key(20).as_ref(),
+        );
+        let txn_file = TxnFile::new(id, vec![chunk], txn_ctx).unwrap();
+
+        assert!(txn_file.contains_key(kb.i_to_inner_key(10).as_ref()));
+        assert!(txn_file.contains_key(kb.i_to_inner_key(18).as_ref()));
+        assert!(!txn_file.contains_key(kb.i_to_inner_key(11).as_ref()));
+        assert!(!txn_file.contains_key(kb.i_to_inner_key(8).as_ref()));
+        assert!(!txn_file.contains_key(kb.i_to_inner_key(20).as_ref()));
     }
 
     #[derive(Debug, Clone)]

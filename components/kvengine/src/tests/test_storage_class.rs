@@ -217,6 +217,7 @@ fn test_stats_and_gc() {
             KEYSPACE_PREFIX_LEN,
             engine.opts.clone(),
             &engine.master_key,
+            engine.get_encryption_key_manager(),
         );
 
         let mut cf_builder = ShardCfBuilder::new(WRITE_CF);

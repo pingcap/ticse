@@ -32,7 +32,6 @@ fn setup_initial_value(
 
 #[test]
 fn test_opt_commit_single_new_key() {
-    test_util::init_log_for_test();
     let mut cluster = ServerCluster::new(alloc_node_id_vec(1), |_, _| {});
     cluster.wait_region_replicated(&[], 1);
     let mut client = cluster.new_client();
@@ -73,7 +72,6 @@ fn test_opt_commit_single_new_key() {
 
 #[test]
 fn test_opt_commit_single_existing_key_overwrite() {
-    test_util::init_log_for_test();
     let mut cluster = ServerCluster::new(alloc_node_id_vec(1), |_, _| {});
     cluster.wait_region_replicated(&[], 1);
     let mut client = cluster.new_client();
@@ -138,7 +136,6 @@ fn test_opt_commit_single_existing_key_overwrite() {
 
 #[test]
 fn test_opt_commit_multi_key_same_region() {
-    test_util::init_log_for_test();
     let mut cluster = ServerCluster::new(alloc_node_id_vec(1), |_, _| {});
     cluster.wait_region_replicated(&[], 1);
     let mut client = cluster.new_client();
@@ -196,7 +193,6 @@ fn test_opt_commit_multi_key_same_region() {
 
 #[test]
 fn test_opt_write_conflict_key_locked_by_uncommitted_opt_txn() {
-    test_util::init_log_for_test();
     let mut cluster = ServerCluster::new(alloc_node_id_vec(1), |_, _| {});
     cluster.wait_region_replicated(&[], 1);
     let mut client = cluster.new_client();
@@ -264,7 +260,6 @@ fn test_opt_write_conflict_key_locked_by_uncommitted_opt_txn() {
 
 #[test]
 fn test_opt_write_conflict_during_prewrite_check() {
-    test_util::init_log_for_test();
     let mut cluster = ServerCluster::new(alloc_node_id_vec(1), |_, _| {});
     cluster.wait_region_replicated(&[], 1);
     let mut client = cluster.new_client();
@@ -345,7 +340,6 @@ fn test_opt_write_conflict_during_prewrite_check() {
 
 #[test]
 fn test_opt_rollback_explicitly_after_prewrite() {
-    test_util::init_log_for_test();
     let mut cluster = ServerCluster::new(alloc_node_id_vec(1), |_, _| {});
     cluster.wait_region_replicated(&[], 1);
     let mut client = cluster.new_client();
@@ -389,7 +383,6 @@ fn test_opt_rollback_explicitly_after_prewrite() {
 
 #[test]
 fn test_opt_rollback_lock_cleaned_by_other_txn_access() {
-    test_util::init_log_for_test();
     let mut cluster = ServerCluster::new(alloc_node_id_vec(1), |_, _| {});
     cluster.wait_region_replicated(&[], 1);
     let mut client = cluster.new_client();

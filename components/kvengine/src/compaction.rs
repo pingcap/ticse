@@ -14,7 +14,9 @@ use std::{
 use api_version::ApiV2;
 use bstr::ByteSlice;
 use bytes::{Buf, Bytes, BytesMut};
-use cloud_encryption::{EncryptionKey, MasterKey};
+use cloud_encryption::{
+    EncryptionKey, EncryptionKeyManager, MasterKey, current_data_key_from_encryption_meta_bytes,
+};
 use fail::fail_point;
 use file_system::IoType;
 use futures::future::try_join_all;
@@ -142,6 +144,7 @@ pub struct CompactionClient {
     pub(crate) checksum_type: ChecksumType,
     allow_fallback_local: bool,
     master_key: MasterKey,
+    encryption_key_manager: Arc<EncryptionKeyManager>,
     local_dirs: Vec<PathBuf>,
     // Whether the compaction client is used during restore (trim over bound & truncate ts).
     for_restore: bool,
@@ -157,6 +160,7 @@ impl CompactionClient {
         allow_fallback_local: bool,
         id_allocator: Arc<dyn IdAllocator>,
         master_key: MasterKey,
+        encryption_key_manager: Arc<EncryptionKeyManager>,
         security_mgr: Arc<SecurityManager>,
         local_dirs: Vec<PathBuf>,
         for_restore: bool,
@@ -175,6 +179,7 @@ impl CompactionClient {
             allow_fallback_local,
             id_allocator,
             master_key,
+            encryption_key_manager,
             local_dirs,
             for_restore,
             columnar_meta_cache,
@@ -253,14 +258,22 @@ impl CompactionClient {
     }
 
     pub(crate) async fn compact(&self, req: CompactionRequest) -> Result<pb::ChangeSet> {
-        let encryption_key = if req.exported_encryption_key.is_empty() {
-            None
-        } else {
+        let encryption_key = if !req.exported_encryption_meta.is_empty() {
+            Some(
+                current_data_key_from_encryption_meta_bytes(
+                    self.encryption_key_manager.clone(),
+                    &req.exported_encryption_meta,
+                )
+                .unwrap(),
+            )
+        } else if !req.exported_encryption_key.is_empty() {
             Some(
                 self.master_key
                     .decrypt_encryption_key(&req.exported_encryption_key)
                     .unwrap(),
             )
+        } else {
+            None
         };
         let ctx = CompactionCtx {
             req: Arc::new(req),
@@ -398,6 +411,7 @@ pub struct CompactionRequest {
     #[serde(rename = "safe-ts", alias = "gc-safe-point")]
     pub gc_safe_point: u64,
     pub exported_encryption_key: Vec<u8>,
+    pub exported_encryption_meta: Vec<u8>,
 
     /// The size in bytes of input tables used as source of compaction.
     pub input_size: u64,
@@ -414,6 +428,13 @@ impl CompactionRequest {
 
     pub fn get_tag(&self) -> String {
         format!("[{}:{}:{}]", self.engine_id, self.shard_id, self.shard_ver)
+    }
+
+    pub fn prepend_keyspace_id(&self) -> Option<u32> {
+        if self.inner_key_off > 0 {
+            return None;
+        }
+        ApiV2::get_u32_keyspace_id_by_key(&self.outer_start)
     }
 
     pub fn keyspace_id(&self) -> u32 {
@@ -1159,6 +1180,11 @@ impl Engine {
             .get(ENCRYPTION_KEY)
             .unwrap_or_default()
             .to_vec();
+        let exported_encryption_meta = shard
+            .properties
+            .get(ENCRYPTION_META_KEY)
+            .unwrap_or_default()
+            .to_vec();
         let inner_key_off = shard.get_data().inner_key_off;
         self.new_compact_request(
             shard.engine_id,
@@ -1167,6 +1193,7 @@ impl Engine {
             shard.range.clone(),
             inner_key_off,
             exported_encryption_key,
+            exported_encryption_meta,
         )
     }
 
@@ -1176,6 +1203,11 @@ impl Engine {
             .get(ENCRYPTION_KEY)
             .unwrap_or_default()
             .to_vec();
+        let exported_encryption_meta = meta
+            .properties
+            .get(ENCRYPTION_META_KEY)
+            .unwrap_or_default()
+            .to_vec();
         self.new_compact_request(
             meta.engine_id,
             meta.id,
@@ -1183,6 +1215,7 @@ impl Engine {
             meta.range.clone(),
             meta.inner_key_off,
             exported_encryption_key,
+            exported_encryption_meta,
         )
     }
 
@@ -1194,6 +1227,7 @@ impl Engine {
         range: ShardRange,
         inner_key_off: usize,
         exported_encryption_key: Vec<u8>,
+        exported_encryption_meta: Vec<u8>,
     ) -> CompactionRequest {
         CompactionRequest {
             engine_id,
@@ -1207,6 +1241,7 @@ impl Engine {
             compactor_version: self.opts.compaction_request_version,
             gc_safe_point: self.get_gc_safe_point(range.keyspace_id).into_inner(),
             exported_encryption_key,
+            exported_encryption_meta,
             input_size: 0,
         }
     }
@@ -3643,6 +3678,7 @@ fn load_table_files_from_local(
             FileType::Blob => new_blob_filename(id),
             FileType::FtsPackedFile => new_fts_packed_filename(id),
             FileType::FtsDedicatedFile => new_fts_dedicated_filename(id),
+            FileType::EncryptionDict => new_encryption_dict_filename(id),
         };
         let local_dir = get_local_dir(local_dirs, id);
         let file_path = local_dir.join(file_name);
@@ -7510,7 +7546,49 @@ fn is_compaction_blocked(keyspace_id: u32) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use async_trait::async_trait;
+
     use super::*;
+
+    struct FailingIdAllocator;
+
+    #[async_trait]
+    impl IdAllocator for FailingIdAllocator {
+        fn alloc_id(&self, _count: usize) -> Result<Vec<u64>> {
+            Err(Error::ErrAllocId("test: alloc id timeout".to_string()))
+        }
+
+        async fn alloc_id_async(&self, _count: usize) -> Result<Vec<u64>> {
+            Err(Error::ErrAllocId("test: alloc id timeout".to_string()))
+        }
+    }
+
+    #[tokio::test]
+    async fn test_local_id_allocator_returns_error_on_alloc_failure() {
+        let allocator = Arc::new(FailingIdAllocator);
+        let local = LocalIdAllocator::new(allocator, vec![]);
+        let err = tokio::spawn(async move {
+            let mut local = local;
+            local.alloc_id().await
+        })
+        .await
+        .unwrap_err();
+        assert!(err.is_panic());
+
+        let panic = err.into_panic();
+        let err_msg = panic
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| panic.downcast_ref::<&str>().copied())
+            .unwrap_or_default();
+        assert!(
+            err_msg.contains("failed to allocate id"),
+            "unexpected error: {}",
+            err_msg
+        );
+    }
 
     #[test]
     fn test_compaction_request_gc_safe_point_serde_compatibility() {

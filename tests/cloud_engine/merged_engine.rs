@@ -4,6 +4,7 @@ use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use api_version::ApiV2;
 use bytes::{Buf, Bytes};
+use collections::HashSet;
 use futures::executor::block_on;
 use kvengine::{WRITE_CF, dfs::new_dfs_from_config, table::BIT_DELETE};
 use kvproto::metapb;
@@ -32,7 +33,7 @@ use crate::{alloc_node_id_vec, i_to_key};
 fn test_merged_engine() {
     let mut count = 1;
     env_or_default("TEST_MERGED_ENGINE_COUNT", &mut count);
-    test_util::init_log_for_test();
+
     for _ in 0..count {
         test_merged_engine_once();
     }
@@ -88,6 +89,9 @@ fn test_merged_engine_once() {
         },
         security_config: Arc::new(cluster.get_node_config(node_ids[0]).security.clone()),
         force_stop: Default::default(),
+        encryption_key_manager: cluster
+            .get_kvengine(node_ids[0])
+            .get_encryption_key_manager(),
     };
     let mut merged_engine = MergedEngine::new(
         ctx.clone(),
@@ -233,9 +237,16 @@ fn update_merged_engine(
     let security_mgr = pd_client.get_security_mgr();
     let dfs = cluster.get_dfs().unwrap();
     let stores = cluster.get_stores();
+    let target_stores: HashSet<u64> = stores.iter().copied().collect();
     for store_id in stores {
         let store = pd_client.get_store(store_id).unwrap();
-        update_merged_engine_for_store(&security_mgr, merged_engine, &store, dfs.get_runtime());
+        update_merged_engine_for_store(
+            &security_mgr,
+            merged_engine,
+            &store,
+            dfs.get_runtime(),
+            &target_stores,
+        );
     }
     let router = merged_engine.get_router();
     let mut apply_ctx = ApplyContext::new(merged_engine.get_kv(), Some(router), None);
@@ -247,6 +258,7 @@ fn update_merged_engine_for_store(
     merged_engine: &mut MergedEngine,
     store: &metapb::Store,
     runtime: &Runtime,
+    target_stores: &HashSet<u64>,
 ) {
     let store_id = store.id;
     let store_progress = merged_engine.get_store_progress(store_id).unwrap();
@@ -273,7 +285,14 @@ fn update_merged_engine_for_store(
             .unwrap();
         let end_off = start_off + data.len() as u64;
         merged_engine
-            .update_wal(store_id, epoch, start_off, end_off, data.reader())
+            .update_wal(
+                store_id,
+                epoch,
+                start_off,
+                end_off,
+                data.reader(),
+                target_stores,
+            )
             .unwrap();
         if status == http::StatusCode::PARTIAL_CONTENT {
             merged_engine.rotate_wal(store_id, epoch, end_off).unwrap();

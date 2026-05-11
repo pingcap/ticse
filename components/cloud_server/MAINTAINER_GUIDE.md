@@ -560,6 +560,10 @@ Key cases (conceptual).
 - Commit stores key + commit_ts and applies the value on apply.
 - OnePc handles put, del, and lock in a single log entry.
 - Rollback and CheckTxnStatus encode rollback semantics compactly.
+- ResolveLock may contain Commit and Rollback sub-entries in one log. This
+  mixed shape is triggered by kv_commit batches that also need stale
+  pessimistic-lock cleanup, and intentionally reuses the existing persisted
+  format to avoid introducing a new raft-log format during rolling upgrades.
 
 Why this is complex.
 - The same set of Modify operations can represent different txn stages.
@@ -579,6 +583,29 @@ This integrates with the txn file feature described in `doc/features/txn_file.md
 Design note.
 - The custom request carries a `TxnFileRef`, not the file content.
 - The actual file data is stored in DFS and loaded by kvengine.
+- cloud_server also starts a dedicated `txn-file-lock-resolve-worker` for
+  maintenance-tick-triggered active resolution of old txn-file locks.
+- That worker owns a small multi-thread tokio runtime plus a single shared
+  `tikv_client::TransactionClient` cache built lazily in `api_v2_no_prefix`
+  mode from PD endpoints plus `SecurityConfig`.
+- A shared `TxnFileLockResolveLimiter` gates how many started resolve tasks may
+  run concurrently.
+- A separate admission semaphore, sized to the resolver worker's pending
+  capacity, bounds how many spawned attempts may live in the runtime at once.
+  If admission is full, the task is dropped before start, the region returns to
+  `Ready`, and a distinct load-shedding metric is recorded.
+- rfstore now keeps only per-region `Inflight` scheduler state. cloud_server
+  receives tasks only after rfstore has already done the authoritative
+  per-region schedule decision.
+- The resolver creates an attempt guard before `runtime.spawn` and keeps that
+  guard alive for the entire async attempt.
+- If startup, admission overflow, client initialization, limiter acquisition,
+  or runtime shutdown prevents the future from completing normally, dropping the
+  guard returns the region to `Ready` immediately.
+- There is no post-attempt cooldown; retries are paced by later maintenance
+  ticks plus the existing worker/admission/concurrency bounds.
+- It resolves locks through the normal online `resolve_locks` path, so region
+  routing comes from each lock key instead of the original region id.
 
 ### Replica read lock check
 `ReplicaReadLockChecker` is registered as a read index observer.
@@ -1090,7 +1117,8 @@ Where metrics come from.
 - server.rs records gRPC thread load and memory usage.
 - raftkv.rs records async write and snapshot metrics.
 - raft_client.rs records flush and error counters.
-- status_server/metrics.rs records HTTP endpoint latency.
+- status_server/metrics.rs records HTTP endpoint latency and snapshot-cache
+  validation, lock-check, build, and payload metrics for `/kvengine/snapshot`.
 
 Startup info metrics.
 - SERVER_INFO_GAUGE_VEC records build version and startup timestamp.

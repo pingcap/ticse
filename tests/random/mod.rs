@@ -75,6 +75,34 @@ use txn_types::Key;
 pub(crate) type Error = Box<dyn std::error::Error + Send + Sync + 'static>;
 pub(crate) type Result<T> = std::result::Result<T, Error>;
 
+pub(crate) fn random_keyspace_encryption_config<R: Rng + ?Sized>(
+    rng: &mut R,
+    enabled: bool,
+) -> KeyspaceEncryptionConfig {
+    if !enabled {
+        return KeyspaceEncryptionConfig::default();
+    }
+    if rng.gen() {
+        // Legacy mode keeps exercising the old exported-key path that stores
+        // `ENCRYPTION_KEY` in shard properties.
+        KeyspaceEncryptionConfig {
+            enabled: true,
+            bypass_mode_check: true,
+            ..Default::default()
+        }
+    } else {
+        // Metadata mode exercises the per-keyspace CMEK path that stores
+        // `ENCRYPTION_META_KEY` and updates the key manager through metadata.
+        KeyspaceEncryptionConfig {
+            enabled: true,
+            cmek_id: Some("random".into()),
+            vendor: Some("test".into()),
+            bypass_mode_check: true,
+            ..Default::default()
+        }
+    }
+}
+
 lazy_static::lazy_static! {
     pub static ref WRITE_COUNTER: AtomicUsize = AtomicUsize::new(0);
     pub static ref TXN_FILE_WRITE_COUNTER: AtomicUsize = AtomicUsize::new(0);
@@ -125,12 +153,12 @@ pub(crate) fn remaining_timeout(start_time: Instant, timeout: Duration) -> Optio
     (elapsed < timeout).then(|| timeout - elapsed)
 }
 
-pub(crate) fn spawn_move(scheduler: Scheduler, two_node_down: Arc<RwLock<()>>) -> JoinHandle<()> {
+pub(crate) fn spawn_move(scheduler: Scheduler, schedule_lock: Arc<RwLock<()>>) -> JoinHandle<()> {
     std::thread::spawn(move || {
         let start_time = Instant::now();
         while start_time.saturating_elapsed() < TIMEOUT {
             sleep(Duration::from_millis(1000));
-            let guard = two_node_down.read().unwrap();
+            let guard = schedule_lock.read().unwrap();
             let ok = scheduler.move_random_region();
             drop(guard);
             if ok {
@@ -141,11 +169,18 @@ pub(crate) fn spawn_move(scheduler: Scheduler, two_node_down: Arc<RwLock<()>>) -
     })
 }
 
-pub(crate) fn spawn_merge(scheduler: Scheduler, disallow_cross_keyspace: bool) -> JoinHandle<()> {
+pub(crate) fn spawn_merge(
+    scheduler: Scheduler,
+    disallow_cross_keyspace: bool,
+    schedule_lock: Arc<RwLock<()>>,
+) -> JoinHandle<()> {
     std::thread::spawn(move || {
         let start_time = Instant::now();
         while start_time.saturating_elapsed() < TIMEOUT {
-            if scheduler.merge_random_region(disallow_cross_keyspace) {
+            let guard = schedule_lock.read().unwrap();
+            let ok = scheduler.merge_random_region(disallow_cross_keyspace);
+            drop(guard);
+            if ok {
                 MERGE_COUNTER.fetch_add(1, Ordering::SeqCst);
             }
         }
@@ -658,7 +693,7 @@ async fn must_split_region_for_keyspace(
         ApiV2::get_txn_keyspace_prefix(keyspace_id + 1),
     ];
     if enable_encryption {
-        let cfg = KeyspaceEncryptionConfig { enabled: true };
+        let cfg = random_keyspace_encryption_config(&mut thread_rng(), true);
         pd_client.set_keyspace_encryption(keyspace_id, cfg).unwrap();
     }
     let split_keys = keys
@@ -683,6 +718,17 @@ pub(crate) fn random_node_restart<F>(
 ) where
     F: Fn(u16, &mut TikvConfig),
 {
+    random_node_restart_with_schedule_lock(cluster, None, update_conf, always_force_stop);
+}
+
+pub(crate) fn random_node_restart_with_schedule_lock<F>(
+    cluster: &mut ServerCluster,
+    schedule_lock: Option<&RwLock<()>>,
+    update_conf: F,
+    always_force_stop: bool,
+) where
+    F: Fn(u16, &mut TikvConfig),
+{
     let mut rng = rand::thread_rng();
 
     // Some regions would lose majority for a wile when the sleep duration is small.
@@ -693,6 +739,7 @@ pub(crate) fn random_node_restart<F>(
     let node_id = *nodes.choose(&mut rng).unwrap();
     let sleep_sec = rng.gen_range(0..3);
     let force_stop = always_force_stop || rng.gen();
+    let _guard = schedule_lock.map(|lock| lock.write().unwrap());
     cluster.restart_node(
         node_id,
         Duration::from_secs(sleep_sec),
@@ -725,6 +772,12 @@ pub(crate) fn new_security_config() -> SecurityConfig {
     conf.master_key.vendor = "test".to_string();
     conf.master_key.key_id = "random".to_string();
     conf
+}
+
+pub(crate) fn apply_serverless_tikv_config(conf: &mut TikvConfig) {
+    conf.cdc.enable = false;
+    conf.kvengine.gc_lock_extra_cf = true;
+    conf.raft_store.enable_kv_engine_meta_diff = true;
 }
 
 // Switch acquired from env variable, `0` for false, `>0` for true.
@@ -770,11 +823,7 @@ pub(crate) fn verify_cluster_stats(cluster: &ServerCluster, bucket_size: u64, ti
     try_wait_result(
         || {
             let data_stats = cluster.get_data_stats();
-            let res = data_stats.check_buckets(
-                cluster.get_pd_client_ext().as_ref(),
-                bucket_size,
-                &starts_from_encoded_key,
-            );
+            let res = data_stats.check_buckets(cluster, bucket_size, &starts_from_encoded_key);
             if let Err((reason, region)) = &res {
                 warn!(
                     "check_buckets failed, region {:?}, reason {:?}",

@@ -68,6 +68,7 @@ use tikv_util::{
     worker::{Builder, LazyWorker, Scheduler, Worker},
 };
 use time::Timespec;
+use trace_event::types::TraceContext;
 
 use super::{Config, *};
 use crate::{
@@ -91,6 +92,7 @@ struct Workers {
     gc_worker: LazyWorker<GcTask>,
     schema_worker: LazyWorker<SchemaTask>,
     read_worker: tikv_util::worker::Worker,
+    disk_check_dispatch_worker: tikv_util::worker::Worker,
     coprocessor_host: CoprocessorHost,
 }
 
@@ -141,6 +143,7 @@ impl RaftBatchSystem {
         trans_idle: Box<dyn Transport>,
         pd_client: Arc<dyn PdClient>,
         pd_worker: LazyWorker<PdTask>,
+        txn_file_lock_resolve_scheduler: TxnFileLockResolveScheduler,
         background_worker: Worker,
         store_meta: Arc<Mutex<StoreMeta>>,
         mut coprocessor_host: CoprocessorHost,
@@ -171,6 +174,9 @@ impl RaftBatchSystem {
             .unwrap();
         }
         // Create schedulers for inspecting latency jitters of disk I/O operations.
+        let disk_check_dispatch_worker = Builder::new("disk_check_dispatcher")
+            .thread_count(1)
+            .create();
         let mut disk_check_schedulers = HashMap::new();
         {
             // Inspect disks of rfengine.
@@ -183,7 +189,7 @@ impl RaftBatchSystem {
                 DiskCheckRunner::new(rfdb_dir.unwrap().to_path_buf())
             };
             let disk_check_scheduler =
-                background_worker.start("raft-disk-check-worker", disk_check_runner);
+                disk_check_dispatch_worker.start("raft-disk-check-worker", disk_check_runner);
             disk_check_schedulers.insert(InspectFactor::RaftDisk as u8, disk_check_scheduler);
             // Inspect kvengine disks that are not on rfengine mounts.
             let independent_kvdb_dirs = kvdb_dirs
@@ -199,7 +205,7 @@ impl RaftBatchSystem {
             if !independent_kvdb_dirs.is_empty() {
                 let disk_check_runner = DiskCheckRunner::new_multi(independent_kvdb_dirs);
                 let disk_check_scheduler =
-                    background_worker.start("kvdb-disk-check-worker", disk_check_runner);
+                    disk_check_dispatch_worker.start("kvdb-disk-check-worker", disk_check_runner);
                 disk_check_schedulers.insert(InspectFactor::KvDisk as u8, disk_check_scheduler);
             }
         }
@@ -240,6 +246,7 @@ impl RaftBatchSystem {
             gc_worker,
             schema_worker,
             read_worker,
+            disk_check_dispatch_worker,
             coprocessor_host: coprocessor_host.clone(),
         };
         let pd_scheduler = workers.pd_worker.scheduler();
@@ -255,6 +262,7 @@ impl RaftBatchSystem {
             gc_scheduler,
             schema_scheduler,
             read_scheduler,
+            txn_file_lock_resolve_scheduler,
             coprocessor_host,
             importer,
             disk_check_schedulers: Arc::new(disk_check_schedulers),
@@ -310,6 +318,7 @@ impl RaftBatchSystem {
             workers.pd_worker.scheduler(),
             concurrency_manager,
             workers.pd_worker.remote(),
+            background_worker.remote(),
             ctx.engines.kv.clone(),
             raft_cpu_util_collector,
             resource_controller.get_transfer_leader_limiter().unwrap(),
@@ -407,21 +416,27 @@ impl RaftBatchSystem {
             .unwrap();
         self.join_handles.push(handle);
 
-        self.router.send_store(StoreMsg::Start {
-            store: ctx.store.clone(),
-        });
         // Spawn statistics task in background worker to periodically update
         // metrics of storage usage
         self.init_store_usage_stats_task(engines, background_worker, &cfg.value());
+        // Initialize disk stats before startup so the first store heartbeat does
+        // not report a zero capacity.
+        self.router.send_store(StoreMsg::Start {
+            store: ctx.store.clone(),
+        });
         Ok(())
     }
 
-    pub fn get_rfstore_config_manager(&mut self) -> RfstoreConfigManager {
+    pub fn get_rfstore_config_manager(
+        &mut self,
+        txn_file_limiter: TxnFileLockResolveLimiter,
+    ) -> RfstoreConfigManager {
         assert!(self.io_sender.is_some() && self.apply_pool.is_some());
         RfstoreConfigManager::new(
             self.conf.clone(),
             self.io_sender.take().unwrap(),
             self.apply_pool.as_ref().unwrap().clone(),
+            txn_file_limiter,
         )
     }
 
@@ -440,6 +455,7 @@ impl RaftBatchSystem {
         workers.pd_worker.stop();
         workers.schema_worker.stop();
         workers.read_worker.stop();
+        workers.disk_check_dispatch_worker.stop();
         fail_point!("after_shutdown_apply");
         workers.coprocessor_host.shutdown();
     }
@@ -577,128 +593,165 @@ impl RaftBatchSystem {
         let mut last_disk_status = disk::get_disk_status(0);
         let mut last_capacity = disk::get_disk_capacity();
         let mut last_available = disk::get_disk_available_size();
-        bg_worker
-            .spawn_interval_task(get_update_storage_stats_interval(), move || {
-                // Get statistics of all shards.
-                let kv_all_shard_stats = engines.kv.get_all_shard_stats();
-                kvengine::Engine::update_region_huge_table_bytes_metrics(
-                    &kv_all_shard_stats,
-                    engines.kv.opts.max_mem_table_size,
+        let mut update_storage_stats = move || {
+            Self::update_store_usage_stats(
+                &engines,
+                &disk_usage_checker,
+                &router,
+                separated_raft_mount_path,
+                need_update_disk_status,
+                &mut last_disk_status,
+                &mut last_capacity,
+                &mut last_available,
+            );
+        };
+        // Run once synchronously so disk stats are ready before the first store
+        // heartbeat.
+        update_storage_stats();
+        // Then, schedule periodic storage stats updates. Since
+        // initialization is already complete, trigger the task in
+        // the next cycle using the configured interval delay.
+        bg_worker.spawn_interval_task_with_delay(
+            get_update_storage_stats_interval(),
+            get_update_storage_stats_interval(),
+            update_storage_stats,
+        );
+    }
+
+    fn update_store_usage_stats(
+        engines: &Engines,
+        disk_usage_checker: &DiskUsageChecker,
+        router: &RaftRouter,
+        separated_raft_mount_path: bool,
+        need_update_disk_status: bool,
+        last_disk_status: &mut disk::DiskUsage,
+        last_capacity: &mut u64,
+        last_available: &mut u64,
+    ) {
+        let kv_all_shard_stats = engines.kv.get_all_shard_stats();
+        kvengine::Engine::update_region_huge_table_bytes_metrics(
+            &kv_all_shard_stats,
+            engines.kv.opts.max_mem_table_size,
+        );
+        let kv_engine_stats = engines.kv.get_engine_stats(kv_all_shard_stats);
+        let kv_size = kv_engine_stats.total_data_size;
+        let raft_size = engines.raft.get_engine_stats().disk_size;
+        let used_size = kv_size + raft_size;
+        if let Some((cur_disk_status, cur_kv_disk_status, raft_disk_status, capacity, available)) =
+            disk_usage_checker.inspect()
+        {
+            if *last_disk_status != cur_disk_status {
+                warn!(
+                    "disk usage {:?}->{:?} (rfengine usage: {:?}, kvengine usage: {:?}), seperated raft mount={}, kv available={}, kv={}, raft={}, capacity={}",
+                    *last_disk_status,
+                    cur_disk_status,
+                    raft_disk_status,
+                    cur_kv_disk_status,
+                    separated_raft_mount_path,
+                    available,
+                    kv_size,
+                    raft_size,
+                    capacity
                 );
-                let kv_engine_stats = engines.kv.get_engine_stats(kv_all_shard_stats);
-                let kv_size = kv_engine_stats.total_data_size;
-                let raft_size = engines
-                    .raft
-                    .get_engine_stats().disk_size;
-                let used_size = kv_size + raft_size;
-                // Check the disk usage and update the disk usage status.
-                if let Some((cur_disk_status, cur_kv_disk_status, raft_disk_status, capacity, available)) =
-                    disk_usage_checker.inspect()
-                {
-                    if last_disk_status != cur_disk_status {
-                        warn!(
-                            "disk usage {:?}->{:?} (rfengine usage: {:?}, kvengine usage: {:?}), seperated raft mount={}, kv available={}, kv={}, raft={}, capacity={}",
-                            last_disk_status,
-                            cur_disk_status,
-                            raft_disk_status,
-                            cur_kv_disk_status,
-                            separated_raft_mount_path,
-                            available,
-                            kv_size,
-                            raft_size,
-                            capacity
-                        );
-                    }
-                    // Update disk status if disk space checker is enabled.
-                    if need_update_disk_status {
-                        disk::set_disk_status(cur_disk_status);
-                        // TODO: update disk full status to global context to enable the checking of disk-full.
-                    }
-                    last_disk_status = cur_disk_status;
-                    last_capacity = capacity;
-                    last_available = available;
-                } else {
-                    warn!(
-                        "skip updating store disk capacity/available because disk usage inspection failed";
-                        "last_capacity" => last_capacity,
-                        "last_available" => last_available,
-                        "kv" => kv_size,
-                        "raft" => raft_size,
-                    );
+            }
+            if need_update_disk_status {
+                disk::set_disk_status(cur_disk_status);
+                // TODO: update disk full status to global context to enable the
+                // checking of disk-full.
+            }
+            *last_disk_status = cur_disk_status;
+            *last_capacity = capacity;
+            *last_available = available;
+        } else {
+            warn!(
+                "skip updating store disk capacity/available because disk usage inspection failed";
+                "last_capacity" => *last_capacity,
+                "last_available" => *last_available,
+                "kv" => kv_size,
+                "raft" => raft_size,
+            );
+        }
+        disk::set_disk_capacity(*last_capacity);
+        disk::set_disk_used_size(used_size);
+        disk::set_disk_available_size(*last_available);
+        engines.kv.set_available_space(*last_available);
+        engines
+            .kv
+            .update_memtables_usage(kv_engine_stats.mem_tables_size);
+        if let kvengine::context::IaCtx::Enabled(mgr, _) = engines.kv.ia_ctx() {
+            mgr.notify_total_data_size(kv_engine_stats.ia.data_size);
+        }
+        for &id_ver in &kv_engine_stats.ready_destroy_range_shards {
+            if let Ok(shard) = engines.kv.get_shard_with_ver(id_ver.id, id_ver.ver) {
+                if !shard.is_active() {
+                    continue;
                 }
-                // Update disk capacity, used size and available size.
-                disk::set_disk_capacity(last_capacity);
-                disk::set_disk_used_size(used_size);
-                disk::set_disk_available_size(last_available);
-                // Update the avalable size for kvengine.
-                engines.kv.set_available_space(last_available);
-                engines.kv.update_memtables_usage(kv_engine_stats.mem_tables_size);
-                if let kvengine::context::IaCtx::Enabled(mgr, _) = engines.kv.ia_ctx() {
-                    mgr.notify_total_data_size(kv_engine_stats.ia.data_size);
-                }
-                for &id_ver in &kv_engine_stats.ready_destroy_range_shards {
-                    if let Ok(shard) = engines
-                        .kv
-                        .get_shard_with_ver(id_ver.id, id_ver.ver)
-                    {
-                        // If the shard is not active, no need to trigger compact.
-                        if !shard.is_active() {
-                            continue;
-                        }
-                        // Send trigger refresh states to peer.
-                        router.send(
-                            shard.id,
-                            PeerMsg::CasualMessage(CasualMessage::TriggerRefreshShardStates),
-                        );
-                    }
-                }
+                router.send(
+                    shard.id,
+                    PeerMsg::CasualMessage(CasualMessage::TriggerRefreshShardStates),
+                );
+            }
+        }
 
-                // Update metrics of this node.
-                STORE_SIZE_GAUGE_VEC
-                    .with_label_values(&["capacity", "", "", ""])
-                    .set(last_capacity as i64);
-                STORE_SIZE_GAUGE_VEC
-                    .with_label_values(&["available", "", "", ""])
-                    .set(last_available as i64);
-                STORE_SIZE_GAUGE_VEC
-                    .with_label_values(&["all_used", "", "", ""])
-                    .set(used_size as i64);
-                // Update metrics of kvengine.
-                for (cf, level_size) in kv_engine_stats.cf_level_sizes.iter().enumerate() {
-                    STORE_ENGINE_SIZE_GAUGE_VEC
-                        .with_label_values(&["kv", kvengine::CF_NAMES[cf]])
-                        .set(level_size.iter().sum::<u64>() as i64);
-                }
+        Self::update_store_usage_metrics(
+            engines,
+            &kv_engine_stats,
+            used_size,
+            *last_capacity,
+            *last_available,
+        );
+    }
 
-                STORE_ENGINE_MEM_QUOTA_GAUGE.set(engines.kv.memtables_quota() as f64);
-                STORE_ENGINE_MEM_SIZE_GAUGE_VEC
-                    .with_label_values(&["kv", "memtable"])
-                    .set(kv_engine_stats.mem_tables_size as i64);
-                STORE_ENGINE_MEM_SIZE_GAUGE_VEC
-                    .with_label_values(&["kv", "block_cache"])
-                    .set(engines.kv.get_cache_size() as i64);
-                STORE_ENGINE_MEM_SIZE_GAUGE_VEC
-                    .with_label_values(&["kv", "block_index"])
-                    .set(kv_engine_stats.in_mem_index_size as i64);
-                STORE_ENGINE_MEM_SIZE_GAUGE_VEC
-                    .with_label_values(&["kv", "table_filter"])
-                    .set(kv_engine_stats.in_mem_filter_size as i64);
+    fn update_store_usage_metrics(
+        engines: &Engines,
+        kv_engine_stats: &kvengine::EngineStats,
+        used_size: u64,
+        capacity: u64,
+        available: u64,
+    ) {
+        STORE_SIZE_GAUGE_VEC
+            .with_label_values(&["capacity", "", "", ""])
+            .set(capacity as i64);
+        STORE_SIZE_GAUGE_VEC
+            .with_label_values(&["available", "", "", ""])
+            .set(available as i64);
+        STORE_SIZE_GAUGE_VEC
+            .with_label_values(&["all_used", "", "", ""])
+            .set(used_size as i64);
+        for (cf, level_size) in kv_engine_stats.cf_level_sizes.iter().enumerate() {
+            STORE_ENGINE_SIZE_GAUGE_VEC
+                .with_label_values(&["kv", kvengine::CF_NAMES[cf]])
+                .set(level_size.iter().sum::<u64>() as i64);
+        }
 
-                STORE_ENGINE_SIZE_GAUGE_VEC
-                    .with_label_values(&["kv", "ia"])
-                    .set(kv_engine_stats.ia.data_size as i64);
-                STORE_ENGINE_SIZE_GAUGE_VEC
-                    .with_label_values(&["kv", "ia_kv"])
-                    .set(kv_engine_stats.ia.kv_size as i64);
+        STORE_ENGINE_MEM_QUOTA_GAUGE.set(engines.kv.memtables_quota() as f64);
+        STORE_ENGINE_MEM_SIZE_GAUGE_VEC
+            .with_label_values(&["kv", "memtable"])
+            .set(kv_engine_stats.mem_tables_size as i64);
+        STORE_ENGINE_MEM_SIZE_GAUGE_VEC
+            .with_label_values(&["kv", "block_cache"])
+            .set(engines.kv.get_cache_size() as i64);
+        STORE_ENGINE_MEM_SIZE_GAUGE_VEC
+            .with_label_values(&["kv", "block_index"])
+            .set(kv_engine_stats.in_mem_index_size as i64);
+        STORE_ENGINE_MEM_SIZE_GAUGE_VEC
+            .with_label_values(&["kv", "table_filter"])
+            .set(kv_engine_stats.in_mem_filter_size as i64);
 
-                let rf_engine_stats = engines.raft.get_engine_stats();
-                STORE_ENGINE_SIZE_GAUGE_VEC
-                    .with_label_values(&["raft", "raft"])
-                    .set(rf_engine_stats.disk_size as i64);
-                STORE_ENGINE_MEM_SIZE_GAUGE_VEC
-                    .with_label_values(&["raft", ""])
-                    .set(rf_engine_stats.total_mem_size as i64);
-            });
+        STORE_ENGINE_SIZE_GAUGE_VEC
+            .with_label_values(&["kv", "ia"])
+            .set(kv_engine_stats.ia.data_size as i64);
+        STORE_ENGINE_SIZE_GAUGE_VEC
+            .with_label_values(&["kv", "ia_kv"])
+            .set(kv_engine_stats.ia.kv_size as i64);
+
+        let rf_engine_stats = engines.raft.get_engine_stats();
+        STORE_ENGINE_SIZE_GAUGE_VEC
+            .with_label_values(&["raft", "raft"])
+            .set(rf_engine_stats.disk_size as i64);
+        STORE_ENGINE_MEM_SIZE_GAUGE_VEC
+            .with_label_values(&["raft", ""])
+            .set(rf_engine_stats.total_mem_size as i64);
     }
 }
 
@@ -982,6 +1035,7 @@ pub(crate) struct GlobalContext {
     pub(crate) gc_scheduler: Scheduler<GcTask>,
     pub(crate) schema_scheduler: Scheduler<SchemaTask>,
     pub(crate) read_scheduler: Scheduler<crate::store::worker::ReadTask>,
+    pub(crate) txn_file_lock_resolve_scheduler: TxnFileLockResolveScheduler,
     pub(crate) coprocessor_host: CoprocessorHost,
     pub(crate) importer: Arc<SstImporter>,
     pub(crate) disk_check_schedulers: Arc<HashMap<u8, Scheduler<DiskCheckTask>>>, /* key is InspectFactor. */
@@ -1482,7 +1536,6 @@ impl RaftContext {
 }
 
 pub(crate) struct StoreFsm {
-    pub(crate) id: u64,
     pub(crate) start_time: Option<Timespec>,
     pub(crate) receiver: Receiver<StoreMsg>,
     pub(crate) ticker: Ticker,
@@ -1495,7 +1548,6 @@ pub(crate) struct StoreFsm {
 impl StoreFsm {
     pub fn new(receiver: Receiver<StoreMsg>, cfg: &Config) -> Self {
         Self {
-            id: 0,
             start_time: None,
             receiver,
             ticker: Ticker::new_store(cfg),
@@ -1602,21 +1654,24 @@ impl<'a> StoreMsgHandler<'a> {
             StoreMsg::LatencyInspect {
                 factor,
                 send_time,
+                ttl,
                 mut inspector,
             } => {
-                inspector.record_wait_duration(send_time.saturating_elapsed());
+                let elapsed = send_time.saturating_elapsed();
+                inspector.record_wait_duration(elapsed);
                 // Send LatencyInspector to disk_check_scheduler to inspect latency.
                 if let Some(scheduler) = self.ctx.global.disk_check_schedulers.get(&(factor as u8))
                 {
                     if let Err(e) = scheduler.schedule(DiskCheckTask::InspectLatency {
                         start_ts: Instant::now(),
+                        ttl: ttl.saturating_sub(elapsed),
                         inspector,
                     }) {
                         warn!(
                             "failed to schedule disk check task";
                             "error" => ?e,
                             "factor" => ?factor,
-                            "store_id" => self.store.id
+                            "store_id" => self.ctx.store_id()
                         );
                     }
                 } else {
@@ -1724,7 +1779,7 @@ impl<'a> StoreMsgHandler<'a> {
         self.update_startup_batch_metrics();
         info!(
             "activate startup peer batch";
-            "store_id" => self.store.id,
+            "store_id" => self.ctx.store_id(),
             "batch_id" => batch_id,
             "batch_peers" => activated_peer_count,
             "local_peer_count" => self.ctx.startup_batch_state.local_peer_count,
@@ -1800,7 +1855,7 @@ impl<'a> StoreMsgHandler<'a> {
         match reason {
             StartupBatchAdvanceReason::ConnectedThreshold => info!(
                 "startup peer batch reached connected threshold";
-                "store_id" => self.store.id,
+                "store_id" => self.ctx.store_id(),
                 "batch_id" => batch_id,
                 "batch_peers" => batch_size,
                 "connected_peers" => connected_peers,
@@ -1814,7 +1869,7 @@ impl<'a> StoreMsgHandler<'a> {
             ),
             StartupBatchAdvanceReason::AllConnected => info!(
                 "startup peer batch completed";
-                "store_id" => self.store.id,
+                "store_id" => self.ctx.store_id(),
                 "batch_id" => batch_id,
                 "batch_peers" => batch_size,
                 "connected_peers" => connected_peers,
@@ -1824,7 +1879,7 @@ impl<'a> StoreMsgHandler<'a> {
             ),
             StartupBatchAdvanceReason::WaitTimeout => info!(
                 "startup peer batch timed out";
-                "store_id" => self.store.id,
+                "store_id" => self.ctx.store_id(),
                 "batch_id" => batch_id,
                 "batch_peers" => batch_size,
                 "connected_peers" => connected_peers,
@@ -1864,7 +1919,7 @@ impl<'a> StoreMsgHandler<'a> {
             self.ctx.startup_batch_state.arm_current_batch_wait(now);
             info!(
                 "startup peer batch fully activated";
-                "store_id" => self.store.id,
+                "store_id" => self.ctx.store_id(),
                 "batch_id" => batch_id,
                 "batch_peers" => self.ctx.startup_batch_state.current_batch_size(),
                 "final_batch" => wait_timeout.is_none(),
@@ -1875,7 +1930,7 @@ impl<'a> StoreMsgHandler<'a> {
         if wait_timeout.is_none() {
             info!(
                 "startup peer activation reached final batch";
-                "store_id" => self.store.id,
+                "store_id" => self.ctx.store_id(),
                 "batch_id" => batch_id,
             );
             self.mark_startup_activation_completed();
@@ -1987,7 +2042,7 @@ impl<'a> StoreMsgHandler<'a> {
 
         let mut stats = pdpb::StoreStats::default();
         stats.set_start_time(start_time);
-        stats.set_store_id(self.store.id);
+        stats.set_store_id(self.ctx.store_id());
         stats.set_region_count(self.ctx.store_meta.lock().unwrap().region_map.len() as u32);
 
         stats.set_bytes_written(self.ctx.global.engine_total_bytes_written.swap(0, SeqCst));
@@ -2045,18 +2100,20 @@ impl<'a> StoreMsgHandler<'a> {
         };
         if let Err(e) = self.ctx.global.pd_scheduler.schedule(task) {
             error!("notify pd failed";
-                "store_id" => self.store.id,
+                "store_id" => self.ctx.store_id(),
                 "err" => ?e
             );
         }
     }
 
     fn on_pd_heartbeat_tick(&mut self) {
+        fail_point!("on_store_pd_heartbeat_tick");
         self.store_heartbeat_pd();
         self.store.ticker.schedule_store(STORE_TICK_PD_HEARTBEAT);
     }
 
     fn on_update_gc_safe_point(&mut self) {
+        fail_point!("on_update_gc_safe_point");
         if let Err(e) = self
             .ctx
             .global
@@ -2064,7 +2121,7 @@ impl<'a> StoreMsgHandler<'a> {
             .schedule(PdTask::UpdateGcSafePoint)
         {
             error!("update GC safe point failed";
-                "store_id" => self.store.id,
+                "store_id" => self.ctx.store_id(),
                 "err" => ?e
             );
         }
@@ -2074,9 +2131,10 @@ impl<'a> StoreMsgHandler<'a> {
     }
 
     fn on_local_file_gc(&mut self) {
+        fail_point!("on_local_file_gc");
         if let Err(e) = self.ctx.global.gc_scheduler.schedule(GcTask {}) {
             error!("local file gc failed";
-                "store_id" => self.store.id,
+                "store_id" => self.ctx.store_id(),
                 "err" => ?e
             );
         }
@@ -2087,7 +2145,7 @@ impl<'a> StoreMsgHandler<'a> {
         if self.store.start_time.is_some() {
             panic!("store unable to start again");
         }
-        self.store.id = store.id;
+        assert_eq!(self.ctx.store_id(), store.id);
         self.store.start_time = Some(time::get_time());
         self.store_heartbeat_pd();
         self.store.ticker.schedule_store(STORE_TICK_PD_HEARTBEAT);
@@ -2104,7 +2162,7 @@ impl<'a> StoreMsgHandler<'a> {
             };
             info!(
                 "startup peer batching disabled";
-                "store_id" => self.store.id,
+                "store_id" => self.ctx.store_id(),
                 "local_peer_count" => self.ctx.startup_batch_state.local_peer_count,
                 "startup_peer_per_batch" => self.ctx.cfg.startup_peer_per_batch,
                 "startup_batch_count" => self.ctx.startup_batch_state.batch_count,
@@ -2122,7 +2180,7 @@ impl<'a> StoreMsgHandler<'a> {
 
         info!(
             "startup peer batching enabled";
-            "store_id" => self.store.id,
+            "store_id" => self.ctx.store_id(),
             "local_peer_count" => self.ctx.startup_batch_state.local_peer_count,
             "startup_peer_per_batch" => self.ctx.cfg.startup_peer_per_batch,
             "startup_batch_count" => self.ctx.startup_batch_state.batch_count,
@@ -2149,7 +2207,7 @@ impl<'a> StoreMsgHandler<'a> {
         }
         info!(
             "broadcasting unreachable";
-            "store_id" => self.store.id,
+            "store_id" => self.ctx.store_id(),
             "unreachable_store_id" => store_id,
         );
         self.store.last_unreachable_report.insert(store_id, now);
@@ -2178,7 +2236,7 @@ impl<'a> StoreMsgHandler<'a> {
             None => return Ok(CheckMsgStatus::NewPeerFirst),
         };
         let tag = PeerTag::new(
-            self.store.id,
+            self.ctx.store_id(),
             RegionIdVer::new(
                 region_id,
                 local_state.get_region().get_region_epoch().get_version(),
@@ -2326,7 +2384,7 @@ impl<'a> StoreMsgHandler<'a> {
         }
         let region_epoch = msg.get_region_epoch();
         let tag = PeerTag::new(
-            self.store.id,
+            self.ctx.store_id(),
             RegionIdVer::new(region_id, region_epoch.version),
         );
         info!("{} store handle raft message {}", tag, MsgDebug(&msg));
@@ -2418,7 +2476,7 @@ impl<'a> StoreMsgHandler<'a> {
         is_local_first: bool,
     ) -> bool {
         let tag = PeerTag::new(
-            self.store.id,
+            self.ctx.store_id(),
             RegionIdVer::new(region_id, region_epoch.version),
         );
         if !is_initial_msg(msg.get_message()) {
@@ -2559,7 +2617,7 @@ impl<'a> StoreMsgHandler<'a> {
 
         let mut new_peers = vec![];
         for new_region in regions {
-            let new_peer_id = get_peer_id_by_store_id(&new_region, self.store.id).unwrap();
+            let new_peer_id = get_peer_id_by_store_id(&new_region, self.ctx.store_id()).unwrap();
             let new_region_id = new_region.get_id();
 
             if new_region_id == region_id {
@@ -2755,7 +2813,7 @@ impl<'a> StoreMsgHandler<'a> {
                     }
                     peer_fsm.peer.remove_peer_from_cache(peer_id);
                     // We only care remove itself now.
-                    if self.store.id == store_id {
+                    if self.ctx.store_id() == store_id {
                         if peer_fsm.peer.peer_id() == peer_id {
                             remove_self = true;
                         } else {
@@ -2997,7 +3055,7 @@ impl<'a> StoreMsgHandler<'a> {
     fn on_apply_result(&mut self, region_id: u64, peer_id: u64) -> Option<u64> {
         let peer = self.try_get_peer(region_id);
         if peer.is_none() {
-            let peer_tag = PeerTag::new(self.store.id, RegionIdVer::new(region_id, 0));
+            let peer_tag = PeerTag::new(self.ctx.store_id(), RegionIdVer::new(region_id, 0));
             warn!("{} apply result peer doesn't exist", peer_tag);
             return None;
         }
@@ -3110,7 +3168,7 @@ impl<'a> StoreMsgHandler<'a> {
         let raft_ctx = &mut self.ctx.raft_ctx;
         let mut store_meta = self.ctx.store_meta.lock().unwrap();
         let mut handler = PeerMsgHandler::new(&mut peer_fsm, raft_ctx);
-        handler.propose_raft_command(req, cb, Some(&mut *store_meta));
+        handler.propose_raft_command(req, TraceContext::default(), cb, Some(&mut *store_meta));
     }
 
     fn on_prepare_merge_result(&mut self, region: Region) {

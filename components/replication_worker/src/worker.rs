@@ -51,7 +51,7 @@ use rfstore::store::{ApplyContext, GcRunner};
 use security::{HttpClient, SecurityConfig};
 use serde_json::{Value, json};
 use tikv_util::{
-    box_err, box_try, codec, debug, error,
+    AsyncSafeRuntime, box_err, box_try, codec, debug, error,
     future::paired_future_callback,
     info,
     mpsc::{Receiver, SendError, Sender},
@@ -89,6 +89,8 @@ use crate::{
 
 mod lazy_load;
 pub use lazy_load::LazyLoadConfig;
+#[path = "unsafe_recover.rs"]
+mod unsafe_recover;
 
 const MAX_INITIALIZE_SCAN_BATCH_BYTES: usize = 1024 * 1024;
 
@@ -120,7 +122,7 @@ pub struct ReplicationWorker {
     grpc_server: Option<grpcio::Server>,
     health_service: Option<HealthService>,
     kube_api: Option<Arc<KubeApi>>,
-    runtime: Arc<tokio::runtime::Runtime>,
+    runtime: Arc<AsyncSafeRuntime>,
     gc_worker: Option<worker::Worker>,
     safepoint_mgr: Option<ServiceSafepointManager>,
 
@@ -179,7 +181,8 @@ impl ReplicationWorker {
         data_dir: String,
         security: SecurityConfig,
         config: ReplicationWorkerConfig,
-        runtime: Arc<tokio::runtime::Runtime>,
+        runtime: Arc<AsyncSafeRuntime>,
+        encryption_key_manager: Arc<cloud_encryption::EncryptionKeyManager>,
     ) -> Result<Self> {
         let data_dir = PathBuf::from(data_dir);
         let merged_engine_dir = data_dir.join("merged_engine");
@@ -187,7 +190,7 @@ impl ReplicationWorker {
         let worker_dir = data_dir.join("rep_worker");
         box_try!(fs::create_dir_all(&worker_dir));
         cleanup_stale_wal_spool_dirs(&worker_dir);
-        let master_key = runtime.block_on(security.new_master_key());
+        let master_key = box_try!(runtime.block_on(security.new_master_key()));
         let force_stop = ForceStop::default();
         let ctx = MergedEngineContext {
             pd,
@@ -197,6 +200,7 @@ impl ReplicationWorker {
             config: config.merged_engine.clone(),
             master_key,
             force_stop: force_stop.clone(),
+            encryption_key_manager,
         };
         let http_client = ctx
             .pd
@@ -474,6 +478,18 @@ impl ReplicationWorker {
         )
     }
 
+    /// Returns downstream kvengine for test-only shard inspection.
+    #[cfg(feature = "testexport")]
+    pub fn test_kv_engine(&self) -> Engine {
+        self.merged_engine.kv.clone()
+    }
+
+    /// Returns downstream raft engine for test-only dependency injection.
+    #[cfg(feature = "testexport")]
+    pub fn test_raft_engine(&self) -> rfengine::RfEngine {
+        self.merged_engine.get_raft()
+    }
+
     pub fn run(&mut self) {
         let _enter = self.runtime.enter();
         info!("replication worker started");
@@ -697,6 +713,14 @@ impl ReplicationWorker {
                 cb,
             } => {
                 let res = self.handle_remove_task(keyspace_id, changefeed_id);
+                cb(res);
+            }
+            CdcMsg::UnsafeRecoverClear {
+                target,
+                dry_run,
+                cb,
+            } => {
+                let res = self.handle_unsafe_recover_clear(target, dry_run);
                 cb(res);
             }
             CdcMsg::Stop => {
@@ -1522,6 +1546,7 @@ impl ReplicationWorker {
         match sync_res {
             Ok(()) => {
                 self.apply_ctx.flush_observer();
+                self.report_live_bootstrapped_regions_to_pd();
                 if let Some(ts) = advance_to {
                     self.last_update_ts = ts;
                 }
@@ -1590,16 +1615,28 @@ impl ReplicationWorker {
                             FetchedWalData::Spool(mut spool) => {
                                 let file = box_try!(spool.file(true));
                                 let reader = std::io::BufReader::with_capacity(1024 * 1024, file);
-                                self.merged_engine
-                                    .update_wal(store_id, epoch, start_off, end_off, reader)?;
+                                self.merged_engine.update_wal(
+                                    store_id,
+                                    epoch,
+                                    start_off,
+                                    end_off,
+                                    reader,
+                                    &batch.target_stores,
+                                )?;
                             }
                             FetchedWalData::SharedSpool(wal_data) => {
                                 let reader = {
                                     let mut wal_data = wal_data.lock();
                                     box_try!(wal_data.range_reader(start_off, end_off))
                                 };
-                                self.merged_engine
-                                    .update_wal(store_id, epoch, start_off, end_off, reader)?;
+                                self.merged_engine.update_wal(
+                                    store_id,
+                                    epoch,
+                                    start_off,
+                                    end_off,
+                                    reader,
+                                    &batch.target_stores,
+                                )?;
                             }
                         }
                         if rotate {
@@ -1886,6 +1923,34 @@ impl ReplicationWorker {
             return;
         };
         Self::report_region_to_rep_pd(rep_pd_cli, rep_region);
+    }
+
+    /// Drain regions that were live-bootstrapped during the last `sync_merged`
+    /// call and immediately report them to rep-pd. Without this, newly
+    /// installed regions would not be visible to TiCDC until the next
+    /// `report_regions_loop` iteration (potentially minutes away), causing
+    /// `GetRegion` to return nil for keys in those ranges.
+    fn report_live_bootstrapped_regions_to_pd(&mut self) {
+        let region_ids = self.merged_engine.take_newly_bootstrapped_regions();
+        if region_ids.is_empty() {
+            return;
+        }
+        let raft = self.merged_engine.get_raft();
+        for region_id in region_ids {
+            let Some(keyspace_id) = self.get_keyspace_id(region_id) else {
+                warn!(
+                    "report_live_bootstrapped_regions_to_pd: keyspace not found";
+                    "region" => region_id
+                );
+                continue;
+            };
+            let Some(task_ctx) = self.keyspaces.get(&keyspace_id) else {
+                // No active task for this keyspace yet; handle_new_task will report the region.
+                continue;
+            };
+            let pd_client = task_ctx.get_pd_client();
+            Self::report_region_to_rep_pd_by_id(&raft, &pd_client, region_id);
+        }
     }
 
     fn report_region_to_rep_pd(rep_pd_cli: &Arc<dyn PdClient>, region: metapb::Region) {

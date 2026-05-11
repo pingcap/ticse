@@ -111,7 +111,9 @@ Main steps (rough order):
 4. Initialize caches and helpers.
    - block cache, columnar meta cache, meta file cache.
    - transaction chunk manager.
-5. Initialize security manager and master key.
+5. Initialize security manager and decrypt one startup master key.
+   - The same `MasterKey` is cloned into `LoadDataManager`,
+     `NativeBrManager` / `BrContext`, and `server::Context`.
 6. Optionally start worker scaler.
 7. Create data directories (if configured).
 8. Create `LoadDataManager` and possibly recover checkpointed tasks.
@@ -175,6 +177,7 @@ Key categories and why they exist:
 
 Dynamic reloading:
 - Only native BR configuration is reloaded by the background worker.
+- Security config and the startup-resolved master key are not hot-reloaded.
 - Other config fields require restart to take effect.
 
 IA enablement (conceptual):
@@ -204,6 +207,8 @@ Important endpoints (high-level):
 - `/coprocessor`: HTTP remote coprocessor execution.
 - `/compact`: remote compaction entry point.
 - `/cdc/*`: CDC related requests delegated to replication worker.
+- `/cdc/unsafe_recover/*`: replication-worker admin requests delegated to the
+  same scheduler path as other `/cdc/*` requests.
 - `/load_data`: load data task management and ingestion.
 - `/txn_chunk`: transaction chunk creation for file-based transactions.
 - `/api/v1/backups`: list backups for native BR.
@@ -760,6 +765,8 @@ Main steps (simplified):
 2. Run instant backup.
 3. Resolve restore source and truncate timestamp (PiTR).
 4. Build restore config and start restore core.
+   - `BrContext` injects the startup-resolved master key into the restore
+     path, so `BackupCluster` does not perform a second KMS decrypt.
 5. Update progress reporter at key steps.
 6. Mark task as Succeed or Error.
 7. Clean working directory on success.
@@ -1010,6 +1017,9 @@ Integration points:
 - The worker starts the replication worker in a thread.
 - The scheduler is stored in the server context.
 - Requests under `/cdc` are routed to replication worker handler.
+- Requests under `/cdc`, including `/cdc/unsafe_recover`, are routed to the
+  replication worker handler so admin clear stays on the worker's serialized
+  control path.
 
 Shutdown behavior:
 - On shutdown, a `CdcMsg::Stop` is scheduled.
