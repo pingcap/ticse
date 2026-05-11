@@ -4,7 +4,25 @@ use bytes::Bytes;
 use kvengine::{EXTRA_CF, LOCK_CF, UserMeta, WRITE_CF};
 use txn_types::{Key, Lock, OldValue, TimeStamp, Value, Write, WriteType};
 
-use crate::storage::mvcc::{Result, TxnCommitRecord, metrics::EXTRA_CF_SCAN_ITERATIONS};
+use crate::storage::mvcc::{
+    ErrorInner, Result, TxnCommitRecord, metrics::EXTRA_CF_SCAN_ITERATIONS,
+};
+
+fn validate_extra_key_matches_raw_key(raw_key: &[u8], extra_key: &[u8]) -> Result<()> {
+    if extra_key.len() == raw_key.len() + 8 {
+        return Ok(());
+    }
+
+    Err(ErrorInner::Other(box_err!(
+        "key prefix violation implies possible interleaving in EXTRA CF: expected raw_key({} bytes) + timestamp(8 bytes) = {} bytes, found {} bytes, raw_key: {}, found key: {}",
+        raw_key.len(),
+        raw_key.len() + 8,
+        extra_key.len(),
+        log_wrappers::Value::key(raw_key),
+        log_wrappers::Value::value(extra_key)
+    ))
+    .into())
+}
 
 pub struct CloudReader {
     pub(crate) snapshot: kvengine::SnapAccess,
@@ -192,18 +210,7 @@ impl CloudReader {
         // when appending a ts. In other words, no key can be a prefix of
         // another key.
         while extra_iter.valid() && extra_iter.key().starts_with(raw_key) {
-            // Protective check: find a key prefixed by raw_key with wrong
-            // length (implies possible interleaving)
-            if extra_iter.key().len() != raw_key.len() + 8 {
-                error!(
-                    "Key prefix violation implies possible interleaving in EXTRA CF! Found key prefixed by raw_key but with wrong length. Expected: raw_key({} bytes) + timestamp(8 bytes) = {} bytes, but found {} bytes. Raw key: {}, Found key: {}",
-                    raw_key.len(),
-                    raw_key.len() + 8,
-                    extra_iter.key().len(),
-                    log_wrappers::Value::key(raw_key),
-                    log_wrappers::Value::value(extra_iter.key())
-                );
-            }
+            validate_extra_key_matches_raw_key(raw_key, extra_iter.key())?;
 
             let um = UserMeta::from_slice(extra_iter.user_meta());
             let record_start_ts = TimeStamp::new(um.start_ts);
@@ -518,7 +525,7 @@ impl CloudReader {
         Ok(None)
     }
 
-    pub fn get_extras(&mut self, key: &Key) -> Vec<(TimeStamp, Write)> {
+    pub fn get_extras(&mut self, key: &Key) -> Result<Vec<(TimeStamp, Write)>> {
         let raw_key = key.to_raw().unwrap();
         let mut writes = vec![];
         let mut extra_iter = self
@@ -529,18 +536,7 @@ impl CloudReader {
             if !extra_iter.key().starts_with(&raw_key) {
                 break;
             }
-            // Protective check: find a key prefixed by raw_key with wrong
-            // length (implies possible interleaving)
-            if extra_iter.key().len() != raw_key.len() + 8 {
-                error!(
-                    "Key prefix violation implies possible interleaving in EXTRA CF! Found key prefixed by raw_key but with wrong length. Expected: raw_key({} bytes) + timestamp(8 bytes) = {} bytes, but found {} bytes. Raw key: {}, Found key: {}",
-                    raw_key.len(),
-                    raw_key.len() + 8,
-                    extra_iter.key().len(),
-                    log_wrappers::Value::key(raw_key.as_slice()),
-                    log_wrappers::Value::value(extra_iter.key())
-                );
-            }
+            validate_extra_key_matches_raw_key(&raw_key, extra_iter.key())?;
 
             let um = UserMeta::from_slice(extra_iter.user_meta());
             let (ts, write_type) = if um.is_rollback() {
@@ -551,7 +547,7 @@ impl CloudReader {
             writes.push((ts.into(), Write::new(write_type, um.start_ts.into(), None)));
             extra_iter.next();
         }
-        writes
+        Ok(writes)
     }
 
     pub fn take_statistics(&mut self) -> tikv_kv::Statistics {
