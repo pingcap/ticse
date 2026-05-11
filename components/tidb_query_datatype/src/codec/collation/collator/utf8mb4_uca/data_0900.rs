@@ -1,4 +1,5 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2024 PingCAP, Inc.
 
 // Created from https://www.unicode.org/Public/UCA/4.0.0/allkeys-4.0.0.txt
 

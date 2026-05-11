@@ -1,4 +1,5 @@
 // Copyright 2019 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2022 PingCAP, Inc.
 
 //! The unified entry for encoding and decoding an evaluable type to / from
 //! datum bytes. Datum bytes consists of 1 byte datum flag and variable bytes

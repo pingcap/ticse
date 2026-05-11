@@ -1,4 +1,5 @@
 // Copyright 2018 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2022 PingCAP, Inc.
 
 //! This module provides an implementation of mpsc channel based on
 //! crossbeam_channel. Comparing to the crossbeam_channel, this implementation

@@ -1,4 +1,5 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2022 PingCAP, Inc.
 
 //! TiKV uses raft under the hook to provide consistency between replicas.
 //! Though technically, `Engine` trait should hide the details of raft, but in

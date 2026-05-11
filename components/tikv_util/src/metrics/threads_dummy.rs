@@ -1,4 +1,5 @@
 // Copyright 2018 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2022 PingCAP, Inc.
 
 //! Currently we does not support collecting CPU usage of threads for systems
 //! other than Linux. PRs are welcome!

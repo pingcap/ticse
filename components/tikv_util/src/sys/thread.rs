@@ -1,4 +1,5 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2022 PingCAP, Inc.
 
 //! This module provides unified APIs for accessing thread/process related
 //! information. Only Linux platform is implemented correctly, for other

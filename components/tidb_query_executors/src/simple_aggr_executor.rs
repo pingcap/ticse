@@ -1,4 +1,5 @@
 // Copyright 2019 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2022 PingCAP, Inc.
 
 //! Simple aggregation is an aggregation that do not have `GROUP BY`s. It is
 //! more even more simpler than stream aggregation.
