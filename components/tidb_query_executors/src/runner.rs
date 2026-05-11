@@ -106,7 +106,7 @@ fn collect_executor_inputs_from_stats(
                         dest.get_tikv_coprocessor_executor_work_total_batch_fast_hash_aggr() + rows,
                     );
                 }
-                _ => {}
+                BatchExecType::Unknown => {}
             }
         }
     }
@@ -467,7 +467,7 @@ pub fn build_executors<S: Storage + 'static, F: KvFormat>(
             }
             ExecType::TypeProjection => {
                 EXECUTOR_COUNT_METRICS.batch_projection.inc();
-                exec_types.push(BatchExecType::Projection);
+                exec_types.push(BatchExecType::Unknown);
 
                 Box::new(
                     BatchProjectionExecutor::new(
@@ -509,7 +509,7 @@ pub fn build_executors<S: Storage + 'static, F: KvFormat>(
                     )
                 } else {
                     EXECUTOR_COUNT_METRICS.batch_slow_hash_aggr.inc();
-                    exec_types.push(BatchExecType::SlowHashAggr);
+                    exec_types.push(BatchExecType::Unknown);
 
                     Box::new(
                         BatchSlowHashAggregationExecutor::new(
@@ -524,7 +524,7 @@ pub fn build_executors<S: Storage + 'static, F: KvFormat>(
             }
             ExecType::TypeStreamAgg => {
                 EXECUTOR_COUNT_METRICS.batch_stream_aggr.inc();
-                exec_types.push(BatchExecType::StreamAggr);
+                exec_types.push(BatchExecType::Unknown);
 
                 Box::new(
                     BatchStreamAggregationExecutor::new(
@@ -619,7 +619,7 @@ pub fn build_executors<S: Storage + 'static, F: KvFormat>(
             }
             ExecType::TypeIndexLookUp => {
                 EXECUTOR_COUNT_METRICS.batch_index_lookup.inc();
-                exec_types.push(BatchExecType::IndexLookUp);
+                exec_types.push(BatchExecType::Unknown);
                 if children.len() != 1 {
                     return Err(other_err!(
                         "IndexLookUp should have one child executor, but got {}",

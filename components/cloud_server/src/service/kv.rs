@@ -2084,8 +2084,8 @@ fn future_copr<E: Engine>(
 }
 
 macro_rules! txn_command_future {
-    ($fn_name: ident, $req_ty: ident, $resp_ty: ident, ($req: ident) {$($prelude: stmt)*}; ($v: ident, $resp: ident, $tracker: ident) $else_branch: block) => {
-        txn_command_future!(inner $fn_name, $req_ty, $resp_ty, ($req) {$($prelude)*}; ($v, $resp, $tracker) {
+    ($fn_name: ident, $req_ty: ident, $resp_ty: ident, $request_type: expr, ($req: ident) {$($prelude: stmt)*}; ($v: ident, $resp: ident, $tracker: ident) $else_branch: block) => {
+        txn_command_future!(inner $fn_name, $req_ty, $resp_ty, $request_type, ($req) {$($prelude)*}; ($v, $resp, $tracker) {
             $else_branch
             GLOBAL_TRACKERS.with_tracker($tracker, |tracker| {
                 tracker.write_scan_detail($resp.mut_exec_details_v2().mut_scan_detail_v2());
@@ -2095,8 +2095,8 @@ macro_rules! txn_command_future {
         });
     };
 
-    ($fn_name: ident, $req_ty: ident, $resp_ty: ident, ($v: ident, $resp: ident, $tracker: ident) $else_branch: block ) => {
-        txn_command_future!(inner $fn_name, $req_ty, $resp_ty, (req) {}; ($v, $resp, $tracker) {
+    ($fn_name: ident, $req_ty: ident, $resp_ty: ident, $request_type: expr, ($v: ident, $resp: ident, $tracker: ident) $else_branch: block ) => {
+        txn_command_future!(inner $fn_name, $req_ty, $resp_ty, $request_type, (req) {}; ($v, $resp, $tracker) {
             $else_branch
             GLOBAL_TRACKERS.with_tracker($tracker, |tracker| {
                 tracker.write_scan_detail($resp.mut_exec_details_v2().mut_scan_detail_v2());
@@ -2106,11 +2106,11 @@ macro_rules! txn_command_future {
         });
     };
 
-    ($fn_name: ident, $req_ty: ident, $resp_ty: ident, ($v: ident, $resp: ident) $else_branch: block ) => {
-        txn_command_future!(inner $fn_name, $req_ty, $resp_ty, (req) {}; ($v, $resp, tracker) { $else_branch });
+    ($fn_name: ident, $req_ty: ident, $resp_ty: ident, $request_type: expr, ($v: ident, $resp: ident) $else_branch: block ) => {
+        txn_command_future!(inner $fn_name, $req_ty, $resp_ty, $request_type, (req) {}; ($v, $resp, tracker) { $else_branch });
     };
 
-    (inner $fn_name: ident, $req_ty: ident, $resp_ty: ident, ($req: ident) {$($prelude: stmt)*}; ($v: ident, $resp: ident, $tracker: ident) $else_branch: block) => {
+    (inner $fn_name: ident, $req_ty: ident, $resp_ty: ident, $request_type: expr, ($req: ident) {$($prelude: stmt)*}; ($v: ident, $resp: ident, $tracker: ident) $else_branch: block) => {
         fn $fn_name<E: Engine, L: LockManager, F: KvFormat>(
             storage: &Storage<E, L, F>,
             $req: $req_ty,
@@ -2120,17 +2120,18 @@ macro_rules! txn_command_future {
             set_tls_trace_ctx(TraceContext::from_proto(ctx.get_trace_id(), ctx.get_trace_control_flags()));
             let $tracker = GLOBAL_TRACKERS.insert(Tracker::new(RequestInfo::new(
                 $req.get_context(),
-                RequestType::Unknown,
+                $request_type,
                 0,
             )));
             set_tls_tracker_token($tracker);
+            let tracker_guard = RequestTrackerGuard::new($tracker);
             let (cb, f) = paired_future_callback();
             let res = storage.sched_txn_command($req.into(), cb);
 
-            Box::pin(async move {
-                defer! {{
-                    GLOBAL_TRACKERS.remove($tracker);
-                }};
+            let future = TrackedFuture::new(async move {
+                let $tracker = tracker_guard.token();
+                let _ = $tracker;
+                let _tracker_guard = tracker_guard;
                 let $v = match res {
                     Err(e) => Err(e),
                     Ok(_) => f.await?,
@@ -2142,19 +2143,21 @@ macro_rules! txn_command_future {
                     $else_branch;
                 }
                 Ok($resp)
-            })
+            });
+            clear_tls_tracker_token();
+            future.boxed()
         }
     };
 }
 
-txn_command_future!(future_prewrite, PrewriteRequest, PrewriteResponse, (v, resp, tracker) {{
+txn_command_future!(future_prewrite, PrewriteRequest, PrewriteResponse, RequestType::KvPrewrite, (v, resp, tracker) {{
     if let Ok(v) = &v {
         resp.set_min_commit_ts(v.min_commit_ts.into_inner());
         resp.set_one_pc_commit_ts(v.one_pc_commit_ts.into_inner());
     }
     resp.set_errors(extract_key_errors(v.map(|v| v.locks)).into());
 }});
-txn_command_future!(future_acquire_pessimistic_lock, PessimisticLockRequest, PessimisticLockResponse, (v, resp, tracker) {
+txn_command_future!(future_acquire_pessimistic_lock, PessimisticLockRequest, PessimisticLockResponse, RequestType::KvPessimisticLock, (v, resp, tracker) {
     match v {
         Ok(Ok(res)) => {
             let (values, not_founds) = res.into_legacy_values_and_not_founds();
@@ -2164,20 +2167,20 @@ txn_command_future!(future_acquire_pessimistic_lock, PessimisticLockRequest, Pes
         Err(e) | Ok(Err(e)) => resp.set_errors(vec![extract_key_error(&e)].into()),
     }
 });
-txn_command_future!(future_pessimistic_rollback, PessimisticRollbackRequest, PessimisticRollbackResponse, (v, resp, tracker) {
+txn_command_future!(future_pessimistic_rollback, PessimisticRollbackRequest, PessimisticRollbackResponse, RequestType::KvPessimisticRollback, (v, resp, tracker) {
     resp.set_errors(extract_key_errors(v).into())
 });
-txn_command_future!(future_batch_rollback, BatchRollbackRequest, BatchRollbackResponse, (v, resp, tracker) {
+txn_command_future!(future_batch_rollback, BatchRollbackRequest, BatchRollbackResponse, RequestType::KvRollback, (v, resp, tracker) {
     if let Err(e) = v {
         resp.set_error(extract_key_error(&e));
     }
 });
-txn_command_future!(future_resolve_lock, ResolveLockRequest, ResolveLockResponse, (v, resp, tracker) {
+txn_command_future!(future_resolve_lock, ResolveLockRequest, ResolveLockResponse, RequestType::KvResolveLock, (v, resp, tracker) {
     if let Err(e) = v {
         resp.set_error(extract_key_error(&e));
     }
 });
-txn_command_future!(future_commit, CommitRequest, CommitResponse, (v, resp, tracker) {
+txn_command_future!(future_commit, CommitRequest, CommitResponse, RequestType::KvCommit, (v, resp, tracker) {
     match v {
         Ok(TxnStatus::Committed { commit_ts }) => {
             resp.set_commit_version(commit_ts.into_inner())
@@ -2186,7 +2189,7 @@ txn_command_future!(future_commit, CommitRequest, CommitResponse, (v, resp, trac
         Err(e) => resp.set_error(extract_key_error(&e)),
     }
 });
-txn_command_future!(future_cleanup, CleanupRequest, CleanupResponse, (v, resp) {
+txn_command_future!(future_cleanup, CleanupRequest, CleanupResponse, RequestType::KvCleanup, (v, resp) {
     if let Err(e) = v {
         if let Some(ts) = extract_committed(&e) {
             resp.set_commit_version(ts.into_inner());
@@ -2195,7 +2198,7 @@ txn_command_future!(future_cleanup, CleanupRequest, CleanupResponse, (v, resp) {
         }
     }
 });
-txn_command_future!(future_txn_heart_beat, TxnHeartBeatRequest, TxnHeartBeatResponse, (v, resp, tracker) {
+txn_command_future!(future_txn_heart_beat, TxnHeartBeatRequest, TxnHeartBeatResponse, RequestType::KvTxnHeartBeat, (v, resp, tracker) {
     match v {
         Ok(txn_status) => {
             if let TxnStatus::Uncommitted { lock, .. } = txn_status {
@@ -2208,6 +2211,7 @@ txn_command_future!(future_txn_heart_beat, TxnHeartBeatRequest, TxnHeartBeatResp
     }
 });
 txn_command_future!(future_check_txn_status, CheckTxnStatusRequest, CheckTxnStatusResponse,
+    RequestType::KvCheckTxnStatus,
     (v, resp, tracker) {
         match v {
             Ok(txn_status) => match txn_status {
@@ -2231,7 +2235,7 @@ txn_command_future!(future_check_txn_status, CheckTxnStatusRequest, CheckTxnStat
             Err(e) => resp.set_error(extract_key_error(&e)),
         }
 });
-txn_command_future!(future_check_secondary_locks, CheckSecondaryLocksRequest, CheckSecondaryLocksResponse, (status, resp, tracker) {
+txn_command_future!(future_check_secondary_locks, CheckSecondaryLocksRequest, CheckSecondaryLocksResponse, RequestType::KvCheckSecondaryLocks, (status, resp, tracker) {
     match status {
         Ok(SecondaryLocksStatus::Locked(locks)) => {
             resp.set_locks(locks.into());
@@ -2243,13 +2247,13 @@ txn_command_future!(future_check_secondary_locks, CheckSecondaryLocksRequest, Ch
         Err(e) => resp.set_error(extract_key_error(&e)),
     }
 });
-txn_command_future!(future_mvcc_get_by_key, MvccGetByKeyRequest, MvccGetByKeyResponse, (v, resp) {
+txn_command_future!(future_mvcc_get_by_key, MvccGetByKeyRequest, MvccGetByKeyResponse, RequestType::Unknown, (v, resp) {
     match v {
         Ok(mvcc) => resp.set_info(mvcc.into_proto()),
         Err(e) => resp.set_error(format!("{}", e)),
     }
 });
-txn_command_future!(future_mvcc_get_by_start_ts, MvccGetByStartTsRequest, MvccGetByStartTsResponse, (v, resp) {
+txn_command_future!(future_mvcc_get_by_start_ts, MvccGetByStartTsRequest, MvccGetByStartTsResponse, RequestType::Unknown, (v, resp) {
     match v {
         Ok(Some((k, vv))) => {
             resp.set_key(k.into_raw().unwrap());

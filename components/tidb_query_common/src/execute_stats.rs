@@ -2,8 +2,9 @@
 
 use derive_more::{Add, AddAssign};
 
-/// Executor type for RUV2 billing, distinguishing actual batch executor
-/// variants.
+/// Executor type for RUV2 billing.
+///
+/// Keep this aligned with fields available in `kvrpcpb::ExecutorInputs`.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub enum BatchExecType {
     #[default]
@@ -15,11 +16,6 @@ pub enum BatchExecType {
     Limit,
     SimpleAggr,
     FastHashAggr,
-    SlowHashAggr,
-    StreamAggr,
-    Projection,
-    IndexLookUp,
-    PartitionTopN,
 }
 
 /// Execution summaries to support `EXPLAIN ANALYZE` statements. We don't use
