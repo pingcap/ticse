@@ -46,16 +46,12 @@ pub type Result<T> = std::result::Result<T, Error>;
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
 pub struct IaGcConfig {
-    /// The lifetime of live local table meta files.
-    ///
-    /// Access paths refresh the local file mtime at a throttled interval. If a
-    /// live table meta is removed after this lifetime, later access can reload
-    /// it from DFS.
-    #[serde(alias = "meta-lifetime")]
-    pub live_meta_lifetime: ReadableDuration,
     /// The lifetime of not-live local table meta files.
     ///
-    /// This is set by rfstore from `local_file_gc_timeout`.
+    /// This is set by rfstore from `local_file_gc_timeout`. `meta-lifetime` is
+    /// kept as an alias so existing cloud-worker configs continue to control
+    /// the files that worker-side IA GC treats as not live.
+    #[serde(alias = "meta-lifetime")]
     pub not_live_meta_lifetime: ReadableDuration,
     pub segment_interval: ReadableDuration,
     pub tmp_lifetime: ReadableDuration,
@@ -64,7 +60,6 @@ pub struct IaGcConfig {
 impl Default for IaGcConfig {
     fn default() -> Self {
         Self {
-            live_meta_lifetime: ReadableDuration::days(1),
             not_live_meta_lifetime: ReadableDuration::minutes(30),
             segment_interval: ReadableDuration::days(1),
             tmp_lifetime: ReadableDuration::minutes(1),
@@ -76,7 +71,6 @@ impl Default for IaGcConfig {
 impl IaGcConfig {
     pub fn new_for_test() -> Self {
         Self {
-            live_meta_lifetime: ReadableDuration::secs(30),
             not_live_meta_lifetime: ReadableDuration::secs(30),
             segment_interval: ReadableDuration::secs(0), // Run on every `interval`.
             tmp_lifetime: ReadableDuration::secs(10),

@@ -50,3 +50,23 @@ impl LocalGcRunner {
         info!("worker gc runner stopped");
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn meta_lifetime_alias_controls_worker_not_live_meta_lifetime() {
+        let config: LocalGcConfig = toml::from_str(
+            r#"
+interval = "1h"
+
+[ia]
+meta-lifetime = "2h"
+"#,
+        )
+        .unwrap();
+
+        assert_eq!(config.ia.not_live_meta_lifetime, ReadableDuration::hours(2));
+    }
+}

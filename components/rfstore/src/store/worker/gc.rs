@@ -759,23 +759,18 @@ mod tests {
         let timeout = Duration::from_secs(123);
         let config = ia_gc_config_for_timeout(timeout);
         assert_eq!(config.not_live_meta_lifetime.0, timeout);
-        assert_eq!(
-            config.live_meta_lifetime,
-            IaGcConfig::default().live_meta_lifetime
-        );
     }
 
     #[test]
-    fn ia_gc_timeout_update_preserves_existing_live_meta_lifetime() {
-        let mut config = IaGcConfig {
-            live_meta_lifetime: ReadableDuration::secs(321),
-            ..IaGcConfig::new_for_test()
-        };
+    fn ia_gc_config_for_short_timeout_preserves_test_intervals() {
+        let timeout = Duration::from_secs(12);
+        let config = ia_gc_config_for_timeout(timeout);
 
-        config.not_live_meta_lifetime = ReadableDuration::secs(654);
-        config.not_live_meta_lifetime = ReadableDuration(Duration::from_secs(123));
-
-        assert_eq!(config.not_live_meta_lifetime.0, Duration::from_secs(123));
-        assert_eq!(config.live_meta_lifetime.0, Duration::from_secs(321));
+        assert_eq!(config.not_live_meta_lifetime.0, timeout);
+        assert_eq!(
+            config.segment_interval,
+            IaGcConfig::new_for_test().segment_interval
+        );
+        assert_eq!(config.tmp_lifetime, IaGcConfig::new_for_test().tmp_lifetime);
     }
 }

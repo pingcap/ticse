@@ -478,7 +478,7 @@ fn test_local_gc() {
         }
 
         // Not-live metas are GCed using the not-live lifetime, while live metas
-        // are still protected by the live lifetime.
+        // stay protected.
         {
             let config = IaGcConfig {
                 not_live_meta_lifetime: ReadableDuration::ZERO,
@@ -489,10 +489,11 @@ fn test_local_gc() {
             assert!(meta_file_path_1.exists());
         }
 
-        // Live metas stay protected even if the live lifetime is zero.
+        // Live metas stay protected even if not-live metas are immediately
+        // eligible for GC.
         {
             let config = IaGcConfig {
-                live_meta_lifetime: ReadableDuration::ZERO,
+                not_live_meta_lifetime: ReadableDuration::ZERO,
                 ..Default::default()
             };
             let mut gc_runner = IaGcRunner::new(config, mgr.clone(), Arc::new(meta_paths.clone()));
