@@ -15,15 +15,17 @@ use kvenginepb::PackedBackup;
 use native_br::snapshot_reader::{
     SnapshotKvScanner, new_default_snapshot_read_ctx, new_default_snapshot_txn_chunk_manager,
 };
-use schema::{KvScanner, load_schema, schema::DbInfo};
+use schema::{
+    KvScanner, load_schema,
+    schema::{DbInfo, TableInfo},
+};
 use txn_types::TimeStamp;
 
 use crate::{
-    ErrorKind, ExportColumns, ExportTableTarget, IcebergColumnBatch, IcebergDataFileFacts,
-    IcebergMetadataFileFacts, IcebergParquetBytes, PackedExportDataFileTiming,
-    PackedExportProgressObserver, PackedExportPublishReport, ResolvedExportTable, Result,
-    ResultContext,
-    export::{ExportTableResolver, TableRowKeyRange},
+    ErrorKind, ExportColumns, IcebergColumnBatch, IcebergDataFileFacts, IcebergMetadataFileFacts,
+    IcebergParquetBytes, PackedExportDataFileTiming, PackedExportProgressObserver,
+    PackedExportPublishReport, ResolvedExportTable, Result, ResultContext,
+    export::TableRowKeyRange,
     metadata::{INITIAL_DATA_FILE_ROW_LIMIT, InitialDataFileConcurrencyLimits, ObjectLocation},
 };
 /// The export-facing offline snapshot context built directly from one packed
@@ -317,13 +319,31 @@ impl PackedExportContext {
         }
     }
 
-    /// Resolve caller-selected `database.table` names inside this packed
-    /// snapshot.
-    pub async fn load_resolved_export_tables(
+    /// Resolve tables in this packed snapshot for which `filter` returns true.
+    ///
+    /// The filter receives each loaded TiDB database and table in schema order.
+    pub async fn load_resolved_export_tables<F>(
         &mut self,
-        targets: &[ExportTableTarget],
-    ) -> Result<Vec<ResolvedExportTable>> {
-        self.load_schema().await?.resolve_export_tables(targets)
+        filter: F,
+    ) -> Result<Vec<ResolvedExportTable>>
+    where
+        F: FnMut(&DbInfo, &TableInfo) -> bool,
+    {
+        let mut filter = filter;
+        let dbs = self.load_schema().await?;
+        let mut resolved = Vec::new();
+        for database in &dbs {
+            for table_info in &database.tables {
+                if filter(database, table_info) {
+                    resolved.push(ResolvedExportTable {
+                        database_id: database.id,
+                        database_name: database.name.o.clone(),
+                        table_info: table_info.clone(),
+                    });
+                }
+            }
+        }
+        Ok(resolved)
     }
 
     /// Load all TiDB schema metadata visible in this packed snapshot.

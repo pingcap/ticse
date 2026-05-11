@@ -26,10 +26,7 @@ use kvengine::{
     txn_chunk_manager::{TxnChunkManager, TxnChunkManagerConfig, with_pool_size},
 };
 use kvenginepb::{ChangeSet, PackedBackup};
-use schema::{
-    KvScanner,
-    schema::{CiStr, ColumnInfo, DbInfo, FieldType, IndexColumn, IndexInfo, TableInfo},
-};
+use schema::schema::{CiStr, ColumnInfo, DbInfo, FieldType, IndexColumn, IndexInfo, TableInfo};
 use tidb_query_datatype::{
     FieldTypeFlag, FieldTypeTp,
     codec::{
@@ -46,8 +43,8 @@ use tikv_util::{
 use txn_types::TimeStamp;
 
 use crate::{
-    ExportColumn, ExportColumns, ExportTableTarget, IcebergColumn, IcebergColumnBatch,
-    IcebergMetadataFileFacts, PackedExportContext, ResolvedExportTable,
+    ExportColumn, ExportColumns, IcebergColumn, IcebergColumnBatch, IcebergMetadataFileFacts,
+    PackedExportContext, ResolvedExportTable,
     metadata::{IcebergSnapshotManifestFacts, ObjectLocation},
     snapshot_reader::{SnapshotKvScanner, new_default_snapshot_read_ctx},
 };
@@ -202,10 +199,6 @@ pub(crate) fn test_named_table(id: i64, name: &str, columns: Vec<ColumnInfo>) ->
     }
 }
 
-pub(crate) struct MockKvScanner {
-    pub(crate) pairs: Vec<(Vec<u8>, Vec<u8>)>,
-}
-
 pub(crate) struct MockObjectDfs {
     runtime: tokio::runtime::Runtime,
     storage_name: String,
@@ -308,23 +301,6 @@ impl Dfs for MockObjectDfs {
     }
 }
 
-#[async_trait]
-impl KvScanner for MockKvScanner {
-    async fn scan(
-        &self,
-        start: &[u8],
-        end: &[u8],
-        _start_ts: TimeStamp,
-    ) -> std::result::Result<Vec<(Vec<u8>, Vec<u8>)>, String> {
-        Ok(self
-            .pairs
-            .iter()
-            .filter(|(key, _)| key.as_slice() >= start && key.as_slice() < end)
-            .cloned()
-            .collect())
-    }
-}
-
 pub(crate) struct SnapshotOrdersFixture {
     pub(crate) ctx: PackedExportContext,
     pub(crate) object_dfs: Arc<MockObjectDfs>,
@@ -388,10 +364,9 @@ impl SnapshotOrdersFixture {
     }
 
     pub(crate) fn resolve_orders(&mut self) -> ResolvedExportTable {
-        block_on(
-            self.ctx
-                .load_resolved_export_tables(&[ExportTableTarget::new("analytics", "orders")]),
-        )
+        block_on(self.ctx.load_resolved_export_tables(|db, table| {
+            db.name.l == "analytics" && table.name.l == "orders"
+        }))
         .unwrap()
         .remove(0)
     }

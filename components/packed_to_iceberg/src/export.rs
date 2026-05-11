@@ -4,9 +4,8 @@
 use std::time::Instant;
 
 use api_version::{ApiV2, KvFormat};
-use collections::HashSet;
 use iceberg::spec::NestedField as IcebergSpecNestedField;
-use schema::schema::{ColumnInfo, DbInfo, TableInfo};
+use schema::schema::{ColumnInfo, TableInfo};
 use tidb_query_datatype::codec::{Datum, table::encode_row_key_prefix};
 
 #[cfg(test)]
@@ -16,26 +15,6 @@ use crate::{
     row_schema::{ExportRowDecoder, ExportRowSchema},
     type_codec::TypeCodec,
 };
-
-/// A user-facing `database.table` selector for export.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ExportTableTarget {
-    pub database: String,
-    pub table: String,
-}
-
-impl ExportTableTarget {
-    pub fn new(database: impl Into<String>, table: impl Into<String>) -> Self {
-        Self {
-            database: database.into(),
-            table: table.into(),
-        }
-    }
-
-    pub(crate) fn normalized(&self) -> (String, String) {
-        (self.database.to_lowercase(), self.table.to_lowercase())
-    }
-}
 
 /// A resolved export target with the concrete TiDB table metadata.
 #[derive(Clone, Debug)]
@@ -337,105 +316,19 @@ impl TableRowKeyRange {
     }
 }
 
-pub(crate) trait ExportTableResolver {
-    fn resolve_export_tables(
-        &self,
-        targets: &[ExportTableTarget],
-    ) -> Result<Vec<ResolvedExportTable>>;
-}
-
-impl ExportTableResolver for [DbInfo] {
-    fn resolve_export_tables(
-        &self,
-        targets: &[ExportTableTarget],
-    ) -> Result<Vec<ResolvedExportTable>> {
-        let mut seen_targets = HashSet::default();
-        let mut resolved = Vec::with_capacity(targets.len());
-        for target in targets {
-            let normalized = target.normalized();
-            if !seen_targets.insert(normalized.clone()) {
-                return Err(ErrorKind::DuplicateTarget {
-                    database: target.database.clone(),
-                    table: target.table.clone(),
-                }
-                .into());
-            }
-
-            let database = self
-                .iter()
-                .find(|db| db.name.l == normalized.0)
-                .ok_or_else(|| ErrorKind::NotFound {
-                    entity: "database",
-                    name: target.database.clone(),
-                })?;
-            let table_info = database
-                .tables
-                .iter()
-                .find(|table| table.name.l == normalized.1)
-                .ok_or_else(|| ErrorKind::NotFound {
-                    entity: "table",
-                    name: format!("{}.{}", target.database, target.table),
-                })?;
-            resolved.push(ResolvedExportTable {
-                database_id: database.id,
-                database_name: database.name.o.clone(),
-                table_info: table_info.clone(),
-            });
-        }
-        Ok(resolved)
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
     use ::parquet::{
         basic::{LogicalType as ParquetLogicalType, TimeUnit as ParquetTimeUnit},
         file::reader::{FileReader, SerializedFileReader},
         record::RowAccessor,
     };
-    use api_version::ApiV2;
     use chrono::NaiveDateTime;
     use iceberg::spec::{PrimitiveType as IcebergSpecPrimitiveType, Type as IcebergSpecType};
-    use schema::load_schema;
     use tidb_query_datatype::{FieldTypeFlag, FieldTypeTp, codec::Datum, expr::EvalContext};
-    use txn_types::TimeStamp;
 
     use super::*;
     use crate::test_util::*;
-
-    #[test]
-    fn load_resolved_export_tables_from_tidb_meta() {
-        let keyspace_id = 42;
-        let dbs = vec![test_db(
-            7,
-            "Analytics",
-            vec![test_named_table(
-                19,
-                "Orders",
-                vec![test_column(1, 0, "id", FieldTypeTp::LongLong, 0)],
-            )],
-        )];
-        let loaded = block_on(load_schema(
-            Arc::new(MockKvScanner {
-                pairs: schema_pairs(keyspace_id, &dbs),
-            }),
-            &ApiV2::get_keyspace_prefix_by_id(keyspace_id),
-            TimeStamp::new(123),
-        ))
-        .unwrap();
-        let resolved = loaded
-            .as_slice()
-            .resolve_export_tables(&[ExportTableTarget::new("analytics", "orders")])
-            .unwrap();
-
-        assert_eq!(resolved.len(), 1);
-        assert_eq!(resolved[0].database_id, 7);
-        assert_eq!(resolved[0].database_name, "Analytics");
-        assert_eq!(resolved[0].table_info.id, 19);
-        assert_eq!(resolved[0].table_info.name.o, "Orders");
-    }
 
     #[test]
     fn resolved_table_object_key_under_appends_normalized_names() {
@@ -637,24 +530,5 @@ mod tests {
             err.to_string(),
             "row columns [\"name\", \"id\"] do not match resolved table columns [\"id\", \"name\"]"
         );
-    }
-
-    #[test]
-    fn resolve_export_tables_rejects_missing_table() {
-        let loaded = vec![test_db(
-            7,
-            "Analytics",
-            vec![test_named_table(
-                19,
-                "Orders",
-                vec![test_column(1, 0, "id", FieldTypeTp::LongLong, 0)],
-            )],
-        )];
-        let err = loaded
-            .as_slice()
-            .resolve_export_tables(&[ExportTableTarget::new("analytics", "payments")])
-            .unwrap_err();
-
-        assert_eq!(err.to_string(), "table analytics.payments not found");
     }
 }

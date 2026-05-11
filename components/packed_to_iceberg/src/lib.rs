@@ -23,8 +23,7 @@ pub use error::{
     Result, ResultContext, TidbDatumType,
 };
 pub use export::{
-    ExportColumn, ExportColumns, ExportTableTarget, IcebergColumn, IcebergColumnBatch,
-    ResolvedExportTable,
+    ExportColumn, ExportColumns, IcebergColumn, IcebergColumnBatch, ResolvedExportTable,
 };
 pub use metadata::{
     IcebergMetadataFileFacts, IcebergSnapshotManifestFacts, IcebergTableMetadataExt,

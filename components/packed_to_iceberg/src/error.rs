@@ -197,10 +197,6 @@ pub enum ErrorKind {
         metric: &'static str,
         location: String,
     },
-    #[error("{entity} {name} not found")]
-    NotFound { entity: &'static str, name: String },
-    #[error("duplicate export target {database}.{table}")]
-    DuplicateTarget { database: String, table: String },
     #[error("{0}")]
     Keyspace(#[from] EngineError),
     #[error("{0}")]

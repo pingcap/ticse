@@ -171,21 +171,21 @@ fn expected_tpcc_business_table_names() -> std::collections::BTreeSet<String> {
     .collect()
 }
 
-fn real_tpcc_business_table_targets(dbs: &[DbInfo]) -> Vec<ExportTableTarget> {
+fn real_tpcc_business_table_names(dbs: &[DbInfo]) -> Vec<(String, String)> {
     let mut targets = dbs
         .iter()
         .flat_map(|db| {
             db.tables
                 .iter()
                 .filter(|table| is_tpcc_business_table_name(&table.name.o))
-                .map(move |table| ExportTableTarget::new(db.name.o.clone(), table.name.o.clone()))
+                .map(move |table| (db.name.o.clone(), table.name.o.clone()))
         })
         .collect::<Vec<_>>();
-    targets.sort_by_key(|target| {
+    targets.sort_by_key(|(database_name, table_name)| {
         (
-            tpcc_scaleout_priority(&target.table),
-            target.database.clone(),
-            target.table.clone(),
+            tpcc_scaleout_priority(table_name),
+            database_name.clone(),
+            table_name.clone(),
         )
     });
     targets
@@ -274,13 +274,20 @@ fn resolve_real_tpcc_business_table(
     dbs: &[DbInfo],
     table_name: &str,
 ) -> ResolvedExportTable {
-    let target = real_tpcc_business_table_targets(dbs)
+    let (database_name, table_name) = real_tpcc_business_table_names(dbs)
         .into_iter()
-        .find(|target| target.table.eq_ignore_ascii_case(table_name))
+        .find(|(_, target_table)| target_table.eq_ignore_ascii_case(table_name))
         .unwrap_or_else(|| panic!("real TPCC300 backup should expose test.{table_name}"));
-    block_on(ctx.load_resolved_export_tables(&[target]))
-        .unwrap()
-        .remove(0)
+    block_on(ctx.load_resolved_export_tables({
+        let database_name = database_name.to_lowercase();
+        let table_name = table_name.to_lowercase();
+        move |db, table| {
+            db.name.l.as_str() == database_name.as_str()
+                && table.name.l.as_str() == table_name.as_str()
+        }
+    }))
+    .unwrap()
+    .remove(0)
 }
 
 fn playground_published_manifest_stats(
@@ -1064,13 +1071,14 @@ impl RealPackedIcebergFixture {
                 })
             })
             .unwrap();
-        block_on(
-            self.ctx
-                .load_resolved_export_tables(&[ExportTableTarget::new(
-                    database_name.clone(),
-                    table_name.clone(),
-                )]),
-        )
+        block_on(self.ctx.load_resolved_export_tables({
+            let database_name = database_name.to_lowercase();
+            let table_name = table_name.to_lowercase();
+            move |db, table| {
+                db.name.l.as_str() == database_name.as_str()
+                    && table.name.l.as_str() == table_name.as_str()
+            }
+        }))
         .unwrap()
         .remove(0)
     }
@@ -1152,12 +1160,16 @@ fn real_non_empty_iceberg_export(
     });
     let mut empty_targets = Vec::new();
     for (database_name, table_name) in targets {
-        let resolved = block_on(ctx.load_resolved_export_tables(&[ExportTableTarget::new(
-            database_name.clone(),
-            table_name.clone(),
-        )]))
-        .unwrap();
-        let table = resolved.into_iter().next().unwrap();
+        let table = block_on(ctx.load_resolved_export_tables({
+            let database_name = database_name.to_lowercase();
+            let table_name = table_name.to_lowercase();
+            move |db, table| {
+                db.name.l.as_str() == database_name.as_str()
+                    && table.name.l.as_str() == table_name.as_str()
+            }
+        }))
+        .unwrap()
+        .remove(0);
         let batch = block_on(ctx.build_iceberg_table_batch(&table)).unwrap();
         if batch.row_count() > 0 {
             return (table, batch);
@@ -1225,12 +1237,16 @@ fn real_non_empty_shard_batched_iceberg_export(
     });
     let mut rejected = Vec::new();
     for (database_name, table_name, shard_count) in targets {
-        let resolved = block_on(ctx.load_resolved_export_tables(&[ExportTableTarget::new(
-            database_name.clone(),
-            table_name.clone(),
-        )]))
-        .unwrap();
-        let table = resolved.into_iter().next().unwrap();
+        let table = block_on(ctx.load_resolved_export_tables({
+            let database_name = database_name.to_lowercase();
+            let table_name = table_name.to_lowercase();
+            move |db, table| {
+                db.name.l.as_str() == database_name.as_str()
+                    && table.name.l.as_str() == table_name.as_str()
+            }
+        }))
+        .unwrap()
+        .remove(0);
         let batches = block_on(ctx.build_iceberg_table_batches_by_shard(&table)).unwrap();
         let row_count: usize = batches.iter().map(IcebergColumnBatch::row_count).sum();
         if batches.len() > 1 && row_count > 0 {
@@ -1256,10 +1272,14 @@ fn playground_load_resolved_export_tables_from_real_packed_export_context() {
     let dbs = block_on(ctx.load_schema()).unwrap();
     let db = dbs.iter().find(|db| !db.tables.is_empty()).unwrap();
     let table = &db.tables[0];
-    let resolved = block_on(ctx.load_resolved_export_tables(&[ExportTableTarget::new(
-        db.name.o.clone(),
-        table.name.o.clone(),
-    )]))
+    let resolved = block_on(ctx.load_resolved_export_tables({
+        let database_name = db.name.l.clone();
+        let table_name = table.name.l.clone();
+        move |db, table| {
+            db.name.l.as_str() == database_name.as_str()
+                && table.name.l.as_str() == table_name.as_str()
+        }
+    }))
     .unwrap();
 
     assert_eq!(resolved.len(), 1);
@@ -1287,16 +1307,20 @@ fn playground_scan_export_table_columns_from_real_packed_export_context() {
                 .find_map(|db| db.tables.first().map(|table| (&db.name.o, &table.name.o)))
         })
         .unwrap();
-    let resolved = block_on(ctx.load_resolved_export_tables(&[ExportTableTarget::new(
-        database_name.clone(),
-        table_name.clone(),
-    )]))
-    .unwrap();
-    let columns = block_on(ctx.scan_table_columns(&resolved[0])).unwrap();
+    let table = block_on(ctx.load_resolved_export_tables({
+        let database_name = database_name.to_lowercase();
+        let table_name = table_name.to_lowercase();
+        move |db, table| {
+            db.name.l.as_str() == database_name.as_str()
+                && table.name.l.as_str() == table_name.as_str()
+        }
+    }))
+    .unwrap()
+    .remove(0);
+    let columns = block_on(ctx.scan_table_columns(&table)).unwrap();
 
-    assert_eq!(resolved.len(), 1);
-    assert_eq!(resolved[0].database_name, *database_name);
-    assert_eq!(resolved[0].table_info.name.o, *table_name);
+    assert_eq!(table.database_name, *database_name);
+    assert_eq!(table.table_info.name.o, *table_name);
     assert!(!columns.columns.is_empty());
 }
 
@@ -1325,14 +1349,18 @@ fn playground_build_iceberg_table_batch_from_real_packed_export_context() {
             })
         })
         .unwrap();
-    let resolved = block_on(ctx.load_resolved_export_tables(&[ExportTableTarget::new(
-        database_name.clone(),
-        table_name.clone(),
-    )]))
-    .unwrap();
-    let batch = block_on(ctx.build_iceberg_table_batch(&resolved[0])).unwrap();
+    let table = block_on(ctx.load_resolved_export_tables({
+        let database_name = database_name.to_lowercase();
+        let table_name = table_name.to_lowercase();
+        move |db, table| {
+            db.name.l.as_str() == database_name.as_str()
+                && table.name.l.as_str() == table_name.as_str()
+        }
+    }))
+    .unwrap()
+    .remove(0);
+    let batch = block_on(ctx.build_iceberg_table_batch(&table)).unwrap();
 
-    assert_eq!(resolved.len(), 1);
     assert_eq!(batch.database_name, *database_name);
     assert_eq!(batch.table_name, *table_name);
     assert!(!batch.columns.is_empty());
@@ -1412,11 +1440,15 @@ fn playground_duckdb_reads_orders_datetime_export_from_real_packed_backup() {
                 .map(|_| db.name.o.clone())
         })
         .expect("real packed backup should expose an orders table");
-    let resolved = block_on(
-        ctx.load_resolved_export_tables(&[ExportTableTarget::new(database_name, "orders")]),
-    )
-    .unwrap();
-    let batch = block_on(ctx.build_iceberg_table_batch(&resolved[0])).unwrap();
+    let table = block_on(ctx.load_resolved_export_tables({
+        let database_name = database_name.to_lowercase();
+        move |db, table| {
+            db.name.l.as_str() == database_name.as_str() && table.name.l.as_str() == "orders"
+        }
+    }))
+    .unwrap()
+    .remove(0);
+    let batch = block_on(ctx.build_iceberg_table_batch(&table)).unwrap();
     let datetime_field = batch
         .columns
         .iter()
@@ -1426,7 +1458,7 @@ fn playground_duckdb_reads_orders_datetime_export_from_real_packed_backup() {
     let warehouse_root = format!("tmp/packed-to-iceberg-datetime/{}", packed.keyspace_id);
     let facts = dfs
         .get_runtime()
-        .block_on(ctx.publish_initial_table_under(&resolved[0], &warehouse_root))
+        .block_on(ctx.publish_initial_table_under(&table, &warehouse_root))
         .unwrap();
 
     assert_eq!(
@@ -1465,12 +1497,17 @@ fn playground_encode_iceberg_table_batch_as_parquet_bytes_from_real_packed_expor
             })
         })
         .unwrap();
-    let resolved = block_on(ctx.load_resolved_export_tables(&[ExportTableTarget::new(
-        database_name.clone(),
-        table_name.clone(),
-    )]))
-    .unwrap();
-    let batch = block_on(ctx.build_iceberg_table_batch(&resolved[0])).unwrap();
+    let table = block_on(ctx.load_resolved_export_tables({
+        let database_name = database_name.to_lowercase();
+        let table_name = table_name.to_lowercase();
+        move |db, table| {
+            db.name.l.as_str() == database_name.as_str()
+                && table.name.l.as_str() == table_name.as_str()
+        }
+    }))
+    .unwrap()
+    .remove(0);
+    let batch = block_on(ctx.build_iceberg_table_batch(&table)).unwrap();
     let fresh = batch.with_fresh_field_ids().unwrap();
     let parquet = fresh.encode_parquet_bytes().unwrap();
     let reader = SerializedFileReader::new(parquet.bytes.clone()).unwrap();
@@ -1489,7 +1526,6 @@ fn playground_encode_iceberg_table_batch_as_parquet_bytes_from_real_packed_expor
     .unwrap()
     .metadata;
 
-    assert_eq!(resolved.len(), 1);
     assert_eq!(fresh.database_name, *database_name);
     assert_eq!(fresh.table_name, *table_name);
     assert_eq!(
@@ -1540,16 +1576,21 @@ fn playground_write_iceberg_parquet_bytes_to_object_key_from_real_packed_backup(
             })
         })
         .unwrap();
-    let resolved = block_on(ctx.load_resolved_export_tables(&[ExportTableTarget::new(
-        database_name.clone(),
-        table_name.clone(),
-    )]))
-    .unwrap();
-    let batch = block_on(ctx.build_iceberg_table_batch(&resolved[0])).unwrap();
+    let table = block_on(ctx.load_resolved_export_tables({
+        let database_name = database_name.to_lowercase();
+        let table_name = table_name.to_lowercase();
+        move |db, table| {
+            db.name.l.as_str() == database_name.as_str()
+                && table.name.l.as_str() == table_name.as_str()
+        }
+    }))
+    .unwrap()
+    .remove(0);
+    let batch = block_on(ctx.build_iceberg_table_batch(&table)).unwrap();
     let parquet = batch.encode_parquet_bytes().unwrap();
     let object_key = format!(
         "tmp/packed-to-iceberg/{}/{}/{}.parquet",
-        packed.keyspace_id, resolved[0].database_id, resolved[0].table_info.id,
+        packed.keyspace_id, table.database_id, table.table_info.id,
     );
     let facts = dfs
         .get_runtime()
@@ -1599,16 +1640,21 @@ fn playground_describe_iceberg_data_file_for_s3_dfs_from_real_packed_backup() {
             })
         })
         .unwrap();
-    let resolved = block_on(ctx.load_resolved_export_tables(&[ExportTableTarget::new(
-        database_name.clone(),
-        table_name.clone(),
-    )]))
-    .unwrap();
-    let batch = block_on(ctx.build_iceberg_table_batch(&resolved[0])).unwrap();
+    let table = block_on(ctx.load_resolved_export_tables({
+        let database_name = database_name.to_lowercase();
+        let table_name = table_name.to_lowercase();
+        move |db, table| {
+            db.name.l.as_str() == database_name.as_str()
+                && table.name.l.as_str() == table_name.as_str()
+        }
+    }))
+    .unwrap()
+    .remove(0);
+    let batch = block_on(ctx.build_iceberg_table_batch(&table)).unwrap();
     let parquet = batch.encode_parquet_bytes().unwrap();
     let object_key = format!(
         "tmp/packed-to-iceberg/{}/{}/{}.parquet",
-        packed.keyspace_id, resolved[0].database_id, resolved[0].table_info.id,
+        packed.keyspace_id, table.database_id, table.table_info.id,
     );
     let facts = dfs
         .get_runtime()
@@ -1670,12 +1716,17 @@ fn playground_build_initial_iceberg_table_metadata_artifact_from_real_packed_exp
             })
         })
         .unwrap();
-    let resolved = block_on(ctx.load_resolved_export_tables(&[ExportTableTarget::new(
-        database_name.clone(),
-        table_name.clone(),
-    )]))
-    .unwrap();
-    let batch = block_on(ctx.build_iceberg_table_batch(&resolved[0])).unwrap();
+    let table = block_on(ctx.load_resolved_export_tables({
+        let database_name = database_name.to_lowercase();
+        let table_name = table_name.to_lowercase();
+        move |db, table| {
+            db.name.l.as_str() == database_name.as_str()
+                && table.name.l.as_str() == table_name.as_str()
+        }
+    }))
+    .unwrap()
+    .remove(0);
+    let batch = block_on(ctx.build_iceberg_table_batch(&table)).unwrap();
     let fresh = batch.with_fresh_field_ids().unwrap();
     let metadata = batch
         .build_initial_table_metadata(format!(
@@ -1733,17 +1784,22 @@ fn playground_write_initial_append_snapshot_metadata_for_s3_dfs_from_real_packed
             })
         })
         .unwrap();
-    let resolved = block_on(ctx.load_resolved_export_tables(&[ExportTableTarget::new(
-        database_name.clone(),
-        table_name.clone(),
-    )]))
-    .unwrap();
-    let batch = block_on(ctx.build_iceberg_table_batch(&resolved[0])).unwrap();
+    let table = block_on(ctx.load_resolved_export_tables({
+        let database_name = database_name.to_lowercase();
+        let table_name = table_name.to_lowercase();
+        move |db, table| {
+            db.name.l.as_str() == database_name.as_str()
+                && table.name.l.as_str() == table_name.as_str()
+        }
+    }))
+    .unwrap()
+    .remove(0);
+    let batch = block_on(ctx.build_iceberg_table_batch(&table)).unwrap();
     let fresh = batch.with_fresh_field_ids().unwrap();
     let parquet = fresh.encode_parquet_bytes().unwrap();
     let table_object_key = format!(
         "tmp/packed-to-iceberg/{}/{}/{}",
-        packed.keyspace_id, resolved[0].database_id, resolved[0].table_info.id,
+        packed.keyspace_id, table.database_id, table.table_info.id,
     );
     let parquet_object_key = format!("{table_object_key}/data/00000-{}.parquet", Uuid::new_v4());
     let parquet_facts = dfs
@@ -1823,15 +1879,20 @@ fn playground_write_initial_iceberg_table_metadata_for_s3_dfs_from_real_packed_b
             })
         })
         .unwrap();
-    let resolved = block_on(ctx.load_resolved_export_tables(&[ExportTableTarget::new(
-        database_name.clone(),
-        table_name.clone(),
-    )]))
-    .unwrap();
-    let batch = block_on(ctx.build_iceberg_table_batch(&resolved[0])).unwrap();
+    let table = block_on(ctx.load_resolved_export_tables({
+        let database_name = database_name.to_lowercase();
+        let table_name = table_name.to_lowercase();
+        move |db, table| {
+            db.name.l.as_str() == database_name.as_str()
+                && table.name.l.as_str() == table_name.as_str()
+        }
+    }))
+    .unwrap()
+    .remove(0);
+    let batch = block_on(ctx.build_iceberg_table_batch(&table)).unwrap();
     let table_object_key = format!(
         "tmp/packed-to-iceberg/{}/{}/{}",
-        packed.keyspace_id, resolved[0].database_id, resolved[0].table_info.id,
+        packed.keyspace_id, table.database_id, table.table_info.id,
     );
     let metadata = batch
         .build_initial_table_metadata(format!(
@@ -2141,10 +2202,10 @@ fn Playground_export_real_tpcc300_all_business_tables_to_parquet_with_budget_rep
     let mut ctx =
         PackedExportContext::from_packed_backup(&packed, dfs.clone(), MasterKey::new(&[7u8; 32]));
     let dbs = block_on(ctx.load_schema()).unwrap();
-    let targets = real_tpcc_business_table_targets(&dbs);
+    let targets = real_tpcc_business_table_names(&dbs);
     let found_names = targets
         .iter()
-        .map(|target| target.table.to_ascii_lowercase())
+        .map(|(_, table_name)| table_name.to_ascii_lowercase())
         .collect::<std::collections::BTreeSet<_>>();
     let warehouse_root = format!(
         "tmp/packed-to-iceberg-playground/all-tpcc/{}/{}",
@@ -2159,10 +2220,17 @@ fn Playground_export_real_tpcc300_all_business_tables_to_parquet_with_budget_rep
     let started = Instant::now();
     let target_count = targets.len();
     let mut reports = Vec::with_capacity(target_count);
-    for (target_idx, target) in targets.into_iter().enumerate() {
-        let table = block_on(ctx.load_resolved_export_tables(&[target]))
-            .unwrap()
-            .remove(0);
+    for (target_idx, (database_name, table_name)) in targets.into_iter().enumerate() {
+        let table = block_on(ctx.load_resolved_export_tables({
+            let database_name = database_name.to_lowercase();
+            let table_name = table_name.to_lowercase();
+            move |db, table| {
+                db.name.l.as_str() == database_name.as_str()
+                    && table.name.l.as_str() == table_name.as_str()
+            }
+        }))
+        .unwrap()
+        .remove(0);
         let report = publish_playground_tpcc_table(dfs.as_ref(), &mut ctx, &table, &warehouse_root);
         print_playground_tpcc_table_report(&report);
         reports.push(report);
