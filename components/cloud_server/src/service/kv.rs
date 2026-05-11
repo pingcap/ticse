@@ -2159,7 +2159,7 @@ txn_command_future!(future_commit, CommitRequest, CommitResponse, (v, resp, trac
         Err(e) => resp.set_error(extract_key_error(&e)),
     }
 });
-txn_command_future!(future_cleanup, CleanupRequest, CleanupResponse, (v, resp, tracker) {
+txn_command_future!(future_cleanup, CleanupRequest, CleanupResponse, (v, resp) {
     if let Err(e) = v {
         if let Some(ts) = extract_committed(&e) {
             resp.set_commit_version(ts.into_inner());
@@ -2216,13 +2216,13 @@ txn_command_future!(future_check_secondary_locks, CheckSecondaryLocksRequest, Ch
         Err(e) => resp.set_error(extract_key_error(&e)),
     }
 });
-txn_command_future!(future_mvcc_get_by_key, MvccGetByKeyRequest, MvccGetByKeyResponse, (v, resp, tracker) {
+txn_command_future!(future_mvcc_get_by_key, MvccGetByKeyRequest, MvccGetByKeyResponse, (v, resp) {
     match v {
         Ok(mvcc) => resp.set_info(mvcc.into_proto()),
         Err(e) => resp.set_error(format!("{}", e)),
     }
 });
-txn_command_future!(future_mvcc_get_by_start_ts, MvccGetByStartTsRequest, MvccGetByStartTsResponse, (v, resp, tracker) {
+txn_command_future!(future_mvcc_get_by_start_ts, MvccGetByStartTsRequest, MvccGetByStartTsResponse, (v, resp) {
     match v {
         Ok(Some((k, vv))) => {
             resp.set_key(k.into_raw().unwrap());
