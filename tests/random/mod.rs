@@ -774,6 +774,12 @@ pub(crate) fn new_security_config() -> SecurityConfig {
     conf
 }
 
+pub(crate) fn apply_serverless_tikv_config(conf: &mut TikvConfig) {
+    conf.cdc.enable = false;
+    conf.kvengine.gc_lock_extra_cf = true;
+    conf.raft_store.enable_kv_engine_meta_diff = true;
+}
+
 // Switch acquired from env variable, `0` for false, `>0` for true.
 pub(crate) fn env_switch(env_key: &str) -> bool {
     env_switch_opt(env_key, 1)
