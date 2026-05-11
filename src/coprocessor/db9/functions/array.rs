@@ -412,28 +412,38 @@ pub(in super::super) fn eval_array_cat_function(
         )));
     }
 
-    fn array_value_leaf_type_name(values: &[StoredValue]) -> Option<&'static str> {
+    fn array_value_leaf_type_name(values: &[StoredValue]) -> Result<Option<&'static str>> {
+        array_value_leaf_type_name_inner(values, 0)
+    }
+
+    fn array_value_leaf_type_name_inner(
+        values: &[StoredValue],
+        depth: usize,
+    ) -> Result<Option<&'static str>> {
+        if depth >= MAX_ARRAY_RECURSION_DEPTH {
+            return Err(array_recursion_depth_error());
+        }
         for value in values {
             match value {
                 StoredValue::Array(nested) => {
-                    if let Some(data_type) = array_value_leaf_type_name(nested) {
-                        return Some(data_type);
+                    if let Some(data_type) = array_value_leaf_type_name_inner(nested, depth + 1)? {
+                        return Ok(Some(data_type));
                     }
                 }
                 StoredValue::Null => {}
-                other => return Some(stored_value_pg_display_name(other)),
+                other => return Ok(Some(stored_value_pg_display_name(other))),
             }
         }
-        None
+        Ok(None)
     }
 
-    fn array_value_type_name(values: &[StoredValue]) -> String {
-        let base = array_value_leaf_type_name(values).unwrap_or("text");
+    fn array_value_type_name(values: &[StoredValue]) -> Result<String> {
+        let base = array_value_leaf_type_name(values)?.unwrap_or("text");
         let rank = array_shape(values)
             .map(|shape| shape.ndims())
             .unwrap_or(1)
             .max(1);
-        format!("{}{}", base, "[]".repeat(rank))
+        Ok(format!("{}{}", base, "[]".repeat(rank)))
     }
 
     fn array_cat_common_element_type(left: &str, right: &str) -> Option<String> {
@@ -454,15 +464,18 @@ pub(in super::super) fn eval_array_cat_function(
         }
     }
 
-    fn array_cat_arg_signature(value: &StoredValue) -> String {
+    fn array_cat_arg_signature(value: &StoredValue) -> Result<String> {
         match value {
             StoredValue::Array(values) => array_value_type_name(values),
-            StoredValue::Null => "unknown".to_owned(),
-            other => stored_value_pg_display_name(other).to_owned(),
+            StoredValue::Null => Ok("unknown".to_owned()),
+            other => Ok(stored_value_pg_display_name(other).to_owned()),
         }
     }
 
-    let arg_types = args.iter().map(array_cat_arg_signature).collect::<Vec<_>>();
+    let arg_types = args
+        .iter()
+        .map(array_cat_arg_signature)
+        .collect::<Result<Vec<_>>>()?;
     let mut result: Option<(Vec<StoredValue>, Vec<usize>, Option<String>)> = None;
     let mut has_array = false;
     for arg in args {
@@ -471,7 +484,7 @@ pub(in super::super) fn eval_array_cat_function(
                 let Some(shape) = array_shape(&values) else {
                     return Err(array_cat_incompatible_arrays());
                 };
-                let array_type = array_value_leaf_type_name(&values).map(str::to_owned);
+                let array_type = array_value_leaf_type_name(&values)?.map(str::to_owned);
                 match result.as_mut() {
                     None => {
                         result = Some((values, shape.dims, array_type));
@@ -1227,7 +1240,7 @@ mod tests {
     }
 
     #[test]
-    fn array_to_string_and_contains_reject_excessive_recursion_depth() {
+    fn array_helpers_reject_excessive_recursion_depth() {
         let deep = deeply_nested_array(MAX_ARRAY_RECURSION_DEPTH + 1);
 
         let err = eval_array_to_string_function(
@@ -1236,6 +1249,11 @@ mod tests {
             vec![deep.clone(), StoredValue::Text(",".to_owned())],
         )
         .unwrap_err();
+        assert_eq!(err.to_string(), "array value is too deep");
+
+        let err =
+            eval_array_cat_function("array_cat", vec![deep.clone(), StoredValue::Array(vec![])])
+                .unwrap_err();
         assert_eq!(err.to_string(), "array value is too deep");
 
         let StoredValue::Array(values) = deep.clone() else {
