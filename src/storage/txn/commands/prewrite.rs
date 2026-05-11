@@ -1,5 +1,5 @@
 // Copyright 2020 TiKV Project Authors. Licensed under Apache-2.0.
-
+// Modifications Copyright 2022 PingCAP, Inc.
 // #[PerformanceCriticalPath]
 //! Functionality for handling optimistic and pessimistic prewrites. These are
 //! separate commands (although maybe they shouldn't be since there is only one
@@ -242,7 +242,9 @@ impl CommandExt for Prewrite {
                     bytes += key.as_encoded().len();
                     bytes += value.len();
                 }
-                Mutation::Delete(ref key, _) | Mutation::Lock(ref key, _) => {
+                Mutation::Delete(ref key, _)
+                | Mutation::Lock(ref key, _)
+                | Mutation::SharedLock(ref key, _) => {
                     bytes += key.as_encoded().len();
                 }
                 Mutation::CheckNotExists(..) => (),
@@ -262,6 +264,16 @@ impl CommandExt for Prewrite {
 impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for Prewrite {
     #[maybe_async]
     async fn process_write(self, snapshot: S, context: WriteContext<'_, L>) -> Result<WriteResult> {
+        if !self.txn_file_chunks.is_empty()
+            && self
+                .mutations
+                .iter()
+                .any(|mutation| matches!(mutation, Mutation::SharedLock(..)))
+        {
+            return Err(
+                ErrorInner::Other(box_err!("shared lock prewrite cannot use txn-file")).into(),
+            );
+        }
         self.into_prewriter().process_write(snapshot, context).await
     }
 }
@@ -418,7 +430,9 @@ impl CommandExt for PrewritePessimistic {
                     bytes += key.as_encoded().len();
                     bytes += value.len();
                 }
-                Mutation::Delete(ref key, _) | Mutation::Lock(ref key, _) => {
+                Mutation::Delete(ref key, _)
+                | Mutation::Lock(ref key, _)
+                | Mutation::SharedLock(ref key, _) => {
                     bytes += key.as_encoded().len();
                 }
                 Mutation::CheckNotExists(..) => (),
@@ -438,6 +452,16 @@ impl CommandExt for PrewritePessimistic {
 impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for PrewritePessimistic {
     #[maybe_async]
     async fn process_write(self, snapshot: S, context: WriteContext<'_, L>) -> Result<WriteResult> {
+        if !self.txn_file_chunks.is_empty()
+            && self
+                .mutations
+                .iter()
+                .any(|(mutation, _)| matches!(mutation, Mutation::SharedLock(..)))
+        {
+            return Err(
+                ErrorInner::Other(box_err!("shared lock prewrite cannot use txn-file")).into(),
+            );
+        }
         self.into_prewriter().process_write(snapshot, context).await
     }
 }
@@ -469,6 +493,21 @@ impl<K: PrewriteKind> Prewriter<K> {
         snapshot: impl Snapshot,
         mut context: WriteContext<'_, impl LockManager>,
     ) -> Result<WriteResult> {
+        if self.mutations.iter().any(MutationLock::is_shared_lock) {
+            if self.secondary_keys.is_some() {
+                return Err(ErrorInner::Other(box_err!(
+                    "shared lock prewrite cannot use async-commit"
+                ))
+                .into());
+            }
+            if self.try_one_pc {
+                return Err(ErrorInner::Other(box_err!(
+                    "shared lock prewrite is incompatible with one-phase commit"
+                ))
+                .into());
+            }
+        }
+
         // Handle special cases about retried prewrite requests for pessimistic
         // transactions.
         if let TransactionKind::Pessimistic(_) = self.kind.txn_kind() {
@@ -743,6 +782,7 @@ impl<K: PrewriteKind> Prewriter<K> {
                 // Set one_pc flag in TxnExtra to let CDC skip handling the resolver.
                 one_pc: self.try_one_pc,
                 req_type: ReqType::Prewrite,
+                shared_lock_lifecycle: txn.has_shared_lock_lifecycle(),
                 for_flashback: false,
             };
             // Here the lock guards are taken and will be released after the write finishes.
@@ -760,6 +800,7 @@ impl<K: PrewriteKind> Prewriter<K> {
                 pr,
                 lock_info: vec![],
                 released_locks,
+                new_acquired_locks: vec![],
                 lock_guards,
                 response_policy: ResponsePolicy::OnApplied,
                 known_txn_status: if !one_pc_commit_ts.is_zero() {
@@ -784,6 +825,7 @@ impl<K: PrewriteKind> Prewriter<K> {
                 pr,
                 lock_info: vec![],
                 released_locks: ReleasedLocks::new(),
+                new_acquired_locks: vec![],
                 lock_guards: vec![],
                 response_policy: ResponsePolicy::OnApplied,
                 known_txn_status: vec![],
@@ -892,12 +934,17 @@ impl PrewriteKind for Pessimistic {
 /// The action also implies the type of the lock status.
 trait MutationLock {
     fn pessimistic_action(&self) -> PrewriteRequestPessimisticAction;
+    fn is_shared_lock(&self) -> bool;
     fn into_mutation(self) -> Mutation;
 }
 
 impl MutationLock for Mutation {
     fn pessimistic_action(&self) -> PrewriteRequestPessimisticAction {
         SkipPessimisticCheck
+    }
+
+    fn is_shared_lock(&self) -> bool {
+        matches!(self, Mutation::SharedLock(..))
     }
 
     fn into_mutation(self) -> Mutation {
@@ -908,6 +955,10 @@ impl MutationLock for Mutation {
 impl MutationLock for (Mutation, PrewriteRequestPessimisticAction) {
     fn pessimistic_action(&self) -> PrewriteRequestPessimisticAction {
         self.1
+    }
+
+    fn is_shared_lock(&self) -> bool {
+        matches!(self.0, Mutation::SharedLock(..))
     }
 
     fn into_mutation(self) -> Mutation {
@@ -986,6 +1037,7 @@ mod tests {
                 },
             },
             commands::{
+                AcquirePessimisticLock,
                 check_txn_status::tests::must_success as must_check_txn_status,
                 test_util::{
                     commit, pessimistic_prewrite_with_cm, prewrite, prewrite_command,
@@ -1539,6 +1591,234 @@ mod tests {
         assert!(res.one_pc_commit_ts.is_zero());
         assert!(!must_locked(&mut engine, k1, 20).use_async_commit);
         assert!(!must_locked(&mut engine, k2, 20).use_async_commit);
+    }
+
+    fn assert_other_error_contains(err: Error, expected: &str) {
+        match err {
+            Error(box ErrorInner::Other(err)) => {
+                let message = err.to_string();
+                assert!(
+                    message.contains(expected),
+                    "expected error to contain {:?}, got {:?}",
+                    expected,
+                    message
+                );
+            }
+            err => panic!("unexpected error: {:?}", err),
+        }
+    }
+
+    #[test]
+    fn test_shared_lock_prewrite_rejects_async_commit_and_1pc() {
+        let mut engine = TestEngineBuilder::new().build().unwrap();
+        let cm = concurrency_manager::ConcurrencyManager::new(1.into());
+        let key = b"shared";
+        let mutation = Mutation::make_shared_lock(Key::from_raw(key));
+
+        let mut statistics = Statistics::default();
+        let err = prewrite_command(
+            &mut engine,
+            cm.clone(),
+            &mut statistics,
+            super::Prewrite::new(
+                vec![mutation.clone()],
+                b"pk".to_vec(),
+                10.into(),
+                0,
+                false,
+                1,
+                TimeStamp::default(),
+                TimeStamp::default(),
+                Some(vec![]),
+                false,
+                AssertionLevel::Off,
+                vec![],
+                Context::default(),
+            ),
+        )
+        .unwrap_err();
+        assert_other_error_contains(err, "shared lock prewrite cannot use async-commit");
+
+        let mut statistics = Statistics::default();
+        let err = prewrite_command(
+            &mut engine,
+            cm.clone(),
+            &mut statistics,
+            super::PrewritePessimistic::new(
+                vec![(mutation.clone(), DoPessimisticCheck)],
+                b"pk".to_vec(),
+                20.into(),
+                0,
+                20.into(),
+                1,
+                TimeStamp::default(),
+                TimeStamp::default(),
+                Some(vec![]),
+                false,
+                AssertionLevel::Off,
+                vec![],
+                Context::default(),
+            ),
+        )
+        .unwrap_err();
+        assert_other_error_contains(err, "shared lock prewrite cannot use async-commit");
+
+        let mut statistics = Statistics::default();
+        let err = prewrite_command(
+            &mut engine,
+            cm,
+            &mut statistics,
+            super::Prewrite::new(
+                vec![mutation],
+                b"pk".to_vec(),
+                30.into(),
+                0,
+                false,
+                1,
+                TimeStamp::default(),
+                TimeStamp::default(),
+                None,
+                true,
+                AssertionLevel::Off,
+                vec![],
+                Context::default(),
+            ),
+        )
+        .unwrap_err();
+        assert_other_error_contains(
+            err,
+            "shared lock prewrite is incompatible with one-phase commit",
+        );
+    }
+
+    #[test]
+    fn test_shared_lock_prewrite_rejects_txn_file_chunks() {
+        let mut engine = TestEngineBuilder::new().build().unwrap();
+        let cm = concurrency_manager::ConcurrencyManager::new(1.into());
+        let key = b"shared-txn-file";
+        let mutation = Mutation::make_shared_lock(Key::from_raw(key));
+
+        let mut statistics = Statistics::default();
+        let err = prewrite_command(
+            &mut engine,
+            cm.clone(),
+            &mut statistics,
+            super::Prewrite::new(
+                vec![mutation.clone()],
+                b"pk".to_vec(),
+                10.into(),
+                0,
+                false,
+                1,
+                TimeStamp::default(),
+                TimeStamp::default(),
+                None,
+                false,
+                AssertionLevel::Off,
+                vec![1],
+                Context::default(),
+            ),
+        )
+        .unwrap_err();
+        assert_other_error_contains(err, "shared lock prewrite cannot use txn-file");
+
+        let mut statistics = Statistics::default();
+        let err = prewrite_command(
+            &mut engine,
+            cm,
+            &mut statistics,
+            super::PrewritePessimistic::new(
+                vec![(mutation, DoPessimisticCheck)],
+                b"pk".to_vec(),
+                20.into(),
+                0,
+                20.into(),
+                1,
+                TimeStamp::default(),
+                TimeStamp::default(),
+                None,
+                false,
+                AssertionLevel::Off,
+                vec![1],
+                Context::default(),
+            ),
+        )
+        .unwrap_err();
+        assert_other_error_contains(err, "shared lock prewrite cannot use txn-file");
+    }
+
+    #[test]
+    fn test_shared_lock_prewrite_marks_shared_lock_lifecycle() {
+        let mut engine = TestEngineBuilder::new().build().unwrap();
+        let cm = concurrency_manager::ConcurrencyManager::new(1.into());
+        let mut statistics = Statistics::default();
+        let key = b"shared-lifecycle";
+        let lock_result = AcquirePessimisticLock::new(
+            vec![(Key::from_raw(key), false, true)],
+            b"pk".to_vec(),
+            10.into(),
+            1000,
+            false,
+            10.into(),
+            None,
+            false,
+            TimeStamp::zero(),
+            false,
+            false,
+            false,
+            Context::default(),
+        )
+        .cmd
+        .process_write(
+            engine.snapshot(Default::default()).unwrap(),
+            WriteContext {
+                lock_mgr: &MockLockManager::new(),
+                concurrency_manager: cm.clone(),
+                extra_op: ExtraOp::Noop,
+                statistics: &mut statistics,
+                async_apply_prewrite: false,
+                txn_status_cache: &TxnStatusCache::new_for_test(),
+            },
+        )
+        .unwrap();
+        engine
+            .write(&Context::default(), lock_result.to_be_write)
+            .unwrap();
+
+        let cmd = super::PrewritePessimistic::new(
+            vec![(
+                Mutation::make_shared_lock(Key::from_raw(key)),
+                DoPessimisticCheck,
+            )],
+            b"pk".to_vec(),
+            10.into(),
+            0,
+            10.into(),
+            1,
+            TimeStamp::default(),
+            TimeStamp::default(),
+            None,
+            false,
+            AssertionLevel::Off,
+            vec![],
+            Context::default(),
+        );
+        let snap = engine.snapshot(Default::default()).unwrap();
+        let ret = cmd
+            .cmd
+            .process_write(
+                snap,
+                WriteContext {
+                    lock_mgr: &MockLockManager::new(),
+                    concurrency_manager: cm,
+                    extra_op: ExtraOp::Noop,
+                    statistics: &mut statistics,
+                    async_apply_prewrite: false,
+                    txn_status_cache: &TxnStatusCache::new_for_test(),
+                },
+            )
+            .unwrap();
+        assert!(ret.to_be_write.extra.shared_lock_lifecycle);
     }
 
     #[test]

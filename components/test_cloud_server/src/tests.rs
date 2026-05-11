@@ -1,5 +1,4 @@
-// Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
-
+// Copyright 2023 PingCAP, Inc.
 //! Test for test_cloud_server & test_pd_client themselves.
 
 use std::{

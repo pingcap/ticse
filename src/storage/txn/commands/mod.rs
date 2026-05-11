@@ -1,5 +1,5 @@
 // Copyright 2020 TiKV Project Authors. Licensed under Apache-2.0.
-
+// Modifications Copyright 2022 PingCAP, Inc.
 // #[PerformanceCriticalPath]
 //! Commands used in the transaction system
 #[macro_use]
@@ -50,7 +50,7 @@ pub use resolve_lock::{RESOLVE_LOCK_BATCH_SIZE, ResolveLock};
 pub use resolve_lock_lite::ResolveLockLite;
 pub use resolve_lock_readphase::ResolveLockReadPhase;
 pub use rollback::Rollback;
-use tikv_util::deadline::Deadline;
+use tikv_util::{Either, deadline::Deadline};
 use tracker::RequestType;
 pub use txn_heart_beat::TxnHeartBeat;
 use txn_types::{Key, TimeStamp, Value, Write};
@@ -218,9 +218,10 @@ impl From<PessimisticLockRequest> for TypedCommand<StorageResult<PessimisticLock
             .take_mutations()
             .into_iter()
             .map(|x| match x.get_op() {
-                Op::PessimisticLock => (
+                Op::PessimisticLock | Op::SharedPessimisticLock => (
                     Key::from_raw(x.get_key()),
                     x.get_assertion() == Assertion::NotExist,
+                    x.get_op() == Op::SharedPessimisticLock,
                 ),
                 _ => panic!("mismatch Op in pessimistic lock mutations"),
             })
@@ -443,6 +444,7 @@ pub struct WriteResult {
     pub pr: ProcessResult,
     pub lock_info: Vec<WriteResultLockInfo>,
     pub released_locks: ReleasedLocks,
+    pub new_acquired_locks: Vec<LockInfo>,
     pub lock_guards: Vec<KeyHandleGuard>,
     pub response_policy: ResponsePolicy,
     /// The txn status that can be inferred by the successful writing. This will
@@ -460,6 +462,8 @@ pub struct WriteResultLockInfo {
     pub lock_info_pb: LockInfo,
     pub parameters: PessimisticLockParameters,
     pub hash_for_latch: u64,
+    /// Whether the pending request is trying to acquire a shared lock.
+    pub is_shared_lock_request: bool,
     /// If a request is woken up after waiting for some lock, and it encounters
     /// another lock again after resuming, this field will carry the token
     /// that was already allocated before.
@@ -475,6 +479,7 @@ impl WriteResultLockInfo {
         parameters: PessimisticLockParameters,
         key: Key,
         should_not_exist: bool,
+        is_shared_lock_request: bool,
     ) -> Self {
         let lock = lock_manager::LockDigest {
             ts: lock_info_pb.get_lock_version().into(),
@@ -488,6 +493,7 @@ impl WriteResultLockInfo {
             lock_info_pb,
             parameters,
             hash_for_latch,
+            is_shared_lock_request,
             lock_wait_token: LockWaitToken(None),
             req_states: None,
         }
@@ -534,7 +540,16 @@ pub(crate) async fn find_mvcc_infos_by_key<S: Snapshot>(
     ts: TimeStamp,
 ) -> Result<LockWritesVals> {
     let mut values = vec![];
-    let lock = reader.load_lock(key)?;
+    let lock = reader
+        .load_lock(key)?
+        .and_then(|lock_or_shared| match lock_or_shared {
+            Either::Left(lock) => Some(lock),
+            // This debug surface returns one representative holder for shared locks.
+            Either::Right(mut shared_locks) => {
+                let first_ts = shared_locks.iter_ts().next().cloned();
+                first_ts.and_then(|ts| shared_locks.get_lock(&ts).ok().flatten().cloned())
+            }
+        });
     let mut writes = reader.cloud_reader.scan_write_for_key(key, ts).await?;
     writes.extend(reader.cloud_reader.get_extras(key)?);
     for (ts, v) in reader.scan_values_in_default(key)? {
