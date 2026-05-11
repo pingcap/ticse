@@ -438,6 +438,27 @@ impl Worker {
         });
     }
 
+    pub fn spawn_interval_task_with_delay<F>(
+        &self,
+        delay: Duration,
+        interval: Duration,
+        mut func: F,
+    ) where
+        F: FnMut() + Send + 'static,
+    {
+        let mut interval = GLOBAL_TIMER_HANDLE
+            .interval(std::time::Instant::now() + delay, interval)
+            .compat();
+        let stop = self.stop.clone();
+        let _ = self.pool.spawn(async move {
+            while !stop.load(Ordering::Relaxed)
+                && let Some(Ok(_)) = interval.next().await
+            {
+                func();
+            }
+        });
+    }
+
     pub fn spawn_interval_async_task<F, Fut>(&self, interval: Duration, mut func: F)
     where
         Fut: Future<Output = ()> + Send + 'static,

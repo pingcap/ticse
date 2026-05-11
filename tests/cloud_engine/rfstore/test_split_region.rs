@@ -126,7 +126,6 @@ fn test_server_split_region_twice() {
 
 #[test]
 fn test_auto_split_region() {
-    test_util::init_log_for_test();
     let count = 3;
     let mut cluster = new_node_cluster(0, count);
     cluster.cfg.raft_store.split_region_check_tick_interval = ReadableDuration::millis(100);

@@ -29,6 +29,7 @@
 - When creating issues or pull requests, prefer the templates under `.github/` (for example, `.github/ISSUE_TEMPLATE/` and `.github/pull_request_template.md`).
 - When creating git commits, always use `--signoff` (or `-s`).
 - Don't run all tests in the workspace as it is extremely slow. Run targeted tests.
+- Add failpoint-based tests to `tests/cloud_engine_failpoints/` instead of ordinary unit or integration suites, because failpoints are global and standard Rust tests run concurrently.
 - Do not run multiple `cargo` commands concurrently; they contend on package cache locks and will block with `Blocking waiting for file lock on package cache`.
 - Always ensure format is ok (`make format`) before you finish your work.
 - Run `make clippy` before you finish your work when the change touches Rust-related files such as `*.rs`, `Cargo.toml`, or other Cargo/workspace project files. If there are no Rust-related file changes, skip `make clippy`.
@@ -69,7 +70,12 @@ For non-refactor tasks:
 ### Naming Symbols
 
 - Choosing the name that needs the least explanation, consider: verb clarity, noun specificity, context
+
+### Testing and Test Cases
+
 - Name tests by behavior and expectation (e.g. `test_restore_keyspace_with_failed_store`).
+- For long integration tests, add brief comments before each major step to explain what the step does.
+- Do not use ordered step numbers in those comments, so they stay easy to maintain when the test flow changes.
 
 ### Performance Requirements
 
@@ -84,4 +90,4 @@ For non-refactor tasks:
 ## Tips
 
 - Many integration tests spin up in-process clusters and an object-store mock; keep files/ports under temp dirs.
-- For panic debugging, set `LOG_FILE=/tmp/test.log` to capture logs (panic hook may exit via `_exit(1)`).
+- For panic debugging, set `CI=1 LOG_FILE=/tmp/test.log` to capture logs (panic hook may exit via `_exit(1)`).

@@ -101,6 +101,7 @@ pub(crate) struct Context {
     pub txn_chunk_handler: Arc<TxnChunkHandler>,
     pub pd: Arc<dyn PdClient>,
     pub master_key: MasterKey,
+    pub encryption_key_manager: Arc<cloud_encryption::EncryptionKeyManager>,
     pub quota_limiter: Arc<QuotaLimiter>,
     pub block_cache: BlockCache,
     pub columnar_meta_cache: ColumnarMetaCache,
@@ -148,6 +149,7 @@ impl Context {
             ia_ctx: self.ia_ctx.clone(),
             prepare_type,
             read_columnar: self.read_columnar,
+            encryption_key_manager: self.encryption_key_manager.clone(),
             meta_file_cache: self.meta_file_cache.clone(),
         }
     }
@@ -214,6 +216,8 @@ where
                         }
                         #[cfg(debug_assertions)]
                         "/debug/sleep" => handle_sleep(ctx).await,
+                        #[cfg(debug_assertions)]
+                        "/debug/load-data-sleep" => handle_load_data_sleep(ctx).await,
                         native_br::BACKUPS_API_PATH => {
                             native_br::handle_backup(ctx.br_manager.clone(), req).await
                         }
@@ -377,14 +381,22 @@ async fn execute_remote_compaction(
         }
     };
 
-    let encryption_key = if comp_req.exported_encryption_key.is_empty() {
-        None
-    } else {
+    let encryption_key = if !comp_req.exported_encryption_meta.is_empty() {
+        Some(
+            cloud_encryption::current_data_key_from_encryption_meta_bytes(
+                ctx.encryption_key_manager.clone(),
+                &comp_req.exported_encryption_meta,
+            )
+            .unwrap(),
+        )
+    } else if !comp_req.exported_encryption_key.is_empty() {
         Some(
             master_key
                 .decrypt_encryption_key(&comp_req.exported_encryption_key)
                 .unwrap(),
         )
+    } else {
+        None
     };
     let comp_ctx = CompactionCtx {
         req: Arc::new(comp_req),
@@ -495,6 +507,19 @@ async fn handle_sleep(_ctx: Arc<Context>) -> hyper::Result<hyper::Response<hyper
     std::thread::sleep(Duration::from_secs(5));
     info!("sleep done");
     http_response!(http::StatusCode::OK, "OK")
+}
+
+#[cfg(debug_assertions)]
+async fn handle_load_data_sleep(ctx: Arc<Context>) -> hyper::Result<hyper::Response<hyper::Body>> {
+    let load_data_manager = ctx.load_manager.clone();
+    spawn_and_await(ctx.thread_pool.clone(), async move {
+        info!("sleep for 5 seconds on load-data worker runtime");
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        drop(load_data_manager);
+        info!("load-data worker runtime sleep done");
+        http_response!(http::StatusCode::OK, "OK")
+    })
+    .await
 }
 
 /// Ref: https://docs.pingcap.com/tidb/stable/tidb-configuration-file/#copr-req-timeout-new-in-v750

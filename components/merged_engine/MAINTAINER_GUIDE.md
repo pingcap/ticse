@@ -46,6 +46,30 @@
 - Uses a checksum to guard against partial writes.
 - `uncommitted_entries` allows recovery of in-flight logs after restart.
 
+### Replay-local bootstrap state
+- `InstallableRegionBootstrap` caches live-bootstrap state for ordinary
+  first-seen learner peers that are still moving into `target_stores`; those
+  bootstraps may be installed directly from origin WAL.
+- Any collected bootstrap whose `shard_meta.parent.is_some()` is cleared
+  instead of cached. Replay does not install that origin payload directly.
+- When replay installs a cached live bootstrap for a keyspace that is already
+  active in kvengine, it also reloads that shard into kvengine immediately so
+  the same sync round can continue apply instead of treating the region as
+  outside the loaded keyspace set.
+
+### newly_bootstrapped_regions
+- `MergedEngine` maintains a `Vec<u64>` that accumulates region IDs each time
+  `install_installable_region_bootstrap` succeeds.
+- `take_newly_bootstrapped_regions` drains and returns the vec via `mem::take`.
+- Callers (replication_worker) drain this after each successful `sync_merged`
+  to immediately report the regions to rep-pd, rather than waiting for the next
+  periodic `report_regions_loop` iteration (which can be minutes away).
+- On `sync_merged` error, the vec is NOT drained; IDs accumulate and are
+  reported on the next successful call. This is safe because bootstrap install
+  writes are applied in-memory (via `ctx.raft.apply`) before `Ok(true)` is
+  returned, so the region state is readable regardless of whether the overall
+  `sync_merged` ultimately persisted to disk.
+
 ### Manifest persistence timing
 - `update_wal` mutates progress in memory but does not persist the manifest.
 - The manifest is persisted at the end of `sync_merged` after apply completes.
@@ -87,6 +111,9 @@
 ### Truncated index handling
 - Upstream truncate indices are captured when available in a write batch.
 - Truncated indices are ignored if the peer was restored from snapshot.
+- Missing truncated-state metadata in a live bootstrap batch falls back to
+  `RAFT_INIT_LOG_INDEX`; current rfengine batches do not guarantee an explicit
+  truncated state for newly observed peers.
 - The commit index from the same store is recorded to validate truncation.
 
 ## WAL rotation
@@ -110,6 +137,10 @@
 - `prepare_merge` and `commit_merge` entries are rewritten with single-peer
   region meta.
 - `commit_merge` is postponed until the source region's merge state is ready.
+- When replaying a parent split, rfstore preprocess may detect that a child
+  peer already has newer local metadata. In that case it records the child
+  shard ID in `PendingSplit`, and kvengine replay skips materializing that
+  stale child shard.
 - Pending merge states are tracked across regions to enforce ordering.
 - Commit-merge source shard destruction is scheduled only when preprocessing
   emits `ApplyMsg::PrepareCommitMerge` for the current entry. If preprocessing
@@ -132,6 +163,10 @@
 - Some apply flows require interleaving region-level messages (e.g. merges).
 - The router delivers these messages asynchronously.
 - Buffering avoids deadlocks when another region's messages arrive first.
+- Shared rfstore prepared-message types now also carry txn-file
+  `apply_generation`; merged_engine threads that field through unchanged even
+  though its appliers are currently long-lived, which keeps replay/test paths
+  aligned with online rfstore semantics.
 
 ### Persisting Raft state
 - Each region's raft state is updated as entries are processed.
@@ -162,6 +197,36 @@
 - A delayed region is destroyed once its dependents are removed.
 - Destroyed regions are marked as `TRUNCATE_ALL_INDEX` to prevent reuse.
 
+### Admin-only unsafe recover clear
+- `unsafe_recover.rs` contains the admin-only clear path used by
+  replication_worker `POST /cdc/unsafe_recover/clear`.
+- `unsafe_recover_check_clear_regions` is stricter than ordinary
+  `destroy_regions()`: every dependent of every requested region must also be
+  in the explicit request set, otherwise the whole request is rejected before
+  any local state is mutated.
+- `unsafe_recover_execute_clear_regions` intentionally copies the normal
+  destroy body instead of changing `destroy_regions()`. This keeps the safe
+  replay path unchanged while allowing admin clear to synchronously remove the
+  full requested set.
+- Admin clear destroys the explicit request one region at a time in the
+  caller-visible order instead of reordering it dependents-first. If the
+  process does fail partway through that rare admin flow, restart rebuilds the
+  dependency graph from replay/bootstrap state before apply resumes.
+- When a cleared child removes the last dependency edge from a parent that is
+  already tombstoned in `delay_destroy_regions`, the parent is immediately
+  pulled into the same destroy pass. This mirrors normal dependency-unblock
+  behavior and avoids delayed tombstone parents getting stuck forever.
+- Admin clear drops the entire `region_progresses` entry instead of leaving a
+  tombstoned replay progress behind. This removes stale in-memory log state and
+  manifest `uncommitted_entries`, and lets later WAL recreate the region if the
+  same region ID moves back into the included store set.
+- Admin clear still truncates local rfengine state to `TRUNCATE_ALL_INDEX`, but
+  merged-engine treats that marker as "no reusable bootstrap" for live replay
+  re-entry. If the keyspace is still active locally, the returning live
+  bootstrap also reloads the kv shard so replay resumes without re-adding the
+  keyspace. Ordinary destroy paths remain unchanged: they keep the region
+  progress tombstoned and therefore still block reuse in the safe path.
+
 ## Recovery flows
 ### Recovery from backup
 - Used when the manifest has no stored progress (fresh or wiped state).
@@ -189,6 +254,8 @@
 - `RegionProgress` is rebuilt from raft state and uncommitted entries.
 - If commit index exceeds synced index, the missing entries are fetched so that
   `sync_merged` can continue safely.
+- Regions that still lack merged bootstrap are rediscovered from subsequent WAL
+  replay rather than from a dedicated manifest record.
 - Tombstone regions are recorded for destruction during startup.
 
 ### Why uncommitted entries are persisted
@@ -243,6 +310,9 @@
   sources is emitted at commit-merge acceptance (logical destroy), not delayed
   physical cleanup.
 - `get_*` helpers expose store progress, synced target ts, and keyspace regions.
+- `unsafe_recover_check_clear_regions` and
+  `unsafe_recover_execute_clear_regions` implement the admin-only stale-region
+  destroy flow without changing the normal replay destroy path.
 
 ## Maintenance tips
 - If sync stalls with postponed regions, inspect pending merge states and

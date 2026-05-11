@@ -745,7 +745,6 @@ fn execute_single_operation(
 }
 
 pub(crate) fn run_test_cases(cases: Vec<TestCase>) {
-    test_util::init_log_for_test();
     let mut cluster = ServerCluster::new(alloc_node_id_vec(1), |_, conf| {
         // Disable `check_backup_ts`. Otherwise, hard code timestamps in test cases will
         // be rejected.

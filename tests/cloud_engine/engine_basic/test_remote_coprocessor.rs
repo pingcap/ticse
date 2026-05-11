@@ -129,8 +129,6 @@ fn check_chunk_datum_count(chunks: &[Chunk], datum_limit: usize) {
 #[case(false)]
 #[case::ia(true)]
 fn test_basic(#[case] enable_ia: bool) {
-    test_util::init_log_for_test();
-
     let product = ProductTable::new();
     let mut dag_test = DagTest::new(&product);
     dag_test.setup_ia(enable_ia);
@@ -146,7 +144,6 @@ fn test_basic(#[case] enable_ia: bool) {
 #[case(false)]
 #[case::ia(true)]
 fn test_analyze(#[case] enable_ia: bool) {
-    test_util::init_log_for_test();
     let product = ProductTable::new();
     let mut dag_test = DagTest::new(&product);
     dag_test.setup_ia(enable_ia);
@@ -187,8 +184,6 @@ fn test_analyze(#[case] enable_ia: bool) {
 #[case(false)]
 #[case::ia(true)]
 fn test_checksum(#[case] enable_ia: bool) {
-    test_util::init_log_for_test();
-
     let product = ProductTable::new();
     let mut dag_test = DagTest::new(&product);
     dag_test.setup_ia(enable_ia);
@@ -223,8 +218,6 @@ fn test_checksum(#[case] enable_ia: bool) {
 #[case(false)]
 #[case::ia(true)]
 fn test_stack_guard(#[case] enable_ia: bool) {
-    test_util::init_log_for_test();
-
     let rows = vec![
         (1, Some("v:0"), 1),
         (2, Some("v:4"), 1),
@@ -270,8 +263,6 @@ fn test_stack_guard(#[case] enable_ia: bool) {
 #[case::txn_file(true, false)]
 #[case::txn_file_ia(true, true)]
 fn test_select_all_scan(#[case] use_txn_file: bool, #[case] enable_ia: bool) {
-    test_util::init_log_for_test();
-
     let make_row = |i| -> (i64, Option<String>, i64) {
         let id = i;
         let name = format!("v:{i}");
@@ -372,8 +363,6 @@ fn test_select_all_scan(#[case] use_txn_file: bool, #[case] enable_ia: bool) {
 #[case(false)]
 #[case::ia(true)]
 fn test_batch_row_limit(#[case] enable_ia: bool) {
-    test_util::init_log_for_test();
-
     let rows = vec![
         (1, Some("name:0"), 2),
         (2, Some("name:4"), 3),
@@ -417,8 +406,6 @@ fn test_batch_row_limit(#[case] enable_ia: bool) {
 #[case(false)]
 #[case::ia(true)]
 fn test_group_by(#[case] enable_ia: bool) {
-    test_util::init_log_for_test();
-
     let rows = vec![
         (1, Some("name:0"), 2),
         (2, Some("name:2"), 3),
@@ -460,8 +447,6 @@ fn test_group_by(#[case] enable_ia: bool) {
 #[case(false)]
 #[case::ia(true)]
 fn test_aggr_count(#[case] enable_ia: bool) {
-    test_util::init_log_for_test();
-
     let rows = vec![
         (1, Some("name:0"), 2),
         (2, Some("name:3"), 3),
@@ -546,8 +531,6 @@ fn test_aggr_count(#[case] enable_ia: bool) {
 #[case(false)]
 #[case::ia(true)]
 fn test_aggr_first(#[case] enable_ia: bool) {
-    test_util::init_log_for_test();
-
     let rows = vec![
         (1, Some("name:0"), 2),
         (2, Some("name:3"), 3),
@@ -637,8 +620,6 @@ fn test_aggr_first(#[case] enable_ia: bool) {
 #[case(false)]
 #[case::ia(true)]
 fn test_aggr_avg(#[case] enable_ia: bool) {
-    test_util::init_log_for_test();
-
     let rows = vec![
         (1, Some("name:0"), 2),
         (2, Some("name:3"), 3),
@@ -705,8 +686,6 @@ fn test_aggr_avg(#[case] enable_ia: bool) {
 #[case(false)]
 #[case::ia(true)]
 fn test_aggr_sum(#[case] enable_ia: bool) {
-    test_util::init_log_for_test();
-
     let rows = vec![
         (1, Some("name:0"), 2),
         (2, Some("name:3"), 3),
@@ -755,8 +734,6 @@ fn test_aggr_sum(#[case] enable_ia: bool) {
 #[case(false)]
 #[case::ia(true)]
 fn test_aggr_extra(#[case] enable_ia: bool) {
-    test_util::init_log_for_test();
-
     let rows = vec![
         (1, Some("name:0"), 2),
         (2, Some("name:3"), 3),
@@ -860,8 +837,6 @@ fn test_aggr_extra(#[case] enable_ia: bool) {
 #[case(false)]
 #[case::ia(true)]
 fn test_aggr_bit_ops(#[case] enable_ia: bool) {
-    test_util::init_log_for_test();
-
     let rows = vec![
         (1, Some("name:0"), 2),
         (2, Some("name:3"), 3),
@@ -956,8 +931,6 @@ fn test_aggr_bit_ops(#[case] enable_ia: bool) {
 #[case(false)]
 #[case::ia(true)]
 fn test_order_by_column(#[case] enable_ia: bool) {
-    test_util::init_log_for_test();
-
     let rows = vec![
         (1, Some("name:0"), 2),
         (2, Some("name:3"), 3),
@@ -1009,8 +982,6 @@ fn test_order_by_column(#[case] enable_ia: bool) {
 #[case(false)]
 #[case::ia(true)]
 fn test_limit(#[case] enable_ia: bool) {
-    test_util::init_log_for_test();
-
     let mut rows = vec![
         (1, Some("name:0"), 2),
         (2, Some("name:3"), 3),
@@ -1052,8 +1023,6 @@ fn test_limit(#[case] enable_ia: bool) {
 #[case(false)]
 #[case::ia(true)]
 fn test_reverse(#[case] enable_ia: bool) {
-    test_util::init_log_for_test();
-
     let mut rows = vec![
         (1, Some("name:0"), 2),
         (2, Some("name:3"), 3),
@@ -1099,8 +1068,6 @@ fn test_reverse(#[case] enable_ia: bool) {
 #[case(false)]
 #[case::ia(true)]
 fn test_limit_oom(#[case] enable_ia: bool) {
-    test_util::init_log_for_test();
-
     let rows = vec![
         (1, Some("name:0"), 2),
         (2, Some("name:3"), 3),
@@ -1137,8 +1104,6 @@ fn test_limit_oom(#[case] enable_ia: bool) {
 #[case(false)]
 #[case::ia(true)]
 fn test_order_by_pk_with_select_from_index(#[case] enable_ia: bool) {
-    test_util::init_log_for_test();
-
     let mut rows = vec![
         (1008, Some("name:100"), 2),
         (1007, Some("name:103"), 3),
@@ -1200,8 +1165,6 @@ fn test_order_by_pk_with_select_from_index(#[case] enable_ia: bool) {
 #[case(false)]
 #[case::ia(true)]
 fn test_index(#[case] enable_ia: bool) {
-    test_util::init_log_for_test();
-
     let rows = vec![
         (1, Some("name:0"), 2),
         (2, Some("name:3"), 3),
@@ -1237,8 +1200,6 @@ fn test_index(#[case] enable_ia: bool) {
 #[case(false)]
 #[case::ia(true)]
 fn test_index_reverse_limit(#[case] enable_ia: bool) {
-    test_util::init_log_for_test();
-
     let mut rows = vec![
         (1, Some("name:0"), 2),
         (2, Some("name:3"), 3),
@@ -1280,8 +1241,6 @@ fn test_index_reverse_limit(#[case] enable_ia: bool) {
 #[case(false)]
 #[case::ia(true)]
 fn test_index_group_by(#[case] enable_ia: bool) {
-    test_util::init_log_for_test();
-
     let rows = vec![
         (1, Some("name:0"), 2),
         (2, Some("name:2"), 3),
@@ -1323,8 +1282,6 @@ fn test_index_group_by(#[case] enable_ia: bool) {
 #[case(false)]
 #[case::ia(true)]
 fn test_index_aggr_count(#[case] enable_ia: bool) {
-    test_util::init_log_for_test();
-
     let rows = vec![
         (1, Some("name:0"), 2),
         (2, Some("name:3"), 3),
@@ -1422,8 +1379,6 @@ fn test_index_aggr_count(#[case] enable_ia: bool) {
 #[case(false)]
 #[case::ia(true)]
 fn test_index_aggr_first(#[case] enable_ia: bool) {
-    test_util::init_log_for_test();
-
     let rows = vec![
         (1, Some("name:0"), 2),
         (2, Some("name:3"), 3),
@@ -1478,8 +1433,6 @@ fn test_index_aggr_first(#[case] enable_ia: bool) {
 #[case(false)]
 #[case::ia(true)]
 fn test_index_aggr_avg(#[case] enable_ia: bool) {
-    test_util::init_log_for_test();
-
     let rows = vec![
         (1, Some("name:0"), 2),
         (2, Some("name:3"), 3),
@@ -1547,8 +1500,6 @@ fn test_index_aggr_avg(#[case] enable_ia: bool) {
 #[case(false)]
 #[case::ia(true)]
 fn test_index_aggr_sum(#[case] enable_ia: bool) {
-    test_util::init_log_for_test();
-
     let rows = vec![
         (1, Some("name:0"), 2),
         (2, Some("name:3"), 3),
@@ -2008,7 +1959,6 @@ fn test_output_counts(#[case] enable_ia: bool) {
 
 #[test]
 fn test_memory_limiter() {
-    test_util::init_log_for_test();
     let product = ProductTable::new();
     let mut dag_test = DagTest::new(&product);
     dag_test.insert_rows(1001);
@@ -2069,7 +2019,6 @@ fn test_memory_limiter() {
 
 #[test]
 fn test_deadline() {
-    test_util::init_log_for_test();
     let product = ProductTable::new();
     let mut dag_test = DagTest::new(&product);
     dag_test.insert_rows(10000);
@@ -2546,6 +2495,7 @@ impl<'a> DagTest<'a> {
             read_columnar: true,
             meta_file_cache: new_meta_file_cache(1024 * 1024),
             columnar_meta_cache: ColumnarMetaCache::default(),
+            encryption_key_manager: cluster.get_kvengine(node_id).get_encryption_key_manager(),
         };
         let mem_limiter = MemoryLimiter::new(u64::MAX, None);
 
@@ -2912,7 +2862,6 @@ fn init_with_data<'a>(
     rows: &[(i64, Option<&str>, i64)],
     enable_ia: bool,
 ) -> DagTest<'a> {
-    test_util::init_log_for_test();
     let mut dag_test = DagTest::new(tbl);
     dag_test.setup_ia(enable_ia);
     dag_test.insert_and_commit(rows);

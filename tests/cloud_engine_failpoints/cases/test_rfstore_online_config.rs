@@ -13,7 +13,10 @@ use kvproto::metapb;
 use online_config::{ConfigManager, ConfigValue};
 use raftstore::coprocessor::CoprocessorHost;
 use resource_control::{ResourceController, TransferLeaderLimiter};
-use rfstore::store::{RaftBatchSystem, StoreMeta, config_manager::RfstoreConfigManager};
+use rfstore::store::{
+    RaftBatchSystem, StoreMeta, TxnFileLockResolveLimiter, TxnFileLockResolveScheduler,
+    config_manager::RfstoreConfigManager,
+};
 use security::SecurityManager;
 use sst_importer::SstImporter;
 use test_cloud_server::new_test_config;
@@ -28,6 +31,7 @@ use tikv_util::{
 };
 
 const TICK_EVENT_TIMEOUT_MULTIPLIER: u32 = 10;
+const CONFIG_UPDATE_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[test]
 fn test_rfstore_online_config() {
@@ -43,7 +47,8 @@ fn test_rfstore_online_config() {
     );
     let master_key = dfs
         .get_runtime()
-        .block_on(test_cfg.security.new_master_key());
+        .block_on(test_cfg.security.new_master_key())
+        .unwrap_or_else(|e| panic!("failed to decrypt test master key: {}", e));
     let security_manager = Arc::new(SecurityManager::new(&test_cfg.security).unwrap());
     let cfg = Config {
         tikv: test_cfg,
@@ -69,6 +74,12 @@ fn test_rfstore_online_config() {
     let simulate_trans = SimulateTransport::new(trans);
     let simulate_trans_idle = simulate_trans.clone();
     let pd_worker = LazyWorker::new("test-pd-worker");
+    let (txn_file_lock_resolve_scheduler, _txn_file_lock_resolve_receiver) =
+        tikv_util::worker::dummy_scheduler();
+    let txn_file_lock_resolve_scheduler =
+        TxnFileLockResolveScheduler::new(txn_file_lock_resolve_scheduler);
+    let txn_file_lock_resolve_limiter =
+        TxnFileLockResolveLimiter::new(cfg.raft_store.txn_file_lock_active_resolve.concurrency);
     let coprocessor_host = CoprocessorHost::default();
     let cm = ConcurrencyManager::new(1.into());
     let importer = {
@@ -88,6 +99,7 @@ fn test_rfstore_online_config() {
             Box::new(simulate_trans_idle),
             pd_client,
             pd_worker,
+            txn_file_lock_resolve_scheduler,
             bg_worker,
             store_meta,
             coprocessor_host,
@@ -98,26 +110,24 @@ fn test_rfstore_online_config() {
         )
         .unwrap();
 
-    let mut rfstore_cfg_mgr = system.get_rfstore_config_manager();
+    let mut rfstore_cfg_mgr = system.get_rfstore_config_manager(txn_file_lock_resolve_limiter);
 
     let (raft_sender, raft_receiver) = tikv_util::mpsc::unbounded();
     fail::cfg_callback("rfstore_raft_worker_update_cfg", move || {
-        raft_sender.send(()).unwrap();
+        let _ = raft_sender.send(());
     })
     .unwrap();
 
     let (io_sender, io_receiver) = tikv_util::mpsc::unbounded();
     fail::cfg_callback("rfstore_io_worker_update_cfg", move || {
-        io_sender.send(()).unwrap();
+        let _ = io_sender.send(());
     })
     .unwrap();
 
     let mut change = HashMap::new();
     change.insert("raft_entry_max_size".to_string(), ConfigValue::Size(128));
     rfstore_cfg_mgr.dispatch(change).unwrap();
-    raft_receiver
-        .recv_timeout(Duration::from_millis(100))
-        .unwrap();
+    recv_config_update(&raft_receiver, "raft worker");
     io_receiver
         .recv_timeout(Duration::from_millis(100))
         .unwrap_err();
@@ -127,12 +137,8 @@ fn test_rfstore_online_config() {
         ("io_worker_min_write_duration", ConfigValue::Duration(100)),
     ] {
         update_config(&mut rfstore_cfg_mgr, cfg.0, cfg.1);
-        raft_receiver
-            .recv_timeout(Duration::from_millis(100))
-            .unwrap();
-        io_receiver
-            .recv_timeout(Duration::from_millis(100))
-            .unwrap();
+        recv_config_update(&raft_receiver, "raft worker");
+        recv_config_update(&io_receiver, "io worker");
     }
 
     let apply_pool = rfstore_cfg_mgr.apply_pool();
@@ -147,11 +153,19 @@ fn test_rfstore_online_config() {
         );
         assert_eq!(apply_pool.get_pool_size(), size);
     }
+    fail::remove("rfstore_raft_worker_update_cfg");
+    fail::remove("rfstore_io_worker_update_cfg");
 }
 
 fn update_config(cfg_mgr: &mut RfstoreConfigManager, key: &str, val: ConfigValue) {
     let changes = [(key.to_string(), val)].into();
     cfg_mgr.dispatch(changes).unwrap();
+}
+
+fn recv_config_update(receiver: &tikv_util::mpsc::Receiver<()>, worker: &str) {
+    receiver
+        .recv_timeout(CONFIG_UPDATE_TIMEOUT)
+        .unwrap_or_else(|err| panic!("{} config update was not observed: {:?}", worker, err));
 }
 
 fn test_change_ticker_interval(

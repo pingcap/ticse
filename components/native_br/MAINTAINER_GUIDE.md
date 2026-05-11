@@ -323,6 +323,12 @@ Important invariants:
   reconstructed if the keyspace changes.
 - `shards_need_flush` and `shards_need_truncate` are computed only
   after shards are loaded and raft state is known.
+- The master key is resolved once for a restore path when `BackupCluster` is
+  built. If the caller already has a resolved key, `BackupCluster` reuses it;
+  otherwise it decrypts from `restore_conf.security`.
+- After `BackupCluster` is built, the cached key is reused for WAL scanning
+  and kvengine setup. Do not issue a second KMS decrypt from later helper
+  paths.
 
 ### Shard selection and leader choice
 
@@ -389,8 +395,20 @@ Lock resolution has two parts:
 
 Transaction status checks are expensive and cached:
 - `TxnStatus` caches commit_ts per transaction using a DashMap.
+  The cache key stays at `start_ts`: it stores transaction outcome only,
+  not the final write shape of each scanned lock.
 - It reads primary lock and writes using `CloudReader` on snapshots.
 - For async commit, it inspects secondary locks to compute commit_ts.
+
+Committed-lock materialization is a separate step from status lookup:
+- Once restore proves a lock is committed, it must still validate
+  `commit_ts > start_ts` and `commit_ts >= min_commit_ts`.
+- Restore mirrors online commit semantics for the final write record.
+  In particular, a committed leftover pessimistic lock is restored as
+  `WriteType::Lock`, not rejected or silently dropped.
+- Restore also preserves the commit metadata that still matters offline:
+  `last_change_ts`, `versions_to_last_change`, `txn_source`, and the
+  overlapped-rollback marker when the lock already recorded that `commit_ts`.
 
 Concurrency pitfalls:
 - `apply_custom_log_in_recover` conflicts with `load_unloaded_tables`.

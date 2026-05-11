@@ -503,6 +503,14 @@
 ## threads to generate raft snapshots
 # snap-generator-pool-size = 2
 
+[raftstore.txn-file-lock-active-resolve]
+## Minimum lock age required to trigger best-effort active resolve for txn-file
+## locks seen on split paths. Set to "0s" to disable active resolve entirely.
+# threshold = "30s"
+
+## Maximum concurrent active-resolve tasks on this store.
+# concurrency = 4
+
 [coprocessor]
 ## When it is set to `true`, TiKV will try to split a Region with table prefix if that Region
 ## crosses tables.
@@ -1338,6 +1346,17 @@
 ## Estimated CPU time per request in microseconds.
 ## Used as initial token allocation for each request.
 # estimated-cpu-per-request-us = 1000
+
+## Enable the low-priority DAG global CPU bucket.
+## When enabled, local unary/batch DAG requests with low priority share one
+## node-local CPU budget in addition to their real keyspace quota.
+## Hot update supported.
+# low-priority-dag-global-enabled = false
+
+## The fraction of the global read CPU budget reserved for low-priority DAG.
+## Range: [0.0, 1.0]. 0 is equivalent to disabling the low-priority bucket.
+## Hot update supported.
+# low-priority-dag-global-ratio = 0.6
 
 ## Keyspace-specific estimated CPU time per request in microseconds.
 ## When adaptive estimation is enabled, these values are used as initial estimates.

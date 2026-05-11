@@ -19,7 +19,6 @@ use kvengine::{
         ChecksumType, blobtable::builder::BlobTableBuildOptions, schema_file::build_schema_file,
     },
 };
-use kvproto::pdpb::CheckPolicy;
 use load_data::task::LoadDataConfig;
 use native_br::{backup, backup_worker, restore::RestoreConfig, rfengine_cache::RfEngineCache};
 use pd_client::PdClient;
@@ -293,6 +292,7 @@ fn test_random_all_impl(use_builtin_dfs: bool) {
                     ..Default::default()
                 }),
                 keyspace_manager.clone(),
+                switches.txn_file_pessimistic,
                 TIMEOUT,
             ));
         }
@@ -534,14 +534,13 @@ fn prepare_cluster(
     cluster.wait_region_replicated(&[], 3);
     let pd_client = cluster.get_pd_client();
     pd_client.disable_default_operator();
-    let region0 = pd_client.get_all_regions().first().unwrap().clone();
 
     // Split keyspaces.
     let mut keyspace_keys = vec![];
     let mut keyspaces: Vec<u32> = vec![];
     let mut data_keys = vec![];
     let mut next_table_id = 1; // Table id is global unique. See `TableMeta::new`.
-    for _ in 0..initial_keyspace_count {
+    for idx in 0..initial_keyspace_count {
         // New keyspace must allocated by keyspace manager to avoid conflicts.
         // TODO: test for default keyspace.
         let keyspace_id = cluster.keyspace_manager().new_keyspace_id(1);
@@ -557,21 +556,44 @@ fn prepare_cluster(
                 data_keys.push(Key::from_raw(&key).into_encoded());
             }
         }
-
-        let cfg = KeyspaceEncryptionConfig { enabled: rng.gen() };
+        // Random tests want to exercise both legacy and metadata paths in one run.
+        // Split one keyspace range at a time so we never build a batch split with
+        // mixed intents.
+        let cfg = match idx {
+            0 => KeyspaceEncryptionConfig {
+                enabled: true,
+                bypass_mode_check: true,
+                ..Default::default()
+            },
+            1 => KeyspaceEncryptionConfig {
+                enabled: true,
+                cmek_id: Some("random".into()),
+                vendor: Some("test".into()),
+                bypass_mode_check: true,
+                ..Default::default()
+            },
+            _ => {
+                let encryption_enabled = rng.gen();
+                random_keyspace_encryption_config(&mut rng, encryption_enabled)
+            }
+        };
         match pd_client.set_keyspace_encryption(keyspace_id, cfg) {
             Ok(_) => {}
             Err(err) => {
                 panic!("set_keyspace_encryption failed: {:?}", err)
             }
         }
-    }
-    keyspace_keys.dedup();
-    let encoded_keys = keyspace_keys
+
+        let split_keys = [
+            ApiV2::get_txn_keyspace_prefix(keyspace_id),
+            ApiV2::get_txn_keyspace_prefix(keyspace_id + 1),
+        ]
         .iter()
         .map(|k| Key::from_raw(k).into_encoded())
-        .collect();
-    pd_client.must_split_region(region0, CheckPolicy::Usekey, encoded_keys);
+        .collect::<Vec<_>>();
+        block_on(pd_client.split_regions_with_retry(split_keys, Duration::from_secs(60))).unwrap();
+    }
+    keyspace_keys.dedup();
     cluster.wait_pd_region_min_count(keyspace_keys.len() + 1);
     let keyspace_names = keyspaces
         .iter()
@@ -699,6 +721,7 @@ pub(crate) struct Switches {
     pub enable_rfengine_cache: bool,
     pub enable_blob: bool,
     pub restore_lower_memory: bool,
+    pub txn_file_pessimistic: bool,
 }
 
 impl Switches {
@@ -711,6 +734,7 @@ impl Switches {
         let enable_rfengine_cache = env_switch_opt("ENABLE_RFENGINE_CACHE", 0);
         let enable_blob = env_switch_opt("ENABLE_BLOB", 1);
         let lower_memory = rng.gen_bool(0.5);
+        let txn_file_pessimistic = env_switch_opt("TXN_FILE_PESSIMISTIC", 0);
 
         Self {
             ia_table_ratio,
@@ -720,6 +744,7 @@ impl Switches {
             enable_rfengine_cache,
             enable_blob,
             restore_lower_memory: lower_memory,
+            txn_file_pessimistic,
         }
     }
 }

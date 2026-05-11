@@ -58,6 +58,7 @@ use tikv_util::{
     time::{Instant, ThreadReadId},
     warn,
 };
+use trace_event::types::TraceContext;
 use txn_types::WriteBatchFlags;
 
 use crate::*;
@@ -234,7 +235,8 @@ impl<T: Simulator> Cluster<T> {
         let master_key = self
             .dfs
             .get_runtime()
-            .block_on(self.cfg.security.new_master_key());
+            .block_on(self.cfg.security.new_master_key())
+            .unwrap_or_else(|e| panic!("failed to decrypt test master key: {}", e));
         let engines = self.do_create_engine(&dir, master_key);
         (engines, dir)
     }
@@ -1457,7 +1459,7 @@ impl<T: Simulator> Cluster<T> {
         req.mut_header()
             .set_flags(WriteBatchFlags::FLASHBACK.bits());
         let router = self.sim.rl().get_router(store_id).unwrap();
-        router.send_command(req, cb);
+        router.send_command(req, TraceContext::default(), cb);
     }
 
     pub fn must_split(&mut self, region: &metapb::Region, split_key: &[u8]) {

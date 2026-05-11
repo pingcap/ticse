@@ -9,7 +9,7 @@ use api_version::{KvFormat, test_kv_format_impl};
 use cdc::{Task, Validate};
 use concurrency_manager::ConcurrencyManager;
 use futures::{SinkExt, executor::block_on};
-use grpcio::WriteFlags;
+use grpcio::{ClientDuplexSender, WriteFlags};
 use kvproto::{cdcpb::*, kvrpcpb::*, metapb::PeerRole};
 use pd_client::PdClient;
 use raft::eraftpb::MessageType;
@@ -93,6 +93,42 @@ fn must_get_stable_transfer_leader_target(
             leader
         );
         sleep_ms(100);
+    }
+}
+
+/// Retries a CDC subscribe until the stream emits `Initialized`, tolerating
+/// transient `region_not_found` while the region becomes readable.
+fn subscribe_until_initialized(
+    req_tx: &mut ClientDuplexSender<ChangeDataRequest>,
+    receive_event: &dyn Fn(bool) -> ChangeDataEvent,
+    req: &ChangeDataRequest,
+    context: &str,
+) {
+    let region_id = req.get_region_id();
+    let timer = Instant::now();
+    loop {
+        block_on(req_tx.send((req.clone(), WriteFlags::default()))).unwrap();
+        let mut events = receive_event(false).events.to_vec();
+        assert_eq!(events.len(), 1);
+        match events.pop().unwrap().event.unwrap() {
+            Event_oneof_event::Entries(es) => {
+                assert!(es.entries.len() == 1, "{:?}", es);
+                let e = &es.entries[0];
+                assert_eq!(e.get_type(), EventLogType::Initialized, "{:?}", es);
+                return;
+            }
+            Event_oneof_event::Error(err) if err.has_region_not_found() => {
+                assert!(
+                    timer.elapsed() <= Duration::from_secs(5),
+                    "timed out waiting for region {} to initialize, context = {}, last error = {:?}",
+                    region_id,
+                    context,
+                    err
+                );
+                sleep_ms(20);
+            }
+            other => panic!("unknown event {:?}", other),
+        }
     }
 }
 
@@ -570,7 +606,8 @@ fn test_cdc_stale_epoch_after_region_ready_impl<F: KvFormat>() {
     // Like `test_cdc_not_leader`, avoid the left-most pre-split region. This
     // case wants a region that is already ready so a zero epoch is rejected as
     // stale, not one that is still finishing leader election after bootstrap.
-    let region_id = suite.cluster.get_region(b"xkey1").id;
+    let (region, _) = must_get_stable_region_and_leader(&mut suite, b"xkey1");
+    let region_id = region.get_id();
     let req = suite.new_changedata_request(region_id);
     let (mut req_tx, event_feed_wrap, receive_event) =
         new_event_feed(suite.get_region_cdc_client(region_id));
@@ -604,7 +641,16 @@ fn test_cdc_stale_epoch_after_region_ready_impl<F: KvFormat>() {
         other => panic!("unknown event {:?}", other),
     }
 
+    // The zero-epoch request only proves CDC can reject stale epochs. Bootstrap
+    // may still be finishing replica changes and can move leadership after that
+    // response is returned. Reconnect through the current stable leader before
+    // retrying with the real epoch, otherwise the old stream can race into a
+    // transient `NotLeader`.
+    let (stable_region, _) = must_get_stable_region_and_leader(&mut suite, b"xkey1");
+    assert_eq!(stable_region.get_id(), region_id);
     req.set_region_epoch(suite.get_context(region_id).take_region_epoch());
+    let (mut req_tx, resp_rx) = suite.get_region_cdc_client(region_id).event_feed().unwrap();
+    let _resp_rx = event_feed_wrap.replace(Some(resp_rx));
     block_on(req_tx.send((req, WriteFlags::default()))).unwrap();
     // Must receive epoch not match error.
     let mut events = receive_event(false).events.to_vec();
@@ -916,18 +962,12 @@ fn test_region_split() {
     // brief window. Wait until CDC can resolve the region again before
     // re-subscribing, otherwise the request can race into `region_not_found`.
     suite.cluster.wait_region_info_ready(region);
+    let mut subscribe_until_initialized = |req: ChangeDataRequest, context: &str| {
+        subscribe_until_initialized(&mut req_tx, receive_event.as_ref(), &req, context);
+    };
+
     req.set_region_epoch(region.get_region_epoch().clone());
-    block_on(req_tx.send((req.clone(), WriteFlags::default()))).unwrap();
-    let mut events = receive_event(false).events.to_vec();
-    assert_eq!(events.len(), 1);
-    match events.pop().unwrap().event.unwrap() {
-        Event_oneof_event::Entries(es) => {
-            assert!(es.entries.len() == 1, "{:?}", es);
-            let e = &es.entries[0];
-            assert_eq!(e.get_type(), EventLogType::Initialized, "{:?}", es);
-        }
-        other => panic!("unknown event {:?}", other),
-    }
+    subscribe_until_initialized(req.clone(), "after split");
 
     // Try to subscribe region again.
     let region1 = split_regions
@@ -935,19 +975,10 @@ fn test_region_split() {
         .find(|region| region.get_id() != req.get_region_id())
         .unwrap();
     suite.cluster.wait_region_info_ready(region1);
-    req.region_id = region1.get_id();
-    req.set_region_epoch(region1.get_region_epoch().clone());
-    block_on(req_tx.send((req, WriteFlags::default()))).unwrap();
-    let mut events = receive_event(false).events.to_vec();
-    assert_eq!(events.len(), 1);
-    match events.pop().unwrap().event.unwrap() {
-        Event_oneof_event::Entries(es) => {
-            assert!(es.entries.len() == 1, "{:?}", es);
-            let e = &es.entries[0];
-            assert_eq!(e.get_type(), EventLogType::Initialized, "{:?}", es);
-        }
-        other => panic!("unknown event {:?}", other),
-    }
+    let mut req1 = req;
+    req1.region_id = region1.get_id();
+    req1.set_region_epoch(region1.get_region_epoch().clone());
+    subscribe_until_initialized(req1, "after split 1");
 
     // Make sure resolved ts can be advanced normally.
     let mut counter = 0;
@@ -993,20 +1024,8 @@ fn test_duplicate_subscribe_impl<F: KvFormat>() {
     let req = suite.new_changedata_request(region_id);
     let (mut req_tx, event_feed_wrap, receive_event) =
         new_event_feed(suite.get_region_cdc_client(region_id));
-    block_on(req_tx.send((req.clone(), WriteFlags::default()))).unwrap();
-    // Make sure region 1 is registered.
-    let mut events = receive_event(false).events.to_vec();
-    assert_eq!(events.len(), 1);
-    match events.pop().unwrap().event.unwrap() {
-        // Even if there is no write,
-        // it should always outputs an Initialized event.
-        Event_oneof_event::Entries(es) => {
-            assert!(es.entries.len() == 1, "{:?}", es);
-            let e = &es.entries[0];
-            assert_eq!(e.get_type(), EventLogType::Initialized, "{:?}", es);
-        }
-        other => panic!("unknown event {:?}", other),
-    }
+    suite.cluster.wait_region_info_ready(&region);
+    subscribe_until_initialized(&mut req_tx, receive_event.as_ref(), &req, "");
     // Try to subscribe again.
     block_on(req_tx.send((req, WriteFlags::default()))).unwrap();
     let mut events = receive_event(false).events.to_vec();
