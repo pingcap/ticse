@@ -132,3 +132,12 @@ pub fn new_lock_mutation(key: Vec<u8>) -> Mutation {
         ..Default::default()
     }
 }
+
+pub fn new_shared_lock_mutation(key: Vec<u8>) -> Mutation {
+    Mutation {
+        key: key.into(),
+        value: vec![].into(),
+        op: kvrpcpb::Op::SharedLock,
+        ..Default::default()
+    }
+}

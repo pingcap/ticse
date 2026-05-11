@@ -27,6 +27,7 @@ use tikv_util::{
 };
 use tokio::task::spawn_local;
 use tracker::GLOBAL_TRACKERS;
+use txn_types::LockInfoExt;
 
 use super::{config::Config, deadlock::Scheduler as DetectorScheduler, metrics::*};
 use crate::storage::{
@@ -204,6 +205,7 @@ pub(crate) struct Waiter {
     pub diag_ctx: DiagnosticContext,
     delay: Delay,
     start_waiting_time: Instant,
+    last_updated_time: Option<Instant>,
 }
 
 impl Waiter {
@@ -225,6 +227,7 @@ impl Waiter {
             delay: Delay::new(deadline),
             diag_ctx,
             start_waiting_time,
+            last_updated_time: None,
         }
     }
 
@@ -265,9 +268,13 @@ impl Waiter {
         self.cancel(None)
     }
 
-    fn cancel_for_timeout(self, _skip_resolving_lock: bool) -> KeyLockWaitInfo {
-        let lock_info = self.wait_info.lock_info.clone();
-        // lock_info.set_skip_resolving_lock(skip_resolving_lock);
+    fn cancel_for_timeout(self) -> KeyLockWaitInfo {
+        let mut lock_info = self.wait_info.lock_info.clone();
+        lock_info.set_duration_to_last_update_ms(
+            self.last_updated_time
+                .map(|t| (t.elapsed().as_millis() as u64).max(1))
+                .unwrap_or_default(),
+        );
         let error = MvccError::from(MvccErrorInner::KeyIsLocked(lock_info));
         self.cancel(Some(StorageError::from(TxnError::from(error))))
     }
@@ -341,20 +348,36 @@ impl WaitTable {
         Some(waiter)
     }
 
-    fn update_waiter(&mut self, update_event: &UpdateWaitForEvent) -> Option<KeyLockWaitInfo> {
+    fn update_waiter(
+        &mut self,
+        update_event: &UpdateWaitForEvent,
+        now: Instant,
+    ) -> Option<(KeyLockWaitInfo, DiagnosticContext)> {
         let waiter = self.waiter_pool.get_mut(&update_event.token)?;
+        waiter.last_updated_time = Some(now);
 
         assert_eq!(waiter.wait_info.key, update_event.wait_info.key);
 
-        if waiter.wait_info.lock_digest.ts == update_event.wait_info.lock_digest.ts {
+        // NOTE: `maybe_shared_lock_shrink` should be false currently. Because
+        // update_waiter is only triggered by UpdateWaitForEvent from
+        // LockWaitQueues::update_lock_wait, which is fed by `new_acquired_locks`.
+        // Shared-lock shrink (e.g. rollback/commit removing a sub-lock) writes
+        // SharedLocks with `is_new = false`, so it doesn't enter `new_locks`
+        // and thus won't emit update_wait_for events. However, if the production
+        // pipeline starts reporting shared-lock updates in the future, we should update
+        // the waiter even when the ts is unchanged.
+        let maybe_shared_lock_shrink = waiter.wait_info.lock_info.is_shared_lock()
+            && update_event.wait_info.lock_info.is_shared_lock();
+        if !maybe_shared_lock_shrink
+            && waiter.wait_info.lock_digest.ts == update_event.wait_info.lock_digest.ts
+        {
             // Unchanged.
             return None;
         }
 
         let result = std::mem::replace(&mut waiter.wait_info, update_event.wait_info.clone());
-        waiter.diag_ctx = update_event.diag_ctx.clone();
 
-        Some(result)
+        Some((result, waiter.diag_ctx.clone()))
     }
 
     fn take_waiter_by_lock_digest(
@@ -518,7 +541,7 @@ impl WaiterManager {
             let mut wait_table = wait_table.borrow_mut();
             if let Some(waiter) = wait_table.take_waiter(token) {
                 let start_ts = waiter.start_ts;
-                let wait_info = waiter.cancel_for_timeout(false);
+                let wait_info = waiter.cancel_for_timeout();
                 detector_scheduler.clean_up_wait_for(start_ts, wait_info);
             }
         });
@@ -544,18 +567,20 @@ impl WaiterManager {
 
     fn handle_update_wait_for(&mut self, events: Vec<UpdateWaitForEvent>) {
         let mut wait_table = self.wait_table.borrow_mut();
+        let now = Instant::now();
         for event in events {
-            let previous_wait_info = wait_table.update_waiter(&event);
+            let previous_wait_info = wait_table.update_waiter(&event, now);
 
             if event.is_first_lock {
                 continue;
             }
 
-            if let Some(previous_wait_info) = previous_wait_info {
-                self.detector_scheduler
-                    .clean_up_wait_for(event.start_ts, previous_wait_info);
-                self.detector_scheduler
-                    .detect(event.start_ts, event.wait_info, event.diag_ctx);
+            if let Some((_previous_wait_info, _diag_ctx)) = previous_wait_info {
+                // Cloud engine currently rejects allow_lock_with_conflict, so
+                // all surviving waiters here are legacy waiters. Upstream only
+                // re-runs deadlock detection for resumable waiters whose
+                // wait-for edges can change after an update, so skip the
+                // cleanup/re-detect churn in this fork.
             }
         }
     }
@@ -577,6 +602,10 @@ impl WaiterManager {
             .borrow_mut()
             .take_waiter_by_lock_digest(lock, waiter_ts);
         if let Some(waiter) = waiter {
+            if waiter.wait_info.lock_info.is_shared_lock() {
+                self.detector_scheduler
+                    .clean_up_wait_for(waiter_ts, waiter.wait_info.clone());
+            }
             waiter.cancel_for_deadlock(lock, key, deadlock_key_hash, wait_chain);
         }
     }
@@ -680,6 +709,7 @@ pub mod tests {
             diag_ctx: DiagnosticContext::default(),
             delay: Delay::new(Instant::now()),
             start_waiting_time: Instant::now(),
+            last_updated_time: None,
         }
     }
 
@@ -876,7 +906,7 @@ pub mod tests {
     #[test]
     fn test_waiter_notify() {
         let (waiter, lock_info, f) = new_test_waiter(10.into(), 20.into(), 20);
-        waiter.cancel_for_timeout(false);
+        waiter.cancel_for_timeout();
         expect_key_is_locked(block_on(f).unwrap(), lock_info);
 
         // Deadlock
@@ -909,7 +939,7 @@ pub mod tests {
         waiter.reset_timeout(Instant::now() + Duration::from_millis(100));
         let (tx, rx) = mpsc::sync_channel(1);
         let f = waiter.on_timeout(move || tx.send(1).unwrap());
-        waiter.cancel_for_timeout(false);
+        waiter.cancel_for_timeout();
         assert_elapsed(|| block_on(f), 0, 200);
         rx.try_recv().unwrap_err();
     }
@@ -1042,6 +1072,59 @@ pub mod tests {
         assert_eq!(e.get_wait_for_txn(), 1);
         assert_eq!(e.get_key_hash(), 0);
         assert!(wait_for_entries.is_empty());
+    }
+
+    #[test]
+    fn test_wait_table_update_shared_waiter_when_lock_ts_is_unchanged() {
+        let waiter_count = Arc::new(AtomicUsize::new(0));
+        let mut wait_table = WaitTable::new(Arc::clone(&waiter_count));
+
+        let waiter_ts = TimeStamp::new(10);
+        let lock_ts = TimeStamp::new(20);
+        let token = LockWaitToken(Some(1));
+        let (mut waiter, ..) = new_test_waiter(waiter_ts, lock_ts, 20);
+        waiter
+            .wait_info
+            .lock_info
+            .set_lock_type(kvproto::kvrpcpb::Op::SharedLock);
+        waiter.wait_info.lock_info.set_lock_ttl(1000);
+        wait_table.add_waiter(token, waiter);
+        assert_eq!(waiter_count.fetch_add(1, Ordering::SeqCst), 0);
+
+        let mut updated_lock_info = LockInfo::default();
+        updated_lock_info.set_key(b"foo".to_vec());
+        updated_lock_info.set_lock_version(lock_ts.into_inner());
+        updated_lock_info.set_primary_lock(b"bar".to_vec());
+        updated_lock_info.set_lock_ttl(2000);
+        updated_lock_info.set_txn_size(16);
+        updated_lock_info.set_lock_type(kvproto::kvrpcpb::Op::SharedLock);
+
+        let updated_wait_info = KeyLockWaitInfo {
+            key: Key::from_raw(b"foo"),
+            lock_digest: LockDigest {
+                ts: lock_ts,
+                hash: 20,
+            },
+            lock_info: updated_lock_info.clone(),
+        };
+        let event = UpdateWaitForEvent {
+            token,
+            start_ts: waiter_ts,
+            is_first_lock: false,
+            wait_info: updated_wait_info,
+        };
+
+        let (previous_wait_info, _diag_ctx) = wait_table
+            .update_waiter(&event, Instant::now())
+            .expect("shared waiter should refresh even when lock ts is unchanged");
+        assert_eq!(previous_wait_info.lock_info.get_lock_ttl(), 1000);
+
+        let waiter = wait_table.waiter_pool.get(&token).unwrap();
+        assert_eq!(waiter.wait_info.lock_info.get_lock_ttl(), 2000);
+        assert_eq!(
+            waiter.wait_info.lock_info.get_lock_type(),
+            kvproto::kvrpcpb::Op::SharedLock
+        );
     }
 
     fn start_waiter_manager(

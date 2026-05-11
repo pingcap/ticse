@@ -382,6 +382,7 @@ mod tests {
             old_values: Default::default(),
             one_pc: false,
             req_type: ReqType::Prewrite,
+            shared_lock_lifecycle: false,
             for_flashback: false,
         });
 

@@ -35,7 +35,10 @@ use trace_event::types::EventFieldValue;
 
 use crate::{
     Error, RaftRouter, Result,
-    store::{ProposalContext, SPLIT_FLAG_ENCRYPTION_KEYS, SPLIT_FLAG_ENCRYPTION_METAS, StoreMsg},
+    store::{
+        ProposalContext, SPLIT_FLAG_ENCRYPTION_KEYS, SPLIT_FLAG_ENCRYPTION_METAS, StoreMsg,
+        metrics::RAFT_ENTRY_CRYPT_DURATION,
+    },
 };
 
 /// WARNING: `NORMAL_REQ_CHECK_VER` and `NORMAL_REQ_CHECK_CONF_VER` **MUST NOT**
@@ -235,6 +238,7 @@ pub fn parse_raft_cmd(
     let proposal_ctx = ProposalContext::from_bytes(entry.get_context());
     let index = entry.index;
     if proposal_ctx.contains(ProposalContext::ENCRYPTED) {
+        let timer = tikv_util::time::Instant::now_coarse();
         let encryption_header = data.get_u32();
         let encryption_key = encryption_key
             .unwrap()
@@ -242,6 +246,11 @@ pub fn parse_raft_cmd(
             .unwrap();
         decryption_buf.truncate(0);
         encryption_key.decrypt(data, tag.id_ver.id(), entry.index as u32, decryption_buf);
+        if !encryption_key.is_noop() {
+            RAFT_ENTRY_CRYPT_DURATION
+                .decrypt
+                .observe(timer.saturating_elapsed().as_secs_f64());
+        }
         parse_data_at(decryption_buf, index, tag)
     } else {
         parse_data_at(data, index, tag)
