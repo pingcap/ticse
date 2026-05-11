@@ -818,6 +818,11 @@ impl SegmentDataContext {
             segments: Arc::new(LocalSegmentMap::default()),
         }
     }
+
+    #[cfg(test)]
+    pub(crate) fn set_segment_data_for_test(&self, ident: FileSegmentIdent, data: FileSegmentData) {
+        self.segments.set_segment_data(ident, data);
+    }
 }
 
 const MANIFEST_FORMAT_VER: u8 = 1;
