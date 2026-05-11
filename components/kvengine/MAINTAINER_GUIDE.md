@@ -997,6 +997,9 @@ Why:
 - `prepare_merge` switches memtables and creates a new shard version.
 - New shard inherits parent id to enable initial flush.
 - Background tasks are cleared to avoid using stale versions.
+- `new_shard_version` must carry forward cached store-usage summaries when it
+  reuses the same persisted files; prepare-merge does not recompute shard stats
+  before the new version becomes visible to store-level usage collection.
 
 ### 22.4 Commit Merge
 
@@ -1138,6 +1141,12 @@ Why:
 - Value cache hit/fill metrics indicate caching efficiency.
 - IA metrics track sync reads and cache behavior.
 - Stats APIs provide per-shard and per-level size information.
+- `Engine::get_all_shard_stats()` is a full diagnostic walk: it clones shard
+  state and recomputes per-file/per-level stats on demand. Do not use it in
+  periodic heartbeat or metrics paths.
+- Periodic store-usage collection should use the lightweight cached stats path
+  (`collect_store_usage_stats`), which reuses summaries refreshed by
+  `Shard::refresh_states()` and only reads live memtable state on demand.
 
 ### 26.2 Debug Features
 
