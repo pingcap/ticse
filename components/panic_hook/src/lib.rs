@@ -1,5 +1,5 @@
 // Copyright 2018 TiKV Project Authors. Licensed under Apache-2.0.
-
+// Modifications Copyright 2022 PingCAP, Inc.
 //! A simple panic hook that allows skipping printing stack trace conditionally.
 //!
 //! This crate is only for use during testing - in production, any panic in TiKV

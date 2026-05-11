@@ -1,3 +1,5 @@
+// Copyright 2024 PingCAP, Inc.
+
 use std::{path::PathBuf, sync::Arc};
 
 use bytes::Buf;
