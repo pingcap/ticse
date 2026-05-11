@@ -1434,6 +1434,8 @@ pub struct CpuThrottleManager {
     adaptive_estimator: Option<Arc<AdaptiveEstimator>>,
     /// Dedicated adaptive estimator for low-priority DAG requests
     low_priority_dag_adaptive_estimator: Option<Arc<AdaptiveEstimator>>,
+    /// Last published low-priority DAG estimate per keyspace
+    low_priority_dag_estimated_cpu_per_request_us_last_reported: DashMap<u32, AtomicU64>,
     /// Last time "Global CPU exhausted" warning was logged
     last_global_exhausted_log: Arc<RwLock<Instant>>,
     /// Last time "Keyspace CPU exhausted" warning was logged
@@ -1586,6 +1588,7 @@ impl CpuThrottleManager {
             };
         let keyspace_estimated_cpu_per_request_us =
             Arc::new(keyspace_estimated_cpu_per_request_us_map);
+        let low_priority_dag_estimated_cpu_per_request_us_last_reported = DashMap::new();
         let keyspace_burst_enabled = DashMap::new();
         for (keyspace_id, enabled) in
             CpuThrottleConfig::parse_keyspace_burst_enabled(&config.keyspace_burst_enabled)
@@ -1669,6 +1672,7 @@ impl CpuThrottleManager {
             enforce_global_limit_enabled,
             debug_enabled,
             keyspace_estimated_cpu_per_request_us,
+            low_priority_dag_estimated_cpu_per_request_us_last_reported,
             keyspace_burst_enabled,
             adaptive_estimator,
             low_priority_dag_adaptive_estimator,
@@ -2776,6 +2780,8 @@ impl CpuThrottleManager {
         let _ = CPU_THROTTLE_KEYSPACE_REFILL_RATE.remove_label_values(&[keyspace_label]);
         let _ = CPU_THROTTLE_KEYSPACE_INFLIGHT_US.remove_label_values(&[keyspace_label]);
         let _ = CPU_THROTTLE_KEYSPACE_DEBT_US.remove_label_values(&[keyspace_label]);
+        self.low_priority_dag_estimated_cpu_per_request_us_last_reported
+            .remove(&keyspace_id);
         let _ = CPU_THROTTLE_LOW_PRIORITY_DAG_ESTIMATED_CPU_PER_REQUEST_US
             .remove_label_values(&[keyspace_label]);
         remove_keyspace_label(keyspace_id);
@@ -2858,10 +2864,31 @@ impl CpuThrottleManager {
         let cap = self.get_low_priority_dag_capacity_cap(keyspace_id);
         let estimated = estimated.min(cap).max(1);
 
-        let keyspace_label = keyspace_label(keyspace_id);
-        CPU_THROTTLE_LOW_PRIORITY_DAG_ESTIMATED_CPU_PER_REQUEST_US
-            .with_label_values(&[keyspace_label.as_ref()])
-            .set(clamp_gauge_value(estimated));
+        let should_publish = match self
+            .low_priority_dag_estimated_cpu_per_request_us_last_reported
+            .get(&keyspace_id)
+        {
+            Some(last_reported) => {
+                if last_reported.load(Ordering::Relaxed) == estimated {
+                    false
+                } else {
+                    last_reported.store(estimated, Ordering::Relaxed);
+                    true
+                }
+            }
+            None => {
+                self.low_priority_dag_estimated_cpu_per_request_us_last_reported
+                    .insert(keyspace_id, AtomicU64::new(estimated));
+                true
+            }
+        };
+
+        if should_publish {
+            let keyspace_label = keyspace_label(keyspace_id);
+            CPU_THROTTLE_LOW_PRIORITY_DAG_ESTIMATED_CPU_PER_REQUEST_US
+                .with_label_values(&[keyspace_label.as_ref()])
+                .set(clamp_gauge_value(estimated));
+        }
 
         estimated
     }
