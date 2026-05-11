@@ -1,6 +1,5 @@
 // Copyright 2019 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2022 PingCAP, Inc.
-
 //! A generic TiKV storage engine
 //!
 //! This is a work-in-progress attempt to abstract all the features needed by

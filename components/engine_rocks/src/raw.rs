@@ -1,6 +1,5 @@
 // Copyright 2020 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2022 PingCAP, Inc.
-
 //! Reexports from the rocksdb crate
 //!
 //! This is a temporary artifact of refactoring. It exists to provide downstream

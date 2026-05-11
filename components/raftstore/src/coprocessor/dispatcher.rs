@@ -1,6 +1,5 @@
 // Copyright 2016 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2022 PingCAP, Inc.
-
 // #[PerformanceCriticalPath] called by Fsm on_ready_compute_hash
 use std::{mem, ops::Deref};
 

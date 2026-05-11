@@ -1,6 +1,5 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2022 PingCAP, Inc.
-
 /// A function that will transform a rocksdb error to engine trait error.
 ///
 /// r stands for rocksdb, e stands for engine_trait.

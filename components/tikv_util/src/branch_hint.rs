@@ -1,5 +1,4 @@
 // Copyright 2026 PingCAP, Inc.
-
 //
 // Branch prediction helpers. Adapted from the hashbrown crate
 // (https://github.com/rust-lang/hashbrown), which is dual-licensed under

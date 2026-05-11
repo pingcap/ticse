@@ -1,6 +1,5 @@
 // Copyright 2024 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2026 PingCAP, Inc.
-
 //! This module contains utilities to manage and retrieve the health status of
 //! TiKV instance in a unified way.
 //!

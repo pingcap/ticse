@@ -1,5 +1,4 @@
 // Copyright 2025 PingCAP, Inc.
-
 //! Utilities for handling TiDB (not SST) table IDs.
 
 use std::{

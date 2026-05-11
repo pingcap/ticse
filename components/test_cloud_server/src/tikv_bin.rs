@@ -1,5 +1,4 @@
 // Copyright 2024 PingCAP, Inc.
-
 //! Helpers to start/stop tikv-server & tikv-worker binary for tests.
 
 use std::{

@@ -1,5 +1,4 @@
 // Copyright 2024 PingCAP, Inc.
-
 //! Common utilities for building workload run by SQLs.
 
 use std::time::Duration;

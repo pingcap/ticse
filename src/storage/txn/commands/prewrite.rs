@@ -1,6 +1,5 @@
 // Copyright 2020 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2022 PingCAP, Inc.
-
 // #[PerformanceCriticalPath]
 //! Functionality for handling optimistic and pessimistic prewrites. These are
 //! separate commands (although maybe they shouldn't be since there is only one

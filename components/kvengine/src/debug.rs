@@ -1,5 +1,4 @@
 // Copyright 2025 PingCAP, Inc.
-
 // Require "debug_assertions" to ensure that the tracer codes are not in
 // release build.
 #![cfg(all(debug_assertions, feature = "debug-trace-mem-table"))]

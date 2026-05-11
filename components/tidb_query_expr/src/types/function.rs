@@ -1,6 +1,5 @@
 // Copyright 2019 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2022 PingCAP, Inc.
-
 //! People implementing RPN functions with fixed argument type and count don't
 //! necessarily need to understand how `Evaluator` and `RpnDef` work. There's a
 //! procedural macro called `rpn_fn` defined in `tidb_query_codegen` to help you

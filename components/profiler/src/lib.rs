@@ -1,6 +1,5 @@
 // Copyright 2019 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2022 PingCAP, Inc.
-
 //! Profile a part of the code using CPU Profiler from gperftools or Callgrind.
 //! Supports Linux and macOS.
 //!

@@ -1,6 +1,5 @@
 // Copyright 2019 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2022 PingCAP, Inc.
-
 //! Iteration over engines and snapshots.
 //!
 //! For the purpose of key/value iteration, TiKV defines its own `Iterator`

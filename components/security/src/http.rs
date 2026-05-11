@@ -1,5 +1,4 @@
 // Copyright 2023 PingCAP, Inc.
-
 // TODO(iosmanthus): introduce TLS support for the whole integration test.
 
 use std::{

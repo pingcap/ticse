@@ -1,5 +1,4 @@
 // Copyright 2025 PingCAP, Inc.
-
 //! ServiceSafepointManager manages service safepoints for changefeeds.
 //!
 //! Ref: https://github.com/pingcap/tiflow/blob/release-8.5/pkg/txnutil/gc/doc.go

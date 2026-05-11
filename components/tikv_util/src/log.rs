@@ -1,6 +1,5 @@
 // Copyright 2020 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2022 PingCAP, Inc.
-
 /// Logs a critical level message using the slog global logger.
 #[macro_export]
 macro_rules! crit( ($($args:tt)+) => {

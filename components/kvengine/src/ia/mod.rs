@@ -1,5 +1,4 @@
 // Copyright 2024 PingCAP, Inc.
-
 //! Infrequent Access File & Relevant Components.
 //!
 //! Used for the scene where the data is infrequently accessed. The files are

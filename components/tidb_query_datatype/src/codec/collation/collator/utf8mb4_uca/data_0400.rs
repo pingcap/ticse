@@ -1,6 +1,5 @@
 // Copyright 2020 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2022 PingCAP, Inc.
-
 // Created from https://www.unicode.org/Public/UCA/4.0.0/allkeys-4.0.0.txt
 
 use super::{super::PADDING_SPACE, UnicodeVersion};

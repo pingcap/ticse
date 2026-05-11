@@ -1,5 +1,4 @@
 // Copyright 2026 PingCAP, Inc.
-
 //! A module contains test cases for lease read on Raft leader.
 
 use std::{

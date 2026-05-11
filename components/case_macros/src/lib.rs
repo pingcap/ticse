@@ -1,6 +1,5 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2024 PingCAP, Inc.
-
 //! Procedural macros used for case conversion.
 
 use proc_macro::{Group, Literal, TokenStream, TokenTree};

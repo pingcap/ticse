@@ -1,5 +1,4 @@
 // Copyright 2026 PingCAP, Inc.
-
 //! Lazy shard loading helpers for `ReplicationWorker`.
 
 use std::sync::Arc;

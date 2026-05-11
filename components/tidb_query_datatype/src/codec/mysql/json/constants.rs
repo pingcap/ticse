@@ -1,6 +1,5 @@
 // Copyright 2020 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2022 PingCAP, Inc.
-
 // Inlined json literal value
 pub const JSON_LITERAL_NIL: u8 = 0x00;
 pub const JSON_LITERAL_TRUE: u8 = 0x01;

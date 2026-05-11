@@ -1,6 +1,5 @@
 // Copyright 2020 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2022 PingCAP, Inc.
-
 //! Useful functions for custom test framework.
 //!
 //! See https://doc.rust-lang.org/unstable-book/language-features/custom-test-frameworks.html.

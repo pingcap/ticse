@@ -1,5 +1,4 @@
 // Copyright 2024 PingCAP, Inc.
-
 //! An *Single-Threading* implementation of S3-FIFO algorithm.
 
 use std::{
