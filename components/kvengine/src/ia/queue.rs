@@ -160,9 +160,7 @@ impl fmt::Debug for FifoTask {
 }
 
 struct S3Fifo {
-    small_queue: Queue,
-    main_queue: Queue,
-    ghost_queue: Vec<Option<FileSegmentIdent>>,
+    queue_state: QueueState,
 
     /// Minimum interval to update `FileSegmentQueueInfo.freq`.
     freq_update_interval: Duration,
@@ -190,14 +188,8 @@ impl S3Fifo {
         #[cfg(not(any(test, feature = "testexport")))]
         assert!(small_cap.load(Ordering::Relaxed) > 0);
 
-        let main_queue_len = main_cap.load(Ordering::Relaxed) / avg_item_size;
-        let mut ghost_queue = vec![];
-        ghost_queue.resize(main_queue_len as usize, None);
         Self {
-            // items: Default::default(),
-            small_queue: Queue::new(small_cap, avg_item_size),
-            main_queue: Queue::new(main_cap, avg_item_size),
-            ghost_queue,
+            queue_state: QueueState::new(small_cap, main_cap, avg_item_size),
             freq_update_interval,
             task_tx,
             task_rx,
@@ -232,122 +224,48 @@ impl S3Fifo {
         }
     }
 
-    fn get_item_ref(&self, ident: FileSegmentIdent) -> Option<(&QueueItemMeta, QueueItemPos)> {
-        self.small_queue
-            .get(ident)
-            .map(|item| (item, QueueItemPos::Small))
-            .or_else(|| {
-                self.main_queue
-                    .get(ident)
-                    .map(|item| (item, QueueItemPos::Main))
-            })
-    }
-
     fn read(&mut self, ident: FileSegmentIdent, insert_main: bool) -> Result<QueueItemPos> {
         debug!("fifo.read"; "ident" => %ident);
-        let small_queue_cap = self.small_queue.capacity();
-        if small_queue_cap > 0 && ident.size() > small_queue_cap as u64 {
-            debug_assert!(false, "too large item: {:?} > {}", ident, small_queue_cap);
-            return Err(Error::IaMgr(format!(
-                "too large item, ident: {:?}, size: {}",
-                ident,
-                ident.size()
-            )));
-        }
-        let pos = if let Some((queue_item, pos)) = self.get_item_ref(ident) {
-            queue_item.access(self.freq_update_interval);
-            pos
-        } else if insert_main || small_queue_cap == 0 || self.is_in_ghost(ident) {
-            self.insert_main(ident);
-            QueueItemPos::Main
-        } else {
-            self.insert_small(ident);
-            QueueItemPos::Small
+        let pos = match self
+            .queue_state
+            .read(ident, insert_main, self.freq_update_interval)?
+        {
+            QueueReadResult::Hit(pos) => pos,
+            QueueReadResult::InsertSmall => {
+                self.queue_state.insert_small(ident);
+                let mut cap = None;
+                while let Some(action) = self.queue_state.evict_small(ident, &mut cap) {
+                    match action {
+                        SmallQueueAction::PromoteToMain(tail) => self.promote_to_main(tail),
+                        SmallQueueAction::Evict(tail) => self.evict_item(tail),
+                    }
+                }
+                QueueItemPos::Small
+            }
+            QueueReadResult::InsertMain => {
+                self.promote_to_main(ident);
+                QueueItemPos::Main
+            }
         };
         Ok(pos)
     }
 
-    fn insert_small(&mut self, ident: FileSegmentIdent) {
-        debug!("fifo.insert_small"; "ident" => %ident);
-        #[cfg(feature = "debug-trace-ia-segments")]
-        trace_segment_action(ident, SegmentAction::InsertSmall);
-
-        self.small_queue.push(ident);
-        self.evict_small(ident);
-    }
-
-    fn evict_small(&mut self, ident: FileSegmentIdent) {
-        debug!("fifo.evict_small"; "for" => %ident);
-        let mut cap = None;
-        while self.small_queue.is_oversize(&mut cap) {
-            let Some((tail, queue_item)) = self.small_queue.pop() else {
-                break;
-            };
-
-            debug!("fifo.evict_tail (small)";
-                "tail" => %tail,
-                "queue_item" => ?queue_item,
-                "for" => %ident);
-            #[cfg(feature = "debug-trace-ia-segments")]
-            trace_segment_action(tail, SegmentAction::EvictFromSmall);
-
-            if queue_item.freq() > 1 {
-                // Item meta is cleared when move to main queue.
-                self.insert_main(tail);
-            } else {
-                self.insert_ghost(tail);
-                self.evict_item(tail);
-            };
-        }
-    }
-
-    fn insert_main(&mut self, ident: FileSegmentIdent) {
+    fn promote_to_main(&mut self, ident: FileSegmentIdent) {
         debug!("fifo.insert_main"; "ident" => %ident);
         #[cfg(feature = "debug-trace-ia-segments")]
         trace_segment_action(ident, SegmentAction::InsertMain);
 
         let current = self.move_item_to_store(ident);
         if current.is_some() {
-            self.main_queue.push(ident);
-            self.evict_main(ident);
+            self.queue_state.insert_main(ident);
+            let mut cap = None;
+            while let Some(tail) = self.queue_state.evict_main(ident, &mut cap) {
+                self.evict_item(tail);
+            }
         } else {
             warn!("insert main: skip, segment data is not cached"; "ident" => %ident);
         }
-        ENGINE_IA_MANAGER_SEGMENTS_DISK_SIZE.set(self.main_queue.total_size);
-    }
-
-    fn evict_main(&mut self, ident: FileSegmentIdent) {
-        debug!("fifo.evict_main"; "for" => %ident);
-        let mut cap = None;
-        while self.main_queue.is_oversize(&mut cap) {
-            let Some((tail, queue_item)) = self.main_queue.pop_with_zero_freq() else {
-                break;
-            };
-            debug_assert_eq!(queue_item.freq(), 0);
-            debug!("fifo.evict_tail (main)";
-                "tail" => %tail,
-                "queue_item" => ?queue_item,
-                "for" => %ident);
-            #[cfg(feature = "debug-trace-ia-segments")]
-            trace_segment_action(tail, SegmentAction::EvictFromMain);
-
-            self.evict_item(tail);
-        }
-    }
-
-    fn is_in_ghost(&self, ident: FileSegmentIdent) -> bool {
-        let fingerprint = ident.fingerprint();
-        let idx = fingerprint as usize % self.ghost_queue.len();
-        self.ghost_queue[idx].as_ref().is_some_and(|&x| x == ident)
-    }
-
-    fn insert_ghost(&mut self, ident: FileSegmentIdent) {
-        #[cfg(feature = "debug-trace-ia-segments")]
-        trace_segment_action(ident, SegmentAction::InsertGhost);
-
-        let fingerprint = ident.fingerprint();
-        let idx = fingerprint as usize % self.ghost_queue.len();
-        self.ghost_queue[idx] = Some(ident);
+        ENGINE_IA_MANAGER_SEGMENTS_DISK_SIZE.set(self.queue_state.main_queue_total_size());
     }
 
     fn evict_item(&self, ident: FileSegmentIdent) {
@@ -393,8 +311,8 @@ impl S3Fifo {
     fn move_item_to_store(&self, ident: FileSegmentIdent) -> Option<FileSegmentData> {
         let segment_data = self.segment_data_ctx.get_segment_data(ident);
         match &segment_data {
-            Some(FileSegmentData::InMem(bytes)) => {
-                self.spawn_save_to_main_store(ident, bytes.clone());
+            Some(FileSegmentData::InMem(data)) => {
+                self.spawn_save_to_main_store(ident, data.bytes().clone());
             }
             Some(FileSegmentData::InStore) => {
                 debug!("move item: skip, already in main store"; "ident" => %ident);
@@ -467,14 +385,7 @@ impl S3Fifo {
 #[cfg(any(test, feature = "testexport"))]
 impl S3Fifo {
     fn get_item(&self, ident: FileSegmentIdent) -> Option<QueueItem> {
-        self.small_queue
-            .get(ident)
-            .map(|meta| QueueItem::from_small(meta.clone()))
-            .or_else(|| {
-                self.main_queue
-                    .get(ident)
-                    .map(|meta| QueueItem::from_main(meta.clone()))
-            })
+        self.queue_state.get_item(ident)
     }
 
     fn pending_tasks(&self) -> usize {
@@ -519,6 +430,17 @@ impl QueueItemMeta {
 pub enum QueueItemPos {
     Small,
     Main,
+}
+
+enum QueueReadResult {
+    Hit(QueueItemPos),
+    InsertSmall,
+    InsertMain,
+}
+
+enum SmallQueueAction {
+    PromoteToMain(FileSegmentIdent),
+    Evict(FileSegmentIdent),
 }
 
 #[derive(Clone, Debug)]
@@ -604,6 +526,406 @@ impl Queue {
 
     fn capacity(&self) -> i64 {
         self.cap.load(Ordering::Relaxed)
+    }
+}
+
+struct QueueState {
+    small_queue: Queue,
+    main_queue: Queue,
+    ghost_queue: Vec<Option<FileSegmentIdent>>,
+}
+
+impl QueueState {
+    fn new(small_cap: Arc<AtomicI64>, main_cap: Arc<AtomicI64>, avg_item_size: i64) -> Self {
+        assert!(avg_item_size > 0, "avg_item_size must be positive");
+        let main_queue_len = main_cap.load(Ordering::Relaxed) / avg_item_size;
+        let mut ghost_queue = vec![];
+        ghost_queue.resize(main_queue_len as usize, None);
+        Self {
+            small_queue: Queue::new(small_cap, avg_item_size),
+            main_queue: Queue::new(main_cap, avg_item_size),
+            ghost_queue,
+        }
+    }
+
+    fn get_item_ref(&self, ident: FileSegmentIdent) -> Option<(&QueueItemMeta, QueueItemPos)> {
+        self.small_queue
+            .get(ident)
+            .map(|item| (item, QueueItemPos::Small))
+            .or_else(|| {
+                self.main_queue
+                    .get(ident)
+                    .map(|item| (item, QueueItemPos::Main))
+            })
+    }
+
+    fn read(
+        &self,
+        ident: FileSegmentIdent,
+        insert_main: bool,
+        freq_update_interval: Duration,
+    ) -> Result<QueueReadResult> {
+        let small_queue_cap = self.small_queue.capacity();
+        if small_queue_cap > 0 && ident.size() > small_queue_cap as u64 {
+            debug_assert!(false, "too large item: {:?} > {}", ident, small_queue_cap);
+            return Err(Error::IaMgr(format!(
+                "too large item, ident: {:?}, size: {}",
+                ident,
+                ident.size()
+            )));
+        }
+
+        if let Some((queue_item, pos)) = self.get_item_ref(ident) {
+            queue_item.access(freq_update_interval);
+            return Ok(QueueReadResult::Hit(pos));
+        }
+
+        if insert_main || small_queue_cap == 0 || self.is_in_ghost(ident) {
+            Ok(QueueReadResult::InsertMain)
+        } else {
+            Ok(QueueReadResult::InsertSmall)
+        }
+    }
+
+    fn ghost_index(&self, ident: FileSegmentIdent) -> Option<usize> {
+        (!self.ghost_queue.is_empty())
+            .then(|| ident.fingerprint() as usize % self.ghost_queue.len())
+    }
+
+    fn is_in_ghost(&self, ident: FileSegmentIdent) -> bool {
+        self.ghost_index(ident)
+            .and_then(|idx| self.ghost_queue[idx].as_ref())
+            .is_some_and(|&x| x == ident)
+    }
+
+    fn insert_small(&mut self, ident: FileSegmentIdent) {
+        debug!("fifo.insert_small"; "ident" => %ident);
+        #[cfg(feature = "debug-trace-ia-segments")]
+        trace_segment_action(ident, SegmentAction::InsertSmall);
+
+        self.small_queue.push(ident);
+    }
+
+    fn evict_small(
+        &mut self,
+        ident: FileSegmentIdent,
+        cap: &mut Option<i64>,
+    ) -> Option<SmallQueueAction> {
+        if !self.small_queue.is_oversize(cap) {
+            return None;
+        }
+        debug!("fifo.evict_small"; "for" => %ident);
+
+        let (tail, queue_item) = self.small_queue.pop()?;
+
+        debug!("fifo.evict_tail (small)";
+            "tail" => %tail,
+            "queue_item" => ?queue_item,
+            "for" => %ident);
+        #[cfg(feature = "debug-trace-ia-segments")]
+        trace_segment_action(tail, SegmentAction::EvictFromSmall);
+
+        if queue_item.freq() > 1 {
+            // Item meta is cleared when move to main queue.
+            Some(SmallQueueAction::PromoteToMain(tail))
+        } else {
+            self.insert_ghost(tail);
+            Some(SmallQueueAction::Evict(tail))
+        }
+    }
+
+    fn insert_ghost(&mut self, ident: FileSegmentIdent) {
+        #[cfg(feature = "debug-trace-ia-segments")]
+        trace_segment_action(ident, SegmentAction::InsertGhost);
+
+        let Some(idx) = self.ghost_index(ident) else {
+            return;
+        };
+        self.ghost_queue[idx] = Some(ident);
+    }
+
+    fn insert_main(&mut self, ident: FileSegmentIdent) {
+        self.main_queue.push(ident);
+    }
+
+    fn evict_main(
+        &mut self,
+        ident: FileSegmentIdent,
+        cap: &mut Option<i64>,
+    ) -> Option<FileSegmentIdent> {
+        if !self.main_queue.is_oversize(cap) {
+            return None;
+        }
+        debug!("fifo.evict_main"; "for" => %ident);
+
+        let (tail, queue_item) = self.main_queue.pop_with_zero_freq()?;
+        debug_assert_eq!(queue_item.freq(), 0);
+        debug!("fifo.evict_tail (main)";
+            "tail" => %tail,
+            "queue_item" => ?queue_item,
+            "for" => %ident);
+        #[cfg(feature = "debug-trace-ia-segments")]
+        trace_segment_action(tail, SegmentAction::EvictFromMain);
+
+        Some(tail)
+    }
+
+    #[cfg(any(test, feature = "testexport"))]
+    fn get_item(&self, ident: FileSegmentIdent) -> Option<QueueItem> {
+        self.small_queue
+            .get(ident)
+            .map(|meta| QueueItem::from_small(meta.clone()))
+            .or_else(|| {
+                self.main_queue
+                    .get(ident)
+                    .map(|meta| QueueItem::from_main(meta.clone()))
+            })
+    }
+
+    fn main_queue_total_size(&self) -> i64 {
+        self.main_queue.total_size
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use tikv_util::worker_pool::WorkerPool;
+    use tokio::{
+        runtime::Runtime,
+        time::{Duration, sleep},
+    };
+
+    use super::*;
+
+    fn test_ident(start_off: u64) -> FileSegmentIdent {
+        FileSegmentIdent::new(42, start_off, start_off + 1)
+    }
+
+    fn insert_in_mem_segment(ctx: &SegmentDataContext, ident: FileSegmentIdent) {
+        let memory_permit = Arc::new(tokio::sync::Semaphore::new(1))
+            .try_acquire_owned()
+            .unwrap();
+        ctx.set_segment_data_for_test(
+            ident,
+            FileSegmentData::in_memory(Bytes::from_static(b"x"), memory_permit),
+        );
+    }
+
+    async fn wait_for_fifo_idle(fifo: &S3FifoHandle) {
+        for _ in 0..50 {
+            if fifo.flush_tasks().await.unwrap() == 0 {
+                return;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+        panic!("wait for fifo idle timeout");
+    }
+
+    fn test_fifo(
+        runtime: &Runtime,
+        small_cap: i64,
+        main_cap: i64,
+    ) -> (S3FifoHandle, SegmentDataContext) {
+        let segment_data_ctx = SegmentDataContext::new_for_test();
+        let worker_pool = WorkerPool::from(runtime.handle().clone());
+        let fifo = S3FifoHandle::new(
+            Arc::new(AtomicI64::new(small_cap)),
+            Arc::new(AtomicI64::new(main_cap)),
+            1,
+            Duration::ZERO,
+            worker_pool.handle(),
+            segment_data_ctx.clone(),
+        );
+        (fifo, segment_data_ctx)
+    }
+
+    #[test]
+    fn test_s3fifo_first_read_inserts_small() {
+        let runtime = Runtime::new().unwrap();
+        let (fifo, segment_data_ctx) = test_fifo(&runtime, 2, 4);
+        let ident = test_ident(0);
+
+        insert_in_mem_segment(&segment_data_ctx, ident);
+        fifo.read(ident, false).unwrap();
+        runtime.block_on(wait_for_fifo_idle(&fifo));
+
+        let queue_item = runtime.block_on(fifo.get_item(ident)).unwrap().unwrap();
+        assert_eq!(queue_item.pos, QueueItemPos::Small);
+        assert!(matches!(
+            segment_data_ctx.get_segment_data(ident),
+            Some(FileSegmentData::InMem(_))
+        ));
+
+        drop(fifo);
+        drop(runtime);
+    }
+
+    #[test]
+    fn test_s3fifo_insert_main_flag_bypasses_small_queue() {
+        let runtime = Runtime::new().unwrap();
+        let (fifo, segment_data_ctx) = test_fifo(&runtime, 2, 4);
+        let ident = test_ident(0);
+
+        insert_in_mem_segment(&segment_data_ctx, ident);
+        fifo.read(ident, true).unwrap();
+        runtime.block_on(wait_for_fifo_idle(&fifo));
+
+        let queue_item = runtime.block_on(fifo.get_item(ident)).unwrap().unwrap();
+        assert_eq!(queue_item.pos, QueueItemPos::Main);
+        assert!(matches!(
+            segment_data_ctx.get_segment_data(ident),
+            Some(FileSegmentData::InStore)
+        ));
+
+        drop(fifo);
+        drop(runtime);
+    }
+
+    #[test]
+    fn test_s3fifo_hot_small_item_promotes_to_main() {
+        let runtime = Runtime::new().unwrap();
+        let (fifo, segment_data_ctx) = test_fifo(&runtime, 2, 4);
+        let hot = test_ident(0);
+        let cold = test_ident(1);
+        let incoming = test_ident(2);
+
+        insert_in_mem_segment(&segment_data_ctx, hot);
+        insert_in_mem_segment(&segment_data_ctx, cold);
+        insert_in_mem_segment(&segment_data_ctx, incoming);
+
+        fifo.read(hot, false).unwrap();
+        fifo.read(hot, false).unwrap();
+        fifo.read(hot, false).unwrap();
+        fifo.read(cold, false).unwrap();
+        fifo.read(incoming, false).unwrap();
+        runtime.block_on(wait_for_fifo_idle(&fifo));
+
+        let hot_item = runtime.block_on(fifo.get_item(hot)).unwrap().unwrap();
+        assert_eq!(hot_item.pos, QueueItemPos::Main);
+        assert!(matches!(
+            segment_data_ctx.get_segment_data(hot),
+            Some(FileSegmentData::InStore)
+        ));
+
+        let cold_item = runtime.block_on(fifo.get_item(cold)).unwrap().unwrap();
+        assert_eq!(cold_item.pos, QueueItemPos::Small);
+        assert!(matches!(
+            segment_data_ctx.get_segment_data(cold),
+            Some(FileSegmentData::InMem(_))
+        ));
+
+        let incoming_item = runtime.block_on(fifo.get_item(incoming)).unwrap().unwrap();
+        assert_eq!(incoming_item.pos, QueueItemPos::Small);
+        assert!(matches!(
+            segment_data_ctx.get_segment_data(incoming),
+            Some(FileSegmentData::InMem(_))
+        ));
+
+        drop(fifo);
+        drop(runtime);
+    }
+
+    #[test]
+    fn test_s3fifo_ghost_hit_promotes_reloaded_segment_to_main() {
+        let runtime = Runtime::new().unwrap();
+        let (fifo, segment_data_ctx) = test_fifo(&runtime, 1, 4);
+        let evicted = test_ident(0);
+        let survivor = test_ident(1);
+
+        insert_in_mem_segment(&segment_data_ctx, evicted);
+        insert_in_mem_segment(&segment_data_ctx, survivor);
+
+        fifo.read(evicted, false).unwrap();
+        fifo.read(survivor, false).unwrap();
+        runtime.block_on(wait_for_fifo_idle(&fifo));
+
+        assert!(runtime.block_on(fifo.get_item(evicted)).unwrap().is_none());
+        assert!(segment_data_ctx.get_segment_data(evicted).is_none());
+
+        insert_in_mem_segment(&segment_data_ctx, evicted);
+        fifo.read(evicted, false).unwrap();
+        runtime.block_on(wait_for_fifo_idle(&fifo));
+
+        let queue_item = runtime.block_on(fifo.get_item(evicted)).unwrap().unwrap();
+        assert_eq!(queue_item.pos, QueueItemPos::Main);
+        assert!(matches!(
+            segment_data_ctx.get_segment_data(evicted),
+            Some(FileSegmentData::InStore)
+        ));
+
+        let survivor_item = runtime.block_on(fifo.get_item(survivor)).unwrap().unwrap();
+        assert_eq!(survivor_item.pos, QueueItemPos::Small);
+
+        drop(fifo);
+        drop(runtime);
+    }
+
+    #[test]
+    fn test_s3fifo_main_queue_keeps_recently_accessed_item() {
+        let runtime = Runtime::new().unwrap();
+        let (fifo, segment_data_ctx) = test_fifo(&runtime, 0, 2);
+        let hot = test_ident(0);
+        let cold = test_ident(1);
+        let incoming = test_ident(2);
+
+        insert_in_mem_segment(&segment_data_ctx, hot);
+        insert_in_mem_segment(&segment_data_ctx, cold);
+        insert_in_mem_segment(&segment_data_ctx, incoming);
+
+        fifo.read(hot, false).unwrap();
+        fifo.read(cold, false).unwrap();
+        runtime.block_on(wait_for_fifo_idle(&fifo));
+
+        fifo.read(hot, false).unwrap();
+        fifo.read(incoming, false).unwrap();
+        runtime.block_on(wait_for_fifo_idle(&fifo));
+
+        let hot_item = runtime.block_on(fifo.get_item(hot)).unwrap().unwrap();
+        assert_eq!(hot_item.pos, QueueItemPos::Main);
+        assert!(matches!(
+            segment_data_ctx.get_segment_data(hot),
+            Some(FileSegmentData::InStore)
+        ));
+
+        assert!(runtime.block_on(fifo.get_item(cold)).unwrap().is_none());
+        assert!(segment_data_ctx.get_segment_data(cold).is_none());
+
+        let incoming_item = runtime.block_on(fifo.get_item(incoming)).unwrap().unwrap();
+        assert_eq!(incoming_item.pos, QueueItemPos::Main);
+        assert!(matches!(
+            segment_data_ctx.get_segment_data(incoming),
+            Some(FileSegmentData::InStore)
+        ));
+
+        drop(fifo);
+        drop(runtime);
+    }
+
+    #[test]
+    #[should_panic(expected = "avg_item_size must be positive")]
+    fn test_queue_state_rejects_non_positive_avg_item_size() {
+        let _ = QueueState::new(Arc::new(AtomicI64::new(1)), Arc::new(AtomicI64::new(1)), 0);
+    }
+
+    #[test]
+    fn test_queue_state_skips_ghost_tracking_when_main_queue_is_smaller_than_item() {
+        let mut queue_state =
+            QueueState::new(Arc::new(AtomicI64::new(1)), Arc::new(AtomicI64::new(0)), 1);
+        let ident = test_ident(0);
+
+        assert!(!queue_state.is_in_ghost(ident));
+        queue_state.insert_ghost(ident);
+        assert!(!queue_state.is_in_ghost(ident));
+
+        queue_state.insert_small(ident);
+        let mut cap = Some(0);
+        assert!(matches!(
+            queue_state.evict_small(ident, &mut cap),
+            Some(SmallQueueAction::Evict(evicted)) if evicted == ident
+        ));
+        assert!(!queue_state.is_in_ghost(ident));
     }
 }
 
