@@ -13,6 +13,7 @@ mod common;
 mod dfsgc;
 mod fts;
 mod http;
+mod materialize_config;
 mod mvcc;
 mod pack_backup;
 mod recovery;
@@ -46,6 +47,7 @@ use crate::{
     dfsgc::{DfsGcArgs, execute_dfsgc},
     fts::{ShowFtsArgs, execute_show_fts},
     http::HttpArgs,
+    materialize_config::{MaterializeConfigArgs, execute_materialize_config},
     mvcc::{MvccArgs, execute_mvcc},
     pack_backup::{PackBackupArgs, execute_pack_backup},
     recovery::{RecoveryArgs, execute_recovery},
@@ -114,6 +116,9 @@ fn main() {
         }
         CheckColumnar(args) => {
             execute_check_columnar(args);
+        }
+        MaterializeConfig(args) => {
+            execute_materialize_config(args);
         }
     }
 }
@@ -204,6 +209,9 @@ pub enum Commands {
     Test(TestArgs),
     /// Region related commands.
     Region(RegionCommand),
+    /// Materialize a TiKV config with defaults, compatibility adjustments, and
+    /// full validation applied.
+    MaterializeConfig(MaterializeConfigArgs),
 }
 
 #[derive(Args)]
