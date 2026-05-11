@@ -2128,17 +2128,11 @@ impl<'a> PeerMsgHandler<'a> {
         let shard_meta = self.peer.get_store().shard_meta.as_ref().unwrap();
         let ingest_files = cs.mut_ingest_files();
 
-        // Adjust the ingest level to avoid overlap with existing files.
-        //
-        // `get_ingest_level` here uses the pre-proposal `shard_meta` snapshot,
-        // so the chosen level can become stale by the time the change set is
-        // applied (e.g. a concurrent ingest or compaction has been applied in
-        // between). Apply-time revalidation is handled separately by
+        // Adjust the ingest level to avoid overlap with existing files. The
+        // level here uses a pre-proposal `shard_meta` snapshot and may be
+        // stale; apply-time revalidation by
         // `ShardMeta::check_overlap_for_load_data` in `preprocess_change_set`
-        // (see `peer.rs`), which rejects the change set with `IngestOverlap`
-        // if the level would create same-level overlap with current files.
-        // Non-legacy ingest (load-data / ingest_s3) goes through that guard
-        // because it does not set INGEST_ID_KEY.
+        // rejects with `IngestOverlap` if it would create same-level overlap.
         for table_create in ingest_files.mut_table_creates().iter_mut() {
             debug_assert!(table_create.get_level() == WRITE_CF_BOTTOM_LEVEL);
             let table_bound = DataBound::new(
@@ -2181,33 +2175,18 @@ impl<'a> PeerMsgHandler<'a> {
 
     /// Handle ingest that would go to L0 by triggering manual major compaction.
     ///
-    /// When `ingest_level == 0` the file cannot be ingested directly because
-    /// L0 uses a different file format. We propose a `MANUAL_MAJOR_COMPACTION`
-    /// property change to consolidate data into L3, then return `ServerIsBusy`
-    /// so the client retries after the compaction window.
+    /// When `ingest_level == 0` the file cannot be ingested directly because L0
+    /// uses a different file format. We propose a `MANUAL_MAJOR_COMPACTION`
+    /// property change and return `ServerIsBusy` so the client retries after
+    /// compaction.
     ///
-    /// Why no in-progress gate
-    ///
-    /// We intentionally do not gate this propose on whether a major compaction
-    /// is already in flight. Several requests landing in the same burst will
-    /// each propose the property change, but:
-    ///
-    /// - `CompactionRunner.compact` dedups concurrent triggers per shard via
-    ///   `running.contains_key(&id_ver) || notified.contains(&id_ver)`, so at
-    ///   most one actual major compaction runs at a time.
-    /// - Setting `MANUAL_MAJOR_COMPACTION` = ENABLE is idempotent at apply
-    ///   time; duplicate proposes only re-run cheap raft + apply work, not real
-    ///   compaction.
-    /// - Concurrent ingests per region in import / Add Index workloads are
-    ///   bounded (typically < 5), and TiDB retries with exponential backoff
-    ///   (2s, 4s, ... capped at 30s, up to 30 attempts) so propose pressure
-    ///   stays in the noise range.
-    ///
-    /// Adding a gate on `MANUAL_MAJOR_COMPACTION` property or
-    /// `shard.compacting` would couple this path to the compaction state
-    /// machine and introduce stuck-state risk when terminal compaction
-    /// failures (e.g. `FallbackLocalCompactorDisabled`) leave the property
-    /// set forever. The cost saved is not worth that complexity.
+    /// We do not gate this propose on whether a major compaction is already in
+    /// flight: `CompactionRunner.compact` dedups per shard via
+    /// `is_compacting = running ∪ notified`, so a burst of concurrent ingest
+    /// proposes always collapses into exactly one major compaction. Gating on
+    /// `MANUAL_MAJOR_COMPACTION` property or `shard.compacting` instead would
+    /// couple this path to the compaction state machine and risk a stuck state
+    /// when a terminal compaction failure leaves the flag set.
     fn handle_l0_ingest_overlap(
         &mut self,
         shard_id: u64,
