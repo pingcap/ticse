@@ -771,7 +771,6 @@ fn test_native_br_service_x(
 }
 
 #[test]
-#[ignore = "packed_to_iceberg does not yet support every generated TiDB type"]
 fn test_native_br_export_parquet_all_types() {
     native_br::common::step_to_stdout();
     test_util::init_log_for_test();

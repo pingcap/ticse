@@ -10,18 +10,17 @@ const MATERIALIZE_DETAIL_PROFILE_SAMPLE_STRIDE: u64 = 4096;
 use collections::HashSet;
 use schema::schema::{ColumnInfo, TableInfo, convert_column_infos_to_tipb};
 use tidb_query_datatype::{
-    FieldTypeFlag,
+    FieldTypeAccessor, FieldTypeFlag, FieldTypeTp,
     codec::{
-        Datum, datum,
+        Datum,
+        datum::{self, DatumDecoder},
+        mysql::{Duration as MysqlDuration, Enum as MysqlEnum, Set as MysqlSet, Time, TimeType},
         row::v2::{CODEC_VERSION as ROW_V2_CODEC_VERSION, RowSlice, V1CompatibleEncoder},
-        table::{
-            PREFIX_LEN, RowColsDict, check_record_key, cut_row_from_slice, decode_col_value,
-            decode_int_handle,
-        },
+        table::{PREFIX_LEN, RowColsDict, check_record_key, cut_row_from_slice, decode_int_handle},
     },
     expr::EvalContext,
 };
-use tikv_util::codec::BytesSlice;
+use tikv_util::{buffer_vec::BufferVec, codec::BytesSlice};
 
 use crate::{ErrorKind, Result, export::ExportColumns};
 
@@ -39,6 +38,7 @@ pub struct ExportRowSchema {
 #[derive(Clone)]
 struct CommonHandleColumn {
     id: i64,
+    output_index: usize,
     tipb_index: usize,
 }
 
@@ -437,6 +437,18 @@ impl ExportRowSchema {
                 .primary_index_column_ids(&all_columns)?
                 .into_iter()
                 .map(|column_id| {
+                    let output_index = columns
+                        .iter()
+                        .position(|col| col.id == column_id)
+                        .ok_or_else(|| {
+                            ErrorKind::RawMessage(
+                                format_args!(
+                                    "missing visible column for common handle column {}",
+                                    column_id
+                                )
+                                .to_string(),
+                            )
+                        })?;
                     let tipb_index = tipb_columns
                         .iter()
                         .position(|col| col.get_column_id() == column_id)
@@ -451,6 +463,7 @@ impl ExportRowSchema {
                         })?;
                     Ok(CommonHandleColumn {
                         id: column_id,
+                        output_index,
                         tipb_index,
                     })
                 })
@@ -913,16 +926,134 @@ impl ExportRowSchema {
         output_index: usize,
         tipb_index: usize,
     ) -> Result<Datum> {
-        decode_col_value(&mut raw, eval_ctx, &self.tipb_columns[tipb_index]).map_err(|e| {
-            ErrorKind::RawMessage(
-                format_args!(
-                    "failed to decode column {}: {e}",
-                    self.columns[output_index].name.o
-                )
-                .to_string(),
+        let datum = raw
+            .read_datum()
+            .map_err(|e| self.decode_column_error(output_index, e))?;
+        self.unflatten_row_value_datum(datum, eval_ctx, output_index, tipb_index)
+    }
+
+    fn unflatten_row_value_datum(
+        &self,
+        datum: Datum,
+        eval_ctx: &mut EvalContext,
+        output_index: usize,
+        tipb_index: usize,
+    ) -> Result<Datum> {
+        if matches!(datum, Datum::Null) {
+            return Ok(datum);
+        }
+
+        let field_type = &self.tipb_columns[tipb_index];
+        match field_type.tp() {
+            FieldTypeTp::Float => Ok(Datum::F64(f64::from(datum.f64() as f32))),
+            FieldTypeTp::Date | FieldTypeTp::NewDate => Time::from_packed_u64(
+                eval_ctx,
+                datum.u64(),
+                TimeType::Date,
+                field_type.decimal() as i8,
             )
-            .into()
-        })
+            .map(Datum::Time)
+            .map_err(|e| self.decode_column_error(output_index, e)),
+            FieldTypeTp::DateTime => Time::from_packed_u64(
+                eval_ctx,
+                datum.u64(),
+                TimeType::DateTime,
+                field_type.decimal() as i8,
+            )
+            .map(Datum::Time)
+            .map_err(|e| self.decode_column_error(output_index, e)),
+            FieldTypeTp::Timestamp => Time::from_packed_u64(
+                eval_ctx,
+                datum.u64(),
+                TimeType::Timestamp,
+                field_type.decimal() as i8,
+            )
+            .map(Datum::Time)
+            .map_err(|e| self.decode_column_error(output_index, e)),
+            FieldTypeTp::Duration => {
+                MysqlDuration::from_nanos(datum.i64(), field_type.decimal() as i8)
+                    .map(Datum::Dur)
+                    .map_err(|e| self.decode_column_error(output_index, e))
+            }
+            FieldTypeTp::Enum => self.enum_datum(datum, output_index, tipb_index),
+            FieldTypeTp::Set => Ok(self.set_datum(datum, tipb_index)),
+            FieldTypeTp::Bit
+            | FieldTypeTp::Tiny
+            | FieldTypeTp::Short
+            | FieldTypeTp::Year
+            | FieldTypeTp::Int24
+            | FieldTypeTp::Long
+            | FieldTypeTp::LongLong
+            | FieldTypeTp::Double
+            | FieldTypeTp::TinyBlob
+            | FieldTypeTp::MediumBlob
+            | FieldTypeTp::Blob
+            | FieldTypeTp::LongBlob
+            | FieldTypeTp::VarChar
+            | FieldTypeTp::VarString
+            | FieldTypeTp::String
+            | FieldTypeTp::NewDecimal
+            | FieldTypeTp::Json
+            | FieldTypeTp::Geometry
+            | FieldTypeTp::TiDbVectorFloat32
+            | FieldTypeTp::Null
+            | FieldTypeTp::Unspecified => Ok(datum),
+        }
+    }
+
+    fn enum_datum(&self, datum: Datum, output_index: usize, tipb_index: usize) -> Result<Datum> {
+        let value = datum.u64();
+        let elems = self.tipb_columns[tipb_index].get_elems();
+        let name = if value == 0 {
+            Vec::new()
+        } else {
+            let offset = usize::try_from(value - 1).map_err(|e| {
+                ErrorKind::RawMessage(
+                    format_args!(
+                        "failed to decode column {} enum value {value}: {e}",
+                        self.columns[output_index].name.o
+                    )
+                    .to_string(),
+                )
+            })?;
+            elems
+                .get(offset)
+                .map(|name| name.as_bytes().to_vec())
+                .ok_or_else(|| {
+                    ErrorKind::RawMessage(
+                        format_args!(
+                            "failed to decode column {} enum value {value}: only {} element(s) are defined",
+                            self.columns[output_index].name.o,
+                            elems.len()
+                        )
+                        .to_string(),
+                    )
+                })?
+        };
+        Ok(Datum::Enum(MysqlEnum::new(name, value)))
+    }
+
+    fn set_datum(&self, datum: Datum, tipb_index: usize) -> Datum {
+        let mut values = BufferVec::new();
+        for value in self.tipb_columns[tipb_index].get_elems() {
+            values.push(value.as_str());
+        }
+        Datum::Set(MysqlSet::new(Arc::new(values), datum.u64()))
+    }
+
+    fn decode_column_error(
+        &self,
+        output_index: usize,
+        error: impl std::fmt::Display,
+    ) -> crate::Error {
+        ErrorKind::RawMessage(
+            format_args!(
+                "failed to decode column {}: {error}",
+                self.columns[output_index].name.o
+            )
+            .to_string(),
+        )
+        .into()
     }
 
     #[cfg(test)]
@@ -1160,23 +1291,27 @@ impl ExportRowSchema {
         // this call. Avoid repeating that validation for every common-handle row.
         let mut handle = &key[PREFIX_LEN..];
         for handle_column in &self.common_handle_columns {
-            let tipb_column = &self.tipb_columns[handle_column.tipb_index];
             let (raw, remaining) = datum::split_datum(handle, false).map_err(|e| {
                 ErrorKind::RawMessage(
                     format_args!("failed to split common handle datum: {e}").to_string(),
                 )
             })?;
             let mut raw: BytesSlice<'_> = raw;
-            let datum =
-                decode_col_value(&mut raw, &mut scratch.eval_ctx, tipb_column).map_err(|e| {
-                    ErrorKind::RawMessage(
-                        format_args!(
-                            "failed to decode common handle column {}: {e}",
-                            handle_column.id
-                        )
-                        .to_string(),
+            let datum = raw.read_datum().map_err(|e| {
+                ErrorKind::RawMessage(
+                    format_args!(
+                        "failed to decode common handle column {}: {e}",
+                        handle_column.id
                     )
-                })?;
+                    .to_string(),
+                )
+            })?;
+            let datum = self.unflatten_row_value_datum(
+                datum,
+                &mut scratch.eval_ctx,
+                handle_column.output_index,
+                handle_column.tipb_index,
+            )?;
             scratch.common_handle.push(datum);
             handle = remaining;
         }

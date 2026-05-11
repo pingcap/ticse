@@ -258,49 +258,58 @@ pub fn export_all_types_fixture(keyspace_id: u32) -> ExportAllTypesFixture {
 }
 
 fn export_all_types_table() -> TableInfo {
-    let mut columns = vec![
-        test_column(
-            1,
-            0,
-            "id",
-            FieldTypeTp::LongLong,
-            (FieldTypeFlag::PRIMARY_KEY | FieldTypeFlag::NOT_NULL).bits(),
-        ),
-        test_column(2, 1, "c_tiny", FieldTypeTp::Tiny, 0),
-        test_column(3, 2, "c_short", FieldTypeTp::Short, 0),
-        test_column(4, 3, "c_int24", FieldTypeTp::Int24, 0),
-        test_column(5, 4, "c_long", FieldTypeTp::Long, 0),
-        test_column(6, 5, "c_longlong", FieldTypeTp::LongLong, 0),
-        test_column(
-            7,
-            6,
-            "c_ulonglong",
-            FieldTypeTp::LongLong,
-            FieldTypeFlag::UNSIGNED.bits(),
-        ),
-        test_column(8, 7, "c_year", FieldTypeTp::Year, 0),
-        test_column(9, 8, "c_decimal", FieldTypeTp::NewDecimal, 0),
-        test_column(10, 9, "c_float", FieldTypeTp::Float, 0),
-        test_column(11, 10, "c_double", FieldTypeTp::Double, 0),
-        test_column(12, 11, "c_date", FieldTypeTp::Date, 0),
-        test_column(13, 12, "c_datetime", FieldTypeTp::DateTime, 0),
-        test_column(14, 13, "c_timestamp", FieldTypeTp::Timestamp, 0),
-        test_column(15, 14, "c_duration", FieldTypeTp::Duration, 0),
-        test_column(16, 15, "c_varchar", FieldTypeTp::VarChar, 0),
-        test_column(17, 16, "c_varstring", FieldTypeTp::VarString, 0),
-        test_column(18, 17, "c_string", FieldTypeTp::String, 0),
-        test_column(19, 18, "c_blob", FieldTypeTp::Blob, 0),
-        test_column(20, 19, "c_bit", FieldTypeTp::Bit, 0),
-        test_column(21, 20, "c_json", FieldTypeTp::Json, 0),
-        test_column(22, 21, "c_enum", FieldTypeTp::Enum, 0),
-        test_column(23, 22, "c_set", FieldTypeTp::Set, 0),
-        test_column(24, 23, "c_geometry", FieldTypeTp::Geometry, 0),
-        test_column(25, 24, "c_vector", FieldTypeTp::TiDbVectorFloat32, 0),
-    ];
-    columns[8].field_type.flen = 12;
-    columns[8].field_type.decimal = 4;
-    columns[21].field_type.elems = Some(vec!["red".to_owned(), "green".to_owned()]);
-    columns[22].field_type.elems = Some(vec!["read".to_owned(), "write".to_owned()]);
+    let mut columns = Vec::new();
+    append_all_types_column(
+        &mut columns,
+        "id",
+        FieldTypeTp::LongLong,
+        (FieldTypeFlag::PRIMARY_KEY | FieldTypeFlag::NOT_NULL).bits(),
+    );
+    append_all_types_column(&mut columns, "c_null", FieldTypeTp::Null, 0);
+    append_all_types_column(&mut columns, "c_unspecified", FieldTypeTp::Unspecified, 0);
+    append_all_types_column(&mut columns, "c_tiny", FieldTypeTp::Tiny, 0);
+    append_all_types_column(&mut columns, "c_short", FieldTypeTp::Short, 0);
+    append_all_types_column(&mut columns, "c_int24", FieldTypeTp::Int24, 0);
+    append_all_types_column(&mut columns, "c_long", FieldTypeTp::Long, 0);
+    append_all_types_column(&mut columns, "c_longlong", FieldTypeTp::LongLong, 0);
+    append_all_types_column(
+        &mut columns,
+        "c_ulonglong",
+        FieldTypeTp::LongLong,
+        FieldTypeFlag::UNSIGNED.bits(),
+    );
+    append_all_types_column(&mut columns, "c_year", FieldTypeTp::Year, 0);
+    let decimal_idx =
+        append_all_types_column(&mut columns, "c_decimal", FieldTypeTp::NewDecimal, 0);
+    append_all_types_column(&mut columns, "c_float", FieldTypeTp::Float, 0);
+    append_all_types_column(&mut columns, "c_double", FieldTypeTp::Double, 0);
+    append_all_types_column(&mut columns, "c_date", FieldTypeTp::Date, 0);
+    append_all_types_column(&mut columns, "c_newdate", FieldTypeTp::NewDate, 0);
+    append_all_types_column(&mut columns, "c_datetime", FieldTypeTp::DateTime, 0);
+    append_all_types_column(&mut columns, "c_timestamp", FieldTypeTp::Timestamp, 0);
+    append_all_types_column(&mut columns, "c_duration", FieldTypeTp::Duration, 0);
+    append_all_types_column(&mut columns, "c_varchar", FieldTypeTp::VarChar, 0);
+    append_all_types_column(&mut columns, "c_varstring", FieldTypeTp::VarString, 0);
+    append_all_types_column(&mut columns, "c_string", FieldTypeTp::String, 0);
+    append_all_types_column(&mut columns, "c_tinyblob", FieldTypeTp::TinyBlob, 0);
+    append_all_types_column(&mut columns, "c_blob", FieldTypeTp::Blob, 0);
+    append_all_types_column(&mut columns, "c_mediumblob", FieldTypeTp::MediumBlob, 0);
+    append_all_types_column(&mut columns, "c_longblob", FieldTypeTp::LongBlob, 0);
+    let binary_blob_idx =
+        append_all_types_column(&mut columns, "c_binary_blob", FieldTypeTp::Blob, 0);
+    append_all_types_column(&mut columns, "c_bit", FieldTypeTp::Bit, 0);
+    append_all_types_column(&mut columns, "c_json", FieldTypeTp::Json, 0);
+    let enum_idx = append_all_types_column(&mut columns, "c_enum", FieldTypeTp::Enum, 0);
+    let set_idx = append_all_types_column(&mut columns, "c_set", FieldTypeTp::Set, 0);
+    append_all_types_column(&mut columns, "c_geometry", FieldTypeTp::Geometry, 0);
+    append_all_types_column(&mut columns, "c_vector", FieldTypeTp::TiDbVectorFloat32, 0);
+
+    columns[decimal_idx].field_type.flen = 12;
+    columns[decimal_idx].field_type.decimal = 4;
+    columns[binary_blob_idx].field_type.charset = "binary".to_owned();
+    columns[binary_blob_idx].field_type.collate = "binary".to_owned();
+    columns[enum_idx].field_type.elems = Some(vec!["red".to_owned(), "green".to_owned()]);
+    columns[set_idx].field_type.elems = Some(vec!["read".to_owned(), "write".to_owned()]);
     TableInfo {
         pk_is_handle: true,
         max_col_id: columns.len() as i64,
@@ -310,6 +319,18 @@ fn export_all_types_table() -> TableInfo {
             columns,
         )
     }
+}
+
+fn append_all_types_column(
+    columns: &mut Vec<ColumnInfo>,
+    name: &str,
+    tp: FieldTypeTp,
+    flag: u32,
+) -> usize {
+    let id = columns.len() as i64 + 1;
+    let offset = columns.len() as i64;
+    columns.push(test_column(id, offset, name, tp, flag));
+    columns.len() - 1
 }
 
 fn export_all_types_row(keyspace_id: u32, table_id: i64, handle: i64) -> (Vec<u8>, Vec<u8>) {
@@ -322,6 +343,8 @@ fn export_all_types_row(keyspace_id: u32, table_id: i64, handle: i64) -> (Vec<u8
         set_values.push(value);
     }
     let row = vec![
+        Datum::Null,
+        Datum::Bytes(b"unspecified-value".to_vec()),
         Datum::I64(1),
         Datum::I64(2),
         Datum::I64(3),
@@ -333,6 +356,7 @@ fn export_all_types_row(keyspace_id: u32, table_id: i64, handle: i64) -> (Vec<u8
         Datum::F64(1.25),
         Datum::F64(2.5),
         Datum::Time(Time::parse_date(&mut eval_ctx, "2026-05-11").unwrap()),
+        Datum::Time(Time::parse_date(&mut eval_ctx, "2026-05-12").unwrap()),
         Datum::Time(
             Time::parse_datetime(&mut eval_ctx, "2026-05-11 12:34:56.123456", 6, false).unwrap(),
         ),
@@ -343,7 +367,11 @@ fn export_all_types_row(keyspace_id: u32, table_id: i64, handle: i64) -> (Vec<u8
         Datum::Bytes(b"varchar-value".to_vec()),
         Datum::Bytes(b"varstring-value".to_vec()),
         Datum::Bytes(b"string-value".to_vec()),
+        Datum::Bytes(b"tinyblob-value".to_vec()),
         Datum::Bytes(b"blob-value".to_vec()),
+        Datum::Bytes(b"mediumblob-value".to_vec()),
+        Datum::Bytes(b"longblob-value".to_vec()),
+        Datum::Bytes(vec![0, 159, 146]),
         Datum::U64(0b1010),
         Datum::Json(Json::from_str_val("json-value").unwrap()),
         Datum::Enum(Enum::new(b"green".to_vec(), 2)),
@@ -351,7 +379,7 @@ fn export_all_types_row(keyspace_id: u32, table_id: i64, handle: i64) -> (Vec<u8
         Datum::Bytes(b"geometry-value".to_vec()),
         Datum::VectorFloat32(VectorFloat32::copy_from_f32(&[1.0, 2.0, 3.0])),
     ];
-    let col_ids = (2..=25).collect::<Vec<_>>();
+    let col_ids = (2..=row.len() as i64 + 1).collect::<Vec<_>>();
     let value = encode_row(&mut eval_ctx, row, &col_ids).unwrap();
     (key, value)
 }
