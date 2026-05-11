@@ -19,8 +19,11 @@ fxhash = { workspace = true }
 hmac = "0.10.1"
 kvenginepb = { workspace = true }
 kvproto = { workspace = true }
+lazy_static = { workspace = true }
 log = { workspace = true }
 openssl = { workspace = true }
+prometheus = { workspace = true }
+prometheus-static-metric = { workspace = true }
 protobuf = { workspace = true }
 rand = { workspace = true }
 serde = { workspace = true }
