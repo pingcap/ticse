@@ -16,9 +16,10 @@ use test_cloud_server::{
 };
 use tikv::config::TikvConfig;
 
-use crate::{alloc_node_id, i_to_tidb_key, i_to_val};
+use crate::{alloc_node_id, i_to_key_with_keyspace, i_to_val};
 
 const NODES_SIZE: usize = 3;
+const KEYSPACE_ID: u32 = 42;
 
 /// Test cluster context that owns all necessary resources.
 /// Fields are ordered to ensure correct destruction order - later fields drop
@@ -69,6 +70,16 @@ fn setup_test_cluster(test_name: &str) -> TestCluster {
     cluster.start_tikv_workers(alloc_node_id_vec(1), TikvWorkerOptions::default());
     cluster.wait_region_replicated(&[], NODES_SIZE);
 
+    // /write_sst requires API v2 keys with a keyspace prefix. Split regions so
+    // the keyspace range is properly bounded; otherwise the worker cannot fetch
+    // shard meta for the keyspace.
+    {
+        let mut client = cluster.new_client();
+        client.split_keyspace(KEYSPACE_ID);
+    }
+    let keyspace_probe_key = i_to_key_with_keyspace(KEYSPACE_ID)(0);
+    cluster.wait_region_replicated(&keyspace_probe_key, NODES_SIZE);
+
     TestCluster {
         _base_dir: base_dir,
         _oss: oss,
@@ -79,8 +90,9 @@ fn setup_test_cluster(test_name: &str) -> TestCluster {
 
 /// Prepare SST data for a key range.
 fn prepare_sst_data(start: usize, end: usize, value_offset: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let i_to_key = i_to_key_with_keyspace(KEYSPACE_ID);
     (start..end)
-        .map(|i| (i_to_tidb_key(i), i_to_val(i + value_offset)))
+        .map(|i| (i_to_key(i), i_to_val(i + value_offset)))
         .collect()
 }
 

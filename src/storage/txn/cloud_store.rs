@@ -7,7 +7,7 @@ use bytes::{Buf, Bytes};
 use kvengine::{Item, SnapAccess, UserMeta, ValueCacheValue, read};
 use kvproto::kvrpcpb::IsolationLevel;
 use tikv_kv::{Snapshot, Statistics};
-use tikv_util::txn_debug;
+use tikv_util::{Either, txn_debug};
 use txn_types::{
     Key, Lock, LockType, OldValue, SHORT_VALUE_MAX_LEN, TimeStamp, TsSet, Value, Write, WriteType,
     is_short_value,
@@ -242,9 +242,9 @@ impl<S: Snapshot> CloudStore<S> {
         statistics.lock.processed_keys += 1;
         let has_lock = item.value_len() > 0;
         if has_lock {
-            let lock = Lock::parse(item.get_value()).unwrap();
-            Lock::check_ts_conflict(
-                Cow::Borrowed(&lock),
+            let lock_or_shared_locks = txn_types::parse_lock(item.get_value())?;
+            txn_types::check_ts_conflict(
+                Cow::Borrowed(&lock_or_shared_locks),
                 user_key,
                 TimeStamp::new(start_ts),
                 bypass_locks,
@@ -330,6 +330,7 @@ impl<S: Snapshot> CloudStore<S> {
         if iter.set_range(lower_bound, upper_bound) {
             stats.lock.seek += 1;
         }
+        stats.lock.seek_tombstone += iter.take_skipped_tombstones();
         check_locks(&mut iter, &self.bypass_locks, self.start_ts, &mut stats)?;
         Ok(())
     }
@@ -391,15 +392,16 @@ pub fn check_locks(
         stats.lock.flow_stats.read_keys += 1;
         stats.lock.flow_stats.read_bytes += raw_key_len + val.len();
         stats.lock.processed_keys += 1;
-        let lock = Lock::parse(val)?;
-        Lock::check_ts_conflict(
-            Cow::Borrowed(&lock),
+        let lock_or_shared_locks = txn_types::parse_lock(val)?;
+        txn_types::check_ts_conflict(
+            Cow::Borrowed(&lock_or_shared_locks),
             &key,
             start_ts.into(),
             bypass_locks,
             IsolationLevel::Si,
         )?;
         lock_iter.next();
+        stats.lock.next_tombstone += lock_iter.take_skipped_tombstones();
     }
     Ok(())
 }
@@ -615,6 +617,7 @@ impl CloudDeltaScanner {
         {
             self.stats.lock.seek += 1;
         }
+        self.stats.lock.seek_tombstone += self.lock_iter.take_skipped_tombstones();
         if self
             .iter
             .set_range(self.lower_bound.clone(), self.upper_bound.clone())
@@ -656,10 +659,22 @@ impl CloudDeltaScanner {
                     // or it exceeds the lock iter. (We should yield Prewrite records before Commits.)
                     || self.lock_iter.key() <= self.current_raw_key.as_slice()
                 {
-                    let lock = Lock::parse(self.lock_iter.val()).map_err(Error::from_mvcc)?;
+                    let lock = match txn_types::parse_lock(self.lock_iter.val())
+                        .map_err(Error::from_mvcc)?
+                    {
+                        Either::Left(lock) => lock,
+                        Either::Right(_) => {
+                            self.lock_iter.next().await;
+                            continue;
+                        }
+                    };
                     // ignore pessimistic or SELECT FOR UPDATE lock.
                     if lock.lock_type == LockType::Pessimistic || lock.lock_type == LockType::Lock {
                         self.lock_iter.next().await;
+                        self.stats.lock.next_tombstone += self.lock_iter.take_skipped_tombstones();
+                        self.stats.lock.next += 1;
+                        self.stats.lock.flow_stats.read_keys += 1;
+                        self.stats.lock.flow_stats.read_bytes += raw_key_len + val_len;
                         continue;
                     }
 
@@ -675,6 +690,7 @@ impl CloudDeltaScanner {
                     };
 
                     self.lock_iter.next().await;
+                    self.stats.lock.next_tombstone += self.lock_iter.take_skipped_tombstones();
                     self.stats.lock.next += 1;
                     self.stats.lock.flow_stats.read_keys += 1;
                     self.stats.lock.flow_stats.read_bytes += raw_key_len + val_len;
@@ -815,6 +831,7 @@ impl CloudStoreScanner {
         {
             self.stats.lock.seek += 1;
         };
+        self.stats.lock.seek_tombstone += self.lock_iter.take_skipped_tombstones();
         check_locks(
             &mut self.lock_iter,
             &self.bypass_locks,
@@ -971,5 +988,153 @@ impl<S: Snapshot> TxnEntryStore for CloudStore<S> {
         output_delete: bool,
     ) -> Result<Self::Scanner> {
         self.scanner_inner(false, lower_bound, upper_bound, output_delete)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use kvengine::test_engine::{
+        DEF_BLOCK_SIZE, TABLE_KEY_PREFIX, install_lock_cf_test_table, new_test_engine_opt,
+    };
+    use txn_types::{LockType, TimeStamp};
+
+    use super::*;
+    use crate::storage::txn::TxnEntryScanner;
+
+    fn lock_bytes_with_type(primary: &[u8], start_ts: u64, lock_type: LockType) -> Vec<u8> {
+        let short_value = match lock_type {
+            LockType::Put => Some(b"value".to_vec()),
+            LockType::Delete | LockType::Lock | LockType::Pessimistic | LockType::Shared => None,
+        };
+        Lock::new(
+            lock_type,
+            primary.to_vec(),
+            TimeStamp::new(start_ts),
+            3000,
+            short_value,
+            TimeStamp::zero(),
+            1,
+            TimeStamp::zero(),
+        )
+        .to_bytes()
+    }
+
+    fn lock_bytes(primary: &[u8], start_ts: u64) -> Vec<u8> {
+        lock_bytes_with_type(primary, start_ts, LockType::Put)
+    }
+
+    #[test]
+    fn test_lock_cf_tombstone_statistics_count() {
+        let (engine, _) = new_test_engine_opt(true, DEF_BLOCK_SIZE, TABLE_KEY_PREFIX);
+        let kb = engine.key_builder();
+        let active_key = kb.i_to_outer_key(100);
+        let next_active_key = kb.i_to_outer_key(105);
+        // Keep the fixture deterministic: one LOCK_CF SST, no L0/level overlap,
+        // and exactly four tombstones between two visible locks.
+        install_lock_cf_test_table(
+            &engine,
+            1000,
+            &[
+                (100, lock_bytes(&active_key, 10)),
+                (101, vec![]),
+                (102, vec![]),
+                (103, vec![]),
+                (104, vec![]),
+                (105, lock_bytes(&next_active_key, 11)),
+            ],
+        );
+        let snap = engine.get_shard(1).unwrap().new_snap_access();
+
+        // Seeking into the tombstone-only span should land on the next visible
+        // lock and charge all skipped tombstones to seek_tombstone.
+        let mut scanner = CloudDeltaScanner::new(
+            snap.clone(),
+            0,
+            Some(Key::from_raw(&kb.i_to_outer_key(101))),
+            Some(Key::from_raw(&kb.i_to_outer_key(106))),
+            true,
+        );
+        scanner.init().unwrap();
+        let stats = scanner.take_statistics();
+        assert_eq!(stats.lock.seek, 1);
+        assert_eq!(stats.lock.seek_tombstone, 4);
+        assert_eq!(stats.lock.next_tombstone, 0);
+
+        // Starting from a visible lock exercises the next() path. After the
+        // first lock is emitted, advancing the lock iterator crosses the same
+        // four tombstones, so they should be charged to next_tombstone.
+        let mut scanner = CloudDeltaScanner::new(
+            snap,
+            0,
+            Some(Key::from_raw(&active_key)),
+            Some(Key::from_raw(&kb.i_to_outer_key(106))),
+            true,
+        );
+        scanner.init().unwrap();
+        let stats = scanner.take_statistics();
+        assert_eq!(stats.lock.seek, 1);
+        assert_eq!(stats.lock.seek_tombstone, 0);
+        assert_eq!(stats.lock.next, 0);
+        assert_eq!(stats.lock.next_tombstone, 0);
+
+        assert!(matches!(
+            scanner.next_entry().unwrap(),
+            Some(TxnEntry::Prewrite { .. })
+        ));
+        let stats = scanner.take_statistics();
+        assert_eq!(stats.lock.seek_tombstone, 0);
+        assert_eq!(stats.lock.next, 1);
+        assert_eq!(stats.lock.next_tombstone, 4);
+    }
+
+    #[test]
+    fn test_lock_cf_filtered_lock_statistics_count() {
+        let (engine, _) = new_test_engine_opt(true, DEF_BLOCK_SIZE, TABLE_KEY_PREFIX);
+        let kb = engine.key_builder();
+        let filtered_key = kb.i_to_outer_key(200);
+        let active_key = kb.i_to_outer_key(203);
+        let filtered_lock = lock_bytes_with_type(&filtered_key, 20, LockType::Lock);
+        let active_lock = lock_bytes(&active_key, 21);
+        let expected_read_bytes =
+            filtered_key.len() + filtered_lock.len() + active_key.len() + active_lock.len();
+
+        // The first visible entry is a lock-only prewrite. It should be read
+        // and counted in CfStatistics, but filtered out from scanner output.
+        // The following two tombstones make the skipped next() path observable.
+        install_lock_cf_test_table(
+            &engine,
+            1000,
+            &[
+                (200, filtered_lock),
+                (201, vec![]),
+                (202, vec![]),
+                (203, active_lock),
+            ],
+        );
+        let snap = engine.get_shard(1).unwrap().new_snap_access();
+        let mut scanner = CloudDeltaScanner::new(
+            snap,
+            0,
+            Some(Key::from_raw(&filtered_key)),
+            Some(Key::from_raw(&kb.i_to_outer_key(204))),
+            true,
+        );
+        scanner.init().unwrap();
+        let stats = scanner.take_statistics();
+        assert_eq!(stats.lock.seek, 1);
+        assert_eq!(stats.lock.seek_tombstone, 0);
+        assert_eq!(stats.lock.next, 0);
+        assert_eq!(stats.lock.next_tombstone, 0);
+
+        assert!(matches!(
+            scanner.next_entry().unwrap(),
+            Some(TxnEntry::Prewrite { .. })
+        ));
+        let stats = scanner.take_statistics();
+        assert_eq!(stats.lock.next, 2);
+        assert_eq!(stats.lock.next_tombstone, 2);
+        assert_eq!(stats.lock.flow_stats.read_keys, 2);
+        assert_eq!(stats.lock.flow_stats.read_bytes, expected_read_bytes);
+        assert_eq!(stats.lock.processed_keys, 1);
     }
 }

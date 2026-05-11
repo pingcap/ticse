@@ -1,14 +1,63 @@
 // Copyright 2026 PingCAP, Inc.
 
-use std::sync::{Arc, Mutex, atomic::Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, atomic::Ordering};
 
 use kvproto::metapb;
 use tikv_util::{
     GLOBAL_SERVER_READINESS,
-    thread_group::{GroupProperties, mark_shutdown, set_properties},
+    thread_group::{GroupProperties, current_properties, mark_shutdown, set_properties},
 };
 
 use super::*;
+
+static STARTUP_BATCH_TEST_MUTEX: Mutex<()> = Mutex::new(());
+
+struct StartupBatchTestGuard {
+    // Fields drop in declaration order, so restore readiness before releasing
+    // the test mutex.
+    _readiness_guard: ReadinessGuard,
+    _properties_guard: ThreadGroupPropertiesGuard,
+    _mutex_guard: MutexGuard<'static, ()>,
+}
+
+impl StartupBatchTestGuard {
+    fn new() -> Self {
+        let mutex_guard = STARTUP_BATCH_TEST_MUTEX.lock().unwrap();
+        ::test_util::init_log_for_test();
+
+        let properties_guard = ThreadGroupPropertiesGuard::capture();
+        set_properties(Some(GroupProperties::default()));
+
+        let readiness_guard = ReadinessGuard::capture();
+        GLOBAL_SERVER_READINESS
+            .startup_peer_activation_completed
+            .store(false, Ordering::SeqCst);
+
+        Self {
+            _readiness_guard: readiness_guard,
+            _properties_guard: properties_guard,
+            _mutex_guard: mutex_guard,
+        }
+    }
+}
+
+struct ThreadGroupPropertiesGuard {
+    properties: Option<GroupProperties>,
+}
+
+impl ThreadGroupPropertiesGuard {
+    fn capture() -> Self {
+        Self {
+            properties: current_properties(),
+        }
+    }
+}
+
+impl Drop for ThreadGroupPropertiesGuard {
+    fn drop(&mut self) {
+        set_properties(self.properties.take());
+    }
+}
 
 struct ReadinessGuard {
     startup_peer_activation_completed: bool,
@@ -48,15 +97,11 @@ impl Drop for ReadinessGuard {
 
 #[test]
 fn test_startup_batch_activates_and_advances_on_connected() {
-    ::test_util::init_log_for_test();
-    set_properties(Some(GroupProperties::default()));
-    let _readiness_guard = ReadinessGuard::capture();
-    GLOBAL_SERVER_READINESS
-        .startup_peer_activation_completed
-        .store(false, Ordering::SeqCst);
+    let _test_guard = StartupBatchTestGuard::new();
 
     let (engines, _tmp_dir) = new_test_engines();
     let mut raft_ctx = new_test_raft_ctx(engines, None);
+    raft_ctx.global.store.set_id(1);
     raft_ctx.cfg.startup_peer_per_batch = 2;
     raft_ctx.cfg.startup_batch_region_threshold = 0;
     raft_ctx.cfg.startup_batch_connected_threshold_percent = 100;
@@ -207,14 +252,11 @@ fn test_startup_batch_activates_and_advances_on_connected() {
 
 #[test]
 fn test_startup_batch_final_batch_waits_for_peer_activation_before_ready() {
-    ::test_util::init_log_for_test();
-    set_properties(Some(GroupProperties::default()));
-    let _readiness_guard = ReadinessGuard::capture();
-    GLOBAL_SERVER_READINESS
-        .startup_peer_activation_completed
-        .store(false, Ordering::SeqCst);
+    let _test_guard = StartupBatchTestGuard::new();
+
     let (engines, _tmp_dir) = new_test_engines();
     let mut raft_ctx = new_test_raft_ctx(engines, None);
+    raft_ctx.global.store.set_id(1);
     raft_ctx.cfg.startup_peer_per_batch = 1;
     raft_ctx.cfg.startup_batch_region_threshold = 0;
 

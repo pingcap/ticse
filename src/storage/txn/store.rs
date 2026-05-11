@@ -1,7 +1,7 @@
 // Copyright 2016 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2022 PingCAP, Inc.
 
-use txn_types::{Key, KvPair, Lock, OldValue, TimeStamp, Value, WriteRef};
+use txn_types::{Key, KvPair, OldValue, TimeStamp, Value, WriteRef};
 
 use super::{Error, ErrorInner, Result};
 use crate::storage::{
@@ -231,7 +231,7 @@ impl TxnEntry {
             TxnEntry::Prewrite {
                 lock: (_, value), ..
             } => {
-                let l = Lock::parse(value).unwrap();
+                let l = txn_types::parse_non_shared_lock(value).unwrap();
                 *value = l.set_last_change(TimeStamp::zero(), 0).to_bytes();
             }
             TxnEntry::Commit {

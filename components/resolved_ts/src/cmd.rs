@@ -10,6 +10,7 @@ use kvproto::{
     raft_cmdpb::{AdminCmdType, CmdType, Request},
 };
 use raftstore::coprocessor::{Cmd, CmdBatch, ObserveLevel};
+use tikv_util::Either;
 use txn_types::{
     Key, Lock, LockType, TimeStamp, Value, Write, WriteBatchFlags, WriteRef, WriteType,
 };
@@ -161,16 +162,40 @@ pub(crate) fn decode_write(key: &[u8], value: &[u8], is_apply: bool) -> Option<W
     }
 }
 
+#[cfg_attr(not(debug_assertions), allow(unused_variables))]
 pub(crate) fn decode_lock(key: &[u8], value: &[u8]) -> Option<Lock> {
-    let lock = Lock::parse(value).ok()?;
-    match lock.lock_type {
-        LockType::Put | LockType::Delete => Some(lock),
-        other => {
-            debug!("skip lock record";
-                "type" => ?other,
-                "start_ts" => ?lock.ts,
-                "key" => log_wrappers::Value(key),
-                "for_update_ts" => ?lock.for_update_ts);
+    match txn_types::decode_lock_type(value).ok()? {
+        LockType::Put | LockType::Delete => match txn_types::parse_lock(value).ok()? {
+            Either::Left(lock) => Some(lock),
+            Either::Right(..) => unreachable!("lock type Put/Delete cannot be SharedLocks"),
+        },
+        _ => {
+            // Resolved-ts only tracks locks that can postpone visibility of a
+            // user data change. Plain `Lock`, pessimistic locks, and
+            // shared-lock wrappers do not carry row values on the lock CF
+            // path, so they must not hold back resolved-ts here.
+            //
+            // Intentionally do not distinguish shared pessimistic holders from
+            // shared prewrite holders here: both stages are ignored until a
+            // later write-CF record appears, and that later record is what
+            // resolved-ts cares about.
+            #[cfg(debug_assertions)]
+            {
+                match txn_types::parse_lock(value).ok()? {
+                    Either::Left(lock) => {
+                        debug!("skip lock record";
+                            "type" => ?lock.lock_type,
+                            "start_ts" => ?lock.ts,
+                            "key" => log_wrappers::Value(key),
+                            "for_update_ts" => ?lock.for_update_ts);
+                    }
+                    Either::Right(shared_locks) => {
+                        debug!("skip shared locks record";
+                            "key" => log_wrappers::Value(key),
+                            "len" => shared_locks.len());
+                    }
+                };
+            }
             None
         }
     }
@@ -324,6 +349,39 @@ pub fn lock_only_filter(mut cmd_batch: CmdBatch) -> Option<CmdBatch> {
             }
             Some(cmd_batch)
         }
+    }
+}
+
+#[cfg(test)]
+mod shared_lock_tests {
+    use engine_traits::CF_LOCK;
+    use tikv_kv::Modify;
+    use txn_types::{Key, Lock, LockType, SharedLocks, TimeStamp};
+
+    use super::{ChangeLog, group_row_changes};
+
+    #[test]
+    fn test_cmd_encode_skips_shared_lock_prewrite() {
+        let key = Key::from_raw(b"k1");
+        let mut shared_locks = SharedLocks::new();
+        shared_locks
+            .insert_lock(Lock::new(
+                LockType::Lock,
+                b"primary".to_vec(),
+                10.into(),
+                3000,
+                None,
+                TimeStamp::zero(),
+                1,
+                TimeStamp::zero(),
+            ))
+            .unwrap();
+
+        let reqs = vec![Modify::Put(CF_LOCK, key, shared_locks.to_bytes()).into()];
+        let (changes, has_ingest_sst) = group_row_changes(reqs);
+
+        assert!(!has_ingest_sst);
+        assert!(ChangeLog::encode_rows(changes, false).is_empty());
     }
 }
 

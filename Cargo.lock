@@ -1921,8 +1921,11 @@ dependencies = [
  "hmac 0.10.1",
  "kvenginepb",
  "kvproto",
+ "lazy_static",
  "log",
  "openssl",
+ "prometheus",
+ "prometheus-static-metric",
  "protobuf 2.8.0",
  "rand 0.8.5",
  "serde",
@@ -2577,6 +2580,7 @@ dependencies = [
  "slog",
  "slog-global",
  "slog-term",
+ "tempfile",
  "test_util",
  "tidb_query_datatype",
  "tikv",
@@ -8197,6 +8201,7 @@ dependencies = [
 name = "rfstore"
 version = "0.0.1"
 dependencies = [
+ "anyhow",
  "api_version",
  "async-trait",
  "batch-system",

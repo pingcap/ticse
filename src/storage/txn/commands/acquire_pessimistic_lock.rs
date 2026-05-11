@@ -32,7 +32,8 @@ command! {
         (keys, start_ts, lock_ttl, for_update_ts, wait_timeout, min_commit_ts, check_existence, lock_only_if_exists, ctx),
         content => {
             /// The set of keys to lock.
-            keys: Vec<(Key, bool)>,
+            /// `(Key, should_not_exist, is_shared_lock)`
+            keys: Vec<(Key, bool, bool)>,
             /// The primary lock. Secondary locks (from `keys`) will refer to the primary lock.
             primary: Vec<u8>,
             /// The transaction timestamp.
@@ -63,7 +64,7 @@ impl CommandExt for AcquirePessimisticLock {
     fn write_bytes(&self) -> usize {
         self.keys
             .iter()
-            .map(|(key, _)| key.as_encoded().len())
+            .map(|(key, ..)| key.as_encoded().len())
             .sum()
     }
 
@@ -91,9 +92,15 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for AcquirePessim
         let total_keys = keys.len();
         let mut res = PessimisticLockResults::with_capacity(total_keys);
         let mut encountered_locks = vec![];
+        let mut updated_shared_lock_info = None;
         let need_old_value = context.extra_op == ExtraOp::ReadOldValue;
         let mut old_values = OldValues::default();
-        for (k, should_not_exist) in keys {
+        for (k, should_not_exist, is_shared_lock) in keys {
+            if is_shared_lock && k.is_encoded_from(&self.primary) {
+                return Err(Error::from(ErrorInner::Other(box_err!(
+                    "shared pessimistic lock must not be used as transaction primary"
+                ))));
+            }
             match acquire_pessimistic_lock(
                 &mut txn,
                 &mut reader,
@@ -108,6 +115,7 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for AcquirePessim
                 need_old_value,
                 self.lock_only_if_exists,
                 self.allow_lock_with_conflict,
+                is_shared_lock,
             )
             .await
             {
@@ -136,6 +144,7 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for AcquirePessim
                         request_parameters,
                         k,
                         should_not_exist,
+                        is_shared_lock,
                     );
                     encountered_locks.push(lock_info);
                     // Do not lock previously succeeded keys.
@@ -144,10 +153,22 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for AcquirePessim
                     res.push(PessimisticLockKeyResult::Waiting);
                     break;
                 }
+                Err(MvccError(box MvccErrorInner::NotInShrinkMode(mut shared_locks))) => {
+                    let locked_raw_key = k.to_raw()?;
+                    shared_locks.set_shrink_only();
+                    txn.clear();
+                    txn.put_shared_locks(k, &shared_locks, false);
+                    old_values.clear();
+                    res.0.clear();
+                    updated_shared_lock_info = Some(shared_locks.into_lock_info(locked_raw_key));
+                    break;
+                }
                 Err(e) => return Err(Error::from(e)),
             }
         }
 
+        let new_acquired_locks = txn.take_new_locks();
+        let shared_lock_lifecycle = txn.has_shared_lock_lifecycle();
         let modifies = txn.into_modifies();
 
         let mut res = Ok(res);
@@ -169,6 +190,11 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for AcquirePessim
                 res = Err(err)
             }
         }
+        if let Some(lock_info) = updated_shared_lock_info {
+            res = Err(StorageError::from(Error::from(MvccError::from(
+                MvccErrorInner::KeyIsLocked(lock_info),
+            ))));
+        }
 
         let rows = if res.is_ok() { total_keys } else { 0 };
 
@@ -180,7 +206,8 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for AcquirePessim
             tikv_kv::populate_old_values_probe_cache(&old_values, &[]);
         }
 
-        let to_be_write = make_write_data(modifies, old_values, ReqType::PessimisticLock);
+        let mut to_be_write = make_write_data(modifies, old_values, ReqType::PessimisticLock);
+        to_be_write.set_shared_lock_lifecycle(shared_lock_lifecycle);
 
         Ok(WriteResult {
             ctx,
@@ -189,6 +216,7 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for AcquirePessim
             pr,
             lock_info: encountered_locks,
             released_locks: ReleasedLocks::new(),
+            new_acquired_locks,
             lock_guards: vec![],
             response_policy: ResponsePolicy::OnProposed,
             known_txn_status: vec![],
@@ -208,9 +236,265 @@ pub(super) fn make_write_data(
             one_pc: false,
             for_flashback: false,
             req_type,
+            shared_lock_lifecycle: false,
         };
         WriteData::new(modifies, extra, None)
     } else {
         WriteData::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use concurrency_manager::ConcurrencyManager;
+    use kvproto::kvrpcpb::{Context, ExtraOp};
+    use txn_types::TimeStamp;
+
+    use super::*;
+    use crate::storage::{
+        ProcessResult, TestEngineBuilder,
+        kv::{Engine, Statistics},
+        lock_manager::MockLockManager,
+        txn::{
+            commands::WriteContext,
+            tests::{must_commit, must_prewrite_put},
+            txn_status_cache::TxnStatusCache,
+        },
+    };
+
+    fn process_acquire_pessimistic_lock_with_options(
+        engine: &mut impl Engine,
+        key: &[u8],
+        start_ts: u64,
+        for_update_ts: u64,
+        return_values: bool,
+        check_existence: bool,
+        allow_lock_with_conflict: bool,
+        is_shared_lock: bool,
+    ) -> Result<WriteResult> {
+        process_acquire_pessimistic_lock_with_primary_and_options(
+            engine,
+            key,
+            b"pk",
+            start_ts,
+            for_update_ts,
+            return_values,
+            check_existence,
+            allow_lock_with_conflict,
+            is_shared_lock,
+        )
+    }
+
+    fn process_acquire_pessimistic_lock_with_primary_and_options(
+        engine: &mut impl Engine,
+        key: &[u8],
+        primary: &[u8],
+        start_ts: u64,
+        for_update_ts: u64,
+        return_values: bool,
+        check_existence: bool,
+        allow_lock_with_conflict: bool,
+        is_shared_lock: bool,
+    ) -> Result<WriteResult> {
+        let snapshot = engine.snapshot(Default::default()).unwrap();
+        let lock_mgr = MockLockManager::new();
+        let txn_status_cache = TxnStatusCache::new_for_test();
+        let mut statistics = Statistics::default();
+        AcquirePessimisticLock::new(
+            vec![(Key::from_raw(key), false, is_shared_lock)],
+            primary.to_vec(),
+            start_ts.into(),
+            1000,
+            false,
+            for_update_ts.into(),
+            None,
+            return_values,
+            TimeStamp::zero(),
+            check_existence,
+            false,
+            allow_lock_with_conflict,
+            Context::default(),
+        )
+        .cmd
+        .process_write(
+            snapshot,
+            WriteContext {
+                lock_mgr: &lock_mgr,
+                concurrency_manager: ConcurrencyManager::new(TimeStamp::zero()),
+                extra_op: ExtraOp::Noop,
+                statistics: &mut statistics,
+                async_apply_prewrite: false,
+                txn_status_cache: &txn_status_cache,
+            },
+        )
+    }
+
+    fn process_acquire_pessimistic_lock(
+        engine: &mut impl Engine,
+        key: &[u8],
+        start_ts: u64,
+        allow_lock_with_conflict: bool,
+        is_shared_lock: bool,
+    ) -> Result<WriteResult> {
+        process_acquire_pessimistic_lock_with_options(
+            engine,
+            key,
+            start_ts,
+            start_ts,
+            false,
+            false,
+            allow_lock_with_conflict,
+            is_shared_lock,
+        )
+    }
+
+    fn pessimistic_lock_results(result: &WriteResult) -> &PessimisticLockResults {
+        match &result.pr {
+            ProcessResult::PessimisticLockRes { res: Ok(res) } => res,
+            pr => panic!("unexpected process result: {:?}", pr),
+        }
+    }
+
+    #[test]
+    fn test_shared_lock_acquire_marks_lifecycle() {
+        let mut engine = TestEngineBuilder::new().build().unwrap();
+
+        let result = process_acquire_pessimistic_lock(&mut engine, b"k", 5, false, true).unwrap();
+        assert!(result.to_be_write.extra.shared_lock_lifecycle);
+
+        let result = process_acquire_pessimistic_lock(&mut engine, b"k2", 6, false, false).unwrap();
+        assert!(!result.to_be_write.extra.shared_lock_lifecycle);
+    }
+
+    #[test]
+    fn test_shrink_only_update_marks_shared_lock_lifecycle() {
+        let mut engine = TestEngineBuilder::new().build().unwrap();
+        let result = process_acquire_pessimistic_lock(&mut engine, b"k", 5, false, true).unwrap();
+        engine
+            .write(&Context::default(), result.to_be_write)
+            .unwrap();
+
+        let result = process_acquire_pessimistic_lock(&mut engine, b"k", 6, false, false).unwrap();
+        assert!(result.to_be_write.extra.shared_lock_lifecycle);
+    }
+
+    #[test]
+    fn test_shared_lock_retry_preserves_return_value_and_existence() {
+        let mut engine = TestEngineBuilder::new().build().unwrap();
+
+        must_prewrite_put(&mut engine, b"k-value", b"v1", b"k-value", 5);
+        must_commit(&mut engine, b"k-value", 5, 20);
+
+        let result = process_acquire_pessimistic_lock_with_options(
+            &mut engine,
+            b"k-value",
+            30,
+            30,
+            true,
+            false,
+            false,
+            true,
+        )
+        .unwrap();
+        pessimistic_lock_results(&result).0[0].assert_value(Some(b"v1"));
+        engine
+            .write(&Context::default(), result.to_be_write)
+            .unwrap();
+
+        let retry = process_acquire_pessimistic_lock_with_options(
+            &mut engine,
+            b"k-value",
+            30,
+            30,
+            true,
+            false,
+            false,
+            true,
+        )
+        .unwrap();
+        pessimistic_lock_results(&retry).0[0].assert_value(Some(b"v1"));
+
+        must_prewrite_put(&mut engine, b"k-exists", b"v2", b"k-exists", 6);
+        must_commit(&mut engine, b"k-exists", 6, 21);
+
+        let result = process_acquire_pessimistic_lock_with_options(
+            &mut engine,
+            b"k-exists",
+            40,
+            40,
+            false,
+            true,
+            false,
+            true,
+        )
+        .unwrap();
+        pessimistic_lock_results(&result).0[0].assert_existence(true);
+        engine
+            .write(&Context::default(), result.to_be_write)
+            .unwrap();
+
+        let retry = process_acquire_pessimistic_lock_with_options(
+            &mut engine,
+            b"k-exists",
+            40,
+            40,
+            false,
+            true,
+            false,
+            true,
+        )
+        .unwrap();
+        pessimistic_lock_results(&retry).0[0].assert_existence(true);
+    }
+
+    #[test]
+    fn test_shared_lock_acquire_rejects_allow_lock_with_conflict() {
+        let mut engine = TestEngineBuilder::new().build().unwrap();
+        let err = match process_acquire_pessimistic_lock(&mut engine, b"k", 5, true, true) {
+            Ok(_) => panic!("expected allow_lock_with_conflict to be rejected"),
+            Err(err) => err,
+        };
+        match err {
+            Error(box ErrorInner::Other(err)) => {
+                assert!(
+                    err.to_string()
+                        .contains("allow_lock_with_conflict is not supported on cloud-engine"),
+                    "unexpected error: {:?}",
+                    err
+                );
+            }
+            err => panic!("unexpected error: {:?}", err),
+        }
+    }
+
+    #[test]
+    fn test_shared_lock_acquire_rejects_primary_key() {
+        let mut engine = TestEngineBuilder::new().build().unwrap();
+        let err = match process_acquire_pessimistic_lock_with_primary_and_options(
+            &mut engine,
+            b"k",
+            b"k",
+            5,
+            5,
+            false,
+            false,
+            false,
+            true,
+        ) {
+            Ok(_) => panic!("expected shared pessimistic lock primary to be rejected"),
+            Err(err) => err,
+        };
+        match err {
+            Error(box ErrorInner::Other(err)) => {
+                assert!(
+                    err.to_string().contains(
+                        "shared pessimistic lock must not be used as transaction primary"
+                    ),
+                    "unexpected error: {:?}",
+                    err
+                );
+            }
+            err => panic!("unexpected error: {:?}", err),
+        }
     }
 }

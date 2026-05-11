@@ -1,13 +1,18 @@
 // Copyright 2016 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2022 PingCAP, Inc.
 
-use std::{borrow::Cow, mem::size_of};
+use std::{borrow::Cow, convert::TryFrom, mem::size_of};
 
+use bitflags::bitflags;
 use byteorder::ReadBytesExt;
+use collections::HashMap;
 use kvproto::kvrpcpb::{IsolationLevel, LockInfo, Op, WriteConflictReason};
-use tikv_util::codec::{
-    bytes::{self, BytesEncoder},
-    number::{self, MAX_VAR_I64_LEN, MAX_VAR_U64_LEN, NumberEncoder},
+use tikv_util::{
+    Either,
+    codec::{
+        bytes::{self, BytesEncoder},
+        number::{self, MAX_VAR_I64_LEN, MAX_VAR_U64_LEN, NumberEncoder},
+    },
 };
 
 use crate::{
@@ -22,12 +27,14 @@ pub enum LockType {
     Delete,
     Lock,
     Pessimistic,
+    Shared,
 }
 
 const FLAG_PUT: u8 = b'P';
 const FLAG_DELETE: u8 = b'D';
 const FLAG_LOCK: u8 = b'L';
 const FLAG_PESSIMISTIC: u8 = b'S';
+const FLAG_SHARED: u8 = b'H';
 
 const FOR_UPDATE_TS_PREFIX: u8 = b'f';
 const TXN_SIZE_PREFIX: u8 = b't';
@@ -37,13 +44,15 @@ const ROLLBACK_TS_PREFIX: u8 = b'r';
 const LAST_CHANGE_PREFIX: u8 = b'l';
 const TXN_SOURCE_PREFIX: u8 = b's';
 const IS_TXN_FILE_PREFIX: u8 = b'T';
+const SHARED_LOCK_TXNS_INFO_PREFIX: u8 = b'h';
+const SHARED_LOCK_FLAGS_PREFIX: u8 = b'i';
 
 impl LockType {
     pub fn from_mutation(mutation: &Mutation) -> Option<LockType> {
         match *mutation {
             Mutation::Put(..) | Mutation::Insert(..) => Some(LockType::Put),
             Mutation::Delete(..) => Some(LockType::Delete),
-            Mutation::Lock(..) => Some(LockType::Lock),
+            Mutation::Lock(..) | Mutation::SharedLock(..) => Some(LockType::Lock),
             Mutation::CheckNotExists(..) => None,
         }
     }
@@ -54,6 +63,7 @@ impl LockType {
             FLAG_DELETE => Some(LockType::Delete),
             FLAG_LOCK => Some(LockType::Lock),
             FLAG_PESSIMISTIC => Some(LockType::Pessimistic),
+            FLAG_SHARED => Some(LockType::Shared),
             _ => None,
         }
     }
@@ -64,9 +74,12 @@ impl LockType {
             LockType::Delete => FLAG_DELETE,
             LockType::Lock => FLAG_LOCK,
             LockType::Pessimistic => FLAG_PESSIMISTIC,
+            LockType::Shared => FLAG_SHARED,
         }
     }
 }
+
+pub type LockOrSharedLocks = Either<Lock, SharedLocks>;
 
 #[derive(PartialEq, Clone)]
 pub struct Lock {
@@ -204,6 +217,10 @@ impl Lock {
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
+        assert!(
+            self.lock_type != LockType::Shared,
+            "use SharedLocks to encode shared locks"
+        );
         let mut b = Vec::with_capacity(self.pre_allocate_size());
         b.push(self.lock_type.to_u8());
         b.encode_compact_bytes(&self.primary).unwrap();
@@ -290,8 +307,12 @@ impl Lock {
         size
     }
 
-    pub fn parse(mut b: &[u8]) -> Result<Lock> {
+    fn parse(mut b: &[u8]) -> Result<Lock> {
         let (lock_type, primary, ts) = Lock::parse_header(&mut b)?;
+        assert!(
+            lock_type != LockType::Shared,
+            "use parse_lock() for shared locks"
+        );
         let ttl = if b.is_empty() {
             0
         } else {
@@ -402,11 +423,6 @@ impl Lock {
         Ok((lock_type, primary, ts))
     }
 
-    pub fn parse_ts(mut b: &[u8]) -> Option<u64> {
-        let (_, _, ts) = Lock::parse_header(&mut b).ok()?;
-        Some(ts.into_inner())
-    }
-
     pub fn into_lock_info(self, raw_key: Vec<u8>) -> LockInfo {
         let mut info = LockInfo::default();
         info.set_primary_lock(self.primary);
@@ -419,6 +435,7 @@ impl Lock {
             LockType::Delete => Op::Del,
             LockType::Lock => Op::Lock,
             LockType::Pessimistic => Op::PessimisticLock,
+            LockType::Shared => unreachable!("use SharedLocks::into_lock_info for shared locks"),
         };
         info.set_lock_type(lock_type);
         info.set_lock_for_update_ts(self.for_update_ts.into_inner());
@@ -528,6 +545,376 @@ impl Lock {
     }
 }
 
+pub fn decode_lock_type(b: &[u8]) -> Result<LockType> {
+    if b.is_empty() {
+        return Err(Error::from(ErrorInner::BadFormatLock));
+    }
+    LockType::from_u8(b[0]).ok_or_else(|| Error::from(ErrorInner::BadFormatLock))
+}
+
+fn decode_compact_bytes_slice<'a>(b: &mut &'a [u8]) -> Result<&'a [u8]> {
+    let len = number::decode_var_i64(b)?;
+    if len < 0 {
+        return Err(Error::from(ErrorInner::BadFormatLock));
+    }
+    let len = len as usize;
+    if b.len() < len {
+        return Err(Error::from(ErrorInner::BadFormatLock));
+    }
+    let (decoded, rest) = b.split_at(len);
+    *b = rest;
+    Ok(decoded)
+}
+
+fn decode_shared_lock_holder_count(remaining: &[u8], len: u64) -> Result<usize> {
+    let len = usize::try_from(len).map_err(|_| Error::from(ErrorInner::BadFormatLock))?;
+    if len > remaining.len() {
+        return Err(Error::from(ErrorInner::BadFormatLock));
+    }
+    Ok(len)
+}
+
+pub fn decode_lock_start_ts(b: &[u8]) -> Result<TimeStamp> {
+    match decode_lock_type(b)? {
+        LockType::Shared => Err(Error::from(ErrorInner::BadFormatLock)),
+        _ => {
+            let mut b = &b[1..];
+            let _ = decode_compact_bytes_slice(&mut b)?;
+            Ok(number::decode_var_u64(&mut b)?.into())
+        }
+    }
+}
+
+fn decode_shared_lock_max_ts(mut b: &[u8]) -> Result<Option<TimeStamp>> {
+    let lock_type = LockType::from_u8(b.read_u8()?).ok_or(ErrorInner::BadFormatLock)?;
+    if lock_type != LockType::Shared {
+        return Err(Error::from(ErrorInner::BadFormatLock));
+    }
+
+    let mut max_ts = None;
+    while !b.is_empty() {
+        match b.read_u8()? {
+            SHARED_LOCK_FLAGS_PREFIX => {
+                let flags_byte = b.read_u8()?;
+                let _ = SharedLocksFlags::from_bits(flags_byte).ok_or(ErrorInner::BadFormatLock)?;
+            }
+            SHARED_LOCK_TXNS_INFO_PREFIX => {
+                let len = decode_shared_lock_holder_count(b, number::decode_var_u64(&mut b)?)?;
+                for _ in 0..len {
+                    let lock_bytes = decode_compact_bytes_slice(&mut b)?;
+                    let lock_ts = decode_lock_start_ts(lock_bytes)?;
+                    if max_ts.is_none_or(|max_ts| max_ts < lock_ts) {
+                        max_ts = Some(lock_ts);
+                    }
+                }
+            }
+            _ => break,
+        }
+    }
+
+    Ok(max_ts)
+}
+
+/// Decodes the maximum lock holder start timestamp from lock-CF bytes.
+///
+/// For a `SharedLocks` wrapper, this returns the maximum start timestamp among
+/// all holders. An empty shared-lock wrapper returns `None`.
+pub fn decode_lock_max_ts(b: &[u8]) -> Result<Option<TimeStamp>> {
+    match decode_lock_type(b)? {
+        LockType::Shared => decode_shared_lock_max_ts(b),
+        _ => decode_lock_start_ts(b).map(Some),
+    }
+}
+
+pub fn parse_lock(b: &[u8]) -> Result<LockOrSharedLocks> {
+    match decode_lock_type(b)? {
+        LockType::Shared => Ok(Either::Right(SharedLocks::parse(b)?)),
+        _ => Ok(Either::Left(Lock::parse(b)?)),
+    }
+}
+
+/// Parses lock-CF bytes that are expected to contain one ordinary non-shared
+/// lock.
+///
+/// Use this only at call sites with a documented invariant that shared-lock
+/// wrappers cannot appear, such as txn-file lock prefixes, transaction
+/// primaries, or legacy non-shared raft-log payloads.
+pub fn parse_non_shared_lock(b: &[u8]) -> Result<Lock> {
+    match decode_lock_type(b)? {
+        LockType::Shared => Err(ErrorInner::InvalidOperation(
+            "expected non-shared lock bytes, got shared-lock wrapper".to_owned(),
+        )
+        .into()),
+        _ => Lock::parse(b),
+    }
+}
+
+pub fn check_ts_conflict(
+    lock_or_shared_locks: Cow<'_, LockOrSharedLocks>,
+    key: &Key,
+    ts: TimeStamp,
+    bypass_locks: &TsSet,
+    iso_level: IsolationLevel,
+) -> Result<()> {
+    match lock_or_shared_locks.as_ref() {
+        Either::Left(lock) => {
+            Lock::check_ts_conflict(Cow::Borrowed(lock), key, ts, bypass_locks, iso_level)
+        }
+        Either::Right(_) => Ok(()),
+    }
+}
+
+bitflags! {
+    #[derive(Default)]
+    struct SharedLocksFlags: u8 {
+        const SHRINK_ONLY = 0b0000_0001;
+    }
+}
+
+#[derive(PartialEq, Clone, Debug, Default)]
+pub struct SharedLocks {
+    flags: SharedLocksFlags,
+    txn_info_segments: HashMap<TimeStamp, Either<Vec<u8>, Lock>>,
+}
+
+impl SharedLocks {
+    pub fn new() -> Self {
+        Default::default()
+    }
+
+    fn with_txn_infos(
+        mut self,
+        txn_info_segments: HashMap<TimeStamp, Either<Vec<u8>, Lock>>,
+    ) -> Self {
+        self.txn_info_segments = txn_info_segments;
+        self
+    }
+
+    fn with_flags(mut self, flags: SharedLocksFlags) -> Self {
+        self.flags = flags;
+        self
+    }
+
+    fn parse(mut b: &[u8]) -> Result<Self> {
+        if b.is_empty() {
+            return Err(Error::from(ErrorInner::BadFormatLock));
+        }
+        let lock_type = LockType::from_u8(b.read_u8()?).ok_or(ErrorInner::BadFormatLock)?;
+        assert!(lock_type == LockType::Shared);
+        if b.is_empty() {
+            return Ok(Self::new());
+        }
+
+        let mut flags = SharedLocksFlags::empty();
+        let mut segments = HashMap::default();
+        while !b.is_empty() {
+            match b.read_u8()? {
+                SHARED_LOCK_FLAGS_PREFIX => {
+                    let flags_byte = b.read_u8()?;
+                    flags =
+                        SharedLocksFlags::from_bits(flags_byte).ok_or(ErrorInner::BadFormatLock)?;
+                }
+                SHARED_LOCK_TXNS_INFO_PREFIX => {
+                    let len = decode_shared_lock_holder_count(b, number::decode_var_u64(&mut b)?)?;
+                    segments.reserve(len);
+                    for _ in 0..len {
+                        let lock_bytes = bytes::decode_compact_bytes(&mut b)?;
+                        let lock_ts = decode_lock_start_ts(&lock_bytes)?;
+                        segments.insert(lock_ts, Either::Left(lock_bytes));
+                    }
+                }
+                _ => break,
+            }
+        }
+
+        Ok(Self::new().with_flags(flags).with_txn_infos(segments))
+    }
+
+    pub fn len(&self) -> usize {
+        self.txn_info_segments.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.txn_info_segments.is_empty()
+    }
+
+    #[cfg(test)]
+    pub fn parse_all(&mut self) {
+        for either in self.txn_info_segments.values_mut() {
+            if let Either::Left(encoded) = either {
+                let lock = Lock::parse(encoded).expect("failed to parse shared lock txn info");
+                *either = Either::Right(lock);
+            }
+        }
+    }
+
+    pub fn is_shrink_only(&self) -> bool {
+        self.flags.contains(SharedLocksFlags::SHRINK_ONLY)
+    }
+
+    pub fn set_shrink_only(&mut self) {
+        self.flags.insert(SharedLocksFlags::SHRINK_ONLY);
+    }
+
+    pub fn contains_start_ts(&self, start_ts: TimeStamp) -> bool {
+        self.txn_info_segments.contains_key(&start_ts)
+    }
+
+    pub fn iter_ts(&self) -> impl Iterator<Item = &TimeStamp> {
+        self.txn_info_segments.keys()
+    }
+
+    pub fn get_lock(&mut self, ts: &TimeStamp) -> Result<Option<&Lock>> {
+        if let Some(either) = self.txn_info_segments.get_mut(ts) {
+            if let Either::Left(encoded) = either {
+                let lock = Lock::parse(encoded)?;
+                *either = Either::Right(lock);
+            }
+            match either {
+                Either::Right(lock) => Ok(Some(lock)),
+                Either::Left(_) => unreachable!(),
+            }
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub fn remove_lock(&mut self, ts: &TimeStamp) -> Result<Option<Lock>> {
+        match self.txn_info_segments.remove(ts) {
+            Some(Either::Left(encoded)) => Ok(Some(Lock::parse(&encoded)?)),
+            Some(Either::Right(lock)) => Ok(Some(lock)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn insert_lock(&mut self, lock: Lock) -> Result<()> {
+        assert!(matches!(
+            lock.lock_type,
+            LockType::Lock | LockType::Pessimistic
+        ));
+        if self.is_shrink_only() {
+            return Err(ErrorInner::InvalidOperation(format!(
+                "cannot insert new lock #{} into shrink-only SharedLocks",
+                lock.ts.into_inner()
+            ))
+            .into());
+        }
+        if self.contains_start_ts(lock.ts) {
+            return Err(ErrorInner::InvalidOperation(format!(
+                "lock #{} already exists in SharedLocks",
+                lock.ts.into_inner()
+            ))
+            .into());
+        }
+        self.txn_info_segments.insert(lock.ts, Either::Right(lock));
+        Ok(())
+    }
+
+    pub fn update_lock(&mut self, lock: Lock) -> Result<()> {
+        assert!(matches!(
+            lock.lock_type,
+            LockType::Lock | LockType::Pessimistic
+        ));
+        if !self.contains_start_ts(lock.ts) {
+            return Err(ErrorInner::InvalidOperation(format!(
+                "lock #{} does not exist in SharedLocks",
+                lock.ts.into_inner()
+            ))
+            .into());
+        }
+        self.txn_info_segments.insert(lock.ts, Either::Right(lock));
+        Ok(())
+    }
+
+    pub fn filter_shared_locks<F>(&mut self, mut f: F) -> Result<()>
+    where
+        F: FnMut(&Lock) -> bool,
+    {
+        let mut to_remove = Vec::new();
+        for (ts, either) in self.txn_info_segments.iter_mut() {
+            let keep = match either {
+                Either::Right(lock) => f(lock),
+                Either::Left(encoded) => {
+                    let lock = Lock::parse(encoded)?;
+                    let keep = f(&lock);
+                    *either = Either::Right(lock);
+                    keep
+                }
+            };
+            if !keep {
+                to_remove.push(*ts);
+            }
+        }
+        for ts in to_remove {
+            self.txn_info_segments.remove(&ts);
+        }
+        Ok(())
+    }
+
+    pub fn truncate_to(&mut self, n: usize) {
+        if self.len() <= n {
+            return;
+        }
+        let mut all_ts: Vec<_> = self.txn_info_segments.keys().copied().collect();
+        all_ts.sort();
+        for ts in all_ts.into_iter().skip(n) {
+            self.txn_info_segments.remove(&ts);
+        }
+    }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut b = Vec::with_capacity(self.pre_allocate_size());
+        b.push(LockType::Shared.to_u8());
+        if !self.flags.is_empty() {
+            b.push(SHARED_LOCK_FLAGS_PREFIX);
+            b.push(self.flags.bits());
+        }
+        b.push(SHARED_LOCK_TXNS_INFO_PREFIX);
+        b.encode_var_u64(self.len() as u64).unwrap();
+        for seg in self.txn_info_segments.values() {
+            match seg {
+                Either::Left(v) => b.encode_compact_bytes(v).unwrap(),
+                Either::Right(lock) => b.encode_compact_bytes(&lock.to_bytes()).unwrap(),
+            }
+        }
+        b
+    }
+
+    fn pre_allocate_size(&self) -> usize {
+        1 + if !self.flags.is_empty() { 2 } else { 0 }
+            + 1
+            + MAX_VAR_U64_LEN
+            + self
+                .txn_info_segments
+                .values()
+                .map(|lock| {
+                    MAX_VAR_I64_LEN
+                        + match lock {
+                            Either::Left(v) => v.len(),
+                            Either::Right(lock) => lock.pre_allocate_size(),
+                        }
+                })
+                .sum::<usize>()
+    }
+
+    pub fn into_lock_info(self, raw_key: Vec<u8>) -> LockInfo {
+        let mut info = LockInfo::default();
+        info.set_lock_type(Op::SharedLock);
+        let shared_locks = self
+            .txn_info_segments
+            .values()
+            .map(|lock| match lock {
+                Either::Left(encoded) => Lock::parse(encoded).unwrap(),
+                Either::Right(lock) => lock.clone(),
+            })
+            .map(|lock| lock.into_lock_info(raw_key.clone()))
+            .collect::<Vec<_>>();
+        info.set_shared_lock_infos(shared_locks.into());
+        info.set_key(raw_key);
+        info
+    }
+}
+
 /// A specialized lock only for pessimistic lock. This saves memory for cases
 /// that only pessimistic locks exist.
 #[derive(Clone, PartialEq)]
@@ -592,6 +979,25 @@ impl std::fmt::Debug for PessimisticLock {
     }
 }
 
+pub trait LockInfoExt {
+    fn is_shared_lock(&self) -> bool;
+    fn iter_locks(&self) -> Box<dyn Iterator<Item = &LockInfo> + '_>;
+}
+
+impl LockInfoExt for LockInfo {
+    fn is_shared_lock(&self) -> bool {
+        self.lock_type == Op::SharedLock
+    }
+
+    fn iter_locks(&self) -> Box<dyn Iterator<Item = &LockInfo> + '_> {
+        if self.is_shared_lock() {
+            Box::new(self.get_shared_lock_infos().iter())
+        } else {
+            Box::new(std::iter::once(self))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -612,6 +1018,11 @@ mod tests {
             ),
             (
                 Mutation::make_lock(Key::from_raw(key)),
+                LockType::Lock,
+                FLAG_LOCK,
+            ),
+            (
+                Mutation::make_shared_lock(Key::from_raw(key)),
                 LockType::Lock,
                 FLAG_LOCK,
             ),
@@ -636,6 +1047,9 @@ mod tests {
                 i, flag, lock_type, lt
             );
         }
+
+        assert_eq!(LockType::from_u8(FLAG_SHARED), Some(LockType::Shared));
+        assert_eq!(LockType::Shared.to_u8(), FLAG_SHARED);
     }
 
     #[test]
@@ -848,6 +1262,195 @@ mod tests {
         v.extend(b"unknown");
         let l = Lock::parse(&v).unwrap();
         assert_eq!(l, lock);
+    }
+
+    #[test]
+    fn test_parse_lock_shared_locks() {
+        let mut shared_locks = SharedLocks::new();
+        let lock_10 = Lock::new(
+            LockType::Lock,
+            b"pk1".to_vec(),
+            10.into(),
+            100,
+            None,
+            TimeStamp::zero(),
+            0,
+            TimeStamp::zero(),
+        )
+        .set_last_change(30.into(), 2)
+        .set_txn_source(8);
+        let lock_20 = Lock::new(
+            LockType::Pessimistic,
+            b"pk2".to_vec(),
+            20.into(),
+            120,
+            None,
+            25.into(),
+            0,
+            40.into(),
+        )
+        .set_last_change(35.into(), 1)
+        .set_txn_source(9);
+
+        shared_locks.insert_lock(lock_10.clone()).unwrap();
+        shared_locks.insert_lock(lock_20.clone()).unwrap();
+
+        let parsed = parse_lock(&shared_locks.to_bytes()).unwrap();
+        let mut parsed = match parsed {
+            Either::Right(shared_locks) => shared_locks,
+            Either::Left(_) => panic!("expected SharedLocks"),
+        };
+        parsed.parse_all();
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed.get_lock(&10.into()).unwrap(), Some(&lock_10));
+        assert_eq!(parsed.get_lock(&20.into()).unwrap(), Some(&lock_20));
+
+        let lock_info = parsed.into_lock_info(b"k".to_vec());
+        assert_eq!(lock_info.get_lock_type(), Op::SharedLock);
+        assert_eq!(lock_info.get_key(), b"k");
+        assert_eq!(lock_info.get_shared_lock_infos().len(), 2);
+    }
+
+    #[test]
+    fn test_parse_shared_locks_rejects_holder_count_larger_than_remaining_bytes() {
+        let mut encoded = vec![LockType::Shared.to_u8(), SHARED_LOCK_TXNS_INFO_PREFIX];
+        encoded.encode_var_u64(u64::MAX).unwrap();
+        parse_lock(&encoded).unwrap_err();
+        decode_lock_max_ts(&encoded).unwrap_err();
+    }
+
+    #[test]
+    fn test_parse_non_shared_lock_rejects_shared_locks() {
+        let lock = Lock::new(
+            LockType::Lock,
+            b"pk".to_vec(),
+            10.into(),
+            100,
+            None,
+            TimeStamp::zero(),
+            0,
+            TimeStamp::zero(),
+        );
+        assert_eq!(parse_non_shared_lock(&lock.to_bytes()).unwrap(), lock);
+
+        let mut shared_locks = SharedLocks::new();
+        shared_locks.insert_lock(lock).unwrap();
+        let err = parse_non_shared_lock(&shared_locks.to_bytes()).unwrap_err();
+        assert!(err.to_string().contains("expected non-shared lock bytes"));
+    }
+
+    #[test]
+    fn test_decode_lock_max_ts() {
+        let lock = Lock::new(
+            LockType::Put,
+            b"pk".to_vec(),
+            10.into(),
+            100,
+            None,
+            TimeStamp::zero(),
+            0,
+            TimeStamp::zero(),
+        );
+        assert_eq!(
+            decode_lock_max_ts(&lock.to_bytes()).unwrap(),
+            Some(10.into())
+        );
+
+        let mut shared_locks = SharedLocks::new();
+        for ts in [20_u64, 40, 30] {
+            shared_locks
+                .insert_lock(Lock::new(
+                    LockType::Lock,
+                    format!("pk-{ts}").into_bytes(),
+                    ts.into(),
+                    100,
+                    None,
+                    TimeStamp::zero(),
+                    0,
+                    TimeStamp::zero(),
+                ))
+                .unwrap();
+        }
+        assert_eq!(
+            decode_lock_max_ts(&shared_locks.to_bytes()).unwrap(),
+            Some(40.into())
+        );
+
+        assert_eq!(
+            decode_lock_max_ts(&SharedLocks::new().to_bytes()).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn test_shared_locks_shrink_only_flag_basic() {
+        let mut shared_locks = SharedLocks::new();
+        assert!(!shared_locks.is_shrink_only());
+        shared_locks.set_shrink_only();
+        assert!(shared_locks.is_shrink_only());
+
+        let parsed = parse_lock(&shared_locks.to_bytes()).unwrap();
+        match parsed {
+            Either::Right(shared_locks) => assert!(shared_locks.is_shrink_only()),
+            Either::Left(_) => panic!("expected SharedLocks"),
+        }
+    }
+
+    #[test]
+    fn test_shared_locks_insert_update_remove() {
+        let mut shared_locks = SharedLocks::new();
+        let lock = Lock::new(
+            LockType::Lock,
+            b"pk".to_vec(),
+            10.into(),
+            100,
+            None,
+            TimeStamp::zero(),
+            0,
+            TimeStamp::zero(),
+        );
+        shared_locks.insert_lock(lock.clone()).unwrap();
+        assert!(shared_locks.contains_start_ts(10.into()));
+
+        let updated = lock
+            .clone()
+            .set_last_change(50.into(), 3)
+            .set_txn_source(11);
+        shared_locks.update_lock(updated.clone()).unwrap();
+        assert_eq!(shared_locks.get_lock(&10.into()).unwrap(), Some(&updated));
+
+        let removed = shared_locks.remove_lock(&10.into()).unwrap();
+        assert_eq!(removed, Some(updated));
+        assert!(shared_locks.is_empty());
+    }
+
+    #[test]
+    fn test_shared_locks_truncate_and_filter() {
+        let mut shared_locks = SharedLocks::new();
+        for ts in [30_u64, 10, 20] {
+            shared_locks
+                .insert_lock(Lock::new(
+                    LockType::Lock,
+                    format!("pk-{ts}").into_bytes(),
+                    ts.into(),
+                    ts,
+                    None,
+                    TimeStamp::zero(),
+                    0,
+                    TimeStamp::zero(),
+                ))
+                .unwrap();
+        }
+
+        shared_locks
+            .filter_shared_locks(|lock| lock.ts != 20.into())
+            .unwrap();
+        assert_eq!(shared_locks.len(), 2);
+        assert!(!shared_locks.contains_start_ts(20.into()));
+
+        shared_locks.truncate_to(1);
+        assert_eq!(shared_locks.len(), 1);
+        assert!(shared_locks.contains_start_ts(10.into()));
     }
 
     #[test]
@@ -1068,11 +1671,12 @@ mod tests {
         ])
         .set_last_change(80.into(), 4);
 
+        log_wrappers::set_redact_info_log(false);
         assert_eq!(
             format!("{:?}", lock),
             "Lock { lock_type: Put, primary_key: 706B, start_ts: TimeStamp(100), ttl: 3, \
             short_value: 73686F72745F76616C7565, for_update_ts: TimeStamp(101), txn_size: 10, \
-            min_commit_ts: TimeStamp(127), use_async_commit: true, \
+            min_commit_ts: TimeStamp(127), is_txn_file: false, use_async_commit: true, \
             secondaries: [7365636F6E646172795F6B31, 7365636F6E646172795F6B6B6B6B6B32, \
             7365636F6E646172795F6B336B336B336B336B336B33, 7365636F6E646172795F6B34], rollback_ts: [], \
             last_change_ts: TimeStamp(80), versions_to_last_change: 4, txn_source: 0 }"
@@ -1084,17 +1688,20 @@ mod tests {
             redact_result,
             "Lock { lock_type: Put, primary_key: ?, start_ts: TimeStamp(100), ttl: 3, \
             short_value: ?, for_update_ts: TimeStamp(101), txn_size: 10, min_commit_ts: TimeStamp(127), \
+            is_txn_file: false, \
             use_async_commit: true, secondaries: [?, ?, ?, ?], rollback_ts: [], \
             last_change_ts: TimeStamp(80), versions_to_last_change: 4, txn_source: 0 }"
         );
 
         lock.short_value = None;
         lock.secondaries = Vec::default();
+        log_wrappers::set_redact_info_log(false);
         assert_eq!(
             format!("{:?}", lock),
             "Lock { lock_type: Put, primary_key: 706B, start_ts: TimeStamp(100), ttl: 3, short_value: , \
             for_update_ts: TimeStamp(101), txn_size: 10, min_commit_ts: TimeStamp(127), \
-            use_async_commit: true, secondaries: [], rollback_ts: [], last_change_ts: TimeStamp(80), \
+            is_txn_file: false, use_async_commit: true, secondaries: [], rollback_ts: [], \
+            last_change_ts: TimeStamp(80), \
             versions_to_last_change: 4, txn_source: 0 }"
         );
         log_wrappers::set_redact_info_log(true);
@@ -1104,7 +1711,8 @@ mod tests {
             redact_result,
             "Lock { lock_type: Put, primary_key: ?, start_ts: TimeStamp(100), ttl: 3, short_value: ?, \
             for_update_ts: TimeStamp(101), txn_size: 10, min_commit_ts: TimeStamp(127), \
-            use_async_commit: true, secondaries: [], rollback_ts: [], last_change_ts: TimeStamp(80), \
+            is_txn_file: false, use_async_commit: true, secondaries: [], rollback_ts: [], \
+            last_change_ts: TimeStamp(80), \
             versions_to_last_change: 4, txn_source: 0 }"
         );
     }

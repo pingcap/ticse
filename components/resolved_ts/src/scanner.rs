@@ -227,6 +227,17 @@ impl<T: 'static + CdcHandle> ScannerPool<T> {
                 DEFAULT_SCAN_BATCH_SIZE,
             )
             .map_err(|e| Error::Other(box_err!("{:?}", e)))?;
-        Ok((locks, has_remaining))
+        Ok((
+            locks
+                .into_iter()
+                .map(|(key, lock)| {
+                    (
+                        key,
+                        lock.left().expect("only put/delete lock should be here"),
+                    )
+                })
+                .collect(),
+            has_remaining,
+        ))
     }
 }

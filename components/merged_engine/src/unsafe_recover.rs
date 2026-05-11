@@ -179,197 +179,24 @@ impl MergedEngine {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
-    use cloud_encryption::{EncryptionKeyManager, MasterKey};
-    use kvengine::dfs::{DFSConfig, new_dfs_from_config};
-    use kvenginepb::{ChangeSet, Snapshot};
-    use kvproto::{
-        metapb,
-        raft_serverpb::{PeerState, RegionLocalState},
-    };
-    use rfengine::raft_state_key;
-    use rfstore::store::{
-        RAFT_INIT_LOG_INDEX, state::RaftState, write_engine_meta, write_peer_state,
-    };
-    use security::{GetSecurityManager, SecurityConfig};
-    use tempfile::TempDir;
-    use tikv_util::codec::bytes::encode_bytes;
-
     use super::*;
+    use crate::test_util::{RegionSpec, TestEngineEnv, open_test_engine_with_seed};
 
     const MERGED_STORE_ID: u64 = 1024;
-
-    #[derive(Clone, Copy)]
-    struct RegionSpec {
-        region_id: u64,
-        region_ver: u64,
-        keyspace_id: u32,
-        state: PeerState,
-        parent_id: Option<u64>,
-    }
-
-    struct TestEngineEnv {
-        _dir: TempDir,
-        engine: MergedEngine,
-    }
-
-    struct DummyPdClient;
-
-    impl GetSecurityManager for DummyPdClient {}
-
-    impl PdClient for DummyPdClient {}
-
-    fn region_outer_start(keyspace_id: u32, region_id: u64) -> Vec<u8> {
-        let mut start = ApiV2::get_txn_keyspace_prefix(keyspace_id);
-        start.extend_from_slice(&region_id.to_be_bytes());
-        start
-    }
-
-    fn region_outer_end(keyspace_id: u32, region_id: u64) -> Vec<u8> {
-        let mut end = ApiV2::get_txn_keyspace_prefix(keyspace_id);
-        end.extend_from_slice(&region_id.saturating_add(1).to_be_bytes());
-        end
-    }
-
-    fn new_region_state(spec: RegionSpec) -> RegionLocalState {
-        let mut region = metapb::Region::default();
-        region.set_id(spec.region_id);
-        region.set_start_key(encode_bytes(&region_outer_start(
-            spec.keyspace_id,
-            spec.region_id,
-        )));
-        region.set_end_key(encode_bytes(&region_outer_end(
-            spec.keyspace_id,
-            spec.region_id,
-        )));
-        region.mut_region_epoch().set_version(spec.region_ver);
-        region.mut_region_epoch().set_conf_ver(1);
-        let mut peer = metapb::Peer::default();
-        peer.set_id(spec.region_id);
-        peer.set_store_id(MERGED_STORE_ID);
-        region.set_peers(vec![peer].into());
-
-        let mut state = RegionLocalState::default();
-        state.set_region(region);
-        state.set_state(spec.state);
-        state
-    }
-
-    fn new_shard_meta(region_id: u64, region_ver: u64, keyspace_id: u32) -> ShardMeta {
-        let mut snap = Snapshot::default();
-        snap.set_outer_start(region_outer_start(keyspace_id, region_id));
-        snap.set_outer_end(region_outer_end(keyspace_id, region_id));
-
-        let mut cs = ChangeSet::default();
-        cs.set_shard_id(region_id);
-        cs.set_shard_ver(region_ver);
-        cs.set_sequence(RAFT_INIT_LOG_INDEX);
-        cs.set_snapshot(snap);
-        let mut meta = ShardMeta::new(MERGED_STORE_ID, &cs);
-        meta.seq = RAFT_INIT_LOG_INDEX;
-        meta.data_sequence = RAFT_INIT_LOG_INDEX;
-        meta
-    }
-
-    fn new_raft_state(peer_id: u64) -> RaftState {
-        let mut raft_state = RaftState::default();
-        let mut hs = eraftpb::HardState::default();
-        hs.set_term(7);
-        hs.set_vote(peer_id);
-        hs.set_commit(RAFT_INIT_LOG_INDEX);
-        raft_state.set_hard_state(&hs);
-        raft_state.set_last_index(RAFT_INIT_LOG_INDEX);
-        raft_state.set_last_preprocessed_index(RAFT_INIT_LOG_INDEX);
-        raft_state
-    }
-
-    fn encode_raft_state(raft_state: &RaftState) -> Vec<u8> {
-        let mut buf = Vec::with_capacity(40);
-        let hs = raft_state.get_hard_state();
-        buf.extend_from_slice(&raft_state.get_term().to_le_bytes());
-        buf.extend_from_slice(&hs.get_vote().to_le_bytes());
-        buf.extend_from_slice(&raft_state.get_commit().to_le_bytes());
-        buf.extend_from_slice(&raft_state.get_last_index().to_le_bytes());
-        buf.extend_from_slice(&raft_state.get_last_preprocessed_index().to_le_bytes());
-        buf
-    }
 
     fn open_test_engine(
         specs: &[RegionSpec],
         dependents: &[(u64, u64)],
         keyspaces: &[u32],
     ) -> TestEngineEnv {
-        let dir = tempfile::Builder::new()
-            .prefix("merged_engine_unsafe_recover_")
-            .tempdir()
-            .unwrap();
-        let merged_dir = dir.path().join("merged");
-        let manifest_dir = dir.path().join("manifest");
-        let raft = RfEngine::open(
-            merged_dir.as_path(),
-            &rfengine::RfEngineConfig::default(),
-            None,
-            None,
+        open_test_engine_with_seed(
+            MERGED_STORE_ID,
+            "merged_engine_unsafe_recover_",
+            specs,
+            dependents,
+            keyspaces,
+            &[],
         )
-        .unwrap();
-        raft.set_engine_id(MERGED_STORE_ID);
-
-        for spec in specs {
-            let region_state = new_region_state(*spec);
-            let mut shard_meta = new_shard_meta(spec.region_id, spec.region_ver, spec.keyspace_id);
-            if let Some(parent_id) = spec.parent_id {
-                shard_meta.parent = Some(Box::new(new_shard_meta(parent_id, 1, spec.keyspace_id)));
-            }
-            let raft_state = new_raft_state(spec.region_id);
-
-            let mut wb = WriteBatch::new();
-            write_peer_state(
-                &mut wb,
-                spec.region_id,
-                region_state.get_region(),
-                spec.state,
-                None,
-            );
-            write_engine_meta(&mut wb, spec.region_id, &shard_meta);
-            wb.set_state(
-                spec.region_id,
-                spec.region_id,
-                spec.keyspace_id,
-                &raft_state_key(spec.region_ver),
-                &encode_raft_state(&raft_state),
-            );
-            raft.write(wb).unwrap();
-        }
-        for &(parent_id, dependent_id) in dependents {
-            raft.add_dependent(parent_id, dependent_id);
-        }
-        drop(raft);
-
-        let mut manifest = Manifest::open(&manifest_dir).unwrap();
-        manifest.update_store_progress(1, 1, 0);
-        manifest.update_synced_target_ts(TimeStamp::new(1));
-        for &keyspace_id in keyspaces {
-            manifest.set_keyspace_states(keyspace_id, Bytes::new());
-        }
-        manifest.persist().unwrap();
-
-        let ctx = MergedEngineContext {
-            pd: Arc::new(DummyPdClient),
-            fs: new_dfs_from_config(DFSConfig::default()),
-            local_dir: dir.path().to_path_buf(),
-            master_key: MasterKey::new(&[1u8; 32]),
-            config: MergedEngineConfig {
-                merged_store_id: MERGED_STORE_ID,
-                force_ia: false,
-                ..Default::default()
-            },
-            security_config: Arc::new(SecurityConfig::default()),
-            encryption_key_manager: Arc::new(EncryptionKeyManager::new()),
-            force_stop: Default::default(),
-        };
-        let engine = MergedEngine::new(ctx, None, MergedEngineInitOpts::default()).unwrap();
-        TestEngineEnv { _dir: dir, engine }
     }
 
     fn insert_uncommitted_entry(engine: &mut MergedEngine, region_id: u64, log_index: u64) {

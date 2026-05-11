@@ -60,6 +60,8 @@ pub enum Error {
     SharedWorkerPodScaledDown,
     #[error("rfengine error {0}")]
     RfEngineError(#[from] rfengine::Error),
+    #[error("encryption key error {0}")]
+    EncryptionKeyError(#[from] cloud_encryption::EncryptionKeyError),
     #[error("Other error {0}")]
     Other(#[from] Box<dyn std::error::Error + Send + Sync>),
 }

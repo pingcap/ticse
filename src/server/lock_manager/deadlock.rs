@@ -35,7 +35,7 @@ use tikv_util::{
     worker::{FutureRunnable, FutureScheduler, Stopped},
 };
 use tokio::task::spawn_local;
-use txn_types::TimeStamp;
+use txn_types::{LockInfoExt, TimeStamp};
 
 use super::{
     Error, Result,
@@ -823,12 +823,26 @@ where
                 DetectType::CleanUpWaitFor => DeadlockRequestType::CleanUpWaitFor,
                 DetectType::CleanUp => DeadlockRequestType::CleanUp,
             };
+            if let Some(wait_info) = wait_info.as_ref() {
+                for lock_info in wait_info.lock_info.iter_locks() {
+                    let mut entry = WaitForEntry::default();
+                    entry.set_txn(txn_ts.into_inner());
+                    entry.set_wait_for_txn(lock_info.lock_version);
+                    entry.set_key_hash(wait_info.lock_digest.hash);
+                    entry.set_key(diag_ctx.key.clone());
+                    entry.set_resource_group_tag(diag_ctx.resource_group_tag.clone());
+                    let mut req = DeadlockRequest::default();
+                    req.set_tp(tp);
+                    req.set_entry(entry);
+                    if leader_client.detect(req).is_err() {
+                        self.leader_client.take();
+                        return false;
+                    }
+                }
+                return true;
+            }
             let mut entry = WaitForEntry::default();
             entry.set_txn(txn_ts.into_inner());
-            if let Some(wait_info) = wait_info.as_ref() {
-                entry.set_wait_for_txn(wait_info.lock_digest.ts.into_inner());
-                entry.set_key_hash(wait_info.lock_digest.hash);
-            }
             entry.set_key(diag_ctx.key);
             entry.set_resource_group_tag(diag_ctx.resource_group_tag);
             let mut req = DeadlockRequest::default();
@@ -837,7 +851,6 @@ where
             if leader_client.detect(req).is_ok() {
                 return true;
             }
-            // The client is disconnected. Take it for retry.
             self.leader_client.take();
         }
         false
@@ -854,31 +867,46 @@ where
         match tp {
             DetectType::Detect => {
                 let wait_info = wait_info.unwrap();
-                if let Some((deadlock_key_hash, mut wait_chain)) = detect_table.detect(
-                    txn_ts,
-                    wait_info.lock_digest.ts,
-                    wait_info.lock_digest.hash,
-                    &diag_ctx.key,
-                    &diag_ctx.resource_group_tag,
-                ) {
-                    let mut last_entry = WaitForEntry::default();
-                    last_entry.set_txn(txn_ts.into_inner());
-                    last_entry.set_wait_for_txn(wait_info.lock_digest.ts.into_inner());
-                    last_entry.set_key_hash(wait_info.lock_digest.hash);
-                    last_entry.set_key(diag_ctx.key.clone());
-                    last_entry.set_resource_group_tag(diag_ctx.resource_group_tag);
-                    wait_chain.push(last_entry);
-                    self.waiter_mgr_scheduler.deadlock(
+                for lock_info in wait_info.lock_info.iter_locks() {
+                    if let Some((deadlock_key_hash, mut wait_chain)) = detect_table.detect(
                         txn_ts,
-                        diag_ctx.key.clone(),
-                        wait_info.lock_digest,
-                        deadlock_key_hash,
-                        wait_chain,
-                    );
+                        lock_info.lock_version.into(),
+                        wait_info.lock_digest.hash,
+                        &diag_ctx.key,
+                        &diag_ctx.resource_group_tag,
+                    ) {
+                        let mut last_entry = WaitForEntry::default();
+                        last_entry.set_txn(txn_ts.into_inner());
+                        last_entry.set_wait_for_txn(lock_info.lock_version);
+                        last_entry.set_key_hash(wait_info.lock_digest.hash);
+                        last_entry.set_key(diag_ctx.key.clone());
+                        last_entry.set_resource_group_tag(diag_ctx.resource_group_tag);
+                        wait_chain.push(last_entry);
+                        self.waiter_mgr_scheduler.deadlock(
+                            txn_ts,
+                            diag_ctx.key.clone(),
+                            LockDigest {
+                                ts: lock_info.lock_version.into(),
+                                hash: wait_info.lock_digest.hash,
+                            },
+                            deadlock_key_hash,
+                            wait_chain,
+                        );
+                        break;
+                    }
                 }
             }
             DetectType::CleanUpWaitFor => {
-                detect_table.clean_up_wait_for(txn_ts, wait_info.unwrap().lock_digest)
+                let wait_info = wait_info.unwrap();
+                for lock_info in wait_info.lock_info.iter_locks() {
+                    detect_table.clean_up_wait_for(
+                        txn_ts,
+                        LockDigest {
+                            ts: lock_info.lock_version.into(),
+                            hash: wait_info.lock_digest.hash,
+                        },
+                    );
+                }
             }
             DetectType::CleanUp => detect_table.clean_up(txn_ts),
         }
