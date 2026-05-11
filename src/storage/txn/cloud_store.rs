@@ -1003,7 +1003,7 @@ mod tests {
     fn lock_bytes_with_type(primary: &[u8], start_ts: u64, lock_type: LockType) -> Vec<u8> {
         let short_value = match lock_type {
             LockType::Put => Some(b"value".to_vec()),
-            LockType::Delete | LockType::Lock | LockType::Pessimistic => None,
+            LockType::Delete | LockType::Lock | LockType::Pessimistic | LockType::Shared => None,
         };
         Lock::new(
             lock_type,
