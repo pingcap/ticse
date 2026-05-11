@@ -15,14 +15,22 @@ pub type Result<T> = std::result::Result<T, Error>;
 /// Parquet physical value type used by the packed-to-Iceberg encoder.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ParquetPhysicalType {
+    Bool,
+    Int32,
     Int64,
+    Float,
+    Double,
     ByteArray,
 }
 
 impl fmt::Display for ParquetPhysicalType {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Bool => f.write_str("bool"),
+            Self::Int32 => f.write_str("int32"),
             Self::Int64 => f.write_str("int64"),
+            Self::Float => f.write_str("float"),
+            Self::Double => f.write_str("double"),
             Self::ByteArray => f.write_str("byte-array"),
         }
     }
@@ -31,17 +39,25 @@ impl fmt::Display for ParquetPhysicalType {
 /// TiDB datum category expected while converting a column to Parquet values.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ParquetDatumExpectation {
+    Boolean,
     Integer,
+    Date,
     Datetime,
+    Floating,
     StringCompatible,
+    BinaryCompatible,
 }
 
 impl fmt::Display for ParquetDatumExpectation {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Boolean => f.write_str("boolean"),
             Self::Integer => f.write_str("integer"),
+            Self::Date => f.write_str("date"),
             Self::Datetime => f.write_str("datetime"),
+            Self::Floating => f.write_str("floating-point"),
             Self::StringCompatible => f.write_str("string-compatible"),
+            Self::BinaryCompatible => f.write_str("binary-compatible"),
         }
     }
 }

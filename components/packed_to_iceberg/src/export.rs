@@ -13,7 +13,7 @@ use crate::row_schema::PlaygroundScanDecodeProfile;
 use crate::{
     ErrorKind, Result, ResultContext,
     row_schema::{ExportRowDecoder, ExportRowSchema},
-    type_codec::TypeCodec,
+    type_codec::tidb_to_iceberg,
 };
 
 /// A resolved export target with the concrete TiDB table metadata.
@@ -208,7 +208,7 @@ impl TryFrom<ExportColumn> for IcebergColumn {
     fn try_from(column: ExportColumn) -> std::result::Result<Self, Self::Error> {
         let ExportColumn { info, values } = column;
         Ok(Self {
-            field: TypeCodec::iceberg_field(&info)?,
+            field: tidb_to_iceberg::iceberg_field(&info)?,
             values,
         })
     }

@@ -16,7 +16,10 @@ use iceberg::{
 use parquet::{
     arrow::arrow_to_parquet_schema,
     basic::Compression as ParquetCompression,
-    data_type::{ByteArray, ByteArrayType, DataType as ParquetDataType, Int64Type},
+    data_type::{
+        BoolType, ByteArray, ByteArrayType, DataType as ParquetDataType, DoubleType, FloatType,
+        Int32Type, Int64Type,
+    },
     file::{
         properties::WriterProperties,
         writer::{SerializedColumnWriter, SerializedFileWriter},
@@ -28,7 +31,7 @@ use tidb_query_datatype::codec::Datum;
 use crate::{
     ErrorKind, IcebergColumn, IcebergColumnBatch, ParquetDatumExpectation, ParquetPhysicalType,
     ParquetTypeConversionError, Result, ResultContext, TidbDatumType, context::PackedExportContext,
-    export::validate_columnar_shape,
+    export::validate_columnar_shape, type_codec::iceberg_to_parquet,
 };
 
 /// One in-memory parquet data file payload built from one `IcebergColumnBatch`.
@@ -313,6 +316,46 @@ fn invalid_datetime(
     .into()
 }
 
+fn integer_out_of_i32_range(
+    column: &IcebergColumn,
+    row_idx: usize,
+    value: impl std::fmt::Display,
+) -> crate::Error {
+    ErrorKind::RawMessage(
+        format_args!(
+            "row {row_idx} column {} expected i32-compatible integer for parquet encoding, got value {value}",
+            column.field.name
+        )
+        .to_string(),
+    )
+    .into()
+}
+
+fn datetime_micros(
+    column: &IcebergColumn,
+    row_idx: usize,
+    value: tidb_query_datatype::codec::mysql::Time,
+) -> Result<i64> {
+    NaiveDate::from_ymd_opt(value.year() as i32, value.month(), value.day())
+        .and_then(|date| {
+            date.and_hms_micro_opt(value.hour(), value.minute(), value.second(), value.micro())
+        })
+        .map(|datetime| datetime.and_utc().timestamp_micros())
+        .ok_or_else(|| invalid_datetime(column, row_idx, value))
+}
+
+fn date_days_since_epoch(
+    column: &IcebergColumn,
+    row_idx: usize,
+    value: tidb_query_datatype::codec::mysql::Time,
+) -> Result<i32> {
+    let date = NaiveDate::from_ymd_opt(value.year() as i32, value.month(), value.day())
+        .ok_or_else(|| invalid_datetime(column, row_idx, value))?;
+    let epoch = NaiveDate::from_ymd_opt(1970, 1, 1).expect("valid unix epoch date");
+    i32::try_from(date.signed_duration_since(epoch).num_days())
+        .map_err(|_| integer_out_of_i32_range(column, row_idx, date))
+}
+
 impl PackedExportContext {
     pub(crate) async fn write_parquet_object(
         &mut self,
@@ -372,14 +415,27 @@ trait ParquetColumnWriterExt {
 
 impl ParquetColumnWriterExt for SerializedColumnWriter<'_> {
     fn write_column(&mut self, column: &IcebergColumn) -> Result<()> {
-        match field_primitive_type(&column.field)? {
-            IcebergSpecPrimitiveType::Long | IcebergSpecPrimitiveType::Timestamp => {
+        let iceberg_type = field_primitive_type(&column.field)?;
+        match iceberg_to_parquet::physical_type(iceberg_type) {
+            Some(ParquetPhysicalType::Bool) => {
+                self.write_physical_column::<BoolType>(column, ParquetVals::try_from(column)?)
+            }
+            Some(ParquetPhysicalType::Int32) => {
+                self.write_physical_column::<Int32Type>(column, ParquetVals::try_from(column)?)
+            }
+            Some(ParquetPhysicalType::Int64) => {
                 self.write_physical_column::<Int64Type>(column, ParquetVals::try_from(column)?)
             }
-            IcebergSpecPrimitiveType::String => {
+            Some(ParquetPhysicalType::Float) => {
+                self.write_physical_column::<FloatType>(column, ParquetVals::try_from(column)?)
+            }
+            Some(ParquetPhysicalType::Double) => {
+                self.write_physical_column::<DoubleType>(column, ParquetVals::try_from(column)?)
+            }
+            Some(ParquetPhysicalType::ByteArray) => {
                 self.write_physical_column::<ByteArrayType>(column, ParquetVals::try_from(column)?)
             }
-            other => Err(unsupported_iceberg_primitive(column, other)),
+            None => Err(unsupported_iceberg_primitive(column, iceberg_type)),
         }
     }
 
@@ -389,8 +445,27 @@ impl ParquetColumnWriterExt for SerializedColumnWriter<'_> {
         column: &IcebergColumn,
         profile: &mut PlaygroundParquetEncodeProfile,
     ) -> Result<()> {
-        match field_primitive_type(&column.field)? {
-            IcebergSpecPrimitiveType::Long | IcebergSpecPrimitiveType::Timestamp => {
+        let iceberg_type = field_primitive_type(&column.field)?;
+        match iceberg_to_parquet::physical_type(iceberg_type) {
+            Some(ParquetPhysicalType::Bool) => {
+                let convert_started = Instant::now();
+                let values = ParquetVals::<BoolType>::try_from(column)?;
+                profile.datum_conversion_elapsed += convert_started.elapsed();
+                let write_started = Instant::now();
+                self.write_physical_column::<BoolType>(column, values)?;
+                profile.column_write_elapsed += write_started.elapsed();
+                Ok(())
+            }
+            Some(ParquetPhysicalType::Int32) => {
+                let convert_started = Instant::now();
+                let values = ParquetVals::<Int32Type>::try_from(column)?;
+                profile.datum_conversion_elapsed += convert_started.elapsed();
+                let write_started = Instant::now();
+                self.write_physical_column::<Int32Type>(column, values)?;
+                profile.column_write_elapsed += write_started.elapsed();
+                Ok(())
+            }
+            Some(ParquetPhysicalType::Int64) => {
                 let convert_started = Instant::now();
                 let values = ParquetVals::<Int64Type>::try_from(column)?;
                 profile.datum_conversion_elapsed += convert_started.elapsed();
@@ -399,7 +474,25 @@ impl ParquetColumnWriterExt for SerializedColumnWriter<'_> {
                 profile.column_write_elapsed += write_started.elapsed();
                 Ok(())
             }
-            IcebergSpecPrimitiveType::String => {
+            Some(ParquetPhysicalType::Float) => {
+                let convert_started = Instant::now();
+                let values = ParquetVals::<FloatType>::try_from(column)?;
+                profile.datum_conversion_elapsed += convert_started.elapsed();
+                let write_started = Instant::now();
+                self.write_physical_column::<FloatType>(column, values)?;
+                profile.column_write_elapsed += write_started.elapsed();
+                Ok(())
+            }
+            Some(ParquetPhysicalType::Double) => {
+                let convert_started = Instant::now();
+                let values = ParquetVals::<DoubleType>::try_from(column)?;
+                profile.datum_conversion_elapsed += convert_started.elapsed();
+                let write_started = Instant::now();
+                self.write_physical_column::<DoubleType>(column, values)?;
+                profile.column_write_elapsed += write_started.elapsed();
+                Ok(())
+            }
+            Some(ParquetPhysicalType::ByteArray) => {
                 let convert_started = Instant::now();
                 let values = ParquetVals::<ByteArrayType>::try_from(column)?;
                 profile.datum_conversion_elapsed += convert_started.elapsed();
@@ -408,7 +501,7 @@ impl ParquetColumnWriterExt for SerializedColumnWriter<'_> {
                 profile.column_write_elapsed += write_started.elapsed();
                 Ok(())
             }
-            other => Err(unsupported_iceberg_primitive(column, other)),
+            None => Err(unsupported_iceberg_primitive(column, iceberg_type)),
         }
     }
 
@@ -514,6 +607,71 @@ impl<T: ParquetDataType> ParquetVals<T> {
     }
 }
 
+impl TryFrom<&IcebergColumn> for ParquetVals<BoolType> {
+    type Error = crate::Error;
+
+    fn try_from(column: &IcebergColumn) -> std::result::Result<Self, Self::Error> {
+        match field_primitive_type(&column.field)? {
+            IcebergSpecPrimitiveType::Boolean => {
+                Self::from_column(column, "boolean", |row_idx, value| match value {
+                    Datum::I64(0) | Datum::U64(0) => Ok(false),
+                    Datum::I64(1) | Datum::U64(1) => Ok(true),
+                    other => Err(unexpected_datum(
+                        column,
+                        row_idx,
+                        ParquetDatumExpectation::Boolean,
+                        other,
+                    )),
+                })
+            }
+            other => Err(unsupported_physical_encoding(
+                column,
+                ParquetPhysicalType::Bool,
+                other,
+            )),
+        }
+    }
+}
+
+impl TryFrom<&IcebergColumn> for ParquetVals<Int32Type> {
+    type Error = crate::Error;
+
+    fn try_from(column: &IcebergColumn) -> std::result::Result<Self, Self::Error> {
+        match field_primitive_type(&column.field)? {
+            IcebergSpecPrimitiveType::Int => {
+                Self::from_column(column, "int", |row_idx, value| match value {
+                    Datum::I64(value) => i32::try_from(*value)
+                        .map_err(|_| integer_out_of_i32_range(column, row_idx, *value)),
+                    Datum::U64(value) => i32::try_from(*value)
+                        .map_err(|_| integer_out_of_i32_range(column, row_idx, *value)),
+                    other => Err(unexpected_datum(
+                        column,
+                        row_idx,
+                        ParquetDatumExpectation::Integer,
+                        other,
+                    )),
+                })
+            }
+            IcebergSpecPrimitiveType::Date => {
+                Self::from_column(column, "date", |row_idx, value| match value {
+                    Datum::Time(value) => date_days_since_epoch(column, row_idx, *value),
+                    other => Err(unexpected_datum(
+                        column,
+                        row_idx,
+                        ParquetDatumExpectation::Date,
+                        other,
+                    )),
+                })
+            }
+            other => Err(unsupported_physical_encoding(
+                column,
+                ParquetPhysicalType::Int32,
+                other,
+            )),
+        }
+    }
+}
+
 impl TryFrom<&IcebergColumn> for ParquetVals<Int64Type> {
     type Error = crate::Error;
 
@@ -532,21 +690,20 @@ impl TryFrom<&IcebergColumn> for ParquetVals<Int64Type> {
                     )),
                 })
             }
-            IcebergSpecPrimitiveType::Timestamp => {
+            IcebergSpecPrimitiveType::Time => {
+                Self::from_column(column, "time", |row_idx, value| match value {
+                    Datum::Dur(value) => Ok(value.to_micros()),
+                    other => Err(unexpected_datum(
+                        column,
+                        row_idx,
+                        ParquetDatumExpectation::Datetime,
+                        other,
+                    )),
+                })
+            }
+            IcebergSpecPrimitiveType::Timestamp | IcebergSpecPrimitiveType::Timestamptz => {
                 Self::from_column(column, "datetime", |row_idx, value| match value {
-                    Datum::Time(value) => {
-                        NaiveDate::from_ymd_opt(value.year() as i32, value.month(), value.day())
-                            .and_then(|date| {
-                                date.and_hms_micro_opt(
-                                    value.hour(),
-                                    value.minute(),
-                                    value.second(),
-                                    value.micro(),
-                                )
-                            })
-                            .map(|datetime| datetime.and_utc().timestamp_micros())
-                            .ok_or_else(|| invalid_datetime(column, row_idx, *value))
-                    }
+                    Datum::Time(value) => datetime_micros(column, row_idx, *value),
                     other => Err(unexpected_datum(
                         column,
                         row_idx,
@@ -564,6 +721,56 @@ impl TryFrom<&IcebergColumn> for ParquetVals<Int64Type> {
     }
 }
 
+impl TryFrom<&IcebergColumn> for ParquetVals<FloatType> {
+    type Error = crate::Error;
+
+    fn try_from(column: &IcebergColumn) -> std::result::Result<Self, Self::Error> {
+        match field_primitive_type(&column.field)? {
+            IcebergSpecPrimitiveType::Float => {
+                Self::from_column(column, "float", |row_idx, value| match value {
+                    Datum::F64(value) => Ok(*value as f32),
+                    other => Err(unexpected_datum(
+                        column,
+                        row_idx,
+                        ParquetDatumExpectation::Floating,
+                        other,
+                    )),
+                })
+            }
+            other => Err(unsupported_physical_encoding(
+                column,
+                ParquetPhysicalType::Float,
+                other,
+            )),
+        }
+    }
+}
+
+impl TryFrom<&IcebergColumn> for ParquetVals<DoubleType> {
+    type Error = crate::Error;
+
+    fn try_from(column: &IcebergColumn) -> std::result::Result<Self, Self::Error> {
+        match field_primitive_type(&column.field)? {
+            IcebergSpecPrimitiveType::Double => {
+                Self::from_column(column, "double", |row_idx, value| match value {
+                    Datum::F64(value) => Ok(*value),
+                    other => Err(unexpected_datum(
+                        column,
+                        row_idx,
+                        ParquetDatumExpectation::Floating,
+                        other,
+                    )),
+                })
+            }
+            other => Err(unsupported_physical_encoding(
+                column,
+                ParquetPhysicalType::Double,
+                other,
+            )),
+        }
+    }
+}
+
 impl TryFrom<&IcebergColumn> for ParquetVals<ByteArrayType> {
     type Error = crate::Error;
 
@@ -571,15 +778,35 @@ impl TryFrom<&IcebergColumn> for ParquetVals<ByteArrayType> {
         match field_primitive_type(&column.field)? {
             IcebergSpecPrimitiveType::String => {
                 Self::from_column(column, "string", |row_idx, value| match value {
+                    Datum::I64(value) => Ok(ByteArray::from(value.to_string().as_str())),
+                    Datum::U64(value) => Ok(ByteArray::from(value.to_string().as_str())),
+                    Datum::F64(value) => Ok(ByteArray::from(value.to_string().as_str())),
+                    Datum::Dur(value) => Ok(ByteArray::from(value.to_string().as_str())),
                     Datum::Bytes(value) => {
                         let value = String::from_utf8_lossy(value);
                         Ok(ByteArray::from(value.as_ref()))
                     }
                     Datum::Dec(value) => Ok(ByteArray::from(value.to_string().as_str())),
+                    Datum::Time(value) => Ok(ByteArray::from(value.to_string().as_str())),
+                    Datum::Json(value) => Ok(ByteArray::from(value.to_string().as_str())),
+                    Datum::VectorFloat32(value) => Ok(ByteArray::from(value.to_string().as_str())),
+                    Datum::Enum(value) => Ok(ByteArray::from(value.to_string().as_str())),
+                    Datum::Set(value) => Ok(ByteArray::from(value.to_string().as_str())),
                     other => Err(unexpected_datum(
                         column,
                         row_idx,
                         ParquetDatumExpectation::StringCompatible,
+                        other,
+                    )),
+                })
+            }
+            IcebergSpecPrimitiveType::Binary => {
+                Self::from_column(column, "binary", |row_idx, value| match value {
+                    Datum::Bytes(value) => Ok(ByteArray::from(value.as_slice())),
+                    other => Err(unexpected_datum(
+                        column,
+                        row_idx,
+                        ParquetDatumExpectation::BinaryCompatible,
                         other,
                     )),
                 })
@@ -604,7 +831,10 @@ mod tests {
     use engine_traits::GetObjectOptions;
     use iceberg::spec::PrimitiveType as IcebergSpecPrimitiveType;
     use kvengine::dfs::Dfs;
-    use tidb_query_datatype::codec::Datum;
+    use tidb_query_datatype::{
+        codec::{Datum, mysql::Duration as MysqlDuration},
+        expr::EvalContext,
+    };
 
     use super::*;
     use crate::test_util::*;
@@ -652,6 +882,62 @@ mod tests {
             Field::Null
         ));
         assert!(rows.next().is_none());
+    }
+
+    #[test]
+    fn encode_mapped_tidb_physical_families_as_parquet_bytes() {
+        let mut ctx = EvalContext::default();
+        let date =
+            tidb_query_datatype::codec::mysql::Time::parse_date(&mut ctx, "2024-04-20").unwrap();
+        let duration = MysqlDuration::parse(&mut ctx, "12:34:56.123456", 6).unwrap();
+        let batch = IcebergColumnBatch {
+            database_name: "Analytics".to_owned(),
+            table_name: "Orders".to_owned(),
+            columns: vec![
+                test_iceberg_column(
+                    test_iceberg_field(1, "score32", false, IcebergSpecPrimitiveType::Float),
+                    vec![Datum::F64(1.5)],
+                ),
+                test_iceberg_column(
+                    test_iceberg_field(2, "score64", false, IcebergSpecPrimitiveType::Double),
+                    vec![Datum::F64(2.25)],
+                ),
+                test_iceberg_column(
+                    test_iceberg_field(3, "created_on", false, IcebergSpecPrimitiveType::Date),
+                    vec![Datum::Time(date)],
+                ),
+                test_iceberg_column(
+                    test_iceberg_field(4, "elapsed", false, IcebergSpecPrimitiveType::String),
+                    vec![Datum::Dur(duration)],
+                ),
+                test_iceberg_column(
+                    test_iceberg_field(5, "payload", false, IcebergSpecPrimitiveType::Binary),
+                    vec![Datum::Bytes(vec![0, 159, 146])],
+                ),
+            ],
+        };
+
+        let parquet = batch.encode_parquet_bytes().unwrap();
+        let reader = SerializedFileReader::new(parquet.bytes.clone()).unwrap();
+        let row = reader.get_row_iter(None).unwrap().next().unwrap().unwrap();
+        let expected_days = NaiveDate::from_ymd_opt(2024, 4, 20)
+            .unwrap()
+            .signed_duration_since(NaiveDate::from_ymd_opt(1970, 1, 1).unwrap())
+            .num_days() as i32;
+
+        let expected_duration = duration.to_string();
+
+        assert_eq!(row.get_float(0).unwrap(), 1.5);
+        assert_eq!(row.get_double(1).unwrap(), 2.25);
+        assert!(matches!(
+            row.get_column_iter().nth(2).unwrap().1,
+            Field::Date(days) if *days == expected_days
+        ));
+        assert_eq!(
+            row.get_string(3).unwrap().as_str(),
+            expected_duration.as_str()
+        );
+        assert_eq!(row.get_bytes(4).unwrap().data(), &[0, 159, 146]);
     }
 
     #[test]

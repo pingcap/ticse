@@ -30,7 +30,7 @@ use crate::{
         StoredPublishedIcebergTable, StoredSnapshotManifests, block_on,
         split_iceberg_columnar_batch,
     },
-    type_codec::TypeCodec,
+    type_codec::tidb_to_iceberg,
 };
 
 fn get_packed_backup_meta_by_object_key(
@@ -912,7 +912,7 @@ fn table_supports_iceberg_batch(table: &TableInfo) -> bool {
             schema
                 .columns
                 .iter()
-                .map(TypeCodec::iceberg_field)
+                .map(tidb_to_iceberg::iceberg_field)
                 .collect::<std::result::Result<Vec<_>, _>>()
                 .map(|_| ())
         })
