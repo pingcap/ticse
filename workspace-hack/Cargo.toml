@@ -70,10 +70,7 @@ prost = { version = "0.11" }
 protobuf = { git = "https://github.com/pingcap/rust-protobuf", branch = "v2.8", default-features = false, features = ["with-bytes"] }
 rand = { version = "0.8", features = ["small_rng"] }
 rand_core = { version = "0.6", default-features = false, features = ["std"] }
-regex = { version = "1" }
-regex-automata-9fbad63c4bcf4a8f = { package = "regex-automata", version = "0.4", default-features = false, features = ["dfa-onepass", "hybrid", "meta", "nfa-backtrack", "perf-inline", "perf-literal", "unicode"] }
-regex-automata-c65f7effa3be6d31 = { package = "regex-automata", version = "0.1" }
-regex-syntax = { version = "0.8" }
+regex-automata = { version = "0.1" }
 reqwest = { version = "0.11", features = ["blocking", "json", "rustls-tls", "stream"] }
 rustls = { version = "0.21" }
 serde = { version = "1", features = ["alloc", "derive", "rc"] }
@@ -161,10 +158,7 @@ protobuf = { git = "https://github.com/pingcap/rust-protobuf", branch = "v2.8", 
 protobuf-build = { version = "0.15", default-features = false, features = ["grpcio-protobuf-codec"] }
 rand = { version = "0.8", features = ["small_rng"] }
 rand_core = { version = "0.6", default-features = false, features = ["std"] }
-regex = { version = "1" }
-regex-automata-9fbad63c4bcf4a8f = { package = "regex-automata", version = "0.4", default-features = false, features = ["dfa-onepass", "hybrid", "meta", "nfa-backtrack", "perf-inline", "perf-literal", "unicode"] }
-regex-automata-c65f7effa3be6d31 = { package = "regex-automata", version = "0.1" }
-regex-syntax = { version = "0.8" }
+regex-automata = { version = "0.1" }
 reqwest = { version = "0.11", features = ["blocking", "json", "rustls-tls", "stream"] }
 rustls = { version = "0.21" }
 serde = { version = "1", features = ["alloc", "derive", "rc"] }

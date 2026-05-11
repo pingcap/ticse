@@ -37,6 +37,7 @@ load_data = { workspace = true }
 log_wrappers = { workspace = true }
 memory_profile = { workspace = true }
 native_br = { workspace = true }
+packed_to_iceberg = { workspace = true }
 pd_client = { workspace = true }
 prometheus = { workspace = true }
 prometheus-static-metric = { workspace = true }

@@ -165,7 +165,17 @@ impl PackedExportContext {
         dfs: Arc<dyn Dfs>,
         master_key: MasterKey,
     ) -> Self {
-        let read_ts = TimeStamp::new(packed.backup_ts);
+        Self::from_packed_backup_at(packed, dfs, master_key, TimeStamp::new(packed.backup_ts))
+    }
+
+    /// Build the export context from one already-loaded packed backup at a
+    /// caller-chosen read ts.
+    pub fn from_packed_backup_at(
+        packed: &PackedBackup,
+        dfs: Arc<dyn Dfs>,
+        master_key: MasterKey,
+        read_ts: TimeStamp,
+    ) -> Self {
         let file_keys = packed
             .content_file_refs
             .iter()
@@ -548,10 +558,15 @@ mod tests {
             .push(test_packed_shard(12, mid.clone(), keyspace_end.clone()));
 
         let dfs: Arc<dyn Dfs> = Arc::new(InMemFs::new());
-        let ctx = PackedExportContext::from_packed_backup(&packed, dfs, MasterKey::new(&[7u8; 32]));
+        let ctx = PackedExportContext::from_packed_backup_at(
+            &packed,
+            dfs,
+            MasterKey::new(&[7u8; 32]),
+            TimeStamp::new(99),
+        );
 
         assert_eq!(ctx.keyspace_id(), KEYSPACE_ID);
-        assert_eq!(ctx.read_ts(), TimeStamp::new(123));
+        assert_eq!(ctx.read_ts(), TimeStamp::new(99));
         assert_eq!(
             ctx.shard_count(&TableRowKeyRange::from_bounds(keyspace_start, keyspace_end)),
             2

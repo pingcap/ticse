@@ -1531,9 +1531,13 @@ pub mod v1x {
         },
         restore_keyspace::{self, ReportRestoreStepTrait, RestoreStep},
     };
+    use packed_to_iceberg::{
+        PackedExportContext, PackedExportDataFileTiming, WrittenIcebergObject,
+    };
     use pd_client::{PdClient, pd_control::PdControl};
     use protobuf::Message;
     use rfenginepb::ClusterBackupMeta;
+    use schema::schema::TableInfo;
     use serde::{
         Deserialize, Deserializer, Serialize,
         de::{
@@ -1543,7 +1547,7 @@ pub mod v1x {
     };
     use serde_json::json;
     use tikv::storage::mvcc::TimeStamp;
-    use tikv_util::{HandyRwLock, box_err, box_try, defer, info, warn};
+    use tikv_util::{HandyRwLock, box_err, box_try, defer, info, table_filter, warn};
     use tokio::task::spawn_blocking;
 
     use crate::{
@@ -1944,6 +1948,7 @@ pub mod v1x {
         PackBackup(CreatePackBackupRequest),
         RestorePacked(CreateRestorePackedBackupRequest),
         CopyPacked(CreateCopyBackupRequest),
+        ExportParquet(CreateExportParquetRequest),
     }
 
     impl TaskRequest {
@@ -1952,6 +1957,7 @@ pub mod v1x {
                 TaskRequest::PackBackup(r) => r.id,
                 TaskRequest::RestorePacked(r) => r.id,
                 TaskRequest::CopyPacked(r) => r.id,
+                TaskRequest::ExportParquet(r) => r.id,
             }
         }
 
@@ -1960,6 +1966,7 @@ pub mod v1x {
                 TaskRequest::PackBackup(_) => "pack_backup",
                 TaskRequest::RestorePacked(_) => "restore_packed",
                 TaskRequest::CopyPacked(_) => "copy_packed",
+                TaskRequest::ExportParquet(_) => "export_parquet",
             }
         }
 
@@ -1971,6 +1978,7 @@ pub mod v1x {
                 TaskRequest::PackBackup(req) => Self::run_create_pack_backup(br_mgr, req).await,
                 TaskRequest::RestorePacked(req) => Self::run_restore_packed(br_mgr, req).await,
                 TaskRequest::CopyPacked(req) => Self::run_copy_packed(br_mgr, req).await,
+                TaskRequest::ExportParquet(req) => Self::run_export_parquet(br_mgr, req).await,
             }
         }
 
@@ -1996,6 +2004,74 @@ pub mod v1x {
             };
 
             br_cx.finish_task(req.id, exec.await)
+        }
+
+        async fn run_export_parquet(br: Arc<NativeBrManager>, req: CreateExportParquetRequest) {
+            let cfg = br.config.rl().clone();
+            let br_cx = br.context.clone();
+            let task_id = req.id;
+            let dfs = br.overridden_storage(req.exotic.exotic_backup_endpoint.as_deref());
+
+            let result = spawn_blocking(move || {
+                let handle = dfs.get_runtime().handle().clone();
+                handle.block_on(async move {
+                    let mig_env =
+                        MigratePackEnv::load_exotic(Arc::clone(&*dfs), &req.exotic.exotic_backup)
+                            .await?;
+                    let packed = mig_env.get_packed_backup().clone();
+                    validate_packed_export_read_ts(&packed, req.read_ts)?;
+
+                    let master_key = cfg.security.new_master_key().await;
+                    let mut export_ctx = PackedExportContext::from_packed_backup_at(
+                        &packed,
+                        Arc::clone(&*dfs),
+                        master_key,
+                        TimeStamp::new(req.read_ts),
+                    );
+                    let filter = build_export_table_filter(&req)?;
+                    let tables = export_ctx
+                        .load_resolved_export_tables(|db, table| {
+                            filter.match_table(&db.name.o, &table.name.o)
+                        })
+                        .await?;
+                    if tables.is_empty() {
+                        return Err(Error::noted_not_found(
+                            "table",
+                            format_args!("no table matched filter {:?}", req.table_filter),
+                        ));
+                    }
+
+                    let warehouse_root = req.warehouse_root.clone().unwrap_or_else(|| {
+                        default_export_parquet_warehouse_root(&packed, req.read_ts, req.id)
+                    });
+                    let mut exported_tables = Vec::with_capacity(tables.len());
+                    for table in tables {
+                        let facts = export_ctx
+                            .publish_initial_table_under(&table, &warehouse_root)
+                            .await?;
+                        exported_tables.push(exported_parquet_table(
+                            &table,
+                            facts.metadata_file.into(),
+                            export_ctx.last_publish_report().map(|r| &r.data_files[..]),
+                        ));
+                    }
+
+                    Result::Ok(ExportParquetResponse {
+                        exotic_backup_basic_info: exotic_backup_info(
+                            req.exotic.exotic_backup.clone(),
+                            &packed,
+                        ),
+                        read_ts: req.read_ts,
+                        warehouse_root,
+                        tables: exported_tables,
+                    })
+                })
+            })
+            .await
+            .map_err(|err| Error::Other(box_err!("export parquet task join error: {}", err)))
+            .and_then(|result| result);
+
+            br_cx.finish_task(task_id, result)
         }
 
         async fn run_restore_packed(
@@ -2240,12 +2316,90 @@ pub mod v1x {
         exotic: ExoticSource,
     }
 
+    #[derive(Deserialize)]
+    struct ListPackedBackupSchemasRequest {
+        #[serde(flatten)]
+        exotic: ExoticSource,
+    }
+
+    #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+    pub struct CreateExportParquetRequest {
+        #[serde(with = "serde_with::rust::display_fromstr")]
+        id: u64,
+        #[serde(alias = "read-ts", with = "serde_with::rust::display_fromstr")]
+        read_ts: u64,
+        #[serde(flatten)]
+        exotic: ExoticSource,
+        #[serde(
+            default,
+            alias = "warehouse-root",
+            skip_serializing_if = "Option::is_none"
+        )]
+        warehouse_root: Option<String>,
+        #[serde(
+            default,
+            alias = "case-sensitive",
+            with = "serde_with::rust::display_fromstr"
+        )]
+        case_sensitive: bool,
+        #[serde(default, skip_deserializing)]
+        table_filter: Vec<String>,
+    }
+
     #[derive(Serialize, Debug, Deserialize)]
     pub struct ExoticBackupInfo {
         #[serde(flatten)]
         pub base: PackedBackupView,
         pub backup_time: String,
         pub backup_size: u64,
+    }
+
+    #[derive(Serialize, Debug, Deserialize)]
+    pub struct PackedBackupSchemasResponse {
+        pub exotic_backup_basic_info: ExoticBackupInfo,
+        pub tables: Vec<PackedBackupTableInfo>,
+    }
+
+    #[derive(Serialize, Debug, Deserialize)]
+    pub struct PackedBackupTableInfo {
+        pub database_name: String,
+        pub table_info: TableInfo,
+    }
+
+    #[derive(Serialize, Debug, Deserialize)]
+    pub struct ExportParquetResponse {
+        pub exotic_backup_basic_info: ExoticBackupInfo,
+        pub read_ts: u64,
+        pub warehouse_root: String,
+        pub tables: Vec<ExportedParquetTable>,
+    }
+
+    #[derive(Serialize, Debug, Deserialize)]
+    pub struct ExportedParquetTable {
+        pub database_name: String,
+        pub table_name: String,
+        pub table_id: i64,
+        pub metadata_file: WrittenIcebergObjectView,
+        pub parquet_files: usize,
+        pub row_count: u64,
+        pub parquet_bytes: u64,
+    }
+
+    #[derive(Serialize, Debug, Deserialize)]
+    pub struct WrittenIcebergObjectView {
+        pub object_key: String,
+        pub location: String,
+        pub file_size_bytes: u64,
+    }
+
+    impl From<WrittenIcebergObject> for WrittenIcebergObjectView {
+        fn from(object: WrittenIcebergObject) -> Self {
+            Self {
+                object_key: object.object_key,
+                location: object.location,
+                file_size_bytes: object.file_size_bytes,
+            }
+        }
     }
 
     #[derive(Serialize, Debug, Deserialize)]
@@ -2546,18 +2700,8 @@ pub mod v1x {
         total
     }
 
-    async fn handle_query_exotic_backup(ctx: HttpRequestContext) -> HttpResult<ExoticBackupInfo> {
-        let req: QueryExoticBackupRequest = ctx.query_params()?;
-        if req.exotic.exotic_backup.is_empty() {
-            return Err(Error::CheckError("exotic_backup path cannot be empty".to_string()).into());
-        }
-        let dfs = ctx
-            .br
-            .overridden_storage(req.exotic.exotic_backup_endpoint.as_deref());
-        let env = MigratePackEnv::load_exotic(Arc::clone(&*dfs), &req.exotic.exotic_backup).await?;
-        let meta = env.get_packed_backup();
-        let backup_size = estimate_packed_backup_size(meta);
-        Ok(ExoticBackupInfo {
+    fn exotic_backup_info(path: String, meta: &PackedBackup) -> ExoticBackupInfo {
+        ExoticBackupInfo {
             base: PackedBackupView {
                 cluster_id: meta.cluster_id,
                 backup_ts: meta.backup_ts,
@@ -2566,10 +2710,121 @@ pub mod v1x {
                 resolved_ts: meta.resolved_ts,
                 engine_size: meta.engine_size,
                 keyspace_size: meta.keyspace_size,
-                path: req.exotic.exotic_backup,
+                path,
             },
             backup_time: ts_to_datetime(meta.backup_ts).to_rfc3339(),
-            backup_size,
+            backup_size: estimate_packed_backup_size(meta),
+        }
+    }
+
+    fn check_exotic_backup_path(path: &str) -> Result<()> {
+        if path.is_empty() {
+            return Err(Error::CheckError(
+                "exotic_backup path cannot be empty".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn validate_packed_export_read_ts(packed: &PackedBackup, read_ts: u64) -> Result<()> {
+        if read_ts < packed.safe_ts || read_ts > packed.backup_ts {
+            return Err(Error::CheckError(format!(
+                "read_ts {} is outside packed backup valid range [{}, {}]",
+                read_ts, packed.safe_ts, packed.backup_ts
+            )));
+        }
+        Ok(())
+    }
+
+    fn default_export_parquet_warehouse_root(
+        packed: &PackedBackup,
+        read_ts: u64,
+        task_id: u64,
+    ) -> String {
+        format!(
+            "export-parquet/{}/{}/{}/{}",
+            packed.cluster_id, packed.keyspace_id, read_ts, task_id
+        )
+    }
+
+    fn export_parquet_summary(timings: Option<&[PackedExportDataFileTiming]>) -> (usize, u64, u64) {
+        let Some(timings) = timings else {
+            return (0, 0, 0);
+        };
+        let row_count = timings.iter().map(|timing| timing.row_count).sum();
+        let parquet_bytes = timings.iter().map(|timing| timing.parquet_bytes).sum();
+        (timings.len().max(1), row_count, parquet_bytes)
+    }
+
+    fn exported_parquet_table(
+        table: &packed_to_iceberg::ResolvedExportTable,
+        metadata_file: WrittenIcebergObjectView,
+        timings: Option<&[PackedExportDataFileTiming]>,
+    ) -> ExportedParquetTable {
+        let (parquet_files, row_count, parquet_bytes) = export_parquet_summary(timings);
+        ExportedParquetTable {
+            database_name: table.database_name.clone(),
+            table_name: table.table_info.name.o.clone(),
+            table_id: table.table_info.id,
+            metadata_file,
+            parquet_files,
+            row_count,
+            parquet_bytes,
+        }
+    }
+
+    fn build_export_table_filter(
+        req: &CreateExportParquetRequest,
+    ) -> Result<Box<dyn table_filter::TableFilter>> {
+        let filter = table_filter::parse(&req.table_filter)
+            .map_err(|err| Error::CheckError(format!("invalid table filter: {}", err)))?;
+        if req.case_sensitive {
+            Ok(Box::new(filter))
+        } else {
+            Ok(Box::new(filter.case_insensitive()))
+        }
+    }
+
+    async fn handle_query_exotic_backup(ctx: HttpRequestContext) -> HttpResult<ExoticBackupInfo> {
+        let req: QueryExoticBackupRequest = ctx.query_params()?;
+        check_exotic_backup_path(&req.exotic.exotic_backup)?;
+        let dfs = ctx
+            .br
+            .overridden_storage(req.exotic.exotic_backup_endpoint.as_deref());
+        let env = MigratePackEnv::load_exotic(Arc::clone(&*dfs), &req.exotic.exotic_backup).await?;
+        Ok(exotic_backup_info(
+            req.exotic.exotic_backup,
+            env.get_packed_backup(),
+        ))
+    }
+
+    async fn handle_list_packed_backup_schemas(
+        ctx: HttpRequestContext,
+    ) -> HttpResult<PackedBackupSchemasResponse> {
+        let req: ListPackedBackupSchemasRequest = ctx.query_params()?;
+        check_exotic_backup_path(&req.exotic.exotic_backup)?;
+        let dfs = ctx
+            .br
+            .overridden_storage(req.exotic.exotic_backup_endpoint.as_deref());
+        let env = MigratePackEnv::load_exotic(Arc::clone(&*dfs), &req.exotic.exotic_backup).await?;
+        let meta = env.get_packed_backup();
+        let security = ctx.br.config.rl().security.clone();
+        let master_key = security.new_master_key().await;
+        let mut export_ctx =
+            PackedExportContext::from_packed_backup(meta, Arc::clone(&*dfs), master_key);
+        let dbs = export_ctx.load_schema().await?;
+        let mut tables = Vec::new();
+        for db in dbs {
+            for table_info in db.tables {
+                tables.push(PackedBackupTableInfo {
+                    database_name: db.name.o.clone(),
+                    table_info,
+                });
+            }
+        }
+        Ok(PackedBackupSchemasResponse {
+            exotic_backup_basic_info: exotic_backup_info(req.exotic.exotic_backup, meta),
+            tables,
         })
     }
 
@@ -2657,6 +2912,18 @@ pub mod v1x {
                     _ => method_not_allowed(&ctx),
                 }
             }
+            [.., "task", "export_parquet", id] => {
+                ctx.request_params.insert("id".to_string(), id.to_string());
+                match method {
+                    Method::PUT | Method::POST => {
+                        let res = handle_export_parquet(ctx)
+                            .await
+                            .json_with_status(StatusCode::CREATED);
+                        (res, "x_export_parquet")
+                    }
+                    _ => method_not_allowed(&ctx),
+                }
+            }
             [.., "task", id] => {
                 ctx.request_params.insert("id".to_string(), id.to_string());
                 match method {
@@ -2688,6 +2955,15 @@ pub mod v1x {
                         .await
                         .json_with_status(StatusCode::OK);
                     (res, "x_query_exotic_backup")
+                }
+                _ => method_not_allowed(&ctx),
+            },
+            [.., "packed_backup", "schemas"] => match method {
+                Method::GET => {
+                    let res = handle_list_packed_backup_schemas(ctx)
+                        .await
+                        .json_with_status(StatusCode::OK);
+                    (res, "x_list_packed_backup_schemas")
                 }
                 _ => method_not_allowed(&ctx),
             },
@@ -2768,6 +3044,23 @@ pub mod v1x {
 
             T::deserialize(de)
         }
+
+        fn repeated_query_params(&self, names: &[&str]) -> Vec<String> {
+            self.raw_req
+                .uri()
+                .query()
+                .map(|query| {
+                    url::form_urlencoded::parse(query.as_bytes())
+                        .filter_map(|(key, value)| {
+                            names
+                                .iter()
+                                .any(|name| key == *name)
+                                .then(|| value.into_owned())
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        }
     }
 
     async fn handle_get_task(ctx: HttpRequestContext) -> HttpResult<Task> {
@@ -2808,6 +3101,21 @@ pub mod v1x {
 
         let task = ctx.br.spawn_task(TaskRequest::RestorePacked(req.clone()))?;
         Ok(task)
+    }
+
+    async fn handle_export_parquet(ctx: HttpRequestContext) -> HttpResult<Task> {
+        let mut req: CreateExportParquetRequest = ctx.query_params()?;
+        check_exotic_backup_path(&req.exotic.exotic_backup)?;
+        req.table_filter = ctx.repeated_query_params(&["filter", "table_filter", "table-filter"]);
+        if req.table_filter.is_empty() {
+            return Err(Error::CheckError(
+                "export-parquet requires at least one table filter rule".to_string(),
+            )
+            .into());
+        }
+        ctx.br
+            .spawn_task(TaskRequest::ExportParquet(req.clone()))
+            .map_err(HttpError::from)
     }
 
     async fn handle_get_backup(ctx: HttpRequestContext) -> HttpResult<Backup> {
@@ -3410,7 +3718,7 @@ pub mod test_utils {
 
     use crate::native_br::{
         BackupItem, JSON_TIME_FORMAT, ListBackupResponse, RestoreProgressResponse,
-        v1x::{CreateLightweightBackupResponse, FlushResult},
+        v1x::{CreateLightweightBackupResponse, FlushResult, PackedBackupSchemasResponse, Task},
     };
 
     #[derive(Default, Serialize, Deserialize, Debug)]
@@ -3612,6 +3920,48 @@ pub mod test_utils {
                 self.inner
                     .put(
                         format!("api/v1/x/task/copy_backup/{id}?{query}"),
+                        &DummyRequest {}
+                    )
+                    .await
+            ))
+        }
+
+        pub async fn list_packed_backup_schemas(
+            &self,
+            exotic_path: &str,
+        ) -> HttpResult<PackedBackupSchemasResponse> {
+            let query = url::form_urlencoded::Serializer::new(String::new())
+                .extend_pairs([("exotic_backup", exotic_path)])
+                .finish();
+            Ok(box_try!(
+                self.inner
+                    .get(format!("api/v1/x/packed_backup/schemas?{query}"))
+                    .await
+            ))
+        }
+
+        pub async fn export_parquet(
+            &self,
+            id: u64,
+            read_ts: u64,
+            exotic_path: &str,
+            filters: &[String],
+            warehouse_root: Option<&str>,
+        ) -> HttpResult<Task> {
+            let mut ser = url::form_urlencoded::Serializer::new(String::new());
+            ser.append_pair("read_ts", &read_ts.to_string());
+            ser.append_pair("exotic_backup", exotic_path);
+            if let Some(warehouse_root) = warehouse_root {
+                ser.append_pair("warehouse_root", warehouse_root);
+            }
+            for filter in filters {
+                ser.append_pair("filter", filter);
+            }
+            let query = ser.finish();
+            Ok(box_try!(
+                self.inner
+                    .put(
+                        format!("api/v1/x/task/export_parquet/{id}?{query}"),
                         &DummyRequest {}
                     )
                     .await
