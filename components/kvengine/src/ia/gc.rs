@@ -48,11 +48,10 @@ pub type Result<T> = std::result::Result<T, Error>;
 pub struct IaGcConfig {
     /// The lifetime of not-live local table meta files.
     ///
-    /// This is set by rfstore from `local_file_gc_timeout`. `meta-lifetime` is
-    /// kept as an alias so existing cloud-worker configs continue to control
-    /// the files that worker-side IA GC treats as not live.
-    #[serde(alias = "meta-lifetime")]
-    pub not_live_meta_lifetime: ReadableDuration,
+    /// This is set by rfstore from `local_file_gc_timeout`. The config name is
+    /// kept as `meta-lifetime` to preserve the existing cloud-worker config
+    /// surface while live table meta files stay protected by GC state.
+    pub meta_lifetime: ReadableDuration,
     pub segment_interval: ReadableDuration,
     pub tmp_lifetime: ReadableDuration,
 }
@@ -60,7 +59,7 @@ pub struct IaGcConfig {
 impl Default for IaGcConfig {
     fn default() -> Self {
         Self {
-            not_live_meta_lifetime: ReadableDuration::minutes(30),
+            meta_lifetime: ReadableDuration::minutes(30),
             segment_interval: ReadableDuration::days(1),
             tmp_lifetime: ReadableDuration::minutes(1),
         }
@@ -71,7 +70,7 @@ impl Default for IaGcConfig {
 impl IaGcConfig {
     pub fn new_for_test() -> Self {
         Self {
-            not_live_meta_lifetime: ReadableDuration::secs(30),
+            meta_lifetime: ReadableDuration::secs(30),
             segment_interval: ReadableDuration::secs(0), // Run on every `interval`.
             tmp_lifetime: ReadableDuration::secs(10),
         }
@@ -127,8 +126,8 @@ impl IaGcRunner {
         self.config = config;
     }
 
-    pub fn set_not_live_meta_lifetime(&mut self, lifetime: ReadableDuration) {
-        self.config.not_live_meta_lifetime = lifetime;
+    pub fn set_meta_lifetime(&mut self, lifetime: ReadableDuration) {
+        self.config.meta_lifetime = lifetime;
     }
 
     pub fn run(&mut self, state_of: impl Fn(u64) -> IaFileGcState) {
@@ -182,7 +181,7 @@ impl IaGcRunner {
             // out of GC until that path can recreate a missing local meta file
             // transparently.
             IaFileGcState::Live | IaFileGcState::Protected => return Ok(false),
-            IaFileGcState::NotLive => self.config.not_live_meta_lifetime.0,
+            IaFileGcState::NotLive => self.config.meta_lifetime.0,
         };
         let metadata = try_exists!(entry.metadata()).ctx("gc.metadata")?;
         let modified_dur = metadata

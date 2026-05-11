@@ -114,7 +114,7 @@ impl Runnable for GcRunner {
             if let Some(c) = cfg_tracker.any_new() {
                 self.timeout = c.local_file_gc_timeout.0;
                 if let Some(ia_gc_runner) = self.ia_gc_runner.as_mut() {
-                    ia_gc_runner.set_not_live_meta_lifetime(ReadableDuration(self.timeout));
+                    ia_gc_runner.set_meta_lifetime(ReadableDuration(self.timeout));
                 }
             }
         }
@@ -744,7 +744,7 @@ fn ia_gc_config_for_timeout(timeout: Duration) -> IaGcConfig {
         warn!("IA gc runner use test config: {:?}", config);
     }
 
-    config.not_live_meta_lifetime = ReadableDuration(timeout);
+    config.meta_lifetime = ReadableDuration(timeout);
     config
 }
 
@@ -755,10 +755,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ia_gc_config_uses_local_file_gc_timeout_for_not_live_meta() {
+    fn ia_gc_config_uses_local_file_gc_timeout_for_meta_lifetime() {
         let timeout = Duration::from_secs(123);
         let config = ia_gc_config_for_timeout(timeout);
-        assert_eq!(config.not_live_meta_lifetime.0, timeout);
+        assert_eq!(config.meta_lifetime.0, timeout);
     }
 
     #[test]
@@ -766,7 +766,7 @@ mod tests {
         let timeout = Duration::from_secs(12);
         let config = ia_gc_config_for_timeout(timeout);
 
-        assert_eq!(config.not_live_meta_lifetime.0, timeout);
+        assert_eq!(config.meta_lifetime.0, timeout);
         assert_eq!(
             config.segment_interval,
             IaGcConfig::new_for_test().segment_interval

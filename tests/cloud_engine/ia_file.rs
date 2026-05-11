@@ -481,7 +481,7 @@ fn test_local_gc() {
         // stay protected.
         {
             let config = IaGcConfig {
-                not_live_meta_lifetime: ReadableDuration::ZERO,
+                meta_lifetime: ReadableDuration::ZERO,
                 ..Default::default()
             };
             let mut gc_runner = IaGcRunner::new(config, mgr.clone(), Arc::new(meta_paths.clone()));
@@ -493,7 +493,7 @@ fn test_local_gc() {
         // eligible for GC.
         {
             let config = IaGcConfig {
-                not_live_meta_lifetime: ReadableDuration::ZERO,
+                meta_lifetime: ReadableDuration::ZERO,
                 ..Default::default()
             };
             let mut gc_runner = IaGcRunner::new(config, mgr.clone(), Arc::new(meta_paths.clone()));

@@ -56,7 +56,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn meta_lifetime_alias_controls_worker_not_live_meta_lifetime() {
+    fn meta_lifetime_controls_worker_not_live_meta_lifetime() {
         let config: LocalGcConfig = toml::from_str(
             r#"
 interval = "1h"
@@ -67,6 +67,6 @@ meta-lifetime = "2h"
         )
         .unwrap();
 
-        assert_eq!(config.ia.not_live_meta_lifetime, ReadableDuration::hours(2));
+        assert_eq!(config.ia.meta_lifetime, ReadableDuration::hours(2));
     }
 }
