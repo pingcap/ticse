@@ -37,7 +37,7 @@ use tikv_util::{
 };
 use tipb::{AnnQueryInfo, ColumnInfo, FtsQueryInfo};
 use tokio::runtime::Handle;
-use txn_types::Lock;
+use txn_types::LockOrSharedLocks;
 
 use crate::{
     context::{IaCtx, SnapCtx},
@@ -1479,7 +1479,10 @@ impl SnapAccessCore {
         }
     }
 
-    pub fn get_txn_file_conflict_lock(&self, txn_file: &TxnFile) -> Option<(Vec<u8>, Lock)> {
+    pub fn get_txn_file_conflict_lock(
+        &self,
+        txn_file: &TxnFile,
+    ) -> Option<(Vec<u8>, LockOrSharedLocks)> {
         if txn_file.is_empty() {
             return None;
         }
@@ -1502,7 +1505,7 @@ impl SnapAccessCore {
                     &other_lock_txn_files,
                 );
                 if lock_val.is_valid() && !lock_val.is_deleted() {
-                    let conflict_lock = Lock::parse(lock_val.get_value()).unwrap();
+                    let conflict_lock = txn_types::parse_lock(lock_val.get_value()).unwrap();
                     // Return outer key.
                     let mut key = self.data.keyspace_prefix().to_vec();
                     key.extend_from_slice(txn_file_key.deref());
@@ -1529,7 +1532,7 @@ impl SnapAccessCore {
                     .1
                     .is_valid()
             {
-                let conflict_lock = Lock::parse(lock_iter_val.get_value()).unwrap();
+                let conflict_lock = txn_types::parse_lock(lock_iter_val.get_value()).unwrap();
                 // Return outer key.
                 let mut key = self.data.keyspace_prefix().to_vec();
                 key.extend_from_slice(lock_iter.key().as_ref());

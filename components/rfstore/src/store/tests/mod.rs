@@ -32,7 +32,7 @@ use crate::{
 };
 
 // Creates new engines (`kvengine` and `rf_engine`) for use in tests.
-fn new_test_engines() -> (Engines, TempDir) {
+pub(super) fn new_test_engines() -> (Engines, TempDir) {
     let tmp_dir = test_util::temp_dir("test_node_", true);
     let data_dir = tmp_dir.path();
 

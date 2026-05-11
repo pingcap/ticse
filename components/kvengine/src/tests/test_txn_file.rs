@@ -9,6 +9,8 @@ use collections::HashMap;
 use kvenginepb::{TxnFileRef, TxnFileRefs};
 use protobuf::Message;
 use rstest::rstest;
+use tikv_util::Either;
+use txn_types::{Lock, LockType, SharedLocks, TimeStamp};
 
 use crate::{
     GLOBAL_SHARD_END_KEY, LOCK_CF, TXN_FILE_REF, UserMeta, WRITE_CF, WriteBatch,
@@ -24,6 +26,80 @@ use crate::{
     },
     util::{TxnFileLocks, test_util::KeyBuilder},
 };
+
+#[test]
+fn test_txn_file_conflict_lock_returns_shared_lock_wrapper() {
+    ::test_util::init_log_for_test();
+    let (engine, _tx) = new_test_engine_opt(true, DEF_BLOCK_SIZE, TABLE_KEY_PREFIX);
+    let kb = engine.key_builder();
+
+    let conflict_start_ts = 2000;
+    let mut shared_locks = SharedLocks::new();
+    shared_locks
+        .insert_lock(Lock::new(
+            LockType::Lock,
+            kb.i_to_outer_key(300),
+            1001.into(),
+            0,
+            None,
+            TimeStamp::zero(),
+            0,
+            TimeStamp::zero(),
+        ))
+        .unwrap();
+    shared_locks
+        .insert_lock(Lock::new(
+            LockType::Lock,
+            kb.i_to_outer_key(300),
+            1002.into(),
+            0,
+            None,
+            TimeStamp::zero(),
+            0,
+            TimeStamp::zero(),
+        ))
+        .unwrap();
+
+    let mut wb = WriteBatch::new(1);
+    wb.put(
+        LOCK_CF,
+        &kb.i_to_outer_key(300),
+        &shared_locks.to_bytes(),
+        0,
+        &[],
+        0,
+    );
+    write_data(wb, &_tx);
+
+    let chunk_id = 201;
+    build_txn_chunk(&engine, 250, 350, chunk_id, |_| OP_PUT, None);
+    engine.txn_chunk_mgr.prepare(chunk_id, None).unwrap();
+    let chunk = engine.txn_chunk_mgr.get(chunk_id).unwrap();
+    let conflict_ctx = TxnCtx::new(
+        vec![].into(),
+        make_lock_prefix(kb.i_to_outer_key(250), conflict_start_ts).into(),
+        conflict_start_ts,
+        InnerKey::from_inner_buf(b""),
+        InnerKey::from_inner_buf(GLOBAL_SHARD_END_KEY),
+    );
+    let conflict_txn_file = TxnFile::new(
+        TxnFileId::new(1, 1, conflict_start_ts),
+        vec![chunk],
+        conflict_ctx,
+    )
+    .unwrap();
+
+    let snap = engine.get_snap_access(1).unwrap();
+    let (key, lock) = snap.get_txn_file_conflict_lock(&conflict_txn_file).unwrap();
+    assert_eq!(key, kb.i_to_outer_key(300));
+    match lock {
+        Either::Left(lock) => panic!("unexpected non-shared lock: {:?}", lock),
+        Either::Right(shared_locks) => {
+            assert!(shared_locks.contains_start_ts(1001.into()));
+            assert!(shared_locks.contains_start_ts(1002.into()));
+        }
+    }
+}
 
 #[rstest]
 #[case::base(None, true)]
@@ -179,7 +255,10 @@ fn test_txn_file(#[case] enc_key: Option<EncryptionKey>, #[case] enable_inner_ke
     assert_eq!(um.start_ts, txn1_start_ts);
     let (key, lock) = snap.get_txn_file_conflict_lock(&conflict_txn_file).unwrap();
     assert_eq!(key, kb.i_to_outer_key(300));
-    assert_eq!(lock.ts.into_inner(), txn2_start_ts);
+    match lock {
+        Either::Left(lock) => assert_eq!(lock.ts.into_inner(), txn2_start_ts),
+        Either::Right(shared_locks) => panic!("unexpected shared locks: {:?}", shared_locks),
+    }
 
     let empty_txn_file = TxnFile::new(
         TxnFileId::new(1, 1, conflict_start_ts),
@@ -570,7 +649,7 @@ fn verify_lock(engine: &TestEngine, start: usize, end: usize, kb: &KeyBuilder) {
         let val = kb.i_to_key(i);
         let item = snap.get(LOCK_CF, &key, 0);
         assert!(item.is_valid());
-        let lock = txn_types::Lock::parse(item.get_value()).unwrap();
+        let lock = txn_types::parse_non_shared_lock(item.get_value()).unwrap();
         assert_eq!(lock.primary, kb.i_to_outer_key(0));
         assert!(lock.is_txn_file);
         assert_eq!(lock.short_value.unwrap(), val.as_slice());
@@ -579,7 +658,7 @@ fn verify_lock(engine: &TestEngine, start: usize, end: usize, kb: &KeyBuilder) {
     it.rewind();
     let mut i = start;
     while it.valid() {
-        let lock = txn_types::Lock::parse(it.val()).unwrap();
+        let lock = txn_types::parse_non_shared_lock(it.val()).unwrap();
         let val = kb.i_to_key(i);
         assert_eq!(lock.short_value.unwrap(), val.as_slice());
         it.next();

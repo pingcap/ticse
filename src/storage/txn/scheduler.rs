@@ -71,7 +71,7 @@ use tracker::{
     GLOBAL_TRACKERS, TrackedFuture, TrackerToken, get_tls_trace_ctx, get_tls_tracker_token,
     set_tls_trace_ctx, set_tls_tracker_token,
 };
-use txn_types::TimeStamp;
+use txn_types::{LockInfoExt, TimeStamp};
 
 use crate::{
     command_process_read, command_process_write,
@@ -192,6 +192,18 @@ impl Task {
 struct CmdTimer {
     tag: CommandKind,
     begin: Instant,
+}
+
+fn can_move_to_in_memory_pessimistic_lock_table(to_be_write: &WriteData) -> bool {
+    // The in-memory lock table stores `PessimisticLock` structs only. Shared
+    // pessimistic lock acquisition goes through `MvccTxn::put_shared_locks`,
+    // which emits `Modify::Put(CF_LOCK, ..., SharedLocks::to_bytes())`. Reject
+    // those modifies here so shared locks always fall back to raft proposal and
+    // are persisted by every peer.
+    to_be_write
+        .modifies
+        .iter()
+        .all(|modify| matches!(modify, Modify::PessimisticLock(..)))
 }
 
 impl Drop for CmdTimer {
@@ -1166,6 +1178,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         lock_guards: Vec<KeyHandleGuard>,
         pipelined: bool,
         async_apply_prewrite: bool,
+        new_acquired_locks: Vec<kvrpcpb::LockInfo>,
         known_txn_status: Vec<(TimeStamp, TimeStamp)>,
         tag: CommandKind,
     ) {
@@ -1235,7 +1248,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             assert!(pipelined || async_apply_prewrite);
         }
 
-        // TODO: Update lock wait relationships after acquiring some locks.
+        self.on_acquired_locks_finished(new_acquired_locks);
 
         if do_wake_up {
             let keyspace_id = tctx.lock.keyspace_id;
@@ -1349,21 +1362,35 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             .load(Ordering::Relaxed);
 
         released_locks.into_iter().for_each(|released_lock| {
-            let (lock_wait_entry, delay_wake_up_future) =
-                match self.inner.lock_wait_queues.pop_for_waking_up(
-                    &released_lock.key,
-                    released_lock.start_ts,
-                    released_lock.commit_ts,
-                    wake_up_delay_duration_ms,
-                ) {
-                    Some(e) => e,
-                    None => return,
-                };
+            let (entries, delay_wake_up_future) = self.inner.lock_wait_queues.pop_for_waking_up(
+                &released_lock.key,
+                released_lock.start_ts,
+                released_lock.commit_ts,
+                wake_up_delay_duration_ms,
+            );
+            if entries.is_empty() {
+                return;
+            }
 
-            if lock_wait_entry.parameters.allow_lock_with_conflict {
-                resumable_wake_up_list.push(lock_wait_entry);
-            } else {
-                legacy_wake_up_list.push((lock_wait_entry, released_lock));
+            let multi_entries = entries.len() > 1;
+            for lock_wait_entry in entries {
+                debug_assert!(
+                    lock_wait_entry.is_shared_lock || !multi_entries,
+                    "when multiple entries exist, all must be shared locks"
+                );
+                if lock_wait_entry.parameters.allow_lock_with_conflict {
+                    resumable_wake_up_list.push(lock_wait_entry);
+                } else {
+                    legacy_wake_up_list.push((
+                        lock_wait_entry,
+                        ReleasedLock::new(
+                            released_lock.start_ts,
+                            released_lock.commit_ts,
+                            released_lock.key.clone(),
+                            released_lock.pessimistic,
+                        ),
+                    ));
+                }
             }
             if let Some(f) = delay_wake_up_future {
                 delay_wake_up_futures.push(f);
@@ -1375,6 +1402,15 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         }
 
         resumable_wake_up_list
+    }
+
+    fn on_acquired_locks_finished(&self, new_acquired_locks: Vec<kvrpcpb::LockInfo>) {
+        if new_acquired_locks.is_empty() || self.inner.lock_wait_queues.is_empty() {
+            return;
+        }
+        self.inner
+            .lock_wait_queues
+            .update_lock_wait(new_acquired_locks);
     }
 
     fn wake_up_legacy_pessimistic_locks(
@@ -1596,6 +1632,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             pr,
             lock_info,
             released_locks,
+            new_acquired_locks,
             lock_guards,
             response_policy,
             known_txn_status,
@@ -1676,6 +1713,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                 lock_guards,
                 false,
                 false,
+                new_acquired_locks,
                 known_txn_status,
                 tag,
             );
@@ -1685,6 +1723,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         if (tag == CommandKind::acquire_pessimistic_lock
             || tag == CommandKind::acquire_pessimistic_lock_resumed)
             && pessimistic_lock_mode == PessimisticLockMode::InMemory
+            && !to_be_write.extra.shared_lock_lifecycle
             && self.try_write_in_memory_pessimistic_locks(
                 txn_ext.as_deref(),
                 &mut to_be_write,
@@ -1715,6 +1754,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                 lock_guards,
                 false,
                 false,
+                new_acquired_locks,
                 known_txn_status,
                 tag,
             );
@@ -1946,6 +1986,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                         lock_guards,
                         pipelined,
                         is_async_apply_prewrite,
+                        new_acquired_locks,
                         known_txn_status,
                         tag,
                     );
@@ -1983,6 +2024,9 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             Some(txn_ext) => txn_ext,
             None => return false,
         };
+        if !can_move_to_in_memory_pessimistic_lock_table(to_be_write) {
+            return false;
+        }
         let mut pessimistic_locks = txn_ext.pessimistic_locks.write();
         // When not writable, it only means we cannot write locks to the in-memory lock
         // table, but it is still possible for the region to propose request.
@@ -2051,6 +2095,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         let mut slot = self.inner.get_task_slot(cid);
         let task_ctx = slot.get_mut(&cid).unwrap();
         let cb = task_ctx.cb.take().unwrap();
+        let is_shared_lock = lock_info.is_shared_lock_request;
 
         let ctx = LockWaitContext::new(
             lock_info.key.clone(),
@@ -2070,6 +2115,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             lock_hash: lock_info.lock_digest.hash,
             parameters: lock_info.parameters,
             should_not_exist: lock_info.should_not_exist,
+            is_shared_lock,
             lock_wait_token,
             req_states: ctx.get_shared_states().clone(),
             legacy_wake_up_index: None,
@@ -2084,11 +2130,13 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         lock_info: WriteResultLockInfo,
         cb: PessimisticLockKeyCallback,
     ) -> Box<LockWaitEntry> {
+        assert!(lock_info.lock_info_pb.lock_type != kvrpcpb::Op::SharedLock);
         Box::new(LockWaitEntry {
             key: lock_info.key,
             lock_hash: lock_info.lock_digest.hash,
             parameters: lock_info.parameters,
             should_not_exist: lock_info.should_not_exist,
+            is_shared_lock: false,
             lock_wait_token: lock_info.lock_wait_token,
             // This must be called after an execution fo AcquirePessimisticLockResumed, in which
             // case there must be a valid req_state.
@@ -2135,9 +2183,17 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         for (result, cb) in original_results.into_iter().zip(original_cbs) {
             if let PessimisticLockKeyResult::Waiting = &result {
                 let lock_info = lock_info_it.next().unwrap();
-                let lock_info_pb = lock_info.lock_info_pb.clone();
-                let entry = self.make_lock_waiting_after_resuming(lock_info, cb);
-                lock_wait_entries.push((entry, lock_info_pb));
+                if lock_info.lock_info_pb.is_shared_lock() {
+                    let err = StorageError::from(Error::from(MvccError::from(
+                        MvccErrorInner::KeyIsLocked(lock_info.lock_info_pb),
+                    )));
+                    results.push(PessimisticLockKeyResult::Failed(err.into()));
+                    cbs.push(cb);
+                } else {
+                    let lock_info_pb = lock_info.lock_info_pb.clone();
+                    let entry = self.make_lock_waiting_after_resuming(lock_info, cb);
+                    lock_wait_entries.push((entry, lock_info_pb));
+                }
             } else {
                 results.push(result);
                 cbs.push(cb);
@@ -2333,7 +2389,7 @@ mod tests {
     use kvproto::kvrpcpb::{BatchRollbackRequest, CheckTxnStatusRequest, Context};
     use raftstore::store::{ReadStats, WriteStats};
     use tikv_util::{config::ReadableSize, future::paired_future_callback};
-    use txn_types::{Key, TimeStamp};
+    use txn_types::{Key, PessimisticLock, TimeStamp};
 
     use super::*;
     use crate::{
@@ -2459,7 +2515,7 @@ mod tests {
             )
             .into(),
             commands::AcquirePessimisticLock::new(
-                vec![(Key::from_raw(b"k"), false)],
+                vec![(Key::from_raw(b"k"), false, false)],
                 b"k".to_vec(),
                 10.into(),
                 0,
@@ -3081,5 +3137,32 @@ mod tests {
             scheduler.pessimistic_lock_mode(),
             PessimisticLockMode::Pipelined
         );
+    }
+
+    #[test]
+    fn test_in_memory_pessimistic_lock_accepts_only_pessimistic_lock_modifies() {
+        let key = Key::from_raw(b"k");
+        let lock = PessimisticLock {
+            primary: Box::new(*b"pk"),
+            start_ts: 10.into(),
+            ttl: 3000,
+            for_update_ts: 10.into(),
+            min_commit_ts: 11.into(),
+            last_change_ts: TimeStamp::zero(),
+            versions_to_last_change: 1,
+        };
+        let write_data = WriteData::new(
+            vec![Modify::PessimisticLock(key.clone(), lock)],
+            txn_types::TxnExtra::default(),
+            None,
+        );
+        assert!(can_move_to_in_memory_pessimistic_lock_table(&write_data));
+
+        let write_data = WriteData::new(
+            vec![Modify::Put(CF_LOCK, key, vec![b'H'])],
+            txn_types::TxnExtra::default(),
+            None,
+        );
+        assert!(!can_move_to_in_memory_pessimistic_lock_table(&write_data));
     }
 }
