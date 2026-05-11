@@ -308,7 +308,7 @@ impl PackedExportContext {
         self.scanner.clone()
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "testexport"))]
     pub(crate) fn from_snapshot_scanner(
         keyspace_id: u32,
         read_ts: TimeStamp,

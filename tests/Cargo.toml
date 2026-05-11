@@ -88,6 +88,7 @@ testexport = [
     "rfengine/testexport",
     "native_br/testexport",
     "cloud_worker/testexport",
+    "packed_to_iceberg/testexport",
     "test_cloud_server/testexport",
     "tikv_util/testexport",
     "replication_worker/testexport",
@@ -149,6 +150,7 @@ merged_engine = { workspace = true }
 more-asserts = { workspace = true }
 native_br = { workspace = true }
 online_config = { workspace = true }
+packed_to_iceberg = { workspace = true }
 paste = { workspace = true }
 pd_client = { workspace = true }
 protobuf = { workspace = true }

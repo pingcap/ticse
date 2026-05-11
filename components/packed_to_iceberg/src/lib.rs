@@ -35,12 +35,12 @@ pub(crate) mod parquet;
 pub(crate) mod row_schema;
 pub(crate) mod type_codec;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "testexport"))]
 pub(crate) mod snapshot_reader {
     pub use native_br::snapshot_reader::*;
 }
-#[cfg(test)]
-pub(crate) mod test_util;
+#[cfg(any(test, feature = "testexport"))]
+pub mod test_util;
 
 pub use context::PackedExportContext;
 pub use error::{

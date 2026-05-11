@@ -11407,6 +11407,7 @@ dependencies = [
  "more-asserts",
  "native_br",
  "online_config",
+ "packed_to_iceberg",
  "panic_hook",
  "paste",
  "pd_client",

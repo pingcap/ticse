@@ -31,12 +31,14 @@ use tidb_query_datatype::{
     FieldTypeFlag, FieldTypeTp,
     codec::{
         Datum,
+        mysql::{Duration, Enum, Json, Set, Time, VectorFloat32},
         row::v2::encoder_for_test::{Column as RowV2Column, RowEncoder as _},
         table::{append_row_key, encode_row},
     },
     expr::EvalContext,
 };
 use tikv_util::{
+    buffer_vec::BufferVec,
     codec::{bytes::encode_bytes, number::NumberEncoder},
     mpsc,
 };
@@ -197,6 +199,161 @@ pub(crate) fn test_named_table(id: i64, name: &str, columns: Vec<ColumnInfo>) ->
         state: schema::schema::STATE_PUBLIC,
         ..Default::default()
     }
+}
+
+/// Database name used by [`export_all_types_fixture`].
+pub const EXPORT_ALL_TYPES_DB_NAME: &str = "ExportTypes";
+/// Table name used by [`export_all_types_fixture`].
+pub const EXPORT_ALL_TYPES_TABLE_NAME: &str = "AllTypes";
+/// Stable test database ID used by [`export_all_types_fixture`].
+pub const EXPORT_ALL_TYPES_DB_ID: i64 = 77_001;
+/// Stable test table ID used by [`export_all_types_fixture`].
+pub const EXPORT_ALL_TYPES_TABLE_ID: i64 = 77_002;
+
+/// Schema and row KV pairs for an all-types packed-backup export fixture.
+#[derive(Clone, Debug)]
+pub struct ExportAllTypesFixture {
+    /// Keyspace ID used to encode schema and table row keys.
+    pub keyspace_id: u32,
+    /// Database metadata written to TiDB schema keys.
+    pub db: DbInfo,
+    /// Table metadata containing one column for each generated type.
+    pub table: TableInfo,
+    /// Encoded table row KV pairs.
+    pub rows: Vec<(Vec<u8>, Vec<u8>)>,
+}
+
+impl ExportAllTypesFixture {
+    /// Returns the schema KV pairs followed by the generated table row KV
+    /// pairs.
+    pub fn kv_pairs(&self) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let mut pairs = schema_pairs(self.keyspace_id, std::slice::from_ref(&self.db));
+        pairs.extend(self.rows.clone());
+        pairs
+    }
+
+    /// Returns a TiDB-compatible filter rule that selects only the fixture
+    /// table.
+    pub fn table_filter_rule(&self) -> String {
+        format!("{}.{}", self.db.name.o, self.table.name.o)
+    }
+}
+
+/// Builds a schema and data fixture covering TiDB types expected by packed
+/// export.
+pub fn export_all_types_fixture(keyspace_id: u32) -> ExportAllTypesFixture {
+    let table = export_all_types_table();
+    let db = test_db(
+        EXPORT_ALL_TYPES_DB_ID,
+        EXPORT_ALL_TYPES_DB_NAME,
+        vec![table.clone()],
+    );
+    let rows = vec![export_all_types_row(keyspace_id, table.id, 1)];
+    ExportAllTypesFixture {
+        keyspace_id,
+        db,
+        table,
+        rows,
+    }
+}
+
+fn export_all_types_table() -> TableInfo {
+    let mut columns = vec![
+        test_column(
+            1,
+            0,
+            "id",
+            FieldTypeTp::LongLong,
+            (FieldTypeFlag::PRIMARY_KEY | FieldTypeFlag::NOT_NULL).bits(),
+        ),
+        test_column(2, 1, "c_tiny", FieldTypeTp::Tiny, 0),
+        test_column(3, 2, "c_short", FieldTypeTp::Short, 0),
+        test_column(4, 3, "c_int24", FieldTypeTp::Int24, 0),
+        test_column(5, 4, "c_long", FieldTypeTp::Long, 0),
+        test_column(6, 5, "c_longlong", FieldTypeTp::LongLong, 0),
+        test_column(
+            7,
+            6,
+            "c_ulonglong",
+            FieldTypeTp::LongLong,
+            FieldTypeFlag::UNSIGNED.bits(),
+        ),
+        test_column(8, 7, "c_year", FieldTypeTp::Year, 0),
+        test_column(9, 8, "c_decimal", FieldTypeTp::NewDecimal, 0),
+        test_column(10, 9, "c_float", FieldTypeTp::Float, 0),
+        test_column(11, 10, "c_double", FieldTypeTp::Double, 0),
+        test_column(12, 11, "c_date", FieldTypeTp::Date, 0),
+        test_column(13, 12, "c_datetime", FieldTypeTp::DateTime, 0),
+        test_column(14, 13, "c_timestamp", FieldTypeTp::Timestamp, 0),
+        test_column(15, 14, "c_duration", FieldTypeTp::Duration, 0),
+        test_column(16, 15, "c_varchar", FieldTypeTp::VarChar, 0),
+        test_column(17, 16, "c_varstring", FieldTypeTp::VarString, 0),
+        test_column(18, 17, "c_string", FieldTypeTp::String, 0),
+        test_column(19, 18, "c_blob", FieldTypeTp::Blob, 0),
+        test_column(20, 19, "c_bit", FieldTypeTp::Bit, 0),
+        test_column(21, 20, "c_json", FieldTypeTp::Json, 0),
+        test_column(22, 21, "c_enum", FieldTypeTp::Enum, 0),
+        test_column(23, 22, "c_set", FieldTypeTp::Set, 0),
+        test_column(24, 23, "c_geometry", FieldTypeTp::Geometry, 0),
+        test_column(25, 24, "c_vector", FieldTypeTp::TiDbVectorFloat32, 0),
+    ];
+    columns[8].field_type.flen = 12;
+    columns[8].field_type.decimal = 4;
+    columns[21].field_type.elems = Some(vec!["red".to_owned(), "green".to_owned()]);
+    columns[22].field_type.elems = Some(vec!["read".to_owned(), "write".to_owned()]);
+    TableInfo {
+        pk_is_handle: true,
+        max_col_id: columns.len() as i64,
+        ..test_named_table(
+            EXPORT_ALL_TYPES_TABLE_ID,
+            EXPORT_ALL_TYPES_TABLE_NAME,
+            columns,
+        )
+    }
+}
+
+fn export_all_types_row(keyspace_id: u32, table_id: i64, handle: i64) -> (Vec<u8>, Vec<u8>) {
+    let mut key = ApiV2::get_keyspace_prefix_by_id(keyspace_id);
+    append_row_key(&mut key, table_id, handle).unwrap();
+
+    let mut eval_ctx = EvalContext::default();
+    let mut set_values = BufferVec::new();
+    for value in ["read", "write"] {
+        set_values.push(value);
+    }
+    let row = vec![
+        Datum::I64(1),
+        Datum::I64(2),
+        Datum::I64(3),
+        Datum::I64(4),
+        Datum::I64(5),
+        Datum::U64(6),
+        Datum::I64(2026),
+        Datum::Dec("12345.6789".parse().unwrap()),
+        Datum::F64(1.25),
+        Datum::F64(2.5),
+        Datum::Time(Time::parse_date(&mut eval_ctx, "2026-05-11").unwrap()),
+        Datum::Time(
+            Time::parse_datetime(&mut eval_ctx, "2026-05-11 12:34:56.123456", 6, false).unwrap(),
+        ),
+        Datum::Time(
+            Time::parse_timestamp(&mut eval_ctx, "2026-05-11 12:34:56.123456", 6, false).unwrap(),
+        ),
+        Datum::Dur(Duration::parse(&mut eval_ctx, "12:34:56.123456", 6).unwrap()),
+        Datum::Bytes(b"varchar-value".to_vec()),
+        Datum::Bytes(b"varstring-value".to_vec()),
+        Datum::Bytes(b"string-value".to_vec()),
+        Datum::Bytes(b"blob-value".to_vec()),
+        Datum::U64(0b1010),
+        Datum::Json(Json::from_str_val("json-value").unwrap()),
+        Datum::Enum(Enum::new(b"green".to_vec(), 2)),
+        Datum::Set(Set::new(Arc::new(set_values), 0b11)),
+        Datum::Bytes(b"geometry-value".to_vec()),
+        Datum::VectorFloat32(VectorFloat32::copy_from_f32(&[1.0, 2.0, 3.0])),
+    ];
+    let col_ids = (2..=25).collect::<Vec<_>>();
+    let value = encode_row(&mut eval_ctx, row, &col_ids).unwrap();
+    (key, value)
 }
 
 pub(crate) struct MockObjectDfs {
