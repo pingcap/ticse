@@ -1076,66 +1076,68 @@ fn build_pessimistic_rollback(
     modifies: Vec<Modify>,
     shared_lock_lifecycle: bool,
 ) {
-    if !shared_lock_lifecycle {
-        builder.set_type(rlog::CustomRaftLogType::PessimisticRollback);
-        for modify in modifies {
-            match modify {
-                Modify::Delete(CF_LOCK, key) => {
-                    let raw_key = key.into_raw().unwrap();
-                    builder.append_del_lock(&raw_key);
-                }
-                _ => unreachable!("unexpected modify: {:?}", modify),
-            }
-        }
+    if shared_lock_lifecycle {
+        build_shared_lock_modifies(builder, modifies);
         return;
     }
-    build_shared_lock_modifies(builder, modifies);
+
+    builder.set_type(rlog::CustomRaftLogType::PessimisticRollback);
+    for modify in modifies {
+        match modify {
+            Modify::Delete(CF_LOCK, key) => {
+                let raw_key = key.into_raw().unwrap();
+                builder.append_del_lock(&raw_key);
+            }
+            _ => unreachable!("unexpected modify: {:?}", modify),
+        }
+    }
 }
 
 fn build_rollback(builder: &mut CustomBuilder, modifies: Vec<Modify>, shared_lock_lifecycle: bool) {
-    if !shared_lock_lifecycle {
-        builder.set_type(rlog::CustomRaftLogType::Rollback);
-        let mut modifies = modifies;
-        let mut deleted_locks = modifies
-            .iter_mut()
-            .filter_map(|modify| {
-                if let Modify::Delete(CF_LOCK, key) = modify {
-                    Some(mem::replace(key, Key::from_encoded(vec![])))
-                } else {
-                    None
-                }
-            })
-            .collect::<HashSet<_>>();
-
-        for modify in modifies {
-            match modify {
-                Modify::Put(CF_WRITE, key, _) => {
-                    let start_ts = key.decode_ts().unwrap().into_inner();
-                    let key = key.truncate_ts().unwrap();
-                    let del_lock = deleted_locks.remove(&key);
-                    let raw_key = key.into_raw().unwrap();
-                    builder.append_rollback(&raw_key, start_ts, del_lock);
-                }
-                Modify::Delete(CF_LOCK, _) => {
-                    // Lock deletion is carried on putting write.
-                }
-                Modify::Put(CF_LOCK, ..) => {
-                    // The EXTRA_CF ensures no overlapped rollback and commit
-                    // record, so we ignore them.
-                }
-                Modify::Delete(CF_WRITE, _) => {
-                    // No need to collapse rollback write due to the EXTRA_CF.
-                }
-                _ => unreachable!("unexpected modify: {:?}", modify),
-            }
-        }
-        for delete_only in deleted_locks {
-            let raw_key = delete_only.into_raw().unwrap();
-            builder.append_rollback(&raw_key, 0, true);
-        }
+    if shared_lock_lifecycle {
+        build_shared_lock_modifies(builder, modifies);
         return;
     }
-    build_shared_lock_modifies(builder, modifies);
+
+    builder.set_type(rlog::CustomRaftLogType::Rollback);
+    let mut modifies = modifies;
+    let mut deleted_locks = modifies
+        .iter_mut()
+        .filter_map(|modify| {
+            if let Modify::Delete(CF_LOCK, key) = modify {
+                Some(mem::replace(key, Key::from_encoded(vec![])))
+            } else {
+                None
+            }
+        })
+        .collect::<HashSet<_>>();
+
+    for modify in modifies {
+        match modify {
+            Modify::Put(CF_WRITE, key, _) => {
+                let start_ts = key.decode_ts().unwrap().into_inner();
+                let key = key.truncate_ts().unwrap();
+                let del_lock = deleted_locks.remove(&key);
+                let raw_key = key.into_raw().unwrap();
+                builder.append_rollback(&raw_key, start_ts, del_lock);
+            }
+            Modify::Delete(CF_LOCK, _) => {
+                // Lock deletion is carried on putting write.
+            }
+            Modify::Put(CF_LOCK, ..) => {
+                // The EXTRA_CF ensures no overlapped rollback and commit
+                // record, so we ignore them.
+            }
+            Modify::Delete(CF_WRITE, _) => {
+                // No need to collapse rollback write due to the EXTRA_CF.
+            }
+            _ => unreachable!("unexpected modify: {:?}", modify),
+        }
+    }
+    for delete_only in deleted_locks {
+        let raw_key = delete_only.into_raw().unwrap();
+        builder.append_rollback(&raw_key, 0, true);
+    }
 }
 
 fn build_check_txn_status(
