@@ -183,12 +183,6 @@ lazy_static! {
     )
     .unwrap();
 
-    pub static ref INGEST_WAIT_COMPACTION_COUNTER: IntCounter = register_int_counter!(
-        "tikv_ingest_wait_compaction_total",
-        "Counter for how many times ingest had to wait for an ongoing compaction"
-    )
-    .unwrap();
-
     pub static ref INGEST_COMPACTION_PROPOSAL_FAILED_COUNTER: IntCounter = register_int_counter!(
         "tikv_ingest_compaction_proposal_failed_total",
         "Counter for how many times manual major compaction proposal failed for ingest"
