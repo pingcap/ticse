@@ -1,4 +1,4 @@
-// Copyright 2024 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2025 PingCAP, Inc.
 
 #![cfg(all(debug_assertions, feature = "debug-trace-ia-segments"))]
 

@@ -1,3 +1,5 @@
+// Copyright 2026 PingCAP, Inc.
+
 use std::assert_matches::assert_matches;
 
 use kvproto::{kvrpcpb, kvrpcpb::KeyRange, metapb, pdpb::CheckPolicy};
