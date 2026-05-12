@@ -1,4 +1,4 @@
-// Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2025 PingCAP, Inc.
 
 use std::{collections::HashMap, sync::Mutex, time::Duration};
 
@@ -19,7 +19,7 @@ use schema::{
 use test_cloud_server::{
     ServerCluster, ServerClusterBuilder,
     client::ClusterClient,
-    keyspace::CreateKeyspaceOptions,
+    keyspace::{CreateKeyspaceOptions, make_index_key},
     must_wait,
     oss::prepare_dfs,
     util::{Mutation, get_keyspace_split_keys},
@@ -28,7 +28,7 @@ use test_pd_client::{PdClientExt, PdWrapper};
 use tidb_query_datatype::{codec::table::decode_table_id, expr::EvalContext};
 use tikv::config::TikvConfig;
 use tikv_util::{
-    codec::bytes::encode_bytes,
+    codec::{bytes::encode_bytes, number::NumberEncoder},
     config::{AbsoluteOrPercentSize, ReadableDuration, ReadableSize},
 };
 
@@ -536,6 +536,140 @@ fn test_region_split_and_merge_with_storage_class(#[case] partitioned: bool) {
     oss.shutdown();
 }
 
+#[test]
+fn test_global_index_storage_class_follows_table_level_with_schema_manager() {
+    let node_id = alloc_node_id();
+    let (_temp_dir, mut oss, dfs_config) =
+        prepare_dfs("test_global_index_storage_class_follows_table_level_with_schema_manager");
+    let security_config = new_security_config();
+    let pd_wrapper = PdWrapper::new_test(1, &security_config, None);
+    let mut cluster = ServerClusterBuilder::new(vec![node_id], |_, conf: &mut TikvConfig| {
+        conf.rocksdb.writecf.write_buffer_size = ReadableSize::kb(1);
+        conf.rocksdb.writecf.block_size = ReadableSize(512);
+        conf.rocksdb.writecf.target_file_size_base = ReadableSize::kb(2);
+        conf.coprocessor.region_split_size = ReadableSize::kb(512);
+        conf.coprocessor.region_bucket_size = ReadableSize::kb(64);
+        conf.storage.block_cache.capacity = Some(ReadableSize::kb(16));
+        conf.dfs = dfs_config.clone();
+        conf.kvengine.ia.segment_size = SEGMENT_SIZE;
+        conf.kvengine.ia.freq_update_interval = ReadableDuration(FREQ_UPDATE_INTERVAL);
+        conf.kvengine.ia.mem_cap = AbsoluteOrPercentSize::Abs(ReadableSize::kb(64));
+        conf.kvengine.ia.disk_cap = AbsoluteOrPercentSize::Abs(ReadableSize::kb(1024));
+        conf.kvengine.block_cache_type = BlockCacheType::Quick;
+        conf.security = security_config.clone();
+    })
+    .pd(pd_wrapper)
+    .build();
+    cluster.start_schema_manager(alloc_node_id());
+    let dfs = cluster.get_dfs().unwrap();
+    let keyspace_id = 9;
+    let db_id = 5;
+    let mut table_ids = dfs
+        .get_runtime()
+        .block_on(create_keyspace_region_without_splitting_table(
+            &mut cluster,
+            keyspace_id,
+            2,
+        ));
+    table_ids.sort();
+    assert_eq!(table_ids.len(), 2);
+    // Table IDs are allocated from a process-global test allocator and may not
+    // be adjacent when this test runs with other cloud_engine tests.
+    let partition_id = table_ids[0];
+    let parent_table_id = table_ids[1];
+
+    let kvengine = cluster.get_kvengine(node_id);
+    assert!(kvengine.is_ia_enabled());
+    let mut client = cluster.new_client();
+    let pd_client = cluster.get_pd_client();
+    let ctx = Mutex::new(EvalContext::default());
+
+    let mut tables = None;
+    let mut partitions = Some(vec![partition_id]);
+    let mut schema_version = 10;
+    let mut update_schema = |client: &mut ClusterClient, sc_spec: StorageClassSpec| {
+        let kv_pairs = generate_storage_class_schema_data_for_test(
+            keyspace_id,
+            db_id,
+            parent_table_id,
+            None,
+            partitions.take(),
+            schema_version,
+            sc_spec,
+            &mut tables,
+        )
+        .unwrap();
+        put_kv_pairs(client, kv_pairs);
+        schema_version += 1;
+    };
+
+    update_schema(&mut client, StorageClassSpec::default());
+
+    // Parent table ID is used by global index data; partition ID is used by row
+    // data.
+    client.put_kv(
+        0..100,
+        |i: usize| gen_global_index_key(keyspace_id, parent_table_id, i),
+        |i: usize| gen_row_val(&ctx, i),
+    );
+    client.put_kv(
+        0..100,
+        |i: usize| gen_row_key(keyspace_id, partition_id, i),
+        |i: usize| gen_row_val(&ctx, i),
+    );
+    client.verify_data_with_ref_store();
+    must_wait(
+        || {
+            kvengine
+                .get_all_shard_id_vers()
+                .into_iter()
+                .filter_map(|id_ver| kvengine.get_shard_with_ver(id_ver.id, id_ver.ver).ok())
+                .any(|shard| shard.get_stats().cfs[0].levels[0].num_tables > 0)
+        },
+        10,
+        || "failed to get ln files for global index storage class test".to_string(),
+    );
+
+    let sc_spec_ia = StorageClassSpec::from(StorageClass::Ia);
+    update_schema(&mut client, sc_spec_ia.clone());
+
+    let parent_start_key = encode_table_prefix_key(parent_table_id);
+    let parent_end_key = encode_table_prefix_key(parent_table_id + 1);
+    let parent_bound = DataBound::new(parent_start_key.as_ref(), parent_end_key.as_ref(), false);
+    let global_index_key = gen_global_index_key(keyspace_id, parent_table_id, 0);
+    must_wait(
+        || {
+            let shard_id = pd_client
+                .get_region(&encode_bytes(&global_index_key))
+                .unwrap()
+                .get_id();
+            let shard = kvengine.get_shard(shard_id).unwrap();
+            if shard.get_schema_file().is_none() || !shard.storage_class_spec_equals(&sc_spec_ia) {
+                return false;
+            }
+            assert!(parent_bound.contains_bound(shard.range.data_bound()));
+            let (_, sst_ia_file_ids) = shard.get_local_sst_files();
+            !sst_ia_file_ids.is_empty()
+        },
+        20,
+        || "failed to apply table-level IA to global index shard".to_string(),
+    );
+
+    let partition_key = gen_row_key(keyspace_id, partition_id, 0);
+    let partition_shard_id = pd_client
+        .get_region(&encode_bytes(&partition_key))
+        .unwrap()
+        .get_id();
+    let partition_shard = kvengine.get_shard(partition_shard_id).unwrap();
+    assert!(partition_shard.storage_class_spec_equals(&StorageClassSpec::default()));
+    let (_, partition_ia_file_ids) = partition_shard.get_local_sst_files();
+    assert!(partition_ia_file_ids.is_empty());
+    client.verify_data_with_ref_store();
+
+    cluster.stop();
+    oss.shutdown();
+}
+
 fn put_kv_pairs(client: &mut ClusterClient, kv_pairs: HashMap<Vec<u8>, Vec<u8>>) {
     let mut muts: Vec<Mutation> = Vec::with_capacity(kv_pairs.len());
     for (key, value) in kv_pairs {
@@ -546,6 +680,13 @@ fn put_kv_pairs(client: &mut ClusterClient, kv_pairs: HashMap<Vec<u8>, Vec<u8>>)
         muts.push(m);
     }
     client.kv_mutate(muts).unwrap();
+}
+
+fn gen_global_index_key(keyspace_id: u32, table_id: i64, i: usize) -> Vec<u8> {
+    let mut user_key = Vec::new();
+    user_key.encode_i64(1).unwrap();
+    user_key.encode_i64(i as i64).unwrap();
+    make_index_key(keyspace_id, table_id, &user_key)
 }
 
 async fn create_keyspace_region_without_splitting_table(

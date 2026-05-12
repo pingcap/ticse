@@ -1,3 +1,5 @@
+// Copyright 2023 PingCAP, Inc.
+
 use lazy_static::lazy_static;
 use prometheus::*;
 
