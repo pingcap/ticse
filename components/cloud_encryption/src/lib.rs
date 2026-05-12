@@ -495,6 +495,30 @@ impl MasterKeyConfig {
         result
     }
 
+    /// Rewraps an existing master key plaintext using the configured KMS
+    /// vendor.
+    pub async fn rewrap_master_key(&self, plain_text: &[u8]) -> Result<cloud::EncryptedKey> {
+        let start = Instant::now_coarse();
+        defer! {
+            MASTER_KEY_OPS_DURATION.generate.observe(start.saturating_elapsed().as_secs_f64())
+        };
+        let vendor = self.vendor.parse::<KmsVendor>();
+        match vendor {
+            Ok(KmsVendor::Aws) => {
+                let kms = aws::AwsKms::new(self.cloud_kms_config()?)?;
+                kms.encrypt_data_key(plain_text).await.map_err(Into::into)
+            }
+            Ok(KmsVendor::Aliyun) => {
+                // TODO: support Aliyun master key encryption.
+                Err(EncryptionKeyError::UnsupportedVendor(self.vendor.clone()))
+            }
+            Ok(KmsVendor::Test) => {
+                cloud::EncryptedKey::new(plain_text.to_vec()).map_err(Into::into)
+            }
+            _ => Err(EncryptionKeyError::UnsupportedVendor(self.vendor.clone())),
+        }
+    }
+
     /// Decrypts the encrypted master key using the configured KMS vendor.
     pub async fn decrypt(&self, is_legacy: bool) -> Result<MasterKey> {
         let start = Instant::now_coarse();
@@ -529,7 +553,11 @@ impl MasterKeyConfig {
                 Ok(MasterKey::new(&master_key_plain_text))
             }
             Ok(KmsVendor::Test) => {
-                let mut master_key = self.key_id.as_bytes().to_vec();
+                let mut master_key = if self.cipher_text.is_empty() {
+                    self.key_id.as_bytes().to_vec()
+                } else {
+                    base64::decode(&self.cipher_text).unwrap()
+                };
                 master_key.resize(32, 11);
                 Ok(MasterKey::new(&master_key))
             }
@@ -1279,6 +1307,24 @@ mod tests {
             .block_on(config.decrypt(false /* is_legacy */))
             .unwrap();
         assert_eq!(master_key.export(), decoded_master_key.export());
+    }
+
+    #[test]
+    fn test_rewrap_master_key() {
+        let mut config = MasterKeyConfig::default();
+        config.vendor = "test".to_owned();
+        config.key_id = "new-cmek".to_owned();
+        let runtime = new_test_runtime();
+        let master_key_plaintext = vec![7u8; 32];
+        let encrypted_key = runtime
+            .block_on(config.rewrap_master_key(&master_key_plaintext))
+            .unwrap();
+        config.cipher_text = base64::encode(encrypted_key.to_vec());
+
+        let decoded_master_key = runtime
+            .block_on(config.decrypt(false /* is_legacy */))
+            .unwrap();
+        assert_eq!(decoded_master_key.export().as_ref(), master_key_plaintext);
     }
 
     #[test]
