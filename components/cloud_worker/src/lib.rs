@@ -220,7 +220,11 @@ fn start_server_impl(
     let dfs_config = config.dfs.clone();
     let dfs = kvengine::dfs::new_dfs_from_config(dfs_config);
 
-    init_keyspace_manager(pd.clone(), &config.pd);
+    // Preload keyspaces so keyspace-name-labeled metrics are populated from
+    // the first region heartbeat after startup.
+    let mut pd_config = config.pd.clone();
+    pd_config.load_all_keyspaces_on_start = true;
+    init_keyspace_manager(pd.clone(), &pd_config);
 
     let block_cache = BlockCache::new(
         BlockCacheType::Quick,

@@ -51,7 +51,9 @@ use kvproto::{
     raft_serverpb::RaftMessage,
     replication_modepb::RegionReplicationStatus,
 };
-use pd_client::{BucketStat, PdClient, RegionStat, merge_bucket_stats, metrics::*};
+use pd_client::{
+    BucketStat, PdClient, RegionStat, keyspace::to_keyspace_name, merge_bucket_stats, metrics::*,
+};
 use prometheus::local::LocalHistogram;
 use protobuf::Message;
 use raft::{StateRole, eraftpb::ConfChangeType};
@@ -1278,11 +1280,13 @@ impl PdRunner {
         let Some(keyspace_id) = keyspace_id else {
             return;
         };
+        let Some(keyspace_name) = to_keyspace_name(keyspace_id) else {
+            return;
+        };
 
         let region_id_string = region_id.to_string();
         let region_id_str = region_id_string.as_str();
-        let keyspace_id_string = keyspace_id.to_string();
-        let keyspace_id_str = keyspace_id_string.as_str();
+        let keyspace_name_str = keyspace_name.as_str();
 
         match kv_size {
             None => {
@@ -1290,13 +1294,13 @@ impl PdRunner {
                     let _ = STORE_SIZE_GAUGE_VEC.remove_label_values(&[
                         "used",
                         region_id_str,
-                        keyspace_id_str,
+                        keyspace_name_str,
                         storage_class,
                     ]);
                     let _ = STORE_SIZE_GAUGE_VEC.remove_label_values(&[
                         "tiflash_used",
                         region_id_str,
-                        keyspace_id_str,
+                        keyspace_name_str,
                         storage_class,
                     ]);
                 }
@@ -1305,7 +1309,7 @@ impl PdRunner {
                 debug!(
                     "update STORE_SIZE_GAUGE_VEC";
                     "region_id_str" => region_id_str,
-                    "keyspace_id_str" => keyspace_id_str,
+                    "keyspace_name" => keyspace_name_str,
                     "kv_size"=> size,
                     "ia_kv_size" => ia_kv_size,
                     "columnar_kv_size" => columnar_kv_size,
@@ -1332,12 +1336,12 @@ impl PdRunner {
                             .with_label_values(&[
                                 "used",
                                 region_id_str,
-                                keyspace_id_str,
+                                keyspace_name_str,
                                 "standard",
                             ])
                             .set(standard_kv_size as i64);
                         STORE_SIZE_GAUGE_VEC
-                            .with_label_values(&["used", region_id_str, keyspace_id_str, "ia"])
+                            .with_label_values(&["used", region_id_str, keyspace_name_str, "ia"])
                             .set(ia_kv_size as i64);
                     }
                     None => {
@@ -1345,14 +1349,14 @@ impl PdRunner {
                             .with_label_values(&[
                                 "used",
                                 region_id_str,
-                                keyspace_id_str,
+                                keyspace_name_str,
                                 storage_class,
                             ])
                             .set(size as i64);
                         let _ = STORE_SIZE_GAUGE_VEC.remove_label_values(&[
                             "used",
                             region_id_str,
-                            keyspace_id_str,
+                            keyspace_name_str,
                             other_storage_class,
                         ]);
                     }
@@ -1364,14 +1368,14 @@ impl PdRunner {
                             .with_label_values(&[
                                 "tiflash_used",
                                 region_id_str,
-                                keyspace_id_str,
+                                keyspace_name_str,
                                 storage_class,
                             ])
                             .set(size as i64);
                         let _ = STORE_SIZE_GAUGE_VEC.remove_label_values(&[
                             "tiflash_used",
                             region_id_str,
-                            keyspace_id_str,
+                            keyspace_name_str,
                             other_storage_class,
                         ]);
                     }
@@ -1380,7 +1384,7 @@ impl PdRunner {
                             let _ = STORE_SIZE_GAUGE_VEC.remove_label_values(&[
                                 "tiflash_used",
                                 region_id_str,
-                                keyspace_id_str,
+                                keyspace_name_str,
                                 storage_class,
                             ]);
                         }

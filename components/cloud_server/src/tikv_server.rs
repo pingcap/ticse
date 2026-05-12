@@ -435,7 +435,11 @@ impl TikvServer {
             })
             .unwrap();
 
-        init_keyspace_manager(pd_client.clone(), &config.pd);
+        // Preload keyspaces so keyspace-name-labeled metrics are populated from
+        // the first region heartbeat after startup.
+        let mut pd_config = config.pd.clone();
+        pd_config.load_all_keyspaces_on_start = true;
+        init_keyspace_manager(pd_client.clone(), &pd_config);
         let mut to_stop: Vec<Box<dyn Stop>> = Vec::new();
         if config.resource_control.get_cpu_throttle_enabled()
             && config.resource_control.cpu_throttle.enable_pd_service_limit
