@@ -1,19 +1,26 @@
 // Copyright 2016 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{cmp, convert::TryInto, fmt::Debug, io::Write, mem, sync::Arc};
+use std::{
+    cmp,
+    convert::{TryFrom, TryInto},
+    fmt::Debug,
+    io::Write,
+    mem,
+    sync::Arc,
+};
 
 use api_version::KvFormat;
 use codec::prelude::*;
 use collections::{HashMap, HashSet};
 use kvproto::coprocessor::KeyRange;
 use tidb_query_common::util::convert_to_prefix_next;
-use tikv_util::codec::BytesSlice;
+use tikv_util::{buffer_vec::BufferVec, codec::BytesSlice};
 use tipb::{ColumnInfo, FieldType};
 
 use super::{
     Datum, Error, Result, datum,
     datum::DatumDecoder,
-    mysql::{Duration, Time},
+    mysql::{Duration, Enum, Set, Time},
 };
 use crate::{
     FieldTypeTp,
@@ -274,18 +281,17 @@ pub fn decode_index_key(
 }
 
 /// `unflatten` converts a raw datum to a column datum.
-fn unflatten(
-    ctx: &mut EvalContext,
-    datum: Datum,
-    field_type: &dyn FieldTypeAccessor,
-) -> Result<Datum> {
+fn unflatten(ctx: &mut EvalContext, datum: Datum, field_type: &ColumnInfo) -> Result<Datum> {
     if let Datum::Null = datum {
         return Ok(datum);
     }
     let tp = field_type.tp();
     match tp {
         FieldTypeTp::Float => Ok(Datum::F64(f64::from(datum.f64() as f32))),
-        FieldTypeTp::Date | FieldTypeTp::DateTime | FieldTypeTp::Timestamp => {
+        FieldTypeTp::Date
+        | FieldTypeTp::NewDate
+        | FieldTypeTp::DateTime
+        | FieldTypeTp::Timestamp => {
             let fsp = field_type.decimal() as i8;
             let t = Time::from_packed_u64(ctx, datum.u64(), tp.try_into()?, fsp)?;
             Ok(Datum::Time(t))
@@ -293,10 +299,9 @@ fn unflatten(
         FieldTypeTp::Duration => {
             Duration::from_nanos(datum.i64(), field_type.decimal() as i8).map(Datum::Dur)
         }
-        FieldTypeTp::Enum | FieldTypeTp::Set | FieldTypeTp::Bit => Err(box_err!(
-            "unflatten field type {} is not supported yet.",
-            tp
-        )),
+        FieldTypeTp::Enum => enum_datum(datum, field_type),
+        FieldTypeTp::Set => Ok(set_datum(datum, field_type)),
+        FieldTypeTp::Bit => Ok(datum),
         t => {
             debug_assert!(
                 [
@@ -312,10 +317,14 @@ fn unflatten(
                     FieldTypeTp::Blob,
                     FieldTypeTp::LongBlob,
                     FieldTypeTp::VarChar,
+                    FieldTypeTp::VarString,
                     FieldTypeTp::String,
                     FieldTypeTp::NewDecimal,
                     FieldTypeTp::Json,
+                    FieldTypeTp::Geometry,
                     FieldTypeTp::TiDbVectorFloat32,
+                    FieldTypeTp::Null,
+                    FieldTypeTp::Unspecified,
                 ]
                 .contains(&t),
                 "unknown type {} {}",
@@ -325,6 +334,35 @@ fn unflatten(
             Ok(datum)
         }
     }
+}
+
+fn enum_datum(datum: Datum, field_type: &ColumnInfo) -> Result<Datum> {
+    let value = datum.u64();
+    let elems = field_type.get_elems();
+    let name = if value == 0 {
+        Vec::new()
+    } else {
+        let offset = usize::try_from(value - 1)
+            .map_err(|e| Error::InvalidDataType(format!("invalid enum value {value}: {e}")))?;
+        elems
+            .get(offset)
+            .map(|name| name.as_bytes().to_vec())
+            .ok_or_else(|| {
+                Error::InvalidDataType(format!(
+                    "invalid enum value {value}: only {} element(s) are defined",
+                    elems.len()
+                ))
+            })?
+    };
+    Ok(Datum::Enum(Enum::new(name, value)))
+}
+
+fn set_datum(datum: Datum, field_type: &ColumnInfo) -> Datum {
+    let mut values = BufferVec::new();
+    for value in field_type.get_elems() {
+        values.push(value.as_str());
+    }
+    Datum::Set(Set::new(Arc::new(values), datum.u64()))
 }
 
 // `decode_col_value` decodes data to a Datum according to the column info.
@@ -460,25 +498,6 @@ pub fn cut_row(
     match data[0] {
         crate::codec::row::v2::CODEC_VERSION => cut_row_v2_from_slice(&data, cols),
         _ => cut_row_v1(data, col_ids),
-    }
-}
-
-/// Cut the encoded row from a borrowed byte slice into an owned `RowColsDict`.
-///
-/// Row format v2 is converted directly from the borrowed input without copying
-/// the source row bytes. Row format v1 still needs one owned copy because
-/// `RowColsDict` stores slices as offsets into owned row data.
-pub fn cut_row_from_slice(
-    data: &[u8],
-    col_ids: &HashSet<i64>,
-    cols: Arc<[ColumnInfo]>,
-) -> Result<RowColsDict> {
-    if cols.is_empty() || data.is_empty() || (data.len() == 1 && data[0] == datum::NIL_FLAG) {
-        return Ok(RowColsDict::new(HashMap::default(), data.to_vec()));
-    }
-    match data[0] {
-        crate::codec::row::v2::CODEC_VERSION => cut_row_v2_from_slice(data, cols),
-        _ => cut_row_v1(data.to_vec(), col_ids),
     }
 }
 
@@ -926,25 +945,50 @@ mod tests {
 
     #[test]
     fn test_idx_codec() {
-        let mut col_ids = vec![1, 2, 3, 4];
+        let mut col_ids = vec![1, 2, 3, 5, 6, 7, 8, 4];
 
         let mut duration_col = ColumnInfo::default();
         duration_col
             .as_mut_accessor()
             .set_tp(FieldTypeTp::Duration)
             .set_decimal(2);
+        let mut new_date_col = ColumnInfo::default();
+        new_date_col.as_mut_accessor().set_tp(FieldTypeTp::NewDate);
+        let mut enum_col = ColumnInfo::default();
+        enum_col.as_mut_accessor().set_tp(FieldTypeTp::Enum);
+        enum_col.set_elems(protobuf::RepeatedField::from_slice(&[
+            String::from("red"),
+            String::from("green"),
+        ]));
+        let mut set_col = ColumnInfo::default();
+        set_col.as_mut_accessor().set_tp(FieldTypeTp::Set);
+        set_col.set_elems(protobuf::RepeatedField::from_slice(&[
+            String::from("read"),
+            String::from("write"),
+        ]));
 
         let col_types = vec![
             FieldTypeTp::LongLong.into(),
             FieldTypeTp::VarChar.into(),
             FieldTypeTp::NewDecimal.into(),
+            new_date_col,
+            enum_col,
+            set_col,
+            FieldTypeTp::Bit.into(),
             duration_col,
         ];
 
+        let mut set_values = BufferVec::new();
+        set_values.push("read");
+        set_values.push("write");
         let col_values = vec![
             Datum::I64(100),
             Datum::Bytes(b"abc".to_vec()),
             Datum::Dec(10.into()),
+            Datum::Time(Time::parse_date(&mut EvalContext::default(), "2026-05-12").unwrap()),
+            Datum::Enum(Enum::new(b"green".to_vec(), 2)),
+            Datum::Set(Set::new(Arc::new(set_values), 3)),
+            Datum::U64(0b101),
             Datum::Dur(Duration::parse(&mut EvalContext::default(), "23:23:23.666", 2).unwrap()),
         ];
 
@@ -953,9 +997,8 @@ mod tests {
             .iter()
             .zip(&col_types)
             .zip(&col_values)
-            .map(|((id, t), v)| {
-                let unflattened = super::unflatten(&mut ctx, v.clone(), t).unwrap();
-                let encoded = datum::encode_key(&mut ctx, &[unflattened]).unwrap();
+            .map(|((id, _), v)| {
+                let encoded = datum::encode_key(&mut ctx, &[v.clone()]).unwrap();
                 (*id, encoded)
             })
             .collect();
@@ -977,7 +1020,7 @@ mod tests {
         } else {
             Some((handle_data.as_ref() as &[u8]).read_datum().unwrap().i64())
         };
-        col_ids.remove(3);
+        col_ids.pop();
         res = cut_idx_key_as_owned(&bs, &col_ids);
         assert_eq!(col_encoded, res.0);
         assert_eq!(res.1, handle);

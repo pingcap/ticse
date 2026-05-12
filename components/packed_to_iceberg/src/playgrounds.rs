@@ -6,7 +6,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use ::parquet::file::reader::{FileReader, SerializedFileReader};
 use ::test_util as tikv_test_util;
 use cloud_encryption::MasterKey;
 use engine_traits::GetObjectOptions;
@@ -17,6 +16,7 @@ use iceberg::spec::{
 };
 use kvengine::dfs::{DFSConfig, Dfs, new_dfs_from_config};
 use kvenginepb::PackedBackup;
+use parquet::file::reader::{FileReader, SerializedFileReader};
 use protobuf::Message;
 use schema::schema::{DbInfo, TableInfo};
 use uuid::Uuid;
@@ -25,7 +25,6 @@ use super::*;
 use crate::{
     export::TableRowKeyRange,
     parquet_files::PlaygroundParquetEncodeProfile,
-    row_schema::{PlaygroundScanDecodeProfile, PlaygroundScanDecodeProfileMode},
     test_util::{
         StoredPublishedIcebergTable, StoredSnapshotManifests, block_on,
         split_iceberg_columnar_batch,
@@ -114,6 +113,182 @@ struct PlaygroundTpccCpuProfileReport {
     row_limit: usize,
     scan: PlaygroundScanDecodeProfile,
     parquet: PlaygroundParquetEncodeProfile,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PlaygroundScanDecodeProfileMode {
+    Detailed,
+    OuterOnly,
+}
+
+impl Default for PlaygroundScanDecodeProfileMode {
+    fn default() -> Self {
+        Self::OuterOnly
+    }
+}
+
+impl PlaygroundScanDecodeProfileMode {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Detailed => "detailed",
+            Self::OuterOnly => "outer_only",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct PlaygroundScanDecodeProfile {
+    mode: PlaygroundScanDecodeProfileMode,
+    row_count: u64,
+    key_bytes: u64,
+    value_bytes: u64,
+    scanner_elapsed: Duration,
+    callback_elapsed: Duration,
+    keyspace_strip_elapsed: Duration,
+    record_key_check_elapsed: Duration,
+    row_value_cut_elapsed: Duration,
+    row_value_cut_setup_elapsed: Duration,
+    row_value_cut_call_elapsed: Duration,
+    common_handle_decode_elapsed: Duration,
+    int_handle_decode_elapsed: Duration,
+    column_materialize_elapsed: Duration,
+    row_cols_dict_get_elapsed: Duration,
+    column_value_decode_elapsed: Duration,
+    row_value_v2_conversion_sampled_elapsed: Duration,
+    row_value_v2_conversion_sampled_values: u64,
+    row_value_v2_conversion_values: u64,
+    row_value_datum_decode_sampled_elapsed: Duration,
+    row_value_datum_decode_sampled_values: u64,
+    row_value_datum_decode_values: u64,
+    common_handle_materialize_sampled_elapsed: Duration,
+    common_handle_materialize_sampled_values: u64,
+    common_handle_materialize_values: u64,
+    int_handle_materialize_sampled_elapsed: Duration,
+    int_handle_materialize_sampled_values: u64,
+    int_handle_materialize_values: u64,
+    column_direct_push_sampled_elapsed: Duration,
+    column_direct_push_sampled_values: u64,
+    column_direct_push_values: u64,
+    row_value_direct_push_sampled_elapsed: Duration,
+    row_value_direct_push_sampled_values: u64,
+    row_value_direct_push_values: u64,
+    handle_direct_push_sampled_elapsed: Duration,
+    handle_direct_push_sampled_values: u64,
+    handle_direct_push_values: u64,
+    column_append_elapsed: Duration,
+    column_append_shape_check_elapsed: Duration,
+    column_append_value_push_elapsed: Duration,
+}
+
+impl PlaygroundScanDecodeProfile {
+    fn scanner_outside_callback_elapsed(&self) -> Duration {
+        self.scanner_elapsed.saturating_sub(self.callback_elapsed)
+    }
+
+    fn column_materialize_overhead_elapsed(&self) -> Duration {
+        self.column_materialize_elapsed
+            .saturating_sub(self.column_value_decode_elapsed)
+    }
+
+    fn column_materialize_non_lookup_overhead_elapsed(&self) -> Duration {
+        self.column_materialize_overhead_elapsed()
+            .saturating_sub(self.row_cols_dict_get_elapsed)
+    }
+
+    fn row_value_v2_conversion_estimated_elapsed(&self) -> Duration {
+        scaled_profile_duration(
+            self.row_value_v2_conversion_sampled_elapsed,
+            self.row_value_v2_conversion_values,
+            self.row_value_v2_conversion_sampled_values,
+        )
+    }
+
+    fn row_value_datum_decode_estimated_elapsed(&self) -> Duration {
+        scaled_profile_duration(
+            self.row_value_datum_decode_sampled_elapsed,
+            self.row_value_datum_decode_values,
+            self.row_value_datum_decode_sampled_values,
+        )
+    }
+
+    fn column_value_decode_unattributed_elapsed(&self) -> Duration {
+        self.column_value_decode_elapsed
+            .saturating_sub(self.row_value_v2_conversion_estimated_elapsed())
+            .saturating_sub(self.row_value_datum_decode_estimated_elapsed())
+    }
+
+    fn common_handle_materialize_estimated_elapsed(&self) -> Duration {
+        scaled_profile_duration(
+            self.common_handle_materialize_sampled_elapsed,
+            self.common_handle_materialize_values,
+            self.common_handle_materialize_sampled_values,
+        )
+    }
+
+    fn int_handle_materialize_estimated_elapsed(&self) -> Duration {
+        scaled_profile_duration(
+            self.int_handle_materialize_sampled_elapsed,
+            self.int_handle_materialize_values,
+            self.int_handle_materialize_sampled_values,
+        )
+    }
+
+    fn handle_materialize_estimated_elapsed(&self) -> Duration {
+        self.common_handle_materialize_estimated_elapsed()
+            .saturating_add(self.int_handle_materialize_estimated_elapsed())
+    }
+
+    fn column_direct_push_estimated_elapsed(&self) -> Duration {
+        scaled_profile_duration(
+            self.column_direct_push_sampled_elapsed,
+            self.column_direct_push_values,
+            self.column_direct_push_sampled_values,
+        )
+    }
+
+    fn row_value_direct_push_estimated_elapsed(&self) -> Duration {
+        scaled_profile_duration(
+            self.row_value_direct_push_sampled_elapsed,
+            self.row_value_direct_push_values,
+            self.row_value_direct_push_sampled_values,
+        )
+    }
+
+    fn handle_direct_push_estimated_elapsed(&self) -> Duration {
+        scaled_profile_duration(
+            self.handle_direct_push_sampled_elapsed,
+            self.handle_direct_push_values,
+            self.handle_direct_push_sampled_values,
+        )
+    }
+
+    fn materialize_unattributed_after_direct_push_estimate_elapsed(&self) -> Duration {
+        self.column_materialize_non_lookup_overhead_elapsed()
+            .saturating_sub(self.column_direct_push_estimated_elapsed())
+    }
+
+    fn materialize_control_flow_estimated_elapsed(&self) -> Duration {
+        self.materialize_unattributed_after_direct_push_estimate_elapsed()
+            .saturating_sub(self.handle_materialize_estimated_elapsed())
+    }
+
+    fn records_inner_materialize_detail(&self) -> bool {
+        false
+    }
+
+    fn column_append_other_overhead_elapsed(&self) -> Duration {
+        self.column_append_elapsed
+            .saturating_sub(self.column_append_shape_check_elapsed)
+            .saturating_sub(self.column_append_value_push_elapsed)
+    }
+}
+
+fn scaled_profile_duration(elapsed: Duration, numerator: u64, denominator: u64) -> Duration {
+    if numerator == 0 || denominator == 0 {
+        return Duration::ZERO;
+    }
+    let nanos = elapsed.as_nanos().saturating_mul(numerator as u128) / denominator as u128;
+    Duration::from_nanos(nanos.min(u64::MAX as u128) as u64)
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -481,11 +656,8 @@ fn profile_playground_tpcc_table_sample(
 ) -> Result<PlaygroundTpccCpuProfileReport> {
     assert!(row_limit > 0, "profile row limit must be positive");
     let row_schema = ExportRowSchema::new(&table.table_info)?;
-    let mut columns = ExportColumns::from_schema_with_capacity(
-        &row_schema,
-        row_limit.min(crate::iceberg_files::data::INITIAL_DATA_FILE_ROW_LIMIT),
-    );
-    let mut row_decoder = row_schema.into_decoder();
+    let mut pairs =
+        Vec::with_capacity(row_limit.min(crate::iceberg_files::data::INITIAL_DATA_FILE_ROW_LIMIT));
     let range = TableRowKeyRange::new(ctx.keyspace_id(), table.table_info.id);
     let shard_count = ctx.shard_count(&range);
     let shard_ranges = ctx.shard_scan_ranges_with_metas(&range);
@@ -495,7 +667,6 @@ fn profile_playground_tpcc_table_sample(
         mode: profile_mode,
         ..Default::default()
     };
-    let mut decode_error = None;
     let scan_started = Instant::now();
     for (meta, shard_range) in shard_ranges {
         let scanner = io.open_shard_scanner(read_ts, meta)?;
@@ -503,29 +674,23 @@ fn profile_playground_tpcc_table_sample(
             shard_range.start(),
             shard_range.end(),
             |key, _, value| {
-                let result = columns.push_visible_key_value_for_playground_profile(
-                    &mut row_decoder,
-                    key,
-                    value,
-                    &mut scan,
-                );
-                if let Err(err) = result {
-                    decode_error = Some(err);
-                    return false;
-                }
+                let callback_started = Instant::now();
+                scan.row_count += 1;
+                scan.key_bytes += key.len() as u64;
+                scan.value_bytes += value.len() as u64;
+                pairs.push((key.to_vec(), value.to_vec()));
+                scan.callback_elapsed += callback_started.elapsed();
                 scan.row_count < row_limit as u64
             },
         ))
         .map_err(|e| ErrorKind::RawMessage(e.to_string()))?;
-        if decode_error.is_some() || scan.row_count >= row_limit as u64 {
+        if scan.row_count >= row_limit as u64 {
             break;
         }
     }
     scan.scanner_elapsed = scan_started.elapsed();
-    if let Some(err) = decode_error {
-        return Err(err);
-    }
 
+    let columns = row_schema.decode_visible_key_values(pairs)?;
     let batch = table
         .build_iceberg_table_batch(columns)?
         .into_fresh_field_ids()?;

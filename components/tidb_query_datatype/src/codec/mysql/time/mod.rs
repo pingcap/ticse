@@ -206,7 +206,7 @@ impl TryFrom<FieldTypeTp> for TimeType {
     type Error = crate::codec::Error;
     fn try_from(time_type: FieldTypeTp) -> Result<TimeType> {
         Ok(match time_type {
-            FieldTypeTp::Date => TimeType::Date,
+            FieldTypeTp::Date | FieldTypeTp::NewDate => TimeType::Date,
             FieldTypeTp::DateTime => TimeType::DateTime,
             FieldTypeTp::Timestamp => TimeType::Timestamp,
             // TODO: Remove the support of transfering `Unspecified` to `DateTime`

@@ -21,7 +21,6 @@ use crate::{
     ResolvedExportTable, Result, ResultContext,
     context::{PackedExportContext, PackedExportIo, PackedExportObjectWriter},
     export::TableRowKeyRange,
-    row_schema::ExportRowDecoder,
     snapshot_reader::PackedSnapshotScanner,
 };
 
@@ -71,6 +70,7 @@ fn build_iceberg_data_file_descriptor(
 /// Default row bound for one streamed Parquet data file in the packed publish
 /// path. It keeps real TPCC-sized shards from becoming single giant payloads.
 pub(crate) const INITIAL_DATA_FILE_ROW_LIMIT: usize = 500_000;
+const INITIAL_DATA_FILE_DECODE_BATCH_ROWS: usize = 8192;
 
 /// Maximum number of row chunks allowed to encode and write concurrently while
 /// the foreground publisher keeps scanning the next chunks.
@@ -340,10 +340,11 @@ fn scan_initial_shard_range(
 struct InitialShardScanStream<'a> {
     table: &'a ResolvedExportTable,
     schema_batch: &'a IcebergColumnBatch,
-    row_decoder: ExportRowDecoder,
+    row_schema: ExportRowSchema,
     shard_idx: usize,
     sender: &'a mpsc::Sender<Result<InitialScannedShardBatch>>,
     columns: ExportColumns,
+    pending_pairs: Vec<(Vec<u8>, Vec<u8>)>,
     row_count: usize,
     row_limit: usize,
     chunk_started: Instant,
@@ -365,8 +366,9 @@ impl<'a> InitialShardScanStream<'a> {
         Ok(Self {
             table,
             schema_batch,
-            row_decoder: row_schema.into_decoder(),
+            row_schema,
             columns,
+            pending_pairs: Vec::with_capacity(INITIAL_DATA_FILE_DECODE_BATCH_ROWS),
             shard_idx,
             sender,
             row_count: 0,
@@ -400,18 +402,13 @@ impl<'a> InitialShardScanStream<'a> {
     }
 
     fn push_visible_key_value(&mut self, key: &[u8], value: &[u8]) -> bool {
-        if let Err(err) =
-            self.columns
-                .push_visible_key_value_with_decoder(&mut self.row_decoder, key, value)
-        {
-            self.scan_error = Some(err);
-            return false;
-        }
-        self.row_count += 1;
-        if self.row_count < self.row_limit {
+        self.pending_pairs.push((key.to_vec(), value.to_vec()));
+        let remaining_rows = self.row_limit - self.row_count;
+        let decode_rows = remaining_rows.min(INITIAL_DATA_FILE_DECODE_BATCH_ROWS);
+        if self.pending_pairs.len() < decode_rows {
             return true;
         }
-        match self.flush(self.chunk_started.elapsed()) {
+        match self.drain_pending_pairs() {
             Ok(true) => true,
             Ok(false) => {
                 self.receiver_open = false;
@@ -424,7 +421,38 @@ impl<'a> InitialShardScanStream<'a> {
         }
     }
 
+    fn drain_pending_pairs(&mut self) -> Result<bool> {
+        if self.pending_pairs.is_empty() {
+            return Ok(true);
+        }
+        let pending_pairs = mem::replace(
+            &mut self.pending_pairs,
+            Vec::with_capacity(INITIAL_DATA_FILE_DECODE_BATCH_ROWS),
+        );
+        let pending_row_count = pending_pairs.len();
+        let decoded_rows = self
+            .columns
+            .append_visible_key_values(&self.row_schema, pending_pairs)?;
+        if decoded_rows != pending_row_count {
+            return Err(ErrorKind::RawMessage(
+                format_args!(
+                    "decoded {decoded_rows} row(s) from {pending_row_count} pending KV pair(s)"
+                )
+                .to_string(),
+            )
+            .into());
+        }
+        self.row_count += decoded_rows;
+        if self.row_count < self.row_limit {
+            return Ok(true);
+        }
+        self.flush(self.chunk_started.elapsed())
+    }
+
     fn finish(&mut self) -> Result<bool> {
+        if !self.drain_pending_pairs()? {
+            return Ok(false);
+        }
         if self.row_count == 0 {
             return Ok(true);
         }
@@ -434,7 +462,7 @@ impl<'a> InitialShardScanStream<'a> {
     fn flush(&mut self, scan_decode_elapsed: Duration) -> Result<bool> {
         let chunk_columns = mem::replace(
             &mut self.columns,
-            new_initial_data_file_columns(self.row_decoder.schema(), self.row_limit),
+            new_initial_data_file_columns(&self.row_schema, self.row_limit),
         );
         self.row_count = 0;
         let scanned = build_scanned_initial_data_batch_from_columns(

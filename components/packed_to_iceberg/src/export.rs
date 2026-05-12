@@ -1,19 +1,12 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
-#[cfg(test)]
-use std::time::Instant;
-
-use api_version::{ApiV2, KvFormat};
+use api_version::ApiV2;
 use iceberg::spec::NestedField as IcebergSpecNestedField;
 use schema::schema::{ColumnInfo, TableInfo};
 use tidb_query_datatype::codec::{Datum, table::encode_row_key_prefix};
 
-#[cfg(test)]
-use crate::row_schema::PlaygroundScanDecodeProfile;
 use crate::{
-    ErrorKind, Result, ResultContext,
-    row_schema::{ExportRowDecoder, ExportRowSchema},
-    type_codec::tidb_to_iceberg,
+    ErrorKind, Result, ResultContext, row_schema::ExportRowSchema, type_codec::tidb_to_iceberg,
 };
 
 /// A resolved export target with the concrete TiDB table metadata.
@@ -113,12 +106,7 @@ impl ResolvedExportTable {
         row_schema: ExportRowSchema,
         pairs: Vec<(Vec<u8>, Vec<u8>)>,
     ) -> Result<ExportColumns> {
-        let mut columns = ExportColumns::from_schema_with_capacity(&row_schema, pairs.len());
-        let mut row_decoder = row_schema.into_decoder();
-        for (key, value) in pairs {
-            columns.push_visible_key_value_with_decoder(&mut row_decoder, &key, &value)?;
-        }
-        Ok(columns)
+        row_schema.decode_visible_key_values(pairs)
     }
 }
 
@@ -146,40 +134,12 @@ impl ExportColumns {
         }
     }
 
-    pub(crate) fn push_visible_key_value_with_decoder(
+    pub(crate) fn append_visible_key_values(
         &mut self,
-        row_decoder: &mut ExportRowDecoder,
-        key: &[u8],
-        value: &[u8],
-    ) -> Result<()> {
-        let (_, inner_key) = ApiV2::strip_keyspace(key)
-            .with_context("failed to strip keyspace prefix from row key")?;
-        row_decoder.append_record_key_value_to_columns(inner_key, value, self)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn push_visible_key_value_for_playground_profile(
-        &mut self,
-        row_decoder: &mut ExportRowDecoder,
-        key: &[u8],
-        value: &[u8],
-        profile: &mut PlaygroundScanDecodeProfile,
-    ) -> Result<()> {
-        let callback_started = Instant::now();
-        profile.row_count += 1;
-        profile.key_bytes += key.len() as u64;
-        profile.value_bytes += value.len() as u64;
-
-        let strip_started = Instant::now();
-        let (_, inner_key) = ApiV2::strip_keyspace(key)
-            .with_context("failed to strip keyspace prefix from row key")?;
-        profile.keyspace_strip_elapsed += strip_started.elapsed();
-
-        row_decoder.append_record_key_value_to_columns_for_playground_profile(
-            inner_key, value, self, profile,
-        )?;
-        profile.callback_elapsed += callback_started.elapsed();
-        Ok(())
+        row_schema: &ExportRowSchema,
+        pairs: Vec<(Vec<u8>, Vec<u8>)>,
+    ) -> Result<usize> {
+        row_schema.append_visible_key_values_to_columns(pairs, self)
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -318,13 +278,13 @@ impl TableRowKeyRange {
 
 #[cfg(test)]
 mod tests {
-    use ::parquet::{
+    use chrono::NaiveDateTime;
+    use iceberg::spec::{PrimitiveType as IcebergSpecPrimitiveType, Type as IcebergSpecType};
+    use parquet::{
         basic::{LogicalType as ParquetLogicalType, TimeUnit as ParquetTimeUnit},
         file::reader::{FileReader, SerializedFileReader},
         record::RowAccessor,
     };
-    use chrono::NaiveDateTime;
-    use iceberg::spec::{PrimitiveType as IcebergSpecPrimitiveType, Type as IcebergSpecType};
     use tidb_query_datatype::{FieldTypeFlag, FieldTypeTp, codec::Datum, expr::EvalContext};
 
     use super::*;
