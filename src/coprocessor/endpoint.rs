@@ -71,7 +71,7 @@ use tikv_kv::{ExtraRegionOverride, SnapshotExt};
 use tikv_util::{
     codec::bytes::encode_bytes,
     deadline::set_deadline_exceeded_busy_error,
-    memory::{MemoryQuota, OwnedAllocated},
+    memory::{HeapSize, MemoryQuota, OwnedAllocated},
     quota_limiter::{CpuObserveFuture, QuotaLimiter},
     store::find_peer,
     sys::SysQuota,
@@ -1291,6 +1291,18 @@ impl<E: Engine> Endpoint<E> {
             .resource_tag_factory
             .new_tag_with_key_ranges(&req_ctx.context, key_ranges);
         let mut allocated_bytes = resource_tag.approximate_heap_size();
+        // Charge two extra `ranges` copies the NextGen remote dispatch path
+        // keeps alive for the full request lifetime:
+        //   - `cop_req.ranges`, the wire payload built by `build_remote_dag_request`.
+        //   - `RemoteDagDispatcher.ranges`, the `(Bytes, Bytes)` pairs the dispatcher
+        //     holds until the request finishes.
+        // Together with `tracker.approximate_mem_size()` below (which counts
+        // `req_ctx.ranges` via `HeapSize`) and `resource_tag.approximate_heap_size()`
+        // above (which counts `TagInfos.key_ranges`), the estimate matches the
+        // steady-state 4x ranges_bytes peak. Pure-local requests are
+        // over-charged by ~2x ranges_bytes, which only makes the gate trip
+        // slightly earlier.
+        allocated_bytes += 2 * req_ctx.ranges.approximate_heap_size();
         // box the tracker so that moving it is cheap.
         let tracker = Box::new(Tracker::new(req_ctx, r.req_tag, self.slow_log_threshold));
         allocated_bytes += tracker.approximate_mem_size();
@@ -1654,6 +1666,10 @@ impl<E: Engine> Endpoint<E> {
             .resource_tag_factory
             .new_tag_with_key_ranges(&req_ctx.context, key_ranges);
         let mut allocated_bytes = resource_tag.approximate_heap_size();
+        // See `handle_unary_request` for the rationale. The stream path uses
+        // the same admission accounting so the quota stays honest under
+        // bursts of streaming coprocessor traffic.
+        allocated_bytes += 2 * req_ctx.ranges.approximate_heap_size();
         let task_id = req_ctx.build_task_id();
         let tracker = Box::new(Tracker::new(req_ctx, r.req_tag, self.slow_log_threshold));
         allocated_bytes += tracker.approximate_mem_size();
