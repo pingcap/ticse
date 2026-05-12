@@ -1,4 +1,5 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2026 PingCAP, Inc.
 
 fn main() {
     println!("cargo:rerun-if-changed=src/changeset.proto");
