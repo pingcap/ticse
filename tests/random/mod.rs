@@ -1,4 +1,5 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2022 PingCAP, Inc.
 
 mod sql_util;
 mod test_all;
@@ -772,6 +773,12 @@ pub(crate) fn new_security_config() -> SecurityConfig {
     conf.master_key.vendor = "test".to_string();
     conf.master_key.key_id = "random".to_string();
     conf
+}
+
+pub(crate) fn apply_serverless_tikv_config(conf: &mut TikvConfig) {
+    conf.cdc.enable = false;
+    conf.kvengine.gc_lock_extra_cf = true;
+    conf.raft_store.enable_kv_engine_meta_diff = true;
 }
 
 // Switch acquired from env variable, `0` for false, `>0` for true.

@@ -1,3 +1,5 @@
+// Copyright 2026 PingCAP, Inc.
+
 use kvproto::kvrpcpb::Context;
 use pd_client::PdClient;
 use test_cloud_server::{ServerCluster, alloc_node_id_vec};
