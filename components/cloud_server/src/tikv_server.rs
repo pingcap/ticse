@@ -871,6 +871,7 @@ impl TikvServer {
                 let (pool, runtime) = tikv::storage::txn::sched_pool::SchedPool::new_tokio(
                     engines.engine.clone(),
                     self.config.storage.scheduler_worker_pool_size,
+                    flow_reporter_for_scheduler,
                     self.pd_client.feature_gate().clone(),
                     "sched-tokio-pool",
                 );
