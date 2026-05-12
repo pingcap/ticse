@@ -44,6 +44,29 @@ pub enum ThrottleError {
     RequestTimeout,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BurstDenyReason {
+    BurstDisabled,
+    KeyspaceBurstDisabled,
+    GlobalRatioExceeded,
+    GlobalBucketEmpty,
+    BurstBudgetExhausted,
+    IntervalLimitExceeded,
+}
+
+impl BurstDenyReason {
+    fn as_str(self) -> &'static str {
+        match self {
+            BurstDenyReason::BurstDisabled => "burst_disabled",
+            BurstDenyReason::KeyspaceBurstDisabled => "keyspace_burst_disabled",
+            BurstDenyReason::GlobalRatioExceeded => "global_ratio_exceeded",
+            BurstDenyReason::GlobalBucketEmpty => "global_bucket_empty",
+            BurstDenyReason::BurstBudgetExhausted => "burst_budget_exhausted",
+            BurstDenyReason::IntervalLimitExceeded => "interval_limit_exceeded",
+        }
+    }
+}
+
 fn clamp_gauge_value(value: u64) -> i64 {
     if value > i64::MAX as u64 {
         i64::MAX
@@ -1730,20 +1753,20 @@ impl CpuThrottleManager {
             .unwrap_or(true)
     }
 
-    /// Check if burst is allowed for a keyspace
+    /// Check if burst is allowed for a keyspace.
     ///
     /// # Arguments
     /// * `keyspace_id` - Keyspace ID
     ///
     /// # Returns
-    /// `true` if burst is allowed, `false` otherwise
-    fn can_burst(&self, keyspace_id: u32) -> bool {
+    /// `Ok(())` if burst is allowed, otherwise the condition that denied it.
+    fn check_burst_allowed(&self, keyspace_id: u32) -> Result<(), BurstDenyReason> {
         if !self.burst_enabled.load(Ordering::Acquire) {
-            return false;
+            return Err(BurstDenyReason::BurstDisabled);
         }
 
         if !self.is_keyspace_burst_allowed(keyspace_id) {
-            return false;
+            return Err(BurstDenyReason::KeyspaceBurstDisabled);
         }
 
         let monitor = self.cpu_usage_monitor.read().unwrap();
@@ -1754,7 +1777,15 @@ impl CpuThrottleManager {
         // Burst conditions:
         // 1. Global CPU usage < burst_threshold (default 90%)
         // 2. Global bucket has available tokens
-        global_ratio < burst_threshold && self.global_bucket.available() > 0
+        if global_ratio.partial_cmp(&burst_threshold) != Some(std::cmp::Ordering::Less) {
+            return Err(BurstDenyReason::GlobalRatioExceeded);
+        }
+
+        if self.global_bucket.available() == 0 {
+            return Err(BurstDenyReason::GlobalBucketEmpty);
+        }
+
+        Ok(())
     }
 
     fn try_allocate_global_only(
@@ -1969,7 +2000,14 @@ impl CpuThrottleManager {
 
             // Keyspace exhausted, check if burst is allowed
             let mut burst_budget_window = None;
-            let mut burst_allowed = self.can_burst(keyspace_id);
+            let mut burst_denied_reason = None;
+            let mut burst_allowed = match self.check_burst_allowed(keyspace_id) {
+                Ok(()) => true,
+                Err(reason) => {
+                    burst_denied_reason = Some(reason);
+                    false
+                }
+            };
             if burst_allowed {
                 match reserve_burst_budget(
                     &self.burst_usage_tracker,
@@ -1978,7 +2016,10 @@ impl CpuThrottleManager {
                     estimated_cpu_us,
                 ) {
                     Ok(window_id) => burst_budget_window = window_id,
-                    Err(()) => burst_allowed = false,
+                    Err(()) => {
+                        burst_denied_reason = Some(BurstDenyReason::BurstBudgetExhausted);
+                        burst_allowed = false;
+                    }
                 }
             }
 
@@ -1995,6 +2036,7 @@ impl CpuThrottleManager {
                             self.burst_usage_tracker
                                 .release_global(window_id, estimated_cpu_us);
                         }
+                        burst_denied_reason = Some(BurstDenyReason::IntervalLimitExceeded);
                         burst_allowed = false;
                     }
                 }
@@ -2201,6 +2243,7 @@ impl CpuThrottleManager {
                         "global_available" => self.global_bucket.available(),
                         "global_capacity" => self.global_bucket.capacity(),
                         "global_ratio" => self.cpu_usage_monitor.read().unwrap().global_usage_ratio,
+                        "burst_denied_reason" => burst_denied_reason.map_or("unknown", BurstDenyReason::as_str),
                     );
                 }
                 Err(ThrottleError::KeyspaceCpuExhaustedNoBurst)

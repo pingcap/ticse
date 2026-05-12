@@ -391,6 +391,7 @@ impl CloudReader {
         if lock_iter.set_range(lower_bound, upper_bound) {
             self.statistics.lock.seek += 1;
         }
+        self.statistics.lock.seek_tombstone += lock_iter.take_skipped_tombstones();
         let mut is_remain = false;
         while lock_iter.valid() {
             let key = Key::from_raw(lock_iter.key());
@@ -414,6 +415,7 @@ impl CloudReader {
                 }
             }
             lock_iter.next();
+            self.statistics.lock.next_tombstone += lock_iter.take_skipped_tombstones();
         }
         self.statistics.total_size += lock_iter.take_iter_stats().total_size;
         Ok((locks, is_remain))
