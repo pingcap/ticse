@@ -61,7 +61,6 @@ use crate::{
     manifest::{Manifest, PeerFile},
     metrics::{RFENGINE_BACKUP_COUNTER, RFENGINE_BACKUP_DURATION_HISTOGRAM},
     write_batch::PeerBatch,
-    writer::WalWriteLatencySamplePolicy,
     *,
 };
 
