@@ -4,7 +4,7 @@ use std::{
     collections::VecDeque,
     sync::{
         Mutex,
-        atomic::{AtomicU64, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
     },
     time::Duration,
 };
@@ -24,6 +24,7 @@ struct WalWriteLatencySample {
 }
 
 static WAL_LATENCY_SAMPLE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+static WAL_LATENCY_SAMPLE_RECORDING_ENABLED: AtomicBool = AtomicBool::new(true);
 
 lazy_static! {
     static ref WAL_LATENCY_SAMPLES: Mutex<VecDeque<WalWriteLatencySample>> =
@@ -197,6 +198,9 @@ lazy_static! {
 /// double-write, and CLI writers must not feed this stream so admission
 /// pressure stays meaningful.
 pub fn record_wal_write_latency_sample(write_duration: Duration, written_bytes: usize) {
+    if !WAL_LATENCY_SAMPLE_RECORDING_ENABLED.load(Relaxed) {
+        return;
+    }
     if written_bytes == 0 {
         return;
     }
@@ -204,19 +208,44 @@ pub fn record_wal_write_latency_sample(write_duration: Duration, written_bytes: 
     if duration_secs <= 0.0 || !duration_secs.is_finite() {
         return;
     }
+    let latency_64k_secs = duration_secs * WAL_LATENCY_NORMALIZED_BYTES / written_bytes as f64;
+    let mut samples = WAL_LATENCY_SAMPLES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    // The monitor may be disabled after the fast-path check but before this
+    // producer reaches the ring. Re-check while holding the ring mutex so
+    // disable + clear cannot be followed by a stale push.
+    if !WAL_LATENCY_SAMPLE_RECORDING_ENABLED.load(Relaxed) {
+        return;
+    }
     let sequence = WAL_LATENCY_SAMPLE_SEQUENCE.fetch_add(1, Relaxed) + 1;
     let sample = WalWriteLatencySample {
         sequence,
         written_bytes: written_bytes as u64,
-        latency_64k_secs: duration_secs * WAL_LATENCY_NORMALIZED_BYTES / written_bytes as f64,
+        latency_64k_secs,
     };
-    let mut samples = WAL_LATENCY_SAMPLES
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
     samples.push_back(sample);
     while samples.len() > MAX_WAL_LATENCY_SAMPLES {
         samples.pop_front();
     }
+}
+
+pub fn set_wal_write_latency_sample_recording_enabled(enabled: bool) {
+    WAL_LATENCY_SAMPLE_RECORDING_ENABLED.store(enabled, Relaxed);
+    if !enabled {
+        // Drop queued samples at the same producer boundary controlled by the
+        // mutex. StorageWritePressureSource advances its local consumer
+        // sequence when it disables the monitor, so re-enable observes only
+        // fresh foreground WAL samples.
+        WAL_LATENCY_SAMPLES
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+    }
+}
+
+pub fn wal_write_latency_sample_sequence() -> u64 {
+    WAL_LATENCY_SAMPLE_SEQUENCE.load(Relaxed)
 }
 
 /// Returns `(latest_sequence, latency_64k_samples)` recorded since
@@ -300,6 +329,22 @@ mod tests {
         let latency_samples = collect_wal_write_latency_64k_samples_since(&samples, 0, 16 * 1024);
 
         assert_eq!(latency_samples, vec![1.0, 3.0]);
+    }
+
+    #[test]
+    fn wal_write_latency_recording_can_be_disabled() {
+        let baseline = WAL_LATENCY_SAMPLE_SEQUENCE.load(Relaxed);
+        set_wal_write_latency_sample_recording_enabled(false);
+        record_wal_write_latency_sample(Duration::from_millis(1), 64 * 1024);
+        assert_eq!(WAL_LATENCY_SAMPLE_SEQUENCE.load(Relaxed), baseline);
+
+        set_wal_write_latency_sample_recording_enabled(true);
+        record_wal_write_latency_sample(Duration::from_millis(1), 64 * 1024);
+        assert_eq!(WAL_LATENCY_SAMPLE_SEQUENCE.load(Relaxed), baseline + 1);
+
+        let (latest_sequence, samples) = wal_write_latency_64k_samples_since(baseline, 16 * 1024);
+        assert_eq!(latest_sequence, baseline + 1);
+        assert_eq!(samples.len(), 1);
     }
 }
 

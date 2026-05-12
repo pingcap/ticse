@@ -378,6 +378,7 @@ impl EventHub {
     pub(crate) fn set_write_pressure_runtime(&self, pressure_source: Arc<dyn WritePressureSource>) {
         let mut data = self.data.write().unwrap();
         let config = data.config.to_write_admission_config();
+        pressure_source.update_recording_enabled(config.pressure_monitor_enabled);
         data.write_pressure = Some(WritePressureRuntime::new(&config, pressure_source));
     }
 
@@ -461,7 +462,16 @@ impl EventHub {
             config.severity_threshold_exhausted = new_config.severity_threshold_exhausted;
             data.usage.severity_threshold.exhausted = config.severity_threshold_exhausted;
         }
+        let old_pressure_monitor_enabled = config.write_admission.pressure_monitor_enabled;
         config.write_admission = new_config.write_admission.clone();
+        let new_pressure_monitor_enabled = config.write_admission.pressure_monitor_enabled;
+        if old_pressure_monitor_enabled != new_pressure_monitor_enabled {
+            if let Some(runtime) = data.write_pressure.as_ref() {
+                runtime
+                    .pressure_source
+                    .update_recording_enabled(new_pressure_monitor_enabled);
+            }
+        }
         data.config = config;
     }
 
@@ -547,7 +557,7 @@ impl ResourceHub for EventHub {
 mod tests {
     use std::{
         sync::{
-            Arc,
+            Arc, Mutex,
             atomic::{AtomicUsize, Ordering},
         },
         time::{Duration, Instant},
@@ -572,6 +582,23 @@ mod tests {
             pressure_source,
         ));
         data
+    }
+
+    struct RecordingStatePressureSource {
+        states: Arc<Mutex<Vec<bool>>>,
+    }
+
+    impl WritePressureSource for RecordingStatePressureSource {
+        fn sample(&self, _config: &crate::WriteAdmissionConfig) -> PressureSignals {
+            PressureSignals::unavailable()
+        }
+
+        fn update_recording_enabled(&self, enabled: bool) {
+            self.states
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(enabled);
+        }
     }
 
     #[test]
@@ -618,6 +645,46 @@ mod tests {
         let runtime = data.write_pressure.as_ref().unwrap();
         assert_eq!(runtime.monitor.smoothed_pressure(), 0.0);
         assert!(!runtime.monitor.has_available_signal());
+    }
+
+    #[test]
+    fn write_pressure_runtime_updates_producer_recording_gate() {
+        let mut config = Config::default();
+        config.write_admission.pressure_monitor_enabled = false;
+        let usage = ResourceUsage::new(config.clone());
+        let event_hub = EventHub::new(config.clone(), usage);
+        let states = Arc::new(Mutex::new(Vec::new()));
+        event_hub.set_write_pressure_runtime(Arc::new(RecordingStatePressureSource {
+            states: Arc::clone(&states),
+        }));
+
+        assert_eq!(
+            *states
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            vec![false]
+        );
+
+        let mut data = event_hub.data.write().unwrap();
+        let mut new_config = config.clone();
+        new_config.write_admission.pressure_monitor_enabled = true;
+        event_hub.update_config(&new_config, &mut data);
+        assert_eq!(
+            *states
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            vec![false, true]
+        );
+
+        let mut disabled_config = new_config;
+        disabled_config.write_admission.pressure_monitor_enabled = false;
+        event_hub.update_config(&disabled_config, &mut data);
+        assert_eq!(
+            *states
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            vec![false, true, false]
+        );
     }
 
     #[test]

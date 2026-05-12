@@ -297,6 +297,22 @@ impl WritePressureSource for StorageWritePressureSource {
             memtable_pressure,
         )
     }
+
+    fn update_recording_enabled(&self, enabled: bool) {
+        rfengine::set_wal_write_latency_sample_recording_enabled(enabled);
+        if !enabled {
+            let mut state = self
+                .wal_latency_state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            // The rfengine-side gate has already stopped and cleared the
+            // producer ring. Advance the consumer watermark to the current
+            // sequence so re-enabling the monitor starts from fresh samples
+            // instead of rebuilding pressure from stale pending data.
+            state.last_sequence = rfengine::wal_write_latency_sample_sequence();
+            state.pending_samples.clear();
+        }
+    }
 }
 
 #[derive(Default)]
