@@ -189,6 +189,13 @@ lazy_static! {
     ).unwrap();
 }
 
+/// Append one normalized WAL write latency sample for pressure monitoring.
+///
+/// Only the request-critical **foreground sync** WAL path should call this
+/// (see [`WalWriteLatencySamplePolicy`](crate::writer::WalWriteLatencySamplePolicy)
+/// on [`WalWriter`](crate::writer::WalWriter)). Async WAL, secondary
+/// double-write, and CLI writers must not feed this stream so admission
+/// pressure stays meaningful.
 pub fn record_wal_write_latency_sample(write_duration: Duration, written_bytes: usize) {
     if written_bytes == 0 {
         return;
@@ -212,6 +219,11 @@ pub fn record_wal_write_latency_sample(write_duration: Duration, written_bytes: 
     }
 }
 
+/// Returns `(latest_sequence, latency_64k_samples)` recorded since
+/// `last_sequence`.
+///
+/// Samples originate only from WAL flushes that opted into
+/// [`record_wal_write_latency_sample`](record_wal_write_latency_sample).
 pub fn wal_write_latency_64k_samples_since(
     last_sequence: u64,
     min_written_bytes: u64,

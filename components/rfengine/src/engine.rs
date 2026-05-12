@@ -50,6 +50,7 @@ use crate::{
     peers::RaftPeers,
     service_worker::{ServiceTask, ServiceWorker, WalProgress},
     write_batch::{PeerBatch, WriteBatch},
+    writer::WalWriteLatencySamplePolicy,
     *,
 };
 
@@ -225,7 +226,18 @@ impl RfEngineCore {
         } else {
             WriterType::Sync
         };
-        let writer = WalWriter::new(wal_dir, cfg, compacted_epoch.clone(), writer_type);
+        let wal_latency_sample_policy = if writer_type == WriterType::CliMode {
+            WalWriteLatencySamplePolicy::Skip
+        } else {
+            WalWriteLatencySamplePolicy::Record
+        };
+        let writer = WalWriter::new(
+            wal_dir,
+            cfg,
+            compacted_epoch.clone(),
+            writer_type,
+            wal_latency_sample_policy,
+        );
         let writer_ext = if cfg.wal_secondary_dir.is_empty() {
             WalWriterExt::SingleWriter(writer)
         } else {
@@ -235,6 +247,7 @@ impl RfEngineCore {
                 cfg,
                 compacted_epoch.clone(),
                 writer_type,
+                WalWriteLatencySamplePolicy::Skip,
             );
             WalWriterExt::DoubleWriter(DoubleWriter::new(
                 writer,
@@ -277,8 +290,13 @@ impl RfEngineCore {
             let async_wal_writer = if let Some((async_epoch_id, async_offset)) = async_epoch_offset
             {
                 debug_assert!(en.is_async_wal_enabled());
-                let mut async_wal_writer =
-                    WalWriter::new(dir, cfg, compacted_epoch.clone(), WriterType::Async);
+                let mut async_wal_writer = WalWriter::new(
+                    dir,
+                    cfg,
+                    compacted_epoch.clone(),
+                    WriterType::Async,
+                    WalWriteLatencySamplePolicy::Skip,
+                );
                 async_wal_writer.open_file(async_epoch_id, async_offset)?;
                 Some(async_wal_writer)
             } else {
