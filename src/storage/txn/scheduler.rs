@@ -28,8 +28,8 @@ use std::{
     marker::PhantomData,
     mem,
     sync::{
-        Arc,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        Arc,
     },
     time::Duration,
 };
@@ -38,7 +38,7 @@ use collections::HashMap;
 use concurrency_manager::{ConcurrencyManager, KeyHandleGuard, TrackedBackupTs};
 use crossbeam::utils::CachePadded;
 use engine_traits::{CF_DEFAULT, CF_LOCK, CF_WRITE};
-use futures::{StreamExt, compat::Future01CompatExt};
+use futures::{compat::Future01CompatExt, StreamExt};
 use kvproto::{
     deadlock::WaitForEntry,
     kvrpcpb::{self, CommandPri, Context, DiskFullOpt, ExtraOp},
@@ -48,28 +48,29 @@ use papaya::HashMap as PapayaHashMap;
 use parking_lot::{Mutex, MutexGuard, RwLockWriteGuard};
 use pd_client::{Feature, FeatureGate};
 use raftstore::{
-    RegionInfoAccessor,
     coprocessor::RegionInfoProvider,
     store::{FlowStatsReporter, TxnExt},
+    RegionInfoAccessor,
 };
 use resource_metering::{
-    FutureExt, ResourceTagFactory, record_logical_read_bytes, record_logical_write_bytes,
-    record_network_in_bytes,
+    record_logical_read_bytes, record_logical_write_bytes, record_network_in_bytes, FutureExt,
+    ResourceTagFactory,
 };
-use smallvec::{SmallVec, smallvec};
+use smallvec::{smallvec, SmallVec};
 use tikv_kv::{Modify, Snapshot, SnapshotExt, WriteData, WriteEvent};
 use tikv_util::{
     deadline::Deadline,
     quota_limiter::QuotaLimiter,
     sys::thread::ThreadBuildWrapper,
-    time::{Instant, duration_to_sec},
+    time::{duration_to_sec, Instant},
     timer::GLOBAL_TIMER_HANDLE,
     txn_debug,
 };
+use tokio::sync::mpsc;
 use trace_event::types::TraceContext;
 use tracker::{
-    GLOBAL_TRACKERS, TrackedFuture, TrackerToken, get_tls_trace_ctx, get_tls_tracker_token,
-    set_tls_trace_ctx, set_tls_tracker_token,
+    get_tls_trace_ctx, get_tls_tracker_token, set_tls_trace_ctx, set_tls_tracker_token, TrackedFuture,
+    TrackerToken, GLOBAL_TRACKERS,
 };
 use txn_types::{Key, LockInfoExt, TimeStamp};
 
@@ -78,35 +79,36 @@ use crate::{
     read_pool::{ReadPoolError, ReadPoolHandle},
     server::lock_manager::waiter_manager,
     storage::{
-        DynamicConfigs, Error as StorageError, ErrorInner as StorageErrorInner,
-        PessimisticLockKeyResult, PessimisticLockResults,
-        config::Config,
-        errors::SharedError,
-        get_priority_tag,
+        config::Config, errors::SharedError, get_priority_tag,
         kv::{
-            self, Engine, Result as EngineResult, SnapContext, Statistics, destroy_tls_engine,
-            set_tls_engine, with_tls_engine,
-        },
-        lock_manager::{
-            self, DiagnosticContext, LockManager, LockWaitToken,
-            lock_wait_context::{LockWaitContext, PessimisticLockKeyCallback},
-            lock_waiting_queue::{DelayedNotifyAllFuture, LockWaitEntry, LockWaitQueues},
+            self, destroy_tls_engine, set_tls_engine, with_tls_engine, Engine, Result as EngineResult,
+            SnapContext, Statistics,
+        }, lock_manager::{
+            self, lock_wait_context::{LockWaitContext, PessimisticLockKeyCallback}, lock_waiting_queue::{DelayedNotifyAllFuture, LockWaitEntry, LockWaitQueues}, DiagnosticContext,
+            LockManager,
+            LockWaitToken,
         },
         metrics::*,
         mvcc::{Error as MvccError, ErrorInner as MvccErrorInner, ReleasedLock},
         txn::{
-            Error, ProcessResult,
-            commands::{
-                self, Command, ReleasedLocks, ResponsePolicy, WriteContext, WriteResult,
-                WriteResultLockInfo, txn_file, txn_file::TxnFileCommand,
+            async_batch_resolve_lock::{AsyncResolveLockTask, BatchAsyncResolveWorker}, commands::{
+                self, txn_file, txn_file::TxnFileCommand, Command, ReleasedLocks, ResponsePolicy,
+                WriteContext, WriteResult, WriteResultLockInfo,
             },
             flow_controller::{FlowControlHelper, FlowController},
             latch::Lock,
             region_latch::{GlobalLatches, WakeupTask},
-            sched_pool::{SchedPool, tls_collect_query, tls_collect_scan_details},
+            sched_pool::{tls_collect_query, tls_collect_scan_details, SchedPool},
             txn_status_cache::TxnStatusCache,
+            Error,
+            ProcessResult,
         },
         types::StorageCallback,
+        DynamicConfigs,
+        Error as StorageError,
+        ErrorInner as StorageErrorInner,
+        PessimisticLockKeyResult,
+        PessimisticLockResults,
     },
 };
 
@@ -380,6 +382,8 @@ struct SchedulerInner<L: LockManager> {
     region_info_accessor: Option<RegionInfoAccessor>,
 
     txn_status_cache: TxnStatusCache,
+
+    async_resolve_lock_task_tx: mpsc::Sender<AsyncResolveLockTask>,
 }
 
 #[inline]
@@ -655,7 +659,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         let sched_pending_write_threshold = config.scheduler_pending_write_threshold.0 as usize;
         let sched_pending_write_threshold_per_keyspace =
             per_keyspace_pending_write_threshold(sched_pending_write_threshold);
-
+        let (bath_resolve_worker, async_resolve_lock_task_tx) = BatchAsyncResolveWorker::new();
         let inner = Arc::new(SchedulerInner {
             task_slots,
             latches: GlobalLatches::new(config.scheduler_concurrency),
@@ -682,16 +686,19 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             feature_gate,
             region_info_accessor,
             txn_status_cache: TxnStatusCache::new(config.txn_status_cache_capacity),
+            async_resolve_lock_task_tx,
         });
 
         slow_log!(
             t.saturating_elapsed(),
             "initialized the transaction scheduler"
         );
-        Scheduler {
+        let scheduler = Scheduler {
             inner,
             _engine: PhantomData,
-        }
+        };
+        scheduler.spawn_async_batch_resolve_loop(bath_resolve_worker);
+        scheduler
     }
 
     pub fn dump_wait_for_entries(
@@ -2396,6 +2403,32 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         callback.execute(ProcessResult::Failed { err });
     }
 
+    fn spawn_async_batch_resolve_loop(&self, worker: BatchAsyncResolveWorker) {
+        let inner = Arc::downgrade(&self.inner);
+        self.inner.spawn_background(async move {
+            worker
+                .loop_with_scheduler(move |batch, cb| {
+                    let Some(inner) = inner.upgrade() else {
+                        cb(Err(StorageErrorInner::Closed.into()));
+                        return;
+                    };
+                    let scheduler = Scheduler::<E, L> {
+                        inner,
+                        _engine: PhantomData,
+                    };
+                    scheduler.schedule_command(
+                        None,
+                        batch.into_command().into(),
+                        SchedulerTaskCallback::NormalRequestCallback(StorageCallback::Boolean(
+                            Box::new(move |result| cb(result)),
+                        )),
+                        None,
+                    );
+                })
+                .await;
+        });
+    }
+
     #[cfg(test)]
     pub fn get_txn_status_cache(&self) -> &TxnStatusCache {
         &self.inner.txn_status_cache
@@ -2428,12 +2461,12 @@ mod tests {
         config::UnifiedReadPoolConfig,
         read_pool::build_tokio_pool,
         storage::{
-            RocksEngine, TestEngineBuilder, TxnStatus,
-            kv::{Error as KvError, ErrorInner as KvErrorInner},
-            lock_manager::{MockLockManager, WaitTimeout},
-            mvcc::{self, Mutation},
+            kv::{Error as KvError, ErrorInner as KvErrorInner}, lock_manager::{MockLockManager, WaitTimeout}, mvcc::{self, Mutation},
             test_util::latest_feature_gate,
             txn::{commands, commands::TypedCommand, flow_controller::FlowController, latch::*},
+            RocksEngine,
+            TestEngineBuilder,
+            TxnStatus,
         },
     };
 
