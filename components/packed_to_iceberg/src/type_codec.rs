@@ -1,13 +1,19 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
-use iceberg::spec::{
-    NestedField as IcebergSpecNestedField, PrimitiveType as IcebergSpecPrimitiveType,
-    Type as IcebergSpecType,
+use std::sync::Arc;
+
+use iceberg::{
+    arrow::schema_to_arrow_schema,
+    spec::{
+        NestedField as IcebergSpecNestedField, PrimitiveType as IcebergSpecPrimitiveType,
+        Schema as IcebergSpecSchema, Type as IcebergSpecType,
+    },
 };
+use parquet::{arrow::arrow_to_parquet_schema, schema::types::Type as ParquetSchemaType};
 use schema::schema::ColumnInfo;
 use tidb_query_datatype::{FieldTypeFlag, FieldTypeTp};
 
-use crate::{ErrorKind, ParquetPhysicalType, Result};
+use crate::{ErrorKind, ParquetPhysicalType, ParquetTypeConversionError, Result, ResultContext};
 
 /// TiDB column metadata to Iceberg column type mapping.
 pub(crate) mod tidb_to_iceberg {
@@ -119,9 +125,38 @@ pub(crate) mod tidb_to_iceberg {
     }
 }
 
-/// Iceberg primitive type to Parquet physical writer mapping.
+/// Iceberg schema and primitive type to Parquet encoding mapping.
 pub(crate) mod iceberg_to_parquet {
     use super::*;
+
+    /// Convert an Iceberg schema into the Parquet schema used by this crate.
+    pub(crate) fn parquet_schema(
+        iceberg_schema: &IcebergSpecSchema,
+    ) -> Result<Arc<ParquetSchemaType>> {
+        let arrow_schema = schema_to_arrow_schema(iceberg_schema)
+            .with_context("failed to convert Iceberg schema to Arrow schema")?;
+        let parquet_schema = arrow_to_parquet_schema(&arrow_schema)
+            .with_context("failed to convert Arrow schema to Parquet schema")?;
+        ParquetSchemaType::group_type_builder("schema")
+            .with_fields(parquet_schema.root_schema().get_fields().to_vec())
+            .build()
+            .map(Arc::new)
+            .with_context("failed to build Parquet schema root")
+    }
+
+    /// Return the primitive Iceberg type carried by a supported Iceberg field.
+    pub(crate) fn primitive_type(
+        field: &IcebergSpecNestedField,
+    ) -> Result<&IcebergSpecPrimitiveType> {
+        match field.field_type.as_ref() {
+            IcebergSpecType::Primitive(primitive) => Ok(primitive),
+            other => Err(ParquetTypeConversionError::NonPrimitiveIcebergField {
+                field_name: field.name.clone(),
+                field_type: other.clone(),
+            }
+            .into()),
+        }
+    }
 
     /// Return the Parquet physical type used to encode an Iceberg primitive.
     pub(crate) fn physical_type(

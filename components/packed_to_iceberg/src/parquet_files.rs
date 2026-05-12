@@ -6,15 +6,8 @@ use std::{io::Cursor, sync::Arc};
 
 use bytes::Bytes;
 use chrono::NaiveDate;
-use iceberg::{
-    arrow::schema_to_arrow_schema,
-    spec::{
-        NestedField as IcebergSpecNestedField, PrimitiveType as IcebergSpecPrimitiveType,
-        Schema as IcebergSpecSchema, Type as IcebergSpecType,
-    },
-};
+use iceberg::spec::PrimitiveType as IcebergSpecPrimitiveType;
 use parquet::{
-    arrow::arrow_to_parquet_schema,
     basic::Compression as ParquetCompression,
     data_type::{
         BoolType, ByteArray, ByteArrayType, DataType as ParquetDataType, DoubleType, FloatType,
@@ -238,17 +231,6 @@ impl IcebergColumnBatch {
     }
 }
 
-fn field_primitive_type(field: &IcebergSpecNestedField) -> Result<&IcebergSpecPrimitiveType> {
-    match field.field_type.as_ref() {
-        IcebergSpecType::Primitive(primitive) => Ok(primitive),
-        other => Err(ParquetTypeConversionError::NonPrimitiveIcebergField {
-            field_name: field.name.clone(),
-            field_type: other.clone(),
-        }
-        .into()),
-    }
-}
-
 fn unsupported_iceberg_primitive(
     column: &IcebergColumn,
     iceberg_type: &IcebergSpecPrimitiveType,
@@ -374,25 +356,7 @@ trait ParquetBatchSchemaExt {
 
 impl ParquetBatchSchemaExt for IcebergColumnBatch {
     fn parquet_schema(&self) -> Result<Arc<ParquetSchemaType>> {
-        self.to_iceberg_schema()?.parquet_schema()
-    }
-}
-
-trait ParquetSchemaExt {
-    fn parquet_schema(&self) -> Result<Arc<ParquetSchemaType>>;
-}
-
-impl ParquetSchemaExt for IcebergSpecSchema {
-    fn parquet_schema(&self) -> Result<Arc<ParquetSchemaType>> {
-        let arrow_schema = schema_to_arrow_schema(self)
-            .with_context("failed to convert Iceberg schema to Arrow schema")?;
-        let parquet_schema = arrow_to_parquet_schema(&arrow_schema)
-            .with_context("failed to convert Arrow schema to Parquet schema")?;
-        ParquetSchemaType::group_type_builder("schema")
-            .with_fields(parquet_schema.root_schema().get_fields().to_vec())
-            .build()
-            .map(Arc::new)
-            .with_context("failed to build Parquet schema root")
+        iceberg_to_parquet::parquet_schema(&self.to_iceberg_schema()?)
     }
 }
 
@@ -415,7 +379,7 @@ trait ParquetColumnWriterExt {
 
 impl ParquetColumnWriterExt for SerializedColumnWriter<'_> {
     fn write_column(&mut self, column: &IcebergColumn) -> Result<()> {
-        let iceberg_type = field_primitive_type(&column.field)?;
+        let iceberg_type = iceberg_to_parquet::primitive_type(&column.field)?;
         match iceberg_to_parquet::physical_type(iceberg_type) {
             Some(ParquetPhysicalType::Bool) => {
                 self.write_physical_column::<BoolType>(column, ParquetVals::try_from(column)?)
@@ -445,7 +409,7 @@ impl ParquetColumnWriterExt for SerializedColumnWriter<'_> {
         column: &IcebergColumn,
         profile: &mut PlaygroundParquetEncodeProfile,
     ) -> Result<()> {
-        let iceberg_type = field_primitive_type(&column.field)?;
+        let iceberg_type = iceberg_to_parquet::primitive_type(&column.field)?;
         match iceberg_to_parquet::physical_type(iceberg_type) {
             Some(ParquetPhysicalType::Bool) => {
                 let convert_started = Instant::now();
@@ -611,7 +575,7 @@ impl TryFrom<&IcebergColumn> for ParquetVals<BoolType> {
     type Error = crate::Error;
 
     fn try_from(column: &IcebergColumn) -> std::result::Result<Self, Self::Error> {
-        match field_primitive_type(&column.field)? {
+        match iceberg_to_parquet::primitive_type(&column.field)? {
             IcebergSpecPrimitiveType::Boolean => {
                 Self::from_column(column, "boolean", |row_idx, value| match value {
                     Datum::I64(0) | Datum::U64(0) => Ok(false),
@@ -637,7 +601,7 @@ impl TryFrom<&IcebergColumn> for ParquetVals<Int32Type> {
     type Error = crate::Error;
 
     fn try_from(column: &IcebergColumn) -> std::result::Result<Self, Self::Error> {
-        match field_primitive_type(&column.field)? {
+        match iceberg_to_parquet::primitive_type(&column.field)? {
             IcebergSpecPrimitiveType::Int => {
                 Self::from_column(column, "int", |row_idx, value| match value {
                     Datum::I64(value) => i32::try_from(*value)
@@ -676,7 +640,7 @@ impl TryFrom<&IcebergColumn> for ParquetVals<Int64Type> {
     type Error = crate::Error;
 
     fn try_from(column: &IcebergColumn) -> std::result::Result<Self, Self::Error> {
-        match field_primitive_type(&column.field)? {
+        match iceberg_to_parquet::primitive_type(&column.field)? {
             IcebergSpecPrimitiveType::Long => {
                 Self::from_column(column, "long", |row_idx, value| match value {
                     Datum::I64(value) => Ok(*value),
@@ -725,7 +689,7 @@ impl TryFrom<&IcebergColumn> for ParquetVals<FloatType> {
     type Error = crate::Error;
 
     fn try_from(column: &IcebergColumn) -> std::result::Result<Self, Self::Error> {
-        match field_primitive_type(&column.field)? {
+        match iceberg_to_parquet::primitive_type(&column.field)? {
             IcebergSpecPrimitiveType::Float => {
                 Self::from_column(column, "float", |row_idx, value| match value {
                     Datum::F64(value) => Ok(*value as f32),
@@ -750,7 +714,7 @@ impl TryFrom<&IcebergColumn> for ParquetVals<DoubleType> {
     type Error = crate::Error;
 
     fn try_from(column: &IcebergColumn) -> std::result::Result<Self, Self::Error> {
-        match field_primitive_type(&column.field)? {
+        match iceberg_to_parquet::primitive_type(&column.field)? {
             IcebergSpecPrimitiveType::Double => {
                 Self::from_column(column, "double", |row_idx, value| match value {
                     Datum::F64(value) => Ok(*value),
@@ -775,7 +739,7 @@ impl TryFrom<&IcebergColumn> for ParquetVals<ByteArrayType> {
     type Error = crate::Error;
 
     fn try_from(column: &IcebergColumn) -> std::result::Result<Self, Self::Error> {
-        match field_primitive_type(&column.field)? {
+        match iceberg_to_parquet::primitive_type(&column.field)? {
             IcebergSpecPrimitiveType::String => {
                 Self::from_column(column, "string", |row_idx, value| match value {
                     Datum::I64(value) => Ok(ByteArray::from(value.to_string().as_str())),

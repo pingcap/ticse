@@ -24,7 +24,7 @@ use uuid::Uuid;
 use super::*;
 use crate::{
     export::TableRowKeyRange,
-    parquet::PlaygroundParquetEncodeProfile,
+    parquet_files::PlaygroundParquetEncodeProfile,
     row_schema::{PlaygroundScanDecodeProfile, PlaygroundScanDecodeProfileMode},
     test_util::{
         StoredPublishedIcebergTable, StoredSnapshotManifests, block_on,
@@ -201,7 +201,7 @@ fn playground_profile_row_limit() -> usize {
     env::var("PACKED_TO_ICEBERG_PLAYGROUND_PROFILE_ROW_LIMIT")
         .ok()
         .map(|value| value.parse::<usize>().unwrap())
-        .unwrap_or(crate::metadata::INITIAL_DATA_FILE_ROW_LIMIT)
+        .unwrap_or(crate::iceberg_files::data::INITIAL_DATA_FILE_ROW_LIMIT)
 }
 
 fn playground_scan_decode_profile_mode() -> PlaygroundScanDecodeProfileMode {
@@ -224,9 +224,9 @@ fn playground_publish_concurrency_limits() -> Option<PlaygroundPublishConcurrenc
     }
     Some(PlaygroundPublishConcurrencyLimits {
         max_parallel_scans: max_parallel_scans
-            .unwrap_or(crate::metadata::INITIAL_DATA_FILE_SCAN_CONCURRENCY),
+            .unwrap_or(crate::iceberg_files::data::INITIAL_DATA_FILE_SCAN_CONCURRENCY),
         max_parallel_writes: max_parallel_writes
-            .unwrap_or(crate::metadata::INITIAL_DATA_FILE_WRITE_CONCURRENCY),
+            .unwrap_or(crate::iceberg_files::data::INITIAL_DATA_FILE_WRITE_CONCURRENCY),
     })
 }
 
@@ -235,7 +235,8 @@ fn configure_playground_publish_max_file_rows(
     table_name: &str,
     max_file_rows: Option<usize>,
 ) {
-    let row_limit = max_file_rows.unwrap_or(crate::metadata::INITIAL_DATA_FILE_ROW_LIMIT);
+    let row_limit =
+        max_file_rows.unwrap_or(crate::iceberg_files::data::INITIAL_DATA_FILE_ROW_LIMIT);
     ctx.set_playground_initial_data_file_row_limit(row_limit)
         .unwrap();
     if let Some(max_file_rows) = max_file_rows {
@@ -243,7 +244,7 @@ fn configure_playground_publish_max_file_rows(
             "Playground publish_max_file_rows table={} max_file_rows={} default_max_file_rows={}",
             table_name,
             max_file_rows,
-            crate::metadata::INITIAL_DATA_FILE_ROW_LIMIT,
+            crate::iceberg_files::data::INITIAL_DATA_FILE_ROW_LIMIT,
         );
     }
 }
@@ -264,7 +265,7 @@ fn configure_playground_publish_concurrency(
             table_name,
             concurrency.max_parallel_scans,
             concurrency.max_parallel_writes,
-            crate::metadata::INITIAL_DATA_FILE_PLAYGROUND_MAX_CONCURRENCY,
+            crate::iceberg_files::data::INITIAL_DATA_FILE_PLAYGROUND_MAX_CONCURRENCY,
         );
     }
 }
@@ -482,7 +483,7 @@ fn profile_playground_tpcc_table_sample(
     let row_schema = ExportRowSchema::new(&table.table_info)?;
     let mut columns = ExportColumns::from_schema_with_capacity(
         &row_schema,
-        row_limit.min(crate::metadata::INITIAL_DATA_FILE_ROW_LIMIT),
+        row_limit.min(crate::iceberg_files::data::INITIAL_DATA_FILE_ROW_LIMIT),
     );
     let mut row_decoder = row_schema.into_decoder();
     let range = TableRowKeyRange::new(ctx.keyspace_id(), table.table_info.id);
@@ -793,7 +794,8 @@ fn assert_playground_tpcc_overlap_specs(specs: &[PlaygroundTpccOverlapTableSpec]
         .map(PlaygroundTpccOverlapTableSpec::worker_slots)
         .sum::<usize>();
     assert!(
-        total_worker_slots <= crate::metadata::INITIAL_DATA_FILE_PLAYGROUND_MAX_CONCURRENCY,
+        total_worker_slots
+            <= crate::iceberg_files::data::INITIAL_DATA_FILE_PLAYGROUND_MAX_CONCURRENCY,
         "overlap worker slots {total_worker_slots} exceed the ten-core playground cap"
     );
     let mut names = std::collections::BTreeSet::new();
@@ -2060,10 +2062,11 @@ fn Playground_export_real_tpcc300_customer_to_parquet_with_chunk_report() {
         "customer timing report should describe non-empty row chunks"
     );
     assert!(
-        report.max_parquet_file_rows <= crate::metadata::INITIAL_DATA_FILE_ROW_LIMIT as u64,
+        report.max_parquet_file_rows
+            <= crate::iceberg_files::data::INITIAL_DATA_FILE_ROW_LIMIT as u64,
         "customer max parquet rows {} exceeded row limit {}",
         report.max_parquet_file_rows,
-        crate::metadata::INITIAL_DATA_FILE_ROW_LIMIT
+        crate::iceberg_files::data::INITIAL_DATA_FILE_ROW_LIMIT
     );
 }
 

@@ -47,7 +47,7 @@ use txn_types::TimeStamp;
 use crate::{
     ExportColumn, ExportColumns, IcebergColumn, IcebergColumnBatch, IcebergMetadataFileFacts,
     PackedExportContext, ResolvedExportTable,
-    metadata::{IcebergSnapshotManifestFacts, ObjectLocation},
+    iceberg_files::metadata::{IcebergSnapshotManifestFacts, ObjectLocation},
     snapshot_reader::{SnapshotKvScanner, new_default_snapshot_read_ctx},
 };
 

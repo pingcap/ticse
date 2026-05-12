@@ -30,8 +30,8 @@
 pub(crate) mod context;
 pub(crate) mod error;
 pub(crate) mod export;
-pub(crate) mod metadata;
-pub(crate) mod parquet;
+pub(crate) mod iceberg_files;
+pub(crate) mod parquet_files;
 pub(crate) mod row_schema;
 pub(crate) mod type_codec;
 
@@ -50,12 +50,14 @@ pub use error::{
 pub use export::{
     ExportColumn, ExportColumns, IcebergColumn, IcebergColumnBatch, ResolvedExportTable,
 };
-pub use metadata::{
-    IcebergMetadataFileFacts, IcebergSnapshotManifestFacts, IcebergTableMetadataExt,
-    PackedExportDataFileTiming, PackedExportProgressObserver, PackedExportPublishReport,
-    WrittenIcebergObject,
+pub use iceberg_files::{
+    data::{PackedExportDataFileTiming, PackedExportProgressObserver, PackedExportPublishReport},
+    metadata::{
+        IcebergMetadataFileFacts, IcebergSnapshotManifestFacts, IcebergTableMetadataExt,
+        WrittenIcebergObject,
+    },
 };
-pub use parquet::{IcebergDataFileFacts, IcebergParquetBytes};
+pub use parquet_files::{IcebergDataFileFacts, IcebergParquetBytes};
 pub use row_schema::ExportRowSchema;
 
 #[cfg(test)]

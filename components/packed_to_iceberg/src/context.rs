@@ -26,7 +26,10 @@ use crate::{
     IcebergParquetBytes, PackedExportDataFileTiming, PackedExportProgressObserver,
     PackedExportPublishReport, ResolvedExportTable, Result, ResultContext,
     export::TableRowKeyRange,
-    metadata::{INITIAL_DATA_FILE_ROW_LIMIT, InitialDataFileConcurrencyLimits, ObjectLocation},
+    iceberg_files::{
+        data::{INITIAL_DATA_FILE_ROW_LIMIT, InitialDataFileConcurrencyLimits},
+        metadata::ObjectLocation,
+    },
 };
 /// The export-facing offline snapshot context built directly from one packed
 /// backup.
