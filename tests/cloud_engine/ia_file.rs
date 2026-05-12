@@ -1,4 +1,4 @@
-// Copyright 2024 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2024 PingCAP, Inc.
 
 use std::{assert_matches::assert_matches, fs, path::PathBuf, sync::Arc, time::Duration};
 

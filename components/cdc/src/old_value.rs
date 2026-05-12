@@ -1,4 +1,5 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2022 PingCAP, Inc.
 
 use getset::CopyGetters;
 use kvengine::WRITE_CF;
@@ -123,7 +124,10 @@ pub fn get_old_value(
             }
             // For Put, Delete or a mutation type we do not know,
             // we read old value from the cache.
-            Some(MutationType::Put) | Some(MutationType::Delete) | None => {
+            Some(MutationType::Put)
+            | Some(MutationType::Delete)
+            | Some(MutationType::SharedLock)
+            | None => {
                 match old_value {
                     OldValue::None => Ok(None),
                     OldValue::Value { value } => Ok(Some(value)),

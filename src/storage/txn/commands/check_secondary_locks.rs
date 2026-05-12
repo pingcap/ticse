@@ -1,8 +1,9 @@
 // Copyright 2020 TiKV Project Authors. Licensed under Apache-2.0.
-
+// Modifications Copyright 2022 PingCAP, Inc.
 // #[PerformanceCriticalPath]
 use protobuf::Message;
 use resource_metering::record_network_out_bytes;
+use tikv_util::{Either, box_err};
 use txn_types::{Key, Lock, ReqType, WriteType};
 
 use crate::storage::{
@@ -82,7 +83,7 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for CheckSecondar
             // Checks whether the given secondary lock exists.
             let (status, need_rollback, rollback_overlapped_write) = match reader.load_lock(&key)? {
                 // The lock exists, the lock information is returned.
-                Some(lock) if lock.ts == self.start_ts => {
+                Some(Either::Left(lock)) if lock.ts == self.start_ts => {
                     if lock.lock_type == LockType::Pessimistic {
                         let for_update_ts = lock.for_update_ts;
                         let ttl = lock.ttl;
@@ -106,10 +107,55 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for CheckSecondar
                         (SecondaryLockStatus::Locked(lock), false, None)
                     }
                 }
+                // Async commit transactions don't write shared locks. If the
+                // target transaction is found inside SharedLocks, reject it
+                // explicitly instead of turning it into a protected rollback.
+                // This intentionally diverges from upstream because cloud
+                // engine rejects shared-lock async-commit at prewrite, so
+                // reaching this path indicates an invariant violation.
+                Some(Either::Right(mut shared_locks))
+                    if shared_locks.contains_start_ts(self.start_ts) =>
+                {
+                    let lock = shared_locks
+                        .get_lock(&self.start_ts)
+                        .map_err(crate::storage::mvcc::Error::from)?
+                        .ok_or_else(|| {
+                            crate::storage::txn::ErrorInner::Other(box_err!(
+                                "missing shared lock holder after start-ts check"
+                            ))
+                        })?;
+                    debug_assert!(matches!(
+                        lock.lock_type,
+                        LockType::Lock | LockType::Pessimistic
+                    ));
+                    return Err(crate::storage::txn::ErrorInner::Other(box_err!(
+                        "unexpected check-secondary-locks on shared lock holder {:?}: shared lock transactions cannot use async-commit",
+                        lock.lock_type
+                    ))
+                    .into());
+                }
+                // SharedLocks owned by other transactions don't decide this
+                // async-commit transaction's status, so check write CF directly.
+                Some(Either::Right(_)) => match reader.get_txn_commit_record(&key).await? {
+                    TxnCommitRecord::SingleRecord { commit_ts, write } => {
+                        let status = if write.write_type != WriteType::Rollback {
+                            SecondaryLockStatus::Committed(commit_ts)
+                        } else {
+                            SecondaryLockStatus::RolledBack
+                        };
+                        (status, false, None)
+                    }
+                    TxnCommitRecord::OverlappedRollback { .. } => {
+                        (SecondaryLockStatus::RolledBack, false, None)
+                    }
+                    TxnCommitRecord::None { overlapped_write } => {
+                        (SecondaryLockStatus::RolledBack, true, overlapped_write)
+                    }
+                },
                 // Searches the write CF for the commit record of the lock and returns the commit
                 // timestamp (0 if the lock is not committed).
                 l => {
-                    mismatch_lock = l;
+                    mismatch_lock = l.and_then(|lock_or_shared| lock_or_shared.left());
                     match reader.get_txn_commit_record(&key).await? {
                         TxnCommitRecord::SingleRecord { commit_ts, write } => {
                             let status = if write.write_type != WriteType::Rollback {
@@ -189,8 +235,10 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for CheckSecondar
             rows = 1;
         }
         let pr = ProcessResult::SecondaryLocksStatus { status: result };
+        let shared_lock_lifecycle = txn.has_shared_lock_lifecycle();
         let mut write_data = WriteData::from_modifies(txn.into_modifies());
         write_data.set_req_type(ReqType::CheckSecondaryLocks);
+        write_data.set_shared_lock_lifecycle(shared_lock_lifecycle);
         write_data.set_allowed_on_disk_almost_full();
         Ok(WriteResult {
             ctx: self.ctx,
@@ -199,6 +247,7 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for CheckSecondar
             pr,
             lock_info: vec![],
             released_locks,
+            new_acquired_locks: vec![],
             lock_guards: vec![],
             response_policy: ResponsePolicy::OnApplied,
             known_txn_status: write_result_known_txn_status,
@@ -223,6 +272,74 @@ pub mod tests {
             txn_status_cache::TxnStatusCache,
         },
     };
+
+    #[cfg(test)]
+    fn write_shared_locks<E: Engine>(engine: &E, key: &[u8], start_ts: impl Into<TimeStamp>) {
+        write_shared_locks_with_type(engine, key, start_ts, LockType::Lock);
+    }
+
+    #[cfg(test)]
+    fn write_shared_locks_with_type<E: Engine>(
+        engine: &E,
+        key: &[u8],
+        start_ts: impl Into<TimeStamp>,
+        lock_type: LockType,
+    ) {
+        let mut shared_locks = txn_types::SharedLocks::new();
+        let start_ts = start_ts.into();
+        shared_locks
+            .insert_lock(Lock::new(
+                lock_type,
+                b"primary".to_vec(),
+                start_ts,
+                3000,
+                None,
+                TimeStamp::zero(),
+                1,
+                TimeStamp::zero(),
+            ))
+            .unwrap();
+        write(
+            engine,
+            &Context::default(),
+            tikv_kv::WriteData::from_modifies(vec![tikv_kv::Modify::Put(
+                engine_traits::CF_LOCK,
+                Key::from_raw(key),
+                shared_locks.to_bytes(),
+            )]),
+        );
+    }
+
+    #[cfg(test)]
+    fn check_secondary_err<E: Engine>(
+        engine: &mut E,
+        key: &[u8],
+        lock_ts: impl Into<TimeStamp>,
+    ) -> crate::storage::txn::Error {
+        let snapshot = engine.snapshot(Default::default()).unwrap();
+        let lock_ts = lock_ts.into();
+        let cm = ConcurrencyManager::new(lock_ts);
+        let command = crate::storage::txn::commands::CheckSecondaryLocks {
+            ctx: Context::default(),
+            keys: vec![Key::from_raw(key)],
+            start_ts: lock_ts,
+            deadline: Deadline::from_now(DEFAULT_EXECUTION_DURATION_LIMIT),
+        };
+        match command.process_write(
+            snapshot,
+            WriteContext {
+                lock_mgr: &MockLockManager::new(),
+                concurrency_manager: cm,
+                extra_op: Default::default(),
+                statistics: &mut Default::default(),
+                async_apply_prewrite: false,
+                txn_status_cache: &TxnStatusCache::new_for_test(),
+            },
+        ) {
+            Ok(_) => panic!("expected check secondary locks to fail"),
+            Err(err) => err,
+        }
+    }
 
     pub fn must_success<E: Engine>(
         engine: &mut E,
@@ -255,12 +372,61 @@ pub mod tests {
             .unwrap();
         if let ProcessResult::SecondaryLocksStatus { status } = result.pr {
             assert_eq!(status, expect_status);
+            let shared_lock_lifecycle = result.to_be_write.extra.shared_lock_lifecycle;
             let mut data = tikv_kv::WriteData::from_modifies(result.to_be_write.modifies);
             data.extra.req_type = txn_types::ReqType::CheckSecondaryLocks;
+            data.set_shared_lock_lifecycle(shared_lock_lifecycle);
             write(engine, &ctx, data);
         } else {
             unreachable!();
         }
+    }
+
+    #[test]
+    fn test_check_secondary_locks_rejects_target_shared_lock() {
+        let mut engine = TestEngineBuilder::new().build().unwrap();
+        let key = b"k-shared-secondary";
+        write_shared_locks(&engine, key, 10);
+
+        let err = check_secondary_err(&mut engine, key, 10);
+        match err {
+            crate::storage::txn::Error(box crate::storage::txn::ErrorInner::Other(err)) => {
+                let message = err.to_string();
+                assert!(
+                    message.contains("unexpected check-secondary-locks on shared lock"),
+                    "unexpected error: {:?}",
+                    message
+                );
+            }
+            err => panic!("unexpected error: {:?}", err),
+        }
+        must_not_have_write(&mut engine, key, 10);
+    }
+
+    #[test]
+    fn test_check_secondary_locks_rejects_target_shared_pessimistic_lock() {
+        let mut engine = TestEngineBuilder::new().build().unwrap();
+        let key = b"k-shared-pessimistic-secondary";
+        write_shared_locks_with_type(&engine, key, 10, LockType::Pessimistic);
+
+        let err = check_secondary_err(&mut engine, key, 10);
+        match err {
+            crate::storage::txn::Error(box crate::storage::txn::ErrorInner::Other(err)) => {
+                let message = err.to_string();
+                assert!(
+                    message.contains("unexpected check-secondary-locks on shared lock holder"),
+                    "unexpected error: {:?}",
+                    message
+                );
+                assert!(
+                    message.contains("Pessimistic"),
+                    "unexpected error: {:?}",
+                    message
+                );
+            }
+            err => panic!("unexpected error: {:?}", err),
+        }
+        must_not_have_write(&mut engine, key, 10);
     }
 
     #[test]

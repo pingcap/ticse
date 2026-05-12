@@ -1,4 +1,5 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2022 PingCAP, Inc.
 
 use std::{
     cmp::{self, Ordering as CmpOrdering},
@@ -14,6 +15,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use anyhow::Context;
 use api_version::{
     ApiV2,
     api_v2::{is_one_or_multi_whole_keyspace_range, is_whole_keyspace_range},
@@ -1081,7 +1083,10 @@ impl PdRunner {
                     {
                         Ok(metas) => metas,
                         Err(err) => {
-                            warn!("failed to prepare/persist CMEK encryption metas"; "err" => ?err);
+                            warn!(
+                                "failed to prepare/persist CMEK encryption metas";
+                                "err" => format_args!("{:#}", err),
+                            );
                             return;
                         }
                     };
@@ -2666,7 +2671,7 @@ pub async fn prepare_and_persist_encryption_metas(
     pd: &Arc<dyn PdClient>,
     dfs: Arc<dyn kvengine::dfs::Dfs>,
     encryption_cfgs: &[(u32, KeyspaceEncryptionConfig)],
-) -> Result<Vec<EncryptionMeta>, String> {
+) -> anyhow::Result<Vec<EncryptionMeta>> {
     if encryption_cfgs.is_empty() {
         return Ok(Vec::new());
     }
@@ -2675,14 +2680,15 @@ pub async fn prepare_and_persist_encryption_metas(
         encryption_cfgs
     );
     let count = encryption_cfgs.len();
-    let mut encryption_metas = Vec::with_capacity(count);
+    // Get one TSO for each encryption meta file, which will be used as its file ID.
     let tso = pd
         .batch_get_tso(count as u32)
         .await
-        .map_err(|err| format!("failed to get tso for encryption keys: {}", err))?;
+        .context("failed to get tso for encryption keys")?;
     let first_file_id = tso.into_inner() - count as u64 + 1;
     let rt = dfs.get_runtime();
 
+    let mut encryption_metas = Vec::with_capacity(count);
     // Callers only pass keyspaces that already resolved to metadata mode.
     for (idx, (keyspace_id, cfg)) in encryption_cfgs.iter().enumerate() {
         let file_id = first_file_id + idx as u64;
@@ -2693,23 +2699,24 @@ pub async fn prepare_and_persist_encryption_metas(
     for encryption_meta in &encryption_metas {
         let mut opts = kvengine::dfs::Options::default();
         opts.file_type = kvengine::dfs::FileType::EncryptionDict;
-        let file_id = encryption_meta.current.as_ref().unwrap().get_file_id();
-        let content = encryption_meta.write_to_bytes().unwrap();
+        let file_id = encryption_meta
+            .current
+            .as_ref()
+            .context("encryption meta missing current epoch")?
+            .get_file_id();
+        let content = encryption_meta
+            .write_to_bytes()
+            .context("failed to serialize encryption meta")?;
         let dfs_clone = dfs.clone();
-        let write_res =
-            rt.spawn(async move { dfs_clone.create(file_id, content.into(), opts).await });
-        match write_res.await {
-            Ok(Ok(())) => info!("persisted CMEK encryption meta file in S3"; "file_id" => file_id),
-            Ok(Err(err)) => {
-                return Err(format!("failed to create file in S3: {}", err));
-            }
-            Err(err) => {
-                return Err(format!(
-                    "failed Tokio join error when writing to S3: {}",
-                    err
-                ));
-            }
-        }
+        rt.spawn(async move { dfs_clone.create(file_id, content.into(), opts).await })
+            .await
+            .context("tokio join error when writing to S3")?
+            .with_context(|| format!("failed to create file in S3, file_id={}", file_id))?;
+        info!(
+            "persisted CMEK encryption meta file in S3";
+            "file_id" => file_id,
+            "keyspace_id" => encryption_meta.keyspace_id,
+        );
     }
 
     Ok(encryption_metas)
@@ -2720,7 +2727,7 @@ pub async fn build_encryption_meta(
     file_id: u64,
     cfg: &KeyspaceEncryptionConfig,
     rt: &tokio::runtime::Runtime,
-) -> Result<EncryptionMeta, String> {
+) -> anyhow::Result<EncryptionMeta> {
     let master_key_config = MasterKeyConfig {
         key_id: cfg.cmek_id.clone().unwrap_or_default(),
         vendor: cfg.vendor.clone().unwrap_or_default(),
@@ -2729,61 +2736,47 @@ pub async fn build_encryption_meta(
         cipher_text: "".into(),
     };
     let config_for_spawn = master_key_config.clone();
-    match rt
+    let (master_key, encrypted_master_key) = rt
         .spawn(async move { config_for_spawn.generate_new_master_key().await })
         .await
-    {
-        Ok(Ok((master_key, encrypted_master_key))) => {
-            info!(
-                "generated CMEK master key for keyspace";
-                "keyspace_id" => keyspace_id,
-            );
+        .context("tokio join error during master key generation")?
+        .with_context(|| format!("failed to generate master key, keyspace_id={}", keyspace_id))?;
+    info!(
+        "generated CMEK master key for keyspace";
+        "keyspace_id" => keyspace_id,
+    );
 
-            let data_key_id = cloud_encryption::generate_data_key_id();
-            let data_key = master_key
-                .generate_encryption_key_v2()
-                .with_key_id(data_key_id)
-                .map_err(|err| {
-                    format!(
-                        "failed to attach data key id for keyspace {}: {}",
-                        keyspace_id, err
-                    )
-                })?;
-            let encrypted_data_key = data_key.export();
+    let data_key_id = cloud_encryption::generate_data_key_id();
+    let data_key = master_key
+        .generate_encryption_key_v2()
+        .with_key_id(data_key_id)
+        .with_context(|| format!("failed to attach data key id for keyspace {}", keyspace_id))?;
+    let encrypted_data_key = data_key.export();
 
-            let mut encryption_meta = EncryptionMeta::default();
-            encryption_meta.keyspace_id = keyspace_id;
-            encryption_meta.mut_current().set_file_id(file_id);
-            encryption_meta.mut_current().set_data_key_id(data_key_id);
-            encryption_meta
-                .mut_current()
-                .set_created_at(UnixSecs::now().into_inner());
+    let mut encryption_meta = EncryptionMeta::default();
+    encryption_meta.keyspace_id = keyspace_id;
+    // Current encryption epoch
+    encryption_meta.mut_current().set_file_id(file_id);
+    encryption_meta.mut_current().set_data_key_id(data_key_id);
+    encryption_meta
+        .mut_current()
+        .set_created_at(UnixSecs::now().into_inner());
+    // Master key
+    let mut master_key_pb = kvenginepb::MasterKey::default();
+    master_key_pb.set_cmek_id(master_key_config.key_id.clone());
+    master_key_pb.set_vendor(master_key_config.vendor.clone());
+    master_key_pb.set_region(master_key_config.region.clone());
+    master_key_pb.set_endpoint(master_key_config.endpoint.clone());
+    master_key_pb.set_ciphertext(encrypted_master_key.to_vec());
+    encryption_meta.set_master_key(master_key_pb);
+    // Data key map.
+    let mut data_key_pb = kvenginepb::DataKey::new();
+    data_key_pb.set_ciphertext(encrypted_data_key);
+    encryption_meta
+        .mut_data_keys()
+        .insert(data_key_id, data_key_pb);
 
-            let mut master_key_pb = kvenginepb::MasterKey::default();
-            master_key_pb.set_cmek_id(master_key_config.key_id.clone());
-            master_key_pb.set_vendor(master_key_config.vendor.clone());
-            master_key_pb.set_region(master_key_config.region.clone());
-            master_key_pb.set_endpoint(master_key_config.endpoint.clone());
-            master_key_pb.set_ciphertext(encrypted_master_key.to_vec());
-            encryption_meta.set_master_key(master_key_pb);
-
-            let mut data_key_pb = kvenginepb::DataKey::new();
-            data_key_pb.set_ciphertext(encrypted_data_key);
-            encryption_meta
-                .mut_data_keys()
-                .insert(data_key_id, data_key_pb);
-
-            Ok(encryption_meta)
-        }
-        Ok(Err(err)) => Err(format!(
-            "failed to generate master key, keyspace_id={} {}",
-            keyspace_id, err
-        )),
-        Err(err) => Err(format!(
-            "tokio join error during master key generation: {}",
-            err
-        )),
-    }
+    Ok(encryption_meta)
 }
 
 #[cfg(test)]

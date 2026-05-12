@@ -1,4 +1,5 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2022 PingCAP, Inc.
 
 use std::{
     borrow::Cow,
@@ -1503,6 +1504,78 @@ impl ClusterClient {
         Err(last_err)
     }
 
+    pub fn kv_resolve_lock_batch(
+        &mut self,
+        route_key: &[u8],
+        txn_statuses: &[(TimeStamp, TimeStamp)],
+    ) -> Result<()> {
+        let stat_time = Instant::now();
+        let mut last_err: Option<Error> = None;
+        let mut tag = ShardTag::default();
+
+        let mut req = kvrpcpb::ResolveLockRequest::default();
+        let txn_infos = txn_statuses
+            .iter()
+            .map(|(txn, status)| {
+                let mut info = kvrpcpb::TxnInfo::default();
+                info.set_txn(txn.into_inner());
+                info.set_status(status.into_inner());
+                info
+            })
+            .collect::<Vec<_>>();
+        req.set_txn_infos(txn_infos.into());
+
+        while stat_time.saturating_elapsed() < self.opts.req_timeout {
+            let region = self.get_region_by_key(route_key);
+            let ctx = self.new_rpc_ctx(region.id, route_key).unwrap();
+            tag = Self::tag_from_ctx(&ctx);
+            let client = self.get_kv_client(ctx.get_peer().get_store_id());
+            req.set_context(ctx);
+            debug!("{} kv_resolve_lock_batch", tag; "req" => ?req);
+            let result = client.kv_resolve_lock(&req);
+            if result.is_err() {
+                last_err = Some(box_err!(
+                    "{} kv_resolve_lock_batch error: {:?}",
+                    tag,
+                    result.unwrap_err()
+                ));
+                warn!("{:?}", last_err);
+                sleep(Duration::from_millis(100));
+                self.update_cache_by_id(region.id, None);
+                continue;
+            }
+
+            let mut resp = result.unwrap();
+            if resp.has_region_error() {
+                let region_err = resp.take_region_error();
+                last_err = Some(box_err!(
+                    "{} kv_resolve_lock_batch: region_err {:?}",
+                    tag,
+                    region_err
+                ));
+                warn!("{:?}", last_err);
+                if self.handle_retryable_error(&tag, &region_err) {
+                    continue;
+                }
+                if self.handle_region_epoch_not_match_or_not_found(&region_err) {
+                    continue;
+                }
+                return Err(Error::RegionError(region_err));
+            }
+
+            if resp.has_error() {
+                return Err(Error::KeyError(resp.take_error()));
+            }
+
+            return Ok(());
+        }
+
+        let last_err =
+            last_err.unwrap_or_else(|| Error::Other(box_err!("resolve_lock_batch timeout")));
+        error!("{} kv_resolve_lock_batch failed {:?}", tag, last_err);
+        Err(last_err)
+    }
+
     pub fn kv_resolve_lock_for_mutations(
         &mut self,
         start_version: u64,
@@ -2506,6 +2579,53 @@ impl ClusterClient {
         Vec<kvrpcpb::PessimisticLockKeyResult>,
         Vec<kvrpcpb::KeyError>,
     )> {
+        self.kv_pessimistic_lock_with_op(
+            primary_key,
+            keys,
+            start_ts,
+            lock_ttl,
+            for_update_ts,
+            wait_timeout,
+            Op::PessimisticLock,
+        )
+    }
+
+    pub fn kv_shared_pessimistic_lock(
+        &mut self,
+        primary_key: Bytes,
+        keys: Vec<Bytes>,
+        start_ts: TimeStamp,
+        lock_ttl: u64,
+        for_update_ts: TimeStamp,
+        wait_timeout: Option<i64>,
+    ) -> Result<(
+        Vec<kvrpcpb::PessimisticLockKeyResult>,
+        Vec<kvrpcpb::KeyError>,
+    )> {
+        self.kv_pessimistic_lock_with_op(
+            primary_key,
+            keys,
+            start_ts,
+            lock_ttl,
+            for_update_ts,
+            wait_timeout,
+            Op::SharedPessimisticLock,
+        )
+    }
+
+    fn kv_pessimistic_lock_with_op(
+        &mut self,
+        primary_key: Bytes,
+        keys: Vec<Bytes>,
+        start_ts: TimeStamp,
+        lock_ttl: u64,
+        for_update_ts: TimeStamp,
+        wait_timeout: Option<i64>,
+        op: Op,
+    ) -> Result<(
+        Vec<kvrpcpb::PessimisticLockKeyResult>,
+        Vec<kvrpcpb::KeyError>,
+    )> {
         if keys.is_empty() {
             return Err(Error::Other(box_err!(
                 "Empty mutations for pessimistic lock"
@@ -2515,7 +2635,7 @@ impl ClusterClient {
         let mutations: Vec<_> = keys
             .iter()
             .map(|k| Mutation {
-                op: Op::PessimisticLock,
+                op,
                 key: k.clone(),
                 value: vec![].into(),
                 ..Default::default()
@@ -2539,6 +2659,7 @@ impl ClusterClient {
                     lock_ttl,
                     for_update_ts,
                     wait_timeout,
+                    op,
                 ) {
                     Ok((results, key_errors)) => {
                         all_results.extend(results);
@@ -2571,6 +2692,7 @@ impl ClusterClient {
         lock_ttl: u64,
         for_update_ts: TimeStamp,
         wait_timeout: Option<i64>,
+        op: Op,
     ) -> Result<(
         Vec<kvrpcpb::PessimisticLockKeyResult>,
         Vec<kvrpcpb::KeyError>,
@@ -2631,13 +2753,14 @@ impl ClusterClient {
                                 .into_iter()
                                 .map(|m| m.get_key().to_vec().into())
                                 .collect();
-                            return self.kv_pessimistic_lock(
+                            return self.kv_pessimistic_lock_with_op(
                                 primary_key.clone(),
                                 keys,
                                 start_ts,
                                 lock_ttl,
                                 for_update_ts,
                                 wait_timeout,
+                                op,
                             );
                         }
                         return Err(Error::RegionError(region_err));
@@ -2741,6 +2864,7 @@ impl ClusterClient {
             LockType::Lock => kvrpcpb::Op::Lock,
             LockType::Delete => kvrpcpb::Op::Del,
             LockType::Pessimistic => kvrpcpb::Op::PessimisticLock,
+            LockType::Shared => kvrpcpb::Op::SharedLock,
         };
 
         let mut mvcc_info = self
