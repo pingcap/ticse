@@ -211,7 +211,7 @@ impl StorageSizeMetricValues {
         kv_size: u64,
         ia_kv_size: Option<u64>,
         columnar_kv_size: Option<u64>,
-        storage_class: &'static str,
+        storage_class: StorageClass,
     ) -> Self {
         let mut values = Self::default();
         match ia_kv_size {
@@ -220,14 +220,14 @@ impl StorageSizeMetricValues {
                 values.used_ia = Some(ia_kv_size);
             }
             None => match storage_class {
-                "ia" => values.used_ia = Some(kv_size),
+                StorageClass::Ia => values.used_ia = Some(kv_size),
                 _ => values.used_standard = Some(kv_size),
             },
         }
 
         if let Some(size) = columnar_kv_size {
             match storage_class {
-                "ia" => values.tiflash_used_ia = Some(size),
+                StorageClass::Ia => values.tiflash_used_ia = Some(size),
                 _ => values.tiflash_used_standard = Some(size),
             }
         }
@@ -1374,13 +1374,10 @@ impl PdRunner {
         Self::apply_storage_size_metric(Some(region_id), keyspace_id, &values);
     }
 
-    fn shard_storage_class(shard: Option<&Arc<Shard>>) -> &'static str {
+    fn shard_storage_class(shard: Option<&Arc<Shard>>) -> StorageClass {
         shard
-            .map(|shard| match shard.get_storage_class_spec().default_tier {
-                StorageClass::Ia => "ia",
-                _ => "standard",
-            })
-            .unwrap_or("standard")
+            .map(|shard| shard.get_storage_class_spec().default_tier)
+            .unwrap_or(StorageClass::Standard)
     }
 
     fn with_storage_size_metric_labels<T>(
@@ -3025,7 +3022,8 @@ mod tests {
 
     #[test]
     fn test_storage_size_metric_values_from_region_report() {
-        let values = StorageSizeMetricValues::from_region_report(100, Some(40), Some(30), "ia");
+        let values =
+            StorageSizeMetricValues::from_region_report(100, Some(40), Some(30), StorageClass::Ia);
         assert!(!values.is_empty());
         assert_eq!(
             values,
@@ -3037,7 +3035,8 @@ mod tests {
             }
         );
 
-        let values = StorageSizeMetricValues::from_region_report(80, None, Some(20), "standard");
+        let values =
+            StorageSizeMetricValues::from_region_report(80, None, Some(20), StorageClass::Standard);
         assert!(!values.is_empty());
         assert_eq!(
             values,
@@ -3163,7 +3162,7 @@ mod tests {
                     128,
                     None,
                     Some(64),
-                    "standard",
+                    StorageClass::Standard,
                 ),
             },
         );
