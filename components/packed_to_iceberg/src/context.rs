@@ -34,8 +34,9 @@ use crate::{
         metadata::ObjectLocation,
     },
     snapshot_reader::{
-        PackedSnapshotReader, clipped_shard_count, clipped_shard_scan_ranges,
-        new_packed_snapshot_read_ctx, new_packed_snapshot_txn_chunk_manager, sorted_metas,
+        PackedSnapshotRange, PackedSnapshotReader, clipped_shard_count, clipped_shard_scan_ranges,
+        load_snapshot_range_from_change_set, new_packed_snapshot_read_ctx,
+        new_packed_snapshot_txn_chunk_manager, sorted_metas,
     },
 };
 /// The export-facing offline snapshot context built directly from one packed
@@ -157,6 +158,28 @@ impl PackedExportIo {
         ))
     }
 
+    pub(crate) async fn open_shard_snapshot_range(
+        self: &Arc<Self>,
+        meta: ShardMeta,
+        range: &TableRowKeyRange,
+    ) -> Result<Option<PackedSnapshotRange>> {
+        #[cfg(any(test, feature = "testexport"))]
+        if self.preloaded_snaps.is_some() {
+            let snap = self.preloaded_snap_access(&meta)?;
+            return PackedSnapshotRange::from_covered_range(snap, range.start(), range.end())
+                .map_err(|e| ErrorKind::RawMessage(e).into());
+        }
+
+        load_snapshot_range_from_change_set(
+            &self.snapshot_read_ctx(),
+            &meta,
+            range.start(),
+            range.end(),
+        )
+        .await
+        .map_err(|e| ErrorKind::RawMessage(e).into())
+    }
+
     pub(crate) async fn open_cached_schema_reader(
         self: &Arc<Self>,
         keyspace_id: u32,
@@ -201,27 +224,30 @@ impl PackedExportIo {
         read_ts: TimeStamp,
         metas: Vec<ShardMeta>,
     ) -> Result<PackedSnapshotReader> {
+        let cached = metas
+            .iter()
+            .map(|meta| self.preloaded_snap_access(meta))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(PackedSnapshotReader::from_cached_snapshots(read_ts, cached))
+    }
+
+    #[cfg(any(test, feature = "testexport"))]
+    fn preloaded_snap_access(&self, meta: &ShardMeta) -> Result<SnapAccess> {
         let snaps = self.preloaded_snaps.as_ref().ok_or_else(|| {
             crate::Error::from(ErrorKind::RawMessage(
                 "packed export test IO has no preloaded snapshots".to_string(),
             ))
         })?;
-        let cached = metas
-            .into_iter()
-            .map(|meta| {
-                snaps
-                    .iter()
-                    .find(|snap| snap.get_id() == meta.id)
-                    .cloned()
-                    .ok_or_else(|| {
-                        crate::Error::from(ErrorKind::RawMessage(format!(
-                            "preloaded snapshot missing shard {}",
-                            meta.id
-                        )))
-                    })
+        snaps
+            .iter()
+            .find(|snap| snap.get_id() == meta.id)
+            .cloned()
+            .ok_or_else(|| {
+                crate::Error::from(ErrorKind::RawMessage(format!(
+                    "preloaded snapshot missing shard {}",
+                    meta.id
+                )))
             })
-            .collect::<Result<Vec<_>>>()?;
-        Ok(PackedSnapshotReader::from_cached_snapshots(read_ts, cached))
     }
 
     pub(crate) fn runtime(&self) -> &tokio::runtime::Runtime {
@@ -644,22 +670,18 @@ async fn scan_table_columns(
     let row_schema = crate::ExportRowSchema::new(&table.table_info)?;
     let mut columns = ExportColumns::from_schema_with_capacity(&row_schema, 0);
     for (meta, range) in shard_ranges {
-        let reader = io.open_shard_reader(read_ts, meta)?;
-        let snapshot_ranges = reader
-            .snapshot_ranges_in_range(range.start(), range.end())
-            .await
-            .map_err(|e| ErrorKind::RawMessage(e.to_string()))?;
-        for snapshot_range in snapshot_ranges {
-            row_schema
-                .append_snapshot_range_to_columns(
-                    read_ts,
-                    snapshot_range.snap,
-                    &snapshot_range.start,
-                    &snapshot_range.end,
-                    &mut columns,
-                )
-                .await?;
-        }
+        let Some(snapshot_range) = io.open_shard_snapshot_range(meta, &range).await? else {
+            continue;
+        };
+        row_schema
+            .append_snapshot_range_to_columns(
+                read_ts,
+                snapshot_range.snap,
+                &snapshot_range.start,
+                &snapshot_range.end,
+                &mut columns,
+            )
+            .await?;
     }
     Ok(columns)
 }

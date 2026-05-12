@@ -21,7 +21,6 @@ use crate::{
     ResolvedExportTable, Result, ResultContext,
     context::{PackedExportContext, PackedExportIo, PackedExportObjectWriter},
     export::TableRowKeyRange,
-    snapshot_reader::PackedSnapshotReader,
 };
 
 impl IcebergDataFileFacts {
@@ -328,15 +327,17 @@ fn scan_initial_shard_range(
     sender: &mpsc::Sender<Result<InitialScannedShardBatch>>,
     row_limit: usize,
 ) -> Result<bool> {
-    let reader = io.open_shard_reader(read_ts, shard.meta)?;
+    let snapshot_range = io
+        .runtime()
+        .block_on(io.open_shard_snapshot_range(shard.meta, &shard.range))?;
     InitialShardScanStream::new(table, schema_batch, shard.shard_idx, sender, row_limit)?
-        .scan_range(io, read_ts, &reader, &shard.range)
+        .scan_range(io, read_ts, snapshot_range)
 }
 
 /// Stateful row-chunk builder for one shard-aligned snapshot pass.
 ///
-/// Keeping one pass per shard avoids reopening the same shard reader for every
-/// row-limited Parquet chunk while preserving bounded chunk handoff.
+/// Keeping one pass per shard avoids reopening the same shard snapshot for
+/// every row-limited Parquet chunk while preserving bounded chunk handoff.
 struct InitialShardScanStream<'a> {
     table: &'a ResolvedExportTable,
     schema_batch: &'a IcebergColumnBatch,
@@ -379,14 +380,9 @@ impl<'a> InitialShardScanStream<'a> {
         mut self,
         io: &PackedExportIo,
         read_ts: txn_types::TimeStamp,
-        reader: &PackedSnapshotReader,
-        range: &TableRowKeyRange,
+        snapshot_range: Option<crate::snapshot_reader::PackedSnapshotRange>,
     ) -> Result<bool> {
-        let snapshot_ranges = io
-            .runtime()
-            .block_on(reader.snapshot_ranges_in_range(range.start(), range.end()))
-            .map_err(|e| ErrorKind::RawMessage(e.to_string()))?;
-        for snapshot_range in snapshot_ranges {
+        if let Some(snapshot_range) = snapshot_range {
             if !self.scan_snapshot_range(
                 io,
                 read_ts,

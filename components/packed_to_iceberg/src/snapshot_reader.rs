@@ -108,6 +108,28 @@ pub(crate) struct PackedSnapshotRange {
     pub(crate) end: Vec<u8>,
 }
 
+impl PackedSnapshotRange {
+    pub(crate) fn from_covered_range(
+        snap: SnapAccess,
+        start: &[u8],
+        end: &[u8],
+    ) -> Result<Option<Self>, String> {
+        if start >= end {
+            return Ok(None);
+        }
+        if snap.get_start_key() > start || snap.get_end_key() < end {
+            return Err(
+                "packed snapshot reader range is not covered by configured shard".to_string(),
+            );
+        }
+        Ok(Some(Self {
+            snap,
+            start: start.to_vec(),
+            end: end.to_vec(),
+        }))
+    }
+}
+
 enum PackedSnapshotSource {
     ChangeSets {
         snap_ctx: SnapCtx,
@@ -166,7 +188,7 @@ impl PackedSnapshotReader {
         }
     }
 
-    pub(crate) async fn snapshot_ranges_in_range(
+    async fn snapshot_ranges_in_range(
         &self,
         start: &[u8],
         end: &[u8],
@@ -335,6 +357,18 @@ fn overlapping_snaps<'a>(
     snaps[idx..]
         .iter()
         .take_while(move |snap| snap.get_start_key() < end)
+}
+
+pub(crate) async fn load_snapshot_range_from_change_set(
+    snap_ctx: &SnapCtx,
+    meta: &ShardMeta,
+    start: &[u8],
+    end: &[u8],
+) -> Result<Option<PackedSnapshotRange>, String> {
+    let snap = load_snap_from_change_set(snap_ctx, meta)
+        .await
+        .map_err(|e| format!("failed to load snapshot for shard {}: {e}", meta.id))?;
+    PackedSnapshotRange::from_covered_range(snap, start, end)
 }
 
 async fn load_snap_from_change_set(
