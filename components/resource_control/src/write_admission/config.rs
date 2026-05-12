@@ -39,7 +39,7 @@ impl Default for WriteAdmissionConfig {
         WriteAdmissionConfig {
             enabled: false,
             pressure_monitor_enabled: true,
-            dry_run: true,
+            dry_run: false,
             base_cost_refill_rate: ReadableSize::mb(100),
             budget_pressure_window: 5,
             wal_persist_p99_threshold: ReadableDuration::millis(20),
@@ -84,6 +84,7 @@ mod tests {
 
         assert!(!config.enabled);
         assert!(config.pressure_monitor_enabled);
+        assert!(!config.dry_run);
         assert!(!config.debug);
         config.validate().unwrap();
     }
