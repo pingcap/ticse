@@ -12771,7 +12771,7 @@
           "targets": [
             {
               "datasource": "${DS_TEST-CLUSTER}",
-              "expr": "sum(rate(\n    tikv_thread_cpu_seconds_total\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=~\"sub_compact_wkr.*|bg_service_worker.*\"}\n    [$__rate_interval]\n)) by (instance) ",
+              "expr": "sum(rate(\n    tikv_thread_cpu_seconds_total\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=~\"sub-compact-wkr.*|compact-wal-worker.*\"}\n    [$__rate_interval]\n)) by (instance) ",
               "format": "time_series",
               "hide": false,
               "instant": false,
@@ -12779,7 +12779,7 @@
               "intervalFactor": 1,
               "legendFormat": "{{instance}}",
               "metric": "",
-              "query": "sum(rate(\n    tikv_thread_cpu_seconds_total\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=~\"sub_compact_wkr.*|bg_service_worker.*\"}\n    [$__rate_interval]\n)) by (instance) ",
+              "query": "sum(rate(\n    tikv_thread_cpu_seconds_total\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=~\"sub-compact-wkr.*|compact-wal-worker.*\"}\n    [$__rate_interval]\n)) by (instance) ",
               "refId": "",
               "step": 10,
               "target": ""
@@ -12920,7 +12920,7 @@
           "targets": [
             {
               "datasource": "${DS_TEST-CLUSTER}",
-              "expr": "sum(rate(\n    tikv_thread_cpu_detail_seconds_total\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=~\"sub_compact_wkr.*|bg_service_worker.*\"}\n    [$__rate_interval]\n)) by (instance, kind) ",
+              "expr": "sum(rate(\n    tikv_thread_cpu_detail_seconds_total\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=~\"sub-compact-wkr.*|compact-wal-worker.*\"}\n    [$__rate_interval]\n)) by (instance, kind) ",
               "format": "time_series",
               "hide": false,
               "instant": false,
@@ -12928,7 +12928,7 @@
               "intervalFactor": 1,
               "legendFormat": "{{instance}} {{kind}}",
               "metric": "",
-              "query": "sum(rate(\n    tikv_thread_cpu_detail_seconds_total\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=~\"sub_compact_wkr.*|bg_service_worker.*\"}\n    [$__rate_interval]\n)) by (instance, kind) ",
+              "query": "sum(rate(\n    tikv_thread_cpu_detail_seconds_total\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${instance:regex}\",instance=~\"${worker_instance:regex}\",name=~\"sub-compact-wkr.*|compact-wal-worker.*\"}\n    [$__rate_interval]\n)) by (instance, kind) ",
               "refId": "",
               "step": 10,
               "target": ""

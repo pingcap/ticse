@@ -1512,7 +1512,7 @@ def ThreadCPU() -> RowPanel:
     layout.row(
         thread_cpu_panel_pair(
             title="RfEngine worker CPU",
-            label_selector='name=~"sub_compact_wkr.*|bg_service_worker.*"',
+            label_selector='name=~"sub-compact-wkr.*|compact-wal-worker.*"',
         )
     )
     layout.row(
