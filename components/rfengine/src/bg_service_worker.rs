@@ -95,12 +95,15 @@ fn build_sub_batches_for_compaction(
     peer_batches: Vec<PeerBatch>,
     compaction_batch_size: usize,
 ) -> Vec<Vec<PeerBatch>> {
+    assert!(
+        compaction_batch_size > 0,
+        "compaction_batch_size must be non-zero"
+    );
     if peer_batches.is_empty() {
         return vec![];
     }
 
     let peer_batch_count = peer_batches.len();
-    let compaction_batch_size = compaction_batch_size.max(1);
     let sub_batch_count = peer_batch_count.div_ceil(compaction_batch_size);
 
     // Keep the old compact-worker behavior: even if a decoded/cached peer batch
@@ -222,6 +225,14 @@ impl CompactWorker {
         let epoch_rotate_len = cfg.epoch_rotate_len;
         let delay_compaction_epoches = cfg.delay_compaction_epoches as u32;
         let rlog_file_size = cfg.rlog_file_size.0 as u32;
+        assert!(
+            cfg.compaction_concurrency > 0,
+            "compaction_concurrency must be non-zero"
+        );
+        assert!(
+            cfg.compaction_batch_size > 0,
+            "compaction_batch_size must be non-zero"
+        );
         Self {
             dir,
             manifest,
@@ -239,8 +250,8 @@ impl CompactWorker {
             #[cfg(any(test, feature = "testexport"))]
             force_stop,
             peer_rlog_files: cfg.rlog_offloading_enabled().then_some(peer_rlog_files),
-            sub_compaction_pool: SubCompactionPool::new(cfg.compaction_concurrency.max(1)),
-            compaction_batch_size: cfg.compaction_batch_size.max(1),
+            sub_compaction_pool: SubCompactionPool::new(cfg.compaction_concurrency),
+            compaction_batch_size: cfg.compaction_batch_size,
             cached_write_batches: VecDeque::new(),
             current_batch: CachedWriteBatch::default(),
         }
