@@ -62,6 +62,7 @@ use tikv_util::{
     time::{duration_to_sec, Instant},
     timer::GLOBAL_TIMER_HANDLE,
 };
+use tokio::sync::mpsc;
 use trace_event::types::TraceContext;
 use tracker::{
     get_tls_trace_ctx, get_tls_tracker_token, set_tls_trace_ctx, set_tls_tracker_token,
@@ -90,6 +91,7 @@ use crate::{
         metrics::*,
         mvcc::{Error as MvccError, ErrorInner as MvccErrorInner, ReleasedLock},
         txn::{
+            async_batch_resolve_lock::{AsyncResolveLockTask, BatchAsyncResolveWorker},
             commands::{
                 self, txn_file, txn_file::TxnFileCommand, Command, RawExt, ReleasedLocks,
                 ResponsePolicy, WriteContext, WriteResult, WriteResultLockInfo,
@@ -352,6 +354,8 @@ struct SchedulerInner<L: LockManager> {
     quota_limiter: Arc<QuotaLimiter>,
 
     txn_status_cache: TxnStatusCache,
+
+    async_resolve_lock_task_tx: mpsc::Sender<AsyncResolveLockTask>,
 }
 
 #[inline]
@@ -567,6 +571,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             ))
         };
 
+        let (bath_resolve_worker, async_resolve_lock_task_tx) = BatchAsyncResolveWorker::new();
         let inner = Arc::new(SchedulerInner {
             task_slots,
             latches: GlobalLatches::new(config.scheduler_concurrency),
@@ -589,16 +594,19 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             lock_wait_queues,
             quota_limiter,
             txn_status_cache: TxnStatusCache::new(config.txn_status_cache_capacity),
+            async_resolve_lock_task_tx,
         });
 
         slow_log!(
             t.saturating_elapsed(),
             "initialized the transaction scheduler"
         );
-        Scheduler {
+        let scheduler = Scheduler {
             inner,
             _engine: PhantomData,
-        }
+        };
+        scheduler.spawn_async_batch_resolve_loop(bath_resolve_worker);
+        scheduler
     }
 
     pub fn dump_wait_for_entries(
@@ -2108,6 +2116,32 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
 
         SCHED_STAGE_COUNTER_VEC.get(tag).error.inc();
         callback.execute(ProcessResult::Failed { err });
+    }
+
+    fn spawn_async_batch_resolve_loop(&self, worker: BatchAsyncResolveWorker) {
+        let inner = Arc::downgrade(&self.inner);
+        self.inner.spawn_background(async move {
+            worker
+                .loop_with_scheduler(move |batch, cb| {
+                    let Some(inner) = inner.upgrade() else {
+                        cb(Err(StorageErrorInner::Closed.into()));
+                        return;
+                    };
+                    let scheduler = Scheduler::<E, L> {
+                        inner,
+                        _engine: PhantomData,
+                    };
+                    scheduler.schedule_command(
+                        None,
+                        batch.into_command().into(),
+                        SchedulerTaskCallback::NormalRequestCallback(StorageCallback::Boolean(
+                            Box::new(move |result| cb(result)),
+                        )),
+                        None,
+                    );
+                })
+                .await;
+        });
     }
 
     #[cfg(test)]
