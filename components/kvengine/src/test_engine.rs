@@ -76,13 +76,38 @@ pub fn new_test_engine_api_v2() -> (TestEngine, mpsc::Sender<ApplyTask>) {
     new_test_engine_opt(true, DEF_BLOCK_SIZE, "")
 }
 
+pub fn new_test_engine_default_options(
+    enable_inner_key_off: bool,
+) -> (TestEngine, mpsc::Sender<ApplyTask>) {
+    let tmp_dir = TempDir::new().unwrap();
+    let mut opts = Options::default();
+    opts.local_dir = tmp_dir.path().to_path_buf();
+    opts.enable_inner_key_offset = enable_inner_key_off;
+    new_test_engine_with_tester(
+        EngineTester::new_with_options(enable_inner_key_off, tmp_dir, opts),
+        enable_inner_key_off,
+        "",
+    )
+}
+
 pub fn new_test_engine_opt(
     enable_inner_key_off: bool,
     block_size: usize,
     key_prefix: &str,
 ) -> (TestEngine, mpsc::Sender<ApplyTask>) {
+    new_test_engine_with_tester(
+        EngineTester::new(enable_inner_key_off, block_size),
+        enable_inner_key_off,
+        key_prefix,
+    )
+}
+
+fn new_test_engine_with_tester(
+    tester: EngineTester,
+    enable_inner_key_off: bool,
+    key_prefix: &str,
+) -> (TestEngine, mpsc::Sender<ApplyTask>) {
     let (listener_tx, listener_rx) = mpsc::unbounded();
-    let tester = EngineTester::new(enable_inner_key_off, block_size);
     let meta_change_listener = Box::new(TestMetaChangeListener {
         sender: listener_tx,
     });
@@ -153,14 +178,31 @@ impl Deref for EngineTester {
 
 impl EngineTester {
     pub fn new(enable_inner_key_off: bool, block_size: usize) -> Self {
+        let tmp_dir = TempDir::new().unwrap();
+        let opts = new_test_options(tmp_dir.path(), enable_inner_key_off, block_size);
+        let config = KvEngineConfig::default();
+        Self::new_with_config(enable_inner_key_off, tmp_dir, opts, config)
+    }
+
+    fn new_with_options(enable_inner_key_off: bool, tmp_dir: TempDir, opts: Options) -> Self {
+        Self::new_with_config(
+            enable_inner_key_off,
+            tmp_dir,
+            opts,
+            KvEngineConfig::default(),
+        )
+    }
+
+    fn new_with_config(
+        enable_inner_key_off: bool,
+        tmp_dir: TempDir,
+        opts: Options,
+        config: KvEngineConfig,
+    ) -> Self {
         let initial_cs = new_initial_cs(enable_inner_key_off);
         let initial_meta = ShardMeta::new(1, &initial_cs);
         let metas = dashmap::DashMap::new();
         metas.insert(1, Arc::new(initial_meta));
-        let tmp_dir = TempDir::new().unwrap();
-        let opts = new_test_options(tmp_dir.path(), enable_inner_key_off, block_size);
-        let config = KvEngineConfig::default();
-
         Self {
             core: Arc::new(EngineTesterCore {
                 _tmp_dir: tmp_dir,
