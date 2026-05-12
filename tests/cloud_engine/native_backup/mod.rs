@@ -9,7 +9,6 @@ use rand::Rng;
 mod backup;
 mod limiter;
 mod restore_keyspace;
-mod snapshot_reader;
 
 fn random_value<const N: usize>(_: usize) -> Vec<u8>
 where

@@ -7,16 +7,22 @@ use std::{
     fs::File,
     io::{BufWriter, Write},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
 
 use async_trait::async_trait;
 use bytes::{Buf, BufMut};
+use cloud_encryption::MasterKey;
 use futures::executor::block_on;
 use kvengine::{
-    Engine, Shard, ShardMeta, UserMeta,
+    Engine, Shard, ShardMeta, SnapAccess, UserMeta,
+    context::{IaCtx, PrepareType, SnapCtx, new_meta_file_cache},
     dfs::{DFSConfig, Dfs, new_dfs_from_config},
-    table::sstable::BlockCache,
+    table::{
+        columnar::ColumnarMetaCache,
+        fts::{FtsCache, FtsDeltaCache},
+        sstable::BlockCache,
+    },
     txn_chunk_manager::{TxnChunkManager, TxnChunkManagerConfig, with_pool_size},
 };
 use kvproto::keyspacepb::{KeyspaceMeta, KeyspaceState};
@@ -25,7 +31,6 @@ use native_br::{
     lock::LockResolver,
     restore::{RestoreConfig, get_cluster_backup_meta},
     restore_keyspace::BackupCluster,
-    snapshot_reader::{SnapshotKvScanner, new_default_snapshot_read_ctx},
 };
 use protobuf::Message;
 use schema::schema::{DbInfo, STATE_PUBLIC, TableInfo};
@@ -499,7 +504,11 @@ struct IndexMeta {
 
 #[derive(Clone)]
 pub(crate) struct BackupReader {
-    scanner: SnapshotKvScanner,
+    ts: u64,
+    kv: Engine,
+    snap_ctx: SnapCtx,
+    metas: Arc<Vec<ShardMeta>>,
+    snap_cache: Arc<Mutex<Option<SnapAccess>>>,
 }
 
 impl BackupReader {
@@ -508,12 +517,31 @@ impl BackupReader {
         kv: Engine,
         metas: Vec<ShardMeta>,
         dfs: Arc<dyn Dfs>,
-        master_key: cloud_encryption::MasterKey,
+        master_key: MasterKey,
         txn_chunk_manager: TxnChunkManager,
     ) -> Self {
-        let snap_ctx = new_default_snapshot_read_ctx(dfs, master_key, txn_chunk_manager);
+        let snap_ctx = SnapCtx {
+            dfs,
+            master_key,
+            block_cache: BlockCache::None,
+            vector_index_cache: None,
+            columnar_file_cache: None,
+            fts_cache: FtsCache::disabled(),
+            fts_delta_cache: FtsDeltaCache::disabled(),
+            schema_files: None,
+            txn_chunk_manager,
+            ia_ctx: IaCtx::Disabled,
+            prepare_type: PrepareType::All,
+            read_columnar: true,
+            meta_file_cache: new_meta_file_cache(1024),
+            columnar_meta_cache: ColumnarMetaCache::default(),
+        };
         Self {
-            scanner: SnapshotKvScanner::new(TimeStamp::new(ts), kv, metas, snap_ctx),
+            ts,
+            kv,
+            snap_ctx,
+            metas: Arc::new(metas),
+            snap_cache: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -527,13 +555,12 @@ impl BackupReader {
         segment_count: usize,
     ) -> Result<usize, String> {
         let mut meta_writer = MetaWriter::new(table_path, segment_count, None);
-        self.scanner
-            .for_each_visible_kv_in_range(start, end, |key, user_meta, _| -> bool {
-                let handle =
-                    Handle::parse_from_row_key(&key[keyspace_len + PREFIX_LEN..], common_handle);
-                meta_writer.write_row(handle, user_meta);
-                true
-            })?;
+        self.iterate(start, end, |key, user_meta, _| -> bool {
+            let handle =
+                Handle::parse_from_row_key(&key[keyspace_len + PREFIX_LEN..], common_handle);
+            meta_writer.write_row(handle, user_meta);
+            true
+        })?;
         Ok(meta_writer.finish())
     }
 
@@ -549,26 +576,102 @@ impl BackupReader {
         segment_count: usize,
     ) -> Result<usize, String> {
         let mut meta_writer = MetaWriter::new(table_path, segment_count, Some(idx_id));
-        self.scanner
-            .for_each_visible_kv_in_range(start, end, |key, user_meta, val| -> bool {
-                let idx_cols_data = &key[keyspace_len + PREFIX_LEN + ID_LEN..];
-                let mut buf = idx_cols_data;
-                datum::skip_n(&mut buf, num_cols)
-                    .map_err(|e| e.to_string())
-                    .unwrap();
-                let (handle, unique) = if !buf.is_empty() {
-                    (Handle::parse_from_index_key(buf, common_handle), false)
-                } else {
-                    (Handle::parse_from_index_val(val, common_handle), true)
-                };
-                meta_writer.write_index(handle, user_meta, unique);
-                true
-            })?;
+        self.iterate(start, end, |key, user_meta, val| -> bool {
+            let idx_cols_data = &key[keyspace_len + PREFIX_LEN + ID_LEN..];
+            let mut buf = idx_cols_data;
+            datum::skip_n(&mut buf, num_cols)
+                .map_err(|e| e.to_string())
+                .unwrap();
+            let (handle, unique) = if !buf.is_empty() {
+                (Handle::parse_from_index_key(buf, common_handle), false)
+            } else {
+                (Handle::parse_from_index_val(val, common_handle), true)
+            };
+            meta_writer.write_index(handle, user_meta, unique);
+            true
+        })?;
         Ok(meta_writer.finish())
     }
 
+    fn get_snap(&self, meta: &ShardMeta) -> SnapAccess {
+        if let Some(shard) = self.kv.get_shard(meta.id) {
+            return shard.new_snap_access();
+        }
+        let cached = self.snap_cache.lock().unwrap().clone();
+        if let Some(snap) = cached {
+            if snap.get_id() == meta.id {
+                return snap;
+            }
+        }
+        let runtime = self.snap_ctx.dfs.get_runtime();
+        let tag = format!("backup_reader_{}", meta.tag());
+        let snap = runtime
+            .block_on(SnapAccess::from_change_set(
+                &tag,
+                &self.snap_ctx,
+                meta.to_change_set(),
+                true,
+            ))
+            .unwrap();
+        let mut guard = self.snap_cache.lock().unwrap();
+        *guard = Some(snap.clone());
+        snap
+    }
+
+    fn iterate<F>(&self, start: &[u8], end: &[u8], mut f: F) -> Result<(), String>
+    where
+        F: FnMut(&[u8], UserMeta, &[u8]) -> bool,
+    {
+        let mut key_buf = vec![];
+        let mut seek_key = start;
+        let idx = self
+            .metas
+            .binary_search_by(|a| a.range.outer_end.chunk().cmp(start))
+            .unwrap_or_else(|e| e);
+        for meta in &self.metas[idx..] {
+            if meta.range.outer_end.chunk() == start {
+                continue;
+            }
+            if meta.range.outer_start.chunk() >= end {
+                return Ok(());
+            }
+            let snap = self.get_snap(meta);
+            let mut it = snap.new_iterator(0, false, false, Some(self.ts), false);
+            it.seek(seek_key);
+            while it.valid() {
+                if it.key() >= end {
+                    return Ok(());
+                }
+                key_buf.truncate(0);
+                key_buf.extend_from_slice(it.key());
+                let user_meta = UserMeta::from_slice(it.user_meta());
+                let val = it.val();
+                if !val.is_empty() && !f(&key_buf, user_meta, val) {
+                    return Ok(());
+                }
+                it.next();
+            }
+            seek_key = meta.range.outer_end.chunk();
+        }
+        Ok(())
+    }
+
     fn shard_count(&self, start: &[u8], end: &[u8]) -> usize {
-        self.scanner.shard_count(start, end)
+        let idx = self
+            .metas
+            .binary_search_by(|a| a.range.outer_end.chunk().cmp(start))
+            .unwrap_or_else(|e| e);
+        let mut count = 0;
+        for meta in &self.metas[idx..] {
+            if meta.range.outer_end.chunk() == start {
+                continue;
+            }
+            if meta.range.outer_start.chunk() >= end {
+                break;
+            }
+            count += 1;
+        }
+        count
     }
 }
 
@@ -588,9 +691,14 @@ impl schema::KvScanner for BackupReader {
         &self,
         start: &[u8],
         end: &[u8],
-        start_ts: TimeStamp,
+        _start_ts: TimeStamp,
     ) -> Result<Vec<KvPair>, String> {
-        <SnapshotKvScanner as schema::KvScanner>::scan(&self.scanner, start, end, start_ts).await
+        let mut pairs = vec![];
+        self.iterate(start, end, |key, _, val| {
+            pairs.push((key.to_vec(), val.to_vec()));
+            true
+        })?;
+        Ok(pairs)
     }
 }
 

@@ -1,20 +1,23 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::HashMap,
+    sync::{Arc, OnceLock},
+};
 
 use api_version::ApiV2;
 use async_trait::async_trait;
 use bytes::Bytes;
 use cloud_encryption::MasterKey;
 use engine_traits::GetObjectOptions;
+#[cfg(any(test, feature = "testexport"))]
+use kvengine::SnapAccess;
 use kvengine::{
     ShardMeta,
     dfs::{self, Dfs, FileType, Options},
+    txn_chunk_manager::TxnChunkManager,
 };
 use kvenginepb::PackedBackup;
-use native_br::snapshot_reader::{
-    SnapshotKvScanner, new_default_snapshot_read_ctx, new_default_snapshot_txn_chunk_manager,
-};
 use schema::{
     KvScanner, load_schema,
     schema::{DbInfo, TableInfo},
@@ -30,18 +33,23 @@ use crate::{
         data::{INITIAL_DATA_FILE_ROW_LIMIT, InitialDataFileConcurrencyLimits},
         metadata::ObjectLocation,
     },
+    snapshot_reader::{
+        PackedSnapshotScanner, clipped_shard_count, clipped_shard_scan_ranges,
+        new_packed_snapshot_read_ctx, new_packed_snapshot_txn_chunk_manager, sorted_metas,
+    },
 };
 /// The export-facing offline snapshot context built directly from one packed
 /// backup.
 ///
 /// This keeps the current export seam narrow: callers hand over an already
 /// loaded [`PackedBackup`], then reuse the resulting `keyspace_id`, `read_ts`,
-/// and `KvScanner` without assembling a `SnapshotKvScanner` by hand.
+/// packed-content IO, and shard metadata without assembling snapshot readers by
+/// hand.
 pub struct PackedExportContext {
     keyspace_id: u32,
     read_ts: TimeStamp,
     io: Arc<PackedExportIo>,
-    scanner: Arc<SnapshotKvScanner>,
+    shard_metas: Vec<ShardMeta>,
     object_bucket: String,
     last_publish_report: Option<PackedExportPublishReport>,
     publish_progress_observer: Option<Arc<PackedExportProgressObserver>>,
@@ -56,15 +64,19 @@ pub(crate) struct PackedExportObjectWriter {
     io: Arc<PackedExportIo>,
 }
 
-struct PackedExportIo {
+pub(crate) struct PackedExportIo {
     object_dfs: Arc<dyn Dfs>,
     file_keys: HashMap<(u64, FileType), String>,
+    master_key: MasterKey,
+    txn_chunk_manager: OnceLock<TxnChunkManager>,
+    #[cfg(any(test, feature = "testexport"))]
+    preloaded_snaps: Option<Vec<SnapAccess>>,
 }
 
 macro_rules! panic_unsupported_packed_content_dfs {
     ($method:literal) => {
         panic!(
-            "PackedExportIo only supports Dfs::read_file and Dfs::get_runtime for SnapshotKvScanner; {} must not be called",
+            "PackedExportIo only supports Dfs::read_file and Dfs::get_runtime for packed snapshot reads; {} must not be called",
             $method,
         )
     };
@@ -102,11 +114,120 @@ impl PackedExportObjectWriter {
 }
 
 impl PackedExportIo {
-    fn new(object_dfs: Arc<dyn Dfs>, file_keys: HashMap<(u64, FileType), String>) -> Self {
+    fn new(
+        object_dfs: Arc<dyn Dfs>,
+        file_keys: HashMap<(u64, FileType), String>,
+        master_key: MasterKey,
+    ) -> Self {
         Self {
             object_dfs,
             file_keys,
+            master_key,
+            txn_chunk_manager: OnceLock::new(),
+            #[cfg(any(test, feature = "testexport"))]
+            preloaded_snaps: None,
         }
+    }
+
+    #[cfg(any(test, feature = "testexport"))]
+    fn with_snap_accesses(object_dfs: Arc<dyn Dfs>, snaps: Vec<SnapAccess>) -> Self {
+        Self {
+            object_dfs,
+            file_keys: HashMap::new(),
+            master_key: MasterKey::new(&[]),
+            txn_chunk_manager: OnceLock::new(),
+            preloaded_snaps: Some(snaps),
+        }
+    }
+
+    pub(crate) fn open_shard_scanner(
+        self: &Arc<Self>,
+        read_ts: TimeStamp,
+        meta: ShardMeta,
+    ) -> Result<PackedSnapshotScanner> {
+        #[cfg(any(test, feature = "testexport"))]
+        if self.preloaded_snaps.is_some() {
+            return self.open_cached_snap_access_scanner(read_ts, vec![meta]);
+        }
+
+        Ok(PackedSnapshotScanner::from_change_sets(
+            read_ts,
+            vec![meta],
+            self.snapshot_read_ctx(),
+        ))
+    }
+
+    pub(crate) async fn open_cached_schema_scanner(
+        self: &Arc<Self>,
+        keyspace_id: u32,
+        read_ts: TimeStamp,
+        shard_metas: &[ShardMeta],
+    ) -> Result<PackedSnapshotScanner> {
+        let (schema_start, schema_end) = schema_cache_range(keyspace_id);
+        let metas = clipped_shard_scan_ranges(shard_metas, &schema_start, &schema_end)
+            .into_iter()
+            .map(clipped_shard_meta)
+            .collect();
+
+        #[cfg(any(test, feature = "testexport"))]
+        if self.preloaded_snaps.is_some() {
+            return self.open_cached_snap_access_scanner(read_ts, metas);
+        }
+
+        PackedSnapshotScanner::from_cached_change_sets(read_ts, metas, self.snapshot_read_ctx())
+            .await
+            .map_err(|e| ErrorKind::RawMessage(e).into())
+    }
+
+    fn snapshot_read_ctx(self: &Arc<Self>) -> kvengine::context::SnapCtx {
+        let content_dfs: Arc<dyn Dfs> = self.clone();
+        new_packed_snapshot_read_ctx(
+            content_dfs,
+            self.master_key.clone(),
+            self.txn_chunk_manager().clone(),
+        )
+    }
+
+    fn txn_chunk_manager(self: &Arc<Self>) -> &TxnChunkManager {
+        self.txn_chunk_manager.get_or_init(|| {
+            let content_dfs: Arc<dyn Dfs> = self.clone();
+            new_packed_snapshot_txn_chunk_manager(content_dfs)
+        })
+    }
+
+    #[cfg(any(test, feature = "testexport"))]
+    fn open_cached_snap_access_scanner(
+        &self,
+        read_ts: TimeStamp,
+        metas: Vec<ShardMeta>,
+    ) -> Result<PackedSnapshotScanner> {
+        let snaps = self.preloaded_snaps.as_ref().ok_or_else(|| {
+            crate::Error::from(ErrorKind::RawMessage(
+                "packed export test IO has no preloaded snapshots".to_string(),
+            ))
+        })?;
+        let cached = metas
+            .into_iter()
+            .map(|meta| {
+                snaps
+                    .iter()
+                    .find(|snap| snap.get_id() == meta.id)
+                    .cloned()
+                    .ok_or_else(|| {
+                        crate::Error::from(ErrorKind::RawMessage(format!(
+                            "preloaded snapshot missing shard {}",
+                            meta.id
+                        )))
+                    })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(PackedSnapshotScanner::from_cached_snapshots(
+            read_ts, cached,
+        ))
+    }
+
+    pub(crate) fn runtime(&self) -> &tokio::runtime::Runtime {
+        self.object_dfs.get_runtime()
     }
 
     fn object_key(&self, file_id: u64, file_type: FileType) -> dfs::Result<&str> {
@@ -188,21 +309,19 @@ impl PackedExportContext {
             })
             .collect();
         let object_bucket = dfs.get_storage_name();
-        let io = Arc::new(PackedExportIo::new(dfs, file_keys));
-        let content_dfs: Arc<dyn Dfs> = io.clone();
-        let txn_chunk_manager = new_default_snapshot_txn_chunk_manager(content_dfs.clone());
-        let snap_ctx = new_default_snapshot_read_ctx(content_dfs, master_key, txn_chunk_manager);
-        let metas = packed
-            .shards
-            .iter()
-            .map(|shard| ShardMeta::new(0, shard))
-            .collect();
-        let scanner = Arc::new(SnapshotKvScanner::without_engine(read_ts, metas, snap_ctx));
+        let io = Arc::new(PackedExportIo::new(dfs, file_keys, master_key));
+        let shard_metas = sorted_metas(
+            packed
+                .shards
+                .iter()
+                .map(|shard| ShardMeta::new(0, shard))
+                .collect(),
+        );
         Self {
             keyspace_id: packed.keyspace_id,
             read_ts,
             io,
-            scanner,
+            shard_metas,
             object_bucket,
             last_publish_report: None,
             publish_progress_observer: None,
@@ -307,23 +426,29 @@ impl PackedExportContext {
         self.last_publish_report = Some(report);
     }
 
-    pub(crate) fn scanner(&self) -> Arc<SnapshotKvScanner> {
-        self.scanner.clone()
+    pub(crate) fn io(&self) -> Arc<PackedExportIo> {
+        self.io.clone()
     }
 
     #[cfg(any(test, feature = "testexport"))]
-    pub(crate) fn from_snapshot_scanner(
+    pub(crate) fn from_snap_accesses(
         keyspace_id: u32,
         read_ts: TimeStamp,
         object_dfs: Arc<dyn Dfs>,
-        scanner: SnapshotKvScanner,
+        entries: Vec<(ShardMeta, SnapAccess)>,
     ) -> Self {
         let object_bucket = object_dfs.get_storage_name();
+        let mut shard_metas = Vec::with_capacity(entries.len());
+        let mut snaps = Vec::with_capacity(entries.len());
+        for (meta, snap) in entries {
+            shard_metas.push(meta);
+            snaps.push(snap);
+        }
         Self {
             keyspace_id,
             read_ts,
-            io: Arc::new(PackedExportIo::new(object_dfs, HashMap::new())),
-            scanner: Arc::new(scanner),
+            io: Arc::new(PackedExportIo::with_snap_accesses(object_dfs, snaps)),
+            shard_metas: sorted_metas(shard_metas),
             object_bucket,
             last_publish_report: None,
             publish_progress_observer: None,
@@ -362,9 +487,12 @@ impl PackedExportContext {
     /// Load all TiDB schema metadata visible in this packed snapshot.
     pub async fn load_schema(&mut self) -> Result<Vec<DbInfo>> {
         let keyspace_prefix = ApiV2::get_keyspace_prefix_by_id(self.keyspace_id());
-        let scanner: Arc<dyn KvScanner> = self.scanner();
-        let read_ts = self.read_ts();
-        load_schema(scanner, &keyspace_prefix, read_ts)
+        let scanner = self
+            .io
+            .open_cached_schema_scanner(self.keyspace_id, self.read_ts, &self.shard_metas)
+            .await?;
+        let scanner: Arc<dyn KvScanner> = Arc::new(scanner);
+        load_schema(scanner, &keyspace_prefix, self.read_ts)
             .await
             .map_err(|e| ErrorKind::RawMessage(e.to_string()))
             .map_err(Into::into)
@@ -422,18 +550,33 @@ impl PackedExportContext {
         table: &ResolvedExportTable,
         range: &TableRowKeyRange,
     ) -> Result<ExportColumns> {
-        scan_table_columns(self.scanner(), table.clone(), range.clone()).await
+        scan_table_columns(
+            self.io.clone(),
+            self.read_ts,
+            table.clone(),
+            self.shard_scan_ranges_with_metas(range),
+        )
+        .await
     }
 
     pub(crate) fn shard_count(&self, range: &TableRowKeyRange) -> usize {
-        self.scanner().shard_count(range.start(), range.end())
+        clipped_shard_count(&self.shard_metas, range.start(), range.end())
     }
 
     pub(crate) fn shard_scan_ranges(&self, range: &TableRowKeyRange) -> Vec<TableRowKeyRange> {
-        self.scanner()
-            .shard_scan_ranges(range.start(), range.end())
+        self.shard_scan_ranges_with_metas(range)
             .into_iter()
-            .map(|(start, end)| TableRowKeyRange::from_bounds(start, end))
+            .map(|(_, range)| range)
+            .collect()
+    }
+
+    pub(crate) fn shard_scan_ranges_with_metas(
+        &self,
+        range: &TableRowKeyRange,
+    ) -> Vec<(ShardMeta, TableRowKeyRange)> {
+        clipped_shard_scan_ranges(&self.shard_metas, range.start(), range.end())
+            .into_iter()
+            .map(|(meta, start, end)| (meta, TableRowKeyRange::from_bounds(start, end)))
             .collect()
     }
 
@@ -495,20 +638,38 @@ impl PackedExportContext {
 }
 
 async fn scan_table_columns(
-    scanner: Arc<SnapshotKvScanner>,
+    io: Arc<PackedExportIo>,
+    read_ts: TimeStamp,
     table: ResolvedExportTable,
-    range: TableRowKeyRange,
+    shard_ranges: Vec<(ShardMeta, TableRowKeyRange)>,
 ) -> Result<ExportColumns> {
     let row_schema = crate::ExportRowSchema::new(&table.table_info)?;
     let mut pairs = Vec::new();
-    scanner
-        .for_each_visible_kv_in_range_async(range.start(), range.end(), |key, _, value| {
-            pairs.push((key.to_vec(), value.to_vec()));
-            true
-        })
-        .await
-        .map_err(|e| ErrorKind::RawMessage(e.to_string()))?;
+    for (meta, range) in shard_ranges {
+        let scanner = io.open_shard_scanner(read_ts, meta)?;
+        scanner
+            .for_each_visible_kv_in_range_async(range.start(), range.end(), |key, _, value| {
+                pairs.push((key.to_vec(), value.to_vec()));
+                true
+            })
+            .await
+            .map_err(|e| ErrorKind::RawMessage(e.to_string()))?;
+    }
     table.decode_columns(row_schema, pairs)
+}
+
+fn schema_cache_range(keyspace_id: u32) -> (Vec<u8>, Vec<u8>) {
+    let mut start = ApiV2::get_keyspace_prefix_by_id(keyspace_id);
+    start.push(b'm');
+    let mut end = ApiV2::get_keyspace_prefix_by_id(keyspace_id);
+    end.push(b'n');
+    (start, end)
+}
+
+fn clipped_shard_meta((mut meta, start, end): (ShardMeta, Vec<u8>, Vec<u8>)) -> ShardMeta {
+    meta.range.outer_start = Bytes::from(start);
+    meta.range.outer_end = Bytes::from(end);
+    meta
 }
 
 #[cfg(test)]
@@ -522,9 +683,7 @@ mod tests {
     use kvengine::{
         ShardMeta, UserMeta, WRITE_CF, WriteBatch,
         dfs::{Dfs, FileType, InMemFs, Options},
-        table::sstable::BlockCache,
         test_engine::{KEYSPACE_ID, new_test_engine_api_v2},
-        txn_chunk_manager::{TxnChunkManager, TxnChunkManagerConfig, with_pool_size},
     };
     use kvenginepb::PackedBackup;
     use schema::KvScanner;
@@ -538,11 +697,7 @@ mod tests {
     use txn_types::TimeStamp;
 
     use super::*;
-    use crate::{
-        export::TableRowKeyRange,
-        snapshot_reader::{SnapshotKvScanner, new_default_snapshot_read_ctx},
-        test_util::*,
-    };
+    use crate::{export::TableRowKeyRange, snapshot_reader::PackedSnapshotScanner, test_util::*};
 
     #[test]
     fn packed_export_context_uses_packed_backup_snapshot_scanner() {
@@ -668,26 +823,14 @@ mod tests {
         write_data(wb, &applier_tx);
 
         let shard = engine.get_shard(1).unwrap();
-        let meta = ShardMeta::new(1, &shard.new_snap_access().display());
-        let dfs: Arc<dyn Dfs> = Arc::new(InMemFs::new());
-        let txn_chunk_manager = TxnChunkManager::new(
-            vec![],
-            dfs.clone(),
-            BlockCache::None,
-            None,
-            with_pool_size(1),
-            TxnChunkManagerConfig::default(),
-        );
-        let scanner = SnapshotKvScanner::new(
-            TimeStamp::new(1),
-            engine.clone(),
-            vec![meta],
-            new_default_snapshot_read_ctx(dfs, MasterKey::new(&[7u8; 32]), txn_chunk_manager),
-        );
+        let snap = shard.new_snap_access();
+        let meta = ShardMeta::new(1, &snap.display());
+        let scanner =
+            PackedSnapshotScanner::from_snap_accesses(TimeStamp::new(1), vec![(meta, snap)]);
 
         let mut broad_start = ApiV2::get_keyspace_prefix_by_id(KEYSPACE_ID);
         broad_start.extend_from_slice(&encode_row_key(table_id, i64::MIN));
-        let broad_pairs = block_on(<SnapshotKvScanner as KvScanner>::scan(
+        let broad_pairs = block_on(<PackedSnapshotScanner as KvScanner>::scan(
             &scanner,
             &broad_start,
             &ApiV2::get_keyspace_end_by_id(KEYSPACE_ID),
@@ -696,7 +839,7 @@ mod tests {
         .unwrap();
 
         let (start, end) = TableRowKeyRange::new(KEYSPACE_ID, table_id).into_bounds();
-        let pairs = block_on(<SnapshotKvScanner as KvScanner>::scan(
+        let pairs = block_on(<PackedSnapshotScanner as KvScanner>::scan(
             &scanner,
             &start,
             &end,

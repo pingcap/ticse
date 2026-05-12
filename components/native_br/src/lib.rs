@@ -20,5 +20,3 @@ mod tikv;
 pub mod wal;
 
 pub use error::Result;
-
-pub mod snapshot_reader;

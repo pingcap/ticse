@@ -12,16 +12,17 @@ use iceberg::spec::{
     DataFileBuilder as IcebergSpecDataFileBuilder, DataFileFormat as IcebergSpecDataFileFormat,
     Struct as IcebergSpecStruct,
 };
-use native_br::snapshot_reader::SnapshotKvScanner;
+use kvengine::ShardMeta;
 use tokio::sync::mpsc;
 
 use super::metadata::{IcebergTableLocation, ObjectLocation};
 use crate::{
     ErrorKind, ExportColumns, ExportRowSchema, IcebergColumnBatch, IcebergDataFileFacts,
     ResolvedExportTable, Result, ResultContext,
-    context::{PackedExportContext, PackedExportObjectWriter},
+    context::{PackedExportContext, PackedExportIo, PackedExportObjectWriter},
     export::TableRowKeyRange,
     row_schema::ExportRowDecoder,
+    snapshot_reader::PackedSnapshotScanner,
 };
 
 impl IcebergDataFileFacts {
@@ -194,6 +195,7 @@ pub(super) struct InitialDataFileDescriptors {
 
 struct InitialShardScanTask {
     shard_idx: usize,
+    meta: ShardMeta,
     range: TableRowKeyRange,
 }
 
@@ -209,7 +211,8 @@ struct InitialDataFileScanQueue {
 
 impl InitialDataFileScanQueue {
     fn spawn(
-        scanner: Arc<SnapshotKvScanner>,
+        io: Arc<PackedExportIo>,
+        read_ts: txn_types::TimeStamp,
         table: ResolvedExportTable,
         schema_batch: IcebergColumnBatch,
         scan_tasks: Vec<InitialShardScanTask>,
@@ -226,7 +229,7 @@ impl InitialDataFileScanQueue {
         let (sender, receiver) = mpsc::channel(1);
         let mut join_set = tokio::task::JoinSet::new();
         for _ in 0..worker_count {
-            let scanner = scanner.clone();
+            let io = io.clone();
             let table = table.clone();
             let schema_batch = schema_batch.clone();
             let task_queue = task_queue.clone();
@@ -234,7 +237,8 @@ impl InitialDataFileScanQueue {
             join_set.spawn(async move {
                 tokio::task::spawn_blocking(move || {
                     scan_initial_shard_worker(
-                        scanner,
+                        io,
+                        read_ts,
                         table,
                         schema_batch,
                         task_queue,
@@ -286,7 +290,8 @@ impl InitialShardScanTaskQueue {
 }
 
 fn scan_initial_shard_worker(
-    scanner: Arc<SnapshotKvScanner>,
+    io: Arc<PackedExportIo>,
+    read_ts: txn_types::TimeStamp,
     table: ResolvedExportTable,
     schema_batch: IcebergColumnBatch,
     task_queue: Arc<InitialShardScanTaskQueue>,
@@ -295,18 +300,18 @@ fn scan_initial_shard_worker(
 ) -> Result<()> {
     while let Some(shard) = task_queue.pop()? {
         match scan_initial_shard_range(
-            &scanner,
+            &io,
+            read_ts,
             &table,
             &schema_batch,
-            &shard.range,
-            shard.shard_idx,
+            shard,
             &sender,
             row_limit,
         ) {
             Ok(true) => {}
             Ok(false) => return Ok(()),
             Err(err) => {
-                let _ = sender.blocking_send(Err(err));
+                let _ = send_initial_scan_batch(&sender, Err(err));
                 return Ok(());
             }
         }
@@ -315,16 +320,17 @@ fn scan_initial_shard_worker(
 }
 
 fn scan_initial_shard_range(
-    scanner: &SnapshotKvScanner,
+    io: &Arc<PackedExportIo>,
+    read_ts: txn_types::TimeStamp,
     table: &ResolvedExportTable,
     schema_batch: &IcebergColumnBatch,
-    range: &TableRowKeyRange,
-    shard_idx: usize,
+    shard: InitialShardScanTask,
     sender: &mpsc::Sender<Result<InitialScannedShardBatch>>,
     row_limit: usize,
 ) -> Result<bool> {
-    InitialShardScanStream::new(table, schema_batch, shard_idx, sender, row_limit)?
-        .scan_range(scanner, range)
+    let scanner = io.open_shard_scanner(read_ts, shard.meta)?;
+    InitialShardScanStream::new(table, schema_batch, shard.shard_idx, sender, row_limit)?
+        .scan_range(io, &scanner, &shard.range)
 }
 
 /// Stateful row-chunk builder for one shard-aligned scanner pass.
@@ -371,11 +377,18 @@ impl<'a> InitialShardScanStream<'a> {
         })
     }
 
-    fn scan_range(mut self, scanner: &SnapshotKvScanner, range: &TableRowKeyRange) -> Result<bool> {
-        scanner
-            .for_each_visible_kv_in_range(range.start(), range.end(), |key, _, value| {
-                self.push_visible_key_value(key, value)
-            })
+    fn scan_range(
+        mut self,
+        io: &PackedExportIo,
+        scanner: &PackedSnapshotScanner,
+        range: &TableRowKeyRange,
+    ) -> Result<bool> {
+        io.runtime()
+            .block_on(scanner.for_each_visible_kv_in_range_async(
+                range.start(),
+                range.end(),
+                |key, _, value| self.push_visible_key_value(key, value),
+            ))
             .map_err(|e| ErrorKind::RawMessage(e.to_string()))?;
         if let Some(err) = self.scan_error {
             return Err(err);
@@ -431,17 +444,36 @@ impl<'a> InitialShardScanStream<'a> {
             scan_decode_elapsed,
         )?
         .expect("row-limited shard scan must not flush an empty chunk");
-        let sent = self
-            .sender
-            .blocking_send(Ok(InitialScannedShardBatch {
+        let sent = send_initial_scan_batch(
+            self.sender,
+            Ok(InitialScannedShardBatch {
                 shard_idx: self.shard_idx,
                 scanned,
-            }))
-            .is_ok();
+            }),
+        );
         if sent {
             self.chunk_started = Instant::now();
         }
         Ok(sent)
+    }
+}
+
+fn send_initial_scan_batch(
+    sender: &mpsc::Sender<Result<InitialScannedShardBatch>>,
+    mut batch: Result<InitialScannedShardBatch>,
+) -> bool {
+    // Row-limit flushes happen inside the scanner's async iterator callback.
+    // Use try-send backpressure here instead of Tokio's blocking_send, which
+    // panics when called from an entered runtime.
+    loop {
+        match sender.try_send(batch) {
+            Ok(()) => return true,
+            Err(mpsc::error::TrySendError::Closed(_)) => return false,
+            Err(mpsc::error::TrySendError::Full(returned_batch)) => {
+                batch = returned_batch;
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
     }
 }
 
@@ -659,7 +691,8 @@ impl PackedExportContext {
         let tasks = self.initial_data_file_scan_tasks_from_shards(table);
         let concurrency = self.initial_data_file_concurrency_limits();
         let mut scans = InitialDataFileScanQueue::spawn(
-            self.scanner(),
+            self.io(),
+            self.read_ts(),
             table.clone(),
             schema_batch.clone(),
             tasks,
@@ -695,10 +728,14 @@ impl PackedExportContext {
         table: &ResolvedExportTable,
     ) -> Vec<InitialShardScanTask> {
         let range = TableRowKeyRange::new(self.keyspace_id(), table.table_info.id);
-        self.shard_scan_ranges(&range)
+        self.shard_scan_ranges_with_metas(&range)
             .into_iter()
             .enumerate()
-            .map(|(shard_idx, range)| InitialShardScanTask { shard_idx, range })
+            .map(|(shard_idx, (meta, range))| InitialShardScanTask {
+                shard_idx,
+                meta,
+                range,
+            })
             .collect()
     }
 

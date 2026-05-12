@@ -7,7 +7,7 @@ edition = "2021"
 publish = false
 
 [features]
-testexport = ["kvengine/testexport"]
+testexport = []
 failpoints = ["fail/failpoints", "tikv/failpoints"]
 
 [dependencies]
@@ -31,17 +31,13 @@ grpcio = { workspace = true }
 hex = { workspace = true }
 http = { workspace = true }
 hyper = { workspace = true }
-
-iceberg = { workspace = true, features = ["storage-memory"] }
 itertools = { workspace = true }
 kvengine = { workspace = true }
 kvenginepb = { workspace = true }
 kvproto = { workspace = true }
 lazy_static = { workspace = true }
 log_wrappers = { workspace = true }
-maybe-async = { workspace = true }
 parking_lot = { workspace = true }
-parquet = { workspace = true }
 pd_client = { workspace = true }
 prometheus = { workspace = true }
 protobuf = { workspace = true }
@@ -63,16 +59,15 @@ slog-term = { workspace = true }
 strum = { version = "0.20", features = ["derive"] }
 tempdir = { workspace = true }
 thiserror = { workspace = true }
-tidb_query_datatype = { workspace = true }
 tikv = { workspace = true }
 tikv-client = { workspace = true }
 tikv_util = { workspace = true }
-tipb = { workspace = true }
 tokio = { workspace = true }
 txn_types = { workspace = true }
 url = { workspace = true }
 uuid = { workspace = true }
 workspace-hack = { version = "0.1", path = "../../workspace-hack" }
+
 [dev-dependencies]
 proptest = { workspace = true }
 rand = { workspace = true }

@@ -20,10 +20,8 @@ use iceberg::spec::{
 };
 use kvengine::{
     ShardMeta, UserMeta, WRITE_CF, WriteBatch,
-    dfs::{self, Dfs, InMemFs, Options},
-    table::sstable::BlockCache,
+    dfs::{self, Dfs, Options},
     test_engine::{ApplyTask, KEYSPACE_ID, new_test_engine_api_v2},
-    txn_chunk_manager::{TxnChunkManager, TxnChunkManagerConfig, with_pool_size},
 };
 use kvenginepb::{ChangeSet, PackedBackup};
 use schema::schema::{CiStr, ColumnInfo, DbInfo, FieldType, IndexColumn, IndexInfo, TableInfo};
@@ -48,7 +46,6 @@ use crate::{
     ExportColumn, ExportColumns, IcebergColumn, IcebergColumnBatch, IcebergMetadataFileFacts,
     PackedExportContext, ResolvedExportTable,
     iceberg_files::metadata::{IcebergSnapshotManifestFacts, ObjectLocation},
-    snapshot_reader::{SnapshotKvScanner, new_default_snapshot_read_ctx},
 };
 
 /// Run test and playground async work on Tokio.
@@ -520,29 +517,15 @@ impl SnapshotOrdersFixture {
         write_data(wb, &applier_tx);
 
         let shard = engine.get_shard(1).unwrap();
-        let meta = ShardMeta::new(1, &shard.new_snap_access().display());
-        let dfs: Arc<dyn Dfs> = Arc::new(InMemFs::new());
-        let txn_chunk_manager = TxnChunkManager::new(
-            vec![],
-            dfs.clone(),
-            BlockCache::None,
-            None,
-            with_pool_size(1),
-            TxnChunkManagerConfig::default(),
-        );
-        let scanner = SnapshotKvScanner::new(
-            read_ts,
-            engine.clone(),
-            vec![meta],
-            new_default_snapshot_read_ctx(dfs, MasterKey::new(&[7u8; 32]), txn_chunk_manager),
-        );
+        let snap = shard.new_snap_access();
+        let meta = ShardMeta::new(1, &snap.display());
         let object_dfs = Arc::new(MockObjectDfs::new());
         Self {
-            ctx: PackedExportContext::from_snapshot_scanner(
+            ctx: PackedExportContext::from_snap_accesses(
                 KEYSPACE_ID,
                 read_ts,
                 object_dfs.clone(),
-                scanner,
+                vec![(meta, snap)],
             ),
             object_dfs,
         }

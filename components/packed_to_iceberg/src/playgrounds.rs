@@ -488,28 +488,39 @@ fn profile_playground_tpcc_table_sample(
     let mut row_decoder = row_schema.into_decoder();
     let range = TableRowKeyRange::new(ctx.keyspace_id(), table.table_info.id);
     let shard_count = ctx.shard_count(&range);
-    let scanner = ctx.scanner();
+    let shard_ranges = ctx.shard_scan_ranges_with_metas(&range);
+    let io = ctx.io();
+    let read_ts = ctx.read_ts();
     let mut scan = PlaygroundScanDecodeProfile {
         mode: profile_mode,
         ..Default::default()
     };
     let mut decode_error = None;
     let scan_started = Instant::now();
-    scanner
-        .for_each_visible_kv_in_range(range.start(), range.end(), |key, _, value| {
-            let result = columns.push_visible_key_value_for_playground_profile(
-                &mut row_decoder,
-                key,
-                value,
-                &mut scan,
-            );
-            if let Err(err) = result {
-                decode_error = Some(err);
-                return false;
-            }
-            scan.row_count < row_limit as u64
-        })
+    for (meta, shard_range) in shard_ranges {
+        let scanner = io.open_shard_scanner(read_ts, meta)?;
+        block_on(scanner.for_each_visible_kv_in_range_async(
+            shard_range.start(),
+            shard_range.end(),
+            |key, _, value| {
+                let result = columns.push_visible_key_value_for_playground_profile(
+                    &mut row_decoder,
+                    key,
+                    value,
+                    &mut scan,
+                );
+                if let Err(err) = result {
+                    decode_error = Some(err);
+                    return false;
+                }
+                scan.row_count < row_limit as u64
+            },
+        ))
         .map_err(|e| ErrorKind::RawMessage(e.to_string()))?;
+        if decode_error.is_some() || scan.row_count >= row_limit as u64 {
+            break;
+        }
+    }
     scan.scanner_elapsed = scan_started.elapsed();
     if let Some(err) = decode_error {
         return Err(err);

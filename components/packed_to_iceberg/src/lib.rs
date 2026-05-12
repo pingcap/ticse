@@ -35,10 +35,7 @@ pub(crate) mod parquet_files;
 pub(crate) mod row_schema;
 pub(crate) mod type_codec;
 
-#[cfg(any(test, feature = "testexport"))]
-pub(crate) mod snapshot_reader {
-    pub use native_br::snapshot_reader::*;
-}
+pub(crate) mod snapshot_reader;
 #[cfg(any(test, feature = "testexport"))]
 pub mod test_util;
 

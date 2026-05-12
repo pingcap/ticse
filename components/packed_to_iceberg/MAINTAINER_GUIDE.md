@@ -6,6 +6,10 @@ All async APIs in this crate assume the caller is already executing inside a Tok
 
 Synchronous tests, helpers, and playgrounds must enter Tokio at their boundary before calling async crate APIs. Keep executor selection outside async methods so production code has one clear runtime model and cannot accidentally block or nest runtimes.
 
+## Packed snapshot reader boundary
+
+`src/snapshot_reader.rs` is intentionally packed-export specific. It materializes `SnapAccess` from packed backup shard `ChangeSet`s through the packed-content DFS and scans visible write-CF rows at a fixed read timestamp. Do not add live-kvengine restore behavior, local-file preparation, or unloaded-table loading to this reader; those belong to kvengine/native restore paths, not packed-to-Iceberg export.
+
 ## Type mapping maintenance
 
 `src/type_codec.rs` owns both TiDB-to-Iceberg type mapping (`type_codec::tidb_to_iceberg`) and Iceberg-to-Parquet physical encoding (`type_codec::iceberg_to_parquet`). Any change to either mapping must update both this section and the package-level documentation in `src/lib.rs` in the same change.
