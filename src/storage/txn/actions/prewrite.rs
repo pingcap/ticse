@@ -221,11 +221,9 @@ pub async fn prewrite<S: Snapshot>(
                 // "acquire pessimistic lock" stage.
                 OldValue::Unspecified
             } else {
-                // In optimistic transaction, caller ensures that there is no
+                // In optimistic transaction, when skip_constraint_check is true
+                // (set by bulk range optimization), caller ensures that there is no
                 // previous write for the mutation, so there is no old value.
-                //
-                // FIXME: This may not hold when prewrite request set
-                // skip_constraint_check explicitly. For now, no one sets it.
                 OldValue::None
             }
         } else {
@@ -299,9 +297,18 @@ pub enum CommitKind {
 
 #[derive(Clone, Debug)]
 pub enum TransactionKind {
-    // bool is skip_constraint_check
+    /// Optimistic transaction with skip_constraint_check flag.
+    ///
+    /// The boolean indicates whether constraint checking should be skipped:
+    /// - `false`: Normal constraint checking (default for most cases)
+    /// - `true`: Skip constraint checking (used by bulk range optimization when
+    ///   key range is proven empty)
+    ///
+    /// Note: Manual skip_constraint_check=true from requests is blocked at the
+    /// command level for optimistic transactions. Only internal
+    /// optimizations may set this to true.
     Optimistic(bool),
-    // for_update_ts
+    /// Pessimistic transaction with for_update_ts
     Pessimistic(TimeStamp),
 }
 
@@ -470,20 +477,17 @@ impl<'a> PrewriteMutation<'a> {
         reader: &mut SnapshotReader<S>,
         need_load_data: bool,
     ) -> Result<LastWrite> {
-        // Check EXTRA_CF first
-        if let Some(cloud_reader) = reader.cloud_reader.as_mut() {
-            // Determine the threshold for newer conflict checking
-            let max_allowed_write = Some(self.determine_conflict_check_params().0);
+        // Check EXTRA_CF first.
+        let max_allowed_write = Some(self.determine_conflict_check_params().0);
 
-            find_extra_cf_conflict(
-                cloud_reader,
-                &self.key,
-                self.txn_props.start_ts,
-                max_allowed_write,
-                &self.txn_props.kind,
-                self.pessimistic_action,
-            )?;
-        }
+        find_extra_cf_conflict(
+            &mut reader.cloud_reader,
+            &self.key,
+            self.txn_props.start_ts,
+            max_allowed_write,
+            &self.txn_props.kind,
+            self.pessimistic_action,
+        )?;
 
         // Check WRITE CF for conflicts
         if !need_load_data {
@@ -554,13 +558,12 @@ impl<'a> PrewriteMutation<'a> {
     ) -> Result<()> {
         let (check_ts, conflict_reason) = self.determine_conflict_check_params();
 
-        if let Some(cloud_reader) = reader.cloud_reader.as_mut() {
-            if let Some((commit_ts, write)) = cloud_reader
-                .get_newer_from_write_cf(&self.key, check_ts)
-                .await?
-            {
-                self.handle_write_conflict(&write, commit_ts, conflict_reason, check_ts)?;
-            }
+        if let Some((commit_ts, write)) = reader
+            .cloud_reader
+            .get_newer_from_write_cf(&self.key, check_ts)
+            .await?
+        {
+            self.handle_write_conflict(&write, commit_ts, conflict_reason, check_ts)?;
         }
 
         Ok(())
@@ -871,14 +874,9 @@ impl<'a> PrewriteMutation<'a> {
     fn skip_constraint_check(&self) -> bool {
         match &self.txn_props.kind {
             TransactionKind::Optimistic(skip) => {
-                if *skip {
-                    warn!(
-                        "optimistic transaction should not skip constraint check";
-                        "start_ts" => self.txn_props.start_ts,
-                        "kind" => ?self.txn_props.kind,
-                        "key" => ?self.key,
-                    );
-                }
+                // For optimistic transactions, skip_constraint_check can be true in two cases:
+                // 1. Set by bulk range optimization when key range is proven empty
+                // 2. Set manually in requests (but this is blocked at command level)
                 *skip
             }
             TransactionKind::Pessimistic(_) => {
@@ -891,7 +889,7 @@ impl<'a> PrewriteMutation<'a> {
                     // For non-pessimistic-locked keys, do not skip constraint check when retrying.
                     // This intends to protect idempotency. Ref: https://github.com/tikv/tikv/issues/11187
                     SkipPessimisticCheck => {
-                        warn!(
+                        debug!(
                             "SkipPessimisticCheck is deprecated, should not be used";
                             "start_ts" => self.txn_props.start_ts,
                             "kind" => ?self.txn_props.kind,
@@ -1025,40 +1023,37 @@ async fn amend_pessimistic_lock<S: Snapshot>(
     mutation: &mut PrewriteMutation<'_>,
     reader: &mut SnapshotReader<S>,
 ) -> Result<()> {
-    // Check EXTRA CF
-    if let Some(cloud_reader) = reader.cloud_reader.as_mut() {
-        // For amend, any LOCK with commit_ts >= start_ts means the pessimistic lock was
-        // lost Check both self-rollback and newer LOCK records in a single scan
-        if let Some(user_meta) = cloud_reader.find_extra_cf_conflict_record(
-            &mutation.key,
-            Some(mutation.txn_props.start_ts),
-            Some(mutation.txn_props.start_ts), // Any LOCK > start_ts is a conflict
-        )? {
-            if user_meta.is_rollback() {
-                warn!(
-                    "prewrite failed (pessimistic lock not found): transaction has been rolled back";
-                    "start_ts" => mutation.txn_props.start_ts,
-                    "key" => %mutation.key
-                );
-            } else {
-                warn!(
-                    "prewrite failed (pessimistic lock not found): another transaction acquired lock";
-                    "start_ts" => mutation.txn_props.start_ts,
-                    "conflict_commit_ts" => user_meta.commit_ts,
-                    "key" => %mutation.key
-                );
-            }
-
-            MVCC_CONFLICT_COUNTER
-                .pipelined_acquire_pessimistic_lock_amend_fail
-                .inc();
-
-            return Err(ErrorInner::PessimisticLockNotFound {
-                start_ts: mutation.txn_props.start_ts,
-                key: mutation.key.clone().into_raw()?,
-            }
-            .into());
+    // For amend, any LOCK with commit_ts >= start_ts means the pessimistic lock was
+    // lost. Check both self-rollback and newer LOCK records in a single scan.
+    if let Some(user_meta) = reader.cloud_reader.find_extra_cf_conflict_record(
+        &mutation.key,
+        Some(mutation.txn_props.start_ts),
+        Some(mutation.txn_props.start_ts), // Any LOCK > start_ts is a conflict
+    )? {
+        if user_meta.is_rollback() {
+            warn!(
+                "prewrite failed (pessimistic lock not found): transaction has been rolled back";
+                "start_ts" => mutation.txn_props.start_ts,
+                "key" => %mutation.key
+            );
+        } else {
+            warn!(
+                "prewrite failed (pessimistic lock not found): another transaction acquired lock";
+                "start_ts" => mutation.txn_props.start_ts,
+                "conflict_commit_ts" => user_meta.commit_ts,
+                "key" => %mutation.key
+            );
         }
+
+        MVCC_CONFLICT_COUNTER
+            .pipelined_acquire_pessimistic_lock_amend_fail
+            .inc();
+
+        return Err(ErrorInner::PessimisticLockNotFound {
+            start_ts: mutation.txn_props.start_ts,
+            key: mutation.key.clone().into_raw()?,
+        }
+        .into());
     }
 
     // Check WRITE CF
