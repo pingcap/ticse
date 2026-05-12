@@ -906,7 +906,7 @@ fn execute_status(args: StatusArgs) {
 
     println!(
         "Encryption Enabled: {}",
-        encryption_cfg.as_ref().map_or(false, |c| c.enabled)
+        encryption_cfg.as_ref().is_some_and(|c| c.enabled)
     );
 
     let file_id_state = match parse_ids(&meta) {

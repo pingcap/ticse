@@ -1030,6 +1030,9 @@ fn test_serialize_encryption_meta_proposals() {
     let mut handler = PeerMsgHandler::new(&mut fsm, &mut raft_ctx);
     handler.propose_raft_command(req3, TraceContext::default(), Callback::None, None);
     assert!(fsm.peer.pending_encryption_meta_change.is_some());
+
+    set_properties(Some(GroupProperties::default()));
+    mark_shutdown();
 }
 
 #[test]
@@ -1119,6 +1122,9 @@ fn test_reject_merge_when_pending_encryption_meta_change() {
         let mut handler = PeerMsgHandler::new(&mut fsm, &mut raft_ctx);
         handler.check_merge_proposal(&req, None).unwrap();
     }
+
+    set_properties(Some(GroupProperties::default()));
+    mark_shutdown();
 }
 
 #[test]
@@ -2056,6 +2062,9 @@ fn test_preprocess_change_set_updates_encryption_key_before_apply() {
         meta2.get_current().get_data_key_id()
     );
     key1.switch_if_header_mismatch(header2).unwrap();
+
+    set_properties(Some(GroupProperties::default()));
+    mark_shutdown();
 }
 
 #[test]
@@ -2142,4 +2151,7 @@ fn test_preprocess_change_set_rejects_empty_encryption_meta() {
             .get_property(kvengine::ENCRYPTION_META_KEY)
             .is_none()
     );
+
+    set_properties(Some(GroupProperties::default()));
+    mark_shutdown();
 }
