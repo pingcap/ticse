@@ -133,6 +133,7 @@ pub struct Shard {
     pub(crate) estimated_ia_kv_size: AtomicU64,
     pub(crate) estimated_columnar_size: AtomicU64,
     pub(crate) estimated_columnar_kv_size: AtomicU64,
+    pub(crate) store_usage_stats: RwLock<ShardStoreUsageStats>,
 
     pub(crate) sst_max_ts: AtomicU64, // the max_ts of sst files (mem-tables excluded)
 
@@ -307,6 +308,7 @@ impl Shard {
             estimated_ia_kv_size: Default::default(),
             estimated_columnar_size: Default::default(),
             estimated_columnar_kv_size: Default::default(),
+            store_usage_stats: RwLock::new(ShardStoreUsageStats::default()),
             sst_max_ts: Default::default(),
             lv2plus_max_ts: Default::default(),
             lv2plus_tombs: Default::default(),
@@ -708,10 +710,32 @@ impl Shard {
     pub fn refresh_estimated_size_and_entries(&self) {
         let data = self.get_data();
         let sc_spec = self.get_storage_class_spec();
+        let shard_bound = self.data_bound();
 
-        let mut lv_stats = data.get_l0_stats();
+        let l0_stats = data.get_l0_stats();
+        let mut lv_stats = l0_stats.clone();
+        let mut store_usage_stats = ShardStoreUsageStats {
+            l0_table_size: l0_stats.data_size,
+            ..Default::default()
+        };
+        for l0_tbl in data.l0_tbls.as_slice() {
+            for cf in 0..NUM_CFS {
+                let Some(cf_tbl) = l0_tbl.get_cf(cf) else {
+                    continue;
+                };
+                if shard_bound.contains_bound(cf_tbl.data_bound()) {
+                    store_usage_stats.in_mem_filter_size += cf_tbl.in_mem_filter_size();
+                } else {
+                    store_usage_stats.in_mem_filter_size += cf_tbl.in_mem_filter_size() / 2;
+                }
+            }
+        }
         data.for_each_level(|cf, l| {
-            lv_stats.add(&data.get_level_stats(cf, l, &sc_spec), cf);
+            let level_stats = data.get_level_stats(cf, l, &sc_spec);
+            lv_stats.add(&level_stats, cf);
+            store_usage_stats.cf_level_sizes[cf][l.level - 1] = level_stats.data_size;
+            store_usage_stats.in_mem_index_size += level_stats.in_mem_index_size;
+            store_usage_stats.in_mem_filter_size += level_stats.in_mem_filter_size;
             false
         });
 
@@ -719,6 +743,26 @@ impl Shard {
             lv_stats.add(&data.get_columnar_level_stats(cl.level), WRITE_CF);
             false
         });
+
+        let mut vector_index_size = 0;
+        for vi in data.vector_indexes.get_all() {
+            for file in &vi.files {
+                vector_index_size += file.file_size();
+            }
+        }
+
+        let mut fts_size = 0;
+        for file in data.fts_levels.l0() {
+            fts_size += file.file().size();
+        }
+        for file in data.fts_levels.l1() {
+            fts_size += file.file().size();
+        }
+        for files in data.fts_levels.l2().values() {
+            for file in files {
+                fts_size += file.file().size();
+            }
+        }
 
         store_u64(
             &self.estimated_size,
@@ -746,6 +790,18 @@ impl Shard {
             lv_stats.lv1plus_min_max_lock_ts,
         );
         store_u64(&self.lv1_min_max_extra_ts, lv_stats.lv1_min_max_extra_ts);
+
+        store_usage_stats.total_data_size = l0_stats.data_size + lv_stats.columnar_size;
+        for cf in 0..NUM_CFS {
+            for level in 0..CF_LEVELS[cf] {
+                store_usage_stats.total_data_size += store_usage_stats.cf_level_sizes[cf][level];
+            }
+        }
+        store_usage_stats.total_data_size += vector_index_size + fts_size;
+        store_usage_stats.ia.data_size = lv_stats.ia_data_size;
+        store_usage_stats.ia.kv_size = lv_stats.ia_kv_size;
+        store_usage_stats.ia.num_shards = usize::from(sc_spec.is_specified());
+        *self.store_usage_stats.write().unwrap() = store_usage_stats;
 
         data.refresh_for_limiter(&self.tag());
     }
@@ -3038,6 +3094,8 @@ impl ShardDataCore {
                 stats.data_size += tbl.size() / 2;
                 stats.blob_size += tbl.in_use_total_blob_size / 2;
                 stats.entries += tbl.entries as u64 / 2;
+                stats.in_mem_index_size += tbl.in_mem_index_size() / 2;
+                stats.in_mem_filter_size += tbl.in_mem_filter_size() / 2;
                 if cf == WRITE_CF {
                     stats.kv_size += tbl.kv_size / 2;
                     if level.level >= 2 {
@@ -3050,6 +3108,8 @@ impl ShardDataCore {
                 stats.data_size += tbl.size();
                 stats.blob_size += tbl.in_use_total_blob_size;
                 stats.entries += tbl.entries as u64;
+                stats.in_mem_index_size += tbl.in_mem_index_size();
+                stats.in_mem_filter_size += tbl.in_mem_filter_size();
                 if cf == WRITE_CF {
                     stats.kv_size += tbl.kv_size;
                     if level.level >= 2 {
@@ -3074,7 +3134,10 @@ impl ShardDataCore {
             stats.max_ts = cmp::max(stats.max_ts, tbl.max_ts);
         });
         if cf == WRITE_CF {
-            stats.ia_kv_size = self.calc_storage_class_stats_for_level(level, sc_spec, &stats);
+            let (ia_data_size, ia_kv_size) =
+                self.calc_storage_class_stats_for_level(level, sc_spec, &stats);
+            stats.ia_data_size = ia_data_size;
+            stats.ia_kv_size = ia_kv_size;
         }
         stats
     }
@@ -3084,23 +3147,26 @@ impl ShardDataCore {
         level: &LevelHandler,
         sc_spec: &StorageClassSpec,
         stats: &LevelStatsLite,
-    ) -> u64 {
+    ) -> (u64, u64) {
         if sc_spec.must_be_ia() {
-            stats.kv_size
+            (stats.data_size, stats.kv_size)
         } else if sc_spec.can_be_ia() {
+            let mut ia_data_size = 0;
             let mut ia_kv_size = 0;
             level.tables.iter().enumerate().for_each(|(i, tbl)| {
                 if tbl.is_storage_class_ia() {
                     if self.is_over_bound_table(level, i, tbl) {
+                        ia_data_size += tbl.size() / 2;
                         ia_kv_size += tbl.kv_size / 2;
                     } else {
+                        ia_data_size += tbl.size();
                         ia_kv_size += tbl.kv_size;
                     }
                 }
             });
-            ia_kv_size
+            (ia_data_size, ia_kv_size)
         } else {
-            0
+            (0, 0)
         }
     }
 
