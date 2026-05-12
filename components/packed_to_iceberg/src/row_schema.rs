@@ -4,7 +4,9 @@ use std::sync::Arc;
 
 use api_version::{ApiV1, ApiV2, KvFormat};
 use futures::executor::block_on;
+use kvengine::SnapAccess;
 use kvproto::coprocessor::KeyRange;
+use rfstore::store::RegionSnapshot;
 use schema::schema::{ColumnInfo, TableInfo, convert_column_infos_to_tipb};
 use tidb_query_common::{
     storage::{IntervalRange, PointRange, Storage},
@@ -18,6 +20,8 @@ use tidb_query_executors::{
     BatchTableScanExecutor,
     interface::{BatchExecuteResult, BatchExecutor},
 };
+use tikv::{coprocessor::dag::TikvStorage, storage::txn::CloudStore};
+use txn_types::{TimeStamp, TsSet};
 
 use crate::{ErrorKind, Result, export::ExportColumns};
 
@@ -109,19 +113,102 @@ impl ExportRowSchema {
         self.append_key_values_to_columns::<ApiV2>(pairs, columns)
     }
 
+    pub(crate) async fn append_snapshot_range_to_columns(
+        &self,
+        read_ts: TimeStamp,
+        snap: SnapAccess,
+        start: &[u8],
+        end: &[u8],
+        columns: &mut ExportColumns,
+    ) -> Result<usize> {
+        tikv_util::init_task_local(async {
+            let storage = snapshot_storage(read_ts, snap);
+            let range = key_range_from_bounds(start, end);
+            self.append_storage_range_to_columns_async::<ApiV2, _>(
+                storage,
+                range,
+                columns,
+                None,
+                || TABLE_SCAN_DECODE_BATCH_ROWS,
+            )
+            .await
+        })
+        .await
+    }
+
+    pub(crate) async fn for_each_snapshot_range_decoded_batch(
+        &self,
+        read_ts: TimeStamp,
+        snap: SnapAccess,
+        start: &[u8],
+        end: &[u8],
+        mut next_batch_rows: impl FnMut() -> usize,
+        mut on_batch: impl FnMut(ExportColumns) -> Result<bool>,
+    ) -> Result<usize> {
+        tikv_util::init_task_local(async {
+            let storage = snapshot_storage(read_ts, snap);
+            let range = key_range_from_bounds(start, end);
+            self.for_each_storage_range_decoded_batch_async::<ApiV2, _>(
+                storage,
+                range,
+                None,
+                &mut next_batch_rows,
+                &mut on_batch,
+            )
+            .await
+        })
+        .await
+    }
+
     fn append_key_values_to_columns<F: KvFormat>(
         &self,
         pairs: Vec<(Vec<u8>, Vec<u8>)>,
         columns: &mut ExportColumns,
     ) -> Result<usize> {
-        self.validate_export_columns_shape(columns)?;
         if pairs.is_empty() {
+            self.validate_export_columns_shape(columns)?;
             return Ok(0);
         }
 
         let expected_rows = pairs.len();
         let range = covering_key_range(&pairs);
         let storage = KeyValuePairStorage::new(pairs);
+        block_on(self.append_storage_range_to_columns_async::<F, _>(
+            storage,
+            range,
+            columns,
+            Some(expected_rows),
+            || TABLE_SCAN_DECODE_BATCH_ROWS,
+        ))
+    }
+
+    async fn append_storage_range_to_columns_async<F: KvFormat, S: Storage>(
+        &self,
+        storage: S,
+        range: KeyRange,
+        columns: &mut ExportColumns,
+        expected_rows: Option<usize>,
+        mut next_batch_rows: impl FnMut() -> usize,
+    ) -> Result<usize> {
+        self.validate_export_columns_shape(columns)?;
+        self.for_each_storage_range_decoded_batch_async::<F, S>(
+            storage,
+            range,
+            expected_rows,
+            &mut next_batch_rows,
+            &mut |batch| columns.append_decoded_batch(batch).map(|_| true),
+        )
+        .await
+    }
+
+    async fn for_each_storage_range_decoded_batch_async<F: KvFormat, S: Storage>(
+        &self,
+        storage: S,
+        range: KeyRange,
+        expected_rows: Option<usize>,
+        next_batch_rows: &mut impl FnMut() -> usize,
+        on_batch: &mut impl FnMut(ExportColumns) -> Result<bool>,
+    ) -> Result<usize> {
         let table_scan = self.table_scan();
         let mut executor = BatchTableScanExecutor::<_, F>::new(
             storage,
@@ -139,18 +226,42 @@ impl ExportRowSchema {
 
         let mut appended_rows = 0;
         loop {
-            let result = block_on(executor.next_batch(TABLE_SCAN_DECODE_BATCH_ROWS));
-            appended_rows += self.append_batch_result(&result, columns)?;
+            let batch_rows = next_batch_rows();
+            if batch_rows == 0 {
+                return Err(ErrorKind::RawMessage(
+                    "table scan decode batch size must be positive".to_string(),
+                )
+                .into());
+            }
+            let result = executor.next_batch(batch_rows).await;
+            let mut batch_columns =
+                ExportColumns::from_schema_with_capacity(self, result.logical_rows.len());
+            let batch_appended_rows = match self.append_batch_result(&result, &mut batch_columns) {
+                Ok(rows) => rows,
+                Err(err) => {
+                    let partial_rows = batch_columns.row_count();
+                    if partial_rows > 0 {
+                        on_batch(batch_columns)?;
+                    }
+                    return Err(err);
+                }
+            };
+            appended_rows += batch_appended_rows;
+            if batch_appended_rows > 0 && !on_batch(batch_columns)? {
+                return Ok(appended_rows);
+            }
             match result.is_drained {
                 Ok(status) if status.stop() => {
-                    if appended_rows != expected_rows {
-                        return Err(ErrorKind::RawMessage(
-                            format_args!(
-                                "decoded {appended_rows} row(s) from {expected_rows} KV pair(s)"
+                    if let Some(expected_rows) = expected_rows {
+                        if appended_rows != expected_rows {
+                            return Err(ErrorKind::RawMessage(
+                                format_args!(
+                                    "decoded {appended_rows} row(s) from {expected_rows} KV pair(s)"
+                                )
+                                .to_string(),
                             )
-                            .to_string(),
-                        )
-                        .into());
+                            .into());
+                        }
                     }
                     return Ok(appended_rows);
                 }
@@ -255,6 +366,22 @@ impl ExportRowSchema {
             .map(|column| column.name.o.clone())
             .collect()
     }
+}
+
+fn snapshot_storage(
+    read_ts: TimeStamp,
+    snap: SnapAccess,
+) -> TikvStorage<CloudStore<RegionSnapshot>> {
+    let snapshot = RegionSnapshot::from_snapshot(snap, None, None);
+    let store = CloudStore::new(snapshot, read_ts.into_inner(), TsSet::All, false);
+    TikvStorage::new(store, false)
+}
+
+fn key_range_from_bounds(start: &[u8], end: &[u8]) -> KeyRange {
+    let mut range = KeyRange::default();
+    range.set_start(start.to_vec());
+    range.set_end(end.to_vec());
+    range
 }
 
 fn covering_key_range(pairs: &[(Vec<u8>, Vec<u8>)]) -> KeyRange {

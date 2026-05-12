@@ -23,12 +23,14 @@ kvengine = { workspace = true }
 kvenginepb = { workspace = true }
 kvproto = { workspace = true }
 parquet = { workspace = true }
+rfstore = { workspace = true }
 schema = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 tidb_query_common = { workspace = true }
 tidb_query_datatype = { workspace = true }
 tidb_query_executors = { workspace = true }
+tikv = { workspace = true }
 tikv_util = { workspace = true }
 tipb = { workspace = true }
 tokio = { workspace = true }

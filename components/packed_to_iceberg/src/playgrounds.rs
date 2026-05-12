@@ -669,8 +669,8 @@ fn profile_playground_tpcc_table_sample(
     };
     let scan_started = Instant::now();
     for (meta, shard_range) in shard_ranges {
-        let scanner = io.open_shard_scanner(read_ts, meta)?;
-        block_on(scanner.for_each_visible_kv_in_range_async(
+        let reader = io.open_shard_reader(read_ts, meta)?;
+        block_on(reader.for_each_visible_kv_in_range_async(
             shard_range.start(),
             shard_range.end(),
             |key, _, value| {

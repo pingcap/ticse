@@ -3,7 +3,10 @@
 use api_version::ApiV2;
 use iceberg::spec::NestedField as IcebergSpecNestedField;
 use schema::schema::{ColumnInfo, TableInfo};
-use tidb_query_datatype::codec::{Datum, table::encode_row_key_prefix};
+use tidb_query_datatype::codec::{
+    Datum,
+    table::{encode_row_key, encode_row_key_prefix},
+};
 
 use crate::{
     ErrorKind, Result, ResultContext, row_schema::ExportRowSchema, type_codec::tidb_to_iceberg,
@@ -100,14 +103,6 @@ impl ResolvedExportTable {
                 .collect(),
         })
     }
-
-    pub(crate) fn decode_columns(
-        &self,
-        row_schema: ExportRowSchema,
-        pairs: Vec<(Vec<u8>, Vec<u8>)>,
-    ) -> Result<ExportColumns> {
-        row_schema.decode_visible_key_values(pairs)
-    }
 }
 
 /// One table's decoded values, kept column-by-column in export column order.
@@ -134,19 +129,61 @@ impl ExportColumns {
         }
     }
 
-    pub(crate) fn append_visible_key_values(
-        &mut self,
-        row_schema: &ExportRowSchema,
-        pairs: Vec<(Vec<u8>, Vec<u8>)>,
-    ) -> Result<usize> {
-        row_schema.append_visible_key_values_to_columns(pairs, self)
+    pub(crate) fn append_decoded_batch(&mut self, batch: ExportColumns) -> Result<usize> {
+        if self.columns.len() != batch.columns.len() {
+            return Err(ErrorKind::RawMessage(
+                format_args!(
+                    "cannot append decoded batch with {} columns into {} columns",
+                    batch.columns.len(),
+                    self.columns.len()
+                )
+                .to_string(),
+            )
+            .into());
+        }
+        let row_count = batch
+            .columns
+            .first()
+            .map(|column| column.values.len())
+            .unwrap_or(0);
+        for (dest, src) in self.columns.iter().zip(&batch.columns) {
+            if dest.info.id != src.info.id {
+                return Err(ErrorKind::RawMessage(
+                    format_args!(
+                        "cannot append decoded column {} into {}",
+                        src.info.name.o, dest.info.name.o
+                    )
+                    .to_string(),
+                )
+                .into());
+            }
+            if src.values.len() != row_count {
+                return Err(ErrorKind::RawMessage(
+                    format_args!(
+                        "decoded column {} has {} row(s), expected {row_count}",
+                        src.info.name.o,
+                        src.values.len()
+                    )
+                    .to_string(),
+                )
+                .into());
+            }
+        }
+        for (dest, src) in self.columns.iter_mut().zip(batch.columns) {
+            dest.values.extend(src.values);
+        }
+        Ok(row_count)
+    }
+
+    pub(crate) fn row_count(&self) -> usize {
+        self.columns
+            .first()
+            .map(|column| column.values.len())
+            .unwrap_or(0)
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        match self.columns.first() {
-            Some(column) => column.values.is_empty(),
-            None => true,
-        }
+        self.row_count() == 0
     }
 }
 
@@ -255,6 +292,18 @@ impl TableRowKeyRange {
         } else {
             Vec::new()
         };
+        Self { start, end }
+    }
+
+    pub(crate) fn for_table(keyspace_id: u32, table_info: &TableInfo) -> Self {
+        if table_info.is_common_handle {
+            return Self::new(keyspace_id, table_info.id);
+        }
+        let mut start = ApiV2::get_keyspace_prefix_by_id(keyspace_id);
+        start.extend_from_slice(&encode_row_key(table_info.id, i64::MIN));
+        let mut end = ApiV2::get_keyspace_prefix_by_id(keyspace_id);
+        end.extend_from_slice(&encode_row_key(table_info.id, i64::MAX));
+        end.push(0);
         Self { start, end }
     }
 

@@ -93,13 +93,19 @@ pub(crate) fn clipped_shard_scan_ranges(
         .collect()
 }
 
-/// Range scanner for packed backup snapshots.
+/// Reader for packed backup snapshot shards.
 ///
-/// The normal data path opens this scanner for one shard task. Schema loading
+/// The normal data path opens this reader for one shard task. Schema loading
 /// opens a cached-shard variant for the bounded metadata key range only.
-pub(crate) struct PackedSnapshotScanner {
+pub(crate) struct PackedSnapshotReader {
     read_ts: TimeStamp,
     source: PackedSnapshotSource,
+}
+
+pub(crate) struct PackedSnapshotRange {
+    pub(crate) snap: SnapAccess,
+    pub(crate) start: Vec<u8>,
+    pub(crate) end: Vec<u8>,
 }
 
 enum PackedSnapshotSource {
@@ -112,7 +118,7 @@ enum PackedSnapshotSource {
     },
 }
 
-impl PackedSnapshotScanner {
+impl PackedSnapshotReader {
     pub(crate) fn from_change_sets(
         read_ts: TimeStamp,
         metas: Vec<ShardMeta>,
@@ -160,17 +166,13 @@ impl PackedSnapshotScanner {
         }
     }
 
-    pub(crate) async fn for_each_visible_kv_in_range_async<F>(
+    pub(crate) async fn snapshot_ranges_in_range(
         &self,
         start: &[u8],
         end: &[u8],
-        mut f: F,
-    ) -> Result<(), String>
-    where
-        F: FnMut(&[u8], UserMeta, &[u8]) -> bool,
-    {
+    ) -> Result<Vec<PackedSnapshotRange>, String> {
         if start >= end {
-            return Ok(());
+            return Ok(Vec::new());
         }
 
         let snaps =
@@ -189,7 +191,7 @@ impl PackedSnapshotScanner {
                 }
             };
 
-        let mut key_buf = Vec::new();
+        let mut ranges = Vec::new();
         let mut seek_key = start.to_vec();
         let mut covered_until = start.to_vec();
         for snap in snaps {
@@ -200,15 +202,45 @@ impl PackedSnapshotScanner {
             }
             if snap_start > covered_until.as_slice() {
                 return Err(
-                    "packed snapshot scanner range is not covered by configured shards".to_string(),
+                    "packed snapshot reader range is not covered by configured shards".to_string(),
                 );
             }
 
+            let range_start = seek_key.as_slice().max(snap_start).to_vec();
+            let range_end = snap_end.min(end).to_vec();
+            let reaches_end = snap_end >= end;
+            let next_seek_key = snap_end.to_vec();
+            ranges.push(PackedSnapshotRange {
+                snap,
+                start: range_start,
+                end: range_end,
+            });
+            if reaches_end {
+                return Ok(ranges);
+            }
+            seek_key = next_seek_key.clone();
+            covered_until = next_seek_key;
+        }
+        Err("packed snapshot reader range is not covered by configured shards".to_string())
+    }
+
+    pub(crate) async fn for_each_visible_kv_in_range_async<F>(
+        &self,
+        start: &[u8],
+        end: &[u8],
+        mut f: F,
+    ) -> Result<(), String>
+    where
+        F: FnMut(&[u8], UserMeta, &[u8]) -> bool,
+    {
+        let snapshot_ranges = self.snapshot_ranges_in_range(start, end).await?;
+        let mut key_buf = Vec::new();
+        for snapshot_range in snapshot_ranges {
             if !self
-                .scan_snap(
-                    &snap,
-                    seek_key.as_slice().max(snap_start),
-                    snap_end.min(end),
+                .read_visible_kvs_from_snapshot(
+                    &snapshot_range.snap,
+                    &snapshot_range.start,
+                    &snapshot_range.end,
                     &mut f,
                     &mut key_buf,
                 )
@@ -216,18 +248,11 @@ impl PackedSnapshotScanner {
             {
                 return Ok(());
             }
-            if snap.get_end_key() >= end {
-                return Ok(());
-            }
-            seek_key.clear();
-            seek_key.extend_from_slice(snap.get_end_key());
-            covered_until.clear();
-            covered_until.extend_from_slice(snap.get_end_key());
         }
-        Err("packed snapshot scanner range is not covered by configured shards".to_string())
+        Ok(())
     }
 
-    async fn scan_snap<F>(
+    async fn read_visible_kvs_from_snapshot<F>(
         &self,
         snap: &SnapAccess,
         seek_key: &[u8],
@@ -266,7 +291,7 @@ impl PackedSnapshotScanner {
 }
 
 #[async_trait]
-impl KvScanner for PackedSnapshotScanner {
+impl KvScanner for PackedSnapshotReader {
     async fn scan(
         &self,
         start: &[u8],
@@ -275,7 +300,7 @@ impl KvScanner for PackedSnapshotScanner {
     ) -> Result<Vec<KvPair>, String> {
         if start_ts != self.read_ts {
             return Err(format!(
-                "packed snapshot scanner fixed at read_ts {}, got {}",
+                "packed snapshot reader fixed at read_ts {}, got {}",
                 self.read_ts.into_inner(),
                 start_ts.into_inner()
             ));
@@ -316,6 +341,6 @@ async fn load_snap_from_change_set(
     snap_ctx: &SnapCtx,
     meta: &ShardMeta,
 ) -> kvengine::Result<SnapAccess> {
-    let tag = format!("packed_snapshot_scanner_{}", meta.tag());
+    let tag = format!("packed_snapshot_reader_{}", meta.tag());
     SnapAccess::from_change_set(&tag, snap_ctx, meta.to_change_set(), true).await
 }

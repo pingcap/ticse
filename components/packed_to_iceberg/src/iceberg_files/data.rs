@@ -21,7 +21,7 @@ use crate::{
     ResolvedExportTable, Result, ResultContext,
     context::{PackedExportContext, PackedExportIo, PackedExportObjectWriter},
     export::TableRowKeyRange,
-    snapshot_reader::PackedSnapshotScanner,
+    snapshot_reader::PackedSnapshotReader,
 };
 
 impl IcebergDataFileFacts {
@@ -328,15 +328,15 @@ fn scan_initial_shard_range(
     sender: &mpsc::Sender<Result<InitialScannedShardBatch>>,
     row_limit: usize,
 ) -> Result<bool> {
-    let scanner = io.open_shard_scanner(read_ts, shard.meta)?;
+    let reader = io.open_shard_reader(read_ts, shard.meta)?;
     InitialShardScanStream::new(table, schema_batch, shard.shard_idx, sender, row_limit)?
-        .scan_range(io, &scanner, &shard.range)
+        .scan_range(io, read_ts, &reader, &shard.range)
 }
 
-/// Stateful row-chunk builder for one shard-aligned scanner pass.
+/// Stateful row-chunk builder for one shard-aligned snapshot pass.
 ///
-/// Keeping one pass per shard avoids reopening the same shard iterator for
-/// every row-limited Parquet chunk while preserving bounded chunk handoff.
+/// Keeping one pass per shard avoids reopening the same shard reader for every
+/// row-limited Parquet chunk while preserving bounded chunk handoff.
 struct InitialShardScanStream<'a> {
     table: &'a ResolvedExportTable,
     schema_batch: &'a IcebergColumnBatch,
@@ -344,11 +344,9 @@ struct InitialShardScanStream<'a> {
     shard_idx: usize,
     sender: &'a mpsc::Sender<Result<InitialScannedShardBatch>>,
     columns: ExportColumns,
-    pending_pairs: Vec<(Vec<u8>, Vec<u8>)>,
     row_count: usize,
     row_limit: usize,
     chunk_started: Instant,
-    scan_error: Option<crate::Error>,
     receiver_open: bool,
 }
 
@@ -368,13 +366,11 @@ impl<'a> InitialShardScanStream<'a> {
             schema_batch,
             row_schema,
             columns,
-            pending_pairs: Vec::with_capacity(INITIAL_DATA_FILE_DECODE_BATCH_ROWS),
             shard_idx,
             sender,
             row_count: 0,
             row_limit,
             chunk_started: Instant::now(),
-            scan_error: None,
             receiver_open: true,
         })
     }
@@ -382,77 +378,65 @@ impl<'a> InitialShardScanStream<'a> {
     fn scan_range(
         mut self,
         io: &PackedExportIo,
-        scanner: &PackedSnapshotScanner,
+        read_ts: txn_types::TimeStamp,
+        reader: &PackedSnapshotReader,
         range: &TableRowKeyRange,
     ) -> Result<bool> {
-        io.runtime()
-            .block_on(scanner.for_each_visible_kv_in_range_async(
-                range.start(),
-                range.end(),
-                |key, _, value| self.push_visible_key_value(key, value),
-            ))
+        let snapshot_ranges = io
+            .runtime()
+            .block_on(reader.snapshot_ranges_in_range(range.start(), range.end()))
             .map_err(|e| ErrorKind::RawMessage(e.to_string()))?;
-        if let Some(err) = self.scan_error {
-            return Err(err);
-        }
-        if !self.receiver_open {
-            return Ok(false);
+        for snapshot_range in snapshot_ranges {
+            if !self.scan_snapshot_range(
+                io,
+                read_ts,
+                snapshot_range.snap,
+                &snapshot_range.start,
+                &snapshot_range.end,
+            )? {
+                self.receiver_open = false;
+                return Ok(false);
+            }
         }
         self.finish()
     }
 
-    fn push_visible_key_value(&mut self, key: &[u8], value: &[u8]) -> bool {
-        self.pending_pairs.push((key.to_vec(), value.to_vec()));
-        let remaining_rows = self.row_limit - self.row_count;
-        let decode_rows = remaining_rows.min(INITIAL_DATA_FILE_DECODE_BATCH_ROWS);
-        if self.pending_pairs.len() < decode_rows {
-            return true;
-        }
-        match self.drain_pending_pairs() {
-            Ok(true) => true,
-            Ok(false) => {
-                self.receiver_open = false;
-                false
-            }
-            Err(err) => {
-                self.scan_error = Some(err);
-                false
-            }
-        }
-    }
-
-    fn drain_pending_pairs(&mut self) -> Result<bool> {
-        if self.pending_pairs.is_empty() {
-            return Ok(true);
-        }
-        let pending_pairs = mem::replace(
-            &mut self.pending_pairs,
-            Vec::with_capacity(INITIAL_DATA_FILE_DECODE_BATCH_ROWS),
-        );
-        let pending_row_count = pending_pairs.len();
-        let decoded_rows = self
-            .columns
-            .append_visible_key_values(&self.row_schema, pending_pairs)?;
-        if decoded_rows != pending_row_count {
-            return Err(ErrorKind::RawMessage(
-                format_args!(
-                    "decoded {decoded_rows} row(s) from {pending_row_count} pending KV pair(s)"
-                )
-                .to_string(),
-            )
-            .into());
-        }
-        self.row_count += decoded_rows;
-        if self.row_count < self.row_limit {
-            return Ok(true);
-        }
-        self.flush(self.chunk_started.elapsed())
+    fn scan_snapshot_range(
+        &mut self,
+        io: &PackedExportIo,
+        read_ts: txn_types::TimeStamp,
+        snap: kvengine::SnapAccess,
+        start: &[u8],
+        end: &[u8],
+    ) -> Result<bool> {
+        let row_count = std::cell::Cell::new(self.row_count);
+        let receiver_open = std::cell::Cell::new(true);
+        let row_limit = self.row_limit;
+        let row_schema = self.row_schema.clone();
+        io.runtime()
+            .block_on(row_schema.for_each_snapshot_range_decoded_batch(
+                read_ts,
+                snap,
+                start,
+                end,
+                || (row_limit - row_count.get()).min(INITIAL_DATA_FILE_DECODE_BATCH_ROWS),
+                |batch| {
+                    let decoded_rows = self.columns.append_decoded_batch(batch)?;
+                    self.row_count += decoded_rows;
+                    row_count.set(self.row_count);
+                    if self.row_count < self.row_limit {
+                        return Ok(true);
+                    }
+                    let sent = self.flush(self.chunk_started.elapsed())?;
+                    row_count.set(self.row_count);
+                    receiver_open.set(sent);
+                    Ok(sent)
+                },
+            ))?;
+        Ok(receiver_open.get())
     }
 
     fn finish(&mut self) -> Result<bool> {
-        if !self.drain_pending_pairs()? {
-            return Ok(false);
-        }
         if self.row_count == 0 {
             return Ok(true);
         }
@@ -490,7 +474,7 @@ fn send_initial_scan_batch(
     sender: &mpsc::Sender<Result<InitialScannedShardBatch>>,
     mut batch: Result<InitialScannedShardBatch>,
 ) -> bool {
-    // Row-limit flushes happen inside the scanner's async iterator callback.
+    // Row-limit flushes happen inside the snapshot scan loop.
     // Use try-send backpressure here instead of Tokio's blocking_send, which
     // panics when called from an entered runtime.
     loop {
@@ -755,7 +739,7 @@ impl PackedExportContext {
         &self,
         table: &ResolvedExportTable,
     ) -> Vec<InitialShardScanTask> {
-        let range = TableRowKeyRange::new(self.keyspace_id(), table.table_info.id);
+        let range = TableRowKeyRange::for_table(self.keyspace_id(), &table.table_info);
         self.shard_scan_ranges_with_metas(&range)
             .into_iter()
             .enumerate()

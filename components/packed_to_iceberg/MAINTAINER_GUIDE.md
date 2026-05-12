@@ -8,7 +8,7 @@ Synchronous tests, helpers, and playgrounds must enter Tokio at their boundary b
 
 ## Packed snapshot reader boundary
 
-`src/snapshot_reader.rs` is intentionally packed-export specific. It materializes `SnapAccess` from packed backup shard `ChangeSet`s through the packed-content DFS and scans visible write-CF rows at a fixed read timestamp. Do not add live-kvengine restore behavior, local-file preparation, or unloaded-table loading to this reader; those belong to kvengine/native restore paths, not packed-to-Iceberg export.
+`src/snapshot_reader.rs` is intentionally packed-export specific. It materializes `SnapAccess` from packed backup shard `ChangeSet`s through the packed-content DFS, clips requested ranges to covered shard snapshots, and still supports visible write-CF KV reads for schema/playground callers at a fixed read timestamp. Do not add live-kvengine restore behavior, local-file preparation, or unloaded-table loading to this reader; those belong to kvengine/native restore paths, not packed-to-Iceberg export.
 
 ## Type mapping maintenance
 

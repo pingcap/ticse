@@ -34,7 +34,7 @@ use crate::{
         metadata::ObjectLocation,
     },
     snapshot_reader::{
-        PackedSnapshotScanner, clipped_shard_count, clipped_shard_scan_ranges,
+        PackedSnapshotReader, clipped_shard_count, clipped_shard_scan_ranges,
         new_packed_snapshot_read_ctx, new_packed_snapshot_txn_chunk_manager, sorted_metas,
     },
 };
@@ -140,29 +140,29 @@ impl PackedExportIo {
         }
     }
 
-    pub(crate) fn open_shard_scanner(
+    pub(crate) fn open_shard_reader(
         self: &Arc<Self>,
         read_ts: TimeStamp,
         meta: ShardMeta,
-    ) -> Result<PackedSnapshotScanner> {
+    ) -> Result<PackedSnapshotReader> {
         #[cfg(any(test, feature = "testexport"))]
         if self.preloaded_snaps.is_some() {
-            return self.open_cached_snap_access_scanner(read_ts, vec![meta]);
+            return self.open_cached_snap_access_reader(read_ts, vec![meta]);
         }
 
-        Ok(PackedSnapshotScanner::from_change_sets(
+        Ok(PackedSnapshotReader::from_change_sets(
             read_ts,
             vec![meta],
             self.snapshot_read_ctx(),
         ))
     }
 
-    pub(crate) async fn open_cached_schema_scanner(
+    pub(crate) async fn open_cached_schema_reader(
         self: &Arc<Self>,
         keyspace_id: u32,
         read_ts: TimeStamp,
         shard_metas: &[ShardMeta],
-    ) -> Result<PackedSnapshotScanner> {
+    ) -> Result<PackedSnapshotReader> {
         let (schema_start, schema_end) = schema_cache_range(keyspace_id);
         let metas = clipped_shard_scan_ranges(shard_metas, &schema_start, &schema_end)
             .into_iter()
@@ -171,10 +171,10 @@ impl PackedExportIo {
 
         #[cfg(any(test, feature = "testexport"))]
         if self.preloaded_snaps.is_some() {
-            return self.open_cached_snap_access_scanner(read_ts, metas);
+            return self.open_cached_snap_access_reader(read_ts, metas);
         }
 
-        PackedSnapshotScanner::from_cached_change_sets(read_ts, metas, self.snapshot_read_ctx())
+        PackedSnapshotReader::from_cached_change_sets(read_ts, metas, self.snapshot_read_ctx())
             .await
             .map_err(|e| ErrorKind::RawMessage(e).into())
     }
@@ -196,11 +196,11 @@ impl PackedExportIo {
     }
 
     #[cfg(any(test, feature = "testexport"))]
-    fn open_cached_snap_access_scanner(
+    fn open_cached_snap_access_reader(
         &self,
         read_ts: TimeStamp,
         metas: Vec<ShardMeta>,
-    ) -> Result<PackedSnapshotScanner> {
+    ) -> Result<PackedSnapshotReader> {
         let snaps = self.preloaded_snaps.as_ref().ok_or_else(|| {
             crate::Error::from(ErrorKind::RawMessage(
                 "packed export test IO has no preloaded snapshots".to_string(),
@@ -221,9 +221,7 @@ impl PackedExportIo {
                     })
             })
             .collect::<Result<Vec<_>>>()?;
-        Ok(PackedSnapshotScanner::from_cached_snapshots(
-            read_ts, cached,
-        ))
+        Ok(PackedSnapshotReader::from_cached_snapshots(read_ts, cached))
     }
 
     pub(crate) fn runtime(&self) -> &tokio::runtime::Runtime {
@@ -487,11 +485,11 @@ impl PackedExportContext {
     /// Load all TiDB schema metadata visible in this packed snapshot.
     pub async fn load_schema(&mut self) -> Result<Vec<DbInfo>> {
         let keyspace_prefix = ApiV2::get_keyspace_prefix_by_id(self.keyspace_id());
-        let scanner = self
+        let reader = self
             .io
-            .open_cached_schema_scanner(self.keyspace_id, self.read_ts, &self.shard_metas)
+            .open_cached_schema_reader(self.keyspace_id, self.read_ts, &self.shard_metas)
             .await?;
-        let scanner: Arc<dyn KvScanner> = Arc::new(scanner);
+        let scanner: Arc<dyn KvScanner> = Arc::new(reader);
         load_schema(scanner, &keyspace_prefix, self.read_ts)
             .await
             .map_err(|e| ErrorKind::RawMessage(e.to_string()))
@@ -505,7 +503,7 @@ impl PackedExportContext {
     ) -> Result<ExportColumns> {
         self.scan_table_columns_in_range(
             table,
-            &TableRowKeyRange::new(self.keyspace_id(), table.table_info.id),
+            &TableRowKeyRange::for_table(self.keyspace_id(), &table.table_info),
         )
         .await
     }
@@ -525,7 +523,7 @@ impl PackedExportContext {
         &mut self,
         table: &ResolvedExportTable,
     ) -> Result<Vec<IcebergColumnBatch>> {
-        let range = TableRowKeyRange::new(self.keyspace_id(), table.table_info.id);
+        let range = TableRowKeyRange::for_table(self.keyspace_id(), &table.table_info);
         let mut batches = Vec::with_capacity(self.shard_count(&range).max(1));
         for shard_range in self.shard_scan_ranges(&range) {
             let columns = self
@@ -644,18 +642,26 @@ async fn scan_table_columns(
     shard_ranges: Vec<(ShardMeta, TableRowKeyRange)>,
 ) -> Result<ExportColumns> {
     let row_schema = crate::ExportRowSchema::new(&table.table_info)?;
-    let mut pairs = Vec::new();
+    let mut columns = ExportColumns::from_schema_with_capacity(&row_schema, 0);
     for (meta, range) in shard_ranges {
-        let scanner = io.open_shard_scanner(read_ts, meta)?;
-        scanner
-            .for_each_visible_kv_in_range_async(range.start(), range.end(), |key, _, value| {
-                pairs.push((key.to_vec(), value.to_vec()));
-                true
-            })
+        let reader = io.open_shard_reader(read_ts, meta)?;
+        let snapshot_ranges = reader
+            .snapshot_ranges_in_range(range.start(), range.end())
             .await
             .map_err(|e| ErrorKind::RawMessage(e.to_string()))?;
+        for snapshot_range in snapshot_ranges {
+            row_schema
+                .append_snapshot_range_to_columns(
+                    read_ts,
+                    snapshot_range.snap,
+                    &snapshot_range.start,
+                    &snapshot_range.end,
+                    &mut columns,
+                )
+                .await?;
+        }
     }
-    table.decode_columns(row_schema, pairs)
+    Ok(columns)
 }
 
 fn schema_cache_range(keyspace_id: u32) -> (Vec<u8>, Vec<u8>) {
@@ -697,10 +703,10 @@ mod tests {
     use txn_types::TimeStamp;
 
     use super::*;
-    use crate::{export::TableRowKeyRange, snapshot_reader::PackedSnapshotScanner, test_util::*};
+    use crate::{export::TableRowKeyRange, snapshot_reader::PackedSnapshotReader, test_util::*};
 
     #[test]
-    fn packed_export_context_uses_packed_backup_snapshot_scanner() {
+    fn packed_export_context_uses_packed_backup_snapshot_reader() {
         let keyspace_start = ApiV2::get_keyspace_prefix_by_id(KEYSPACE_ID);
         let mut mid = keyspace_start.clone();
         mid.extend_from_slice(b"m");
@@ -825,13 +831,13 @@ mod tests {
         let shard = engine.get_shard(1).unwrap();
         let snap = shard.new_snap_access();
         let meta = ShardMeta::new(1, &snap.display());
-        let scanner =
-            PackedSnapshotScanner::from_snap_accesses(TimeStamp::new(1), vec![(meta, snap)]);
+        let reader =
+            PackedSnapshotReader::from_snap_accesses(TimeStamp::new(1), vec![(meta, snap)]);
 
         let mut broad_start = ApiV2::get_keyspace_prefix_by_id(KEYSPACE_ID);
         broad_start.extend_from_slice(&encode_row_key(table_id, i64::MIN));
-        let broad_pairs = block_on(<PackedSnapshotScanner as KvScanner>::scan(
-            &scanner,
+        let broad_pairs = block_on(<PackedSnapshotReader as KvScanner>::scan(
+            &reader,
             &broad_start,
             &ApiV2::get_keyspace_end_by_id(KEYSPACE_ID),
             TimeStamp::new(1),
@@ -839,8 +845,8 @@ mod tests {
         .unwrap();
 
         let (start, end) = TableRowKeyRange::new(KEYSPACE_ID, table_id).into_bounds();
-        let pairs = block_on(<PackedSnapshotScanner as KvScanner>::scan(
-            &scanner,
+        let pairs = block_on(<PackedSnapshotReader as KvScanner>::scan(
+            &reader,
             &start,
             &end,
             TimeStamp::new(1),
