@@ -322,7 +322,27 @@ pub(crate) fn try_remote_dag_handler(
     req_ctx: &ReqContext,
     remote_ctx: Option<RemoteContext>,
     paging_size: Option<u64>,
+    paging_size_bytes: Option<u64>,
 ) -> Option<Box<dyn RequestHandler>> {
+    try_remote_dag_dispatcher(
+        snap,
+        dag,
+        req_ctx,
+        remote_ctx,
+        paging_size,
+        paging_size_bytes,
+    )
+    .map(|handler| handler.into_boxed())
+}
+
+fn try_remote_dag_dispatcher(
+    snap: Option<&kvengine::SnapAccess>,
+    dag: &DagRequest,
+    req_ctx: &ReqContext,
+    remote_ctx: Option<RemoteContext>,
+    paging_size: Option<u64>,
+    paging_size_bytes: Option<u64>,
+) -> Option<RemoteDagDispatcher> {
     let Some(remote_ctx) = remote_ctx else {
         observe_remote_offload_decision(OFFLOAD_DECISION_LOCAL, OFFLOAD_REASON_NO_REMOTE_CTX);
         return None;
@@ -421,21 +441,24 @@ pub(crate) fn try_remote_dag_handler(
     // Set the `paging_size` to a large enough value to reduce the number of
     // requests.
     cop_req.paging_size = u32::MAX as u64;
-    let handler = Some(
-        RemoteDagDispatcher::new(
-            cop_req,
-            snap,
-            ranges,
-            req_ctx.bypass_locks.clone(),
-            remote_ctx,
-            worker_addr,
-            tag,
-            req_ctx.deadline,
-        )
-        .into_boxed(),
+    // Preserve byte-budget paging when the request is offloaded to a remote
+    // worker. Without this, R7 requests carry the budget to TiKV but lose it
+    // before worker execution, so every response drains the whole region.
+    if let Some(paging_size_bytes) = paging_size_bytes {
+        cop_req.paging_size_bytes = paging_size_bytes;
+    }
+    let handler = RemoteDagDispatcher::new(
+        cop_req,
+        snap,
+        ranges,
+        req_ctx.bypass_locks.clone(),
+        remote_ctx,
+        worker_addr,
+        tag,
+        req_ctx.deadline,
     );
     observe_remote_offload_decision(OFFLOAD_DECISION_OFFLOAD, OFFLOAD_REASON_OFFLOAD);
-    handler
+    Some(handler)
 }
 
 fn is_index_full_scan(dag: &DagRequest) -> bool {
@@ -988,7 +1011,7 @@ mod tests {
             .get();
         let req_ctx = ReqContext::default_for_test();
         let dag = DagRequest::default();
-        assert!(try_remote_dag_handler(None, &dag, &req_ctx, None, None).is_none());
+        assert!(try_remote_dag_handler(None, &dag, &req_ctx, None, None, None).is_none());
         let after = COPR_REMOTE_OFFLOAD_DECISION_COUNTER
             .with_label_values(&[OFFLOAD_DECISION_LOCAL, OFFLOAD_REASON_NO_REMOTE_CTX])
             .get();
@@ -1014,7 +1037,9 @@ mod tests {
             "".to_string(),
         )
         .unwrap();
-        assert!(try_remote_dag_handler(None, &dag, &req_ctx, Some(remote_ctx), None).is_none());
+        assert!(
+            try_remote_dag_handler(None, &dag, &req_ctx, Some(remote_ctx), None, None).is_none()
+        );
         let after = COPR_REMOTE_OFFLOAD_DECISION_COUNTER
             .with_label_values(&[OFFLOAD_DECISION_LOCAL, OFFLOAD_REASON_NO_SNAPSHOT])
             .get();
@@ -1044,7 +1069,8 @@ mod tests {
         .unwrap();
         let snap = new_test_snap_access();
         assert!(
-            try_remote_dag_handler(Some(&snap), &dag, &req_ctx, Some(remote_ctx), None).is_none()
+            try_remote_dag_handler(Some(&snap), &dag, &req_ctx, Some(remote_ctx), None, None)
+                .is_none()
         );
         let after = COPR_REMOTE_OFFLOAD_DECISION_COUNTER
             .with_label_values(&[OFFLOAD_DECISION_LOCAL, OFFLOAD_REASON_NO_WORKER])
@@ -1073,7 +1099,8 @@ mod tests {
         .unwrap();
         let snap = new_test_snap_access();
         assert!(
-            try_remote_dag_handler(Some(&snap), &dag, &req_ctx, Some(remote_ctx), None).is_none()
+            try_remote_dag_handler(Some(&snap), &dag, &req_ctx, Some(remote_ctx), None, None)
+                .is_none()
         );
         let after = COPR_REMOTE_OFFLOAD_DECISION_COUNTER
             .with_label_values(&[OFFLOAD_DECISION_LOCAL, OFFLOAD_REASON_NOT_DAG])
@@ -1105,7 +1132,8 @@ mod tests {
         .unwrap();
         let snap = new_test_snap_access();
         assert!(
-            try_remote_dag_handler(Some(&snap), &dag, &req_ctx, Some(remote_ctx), None).is_none()
+            try_remote_dag_handler(Some(&snap), &dag, &req_ctx, Some(remote_ctx), None, None)
+                .is_none()
         );
         let after = COPR_REMOTE_OFFLOAD_DECISION_COUNTER
             .with_label_values(&[OFFLOAD_DECISION_LOCAL, OFFLOAD_REASON_NOT_LAZY_PATTERN])
@@ -1136,7 +1164,8 @@ mod tests {
         .unwrap();
         let snap = new_test_snap_access();
         assert!(
-            try_remote_dag_handler(Some(&snap), &dag, &req_ctx, Some(remote_ctx), None).is_none()
+            try_remote_dag_handler(Some(&snap), &dag, &req_ctx, Some(remote_ctx), None, None)
+                .is_none()
         );
         let after = COPR_REMOTE_OFFLOAD_DECISION_COUNTER
             .with_label_values(&[OFFLOAD_DECISION_LOCAL, OFFLOAD_REASON_LAZY_NO_HISTORY])
@@ -1177,7 +1206,8 @@ mod tests {
         );
         let snap = new_test_snap_access();
         assert!(
-            try_remote_dag_handler(Some(&snap), &dag, &req_ctx, Some(remote_ctx), None).is_none()
+            try_remote_dag_handler(Some(&snap), &dag, &req_ctx, Some(remote_ctx), None, None)
+                .is_none()
         );
         let after = COPR_REMOTE_OFFLOAD_DECISION_COUNTER
             .with_label_values(&[OFFLOAD_DECISION_LOCAL, OFFLOAD_REASON_LAZY_BELOW_THRESHOLD])
@@ -1217,6 +1247,7 @@ mod tests {
                 &req_ctx,
                 Some(remote_ctx),
                 Some(REMOTE_MIN_PAGING_SIZE),
+                None,
             )
             .is_none()
         );
@@ -1264,7 +1295,8 @@ mod tests {
         );
         let snap = new_test_snap_access();
         assert!(
-            try_remote_dag_handler(Some(&snap), &dag, &req_ctx, Some(remote_ctx), None).is_none()
+            try_remote_dag_handler(Some(&snap), &dag, &req_ctx, Some(remote_ctx), None, None)
+                .is_none()
         );
 
         let reason_after = COPR_REMOTE_OFFLOAD_DECISION_COUNTER
@@ -1301,7 +1333,8 @@ mod tests {
         .unwrap();
         let snap = new_test_snap_access();
         assert!(
-            try_remote_dag_handler(Some(&snap), &dag, &req_ctx, Some(remote_ctx), None).is_some()
+            try_remote_dag_handler(Some(&snap), &dag, &req_ctx, Some(remote_ctx), None, None)
+                .is_some()
         );
 
         let reason_after = COPR_REMOTE_OFFLOAD_DECISION_COUNTER
@@ -1311,6 +1344,40 @@ mod tests {
 
         assert_eq!(reason_after, reason_before + 1);
         assert!(dag_estimated_after > dag_estimated_before);
+    }
+
+    #[test]
+    fn test_try_remote_dag_dispatcher_preserves_paging_size_bytes() {
+        let req_ctx = req_ctx_with_lazy_pattern(None);
+        let mut dag = DagRequest::default();
+        dag.mut_executors()
+            .push(new_table_scan_executor(1, vec![1, 2, 3]));
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let remote_ctx = RemoteContext::new(
+            "http://remote-worker".to_string(),
+            "http://cop-worker".to_string(),
+            0,
+            2,
+            Duration::from_millis(10),
+            Arc::new(security::SecurityManager::default()),
+            runtime.handle().clone(),
+            "".to_string(),
+        )
+        .unwrap();
+        let snap = new_test_snap_access();
+
+        let handler = try_remote_dag_dispatcher(
+            Some(&snap),
+            &dag,
+            &req_ctx,
+            Some(remote_ctx),
+            None,
+            Some(4 * 1024 * 1024),
+        )
+        .unwrap();
+
+        assert_eq!(handler.req.get_paging_size_bytes(), 4 * 1024 * 1024);
+        assert_eq!(handler.req.get_paging_size(), u32::MAX as u64);
     }
 
     fn new_table_scan_executor(tbl_id: i64, col_ids: Vec<i64>) -> tipb::Executor {

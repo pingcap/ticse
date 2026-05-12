@@ -431,6 +431,7 @@ impl<E: Engine> Endpoint<E> {
                         req_ctx,
                         remote_ctx,
                         paging_size,
+                        paging_size_bytes,
                     ) {
                         with_tls_tracker(|tracker| {
                             tracker.req_info.is_remote = true;
