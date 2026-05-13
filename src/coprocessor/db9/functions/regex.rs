@@ -1,14 +1,22 @@
 use super::super::*;
 
+fn db9_regex_cache() -> std::sync::MutexGuard<'static, LruCache<String, fancy_regex::Regex>> {
+    // Regex cache entries are rebuildable. Recovering a poisoned cache avoids
+    // turning one failed regex request into process-wide panics.
+    DB9_REGEX_CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 pub(in super::super) fn get_or_compile_db9_regex(pattern: &str) -> Result<fancy_regex::Regex> {
     let key = pattern.to_owned();
-    if let Some(re) = DB9_REGEX_CACHE.lock().unwrap().get(&key).cloned() {
+    if let Some(re) = db9_regex_cache().get(&key).cloned() {
         return Ok(re);
     }
 
     let re = fancy_regex::Regex::new(pattern)
         .map_err(|err| invalid_fancy_regular_expression_error(&err))?;
-    let mut cache = DB9_REGEX_CACHE.lock().unwrap();
+    let mut cache = db9_regex_cache();
     if let Some(re) = cache.get(&key).cloned() {
         return Ok(re);
     }
@@ -1105,28 +1113,25 @@ b"
 
     #[test]
     fn regex_cache_evicts_instead_of_permanently_closing() {
-        DB9_REGEX_CACHE.lock().unwrap().clear();
+        db9_regex_cache().clear();
 
         for idx in 0..MAX_DB9_REGEX_CACHE_SIZE {
             get_or_compile_db9_regex(&format!("^cached_{idx}$")).unwrap();
         }
-        assert_eq!(
-            DB9_REGEX_CACHE.lock().unwrap().len(),
-            MAX_DB9_REGEX_CACHE_SIZE
-        );
+        assert_eq!(db9_regex_cache().len(), MAX_DB9_REGEX_CACHE_SIZE);
 
         let promoted_pattern = "^cached_0$";
         let evicted_pattern = "^cached_1$";
         let hot_pattern = "^late_hot_pattern$";
         get_or_compile_db9_regex(promoted_pattern).unwrap();
         get_or_compile_db9_regex(hot_pattern).unwrap();
-        let cache = DB9_REGEX_CACHE.lock().unwrap();
+        let cache = db9_regex_cache();
         assert!(cache.get_no_promote(&promoted_pattern.to_owned()).is_some());
         assert!(cache.get_no_promote(&hot_pattern.to_owned()).is_some());
         assert!(cache.get_no_promote(&evicted_pattern.to_owned()).is_none());
         assert!(cache.len() <= MAX_DB9_REGEX_CACHE_SIZE);
         drop(cache);
 
-        DB9_REGEX_CACHE.lock().unwrap().clear();
+        db9_regex_cache().clear();
     }
 }
