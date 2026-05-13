@@ -203,7 +203,6 @@ struct StorageSizeMetricValues {
     used_standard: Option<u64>,
     used_ia: Option<u64>,
     tiflash_used_standard: Option<u64>,
-    tiflash_used_ia: Option<u64>,
 }
 
 impl StorageSizeMetricValues {
@@ -225,12 +224,7 @@ impl StorageSizeMetricValues {
             },
         }
 
-        if let Some(size) = columnar_kv_size {
-            match storage_class {
-                StorageClass::Ia => values.tiflash_used_ia = Some(size),
-                _ => values.tiflash_used_standard = Some(size),
-            }
-        }
+        values.tiflash_used_standard = columnar_kv_size;
         values
     }
 
@@ -238,7 +232,6 @@ impl StorageSizeMetricValues {
         self.used_standard.is_none()
             && self.used_ia.is_none()
             && self.tiflash_used_standard.is_none()
-            && self.tiflash_used_ia.is_none()
     }
 
     fn accumulate(&mut self, other: &Self) {
@@ -251,7 +244,6 @@ impl StorageSizeMetricValues {
         add_value(&mut self.used_standard, other.used_standard);
         add_value(&mut self.used_ia, other.used_ia);
         add_value(&mut self.tiflash_used_standard, other.tiflash_used_standard);
-        add_value(&mut self.tiflash_used_ia, other.tiflash_used_ia);
     }
 }
 
@@ -1404,7 +1396,6 @@ impl PdRunner {
                     ("used", "standard", values.used_standard),
                     ("used", "ia", values.used_ia),
                     ("tiflash_used", "standard", values.tiflash_used_standard),
-                    ("tiflash_used", "ia", values.tiflash_used_ia),
                 ] {
                     if let Some(value) = value {
                         STORE_SIZE_GAUGE_VEC
@@ -3030,8 +3021,7 @@ mod tests {
             StorageSizeMetricValues {
                 used_standard: Some(60),
                 used_ia: Some(40),
-                tiflash_used_standard: None,
-                tiflash_used_ia: Some(30),
+                tiflash_used_standard: Some(30),
             }
         );
 
@@ -3044,7 +3034,6 @@ mod tests {
                 used_standard: Some(80),
                 used_ia: None,
                 tiflash_used_standard: Some(20),
-                tiflash_used_ia: None,
             }
         );
 
@@ -3060,7 +3049,6 @@ mod tests {
                     used_standard: Some(10),
                     used_ia: Some(5),
                     tiflash_used_standard: Some(3),
-                    tiflash_used_ia: None,
                 },
             },
             RegionStorageSizeMetric {
@@ -3068,8 +3056,7 @@ mod tests {
                 values: StorageSizeMetricValues {
                     used_standard: Some(8),
                     used_ia: None,
-                    tiflash_used_standard: None,
-                    tiflash_used_ia: Some(2),
+                    tiflash_used_standard: Some(2),
                 },
             },
             RegionStorageSizeMetric {
@@ -3078,7 +3065,6 @@ mod tests {
                     used_standard: None,
                     used_ia: Some(11),
                     tiflash_used_standard: None,
-                    tiflash_used_ia: None,
                 },
             },
         ];
@@ -3089,8 +3075,7 @@ mod tests {
             Some(&StorageSizeMetricValues {
                 used_standard: Some(18),
                 used_ia: Some(5),
-                tiflash_used_standard: Some(3),
-                tiflash_used_ia: Some(2),
+                tiflash_used_standard: Some(5),
             })
         );
         assert_eq!(
@@ -3099,7 +3084,6 @@ mod tests {
                 used_standard: None,
                 used_ia: Some(11),
                 tiflash_used_standard: None,
-                tiflash_used_ia: None,
             })
         );
     }
@@ -3111,7 +3095,6 @@ mod tests {
             used_standard: Some(123),
             used_ia: Some(45),
             tiflash_used_standard: Some(67),
-            tiflash_used_ia: None,
         };
 
         PdRunner::apply_storage_size_metric(None, keyspace_id, &StorageSizeMetricValues::default());
@@ -3174,7 +3157,6 @@ mod tests {
                 used_standard: Some(128),
                 used_ia: None,
                 tiflash_used_standard: Some(64),
-                tiflash_used_ia: None,
             })
         );
     }
