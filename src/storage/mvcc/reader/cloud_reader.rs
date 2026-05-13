@@ -22,17 +22,6 @@ pub struct InMemoryLockContext {
     pub version: u64,
 }
 
-#[derive(Debug)]
-pub(crate) struct LockSourceProbe {
-    pub source: &'static str,
-    pub source_file_id: Option<u64>,
-    pub mem_table_checked: u8,
-    pub l0_checked: u8,
-    pub ln_checked: u8,
-    pub has_visible_lock: bool,
-    pub lock: Option<Lock>,
-}
-
 fn validate_extra_key_matches_raw_key(raw_key: &[u8], extra_key: &[u8]) -> Result<()> {
     if extra_key.len() == raw_key.len() + 8 {
         return Ok(());
@@ -85,47 +74,6 @@ impl CloudReader {
             });
         }
         None
-    }
-
-    fn classify_lock_source(
-        path: &kvengine::read::AccessPath,
-        parsed_lock: Option<&Lock>,
-    ) -> (&'static str, Option<u64>) {
-        if path.ln > 0 {
-            ("sst_ln", None)
-        } else if path.l0 > 0 {
-            ("sst_l0", None)
-        } else if path.mem_table > 0 {
-            ("memtable", None)
-        } else if parsed_lock.map(|lock| lock.is_txn_file).unwrap_or(false) {
-            ("txn_file", None)
-        } else {
-            ("unknown", None)
-        }
-    }
-
-    pub(crate) fn probe_lock_source(&self, key: &Key) -> Result<LockSourceProbe> {
-        let raw_key = key.to_raw()?;
-        let item = self.snapshot.get(LOCK_CF, &raw_key, 0);
-        let has_visible_lock = !item.is_deleted() && item.value_len() > 0;
-        let parsed_lock = if has_visible_lock {
-            match txn_types::parse_lock(item.get_value())? {
-                Either::Left(lock) => Some(lock),
-                Either::Right(_) => None,
-            }
-        } else {
-            None
-        };
-        let (source, source_file_id) = Self::classify_lock_source(&item.path, parsed_lock.as_ref());
-        Ok(LockSourceProbe {
-            source,
-            source_file_id,
-            mem_table_checked: item.path.mem_table,
-            l0_checked: item.path.l0,
-            ln_checked: item.path.ln,
-            has_visible_lock,
-            lock: parsed_lock,
-        })
     }
 
     /// Note: This method is also used by resolving locks during restoring

@@ -1416,7 +1416,6 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         );
 
         const CMD: CommandKind = CommandKind::scan_lock;
-        const STALE_LOCK_THRESHOLD_MS: u64 = 5 * 24 * 60 * 60 * 1000;
         let priority = ctx.get_priority();
         let priority_tag = get_priority_tag(priority);
         let resource_tag = self.resource_tag_factory.new_tag_with_key_ranges(
@@ -1533,44 +1532,9 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                     let (kv_pairs, _) = result?;
                     let mut locks = Vec::with_capacity(kv_pairs.len());
                     for (key, lock_or_shared_locks) in kv_pairs {
-                        let raw_key = key.to_raw().map_err(txn::Error::from)?;
+                        let raw_key = key.into_raw().map_err(txn::Error::from)?;
                         let lock_info = match lock_or_shared_locks {
-                            Either::Left(lock) => {
-                                let now_physical = TimeStamp::physical_now();
-                                let lock_age_ms =
-                                    now_physical.saturating_sub(lock.ts.physical());
-                                if lock_age_ms >= STALE_LOCK_THRESHOLD_MS {
-                                    match reader.probe_lock_source(&key) {
-                                        Ok(probe) => {
-                                            warn!("scan_lock found stale lock";
-                                                "region_id" => ctx.get_region_id(),
-                                                "peer_id" => ctx.get_peer().get_id(),
-                                                "term" => ctx.get_term(),
-                                                "key" => log_wrappers::Value::key(&raw_key),
-                                                "lock" => ?lock,
-                                                "lock_age_ms" => lock_age_ms,
-                                                "source" => probe.source,
-                                                "source_file_id" => ?probe.source_file_id,
-                                                "source_mem_table_checked" => probe.mem_table_checked,
-                                                "source_l0_checked" => probe.l0_checked,
-                                                "source_ln_checked" => probe.ln_checked,
-                                                "source_has_visible_lock" => probe.has_visible_lock,
-                                                "probe_lock_match" => probe.lock.as_ref() == Some(&lock),
-                                            );
-                                        }
-                                        Err(e) => {
-                                            warn!("scan_lock source probe failed";
-                                                "region_id" => ctx.get_region_id(),
-                                                "peer_id" => ctx.get_peer().get_id(),
-                                                "term" => ctx.get_term(),
-                                                "key" => log_wrappers::Value::key(&raw_key),
-                                                "err" => ?e
-                                            );
-                                        }
-                                    }
-                                }
-                                lock.into_lock_info(raw_key)
-                            }
+                            Either::Left(lock) => lock.into_lock_info(raw_key),
                             Either::Right(shared_locks) => shared_locks.into_lock_info(raw_key),
                         };
                         locks.push(lock_info);
