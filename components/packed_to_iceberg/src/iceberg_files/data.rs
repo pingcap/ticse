@@ -204,32 +204,6 @@ struct InitialScannedShardBatch {
     scanned: ScannedInitialDataBatch,
 }
 
-fn spawn_initial_shard_scan(
-    join_set: &mut tokio::task::JoinSet<Result<()>>,
-    io: Arc<PackedExportIo>,
-    read_ts: txn_types::TimeStamp,
-    table: Arc<ResolvedExportTable>,
-    schema_batch: Arc<IcebergColumnBatch>,
-    sender: mpsc::Sender<Result<InitialScannedShardBatch>>,
-    shard: InitialShardScanTask,
-    row_limit: usize,
-) -> Result<()> {
-    let stream = InitialShardScanStream::new(
-        table,
-        schema_batch,
-        shard.shard_idx,
-        sender.clone(),
-        row_limit,
-    )?;
-    join_set.spawn(async move {
-        if let Err(err) = scan_initial_shard_range(io, read_ts, shard, stream).await {
-            let _ = send_initial_scan_batch(&sender, Err(err)).await;
-        }
-        Ok(())
-    });
-    Ok(())
-}
-
 async fn scan_initial_shard_range(
     io: Arc<PackedExportIo>,
     read_ts: txn_types::TimeStamp,
@@ -396,81 +370,17 @@ fn new_initial_data_file_columns(row_schema: &ExportRowSchema, row_limit: usize)
     ExportColumns::from_schema_with_capacity(row_schema, row_limit.min(16_384))
 }
 
-struct InitialDataFileWriteQueue {
-    writer: PackedExportObjectWriter,
-    max_parallel_writes: usize,
-    progress_observer: Option<Arc<PackedExportProgressObserver>>,
-    join_set: tokio::task::JoinSet<Result<InitialDataFilePartResult>>,
-    results: Vec<InitialDataFilePartResult>,
-}
-
-impl InitialDataFileWriteQueue {
-    fn new(
-        writer: PackedExportObjectWriter,
-        max_parallel_writes: usize,
-        progress_observer: Option<Arc<PackedExportProgressObserver>>,
-    ) -> Self {
-        assert!(
-            max_parallel_writes > 0,
-            "parallel write limit must be positive"
-        );
-        Self {
-            writer,
-            max_parallel_writes,
-            progress_observer,
-            join_set: tokio::task::JoinSet::new(),
-            results: Vec::new(),
-        }
-    }
-
-    async fn push(
-        &mut self,
-        data_location: ObjectLocation,
-        part_idx: usize,
-        shard_idx: usize,
-        scanned: ScannedInitialDataBatch,
-    ) -> Result<()> {
-        let writer = self.writer.clone();
-        let progress_observer = self.progress_observer.clone();
-        self.join_set.spawn(async move {
-            let result = write_initial_data_file_part_task(
-                writer,
-                data_location,
-                part_idx,
-                shard_idx,
-                scanned,
-            )
-            .await?;
-            if let Some(observer) = progress_observer {
-                observer(&result.timing);
-            }
-            Ok(result)
-        });
-        if self.join_set.len() >= self.max_parallel_writes {
-            self.collect_next().await?;
-        }
-        Ok(())
-    }
-
-    async fn finish(mut self) -> Result<InitialDataFileDescriptors> {
-        while !self.join_set.is_empty() {
-            self.collect_next().await?;
-        }
-        Ok(initial_data_file_descriptors_from_results(self.results))
-    }
-
-    async fn collect_next(&mut self) -> Result<()> {
-        let result = self
-            .join_set
-            .join_next()
-            .await
-            .ok_or_else(|| {
-                ErrorKind::RawMessage("initial data file write queue is empty".to_string())
-            })?
-            .map_err(initial_data_file_join_error)??;
-        self.results.push(result);
-        Ok(())
-    }
+async fn collect_initial_data_file_write_result(
+    join_set: &mut tokio::task::JoinSet<Result<InitialDataFilePartResult>>,
+    results: &mut Vec<InitialDataFilePartResult>,
+) -> Result<()> {
+    let result = join_set
+        .join_next()
+        .await
+        .ok_or_else(|| ErrorKind::RawMessage("initial data file write set is empty".to_string()))?
+        .map_err(initial_data_file_join_error)??;
+    results.push(result);
+    Ok(())
 }
 
 async fn write_initial_data_file_part_task(
@@ -545,16 +455,36 @@ fn initial_data_file_scan_join_error(error: tokio::task::JoinError) -> crate::Er
 }
 
 async fn push_initial_scanned_batch_write(
-    writes: &mut InitialDataFileWriteQueue,
+    join_set: &mut tokio::task::JoinSet<Result<InitialDataFilePartResult>>,
+    results: &mut Vec<InitialDataFilePartResult>,
+    writer: &PackedExportObjectWriter,
+    progress_observer: Option<Arc<PackedExportProgressObserver>>,
     table_root: &IcebergTableLocation,
     part_idx: &mut usize,
+    max_parallel_writes: usize,
     scanned: InitialScannedShardBatch,
 ) -> Result<()> {
     let data_location = table_root.initial_data_location_for_part(*part_idx);
-    writes
-        .push(data_location, *part_idx, scanned.shard_idx, scanned.scanned)
-        .await?;
+    let part_idx_for_task = *part_idx;
     *part_idx += 1;
+    let writer = writer.clone();
+    join_set.spawn(async move {
+        let result = write_initial_data_file_part_task(
+            writer,
+            data_location,
+            part_idx_for_task,
+            scanned.shard_idx,
+            scanned.scanned,
+        )
+        .await?;
+        if let Some(observer) = progress_observer {
+            observer(&result.timing);
+        }
+        Ok(result)
+    });
+    if join_set.len() >= max_parallel_writes {
+        collect_initial_data_file_write_result(join_set, results).await?;
+    }
     Ok(())
 }
 
@@ -591,8 +521,10 @@ impl PackedExportContext {
     ) -> Result<Vec<IcebergSpecDataFile>> {
         let mut descriptors = Vec::with_capacity(batches.len());
         for (batch_idx, batch) in batches.iter().enumerate() {
+            let data_location =
+                table_root.initial_data_location_for_batch(batch_idx, batches.len());
             descriptors.push(
-                self.write_initial_batch_data_file(table_root, batch_idx, batches.len(), batch)
+                self.write_initial_data_file_at(data_location, batch)
                     .await?,
             );
         }
@@ -636,30 +568,38 @@ impl PackedExportContext {
             let Some(task) = scan_tasks.next() else {
                 break;
             };
-            spawn_initial_shard_scan(
-                &mut scan_join_set,
-                scan_io.clone(),
-                scan_read_ts,
+            let sender = scan_sender
+                .as_ref()
+                .expect("initial data file scan sender must be open")
+                .clone();
+            let stream = InitialShardScanStream::new(
                 scan_table.clone(),
                 scan_schema_batch.clone(),
-                scan_sender
-                    .as_ref()
-                    .expect("initial data file scan sender must be open")
-                    .clone(),
-                task,
+                task.shard_idx,
+                sender.clone(),
                 scan_row_limit,
             )?;
+            let io = scan_io.clone();
+            scan_join_set.spawn(async move {
+                if let Err(err) = scan_initial_shard_range(io, scan_read_ts, task, stream).await {
+                    let _ = send_initial_scan_batch(&sender, Err(err)).await;
+                }
+                Ok(())
+            });
             active_scan_tasks += 1;
         }
         if active_scan_tasks == 0 {
             scan_sender.take();
         }
 
-        let mut writes = InitialDataFileWriteQueue::new(
-            self.object_writer(),
-            concurrency.max_parallel_writes,
-            self.publish_progress_observer(),
+        assert!(
+            concurrency.max_parallel_writes > 0,
+            "parallel write limit must be positive"
         );
+        let writer = self.object_writer();
+        let progress_observer = self.publish_progress_observer();
+        let mut write_join_set = tokio::task::JoinSet::new();
+        let mut write_results = Vec::new();
         let mut part_idx = 0;
         while active_scan_tasks > 0 {
             tokio::select! {
@@ -669,7 +609,17 @@ impl PackedExportContext {
                             "initial data file scan channel closed before scan workers finished".to_string(),
                         ))
                     })??;
-                    push_initial_scanned_batch_write(&mut writes, table_root, &mut part_idx, scanned).await?;
+                    push_initial_scanned_batch_write(
+                        &mut write_join_set,
+                        &mut write_results,
+                        &writer,
+                        progress_observer.clone(),
+                        table_root,
+                        &mut part_idx,
+                        concurrency.max_parallel_writes,
+                        scanned,
+                    )
+                    .await?;
                 }
                 joined = scan_join_set.join_next() => {
                     joined
@@ -681,19 +631,24 @@ impl PackedExportContext {
                         .map_err(initial_data_file_scan_join_error)??;
                     active_scan_tasks -= 1;
                     if let Some(task) = scan_tasks.next() {
-                        spawn_initial_shard_scan(
-                            &mut scan_join_set,
-                            scan_io.clone(),
-                            scan_read_ts,
+                        let sender = scan_sender
+                            .as_ref()
+                            .expect("initial data file scan sender must be open")
+                            .clone();
+                        let stream = InitialShardScanStream::new(
                             scan_table.clone(),
                             scan_schema_batch.clone(),
-                            scan_sender
-                                .as_ref()
-                                .expect("initial data file scan sender must be open")
-                                .clone(),
-                            task,
+                            task.shard_idx,
+                            sender.clone(),
                             scan_row_limit,
                         )?;
+                        let io = scan_io.clone();
+                        scan_join_set.spawn(async move {
+                            if let Err(err) = scan_initial_shard_range(io, scan_read_ts, task, stream).await {
+                                let _ = send_initial_scan_batch(&sender, Err(err)).await;
+                            }
+                            Ok(())
+                        });
                         active_scan_tasks += 1;
                     } else if active_scan_tasks == 0 {
                         scan_sender.take();
@@ -702,13 +657,26 @@ impl PackedExportContext {
             }
         }
         while let Some(scanned) = scan_receiver.recv().await.transpose()? {
-            push_initial_scanned_batch_write(&mut writes, table_root, &mut part_idx, scanned)
-                .await?;
+            push_initial_scanned_batch_write(
+                &mut write_join_set,
+                &mut write_results,
+                &writer,
+                progress_observer.clone(),
+                table_root,
+                &mut part_idx,
+                concurrency.max_parallel_writes,
+                scanned,
+            )
+            .await?;
         }
-        let mut published = writes.finish().await?;
+        while !write_join_set.is_empty() {
+            collect_initial_data_file_write_result(&mut write_join_set, &mut write_results).await?;
+        }
+        let mut published = initial_data_file_descriptors_from_results(write_results);
         if published.descriptors.is_empty() {
+            let data_location = table_root.initial_data_location_for_batch(0, 1);
             published.descriptors.push(
-                self.write_initial_batch_data_file(table_root, 0, 1, schema_batch)
+                self.write_initial_data_file_at(data_location, schema_batch)
                     .await?,
             );
         }
@@ -729,17 +697,6 @@ impl PackedExportContext {
                 range,
             })
             .collect()
-    }
-
-    async fn write_initial_batch_data_file(
-        &mut self,
-        table_root: &IcebergTableLocation,
-        batch_idx: usize,
-        batch_count: usize,
-        batch: &IcebergColumnBatch,
-    ) -> Result<IcebergSpecDataFile> {
-        let data_location = table_root.initial_data_location_for_batch(batch_idx, batch_count);
-        self.write_initial_data_file_at(data_location, batch).await
     }
 
     async fn write_initial_data_file_at(
