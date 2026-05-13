@@ -40,6 +40,7 @@ use grpcio::{EnvBuilder, Environment};
 use health_controller::HealthController;
 use kvengine::{
     IoContext,
+    config_manager::KvEngineConfigManager,
     dfs::Dfs,
     ia::util::IaConfig,
     limiter::{LimiterOptions, StoreLimiter},
@@ -747,6 +748,12 @@ impl TikvServer {
         );
         cfg_controller.register(tikv::config::Module::Log, Box::new(LogConfigManager));
         cfg_controller.register(tikv::config::Module::Memory, Box::new(MemoryConfigManager));
+        cfg_controller.register(
+            tikv::config::Module::Kvengine,
+            Box::new(KvEngineConfigManager::new(
+                self.raw_engines.kv.ia_ctx().clone(),
+            )),
+        );
 
         let lock_mgr = LockManager::new(&self.config.pessimistic_txn);
         cfg_controller.register(
