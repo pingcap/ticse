@@ -2,7 +2,6 @@
 
 use std::{
     cmp::Ordering,
-    collections::HashMap,
     convert::{TryFrom, TryInto},
     sync::{Arc, Mutex},
     time::Instant,
@@ -14,10 +13,9 @@ use chrono::{Datelike, TimeZone, Timelike, Utc};
 use kvproto::{
     coprocessor::{KeyRange, Response},
     db9_coprocessor::{
-        Db9AggregateMode, Db9BinaryOp, Db9ColumnRefExpr, Db9DagRequest, Db9Expr,
-        Db9Expr_oneof_expr, Db9FuncCallExpr, Db9IndexInfo, Db9NamedExpr, Db9Null, Db9Row,
-        Db9ScanKind, Db9SelectResponse, Db9TableInfo, Db9Type, Db9TypeKind, Db9UnaryExpr,
-        Db9UnaryOp, Db9Value,
+        Db9BinaryOp, Db9ColumnRefExpr, Db9DagRequest, Db9Expr, Db9Expr_oneof_expr, Db9FuncCallExpr,
+        Db9IndexInfo, Db9NamedExpr, Db9Null, Db9Row, Db9ScanKind, Db9SelectResponse, Db9TableInfo,
+        Db9Type, Db9TypeKind, Db9UnaryExpr, Db9UnaryOp, Db9Value,
     },
     kvrpcpb,
 };
@@ -71,9 +69,6 @@ const INDEX_SCAN_ROW_FETCH_LOCAL_SI_ONLY: &str =
 const INDEX_SCAN_ROW_FETCH_FAILED: &str =
     "DB9 index scan row fetch returned no row; inconsistent index entries are not distinguished";
 const TABLE_SCAN_REQUIRED: &str = "DB9 table scan kind is required for engine MVP";
-const DB9_AGGREGATE_LIMIT_UNSUPPORTED: &str = "DB9 aggregate requests do not support LIMIT";
-const DB9_AGGREGATE_PROJECTION_UNSUPPORTED: &str =
-    "DB9 aggregate requests do not support projection lists";
 const DB9_AGGREGATE_LOCAL_ONLY_UNSUPPORTED: &str =
     "DB9 aggregate requests are not supported by this codec surface";
 const DB9_JSONB_BINARY_MAGIC: &[u8] = b"\0db9jb1";
@@ -1642,13 +1637,13 @@ where
         validate_codec_version(self.req.get_codec_version())?;
         validate_db9_request_expression_surface(&self.req)?;
         match self.req.get_scan().get_kind() {
-            Db9ScanKind::Db9ScanKindTable => self.validate_aggregate_request(),
+            Db9ScanKind::Db9ScanKindTable => Ok(()),
             Db9ScanKind::Db9ScanKindIndex
             | Db9ScanKind::Db9ScanKindIndexRange
             | Db9ScanKind::Db9ScanKindIndexBoundedRange
             | Db9ScanKind::Db9ScanKindInList => {
                 self.validate_index_scan_request()?;
-                self.validate_aggregate_request()
+                Ok(())
             }
             _ => Err(Error::Other(TABLE_SCAN_REQUIRED.to_owned())),
         }
@@ -1665,41 +1660,6 @@ where
             return Err(Error::Other(INDEX_SCAN_ROW_FETCH_LOCAL_SI_ONLY.to_owned()));
         }
         find_index_info(&self.req)?;
-        Ok(())
-    }
-
-    fn validate_aggregate_request(&self) -> Result<()> {
-        if !self.req.has_aggregate() {
-            return Ok(());
-        }
-        if self.req.has_limit() {
-            return Err(Error::Other(DB9_AGGREGATE_LIMIT_UNSUPPORTED.to_owned()));
-        }
-        if !self.req.get_projections().is_empty() {
-            return Err(Error::Other(
-                DB9_AGGREGATE_PROJECTION_UNSUPPORTED.to_owned(),
-            ));
-        }
-
-        let aggregate = self.req.get_aggregate();
-        if aggregate.get_mode() != Db9AggregateMode::Db9AggregateModePartialOnly {
-            return Err(Error::Other(format!(
-                "DB9 aggregate mode {:?} is not supported",
-                aggregate.get_mode()
-            )));
-        }
-        for group_key in aggregate.get_group_keys() {
-            validate_partial_group_key_expr(group_key)?;
-        }
-        if aggregate.get_aggregates().is_empty() {
-            return Err(Error::Other(
-                "DB9 aggregate request must include at least one aggregate".to_owned(),
-            ));
-        }
-
-        for spec in aggregate.get_aggregates() {
-            validate_partial_aggregate_spec(spec)?;
-        }
         Ok(())
     }
 
@@ -2822,166 +2782,6 @@ fn response_size_tracker_incrementally_accounts_for_warnings() {
 }
 
 #[cfg(test)]
-fn test_db9_grouped_count_request() -> Db9DagRequest {
-    let mut request = Db9DagRequest::default();
-    let mut aggregate = kvproto::db9_coprocessor::Db9AggregatePlan::default();
-    aggregate.set_mode(Db9AggregateMode::Db9AggregateModePartialOnly);
-    aggregate
-        .mut_group_keys()
-        .push(test_db9_column_expr(0, Db9TypeKind::Db9TypeKindInt64));
-
-    let mut spec = kvproto::db9_coprocessor::Db9AggregateSpec::default();
-    spec.set_function_name("COUNT".to_owned());
-    spec.mut_partial_state_types()
-        .push(test_db9_type(Db9TypeKind::Db9TypeKindInt64));
-    aggregate.mut_aggregates().push(spec);
-
-    request.set_aggregate(aggregate);
-    request
-}
-
-#[cfg(test)]
-#[test]
-fn grouped_partial_aggregate_size_tracker_counts_rows_before_serialization() {
-    let request = test_db9_grouped_count_request();
-    let response = Db9SelectResponse::default();
-    let response_size_tracker = Db9ResponseSizeTracker::with_response_metadata(&response);
-    let mut grouped_size_tracker = GroupedPartialAggregateSizeTracker::default();
-    let mut group_state = PartialAggregateGroupState::new(
-        request.get_aggregate().get_aggregates(),
-        vec![StoredValue::Int64(7)],
-    )
-    .unwrap();
-    group_state.states = vec![PartialAggregateState::Count(3)];
-
-    grouped_size_tracker
-        .refresh_group(&request, &mut group_state)
-        .unwrap();
-
-    assert!(group_state.estimated_row_size > 0);
-    assert_eq!(
-        grouped_size_tracker.total_size(&response_size_tracker, &response),
-        response_size_tracker
-            .total_size(&response)
-            .saturating_add(group_state.estimated_row_size)
-    );
-}
-
-#[cfg(test)]
-#[test]
-fn grouped_partial_aggregate_size_tracker_replaces_prior_estimate_for_existing_group() {
-    let request = test_db9_grouped_count_request();
-    let response = Db9SelectResponse::default();
-    let response_size_tracker = Db9ResponseSizeTracker::with_response_metadata(&response);
-    let mut grouped_size_tracker = GroupedPartialAggregateSizeTracker::default();
-    let mut group_state = PartialAggregateGroupState::new(
-        request.get_aggregate().get_aggregates(),
-        vec![StoredValue::Int64(7)],
-    )
-    .unwrap();
-
-    group_state.states = vec![PartialAggregateState::Count(1)];
-    grouped_size_tracker
-        .refresh_group(&request, &mut group_state)
-        .unwrap();
-
-    group_state.states = vec![PartialAggregateState::Count(i64::MAX)];
-    grouped_size_tracker
-        .refresh_group(&request, &mut group_state)
-        .unwrap();
-
-    assert_eq!(
-        grouped_size_tracker.estimated_rows_size,
-        group_state.estimated_row_size
-    );
-    assert_eq!(
-        grouped_size_tracker.total_size(&response_size_tracker, &response),
-        response_size_tracker
-            .total_size(&response)
-            .saturating_add(group_state.estimated_row_size)
-    );
-}
-
-#[cfg(test)]
-#[test]
-fn grouped_partial_aggregate_early_size_guard_uses_existing_error_contract() {
-    let request = test_db9_grouped_count_request();
-    let response = Db9SelectResponse::default();
-    let response_size_tracker = Db9ResponseSizeTracker::with_response_metadata(&response);
-    let mut grouped_size_tracker = GroupedPartialAggregateSizeTracker::default();
-    let mut group_state = PartialAggregateGroupState::new(
-        request.get_aggregate().get_aggregates(),
-        vec![StoredValue::Int64(7)],
-    )
-    .unwrap();
-    group_state.states = vec![PartialAggregateState::Count(3)];
-    grouped_size_tracker
-        .refresh_group(&request, &mut group_state)
-        .unwrap();
-
-    let response_size = grouped_size_tracker.total_size(&response_size_tracker, &response);
-    let err = ensure_db9_response_size_within_limit(response_size, response_size.saturating_sub(1))
-        .unwrap_err();
-    assert!(
-        err.to_string()
-            .contains("exceeds coprocessor max_resp_size"),
-        "unexpected error: {}",
-        err
-    );
-}
-
-#[cfg(test)]
-#[test]
-fn partial_aggregate_int_states_report_overflow_instead_of_wrapping() {
-    let table = test_db9_table(&[Db9TypeKind::Db9TypeKindInt64]);
-    let row = StoredRow {
-        values: vec![StoredValue::Int64(1)],
-    };
-
-    let count_spec = test_db9_aggregate_spec("COUNT", None, &[Db9TypeKind::Db9TypeKindInt64]);
-    let mut count_state = PartialAggregateState::Count(i64::MAX);
-    let err = count_state.update(&count_spec, &table, &row).unwrap_err();
-    assert!(
-        err.to_string().contains("COUNT partial state overflowed"),
-        "unexpected error: {}",
-        err
-    );
-
-    let sum_spec = test_db9_aggregate_spec(
-        "SUM",
-        Some(test_db9_column_expr(0, Db9TypeKind::Db9TypeKindInt64)),
-        &[Db9TypeKind::Db9TypeKindInt64],
-    );
-    let mut sum_state = PartialAggregateState::SumInt64(Some(i64::MAX));
-    let err = sum_state.update(&sum_spec, &table, &row).unwrap_err();
-    assert!(
-        err.to_string()
-            .contains("SUM(int8) partial state overflowed"),
-        "unexpected error: {}",
-        err
-    );
-
-    let avg_spec = test_db9_aggregate_spec(
-        "AVG",
-        Some(test_db9_column_expr(0, Db9TypeKind::Db9TypeKindInt64)),
-        &[
-            Db9TypeKind::Db9TypeKindFloat64,
-            Db9TypeKind::Db9TypeKindInt64,
-        ],
-    );
-    let mut avg_state = PartialAggregateState::AvgFloat64 {
-        sum: 0.0,
-        count: i64::MAX,
-    };
-    let err = avg_state.update(&avg_spec, &table, &row).unwrap_err();
-    assert!(
-        err.to_string().contains("AVG partial count overflowed"),
-        "unexpected error: {}",
-        err
-    );
-}
-
-#[cfg(test)]
 fn test_db9_type(kind: Db9TypeKind) -> Db9Type {
     let mut data_type = Db9Type::default();
     data_type.set_kind(kind);
@@ -3303,6 +3103,10 @@ fn request_surface_rejects_unpaired_functions_and_operators() {
         ("format", Db9TypeKind::Db9TypeKindText),
         ("array_to_string", Db9TypeKind::Db9TypeKindText),
         ("encode", Db9TypeKind::Db9TypeKindText),
+        ("json_build_object", Db9TypeKind::Db9TypeKindJson),
+        ("jsonb_build_object", Db9TypeKind::Db9TypeKindJsonb),
+        ("json_build_array", Db9TypeKind::Db9TypeKindJson),
+        ("jsonb_build_array", Db9TypeKind::Db9TypeKindJsonb),
         ("jsonb_set", Db9TypeKind::Db9TypeKindJsonb),
         ("jsonb_insert", Db9TypeKind::Db9TypeKindJsonb),
         ("jsonb_strip_nulls", Db9TypeKind::Db9TypeKindJsonb),
@@ -3661,7 +3465,8 @@ fn request_surface_rejects_cast_expressions() {
 #[cfg(test)]
 #[test]
 fn request_surface_rejects_aggregate_requests() {
-    let request = test_db9_grouped_count_request();
+    let mut request = Db9DagRequest::default();
+    request.set_aggregate(kvproto::db9_coprocessor::Db9AggregatePlan::default());
     let err = validate_db9_request_expression_surface(&request).unwrap_err();
     assert!(
         err.to_string()
@@ -4389,23 +4194,6 @@ fn test_db9_unary_expr(op: Db9UnaryOp, return_kind: Db9TypeKind, operand: Db9Exp
     unary.set_operand(operand);
     out.set_unary(unary);
     out
-}
-
-#[cfg(test)]
-fn test_db9_aggregate_spec(
-    function_name: &str,
-    arg: Option<Db9Expr>,
-    partial_state_kinds: &[Db9TypeKind],
-) -> kvproto::db9_coprocessor::Db9AggregateSpec {
-    let mut spec = kvproto::db9_coprocessor::Db9AggregateSpec::default();
-    spec.set_function_name(function_name.to_owned());
-    if let Some(arg) = arg {
-        spec.set_arg(arg);
-    }
-    for kind in partial_state_kinds {
-        spec.mut_partial_state_types().push(test_db9_type(*kind));
-    }
-    spec
 }
 
 #[cfg(test)]
@@ -5352,29 +5140,6 @@ fn json_functions_support_basic_cases() {
         r#""-Infinity""#
     );
     assert_eq!(
-        eval_json_build_object_function(
-            "json_build_object",
-            vec![
-                StoredValue::Text("b".to_owned()),
-                StoredValue::Int32(2),
-                StoredValue::Text("a".to_owned()),
-                StoredValue::Int32(1),
-            ],
-            false,
-        )
-        .unwrap(),
-        StoredValue::Json(r#"{"b" : 2, "a" : 1}"#.to_owned())
-    );
-    assert_eq!(
-        eval_json_build_array_function(
-            "json_build_array",
-            vec![StoredValue::Int32(1), StoredValue::Text("hello".to_owned())],
-            false,
-        )
-        .unwrap(),
-        StoredValue::Json(r#"[1, "hello"]"#.to_owned())
-    );
-    assert_eq!(
         eval_to_json_function("to_json", vec![high_precision_numeric.clone()], false).unwrap(),
         StoredValue::Json("9007199254740993.123456789".to_owned())
     );
@@ -5430,52 +5195,6 @@ fn json_functions_support_basic_cases() {
         )
         .unwrap(),
         StoredValue::Jsonb("\"-Infinity\"".to_owned())
-    );
-    assert_eq!(
-        eval_json_build_object_function(
-            "jsonb_build_object",
-            vec![
-                StoredValue::Text("n".to_owned()),
-                high_precision_numeric.clone()
-            ],
-            true,
-        )
-        .unwrap(),
-        StoredValue::Jsonb(r#"{"n": 9007199254740993.123456789}"#.to_owned())
-    );
-    assert_eq!(
-        eval_json_build_object_function(
-            "jsonb_build_object",
-            vec![
-                StoredValue::Text("b".to_owned()),
-                StoredValue::Int32(1),
-                StoredValue::Text("a".to_owned()),
-                StoredValue::Int32(2),
-                StoredValue::Text("b".to_owned()),
-                StoredValue::Int32(3),
-            ],
-            true,
-        )
-        .unwrap(),
-        StoredValue::Jsonb(r#"{"a": 2, "b": 3}"#.to_owned())
-    );
-    assert_eq!(
-        eval_json_build_array_function(
-            "jsonb_build_array",
-            vec![high_precision_numeric.clone()],
-            true,
-        )
-        .unwrap(),
-        StoredValue::Jsonb("[9007199254740993.123456789]".to_owned())
-    );
-    assert_eq!(
-        eval_json_build_array_function(
-            "jsonb_build_array",
-            vec![StoredValue::Numeric(stored_decimal_infinity(false))],
-            true,
-        )
-        .unwrap(),
-        StoredValue::Jsonb(r#"["Infinity"]"#.to_owned())
     );
     assert_eq!(
         eval_row_to_json_function(
@@ -9689,456 +9408,6 @@ fn project_row(request: &Db9DagRequest, row: &StoredRow) -> Result<Db9Row> {
     encode_projected_row(request.get_projections(), values)
 }
 
-#[derive(Debug, Clone)]
-enum PartialAggregateState {
-    Count(i64),
-    SumInt64(Option<i64>),
-    SumFloat64(Option<f64>),
-    Min(StoredValue),
-    Max(StoredValue),
-    BoolAnd(Option<bool>),
-    BoolOr(Option<bool>),
-    AvgFloat64 { sum: f64, count: i64 },
-}
-
-fn partial_state_layout_kinds(
-    spec: &kvproto::db9_coprocessor::Db9AggregateSpec,
-) -> Vec<Db9TypeKind> {
-    spec.get_partial_state_types()
-        .iter()
-        .map(Db9Type::get_kind)
-        .collect()
-}
-
-fn validate_partial_aggregate_spec(
-    spec: &kvproto::db9_coprocessor::Db9AggregateSpec,
-) -> Result<()> {
-    let layout = partial_state_layout_kinds(spec);
-    match spec.get_function_name().to_ascii_uppercase().as_str() {
-        "COUNT" if layout == [Db9TypeKind::Db9TypeKindInt64] => Ok(()),
-        "SUM"
-            if matches!(
-                layout.as_slice(),
-                [Db9TypeKind::Db9TypeKindInt64] | [Db9TypeKind::Db9TypeKindFloat64]
-            ) =>
-        {
-            Ok(())
-        }
-        "MIN" | "MAX"
-            if layout.len() == 1 && !matches!(layout[0], Db9TypeKind::Db9TypeKindUnspecified) =>
-        {
-            Ok(())
-        }
-        "BOOL_AND" | "BOOL_OR" | "EVERY" if layout == [Db9TypeKind::Db9TypeKindBoolean] => Ok(()),
-        "AVG"
-            if layout
-                == [
-                    Db9TypeKind::Db9TypeKindFloat64,
-                    Db9TypeKind::Db9TypeKindInt64,
-                ] =>
-        {
-            Ok(())
-        }
-        other => Err(Error::Other(format!(
-            "DB9 aggregate '{}' with partial state layout {:?} is not supported yet",
-            other, layout
-        ))),
-    }
-}
-
-fn partial_group_key_type_supported(data_type: &Db9Type) -> bool {
-    matches!(
-        data_type.get_kind(),
-        Db9TypeKind::Db9TypeKindBoolean
-            | Db9TypeKind::Db9TypeKindInt32
-            | Db9TypeKind::Db9TypeKindInt64
-            | Db9TypeKind::Db9TypeKindDate
-            | Db9TypeKind::Db9TypeKindTime
-            | Db9TypeKind::Db9TypeKindTimestamp
-            | Db9TypeKind::Db9TypeKindTimestamptz
-    )
-}
-
-fn validate_partial_group_key_expr(expr: &Db9Expr) -> Result<()> {
-    if !partial_group_key_type_supported(expr.get_return_type()) {
-        return Err(Error::Other(format!(
-            "DB9 aggregate GROUP BY key type {:?} is not supported yet",
-            expr.get_return_type().get_kind()
-        )));
-    }
-    Ok(())
-}
-
-fn encode_stored_group_key_value(buf: &mut Vec<u8>, value: &StoredValue) -> Result<()> {
-    match value {
-        StoredValue::Null => buf.push(0),
-        StoredValue::Boolean(value) => {
-            buf.push(1);
-            buf.push(u8::from(*value));
-        }
-        StoredValue::Int32(value) => {
-            buf.push(2);
-            buf.extend_from_slice(&value.to_le_bytes());
-        }
-        StoredValue::Int64(value) => {
-            buf.push(3);
-            buf.extend_from_slice(&value.to_le_bytes());
-        }
-        StoredValue::Timestamp(value) => {
-            buf.push(4);
-            buf.extend_from_slice(&value.to_le_bytes());
-        }
-        StoredValue::Time(value) => {
-            buf.push(5);
-            buf.extend_from_slice(&value.to_le_bytes());
-        }
-        StoredValue::Date(value) => {
-            buf.push(6);
-            buf.extend_from_slice(&value.to_le_bytes());
-        }
-        other => {
-            return Err(Error::Other(format!(
-                "DB9 aggregate GROUP BY key does not support {}",
-                other.kind_name()
-            )));
-        }
-    }
-    Ok(())
-}
-
-fn encode_stored_group_key(values: &[StoredValue]) -> Result<Vec<u8>> {
-    let mut out = Vec::with_capacity(values.len() * 16 + 8);
-    out.extend_from_slice(&(values.len() as u64).to_le_bytes());
-    for value in values {
-        encode_stored_group_key_value(&mut out, value)?;
-    }
-    Ok(out)
-}
-
-impl PartialAggregateState {
-    fn new(spec: &kvproto::db9_coprocessor::Db9AggregateSpec) -> Result<Self> {
-        validate_partial_aggregate_spec(spec)?;
-        match spec.get_function_name().to_ascii_uppercase().as_str() {
-            "COUNT" => Ok(Self::Count(0)),
-            "SUM" => {
-                let kind = spec.get_partial_state_types()[0].get_kind();
-                match kind {
-                    Db9TypeKind::Db9TypeKindInt64 => Ok(Self::SumInt64(None)),
-                    Db9TypeKind::Db9TypeKindFloat64 => Ok(Self::SumFloat64(None)),
-                    _ => Err(Error::Other(format!(
-                        "DB9 SUM partial state kind {:?} is not supported",
-                        kind
-                    ))),
-                }
-            }
-            "MIN" => Ok(Self::Min(StoredValue::Null)),
-            "MAX" => Ok(Self::Max(StoredValue::Null)),
-            "BOOL_AND" | "EVERY" => Ok(Self::BoolAnd(None)),
-            "BOOL_OR" => Ok(Self::BoolOr(None)),
-            "AVG" => Ok(Self::AvgFloat64 { sum: 0.0, count: 0 }),
-            other => Err(Error::Other(format!(
-                "DB9 aggregate '{}' is not supported yet",
-                other
-            ))),
-        }
-    }
-
-    fn update(
-        &mut self,
-        spec: &kvproto::db9_coprocessor::Db9AggregateSpec,
-        table: &Db9TableInfo,
-        row: &StoredRow,
-    ) -> Result<()> {
-        let value = if spec.has_arg() {
-            eval_expr(spec.get_arg(), table, row)?
-        } else {
-            StoredValue::Int32(1)
-        };
-
-        match self {
-            Self::Count(total) => {
-                if !value.is_null() {
-                    *total = total.checked_add(1).ok_or_else(|| {
-                        Error::Other("DB9 COUNT partial state overflowed".to_owned())
-                    })?;
-                }
-                Ok(())
-            }
-            Self::SumInt64(total) => match value {
-                StoredValue::Null => Ok(()),
-                StoredValue::Int32(value) => {
-                    *total = Some(
-                        total
-                            .unwrap_or(0)
-                            .checked_add(i64::from(value))
-                            .ok_or_else(|| {
-                                Error::Other("DB9 SUM(int8) partial state overflowed".to_owned())
-                            })?,
-                    );
-                    Ok(())
-                }
-                StoredValue::Int64(value) => {
-                    *total = Some(total.unwrap_or(0).checked_add(value).ok_or_else(|| {
-                        Error::Other("DB9 SUM(int8) partial state overflowed".to_owned())
-                    })?);
-                    Ok(())
-                }
-                other => Err(Error::Other(format!(
-                    "DB9 SUM(int8) does not support {} input",
-                    other.kind_name()
-                ))),
-            },
-            Self::SumFloat64(total) => match value {
-                StoredValue::Null => Ok(()),
-                StoredValue::Int32(value) => {
-                    *total = Some(total.unwrap_or(0.0) + f64::from(value));
-                    Ok(())
-                }
-                StoredValue::Int64(value) => {
-                    *total = Some(total.unwrap_or(0.0) + value as f64);
-                    Ok(())
-                }
-                StoredValue::Float64(value) => {
-                    *total = Some(total.unwrap_or(0.0) + value);
-                    Ok(())
-                }
-                other => Err(Error::Other(format!(
-                    "DB9 SUM(float8) does not support {} input",
-                    other.kind_name()
-                ))),
-            },
-            Self::Min(current) => {
-                if value.is_null() {
-                    return Ok(());
-                }
-                if current.is_null()
-                    || matches!(compare_values(&value, current)?, Some(Ordering::Less))
-                {
-                    *current = value;
-                }
-                Ok(())
-            }
-            Self::Max(current) => {
-                if value.is_null() {
-                    return Ok(());
-                }
-                if current.is_null()
-                    || matches!(compare_values(&value, current)?, Some(Ordering::Greater))
-                {
-                    *current = value;
-                }
-                Ok(())
-            }
-            Self::BoolAnd(current) => match value {
-                StoredValue::Null => Ok(()),
-                StoredValue::Boolean(value) => {
-                    *current = Some(current.unwrap_or(true) && value);
-                    Ok(())
-                }
-                other => Err(Error::Other(format!(
-                    "DB9 BOOL_AND does not support {} input",
-                    other.kind_name()
-                ))),
-            },
-            Self::BoolOr(current) => match value {
-                StoredValue::Null => Ok(()),
-                StoredValue::Boolean(value) => {
-                    *current = Some(current.unwrap_or(false) || value);
-                    Ok(())
-                }
-                other => Err(Error::Other(format!(
-                    "DB9 BOOL_OR does not support {} input",
-                    other.kind_name()
-                ))),
-            },
-            Self::AvgFloat64 { sum, count } => match value {
-                StoredValue::Null => Ok(()),
-                StoredValue::Int32(value) => {
-                    *sum += f64::from(value);
-                    *count = count.checked_add(1).ok_or_else(|| {
-                        Error::Other("DB9 AVG partial count overflowed".to_owned())
-                    })?;
-                    Ok(())
-                }
-                StoredValue::Int64(value) => {
-                    *sum += value as f64;
-                    *count = count.checked_add(1).ok_or_else(|| {
-                        Error::Other("DB9 AVG partial count overflowed".to_owned())
-                    })?;
-                    Ok(())
-                }
-                StoredValue::Float64(value) => {
-                    *sum += value;
-                    *count = count.checked_add(1).ok_or_else(|| {
-                        Error::Other("DB9 AVG partial count overflowed".to_owned())
-                    })?;
-                    Ok(())
-                }
-                other => Err(Error::Other(format!(
-                    "DB9 AVG(float8) does not support {} input",
-                    other.kind_name()
-                ))),
-            },
-        }
-    }
-
-    fn into_partial_values(self) -> Vec<StoredValue> {
-        match self {
-            Self::Count(total) => vec![StoredValue::Int64(total)],
-            Self::SumInt64(total) => {
-                vec![total.map(StoredValue::Int64).unwrap_or(StoredValue::Null)]
-            }
-            Self::SumFloat64(total) => {
-                vec![total.map(StoredValue::Float64).unwrap_or(StoredValue::Null)]
-            }
-            Self::Min(value) | Self::Max(value) => vec![value],
-            Self::BoolAnd(value) | Self::BoolOr(value) => {
-                vec![value.map(StoredValue::Boolean).unwrap_or(StoredValue::Null)]
-            }
-            Self::AvgFloat64 { sum, count } => {
-                let sum = if count == 0 {
-                    StoredValue::Null
-                } else {
-                    StoredValue::Float64(sum)
-                };
-                vec![sum, StoredValue::Int64(count)]
-            }
-        }
-    }
-}
-
-struct PartialAggregateGroupState {
-    group_values: Vec<StoredValue>,
-    states: Vec<PartialAggregateState>,
-    estimated_row_size: u64,
-}
-
-impl PartialAggregateGroupState {
-    fn new(
-        aggregate_specs: &[kvproto::db9_coprocessor::Db9AggregateSpec],
-        group_values: Vec<StoredValue>,
-    ) -> Result<Self> {
-        Ok(Self {
-            group_values,
-            states: aggregate_specs
-                .iter()
-                .map(PartialAggregateState::new)
-                .collect::<Result<Vec<_>>>()?,
-            estimated_row_size: 0,
-        })
-    }
-}
-
-fn encode_partial_aggregate_row(
-    request: &Db9DagRequest,
-    states: Vec<PartialAggregateState>,
-) -> Result<Db9Row> {
-    encode_partial_aggregate_group_row(request, &[], states)
-}
-
-fn encode_partial_aggregate_group_row(
-    request: &Db9DagRequest,
-    group_values: &[StoredValue],
-    states: Vec<PartialAggregateState>,
-) -> Result<Db9Row> {
-    let aggregate = request.get_aggregate();
-    if group_values.len() != aggregate.get_group_keys().len() {
-        return Err(Error::Other(format!(
-            "DB9 partial aggregate group width {} does not match request width {}",
-            group_values.len(),
-            aggregate.get_group_keys().len()
-        )));
-    }
-    if states.len() != aggregate.get_aggregates().len() {
-        return Err(Error::Other(format!(
-            "DB9 partial aggregate state width {} does not match request width {}",
-            states.len(),
-            aggregate.get_aggregates().len()
-        )));
-    }
-
-    let mut values = group_values.to_vec();
-    values.extend(
-        states
-            .into_iter()
-            .flat_map(PartialAggregateState::into_partial_values),
-    );
-    let mut expected_types = Vec::new();
-    for group_key in aggregate.get_group_keys() {
-        expected_types.push(group_key.get_return_type());
-    }
-    for spec in aggregate.get_aggregates() {
-        expected_types.extend(spec.get_partial_state_types().iter());
-    }
-    if values.len() != expected_types.len() {
-        return Err(Error::Other(format!(
-            "DB9 partial aggregate encoded {} values for {} state types",
-            values.len(),
-            expected_types.len()
-        )));
-    }
-    let named_exprs = expected_types
-        .iter()
-        .enumerate()
-        .map(|(idx, data_type)| {
-            let mut expr = Db9NamedExpr::default();
-            expr.set_output_name(format!("partial_state_{}", idx));
-            expr.set_expr({
-                let mut inner = Db9Expr::default();
-                inner.set_return_type((*data_type).clone());
-                inner
-            });
-            expr
-        })
-        .collect::<Vec<_>>();
-    encode_projected_row(&named_exprs, values)
-}
-
-fn partial_aggregate_group_row_field_size(
-    request: &Db9DagRequest,
-    group_values: &[StoredValue],
-    states: &[PartialAggregateState],
-) -> Result<u64> {
-    let row = encode_partial_aggregate_group_row(request, group_values, states.to_vec())?;
-    Ok(db9_length_delimited_field_size(row.compute_size()))
-}
-
-#[derive(Default)]
-struct GroupedPartialAggregateSizeTracker {
-    estimated_rows_size: u64,
-}
-
-impl GroupedPartialAggregateSizeTracker {
-    fn refresh_group(
-        &mut self,
-        request: &Db9DagRequest,
-        group_state: &mut PartialAggregateGroupState,
-    ) -> Result<()> {
-        let previous = group_state.estimated_row_size;
-        let current = partial_aggregate_group_row_field_size(
-            request,
-            &group_state.group_values,
-            &group_state.states,
-        )?;
-        group_state.estimated_row_size = current;
-        self.estimated_rows_size = self
-            .estimated_rows_size
-            .saturating_sub(previous)
-            .saturating_add(current);
-        Ok(())
-    }
-
-    fn total_size(
-        &self,
-        response_size_tracker: &Db9ResponseSizeTracker,
-        response: &Db9SelectResponse,
-    ) -> u64 {
-        response_size_tracker
-            .total_size(response)
-            .saturating_add(self.estimated_rows_size)
-    }
-}
-
 fn resolve_column_ref(
     table: &Db9TableInfo,
     row: &StoredRow,
@@ -10464,10 +9733,6 @@ fn eval_function_call(
         "jsonb_array_length" => eval_json_array_length_function(&function_name, args),
         "json_typeof" => eval_json_typeof_function(&function_name, args),
         "jsonb_typeof" => eval_json_typeof_function(&function_name, args),
-        "json_build_object" => eval_json_build_object_function(&function_name, args, false),
-        "jsonb_build_object" => eval_json_build_object_function(&function_name, args, true),
-        "json_build_array" => eval_json_build_array_function(&function_name, args, false),
-        "jsonb_build_array" => eval_json_build_array_function(&function_name, args, true),
         "json_object" => eval_json_object_function(&function_name, args, false),
         "jsonb_object" => eval_json_object_function(&function_name, args, true),
         "json_extract_path" => eval_json_extract_path_function(&function_name, args, false),
@@ -12488,9 +11753,6 @@ where
 {
     async fn handle_request_inner(&mut self) -> Result<MemoryTraceGuard<Response>> {
         self.validate_request()?;
-        if self.req.has_aggregate() {
-            return self.handle_partial_aggregate_request().await;
-        }
         let limit = self.limit()?;
         let mut out = Db9SelectResponse::default();
         let mut response_size_tracker = Db9ResponseSizeTracker::with_response_metadata(&out);
@@ -12564,145 +11826,6 @@ where
             stats.set_returned_rows(stats.get_returned_rows() + 1);
             self.apply_exec_stats(&out);
             apply_scan_limiter(self.scan_limiter.clone(), batch_bytes).await?;
-            let response_size = response_size_tracker.total_size(&out);
-            ensure_db9_response_size_within_limit(response_size, self.max_resp_size)?;
-        }
-
-        let data = out
-            .write_to_bytes()
-            .map_err(|err| Error::Other(format!("failed to encode DB9 response: {err}")))?;
-        let mut resp = Response::default();
-        resp.set_data(data);
-        self.apply_exec_stats(&out);
-        Ok(resp.into())
-    }
-
-    async fn handle_partial_aggregate_request(&mut self) -> Result<MemoryTraceGuard<Response>> {
-        let aggregate_specs = self.req.get_aggregate().get_aggregates().to_vec();
-        let group_key_exprs = self.req.get_aggregate().get_group_keys().to_vec();
-        let mut states = if group_key_exprs.is_empty() {
-            Some(
-                aggregate_specs
-                    .iter()
-                    .map(PartialAggregateState::new)
-                    .collect::<Result<Vec<_>>>()?,
-            )
-        } else {
-            None
-        };
-        let mut groups: HashMap<Vec<u8>, PartialAggregateGroupState> = HashMap::new();
-        let mut grouped_size_tracker = GroupedPartialAggregateSizeTracker::default();
-        let mut out = Db9SelectResponse::default();
-        let mut response_size_tracker = Db9ResponseSizeTracker::with_response_metadata(&out);
-        let uses_index_row_fetch = self.uses_index_row_fetch();
-
-        loop {
-            let next = {
-                let scanner = self.scanner()?;
-                scanner.next().await.map_err(Error::from)
-            };
-            let Some(kv) = next? else {
-                break;
-            };
-            let mut batch_bytes = kv.key().len().saturating_add(kv.value().len());
-            self.exec_stats.read_bytes = self.exec_stats.read_bytes.saturating_add(batch_bytes);
-
-            if !scan_key_matches_prefix(&self.scan_prefix, kv.key()) {
-                apply_scan_limiter(self.scan_limiter.clone(), batch_bytes).await?;
-                continue;
-            }
-
-            {
-                let stats = out.mut_stats();
-                stats.set_scanned_keys(stats.get_scanned_keys() + 1);
-            }
-
-            let row_bytes = if uses_index_row_fetch {
-                let row_bytes = self.fetch_row_for_index_entry(kv.key(), kv.value()).await?;
-                let stats = out.mut_stats();
-                stats.set_scanned_rows(stats.get_scanned_rows() + 1);
-                batch_bytes = batch_bytes.saturating_add(row_bytes.len());
-                row_bytes
-            } else {
-                let stats = out.mut_stats();
-                stats.set_scanned_rows(stats.get_scanned_rows() + 1);
-                kv.value().to_vec()
-            };
-            self.exec_stats.read_bytes = self.exec_stats.read_bytes.saturating_add(
-                batch_bytes.saturating_sub(kv.key().len().saturating_add(kv.value().len())),
-            );
-
-            let row = decode_stored_row(&row_bytes)?;
-            {
-                let stats = out.mut_stats();
-                stats.set_decoded_rows(stats.get_decoded_rows() + 1);
-            }
-            self.apply_exec_stats(&out);
-
-            if self.req.has_selection()
-                && !row_matches_selection(self.req.get_selection(), self.req.get_table(), &row)?
-            {
-                apply_scan_limiter(self.scan_limiter.clone(), batch_bytes).await?;
-                continue;
-            }
-
-            if let Some(states) = states.as_mut() {
-                for (state, spec) in states.iter_mut().zip(aggregate_specs.iter()) {
-                    state.update(spec, self.req.get_table(), &row)?;
-                }
-            } else {
-                let group_values = group_key_exprs
-                    .iter()
-                    .map(|expr| eval_expr(expr, self.req.get_table(), &row))
-                    .collect::<Result<Vec<_>>>()?;
-                let group_key = encode_stored_group_key(&group_values)?;
-                if !groups.contains_key(&group_key) {
-                    let group_state =
-                        PartialAggregateGroupState::new(&aggregate_specs, group_values.clone())?;
-                    groups.insert(group_key.clone(), group_state);
-                }
-                let group_state = groups.get_mut(&group_key).ok_or_else(|| {
-                    Error::Other("DB9 aggregate group state is missing".to_owned())
-                })?;
-                for (state, spec) in group_state.states.iter_mut().zip(aggregate_specs.iter()) {
-                    state.update(spec, self.req.get_table(), &row)?;
-                }
-                grouped_size_tracker.refresh_group(&self.req, group_state)?;
-            }
-            apply_scan_limiter(self.scan_limiter.clone(), batch_bytes).await?;
-            let response_size = grouped_size_tracker.total_size(&response_size_tracker, &out);
-            ensure_db9_response_size_within_limit(response_size, self.max_resp_size)?;
-        }
-
-        if let Some(states) = states {
-            let row = encode_partial_aggregate_row(&self.req, states)?;
-            response_size_tracker.add_row(&row);
-            out.mut_rows().push(row);
-            let stats = out.mut_stats();
-            stats.set_returned_rows(stats.get_returned_rows() + 1);
-            self.apply_exec_stats(&out);
-            let response_size = response_size_tracker.total_size(&out);
-            ensure_db9_response_size_within_limit(response_size, self.max_resp_size)?;
-        } else {
-            for group_state in groups.into_values() {
-                let row = encode_partial_aggregate_group_row(
-                    &self.req,
-                    &group_state.group_values,
-                    group_state.states,
-                )?;
-                response_size_tracker.add_row(&row);
-                out.mut_rows().push(row);
-                let stats = out.mut_stats();
-                stats.set_returned_rows(stats.get_returned_rows() + 1);
-                self.apply_exec_stats(&out);
-                let response_size = response_size_tracker.total_size(&out);
-                ensure_db9_response_size_within_limit(response_size, self.max_resp_size)?;
-            }
-        }
-
-        if out.get_rows().is_empty() {
-            self.apply_exec_stats(&out);
-        } else {
             let response_size = response_size_tracker.total_size(&out);
             ensure_db9_response_size_within_limit(response_size, self.max_resp_size)?;
         }

@@ -96,47 +96,6 @@ fn render_json_numeric_text_pg(value: &StoredDecimal) -> String {
     }
 }
 
-pub(in super::super) fn render_json_text_pg_from_stored_value(
-    value: &StoredValue,
-) -> Result<String> {
-    render_json_text_pg_from_stored_value_inner(value, 0)
-}
-
-fn render_json_text_pg_from_stored_value_inner(
-    value: &StoredValue,
-    depth: usize,
-) -> Result<String> {
-    match value {
-        StoredValue::Json(value) => Ok(value.clone()),
-        StoredValue::Jsonb(value) => Ok(format_jsonb_pg_str(value)),
-        StoredValue::Array(values) => render_json_text_pg_array_inner(values, depth),
-        StoredValue::Numeric(value) => Ok(render_json_numeric_text_pg(value)),
-        other => Ok(stored_value_to_json(other)?.to_string()),
-    }
-}
-
-pub(in super::super) fn render_json_text_pg_array(values: &[StoredValue]) -> Result<String> {
-    render_json_text_pg_array_inner(values, 0)
-}
-
-fn render_json_text_pg_array_inner(values: &[StoredValue], depth: usize) -> Result<String> {
-    if depth >= MAX_JSON_RECURSION_DEPTH {
-        return Err(json_recursion_depth_error());
-    }
-
-    let mut out = String::new();
-    push_char_checked(&mut out, '[')?;
-    for (index, value) in values.iter().enumerate() {
-        if index > 0 {
-            push_str_checked(&mut out, ", ")?;
-        }
-        let rendered = render_json_text_pg_from_stored_value_inner(value, depth + 1)?;
-        push_str_checked(&mut out, &rendered)?;
-    }
-    push_char_checked(&mut out, ']')?;
-    Ok(out)
-}
-
 fn render_jsonb_text_pg_from_stored_value(value: &StoredValue) -> Result<String> {
     render_jsonb_text_pg_from_stored_value_inner(value, 0)
 }
@@ -1193,95 +1152,6 @@ pub(in super::super) fn eval_json_typeof_function(
         serde_json::Value::Object(_) => "object",
     };
     Ok(StoredValue::Text(type_name.to_owned()))
-}
-
-pub(in super::super) fn eval_json_build_object_function(
-    function_name: &str,
-    args: Vec<StoredValue>,
-    jsonb_output: bool,
-) -> Result<StoredValue> {
-    if args.len() % 2 != 0 {
-        return Err(Error::Other(format!(
-            "DB9 function '{}' argument list must have even number of elements",
-            function_name
-        )));
-    }
-
-    if jsonb_output {
-        let mut object = serde_json::Map::new();
-        for (index, chunk) in args.chunks(2).enumerate() {
-            if matches!(chunk[0], StoredValue::Null) {
-                return Err(Error::Other(format!(
-                    "DB9 function '{}' argument {}: key must not be null",
-                    function_name,
-                    index * 2 + 1
-                )));
-            }
-
-            let key = match &chunk[0] {
-                StoredValue::Text(value) => value.clone(),
-                other => stored_value_to_string(other)?,
-            };
-            object.insert(key, stored_value_to_json(&chunk[1])?);
-        }
-        let formatted = format_jsonb_pg(&serde_json::Value::Object(object))?;
-        check_output_byte_size(formatted.len())?;
-        return Ok(StoredValue::Jsonb(formatted));
-    }
-
-    let mut raw = String::from("{");
-    for (index, chunk) in args.chunks(2).enumerate() {
-        if matches!(chunk[0], StoredValue::Null) {
-            return Err(Error::Other(format!(
-                "DB9 function '{}' argument {}: key must not be null",
-                function_name,
-                index * 2 + 1
-            )));
-        }
-
-        let key = match &chunk[0] {
-            StoredValue::Text(value) => value.clone(),
-            other => stored_value_to_string(other)?,
-        };
-        let key_rendered = serde_json::Value::String(key).to_string();
-        let value_rendered = render_json_text_pg_from_stored_value(&chunk[1])?;
-        let separator_len = if index > 0 { 2 } else { 0 };
-        check_output_byte_size(raw.len().saturating_add(separator_len))?;
-        if index > 0 {
-            raw.push_str(", ");
-        }
-        check_output_byte_size(
-            raw.len()
-                .saturating_add(key_rendered.len())
-                .saturating_add(3)
-                .saturating_add(value_rendered.len()),
-        )?;
-        raw.push_str(&key_rendered);
-        raw.push_str(" : ");
-        raw.push_str(&value_rendered);
-    }
-
-    check_output_byte_size(raw.len().saturating_add(1))?;
-    raw.push('}');
-    Ok(StoredValue::Json(raw))
-}
-
-pub(in super::super) fn eval_json_build_array_function(
-    _function_name: &str,
-    args: Vec<StoredValue>,
-    jsonb_output: bool,
-) -> Result<StoredValue> {
-    Ok(if jsonb_output {
-        let values: Vec<serde_json::Value> = args
-            .iter()
-            .map(stored_value_to_json)
-            .collect::<Result<Vec<_>>>()?;
-        let formatted = format_jsonb_pg(&serde_json::Value::Array(values))?;
-        check_output_byte_size(formatted.len())?;
-        StoredValue::Jsonb(formatted)
-    } else {
-        StoredValue::Json(render_json_text_pg_array(&args)?)
-    })
 }
 
 fn json_object_value_text(value: &StoredValue) -> Result<Option<String>> {
@@ -2381,36 +2251,6 @@ mod tests {
             err.to_string(),
             r#"path element at position 1 is not an integer: "x""#
         );
-    }
-
-    #[test]
-    fn json_build_object_rejects_outputs_above_scalar_limit() {
-        for jsonb_output in [false, true] {
-            let err = eval_json_build_object_function(
-                "json_build_object",
-                vec![
-                    StoredValue::Text("k".to_owned()),
-                    StoredValue::Text("a".repeat(MAX_STRING_OUTPUT_BYTES)),
-                ],
-                jsonb_output,
-            )
-            .unwrap_err();
-            assert!(err.to_string().contains("requested length too large"));
-        }
-    }
-
-    #[test]
-    fn json_build_array_rejects_outputs_above_scalar_limit() {
-        let err = eval_json_build_array_function(
-            "json_build_array",
-            vec![
-                StoredValue::Text("a".repeat(MAX_STRING_OUTPUT_BYTES / 2 + 1)),
-                StoredValue::Text("b".repeat(MAX_STRING_OUTPUT_BYTES / 2 + 1)),
-            ],
-            false,
-        )
-        .unwrap_err();
-        assert!(err.to_string().contains("requested length too large"));
     }
 
     #[test]
