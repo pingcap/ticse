@@ -4,11 +4,8 @@
 use std::{marker::PhantomData, num::NonZeroU64, ops::Bound, sync::Arc};
 
 use engine_traits::{CF_DEFAULT, CF_LOCK, CF_WRITE};
-use kvproto::{
-    errorpb::{self, EpochNotMatch, StaleCommand},
-    kvrpcpb::Context,
-};
-use raftstore::store::{PeerPessimisticLocks, TxnExt};
+use kvproto::kvrpcpb::Context;
+use raftstore::store::TxnExt;
 use tikv_kv::{SEEK_BOUND, SnapshotExt};
 use tikv_util::Either;
 use txn_types::{
@@ -99,20 +96,16 @@ impl<S: EngineSnapshot> SnapshotReader<S> {
         self.cloud_reader.load_lock(key)
     }
 
-    /// Loads an in-memory pessimistic lock for the given key.
-    /// Returns None if no in-memory lock exists, or returns an error if the
-    /// term has changed (indicating the lock table may have
-    /// been modified due to leadership change).
-    ///
-    /// We check term:
-    /// - Term change: Leadership changed, lock table may have been cleared.
+    /// Loads an in-memory pessimistic lock for the given key. Returns a
+    /// StaleCommand / EpochNotMatch error if the snapshot is from a different
+    /// leader term or region epoch than the current lock table.
     fn load_in_memory_pessimistic_lock(&self, key: &Key) -> Result<Option<Lock>> {
         self.txn_ext
             .as_ref()
             .and_then(|txn_ext| {
                 let locks = txn_ext.pessimistic_locks.read();
-                if let Err(e) = self.check_term_version_status(&locks) {
-                    return Some(Err(e));
+                if let Err(e) = locks.check_term_version_status(self.term, self.version) {
+                    return Some(Err(KvError::from(e).into()));
                 }
 
                 locks.get(key).map(|(lock, _deleted)| {
@@ -124,20 +117,6 @@ impl<S: EngineSnapshot> SnapshotReader<S> {
                 })
             })
             .transpose()
-    }
-
-    fn check_term_version_status(&self, locks: &PeerPessimisticLocks) -> Result<()> {
-        if self.term != 0 && locks.term != self.term {
-            let mut err = errorpb::Error::default();
-            err.set_stale_command(StaleCommand::default());
-            return Err(KvError::from(err).into());
-        }
-        if self.version != 0 && locks.version != self.version {
-            let mut err = errorpb::Error::default();
-            err.set_epoch_not_match(EpochNotMatch::default());
-            return Err(KvError::from(err).into());
-        }
-        Ok(())
     }
 
     #[maybe_async::both]
@@ -283,7 +262,6 @@ pub struct MvccReader<S: EngineSnapshot> {
     // The term and the epoch version when the snapshot is created. They will be zero
     // if the two properties are not available.
     term: u64,
-    #[allow(dead_code)]
     version: u64,
 }
 
@@ -389,19 +367,17 @@ impl<S: EngineSnapshot> MvccReader<S> {
         Ok(res)
     }
 
+    // Kept for forward compatibility: production callers go through SnapshotReader,
+    // but a direct MvccReader caller carrying term/version must still get
+    // StaleCommand / EpochNotMatch on a mismatched lock table.
     fn load_in_memory_pessimistic_lock(&self, key: &Key) -> Result<Option<Lock>> {
         self.snapshot
             .ext()
             .get_txn_ext()
             .and_then(|txn_ext| {
-                // If the term has changed, do not read the lock table.
-                // Instead, just return a StaleCommand error, so the client will not receive
-                // a false error because the lock table has been cleared.
                 let locks = txn_ext.pessimistic_locks.read();
-                if self.term != 0 && locks.term != self.term {
-                    let mut err = errorpb::Error::default();
-                    err.set_stale_command(StaleCommand::default());
-                    return Some(Err(KvError::from(err).into()));
+                if let Err(e) = locks.check_term_version_status(self.term, self.version) {
+                    return Some(Err(KvError::from(e).into()));
                 }
 
                 locks.get(key).map(|(lock, _)| {

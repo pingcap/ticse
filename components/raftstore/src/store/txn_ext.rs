@@ -7,7 +7,10 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use kvproto::metapb;
+use kvproto::{
+    errorpb::{self, EpochNotMatch, StaleCommand},
+    metapb,
+};
 use lazy_static::lazy_static;
 use parking_lot::RwLock;
 use prometheus::{IntGauge, register_int_gauge};
@@ -158,6 +161,26 @@ impl Default for PeerPessimisticLocks {
 }
 
 impl PeerPessimisticLocks {
+    /// Rejects reads whose snapshot was taken under a different leader term or
+    /// region epoch than the current lock table.
+    pub fn check_term_version_status(
+        &self,
+        expected_term: u64,
+        expected_version: u64,
+    ) -> std::result::Result<(), errorpb::Error> {
+        if expected_term != 0 && self.term != expected_term {
+            let mut err = errorpb::Error::default();
+            err.set_stale_command(StaleCommand::default());
+            return Err(err);
+        }
+        if expected_version != 0 && self.version != expected_version {
+            let mut err = errorpb::Error::default();
+            err.set_epoch_not_match(EpochNotMatch::default());
+            return Err(err);
+        }
+        Ok(())
+    }
+
     /// Inserts pessimistic locks using default memory limits.
     ///
     /// This is a convenience wrapper for tests only. Production code should use

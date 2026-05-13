@@ -5,7 +5,6 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use kvengine::{EXTRA_CF, LOCK_CF, UserMeta, WRITE_CF};
-use kvproto::errorpb::{self, EpochNotMatch, StaleCommand};
 use raftstore::store::TxnExt;
 use tikv_util::Either;
 use txn_types::{Key, Lock, LockOrSharedLocks, OldValue, TimeStamp, Value, Write, WriteType};
@@ -21,25 +20,6 @@ pub struct InMemoryLockContext {
     pub txn_ext: Arc<TxnExt>,
     pub term: u64,
     pub version: u64,
-}
-
-impl InMemoryLockContext {
-    fn check_term_version_status(
-        &self,
-        locks: &raftstore::store::PeerPessimisticLocks,
-    ) -> Result<()> {
-        if self.term != 0 && locks.term != self.term {
-            let mut err = errorpb::Error::default();
-            err.set_stale_command(StaleCommand::default());
-            return Err(KvError::from(err).into());
-        }
-        if self.version != 0 && locks.version != self.version {
-            let mut err = errorpb::Error::default();
-            err.set_epoch_not_match(EpochNotMatch::default());
-            return Err(KvError::from(err).into());
-        }
-        Ok(())
-    }
 }
 
 #[derive(Debug)]
@@ -624,7 +604,9 @@ impl CloudReader {
         let (memory_locks, memory_has_remain) = match in_memory_lock_ctx {
             Some(ctx) => {
                 let locks = ctx.txn_ext.pessimistic_locks.read();
-                ctx.check_term_version_status(&locks)?;
+                locks
+                    .check_term_version_status(ctx.term, ctx.version)
+                    .map_err(|e| KvError::from(e))?;
 
                 // Pass filter directly to scan_locks to avoid scanning unnecessary locks.
                 // The filter is adapted to work with PessimisticLock by converting to Lock.
