@@ -1469,34 +1469,51 @@ impl SnapAccessCore {
         blocks_size
     }
 
-    /// Returns the outer-encoded key of the median table boundary within
-    /// `[start, end)` in the deepest L1+ level that has data in that range.
-    /// Returns `None` if no L1+ level has data in the range.
+    /// Returns the outer-encoded key closest to the size-weighted midpoint of
+    /// `[start, end)` across all levels and memtables.
+    ///
+    /// Scans keys from `start` to `end` (up to 1024 samples), builds a
+    /// prefix-sum of `key_len + value_len` per entry, and binary-searches for
+    /// the key whose prefix sum is nearest to half the total.  Returns `None`
+    /// if there are no keys strictly inside `(start, end)`.
     pub fn get_mid_block_key_in_range(&self, start: &[u8], end: &[u8]) -> Option<Vec<u8>> {
         let start_inner = InnerKey::from_outer_key(start);
         let end_inner = InnerKey::from_outer_end_key(end);
-        let bound = DataBound::new(start_inner, end_inner, false);
-        let write_cf = self.data.cfs.first()?;
 
-        // Find the deepest level that has tables overlapping [start, end).
-        let mut left = 0;
-        let mut right = 0;
-        let lvl = write_cf.levels.iter().rev().find(|lvl| {
-            (left, right) = bound.get_overlap_data_sets(&lvl.tables);
-            left < right
-        })?;
-        let tables = &lvl.tables[left..right];
-        let mid = tables.len() / 2;
-        let tbl = &tables[mid];
-        let (lo, hi) = (tbl.smallest(), tbl.biggest());
-        let key = if start_inner < lo && lo < end_inner {
-            lo
-        } else if start_inner < hi && hi < end_inner {
-            hi
-        } else {
+        let mut iter = self.new_table_iterator(WRITE_CF, false, false, None);
+        iter.seek(start_inner);
+
+        const MAX_KEYS: usize = 1024;
+        let mut keys: Vec<OwnedInnerKey> = Vec::with_capacity(MAX_KEYS);
+        let mut prefix_sizes: Vec<usize> = Vec::with_capacity(MAX_KEYS);
+        let mut cumulative: usize = 0;
+
+        while iter.valid() {
+            let key = iter.key();
+            if key >= end_inner {
+                break;
+            }
+            if key > start_inner {
+                cumulative += key.len() + iter.value().value_len();
+                prefix_sizes.push(cumulative);
+                keys.push(OwnedInnerKey::new(Bytes::copy_from_slice(key.deref())));
+                if keys.len() == MAX_KEYS {
+                    break;
+                }
+            }
+            iter.next();
+        }
+
+        if keys.is_empty() {
             return None;
-        };
-        Some(self.data.to_outer_key(key))
+        }
+
+        let half = cumulative / 2;
+        let pos = prefix_sizes
+            .partition_point(|&s| s < half)
+            .min(keys.len() - 1);
+
+        Some(self.data.to_outer_key(keys[pos].as_ref()))
     }
 
     pub fn get_keyspace_id(&self) -> u32 {

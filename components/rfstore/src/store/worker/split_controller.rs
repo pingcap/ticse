@@ -45,21 +45,18 @@ pub struct EncodedKeyRange {
 
 impl From<KeyRange> for EncodedKeyRange {
     fn from(key_range: KeyRange) -> Self {
-        let start_key = Key::from_encoded(key_range.start_key.clone());
-        let end_key = Key::from_encoded(key_range.end_key.clone());
-        match (start_key.to_raw(), end_key.to_raw()) {
-            (Ok(_), Ok(_)) => Self { start_key, end_key },
-            _ => {
-                warn!("unencoded key range";
-                    "start_key" => log_wrappers::Value::key(start_key.as_encoded()),
-                    "end_key" => log_wrappers::Value::key(end_key.as_encoded())
-                );
-
-                Self {
-                    start_key: Key::from_encoded(vec![]),
-                    end_key: Key::from_encoded(vec![]),
-                }
-            }
+        let start_raw = Key::from_encoded(key_range.start_key.clone());
+        let end_raw = Key::from_encoded(key_range.end_key.clone());
+        if let (Ok(_), Ok(_)) = (start_raw.to_raw(), end_raw.to_raw()) {
+            warn!("expect raw key range but observed encoded";
+                "start_key" => log_wrappers::Value::key(start_raw.as_encoded()),
+                "end_key" => log_wrappers::Value::key(end_raw.as_encoded()))
+        }
+        Self {
+            start_key: Key::from_raw_maybe_unbounded(&key_range.start_key)
+                .unwrap_or(Key::from_encoded(vec![])),
+            end_key: Key::from_raw_maybe_unbounded(&key_range.end_key)
+                .unwrap_or(Key::from_encoded(vec![])),
         }
     }
 }
