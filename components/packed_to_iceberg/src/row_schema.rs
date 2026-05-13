@@ -39,22 +39,19 @@ pub(crate) trait DecodedColumnBatchVisitor {
     async fn visit_decoded_column_batch(&mut self, batch: ExportColumns) -> Result<bool>;
 }
 
-struct AppendDecodedColumnsVisitor<'a, F> {
+struct CollectDecodedColumnsVisitor<'a> {
     columns: &'a mut ExportColumns,
-    next_decode_batch_rows: F,
 }
 
 #[async_trait]
-impl<F> DecodedColumnBatchVisitor for AppendDecodedColumnsVisitor<'_, F>
-where
-    F: FnMut() -> usize + Send,
-{
+impl DecodedColumnBatchVisitor for CollectDecodedColumnsVisitor<'_> {
     fn next_decode_batch_rows(&mut self) -> usize {
-        (self.next_decode_batch_rows)()
+        TABLE_SCAN_DECODE_BATCH_ROWS
     }
 
     async fn visit_decoded_column_batch(&mut self, batch: ExportColumns) -> Result<bool> {
-        self.columns.append_decoded_batch(batch).map(|_| true)
+        self.columns.append_decoded_batch(batch)?;
+        Ok(true)
     }
 }
 
@@ -115,10 +112,19 @@ impl ExportRowSchema {
 
     pub fn decode_api_v1_record_key_value(&self, key: &[u8], value: &[u8]) -> Result<Vec<Datum>> {
         let mut columns = ExportColumns::from_schema_with_capacity(self, 1);
-        self.append_in_memory_key_values_to_columns::<ApiV1>(
-            vec![(key.to_vec(), value.to_vec())],
-            &mut columns,
-        )?;
+        let pairs = vec![(key.to_vec(), value.to_vec())];
+        let range = covering_key_range(&pairs);
+        let storage = KeyValuePairStorage::new(pairs);
+        let mut visitor = CollectDecodedColumnsVisitor {
+            columns: &mut columns,
+        };
+        block_on(self.visit_storage_range_decoded_batches::<ApiV1, _>(
+            storage,
+            range,
+            Some(1),
+            &mut visitor,
+        ))?;
+
         Ok(columns
             .columns
             .into_iter()
@@ -131,35 +137,24 @@ impl ExportRowSchema {
         pairs: Vec<(Vec<u8>, Vec<u8>)>,
     ) -> Result<ExportColumns> {
         let mut columns = ExportColumns::from_schema_with_capacity(self, pairs.len());
-        self.append_visible_key_values_to_columns(pairs, &mut columns)?;
+        if pairs.is_empty() {
+            self.validate_export_columns_shape(&columns)?;
+            return Ok(columns);
+        }
+
+        let expected_rows = pairs.len();
+        let range = covering_key_range(&pairs);
+        let storage = KeyValuePairStorage::new(pairs);
+        let mut visitor = CollectDecodedColumnsVisitor {
+            columns: &mut columns,
+        };
+        block_on(self.visit_storage_range_decoded_batches::<ApiV2, _>(
+            storage,
+            range,
+            Some(expected_rows),
+            &mut visitor,
+        ))?;
         Ok(columns)
-    }
-
-    pub(crate) fn append_visible_key_values_to_columns(
-        &self,
-        pairs: Vec<(Vec<u8>, Vec<u8>)>,
-        columns: &mut ExportColumns,
-    ) -> Result<usize> {
-        self.append_in_memory_key_values_to_columns::<ApiV2>(pairs, columns)
-    }
-
-    pub(crate) async fn append_snapshot_range_to_columns(
-        &self,
-        read_ts: TimeStamp,
-        snap: SnapAccess,
-        start: &[u8],
-        end: &[u8],
-        columns: &mut ExportColumns,
-    ) -> Result<usize> {
-        tikv_util::init_task_local(async {
-            let storage = new_snapshot_tikv_storage(read_ts, snap);
-            let range = key_range_from_bounds(start, end);
-            self.append_storage_range_to_columns::<ApiV2, _>(storage, range, columns, None, || {
-                TABLE_SCAN_DECODE_BATCH_ROWS
-            })
-            .await
-        })
-        .await
     }
 
     pub(crate) async fn visit_snapshot_range_decoded_batches(
@@ -176,50 +171,6 @@ impl ExportRowSchema {
             self.visit_storage_range_decoded_batches::<ApiV2, _>(storage, range, None, visitor)
                 .await
         })
-        .await
-    }
-
-    fn append_in_memory_key_values_to_columns<F: KvFormat>(
-        &self,
-        pairs: Vec<(Vec<u8>, Vec<u8>)>,
-        columns: &mut ExportColumns,
-    ) -> Result<usize> {
-        if pairs.is_empty() {
-            self.validate_export_columns_shape(columns)?;
-            return Ok(0);
-        }
-
-        let expected_rows = pairs.len();
-        let range = covering_key_range(&pairs);
-        let storage = KeyValuePairStorage::new(pairs);
-        block_on(self.append_storage_range_to_columns::<F, _>(
-            storage,
-            range,
-            columns,
-            Some(expected_rows),
-            || TABLE_SCAN_DECODE_BATCH_ROWS,
-        ))
-    }
-
-    async fn append_storage_range_to_columns<F: KvFormat, S: Storage>(
-        &self,
-        storage: S,
-        range: KeyRange,
-        columns: &mut ExportColumns,
-        expected_rows: Option<usize>,
-        next_decode_batch_rows: impl FnMut() -> usize + Send,
-    ) -> Result<usize> {
-        self.validate_export_columns_shape(columns)?;
-        let mut visitor = AppendDecodedColumnsVisitor {
-            columns,
-            next_decode_batch_rows,
-        };
-        self.visit_storage_range_decoded_batches::<F, S>(
-            storage,
-            range,
-            expected_rows,
-            &mut visitor,
-        )
         .await
     }
 
@@ -585,7 +536,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::{ExportColumns, test_util::*};
+    use crate::test_util::*;
 
     #[test]
     fn decode_row_reconstructs_pk_handle_column() {
@@ -650,56 +601,6 @@ mod tests {
                 Datum::Null,
             ]
         );
-    }
-
-    fn row_append_rollback_test_table() -> TableInfo {
-        TableInfo {
-            pk_is_handle: true,
-            ..test_table(vec![
-                test_column(
-                    1,
-                    0,
-                    "id",
-                    FieldTypeTp::LongLong,
-                    FieldTypeFlag::PRIMARY_KEY.bits(),
-                ),
-                test_column(2, 1, "name", FieldTypeTp::VarChar, 0),
-                test_column(3, 2, "unsupported", FieldTypeTp::Enum, 0),
-            ])
-        }
-    }
-
-    #[test]
-    fn direct_row_append_rolls_back_partial_values_on_decode_error() {
-        let table = row_append_rollback_test_table();
-        let row_schema = ExportRowSchema::new(&table).unwrap();
-        let mut columns = ExportColumns::from_schema_with_capacity(&row_schema, 2);
-
-        row_schema
-            .append_visible_key_values_to_columns(
-                vec![
-                    (
-                        visible_test_row_key(1),
-                        encode_row_v1_for_test(vec![Datum::Bytes(b"ok".to_vec())], &[2]),
-                    ),
-                    (
-                        visible_test_row_key(2),
-                        encode_row_v1_for_test(
-                            vec![Datum::Bytes(b"bad".to_vec()), Datum::I64(1)],
-                            &[2, 3],
-                        ),
-                    ),
-                ],
-                &mut columns,
-            )
-            .unwrap_err();
-
-        assert_eq!(columns.columns[0].values, vec![Datum::I64(1)]);
-        assert_eq!(
-            columns.columns[1].values,
-            vec![Datum::Bytes(b"ok".to_vec())]
-        );
-        assert_eq!(columns.columns[2].values, vec![Datum::Null]);
     }
 
     #[test]

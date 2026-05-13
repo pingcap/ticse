@@ -58,13 +58,6 @@ pub struct PackedExportContext {
     initial_data_file_concurrency_limits: InitialDataFileConcurrencyLimits,
 }
 
-/// Internal cloneable I/O handle used by bounded publish workers without
-/// cloning or sharing the public export context itself.
-#[derive(Clone)]
-pub(crate) struct PackedExportObjectWriter {
-    io: Arc<PackedExportIo>,
-}
-
 pub(crate) struct PackedExportIo {
     object_dfs: Arc<dyn Dfs>,
     file_keys: HashMap<(u64, FileType), String>,
@@ -81,37 +74,6 @@ macro_rules! panic_unsupported_packed_content_dfs {
             $method,
         )
     };
-}
-
-impl PackedExportObjectWriter {
-    fn new(io: Arc<PackedExportIo>) -> Self {
-        Self { io }
-    }
-
-    pub(crate) async fn put_object(&self, object_key: String, data: Bytes) -> Result<()> {
-        self.io
-            .object_dfs
-            .put_object(object_key.clone(), data, object_key.clone())
-            .await
-            .with_context(format_args!("failed to write object {object_key}"))
-    }
-
-    pub(crate) async fn write_parquet_object(
-        &self,
-        parquet: &IcebergParquetBytes,
-        object_key: String,
-    ) -> Result<IcebergDataFileFacts> {
-        let file_size_bytes = u64::try_from(parquet.bytes.len()).with_context(format_args!(
-            "failed to report size for iceberg parquet object {object_key}"
-        ))?;
-        self.put_object(object_key.clone(), parquet.bytes.clone())
-            .await?;
-        Ok(IcebergDataFileFacts {
-            object_key,
-            file_size_bytes,
-            row_count: parquet.row_count,
-        })
-    }
 }
 
 impl PackedExportIo {
@@ -139,6 +101,30 @@ impl PackedExportIo {
             txn_chunk_manager: OnceLock::new(),
             preloaded_snaps: Some(snaps),
         }
+    }
+
+    pub(crate) async fn put_object(&self, object_key: String, data: Bytes) -> Result<()> {
+        self.object_dfs
+            .put_object(object_key.clone(), data, object_key.clone())
+            .await
+            .with_context(format_args!("failed to write object {object_key}"))
+    }
+
+    pub(crate) async fn write_parquet_object(
+        &self,
+        parquet: &IcebergParquetBytes,
+        object_key: String,
+    ) -> Result<IcebergDataFileFacts> {
+        let file_size_bytes = u64::try_from(parquet.bytes.len()).with_context(format_args!(
+            "failed to report size for iceberg parquet object {object_key}"
+        ))?;
+        self.put_object(object_key.clone(), parquet.bytes.clone())
+            .await?;
+        Ok(IcebergDataFileFacts {
+            object_key,
+            file_size_bytes,
+            row_count: parquet.row_count,
+        })
     }
 
     pub(crate) fn open_shard_reader(
@@ -608,12 +594,8 @@ impl PackedExportContext {
         ObjectLocation::from_location_for_s3_bucket(&self.object_bucket, location)
     }
 
-    pub(crate) fn object_writer(&self) -> PackedExportObjectWriter {
-        PackedExportObjectWriter::new(self.io.clone())
-    }
-
     pub(crate) async fn put_object(&mut self, object_key: String, data: Bytes) -> Result<()> {
-        self.object_writer().put_object(object_key, data).await
+        self.io.put_object(object_key, data).await
     }
 
     #[cfg(test)]
@@ -669,13 +651,32 @@ async fn scan_table_columns(
         let Some(snapshot_range) = io.open_shard_snapshot_range(meta, &range).await? else {
             continue;
         };
+        struct AppendToColumnsVisitor<'a> {
+            columns: &'a mut ExportColumns,
+        }
+
+        #[async_trait::async_trait]
+        impl crate::row_schema::DecodedColumnBatchVisitor for AppendToColumnsVisitor<'_> {
+            fn next_decode_batch_rows(&mut self) -> usize {
+                8192
+            }
+
+            async fn visit_decoded_column_batch(&mut self, batch: ExportColumns) -> Result<bool> {
+                self.columns.append_decoded_batch(batch)?;
+                Ok(true)
+            }
+        }
+
+        let mut visitor = AppendToColumnsVisitor {
+            columns: &mut columns,
+        };
         row_schema
-            .append_snapshot_range_to_columns(
+            .visit_snapshot_range_decoded_batches(
                 read_ts,
                 snapshot_range.snap,
                 &snapshot_range.start,
                 &snapshot_range.end,
-                &mut columns,
+                &mut visitor,
             )
             .await?;
     }

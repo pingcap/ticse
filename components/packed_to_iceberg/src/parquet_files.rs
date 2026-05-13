@@ -344,9 +344,7 @@ impl PackedExportContext {
         parquet: &IcebergParquetBytes,
         object_key: String,
     ) -> Result<IcebergDataFileFacts> {
-        self.object_writer()
-            .write_parquet_object(parquet, object_key)
-            .await
+        self.io().write_parquet_object(parquet, object_key).await
     }
 }
 

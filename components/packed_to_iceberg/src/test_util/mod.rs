@@ -153,16 +153,6 @@ pub(crate) fn encode_row_v2_for_test(columns: Vec<RowV2Column>) -> Vec<u8> {
     value
 }
 
-pub(crate) fn encode_row_v1_for_test(row: Vec<Datum>, col_ids: &[i64]) -> Vec<u8> {
-    encode_row(&mut EvalContext::default(), row, col_ids).unwrap()
-}
-
-pub(crate) fn visible_test_row_key(handle: i64) -> Vec<u8> {
-    let mut key = ApiV2::get_keyspace_prefix_by_id(KEYSPACE_ID);
-    append_row_key(&mut key, 42, handle).unwrap();
-    key
-}
-
 pub(crate) fn test_db(id: i64, name: &str, tables: Vec<TableInfo>) -> DbInfo {
     DbInfo {
         id,

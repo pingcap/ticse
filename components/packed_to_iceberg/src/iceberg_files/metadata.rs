@@ -28,7 +28,8 @@ use url::Url;
 use uuid::Uuid;
 
 use super::data::{
-    InitialDataFileDescriptors, InitialDataFileWriter, InitialDataFileWriterContext,
+    InitialDataFileDescriptors, InitialDataFileWriter, InitialDataFileWriterConfig,
+    InitialDataFileWriterContext,
 };
 use crate::{
     ErrorKind, IcebergColumnBatch, ResolvedExportTable, Result, ResultContext,
@@ -371,13 +372,16 @@ impl PackedExportContext {
             .into_fresh_field_ids()?;
         let table_location = self.object_location(&table_object_key)?;
         let table_root = IcebergTableLocation::new(table_location.clone());
+        let concurrency = self.initial_data_file_concurrency_limits();
         let data_file_writer = InitialDataFileWriter::new(InitialDataFileWriterContext {
             io: self.io(),
-            read_ts: self.read_ts(),
-            object_writer: self.object_writer(),
+            config: InitialDataFileWriterConfig {
+                row_limit: self.initial_data_file_row_limit(),
+                read_ts: self.read_ts(),
+                max_parallel_scans: concurrency.max_parallel_scans,
+                max_parallel_writes: concurrency.max_parallel_writes,
+            },
             publish_progress_observer: self.publish_progress_observer(),
-            row_limit: self.initial_data_file_row_limit(),
-            concurrency_limits: self.initial_data_file_concurrency_limits(),
         });
         let range = TableRowKeyRange::for_table(self.keyspace_id(), &table.table_info);
         let shard_ranges = self.shard_scan_ranges_with_metas(&range);
@@ -419,13 +423,16 @@ impl PackedExportContext {
         let fresh_batches = first_batch.fresh_publish_batches_with(rest_batches)?;
         let table_location = self.object_location(&table_object_key)?;
         let table_root = IcebergTableLocation::new(table_location.clone());
+        let concurrency = self.initial_data_file_concurrency_limits();
         let data_file_writer = InitialDataFileWriter::new(InitialDataFileWriterContext {
             io: self.io(),
-            read_ts: self.read_ts(),
-            object_writer: self.object_writer(),
+            config: InitialDataFileWriterConfig {
+                row_limit: self.initial_data_file_row_limit(),
+                read_ts: self.read_ts(),
+                max_parallel_scans: concurrency.max_parallel_scans,
+                max_parallel_writes: concurrency.max_parallel_writes,
+            },
             publish_progress_observer: self.publish_progress_observer(),
-            row_limit: self.initial_data_file_row_limit(),
-            concurrency_limits: self.initial_data_file_concurrency_limits(),
         });
         let descriptors = data_file_writer
             .write_initial_data_file_descriptors(&table_root, &fresh_batches)

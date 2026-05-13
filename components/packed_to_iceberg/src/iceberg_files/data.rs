@@ -18,9 +18,7 @@ use tokio::sync::mpsc;
 use super::metadata::{IcebergTableLocation, ObjectLocation};
 use crate::{
     ErrorKind, ExportColumns, ExportRowSchema, IcebergColumnBatch, IcebergDataFileFacts,
-    ResolvedExportTable, Result, ResultContext,
-    context::{PackedExportIo, PackedExportObjectWriter},
-    export::TableRowKeyRange,
+    ResolvedExportTable, Result, ResultContext, context::PackedExportIo, export::TableRowKeyRange,
     row_schema::DecodedColumnBatchVisitor,
 };
 
@@ -355,7 +353,7 @@ async fn collect_initial_data_file_write_result(
 }
 
 async fn write_initial_data_file_part_task(
-    writer: PackedExportObjectWriter,
+    io: Arc<PackedExportIo>,
     data_location: ObjectLocation,
     part_idx: usize,
     shard_idx: usize,
@@ -365,31 +363,21 @@ async fn write_initial_data_file_part_task(
     let parquet = scanned.batch.encode_parquet_bytes()?;
     let parquet_encode_elapsed = encode_started.elapsed();
     let write_started = Instant::now();
-    let parquet_facts = writer
+    let parquet_facts = io
         .write_parquet_object(&parquet, data_location.key())
         .await?;
     let dfs_write_elapsed = write_started.elapsed();
 
-    build_initial_data_file_part_result(
-        PackedExportDataFileTiming {
-            part_index: part_idx,
-            shard_index: shard_idx,
-            row_count: scanned.row_count,
-            parquet_bytes: parquet_facts.file_size_bytes,
-            scan_decode_elapsed: scanned.scan_decode_elapsed,
-            parquet_encode_elapsed,
-            dfs_write_elapsed,
-        },
-        parquet_facts,
-        data_location,
-    )
-}
+    let timing = PackedExportDataFileTiming {
+        part_index: part_idx,
+        shard_index: shard_idx,
+        row_count: scanned.row_count,
+        parquet_bytes: parquet_facts.file_size_bytes,
+        scan_decode_elapsed: scanned.scan_decode_elapsed,
+        parquet_encode_elapsed,
+        dfs_write_elapsed,
+    };
 
-fn build_initial_data_file_part_result(
-    timing: PackedExportDataFileTiming,
-    parquet_facts: IcebergDataFileFacts,
-    data_location: ObjectLocation,
-) -> Result<InitialDataFilePartResult> {
     Ok(InitialDataFilePartResult {
         part_idx: timing.part_index,
         descriptor: parquet_facts.describe_at_location(data_location.location())?,
@@ -428,7 +416,7 @@ fn initial_data_file_scan_join_error(error: tokio::task::JoinError) -> crate::Er
 async fn push_initial_scanned_batch_write(
     join_set: &mut tokio::task::JoinSet<Result<InitialDataFilePartResult>>,
     results: &mut Vec<InitialDataFilePartResult>,
-    writer: &PackedExportObjectWriter,
+    io: &Arc<PackedExportIo>,
     progress_observer: Option<Arc<PackedExportProgressObserver>>,
     table_root: &IcebergTableLocation,
     part_idx: &mut usize,
@@ -438,10 +426,10 @@ async fn push_initial_scanned_batch_write(
     let data_location = table_root.initial_data_location_for_part(*part_idx);
     let part_idx_for_task = *part_idx;
     *part_idx += 1;
-    let writer = writer.clone();
+    let io = io.clone();
     join_set.spawn(async move {
         let result = write_initial_data_file_part_task(
-            writer,
+            io,
             data_location,
             part_idx_for_task,
             scanned.shard_idx,
@@ -485,13 +473,18 @@ fn build_scanned_initial_data_batch_from_columns(
 }
 
 #[derive(Clone)]
+pub(super) struct InitialDataFileWriterConfig {
+    pub(super) row_limit: usize,
+    pub(super) read_ts: txn_types::TimeStamp,
+    pub(super) max_parallel_scans: usize,
+    pub(super) max_parallel_writes: usize,
+}
+
+#[derive(Clone)]
 pub(super) struct InitialDataFileWriterContext {
     pub(super) io: Arc<PackedExportIo>,
-    pub(super) read_ts: txn_types::TimeStamp,
-    pub(super) object_writer: PackedExportObjectWriter,
+    pub(super) config: InitialDataFileWriterConfig,
     pub(super) publish_progress_observer: Option<Arc<PackedExportProgressObserver>>,
-    pub(super) row_limit: usize,
-    pub(super) concurrency_limits: InitialDataFileConcurrencyLimits,
 }
 
 pub(super) struct InitialDataFileWriter {
@@ -527,25 +520,9 @@ impl InitialDataFileWriter {
         schema_batch: &IcebergColumnBatch,
         shard_ranges: Vec<(ShardMeta, TableRowKeyRange)>,
     ) -> Result<InitialDataFileDescriptors> {
-        self.write_initial_shard_data_file_descriptors_parallel(
-            table,
-            table_root,
-            schema_batch,
-            shard_ranges,
-        )
-        .await
-    }
-
-    async fn write_initial_shard_data_file_descriptors_parallel(
-        &self,
-        table: &ResolvedExportTable,
-        table_root: &IcebergTableLocation,
-        schema_batch: &IcebergColumnBatch,
-        shard_ranges: Vec<(ShardMeta, TableRowKeyRange)>,
-    ) -> Result<InitialDataFileDescriptors> {
-        let concurrency = self.ctx.concurrency_limits;
+        let config = &self.ctx.config;
         assert!(
-            concurrency.max_parallel_scans > 0,
+            config.max_parallel_scans > 0,
             "parallel scan limit must be positive"
         );
 
@@ -564,12 +541,12 @@ impl InitialDataFileWriter {
         let mut scan_sender = Some(scan_sender);
         let mut scan_join_set: tokio::task::JoinSet<Result<()>> = tokio::task::JoinSet::new();
         let scan_io = self.ctx.io.clone();
-        let scan_read_ts = self.ctx.read_ts;
+        let scan_read_ts = self.ctx.config.read_ts;
         let scan_table = Arc::new(table.clone());
         let scan_schema_batch = Arc::new(schema_batch.clone());
-        let scan_row_limit = self.ctx.row_limit;
+        let scan_row_limit = self.ctx.config.row_limit;
         let mut active_scan_tasks = 0;
-        for _ in 0..concurrency.max_parallel_scans {
+        for _ in 0..config.max_parallel_scans {
             let Some(task) = scan_tasks.next() else {
                 break;
             };
@@ -604,10 +581,10 @@ impl InitialDataFileWriter {
         }
 
         assert!(
-            concurrency.max_parallel_writes > 0,
+            config.max_parallel_writes > 0,
             "parallel write limit must be positive"
         );
-        let writer = self.ctx.object_writer.clone();
+        let io = self.ctx.io.clone();
         let progress_observer = self.ctx.publish_progress_observer.clone();
         let mut write_join_set = tokio::task::JoinSet::new();
         let mut write_results = Vec::new();
@@ -623,11 +600,11 @@ impl InitialDataFileWriter {
                     push_initial_scanned_batch_write(
                         &mut write_join_set,
                         &mut write_results,
-                        &writer,
+                        &io,
                         progress_observer.clone(),
                         table_root,
                         &mut part_idx,
-                        concurrency.max_parallel_writes,
+                        config.max_parallel_writes,
                         scanned,
                     )
                     .await?;
@@ -677,11 +654,11 @@ impl InitialDataFileWriter {
             push_initial_scanned_batch_write(
                 &mut write_join_set,
                 &mut write_results,
-                &writer,
+                &io,
                 progress_observer.clone(),
                 table_root,
                 &mut part_idx,
-                concurrency.max_parallel_writes,
+                config.max_parallel_writes,
                 scanned,
             )
             .await?;
@@ -708,7 +685,7 @@ impl InitialDataFileWriter {
         let parquet = batch.encode_parquet_bytes()?;
         let parquet_facts = self
             .ctx
-            .object_writer
+            .io
             .write_parquet_object(&parquet, data_location.key())
             .await?;
         parquet_facts.describe_at_location(data_location.location())
