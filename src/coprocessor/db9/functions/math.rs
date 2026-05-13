@@ -94,10 +94,19 @@ pub(in super::super) fn eval_shift_function(
         }
     };
 
+    if shift < 0 {
+        return Err(Error::Other(format!(
+            "DB9 bitwise {} requires non-negative shift count, got {}",
+            op_name, shift
+        )));
+    }
+    let shift = shift as u32;
+
     match left {
         StoredValue::Int32(value) => {
-            let shift = (shift & 31) as u32;
-            let result = if is_left {
+            let result = if shift >= i32::BITS {
+                0
+            } else if is_left {
                 value << shift
             } else {
                 value >> shift
@@ -105,8 +114,9 @@ pub(in super::super) fn eval_shift_function(
             Ok(StoredValue::Int32(result))
         }
         StoredValue::Int64(value) => {
-            let shift = (shift & 63) as u32;
-            let result = if is_left {
+            let result = if shift >= i64::BITS {
+                0
+            } else if is_left {
                 value << shift
             } else {
                 value >> shift
@@ -988,5 +998,59 @@ mod tests {
         assert_eq!(pg_like_cbrt(27.0), 3.0);
         assert_eq!(pg_like_cbrt(-8.0), -2.0);
         assert_eq!(pg_like_cbrt(0.0), 0.0);
+    }
+
+    #[test]
+    fn shifts_reject_negative_counts_and_zero_overshifts() {
+        assert_eq!(
+            eval_shift_function(
+                "__db9_shl",
+                vec![StoredValue::Int32(1), StoredValue::Int32(31)],
+                "<<",
+                true,
+            )
+            .unwrap(),
+            StoredValue::Int32(1_i32 << 31)
+        );
+        assert_eq!(
+            eval_shift_function(
+                "__db9_shl",
+                vec![StoredValue::Int32(1), StoredValue::Int32(32)],
+                "<<",
+                true,
+            )
+            .unwrap(),
+            StoredValue::Int32(0)
+        );
+        assert_eq!(
+            eval_shift_function(
+                "__db9_shr",
+                vec![StoredValue::Int32(-1), StoredValue::Int32(32)],
+                ">>",
+                false,
+            )
+            .unwrap(),
+            StoredValue::Int32(0)
+        );
+        assert_eq!(
+            eval_shift_function(
+                "__db9_shl",
+                vec![StoredValue::Int64(1), StoredValue::Int32(64)],
+                "<<",
+                true,
+            )
+            .unwrap(),
+            StoredValue::Int64(0)
+        );
+
+        let err = eval_shift_function(
+            "__db9_shl",
+            vec![StoredValue::Int32(1), StoredValue::Int32(-1)],
+            "<<",
+            true,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("requires non-negative shift count"));
     }
 }

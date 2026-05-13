@@ -780,6 +780,11 @@ fn db9_text_like_type_supported(data_type: &Db9Type) -> bool {
     )
 }
 
+fn db9_text_wire_type_supported(data_type: &Db9Type) -> bool {
+    db9_text_like_type_supported(data_type)
+        || data_type.get_kind() == Db9TypeKind::Db9TypeKindUserDefined
+}
+
 fn db9_length_input_type_supported(data_type: &Db9Type) -> bool {
     db9_text_like_type_supported(data_type) || data_type.get_kind() == Db9TypeKind::Db9TypeKindBytes
 }
@@ -1295,7 +1300,7 @@ fn db9_stored_value_matches_type(value: &StoredValue, data_type: &Db9Type) -> bo
         StoredValue::Int32(_) => data_type.get_kind() == Db9TypeKind::Db9TypeKindInt32,
         StoredValue::Int64(_) => data_type.get_kind() == Db9TypeKind::Db9TypeKindInt64,
         StoredValue::Float64(_) => data_type.get_kind() == Db9TypeKind::Db9TypeKindFloat64,
-        StoredValue::Text(_) => db9_text_like_type_supported(data_type),
+        StoredValue::Text(_) => db9_text_wire_type_supported(data_type),
         StoredValue::Bytes(_) => data_type.get_kind() == Db9TypeKind::Db9TypeKindBytes,
         StoredValue::Timestamp(_) => matches!(
             data_type.get_kind(),
@@ -1649,6 +1654,11 @@ where
     fn validate_index_scan_request(&self) -> Result<()> {
         if !self.req.get_scan().get_require_row_fetch() {
             return Err(Error::Other(INDEX_SCAN_ROW_FETCH_REQUIRED.to_owned()));
+        }
+        if self.extra_storage_accessor.is_none() {
+            return Err(Error::Other(
+                "DB9 index scan row fetch requires extra region storage accessor".to_owned(),
+            ));
         }
         if self.req_ctx.context.get_isolation_level() != kvrpcpb::IsolationLevel::Si
             || self.req_ctx.context.get_stale_read()
@@ -4313,6 +4323,18 @@ fn encode_response_value_supports_timestamp_and_timestamptz() {
 
 #[cfg(test)]
 #[test]
+fn encode_response_value_supports_user_defined_text_values() {
+    let encoded = encode_response_value(
+        StoredValue::Text("udt-payload".to_owned()),
+        &test_db9_type(Db9TypeKind::Db9TypeKindUserDefined),
+    )
+    .unwrap();
+    assert!(encoded.has_text_value());
+    assert_eq!(encoded.get_text_value(), "udt-payload");
+}
+
+#[cfg(test)]
+#[test]
 fn encode_response_value_rejects_declared_type_mismatches() {
     let int_as_text = encode_response_value(
         StoredValue::Int64(7),
@@ -5011,7 +5033,7 @@ fn operator_internal_functions_match_pg_semantics() {
 
 #[cfg(test)]
 #[test]
-fn bitwise_internal_functions_match_pg_semantics() {
+fn bitwise_internal_functions_match_db9_semantics() {
     assert_eq!(
         eval_bitwise_binary_function(
             "__db9_bitand",
@@ -5064,7 +5086,7 @@ fn bitwise_internal_functions_match_pg_semantics() {
             true,
         )
         .unwrap(),
-        StoredValue::Int32(1)
+        StoredValue::Int32(0)
     );
     assert_eq!(
         eval_shift_function(
@@ -5074,7 +5096,7 @@ fn bitwise_internal_functions_match_pg_semantics() {
             true,
         )
         .unwrap(),
-        StoredValue::Int32(2)
+        StoredValue::Int32(0)
     );
     assert_eq!(
         eval_shift_function(
@@ -5084,38 +5106,23 @@ fn bitwise_internal_functions_match_pg_semantics() {
             false,
         )
         .unwrap(),
-        StoredValue::Int32(1)
-    );
-    assert_eq!(
-        eval_shift_function(
-            "__db9_shl",
-            vec![StoredValue::Int64(1), StoredValue::Int32(-1)],
-            "<<",
-            true,
-        )
-        .unwrap(),
-        StoredValue::Int64(1_i64 << 63)
-    );
-    assert_eq!(
-        eval_shift_function(
-            "__db9_shl",
-            vec![StoredValue::Int32(1), StoredValue::Int32(-1)],
-            "<<",
-            true,
-        )
-        .unwrap(),
-        StoredValue::Int32(1_i32 << 31)
-    );
-    assert_eq!(
-        eval_shift_function(
-            "__db9_shr",
-            vec![StoredValue::Int32(1), StoredValue::Int32(-1)],
-            ">>",
-            false,
-        )
-        .unwrap(),
         StoredValue::Int32(0)
     );
+    for (left, op_name, is_left) in [
+        (StoredValue::Int64(1), "<<", true),
+        (StoredValue::Int32(1), "<<", true),
+        (StoredValue::Int32(1), ">>", false),
+    ] {
+        let err = eval_shift_function(
+            if is_left { "__db9_shl" } else { "__db9_shr" },
+            vec![left, StoredValue::Int32(-1)],
+            op_name,
+            is_left,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("requires non-negative shift count"));
+    }
     assert_eq!(
         eval_shift_function(
             "__db9_shr",
@@ -5124,7 +5131,7 @@ fn bitwise_internal_functions_match_pg_semantics() {
             false,
         )
         .unwrap(),
-        StoredValue::Int64(1)
+        StoredValue::Int64(0)
     );
 }
 

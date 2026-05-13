@@ -186,11 +186,18 @@ fn interval_date_part_result(
             i128::from(remaining_after_minutes) * 1000,
         )),
         "EPOCH" => {
+            const MICROS_PER_SYMBOLIC_YEAR: i128 = 31_557_600_000_000;
+            const MICROS_PER_SYMBOLIC_MONTH: i128 = 2_592_000_000_000;
+
+            // PostgreSQL decomposes the stored month field into full symbolic
+            // years and leftover symbolic months for interval EPOCH extraction.
+            // Full 12-month groups use 365.25 days, while leftover months use
+            // 30 days, so a stored 12-month interval is not 12 one-month epochs.
             let years = i128::from(interval.months / 12);
             let months = i128::from(interval.months % 12);
             Ok(DatePartResult::Micros(
-                years * 31_557_600_000_000_i128
-                    + months * 2_592_000_000_000_i128
+                years * MICROS_PER_SYMBOLIC_YEAR
+                    + months * MICROS_PER_SYMBOLIC_MONTH
                     + i128::from(interval.millis) * 1000,
             ))
         }
@@ -198,6 +205,38 @@ fn interval_date_part_result(
             "DB9 function '{}' does not support field '{}'",
             function_name, field
         ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn interval_epoch_micros(months: i32, millis: i64) -> i128 {
+        match interval_date_part_result(
+            "date_part",
+            "EPOCH",
+            &StoredIntervalValue { months, millis },
+        )
+        .unwrap()
+        {
+            DatePartResult::Micros(value) => value,
+            other => panic!("expected interval EPOCH micros, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn interval_epoch_uses_postgresql_symbolic_year_and_month_lengths() {
+        const MICROS_PER_SYMBOLIC_YEAR: i128 = 31_557_600_000_000;
+        const MICROS_PER_SYMBOLIC_MONTH: i128 = 2_592_000_000_000;
+
+        assert_eq!(interval_epoch_micros(1, 0), MICROS_PER_SYMBOLIC_MONTH);
+        assert_eq!(interval_epoch_micros(12, 0), MICROS_PER_SYMBOLIC_YEAR);
+        assert_ne!(interval_epoch_micros(12, 0), 12 * MICROS_PER_SYMBOLIC_MONTH);
+        assert_eq!(
+            interval_epoch_micros(13, 1_500),
+            MICROS_PER_SYMBOLIC_YEAR + MICROS_PER_SYMBOLIC_MONTH + 1_500_000
+        );
     }
 }
 
