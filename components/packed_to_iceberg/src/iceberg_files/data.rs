@@ -1,12 +1,12 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    collections::VecDeque,
     mem,
-    sync::{Arc, Mutex},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
+use async_trait::async_trait;
 use iceberg::spec::{
     DataContentType as IcebergSpecDataContentType, DataFile as IcebergSpecDataFile,
     DataFileBuilder as IcebergSpecDataFileBuilder, DataFileFormat as IcebergSpecDataFileFormat,
@@ -21,6 +21,7 @@ use crate::{
     ResolvedExportTable, Result, ResultContext,
     context::{PackedExportContext, PackedExportIo, PackedExportObjectWriter},
     export::TableRowKeyRange,
+    row_schema::DecodedColumnBatchVisitor,
 };
 
 impl IcebergDataFileFacts {
@@ -203,160 +204,66 @@ struct InitialScannedShardBatch {
     scanned: ScannedInitialDataBatch,
 }
 
-struct InitialDataFileScanQueue {
-    receiver: mpsc::Receiver<Result<InitialScannedShardBatch>>,
-    join_set: tokio::task::JoinSet<Result<()>>,
-}
-
-impl InitialDataFileScanQueue {
-    fn spawn(
-        io: Arc<PackedExportIo>,
-        read_ts: txn_types::TimeStamp,
-        table: ResolvedExportTable,
-        schema_batch: IcebergColumnBatch,
-        scan_tasks: Vec<InitialShardScanTask>,
-        row_limit: usize,
-        max_parallel_scans: usize,
-    ) -> Self {
-        assert!(
-            max_parallel_scans > 0,
-            "parallel scan limit must be positive"
-        );
-        assert!(row_limit > 0, "row chunk limit must be positive");
-        let worker_count = max_parallel_scans.min(scan_tasks.len());
-        let task_queue = Arc::new(InitialShardScanTaskQueue::new(scan_tasks));
-        let (sender, receiver) = mpsc::channel(1);
-        let mut join_set = tokio::task::JoinSet::new();
-        for _ in 0..worker_count {
-            let io = io.clone();
-            let table = table.clone();
-            let schema_batch = schema_batch.clone();
-            let task_queue = task_queue.clone();
-            let sender = sender.clone();
-            join_set.spawn(async move {
-                tokio::task::spawn_blocking(move || {
-                    scan_initial_shard_worker(
-                        io,
-                        read_ts,
-                        table,
-                        schema_batch,
-                        task_queue,
-                        sender,
-                        row_limit,
-                    )
-                })
-                .await
-                .map_err(initial_data_file_scan_join_error)?
-            });
-        }
-        drop(sender);
-        Self { receiver, join_set }
-    }
-
-    async fn recv(&mut self) -> Result<Option<InitialScannedShardBatch>> {
-        self.receiver.recv().await.transpose()
-    }
-
-    async fn finish(mut self) -> Result<()> {
-        while let Some(result) = self.join_set.join_next().await {
-            result.map_err(initial_data_file_scan_join_error)??;
-        }
-        Ok(())
-    }
-}
-
-struct InitialShardScanTaskQueue {
-    tasks: Mutex<VecDeque<InitialShardScanTask>>,
-}
-
-impl InitialShardScanTaskQueue {
-    fn new(tasks: Vec<InitialShardScanTask>) -> Self {
-        Self {
-            tasks: Mutex::new(VecDeque::from(tasks)),
-        }
-    }
-
-    fn pop(&self) -> Result<Option<InitialShardScanTask>> {
-        self.tasks
-            .lock()
-            .map(|mut tasks| tasks.pop_front())
-            .map_err(|_| {
-                crate::Error::from(ErrorKind::RawMessage(
-                    "initial data file scan task queue is poisoned".to_string(),
-                ))
-            })
-    }
-}
-
-fn scan_initial_shard_worker(
+fn spawn_initial_shard_scan(
+    join_set: &mut tokio::task::JoinSet<Result<()>>,
     io: Arc<PackedExportIo>,
     read_ts: txn_types::TimeStamp,
-    table: ResolvedExportTable,
-    schema_batch: IcebergColumnBatch,
-    task_queue: Arc<InitialShardScanTaskQueue>,
+    table: Arc<ResolvedExportTable>,
+    schema_batch: Arc<IcebergColumnBatch>,
     sender: mpsc::Sender<Result<InitialScannedShardBatch>>,
+    shard: InitialShardScanTask,
     row_limit: usize,
 ) -> Result<()> {
-    while let Some(shard) = task_queue.pop()? {
-        match scan_initial_shard_range(
-            &io,
-            read_ts,
-            &table,
-            &schema_batch,
-            shard,
-            &sender,
-            row_limit,
-        ) {
-            Ok(true) => {}
-            Ok(false) => return Ok(()),
-            Err(err) => {
-                let _ = send_initial_scan_batch(&sender, Err(err));
-                return Ok(());
-            }
+    let stream = InitialShardScanStream::new(
+        table,
+        schema_batch,
+        shard.shard_idx,
+        sender.clone(),
+        row_limit,
+    )?;
+    join_set.spawn(async move {
+        if let Err(err) = scan_initial_shard_range(io, read_ts, shard, stream).await {
+            let _ = send_initial_scan_batch(&sender, Err(err)).await;
         }
-    }
+        Ok(())
+    });
     Ok(())
 }
 
-fn scan_initial_shard_range(
-    io: &Arc<PackedExportIo>,
+async fn scan_initial_shard_range(
+    io: Arc<PackedExportIo>,
     read_ts: txn_types::TimeStamp,
-    table: &ResolvedExportTable,
-    schema_batch: &IcebergColumnBatch,
     shard: InitialShardScanTask,
-    sender: &mpsc::Sender<Result<InitialScannedShardBatch>>,
-    row_limit: usize,
+    stream: InitialShardScanStream,
 ) -> Result<bool> {
     let snapshot_range = io
-        .runtime()
-        .block_on(io.open_shard_snapshot_range(shard.meta, &shard.range))?;
-    InitialShardScanStream::new(table, schema_batch, shard.shard_idx, sender, row_limit)?
-        .scan_range(io, read_ts, snapshot_range)
+        .open_shard_snapshot_range(shard.meta, &shard.range)
+        .await?;
+    stream.scan_range(read_ts, snapshot_range).await
 }
 
 /// Stateful row-chunk builder for one shard-aligned snapshot pass.
 ///
 /// Keeping one pass per shard avoids reopening the same shard snapshot for
 /// every row-limited Parquet chunk while preserving bounded chunk handoff.
-struct InitialShardScanStream<'a> {
-    table: &'a ResolvedExportTable,
-    schema_batch: &'a IcebergColumnBatch,
+struct InitialShardScanStream {
+    table: Arc<ResolvedExportTable>,
+    schema_batch: Arc<IcebergColumnBatch>,
     row_schema: ExportRowSchema,
     shard_idx: usize,
-    sender: &'a mpsc::Sender<Result<InitialScannedShardBatch>>,
+    sender: mpsc::Sender<Result<InitialScannedShardBatch>>,
     columns: ExportColumns,
     row_count: usize,
     row_limit: usize,
     chunk_started: Instant,
-    receiver_open: bool,
 }
 
-impl<'a> InitialShardScanStream<'a> {
+impl InitialShardScanStream {
     fn new(
-        table: &'a ResolvedExportTable,
-        schema_batch: &'a IcebergColumnBatch,
+        table: Arc<ResolvedExportTable>,
+        schema_batch: Arc<IcebergColumnBatch>,
         shard_idx: usize,
-        sender: &'a mpsc::Sender<Result<InitialScannedShardBatch>>,
+        sender: mpsc::Sender<Result<InitialScannedShardBatch>>,
         row_limit: usize,
     ) -> Result<Self> {
         assert!(row_limit > 0, "row chunk limit must be positive");
@@ -372,93 +279,76 @@ impl<'a> InitialShardScanStream<'a> {
             row_count: 0,
             row_limit,
             chunk_started: Instant::now(),
-            receiver_open: true,
         })
     }
 
-    fn scan_range(
+    async fn scan_range(
         mut self,
-        io: &PackedExportIo,
         read_ts: txn_types::TimeStamp,
         snapshot_range: Option<crate::snapshot_reader::PackedSnapshotRange>,
     ) -> Result<bool> {
         if let Some(snapshot_range) = snapshot_range {
-            if !self.scan_snapshot_range(
-                io,
-                read_ts,
-                snapshot_range.snap,
-                &snapshot_range.start,
-                &snapshot_range.end,
-            )? {
-                self.receiver_open = false;
+            if !self
+                .scan_snapshot_range(
+                    read_ts,
+                    snapshot_range.snap,
+                    &snapshot_range.start,
+                    &snapshot_range.end,
+                )
+                .await?
+            {
                 return Ok(false);
             }
         }
-        self.finish()
+        self.finish().await
     }
 
-    fn scan_snapshot_range(
+    async fn scan_snapshot_range(
         &mut self,
-        io: &PackedExportIo,
         read_ts: txn_types::TimeStamp,
         snap: kvengine::SnapAccess,
         start: &[u8],
         end: &[u8],
     ) -> Result<bool> {
-        let row_count = std::cell::Cell::new(self.row_count);
-        let receiver_open = std::cell::Cell::new(true);
-        let row_limit = self.row_limit;
         let row_schema = self.row_schema.clone();
-        io.runtime()
-            .block_on(row_schema.for_each_snapshot_range_decoded_batch(
-                read_ts,
-                snap,
-                start,
-                end,
-                || (row_limit - row_count.get()).min(INITIAL_DATA_FILE_DECODE_BATCH_ROWS),
-                |batch| {
-                    let decoded_rows = self.columns.append_decoded_batch(batch)?;
-                    self.row_count += decoded_rows;
-                    row_count.set(self.row_count);
-                    if self.row_count < self.row_limit {
-                        return Ok(true);
-                    }
-                    let sent = self.flush(self.chunk_started.elapsed())?;
-                    row_count.set(self.row_count);
-                    receiver_open.set(sent);
-                    Ok(sent)
-                },
-            ))?;
-        Ok(receiver_open.get())
+        let mut visitor = InitialShardScanBatchVisitor {
+            stream: self,
+            receiver_open: true,
+        };
+        row_schema
+            .visit_snapshot_range_decoded_batches(read_ts, snap, start, end, &mut visitor)
+            .await?;
+        Ok(visitor.receiver_open)
     }
 
-    fn finish(&mut self) -> Result<bool> {
+    async fn finish(&mut self) -> Result<bool> {
         if self.row_count == 0 {
             return Ok(true);
         }
-        self.flush(self.chunk_started.elapsed())
+        self.flush(self.chunk_started.elapsed()).await
     }
 
-    fn flush(&mut self, scan_decode_elapsed: Duration) -> Result<bool> {
+    async fn flush(&mut self, scan_decode_elapsed: Duration) -> Result<bool> {
         let chunk_columns = mem::replace(
             &mut self.columns,
             new_initial_data_file_columns(&self.row_schema, self.row_limit),
         );
         self.row_count = 0;
         let scanned = build_scanned_initial_data_batch_from_columns(
-            self.table,
-            self.schema_batch,
+            self.table.as_ref(),
+            self.schema_batch.as_ref(),
             chunk_columns,
             scan_decode_elapsed,
         )?
         .expect("row-limited shard scan must not flush an empty chunk");
         let sent = send_initial_scan_batch(
-            self.sender,
+            &self.sender,
             Ok(InitialScannedShardBatch {
                 shard_idx: self.shard_idx,
                 scanned,
             }),
-        );
+        )
+        .await;
         if sent {
             self.chunk_started = Instant::now();
         }
@@ -466,23 +356,40 @@ impl<'a> InitialShardScanStream<'a> {
     }
 }
 
-fn send_initial_scan_batch(
-    sender: &mpsc::Sender<Result<InitialScannedShardBatch>>,
-    mut batch: Result<InitialScannedShardBatch>,
-) -> bool {
-    // Row-limit flushes happen inside the snapshot scan loop.
-    // Use try-send backpressure here instead of Tokio's blocking_send, which
-    // panics when called from an entered runtime.
-    loop {
-        match sender.try_send(batch) {
-            Ok(()) => return true,
-            Err(mpsc::error::TrySendError::Closed(_)) => return false,
-            Err(mpsc::error::TrySendError::Full(returned_batch)) => {
-                batch = returned_batch;
-                std::thread::sleep(Duration::from_millis(1));
-            }
-        }
+struct InitialShardScanBatchVisitor<'a> {
+    stream: &'a mut InitialShardScanStream,
+    receiver_open: bool,
+}
+
+#[async_trait]
+impl DecodedColumnBatchVisitor for InitialShardScanBatchVisitor<'_> {
+    fn next_decode_batch_rows(&mut self) -> usize {
+        self.stream
+            .row_limit
+            .saturating_sub(self.stream.row_count)
+            .min(INITIAL_DATA_FILE_DECODE_BATCH_ROWS)
     }
+
+    async fn visit_decoded_column_batch(&mut self, batch: ExportColumns) -> Result<bool> {
+        let decoded_rows = self.stream.columns.append_decoded_batch(batch)?;
+        self.stream.row_count += decoded_rows;
+        if self.stream.row_count < self.stream.row_limit {
+            return Ok(true);
+        }
+        let sent = self
+            .stream
+            .flush(self.stream.chunk_started.elapsed())
+            .await?;
+        self.receiver_open = sent;
+        Ok(sent)
+    }
+}
+
+async fn send_initial_scan_batch(
+    sender: &mpsc::Sender<Result<InitialScannedShardBatch>>,
+    batch: Result<InitialScannedShardBatch>,
+) -> bool {
+    sender.send(batch).await.is_ok()
 }
 
 fn new_initial_data_file_columns(row_schema: &ExportRowSchema, row_limit: usize) -> ExportColumns {
@@ -574,9 +481,7 @@ async fn write_initial_data_file_part_task(
     scanned: ScannedInitialDataBatch,
 ) -> Result<InitialDataFilePartResult> {
     let encode_started = Instant::now();
-    let parquet = tokio::task::spawn_blocking(move || scanned.batch.encode_parquet_bytes())
-        .await
-        .map_err(initial_data_file_join_error)??;
+    let parquet = scanned.batch.encode_parquet_bytes()?;
     let parquet_encode_elapsed = encode_started.elapsed();
     let write_started = Instant::now();
     let parquet_facts = writer
@@ -639,6 +544,20 @@ fn initial_data_file_scan_join_error(error: tokio::task::JoinError) -> crate::Er
         .into()
 }
 
+async fn push_initial_scanned_batch_write(
+    writes: &mut InitialDataFileWriteQueue,
+    table_root: &IcebergTableLocation,
+    part_idx: &mut usize,
+    scanned: InitialScannedShardBatch,
+) -> Result<()> {
+    let data_location = table_root.initial_data_location_for_part(*part_idx);
+    writes
+        .push(data_location, *part_idx, scanned.shard_idx, scanned.scanned)
+        .await?;
+    *part_idx += 1;
+    Ok(())
+}
+
 fn build_scanned_initial_data_batch_from_columns(
     table: &ResolvedExportTable,
     schema_batch: &IcebergColumnBatch,
@@ -696,31 +615,96 @@ impl PackedExportContext {
         table_root: &IcebergTableLocation,
         schema_batch: &IcebergColumnBatch,
     ) -> Result<InitialDataFileDescriptors> {
-        let tasks = self.initial_data_file_scan_tasks_from_shards(table);
         let concurrency = self.initial_data_file_concurrency_limits();
-        let mut scans = InitialDataFileScanQueue::spawn(
-            self.io(),
-            self.read_ts(),
-            table.clone(),
-            schema_batch.clone(),
-            tasks,
-            self.initial_data_file_row_limit(),
-            concurrency.max_parallel_scans,
+        assert!(
+            concurrency.max_parallel_scans > 0,
+            "parallel scan limit must be positive"
         );
+        let mut scan_tasks = self
+            .initial_data_file_scan_tasks_from_shards(table)
+            .into_iter();
+        let (scan_sender, mut scan_receiver) = mpsc::channel(1);
+        let mut scan_sender = Some(scan_sender);
+        let mut scan_join_set = tokio::task::JoinSet::new();
+        let scan_io = self.io();
+        let scan_read_ts = self.read_ts();
+        let scan_table = Arc::new(table.clone());
+        let scan_schema_batch = Arc::new(schema_batch.clone());
+        let scan_row_limit = self.initial_data_file_row_limit();
+        let mut active_scan_tasks = 0;
+        for _ in 0..concurrency.max_parallel_scans {
+            let Some(task) = scan_tasks.next() else {
+                break;
+            };
+            spawn_initial_shard_scan(
+                &mut scan_join_set,
+                scan_io.clone(),
+                scan_read_ts,
+                scan_table.clone(),
+                scan_schema_batch.clone(),
+                scan_sender
+                    .as_ref()
+                    .expect("initial data file scan sender must be open")
+                    .clone(),
+                task,
+                scan_row_limit,
+            )?;
+            active_scan_tasks += 1;
+        }
+        if active_scan_tasks == 0 {
+            scan_sender.take();
+        }
+
         let mut writes = InitialDataFileWriteQueue::new(
             self.object_writer(),
             concurrency.max_parallel_writes,
             self.publish_progress_observer(),
         );
         let mut part_idx = 0;
-        while let Some(scanned) = scans.recv().await? {
-            let data_location = table_root.initial_data_location_for_part(part_idx);
-            writes
-                .push(data_location, part_idx, scanned.shard_idx, scanned.scanned)
-                .await?;
-            part_idx += 1;
+        while active_scan_tasks > 0 {
+            tokio::select! {
+                scanned = scan_receiver.recv() => {
+                    let scanned = scanned.ok_or_else(|| {
+                        crate::Error::from(ErrorKind::RawMessage(
+                            "initial data file scan channel closed before scan workers finished".to_string(),
+                        ))
+                    })??;
+                    push_initial_scanned_batch_write(&mut writes, table_root, &mut part_idx, scanned).await?;
+                }
+                joined = scan_join_set.join_next() => {
+                    joined
+                        .ok_or_else(|| {
+                            crate::Error::from(ErrorKind::RawMessage(
+                                "initial data file scan worker set is empty".to_string(),
+                            ))
+                        })?
+                        .map_err(initial_data_file_scan_join_error)??;
+                    active_scan_tasks -= 1;
+                    if let Some(task) = scan_tasks.next() {
+                        spawn_initial_shard_scan(
+                            &mut scan_join_set,
+                            scan_io.clone(),
+                            scan_read_ts,
+                            scan_table.clone(),
+                            scan_schema_batch.clone(),
+                            scan_sender
+                                .as_ref()
+                                .expect("initial data file scan sender must be open")
+                                .clone(),
+                            task,
+                            scan_row_limit,
+                        )?;
+                        active_scan_tasks += 1;
+                    } else if active_scan_tasks == 0 {
+                        scan_sender.take();
+                    }
+                }
+            }
         }
-        scans.finish().await?;
+        while let Some(scanned) = scan_receiver.recv().await.transpose()? {
+            push_initial_scanned_batch_write(&mut writes, table_root, &mut part_idx, scanned)
+                .await?;
+        }
         let mut published = writes.finish().await?;
         if published.descriptors.is_empty() {
             published.descriptors.push(

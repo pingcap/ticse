@@ -250,10 +250,6 @@ impl PackedExportIo {
             })
     }
 
-    pub(crate) fn runtime(&self) -> &tokio::runtime::Runtime {
-        self.object_dfs.get_runtime()
-    }
-
     fn object_key(&self, file_id: u64, file_type: FileType) -> dfs::Result<&str> {
         self.file_keys
             .get(&(file_id, file_type))

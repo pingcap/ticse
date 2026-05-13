@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use api_version::{ApiV1, ApiV2, KvFormat};
+use async_trait::async_trait;
 use futures::executor::block_on;
 use kvengine::SnapAccess;
 use kvproto::coprocessor::KeyRange;
@@ -27,6 +28,35 @@ use crate::{ErrorKind, Result, export::ExportColumns};
 
 const TABLE_SCAN_DECODE_BATCH_ROWS: usize = 8192;
 const UNSPECIFIED_INDEX_COLUMN_LENGTH: isize = -1;
+
+/// Async sink for decoded row batches emitted by the table-scan decoder.
+#[async_trait]
+pub(crate) trait DecodedColumnBatchVisitor {
+    /// Return the next decoder batch size.
+    fn next_decode_batch_rows(&mut self) -> usize;
+
+    /// Handle one decoded batch; return `false` to stop the scan early.
+    async fn visit_decoded_column_batch(&mut self, batch: ExportColumns) -> Result<bool>;
+}
+
+struct AppendDecodedColumnsVisitor<'a, F> {
+    columns: &'a mut ExportColumns,
+    next_decode_batch_rows: F,
+}
+
+#[async_trait]
+impl<F> DecodedColumnBatchVisitor for AppendDecodedColumnsVisitor<'_, F>
+where
+    F: FnMut() -> usize + Send,
+{
+    fn next_decode_batch_rows(&mut self) -> usize {
+        (self.next_decode_batch_rows)()
+    }
+
+    async fn visit_decoded_column_batch(&mut self, batch: ExportColumns) -> Result<bool> {
+        self.columns.append_decoded_batch(batch).map(|_| true)
+    }
+}
 
 /// Decode TiDB record KV pairs into ordered column values for export.
 #[derive(Clone)]
@@ -60,7 +90,7 @@ impl ExportRowSchema {
             })?;
 
         let (primary_column_ids, primary_prefix_column_ids) = if table_info.is_common_handle {
-            let primary_columns = table_info.primary_index_columns(&all_columns)?;
+            let primary_columns = table_info.primary_index_column_refs(&all_columns)?;
             (
                 primary_columns
                     .iter()
@@ -83,9 +113,9 @@ impl ExportRowSchema {
         })
     }
 
-    pub fn decode_record_key_value(&self, key: &[u8], value: &[u8]) -> Result<Vec<Datum>> {
+    pub fn decode_api_v1_record_key_value(&self, key: &[u8], value: &[u8]) -> Result<Vec<Datum>> {
         let mut columns = ExportColumns::from_schema_with_capacity(self, 1);
-        self.append_key_values_to_columns::<ApiV1>(
+        self.append_in_memory_key_values_to_columns::<ApiV1>(
             vec![(key.to_vec(), value.to_vec())],
             &mut columns,
         )?;
@@ -110,7 +140,7 @@ impl ExportRowSchema {
         pairs: Vec<(Vec<u8>, Vec<u8>)>,
         columns: &mut ExportColumns,
     ) -> Result<usize> {
-        self.append_key_values_to_columns::<ApiV2>(pairs, columns)
+        self.append_in_memory_key_values_to_columns::<ApiV2>(pairs, columns)
     }
 
     pub(crate) async fn append_snapshot_range_to_columns(
@@ -122,45 +152,34 @@ impl ExportRowSchema {
         columns: &mut ExportColumns,
     ) -> Result<usize> {
         tikv_util::init_task_local(async {
-            let storage = snapshot_storage(read_ts, snap);
+            let storage = new_snapshot_tikv_storage(read_ts, snap);
             let range = key_range_from_bounds(start, end);
-            self.append_storage_range_to_columns_async::<ApiV2, _>(
-                storage,
-                range,
-                columns,
-                None,
-                || TABLE_SCAN_DECODE_BATCH_ROWS,
-            )
+            self.append_storage_range_to_columns::<ApiV2, _>(storage, range, columns, None, || {
+                TABLE_SCAN_DECODE_BATCH_ROWS
+            })
             .await
         })
         .await
     }
 
-    pub(crate) async fn for_each_snapshot_range_decoded_batch(
+    pub(crate) async fn visit_snapshot_range_decoded_batches(
         &self,
         read_ts: TimeStamp,
         snap: SnapAccess,
         start: &[u8],
         end: &[u8],
-        mut next_batch_rows: impl FnMut() -> usize,
-        mut on_batch: impl FnMut(ExportColumns) -> Result<bool>,
+        visitor: &mut impl DecodedColumnBatchVisitor,
     ) -> Result<usize> {
         tikv_util::init_task_local(async {
-            let storage = snapshot_storage(read_ts, snap);
+            let storage = new_snapshot_tikv_storage(read_ts, snap);
             let range = key_range_from_bounds(start, end);
-            self.for_each_storage_range_decoded_batch_async::<ApiV2, _>(
-                storage,
-                range,
-                None,
-                &mut next_batch_rows,
-                &mut on_batch,
-            )
-            .await
+            self.visit_storage_range_decoded_batches::<ApiV2, _>(storage, range, None, visitor)
+                .await
         })
         .await
     }
 
-    fn append_key_values_to_columns<F: KvFormat>(
+    fn append_in_memory_key_values_to_columns<F: KvFormat>(
         &self,
         pairs: Vec<(Vec<u8>, Vec<u8>)>,
         columns: &mut ExportColumns,
@@ -173,7 +192,7 @@ impl ExportRowSchema {
         let expected_rows = pairs.len();
         let range = covering_key_range(&pairs);
         let storage = KeyValuePairStorage::new(pairs);
-        block_on(self.append_storage_range_to_columns_async::<F, _>(
+        block_on(self.append_storage_range_to_columns::<F, _>(
             storage,
             range,
             columns,
@@ -182,38 +201,40 @@ impl ExportRowSchema {
         ))
     }
 
-    async fn append_storage_range_to_columns_async<F: KvFormat, S: Storage>(
+    async fn append_storage_range_to_columns<F: KvFormat, S: Storage>(
         &self,
         storage: S,
         range: KeyRange,
         columns: &mut ExportColumns,
         expected_rows: Option<usize>,
-        mut next_batch_rows: impl FnMut() -> usize,
+        next_decode_batch_rows: impl FnMut() -> usize + Send,
     ) -> Result<usize> {
         self.validate_export_columns_shape(columns)?;
-        self.for_each_storage_range_decoded_batch_async::<F, S>(
+        let mut visitor = AppendDecodedColumnsVisitor {
+            columns,
+            next_decode_batch_rows,
+        };
+        self.visit_storage_range_decoded_batches::<F, S>(
             storage,
             range,
             expected_rows,
-            &mut next_batch_rows,
-            &mut |batch| columns.append_decoded_batch(batch).map(|_| true),
+            &mut visitor,
         )
         .await
     }
 
-    async fn for_each_storage_range_decoded_batch_async<F: KvFormat, S: Storage>(
+    async fn visit_storage_range_decoded_batches<F: KvFormat, S: Storage>(
         &self,
         storage: S,
         range: KeyRange,
         expected_rows: Option<usize>,
-        next_batch_rows: &mut impl FnMut() -> usize,
-        on_batch: &mut impl FnMut(ExportColumns) -> Result<bool>,
+        visitor: &mut impl DecodedColumnBatchVisitor,
     ) -> Result<usize> {
-        let table_scan = self.table_scan();
+        let table_scan_request = self.build_table_scan();
         let mut executor = BatchTableScanExecutor::<_, F>::new(
             storage,
             Arc::new(EvalConfig::default()),
-            table_scan,
+            table_scan_request,
             vec![range],
             None,
             None,
@@ -226,7 +247,7 @@ impl ExportRowSchema {
 
         let mut appended_rows = 0;
         loop {
-            let batch_rows = next_batch_rows();
+            let batch_rows = visitor.next_decode_batch_rows();
             if batch_rows == 0 {
                 return Err(ErrorKind::RawMessage(
                     "table scan decode batch size must be positive".to_string(),
@@ -236,18 +257,20 @@ impl ExportRowSchema {
             let result = executor.next_batch(batch_rows).await;
             let mut batch_columns =
                 ExportColumns::from_schema_with_capacity(self, result.logical_rows.len());
-            let batch_appended_rows = match self.append_batch_result(&result, &mut batch_columns) {
-                Ok(rows) => rows,
-                Err(err) => {
-                    let partial_rows = batch_columns.row_count();
-                    if partial_rows > 0 {
-                        on_batch(batch_columns)?;
+            let batch_appended_rows =
+                match self.append_decoded_batch_result(&result, &mut batch_columns) {
+                    Ok(rows) => rows,
+                    Err(err) => {
+                        let partial_rows = batch_columns.row_count();
+                        if partial_rows > 0 {
+                            visitor.visit_decoded_column_batch(batch_columns).await?;
+                        }
+                        return Err(err);
                     }
-                    return Err(err);
-                }
-            };
+                };
             appended_rows += batch_appended_rows;
-            if batch_appended_rows > 0 && !on_batch(batch_columns)? {
+            if batch_appended_rows > 0 && !visitor.visit_decoded_column_batch(batch_columns).await?
+            {
                 return Ok(appended_rows);
             }
             match result.is_drained {
@@ -276,7 +299,7 @@ impl ExportRowSchema {
         }
     }
 
-    fn table_scan(&self) -> tipb::TableScan {
+    fn build_table_scan(&self) -> tipb::TableScan {
         let mut table_scan = tipb::TableScan::default();
         table_scan.set_columns(self.tipb_columns.clone().into());
         table_scan.set_primary_column_ids(self.primary_column_ids.clone());
@@ -284,7 +307,7 @@ impl ExportRowSchema {
         table_scan
     }
 
-    fn append_batch_result(
+    fn append_decoded_batch_result(
         &self,
         result: &BatchExecuteResult,
         columns: &mut ExportColumns,
@@ -368,7 +391,7 @@ impl ExportRowSchema {
     }
 }
 
-fn snapshot_storage(
+fn new_snapshot_tikv_storage(
     read_ts: TimeStamp,
     snap: SnapAccess,
 ) -> TikvStorage<CloudStore<RegionSnapshot>> {
@@ -493,17 +516,23 @@ impl Storage for KeyValuePairStorage {
     fn collect_statistics(&mut self, _dest: &mut Self::Statistics) {}
 }
 
-struct PrimaryIndexColumn {
+struct PrimaryIndexColumnRef {
     id: i64,
     is_prefix: bool,
 }
 
 trait TableInfoExportExt {
-    fn primary_index_columns(&self, columns: &[ColumnInfo]) -> Result<Vec<PrimaryIndexColumn>>;
+    fn primary_index_column_refs(
+        &self,
+        columns: &[ColumnInfo],
+    ) -> Result<Vec<PrimaryIndexColumnRef>>;
 }
 
 impl TableInfoExportExt for TableInfo {
-    fn primary_index_columns(&self, columns: &[ColumnInfo]) -> Result<Vec<PrimaryIndexColumn>> {
+    fn primary_index_column_refs(
+        &self,
+        columns: &[ColumnInfo],
+    ) -> Result<Vec<PrimaryIndexColumnRef>> {
         let primary = self
             .index_info
             .as_ref()
@@ -532,7 +561,7 @@ impl TableInfoExportExt for TableInfo {
                         format_args!("primary index offset {} out of range", offset).to_string(),
                     )
                 })?;
-                Ok(PrimaryIndexColumn {
+                Ok(PrimaryIndexColumnRef {
                     id,
                     is_prefix: idx_col.length != UNSPECIFIED_INDEX_COLUMN_LENGTH,
                 })
@@ -584,7 +613,7 @@ mod tests {
         append_row_key(&mut key, 42, 7).unwrap();
 
         assert_eq!(
-            schema.decode_record_key_value(&key, &value).unwrap(),
+            schema.decode_api_v1_record_key_value(&key, &value).unwrap(),
             vec![Datum::I64(7), Datum::Bytes(b"alice".to_vec())]
         );
     }
@@ -612,7 +641,7 @@ mod tests {
         append_row_key(&mut key, 42, 7).unwrap();
 
         assert_eq!(
-            schema.decode_record_key_value(&key, &value).unwrap(),
+            schema.decode_api_v1_record_key_value(&key, &value).unwrap(),
             vec![
                 Datum::I64(7),
                 Datum::Bytes(b"alice".to_vec()),
@@ -703,7 +732,7 @@ mod tests {
         append_common_handle_row_key(&mut key, 42, &handle).unwrap();
 
         assert_eq!(
-            schema.decode_record_key_value(&key, &value).unwrap(),
+            schema.decode_api_v1_record_key_value(&key, &value).unwrap(),
             vec![
                 Datum::Bytes(b"acme".to_vec()),
                 Datum::I64(9),
