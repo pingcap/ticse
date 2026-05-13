@@ -17,6 +17,7 @@ use bytes::{Buf, BufMut, Bytes};
 use dashmap::DashMap;
 use tikv_util::{
     codec::number::{I64_SIZE, U8_SIZE},
+    config::ReadableSize,
     deadline::Deadline,
     time::Instant,
     worker_pool::{WorkerPool, WorkerPoolHandle},
@@ -28,6 +29,7 @@ use crate::{
     dfs,
     dfs::{Dfs, FileType},
     ia::{
+        flow_control::IaIoRateLimiter,
         queue::S3FifoHandle,
         types::{
             FileSegmentData, FileSegmentIdent, FileSegmentPosition, GuardMap, LocalSegmentMap,
@@ -215,6 +217,9 @@ pub struct IaManagerOptions {
     pub disable_sync_read: bool,
     pub sync_read_concurrency: usize,
     pub sync_read_timeout: Duration,
+
+    pub remote_read_max_throughput: ReadableSize,
+    pub local_write_max_throughput: ReadableSize,
 }
 
 impl IaManagerOptions {
@@ -267,7 +272,15 @@ impl IaManager {
         );
 
         info!("create IA manager"; "opts" => ?opts);
-        let main_store = new_local_store(opts.main_queue.paths.clone(), opts.fd_cache_capacity);
+        let io_limiter = IaIoRateLimiter::new(
+            opts.remote_read_max_throughput,
+            opts.local_write_max_throughput,
+        );
+        let main_store = new_local_store(
+            opts.main_queue.paths.clone(),
+            opts.fd_cache_capacity,
+            io_limiter.clone(),
+        );
         let segments = Arc::new(LocalSegmentMap::default());
         let segment_data_ctx = SegmentDataContext {
             segments: segments.clone(),
@@ -308,6 +321,7 @@ impl IaManager {
             dfs_keyspace_concurrency: Default::default(),
             local_segment_memory_limiter,
             local_segment_memory_cap,
+            io_limiter,
             last_persist_manifest_time: AtomicI64::new(Instant::now_coarse().second()),
             sync_read_counter: Arc::new(()),
         });
@@ -338,6 +352,7 @@ pub struct IaManagerCore {
     dfs_keyspace_concurrency: Arc<DashMap<u32 /* keyspace_id */, Arc<Semaphore>>>,
     local_segment_memory_limiter: Arc<Semaphore>,
     local_segment_memory_cap: i64,
+    io_limiter: IaIoRateLimiter,
 
     last_persist_manifest_time: AtomicI64,
 
@@ -479,6 +494,18 @@ impl IaManagerCore {
         if deadline.is_some_and(|d| d.check().is_err()) {
             return Err(Error::DeadlineExceeded(format!(
                 "acquire concurrency permit timeout: {ident}"
+            )));
+        }
+
+        // Throttle before reserving remote-read memory so rate-limit waits do
+        // not hold memory admission permits.
+        if !self
+            .io_limiter
+            .throttle_remote_read(ident.size(), deadline)
+            .await
+        {
+            return Err(Error::DeadlineExceeded(format!(
+                "throttle remote read timeout: {ident}"
             )));
         }
 
@@ -797,6 +824,25 @@ impl IaManagerCore {
         }
     }
 
+    pub fn update_io_rate_limits(
+        &self,
+        remote_read_max_throughput: ReadableSize,
+        local_write_max_throughput: ReadableSize,
+    ) {
+        self.io_limiter
+            .update(remote_read_max_throughput, local_write_max_throughput);
+    }
+
+    pub fn update_remote_read_rate_limit(&self, remote_read_max_throughput: ReadableSize) {
+        self.io_limiter
+            .update_remote_read(remote_read_max_throughput);
+    }
+
+    pub fn update_local_write_rate_limit(&self, local_write_max_throughput: ReadableSize) {
+        self.io_limiter
+            .update_local_write(local_write_max_throughput);
+    }
+
     #[inline]
     fn manifest_persist_interval() -> Duration {
         if cfg!(debug_assertion) {
@@ -955,6 +1001,8 @@ impl Manifest {
 #[cfg(any(test, feature = "testexport"))]
 #[cfg_attr(feature = "testexport", allow(unused))]
 pub mod tests {
+    use tikv_util::config::ReadableSize;
+
     use super::*;
     use crate::{
         dfs::{InMemFs, Options},
@@ -1130,5 +1178,47 @@ pub mod tests {
             mgr.core.local_segment_memory_limiter.available_permits(),
             102
         );
+    }
+
+    #[test]
+    fn test_io_rate_limits_can_be_updated() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let fs = Arc::new(InMemFs::new());
+        let options = IaManagerOptionsBuilder::default()
+            .capacity(IaCapacity::Manual {
+                small_queue: QueueOptions {
+                    paths: vec![],
+                    cap: 100,
+                },
+                main_queue: QueueOptions {
+                    paths: vec![],
+                    cap: 100,
+                },
+            })
+            .remote_read_max_throughput(ReadableSize::mb(128))
+            .local_write_max_throughput(ReadableSize::mb(64))
+            .build()
+            .unwrap();
+        let mgr = IaManager::new(options, fs, None, runtime.into()).unwrap();
+
+        assert_eq!(
+            mgr.core.io_limiter.remote_read_speed_limit(),
+            ReadableSize::mb(128).0 as f64
+        );
+        assert_eq!(
+            mgr.core.io_limiter.local_write_speed_limit(),
+            ReadableSize::mb(64).0 as f64
+        );
+
+        mgr.update_io_rate_limits(ReadableSize::mb(32), ReadableSize(0));
+        assert_eq!(
+            mgr.core.io_limiter.remote_read_speed_limit(),
+            ReadableSize::mb(32).0 as f64
+        );
+        assert_eq!(mgr.core.io_limiter.local_write_speed_limit(), f64::INFINITY);
     }
 }
