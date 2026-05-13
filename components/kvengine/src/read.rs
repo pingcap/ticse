@@ -1469,6 +1469,36 @@ impl SnapAccessCore {
         blocks_size
     }
 
+    /// Returns the outer-encoded key of the median table boundary within
+    /// `[start, end)` in the deepest L1+ level that has data in that range.
+    /// Returns `None` if no L1+ level has data in the range.
+    pub fn get_mid_block_key_in_range(&self, start: &[u8], end: &[u8]) -> Option<Vec<u8>> {
+        let start_inner = InnerKey::from_outer_key(start);
+        let end_inner = InnerKey::from_outer_end_key(end);
+        let bound = DataBound::new(start_inner, end_inner, false);
+        let write_cf = self.data.cfs.first()?;
+
+        // Find the deepest level that has tables overlapping [start, end).
+        let mut left = 0;
+        let mut right = 0;
+        let lvl = write_cf.levels.iter().rev().find(|lvl| {
+            (left, right) = bound.get_overlap_data_sets(&lvl.tables);
+            left < right
+        })?;
+        let tables = &lvl.tables[left..right];
+        let mid = tables.len() / 2;
+        let tbl = &tables[mid];
+        let (lo, hi) = (tbl.smallest(), tbl.biggest());
+        let key = if start_inner < lo && lo < end_inner {
+            lo
+        } else if start_inner < hi && hi < end_inner {
+            hi
+        } else {
+            return None;
+        };
+        Some(self.data.to_outer_key(key))
+    }
+
     pub fn get_keyspace_id(&self) -> u32 {
         self.data.keyspace_id
     }

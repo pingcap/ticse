@@ -3,10 +3,15 @@
 
 use std::sync::{Arc, Mutex};
 
-use kvproto::{metapb, raft_cmdpb::RaftCmdRequest, raft_serverpb::RaftMessage};
+use kvproto::{
+    metapb::{self, Region},
+    raft_cmdpb::RaftCmdRequest,
+    raft_serverpb::RaftMessage,
+};
 use raftstore::store::fsm::ChangeObserver;
 use tikv_util::{deadline::Deadline, mpsc::Sender, time::ThreadReadId, warn};
 use trace_event::types::TraceContext;
+use txn_types::Key;
 
 use crate::{
     Result as RaftStoreResult,
@@ -149,6 +154,19 @@ impl RaftRouter {
         if let Err(err) = self.store_sender.send(msg) {
             warn!("send store failed {:?}", err)
         }
+    }
+
+    pub fn ask_split(&self, region: &Region, split_key: Key) {
+        Self::send(
+            self,
+            region.get_id(),
+            PeerMsg::CasualMessage(CasualMessage::SplitRegion {
+                region_epoch: region.get_region_epoch().clone(),
+                split_keys: vec![split_key.into_encoded()],
+                callback: Callback::None,
+                source: "split_checker_by_load".into(),
+            }),
+        )
     }
 }
 

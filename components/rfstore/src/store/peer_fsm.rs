@@ -73,8 +73,7 @@ use crate::{
         peer::{Peer, StaleState},
         peer_storage::RaftlogFetchResult,
         schema::{schema_file_is_matched_with_meta, shard_is_matched_with_meta},
-        util as _util,
-        util::KeysInfoFormatter,
+        util::{self as _util, KeysInfoFormatter},
         write_engine_meta, write_engine_meta_diff,
     },
 };
@@ -335,6 +334,13 @@ impl<'a> PeerMsgHandler<'a> {
                 source,
             } => {
                 self.on_schedule_half_split_region(region_epoch, policy, source);
+            }
+            CasualMessage::HalfSplitKeyRange {
+                region_epoch,
+                start_key,
+                end_key,
+            } => {
+                self.on_schedule_half_split_key_range(region_epoch, start_key, end_key);
             }
             CasualMessage::DeletePrefix {
                 region_version,
@@ -1441,7 +1447,6 @@ impl<'a> PeerMsgHandler<'a> {
                 "peer_id" => self.fsm.peer_id(),
                 "split_key" => log_wrappers::hex_encode(split_key.clone()),
             );
-            // The split key comes from the bucket key, which is the encoded key.
             self.schedule_ask_split(vec![split_key], "half_split", SplitReason::Admin);
         } else {
             warn!(
@@ -1450,6 +1455,57 @@ impl<'a> PeerMsgHandler<'a> {
                 "peer_id" => self.fsm.peer_id(),
             );
         }
+    }
+
+    pub(crate) fn on_schedule_half_split_key_range(
+        &mut self,
+        region_epoch: RegionEpoch,
+        start_key: Key,
+        end_key: Key,
+    ) {
+        info!(
+            "on half split key range";
+            "tag" => self.peer.tag(),
+            "peer_id" => self.fsm.peer_id(),
+        );
+        if !self.fsm.peer.is_leader() {
+            // region on this store is no longer leader, skipped.
+            warn!(
+                "not leader, skip";
+                "tag" => self.peer.tag(),
+                "peer_id" => self.fsm.peer_id(),
+            );
+            return;
+        }
+
+        let region = self.fsm.peer.region();
+        if util::is_epoch_stale(&region_epoch, region.get_region_epoch()) {
+            warn!(
+                "receive a stale halfsplit message";
+                "tag" => self.peer.tag(),
+                "peer_id" => self.fsm.peer_id(),
+            );
+            return;
+        }
+
+        let region_id = region.get_id();
+        let Some(snap) = self.ctx.global.engines.kv.get_snap_access(region_id) else {
+            warn!("half split key range: shard not found"; "region_id" => region_id);
+            return;
+        };
+        let Some(split_key) =
+            snap.get_mid_block_key_in_range(start_key.as_encoded(), end_key.as_encoded())
+        else {
+            debug!(
+                "half split key range: no split key found";
+                "region_id" => region_id,
+            );
+            return;
+        };
+        self.ctx
+            .global
+            .router
+            .ask_split(region, Key::from_encoded(split_key));
     }
 
     fn on_split_region_check_tick(&mut self) -> bool /* should_split */ {
@@ -1692,6 +1748,11 @@ impl<'a> PeerMsgHandler<'a> {
             cb.invoke_with_response_ext(resp, key_errs);
             return;
         }
+        let split_reason = match source {
+            "split_checker_by_size" => SplitReason::Size,
+            "split_checker_by_load" => SplitReason::Load,
+            _ => SplitReason::Admin,
+        };
         info!(
             "on split";
             "tag" => self.peer.tag(),
@@ -1705,7 +1766,7 @@ impl<'a> PeerMsgHandler<'a> {
             peer: self.peer.peer.clone(),
             right_derive: true,
             callback: cb,
-            reason: SplitReason::Size,
+            reason: split_reason,
         };
         if let Err(e) = self.ctx.global.pd_scheduler.schedule(task) {
             error!(

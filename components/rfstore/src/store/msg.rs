@@ -27,6 +27,7 @@ use smallvec::{SmallVec, smallvec};
 use tikv_util::time::Instant;
 use trace_event::types::TraceContext;
 use tracker::{TrackerToken, get_tls_tracker_token};
+use txn_types::Key;
 
 use super::{Peer, PeerInbox, RaftApplyState};
 use crate::store::{
@@ -641,6 +642,12 @@ pub enum CasualMessage {
         policy: pdpb::CheckPolicy,
         source: &'static str,
     },
+    /// Half split the target region within the given key range.
+    HalfSplitKeyRange {
+        region_epoch: metapb::RegionEpoch,
+        start_key: Key,
+        end_key: Key,
+    },
     DeletePrefix {
         region_version: u64,
         prefix: Vec<u8>,
@@ -693,6 +700,16 @@ impl fmt::Debug for CasualMessage {
             ),
             CasualMessage::HalfSplitRegion { source, .. } => {
                 write!(fmt, "Half Split from {}", source)
+            }
+            CasualMessage::HalfSplitKeyRange {
+                start_key, end_key, ..
+            } => {
+                write!(
+                    fmt,
+                    "Half Split Key Range [{}, {})",
+                    log_wrappers::Value::key(start_key.as_encoded()),
+                    log_wrappers::Value::key(end_key.as_encoded()),
+                )
             }
             CasualMessage::DeletePrefix { prefix, .. } => {
                 write!(fmt, "delete prefix {:?}", prefix)

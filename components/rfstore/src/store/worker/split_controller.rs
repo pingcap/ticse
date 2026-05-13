@@ -188,14 +188,12 @@ impl Sample {
     fn new(key: &[u8]) -> Sample {
         let key = Key::from_encoded_slice(key);
         match key.to_raw() {
-            Ok(_) => {
-                return Sample {
-                    key,
-                    left: 0,
-                    contained: 0,
-                    right: 0,
-                };
-            }
+            Ok(_) => Sample {
+                key,
+                left: 0,
+                contained: 0,
+                right: 0,
+            },
             Err(_) => {
                 warn!("unencoded key in sample";
                     "key" => log_wrappers::Value::key(key.as_encoded()));
@@ -314,6 +312,12 @@ impl From<Vec<KeyRange>> for Samples {
 
 #[derive(PartialEq, Eq, Hash, Copy, Clone)]
 pub struct RegionId(u64);
+
+impl From<RegionId> for u64 {
+    fn from(region_id: RegionId) -> Self {
+        region_id.0
+    }
+}
 
 #[derive(PartialEq, Eq, PartialOrd, Ord, Copy, Clone, Default)]
 struct CpuTime(u32);

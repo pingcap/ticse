@@ -87,7 +87,9 @@ use crate::{
         RegionIdVer, RegionMap, SplitValidator, StoreInfo, StoreMsg,
         encode_split_flag_encryption_keys, encode_split_flag_encryption_metas, raw_end_key,
         raw_start_key,
-        worker::split_controller::{AutoSplitController, AutoSplitControllerContext, TOP_N},
+        worker::split_controller::{
+            AutoSplitController, AutoSplitControllerContext, SplitInfo, TOP_N,
+        },
     },
 };
 
@@ -146,6 +148,9 @@ pub enum PdTask {
         right_derive: bool,
         callback: Callback,
         reason: SplitReason,
+    },
+    AutoSplit {
+        split_infos: Vec<SplitInfo>,
     },
     Heartbeat(HeartbeatTask),
     StoreHeartbeat {
@@ -390,6 +395,9 @@ impl Display for PdTask {
                 region.get_id(),
                 util::KeysInfoFormatter(split_keys.iter())
             ),
+            PdTask::AutoSplit { ref split_infos } => {
+                write!(f, "auto split split regions, num is {}", split_infos.len())
+            }
             PdTask::Heartbeat(ref hb_task) => write!(
                 f,
                 "heartbeat for region {:?}, leader {}, replication status {:?}, bucket stat {:?}",
@@ -577,6 +585,7 @@ pub trait StoreStatsReporter: Send + Clone + Sync + 'static + Collector {
         read_io_rates: RecordPairVec,
         write_io_rates: RecordPairVec,
     );
+    fn auto_split(&self, split_infos: Vec<SplitInfo>);
     fn update_latency_stats(&self, timer_tick: u64, factor: InspectFactor);
 }
 
@@ -600,6 +609,15 @@ impl StoreStatsReporter for WrappedScheduler {
         }
     }
 
+    fn auto_split(&self, split_infos: Vec<SplitInfo>) {
+        let task = PdTask::AutoSplit { split_infos };
+        if let Err(e) = self.0.schedule(task) {
+            warn!(
+                "failed to send split infos to pd worker";
+                "err" => ?e,
+            );
+        }
+    }
     fn update_latency_stats(&self, timer_tick: u64, factor: InspectFactor) {
         debug!("update latency statistics for rfstore";
                 "tick" => timer_tick);
@@ -814,7 +832,7 @@ where
             }
             SplitConfigChange::Noop => {}
         }
-        let (top_qps, _split_infos) = auto_split_controller.flush(
+        let (top_qps, split_infos) = auto_split_controller.flush(
             auto_split_controller_ctx,
             read_stats_receiver,
             cpu_stats_receiver,
@@ -823,7 +841,7 @@ where
         );
         auto_split_controller.clear();
         auto_split_controller_ctx.maybe_gc();
-        // reporter.auto_split(split_infos);
+        reporter.auto_split(split_infos);
         for i in 0..TOP_N {
             if i < top_qps.len() {
                 READ_QPS_TOPN
@@ -2346,6 +2364,41 @@ impl Runnable for PdRunner {
                 self.remote.clone(),
                 self.kv.clone(),
             ),
+
+            PdTask::AutoSplit { split_infos } => {
+                let pd_client = self.pd_client.clone();
+                let router = self.router.clone();
+
+                let f = async move {
+                    for split_info in split_infos {
+                        let Ok(Some(region)) = pd_client
+                            .get_region_by_id(split_info.region_id.into())
+                            .await
+                        else {
+                            continue;
+                        };
+                        // Try to split the region with the given split key.
+                        if let Some(split_key) = split_info.split_key {
+                            router.ask_split(&region, split_key);
+                        // Try to split the region on half within the given key
+                        // range if there is no `split_key` been given.
+                        } else if let (Some(start_key), Some(end_key)) =
+                            (split_info.start_key, split_info.end_key)
+                        {
+                            router.send(
+                                region.get_id(),
+                                PeerMsg::CasualMessage(CasualMessage::HalfSplitKeyRange {
+                                    region_epoch: region.get_region_epoch().clone(),
+                                    start_key,
+                                    end_key,
+                                }),
+                            )
+                        }
+                    }
+                };
+
+                self.remote.spawn(f);
+            }
 
             PdTask::Heartbeat(hb_task) => {
                 tikv_util::set_current_region(hb_task.region.id);
