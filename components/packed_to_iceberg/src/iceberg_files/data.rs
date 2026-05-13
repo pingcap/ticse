@@ -19,7 +19,7 @@ use super::metadata::{IcebergTableLocation, ObjectLocation};
 use crate::{
     ErrorKind, ExportColumns, ExportRowSchema, IcebergColumnBatch, IcebergDataFileFacts,
     ResolvedExportTable, Result, ResultContext,
-    context::{PackedExportContext, PackedExportIo, PackedExportObjectWriter},
+    context::{PackedExportIo, PackedExportObjectWriter},
     export::TableRowKeyRange,
     row_schema::DecodedColumnBatchVisitor,
 };
@@ -204,18 +204,6 @@ struct InitialScannedShardBatch {
     scanned: ScannedInitialDataBatch,
 }
 
-async fn scan_initial_shard_range(
-    io: Arc<PackedExportIo>,
-    read_ts: txn_types::TimeStamp,
-    shard: InitialShardScanTask,
-    stream: InitialShardScanStream,
-) -> Result<bool> {
-    let snapshot_range = io
-        .open_shard_snapshot_range(shard.meta, &shard.range)
-        .await?;
-    stream.scan_range(read_ts, snapshot_range).await
-}
-
 /// Stateful row-chunk builder for one shard-aligned snapshot pass.
 ///
 /// Keeping one pass per shard avoids reopening the same shard snapshot for
@@ -262,37 +250,20 @@ impl InitialShardScanStream {
         snapshot_range: Option<crate::snapshot_reader::PackedSnapshotRange>,
     ) -> Result<bool> {
         if let Some(snapshot_range) = snapshot_range {
-            if !self
-                .scan_snapshot_range(
-                    read_ts,
-                    snapshot_range.snap,
-                    &snapshot_range.start,
-                    &snapshot_range.end,
-                )
-                .await?
-            {
+            let crate::snapshot_reader::PackedSnapshotRange { snap, start, end } = snapshot_range;
+            let row_schema = self.row_schema.clone();
+            let mut visitor = InitialShardScanBatchVisitor {
+                stream: &mut self,
+                receiver_open: true,
+            };
+            row_schema
+                .visit_snapshot_range_decoded_batches(read_ts, snap, &start, &end, &mut visitor)
+                .await?;
+            if !visitor.receiver_open {
                 return Ok(false);
             }
         }
         self.finish().await
-    }
-
-    async fn scan_snapshot_range(
-        &mut self,
-        read_ts: txn_types::TimeStamp,
-        snap: kvengine::SnapAccess,
-        start: &[u8],
-        end: &[u8],
-    ) -> Result<bool> {
-        let row_schema = self.row_schema.clone();
-        let mut visitor = InitialShardScanBatchVisitor {
-            stream: self,
-            receiver_open: true,
-        };
-        row_schema
-            .visit_snapshot_range_decoded_batches(read_ts, snap, start, end, &mut visitor)
-            .await?;
-        Ok(visitor.receiver_open)
     }
 
     async fn finish(&mut self) -> Result<bool> {
@@ -513,9 +484,27 @@ fn build_scanned_initial_data_batch_from_columns(
     }))
 }
 
-impl PackedExportContext {
+#[derive(Clone)]
+pub(super) struct InitialDataFileWriterContext {
+    pub(super) io: Arc<PackedExportIo>,
+    pub(super) read_ts: txn_types::TimeStamp,
+    pub(super) object_writer: PackedExportObjectWriter,
+    pub(super) publish_progress_observer: Option<Arc<PackedExportProgressObserver>>,
+    pub(super) row_limit: usize,
+    pub(super) concurrency_limits: InitialDataFileConcurrencyLimits,
+}
+
+pub(super) struct InitialDataFileWriter {
+    ctx: InitialDataFileWriterContext,
+}
+
+impl InitialDataFileWriter {
+    pub(super) fn new(ctx: InitialDataFileWriterContext) -> Self {
+        Self { ctx }
+    }
+
     pub(super) async fn write_initial_data_file_descriptors(
-        &mut self,
+        &self,
         table_root: &IcebergTableLocation,
         batches: &[IcebergColumnBatch],
     ) -> Result<Vec<IcebergSpecDataFile>> {
@@ -532,37 +521,53 @@ impl PackedExportContext {
     }
 
     pub(super) async fn write_initial_shard_data_file_descriptors(
-        &mut self,
+        &self,
         table: &ResolvedExportTable,
         table_root: &IcebergTableLocation,
         schema_batch: &IcebergColumnBatch,
+        shard_ranges: Vec<(ShardMeta, TableRowKeyRange)>,
     ) -> Result<InitialDataFileDescriptors> {
-        self.write_initial_shard_data_file_descriptors_parallel(table, table_root, schema_batch)
-            .await
+        self.write_initial_shard_data_file_descriptors_parallel(
+            table,
+            table_root,
+            schema_batch,
+            shard_ranges,
+        )
+        .await
     }
 
     async fn write_initial_shard_data_file_descriptors_parallel(
-        &mut self,
+        &self,
         table: &ResolvedExportTable,
         table_root: &IcebergTableLocation,
         schema_batch: &IcebergColumnBatch,
+        shard_ranges: Vec<(ShardMeta, TableRowKeyRange)>,
     ) -> Result<InitialDataFileDescriptors> {
-        let concurrency = self.initial_data_file_concurrency_limits();
+        let concurrency = self.ctx.concurrency_limits;
         assert!(
             concurrency.max_parallel_scans > 0,
             "parallel scan limit must be positive"
         );
-        let mut scan_tasks = self
-            .initial_data_file_scan_tasks_from_shards(table)
-            .into_iter();
+
+        let scan_tasks = shard_ranges
+            .into_iter()
+            .enumerate()
+            .map(|(shard_idx, (meta, range))| InitialShardScanTask {
+                shard_idx,
+                meta,
+                range,
+            })
+            .collect::<Vec<_>>();
+        let mut scan_tasks = scan_tasks.into_iter();
+
         let (scan_sender, mut scan_receiver) = mpsc::channel(1);
         let mut scan_sender = Some(scan_sender);
-        let mut scan_join_set = tokio::task::JoinSet::new();
-        let scan_io = self.io();
-        let scan_read_ts = self.read_ts();
+        let mut scan_join_set: tokio::task::JoinSet<Result<()>> = tokio::task::JoinSet::new();
+        let scan_io = self.ctx.io.clone();
+        let scan_read_ts = self.ctx.read_ts;
         let scan_table = Arc::new(table.clone());
         let scan_schema_batch = Arc::new(schema_batch.clone());
-        let scan_row_limit = self.initial_data_file_row_limit();
+        let scan_row_limit = self.ctx.row_limit;
         let mut active_scan_tasks = 0;
         for _ in 0..concurrency.max_parallel_scans {
             let Some(task) = scan_tasks.next() else {
@@ -581,7 +586,13 @@ impl PackedExportContext {
             )?;
             let io = scan_io.clone();
             scan_join_set.spawn(async move {
-                if let Err(err) = scan_initial_shard_range(io, scan_read_ts, task, stream).await {
+                let InitialShardScanTask { meta, range, .. } = task;
+                let scan_result = async {
+                    let snapshot_range = io.open_shard_snapshot_range(meta, &range).await?;
+                    stream.scan_range(scan_read_ts, snapshot_range).await
+                }
+                .await;
+                if let Err(err) = scan_result {
                     let _ = send_initial_scan_batch(&sender, Err(err)).await;
                 }
                 Ok(())
@@ -596,8 +607,8 @@ impl PackedExportContext {
             concurrency.max_parallel_writes > 0,
             "parallel write limit must be positive"
         );
-        let writer = self.object_writer();
-        let progress_observer = self.publish_progress_observer();
+        let writer = self.ctx.object_writer.clone();
+        let progress_observer = self.ctx.publish_progress_observer.clone();
         let mut write_join_set = tokio::task::JoinSet::new();
         let mut write_results = Vec::new();
         let mut part_idx = 0;
@@ -644,7 +655,13 @@ impl PackedExportContext {
                         )?;
                         let io = scan_io.clone();
                         scan_join_set.spawn(async move {
-                            if let Err(err) = scan_initial_shard_range(io, scan_read_ts, task, stream).await {
+                            let InitialShardScanTask { meta, range, .. } = task;
+                            let scan_result = async {
+                                let snapshot_range = io.open_shard_snapshot_range(meta, &range).await?;
+                                stream.scan_range(scan_read_ts, snapshot_range).await
+                            }
+                            .await;
+                            if let Err(err) = scan_result {
                                 let _ = send_initial_scan_batch(&sender, Err(err)).await;
                             }
                             Ok(())
@@ -683,29 +700,15 @@ impl PackedExportContext {
         Ok(published)
     }
 
-    fn initial_data_file_scan_tasks_from_shards(
-        &self,
-        table: &ResolvedExportTable,
-    ) -> Vec<InitialShardScanTask> {
-        let range = TableRowKeyRange::for_table(self.keyspace_id(), &table.table_info);
-        self.shard_scan_ranges_with_metas(&range)
-            .into_iter()
-            .enumerate()
-            .map(|(shard_idx, (meta, range))| InitialShardScanTask {
-                shard_idx,
-                meta,
-                range,
-            })
-            .collect()
-    }
-
     async fn write_initial_data_file_at(
-        &mut self,
+        &self,
         data_location: ObjectLocation,
         batch: &IcebergColumnBatch,
     ) -> Result<IcebergSpecDataFile> {
         let parquet = batch.encode_parquet_bytes()?;
         let parquet_facts = self
+            .ctx
+            .object_writer
             .write_parquet_object(&parquet, data_location.key())
             .await?;
         parquet_facts.describe_at_location(data_location.location())

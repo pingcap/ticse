@@ -27,10 +27,12 @@ use iceberg::{
 use url::Url;
 use uuid::Uuid;
 
-use super::data::InitialDataFileDescriptors;
+use super::data::{
+    InitialDataFileDescriptors, InitialDataFileWriter, InitialDataFileWriterContext,
+};
 use crate::{
     ErrorKind, IcebergColumnBatch, ResolvedExportTable, Result, ResultContext,
-    context::PackedExportContext,
+    context::PackedExportContext, export::TableRowKeyRange,
 };
 
 async fn read_staged_iceberg_bytes(
@@ -369,11 +371,26 @@ impl PackedExportContext {
             .into_fresh_field_ids()?;
         let table_location = self.object_location(&table_object_key)?;
         let table_root = IcebergTableLocation::new(table_location.clone());
+        let data_file_writer = InitialDataFileWriter::new(InitialDataFileWriterContext {
+            io: self.io(),
+            read_ts: self.read_ts(),
+            object_writer: self.object_writer(),
+            publish_progress_observer: self.publish_progress_observer(),
+            row_limit: self.initial_data_file_row_limit(),
+            concurrency_limits: self.initial_data_file_concurrency_limits(),
+        });
+        let range = TableRowKeyRange::for_table(self.keyspace_id(), &table.table_info);
+        let shard_ranges = self.shard_scan_ranges_with_metas(&range);
         let InitialDataFileDescriptors {
             descriptors,
             timing_report,
-        } = self
-            .write_initial_shard_data_file_descriptors(table, &table_root, &schema_batch)
+        } = data_file_writer
+            .write_initial_shard_data_file_descriptors(
+                table,
+                &table_root,
+                &schema_batch,
+                shard_ranges,
+            )
             .await?;
         self.set_last_publish_report(timing_report);
         let metadata = schema_batch.build_initial_table_metadata(table_location.location())?;
@@ -402,7 +419,15 @@ impl PackedExportContext {
         let fresh_batches = first_batch.fresh_publish_batches_with(rest_batches)?;
         let table_location = self.object_location(&table_object_key)?;
         let table_root = IcebergTableLocation::new(table_location.clone());
-        let descriptors = self
+        let data_file_writer = InitialDataFileWriter::new(InitialDataFileWriterContext {
+            io: self.io(),
+            read_ts: self.read_ts(),
+            object_writer: self.object_writer(),
+            publish_progress_observer: self.publish_progress_observer(),
+            row_limit: self.initial_data_file_row_limit(),
+            concurrency_limits: self.initial_data_file_concurrency_limits(),
+        });
+        let descriptors = data_file_writer
             .write_initial_data_file_descriptors(&table_root, &fresh_batches)
             .await?;
         let metadata = fresh_batches[0].build_initial_table_metadata(table_location.location())?;
