@@ -137,7 +137,7 @@ make_auto_flush_static_metric! {
         check_secondary_locks,
         scan_lock,
         resolve_lock,
-        background_resolve_lock,
+        resolve_lock_background,
         resolve_lock_lite,
         delete_range,
         pause,
@@ -338,7 +338,7 @@ where
         static CHECK_SECONDARY_LOCKS: RefCell<Option<Box<dyn PerfContext>>> = RefCell::new(None);
         static SCAN_LOCK: RefCell<Option<Box<dyn PerfContext>>> = RefCell::new(None);
         static RESOLVE_LOCK: RefCell<Option<Box<dyn PerfContext>>> = RefCell::new(None);
-        static BACKGROUND_RESOLVE_LOCK: RefCell<Option<Box<dyn PerfContext>>> = RefCell::new(None);
+        static RESOLVE_LOCK_BACKGROUND: RefCell<Option<Box<dyn PerfContext>>> = RefCell::new(None);
         static RESOLVE_LOCK_LITE: RefCell<Option<Box<dyn PerfContext>>> = RefCell::new(None);
     }
     let tls_cell = match cmd {
@@ -357,7 +357,7 @@ where
         CommandKind::check_secondary_locks => &CHECK_SECONDARY_LOCKS,
         CommandKind::scan_lock => &SCAN_LOCK,
         CommandKind::resolve_lock => &RESOLVE_LOCK,
-        CommandKind::background_resolve_lock => &BACKGROUND_RESOLVE_LOCK,
+        CommandKind::resolve_lock_background => &RESOLVE_LOCK_BACKGROUND,
         CommandKind::resolve_lock_lite => &RESOLVE_LOCK_LITE,
         _ => return f(),
     };

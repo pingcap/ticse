@@ -61,7 +61,7 @@ impl CommandExt for ResolveLock {
     ctx!();
     tag!({
         if self.is_background {
-            CommandKind::background_resolve_lock
+            CommandKind::resolve_lock_background
         } else {
             CommandKind::resolve_lock
         }
