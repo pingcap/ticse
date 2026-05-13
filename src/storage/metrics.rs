@@ -174,7 +174,7 @@ make_auto_flush_static_metric! {
         check_secondary_locks,
         scan_lock,
         resolve_lock,
-        background_resolve_lock,
+        resolve_lock_background,
         resolve_lock_lite,
         delete_range,
         pause,
