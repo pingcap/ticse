@@ -3,10 +3,10 @@
 use std::{
     collections::VecDeque,
     sync::{
-        Mutex, MutexGuard,
+        LazyLock, Mutex, MutexGuard,
         atomic::{AtomicU64, Ordering},
     },
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 
 use tikv_util::deadline::Deadline;
@@ -238,9 +238,11 @@ pub(crate) fn sub_atomic(counter: &AtomicU64, amount: u64) {
     }
 }
 
+static KEYSPACE_STATE_TIME_ORIGIN: LazyLock<Instant> = LazyLock::new(Instant::now);
+
 fn now_millis() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64
+    KEYSPACE_STATE_TIME_ORIGIN
+        .elapsed()
+        .as_millis()
+        .min(u64::MAX as u128) as u64
 }

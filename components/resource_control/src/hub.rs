@@ -490,6 +490,7 @@ impl EventHub {
         }
         let old_pressure_monitor_enabled = config.write_admission.pressure_monitor_enabled;
         config.write_admission = new_config.write_admission.clone();
+
         let new_pressure_monitor_enabled = config.write_admission.pressure_monitor_enabled;
         if old_pressure_monitor_enabled != new_pressure_monitor_enabled {
             if let Some(runtime) = data.write_pressure.as_ref() {

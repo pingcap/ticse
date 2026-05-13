@@ -169,26 +169,40 @@ impl WriteTokenBucket {
             return None;
         }
         let capacity = self.capacity();
-        if capacity == 0
-            || cost <= capacity
-            || cost > overdraft_limit(capacity, max_overdraft_ratio)
-        {
+        if capacity == 0 || cost > overdraft_limit(capacity, max_overdraft_ratio) {
             return None;
         }
-        if self
-            .available_tokens
-            .compare_exchange(capacity, 0, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
+        loop {
+            let current = self.available_tokens.load(Ordering::Acquire);
+            if current >= cost {
+                return self.try_consume(cost);
+            }
+            // Reserve whatever tokens are currently available and account for
+            // the remainder as debt. This lets an oversized queue-head request
+            // make bounded progress without requiring the bucket to be exactly
+            // full at dispatch time.
+            if self
+                .available_tokens
+                .compare_exchange(current, 0, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                continue;
+            }
+            let reserved_debt = cost - current;
+            if self
+                .debt
+                .compare_exchange(0, reserved_debt, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return Some(BucketReservation::new(
+                    Arc::clone(self),
+                    current,
+                    reserved_debt,
+                ));
+            }
+            self.release(current);
             return None;
         }
-        let reserved_debt = cost - capacity;
-        self.add_debt(reserved_debt);
-        Some(BucketReservation::new(
-            Arc::clone(self),
-            capacity,
-            reserved_debt,
-        ))
     }
 
     pub fn release(&self, tokens: u64) {
@@ -368,5 +382,25 @@ mod tests {
         reservation.rollback();
         assert_eq!(bucket.available_tokens(), 100);
         assert_eq!(bucket.debt(), 0);
+    }
+
+    #[test]
+    fn overdraft_reserves_partial_available_tokens() {
+        let bucket = WriteTokenBucket::new(100, 1.0);
+        let existing = bucket.try_consume(60).unwrap();
+        assert_eq!(bucket.available_tokens(), 40);
+
+        let reservation = bucket.try_reserve(80, true, 2.0).unwrap();
+
+        assert_eq!(reservation.reserved_tokens(), 40);
+        assert_eq!(reservation.reserved_debt(), 40);
+        assert_eq!(bucket.available_tokens(), 0);
+        assert_eq!(bucket.debt(), 40);
+
+        reservation.rollback();
+        assert_eq!(bucket.available_tokens(), 40);
+        assert_eq!(bucket.debt(), 0);
+        existing.rollback();
+        assert_eq!(bucket.available_tokens(), 100);
     }
 }

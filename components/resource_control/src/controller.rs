@@ -79,15 +79,18 @@ impl ResourceController {
     ) {
         let event_hub = self.event_hub.clone();
         let admission_controller = controller.clone();
-        thread::spawn(move || {
-            loop {
-                thread::sleep(admission_controller.admission_tick_interval());
-                if event_hub.get_stopped() {
-                    break;
+        thread::Builder::new()
+            .name("write-admission-tick".to_string())
+            .spawn(move || {
+                loop {
+                    thread::sleep(admission_controller.admission_tick_interval());
+                    if event_hub.get_stopped() {
+                        break;
+                    }
+                    admission_controller.tick_admission_queue();
                 }
-                admission_controller.tick_admission_queue();
-            }
-        });
+            })
+            .expect("failed to spawn write admission tick thread");
         self.event_hub
             .set_write_admission_runtime(Some(controller), pressure_source);
     }
