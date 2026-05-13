@@ -52,7 +52,10 @@ use kvproto::{
     replication_modepb::RegionReplicationStatus,
 };
 use pd_client::{
-    BucketStat, PdClient, RegionStat, keyspace::to_keyspace_name, merge_bucket_stats, metrics::*,
+    BucketStat, PdClient, RegionStat,
+    keyspace::to_keyspace_name,
+    merge_bucket_stats,
+    metrics::{store_size_gauge_vec, store_size_uses_keyspace_name, *},
 };
 use prometheus::local::LocalHistogram;
 use protobuf::Message;
@@ -1280,27 +1283,45 @@ impl PdRunner {
         let Some(keyspace_id) = keyspace_id else {
             return;
         };
-        let Some(keyspace_name) = to_keyspace_name(keyspace_id) else {
-            return;
+
+        // The third label is keyspace_id (legacy, always available) or
+        // keyspace_name (resolved through PD; skip on cache miss so we don't
+        // emit a misleading empty label).
+        enum KeyspaceLabel {
+            Name(Arc<String>),
+            Id(String),
+        }
+        let label = if store_size_uses_keyspace_name() {
+            let Some(name) = to_keyspace_name(keyspace_id) else {
+                return;
+            };
+            KeyspaceLabel::Name(name)
+        } else {
+            KeyspaceLabel::Id(keyspace_id.to_string())
+        };
+        let keyspace_label_str = match &label {
+            KeyspaceLabel::Name(n) => n.as_str(),
+            KeyspaceLabel::Id(s) => s.as_str(),
         };
 
         let region_id_string = region_id.to_string();
         let region_id_str = region_id_string.as_str();
-        let keyspace_name_str = keyspace_name.as_str();
+
+        let metric = store_size_gauge_vec();
 
         match kv_size {
             None => {
                 for storage_class in ["standard", "ia"] {
-                    let _ = STORE_SIZE_GAUGE_VEC.remove_label_values(&[
+                    let _ = metric.remove_label_values(&[
                         "used",
                         region_id_str,
-                        keyspace_name_str,
+                        keyspace_label_str,
                         storage_class,
                     ]);
-                    let _ = STORE_SIZE_GAUGE_VEC.remove_label_values(&[
+                    let _ = metric.remove_label_values(&[
                         "tiflash_used",
                         region_id_str,
-                        keyspace_name_str,
+                        keyspace_label_str,
                         storage_class,
                     ]);
                 }
@@ -1309,7 +1330,7 @@ impl PdRunner {
                 debug!(
                     "update STORE_SIZE_GAUGE_VEC";
                     "region_id_str" => region_id_str,
-                    "keyspace_name" => keyspace_name_str,
+                    "keyspace_label" => keyspace_label_str,
                     "kv_size"=> size,
                     "ia_kv_size" => ia_kv_size,
                     "columnar_kv_size" => columnar_kv_size,
@@ -1332,31 +1353,31 @@ impl PdRunner {
                         // `Some(ia_kv_size)` means `ia_kv_size_discount == 0.0` split-reporting
                         // mode, so report both standard and IA sizes.
                         let standard_kv_size = size.saturating_sub(ia_kv_size);
-                        STORE_SIZE_GAUGE_VEC
+                        metric
                             .with_label_values(&[
                                 "used",
                                 region_id_str,
-                                keyspace_name_str,
+                                keyspace_label_str,
                                 "standard",
                             ])
                             .set(standard_kv_size as i64);
-                        STORE_SIZE_GAUGE_VEC
-                            .with_label_values(&["used", region_id_str, keyspace_name_str, "ia"])
+                        metric
+                            .with_label_values(&["used", region_id_str, keyspace_label_str, "ia"])
                             .set(ia_kv_size as i64);
                     }
                     None => {
-                        STORE_SIZE_GAUGE_VEC
+                        metric
                             .with_label_values(&[
                                 "used",
                                 region_id_str,
-                                keyspace_name_str,
+                                keyspace_label_str,
                                 storage_class,
                             ])
                             .set(size as i64);
-                        let _ = STORE_SIZE_GAUGE_VEC.remove_label_values(&[
+                        let _ = metric.remove_label_values(&[
                             "used",
                             region_id_str,
-                            keyspace_name_str,
+                            keyspace_label_str,
                             other_storage_class,
                         ]);
                     }
@@ -1364,27 +1385,27 @@ impl PdRunner {
 
                 match columnar_kv_size {
                     Some(size) => {
-                        STORE_SIZE_GAUGE_VEC
+                        metric
                             .with_label_values(&[
                                 "tiflash_used",
                                 region_id_str,
-                                keyspace_name_str,
+                                keyspace_label_str,
                                 storage_class,
                             ])
                             .set(size as i64);
-                        let _ = STORE_SIZE_GAUGE_VEC.remove_label_values(&[
+                        let _ = metric.remove_label_values(&[
                             "tiflash_used",
                             region_id_str,
-                            keyspace_name_str,
+                            keyspace_label_str,
                             other_storage_class,
                         ]);
                     }
                     None => {
                         for storage_class in ["standard", "ia"] {
-                            let _ = STORE_SIZE_GAUGE_VEC.remove_label_values(&[
+                            let _ = metric.remove_label_values(&[
                                 "tiflash_used",
                                 region_id_str,
-                                keyspace_name_str,
+                                keyspace_label_str,
                                 storage_class,
                             ]);
                         }
