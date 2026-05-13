@@ -159,9 +159,7 @@ fn db9_function_name_supported_by_surface(function_name: &str) -> bool {
             | "log10"
             | "ltrim"
             | "make_date"
-            | "make_interval"
             | "make_time"
-            | "make_timestamp"
             | "md5"
             | "mod"
             | "nullif"
@@ -185,7 +183,6 @@ fn db9_function_name_supported_by_surface(function_name: &str) -> bool {
             | "substring"
             | "tan"
             | "to_char"
-            | "to_timestamp"
             | "trim"
             | "trunc"
             | "width_bucket"
@@ -3859,16 +3856,23 @@ fn request_surface_validates_temporal_pushdown_contract() {
         );
     }
 
+    let make_time_numeric = test_db9_projection_request(test_db9_func_expr(
+        "make_time",
+        Db9TypeKind::Db9TypeKindTime,
+        vec![
+            test_db9_column_expr(0, Db9TypeKind::Db9TypeKindInt32),
+            test_db9_column_expr(1, Db9TypeKind::Db9TypeKindInt32),
+            test_db9_column_expr(2, Db9TypeKind::Db9TypeKindNumeric),
+        ],
+    ));
+    let err = validate_db9_request_expression_surface(&make_time_numeric).unwrap_err();
+    assert!(
+        err.to_string().contains("signature is not supported"),
+        "unexpected error: {}",
+        err
+    );
+
     for request in [
-        test_db9_projection_request(test_db9_func_expr(
-            "make_time",
-            Db9TypeKind::Db9TypeKindTime,
-            vec![
-                test_db9_column_expr(0, Db9TypeKind::Db9TypeKindInt32),
-                test_db9_column_expr(1, Db9TypeKind::Db9TypeKindInt32),
-                test_db9_column_expr(2, Db9TypeKind::Db9TypeKindNumeric),
-            ],
-        )),
         test_db9_projection_request(test_db9_func_expr(
             "make_timestamp",
             Db9TypeKind::Db9TypeKindTimestamp,
@@ -3902,7 +3906,8 @@ fn request_surface_validates_temporal_pushdown_contract() {
     ] {
         let err = validate_db9_request_expression_surface(&request).unwrap_err();
         assert!(
-            err.to_string().contains("signature is not supported"),
+            err.to_string()
+                .contains("is not supported by this codec surface"),
             "unexpected error: {}",
             err
         );
@@ -7891,48 +7896,39 @@ fn function_call_aliases_dispatch_to_existing_scalar_evaluators() {
         .unwrap(),
         StoredValue::Time(29_723_500_000)
     );
-    let expected_timestamp = chrono::NaiveDate::from_ymd_opt(2024, 1, 2)
-        .unwrap()
-        .and_hms_micro_opt(8, 15, 23, 500_000)
-        .unwrap()
-        .and_utc()
-        .timestamp_millis();
-    assert_eq!(
-        eval_function_call(
-            &test_db9_func_call(
-                "make_timestamp",
-                vec![
-                    test_db9_int32_const_expr(2024),
-                    test_db9_int32_const_expr(1),
-                    test_db9_int32_const_expr(2),
-                    test_db9_int32_const_expr(8),
-                    test_db9_int32_const_expr(15),
-                    test_db9_float64_const_expr(23.5),
-                ],
-            ),
-            &table,
-            &row,
-        )
-        .unwrap(),
-        StoredValue::Timestamp(expected_timestamp)
-    );
-    let expected_timestamptz = Utc
-        .timestamp_opt(1_704_187_323, 500_000_000)
-        .single()
-        .unwrap()
-        .timestamp_millis();
-    assert_eq!(
-        eval_function_call(
-            &test_db9_func_call(
-                "to_timestamp",
-                vec![test_db9_float64_const_expr(1_704_187_323.5)],
-            ),
-            &table,
-            &row,
-        )
-        .unwrap(),
-        StoredValue::Timestamp(expected_timestamptz)
-    );
+}
+
+#[cfg(test)]
+#[test]
+fn local_only_temporal_builders_are_not_production_dispatched() {
+    let table = test_db9_table(&[]);
+    let row = StoredRow { values: vec![] };
+
+    for func_call in [
+        test_db9_func_call(
+            "make_timestamp",
+            vec![
+                test_db9_int32_const_expr(2024),
+                test_db9_int32_const_expr(1),
+                test_db9_int32_const_expr(2),
+                test_db9_int32_const_expr(8),
+                test_db9_int32_const_expr(15),
+                test_db9_float64_const_expr(23.5),
+            ],
+        ),
+        test_db9_func_call("make_interval", vec![]),
+        test_db9_func_call(
+            "to_timestamp",
+            vec![test_db9_float64_const_expr(1_704_187_323.5)],
+        ),
+    ] {
+        let err = eval_function_call(&func_call, &table, &row).unwrap_err();
+        assert!(
+            err.to_string().contains("is not supported yet"),
+            "unexpected error: {}",
+            err
+        );
+    }
 }
 
 #[cfg(test)]
@@ -9820,11 +9816,8 @@ fn eval_function_call(
         "round" => eval_round_function(&function_name, args),
         "date" => eval_date_function(&function_name, args),
         "age" => eval_age_function(&function_name, args),
-        "make_interval" => eval_make_interval_function(&function_name, args),
         "make_date" => eval_make_date_function(&function_name, args),
         "make_time" => eval_make_time_function(&function_name, args),
-        "make_timestamp" => eval_make_timestamp_function(&function_name, args),
-        "to_timestamp" => eval_to_timestamp_function(&function_name, args),
         "to_char" => eval_to_char_function(&function_name, args),
         "date_part" | "extract" => eval_date_part_function(&function_name, args),
         "date_trunc" => eval_date_trunc_function(&function_name, args),
@@ -10517,6 +10510,7 @@ fn numeric_value_as_f64(value: StoredValue) -> Result<Option<f64>> {
     }
 }
 
+#[cfg(test)]
 fn numeric_value_as_f64_named(
     function_name: &str,
     field_name: &str,
@@ -10580,6 +10574,7 @@ fn integer_value_as_i32(
     }
 }
 
+#[cfg(test)]
 fn interval_field_i32(
     function_name: &str,
     field_name: &str,
@@ -10643,6 +10638,7 @@ fn pg_round_to_microseconds(seconds: f64) -> i64 {
     (seconds * 1_000_000.0).round_ties_even() as i64
 }
 
+#[cfg(test)]
 fn checked_add_interval_millis(
     function_name: &str,
     total: i64,
@@ -10664,6 +10660,7 @@ fn checked_add_interval_millis(
     })
 }
 
+#[cfg(test)]
 fn seconds_to_interval_millis(function_name: &str, seconds: f64) -> Result<i64> {
     let millis = (seconds * 1000.0).trunc();
     if millis < i64::MIN as f64 || millis > i64::MAX as f64 {

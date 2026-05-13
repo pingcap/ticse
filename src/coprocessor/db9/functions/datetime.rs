@@ -281,6 +281,7 @@ pub(in super::super) fn eval_make_time_function(
     Ok(StoredValue::Time(time_micros))
 }
 
+#[cfg(test)]
 pub(in super::super) fn eval_make_timestamp_function(
     function_name: &str,
     args: Vec<StoredValue>,
@@ -335,6 +336,7 @@ pub(in super::super) fn eval_make_timestamp_function(
     ))
 }
 
+#[cfg(test)]
 pub(in super::super) fn eval_to_timestamp_function(
     function_name: &str,
     args: Vec<StoredValue>,
@@ -392,6 +394,7 @@ pub(in super::super) fn eval_to_timestamp_function(
     Ok(StoredValue::Timestamp(dt.timestamp_millis()))
 }
 
+#[cfg(test)]
 pub(in super::super) fn eval_make_interval_function(
     function_name: &str,
     args: Vec<StoredValue>,
