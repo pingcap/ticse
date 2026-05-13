@@ -69,8 +69,7 @@ struct PlaygroundTpccTableExportReport {
 
 #[derive(Clone, Debug)]
 struct PlaygroundPublishConcurrencyLimits {
-    max_parallel_scans: usize,
-    max_parallel_writes: usize,
+    pending_data_memory_quota_bytes: usize,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -87,11 +86,10 @@ impl PlaygroundTpccPublishOptions {
         }
     }
 
-    fn with_concurrency(max_parallel_scans: usize, max_parallel_writes: usize) -> Self {
+    fn with_pending_data_memory_quota(pending_data_memory_quota_bytes: usize) -> Self {
         Self {
             publish_concurrency: Some(PlaygroundPublishConcurrencyLimits {
-                max_parallel_scans,
-                max_parallel_writes,
+                pending_data_memory_quota_bytes,
             }),
             ..Default::default()
         }
@@ -388,21 +386,11 @@ fn playground_scan_decode_profile_mode() -> PlaygroundScanDecodeProfileMode {
 }
 
 fn playground_publish_concurrency_limits() -> Option<PlaygroundPublishConcurrencyLimits> {
-    let max_parallel_scans = env::var("PACKED_TO_ICEBERG_PLAYGROUND_PUBLISH_SCAN_CONCURRENCY")
+    env::var("PACKED_TO_ICEBERG_PLAYGROUND_PUBLISH_PENDING_DATA_MEMORY_QUOTA_BYTES")
         .ok()
-        .map(|value| value.parse::<usize>().unwrap());
-    let max_parallel_writes = env::var("PACKED_TO_ICEBERG_PLAYGROUND_PUBLISH_WRITE_CONCURRENCY")
-        .ok()
-        .map(|value| value.parse::<usize>().unwrap());
-    if max_parallel_scans.is_none() && max_parallel_writes.is_none() {
-        return None;
-    }
-    Some(PlaygroundPublishConcurrencyLimits {
-        max_parallel_scans: max_parallel_scans
-            .unwrap_or(crate::iceberg_files::data::INITIAL_DATA_FILE_SCAN_CONCURRENCY),
-        max_parallel_writes: max_parallel_writes
-            .unwrap_or(crate::iceberg_files::data::INITIAL_DATA_FILE_WRITE_CONCURRENCY),
-    })
+        .map(|value| PlaygroundPublishConcurrencyLimits {
+            pending_data_memory_quota_bytes: value.parse::<usize>().unwrap(),
+        })
 }
 
 fn configure_playground_publish_max_file_rows(
@@ -430,17 +418,15 @@ fn configure_playground_publish_concurrency(
     concurrency: Option<&PlaygroundPublishConcurrencyLimits>,
 ) {
     if let Some(concurrency) = concurrency {
-        ctx.set_playground_publish_concurrency_limits(
-            concurrency.max_parallel_scans,
-            concurrency.max_parallel_writes,
+        ctx.set_playground_publish_pending_data_memory_quota(
+            concurrency.pending_data_memory_quota_bytes,
         )
         .unwrap();
         eprintln!(
-            "Playground publish_concurrency table={} scan_workers={} write_workers={} max_workers_per_stage={}",
+            "Playground publish_pending_data_memory_quota table={} pending_data_memory_quota_bytes={} max_quota_bytes={}",
             table_name,
-            concurrency.max_parallel_scans,
-            concurrency.max_parallel_writes,
-            crate::iceberg_files::data::INITIAL_DATA_FILE_PLAYGROUND_MAX_CONCURRENCY,
+            concurrency.pending_data_memory_quota_bytes,
+            crate::iceberg_files::data::INITIAL_DATA_FILE_PLAYGROUND_MAX_PENDING_DATA_MEMORY_QUOTA_BYTES,
         );
     }
 }
@@ -623,8 +609,8 @@ fn print_playground_tpcc_table_report(report: &PlaygroundTpccTableExportReport) 
     );
     if let Some(concurrency) = &report.publish_concurrency {
         eprintln!(
-            "Playground publish_concurrency_result table={} scan_workers={} write_workers={}",
-            report.table_name, concurrency.max_parallel_scans, concurrency.max_parallel_writes,
+            "Playground publish_pending_data_memory_quota_result table={} pending_data_memory_quota_bytes={}",
+            report.table_name, concurrency.pending_data_memory_quota_bytes,
         );
     }
     if let Some(max_file_rows) = report.publish_max_file_rows {
@@ -900,31 +886,20 @@ fn print_playground_tpcc_append_profile_details(report: &PlaygroundTpccCpuProfil
 #[derive(Clone, Debug)]
 struct PlaygroundTpccOverlapTableSpec {
     table_name: String,
-    max_parallel_scans: usize,
-    max_parallel_writes: usize,
+    pending_data_memory_quota_bytes: usize,
 }
 
 impl PlaygroundTpccOverlapTableSpec {
-    fn new(
-        table_name: impl Into<String>,
-        max_parallel_scans: usize,
-        max_parallel_writes: usize,
-    ) -> Self {
+    fn new(table_name: impl Into<String>, pending_data_memory_quota_bytes: usize) -> Self {
         Self {
             table_name: table_name.into(),
-            max_parallel_scans,
-            max_parallel_writes,
+            pending_data_memory_quota_bytes,
         }
     }
 
-    fn worker_slots(&self) -> usize {
-        self.max_parallel_scans + self.max_parallel_writes
-    }
-
     fn publish_options(&self) -> PlaygroundTpccPublishOptions {
-        PlaygroundTpccPublishOptions::with_concurrency(
-            self.max_parallel_scans,
-            self.max_parallel_writes,
+        PlaygroundTpccPublishOptions::with_pending_data_memory_quota(
+            self.pending_data_memory_quota_bytes,
         )
     }
 }
@@ -941,8 +916,14 @@ fn playground_tpcc_overlap_table_specs() -> Vec<PlaygroundTpccOverlapTableSpec> 
         })
         .unwrap_or_else(|| {
             vec![
-                PlaygroundTpccOverlapTableSpec::new("order_line", 6, 2),
-                PlaygroundTpccOverlapTableSpec::new("orders", 1, 1),
+                PlaygroundTpccOverlapTableSpec::new(
+                    "order_line",
+                    2 * crate::iceberg_files::data::INITIAL_DATA_FILE_PENDING_DATA_MEMORY_QUOTA_BYTES,
+                ),
+                PlaygroundTpccOverlapTableSpec::new(
+                    "orders",
+                    crate::iceberg_files::data::INITIAL_DATA_FILE_PENDING_DATA_MEMORY_QUOTA_BYTES,
+                ),
             ]
         })
 }
@@ -950,14 +931,10 @@ fn playground_tpcc_overlap_table_specs() -> Vec<PlaygroundTpccOverlapTableSpec> 
 fn parse_playground_tpcc_overlap_table_spec(spec: &str) -> PlaygroundTpccOverlapTableSpec {
     let parts = spec.trim().split(':').collect::<Vec<_>>();
     assert!(
-        parts.len() == 3,
-        "overlap table spec must be table:scan_workers:write_workers"
+        parts.len() == 2,
+        "overlap table spec must be table:pending_data_memory_quota_bytes"
     );
-    PlaygroundTpccOverlapTableSpec::new(
-        parts[0],
-        parts[1].parse::<usize>().unwrap(),
-        parts[2].parse::<usize>().unwrap(),
-    )
+    PlaygroundTpccOverlapTableSpec::new(parts[0], parts[1].parse::<usize>().unwrap())
 }
 
 fn assert_playground_tpcc_overlap_specs(specs: &[PlaygroundTpccOverlapTableSpec]) {
@@ -965,14 +942,14 @@ fn assert_playground_tpcc_overlap_specs(specs: &[PlaygroundTpccOverlapTableSpec]
         !specs.is_empty(),
         "overlap playground needs at least one table"
     );
-    let total_worker_slots = specs
+    let total_quota_bytes = specs
         .iter()
-        .map(PlaygroundTpccOverlapTableSpec::worker_slots)
+        .map(|spec| spec.pending_data_memory_quota_bytes)
         .sum::<usize>();
     assert!(
-        total_worker_slots
-            <= crate::iceberg_files::data::INITIAL_DATA_FILE_PLAYGROUND_MAX_CONCURRENCY,
-        "overlap worker slots {total_worker_slots} exceed the ten-core playground cap"
+        total_quota_bytes
+            <= crate::iceberg_files::data::INITIAL_DATA_FILE_PLAYGROUND_MAX_PENDING_DATA_MEMORY_QUOTA_BYTES,
+        "overlap pending data memory quota {total_quota_bytes} exceeds the playground cap"
     );
     let mut names = std::collections::BTreeSet::new();
     for spec in specs {
@@ -1038,9 +1015,9 @@ fn print_playground_tpcc_overlap_report(
     elapsed: Duration,
     warehouse_root: &str,
 ) {
-    let total_worker_slots = specs
+    let total_quota_bytes = specs
         .iter()
-        .map(PlaygroundTpccOverlapTableSpec::worker_slots)
+        .map(|spec| spec.pending_data_memory_quota_bytes)
         .sum::<usize>();
     let sequential_seconds = reports
         .iter()
@@ -1048,9 +1025,9 @@ fn print_playground_tpcc_overlap_report(
         .sum::<f64>();
     let slowest = reports.iter().max_by_key(|report| report.elapsed).unwrap();
     eprintln!(
-        "Playground tpcc300 overlap export: tables={} total_worker_slots={} elapsed_seconds={:.3} sequential_table_seconds={:.3} overlap_saved_seconds={:.3} slowest_table={} slowest_seconds={:.3} warehouse_root={}",
+        "Playground tpcc300 overlap export: tables={} total_pending_data_memory_quota_bytes={} elapsed_seconds={:.3} sequential_table_seconds={:.3} overlap_saved_seconds={:.3} slowest_table={} slowest_seconds={:.3} warehouse_root={}",
         reports.len(),
-        total_worker_slots,
+        total_quota_bytes,
         elapsed.as_secs_f64(),
         sequential_seconds,
         sequential_seconds - elapsed.as_secs_f64(),
@@ -1060,10 +1037,9 @@ fn print_playground_tpcc_overlap_report(
     );
     for (spec, report) in specs.iter().zip(reports) {
         eprintln!(
-            "Playground overlap_table table={} scan_workers={} write_workers={} elapsed_seconds={:.3} rows={} parquet_files={}",
+            "Playground overlap_table table={} pending_data_memory_quota_bytes={} elapsed_seconds={:.3} rows={} parquet_files={}",
             report.table_name,
-            spec.max_parallel_scans,
-            spec.max_parallel_writes,
+            spec.pending_data_memory_quota_bytes,
             report.elapsed.as_secs_f64(),
             report.row_count,
             report.parquet_files,

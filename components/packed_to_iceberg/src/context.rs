@@ -30,7 +30,7 @@ use crate::{
     PackedExportPublishReport, ResolvedExportTable, Result, ResultContext,
     export::TableRowKeyRange,
     iceberg_files::{
-        data::{INITIAL_DATA_FILE_ROW_LIMIT, InitialDataFileConcurrencyLimits},
+        data::{INITIAL_DATA_FILE_ROW_LIMIT, InitialDataFileResourceLimits},
         metadata::ObjectLocation,
     },
     snapshot_reader::{
@@ -55,7 +55,7 @@ pub struct PackedExportContext {
     last_publish_report: Option<PackedExportPublishReport>,
     publish_progress_observer: Option<Arc<PackedExportProgressObserver>>,
     initial_data_file_row_limit: usize,
-    initial_data_file_concurrency_limits: InitialDataFileConcurrencyLimits,
+    initial_data_file_resource_limits: InitialDataFileResourceLimits,
 }
 
 pub(crate) struct PackedExportIo {
@@ -332,7 +332,7 @@ impl PackedExportContext {
             last_publish_report: None,
             publish_progress_observer: None,
             initial_data_file_row_limit: INITIAL_DATA_FILE_ROW_LIMIT,
-            initial_data_file_concurrency_limits: InitialDataFileConcurrencyLimits::defaults(),
+            initial_data_file_resource_limits: InitialDataFileResourceLimits::defaults(),
         }
     }
 
@@ -382,8 +382,8 @@ impl PackedExportContext {
         self.initial_data_file_row_limit
     }
 
-    pub(crate) fn initial_data_file_concurrency_limits(&self) -> InitialDataFileConcurrencyLimits {
-        self.initial_data_file_concurrency_limits
+    pub(crate) fn initial_data_file_resource_limits(&self) -> InitialDataFileResourceLimits {
+        self.initial_data_file_resource_limits
     }
 
     #[cfg(test)]
@@ -411,16 +411,12 @@ impl PackedExportContext {
     }
 
     #[cfg(test)]
-    pub(crate) fn set_playground_publish_concurrency_limits(
+    pub(crate) fn set_playground_publish_pending_data_memory_quota(
         &mut self,
-        max_parallel_scans: usize,
-        max_parallel_writes: usize,
+        pending_data_memory_quota_bytes: usize,
     ) -> Result<()> {
-        self.initial_data_file_concurrency_limits =
-            InitialDataFileConcurrencyLimits::for_playground(
-                max_parallel_scans,
-                max_parallel_writes,
-            )?;
+        self.initial_data_file_resource_limits =
+            InitialDataFileResourceLimits::for_playground(pending_data_memory_quota_bytes)?;
         Ok(())
     }
 
@@ -459,7 +455,7 @@ impl PackedExportContext {
             last_publish_report: None,
             publish_progress_observer: None,
             initial_data_file_row_limit: INITIAL_DATA_FILE_ROW_LIMIT,
-            initial_data_file_concurrency_limits: InitialDataFileConcurrencyLimits::defaults(),
+            initial_data_file_resource_limits: InitialDataFileResourceLimits::defaults(),
         }
     }
 

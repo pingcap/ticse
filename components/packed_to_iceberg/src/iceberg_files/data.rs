@@ -13,7 +13,7 @@ use iceberg::spec::{
     Struct as IcebergSpecStruct,
 };
 use kvengine::ShardMeta;
-use tokio::sync::mpsc;
+use tokio::sync::{Semaphore, mpsc};
 
 use super::metadata::{IcebergTableLocation, ObjectLocation};
 use crate::{
@@ -70,71 +70,56 @@ fn build_iceberg_data_file_descriptor(
 pub(crate) const INITIAL_DATA_FILE_ROW_LIMIT: usize = 500_000;
 const INITIAL_DATA_FILE_DECODE_BATCH_ROWS: usize = 8192;
 
-/// Maximum number of row chunks allowed to encode and write concurrently while
-/// the foreground publisher keeps scanning the next chunks.
-pub(crate) const INITIAL_DATA_FILE_WRITE_CONCURRENCY: usize = 3;
-
-/// Maximum number of shard/range scan workers allowed to decode rows ahead of
-/// the existing bounded data-file write queue.
+/// Default in-memory budget for pending columnar data during streamed data-file
+/// publishing.
 ///
-/// Three workers cover the current TPCC300 `order_line` shard fan-out under the
-/// four-core playground budget while preserving a bounded queue between scan
-/// and Parquet/object writing.
-pub(crate) const INITIAL_DATA_FILE_SCAN_CONCURRENCY: usize = 3;
+/// The publisher may scan shards faster than it can Parquet-encode and write
+/// data files. This quota bounds the in-flight columnar data (scan batches) by
+/// pausing further scanning until writes complete.
+pub(crate) const INITIAL_DATA_FILE_PENDING_DATA_MEMORY_QUOTA_BYTES: usize = 1024 * 1024 * 1024;
 
-/// Upper bound for test-only publish worker knobs under the ten-core
+/// Upper bound for test-only publish memory quotas under the ten-core
 /// playground budget.
 #[cfg(test)]
-pub(crate) const INITIAL_DATA_FILE_PLAYGROUND_MAX_CONCURRENCY: usize = 10;
+pub(crate) const INITIAL_DATA_FILE_PLAYGROUND_MAX_PENDING_DATA_MEMORY_QUOTA_BYTES: usize =
+    8 * INITIAL_DATA_FILE_PENDING_DATA_MEMORY_QUOTA_BYTES;
 
-/// Bounded worker counts for the packed-snapshot streamed publish pipeline.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct InitialDataFileConcurrencyLimits {
-    pub(crate) max_parallel_scans: usize,
-    pub(crate) max_parallel_writes: usize,
+pub(crate) struct InitialDataFileResourceLimits {
+    pub(crate) pending_data_memory_quota_bytes: usize,
 }
 
-impl InitialDataFileConcurrencyLimits {
+impl InitialDataFileResourceLimits {
     pub(crate) const fn defaults() -> Self {
         Self {
-            max_parallel_scans: INITIAL_DATA_FILE_SCAN_CONCURRENCY,
-            max_parallel_writes: INITIAL_DATA_FILE_WRITE_CONCURRENCY,
+            pending_data_memory_quota_bytes: INITIAL_DATA_FILE_PENDING_DATA_MEMORY_QUOTA_BYTES,
         }
     }
 
     #[cfg(test)]
-    pub(crate) fn for_playground(
-        max_parallel_scans: usize,
-        max_parallel_writes: usize,
-    ) -> Result<Self> {
-        validate_playground_initial_data_file_concurrency("scan", max_parallel_scans)?;
-        validate_playground_initial_data_file_concurrency("write", max_parallel_writes)?;
+    pub(crate) fn for_playground(pending_data_memory_quota_bytes: usize) -> Result<Self> {
+        if pending_data_memory_quota_bytes == 0 {
+            return Err(ErrorKind::RawMessage(
+                "playground publish pending data memory quota must be positive".to_string(),
+            )
+            .into());
+        }
+        if pending_data_memory_quota_bytes
+            > INITIAL_DATA_FILE_PLAYGROUND_MAX_PENDING_DATA_MEMORY_QUOTA_BYTES
+        {
+            return Err(ErrorKind::RawMessage(
+                format_args!(
+                    "playground publish pending data memory quota {pending_data_memory_quota_bytes} exceeds bounded cap {}",
+                    INITIAL_DATA_FILE_PLAYGROUND_MAX_PENDING_DATA_MEMORY_QUOTA_BYTES
+                )
+                .to_string(),
+            )
+            .into());
+        }
         Ok(Self {
-            max_parallel_scans,
-            max_parallel_writes,
+            pending_data_memory_quota_bytes,
         })
     }
-}
-
-#[cfg(test)]
-fn validate_playground_initial_data_file_concurrency(kind: &str, value: usize) -> Result<()> {
-    if value == 0 {
-        return Err(ErrorKind::RawMessage(
-            format_args!("playground publish {kind} concurrency must be positive").to_string(),
-        )
-        .into());
-    }
-    if value > INITIAL_DATA_FILE_PLAYGROUND_MAX_CONCURRENCY {
-        return Err(ErrorKind::RawMessage(
-            format_args!(
-                "playground publish {kind} concurrency {value} exceeds bounded cap {}",
-                INITIAL_DATA_FILE_PLAYGROUND_MAX_CONCURRENCY
-            )
-            .to_string(),
-        )
-        .into());
-    }
-    Ok(())
 }
 
 /// Timing facts captured during one packed-snapshot table publish.
@@ -200,6 +185,7 @@ struct InitialShardScanTask {
 struct InitialScannedShardBatch {
     shard_idx: usize,
     scanned: ScannedInitialDataBatch,
+    _pending_data_memory: InitialDataFilePendingDataMemoryGuard,
 }
 
 /// Stateful row-chunk builder for one shard-aligned snapshot pass.
@@ -216,6 +202,10 @@ struct InitialShardScanStream {
     row_count: usize,
     row_limit: usize,
     chunk_started: Instant,
+
+    pending_data_quota: InitialDataFilePendingDataMemoryQuota,
+    chunk_reserved_bytes: usize,
+    pending_data_memory: Option<InitialDataFilePendingDataMemoryGuard>,
 }
 
 impl InitialShardScanStream {
@@ -225,6 +215,8 @@ impl InitialShardScanStream {
         shard_idx: usize,
         sender: mpsc::Sender<Result<InitialScannedShardBatch>>,
         row_limit: usize,
+        pending_data_quota: InitialDataFilePendingDataMemoryQuota,
+        chunk_reserved_bytes: usize,
     ) -> Result<Self> {
         assert!(row_limit > 0, "row chunk limit must be positive");
         let row_schema = ExportRowSchema::new(&table.table_info)?;
@@ -239,7 +231,21 @@ impl InitialShardScanStream {
             row_count: 0,
             row_limit,
             chunk_started: Instant::now(),
+            pending_data_quota,
+            chunk_reserved_bytes,
+            pending_data_memory: None,
         })
+    }
+
+    async fn reserve_next_chunk(&mut self) {
+        if self.pending_data_memory.is_some() {
+            return;
+        }
+        let guard = self
+            .pending_data_quota
+            .reserve(self.chunk_reserved_bytes)
+            .await;
+        self.pending_data_memory = Some(guard);
     }
 
     async fn scan_range(
@@ -277,6 +283,10 @@ impl InitialShardScanStream {
             new_initial_data_file_columns(&self.row_schema, self.row_limit),
         );
         self.row_count = 0;
+        let pending_data_memory = self
+            .pending_data_memory
+            .take()
+            .expect("scan stream must reserve pending data memory before flushing");
         let scanned = build_scanned_initial_data_batch_from_columns(
             self.table.as_ref(),
             self.schema_batch.as_ref(),
@@ -289,6 +299,7 @@ impl InitialShardScanStream {
             Ok(InitialScannedShardBatch {
                 shard_idx: self.shard_idx,
                 scanned,
+                _pending_data_memory: pending_data_memory,
             }),
         )
         .await;
@@ -314,6 +325,9 @@ impl DecodedColumnBatchVisitor for InitialShardScanBatchVisitor<'_> {
     }
 
     async fn visit_decoded_column_batch(&mut self, batch: ExportColumns) -> Result<bool> {
+        if self.stream.row_count == 0 {
+            self.stream.reserve_next_chunk().await;
+        }
         let decoded_rows = self.stream.columns.append_decoded_batch(batch)?;
         self.stream.row_count += decoded_rows;
         if self.stream.row_count < self.stream.row_limit {
@@ -429,8 +443,16 @@ fn build_scanned_initial_data_batch_from_columns(
 pub(super) struct InitialDataFilePipelineConfig {
     pub(super) row_limit: usize,
     pub(super) read_ts: txn_types::TimeStamp,
-    pub(super) max_parallel_scans: usize,
-    pub(super) max_parallel_writes: usize,
+    pub(super) pending_data_memory_quota_bytes: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct InitialDataFilePipelineRuntimeState {
+    pub(super) pending_data_memory_quota_bytes: usize,
+    pub(super) pending_data_memory_used_bytes: usize,
+    pub(super) scan_tasks_remaining: usize,
+    pub(super) scan_tasks_in_flight: usize,
+    pub(super) write_tasks_in_flight: usize,
 }
 
 pub(super) enum InitialDataFilePipelineEvent {
@@ -438,51 +460,109 @@ pub(super) enum InitialDataFilePipelineEvent {
     ScanTaskFinished,
 }
 
-pub(super) type InitialDataFilePipelineHook =
-    dyn Fn(InitialDataFilePipelineEvent) + Send + Sync + 'static;
+pub(super) type InitialDataFilePipelineHook = dyn Fn(&InitialDataFilePipelineRuntimeState, InitialDataFilePipelineEvent)
+    + Send
+    + Sync
+    + 'static;
+
+#[derive(Clone)]
+struct InitialDataFilePendingDataMemoryQuota {
+    semaphore: Arc<Semaphore>,
+    quota_bytes: usize,
+}
+
+#[derive(Debug)]
+struct InitialDataFilePendingDataMemoryGuard {
+    _permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl InitialDataFilePendingDataMemoryQuota {
+    const GRANULARITY_BYTES: usize = 64 * 1024;
+
+    fn new(quota_bytes: usize) -> Self {
+        let permits = Self::bytes_to_permits(quota_bytes);
+        Self {
+            semaphore: Arc::new(Semaphore::new(permits as usize)),
+            quota_bytes,
+        }
+    }
+
+    async fn reserve(&self, bytes: usize) -> InitialDataFilePendingDataMemoryGuard {
+        let permits = Self::bytes_to_permits(bytes);
+        let permit = self
+            .semaphore
+            .clone()
+            .acquire_many_owned(permits)
+            .await
+            .expect("pending data memory semaphore must not be closed");
+        InitialDataFilePendingDataMemoryGuard { _permit: permit }
+    }
+
+    fn quota_bytes(&self) -> usize {
+        self.quota_bytes
+    }
+
+    fn used_bytes(&self) -> usize {
+        self.quota_bytes
+            .saturating_sub(self.semaphore.available_permits() * Self::GRANULARITY_BYTES)
+    }
+
+    fn bytes_to_permits(bytes: usize) -> u32 {
+        let permits = bytes.saturating_add(Self::GRANULARITY_BYTES.saturating_sub(1))
+            / Self::GRANULARITY_BYTES;
+        u32::try_from(permits.max(1)).unwrap_or(u32::MAX)
+    }
+}
 
 pub(super) struct InitialDataFilePipeline {
-    io: Arc<PackedExportIo>,
     config: InitialDataFilePipelineConfig,
     hook: Option<Arc<InitialDataFilePipelineHook>>,
-    table: Option<Arc<ResolvedExportTable>>,
-    table_root: Option<IcebergTableLocation>,
-    schema_batch: Option<Arc<IcebergColumnBatch>>,
+
+    table_root: IcebergTableLocation,
+    /// The canonical empty batch used to validate shard scan batches and to
+    /// write an empty Parquet file when a table has zero rows.
+    ///
+    /// Shard scan batches carry real row data. This batch carries only schema
+    /// (fresh field ids) and is never expected to contain decoded values.
+    canonical_schema_batch: Arc<IcebergColumnBatch>,
+
     scan: InitialDataFileScanStage,
     write: InitialDataFileWriteStage,
+    pending_data_quota: InitialDataFilePendingDataMemoryQuota,
 }
 
 impl InitialDataFilePipeline {
-    pub(super) fn new(io: Arc<PackedExportIo>, config: InitialDataFilePipelineConfig) -> Self {
-        Self {
+    pub(super) fn new(
+        io: Arc<PackedExportIo>,
+        config: InitialDataFilePipelineConfig,
+        table: Arc<ResolvedExportTable>,
+        table_root: IcebergTableLocation,
+        canonical_schema_batch: Arc<IcebergColumnBatch>,
+    ) -> Self {
+        let pending_data_quota =
+            InitialDataFilePendingDataMemoryQuota::new(config.pending_data_memory_quota_bytes);
+        let write = InitialDataFileWriteStage::new(io.clone(), table_root.clone());
+        let scan = InitialDataFileScanStage::new(
             io,
+            config.read_ts,
+            config.row_limit,
+            table.clone(),
+            canonical_schema_batch.clone(),
+            pending_data_quota.clone(),
+        );
+        Self {
             config,
             hook: None,
-            table: None,
-            table_root: None,
-            schema_batch: None,
-            scan: InitialDataFileScanStage::new(),
-            write: InitialDataFileWriteStage::new(),
+            table_root,
+            canonical_schema_batch,
+            scan,
+            write,
+            pending_data_quota,
         }
     }
 
     pub(super) fn with_hook(mut self, hook: Option<Arc<InitialDataFilePipelineHook>>) -> Self {
         self.hook = hook;
-        self
-    }
-
-    pub(super) fn with_table(mut self, table: Arc<ResolvedExportTable>) -> Self {
-        self.table = Some(table);
-        self
-    }
-
-    pub(super) fn with_table_root(mut self, table_root: IcebergTableLocation) -> Self {
-        self.table_root = Some(table_root);
-        self
-    }
-
-    pub(super) fn with_schema_batch(mut self, schema_batch: Arc<IcebergColumnBatch>) -> Self {
-        self.schema_batch = Some(schema_batch);
         self
     }
 
@@ -509,71 +589,61 @@ impl InitialDataFilePipeline {
     }
 
     pub(super) async fn run(mut self) -> Result<InitialDataFileDescriptors> {
-        let table = self.table.take().ok_or_else(|| {
-            crate::Error::from(ErrorKind::RawMessage(
-                "initial shard data file writer requires a table".to_string(),
-            ))
-        })?;
-        let table_root = self.table_root.take().ok_or_else(|| {
-            crate::Error::from(ErrorKind::RawMessage(
-                "initial shard data file writer requires a table root".to_string(),
-            ))
-        })?;
-        let schema_batch = self.schema_batch.take().ok_or_else(|| {
-            crate::Error::from(ErrorKind::RawMessage(
-                "initial shard data file writer requires a schema batch".to_string(),
-            ))
-        })?;
-
+        assert!(self.config.row_limit > 0, "row limit must be positive");
         assert!(
-            self.config.max_parallel_scans > 0,
-            "parallel scan limit must be positive"
-        );
-        assert!(
-            self.config.max_parallel_writes > 0,
-            "parallel write limit must be positive"
+            self.config.pending_data_memory_quota_bytes > 0,
+            "pending data memory quota must be positive"
         );
 
-        self.scan.spawn_initial_tasks(
-            self.config.max_parallel_scans,
-            self.io.clone(),
-            self.config.read_ts,
-            self.config.row_limit,
-            table.clone(),
-            schema_batch.clone(),
-        )?;
+        let scan_parallelism = self.scan_parallelism();
+        self.scan.spawn_initial_tasks(scan_parallelism)?;
 
         while self.has_pending_work() {
-            self.write.flush_buffered_scans(
-                self.config.max_parallel_writes,
-                self.io.clone(),
-                self.hook.clone(),
-                &table_root,
-            );
-
             if self.scan.is_idle() {
                 self.scan.close_receiver();
             }
 
             if let Some(event) = self.next_event().await? {
-                self.handle_event(event, &table_root, &table, &schema_batch)
-                    .await?;
+                self.handle_event(event).await?;
             }
         }
 
         let mut published = initial_data_file_descriptors_from_results(self.write.take_results());
         if published.descriptors.is_empty() {
-            let data_location = table_root.initial_data_location_for_batch(0, 1);
+            let data_location = self.table_root.initial_data_location_for_batch(0, 1);
             published.descriptors.push(
                 write_initial_empty_data_file(
-                    self.io.clone(),
+                    self.write.io.clone(),
                     data_location,
-                    schema_batch.as_ref(),
+                    self.canonical_schema_batch.as_ref(),
                 )
                 .await?,
             );
         }
         Ok(published)
+    }
+
+    fn scan_parallelism(&self) -> usize {
+        let chunk_bytes = self.scan.chunk_reserved_bytes;
+        if chunk_bytes == 0 {
+            return 1;
+        }
+        let parallelism = self
+            .config
+            .pending_data_memory_quota_bytes
+            .saturating_div(chunk_bytes)
+            .max(1);
+        parallelism.min(self.scan.tasks.len().max(1))
+    }
+
+    fn runtime_state(&self) -> InitialDataFilePipelineRuntimeState {
+        InitialDataFilePipelineRuntimeState {
+            pending_data_memory_quota_bytes: self.pending_data_quota.quota_bytes(),
+            pending_data_memory_used_bytes: self.pending_data_quota.used_bytes(),
+            scan_tasks_remaining: self.scan.tasks.len(),
+            scan_tasks_in_flight: self.scan.join_set.len(),
+            write_tasks_in_flight: self.write.join_set.len(),
+        }
     }
 
     fn has_pending_work(&self) -> bool {
@@ -612,43 +682,31 @@ impl InitialDataFilePipeline {
         }
     }
 
-    async fn handle_event(
-        &mut self,
-        event: InitialDataFilePipelineRuntimeEvent,
-        table_root: &IcebergTableLocation,
-        table: &Arc<ResolvedExportTable>,
-        schema_batch: &Arc<IcebergColumnBatch>,
-    ) -> Result<()> {
+    async fn handle_event(&mut self, event: InitialDataFilePipelineRuntimeEvent) -> Result<()> {
         match event {
             InitialDataFilePipelineRuntimeEvent::ScannedBatch(scanned) => {
-                self.write.push_scanned_batch(
-                    self.config.max_parallel_writes,
-                    self.io.clone(),
-                    self.hook.clone(),
-                    table_root,
-                    scanned,
-                );
+                self.write.spawn_write_task(scanned);
                 Ok(())
             }
             InitialDataFilePipelineRuntimeEvent::ScanTaskFinished => {
                 if let Some(hook) = &self.hook {
-                    hook(InitialDataFilePipelineEvent::ScanTaskFinished);
+                    let state = self.runtime_state();
+                    hook(&state, InitialDataFilePipelineEvent::ScanTaskFinished);
                 }
 
-                if self.scan.join_set.len() < self.config.max_parallel_scans {
-                    self.scan.spawn_next_task(
-                        self.io.clone(),
-                        self.config.read_ts,
-                        self.config.row_limit,
-                        table.clone(),
-                        schema_batch.clone(),
-                    )?;
-                }
-
+                self.scan.spawn_tasks_until_full()?;
                 Ok(())
             }
             InitialDataFilePipelineRuntimeEvent::WriteDone(write_result) => {
+                let timing = write_result.timing.clone();
                 self.write.record_result(write_result);
+                if let Some(hook) = &self.hook {
+                    let state = self.runtime_state();
+                    hook(
+                        &state,
+                        InitialDataFilePipelineEvent::DataFileWritten(timing),
+                    );
+                }
                 Ok(())
             }
         }
@@ -656,6 +714,16 @@ impl InitialDataFilePipeline {
 }
 
 struct InitialDataFileScanStage {
+    io: Arc<PackedExportIo>,
+    read_ts: txn_types::TimeStamp,
+    row_limit: usize,
+    table: Arc<ResolvedExportTable>,
+    canonical_schema_batch: Arc<IcebergColumnBatch>,
+    pending_data_quota: InitialDataFilePendingDataMemoryQuota,
+
+    chunk_reserved_bytes: usize,
+    max_in_flight_tasks: usize,
+
     tasks: std::collections::VecDeque<InitialShardScanTask>,
     sender: mpsc::Sender<Result<InitialScannedShardBatch>>,
     receiver: mpsc::Receiver<Result<InitialScannedShardBatch>>,
@@ -664,9 +732,29 @@ struct InitialDataFileScanStage {
 }
 
 impl InitialDataFileScanStage {
-    fn new() -> Self {
+    fn new(
+        io: Arc<PackedExportIo>,
+        read_ts: txn_types::TimeStamp,
+        row_limit: usize,
+        table: Arc<ResolvedExportTable>,
+        canonical_schema_batch: Arc<IcebergColumnBatch>,
+        pending_data_quota: InitialDataFilePendingDataMemoryQuota,
+    ) -> Self {
         let (sender, receiver) = mpsc::channel(1);
+        let bytes_per_cell = std::mem::size_of::<tidb_query_datatype::codec::Datum>();
+        let chunk_reserved_bytes = row_limit
+            .saturating_mul(canonical_schema_batch.columns.len())
+            .saturating_mul(bytes_per_cell)
+            .max(1);
         Self {
+            io,
+            read_ts,
+            row_limit,
+            table,
+            canonical_schema_batch,
+            pending_data_quota,
+            chunk_reserved_bytes,
+            max_in_flight_tasks: 0,
             tasks: std::collections::VecDeque::new(),
             sender,
             receiver,
@@ -691,48 +779,48 @@ impl InitialDataFileScanStage {
         self.receiver.close();
     }
 
-    fn spawn_initial_tasks(
-        &mut self,
-        max_parallel_scans: usize,
-        io: Arc<PackedExportIo>,
-        read_ts: txn_types::TimeStamp,
-        row_limit: usize,
-        table: Arc<ResolvedExportTable>,
-        schema_batch: Arc<IcebergColumnBatch>,
-    ) -> Result<()> {
-        for _ in 0..max_parallel_scans {
-            self.spawn_next_task(
-                io.clone(),
-                read_ts,
-                row_limit,
-                table.clone(),
-                schema_batch.clone(),
-            )?;
+    fn spawn_initial_tasks(&mut self, max_in_flight_tasks: usize) -> Result<()> {
+        self.max_in_flight_tasks = max_in_flight_tasks;
+        self.spawn_tasks_until_full()
+    }
+
+    fn spawn_tasks_until_full(&mut self) -> Result<()> {
+        while self.join_set.len() < self.max_in_flight_tasks {
+            if self.tasks.is_empty() {
+                return Ok(());
+            }
+            self.spawn_next_task()?;
         }
         Ok(())
     }
 
-    fn spawn_next_task(
-        &mut self,
-        io: Arc<PackedExportIo>,
-        read_ts: txn_types::TimeStamp,
-        row_limit: usize,
-        table: Arc<ResolvedExportTable>,
-        schema_batch: Arc<IcebergColumnBatch>,
-    ) -> Result<()> {
+    fn spawn_next_task(&mut self) -> Result<()> {
         let Some(task) = self.tasks.pop_front() else {
             return Ok(());
         };
+
         let sender = self.sender.clone();
+        let io = self.io.clone();
+        let read_ts = self.read_ts;
+        let row_limit = self.row_limit;
+        let table = self.table.clone();
+        let canonical_schema_batch = self.canonical_schema_batch.clone();
+        let pending_data_quota = self.pending_data_quota.clone();
+        let chunk_reserved_bytes = self.chunk_reserved_bytes;
+
         self.join_set.spawn(async move {
             let shard_idx = task.shard_idx;
-            let stream = InitialShardScanStream::new(
+            let mut stream = InitialShardScanStream::new(
                 table,
-                schema_batch,
+                canonical_schema_batch,
                 shard_idx,
                 sender.clone(),
                 row_limit,
+                pending_data_quota,
+                chunk_reserved_bytes,
             )?;
+            stream.reserve_next_chunk().await;
+
             let InitialShardScanTask { meta, range, .. } = task;
             let scan_result = async {
                 let snapshot_range = io.open_shard_snapshot_range(meta, &range).await?;
@@ -749,54 +837,50 @@ impl InitialDataFileScanStage {
 }
 
 struct InitialDataFileWriteStage {
+    io: Arc<PackedExportIo>,
+    table_root: IcebergTableLocation,
     join_set: tokio::task::JoinSet<Result<InitialDataFilePartResult>>,
     results: Vec<InitialDataFilePartResult>,
     part_idx: usize,
-    buffered_scans: std::collections::VecDeque<InitialScannedShardBatch>,
 }
 
 impl InitialDataFileWriteStage {
-    fn new() -> Self {
+    fn new(io: Arc<PackedExportIo>, table_root: IcebergTableLocation) -> Self {
         Self {
+            io,
+            table_root,
             join_set: tokio::task::JoinSet::new(),
             results: Vec::new(),
             part_idx: 0,
-            buffered_scans: std::collections::VecDeque::new(),
         }
     }
 
     fn has_pending_work(&self) -> bool {
-        !self.join_set.is_empty() || !self.buffered_scans.is_empty()
+        !self.join_set.is_empty()
     }
 
-    fn flush_buffered_scans(
-        &mut self,
-        max_parallel_writes: usize,
-        io: Arc<PackedExportIo>,
-        hook: Option<Arc<InitialDataFilePipelineHook>>,
-        table_root: &IcebergTableLocation,
-    ) {
-        while self.join_set.len() < max_parallel_writes {
-            let Some(scanned) = self.buffered_scans.pop_front() else {
-                return;
-            };
-            self.spawn_write_task(io.clone(), hook.clone(), table_root, scanned);
-        }
-    }
-
-    fn push_scanned_batch(
-        &mut self,
-        max_parallel_writes: usize,
-        io: Arc<PackedExportIo>,
-        hook: Option<Arc<InitialDataFilePipelineHook>>,
-        table_root: &IcebergTableLocation,
-        scanned: InitialScannedShardBatch,
-    ) {
-        if self.join_set.len() >= max_parallel_writes {
-            self.buffered_scans.push_back(scanned);
-        } else {
-            self.spawn_write_task(io, hook, table_root, scanned);
-        }
+    fn spawn_write_task(&mut self, scanned: InitialScannedShardBatch) {
+        let data_location = self
+            .table_root
+            .initial_data_location_for_part(self.part_idx);
+        let part_idx_for_task = self.part_idx;
+        self.part_idx += 1;
+        let io = self.io.clone();
+        self.join_set.spawn(async move {
+            let InitialScannedShardBatch {
+                shard_idx,
+                scanned,
+                _pending_data_memory,
+            } = scanned;
+            write_initial_data_file_part_task(
+                io,
+                data_location,
+                part_idx_for_task,
+                shard_idx,
+                scanned,
+            )
+            .await
+        });
     }
 
     fn record_result(&mut self, result: InitialDataFilePartResult) {
@@ -805,34 +889,6 @@ impl InitialDataFileWriteStage {
 
     fn take_results(&mut self) -> Vec<InitialDataFilePartResult> {
         std::mem::take(&mut self.results)
-    }
-
-    fn spawn_write_task(
-        &mut self,
-        io: Arc<PackedExportIo>,
-        hook: Option<Arc<InitialDataFilePipelineHook>>,
-        table_root: &IcebergTableLocation,
-        scanned: InitialScannedShardBatch,
-    ) {
-        let data_location = table_root.initial_data_location_for_part(self.part_idx);
-        let part_idx_for_task = self.part_idx;
-        self.part_idx += 1;
-        self.join_set.spawn(async move {
-            let result = write_initial_data_file_part_task(
-                io,
-                data_location,
-                part_idx_for_task,
-                scanned.shard_idx,
-                scanned.scanned,
-            )
-            .await?;
-            if let Some(hook) = hook {
-                hook(InitialDataFilePipelineEvent::DataFileWritten(
-                    result.timing.clone(),
-                ));
-            }
-            Ok(result)
-        });
     }
 }
 

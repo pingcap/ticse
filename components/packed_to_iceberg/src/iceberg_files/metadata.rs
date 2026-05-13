@@ -29,7 +29,7 @@ use uuid::Uuid;
 
 use super::data::{
     InitialDataFileDescriptors, InitialDataFilePipeline, InitialDataFilePipelineConfig,
-    InitialDataFilePipelineEvent, InitialDataFilePipelineHook,
+    InitialDataFilePipelineEvent, InitialDataFilePipelineHook, InitialDataFilePipelineRuntimeState,
 };
 use crate::{
     ErrorKind, IcebergColumnBatch, ResolvedExportTable, Result, ResultContext,
@@ -372,9 +372,10 @@ impl PackedExportContext {
             .into_fresh_field_ids()?;
         let table_location = self.object_location(&table_object_key)?;
         let table_root = IcebergTableLocation::new(table_location.clone());
-        let concurrency = self.initial_data_file_concurrency_limits();
+        let limits = self.initial_data_file_resource_limits();
         let hook = self.publish_progress_observer().map(|observer| {
-            Arc::new(move |event: InitialDataFilePipelineEvent| {
+            Arc::new(move |state: &InitialDataFilePipelineRuntimeState, event| {
+                let _ = state;
                 if let InitialDataFilePipelineEvent::DataFileWritten(timing) = event {
                     observer(&timing);
                 }
@@ -386,14 +387,13 @@ impl PackedExportContext {
             InitialDataFilePipelineConfig {
                 row_limit: self.initial_data_file_row_limit(),
                 read_ts: self.read_ts(),
-                max_parallel_scans: concurrency.max_parallel_scans,
-                max_parallel_writes: concurrency.max_parallel_writes,
+                pending_data_memory_quota_bytes: limits.pending_data_memory_quota_bytes,
             },
+            Arc::new(table.clone()),
+            table_root.clone(),
+            Arc::new(schema_batch.clone()),
         )
         .with_hook(hook)
-        .with_table(Arc::new(table.clone()))
-        .with_table_root(table_root.clone())
-        .with_schema_batch(Arc::new(schema_batch.clone()))
         .with_shard_scan_tasks(self.shard_metas(), &range);
         let InitialDataFileDescriptors {
             descriptors,
