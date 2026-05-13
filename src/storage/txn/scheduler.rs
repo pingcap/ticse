@@ -659,7 +659,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         let sched_pending_write_threshold = config.scheduler_pending_write_threshold.0 as usize;
         let sched_pending_write_threshold_per_keyspace =
             per_keyspace_pending_write_threshold(sched_pending_write_threshold);
-        let (bath_resolve_worker, async_resolve_lock_task_tx) = BatchAsyncResolveWorker::new();
+        let (batch_resolve_worker, async_resolve_lock_task_tx) = BatchAsyncResolveWorker::new();
         let inner = Arc::new(SchedulerInner {
             task_slots,
             latches: GlobalLatches::new(config.scheduler_concurrency),
@@ -697,7 +697,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             inner,
             _engine: PhantomData,
         };
-        scheduler.spawn_async_batch_resolve_loop(bath_resolve_worker);
+        scheduler.spawn_async_batch_resolve_loop(batch_resolve_worker);
         scheduler
     }
 
@@ -1180,11 +1180,29 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             "cid" => cid, "tag" => ?tag, "result" => ?pr
         );
         let tctx = self.inner.dequeue_task_context(cid);
-        if let ProcessResult::NextCommand { cmd } = pr {
-            SCHED_STAGE_COUNTER_VEC.get(tag).next_cmd.inc();
-            self.schedule_command(None, cmd, tctx.cb.unwrap(), None);
-        } else {
-            tctx.cb.unwrap().execute(pr);
+        match pr {
+            ProcessResult::NextCommand { cmd } => {
+                SCHED_STAGE_COUNTER_VEC.get(tag).next_cmd.inc();
+                self.schedule_command(None, cmd, tctx.cb.unwrap(), None);
+            }
+            ProcessResult::AsyncResolveLockTask { task } => {
+                let pr = match self.inner.async_resolve_lock_task_tx.try_send(task) {
+                    Ok(()) => ProcessResult::Res,
+                    Err(err) => {
+                        warn!(
+                            "failed to dispatch async resolve lock task";
+                            "error" => ?err,
+                        );
+                        ProcessResult::Failed {
+                            err: StorageError::from(StorageErrorInner::SchedTooBusy),
+                        }
+                    }
+                };
+                tctx.cb.unwrap().execute(pr);
+            }
+            pr => {
+                tctx.cb.unwrap().execute(pr);
+            }
         }
 
         self.release_latches(tctx.lock, cid, None);
@@ -2405,28 +2423,31 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
 
     fn spawn_async_batch_resolve_loop(&self, worker: BatchAsyncResolveWorker) {
         let inner = Arc::downgrade(&self.inner);
-        self.inner.spawn_background(async move {
-            worker
-                .loop_with_scheduler(move |batch, cb| {
-                    let Some(inner) = inner.upgrade() else {
-                        cb(Err(StorageErrorInner::Closed.into()));
-                        return;
-                    };
-                    let scheduler = Scheduler::<E, L> {
-                        inner,
-                        _engine: PhantomData,
-                    };
-                    scheduler.schedule_command(
-                        None,
-                        batch.into_command().into(),
-                        SchedulerTaskCallback::NormalRequestCallback(StorageCallback::Boolean(
-                            Box::new(move |result| cb(result)),
-                        )),
-                        None,
-                    );
-                })
-                .await;
-        });
+        self.inner
+            .spawn_background(tikv_util::init_task_local(async move {
+                worker
+                    .loop_with_scheduler(move |batch, cb| {
+                        let Some(inner) = inner.upgrade() else {
+                            cb(Err(StorageErrorInner::Closed.into()));
+                            return;
+                        };
+                        let scheduler = Scheduler::<E, L> {
+                            inner,
+                            _engine: PhantomData,
+                        };
+                        let cmd: Command = batch.into_command().into();
+                        cmd.incr_cmd_metric();
+                        scheduler.schedule_command(
+                            None,
+                            cmd,
+                            SchedulerTaskCallback::NormalRequestCallback(StorageCallback::Boolean(
+                                Box::new(move |result| cb(result)),
+                            )),
+                            None,
+                        );
+                    })
+                    .await;
+            }));
     }
 
     #[cfg(test)]
@@ -2568,7 +2589,8 @@ mod tests {
         let mut temp_map = HashMap::default();
         temp_map.insert(10.into(), 20.into());
         let readonly_cmds: Vec<Command> = vec![
-            commands::ResolveLockReadPhase::new(temp_map.clone(), None, Context::default()).into(),
+            commands::ResolveLockReadPhase::new(temp_map.clone(), None, false, Context::default())
+                .into(),
             commands::MvccByKey::new(Key::from_raw(b"k"), Context::default()).into(),
             commands::MvccByStartTs::new(25.into(), Context::default()).into(),
         ];
@@ -2643,6 +2665,7 @@ mod tests {
                     ),
                 )],
                 Default::default(),
+                false,
                 Context::default(),
             )
             .into(),

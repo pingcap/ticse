@@ -4389,7 +4389,12 @@ mod tests {
                 );
                 storage
                     .sched_txn_command(
-                        commands::ResolveLockReadPhase::new(txn_status, None, Context::default()),
+                        commands::ResolveLockReadPhase::new(
+                            txn_status,
+                            None,
+                            false,
+                            Context::default(),
+                        ),
                         expect_ok_callback(tx.clone(), 0),
                     )
                     .unwrap();
@@ -6354,7 +6359,7 @@ mod tests {
         let h_committed = lock_blocked(&committed_keys, 76, 75, 76);
         storage
             .sched_txn_command(
-                commands::ResolveLockReadPhase::new(txn_status, None, Context::default()),
+                commands::ResolveLockReadPhase::new(txn_status, None, false, Context::default()),
                 expect_ok_callback(tx.clone(), 0),
             )
             .unwrap();
@@ -7178,6 +7183,7 @@ mod tests {
                         ),
                     ],
                     Default::default(),
+                    false,
                     Context::default(),
                 ),
                 expect_ok_callback(tx.clone(), 0),
@@ -7220,6 +7226,7 @@ mod tests {
                         ),
                     ],
                     Default::default(),
+                    false,
                     Context::default(),
                 ),
                 expect_ok_callback(tx.clone(), 0),
@@ -7264,6 +7271,7 @@ mod tests {
                         ),
                     ],
                     Default::default(),
+                    false,
                     Context::default(),
                 ),
                 expect_fail_callback(tx, 6, |e| match e {
@@ -8104,6 +8112,7 @@ mod tests {
                         .into_iter()
                         .collect(),
                     None,
+                    false,
                     Context::default(),
                 ),
                 expect_ok_callback(tx.clone(), 0),

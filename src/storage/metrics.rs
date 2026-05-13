@@ -10,7 +10,7 @@ use lazy_static::lazy_static;
 use pd_client::BucketMeta;
 use prometheus::*;
 use prometheus_static_metric::*;
-use raftstore::store::{ReadStats, util::build_key_range};
+use raftstore::store::{util::build_key_range, ReadStats};
 
 use crate::{
     server::metrics::{GcKeysCF as ServerGcKeysCF, GcKeysDetail as ServerGcKeysDetail},
@@ -174,6 +174,7 @@ make_auto_flush_static_metric! {
         check_secondary_locks,
         scan_lock,
         resolve_lock,
+        background_resolve_lock,
         resolve_lock_lite,
         delete_range,
         pause,

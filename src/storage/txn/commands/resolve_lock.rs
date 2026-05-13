@@ -53,12 +53,19 @@ command! {
             key_locks: Vec<(Key, Lock)>,
             // Used by file based transaction.
             txn_file_status: HashMap<TimeStamp, TimeStamp>,
+            is_background: bool,
         }
 }
 
 impl CommandExt for ResolveLock {
     ctx!();
-    tag!(resolve_lock);
+    tag!({
+        if self.is_background {
+            CommandKind::background_resolve_lock
+        } else {
+            CommandKind::resolve_lock
+        }
+    });
     request_type!(KvResolveLock);
     property!(is_sys_cmd);
 
@@ -84,6 +91,7 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for ResolveLock {
         snapshot: S,
         context: WriteContext<'_, L>,
     ) -> Result<WriteResult> {
+        let is_background = self.is_background;
         let (ctx, txn_status, key_locks) = (self.ctx, self.txn_status, self.key_locks);
 
         let mut txn = MvccTxn::new(TimeStamp::zero(), context.concurrency_manager);
@@ -176,6 +184,7 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for ResolveLock {
                 deadline: self.deadline,
                 txn_status,
                 scan_key,
+                is_background,
             };
             ProcessResult::NextCommand {
                 cmd: Command::ResolveLockReadPhase(next_cmd),
