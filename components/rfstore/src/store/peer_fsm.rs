@@ -34,7 +34,11 @@ use kvproto::{
 use protobuf::Message;
 use raft::{self, GetEntriesContext, Storage, eraftpb::MessageType};
 use raft_proto::eraftpb;
-use raftstore::store::{fsm::ChangeObserver, util};
+use raftstore::store::{
+    fsm::ChangeObserver,
+    util,
+    worker_metrics::{CHECK_SPILT_COUNTER, CHECK_SPILT_HISTOGRAM},
+};
 use tikv_util::{
     GLOBAL_SERVER_READINESS, box_err,
     codec::bytes::{decode_bytes, encode_bytes, encode_bytes_maybe_empty},
@@ -1488,24 +1492,28 @@ impl<'a> PeerMsgHandler<'a> {
             return;
         }
 
+        CHECK_SPILT_COUNTER.all.inc();
+        let _ = CHECK_SPILT_HISTOGRAM.start_coarse_timer();
         let region_id = region.get_id();
         let Some(snap) = self.ctx.global.engines.kv.get_snap_access(region_id) else {
             warn!("half split key range: shard not found"; "region_id" => region_id);
             return;
         };
-        let Some(split_key) =
+        if let Some(split_key) =
             snap.get_mid_block_key_in_range(start_key.as_encoded(), end_key.as_encoded())
-        else {
+        {
+            self.ctx
+                .global
+                .router
+                .ask_split(region, Key::from_encoded(split_key));
+            CHECK_SPILT_COUNTER.success.inc();
+        } else {
             debug!(
                 "half split key range: no split key found";
                 "region_id" => region_id,
             );
-            return;
+            CHECK_SPILT_COUNTER.ignore.inc();
         };
-        self.ctx
-            .global
-            .router
-            .ask_split(region, Key::from_encoded(split_key));
     }
 
     fn on_split_region_check_tick(&mut self) -> bool /* should_split */ {
