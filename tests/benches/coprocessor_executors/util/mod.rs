@@ -52,6 +52,7 @@ pub fn build_dag_handler<TargetTxnStore: TxnStore + 'static>(
         64,
         false,
         None,
+        None,
         u64::MAX,
         Arc::new(QuotaLimiter::default()),
     )

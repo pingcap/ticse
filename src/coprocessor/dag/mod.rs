@@ -42,6 +42,7 @@ where
     batch_row_limit: usize,
     is_cache_enabled: bool,
     paging_size: Option<u64>,
+    paging_size_bytes: Option<u64>,
     max_resp_size: u64,
     quota_limiter: Arc<QuotaLimiter>,
     _phantom: PhantomData<F>,
@@ -62,6 +63,7 @@ where
         batch_row_limit: usize,
         is_cache_enabled: bool,
         paging_size: Option<u64>,
+        paging_size_bytes: Option<u64>,
         max_resp_size: u64,
         quota_limiter: Arc<QuotaLimiter>,
     ) -> Self {
@@ -75,6 +77,7 @@ where
             batch_row_limit,
             is_cache_enabled,
             paging_size,
+            paging_size_bytes,
             max_resp_size,
             quota_limiter,
             _phantom: PhantomData,
@@ -99,6 +102,7 @@ where
             self.is_cache_enabled,
             self.batch_row_limit,
             self.paging_size,
+            self.paging_size_bytes,
             self.max_resp_size,
             self.quota_limiter,
         )?
@@ -166,6 +170,7 @@ impl BatchDagHandler {
         is_cache_enabled: bool,
         streaming_batch_limit: usize,
         paging_size: Option<u64>,
+        paging_size_bytes: Option<u64>,
         max_resp_size: u64,
         quota_limiter: Arc<QuotaLimiter>,
     ) -> Result<Self> {
@@ -181,7 +186,20 @@ impl BatchDagHandler {
                 deadline,
                 streaming_batch_limit,
                 paging_size,
+                paging_size_bytes,
                 max_resp_size,
+                // Use the same logical byte counter that CSE exposes through
+                // ScanDetailV2 for ClientGo NextGen read-byte accounting.
+                // ClientGo prefers total_versions_size and falls back to
+                // processed_versions_size; CSE currently publishes this single
+                // counter in both fields. Its source is CloudStore-specific:
+                // row scans count visited WRITE_CF entries, point gets count
+                // the selected user key/value, and columnar scans do not feed
+                // this storage statistic yet. Do not treat it as physical cloud
+                // IO bytes or as exactly the same row-output counter as the
+                // traditional RocksDB MVCC scanner.
+                |s: &Statistics| s.processed_size,
+                Statistics::add,
                 quota_limiter,
                 snap,
             )?,

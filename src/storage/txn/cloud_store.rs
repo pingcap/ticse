@@ -810,6 +810,12 @@ impl CloudStoreScanner {
             self.stats.write.flow_stats.read_keys += 1;
             self.stats.write.flow_stats.read_bytes += key_len + val.len();
             self.stats.write.processed_keys += 1;
+            // This counter feeds DAG `paging_size_bytes` and the ScanDetailV2
+            // read-byte fields consumed by ClientGo NextGen resource control.
+            // CloudStoreScanner charges every WRITE_CF entry it visits,
+            // including delete records skipped below, so byte paging can stop
+            // earlier than the traditional row-output-oriented MVCC scanner on
+            // version-heavy or delete-heavy data.
             self.stats.processed_size += key_len + val.len();
             if !val.is_empty() || self.output_delete {
                 return Ok(Some((key, user_meta, val.to_vec())));

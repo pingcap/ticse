@@ -173,6 +173,10 @@ pub struct BatchExecutorsRunner<SS> {
     /// current page.
     paging_size: Option<u64>,
 
+    /// If set, the scan stops after the caller-selected storage byte counter
+    /// reaches this budget for the current page.
+    paging_size_bytes: Option<u64>,
+
     /// The maximum size of the response. If the response size exceeds this
     /// value, the response will be returned early and the the client will
     /// send a new request with the unprocessed range.
@@ -191,6 +195,14 @@ pub struct BatchExecutorsRunner<SS> {
 
     /// Streaming RUV2 stats captured before `exec_stats` is cleared.
     last_streaming_ru_stats: Option<StreamingRuStats>,
+
+    /// Extracts the byte counter used by `paging_size_bytes` from storage
+    /// stats.
+    scanned_bytes_fn: fn(&SS) -> usize,
+    /// Merges accumulated storage stats into a caller-provided destination.
+    merge_storage_stats_fn: fn(&mut SS, &SS),
+    /// Storage stats drained while checking `paging_size_bytes`.
+    accumulated_storage_stats: SS,
 }
 
 // We assign a dummy type `()` so that we can omit the type when calling
@@ -706,7 +718,7 @@ pub fn build_executors<S: Storage + 'static, F: KvFormat>(
     Ok((executor, exec_types))
 }
 
-impl<SS: 'static> BatchExecutorsRunner<SS> {
+impl<SS: 'static + Default> BatchExecutorsRunner<SS> {
     pub fn from_request<S: Storage<Statistics = SS> + 'static, F: KvFormat>(
         mut req: DagRequest,
         ranges: Vec<KeyRange>,
@@ -715,7 +727,10 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
         deadline: Deadline,
         stream_row_limit: usize,
         paging_size: Option<u64>,
+        paging_size_bytes: Option<u64>,
         max_resp_size: u64,
+        scanned_bytes_fn: fn(&SS) -> usize,
+        merge_storage_stats_fn: fn(&mut SS, &SS),
         quota_limiter: Arc<QuotaLimiter>,
         snap: Option<kvengine::SnapAccess>,
     ) -> Result<Self> {
@@ -802,11 +817,15 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
             stream_row_limit,
             encode_type,
             paging_size,
+            paging_size_bytes,
             max_resp_size,
             quota_limiter,
             intermediate_channels,
             reserved_intermediate_results: None,
             last_streaming_ru_stats: None,
+            scanned_bytes_fn,
+            merge_storage_stats_fn,
+            accumulated_storage_stats: SS::default(),
         })
     }
 
@@ -849,6 +868,7 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
         let mut ctx = EvalContext::new(self.config.clone());
         let mut record_all = 0;
         let mut chunks_size = 0u64;
+        let mut scanned_bytes_all = 0usize;
         let mut intermediate_output_chunks = if self.intermediate_channels.is_empty() {
             vec![]
         } else {
@@ -900,15 +920,27 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
                 }
             }
 
-            if drained.stop() || self.paging_size.is_some_and(|p| record_all >= p as usize) {
+            if self.paging_size_bytes.is_some() {
+                self.out_most_executor
+                    .collect_storage_stats(&mut self.accumulated_storage_stats);
+                scanned_bytes_all = (self.scanned_bytes_fn)(&self.accumulated_storage_stats);
+            }
+
+            let is_paging = self.paging_size.is_some() || self.paging_size_bytes.is_some();
+            if drained.stop()
+                || self.paging_size.is_some_and(|p| record_all >= p as usize)
+                || self
+                    .paging_size_bytes
+                    .is_some_and(|p| scanned_bytes_all >= p as usize)
+            {
                 self.out_most_executor
                     .collect_exec_stats(&mut self.exec_stats);
                 let range = if drained == BatchExecIsDrain::Drain {
                     None
+                } else if is_paging {
+                    Some(self.out_most_executor.take_scanned_range())
                 } else {
-                    // It's not allowed to stop paging when BatchExecIsDrain::PagingDrain.
-                    self.paging_size
-                        .map(|_| self.out_most_executor.take_scanned_range())
+                    None
                 };
 
                 let mut sel_resp = SelectResponse::default();
@@ -1003,7 +1035,10 @@ impl<SS: 'static> BatchExecutorsRunner<SS> {
     }
 
     pub fn collect_storage_stats(&mut self, dest: &mut SS) {
-        self.out_most_executor.collect_storage_stats(dest);
+        self.out_most_executor
+            .collect_storage_stats(&mut self.accumulated_storage_stats);
+        (self.merge_storage_stats_fn)(dest, &self.accumulated_storage_stats);
+        self.accumulated_storage_stats = SS::default();
     }
 
     pub fn can_be_cached(&self) -> bool {
@@ -1231,6 +1266,7 @@ mod tests {
     use std::{any::type_name, time::Duration};
 
     use api_version::ApiV1;
+    use async_trait::async_trait;
     use futures::executor::block_on;
     use kvproto::metapb::Region;
     use tidb_query_common::execute_stats::ExecSummaryCollectorEnabled;
@@ -1424,7 +1460,10 @@ mod tests {
             Deadline::from_now(Duration::from_secs(300)),
             1024,
             None,
+            None,
             0,
+            |_: &()| 0,
+            |_: &mut (), _: &()| {},
             Arc::new(QuotaLimiter::default()),
             None,
         )
@@ -2412,5 +2451,159 @@ mod tests {
             err.to_string()
                 .contains("invalid parent index: 3, for executor with index: 3, executors len: 5")
         );
+    }
+
+    #[derive(Default, Debug, Clone)]
+    struct MockStats {
+        processed_size: usize,
+    }
+
+    struct MockStatsExecutor {
+        schema: Vec<FieldType>,
+        results: std::vec::IntoIter<BatchExecuteResult>,
+        bytes_per_batch: Vec<usize>,
+        batch_index: usize,
+        pending_bytes: usize,
+        scanned_range: IntervalRange,
+    }
+
+    impl MockStatsExecutor {
+        fn new(
+            schema: Vec<FieldType>,
+            results: Vec<BatchExecuteResult>,
+            bytes_per_batch: Vec<usize>,
+        ) -> Self {
+            assert_eq!(results.len(), bytes_per_batch.len());
+            Self {
+                schema,
+                results: results.into_iter(),
+                bytes_per_batch,
+                batch_index: 0,
+                pending_bytes: 0,
+                scanned_range: (b"a".to_vec(), b"c".to_vec()).into(),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl BatchExecutor for MockStatsExecutor {
+        type StorageStats = MockStats;
+
+        fn schema(&self) -> &[FieldType] {
+            &self.schema
+        }
+
+        fn intermediate_schema(&self, _index: usize) -> Result<&[FieldType]> {
+            unreachable!()
+        }
+
+        fn consume_and_fill_intermediate_results(
+            &mut self,
+            _results: &mut [Vec<BatchExecuteResult>],
+        ) -> Result<()> {
+            Ok(())
+        }
+
+        async fn next_batch(&mut self, _scan_rows: usize) -> BatchExecuteResult {
+            self.pending_bytes += self.bytes_per_batch[self.batch_index];
+            self.batch_index += 1;
+            self.results.next().unwrap()
+        }
+
+        fn collect_exec_stats(&mut self, _dest: &mut ExecuteStats) {}
+
+        fn collect_storage_stats(&mut self, dest: &mut MockStats) {
+            dest.processed_size += self.pending_bytes;
+            self.pending_bytes = 0;
+        }
+
+        fn take_scanned_range(&mut self) -> IntervalRange {
+            std::mem::take(&mut self.scanned_range)
+        }
+
+        fn can_be_cached(&self) -> bool {
+            false
+        }
+    }
+
+    fn build_runner_with_mock_stats(
+        executor: MockStatsExecutor,
+        paging_size_bytes: Option<u64>,
+    ) -> BatchExecutorsRunner<MockStats> {
+        BatchExecutorsRunner {
+            deadline: Deadline::from_now(Duration::from_secs(300)),
+            out_most_executor: Box::new(executor),
+            output_offsets: vec![0],
+            config: Arc::new(EvalConfig::default()),
+            collect_exec_summary: false,
+            exec_stats: ExecuteStats::new(1),
+            stream_row_limit: 1024,
+            encode_type: EncodeType::TypeChunk,
+            paging_size: None,
+            paging_size_bytes,
+            max_resp_size: u64::MAX,
+            quota_limiter: Arc::new(QuotaLimiter::default()),
+            intermediate_channels: vec![],
+            reserved_intermediate_results: None,
+            last_streaming_ru_stats: None,
+            scanned_bytes_fn: |stats: &MockStats| stats.processed_size,
+            merge_storage_stats_fn: |dest: &mut MockStats, source: &MockStats| {
+                dest.processed_size += source.processed_size;
+            },
+            accumulated_storage_stats: MockStats::default(),
+        }
+    }
+
+    #[test]
+    fn test_paging_size_bytes_truncates_on_processed_bytes() {
+        let field_types: Vec<FieldType> = vec![FieldTypeTp::Long.into()];
+        let executor = MockStatsExecutor::new(
+            field_types,
+            vec![
+                build_n_rows_int_result(0, 1),
+                build_n_rows_int_result(10, 1),
+                {
+                    let mut result = build_n_rows_int_result(20, 1);
+                    result.is_drained = Ok(BatchExecIsDrain::Drain);
+                    result
+                },
+            ],
+            vec![500, 800, 700],
+        );
+
+        let mut runner = build_runner_with_mock_stats(executor, Some(1200));
+        let (resp, range) = block_on(runner.handle_request()).unwrap();
+
+        assert!(range.is_some());
+        assert_eq!(resp.get_chunks().len(), 2);
+    }
+
+    #[test]
+    fn test_paging_size_bytes_preserves_accumulated_storage_stats() {
+        let field_types: Vec<FieldType> = vec![FieldTypeTp::Long.into()];
+        let executor = MockStatsExecutor::new(
+            field_types,
+            vec![
+                build_n_rows_int_result(0, 1),
+                build_n_rows_int_result(10, 1),
+                {
+                    let mut result = build_n_rows_int_result(20, 1);
+                    result.is_drained = Ok(BatchExecIsDrain::Drain);
+                    result
+                },
+            ],
+            vec![500, 800, 700],
+        );
+
+        let mut runner = build_runner_with_mock_stats(executor, Some(1200));
+        let (_resp, range) = block_on(runner.handle_request()).unwrap();
+        assert!(range.is_some());
+
+        let mut stats = MockStats { processed_size: 7 };
+        runner.collect_storage_stats(&mut stats);
+        assert_eq!(stats.processed_size, 1307);
+
+        runner.collect_storage_stats(&mut stats);
+        assert_eq!(stats.processed_size, 1307);
     }
 }

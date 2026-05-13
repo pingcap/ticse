@@ -134,6 +134,12 @@ impl ColumnarScanner {
         }
         let mut column_vec =
             new_lazy_batch_columns(&self.output_offsets, &self.eval_types, scan_rows);
+        // Columnar reads bypass `Storage::collect_statistics`, so they do not
+        // currently contribute to `Statistics.processed_size` or the
+        // ScanDetailV2 read-byte fields consumed by ClientGo NextGen resource
+        // control. A request that only sets `paging_size_bytes` will therefore
+        // not be byte-truncated by this path unless columnar scanning starts
+        // reporting storage stats.
         let read_size = self
             .reader
             .read_block(&mut self.block, scan_rows)

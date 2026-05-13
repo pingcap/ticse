@@ -253,6 +253,11 @@ impl Statistics {
         detail_v2.set_processed_versions(self.write.processed_keys as u64);
         detail_v2.set_total_versions(self.write.total_op_count() as u64);
         detail_v2.set_processed_versions_size(self.processed_size as u64);
+        // ClientGo NextGen resource control accounts read bytes from
+        // `total_versions_size`, falling back to `processed_versions_size` for
+        // older servers. CSE currently has one logical byte counter, so expose
+        // the same value in both fields.
+        detail_v2.set_total_versions_size(self.processed_size as u64);
     }
 }
 

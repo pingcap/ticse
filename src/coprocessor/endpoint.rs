@@ -421,17 +421,27 @@ impl<E: Engine> Endpoint<E> {
                         0 => None,
                         i => Some(i),
                     };
-                    if let Some(handler) = try_remote_dag_handler(
-                        snap.get_kvengine_snap(),
-                        &dag,
-                        req_ctx,
-                        remote_ctx,
-                        paging_size,
-                    ) {
-                        with_tls_tracker(|tracker| {
-                            tracker.req_info.is_remote = true;
-                        });
-                        return Ok(handler);
+                    let paging_size_bytes = match req.get_paging_size_bytes() {
+                        0 => None,
+                        i => Some(i),
+                    };
+                    // Remote DAG may run on TiKV nodes built with an older
+                    // kvproto that does not understand `paging_size_bytes`.
+                    // Keep byte-paged requests local until the remote protocol
+                    // support is explicit.
+                    if paging_size_bytes.is_none() {
+                        if let Some(handler) = try_remote_dag_handler(
+                            snap.get_kvengine_snap(),
+                            &dag,
+                            req_ctx,
+                            remote_ctx,
+                            paging_size,
+                        ) {
+                            with_tls_tracker(|tracker| {
+                                tracker.req_info.is_remote = true;
+                            });
+                            return Ok(handler);
+                        }
                     }
                     let data_version = snap.ext().get_data_version();
                     let store = CloudStore::new(
@@ -440,10 +450,6 @@ impl<E: Engine> Endpoint<E> {
                         req_ctx.bypass_locks.clone(),
                         !req_ctx.context.get_not_fill_cache(),
                     );
-                    let paging_size = match req.get_paging_size() {
-                        0 => None,
-                        i => Some(i),
-                    };
 
                     let extra_store_accessor =
                         ExtraSnapStoreAccessor::<E>::new(req_ctx.clone(), concurrency_manager);
@@ -456,6 +462,7 @@ impl<E: Engine> Endpoint<E> {
                         batch_row_limit,
                         req.get_is_cache_enabled(),
                         paging_size,
+                        paging_size_bytes,
                         max_resp_size,
                         quota_limiter,
                     )
@@ -1660,6 +1667,10 @@ pub async fn parse_request_and_handle_remote_cop_impl<
                 0 => None,
                 i => Some(i),
             };
+            let paging_size_bytes = match req.get_paging_size_bytes() {
+                0 => None,
+                i => Some(i),
+            };
 
             dag::DagHandlerBuilder::<_, _, F>::new(
                 dag,
@@ -1670,6 +1681,7 @@ pub async fn parse_request_and_handle_remote_cop_impl<
                 64,
                 req.get_is_cache_enabled(),
                 paging_size,
+                paging_size_bytes,
                 max_resp_size,
                 quota_limiter,
             )
@@ -1805,6 +1817,10 @@ pub async fn parse_request_and_handle_remote_cop_impl<
     detail_v2.set_processed_versions(storage_stats.write.processed_keys as u64);
     let discounted_size = storage_stats.processed_size * SIZE_DISCOUNT_PERCENT / 100;
     detail_v2.set_processed_versions_size(discounted_size as u64);
+    // Keep NextGen ClientGo read-byte RU aligned with the discounted value used
+    // by this remote-coprocessor path. CSE does not maintain a separate
+    // skipped-version byte counter yet.
+    detail_v2.set_total_versions_size(discounted_size as u64);
 
     let mut exec_details_v2 = kvrpcpb::ExecDetailsV2::default();
     exec_details_v2.set_scan_detail_v2(detail_v2);
