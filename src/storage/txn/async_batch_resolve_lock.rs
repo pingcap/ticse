@@ -437,9 +437,8 @@ impl AsyncResolveLockQueue {
 
     /// Takes pending batches that are ready to be dispatched.
     ///
-    /// This method walks `region_queue` in queue order. It first checks whether
-    /// a queued batch is ready, and removes the key from `region_queue` only
-    /// after the batch has been selected.
+    /// This method walks `region_queue` in queue order and records ready item
+    /// indexes first. When nothing is ready, it leaves the queue untouched.
     ///
     /// `region_queue` is also ordered by `first_seen`: a key is pushed to the
     /// back only when a new pending batch is created, and merging more txn
@@ -471,6 +470,7 @@ impl AsyncResolveLockQueue {
         ready: &mut Vec<AsyncResolveLockBatch>,
     ) {
         let now = self.clock.now();
+        let mut ready_indexes = None;
         let mut index = 0;
 
         while index < self.region_queue.len() {
@@ -497,17 +497,41 @@ impl AsyncResolveLockQueue {
                 continue;
             }
 
-            let Some(key) = self.region_queue.remove(index) else {
-                debug_assert!(false, "checked index must exist");
-                break;
-            };
+            ready_indexes
+                .get_or_insert_with(|| {
+                    Vec::with_capacity((self.region_queue.len() - index).min(32))
+                })
+                .push(index);
+            index += 1;
+        }
 
+        let Some(ready_indexes) = ready_indexes else {
+            return;
+        };
+
+        for index in ready_indexes.iter().copied() {
+            let key = self.region_queue[index].clone();
             let Some(batch) = self.remove_pending_batch_from_map(&key) else {
                 debug_assert!(false, "pending batch for queued key must exist");
                 continue;
             };
             ready.push(batch);
         }
+
+        let mut ready_indexes = ready_indexes.into_iter().peekable();
+        let mut write_index = 0;
+        let queue = self.region_queue.make_contiguous();
+        for read_index in 0..queue.len() {
+            if ready_indexes.peek().copied() == Some(read_index) {
+                ready_indexes.next();
+                continue;
+            }
+            if write_index != read_index {
+                queue.swap(write_index, read_index);
+            }
+            write_index += 1;
+        }
+        self.region_queue.truncate(write_index);
     }
 
     /// Removes one completed inflight batch identified by its completion token.
@@ -628,7 +652,7 @@ impl BatchAsyncResolveWorker {
     const DEFAULT_PENDING_BATCH_WAIT: Duration = Duration::from_secs(1);
     const DEFAULT_PENDING_BATCH_MAX_WAIT: Duration = Duration::from_secs(20);
     const DEFAULT_PENDING_BATCH_MAX_TXN_COUNT: usize = 512;
-    const DEFAULT_MAX_PENDING_BATCH_COUNT: usize = 1024 * 1024;
+    const DEFAULT_MAX_PENDING_BATCH_COUNT: usize = 20 * 1024;
     const DEFAULT_RATE_LIMITED_LOG_INTERVAL: Duration = Duration::from_secs(10);
 
     pub fn new() -> (Self, mpsc::Sender<AsyncResolveLockTask>) {
@@ -1538,6 +1562,57 @@ mod tests {
         assert!(!queue.has_pending_batch(&not_ready_ctx));
         assert_eq!(queue.pending_txn_count(), 0);
         assert!(queue.region_queue.is_empty());
+    }
+
+    #[test]
+    fn test_queue_take_ready_batches_skips_blocked_batch() {
+        let blocked_ctx = new_test_req_ctx(2002);
+        let ready_ctx = new_test_req_ctx(2003);
+        let not_ready_ctx = new_test_req_ctx(2004);
+        let base = Instant::now() + Duration::from_secs(60);
+        let min_wait = Duration::from_secs(5);
+        let max_wait = Duration::from_secs(20);
+        let min_ready_seen = base;
+        let not_ready_seen = base + Duration::from_secs(4);
+        let now = base + Duration::from_secs(6);
+        let mut queue = AsyncResolveLockQueue::new();
+
+        set_queue_now(&mut queue, min_ready_seen);
+        let blocked_key = queue
+            .insert_for_batch(&blocked_ctx, txn_status(&[(10, 20)]))
+            .unwrap()
+            .unwrap()
+            .0;
+        let ready_key = queue
+            .insert_for_batch(&ready_ctx, txn_status(&[(11, 21)]))
+            .unwrap()
+            .unwrap()
+            .0;
+        set_queue_now(&mut queue, not_ready_seen);
+        let not_ready_key = queue
+            .insert_for_batch(&not_ready_ctx, txn_status(&[(12, 22)]))
+            .unwrap()
+            .unwrap()
+            .0;
+
+        let inflight_batch =
+            AsyncResolveLockBatch::new(&blocked_ctx, txn_status(&[(13, 23)]), min_ready_seen);
+        queue.mark_inflight(&inflight_batch);
+
+        let mut ready = Vec::new();
+        set_queue_now(&mut queue, now);
+        queue.take_ready_batches_from_pending(min_wait, max_wait, &mut ready);
+
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[0].key(), ready_key);
+        assert_eq!(queue.pending_batch_count(), 2);
+        assert_eq!(queue.pending_txn_count(), 2);
+        assert_eq!(queue.region_queue.len(), 2);
+        assert_eq!(queue.region_queue.front(), Some(&blocked_key));
+        assert_eq!(queue.region_queue.back(), Some(&not_ready_key));
+        assert!(queue.has_pending_batch(&blocked_ctx));
+        assert!(!queue.has_pending_batch(&ready_ctx));
+        assert!(queue.has_pending_batch(&not_ready_ctx));
     }
 
     fn new_test_worker(
