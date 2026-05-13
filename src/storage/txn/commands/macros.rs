@@ -127,14 +127,24 @@ macro_rules! ts {
 
 macro_rules! tag {
     ($tag:ident) => {
+        #[inline]
         fn tag(&self) -> crate::storage::metrics::CommandKind {
             crate::storage::metrics::CommandKind::$tag
         }
-
-        fn incr_cmd_metric(&self) {
-            crate::storage::metrics::KV_COMMAND_COUNTER_VEC_STATIC
-                .$tag
-                .inc();
+    };
+    (
+        {
+            if self.
+            $field:ident { CommandKind:: $true_tag:ident }else { CommandKind:: $false_tag:ident }
+        }
+    ) => {
+        #[inline]
+        fn tag(&self) -> crate::storage::metrics::CommandKind {
+            if self.$field {
+                crate::storage::metrics::CommandKind::$true_tag
+            } else {
+                crate::storage::metrics::CommandKind::$false_tag
+            }
         }
     };
 }

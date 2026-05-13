@@ -1511,7 +1511,7 @@ mod tests {
         );
         storage
             .sched_txn_command(
-                commands::ResolveLockReadPhase::new(txn_status, None, Context::default()),
+                commands::ResolveLockReadPhase::new(txn_status, None, false, Context::default()),
                 expect_ok_callback(tx.clone(), 1),
             )
             .unwrap();

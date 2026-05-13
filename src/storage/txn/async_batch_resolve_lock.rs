@@ -51,26 +51,31 @@ impl AsyncResolveLockBatchKey {
     }
 
     /// Returns the API version part of the batch key.
+    #[cfg(test)]
     pub fn api_version(&self) -> ApiVersion {
         self.api_version
     }
 
     /// Returns the keyspace id part of the batch key.
+    #[cfg(test)]
     pub fn keyspace_id(&self) -> u32 {
         self.keyspace_id
     }
 
     /// Returns the store id part of the batch key.
+    #[cfg(test)]
     pub fn store_id(&self) -> u64 {
         self.store_id
     }
 
     /// Returns the region id part of the batch key.
+    #[cfg(test)]
     pub fn region_id(&self) -> u64 {
         self.region_id
     }
 
     /// Returns the peer id part of the batch key.
+    #[cfg(test)]
     pub fn peer_id(&self) -> u64 {
         self.peer_id
     }
@@ -231,7 +236,7 @@ impl AsyncResolveLockBatch {
     /// read phase.
     #[inline]
     pub fn into_command(self) -> TypedCommand<()> {
-        ResolveLockReadPhase::new(self.txn_status, None, self.ctx)
+        ResolveLockReadPhase::new(self.txn_status, None, true, self.ctx)
     }
 }
 
@@ -254,8 +259,6 @@ struct AsyncResolveLockInflightBatch {
     id: u64,
     /// Txn final statuses already being resolved by this inflight batch.
     txn_status: HashMap<TimeStamp, TimeStamp>,
-    /// Time when the batch was dispatched to the transaction scheduler.
-    dispatched_at: Instant,
 }
 
 #[derive(Clone, Default)]
@@ -349,11 +352,13 @@ impl AsyncResolveLockQueue {
     }
 
     /// Returns the number of unique txn statuses currently pending.
+    #[cfg(test)]
     pub fn pending_txn_count(&self) -> usize {
         self.pending_txn_count
     }
 
     /// Returns the number of dispatched batches that have not completed yet.
+    #[cfg(test)]
     pub fn inflight_task_count(&self) -> usize {
         self.inflight_task_count
     }
@@ -418,7 +423,6 @@ impl AsyncResolveLockQueue {
     ) -> AsyncResolveLockInflightToken {
         let key = batch.key();
         let id = self.next_inflight_id;
-        let dispatched_at = self.clock.now();
         self.next_inflight_id = self.next_inflight_id.wrapping_add(1);
         self.inflight_by_key
             .entry(key.clone())
@@ -426,7 +430,6 @@ impl AsyncResolveLockQueue {
             .push(AsyncResolveLockInflightBatch {
                 id,
                 txn_status: batch.txn_status.clone(),
-                dispatched_at,
             });
         self.inflight_task_count += 1;
         AsyncResolveLockInflightToken { key, id }
@@ -572,10 +575,21 @@ impl AsyncResolveLockQueue {
     }
 }
 
-#[derive(Debug)]
 pub struct AsyncResolveLockTask {
     ctx: Context,
     txn_status: HashMap<TimeStamp, TimeStamp>,
+}
+
+impl fmt::Debug for AsyncResolveLockTask {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AsyncResolveLockTask")
+            .field("region_id", &self.ctx.get_region_id())
+            .field("keyspace_id", &self.ctx.get_keyspace_id())
+            .field("keyspace_name", &self.ctx.get_keyspace_name())
+            .field("store_id", &self.ctx.get_peer().get_store_id())
+            .field("txn_status", &self.txn_status)
+            .finish()
+    }
 }
 
 impl AsyncResolveLockTask {
@@ -808,7 +822,7 @@ mod tests {
     use protobuf::SingularPtrField;
 
     use super::*;
-    use crate::storage::txn::commands::Command;
+    use crate::storage::{metrics::CommandKind, txn::commands::Command};
 
     fn region_epoch(conf_ver: u64, version: u64) -> RegionEpoch {
         RegionEpoch {
@@ -1062,6 +1076,8 @@ mod tests {
             AsyncResolveLockBatch::new(&ctx, txn_status(&[(10, 20), (11, 0)]), Instant::now());
 
         let typed_cmd = batch.into_command();
+        assert_eq!(typed_cmd.cmd.tag(), CommandKind::background_resolve_lock);
+
         let Command::ResolveLockReadPhase(cmd) = typed_cmd.cmd else {
             panic!("expect resolve lock read phase command");
         };
@@ -1299,13 +1315,9 @@ mod tests {
             AsyncResolveLockBatch::new(&ctx, txn_status(&[(11, 0)]), first_seen);
         let other_region_batch =
             AsyncResolveLockBatch::new(&other_region_ctx, txn_status(&[(20, 40)]), first_seen);
-        let dispatched_at1 = first_seen + Duration::from_secs(1);
-        let dispatched_at2 = first_seen + Duration::from_secs(2);
-        let dispatched_at3 = first_seen + Duration::from_secs(3);
         let mut queue = AsyncResolveLockQueue::new();
 
         // case: marking the first batch creates one inflight record and token.
-        set_queue_now(&mut queue, dispatched_at1);
         let token = queue.mark_inflight(&batch);
         assert_eq!(token.key, batch.key());
         assert_eq!(token.id, 0);
@@ -1315,12 +1327,10 @@ mod tests {
         assert_eq!(inflight_batches.len(), 1);
         assert_eq!(inflight_batches[0].id, token.id);
         assert_eq!(inflight_batches[0].txn_status.get(&ts(10)), Some(&ts(20)));
-        assert_eq!(inflight_batches[0].dispatched_at, dispatched_at1);
         assert_eq!(queue.pending_batch_count(), 0);
         assert_eq!(queue.pending_txn_count(), 0);
 
         // case: marking another batch for the same region keeps both inflight records.
-        set_queue_now(&mut queue, dispatched_at2);
         let same_region_token = queue.mark_inflight(&same_region_batch);
         assert_eq!(same_region_token.key, token.key);
         assert_eq!(same_region_token.id, 1);
@@ -1331,7 +1341,6 @@ mod tests {
         assert_eq!(inflight_batches[1].txn_status.get(&ts(11)), Some(&ts(0)));
 
         // case: marking a batch for another region creates a separate inflight group.
-        set_queue_now(&mut queue, dispatched_at3);
         let other_region_token = queue.mark_inflight(&other_region_batch);
         assert_eq!(other_region_token.key, other_region_batch.key());
         assert_eq!(other_region_token.id, 2);
@@ -1612,16 +1621,17 @@ mod tests {
         index: usize,
         expected_key: &AsyncResolveLockBatchKey,
         expected_txn_status: &[(u64, u64)],
-        expected_dispatched_at: Instant,
     ) {
         let expected_txn_status = txn_status(expected_txn_status);
         let batch = &scheduled[index];
         assert_eq!(batch.key(), *expected_key);
         assert_eq!(batch.txn_status, expected_txn_status);
         let inflight_batches = queue.inflight_by_key.get(expected_key).unwrap();
-        assert!(inflight_batches.iter().any(|batch| {
-            batch.txn_status == expected_txn_status && batch.dispatched_at == expected_dispatched_at
-        }));
+        assert!(
+            inflight_batches
+                .iter()
+                .any(|batch| batch.txn_status == expected_txn_status)
+        );
     }
 
     #[test]
@@ -1787,7 +1797,6 @@ mod tests {
             0,
             &expected_key,
             &[(10, 20), (11, 0), (12, 30)],
-            now,
         );
     }
 
@@ -1824,7 +1833,6 @@ mod tests {
             0,
             &expected_key,
             &[(10, 20), (11, 0), (12, 30)],
-            now,
         );
         assert_eq!(
             worker
@@ -1873,7 +1881,6 @@ mod tests {
             0,
             &pending_key,
             &[(10, 20), (11, 0), (12, 30), (13, 0)],
-            now,
         );
     }
 
@@ -1988,15 +1995,8 @@ mod tests {
         assert_eq!(worker.queue.pending_txn_count(), 0);
         assert_eq!(worker.queue.inflight_task_count(), 2);
         assert_eq!(worker.queue.next_inflight_id, 2);
-        assert_one_scheduled_batch(&worker.queue, &scheduled, 0, &key_1, &[(10, 20)], now);
-        assert_one_scheduled_batch(
-            &worker.queue,
-            &scheduled,
-            1,
-            &key_2,
-            &[(30, 40), (31, 0)],
-            now,
-        );
+        assert_one_scheduled_batch(&worker.queue, &scheduled, 0, &key_1, &[(10, 20)]);
+        assert_one_scheduled_batch(&worker.queue, &scheduled, 1, &key_2, &[(30, 40), (31, 0)]);
     }
 
     async fn run_complete_inflight_after_callback_case(callback_result: storage::Result<()>) {
@@ -2024,7 +2024,6 @@ mod tests {
             0,
             &key,
             &[(10, 20), (11, 0), (12, 30)],
-            now,
         );
 
         // case: a successful callback enqueues inflight completion, and the next
