@@ -380,7 +380,8 @@ impl PackedExportContext {
                 }
             }) as Arc<InitialDataFilePipelineHook>
         });
-        let mut pipeline = InitialDataFilePipeline::new(
+        let range = TableRowKeyRange::for_table(self.keyspace_id(), &table.table_info);
+        let pipeline = InitialDataFilePipeline::new(
             self.io(),
             InitialDataFilePipelineConfig {
                 row_limit: self.initial_data_file_row_limit(),
@@ -390,19 +391,14 @@ impl PackedExportContext {
             },
         )
         .with_hook(hook)
-        .with_table(Arc::new(table.clone()));
-        let range = TableRowKeyRange::for_table(self.keyspace_id(), &table.table_info);
+        .with_table(Arc::new(table.clone()))
+        .with_table_root(table_root.clone())
+        .with_schema_batch(Arc::new(schema_batch.clone()))
+        .with_shard_scan_tasks(self.shard_metas(), &range);
         let InitialDataFileDescriptors {
             descriptors,
             timing_report,
-        } = pipeline
-            .write_initial_shard_data_file_descriptors(
-                &table_root,
-                &schema_batch,
-                self.shard_metas(),
-                &range,
-            )
-            .await?;
+        } = pipeline.run().await?;
         self.set_last_publish_report(timing_report);
         let metadata = schema_batch.build_initial_table_metadata(table_location.location())?;
         let appended = metadata.with_initial_append_snapshot_files(&descriptors)?;
@@ -430,19 +426,17 @@ impl PackedExportContext {
         let fresh_batches = first_batch.fresh_publish_batches_with(rest_batches)?;
         let table_location = self.object_location(&table_object_key)?;
         let table_root = IcebergTableLocation::new(table_location.clone());
-        let concurrency = self.initial_data_file_concurrency_limits();
-        let pipeline = InitialDataFilePipeline::new(
-            self.io(),
-            InitialDataFilePipelineConfig {
-                row_limit: self.initial_data_file_row_limit(),
-                read_ts: self.read_ts(),
-                max_parallel_scans: concurrency.max_parallel_scans,
-                max_parallel_writes: concurrency.max_parallel_writes,
-            },
-        );
-        let descriptors = pipeline
-            .write_initial_data_file_descriptors(&table_root, &fresh_batches)
-            .await?;
+        let io = self.io();
+        let mut descriptors = Vec::with_capacity(fresh_batches.len());
+        for (batch_idx, batch) in fresh_batches.iter().enumerate() {
+            let data_location =
+                table_root.initial_data_location_for_batch(batch_idx, fresh_batches.len());
+            let parquet = batch.encode_parquet_bytes()?;
+            let parquet_facts = io
+                .write_parquet_object(&parquet, data_location.key())
+                .await?;
+            descriptors.push(parquet_facts.describe_at_location(data_location.location())?);
+        }
         let metadata = fresh_batches[0].build_initial_table_metadata(table_location.location())?;
         let appended = metadata.with_initial_append_snapshot_files(&descriptors)?;
 
