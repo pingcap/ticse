@@ -5064,7 +5064,7 @@ fn bitwise_internal_functions_match_pg_semantics() {
             true,
         )
         .unwrap(),
-        StoredValue::Int32(0)
+        StoredValue::Int32(1)
     );
     assert_eq!(
         eval_shift_function(
@@ -5074,39 +5074,47 @@ fn bitwise_internal_functions_match_pg_semantics() {
             true,
         )
         .unwrap(),
-        StoredValue::Int32(0)
+        StoredValue::Int32(2)
     );
     assert_eq!(
         eval_shift_function(
             "__db9_shr",
-            vec![StoredValue::Int32(-1), StoredValue::Int32(32)],
+            vec![StoredValue::Int32(1), StoredValue::Int32(32)],
             ">>",
             false,
         )
         .unwrap(),
-        StoredValue::Int32(0)
+        StoredValue::Int32(1)
     );
-    assert!(
+    assert_eq!(
         eval_shift_function(
             "__db9_shl",
-            vec![StoredValue::Int64(42), StoredValue::Int32(-1)],
+            vec![StoredValue::Int64(1), StoredValue::Int32(-1)],
             "<<",
             true,
         )
-        .unwrap_err()
-        .to_string()
-        .contains("shift count out of range")
+        .unwrap(),
+        StoredValue::Int64(1_i64 << 63)
     );
-    assert!(
+    assert_eq!(
         eval_shift_function(
             "__db9_shl",
             vec![StoredValue::Int32(1), StoredValue::Int32(-1)],
             "<<",
             true,
         )
-        .unwrap_err()
-        .to_string()
-        .contains("shift count out of range")
+        .unwrap(),
+        StoredValue::Int32(1_i32 << 31)
+    );
+    assert_eq!(
+        eval_shift_function(
+            "__db9_shr",
+            vec![StoredValue::Int32(1), StoredValue::Int32(-1)],
+            ">>",
+            false,
+        )
+        .unwrap(),
+        StoredValue::Int32(0)
     );
     assert_eq!(
         eval_shift_function(
@@ -5116,7 +5124,7 @@ fn bitwise_internal_functions_match_pg_semantics() {
             false,
         )
         .unwrap(),
-        StoredValue::Int64(0)
+        StoredValue::Int64(1)
     );
 }
 
@@ -6598,6 +6606,35 @@ fn temporal_values_support_equality_and_ordering() {
     );
     assert_eq!(
         compare_values(&StoredValue::Time(10), &StoredValue::Time(11)).unwrap(),
+        Some(Ordering::Less)
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn array_ordering_treats_null_elements_as_greater_like_pg() {
+    assert_eq!(
+        compare_values(
+            &StoredValue::Array(vec![StoredValue::Null]),
+            &StoredValue::Array(vec![StoredValue::Int32(1)]),
+        )
+        .unwrap(),
+        Some(Ordering::Greater)
+    );
+    assert_eq!(
+        compare_values(
+            &StoredValue::Array(vec![StoredValue::Int32(1), StoredValue::Null]),
+            &StoredValue::Array(vec![StoredValue::Int32(1), StoredValue::Int32(2)]),
+        )
+        .unwrap(),
+        Some(Ordering::Greater)
+    );
+    assert_eq!(
+        compare_values(
+            &StoredValue::Array(vec![StoredValue::Int32(1)]),
+            &StoredValue::Array(vec![StoredValue::Int32(1), StoredValue::Null]),
+        )
+        .unwrap(),
         Some(Ordering::Less)
     );
 }
@@ -10485,10 +10522,10 @@ fn compare_array_elements(left: &StoredValue, right: &StoredValue) -> Result<Ord
         return Ok(Ordering::Equal);
     }
     if left.is_null() {
-        return Ok(Ordering::Less);
+        return Ok(Ordering::Greater);
     }
     if right.is_null() {
-        return Ok(Ordering::Greater);
+        return Ok(Ordering::Less);
     }
     compare_values(left, right)?.ok_or_else(|| {
         Error::Other(format!(
