@@ -28,8 +28,8 @@ use url::Url;
 use uuid::Uuid;
 
 use super::data::{
-    InitialDataFileDescriptors, InitialDataFileWriter, InitialDataFileWriterConfig,
-    InitialDataFileWriterContext,
+    InitialDataFileDescriptors, InitialDataFilePipeline, InitialDataFilePipelineConfig,
+    InitialDataFilePipelineEvent, InitialDataFilePipelineHook,
 };
 use crate::{
     ErrorKind, IcebergColumnBatch, ResolvedExportTable, Result, ResultContext,
@@ -373,27 +373,34 @@ impl PackedExportContext {
         let table_location = self.object_location(&table_object_key)?;
         let table_root = IcebergTableLocation::new(table_location.clone());
         let concurrency = self.initial_data_file_concurrency_limits();
-        let data_file_writer = InitialDataFileWriter::new(InitialDataFileWriterContext {
-            io: self.io(),
-            config: InitialDataFileWriterConfig {
+        let hook = self.publish_progress_observer().map(|observer| {
+            Arc::new(move |event: InitialDataFilePipelineEvent| {
+                if let InitialDataFilePipelineEvent::DataFileWritten(timing) = event {
+                    observer(&timing);
+                }
+            }) as Arc<InitialDataFilePipelineHook>
+        });
+        let mut pipeline = InitialDataFilePipeline::new(
+            self.io(),
+            InitialDataFilePipelineConfig {
                 row_limit: self.initial_data_file_row_limit(),
                 read_ts: self.read_ts(),
                 max_parallel_scans: concurrency.max_parallel_scans,
                 max_parallel_writes: concurrency.max_parallel_writes,
             },
-            publish_progress_observer: self.publish_progress_observer(),
-        });
+        )
+        .with_hook(hook)
+        .with_table(Arc::new(table.clone()));
         let range = TableRowKeyRange::for_table(self.keyspace_id(), &table.table_info);
-        let shard_ranges = self.shard_scan_ranges_with_metas(&range);
         let InitialDataFileDescriptors {
             descriptors,
             timing_report,
-        } = data_file_writer
+        } = pipeline
             .write_initial_shard_data_file_descriptors(
-                table,
                 &table_root,
                 &schema_batch,
-                shard_ranges,
+                self.shard_metas(),
+                &range,
             )
             .await?;
         self.set_last_publish_report(timing_report);
@@ -424,17 +431,16 @@ impl PackedExportContext {
         let table_location = self.object_location(&table_object_key)?;
         let table_root = IcebergTableLocation::new(table_location.clone());
         let concurrency = self.initial_data_file_concurrency_limits();
-        let data_file_writer = InitialDataFileWriter::new(InitialDataFileWriterContext {
-            io: self.io(),
-            config: InitialDataFileWriterConfig {
+        let pipeline = InitialDataFilePipeline::new(
+            self.io(),
+            InitialDataFilePipelineConfig {
                 row_limit: self.initial_data_file_row_limit(),
                 read_ts: self.read_ts(),
                 max_parallel_scans: concurrency.max_parallel_scans,
                 max_parallel_writes: concurrency.max_parallel_writes,
             },
-            publish_progress_observer: self.publish_progress_observer(),
-        });
-        let descriptors = data_file_writer
+        );
+        let descriptors = pipeline
             .write_initial_data_file_descriptors(&table_root, &fresh_batches)
             .await?;
         let metadata = fresh_batches[0].build_initial_table_metadata(table_location.location())?;
@@ -860,6 +866,7 @@ impl ObjectLocation {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct IcebergTableLocation {
     table_location: ObjectLocation,
 }

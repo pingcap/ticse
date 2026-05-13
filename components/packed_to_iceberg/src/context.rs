@@ -576,6 +576,10 @@ impl PackedExportContext {
             .collect()
     }
 
+    pub(crate) fn shard_metas(&self) -> &[ShardMeta] {
+        &self.shard_metas
+    }
+
     pub(crate) fn shard_scan_ranges_with_metas(
         &self,
         range: &TableRowKeyRange,
