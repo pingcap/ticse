@@ -1716,6 +1716,13 @@ impl<E: Engine> Endpoint<E> {
         let check_mem_res = Endpoint::<E>::check_memory_locks(&self.concurrency_manager, &req_ctx);
         let priority = req_ctx.context.get_priority();
         let task_id = req_ctx.build_task_id();
+        // Legacy path from
+        // https://github.com/tidbcloud/cloud-storage-engine/pull/698,
+        // superseded by the HTTP-based `RemoteDagDispatcher` in
+        // https://github.com/tidbcloud/cloud-storage-engine/pull/1096. No
+        // production traffic reaches it today, so it does not go through
+        // `read_pool_spawn_with_memory_quota_check` and stays exempt from
+        // the coprocessor memory quota.
         let res = self
             .read_pool
             .spawn_handle(
