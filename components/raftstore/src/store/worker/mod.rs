@@ -9,5 +9,5 @@ mod split_controller;
 pub use self::{
     pd::{FlowStatistics, FlowStatsReporter},
     split_config::{SplitConfig, SplitConfigManager},
-    split_controller::{ReadStats, WriteStats},
+    split_controller::{ReadStats, RegionInfo, SplitConfigChange, WriteStats},
 };

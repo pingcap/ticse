@@ -49,6 +49,7 @@ rand = { workspace = true }
 regex = { workspace = true }
 reqwest = { workspace = true }
 resource_control = { workspace = true }
+resource_metering = { workspace = true }
 rfengine = { workspace = true }
 rfstore = { workspace = true }
 rstest = "0.18"

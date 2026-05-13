@@ -17,12 +17,12 @@ use raftstore::{
     RegionInfoAccessor, coprocessor::dispatcher::CoprocessorHost, store::FlowStatsReporter,
 };
 use resource_control::ResourceController;
-use resource_metering::ResourceTagFactory;
+use resource_metering::{CollectorRegHandle, ResourceTagFactory};
 use rfstore::{
     RaftRouter,
     store::{
         self, Engines, PdTask, RaftBatchSystem, Transport, TxnFileLockResolveScheduler,
-        initial_region, store_fsm::StoreMeta,
+        initial_region, store_fsm::StoreMeta, worker::AutoSplitController,
     },
 };
 use tikv::{
@@ -179,6 +179,8 @@ impl Node {
         concurrency_manager: ConcurrencyManager,
         resource_controller: ResourceController,
         health_controller: HealthController,
+        auto_split_controller: AutoSplitController,
+        collector_reg_handle: CollectorRegHandle,
     ) -> Result<()> {
         let store_id = self.id();
         if let Some(first_region) = self.check_or_prepare_bootstrap_cluster(&engines, store_id)? {
@@ -213,6 +215,8 @@ impl Node {
             concurrency_manager,
             resource_controller,
             health_controller,
+            auto_split_controller,
+            collector_reg_handle,
         )?;
 
         Ok(())
@@ -389,6 +393,8 @@ impl Node {
         concurrency_manager: ConcurrencyManager,
         resource_controller: ResourceController,
         health_controller: HealthController,
+        auto_split_controller: AutoSplitController,
+        collector_reg_handle: CollectorRegHandle,
     ) -> Result<()> {
         let store_id = store_meta.lock().unwrap().store_id.unwrap();
         info!("start raft store thread"; "store_id" => store_id);
@@ -415,6 +421,8 @@ impl Node {
             health_controller,
             concurrency_manager,
             resource_controller,
+            auto_split_controller,
+            collector_reg_handle,
         )?;
         Ok(())
     }

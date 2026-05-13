@@ -54,6 +54,7 @@ use raftstore::{
     },
 };
 use resource_control::ResourceController;
+use resource_metering::CollectorRegHandle;
 use rfengine::{REGION_META_KEY_BYTE, TRUNCATE_ALL_INDEX};
 use sst_importer::SstImporter;
 use tikv_util::{
@@ -77,7 +78,7 @@ use crate::{
     store::{
         config_manager::RfstoreConfigManager,
         metrics::*,
-        worker::{DiskCheckRunner, DiskCheckTask, ReadRunner},
+        worker::{AutoSplitController, DiskCheckRunner, DiskCheckTask, ReadRunner},
     },
 };
 
@@ -152,6 +153,8 @@ impl RaftBatchSystem {
         health_controller: HealthController,
         concurrency_manager: ConcurrencyManager,
         mut resource_controller: ResourceController,
+        auto_split_controller: AutoSplitController,
+        collector_reg_handle: CollectorRegHandle,
     ) -> Result<()> {
         assert!(self.workers.is_none());
         let cfg = self.conf.clone();
@@ -317,6 +320,8 @@ impl RaftBatchSystem {
             pd_client,
             self.router.clone(),
             workers.pd_worker.scheduler(),
+            auto_split_controller,
+            collector_reg_handle,
             concurrency_manager,
             workers.pd_worker.remote(),
             background_worker.remote(),
