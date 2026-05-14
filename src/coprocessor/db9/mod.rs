@@ -3373,6 +3373,27 @@ fn request_surface_validates_sign_pg_return_contract() {
 
 #[cfg(test)]
 #[test]
+fn request_surface_rejects_two_arg_round_trunc_float8_precision() {
+    for function_name in ["round", "trunc"] {
+        let request = test_db9_projection_request(test_db9_func_expr(
+            function_name,
+            Db9TypeKind::Db9TypeKindFloat64,
+            vec![
+                test_db9_column_expr(0, Db9TypeKind::Db9TypeKindFloat64),
+                test_db9_column_expr(1, Db9TypeKind::Db9TypeKindInt64),
+            ],
+        ));
+        let err = validate_db9_request_expression_surface(&request).unwrap_err();
+        assert!(
+            err.to_string().contains("signature is not supported"),
+            "unexpected error for {function_name}: {}",
+            err
+        );
+    }
+}
+
+#[cfg(test)]
+#[test]
 fn request_surface_accepts_pg_regex_backrefs_and_rejects_rust_named_captures() {
     let dynamic_pattern = test_db9_projection_request(test_db9_func_expr(
         "__db9_regex_match",
