@@ -1,19 +1,16 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::sync::Arc;
-
 use api_version::ApiV2;
 use schema::schema::{ColumnInfo, DbInfo, TableInfo};
 use tidb_query_datatype::{
     FieldTypeFlag, FieldTypeTp,
     codec::{
         Datum,
-        mysql::{Duration, Enum, Json, Set, Time, VectorFloat32},
+        mysql::{Duration, Enum, Time},
         table::{append_row_key, encode_row},
     },
     expr::EvalContext,
 };
-use tikv_util::buffer_vec::BufferVec;
 
 use super::{schema_pairs, test_column, test_db, test_named_table};
 
@@ -84,8 +81,6 @@ fn export_all_types_table() -> TableInfo {
         FieldTypeTp::LongLong,
         (FieldTypeFlag::PRIMARY_KEY | FieldTypeFlag::NOT_NULL).bits(),
     );
-    append_all_types_column(&mut columns, "c_null", FieldTypeTp::Null, 0);
-    append_all_types_column(&mut columns, "c_unspecified", FieldTypeTp::Unspecified, 0);
     append_all_types_column(&mut columns, "c_tiny", FieldTypeTp::Tiny, 0);
     append_all_types_column(&mut columns, "c_short", FieldTypeTp::Short, 0);
     append_all_types_column(&mut columns, "c_int24", FieldTypeTp::Int24, 0);
@@ -117,20 +112,18 @@ fn export_all_types_table() -> TableInfo {
     append_all_types_column(&mut columns, "c_longblob", FieldTypeTp::LongBlob, 0);
     let binary_blob_idx =
         append_all_types_column(&mut columns, "c_binary_blob", FieldTypeTp::Blob, 0);
-    append_all_types_column(&mut columns, "c_bit", FieldTypeTp::Bit, 0);
-    append_all_types_column(&mut columns, "c_json", FieldTypeTp::Json, 0);
+    let bit_idx = append_all_types_column(&mut columns, "c_bit", FieldTypeTp::Bit, 0);
+    let wide_bit_idx = append_all_types_column(&mut columns, "c_wide_bit", FieldTypeTp::Bit, 0);
     let enum_idx = append_all_types_column(&mut columns, "c_enum", FieldTypeTp::Enum, 0);
-    let set_idx = append_all_types_column(&mut columns, "c_set", FieldTypeTp::Set, 0);
-    append_all_types_column(&mut columns, "c_geometry", FieldTypeTp::Geometry, 0);
-    append_all_types_column(&mut columns, "c_vector", FieldTypeTp::TiDbVectorFloat32, 0);
 
     columns[decimal_idx].field_type.flen = 12;
     columns[decimal_idx].field_type.decimal = 4;
     columns[duration_idx].field_type.decimal = 6;
     columns[binary_blob_idx].field_type.charset = "binary".to_owned();
     columns[binary_blob_idx].field_type.collate = "binary".to_owned();
+    columns[bit_idx].field_type.flen = 1;
+    columns[wide_bit_idx].field_type.flen = 8;
     columns[enum_idx].field_type.elems = Some(vec!["red".to_owned(), "green".to_owned()]);
-    columns[set_idx].field_type.elems = Some(vec!["read".to_owned(), "write".to_owned()]);
     TableInfo {
         pk_is_handle: true,
         max_col_id: columns.len() as i64,
@@ -163,13 +156,7 @@ fn export_all_types_row(
     append_row_key(&mut key, table_id, handle).unwrap();
 
     let mut eval_ctx = EvalContext::default();
-    let mut set_values = BufferVec::new();
-    for value in ["read", "write"] {
-        set_values.push(value);
-    }
     let row = vec![
-        Datum::Null,
-        Datum::Bytes(b"unspecified-value".to_vec()),
         Datum::I64(1),
         Datum::I64(2),
         Datum::I64(3),
@@ -197,12 +184,9 @@ fn export_all_types_row(
         Datum::Bytes(b"mediumblob-value".to_vec()),
         Datum::Bytes(b"longblob-value".to_vec()),
         Datum::Bytes(vec![0, 159, 146]),
+        Datum::U64(1),
         Datum::U64(0b1010),
-        Datum::Json(Json::from_str_val("json-value").unwrap()),
         Datum::Enum(Enum::new(b"green".to_vec(), 2)),
-        Datum::Set(Set::new(Arc::new(set_values), 0b11)),
-        Datum::Bytes(b"geometry-value".to_vec()),
-        Datum::VectorFloat32(VectorFloat32::copy_from_f32(&[1.0, 2.0, 3.0])),
     ];
     let col_ids = (2..=row.len() as i64 + 1).collect::<Vec<_>>();
     let row_values = std::iter::once(Datum::I64(handle))

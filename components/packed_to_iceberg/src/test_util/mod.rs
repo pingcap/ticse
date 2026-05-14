@@ -24,12 +24,11 @@ use kvengine::{
     test_engine::{ApplyTask, KEYSPACE_ID, new_test_engine_api_v2},
 };
 use kvenginepb::{ChangeSet, PackedBackup};
-use schema::schema::{CiStr, ColumnInfo, DbInfo, FieldType, IndexColumn, IndexInfo, TableInfo};
+use schema::schema::{CiStr, ColumnInfo, DbInfo, FieldType, TableInfo};
 use tidb_query_datatype::{
     FieldTypeFlag, FieldTypeTp,
     codec::{
         Datum,
-        row::v2::encoder_for_test::{Column as RowV2Column, RowEncoder as _},
         table::{append_row_key, encode_row},
     },
     expr::EvalContext,
@@ -131,26 +130,6 @@ pub(crate) fn export_column_names(columns: &ExportColumns) -> Vec<String> {
         .iter()
         .map(|column| column.info.name.o.clone())
         .collect()
-}
-
-pub(crate) fn test_table(columns: Vec<ColumnInfo>) -> TableInfo {
-    TableInfo {
-        id: 42,
-        name: CiStr {
-            o: "t".to_owned(),
-            l: "t".to_owned(),
-        },
-        cols: Some(columns),
-        ..Default::default()
-    }
-}
-
-pub(crate) fn encode_row_v2_for_test(columns: Vec<RowV2Column>) -> Vec<u8> {
-    let mut value = Vec::new();
-    value
-        .write_row(&mut EvalContext::default(), columns)
-        .expect("row-format-v2 test row should encode");
-    value
 }
 
 pub(crate) fn test_db(id: i64, name: &str, tables: Vec<TableInfo>) -> DbInfo {
@@ -629,23 +608,6 @@ impl StoredPublishedIcebergTable {
         );
     }
 
-    pub(crate) fn assert_schema_uses_fresh_field_ids(
-        &self,
-        highest_field_id: i32,
-        original_field_id: i32,
-    ) {
-        assert_eq!(
-            self.metadata.current_schema().highest_field_id(),
-            highest_field_id
-        );
-        assert!(
-            self.metadata
-                .current_schema()
-                .field_by_id(original_field_id)
-                .is_none()
-        );
-    }
-
     pub(crate) fn assert_manifest_counts(
         &self,
         manifest_list_entries: usize,
@@ -760,38 +722,4 @@ pub(crate) fn schema_pairs(keyspace_id: u32, dbs: &[DbInfo]) -> Vec<(Vec<u8>, Ve
         }
     }
     pairs
-}
-
-pub(crate) fn test_index_column(offset: isize, name: &str) -> IndexColumn {
-    IndexColumn {
-        name: CiStr {
-            o: name.to_owned(),
-            l: name.to_lowercase(),
-        },
-        offset,
-        length: -1,
-    }
-}
-
-pub(crate) fn test_primary_index(idx_cols: Vec<IndexColumn>) -> IndexInfo {
-    IndexInfo {
-        id: 1,
-        idx_name: CiStr {
-            o: "PRIMARY".to_owned(),
-            l: "primary".to_owned(),
-        },
-        tbl_name: CiStr {
-            o: "t".to_owned(),
-            l: "t".to_owned(),
-        },
-        idx_cols,
-        state: Default::default(),
-        is_unique: true,
-        is_primary: true,
-        is_invisible: false,
-        is_global: false,
-        mv_index: None,
-        vector_index: None,
-        full_text_index: None,
-    }
 }

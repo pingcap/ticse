@@ -10,8 +10,8 @@ use iceberg::{
     },
 };
 use parquet::{arrow::arrow_to_parquet_schema, schema::types::Type as ParquetSchemaType};
-use schema::schema::ColumnInfo;
-use tidb_query_datatype::{FieldTypeFlag, FieldTypeTp};
+use schema::schema::{ColumnInfo, convert_column_infos_to_tipb};
+use tidb_query_datatype::{FieldTypeAccessor, FieldTypeFlag, FieldTypeTp, UNSPECIFIED_LENGTH};
 
 use crate::{ErrorKind, ParquetPhysicalType, ParquetTypeConversionError, Result, ResultContext};
 
@@ -60,6 +60,9 @@ pub(crate) mod tidb_to_iceberg {
             Some(FieldTypeTp::Float) => Ok(IcebergSpecPrimitiveType::Float),
             Some(FieldTypeTp::Double) => Ok(IcebergSpecPrimitiveType::Double),
             Some(FieldTypeTp::Date | FieldTypeTp::NewDate) => Ok(IcebergSpecPrimitiveType::Date),
+            // TiDB row decoding has already materialized the session-visible
+            // wall-clock value. Iceberg `timestamp` keeps that value without
+            // adding a UTC adjustment.
             Some(FieldTypeTp::DateTime | FieldTypeTp::Timestamp) => {
                 Ok(IcebergSpecPrimitiveType::Timestamp)
             }
@@ -71,28 +74,29 @@ pub(crate) mod tidb_to_iceberg {
                 | FieldTypeTp::MediumBlob
                 | FieldTypeTp::LongBlob
                 | FieldTypeTp::Blob,
-            ) if is_textual_column(column) => Ok(IcebergSpecPrimitiveType::String),
-            Some(
-                FieldTypeTp::VarChar
-                | FieldTypeTp::VarString
-                | FieldTypeTp::String
-                | FieldTypeTp::TinyBlob
-                | FieldTypeTp::MediumBlob
-                | FieldTypeTp::LongBlob
-                | FieldTypeTp::Blob
-                | FieldTypeTp::Geometry,
-            ) => Ok(IcebergSpecPrimitiveType::Binary),
+            ) => {
+                let tipb_column = tipb_column_info(column)?;
+                if tipb_column.is_non_binary_string_like() {
+                    Ok(IcebergSpecPrimitiveType::String)
+                } else {
+                    Ok(IcebergSpecPrimitiveType::Binary)
+                }
+            }
+            Some(FieldTypeTp::Duration) => Ok(IcebergSpecPrimitiveType::Long),
+            Some(FieldTypeTp::Bit) => iceberg_bit_type(column),
+            Some(FieldTypeTp::NewDecimal) => iceberg_decimal_type(column),
+            Some(FieldTypeTp::Enum) => Ok(IcebergSpecPrimitiveType::String),
             Some(
                 FieldTypeTp::Unspecified
                 | FieldTypeTp::Null
-                | FieldTypeTp::Duration
-                | FieldTypeTp::Bit
                 | FieldTypeTp::Json
-                | FieldTypeTp::NewDecimal
-                | FieldTypeTp::Enum
                 | FieldTypeTp::Set
+                | FieldTypeTp::Geometry
                 | FieldTypeTp::TiDbVectorFloat32,
-            ) => Ok(IcebergSpecPrimitiveType::String),
+            ) => Err(unsupported_tidb_type(
+                column,
+                FieldTypeTp::from_i32(column.field_type.tp).expect("matched known TiDB type"),
+            )),
             other => Err(ErrorKind::RawMessage(
                 format_args!(
                     "column {} has unknown TiDB type {:?}; known TiDB types are all mapped in type_codec::tidb_to_iceberg",
@@ -104,24 +108,79 @@ pub(crate) mod tidb_to_iceberg {
         }
     }
 
-    fn is_textual_column(column: &ColumnInfo) -> bool {
-        matches!(
-            FieldTypeTp::from_i32(column.field_type.tp),
-            Some(
-                FieldTypeTp::VarChar
-                    | FieldTypeTp::VarString
-                    | FieldTypeTp::String
-                    | FieldTypeTp::TinyBlob
-                    | FieldTypeTp::MediumBlob
-                    | FieldTypeTp::LongBlob
-                    | FieldTypeTp::Blob
-            )
-        ) && !is_binary_column(column)
+    fn tipb_column_info(column: &ColumnInfo) -> Result<tipb::ColumnInfo> {
+        let mut columns = convert_column_infos_to_tipb(std::slice::from_ref(column), false)
+            .map_err(|err| {
+                ErrorKind::RawMessage(
+                    format_args!(
+                        "failed to convert column {} metadata to TiPB ColumnInfo: {err}",
+                        column.name.o
+                    )
+                    .to_string(),
+                )
+            })?;
+        Ok(columns
+            .pop()
+            .expect("one input column produces one TiPB column"))
     }
 
-    fn is_binary_column(column: &ColumnInfo) -> bool {
-        column.field_type.charset.eq_ignore_ascii_case("binary")
-            || column.field_type.collate.eq_ignore_ascii_case("binary")
+    fn iceberg_bit_type(column: &ColumnInfo) -> Result<IcebergSpecPrimitiveType> {
+        let width = column.field_type.flen as isize;
+        if matches!(width, UNSPECIFIED_LENGTH | 0 | 1) {
+            Ok(IcebergSpecPrimitiveType::Boolean)
+        } else {
+            Ok(IcebergSpecPrimitiveType::Long)
+        }
+    }
+
+    fn iceberg_decimal_type(column: &ColumnInfo) -> Result<IcebergSpecPrimitiveType> {
+        let precision = column.field_type.flen as isize;
+        let scale = column.field_type.decimal as isize;
+        if precision < 1 {
+            return Err(ErrorKind::RawMessage(
+                format_args!(
+                    "column {} has invalid TiDB decimal precision {precision}",
+                    column.name.o
+                )
+                .to_string(),
+            )
+            .into());
+        }
+        if !(0..=precision).contains(&scale) {
+            return Err(ErrorKind::RawMessage(
+                format_args!(
+                    "column {} has invalid TiDB decimal scale {scale} for precision {precision}",
+                    column.name.o
+                )
+                .to_string(),
+            )
+            .into());
+        }
+        if precision > 38 {
+            return Err(ErrorKind::RawMessage(
+                format_args!(
+                    "column {} has unsupported TiDB decimal precision {precision}; Iceberg decimal supports precision up to 38",
+                    column.name.o
+                )
+                .to_string(),
+            )
+            .into());
+        }
+        Ok(IcebergSpecPrimitiveType::Decimal {
+            precision: precision as u32,
+            scale: scale as u32,
+        })
+    }
+
+    fn unsupported_tidb_type(column: &ColumnInfo, tp: FieldTypeTp) -> crate::Error {
+        ErrorKind::RawMessage(
+            format_args!(
+                "column {} has unsupported TiDB type {tp:?} for packed Iceberg export",
+                column.name.o
+            )
+            .to_string(),
+        )
+        .into()
     }
 }
 
@@ -173,14 +232,29 @@ pub(crate) mod iceberg_to_parquet {
             | IcebergSpecPrimitiveType::Timestamptz => Some(ParquetPhysicalType::Int64),
             IcebergSpecPrimitiveType::Float => Some(ParquetPhysicalType::Float),
             IcebergSpecPrimitiveType::Double => Some(ParquetPhysicalType::Double),
+            IcebergSpecPrimitiveType::Decimal { precision, .. } => {
+                decimal_physical_type(*precision)
+            }
             IcebergSpecPrimitiveType::String | IcebergSpecPrimitiveType::Binary => {
                 Some(ParquetPhysicalType::ByteArray)
             }
-            IcebergSpecPrimitiveType::Decimal { .. }
-            | IcebergSpecPrimitiveType::TimestampNs
+            IcebergSpecPrimitiveType::TimestampNs
             | IcebergSpecPrimitiveType::TimestamptzNs
             | IcebergSpecPrimitiveType::Uuid
             | IcebergSpecPrimitiveType::Fixed(_) => None,
+        }
+    }
+
+    pub(crate) fn decimal_physical_type(precision: u32) -> Option<ParquetPhysicalType> {
+        if !(1..=38).contains(&precision) {
+            return None;
+        }
+        if precision > 1 && precision <= 9 {
+            Some(ParquetPhysicalType::Int32)
+        } else if precision <= 18 {
+            Some(ParquetPhysicalType::Int64)
+        } else {
+            Some(ParquetPhysicalType::FixedLenByteArray)
         }
     }
 }
@@ -191,64 +265,148 @@ mod tests {
     use crate::test_util::test_column;
 
     #[test]
-    fn tidb_type_mapping_covers_every_known_field_type() {
-        let unmapped = (0..=255)
-            .filter_map(FieldTypeTp::from_i32)
-            .filter_map(|tp| {
-                let column = test_column(1, 0, "c", tp, 0);
-                tidb_to_iceberg::iceberg_primitive_type(&column)
-                    .err()
-                    .map(|err| format!("{tp:?}: {err:?}"))
-            })
-            .collect::<Vec<_>>();
+    fn tidb_type_mapping_uses_supported_iceberg_primitives() {
+        let mut decimal = test_column(1, 0, "c_decimal", FieldTypeTp::NewDecimal, 0);
+        decimal.field_type.flen = 12;
+        decimal.field_type.decimal = 4;
+        let mut bit = test_column(1, 0, "c_bit", FieldTypeTp::Bit, 0);
+        bit.field_type.flen = 1;
+        let mut wide_bit = test_column(1, 0, "c_wide_bit", FieldTypeTp::Bit, 0);
+        wide_bit.field_type.flen = 8;
 
-        assert!(unmapped.is_empty(), "unmapped TiDB types: {unmapped:?}");
+        let cases = [
+            (
+                test_column(1, 0, "c", FieldTypeTp::Tiny, 0),
+                IcebergSpecPrimitiveType::Long,
+            ),
+            (
+                test_column(1, 0, "c", FieldTypeTp::Short, 0),
+                IcebergSpecPrimitiveType::Long,
+            ),
+            (
+                test_column(1, 0, "c", FieldTypeTp::Int24, 0),
+                IcebergSpecPrimitiveType::Long,
+            ),
+            (
+                test_column(1, 0, "c", FieldTypeTp::Long, 0),
+                IcebergSpecPrimitiveType::Long,
+            ),
+            (
+                test_column(1, 0, "c", FieldTypeTp::LongLong, 0),
+                IcebergSpecPrimitiveType::Long,
+            ),
+            (
+                test_column(1, 0, "c", FieldTypeTp::Year, 0),
+                IcebergSpecPrimitiveType::Long,
+            ),
+            (
+                test_column(1, 0, "c", FieldTypeTp::Duration, 0),
+                IcebergSpecPrimitiveType::Long,
+            ),
+            (
+                test_column(1, 0, "c", FieldTypeTp::Float, 0),
+                IcebergSpecPrimitiveType::Float,
+            ),
+            (
+                test_column(1, 0, "c", FieldTypeTp::Double, 0),
+                IcebergSpecPrimitiveType::Double,
+            ),
+            (
+                test_column(1, 0, "c", FieldTypeTp::Date, 0),
+                IcebergSpecPrimitiveType::Date,
+            ),
+            (
+                test_column(1, 0, "c", FieldTypeTp::NewDate, 0),
+                IcebergSpecPrimitiveType::Date,
+            ),
+            (
+                test_column(1, 0, "c", FieldTypeTp::DateTime, 0),
+                IcebergSpecPrimitiveType::Timestamp,
+            ),
+            (
+                test_column(1, 0, "c", FieldTypeTp::Timestamp, 0),
+                IcebergSpecPrimitiveType::Timestamp,
+            ),
+            (
+                test_column(1, 0, "c", FieldTypeTp::VarChar, 0),
+                IcebergSpecPrimitiveType::String,
+            ),
+            (
+                test_column(1, 0, "c", FieldTypeTp::VarString, 0),
+                IcebergSpecPrimitiveType::String,
+            ),
+            (
+                test_column(1, 0, "c", FieldTypeTp::String, 0),
+                IcebergSpecPrimitiveType::String,
+            ),
+            (
+                test_column(1, 0, "c", FieldTypeTp::TinyBlob, 0),
+                IcebergSpecPrimitiveType::String,
+            ),
+            (
+                test_column(1, 0, "c", FieldTypeTp::MediumBlob, 0),
+                IcebergSpecPrimitiveType::String,
+            ),
+            (
+                test_column(1, 0, "c", FieldTypeTp::LongBlob, 0),
+                IcebergSpecPrimitiveType::String,
+            ),
+            (
+                test_column(1, 0, "c", FieldTypeTp::Blob, 0),
+                IcebergSpecPrimitiveType::String,
+            ),
+            (
+                test_column(1, 0, "c", FieldTypeTp::Enum, 0),
+                IcebergSpecPrimitiveType::String,
+            ),
+            (bit, IcebergSpecPrimitiveType::Boolean),
+            (wide_bit, IcebergSpecPrimitiveType::Long),
+            (
+                decimal,
+                IcebergSpecPrimitiveType::Decimal {
+                    precision: 12,
+                    scale: 4,
+                },
+            ),
+        ];
+
+        for (column, expected) in cases {
+            assert_eq!(
+                tidb_to_iceberg::iceberg_primitive_type(&column).unwrap(),
+                expected,
+                "unexpected Iceberg mapping for {}",
+                column.name.o
+            );
+        }
     }
 
     #[test]
-    fn tidb_type_mapping_uses_documented_iceberg_primitives() {
-        let cases = [
-            (FieldTypeTp::Unspecified, IcebergSpecPrimitiveType::String),
-            (FieldTypeTp::Null, IcebergSpecPrimitiveType::String),
-            (FieldTypeTp::Tiny, IcebergSpecPrimitiveType::Long),
-            (FieldTypeTp::Short, IcebergSpecPrimitiveType::Long),
-            (FieldTypeTp::Int24, IcebergSpecPrimitiveType::Long),
-            (FieldTypeTp::Long, IcebergSpecPrimitiveType::Long),
-            (FieldTypeTp::LongLong, IcebergSpecPrimitiveType::Long),
-            (FieldTypeTp::Year, IcebergSpecPrimitiveType::Long),
-            (FieldTypeTp::Float, IcebergSpecPrimitiveType::Float),
-            (FieldTypeTp::Double, IcebergSpecPrimitiveType::Double),
-            (FieldTypeTp::Date, IcebergSpecPrimitiveType::Date),
-            (FieldTypeTp::NewDate, IcebergSpecPrimitiveType::Date),
-            (FieldTypeTp::DateTime, IcebergSpecPrimitiveType::Timestamp),
-            (FieldTypeTp::Timestamp, IcebergSpecPrimitiveType::Timestamp),
-            (FieldTypeTp::Duration, IcebergSpecPrimitiveType::String),
-            (FieldTypeTp::Bit, IcebergSpecPrimitiveType::String),
-            (FieldTypeTp::Json, IcebergSpecPrimitiveType::String),
-            (FieldTypeTp::NewDecimal, IcebergSpecPrimitiveType::String),
-            (FieldTypeTp::Enum, IcebergSpecPrimitiveType::String),
-            (FieldTypeTp::Set, IcebergSpecPrimitiveType::String),
-            (
-                FieldTypeTp::TiDbVectorFloat32,
-                IcebergSpecPrimitiveType::String,
-            ),
-            (FieldTypeTp::TinyBlob, IcebergSpecPrimitiveType::String),
-            (FieldTypeTp::MediumBlob, IcebergSpecPrimitiveType::String),
-            (FieldTypeTp::LongBlob, IcebergSpecPrimitiveType::String),
-            (FieldTypeTp::Blob, IcebergSpecPrimitiveType::String),
-            (FieldTypeTp::Geometry, IcebergSpecPrimitiveType::Binary),
-            (FieldTypeTp::VarChar, IcebergSpecPrimitiveType::String),
-            (FieldTypeTp::VarString, IcebergSpecPrimitiveType::String),
-            (FieldTypeTp::String, IcebergSpecPrimitiveType::String),
-        ];
-
-        for (tp, expected) in cases {
+    fn tidb_type_mapping_rejects_unsupported_types() {
+        for tp in [
+            FieldTypeTp::Unspecified,
+            FieldTypeTp::Null,
+            FieldTypeTp::Json,
+            FieldTypeTp::Set,
+            FieldTypeTp::Geometry,
+            FieldTypeTp::TiDbVectorFloat32,
+        ] {
             let column = test_column(1, 0, "c", tp, 0);
-            assert_eq!(
-                tidb_to_iceberg::iceberg_primitive_type(&column).unwrap(),
-                expected
+            let err = tidb_to_iceberg::iceberg_primitive_type(&column).unwrap_err();
+            assert!(
+                err.to_string().contains("unsupported TiDB type"),
+                "unexpected error for {tp:?}: {err}"
             );
         }
+
+        let mut wide_decimal = test_column(1, 0, "c_decimal", FieldTypeTp::NewDecimal, 0);
+        wide_decimal.field_type.flen = 39;
+        wide_decimal.field_type.decimal = 4;
+        assert!(
+            tidb_to_iceberg::iceberg_primitive_type(&wide_decimal)
+                .unwrap_err()
+                .to_string()
+                .contains("precision up to 38")
+        );
     }
 
     #[test]
@@ -322,7 +480,35 @@ mod tests {
             ),
             (
                 IcebergSpecPrimitiveType::Decimal {
-                    precision: 10,
+                    precision: 1,
+                    scale: 0,
+                },
+                Some(ParquetPhysicalType::Int64),
+            ),
+            (
+                IcebergSpecPrimitiveType::Decimal {
+                    precision: 9,
+                    scale: 2,
+                },
+                Some(ParquetPhysicalType::Int32),
+            ),
+            (
+                IcebergSpecPrimitiveType::Decimal {
+                    precision: 18,
+                    scale: 2,
+                },
+                Some(ParquetPhysicalType::Int64),
+            ),
+            (
+                IcebergSpecPrimitiveType::Decimal {
+                    precision: 19,
+                    scale: 2,
+                },
+                Some(ParquetPhysicalType::FixedLenByteArray),
+            ),
+            (
+                IcebergSpecPrimitiveType::Decimal {
+                    precision: 39,
                     scale: 2,
                 },
                 None,

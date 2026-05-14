@@ -10,8 +10,8 @@ use iceberg::spec::PrimitiveType as IcebergSpecPrimitiveType;
 use parquet::{
     basic::Compression as ParquetCompression,
     data_type::{
-        BoolType, ByteArray, ByteArrayType, DataType as ParquetDataType, DoubleType, FloatType,
-        Int32Type, Int64Type,
+        BoolType, ByteArray, ByteArrayType, DataType as ParquetDataType, DoubleType,
+        FixedLenByteArray, FixedLenByteArrayType, FloatType, Int32Type, Int64Type,
     },
     file::{
         properties::WriterProperties,
@@ -279,6 +279,38 @@ fn integer_out_of_range(column: &IcebergColumn, row_idx: usize, value: u64) -> c
     .into()
 }
 
+fn decimal_out_of_physical_range(
+    column: &IcebergColumn,
+    row_idx: usize,
+    value: i128,
+    physical_type: ParquetPhysicalType,
+) -> crate::Error {
+    ErrorKind::RawMessage(
+        format_args!(
+            "row {row_idx} column {} decimal value {value} does not fit parquet {physical_type} encoding",
+            column.field.name
+        )
+        .to_string(),
+    )
+    .into()
+}
+
+fn invalid_decimal_value(
+    column: &IcebergColumn,
+    row_idx: usize,
+    value: &tidb_query_datatype::codec::mysql::Decimal,
+    reason: impl std::fmt::Display,
+) -> crate::Error {
+    ErrorKind::RawMessage(
+        format_args!(
+            "row {row_idx} column {} has invalid decimal value {}: {reason}",
+            column.field.name, value
+        )
+        .to_string(),
+    )
+    .into()
+}
+
 fn invalid_datetime(
     column: &IcebergColumn,
     row_idx: usize,
@@ -336,6 +368,93 @@ fn date_days_since_epoch(
     let epoch = NaiveDate::from_ymd_opt(1970, 1, 1).expect("valid unix epoch date");
     i32::try_from(date.signed_duration_since(epoch).num_days())
         .map_err(|_| integer_out_of_i32_range(column, row_idx, date))
+}
+
+fn decimal_unscaled_i128(
+    column: &IcebergColumn,
+    row_idx: usize,
+    value: &tidb_query_datatype::codec::mysql::Decimal,
+    precision: u32,
+    scale: u32,
+) -> Result<i128> {
+    parse_decimal_to_unscaled_i128(&value.to_string(), precision, scale)
+        .map_err(|reason| invalid_decimal_value(column, row_idx, value, reason))
+}
+
+fn parse_decimal_to_unscaled_i128(
+    text: &str,
+    precision: u32,
+    scale: u32,
+) -> std::result::Result<i128, String> {
+    let (negative, unsigned) = text
+        .strip_prefix('-')
+        .map_or((false, text), |unsigned| (true, unsigned));
+    let (whole, fraction) = unsigned.split_once('.').unwrap_or((unsigned, ""));
+    if whole.is_empty() && fraction.is_empty() {
+        return Err("empty decimal text".to_string());
+    }
+    if !whole.bytes().all(|byte| byte.is_ascii_digit())
+        || !fraction.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return Err("decimal text contains a non-digit".to_string());
+    }
+
+    let scale_len = usize::try_from(scale).map_err(|_| "scale does not fit usize".to_string())?;
+    let mut scaled_fraction = fraction;
+    if fraction.len() > scale_len {
+        let (kept, extra) = fraction.split_at(scale_len);
+        if extra.bytes().any(|byte| byte != b'0') {
+            return Err(
+                format_args!("fraction has more than {scale} significant digit(s)").to_string(),
+            );
+        }
+        scaled_fraction = kept;
+    }
+
+    let mut digits = String::with_capacity(whole.len().saturating_add(scale_len));
+    let whole_without_leading_zeroes = whole.trim_start_matches('0');
+    if whole_without_leading_zeroes.is_empty() {
+        digits.push('0');
+    } else {
+        digits.push_str(whole_without_leading_zeroes);
+    }
+    digits.push_str(scaled_fraction);
+    for _ in scaled_fraction.len()..scale_len {
+        digits.push('0');
+    }
+
+    let significant_digits = digits.trim_start_matches('0').len().max(1);
+    if significant_digits > precision as usize {
+        return Err(format_args!(
+            "precision {significant_digits} exceeds declared precision {precision}"
+        )
+        .to_string());
+    }
+
+    let mut unscaled = 0i128;
+    for digit in digits.bytes() {
+        unscaled = unscaled
+            .checked_mul(10)
+            .and_then(|value| value.checked_add(i128::from(digit - b'0')))
+            .ok_or_else(|| "unscaled decimal overflows i128".to_string())?;
+    }
+    if negative {
+        unscaled
+            .checked_neg()
+            .ok_or_else(|| "unscaled decimal overflows i128".to_string())
+    } else {
+        Ok(unscaled)
+    }
+}
+
+fn decimal_fixed_len_byte_array(unscaled: i128, precision: u32) -> FixedLenByteArray {
+    let byte_len = decimal_byte_len(precision);
+    let bytes = unscaled.to_be_bytes();
+    FixedLenByteArray::from(ByteArray::from(bytes[bytes.len() - byte_len..].to_vec()))
+}
+
+fn decimal_byte_len(precision: u32) -> usize {
+    (((10.0_f64.powi(precision as i32) + 1.0).log2() + 1.0) / 8.0).ceil() as usize
 }
 
 impl PackedExportContext {
@@ -397,6 +516,11 @@ impl ParquetColumnWriterExt for SerializedColumnWriter<'_> {
             Some(ParquetPhysicalType::ByteArray) => {
                 self.write_physical_column::<ByteArrayType>(column, ParquetVals::try_from(column)?)
             }
+            Some(ParquetPhysicalType::FixedLenByteArray) => self
+                .write_physical_column::<FixedLenByteArrayType>(
+                    column,
+                    ParquetVals::try_from(column)?,
+                ),
             None => Err(unsupported_iceberg_primitive(column, iceberg_type)),
         }
     }
@@ -460,6 +584,15 @@ impl ParquetColumnWriterExt for SerializedColumnWriter<'_> {
                 profile.datum_conversion_elapsed += convert_started.elapsed();
                 let write_started = Instant::now();
                 self.write_physical_column::<ByteArrayType>(column, values)?;
+                profile.column_write_elapsed += write_started.elapsed();
+                Ok(())
+            }
+            Some(ParquetPhysicalType::FixedLenByteArray) => {
+                let convert_started = Instant::now();
+                let values = ParquetVals::<FixedLenByteArrayType>::try_from(column)?;
+                profile.datum_conversion_elapsed += convert_started.elapsed();
+                let write_started = Instant::now();
+                self.write_physical_column::<FixedLenByteArrayType>(column, values)?;
                 profile.column_write_elapsed += write_started.elapsed();
                 Ok(())
             }
@@ -614,6 +747,31 @@ impl TryFrom<&IcebergColumn> for ParquetVals<Int32Type> {
                     )),
                 })
             }
+            IcebergSpecPrimitiveType::Decimal { precision, scale }
+                if iceberg_to_parquet::decimal_physical_type(*precision)
+                    == Some(ParquetPhysicalType::Int32) =>
+            {
+                Self::from_column(column, "decimal", |row_idx, value| match value {
+                    Datum::Dec(value) => {
+                        let unscaled =
+                            decimal_unscaled_i128(column, row_idx, value, *precision, *scale)?;
+                        i32::try_from(unscaled).map_err(|_| {
+                            decimal_out_of_physical_range(
+                                column,
+                                row_idx,
+                                unscaled,
+                                ParquetPhysicalType::Int32,
+                            )
+                        })
+                    }
+                    other => Err(unexpected_datum(
+                        column,
+                        row_idx,
+                        ParquetDatumExpectation::Decimal,
+                        other,
+                    )),
+                })
+            }
             IcebergSpecPrimitiveType::Date => {
                 Self::from_column(column, "date", |row_idx, value| match value {
                     Datum::Time(value) => date_days_since_epoch(column, row_idx, *value),
@@ -644,10 +802,36 @@ impl TryFrom<&IcebergColumn> for ParquetVals<Int64Type> {
                     Datum::I64(value) => Ok(*value),
                     Datum::U64(value) => i64::try_from(*value)
                         .map_err(|_| integer_out_of_range(column, row_idx, *value)),
+                    Datum::Dur(value) => Ok(value.to_nanos()),
                     other => Err(unexpected_datum(
                         column,
                         row_idx,
                         ParquetDatumExpectation::Integer,
+                        other,
+                    )),
+                })
+            }
+            IcebergSpecPrimitiveType::Decimal { precision, scale }
+                if iceberg_to_parquet::decimal_physical_type(*precision)
+                    == Some(ParquetPhysicalType::Int64) =>
+            {
+                Self::from_column(column, "decimal", |row_idx, value| match value {
+                    Datum::Dec(value) => {
+                        let unscaled =
+                            decimal_unscaled_i128(column, row_idx, value, *precision, *scale)?;
+                        i64::try_from(unscaled).map_err(|_| {
+                            decimal_out_of_physical_range(
+                                column,
+                                row_idx,
+                                unscaled,
+                                ParquetPhysicalType::Int64,
+                            )
+                        })
+                    }
+                    other => Err(unexpected_datum(
+                        column,
+                        row_idx,
+                        ParquetDatumExpectation::Decimal,
                         other,
                     )),
                 })
@@ -727,6 +911,38 @@ impl TryFrom<&IcebergColumn> for ParquetVals<DoubleType> {
             other => Err(unsupported_physical_encoding(
                 column,
                 ParquetPhysicalType::Double,
+                other,
+            )),
+        }
+    }
+}
+
+impl TryFrom<&IcebergColumn> for ParquetVals<FixedLenByteArrayType> {
+    type Error = crate::Error;
+
+    fn try_from(column: &IcebergColumn) -> std::result::Result<Self, Self::Error> {
+        match iceberg_to_parquet::primitive_type(&column.field)? {
+            IcebergSpecPrimitiveType::Decimal { precision, scale }
+                if iceberg_to_parquet::decimal_physical_type(*precision)
+                    == Some(ParquetPhysicalType::FixedLenByteArray) =>
+            {
+                Self::from_column(column, "decimal", |row_idx, value| match value {
+                    Datum::Dec(value) => {
+                        let unscaled =
+                            decimal_unscaled_i128(column, row_idx, value, *precision, *scale)?;
+                        Ok(decimal_fixed_len_byte_array(unscaled, *precision))
+                    }
+                    other => Err(unexpected_datum(
+                        column,
+                        row_idx,
+                        ParquetDatumExpectation::Decimal,
+                        other,
+                    )),
+                })
+            }
+            other => Err(unsupported_physical_encoding(
+                column,
+                ParquetPhysicalType::FixedLenByteArray,
                 other,
             )),
         }
@@ -869,11 +1085,39 @@ mod tests {
                     vec![Datum::Time(date)],
                 ),
                 test_iceberg_column(
-                    test_iceberg_field(4, "elapsed", false, IcebergSpecPrimitiveType::String),
+                    test_iceberg_field(4, "elapsed", false, IcebergSpecPrimitiveType::Long),
                     vec![Datum::Dur(duration)],
                 ),
                 test_iceberg_column(
-                    test_iceberg_field(5, "payload", false, IcebergSpecPrimitiveType::Binary),
+                    test_iceberg_field(5, "active", false, IcebergSpecPrimitiveType::Boolean),
+                    vec![Datum::U64(1)],
+                ),
+                test_iceberg_column(
+                    test_iceberg_field(
+                        6,
+                        "tax",
+                        false,
+                        IcebergSpecPrimitiveType::Decimal {
+                            precision: 12,
+                            scale: 4,
+                        },
+                    ),
+                    vec![Datum::Dec("12345.6789".parse().unwrap())],
+                ),
+                test_iceberg_column(
+                    test_iceberg_field(
+                        7,
+                        "big_tax",
+                        false,
+                        IcebergSpecPrimitiveType::Decimal {
+                            precision: 20,
+                            scale: 4,
+                        },
+                    ),
+                    vec![Datum::Dec("1234567890123456.7890".parse().unwrap())],
+                ),
+                test_iceberg_column(
+                    test_iceberg_field(8, "payload", false, IcebergSpecPrimitiveType::Binary),
                     vec![Datum::Bytes(vec![0, 159, 146])],
                 ),
             ],
@@ -887,7 +1131,7 @@ mod tests {
             .signed_duration_since(NaiveDate::from_ymd_opt(1970, 1, 1).unwrap())
             .num_days() as i32;
 
-        let expected_duration = duration.to_string();
+        let expected_big_decimal = decimal_fixed_len_byte_array(12345678901234567890i128, 20);
 
         assert_eq!(row.get_float(0).unwrap(), 1.5);
         assert_eq!(row.get_double(1).unwrap(), 2.25);
@@ -895,11 +1139,21 @@ mod tests {
             row.get_column_iter().nth(2).unwrap().1,
             Field::Date(days) if *days == expected_days
         ));
+        assert_eq!(row.get_long(3).unwrap(), duration.to_nanos(),);
+        assert!(row.get_bool(4).unwrap());
         assert_eq!(
-            row.get_string(3).unwrap().as_str(),
-            expected_duration.as_str()
+            row.get_decimal(5).unwrap(),
+            &::parquet::data_type::Decimal::from_i64(123456789, 12, 4)
         );
-        assert_eq!(row.get_bytes(4).unwrap().data(), &[0, 159, 146]);
+        assert_eq!(
+            row.get_decimal(6).unwrap(),
+            &::parquet::data_type::Decimal::from_bytes(
+                ByteArray::from(expected_big_decimal.data()),
+                20,
+                4
+            )
+        );
+        assert_eq!(row.get_bytes(7).unwrap().data(), &[0, 159, 146]);
     }
 
     #[test]

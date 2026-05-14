@@ -14,16 +14,19 @@
 //! | `FLOAT` | `float` | `float` | Preserve TiDB single-precision semantics. |
 //! | `DOUBLE` | `double` | `double` | Preserve TiDB double-precision semantics. |
 //! | `DATE`, `NEWDATE` | `date` | `int32` | Store days since the Unix epoch. |
-//! | `DATETIME`, `TIMESTAMP` | `timestamp` | `int64` | Store microseconds since the Unix epoch without timezone adjustment. |
-//! | Non-binary `CHAR`/`VARCHAR`/`TEXT` families (`VARCHAR`, `VAR_STRING`, `STRING`, non-binary `TINYBLOB`/`BLOB`/`MEDIUMBLOB`/`LONGBLOB`) | `string` | `byte_array` | Store UTF-8 text; invalid bytes are lossily decoded at the Parquet seam. |
-//! | Binary `CHAR`/`VARCHAR`/`TEXT`/`BLOB` families, `GEOMETRY` | `binary` | `byte_array` | Store opaque bytes exactly. |
-//! | `DECIMAL` | `string` | `byte_array` | Preserve exact decimal text until the Parquet seam grows decimal support. |
-//! | `TIME`/`DURATION` | `string` | `byte_array` | Preserve TiDB duration text because Iceberg `time` cannot represent negative or >= 24h durations. |
-//! | `JSON` | `string` | `byte_array` | Store JSON text. |
-//! | `ENUM`, `SET` | `string` | `byte_array` | Store user-visible labels. |
-//! | `BIT` | `string` | `byte_array` | Store the decoded bit value textually. |
-//! | `VECTOR FLOAT32` | `string` | `byte_array` | Store TiDB vector display text until Iceberg vector/list support is added. |
-//! | `NULL`, `UNSPECIFIED` | `string` | `byte_array` | Iceberg has no null/unknown primitive; nullable columns still carry null values through definition levels. |
+//! | `DATETIME`, `TIMESTAMP` | `timestamp` | `int64` | Store the decoded TiDB wall-clock value as microseconds since the Unix epoch, without UTC adjustment. |
+//! | Non-binary `CHAR`/`VARCHAR`/`TEXT` families (`VARCHAR`, `VAR_STRING`, `STRING`, non-binary `TINYBLOB`/`BLOB`/`MEDIUMBLOB`/`LONGBLOB`) | `string` | `byte_array` | Store UTF-8 text; invalid bytes are lossily decoded when converting to Parquet strings. |
+//! | Binary `CHAR`/`VARCHAR`/`TEXT`/`BLOB` families | `binary` | `byte_array` | Store opaque bytes exactly. |
+//! | `DECIMAL(p, s)` with `p <= 38` | `decimal(p, s)` | `int32`, `int64`, or `fixed_len_byte_array` | Preserve exact decimal values with Iceberg precision and scale. |
+//! | `TIME`/`DURATION` | `long` | `int64` | Store signed TiDB duration nanoseconds, preserving negative and >= 24h durations. |
+//! | `BIT(1)` | `boolean` | `bool` | Store `0` and `1` bit values as booleans. |
+//! | `BIT(n)` for `n > 1` | `long` | `int64` | Store the decoded bit value numerically when it fits signed 64-bit output. |
+//! | `ENUM` | `string` | `byte_array` | Store user-visible labels. |
+//!
+//! `NULL`, `UNSPECIFIED`, `JSON`, `SET`, `GEOMETRY`, `VECTOR FLOAT32`,
+//! and `DECIMAL` with precision above 38 are rejected before publishing because
+//! this crate does not yet have a lossless Iceberg representation for them.
+
 #![feature(let_chains)]
 #![cfg_attr(not(test), allow(dead_code))]
 
@@ -62,7 +65,7 @@ pub use iceberg_files::{
     },
 };
 pub use parquet_files::{IcebergDataFileFacts, IcebergParquetBytes};
-pub use row_schema::ExportRowSchema;
+pub use row_schema::TiDbSchema;
 
 #[cfg(test)]
 mod playgrounds;

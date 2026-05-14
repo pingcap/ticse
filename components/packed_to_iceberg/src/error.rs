@@ -21,6 +21,7 @@ pub enum ParquetPhysicalType {
     Float,
     Double,
     ByteArray,
+    FixedLenByteArray,
 }
 
 impl fmt::Display for ParquetPhysicalType {
@@ -32,6 +33,7 @@ impl fmt::Display for ParquetPhysicalType {
             Self::Float => f.write_str("float"),
             Self::Double => f.write_str("double"),
             Self::ByteArray => f.write_str("byte-array"),
+            Self::FixedLenByteArray => f.write_str("fixed-len-byte-array"),
         }
     }
 }
@@ -43,6 +45,7 @@ pub enum ParquetDatumExpectation {
     Integer,
     Date,
     Datetime,
+    Decimal,
     Floating,
     StringCompatible,
     BinaryCompatible,
@@ -55,6 +58,7 @@ impl fmt::Display for ParquetDatumExpectation {
             Self::Integer => f.write_str("integer"),
             Self::Date => f.write_str("date"),
             Self::Datetime => f.write_str("datetime"),
+            Self::Decimal => f.write_str("decimal"),
             Self::Floating => f.write_str("floating-point"),
             Self::StringCompatible => f.write_str("string-compatible"),
             Self::BinaryCompatible => f.write_str("binary-compatible"),

@@ -12,7 +12,7 @@ use tidb_query_datatype::codec::{
 
 use crate::{
     ErrorKind, Result, ResultContext, iceberg_files::metadata::ObjectLocation,
-    row_schema::ExportRowSchema, type_codec::tidb_to_iceberg,
+    row_schema::TiDbSchema, type_codec::tidb_to_iceberg,
 };
 
 /// A resolved export target with the concrete TiDB table metadata.
@@ -124,8 +124,8 @@ impl ResolvedExportTable {
         self.with_column_filter(ExportColumnFilter::include_column_ids(column_ids)?)
     }
 
-    pub(crate) fn row_schema(&self) -> Result<ExportRowSchema> {
-        ExportRowSchema::new_with_column_filter(&self.table_info, &self.column_filter)
+    pub(crate) fn row_schema(&self) -> Result<TiDbSchema> {
+        TiDbSchema::new_with_column_filter(&self.table_info, &self.column_filter)
     }
 
     /// Derive this table's object-store root under one verified warehouse root.
@@ -193,10 +193,7 @@ pub struct ExportColumns {
 }
 
 impl ExportColumns {
-    pub(crate) fn from_schema_with_capacity(
-        row_schema: &ExportRowSchema,
-        row_capacity: usize,
-    ) -> Self {
+    pub(crate) fn from_schema_with_capacity(row_schema: &TiDbSchema, row_capacity: usize) -> Self {
         Self {
             columns: row_schema
                 .columns
@@ -528,7 +525,7 @@ mod tests {
 
     #[test]
     fn build_iceberg_table_batch_from_export_columns() {
-        let resolved = ResolvedExportTable {
+        let mut resolved = ResolvedExportTable {
             database_id: 7,
             database_name: "Analytics".to_owned(),
             table_info: TableInfo {
@@ -551,6 +548,15 @@ mod tests {
             },
             column_filter: Default::default(),
         };
+        let tax_column = resolved
+            .table_info
+            .cols
+            .as_mut()
+            .unwrap()
+            .get_mut(1)
+            .unwrap();
+        tax_column.field_type.flen = 12;
+        tax_column.field_type.decimal = 4;
         let table_columns = resolved.table_info.cols.as_ref().unwrap();
         let batch = resolved
             .build_iceberg_table_batch(ExportColumns {
@@ -574,7 +580,15 @@ mod tests {
             iceberg_fields(&batch),
             vec![
                 test_iceberg_field(1, "id", true, IcebergSpecPrimitiveType::Long),
-                test_iceberg_field(2, "tax", false, IcebergSpecPrimitiveType::String),
+                test_iceberg_field(
+                    2,
+                    "tax",
+                    false,
+                    IcebergSpecPrimitiveType::Decimal {
+                        precision: 12,
+                        scale: 4,
+                    },
+                ),
                 test_iceberg_field(3, "name", false, IcebergSpecPrimitiveType::String),
             ]
         );

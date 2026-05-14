@@ -588,8 +588,6 @@ fn profile_playground_tpcc_table_sample(
 ) -> Result<PlaygroundTpccCpuProfileReport> {
     assert!(row_limit > 0, "profile row limit must be positive");
     let row_schema = table.row_schema()?;
-    let mut pairs =
-        Vec::with_capacity(row_limit.min(crate::iceberg_files::data::DATA_FILE_ROW_LIMIT));
     let range = TableRowKeyRange::new(ctx.keyspace_id(), table.table_info.id);
     let shard_count = ctx.shard_count(&range);
     let shard_ranges = ctx.shard_scan_ranges_with_metas(&range);
@@ -600,8 +598,8 @@ fn profile_playground_tpcc_table_sample(
         ..Default::default()
     };
     let scan_started = Instant::now();
-    for (meta, shard_range) in shard_ranges {
-        let reader = io.open_shard_reader(read_ts, meta)?;
+    for (meta, shard_range) in &shard_ranges {
+        let reader = io.open_shard_reader(read_ts, meta.clone())?;
         block_on(reader.for_each_visible_kv_in_range_async(
             shard_range.start(),
             shard_range.end(),
@@ -610,7 +608,6 @@ fn profile_playground_tpcc_table_sample(
                 scan.row_count += 1;
                 scan.key_bytes += key.len() as u64;
                 scan.value_bytes += value.len() as u64;
-                pairs.push((key.to_vec(), value.to_vec()));
                 scan.callback_elapsed += callback_started.elapsed();
                 scan.row_count < row_limit as u64
             },
@@ -622,7 +619,49 @@ fn profile_playground_tpcc_table_sample(
     }
     scan.scanner_elapsed = scan_started.elapsed();
 
-    let columns = row_schema.decode_visible_key_values(pairs)?;
+    struct AppendProfileDecodedColumnsVisitor<'a> {
+        columns: &'a mut ExportColumns,
+        remaining_rows: usize,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::row_schema::DecodedColumnBatchVisitor for AppendProfileDecodedColumnsVisitor<'_> {
+        fn next_decode_batch_rows(&mut self) -> usize {
+            self.remaining_rows
+                .min(crate::iceberg_files::data::DATA_FILE_ROW_LIMIT)
+        }
+
+        async fn visit_decoded_column_batch(&mut self, batch: ExportColumns) -> Result<bool> {
+            let appended_rows = self.columns.append_decoded_batch(batch)?;
+            self.remaining_rows = self.remaining_rows.saturating_sub(appended_rows);
+            Ok(self.remaining_rows > 0)
+        }
+    }
+
+    let decoded_row_limit = usize::try_from(scan.row_count)
+        .unwrap_or(row_limit)
+        .min(row_limit);
+    let mut columns = ExportColumns::from_schema_with_capacity(&row_schema, decoded_row_limit);
+    let mut visitor = AppendProfileDecodedColumnsVisitor {
+        columns: &mut columns,
+        remaining_rows: decoded_row_limit,
+    };
+    for (meta, shard_range) in shard_ranges {
+        if visitor.remaining_rows == 0 {
+            break;
+        }
+        let Some(snapshot_range) = block_on(io.open_shard_snapshot_range(meta, &shard_range))?
+        else {
+            continue;
+        };
+        block_on(row_schema.visit_snapshot_range_decoded_batches(
+            read_ts,
+            snapshot_range.snap,
+            &snapshot_range.start,
+            &snapshot_range.end,
+            &mut visitor,
+        ))?;
+    }
     let batch = table
         .build_iceberg_table_batch(columns)?
         .into_fresh_field_ids()?;
@@ -978,7 +1017,7 @@ fn playground_budget_cannot_complete(
 }
 
 fn table_supports_iceberg_batch(table: &TableInfo) -> bool {
-    ExportRowSchema::new(table)
+    TiDbSchema::new(table)
         .and_then(|schema| {
             schema
                 .columns

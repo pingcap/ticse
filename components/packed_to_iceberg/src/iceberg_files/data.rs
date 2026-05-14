@@ -17,8 +17,8 @@ use tokio::sync::mpsc;
 
 use super::metadata::{IcebergTableLocation, ObjectLocation};
 use crate::{
-    ErrorKind, ExportColumns, ExportRowSchema, IcebergColumnBatch, IcebergDataFileFacts,
-    ResolvedExportTable, Result, ResultContext, context::PackedExportIo, export::TableRowKeyRange,
+    ErrorKind, ExportColumns, IcebergColumnBatch, IcebergDataFileFacts, ResolvedExportTable,
+    Result, ResultContext, TiDbSchema, context::PackedExportIo, export::TableRowKeyRange,
     row_schema::DecodedColumnBatchVisitor,
 };
 
@@ -167,7 +167,7 @@ pub(super) struct ScannedShardBatch {
 struct ShardScanStream {
     table: Arc<ResolvedExportTable>,
     schema_batch: Arc<IcebergColumnBatch>,
-    row_schema: ExportRowSchema,
+    row_schema: TiDbSchema,
     shard_idx: usize,
     shard_id: u64,
     shard_data_sequence: u64,
@@ -274,7 +274,7 @@ async fn send_scan_batch(
     sender.send(batch).await.is_ok()
 }
 
-fn new_data_file_columns(row_schema: &ExportRowSchema, row_limit: usize) -> ExportColumns {
+fn new_data_file_columns(row_schema: &TiDbSchema, row_limit: usize) -> ExportColumns {
     ExportColumns::from_schema_with_capacity(row_schema, row_limit.min(16_384))
 }
 

@@ -1,7 +1,7 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
 use ::parquet::{
-    data_type::ByteArray,
+    data_type::{ByteArray, Decimal as ParquetDecimal},
     file::reader::{FileReader, SerializedFileReader},
     record::Field as ParquetRecordField,
 };
@@ -198,6 +198,11 @@ fn expected_parquet_field(
         IcebergSpecPrimitiveType::Long => match value {
             Datum::I64(value) => ParquetRecordField::Long(*value),
             Datum::U64(value) => ParquetRecordField::Long(i64::try_from(*value).unwrap()),
+            Datum::Dur(value) => ParquetRecordField::Long(value.to_nanos()),
+            other => unexpected_expected_parquet_value(column, row_idx, other),
+        },
+        IcebergSpecPrimitiveType::Decimal { precision, scale } => match value {
+            Datum::Dec(value) => expected_parquet_decimal(value, precision, scale),
             other => unexpected_expected_parquet_value(column, row_idx, other),
         },
         IcebergSpecPrimitiveType::Date => match value {
@@ -239,9 +244,7 @@ fn expected_parquet_string(value: &Datum) -> String {
         Datum::I64(value) => value.to_string(),
         Datum::U64(value) => value.to_string(),
         Datum::F64(value) => value.to_string(),
-        Datum::Dur(value) => value.to_string(),
         Datum::Bytes(value) => String::from_utf8_lossy(value).into_owned(),
-        Datum::Dec(value) => value.to_string(),
         Datum::Time(value) => value.to_string(),
         Datum::Json(value) => value.to_string(),
         Datum::VectorFloat32(value) => value.to_string(),
@@ -249,6 +252,114 @@ fn expected_parquet_string(value: &Datum) -> String {
         Datum::Set(value) => value.to_string(),
         other => panic!("unexpected string-compatible parquet datum {other:?}"),
     }
+}
+
+fn expected_parquet_decimal(
+    value: &tidb_query_datatype::codec::mysql::Decimal,
+    precision: u32,
+    scale: u32,
+) -> ParquetRecordField {
+    let unscaled = decimal_unscaled_i128(value, precision, scale);
+    let precision = i32::try_from(precision).unwrap();
+    let scale = i32::try_from(scale).unwrap();
+    let decimal = if precision > 1 && precision <= 9 {
+        ParquetDecimal::from_i32(i32::try_from(unscaled).unwrap(), precision, scale)
+    } else if precision <= 18 {
+        ParquetDecimal::from_i64(i64::try_from(unscaled).unwrap(), precision, scale)
+    } else {
+        ParquetDecimal::from_bytes(
+            decimal_fixed_len_byte_array(unscaled, precision),
+            precision,
+            scale,
+        )
+    };
+    ParquetRecordField::Decimal(decimal)
+}
+
+fn decimal_unscaled_i128(
+    value: &tidb_query_datatype::codec::mysql::Decimal,
+    precision: u32,
+    scale: u32,
+) -> i128 {
+    parse_decimal_to_unscaled_i128(&value.to_string(), precision, scale).unwrap_or_else(|reason| {
+        panic!(
+            "fixture decimal value {} does not fit decimal({precision}, {scale}): {reason}",
+            value
+        )
+    })
+}
+
+fn parse_decimal_to_unscaled_i128(
+    text: &str,
+    precision: u32,
+    scale: u32,
+) -> std::result::Result<i128, String> {
+    let (negative, unsigned) = text
+        .strip_prefix('-')
+        .map_or((false, text), |unsigned| (true, unsigned));
+    let (whole, fraction) = unsigned.split_once('.').unwrap_or((unsigned, ""));
+    if !whole.bytes().all(|byte| byte.is_ascii_digit())
+        || !fraction.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return Err("decimal text contains a non-digit".to_string());
+    }
+
+    let scale_len = usize::try_from(scale).map_err(|_| "scale does not fit usize".to_string())?;
+    let mut scaled_fraction = fraction;
+    if fraction.len() > scale_len {
+        let (kept, extra) = fraction.split_at(scale_len);
+        if extra.bytes().any(|byte| byte != b'0') {
+            return Err(
+                format_args!("fraction has more than {scale} significant digit(s)").to_string(),
+            );
+        }
+        scaled_fraction = kept;
+    }
+
+    let mut digits = String::with_capacity(whole.len().saturating_add(scale_len));
+    let whole_without_leading_zeroes = whole.trim_start_matches('0');
+    if whole_without_leading_zeroes.is_empty() {
+        digits.push('0');
+    } else {
+        digits.push_str(whole_without_leading_zeroes);
+    }
+    digits.push_str(scaled_fraction);
+    for _ in scaled_fraction.len()..scale_len {
+        digits.push('0');
+    }
+
+    let significant_digits = digits.trim_start_matches('0').len().max(1);
+    if significant_digits > precision as usize {
+        return Err(format_args!(
+            "precision {significant_digits} exceeds declared precision {precision}"
+        )
+        .to_string());
+    }
+
+    let mut unscaled = 0i128;
+    for digit in digits.bytes() {
+        unscaled = unscaled
+            .checked_mul(10)
+            .and_then(|value| value.checked_add(i128::from(digit - b'0')))
+            .ok_or_else(|| "unscaled decimal overflows i128".to_string())?;
+    }
+    if negative {
+        unscaled
+            .checked_neg()
+            .ok_or_else(|| "unscaled decimal overflows i128".to_string())
+    } else {
+        Ok(unscaled)
+    }
+}
+
+fn decimal_fixed_len_byte_array(unscaled: i128, precision: i32) -> ByteArray {
+    let byte_len = decimal_byte_len(precision);
+    let bytes = unscaled.to_be_bytes();
+    ByteArray::from(bytes[bytes.len() - byte_len..].to_vec())
+}
+
+fn decimal_byte_len(precision: i32) -> usize {
+    (((10.0_f64.powi(precision) + 1.0).log2() + 1.0) / 8.0).ceil() as usize
 }
 
 fn column_is_required(column: &ColumnInfo) -> bool {

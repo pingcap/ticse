@@ -2,19 +2,15 @@
 
 use std::sync::Arc;
 
-use api_version::{ApiV1, ApiV2, KvFormat};
+use api_version::{ApiV2, KvFormat};
 use async_trait::async_trait;
-use futures::executor::block_on;
 use kvengine::SnapAccess;
 use kvproto::coprocessor::KeyRange;
 use rfstore::store::RegionSnapshot;
 use schema::schema::{ColumnInfo, TableInfo, convert_column_infos_to_tipb};
-use tidb_query_common::{
-    storage::{IntervalRange, PointRange, Storage},
-    util::convert_to_prefix_next,
-};
+use tidb_query_common::storage::Storage;
 use tidb_query_datatype::{
-    codec::{Datum, table},
+    codec::table,
     expr::{EvalConfig, EvalContext},
 };
 use tidb_query_executors::{
@@ -29,7 +25,6 @@ use crate::{
     export::{ExportColumnFilter, ExportColumns},
 };
 
-const TABLE_SCAN_DECODE_BATCH_ROWS: usize = 8192;
 const UNSPECIFIED_INDEX_COLUMN_LENGTH: isize = -1;
 
 /// Async sink for decoded row batches emitted by the table-scan decoder.
@@ -42,32 +37,16 @@ pub(crate) trait DecodedColumnBatchVisitor {
     async fn visit_decoded_column_batch(&mut self, batch: ExportColumns) -> Result<bool>;
 }
 
-struct CollectDecodedColumnsVisitor<'a> {
-    columns: &'a mut ExportColumns,
-}
-
-#[async_trait]
-impl DecodedColumnBatchVisitor for CollectDecodedColumnsVisitor<'_> {
-    fn next_decode_batch_rows(&mut self) -> usize {
-        TABLE_SCAN_DECODE_BATCH_ROWS
-    }
-
-    async fn visit_decoded_column_batch(&mut self, batch: ExportColumns) -> Result<bool> {
-        self.columns.append_decoded_batch(batch)?;
-        Ok(true)
-    }
-}
-
 /// Decode TiDB record KV pairs into ordered column values for export.
 #[derive(Clone)]
-pub struct ExportRowSchema {
+pub struct TiDbSchema {
     pub(crate) columns: Vec<ColumnInfo>,
     tipb_columns: Vec<tipb::ColumnInfo>,
     primary_column_ids: Vec<i64>,
     primary_prefix_column_ids: Vec<i64>,
 }
 
-impl ExportRowSchema {
+impl TiDbSchema {
     pub fn new(table_info: &TableInfo) -> Result<Self> {
         Self::new_with_column_filter(table_info, &ExportColumnFilter::all())
     }
@@ -119,53 +98,6 @@ impl ExportRowSchema {
             primary_column_ids,
             primary_prefix_column_ids,
         })
-    }
-
-    pub fn decode_api_v1_record_key_value(&self, key: &[u8], value: &[u8]) -> Result<Vec<Datum>> {
-        let mut columns = ExportColumns::from_schema_with_capacity(self, 1);
-        let pairs = vec![(key.to_vec(), value.to_vec())];
-        let range = covering_key_range(&pairs);
-        let storage = KeyValuePairStorage::new(pairs);
-        let mut visitor = CollectDecodedColumnsVisitor {
-            columns: &mut columns,
-        };
-        block_on(self.visit_storage_range_decoded_batches::<ApiV1, _>(
-            storage,
-            range,
-            Some(1),
-            &mut visitor,
-        ))?;
-
-        Ok(columns
-            .columns
-            .into_iter()
-            .map(|mut column| column.values.pop().unwrap_or(Datum::Null))
-            .collect())
-    }
-
-    pub(crate) fn decode_visible_key_values(
-        &self,
-        pairs: Vec<(Vec<u8>, Vec<u8>)>,
-    ) -> Result<ExportColumns> {
-        let mut columns = ExportColumns::from_schema_with_capacity(self, pairs.len());
-        if pairs.is_empty() {
-            self.validate_export_columns_shape(&columns)?;
-            return Ok(columns);
-        }
-
-        let expected_rows = pairs.len();
-        let range = covering_key_range(&pairs);
-        let storage = KeyValuePairStorage::new(pairs);
-        let mut visitor = CollectDecodedColumnsVisitor {
-            columns: &mut columns,
-        };
-        block_on(self.visit_storage_range_decoded_batches::<ApiV2, _>(
-            storage,
-            range,
-            Some(expected_rows),
-            &mut visitor,
-        ))?;
-        Ok(columns)
     }
 
     pub(crate) async fn visit_snapshot_range_decoded_batches(
@@ -315,21 +247,6 @@ impl ExportRowSchema {
         Ok(appended_rows)
     }
 
-    fn validate_export_columns_shape(&self, columns: &ExportColumns) -> Result<()> {
-        if columns.columns.len() != self.tipb_columns.len() {
-            return Err(ErrorKind::RawMessage(
-                format_args!(
-                    "decoded row has {} values but export batch has {} columns",
-                    self.tipb_columns.len(),
-                    columns.columns.len()
-                )
-                .to_string(),
-            )
-            .into());
-        }
-        Ok(())
-    }
-
     fn decode_column_error(
         &self,
         output_index: usize,
@@ -369,113 +286,10 @@ fn key_range_from_bounds(start: &[u8], end: &[u8]) -> KeyRange {
     range
 }
 
-fn covering_key_range(pairs: &[(Vec<u8>, Vec<u8>)]) -> KeyRange {
-    let start = pairs
-        .iter()
-        .map(|(key, _)| key.as_slice())
-        .min()
-        .expect("non-empty pairs must have a start key")
-        .to_vec();
-    let mut end = pairs
-        .iter()
-        .map(|(key, _)| key.as_slice())
-        .max()
-        .expect("non-empty pairs must have an end key")
-        .to_vec();
-    convert_to_prefix_next(&mut end);
-
-    let mut range = KeyRange::default();
-    range.set_start(start);
-    range.set_end(end);
-    range
-}
-
 fn rollback_appended_columns(columns: &mut ExportColumns, appended_columns: usize) {
     for column in columns.columns.iter_mut().take(appended_columns) {
         column.values.pop();
     }
-}
-
-struct KeyValuePairStorage {
-    pairs: Vec<Option<(Vec<u8>, Vec<u8>)>>,
-    cursor: usize,
-    range: IntervalRange,
-    is_key_only: bool,
-}
-
-impl KeyValuePairStorage {
-    fn new(pairs: Vec<(Vec<u8>, Vec<u8>)>) -> Self {
-        Self {
-            pairs: pairs.into_iter().map(Some).collect(),
-            cursor: 0,
-            range: IntervalRange::default(),
-            is_key_only: false,
-        }
-    }
-
-    fn key_in_range(&self, key: &[u8]) -> bool {
-        key >= self.range.lower_inclusive.as_slice() && key < self.range.upper_exclusive.as_slice()
-    }
-}
-
-impl Storage for KeyValuePairStorage {
-    type Statistics = ();
-
-    fn begin_scan(
-        &mut self,
-        _is_backward_scan: bool,
-        is_key_only: bool,
-        range: IntervalRange,
-    ) -> tidb_query_common::storage::Result<()> {
-        self.cursor = 0;
-        self.range = range;
-        self.is_key_only = is_key_only;
-        Ok(())
-    }
-
-    fn scan_next(&mut self) -> tidb_query_common::storage::Result<Option<(Vec<u8>, Vec<u8>)>> {
-        while self.cursor < self.pairs.len() {
-            let index = self.cursor;
-            self.cursor += 1;
-            let Some((key, value)) = self.pairs[index].take() else {
-                continue;
-            };
-            if !self.key_in_range(&key) {
-                continue;
-            }
-            if self.is_key_only {
-                return Ok(Some((key, Vec::new())));
-            }
-            return Ok(Some((key, value)));
-        }
-        Ok(None)
-    }
-
-    fn get(
-        &mut self,
-        is_key_only: bool,
-        range: PointRange,
-    ) -> tidb_query_common::storage::Result<Option<(Vec<u8>, Vec<u8>)>> {
-        let key = range.0;
-        Ok(self
-            .pairs
-            .iter()
-            .filter_map(|pair| pair.as_ref())
-            .find(|(candidate_key, _)| candidate_key == &key)
-            .map(|(key, value)| {
-                if is_key_only {
-                    (key.clone(), Vec::new())
-                } else {
-                    (key.clone(), value.clone())
-                }
-            }))
-    }
-
-    fn met_uncacheable_data(&self) -> Option<bool> {
-        Some(false)
-    }
-
-    fn collect_statistics(&mut self, _dest: &mut Self::Statistics) {}
 }
 
 struct PrimaryIndexColumnRef {
@@ -529,127 +343,5 @@ impl TableInfoExportExt for TableInfo {
                 })
             })
             .collect()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use tidb_query_datatype::{
-        FieldTypeFlag, FieldTypeTp,
-        codec::{
-            Datum,
-            data_type::ScalarValue,
-            datum,
-            row::v2::encoder_for_test::Column as RowV2Column,
-            table::{append_common_handle_row_key, append_row_key, encode_row},
-        },
-        expr::EvalContext,
-    };
-
-    use super::*;
-    use crate::test_util::*;
-
-    #[test]
-    fn decode_row_reconstructs_pk_handle_column() {
-        let table = TableInfo {
-            pk_is_handle: true,
-            ..test_table(vec![
-                test_column(
-                    1,
-                    0,
-                    "id",
-                    FieldTypeTp::LongLong,
-                    (FieldTypeFlag::PRIMARY_KEY | FieldTypeFlag::NOT_NULL).bits(),
-                ),
-                test_column(2, 1, "name", FieldTypeTp::VarChar, 0),
-            ])
-        };
-        let schema = ExportRowSchema::new(&table).unwrap();
-        let value = encode_row(
-            &mut EvalContext::default(),
-            vec![Datum::Bytes(b"alice".to_vec())],
-            &[2],
-        )
-        .unwrap();
-        let mut key = Vec::new();
-        append_row_key(&mut key, 42, 7).unwrap();
-
-        assert_eq!(
-            schema.decode_api_v1_record_key_value(&key, &value).unwrap(),
-            vec![Datum::I64(7), Datum::Bytes(b"alice".to_vec())]
-        );
-    }
-
-    #[test]
-    fn decode_row_reconstructs_row_format_v2_values() {
-        let pk_flag = FieldTypeFlag::PRIMARY_KEY.bits();
-        let table = TableInfo {
-            pk_is_handle: true,
-            ..test_table(vec![
-                test_column(1, 0, "id", FieldTypeTp::LongLong, pk_flag),
-                test_column(2, 1, "name", FieldTypeTp::VarChar, 0),
-                test_column(3, 2, "quantity", FieldTypeTp::LongLong, 0),
-                test_column(4, 3, "note", FieldTypeTp::VarChar, 0),
-                test_column(5, 4, "missing", FieldTypeTp::VarChar, 0),
-            ])
-        };
-        let schema = ExportRowSchema::new(&table).unwrap();
-        let value = encode_row_v2_for_test(vec![
-            RowV2Column::new(2, "alice").with_tp(FieldTypeTp::VarChar),
-            RowV2Column::new(3, 17).with_tp(FieldTypeTp::LongLong),
-            RowV2Column::new(4, ScalarValue::Bytes(None)).with_tp(FieldTypeTp::VarChar),
-        ]);
-        let mut key = Vec::new();
-        append_row_key(&mut key, 42, 7).unwrap();
-
-        assert_eq!(
-            schema.decode_api_v1_record_key_value(&key, &value).unwrap(),
-            vec![
-                Datum::I64(7),
-                Datum::Bytes(b"alice".to_vec()),
-                Datum::I64(17),
-                Datum::Null,
-                Datum::Null,
-            ]
-        );
-    }
-
-    #[test]
-    fn decode_row_reconstructs_common_handle_columns() {
-        let table = TableInfo {
-            is_common_handle: true,
-            index_info: Some(vec![test_primary_index(vec![
-                test_index_column(0, "tenant"),
-                test_index_column(1, "id"),
-            ])]),
-            ..test_table(vec![
-                test_column(1, 0, "tenant", FieldTypeTp::VarChar, 0),
-                test_column(2, 1, "id", FieldTypeTp::LongLong, 0),
-                test_column(3, 2, "name", FieldTypeTp::VarChar, 0),
-            ])
-        };
-        let schema = ExportRowSchema::new(&table).unwrap();
-        let handle = datum::encode_key(
-            &mut EvalContext::default(),
-            &[Datum::Bytes(b"acme".to_vec()), Datum::I64(9)],
-        )
-        .unwrap();
-        let value = encode_row(
-            &mut EvalContext::default(),
-            vec![Datum::Bytes(b"bob".to_vec())],
-            &[3],
-        )
-        .unwrap();
-        let mut key = Vec::new();
-        append_common_handle_row_key(&mut key, 42, &handle).unwrap();
-
-        assert_eq!(
-            schema.decode_api_v1_record_key_value(&key, &value).unwrap(),
-            vec![
-                Datum::Bytes(b"acme".to_vec()),
-                Datum::I64(9),
-                Datum::Bytes(b"bob".to_vec())
-            ]
-        );
     }
 }
