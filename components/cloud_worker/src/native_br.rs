@@ -1541,7 +1541,7 @@ pub mod v1x {
     use serde::{
         Deserialize, Deserializer, Serialize,
         de::{
-            IntoDeserializer,
+            DeserializeOwned, IntoDeserializer,
             value::{MapDeserializer, StrDeserializer},
         },
     };
@@ -2342,8 +2342,49 @@ pub mod v1x {
             with = "serde_with::rust::display_fromstr"
         )]
         case_sensitive: bool,
-        #[serde(default, skip_deserializing)]
+        #[serde(default)]
         table_filter: Vec<String>,
+    }
+
+    #[derive(Deserialize)]
+    struct CreateExportParquetQueryRequest {
+        #[serde(with = "serde_with::rust::display_fromstr")]
+        id: u64,
+        #[serde(alias = "read-ts", with = "serde_with::rust::display_fromstr")]
+        read_ts: u64,
+        #[serde(flatten)]
+        exotic: ExoticSource,
+        #[serde(
+            default,
+            alias = "warehouse-root",
+            skip_serializing_if = "Option::is_none"
+        )]
+        warehouse_root: Option<String>,
+        #[serde(
+            default,
+            alias = "case-sensitive",
+            with = "serde_with::rust::display_fromstr"
+        )]
+        case_sensitive: bool,
+    }
+
+    impl CreateExportParquetQueryRequest {
+        fn into_task_request(self, table_filter: Vec<String>) -> CreateExportParquetRequest {
+            CreateExportParquetRequest {
+                id: self.id,
+                read_ts: self.read_ts,
+                exotic: self.exotic,
+                warehouse_root: self.warehouse_root,
+                case_sensitive: self.case_sensitive,
+                table_filter,
+            }
+        }
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct CreateExportParquetRequestBody {
+        filter: Vec<String>,
     }
 
     #[derive(Serialize, Debug, Deserialize)]
@@ -3045,21 +3086,12 @@ pub mod v1x {
             T::deserialize(de)
         }
 
-        fn repeated_query_params(&self, names: &[&str]) -> Vec<String> {
-            self.raw_req
-                .uri()
-                .query()
-                .map(|query| {
-                    url::form_urlencoded::parse(query.as_bytes())
-                        .filter_map(|(key, value)| {
-                            names
-                                .iter()
-                                .any(|name| key == *name)
-                                .then(|| value.into_owned())
-                        })
-                        .collect()
-                })
-                .unwrap_or_default()
+        async fn json_body<T: DeserializeOwned>(&mut self) -> Result<T> {
+            let body = hyper::body::to_bytes(self.raw_req.body_mut())
+                .await
+                .map_err(|err| Error::CheckError(format!("failed to read request body: {err}")))?;
+            serde_json::from_slice(&body)
+                .map_err(|err| Error::CheckError(format!("invalid request body json: {err}")))
         }
     }
 
@@ -3103,10 +3135,11 @@ pub mod v1x {
         Ok(task)
     }
 
-    async fn handle_export_parquet(ctx: HttpRequestContext) -> HttpResult<Task> {
-        let mut req: CreateExportParquetRequest = ctx.query_params()?;
+    async fn handle_export_parquet(mut ctx: HttpRequestContext) -> HttpResult<Task> {
+        let query: CreateExportParquetQueryRequest = ctx.query_params()?;
+        let body: CreateExportParquetRequestBody = ctx.json_body().await?;
+        let req = query.into_task_request(body.filter);
         check_exotic_backup_path(&req.exotic.exotic_backup)?;
-        req.table_filter = ctx.repeated_query_params(&["filter", "table_filter", "table-filter"]);
         if req.table_filter.is_empty() {
             return Err(Error::CheckError(
                 "export-parquet requires at least one table filter rule".to_string(),
