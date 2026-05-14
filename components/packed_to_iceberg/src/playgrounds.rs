@@ -25,10 +25,7 @@ use super::*;
 use crate::{
     export::TableRowKeyRange,
     parquet_files::PlaygroundParquetEncodeProfile,
-    test_util::{
-        StoredPublishedIcebergTable, StoredSnapshotManifests, block_on,
-        split_iceberg_columnar_batch,
-    },
+    test_util::{StoredPublishedIcebergTable, StoredSnapshotManifests, block_on},
     type_codec::tidb_to_iceberg,
 };
 
@@ -63,35 +60,18 @@ struct PlaygroundTpccTableExportReport {
     elapsed: Duration,
     metadata_location: String,
     data_file_timings: Vec<PackedExportDataFileTiming>,
-    publish_concurrency: Option<PlaygroundPublishConcurrencyLimits>,
     publish_max_file_rows: Option<usize>,
-}
-
-#[derive(Clone, Debug)]
-struct PlaygroundPublishConcurrencyLimits {
-    pending_data_memory_quota_bytes: usize,
 }
 
 #[derive(Clone, Debug, Default)]
 struct PlaygroundTpccPublishOptions {
-    publish_concurrency: Option<PlaygroundPublishConcurrencyLimits>,
     publish_max_file_rows: Option<usize>,
 }
 
 impl PlaygroundTpccPublishOptions {
     fn from_env() -> Self {
         Self {
-            publish_concurrency: playground_publish_concurrency_limits(),
             publish_max_file_rows: playground_publish_max_file_rows(),
-        }
-    }
-
-    fn with_pending_data_memory_quota(pending_data_memory_quota_bytes: usize) -> Self {
-        Self {
-            publish_concurrency: Some(PlaygroundPublishConcurrencyLimits {
-                pending_data_memory_quota_bytes,
-            }),
-            ..Default::default()
         }
     }
 }
@@ -385,14 +365,6 @@ fn playground_scan_decode_profile_mode() -> PlaygroundScanDecodeProfileMode {
     }
 }
 
-fn playground_publish_concurrency_limits() -> Option<PlaygroundPublishConcurrencyLimits> {
-    env::var("PACKED_TO_ICEBERG_PLAYGROUND_PUBLISH_PENDING_DATA_MEMORY_QUOTA_BYTES")
-        .ok()
-        .map(|value| PlaygroundPublishConcurrencyLimits {
-            pending_data_memory_quota_bytes: value.parse::<usize>().unwrap(),
-        })
-}
-
 fn configure_playground_publish_max_file_rows(
     ctx: &mut PackedExportContext,
     table_name: &str,
@@ -406,25 +378,6 @@ fn configure_playground_publish_max_file_rows(
             table_name,
             max_file_rows,
             crate::iceberg_files::data::DATA_FILE_ROW_LIMIT,
-        );
-    }
-}
-
-fn configure_playground_publish_concurrency(
-    ctx: &mut PackedExportContext,
-    table_name: &str,
-    concurrency: Option<&PlaygroundPublishConcurrencyLimits>,
-) {
-    if let Some(concurrency) = concurrency {
-        ctx.set_playground_publish_pending_data_memory_quota(
-            concurrency.pending_data_memory_quota_bytes,
-        )
-        .unwrap();
-        eprintln!(
-            "Playground publish_pending_data_memory_quota table={} pending_data_memory_quota_bytes={} max_quota_bytes={}",
-            table_name,
-            concurrency.pending_data_memory_quota_bytes,
-            crate::iceberg_files::data::DATA_FILE_PLAYGROUND_MAX_PENDING_DATA_MEMORY_QUOTA_BYTES,
         );
     }
 }
@@ -489,9 +442,10 @@ fn publish_playground_tpcc_table_facts(
     ctx: &mut PackedExportContext,
     table: &ResolvedExportTable,
     warehouse_root: &str,
-) -> IcebergMetadataFileFacts {
+) -> PublishedIcebergTableFacts {
+    ctx.set_warehouse_root(warehouse_root).unwrap();
     dfs.get_runtime()
-        .block_on(ctx.publish_table_under(table, warehouse_root))
+        .block_on(ctx.publish_table(table))
         .unwrap()
 }
 
@@ -516,11 +470,6 @@ fn publish_playground_tpcc_table_with_options(
     let shard_count = ctx.shard_count(&range);
     let table_name = format!("{}.{}", table.database_name, table.table_info.name.o);
     configure_playground_publish_max_file_rows(ctx, &table_name, options.publish_max_file_rows);
-    configure_playground_publish_concurrency(
-        ctx,
-        &table_name,
-        options.publish_concurrency.as_ref(),
-    );
     let started = Instant::now();
     let data_file_timings = Arc::new(Mutex::new(Vec::new()));
     ctx.set_publish_progress_observer({
@@ -569,7 +518,6 @@ fn publish_playground_tpcc_table_with_options(
         elapsed: started.elapsed(),
         metadata_location,
         data_file_timings,
-        publish_concurrency: options.publish_concurrency.clone(),
         publish_max_file_rows: options.publish_max_file_rows,
     }
 }
@@ -611,12 +559,6 @@ fn print_playground_tpcc_table_report(report: &PlaygroundTpccTableExportReport) 
         memory.peak_kib,
         report.metadata_location,
     );
-    if let Some(concurrency) = &report.publish_concurrency {
-        eprintln!(
-            "Playground publish_pending_data_memory_quota_result table={} pending_data_memory_quota_bytes={}",
-            report.table_name, concurrency.pending_data_memory_quota_bytes,
-        );
-    }
     if let Some(max_file_rows) = report.publish_max_file_rows {
         eprintln!(
             "Playground publish_max_file_rows_result table={} max_file_rows={}",
@@ -890,21 +832,13 @@ fn print_playground_tpcc_append_profile_details(report: &PlaygroundTpccCpuProfil
 #[derive(Clone, Debug)]
 struct PlaygroundTpccOverlapTableSpec {
     table_name: String,
-    pending_data_memory_quota_bytes: usize,
 }
 
 impl PlaygroundTpccOverlapTableSpec {
-    fn new(table_name: impl Into<String>, pending_data_memory_quota_bytes: usize) -> Self {
+    fn new(table_name: impl Into<String>) -> Self {
         Self {
             table_name: table_name.into(),
-            pending_data_memory_quota_bytes,
         }
-    }
-
-    fn publish_options(&self) -> PlaygroundTpccPublishOptions {
-        PlaygroundTpccPublishOptions::with_pending_data_memory_quota(
-            self.pending_data_memory_quota_bytes,
-        )
     }
 }
 
@@ -920,40 +854,25 @@ fn playground_tpcc_overlap_table_specs() -> Vec<PlaygroundTpccOverlapTableSpec> 
         })
         .unwrap_or_else(|| {
             vec![
-                PlaygroundTpccOverlapTableSpec::new(
-                    "order_line",
-                    2 * crate::iceberg_files::data::DATA_FILE_PENDING_DATA_MEMORY_QUOTA_BYTES,
-                ),
-                PlaygroundTpccOverlapTableSpec::new(
-                    "orders",
-                    crate::iceberg_files::data::DATA_FILE_PENDING_DATA_MEMORY_QUOTA_BYTES,
-                ),
+                PlaygroundTpccOverlapTableSpec::new("order_line"),
+                PlaygroundTpccOverlapTableSpec::new("orders"),
             ]
         })
 }
 
 fn parse_playground_tpcc_overlap_table_spec(spec: &str) -> PlaygroundTpccOverlapTableSpec {
-    let parts = spec.trim().split(':').collect::<Vec<_>>();
+    let table_name = spec.trim();
     assert!(
-        parts.len() == 2,
-        "overlap table spec must be table:pending_data_memory_quota_bytes"
+        !table_name.is_empty(),
+        "overlap table spec must be a table name"
     );
-    PlaygroundTpccOverlapTableSpec::new(parts[0], parts[1].parse::<usize>().unwrap())
+    PlaygroundTpccOverlapTableSpec::new(table_name)
 }
 
 fn assert_playground_tpcc_overlap_specs(specs: &[PlaygroundTpccOverlapTableSpec]) {
     assert!(
         !specs.is_empty(),
         "overlap playground needs at least one table"
-    );
-    let total_quota_bytes = specs
-        .iter()
-        .map(|spec| spec.pending_data_memory_quota_bytes)
-        .sum::<usize>();
-    assert!(
-        total_quota_bytes
-            <= crate::iceberg_files::data::DATA_FILE_PLAYGROUND_MAX_PENDING_DATA_MEMORY_QUOTA_BYTES,
-        "overlap pending data memory quota {total_quota_bytes} exceeds the playground cap"
     );
     let mut names = std::collections::BTreeSet::new();
     for spec in specs {
@@ -980,7 +899,7 @@ fn publish_playground_tpcc_overlap_table(
         &mut ctx,
         &table,
         warehouse_root,
-        &spec.publish_options(),
+        &PlaygroundTpccPublishOptions::default(),
     )
 }
 
@@ -1014,24 +933,19 @@ fn publish_playground_tpcc_overlap_tables(
 }
 
 fn print_playground_tpcc_overlap_report(
-    specs: &[PlaygroundTpccOverlapTableSpec],
+    _specs: &[PlaygroundTpccOverlapTableSpec],
     reports: &[PlaygroundTpccTableExportReport],
     elapsed: Duration,
     warehouse_root: &str,
 ) {
-    let total_quota_bytes = specs
-        .iter()
-        .map(|spec| spec.pending_data_memory_quota_bytes)
-        .sum::<usize>();
     let sequential_seconds = reports
         .iter()
         .map(|report| report.elapsed.as_secs_f64())
         .sum::<f64>();
     let slowest = reports.iter().max_by_key(|report| report.elapsed).unwrap();
     eprintln!(
-        "Playground tpcc300 overlap export: tables={} total_pending_data_memory_quota_bytes={} elapsed_seconds={:.3} sequential_table_seconds={:.3} overlap_saved_seconds={:.3} slowest_table={} slowest_seconds={:.3} warehouse_root={}",
+        "Playground tpcc300 overlap export: tables={} elapsed_seconds={:.3} sequential_table_seconds={:.3} overlap_saved_seconds={:.3} slowest_table={} slowest_seconds={:.3} warehouse_root={}",
         reports.len(),
-        total_quota_bytes,
         elapsed.as_secs_f64(),
         sequential_seconds,
         sequential_seconds - elapsed.as_secs_f64(),
@@ -1039,11 +953,10 @@ fn print_playground_tpcc_overlap_report(
         slowest.elapsed.as_secs_f64(),
         warehouse_root,
     );
-    for (spec, report) in specs.iter().zip(reports) {
+    for report in reports {
         eprintln!(
-            "Playground overlap_table table={} pending_data_memory_quota_bytes={} elapsed_seconds={:.3} rows={} parquet_files={}",
+            "Playground overlap_table table={} elapsed_seconds={:.3} rows={} parquet_files={}",
             report.table_name,
-            spec.pending_data_memory_quota_bytes,
             report.elapsed.as_secs_f64(),
             report.row_count,
             report.parquet_files,
@@ -1612,9 +1525,10 @@ fn playground_duckdb_reads_orders_datetime_export_from_real_packed_backup() {
         .find(|field| field.name.eq_ignore_ascii_case("o_entry_d"))
         .unwrap();
     let warehouse_root = format!("tmp/packed-to-iceberg-datetime/{}", packed.keyspace_id);
+    ctx.set_warehouse_root(&warehouse_root).unwrap();
     let facts = dfs
         .get_runtime()
-        .block_on(ctx.publish_table_under(&table, &warehouse_root))
+        .block_on(ctx.publish_table(&table))
         .unwrap();
 
     assert_eq!(
@@ -2113,21 +2027,23 @@ fn playground_duckdb_reads_multi_batch_published_metadata_location_from_real_pac
         table.database_name,
         table.table_info.name.o,
     );
-    let batches = split_iceberg_columnar_batch(&batch, (batch.row_count() / 2).max(1));
+    let row_limit = (batch.row_count() / 2).max(1);
     assert!(
-        batches.len() >= 2,
-        "expected enough rows to split {}.{} into multiple batches, got {} rows",
+        batch.row_count() > row_limit,
+        "expected enough rows to split {}.{} into multiple data files, got {} rows",
         table.database_name,
         table.table_info.name.o,
         batch.row_count(),
     );
-    let table_object_key = format!(
+    ctx.set_playground_data_file_row_limit(row_limit).unwrap();
+    let warehouse_root = format!(
         "tmp/packed-to-iceberg/{}/{}/{}/multi-batch",
         packed.keyspace_id, table.database_id, table.table_info.id,
     );
+    ctx.set_warehouse_root(&warehouse_root).unwrap();
     let facts = dfs
         .get_runtime()
-        .block_on(ctx.publish_table_batches(&batches, table_object_key))
+        .block_on(ctx.publish_table(&table))
         .unwrap();
     let duckdb_row_count =
         duckdb_count_rows_from_iceberg_metadata_location(&facts.metadata_file.location);

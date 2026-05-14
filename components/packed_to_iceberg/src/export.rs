@@ -11,7 +11,8 @@ use tidb_query_datatype::codec::{
 };
 
 use crate::{
-    ErrorKind, Result, ResultContext, row_schema::ExportRowSchema, type_codec::tidb_to_iceberg,
+    ErrorKind, Result, ResultContext, iceberg_files::metadata::ObjectLocation,
+    row_schema::ExportRowSchema, type_codec::tidb_to_iceberg,
 };
 
 /// A resolved export target with the concrete TiDB table metadata.
@@ -127,42 +128,14 @@ impl ResolvedExportTable {
         ExportRowSchema::new_with_column_filter(&self.table_info, &self.column_filter)
     }
 
-    /// Derive this table's relative object-store root under one caller-chosen
-    /// warehouse/object-key prefix.
-    pub fn table_object_key_under(
+    /// Derive this table's object-store root under one verified warehouse root.
+    pub(crate) fn table_location_under(
         &self,
-        // TODO: Receive an `ObjectLocation` and remove redundant checks. And related test cases.
-        warehouse_root_object_key: impl AsRef<str>,
-    ) -> Result<String> {
-        let root = warehouse_root_object_key.as_ref();
+        warehouse_root: &ObjectLocation,
+    ) -> Result<ObjectLocation> {
         let database = self.database_name.to_lowercase();
         let table = self.table_info.name.o.to_lowercase();
-        if root.is_empty() {
-            return Err(ErrorKind::RawMessage(
-                "cannot derive child object key under empty root".to_string(),
-            )
-            .into());
-        }
-        if root.starts_with('/') || root.ends_with('/') {
-            return Err(ErrorKind::RawMessage(
-                format_args!("cannot derive child object key from non-relative root {root}")
-                    .to_string(),
-            )
-            .into());
-        }
-        if root
-            .split('/')
-            .chain([database.as_str(), table.as_str()])
-            .any(|segment| segment.is_empty())
-        {
-            return Err(ErrorKind::RawMessage(
-                format_args!("cannot derive child object key from non-normalized root {root}")
-                    .to_string(),
-            )
-            .into());
-        }
-        // TODO: should be <pfx>/<db>/<table>
-        Ok(format!("{root}/{database}/{table}"))
+        warehouse_root.child_segments([database.as_str(), table.as_str()])
     }
 
     /// Turn decoded columns for this resolved table into the typed in-memory
@@ -448,7 +421,7 @@ mod tests {
     use crate::test_util::*;
 
     #[test]
-    fn resolved_table_object_key_under_appends_normalized_names() {
+    fn resolved_table_location_under_appends_normalized_names() {
         let table = ResolvedExportTable {
             database_id: 7,
             database_name: "Analytics".to_owned(),
@@ -459,14 +432,16 @@ mod tests {
             ),
             column_filter: Default::default(),
         };
+        let warehouse_root =
+            ObjectLocation::from_s3_key("mock-bucket", "warehouse/exports").unwrap();
 
+        let location = table.table_location_under(&warehouse_root).unwrap();
+
+        assert_eq!(location.key(), "warehouse/exports/analytics/orders");
         assert_eq!(
-            table.table_object_key_under("warehouse/exports").unwrap(),
-            "warehouse/exports/analytics/orders"
+            location.location(),
+            "s3://mock-bucket/warehouse/exports/analytics/orders"
         );
-        table
-            .table_object_key_under("warehouse//exports")
-            .unwrap_err();
     }
 
     #[test]

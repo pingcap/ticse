@@ -42,7 +42,7 @@ use txn_types::TimeStamp;
 
 use crate::{
     ExportColumn, ExportColumns, IcebergColumn, IcebergColumnBatch, IcebergMetadataFileFacts,
-    PackedExportContext, ResolvedExportTable,
+    PackedExportContext, PublishedIcebergTableFacts, ResolvedExportTable,
     iceberg_files::metadata::{IcebergSnapshotManifestFacts, ObjectLocation},
 };
 
@@ -363,9 +363,10 @@ impl SnapshotOrdersFixture {
     pub(crate) fn publish_orders_under(
         &mut self,
         warehouse_root: &str,
-    ) -> IcebergMetadataFileFacts {
+    ) -> PublishedIcebergTableFacts {
         let table = self.resolve_orders();
-        block_on(self.ctx.publish_table_under(&table, warehouse_root)).unwrap()
+        self.ctx.set_warehouse_root(warehouse_root).unwrap();
+        block_on(self.ctx.publish_table(&table)).unwrap()
     }
 
     fn orders_table(id: i64, name: &str) -> TableInfo {
@@ -568,7 +569,8 @@ pub(crate) struct StoredPublishedIcebergTable {
 }
 
 impl StoredPublishedIcebergTable {
-    pub(crate) fn load(dfs: &dyn Dfs, facts: IcebergMetadataFileFacts) -> Self {
+    pub(crate) fn load(dfs: &dyn Dfs, facts: impl Into<IcebergMetadataFileFacts>) -> Self {
+        let facts = facts.into();
         let metadata_bytes = dfs.object_bytes(&facts.metadata_file.object_key);
         let metadata = serde_json::from_slice::<IcebergSpecTableMetadata>(&metadata_bytes).unwrap();
         let snapshot = metadata.current_snapshot().unwrap();
@@ -758,31 +760,6 @@ pub(crate) fn schema_pairs(keyspace_id: u32, dbs: &[DbInfo]) -> Vec<(Vec<u8>, Ve
         }
     }
     pairs
-}
-
-pub(crate) fn split_iceberg_columnar_batch(
-    batch: &IcebergColumnBatch,
-    chunk_size: usize,
-) -> Vec<IcebergColumnBatch> {
-    assert!(chunk_size > 0, "chunk_size must be positive");
-    (0..batch.row_count())
-        .step_by(chunk_size)
-        .map(|start| {
-            let end = (start + chunk_size).min(batch.row_count());
-            IcebergColumnBatch {
-                database_name: batch.database_name.clone(),
-                table_name: batch.table_name.clone(),
-                columns: batch
-                    .columns
-                    .iter()
-                    .map(|column| IcebergColumn {
-                        field: column.field.clone(),
-                        values: column.values[start..end].to_vec(),
-                    })
-                    .collect(),
-            }
-        })
-        .collect()
 }
 
 pub(crate) fn test_index_column(offset: isize, name: &str) -> IndexColumn {

@@ -25,15 +25,12 @@ use schema::{
 use txn_types::TimeStamp;
 
 use crate::{
-    ErrorKind, ExportColumns, IcebergColumnBatch, IcebergDataFileFacts, IcebergMetadataFileFacts,
-    IcebergParquetBytes, PackedExportProgressObserver, ResolvedExportTable, Result, ResultContext,
+    ErrorKind, ExportColumns, IcebergColumnBatch, IcebergDataFileFacts, IcebergParquetBytes,
+    PublishedIcebergTableFacts, ResolvedExportTable, Result, ResultContext,
     export::TableRowKeyRange,
     iceberg_files::{
-        data::{
-            DATA_FILE_ROW_LIMIT, DataFilePipelineEvent, DataFilePipelineState,
-            DataFileResourceLimits,
-        },
-        metadata::ObjectLocation,
+        data::{DATA_FILE_ROW_LIMIT, DataFilePipelineEvent, DataFilePipelineState},
+        metadata::{ObjectLocation, PackedExportTableStatistics, WrittenIcebergObject},
     },
     snapshot_reader::{
         PackedSnapshotRange, PackedSnapshotReader, clipped_shard_count, clipped_shard_scan_ranges,
@@ -49,12 +46,13 @@ use crate::{
 /// packed-content IO, and shard metadata without assembling snapshot readers by
 /// hand.
 pub struct PackedExportContext {
+    cluster_id: u64,
     keyspace_id: u32,
     read_ts: TimeStamp,
     io: Arc<PackedExportIo>,
     shard_metas: Vec<ShardMeta>,
     object_bucket: String,
-    // TODO: Add more lifetime cycle events about metadata write. 
+    warehouse_root: Option<ObjectLocation>,
     publish_progress_observer: Option<Box<PackedExportProgressObserver>>,
     data_file_config: PackedExportDataFileConfig,
 }
@@ -62,17 +60,79 @@ pub struct PackedExportContext {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct PackedExportDataFileConfig {
     pub(crate) row_limit: usize,
-    pub(crate) resource_limits: DataFileResourceLimits,
 }
 
 impl Default for PackedExportDataFileConfig {
     fn default() -> Self {
         Self {
             row_limit: DATA_FILE_ROW_LIMIT,
-            resource_limits: DataFileResourceLimits::defaults(),
         }
     }
 }
+
+/// Runtime state attached to one packed export progress event.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PackedExportProgressState {
+    /// Data-file pipeline state when the event comes from data-file scanning
+    /// or writing. Metadata lifecycle events leave this empty.
+    pub data_file_pipeline: Option<DataFilePipelineState>,
+}
+
+impl PackedExportProgressState {
+    pub(crate) fn idle() -> Self {
+        Self {
+            data_file_pipeline: None,
+        }
+    }
+
+    pub(crate) fn for_data_file_pipeline(state: &DataFilePipelineState) -> Self {
+        Self {
+            data_file_pipeline: Some(state.clone()),
+        }
+    }
+}
+
+/// Event emitted after all Parquet data files for one table have been written.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PackedExportDataWrittenEvent {
+    /// Iceberg data-file descriptors that will be committed into the first
+    /// append snapshot.
+    pub descriptors: Vec<iceberg::spec::DataFile>,
+    /// Aggregate statistics derived from `descriptors`.
+    pub statistics: PackedExportTableStatistics,
+}
+
+/// Event emitted after the Iceberg table metadata JSON has been written.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PackedExportMetadataWrittenEvent {
+    /// Persisted metadata JSON object.
+    pub metadata_file: WrittenIcebergObject,
+}
+
+/// Publish progress event for one packed table export.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PackedExportProgressEvent {
+    /// Low-level data-file scan/write pipeline progress.
+    DataFilePipeline(DataFilePipelineEvent),
+    /// All data files for the table have been written.
+    DataWritten(PackedExportDataWrittenEvent),
+    /// Table metadata JSON has been written.
+    MetadataWritten(PackedExportMetadataWrittenEvent),
+}
+
+impl PackedExportProgressEvent {
+    /// Return data-file timing facts for write-completion events.
+    pub fn data_file_timing(&self) -> Option<&crate::PackedExportDataFileTiming> {
+        match self {
+            Self::DataFilePipeline(event) => event.data_file_timing(),
+            Self::DataWritten(_) | Self::MetadataWritten(_) => None,
+        }
+    }
+}
+
+/// Callback shape for observing packed export publish progress.
+pub type PackedExportProgressObserver =
+    dyn FnMut(&PackedExportProgressState, &PackedExportProgressEvent) + Send + 'static;
 
 pub(crate) struct PackedExportIo {
     object_dfs: Arc<dyn Dfs>,
@@ -340,14 +400,20 @@ impl PackedExportContext {
                 .collect(),
         );
         Self {
+            cluster_id: packed.cluster_id,
             keyspace_id: packed.keyspace_id,
             read_ts,
             io,
             shard_metas,
             object_bucket,
+            warehouse_root: None,
             publish_progress_observer: None,
             data_file_config: PackedExportDataFileConfig::default(),
         }
+    }
+
+    pub fn cluster_id(&self) -> u64 {
+        self.cluster_id
     }
 
     pub fn keyspace_id(&self) -> u32 {
@@ -358,20 +424,32 @@ impl PackedExportContext {
         self.read_ts
     }
 
-    /// Call `observer` as the streamed data-file publish pipeline makes
-    /// progress.
+    /// Set the warehouse root used by [`publish_table`](Self::publish_table).
+    pub fn set_warehouse_root(&mut self, warehouse_root_object_key: impl AsRef<str>) -> Result<()> {
+        self.warehouse_root = Some(self.object_location(warehouse_root_object_key.as_ref())?);
+        Ok(())
+    }
+
+    fn warehouse_root(&self) -> Result<&ObjectLocation> {
+        self.warehouse_root.as_ref().ok_or_else(|| {
+            ErrorKind::RawMessage("packed export warehouse root has not been set".to_string())
+                .into()
+        })
+    }
+
+    /// Call `observer` as the table publish flow makes progress.
     ///
     /// This hook is observational: it runs from the packed publish pipeline's
     /// main async loop in event order and does not change the published Iceberg
     /// metadata. Callbacks should avoid slow work.
     pub fn set_publish_progress_observer(
         &mut self,
-        observer: impl FnMut(&DataFilePipelineState, &DataFilePipelineEvent) + Send + 'static,
+        observer: impl FnMut(&PackedExportProgressState, &PackedExportProgressEvent) + Send + 'static,
     ) {
         self.publish_progress_observer = Some(Box::new(observer));
     }
 
-    /// Remove any data-file publish progress observer from this context.
+    /// Remove any table publish progress observer from this context.
     pub fn clear_publish_progress_observer(&mut self) {
         self.publish_progress_observer = None;
     }
@@ -384,6 +462,12 @@ impl PackedExportContext {
 
     pub(crate) fn data_file_config(&self) -> PackedExportDataFileConfig {
         self.data_file_config
+    }
+
+    pub(crate) fn emit_publish_progress(&mut self, event: PackedExportProgressEvent) {
+        if let Some(observer) = self.publish_progress_observer.as_deref_mut() {
+            observer(&PackedExportProgressState::idle(), &event);
+        }
     }
 
     #[cfg(test)]
@@ -407,16 +491,6 @@ impl PackedExportContext {
         Ok(())
     }
 
-    #[cfg(test)]
-    pub(crate) fn set_playground_publish_pending_data_memory_quota(
-        &mut self,
-        pending_data_memory_quota_bytes: usize,
-    ) -> Result<()> {
-        self.data_file_config.resource_limits =
-            DataFileResourceLimits::for_playground(pending_data_memory_quota_bytes)?;
-        Ok(())
-    }
-
     pub(crate) fn io(&self) -> Arc<PackedExportIo> {
         self.io.clone()
     }
@@ -436,11 +510,13 @@ impl PackedExportContext {
             snaps.push(snap);
         }
         Self {
+            cluster_id: 0,
             keyspace_id,
             read_ts,
             io: Arc::new(PackedExportIo::with_snap_accesses(object_dfs, snaps)),
             shard_metas: sorted_metas(shard_metas),
             object_bucket,
+            warehouse_root: None,
             publish_progress_observer: None,
             data_file_config: PackedExportDataFileConfig::default(),
         }
@@ -603,31 +679,14 @@ impl PackedExportContext {
         facts.describe_at_location(location.location())
     }
 
-    /// Scan and publish one resolved table as a brand-new Iceberg table.
-    /// TODO: Inline and remove this.
+    /// Scan and publish one resolved table as a brand-new Iceberg table under
+    /// the configured warehouse root.
     pub async fn publish_table(
         &mut self,
         table: &ResolvedExportTable,
-        table_object_key: impl Into<String>,
-    ) -> Result<IcebergMetadataFileFacts> {
-        self.publish_table_by_shard(table, table_object_key.into())
-            .await
-    }
-
-    /// Publish one resolved table under a warehouse/object-key prefix.
-    pub async fn publish_table_under(
-        &mut self,
-        table: &ResolvedExportTable,
-        // TODO: remove it and all its derivation from the call graph.
-        // The warehouse root object key should be put in `context`'s field.
-        // Its type should be `ObjectLoation`.
-        warehouse_root_object_key: impl AsRef<str>,
-    ) -> Result<IcebergMetadataFileFacts> {
-        self.publish_table(
-            table,
-            table.table_object_key_under(warehouse_root_object_key)?,
-        )
-        .await
+    ) -> Result<PublishedIcebergTableFacts> {
+        let table_location = table.table_location_under(self.warehouse_root()?)?;
+        self.publish_table_at_location(table, table_location).await
     }
 }
 

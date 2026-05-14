@@ -2,10 +2,7 @@
 
 use std::{
     mem,
-    sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    },
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -73,58 +70,7 @@ fn build_iceberg_data_file_descriptor(
 pub(crate) const DATA_FILE_ROW_LIMIT: usize = 500_000;
 const DATA_FILE_DECODE_BATCH_ROWS: usize = 8192;
 const DATA_FILE_SCAN_TASK_LIMIT: usize = 3;
-
-/// Default in-memory budget for pending columnar data during streamed data-file
-/// publishing.
-///
-/// The publisher may scan shards faster than it can Parquet-encode and write
-/// data files. This quota bounds the in-flight columnar data (scan batches) by
-/// pausing further scanning until writes complete.
-pub(crate) const DATA_FILE_PENDING_DATA_MEMORY_QUOTA_BYTES: usize = 1024 * 1024 * 1024;
-
-/// Upper bound for test-only publish memory quotas under the ten-core
-/// playground budget.
-#[cfg(test)]
-pub(crate) const DATA_FILE_PLAYGROUND_MAX_PENDING_DATA_MEMORY_QUOTA_BYTES: usize =
-    8 * DATA_FILE_PENDING_DATA_MEMORY_QUOTA_BYTES;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct DataFileResourceLimits {
-    pub(crate) pending_data_memory_quota_bytes: usize,
-}
-
-impl DataFileResourceLimits {
-    pub(crate) const fn defaults() -> Self {
-        Self {
-            pending_data_memory_quota_bytes: DATA_FILE_PENDING_DATA_MEMORY_QUOTA_BYTES,
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn for_playground(pending_data_memory_quota_bytes: usize) -> Result<Self> {
-        if pending_data_memory_quota_bytes == 0 {
-            return Err(ErrorKind::RawMessage(
-                "playground publish pending data memory quota must be positive".to_string(),
-            )
-            .into());
-        }
-        if pending_data_memory_quota_bytes
-            > DATA_FILE_PLAYGROUND_MAX_PENDING_DATA_MEMORY_QUOTA_BYTES
-        {
-            return Err(ErrorKind::RawMessage(
-                format_args!(
-                    "playground publish pending data memory quota {pending_data_memory_quota_bytes} exceeds bounded cap {}",
-                    DATA_FILE_PLAYGROUND_MAX_PENDING_DATA_MEMORY_QUOTA_BYTES
-                )
-                .to_string(),
-            )
-            .into());
-        }
-        Ok(Self {
-            pending_data_memory_quota_bytes,
-        })
-    }
-}
+const DATA_FILE_WRITE_TASK_LIMIT: usize = DATA_FILE_SCAN_TASK_LIMIT;
 
 /// Timing facts for one row chunk that became one Iceberg Parquet data file.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -155,8 +101,6 @@ pub struct DataFileScannedBatchEvent {
     pub row_count: u64,
     /// Time spent scanning visible KV pairs and decoding them into columns.
     pub scan_decode_elapsed: Duration,
-    /// Approximate columnar memory held until the matching write task finishes.
-    pub pending_data_memory_bytes: usize,
 }
 
 /// Event emitted by the streamed packed-snapshot data-file pipeline.
@@ -183,13 +127,6 @@ impl DataFilePipelineEvent {
     }
 }
 
-/// Callback shape for observing streamed data-file pipeline progress.
-///
-/// The pipeline invokes this callback serially from its main async loop, so the
-/// callback may mutate its own captured state and does not need `Sync`.
-pub type PackedExportProgressObserver =
-    dyn FnMut(&DataFilePipelineState, &DataFilePipelineEvent) + Send + 'static;
-
 fn export_columns_are_empty(columns: &ExportColumns) -> bool {
     columns.is_empty()
 }
@@ -198,17 +135,6 @@ pub(super) struct ScannedDataBatch {
     batch: IcebergColumnBatch,
     row_count: u64,
     scan_decode_elapsed: Duration,
-}
-
-impl ScannedDataBatch {
-    fn pending_memory_bytes(&self) -> usize {
-        self.batch.columns.iter().fold(0usize, |total, column| {
-            total.saturating_add(tidb_query_datatype::codec::datum::approximate_size(
-                &column.values,
-                false,
-            ))
-        })
-    }
 }
 
 pub(super) struct DataFilePartResult {
@@ -229,8 +155,9 @@ struct ShardScanTask {
 
 pub(super) struct ScannedShardBatch {
     shard_idx: usize,
+    shard_id: u64,
+    shard_data_sequence: u64,
     scanned: ScannedDataBatch,
-    _pending_data_memory: DataFilePendingDataMemoryReservation,
 }
 
 /// Stateful row-chunk builder for one shard-aligned snapshot pass.
@@ -242,13 +169,13 @@ struct ShardScanStream {
     schema_batch: Arc<IcebergColumnBatch>,
     row_schema: ExportRowSchema,
     shard_idx: usize,
+    shard_id: u64,
+    shard_data_sequence: u64,
     sender: mpsc::Sender<Result<ScannedShardBatch>>,
     columns: ExportColumns,
     row_count: usize,
     row_limit: usize,
     chunk_started: Instant,
-
-    pending_data_counter: DataFilePendingDataMemoryCounter,
 }
 
 impl ShardScanStream {
@@ -294,15 +221,13 @@ impl ShardScanStream {
             scan_decode_elapsed,
         )?
         .expect("row-limited shard scan must not flush an empty chunk");
-        let pending_data_memory = self
-            .pending_data_counter
-            .track(scanned.pending_memory_bytes());
         let sent = send_scan_batch(
             &self.sender,
             Ok(ScannedShardBatch {
                 shard_idx: self.shard_idx,
+                shard_id: self.shard_id,
+                shard_data_sequence: self.shard_data_sequence,
                 scanned,
-                _pending_data_memory: pending_data_memory,
             }),
         )
         .await;
@@ -433,24 +358,15 @@ fn build_scanned_data_batch_from_columns(
 pub(super) struct DataFilePipelineConfig {
     pub(super) row_limit: usize,
     pub(super) read_ts: txn_types::TimeStamp,
-    // TODO: remove this and related stuffs.
-    pub(super) pending_data_memory_quota_bytes: usize,
+    pub(super) cluster_id: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DataFilePipelineState {
-    /// Configured upper bound for pending decoded columnar data.
-    pub pending_data_memory_quota_bytes: usize,
-    /// Approximate decoded columnar bytes currently held by pending write
-    /// tasks.
-    pub pending_data_memory_used_bytes: usize,
     /// Shard scan tasks waiting to be started.
     pub scan_tasks_remaining: usize,
     /// Shard scan tasks currently running.
     pub scan_tasks_in_flight: usize,
-    /// Parquet encode/write tasks currently running.
-    /// TODO: remove this and related stuffs.
-    pub write_tasks_in_flight: usize,
 }
 
 enum DataFilePipelineWorkEvent {
@@ -467,7 +383,6 @@ impl DataFilePipelineWorkEvent {
                     shard_index: batch.shard_idx,
                     row_count: batch.scanned.row_count,
                     scan_decode_elapsed: batch.scanned.scan_decode_elapsed,
-                    pending_data_memory_bytes: batch._pending_data_memory.bytes,
                 })
             }
             Self::ScanTaskFinished { shard_index } => DataFilePipelineEvent::ScanTaskFinished {
@@ -483,90 +398,6 @@ impl DataFilePipelineWorkEvent {
 pub(super) type DataFilePipelineHook<'a> =
     dyn FnMut(&DataFilePipelineState, &DataFilePipelineEvent) + Send + 'a;
 
-#[derive(Clone)]
-struct DataFilePendingDataMemoryCounter {
-    state: Arc<DataFilePendingDataMemoryCounterState>,
-}
-
-struct DataFilePendingDataMemoryCounterState {
-    quota_bytes: usize,
-    used_bytes: AtomicUsize,
-}
-
-struct DataFilePendingDataMemoryReservation {
-    counter: DataFilePendingDataMemoryCounter,
-    bytes: usize,
-}
-
-impl DataFilePendingDataMemoryCounter {
-    fn new(quota_bytes: usize) -> Self {
-        Self {
-            state: Arc::new(DataFilePendingDataMemoryCounterState {
-                quota_bytes,
-                used_bytes: AtomicUsize::new(0),
-            }),
-        }
-    }
-
-    fn track(&self, bytes: usize) -> DataFilePendingDataMemoryReservation {
-        self.add_bytes(bytes);
-        DataFilePendingDataMemoryReservation {
-            counter: self.clone(),
-            bytes,
-        }
-    }
-
-    fn quota_bytes(&self) -> usize {
-        self.state.quota_bytes
-    }
-
-    fn used_bytes(&self) -> usize {
-        self.state.used_bytes.load(Ordering::Acquire)
-    }
-
-    fn allows_new_scan(&self) -> bool {
-        self.used_bytes() < self.quota_bytes()
-    }
-
-    fn add_bytes(&self, bytes: usize) {
-        let mut current = self.used_bytes();
-        loop {
-            let next = current.saturating_add(bytes);
-            match self.state.used_bytes.compare_exchange_weak(
-                current,
-                next,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => return,
-                Err(actual) => current = actual,
-            }
-        }
-    }
-
-    fn release_bytes(&self, bytes: usize) {
-        let mut current = self.used_bytes();
-        loop {
-            let next = current.saturating_sub(bytes);
-            match self.state.used_bytes.compare_exchange_weak(
-                current,
-                next,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => return,
-                Err(actual) => current = actual,
-            }
-        }
-    }
-}
-
-impl Drop for DataFilePendingDataMemoryReservation {
-    fn drop(&mut self) {
-        self.counter.release_bytes(self.bytes);
-    }
-}
-
 pub(super) struct DataFilePipeline<'a> {
     config: DataFilePipelineConfig,
     hook: Option<Box<DataFilePipelineHook<'a>>>,
@@ -581,7 +412,6 @@ pub(super) struct DataFilePipeline<'a> {
 
     scan: DataFileScanStage,
     write: DataFileWriteStage,
-    pending_data_counter: DataFilePendingDataMemoryCounter,
 }
 
 impl<'a> DataFilePipeline<'a> {
@@ -592,16 +422,13 @@ impl<'a> DataFilePipeline<'a> {
         table_root: IcebergTableLocation,
         canonical_schema_batch: Arc<IcebergColumnBatch>,
     ) -> Self {
-        let pending_data_counter =
-            DataFilePendingDataMemoryCounter::new(config.pending_data_memory_quota_bytes);
-        let write = DataFileWriteStage::new(io.clone(), table_root.clone());
+        let write = DataFileWriteStage::new(io.clone(), table_root.clone(), config.cluster_id);
         let scan = DataFileScanStage::new(
             io,
             config.read_ts,
             config.row_limit,
             table.clone(),
             canonical_schema_batch.clone(),
-            pending_data_counter.clone(),
         );
         Self {
             config,
@@ -610,7 +437,6 @@ impl<'a> DataFilePipeline<'a> {
             canonical_schema_batch,
             scan,
             write,
-            pending_data_counter,
         }
     }
 
@@ -646,11 +472,6 @@ impl<'a> DataFilePipeline<'a> {
 
     pub(super) async fn run(mut self) -> Result<DataFileDescriptors> {
         assert!(self.config.row_limit > 0, "row limit must be positive");
-        assert!(
-            self.config.pending_data_memory_quota_bytes > 0,
-            "pending data memory quota must be positive"
-        );
-
         self.scan.spawn_tasks_until_full()?;
 
         while self.has_pending_work() {
@@ -665,7 +486,9 @@ impl<'a> DataFilePipeline<'a> {
 
         let mut published = data_file_descriptors_from_results(self.write.take_results());
         if published.descriptors.is_empty() {
-            let data_location = self.table_root.data_location_for_batch(0, 1);
+            let data_location = self
+                .table_root
+                .data_location_for_placeholder(self.config.cluster_id);
             published.descriptors.push(
                 write_empty_data_file(
                     self.write.io.clone(),
@@ -680,11 +503,8 @@ impl<'a> DataFilePipeline<'a> {
 
     fn runtime_state(&self) -> DataFilePipelineState {
         DataFilePipelineState {
-            pending_data_memory_quota_bytes: self.pending_data_counter.quota_bytes(),
-            pending_data_memory_used_bytes: self.pending_data_counter.used_bytes(),
             scan_tasks_remaining: self.scan.tasks.len(),
             scan_tasks_in_flight: self.scan.join_set.len(),
-            write_tasks_in_flight: self.write.join_set.len(),
         }
     }
 
@@ -706,7 +526,7 @@ impl<'a> DataFilePipeline<'a> {
                     .map_err(data_file_join_error)??;
                 Ok(Some(DataFilePipelineWorkEvent::DataFileWritten(write_result)))
             }
-            scanned = self.scan.receiver.recv(), if self.scan.receiver_open => {
+            scanned = self.scan.receiver.recv(), if self.scan.receiver_open && self.write.can_spawn_task() => {
                 match scanned {
                     Some(Ok(batch)) => Ok(Some(DataFilePipelineWorkEvent::ScannedBatch(batch))),
                     Some(Err(err)) => Err(err),
@@ -761,7 +581,6 @@ struct DataFileScanStage {
     row_limit: usize,
     table: Arc<ResolvedExportTable>,
     canonical_schema_batch: Arc<IcebergColumnBatch>,
-    pending_data_counter: DataFilePendingDataMemoryCounter,
 
     max_in_flight_tasks: usize,
 
@@ -779,7 +598,6 @@ impl DataFileScanStage {
         row_limit: usize,
         table: Arc<ResolvedExportTable>,
         canonical_schema_batch: Arc<IcebergColumnBatch>,
-        pending_data_counter: DataFilePendingDataMemoryCounter,
     ) -> Self {
         let (sender, receiver) = mpsc::channel(1);
         Self {
@@ -788,7 +606,6 @@ impl DataFileScanStage {
             row_limit,
             table,
             canonical_schema_batch,
-            pending_data_counter,
             max_in_flight_tasks: DATA_FILE_SCAN_TASK_LIMIT,
             tasks: std::collections::VecDeque::new(),
             sender,
@@ -816,7 +633,7 @@ impl DataFileScanStage {
 
     fn spawn_tasks_until_full(&mut self) -> Result<()> {
         while self.join_set.len() < self.max_in_flight_tasks {
-            if self.tasks.is_empty() || !self.pending_data_counter.allows_new_scan() {
+            if self.tasks.is_empty() {
                 return Ok(());
             }
             self.spawn_next_task()?;
@@ -835,23 +652,25 @@ impl DataFileScanStage {
         let row_limit = self.row_limit;
         let table = self.table.clone();
         let schema_batch = self.canonical_schema_batch.clone();
-        let pending_data_counter = self.pending_data_counter.clone();
         let row_schema = table.row_schema()?;
         let columns = new_data_file_columns(&row_schema, row_limit);
 
         self.join_set.spawn(async move {
             let shard_idx = task.shard_idx;
+            let shard_id = task.meta.id;
+            let shard_data_sequence = task.meta.data_persisted_log_index();
             let stream = ShardScanStream {
                 table,
                 schema_batch,
                 row_schema,
                 shard_idx,
+                shard_id,
+                shard_data_sequence,
                 sender: sender.clone(),
                 columns,
                 row_count: 0,
                 row_limit,
                 chunk_started: Instant::now(),
-                pending_data_counter,
             };
 
             let ShardScanTask { meta, range, .. } = task;
@@ -872,16 +691,18 @@ impl DataFileScanStage {
 struct DataFileWriteStage {
     io: Arc<PackedExportIo>,
     table_root: IcebergTableLocation,
+    cluster_id: u64,
     join_set: tokio::task::JoinSet<Result<DataFilePartResult>>,
     results: Vec<DataFilePartResult>,
     part_idx: usize,
 }
 
 impl DataFileWriteStage {
-    fn new(io: Arc<PackedExportIo>, table_root: IcebergTableLocation) -> Self {
+    fn new(io: Arc<PackedExportIo>, table_root: IcebergTableLocation, cluster_id: u64) -> Self {
         Self {
             io,
             table_root,
+            cluster_id,
             join_set: tokio::task::JoinSet::new(),
             results: Vec::new(),
             part_idx: 0,
@@ -892,22 +713,30 @@ impl DataFileWriteStage {
         !self.join_set.is_empty()
     }
 
+    fn can_spawn_task(&self) -> bool {
+        self.join_set.len() < DATA_FILE_WRITE_TASK_LIMIT
+    }
+
     fn spawn_write_task(&mut self, scanned: ScannedShardBatch) {
-        let data_location = self.table_root.data_location_for_part(self.part_idx);
+        debug_assert!(self.can_spawn_task());
+        let ScannedShardBatch {
+            shard_idx,
+            shard_id,
+            shard_data_sequence,
+            scanned,
+        } = scanned;
+        let data_location = self.table_root.data_location_for_shard_data(
+            self.cluster_id,
+            shard_id,
+            shard_data_sequence,
+            self.part_idx,
+        );
         let part_idx_for_task = self.part_idx;
         self.part_idx += 1;
         let io = self.io.clone();
         self.join_set.spawn(async move {
-            let ScannedShardBatch {
-                shard_idx,
-                scanned,
-                _pending_data_memory,
-            } = scanned;
-            let result =
-                write_data_file_part_task(io, data_location, part_idx_for_task, shard_idx, scanned)
-                    .await;
-            drop(_pending_data_memory);
-            result
+            write_data_file_part_task(io, data_location, part_idx_for_task, shard_idx, scanned)
+                .await
         });
     }
 

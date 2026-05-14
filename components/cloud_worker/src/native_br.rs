@@ -1532,7 +1532,8 @@ pub mod v1x {
         restore_keyspace::{self, ReportRestoreStepTrait, RestoreStep},
     };
     use packed_to_iceberg::{
-        PackedExportContext, PackedExportDataFileTiming, WrittenIcebergObject,
+        PackedExportContext, PackedExportProgressEvent, PackedExportTableStatistics,
+        PublishedIcebergTableFacts, WrittenIcebergObject,
     };
     use pd_client::{PdClient, pd_control::PdControl};
     use protobuf::Message;
@@ -2011,10 +2012,12 @@ pub mod v1x {
             let br_cx = br.context.clone();
             let task_id = req.id;
             let dfs = br.overridden_storage(req.exotic.exotic_backup_endpoint.as_deref());
+            let progress_cx = br_cx.clone();
 
             let result = spawn_blocking(move || {
                 let handle = dfs.get_runtime().handle().clone();
                 handle.block_on(async move {
+                    report_task_running(&progress_cx, task_id, "LoadPackedBackup");
                     let mig_env =
                         MigratePackEnv::load_exotic(Arc::clone(&*dfs), &req.exotic.exotic_backup)
                             .await?;
@@ -2029,6 +2032,7 @@ pub mod v1x {
                         TimeStamp::new(req.read_ts),
                     );
                     let filter = build_export_table_filter(&req)?;
+                    report_task_running(&progress_cx, task_id, "ResolveTables");
                     let tables = export_ctx
                         .load_resolved_export_tables(|db, table| {
                             filter.match_table(&db.name.o, &table.name.o)
@@ -2044,28 +2048,30 @@ pub mod v1x {
                     let warehouse_root = req.warehouse_root.clone().unwrap_or_else(|| {
                         default_export_parquet_warehouse_root(&packed, req.read_ts, req.id)
                     });
-                    let export_timings = Arc::new(Mutex::new(Vec::new()));
-                    // TODO: export progress to task state.
+                    export_ctx.set_warehouse_root(&warehouse_root)?;
+                    let progress = Arc::new(Mutex::new(ExportParquetRunningProgress::new(
+                        warehouse_root.clone(),
+                        tables.len(),
+                    )));
+                    report_export_progress(&progress_cx, task_id, "PublishTable", &progress);
                     export_ctx.set_publish_progress_observer({
-                        let export_timings = export_timings.clone();
+                        let progress = progress.clone();
+                        let progress_cx = progress_cx.clone();
                         move |_state, event| {
-                            if let Some(timing) = event.data_file_timing() {
-                                export_timings.lock().unwrap().push(timing.clone());
-                            }
+                            update_export_progress_from_event(
+                                &progress_cx,
+                                task_id,
+                                &progress,
+                                event,
+                            );
                         }
                     });
                     let mut exported_tables = Vec::with_capacity(tables.len());
                     for table in tables {
-                        export_timings.lock().unwrap().clear();
-                        let facts = export_ctx
-                            .publish_table_under(&table, &warehouse_root)
-                            .await?;
-                        let timings = export_timings.lock().unwrap().clone();
-                        exported_tables.push(exported_parquet_table(
-                            &table,
-                            facts.metadata_file.into(),
-                            &timings,
-                        ));
+                        start_export_progress_table(&progress_cx, task_id, &progress, &table);
+                        let facts = export_ctx.publish_table(&table).await?;
+                        exported_tables.push(exported_parquet_table_statistics(&table, &facts));
+                        finish_export_progress_table(&progress_cx, task_id, &progress, &facts);
                     }
                     export_ctx.clear_publish_progress_observer();
 
@@ -2076,9 +2082,7 @@ pub mod v1x {
                         ),
                         read_ts: req.read_ts,
                         warehouse_root,
-                        // TODO: remove this.
-                        tables: exported_tables,
-                        // TODO: add statistics here.
+                        statistics: ExportParquetStatistics::from_tables(exported_tables),
                     })
                 })
             })
@@ -2427,11 +2431,20 @@ pub mod v1x {
         pub exotic_backup_basic_info: ExoticBackupInfo,
         pub read_ts: u64,
         pub warehouse_root: String,
-        pub tables: Vec<ExportedParquetTable>,
+        pub statistics: ExportParquetStatistics,
     }
 
     #[derive(Serialize, Debug, Deserialize)]
-    pub struct ExportedParquetTable {
+    pub struct ExportParquetStatistics {
+        pub table_count: usize,
+        pub parquet_files: usize,
+        pub row_count: u64,
+        pub parquet_bytes: u64,
+        pub tables: Vec<ExportedParquetTableStatistics>,
+    }
+
+    #[derive(Serialize, Debug, Deserialize)]
+    pub struct ExportedParquetTableStatistics {
         pub database_name: String,
         pub table_name: String,
         pub table_id: i64,
@@ -2441,7 +2454,7 @@ pub mod v1x {
         pub parquet_bytes: u64,
     }
 
-    #[derive(Serialize, Debug, Deserialize)]
+    #[derive(Clone, Serialize, Debug, Deserialize, PartialEq, Eq)]
     pub struct WrittenIcebergObjectView {
         pub object_key: String,
         pub location: String,
@@ -2803,27 +2816,184 @@ pub mod v1x {
         )
     }
 
-    fn export_parquet_summary(timings: &[PackedExportDataFileTiming]) -> (usize, u64, u64) {
-        let row_count = timings.iter().map(|timing| timing.row_count).sum();
-        let parquet_bytes = timings.iter().map(|timing| timing.parquet_bytes).sum();
-        (timings.len().max(1), row_count, parquet_bytes)
+    impl ExportParquetStatistics {
+        fn from_tables(tables: Vec<ExportedParquetTableStatistics>) -> Self {
+            let parquet_files = tables.iter().map(|table| table.parquet_files).sum();
+            let row_count = tables.iter().map(|table| table.row_count).sum();
+            let parquet_bytes = tables.iter().map(|table| table.parquet_bytes).sum();
+            Self {
+                table_count: tables.len(),
+                parquet_files,
+                row_count,
+                parquet_bytes,
+                tables,
+            }
+        }
     }
 
-    fn exported_parquet_table(
+    fn exported_parquet_table_statistics(
         table: &packed_to_iceberg::ResolvedExportTable,
-        metadata_file: WrittenIcebergObjectView,
-        timings: &[PackedExportDataFileTiming],
-    ) -> ExportedParquetTable {
-        let (parquet_files, row_count, parquet_bytes) = export_parquet_summary(timings);
-        ExportedParquetTable {
+        facts: &PublishedIcebergTableFacts,
+    ) -> ExportedParquetTableStatistics {
+        ExportedParquetTableStatistics {
             database_name: table.database_name.clone(),
             table_name: table.table_info.name.o.clone(),
             table_id: table.table_info.id,
-            metadata_file,
-            parquet_files,
-            row_count,
-            parquet_bytes,
+            metadata_file: facts.metadata_file.clone().into(),
+            parquet_files: facts.statistics.parquet_files,
+            row_count: facts.statistics.row_count,
+            parquet_bytes: facts.statistics.parquet_bytes,
         }
+    }
+
+    #[derive(Clone, Debug, Default, Serialize)]
+    struct ExportParquetProgressTotals {
+        parquet_files: usize,
+        row_count: u64,
+        parquet_bytes: u64,
+    }
+
+    impl ExportParquetProgressTotals {
+        fn add_statistics(&mut self, statistics: &PackedExportTableStatistics) {
+            self.parquet_files += statistics.parquet_files;
+            self.row_count += statistics.row_count;
+            self.parquet_bytes += statistics.parquet_bytes;
+        }
+    }
+
+    #[derive(Clone, Debug, Serialize)]
+    struct ExportParquetCurrentTableProgress {
+        database_name: String,
+        table_name: String,
+        table_id: i64,
+        data_files_written: usize,
+        row_count: u64,
+        parquet_bytes: u64,
+        metadata_file: Option<WrittenIcebergObjectView>,
+    }
+
+    impl ExportParquetCurrentTableProgress {
+        fn new(table: &packed_to_iceberg::ResolvedExportTable) -> Self {
+            Self {
+                database_name: table.database_name.clone(),
+                table_name: table.table_info.name.o.clone(),
+                table_id: table.table_info.id,
+                data_files_written: 0,
+                row_count: 0,
+                parquet_bytes: 0,
+                metadata_file: None,
+            }
+        }
+
+        fn apply_statistics(&mut self, statistics: &PackedExportTableStatistics) {
+            self.data_files_written = statistics.parquet_files;
+            self.row_count = statistics.row_count;
+            self.parquet_bytes = statistics.parquet_bytes;
+        }
+    }
+
+    #[derive(Clone, Debug, Serialize)]
+    struct ExportParquetRunningProgress {
+        warehouse_root: String,
+        target_tables: usize,
+        completed_tables: usize,
+        current_table: Option<ExportParquetCurrentTableProgress>,
+        totals: ExportParquetProgressTotals,
+    }
+
+    impl ExportParquetRunningProgress {
+        fn new(warehouse_root: String, target_tables: usize) -> Self {
+            Self {
+                warehouse_root,
+                target_tables,
+                completed_tables: 0,
+                current_table: None,
+                totals: ExportParquetProgressTotals::default(),
+            }
+        }
+    }
+
+    fn report_task_running(cx: &BrContext, task_id: u64, step: &str) {
+        cx.with_task(task_id, |task| {
+            task.with_mut_state(|state| state.running(step.to_owned()))
+        });
+    }
+
+    fn report_export_progress(
+        cx: &BrContext,
+        task_id: u64,
+        step: &str,
+        progress: &Arc<Mutex<ExportParquetRunningProgress>>,
+    ) {
+        let snapshot = progress.lock().unwrap().clone();
+        cx.with_task(task_id, |task| {
+            task.with_mut_state(|state| state.running_info(step.to_owned(), snapshot))
+        });
+    }
+
+    fn start_export_progress_table(
+        cx: &BrContext,
+        task_id: u64,
+        progress: &Arc<Mutex<ExportParquetRunningProgress>>,
+        table: &packed_to_iceberg::ResolvedExportTable,
+    ) {
+        {
+            let mut progress = progress.lock().unwrap();
+            progress.current_table = Some(ExportParquetCurrentTableProgress::new(table));
+        }
+        report_export_progress(cx, task_id, "PublishTable", progress);
+    }
+
+    fn update_export_progress_from_event(
+        cx: &BrContext,
+        task_id: u64,
+        progress: &Arc<Mutex<ExportParquetRunningProgress>>,
+        event: &PackedExportProgressEvent,
+    ) {
+        let step = match event {
+            PackedExportProgressEvent::DataFilePipeline(event) => {
+                let Some(timing) = event.data_file_timing() else {
+                    return;
+                };
+                let mut progress = progress.lock().unwrap();
+                if let Some(current) = progress.current_table.as_mut() {
+                    current.data_files_written += 1;
+                    current.row_count += timing.row_count;
+                    current.parquet_bytes += timing.parquet_bytes;
+                }
+                "WriteDataFiles"
+            }
+            PackedExportProgressEvent::DataWritten(event) => {
+                let mut progress = progress.lock().unwrap();
+                if let Some(current) = progress.current_table.as_mut() {
+                    current.apply_statistics(&event.statistics);
+                }
+                "WriteMetadata"
+            }
+            PackedExportProgressEvent::MetadataWritten(event) => {
+                let mut progress = progress.lock().unwrap();
+                if let Some(current) = progress.current_table.as_mut() {
+                    current.metadata_file = Some(event.metadata_file.clone().into());
+                }
+                "WriteMetadata"
+            }
+        };
+        report_export_progress(cx, task_id, step, progress);
+    }
+
+    fn finish_export_progress_table(
+        cx: &BrContext,
+        task_id: u64,
+        progress: &Arc<Mutex<ExportParquetRunningProgress>>,
+        facts: &PublishedIcebergTableFacts,
+    ) {
+        {
+            let mut progress = progress.lock().unwrap();
+            progress.completed_tables += 1;
+            progress.totals.add_statistics(&facts.statistics);
+            progress.current_table = None;
+        }
+        report_export_progress(cx, task_id, "PublishTable", progress);
     }
 
     fn build_export_table_filter(
@@ -3999,15 +4169,16 @@ pub mod test_utils {
             if let Some(warehouse_root) = warehouse_root {
                 ser.append_pair("warehouse_root", warehouse_root);
             }
-            for filter in filters {
-                ser.append_pair("filter", filter);
-            }
             let query = ser.finish();
+            #[derive(Serialize)]
+            struct ExportParquetRequestBody<'a> {
+                filter: &'a [String],
+            }
             Ok(box_try!(
                 self.inner
                     .put(
                         format!("api/v1/x/task/export_parquet/{id}?{query}"),
-                        &DummyRequest {}
+                        &ExportParquetRequestBody { filter: filters }
                     )
                     .await
             ))

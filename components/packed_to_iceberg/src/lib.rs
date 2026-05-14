@@ -39,7 +39,10 @@ pub(crate) mod snapshot_reader;
 #[cfg(any(test, feature = "testexport"))]
 pub mod test_util;
 
-pub use context::PackedExportContext;
+pub use context::{
+    PackedExportContext, PackedExportDataWrittenEvent, PackedExportMetadataWrittenEvent,
+    PackedExportProgressEvent, PackedExportProgressObserver, PackedExportProgressState,
+};
 pub use error::{
     Error, ErrorKind, ParquetDatumExpectation, ParquetPhysicalType, ParquetTypeConversionError,
     Result, ResultContext, TidbDatumType,
@@ -51,11 +54,11 @@ pub use export::{
 pub use iceberg_files::{
     data::{
         DataFilePipelineEvent, DataFilePipelineState, DataFileScannedBatchEvent,
-        PackedExportDataFileTiming, PackedExportProgressObserver,
+        PackedExportDataFileTiming,
     },
     metadata::{
         IcebergMetadataFileFacts, IcebergSnapshotManifestFacts, IcebergTableMetadataExt,
-        WrittenIcebergObject,
+        PackedExportTableStatistics, PublishedIcebergTableFacts, WrittenIcebergObject,
     },
 };
 pub use parquet_files::{IcebergDataFileFacts, IcebergParquetBytes};

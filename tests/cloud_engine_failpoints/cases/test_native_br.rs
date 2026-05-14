@@ -884,15 +884,19 @@ fn test_native_br_export_parquet_all_types() {
         unreachable!()
     };
     let export = serde_json::from_value::<ExportParquetResponse>(info.clone()).unwrap();
-    assert_eq!(export.tables.len(), 1);
-    assert_eq!(export.tables[0].database_name, fixture.db.name.o);
-    assert_eq!(export.tables[0].table_name, fixture.table.name.o);
-    assert_eq!(export.tables[0].row_count, fixture.row_values.len() as u64);
-    assert!(export.tables[0].parquet_files > 0);
+    assert_eq!(export.statistics.table_count, 1);
+    assert_eq!(export.statistics.tables.len(), 1);
+    assert_eq!(export.statistics.row_count, fixture.row_values.len() as u64);
+    assert!(export.statistics.parquet_files > 0);
+    let exported_table = &export.statistics.tables[0];
+    assert_eq!(exported_table.database_name, fixture.db.name.o);
+    assert_eq!(exported_table.table_name, fixture.table.name.o);
+    assert_eq!(exported_table.row_count, fixture.row_values.len() as u64);
+    assert!(exported_table.parquet_files > 0);
     let s3fs = new_dfs_from_config(dfs_config.clone());
     packed_to_iceberg::test_util::assert_exported_parquet_matches_rows(
         s3fs.as_ref(),
-        &export.tables[0].metadata_file.object_key,
+        &exported_table.metadata_file.object_key,
         &fixture.table,
         &fixture.row_values,
     );

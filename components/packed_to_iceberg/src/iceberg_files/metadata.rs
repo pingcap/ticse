@@ -30,7 +30,11 @@ use uuid::Uuid;
 use super::data::{DataFileDescriptors, DataFilePipeline, DataFilePipelineConfig};
 use crate::{
     ErrorKind, IcebergColumnBatch, ResolvedExportTable, Result, ResultContext,
-    context::PackedExportContext, export::TableRowKeyRange,
+    context::{
+        PackedExportContext, PackedExportDataWrittenEvent, PackedExportMetadataWrittenEvent,
+        PackedExportProgressEvent,
+    },
+    export::TableRowKeyRange,
 };
 
 async fn read_staged_iceberg_bytes(
@@ -62,6 +66,60 @@ pub struct WrittenIcebergObject {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IcebergMetadataFileFacts {
     pub metadata_file: WrittenIcebergObject,
+}
+
+/// Aggregate facts for the Parquet data files published for one Iceberg table.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PackedExportTableStatistics {
+    /// Number of Parquet files referenced by the table's append snapshot.
+    pub parquet_files: usize,
+    /// Total rows across all published Parquet files.
+    pub row_count: u64,
+    /// Total encoded Parquet bytes across all published Parquet files.
+    pub parquet_bytes: u64,
+}
+
+impl PackedExportTableStatistics {
+    pub(crate) fn from_data_files(data_files: &[IcebergSpecDataFile]) -> Result<Self> {
+        let mut row_count = 0u64;
+        let mut parquet_bytes = 0u64;
+        for data_file in data_files {
+            row_count = row_count
+                .checked_add(data_file.record_count())
+                .ok_or_else(|| ErrorKind::IcebergSnapshotSummaryOverflow {
+                    metric: "exported-records",
+                    location: data_file.file_path().to_owned(),
+                })?;
+            parquet_bytes = parquet_bytes
+                .checked_add(data_file.file_size_in_bytes())
+                .ok_or_else(|| ErrorKind::IcebergSnapshotSummaryOverflow {
+                    metric: "exported-files-size",
+                    location: data_file.file_path().to_owned(),
+                })?;
+        }
+        Ok(Self {
+            parquet_files: data_files.len(),
+            row_count,
+            parquet_bytes,
+        })
+    }
+}
+
+/// Facts returned after publishing one brand-new Iceberg table.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PublishedIcebergTableFacts {
+    /// Persisted Iceberg table metadata JSON object.
+    pub metadata_file: WrittenIcebergObject,
+    /// Aggregate Parquet data-file statistics for the published table.
+    pub statistics: PackedExportTableStatistics,
+}
+
+impl From<PublishedIcebergTableFacts> for IcebergMetadataFileFacts {
+    fn from(facts: PublishedIcebergTableFacts) -> Self {
+        Self {
+            metadata_file: facts.metadata_file,
+        }
+    }
 }
 
 /// Minimal persisted-file facts returned after writing the first manifest file
@@ -346,81 +404,63 @@ fn added_manifest_entry(
 }
 
 impl PackedExportContext {
-    pub(crate) async fn publish_table_by_shard(
+    pub(crate) async fn publish_table_at_location(
         &mut self,
         table: &ResolvedExportTable,
-        table_object_key: String,
-    ) -> Result<IcebergMetadataFileFacts> {
+        table_location: ObjectLocation,
+    ) -> Result<PublishedIcebergTableFacts> {
         let schema_batch = table
             .build_iceberg_table_batch(table.empty_export_columns()?)?
             .into_fresh_field_ids()?;
-        let table_location = self.object_location(&table_object_key)?;
         let table_root = IcebergTableLocation::new(table_location.clone());
         let data_file_config = self.data_file_config();
         let range = TableRowKeyRange::for_table(self.keyspace_id(), &table.table_info);
-        let mut pipeline = DataFilePipeline::new(
-            self.io(),
-            DataFilePipelineConfig {
-                row_limit: data_file_config.row_limit,
-                read_ts: self.read_ts(),
-                pending_data_memory_quota_bytes: data_file_config
-                    .resource_limits
-                    .pending_data_memory_quota_bytes,
+        let descriptors = {
+            let mut pipeline = DataFilePipeline::new(
+                self.io(),
+                DataFilePipelineConfig {
+                    row_limit: data_file_config.row_limit,
+                    read_ts: self.read_ts(),
+                    cluster_id: self.cluster_id(),
+                },
+                Arc::new(table.clone()),
+                table_root.clone(),
+                Arc::new(schema_batch.clone()),
+            )
+            .with_shard_scan_tasks(self.shard_metas(), &range);
+            if let Some(observer) = self.publish_progress_observer() {
+                pipeline = pipeline.with_hook(move |state, event| {
+                    observer(
+                        &crate::context::PackedExportProgressState::for_data_file_pipeline(state),
+                        &PackedExportProgressEvent::DataFilePipeline(event.clone()),
+                    )
+                });
+            }
+            let DataFileDescriptors { descriptors } = pipeline.run().await?;
+            descriptors
+        };
+        let statistics = PackedExportTableStatistics::from_data_files(&descriptors)?;
+        self.emit_publish_progress(PackedExportProgressEvent::DataWritten(
+            PackedExportDataWrittenEvent {
+                descriptors: descriptors.clone(),
+                statistics: statistics.clone(),
             },
-            Arc::new(table.clone()),
-            table_root.clone(),
-            Arc::new(schema_batch.clone()),
-        )
-        .with_shard_scan_tasks(self.shard_metas(), &range);
-        if let Some(observer) = self.publish_progress_observer() {
-            pipeline = pipeline.with_hook(move |state, event| observer(state, event));
-        }
-        let DataFileDescriptors { descriptors } = pipeline.run().await?;
-        // TODO: emit event: DataWritten (Also descriptors)
+        ));
         let metadata = schema_batch.build_table_metadata(table_location.location())?;
         let appended = metadata.with_append_snapshot_files(&descriptors)?;
 
         self.write_snapshot_manifest_files(&appended, &descriptors)
             .await?;
-        self.write_metadata(&appended).await
-        // TODO: emit event: MetaWritten (Also metaposition)
-    }
-
-    /// Publish compatible in-memory batches as one brand-new Iceberg table.
-    /// TODO: This is test-only? Remove this and related functions and adapt test cases to our main
-    /// path if so.
-    pub async fn publish_table_batches(
-        &mut self,
-        batches: &[IcebergColumnBatch],
-        table_object_key: impl Into<String>,
-    ) -> Result<IcebergMetadataFileFacts> {
-        let table_object_key = table_object_key.into();
-        let (first_batch, rest_batches) =
-            batches
-                .split_first()
-                .ok_or_else(|| ErrorKind::InvalidIcebergOperation {
-                    operation: "publish iceberg table",
-                    reason: "missing input batches".to_string(),
-                })?;
-        let fresh_batches = first_batch.fresh_publish_batches_with(rest_batches)?;
-        let table_location = self.object_location(&table_object_key)?;
-        let table_root = IcebergTableLocation::new(table_location.clone());
-        let io = self.io();
-        let mut descriptors = Vec::with_capacity(fresh_batches.len());
-        for (batch_idx, batch) in fresh_batches.iter().enumerate() {
-            let data_location = table_root.data_location_for_batch(batch_idx, fresh_batches.len());
-            let parquet = batch.encode_parquet_bytes()?;
-            let parquet_facts = io
-                .write_parquet_object(&parquet, data_location.key())
-                .await?;
-            descriptors.push(parquet_facts.describe_at_location(data_location.location())?);
-        }
-        let metadata = fresh_batches[0].build_table_metadata(table_location.location())?;
-        let appended = metadata.with_append_snapshot_files(&descriptors)?;
-
-        self.write_snapshot_manifest_files(&appended, &descriptors)
-            .await?;
-        self.write_metadata(&appended).await
+        let metadata_facts = self.write_metadata(&appended).await?;
+        self.emit_publish_progress(PackedExportProgressEvent::MetadataWritten(
+            PackedExportMetadataWrittenEvent {
+                metadata_file: metadata_facts.metadata_file.clone(),
+            },
+        ));
+        Ok(PublishedIcebergTableFacts {
+            metadata_file: metadata_facts.metadata_file,
+            statistics,
+        })
     }
 
     /// Write the first table metadata JSON to object storage.
@@ -619,28 +659,6 @@ impl PackedExportContext {
 }
 
 impl IcebergColumnBatch {
-    fn fresh_publish_batches_with(&self, rest: &[Self]) -> Result<Vec<Self>> {
-        let fresh_first = self.with_fresh_field_ids()?;
-        let mut fresh_batches = Vec::with_capacity(rest.len() + 1);
-        fresh_batches.push(fresh_first.clone());
-        fresh_first.append_compatible_fresh_batches(rest, &mut fresh_batches)?;
-        Ok(fresh_batches)
-    }
-
-    fn append_compatible_fresh_batches(
-        &self,
-        rest: &[Self],
-        fresh_batches: &mut Vec<Self>,
-    ) -> Result<()> {
-        for batch in rest {
-            let fresh_batch = batch.with_fresh_field_ids()?;
-            self.validate_same_publish_table(&fresh_batch)?;
-            self.validate_same_publish_schema(&fresh_batch)?;
-            fresh_batches.push(fresh_batch);
-        }
-        Ok(())
-    }
-
     pub(super) fn validate_same_publish_table(&self, actual: &Self) -> Result<()> {
         if actual.database_name != self.database_name || actual.table_name != self.table_name {
             return Err(ErrorKind::IncompatibleIcebergBatches {
@@ -826,15 +844,27 @@ impl ObjectLocation {
         url.to_string()
     }
 
-    fn child(&self, child_dir: &str, file_name: &str) -> Self {
+    pub(crate) fn child_segments<'a>(
+        &self,
+        child_segments: impl IntoIterator<Item = &'a str>,
+    ) -> Result<Self> {
         let mut segments = self.segments.clone();
-        segments.push(child_dir.to_owned());
-        segments.push(file_name.to_owned());
-        Self {
+        for segment in child_segments {
+            if segment.is_empty() || segment.contains('/') {
+                return Err(ErrorKind::InvalidIcebergObjectLocation {
+                    location: self.key(),
+                    reason: format_args!("invalid child object-key segment {segment:?}")
+                        .to_string(),
+                }
+                .into());
+            }
+            segments.push(segment.to_owned());
+        }
+        Ok(Self {
             bucket: self.bucket.clone(),
             storage_schema: self.storage_schema.clone(),
             segments,
-        }
+        })
     }
 }
 
@@ -852,27 +882,22 @@ impl IcebergTableLocation {
         Ok(Self::new(ObjectLocation::from_location(table_location)?))
     }
 
-    // TODO: remove this.
-    // The initial empty data file should be named `C{cluster_id:016X}0PLACEHOLDER.parquet`.
-    pub(super) fn data_location_for_batch(
-        &self,
-        batch_idx: usize,
-        batch_count: usize,
-    ) -> ObjectLocation {
-        // TODO: File path should be "<Shard_ID>"
-        let file_name = if batch_count <= 1 {
-            format!("00000-{}.parquet", Uuid::new_v4())
-        } else {
-            format!("00000-{batch_idx:05}-{}.parquet", Uuid::new_v4())
-        };
-        self.child_location("data", &file_name)
+    pub(super) fn data_location_for_placeholder(&self, cluster_id: u64) -> ObjectLocation {
+        self.child_location("data", &format!("C{cluster_id:016X}0PLACEHOLDER.parquet"))
     }
 
-    pub(super) fn data_location_for_part(&self, part_idx: usize) -> ObjectLocation {
+    pub(super) fn data_location_for_shard_data(
+        &self,
+        cluster_id: u64,
+        shard_id: u64,
+        shard_data_sequence: u64,
+        part_idx: usize,
+    ) -> ObjectLocation {
         self.child_location(
             "data",
-            // Should be C{cluster_id:016X}S{shard_id:016X}I{shard_data_sequence:016X}
-            &format!("00000-{part_idx:05}-{}.parquet", Uuid::new_v4()),
+            &format!(
+                "C{cluster_id:016X}S{shard_id:016X}I{shard_data_sequence:016X}P{part_idx:016X}.parquet"
+            ),
         )
     }
 
@@ -895,7 +920,9 @@ impl IcebergTableLocation {
     }
 
     fn child_location(&self, child_dir: &str, file_name: &str) -> ObjectLocation {
-        self.table_location.child(child_dir, file_name)
+        self.table_location
+            .child_segments([child_dir, file_name])
+            .expect("generated iceberg object location must be normalized")
     }
 }
 
@@ -930,16 +957,33 @@ mod tests {
         );
         fixture.ctx.set_playground_data_file_row_limit(2).unwrap();
         let observed_timings = Arc::new(Mutex::new(Vec::new()));
+        let observed_data_written = Arc::new(Mutex::new(Vec::new()));
+        let observed_metadata_written = Arc::new(Mutex::new(Vec::new()));
         fixture.ctx.set_publish_progress_observer({
             let observed_timings = observed_timings.clone();
+            let observed_data_written = observed_data_written.clone();
+            let observed_metadata_written = observed_metadata_written.clone();
             move |_state, event| {
                 if let Some(timing) = event.data_file_timing() {
                     observed_timings.lock().unwrap().push(timing.clone());
+                }
+                match event {
+                    PackedExportProgressEvent::DataWritten(event) => observed_data_written
+                        .lock()
+                        .unwrap()
+                        .push(event.statistics.clone()),
+                    PackedExportProgressEvent::MetadataWritten(event) => observed_metadata_written
+                        .lock()
+                        .unwrap()
+                        .push(event.metadata_file.clone()),
+                    PackedExportProgressEvent::DataFilePipeline(_) => {}
                 }
             }
         });
 
         let facts = fixture.publish_orders_under("warehouse/max-file-rows");
+        assert_eq!(facts.statistics.parquet_files, 2);
+        assert_eq!(facts.statistics.row_count, 3);
         fixture.ctx.clear_publish_progress_observer();
         let published = StoredPublishedIcebergTable::load(fixture.object_dfs.as_ref(), facts);
         published.assert_manifest_record_counts(&[2, 1]);
@@ -952,6 +996,25 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![2, 1]
         );
+        assert_eq!(observed_data_written.lock().unwrap().len(), 1);
+        assert_eq!(observed_data_written.lock().unwrap()[0].parquet_files, 2);
+        assert_eq!(observed_metadata_written.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn publish_empty_table_reports_written_placeholder_statistics() {
+        let mut fixture = SnapshotOrdersFixture::with_order_rows(&[], false);
+
+        let facts = fixture.publish_orders_under("warehouse/empty-orders");
+        let published =
+            StoredPublishedIcebergTable::load(fixture.object_dfs.as_ref(), facts.clone());
+
+        assert_eq!(facts.statistics.parquet_files, 1);
+        assert_eq!(facts.statistics.row_count, 0);
+        assert!(facts.statistics.parquet_bytes > 0);
+        published.assert_manifest_record_counts(&[0]);
+        let parquet_object_key = published.parquet_object_key_for_entry("mock-bucket", 0);
+        assert!(parquet_object_key.ends_with(&format!("/data/C{:016X}0PLACEHOLDER.parquet", 0u64)));
     }
 
     #[test]
@@ -1276,67 +1339,38 @@ mod tests {
 
     #[test]
     fn publish_iceberg_table_to_s3_dfs() {
-        let batch = IcebergColumnBatch {
-            database_name: "Analytics".to_owned(),
-            table_name: "Orders".to_owned(),
-            columns: vec![
-                test_iceberg_column(
-                    test_iceberg_field(101, "id", true, IcebergSpecPrimitiveType::Long),
-                    vec![Datum::I64(7), Datum::I64(8)],
-                ),
-                test_iceberg_column(
-                    test_iceberg_field(205, "name", false, IcebergSpecPrimitiveType::String),
-                    vec![Datum::Bytes(b"alice".to_vec()), Datum::Null],
-                ),
-            ],
-        };
-        let dfs = Arc::new(MockObjectDfs::new());
-        let mut ctx = test_io_context(dfs.clone());
+        let mut fixture = SnapshotOrdersFixture::with_order_rows(
+            &[(7, b"alice".as_ref()), (8, b"bob".as_ref())],
+            false,
+        );
 
-        let facts = block_on(
-            ctx.publish_table_batches(std::slice::from_ref(&batch), "warehouse/analytics/orders"),
-        )
-        .unwrap();
-        let published = StoredPublishedIcebergTable::load(dfs.as_ref(), facts);
+        let facts = fixture.publish_orders_under("warehouse");
+        let published = StoredPublishedIcebergTable::load(fixture.object_dfs.as_ref(), facts);
 
         published.assert_metadata_file("mock-bucket", "warehouse/analytics/orders/metadata/00000-");
-        published.assert_schema_uses_fresh_field_ids(2, 101);
         published.assert_single_parquet_file(
-            dfs.as_ref(),
-            "warehouse/analytics/orders/data/00000-",
+            fixture.object_dfs.as_ref(),
+            "warehouse/analytics/orders/data/C0000000000000000S0000000000000001I",
             2,
             &[1, 2],
         );
     }
 
     #[test]
-    fn publish_iceberg_table_batches_to_s3_dfs() {
-        let batch = IcebergColumnBatch {
-            database_name: "Analytics".to_owned(),
-            table_name: "Orders".to_owned(),
-            columns: vec![
-                test_iceberg_column(
-                    test_iceberg_field(101, "id", true, IcebergSpecPrimitiveType::Long),
-                    vec![Datum::I64(7), Datum::I64(8), Datum::I64(9)],
-                ),
-                test_iceberg_column(
-                    test_iceberg_field(205, "name", false, IcebergSpecPrimitiveType::String),
-                    vec![
-                        Datum::Bytes(b"alice".to_vec()),
-                        Datum::Null,
-                        Datum::Bytes(b"carol".to_vec()),
-                    ],
-                ),
+    fn publish_iceberg_table_splits_data_files_by_row_limit_to_s3_dfs() {
+        let mut fixture = SnapshotOrdersFixture::with_order_rows(
+            &[
+                (7, b"alice".as_ref()),
+                (8, b"bob".as_ref()),
+                (9, b"carol".as_ref()),
             ],
-        };
-        let batches = split_iceberg_columnar_batch(&batch, 2);
-        let dfs = Arc::new(MockObjectDfs::new());
-        let mut ctx = test_io_context(dfs.clone());
+            false,
+        );
+        fixture.ctx.set_playground_data_file_row_limit(2).unwrap();
 
-        let facts =
-            block_on(ctx.publish_table_batches(&batches, "warehouse/analytics/orders")).unwrap();
-        let storage_name = dfs.get_storage_name();
-        let published = StoredPublishedIcebergTable::load(dfs.as_ref(), facts);
+        let facts = fixture.publish_orders_under("warehouse");
+        let storage_name = fixture.object_dfs.get_storage_name();
+        let published = StoredPublishedIcebergTable::load(fixture.object_dfs.as_ref(), facts);
 
         assert_eq!(published.snapshot_summary_value("added-data-files"), "2");
         assert_eq!(published.snapshot_summary_value("added-records"), "3");
@@ -1344,7 +1378,7 @@ mod tests {
         published.assert_manifest_record_counts(&[2, 1]);
         published.assert_parquet_object_keys_under(
             &storage_name,
-            "warehouse/analytics/orders/data/00000-",
+            "warehouse/analytics/orders/data/C0000000000000000S0000000000000001I",
         );
     }
 
