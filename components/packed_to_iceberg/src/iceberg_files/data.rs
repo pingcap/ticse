@@ -212,6 +212,7 @@ struct InitialShardScanStream {
 }
 
 impl InitialShardScanStream {
+    // TODO: remove this.
     fn new(
         table: Arc<ResolvedExportTable>,
         schema_batch: Arc<IcebergColumnBatch>,
@@ -472,6 +473,8 @@ pub(super) type InitialDataFilePipelineHook = dyn Fn(&InitialDataFilePipelineRun
 
 #[derive(Clone)]
 struct InitialDataFilePendingDataMemoryQuota {
+    // TODO: use a soft counter.
+    // Allow exceeding memory quota. Just stop spawn new task when it exceeds.
     semaphore: Arc<Semaphore>,
     quota_bytes: usize,
 }
@@ -728,6 +731,10 @@ struct InitialDataFileScanStage {
     canonical_schema_batch: Arc<IcebergColumnBatch>,
     pending_data_quota: InitialDataFilePendingDataMemoryQuota,
 
+    // TODO: remove this.
+    // Reimplement the memory quota:
+    // Memory quota should be calculated AFTER a scan finished, use size of the output.
+    // Don't Use `std::mem::size_of`.
     chunk_reserved_bytes: usize,
     max_in_flight_tasks: usize,
 
@@ -817,6 +824,7 @@ impl InitialDataFileScanStage {
 
         self.join_set.spawn(async move {
             let shard_idx = task.shard_idx;
+            // TODO: inline this.
             let mut stream = InitialShardScanStream::new(
                 table,
                 canonical_schema_batch,
