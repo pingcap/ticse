@@ -10398,6 +10398,7 @@ dependencies = [
  "engine_rocks",
  "engine_traits",
  "error_code",
+ "etcd-client",
  "external_storage_export",
  "fail 0.5.0",
  "file_system",

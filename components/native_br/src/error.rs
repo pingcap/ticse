@@ -22,6 +22,26 @@ impl SharedError {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum PdMetaWatchCacheError {
+    #[error("PD meta watch cache is {0}")]
+    State(&'static str),
+    #[error("PD meta watch cache progress request timed out")]
+    ProgressTimeout,
+    #[error("PD meta watch cache is stopped")]
+    Stopped,
+}
+
+impl PdMetaWatchCacheError {
+    pub fn fallback_label(self) -> &'static str {
+        match self {
+            PdMetaWatchCacheError::State(state) => state,
+            PdMetaWatchCacheError::ProgressTimeout => "timeout",
+            PdMetaWatchCacheError::Stopped => "stopped",
+        }
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("Other error {0}")]
@@ -46,6 +66,8 @@ pub enum Error {
     SpitRegionsError(pd_client::Error),
     #[error("Etcd error {0}")]
     EtcdError(etcd_client::Error),
+    #[error("PD meta watch cache error {0}")]
+    PdMetaWatchCache(#[from] PdMetaWatchCacheError),
     #[error("TiKV error {0}")]
     TikvError(tikv_client::Error),
     #[error("KvEngine error {0}")]

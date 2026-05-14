@@ -52,6 +52,9 @@ The cache must cover the same raw metadata prefixes currently scanned by
 
 The backup meta still stores a full raw KV map. This proposal only changes how
 the map is collected.
+The live watch is intentionally broader than this metadata scope: it watches
+all etcd keys on one stream and filters events back down to these prefixes
+before mutating the cached map.
 
 ## Design
 
@@ -62,7 +65,8 @@ Backup-time behavior:
 
 1. Ask the cache for a complete snapshot.
 2. The cache requests watch progress and waits until the stream catches up.
-3. If progress succeeds, clone the local KV map into `ClusterBackupMeta`.
+3. If progress succeeds, clone the filtered local KV map into
+   `ClusterBackupMeta`.
 4. If the cache is stale, initializing, or times out, run the existing scan
    path.
 
@@ -77,11 +81,11 @@ PdMetaWatchCache bootstrap
     |
     +-- seed from latest backup meta when possible
     |       |
-    |       +-- watch from meta_revision + 1
+    |       +-- watch all keys from meta_revision + 1
     |
     +-- otherwise full snapshot at a fixed revision
             |
-            +-- watch from snapshot_revision + 1
+            +-- watch all keys from snapshot_revision + 1
 
 periodic backup
     |
@@ -140,31 +144,42 @@ When no usable seed exists:
 2. Read all metadata prefixes at `snapshot_revision` with
    `GetOptions::with_revision(snapshot_revision)`.
 3. Populate the cache with the returned KV pairs.
-4. Start watches from `snapshot_revision + 1`.
+4. Start the all-key watch from `snapshot_revision + 1`.
 
 Using one fixed revision keeps the initial cache internally consistent across
 all prefixes.
 
 ## Watch Handling
 
-Use the same prefix boundaries as the existing scan path:
+Use one all-key etcd watch stream and keep the same prefix boundaries as the
+existing scan path when applying events:
 
 - Resolve `PD_KEY_SPACE_META_PATH` for the current cluster ID.
-- Use `get_prefix_range_end(prefix)` as the range end.
-- Keep the existing defensive key-prefix check before applying an event.
+- Create a single watch over all keys from the bootstrap revision.
+- Keep the defensive key-prefix check before applying an event.
+- Ignore events whose keys are outside the metadata prefixes.
 
 For each watch response:
 
-- Put event: insert or update `kvs[key] = value`.
-- Delete event: remove `key`.
-- Compacted or canceled watch: mark cache stale and trigger full resync.
+- In-scope put event: insert or update `kvs[key] = value`.
+- In-scope delete event: remove `key`.
+- Out-of-scope event: ignore the key/value payload.
+- Compacted watch: mark cache stale, incrementally scan live keys modified
+  since the local snapshot revision, and restart the watch from the scan
+  revision.
+- Canceled watch: mark cache stale and reconnect from the local snapshot
+  revision when possible.
 - Stream error or EOF: reconnect from `applied_revision + 1`.
-- Successful event/progress response: advance `applied_revision` to the
-  response header revision.
+- Successful event response: advance `applied_revision` to the maximum
+  delivered event modification revision.
+- Empty progress response: advance `applied_revision` to the response header
+  revision.
 
-The implementation can use a single watch stream with multiple watch IDs, or
-one stream per prefix. A single stream is preferred, but correctness does not
-depend on it.
+The single all-key watch intentionally avoids coordinating progress across
+multiple watch IDs. A progress response on the only watch stream proves that all
+future events on the stream have a higher revision than the response header, so
+a cache snapshot acknowledged by that response is complete for every filtered
+metadata prefix at that revision.
 
 ## Correctness
 
@@ -173,10 +188,15 @@ The cache must satisfy these invariants:
 - A returned snapshot contains a complete raw KV image for every metadata
   prefix.
 - `snapshot.revision` represents a revision at or after all returned events.
+- Events outside the metadata prefixes may advance the watch revision, but must
+  never be stored in the backup metadata map.
 - If watch progress cannot be proven, backup must fall back to range scan.
-- Delete events must be reflected in the cache.
-- Full resync must replace the local map atomically from backup callers'
-  perspective.
+- Delete events observed by the watch must be reflected in the cache.
+- A compacted watch gap follows the same append-only metadata assumption as the
+  existing scan path, because an etcd range scan with `min_mod_revision` cannot
+  report keys that were deleted during the gap.
+- Full snapshot resync must replace the local map atomically from backup
+  callers' perspective.
 
 The backup timestamp and PD metadata revision are different timelines. This is
 already true in the current implementation; this design only changes how the PD
@@ -210,7 +230,6 @@ Add rollout knobs under `[native-br]`:
 [native-br]
 backup-pd-meta-watch-cache-enabled = false
 backup-pd-meta-watch-cache-progress-timeout = "2s"
-backup-pd-meta-watch-cache-bootstrap-from-latest-backup = true
 ```
 
 Initial default should be disabled. After canary validation, consider enabling
@@ -260,8 +279,9 @@ Unit tests:
 
 - full snapshot pagination builds a complete map;
 - put and delete events update the cache correctly;
-- compacted watch marks cache stale;
-- resync replaces the map atomically;
+- out-of-scope watch events are ignored and not stored in the cache;
+- compacted watch marks cache stale and triggers incremental scan resync;
+- full snapshot resync replaces the map atomically;
 - latest-backup seed starts from `meta_revision + 1`;
 - compacted seed falls back to full snapshot.
 
@@ -276,6 +296,7 @@ Integration/manual tests:
 - many-keyspace periodic backup with cache disabled vs enabled;
 - tikv-worker restart with latest-backup seed;
 - forced watch compaction and resync;
+- unrelated etcd key churn while the cache is enabled;
 - restore from backups produced by both paths.
 
 ## Alternatives

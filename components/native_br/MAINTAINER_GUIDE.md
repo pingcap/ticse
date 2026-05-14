@@ -190,7 +190,29 @@ native_br intentionally backs up **raw key-value pairs**, not parsed data:
 - Parsing PD's internal formats would require tight coupling to PD versions.
 - Raw KV preserves fidelity and makes restore safe across versions.
 
-Incremental behavior is driven by `meta_revision`:
+The backup path has two collection modes.
+The default mode scans etcd directly.
+When `backup_pd_meta_watch_cache_enabled` is enabled for the worker,
+`BackupRunner` owns a long-lived PD metadata watch cache and asks it for a
+complete snapshot before falling back to the scan path.
+The cache:
+- Bootstraps from the latest backup meta when it has `keyspace_meta` and a
+  non-zero `meta_revision`; otherwise it takes a full etcd snapshot at one
+  fixed revision.
+- Watches all etcd keys on one stream, but applies only put/delete events
+  whose keys are under the same raw prefixes as the scan path.
+- Tracks the resume-safe revision, not merely the response header revision:
+  event batches advance to the maximum delivered event modification revision,
+  while empty progress responses advance to the header revision.
+- Requests watch progress for each backup snapshot request; if progress cannot
+  be proven before the configured timeout, the backup falls back to scanning.
+- Marks itself stale and resyncs on compacted/canceled watch, stream EOF, or
+  stream errors. Stream EOF/errors restart from the local snapshot revision.
+  A compacted watch cannot restart from that old revision, so it first performs
+  an incremental scan with `min_mod_revision` from the local snapshot revision
+  and then watches from the scan revision.
+
+Scan-mode incremental behavior is driven by `meta_revision`:
 - Only keys with modification revision >= last revision are included.
 - Deleted keys are not special-cased because keyspace meta is append-only
   in practice for this deployment model.
