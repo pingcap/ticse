@@ -131,6 +131,7 @@ impl ResolvedExportTable {
     /// warehouse/object-key prefix.
     pub fn table_object_key_under(
         &self,
+        // TODO: Receive an `ObjectLocation` and remove redundant checks. And related test cases.
         warehouse_root_object_key: impl AsRef<str>,
     ) -> Result<String> {
         let root = warehouse_root_object_key.as_ref();
@@ -160,6 +161,7 @@ impl ResolvedExportTable {
             )
             .into());
         }
+        // TODO: should be <pfx>/<db>/<table>
         Ok(format!("{root}/{database}/{table}"))
     }
 

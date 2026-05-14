@@ -433,6 +433,7 @@ fn build_scanned_data_batch_from_columns(
 pub(super) struct DataFilePipelineConfig {
     pub(super) row_limit: usize,
     pub(super) read_ts: txn_types::TimeStamp,
+    // TODO: remove this and related stuffs.
     pub(super) pending_data_memory_quota_bytes: usize,
 }
 
@@ -448,6 +449,7 @@ pub struct DataFilePipelineState {
     /// Shard scan tasks currently running.
     pub scan_tasks_in_flight: usize,
     /// Parquet encode/write tasks currently running.
+    /// TODO: remove this and related stuffs.
     pub write_tasks_in_flight: usize,
 }
 

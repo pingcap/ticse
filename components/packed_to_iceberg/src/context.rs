@@ -54,6 +54,7 @@ pub struct PackedExportContext {
     io: Arc<PackedExportIo>,
     shard_metas: Vec<ShardMeta>,
     object_bucket: String,
+    // TODO: Add more lifetime cycle events about metadata write. 
     publish_progress_observer: Option<Box<PackedExportProgressObserver>>,
     data_file_config: PackedExportDataFileConfig,
 }
@@ -603,6 +604,7 @@ impl PackedExportContext {
     }
 
     /// Scan and publish one resolved table as a brand-new Iceberg table.
+    /// TODO: Inline and remove this.
     pub async fn publish_table(
         &mut self,
         table: &ResolvedExportTable,
@@ -616,6 +618,9 @@ impl PackedExportContext {
     pub async fn publish_table_under(
         &mut self,
         table: &ResolvedExportTable,
+        // TODO: remove it and all its derivation from the call graph.
+        // The warehouse root object key should be put in `context`'s field.
+        // Its type should be `ObjectLoation`.
         warehouse_root_object_key: impl AsRef<str>,
     ) -> Result<IcebergMetadataFileFacts> {
         self.publish_table(

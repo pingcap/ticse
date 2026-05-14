@@ -2045,6 +2045,7 @@ pub mod v1x {
                         default_export_parquet_warehouse_root(&packed, req.read_ts, req.id)
                     });
                     let export_timings = Arc::new(Mutex::new(Vec::new()));
+                    // TODO: export progress to task state.
                     export_ctx.set_publish_progress_observer({
                         let export_timings = export_timings.clone();
                         move |_state, event| {
@@ -2075,7 +2076,9 @@ pub mod v1x {
                         ),
                         read_ts: req.read_ts,
                         warehouse_root,
+                        // TODO: remove this.
                         tables: exported_tables,
+                        // TODO: add statistics here.
                     })
                 })
             })

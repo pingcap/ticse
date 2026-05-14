@@ -351,15 +351,6 @@ impl PackedExportContext {
         table: &ResolvedExportTable,
         table_object_key: String,
     ) -> Result<IcebergMetadataFileFacts> {
-        self.publish_table_by_shard_inner(table, table_object_key)
-            .await
-    }
-
-    async fn publish_table_by_shard_inner(
-        &mut self,
-        table: &ResolvedExportTable,
-        table_object_key: String,
-    ) -> Result<IcebergMetadataFileFacts> {
         let schema_batch = table
             .build_iceberg_table_batch(table.empty_export_columns()?)?
             .into_fresh_field_ids()?;
@@ -385,15 +376,19 @@ impl PackedExportContext {
             pipeline = pipeline.with_hook(move |state, event| observer(state, event));
         }
         let DataFileDescriptors { descriptors } = pipeline.run().await?;
+        // TODO: emit event: DataWritten (Also descriptors)
         let metadata = schema_batch.build_table_metadata(table_location.location())?;
         let appended = metadata.with_append_snapshot_files(&descriptors)?;
 
         self.write_snapshot_manifest_files(&appended, &descriptors)
             .await?;
         self.write_metadata(&appended).await
+        // TODO: emit event: MetaWritten (Also metaposition)
     }
 
     /// Publish compatible in-memory batches as one brand-new Iceberg table.
+    /// TODO: This is test-only? Remove this and related functions and adapt test cases to our main
+    /// path if so.
     pub async fn publish_table_batches(
         &mut self,
         batches: &[IcebergColumnBatch],
@@ -857,11 +852,14 @@ impl IcebergTableLocation {
         Ok(Self::new(ObjectLocation::from_location(table_location)?))
     }
 
+    // TODO: remove this.
+    // The initial empty data file should be named `C{cluster_id:016X}0PLACEHOLDER.parquet`.
     pub(super) fn data_location_for_batch(
         &self,
         batch_idx: usize,
         batch_count: usize,
     ) -> ObjectLocation {
+        // TODO: File path should be "<Shard_ID>"
         let file_name = if batch_count <= 1 {
             format!("00000-{}.parquet", Uuid::new_v4())
         } else {
@@ -873,6 +871,7 @@ impl IcebergTableLocation {
     pub(super) fn data_location_for_part(&self, part_idx: usize) -> ObjectLocation {
         self.child_location(
             "data",
+            // Should be C{cluster_id:016X}S{shard_id:016X}I{shard_data_sequence:016X}
             &format!("00000-{part_idx:05}-{}.parquet", Uuid::new_v4()),
         )
     }
