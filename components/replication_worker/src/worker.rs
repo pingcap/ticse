@@ -791,7 +791,6 @@ impl ReplicationWorker {
         let sec_mgr = self.ctx.pd.get_security_mgr();
         let client = sec_mgr.http_client(hyper::Client::builder()).unwrap();
         let cdc_addr = ks.get_states().cdc_addr.clone();
-        self.cdc_addrs.insert(keyspace_id, cdc_addr.clone());
         let tx = self.tx.clone();
         tokio::spawn(async move {
             fn is_err_retryable(err: &TiCdcError) -> bool {
@@ -2232,6 +2231,8 @@ impl ReplicationWorker {
                 ks.get_pd_client(),
             );
         }
+        self.cdc_addrs
+            .insert(keyspace_id, ks.get_states().cdc_addr.clone());
         self.keyspaces.insert(keyspace_id, ks);
         if let lazy_load::ShardLoadState::Lazy(state) = &self.shard_load_state {
             state.enabled_keyspaces.insert(keyspace_id);
