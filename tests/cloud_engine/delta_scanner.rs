@@ -1,4 +1,4 @@
-// Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 PingCAP, Inc.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -16,7 +16,7 @@ use test_cloud_server::{
 };
 use tikv::storage::txn::{CloudDeltaScanner, TxnEntry, TxnEntryScanner};
 use tikv_util::config::ReadableSize;
-use txn_types::{Key, Lock, OldValue};
+use txn_types::{Key, OldValue, parse_non_shared_lock};
 
 use crate::{alloc_node_id_vec, i_to_key, i_to_val};
 
@@ -135,7 +135,7 @@ fn add_entry_seq(agg: &mut HashMap<Vec<u8>, SeqAgg>, entry: &TxnEntry) {
             default: (_k, v),
             ..
         } => {
-            let l = Lock::parse(lock_bytes).expect("parse lock bytes");
+            let l = parse_non_shared_lock(lock_bytes).expect("parse lock bytes");
             if let Some(sv) = l.short_value {
                 e.prewrite_vals.push(sv);
             } else {

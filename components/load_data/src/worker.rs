@@ -1,4 +1,5 @@
-// Copyright 2024 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2024 PingCAP, Inc.
+
 use std::{
     cmp::{Ordering, max, min},
     collections::HashMap,

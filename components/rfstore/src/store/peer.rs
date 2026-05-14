@@ -1,4 +1,5 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2022 PingCAP, Inc.
 
 use std::{
     cell::RefCell,
@@ -78,7 +79,10 @@ use super::*;
 use crate::{
     RaftRouter,
     errors::*,
-    store::metrics::{STORE_RAFT_ENABLE_UNPERSISTED_APPLY_GAUGE, record_txn_file_split_denied},
+    store::metrics::{
+        RAFT_ENTRY_CRYPT_DURATION, STORE_RAFT_ENABLE_UNPERSISTED_APPLY_GAUGE,
+        record_txn_file_split_denied,
+    },
 };
 
 const SHRINK_CACHE_CAPACITY: usize = 64;
@@ -4144,10 +4148,17 @@ impl Peer {
             let buf = &mut self.encryption_buf;
             buf.truncate(0);
             req.write_to_vec(buf)?;
+
+            let timer = tikv_util::time::Instant::now_coarse();
             let mut data =
                 Vec::with_capacity(4 + buf.len() + encryption_key.encryption_block_size());
             data.put_u32(encryption_key.encryption_header());
             encryption_key.encrypt(buf, self.region_id, propose_index as u32, &mut data);
+            if !encryption_key.is_noop() {
+                RAFT_ENTRY_CRYPT_DURATION
+                    .encrypt
+                    .observe(timer.saturating_elapsed().as_secs_f64());
+            }
             data
         } else {
             req.write_to_bytes()?
