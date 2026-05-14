@@ -470,6 +470,7 @@ impl EventHub {
                 runtime
                     .pressure_source
                     .update_recording_enabled(new_pressure_monitor_enabled);
+                runtime.monitor.reset();
             }
         }
         data.config = config;
@@ -666,6 +667,16 @@ mod tests {
         );
 
         let mut data = event_hub.data.write().unwrap();
+        let runtime = data.write_pressure.as_ref().unwrap();
+        runtime.monitor.observe(PressureSignals::new(
+            0.9,
+            f64::NAN,
+            f64::NAN,
+            f64::NAN,
+            f64::NAN,
+        ));
+        assert!(runtime.monitor.has_available_signal());
+
         let mut new_config = config.clone();
         new_config.write_admission.pressure_monitor_enabled = true;
         event_hub.update_config(&new_config, &mut data);
@@ -675,6 +686,16 @@ mod tests {
                 .unwrap_or_else(|poisoned| poisoned.into_inner()),
             vec![false, true]
         );
+        let runtime = data.write_pressure.as_ref().unwrap();
+        assert!(!runtime.monitor.has_available_signal());
+        runtime.monitor.observe(PressureSignals::new(
+            0.7,
+            f64::NAN,
+            f64::NAN,
+            f64::NAN,
+            f64::NAN,
+        ));
+        assert!(runtime.monitor.has_available_signal());
 
         let mut disabled_config = new_config;
         disabled_config.write_admission.pressure_monitor_enabled = false;
@@ -685,6 +706,8 @@ mod tests {
                 .unwrap_or_else(|poisoned| poisoned.into_inner()),
             vec![false, true, false]
         );
+        let runtime = data.write_pressure.as_ref().unwrap();
+        assert!(!runtime.monitor.has_available_signal());
     }
 
     #[test]
