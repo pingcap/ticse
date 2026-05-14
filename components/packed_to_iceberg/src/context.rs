@@ -52,8 +52,13 @@ pub struct PackedExportContext {
     io: Arc<PackedExportIo>,
     shard_metas: Vec<ShardMeta>,
     object_bucket: String,
+    // TODO: remove this, and other for-debug timers. 
     last_publish_report: Option<PackedExportPublishReport>,
+    // TODO: remove this, and other for-debug timers.
     publish_progress_observer: Option<Arc<PackedExportProgressObserver>>,
+    // TODO: Add a event driven obserer like `data.rs`
+
+    // TODO: move them to a config type.
     data_file_row_limit: usize,
     data_file_resource_limits: DataFileResourceLimits,
 }

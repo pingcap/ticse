@@ -157,7 +157,8 @@ pub struct PackedExportDataFileTiming {
 }
 
 /// Callback shape for observing each completed streamed Parquet data file.
-pub type PackedExportProgressObserver = dyn Fn(&PackedExportDataFileTiming) + Send + Sync + 'static;
+/// TODO: Remove `Send + Send` requirement, make it FnMut.
+pub type PackedExportProgressObserver = dyn Fn(&PackedExportDataFileTiming /* TODO: change this to DataFilePipelineEvent */) + Send + Sync + 'static;
 
 fn export_columns_are_empty(columns: &ExportColumns) -> bool {
     columns.is_empty()

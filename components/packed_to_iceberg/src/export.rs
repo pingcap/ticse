@@ -18,6 +18,7 @@ pub struct ResolvedExportTable {
     pub database_id: i64,
     pub database_name: String,
     pub table_info: TableInfo,
+    // TODO: Add a column filter there.
 }
 
 impl ResolvedExportTable {
