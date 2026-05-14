@@ -158,6 +158,14 @@ struct WalLatencyPressureState {
     pending_samples: Vec<f64>,
 }
 
+impl WalLatencyPressureState {
+    fn reset(&mut self, last_sequence: u64) {
+        self.last_sequence = last_sequence;
+        self.baseline_p99_64k_secs = None;
+        self.pending_samples.clear();
+    }
+}
+
 impl StorageWritePressureSource {
     fn new(kv_engine: kvengine::Engine) -> Self {
         Self {
@@ -195,6 +203,7 @@ impl StorageWritePressureSource {
         max_pending_samples: usize,
     ) -> f64 {
         if samples.is_empty() {
+            state.reset(state.last_sequence);
             return f64::NAN;
         }
         state.pending_samples.extend(samples);
@@ -309,8 +318,7 @@ impl WritePressureSource for StorageWritePressureSource {
             // producer ring. Advance the consumer watermark to the current
             // sequence so re-enabling the monitor starts from fresh samples
             // instead of rebuilding pressure from stale pending data.
-            state.last_sequence = rfengine::wal_write_latency_sample_sequence();
-            state.pending_samples.clear();
+            state.reset(rfengine::wal_write_latency_sample_sequence());
         }
     }
 }
@@ -2428,7 +2436,7 @@ mod tests {
     fn write_pressure_wal_does_not_reuse_stale_pending_samples_without_new_samples() {
         let mut state = WalLatencyPressureState {
             last_sequence: 10,
-            baseline_p99_64k_secs: Some(0.001),
+            baseline_p99_64k_secs: Some(0.0005),
             pending_samples: vec![0.004, 0.005, 0.006],
         };
 
@@ -2441,14 +2449,14 @@ mod tests {
             )
             .is_nan()
         );
-        assert_eq!(state.pending_samples, vec![0.004, 0.005, 0.006]);
-        assert_eq!(state.baseline_p99_64k_secs, Some(0.001));
+        assert!(state.pending_samples.is_empty());
+        assert_eq!(state.baseline_p99_64k_secs, None);
 
         let pressure = StorageWritePressureSource::wal_pressure_from_new_latency_samples(
             &mut state,
             vec![0.0008, 0.0009, 0.001],
             3,
-            3,
+            8,
         );
         assert_eq!(pressure, 0.0);
         assert_eq!(state.baseline_p99_64k_secs, Some(0.001));

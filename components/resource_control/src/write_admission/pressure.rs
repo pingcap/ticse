@@ -217,6 +217,14 @@ impl PressureMonitor {
         snapshot
     }
 
+    pub fn reset(&self) -> PressureSnapshot {
+        let mut state = self.lock_state();
+        let snapshot = state.reset();
+        drop(state);
+        metrics::record_pressure_snapshot(&snapshot);
+        snapshot
+    }
+
     pub fn snapshot(&self) -> PressureSnapshot {
         self.lock_state().snapshot
     }
@@ -292,6 +300,12 @@ impl PressureMonitorState {
             }
         }
         self.snapshot = make_snapshot(raw_signals, smoothed, availability);
+        self.snapshot
+    }
+
+    fn reset(&mut self) -> PressureSnapshot {
+        self.histories = ResourceHistories::default();
+        self.snapshot = PressureSnapshot::default();
         self.snapshot
     }
 
@@ -563,6 +577,37 @@ mod tests {
         assert!(!monitor.has_available_signal());
         assert_f64_eq(snapshot.smoothed_pressure, 0.0);
         assert_eq!(snapshot.hottest_resource, HottestResource::SchedulerCpu);
+    }
+
+    #[test]
+    fn reset_clears_pressure_histories_and_snapshot() {
+        let monitor = PressureMonitor::new(3);
+
+        monitor.observe(PressureSignals::new(
+            1.0,
+            f64::NAN,
+            f64::NAN,
+            f64::NAN,
+            f64::NAN,
+        ));
+        let reset_snapshot = monitor.reset();
+
+        assert!(!reset_snapshot.has_available_signal);
+        assert!(!monitor.has_available_signal());
+        assert_f64_eq(reset_snapshot.smoothed_pressure, 0.0);
+
+        let snapshot = monitor.observe(PressureSignals::new(
+            0.1,
+            f64::NAN,
+            f64::NAN,
+            f64::NAN,
+            f64::NAN,
+        ));
+        assert_f64_eq(snapshot.smoothed_pressure, 0.1);
+        assert_f64_eq(
+            snapshot.smoothed_signals.get(HottestResource::SchedulerCpu),
+            0.1,
+        );
     }
 
     #[test]
