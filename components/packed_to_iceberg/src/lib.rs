@@ -45,10 +45,14 @@ pub use error::{
     Result, ResultContext, TidbDatumType,
 };
 pub use export::{
-    ExportColumn, ExportColumns, IcebergColumn, IcebergColumnBatch, ResolvedExportTable,
+    ExportColumn, ExportColumnFilter, ExportColumns, IcebergColumn, IcebergColumnBatch,
+    ResolvedExportTable,
 };
 pub use iceberg_files::{
-    data::{PackedExportDataFileTiming, PackedExportProgressObserver, PackedExportPublishReport},
+    data::{
+        DataFilePipelineEvent, DataFilePipelineState, DataFileScannedBatchEvent,
+        PackedExportDataFileTiming, PackedExportProgressObserver,
+    },
     metadata::{
         IcebergMetadataFileFacts, IcebergSnapshotManifestFacts, IcebergTableMetadataExt,
         WrittenIcebergObject,

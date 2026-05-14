@@ -26,11 +26,13 @@ use txn_types::TimeStamp;
 
 use crate::{
     ErrorKind, ExportColumns, IcebergColumnBatch, IcebergDataFileFacts, IcebergMetadataFileFacts,
-    IcebergParquetBytes, PackedExportDataFileTiming, PackedExportProgressObserver,
-    PackedExportPublishReport, ResolvedExportTable, Result, ResultContext,
+    IcebergParquetBytes, PackedExportProgressObserver, ResolvedExportTable, Result, ResultContext,
     export::TableRowKeyRange,
     iceberg_files::{
-        data::{DATA_FILE_ROW_LIMIT, DataFileResourceLimits},
+        data::{
+            DATA_FILE_ROW_LIMIT, DataFilePipelineEvent, DataFilePipelineState,
+            DataFileResourceLimits,
+        },
         metadata::ObjectLocation,
     },
     snapshot_reader::{
@@ -52,15 +54,23 @@ pub struct PackedExportContext {
     io: Arc<PackedExportIo>,
     shard_metas: Vec<ShardMeta>,
     object_bucket: String,
-    // TODO: remove this, and other for-debug timers. 
-    last_publish_report: Option<PackedExportPublishReport>,
-    // TODO: remove this, and other for-debug timers.
-    publish_progress_observer: Option<Arc<PackedExportProgressObserver>>,
-    // TODO: Add a event driven obserer like `data.rs`
+    publish_progress_observer: Option<Box<PackedExportProgressObserver>>,
+    data_file_config: PackedExportDataFileConfig,
+}
 
-    // TODO: move them to a config type.
-    data_file_row_limit: usize,
-    data_file_resource_limits: DataFileResourceLimits,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PackedExportDataFileConfig {
+    pub(crate) row_limit: usize,
+    pub(crate) resource_limits: DataFileResourceLimits,
+}
+
+impl Default for PackedExportDataFileConfig {
+    fn default() -> Self {
+        Self {
+            row_limit: DATA_FILE_ROW_LIMIT,
+            resource_limits: DataFileResourceLimits::defaults(),
+        }
+    }
 }
 
 pub(crate) struct PackedExportIo {
@@ -334,10 +344,8 @@ impl PackedExportContext {
             io,
             shard_metas,
             object_bucket,
-            last_publish_report: None,
             publish_progress_observer: None,
-            data_file_row_limit: DATA_FILE_ROW_LIMIT,
-            data_file_resource_limits: DataFileResourceLimits::defaults(),
+            data_file_config: PackedExportDataFileConfig::default(),
         }
     }
 
@@ -349,46 +357,32 @@ impl PackedExportContext {
         self.read_ts
     }
 
-    /// Return timing facts from the most recent packed-snapshot table publish.
+    /// Call `observer` as the streamed data-file publish pipeline makes
+    /// progress.
     ///
-    /// The report is observational only: it records row-chunk scan/decode,
-    /// Parquet encode, and DFS write durations without changing the
-    /// published Iceberg metadata. It is
-    /// replaced by each packed-snapshot publish on this context and cleared by
-    /// the pure in-memory batch publish path.
-    pub fn last_publish_report(&self) -> Option<&PackedExportPublishReport> {
-        self.last_publish_report.as_ref()
-    }
-
-    /// Call `observer` after each streamed row chunk has been encoded and
-    /// written as a Parquet data file.
-    ///
-    /// This hook is observational: published Iceberg metadata and
-    /// [`last_publish_report`](Self::last_publish_report) keep the same facts.
-    /// The packed publish pipeline calls it from its main async loop in
-    /// completion order, so callbacks should avoid slow work.
+    /// This hook is observational: it runs from the packed publish pipeline's
+    /// main async loop in event order and does not change the published Iceberg
+    /// metadata. Callbacks should avoid slow work.
     pub fn set_publish_progress_observer(
         &mut self,
-        observer: impl Fn(&PackedExportDataFileTiming) + Send + Sync + 'static,
+        observer: impl FnMut(&DataFilePipelineState, &DataFilePipelineEvent) + Send + 'static,
     ) {
-        self.publish_progress_observer = Some(Arc::new(observer));
+        self.publish_progress_observer = Some(Box::new(observer));
     }
 
-    /// Remove any row-chunk publish progress observer from this context.
+    /// Remove any data-file publish progress observer from this context.
     pub fn clear_publish_progress_observer(&mut self) {
         self.publish_progress_observer = None;
     }
 
-    pub(crate) fn publish_progress_observer(&self) -> Option<Arc<PackedExportProgressObserver>> {
-        self.publish_progress_observer.clone()
+    pub(crate) fn publish_progress_observer(
+        &mut self,
+    ) -> Option<&mut PackedExportProgressObserver> {
+        self.publish_progress_observer.as_deref_mut()
     }
 
-    pub(crate) fn data_file_row_limit(&self) -> usize {
-        self.data_file_row_limit
-    }
-
-    pub(crate) fn data_file_resource_limits(&self) -> DataFileResourceLimits {
-        self.data_file_resource_limits
+    pub(crate) fn data_file_config(&self) -> PackedExportDataFileConfig {
+        self.data_file_config
     }
 
     #[cfg(test)]
@@ -408,7 +402,7 @@ impl PackedExportContext {
             )
             .into());
         }
-        self.data_file_row_limit = row_limit;
+        self.data_file_config.row_limit = row_limit;
         Ok(())
     }
 
@@ -417,17 +411,9 @@ impl PackedExportContext {
         &mut self,
         pending_data_memory_quota_bytes: usize,
     ) -> Result<()> {
-        self.data_file_resource_limits =
+        self.data_file_config.resource_limits =
             DataFileResourceLimits::for_playground(pending_data_memory_quota_bytes)?;
         Ok(())
-    }
-
-    pub(crate) fn clear_last_publish_report(&mut self) {
-        self.last_publish_report = None;
-    }
-
-    pub(crate) fn set_last_publish_report(&mut self, report: PackedExportPublishReport) {
-        self.last_publish_report = Some(report);
     }
 
     pub(crate) fn io(&self) -> Arc<PackedExportIo> {
@@ -454,10 +440,8 @@ impl PackedExportContext {
             io: Arc::new(PackedExportIo::with_snap_accesses(object_dfs, snaps)),
             shard_metas: sorted_metas(shard_metas),
             object_bucket,
-            last_publish_report: None,
             publish_progress_observer: None,
-            data_file_row_limit: DATA_FILE_ROW_LIMIT,
-            data_file_resource_limits: DataFileResourceLimits::defaults(),
+            data_file_config: PackedExportDataFileConfig::default(),
         }
     }
 
@@ -481,6 +465,7 @@ impl PackedExportContext {
                         database_id: database.id,
                         database_name: database.name.o.clone(),
                         table_info: table_info.clone(),
+                        column_filter: Default::default(),
                     });
                 }
             }
@@ -647,7 +632,7 @@ async fn scan_table_columns(
     table: ResolvedExportTable,
     shard_ranges: Vec<(ShardMeta, TableRowKeyRange)>,
 ) -> Result<ExportColumns> {
-    let row_schema = crate::ExportRowSchema::new(&table.table_info)?;
+    let row_schema = table.row_schema()?;
     let mut columns = ExportColumns::from_schema_with_capacity(&row_schema, 0);
     for (meta, range) in shard_ranges {
         let Some(snapshot_range) = io.open_shard_snapshot_range(meta, &range).await? else {
@@ -899,6 +884,17 @@ mod tests {
             columns.columns[1].values,
             vec![Datum::Bytes(b"alice".to_vec())]
         );
+
+        let filtered_table = fixture.resolve_orders().with_column_ids([2]).unwrap();
+        let filtered_columns = block_on(fixture.ctx.scan_table_columns(&filtered_table)).unwrap();
+        assert_eq!(
+            export_column_names(&filtered_columns),
+            vec!["name".to_owned()]
+        );
+        assert_eq!(
+            filtered_columns.columns[0].values,
+            vec![Datum::Bytes(b"alice".to_vec())]
+        );
     }
 
     #[test]
@@ -907,17 +903,15 @@ mod tests {
         let observed_timings = Arc::new(Mutex::new(Vec::new()));
         fixture.ctx.set_publish_progress_observer({
             let observed_timings = observed_timings.clone();
-            move |timing| observed_timings.lock().unwrap().push(timing.clone())
+            move |_state, event| {
+                if let Some(timing) = event.data_file_timing() {
+                    observed_timings.lock().unwrap().push(timing.clone());
+                }
+            }
         });
         let batch = fixture.build_orders_batch();
         let published = fixture.publish_orders_under("warehouse");
         fixture.ctx.clear_publish_progress_observer();
-        let publish_report = fixture
-            .ctx
-            .last_publish_report()
-            .unwrap()
-            .data_files
-            .clone();
         let observed_timings = observed_timings.lock().unwrap().clone();
 
         assert_eq!(batch.database_name, "Analytics");
@@ -936,7 +930,7 @@ mod tests {
             vec![Datum::Bytes(b"alice".to_vec())]
         );
         assert_eq!(observed_timings.len(), 1);
-        assert_eq!(observed_timings, publish_report);
+        assert_eq!(observed_timings[0].row_count, 1);
         assert!(
             published
                 .metadata_file

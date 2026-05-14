@@ -126,17 +126,6 @@ impl DataFileResourceLimits {
     }
 }
 
-/// Timing facts captured during one packed-snapshot table publish.
-///
-/// Data-file stages may overlap: the foreground scan/decode path can prepare a
-/// later row chunk while earlier chunks are being encoded and written by the
-/// bounded worker queue.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct PackedExportPublishReport {
-    /// Per-row-chunk data file timings, sorted by publish part index.
-    pub data_files: Vec<PackedExportDataFileTiming>,
-}
-
 /// Timing facts for one row chunk that became one Iceberg Parquet data file.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PackedExportDataFileTiming {
@@ -156,9 +145,50 @@ pub struct PackedExportDataFileTiming {
     pub dfs_write_elapsed: Duration,
 }
 
-/// Callback shape for observing each completed streamed Parquet data file.
-/// TODO: Remove `Send + Send` requirement, make it FnMut.
-pub type PackedExportProgressObserver = dyn Fn(&PackedExportDataFileTiming /* TODO: change this to DataFilePipelineEvent */) + Send + Sync + 'static;
+/// Progress event emitted after the data-file pipeline receives a decoded row
+/// chunk.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DataFileScannedBatchEvent {
+    /// Zero-based shard scan range index that produced this row chunk.
+    pub shard_index: usize,
+    /// Rows decoded into the pending row chunk.
+    pub row_count: u64,
+    /// Time spent scanning visible KV pairs and decoding them into columns.
+    pub scan_decode_elapsed: Duration,
+    /// Approximate columnar memory held until the matching write task finishes.
+    pub pending_data_memory_bytes: usize,
+}
+
+/// Event emitted by the streamed packed-snapshot data-file pipeline.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DataFilePipelineEvent {
+    /// A shard scan produced one decoded row chunk and queued it for writing.
+    ScannedBatch(DataFileScannedBatchEvent),
+    /// A shard scan task finished.
+    ScanTaskFinished {
+        /// Zero-based shard scan range index.
+        shard_index: usize,
+    },
+    /// One row chunk was encoded and written as a Parquet data file.
+    DataFileWritten(PackedExportDataFileTiming),
+}
+
+impl DataFilePipelineEvent {
+    /// Return data-file timing facts for write-completion events.
+    pub fn data_file_timing(&self) -> Option<&PackedExportDataFileTiming> {
+        match self {
+            Self::DataFileWritten(timing) => Some(timing),
+            Self::ScannedBatch(_) | Self::ScanTaskFinished { .. } => None,
+        }
+    }
+}
+
+/// Callback shape for observing streamed data-file pipeline progress.
+///
+/// The pipeline invokes this callback serially from its main async loop, so the
+/// callback may mutate its own captured state and does not need `Sync`.
+pub type PackedExportProgressObserver =
+    dyn FnMut(&DataFilePipelineState, &DataFilePipelineEvent) + Send + 'static;
 
 fn export_columns_are_empty(columns: &ExportColumns) -> bool {
     columns.is_empty()
@@ -189,7 +219,6 @@ pub(super) struct DataFilePartResult {
 
 pub(super) struct DataFileDescriptors {
     pub(super) descriptors: Vec<IcebergSpecDataFile>,
-    pub(super) timing_report: PackedExportPublishReport,
 }
 
 struct ShardScanTask {
@@ -359,16 +388,11 @@ async fn write_data_file_part_task(
 
 fn data_file_descriptors_from_results(mut results: Vec<DataFilePartResult>) -> DataFileDescriptors {
     results.sort_by_key(|result| result.part_idx);
-    let mut descriptors = Vec::with_capacity(results.len());
-    let mut data_files = Vec::with_capacity(results.len());
-    for result in results {
-        descriptors.push(result.descriptor);
-        data_files.push(result.timing);
-    }
-    DataFileDescriptors {
-        descriptors,
-        timing_report: PackedExportPublishReport { data_files },
-    }
+    let descriptors = results
+        .into_iter()
+        .map(|result| result.descriptor)
+        .collect();
+    DataFileDescriptors { descriptors }
 }
 
 fn data_file_join_error(error: tokio::task::JoinError) -> crate::Error {
@@ -413,31 +437,49 @@ pub(super) struct DataFilePipelineConfig {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct DataFilePipelineState {
-    pub(super) pending_data_memory_quota_bytes: usize,
-    pub(super) pending_data_memory_used_bytes: usize,
-    pub(super) scan_tasks_remaining: usize,
-    pub(super) scan_tasks_in_flight: usize,
-    pub(super) write_tasks_in_flight: usize,
+pub struct DataFilePipelineState {
+    /// Configured upper bound for pending decoded columnar data.
+    pub pending_data_memory_quota_bytes: usize,
+    /// Approximate decoded columnar bytes currently held by pending write
+    /// tasks.
+    pub pending_data_memory_used_bytes: usize,
+    /// Shard scan tasks waiting to be started.
+    pub scan_tasks_remaining: usize,
+    /// Shard scan tasks currently running.
+    pub scan_tasks_in_flight: usize,
+    /// Parquet encode/write tasks currently running.
+    pub write_tasks_in_flight: usize,
 }
 
-pub(super) enum DataFilePipelineEvent {
+enum DataFilePipelineWorkEvent {
     ScannedBatch(ScannedShardBatch),
-    ScanTaskFinished,
+    ScanTaskFinished { shard_index: usize },
     DataFileWritten(DataFilePartResult),
 }
 
-impl DataFilePipelineEvent {
-    pub(super) fn data_file_timing(&self) -> Option<&PackedExportDataFileTiming> {
+impl DataFilePipelineWorkEvent {
+    fn progress_event(&self) -> DataFilePipelineEvent {
         match self {
-            Self::DataFileWritten(result) => Some(&result.timing),
-            Self::ScannedBatch(_) | Self::ScanTaskFinished => None,
+            Self::ScannedBatch(batch) => {
+                DataFilePipelineEvent::ScannedBatch(DataFileScannedBatchEvent {
+                    shard_index: batch.shard_idx,
+                    row_count: batch.scanned.row_count,
+                    scan_decode_elapsed: batch.scanned.scan_decode_elapsed,
+                    pending_data_memory_bytes: batch._pending_data_memory.bytes,
+                })
+            }
+            Self::ScanTaskFinished { shard_index } => DataFilePipelineEvent::ScanTaskFinished {
+                shard_index: *shard_index,
+            },
+            Self::DataFileWritten(result) => {
+                DataFilePipelineEvent::DataFileWritten(result.timing.clone())
+            }
         }
     }
 }
 
-pub(super) type DataFilePipelineHook =
-    dyn FnMut(&DataFilePipelineState, &DataFilePipelineEvent) + 'static;
+pub(super) type DataFilePipelineHook<'a> =
+    dyn FnMut(&DataFilePipelineState, &DataFilePipelineEvent) + Send + 'a;
 
 #[derive(Clone)]
 struct DataFilePendingDataMemoryCounter {
@@ -523,9 +565,9 @@ impl Drop for DataFilePendingDataMemoryReservation {
     }
 }
 
-pub(super) struct DataFilePipeline {
+pub(super) struct DataFilePipeline<'a> {
     config: DataFilePipelineConfig,
-    hook: Option<Box<DataFilePipelineHook>>,
+    hook: Option<Box<DataFilePipelineHook<'a>>>,
 
     table_root: IcebergTableLocation,
     /// The canonical empty batch used to validate shard scan batches and to
@@ -540,7 +582,7 @@ pub(super) struct DataFilePipeline {
     pending_data_counter: DataFilePendingDataMemoryCounter,
 }
 
-impl DataFilePipeline {
+impl<'a> DataFilePipeline<'a> {
     pub(super) fn new(
         io: Arc<PackedExportIo>,
         config: DataFilePipelineConfig,
@@ -572,7 +614,7 @@ impl DataFilePipeline {
 
     pub(super) fn with_hook(
         mut self,
-        hook: impl FnMut(&DataFilePipelineState, &DataFilePipelineEvent) + 'static,
+        hook: impl FnMut(&DataFilePipelineState, &DataFilePipelineEvent) + Send + 'a,
     ) -> Self {
         self.hook = Some(Box::new(hook));
         self
@@ -648,23 +690,23 @@ impl DataFilePipeline {
         self.scan.has_pending_work() || self.write.has_pending_work()
     }
 
-    async fn next_event(&mut self) -> Result<Option<DataFilePipelineEvent>> {
+    async fn next_event(&mut self) -> Result<Option<DataFilePipelineWorkEvent>> {
         tokio::select! {
             joined = self.scan.join_set.join_next(), if !self.scan.join_set.is_empty() => {
-                joined
+                let shard_index = joined
                     .expect("scan join set is non-empty")
                     .map_err(data_file_scan_join_error)??;
-                Ok(Some(DataFilePipelineEvent::ScanTaskFinished))
+                Ok(Some(DataFilePipelineWorkEvent::ScanTaskFinished { shard_index }))
             }
             joined = self.write.join_set.join_next(), if !self.write.join_set.is_empty() => {
                 let write_result = joined
                     .expect("write join set is non-empty")
                     .map_err(data_file_join_error)??;
-                Ok(Some(DataFilePipelineEvent::DataFileWritten(write_result)))
+                Ok(Some(DataFilePipelineWorkEvent::DataFileWritten(write_result)))
             }
             scanned = self.scan.receiver.recv(), if self.scan.receiver_open => {
                 match scanned {
-                    Some(Ok(batch)) => Ok(Some(DataFilePipelineEvent::ScannedBatch(batch))),
+                    Some(Ok(batch)) => Ok(Some(DataFilePipelineWorkEvent::ScannedBatch(batch))),
                     Some(Err(err)) => Err(err),
                     None => {
                         if !self.scan.is_idle() {
@@ -680,18 +722,18 @@ impl DataFilePipeline {
         }
     }
 
-    async fn handle_event(&mut self, event: DataFilePipelineEvent) -> Result<()> {
+    async fn handle_event(&mut self, event: DataFilePipelineWorkEvent) -> Result<()> {
         self.emit_hook(&event);
         match event {
-            DataFilePipelineEvent::ScannedBatch(scanned) => {
+            DataFilePipelineWorkEvent::ScannedBatch(scanned) => {
                 self.write.spawn_write_task(scanned);
                 Ok(())
             }
-            DataFilePipelineEvent::ScanTaskFinished => {
+            DataFilePipelineWorkEvent::ScanTaskFinished { .. } => {
                 self.scan.spawn_tasks_until_full()?;
                 Ok(())
             }
-            DataFilePipelineEvent::DataFileWritten(write_result) => {
+            DataFilePipelineWorkEvent::DataFileWritten(write_result) => {
                 self.write.record_result(write_result);
                 self.scan.spawn_tasks_until_full()?;
                 Ok(())
@@ -699,13 +741,14 @@ impl DataFilePipeline {
         }
     }
 
-    fn emit_hook(&mut self, event: &DataFilePipelineEvent) {
+    fn emit_hook(&mut self, event: &DataFilePipelineWorkEvent) {
         if self.hook.is_none() {
             return;
         }
         let state = self.runtime_state();
+        let event = event.progress_event();
         if let Some(hook) = self.hook.as_mut() {
-            hook(&state, event);
+            hook(&state, &event);
         }
     }
 }
@@ -791,7 +834,7 @@ impl DataFileScanStage {
         let table = self.table.clone();
         let schema_batch = self.canonical_schema_batch.clone();
         let pending_data_counter = self.pending_data_counter.clone();
-        let row_schema = ExportRowSchema::new(&table.table_info)?;
+        let row_schema = table.row_schema()?;
         let columns = new_data_file_columns(&row_schema, row_limit);
 
         self.join_set.spawn(async move {

@@ -2,7 +2,7 @@
 
 use std::{
     env, fs,
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -522,9 +522,15 @@ fn publish_playground_tpcc_table_with_options(
         options.publish_concurrency.as_ref(),
     );
     let started = Instant::now();
+    let data_file_timings = Arc::new(Mutex::new(Vec::new()));
     ctx.set_publish_progress_observer({
         let table_name = table_name.clone();
-        move |timing| {
+        let data_file_timings = data_file_timings.clone();
+        move |_state, event| {
+            let Some(timing) = event.data_file_timing() else {
+                return;
+            };
+            data_file_timings.lock().unwrap().push(timing.clone());
             let memory = playground_process_memory();
             eprintln!(
                 "Playground live_chunk table={} elapsed_seconds={:.3} part={} shard={} rows={} parquet_bytes={} scan_decode_seconds={:.3} parquet_encode_seconds={:.3} dfs_write_seconds={:.3} rss_kib={} hwm_kib={} vmsize_kib={} vmpeak_kib={}",
@@ -546,8 +552,8 @@ fn publish_playground_tpcc_table_with_options(
     });
     let facts = publish_playground_tpcc_table_facts(dfs, ctx, table, warehouse_root);
     ctx.clear_publish_progress_observer();
-    let publish_report = ctx.last_publish_report().cloned().unwrap_or_default();
-    let data_file_timings = publish_report.data_files;
+    let mut data_file_timings = data_file_timings.lock().unwrap().clone();
+    data_file_timings.sort_by_key(|timing| timing.part_index);
     let metadata_location = facts.metadata_file.location.clone();
     let published = StoredPublishedIcebergTable::load(dfs, facts);
     let stats = playground_published_manifest_stats(&published);
@@ -639,7 +645,7 @@ fn profile_playground_tpcc_table_sample(
     profile_mode: PlaygroundScanDecodeProfileMode,
 ) -> Result<PlaygroundTpccCpuProfileReport> {
     assert!(row_limit > 0, "profile row limit must be positive");
-    let row_schema = ExportRowSchema::new(&table.table_info)?;
+    let row_schema = table.row_schema()?;
     let mut pairs =
         Vec::with_capacity(row_limit.min(crate::iceberg_files::data::DATA_FILE_ROW_LIMIT));
     let range = TableRowKeyRange::new(ctx.keyspace_id(), table.table_info.id);

@@ -1512,7 +1512,7 @@ pub mod v1x {
         marker::PhantomData,
         ops::Add,
         path::Path,
-        sync::Arc,
+        sync::{Arc, Mutex},
     };
 
     use chrono::{DateTime, DurationRound, NaiveDateTime, Utc};
@@ -2044,17 +2044,29 @@ pub mod v1x {
                     let warehouse_root = req.warehouse_root.clone().unwrap_or_else(|| {
                         default_export_parquet_warehouse_root(&packed, req.read_ts, req.id)
                     });
+                    let export_timings = Arc::new(Mutex::new(Vec::new()));
+                    export_ctx.set_publish_progress_observer({
+                        let export_timings = export_timings.clone();
+                        move |_state, event| {
+                            if let Some(timing) = event.data_file_timing() {
+                                export_timings.lock().unwrap().push(timing.clone());
+                            }
+                        }
+                    });
                     let mut exported_tables = Vec::with_capacity(tables.len());
                     for table in tables {
+                        export_timings.lock().unwrap().clear();
                         let facts = export_ctx
                             .publish_table_under(&table, &warehouse_root)
                             .await?;
+                        let timings = export_timings.lock().unwrap().clone();
                         exported_tables.push(exported_parquet_table(
                             &table,
                             facts.metadata_file.into(),
-                            export_ctx.last_publish_report().map(|r| &r.data_files[..]),
+                            &timings,
                         ));
                     }
+                    export_ctx.clear_publish_progress_observer();
 
                     Result::Ok(ExportParquetResponse {
                         exotic_backup_basic_info: exotic_backup_info(
@@ -2788,10 +2800,7 @@ pub mod v1x {
         )
     }
 
-    fn export_parquet_summary(timings: Option<&[PackedExportDataFileTiming]>) -> (usize, u64, u64) {
-        let Some(timings) = timings else {
-            return (0, 0, 0);
-        };
+    fn export_parquet_summary(timings: &[PackedExportDataFileTiming]) -> (usize, u64, u64) {
         let row_count = timings.iter().map(|timing| timing.row_count).sum();
         let parquet_bytes = timings.iter().map(|timing| timing.parquet_bytes).sum();
         (timings.len().max(1), row_count, parquet_bytes)
@@ -2800,7 +2809,7 @@ pub mod v1x {
     fn exported_parquet_table(
         table: &packed_to_iceberg::ResolvedExportTable,
         metadata_file: WrittenIcebergObjectView,
-        timings: Option<&[PackedExportDataFileTiming]>,
+        timings: &[PackedExportDataFileTiming],
     ) -> ExportedParquetTable {
         let (parquet_files, row_count, parquet_bytes) = export_parquet_summary(timings);
         ExportedParquetTable {

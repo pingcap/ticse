@@ -360,20 +360,21 @@ impl PackedExportContext {
         table: &ResolvedExportTable,
         table_object_key: String,
     ) -> Result<IcebergMetadataFileFacts> {
-        self.clear_last_publish_report();
         let schema_batch = table
             .build_iceberg_table_batch(table.empty_export_columns()?)?
             .into_fresh_field_ids()?;
         let table_location = self.object_location(&table_object_key)?;
         let table_root = IcebergTableLocation::new(table_location.clone());
-        let limits = self.data_file_resource_limits();
+        let data_file_config = self.data_file_config();
         let range = TableRowKeyRange::for_table(self.keyspace_id(), &table.table_info);
         let mut pipeline = DataFilePipeline::new(
             self.io(),
             DataFilePipelineConfig {
-                row_limit: self.data_file_row_limit(),
+                row_limit: data_file_config.row_limit,
                 read_ts: self.read_ts(),
-                pending_data_memory_quota_bytes: limits.pending_data_memory_quota_bytes,
+                pending_data_memory_quota_bytes: data_file_config
+                    .resource_limits
+                    .pending_data_memory_quota_bytes,
             },
             Arc::new(table.clone()),
             table_root.clone(),
@@ -381,17 +382,9 @@ impl PackedExportContext {
         )
         .with_shard_scan_tasks(self.shard_metas(), &range);
         if let Some(observer) = self.publish_progress_observer() {
-            pipeline = pipeline.with_hook(move |_state, event| {
-                if let Some(timing) = event.data_file_timing() {
-                    observer(timing);
-                }
-            });
+            pipeline = pipeline.with_hook(move |state, event| observer(state, event));
         }
-        let DataFileDescriptors {
-            descriptors,
-            timing_report,
-        } = pipeline.run().await?;
-        self.set_last_publish_report(timing_report);
+        let DataFileDescriptors { descriptors } = pipeline.run().await?;
         let metadata = schema_batch.build_table_metadata(table_location.location())?;
         let appended = metadata.with_append_snapshot_files(&descriptors)?;
 
@@ -406,7 +399,6 @@ impl PackedExportContext {
         batches: &[IcebergColumnBatch],
         table_object_key: impl Into<String>,
     ) -> Result<IcebergMetadataFileFacts> {
-        self.clear_last_publish_report();
         let table_object_key = table_object_key.into();
         let (first_batch, rest_batches) =
             batches
@@ -910,7 +902,7 @@ impl IcebergTableLocation {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
 
     use ::parquet::file::reader::{FileReader, SerializedFileReader};
     use engine_traits::GetObjectOptions;
@@ -938,15 +930,24 @@ mod tests {
             false,
         );
         fixture.ctx.set_playground_data_file_row_limit(2).unwrap();
+        let observed_timings = Arc::new(Mutex::new(Vec::new()));
+        fixture.ctx.set_publish_progress_observer({
+            let observed_timings = observed_timings.clone();
+            move |_state, event| {
+                if let Some(timing) = event.data_file_timing() {
+                    observed_timings.lock().unwrap().push(timing.clone());
+                }
+            }
+        });
 
         let facts = fixture.publish_orders_under("warehouse/max-file-rows");
+        fixture.ctx.clear_publish_progress_observer();
         let published = StoredPublishedIcebergTable::load(fixture.object_dfs.as_ref(), facts);
-        let publish_report = fixture.ctx.last_publish_report().unwrap();
-
         published.assert_manifest_record_counts(&[2, 1]);
+        let mut observed_timings = observed_timings.lock().unwrap().clone();
+        observed_timings.sort_by_key(|timing| timing.part_index);
         assert_eq!(
-            publish_report
-                .data_files
+            observed_timings
                 .iter()
                 .map(|timing| timing.row_count)
                 .collect::<Vec<_>>(),

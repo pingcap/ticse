@@ -24,7 +24,10 @@ use tidb_query_executors::{
 use tikv::{coprocessor::dag::TikvStorage, storage::txn::CloudStore};
 use txn_types::{TimeStamp, TsSet};
 
-use crate::{ErrorKind, Result, export::ExportColumns};
+use crate::{
+    ErrorKind, Result,
+    export::{ExportColumnFilter, ExportColumns},
+};
 
 const TABLE_SCAN_DECODE_BATCH_ROWS: usize = 8192;
 const UNSPECIFIED_INDEX_COLUMN_LENGTH: isize = -1;
@@ -66,6 +69,13 @@ pub struct ExportRowSchema {
 
 impl ExportRowSchema {
     pub fn new(table_info: &TableInfo) -> Result<Self> {
+        Self::new_with_column_filter(table_info, &ExportColumnFilter::all())
+    }
+
+    pub(crate) fn new_with_column_filter(
+        table_info: &TableInfo,
+        column_filter: &ExportColumnFilter,
+    ) -> Result<Self> {
         let all_columns = table_info.cols.clone().ok_or_else(|| {
             ErrorKind::RawMessage(
                 format_args!("table {} has no column metadata", table_info.name.o).to_string(),
@@ -74,6 +84,7 @@ impl ExportRowSchema {
         let mut columns = all_columns.clone();
         columns.retain(|col| !col.hidden);
         columns.sort_by_key(|col| col.offset);
+        let columns = column_filter.apply_to_visible_columns(table_info, columns)?;
 
         let tipb_columns = convert_column_infos_to_tipb(&columns, table_info.pk_is_handle)
             .map_err(|e| {
