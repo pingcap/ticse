@@ -1,11 +1,30 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2022 PingCAP, Inc.
 
 use bytes::Bytes;
 use kvengine::{EXTRA_CF, LOCK_CF, UserMeta, WRITE_CF};
 use tikv_util::Either;
 use txn_types::{Key, Lock, LockOrSharedLocks, OldValue, TimeStamp, Value, Write, WriteType};
 
-use crate::storage::mvcc::{Result, TxnCommitRecord, metrics::EXTRA_CF_SCAN_ITERATIONS};
+use crate::storage::mvcc::{
+    ErrorInner, Result, TxnCommitRecord, metrics::EXTRA_CF_SCAN_ITERATIONS,
+};
+
+fn validate_extra_key_matches_raw_key(raw_key: &[u8], extra_key: &[u8]) -> Result<()> {
+    if extra_key.len() == raw_key.len() + 8 {
+        return Ok(());
+    }
+
+    Err(ErrorInner::Other(box_err!(
+        "key prefix violation implies possible interleaving in EXTRA CF: expected raw_key({} bytes) + timestamp(8 bytes) = {} bytes, found {} bytes, raw_key: {}, found key: {}",
+        raw_key.len(),
+        raw_key.len() + 8,
+        extra_key.len(),
+        log_wrappers::Value::key(raw_key),
+        log_wrappers::Value::value(extra_key)
+    ))
+    .into())
+}
 
 pub struct CloudReader {
     pub(crate) snapshot: kvengine::SnapAccess,
@@ -188,35 +207,36 @@ impl CloudReader {
         let mut iterations = 0usize;
         // Raw keys can interleave in the EXTRA CF.
         // This loop handles it well by checking the prefix and the length match.
-        // TODO: due to raw_key interleaving, the scan may face critical performance
-        // degradation in extreme cases, e.g., a lot of keys share the same
-        // prefix. We rely on the fix of the interleaving issue to solve this problem.
+        // NOTE: raw keys in EXTRA CF must not interleave. This depends on the
+        // property that all TiDB keys are mem-comparable, i.e. their order won't change
+        // when appending a ts. In other words, no key can be a prefix of
+        // another key.
         while extra_iter.valid() && extra_iter.key().starts_with(raw_key) {
-            if extra_iter.key().len() == raw_key.len() + 8 {
-                let um = UserMeta::from_slice(extra_iter.user_meta());
-                let record_start_ts = TimeStamp::new(um.start_ts);
-                iterations += 1;
+            validate_extra_key_matches_raw_key(raw_key, extra_iter.key())?;
 
-                // Priority 1: Check for self-rollback (exact match)
-                // Note: Self-rollback does not necessarily precede newer writes
-                if let Some(target_start_ts) = start_ts
-                    && um.is_rollback()
-                    && record_start_ts == target_start_ts
-                {
+            let um = UserMeta::from_slice(extra_iter.user_meta());
+            let record_start_ts = TimeStamp::new(um.start_ts);
+            iterations += 1;
+
+            // Priority 1: Check for self-rollback (exact match)
+            // Note: Self-rollback does not necessarily precede newer writes
+            if let Some(target_start_ts) = start_ts
+                && um.is_rollback()
+                && record_start_ts == target_start_ts
+            {
+                EXTRA_CF_SCAN_ITERATIONS.observe(iterations as f64);
+                // Cache iterator for potential reuse
+                self.cached_extra_cf_iter = Some(extra_iter);
+                return Ok(Some(um));
+            }
+
+            // Priority 2: Check for newer conflicts (only `Op_Lock` records, not Rollbacks)
+            if let Some(threshold) = max_allowed_write {
+                if !um.is_rollback() && um.commit_ts > threshold.into_inner() {
                     EXTRA_CF_SCAN_ITERATIONS.observe(iterations as f64);
                     // Cache iterator for potential reuse
                     self.cached_extra_cf_iter = Some(extra_iter);
                     return Ok(Some(um));
-                }
-
-                // Priority 2: Check for newer conflicts (only `Op_Lock` records, not Rollbacks)
-                if let Some(threshold) = max_allowed_write {
-                    if !um.is_rollback() && um.commit_ts > threshold.into_inner() {
-                        EXTRA_CF_SCAN_ITERATIONS.observe(iterations as f64);
-                        // Cache iterator for potential reuse
-                        self.cached_extra_cf_iter = Some(extra_iter);
-                        return Ok(Some(um));
-                    }
                 }
             }
             extra_iter.next();
@@ -424,6 +444,7 @@ impl CloudReader {
         if lock_iter.set_range(lower_bound, upper_bound) {
             self.statistics.lock.seek += 1;
         }
+        self.statistics.lock.seek_tombstone += lock_iter.take_skipped_tombstones();
         let mut is_remain = false;
         while lock_iter.valid() {
             let key = Key::from_raw(lock_iter.key());
@@ -469,6 +490,7 @@ impl CloudReader {
                 break;
             }
             lock_iter.next();
+            self.statistics.lock.next_tombstone += lock_iter.take_skipped_tombstones();
         }
         self.statistics.lock.processed_keys += lock_count;
         self.statistics.total_size += lock_iter.take_iter_stats().total_size;
@@ -530,7 +552,7 @@ impl CloudReader {
         Ok(None)
     }
 
-    pub fn get_extras(&mut self, key: &Key) -> Vec<(TimeStamp, Write)> {
+    pub fn get_extras(&mut self, key: &Key) -> Result<Vec<(TimeStamp, Write)>> {
         let raw_key = key.to_raw().unwrap();
         let mut writes = vec![];
         let mut extra_iter = self
@@ -541,18 +563,18 @@ impl CloudReader {
             if !extra_iter.key().starts_with(&raw_key) {
                 break;
             }
-            if extra_iter.key().len() == raw_key.len() + 8 {
-                let um = UserMeta::from_slice(extra_iter.user_meta());
-                let (ts, write_type) = if um.is_rollback() {
-                    (um.start_ts, WriteType::Rollback)
-                } else {
-                    (um.commit_ts, WriteType::Lock)
-                };
-                writes.push((ts.into(), Write::new(write_type, um.start_ts.into(), None)));
-            }
+            validate_extra_key_matches_raw_key(&raw_key, extra_iter.key())?;
+
+            let um = UserMeta::from_slice(extra_iter.user_meta());
+            let (ts, write_type) = if um.is_rollback() {
+                (um.start_ts, WriteType::Rollback)
+            } else {
+                (um.commit_ts, WriteType::Lock)
+            };
+            writes.push((ts.into(), Write::new(write_type, um.start_ts.into(), None)));
             extra_iter.next();
         }
-        writes
+        Ok(writes)
     }
 
     pub fn take_statistics(&mut self) -> tikv_kv::Statistics {

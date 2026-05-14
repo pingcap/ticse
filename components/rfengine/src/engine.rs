@@ -1,4 +1,5 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2022 PingCAP, Inc.
 
 #[cfg(any(test, feature = "testexport"))]
 use std::sync::atomic::AtomicBool;
@@ -191,6 +192,22 @@ impl RfEngineCore {
         if wal_size == 0 {
             return Err(Error::Other(
                 "invalid config: wal_size must be non-zero".to_owned(),
+            ));
+        }
+        if cfg.compaction_concurrency == 0 {
+            return Err(Error::Other(
+                "invalid config: compaction_concurrency must be non-zero".to_owned(),
+            ));
+        }
+        if cfg.compaction_batch_size == 0 {
+            return Err(Error::Other(
+                "invalid config: compaction_batch_size must be non-zero".to_owned(),
+            ));
+        }
+        if cfg.lightweight_backup && cfg.rlog_cache_size_threshold.0 == 0 {
+            return Err(Error::Other(
+                "invalid config: rlog_cache_size_threshold must be non-zero when lightweight_backup is enabled"
+                    .to_owned(),
             ));
         }
         let in_mem_rlog_epoch_count = cfg.rlog_soft_memory_limit.0.div_ceil(wal_size);
@@ -651,6 +668,12 @@ impl RfEngineCore {
         Ok(RfEngine {
             core: Arc::new(new_engine),
         })
+    }
+}
+
+impl Drop for RfEngineCore {
+    fn drop(&mut self) {
+        self.stop_worker(false);
     }
 }
 
@@ -1433,6 +1456,56 @@ mod tests {
                 }
             }
             engine.stop_worker(true);
+        }
+    }
+
+    #[test]
+    fn test_open_rejects_zero_rlog_cache_size_threshold_for_lightweight_backup() {
+        init_logger();
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config::new(128 * 1024_usize);
+        cfg.lightweight_backup = true;
+        cfg.rlog_cache_size_threshold = ReadableSize(0);
+
+        match RfEngine::open(tmp_dir.path(), &cfg, None, None) {
+            Err(Error::Other(msg)) => assert_eq!(
+                msg,
+                "invalid config: rlog_cache_size_threshold must be non-zero when lightweight_backup is enabled"
+            ),
+            Ok(_) => panic!("expected open to reject zero rlog_cache_size_threshold"),
+            Err(err) => panic!("unexpected error: {:?}", err),
+        }
+    }
+
+    #[test]
+    fn test_open_rejects_zero_compaction_knobs() {
+        init_logger();
+        let tmp_dir = tempfile::tempdir().unwrap();
+
+        let mut cfg = Config::new(128 * 1024_usize);
+        cfg.compaction_concurrency = 0;
+        match RfEngine::open(tmp_dir.path(), &cfg, None, None) {
+            Err(Error::Other(msg)) => {
+                assert_eq!(
+                    msg,
+                    "invalid config: compaction_concurrency must be non-zero"
+                )
+            }
+            Ok(_) => panic!("expected open to reject zero compaction_concurrency"),
+            Err(err) => panic!("unexpected error: {:?}", err),
+        }
+
+        let mut cfg = Config::new(128 * 1024_usize);
+        cfg.compaction_batch_size = 0;
+        match RfEngine::open(tmp_dir.path(), &cfg, None, None) {
+            Err(Error::Other(msg)) => {
+                assert_eq!(
+                    msg,
+                    "invalid config: compaction_batch_size must be non-zero"
+                )
+            }
+            Ok(_) => panic!("expected open to reject zero compaction_batch_size"),
+            Err(err) => panic!("unexpected error: {:?}", err),
         }
     }
 

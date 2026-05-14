@@ -692,6 +692,8 @@ Design rationale:
 
 - Performs local GC for IA segments when enabled.
 - Tied to remote cop enablement and data_dir configuration.
+- Keeps live IA table meta files out of local GC while referenced, and removes
+  not-live IA table meta files according to `local_file_gc_timeout`.
 
 Design rationale:
 - IA GC is only needed when IA tiering is active and remote cop is enabled.

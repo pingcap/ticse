@@ -1,4 +1,5 @@
 // Copyright 2024 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2024 PingCAP, Inc.
 
 use lazy_static::lazy_static;
 use prometheus::*;
@@ -218,12 +219,6 @@ lazy_static! {
     pub static ref INGEST_TRIGGER_COMPACTION_COUNTER: IntCounter = register_int_counter!(
         "tikv_ingest_trigger_compaction_total",
         "Counter for how many times ingest triggered a new major compaction due to L0 overlap"
-    )
-    .unwrap();
-
-    pub static ref INGEST_WAIT_COMPACTION_COUNTER: IntCounter = register_int_counter!(
-        "tikv_ingest_wait_compaction_total",
-        "Counter for how many times ingest had to wait for an ongoing compaction"
     )
     .unwrap();
 
