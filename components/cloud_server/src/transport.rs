@@ -1,4 +1,5 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2026 PingCAP, Inc.
 
 use kvproto::raft_serverpb::RaftMessage;
 use rfstore::{Result as RaftStoreResult, router::RaftStoreRouter, store::Transport};

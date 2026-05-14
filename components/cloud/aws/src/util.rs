@@ -1,4 +1,6 @@
 // Copyright 2020 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2022 PingCAP, Inc.
+
 use std::{error::Error as StdError, io, sync::Arc};
 
 use ::aws_smithy_runtime_api::client::orchestrator::HttpResponse;
