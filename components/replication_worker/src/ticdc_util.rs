@@ -1,7 +1,14 @@
 // Copyright 2025 PingCAP, Inc.
 
+use std::time::Duration;
+
+use pd_client::PdClient;
+use security::HttpClient;
 use serde_derive::Deserialize;
 use thiserror::Error;
+use tikv_util::{box_err, box_try, info};
+
+use crate::{Error, Result, util::read_from_ticdc};
 
 #[derive(Error, Debug, Clone)]
 pub enum TiCdcError {
@@ -63,4 +70,34 @@ pub(crate) struct ReplicationTaskItem {
     pub checkpoint_tso: u64,
     pub checkpoint_time: String,
     pub error: Option<RunningError>,
+}
+
+pub(crate) async fn list_changefeeds_from_ticdc(
+    pd: &dyn PdClient,
+    keyspace_id: u32,
+    cdc_addr: &str,
+    http_client: &HttpClient,
+    timeout: Duration,
+    tag: &str,
+) -> Result<ReplicationTaskList> {
+    let sec_mgr = pd.get_security_mgr();
+    let uri = box_try!(sec_mgr.build_uri(format!("{}/api/v2/changefeeds", cdc_addr)));
+    let resp = read_from_ticdc(
+        tag,
+        http_client,
+        uri,
+        timeout,
+        Duration::from_millis(200),
+        |_| false,
+    )
+    .await?;
+    let changefeed_list =
+        serde_json::from_slice::<ReplicationTaskList>(&resp).map_err(|e| -> Error {
+            let err_msg = format!("failed to parse changefeeds response: {:?}", e);
+            debug_assert!(false, "{}", err_msg);
+            box_err!("{}", err_msg)
+        })?;
+    info!("ServiceSafepointManager: changefeed list: {:?}", changefeed_list; "keyspace" => keyspace_id);
+    debug_assert_eq!(changefeed_list.items.len(), changefeed_list.total);
+    Ok(changefeed_list)
 }

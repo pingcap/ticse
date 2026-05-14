@@ -73,9 +73,9 @@ use crate::{
     kube::{KeyspaceKubeService, KubeApi},
     metrics::*,
     provisioned::KeyspaceProvisionedService,
-    safepoint::{KeyspaceChangefeeds, ServiceSafepointManager, list_changefeeds_from_ticdc},
+    safepoint::{KeyspaceContext, ServiceSafepointManager},
     scheduler::get_cdc_status,
-    ticdc_util::{ReplicationTaskItem, TiCdcError},
+    ticdc_util::{ReplicationTaskItem, TiCdcError, list_changefeeds_from_ticdc},
     util::{
         DISPATCH_CDC_TIMEOUT, ResolvedTsStats, build_request_range_for_keyspace,
         keyspace_prefix_len, post_to_ticdc, trim_keyspace_prefix_for_encoded_range,
@@ -269,14 +269,13 @@ impl ReplicationWorker {
         let interval = config.report_region_interval.0;
         let incr_scan_concurrency_limit =
             Arc::new(Semaphore::new(config.incr_scan_concurrency_limit));
-        let mut keyspaces_feeds = HashMap::with_capacity(keyspaces.len());
+        let mut ks_ctxs = HashMap::with_capacity(keyspaces.len());
         let merged_store_id = ctx.config.merged_store_id;
         for (&keyspace_id, ks) in keyspaces.iter_mut() {
             let region_info_accessor = merged_engine.get_region_info_accessor();
             let rep_pd_cli = ks.get_pd_client();
-            let ks_feeds =
-                KeyspaceChangefeeds::new(keyspace_id, ks.get_states(), rep_pd_cli.clone());
-            keyspaces_feeds.insert(keyspace_id, ks_feeds);
+            let ks_ctx = KeyspaceContext::new(keyspace_id, ks.get_states(), rep_pd_cli.clone());
+            ks_ctxs.insert(keyspace_id, ks_ctx);
             ks.report_loop = Some(runtime.spawn(async move {
                 Self::report_regions_loop(
                     keyspace_id,
@@ -293,7 +292,7 @@ impl ReplicationWorker {
             ctx.pd.clone(),
             &config,
             runtime.handle().clone(),
-            keyspaces_feeds,
+            ks_ctxs,
         ));
         let mut apply_ctx = ApplyContext::new(
             merged_engine.get_kv(),
@@ -2237,8 +2236,7 @@ impl ReplicationWorker {
         if let lazy_load::ShardLoadState::Lazy(state) = &self.shard_load_state {
             state.enabled_keyspaces.insert(keyspace_id);
         }
-        self.merged_engine
-            .set_keyspace_states(keyspace_id, states)?;
+        self.merged_engine.set_keyspace_states(keyspace_id, states);
         Ok(())
     }
 

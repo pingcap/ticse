@@ -9,7 +9,7 @@ use collections::{HashMap, HashMapEntry};
 use pd_client::PdClient;
 use security::HttpClient;
 use tikv_util::{
-    box_err, box_try, box_try_join, debug, error, info, warn,
+    box_try, box_try_join, debug, error, info, warn,
     worker::{Runnable, RunnableWithTimer, Scheduler, Worker},
 };
 use txn_types::TimeStamp;
@@ -17,8 +17,7 @@ use txn_types::TimeStamp;
 use crate::{
     Error, KeyspaceStates, ReplicationWorkerConfig, Result, SafepointConfig,
     metrics::{REP_KEYSPACE_SERVICE_SAFEPOINT, REP_SAFEPOINT_EVENTS_COUNTER},
-    ticdc_util::{ReplicationTaskItem, ReplicationTaskList},
-    util::read_from_ticdc,
+    ticdc_util::{ReplicationTaskItem, list_changefeeds_from_ticdc},
 };
 
 const GC_WORKER_SERVICE_SAFEPOINT_ID: &str = "gc_worker";
@@ -40,7 +39,7 @@ impl ServiceSafepointManager {
         pd: Arc<dyn PdClient>,
         rep_config: &ReplicationWorkerConfig,
         runtime: tokio::runtime::Handle,
-        keyspaces: HashMap<u32 /* keyspace_id */, KeyspaceChangefeeds>,
+        keyspaces: HashMap<u32 /* keyspace_id */, KeyspaceContext>,
     ) -> Result<Self> {
         info!("ServiceSafepointManager start";
             "store" => merged_store_id, "keyspaces" => ?keyspaces);
@@ -181,7 +180,7 @@ impl ServiceSafepointManager {
 }
 
 #[derive(Clone)]
-struct KeyspaceContext {
+pub(crate) struct KeyspaceContext {
     keyspace_id: u32,
     cdc_addr: String,
     rep_pd_cli: Arc<dyn PdClient>,
@@ -189,64 +188,29 @@ struct KeyspaceContext {
     last_rep_gc_safepoint: Option<u64>,
 }
 
-pub(crate) struct KeyspaceChangefeeds {
-    ctx: KeyspaceContext,
-}
-
-impl fmt::Debug for KeyspaceChangefeeds {
+impl fmt::Debug for KeyspaceContext {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("KeyspaceChangefeeds")
-            .field("keyspace_id", &self.ctx.keyspace_id)
-            .field("cdc_addr", &self.ctx.cdc_addr)
+        f.debug_struct("KeyspaceContext")
+            .field("keyspace_id", &self.keyspace_id)
+            .field("cdc_addr", &self.cdc_addr)
+            .field("last_rep_gc_safepoint", &self.last_rep_gc_safepoint)
             .finish()
     }
 }
 
-impl KeyspaceChangefeeds {
+impl KeyspaceContext {
     pub(crate) fn new(
         keyspace_id: u32,
         states: &KeyspaceStates,
         rep_pd_cli: Arc<dyn PdClient>,
     ) -> Self {
-        KeyspaceChangefeeds {
-            ctx: KeyspaceContext {
-                keyspace_id,
-                cdc_addr: states.cdc_addr.clone(),
-                rep_pd_cli,
-                last_rep_gc_safepoint: None,
-            },
+        Self {
+            keyspace_id,
+            cdc_addr: states.cdc_addr.clone(),
+            rep_pd_cli,
+            last_rep_gc_safepoint: None,
         }
     }
-}
-
-pub(crate) async fn list_changefeeds_from_ticdc(
-    pd: &dyn PdClient,
-    keyspace_id: u32,
-    cdc_addr: &str,
-    http_client: &HttpClient,
-    timeout: Duration,
-    tag: &str,
-) -> Result<ReplicationTaskList> {
-    let sec_mgr = pd.get_security_mgr();
-    let uri = box_try!(sec_mgr.build_uri(format!("{}/api/v2/changefeeds", cdc_addr)));
-    let resp = read_from_ticdc(
-        tag,
-        http_client,
-        uri,
-        timeout,
-        Duration::from_millis(200),
-        |_| false,
-    )
-    .await?;
-    let changefeed_list =
-        serde_json::from_slice::<ReplicationTaskList>(&resp).map_err(|e| -> Error {
-            let err_msg = format!("failed to parse changefeeds response: {:?}", e);
-            debug_assert!(false, "{}", err_msg);
-            box_err!("{}", err_msg)
-        })?;
-    info!("ServiceSafepointManager: changefeed list: {:?}", changefeed_list; "keyspace" => keyspace_id);
-    debug_assert_eq!(changefeed_list.items.len(), changefeed_list.total);
-    Ok(changefeed_list)
 }
 
 struct ServiceSafepointRunner {
@@ -257,12 +221,12 @@ struct ServiceSafepointRunner {
     runtime: tokio::runtime::Handle,
     http_client: HttpClient,
 
-    keyspaces: HashMap<u32 /* keyspace_id */, KeyspaceChangefeeds>,
+    keyspaces: HashMap<u32 /* keyspace_id */, KeyspaceContext>,
 }
 
 impl ServiceSafepointRunner {
     #[inline]
-    fn mut_keyspace(&mut self, keyspace_id: u32) -> Option<&mut KeyspaceChangefeeds> {
+    fn mut_keyspace(&mut self, keyspace_id: u32) -> Option<&mut KeyspaceContext> {
         self.keyspaces.get_mut(&keyspace_id)
     }
 
@@ -400,6 +364,25 @@ impl ServiceSafepointRunner {
         }
     }
 
+    async fn sync_one_keyspace_from_ticdc(&mut self, keyspace_id: u32) -> Result<()> {
+        let Some(ks) = self.keyspaces.get(&keyspace_id) else {
+            return Ok(());
+        };
+        let updated_ctx = Self::sync_changefeeds_from_ticdc(
+            self.pd.as_ref(),
+            ks.clone(),
+            self.get_gc_service_id(),
+            self.config.gc_ttl.0,
+            &self.http_client,
+            self.config.sync_ticdc_timeout.0,
+        )
+        .await?;
+        if let Some(ks) = self.mut_keyspace(keyspace_id) {
+            ks.last_rep_gc_safepoint = updated_ctx.last_rep_gc_safepoint;
+        }
+        Ok(())
+    }
+
     async fn sync_all_changefeeds_from_ticdc(&mut self) -> Result<()> {
         let pd = self.pd.clone();
         let http_client = self.http_client.clone();
@@ -408,7 +391,7 @@ impl ServiceSafepointRunner {
         let timeout = self.config.sync_ticdc_timeout.0;
 
         let mut join_set = tokio::task::JoinSet::new();
-        let ks_ctxs = self.keyspaces.values().map(|ks| ks.ctx.clone());
+        let ks_ctxs = self.keyspaces.values().cloned();
         for ks_ctx in ks_ctxs {
             let keyspace_id = ks_ctx.keyspace_id;
             let pd = pd.clone();
@@ -436,7 +419,7 @@ impl ServiceSafepointRunner {
                     let Some(ks) = self.mut_keyspace(keyspace_id) else {
                         continue;
                     };
-                    ks.ctx.last_rep_gc_safepoint = updated_ctx.last_rep_gc_safepoint;
+                    ks.last_rep_gc_safepoint = updated_ctx.last_rep_gc_safepoint;
                 }
                 Err(err) => {
                     warn!("ServiceSafepointManager: sync_changefeeds_from_ticdc failed: {:?}", err; "keyspace" => keyspace_id);
@@ -538,25 +521,6 @@ impl ServiceSafepointRunner {
         }
     }
 
-    async fn sync_one_keyspace_from_ticdc(&mut self, keyspace_id: u32) -> Result<()> {
-        let Some(ks) = self.keyspaces.get(&keyspace_id) else {
-            return Ok(());
-        };
-        let updated_ctx = Self::sync_changefeeds_from_ticdc(
-            self.pd.as_ref(),
-            ks.ctx.clone(),
-            self.get_gc_service_id(),
-            self.config.gc_ttl.0,
-            &self.http_client,
-            self.config.sync_ticdc_timeout.0,
-        )
-        .await?;
-        if let Some(ks) = self.mut_keyspace(keyspace_id) {
-            ks.ctx.last_rep_gc_safepoint = updated_ctx.last_rep_gc_safepoint;
-        }
-        Ok(())
-    }
-
     // TiDB use the `update_service_safe_pint` API to set the GC safepoint, with
     // service name "gc_worker" and TTL MaxInt64.
     // See https://github.com/pingcap/tidb/blob/v8.5.3/pkg/store/gcworker/gc_worker.go#L719.
@@ -648,13 +612,11 @@ impl Runnable for ServiceSafepointRunner {
             } => {
                 match self.keyspaces.entry(keyspace_id) {
                     HashMapEntry::Vacant(e) => {
-                        e.insert(KeyspaceChangefeeds {
-                            ctx: KeyspaceContext {
-                                keyspace_id,
-                                cdc_addr,
-                                rep_pd_cli,
-                                last_rep_gc_safepoint: None,
-                            },
+                        e.insert(KeyspaceContext {
+                            keyspace_id,
+                            cdc_addr,
+                            rep_pd_cli,
+                            last_rep_gc_safepoint: None,
                         });
                     }
                     HashMapEntry::Occupied(mut e) => {
@@ -664,8 +626,8 @@ impl Runnable for ServiceSafepointRunner {
                         );
                         debug_assert!(false);
                         // Overwrite ctx for safety.
-                        e.get_mut().ctx.cdc_addr = cdc_addr;
-                        e.get_mut().ctx.rep_pd_cli = rep_pd_cli;
+                        e.get_mut().cdc_addr = cdc_addr;
+                        e.get_mut().rep_pd_cli = rep_pd_cli;
                     }
                 }
             }
