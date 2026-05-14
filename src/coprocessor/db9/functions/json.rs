@@ -1051,9 +1051,9 @@ pub(in super::super) fn eval_json_contains_function(
 
     if let (StoredValue::Array(left_values), StoredValue::Array(right_values)) = (&left, &right) {
         let result = if contained_by {
-            array_contains_element_like_pg(right_values, &left)?
+            array_contains_element_nulls_equal_like_pg(right_values, &left)?
         } else {
-            array_contains_element_like_pg(left_values, &right)?
+            array_contains_element_nulls_equal_like_pg(left_values, &right)?
         };
         return Ok(StoredValue::Boolean(result));
     }

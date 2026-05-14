@@ -2886,18 +2886,6 @@ fn test_db9_null_const_expr(kind: Db9TypeKind) -> Db9Expr {
 }
 
 #[cfg(test)]
-fn test_db9_numeric_const_expr(value: &str) -> Db9Expr {
-    let mut expr = Db9Expr::default();
-    expr.set_return_type(test_db9_type(Db9TypeKind::Db9TypeKindNumeric));
-    let mut constant = kvproto::db9_coprocessor::Db9ConstantExpr::default();
-    let mut wire = Db9Value::default();
-    wire.set_text_value(value.to_owned());
-    constant.set_value(wire);
-    expr.set_constant(constant);
-    expr
-}
-
-#[cfg(test)]
 fn test_db9_timestamp_const_expr(value: i64) -> Db9Expr {
     let mut expr = Db9Expr::default();
     expr.set_return_type(test_db9_type(Db9TypeKind::Db9TypeKindTimestamp));
@@ -7714,9 +7702,12 @@ fn interval_epoch_uses_postgresql_symbolic_month_semantics() {
 #[cfg(test)]
 #[test]
 fn cast_expr_supports_text_and_identity_targets() {
-    let table = test_db9_table(&[Db9TypeKind::Db9TypeKindInt32]);
+    let table = test_db9_table(&[
+        Db9TypeKind::Db9TypeKindInt32,
+        Db9TypeKind::Db9TypeKindFloat64,
+    ]);
     let row = StoredRow {
-        values: vec![StoredValue::Int32(42)],
+        values: vec![StoredValue::Int32(42), StoredValue::Float64(183_845.5)],
     };
     let cast_to_text = test_db9_cast_expr(
         test_db9_column_expr(0, Db9TypeKind::Db9TypeKindInt32),
@@ -7728,35 +7719,11 @@ fn cast_expr_supports_text_and_identity_targets() {
     );
 
     let identity_cast = test_db9_cast_expr(
-        test_db9_func_expr(
-            "date_part",
-            Db9TypeKind::Db9TypeKindFloat64,
-            vec![
-                test_db9_text_const_expr("epoch"),
-                test_db9_func_expr(
-                    "make_interval",
-                    Db9TypeKind::Db9TypeKindInterval,
-                    vec![
-                        test_db9_int32_const_expr(0),
-                        test_db9_int32_const_expr(0),
-                        test_db9_int32_const_expr(0),
-                        test_db9_int32_const_expr(2),
-                        test_db9_int32_const_expr(3),
-                        test_db9_int32_const_expr(4),
-                        test_db9_numeric_const_expr("5.5"),
-                    ],
-                ),
-            ],
-        ),
+        test_db9_column_expr(1, Db9TypeKind::Db9TypeKindFloat64),
         Db9TypeKind::Db9TypeKindFloat64,
     );
     assert_eq!(
-        eval_expr(
-            &identity_cast,
-            &test_db9_table(&[]),
-            &StoredRow { values: vec![] }
-        )
-        .unwrap(),
+        eval_expr(&identity_cast, &table, &row).unwrap(),
         StoredValue::Float64(183_845.5)
     );
 }

@@ -12,6 +12,13 @@ pub(in super::super) fn array_element_matches(
     Ok(matches!(values_equal(left, right)?, Some(true)))
 }
 
+fn array_operator_element_matches(left: &StoredValue, right: &StoredValue) -> Result<bool> {
+    if left.is_null() || right.is_null() {
+        return Ok(false);
+    }
+    Ok(matches!(values_equal(left, right)?, Some(true)))
+}
+
 fn array_recursion_depth_error() -> Error {
     Error::Other("array value is too deep".to_owned())
 }
@@ -62,32 +69,58 @@ pub(in super::super) fn array_contains_element_like_pg(
     container: &[StoredValue],
     candidate: &StoredValue,
 ) -> Result<bool> {
+    array_contains_element_like_pg_inner(container, candidate, 0, false)
+}
+
+pub(in super::super) fn array_contains_element_nulls_equal_like_pg(
+    container: &[StoredValue],
+    candidate: &StoredValue,
+) -> Result<bool> {
+    array_contains_element_like_pg_inner(container, candidate, 0, true)
+}
+
+fn array_contains_element_like_pg_inner(
+    container: &[StoredValue],
+    candidate: &StoredValue,
+    depth: usize,
+    nulls_equal: bool,
+) -> Result<bool> {
+    if depth >= MAX_ARRAY_RECURSION_DEPTH {
+        return Err(array_recursion_depth_error());
+    }
     match candidate {
         StoredValue::Array(values) => {
             for value in values {
-                if !array_contains_top_level_value(container, value)? {
+                if !array_contains_element_like_pg_inner(container, value, depth + 1, nulls_equal)?
+                {
                     return Ok(false);
                 }
             }
             Ok(true)
         }
-        _ => array_contains_top_level_value(container, candidate),
+        _ => array_contains_value_like_pg(container, candidate, depth, nulls_equal),
     }
 }
 
-fn array_contains_top_level_value(
+fn array_contains_value_like_pg(
     container: &[StoredValue],
     candidate: &StoredValue,
+    depth: usize,
+    nulls_equal: bool,
 ) -> Result<bool> {
+    if depth >= MAX_ARRAY_RECURSION_DEPTH {
+        return Err(array_recursion_depth_error());
+    }
     for value in container {
-        if matches!(value, StoredValue::Array(_)) != matches!(candidate, StoredValue::Array(_))
-            && !value.is_null()
-            && !candidate.is_null()
-        {
-            continue;
-        }
-        if array_element_matches(value, candidate)? {
-            return Ok(true);
+        match value {
+            StoredValue::Array(values) => {
+                if array_contains_value_like_pg(values, candidate, depth + 1, nulls_equal)? {
+                    return Ok(true);
+                }
+            }
+            _ if nulls_equal && array_element_matches(value, candidate)? => return Ok(true),
+            _ if array_operator_element_matches(value, candidate)? => return Ok(true),
+            _ => {}
         }
     }
     Ok(false)
@@ -98,11 +131,32 @@ pub(in super::super) fn arrays_overlap_like_pg(
     right: &[StoredValue],
 ) -> Result<bool> {
     for right_value in right {
-        if array_contains_top_level_value(left, right_value)? {
+        if array_overlap_value_like_pg(left, right_value, 0)? {
             return Ok(true);
         }
     }
     Ok(false)
+}
+
+fn array_overlap_value_like_pg(
+    container: &[StoredValue],
+    candidate: &StoredValue,
+    depth: usize,
+) -> Result<bool> {
+    if depth >= MAX_ARRAY_RECURSION_DEPTH {
+        return Err(array_recursion_depth_error());
+    }
+    match candidate {
+        StoredValue::Array(values) => {
+            for value in values {
+                if array_overlap_value_like_pg(container, value, depth + 1)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        _ => array_contains_value_like_pg(container, candidate, depth, false),
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1128,7 +1182,7 @@ mod tests {
     }
 
     #[test]
-    fn array_contains_and_overlap_use_top_level_elements_only() {
+    fn array_contains_and_overlap_use_postgresql_element_semantics() {
         assert_eq!(
             eval_array_contains_function(
                 "array_contains",
@@ -1139,7 +1193,7 @@ mod tests {
                 false,
             )
             .unwrap(),
-            StoredValue::Boolean(false)
+            StoredValue::Boolean(true)
         );
         assert_eq!(
             eval_array_contains_function(
@@ -1165,7 +1219,7 @@ mod tests {
                 ],
             )
             .unwrap(),
-            StoredValue::Boolean(false)
+            StoredValue::Boolean(true)
         );
         assert_eq!(
             eval_array_overlap_function(
@@ -1188,7 +1242,7 @@ mod tests {
                 false,
             )
             .unwrap(),
-            StoredValue::Boolean(true)
+            StoredValue::Boolean(false)
         );
     }
 

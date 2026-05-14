@@ -489,23 +489,16 @@ pub(in super::super) fn eval_initcap_function(
                     capitalize_next = true;
                     push_char_checked(&mut result, ch)?;
                 } else if capitalize_next {
-                    push_case_mapping_checked(&mut result, ch.to_uppercase())?;
+                    push_char_checked(&mut result, simple_unicode_upper_char(ch))?;
                     capitalize_next = false;
                 } else {
-                    push_case_mapping_checked(&mut result, ch.to_lowercase())?;
+                    push_char_checked(&mut result, simple_unicode_lower_char(ch))?;
                 }
             }
             Ok(StoredValue::Text(result))
         }
         _ => Ok(StoredValue::Null),
     })
-}
-
-fn push_case_mapping_checked(out: &mut String, mapping: impl Iterator<Item = char>) -> Result<()> {
-    for mapped in mapping {
-        push_char_checked(out, mapped)?;
-    }
-    Ok(())
 }
 
 pub(in super::super) fn eval_ascii_function(
@@ -1444,16 +1437,15 @@ mod tests {
             vec![
                 StoredValue::Text("a".repeat(MAX_STRING_OUTPUT_BYTES / 4 + 1)),
                 StoredValue::Text("a".into()),
-                StoredValue::Text(four_byte_char),
+                StoredValue::Text(four_byte_char.clone()),
             ],
         )
         .unwrap_err();
         assert!(err.to_string().contains("requested length too large"));
-        let expanding_lowercase = char::from_u32(0x0130).unwrap().to_string();
         let err = eval_initcap_function(
             "initcap",
             vec![StoredValue::Text(
-                expanding_lowercase.repeat(MAX_STRING_OUTPUT_BYTES / 3 + 2),
+                four_byte_char.repeat(MAX_STRING_OUTPUT_BYTES / 4 + 1),
             )],
         )
         .unwrap_err();
@@ -1622,7 +1614,7 @@ mod tests {
         assert!(matches!(overlay_overflow, Error::Other(ref msg) if msg == "integer out of range"));
         assert_eq!(
             eval_initcap_function("initcap", vec![StoredValue::Text("ßa".into())]).unwrap(),
-            StoredValue::Text("SSa".into())
+            StoredValue::Text("ßa".into())
         );
         assert_eq!(split_part_impl("a,b,c", ",", -1).unwrap(), "c");
         assert_eq!(split_part_impl("a,b,c", ",", 2).unwrap(), "b");
