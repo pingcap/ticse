@@ -1578,7 +1578,7 @@ impl BackupCluster {
         store_id: u64,
         region_id: u64,
         peer_id: u64,
-        mut meta: kvenginepb::ChangeSet,
+        meta: kvenginepb::ChangeSet,
     ) -> Result<BackupShard> {
         let tag = ShardTag::new(store_id, IdVer::from_change_set(&meta));
         let snap = meta.get_snapshot();
