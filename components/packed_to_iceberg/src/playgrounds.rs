@@ -374,7 +374,7 @@ fn playground_profile_row_limit() -> usize {
     env::var("PACKED_TO_ICEBERG_PLAYGROUND_PROFILE_ROW_LIMIT")
         .ok()
         .map(|value| value.parse::<usize>().unwrap())
-        .unwrap_or(crate::iceberg_files::data::INITIAL_DATA_FILE_ROW_LIMIT)
+        .unwrap_or(crate::iceberg_files::data::DATA_FILE_ROW_LIMIT)
 }
 
 fn playground_scan_decode_profile_mode() -> PlaygroundScanDecodeProfileMode {
@@ -398,16 +398,14 @@ fn configure_playground_publish_max_file_rows(
     table_name: &str,
     max_file_rows: Option<usize>,
 ) {
-    let row_limit =
-        max_file_rows.unwrap_or(crate::iceberg_files::data::INITIAL_DATA_FILE_ROW_LIMIT);
-    ctx.set_playground_initial_data_file_row_limit(row_limit)
-        .unwrap();
+    let row_limit = max_file_rows.unwrap_or(crate::iceberg_files::data::DATA_FILE_ROW_LIMIT);
+    ctx.set_playground_data_file_row_limit(row_limit).unwrap();
     if let Some(max_file_rows) = max_file_rows {
         eprintln!(
             "Playground publish_max_file_rows table={} max_file_rows={} default_max_file_rows={}",
             table_name,
             max_file_rows,
-            crate::iceberg_files::data::INITIAL_DATA_FILE_ROW_LIMIT,
+            crate::iceberg_files::data::DATA_FILE_ROW_LIMIT,
         );
     }
 }
@@ -426,7 +424,7 @@ fn configure_playground_publish_concurrency(
             "Playground publish_pending_data_memory_quota table={} pending_data_memory_quota_bytes={} max_quota_bytes={}",
             table_name,
             concurrency.pending_data_memory_quota_bytes,
-            crate::iceberg_files::data::INITIAL_DATA_FILE_PLAYGROUND_MAX_PENDING_DATA_MEMORY_QUOTA_BYTES,
+            crate::iceberg_files::data::DATA_FILE_PLAYGROUND_MAX_PENDING_DATA_MEMORY_QUOTA_BYTES,
         );
     }
 }
@@ -493,7 +491,7 @@ fn publish_playground_tpcc_table_facts(
     warehouse_root: &str,
 ) -> IcebergMetadataFileFacts {
     dfs.get_runtime()
-        .block_on(ctx.publish_initial_table_under(table, warehouse_root))
+        .block_on(ctx.publish_table_under(table, warehouse_root))
         .unwrap()
 }
 
@@ -643,7 +641,7 @@ fn profile_playground_tpcc_table_sample(
     assert!(row_limit > 0, "profile row limit must be positive");
     let row_schema = ExportRowSchema::new(&table.table_info)?;
     let mut pairs =
-        Vec::with_capacity(row_limit.min(crate::iceberg_files::data::INITIAL_DATA_FILE_ROW_LIMIT));
+        Vec::with_capacity(row_limit.min(crate::iceberg_files::data::DATA_FILE_ROW_LIMIT));
     let range = TableRowKeyRange::new(ctx.keyspace_id(), table.table_info.id);
     let shard_count = ctx.shard_count(&range);
     let shard_ranges = ctx.shard_scan_ranges_with_metas(&range);
@@ -918,11 +916,11 @@ fn playground_tpcc_overlap_table_specs() -> Vec<PlaygroundTpccOverlapTableSpec> 
             vec![
                 PlaygroundTpccOverlapTableSpec::new(
                     "order_line",
-                    2 * crate::iceberg_files::data::INITIAL_DATA_FILE_PENDING_DATA_MEMORY_QUOTA_BYTES,
+                    2 * crate::iceberg_files::data::DATA_FILE_PENDING_DATA_MEMORY_QUOTA_BYTES,
                 ),
                 PlaygroundTpccOverlapTableSpec::new(
                     "orders",
-                    crate::iceberg_files::data::INITIAL_DATA_FILE_PENDING_DATA_MEMORY_QUOTA_BYTES,
+                    crate::iceberg_files::data::DATA_FILE_PENDING_DATA_MEMORY_QUOTA_BYTES,
                 ),
             ]
         })
@@ -948,7 +946,7 @@ fn assert_playground_tpcc_overlap_specs(specs: &[PlaygroundTpccOverlapTableSpec]
         .sum::<usize>();
     assert!(
         total_quota_bytes
-            <= crate::iceberg_files::data::INITIAL_DATA_FILE_PLAYGROUND_MAX_PENDING_DATA_MEMORY_QUOTA_BYTES,
+            <= crate::iceberg_files::data::DATA_FILE_PLAYGROUND_MAX_PENDING_DATA_MEMORY_QUOTA_BYTES,
         "overlap pending data memory quota {total_quota_bytes} exceeds the playground cap"
     );
     let mut names = std::collections::BTreeSet::new();
@@ -1156,7 +1154,7 @@ impl RealPackedIcebergFixture {
         )
     }
 
-    fn write_initial_data_file(
+    fn write_data_file(
         &mut self,
         batch: &IcebergColumnBatch,
         table_object_key: &str,
@@ -1172,24 +1170,24 @@ impl RealPackedIcebergFixture {
         self.ctx.describe_data_file(&parquet_facts).unwrap()
     }
 
-    fn initial_append_metadata(
+    fn append_metadata(
         &self,
         batch: &IcebergColumnBatch,
         table_object_key: &str,
         descriptor: &iceberg::spec::DataFile,
     ) -> IcebergSpecTableMetadata {
         batch
-            .build_initial_table_metadata(format!(
+            .build_table_metadata(format!(
                 "s3://{}/{}",
                 self.dfs.get_storage_name(),
                 table_object_key,
             ))
             .unwrap()
-            .with_initial_append_snapshot_files(std::slice::from_ref(descriptor))
+            .with_append_snapshot_files(std::slice::from_ref(descriptor))
             .unwrap()
     }
 
-    fn write_initial_snapshot_manifests(
+    fn write_snapshot_manifests(
         &mut self,
         metadata: &IcebergSpecTableMetadata,
         descriptor: &iceberg::spec::DataFile,
@@ -1197,10 +1195,8 @@ impl RealPackedIcebergFixture {
         self.dfs
             .get_runtime()
             .block_on(
-                self.ctx.write_initial_snapshot_manifest_files(
-                    metadata,
-                    std::slice::from_ref(descriptor),
-                ),
+                self.ctx
+                    .write_snapshot_manifest_files(metadata, std::slice::from_ref(descriptor)),
             )
             .unwrap()
     }
@@ -1612,7 +1608,7 @@ fn playground_duckdb_reads_orders_datetime_export_from_real_packed_backup() {
     let warehouse_root = format!("tmp/packed-to-iceberg-datetime/{}", packed.keyspace_id);
     let facts = dfs
         .get_runtime()
-        .block_on(ctx.publish_initial_table_under(&table, &warehouse_root))
+        .block_on(ctx.publish_table_under(&table, &warehouse_root))
         .unwrap();
 
     assert_eq!(
@@ -1828,16 +1824,16 @@ fn playground_describe_iceberg_data_file_for_s3_dfs_from_real_packed_backup() {
 
 #[test]
 #[ignore = "requires local MinIO real packed backup"]
-fn playground_write_initial_iceberg_snapshot_manifests_for_s3_dfs_from_real_packed_backup() {
+fn playground_write_iceberg_snapshot_manifests_for_s3_dfs_from_real_packed_backup() {
     tikv_test_util::init_log_for_test();
 
     let mut fixture = RealPackedIcebergFixture::new();
     let (table, batch) = fixture.preferred_iceberg_batch();
     let table_object_key = fixture.table_object_key(&table);
-    let descriptor = fixture.write_initial_data_file(&batch, &table_object_key);
-    let appended = fixture.initial_append_metadata(&batch, &table_object_key, &descriptor);
+    let descriptor = fixture.write_data_file(&batch, &table_object_key);
+    let appended = fixture.append_metadata(&batch, &table_object_key, &descriptor);
 
-    let facts = fixture.write_initial_snapshot_manifests(&appended, &descriptor);
+    let facts = fixture.write_snapshot_manifests(&appended, &descriptor);
     let stored = StoredSnapshotManifests::load(fixture.dfs(), &facts, &appended);
     let snapshot = appended.current_snapshot().unwrap();
 
@@ -1847,7 +1843,7 @@ fn playground_write_initial_iceberg_snapshot_manifests_for_s3_dfs_from_real_pack
 
 #[test]
 #[ignore = "requires local MinIO real packed backup"]
-fn playground_build_initial_iceberg_table_metadata_artifact_from_real_packed_export_context() {
+fn playground_build_iceberg_table_metadata_artifact_from_real_packed_export_context() {
     tikv_test_util::init_log_for_test();
 
     let mut ctx = real_packed_export_context();
@@ -1883,7 +1879,7 @@ fn playground_build_initial_iceberg_table_metadata_artifact_from_real_packed_exp
     let batch = block_on(ctx.build_iceberg_table_batch(&table)).unwrap();
     let fresh = batch.with_fresh_field_ids().unwrap();
     let metadata = batch
-        .build_initial_table_metadata(format!(
+        .build_table_metadata(format!(
             "s3://mock-bucket/warehouse/{}/{}",
             batch.database_name.to_lowercase(),
             batch.table_name.to_lowercase(),
@@ -1911,7 +1907,7 @@ fn playground_build_initial_iceberg_table_metadata_artifact_from_real_packed_exp
 
 #[test]
 #[ignore = "requires local MinIO real packed backup"]
-fn playground_write_initial_append_snapshot_metadata_for_s3_dfs_from_real_packed_backup() {
+fn playground_write_append_snapshot_metadata_for_s3_dfs_from_real_packed_backup() {
     tikv_test_util::init_log_for_test();
 
     let dfs = real_packed_meta_dfs();
@@ -1962,19 +1958,19 @@ fn playground_write_initial_append_snapshot_metadata_for_s3_dfs_from_real_packed
         .unwrap();
     let descriptor = ctx.describe_data_file(&parquet_facts).unwrap();
     let metadata = batch
-        .build_initial_table_metadata(format!(
+        .build_table_metadata(format!(
             "s3://{}/{}",
             dfs.get_storage_name(),
             table_object_key,
         ))
         .unwrap();
     let appended = metadata
-        .with_initial_append_snapshot_files(std::slice::from_ref(&descriptor))
+        .with_append_snapshot_files(std::slice::from_ref(&descriptor))
         .unwrap();
 
     let facts = dfs
         .get_runtime()
-        .block_on(ctx.write_initial_metadata(&appended))
+        .block_on(ctx.write_metadata(&appended))
         .unwrap();
     let stored = dfs
         .get_runtime()
@@ -2006,7 +2002,7 @@ fn playground_write_initial_append_snapshot_metadata_for_s3_dfs_from_real_packed
 
 #[test]
 #[ignore = "requires local MinIO real packed backup"]
-fn playground_write_initial_iceberg_table_metadata_for_s3_dfs_from_real_packed_backup() {
+fn playground_write_iceberg_table_metadata_for_s3_dfs_from_real_packed_backup() {
     tikv_test_util::init_log_for_test();
 
     let dfs = real_packed_meta_dfs();
@@ -2049,7 +2045,7 @@ fn playground_write_initial_iceberg_table_metadata_for_s3_dfs_from_real_packed_b
         packed.keyspace_id, table.database_id, table.table_info.id,
     );
     let metadata = batch
-        .build_initial_table_metadata(format!(
+        .build_table_metadata(format!(
             "s3://{}/{}",
             dfs.get_storage_name(),
             table_object_key,
@@ -2058,7 +2054,7 @@ fn playground_write_initial_iceberg_table_metadata_for_s3_dfs_from_real_packed_b
 
     let facts = dfs
         .get_runtime()
-        .block_on(ctx.write_initial_metadata(&metadata))
+        .block_on(ctx.write_metadata(&metadata))
         .unwrap();
     let stored = dfs
         .get_runtime()
@@ -2125,7 +2121,7 @@ fn playground_duckdb_reads_multi_batch_published_metadata_location_from_real_pac
     );
     let facts = dfs
         .get_runtime()
-        .block_on(ctx.publish_initial_table_batches(&batches, table_object_key))
+        .block_on(ctx.publish_table_batches(&batches, table_object_key))
         .unwrap();
     let duckdb_row_count =
         duckdb_count_rows_from_iceberg_metadata_location(&facts.metadata_file.location);
@@ -2214,11 +2210,10 @@ fn Playground_export_real_tpcc300_customer_to_parquet_with_chunk_report() {
         "customer timing report should describe non-empty row chunks"
     );
     assert!(
-        report.max_parquet_file_rows
-            <= crate::iceberg_files::data::INITIAL_DATA_FILE_ROW_LIMIT as u64,
+        report.max_parquet_file_rows <= crate::iceberg_files::data::DATA_FILE_ROW_LIMIT as u64,
         "customer max parquet rows {} exceeded row limit {}",
         report.max_parquet_file_rows,
-        crate::iceberg_files::data::INITIAL_DATA_FILE_ROW_LIMIT
+        crate::iceberg_files::data::DATA_FILE_ROW_LIMIT
     );
 }
 

@@ -2047,7 +2047,7 @@ pub mod v1x {
                     let mut exported_tables = Vec::with_capacity(tables.len());
                     for table in tables {
                         let facts = export_ctx
-                            .publish_initial_table_under(&table, &warehouse_root)
+                            .publish_table_under(&table, &warehouse_root)
                             .await?;
                         exported_tables.push(exported_parquet_table(
                             &table,

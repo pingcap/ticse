@@ -365,7 +365,7 @@ impl SnapshotOrdersFixture {
         warehouse_root: &str,
     ) -> IcebergMetadataFileFacts {
         let table = self.resolve_orders();
-        block_on(self.ctx.publish_initial_table_under(&table, warehouse_root)).unwrap()
+        block_on(self.ctx.publish_table_under(&table, warehouse_root)).unwrap()
     }
 
     fn orders_table(id: i64, name: &str) -> TableInfo {
@@ -605,7 +605,7 @@ impl StoredPublishedIcebergTable {
             .unwrap()
     }
 
-    pub(crate) fn assert_initial_metadata_file(&self, storage_name: &str, object_key_prefix: &str) {
+    pub(crate) fn assert_metadata_file(&self, storage_name: &str, object_key_prefix: &str) {
         assert!(
             self.facts
                 .metadata_file

@@ -30,7 +30,7 @@ use crate::{
     PackedExportPublishReport, ResolvedExportTable, Result, ResultContext,
     export::TableRowKeyRange,
     iceberg_files::{
-        data::{INITIAL_DATA_FILE_ROW_LIMIT, InitialDataFileResourceLimits},
+        data::{DATA_FILE_ROW_LIMIT, DataFileResourceLimits},
         metadata::ObjectLocation,
     },
     snapshot_reader::{
@@ -54,8 +54,8 @@ pub struct PackedExportContext {
     object_bucket: String,
     last_publish_report: Option<PackedExportPublishReport>,
     publish_progress_observer: Option<Arc<PackedExportProgressObserver>>,
-    initial_data_file_row_limit: usize,
-    initial_data_file_resource_limits: InitialDataFileResourceLimits,
+    data_file_row_limit: usize,
+    data_file_resource_limits: DataFileResourceLimits,
 }
 
 pub(crate) struct PackedExportIo {
@@ -331,8 +331,8 @@ impl PackedExportContext {
             object_bucket,
             last_publish_report: None,
             publish_progress_observer: None,
-            initial_data_file_row_limit: INITIAL_DATA_FILE_ROW_LIMIT,
-            initial_data_file_resource_limits: InitialDataFileResourceLimits::defaults(),
+            data_file_row_limit: DATA_FILE_ROW_LIMIT,
+            data_file_resource_limits: DataFileResourceLimits::defaults(),
         }
     }
 
@@ -360,8 +360,8 @@ impl PackedExportContext {
     ///
     /// This hook is observational: published Iceberg metadata and
     /// [`last_publish_report`](Self::last_publish_report) keep the same facts.
-    /// Concurrent publish paths may call it from worker tasks in completion
-    /// order, so callbacks should be thread-safe and avoid slow work.
+    /// The packed publish pipeline calls it from its main async loop in
+    /// completion order, so callbacks should avoid slow work.
     pub fn set_publish_progress_observer(
         &mut self,
         observer: impl Fn(&PackedExportDataFileTiming) + Send + Sync + 'static,
@@ -378,35 +378,32 @@ impl PackedExportContext {
         self.publish_progress_observer.clone()
     }
 
-    pub(crate) fn initial_data_file_row_limit(&self) -> usize {
-        self.initial_data_file_row_limit
+    pub(crate) fn data_file_row_limit(&self) -> usize {
+        self.data_file_row_limit
     }
 
-    pub(crate) fn initial_data_file_resource_limits(&self) -> InitialDataFileResourceLimits {
-        self.initial_data_file_resource_limits
+    pub(crate) fn data_file_resource_limits(&self) -> DataFileResourceLimits {
+        self.data_file_resource_limits
     }
 
     #[cfg(test)]
-    pub(crate) fn set_playground_initial_data_file_row_limit(
-        &mut self,
-        row_limit: usize,
-    ) -> Result<()> {
+    pub(crate) fn set_playground_data_file_row_limit(&mut self, row_limit: usize) -> Result<()> {
         if row_limit == 0 {
             return Err(ErrorKind::RawMessage(
                 "playground publish max file rows must be positive".to_string(),
             )
             .into());
         }
-        if row_limit > INITIAL_DATA_FILE_ROW_LIMIT {
+        if row_limit > DATA_FILE_ROW_LIMIT {
             return Err(ErrorKind::RawMessage(
                 format_args!(
-                    "playground publish max file rows {row_limit} exceeds default {INITIAL_DATA_FILE_ROW_LIMIT}"
+                    "playground publish max file rows {row_limit} exceeds default {DATA_FILE_ROW_LIMIT}"
                 )
                 .to_string(),
             )
             .into());
         }
-        self.initial_data_file_row_limit = row_limit;
+        self.data_file_row_limit = row_limit;
         Ok(())
     }
 
@@ -415,8 +412,8 @@ impl PackedExportContext {
         &mut self,
         pending_data_memory_quota_bytes: usize,
     ) -> Result<()> {
-        self.initial_data_file_resource_limits =
-            InitialDataFileResourceLimits::for_playground(pending_data_memory_quota_bytes)?;
+        self.data_file_resource_limits =
+            DataFileResourceLimits::for_playground(pending_data_memory_quota_bytes)?;
         Ok(())
     }
 
@@ -454,8 +451,8 @@ impl PackedExportContext {
             object_bucket,
             last_publish_report: None,
             publish_progress_observer: None,
-            initial_data_file_row_limit: INITIAL_DATA_FILE_ROW_LIMIT,
-            initial_data_file_resource_limits: InitialDataFileResourceLimits::defaults(),
+            data_file_row_limit: DATA_FILE_ROW_LIMIT,
+            data_file_resource_limits: DataFileResourceLimits::defaults(),
         }
     }
 
@@ -616,22 +613,22 @@ impl PackedExportContext {
     }
 
     /// Scan and publish one resolved table as a brand-new Iceberg table.
-    pub async fn publish_initial_table(
+    pub async fn publish_table(
         &mut self,
         table: &ResolvedExportTable,
         table_object_key: impl Into<String>,
     ) -> Result<IcebergMetadataFileFacts> {
-        self.publish_initial_table_by_shard(table, table_object_key.into())
+        self.publish_table_by_shard(table, table_object_key.into())
             .await
     }
 
     /// Publish one resolved table under a warehouse/object-key prefix.
-    pub async fn publish_initial_table_under(
+    pub async fn publish_table_under(
         &mut self,
         table: &ResolvedExportTable,
         warehouse_root_object_key: impl AsRef<str>,
     ) -> Result<IcebergMetadataFileFacts> {
-        self.publish_initial_table(
+        self.publish_table(
             table,
             table.table_object_key_under(warehouse_root_object_key)?,
         )
