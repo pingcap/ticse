@@ -1,4 +1,5 @@
 // Copyright 2020 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2022 PingCAP, Inc.
 
 use std::sync::{Arc, RwLock};
 
@@ -382,6 +383,7 @@ mod tests {
             old_values: Default::default(),
             one_pc: false,
             req_type: ReqType::Prewrite,
+            shared_lock_lifecycle: false,
             for_flashback: false,
         });
 

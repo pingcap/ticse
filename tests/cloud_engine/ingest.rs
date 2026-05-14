@@ -1,6 +1,13 @@
-// Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 PingCAP, Inc.
 
-use std::{thread, time::Duration};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    thread,
+    time::Duration,
+};
 
 use bytes::{BufMut, BytesMut};
 use cloud_server::status_server::SstMeta;
@@ -16,9 +23,10 @@ use test_cloud_server::{
 };
 use tikv::config::TikvConfig;
 
-use crate::{alloc_node_id, i_to_tidb_key, i_to_val};
+use crate::{alloc_node_id, i_to_key_with_keyspace, i_to_val};
 
 const NODES_SIZE: usize = 3;
+const KEYSPACE_ID: u32 = 42;
 
 /// Test cluster context that owns all necessary resources.
 /// Fields are ordered to ensure correct destruction order - later fields drop
@@ -69,6 +77,16 @@ fn setup_test_cluster(test_name: &str) -> TestCluster {
     cluster.start_tikv_workers(alloc_node_id_vec(1), TikvWorkerOptions::default());
     cluster.wait_region_replicated(&[], NODES_SIZE);
 
+    // /write_sst requires API v2 keys with a keyspace prefix. Split regions so
+    // the keyspace range is properly bounded; otherwise the worker cannot fetch
+    // shard meta for the keyspace.
+    {
+        let mut client = cluster.new_client();
+        client.split_keyspace(KEYSPACE_ID);
+    }
+    let keyspace_probe_key = i_to_key_with_keyspace(KEYSPACE_ID)(0);
+    cluster.wait_region_replicated(&keyspace_probe_key, NODES_SIZE);
+
     TestCluster {
         _base_dir: base_dir,
         _oss: oss,
@@ -79,8 +97,9 @@ fn setup_test_cluster(test_name: &str) -> TestCluster {
 
 /// Prepare SST data for a key range.
 fn prepare_sst_data(start: usize, end: usize, value_offset: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let i_to_key = i_to_key_with_keyspace(KEYSPACE_ID);
     (start..end)
-        .map(|i| (i_to_tidb_key(i), i_to_val(i + value_offset)))
+        .map(|i| (i_to_key(i), i_to_val(i + value_offset)))
         .collect()
 }
 
@@ -537,10 +556,12 @@ fn test_ingest_to_l0_triggers_compaction() {
 /// ingest_level==0, only one compaction is triggered (guaranteed by Raft's
 /// linearizability). All requests receive ServerIsBusy.
 ///
-/// T1: Setup data to trigger L0 (L1 has files).
-/// T2: Concurrently send multiple ingest requests that all trigger L0.
-/// T3: Verify all requests receive ServerIsBusy.
-/// T4: Verify compaction completed by retrying ingest.
+/// T1: Setup data so the next ingest hits L0 overlap.
+/// T2: Fire 5 concurrent ingest_s3 requests; each proposes
+///     MANUAL_MAJOR_COMPACTION because there is no in-progress gate.
+/// T3: Verify all 5 requests receive ServerIsBusy.
+/// T4: Verify CompactionRunner deduped to exactly 1 major compaction.
+/// T5: Release the failpoint and verify follow-up ingest succeeds.
 #[test]
 fn test_concurrent_ingest_trigger_single_compaction() {
     let test_ctx = setup_test_cluster("test_concurrent_ingest_trigger_single_compaction");
@@ -550,13 +571,24 @@ fn test_concurrent_ingest_trigger_single_compaction() {
     let dfs = cluster.get_dfs().unwrap();
     let runtime = dfs.get_runtime();
 
-    // T1: Setup data to trigger L0 (L1 has files)
+    // Counter increments every time trigger_major_compaction reaches the
+    // failpoint. Pause 200ms so that all 5 concurrent CompactMsg::Compact
+    // messages reach CompactionRunner and get deduped before the first
+    // compaction finishes.
+    let major_compaction_count = Arc::new(AtomicUsize::new(0));
+    let count_clone = major_compaction_count.clone();
+    fail::cfg_callback("major_compaction_after_input_determined", move || {
+        count_clone.fetch_add(1, Ordering::SeqCst);
+        thread::sleep(Duration::from_millis(200));
+    })
+    .unwrap();
+
+    // T1: Setup data so the next ingest hits L0 overlap.
     let data = prepare_sst_data(0, 100, 0);
     let target_key = &data[0].0;
     let sst_1 = write_sst(cluster, &data, 200);
     ingest_sst(cluster, nodes, &sst_1, target_key);
 
-    // Create L2 and L1 files so next ingest will trigger L0
     let sst_2 = write_sst(cluster, &data, 201);
     ingest_sst(cluster, nodes, &sst_2, target_key);
     thread::sleep(Duration::from_millis(500));
@@ -565,7 +597,9 @@ fn test_concurrent_ingest_trigger_single_compaction() {
     ingest_sst(cluster, nodes, &sst_3, target_key);
     thread::sleep(Duration::from_millis(500));
 
-    // T2: Concurrently send multiple ingest requests that all trigger L0
+    // T2: Fire 5 concurrent ingest_s3 requests; each one proposes a
+    // MANUAL_MAJOR_COMPACTION change set because there is no in-progress
+    // gate.
     let cluster_id = pd_client.get_cluster_id().unwrap();
     let sst_4 = write_sst(cluster, &data, 203);
     let status_addr = cluster.status_addr(nodes[0]);
@@ -582,44 +616,46 @@ fn test_concurrent_ingest_trigger_single_compaction() {
         5,
     );
 
-    // T3: Verify all requests receive ServerIsBusy
-    let mut server_is_busy_count = 0;
-    for (idx, status, resp_text) in responses {
-        let is_server_is_busy = status == StatusCode::INTERNAL_SERVER_ERROR
-            && (resp_text.contains("ServerIsBusy")
-                || resp_text.contains("server_is_busy")
-                || resp_text.contains("compaction in progress"));
-        assert!(
-            is_server_is_busy,
-            "Request {} did not receive ServerIsBusy: status={}, body={}",
-            idx, status, resp_text
-        );
-        if is_server_is_busy {
-            server_is_busy_count += 1;
-        }
-    }
+    // T3: Every response should be ServerIsBusy. The status server serializes
+    // the protobuf error so the body carries the reason string we set in
+    // handle_l0_ingest_overlap rather than the literal `ServerIsBusy` tag.
+    let server_is_busy_count = responses
+        .iter()
+        .filter(|(_, status, body)| {
+            *status == StatusCode::INTERNAL_SERVER_ERROR
+                && (body.contains("ServerIsBusy")
+                    || body.contains("server_is_busy")
+                    || body.contains("compaction in progress"))
+        })
+        .count();
     assert_eq!(
         server_is_busy_count, 5,
-        "All 5 concurrent requests should receive ServerIsBusy"
+        "All 5 concurrent requests should receive ServerIsBusy, got responses: {:?}",
+        responses,
     );
 
-    // T4: Verify compaction completed by retrying ingest. Raft's
-    //       linearizability guarantees only one compaction proposal is committed.
-    //       We verify this indirectly by checking all requests received
-    //       ServerIsBusy (proving compaction triggered) and subsequent ingests
-    //       eventually succeed (proving compaction completed).
+    // T4: Give the runner enough time to drain the CompactMsg queue and
+    // verify only one major compaction was actually triggered.
     thread::sleep(Duration::from_secs(2));
+    let triggered = major_compaction_count.load(Ordering::SeqCst);
+    assert_eq!(
+        triggered, 1,
+        "exactly 1 major compaction should be triggered, but {} were triggered",
+        triggered,
+    );
+
+    // T5: Release the failpoint and check that the next ingest succeeds.
+    fail::remove("major_compaction_after_input_determined");
     let sst_5 = write_sst(cluster, &data, 204);
-    let (_first_attempt_got_server_is_busy, _total_server_is_busy_count) =
-        retry_ingest_until_success(
-            cluster,
-            nodes,
-            pd_client.as_ref(),
-            runtime,
-            cluster_id,
-            target_key,
-            &sst_5,
-        );
+    let _ = retry_ingest_until_success(
+        cluster,
+        nodes,
+        pd_client.as_ref(),
+        runtime,
+        cluster_id,
+        target_key,
+        &sst_5,
+    );
 }
 
 /// Test ingest behavior when compaction fails.
