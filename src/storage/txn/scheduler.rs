@@ -983,11 +983,33 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             }
             ProcessResult::AsyncResolveLockTask { task } => {
                 let pr = match self.inner.async_resolve_lock_task_tx.try_send(task) {
-                    Ok(()) => ProcessResult::Res,
-                    Err(err) => {
+                    Ok(()) => {
+                        ASYNC_RESOLVE_LOCK_DISPATCH_COUNTER_VEC_STATIC
+                            .get(AsyncResolveLockDispatchResult::ok)
+                            .inc();
+                        ProcessResult::Res
+                    }
+                    Err(mpsc::error::TrySendError::Full(task)) => {
+                        ASYNC_RESOLVE_LOCK_DISPATCH_COUNTER_VEC_STATIC
+                            .get(AsyncResolveLockDispatchResult::err_full)
+                            .inc();
                         warn!(
                             "failed to dispatch async resolve lock task";
-                            "error" => ?err,
+                            "error" => "task channel is full",
+                            "task" => ?task,
+                        );
+                        ProcessResult::Failed {
+                            err: StorageError::from(StorageErrorInner::SchedTooBusy),
+                        }
+                    }
+                    Err(mpsc::error::TrySendError::Closed(task)) => {
+                        ASYNC_RESOLVE_LOCK_DISPATCH_COUNTER_VEC_STATIC
+                            .get(AsyncResolveLockDispatchResult::err_closed)
+                            .inc();
+                        warn!(
+                            "failed to dispatch async resolve lock task";
+                            "error" => "task channel is closed",
+                            "task" => ?task,
                         );
                         ProcessResult::Failed {
                             err: StorageError::from(StorageErrorInner::SchedTooBusy),

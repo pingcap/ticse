@@ -18,9 +18,17 @@ use txn_types::TimeStamp;
 
 use crate::{
     storage,
-    storage::txn::{
-        commands::{ResolveLockReadPhase, TypedCommand},
-        Error, ErrorInner,
+    storage::{
+        metrics::{
+            AsyncResolveLockBgScheduleType, AsyncResolveLockDequeueType,
+            AsyncResolveLockInqueueType, ASYNC_RESOLVE_LOCK_BG_SCHEDULE_COUNTER_VEC_STATIC,
+            ASYNC_RESOLVE_LOCK_DEQUEUE_COUNTER_VEC_STATIC,
+            ASYNC_RESOLVE_LOCK_INQUEUE_COUNTER_VEC_STATIC, ASYNC_RESOLVE_LOCK_QUEUE_SIZE_GAUGE_VEC,
+        },
+        txn::{
+            commands::{ResolveLockReadPhase, TypedCommand},
+            Error, ErrorInner,
+        },
     },
 };
 
@@ -381,14 +389,21 @@ impl AsyncResolveLockQueue {
 
     /// Inserts one async resolve signal into the pending queue.
     ///
-    /// Returns the pending batch when at least one txn status is accepted.
-    /// Otherwise all incoming txn statuses have been covered by inflight or
-    /// pending batches.
+    /// Returns the pending batch, if one exists, and the number of newly
+    /// inserted txn statuses. A zero inserted count means all incoming txn
+    /// statuses were already covered by pending or inflight state.
     pub fn insert_for_batch(
         &mut self,
         ctx: &Context,
         txn_status: HashMap<TimeStamp, TimeStamp>,
-    ) -> Result<Option<(AsyncResolveLockBatchKey, &AsyncResolveLockBatch)>, Error> {
+    ) -> Result<
+        (
+            AsyncResolveLockBatchKey,
+            Option<&AsyncResolveLockBatch>,
+            usize,
+        ),
+        Error,
+    > {
         if txn_status.is_empty() {
             return Err(ErrorInner::Other(box_err!("txn_status is empty")).into());
         }
@@ -396,7 +411,8 @@ impl AsyncResolveLockQueue {
         let key = AsyncResolveLockBatchKey::from_context(ctx);
         let txn_status = self.filter_inflight_txn_status(&key, txn_status);
         if txn_status.is_empty() {
-            return Ok(None);
+            let batch = self.pending_by_key.get(&key);
+            return Ok((key, batch, 0));
         }
 
         let inserted = if let Some(batch) = self.pending_by_key.get_mut(&key) {
@@ -412,10 +428,8 @@ impl AsyncResolveLockQueue {
             self.region_queue.push_back((key.clone(), first_seen));
             inserted
         };
-        if inserted == 0 {
-            return Ok(None);
-        }
-        Ok(self.pending_by_key.get(&key).map(|batch| (key, batch)))
+        let batch = self.pending_by_key.get(&key);
+        Ok((key, batch, inserted))
     }
 
     /// Removes a pending batch immediately and drops its queued key.
@@ -526,9 +540,9 @@ impl AsyncResolveLockQueue {
             // Same-key work is still inflight. Keep this batch pending until
             // `max_wait` forces it to be dispatched.
 
-            if max_wait_instant.map_or(true, |inst| first_seen > inst)
-                && self.inflight_by_key.contains_key(&key)
-            {
+            let has_inflight = self.inflight_by_key.contains_key(&key);
+            let max_wait_reached = max_wait_instant.map_or(false, |inst| first_seen <= inst);
+            if has_inflight && !max_wait_reached {
                 let previous = self.blocking_set.insert(key, first_seen);
                 debug_assert!(
                     previous.is_none(),
@@ -541,6 +555,14 @@ impl AsyncResolveLockQueue {
                 debug_assert!(false, "pending batch for queued key must exist");
                 continue;
             };
+            let dequeue_type = if has_inflight {
+                AsyncResolveLockDequeueType::reason_max_wait
+            } else {
+                AsyncResolveLockDequeueType::reason_min_wait
+            };
+            ASYNC_RESOLVE_LOCK_DEQUEUE_COUNTER_VEC_STATIC
+                .get(dequeue_type)
+                .inc();
             ready.push(batch);
         }
 
@@ -558,9 +580,9 @@ impl AsyncResolveLockQueue {
         let pending_by_key = &mut self.pending_by_key;
         let pending_txn_count = &mut self.pending_txn_count;
         self.blocking_set.retain(|key, first_seen| {
-            if max_wait_instant.map_or(true, |inst| *first_seen > inst)
-                && inflight_by_key.contains_key(key)
-            {
+            let has_inflight = inflight_by_key.contains_key(key);
+            let max_wait_reached = max_wait_instant.map_or(false, |inst| *first_seen <= inst);
+            if has_inflight && !max_wait_reached {
                 return true;
             }
 
@@ -569,6 +591,14 @@ impl AsyncResolveLockQueue {
                 return false;
             };
             *pending_txn_count -= batch.txn_count();
+            let dequeue_type = if has_inflight {
+                AsyncResolveLockDequeueType::reason_max_wait
+            } else {
+                AsyncResolveLockDequeueType::reason_inflight_finished
+            };
+            ASYNC_RESOLVE_LOCK_DEQUEUE_COUNTER_VEC_STATIC
+                .get(dequeue_type)
+                .inc();
             ready.push(batch);
             false
         });
@@ -688,7 +718,7 @@ pub struct BatchAsyncResolveWorker {
 
 impl BatchAsyncResolveWorker {
     const TASK_DISPATCH_CHANNEL_CAPACITY: usize = 1024;
-    const DEFAULT_TICKER_INTERVAL: Duration = Duration::from_millis(10);
+    const DEFAULT_TICKER_INTERVAL: Duration = Duration::from_millis(20);
     const DEFAULT_PENDING_BATCH_WAIT: Duration = Duration::from_millis(500);
     const DEFAULT_PENDING_BATCH_MAX_WAIT: Duration = Duration::from_millis(5000);
     const DEFAULT_PENDING_BATCH_MAX_TXN_COUNT: usize = 512;
@@ -765,7 +795,12 @@ impl BatchAsyncResolveWorker {
                 let (ctx, txn_status) = task.into_parts();
                 let pending_batch_count = self.queue.pending_batch_count();
                 let max_pending_batch_count = self.max_pending_batch_count;
-                if pending_batch_count >= max_pending_batch_count && !self.queue.has_pending_batch(&ctx) {
+                let pending_batch_max_txn_count = self.pending_batch_max_txn_count;
+                let has_pending_batch = self.queue.has_pending_batch(&ctx);
+                if pending_batch_count >= max_pending_batch_count && !has_pending_batch {
+                    ASYNC_RESOLVE_LOCK_BG_SCHEDULE_COUNTER_VEC_STATIC
+                        .get(AsyncResolveLockBgScheduleType::task_dropped)
+                        .inc();
                     self.log_rate_limited("batch_exceeds_limit", || {
                         warn!(
                             "async resolve lock worker pending batch count exceeds the limit, dropping new task";
@@ -779,9 +814,34 @@ impl BatchAsyncResolveWorker {
                 }
 
                 match self.queue.insert_for_batch(&ctx, txn_status) {
-                    Ok(Some((key, batch))) if batch.txn_count() > self.pending_batch_max_txn_count => {
-                        if let Some(batch) = self.queue.take_pending_batch(&key) {
-                            self.schedule_resolve_lock_command(scheduler, batch);
+                    Ok((key, batch, inserted)) => {
+                        let inqueue_type = if inserted == 0 {
+                            AsyncResolveLockInqueueType::dedup
+                        } else if batch
+                            .map(|batch| inserted == batch.txn_count())
+                            .unwrap_or(false)
+                        {
+                            AsyncResolveLockInqueueType::inserted
+                        } else {
+                            AsyncResolveLockInqueueType::merged
+                        };
+                        ASYNC_RESOLVE_LOCK_INQUEUE_COUNTER_VEC_STATIC
+                            .get(inqueue_type)
+                            .inc();
+                        if inserted > 0
+                            && batch
+                                .map(|batch| batch.txn_count() > pending_batch_max_txn_count)
+                                .unwrap_or(false)
+                        {
+                            if let Some(batch) = self.queue.take_pending_batch(&key) {
+                                ASYNC_RESOLVE_LOCK_DEQUEUE_COUNTER_VEC_STATIC
+                                    .get(AsyncResolveLockDequeueType::reason_txn_count)
+                                    .inc();
+                                self.schedule_resolve_lock_command(scheduler, batch);
+                            }
+                            self.update_all_queue_size_metrics();
+                        } else {
+                            self.update_pending_queue_size_metrics();
                         }
                     },
                     Err(err) => {
@@ -791,7 +851,6 @@ impl BatchAsyncResolveWorker {
                             "error" => ?err,
                         );
                     },
-                    _ => {},
                 }
             },
             completed = self.inflight_complete_rx.recv() => {
@@ -799,6 +858,7 @@ impl BatchAsyncResolveWorker {
                     return false;
                 };
                 self.queue.complete_inflight(&token);
+                self.update_inflight_queue_size_metric();
             },
             _ = ticker.tick() => {
                 ready_tmp_buf.clear();
@@ -810,6 +870,7 @@ impl BatchAsyncResolveWorker {
                 for batch in ready_tmp_buf.drain(..) {
                     self.schedule_resolve_lock_command(scheduler, batch);
                 }
+                self.update_all_queue_size_metrics();
             }
         }
         true
@@ -834,7 +895,14 @@ impl BatchAsyncResolveWorker {
         S: Fn(AsyncResolveLockBatch, ResolveLockBatchCallback) + Send + Sync + ?Sized,
     {
         let region_id = batch.region_id();
+        let txn_count = batch.txn_count();
         let txn_status = batch.txn_status().clone();
+        ASYNC_RESOLVE_LOCK_BG_SCHEDULE_COUNTER_VEC_STATIC
+            .get(AsyncResolveLockBgScheduleType::task)
+            .inc();
+        ASYNC_RESOLVE_LOCK_BG_SCHEDULE_COUNTER_VEC_STATIC
+            .get(AsyncResolveLockBgScheduleType::txn)
+            .inc_by(txn_count as u64);
         let inflight_token = self.queue.mark_inflight(&batch);
         let complete_tx = self.inflight_complete_tx.clone();
         scheduler(
@@ -860,6 +928,33 @@ impl BatchAsyncResolveWorker {
                 }
             }),
         );
+    }
+
+    fn update_pending_queue_size_metrics(&self) {
+        ASYNC_RESOLVE_LOCK_QUEUE_SIZE_GAUGE_VEC
+            .pending_batch
+            .set(self.queue.pending_by_key.len() as i64);
+        ASYNC_RESOLVE_LOCK_QUEUE_SIZE_GAUGE_VEC
+            .pending_txn
+            .set(self.queue.pending_txn_count as i64);
+    }
+
+    fn update_inflight_queue_size_metric(&self) {
+        ASYNC_RESOLVE_LOCK_QUEUE_SIZE_GAUGE_VEC
+            .inflight_batch
+            .set(self.queue.inflight_task_count as i64);
+    }
+
+    fn update_blocked_queue_size_metric(&self) {
+        ASYNC_RESOLVE_LOCK_QUEUE_SIZE_GAUGE_VEC
+            .blocked_batch
+            .set(self.queue.blocking_set.len() as i64);
+    }
+
+    fn update_all_queue_size_metrics(&self) {
+        self.update_pending_queue_size_metrics();
+        self.update_blocked_queue_size_metric();
+        self.update_inflight_queue_size_metric();
     }
 
     #[cfg(test)]
@@ -1189,15 +1284,16 @@ mod tests {
         assert_eq!(queue.pending_txn_count(), 0);
 
         // case: inserting the first task creates one pending batch.
-        let (key, txn_count, batch_first_seen) = {
-            let (key, batch) = queue
+        let (key, txn_count, batch_first_seen, inserted) = {
+            let (key, batch, inserted) = queue
                 .insert_for_batch(&ctx, txn_status(&[(10, 20)]))
-                .unwrap()
                 .unwrap();
-            (key, batch.txn_count(), batch.first_seen)
+            let batch = batch.unwrap();
+            (key, batch.txn_count(), batch.first_seen, inserted)
         };
         assert_eq!(key, AsyncResolveLockBatchKey::from_context(&ctx));
         assert_eq!(txn_count, 1);
+        assert_eq!(inserted, 1);
         assert_eq!(batch_first_seen, first_seen1);
         assert_eq!(queue.pending_batch_count(), 1);
         assert!(queue.has_pending_batch(&ctx));
@@ -1210,15 +1306,16 @@ mod tests {
         // existing batch.
         let first_seen2 = first_seen1 + Duration::from_secs(10);
         set_queue_now(&mut queue, first_seen2);
-        let (merged_key, merged_txn_count, merged_first_seen) = {
-            let (merged_key, batch) = queue
+        let (merged_key, merged_txn_count, merged_first_seen, inserted) = {
+            let (merged_key, batch, inserted) = queue
                 .insert_for_batch(&ctx, txn_status(&[(10, 20), (11, 0)]))
-                .unwrap()
                 .unwrap();
-            (merged_key, batch.txn_count(), batch.first_seen)
+            let batch = batch.unwrap();
+            (merged_key, batch.txn_count(), batch.first_seen, inserted)
         };
         assert_eq!(merged_key, key);
         assert_eq!(merged_txn_count, 2);
+        assert_eq!(inserted, 1);
         assert_eq!(merged_first_seen, first_seen1);
         assert_eq!(queue.pending_batch_count(), 1);
         assert!(queue.has_pending_batch(&ctx));
@@ -1226,12 +1323,16 @@ mod tests {
         assert_eq!(queue.region_queue.len(), 1);
 
         // case: inserting only duplicate txn status does not create new pending work.
-        assert!(
-            queue
+        let (dedup_key, dedup_txn_count, inserted) = {
+            let (dedup_key, batch, inserted) = queue
                 .insert_for_batch(&ctx, txn_status(&[(10, 20)]))
-                .unwrap()
-                .is_none()
-        );
+                .unwrap();
+            let batch = batch.unwrap();
+            (dedup_key, batch.txn_count(), inserted)
+        };
+        assert_eq!(dedup_key, key);
+        assert_eq!(dedup_txn_count, 2);
+        assert_eq!(inserted, 0);
         assert_eq!(queue.pending_batch_count(), 1);
         assert!(queue.has_pending_batch(&ctx));
         assert_eq!(queue.pending_txn_count(), 2);
@@ -1240,12 +1341,17 @@ mod tests {
         // case: inserting a different region creates a separate pending batch.
         let other_region_ctx = new_test_req_ctx(2003);
         assert!(!queue.has_pending_batch(&other_region_ctx));
-        let (other_region_key, other_region_txn_count, other_region_first_seen) = {
-            let (other_region_key, batch) = queue
+        let (other_region_key, other_region_txn_count, other_region_first_seen, inserted) = {
+            let (other_region_key, batch, inserted) = queue
                 .insert_for_batch(&other_region_ctx, txn_status(&[(20, 40)]))
-                .unwrap()
                 .unwrap();
-            (other_region_key, batch.txn_count(), batch.first_seen)
+            let batch = batch.unwrap();
+            (
+                other_region_key,
+                batch.txn_count(),
+                batch.first_seen,
+                inserted,
+            )
         };
         assert_eq!(
             other_region_key,
@@ -1253,6 +1359,7 @@ mod tests {
         );
         assert_ne!(other_region_key, key);
         assert_eq!(other_region_txn_count, 1);
+        assert_eq!(inserted, 1);
         assert_eq!(other_region_first_seen, first_seen2);
         assert_eq!(queue.pending_batch_count(), 2);
         assert!(queue.has_pending_batch(&ctx));
@@ -1273,16 +1380,17 @@ mod tests {
             peer: SingularPtrField::some(peer(1001, 3003)),
             ..Default::default()
         };
-        let (newer_epoch_key, newer_epoch_txn_count) = {
-            let (newer_epoch_key, batch) = queue
+        let (newer_epoch_key, newer_epoch_txn_count, inserted) = {
+            let (newer_epoch_key, batch, inserted) = queue
                 .insert_for_batch(&newer_epoch_ctx, txn_status(&[(12, 30)]))
-                .unwrap()
                 .unwrap();
+            let batch = batch.unwrap();
             assert_epoch(batch.ctx.get_region_epoch(), 3, 4);
-            (newer_epoch_key, batch.txn_count())
+            (newer_epoch_key, batch.txn_count(), inserted)
         };
         assert_eq!(newer_epoch_key, key);
         assert_eq!(newer_epoch_txn_count, 3);
+        assert_eq!(inserted, 1);
         assert_eq!(queue.pending_batch_count(), 2);
         assert!(queue.has_pending_batch(&newer_epoch_ctx));
         assert_eq!(queue.pending_txn_count(), 4);
@@ -1299,20 +1407,44 @@ mod tests {
             peer: SingularPtrField::some(peer(1001, 3003)),
             ..Default::default()
         };
-        let (older_epoch_key, older_epoch_txn_count) = {
-            let (older_epoch_key, batch) = queue
+        let (older_epoch_key, older_epoch_txn_count, inserted) = {
+            let (older_epoch_key, batch, inserted) = queue
                 .insert_for_batch(&older_epoch_ctx, txn_status(&[(13, 0)]))
-                .unwrap()
                 .unwrap();
+            let batch = batch.unwrap();
             assert_epoch(batch.ctx.get_region_epoch(), 3, 4);
-            (older_epoch_key, batch.txn_count())
+            (older_epoch_key, batch.txn_count(), inserted)
         };
         assert_eq!(older_epoch_key, key);
         assert_eq!(older_epoch_txn_count, 4);
+        assert_eq!(inserted, 1);
         assert_eq!(queue.pending_batch_count(), 2);
         assert!(queue.has_pending_batch(&older_epoch_ctx));
         assert_eq!(queue.pending_txn_count(), 5);
         assert_eq!(queue.region_queue.len(), 2);
+    }
+
+    #[test]
+    fn test_queue_insert_for_batch_dedups_inflight_without_pending_batch() {
+        let ctx = new_test_req_ctx(2002);
+        let first_seen = Instant::now();
+        let mut queue = AsyncResolveLockQueue::new();
+        let inflight_batch = AsyncResolveLockBatch::new(&ctx, txn_status(&[(10, 20)]), first_seen);
+        let inflight_token = queue.mark_inflight(&inflight_batch);
+
+        // case: an incoming txn status already covered by inflight work does not
+        // create a pending batch, so there is no batch reference to return.
+        let (key, batch, inserted) = queue
+            .insert_for_batch(&ctx, txn_status(&[(10, 20)]))
+            .unwrap();
+        assert_eq!(key, inflight_token.key);
+        assert!(batch.is_none());
+        assert_eq!(inserted, 0);
+        assert_eq!(queue.pending_batch_count(), 0);
+        assert!(!queue.has_pending_batch(&ctx));
+        assert_eq!(queue.pending_txn_count(), 0);
+        assert!(queue.region_queue.is_empty());
+        assert_eq!(queue.inflight_task_count(), 1);
     }
 
     #[test]
@@ -1327,11 +1459,9 @@ mod tests {
         let key = queue
             .insert_for_batch(&ctx, txn_status(&[(10, 20), (11, 0)]))
             .unwrap()
-            .unwrap()
             .0;
         let other_region_key = queue
             .insert_for_batch(&other_region_ctx, txn_status(&[(20, 40)]))
-            .unwrap()
             .unwrap()
             .0;
         assert_eq!(queue.pending_batch_count(), 2);
@@ -1394,7 +1524,6 @@ mod tests {
         set_queue_now(&mut queue, base);
         let key = queue
             .insert_for_batch(&ctx, txn_status(&[(10, 20), (11, 0)]))
-            .unwrap()
             .unwrap()
             .0;
         let inflight_batch = AsyncResolveLockBatch::new(&ctx, txn_status(&[(12, 22)]), base);
@@ -1547,23 +1676,19 @@ mod tests {
         let max_wait_key = queue
             .insert_for_batch(&max_wait_ctx, txn_status(&[(30, 60)]))
             .unwrap()
-            .unwrap()
             .0;
         set_queue_now(&mut queue, min_ready_seen);
         let ready_key = queue
             .insert_for_batch(&ready_ctx, txn_status(&[(10, 20), (11, 0)]))
             .unwrap()
-            .unwrap()
             .0;
         let blocked_key = queue
             .insert_for_batch(&blocked_ctx, txn_status(&[(20, 40)]))
-            .unwrap()
             .unwrap()
             .0;
         set_queue_now(&mut queue, not_ready_seen);
         let not_ready_key = queue
             .insert_for_batch(&not_ready_ctx, txn_status(&[(40, 80)]))
-            .unwrap()
             .unwrap()
             .0;
         assert_eq!(queue.pending_batch_count(), 4);
@@ -1678,17 +1803,14 @@ mod tests {
         let blocked_key = queue
             .insert_for_batch(&blocked_ctx, txn_status(&[(10, 20)]))
             .unwrap()
-            .unwrap()
             .0;
         let ready_key = queue
             .insert_for_batch(&ready_ctx, txn_status(&[(11, 21)]))
-            .unwrap()
             .unwrap()
             .0;
         set_queue_now(&mut queue, not_ready_seen);
         let not_ready_key = queue
             .insert_for_batch(&not_ready_ctx, txn_status(&[(12, 22)]))
-            .unwrap()
             .unwrap()
             .0;
 
@@ -1727,7 +1849,6 @@ mod tests {
         set_queue_now(&mut queue, base);
         let blocked_key = queue
             .insert_for_batch(&blocked_ctx, txn_status(&[(10, 20)]))
-            .unwrap()
             .unwrap()
             .0;
         let inflight_batch =
@@ -2070,7 +2191,6 @@ mod tests {
             .queue
             .insert_for_batch(&ctx, txn_status(&[(10, 20), (11, 0)]))
             .unwrap()
-            .unwrap()
             .0;
         assert_eq!(worker.queue.pending_batch_count(), 1);
         assert!(worker.queue.has_pending_batch(&ctx));
@@ -2109,7 +2229,6 @@ mod tests {
         let pending_key = worker
             .queue
             .insert_for_batch(&ctx, txn_status(&[(10, 20), (11, 0)]))
-            .unwrap()
             .unwrap()
             .0;
         assert_eq!(worker.queue.pending_batch_count(), 1);

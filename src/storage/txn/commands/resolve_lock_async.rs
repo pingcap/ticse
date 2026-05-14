@@ -26,7 +26,7 @@ command! {
 
 impl CommandExt for ResolveLockAsync {
     ctx!();
-    tag!(resolve_lock);
+    tag!(resolve_lock_async);
     request_type!(KvResolveLock);
     property!(readonly);
     property!(is_sys_cmd);
