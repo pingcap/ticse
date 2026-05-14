@@ -15,7 +15,7 @@ use std::{
 use api_version::ApiV2;
 use bytes::Bytes;
 use cdc::{CdcEvent, Conn, ConnId, metrics::*};
-use collections::{HashMap, HashMapEntry, HashMapExt, HashSet};
+use collections::{HashMap, HashMapExt, HashSet};
 use grpcio::{ChannelBuilder, EnvBuilder, ServerBuilder};
 use grpcio_health::{HealthService, ServingStatus, create_health};
 use hyper::StatusCode;
@@ -73,9 +73,9 @@ use crate::{
     kube::{KeyspaceKubeService, KubeApi},
     metrics::*,
     provisioned::KeyspaceProvisionedService,
-    safepoint::{KeyspaceChangefeeds, ServiceSafepointManager},
+    safepoint::{KeyspaceChangefeeds, ServiceSafepointManager, list_changefeeds_from_ticdc},
     scheduler::get_cdc_status,
-    ticdc_util::TiCdcError,
+    ticdc_util::{ReplicationTaskItem, TiCdcError},
     util::{
         DISPATCH_CDC_TIMEOUT, ResolvedTsStats, build_request_range_for_keyspace,
         keyspace_prefix_len, post_to_ticdc, trim_keyspace_prefix_for_encoded_range,
@@ -616,6 +616,11 @@ impl ReplicationWorker {
             } => {
                 self.handle_new_task(keyspace_id, changefeed_id, start_ts, body, cb);
             }
+            CdcMsg::SyncSafepointKeyspace { keyspace_id } => {
+                if let Some(sp_mgr) = self.safepoint_mgr.as_ref() {
+                    sp_mgr.sync_keyspace(keyspace_id);
+                }
+            }
             CdcMsg::OpenConn(conn) => self.handle_open_conn(conn),
             CdcMsg::Register { request, conn_id } => {
                 tikv_util::set_current_region(request.region_id);
@@ -780,35 +785,14 @@ impl ReplicationWorker {
         for region_id in keyspace_region_ids {
             Self::report_region_to_rep_pd_by_id(&raft, &pd_client, region_id);
         }
-        let states = ks.get_states_mut();
-        let req_body = match states.feeds.entry(changefeed_id.clone()) {
-            Entry::Vacant(e) => {
-                // TODO: verify the request parameter.
-                e.insert(body_string);
-                self.safepoint_mgr
-                    .as_ref()
-                    .unwrap()
-                    .add_changefeed(keyspace_id, changefeed_id);
-                self.merged_engine
-                    .set_keyspace_states(keyspace_id, states.marshal())
-                    .unwrap();
-                body
-            }
-            Entry::Occupied(e) => {
-                // Consider as a retry request.
-                // Use the saved body, to ensure that the request between replication worker &
-                // TiCDC are the same.
-                // TODO: verify the request parameter not changed.
-                Bytes::copy_from_slice(e.get().as_bytes())
-            }
-        };
 
         // Still dispatch to TiCDC, as the previous request will failed.
         // TODO: Remove the changefeed in replication worker on error ?
         let sec_mgr = self.ctx.pd.get_security_mgr();
         let client = sec_mgr.http_client(hyper::Client::builder()).unwrap();
-        let cdc_addr = states.cdc_addr.clone();
+        let cdc_addr = ks.get_states().cdc_addr.clone();
         self.cdc_addrs.insert(keyspace_id, cdc_addr.clone());
+        let tx = self.tx.clone();
         tokio::spawn(async move {
             fn is_err_retryable(err: &TiCdcError) -> bool {
                 matches!(err, TiCdcError::ServerIsNotReady(_))
@@ -816,8 +800,8 @@ impl ReplicationWorker {
             let new_cdc_task_uri = sec_mgr
                 .build_uri(format!("{}/api/v2/changefeeds", &cdc_addr))
                 .unwrap();
-            let res =
-                post_to_ticdc(&tag, &client, &new_cdc_task_uri, req_body, is_err_retryable).await;
+            let res = post_to_ticdc(&tag, &client, &new_cdc_task_uri, body, is_err_retryable).await;
+            let _ = tx.send(CdcMsg::SyncSafepointKeyspace { keyspace_id });
             cb(res);
         });
     }
@@ -2293,31 +2277,59 @@ impl ReplicationWorker {
         cb: Box<dyn FnOnce(Result<()>) + Send>,
     ) {
         info!("remove_keyspace"; "keyspace" => keyspace_id);
-        let ks = match self.keyspaces.entry(keyspace_id) {
-            HashMapEntry::Vacant(_) => {
-                // Accept duplicated remove_keyspace request.
-                info!("remove_keyspace: keyspace not found"; "keyspace" => keyspace_id);
-                cb(Ok(()));
-                return;
-            }
-            HashMapEntry::Occupied(e) => {
-                let svc = &e.get().service;
-                if !svc.get_states().feeds.is_empty() {
-                    let feed_keys: Vec<String> = svc.get_states().feeds.keys().cloned().collect();
-                    warn!(
-                        "remove_keyspace: changefeeds not empty";
-                        "keyspace" => keyspace_id,
-                        "feeds" => ?feed_keys
-                    );
-
-                    if !force {
-                        cb(Err(Error::OtherError("changefeeds not empty".into())));
-                        return;
-                    }
-                }
-                e.remove()
-            }
+        let Some(ks) = self.keyspaces.get(&keyspace_id) else {
+            info!("remove_keyspace: keyspace not found"; "keyspace" => keyspace_id);
+            cb(Ok(()));
+            return;
         };
+
+        let cdc_addr = ks.get_states().cdc_addr.clone();
+        let list_res = self.runtime.block_on(list_changefeeds_from_ticdc(
+            self.ctx.pd.as_ref(),
+            keyspace_id,
+            &cdc_addr,
+            self.http_client.as_ref(),
+            self.config.safepoint.sync_ticdc_timeout.0,
+            "remove_keyspace_changefeed_check",
+        ));
+
+        match list_res {
+            Ok(changefeeds) if !changefeeds.items.is_empty() => {
+                let summary = Self::format_changefeed_summary(&changefeeds.items);
+                warn!("remove_keyspace: TiCDC changefeeds not empty";
+                    "keyspace" => keyspace_id,
+                    "changefeeds" => summary.as_str(),
+                    "force" => force);
+                if !force {
+                    cb(Err(Error::OtherError(
+                        format!("changefeeds not empty in TiCDC: {summary}").into(),
+                    )));
+                    return;
+                }
+            }
+            Ok(_) => {}
+            Err(err) => {
+                warn!("remove_keyspace: TiCDC changefeed check failed: {:?}", err;
+                    "keyspace" => keyspace_id,
+                    "force" => force);
+                if !force {
+                    cb(Err(Error::OtherError(
+                        format!("failed to query TiCDC changefeeds: {err}").into(),
+                    )));
+                    return;
+                }
+            }
+        }
+
+        let destroy_res = {
+            let ks = self.keyspaces.get_mut(&keyspace_id).unwrap();
+            self.runtime.block_on(ks.destroy())
+        };
+        if let Err(err) = destroy_res {
+            cb(Err(err));
+            return;
+        }
+
         if let lazy_load::ShardLoadState::Lazy(state) = &self.shard_load_state {
             state.enabled_keyspaces.remove(&keyspace_id);
         }
@@ -2325,29 +2337,23 @@ impl ReplicationWorker {
             sp_mgr.remove_keyspace(keyspace_id);
         }
         self.cdc_addrs.remove(&keyspace_id);
+        let _ = self.keyspaces.remove(&keyspace_id).unwrap();
         let keyspace_regions = self.merged_engine.get_keyspace_regions(keyspace_id);
         keyspace_regions.iter().for_each(|&region_id| {
             self.remove_region(region_id);
         });
         self.merged_engine.remove_keyspace(keyspace_id);
-        self.runtime.spawn(async move {
-            let res = ks.destroy().await;
-            cb(res);
-        });
+        cb(Ok(()));
     }
 
     fn handle_remove_task(&mut self, keyspace_id: u32, changefeed_id: String) -> Result<()> {
         info!("remove_task"; "keyspace" => keyspace_id, "changefeed" => &changefeed_id);
-        let Some(ks) = self.keyspaces.get_mut(&keyspace_id) else {
+        let Some(_ks) = self.keyspaces.get(&keyspace_id) else {
             return Err(Error::OtherError("keyspace service not found".into()));
         };
-        if ks.get_states_mut().feeds.remove(&changefeed_id).is_some() {
-            if let Some(sp_mgr) = self.safepoint_mgr.as_ref() {
-                sp_mgr.remove_changefeed(keyspace_id, changefeed_id);
-            }
-            self.merged_engine
-                .set_keyspace_states(keyspace_id, ks.get_states().marshal())?
-        };
+        if let Some(sp_mgr) = self.safepoint_mgr.as_ref() {
+            sp_mgr.sync_keyspace(keyspace_id);
+        }
         Ok(())
     }
 
@@ -2577,6 +2583,21 @@ impl ReplicationWorker {
 // Misc helper functions.
 // TODO: move to individual file.
 impl ReplicationWorker {
+    fn format_changefeed_summary(changefeeds: &[ReplicationTaskItem]) -> String {
+        const MAX_FEEDS: usize = 5;
+
+        let mut summary = changefeeds
+            .iter()
+            .take(MAX_FEEDS)
+            .map(|feed| format!("{}({})", feed.id, feed.state))
+            .collect::<Vec<_>>()
+            .join(", ");
+        if changefeeds.len() > MAX_FEEDS {
+            summary.push_str(&format!(", ... +{} more", changefeeds.len() - MAX_FEEDS));
+        }
+        summary
+    }
+
     fn mut_blocked_request_info(
         &mut self,
         region_id: u64,
@@ -2948,24 +2969,17 @@ impl ops::DerefMut for Keyspace {
 }
 
 impl Keyspace {
-    async fn destroy(self) -> Result<()> {
-        let Self {
-            mut service,
-            report_loop,
-        } = self;
-        let stop_report_loop = async {
-            if let Some(report_loop) = report_loop {
-                report_loop.abort();
-                if let Err(e) = report_loop.await
-                    && e.is_panic()
-                {
-                    warn!("report loop panic: {:?}", e);
-                    debug_assert!(false);
-                }
+    async fn destroy(&mut self) -> Result<()> {
+        if let Some(report_loop) = self.report_loop.take() {
+            report_loop.abort();
+            if let Err(e) = report_loop.await
+                && e.is_panic()
+            {
+                warn!("report loop panic: {:?}", e);
+                debug_assert!(false);
             }
-        };
-        let (res_svc, _) = tokio::join!(service.destroy(), stop_report_loop);
-        res_svc
+        }
+        self.service.destroy().await
     }
 }
 

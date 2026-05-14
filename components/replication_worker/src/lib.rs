@@ -25,7 +25,6 @@ pub use apply_observer::{CdcApplyObserver, RegionEvents};
 use async_trait::async_trait;
 use bytes::Bytes;
 use cdc::{Conn, ConnId};
-use collections::HashMap;
 pub use error::{Error, Result};
 use futures::{SinkExt, TryFutureExt, TryStreamExt, future};
 use grpcio::{DuplexSink, RequestStream, RpcContext, RpcStatus, RpcStatusCode, UnarySink};
@@ -205,7 +204,6 @@ impl Default for SafepointConfig {
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct KeyspaceStates {
-    pub(crate) feeds: HashMap<String, String>,
     pub(crate) pd_url: String,
     pub(crate) cdc_addr: String,
 
@@ -291,6 +289,9 @@ pub enum CdcMsg {
         body: Bytes,
         cb: Box<dyn FnOnce(Result<(StatusCode, Bytes)>) + Send>,
     },
+    SyncSafepointKeyspace {
+        keyspace_id: u32,
+    },
     OpenConn(cdc::Conn),
     Register {
         request: ChangeDataRequest,
@@ -360,6 +361,30 @@ pub enum CdcMsg {
         cb: Box<dyn FnOnce(Result<Vec<u64>>) + Send>,
     },
     Stop,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::KeyspaceStates;
+
+    #[test]
+    fn test_keyspace_states_deserialize_ignores_legacy_feeds() {
+        let states: KeyspaceStates = serde_json::from_str(
+            r#"{
+                "feeds": {"cf-1": "{\"changefeed_id\":\"cf-1\"}"},
+                "pd_url": "http://127.0.0.1:2379",
+                "cdc_addr": "127.0.0.1:8300",
+                "pd_sts_name": "pd-0",
+                "cdc_sts_name": "cdc-0"
+            }"#,
+        )
+        .unwrap();
+
+        assert_eq!(states.pd_url, "http://127.0.0.1:2379");
+        assert_eq!(states.cdc_addr, "127.0.0.1:8300");
+        assert_eq!(states.pd_sts_name, "pd-0");
+        assert_eq!(states.cdc_sts_name, "cdc-0");
+    }
 }
 
 /// Explicit target selector for replication-worker unsafe recover clear.

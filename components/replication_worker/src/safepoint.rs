@@ -59,6 +59,12 @@ impl ServiceSafepointManager {
 
         let worker = Worker::new("ServiceSafepointWorker");
         let scheduler = worker.start_with_timer("ServiceSafepointRunner", runner);
+        if let Err(err) = scheduler.schedule(ServiceSafepointTask::SyncAllKeyspaces) {
+            warn!(
+                "ServiceSafepointManager: initial sync schedule failed: {:?}",
+                err
+            );
+        }
         Ok(Self {
             config,
             merged_store_id,
@@ -140,6 +146,14 @@ impl ServiceSafepointManager {
         if let Err(err) = self.scheduler.schedule(task) {
             warn!("ServiceSafepointManager: add_keyspace schedule failed: {:?}", err;
                 "keyspace" => keyspace_id);
+            return;
+        }
+        if let Err(err) = self
+            .scheduler
+            .schedule(ServiceSafepointTask::SyncKeyspace { keyspace_id })
+        {
+            warn!("ServiceSafepointManager: add_keyspace sync schedule failed: {:?}", err;
+                "keyspace" => keyspace_id);
         }
     }
 
@@ -151,24 +165,10 @@ impl ServiceSafepointManager {
         }
     }
 
-    pub(crate) fn add_changefeed(&self, keyspace_id: u32, feed_id: String) {
-        let task = ServiceSafepointTask::AddChangefeed {
-            keyspace_id,
-            feed_id,
-        };
+    pub(crate) fn sync_keyspace(&self, keyspace_id: u32) {
+        let task = ServiceSafepointTask::SyncKeyspace { keyspace_id };
         if let Err(err) = self.scheduler.schedule(task) {
-            warn!("ServiceSafepointManager: add_changefeed schedule failed: {:?}", err;
-                "keyspace" => keyspace_id);
-        }
-    }
-
-    pub(crate) fn remove_changefeed(&self, keyspace_id: u32, feed_id: String) {
-        let task = ServiceSafepointTask::RemoveChangefeed {
-            keyspace_id,
-            feed_id,
-        };
-        if let Err(err) = self.scheduler.schedule(task) {
-            warn!("ServiceSafepointManager: remove_changefeed schedule failed: {:?}", err;
+            warn!("ServiceSafepointManager: sync_keyspace schedule failed: {:?}", err;
                 "keyspace" => keyspace_id);
         }
     }
@@ -177,22 +177,6 @@ impl ServiceSafepointManager {
         format!(
             "rep-worker-{}-creating-{}",
             self.merged_store_id, changefeed_id
-        )
-    }
-}
-
-#[derive(Debug, Clone)]
-enum ChangefeedSyncState {
-    NotSynced,
-    Synced,
-    Expired,
-}
-
-impl ChangefeedSyncState {
-    fn need_sync(&self) -> bool {
-        matches!(
-            self,
-            ChangefeedSyncState::NotSynced | ChangefeedSyncState::Synced
         )
     }
 }
@@ -208,11 +192,6 @@ struct KeyspaceContext {
 
 pub(crate) struct KeyspaceChangefeeds {
     ctx: KeyspaceContext,
-
-    /// Used for tracking keyspaces & changefeeds. Consider changefeeds from
-    /// TiCDC as source of truth, but use `feeds` to reduce unnecessary
-    /// requests.
-    feeds: HashMap<String /* changefeed_id */, ChangefeedSyncState>,
 }
 
 impl fmt::Debug for KeyspaceChangefeeds {
@@ -220,7 +199,6 @@ impl fmt::Debug for KeyspaceChangefeeds {
         f.debug_struct("KeyspaceChangefeeds")
             .field("keyspace_id", &self.ctx.keyspace_id)
             .field("cdc_addr", &self.ctx.cdc_addr)
-            .field("feeds", &self.feeds)
             .finish()
     }
 }
@@ -238,37 +216,87 @@ impl KeyspaceChangefeeds {
                 rep_pd_cli,
                 last_rep_gc_safepoint: None,
             },
-            feeds: states
-                .feeds
-                .keys()
-                .map(|feed_id| (feed_id.clone(), ChangefeedSyncState::NotSynced))
-                .collect(),
+        }
+    }
+}
+
+struct ChangefeedGcView {
+    synced_feeds: Vec<ReplicationTaskItem>,
+    expired_feeds: Vec<ReplicationTaskItem>,
+    has_zero_checkpoint: bool,
+}
+
+impl ChangefeedGcView {
+    fn new(feeds: Vec<ReplicationTaskItem>, now: TimeStamp, gc_ttl: Duration) -> Self {
+        let mut synced_feeds = Vec::new();
+        let mut expired_feeds = Vec::new();
+        let mut has_zero_checkpoint = false;
+
+        for feed in feeds {
+            if feed.state == "finished" {
+                continue;
+            }
+            if feed.checkpoint_tso == 0 {
+                has_zero_checkpoint = true;
+                continue;
+            }
+            if now.duration_since(TimeStamp::new(feed.checkpoint_tso)) <= gc_ttl {
+                synced_feeds.push(feed);
+            } else {
+                expired_feeds.push(feed);
+            }
+        }
+
+        Self {
+            synced_feeds,
+            expired_feeds,
+            has_zero_checkpoint,
         }
     }
 
-    fn need_sync(&self) -> bool {
-        self.feeds.values().any(|state| state.need_sync())
+    fn min_synced_checkpoint_ts(&self) -> Option<u64> {
+        self.synced_feeds
+            .iter()
+            .map(|feed| feed.checkpoint_tso)
+            .min()
     }
 
-    fn set_feed_state(&mut self, feed_id: &str, new_state: ChangefeedSyncState) {
-        let previous = self.feeds.insert(feed_id.to_string(), new_state.clone());
-        if previous.is_none() {
-            warn!("ServiceSafepointManager: set_feed_state: changefeed not found";
-                "feed" => feed_id, "new_state" => ?new_state, "keyspace" => self.ctx.keyspace_id);
-            debug_assert!(false);
-        };
+    fn max_expired_checkpoint_ts(&self) -> Option<u64> {
+        self.expired_feeds
+            .iter()
+            .map(|feed| feed.checkpoint_tso)
+            .max()
     }
+}
 
-    fn add_feed(&mut self, feed_id: String) {
-        let previous = self.feeds.insert(feed_id, ChangefeedSyncState::NotSynced);
-        debug_assert!(previous.is_none());
-    }
-
-    fn remove_feed(&mut self, feed_id: &str) -> bool {
-        let previous = self.feeds.remove(feed_id);
-        debug_assert!(previous.is_some());
-        previous.is_some()
-    }
+pub(crate) async fn list_changefeeds_from_ticdc(
+    pd: &dyn PdClient,
+    keyspace_id: u32,
+    cdc_addr: &str,
+    http_client: &HttpClient,
+    timeout: Duration,
+    tag: &str,
+) -> Result<ReplicationTaskList> {
+    let sec_mgr = pd.get_security_mgr();
+    let uri = box_try!(sec_mgr.build_uri(format!("{}/api/v2/changefeeds?state=all", cdc_addr)));
+    let resp = read_from_ticdc(
+        tag,
+        http_client,
+        uri,
+        timeout,
+        Duration::from_millis(200),
+        |_| false,
+    )
+    .await?;
+    let changefeed_list =
+        serde_json::from_slice::<ReplicationTaskList>(&resp).map_err(|e| -> Error {
+            let err_msg = format!("failed to parse changefeeds response: {:?}", e);
+            debug_assert!(false, "{}", err_msg);
+            box_err!("{}", err_msg)
+        })?;
+    info!("ServiceSafepointManager: changefeed list: {:?}", changefeed_list; "keyspace" => keyspace_id);
+    debug_assert_eq!(changefeed_list.items.len(), changefeed_list.total);
+    Ok(changefeed_list)
 }
 
 struct ServiceSafepointRunner {
@@ -288,36 +316,12 @@ impl ServiceSafepointRunner {
         self.keyspaces.get_mut(&keyspace_id)
     }
 
-    fn add_changefeed(&mut self, keyspace_id: u32, feed_id: String) {
-        let Some(ks) = self.mut_keyspace(keyspace_id) else {
-            return;
-        };
-        ks.add_feed(feed_id);
-    }
-
-    fn remove_changefeed(&mut self, keyspace_id: u32, feed_id: &str) {
-        let Some(ks) = self.mut_keyspace(keyspace_id) else {
-            return;
-        };
-        let existed = ks.remove_feed(feed_id);
-        if existed && !ks.need_sync() {
-            self.remove_keyspace_safepoint(keyspace_id);
-        }
-    }
-
     fn remove_keyspace(&mut self, keyspace_id: u32) {
-        let Some(ks) = self.keyspaces.remove(&keyspace_id) else {
+        let Some(_ks) = self.keyspaces.remove(&keyspace_id) else {
             debug_assert!(false);
             return;
         };
-        if ks.need_sync() {
-            // Happens only when the changefeeds are not consistent with replication worker.
-            // Remove the safepoint anyway for safety.
-            warn!("ServiceSafepointManager: remove_keyspace: still has active changefeeds";
-                "keyspace" => keyspace_id);
-            debug_assert!(false, "feeds: {:?}", ks.feeds);
-            self.remove_keyspace_safepoint(keyspace_id);
-        }
+        self.remove_keyspace_safepoint(keyspace_id);
     }
 
     fn remove_keyspace_safepoint(&self, keyspace_id: u32) {
@@ -428,6 +432,24 @@ impl ServiceSafepointRunner {
         }
     }
 
+    fn sync_keyspace_ticdc(&mut self, keyspace_id: u32) {
+        let runtime = self.runtime.clone();
+        match runtime.block_on(self.sync_one_keyspace_from_ticdc(keyspace_id)) {
+            Ok(()) => {
+                debug!("ServiceSafepointManager: sync keyspace ticdc ok"; "keyspace" => keyspace_id);
+                REP_SAFEPOINT_EVENTS_COUNTER
+                    .with_label_values(&["ok", &keyspace_id.to_string(), "sync_keyspace_ticdc"])
+                    .inc();
+            }
+            Err(err) => {
+                warn!("ServiceSafepointManager: sync keyspace ticdc failed: {:?}", err; "keyspace" => keyspace_id);
+                REP_SAFEPOINT_EVENTS_COUNTER
+                    .with_label_values(&["error", &keyspace_id.to_string(), "sync_keyspace_ticdc"])
+                    .inc();
+            }
+        }
+    }
+
     async fn sync_all_changefeeds_from_ticdc(&mut self) -> Result<()> {
         let pd = self.pd.clone();
         let http_client = self.http_client.clone();
@@ -436,7 +458,6 @@ impl ServiceSafepointRunner {
         let timeout = self.config.sync_ticdc_timeout.0;
 
         let mut join_set = tokio::task::JoinSet::new();
-        // TODO: filter keyspaces by `ks.need_sync()`.
         let ks_ctxs = self.keyspaces.values().map(|ks| ks.ctx.clone());
         for ks_ctx in ks_ctxs {
             let keyspace_id = ks_ctx.keyspace_id;
@@ -461,26 +482,11 @@ impl ServiceSafepointRunner {
         while let Some(res) = join_set.join_next().await {
             let (keyspace_id, sync_res) = box_try_join!(res);
             match sync_res {
-                Ok((updated_ctx, synced_feeds, expired_feeds)) => {
+                Ok(updated_ctx) => {
                     let Some(ks) = self.mut_keyspace(keyspace_id) else {
                         continue;
                     };
                     ks.ctx.last_rep_gc_safepoint = updated_ctx.last_rep_gc_safepoint;
-                    let maybe_all_expired = synced_feeds.is_empty() && !expired_feeds.is_empty();
-                    for feed in synced_feeds {
-                        ks.set_feed_state(&feed.id, ChangefeedSyncState::Synced);
-                    }
-                    for feed in expired_feeds {
-                        ks.set_feed_state(&feed.id, ChangefeedSyncState::Expired);
-                    }
-                    if maybe_all_expired && !ks.need_sync() {
-                        Self::remove_keyspace_safepoint_async(
-                            pd.as_ref(),
-                            keyspace_id,
-                            gc_service_id.clone(),
-                        )
-                        .await;
-                    }
                 }
                 Err(err) => {
                     warn!("ServiceSafepointManager: sync_changefeeds_from_ticdc failed: {:?}", err; "keyspace" => keyspace_id);
@@ -490,35 +496,6 @@ impl ServiceSafepointRunner {
         Ok(())
     }
 
-    async fn get_changefeeds_from_ticdc(
-        pd: &dyn PdClient,
-        keyspace_id: u32,
-        cdc_addr: &str,
-        http_client: &HttpClient,
-        timeout: Duration,
-    ) -> Result<ReplicationTaskList> {
-        let sec_mgr = pd.get_security_mgr();
-        let uri = box_try!(sec_mgr.build_uri(format!("{}/api/v2/changefeeds", cdc_addr)));
-        let resp = read_from_ticdc(
-            "get_changefeeds_from_ticdc",
-            http_client,
-            uri,
-            timeout,
-            Duration::from_millis(200),
-            |_| false,
-        )
-        .await?;
-        let changefeed_list =
-            serde_json::from_slice::<ReplicationTaskList>(&resp).map_err(|e| -> Error {
-                let err_msg = format!("failed to parse changefeeds response: {:?}", e);
-                debug_assert!(false, "{}", err_msg);
-                box_err!("{}", err_msg)
-            })?;
-        info!("ServiceSafepointManager: changefeed list: {:?}", changefeed_list; "keyspace" => keyspace_id);
-        debug_assert_eq!(changefeed_list.items.len(), changefeed_list.total);
-        Ok(changefeed_list)
-    }
-
     async fn sync_changefeeds_from_ticdc(
         pd: &dyn PdClient,
         mut ctx: KeyspaceContext,
@@ -526,57 +503,59 @@ impl ServiceSafepointRunner {
         gc_ttl: Duration,
         http_client: &HttpClient,
         timeout: Duration,
-    ) -> Result<(
-        KeyspaceContext,
-        Vec<ReplicationTaskItem>, // synced_feeds
-        Vec<ReplicationTaskItem>, // expired_feeds
-    )> {
+    ) -> Result<KeyspaceContext> {
         let keyspace_str = ctx.keyspace_id.to_string();
-        match Self::get_changefeeds_from_ticdc(
+        match list_changefeeds_from_ticdc(
             pd,
             ctx.keyspace_id,
             &ctx.cdc_addr,
             http_client,
             timeout,
+            "get_changefeeds_from_ticdc",
         )
         .await
         {
             Ok(feeds_list) => {
                 let now = TimeStamp::now();
-                let (synced_feeds, expired_feeds): (Vec<_>, Vec<_>) = feeds_list
-                    .items
-                    .into_iter()
-                    .partition(|x| now.duration_since(TimeStamp::new(x.checkpoint_tso)) <= gc_ttl);
+                let gc_view = ChangefeedGcView::new(feeds_list.items, now, gc_ttl);
 
-                let min_checkpoint_ts_opt = synced_feeds.iter().map(|x| x.checkpoint_tso).min();
-                if let Some(min_checkpoint_ts) = min_checkpoint_ts_opt {
-                    info!("ServiceSafepointManager: sync_changefeeds";
-                        "min_checkpoint_ts" => min_checkpoint_ts, "feeds" => ?synced_feeds, "keyspace" => ctx.keyspace_id);
-                    // Update the keyspace even if safepoint not changed, to extend the TTL.
-                    Self::update_keyspace_safepoint(
-                        pd,
-                        ctx.keyspace_id,
-                        gc_service_id,
-                        min_checkpoint_ts,
-                        gc_ttl,
-                    )
-                    .await;
+                if gc_view.has_zero_checkpoint {
+                    warn!("ServiceSafepointManager: skip safepoint update due to zero checkpoint";
+                        "keyspace" => ctx.keyspace_id);
+                    REP_SAFEPOINT_EVENTS_COUNTER
+                        .with_label_values(&["warn", &keyspace_str, "zero_checkpoint_tso"])
+                        .inc();
                 }
 
-                if !expired_feeds.is_empty() {
-                    warn!("ServiceSafepointManager: expired changefeeds: {:?}", expired_feeds; "keyspace" => ctx.keyspace_id);
+                if !gc_view.has_zero_checkpoint {
+                    let min_checkpoint_ts_opt = gc_view.min_synced_checkpoint_ts();
+                    if let Some(min_checkpoint_ts) = min_checkpoint_ts_opt {
+                        info!("ServiceSafepointManager: sync_changefeeds";
+                            "min_checkpoint_ts" => min_checkpoint_ts,
+                            "feeds" => ?gc_view.synced_feeds,
+                            "keyspace" => ctx.keyspace_id);
+                        // Update the keyspace even if safepoint not changed, to extend the TTL.
+                        Self::update_keyspace_safepoint(
+                            pd,
+                            ctx.keyspace_id,
+                            gc_service_id.clone(),
+                            min_checkpoint_ts,
+                            gc_ttl,
+                        )
+                        .await;
+                    }
+                }
+
+                if !gc_view.expired_feeds.is_empty() {
+                    warn!("ServiceSafepointManager: expired changefeeds: {:?}", gc_view.expired_feeds; "keyspace" => ctx.keyspace_id);
                     REP_SAFEPOINT_EVENTS_COUNTER
                         .with_label_values(&["warn", &keyspace_str, "changefeed_expired"])
-                        .inc_by(expired_feeds.len() as u64);
+                        .inc_by(gc_view.expired_feeds.len() as u64);
 
                     // Set the rep_pd GC safepoint to make TiCDC consider the GC is blocked by
                     // expired changefeeds, then set the changefeeds failed, and cannot resume.
                     // See `isTiCDCBlockGC` in TiCDC code.
-                    let max_expired_checkpoint_ts = expired_feeds
-                        .iter()
-                        .map(|x| x.checkpoint_tso)
-                        .max()
-                        .unwrap();
+                    let max_expired_checkpoint_ts = gc_view.max_expired_checkpoint_ts().unwrap();
                     if ctx
                         .last_rep_gc_safepoint
                         .is_none_or(|sp| sp < max_expired_checkpoint_ts)
@@ -592,7 +571,12 @@ impl ServiceSafepointRunner {
                         }
                     }
                 }
-                Ok((ctx, synced_feeds, expired_feeds))
+
+                if !gc_view.has_zero_checkpoint && gc_view.synced_feeds.is_empty() {
+                    Self::remove_keyspace_safepoint_async(pd, ctx.keyspace_id, gc_service_id).await;
+                }
+
+                Ok(ctx)
             }
             Err(err) => {
                 warn!("ServiceSafepointManager: get_changefeeds_from_ticdc failed: {:?}", err; "keyspace" => ctx.keyspace_id);
@@ -602,6 +586,25 @@ impl ServiceSafepointRunner {
                 Err(err)
             }
         }
+    }
+
+    async fn sync_one_keyspace_from_ticdc(&mut self, keyspace_id: u32) -> Result<()> {
+        let Some(ks) = self.keyspaces.get(&keyspace_id) else {
+            return Ok(());
+        };
+        let updated_ctx = Self::sync_changefeeds_from_ticdc(
+            self.pd.as_ref(),
+            ks.ctx.clone(),
+            self.get_gc_service_id(),
+            self.config.gc_ttl.0,
+            &self.http_client,
+            self.config.sync_ticdc_timeout.0,
+        )
+        .await?;
+        if let Some(ks) = self.mut_keyspace(keyspace_id) {
+            ks.ctx.last_rep_gc_safepoint = updated_ctx.last_rep_gc_safepoint;
+        }
+        Ok(())
     }
 
     // TiDB use the `update_service_safe_pint` API to set the GC safepoint, with
@@ -666,13 +669,9 @@ pub(crate) enum ServiceSafepointTask {
     RemoveKeyspace {
         keyspace_id: u32,
     },
-    AddChangefeed {
+    SyncAllKeyspaces,
+    SyncKeyspace {
         keyspace_id: u32,
-        feed_id: String,
-    },
-    RemoveChangefeed {
-        keyspace_id: u32,
-        feed_id: String,
     },
 }
 
@@ -681,10 +680,8 @@ impl fmt::Display for ServiceSafepointTask {
         match self {
             ServiceSafepointTask::AddKeyspace { .. } => write!(f, "AddKeyspace"),
             ServiceSafepointTask::RemoveKeyspace { .. } => write!(f, "RemoveKeyspace"),
-            ServiceSafepointTask::AddChangefeed { .. } => write!(f, "AddChangefeed"),
-            ServiceSafepointTask::RemoveChangefeed { .. } => {
-                write!(f, "RemoveChangefeed")
-            }
+            ServiceSafepointTask::SyncAllKeyspaces => write!(f, "SyncAllKeyspaces"),
+            ServiceSafepointTask::SyncKeyspace { .. } => write!(f, "SyncKeyspace"),
         }
     }
 }
@@ -708,7 +705,6 @@ impl Runnable for ServiceSafepointRunner {
                                 rep_pd_cli,
                                 last_rep_gc_safepoint: None,
                             },
-                            feeds: HashMap::default(),
                         });
                     }
                     HashMapEntry::Occupied(mut e) => {
@@ -726,17 +722,9 @@ impl Runnable for ServiceSafepointRunner {
             ServiceSafepointTask::RemoveKeyspace { keyspace_id } => {
                 self.remove_keyspace(keyspace_id);
             }
-            ServiceSafepointTask::AddChangefeed {
-                keyspace_id,
-                feed_id,
-            } => {
-                self.add_changefeed(keyspace_id, feed_id);
-            }
-            ServiceSafepointTask::RemoveChangefeed {
-                keyspace_id,
-                feed_id,
-            } => {
-                self.remove_changefeed(keyspace_id, &feed_id);
+            ServiceSafepointTask::SyncAllKeyspaces => self.sync_ticdc(),
+            ServiceSafepointTask::SyncKeyspace { keyspace_id } => {
+                self.sync_keyspace_ticdc(keyspace_id)
             }
         }
     }
@@ -749,5 +737,73 @@ impl RunnableWithTimer for ServiceSafepointRunner {
 
     fn get_interval(&self) -> Duration {
         self.config.sync_safepoint_interval.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn feed(id: &str, state: &str, checkpoint_tso: u64) -> ReplicationTaskItem {
+        ReplicationTaskItem {
+            id: id.to_string(),
+            state: state.to_string(),
+            checkpoint_tso,
+            checkpoint_time: String::new(),
+            error: None,
+        }
+    }
+
+    #[test]
+    fn test_changefeed_gc_view_ignores_finished_and_blocks_unknown_state() {
+        let now = TimeStamp::compose(chrono::Utc::now().timestamp_millis() as u64, 0);
+        let view = ChangefeedGcView::new(
+            vec![
+                feed("finished", "finished", now.into_inner()),
+                feed("unknown", "paused-new-state", now.into_inner()),
+            ],
+            now,
+            Duration::from_secs(60),
+        );
+
+        assert_eq!(view.synced_feeds.len(), 1);
+        assert_eq!(view.synced_feeds[0].id, "unknown");
+        assert!(view.expired_feeds.is_empty());
+        assert!(!view.has_zero_checkpoint);
+    }
+
+    #[test]
+    fn test_changefeed_gc_view_zero_checkpoint_marks_sync_incomplete() {
+        let now = TimeStamp::compose(chrono::Utc::now().timestamp_millis() as u64, 0);
+        let view = ChangefeedGcView::new(
+            vec![feed("cf-1", "normal", 0)],
+            now,
+            Duration::from_secs(60),
+        );
+
+        assert!(view.synced_feeds.is_empty());
+        assert!(view.expired_feeds.is_empty());
+        assert!(view.has_zero_checkpoint);
+    }
+
+    #[test]
+    fn test_changefeed_gc_view_separates_synced_and_expired_feeds() {
+        let now_ms = chrono::Utc::now().timestamp_millis() as u64;
+        let now = TimeStamp::compose(now_ms, 0);
+        let fresh = TimeStamp::compose(now_ms.saturating_sub(500), 0).into_inner();
+        let stale = TimeStamp::compose(now_ms.saturating_sub(5_000), 0).into_inner();
+        let view = ChangefeedGcView::new(
+            vec![
+                feed("fresh", "normal", fresh),
+                feed("stale", "failed", stale),
+            ],
+            now,
+            Duration::from_secs(1),
+        );
+
+        assert_eq!(view.min_synced_checkpoint_ts(), Some(fresh));
+        assert_eq!(view.max_expired_checkpoint_ts(), Some(stale));
+        assert_eq!(view.synced_feeds.len(), 1);
+        assert_eq!(view.expired_feeds.len(), 1);
     }
 }
