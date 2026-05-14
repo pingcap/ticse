@@ -4317,6 +4317,36 @@ fn encode_response_value_supports_timestamp_and_timestamptz() {
 
 #[cfg(test)]
 #[test]
+fn age_projection_encodes_interval_value() {
+    let request = test_db9_projection_request(test_db9_func_expr(
+        "age",
+        Db9TypeKind::Db9TypeKindInterval,
+        vec![
+            test_db9_column_expr(0, Db9TypeKind::Db9TypeKindTimestamp),
+            test_db9_timestamp_const_expr(1_704_067_200_000),
+        ],
+    ));
+    validate_db9_request_expression_surface(&request).unwrap();
+
+    let encoded = project_row(
+        &request,
+        &StoredRow {
+            values: vec![StoredValue::Timestamp(1_704_153_600_000)],
+        },
+    )
+    .unwrap();
+
+    assert_eq!(encoded.get_values().len(), 1);
+    assert!(encoded.get_values()[0].has_interval_value());
+    assert_eq!(encoded.get_values()[0].get_interval_value().get_months(), 0);
+    assert_eq!(
+        encoded.get_values()[0].get_interval_value().get_millis(),
+        86_400_000
+    );
+}
+
+#[cfg(test)]
+#[test]
 fn encode_response_value_supports_user_defined_text_values() {
     let encoded = encode_response_value(
         StoredValue::Text("udt-payload".to_owned()),
