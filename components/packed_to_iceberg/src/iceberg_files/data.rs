@@ -1,5 +1,8 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
+// TODO: Remove all "initial" in the data type / function name if you cannot find a "subsequent" in
+// this module for that "initial"
+
 use std::{
     mem,
     sync::Arc,
@@ -455,11 +458,13 @@ pub(super) struct InitialDataFilePipelineRuntimeState {
     pub(super) write_tasks_in_flight: usize,
 }
 
+// TODO: remove this. Merge it with runtime event.
 pub(super) enum InitialDataFilePipelineEvent {
     DataFileWritten(PackedExportDataFileTiming),
     ScanTaskFinished,
 }
 
+// TODO: make it FnMut.
 pub(super) type InitialDataFilePipelineHook = dyn Fn(&InitialDataFilePipelineRuntimeState, InitialDataFilePipelineEvent)
     + Send
     + Sync
@@ -561,6 +566,8 @@ impl InitialDataFilePipeline {
         }
     }
 
+    // TODO: make its arg impl Hook, also make the hook a FnMut and remove the Send + Sync
+    // requirement: Only execute the hook in main loop.
     pub(super) fn with_hook(mut self, hook: Option<Arc<InitialDataFilePipelineHook>>) -> Self {
         self.hook = hook;
         self
