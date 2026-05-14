@@ -43,9 +43,7 @@ use tikv_util::{
 };
 
 use crate::{
-    archive::{
-        ObjectAddress, StoreMeta, get_archived_wal_addresses, get_archived_wals_from_addresses,
-    },
+    archive::{StoreMeta, get_archived_wal_addresses, get_archived_wals_from_addresses},
     backup::IncrementalBackupFile,
     error::{Error, HttpRequestError, Result},
     metrics::NATIVE_BR_RFENGINE_WAL_EPOCH_OVERWRITTEN_ERROR,
@@ -992,7 +990,6 @@ pub fn collect_snapshot_meta_rlog_files(
         );
         return Ok(StoreRlog {
             store_id,
-            source_inventory: StoreRlogSourceInventory::NoSnapshotAvailable,
             ..Default::default()
         });
     }
@@ -1060,26 +1057,7 @@ pub fn collect_snapshot_meta_rlog_files(
         snap_epoch,
         snap_meta: meta_data,
         snap_rlog: rlog_data,
-        source_inventory: StoreRlogSourceInventory::SnapshotKeys {
-            store_meta_key,
-            snapshot_rlog_key: raft_file_key,
-        },
     })
-}
-
-#[derive(Default, Clone, Debug, PartialEq, Eq)]
-pub enum StoreRlogSourceInventory {
-    #[default]
-    NoSnapshotAvailable,
-    SnapshotKeys {
-        store_meta_key: String,
-        snapshot_rlog_key: String,
-    },
-    ArchiveObjects {
-        date: String,
-        snapshot_meta_address: ObjectAddress,
-        snapshot_rlog_address: ObjectAddress,
-    },
 }
 
 #[derive(Default, Clone)]
@@ -1129,7 +1107,6 @@ pub struct StoreRlog {
     pub snap_epoch: u32,
     pub snap_meta: Bytes,
     pub snap_rlog: Bytes,
-    pub source_inventory: StoreRlogSourceInventory,
 }
 
 impl fmt::Debug for StoreRlog {
@@ -1139,7 +1116,6 @@ impl fmt::Debug for StoreRlog {
             .field("snap_epoch", &self.snap_epoch)
             .field("snap_meta_len", &self.snap_meta.len())
             .field("snap_rlog_len", &self.snap_rlog.len())
-            .field("source_inventory", &self.source_inventory)
             .finish()
     }
 }
@@ -1613,28 +1589,4 @@ where
         objects.push(res);
     }
     Ok(objects)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_store_rlog_debug_includes_source_inventory() {
-        let store_rlog = StoreRlog {
-            store_id: 7,
-            snap_epoch: 11,
-            source_inventory: StoreRlogSourceInventory::ArchiveObjects {
-                date: "20260508".to_owned(),
-                snapshot_meta_address: ObjectAddress::new(1, 2, 3),
-                snapshot_rlog_address: ObjectAddress::new(4, 5, 6),
-            },
-            ..Default::default()
-        };
-
-        let debug = format!("{store_rlog:?}");
-        println!("{debug}");
-        assert!(debug.contains("source_inventory"));
-        assert!(debug.contains("ArchiveObjects"));
-    }
 }

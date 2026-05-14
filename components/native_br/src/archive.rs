@@ -22,8 +22,8 @@ use tikv_util::{config::ReadableSize, error, info, mpsc::Receiver, time::Instant
 use crate::{
     backup::{IncrementalBackupFile, backup_file_full_path, packed_backup_prefixed},
     common::{
-        INCREMENTAL_BACKUP_FOLDER_FORMAT, LocalObject, StoreRlog, StoreRlogSourceInventory,
-        StoreWalRlog, TableFile, TempLocalObject, collect_store_wal_rlog_files, create_pd_client,
+        INCREMENTAL_BACKUP_FOLDER_FORMAT, LocalObject, StoreRlog, StoreWalRlog, TableFile,
+        TempLocalObject, collect_store_wal_rlog_files, create_pd_client,
         get_all_incremental_backups,
     },
     error::{Error, Result},
@@ -1031,7 +1031,7 @@ pub fn get_not_found_files(dfs: Arc<dyn Dfs>, files: Vec<TableFile>) -> Result<V
     Ok(not_found_files)
 }
 
-#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Default, Clone, Copy, Debug)]
 pub struct ObjectAddress {
     pub package_id: u32,
     pub offset: u64,
@@ -1665,11 +1665,6 @@ impl ArchiveReader {
             snap_epoch,
             snap_meta,
             snap_rlog,
-            source_inventory: StoreRlogSourceInventory::ArchiveObjects {
-                date: date.to_string(),
-                snapshot_meta_address: store_meta.snapshot_meta_address,
-                snapshot_rlog_address: store_meta.snapshot_rlog_address,
-            },
         };
         info!("read rlog files done: {:?}", store_rlog);
         Ok(store_rlog)

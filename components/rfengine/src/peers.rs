@@ -164,17 +164,6 @@ impl RaftPeers {
             .filter(|&last_index| last_index > data.truncated_idx)
     }
 
-    pub fn get_peer_rlog_files(&self, peer_id: u64) -> Option<VecDeque<PeerFile>> {
-        self.peer_rlog_files.load().get(&peer_id).cloned()
-    }
-
-    pub fn clone_raft_logs(&self, peer_id: u64) -> Option<RaftLogs> {
-        let peers = self.peers.pin();
-        let peer_data_ref = peers.get(&peer_id)?;
-        let data = peer_data_ref.read().unwrap();
-        Some(data.raft_logs.clone())
-    }
-
     pub fn get_state(&self, peer_id: u64, key: &[u8]) -> Option<Bytes> {
         let peers = self.peers.pin();
         peers.get(&peer_id).and_then(|data| {
@@ -563,30 +552,10 @@ pub(crate) fn find_offload_index(
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        collections::{HashMap, VecDeque},
-        path::PathBuf,
-        sync::Arc,
-    };
-
-    use arc_swap::ArcSwap;
+    use std::collections::VecDeque;
 
     use super::*;
     use crate::{RaftLogOp, log_batch::RaftLogs};
-
-    #[test]
-    fn test_get_peer_rlog_files() {
-        let expected = VecDeque::from(vec![PeerFile::new(3, 21, 29, 7)]);
-        let peer_rlog_files = Arc::new(ArcSwap::from_pointee(HashMap::from([(
-            42,
-            expected.clone(),
-        )])));
-        let peers = RaftPeers::new(PathBuf::new(), peer_rlog_files);
-        println!("{:?}", peers.get_peer_rlog_files(42));
-
-        assert_eq!(peers.get_peer_rlog_files(42), Some(expected));
-        assert_eq!(peers.get_peer_rlog_files(43), None);
-    }
 
     #[test]
     fn test_find_offload_index() {

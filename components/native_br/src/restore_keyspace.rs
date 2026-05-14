@@ -63,8 +63,8 @@ use crate::{
         get_incremental_backup_with_name, get_not_found_files, get_packed_backup_meta,
     },
     common::{
-        RawRegion, RegionMetaGetter, ReplayWalLogsContext, StorePeer, StoreRlogSourceInventory,
-        TableFile, collect_snapshot_meta_rlog_files, load_peer_raft_state, now, replay_wal_logs,
+        RawRegion, RegionMetaGetter, ReplayWalLogsContext, StorePeer, TableFile,
+        collect_snapshot_meta_rlog_files, load_peer_raft_state, now, replay_wal_logs,
         retain_sst_files, send_request_to_store,
     },
     error::{
@@ -715,8 +715,6 @@ pub struct BackupCluster {
 
     // store_id -> rf_engine.
     raft_engines: HashMap<u64, RfEngine>,
-    // store_id -> source inventory of snapshot meta/rlog used to bootstrap raft engine.
-    store_rlog_sources: HashMap<u64, StoreRlogSourceInventory>,
     // store_id -> store_config.
     store_configs: HashMap<u64, TikvConfig>,
     // must be `Some` after `new()`.
@@ -898,7 +896,6 @@ impl BackupCluster {
             shards: Default::default(),
             raw_metas: Default::default(),
             raft_engines: Default::default(),
-            store_rlog_sources: Default::default(),
             store_configs: Default::default(),
             kv_engine: Default::default(),
             store_shards: Default::default(),
@@ -943,28 +940,25 @@ impl BackupCluster {
             }
         };
         let mut raft_engines: HashMap<u64, RfEngine> = Default::default();
-        let mut store_rlog_sources: HashMap<u64, StoreRlogSourceInventory> = Default::default();
         let mut errors = vec![];
         let mut cluster_tolerated_err = 0;
-        let mut recv_restore_rfengine = |result_rx: &mpsc::Receiver<
-            Result<(u64, TikvConfig, RfEngine, StoreRlogSourceInventory)>,
-        >| {
-            // We can tolerate one store failure for lightweight restoration during fetch
-            // latest wal chunk from store.
-            match result_rx.recv().unwrap() {
-                Err(err) => errors.push(err),
-                Ok((store_id, store_config, rf_engine, source_inventory)) => {
-                    store_configs.insert(store_id, store_config);
-                    raft_engines.insert(store_id, rf_engine);
-                    store_rlog_sources.insert(store_id, source_inventory);
-                    info!(
-                        "Keyspace {} setup raft engine for store {} done",
-                        cluster.tag(),
-                        store_id
-                    );
+        let mut recv_restore_rfengine =
+            |result_rx: &mpsc::Receiver<Result<(u64, TikvConfig, RfEngine)>>| {
+                // We can tolerate one store failure for lightweight restoration during fetch
+                // latest wal chunk from store.
+                match result_rx.recv().unwrap() {
+                    Err(err) => errors.push(err),
+                    Ok((store_id, store_config, rf_engine)) => {
+                        store_configs.insert(store_id, store_config);
+                        raft_engines.insert(store_id, rf_engine);
+                        info!(
+                            "Keyspace {} setup raft engine for store {} done",
+                            cluster.tag(),
+                            store_id
+                        );
+                    }
                 }
-            }
-        };
+            };
         let (result_tx, result_rx) = tikv_util::mpsc::bounded(cluster_meta.stores.len());
         let mut msg_count = 0;
 
@@ -1018,9 +1012,7 @@ impl BackupCluster {
                         keyspace_tag, store_id, err,
                     );
                 }
-                let _ = tx.send(res.map(|(rf_engine, source_inventory)| {
-                    (store_id, store_config, rf_engine, source_inventory)
-                }));
+                let _ = tx.send(res.map(|rf_engine| (store_id, store_config, rf_engine)));
             });
 
             if msg_count < restore_conf.store_concurrency {
@@ -1052,7 +1044,6 @@ impl BackupCluster {
         }
 
         cluster.raft_engines = raft_engines;
-        cluster.store_rlog_sources = store_rlog_sources;
         cluster.store_configs = store_configs;
         cluster.tolerated_err = cluster_tolerated_err;
         cluster.load_shards()?;
@@ -1102,7 +1093,6 @@ impl BackupCluster {
             shards: Default::default(),
             raw_metas: Default::default(),
             raft_engines: Default::default(),
-            store_rlog_sources: Default::default(),
             store_configs: Default::default(),
             kv_engine: Default::default(),
             store_shards: Default::default(),
@@ -1210,7 +1200,7 @@ impl BackupCluster {
         restore_conf: &RestoreConfig,
         object_cache: Option<ObjectCache>,
         offline_packing: bool,
-    ) -> Result<(RfEngine, StoreRlogSourceInventory)> {
+    ) -> Result<RfEngine> {
         let object_cache_no_hook: Option<ObjectCacheWithHook> = object_cache.map(Into::into);
         let rlog_files = if let Some((date, store_meta)) = &archive_store_meta {
             ArchiveReader::read_store_rlog_files(dfs.as_ref(), date, store_meta)?
@@ -1223,7 +1213,6 @@ impl BackupCluster {
                 object_cache_no_hook.as_ref(),
             )?
         };
-        let source_inventory = rlog_files.source_inventory.clone();
         rfengine::lightweight_restore(
             store_id,
             (!archiving).then_some(keyspace_ids),
@@ -1269,7 +1258,7 @@ impl BackupCluster {
             from_archive: archive_store_meta.is_some(),
         };
         replay_wal_logs(tag, ctx, archive_store_meta, rlog_files.snap_epoch)?;
-        Ok((rf_engine, source_inventory))
+        Ok(rf_engine)
     }
 
     pub fn setup_raft_engine(
@@ -1287,17 +1276,17 @@ impl BackupCluster {
         rfengine_cache: Option<RfEngineCache>,
         truncate_ts: u64,
         offline_packing: bool,
-    ) -> Result<(RfEngine, StoreRlogSourceInventory)> {
+    ) -> Result<RfEngine> {
         if let (Some(cache), None) = (&rfengine_cache, &archive_store_meta) {
             let raft_db_path = Path::new(&conf.raft_store.raftdb_path);
-            if let Some((cached_engine, source_inventory)) =
+            if let Some(cached_engine) =
                 cache.get_for_keyspace(store_id, keyspace_id, truncate_ts, raft_db_path)
             {
                 info!(
                     "Keyspace {} use cached raft engine for store {}",
                     tag, store_id
                 );
-                return Ok((cached_engine, source_inventory));
+                return Ok(cached_engine);
             }
         }
         if !cluster_backup.is_lightweight {
@@ -1514,7 +1503,6 @@ impl BackupCluster {
         rf: &RfEngine,
         keyspace_start: &[u8],
         keyspace_end: &[u8],
-        store_rlog_source: Option<&StoreRlogSourceInventory>,
     ) -> Result<Vec<BackupShard>> {
         let region_peers = rf.get_region_peer_map();
         let mut prefix_shards = vec![];
@@ -1541,14 +1529,7 @@ impl BackupCluster {
 
             let snap = meta.get_snapshot();
             if keyspace_start <= snap.get_outer_start() && snap.get_outer_end() <= keyspace_end {
-                let shard = Self::create_backup_shard(
-                    rf,
-                    store_id,
-                    region_id,
-                    peer_id,
-                    meta,
-                    store_rlog_source,
-                )?;
+                let shard = Self::create_backup_shard(rf, store_id, region_id, peer_id, meta)?;
                 debug!("{} collect_keyspace_shards", shard.tag(); "inner_key_off" => shard.inner_key_off());
                 prefix_shards.push(shard);
             }
@@ -1562,11 +1543,7 @@ impl BackupCluster {
         Ok(prefix_shards)
     }
 
-    fn collect_full_shards(
-        store_id: u64,
-        rf: &RfEngine,
-        store_rlog_source: Option<&StoreRlogSourceInventory>,
-    ) -> Result<Vec<BackupShard>> {
+    fn collect_full_shards(store_id: u64, rf: &RfEngine) -> Result<Vec<BackupShard>> {
         let region_peers = rf.get_region_peer_map();
         let mut prefix_shards = vec![];
         for (region_id, peer_id) in region_peers {
@@ -1586,14 +1563,7 @@ impl BackupCluster {
             };
             assert_eq!(region_id, meta.shard_id);
 
-            let shard = Self::create_backup_shard(
-                rf,
-                store_id,
-                region_id,
-                peer_id,
-                meta,
-                store_rlog_source,
-            )?;
+            let shard = Self::create_backup_shard(rf, store_id, region_id, peer_id, meta)?;
             prefix_shards.push(shard);
         }
         Ok(prefix_shards)
@@ -1609,31 +1579,16 @@ impl BackupCluster {
         region_id: u64,
         peer_id: u64,
         mut meta: kvenginepb::ChangeSet,
-        store_rlog_source: Option<&StoreRlogSourceInventory>,
     ) -> Result<BackupShard> {
         let tag = ShardTag::new(store_id, IdVer::from_change_set(&meta));
-
-        // Fix backups before pull/1732 in which the `data_sequence` in meta is not
-        // correct.
-        if meta.has_parent() {
-            warn!("{} create_backup_shard: update data_sequence: {} -> {}",
-                tag, meta.get_snapshot().data_sequence, meta.sequence;
-                "peer_id" => peer_id, "meta" => ?meta);
-            meta.mut_snapshot().data_sequence = meta.sequence;
-        }
-
         let snap = meta.get_snapshot();
         let raft_last_index = rf.get_last_index(peer_id);
         let need_flush_mem_table = raft_last_index.is_some_and(|last_idx| {
             if last_idx < snap.get_data_sequence() {
-                error!("{} create_backup_shard: last_index < data_sequence", tag;
+                warn!("{} create_backup_shard: last_index < data_sequence", tag;
                     "peer_id" => peer_id, "last_idx" => last_idx, "meta" => ?meta,
-                    "restored_raft_log_files" => ?store_rlog_source,
-                    "offloaded_rlog_files" => ?rf.get_peer_rlog_files(peer_id),
-                    "raft_logs" => ?rf.clone_raft_logs(peer_id),
                     "turncated_index" => rf.get_truncated_index(peer_id),
                 );
-                panic!("create_backup_shard: raft last index {} is less than snapshot data sequence {}", last_idx, snap.get_data_sequence());
             }
             last_idx > snap.get_data_sequence()
         });
@@ -1676,9 +1631,8 @@ impl BackupCluster {
         loop {
             let mut all_shards = HashMap::default();
             for (&store_id, rf_engine) in &self.raft_engines {
-                let store_rlog_source = self.store_rlog_sources.get(&store_id);
                 let store_shards = if is_full_range {
-                    Self::collect_full_shards(store_id, rf_engine, store_rlog_source)?
+                    Self::collect_full_shards(store_id, rf_engine)?
                 } else {
                     Self::collect_keyspace_shards(
                         tag,
@@ -1686,7 +1640,6 @@ impl BackupCluster {
                         rf_engine,
                         &self.keyspace_start,
                         &self.keyspace_end,
-                        store_rlog_source,
                     )?
                 };
                 all_shards.insert(store_id, store_shards);
@@ -2180,7 +2133,6 @@ impl BackupCluster {
             old_shard.region_id,
             peer_id,
             meta,
-            self.store_rlog_sources.get(&old_shard.store_id),
         )?;
         info!(
             "Keyspace {} preprocessed shard {}, old {:?}, new {:?}",
