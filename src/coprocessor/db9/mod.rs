@@ -1,6 +1,7 @@
 // Copyright 2026 PingCAP, Inc.
 
 use std::{
+    cell::Cell,
     cmp::Ordering,
     convert::{TryFrom, TryInto},
     sync::{Arc, Mutex},
@@ -54,9 +55,9 @@ pub(crate) const STREAMING_DB9_DAG_UNSUPPORTED: &str =
 
 const DB9_CODEC_VERSION: u32 = 1;
 // Bound per-scalar allocations before the final row response-size check runs.
-// This mirrors the default coprocessor max response size and prevents helpers
-// such as repeat/lpad/rpad/format from constructing near-1GiB strings first.
-const MAX_STRING_OUTPUT_BYTES: usize = 32 * 1024 * 1024;
+// Requests override this with their configured cop_max_resp_size; the default
+// keeps direct unit-test evaluator calls protected.
+const DEFAULT_MAX_STRING_OUTPUT_BYTES: usize = 32 * 1024 * 1024;
 const DATE_NEG_INFINITY_DAYS: i32 = i32::MIN;
 const DATE_POS_INFINITY_DAYS: i32 = i32::MAX;
 const DB9_DATA_PREFIX: &[u8] = b"d_";
@@ -77,6 +78,11 @@ const MAX_DB9_REGEX_CACHE_SIZE: usize = 256;
 
 static DB9_REGEX_CACHE: std::sync::LazyLock<Mutex<LruCache<String, fancy_regex::Regex>>> =
     std::sync::LazyLock::new(|| Mutex::new(LruCache::with_capacity(MAX_DB9_REGEX_CACHE_SIZE)));
+
+thread_local! {
+    static DB9_STRING_OUTPUT_BYTE_LIMIT: Cell<usize> =
+        const { Cell::new(DEFAULT_MAX_STRING_OUTPUT_BYTES) };
+}
 
 fn validate_codec_version(codec_version: u32) -> Result<()> {
     if codec_version != DB9_CODEC_VERSION {
@@ -5074,7 +5080,7 @@ fn bitwise_internal_functions_match_db9_semantics() {
             true,
         )
         .unwrap(),
-        StoredValue::Int32(0)
+        StoredValue::Int32(1)
     );
     assert_eq!(
         eval_shift_function(
@@ -5084,7 +5090,7 @@ fn bitwise_internal_functions_match_db9_semantics() {
             true,
         )
         .unwrap(),
-        StoredValue::Int32(0)
+        StoredValue::Int32(2)
     );
     assert_eq!(
         eval_shift_function(
@@ -5094,23 +5100,38 @@ fn bitwise_internal_functions_match_db9_semantics() {
             false,
         )
         .unwrap(),
+        StoredValue::Int32(1)
+    );
+    assert_eq!(
+        eval_shift_function(
+            "__db9_shl",
+            vec![StoredValue::Int64(1), StoredValue::Int32(-1)],
+            "<<",
+            true,
+        )
+        .unwrap(),
+        StoredValue::Int64(i64::MIN)
+    );
+    assert_eq!(
+        eval_shift_function(
+            "__db9_shl",
+            vec![StoredValue::Int32(1), StoredValue::Int32(-1)],
+            "<<",
+            true,
+        )
+        .unwrap(),
+        StoredValue::Int32(i32::MIN)
+    );
+    assert_eq!(
+        eval_shift_function(
+            "__db9_shr",
+            vec![StoredValue::Int32(1), StoredValue::Int32(-1)],
+            ">>",
+            false,
+        )
+        .unwrap(),
         StoredValue::Int32(0)
     );
-    for (left, op_name, is_left) in [
-        (StoredValue::Int64(1), "<<", true),
-        (StoredValue::Int32(1), "<<", true),
-        (StoredValue::Int32(1), ">>", false),
-    ] {
-        let err = eval_shift_function(
-            if is_left { "__db9_shl" } else { "__db9_shr" },
-            vec![left, StoredValue::Int32(-1)],
-            op_name,
-            is_left,
-        )
-        .unwrap_err()
-        .to_string();
-        assert!(err.contains("requires non-negative shift count"));
-    }
     assert_eq!(
         eval_shift_function(
             "__db9_shr",
@@ -5119,7 +5140,7 @@ fn bitwise_internal_functions_match_db9_semantics() {
             false,
         )
         .unwrap(),
-        StoredValue::Int64(0)
+        StoredValue::Int64(1)
     );
 }
 
@@ -10768,10 +10789,23 @@ fn parse_timestamp_millis(value: &str) -> Result<i64> {
 }
 
 fn check_output_byte_size(byte_len: usize) -> Result<()> {
-    if byte_len > MAX_STRING_OUTPUT_BYTES {
+    let limit = DB9_STRING_OUTPUT_BYTE_LIMIT.with(Cell::get);
+    if byte_len > limit {
         return Err(Error::Other("requested length too large".to_owned()));
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn string_output_limit_uses_request_scope_and_restores_default() {
+    let oversized = DEFAULT_MAX_STRING_OUTPUT_BYTES + 1;
+    assert!(check_output_byte_size(oversized).is_err());
+
+    with_db9_string_output_byte_limit(oversized as u64, || check_output_byte_size(oversized))
+        .unwrap();
+
+    assert!(check_output_byte_size(oversized).is_err());
 }
 
 fn push_str_checked(out: &mut String, value: &str) -> Result<()> {
@@ -11700,6 +11734,19 @@ fn ensure_db9_response_size_within_limit(response_size: u64, max_resp_size: u64)
     Ok(())
 }
 
+fn with_db9_string_output_byte_limit<T>(
+    max_resp_size: u64,
+    f: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    let limit = usize::try_from(max_resp_size).unwrap_or(usize::MAX);
+    DB9_STRING_OUTPUT_BYTE_LIMIT.with(|cell| {
+        let previous = cell.replace(limit);
+        let result = f();
+        cell.set(previous);
+        result
+    })
+}
+
 #[async_trait]
 impl<S: Snapshot, A> RequestHandler for Db9DagHandler<S, A>
 where
@@ -11821,13 +11868,17 @@ where
             self.apply_exec_stats(&out);
 
             if self.req.has_selection()
-                && !row_matches_selection(self.req.get_selection(), self.req.get_table(), &row)?
+                && !with_db9_string_output_byte_limit(self.max_resp_size, || {
+                    row_matches_selection(self.req.get_selection(), self.req.get_table(), &row)
+                })?
             {
                 apply_scan_limiter(self.scan_limiter.clone(), batch_bytes).await?;
                 continue;
             }
 
-            let projected_row = project_row(&self.req, &row)?;
+            let projected_row = with_db9_string_output_byte_limit(self.max_resp_size, || {
+                project_row(&self.req, &row)
+            })?;
             response_size_tracker.add_row(&projected_row);
             out.mut_rows().push(projected_row);
             let stats = out.mut_stats();

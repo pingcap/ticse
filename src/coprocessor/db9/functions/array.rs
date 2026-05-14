@@ -1341,7 +1341,7 @@ mod tests {
     #[test]
     fn test_array_to_string_checks_output_size_incrementally() {
         let expr = Db9Expr::default();
-        let too_large = "a".repeat(MAX_STRING_OUTPUT_BYTES + 1);
+        let too_large = "a".repeat(DEFAULT_MAX_STRING_OUTPUT_BYTES + 1);
         let err = eval_array_to_string_function(
             "array_to_string",
             &[expr],

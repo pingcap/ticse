@@ -617,7 +617,7 @@ mod tests {
         let err = eval_encode_function(
             "encode",
             vec![
-                StoredValue::Bytes(vec![0; MAX_STRING_OUTPUT_BYTES / 2 + 1]),
+                StoredValue::Bytes(vec![0; DEFAULT_MAX_STRING_OUTPUT_BYTES / 2 + 1]),
                 StoredValue::Text("hex".to_owned()),
             ],
         )
@@ -627,7 +627,7 @@ mod tests {
         let err = eval_encode_function(
             "encode",
             vec![
-                StoredValue::Bytes(vec![0; MAX_STRING_OUTPUT_BYTES / 4 * 3 + 1]),
+                StoredValue::Bytes(vec![0; DEFAULT_MAX_STRING_OUTPUT_BYTES / 4 * 3 + 1]),
                 StoredValue::Text("base64".to_owned()),
             ],
         )
@@ -637,7 +637,7 @@ mod tests {
         let err = eval_encode_function(
             "encode",
             vec![
-                StoredValue::Bytes(vec![0xff; MAX_STRING_OUTPUT_BYTES / 4 + 1]),
+                StoredValue::Bytes(vec![0xff; DEFAULT_MAX_STRING_OUTPUT_BYTES / 4 + 1]),
                 StoredValue::Text("escape".to_owned()),
             ],
         )
@@ -690,9 +690,9 @@ mod tests {
         assert_eq!(base64_decoded_output_upper_bound("AAAA"), 3);
         assert_eq!(base64_decoded_output_upper_bound("A A\nA\tA"), 3);
         assert_eq!(hex_decoded_output_upper_bound("AB CD"), 2);
-        check_output_byte_size(MAX_STRING_OUTPUT_BYTES).unwrap();
+        check_output_byte_size(DEFAULT_MAX_STRING_OUTPUT_BYTES).unwrap();
 
-        let err = check_output_byte_size(MAX_STRING_OUTPUT_BYTES + 1).unwrap_err();
+        let err = check_output_byte_size(DEFAULT_MAX_STRING_OUTPUT_BYTES + 1).unwrap_err();
         assert!(err.to_string().contains("requested length too large"));
     }
 

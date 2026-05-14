@@ -796,7 +796,7 @@ mod tests {
 
     #[test]
     fn regexp_replace_checks_output_size_before_returning() {
-        let source = "a".repeat(MAX_STRING_OUTPUT_BYTES + 1);
+        let source = "a".repeat(DEFAULT_MAX_STRING_OUTPUT_BYTES + 1);
         let err = eval_regexp_replace_function(
             "regexp_replace",
             vec![
@@ -811,7 +811,7 @@ mod tests {
 
     #[test]
     fn regexp_replace_checks_output_size_during_replacement_expansion() {
-        let source = "a".repeat(MAX_STRING_OUTPUT_BYTES / 2 + 1);
+        let source = "a".repeat(DEFAULT_MAX_STRING_OUTPUT_BYTES / 2 + 1);
         let err = eval_regexp_replace_function(
             "regexp_replace",
             vec![

@@ -1373,7 +1373,7 @@ mod tests {
             .unwrap(),
             StoredValue::Text("|  x|3|".into())
         );
-        let too_large_width = MAX_STRING_OUTPUT_BYTES + 1;
+        let too_large_width = DEFAULT_MAX_STRING_OUTPUT_BYTES + 1;
         let err = eval_format_function(vec![
             StoredValue::Text(format!("%{too_large_width}s")),
             StoredValue::Text("x".into()),
@@ -1407,7 +1407,7 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("requested length too large"));
-        let too_large = "a".repeat(MAX_STRING_OUTPUT_BYTES + 1);
+        let too_large = "a".repeat(DEFAULT_MAX_STRING_OUTPUT_BYTES + 1);
         let err = eval_replace_function(
             "replace",
             vec![
@@ -1419,14 +1419,14 @@ mod tests {
         .unwrap_err();
         assert!(err.to_string().contains("requested length too large"));
         let err = eval_concat_function(vec![
-            StoredValue::Text("a".repeat(MAX_STRING_OUTPUT_BYTES)),
+            StoredValue::Text("a".repeat(DEFAULT_MAX_STRING_OUTPUT_BYTES)),
             StoredValue::Text("a".into()),
         ])
         .unwrap_err();
         assert!(err.to_string().contains("requested length too large"));
         let err = eval_concat_ws_function(vec![
             StoredValue::Text(",".into()),
-            StoredValue::Text("a".repeat(MAX_STRING_OUTPUT_BYTES)),
+            StoredValue::Text("a".repeat(DEFAULT_MAX_STRING_OUTPUT_BYTES)),
             StoredValue::Text("a".into()),
         ])
         .unwrap_err();
@@ -1435,7 +1435,7 @@ mod tests {
         let err = eval_translate_function(
             "translate",
             vec![
-                StoredValue::Text("a".repeat(MAX_STRING_OUTPUT_BYTES / 4 + 1)),
+                StoredValue::Text("a".repeat(DEFAULT_MAX_STRING_OUTPUT_BYTES / 4 + 1)),
                 StoredValue::Text("a".into()),
                 StoredValue::Text(four_byte_char.clone()),
             ],
@@ -1445,7 +1445,7 @@ mod tests {
         let err = eval_initcap_function(
             "initcap",
             vec![StoredValue::Text(
-                four_byte_char.repeat(MAX_STRING_OUTPUT_BYTES / 4 + 1),
+                four_byte_char.repeat(DEFAULT_MAX_STRING_OUTPUT_BYTES / 4 + 1),
             )],
         )
         .unwrap_err();
@@ -1454,7 +1454,7 @@ mod tests {
             "overlay",
             vec![
                 StoredValue::Bytes(vec![1]),
-                StoredValue::Bytes(vec![2; MAX_STRING_OUTPUT_BYTES + 1]),
+                StoredValue::Bytes(vec![2; DEFAULT_MAX_STRING_OUTPUT_BYTES + 1]),
                 StoredValue::Int32(1),
                 StoredValue::Int32(0),
             ],
@@ -1485,7 +1485,7 @@ mod tests {
             .unwrap(),
             StoredValue::Text(r"E'a\\b'".to_owned())
         );
-        let too_many_identifier_quotes = "\"".repeat(MAX_STRING_OUTPUT_BYTES / 2);
+        let too_many_identifier_quotes = "\"".repeat(DEFAULT_MAX_STRING_OUTPUT_BYTES / 2);
         let err = eval_quote_ident_function(
             "quote_ident",
             vec![StoredValue::Text(too_many_identifier_quotes.clone())],
@@ -1500,12 +1500,14 @@ mod tests {
         assert!(err.to_string().contains("requested length too large"));
         let err = eval_quote_ident_function(
             "quote_ident",
-            vec![StoredValue::Text("a".repeat(MAX_STRING_OUTPUT_BYTES + 1))],
+            vec![StoredValue::Text(
+                "a".repeat(DEFAULT_MAX_STRING_OUTPUT_BYTES + 1),
+            )],
         )
         .unwrap_err();
         assert!(err.to_string().contains("requested length too large"));
 
-        let too_many_literal_quotes = "'".repeat(MAX_STRING_OUTPUT_BYTES / 2);
+        let too_many_literal_quotes = "'".repeat(DEFAULT_MAX_STRING_OUTPUT_BYTES / 2);
         let err = eval_quote_literal_function(
             "quote_literal",
             vec![StoredValue::Text(too_many_literal_quotes.clone())],
