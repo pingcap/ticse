@@ -1,4 +1,4 @@
-// Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2025 PingCAP, Inc.
 
 use kvproto::kvrpcpb;
 use test_cloud_server::{client::ClusterClient, util::Mutation};
@@ -129,6 +129,15 @@ pub fn new_lock_mutation(key: Vec<u8>) -> Mutation {
         key: key.into(),
         value: vec![].into(),
         op: kvrpcpb::Op::Lock,
+        ..Default::default()
+    }
+}
+
+pub fn new_shared_lock_mutation(key: Vec<u8>) -> Mutation {
+    Mutation {
+        key: key.into(),
+        value: vec![].into(),
+        op: kvrpcpb::Op::SharedLock,
         ..Default::default()
     }
 }
