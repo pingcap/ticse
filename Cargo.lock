@@ -4688,7 +4688,7 @@ dependencies = [
 [[package]]
 name = "kvproto"
 version = "0.0.2"
-source = "git+https://github.com/JmPotato/kvproto?branch=demo%2Fru-paging-size#042bfc75f2ac15b02bad6decb5aa6bf5ca741808"
+source = "git+https://github.com/YuhaoZhang00/kvproto?branch=rc-precharge-premium-test#6392d3ef70069d71eeefbd74de6de080c5a8daee"
 dependencies = [
  "bytes",
  "futures 0.3.28",
