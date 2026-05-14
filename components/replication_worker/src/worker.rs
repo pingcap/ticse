@@ -2321,15 +2321,7 @@ impl ReplicationWorker {
             }
         }
 
-        let destroy_res = {
-            let ks = self.keyspaces.get_mut(&keyspace_id).unwrap();
-            self.runtime.block_on(ks.destroy())
-        };
-        if let Err(err) = destroy_res {
-            cb(Err(err));
-            return;
-        }
-
+        let ks = self.keyspaces.remove(&keyspace_id).unwrap();
         if let lazy_load::ShardLoadState::Lazy(state) = &self.shard_load_state {
             state.enabled_keyspaces.remove(&keyspace_id);
         }
@@ -2337,18 +2329,20 @@ impl ReplicationWorker {
             sp_mgr.remove_keyspace(keyspace_id);
         }
         self.cdc_addrs.remove(&keyspace_id);
-        let _ = self.keyspaces.remove(&keyspace_id).unwrap();
         let keyspace_regions = self.merged_engine.get_keyspace_regions(keyspace_id);
         keyspace_regions.iter().for_each(|&region_id| {
             self.remove_region(region_id);
         });
         self.merged_engine.remove_keyspace(keyspace_id);
-        cb(Ok(()));
+        self.runtime.spawn(async move {
+            let res = ks.destroy().await;
+            cb(res);
+        });
     }
 
     fn handle_remove_task(&mut self, keyspace_id: u32, changefeed_id: String) -> Result<()> {
         info!("remove_task"; "keyspace" => keyspace_id, "changefeed" => &changefeed_id);
-        let Some(_ks) = self.keyspaces.get(&keyspace_id) else {
+        if !self.keyspaces.contains_key(&keyspace_id) {
             return Err(Error::OtherError("keyspace service not found".into()));
         };
         if let Some(sp_mgr) = self.safepoint_mgr.as_ref() {
@@ -2975,17 +2969,24 @@ impl ops::DerefMut for Keyspace {
 }
 
 impl Keyspace {
-    async fn destroy(&mut self) -> Result<()> {
-        if let Some(report_loop) = self.report_loop.take() {
-            report_loop.abort();
-            if let Err(e) = report_loop.await
-                && e.is_panic()
-            {
-                warn!("report loop panic: {:?}", e);
-                debug_assert!(false);
+    async fn destroy(self) -> Result<()> {
+        let Self {
+            mut service,
+            report_loop,
+        } = self;
+        let stop_report_loop = async {
+            if let Some(report_loop) = report_loop {
+                report_loop.abort();
+                if let Err(e) = report_loop.await
+                    && e.is_panic()
+                {
+                    warn!("report loop panic: {:?}", e);
+                    debug_assert!(false);
+                }
             }
-        }
-        self.service.destroy().await
+        };
+        let (res_svc, _) = tokio::join!(service.destroy(), stop_report_loop);
+        res_svc
     }
 }
 

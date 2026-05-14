@@ -219,55 +219,6 @@ impl KeyspaceChangefeeds {
     }
 }
 
-struct ChangefeedGcView {
-    synced_feeds: Vec<ReplicationTaskItem>,
-    expired_feeds: Vec<ReplicationTaskItem>,
-    has_zero_checkpoint: bool,
-}
-
-impl ChangefeedGcView {
-    fn new(feeds: Vec<ReplicationTaskItem>, now: TimeStamp, gc_ttl: Duration) -> Self {
-        let mut synced_feeds = Vec::new();
-        let mut expired_feeds = Vec::new();
-        let mut has_zero_checkpoint = false;
-
-        for feed in feeds {
-            if feed.state == "finished" {
-                continue;
-            }
-            if feed.checkpoint_tso == 0 {
-                has_zero_checkpoint = true;
-                continue;
-            }
-            if now.duration_since(TimeStamp::new(feed.checkpoint_tso)) <= gc_ttl {
-                synced_feeds.push(feed);
-            } else {
-                expired_feeds.push(feed);
-            }
-        }
-
-        Self {
-            synced_feeds,
-            expired_feeds,
-            has_zero_checkpoint,
-        }
-    }
-
-    fn min_synced_checkpoint_ts(&self) -> Option<u64> {
-        self.synced_feeds
-            .iter()
-            .map(|feed| feed.checkpoint_tso)
-            .min()
-    }
-
-    fn max_expired_checkpoint_ts(&self) -> Option<u64> {
-        self.expired_feeds
-            .iter()
-            .map(|feed| feed.checkpoint_tso)
-            .max()
-    }
-}
-
 pub(crate) async fn list_changefeeds_from_ticdc(
     pd: &dyn PdClient,
     keyspace_id: u32,
@@ -277,7 +228,7 @@ pub(crate) async fn list_changefeeds_from_ticdc(
     tag: &str,
 ) -> Result<ReplicationTaskList> {
     let sec_mgr = pd.get_security_mgr();
-    let uri = box_try!(sec_mgr.build_uri(format!("{}/api/v2/changefeeds?state=all", cdc_addr)));
+    let uri = box_try!(sec_mgr.build_uri(format!("{}/api/v2/changefeeds", cdc_addr)));
     let resp = read_from_ticdc(
         tag,
         http_client,
@@ -316,7 +267,7 @@ impl ServiceSafepointRunner {
     }
 
     fn remove_keyspace(&mut self, keyspace_id: u32) {
-        let Some(_ks) = self.keyspaces.remove(&keyspace_id) else {
+        if self.keyspaces.remove(&keyspace_id).is_none() {
             debug_assert!(false);
             return;
         };
@@ -739,6 +690,52 @@ impl RunnableWithTimer for ServiceSafepointRunner {
     }
 }
 
+struct ChangefeedGcView {
+    synced_feeds: Vec<ReplicationTaskItem>,
+    expired_feeds: Vec<ReplicationTaskItem>,
+    has_zero_checkpoint: bool,
+}
+
+impl ChangefeedGcView {
+    fn new(feeds: Vec<ReplicationTaskItem>, now: TimeStamp, gc_ttl: Duration) -> Self {
+        let mut synced_feeds = Vec::new();
+        let mut expired_feeds = Vec::new();
+        let mut has_zero_checkpoint = false;
+
+        for feed in feeds {
+            if feed.checkpoint_tso == 0 {
+                has_zero_checkpoint = true;
+                continue;
+            }
+            if now.duration_since(TimeStamp::new(feed.checkpoint_tso)) <= gc_ttl {
+                synced_feeds.push(feed);
+            } else {
+                expired_feeds.push(feed);
+            }
+        }
+
+        Self {
+            synced_feeds,
+            expired_feeds,
+            has_zero_checkpoint,
+        }
+    }
+
+    fn min_synced_checkpoint_ts(&self) -> Option<u64> {
+        self.synced_feeds
+            .iter()
+            .map(|feed| feed.checkpoint_tso)
+            .min()
+    }
+
+    fn max_expired_checkpoint_ts(&self) -> Option<u64> {
+        self.expired_feeds
+            .iter()
+            .map(|feed| feed.checkpoint_tso)
+            .max()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -754,7 +751,7 @@ mod tests {
     }
 
     #[test]
-    fn test_changefeed_gc_view_ignores_finished_and_blocks_unknown_state() {
+    fn test_changefeed_gc_view() {
         let now = TimeStamp::compose(chrono::Utc::now().timestamp_millis() as u64, 0);
         let view = ChangefeedGcView::new(
             vec![
@@ -765,8 +762,9 @@ mod tests {
             Duration::from_secs(60),
         );
 
-        assert_eq!(view.synced_feeds.len(), 1);
-        assert_eq!(view.synced_feeds[0].id, "unknown");
+        assert_eq!(view.synced_feeds.len(), 2);
+        assert_eq!(view.synced_feeds[0].id, "finished");
+        assert_eq!(view.synced_feeds[1].id, "unknown");
         assert!(view.expired_feeds.is_empty());
         assert!(!view.has_zero_checkpoint);
     }
