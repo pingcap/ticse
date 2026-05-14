@@ -1587,7 +1587,7 @@ impl BackupCluster {
             if last_idx < snap.get_data_sequence() {
                 warn!("{} create_backup_shard: last_index < data_sequence", tag;
                     "peer_id" => peer_id, "last_idx" => last_idx, "meta" => ?meta,
-                    "turncated_index" => rf.get_truncated_index(peer_id),
+                    "truncated_index" => rf.get_truncated_index(peer_id),
                 );
             }
             last_idx > snap.get_data_sequence()
