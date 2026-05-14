@@ -1617,7 +1617,7 @@ fn test_restore_keyspace_restore_on_restore() {
     // Write data a to the left region and create backup A.
     client.put_kv(
         LEFT_KEY_A..(LEFT_KEY_A + 1),
-        &i_to_key,
+        i_to_key,
         i_to_val(BASIC_DATA_LEN),
     );
     client.verify_data_with_ref_store();
