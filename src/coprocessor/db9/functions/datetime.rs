@@ -89,7 +89,7 @@ pub(in super::super) fn eval_date_part_function(
     };
 
     if return_numeric {
-        out.to_numeric().map(StoredValue::Numeric)
+        out.to_numeric_value()
     } else {
         Ok(StoredValue::Float64(out.to_float()))
     }
@@ -117,11 +117,19 @@ impl DatePartResult {
         }
     }
 
-    fn to_numeric(self) -> Result<StoredDecimal> {
+    fn to_numeric_value(self) -> Result<StoredValue> {
         match self {
-            DatePartResult::Integer(value) => parse_stored_decimal(&value.to_string()),
-            DatePartResult::Micros(value) => decimal_micros_to_stored_decimal(value),
-            DatePartResult::Infinity { negative } => Ok(stored_decimal_infinity(negative)),
+            DatePartResult::Integer(value) => Ok(StoredValue::Numeric(parse_stored_decimal(
+                &value.to_string(),
+            )?)),
+            DatePartResult::Micros(value) => Ok(StoredValue::Numeric(
+                decimal_micros_to_stored_decimal(value)?,
+            )),
+            DatePartResult::Infinity { negative } => Ok(StoredValue::Float64(if negative {
+                f64::NEG_INFINITY
+            } else {
+                f64::INFINITY
+            })),
         }
     }
 }

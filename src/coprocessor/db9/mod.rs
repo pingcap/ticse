@@ -1308,7 +1308,11 @@ fn db9_stored_value_matches_type(value: &StoredValue, data_type: &Db9Type) -> bo
         StoredValue::Boolean(_) => data_type.get_kind() == Db9TypeKind::Db9TypeKindBoolean,
         StoredValue::Int32(_) => data_type.get_kind() == Db9TypeKind::Db9TypeKindInt32,
         StoredValue::Int64(_) => data_type.get_kind() == Db9TypeKind::Db9TypeKindInt64,
-        StoredValue::Float64(_) => data_type.get_kind() == Db9TypeKind::Db9TypeKindFloat64,
+        StoredValue::Float64(value) => match data_type.get_kind() {
+            Db9TypeKind::Db9TypeKindFloat64 => true,
+            Db9TypeKind::Db9TypeKindNumeric => value.is_infinite(),
+            _ => false,
+        },
         StoredValue::Text(_) => db9_text_wire_type_supported(data_type),
         StoredValue::Bytes(_) => data_type.get_kind() == Db9TypeKind::Db9TypeKindBytes,
         StoredValue::Timestamp(_) => matches!(
@@ -1457,13 +1461,6 @@ struct StoredIntervalValue {
     millis: i64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
-#[cfg_attr(test, derive(serde::Serialize))]
-enum StoredDecimalSpecial {
-    NegativeInfinity,
-    Infinity,
-}
-
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[cfg_attr(test, derive(serde::Serialize))]
 struct StoredDecimal {
@@ -1472,8 +1469,6 @@ struct StoredDecimal {
     hi: u32,
     negative: bool,
     scale: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    special: Option<StoredDecimalSpecial>,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -2052,7 +2047,18 @@ fn encode_response_value(value: StoredValue, data_type: &Db9Type) -> Result<Db9V
         StoredValue::Boolean(value) => out.set_bool_value(value),
         StoredValue::Int32(value) => out.set_int32_value(value),
         StoredValue::Int64(value) => out.set_int64_value(value),
-        StoredValue::Float64(value) => out.set_float64_value(value),
+        StoredValue::Float64(value) => match data_type.get_kind() {
+            Db9TypeKind::Db9TypeKindNumeric if value.is_infinite() => {
+                out.set_text_value(float64_to_pg_text(value))
+            }
+            Db9TypeKind::Db9TypeKindFloat64 => out.set_float64_value(value),
+            other => {
+                return Err(Error::Other(format!(
+                    "DB9 double precision value cannot be encoded as {:?}",
+                    other
+                )));
+            }
+        },
         StoredValue::Text(value) => out.set_text_value(value),
         StoredValue::Bytes(value) => out.set_bytes_value(value),
         StoredValue::Timestamp(value) => match data_type.get_kind() {
@@ -2336,7 +2342,7 @@ fn decode_text_wire_value_inner(
     depth: usize,
 ) -> Result<StoredValue> {
     match expected_type.get_kind() {
-        Db9TypeKind::Db9TypeKindNumeric => Ok(StoredValue::Numeric(parse_stored_decimal(value)?)),
+        Db9TypeKind::Db9TypeKindNumeric => decode_stored_numeric_text(value),
         Db9TypeKind::Db9TypeKindUuid => {
             let parsed = uuid::Uuid::parse_str(value.trim())
                 .map_err(|_| Error::Other(format!("invalid DB9 uuid literal '{}'", value)))?;
@@ -2388,6 +2394,17 @@ fn decode_text_wire_value_inner(
             other
         ))),
     }
+}
+
+fn decode_stored_numeric_text(value: &str) -> Result<StoredValue> {
+    let trimmed = value.trim();
+    if trimmed.eq_ignore_ascii_case("Infinity") {
+        return Ok(StoredValue::Float64(f64::INFINITY));
+    }
+    if trimmed.eq_ignore_ascii_case("-Infinity") {
+        return Ok(StoredValue::Float64(f64::NEG_INFINITY));
+    }
+    Ok(StoredValue::Numeric(parse_stored_decimal(value)?))
 }
 
 fn encode_jsonb_wire_bytes(value: &str) -> Result<Vec<u8>> {
@@ -4635,7 +4652,6 @@ fn decode_wire_value_supports_numeric_text_constants() {
             hi: 0,
             negative: false,
             scale: 1,
-            special: None,
         })
     );
 }
@@ -4649,14 +4665,14 @@ fn decode_wire_value_supports_numeric_infinity_text_constants() {
     positive.set_text_value("Infinity".to_owned());
     assert_eq!(
         decode_wire_value(&positive, &numeric_type).unwrap(),
-        StoredValue::Numeric(stored_decimal_infinity(false))
+        StoredValue::Float64(f64::INFINITY)
     );
 
     let mut negative = Db9Value::default();
     negative.set_text_value("-Infinity".to_owned());
     assert_eq!(
         decode_wire_value(&negative, &numeric_type).unwrap(),
-        StoredValue::Numeric(stored_decimal_infinity(true))
+        StoredValue::Float64(f64::NEG_INFINITY)
     );
 }
 
@@ -5004,19 +5020,6 @@ fn stored_value_to_string_formats_float_special_values_as_pg_text() {
     assert_eq!(
         stored_value_to_string(&StoredValue::Float64(f64::NAN)).unwrap(),
         "NaN"
-    );
-}
-
-#[cfg(test)]
-#[test]
-fn stored_value_to_string_formats_numeric_infinity_as_pg_text() {
-    assert_eq!(
-        stored_value_to_string(&StoredValue::Numeric(stored_decimal_infinity(false))).unwrap(),
-        "Infinity"
-    );
-    assert_eq!(
-        stored_value_to_string(&StoredValue::Numeric(stored_decimal_infinity(true))).unwrap(),
-        "-Infinity"
     );
 }
 
@@ -6137,7 +6140,7 @@ fn datetime_functions_evaluate_timestamp_inputs() {
             ],
         )
         .unwrap(),
-        StoredValue::Numeric(stored_decimal_infinity(false))
+        StoredValue::Float64(f64::INFINITY)
     );
     assert_eq!(
         eval_date_part_function(
@@ -6148,7 +6151,7 @@ fn datetime_functions_evaluate_timestamp_inputs() {
             ],
         )
         .unwrap(),
-        StoredValue::Numeric(stored_decimal_infinity(true))
+        StoredValue::Float64(f64::NEG_INFINITY)
     );
     assert_eq!(
         eval_date_part_function(
@@ -7536,7 +7539,6 @@ fn extended_math_functions_match_server_semantics() {
                 hi: 0,
                 negative: false,
                 scale: 0,
-                special: None,
             }),
             StoredValue::Numeric(StoredDecimal {
                 lo: 3,
@@ -7544,7 +7546,6 @@ fn extended_math_functions_match_server_semantics() {
                 hi: 0,
                 negative: false,
                 scale: 0,
-                special: None,
             }),
         ],
     )
@@ -9472,40 +9473,6 @@ fn stored_decimal_mantissa(decimal: &StoredDecimal) -> u128 {
     u128::from(decimal.lo) | (u128::from(decimal.mid) << 32) | (u128::from(decimal.hi) << 64)
 }
 
-fn stored_decimal_infinity(negative: bool) -> StoredDecimal {
-    let special = if negative {
-        StoredDecimalSpecial::NegativeInfinity
-    } else {
-        StoredDecimalSpecial::Infinity
-    };
-    StoredDecimal {
-        lo: 0,
-        mid: 0,
-        hi: 0,
-        negative,
-        scale: 0,
-        special: Some(special),
-    }
-}
-
-fn stored_decimal_special_value(decimal: &StoredDecimal) -> Option<StoredDecimalSpecial> {
-    decimal.special
-}
-
-fn stored_decimal_special_to_string(special: StoredDecimalSpecial) -> &'static str {
-    match special {
-        StoredDecimalSpecial::NegativeInfinity => "-Infinity",
-        StoredDecimalSpecial::Infinity => "Infinity",
-    }
-}
-
-fn stored_decimal_special_to_f64(special: StoredDecimalSpecial) -> f64 {
-    match special {
-        StoredDecimalSpecial::NegativeInfinity => f64::NEG_INFINITY,
-        StoredDecimalSpecial::Infinity => f64::INFINITY,
-    }
-}
-
 fn max_stored_decimal_mantissa() -> u128 {
     u128::from(u32::MAX) | (u128::from(u32::MAX) << 32) | (u128::from(u32::MAX) << 64)
 }
@@ -9525,9 +9492,6 @@ fn parse_stored_decimal(value: &str) -> Result<StoredDecimal> {
         return Err(Error::Other(format!(
             "invalid DB9 numeric literal '{value}'"
         )));
-    }
-    if unsigned.eq_ignore_ascii_case("Infinity") {
-        return Ok(stored_decimal_infinity(negative));
     }
 
     let (int_part, frac_part) = match unsigned.split_once('.') {
@@ -9570,15 +9534,10 @@ fn parse_stored_decimal(value: &str) -> Result<StoredDecimal> {
         hi: (mantissa >> 64) as u32,
         negative: negative && mantissa != 0,
         scale,
-        special: None,
     })
 }
 
 fn stored_decimal_to_string(decimal: &StoredDecimal) -> String {
-    if let Some(special) = stored_decimal_special_value(decimal) {
-        return stored_decimal_special_to_string(special).to_owned();
-    }
-
     let mantissa = stored_decimal_mantissa(decimal);
     let mut digits = mantissa.to_string();
     if decimal.scale > 0 {
@@ -9598,14 +9557,10 @@ fn stored_decimal_to_string(decimal: &StoredDecimal) -> String {
 }
 
 fn stored_decimal_is_zero(decimal: &StoredDecimal) -> bool {
-    stored_decimal_special_value(decimal).is_none() && stored_decimal_mantissa(decimal) == 0
+    stored_decimal_mantissa(decimal) == 0
 }
 
 fn stored_decimal_to_f64(decimal: &StoredDecimal) -> Result<f64> {
-    if let Some(special) = stored_decimal_special_value(decimal) {
-        return Ok(stored_decimal_special_to_f64(special));
-    }
-
     stored_decimal_to_string(decimal)
         .parse::<f64>()
         .map_err(|_| Error::Other("DB9 numeric value is out of range for f64".to_owned()))
@@ -9637,22 +9592,6 @@ fn compare_decimal_parts(left: &str, right: &str) -> Ordering {
 }
 
 fn compare_stored_decimals(left: &StoredDecimal, right: &StoredDecimal) -> Ordering {
-    match (
-        stored_decimal_special_value(left),
-        stored_decimal_special_value(right),
-    ) {
-        (Some(left), Some(right)) => {
-            return stored_decimal_special_to_f64(left)
-                .partial_cmp(&stored_decimal_special_to_f64(right))
-                .expect("numeric infinity values are comparable");
-        }
-        (Some(StoredDecimalSpecial::NegativeInfinity), None)
-        | (None, Some(StoredDecimalSpecial::Infinity)) => return Ordering::Less,
-        (Some(StoredDecimalSpecial::Infinity), None)
-        | (None, Some(StoredDecimalSpecial::NegativeInfinity)) => return Ordering::Greater,
-        (None, None) => {}
-    }
-
     let (left_negative, left_int, left_frac) = normalize_decimal_parts(left);
     let (right_negative, right_int, right_frac) = normalize_decimal_parts(right);
 
@@ -10694,6 +10633,8 @@ fn values_equal(left: &StoredValue, right: &StoredValue) -> Result<Option<bool>>
         (StoredValue::Numeric(left), StoredValue::Numeric(right)) => {
             compare_stored_decimals(left, right) == Ordering::Equal
         }
+        (StoredValue::Float64(left), StoredValue::Numeric(_)) if left.is_infinite() => false,
+        (StoredValue::Numeric(_), StoredValue::Float64(right)) if right.is_infinite() => false,
         (StoredValue::Array(left), StoredValue::Array(right)) => array_values_equal(left, right)?,
         _ => {
             return Err(Error::Other(format!(
@@ -10741,6 +10682,20 @@ fn compare_values(left: &StoredValue, right: &StoredValue) -> Result<Option<Orde
         (StoredValue::Uuid(left), StoredValue::Uuid(right)) => left.cmp(right),
         (StoredValue::Numeric(left), StoredValue::Numeric(right)) => {
             compare_stored_decimals(left, right)
+        }
+        (StoredValue::Float64(left), StoredValue::Numeric(_)) if left.is_infinite() => {
+            if left.is_sign_positive() {
+                Ordering::Greater
+            } else {
+                Ordering::Less
+            }
+        }
+        (StoredValue::Numeric(_), StoredValue::Float64(right)) if right.is_infinite() => {
+            if right.is_sign_positive() {
+                Ordering::Less
+            } else {
+                Ordering::Greater
+            }
         }
         (StoredValue::Array(left), StoredValue::Array(right)) => {
             let min_len = left.len().min(right.len());
