@@ -56,6 +56,7 @@ use tikv_util::{
     info,
     mpsc::{Receiver, SendError, Sender},
     thd_name,
+    thread_name_prefix::GRPC_SERVER_THREAD,
     time::Instant,
     trace, warn, worker,
 };
@@ -371,7 +372,7 @@ impl ReplicationWorker {
         let env = Arc::new(
             EnvBuilder::new()
                 .cq_count(2)
-                .name_prefix(thd_name!("grpc-server"))
+                .name_prefix(thd_name!(GRPC_SERVER_THREAD))
                 .build(),
         );
         let channel_args = ChannelBuilder::new(env.clone())

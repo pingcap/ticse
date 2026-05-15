@@ -21,7 +21,7 @@ use std::{
     ops::AddAssign,
     path::{Path, PathBuf},
     str::FromStr,
-    sync::{Arc, Mutex, Once},
+    sync::{Arc, Mutex, Once, mpsc::sync_channel},
     thread,
 };
 
@@ -108,6 +108,7 @@ use tikv_util::{
         thread::{StdThreadBuildWrapper, ThreadBuildWrapper},
     },
     thread_group::GroupProperties,
+    thread_name_prefix::GRPC_SERVER_THREAD,
     time::{Duration, Instant, Monitor},
     worker::{Builder as WorkerBuilder, LazyWorker, Worker},
 };
@@ -118,7 +119,7 @@ use crate::{
     node::*,
     raftkv::*,
     resolve,
-    server::{GRPC_THREAD_PREFIX, Server},
+    server::Server,
     service::{DiagnosticsService, ImportSstService},
     setup::{initial_logger, initial_metric, validate_and_persist_config},
     status_server::StatusServer,
@@ -258,7 +259,7 @@ impl TikvServer {
         let env = Arc::new(
             EnvBuilder::new()
                 .cq_count(config.server.grpc_concurrency)
-                .name_prefix(thd_name!(GRPC_THREAD_PREFIX))
+                .name_prefix(thd_name!(GRPC_SERVER_THREAD))
                 .after_start(move || {
                     tikv_util::thread_group::set_properties(props.clone());
                     // SAFETY: we will call `remove_thread_memory_accessor` at before_stop.
@@ -848,10 +849,12 @@ impl TikvServer {
                 raft_kv.clone(),
             )
         };
+        let (unified_read_pool_scale_notifier, unified_read_pool_scale_receiver) = sync_channel(10);
         cfg_controller.register(
             tikv::config::Module::Readpool,
             Box::new(ReadPoolConfigManager::new(
                 unified_read_pool.handle(),
+                unified_read_pool_scale_notifier,
                 &self.background_worker,
                 self.config.readpool.unified.max_thread_count,
                 self.config.readpool.unified.auto_adjust_pool_size,
@@ -1122,6 +1125,7 @@ impl TikvServer {
             split_config_manager,
             self.config.server.grpc_concurrency,
             self.config.readpool.unified.max_thread_count,
+            Some(unified_read_pool_scale_receiver),
         );
         node.start(
             self.raw_engines.clone(),

@@ -57,7 +57,8 @@ impl TestPdRunnerSuite {
         let (engine, temp_dir) = new_test_engines();
         let rf_store_cfg = Config::default();
 
-        let auto_split_controller = AutoSplitController::new(SplitConfigManager::default(), 1, 1);
+        let auto_split_controller =
+            AutoSplitController::new(SplitConfigManager::default(), 1, 1, None);
         let collector_reg_handle = CollectorRegHandle::new_for_test();
         let pd_runner = PdRunner::new(
             &rf_store_cfg,

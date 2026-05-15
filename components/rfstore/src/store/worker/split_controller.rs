@@ -425,6 +425,7 @@ pub struct AutoSplitController {
     // Thread-related info
     max_grpc_thread_count: usize,
     max_unified_read_pool_thread_count: usize,
+    unified_read_pool_scale_receiver: Option<Receiver<usize>>,
     grpc_thread_usage_vec: Vec<ThreadUsage>,
 }
 
@@ -433,6 +434,7 @@ impl AutoSplitController {
         config_manager: SplitConfigManager,
         max_grpc_thread_count: usize,
         max_unified_read_pool_thread_count: usize,
+        unified_read_pool_scale_receiver: Option<Receiver<usize>>,
     ) -> AutoSplitController {
         AutoSplitController {
             recorders: HashMap::default(),
@@ -440,12 +442,13 @@ impl AutoSplitController {
             cfg_tracker: config_manager.0.clone().tracker("split_hub".to_owned()),
             max_grpc_thread_count,
             max_unified_read_pool_thread_count,
+            unified_read_pool_scale_receiver,
             grpc_thread_usage_vec: vec![],
         }
     }
 
     pub fn default() -> AutoSplitController {
-        AutoSplitController::new(SplitConfigManager::default(), 0, 0)
+        AutoSplitController::new(SplitConfigManager::default(), 0, 0, None)
     }
 
     fn update_grpc_thread_usage(&mut self, grpc_thread_usage: ThreadUsage) {
@@ -828,6 +831,12 @@ impl AutoSplitController {
                 cfg_change = SplitConfigChange::UpdateRegionCpuCollector(false);
             }
             self.cfg = incoming.clone();
+        }
+        // Adjust with the size change of the Unified Read Pool.
+        if let Some(rx) = &self.unified_read_pool_scale_receiver {
+            if let Ok(max_thread_count) = rx.try_recv() {
+                self.max_unified_read_pool_thread_count = max_thread_count;
+            }
         }
         cfg_change
     }

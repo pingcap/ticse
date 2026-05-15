@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use tikv_util::{error, sys::thread::Pid};
+use tikv_util::{error, sys::thread::Pid, thread_name_prefix::UNIFIED_READ_POOL_THREAD};
 
 use crate::{CpuType, Metric, Resource, ResourceEvent, Scope, Severity};
 
@@ -79,7 +79,10 @@ impl ResourceCollector {
             (CpuType::StatusServer, "status_server".to_string()),
             (CpuType::PdWorker, "pd_worker_".to_string()),
             (CpuType::GrpcServer, "grpc_server_".to_string()),
-            (CpuType::UnifiedReadPool, "unified-read-pool".to_string()),
+            (
+                CpuType::UnifiedReadPool,
+                UNIFIED_READ_POOL_THREAD.to_string(),
+            ),
             (CpuType::RemoteCoprocessor, "remote_coproces".to_string()),
         ];
         for (cpu_type, thread_prefix) in thread_prefixes {

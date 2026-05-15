@@ -1484,7 +1484,7 @@ impl SnapAccessCore {
             .iter()
             .copied()
             .filter(|b| b.is_finite())
-            .last()
+            .next_back()
             .unwrap_or(1024.) as usize;
         let mut keys: Vec<OwnedInnerKey> = Vec::with_capacity(max_keys);
         let mut prefix_sizes: Vec<usize> = Vec::with_capacity(max_keys);
