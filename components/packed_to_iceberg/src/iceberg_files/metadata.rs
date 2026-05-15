@@ -419,7 +419,7 @@ impl PackedExportContext {
             let mut pipeline = DataFilePipeline::new(
                 self.io(),
                 DataFilePipelineConfig {
-                    row_limit: data_file_config.row_limit,
+                    batch_size_limit: data_file_config.batch_size_limit,
                     read_ts: self.read_ts(),
                     cluster_id: self.cluster_id(),
                 },
@@ -928,7 +928,7 @@ impl IcebergTableLocation {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
 
     use ::parquet::file::reader::{FileReader, SerializedFileReader};
     use engine_traits::GetObjectOptions;
@@ -944,62 +944,6 @@ mod tests {
 
     use super::*;
     use crate::{IcebergDataFileFacts, test_util::*};
-
-    #[test]
-    fn publish_max_file_rows_caps_snapshot_chunks() {
-        let mut fixture = SnapshotOrdersFixture::with_order_rows(
-            &[
-                (1, b"alice".as_ref()),
-                (2, b"bob".as_ref()),
-                (3, b"carol".as_ref()),
-            ],
-            false,
-        );
-        fixture.ctx.set_playground_data_file_row_limit(2).unwrap();
-        let observed_timings = Arc::new(Mutex::new(Vec::new()));
-        let observed_data_written = Arc::new(Mutex::new(Vec::new()));
-        let observed_metadata_written = Arc::new(Mutex::new(Vec::new()));
-        fixture.ctx.set_publish_progress_observer({
-            let observed_timings = observed_timings.clone();
-            let observed_data_written = observed_data_written.clone();
-            let observed_metadata_written = observed_metadata_written.clone();
-            move |_state, event| {
-                if let Some(timing) = event.data_file_timing() {
-                    observed_timings.lock().unwrap().push(timing.clone());
-                }
-                match event {
-                    PackedExportProgressEvent::DataWritten(event) => observed_data_written
-                        .lock()
-                        .unwrap()
-                        .push(event.statistics.clone()),
-                    PackedExportProgressEvent::MetadataWritten(event) => observed_metadata_written
-                        .lock()
-                        .unwrap()
-                        .push(event.metadata_file.clone()),
-                    PackedExportProgressEvent::DataFilePipeline(_) => {}
-                }
-            }
-        });
-
-        let facts = fixture.publish_orders_under("warehouse/max-file-rows");
-        assert_eq!(facts.statistics.parquet_files, 2);
-        assert_eq!(facts.statistics.row_count, 3);
-        fixture.ctx.clear_publish_progress_observer();
-        let published = StoredPublishedIcebergTable::load(fixture.object_dfs.as_ref(), facts);
-        published.assert_manifest_record_counts(&[2, 1]);
-        let mut observed_timings = observed_timings.lock().unwrap().clone();
-        observed_timings.sort_by_key(|timing| timing.part_index);
-        assert_eq!(
-            observed_timings
-                .iter()
-                .map(|timing| timing.row_count)
-                .collect::<Vec<_>>(),
-            vec![2, 1]
-        );
-        assert_eq!(observed_data_written.lock().unwrap().len(), 1);
-        assert_eq!(observed_data_written.lock().unwrap()[0].parquet_files, 2);
-        assert_eq!(observed_metadata_written.lock().unwrap().len(), 1);
-    }
 
     #[test]
     fn publish_empty_table_reports_written_placeholder_statistics() {
@@ -1353,32 +1297,6 @@ mod tests {
             "warehouse/analytics/orders/data/C0000000000000000S0000000000000001I",
             2,
             &[1, 2],
-        );
-    }
-
-    #[test]
-    fn publish_iceberg_table_splits_data_files_by_row_limit_to_s3_dfs() {
-        let mut fixture = SnapshotOrdersFixture::with_order_rows(
-            &[
-                (7, b"alice".as_ref()),
-                (8, b"bob".as_ref()),
-                (9, b"carol".as_ref()),
-            ],
-            false,
-        );
-        fixture.ctx.set_playground_data_file_row_limit(2).unwrap();
-
-        let facts = fixture.publish_orders_under("warehouse");
-        let storage_name = fixture.object_dfs.get_storage_name();
-        let published = StoredPublishedIcebergTable::load(fixture.object_dfs.as_ref(), facts);
-
-        assert_eq!(published.snapshot_summary_value("added-data-files"), "2");
-        assert_eq!(published.snapshot_summary_value("added-records"), "3");
-        published.assert_manifest_counts(1, 2);
-        published.assert_manifest_record_counts(&[2, 1]);
-        published.assert_parquet_object_keys_under(
-            &storage_name,
-            "warehouse/analytics/orders/data/C0000000000000000S0000000000000001I",
         );
     }
 

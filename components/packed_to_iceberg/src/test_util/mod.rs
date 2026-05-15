@@ -542,7 +542,6 @@ impl StoredSnapshotManifests {
 
 pub(crate) struct StoredPublishedIcebergTable {
     pub(crate) facts: IcebergMetadataFileFacts,
-    pub(crate) metadata: IcebergSpecTableMetadata,
     pub(crate) manifest_list: IcebergSpecManifestList,
     pub(crate) manifest: IcebergSpecManifest,
 }
@@ -568,22 +567,9 @@ impl StoredPublishedIcebergTable {
 
         Self {
             facts,
-            metadata,
             manifest_list,
             manifest,
         }
-    }
-
-    pub(crate) fn snapshot(&self) -> &iceberg::spec::Snapshot {
-        self.metadata.current_snapshot().unwrap()
-    }
-
-    pub(crate) fn snapshot_summary_value(&self, key: &str) -> &str {
-        self.snapshot()
-            .summary()
-            .additional_properties
-            .get(key)
-            .unwrap()
     }
 
     pub(crate) fn assert_metadata_file(&self, storage_name: &str, object_key_prefix: &str) {
@@ -621,18 +607,6 @@ impl StoredPublishedIcebergTable {
         assert_eq!(self.manifest.entries().len(), expected.len());
         for (entry, expected_record_count) in self.manifest.entries().iter().zip(expected) {
             assert_eq!(entry.record_count(), *expected_record_count);
-        }
-    }
-
-    pub(crate) fn assert_parquet_object_keys_under(
-        &self,
-        storage_name: &str,
-        object_key_prefix: &str,
-    ) {
-        for entry_idx in 0..self.manifest.entries().len() {
-            let parquet_object_key = self.parquet_object_key_for_entry(storage_name, entry_idx);
-            assert!(parquet_object_key.starts_with(object_key_prefix));
-            assert!(parquet_object_key.ends_with(".parquet"));
         }
     }
 

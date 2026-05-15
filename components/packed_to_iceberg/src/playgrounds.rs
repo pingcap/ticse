@@ -29,6 +29,8 @@ use crate::{
     type_codec::tidb_to_iceberg,
 };
 
+const PLAYGROUND_PROFILE_ROW_LIMIT: usize = 500_000;
+
 fn get_packed_backup_meta_by_object_key(
     dfs: &dyn Dfs,
     object_key: &str,
@@ -60,18 +62,18 @@ struct PlaygroundTpccTableExportReport {
     elapsed: Duration,
     metadata_location: String,
     data_file_timings: Vec<PackedExportDataFileTiming>,
-    publish_max_file_rows: Option<usize>,
+    publish_batch_size_limit: Option<usize>,
 }
 
 #[derive(Clone, Debug, Default)]
 struct PlaygroundTpccPublishOptions {
-    publish_max_file_rows: Option<usize>,
+    publish_batch_size_limit: Option<usize>,
 }
 
 impl PlaygroundTpccPublishOptions {
     fn from_env() -> Self {
         Self {
-            publish_max_file_rows: playground_publish_max_file_rows(),
+            publish_batch_size_limit: playground_publish_batch_size_limit(),
         }
     }
 }
@@ -344,8 +346,8 @@ fn real_tpcc_business_table_names(dbs: &[DbInfo]) -> Vec<(String, String)> {
     targets
 }
 
-fn playground_publish_max_file_rows() -> Option<usize> {
-    env::var("PACKED_TO_ICEBERG_PLAYGROUND_PUBLISH_MAX_FILE_ROWS")
+fn playground_publish_batch_size_limit() -> Option<usize> {
+    env::var("PACKED_TO_ICEBERG_PLAYGROUND_PUBLISH_BATCH_SIZE_LIMIT")
         .ok()
         .map(|value| value.parse::<usize>().unwrap())
 }
@@ -354,7 +356,7 @@ fn playground_profile_row_limit() -> usize {
     env::var("PACKED_TO_ICEBERG_PLAYGROUND_PROFILE_ROW_LIMIT")
         .ok()
         .map(|value| value.parse::<usize>().unwrap())
-        .unwrap_or(crate::iceberg_files::data::DATA_FILE_ROW_LIMIT)
+        .unwrap_or(PLAYGROUND_PROFILE_ROW_LIMIT)
 }
 
 fn playground_scan_decode_profile_mode() -> PlaygroundScanDecodeProfileMode {
@@ -365,19 +367,19 @@ fn playground_scan_decode_profile_mode() -> PlaygroundScanDecodeProfileMode {
     }
 }
 
-fn configure_playground_publish_max_file_rows(
+fn configure_playground_publish_batch_size_limit(
     ctx: &mut PackedExportContext,
     table_name: &str,
-    max_file_rows: Option<usize>,
+    batch_size_limit: Option<usize>,
 ) {
-    let row_limit = max_file_rows.unwrap_or(crate::iceberg_files::data::DATA_FILE_ROW_LIMIT);
-    ctx.set_playground_data_file_row_limit(row_limit).unwrap();
-    if let Some(max_file_rows) = max_file_rows {
+    if let Some(batch_size_limit) = batch_size_limit {
+        ctx.set_playground_data_file_batch_size_limit(batch_size_limit)
+            .unwrap();
         eprintln!(
-            "Playground publish_max_file_rows table={} max_file_rows={} default_max_file_rows={}",
+            "Playground publish_batch_size_limit table={} batch_size_limit={} default_batch_size_limit={}",
             table_name,
-            max_file_rows,
-            crate::iceberg_files::data::DATA_FILE_ROW_LIMIT,
+            batch_size_limit,
+            crate::iceberg_files::data::DATA_FILE_BATCH_SIZE_LIMIT,
         );
     }
 }
@@ -469,7 +471,11 @@ fn publish_playground_tpcc_table_with_options(
     let range = TableRowKeyRange::new(ctx.keyspace_id(), table.table_info.id);
     let shard_count = ctx.shard_count(&range);
     let table_name = format!("{}.{}", table.database_name, table.table_info.name.o);
-    configure_playground_publish_max_file_rows(ctx, &table_name, options.publish_max_file_rows);
+    configure_playground_publish_batch_size_limit(
+        ctx,
+        &table_name,
+        options.publish_batch_size_limit,
+    );
     let started = Instant::now();
     let data_file_timings = Arc::new(Mutex::new(Vec::new()));
     ctx.set_publish_progress_observer({
@@ -518,7 +524,7 @@ fn publish_playground_tpcc_table_with_options(
         elapsed: started.elapsed(),
         metadata_location,
         data_file_timings,
-        publish_max_file_rows: options.publish_max_file_rows,
+        publish_batch_size_limit: options.publish_batch_size_limit,
     }
 }
 
@@ -559,10 +565,10 @@ fn print_playground_tpcc_table_report(report: &PlaygroundTpccTableExportReport) 
         memory.peak_kib,
         report.metadata_location,
     );
-    if let Some(max_file_rows) = report.publish_max_file_rows {
+    if let Some(batch_size_limit) = report.publish_batch_size_limit {
         eprintln!(
-            "Playground publish_max_file_rows_result table={} max_file_rows={}",
-            report.table_name, max_file_rows,
+            "Playground publish_batch_size_limit_result table={} batch_size_limit={}",
+            report.table_name, batch_size_limit,
         );
     }
     for timing in &report.data_file_timings {
@@ -628,7 +634,7 @@ fn profile_playground_tpcc_table_sample(
     impl crate::row_schema::DecodedColumnBatchVisitor for AppendProfileDecodedColumnsVisitor<'_> {
         fn next_decode_batch_rows(&mut self) -> usize {
             self.remaining_rows
-                .min(crate::iceberg_files::data::DATA_FILE_ROW_LIMIT)
+                .min(crate::iceberg_files::data::DATA_FILE_DECODE_BATCH_ROWS)
         }
 
         async fn visit_decoded_column_batch(&mut self, batch: ExportColumns) -> Result<bool> {
@@ -2066,15 +2072,14 @@ fn playground_duckdb_reads_multi_batch_published_metadata_location_from_real_pac
         table.database_name,
         table.table_info.name.o,
     );
-    let row_limit = (batch.row_count() / 2).max(1);
     assert!(
-        batch.row_count() > row_limit,
-        "expected enough rows to split {}.{} into multiple data files, got {} rows",
+        batch.row_count() > crate::iceberg_files::data::DATA_FILE_DECODE_BATCH_ROWS,
+        "expected enough rows to exercise multiple decode batches for {}.{}, got {} rows",
         table.database_name,
         table.table_info.name.o,
         batch.row_count(),
     );
-    ctx.set_playground_data_file_row_limit(row_limit).unwrap();
+    ctx.set_playground_data_file_batch_size_limit(1).unwrap();
     let warehouse_root = format!(
         "tmp/packed-to-iceberg/{}/{}/{}/multi-batch",
         packed.keyspace_id, table.database_id, table.table_info.id,
@@ -2161,7 +2166,7 @@ fn Playground_export_real_tpcc300_customer_to_parquet_with_chunk_report() {
 
     assert!(report.table_name.eq_ignore_ascii_case("test.customer"));
     assert_eq!(report.row_count, 9_000_000);
-    assert!(report.parquet_files > report.shard_count);
+    assert!(report.parquet_files <= report.shard_count);
     assert_eq!(report.data_file_timings.len(), report.parquet_files);
     assert!(
         report
@@ -2170,12 +2175,7 @@ fn Playground_export_real_tpcc300_customer_to_parquet_with_chunk_report() {
             .all(|timing| timing.row_count > 0),
         "customer timing report should describe non-empty row chunks"
     );
-    assert!(
-        report.max_parquet_file_rows <= crate::iceberg_files::data::DATA_FILE_ROW_LIMIT as u64,
-        "customer max parquet rows {} exceeded row limit {}",
-        report.max_parquet_file_rows,
-        crate::iceberg_files::data::DATA_FILE_ROW_LIMIT
-    );
+    assert!(report.max_parquet_file_rows > 0);
 }
 
 #[test]

@@ -29,7 +29,7 @@ use crate::{
     PublishedIcebergTableFacts, ResolvedExportTable, Result, ResultContext,
     export::TableRowKeyRange,
     iceberg_files::{
-        data::{DATA_FILE_ROW_LIMIT, DataFilePipelineEvent, DataFilePipelineState},
+        data::{DATA_FILE_BATCH_SIZE_LIMIT, DataFilePipelineEvent, DataFilePipelineState},
         metadata::{ObjectLocation, PackedExportTableStatistics, WrittenIcebergObject},
     },
     snapshot_reader::{
@@ -38,6 +38,7 @@ use crate::{
         new_packed_snapshot_txn_chunk_manager, sorted_metas,
     },
 };
+
 /// The export-facing offline snapshot context built directly from one packed
 /// backup.
 ///
@@ -59,13 +60,13 @@ pub struct PackedExportContext {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct PackedExportDataFileConfig {
-    pub(crate) row_limit: usize,
+    pub(crate) batch_size_limit: usize,
 }
 
 impl Default for PackedExportDataFileConfig {
     fn default() -> Self {
         Self {
-            row_limit: DATA_FILE_ROW_LIMIT,
+            batch_size_limit: DATA_FILE_BATCH_SIZE_LIMIT,
         }
     }
 }
@@ -471,23 +472,17 @@ impl PackedExportContext {
     }
 
     #[cfg(test)]
-    pub(crate) fn set_playground_data_file_row_limit(&mut self, row_limit: usize) -> Result<()> {
-        if row_limit == 0 {
+    pub(crate) fn set_playground_data_file_batch_size_limit(
+        &mut self,
+        batch_size_limit: usize,
+    ) -> Result<()> {
+        if batch_size_limit == 0 {
             return Err(ErrorKind::RawMessage(
-                "playground publish max file rows must be positive".to_string(),
+                "playground publish batch size limit must be positive".to_string(),
             )
             .into());
         }
-        if row_limit > DATA_FILE_ROW_LIMIT {
-            return Err(ErrorKind::RawMessage(
-                format_args!(
-                    "playground publish max file rows {row_limit} exceeds default {DATA_FILE_ROW_LIMIT}"
-                )
-                .to_string(),
-            )
-            .into());
-        }
-        self.data_file_config.row_limit = row_limit;
+        self.data_file_config.batch_size_limit = batch_size_limit;
         Ok(())
     }
 

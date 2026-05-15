@@ -65,19 +65,17 @@ fn build_iceberg_data_file_descriptor(
         })
 }
 
-/// Default row bound for one streamed Parquet data file in the packed publish
-/// path. It keeps real TPCC-sized shards from becoming single giant payloads.
-pub(crate) const DATA_FILE_ROW_LIMIT: usize = 500_000;
-const DATA_FILE_DECODE_BATCH_ROWS: usize = 8192;
-const DATA_FILE_SCAN_TASK_LIMIT: usize = 3;
-const DATA_FILE_WRITE_TASK_LIMIT: usize = DATA_FILE_SCAN_TASK_LIMIT;
+/// Default logical decoded-value bytes allowed in one streamed Parquet data
+/// file before the shard scanner flushes it to the writer stage.
+pub(crate) const DATA_FILE_BATCH_SIZE_LIMIT: usize = 512 * 1024 * 1024;
+pub(crate) const DATA_FILE_DECODE_BATCH_ROWS: usize = 8192;
 
-/// Timing facts for one row chunk that became one Iceberg Parquet data file.
+/// Timing facts for one data chunk that became one Iceberg Parquet data file.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PackedExportDataFileTiming {
     /// Monotonic part number under the Iceberg table's `data/` prefix.
     pub part_index: usize,
-    /// Zero-based shard scan range index that produced this row chunk.
+    /// Zero-based shard scan range index that produced this data chunk.
     pub shard_index: usize,
     /// Rows written into this Parquet data file.
     pub row_count: u64,
@@ -85,19 +83,19 @@ pub struct PackedExportDataFileTiming {
     pub parquet_bytes: u64,
     /// Time spent scanning visible KV pairs and decoding them into columns.
     pub scan_decode_elapsed: Duration,
-    /// Time spent encoding this row chunk into Parquet bytes.
+    /// Time spent encoding this data chunk into Parquet bytes.
     pub parquet_encode_elapsed: Duration,
     /// Time spent writing the Parquet bytes to DFS/object storage.
     pub dfs_write_elapsed: Duration,
 }
 
-/// Progress event emitted after the data-file pipeline receives a decoded row
+/// Progress event emitted after the data-file pipeline receives a decoded data
 /// chunk.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DataFileScannedBatchEvent {
-    /// Zero-based shard scan range index that produced this row chunk.
+    /// Zero-based shard scan range index that produced this data chunk.
     pub shard_index: usize,
-    /// Rows decoded into the pending row chunk.
+    /// Rows decoded into the pending data chunk.
     pub row_count: u64,
     /// Time spent scanning visible KV pairs and decoding them into columns.
     pub scan_decode_elapsed: Duration,
@@ -106,14 +104,14 @@ pub struct DataFileScannedBatchEvent {
 /// Event emitted by the streamed packed-snapshot data-file pipeline.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DataFilePipelineEvent {
-    /// A shard scan produced one decoded row chunk and queued it for writing.
+    /// A shard scan produced one decoded data chunk and queued it for writing.
     ScannedBatch(DataFileScannedBatchEvent),
     /// A shard scan task finished.
     ScanTaskFinished {
         /// Zero-based shard scan range index.
         shard_index: usize,
     },
-    /// One row chunk was encoded and written as a Parquet data file.
+    /// One data chunk was encoded and written as a Parquet data file.
     DataFileWritten(PackedExportDataFileTiming),
 }
 
@@ -160,10 +158,10 @@ pub(super) struct ScannedShardBatch {
     scanned: ScannedDataBatch,
 }
 
-/// Stateful row-chunk builder for one shard-aligned snapshot pass.
+/// Stateful batch builder for one shard-aligned snapshot pass.
 ///
-/// Keeping one pass per shard avoids reopening the same shard snapshot for
-/// every row-limited Parquet chunk while preserving bounded chunk handoff.
+/// Keeping one pass per shard avoids reopening the same shard snapshot while
+/// still allowing large shard scans to be flushed into bounded data chunks.
 struct ShardScanStream {
     table: Arc<ResolvedExportTable>,
     schema_batch: Arc<IcebergColumnBatch>,
@@ -171,10 +169,11 @@ struct ShardScanStream {
     shard_idx: usize,
     shard_id: u64,
     shard_data_sequence: u64,
-    sender: mpsc::Sender<Result<ScannedShardBatch>>,
+    sender: mpsc::UnboundedSender<Result<ScannedShardBatch>>,
     columns: ExportColumns,
     row_count: usize,
-    row_limit: usize,
+    data_size: usize,
+    batch_size_limit: usize,
     chunk_started: Instant,
 }
 
@@ -187,16 +186,10 @@ impl ShardScanStream {
         if let Some(snapshot_range) = snapshot_range {
             let crate::snapshot_reader::PackedSnapshotRange { snap, start, end } = snapshot_range;
             let row_schema = self.row_schema.clone();
-            let mut visitor = ShardScanBatchVisitor {
-                stream: &mut self,
-                receiver_open: true,
-            };
+            let mut visitor = ShardScanBatchVisitor { stream: &mut self };
             row_schema
                 .visit_snapshot_range_decoded_batches(read_ts, snap, &start, &end, &mut visitor)
                 .await?;
-            if !visitor.receiver_open {
-                return Ok(false);
-            }
         }
         self.finish().await
     }
@@ -209,18 +202,17 @@ impl ShardScanStream {
     }
 
     async fn flush(&mut self, scan_decode_elapsed: Duration) -> Result<bool> {
-        let chunk_columns = mem::replace(
-            &mut self.columns,
-            new_data_file_columns(&self.row_schema, self.row_limit),
-        );
+        let chunk_columns =
+            mem::replace(&mut self.columns, new_data_file_columns(&self.row_schema));
         self.row_count = 0;
+        self.data_size = 0;
         let scanned = build_scanned_data_batch_from_columns(
             self.table.as_ref(),
             self.schema_batch.as_ref(),
             chunk_columns,
             scan_decode_elapsed,
         )?
-        .expect("row-limited shard scan must not flush an empty chunk");
+        .expect("shard scan must not flush an empty chunk");
         let sent = send_scan_batch(
             &self.sender,
             Ok(ScannedShardBatch {
@@ -229,8 +221,7 @@ impl ShardScanStream {
                 shard_data_sequence: self.shard_data_sequence,
                 scanned,
             }),
-        )
-        .await;
+        );
         if sent {
             self.chunk_started = Instant::now();
         }
@@ -240,42 +231,39 @@ impl ShardScanStream {
 
 struct ShardScanBatchVisitor<'a> {
     stream: &'a mut ShardScanStream,
-    receiver_open: bool,
 }
 
 #[async_trait]
 impl DecodedColumnBatchVisitor for ShardScanBatchVisitor<'_> {
     fn next_decode_batch_rows(&mut self) -> usize {
-        self.stream
-            .row_limit
-            .saturating_sub(self.stream.row_count)
-            .min(DATA_FILE_DECODE_BATCH_ROWS)
+        DATA_FILE_DECODE_BATCH_ROWS
     }
 
     async fn visit_decoded_column_batch(&mut self, batch: ExportColumns) -> Result<bool> {
+        let batch_data_size = batch.logical_data_size();
         let decoded_rows = self.stream.columns.append_decoded_batch(batch)?;
         self.stream.row_count += decoded_rows;
-        if self.stream.row_count < self.stream.row_limit {
+        self.stream.data_size = self.stream.data_size.saturating_add(batch_data_size);
+        if self.stream.data_size < self.stream.batch_size_limit {
             return Ok(true);
         }
         let sent = self
             .stream
             .flush(self.stream.chunk_started.elapsed())
             .await?;
-        self.receiver_open = sent;
         Ok(sent)
     }
 }
 
-async fn send_scan_batch(
-    sender: &mpsc::Sender<Result<ScannedShardBatch>>,
+fn send_scan_batch(
+    sender: &mpsc::UnboundedSender<Result<ScannedShardBatch>>,
     batch: Result<ScannedShardBatch>,
 ) -> bool {
-    sender.send(batch).await.is_ok()
+    sender.send(batch).is_ok()
 }
 
-fn new_data_file_columns(row_schema: &TiDbSchema, row_limit: usize) -> ExportColumns {
-    ExportColumns::from_schema_with_capacity(row_schema, row_limit.min(16_384))
+fn new_data_file_columns(row_schema: &TiDbSchema) -> ExportColumns {
+    ExportColumns::from_schema_with_capacity(row_schema, DATA_FILE_DECODE_BATCH_ROWS)
 }
 
 async fn write_data_file_part_task(
@@ -356,7 +344,7 @@ fn build_scanned_data_batch_from_columns(
 
 #[derive(Clone)]
 pub(super) struct DataFilePipelineConfig {
-    pub(super) row_limit: usize,
+    pub(super) batch_size_limit: usize,
     pub(super) read_ts: txn_types::TimeStamp,
     pub(super) cluster_id: u64,
 }
@@ -426,7 +414,7 @@ impl<'a> DataFilePipeline<'a> {
         let scan = DataFileScanStage::new(
             io,
             config.read_ts,
-            config.row_limit,
+            config.batch_size_limit,
             table.clone(),
             canonical_schema_batch.clone(),
         );
@@ -471,8 +459,11 @@ impl<'a> DataFilePipeline<'a> {
     }
 
     pub(super) async fn run(mut self) -> Result<DataFileDescriptors> {
-        assert!(self.config.row_limit > 0, "row limit must be positive");
-        self.scan.spawn_tasks_until_full()?;
+        assert!(
+            self.config.batch_size_limit > 0,
+            "batch size limit must be positive"
+        );
+        self.scan.spawn_all_tasks()?;
 
         while self.has_pending_work() {
             if self.scan.is_idle() {
@@ -526,7 +517,7 @@ impl<'a> DataFilePipeline<'a> {
                     .map_err(data_file_join_error)??;
                 Ok(Some(DataFilePipelineWorkEvent::DataFileWritten(write_result)))
             }
-            scanned = self.scan.receiver.recv(), if self.scan.receiver_open && self.write.can_spawn_task() => {
+            scanned = self.scan.receiver.recv(), if self.scan.receiver_open => {
                 match scanned {
                     Some(Ok(batch)) => Ok(Some(DataFilePipelineWorkEvent::ScannedBatch(batch))),
                     Some(Err(err)) => Err(err),
@@ -551,13 +542,9 @@ impl<'a> DataFilePipeline<'a> {
                 self.write.spawn_write_task(scanned);
                 Ok(())
             }
-            DataFilePipelineWorkEvent::ScanTaskFinished { .. } => {
-                self.scan.spawn_tasks_until_full()?;
-                Ok(())
-            }
+            DataFilePipelineWorkEvent::ScanTaskFinished { .. } => Ok(()),
             DataFilePipelineWorkEvent::DataFileWritten(write_result) => {
                 self.write.record_result(write_result);
-                self.scan.spawn_tasks_until_full()?;
                 Ok(())
             }
         }
@@ -578,15 +565,13 @@ impl<'a> DataFilePipeline<'a> {
 struct DataFileScanStage {
     io: Arc<PackedExportIo>,
     read_ts: txn_types::TimeStamp,
-    row_limit: usize,
+    batch_size_limit: usize,
     table: Arc<ResolvedExportTable>,
     canonical_schema_batch: Arc<IcebergColumnBatch>,
 
-    max_in_flight_tasks: usize,
-
     tasks: std::collections::VecDeque<ShardScanTask>,
-    sender: mpsc::Sender<Result<ScannedShardBatch>>,
-    receiver: mpsc::Receiver<Result<ScannedShardBatch>>,
+    sender: mpsc::UnboundedSender<Result<ScannedShardBatch>>,
+    receiver: mpsc::UnboundedReceiver<Result<ScannedShardBatch>>,
     join_set: tokio::task::JoinSet<Result<usize>>,
     receiver_open: bool,
 }
@@ -595,18 +580,17 @@ impl DataFileScanStage {
     fn new(
         io: Arc<PackedExportIo>,
         read_ts: txn_types::TimeStamp,
-        row_limit: usize,
+        batch_size_limit: usize,
         table: Arc<ResolvedExportTable>,
         canonical_schema_batch: Arc<IcebergColumnBatch>,
     ) -> Self {
-        let (sender, receiver) = mpsc::channel(1);
+        let (sender, receiver) = mpsc::unbounded_channel();
         Self {
             io,
             read_ts,
-            row_limit,
+            batch_size_limit,
             table,
             canonical_schema_batch,
-            max_in_flight_tasks: DATA_FILE_SCAN_TASK_LIMIT,
             tasks: std::collections::VecDeque::new(),
             sender,
             receiver,
@@ -631,11 +615,8 @@ impl DataFileScanStage {
         self.receiver.close();
     }
 
-    fn spawn_tasks_until_full(&mut self) -> Result<()> {
-        while self.join_set.len() < self.max_in_flight_tasks {
-            if self.tasks.is_empty() {
-                return Ok(());
-            }
+    fn spawn_all_tasks(&mut self) -> Result<()> {
+        while !self.tasks.is_empty() {
             self.spawn_next_task()?;
         }
         Ok(())
@@ -649,11 +630,11 @@ impl DataFileScanStage {
         let sender = self.sender.clone();
         let io = self.io.clone();
         let read_ts = self.read_ts;
-        let row_limit = self.row_limit;
+        let batch_size_limit = self.batch_size_limit;
         let table = self.table.clone();
         let schema_batch = self.canonical_schema_batch.clone();
         let row_schema = table.row_schema()?;
-        let columns = new_data_file_columns(&row_schema, row_limit);
+        let columns = new_data_file_columns(&row_schema);
 
         self.join_set.spawn(async move {
             let shard_idx = task.shard_idx;
@@ -669,7 +650,8 @@ impl DataFileScanStage {
                 sender: sender.clone(),
                 columns,
                 row_count: 0,
-                row_limit,
+                data_size: 0,
+                batch_size_limit,
                 chunk_started: Instant::now(),
             };
 
@@ -680,7 +662,7 @@ impl DataFileScanStage {
             }
             .await;
             if let Err(err) = scan_result {
-                let _ = send_scan_batch(&sender, Err(err)).await;
+                let _ = send_scan_batch(&sender, Err(err));
             }
             Ok(shard_idx)
         });
@@ -713,12 +695,7 @@ impl DataFileWriteStage {
         !self.join_set.is_empty()
     }
 
-    fn can_spawn_task(&self) -> bool {
-        self.join_set.len() < DATA_FILE_WRITE_TASK_LIMIT
-    }
-
     fn spawn_write_task(&mut self, scanned: ScannedShardBatch) {
-        debug_assert!(self.can_spawn_task());
         let ScannedShardBatch {
             shard_idx,
             shard_id,
