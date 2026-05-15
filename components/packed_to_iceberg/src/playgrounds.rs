@@ -62,20 +62,6 @@ struct PlaygroundTpccTableExportReport {
     elapsed: Duration,
     metadata_location: String,
     data_file_timings: Vec<PackedExportDataFileTiming>,
-    publish_batch_size_limit: Option<usize>,
-}
-
-#[derive(Clone, Debug, Default)]
-struct PlaygroundTpccPublishOptions {
-    publish_batch_size_limit: Option<usize>,
-}
-
-impl PlaygroundTpccPublishOptions {
-    fn from_env() -> Self {
-        Self {
-            publish_batch_size_limit: playground_publish_batch_size_limit(),
-        }
-    }
 }
 
 struct PlaygroundPublishedManifestStats {
@@ -346,12 +332,6 @@ fn real_tpcc_business_table_names(dbs: &[DbInfo]) -> Vec<(String, String)> {
     targets
 }
 
-fn playground_publish_batch_size_limit() -> Option<usize> {
-    env::var("PACKED_TO_ICEBERG_PLAYGROUND_PUBLISH_BATCH_SIZE_LIMIT")
-        .ok()
-        .map(|value| value.parse::<usize>().unwrap())
-}
-
 fn playground_profile_row_limit() -> usize {
     env::var("PACKED_TO_ICEBERG_PLAYGROUND_PROFILE_ROW_LIMIT")
         .ok()
@@ -364,23 +344,6 @@ fn playground_scan_decode_profile_mode() -> PlaygroundScanDecodeProfileMode {
         Ok("outer_only") | Ok("outer") => PlaygroundScanDecodeProfileMode::OuterOnly,
         Ok("detailed") | Ok("detail") | Err(_) => PlaygroundScanDecodeProfileMode::Detailed,
         Ok(value) => panic!("unsupported PACKED_TO_ICEBERG_PLAYGROUND_PROFILE_MODE={value}"),
-    }
-}
-
-fn configure_playground_publish_batch_size_limit(
-    ctx: &mut PackedExportContext,
-    table_name: &str,
-    batch_size_limit: Option<usize>,
-) {
-    if let Some(batch_size_limit) = batch_size_limit {
-        ctx.set_playground_data_file_batch_size_limit(batch_size_limit)
-            .unwrap();
-        eprintln!(
-            "Playground publish_batch_size_limit table={} batch_size_limit={} default_batch_size_limit={}",
-            table_name,
-            batch_size_limit,
-            crate::iceberg_files::data::DATA_FILE_BATCH_SIZE_LIMIT,
-        );
     }
 }
 
@@ -457,25 +420,9 @@ fn publish_playground_tpcc_table(
     table: &ResolvedExportTable,
     warehouse_root: &str,
 ) -> PlaygroundTpccTableExportReport {
-    let options = PlaygroundTpccPublishOptions::from_env();
-    publish_playground_tpcc_table_with_options(dfs, ctx, table, warehouse_root, &options)
-}
-
-fn publish_playground_tpcc_table_with_options(
-    dfs: &dyn Dfs,
-    ctx: &mut PackedExportContext,
-    table: &ResolvedExportTable,
-    warehouse_root: &str,
-    options: &PlaygroundTpccPublishOptions,
-) -> PlaygroundTpccTableExportReport {
     let range = TableRowKeyRange::new(ctx.keyspace_id(), table.table_info.id);
     let shard_count = ctx.shard_count(&range);
     let table_name = format!("{}.{}", table.database_name, table.table_info.name.o);
-    configure_playground_publish_batch_size_limit(
-        ctx,
-        &table_name,
-        options.publish_batch_size_limit,
-    );
     let started = Instant::now();
     let data_file_timings = Arc::new(Mutex::new(Vec::new()));
     ctx.set_publish_progress_observer({
@@ -488,7 +435,7 @@ fn publish_playground_tpcc_table_with_options(
             data_file_timings.lock().unwrap().push(timing.clone());
             let memory = playground_process_memory();
             eprintln!(
-                "Playground live_chunk table={} elapsed_seconds={:.3} part={} shard={} rows={} parquet_bytes={} scan_decode_seconds={:.3} parquet_encode_seconds={:.3} dfs_write_seconds={:.3} rss_kib={} hwm_kib={} vmsize_kib={} vmpeak_kib={}",
+                "Playground live_shard_batch table={} elapsed_seconds={:.3} part={} shard={} rows={} parquet_bytes={} scan_decode_seconds={:.3} parquet_encode_seconds={:.3} dfs_write_seconds={:.3} rss_kib={} hwm_kib={} vmsize_kib={} vmpeak_kib={}",
                 table_name,
                 started.elapsed().as_secs_f64(),
                 timing.part_index,
@@ -524,7 +471,6 @@ fn publish_playground_tpcc_table_with_options(
         elapsed: started.elapsed(),
         metadata_location,
         data_file_timings,
-        publish_batch_size_limit: options.publish_batch_size_limit,
     }
 }
 
@@ -546,7 +492,7 @@ fn print_playground_tpcc_table_report(report: &PlaygroundTpccTableExportReport) 
         .sum::<f64>();
     let memory = playground_process_memory();
     eprintln!(
-        "Playground table={} shards={} parquet_files={} rows={} parquet_bytes={} max_file_rows={} max_file_bytes={} elapsed_seconds={:.3} timing_chunks={} scan_decode_seconds_sum={:.3} parquet_encode_seconds_sum={:.3} dfs_write_seconds_sum={:.3} rss_kib={} hwm_kib={} vmsize_kib={} vmpeak_kib={} metadata={}",
+        "Playground table={} shards={} parquet_files={} rows={} parquet_bytes={} max_file_rows={} max_file_bytes={} elapsed_seconds={:.3} timing_shard_batches={} scan_decode_seconds_sum={:.3} parquet_encode_seconds_sum={:.3} dfs_write_seconds_sum={:.3} rss_kib={} hwm_kib={} vmsize_kib={} vmpeak_kib={} metadata={}",
         report.table_name,
         report.shard_count,
         report.parquet_files,
@@ -565,15 +511,9 @@ fn print_playground_tpcc_table_report(report: &PlaygroundTpccTableExportReport) 
         memory.peak_kib,
         report.metadata_location,
     );
-    if let Some(batch_size_limit) = report.publish_batch_size_limit {
-        eprintln!(
-            "Playground publish_batch_size_limit_result table={} batch_size_limit={}",
-            report.table_name, batch_size_limit,
-        );
-    }
     for timing in &report.data_file_timings {
         eprintln!(
-            "Playground chunk table={} part={} shard={} rows={} parquet_bytes={} scan_decode_seconds={:.3} parquet_encode_seconds={:.3} dfs_write_seconds={:.3}",
+            "Playground shard_batch table={} part={} shard={} rows={} parquet_bytes={} scan_decode_seconds={:.3} parquet_encode_seconds={:.3} dfs_write_seconds={:.3}",
             report.table_name,
             timing.part_index,
             timing.shard_index,
@@ -939,13 +879,7 @@ fn publish_playground_tpcc_overlap_table(
         PackedExportContext::from_packed_backup(&packed, dfs.clone(), MasterKey::new(&[7u8; 32]));
     let dbs = block_on(ctx.load_schema()).unwrap();
     let table = resolve_real_tpcc_business_table(&mut ctx, &dbs, &spec.table_name);
-    publish_playground_tpcc_table_with_options(
-        dfs.as_ref(),
-        &mut ctx,
-        &table,
-        warehouse_root,
-        &PlaygroundTpccPublishOptions::default(),
-    )
+    publish_playground_tpcc_table(dfs.as_ref(), &mut ctx, &table, warehouse_root)
 }
 
 fn publish_playground_tpcc_overlap_tables(
@@ -1251,51 +1185,6 @@ fn duckdb_count_rows_from_iceberg_metadata_location(metadata_location: &str) -> 
         .unwrap()
 }
 
-fn real_non_empty_iceberg_export(
-    ctx: &mut PackedExportContext,
-) -> (ResolvedExportTable, IcebergColumnBatch) {
-    let dbs = block_on(ctx.load_schema()).unwrap();
-    let mut targets: Vec<(String, String)> = dbs
-        .iter()
-        .flat_map(|db| {
-            db.tables
-                .iter()
-                .filter(|table| table_supports_iceberg_batch(table))
-                .map(move |table| (db.name.o.clone(), table.name.o.clone()))
-        })
-        .collect();
-    targets.sort_by_key(|(database_name, table_name)| {
-        (
-            !is_tpcc_business_table_name(table_name),
-            !table_name.eq_ignore_ascii_case("warehouse"),
-            database_name.clone(),
-            table_name.clone(),
-        )
-    });
-    let mut empty_targets = Vec::new();
-    for (database_name, table_name) in targets {
-        let table = block_on(ctx.load_resolved_export_tables({
-            let database_name = database_name.to_lowercase();
-            let table_name = table_name.to_lowercase();
-            move |db, table| {
-                db.name.l.as_str() == database_name.as_str()
-                    && table.name.l.as_str() == table_name.as_str()
-            }
-        }))
-        .unwrap()
-        .remove(0);
-        let batch = block_on(ctx.build_iceberg_table_batch(&table)).unwrap();
-        if batch.row_count() > 0 {
-            return (table, batch);
-        }
-        empty_targets.push(format!("{database_name}.{table_name}"));
-    }
-    panic!(
-        "no non-empty Iceberg-supported table in real packed backup; checked {}",
-        empty_targets.join(", ")
-    );
-}
-
 fn tpcc_scaleout_priority(table_name: &str) -> usize {
     if table_name.eq_ignore_ascii_case("district") {
         0
@@ -1372,7 +1261,7 @@ fn real_non_empty_shard_batched_iceberg_export(
         ));
     }
     panic!(
-        "no non-empty multi-batch Iceberg-supported table in real packed backup; checked {}",
+        "no non-empty multi-shard-batch Iceberg-supported table in real packed backup; checked {}",
         rejected.join(", ")
     );
 }
@@ -2056,52 +1945,6 @@ fn playground_write_iceberg_table_metadata_for_s3_dfs_from_real_packed_backup() 
 }
 
 #[test]
-#[ignore = "requires local MinIO real packed backup plus DuckDB"]
-fn playground_duckdb_reads_multi_batch_published_metadata_location_from_real_packed_backup() {
-    tikv_test_util::init_log_for_test();
-
-    let dfs = real_packed_meta_dfs();
-    let packed =
-        get_packed_backup_meta_by_object_key(dfs.as_ref(), &real_packed_meta_object_key()).unwrap();
-    let mut ctx =
-        PackedExportContext::from_packed_backup(&packed, dfs.clone(), MasterKey::new(&[7u8; 32]));
-    let (table, batch) = real_non_empty_iceberg_export(&mut ctx);
-    assert!(
-        is_tpcc_business_table_name(&table.table_info.name.o),
-        "expected a tpcc business table, got {}.{} instead",
-        table.database_name,
-        table.table_info.name.o,
-    );
-    assert!(
-        batch.row_count() > crate::iceberg_files::data::DATA_FILE_DECODE_BATCH_ROWS,
-        "expected enough rows to exercise multiple decode batches for {}.{}, got {} rows",
-        table.database_name,
-        table.table_info.name.o,
-        batch.row_count(),
-    );
-    ctx.set_playground_data_file_batch_size_limit(1).unwrap();
-    let warehouse_root = format!(
-        "tmp/packed-to-iceberg/{}/{}/{}/multi-batch",
-        packed.keyspace_id, table.database_id, table.table_info.id,
-    );
-    ctx.set_warehouse_root(&warehouse_root).unwrap();
-    let facts = dfs
-        .get_runtime()
-        .block_on(ctx.publish_table(&table))
-        .unwrap();
-    let duckdb_row_count =
-        duckdb_count_rows_from_iceberg_metadata_location(&facts.metadata_file.location);
-
-    assert_eq!(
-        duckdb_row_count,
-        batch.row_count() as u64,
-        "duckdb count mismatch for multi-batch {}.{}",
-        table.database_name,
-        table.table_info.name.o,
-    );
-}
-
-#[test]
 #[ignore = "requires local MinIO real packed backup"]
 fn playground_build_shard_batched_iceberg_table_batches_from_real_packed_backup() {
     tikv_test_util::init_log_for_test();
@@ -2145,7 +1988,7 @@ fn playground_build_shard_batched_iceberg_table_batches_from_real_packed_backup(
 #[test]
 #[ignore = "requires local MinIO real packed backup and writes the TPCC customer table"]
 #[allow(non_snake_case)]
-fn Playground_export_real_tpcc300_customer_to_parquet_with_chunk_report() {
+fn Playground_export_real_tpcc300_customer_to_parquet_with_shard_report() {
     tikv_test_util::init_log_for_test();
 
     let dfs = real_packed_meta_dfs();
@@ -2156,7 +1999,7 @@ fn Playground_export_real_tpcc300_customer_to_parquet_with_chunk_report() {
     let dbs = block_on(ctx.load_schema()).unwrap();
     let table = resolve_real_tpcc_business_table(&mut ctx, &dbs, "customer");
     let warehouse_root = format!(
-        "tmp/packed-to-iceberg-playground/customer-chunks/{}/{}",
+        "tmp/packed-to-iceberg-playground/customer-shards/{}/{}",
         packed.keyspace_id,
         Uuid::new_v4()
     );
@@ -2173,7 +2016,7 @@ fn Playground_export_real_tpcc300_customer_to_parquet_with_chunk_report() {
             .data_file_timings
             .iter()
             .all(|timing| timing.row_count > 0),
-        "customer timing report should describe non-empty row chunks"
+        "customer timing report should describe non-empty shard batches"
     );
     assert!(report.max_parquet_file_rows > 0);
 }
@@ -2181,7 +2024,7 @@ fn Playground_export_real_tpcc300_customer_to_parquet_with_chunk_report() {
 #[test]
 #[ignore = "requires local MinIO real packed backup and writes one selected TPCC table"]
 #[allow(non_snake_case)]
-fn Playground_export_real_tpcc300_selected_business_table_to_parquet_with_chunk_report() {
+fn Playground_export_real_tpcc300_selected_business_table_to_parquet_with_shard_report() {
     tikv_test_util::init_log_for_test();
 
     let dfs = real_packed_meta_dfs();
@@ -2221,7 +2064,7 @@ fn Playground_export_real_tpcc300_selected_business_table_to_parquet_with_chunk_
             .data_file_timings
             .iter()
             .all(|timing| timing.row_count > 0),
-        "selected TPCC timing report should describe non-empty row chunks"
+        "selected TPCC timing report should describe non-empty shard batches"
     );
 }
 

@@ -413,13 +413,11 @@ impl PackedExportContext {
             .build_iceberg_table_batch(table.empty_export_columns()?)?
             .into_fresh_field_ids()?;
         let table_root = IcebergTableLocation::new(table_location.clone());
-        let data_file_config = self.data_file_config();
         let range = TableRowKeyRange::for_table(self.keyspace_id(), &table.table_info);
         let descriptors = {
             let mut pipeline = DataFilePipeline::new(
                 self.io(),
                 DataFilePipelineConfig {
-                    batch_size_limit: data_file_config.batch_size_limit,
                     read_ts: self.read_ts(),
                     cluster_id: self.cluster_id(),
                 },

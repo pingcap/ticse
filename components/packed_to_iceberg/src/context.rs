@@ -29,7 +29,7 @@ use crate::{
     PublishedIcebergTableFacts, ResolvedExportTable, Result, ResultContext,
     export::TableRowKeyRange,
     iceberg_files::{
-        data::{DATA_FILE_BATCH_SIZE_LIMIT, DataFilePipelineEvent, DataFilePipelineState},
+        data::{DataFilePipelineEvent, DataFilePipelineState},
         metadata::{ObjectLocation, PackedExportTableStatistics, WrittenIcebergObject},
     },
     snapshot_reader::{
@@ -55,20 +55,6 @@ pub struct PackedExportContext {
     object_bucket: String,
     warehouse_root: Option<ObjectLocation>,
     publish_progress_observer: Option<Box<PackedExportProgressObserver>>,
-    data_file_config: PackedExportDataFileConfig,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct PackedExportDataFileConfig {
-    pub(crate) batch_size_limit: usize,
-}
-
-impl Default for PackedExportDataFileConfig {
-    fn default() -> Self {
-        Self {
-            batch_size_limit: DATA_FILE_BATCH_SIZE_LIMIT,
-        }
-    }
 }
 
 /// Runtime state attached to one packed export progress event.
@@ -409,7 +395,6 @@ impl PackedExportContext {
             object_bucket,
             warehouse_root: None,
             publish_progress_observer: None,
-            data_file_config: PackedExportDataFileConfig::default(),
         }
     }
 
@@ -461,29 +446,10 @@ impl PackedExportContext {
         self.publish_progress_observer.as_deref_mut()
     }
 
-    pub(crate) fn data_file_config(&self) -> PackedExportDataFileConfig {
-        self.data_file_config
-    }
-
     pub(crate) fn emit_publish_progress(&mut self, event: PackedExportProgressEvent) {
         if let Some(observer) = self.publish_progress_observer.as_deref_mut() {
             observer(&PackedExportProgressState::idle(), &event);
         }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_playground_data_file_batch_size_limit(
-        &mut self,
-        batch_size_limit: usize,
-    ) -> Result<()> {
-        if batch_size_limit == 0 {
-            return Err(ErrorKind::RawMessage(
-                "playground publish batch size limit must be positive".to_string(),
-            )
-            .into());
-        }
-        self.data_file_config.batch_size_limit = batch_size_limit;
-        Ok(())
     }
 
     pub(crate) fn io(&self) -> Arc<PackedExportIo> {
@@ -513,7 +479,6 @@ impl PackedExportContext {
             object_bucket,
             warehouse_root: None,
             publish_progress_observer: None,
-            data_file_config: PackedExportDataFileConfig::default(),
         }
     }
 

@@ -253,14 +253,6 @@ impl ExportColumns {
         Ok(row_count)
     }
 
-    pub(crate) fn logical_data_size(&self) -> usize {
-        self.columns
-            .iter()
-            .flat_map(|column| &column.values)
-            .map(datum_logical_data_size)
-            .fold(0usize, usize::saturating_add)
-    }
-
     pub(crate) fn row_count(&self) -> usize {
         self.columns
             .first()
@@ -270,20 +262,6 @@ impl ExportColumns {
 
     pub(crate) fn is_empty(&self) -> bool {
         self.row_count() == 0
-    }
-}
-
-fn datum_logical_data_size(datum: &Datum) -> usize {
-    match datum {
-        Datum::Null | Datum::Min | Datum::Max => 1,
-        Datum::I64(_) | Datum::U64(_) | Datum::F64(_) | Datum::Dur(_) => 8,
-        Datum::Bytes(bytes) => bytes.len(),
-        Datum::Dec(decimal) => std::mem::size_of_val(decimal),
-        Datum::Time(time) => std::mem::size_of_val(time),
-        Datum::Json(json) => std::mem::size_of_val(json),
-        Datum::VectorFloat32(vector) => std::mem::size_of_val(vector),
-        Datum::Enum(value) => value.name().len() + 8,
-        Datum::Set(value) => std::mem::size_of_val(value),
     }
 }
 
