@@ -3,10 +3,11 @@
 
 use core::panic;
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{BinaryHeap, HashMap, HashSet, VecDeque},
     fmt::{Debug, Formatter},
     iter::Iterator as _,
     marker::PhantomData,
+    mem,
     ops::Deref,
     sync::{
         Arc, Mutex,
@@ -38,7 +39,7 @@ use tikv_util::{
 };
 use tipb::{AnnQueryInfo, ColumnInfo, FtsQueryInfo};
 use tokio::runtime::Handle;
-use txn_types::LockOrSharedLocks;
+use txn_types::{Key, LockOrSharedLocks};
 
 use crate::{
     context::{IaCtx, SnapCtx},
@@ -339,6 +340,52 @@ impl SnapAccess {
             LogValue::value(mem_data)
         );
         Ok(vec![mem_tbl])
+    }
+
+    pub fn find_half_split_key_in_range(&self, start: Key, end: Key) -> Option<Key> {
+        let _ = HALF_SPLIT_RANGE_DURATION_HISTOGRAM.start_coarse_timer();
+
+        let max_keys = HALF_SPLIT_RANGE_SCAN_BUCKETS
+            .iter()
+            .copied()
+            .filter(|b| b.is_finite())
+            .next_back()
+            .unwrap_or(1024.) as usize;
+
+        let mut merged =
+            MergedIterator::new(self, &[WRITE_CF, LOCK_CF, EXTRA_CF], start.as_encoded());
+        let mut keys: Vec<Key> = Vec::with_capacity(max_keys);
+        let mut prefix_sizes: Vec<usize> = Vec::with_capacity(max_keys);
+        let mut cumulative: usize = 0;
+
+        while keys.len() < max_keys {
+            let Some(entry) = merged.next() else {
+                break;
+            };
+            cumulative += entry.entry_size();
+            prefix_sizes.push(cumulative);
+            keys.push(Key::from_encoded_slice(entry.key()));
+        }
+
+        let scanned_keys_num = keys.len();
+        info!("finding a half-split key in range";
+            "start" => log_wrappers::Value::key(start.as_encoded()),
+            "end" => log_wrappers::Value::key(end.as_encoded()),
+            "scanned_keys_num" => scanned_keys_num,
+            "cumulative" => cumulative,
+        );
+        HALF_SPLIT_RANGE_KEY_SCAN_HISTOGRAM.observe(scanned_keys_num as f64);
+
+        if keys.is_empty() {
+            return None;
+        }
+
+        let half = cumulative / 2;
+        let pos = prefix_sizes
+            .partition_point(|&s| s < half)
+            .min(keys.len() - 1);
+
+        Some(keys.swap_remove(pos))
     }
 }
 
@@ -1467,58 +1514,6 @@ impl SnapAccessCore {
             blocks_size += lvl.range_blocks_size(ranges);
         }
         blocks_size
-    }
-
-    pub fn find_half_split_key_in_range(&self, start: &[u8], end: &[u8]) -> Option<Vec<u8>> {
-        let start_inner = InnerKey::from_outer_key(start);
-        let end_inner = InnerKey::from_outer_end_key(end);
-
-        let _ = HALF_SPLIT_RANGE_DURATION_HISTOGRAM.start_coarse_timer();
-
-        let max_keys = HALF_SPLIT_RANGE_SCAN_BUCKETS
-            .iter()
-            .copied()
-            .filter(|b| b.is_finite())
-            .next_back()
-            .unwrap_or(1024.) as usize;
-        let mut keys: Vec<OwnedInnerKey> = Vec::with_capacity(max_keys);
-        let mut prefix_sizes: Vec<usize> = Vec::with_capacity(max_keys);
-        let mut cumulative: usize = 0;
-
-        let mut iter = self.new_table_iterator(WRITE_CF, false, false, None);
-        iter.seek(start_inner);
-
-        while keys.len() < max_keys && iter.valid() {
-            let key = iter.key();
-            if key >= end_inner {
-                break;
-            } else if key > start_inner {
-                cumulative += key.len() + iter.value().value_len();
-                prefix_sizes.push(cumulative);
-                keys.push(OwnedInnerKey::new(Bytes::copy_from_slice(key.deref())));
-            }
-            iter.next();
-        }
-
-        let scanned_keys_num = keys.len();
-        info!("finding a half-split key in range";
-            "start_inner" => log_wrappers::Value::key(start_inner.deref()),
-            "end_inner" => log_wrappers::Value::key(end_inner.deref()),
-            "scanned_keys_num" => scanned_keys_num,
-            "cumulative" => cumulative,
-        );
-        HALF_SPLIT_RANGE_KEY_SCAN_HISTOGRAM.observe(scanned_keys_num as f64);
-
-        if keys.is_empty() {
-            return None;
-        }
-
-        let half = cumulative / 2;
-        let pos = prefix_sizes
-            .partition_point(|&s| s < half)
-            .min(keys.len() - 1);
-
-        Some(self.data.to_outer_key(keys[pos].as_ref()))
     }
 
     pub fn get_keyspace_id(&self) -> u32 {
@@ -2726,6 +2721,82 @@ impl Iterator {
 
     pub fn take_iter_stats(&mut self) -> IterStats {
         std::mem::take(&mut self.iter_stats)
+    }
+}
+
+struct MergedIterator {
+    iters: Vec<Iterator>,
+    heap: BinaryHeap<KeyEntry>,
+}
+
+impl MergedIterator {
+    fn new(snap: &SnapAccess, cfs: &[usize], start_key: &[u8]) -> MergedIterator {
+        let mut iters = Vec::with_capacity(cfs.len());
+        let mut heap = BinaryHeap::with_capacity(cfs.len());
+        for (pos, cf) in cfs.iter().enumerate() {
+            let mut iter = snap.new_iterator(*cf, false, false, None, false);
+            iter.seek(start_key);
+            let val_len = iter.val().len();
+            heap.push(KeyEntry::new(iter.key(), pos, &val_len));
+            iters.push(iter);
+        }
+        MergedIterator { iters, heap }
+    }
+
+    fn next(&mut self) -> Option<KeyEntry> {
+        let pos = match self.heap.peek() {
+            None => return None,
+            Some(e) => e.pos,
+        };
+        let iter = &mut self.iters[pos];
+        iter.next();
+        if iter.valid() {
+            let val_len = iter.val().len();
+            let mut e = KeyEntry::new(iter.key(), pos, &val_len);
+            let mut front = self.heap.peek_mut().unwrap();
+            mem::swap(&mut e, &mut *front);
+            Some(e)
+        } else {
+            self.heap.pop()
+        }
+    }
+}
+
+#[derive(PartialEq, Eq)]
+pub struct KeyEntry {
+    key: Key,
+    pos: usize,
+    value_size: usize,
+}
+
+impl KeyEntry {
+    pub fn new(key: &[u8], pos: usize, value_size: &usize) -> KeyEntry {
+        KeyEntry {
+            key: Key::from_encoded_slice(key),
+            pos,
+            value_size: *value_size,
+        }
+    }
+
+    pub fn key(&self) -> &[u8] {
+        self.key.as_encoded().as_slice()
+    }
+
+    pub fn entry_size(&self) -> usize {
+        self.value_size + self.key.len()
+    }
+}
+
+impl PartialOrd for KeyEntry {
+    fn partial_cmp(&self, rhs: &KeyEntry) -> Option<std::cmp::Ordering> {
+        // BinaryHeap is max heap, so we have to reverse order to get a min heap.
+        Some(self.key.cmp(&rhs.key).reverse())
+    }
+}
+
+impl Ord for KeyEntry {
+    fn cmp(&self, rhs: &KeyEntry) -> std::cmp::Ordering {
+        self.partial_cmp(rhs).unwrap()
     }
 }
 

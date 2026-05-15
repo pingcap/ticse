@@ -1503,13 +1503,8 @@ impl<'a> PeerMsgHandler<'a> {
             CHECK_SPILT_COUNTER.fail.inc();
             return;
         };
-        if let Some(split_key) =
-            snap.find_half_split_key_in_range(start_key.as_encoded(), end_key.as_encoded())
-        {
-            self.ctx
-                .global
-                .router
-                .ask_load_split(region, Key::from_encoded(split_key));
+        if let Some(split_key) = snap.find_half_split_key_in_range(start_key, end_key) {
+            self.ctx.global.router.ask_load_split(region, split_key);
             CHECK_SPILT_COUNTER.success.inc();
         } else {
             debug!(
