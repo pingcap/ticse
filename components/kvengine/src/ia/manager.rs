@@ -499,7 +499,7 @@ impl IaManagerCore {
 
         // Throttle before reserving remote-read memory so rate-limit waits do
         // not hold memory admission permits.
-        self.io_limiter.throttle_remote_read(ident.size()).await;
+        let remote_read_charge = self.io_limiter.throttle_remote_read(ident.size()).await;
         if deadline.is_some_and(|d| d.check().is_err()) {
             return Err(Error::DeadlineExceeded(format!(
                 "throttle remote read timeout: {ident}"
@@ -526,6 +526,7 @@ impl IaManagerCore {
             .with_end_off(ident.end_off);
         let _enter = dfs.get_runtime().enter();
         let data = dfs.read_file(ident.file_id, opts).await?;
+        remote_read_charge.commit();
         Ok((data, memory_permit))
     }
 
