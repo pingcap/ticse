@@ -1812,21 +1812,26 @@ where
     A::Storage: Store,
 {
     let local = fetch_row_from_store(store, table_row_key)?;
-    if local.1.is_some() || accessor.is_none() {
+    let Some(accessor) = accessor else {
+        return Ok(local);
+    };
+    if local.1.is_some() {
         return Ok(local);
     }
-    fetch_row_from_region_storage(accessor.unwrap(), table_row_key).await
+    let lookup_row_key = local.0.clone();
+    fetch_row_from_region_storage(accessor, table_row_key, &lookup_row_key).await
 }
 
 async fn fetch_row_from_region_storage<A>(
     accessor: &A,
     table_row_key: &[u8],
+    lookup_row_key: &[u8],
 ) -> Result<(Vec<u8>, Option<Vec<u8>>)>
 where
     A: RegionStorageAccessor,
     A::Storage: Store,
 {
-    let key = Key::from_raw(table_row_key);
+    let key = Key::from_raw(lookup_row_key);
     let region = match accessor.find_region_by_key(key.as_encoded()).await {
         FindRegionResult::Found {
             region,
@@ -1834,23 +1839,25 @@ where
         } => region,
         FindRegionResult::Found { region, role } => {
             return Err(Error::Other(format!(
-                "DB9 row fetch requires local leader region access for row_key={}, found role {:?} in region {}",
+                "DB9 row fetch requires local leader region access for row_key={}, lookup_row_key={}, found role {:?} in region {}",
                 hex::encode(table_row_key),
+                hex::encode(lookup_row_key),
                 role,
                 region.get_id(),
             )));
         }
         FindRegionResult::NotFound { next_region_start } => {
             return Err(Error::Other(format!(
-                "DB9 row fetch could not locate a local region for row_key={}, next_region_start={}",
+                "DB9 row fetch could not locate a local region for row_key={}, lookup_row_key={}, next_region_start={}",
                 hex::encode(table_row_key),
+                hex::encode(lookup_row_key),
                 next_region_start.map(hex::encode).unwrap_or_default(),
             )));
         }
     };
 
     let mut storage = accessor
-        .get_local_region_storage(&region, &[build_point_key_range(table_row_key)])
+        .get_local_region_storage(&region, &[build_point_key_range(lookup_row_key)])
         .await
         .map_err(Error::from)?;
     fetch_row_from_store(&mut storage, table_row_key)
@@ -2674,7 +2681,7 @@ fn snapshot_scoped_txn_raw_key_leaves_unprefixed_snapshots_unchanged() {
 #[cfg(test)]
 #[derive(Clone)]
 struct FixtureRegionStorageAccessor {
-    raw_key: Vec<u8>,
+    lookup_raw_key: Vec<u8>,
     region: kvproto::metapb::Region,
     original_region_id: Option<u64>,
     data: std::collections::BTreeMap<Key, Vec<u8>>,
@@ -2686,7 +2693,7 @@ impl RegionStorageAccessor for FixtureRegionStorageAccessor {
     type Storage = crate::storage::txn::FixtureStore;
 
     async fn find_region_by_key(&self, key: &[u8]) -> FindRegionResult {
-        assert_eq!(key, Key::from_raw(&self.raw_key).as_encoded());
+        assert_eq!(key, Key::from_raw(&self.lookup_raw_key).as_encoded());
         FindRegionResult::with_found(self.region.clone(), StateRole::Leader)
     }
 
@@ -2697,8 +2704,8 @@ impl RegionStorageAccessor for FixtureRegionStorageAccessor {
     ) -> tidb_query_common::storage::Result<Self::Storage> {
         assert_eq!(region.get_id(), self.region.get_id());
         assert_eq!(key_ranges.len(), 1);
-        assert_eq!(key_ranges[0].get_start(), self.raw_key.as_slice());
-        let mut end = self.raw_key.clone();
+        assert_eq!(key_ranges[0].get_start(), self.lookup_raw_key.as_slice());
+        let mut end = self.lookup_raw_key.clone();
         convert_to_prefix_next(&mut end);
         assert_eq!(key_ranges[0].get_end(), end.as_slice());
         Ok(crate::storage::txn::FixtureStore::new(
@@ -2732,7 +2739,7 @@ fn row_fetch_uses_region_storage_accessor() {
     let mut data = std::collections::BTreeMap::new();
     data.insert(Key::from_raw(&raw_key), b"row".to_vec());
     let accessor = FixtureRegionStorageAccessor {
-        raw_key: raw_key.clone(),
+        lookup_raw_key: raw_key.clone(),
         region: kvproto::metapb::Region {
             id: 7,
             ..Default::default()
@@ -2742,7 +2749,37 @@ fn row_fetch_uses_region_storage_accessor() {
     };
 
     let (snapshot_row_key, row_bytes) =
-        futures::executor::block_on(fetch_row_from_region_storage(&accessor, &raw_key)).unwrap();
+        futures::executor::block_on(fetch_row_from_region_storage(&accessor, &raw_key, &raw_key))
+            .unwrap();
+
+    assert_eq!(snapshot_row_key, raw_key);
+    assert_eq!(row_bytes, Some(b"row".to_vec()));
+}
+
+#[cfg(test)]
+#[test]
+fn row_fetch_uses_scoped_key_for_region_lookup() {
+    let raw_key = b"d_\0\0\0\0\0\0\0\x01_t_demo".to_vec();
+    let mut lookup_raw_key = ApiV2::get_txn_keyspace_prefix(42);
+    lookup_raw_key.extend_from_slice(&raw_key);
+    let mut data = std::collections::BTreeMap::new();
+    data.insert(Key::from_raw(&raw_key), b"row".to_vec());
+    let accessor = FixtureRegionStorageAccessor {
+        lookup_raw_key: lookup_raw_key.clone(),
+        region: kvproto::metapb::Region {
+            id: 9,
+            ..Default::default()
+        },
+        original_region_id: Some(7),
+        data,
+    };
+
+    let (snapshot_row_key, row_bytes) = futures::executor::block_on(fetch_row_from_region_storage(
+        &accessor,
+        &raw_key,
+        &lookup_raw_key,
+    ))
+    .unwrap();
 
     assert_eq!(snapshot_row_key, raw_key);
     assert_eq!(row_bytes, Some(b"row".to_vec()));
@@ -2797,7 +2834,7 @@ fn row_fetch_allows_cross_region_storage_accessor() {
     let mut data = std::collections::BTreeMap::new();
     data.insert(Key::from_raw(&raw_key), b"row".to_vec());
     let accessor = FixtureRegionStorageAccessor {
-        raw_key: raw_key.clone(),
+        lookup_raw_key: raw_key.clone(),
         region: kvproto::metapb::Region {
             id: 8,
             ..Default::default()
@@ -2807,7 +2844,8 @@ fn row_fetch_allows_cross_region_storage_accessor() {
     };
 
     let (snapshot_row_key, row_bytes) =
-        futures::executor::block_on(fetch_row_from_region_storage(&accessor, &raw_key)).unwrap();
+        futures::executor::block_on(fetch_row_from_region_storage(&accessor, &raw_key, &raw_key))
+            .unwrap();
 
     assert_eq!(snapshot_row_key, raw_key);
     assert_eq!(row_bytes, Some(b"row".to_vec()));
