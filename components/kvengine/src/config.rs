@@ -5,6 +5,7 @@ use std::{
     error::Error,
 };
 
+use online_config::OnlineConfig;
 use serde::{Deserialize, Serialize};
 use tikv_util::config::{AbsoluteOrPercentSize, ReadableDuration};
 
@@ -66,77 +67,102 @@ impl Default for PerKeyspaceConfig {
     }
 }
 
-#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug, OnlineConfig)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
 pub struct Config {
     /// The maximum delay duration for delete range.
+    #[online_config(skip)]
     pub max_del_range_delay: ReadableDuration,
+    #[online_config(skip)]
     pub compaction_request_version: u32,
     /// The ratio threshold of tombstone entries to trigger compaction.
+    #[online_config(skip)]
     pub compaction_tombs_ratio: f64,
     /// The number threshold of tombstone entries to trigger compaction.
+    #[online_config(skip)]
     pub compaction_tombs_count: u64,
 
     /// The remote worker address to run analyze and checksum requests.
+    #[online_config(skip)]
     pub remote_worker_addr: String,
 
     /// The remote coprocessor address to run heavy coprocessor requests.
+    #[online_config(skip)]
     pub remote_coprocessor_addr: String,
 
     /// The minimum number of blocks for a coprocessor request to be run on
     /// remote worker.
+    #[online_config(skip)]
     pub remote_coprocessor_min_blocks_size: usize,
 
     /// Always send to remote coprocessor if the number of ranges reach this
     /// value.
+    #[online_config(skip)]
     pub remote_coprocessor_num_ranges: usize,
 
     /// The minimum duration for a coprocessor request to be run on remote.
     /// Currently, it is used by DAG that matches lazy remote pattern and
     /// dynamically determines whether to run on remote or local.
+    #[online_config(skip)]
     pub remote_coprocessor_min_process_duration: ReadableDuration,
 
     /// If enabled, flush large L0 file will split into multiple files.
+    #[online_config(skip)]
     pub flush_split_l0: bool,
 
     /// If enabled, columnar table will not be loaded. Used for troubleshooting.
+    #[online_config(skip)]
     pub ignore_columnar_table_load: bool,
     /// Enable building columnar table. Default is false.
+    #[online_config(skip)]
     pub build_columnar: bool,
     /// Enable building fts index. Default is false.
+    #[online_config(skip)]
     pub build_fts_index: bool,
     /// Enable columnar table read. Default is false.
+    #[online_config(skip)]
     pub read_columnar: bool,
     /// Enable gc lock and extra cf. Default is false.
+    #[online_config(skip)]
     pub gc_lock_extra_cf: bool,
 
+    #[online_config(skip)]
     pub txn_file_worker_pool_size: Option<usize>,
 
     /// Concurrency per core for loading dfs files.
+    #[online_config(skip)]
     pub dfs_load_concurrency_per_core: usize,
     /// Concurrency per request (e.g. prepare change set) for loading dfs files.
+    #[online_config(skip)]
     pub dfs_load_concurrency_per_request: usize,
 
     /// the capacity of open fd cache.
+    #[online_config(skip)]
     pub fd_cache_capacity: usize,
 
     /// the capacity of value cache.
+    #[online_config(skip)]
     pub value_cache_capacity: AbsoluteOrPercentSize,
     /// When enabled, cache hit will double check by reading from the snapshot.
+    #[online_config(skip)]
     pub value_cache_double_check: bool,
 
     /// the capacity of table meta cache.
+    #[online_config(skip)]
     pub columnar_meta_cache_capacity: AbsoluteOrPercentSize,
 
     /// The panic regions threshold of the table to auto blacklist.
+    #[online_config(skip)]
     pub table_auto_blacklist_threshold: u64,
 
     /// The panic tables threshold of the keyspace to auto blacklist.
+    #[online_config(skip)]
     pub keyspace_auto_blacklist_threshold: u64,
 
     /// Memory ratio for dfs file loading (0.0-1.0), used to calculate
     /// memory limit for file loading based on system memory.
+    #[online_config(skip)]
     pub dfs_load_memory_ratio: f64,
 
     /// Open-file cache TTL (seconds).
@@ -146,27 +172,37 @@ pub struct Config {
     /// maintenance may close it and reclaim local resources. This does NOT
     /// delete data files; it only evicts/closes cached open handles.
     /// Default: 1800s (30 minutes).
+    #[online_config(skip)]
     pub file_ttl: u64,
 
+    #[online_config(skip)]
     pub checksum_type: ChecksumType,
 
+    #[online_config(skip)]
     pub block_cache_type: BlockCacheType,
 
     /// Support multiple disks. files will be distributed to different dirs by
     /// hash.
+    #[online_config(skip)]
     pub extra_dirs: Vec<String>,
 
+    #[online_config(skip)]
     pub per_keyspace_configs: Vec<PerKeyspaceConfig>,
 
     /// Enable IA by setting `ia.mem_cap > 0 && ia.disk_cap > 0`.
+    #[online_config(submodule)]
     pub ia: IaConfig,
 
+    #[online_config(skip)]
     pub blob_table_build_options: BlobTableBuildOptions,
 
+    #[online_config(skip)]
     pub columnar_table_build_options: ColumnarTableBuildOptions,
 
+    #[online_config(skip)]
     pub vector_index_build_options: VectorIndexBuildOptions,
 
+    #[online_config(skip)]
     pub fts_build_options: FtsBuildOptions,
     // Note: Fields of simple (not structure) type can not be the last. Otherwise serializing the
     // config will meet the "ValueAfterTable" error.
