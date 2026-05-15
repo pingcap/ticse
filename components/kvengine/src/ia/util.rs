@@ -195,7 +195,7 @@ impl LocalStore for LocalFileStore {
         let tmp_path = dir.join(tmp_filename);
         let mut f = fs::File::create(&tmp_path).table_ctx(file_id, format!("create_tmp.{key}"))?;
 
-        self.io_limiter.throttle_local_write(data.len() as u64);
+        let local_write_charge = self.io_limiter.throttle_local_write(data.len() as u64);
         f.write_all(&data)
             .table_ctx(file_id, format!("write_tmp.{key}"))?;
         f.sync_data()
@@ -203,6 +203,7 @@ impl LocalStore for LocalFileStore {
 
         let path = dir.join(key);
         fs::rename(&tmp_path, &path).table_ctx(file_id, format!("rename.{key}"))?;
+        local_write_charge.commit();
 
         debug!("FileDataStore.save"; "file_id" => file_id, "key" => key, "path" => ?path);
         Ok(())
