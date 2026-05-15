@@ -18,7 +18,7 @@ use tikv_util::{
 
 use crate::{
     RaftRouter,
-    store::{Callback, CasualMessage, PeerMsg, PeerTag, RegionIdVer, StoreMsg},
+    store::{Callback, CasualMessage, PeerMsg, PeerTag, RegionIdVer, SplitSource, StoreMsg},
 };
 
 pub enum SchemaTask {
@@ -166,7 +166,7 @@ impl SchemaRunner {
             region_epoch: region.get_region_epoch().clone(),
             split_keys,
             callback: Callback::None,
-            source: "schema".into(),
+            source: SplitSource::Schema,
         };
         self.router.send(shard.id, PeerMsg::CasualMessage(msg));
     }

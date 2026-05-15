@@ -584,7 +584,7 @@ fn test_half_split_region() {
         handler.on_schedule_half_split_region(
             region.get_region_epoch().clone(),
             CheckPolicy::Usekey,
-            "pd",
+            SplitSource::Pd("test".to_owned()),
         );
         wait_for_task_completion(&pd_scheduler);
         assert_eq!(rx.len(), 0, "expected no task scheduled since not leader");
@@ -605,7 +605,7 @@ fn test_half_split_region() {
         handler.on_schedule_half_split_region(
             region.get_region_epoch().clone(),
             CheckPolicy::Usekey,
-            "pd",
+            SplitSource::Pd("test".to_owned()),
         );
         wait_for_task_completion(&pd_scheduler);
         assert_eq!(rx.len(), 0, "expected no task scheduled due to stale epoch");
@@ -622,7 +622,7 @@ fn test_half_split_region() {
         handler.on_schedule_half_split_region(
             region.get_region_epoch().clone(),
             CheckPolicy::Usekey,
-            "pd",
+            SplitSource::Pd("test".to_owned()),
         );
         wait_for_task_completion(&pd_scheduler);
         assert_eq!(
@@ -653,7 +653,7 @@ fn test_half_split_region() {
         handler.on_schedule_half_split_region(
             region.get_region_epoch().clone(),
             CheckPolicy::Usekey,
-            "pd",
+            SplitSource::Pd("test".to_owned()),
         );
 
         // A split key is found,
@@ -690,7 +690,7 @@ fn test_half_split_region() {
         handler.on_schedule_half_split_region(
             region.get_region_epoch().clone(),
             CheckPolicy::Usekey,
-            "pd",
+            SplitSource::Pd("test".to_owned()),
         );
 
         wait_for_task_completion(&pd_scheduler);
@@ -705,7 +705,7 @@ fn test_half_split_region() {
         handler.on_schedule_half_split_region(
             region.get_region_epoch().clone(),
             CheckPolicy::Usekey,
-            "pd",
+            SplitSource::Pd("test".to_owned()),
         );
 
         wait_for_task_completion(&pd_scheduler);
@@ -728,7 +728,7 @@ fn test_half_split_region() {
         handler.on_schedule_half_split_region(
             region.get_region_epoch().clone(),
             CheckPolicy::Usekey,
-            "pd",
+            SplitSource::Pd("test".to_owned()),
         );
 
         wait_for_task_completion(&pd_scheduler);

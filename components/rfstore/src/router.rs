@@ -17,7 +17,7 @@ use crate::{
     Result as RaftStoreResult,
     store::{
         Callback, CasualMessage, CasualRouter, LocalReader, PeerMsg, ProposalRouter, RaftCommand,
-        SignificantMsg, StoreMsg, StoreRouter,
+        SignificantMsg, SplitSource, StoreMsg, StoreRouter,
     },
 };
 
@@ -156,7 +156,7 @@ impl RaftRouter {
         }
     }
 
-    pub fn ask_split(&self, region: &Region, split_key: Key) {
+    pub fn ask_load_split(&self, region: &Region, split_key: Key) {
         Self::send(
             self,
             region.get_id(),
@@ -164,7 +164,7 @@ impl RaftRouter {
                 region_epoch: region.get_region_epoch().clone(),
                 split_keys: vec![split_key.into_encoded()],
                 callback: Callback::None,
-                source: "split_checker_by_load".into(),
+                source: SplitSource::Load,
             }),
         )
     }

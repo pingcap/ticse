@@ -84,7 +84,7 @@ use crate::{
     RaftRouter, RaftStoreRouter,
     store::{
         Callback, CasualMessage, Config as RfStoreConfig, CpuUtilCollector, PeerMsg, PeerTag,
-        RegionIdVer, RegionMap, SplitValidator, StoreInfo, StoreMsg,
+        RegionIdVer, RegionMap, SplitSource, SplitValidator, StoreInfo, StoreMsg,
         encode_split_flag_encryption_keys, encode_split_flag_encryption_metas, raw_end_key,
         raw_start_key,
         worker::split_controller::{
@@ -1859,13 +1859,13 @@ impl PdRunner {
                             region_epoch: epoch,
                             split_keys: split_region.take_keys().into(),
                             callback: Callback::None,
-                            source: "pd".into(),
+                            source: SplitSource::Pd("heartbeat.use_key".to_owned()),
                         }
                     } else {
                         CasualMessage::HalfSplitRegion {
                             region_epoch: epoch,
                             policy: split_region.get_policy(),
-                            source: "pd",
+                            source: SplitSource::Pd("heartbeat.half_split".to_owned()),
                         }
                     };
                     router.send(region_id, PeerMsg::CasualMessage(msg));
@@ -2379,7 +2379,7 @@ impl Runnable for PdRunner {
                         };
                         // Try to split the region with the given split key.
                         if let Some(split_key) = split_info.split_key {
-                            router.ask_split(&region, split_key);
+                            router.ask_load_split(&region, split_key);
                         // Try to split the region on half within the given key
                         // range if there is no `split_key` been given.
                         } else if let (Some(start_key), Some(end_key)) =

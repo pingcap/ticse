@@ -63,7 +63,8 @@ use crate::{
         PEER_TICK_CHECK_LONG, PEER_TICK_MAINTENANCE, PEER_TICK_PD_HEARTBEAT, PEER_TICK_RAFT,
         PEER_TICK_RAFT_LOG_GC, PEER_TICK_SPLIT_CHECK, PdTask, PeerMsg, PersistReady,
         RAFT_INIT_LOG_INDEX, RaftApplyState, RaftCommand, RaftContext, ReadIndexContext,
-        SignificantMsg, SnapState, StoreMeta, StoreMsg, Ticker, TrimOverBoundParameter,
+        SignificantMsg, SnapState, SplitSource, StoreMeta, StoreMsg, Ticker,
+        TrimOverBoundParameter,
         cmd_resp::{bind_term, message_error, new_error, new_with_key_error},
         ingest::convert_sst,
         load_last_peer_state,
@@ -330,7 +331,7 @@ impl<'a> PeerMsgHandler<'a> {
                 callback,
                 source,
             } => {
-                self.on_prepare_split_region(region_epoch, split_keys, callback, &source);
+                self.on_prepare_split_region(region_epoch, split_keys, callback, source);
             }
             CasualMessage::HalfSplitRegion {
                 region_epoch,
@@ -1402,14 +1403,14 @@ impl<'a> PeerMsgHandler<'a> {
         &mut self,
         region_epoch: RegionEpoch,
         policy: CheckPolicy,
-        source: &str,
+        source: SplitSource,
     ) {
         info!(
             "on half split";
             "tag" => self.peer.tag(),
             "peer_id" => self.fsm.peer_id(),
             "policy" => ?policy,
-            "source" => source,
+            "source" => %source,
         );
         if !self.fsm.peer.is_leader() {
             // region on this store is no longer leader, skipped.
@@ -1505,7 +1506,7 @@ impl<'a> PeerMsgHandler<'a> {
             self.ctx
                 .global
                 .router
-                .ask_split(region, Key::from_encoded(split_key));
+                .ask_load_split(region, Key::from_encoded(split_key));
             CHECK_SPILT_COUNTER.success.inc();
         } else {
             debug!(
@@ -1741,7 +1742,7 @@ impl<'a> PeerMsgHandler<'a> {
         region_epoch: metapb::RegionEpoch,
         split_keys: Vec<Vec<u8>>,
         cb: Callback,
-        source: &str,
+        source: SplitSource,
     ) {
         if let Err(e) = self.validate_split_region(&region_epoch, &split_keys) {
             info!(
@@ -1749,24 +1750,23 @@ impl<'a> PeerMsgHandler<'a> {
                 "tag" => self.peer.tag(),
                 "peer_id" => self.fsm.peer_id(),
                 "split_keys" => %KeysInfoFormatter(split_keys.iter()),
-                "source" => source,
+                "source" => %source,
                 "error" => ?e,
             );
             let (resp, key_errs) = new_with_key_error(e);
             cb.invoke_with_response_ext(resp, key_errs);
             return;
         }
-        let split_reason = match source {
-            "split_checker_by_size" => SplitReason::Size,
-            "split_checker_by_load" => SplitReason::Load,
-            _ => SplitReason::Admin,
+        let split_reason = match &source {
+            SplitSource::Load => SplitReason::Load,
+            SplitSource::Schema | SplitSource::Pd(_) | SplitSource::Peer(_) => SplitReason::Admin,
         };
         info!(
             "on split";
             "tag" => self.peer.tag(),
             "peer_id" => self.fsm.peer_id(),
             "split_keys" => %KeysInfoFormatter(split_keys.iter()),
-            "source" => source,
+            "source" => %source,
         );
         let task = PdTask::AskBatchSplit {
             region: self.region().clone(),
