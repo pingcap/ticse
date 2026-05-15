@@ -5,12 +5,12 @@ use collections::HashMap;
 use txn_types::{Key, TimeStamp};
 
 use crate::storage::{
+    Snapshot, Statistics,
     txn::{
+        ProcessResult, Result,
         async_batch_resolve_lock::AsyncResolveLockTask,
         commands::{Command, CommandExt, ReadCommand, TypedCommand},
-        ErrorInner, ProcessResult, Result,
     },
-    Snapshot, Statistics,
 };
 
 command! {
@@ -47,9 +47,7 @@ impl<S: Snapshot + 'static> ReadCommand<S> for ResolveLockAsync {
         _statistics: &mut Statistics,
     ) -> Result<ProcessResult> {
         if self.txn_status.is_empty() {
-            return Err(
-                ErrorInner::Other(box_err!("resolve lock async txn_status is empty")).into(),
-            );
+            return Ok(ProcessResult::Res);
         }
         Ok(ProcessResult::AsyncResolveLockTask {
             task: AsyncResolveLockTask::new(self.ctx, self.txn_status),
@@ -63,7 +61,7 @@ mod tests {
     use crate::storage::{Engine, TestEngineBuilder};
 
     #[test]
-    fn test_process_read_rejects_empty_txn_status() {
+    fn test_process_read_returns_res_for_empty_txn_status() {
         let mut engine = TestEngineBuilder::new().build().unwrap();
         let snapshot = engine.snapshot(Default::default()).unwrap();
         let mut statistics = Statistics::default();
@@ -72,7 +70,7 @@ mod tests {
             _ => unreachable!(),
         };
 
-        let err = command.process_read(snapshot, &mut statistics).unwrap_err();
-        assert!(format!("{:?}", err).contains("resolve lock async txn_status is empty"));
+        let result = command.process_read(snapshot, &mut statistics).unwrap();
+        assert!(matches!(result, ProcessResult::Res));
     }
 }

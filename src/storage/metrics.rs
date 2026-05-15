@@ -10,7 +10,7 @@ use lazy_static::lazy_static;
 use pd_client::BucketMeta;
 use prometheus::*;
 use prometheus_static_metric::*;
-use raftstore::store::{util::build_key_range, ReadStats};
+use raftstore::store::{ReadStats, util::build_key_range};
 
 use crate::{
     server::metrics::{GcKeysCF as ServerGcKeysCF, GcKeysDetail as ServerGcKeysDetail},
@@ -278,6 +278,8 @@ make_auto_flush_static_metric! {
         task,
         txn,
         task_dropped,
+        inflight_expired,
+        inflight_missing,
     }
 
     pub label_enum AsyncResolveLockInqueueType {
@@ -475,7 +477,7 @@ lazy_static! {
     pub static ref ASYNC_RESOLVE_LOCK_BG_SCHEDULE_COUNTER_VEC: IntCounterVec =
         register_int_counter_vec!(
             "tikv_scheduler_async_resolve_lock_bg_schedule_total",
-            "Total number of async resolve lock background scheduled tasks, scheduled txn statuses, and dropped tasks by type.",
+            "Total number of async resolve lock background scheduled tasks, scheduled txn statuses, dropped tasks, and inflight cleanup events by type.",
             &["type"]
         )
         .unwrap();

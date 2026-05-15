@@ -20,14 +20,15 @@ use crate::{
     storage,
     storage::{
         metrics::{
-            AsyncResolveLockBgScheduleType, AsyncResolveLockDequeueType,
-            AsyncResolveLockInqueueType, ASYNC_RESOLVE_LOCK_BG_SCHEDULE_COUNTER_VEC_STATIC,
+            ASYNC_RESOLVE_LOCK_BG_SCHEDULE_COUNTER_VEC_STATIC,
             ASYNC_RESOLVE_LOCK_DEQUEUE_COUNTER_VEC_STATIC,
             ASYNC_RESOLVE_LOCK_INQUEUE_COUNTER_VEC_STATIC, ASYNC_RESOLVE_LOCK_QUEUE_SIZE_GAUGE_VEC,
+            AsyncResolveLockBgScheduleType, AsyncResolveLockDequeueType,
+            AsyncResolveLockInqueueType,
         },
         txn::{
-            commands::{ResolveLockReadPhase, TypedCommand},
             Error, ErrorInner,
+            commands::{ResolveLockReadPhase, TypedCommand},
         },
     },
 };
@@ -117,6 +118,8 @@ impl fmt::Debug for AsyncResolveLockBatch {
 }
 
 impl AsyncResolveLockBatch {
+    const REQUEST_SOURCE: &'static str = "internal_async_batch_resolve_lock";
+
     /// Creates a pending batch with a fixed first-seen timestamp.
     #[inline]
     fn new(ctx: &Context, txn_status: HashMap<TimeStamp, TimeStamp>, first_seen: Instant) -> Self {
@@ -156,7 +159,7 @@ impl AsyncResolveLockBatch {
         batch_ctx.set_keyspace_name(ctx.get_keyspace_name().to_owned());
         batch_ctx.set_priority(CommandPri::Low);
         batch_ctx.set_not_fill_cache(true);
-        batch_ctx.set_request_source("internal_async_batch_resolve_lock".to_owned());
+        batch_ctx.set_request_source(Self::REQUEST_SOURCE.to_owned());
         batch_ctx
     }
 
@@ -166,22 +169,11 @@ impl AsyncResolveLockBatch {
         AsyncResolveLockBatchKey::from_context(&self.ctx)
     }
 
-    /// Returns the target region id of this batch.
-    #[inline]
-    pub fn region_id(&self) -> u64 {
-        self.ctx.region_id
-    }
-
     /// Returns the number of unique txn statuses currently merged into this
     /// batch.
     #[inline]
     pub fn txn_count(&self) -> usize {
         self.txn_status.len()
-    }
-
-    #[inline]
-    pub fn txn_status(&self) -> &HashMap<TimeStamp, TimeStamp> {
-        &self.txn_status
     }
 
     /// Returns whether `incoming` can replace `current` as a strictly newer
@@ -223,7 +215,7 @@ impl AsyncResolveLockBatch {
             match self.txn_status.get(&start_ts) {
                 Some(existing_commit_ts) if *existing_commit_ts == commit_ts => {}
                 Some(existing_commit_ts) => {
-                    warn!(
+                    error!(
                         "async resolve lock signal has conflicting txn status";
                         "key" => ?self.key(),
                         "start_ts" => ?start_ts,
@@ -265,7 +257,16 @@ pub struct AsyncResolveLockInflightToken {
 struct AsyncResolveLockInflightBatch {
     /// Id matched by `AsyncResolveLockInflightToken`.
     id: u64,
+    /// Time when the batch was dispatched to scheduler.
+    started_at: Instant,
     /// Txn final statuses already being resolved by this inflight batch.
+    txn_status: HashMap<TimeStamp, TimeStamp>,
+}
+
+#[derive(Debug)]
+struct ExpiredAsyncResolveLockInflightBatch {
+    token: AsyncResolveLockInflightToken,
+    started_at: Instant,
     txn_status: HashMap<TimeStamp, TimeStamp>,
 }
 
@@ -437,9 +438,7 @@ impl AsyncResolveLockQueue {
         &mut self,
         key: &AsyncResolveLockBatchKey,
     ) -> Option<AsyncResolveLockBatch> {
-        let Some(batch) = self.remove_pending_batch_from_map(key) else {
-            return None;
-        };
+        let batch = self.remove_pending_batch_from_map(key)?;
 
         if self.blocking_set.remove(key).is_none() {
             self.region_queue
@@ -462,6 +461,7 @@ impl AsyncResolveLockQueue {
             .or_default()
             .push(AsyncResolveLockInflightBatch {
                 id,
+                started_at: self.clock.now(),
                 txn_status: batch.txn_status.clone(),
             });
         self.inflight_task_count += 1;
@@ -541,7 +541,7 @@ impl AsyncResolveLockQueue {
             // `max_wait` forces it to be dispatched.
 
             let has_inflight = self.inflight_by_key.contains_key(&key);
-            let max_wait_reached = max_wait_instant.map_or(false, |inst| first_seen <= inst);
+            let max_wait_reached = max_wait_instant.is_some_and(|inst| first_seen <= inst);
             if has_inflight && !max_wait_reached {
                 let previous = self.blocking_set.insert(key, first_seen);
                 debug_assert!(
@@ -581,7 +581,7 @@ impl AsyncResolveLockQueue {
         let pending_txn_count = &mut self.pending_txn_count;
         self.blocking_set.retain(|key, first_seen| {
             let has_inflight = inflight_by_key.contains_key(key);
-            let max_wait_reached = max_wait_instant.map_or(false, |inst| *first_seen <= inst);
+            let max_wait_reached = max_wait_instant.is_some_and(|inst| *first_seen <= inst);
             if has_inflight && !max_wait_reached {
                 return true;
             }
@@ -605,16 +605,51 @@ impl AsyncResolveLockQueue {
     }
 
     /// Removes one completed inflight batch identified by its completion token.
-    pub fn complete_inflight(&mut self, token: &AsyncResolveLockInflightToken) {
-        let Some(inflight_batches) = self.inflight_by_key.get_mut(&token.key) else {
-            return;
-        };
-        let prev_cnt = inflight_batches.len();
-        inflight_batches.retain(|batch| batch.id != token.id);
-        self.inflight_task_count -= prev_cnt - inflight_batches.len();
+    fn complete_inflight(
+        &mut self,
+        token: &AsyncResolveLockInflightToken,
+    ) -> Option<AsyncResolveLockInflightBatch> {
+        let inflight_batches = self.inflight_by_key.get_mut(&token.key)?;
+        let index = inflight_batches
+            .iter()
+            .position(|batch| batch.id == token.id)?;
+        let inflight_batch = inflight_batches.remove(index);
+        self.inflight_task_count -= 1;
         if inflight_batches.is_empty() {
             self.inflight_by_key.remove(&token.key);
         }
+        Some(inflight_batch)
+    }
+
+    fn remove_expired_inflight(
+        &mut self,
+        now: Instant,
+        timeout: Duration,
+    ) -> Vec<ExpiredAsyncResolveLockInflightBatch> {
+        let mut expired = Vec::new();
+        self.inflight_by_key.retain(|key, inflight_batches| {
+            inflight_batches.retain(|batch| {
+                if now.saturating_duration_since(batch.started_at) <= timeout {
+                    return true;
+                }
+                expired.push(ExpiredAsyncResolveLockInflightBatch {
+                    token: AsyncResolveLockInflightToken {
+                        key: key.clone(),
+                        id: batch.id,
+                    },
+                    started_at: batch.started_at,
+                    txn_status: batch.txn_status.clone(),
+                });
+                false
+            });
+            !inflight_batches.is_empty()
+        });
+        debug_assert!(
+            self.inflight_task_count >= expired.len(),
+            "inflight task count must cover expired inflight batches"
+        );
+        self.inflight_task_count = self.inflight_task_count.saturating_sub(expired.len());
+        expired
     }
 
     /// Removes a pending batch by key and updates the aggregate pending txn
@@ -652,7 +687,7 @@ impl AsyncResolveLockQueue {
                 for inflight_batch in inflight_batches {
                     if let Some(existing_commit_ts) = inflight_batch.txn_status.get(&start_ts) {
                         if *existing_commit_ts != commit_ts {
-                            warn!(
+                            error!(
                                 "async resolve lock signal conflicts with inflight txn status";
                                 "key" => ?key,
                                 "start_ts" => ?start_ts,
@@ -700,13 +735,23 @@ impl AsyncResolveLockTask {
 }
 
 type ResolveLockBatchCallback = Box<dyn FnOnce(storage::Result<()>) + Send>;
+type AsyncResolveLockInflightCompleteResult = (AsyncResolveLockInflightToken, storage::Result<()>);
+
+#[derive(Debug)]
+struct RateLimitLogState {
+    /// Last time the event emitted a log.
+    last_log_at: Instant,
+    /// Number of logs skipped since `last_log_at` due to rate limiting.
+    skipped_log_count: u64,
+}
 
 pub struct BatchAsyncResolveWorker {
     task_rx: mpsc::Receiver<AsyncResolveLockTask>,
-    inflight_complete_tx: mpsc::UnboundedSender<AsyncResolveLockInflightToken>,
-    inflight_complete_rx: mpsc::UnboundedReceiver<AsyncResolveLockInflightToken>,
+    inflight_complete_tx: mpsc::UnboundedSender<AsyncResolveLockInflightCompleteResult>,
+    inflight_complete_rx: mpsc::UnboundedReceiver<AsyncResolveLockInflightCompleteResult>,
     queue: AsyncResolveLockQueue,
-    last_log_at_by_name: HashMap<&'static str, Instant>,
+    rate_limited_log_state_by_event_name: HashMap<&'static str, RateLimitLogState>,
+    last_inflight_cleanup_at: Option<Instant>,
 
     pending_batch_wait: Duration,
     pending_batch_max_wait: Duration,
@@ -721,9 +766,11 @@ impl BatchAsyncResolveWorker {
     const DEFAULT_TICKER_INTERVAL: Duration = Duration::from_millis(20);
     const DEFAULT_PENDING_BATCH_WAIT: Duration = Duration::from_millis(500);
     const DEFAULT_PENDING_BATCH_MAX_WAIT: Duration = Duration::from_millis(5000);
+    const DEFAULT_INFLIGHT_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+    const DEFAULT_INFLIGHT_CLEANUP_INTERVAL: Duration = Duration::from_secs(5);
     const DEFAULT_PENDING_BATCH_MAX_TXN_COUNT: usize = 512;
     const DEFAULT_MAX_PENDING_BATCH_COUNT: usize = 20 * 1024;
-    const DEFAULT_RATE_LIMITED_LOG_INTERVAL: Duration = Duration::from_secs(10);
+    const DEFAULT_RATE_LIMITED_LOG_INTERVAL: Duration = Duration::from_secs(1);
 
     pub fn new() -> (Self, mpsc::Sender<AsyncResolveLockTask>) {
         Self::new_with_params(
@@ -755,7 +802,8 @@ impl BatchAsyncResolveWorker {
                 pending_batch_max_wait,
                 pending_batch_max_txn_count,
                 max_pending_batch_count,
-                last_log_at_by_name: HashMap::default(),
+                rate_limited_log_state_by_event_name: HashMap::default(),
+                last_inflight_cleanup_at: None,
             },
             task_tx,
         )
@@ -801,13 +849,14 @@ impl BatchAsyncResolveWorker {
                     ASYNC_RESOLVE_LOCK_BG_SCHEDULE_COUNTER_VEC_STATIC
                         .get(AsyncResolveLockBgScheduleType::task_dropped)
                         .inc();
-                    self.log_rate_limited("batch_exceeds_limit", || {
+                    self.log_rate_limited("batch_exceeds_limit", |skipped_log_count| {
                         warn!(
                             "async resolve lock worker pending batch count exceeds the limit, dropping new task";
                             "pending_batch_count" => pending_batch_count,
                             "max_pending_batch_count" => max_pending_batch_count,
                             "region_id" => ctx.get_region_id(),
                             "txn_status" => ?txn_status,
+                            "skipped_log_count" => skipped_log_count,
                         );
                     });
                     return true;
@@ -845,22 +894,57 @@ impl BatchAsyncResolveWorker {
                         }
                     },
                     Err(err) => {
-                        error!(
-                            "failed to insert async resolve lock task into queue";
-                            "region" => ctx.get_region_id(),
-                            "error" => ?err,
-                        );
+                        self.log_rate_limited("queue_insert_failed", |skipped_log_count| {
+                            warn!(
+                                "failed to insert async resolve lock task into queue";
+                                "region" => ctx.get_region_id(),
+                                "error" => ?err,
+                                "skipped_log_count" => skipped_log_count,
+                            );
+                        });
                     },
                 }
             },
             completed = self.inflight_complete_rx.recv() => {
-                let Some(token) = completed else {
+                let Some((token, result)) = completed else {
                     return false;
                 };
-                self.queue.complete_inflight(&token);
+                let completed_batch = self.queue.complete_inflight(&token);
+                if completed_batch.is_none() {
+                    ASYNC_RESOLVE_LOCK_BG_SCHEDULE_COUNTER_VEC_STATIC
+                        .get(AsyncResolveLockBgScheduleType::inflight_missing)
+                        .inc();
+                    self.log_rate_limited(
+                        "inflight_missing",
+                        |skipped_log_count| {
+                            warn!(
+                                "async resolve lock inflight completion is not found";
+                                "inflight_token" => ?token,
+                                "skipped_log_count" => skipped_log_count,
+                            );
+                        },
+                    );
+                }
+                if let Err(err) = result {
+                    let txn_status = completed_batch.as_ref().map(|batch| &batch.txn_status);
+                    self.log_rate_limited(
+                        "background_task_failed",
+                        |skipped_log_count| {
+                            warn!(
+                                "async resolve lock background task failed";
+                                "inflight_token" => ?token,
+                                "region_id" => token.key.region_id,
+                                "txn_status" => ?txn_status,
+                                "error" => ?err,
+                                "skipped_log_count" => skipped_log_count,
+                            );
+                        },
+                    );
+                }
                 self.update_inflight_queue_size_metric();
             },
             _ = ticker.tick() => {
+                self.maybe_remove_expired_inflight_batches();
                 ready_tmp_buf.clear();
                 self.queue.take_ready_batches_from_pending(
                     self.pending_batch_wait,
@@ -876,27 +960,75 @@ impl BatchAsyncResolveWorker {
         true
     }
 
-    fn log_rate_limited<F>(&mut self, name: &'static str, log: F)
-    where
-        F: FnOnce(),
-    {
+    fn maybe_remove_expired_inflight_batches(&mut self) {
         let now = self.clock.now();
-        if let Some(last) = self.last_log_at_by_name.get(name) {
-            if now.saturating_duration_since(*last) < Self::DEFAULT_RATE_LIMITED_LOG_INTERVAL {
+        if let Some(last_cleanup_at) = self.last_inflight_cleanup_at {
+            if now.saturating_duration_since(last_cleanup_at)
+                < Self::DEFAULT_INFLIGHT_CLEANUP_INTERVAL
+            {
                 return;
             }
         }
-        self.last_log_at_by_name.insert(name, now);
-        log();
+        self.last_inflight_cleanup_at = Some(now);
+
+        for expired in self
+            .queue
+            .remove_expired_inflight(now, Self::DEFAULT_INFLIGHT_TIMEOUT)
+        {
+            ASYNC_RESOLVE_LOCK_BG_SCHEDULE_COUNTER_VEC_STATIC
+                .get(AsyncResolveLockBgScheduleType::inflight_expired)
+                .inc();
+            self.log_rate_limited("inflight_expired", |skipped_log_count| {
+                warn!(
+                    "async resolve lock inflight batch expired and is force removed";
+                    "inflight_token" => ?expired.token,
+                    "elapsed" => ?now.saturating_duration_since(expired.started_at),
+                    "timeout" => ?Self::DEFAULT_INFLIGHT_TIMEOUT,
+                    "txn_status" => ?expired.txn_status,
+                    "skipped_log_count" => skipped_log_count,
+                );
+            });
+        }
+    }
+
+    fn log_rate_limited<F>(&mut self, event_name: &'static str, log: F)
+    where
+        F: FnOnce(u64),
+    {
+        let now = self.clock.now();
+        let Some(state) = self
+            .rate_limited_log_state_by_event_name
+            .get_mut(event_name)
+        else {
+            self.rate_limited_log_state_by_event_name.insert(
+                event_name,
+                RateLimitLogState {
+                    last_log_at: now,
+                    skipped_log_count: 0,
+                },
+            );
+            log(0);
+            return;
+        };
+
+        if now.saturating_duration_since(state.last_log_at)
+            < Self::DEFAULT_RATE_LIMITED_LOG_INTERVAL
+        {
+            state.skipped_log_count = state.skipped_log_count.saturating_add(1);
+            return;
+        }
+
+        let skipped_log_count_to_report = state.skipped_log_count;
+        state.last_log_at = now;
+        state.skipped_log_count = 0;
+        log(skipped_log_count_to_report);
     }
 
     fn schedule_resolve_lock_command<S>(&mut self, scheduler: &S, batch: AsyncResolveLockBatch)
     where
         S: Fn(AsyncResolveLockBatch, ResolveLockBatchCallback) + Send + Sync + ?Sized,
     {
-        let region_id = batch.region_id();
         let txn_count = batch.txn_count();
-        let txn_status = batch.txn_status().clone();
         ASYNC_RESOLVE_LOCK_BG_SCHEDULE_COUNTER_VEC_STATIC
             .get(AsyncResolveLockBgScheduleType::task)
             .inc();
@@ -908,24 +1040,9 @@ impl BatchAsyncResolveWorker {
         scheduler(
             batch,
             Box::new(move |result| {
-                if complete_tx.send(inflight_token.clone()).is_err() {
-                    warn!(
-                        "async resolve lock worker completion receiver is closed";
-                        "inflight_token" => ?inflight_token,
-                        "region_id" => region_id,
-                        "txn_status" => ?txn_status,
-                    );
-                }
-
-                if let Err(err) = result {
-                    warn!(
-                        "async resolve lock background task failed";
-                        "inflight_token" => ?inflight_token,
-                        "region_id" => region_id,
-                        "txn_status" => ?txn_status,
-                        "error" => ?err,
-                    );
-                }
+                let _ = complete_tx.send((inflight_token, result));
+                // if complete_tx is closed, the worker must have been stopped,
+                // so just drop the result.
             }),
         );
     }
@@ -1092,7 +1209,6 @@ mod tests {
         let batch_ctx = &batch.ctx;
 
         assert_eq!(batch.key(), AsyncResolveLockBatchKey::from_context(&ctx));
-        assert_eq!(batch.region_id(), 2002);
         assert_eq!(batch.txn_count(), 1);
         assert_eq!(batch.first_seen, first_seen);
 
@@ -1557,6 +1673,7 @@ mod tests {
         let other_region_batch =
             AsyncResolveLockBatch::new(&other_region_ctx, txn_status(&[(20, 40)]), first_seen);
         let mut queue = AsyncResolveLockQueue::new();
+        set_queue_now(&mut queue, first_seen);
 
         // case: marking the first batch creates one inflight record and token.
         let token = queue.mark_inflight(&batch);
@@ -1567,6 +1684,7 @@ mod tests {
         let inflight_batches = queue.inflight_by_key.get(&token.key).unwrap();
         assert_eq!(inflight_batches.len(), 1);
         assert_eq!(inflight_batches[0].id, token.id);
+        assert_eq!(inflight_batches[0].started_at, first_seen);
         assert_eq!(inflight_batches[0].txn_status.get(&ts(10)), Some(&ts(20)));
         assert_eq!(queue.pending_batch_count(), 0);
         assert_eq!(queue.pending_txn_count(), 0);
@@ -1579,6 +1697,7 @@ mod tests {
         let inflight_batches = queue.inflight_by_key.get(&token.key).unwrap();
         assert_eq!(inflight_batches.len(), 2);
         assert_eq!(inflight_batches[1].id, same_region_token.id);
+        assert_eq!(inflight_batches[1].started_at, first_seen);
         assert_eq!(inflight_batches[1].txn_status.get(&ts(11)), Some(&ts(0)));
 
         // case: marking a batch for another region creates a separate inflight group.
@@ -1623,7 +1742,7 @@ mod tests {
             key: AsyncResolveLockBatchKey::from_context(&new_test_req_ctx(2004)),
             id: token.id,
         };
-        queue.complete_inflight(&missing_token);
+        assert!(queue.complete_inflight(&missing_token).is_none());
         assert_eq!(queue.inflight_task_count(), 3);
         assert_eq!(queue.inflight_by_key.len(), 2);
 
@@ -1633,27 +1752,72 @@ mod tests {
             key: token.key.clone(),
             id: other_region_token.id.wrapping_add(1),
         };
-        queue.complete_inflight(&wrong_id_token);
+        assert!(queue.complete_inflight(&wrong_id_token).is_none());
         assert_eq!(queue.inflight_task_count(), 3);
         assert_eq!(queue.inflight_by_key.get(&token.key).unwrap().len(), 2);
 
         // case: completing one of several batches for the same key keeps the group.
-        queue.complete_inflight(&token);
+        let completed = queue.complete_inflight(&token).unwrap();
+        assert_eq!(completed.id, token.id);
+        assert_eq!(completed.txn_status.get(&ts(10)), Some(&ts(20)));
         assert_eq!(queue.inflight_task_count(), 2);
         let inflight_batches = queue.inflight_by_key.get(&same_region_token.key).unwrap();
         assert_eq!(inflight_batches.len(), 1);
         assert_eq!(inflight_batches[0].id, same_region_token.id);
 
         // case: completing the last batch for a key removes that key's group.
-        queue.complete_inflight(&same_region_token);
+        let completed = queue.complete_inflight(&same_region_token).unwrap();
+        assert_eq!(completed.id, same_region_token.id);
+        assert_eq!(completed.txn_status.get(&ts(11)), Some(&ts(0)));
         assert_eq!(queue.inflight_task_count(), 1);
         assert!(!queue.inflight_by_key.contains_key(&same_region_token.key));
         assert!(queue.inflight_by_key.contains_key(&other_region_token.key));
 
         // case: completing the last inflight batch leaves the inflight queue empty.
-        queue.complete_inflight(&other_region_token);
+        let completed = queue.complete_inflight(&other_region_token).unwrap();
+        assert_eq!(completed.id, other_region_token.id);
+        assert_eq!(completed.txn_status.get(&ts(20)), Some(&ts(40)));
         assert_eq!(queue.inflight_task_count(), 0);
         assert!(queue.inflight_by_key.is_empty());
+    }
+
+    #[test]
+    fn test_queue_remove_expired_inflight_removes_only_timed_out_batches() {
+        let expired_ctx = new_test_req_ctx(2002);
+        let fresh_ctx = new_test_req_ctx(2003);
+        let base = Instant::now() + Duration::from_secs(60);
+        let fresh_started_at = base + Duration::from_secs(10);
+        let mut queue = AsyncResolveLockQueue::new();
+
+        set_queue_now(&mut queue, base);
+        let expired_batch = AsyncResolveLockBatch::new(&expired_ctx, txn_status(&[(10, 20)]), base);
+        let expired_token = queue.mark_inflight(&expired_batch);
+
+        set_queue_now(&mut queue, fresh_started_at);
+        let fresh_batch =
+            AsyncResolveLockBatch::new(&fresh_ctx, txn_status(&[(30, 40)]), fresh_started_at);
+        let fresh_token = queue.mark_inflight(&fresh_batch);
+        assert_eq!(queue.inflight_task_count(), 2);
+
+        let expired = queue.remove_expired_inflight(
+            base + BatchAsyncResolveWorker::DEFAULT_INFLIGHT_TIMEOUT + Duration::from_secs(1),
+            BatchAsyncResolveWorker::DEFAULT_INFLIGHT_TIMEOUT,
+        );
+        assert_eq!(expired.len(), 1);
+        assert_eq!(expired[0].token, expired_token);
+        assert_eq!(expired[0].started_at, base);
+        assert_eq!(expired[0].txn_status.get(&ts(10)), Some(&ts(20)));
+        assert_eq!(queue.inflight_task_count(), 1);
+        assert!(!queue.inflight_by_key.contains_key(&expired_token.key));
+        assert_eq!(
+            queue.inflight_by_key.get(&fresh_token.key).unwrap().len(),
+            1
+        );
+        assert!(queue.complete_inflight(&expired_token).is_none());
+        let completed = queue.complete_inflight(&fresh_token).unwrap();
+        assert_eq!(completed.id, fresh_token.id);
+        assert_eq!(completed.txn_status.get(&ts(30)), Some(&ts(40)));
+        assert_eq!(queue.inflight_task_count(), 0);
     }
 
     #[test]
@@ -1751,7 +1915,7 @@ mod tests {
 
         // case: after inflight completion, a min-waited retained batch becomes ready.
         ready.clear();
-        queue.complete_inflight(&blocked_token);
+        let _ = queue.complete_inflight(&blocked_token);
         queue.take_ready_batches_from_pending(min_wait, max_wait, &mut ready);
         assert_eq!(ready.len(), 1);
         assert_eq!(ready[0].key(), blocked_key);
@@ -2004,7 +2168,8 @@ mod tests {
         assert_eq!(worker.queue.pending_batch_count(), 0);
         assert_eq!(worker.queue.pending_txn_count(), 0);
         assert_eq!(worker.queue.inflight_task_count(), 0);
-        assert!(worker.last_log_at_by_name.is_empty());
+        assert!(worker.rate_limited_log_state_by_event_name.is_empty());
+        assert_eq!(worker.last_inflight_cleanup_at, None);
     }
 
     #[test]
@@ -2040,7 +2205,101 @@ mod tests {
         assert_eq!(worker.queue.pending_batch_count(), 0);
         assert_eq!(worker.queue.pending_txn_count(), 0);
         assert_eq!(worker.queue.inflight_task_count(), 0);
-        assert!(worker.last_log_at_by_name.is_empty());
+        assert!(worker.rate_limited_log_state_by_event_name.is_empty());
+        assert_eq!(worker.last_inflight_cleanup_at, None);
+    }
+
+    #[test]
+    fn test_worker_log_rate_limited_tracks_skipped_count_by_event_name() {
+        let (mut worker, _task_tx) = new_test_worker(8);
+        let base = Instant::now() + Duration::from_secs(60);
+        let mut event_a_skipped_counts = Vec::new();
+        let mut event_b_skipped_counts = Vec::new();
+
+        set_worker_now(&mut worker, base);
+        worker.log_rate_limited("event_a", |skipped_log_count| {
+            event_a_skipped_counts.push(skipped_log_count);
+        });
+        worker.log_rate_limited("event_a", |skipped_log_count| {
+            event_a_skipped_counts.push(skipped_log_count);
+        });
+        worker.log_rate_limited("event_b", |skipped_log_count| {
+            event_b_skipped_counts.push(skipped_log_count);
+        });
+        assert_eq!(event_a_skipped_counts, vec![0]);
+        assert_eq!(event_b_skipped_counts, vec![0]);
+
+        // case: skipped logs are counted per event and passed to the next
+        // emitted log once the rate limit interval elapses.
+        set_worker_now(
+            &mut worker,
+            base + BatchAsyncResolveWorker::DEFAULT_RATE_LIMITED_LOG_INTERVAL
+                - Duration::from_millis(1),
+        );
+        worker.log_rate_limited("event_a", |skipped_log_count| {
+            event_a_skipped_counts.push(skipped_log_count);
+        });
+        assert_eq!(event_a_skipped_counts, vec![0]);
+
+        set_worker_now(
+            &mut worker,
+            base + BatchAsyncResolveWorker::DEFAULT_RATE_LIMITED_LOG_INTERVAL,
+        );
+        worker.log_rate_limited("event_a", |skipped_log_count| {
+            event_a_skipped_counts.push(skipped_log_count);
+        });
+        assert_eq!(event_a_skipped_counts, vec![0, 2]);
+
+        // case: after an emitted log reports the skipped count, the counter is
+        // reset for the following interval.
+        worker.log_rate_limited("event_a", |skipped_log_count| {
+            event_a_skipped_counts.push(skipped_log_count);
+        });
+        set_worker_now(
+            &mut worker,
+            base + BatchAsyncResolveWorker::DEFAULT_RATE_LIMITED_LOG_INTERVAL * 2,
+        );
+        worker.log_rate_limited("event_a", |skipped_log_count| {
+            event_a_skipped_counts.push(skipped_log_count);
+        });
+        assert_eq!(event_a_skipped_counts, vec![0, 2, 1]);
+    }
+
+    #[test]
+    fn test_worker_maybe_remove_expired_inflight_throttles_cleanup_interval() {
+        let (mut worker, _task_tx) = new_test_worker(8);
+        let base = Instant::now() + Duration::from_secs(60);
+        let ctx = new_test_req_ctx(2002);
+
+        set_worker_now(&mut worker, base);
+        let batch = AsyncResolveLockBatch::new(&ctx, txn_status(&[(10, 20)]), base);
+        let token = worker.queue.mark_inflight(&batch);
+        assert_eq!(worker.queue.inflight_task_count(), 1);
+
+        let last_cleanup_at =
+            base + BatchAsyncResolveWorker::DEFAULT_INFLIGHT_TIMEOUT + Duration::from_secs(1);
+        worker.last_inflight_cleanup_at = Some(last_cleanup_at);
+
+        // case: an expired inflight batch is not scanned again before the
+        // cleanup interval elapses.
+        let before_interval = last_cleanup_at
+            + BatchAsyncResolveWorker::DEFAULT_INFLIGHT_CLEANUP_INTERVAL
+            - Duration::from_millis(1);
+        set_worker_now(&mut worker, before_interval);
+        worker.maybe_remove_expired_inflight_batches();
+        assert_eq!(worker.queue.inflight_task_count(), 1);
+        assert!(worker.queue.inflight_by_key.contains_key(&token.key));
+        assert_eq!(worker.last_inflight_cleanup_at, Some(last_cleanup_at));
+
+        // case: once the interval elapses, expired inflight state is removed.
+        let at_interval =
+            last_cleanup_at + BatchAsyncResolveWorker::DEFAULT_INFLIGHT_CLEANUP_INTERVAL;
+        set_worker_now(&mut worker, at_interval);
+        worker.maybe_remove_expired_inflight_batches();
+        assert_eq!(worker.queue.inflight_task_count(), 0);
+        assert!(!worker.queue.inflight_by_key.contains_key(&token.key));
+        assert_eq!(worker.last_inflight_cleanup_at, Some(at_interval));
+        assert!(worker.queue.complete_inflight(&token).is_none());
     }
 
     #[tokio::test]
@@ -2329,6 +2588,72 @@ mod tests {
         assert_eq!(worker.queue.next_inflight_id, 2);
         assert_one_scheduled_batch(&worker.queue, &scheduled, 0, &key_1, &[(10, 20)]);
         assert_one_scheduled_batch(&worker.queue, &scheduled, 1, &key_2, &[(30, 40), (31, 0)]);
+    }
+
+    #[tokio::test]
+    async fn test_worker_loop_once_tick_expires_inflight_before_taking_ready_pending() {
+        let (mut worker, _task_tx) = new_test_worker(8);
+        let base = Instant::now() + Duration::from_secs(60);
+        let ctx = new_test_req_ctx(2002);
+        let key = AsyncResolveLockBatchKey::from_context(&ctx);
+
+        set_worker_now(&mut worker, base);
+        let expired_batch = AsyncResolveLockBatch::new(&ctx, txn_status(&[(9, 19)]), base);
+        let expired_token = worker.queue.mark_inflight(&expired_batch);
+        worker
+            .queue
+            .insert_for_batch(&ctx, txn_status(&[(10, 20)]))
+            .unwrap();
+        assert_eq!(worker.queue.inflight_task_count(), 1);
+        assert_eq!(worker.queue.pending_batch_count(), 1);
+
+        let now = base + BatchAsyncResolveWorker::DEFAULT_INFLIGHT_TIMEOUT + Duration::from_secs(1);
+        set_worker_now(&mut worker, now);
+
+        // case: tick first removes the expired inflight batch, so the pending
+        // same-key batch can be scheduled in the same loop.
+        let (keep_running, scheduled, _callbacks) = run_worker_loop_once_on_tick(&mut worker).await;
+        assert!(keep_running);
+        assert_eq!(scheduled.len(), 1);
+        assert_eq!(worker.queue.pending_batch_count(), 0);
+        assert_eq!(worker.queue.pending_txn_count(), 0);
+        assert_eq!(worker.queue.inflight_task_count(), 1);
+        assert_one_scheduled_batch(&worker.queue, &scheduled, 0, &key, &[(10, 20)]);
+        assert!(
+            worker
+                .queue
+                .inflight_by_key
+                .get(&key)
+                .unwrap()
+                .iter()
+                .all(|batch| batch.id != expired_token.id)
+        );
+
+        // case: the late completion of the force-removed batch is reported as
+        // missing and leaves the newer inflight batch untouched.
+        worker
+            .inflight_complete_tx
+            .send((expired_token.clone(), Ok(())))
+            .unwrap();
+        let (keep_running, scheduled, _callbacks) = run_worker_loop_once(&mut worker).await;
+        assert!(keep_running);
+        assert!(scheduled.is_empty());
+        assert_eq!(worker.queue.inflight_task_count(), 1);
+        let remaining_token = {
+            let batch = worker
+                .queue
+                .inflight_by_key
+                .get(&key)
+                .unwrap()
+                .first()
+                .unwrap();
+            AsyncResolveLockInflightToken {
+                key: key.clone(),
+                id: batch.id,
+            }
+        };
+        assert!(worker.queue.complete_inflight(&remaining_token).is_some());
+        assert_eq!(worker.queue.inflight_task_count(), 0);
     }
 
     async fn run_complete_inflight_after_callback_case(callback_result: storage::Result<()>) {

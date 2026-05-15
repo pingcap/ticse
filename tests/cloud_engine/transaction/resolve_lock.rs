@@ -391,9 +391,7 @@ fn wait_until_no_locks_in_range(client: &mut ClusterClient, start_key: &[u8], en
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     loop {
         let max_ts = client.get_ts();
-        let locks = client
-            .kv_scan_lock(start_key, end_key, max_ts, 100)
-            .expect("scan_lock should succeed");
+        let locks = scan_locks_in_range(client, start_key, end_key, max_ts.into_inner(), 100);
         if locks.is_empty() {
             return;
         }
@@ -404,6 +402,33 @@ fn wait_until_no_locks_in_range(client: &mut ClusterClient, start_key: &[u8], en
         );
         thread::sleep(Duration::from_millis(100));
     }
+}
+
+fn scan_locks_in_range(
+    client: &mut ClusterClient,
+    start_key: &[u8],
+    end_key: &[u8],
+    max_ts: u64,
+    limit: u32,
+) -> Vec<kvrpcpb::LockInfo> {
+    let region = client.get_region_by_key(start_key);
+    let ctx = client.new_rpc_ctx(region.id, start_key).unwrap();
+    let kv_client = client.get_kv_client(ctx.get_peer().get_store_id());
+
+    let mut req = kvrpcpb::ScanLockRequest::default();
+    req.set_context(ctx);
+    req.set_start_key(start_key.to_vec());
+    req.set_end_key(end_key.to_vec());
+    req.set_max_version(max_ts);
+    req.set_limit(limit);
+
+    let mut resp = kv_client.kv_scan_lock(&req).unwrap();
+    assert!(
+        !resp.has_region_error() && !resp.has_error(),
+        "resp {:?}",
+        resp
+    );
+    resp.take_locks().into_vec()
 }
 
 #[test]
@@ -459,9 +484,13 @@ fn test_async_region_resolve_lock_merges_requests() {
         .expect("kv_prewrite");
 
     let max_ts = client.get_ts();
-    let locks = client
-        .kv_scan_lock(&i_to_key(0), &i_to_key(10), max_ts, 100)
-        .expect("scan_lock should succeed");
+    let locks = scan_locks_in_range(
+        &mut client,
+        &i_to_key(0),
+        &i_to_key(10),
+        max_ts.into_inner(),
+        100,
+    );
     assert_eq!(locks.len(), 3, "should find three locks before resolve");
 
     send_async_region_resolve_lock(
@@ -484,9 +513,13 @@ fn test_async_region_resolve_lock_merges_requests() {
     // Verify LOCK CF directly: only the transaction that was not included in
     // the async resolve requests should still have a lock.
     let max_ts = client.get_ts();
-    let locks = client
-        .kv_scan_lock(&i_to_key(0), &i_to_key(10), max_ts, 100)
-        .expect("scan_lock should succeed");
+    let locks = scan_locks_in_range(
+        &mut client,
+        &i_to_key(0),
+        &i_to_key(10),
+        max_ts.into_inner(),
+        100,
+    );
     assert_eq!(locks.len(), 1, "only the unresolved txn should remain");
     assert_eq!(
         locks[0].get_key(),
