@@ -29,7 +29,8 @@ use uuid::Uuid;
 
 use super::data::{DataFileDescriptors, DataFilePipeline, DataFilePipelineConfig};
 use crate::{
-    ErrorKind, IcebergColumnBatch, ResolvedExportTable, Result, ResultContext,
+    ErrorKind, IcebergColumnBatch, PackedExportTableSchema, ResolvedExportTable, Result,
+    ResultContext,
     context::{
         PackedExportContext, PackedExportDataWrittenEvent, PackedExportMetadataWrittenEvent,
         PackedExportProgressEvent,
@@ -409,9 +410,7 @@ impl PackedExportContext {
         table: &ResolvedExportTable,
         table_location: ObjectLocation,
     ) -> Result<PublishedIcebergTableFacts> {
-        let schema_batch = table
-            .build_iceberg_table_batch(table.empty_export_columns()?)?
-            .into_fresh_field_ids()?;
+        let table_schema = Arc::new(PackedExportTableSchema::new(table)?);
         let table_root = IcebergTableLocation::new(table_location.clone());
         let range = TableRowKeyRange::for_table(self.keyspace_id(), &table.table_info);
         let descriptors = {
@@ -422,9 +421,8 @@ impl PackedExportContext {
                     cluster_id: self.cluster_id(),
                     memory_config: self.memory_config(),
                 },
-                Arc::new(table.clone()),
                 table_root.clone(),
-                Arc::new(schema_batch.clone()),
+                table_schema.clone(),
             )
             .with_shard_scan_tasks(self.shard_metas(), &range);
             if let Some(observer) = self.publish_progress_observer() {
@@ -445,7 +443,7 @@ impl PackedExportContext {
                 statistics: statistics.clone(),
             },
         ));
-        let metadata = schema_batch.build_table_metadata(table_location.location())?;
+        let metadata = table_schema.build_table_metadata(table_location.location())?;
         let appended = metadata.with_append_snapshot_files(&descriptors)?;
 
         self.write_snapshot_manifest_files(&appended, &descriptors)
@@ -654,38 +652,6 @@ impl PackedExportContext {
         IcebergFileIOBuilder::new("memory")
             .build()
             .with_context("failed to build in-memory iceberg file io for avro staging")
-    }
-}
-
-impl IcebergColumnBatch {
-    pub(super) fn validate_same_publish_table(&self, actual: &Self) -> Result<()> {
-        if actual.database_name != self.database_name || actual.table_name != self.table_name {
-            return Err(ErrorKind::IncompatibleIcebergBatches {
-                reason: format_args!(
-                    "expected {}.{}, got {}.{}",
-                    self.database_name, self.table_name, actual.database_name, actual.table_name,
-                )
-                .to_string(),
-            }
-            .into());
-        }
-        Ok(())
-    }
-
-    pub(super) fn validate_same_publish_schema(&self, actual: &Self) -> Result<()> {
-        let expected_fields = self.columns.iter().map(|column| &column.field);
-        let actual_fields = actual.columns.iter().map(|column| &column.field);
-        if !actual_fields.eq(expected_fields) {
-            return Err(ErrorKind::IncompatibleIcebergBatches {
-                reason: format_args!(
-                    "schemas differ for {}.{}",
-                    self.database_name, self.table_name,
-                )
-                .to_string(),
-            }
-            .into());
-        }
-        Ok(())
     }
 }
 

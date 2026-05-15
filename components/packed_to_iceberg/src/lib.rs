@@ -2,10 +2,15 @@
 
 //! Export packed TiDB backup rows as Iceberg tables.
 //!
-//! TiDB-to-Iceberg type mapping is centralized in
-//! `type_codec::tidb_to_iceberg`; Iceberg-to-Parquet physical encoding is
-//! centralized in `type_codec::iceberg_to_parquet`. When editing either
-//! mapping, update this package-level table and
+//! `schema::PackedExportTableSchema` normalizes TiDB table metadata once
+//! and owns the TiPB scan columns, Iceberg schema, Arrow schema, and Arrow
+//! value codecs. Decoded scan batches remain data-only.
+//! TiDB-type-to-Iceberg-primitive mapping is centralized in
+//! `type_codec::tidb_to_iceberg`; TiDB-datum-to-Arrow value conversion is
+//! centralized in `type_codec::arrow`. Parquet files are written through
+//! arrow-rs `ArrowWriter`, so Iceberg-to-Arrow schema conversion plus arrow-rs
+//! owns the final Parquet physical encoding. When editing these
+//! mappings, update this package-level table and
 //! `components/packed_to_iceberg/MAINTAINER_GUIDE.md` in the same change.
 //!
 //! | TiDB type(s) | Iceberg type | Parquet physical encoding | Rule |
@@ -35,7 +40,7 @@ pub(crate) mod error;
 pub(crate) mod export;
 pub(crate) mod iceberg_files;
 pub(crate) mod parquet_files;
-pub(crate) mod row_schema;
+pub(crate) mod schema;
 pub(crate) mod type_codec;
 
 pub(crate) mod snapshot_reader;
@@ -51,9 +56,9 @@ pub use error::{
     Error, ErrorKind, ParquetDatumExpectation, ParquetPhysicalType, ParquetTypeConversionError,
     Result, ResultContext, TidbDatumType,
 };
-pub use export::{
-    ExportColumn, ExportColumnFilter, ExportColumns, IcebergColumn, IcebergColumnBatch,
-    ResolvedExportTable,
+pub use export::{ExportColumnFilter, IcebergColumn, IcebergColumnBatch, ResolvedExportTable};
+pub(crate) use iceberg_files::data::{
+    DecodedColumnBatch, DecodedColumnBatchVisitor, PackedArrowBatch,
 };
 pub use iceberg_files::{
     data::{
@@ -66,7 +71,7 @@ pub use iceberg_files::{
     },
 };
 pub use parquet_files::{IcebergDataFileFacts, IcebergParquetBytes};
-pub use row_schema::TiDbSchema;
+pub(crate) use schema::PackedExportTableSchema;
 
 #[cfg(test)]
 mod playgrounds;

@@ -26,8 +26,9 @@ use tikv_util::sys::SysQuota;
 use txn_types::TimeStamp;
 
 use crate::{
-    ErrorKind, ExportColumns, IcebergColumnBatch, IcebergDataFileFacts, IcebergParquetBytes,
-    PublishedIcebergTableFacts, ResolvedExportTable, Result, ResultContext,
+    DecodedColumnBatch, ErrorKind, IcebergDataFileFacts, IcebergParquetBytes, PackedArrowBatch,
+    PackedExportTableSchema, PublishedIcebergTableFacts, ResolvedExportTable, Result,
+    ResultContext,
     export::TableRowKeyRange,
     iceberg_files::{
         data::{DataFilePipelineEvent, DataFilePipelineState},
@@ -236,6 +237,7 @@ impl PackedExportIo {
         })
     }
 
+    #[allow(dead_code)]
     pub(crate) fn open_shard_reader(
         self: &Arc<Self>,
         read_ts: TimeStamp,
@@ -583,59 +585,23 @@ impl PackedExportContext {
             .map_err(Into::into)
     }
 
-    /// Scan and decode one resolved table's visible values as columns.
-    pub async fn scan_table_columns(
+    pub(crate) async fn scan_table_arrow_batch(
         &mut self,
         table: &ResolvedExportTable,
-    ) -> Result<ExportColumns> {
-        self.scan_table_columns_in_range(
+    ) -> Result<PackedArrowBatch> {
+        self.scan_table_arrow_batch_in_range(
             table,
             &TableRowKeyRange::for_table(self.keyspace_id(), &table.table_info),
         )
         .await
     }
 
-    /// Scan, decode, and convert one resolved table to a single in-memory
-    /// Iceberg columnar batch.
-    pub async fn build_iceberg_table_batch(
-        &mut self,
-        table: &ResolvedExportTable,
-    ) -> Result<IcebergColumnBatch> {
-        let columns = self.scan_table_columns(table).await?;
-        table.build_iceberg_table_batch(columns)
-    }
-
-    /// Scan and decode one table into shard-aligned Iceberg columnar batches.
-    pub async fn build_iceberg_table_batches_by_shard(
-        &mut self,
-        table: &ResolvedExportTable,
-    ) -> Result<Vec<IcebergColumnBatch>> {
-        let range = TableRowKeyRange::for_table(self.keyspace_id(), &table.table_info);
-        let mut batches = Vec::with_capacity(self.shard_count(&range).max(1));
-        for shard_range in self.shard_scan_ranges(&range) {
-            let columns = self
-                .scan_table_columns_in_range(table, &shard_range)
-                .await?;
-            if columns
-                .columns
-                .first()
-                .is_some_and(|c| !c.values.is_empty())
-            {
-                batches.push(table.build_iceberg_table_batch(columns)?);
-            }
-        }
-        if batches.is_empty() {
-            batches.push(table.build_iceberg_table_batch(table.empty_export_columns()?)?);
-        }
-        Ok(batches)
-    }
-
-    pub(crate) async fn scan_table_columns_in_range(
+    pub(crate) async fn scan_table_arrow_batch_in_range(
         &mut self,
         table: &ResolvedExportTable,
         range: &TableRowKeyRange,
-    ) -> Result<ExportColumns> {
-        scan_table_columns(
+    ) -> Result<PackedArrowBatch> {
+        scan_table_arrow_batch(
             self.io.clone(),
             self.read_ts,
             table.clone(),
@@ -648,6 +614,7 @@ impl PackedExportContext {
         clipped_shard_count(&self.shard_metas, range.start(), range.end())
     }
 
+    #[allow(dead_code)]
     pub(crate) fn shard_scan_ranges(&self, range: &TableRowKeyRange) -> Vec<TableRowKeyRange> {
         self.shard_scan_ranges_with_metas(range)
             .into_iter()
@@ -709,48 +676,47 @@ impl PackedExportContext {
     }
 }
 
-async fn scan_table_columns(
+async fn scan_table_arrow_batch(
     io: Arc<PackedExportIo>,
     read_ts: TimeStamp,
     table: ResolvedExportTable,
     shard_ranges: Vec<(ShardMeta, TableRowKeyRange)>,
-) -> Result<ExportColumns> {
-    let row_schema = table.row_schema()?;
-    let mut columns = ExportColumns::from_schema_with_capacity(&row_schema, 0);
+) -> Result<PackedArrowBatch> {
+    let table_schema = Arc::new(PackedExportTableSchema::new(&table)?);
+    let mut builder = table_schema.new_record_batch_builder(8192);
     for (meta, range) in shard_ranges {
         let Some(snapshot_range) = io.open_shard_snapshot_range(meta, &range).await? else {
             continue;
         };
-        struct AppendToColumnsVisitor<'a> {
-            columns: &'a mut ExportColumns,
-        }
-
-        #[async_trait::async_trait]
-        impl crate::row_schema::DecodedColumnBatchVisitor for AppendToColumnsVisitor<'_> {
-            fn next_decode_batch_rows(&mut self) -> usize {
-                8192
-            }
-
-            async fn visit_decoded_column_batch(&mut self, batch: ExportColumns) -> Result<bool> {
-                self.columns.append_decoded_batch(batch)?;
-                Ok(true)
-            }
-        }
-
-        let mut visitor = AppendToColumnsVisitor {
-            columns: &mut columns,
-        };
-        row_schema
+        table_schema
             .visit_snapshot_range_decoded_batches(
                 read_ts,
                 snapshot_range.snap,
                 &snapshot_range.start,
                 &snapshot_range.end,
-                &mut visitor,
+                &mut ArrowBuilderVisitor {
+                    builder: &mut builder,
+                },
             )
             .await?;
     }
-    Ok(columns)
+    builder.finish()
+}
+
+struct ArrowBuilderVisitor<'a> {
+    builder: &'a mut crate::iceberg_files::data::ArrowRecordBatchBuilder,
+}
+
+#[async_trait::async_trait]
+impl crate::DecodedColumnBatchVisitor for ArrowBuilderVisitor<'_> {
+    fn next_decode_batch_rows(&mut self) -> usize {
+        8192
+    }
+
+    async fn visit_decoded_column_batch(&mut self, batch: DecodedColumnBatch) -> Result<bool> {
+        self.builder.append_columns(batch)?;
+        Ok(true)
+    }
 }
 
 fn schema_cache_range(keyspace_id: u32) -> (Vec<u8>, Vec<u8>) {
@@ -772,9 +738,9 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use api_version::ApiV2;
+    use arrow_array::{Array, Int64Array, StringArray};
     use bytes::Bytes;
     use cloud_encryption::MasterKey;
-    use iceberg::spec::PrimitiveType as IcebergSpecPrimitiveType;
     use kvengine::{
         ShardMeta, UserMeta, WRITE_CF, WriteBatch,
         dfs::{Dfs, FileType, InMemFs, Options},
@@ -953,35 +919,42 @@ mod tests {
     }
 
     #[test]
-    fn scan_export_table_columns_from_snapshot() {
+    fn scan_export_table_arrow_batch_from_snapshot() {
         let mut fixture = SnapshotOrdersFixture::new(true);
-        let columns = fixture.scan_order_columns();
+        let table = fixture.resolve_orders();
+        let batch = block_on(fixture.ctx.scan_table_arrow_batch(&table)).unwrap();
+        let record_batch = batch.record_batch();
 
-        assert_eq!(
-            export_column_names(&columns),
-            vec!["id".to_owned(), "name".to_owned()]
-        );
-        assert_eq!(columns.columns[0].values.len(), 1);
-        assert_eq!(columns.columns[0].values, vec![Datum::I64(7)]);
-        assert_eq!(
-            columns.columns[1].values,
-            vec![Datum::Bytes(b"alice".to_vec())]
-        );
+        assert_eq!(record_batch.num_columns(), 2);
+        assert_eq!(record_batch.num_rows(), 1);
+        let ids = record_batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        let names = record_batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        assert_eq!(ids.value(0), 7);
+        assert_eq!(names.value(0), "alice");
 
         let filtered_table = fixture.resolve_orders().with_column_ids([2]).unwrap();
-        let filtered_columns = block_on(fixture.ctx.scan_table_columns(&filtered_table)).unwrap();
-        assert_eq!(
-            export_column_names(&filtered_columns),
-            vec!["name".to_owned()]
-        );
-        assert_eq!(
-            filtered_columns.columns[0].values,
-            vec![Datum::Bytes(b"alice".to_vec())]
-        );
+        let filtered_batch = block_on(fixture.ctx.scan_table_arrow_batch(&filtered_table)).unwrap();
+        let filtered_record_batch = filtered_batch.record_batch();
+        assert_eq!(filtered_record_batch.num_columns(), 1);
+        assert_eq!(filtered_record_batch.num_rows(), 1);
+        let filtered_names = filtered_record_batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        assert_eq!(filtered_names.value(0), "alice");
     }
 
     #[test]
-    fn build_iceberg_table_batch_from_packed_export_context() {
+    fn publish_iceberg_table_from_packed_export_context() {
         let mut fixture = SnapshotOrdersFixture::new(false);
         let observed_timings = Arc::new(Mutex::new(Vec::new()));
         fixture.ctx.set_publish_progress_observer({
@@ -992,25 +965,16 @@ mod tests {
                 }
             }
         });
-        let batch = fixture.build_orders_batch();
+        let table = fixture.resolve_orders();
         let published = fixture.publish_orders_under("warehouse");
         fixture.ctx.clear_publish_progress_observer();
         let observed_timings = observed_timings.lock().unwrap().clone();
 
-        assert_eq!(batch.database_name, "Analytics");
-        assert_eq!(batch.table_name, "Orders");
-        assert_eq!(
-            iceberg_fields(&batch),
-            vec![
-                test_iceberg_field(1, "id", true, IcebergSpecPrimitiveType::Long),
-                test_iceberg_field(2, "name", false, IcebergSpecPrimitiveType::String),
-            ]
-        );
-        assert_eq!(batch.row_count(), 1);
-        assert_eq!(batch.columns[0].values, vec![Datum::I64(7)]);
-        assert_eq!(
-            batch.columns[1].values,
-            vec![Datum::Bytes(b"alice".to_vec())]
+        assert_exported_parquet_matches_rows(
+            fixture.object_dfs.as_ref(),
+            &published.metadata_file.object_key,
+            &table.table_info,
+            &[vec![Datum::I64(7), Datum::Bytes(b"alice".to_vec())]],
         );
         assert_eq!(observed_timings.len(), 1);
         assert_eq!(observed_timings[0].row_count, 1);

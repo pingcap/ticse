@@ -131,6 +131,7 @@ impl PackedSnapshotRange {
 }
 
 enum PackedSnapshotSource {
+    #[allow(dead_code)]
     ChangeSets {
         snap_ctx: SnapCtx,
         metas: Vec<ShardMeta>,
@@ -141,6 +142,7 @@ enum PackedSnapshotSource {
 }
 
 impl PackedSnapshotReader {
+    #[allow(dead_code)]
     pub(crate) fn from_change_sets(
         read_ts: TimeStamp,
         metas: Vec<ShardMeta>,

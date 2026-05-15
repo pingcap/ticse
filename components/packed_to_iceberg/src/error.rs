@@ -2,6 +2,7 @@
 
 use std::{backtrace::Backtrace, fmt, num::TryFromIntError, time::SystemTimeError};
 
+use arrow_schema::ArrowError;
 use engine_traits::Error as EngineError;
 use iceberg::spec::{PrimitiveType as IcebergSpecPrimitiveType, Type as IcebergSpecType};
 use kvengine::dfs::Error as DfsError;
@@ -225,6 +226,8 @@ pub enum ErrorKind {
     Json(#[from] serde_json::Error),
     #[error("{0}")]
     Parquet(#[from] RawParquetError),
+    #[error("{0}")]
+    Arrow(#[from] ArrowError),
     #[error("{0}")]
     Dfs(#[from] DfsError),
     #[error("{0}")]

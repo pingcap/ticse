@@ -13,7 +13,7 @@ use iceberg::spec::{
     TableMetadata as IcebergSpecTableMetadata, Type as IcebergSpecType,
 };
 use kvengine::dfs::Dfs;
-use schema::schema::{ColumnInfo, TableInfo};
+use schema::schema::{ColumnInfo, TableInfo, convert_column_infos_to_tipb};
 use tidb_query_datatype::{
     FieldTypeFlag,
     codec::{
@@ -70,6 +70,15 @@ fn visible_export_columns(table: &TableInfo) -> Vec<ColumnInfo> {
     columns
 }
 
+fn iceberg_primitive_type(column: &ColumnInfo) -> IcebergSpecPrimitiveType {
+    let mut tipb_columns = convert_column_infos_to_tipb(std::slice::from_ref(column), false)
+        .unwrap_or_else(|err| panic!("failed to convert column {} to tipb: {err}", column.name.o));
+    let tipb_column = tipb_columns
+        .pop()
+        .expect("one input column produces one tipb column");
+    tidb_to_iceberg::iceberg_primitive_type(&column.name.o, &tipb_column).unwrap()
+}
+
 fn exported_parquet_rows(
     metadata: &IcebergSpecTableMetadata,
     dfs: &dyn Dfs,
@@ -119,8 +128,7 @@ fn assert_iceberg_metadata_schema_matches_table(
         let field = schema
             .field_by_id(field_id)
             .unwrap_or_else(|| panic!("missing iceberg field {field_id}"));
-        let expected_type =
-            IcebergSpecType::Primitive(tidb_to_iceberg::iceberg_primitive_type(column).unwrap());
+        let expected_type = IcebergSpecType::Primitive(iceberg_primitive_type(column));
         assert_eq!(field.name.as_str(), column.name.o.as_str());
         assert_eq!(field.required, column_is_required(column));
         assert_eq!(field.field_type.as_ref(), &expected_type);
@@ -187,7 +195,7 @@ fn expected_parquet_field(
         return ParquetRecordField::Null;
     }
 
-    match tidb_to_iceberg::iceberg_primitive_type(column).unwrap() {
+    match iceberg_primitive_type(column) {
         IcebergSpecPrimitiveType::Boolean => match value {
             Datum::I64(0) | Datum::U64(0) => ParquetRecordField::Bool(false),
             Datum::I64(1) | Datum::U64(1) => ParquetRecordField::Bool(true),

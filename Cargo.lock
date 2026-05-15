@@ -7266,6 +7266,8 @@ name = "packed_to_iceberg"
 version = "0.0.1"
 dependencies = [
  "api_version",
+ "arrow-array",
+ "arrow-schema",
  "async-trait",
  "bytes",
  "chrono",

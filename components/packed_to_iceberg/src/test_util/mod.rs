@@ -40,8 +40,8 @@ use tikv_util::{
 use txn_types::TimeStamp;
 
 use crate::{
-    ExportColumn, ExportColumns, IcebergColumn, IcebergColumnBatch, IcebergMetadataFileFacts,
-    PackedExportContext, PublishedIcebergTableFacts, ResolvedExportTable,
+    IcebergColumn, IcebergMetadataFileFacts, PackedExportContext, PublishedIcebergTableFacts,
+    ResolvedExportTable,
     iceberg_files::metadata::{IcebergSnapshotManifestFacts, ObjectLocation},
 };
 
@@ -110,26 +110,6 @@ pub(crate) fn test_iceberg_column(
     values: Vec<Datum>,
 ) -> IcebergColumn {
     IcebergColumn { field, values }
-}
-
-pub(crate) fn iceberg_fields(batch: &IcebergColumnBatch) -> Vec<IcebergSpecNestedField> {
-    batch
-        .columns
-        .iter()
-        .map(|column| column.field.clone())
-        .collect()
-}
-
-pub(crate) fn export_column(info: ColumnInfo, values: Vec<Datum>) -> ExportColumn {
-    ExportColumn { info, values }
-}
-
-pub(crate) fn export_column_names(columns: &ExportColumns) -> Vec<String> {
-    columns
-        .columns
-        .iter()
-        .map(|column| column.info.name.o.clone())
-        .collect()
 }
 
 pub(crate) fn test_db(id: i64, name: &str, tables: Vec<TableInfo>) -> DbInfo {
@@ -327,16 +307,6 @@ impl SnapshotOrdersFixture {
         }))
         .unwrap()
         .remove(0)
-    }
-
-    pub(crate) fn scan_order_columns(&mut self) -> ExportColumns {
-        let table = self.resolve_orders();
-        block_on(self.ctx.scan_table_columns(&table)).unwrap()
-    }
-
-    pub(crate) fn build_orders_batch(&mut self) -> IcebergColumnBatch {
-        let table = self.resolve_orders();
-        block_on(self.ctx.build_iceberg_table_batch(&table)).unwrap()
     }
 
     pub(crate) fn publish_orders_under(

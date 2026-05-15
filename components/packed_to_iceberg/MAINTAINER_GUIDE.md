@@ -12,7 +12,7 @@ Synchronous tests, helpers, and playgrounds must enter Tokio at their boundary b
 
 ## Type mapping maintenance
 
-`src/type_codec.rs` owns both TiDB-to-Iceberg type mapping (`type_codec::tidb_to_iceberg`) and Iceberg-to-Parquet physical encoding (`type_codec::iceberg_to_parquet`). Any change to either mapping must update both this section and the package-level documentation in `src/lib.rs` in the same change.
+`src/table_schema.rs` normalizes TiDB `TableInfo`/`ColumnInfo` once into the immutable `PackedExportTableSchema`, including TiPB scan columns, Iceberg schema, Arrow schema, and Arrow value codecs. Decoded scan batches must stay data-only (`DecodedColumnBatch`) and must not carry table metadata. `src/type_codec.rs` owns TiDB-type-to-Iceberg-primitive mapping (`type_codec::tidb_to_iceberg`) and TiDB-datum-to-Arrow value conversion (`type_codec::arrow`). Parquet files are written through arrow-rs `ArrowWriter`, so Iceberg-to-Arrow schema conversion plus arrow-rs owns the final Parquet physical encoding. Any change to these mappings must update both this section and the package-level documentation in `src/lib.rs` in the same change.
 
 | TiDB type(s) | Iceberg type | Parquet physical encoding | Rule |
 | --- | --- | --- | --- |
