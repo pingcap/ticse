@@ -10,7 +10,6 @@ use std::{
 };
 
 use dashmap::DashMap;
-use prometheus::{Histogram, IntGauge};
 use tikv_util::{config::ReadableDuration, defer, sys::SysQuota, time::Instant};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
 
@@ -171,8 +170,7 @@ pub(crate) struct WorkerLimiter {
     global_semaphore: Arc<Semaphore>,
     keyspace_semaphores: Arc<DashMap<u32, Arc<Semaphore>>>,
     vector_index_semaphore: Arc<Semaphore>,
-    permit_wait_histogram: Histogram,
-    waiting_requests_gauge: IntGauge,
+    worker_type: WorkerType,
     waiting_count: Arc<AtomicI64>,
 }
 
@@ -194,10 +192,6 @@ impl WorkerLimiter {
         let vector_index_concurrency =
             MIN_CONCURRENCY.max((cpu_cores * vector_index_concurrency_factor) as usize);
         let vector_index_semaphore = Arc::new(Semaphore::new(vector_index_concurrency));
-        let permit_wait_histogram =
-            WORKER_LIMITER_REQUEST_WAIT_HISTOGRAM.with_label_values(&[worker_type.as_str()]);
-        let waiting_requests_gauge =
-            WORKER_LIMITER_WAITING_REQUESTS_COUNTER_VEC.with_label_values(&[worker_type.as_str()]);
         Self {
             keyspace_concurrency_factor,
             wait_timeout,
@@ -206,8 +200,7 @@ impl WorkerLimiter {
             global_semaphore,
             keyspace_semaphores: Arc::new(DashMap::new()),
             vector_index_semaphore,
-            permit_wait_histogram,
-            waiting_requests_gauge,
+            worker_type,
             waiting_count: Arc::new(AtomicI64::new(0)),
         }
     }
@@ -241,9 +234,13 @@ impl WorkerLimiter {
         });
 
         // Update metrics
-        self.waiting_requests_gauge.inc();
+        WORKER_LIMITER_WAITING_REQUESTS_COUNTER_VEC
+            .with_label_values(&[self.worker_type.as_str()])
+            .inc();
         defer!({
-            self.waiting_requests_gauge.dec();
+            WORKER_LIMITER_WAITING_REQUESTS_COUNTER_VEC
+                .with_label_values(&[self.worker_type.as_str()])
+                .dec();
         });
 
         let semaphore = self
@@ -259,7 +256,8 @@ impl WorkerLimiter {
         let global_semaphore = self.global_semaphore.clone();
         let _global_permit = global_semaphore.acquire_owned().await.unwrap();
         let wait_duration = wait_start.saturating_elapsed();
-        self.permit_wait_histogram
+        WORKER_LIMITER_REQUEST_WAIT_HISTOGRAM
+            .with_label_values(&[self.worker_type.as_str()])
             .observe(wait_duration.as_secs_f64());
         Some(Permit {
             _global_permit,
