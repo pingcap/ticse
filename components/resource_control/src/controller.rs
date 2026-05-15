@@ -1,8 +1,8 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{sync::Arc, thread};
+use std::sync::Arc;
 
-use tikv_util::{info, mpsc};
+use tikv_util::{info, mpsc, sys::thread::StdThreadBuildWrapper};
 
 use crate::{
     Config, EventHub, EventPublisher, MAX_BATCH_SIZE, ReadLimiter, ResourceCollector,
@@ -79,11 +79,11 @@ impl ResourceController {
     ) {
         let event_hub = self.event_hub.clone();
         let admission_controller = controller.clone();
-        thread::Builder::new()
+        std::thread::Builder::new()
             .name("write-admission-tick".to_string())
-            .spawn(move || {
+            .spawn_wrapper(move || {
                 loop {
-                    thread::sleep(admission_controller.admission_tick_interval());
+                    std::thread::sleep(admission_controller.admission_tick_interval());
                     if event_hub.get_stopped() {
                         break;
                     }
@@ -123,7 +123,7 @@ impl ResourceController {
         collector.for_test(self.for_test);
         std::thread::spawn(move || {
             loop {
-                thread::sleep(controller.event_hub.get_stats_interval());
+                std::thread::sleep(controller.event_hub.get_stats_interval());
                 if controller.event_hub.get_stopped() {
                     break;
                 }
