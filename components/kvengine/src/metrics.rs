@@ -429,15 +429,20 @@ lazy_static! {
         exponential_buckets(0.001, 2.0, 20).unwrap() // 1ms ~ 524s
     )
     .unwrap();
-    pub static ref ENGINE_IA_READ_SEGMENT_DURATION_HISTOGRAM: Histogram = register_histogram!(
-        "kv_engine_ia_read_segment_duration_seconds",
-        "Histogram of read IA segment duration",
+    pub static ref ENGINE_IA_REMOTE_READ_SEGMENT_DURATION_HISTOGRAM: Histogram = register_histogram!(
+        "kv_engine_ia_remote_read_segment_duration_seconds",
+        "Histogram of IA remote segment read duration",
         exponential_buckets(5e-5, 2.0, 20).unwrap() // 50us ~ 26s
     )
     .unwrap();
-    pub static ref ENGINE_IA_READ_SEGMENT_CACHE_MISS: IntCounter = register_int_counter!(
-        "kv_engine_ia_read_segment_cache_miss",
-        "Counter of read IA segment cache miss",
+    pub static ref ENGINE_IA_REMOTE_READ_SEGMENT_CACHE_HIT: IntCounter = register_int_counter!(
+        "kv_engine_ia_remote_read_segment_cache_hit",
+        "Counter of IA remote segment cache hit",
+    )
+    .unwrap();
+    pub static ref ENGINE_IA_REMOTE_READ_SEGMENT_CACHE_MISS: IntCounter = register_int_counter!(
+        "kv_engine_ia_remote_read_segment_cache_miss",
+        "Counter of IA remote segment cache miss",
     )
     .unwrap();
     pub static ref ENGINE_IA_SYNC_READ_COUNTER: IntCounter = register_int_counter!(
