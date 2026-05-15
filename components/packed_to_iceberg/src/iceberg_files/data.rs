@@ -46,7 +46,7 @@ use txn_types::{TimeStamp, TsSet};
 use super::metadata::{IcebergTableLocation, ObjectLocation};
 use crate::{
     ErrorKind, IcebergColumn, IcebergColumnBatch, IcebergDataFileFacts, PackedExportTableSchema,
-    ParquetDatumExpectation, Result, ResultContext,
+    ParquetDatumExpectation, ResolvedExportTable, Result, ResultContext,
     context::{PackedExportIo, PackedExportMemoryConfig},
     export::{TableRowKeyRange, validate_columnar_shape},
     type_codec::arrow::{
@@ -151,191 +151,6 @@ fn build_iceberg_data_file_descriptor(
             }
             .into()
         })
-}
-
-impl PackedExportTableSchema {
-    pub(crate) fn new_record_batch_builder(
-        self: &Arc<Self>,
-        row_capacity: usize,
-    ) -> ArrowRecordBatchBuilder {
-        let builders = self
-            .arrow_codecs()
-            .iter()
-            .cloned()
-            .map(|codec| ArrowColumnBuilder::new(codec, row_capacity))
-            .collect::<Vec<_>>();
-        ArrowRecordBatchBuilder {
-            schema: self.clone(),
-            builders,
-            row_count: 0,
-        }
-    }
-
-    pub(crate) fn empty_arrow_batch(self: &Arc<Self>) -> Result<PackedArrowBatch> {
-        self.new_record_batch_builder(0).finish()
-    }
-
-    pub(crate) async fn visit_snapshot_range_decoded_batches(
-        &self,
-        read_ts: TimeStamp,
-        snap: SnapAccess,
-        start: &[u8],
-        end: &[u8],
-        visitor: &mut impl DecodedColumnBatchVisitor,
-    ) -> Result<usize> {
-        tikv_util::init_task_local(async {
-            let storage = new_snapshot_tikv_storage(read_ts, snap);
-            let range = key_range_from_bounds(start, end);
-            self.visit_storage_range_decoded_batches::<ApiV2, _>(storage, range, None, visitor)
-                .await
-        })
-        .await
-    }
-
-    async fn visit_storage_range_decoded_batches<F: KvFormat, S: Storage>(
-        &self,
-        storage: S,
-        range: KeyRange,
-        expected_rows: Option<usize>,
-        visitor: &mut impl DecodedColumnBatchVisitor,
-    ) -> Result<usize> {
-        let table_scan_request = self.build_table_scan();
-        let mut executor = BatchTableScanExecutor::<_, F>::new(
-            storage,
-            Arc::new(EvalConfig::default()),
-            table_scan_request,
-            vec![range],
-            None,
-            None,
-        )
-        .map_err(|e| {
-            ErrorKind::RawMessage(
-                format_args!("failed to build table scan decoder: {e}").to_string(),
-            )
-        })?;
-
-        let mut appended_rows = 0;
-        loop {
-            let batch_rows = visitor.next_decode_batch_rows();
-            if batch_rows == 0 {
-                return Err(ErrorKind::RawMessage(
-                    "table scan decode batch size must be positive".to_string(),
-                )
-                .into());
-            }
-            let result = executor.next_batch(batch_rows).await;
-            let mut batch_columns =
-                DecodedColumnBatch::with_capacity(self.column_count(), result.logical_rows.len());
-            let batch_appended_rows =
-                match self.append_decoded_batch_result(&result, &mut batch_columns) {
-                    Ok(rows) => rows,
-                    Err(err) => {
-                        let partial_rows = batch_columns.row_count();
-                        if partial_rows > 0 {
-                            visitor.visit_decoded_column_batch(batch_columns).await?;
-                        }
-                        return Err(err);
-                    }
-                };
-            appended_rows += batch_appended_rows;
-            if batch_appended_rows > 0 && !visitor.visit_decoded_column_batch(batch_columns).await?
-            {
-                return Ok(appended_rows);
-            }
-            match result.is_drained {
-                Ok(status) if status.stop() => {
-                    if let Some(expected_rows) = expected_rows {
-                        if appended_rows != expected_rows {
-                            return Err(ErrorKind::RawMessage(
-                                format_args!(
-                                    "decoded {appended_rows} row(s) from {expected_rows} KV pair(s)"
-                                )
-                                .to_string(),
-                            )
-                            .into());
-                        }
-                    }
-                    return Ok(appended_rows);
-                }
-                Ok(_) => {}
-                Err(e) => {
-                    return Err(ErrorKind::RawMessage(
-                        format_args!("failed to decode table scan rows: {e}").to_string(),
-                    )
-                    .into());
-                }
-            }
-        }
-    }
-
-    fn build_table_scan(&self) -> tipb::TableScan {
-        let mut table_scan = tipb::TableScan::default();
-        table_scan.set_columns(self.tipb_columns().cloned().collect::<Vec<_>>().into());
-        table_scan.set_primary_column_ids(self.primary_column_ids().to_vec());
-        table_scan.set_primary_prefix_column_ids(self.primary_prefix_column_ids().to_vec());
-        table_scan
-    }
-
-    fn append_decoded_batch_result(
-        &self,
-        result: &BatchExecuteResult,
-        columns: &mut DecodedColumnBatch,
-    ) -> Result<usize> {
-        let physical_columns = result.physical_columns.as_slice();
-        if physical_columns.len() != self.column_count() {
-            return Err(ErrorKind::RawMessage(
-                format_args!(
-                    "decoded batch has {} physical columns but export schema has {} columns",
-                    physical_columns.len(),
-                    self.column_count()
-                )
-                .to_string(),
-            )
-            .into());
-        }
-
-        let mut eval_ctx = EvalContext::default();
-        let mut value_buf = Vec::new();
-        let mut appended_rows = 0;
-        for row_index in &result.logical_rows {
-            let mut appended_columns = 0;
-            let row_result: Result<()> = (|| {
-                for (column_index, column_info) in self.tipb_columns().enumerate() {
-                    value_buf.clear();
-                    physical_columns[column_index]
-                        .encode(*row_index, column_info, &mut eval_ctx, &mut value_buf)
-                        .map_err(|e| self.decode_column_error(column_index, e))?;
-                    let mut raw = value_buf.as_slice();
-                    let datum = table::decode_col_value(&mut raw, &mut eval_ctx, column_info)
-                        .map_err(|e| self.decode_column_error(column_index, e))?;
-                    columns.push(column_index, datum);
-                    appended_columns += 1;
-                }
-                Ok(())
-            })();
-            if row_result.is_err() {
-                rollback_appended_columns(columns, appended_columns);
-            }
-            row_result?;
-            appended_rows += 1;
-        }
-        Ok(appended_rows)
-    }
-
-    fn decode_column_error(
-        &self,
-        output_index: usize,
-        error: impl std::fmt::Display,
-    ) -> crate::Error {
-        ErrorKind::RawMessage(
-            format_args!(
-                "failed to decode column {}: {error}",
-                self.column_name(output_index)
-            )
-            .to_string(),
-        )
-        .into()
-    }
 }
 
 /// One Arrow record batch plus the immutable table schema it belongs to.
@@ -899,6 +714,52 @@ pub(super) struct DataFileDescriptors {
     pub(super) descriptors: Vec<IcebergSpecDataFile>,
 }
 
+pub(crate) async fn scan_table_arrow_batch(
+    io: Arc<PackedExportIo>,
+    read_ts: TimeStamp,
+    table: ResolvedExportTable,
+    shard_ranges: Vec<(ShardMeta, TableRowKeyRange)>,
+) -> Result<PackedArrowBatch> {
+    let table_schema = Arc::new(PackedExportTableSchema::new(&table)?);
+    let mut builder = ShardScanStream::new_record_batch_builder(
+        table_schema.clone(),
+        DATA_FILE_DECODE_BATCH_ROWS,
+    );
+    for (meta, range) in shard_ranges {
+        let Some(snapshot_range) = io.open_shard_snapshot_range(meta, &range).await? else {
+            continue;
+        };
+        ShardScanStream::visit_snapshot_range_decoded_batches(
+            &table_schema,
+            read_ts,
+            snapshot_range.snap,
+            &snapshot_range.start,
+            &snapshot_range.end,
+            &mut ArrowBuilderVisitor {
+                builder: &mut builder,
+            },
+        )
+        .await?;
+    }
+    builder.finish()
+}
+
+struct ArrowBuilderVisitor<'a> {
+    builder: &'a mut ArrowRecordBatchBuilder,
+}
+
+#[async_trait]
+impl DecodedColumnBatchVisitor for ArrowBuilderVisitor<'_> {
+    fn next_decode_batch_rows(&mut self) -> usize {
+        DATA_FILE_DECODE_BATCH_ROWS
+    }
+
+    async fn visit_decoded_column_batch(&mut self, batch: DecodedColumnBatch) -> Result<bool> {
+        self.builder.append_columns(batch)?;
+        Ok(true)
+    }
+}
+
 struct ShardScanTask {
     shard_idx: usize,
     meta: ShardMeta,
@@ -928,6 +789,49 @@ struct ShardScanStream {
 }
 
 impl ShardScanStream {
+    fn new(
+        schema: Arc<PackedExportTableSchema>,
+        shard_idx: usize,
+        shard_id: u64,
+        shard_data_sequence: u64,
+        sender: mpsc::UnboundedSender<Result<ScannedShardBatch>>,
+        memory_budget: DataFileMemoryBudget,
+        snap_memory: DataFileMemoryReservation,
+    ) -> Self {
+        let builder = Self::new_record_batch_builder(schema.clone(), DATA_FILE_DECODE_BATCH_ROWS);
+        Self {
+            schema,
+            shard_idx,
+            shard_id,
+            shard_data_sequence,
+            sender,
+            builder,
+            memory_budget,
+            snap_memory: Some(snap_memory),
+        }
+    }
+
+    fn new_record_batch_builder(
+        schema: Arc<PackedExportTableSchema>,
+        row_capacity: usize,
+    ) -> ArrowRecordBatchBuilder {
+        let builders = schema
+            .arrow_codecs()
+            .iter()
+            .cloned()
+            .map(|codec| ArrowColumnBuilder::new(codec, row_capacity))
+            .collect::<Vec<_>>();
+        ArrowRecordBatchBuilder {
+            schema,
+            builders,
+            row_count: 0,
+        }
+    }
+
+    fn empty_arrow_batch(schema: Arc<PackedExportTableSchema>) -> Result<PackedArrowBatch> {
+        Self::new_record_batch_builder(schema, 0).finish()
+    }
+
     async fn scan_range(
         mut self,
         read_ts: txn_types::TimeStamp,
@@ -938,12 +842,182 @@ impl ShardScanStream {
             let crate::snapshot_reader::PackedSnapshotRange { snap, start, end } = snapshot_range;
             let schema = self.schema.clone();
             let mut visitor = ShardScanBatchVisitor { stream: &mut self };
-            schema
-                .visit_snapshot_range_decoded_batches(read_ts, snap, &start, &end, &mut visitor)
-                .await?;
+            Self::visit_snapshot_range_decoded_batches(
+                &schema,
+                read_ts,
+                snap,
+                &start,
+                &end,
+                &mut visitor,
+            )
+            .await?;
         }
         drop(self.snap_memory.take());
         self.finish(scan_started.elapsed()).await
+    }
+
+    async fn visit_snapshot_range_decoded_batches(
+        schema: &PackedExportTableSchema,
+        read_ts: TimeStamp,
+        snap: SnapAccess,
+        start: &[u8],
+        end: &[u8],
+        visitor: &mut impl DecodedColumnBatchVisitor,
+    ) -> Result<usize> {
+        tikv_util::init_task_local(async {
+            let storage = new_snapshot_tikv_storage(read_ts, snap);
+            let range = key_range_from_bounds(start, end);
+            Self::visit_storage_range_decoded_batches::<ApiV2, _>(
+                schema, storage, range, None, visitor,
+            )
+            .await
+        })
+        .await
+    }
+
+    async fn visit_storage_range_decoded_batches<F: KvFormat, S: Storage>(
+        schema: &PackedExportTableSchema,
+        storage: S,
+        range: KeyRange,
+        expected_rows: Option<usize>,
+        visitor: &mut impl DecodedColumnBatchVisitor,
+    ) -> Result<usize> {
+        let table_scan_request = Self::build_table_scan(schema);
+        let mut executor = BatchTableScanExecutor::<_, F>::new(
+            storage,
+            Arc::new(EvalConfig::default()),
+            table_scan_request,
+            vec![range],
+            None,
+            None,
+        )
+        .map_err(|e| {
+            ErrorKind::RawMessage(
+                format_args!("failed to build table scan decoder: {e}").to_string(),
+            )
+        })?;
+
+        let mut appended_rows = 0;
+        loop {
+            let batch_rows = visitor.next_decode_batch_rows();
+            if batch_rows == 0 {
+                return Err(ErrorKind::RawMessage(
+                    "table scan decode batch size must be positive".to_string(),
+                )
+                .into());
+            }
+            let result = executor.next_batch(batch_rows).await;
+            let mut batch_columns =
+                DecodedColumnBatch::with_capacity(schema.column_count(), result.logical_rows.len());
+            let batch_appended_rows =
+                match Self::append_decoded_batch_result(schema, &result, &mut batch_columns) {
+                    Ok(rows) => rows,
+                    Err(err) => {
+                        let partial_rows = batch_columns.row_count();
+                        if partial_rows > 0 {
+                            visitor.visit_decoded_column_batch(batch_columns).await?;
+                        }
+                        return Err(err);
+                    }
+                };
+            appended_rows += batch_appended_rows;
+            if batch_appended_rows > 0 && !visitor.visit_decoded_column_batch(batch_columns).await?
+            {
+                return Ok(appended_rows);
+            }
+            match result.is_drained {
+                Ok(status) if status.stop() => {
+                    if let Some(expected_rows) = expected_rows {
+                        if appended_rows != expected_rows {
+                            return Err(ErrorKind::RawMessage(
+                                format_args!(
+                                    "decoded {appended_rows} row(s) from {expected_rows} KV pair(s)"
+                                )
+                                .to_string(),
+                            )
+                            .into());
+                        }
+                    }
+                    return Ok(appended_rows);
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    return Err(ErrorKind::RawMessage(
+                        format_args!("failed to decode table scan rows: {e}").to_string(),
+                    )
+                    .into());
+                }
+            }
+        }
+    }
+
+    fn build_table_scan(schema: &PackedExportTableSchema) -> tipb::TableScan {
+        let mut table_scan = tipb::TableScan::default();
+        table_scan.set_columns(schema.tipb_columns().cloned().collect::<Vec<_>>().into());
+        table_scan.set_primary_column_ids(schema.primary_column_ids().to_vec());
+        table_scan.set_primary_prefix_column_ids(schema.primary_prefix_column_ids().to_vec());
+        table_scan
+    }
+
+    fn append_decoded_batch_result(
+        schema: &PackedExportTableSchema,
+        result: &BatchExecuteResult,
+        columns: &mut DecodedColumnBatch,
+    ) -> Result<usize> {
+        let physical_columns = result.physical_columns.as_slice();
+        if physical_columns.len() != schema.column_count() {
+            return Err(ErrorKind::RawMessage(
+                format_args!(
+                    "decoded batch has {} physical columns but export schema has {} columns",
+                    physical_columns.len(),
+                    schema.column_count()
+                )
+                .to_string(),
+            )
+            .into());
+        }
+
+        let mut eval_ctx = EvalContext::default();
+        let mut value_buf = Vec::new();
+        let mut appended_rows = 0;
+        for row_index in &result.logical_rows {
+            let mut appended_columns = 0;
+            let row_result: Result<()> = (|| {
+                for (column_index, column_info) in schema.tipb_columns().enumerate() {
+                    value_buf.clear();
+                    physical_columns[column_index]
+                        .encode(*row_index, column_info, &mut eval_ctx, &mut value_buf)
+                        .map_err(|e| Self::decode_column_error(schema, column_index, e))?;
+                    let mut raw = value_buf.as_slice();
+                    let datum = table::decode_col_value(&mut raw, &mut eval_ctx, column_info)
+                        .map_err(|e| Self::decode_column_error(schema, column_index, e))?;
+                    columns.push(column_index, datum);
+                    appended_columns += 1;
+                }
+                Ok(())
+            })();
+            if row_result.is_err() {
+                rollback_appended_columns(columns, appended_columns);
+            }
+            row_result?;
+            appended_rows += 1;
+        }
+        Ok(appended_rows)
+    }
+
+    fn decode_column_error(
+        schema: &PackedExportTableSchema,
+        output_index: usize,
+        error: impl std::fmt::Display,
+    ) -> crate::Error {
+        ErrorKind::RawMessage(
+            format_args!(
+                "failed to decode column {}: {error}",
+                schema.column_name(output_index)
+            )
+            .to_string(),
+        )
+        .into()
     }
 
     async fn finish(self, scan_decode_elapsed: Duration) -> Result<bool> {
@@ -1089,7 +1163,12 @@ impl DataFileMemoryBudget {
     }
 
     fn reserve(&self, bytes: usize) -> DataFileMemoryReservation {
-        add_saturating(&self.inner.in_use_bytes, bytes);
+        let _ =
+            self.inner
+                .in_use_bytes
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                    Some(current.saturating_add(bytes))
+                });
         DataFileMemoryReservation {
             budget: self.clone(),
             bytes,
@@ -1109,7 +1188,12 @@ impl DataFileMemoryBudget {
     }
 
     fn release(&self, bytes: usize) {
-        sub_saturating(&self.inner.in_use_bytes, bytes);
+        let _ =
+            self.inner
+                .in_use_bytes
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                    Some(current.saturating_sub(bytes))
+                });
     }
 }
 
@@ -1119,18 +1203,7 @@ impl Drop for DataFileMemoryReservation {
     }
 }
 
-fn add_saturating(value: &AtomicUsize, bytes: usize) {
-    let _ = value.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
-        Some(current.saturating_add(bytes))
-    });
-}
-
-fn sub_saturating(value: &AtomicUsize, bytes: usize) {
-    let _ = value.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
-        Some(current.saturating_sub(bytes))
-    });
-}
-
+// TODO: correct this. It should use whole LSM tree size.
 fn estimated_shard_memory_bytes(meta: &ShardMeta) -> usize {
     meta.all_files()
         .values()
@@ -1414,22 +1487,20 @@ impl DataFileScanStage {
         let schema = self.schema.clone();
         let memory_budget = self.memory_budget.clone();
         let snap_memory = memory_budget.reserve(estimated_shard_memory_bytes(&task.meta));
-        let builder = schema.new_record_batch_builder(DATA_FILE_DECODE_BATCH_ROWS);
 
         self.join_set.spawn(async move {
             let shard_idx = task.shard_idx;
             let shard_id = task.meta.id;
             let shard_data_sequence = task.meta.data_persisted_log_index();
-            let stream = ShardScanStream {
+            let stream = ShardScanStream::new(
                 schema,
                 shard_idx,
                 shard_id,
                 shard_data_sequence,
-                sender: sender.clone(),
-                builder,
+                sender.clone(),
                 memory_budget,
-                snap_memory: Some(snap_memory),
-            };
+                snap_memory,
+            );
 
             let ShardScanTask { meta, range, .. } = task;
             let scan_result = async {
@@ -1507,7 +1578,7 @@ async fn write_empty_data_file(
     data_location: ObjectLocation,
     schema: Arc<PackedExportTableSchema>,
 ) -> Result<IcebergSpecDataFile> {
-    let parquet = schema.empty_arrow_batch()?.encode_parquet_bytes()?;
+    let parquet = ShardScanStream::empty_arrow_batch(schema)?.encode_parquet_bytes()?;
     let parquet_facts = io
         .write_parquet_object(&parquet, data_location.key())
         .await?;

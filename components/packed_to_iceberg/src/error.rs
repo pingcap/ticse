@@ -86,8 +86,9 @@ pub enum TidbDatumType {
     Max,
 }
 
-impl From<&Datum> for TidbDatumType {
-    fn from(value: &Datum) -> Self {
+impl TidbDatumType {
+    /// Returns the observed TiDB datum category for a decoded datum.
+    pub fn of(value: &Datum) -> Self {
         match value {
             Datum::Null => Self::Null,
             Datum::I64(_) => Self::I64,

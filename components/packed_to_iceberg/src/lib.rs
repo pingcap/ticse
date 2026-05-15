@@ -3,10 +3,12 @@
 //! Export packed TiDB backup rows as Iceberg tables.
 //!
 //! `schema::PackedExportTableSchema` normalizes TiDB table metadata once
-//! and owns the TiPB scan columns, Iceberg schema, Arrow schema, and Arrow
-//! value codecs. Decoded scan batches remain data-only.
+//! and owns the selected columns, TiPB scan columns, Iceberg schema, Arrow
+//! schema, and Arrow value codecs. Decoded scan batches remain data-only.
+//! `iceberg_files::data` owns table-scan decoding, Arrow builders, and
+//! appending decoded datums into Arrow record batches.
 //! TiDB-type-to-Iceberg-primitive mapping is centralized in
-//! `type_codec::tidb_to_iceberg`; TiDB-datum-to-Arrow value conversion is
+//! `type_codec::tidb_to_iceberg`; Arrow codec/conversion helpers are
 //! centralized in `type_codec::arrow`. Parquet files are written through
 //! arrow-rs `ArrowWriter`, so Iceberg-to-Arrow schema conversion plus arrow-rs
 //! owns the final Parquet physical encoding. When editing these
@@ -57,9 +59,7 @@ pub use error::{
     Result, ResultContext, TidbDatumType,
 };
 pub use export::{ExportColumnFilter, IcebergColumn, IcebergColumnBatch, ResolvedExportTable};
-pub(crate) use iceberg_files::data::{
-    DecodedColumnBatch, DecodedColumnBatchVisitor, PackedArrowBatch,
-};
+pub(crate) use iceberg_files::data::PackedArrowBatch;
 pub use iceberg_files::{
     data::{
         DataFilePipelineEvent, DataFilePipelineState, DataFileScannedBatchEvent,

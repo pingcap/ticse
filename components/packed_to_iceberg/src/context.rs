@@ -26,12 +26,11 @@ use tikv_util::sys::SysQuota;
 use txn_types::TimeStamp;
 
 use crate::{
-    DecodedColumnBatch, ErrorKind, IcebergDataFileFacts, IcebergParquetBytes, PackedArrowBatch,
-    PackedExportTableSchema, PublishedIcebergTableFacts, ResolvedExportTable, Result,
-    ResultContext,
+    ErrorKind, IcebergDataFileFacts, IcebergParquetBytes, PackedArrowBatch,
+    PublishedIcebergTableFacts, ResolvedExportTable, Result, ResultContext,
     export::TableRowKeyRange,
     iceberg_files::{
-        data::{DataFilePipelineEvent, DataFilePipelineState},
+        data::{DataFilePipelineEvent, DataFilePipelineState, scan_table_arrow_batch},
         metadata::{ObjectLocation, PackedExportTableStatistics, WrittenIcebergObject},
     },
     snapshot_reader::{
@@ -673,49 +672,6 @@ impl PackedExportContext {
     ) -> Result<PublishedIcebergTableFacts> {
         let table_location = table.table_location_under(self.warehouse_root()?)?;
         self.publish_table_at_location(table, table_location).await
-    }
-}
-
-async fn scan_table_arrow_batch(
-    io: Arc<PackedExportIo>,
-    read_ts: TimeStamp,
-    table: ResolvedExportTable,
-    shard_ranges: Vec<(ShardMeta, TableRowKeyRange)>,
-) -> Result<PackedArrowBatch> {
-    let table_schema = Arc::new(PackedExportTableSchema::new(&table)?);
-    let mut builder = table_schema.new_record_batch_builder(8192);
-    for (meta, range) in shard_ranges {
-        let Some(snapshot_range) = io.open_shard_snapshot_range(meta, &range).await? else {
-            continue;
-        };
-        table_schema
-            .visit_snapshot_range_decoded_batches(
-                read_ts,
-                snapshot_range.snap,
-                &snapshot_range.start,
-                &snapshot_range.end,
-                &mut ArrowBuilderVisitor {
-                    builder: &mut builder,
-                },
-            )
-            .await?;
-    }
-    builder.finish()
-}
-
-struct ArrowBuilderVisitor<'a> {
-    builder: &'a mut crate::iceberg_files::data::ArrowRecordBatchBuilder,
-}
-
-#[async_trait::async_trait]
-impl crate::DecodedColumnBatchVisitor for ArrowBuilderVisitor<'_> {
-    fn next_decode_batch_rows(&mut self) -> usize {
-        8192
-    }
-
-    async fn visit_decoded_column_batch(&mut self, batch: DecodedColumnBatch) -> Result<bool> {
-        self.builder.append_columns(batch)?;
-        Ok(true)
     }
 }
 

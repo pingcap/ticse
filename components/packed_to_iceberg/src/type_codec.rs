@@ -223,7 +223,7 @@ pub(crate) mod arrow {
             row_idx,
             column_name: column_name.to_owned(),
             expected,
-            actual: TidbDatumType::from(actual),
+            actual: TidbDatumType::of(actual),
         }
         .into()
     }
