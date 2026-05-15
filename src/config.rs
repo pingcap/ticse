@@ -67,7 +67,7 @@ use serde_json::{to_value, Map, Value};
 use tikv_util::{
     config::{self, LogFormat, ReadableDuration, ReadableSize, TomlWriter, GIB, MIB},
     logger::{get_level_by_string, get_string_by_level, set_log_level, set_txn_info_logging},
-    sys::{register_memory_usage_throttling_level, SysQuota},
+    sys::SysQuota,
     time::duration_to_sec,
     yatp_pool,
 };
@@ -3362,7 +3362,7 @@ impl TikvConfig {
         fill_cf_opts!(self.rocksdb.lockcf, flow_control_cfg);
         fill_cf_opts!(self.rocksdb.raftcf, flow_control_cfg);
 
-        let mut total_mem_quota = SysQuota::memory_limit_in_bytes();
+        let total_mem_quota = SysQuota::memory_limit_in_bytes();
         if let Some(memory_usage_limit) = self.memory_usage_limit {
             if memory_usage_limit.0 > total_mem_quota {
                 // Explicitly exceeds system memory capacity is not allowed.
@@ -3372,8 +3372,6 @@ impl TikvConfig {
                 )
                 .into());
             }
-            // Uses the manually set memory usage limit as the total memory quota.
-            total_mem_quota = memory_usage_limit.0;
         } else {
             // Adjust `memory_usage_limit` if necessary.
             if self.storage.block_cache.shared {
@@ -3392,10 +3390,6 @@ impl TikvConfig {
                 self.memory_usage_limit = Some(ReadableSize(limit));
             }
         }
-        // Registers the whole throttling level for global memory usage.
-        register_memory_usage_throttling_level(
-            (MEMORY_USAGE_THROTTLING_RATE * total_mem_quota as f64) as u64,
-        );
 
         let mut limit = self.memory_usage_limit.unwrap();
         let total = ReadableSize(SysQuota::memory_limit_in_bytes());
