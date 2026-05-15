@@ -1134,9 +1134,11 @@ where
                                 Self::change_log_level(req).await
                             }
                             (Method::GET, path) if path.starts_with("/dfs/") => {
+                                limited_path_label = "/dfs".to_owned();
                                 Self::handle_dfs_file_read(req, store_path).await
                             }
                             (Method::POST, path) if path.starts_with("/dfs/") => {
+                                limited_path_label = "/dfs".to_owned();
                                 Self::handle_dfs_file_create(req, store_path).await
                             }
 
@@ -1153,6 +1155,7 @@ where
                             }
 
                             (Method::PUT, path) if path.starts_with("/unsafe_destroy_region") => {
+                                limited_path_label = "/unsafe_destroy_region".to_owned();
                                 Self::unsafe_destroy_region(req, router).await
                             }
                             
