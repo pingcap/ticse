@@ -2,7 +2,7 @@
 
 use std::{sync::Arc, time::Duration};
 
-use tikv_util::{config::ReadableSize, deadline::Deadline, time::Limiter};
+use tikv_util::{config::ReadableSize, time::Limiter};
 
 use crate::metrics::{
     ENGINE_IA_IO_THROTTLE_DURATION, ENGINE_IA_IO_THROUGHPUT_BYTES, ENGINE_IA_IO_THROUGHPUT_CAP,
@@ -51,39 +51,15 @@ impl IaIoRateLimiter {
         Self::update_limiter("local write", &self.local_write, local_write_max_throughput);
     }
 
-    pub(crate) async fn throttle_remote_read(
-        &self,
-        bytes: u64,
-        deadline: Option<Deadline>,
-    ) -> bool {
-        if deadline.is_some_and(|d| d.check().is_err()) {
-            return false;
-        }
-        let bytes = bytes as usize;
-        let duration = self.remote_read.consume_duration(bytes);
+    pub(crate) async fn throttle_remote_read(&self, bytes: u64) {
+        ENGINE_IA_IO_THROUGHPUT_BYTES.remote_read.inc_by(bytes);
+        let duration = self.remote_read.consume_duration(bytes as usize);
         if !duration.is_zero() {
-            if let Some(deadline) = deadline {
-                match deadline.check() {
-                    Ok(left) if duration < left => {}
-                    _ => {
-                        self.remote_read.unconsume(bytes);
-                        return false;
-                    }
-                }
-            }
             tokio::time::sleep(duration).await;
-            if deadline.is_some_and(|d| d.check().is_err()) {
-                self.remote_read.unconsume(bytes);
-                return false;
-            }
             ENGINE_IA_IO_THROTTLE_DURATION
                 .remote_read
                 .observe(duration.as_secs_f64());
         }
-        ENGINE_IA_IO_THROUGHPUT_BYTES
-            .remote_read
-            .inc_by(bytes as u64);
-        true
     }
 
     pub(crate) fn throttle_local_write(&self, bytes: u64) {
@@ -154,13 +130,8 @@ impl IaIoRateLimiter {
 mod tests {
     use super::*;
 
-    lazy_static::lazy_static! {
-        static ref METRICS_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    }
-
     #[test]
     fn test_ia_io_rate_limiter_records_metrics() {
-        let _guard = METRICS_TEST_LOCK.lock().unwrap();
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -186,7 +157,7 @@ mod tests {
             .local_write
             .get_sample_count();
 
-        assert!(runtime.block_on(limiter.throttle_remote_read(bytes, None)));
+        runtime.block_on(limiter.throttle_remote_read(bytes));
         limiter.throttle_local_write(bytes);
 
         assert_eq!(
@@ -217,37 +188,5 @@ mod tests {
             ReadableSize::mb(512).0 as i64
         );
         assert_eq!(ENGINE_IA_IO_THROUGHPUT_CAP.local_write.get(), 0);
-    }
-
-    #[test]
-    fn test_ia_remote_read_throttle_respects_deadline() {
-        let _guard = METRICS_TEST_LOCK.lock().unwrap();
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let limiter = IaIoRateLimiter::new(ReadableSize::kb(1), ReadableSize(0));
-        let bytes = 1024 * 1024;
-
-        let remote_read_bytes = ENGINE_IA_IO_THROUGHPUT_BYTES.remote_read.get();
-        let remote_read_throttle_count = ENGINE_IA_IO_THROTTLE_DURATION
-            .remote_read
-            .get_sample_count();
-
-        let allowed = runtime.block_on(
-            limiter.throttle_remote_read(bytes, Some(Deadline::from_now(Duration::from_millis(1)))),
-        );
-
-        assert!(!allowed);
-        assert_eq!(
-            ENGINE_IA_IO_THROUGHPUT_BYTES.remote_read.get(),
-            remote_read_bytes
-        );
-        assert_eq!(
-            ENGINE_IA_IO_THROTTLE_DURATION
-                .remote_read
-                .get_sample_count(),
-            remote_read_throttle_count
-        );
     }
 }
