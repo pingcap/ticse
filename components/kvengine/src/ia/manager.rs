@@ -1097,6 +1097,62 @@ pub mod tests {
     }
 
     #[test]
+    fn test_remote_read_deadline_after_throttle_unconsumes() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let fs = Arc::new(InMemFs::new());
+        runtime
+            .block_on(fs.create(
+                1,
+                Bytes::from(vec![1; 110]),
+                Options::default().with_type(FileType::Sst),
+            ))
+            .unwrap();
+
+        let options = IaManagerOptionsBuilder::default()
+            .capacity(IaCapacity::Manual {
+                small_queue: QueueOptions {
+                    paths: vec![],
+                    cap: 100,
+                },
+                main_queue: QueueOptions {
+                    paths: vec![],
+                    cap: 100,
+                },
+            })
+            .segment_size(110)
+            .dfs_concurrency(1, 1)
+            .remote_read_max_throughput(ReadableSize::kb(1))
+            .build()
+            .unwrap();
+        let mgr = IaManager::new(options, fs, None, runtime.into()).unwrap();
+
+        let ident = FileSegmentIdent::new(1, 0, 110);
+        let mgr_for_read = mgr.clone();
+        let err = mgr.runtime_handle().block_on(async move {
+            let mut buf = [0; 110];
+            let mut read_at = ReadAt::new(&mut buf, 0, false);
+            mgr_for_read
+                .read_segment(
+                    ident,
+                    FileType::Sst,
+                    None,
+                    Some(Deadline::from_now(Duration::from_millis(50))),
+                    &mut read_at,
+                    None,
+                )
+                .await
+                .unwrap_err()
+        });
+
+        assert!(matches!(err, Error::DeadlineExceeded(_)));
+        assert_eq!(mgr.core.io_limiter.remote_read_total_bytes_consumed(), 0);
+    }
+
+    #[test]
     fn test_local_segment_memory_permits_rejects_u32_overflow() {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
