@@ -159,22 +159,6 @@ pub(crate) struct WorkerLimiterStatusSnapshot {
     pub pending_tasks: i64,
     pub running_tasks: i64,
     pub max_running_tasks: i64,
-    pub permit_wait_sum_us_total: u64,
-    pub permit_wait_count_total: u64,
-    pub queue_full_total: u64,
-    pub wait_timeout_total: u64,
-}
-
-impl WorkerLimiterStatusSnapshot {
-    pub(crate) fn with_failure_totals(
-        mut self,
-        queue_full_total: u64,
-        wait_timeout_total: u64,
-    ) -> Self {
-        self.queue_full_total = queue_full_total;
-        self.wait_timeout_total = wait_timeout_total;
-        self
-    }
 }
 
 #[derive(Clone)]
@@ -295,24 +279,10 @@ impl WorkerLimiter {
         debug_assert!(available_global_permits <= max_running_tasks);
         let pending_tasks = self.waiting_count.load(Ordering::Relaxed).max(0);
         let running_tasks = (max_running_tasks - available_global_permits).max(0);
-        let permit_wait_sum_secs_total = self.permit_wait_histogram.get_sample_sum();
-        let permit_wait_sum_us_total = if permit_wait_sum_secs_total.is_finite()
-            && permit_wait_sum_secs_total.is_sign_positive()
-        {
-            let sum_us_total = permit_wait_sum_secs_total * 1_000_000.0;
-            sum_us_total.min(u64::MAX as f64) as u64
-        } else {
-            0
-        };
-        let permit_wait_count_total = self.permit_wait_histogram.get_sample_count();
         WorkerLimiterStatusSnapshot {
             pending_tasks,
             running_tasks,
             max_running_tasks,
-            permit_wait_sum_us_total,
-            permit_wait_count_total,
-            queue_full_total: 0,
-            wait_timeout_total: 0,
         }
     }
 
@@ -429,7 +399,6 @@ mod tests {
         let initial = limiter.status_snapshot();
         assert_eq!(initial.pending_tasks, 0);
         assert_eq!(initial.running_tasks, 0);
-        let initial_permit_wait_count = initial.permit_wait_count_total;
         assert_eq!(
             initial.max_running_tasks,
             limiter.global_concurrency_limit as i64
@@ -439,7 +408,6 @@ mod tests {
         let in_flight = limiter.status_snapshot();
         assert_eq!(in_flight.pending_tasks, 0);
         assert_eq!(in_flight.running_tasks, 1);
-        assert!(in_flight.permit_wait_count_total > initial_permit_wait_count);
         assert_eq!(
             in_flight.max_running_tasks,
             limiter.global_concurrency_limit as i64

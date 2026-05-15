@@ -833,22 +833,8 @@ async fn handle_worker_status(
     // Operational endpoint intended for internal control-plane use (similar to
     // `/metrics`). Do not expose it publicly.
     let response = WorkerStatusResponse {
-        coprocessor: ctx
-            .coprocessor_limiter
-            .status_snapshot()
-            .with_failure_totals(
-                REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC.queue_full.get(),
-                REMOTE_COPR_FAILED_REQUESTS_COUNTER_VEC.wait_timeout.get(),
-            ),
-        compaction: ctx
-            .compaction_limiter
-            .status_snapshot()
-            .with_failure_totals(
-                REMOTE_COMPACT_FAILED_REQUESTS_COUNTER_VEC.queue_full.get(),
-                REMOTE_COMPACT_FAILED_REQUESTS_COUNTER_VEC
-                    .wait_timeout
-                    .get(),
-            ),
+        coprocessor: ctx.coprocessor_limiter.status_snapshot(),
+        compaction: ctx.compaction_limiter.status_snapshot(),
         write_sst: ctx.write_sst_manager.limiter.status_snapshot(),
     };
     Ok(make_json_response(StatusCode::OK, &response))
