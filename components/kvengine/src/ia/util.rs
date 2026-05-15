@@ -16,15 +16,17 @@ use std::{
 use async_trait::async_trait;
 use bytes::{Buf, Bytes};
 use dashmap::DashMap;
+use online_config::OnlineConfig;
 use quick_cache::sync::{Cache, GuardResult};
 use tikv_util::{
-    config::{AbsoluteOrPercentSize, ReadableDuration},
+    config::{AbsoluteOrPercentSize, ReadableDuration, ReadableSize},
     sys::SysQuota,
 };
 
 use crate::{
     IoContext,
     ia::{
+        flow_control::IaIoRateLimiter,
         manager::{IaManagerOptions, QueueOptions},
         types::SegmentHandle,
     },
@@ -57,9 +59,17 @@ pub trait LocalStore: Send + Sync {
     fn handle(&self, file_id: u64, key: &str) -> Result<Option<SegmentHandle>>;
 }
 
-pub fn new_local_store(paths: Vec<PathBuf>, fd_cache_capacity: usize) -> Arc<dyn LocalStore> {
+pub(crate) fn new_local_store(
+    paths: Vec<PathBuf>,
+    fd_cache_capacity: usize,
+    io_limiter: IaIoRateLimiter,
+) -> Arc<dyn LocalStore> {
     if !paths.is_empty() {
-        Arc::new(LocalFileStore::new(paths, fd_cache_capacity)) as _
+        Arc::new(LocalFileStore::new_with_io_limiter(
+            paths,
+            fd_cache_capacity,
+            io_limiter,
+        )) as _
     } else {
         Arc::new(LocalMemoryStore::default()) as _
     }
@@ -94,12 +104,25 @@ macro_rules! try_some {
 pub struct LocalFileStore {
     dirs: Vec<PathBuf>,
     fd_cache: Arc<Cache<String, Arc<std::fs::File>>>,
+    io_limiter: IaIoRateLimiter,
 }
 
 impl LocalFileStore {
     pub fn new(dirs: Vec<PathBuf>, fd_cache_capacity: usize) -> Self {
+        Self::new_with_io_limiter(dirs, fd_cache_capacity, IaIoRateLimiter::unlimited())
+    }
+
+    pub(crate) fn new_with_io_limiter(
+        dirs: Vec<PathBuf>,
+        fd_cache_capacity: usize,
+        io_limiter: IaIoRateLimiter,
+    ) -> Self {
         let fd_cache = Arc::new(Cache::new(fd_cache_capacity));
-        Self { dirs, fd_cache }
+        Self {
+            dirs,
+            fd_cache,
+            io_limiter,
+        }
     }
 
     fn open_file(&self, file_id: u64, key: &str) -> Result<Option<Arc<std::fs::File>>> {
@@ -172,6 +195,7 @@ impl LocalStore for LocalFileStore {
         let tmp_path = dir.join(tmp_filename);
         let mut f = fs::File::create(&tmp_path).table_ctx(file_id, format!("create_tmp.{key}"))?;
 
+        let local_write_charge = self.io_limiter.throttle_local_write(data.len() as u64);
         f.write_all(&data)
             .table_ctx(file_id, format!("write_tmp.{key}"))?;
         f.sync_data()
@@ -179,6 +203,7 @@ impl LocalStore for LocalFileStore {
 
         let path = dir.join(key);
         fs::rename(&tmp_path, &path).table_ctx(file_id, format!("rename.{key}"))?;
+        local_write_charge.commit();
 
         debug!("FileDataStore.save"; "file_id" => file_id, "key" => key, "path" => ?path);
         Ok(())
@@ -295,6 +320,8 @@ const IA_FD_CACHE_CAPACITY_DEF: usize = 102400; // 100k
 const IA_TABLE_META_MTIME_INTERVAL_DEF: Duration = Duration::from_secs(3600); // 1 hour
 const IA_DYNAMIC_CACHE_CAPACITY_DEF: bool = false;
 const IA_CACHE_CAP_TO_TOTAL_DATA_SIZE_RATIO_DEF: f64 = 0.2; // 20%
+const IA_REMOTE_READ_MAX_THROUGHPUT_DEF: ReadableSize = ReadableSize::mb(500);
+const IA_LOCAL_WRITE_MAX_THROUGHPUT_DEF: ReadableSize = ReadableSize::mb(500);
 
 const MAIN_QUEUE_CAPACITY_FACTOR: i64 = 10; // Main queue is 10x larger than small queue.
 
@@ -399,6 +426,8 @@ pub struct IaManagerOptionsBuilder {
     disable_sync_read: bool,
     sync_read_concurrency: Option<usize>,
     sync_read_timeout: Option<Duration>,
+    remote_read_max_throughput: Option<ReadableSize>,
+    local_write_max_throughput: Option<ReadableSize>,
 }
 
 impl IaManagerOptionsBuilder {
@@ -450,6 +479,16 @@ impl IaManagerOptionsBuilder {
         self
     }
 
+    pub fn remote_read_max_throughput(mut self, max_throughput: ReadableSize) -> Self {
+        self.remote_read_max_throughput = Some(max_throughput);
+        self
+    }
+
+    pub fn local_write_max_throughput(mut self, max_throughput: ReadableSize) -> Self {
+        self.local_write_max_throughput = Some(max_throughput);
+        self
+    }
+
     #[cfg(any(test, feature = "testexport"))]
     pub fn disable_sync_read(mut self) -> Self {
         self.disable_sync_read = true;
@@ -489,6 +528,12 @@ impl IaManagerOptionsBuilder {
                 .sync_read_concurrency
                 .unwrap_or_else(|| SysQuota::cpu_cores_quota() as usize / 2),
             sync_read_timeout: self.sync_read_timeout.unwrap_or(SYNC_READ_TIMEOUT),
+            remote_read_max_throughput: self
+                .remote_read_max_throughput
+                .unwrap_or(IA_REMOTE_READ_MAX_THROUGHPUT_DEF),
+            local_write_max_throughput: self
+                .local_write_max_throughput
+                .unwrap_or(IA_LOCAL_WRITE_MAX_THROUGHPUT_DEF),
         };
         let cap = self.capacity.take().unwrap_or_default();
         cap.build_options(&mut options)?;
@@ -498,25 +543,41 @@ impl IaManagerOptionsBuilder {
 
 /// The config of IA (Infrequent Access) which use memory for small queue and
 /// disk for main queue.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, OnlineConfig)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
 pub struct IaConfig {
+    #[online_config(skip)]
     pub mem_cap: AbsoluteOrPercentSize,
+    #[online_config(skip)]
     pub disk_cap: AbsoluteOrPercentSize,
+    #[online_config(skip)]
     pub segment_size: i64,
+    #[online_config(skip)]
     pub freq_update_interval: ReadableDuration,
+    #[online_config(skip)]
     pub dfs_concurrency: usize,
+    #[online_config(skip)]
     pub dfs_keyspace_concurrency: usize,
+    #[online_config(skip)]
     pub fd_cache_capacity: usize,
+    #[online_config(skip)]
     pub table_meta_mtime_interval: ReadableDuration,
+    #[online_config(skip)]
     pub dynamic_capacity: bool,
+    #[online_config(skip)]
     pub cache_cap_to_total_data_size_ratio: f64,
 
+    #[online_config(skip)]
     pub disable_sync_read: bool,
+    #[online_config(skip)]
     pub sync_read_timeout: ReadableDuration,
+    #[online_config(skip)]
     pub force_ia: bool,
+    #[online_config(skip)]
     pub auto_ia_check_interval: ReadableDuration,
+    pub remote_read_max_throughput: ReadableSize,
+    pub local_write_max_throughput: ReadableSize,
 }
 
 impl Default for IaConfig {
@@ -536,6 +597,8 @@ impl Default for IaConfig {
             sync_read_timeout: ReadableDuration(SYNC_READ_TIMEOUT),
             force_ia: false,
             auto_ia_check_interval: ReadableDuration(AUTO_IA_CHECK_INTERVAL_DEF),
+            remote_read_max_throughput: IA_REMOTE_READ_MAX_THROUGHPUT_DEF,
+            local_write_max_throughput: IA_LOCAL_WRITE_MAX_THROUGHPUT_DEF,
         }
     }
 }
@@ -562,6 +625,8 @@ impl IaConfig {
                 sync_read_concurrency,
                 self.sync_read_timeout.0,
             )
+            .remote_read_max_throughput(self.remote_read_max_throughput)
+            .local_write_max_throughput(self.local_write_max_throughput)
             .build()
     }
 

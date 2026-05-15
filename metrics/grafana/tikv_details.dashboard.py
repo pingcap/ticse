@@ -6063,6 +6063,41 @@ def KvEngine() -> RowPanel:
         ]
     )
     layout.row(
+        [
+            graph_panel(
+                title="IA IO Throughput",
+                description="Throughput through IA IO rate limiter and configured cap. Cap metrics are per TiKV process, summed by this panel; defaults are 500 MiB/s per process, and 0 means unlimited.",
+                yaxes=yaxes(left_format=UNITS.BYTES_SEC_IEC),
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "kv_engine_ia_io_throughput_bytes",
+                            by_labels=["type"],
+                        ),
+                        legend_format="{{type}}",
+                        additional_groupby=True,
+                    ),
+                    target(
+                        expr=expr_sum(
+                            "kv_engine_ia_io_throughput_cap",
+                            by_labels=["type"],
+                        ),
+                        legend_format="cap-{{type}}",
+                        additional_groupby=True,
+                    ),
+                ],
+            ),
+            graph_panel_histogram_quantiles(
+                title="IA IO Throttle Duration",
+                description="Time spent throttling IA remote reads and local writes.",
+                yaxes=yaxes(left_format=UNITS.SECONDS),
+                metric="kv_engine_ia_io_throttle_duration_seconds",
+                by_labels=["type"],
+                hide_count=True,
+            ),
+        ]
+    )
+    layout.row(
         heatmap_panel_graph_panel_histogram_quantile_pairs(
             heatmap_title="IA Segmenet Read Duration",
             heatmap_description="The time taken by KvEngine to complete read a IA segment",
