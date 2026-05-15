@@ -17,6 +17,7 @@ use kvengine::{
     MANUAL_MAJOR_COMPACTION, MANUAL_MAJOR_COMPACTION_DISABLE, MANUAL_MAJOR_COMPACTION_ENABLE,
     MANUAL_MAJOR_COMPACTION_ENABLE_COLUMNAR, Shard, TERM_KEY, WRITE_CF_BOTTOM_LEVEL,
     ia::ia_auto_file::report_transitions,
+    metrics::HALF_SPLIT_RANGE_SCAN_BUCKETS,
     table::{DataBound, InnerKey, schema_file::SchemaFile},
     table_id::{has_consistent_tracked_fts_indexes, is_table_boundary_key},
 };
@@ -1503,7 +1504,13 @@ impl<'a> PeerMsgHandler<'a> {
             CHECK_SPILT_COUNTER.fail.inc();
             return;
         };
-        if let Some(split_key) = snap.find_half_split_key_in_range(start_key, end_key) {
+        let max_keys = HALF_SPLIT_RANGE_SCAN_BUCKETS
+            .iter()
+            .copied()
+            .filter(|b| b.is_finite())
+            .next_back()
+            .unwrap_or(1024.) as usize;
+        if let Some(split_key) = snap.find_half_split_key_in_range(start_key, end_key, max_keys) {
             self.ctx.global.router.ask_load_split(region, split_key);
             CHECK_SPILT_COUNTER.success.inc();
         } else {

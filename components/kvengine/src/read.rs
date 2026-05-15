@@ -342,15 +342,13 @@ impl SnapAccess {
         Ok(vec![mem_tbl])
     }
 
-    pub fn find_half_split_key_in_range(&self, start: Key, end: Key) -> Option<Key> {
+    pub fn find_half_split_key_in_range(
+        &self,
+        start: Key,
+        end: Key,
+        max_keys: usize,
+    ) -> Option<Key> {
         let _ = HALF_SPLIT_RANGE_DURATION_HISTOGRAM.start_coarse_timer();
-
-        let max_keys = HALF_SPLIT_RANGE_SCAN_BUCKETS
-            .iter()
-            .copied()
-            .filter(|b| b.is_finite())
-            .next_back()
-            .unwrap_or(1024.) as usize;
 
         let mut merged =
             MergedIterator::new(self, &[WRITE_CF, LOCK_CF, EXTRA_CF], start.as_encoded());
@@ -367,14 +365,15 @@ impl SnapAccess {
             keys.push(Key::from_encoded_slice(entry.key()));
         }
 
-        let scanned_keys_num = keys.len();
+        let keys_num = keys.len();
         info!("finding a half-split key in range";
             "start" => log_wrappers::Value::key(start.as_encoded()),
             "end" => log_wrappers::Value::key(end.as_encoded()),
-            "scanned_keys_num" => scanned_keys_num,
+            "max_keys" => max_keys,
+            "scanned_keys_num" => keys_num,
             "cumulative" => cumulative,
         );
-        HALF_SPLIT_RANGE_KEY_SCAN_HISTOGRAM.observe(scanned_keys_num as f64);
+        HALF_SPLIT_RANGE_KEY_SCAN_HISTOGRAM.observe(keys_num as f64);
 
         if keys.is_empty() {
             return None;
@@ -383,7 +382,7 @@ impl SnapAccess {
         let half = cumulative / 2;
         let pos = prefix_sizes
             .partition_point(|&s| s < half)
-            .min(keys.len() - 1);
+            .min(keys_num - 1);
 
         Some(keys.swap_remove(pos))
     }
@@ -2736,8 +2735,10 @@ impl MergedIterator {
         for (pos, cf) in cfs.iter().enumerate() {
             let mut iter = snap.new_iterator(*cf, false, false, None, false);
             iter.seek(start_key);
-            let val_len = iter.val().len();
-            heap.push(KeyEntry::new(iter.key(), pos, &val_len));
+            if iter.valid() {
+                let val_len = iter.val().len();
+                heap.push(KeyEntry::new(iter.key(), pos, &val_len));
+            }
             iters.push(iter);
         }
         MergedIterator { iters, heap }
@@ -2787,16 +2788,16 @@ impl KeyEntry {
     }
 }
 
-impl PartialOrd for KeyEntry {
-    fn partial_cmp(&self, rhs: &KeyEntry) -> Option<std::cmp::Ordering> {
+impl Ord for KeyEntry {
+    fn cmp(&self, rhs: &KeyEntry) -> std::cmp::Ordering {
         // BinaryHeap is max heap, so we have to reverse order to get a min heap.
-        Some(self.key.cmp(&rhs.key).reverse())
+        rhs.key.cmp(&self.key)
     }
 }
 
-impl Ord for KeyEntry {
-    fn cmp(&self, rhs: &KeyEntry) -> std::cmp::Ordering {
-        self.partial_cmp(rhs).unwrap()
+impl PartialOrd for KeyEntry {
+    fn partial_cmp(&self, rhs: &KeyEntry) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(&rhs))
     }
 }
 
@@ -4342,5 +4343,72 @@ mod tests {
         }
         prop_assert_eq!(count, ref_store.len());
         Ok(())
+    }
+
+    // TODO: add property-based test for MergedIterator
+    #[test]
+    fn test_merged_iterator_sorted_across_cfs() {
+        use crate::{EXTRA_CF, LOCK_CF, table::memtable::WriteBatch};
+
+        let range = ShardRange::new(&[], GLOBAL_SHARD_END_KEY);
+        let opt = Arc::new(crate::options::Options::default());
+        let master_key = MasterKey::new(&[1u8; 32]);
+        let shard = Shard::new(
+            1,
+            &kvenginepb::Properties::new(),
+            1,
+            range,
+            0,
+            opt,
+            &master_key,
+            Arc::new(cloud_encryption::EncryptionKeyManager::new()),
+        );
+
+        let mem_tbl = CfTable::new();
+
+        // WRITE_CF (managed, read_ts=u64::MAX): version=1 is always visible
+        let mut wb = WriteBatch::new();
+        for key in &[b"b" as &[u8], b"d", b"f"] {
+            wb.put(InnerKey::from_inner_buf(key), OP_PUT, &[], 1, b"v");
+        }
+        mem_tbl.get_cf(WRITE_CF).put_batch(&mut wb, None, WRITE_CF);
+
+        // LOCK_CF (not managed, read_ts=0 for fresh shard): version=0 is visible
+        let mut wb = WriteBatch::new();
+        for key in &[b"a" as &[u8], b"e"] {
+            wb.put(InnerKey::from_inner_buf(key), OP_PUT, &[], 0, b"v");
+        }
+        mem_tbl.get_cf(LOCK_CF).put_batch(&mut wb, None, LOCK_CF);
+
+        // EXTRA_CF (managed, read_ts=u64::MAX): version=1 is always visible
+        let mut wb = WriteBatch::new();
+        for key in &[b"c" as &[u8], b"g"] {
+            wb.put(InnerKey::from_inner_buf(key), OP_PUT, &[], 1, b"v");
+        }
+        mem_tbl.get_cf(EXTRA_CF).put_batch(&mut wb, None, EXTRA_CF);
+
+        let mut builder = ShardDataBuilder::new(shard.get_data());
+        builder.set_mem_tbls(vec![mem_tbl]);
+        shard.set_data(builder.build());
+
+        let snap = SnapAccess::new(&shard);
+
+        // Start from "c": keys "a" and "b" must be excluded.
+        let start_key = b"c";
+        let mut merged =
+            super::MergedIterator::new(&snap, &[WRITE_CF, LOCK_CF, EXTRA_CF], start_key);
+
+        let mut keys: Vec<Vec<u8>> = vec![];
+        while let Some(e) = merged.next() {
+            keys.push(e.key().to_vec());
+        }
+
+        assert_eq!(
+            keys,
+            vec![b"c", b"d", b"e", b"f", b"g"]
+                .into_iter()
+                .map(|k| k.to_vec())
+                .collect::<Vec<_>>()
+        );
     }
 }

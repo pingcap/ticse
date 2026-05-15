@@ -679,13 +679,13 @@ lazy_static! {
     pub static ref HALF_SPLIT_RANGE_SCAN_BUCKETS: Vec<f64> =
         exponential_buckets(1.0, 2.0, 11).unwrap();
     pub static ref HALF_SPLIT_RANGE_KEY_SCAN_HISTOGRAM: Histogram = register_histogram!(
-        "tikv_raftstore_half_split_range_key_scan_keys",
+        "kv_engine_half_split_range_key_scan_keys",
         "Number of keys scanned when searching for the half-split-range split key",
         HALF_SPLIT_RANGE_SCAN_BUCKETS.clone()
     )
     .unwrap();
     pub static ref HALF_SPLIT_RANGE_DURATION_HISTOGRAM: Histogram = register_histogram!(
-        "tikv_raftstore_half_split_range_duration_seconds",
+        "kv_engine_half_split_range_duration_seconds",
         "Bucketed histogram of find_half_split_key_in_range execution duration",
         exponential_buckets(0.00001, 2.0, 26).unwrap()
     )
