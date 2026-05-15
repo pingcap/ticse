@@ -1469,24 +1469,29 @@ impl SnapAccessCore {
         blocks_size
     }
 
-    /// Returns the outer-encoded key closest to the size-weighted midpoint of
-    /// `[start, end)` across all levels and memtables.
-    ///
-    /// Scans keys from `start` to `end` (up to 1024 samples), builds a
-    /// prefix-sum of `key_len + value_len` per entry, and binary-searches for
-    /// the key whose prefix sum is nearest to half the total.  Returns `None`
-    /// if there are no keys strictly inside `(start, end)`.
-    pub fn get_mid_block_key_in_range(&self, start: &[u8], end: &[u8]) -> Option<Vec<u8>> {
+    pub fn find_half_split_key_in_range(&self, start: &[u8], end: &[u8]) -> Option<Vec<u8>> {
         let start_inner = InnerKey::from_outer_key(start);
         let end_inner = InnerKey::from_outer_end_key(end);
 
+        info!("find a half-split key in range";
+            "start_inner" => log_wrappers::Value::key(start_inner.deref()),
+            "end_inner" => log_wrappers::Value::key(end_inner.deref()),
+        );
+
+        let _ = HALF_SPLIT_RANGE_DURATION_HISTOGRAM.start_coarse_timer();
+
+        let max_keys = HALF_SPLIT_RANGE_SCAN_BUCKETS
+            .iter()
+            .copied()
+            .filter(|b| b.is_finite())
+            .last()
+            .unwrap_or(1024.) as usize;
+        let mut keys: Vec<OwnedInnerKey> = Vec::with_capacity(max_keys);
+        let mut prefix_sizes: Vec<usize> = Vec::with_capacity(max_keys);
+        let mut cumulative: usize = 0;
+
         let mut iter = self.new_table_iterator(WRITE_CF, false, false, None);
         iter.seek(start_inner);
-
-        const MAX_KEYS: usize = 1024;
-        let mut keys: Vec<OwnedInnerKey> = Vec::with_capacity(MAX_KEYS);
-        let mut prefix_sizes: Vec<usize> = Vec::with_capacity(MAX_KEYS);
-        let mut cumulative: usize = 0;
 
         while iter.valid() {
             let key = iter.key();
@@ -1497,7 +1502,7 @@ impl SnapAccessCore {
                 cumulative += key.len() + iter.value().value_len();
                 prefix_sizes.push(cumulative);
                 keys.push(OwnedInnerKey::new(Bytes::copy_from_slice(key.deref())));
-                if keys.len() == MAX_KEYS {
+                if keys.len() >= max_keys {
                     break;
                 }
             }

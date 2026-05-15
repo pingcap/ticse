@@ -1472,6 +1472,8 @@ impl<'a> PeerMsgHandler<'a> {
             "on half split key range";
             "tag" => self.peer.tag(),
             "peer_id" => self.fsm.peer_id(),
+            "start_key" => log_wrappers::Value::key(start_key.as_encoded()),
+            "end_key" => log_wrappers::Value::key(end_key.as_encoded()),
         );
         if !self.fsm.peer.is_leader() {
             // region on this store is no longer leader, skipped.
@@ -1498,10 +1500,11 @@ impl<'a> PeerMsgHandler<'a> {
         let region_id = region.get_id();
         let Some(snap) = self.ctx.global.engines.kv.get_snap_access(region_id) else {
             warn!("half split key range: shard not found"; "region_id" => region_id);
+            CHECK_SPILT_COUNTER.fail.inc();
             return;
         };
         if let Some(split_key) =
-            snap.get_mid_block_key_in_range(start_key.as_encoded(), end_key.as_encoded())
+            snap.find_half_split_key_in_range(start_key.as_encoded(), end_key.as_encoded())
         {
             self.ctx
                 .global
