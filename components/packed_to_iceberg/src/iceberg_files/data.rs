@@ -27,7 +27,7 @@ use iceberg::{
         Struct as IcebergSpecStruct,
     },
 };
-use kvengine::{ShardMeta, SnapAccess};
+use kvengine::{ShardMeta, SnapAccess, dfs::FileType};
 use kvproto::coprocessor::KeyRange;
 use rfstore::store::RegionSnapshot;
 use tidb_query_common::storage::Storage;
@@ -642,6 +642,9 @@ fn rollback_appended_columns(columns: &mut DecodedColumnBatch, appended_columns:
 
 pub(crate) const DATA_FILE_DECODE_BATCH_ROWS: usize = 8192;
 
+// Same estimate as native_br: 16MB / (16MB - typical 360KB table meta).
+const TABLE_SIZE_MULTIPLIER: f64 = 1.022;
+
 /// Timing facts for one shard batch that became one Iceberg Parquet data file.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PackedExportDataFileTiming {
@@ -1203,12 +1206,15 @@ impl Drop for DataFileMemoryReservation {
     }
 }
 
-// TODO: correct this. It should use whole LSM tree size.
 fn estimated_shard_memory_bytes(meta: &ShardMeta) -> usize {
     meta.all_files()
         .values()
-        .filter(|file| file.is_sst_file())
-        .map(|file| file.l0_size as usize)
+        .map(|file| match file.file_type {
+            FileType::Sst if file.is_l0_sst_with_size() => file.l0_size as usize,
+            FileType::Sst => (file.table_meta_off as f64 * TABLE_SIZE_MULTIPLIER) as usize,
+            FileType::Blob => file.table_meta_off as usize,
+            _ => 0,
+        })
         .fold(0usize, usize::saturating_add)
 }
 
