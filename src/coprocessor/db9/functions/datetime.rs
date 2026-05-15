@@ -238,6 +238,26 @@ mod tests {
             MICROS_PER_SYMBOLIC_YEAR + MICROS_PER_SYMBOLIC_MONTH + 1_500_000
         );
     }
+
+    #[test]
+    fn to_char_checks_output_size_incrementally() {
+        let timestamp = chrono::NaiveDate::from_ymd_opt(2024, 1, 2)
+            .unwrap()
+            .and_hms_opt(12, 34, 56)
+            .unwrap()
+            .and_utc()
+            .timestamp_millis();
+        let pattern = "YYYY".repeat(DEFAULT_MAX_STRING_OUTPUT_BYTES / 4 + 1);
+        let err = eval_to_char_function(
+            "to_char",
+            vec![
+                StoredValue::Timestamp(timestamp),
+                StoredValue::Text(pattern),
+            ],
+        )
+        .unwrap_err();
+        assert_eq!(err.to_string(), "requested length too large");
+    }
 }
 
 pub(in super::super) fn eval_date_function(
@@ -666,39 +686,39 @@ fn format_to_char_pattern(
 
         if !in_quotes {
             if starts_with_to_char_token(rest, "HH24") {
-                out.push_str(&format_to_char_field(dt, ToCharField::Hour));
+                push_str_checked(&mut out, &format_to_char_field(dt, ToCharField::Hour))?;
                 i += 4;
                 continue;
             }
             if starts_with_to_char_token(rest, "YYYY") {
-                out.push_str(&format_to_char_field(dt, ToCharField::Year));
+                push_str_checked(&mut out, &format_to_char_field(dt, ToCharField::Year))?;
                 i += 4;
                 continue;
             }
             if starts_with_to_char_token(rest, "MM") {
-                out.push_str(&format_to_char_field(dt, ToCharField::Month));
+                push_str_checked(&mut out, &format_to_char_field(dt, ToCharField::Month))?;
                 i += 2;
                 continue;
             }
             if starts_with_to_char_token(rest, "DD") {
-                out.push_str(&format_to_char_field(dt, ToCharField::Day));
+                push_str_checked(&mut out, &format_to_char_field(dt, ToCharField::Day))?;
                 i += 2;
                 continue;
             }
             if starts_with_to_char_token(rest, "MI") {
-                out.push_str(&format_to_char_field(dt, ToCharField::Minute));
+                push_str_checked(&mut out, &format_to_char_field(dt, ToCharField::Minute))?;
                 i += 2;
                 continue;
             }
             if starts_with_to_char_token(rest, "SS") {
-                out.push_str(&format_to_char_field(dt, ToCharField::Second));
+                push_str_checked(&mut out, &format_to_char_field(dt, ToCharField::Second))?;
                 i += 2;
                 continue;
             }
         }
 
         let ch = rest.chars().next().expect("non-empty pattern suffix");
-        out.push(ch);
+        push_char_checked(&mut out, ch)?;
         i += ch.len_utf8();
     }
 

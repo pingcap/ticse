@@ -3,7 +3,9 @@
 use std::{
     cell::Cell,
     cmp::Ordering,
+    collections::BTreeMap,
     convert::{TryFrom, TryInto},
+    str::FromStr,
     sync::{Arc, Mutex},
     time::Instant,
 };
@@ -22,6 +24,7 @@ use kvproto::{
 };
 use protobuf::Message;
 use serde::Deserialize;
+use serde_json::value::RawValue;
 use tidb_query_common::{
     execute_stats::ExecSummary,
     storage::{
@@ -1912,10 +1915,6 @@ fn db9_array_text_needs_quotes(value: &str) -> bool {
             .any(|ch| matches!(ch, '{' | '}' | ',' | '"' | '\\') || ch.is_ascii_whitespace())
 }
 
-fn escape_db9_array_text(value: &str) -> String {
-    value.replace('\\', "\\\\").replace('"', "\\\"")
-}
-
 fn stored_scalar_text(value: &StoredValue, data_type: &Db9Type) -> Result<String> {
     match (value, data_type.get_kind()) {
         (StoredValue::Uuid(bytes), Db9TypeKind::Db9TypeKindUuid) => {
@@ -1944,45 +1943,91 @@ fn array_text_recursion_depth_error() -> Error {
     Error::Other("array value is too deep".to_owned())
 }
 
-fn stored_array_element_text(
+fn push_escaped_db9_array_text(out: &mut String, value: &str) -> Result<()> {
+    for ch in value.chars() {
+        if matches!(ch, '"' | '\\') {
+            push_char_checked(out, '\\')?;
+        }
+        push_char_checked(out, ch)?;
+    }
+    Ok(())
+}
+
+fn write_stored_array_element_text(
+    out: &mut String,
     value: &StoredValue,
     elem_type: &Db9Type,
     depth: usize,
-) -> Result<String> {
+) -> Result<()> {
     if depth >= MAX_ARRAY_RECURSION_DEPTH {
         return Err(array_text_recursion_depth_error());
     }
 
     if matches!(value, StoredValue::Null) {
-        return Ok("NULL".to_owned());
+        return push_str_checked(out, "NULL");
     }
 
     if let StoredValue::Array(values) = value {
-        return stored_array_text(
+        return write_stored_array_text(
+            out,
             values,
             db9_array_next_nested_elem_type(elem_type),
             depth + 1,
         );
     }
 
-    let raw = stored_scalar_text(value, elem_type)?;
-    if db9_array_text_needs_quotes(&raw) {
-        Ok(format!("\"{}\"", escape_db9_array_text(&raw)))
+    let raw = match (value, elem_type.get_kind()) {
+        (StoredValue::Json(value), Db9TypeKind::Db9TypeKindJson)
+        | (StoredValue::Jsonb(value), Db9TypeKind::Db9TypeKindJsonb)
+        | (StoredValue::Text(value), _) => Some(value.as_str()),
+        _ => None,
+    };
+    let raw = if let Some(raw) = raw {
+        raw
     } else {
-        Ok(raw)
+        let rendered = stored_scalar_text(value, elem_type)?;
+        if db9_array_text_needs_quotes(&rendered) {
+            push_char_checked(out, '"')?;
+            push_escaped_db9_array_text(out, &rendered)?;
+            push_char_checked(out, '"')?;
+        } else {
+            push_str_checked(out, &rendered)?;
+        }
+        return Ok(());
+    };
+    if db9_array_text_needs_quotes(raw) {
+        push_char_checked(out, '"')?;
+        push_escaped_db9_array_text(out, raw)?;
+        push_char_checked(out, '"')
+    } else {
+        push_str_checked(out, raw)
     }
 }
 
 fn stored_array_text(values: &[StoredValue], elem_type: &Db9Type, depth: usize) -> Result<String> {
+    let mut out = String::new();
+    write_stored_array_text(&mut out, values, elem_type, depth)?;
+    Ok(out)
+}
+
+fn write_stored_array_text(
+    out: &mut String,
+    values: &[StoredValue],
+    elem_type: &Db9Type,
+    depth: usize,
+) -> Result<()> {
     if depth >= MAX_ARRAY_RECURSION_DEPTH {
         return Err(array_text_recursion_depth_error());
     }
 
-    let rendered = values
-        .iter()
-        .map(|value| stored_array_element_text(value, elem_type, depth))
-        .collect::<Result<Vec<_>>>()?;
-    Ok(format!("{{{}}}", rendered.join(",")))
+    push_char_checked(out, '{')?;
+    for (index, value) in values.iter().enumerate() {
+        if index > 0 {
+            push_char_checked(out, ',')?;
+        }
+        write_stored_array_element_text(out, value, elem_type, depth)?;
+    }
+    push_char_checked(out, '}')
 }
 
 fn encode_response_value(value: StoredValue, data_type: &Db9Type) -> Result<Db9Value> {
@@ -2246,7 +2291,11 @@ fn parse_db9_boolean_literal(value: &str) -> Result<bool> {
     }
 }
 
-fn decode_text_array_item_value(value: &str, expected_type: &Db9Type) -> Result<StoredValue> {
+fn decode_text_array_item_value(
+    value: &str,
+    expected_type: &Db9Type,
+    depth: usize,
+) -> Result<StoredValue> {
     match expected_type.get_kind() {
         Db9TypeKind::Db9TypeKindBoolean => {
             Ok(StoredValue::Boolean(parse_db9_boolean_literal(value)?))
@@ -2266,11 +2315,19 @@ fn decode_text_array_item_value(value: &str, expected_type: &Db9Type) -> Result<
             .parse::<f64>()
             .map(StoredValue::Float64)
             .map_err(|_| Error::Other(format!("invalid DB9 double precision literal '{}'", value))),
-        _ => decode_text_wire_value(value, expected_type),
+        _ => decode_text_wire_value_inner(value, expected_type, depth),
     }
 }
 
 fn decode_text_wire_value(value: &str, expected_type: &Db9Type) -> Result<StoredValue> {
+    decode_text_wire_value_inner(value, expected_type, 0)
+}
+
+fn decode_text_wire_value_inner(
+    value: &str,
+    expected_type: &Db9Type,
+    depth: usize,
+) -> Result<StoredValue> {
     match expected_type.get_kind() {
         Db9TypeKind::Db9TypeKindNumeric => Ok(StoredValue::Numeric(parse_stored_decimal(value)?)),
         Db9TypeKind::Db9TypeKindUuid => {
@@ -2291,13 +2348,20 @@ fn decode_text_wire_value(value: &str, expected_type: &Db9Type) -> Result<Stored
             Ok(StoredValue::Jsonb(parsed.to_string()))
         }
         Db9TypeKind::Db9TypeKindArray => {
+            if depth >= MAX_ARRAY_RECURSION_DEPTH {
+                return Err(array_text_recursion_depth_error());
+            }
             let values = parse_db9_array_text_items(value)?
                 .into_iter()
                 .map(|(item, quoted)| {
                     if !quoted && item.eq_ignore_ascii_case("NULL") {
                         Ok(StoredValue::Null)
                     } else {
-                        decode_text_array_item_value(&item, expected_type.get_elem_type())
+                        decode_text_array_item_value(
+                            &item,
+                            expected_type.get_elem_type(),
+                            depth + 1,
+                        )
                     }
                 })
                 .collect::<Result<Vec<_>>>()?;
@@ -3108,12 +3172,6 @@ fn request_surface_rejects_unpaired_functions_and_operators() {
         ("jsonb_build_object", Db9TypeKind::Db9TypeKindJsonb),
         ("json_build_array", Db9TypeKind::Db9TypeKindJson),
         ("jsonb_build_array", Db9TypeKind::Db9TypeKindJsonb),
-        ("jsonb_set", Db9TypeKind::Db9TypeKindJsonb),
-        ("jsonb_insert", Db9TypeKind::Db9TypeKindJsonb),
-        ("jsonb_strip_nulls", Db9TypeKind::Db9TypeKindJsonb),
-        ("jsonb_exists", Db9TypeKind::Db9TypeKindBoolean),
-        ("__db9_json_arrow", Db9TypeKind::Db9TypeKindJsonb),
-        ("__db9_json_contains", Db9TypeKind::Db9TypeKindBoolean),
         ("__db9_array_contains", Db9TypeKind::Db9TypeKindBoolean),
         ("__db9_array_contained_by", Db9TypeKind::Db9TypeKindBoolean),
         ("__db9_array_overlap", Db9TypeKind::Db9TypeKindBoolean),
@@ -4617,6 +4675,27 @@ fn decode_wire_value_preserves_nested_array_text_elements() {
 
 #[cfg(test)]
 #[test]
+fn decode_wire_value_rejects_excessively_nested_array_text_elements() {
+    let mut nested_type = test_db9_type(Db9TypeKind::Db9TypeKindInt32);
+    for _ in 0..=MAX_ARRAY_RECURSION_DEPTH {
+        let mut outer = test_db9_type(Db9TypeKind::Db9TypeKindArray);
+        outer.set_elem_type(nested_type);
+        nested_type = outer;
+    }
+
+    let mut literal = "1".to_owned();
+    for _ in 0..=MAX_ARRAY_RECURSION_DEPTH {
+        literal = format!("{{{literal}}}");
+    }
+
+    let mut array_wire = Db9Value::default();
+    array_wire.set_text_value(literal);
+    let err = decode_wire_value(&array_wire, &nested_type).unwrap_err();
+    assert_eq!(err.to_string(), "array value is too deep");
+}
+
+#[cfg(test)]
+#[test]
 fn decode_wire_value_preserves_quoted_whitespace_array_text_elements() {
     let mut array_type = test_db9_type(Db9TypeKind::Db9TypeKindArray);
     array_type.set_elem_type(test_db9_type(Db9TypeKind::Db9TypeKindText));
@@ -5197,482 +5276,6 @@ fn bitwise_internal_functions_match_db9_semantics() {
 
 #[cfg(test)]
 #[test]
-fn json_functions_support_basic_cases() {
-    let high_precision_numeric =
-        StoredValue::Numeric(parse_stored_decimal("9007199254740993.123456789").unwrap());
-
-    assert_eq!(
-        stored_value_to_json(&high_precision_numeric)
-            .unwrap()
-            .to_string(),
-        "9007199254740993.123456789"
-    );
-    assert_eq!(
-        stored_value_to_json(&StoredValue::Numeric(stored_decimal_infinity(false)))
-            .unwrap()
-            .to_string(),
-        r#""Infinity""#
-    );
-    assert_eq!(
-        stored_value_to_json(&StoredValue::Numeric(stored_decimal_infinity(true)))
-            .unwrap()
-            .to_string(),
-        r#""-Infinity""#
-    );
-    assert_eq!(
-        eval_to_json_function("to_json", vec![high_precision_numeric.clone()], false).unwrap(),
-        StoredValue::Json("9007199254740993.123456789".to_owned())
-    );
-    assert_eq!(
-        eval_to_json_function("to_jsonb", vec![high_precision_numeric.clone()], true).unwrap(),
-        StoredValue::Jsonb("9007199254740993.123456789".to_owned())
-    );
-    assert_eq!(
-        eval_to_json_function(
-            "to_json",
-            vec![StoredValue::Timestamp(1_700_000_000_000)],
-            false
-        )
-        .unwrap(),
-        StoredValue::Json("\"2023-11-14 22:13:20\"".to_owned())
-    );
-    assert_eq!(
-        eval_to_json_function("to_jsonb", vec![StoredValue::Time(3_723_004_005)], true).unwrap(),
-        StoredValue::Jsonb("\"01:02:03.004005\"".to_owned())
-    );
-    assert_eq!(
-        eval_to_json_function("to_json", vec![StoredValue::Float64(f64::NAN)], false).unwrap(),
-        StoredValue::Json("\"NaN\"".to_owned())
-    );
-    assert_eq!(
-        eval_to_json_function("to_jsonb", vec![StoredValue::Float64(f64::INFINITY)], true,)
-            .unwrap(),
-        StoredValue::Jsonb("\"Infinity\"".to_owned())
-    );
-    assert_eq!(
-        eval_to_json_function(
-            "to_json",
-            vec![StoredValue::Float64(f64::NEG_INFINITY)],
-            false,
-        )
-        .unwrap(),
-        StoredValue::Json("\"-Infinity\"".to_owned())
-    );
-    assert_eq!(
-        eval_to_json_function(
-            "to_json",
-            vec![StoredValue::Numeric(stored_decimal_infinity(false))],
-            false,
-        )
-        .unwrap(),
-        StoredValue::Json("\"Infinity\"".to_owned())
-    );
-    assert_eq!(
-        eval_to_json_function(
-            "to_jsonb",
-            vec![StoredValue::Numeric(stored_decimal_infinity(true))],
-            true,
-        )
-        .unwrap(),
-        StoredValue::Jsonb("\"-Infinity\"".to_owned())
-    );
-    assert_eq!(
-        eval_row_to_json_function(
-            "row_to_json",
-            vec![StoredValue::Array(vec![high_precision_numeric])],
-        )
-        .unwrap(),
-        StoredValue::Json(r#"{"f1":9007199254740993.123456789}"#.to_owned())
-    );
-    assert_eq!(
-        eval_row_to_json_function(
-            "row_to_json",
-            vec![StoredValue::Array(vec![StoredValue::Timestamp(
-                1_700_000_000_000
-            )])],
-        )
-        .unwrap(),
-        StoredValue::Json(r#"{"f1":"2023-11-14 22:13:20"}"#.to_owned())
-    );
-    assert_eq!(
-        eval_json_pretty_function(
-            "jsonb_pretty",
-            vec![StoredValue::Jsonb(
-                r#"{"b":2,"a":{"y":2,"x":1}}"#.to_owned()
-            )],
-        )
-        .unwrap(),
-        StoredValue::Text(
-            "{\n    \"a\": {\n        \"x\": 1,\n        \"y\": 2\n    },\n    \"b\": 2\n}"
-                .to_owned()
-        )
-    );
-    assert_eq!(
-        eval_json_extract_path_text_function(
-            "jsonb_extract_path_text",
-            vec![
-                StoredValue::Jsonb(r#"{"b":2,"a":{"y":2,"x":1}}"#.to_owned()),
-                StoredValue::Text("a".to_owned()),
-            ],
-            true,
-        )
-        .unwrap(),
-        StoredValue::Text(r#"{"x": 1, "y": 2}"#.to_owned())
-    );
-    assert_eq!(
-        eval_json_extract_path_function(
-            "jsonb_extract_path",
-            vec![
-                StoredValue::Jsonb(r#"{"b":2,"a":{"y":2,"x":1}}"#.to_owned()),
-                StoredValue::Text("a".to_owned()),
-            ],
-            true,
-        )
-        .unwrap(),
-        StoredValue::Jsonb(r#"{"x": 1, "y": 2}"#.to_owned())
-    );
-    assert_eq!(
-        eval_json_exists_any_function(
-            "jsonb_exists_any",
-            vec![
-                StoredValue::Jsonb(r#"{"a":1,"b":2}"#.to_owned()),
-                StoredValue::Array(vec![
-                    StoredValue::Text("z".to_owned()),
-                    StoredValue::Text("a".to_owned()),
-                ]),
-            ],
-        )
-        .unwrap(),
-        StoredValue::Boolean(true)
-    );
-    assert_eq!(
-        eval_jsonb_set_function(
-            "jsonb_set",
-            vec![
-                StoredValue::Jsonb("[1,2]".to_owned()),
-                StoredValue::Array(vec![StoredValue::Text("2".to_owned())]),
-                StoredValue::Int32(42),
-            ],
-        )
-        .unwrap(),
-        StoredValue::Jsonb("[1, 2, 42]".to_owned())
-    );
-    assert_eq!(
-        eval_json_exists_any_function(
-            "jsonb_exists_any",
-            vec![
-                StoredValue::Jsonb(r#"{"a":1}"#.to_owned()),
-                StoredValue::Array(vec![StoredValue::Null, StoredValue::Text("a".to_owned()),]),
-            ],
-        )
-        .unwrap(),
-        StoredValue::Boolean(true)
-    );
-    assert_eq!(
-        eval_json_exists_all_function(
-            "jsonb_exists_all",
-            vec![
-                StoredValue::Jsonb(r#"{"a":1}"#.to_owned()),
-                StoredValue::Array(vec![StoredValue::Null, StoredValue::Text("a".to_owned()),]),
-            ],
-        )
-        .unwrap(),
-        StoredValue::Boolean(true)
-    );
-    let err = eval_json_exists_any_function(
-        "jsonb_exists_any",
-        vec![
-            StoredValue::Jsonb(r#"{"a":1}"#.to_owned()),
-            StoredValue::Array(vec![StoredValue::Array(vec![StoredValue::Text(
-                "x".to_owned(),
-            )])]),
-        ],
-    )
-    .unwrap_err();
-    assert!(
-        err.to_string()
-            .contains("DB9 string formatting for ARRAY is not supported yet")
-    );
-    let err = eval_json_exists_all_function(
-        "jsonb_exists_all",
-        vec![
-            StoredValue::Jsonb(r#"{"a":1}"#.to_owned()),
-            StoredValue::Array(vec![StoredValue::Array(vec![StoredValue::Text(
-                "x".to_owned(),
-            )])]),
-        ],
-    )
-    .unwrap_err();
-    assert!(
-        err.to_string()
-            .contains("DB9 string formatting for ARRAY is not supported yet")
-    );
-    assert_eq!(
-        eval_row_to_json_function(
-            "row_to_json",
-            vec![StoredValue::Array(vec![
-                StoredValue::Int32(1),
-                StoredValue::Text("x".to_owned()),
-            ])],
-        )
-        .unwrap(),
-        StoredValue::Json(r#"{"f1":1,"f2":"x"}"#.to_owned())
-    );
-}
-
-#[cfg(test)]
-#[test]
-fn json_internal_operators_match_pg_text_outputs() {
-    assert_eq!(
-        eval_json_access_function(
-            "__db9_json_arrow",
-            vec![
-                StoredValue::Json(r#"{"b":2,"a":{"y":2,"x":1}}"#.to_owned()),
-                StoredValue::Text("a".to_owned()),
-            ],
-            InternalJsonAccessOp::Arrow,
-        )
-        .unwrap(),
-        StoredValue::Json(r#"{"y":2,"x":1}"#.to_owned())
-    );
-    assert_eq!(
-        eval_json_access_function(
-            "__db9_json_hash_arrow",
-            vec![
-                StoredValue::Json(r#"{"b":2,"a":{"y":2,"x":1}}"#.to_owned()),
-                StoredValue::Text("{a}".to_owned()),
-            ],
-            InternalJsonAccessOp::HashArrow,
-        )
-        .unwrap(),
-        StoredValue::Json(r#"{"y":2,"x":1}"#.to_owned())
-    );
-    assert_eq!(
-        eval_json_access_function(
-            "__db9_json_long_arrow",
-            vec![
-                StoredValue::Jsonb(r#"{"b":2,"a":{"y":2,"x":1}}"#.to_owned()),
-                StoredValue::Text("a".to_owned()),
-            ],
-            InternalJsonAccessOp::LongArrow,
-        )
-        .unwrap(),
-        StoredValue::Text(r#"{"x": 1, "y": 2}"#.to_owned())
-    );
-    assert_eq!(
-        eval_json_access_function(
-            "__db9_json_arrow",
-            vec![
-                StoredValue::Jsonb(r#"{"b":2,"a":{"y":2,"x":1}}"#.to_owned()),
-                StoredValue::Text("a".to_owned()),
-            ],
-            InternalJsonAccessOp::Arrow,
-        )
-        .unwrap(),
-        StoredValue::Jsonb(r#"{"x": 1, "y": 2}"#.to_owned())
-    );
-    assert_eq!(
-        eval_json_access_function(
-            "__db9_json_hash_arrow",
-            vec![
-                StoredValue::Jsonb(r#"{"b":2,"a":{"y":2,"x":1}}"#.to_owned()),
-                StoredValue::Text("{a}".to_owned()),
-            ],
-            InternalJsonAccessOp::HashArrow,
-        )
-        .unwrap(),
-        StoredValue::Jsonb(r#"{"x": 1, "y": 2}"#.to_owned())
-    );
-    assert_eq!(
-        eval_json_access_function(
-            "__db9_json_arrow",
-            vec![
-                StoredValue::Jsonb(r#"{"n":9007199254740993.123456789}"#.to_owned()),
-                StoredValue::Text("n".to_owned()),
-            ],
-            InternalJsonAccessOp::Arrow,
-        )
-        .unwrap(),
-        StoredValue::Jsonb("9007199254740993.123456789".to_owned())
-    );
-    assert_eq!(
-        eval_json_access_function(
-            "__db9_json_long_arrow",
-            vec![
-                StoredValue::Jsonb(r#"{"n":9007199254740993.123456789}"#.to_owned()),
-                StoredValue::Text("n".to_owned()),
-            ],
-            InternalJsonAccessOp::LongArrow,
-        )
-        .unwrap(),
-        StoredValue::Text("9007199254740993.123456789".to_owned())
-    );
-    assert_eq!(
-        eval_json_access_function(
-            "__db9_json_hash_minus",
-            vec![
-                StoredValue::Jsonb("[1,2,3]".to_owned()),
-                StoredValue::Text("{1}".to_owned()),
-            ],
-            InternalJsonAccessOp::HashMinus,
-        )
-        .unwrap(),
-        StoredValue::Jsonb("[1, 3]".to_owned())
-    );
-    assert!(
-        eval_json_access_function(
-            "__db9_json_hash_minus",
-            vec![
-                StoredValue::Json(r#"{"a":1,"b":2}"#.to_owned()),
-                StoredValue::Text("{a}".to_owned()),
-            ],
-            InternalJsonAccessOp::HashMinus,
-        )
-        .unwrap_err()
-        .to_string()
-        .contains("requires jsonb input for #-")
-    );
-    assert_eq!(
-        eval_json_access_function(
-            "__db9_json_hash_minus",
-            vec![
-                StoredValue::Jsonb(r#"{"a":9007199254740993.123456789,"b":1}"#.to_owned()),
-                StoredValue::Text("{b}".to_owned()),
-            ],
-            InternalJsonAccessOp::HashMinus,
-        )
-        .unwrap(),
-        StoredValue::Jsonb(r#"{"a": 9007199254740993.123456789}"#.to_owned())
-    );
-    assert_eq!(
-        eval_json_contains_function(
-            "__db9_json_contains",
-            vec![
-                StoredValue::Jsonb(r#"{"a":1,"b":2}"#.to_owned()),
-                StoredValue::Jsonb(r#"{"a":1}"#.to_owned()),
-            ],
-            false,
-        )
-        .unwrap(),
-        StoredValue::Boolean(true)
-    );
-    assert_eq!(
-        eval_json_contains_function(
-            "__db9_json_contains",
-            vec![
-                StoredValue::Jsonb("[1,2,3]".to_owned()),
-                StoredValue::Jsonb("1".to_owned()),
-            ],
-            false,
-        )
-        .unwrap(),
-        StoredValue::Boolean(true)
-    );
-    assert_eq!(
-        eval_json_contains_function(
-            "__db9_json_contains",
-            vec![
-                StoredValue::Jsonb("[18446744073709551616]".to_owned()),
-                StoredValue::Jsonb("18446744073709551617".to_owned()),
-            ],
-            false,
-        )
-        .unwrap(),
-        StoredValue::Boolean(false)
-    );
-    assert_eq!(
-        eval_json_contains_function(
-            "__db9_json_contained_by",
-            vec![
-                StoredValue::Jsonb("1".to_owned()),
-                StoredValue::Jsonb("[1,2,3]".to_owned()),
-            ],
-            true,
-        )
-        .unwrap(),
-        StoredValue::Boolean(true)
-    );
-    assert_eq!(
-        eval_json_contains_function(
-            "__db9_json_contains",
-            vec![
-                StoredValue::Jsonb(r#"[{"a":1,"b":2}]"#.to_owned()),
-                StoredValue::Jsonb(r#"{"a":1}"#.to_owned()),
-            ],
-            false,
-        )
-        .unwrap(),
-        StoredValue::Boolean(true)
-    );
-    assert_eq!(
-        eval_json_contains_function(
-            "__db9_json_contains",
-            vec![
-                StoredValue::Jsonb(r#"[{"a":1,"b":2}]"#.to_owned()),
-                StoredValue::Jsonb(r#"[{"a":1}]"#.to_owned()),
-            ],
-            false,
-        )
-        .unwrap(),
-        StoredValue::Boolean(true)
-    );
-    assert_eq!(
-        eval_json_contains_function(
-            "__db9_json_contains",
-            vec![
-                StoredValue::Jsonb("[[1,2]]".to_owned()),
-                StoredValue::Jsonb("[1,2]".to_owned()),
-            ],
-            false,
-        )
-        .unwrap(),
-        StoredValue::Boolean(false)
-    );
-    assert_eq!(
-        eval_json_contains_function(
-            "__db9_json_contains",
-            vec![
-                StoredValue::Jsonb("[[1,2]]".to_owned()),
-                StoredValue::Jsonb("[[1]]".to_owned()),
-            ],
-            false,
-        )
-        .unwrap(),
-        StoredValue::Boolean(true)
-    );
-}
-
-#[cfg(test)]
-#[test]
-fn json_contains_array_inputs_treat_nulls_as_equal() {
-    assert_eq!(
-        eval_json_contains_function(
-            "__db9_json_contains",
-            vec![
-                StoredValue::Array(vec![StoredValue::Int32(1), StoredValue::Null]),
-                StoredValue::Array(vec![StoredValue::Null]),
-            ],
-            false,
-        )
-        .unwrap(),
-        StoredValue::Boolean(true)
-    );
-    assert_eq!(
-        eval_json_contains_function(
-            "__db9_json_contained_by",
-            vec![
-                StoredValue::Array(vec![StoredValue::Null]),
-                StoredValue::Array(vec![StoredValue::Int32(1), StoredValue::Null]),
-            ],
-            true,
-        )
-        .unwrap(),
-        StoredValue::Boolean(true)
-    );
-}
-
-#[cfg(test)]
-#[test]
 fn array_internal_operators_match_pg_edge_cases() {
     assert_eq!(
         eval_array_contains_function(
@@ -5775,456 +5378,6 @@ fn array_internal_operators_match_pg_edge_cases() {
         )
         .unwrap(),
         StoredValue::Null
-    );
-}
-
-#[cfg(test)]
-#[test]
-fn json_object_matches_pg_edge_cases() {
-    assert_eq!(
-        eval_json_object_function(
-            "jsonb_object",
-            vec![StoredValue::Array(vec![
-                StoredValue::Text("a".to_owned()),
-                StoredValue::Text("1".to_owned()),
-                StoredValue::Text("b".to_owned()),
-                StoredValue::Text("2".to_owned()),
-            ])],
-            true,
-        )
-        .unwrap(),
-        StoredValue::Jsonb(r#"{"a": "1", "b": "2"}"#.to_owned())
-    );
-    assert_eq!(
-        eval_json_object_function(
-            "json_object",
-            vec![
-                StoredValue::Array(vec![
-                    StoredValue::Text("a".to_owned()),
-                    StoredValue::Text("b".to_owned()),
-                ]),
-                StoredValue::Array(vec![StoredValue::Text("1".to_owned()), StoredValue::Null,]),
-            ],
-            false,
-        )
-        .unwrap(),
-        StoredValue::Json(r#"{"a" : "1", "b" : null}"#.to_owned())
-    );
-    assert_eq!(
-        eval_json_object_function(
-            "jsonb_object",
-            vec![StoredValue::Array(vec![
-                StoredValue::Text("a".to_owned()),
-                StoredValue::Text("1".to_owned()),
-                StoredValue::Text("b".to_owned()),
-            ])],
-            true,
-        )
-        .unwrap_err()
-        .to_string(),
-        "array must have even number of elements"
-    );
-    assert_eq!(
-        eval_json_object_function(
-            "jsonb_object",
-            vec![
-                StoredValue::Array(vec![
-                    StoredValue::Text("a".to_owned()),
-                    StoredValue::Text("b".to_owned()),
-                ]),
-                StoredValue::Array(vec![StoredValue::Text("1".to_owned())]),
-            ],
-            true,
-        )
-        .unwrap_err()
-        .to_string(),
-        "mismatched array dimensions"
-    );
-    assert_eq!(
-        eval_json_object_function(
-            "jsonb_object",
-            vec![
-                StoredValue::Array(vec![StoredValue::Text("a".to_owned()), StoredValue::Null,]),
-                StoredValue::Array(vec![
-                    StoredValue::Text("1".to_owned()),
-                    StoredValue::Text("2".to_owned()),
-                ]),
-            ],
-            true,
-        )
-        .unwrap_err()
-        .to_string(),
-        "null value not allowed for object key"
-    );
-}
-
-#[cfg(test)]
-#[test]
-fn jsonb_strip_nulls_matches_pg_edge_cases() {
-    assert_eq!(
-        eval_jsonb_strip_nulls_function(
-            "jsonb_strip_nulls",
-            vec![StoredValue::Jsonb(
-                r#"{"a":1,"b":null,"c":{"d":null,"e":2},"f":[1,null,{"g":null,"h":3}]}"#.to_owned(),
-            )],
-        )
-        .unwrap(),
-        StoredValue::Jsonb(r#"{"a": 1, "c": {"e": 2}, "f": [1, null, {"h": 3}]}"#.to_owned())
-    );
-    assert_eq!(
-        eval_jsonb_strip_nulls_function(
-            "jsonb_strip_nulls",
-            vec![
-                StoredValue::Jsonb(r#"[1,null,{"a":null,"b":2}]"#.to_owned()),
-                StoredValue::Boolean(true),
-            ],
-        )
-        .unwrap(),
-        StoredValue::Jsonb(r#"[1, {"b": 2}]"#.to_owned())
-    );
-    assert_eq!(
-        eval_jsonb_strip_nulls_function(
-            "jsonb_strip_nulls",
-            vec![
-                StoredValue::Jsonb(r#"[1,null,{"a":null,"b":2}]"#.to_owned()),
-                StoredValue::Boolean(false),
-            ],
-        )
-        .unwrap(),
-        StoredValue::Jsonb(r#"[1, null, {"b": 2}]"#.to_owned())
-    );
-    assert_eq!(
-        eval_jsonb_strip_nulls_function(
-            "jsonb_strip_nulls",
-            vec![StoredValue::Jsonb("[1]".to_owned()), StoredValue::Null],
-        )
-        .unwrap(),
-        StoredValue::Null
-    );
-}
-
-#[cfg(test)]
-#[test]
-fn jsonb_insert_matches_pg_edge_cases() {
-    assert_eq!(
-        eval_jsonb_insert_function(
-            "jsonb_insert",
-            vec![
-                StoredValue::Jsonb(r#"{"a":[1,2]}"#.to_owned()),
-                StoredValue::Array(vec![
-                    StoredValue::Text("a".to_owned()),
-                    StoredValue::Text("1".to_owned()),
-                ]),
-                StoredValue::Jsonb("9".to_owned()),
-            ],
-        )
-        .unwrap(),
-        StoredValue::Jsonb(r#"{"a": [1, 9, 2]}"#.to_owned())
-    );
-    assert_eq!(
-        eval_jsonb_insert_function(
-            "jsonb_insert",
-            vec![
-                StoredValue::Jsonb(r#"{"a":[1,2]}"#.to_owned()),
-                StoredValue::Array(vec![
-                    StoredValue::Text("a".to_owned()),
-                    StoredValue::Text("1".to_owned()),
-                ]),
-                StoredValue::Jsonb("9".to_owned()),
-                StoredValue::Boolean(true),
-            ],
-        )
-        .unwrap(),
-        StoredValue::Jsonb(r#"{"a": [1, 2, 9]}"#.to_owned())
-    );
-    assert_eq!(
-        eval_jsonb_insert_function(
-            "jsonb_insert",
-            vec![
-                StoredValue::Jsonb(r#"{"a":[1,2]}"#.to_owned()),
-                StoredValue::Array(vec![
-                    StoredValue::Text("a".to_owned()),
-                    StoredValue::Text("-99".to_owned()),
-                ]),
-                StoredValue::Jsonb("9".to_owned()),
-            ],
-        )
-        .unwrap(),
-        StoredValue::Jsonb(r#"{"a": [9, 1, 2]}"#.to_owned())
-    );
-    assert_eq!(
-        eval_jsonb_insert_function(
-            "jsonb_insert",
-            vec![
-                StoredValue::Jsonb(r#"{"a":{}}"#.to_owned()),
-                StoredValue::Array(vec![
-                    StoredValue::Text("a".to_owned()),
-                    StoredValue::Text("b".to_owned()),
-                    StoredValue::Text("c".to_owned()),
-                ]),
-                StoredValue::Jsonb("2".to_owned()),
-            ],
-        )
-        .unwrap(),
-        StoredValue::Jsonb(r#"{"a": {}}"#.to_owned())
-    );
-    assert_eq!(
-        eval_jsonb_insert_function(
-            "jsonb_insert",
-            vec![
-                StoredValue::Jsonb(r#"{"aa":0,"b":[1]}"#.to_owned()),
-                StoredValue::Array(vec![
-                    StoredValue::Text("b".to_owned()),
-                    StoredValue::Text("1".to_owned()),
-                ]),
-                StoredValue::Jsonb("2".to_owned()),
-            ],
-        )
-        .unwrap(),
-        StoredValue::Jsonb(r#"{"b": [1, 2], "aa": 0}"#.to_owned())
-    );
-    assert_eq!(
-        eval_jsonb_insert_function(
-            "jsonb_insert",
-            vec![
-                StoredValue::Jsonb(r#"{"a":{"b":1}}"#.to_owned()),
-                StoredValue::Array(vec![
-                    StoredValue::Text("a".to_owned()),
-                    StoredValue::Text("b".to_owned()),
-                ]),
-                StoredValue::Jsonb("2".to_owned()),
-            ],
-        )
-        .unwrap_err()
-        .to_string(),
-        "cannot replace existing key\nHINT:  Try using the function jsonb_set to replace key value."
-    );
-    assert_eq!(
-        eval_jsonb_insert_function(
-            "jsonb_insert",
-            vec![
-                StoredValue::Jsonb("1".to_owned()),
-                StoredValue::Array(vec![StoredValue::Text("0".to_owned())]),
-                StoredValue::Jsonb("2".to_owned()),
-            ],
-        )
-        .unwrap_err()
-        .to_string(),
-        "cannot set path in scalar"
-    );
-}
-
-#[cfg(test)]
-#[test]
-fn json_hash_path_operators_preserve_text_array_and_null_path_semantics() {
-    assert_eq!(
-        eval_json_access_function(
-            "__db9_json_hash_arrow",
-            vec![
-                StoredValue::Json(r#"{"a,b":{"c":1}}"#.to_owned()),
-                StoredValue::Text(r#"{ "a,b" , c }"#.to_owned()),
-            ],
-            InternalJsonAccessOp::HashArrow,
-        )
-        .unwrap(),
-        StoredValue::Json("1".to_owned())
-    );
-    assert_eq!(
-        eval_json_access_function(
-            "__db9_json_hash_long_arrow",
-            vec![
-                StoredValue::Jsonb(r#"{"a":1}"#.to_owned()),
-                StoredValue::Null,
-            ],
-            InternalJsonAccessOp::HashLongArrow,
-        )
-        .unwrap(),
-        StoredValue::Null
-    );
-    assert_eq!(
-        eval_json_access_function(
-            "__db9_json_hash_minus",
-            vec![
-                StoredValue::Jsonb(r#"{"a":1}"#.to_owned()),
-                StoredValue::Text("{NULL}".to_owned()),
-            ],
-            InternalJsonAccessOp::HashMinus,
-        )
-        .unwrap(),
-        StoredValue::Null
-    );
-}
-
-#[cfg(test)]
-#[test]
-fn jsonb_set_matches_pg_sql_null_strictness() {
-    assert_eq!(
-        eval_jsonb_set_function(
-            "jsonb_set",
-            vec![
-                StoredValue::Jsonb(r#"{"a":1}"#.to_owned()),
-                StoredValue::Null,
-                StoredValue::Jsonb("42".to_owned()),
-            ],
-        )
-        .unwrap(),
-        StoredValue::Null
-    );
-    assert_eq!(
-        eval_jsonb_set_function(
-            "jsonb_set",
-            vec![
-                StoredValue::Jsonb(r#"{"a":1}"#.to_owned()),
-                StoredValue::Array(vec![StoredValue::Text("a".to_owned())]),
-                StoredValue::Null,
-            ],
-        )
-        .unwrap(),
-        StoredValue::Null
-    );
-    assert_eq!(
-        eval_jsonb_set_function(
-            "jsonb_set",
-            vec![
-                StoredValue::Jsonb(r#"{"a":1}"#.to_owned()),
-                StoredValue::Array(vec![StoredValue::Text("b".to_owned())]),
-                StoredValue::Jsonb("42".to_owned()),
-                StoredValue::Null,
-            ],
-        )
-        .unwrap(),
-        StoredValue::Null
-    );
-    assert_eq!(
-        eval_jsonb_set_function(
-            "jsonb_set",
-            vec![
-                StoredValue::Jsonb(r#"{"a":1}"#.to_owned()),
-                StoredValue::Array(vec![StoredValue::Null]),
-                StoredValue::Jsonb("42".to_owned()),
-            ],
-        )
-        .unwrap(),
-        StoredValue::Null
-    );
-    assert_eq!(
-        eval_jsonb_set_function(
-            "jsonb_set",
-            vec![
-                StoredValue::Jsonb(r#"{"a,b":1}"#.to_owned()),
-                StoredValue::Text(r#"{a\,b}"#.to_owned()),
-                StoredValue::Jsonb("42".to_owned()),
-            ],
-        )
-        .unwrap(),
-        StoredValue::Jsonb(r#"{"a,b": 42}"#.to_owned())
-    );
-    assert_eq!(
-        eval_jsonb_set_function(
-            "jsonb_set",
-            vec![
-                StoredValue::Jsonb(r#"{"aa":1,"b":2}"#.to_owned()),
-                StoredValue::Array(vec![StoredValue::Text("b".to_owned())]),
-                StoredValue::Jsonb("9".to_owned()),
-            ],
-        )
-        .unwrap(),
-        StoredValue::Jsonb(r#"{"b": 9, "aa": 1}"#.to_owned())
-    );
-    assert_eq!(
-        eval_jsonb_insert_function(
-            "jsonb_insert",
-            vec![
-                StoredValue::Jsonb(r#"{"a,b":[1]}"#.to_owned()),
-                StoredValue::Text(r#"{a\,b,1}"#.to_owned()),
-                StoredValue::Jsonb("2".to_owned()),
-            ],
-        )
-        .unwrap(),
-        StoredValue::Jsonb(r#"{"a,b": [1, 2]}"#.to_owned())
-    );
-    assert_eq!(
-        eval_jsonb_insert_function(
-            "jsonb_insert",
-            vec![
-                StoredValue::Jsonb(r#"{"a":[1]}"#.to_owned()),
-                StoredValue::Array(vec![StoredValue::Text("a".to_owned()), StoredValue::Null,]),
-                StoredValue::Jsonb("2".to_owned()),
-            ],
-        )
-        .unwrap(),
-        StoredValue::Null
-    );
-    assert_eq!(
-        eval_jsonb_set_function(
-            "jsonb_set",
-            vec![
-                StoredValue::Jsonb(r#"{"a":1}"#.to_owned()),
-                StoredValue::Text("'{a}'".to_owned()),
-                StoredValue::Jsonb("42".to_owned()),
-            ],
-        )
-        .unwrap_err()
-        .to_string(),
-        "invalid text[] path literal"
-    );
-}
-
-#[cfg(test)]
-#[test]
-fn jsonb_set_empty_path_returns_original_value() {
-    assert_eq!(
-        eval_jsonb_set_function(
-            "jsonb_set",
-            vec![
-                StoredValue::Jsonb(r#"{"a":1}"#.to_owned()),
-                StoredValue::Array(vec![]),
-                StoredValue::Jsonb("2".to_owned()),
-            ],
-        )
-        .unwrap(),
-        StoredValue::Jsonb(r#"{"a": 1}"#.to_owned())
-    );
-    assert_eq!(
-        eval_jsonb_set_function(
-            "jsonb_set",
-            vec![
-                StoredValue::Jsonb("[1,2,3]".to_owned()),
-                StoredValue::Array(vec![]),
-                StoredValue::Jsonb("2".to_owned()),
-            ],
-        )
-        .unwrap(),
-        StoredValue::Jsonb("[1, 2, 3]".to_owned())
-    );
-    assert_eq!(
-        eval_jsonb_set_function(
-            "jsonb_set",
-            vec![
-                StoredValue::Jsonb("1".to_owned()),
-                StoredValue::Array(vec![]),
-                StoredValue::Jsonb("2".to_owned()),
-            ],
-        )
-        .unwrap_err()
-        .to_string(),
-        "cannot set path in scalar"
-    );
-    assert_eq!(
-        eval_jsonb_set_function(
-            "jsonb_set",
-            vec![
-                StoredValue::Jsonb(r#"{"a":[1,2,3]}"#.to_owned()),
-                StoredValue::Array(vec![
-                    StoredValue::Text("a".to_owned()),
-                    StoredValue::Text("x".to_owned()),
-                ]),
-                StoredValue::Jsonb("42".to_owned()),
-            ],
-        )
-        .unwrap_err()
-        .to_string(),
-        r#"path element at position 2 is not an integer: "x""#
     );
 }
 
@@ -6757,6 +5910,13 @@ fn jsonb_equality_uses_pg_semantics_for_object_order_and_numbers() {
         .unwrap(),
         Some(true)
     );
+
+    let mut deep_json = "1".to_owned();
+    for index in (0..=MAX_ARRAY_RECURSION_DEPTH).rev() {
+        deep_json = format!("{{\"k{index}\":{deep_json}}}");
+    }
+    let err = jsonb_values_equal(&deep_json, &deep_json).unwrap_err();
+    assert_eq!(err.to_string(), "json value is too deep");
 }
 
 #[cfg(test)]
@@ -8740,37 +7900,6 @@ fn between_uses_three_valued_logic() {
 
 #[cfg(test)]
 #[test]
-fn json_extract_path_supports_array_indexes() {
-    assert_eq!(
-        eval_json_extract_path_function(
-            "json_extract_path",
-            vec![
-                StoredValue::Json(r#"{"a":[10,20,30]}"#.to_owned()),
-                StoredValue::Text("a".to_owned()),
-                StoredValue::Text("1".to_owned()),
-            ],
-            false,
-        )
-        .unwrap(),
-        StoredValue::Json("20".to_owned())
-    );
-    assert_eq!(
-        eval_json_extract_path_text_function(
-            "json_extract_path_text",
-            vec![
-                StoredValue::Jsonb(r#"{"a":[10,20,30]}"#.to_owned()),
-                StoredValue::Text("a".to_owned()),
-                StoredValue::Text("-1".to_owned()),
-            ],
-            true,
-        )
-        .unwrap(),
-        StoredValue::Text("30".to_owned())
-    );
-}
-
-#[cfg(test)]
-#[test]
 fn schema_evolved_column_refs_evaluate_to_null() {
     let table = test_db9_named_table(&[
         ("id", Db9TypeKind::Db9TypeKindInt64),
@@ -9788,50 +8917,9 @@ fn eval_function_call(
         "digest" => eval_digest_function(&function_name, args),
         "encode" => eval_encode_function(&function_name, args),
         "decode" => eval_decode_function(&function_name, args),
-        "__db9_json_arrow" => {
-            eval_json_access_function(&function_name, args, InternalJsonAccessOp::Arrow)
-        }
-        "__db9_json_long_arrow" => {
-            eval_json_access_function(&function_name, args, InternalJsonAccessOp::LongArrow)
-        }
-        "__db9_json_hash_arrow" => {
-            eval_json_access_function(&function_name, args, InternalJsonAccessOp::HashArrow)
-        }
-        "__db9_json_hash_long_arrow" => {
-            eval_json_access_function(&function_name, args, InternalJsonAccessOp::HashLongArrow)
-        }
-        "__db9_json_hash_minus" => {
-            eval_json_access_function(&function_name, args, InternalJsonAccessOp::HashMinus)
-        }
         "__db9_array_contains" => eval_array_contains_function(&function_name, args, false),
         "__db9_array_contained_by" => eval_array_contains_function(&function_name, args, true),
         "__db9_array_overlap" => eval_array_overlap_function(&function_name, args),
-        "__db9_json_contains" => eval_json_contains_function(&function_name, args, false),
-        "__db9_json_contained_by" => eval_json_contains_function(&function_name, args, true),
-        "json_array_length" => eval_json_array_length_function(&function_name, args),
-        "jsonb_array_length" => eval_json_array_length_function(&function_name, args),
-        "json_typeof" => eval_json_typeof_function(&function_name, args),
-        "jsonb_typeof" => eval_json_typeof_function(&function_name, args),
-        "json_object" => eval_json_object_function(&function_name, args, false),
-        "jsonb_object" => eval_json_object_function(&function_name, args, true),
-        "json_extract_path" => eval_json_extract_path_function(&function_name, args, false),
-        "jsonb_extract_path" => eval_json_extract_path_function(&function_name, args, true),
-        "json_extract_path_text" => {
-            eval_json_extract_path_text_function(&function_name, args, false)
-        }
-        "jsonb_extract_path_text" => {
-            eval_json_extract_path_text_function(&function_name, args, true)
-        }
-        "jsonb_pretty" => eval_json_pretty_function(&function_name, args),
-        "to_json" => eval_to_json_function(&function_name, args, false),
-        "to_jsonb" => eval_to_json_function(&function_name, args, true),
-        "row_to_json" => eval_row_to_json_function(&function_name, args),
-        "jsonb_set" | "json_set" => eval_jsonb_set_function(&function_name, args),
-        "jsonb_strip_nulls" => eval_jsonb_strip_nulls_function(&function_name, args),
-        "jsonb_insert" => eval_jsonb_insert_function(&function_name, args),
-        "jsonb_exists" => eval_json_exists_function(&function_name, args),
-        "jsonb_exists_any" => eval_json_exists_any_function(&function_name, args),
-        "jsonb_exists_all" => eval_json_exists_all_function(&function_name, args),
         "regexp_replace" => eval_regexp_replace_function(&function_name, args),
         "regexp_match" | "regexp_matches" => eval_regexp_matches_function(&function_name, args),
         "regexp_split_to_array" => eval_regexp_split_to_array_function(&function_name, args),
@@ -9929,15 +9017,6 @@ enum InternalIsTestKind {
     True,
     False,
     Unknown,
-}
-
-#[derive(Clone, Copy)]
-enum InternalJsonAccessOp {
-    Arrow,
-    LongArrow,
-    HashArrow,
-    HashLongArrow,
-    HashMinus,
 }
 
 fn eval_unary_function<F>(
@@ -11417,6 +10496,133 @@ fn db9_bool_fold_arg(
     Ok(None)
 }
 
+fn json_recursion_depth_error() -> Error {
+    Error::Other("json value is too deep".to_owned())
+}
+
+fn jsonb_values_equal(left: &str, right: &str) -> Result<bool> {
+    let left = parse_jsonb_comparable_value(left)?;
+    let right = parse_jsonb_comparable_value(right)?;
+    jsonb_comparable_eq(&left, &right, 0)
+}
+
+enum JsonbComparableValue {
+    Null,
+    Bool(bool),
+    Number(bigdecimal::BigDecimal),
+    String(String),
+    Array(Vec<JsonbComparableValue>),
+    Object(BTreeMap<String, JsonbComparableValue>),
+}
+
+fn parse_jsonb_comparable_value(raw: &str) -> Result<JsonbComparableValue> {
+    parse_jsonb_comparable_value_inner(raw, 0)
+}
+
+fn parse_jsonb_comparable_value_inner(raw: &str, depth: usize) -> Result<JsonbComparableValue> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(Error::Other("Invalid JSONB value: empty input".to_owned()));
+    }
+
+    match trimmed.as_bytes()[0] {
+        b'n' if trimmed == "null" => Ok(JsonbComparableValue::Null),
+        b't' if trimmed == "true" => Ok(JsonbComparableValue::Bool(true)),
+        b'f' if trimmed == "false" => Ok(JsonbComparableValue::Bool(false)),
+        b'"' => {
+            let value = serde_json::from_str(trimmed)
+                .map_err(|err| Error::Other(format!("Invalid JSONB value: {err}")))?;
+            Ok(JsonbComparableValue::String(value))
+        }
+        b'[' => {
+            if depth >= MAX_ARRAY_RECURSION_DEPTH {
+                return Err(json_recursion_depth_error());
+            }
+            let values = serde_json::from_str::<Vec<Box<RawValue>>>(trimmed)
+                .map_err(|err| Error::Other(format!("Invalid JSONB value: {err}")))?;
+            values
+                .into_iter()
+                .map(|value| parse_jsonb_comparable_value_inner(value.get(), depth + 1))
+                .collect::<Result<Vec<_>>>()
+                .map(JsonbComparableValue::Array)
+        }
+        b'{' => {
+            if depth >= MAX_ARRAY_RECURSION_DEPTH {
+                return Err(json_recursion_depth_error());
+            }
+            let values = serde_json::from_str::<BTreeMap<String, Box<RawValue>>>(trimmed)
+                .map_err(|err| Error::Other(format!("Invalid JSONB value: {err}")))?;
+            values
+                .into_iter()
+                .map(|(key, value)| {
+                    Ok((
+                        key,
+                        parse_jsonb_comparable_value_inner(value.get(), depth + 1)?,
+                    ))
+                })
+                .collect::<Result<BTreeMap<_, _>>>()
+                .map(JsonbComparableValue::Object)
+        }
+        b'-' | b'0'..=b'9' => {
+            let _: serde_json::Number = serde_json::from_str(trimmed)
+                .map_err(|err| Error::Other(format!("Invalid JSONB value: {err}")))?;
+            bigdecimal::BigDecimal::from_str(trimmed)
+                .map(JsonbComparableValue::Number)
+                .map_err(|err| Error::Other(format!("Invalid JSONB value: {err}")))
+        }
+        _ => Err(Error::Other(format!("Invalid JSONB value: {trimmed}"))),
+    }
+}
+
+fn jsonb_comparable_eq(
+    left: &JsonbComparableValue,
+    right: &JsonbComparableValue,
+    depth: usize,
+) -> Result<bool> {
+    match (left, right) {
+        (JsonbComparableValue::Null, JsonbComparableValue::Null) => Ok(true),
+        (JsonbComparableValue::Bool(left), JsonbComparableValue::Bool(right)) => Ok(left == right),
+        (JsonbComparableValue::Number(left), JsonbComparableValue::Number(right)) => {
+            Ok(left == right)
+        }
+        (JsonbComparableValue::String(left), JsonbComparableValue::String(right)) => {
+            Ok(left == right)
+        }
+        (JsonbComparableValue::Array(left), JsonbComparableValue::Array(right)) => {
+            if depth >= MAX_ARRAY_RECURSION_DEPTH {
+                return Err(json_recursion_depth_error());
+            }
+            if left.len() != right.len() {
+                return Ok(false);
+            }
+            for (left, right) in left.iter().zip(right.iter()) {
+                if !jsonb_comparable_eq(left, right, depth + 1)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+        (JsonbComparableValue::Object(left), JsonbComparableValue::Object(right)) => {
+            if depth >= MAX_ARRAY_RECURSION_DEPTH {
+                return Err(json_recursion_depth_error());
+            }
+            if left.len() != right.len() {
+                return Ok(false);
+            }
+            for (key, left) in left.iter() {
+                let Some(right) = right.get(key) else {
+                    return Ok(false);
+                };
+                if !jsonb_comparable_eq(left, right, depth + 1)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
 fn values_equal(left: &StoredValue, right: &StoredValue) -> Result<Option<bool>> {
     if left.is_null() || right.is_null() {
         return Ok(None);
@@ -11918,8 +11124,12 @@ where
             }
             self.apply_exec_stats(&out);
 
+            let remaining_output_budget = self
+                .max_resp_size
+                .saturating_sub(response_size_tracker.total_size(&out));
+
             if self.req.has_selection()
-                && !with_db9_string_output_byte_limit(self.max_resp_size, || {
+                && !with_db9_string_output_byte_limit(remaining_output_budget, || {
                     row_matches_selection(self.req.get_selection(), self.req.get_table(), &row)
                 })?
             {
@@ -11927,7 +11137,7 @@ where
                 continue;
             }
 
-            let projected_row = with_db9_string_output_byte_limit(self.max_resp_size, || {
+            let projected_row = with_db9_string_output_byte_limit(remaining_output_budget, || {
                 project_row(&self.req, &row)
             })?;
             response_size_tracker.add_row(&projected_row);

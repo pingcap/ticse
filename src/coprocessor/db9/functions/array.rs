@@ -72,13 +72,6 @@ pub(in super::super) fn array_contains_element_like_pg(
     array_contains_element_like_pg_inner(container, candidate, 0, false)
 }
 
-pub(in super::super) fn array_contains_element_nulls_equal_like_pg(
-    container: &[StoredValue],
-    candidate: &StoredValue,
-) -> Result<bool> {
-    array_contains_element_like_pg_inner(container, candidate, 0, true)
-}
-
 fn array_contains_element_like_pg_inner(
     container: &[StoredValue],
     candidate: &StoredValue,
