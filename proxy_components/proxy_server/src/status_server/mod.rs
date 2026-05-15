@@ -23,7 +23,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use async_stream::stream;
 use collections::HashMap;
-use engine_store_ffi::ffi::interfaces_ffi::{EngineStoreServerHelper, HttpRequestStatus};
+use engine_store_ffi::ffi::interfaces_ffi::EngineStoreServerHelper;
 use engine_traits::KvEngine;
 use futures::{
     compat::{Compat01As03, Stream01CompatExt},
@@ -81,6 +81,18 @@ static MISSING_NAME: &[u8] = b"Missing param name";
 static MISSING_ACTIONS: &[u8] = b"Missing param actions";
 #[cfg(feature = "failpoints")]
 static FAIL_POINTS_REQUEST_PATH: &str = "/fail";
+
+use prometheus::{exponential_buckets, register_histogram_vec, HistogramVec};
+
+lazy_static::lazy_static! {
+    pub static ref STATUS_REQUEST_DURATION: HistogramVec = register_histogram_vec!(
+        "tikv_status_server_proxy_request_duration_seconds",
+        "Bucketed histogram of TiKV status server request duration",
+        &["method", "path"],
+        exponential_buckets(0.0001, 2.0, 24).unwrap() // 0.1ms ~ 1677.7s
+    )
+    .unwrap();
+}
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -949,7 +961,7 @@ where
     pub async fn handle_http_request(
         req: Request<Body>,
         engine_store_server_helper: &'static EngineStoreServerHelper,
-    ) -> hyper::Result<Response<Body>> {
+    ) -> (hyper::Result<Response<Body>>, String) {
         let (head, body) = req.into_parts();
         let body = hyper::body::to_bytes(body).await;
 
@@ -960,27 +972,44 @@ where
                     head.uri.query(),
                     &s,
                 );
-                if res.status != HttpRequestStatus::Ok {
-                    return Ok(StatusServer::err_response(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "engine-store fails to build response".to_string(),
-                    ));
-                }
+                let resp_code = match StatusCode::from_u16(res.status as u16) {
+                    Ok(code) => code,
+                    Err(_) => {
+                        return (
+                            Ok(StatusServer::err_response(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                "engine-store returns invalid status code".to_string(),
+                            )),
+                            "".to_string(),
+                        );
+                    }
+                };
 
                 let data = res.res.view.to_slice().to_vec();
-
-                match Response::builder().body(hyper::Body::from(data)) {
-                    Ok(resp) => Ok(resp),
-                    Err(err) => Ok(StatusServer::err_response(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        format!("fails to build response: {}", err),
-                    )),
+                let api_prefix = std::str::from_utf8(res.api_name.view.to_slice())
+                    .unwrap_or("")
+                    .to_string();
+                match Response::builder()
+                    .status(resp_code)
+                    .body(hyper::Body::from(data))
+                {
+                    Ok(resp) => (Ok(resp), api_prefix),
+                    Err(err) => (
+                        Ok(StatusServer::err_response(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            format!("fails to build response: {}", err),
+                        )),
+                        api_prefix,
+                    ),
                 }
             }
-            Err(err) => Ok(StatusServer::err_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("fails to build response: {}", err),
-            )),
+            Err(err) => (
+                Ok(StatusServer::err_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("fails to parse request body: {}", err),
+                )),
+                "".to_string(),
+            ),
         }
     }
 
@@ -1041,7 +1070,10 @@ where
                             ));
                         }
 
-                        match (method, path.as_ref()) {
+                        // The path_label reported in metrics
+                        let mut limited_path_label: String = path.clone();
+                        let start = Instant::now();
+                        let res = match (method.clone(), path.as_ref()) {
                             (Method::GET, "/metrics") => Ok(Response::new(
                                 dump(cfg_controller.get_current().server.simplify_metrics).into(),
                             )),
@@ -1074,7 +1106,7 @@ where
                             }
                             // This interface is used for configuration file hosting scenarios,
                             // TiKV will not update configuration files, and this interface will
-                            // silently ignore configration items that cannot be updated online,
+                            // silently ignore configuration items that cannot be updated online,
                             // hand it over to the hosting platform for processing.
                             (Method::PUT, "/config/reload") => {
                                 Self::update_config_from_toml_file(cfg_controller.clone(), req)
@@ -1090,29 +1122,56 @@ where
                                 Ok(Response::default())
                             }
                             (Method::GET, path) if path.starts_with("/region") => {
+                                // limit the path label by prefix to reduce the number of labels in
+                                // prometheus
+                                limited_path_label = "/region".to_owned();
                                 Self::dump_region_meta(req, router).await
                             }
                             (Method::PUT, path) if path.starts_with("/log-level") => {
+                                // limit the path label by prefix to reduce the number of labels in
+                                // prometheus
+                                limited_path_label = "/log-level".to_owned();
                                 Self::change_log_level(req).await
                             }
                             (Method::GET, path) if path.starts_with("/dfs/") => {
+                                limited_path_label = "/dfs".to_owned();
                                 Self::handle_dfs_file_read(req, store_path).await
                             }
                             (Method::POST, path) if path.starts_with("/dfs/") => {
+                                limited_path_label = "/dfs".to_owned();
                                 Self::handle_dfs_file_create(req, store_path).await
                             }
 
                             (Method::GET, path)
                                 if engine_store_server_helper.check_http_uri_available(path) =>
                             {
-                                Self::handle_http_request(req, engine_store_server_helper).await
+                                let (resp, api_prefix) =
+                                    Self::handle_http_request(req, engine_store_server_helper)
+                                        .await;
+                                // limit the path label by prefix to reduce the number of labels in
+                                // prometheus
+                                limited_path_label = api_prefix;
+                                resp
                             }
 
                             (Method::PUT, path) if path.starts_with("/unsafe_destroy_region") => {
+                                limited_path_label = "/unsafe_destroy_region".to_owned();
                                 Self::unsafe_destroy_region(req, router).await
                             }
-                            _ => Ok(make_response(StatusCode::NOT_FOUND, "path not found")),
-                        }
+                            
+                            _ => {
+                                limited_path_label = "unknown".to_owned();
+                                Ok(make_response(
+                                    StatusCode::NOT_FOUND,
+                                    format!("path not found, {:?}", req),
+                                ))
+                            }
+                        };
+
+                        STATUS_REQUEST_DURATION
+                            .with_label_values(&[method.as_str(), &limited_path_label])
+                            .observe(start.elapsed().as_secs_f64());
+                        res
                     }
                 }))
             }
