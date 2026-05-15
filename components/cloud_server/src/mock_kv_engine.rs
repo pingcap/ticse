@@ -1,5 +1,4 @@
-// Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
-
+// Copyright 2026 PingCAP, Inc.
 /// A mock Engine implementation for kvengine.
 ///
 /// NOTE: we put this implementation here instead of under "tikv_kv" module

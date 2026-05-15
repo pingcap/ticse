@@ -1,4 +1,4 @@
-// Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2024 PingCAP, Inc.
 
 use std::{
     io::Write as _,

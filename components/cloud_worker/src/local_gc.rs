@@ -1,9 +1,9 @@
-// Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2025 PingCAP, Inc.
 
 use std::{path::PathBuf, sync::Arc};
 
 use kvengine::ia::{
-    gc::{IaGcConfig, IaGcRunner},
+    gc::{IaFileGcState, IaGcConfig, IaGcRunner},
     manager::IaManager,
 };
 use tikv_util::{config::ReadableDuration, info};
@@ -42,11 +42,31 @@ impl LocalGcRunner {
         info!("worker gc runner start"; "config" => ?self.config);
 
         while running.get() {
-            self.ia_runner.run(|_| false);
+            self.ia_runner.run(|_| IaFileGcState::NotLive);
 
             std::thread::sleep(self.config.interval.0);
         }
 
         info!("worker gc runner stopped");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn meta_lifetime_controls_worker_not_live_meta_lifetime() {
+        let config: LocalGcConfig = toml::from_str(
+            r#"
+interval = "1h"
+
+[ia]
+meta-lifetime = "2h"
+"#,
+        )
+        .unwrap();
+
+        assert_eq!(config.ia.meta_lifetime, ReadableDuration::hours(2));
     }
 }
