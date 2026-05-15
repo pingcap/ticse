@@ -499,11 +499,8 @@ impl IaManagerCore {
 
         // Throttle before reserving remote-read memory so rate-limit waits do
         // not hold memory admission permits.
-        if !self
-            .io_limiter
-            .throttle_remote_read(ident.size(), deadline)
-            .await
-        {
+        self.io_limiter.throttle_remote_read(ident.size()).await;
+        if deadline.is_some_and(|d| d.check().is_err()) {
             return Err(Error::DeadlineExceeded(format!(
                 "throttle remote read timeout: {ident}"
             )));
