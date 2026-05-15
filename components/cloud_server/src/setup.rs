@@ -18,7 +18,7 @@ use tikv::config::{
 };
 use tikv_util::{
     self, config,
-    config::{ReadableDuration, ReadableSize},
+    config::ReadableSize,
     logger,
     sys::{register_memory_usage_throttling_level, SysQuota},
 };
