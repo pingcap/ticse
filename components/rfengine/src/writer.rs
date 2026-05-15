@@ -1,4 +1,5 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2022 PingCAP, Inc.
 
 use std::{
     alloc::{self, Layout},
@@ -903,7 +904,7 @@ mod tests {
     use super::DmaBuffer;
     use crate::{
         BATCH_HEADER_SIZE, Error, RfEngine, WalHeader, WriteBatch,
-        compact_worker::wal_file_name,
+        bg_service_worker::wal_file_name,
         config::Config,
         iterator::WalIterator,
         test_util::{

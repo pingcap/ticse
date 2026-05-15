@@ -1,4 +1,4 @@
-// Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 PingCAP, Inc.
 
 use std::{
     collections::HashMap,
@@ -140,6 +140,10 @@ fn test_split_not_to_split_existing_region() {
     cluster.cfg.raft_store.right_derive_when_split = true;
     cluster.cfg.raft_store.apply_batch_system.max_batch_size = Some(1);
     cluster.cfg.raft_store.apply_batch_system.pool_size = 2;
+    // The test schedules new operators immediately after removing peers. Keep
+    // region heartbeats frequent so the next operator is picked up promptly
+    // even if the removal's heartbeat has just been consumed.
+    cluster.cfg.raft_store.pd_heartbeat_tick_interval = ReadableDuration::millis(100);
     let pd_client = Arc::clone(&cluster.pd_client);
     pd_client.disable_default_operator();
 
@@ -173,11 +177,15 @@ fn test_split_not_to_split_existing_region() {
 
     pd_client.must_remove_peer(region_b.get_id(), peer_b_3);
     pd_client.must_add_peer(region_b.get_id(), new_peer(4, 4));
+    cluster.must_put(b"k11", b"v11");
+    must_get_equal(&cluster.get_engine(4), region_b.id, b"k11", b"v11");
 
     let mut region_c = pd_client.get_region(b"k0").unwrap();
     let peer_c_3 = find_peer(&region_c, 3).cloned().unwrap();
     pd_client.must_remove_peer(region_c.get_id(), peer_c_3);
     pd_client.must_add_peer(region_c.get_id(), new_peer(4, 5));
+    cluster.must_put(b"k00", b"v00");
+    must_get_equal(&cluster.get_engine(4), region_c.id, b"k00", b"v00");
     // [-∞, k2), [k2, +∞)
     //     c        a
     pd_client.must_merge(region_b.get_id(), region_c.get_id());
@@ -233,10 +241,16 @@ fn test_split_not_to_split_existing_tombstone_region() {
     assert_eq!(r1, 1);
 
     pd_client.must_add_peer(r1, new_peer(3, 3));
+    // Adding the next voter needs quorum with peer 3. `must_add_peer` only
+    // waits until PD observes the conf change, so wait for peer 3 to apply a
+    // normal write before scheduling another conf change.
+    cluster.must_put(b"k0", b"v0");
+    must_get_equal(&cluster.get_engine(3), r1, b"k0", b"v0");
     pd_client.must_add_peer(r1, new_peer(2, 2));
 
     cluster.must_put(b"k1", b"v1");
     cluster.must_put(b"k2", b"v2");
+    must_get_equal(&cluster.get_engine(2), r1, b"k1", b"v1");
 
     let region = pd_client.get_region(b"k1").unwrap();
     let split_key = Key::from_raw(b"k2");

@@ -1,4 +1,5 @@
-// Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 PingCAP, Inc.
+
 use std::{
     marker::PhantomData,
     mem,
