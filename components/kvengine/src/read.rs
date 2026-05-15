@@ -1473,11 +1473,6 @@ impl SnapAccessCore {
         let start_inner = InnerKey::from_outer_key(start);
         let end_inner = InnerKey::from_outer_end_key(end);
 
-        info!("find a half-split key in range";
-            "start_inner" => log_wrappers::Value::key(start_inner.deref()),
-            "end_inner" => log_wrappers::Value::key(end_inner.deref()),
-        );
-
         let _ = HALF_SPLIT_RANGE_DURATION_HISTOGRAM.start_coarse_timer();
 
         let max_keys = HALF_SPLIT_RANGE_SCAN_BUCKETS
@@ -1493,21 +1488,26 @@ impl SnapAccessCore {
         let mut iter = self.new_table_iterator(WRITE_CF, false, false, None);
         iter.seek(start_inner);
 
-        while iter.valid() {
+        while keys.len() < max_keys && iter.valid() {
             let key = iter.key();
             if key >= end_inner {
                 break;
-            }
-            if key > start_inner {
+            } else if key > start_inner {
                 cumulative += key.len() + iter.value().value_len();
                 prefix_sizes.push(cumulative);
                 keys.push(OwnedInnerKey::new(Bytes::copy_from_slice(key.deref())));
-                if keys.len() >= max_keys {
-                    break;
-                }
             }
             iter.next();
         }
+
+        let scanned_keys_num = keys.len();
+        info!("finding a half-split key in range";
+            "start_inner" => log_wrappers::Value::key(start_inner.deref()),
+            "end_inner" => log_wrappers::Value::key(end_inner.deref()),
+            "scanned_keys_num" => scanned_keys_num,
+            "cumulative" => cumulative,
+        );
+        HALF_SPLIT_RANGE_KEY_SCAN_HISTOGRAM.observe(scanned_keys_num as f64);
 
         if keys.is_empty() {
             return None;
