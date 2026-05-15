@@ -22,6 +22,7 @@ use schema::{
     KvScanner, load_schema,
     schema::{DbInfo, TableInfo},
 };
+use tikv_util::sys::SysQuota;
 use txn_types::TimeStamp;
 
 use crate::{
@@ -55,6 +56,51 @@ pub struct PackedExportContext {
     object_bucket: String,
     warehouse_root: Option<ObjectLocation>,
     publish_progress_observer: Option<Box<PackedExportProgressObserver>>,
+    memory_config: PackedExportMemoryConfig,
+}
+
+/// Memory controls for packed export data-file scans.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PackedExportMemoryConfig {
+    /// Bytes counted as the packed export memory budget.
+    pub memory_budget_bytes: usize,
+    /// Stop spawning new read tasks once budget usage is above this ratio.
+    pub read_task_spawn_threshold: f64,
+}
+
+impl Default for PackedExportMemoryConfig {
+    fn default() -> Self {
+        Self {
+            memory_budget_bytes: default_memory_budget_bytes(),
+            read_task_spawn_threshold: 0.35,
+        }
+    }
+}
+
+impl PackedExportMemoryConfig {
+    pub(crate) fn validate(&self) -> Result<()> {
+        if self.memory_budget_bytes == 0 {
+            return Err(ErrorKind::RawMessage(
+                "packed export memory budget must be positive".to_string(),
+            )
+            .into());
+        }
+        if !self.read_task_spawn_threshold.is_finite()
+            || !(0.0..=1.0).contains(&self.read_task_spawn_threshold)
+        {
+            return Err(ErrorKind::RawMessage(
+                "packed export read task spawn threshold must be between 0 and 1".to_string(),
+            )
+            .into());
+        }
+        Ok(())
+    }
+}
+
+fn default_memory_budget_bytes() -> usize {
+    usize::try_from(SysQuota::memory_limit_in_bytes() / 2)
+        .unwrap_or(usize::MAX)
+        .max(1)
 }
 
 /// Runtime state attached to one packed export progress event.
@@ -395,6 +441,7 @@ impl PackedExportContext {
             object_bucket,
             warehouse_root: None,
             publish_progress_observer: None,
+            memory_config: PackedExportMemoryConfig::default(),
         }
     }
 
@@ -446,6 +493,17 @@ impl PackedExportContext {
         self.publish_progress_observer.as_deref_mut()
     }
 
+    /// Override packed export memory controls.
+    pub fn set_memory_config(&mut self, memory_config: PackedExportMemoryConfig) -> Result<()> {
+        memory_config.validate()?;
+        self.memory_config = memory_config;
+        Ok(())
+    }
+
+    pub(crate) fn memory_config(&self) -> PackedExportMemoryConfig {
+        self.memory_config
+    }
+
     pub(crate) fn emit_publish_progress(&mut self, event: PackedExportProgressEvent) {
         if let Some(observer) = self.publish_progress_observer.as_deref_mut() {
             observer(&PackedExportProgressState::idle(), &event);
@@ -479,6 +537,7 @@ impl PackedExportContext {
             object_bucket,
             warehouse_root: None,
             publish_progress_observer: None,
+            memory_config: PackedExportMemoryConfig::default(),
         }
     }
 

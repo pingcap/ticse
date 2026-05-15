@@ -420,6 +420,7 @@ impl PackedExportContext {
                 DataFilePipelineConfig {
                     read_ts: self.read_ts(),
                     cluster_id: self.cluster_id(),
+                    memory_config: self.memory_config(),
                 },
                 Arc::new(table.clone()),
                 table_root.clone(),

@@ -1,7 +1,10 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -12,12 +15,15 @@ use iceberg::spec::{
     Struct as IcebergSpecStruct,
 };
 use kvengine::ShardMeta;
+use tidb_query_datatype::codec::Datum;
 use tokio::sync::mpsc;
 
 use super::metadata::{IcebergTableLocation, ObjectLocation};
 use crate::{
     ErrorKind, ExportColumns, IcebergColumnBatch, IcebergDataFileFacts, ResolvedExportTable,
-    Result, ResultContext, TiDbSchema, context::PackedExportIo, export::TableRowKeyRange,
+    Result, ResultContext, TiDbSchema,
+    context::{PackedExportIo, PackedExportMemoryConfig},
+    export::TableRowKeyRange,
     row_schema::DecodedColumnBatchVisitor,
 };
 
@@ -129,6 +135,7 @@ pub(super) struct ScannedDataBatch {
     batch: IcebergColumnBatch,
     row_count: u64,
     scan_decode_elapsed: Duration,
+    _memory: DataFileMemoryReservation,
 }
 
 pub(super) struct DataFilePartResult {
@@ -167,6 +174,8 @@ struct ShardScanStream {
     shard_data_sequence: u64,
     sender: mpsc::UnboundedSender<Result<ScannedShardBatch>>,
     columns: ExportColumns,
+    memory_budget: DataFileMemoryBudget,
+    snap_memory: Option<DataFileMemoryReservation>,
 }
 
 impl ShardScanStream {
@@ -184,6 +193,7 @@ impl ShardScanStream {
                 .visit_snapshot_range_decoded_batches(read_ts, snap, &start, &end, &mut visitor)
                 .await?;
         }
+        drop(self.snap_memory.take());
         self.finish(scan_started.elapsed()).await
     }
 
@@ -197,6 +207,8 @@ impl ShardScanStream {
             shard_data_sequence,
             sender,
             columns,
+            memory_budget,
+            snap_memory: _,
         } = self;
 
         if columns.is_empty() {
@@ -207,6 +219,7 @@ impl ShardScanStream {
             schema_batch.as_ref(),
             columns,
             scan_decode_elapsed,
+            &memory_budget,
         )?
         .expect("shard scan must not publish an empty shard batch");
         let sent = send_scan_batch(
@@ -300,11 +313,113 @@ fn data_file_scan_join_error(error: tokio::task::JoinError) -> crate::Error {
     ErrorKind::RawMessage(format_args!("data file scan worker failed: {error}").to_string()).into()
 }
 
+#[derive(Clone)]
+struct DataFileMemoryBudget {
+    inner: Arc<DataFileMemoryBudgetInner>,
+}
+
+struct DataFileMemoryBudgetInner {
+    budget_bytes: usize,
+    read_task_spawn_threshold: f64,
+    in_use_bytes: AtomicUsize,
+}
+
+struct DataFileMemoryReservation {
+    budget: DataFileMemoryBudget,
+    bytes: usize,
+}
+
+impl DataFileMemoryBudget {
+    fn new(config: PackedExportMemoryConfig) -> Self {
+        Self {
+            inner: Arc::new(DataFileMemoryBudgetInner {
+                budget_bytes: config.memory_budget_bytes,
+                read_task_spawn_threshold: config.read_task_spawn_threshold,
+                in_use_bytes: AtomicUsize::new(0),
+            }),
+        }
+    }
+
+    fn reserve(&self, bytes: usize) -> DataFileMemoryReservation {
+        add_saturating(&self.inner.in_use_bytes, bytes);
+        DataFileMemoryReservation {
+            budget: self.clone(),
+            bytes,
+        }
+    }
+
+    fn can_spawn_read_task(&self) -> bool {
+        self.in_use_bytes() <= self.read_task_spawn_threshold_bytes()
+    }
+
+    fn in_use_bytes(&self) -> usize {
+        self.inner.in_use_bytes.load(Ordering::Relaxed)
+    }
+
+    fn read_task_spawn_threshold_bytes(&self) -> usize {
+        ((self.inner.budget_bytes as f64) * self.inner.read_task_spawn_threshold) as usize
+    }
+
+    fn release(&self, bytes: usize) {
+        sub_saturating(&self.inner.in_use_bytes, bytes);
+    }
+}
+
+impl Drop for DataFileMemoryReservation {
+    fn drop(&mut self) {
+        self.budget.release(self.bytes);
+    }
+}
+
+fn add_saturating(value: &AtomicUsize, bytes: usize) {
+    let _ = value.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+        Some(current.saturating_add(bytes))
+    });
+}
+
+fn sub_saturating(value: &AtomicUsize, bytes: usize) {
+    let _ = value.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+        Some(current.saturating_sub(bytes))
+    });
+}
+
+fn estimated_shard_memory_bytes(meta: &ShardMeta) -> usize {
+    meta.all_files()
+        .values()
+        .filter(|file| file.is_sst_file())
+        .map(|file| file.l0_size as usize)
+        .fold(0usize, usize::saturating_add)
+}
+
+fn iceberg_batch_datum_data_size(batch: &IcebergColumnBatch) -> usize {
+    batch
+        .columns
+        .iter()
+        .flat_map(|column| &column.values)
+        .map(datum_data_size)
+        .fold(0usize, usize::saturating_add)
+}
+
+fn datum_data_size(datum: &Datum) -> usize {
+    match datum {
+        Datum::Null | Datum::Min | Datum::Max => 1,
+        Datum::I64(_) | Datum::U64(_) | Datum::F64(_) | Datum::Dur(_) => 8,
+        Datum::Bytes(bytes) => bytes.len(),
+        Datum::Dec(decimal) => std::mem::size_of_val(decimal),
+        Datum::Time(time) => std::mem::size_of_val(time),
+        Datum::Json(json) => std::mem::size_of_val(json),
+        Datum::VectorFloat32(vector) => std::mem::size_of_val(vector),
+        Datum::Enum(value) => value.name().len() + 8,
+        Datum::Set(value) => std::mem::size_of_val(value),
+    }
+}
+
 fn build_scanned_data_batch_from_columns(
     table: &ResolvedExportTable,
     schema_batch: &IcebergColumnBatch,
     columns: ExportColumns,
     scan_decode_elapsed: Duration,
+    memory_budget: &DataFileMemoryBudget,
 ) -> Result<Option<ScannedDataBatch>> {
     if export_columns_are_empty(&columns) {
         return Ok(None);
@@ -318,10 +433,12 @@ fn build_scanned_data_batch_from_columns(
     ))?;
     schema_batch.validate_same_publish_table(&batch)?;
     schema_batch.validate_same_publish_schema(&batch)?;
+    let memory = memory_budget.reserve(iceberg_batch_datum_data_size(&batch));
     Ok(Some(ScannedDataBatch {
         batch,
         row_count,
         scan_decode_elapsed,
+        _memory: memory,
     }))
 }
 
@@ -329,6 +446,7 @@ fn build_scanned_data_batch_from_columns(
 pub(super) struct DataFilePipelineConfig {
     pub(super) read_ts: txn_types::TimeStamp,
     pub(super) cluster_id: u64,
+    pub(super) memory_config: PackedExportMemoryConfig,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -398,6 +516,7 @@ impl<'a> DataFilePipeline<'a> {
             config.read_ts,
             table.clone(),
             canonical_schema_batch.clone(),
+            config.memory_config,
         );
         Self {
             config,
@@ -440,7 +559,7 @@ impl<'a> DataFilePipeline<'a> {
     }
 
     pub(super) async fn run(mut self) -> Result<DataFileDescriptors> {
-        self.scan.spawn_all_tasks()?;
+        self.scan.spawn_ready_tasks()?;
 
         while self.has_pending_work() {
             if self.scan.is_idle() {
@@ -449,6 +568,7 @@ impl<'a> DataFilePipeline<'a> {
 
             if let Some(event) = self.next_event().await? {
                 self.handle_event(event).await?;
+                self.scan.spawn_ready_tasks()?;
             }
         }
 
@@ -544,6 +664,7 @@ struct DataFileScanStage {
     read_ts: txn_types::TimeStamp,
     table: Arc<ResolvedExportTable>,
     canonical_schema_batch: Arc<IcebergColumnBatch>,
+    memory_budget: DataFileMemoryBudget,
 
     tasks: std::collections::VecDeque<ShardScanTask>,
     sender: mpsc::UnboundedSender<Result<ScannedShardBatch>>,
@@ -558,6 +679,7 @@ impl DataFileScanStage {
         read_ts: txn_types::TimeStamp,
         table: Arc<ResolvedExportTable>,
         canonical_schema_batch: Arc<IcebergColumnBatch>,
+        memory_config: PackedExportMemoryConfig,
     ) -> Self {
         let (sender, receiver) = mpsc::unbounded_channel();
         Self {
@@ -565,6 +687,7 @@ impl DataFileScanStage {
             read_ts,
             table,
             canonical_schema_batch,
+            memory_budget: DataFileMemoryBudget::new(memory_config),
             tasks: std::collections::VecDeque::new(),
             sender,
             receiver,
@@ -589,8 +712,8 @@ impl DataFileScanStage {
         self.receiver.close();
     }
 
-    fn spawn_all_tasks(&mut self) -> Result<()> {
-        while !self.tasks.is_empty() {
+    fn spawn_ready_tasks(&mut self) -> Result<()> {
+        while !self.tasks.is_empty() && self.memory_budget.can_spawn_read_task() {
             self.spawn_next_task()?;
         }
         Ok(())
@@ -606,6 +729,8 @@ impl DataFileScanStage {
         let read_ts = self.read_ts;
         let table = self.table.clone();
         let schema_batch = self.canonical_schema_batch.clone();
+        let memory_budget = self.memory_budget.clone();
+        let snap_memory = memory_budget.reserve(estimated_shard_memory_bytes(&task.meta));
         let row_schema = table.row_schema()?;
         let columns = new_data_file_columns(&row_schema);
 
@@ -622,6 +747,8 @@ impl DataFileScanStage {
                 shard_data_sequence,
                 sender: sender.clone(),
                 columns,
+                memory_budget,
+                snap_memory: Some(snap_memory),
             };
 
             let ShardScanTask { meta, range, .. } = task;

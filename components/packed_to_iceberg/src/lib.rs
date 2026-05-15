@@ -43,8 +43,9 @@ pub(crate) mod snapshot_reader;
 pub mod test_util;
 
 pub use context::{
-    PackedExportContext, PackedExportDataWrittenEvent, PackedExportMetadataWrittenEvent,
-    PackedExportProgressEvent, PackedExportProgressObserver, PackedExportProgressState,
+    PackedExportContext, PackedExportDataWrittenEvent, PackedExportMemoryConfig,
+    PackedExportMetadataWrittenEvent, PackedExportProgressEvent, PackedExportProgressObserver,
+    PackedExportProgressState,
 };
 pub use error::{
     Error, ErrorKind, ParquetDatumExpectation, ParquetPhysicalType, ParquetTypeConversionError,
