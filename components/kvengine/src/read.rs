@@ -350,8 +350,12 @@ impl SnapAccess {
     ) -> Option<Key> {
         let _ = HALF_SPLIT_RANGE_DURATION_HISTOGRAM.start_coarse_timer();
 
-        let mut merged =
-            MergedIterator::new(self, &[WRITE_CF, LOCK_CF, EXTRA_CF], &key_range.start_key);
+        let mut merged = MergedIterator::new(
+            self,
+            &[WRITE_CF, LOCK_CF, EXTRA_CF],
+            &key_range.start_key,
+            &key_range.end_key,
+        );
         let mut keys: Vec<Key> = Vec::with_capacity(max_keys);
         let mut prefix_sizes: Vec<usize> = Vec::with_capacity(max_keys);
         let mut cumulative: usize = 0;
@@ -2729,12 +2733,15 @@ struct MergedIterator {
 }
 
 impl MergedIterator {
-    fn new(snap: &SnapAccess, cfs: &[usize], start_key: &[u8]) -> MergedIterator {
+    fn new(snap: &SnapAccess, cfs: &[usize], start_key: &[u8], end_key: &[u8]) -> MergedIterator {
         let mut iters = Vec::with_capacity(cfs.len());
         let mut heap = BinaryHeap::with_capacity(cfs.len());
         for (pos, cf) in cfs.iter().enumerate() {
             let mut iter = snap.new_iterator(*cf, false, false, None, false);
-            iter.seek(start_key);
+            iter.set_range(
+                Bytes::copy_from_slice(start_key),
+                Bytes::copy_from_slice(end_key),
+            );
             if iter.valid() {
                 let val_len = iter.val().len();
                 heap.push(KeyEntry::new(iter.key(), pos, &val_len));
@@ -2764,14 +2771,14 @@ impl MergedIterator {
 }
 
 #[derive(PartialEq, Eq)]
-pub struct KeyEntry {
+struct KeyEntry {
     key: Key,
     pos: usize,
     value_size: usize,
 }
 
 impl KeyEntry {
-    pub fn new(key: &[u8], pos: usize, value_size: &usize) -> KeyEntry {
+    fn new(key: &[u8], pos: usize, value_size: &usize) -> KeyEntry {
         KeyEntry {
             key: Key::from_encoded_slice(key),
             pos,
@@ -2779,11 +2786,11 @@ impl KeyEntry {
         }
     }
 
-    pub fn key(&self) -> &[u8] {
+    fn key(&self) -> &[u8] {
         self.key.as_encoded().as_slice()
     }
 
-    pub fn entry_size(&self) -> usize {
+    fn entry_size(&self) -> usize {
         self.value_size + self.key.len()
     }
 }
@@ -4393,10 +4400,11 @@ mod tests {
 
         let snap = SnapAccess::new(&shard);
 
-        // Start from "c": keys "a" and "b" must be excluded.
+        // Start from "c", end before "g": keys "a", "b" and "g" must be excluded.
         let start_key = b"c";
+        let end_key = b"g";
         let mut merged =
-            super::MergedIterator::new(&snap, &[WRITE_CF, LOCK_CF, EXTRA_CF], start_key);
+            super::MergedIterator::new(&snap, &[WRITE_CF, LOCK_CF, EXTRA_CF], start_key, end_key);
 
         let mut keys: Vec<Vec<u8>> = vec![];
         while let Some(e) = merged.next() {
@@ -4405,7 +4413,7 @@ mod tests {
 
         assert_eq!(
             keys,
-            vec![b"c", b"d", b"e", b"f", b"g"]
+            vec![b"c", b"d", b"e", b"f"]
                 .into_iter()
                 .map(|k| k.to_vec())
                 .collect::<Vec<_>>()

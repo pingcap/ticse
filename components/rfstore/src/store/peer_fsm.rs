@@ -38,7 +38,7 @@ use raft_proto::eraftpb;
 use raftstore::store::{
     fsm::ChangeObserver,
     util,
-    worker_metrics::{CHECK_SPILT_COUNTER, CHECK_SPILT_HISTOGRAM},
+    worker_metrics::{HALF_SPLIT_KEY_RANGE_COUNTER, HALF_SPLIT_KEY_RANGE_HISTOGRAM},
 };
 use tikv_util::{
     GLOBAL_SERVER_READINESS, box_err,
@@ -1494,12 +1494,12 @@ impl<'a> PeerMsgHandler<'a> {
             return;
         }
 
-        CHECK_SPILT_COUNTER.all.inc();
-        let _ = CHECK_SPILT_HISTOGRAM.start_coarse_timer();
+        HALF_SPLIT_KEY_RANGE_COUNTER.all.inc();
+        let _ = HALF_SPLIT_KEY_RANGE_HISTOGRAM.start_coarse_timer();
         let region_id = region.get_id();
         let Some(snap) = self.ctx.global.engines.kv.get_snap_access(region_id) else {
             warn!("half split key range: shard not found"; "region_id" => region_id);
-            CHECK_SPILT_COUNTER.fail.inc();
+            HALF_SPLIT_KEY_RANGE_COUNTER.fail.inc();
             return;
         };
         let max_keys = HALF_SPLIT_RANGE_SCAN_BUCKETS
@@ -1510,13 +1510,13 @@ impl<'a> PeerMsgHandler<'a> {
             .unwrap_or(1024.) as usize;
         if let Some(split_key) = snap.find_half_split_key_in_range(key_range, max_keys) {
             self.ctx.global.router.ask_load_split(region, split_key);
-            CHECK_SPILT_COUNTER.success.inc();
+            HALF_SPLIT_KEY_RANGE_COUNTER.success.inc();
         } else {
             debug!(
                 "half split key range: no split key found";
                 "region_id" => region_id,
             );
-            CHECK_SPILT_COUNTER.ignore.inc();
+            HALF_SPLIT_KEY_RANGE_COUNTER.ignore.inc();
         };
     }
 

@@ -294,9 +294,9 @@ pub struct CpuUsage(f64);
 struct ThreadUsage(f64);
 
 pub struct SplitInfo {
-    pub region_id: RegionId,
-    pub split_key: Option<Key>,
-    pub key_range: Option<KeyRange>,
+    pub(crate) region_id: RegionId,
+    pub(crate) split_key: Option<Key>,
+    pub(crate) key_range: Option<KeyRange>,
 }
 
 impl SplitInfo {
@@ -410,10 +410,6 @@ impl AutoSplitController {
             unified_read_pool_scale_receiver,
             grpc_thread_usage_vec: vec![],
         }
-    }
-
-    pub fn default() -> AutoSplitController {
-        AutoSplitController::new(SplitConfigManager::default(), 0, 0, None)
     }
 
     fn update_grpc_thread_usage(&mut self, grpc_thread_usage: ThreadUsage) {
@@ -583,7 +579,7 @@ impl AutoSplitController {
 
     // flush the read stats info into the recorder and check if the region needs to
     // be split according to all the stats info the recorder has collected before.
-    pub fn flush(
+    pub(crate) fn flush(
         &mut self,
         ctx: &mut AutoSplitControllerContext,
         read_stats_receiver: &Receiver<ReadStats>,
@@ -765,6 +761,10 @@ impl AutoSplitController {
     }
 
     pub fn clear(&mut self) {
+        // Recorders that haven't been updated for `detect_times * 2` seconds are
+        // considered stale and dropped. The unit is wall-clock seconds, not
+        // check intervals, so the actual staleness threshold also depends on
+        // `load_base_split_check_interval`.
         let interval = Duration::from_secs(self.cfg.detect_times * 2);
         self.recorders
             .retain(|_, recorder| match recorder.create_time.elapsed() {
@@ -795,6 +795,12 @@ impl AutoSplitController {
             }
         }
         cfg_change
+    }
+}
+
+impl Default for AutoSplitController {
+    fn default() -> Self {
+        Self::new(SplitConfigManager::default(), 0, 0, None)
     }
 }
 

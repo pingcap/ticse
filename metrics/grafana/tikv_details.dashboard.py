@@ -2735,13 +2735,13 @@ def RaftAdmin() -> RowPanel:
     layout.row(
         [
             graph_panel(
-                title="Check split",
-                description="The number of raftstore split checks",
+                title="Half split key range",
+                description="The number of raftstore half-split-key-range checks",
                 yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
                 targets=[
                     target(
                         expr=expr_sum_rate(
-                            "tikv_raftstore_check_split_total",
+                            "rfstore_half_split_key_range_total",
                             label_selectors=['type!="ignore"'],
                             by_labels=["type"],
                         ),
@@ -2750,14 +2750,14 @@ def RaftAdmin() -> RowPanel:
                 ],
             ),
             graph_panel(
-                title="99.99% Check split duration",
-                description="The time consumed when running split check in .9999",
+                title="99.99% Half split key range duration",
+                description="The time consumed when running half-split-key-range in .9999",
                 yaxes=yaxes(left_format=UNITS.SECONDS),
                 targets=[
                     target(
                         expr=expr_histogram_quantile(
                             0.9999,
-                            "tikv_raftstore_check_split_duration_seconds",
+                            "rfstore_half_split_key_range_duration_seconds",
                             by_labels=["instance"],
                         ),
                         legend_format="{{instance}}",
