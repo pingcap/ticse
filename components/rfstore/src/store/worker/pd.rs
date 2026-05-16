@@ -56,7 +56,7 @@ use protobuf::Message;
 use raft::{StateRole, eraftpb::ConfChangeType};
 use raftstore::store::{
     ReadStats, SplitConfigChange, TxnExt, WriteStats,
-    metrics::{LOAD_BASE_SPLIT_DURATION_HISTOGRAM, READ_QPS_TOPN},
+    metrics::{LOAD_BASE_SPLIT_DURATION_HISTOGRAM, LOAD_BASE_SPLIT_EVENT, READ_QPS_TOPN},
     util::{self, ConfChangeKind},
 };
 use resource_control::TransferLeaderLimiter;
@@ -1175,6 +1175,7 @@ impl PdRunner {
             return;
         }
 
+        let is_load_split = reason == pdpb::SplitReason::Load;
         let resp = pd_client.ask_batch_split(region.clone(), split_keys.len(), reason);
         let f = async move {
             match resp.await {
@@ -1222,6 +1223,11 @@ impl PdRunner {
                         };
                         header.set_flag_data(flag_data);
                     }
+                    let callback = if is_load_split {
+                        Self::load_base_split_callback(callback)
+                    } else {
+                        callback
+                    };
                     router.send_command(req, TraceContext::default(), callback);
                 }
                 Err(e) => {
@@ -1230,6 +1236,9 @@ impl PdRunner {
                         "region" => tag,
                         "err" => ?e,
                     );
+                    if is_load_split {
+                        LOAD_BASE_SPLIT_EVENT.split_failed.inc();
+                    }
                 }
             }
         };
@@ -1372,6 +1381,17 @@ impl PdRunner {
             }
         };
         self.remote.spawn(f);
+    }
+
+    fn load_base_split_callback(callback: Callback) -> Callback {
+        Callback::write(Box::new(move |resp| {
+            if resp.response.get_header().has_error() {
+                LOAD_BASE_SPLIT_EVENT.split_failed.inc();
+            } else {
+                LOAD_BASE_SPLIT_EVENT.split_success.inc();
+            }
+            callback.invoke_with_response(resp.response);
+        }))
     }
 
     pub fn set_storage_size_metric(
