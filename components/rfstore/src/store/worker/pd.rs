@@ -1225,11 +1225,6 @@ impl PdRunner {
                         };
                         header.set_flag_data(flag_data);
                     }
-                    let callback = if is_load_split {
-                        Self::load_base_split_callback(callback)
-                    } else {
-                        callback
-                    };
                     router.send_command(req, TraceContext::default(), callback);
                 }
                 Err(e) => {
@@ -1383,17 +1378,6 @@ impl PdRunner {
             }
         };
         self.remote.spawn(f);
-    }
-
-    fn load_base_split_callback(callback: Callback) -> Callback {
-        Callback::write(Box::new(move |resp| {
-            if resp.response.get_header().has_error() {
-                LOAD_BASE_SPLIT_EVENT.split_failed.inc();
-            } else {
-                LOAD_BASE_SPLIT_EVENT.split_success.inc();
-            }
-            callback.invoke_with_response(resp.response);
-        }))
     }
 
     pub fn set_storage_size_metric(

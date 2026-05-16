@@ -8,7 +8,7 @@ use kvproto::{
     raft_cmdpb::RaftCmdRequest,
     raft_serverpb::RaftMessage,
 };
-use raftstore::store::fsm::ChangeObserver;
+use raftstore::store::{fsm::ChangeObserver, metrics::LOAD_BASE_SPLIT_EVENT};
 use tikv_util::{deadline::Deadline, mpsc::Sender, time::ThreadReadId, warn};
 use trace_event::types::TraceContext;
 use txn_types::Key;
@@ -163,7 +163,13 @@ impl RaftRouter {
             PeerMsg::CasualMessage(CasualMessage::SplitRegion {
                 region_epoch: region.get_region_epoch().clone(),
                 split_keys: vec![split_key.into_encoded()],
-                callback: Callback::None,
+                callback: Callback::write(Box::new(move |resp| {
+                    if resp.response.get_header().has_error() {
+                        LOAD_BASE_SPLIT_EVENT.split_failed.inc();
+                    } else {
+                        LOAD_BASE_SPLIT_EVENT.split_success.inc();
+                    }
+                })),
                 source: SplitSource::Load,
             }),
         )

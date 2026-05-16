@@ -35,6 +35,11 @@ use txn_types::Key;
 
 use crate::store::SplitValidator;
 
+// Cap the sampling loop to avoid pathological runtimes. The sampling is
+// without replacement (each chosen key range is removed), so in the worst
+// case each iteration has a 1/N chance of picking a non-empty provider.
+// `sample_num * 100` gives ample iterations for typical cases; 10000 is an
+// absolute ceiling to bound CPU even with unusually large `sample_num`.
 const DEFAULT_MAX_SAMPLE_LOOP_COUNT: usize = 10000;
 pub const TOP_N: usize = 10;
 
@@ -105,7 +110,9 @@ where
             });
         return sampled_key_ranges;
     }
-    // To prevent the sampling from falling into a dead loop.
+    // Cap iterations: sampling without replacement should converge quickly,
+    // but guard against degenerate cases where providers are empty after
+    // concurrent draining.
     let mut sample_loop_count = min(
         sample_num.saturating_mul(100),
         DEFAULT_MAX_SAMPLE_LOOP_COUNT,
@@ -131,7 +138,7 @@ where
         }
     }
     if sample_loop_count == 0 {
-        warn!("the number of sampled key ranges could be less than the sample_num, the sampling may fall into a dead loop before";
+        warn!("sampling hit iteration limit before collecting enough key ranges";
             "sampled_key_ranges_length" => sampled_key_ranges.len(),
             "sample_num" => sample_num,
         );
