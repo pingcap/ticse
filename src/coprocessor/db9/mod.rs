@@ -5,6 +5,7 @@ use std::{
     cmp::Ordering,
     collections::BTreeMap,
     convert::{TryFrom, TryInto},
+    io::Cursor,
     str::FromStr,
     sync::{Arc, Mutex},
     time::Instant,
@@ -12,6 +13,7 @@ use std::{
 
 use api_version::{ApiV1, ApiV2};
 use async_trait::async_trait;
+use bincode::Options;
 use chrono::{Datelike, TimeZone, Timelike, Utc};
 use kvproto::{
     coprocessor::{KeyRange, Response},
@@ -61,6 +63,7 @@ const DB9_CODEC_VERSION: u32 = 1;
 // Requests override this with their configured cop_max_resp_size; the default
 // keeps direct unit-test evaluator calls protected.
 const DEFAULT_MAX_STRING_OUTPUT_BYTES: usize = 32 * 1024 * 1024;
+const DEFAULT_MAX_STORED_ROW_DECODE_BYTES: u64 = DEFAULT_MAX_STRING_OUTPUT_BYTES as u64;
 const DATE_NEG_INFINITY_DAYS: i32 = i32::MIN;
 const DATE_POS_INFINITY_DAYS: i32 = i32::MAX;
 const DB9_DATA_PREFIX: &[u8] = b"d_";
@@ -1683,6 +1686,10 @@ where
             .map_err(|_| Error::Other("DB9 limit exceeds usize".to_owned()))
     }
 
+    fn max_stored_row_decode_bytes(&self) -> u64 {
+        self.max_resp_size.max(DEFAULT_MAX_STORED_ROW_DECODE_BYTES)
+    }
+
     fn scanner(&mut self) -> Result<&mut RangesScanner<TikvStorage<CloudStore<S>>, ApiV1>> {
         if self.scanner.is_none() {
             let snap = self
@@ -1868,9 +1875,29 @@ async fn apply_scan_limiter(
     Ok(())
 }
 
-fn decode_stored_row(data: &[u8]) -> Result<StoredRow> {
-    bincode::deserialize(data)
-        .map_err(|err| Error::Other(format!("failed to decode DB9 row: {err}")))
+fn decode_stored_row(data: &[u8], max_row_bytes: u64) -> Result<StoredRow> {
+    if data.len() as u64 > max_row_bytes {
+        return Err(Error::Other(format!(
+            "failed to decode DB9 row: stored row payload size {} exceeds decode limit {}",
+            data.len(),
+            max_row_bytes
+        )));
+    }
+    bincode::DefaultOptions::new()
+        .with_fixint_encoding()
+        .allow_trailing_bytes()
+        .with_limit(max_row_bytes)
+        .with_little_endian()
+        .deserialize_from(Cursor::new(data))
+        .map_err(|err| {
+            if matches!(err.as_ref(), bincode::ErrorKind::SizeLimit) {
+                Error::Other(format!(
+                    "failed to decode DB9 row: stored row payload exceeds decode limit {max_row_bytes}"
+                ))
+            } else {
+                Error::Other(format!("failed to decode DB9 row: {err}"))
+            }
+        })
 }
 
 fn encode_response_row(table: &Db9TableInfo, row: StoredRow) -> Result<Db9Row> {
@@ -4564,6 +4591,41 @@ fn encode_response_value_preserves_multidimensional_array_shape_for_flat_declare
 
     assert!(encoded.has_text_value());
     assert_eq!(encoded.get_text_value(), "{{1,2},{3,4}}");
+}
+
+#[cfg(test)]
+#[test]
+fn decode_stored_row_enforces_byte_limit_before_allocating() {
+    let row = StoredRow {
+        values: vec![StoredValue::Text("bounded".to_owned())],
+    };
+    let encoded = bincode::serialize(&row).unwrap();
+    let err = decode_stored_row(&encoded, 1).unwrap_err();
+
+    assert!(
+        err.to_string().contains("stored row payload size")
+            && err.to_string().contains("exceeds decode limit"),
+        "unexpected error: {}",
+        err
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn decode_stored_row_limits_declared_nested_lengths() {
+    let mut malicious = Vec::new();
+    malicious.extend_from_slice(&1_u64.to_le_bytes());
+    malicious.extend_from_slice(&5_u32.to_le_bytes());
+    malicious.extend_from_slice(&u64::MAX.to_le_bytes());
+
+    let err = decode_stored_row(&malicious, 1024).unwrap_err();
+
+    assert!(
+        err.to_string().contains("stored row payload")
+            && err.to_string().contains("exceeds decode limit"),
+        "unexpected error: {}",
+        err
+    );
 }
 
 #[cfg(test)]
@@ -11110,7 +11172,7 @@ where
                 kv.value().to_vec()
             };
 
-            let row = decode_stored_row(&row_bytes)?;
+            let row = decode_stored_row(&row_bytes, self.max_stored_row_decode_bytes())?;
             {
                 let stats = out.mut_stats();
                 stats.set_decoded_rows(stats.get_decoded_rows() + 1);
