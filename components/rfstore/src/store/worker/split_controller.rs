@@ -9,6 +9,7 @@ use std::{
     time::{Duration, SystemTime},
 };
 
+use api_version::{ApiV2, KvFormat};
 use collections::HashMap;
 use kvproto::kvrpcpb::KeyRange;
 use raftstore::store::{
@@ -45,19 +46,34 @@ pub struct EncodedKeyRange {
 
 impl From<KeyRange> for EncodedKeyRange {
     fn from(key_range: KeyRange) -> Self {
-        let start_raw = Key::from_encoded(key_range.start_key.clone());
-        let end_raw = Key::from_encoded(key_range.end_key.clone());
-        if let (Ok(_), Ok(_)) = (start_raw.to_raw(), end_raw.to_raw()) {
-            warn!("expect raw key range but observed encoded";
-                "start_key" => log_wrappers::Value::key(start_raw.as_encoded()),
-                "end_key" => log_wrappers::Value::key(end_raw.as_encoded()))
-        }
         Self {
-            start_key: Key::from_raw_maybe_unbounded(&key_range.start_key)
-                .unwrap_or(Key::from_encoded(vec![])),
-            end_key: Key::from_raw_maybe_unbounded(&key_range.end_key)
-                .unwrap_or(Key::from_encoded(vec![])),
+            start_key: encode_key_range_bound(&key_range.start_key),
+            end_key: encode_key_range_bound(&key_range.end_key),
         }
+    }
+}
+
+// Converts a coprocessor key range bound (ApiV2 prefix + raw_user_key) into the
+// outer-key format expected by SnapAccess: [ApiV2 prefix] +
+// EncodeBytes(raw_user_key).
+//
+// The coprocessor sends raw (un-encoded) user keys prefixed with the 4-byte
+// ApiV2 keyspace ID.  The kvengine stores keys as [ApiV2 prefix] +
+// EncodeBytes(raw_user_key), and its iterators strip the first
+// KEYSPACE_PREFIX_LEN bytes to get the inner key.
+// Calling Key::from_raw_maybe_unbounded on the full [prefix + raw_user_key]
+// wrongly EncodeBytes-encodes the prefix too, producing a seek key with 0xFF at
+// position 4 that jumps past all stored data.
+fn encode_key_range_bound(key: &[u8]) -> Key {
+    if let Ok((Some(keyspace_id), raw_key)) = ApiV2::strip_keyspace(key) {
+        let encoded = Key::from_raw(raw_key);
+        let mut outer = ApiV2::get_txn_keyspace_prefix(keyspace_id);
+        outer.extend_from_slice(encoded.into_encoded().as_slice());
+        Key::from_encoded(outer)
+    } else {
+        warn!("expect ApiV2 syntax";
+            "key" => log_wrappers::Value::key(key));
+        Key::from_encoded_slice(key)
     }
 }
 
