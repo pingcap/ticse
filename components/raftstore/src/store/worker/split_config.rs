@@ -14,6 +14,10 @@ const DEFAULT_SAMPLE_THRESHOLD: u64 = 100;
 pub(crate) const DEFAULT_SAMPLE_NUM: usize = 20;
 const DEFAULT_QPS_THRESHOLD: usize = 3000;
 const DEFAULT_BYTE_THRESHOLD: usize = 30 * 1024 * 1024;
+// Maximum number of keys scanned when searching for a half-split key within a
+// CPU-hot key range. The `kv_engine_half_split_range_key_scan_keys` histogram
+// in kvengine uses this value to set its upper bucket boundary.
+pub const DEFAULT_HALF_SPLIT_SCAN_BUDGET: usize = 1024;
 
 // We get balance score by
 // abs(sample.left-sample.right)/(sample.right+sample.left). It will be used to
@@ -50,6 +54,14 @@ lazy_static! {
     static ref SPLIT_CONFIG: Mutex<Option<Arc<VersionTrack<SplitConfig>>>> = Mutex::new(None);
 }
 
+pub fn get_half_split_scan_budget() -> usize {
+    if let Some(ref config) = *SPLIT_CONFIG.lock() {
+        config.value().half_split_scan_budget
+    } else {
+        DEFAULT_HALF_SPLIT_SCAN_BUDGET
+    }
+}
+
 pub fn get_sample_num() -> usize {
     let sample_num = if let Some(ref config) = *SPLIT_CONFIG.lock() {
         config.value().sample_num
@@ -75,6 +87,7 @@ pub struct SplitConfig {
     #[doc(hidden)]
     pub unified_read_pool_thread_cpu_overload_threshold_ratio: f64,
     pub region_cpu_overload_threshold_ratio: f64,
+    pub half_split_scan_budget: usize,
     // deprecated.
     #[online_config(skip)]
     #[doc(hidden)]
@@ -102,6 +115,7 @@ impl Default for SplitConfig {
             unified_read_pool_thread_cpu_overload_threshold_ratio:
                 DEFAULT_UNIFIED_READ_POOL_THREAD_CPU_OVERLOAD_THRESHOLD_RATIO,
             region_cpu_overload_threshold_ratio: REGION_CPU_OVERLOAD_THRESHOLD_RATIO,
+            half_split_scan_budget: DEFAULT_HALF_SPLIT_SCAN_BUDGET,
             size_threshold: None, // deprecated.
             key_threshold: None,  // deprecated.
         }

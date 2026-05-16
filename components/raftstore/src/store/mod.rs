@@ -36,6 +36,7 @@ pub use self::{
     util::{RegionReadProgress, RegionReadProgressRegistry},
     worker::{
         FlowStatistics, FlowStatsReporter, ReadStats, RegionInfo, SplitConfig, SplitConfigChange,
-        SplitConfigManager, WriteStats, metrics as worker_metrics, metrics::TLS_LOCAL_READ_METRICS,
+        SplitConfigManager, WriteStats, get_half_split_scan_budget, metrics as worker_metrics,
+        metrics::TLS_LOCAL_READ_METRICS,
     },
 };

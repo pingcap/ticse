@@ -17,7 +17,6 @@ use kvengine::{
     MANUAL_MAJOR_COMPACTION, MANUAL_MAJOR_COMPACTION_DISABLE, MANUAL_MAJOR_COMPACTION_ENABLE,
     MANUAL_MAJOR_COMPACTION_ENABLE_COLUMNAR, Shard, TERM_KEY, WRITE_CF_BOTTOM_LEVEL,
     ia::ia_auto_file::report_transitions,
-    metrics::HALF_SPLIT_RANGE_SCAN_BUCKETS,
     table::{DataBound, InnerKey, schema_file::SchemaFile},
     table_id::{has_consistent_tracked_fts_indexes, is_table_boundary_key},
 };
@@ -37,7 +36,7 @@ use raft::{self, GetEntriesContext, Storage, eraftpb::MessageType};
 use raft_proto::eraftpb;
 use raftstore::store::{
     fsm::ChangeObserver,
-    util,
+    get_half_split_scan_budget, util,
     worker_metrics::{HALF_SPLIT_KEY_RANGE_COUNTER, HALF_SPLIT_KEY_RANGE_HISTOGRAM},
 };
 use tikv_util::{
@@ -1502,13 +1501,8 @@ impl<'a> PeerMsgHandler<'a> {
             HALF_SPLIT_KEY_RANGE_COUNTER.fail.inc();
             return;
         };
-        let max_keys = HALF_SPLIT_RANGE_SCAN_BUCKETS
-            .iter()
-            .copied()
-            .filter(|b| b.is_finite())
-            .next_back()
-            .unwrap_or(1024.) as usize;
-        if let Some(split_key) = snap.find_half_split_key_in_range(key_range, max_keys) {
+        let scan_budget = get_half_split_scan_budget();
+        if let Some(split_key) = snap.find_half_split_key_in_range(key_range, scan_budget) {
             self.ctx.global.router.ask_load_split(region, split_key);
             HALF_SPLIT_KEY_RANGE_COUNTER.success.inc();
         } else {

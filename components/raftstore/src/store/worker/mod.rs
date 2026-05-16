@@ -8,6 +8,6 @@ mod split_controller;
 
 pub use self::{
     pd::{FlowStatistics, FlowStatsReporter},
-    split_config::{SplitConfig, SplitConfigManager},
+    split_config::{SplitConfig, SplitConfigManager, get_half_split_scan_budget},
     split_controller::{ReadStats, RegionInfo, SplitConfigChange, WriteStats},
 };

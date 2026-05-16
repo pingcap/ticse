@@ -82,6 +82,7 @@ prometheus-static-metric = { workspace = true }
 protobuf = { workspace = true }
 quick-xml = { workspace = true }
 quick_cache = { workspace = true }
+raftstore = { workspace = true }
 rand = { workspace = true }
 recovery = { workspace = true }
 regex = { workspace = true }

@@ -346,7 +346,7 @@ impl SnapAccess {
     pub fn find_half_split_key_in_range(
         &self,
         key_range: KeyRange,
-        max_keys: usize,
+        scan_budget: usize,
     ) -> Option<Key> {
         let _ = HALF_SPLIT_RANGE_DURATION_HISTOGRAM.start_coarse_timer();
 
@@ -356,11 +356,11 @@ impl SnapAccess {
             &key_range.start_key,
             &key_range.end_key,
         );
-        let mut keys: Vec<Key> = Vec::with_capacity(max_keys);
-        let mut prefix_sizes: Vec<usize> = Vec::with_capacity(max_keys);
+        let mut keys: Vec<Key> = Vec::with_capacity(scan_budget);
+        let mut prefix_sizes: Vec<usize> = Vec::with_capacity(scan_budget);
         let mut cumulative: usize = 0;
 
-        while keys.len() < max_keys {
+        while keys.len() < scan_budget {
             let Some(entry) = merged.next() else {
                 break;
             };
@@ -373,7 +373,7 @@ impl SnapAccess {
         info!("finding a half-split key in range";
             "start" => log_wrappers::Value::key(&key_range.start_key),
             "end" => log_wrappers::Value::key(&key_range.end_key),
-            "max_keys" => max_keys,
+            "scan_budget" => scan_budget,
             "scanned_keys_num" => keys_num,
             "cumulative" => cumulative,
         );

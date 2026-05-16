@@ -5072,6 +5072,7 @@ dependencies = [
  "protobuf 2.8.0",
  "quick-xml 0.23.1",
  "quick_cache",
+ "raftstore",
  "rand 0.8.5",
  "recovery",
  "regex",

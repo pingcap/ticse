@@ -6,6 +6,7 @@ use std::time::Instant;
 use lazy_static::lazy_static;
 use prometheus::*;
 use prometheus_static_metric::*;
+use raftstore::store::get_half_split_scan_budget;
 
 use crate::*;
 
@@ -677,7 +678,7 @@ lazy_static! {
     )
     .unwrap();
     pub static ref HALF_SPLIT_RANGE_SCAN_BUCKETS: Vec<f64> =
-        exponential_buckets(1.0, 2.0, 11).unwrap();
+        exponential_buckets(1.0, 2.0, get_half_split_scan_budget().ilog2() as usize + 2).unwrap();
     pub static ref HALF_SPLIT_RANGE_KEY_SCAN_HISTOGRAM: Histogram = register_histogram!(
         "kv_engine_half_split_range_key_scan_keys",
         "Number of keys scanned when searching for the half-split-range split key",
