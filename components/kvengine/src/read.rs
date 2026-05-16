@@ -370,7 +370,7 @@ impl SnapAccess {
                             "key" => log_wrappers::Value::key(entry_key)
                         )
                     }
-                    keys.push(Key::from_encoded_slice(inner_key));
+                    keys.push(Key::from_raw(inner_key));
                 }
                 Err(err) => {
                     warn!("ill-formed entry key";
