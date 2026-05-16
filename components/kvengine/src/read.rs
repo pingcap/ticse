@@ -21,6 +21,7 @@ use bytes::{Buf, BufMut, Bytes, BytesMut};
 use cloud_encryption::{EncryptionKey, KEY_TYPE_AES_256_CTR_LEGACY};
 use kvenginepb as pb;
 use kvenginepb::TxnFileRefs;
+use kvproto::kvrpcpb::KeyRange;
 use log_wrappers::Value as LogValue;
 use protobuf::Message;
 use tidb_query_datatype::{
@@ -344,14 +345,13 @@ impl SnapAccess {
 
     pub fn find_half_split_key_in_range(
         &self,
-        start: Key,
-        end: Key,
+        key_range: KeyRange,
         max_keys: usize,
     ) -> Option<Key> {
         let _ = HALF_SPLIT_RANGE_DURATION_HISTOGRAM.start_coarse_timer();
 
         let mut merged =
-            MergedIterator::new(self, &[WRITE_CF, LOCK_CF, EXTRA_CF], start.as_encoded());
+            MergedIterator::new(self, &[WRITE_CF, LOCK_CF, EXTRA_CF], &key_range.start_key);
         let mut keys: Vec<Key> = Vec::with_capacity(max_keys);
         let mut prefix_sizes: Vec<usize> = Vec::with_capacity(max_keys);
         let mut cumulative: usize = 0;
@@ -367,8 +367,8 @@ impl SnapAccess {
 
         let keys_num = keys.len();
         info!("finding a half-split key in range";
-            "start" => log_wrappers::Value::key(start.as_encoded()),
-            "end" => log_wrappers::Value::key(end.as_encoded()),
+            "start" => log_wrappers::Value::key(&key_range.start_key),
+            "end" => log_wrappers::Value::key(&key_range.end_key),
             "max_keys" => max_keys,
             "scanned_keys_num" => keys_num,
             "cumulative" => cumulative,
@@ -2797,7 +2797,7 @@ impl Ord for KeyEntry {
 
 impl PartialOrd for KeyEntry {
     fn partial_cmp(&self, rhs: &KeyEntry) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(&rhs))
+        Some(self.cmp(rhs))
     }
 }
 

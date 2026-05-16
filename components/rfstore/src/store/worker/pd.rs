@@ -2382,15 +2382,12 @@ impl Runnable for PdRunner {
                             router.ask_load_split(&region, split_key);
                         // Try to split the region on half within the given key
                         // range if there is no `split_key` been given.
-                        } else if let (Some(start_key), Some(end_key)) =
-                            (split_info.start_key, split_info.end_key)
-                        {
+                        } else if let Some(key_range) = split_info.key_range {
                             router.send(
                                 region.get_id(),
                                 PeerMsg::CasualMessage(CasualMessage::HalfSplitKeyRange {
                                     region_epoch: region.get_region_epoch().clone(),
-                                    start_key,
-                                    end_key,
+                                    key_range,
                                 }),
                             )
                         }

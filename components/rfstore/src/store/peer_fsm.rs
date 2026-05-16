@@ -23,7 +23,7 @@ use kvengine::{
 };
 use kvproto::{
     import_sstpb::SwitchMode,
-    kvrpcpb,
+    kvrpcpb::{self, KeyRange},
     metapb::{self, Region, RegionEpoch},
     pdpb::{CheckPolicy, SplitReason},
     raft_cmdpb::{
@@ -343,10 +343,9 @@ impl<'a> PeerMsgHandler<'a> {
             }
             CasualMessage::HalfSplitKeyRange {
                 region_epoch,
-                start_key,
-                end_key,
+                key_range,
             } => {
-                self.on_schedule_half_split_key_range(region_epoch, start_key, end_key);
+                self.on_schedule_half_split_key_range(region_epoch, key_range);
             }
             CasualMessage::DeletePrefix {
                 region_version,
@@ -1466,15 +1465,14 @@ impl<'a> PeerMsgHandler<'a> {
     pub(crate) fn on_schedule_half_split_key_range(
         &mut self,
         region_epoch: RegionEpoch,
-        start_key: Key,
-        end_key: Key,
+        key_range: KeyRange,
     ) {
         info!(
             "on half split key range";
             "tag" => self.peer.tag(),
             "peer_id" => self.fsm.peer_id(),
-            "start_key" => log_wrappers::Value::key(start_key.as_encoded()),
-            "end_key" => log_wrappers::Value::key(end_key.as_encoded()),
+            "start_key" => log_wrappers::Value::key(&key_range.start_key),
+            "end_key" => log_wrappers::Value::key(&key_range.end_key),
         );
         if !self.fsm.peer.is_leader() {
             // region on this store is no longer leader, skipped.
@@ -1510,7 +1508,7 @@ impl<'a> PeerMsgHandler<'a> {
             .filter(|b| b.is_finite())
             .next_back()
             .unwrap_or(1024.) as usize;
-        if let Some(split_key) = snap.find_half_split_key_in_range(start_key, end_key, max_keys) {
+        if let Some(split_key) = snap.find_half_split_key_in_range(key_range, max_keys) {
             self.ctx.global.router.ask_load_split(region, split_key);
             CHECK_SPILT_COUNTER.success.inc();
         } else {

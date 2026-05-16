@@ -9,7 +9,6 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-use api_version::{ApiV2, KvFormat};
 use collections::HashMap;
 use kvproto::kvrpcpb::KeyRange;
 use raftstore::store::{
@@ -38,53 +37,6 @@ use crate::store::SplitValidator;
 
 const DEFAULT_MAX_SAMPLE_LOOP_COUNT: usize = 10000;
 pub const TOP_N: usize = 10;
-
-pub struct EncodedKeyRange {
-    start_key: Key,
-    end_key: Key,
-}
-
-impl From<KeyRange> for EncodedKeyRange {
-    fn from(key_range: KeyRange) -> Self {
-        Self {
-            start_key: encode_key_range_bound(&key_range.start_key),
-            end_key: encode_key_range_bound(&key_range.end_key),
-        }
-    }
-}
-
-// Converts a coprocessor key range bound (ApiV2 prefix + raw_user_key) into the
-// outer-key format expected by SnapAccess: [ApiV2 prefix] +
-// EncodeBytes(raw_user_key).
-//
-// The coprocessor sends raw (un-encoded) user keys prefixed with the 4-byte
-// ApiV2 keyspace ID.  The kvengine stores keys as [ApiV2 prefix] +
-// EncodeBytes(raw_user_key), and its iterators strip the first
-// KEYSPACE_PREFIX_LEN bytes to get the inner key.
-// Calling Key::from_raw_maybe_unbounded on the full [prefix + raw_user_key]
-// wrongly EncodeBytes-encodes the prefix too, producing a seek key with 0xFF at
-// position 4 that jumps past all stored data.
-fn encode_key_range_bound(key: &[u8]) -> Key {
-    if let Ok((Some(keyspace_id), raw_key)) = ApiV2::strip_keyspace(key) {
-        let encoded = Key::from_raw(raw_key);
-        let mut outer = ApiV2::get_txn_keyspace_prefix(keyspace_id);
-        outer.extend_from_slice(encoded.into_encoded().as_slice());
-        Key::from_encoded(outer)
-    } else {
-        warn!("expect ApiV2 syntax";
-            "key" => log_wrappers::Value::key(key));
-        Key::from_encoded_slice(key)
-    }
-}
-
-impl Default for EncodedKeyRange {
-    fn default() -> Self {
-        Self {
-            start_key: Key::from_encoded(vec![]),
-            end_key: Key::from_encoded(vec![]),
-        }
-    }
-}
 
 // It will return prefix sum of the given iter,
 // `read` is a function to process the item from the iter.
@@ -344,8 +296,7 @@ struct ThreadUsage(f64);
 pub struct SplitInfo {
     pub region_id: RegionId,
     pub split_key: Option<Key>,
-    pub start_key: Option<Key>,
-    pub end_key: Option<Key>,
+    pub key_range: Option<KeyRange>,
 }
 
 impl SplitInfo {
@@ -355,20 +306,18 @@ impl SplitInfo {
         SplitInfo {
             region_id,
             split_key: Some(split_key),
-            start_key: None,
-            end_key: None,
+            key_range: None,
         }
     }
 
-    // Create a SplitInfo with the given region_id, start_key and end_key.
-    // This is used to split the region on half within the specified start and end
-    // keys later.
-    fn with_start_end_key(region_id: RegionId, start_key: Key, end_key: Key) -> Self {
+    // Create a SplitInfo with the given region_id and key range.
+    // This is used to split the region on half within the specified key range
+    // later.
+    fn with_key_range(region_id: RegionId, key_range: KeyRange) -> Self {
         SplitInfo {
             region_id,
             split_key: None,
-            start_key: Some(start_key),
-            end_key: Some(end_key),
+            key_range: Some(key_range),
         }
     }
 }
@@ -380,7 +329,7 @@ pub struct Recorder {
     pub key_ranges: Vec<Vec<KeyRange>>,
     pub create_time: SystemTime,
     pub cpu_usage: CpuUsage,
-    pub hottest_key_range: Option<EncodedKeyRange>,
+    pub hottest_key_range: Option<KeyRange>,
 }
 
 impl Recorder {
@@ -403,7 +352,7 @@ impl Recorder {
     }
 
     fn update_hottest_key_range(&mut self, key_range: KeyRange) {
-        self.hottest_key_range = Some(EncodedKeyRange::from(key_range));
+        self.hottest_key_range = Some(key_range);
     }
 
     fn is_ready(&self) -> bool {
@@ -745,19 +694,14 @@ impl AutoSplitController {
             if recorder.is_ready() {
                 let key = recorder.collect(&self.cfg);
                 if !key.is_empty() {
-                    let default_range = EncodedKeyRange::default();
-                    let hottest = recorder
-                        .hottest_key_range
-                        .as_ref()
-                        .unwrap_or(&default_range);
                     info!("load base split region";
                         "region_id" => region_id.0,
                         "qps" => qps,
                         "byte" => byte,
                         "cpu_usage" => cpu_usage.0,
                         "split_key" => log_wrappers::Value::key(key.as_encoded()),
-                        "start_key" => log_wrappers::Value::key(hottest.start_key.as_encoded()),
-                        "end_key" => log_wrappers::Value::key(hottest.end_key.as_encoded()),
+                        "start_key" => log_wrappers::Value::key(recorder.hottest_key_range.as_ref().map(|kr| kr.get_start_key()).unwrap_or_default()),
+                        "end_key" => log_wrappers::Value::key(recorder.hottest_key_range.as_ref().map(|kr| kr.get_end_key()).unwrap_or_default()),
                     );
                     split_infos.push(SplitInfo::with_split_key(region_id, key));
                     LOAD_BASE_SPLIT_EVENT.ready_to_split.inc();
@@ -796,19 +740,15 @@ impl AutoSplitController {
                 });
                 let region_id = top_cpu_usage[0];
                 let recorder = self.recorders.get_mut(&region_id).unwrap();
-                if let Some(hottest_key_range) = recorder.hottest_key_range.as_ref() {
-                    split_infos.push(SplitInfo::with_start_end_key(
-                        region_id,
-                        hottest_key_range.start_key.clone(),
-                        hottest_key_range.end_key.clone(),
-                    ));
+                if let Some(kr) = recorder.hottest_key_range.as_ref() {
                     LOAD_BASE_SPLIT_EVENT.ready_to_split_cpu_top.inc();
                     info!("load base split region";
                         "region_id" => region_id.0,
-                        "start_key" => log_wrappers::Value::key(hottest_key_range.start_key.as_encoded()),
-                        "end_key" => log_wrappers::Value::key(hottest_key_range.end_key.as_encoded()),
+                        "start_key" => log_wrappers::Value::key(kr.get_start_key()),
+                        "end_key" => log_wrappers::Value::key(kr.get_end_key()),
                         "cpu_usage" => recorder.cpu_usage.0,
                     );
+                    split_infos.push(SplitInfo::with_key_range(region_id, kr.clone()));
                 } else {
                     LOAD_BASE_SPLIT_EVENT.empty_hottest_key_range.inc();
                 }
