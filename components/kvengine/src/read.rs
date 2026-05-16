@@ -2743,8 +2743,8 @@ impl MergedIterator {
                 Bytes::copy_from_slice(end_key),
             );
             if iter.valid() {
-                let val_len = iter.val().len();
-                heap.push(KeyEntry::new(iter.key(), pos, &val_len));
+                let value_size = iter.val().len();
+                heap.push(KeyEntry::new(iter.key(), pos, value_size));
             }
             iters.push(iter);
         }
@@ -2759,8 +2759,8 @@ impl MergedIterator {
         let iter = &mut self.iters[pos];
         iter.next();
         if iter.valid() {
-            let val_len = iter.val().len();
-            let mut e = KeyEntry::new(iter.key(), pos, &val_len);
+            let value_size = iter.val().len();
+            let mut e = KeyEntry::new(iter.key(), pos, value_size);
             let mut front = self.heap.peek_mut().unwrap();
             mem::swap(&mut e, &mut *front);
             Some(e)
@@ -2778,11 +2778,11 @@ struct KeyEntry {
 }
 
 impl KeyEntry {
-    fn new(key: &[u8], pos: usize, value_size: &usize) -> KeyEntry {
+    fn new(key: &[u8], pos: usize, value_size: usize) -> KeyEntry {
         KeyEntry {
             key: Key::from_encoded_slice(key),
             pos,
-            value_size: *value_size,
+            value_size,
         }
     }
 

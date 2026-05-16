@@ -157,25 +157,19 @@ pub struct Sample {
 }
 
 impl Sample {
-    fn new(key: &[u8]) -> Sample {
-        let key = Key::from_encoded_slice(key);
-        match key.to_raw() {
-            Ok(_) => Sample {
-                key,
-                left: 0,
-                contained: 0,
-                right: 0,
-            },
-            Err(_) => {
-                warn!("unencoded key in sample";
-                    "key" => log_wrappers::Value::key(key.as_encoded()));
-                Sample {
-                    key: Key::from_encoded(vec![]),
-                    left: 0,
-                    contained: 0,
-                    right: 0,
-                }
-            }
+    fn new(encoded_key: &[u8]) -> Sample {
+        let key = Key::from_encoded_slice(encoded_key);
+        if let Err(err) = key.to_raw() {
+            warn!("unencoded key in sample";
+                "key" => log_wrappers::Value::key(encoded_key),
+                "error" => ?err
+            );
+        }
+        Sample {
+            key,
+            left: 0,
+            contained: 0,
+            right: 0,
         }
     }
 }
