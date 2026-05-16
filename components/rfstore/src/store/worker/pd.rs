@@ -1075,6 +1075,8 @@ impl PdRunner {
             return;
         }
         if reason != SplitReason::Admin && split_validator.is_disabled(region.get_id()) {
+            info!("split disabled by validator";
+                "region" => tag);
             return;
         }
         let master_key = kv.get_master_key();

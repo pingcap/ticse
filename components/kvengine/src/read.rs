@@ -16,7 +16,7 @@ use std::{
     time::Duration,
 };
 
-use api_version::{ApiV2, KvFormat, api_v2::KEYSPACE_PREFIX_LEN};
+use api_version::api_v2::KEYSPACE_PREFIX_LEN;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use cloud_encryption::{EncryptionKey, KEY_TYPE_AES_256_CTR_LEGACY};
 use kvenginepb as pb;
@@ -362,23 +362,7 @@ impl SnapAccess {
             };
             cumulative += entry.entry_size();
             prefix_sizes.push(cumulative);
-            let entry_key = entry.key();
-            match ApiV2::strip_keyspace(entry_key) {
-                Ok((oid, inner_key)) => {
-                    if oid.is_none() {
-                        warn!("expect API v2 key";
-                            "key" => log_wrappers::Value::key(entry_key)
-                        )
-                    }
-                    keys.push(Key::from_raw(inner_key));
-                }
-                Err(err) => {
-                    warn!("ill-formed entry key";
-                        "key" => log_wrappers::Value::key(entry_key),
-                        "error" => %err
-                    )
-                }
-            }
+            keys.push(Key::from_raw(entry.key()));
         }
 
         let keys_num = keys.len();
