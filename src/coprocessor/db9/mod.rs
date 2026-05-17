@@ -7,7 +7,7 @@ use std::{
     convert::{TryFrom, TryInto},
     io::Cursor,
     str::FromStr,
-    sync::{Arc, Mutex},
+    sync::Arc,
     time::Instant,
 };
 
@@ -37,7 +37,6 @@ use tidb_query_common::{
 };
 use tikv_alloc::trace::MemoryTraceGuard;
 use tikv_util::{
-    lru::LruCache,
     metrics::{NON_TXN_COMMAND_THROTTLE_TIME_COUNTER_VEC_STATIC, ThrottleType},
     quota_limiter::QuotaLimiter,
 };
@@ -81,10 +80,6 @@ const DB9_AGGREGATE_LOCAL_ONLY_UNSUPPORTED: &str =
     "DB9 aggregate requests are not supported by this codec surface";
 const DB9_JSONB_BINARY_MAGIC: &[u8] = b"\0db9jb1";
 const DB9_JSONB_TEXT_MAGIC: &[u8] = b"\0db9jb2";
-const MAX_DB9_REGEX_CACHE_SIZE: usize = 256;
-
-static DB9_REGEX_CACHE: std::sync::LazyLock<Mutex<LruCache<String, fancy_regex::Regex>>> =
-    std::sync::LazyLock::new(|| Mutex::new(LruCache::with_capacity(MAX_DB9_REGEX_CACHE_SIZE)));
 
 thread_local! {
     static DB9_STRING_OUTPUT_BYTE_LIMIT: Cell<usize> =
@@ -126,8 +121,6 @@ fn db9_function_name_supported_by_surface(function_name: &str) -> bool {
             | "__db9_not_ilike"
             | "__db9_not_in_list"
             | "__db9_not_like"
-            | "__db9_regex_match"
-            | "__db9_regex_not_match"
             | "__db9_shl"
             | "__db9_shr"
             | "abs"
@@ -202,28 +195,6 @@ fn db9_function_name_supported_by_surface(function_name: &str) -> bool {
     )
 }
 
-fn db9_regex_pattern_arg(function_name: &str) -> Option<usize> {
-    match function_name {
-        "__db9_regex_match"
-        | "__db9_regex_imatch"
-        | "__db9_regex_not_match"
-        | "__db9_regex_not_imatch"
-        | "regexp_replace"
-        | "regexp_match"
-        | "regexp_matches"
-        | "regexp_split_to_array" => Some(1),
-        _ => None,
-    }
-}
-
-fn db9_regex_flags_arg(function_name: &str) -> Option<usize> {
-    match function_name {
-        "regexp_replace" => Some(3),
-        "regexp_match" | "regexp_matches" | "regexp_split_to_array" => Some(2),
-        _ => None,
-    }
-}
-
 fn db9_expr_text_constant(expr: &Db9Expr) -> Result<Option<String>> {
     let Some(Db9Expr_oneof_expr::Constant(constant)) = expr.expr.as_ref() else {
         return Ok(None);
@@ -236,49 +207,6 @@ fn db9_expr_text_constant(expr: &Db9Expr) -> Result<Option<String>> {
             other.kind_name()
         ))),
     }
-}
-
-fn validate_db9_regex_request_surface(
-    function_name: &str,
-    func_call: &Db9FuncCallExpr,
-) -> Result<()> {
-    if let Some(pattern_index) = db9_regex_pattern_arg(function_name) {
-        let pattern = func_call.get_args().get(pattern_index).ok_or_else(|| {
-            Error::Other(format!(
-                "DB9 regex function '{}' is missing pattern argument",
-                function_name
-            ))
-        })?;
-        let Some(pattern) = db9_expr_text_constant(pattern)? else {
-            return Err(Error::Other(format!(
-                "DB9 regex function '{}' requires a constant TEXT pattern for this codec surface",
-                function_name
-            )));
-        };
-        let flags = match db9_regex_flags_arg(function_name) {
-            Some(flags_index) => match func_call.get_args().get(flags_index) {
-                Some(flags) => {
-                    let Some(flags) = db9_expr_text_constant(flags)? else {
-                        return Err(Error::Other(format!(
-                            "DB9 regex function '{}' requires constant TEXT flags for this codec surface",
-                            function_name
-                        )));
-                    };
-                    flags
-                }
-                None => String::new(),
-            },
-            None if function_name == "__db9_regex_imatch"
-                || function_name == "__db9_regex_not_imatch" =>
-            {
-                "i".to_owned()
-            }
-            None => String::new(),
-        };
-        let reject_global = function_name != "regexp_replace";
-        validate_db9_regex_pattern_surface(function_name, &pattern, &flags, reject_global)?;
-    }
-    Ok(())
 }
 
 fn validate_db9_function_request_surface(
@@ -294,7 +222,6 @@ fn validate_db9_function_request_surface(
         )));
     }
     validate_db9_function_signature_surface(return_type, &function_name, func_call)?;
-    validate_db9_regex_request_surface(&function_name, func_call)?;
     for arg in func_call.get_args() {
         validate_db9_expr_request_surface(arg, table)?;
     }
@@ -612,12 +539,6 @@ fn db9_function_signature_supported_by_surface(
                 && args
                     .get(2)
                     .is_none_or(|arg| db9_text_like_type_supported(arg.get_return_type()))
-                && return_type.get_kind() == Db9TypeKind::Db9TypeKindBoolean
-        }
-        "__db9_regex_match" | "__db9_regex_not_match" => {
-            args.len() == 2
-                && db9_text_like_type_supported(args[0].get_return_type())
-                && db9_text_like_type_supported(args[1].get_return_type())
                 && return_type.get_kind() == Db9TypeKind::Db9TypeKindBoolean
         }
         "__db9_between" | "__db9_not_between" => {
@@ -3579,99 +3500,6 @@ fn request_surface_rejects_two_arg_round_trunc_float8_precision() {
 
 #[cfg(test)]
 #[test]
-fn request_surface_accepts_pg_regex_backrefs_and_rejects_rust_named_captures() {
-    let dynamic_pattern = test_db9_projection_request(test_db9_func_expr(
-        "__db9_regex_match",
-        Db9TypeKind::Db9TypeKindBoolean,
-        vec![
-            test_db9_column_expr(0, Db9TypeKind::Db9TypeKindText),
-            test_db9_column_expr(1, Db9TypeKind::Db9TypeKindText),
-        ],
-    ));
-    let err = validate_db9_request_expression_surface(&dynamic_pattern).unwrap_err();
-    assert!(
-        err.to_string().contains("constant TEXT pattern"),
-        "unexpected error: {}",
-        err
-    );
-
-    let pg_only_backref = test_db9_projection_request(test_db9_func_expr(
-        "__db9_regex_match",
-        Db9TypeKind::Db9TypeKindBoolean,
-        vec![
-            test_db9_column_expr(0, Db9TypeKind::Db9TypeKindText),
-            test_db9_text_const_expr(r"(.)\1"),
-        ],
-    ));
-    validate_db9_request_expression_surface(&pg_only_backref).unwrap();
-
-    let rust_named_capture = test_db9_projection_request(test_db9_func_expr(
-        "__db9_regex_match",
-        Db9TypeKind::Db9TypeKindBoolean,
-        vec![
-            test_db9_column_expr(0, Db9TypeKind::Db9TypeKindText),
-            test_db9_text_const_expr("(?P<x>a)"),
-        ],
-    ));
-    let err = validate_db9_request_expression_surface(&rust_named_capture).unwrap_err();
-    assert!(
-        err.to_string().contains("invalid embedded option"),
-        "unexpected error: {}",
-        err
-    );
-
-    for pattern in ["[[:<:]]abc[[:>:]]", "^[[:alpha:]]$"] {
-        let pg_posix_bracket_pattern = test_db9_projection_request(test_db9_func_expr(
-            "__db9_regex_match",
-            Db9TypeKind::Db9TypeKindBoolean,
-            vec![
-                test_db9_column_expr(0, Db9TypeKind::Db9TypeKindText),
-                test_db9_text_const_expr(pattern),
-            ],
-        ));
-        let err = validate_db9_request_expression_surface(&pg_posix_bracket_pattern).unwrap_err();
-        assert!(
-            err.to_string().contains("PostgreSQL bracket expression"),
-            "unexpected error for pattern {pattern}: {}",
-            err
-        );
-    }
-
-    let imatch = test_db9_projection_request(test_db9_func_expr(
-        "__db9_regex_imatch",
-        Db9TypeKind::Db9TypeKindBoolean,
-        vec![
-            test_db9_column_expr(0, Db9TypeKind::Db9TypeKindText),
-            test_db9_text_const_expr("[ae]"),
-        ],
-    ));
-    let err = validate_db9_request_expression_surface(&imatch).unwrap_err();
-    assert!(
-        err.to_string()
-            .contains("not supported by this codec surface"),
-        "case-insensitive regex aliases must stay local until CSE matches PostgreSQL regex case arcs: {}",
-        err
-    );
-
-    let not_imatch = test_db9_projection_request(test_db9_func_expr(
-        "__db9_regex_not_imatch",
-        Db9TypeKind::Db9TypeKindBoolean,
-        vec![
-            test_db9_column_expr(0, Db9TypeKind::Db9TypeKindText),
-            test_db9_text_const_expr("[ae]"),
-        ],
-    ));
-    let err = validate_db9_request_expression_surface(&not_imatch).unwrap_err();
-    assert!(
-        err.to_string()
-            .contains("not supported by this codec surface"),
-        "case-insensitive regex aliases must stay local until CSE matches PostgreSQL regex case arcs: {}",
-        err
-    );
-}
-
-#[cfg(test)]
-#[test]
 fn request_surface_rejects_cast_expressions() {
     let request = test_db9_projection_request(test_db9_cast_expr(
         test_db9_column_expr(0, Db9TypeKind::Db9TypeKindInt64),
@@ -4988,39 +4816,6 @@ fn encoding_and_hashing_functions_match_expected_outputs() {
                 .unwrap()
         )
     );
-    assert_eq!(
-        eval_encode_function(
-            "encode",
-            vec![
-                StoredValue::Bytes(b"hello".to_vec()),
-                StoredValue::Text("base64".to_owned()),
-            ],
-        )
-        .unwrap(),
-        StoredValue::Text("aGVsbG8=".to_owned())
-    );
-    assert_eq!(
-        eval_encode_function(
-            "encode",
-            vec![
-                StoredValue::Bytes(vec![0xde, 0xad, 0xbe, 0xef]),
-                StoredValue::Text("hex".to_owned()),
-            ],
-        )
-        .unwrap(),
-        StoredValue::Text("deadbeef".to_owned())
-    );
-    assert_eq!(
-        eval_encode_function(
-            "encode",
-            vec![
-                StoredValue::Bytes(vec![b'a', b'\\', 0xff]),
-                StoredValue::Text("escape".to_owned()),
-            ],
-        )
-        .unwrap(),
-        StoredValue::Text("a\\\\\\377".to_owned())
-    );
 }
 
 #[cfg(test)]
@@ -5143,76 +4938,6 @@ fn stored_value_to_string_formats_float_special_values_as_pg_text() {
     assert_eq!(
         stored_value_to_string(&StoredValue::Float64(f64::NAN)).unwrap(),
         "NaN"
-    );
-}
-
-#[cfg(test)]
-#[test]
-fn regex_functions_support_basic_cases() {
-    assert_eq!(
-        eval_regex_predicate_function(
-            "__db9_regex_imatch",
-            vec![
-                StoredValue::Text("Hello".to_owned()),
-                StoredValue::Text("he".to_owned()),
-            ],
-            true,
-            false,
-        )
-        .unwrap(),
-        StoredValue::Boolean(true)
-    );
-    assert_eq!(
-        eval_regex_predicate_function(
-            "__db9_regex_match",
-            vec![
-                StoredValue::Text("a\nb".to_owned()),
-                StoredValue::Text("a.b".to_owned()),
-            ],
-            false,
-            false,
-        )
-        .unwrap(),
-        StoredValue::Boolean(true)
-    );
-    assert_eq!(
-        eval_regexp_replace_function(
-            "regexp_replace",
-            vec![
-                StoredValue::Text("hello hello".to_owned()),
-                StoredValue::Text("hello".to_owned()),
-                StoredValue::Text("hi".to_owned()),
-                StoredValue::Text("g".to_owned()),
-            ],
-        )
-        .unwrap(),
-        StoredValue::Text("hi hi".to_owned())
-    );
-    assert_eq!(
-        eval_regexp_matches_function(
-            "regexp_matches",
-            vec![
-                StoredValue::Text("abc123xyz".to_owned()),
-                StoredValue::Text("(\\d+)".to_owned()),
-            ],
-        )
-        .unwrap(),
-        StoredValue::Array(vec![StoredValue::Text("123".to_owned())])
-    );
-    assert_eq!(
-        eval_regexp_split_to_array_function(
-            "regexp_split_to_array",
-            vec![
-                StoredValue::Text("a,b,c".to_owned()),
-                StoredValue::Text(",".to_owned()),
-            ],
-        )
-        .unwrap(),
-        StoredValue::Array(vec![
-            StoredValue::Text("a".to_owned()),
-            StoredValue::Text("b".to_owned()),
-            StoredValue::Text("c".to_owned()),
-        ])
     );
 }
 
@@ -5435,113 +5160,6 @@ fn bitwise_internal_functions_match_db9_semantics() {
         )
         .unwrap(),
         StoredValue::Int64(1)
-    );
-}
-
-#[cfg(test)]
-#[test]
-fn array_internal_operators_match_pg_edge_cases() {
-    assert_eq!(
-        eval_array_contains_function(
-            "__db9_array_contains",
-            vec![
-                StoredValue::Array(vec![
-                    StoredValue::Array(vec![StoredValue::Int32(1), StoredValue::Int32(2)]),
-                    StoredValue::Array(vec![StoredValue::Int32(3), StoredValue::Int32(4)]),
-                ]),
-                StoredValue::Array(vec![StoredValue::Int32(2), StoredValue::Int32(3)]),
-            ],
-            false,
-        )
-        .unwrap(),
-        StoredValue::Boolean(true)
-    );
-    assert_eq!(
-        eval_array_contains_function(
-            "__db9_array_contained_by",
-            vec![
-                StoredValue::Array(vec![StoredValue::Int32(2), StoredValue::Int32(3)]),
-                StoredValue::Array(vec![
-                    StoredValue::Array(vec![StoredValue::Int32(1), StoredValue::Int32(2)]),
-                    StoredValue::Array(vec![StoredValue::Int32(3), StoredValue::Int32(4)]),
-                ]),
-            ],
-            true,
-        )
-        .unwrap(),
-        StoredValue::Boolean(true)
-    );
-    assert_eq!(
-        eval_array_contains_function(
-            "__db9_array_contains",
-            vec![
-                StoredValue::Array(vec![StoredValue::Int32(1), StoredValue::Null]),
-                StoredValue::Array(vec![StoredValue::Null]),
-            ],
-            false,
-        )
-        .unwrap(),
-        StoredValue::Boolean(false)
-    );
-    assert_eq!(
-        eval_array_overlap_function(
-            "__db9_array_overlap",
-            vec![
-                StoredValue::Array(vec![
-                    StoredValue::Array(vec![StoredValue::Int32(1), StoredValue::Int32(2)]),
-                    StoredValue::Array(vec![StoredValue::Int32(3), StoredValue::Int32(4)]),
-                ]),
-                StoredValue::Array(vec![StoredValue::Int32(2), StoredValue::Int32(9)]),
-            ],
-        )
-        .unwrap(),
-        StoredValue::Boolean(true)
-    );
-    assert_eq!(
-        eval_array_overlap_function(
-            "__db9_array_overlap",
-            vec![
-                StoredValue::Array(vec![StoredValue::Null]),
-                StoredValue::Array(vec![StoredValue::Null]),
-            ],
-        )
-        .unwrap(),
-        StoredValue::Boolean(false)
-    );
-    assert_eq!(
-        eval_array_contains_function(
-            "__db9_array_contains",
-            vec![
-                StoredValue::Null,
-                StoredValue::Array(vec![StoredValue::Int32(1)])
-            ],
-            false,
-        )
-        .unwrap(),
-        StoredValue::Null
-    );
-    assert_eq!(
-        eval_array_contains_function(
-            "__db9_array_contained_by",
-            vec![
-                StoredValue::Array(vec![StoredValue::Int32(1)]),
-                StoredValue::Null
-            ],
-            true,
-        )
-        .unwrap(),
-        StoredValue::Null
-    );
-    assert_eq!(
-        eval_array_overlap_function(
-            "__db9_array_overlap",
-            vec![
-                StoredValue::Null,
-                StoredValue::Array(vec![StoredValue::Int32(1)])
-            ],
-        )
-        .unwrap(),
-        StoredValue::Null
     );
 }
 
@@ -5927,33 +5545,6 @@ fn array_functions_match_pg_edge_cases() {
         )
         .unwrap(),
         StoredValue::Array(vec![StoredValue::Null])
-    );
-
-    let mut inner_array_type = test_db9_type(Db9TypeKind::Db9TypeKindArray);
-    inner_array_type.set_elem_type(test_db9_type(Db9TypeKind::Db9TypeKindInt32));
-    let mut outer_array_type = test_db9_type(Db9TypeKind::Db9TypeKindArray);
-    outer_array_type.set_elem_type(inner_array_type);
-    let mut nested_array_expr = Db9Expr::default();
-    nested_array_expr.set_return_type(outer_array_type);
-    assert_eq!(
-        eval_array_to_string_function(
-            "array_to_string",
-            &[nested_array_expr],
-            vec![
-                StoredValue::Array(vec![
-                    StoredValue::Array(vec![StoredValue::Int32(1), StoredValue::Int32(2)]),
-                    StoredValue::Array(vec![
-                        StoredValue::Null,
-                        StoredValue::Int32(3),
-                        StoredValue::Int32(4),
-                    ]),
-                ]),
-                StoredValue::Text(",".to_owned()),
-                StoredValue::Text("NULL".to_owned()),
-            ],
-        )
-        .unwrap(),
-        StoredValue::Text("1,2,NULL,3,4".to_owned())
     );
 }
 
@@ -7340,117 +6931,7 @@ fn local_only_temporal_builders_are_not_production_dispatched() {
 
 #[cfg(test)]
 #[test]
-fn lower_upper_use_pg_simple_unicode_case_mapping() {
-    let table = test_db9_table(&[]);
-    let row = StoredRow { values: vec![] };
-
-    assert_eq!(
-        eval_function_call(
-            &test_db9_func_call("lower", vec![test_db9_text_const_expr("\u{0130}\u{03A3}")],),
-            &table,
-            &row,
-        )
-        .unwrap(),
-        StoredValue::Text("i\u{03C3}".to_owned())
-    );
-    assert_eq!(
-        eval_function_call(
-            &test_db9_func_call(
-                "upper",
-                vec![test_db9_text_const_expr("\u{00DF}\u{FB03}\u{03C3}")],
-            ),
-            &table,
-            &row,
-        )
-        .unwrap(),
-        StoredValue::Text("\u{00DF}\u{FB03}\u{03A3}".to_owned())
-    );
-    assert_eq!(
-        eval_function_call(
-            &test_db9_func_call(
-                "initcap",
-                vec![test_db9_text_const_expr(
-                    "\u{0130}\u{00DF} \u{0149} \u{FB03} \u{03C3}\u{03A3}",
-                )],
-            ),
-            &table,
-            &row,
-        )
-        .unwrap(),
-        StoredValue::Text("\u{0130}\u{00DF} \u{0149} \u{FB03} \u{03A3}\u{03C3}".to_owned())
-    );
-}
-
-#[cfg(test)]
-#[test]
 fn extended_string_functions_match_server_semantics() {
-    assert_eq!(
-        eval_concat_function(vec![
-            StoredValue::Text("a".to_owned()),
-            StoredValue::Null,
-            StoredValue::Int32(7),
-        ])
-        .unwrap(),
-        StoredValue::Text("a7".to_owned())
-    );
-    assert_eq!(
-        eval_concat_ws_function(vec![
-            StoredValue::Text("|".to_owned()),
-            StoredValue::Text("alpha".to_owned()),
-            StoredValue::Null,
-            StoredValue::Int32(7),
-        ])
-        .unwrap(),
-        StoredValue::Text("alpha|7".to_owned())
-    );
-    assert_eq!(
-        eval_concat_ws_function(vec![
-            StoredValue::Int32(7),
-            StoredValue::Text("alpha".to_owned()),
-            StoredValue::Null,
-            StoredValue::Bytes(vec![0xde, 0xad]),
-        ])
-        .unwrap(),
-        StoredValue::Text("alpha7\\xdead".to_owned())
-    );
-    assert_eq!(
-        eval_pad_function(
-            "lpad",
-            vec![
-                StoredValue::Text("Bravo".to_owned()),
-                StoredValue::Int32(8),
-                StoredValue::Text("xy".to_owned()),
-            ],
-            PadSide::Left,
-        )
-        .unwrap(),
-        StoredValue::Text("xyxBravo".to_owned())
-    );
-    assert_eq!(
-        eval_repeat_function(
-            "repeat",
-            vec![StoredValue::Text("ab".to_owned()), StoredValue::Int32(2)],
-        )
-        .unwrap(),
-        StoredValue::Text("abab".to_owned())
-    );
-    assert_eq!(
-        eval_replace_function(
-            "replace",
-            vec![
-                StoredValue::Text("Bravo".to_owned()),
-                StoredValue::Text("av".to_owned()),
-                StoredValue::Text("_".to_owned()),
-            ],
-        )
-        .unwrap(),
-        StoredValue::Text("Br_o".to_owned())
-    );
-    assert_eq!(
-        eval_initcap_function("initcap", vec![StoredValue::Text("hello-world".to_owned())],)
-            .unwrap(),
-        StoredValue::Text("Hello-World".to_owned())
-    );
     assert_eq!(
         eval_split_part_function(
             "split_part",
@@ -7521,65 +7002,6 @@ fn extended_string_functions_match_server_semantics() {
     )
     .unwrap_err();
     assert!(err.to_string().contains("field position must not be zero"));
-    assert_eq!(
-        eval_translate_function(
-            "translate",
-            vec![
-                StoredValue::Text("bravo".to_owned()),
-                StoredValue::Text("ab".to_owned()),
-                StoredValue::Text("12".to_owned()),
-            ],
-        )
-        .unwrap(),
-        StoredValue::Text("2r1vo".to_owned())
-    );
-    assert_eq!(
-        eval_quote_ident_function(
-            "quote_ident",
-            vec![StoredValue::Text("Mixed Name".to_owned())],
-        )
-        .unwrap(),
-        StoredValue::Text("\"Mixed Name\"".to_owned())
-    );
-    assert_eq!(
-        eval_quote_literal_function("quote_literal", vec![StoredValue::Text("it's".to_owned())],)
-            .unwrap(),
-        StoredValue::Text("'it''s'".to_owned())
-    );
-    assert_eq!(
-        eval_quote_nullable_function("quote_nullable", vec![StoredValue::Null]).unwrap(),
-        StoredValue::Text("NULL".to_owned())
-    );
-    assert_eq!(
-        eval_overlay_function(
-            "overlay",
-            vec![
-                StoredValue::Text("Bravo".to_owned()),
-                StoredValue::Text("ZZ".to_owned()),
-                StoredValue::Int32(2),
-                StoredValue::Int32(2),
-            ],
-        )
-        .unwrap(),
-        StoredValue::Text("BZZvo".to_owned())
-    );
-    assert_eq!(
-        eval_format_function(vec![
-            StoredValue::Text("%s:%L:%I".to_owned()),
-            StoredValue::Int32(7),
-            StoredValue::Text("it's".to_owned()),
-            StoredValue::Text("odd name".to_owned()),
-        ])
-        .unwrap(),
-        StoredValue::Text("7:'it''s':\"odd name\"".to_owned())
-    );
-}
-
-#[cfg(test)]
-#[test]
-fn quote_ident_rejects_non_text_values() {
-    let err = eval_quote_ident_function("quote_ident", vec![StoredValue::Int32(7)]).unwrap_err();
-    assert!(err.to_string().contains("quote_ident(integer)"));
 }
 
 #[cfg(test)]
@@ -8971,14 +8393,6 @@ fn eval_function_call(
         .collect::<Result<Vec<_>>>()?;
 
     match function_name.as_str() {
-        "lower" => eval_unary_function(&function_name, args, |value| match value {
-            StoredValue::Text(text) => map_text_case_checked(&text, CaseMapping::Lower),
-            other => Ok(other),
-        }),
-        "upper" => eval_unary_function(&function_name, args, |value| match value {
-            StoredValue::Text(text) => map_text_case_checked(&text, CaseMapping::Upper),
-            other => Ok(other),
-        }),
         "length" | "char_length" | "character_length" => {
             eval_unary_function(&function_name, args, |value| match value {
                 StoredValue::Text(text) => Ok(StoredValue::Int32(text.chars().count() as i32)),
@@ -8986,8 +8400,6 @@ fn eval_function_call(
                 _ => Ok(StoredValue::Null),
             })
         }
-        "concat" => eval_concat_function(args),
-        "concat_ws" => eval_concat_ws_function(args),
         "left" => eval_left_function(&function_name, args),
         "right" => eval_right_function(&function_name, args),
         "abs" => eval_unary_function(&function_name, args, |value| match value {
@@ -9021,20 +8433,11 @@ fn eval_function_call(
         "trim" | "btrim" => eval_trim_function(&function_name, args, TrimSide::Both),
         "ltrim" => eval_trim_function(&function_name, args, TrimSide::Leading),
         "rtrim" => eval_trim_function(&function_name, args, TrimSide::Trailing),
-        "lpad" => eval_pad_function(&function_name, args, PadSide::Left),
-        "rpad" => eval_pad_function(&function_name, args, PadSide::Right),
-        "repeat" => eval_repeat_function(&function_name, args),
-        "replace" => eval_replace_function(&function_name, args),
         "reverse" => eval_reverse_function(&function_name, args),
-        "initcap" => eval_initcap_function(&function_name, args),
         "ascii" => eval_ascii_function(&function_name, args),
         "chr" => eval_chr_function(&function_name, args),
         "strpos" | "position" => eval_strpos_function(&function_name, args),
         "split_part" => eval_split_part_function(&function_name, args),
-        "translate" => eval_translate_function(&function_name, args),
-        "quote_ident" => eval_quote_ident_function(&function_name, args),
-        "quote_literal" => eval_quote_literal_function(&function_name, args),
-        "quote_nullable" => eval_quote_nullable_function(&function_name, args),
         "__db9_make_array" => eval_make_array_function(args),
         "__db9_like" => eval_like_function(&function_name, args, false, false),
         "__db9_ilike" => eval_like_function(&function_name, args, true, false),
@@ -9070,21 +8473,10 @@ fn eval_function_call(
         "__db9_shl" => eval_shift_function(&function_name, args, "<<", true),
         "__db9_shr" => eval_shift_function(&function_name, args, ">>", false),
         "__db9_bitnot" => eval_bitwise_not_function(&function_name, args),
-        "__db9_regex_match" => eval_regex_predicate_function(&function_name, args, false, false),
-        "__db9_regex_imatch" => eval_regex_predicate_function(&function_name, args, true, false),
-        "__db9_regex_not_match" => eval_regex_predicate_function(&function_name, args, false, true),
-        "__db9_regex_not_imatch" => eval_regex_predicate_function(&function_name, args, true, true),
         "md5" => eval_md5_function(&function_name, args),
         "sha256" => eval_sha256_function(&function_name, args),
         "digest" => eval_digest_function(&function_name, args),
-        "encode" => eval_encode_function(&function_name, args),
         "decode" => eval_decode_function(&function_name, args),
-        "__db9_array_contains" => eval_array_contains_function(&function_name, args, false),
-        "__db9_array_contained_by" => eval_array_contains_function(&function_name, args, true),
-        "__db9_array_overlap" => eval_array_overlap_function(&function_name, args),
-        "regexp_replace" => eval_regexp_replace_function(&function_name, args),
-        "regexp_match" | "regexp_matches" => eval_regexp_matches_function(&function_name, args),
-        "regexp_split_to_array" => eval_regexp_split_to_array_function(&function_name, args),
         "array_length" => eval_array_length_function(&function_name, args),
         "array_upper" => eval_array_upper_function(&function_name, args),
         "array_lower" => eval_array_lower_function(&function_name, args),
@@ -9095,12 +8487,7 @@ fn eval_function_call(
         "array_append" => eval_array_append_function(&function_name, args),
         "array_prepend" => eval_array_prepend_function(&function_name, args),
         "array_remove" => eval_array_remove_function(&function_name, args),
-        "array_to_string" => {
-            eval_array_to_string_function(&function_name, func_call.get_args(), args)
-        }
         "string_to_array" => eval_string_to_array_function(&function_name, args),
-        "overlay" => eval_overlay_function(&function_name, args),
-        "format" => eval_format_function(args),
         "ceil" | "ceiling" => eval_unary_function(&function_name, args, |value| match value {
             StoredValue::Float64(value) => Ok(StoredValue::Float64(value.ceil())),
             StoredValue::Int32(value) => Ok(StoredValue::Float64((value as f64).ceil())),
@@ -9166,12 +8553,6 @@ enum TrimSide {
     Both,
     Leading,
     Trailing,
-}
-
-#[derive(Clone, Copy)]
-enum PadSide {
-    Left,
-    Right,
 }
 
 #[derive(Clone, Copy)]
@@ -10053,322 +9434,6 @@ fn push_char_checked(out: &mut String, value: char) -> Result<()> {
 fn simple_unicode_lower_char(ch: char) -> char {
     ch.to_lowercase().next().unwrap_or(ch)
 }
-
-fn simple_unicode_upper_char(ch: char) -> char {
-    let mut mapped = ch.to_uppercase();
-    match (mapped.next(), mapped.next()) {
-        (Some(single), None) => single,
-        _ => ch,
-    }
-}
-
-enum CaseMapping {
-    Lower,
-    Upper,
-}
-
-fn map_text_case_checked(text: &str, mapping: CaseMapping) -> Result<StoredValue> {
-    let mut out = String::with_capacity(text.len());
-    for ch in text.chars() {
-        match mapping {
-            CaseMapping::Lower => push_char_checked(&mut out, simple_unicode_lower_char(ch))?,
-            CaseMapping::Upper => push_char_checked(&mut out, simple_unicode_upper_char(ch))?,
-        }
-    }
-    Ok(StoredValue::Text(out))
-}
-
-fn check_pad_output_size(
-    base_len: usize,
-    needed: usize,
-    fill: &str,
-    fill_chars: &[char],
-) -> Result<()> {
-    if fill_chars.is_empty() {
-        return Ok(());
-    }
-    let full_cycles = needed / fill_chars.len();
-    let remaining = needed % fill_chars.len();
-    let partial_bytes: usize = fill_chars[..remaining].iter().map(|ch| ch.len_utf8()).sum();
-    let fill_bytes = full_cycles
-        .saturating_mul(fill.len())
-        .saturating_add(partial_bytes);
-    check_output_byte_size(base_len.saturating_add(fill_bytes))
-}
-
-fn format_argument(value: &StoredValue, specifier: char) -> Result<String> {
-    match specifier {
-        's' => match value {
-            StoredValue::Null => Ok(String::new()),
-            other => stored_value_to_string(other),
-        },
-        'I' => match value {
-            StoredValue::Null => Err(Error::Other(
-                "null values cannot be formatted as an SQL identifier".to_owned(),
-            )),
-            StoredValue::Text(text) => quote_ident_string(text),
-            other => quote_ident_string(&stored_value_to_string(other)?),
-        },
-        'L' => match value {
-            StoredValue::Null => Ok("NULL".to_owned()),
-            StoredValue::Text(text) => quote_literal_string(text),
-            other => quote_literal_string(&stored_value_to_string(other)?),
-        },
-        _ => Err(format_specifier_error(specifier)),
-    }
-}
-
-fn format_specifier_error(specifier: char) -> Error {
-    Error::Other(format!(
-        "unrecognized format() type specifier \"{specifier}\"\nHINT:  For a single \"%\" use \"%%\"."
-    ))
-}
-
-fn quote_literal_string(value: &str) -> Result<String> {
-    let mut escaped_len = 0usize;
-    let mut has_backslash = false;
-    for ch in value.chars() {
-        escaped_len = escaped_len.saturating_add(match ch {
-            '\'' => 2,
-            '\\' => {
-                has_backslash = true;
-                2
-            }
-            _ => ch.len_utf8(),
-        });
-    }
-
-    let quote_prefix_len: usize = if has_backslash { 2 } else { 1 };
-    let output_len = quote_prefix_len
-        .saturating_add(escaped_len)
-        .saturating_add(1);
-    check_output_byte_size(output_len)?;
-
-    let mut out = String::with_capacity(output_len);
-    if has_backslash {
-        out.push('E');
-    }
-    out.push('\'');
-    for ch in value.chars() {
-        match ch {
-            '\'' => out.push_str("''"),
-            '\\' => out.push_str("\\\\"),
-            _ => out.push(ch),
-        }
-    }
-    out.push('\'');
-    Ok(out)
-}
-
-fn quote_ident_string(ident: &str) -> Result<String> {
-    let needs_quote = ident.is_empty() || !is_simple_unquoted_ident(ident) || is_sql_keyword(ident);
-    if !needs_quote {
-        check_output_byte_size(ident.len())?;
-        return Ok(ident.to_owned());
-    }
-
-    let escaped_len = ident.chars().fold(0usize, |len, ch| {
-        len.saturating_add(if ch == '"' { 2 } else { ch.len_utf8() })
-    });
-    let output_len = escaped_len.saturating_add(2);
-    check_output_byte_size(output_len)?;
-
-    let mut out = String::with_capacity(output_len);
-    out.push('"');
-    for ch in ident.chars() {
-        if ch == '"' {
-            out.push_str("\"\"");
-        } else {
-            out.push(ch);
-        }
-    }
-    out.push('"');
-    Ok(out)
-}
-
-fn is_simple_unquoted_ident(ident: &str) -> bool {
-    let mut chars = ident.chars();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-    if !(first.is_ascii_lowercase() || first == '_') {
-        return false;
-    }
-    chars.all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '_' || ch == '$')
-}
-
-fn is_sql_keyword(ident: &str) -> bool {
-    PG_NON_UNRESERVED_KEYWORDS
-        .iter()
-        .any(|keyword| ident.eq_ignore_ascii_case(keyword))
-}
-
-static PG_NON_UNRESERVED_KEYWORDS: &[&str] = &[
-    "ALL",
-    "ANALYSE",
-    "ANALYZE",
-    "AND",
-    "ANY",
-    "ARRAY",
-    "AS",
-    "ASC",
-    "ASYMMETRIC",
-    "AUTHORIZATION",
-    "BETWEEN",
-    "BIGINT",
-    "BINARY",
-    "BIT",
-    "BOOLEAN",
-    "BOTH",
-    "CASE",
-    "CAST",
-    "CHAR",
-    "CHARACTER",
-    "CHECK",
-    "COALESCE",
-    "COLLATE",
-    "COLLATION",
-    "COLUMN",
-    "CONCURRENTLY",
-    "CONSTRAINT",
-    "CREATE",
-    "CROSS",
-    "CURRENT_CATALOG",
-    "CURRENT_DATE",
-    "CURRENT_ROLE",
-    "CURRENT_SCHEMA",
-    "CURRENT_TIME",
-    "CURRENT_TIMESTAMP",
-    "CURRENT_USER",
-    "DEC",
-    "DECIMAL",
-    "DEFAULT",
-    "DEFERRABLE",
-    "DESC",
-    "DISTINCT",
-    "DO",
-    "ELSE",
-    "END",
-    "EXCEPT",
-    "EXISTS",
-    "EXTRACT",
-    "FALSE",
-    "FETCH",
-    "FLOAT",
-    "FOR",
-    "FOREIGN",
-    "FREEZE",
-    "FROM",
-    "FULL",
-    "GRANT",
-    "GREATEST",
-    "GROUP",
-    "GROUPING",
-    "HAVING",
-    "ILIKE",
-    "IN",
-    "INITIALLY",
-    "INNER",
-    "INOUT",
-    "INT",
-    "INTEGER",
-    "INTERSECT",
-    "INTERVAL",
-    "INTO",
-    "IS",
-    "ISNULL",
-    "JOIN",
-    "JSON",
-    "JSON_ARRAY",
-    "JSON_ARRAYAGG",
-    "JSON_EXISTS",
-    "JSON_OBJECT",
-    "JSON_OBJECTAGG",
-    "JSON_QUERY",
-    "JSON_SCALAR",
-    "JSON_SERIALIZE",
-    "JSON_TABLE",
-    "JSON_VALUE",
-    "LATERAL",
-    "LEADING",
-    "LEAST",
-    "LEFT",
-    "LIKE",
-    "LIMIT",
-    "LOCALTIME",
-    "LOCALTIMESTAMP",
-    "MERGE_ACTION",
-    "NATIONAL",
-    "NATURAL",
-    "NCHAR",
-    "NONE",
-    "NORMALIZE",
-    "NOT",
-    "NOTNULL",
-    "NULL",
-    "NULLIF",
-    "NUMERIC",
-    "OFFSET",
-    "ON",
-    "ONLY",
-    "OR",
-    "ORDER",
-    "OUT",
-    "OUTER",
-    "OVERLAPS",
-    "OVERLAY",
-    "PLACING",
-    "POSITION",
-    "PRECISION",
-    "PRIMARY",
-    "REAL",
-    "REFERENCES",
-    "RETURNING",
-    "RIGHT",
-    "ROW",
-    "SELECT",
-    "SESSION_USER",
-    "SETOF",
-    "SIMILAR",
-    "SMALLINT",
-    "SOME",
-    "SUBSTRING",
-    "SYMMETRIC",
-    "SYSTEM_USER",
-    "TABLE",
-    "TABLESAMPLE",
-    "THEN",
-    "TIME",
-    "TIMESTAMP",
-    "TO",
-    "TRAILING",
-    "TREAT",
-    "TRIM",
-    "TRUE",
-    "UNION",
-    "UNIQUE",
-    "USER",
-    "USING",
-    "VALUES",
-    "VARCHAR",
-    "VARIADIC",
-    "VERBOSE",
-    "WHEN",
-    "WHERE",
-    "WINDOW",
-    "WITH",
-    "XMLATTRIBUTES",
-    "XMLCONCAT",
-    "XMLELEMENT",
-    "XMLEXISTS",
-    "XMLFOREST",
-    "XMLNAMESPACES",
-    "XMLPARSE",
-    "XMLPI",
-    "XMLROOT",
-    "XMLSERIALIZE",
-    "XMLTABLE",
-];
 
 fn eval_binary(
     left: &Db9Expr,

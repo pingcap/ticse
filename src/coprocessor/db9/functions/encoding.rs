@@ -1,36 +1,5 @@
 use super::super::*;
 
-pub(in super::super) fn bytea_encode_escape(bytes: &[u8]) -> Result<String> {
-    if bytes.iter().all(|&b| b != 0x00 && b != b'\\' && b < 0x80) {
-        check_output_byte_size(bytes.len())?;
-        return Ok(unsafe { String::from_utf8_unchecked(bytes.to_vec()) });
-    }
-
-    let output_len = bytes.iter().fold(0usize, |len, &b| {
-        len.saturating_add(match b {
-            b'\\' => 2,
-            0x00 | 0x80..=0xff => 4,
-            _ => 1,
-        })
-    });
-    check_output_byte_size(output_len)?;
-
-    let mut out = Vec::with_capacity(output_len);
-    for &b in bytes {
-        match b {
-            b'\\' => out.extend_from_slice(b"\\\\"),
-            0x00 | 0x80..=0xff => {
-                out.push(b'\\');
-                out.push(b'0' + ((b >> 6) & 0x07));
-                out.push(b'0' + ((b >> 3) & 0x07));
-                out.push(b'0' + (b & 0x07));
-            }
-            _ => out.push(b),
-        }
-    }
-    Ok(unsafe { String::from_utf8_unchecked(out) })
-}
-
 pub(in super::super) fn bytea_decode_escape(input: &str) -> Result<Vec<u8>> {
     fn invalid_bytea_input() -> Error {
         Error::Other("invalid input syntax for type bytea".to_owned())
@@ -311,67 +280,6 @@ fn pg_decode_hex(data: &str) -> Result<Vec<u8>> {
     hex::decode(hex_input).map_err(pg_decode_hex_error)
 }
 
-pub(in super::super) fn eval_encode_function(
-    function_name: &str,
-    args: Vec<StoredValue>,
-) -> Result<StoredValue> {
-    if args.len() != 2 {
-        return Err(Error::Other(format!(
-            "DB9 function '{}' expects 2 args, got {}",
-            function_name,
-            args.len()
-        )));
-    }
-
-    let mut iter = args.into_iter();
-    let data = match iter.next().unwrap() {
-        StoredValue::Null => return Ok(StoredValue::Null),
-        StoredValue::Bytes(value) => value,
-        StoredValue::Text(value) => value.into_bytes(),
-        other => stored_value_to_string(&other)?.into_bytes(),
-    };
-    let fmt = match iter.next().unwrap() {
-        StoredValue::Null => return Ok(StoredValue::Null),
-        StoredValue::Text(value) => value,
-        other => stored_value_to_string(&other)?,
-    };
-
-    let out = if fmt.eq_ignore_ascii_case("base64") {
-        pg_encode_base64(&data)?
-    } else if fmt.eq_ignore_ascii_case("hex") {
-        check_output_byte_size(data.len().saturating_mul(2))?;
-        hex::encode(&data)
-    } else if fmt.eq_ignore_ascii_case("escape") {
-        bytea_encode_escape(&data)?
-    } else {
-        return Err(pg_unknown_encoding_error(&fmt));
-    };
-    Ok(StoredValue::Text(out))
-}
-
-fn pg_encode_base64(data: &[u8]) -> Result<String> {
-    let encoded_len = (data.len().saturating_add(2) / 3).saturating_mul(4);
-    let newline_count = if encoded_len > 76 {
-        (encoded_len - 1) / 76
-    } else {
-        0
-    };
-    check_output_byte_size(encoded_len.saturating_add(newline_count))?;
-
-    let encoded = base64::encode(data);
-    if encoded.len() <= 76 {
-        return Ok(encoded);
-    }
-    let mut out = String::with_capacity(encoded.len() + encoded.len() / 76);
-    for (idx, chunk) in encoded.as_bytes().chunks(76).enumerate() {
-        if idx > 0 {
-            out.push('\n');
-        }
-        out.push_str(std::str::from_utf8(chunk).expect("base64 output is ASCII"));
-    }
-    Ok(out)
-}
-
 pub(in super::super) fn eval_decode_function(
     function_name: &str,
     args: Vec<StoredValue>,
@@ -479,17 +387,6 @@ mod tests {
 
     #[test]
     fn decode_matches_pg_base64_and_hex_edge_semantics() {
-        assert_eq!(
-            eval_encode_function(
-                "encode",
-                vec![
-                    StoredValue::Bytes(vec![0; 58]),
-                    StoredValue::Text("base64".to_owned()),
-                ],
-            )
-            .unwrap(),
-            StoredValue::Text(format!("{}\nAA==", "A".repeat(76)))
-        );
         assert_eq!(
             eval_decode_function(
                 "decode",
@@ -610,39 +507,6 @@ mod tests {
             .to_string(),
             "unexpected \"=\" while decoding base64 sequence"
         );
-    }
-
-    #[test]
-    fn encode_rejects_outputs_above_scalar_limit_before_allocating() {
-        let err = eval_encode_function(
-            "encode",
-            vec![
-                StoredValue::Bytes(vec![0; DEFAULT_MAX_STRING_OUTPUT_BYTES / 2 + 1]),
-                StoredValue::Text("hex".to_owned()),
-            ],
-        )
-        .unwrap_err();
-        assert!(err.to_string().contains("requested length too large"));
-
-        let err = eval_encode_function(
-            "encode",
-            vec![
-                StoredValue::Bytes(vec![0; DEFAULT_MAX_STRING_OUTPUT_BYTES / 4 * 3 + 1]),
-                StoredValue::Text("base64".to_owned()),
-            ],
-        )
-        .unwrap_err();
-        assert!(err.to_string().contains("requested length too large"));
-
-        let err = eval_encode_function(
-            "encode",
-            vec![
-                StoredValue::Bytes(vec![0xff; DEFAULT_MAX_STRING_OUTPUT_BYTES / 4 + 1]),
-                StoredValue::Text("escape".to_owned()),
-            ],
-        )
-        .unwrap_err();
-        assert!(err.to_string().contains("requested length too large"));
     }
 
     #[test]

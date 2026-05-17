@@ -12,13 +12,6 @@ pub(in super::super) fn array_element_matches(
     Ok(matches!(values_equal(left, right)?, Some(true)))
 }
 
-fn array_operator_element_matches(left: &StoredValue, right: &StoredValue) -> Result<bool> {
-    if left.is_null() || right.is_null() {
-        return Ok(false);
-    }
-    Ok(matches!(values_equal(left, right)?, Some(true)))
-}
-
 fn array_recursion_depth_error() -> Error {
     Error::Other("array value is too deep".to_owned())
 }
@@ -63,93 +56,6 @@ fn function_not_found(function_name: &str, arg_types: impl Into<String>) -> Erro
         function_name,
         arg_types.into()
     ))
-}
-
-pub(in super::super) fn array_contains_element_like_pg(
-    container: &[StoredValue],
-    candidate: &StoredValue,
-) -> Result<bool> {
-    array_contains_element_like_pg_inner(container, candidate, 0, false)
-}
-
-fn array_contains_element_like_pg_inner(
-    container: &[StoredValue],
-    candidate: &StoredValue,
-    depth: usize,
-    nulls_equal: bool,
-) -> Result<bool> {
-    if depth >= MAX_ARRAY_RECURSION_DEPTH {
-        return Err(array_recursion_depth_error());
-    }
-    match candidate {
-        StoredValue::Array(values) => {
-            for value in values {
-                if !array_contains_element_like_pg_inner(container, value, depth + 1, nulls_equal)?
-                {
-                    return Ok(false);
-                }
-            }
-            Ok(true)
-        }
-        _ => array_contains_value_like_pg(container, candidate, depth, nulls_equal),
-    }
-}
-
-fn array_contains_value_like_pg(
-    container: &[StoredValue],
-    candidate: &StoredValue,
-    depth: usize,
-    nulls_equal: bool,
-) -> Result<bool> {
-    if depth >= MAX_ARRAY_RECURSION_DEPTH {
-        return Err(array_recursion_depth_error());
-    }
-    for value in container {
-        match value {
-            StoredValue::Array(values) => {
-                if array_contains_value_like_pg(values, candidate, depth + 1, nulls_equal)? {
-                    return Ok(true);
-                }
-            }
-            _ if nulls_equal && array_element_matches(value, candidate)? => return Ok(true),
-            _ if array_operator_element_matches(value, candidate)? => return Ok(true),
-            _ => {}
-        }
-    }
-    Ok(false)
-}
-
-pub(in super::super) fn arrays_overlap_like_pg(
-    left: &[StoredValue],
-    right: &[StoredValue],
-) -> Result<bool> {
-    for right_value in right {
-        if array_overlap_value_like_pg(left, right_value, 0)? {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
-fn array_overlap_value_like_pg(
-    container: &[StoredValue],
-    candidate: &StoredValue,
-    depth: usize,
-) -> Result<bool> {
-    if depth >= MAX_ARRAY_RECURSION_DEPTH {
-        return Err(array_recursion_depth_error());
-    }
-    match candidate {
-        StoredValue::Array(values) => {
-            for value in values {
-                if array_overlap_value_like_pg(container, value, depth + 1)? {
-                    return Ok(true);
-                }
-            }
-            Ok(false)
-        }
-        _ => array_contains_value_like_pg(container, candidate, depth, false),
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -755,121 +661,6 @@ pub(in super::super) fn eval_array_remove_function(
     Ok(StoredValue::Array(result))
 }
 
-pub(in super::super) fn eval_array_to_string_function(
-    function_name: &str,
-    arg_exprs: &[Db9Expr],
-    args: Vec<StoredValue>,
-) -> Result<StoredValue> {
-    if !(2..=3).contains(&args.len()) {
-        return Err(Error::Other(format!(
-            "DB9 function '{}' expects 2 or 3 args, got {}",
-            function_name,
-            args.len()
-        )));
-    }
-
-    let elem_type = arg_exprs
-        .first()
-        .map(|arg| arg.get_return_type().get_elem_type())
-        .ok_or_else(|| {
-            Error::Other(format!(
-                "DB9 function '{}' is missing array arg",
-                function_name
-            ))
-        })?;
-
-    let mut iter = args.into_iter();
-    let array = match iter.next().unwrap() {
-        StoredValue::Array(values) => values,
-        StoredValue::Null => return Ok(StoredValue::Null),
-        _ => return Ok(StoredValue::Null),
-    };
-    let delimiter = match iter.next().unwrap() {
-        StoredValue::Text(value) => value,
-        StoredValue::Null => return Ok(StoredValue::Null),
-        other => stored_value_to_string(&other)?,
-    };
-    let null_text = iter
-        .next()
-        .map(|value| -> Result<Option<String>> {
-            match value {
-                StoredValue::Text(value) => Ok(Some(value)),
-                StoredValue::Null => Ok(None),
-                other => Ok(Some(stored_value_to_string(&other)?)),
-            }
-        })
-        .transpose()?
-        .flatten();
-
-    let mut out = String::new();
-    let mut first = true;
-    append_array_to_string_parts(
-        &array,
-        elem_type,
-        &delimiter,
-        null_text.as_deref(),
-        &mut out,
-        &mut first,
-        0,
-    )?;
-    Ok(StoredValue::Text(out))
-}
-
-fn append_array_to_string_parts(
-    values: &[StoredValue],
-    elem_type: &Db9Type,
-    delimiter: &str,
-    null_text: Option<&str>,
-    out: &mut String,
-    first: &mut bool,
-    depth: usize,
-) -> Result<()> {
-    if depth >= MAX_ARRAY_RECURSION_DEPTH {
-        return Err(array_recursion_depth_error());
-    }
-
-    for value in values {
-        match value {
-            StoredValue::Array(nested) => append_array_to_string_parts(
-                nested,
-                db9_array_next_nested_elem_type(elem_type),
-                delimiter,
-                null_text,
-                out,
-                first,
-                depth + 1,
-            )?,
-            StoredValue::Null => {
-                let Some(rendered) = null_text else {
-                    continue;
-                };
-                append_array_to_string_part(out, first, delimiter, rendered)?;
-            }
-            other => {
-                let rendered = stored_scalar_text(other, elem_type)?;
-                append_array_to_string_part(out, first, delimiter, &rendered)?;
-            }
-        }
-    }
-    Ok(())
-}
-
-fn append_array_to_string_part(
-    out: &mut String,
-    first: &mut bool,
-    delimiter: &str,
-    rendered: &str,
-) -> Result<()> {
-    if !*first {
-        check_output_byte_size(out.len().saturating_add(delimiter.len()))?;
-        out.push_str(delimiter);
-    }
-    check_output_byte_size(out.len().saturating_add(rendered.len()))?;
-    out.push_str(rendered);
-    *first = false;
-    Ok(())
-}
-
 pub(in super::super) fn eval_string_to_array_function(
     function_name: &str,
     args: Vec<StoredValue>,
@@ -954,103 +745,6 @@ pub(in super::super) fn eval_string_to_array_function(
             .collect(),
     };
     Ok(StoredValue::Array(parts))
-}
-
-pub(in super::super) fn eval_array_contains_function(
-    function_name: &str,
-    args: Vec<StoredValue>,
-    contained_by: bool,
-) -> Result<StoredValue> {
-    if args.len() != 2 {
-        return Err(Error::Other(format!(
-            "DB9 function '{}' expects 2 args, got {}",
-            function_name,
-            args.len()
-        )));
-    }
-
-    let mut iter = args.into_iter();
-    let left = iter.next().unwrap();
-    let right = iter.next().unwrap();
-
-    if left.is_null() || right.is_null() {
-        return Ok(StoredValue::Null);
-    }
-
-    let left_values = match &left {
-        StoredValue::Array(values) => values.as_slice(),
-        other => {
-            return Err(Error::Other(format!(
-                "DB9 function '{}' requires array input, got {}",
-                function_name,
-                other.kind_name()
-            )));
-        }
-    };
-    let right_values = match &right {
-        StoredValue::Array(values) => values.as_slice(),
-        other => {
-            return Err(Error::Other(format!(
-                "DB9 function '{}' requires array input on right, got {}",
-                function_name,
-                other.kind_name()
-            )));
-        }
-    };
-
-    let result = if contained_by {
-        array_contains_element_like_pg(right_values, &left)?
-    } else {
-        array_contains_element_like_pg(left_values, &right)?
-    };
-    Ok(StoredValue::Boolean(result))
-}
-
-pub(in super::super) fn eval_array_overlap_function(
-    function_name: &str,
-    args: Vec<StoredValue>,
-) -> Result<StoredValue> {
-    if args.len() != 2 {
-        return Err(Error::Other(format!(
-            "DB9 function '{}' expects 2 args, got {}",
-            function_name,
-            args.len()
-        )));
-    }
-
-    let mut iter = args.into_iter();
-    let left = iter.next().unwrap();
-    let right = iter.next().unwrap();
-
-    if left.is_null() || right.is_null() {
-        return Ok(StoredValue::Null);
-    }
-
-    let left_values = match left {
-        StoredValue::Array(values) => values,
-        other => {
-            return Err(Error::Other(format!(
-                "DB9 function '{}' requires array operands, got {}",
-                function_name,
-                other.kind_name()
-            )));
-        }
-    };
-    let right_values = match right {
-        StoredValue::Array(values) => values,
-        other => {
-            return Err(Error::Other(format!(
-                "DB9 function '{}' requires array operands, got {}",
-                function_name,
-                other.kind_name()
-            )));
-        }
-    };
-
-    Ok(StoredValue::Boolean(arrays_overlap_like_pg(
-        &left_values,
-        &right_values,
-    )?))
 }
 
 #[cfg(test)]
@@ -1175,71 +869,6 @@ mod tests {
     }
 
     #[test]
-    fn array_contains_and_overlap_use_postgresql_element_semantics() {
-        assert_eq!(
-            eval_array_contains_function(
-                "array_contains",
-                vec![
-                    StoredValue::Array(vec![StoredValue::Array(vec![StoredValue::Int32(1)])]),
-                    StoredValue::Array(vec![StoredValue::Int32(1)]),
-                ],
-                false,
-            )
-            .unwrap(),
-            StoredValue::Boolean(true)
-        );
-        assert_eq!(
-            eval_array_contains_function(
-                "array_contains",
-                vec![
-                    StoredValue::Array(vec![
-                        StoredValue::Array(vec![StoredValue::Int32(1)]),
-                        StoredValue::Int32(2),
-                    ]),
-                    StoredValue::Array(vec![StoredValue::Array(vec![StoredValue::Int32(1)])]),
-                ],
-                false,
-            )
-            .unwrap(),
-            StoredValue::Boolean(true)
-        );
-        assert_eq!(
-            eval_array_overlap_function(
-                "array_overlap",
-                vec![
-                    StoredValue::Array(vec![StoredValue::Array(vec![StoredValue::Int32(1)])]),
-                    StoredValue::Array(vec![StoredValue::Int32(1)]),
-                ],
-            )
-            .unwrap(),
-            StoredValue::Boolean(true)
-        );
-        assert_eq!(
-            eval_array_overlap_function(
-                "array_overlap",
-                vec![
-                    StoredValue::Array(vec![StoredValue::Array(vec![StoredValue::Int32(1)])]),
-                    StoredValue::Array(vec![StoredValue::Array(vec![StoredValue::Int32(1)])]),
-                ],
-            )
-            .unwrap(),
-            StoredValue::Boolean(true)
-        );
-        assert_eq!(
-            eval_array_contains_function(
-                "array_contains",
-                vec![
-                    StoredValue::Array(vec![StoredValue::Int32(1), StoredValue::Null]),
-                    StoredValue::Array(vec![StoredValue::Null]),
-                ],
-                false,
-            )
-            .unwrap(),
-            StoredValue::Boolean(false)
-        );
-    }
-
-    #[test]
     fn array_values_equal_treats_null_elements_as_equal() {
         assert!(array_values_equal(&[StoredValue::Null], &[StoredValue::Null]).unwrap());
         assert!(
@@ -1290,14 +919,6 @@ mod tests {
     fn array_helpers_reject_excessive_recursion_depth() {
         let deep = deeply_nested_array(MAX_ARRAY_RECURSION_DEPTH + 1);
 
-        let err = eval_array_to_string_function(
-            "array_to_string",
-            &[Db9Expr::default()],
-            vec![deep.clone(), StoredValue::Text(",".to_owned())],
-        )
-        .unwrap_err();
-        assert_eq!(err.to_string(), "array value is too deep");
-
         let err =
             eval_array_cat_function("array_cat", vec![deep.clone(), StoredValue::Array(vec![])])
                 .unwrap_err();
@@ -1308,42 +929,5 @@ mod tests {
         };
         let err = array_values_equal(&values, &values).unwrap_err();
         assert_eq!(err.to_string(), "array value is too deep");
-    }
-
-    #[test]
-    fn test_array_to_string_null_delimiter_returns_null() {
-        let expr = Db9Expr::default();
-        assert_eq!(
-            eval_array_to_string_function(
-                "array_to_string",
-                &[expr],
-                vec![
-                    StoredValue::Array(vec![
-                        StoredValue::Text("a".into()),
-                        StoredValue::Null,
-                        StoredValue::Text("b".into()),
-                    ]),
-                    StoredValue::Null,
-                ],
-            )
-            .unwrap(),
-            StoredValue::Null
-        );
-    }
-
-    #[test]
-    fn test_array_to_string_checks_output_size_incrementally() {
-        let expr = Db9Expr::default();
-        let too_large = "a".repeat(DEFAULT_MAX_STRING_OUTPUT_BYTES + 1);
-        let err = eval_array_to_string_function(
-            "array_to_string",
-            &[expr],
-            vec![
-                StoredValue::Array(vec![StoredValue::Text(too_large)]),
-                StoredValue::Text(",".to_owned()),
-            ],
-        )
-        .unwrap_err();
-        assert_eq!(err.to_string(), "requested length too large");
     }
 }
