@@ -17,7 +17,7 @@ const DEFAULT_BYTE_THRESHOLD: usize = 30 * 1024 * 1024;
 // Maximum number of keys scanned when searching for a half-split key within a
 // CPU-hot key range. The `kv_engine_half_split_range_key_scan_keys` histogram
 // in kvengine uses this value to set its upper bucket boundary.
-pub const DEFAULT_HALF_SPLIT_SCAN_BUDGET: usize = 1024;
+pub const DEFAULT_HALF_SPLIT_SCAN_BUDGET: usize = 2000;
 
 // We get balance score by
 // abs(sample.left-sample.right)/(sample.right+sample.left). It will be used to

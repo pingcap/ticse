@@ -2817,11 +2817,11 @@ def RaftAdmin() -> RowPanel:
     layout.row(
         [
             graph_panel(
-                title="Peer in Flashback State",
+                title="Half Split Range Scans",
                 targets=[
                     target(
                         expr=expr_sum(
-                            "tikv_raftstore_peer_in_flashback_state",
+                            "kv_engine_half_split_range_scans",
                         ),
                     ),
                 ],

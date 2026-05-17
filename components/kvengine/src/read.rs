@@ -348,8 +348,6 @@ impl SnapAccess {
         key_range: KeyRange,
         scan_budget: usize,
     ) -> Option<Key> {
-        let _ = HALF_SPLIT_RANGE_DURATION_HISTOGRAM.start_coarse_timer();
-
         let mut merged = MergedIterator::new(
             self,
             &[WRITE_CF, LOCK_CF, EXTRA_CF],
