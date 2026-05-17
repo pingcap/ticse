@@ -1558,7 +1558,6 @@ impl<'a> PeerMsgHandler<'a> {
     fn adjust_peer_stat_for_storage_class(&mut self, shard: &Shard) {
         if shard.get_storage_class_spec().can_be_ia() {
             let region_split_size = self.ctx.cfg.region_split_size.0;
-            let ia_kv_size_discount = self.ctx.cfg.ia_kv_size_discount;
             let peer_stat = &mut self.peer.peer_stat;
 
             // Adjust region size to prevent merge when the region is on the boundary of
@@ -1568,14 +1567,6 @@ impl<'a> PeerMsgHandler<'a> {
             {
                 peer_stat.approximate_size =
                     cmp::max(peer_stat.approximate_size, region_split_size);
-            }
-
-            // `ia_kv_size_discount == 0.0` means "do not discount IA", so we keep the
-            // IA split for downstream standard/IA reporting. Any non-zero discount
-            // keeps the legacy discounted kv size behavior.
-            if ia_kv_size_discount != 0.0 {
-                peer_stat.approximate_ia_kv_size =
-                    (peer_stat.approximate_ia_kv_size as f64 * ia_kv_size_discount) as u64;
             }
         }
     }
