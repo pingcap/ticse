@@ -1283,8 +1283,8 @@ impl PdRunner {
             return;
         };
 
-        let region_label = region_id.to_string();
-        let keyspace_label = keyspace_id.to_string();
+        let region_id_str = region_id.to_string();
+        let keyspace_id_str = keyspace_id.to_string();
 
         let report_size =
             |size: Option<u64>, type_label: &str, storage_class_label: &str| match size {
@@ -1292,8 +1292,8 @@ impl PdRunner {
                     STORE_SIZE_GAUGE_VEC
                         .with_label_values(&[
                             type_label,
-                            &region_label,
-                            &keyspace_label,
+                            &region_id_str,
+                            &keyspace_id_str,
                             storage_class_label,
                         ])
                         .set(size as i64);
@@ -1301,8 +1301,8 @@ impl PdRunner {
                 _ => {
                     let _ = STORE_SIZE_GAUGE_VEC.remove_label_values(&[
                         type_label,
-                        &region_label,
-                        &keyspace_label,
+                        &region_id_str,
+                        &keyspace_id_str,
                         storage_class_label,
                     ]);
                 }
