@@ -656,12 +656,12 @@ impl AutoSplitController {
                 .with_label_values(&["read"])
                 .observe(qps as f64);
 
-            // 1. If the QPS or the byte does not meet the threshold, skip.
+            // 1. If the QPS or the byte does not meet the threshold (0 means disabled),
+            //    skip.
             // 2. If the Unified Read Pool or the region is not hot enough, skip.
-            if qps < self.cfg.qps_threshold
-                && byte < self.cfg.byte_threshold
-                && (!is_unified_read_pool_busy || !is_region_busy)
-            {
+            let qps_exceeded = self.cfg.qps_threshold > 0 && qps >= self.cfg.qps_threshold;
+            let byte_exceeded = self.cfg.byte_threshold > 0 && byte >= self.cfg.byte_threshold;
+            if !qps_exceeded && !byte_exceeded && (!is_unified_read_pool_busy || !is_region_busy) {
                 self.recorders.remove_entry(&region_id);
                 continue;
             }
