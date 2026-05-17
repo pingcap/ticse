@@ -3607,6 +3607,22 @@ fn request_surface_accepts_pg_regex_backrefs_and_rejects_rust_named_captures() {
         "case-insensitive regex aliases must stay local until CSE matches PostgreSQL regex case arcs: {}",
         err
     );
+
+    let not_imatch = test_db9_projection_request(test_db9_func_expr(
+        "__db9_regex_not_imatch",
+        Db9TypeKind::Db9TypeKindBoolean,
+        vec![
+            test_db9_column_expr(0, Db9TypeKind::Db9TypeKindText),
+            test_db9_text_const_expr("[ae]"),
+        ],
+    ));
+    let err = validate_db9_request_expression_surface(&not_imatch).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("not supported by this codec surface"),
+        "case-insensitive regex aliases must stay local until CSE matches PostgreSQL regex case arcs: {}",
+        err
+    );
 }
 
 #[cfg(test)]
