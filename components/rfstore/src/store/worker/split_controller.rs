@@ -288,10 +288,10 @@ impl From<RegionId> for u64 {
 #[derive(PartialEq, Eq, PartialOrd, Ord, Copy, Clone, Default)]
 struct CpuTime(u32);
 
-#[derive(PartialEq, PartialOrd, Copy, Clone, Default)]
+#[derive(Debug, PartialEq, PartialOrd, Copy, Clone, Default)]
 pub struct CpuUsage(f64);
 
-#[derive(PartialEq, PartialOrd, Copy, Clone, Default)]
+#[derive(Debug, PartialEq, PartialOrd, Copy, Clone, Default)]
 struct ThreadUsage(f64);
 
 pub struct SplitInfo {
@@ -880,5 +880,1059 @@ impl AutoSplitControllerContext {
 
             self.last_gc_time = now;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        sync::mpsc::{self, TryRecvError},
+        time::Duration,
+    };
+
+    use kvproto::{metapb::Peer, pdpb::QueryKind};
+    use online_config::{ConfigChange, ConfigManager, ConfigValue};
+    use raftstore::store::{
+        ReadStats, SplitConfig, SplitConfigChange, SplitConfigManager, util::build_key_range,
+    };
+    use resource_metering::{RawRecord, RawRecords, TagInfos};
+    use tikv_util::{config::VersionTrack, metrics::ThreadInfoStatistics};
+
+    use super::*;
+    use crate::store::SplitValidator;
+
+    // Matches raftstore's DEFAULT_SAMPLE_NUM.
+    const DEFAULT_SAMPLE_NUM: usize = 20;
+
+    enum Position {
+        Left,
+        Right,
+        Contained,
+    }
+
+    impl Sample {
+        fn num(&self, pos: Position) -> usize {
+            match pos {
+                Position::Left => self.left,
+                Position::Right => self.right,
+                Position::Contained => self.contained,
+            }
+        }
+    }
+
+    struct SampleCase {
+        key: Vec<u8>,
+    }
+
+    impl SampleCase {
+        fn sample_key(&self, start_key: &[u8], end_key: &[u8], pos: Position) {
+            let mut samples = Samples(vec![Sample::new(&self.key)]);
+            let key_range = build_key_range(start_key, end_key, false);
+            samples.evaluate(&key_range);
+            assert_eq!(
+                samples.0[0].num(pos),
+                1,
+                "start_key is {:?}, end_key is {:?}",
+                String::from_utf8(Vec::from(start_key)).unwrap(),
+                String::from_utf8(Vec::from(end_key)).unwrap()
+            );
+        }
+    }
+
+    fn gen_read_stats(region_id: u64, key_ranges: Vec<KeyRange>) -> ReadStats {
+        let mut qps_stats = ReadStats::default();
+        for key_range in &key_ranges {
+            qps_stats.add_query_num(
+                region_id,
+                &Peer::default(),
+                key_range.clone(),
+                QueryKind::Get,
+            );
+        }
+        qps_stats
+    }
+
+    fn new_auto_split_controller_ctx(
+        read_stats: Vec<ReadStats>,
+        cpu_stats: Vec<Arc<RawRecords>>,
+    ) -> (
+        AutoSplitControllerContext,
+        Receiver<ReadStats>,
+        Receiver<Arc<RawRecords>>,
+    ) {
+        let len = std::cmp::max(read_stats.len(), cpu_stats.len());
+        let (read_stats_sender, read_stats_receiver) = mpsc::sync_channel(len.max(1));
+        let (cpu_stats_sender, cpu_stats_receiver) = mpsc::sync_channel(len.max(1));
+        for s in cpu_stats {
+            cpu_stats_sender.try_send(s).unwrap();
+        }
+        for s in read_stats {
+            read_stats_sender.try_send(s).unwrap();
+        }
+        (
+            AutoSplitControllerContext::new(len.max(1)),
+            read_stats_receiver,
+            cpu_stats_receiver,
+        )
+    }
+
+    fn check_split_key(mode: &[u8], qps_stats: Vec<ReadStats>, split_keys: Vec<&[u8]>) {
+        let mode = String::from_utf8(Vec::from(mode)).unwrap();
+        let mut hub = AutoSplitController::default();
+        hub.cfg.qps_threshold = 1;
+        hub.cfg.sample_threshold = 0;
+
+        for i in 0..10 {
+            let (mut ctx, read_stats_receiver, cpu_stats_receiver) =
+                new_auto_split_controller_ctx(qps_stats.clone(), vec![]);
+            let (_, split_infos) = hub.flush(
+                &mut ctx,
+                &read_stats_receiver,
+                &cpu_stats_receiver,
+                &mut ThreadInfoStatistics::default(),
+                &SplitValidator::new(),
+            );
+            if (i + 1) % hub.cfg.detect_times != 0 {
+                continue;
+            }
+            assert_eq!(split_infos.len(), split_keys.len(), "mode: {:?}", mode);
+            for obtain in &split_infos {
+                let mut equal = false;
+                for expect in &split_keys {
+                    if obtain.split_key.as_ref().unwrap().as_encoded() == *expect {
+                        equal = true;
+                        break;
+                    }
+                }
+                assert!(equal, "mode: {:?}", mode);
+            }
+        }
+    }
+
+    #[cfg_attr(not(feature = "failpoints"), allow(dead_code))]
+    fn gen_cpu_stats(
+        region_id: u64,
+        key_ranges: Vec<KeyRange>,
+        cpu_times: Vec<u32>,
+    ) -> Arc<RawRecords> {
+        let mut raw_records = RawRecords::default();
+        raw_records.duration = Duration::from_millis(100);
+        for (idx, key_range) in key_ranges.iter().enumerate() {
+            let key_range_tag = Arc::new(TagInfos {
+                store_id: 0,
+                region_id,
+                peer_id: 0,
+                key_ranges: vec![(key_range.start_key.clone(), key_range.end_key.clone())],
+                extra_attachment: Arc::new(vec![]),
+            });
+            raw_records.records.insert(
+                key_range_tag,
+                RawRecord {
+                    cpu_time: cpu_times[idx],
+                    ..Default::default()
+                },
+            );
+        }
+        Arc::new(raw_records)
+    }
+
+    #[cfg(feature = "failpoints")]
+    fn check_split_key_range(
+        mode: &[u8],
+        qps_stats: Vec<ReadStats>,
+        cpu_stats: Vec<Arc<RawRecords>>,
+        start_key: &[u8],
+        end_key: &[u8],
+    ) {
+        let mode = String::from_utf8(Vec::from(mode)).unwrap();
+        let mut hub = AutoSplitController::default();
+        hub.cfg.qps_threshold = 1;
+        hub.cfg.sample_threshold = 0;
+
+        for i in 0..10 {
+            let (mut ctx, read_stats_receiver, cpu_stats_receiver) =
+                new_auto_split_controller_ctx(qps_stats.clone(), cpu_stats.clone());
+            let (_, split_infos) = hub.flush(
+                &mut ctx,
+                &read_stats_receiver,
+                &cpu_stats_receiver,
+                &mut ThreadInfoStatistics::default(),
+                &SplitValidator::new(),
+            );
+            if (i + 1) % hub.cfg.detect_times != 0 {
+                continue;
+            }
+            assert_eq!(split_infos.len(), 1, "mode: {:?}", mode);
+            let split_info = &split_infos[0];
+            assert!(split_info.split_key.is_none(), "mode: {:?}", mode);
+            let kr = split_info.key_range.as_ref().unwrap();
+            assert_eq!(kr.start_key, start_key.to_vec(), "mode: {:?}", mode);
+            assert_eq!(kr.end_key, end_key.to_vec(), "mode: {:?}", mode);
+        }
+    }
+
+    fn dispatch_split_cfg_change(
+        split_cfg_manager: &mut SplitConfigManager,
+        cfg_name: &str,
+        cfg_value: ConfigValue,
+    ) {
+        let mut config_change = ConfigChange::new();
+        config_change.insert(String::from(cfg_name), cfg_value);
+        split_cfg_manager.dispatch(config_change).unwrap();
+    }
+
+    fn build_key_ranges(start_key: &[u8], end_key: &[u8], num: usize) -> Vec<KeyRange> {
+        let mut key_ranges = vec![];
+        for _ in 0..num {
+            key_ranges.push(build_key_range(start_key, end_key, false));
+        }
+        key_ranges
+    }
+
+    fn check_sample_length(key_ranges: Vec<Vec<KeyRange>>) {
+        for sample_num in 0..=DEFAULT_SAMPLE_NUM {
+            for _ in 0..100 {
+                let sampled_key_ranges = sample(sample_num, key_ranges.clone(), |x| x);
+                let all_key_ranges_num = *prefix_sum(key_ranges.iter(), Vec::len).last().unwrap();
+                assert_eq!(
+                    sampled_key_ranges.len(),
+                    std::cmp::min(sample_num, all_key_ranges_num)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_prefix_sum() {
+        let v = [1, 2, 3, 4, 5, 6, 7, 8, 9];
+        let expect = [1, 3, 6, 10, 15, 21, 28, 36, 45];
+        let pre = prefix_sum(v.iter(), |x| *x);
+        for i in 0..v.len() {
+            assert_eq!(expect[i], pre[i]);
+        }
+    }
+
+    #[test]
+    fn test_sample() {
+        let sc = SampleCase { key: vec![b'c'] };
+
+        // limit scan
+        sc.sample_key(b"a", b"b", Position::Left);
+        sc.sample_key(b"a", b"c", Position::Left);
+        sc.sample_key(b"a", b"d", Position::Contained);
+        sc.sample_key(b"c", b"d", Position::Right);
+        sc.sample_key(b"d", b"e", Position::Right);
+
+        // point get
+        sc.sample_key(b"a", b"a", Position::Left);
+        sc.sample_key(b"c", b"c", Position::Right);
+        sc.sample_key(b"d", b"d", Position::Right);
+
+        // unlimited scan
+        sc.sample_key(b"", b"", Position::Contained);
+        sc.sample_key(b"a", b"", Position::Contained);
+        sc.sample_key(b"c", b"", Position::Right);
+        sc.sample_key(b"d", b"", Position::Right);
+        sc.sample_key(b"", b"a", Position::Left);
+        sc.sample_key(b"", b"c", Position::Left);
+        sc.sample_key(b"", b"d", Position::Contained);
+    }
+
+    #[test]
+    fn test_recorder() {
+        let mut config = SplitConfig::default();
+        config.detect_times = 10;
+        config.sample_threshold = 20;
+
+        let mut recorder = Recorder::new(config.detect_times);
+        for _ in 0..config.detect_times {
+            assert!(!recorder.is_ready());
+            recorder.record(vec![
+                build_key_range(b"a", b"b", false),
+                build_key_range(b"b", b"c", false),
+            ]);
+        }
+        assert!(recorder.is_ready());
+        let key = recorder.collect(&config);
+        assert_eq!(key.as_encoded(), b"b" as &[u8]);
+    }
+
+    #[test]
+    fn test_hub() {
+        // raw key mode
+        let raw_key_ranges = vec![
+            build_key_range(b"a", b"b", false),
+            build_key_range(b"b", b"c", false),
+        ];
+        check_split_key(
+            b"raw key",
+            vec![gen_read_stats(1, raw_key_ranges.clone())],
+            vec![b"b"],
+        );
+
+        // encoded key mode
+        let key_a = Key::from_raw(b"0080").append_ts(2.into());
+        let key_b = Key::from_raw(b"0160").append_ts(2.into());
+        let key_c = Key::from_raw(b"0240").append_ts(2.into());
+        let encoded_key_ranges = vec![
+            build_key_range(key_a.as_encoded(), key_b.as_encoded(), false),
+            build_key_range(key_b.as_encoded(), key_c.as_encoded(), false),
+        ];
+        check_split_key(
+            b"encoded key",
+            vec![gen_read_stats(1, encoded_key_ranges.clone())],
+            vec![key_b.as_encoded()],
+        );
+
+        // mix mode
+        check_split_key(
+            b"mix key",
+            vec![
+                gen_read_stats(1, raw_key_ranges),
+                gen_read_stats(2, encoded_key_ranges),
+            ],
+            vec![b"b", key_b.as_encoded()],
+        );
+
+        // test distribution with contained key
+        for _ in 0..100 {
+            let key_ranges = vec![
+                build_key_range(b"a", b"k", false),
+                build_key_range(b"b", b"j", false),
+                build_key_range(b"c", b"i", false),
+                build_key_range(b"d", b"h", false),
+                build_key_range(b"e", b"g", false),
+                build_key_range(b"f", b"f", false),
+            ];
+            check_split_key(
+                b"isosceles triangle",
+                vec![gen_read_stats(1, key_ranges)],
+                vec![],
+            );
+
+            let key_ranges = vec![
+                build_key_range(b"a", b"f", false),
+                build_key_range(b"b", b"g", false),
+                build_key_range(b"c", b"h", false),
+                build_key_range(b"d", b"i", false),
+                build_key_range(b"e", b"j", false),
+                build_key_range(b"f", b"k", false),
+            ];
+            check_split_key(
+                b"parallelogram",
+                vec![gen_read_stats(1, key_ranges)],
+                vec![],
+            );
+
+            let key_ranges = vec![
+                build_key_range(b"a", b"l", false),
+                build_key_range(b"a", b"m", false),
+            ];
+            check_split_key(
+                b"right-angle trapezoid",
+                vec![gen_read_stats(1, key_ranges)],
+                vec![],
+            );
+
+            let key_ranges = vec![
+                build_key_range(b"a", b"l", false),
+                build_key_range(b"b", b"l", false),
+            ];
+            check_split_key(
+                b"right-angle trapezoid",
+                vec![gen_read_stats(1, key_ranges)],
+                vec![],
+            );
+        }
+
+        // test high CPU usage (requires failpoints feature)
+        #[cfg(feature = "failpoints")]
+        {
+            fail::cfg("mock_grpc_poll_is_not_busy", "return(0)").unwrap();
+            fail::cfg("mock_unified_read_pool_is_busy", "return(0)").unwrap();
+            fail::cfg("mock_region_is_busy", "return(0)").unwrap();
+            for _ in 0..100 {
+                let key_ranges = vec![
+                    build_key_range(b"a", b"l", false),
+                    build_key_range(b"a", b"m", false),
+                ];
+                check_split_key_range(
+                    b"right-angle trapezoid with high CPU usage",
+                    vec![gen_read_stats(1, key_ranges.clone())],
+                    vec![gen_cpu_stats(1, key_ranges.clone(), vec![100, 200])],
+                    b"a",
+                    b"m",
+                );
+                check_split_key_range(
+                    b"right-angle trapezoid with high CPU usage",
+                    vec![gen_read_stats(1, key_ranges.clone())],
+                    vec![gen_cpu_stats(1, key_ranges, vec![200, 100])],
+                    b"a",
+                    b"l",
+                );
+
+                let key_ranges = vec![
+                    build_key_range(b"a", b"l", false),
+                    build_key_range(b"b", b"l", false),
+                ];
+                check_split_key_range(
+                    b"right-angle trapezoid with high CPU usage",
+                    vec![gen_read_stats(1, key_ranges.clone())],
+                    vec![gen_cpu_stats(1, key_ranges.clone(), vec![100, 200])],
+                    b"b",
+                    b"l",
+                );
+                check_split_key_range(
+                    b"right-angle trapezoid with high CPU usage",
+                    vec![gen_read_stats(1, key_ranges.clone())],
+                    vec![gen_cpu_stats(1, key_ranges, vec![200, 100])],
+                    b"a",
+                    b"l",
+                );
+            }
+            fail::remove("mock_grpc_poll_is_not_busy");
+            fail::remove("mock_unified_read_pool_is_busy");
+            fail::remove("mock_region_is_busy");
+        }
+    }
+
+    #[test]
+    fn test_sample_key_num() {
+        let mut hub = AutoSplitController::default();
+        hub.cfg.qps_threshold = 2000;
+        hub.cfg.sample_num = 2000;
+        hub.cfg.sample_threshold = 0;
+
+        for _ in 0..100 {
+            let mut qps_stats_vec = vec![];
+
+            let mut qps_stats = ReadStats::with_sample_num(hub.cfg.sample_num);
+            qps_stats.add_query_num(
+                1,
+                &Peer::default(),
+                build_key_range(b"a", b"b", false),
+                QueryKind::Get,
+            );
+            qps_stats_vec.push(qps_stats);
+
+            let mut qps_stats = ReadStats::with_sample_num(hub.cfg.sample_num);
+            for _ in 0..2000 {
+                qps_stats.add_query_num(
+                    1,
+                    &Peer::default(),
+                    build_key_range(b"b", b"c", false),
+                    QueryKind::Get,
+                );
+            }
+            qps_stats_vec.push(qps_stats);
+
+            let (mut ctx, read_stats_receiver, cpu_stats_receiver) =
+                new_auto_split_controller_ctx(qps_stats_vec.clone(), vec![]);
+            hub.flush(
+                &mut ctx,
+                &read_stats_receiver,
+                &cpu_stats_receiver,
+                &mut ThreadInfoStatistics::default(),
+                &SplitValidator::new(),
+            );
+        }
+
+        // Test the empty key ranges.
+        let mut qps_stats_vec = vec![];
+        let mut qps_stats = ReadStats::with_sample_num(hub.cfg.sample_num);
+        qps_stats.add_query_num(1, &Peer::default(), KeyRange::default(), QueryKind::Get);
+        qps_stats_vec.push(qps_stats);
+        let mut qps_stats = ReadStats::with_sample_num(hub.cfg.sample_num);
+        for _ in 0..2000 {
+            qps_stats.add_query_num(1, &Peer::default(), KeyRange::default(), QueryKind::Get);
+        }
+        qps_stats_vec.push(qps_stats);
+
+        let (mut ctx, read_stats_receiver, cpu_stats_receiver) =
+            new_auto_split_controller_ctx(qps_stats_vec, vec![]);
+        hub.flush(
+            &mut ctx,
+            &read_stats_receiver,
+            &cpu_stats_receiver,
+            &mut ThreadInfoStatistics::default(),
+            &SplitValidator::new(),
+        );
+    }
+
+    #[test]
+    fn test_sample_length() {
+        // Test the sample_num = key range number.
+        let mut key_ranges = vec![];
+        for _ in 0..DEFAULT_SAMPLE_NUM {
+            key_ranges.push(vec![build_key_range(b"a", b"b", false)]);
+        }
+        check_sample_length(key_ranges);
+
+        // Test the sample_num < key range number.
+        let mut key_ranges = vec![];
+        for _ in 0..DEFAULT_SAMPLE_NUM + 1 {
+            key_ranges.push(vec![build_key_range(b"a", b"b", false)]);
+        }
+        check_sample_length(key_ranges);
+
+        let mut key_ranges = vec![];
+        let num = 100;
+        for _ in 0..num {
+            let mut ranges = vec![];
+            for _ in 0..num {
+                ranges.push(build_key_range(b"a", b"b", false));
+            }
+            key_ranges.push(ranges);
+        }
+        check_sample_length(key_ranges);
+
+        // Test the sample_num > key range number.
+        check_sample_length(vec![vec![build_key_range(b"a", b"b", false)]]);
+
+        let mut key_ranges = vec![];
+        for _ in 0..DEFAULT_SAMPLE_NUM - 1 {
+            key_ranges.push(vec![build_key_range(b"a", b"b", false)]);
+        }
+        check_sample_length(key_ranges);
+
+        // Test the empty key range gap.
+        // See https://github.com/tikv/tikv/issues/12185 for more details.
+        let test_cases = vec![
+            // Case 1: small gap.
+            vec![
+                vec![],
+                vec![build_key_range(b"a", b"b", false)],
+                vec![build_key_range(b"a", b"b", false)],
+                vec![build_key_range(b"a", b"b", false)],
+            ],
+            vec![
+                vec![build_key_range(b"a", b"b", false)],
+                vec![],
+                vec![build_key_range(b"a", b"b", false)],
+                vec![build_key_range(b"a", b"b", false)],
+            ],
+            vec![
+                vec![build_key_range(b"a", b"b", false)],
+                vec![build_key_range(b"a", b"b", false)],
+                vec![],
+                vec![build_key_range(b"a", b"b", false)],
+            ],
+            vec![
+                vec![build_key_range(b"a", b"b", false)],
+                vec![build_key_range(b"a", b"b", false)],
+                vec![build_key_range(b"a", b"b", false)],
+                vec![],
+            ],
+            // Case 2: big gap.
+            vec![
+                vec![],
+                vec![
+                    build_key_range(b"e", b"f", false),
+                    build_key_range(b"g", b"h", false),
+                    build_key_range(b"i", b"j", false),
+                ],
+                vec![build_key_range(b"a", b"b", false)],
+                vec![build_key_range(b"c", b"d", false)],
+            ],
+            vec![
+                vec![
+                    build_key_range(b"e", b"f", false),
+                    build_key_range(b"g", b"h", false),
+                    build_key_range(b"i", b"j", false),
+                ],
+                vec![],
+                vec![build_key_range(b"a", b"b", false)],
+                vec![build_key_range(b"c", b"d", false)],
+            ],
+            vec![
+                vec![build_key_range(b"a", b"b", false)],
+                vec![],
+                vec![
+                    build_key_range(b"e", b"f", false),
+                    build_key_range(b"g", b"h", false),
+                    build_key_range(b"i", b"j", false),
+                ],
+                vec![build_key_range(b"c", b"d", false)],
+            ],
+            vec![
+                vec![build_key_range(b"a", b"b", false)],
+                vec![
+                    build_key_range(b"e", b"f", false),
+                    build_key_range(b"g", b"h", false),
+                    build_key_range(b"i", b"j", false),
+                ],
+                vec![],
+                vec![build_key_range(b"c", b"d", false)],
+            ],
+            vec![
+                vec![build_key_range(b"c", b"d", false)],
+                vec![build_key_range(b"a", b"b", false)],
+                vec![],
+                vec![
+                    build_key_range(b"e", b"f", false),
+                    build_key_range(b"g", b"h", false),
+                    build_key_range(b"i", b"j", false),
+                ],
+            ],
+            vec![
+                vec![build_key_range(b"c", b"d", false)],
+                vec![build_key_range(b"a", b"b", false)],
+                vec![
+                    build_key_range(b"e", b"f", false),
+                    build_key_range(b"g", b"h", false),
+                    build_key_range(b"i", b"j", false),
+                ],
+                vec![],
+            ],
+            // Case 3: multiple gaps.
+            vec![
+                vec![],
+                vec![
+                    build_key_range(b"e", b"f", false),
+                    build_key_range(b"g", b"h", false),
+                ],
+                vec![],
+                vec![
+                    build_key_range(b"e", b"f", false),
+                    build_key_range(b"i", b"j", false),
+                ],
+                vec![],
+                vec![
+                    build_key_range(b"g", b"h", false),
+                    build_key_range(b"i", b"j", false),
+                ],
+                vec![],
+            ],
+            vec![
+                vec![
+                    build_key_range(b"e", b"f", false),
+                    build_key_range(b"g", b"h", false),
+                ],
+                vec![],
+                vec![
+                    build_key_range(b"e", b"f", false),
+                    build_key_range(b"g", b"h", false),
+                    build_key_range(b"i", b"j", false),
+                ],
+                vec![],
+                vec![
+                    build_key_range(b"e", b"f", false),
+                    build_key_range(b"g", b"h", false),
+                ],
+            ],
+            // Case 4: all empty.
+            vec![vec![], vec![], vec![], vec![]],
+            // Case 5: multiple one-length gaps.
+            vec![
+                vec![
+                    build_key_range(b"e", b"f", false),
+                    build_key_range(b"g", b"h", false),
+                    build_key_range(b"e", b"f", false),
+                    build_key_range(b"g", b"h", false),
+                    build_key_range(b"e", b"f", false),
+                ],
+                vec![build_key_range(b"e", b"f", false)],
+                vec![],
+                vec![build_key_range(b"e", b"f", false)],
+                vec![],
+            ],
+        ];
+        for test_case in test_cases.iter() {
+            check_sample_length(test_case.clone());
+        }
+    }
+
+    #[test]
+    fn test_sample_length_randomly() {
+        let mut rng = rand::thread_rng();
+        let mut test_case = vec![vec![]; DEFAULT_SAMPLE_NUM / 2];
+        for _ in 0..100 {
+            for key_ranges in test_case.iter_mut() {
+                key_ranges.clear();
+                if rng.gen_range(0..=1) == 0 {
+                    continue;
+                }
+                for _ in 0..rng.gen_range(1..=5usize) {
+                    key_ranges.push(build_key_range(b"a", b"b", false));
+                }
+            }
+            check_sample_length(test_case.clone());
+        }
+    }
+
+    #[test]
+    fn test_samples_from_key_ranges() {
+        let key_ranges = vec![];
+        assert_eq!(Samples::from(key_ranges).0.len(), 0);
+
+        let key_ranges = vec![build_key_range(b"a", b"b", false)];
+        assert_eq!(Samples::from(key_ranges).0.len(), 2);
+
+        let key_ranges = vec![
+            build_key_range(b"a", b"a", false),
+            build_key_range(b"b", b"c", false),
+        ];
+        assert_eq!(Samples::from(key_ranges).0.len(), 3);
+    }
+
+    #[test]
+    fn test_add_query() {
+        let region_id = 1;
+        let mut r = ReadStats::default();
+        let key_ranges = build_key_ranges(b"a", b"a", r.sample_num);
+        r.add_query_num_batch(region_id, &Peer::default(), key_ranges, QueryKind::Get);
+        let key_ranges = build_key_ranges(b"b", b"b", r.sample_num * 1000);
+        r.add_query_num_batch(region_id, &Peer::default(), key_ranges, QueryKind::Get);
+        let samples = &r.region_infos.get(&region_id).unwrap().key_ranges;
+        let num = samples
+            .iter()
+            .filter(|key_range| key_range.start_key == b"b")
+            .count();
+        assert!(num >= r.sample_num - 1);
+    }
+
+    #[test]
+    fn test_refresh_and_check_cfg() {
+        let split_config = SplitConfig::default();
+        let mut split_cfg_manager =
+            SplitConfigManager::new(Arc::new(VersionTrack::new(split_config)));
+        let mut auto_split_controller =
+            AutoSplitController::new(split_cfg_manager.clone(), 0, 0, None);
+        assert_eq!(
+            auto_split_controller.refresh_and_check_cfg(),
+            SplitConfigChange::Noop,
+        );
+        // Default region_cpu_overload_threshold_ratio is 0.25 (non-zero).
+        assert!(
+            auto_split_controller
+                .cfg
+                .region_cpu_overload_threshold_ratio
+                > 0.0
+        );
+        // Set to zero: should trigger UpdateRegionCpuCollector(false).
+        dispatch_split_cfg_change(
+            &mut split_cfg_manager,
+            "region_cpu_overload_threshold_ratio",
+            ConfigValue::F64(0.0),
+        );
+        assert_eq!(
+            auto_split_controller.refresh_and_check_cfg(),
+            SplitConfigChange::UpdateRegionCpuCollector(false),
+        );
+        assert_eq!(
+            auto_split_controller
+                .cfg
+                .region_cpu_overload_threshold_ratio,
+            0.0,
+        );
+        assert_eq!(
+            auto_split_controller.refresh_and_check_cfg(),
+            SplitConfigChange::Noop,
+        );
+        // Set to non-zero: should trigger UpdateRegionCpuCollector(true).
+        dispatch_split_cfg_change(
+            &mut split_cfg_manager,
+            "region_cpu_overload_threshold_ratio",
+            ConfigValue::F64(0.1),
+        );
+        assert_eq!(
+            auto_split_controller.refresh_and_check_cfg(),
+            SplitConfigChange::UpdateRegionCpuCollector(true),
+        );
+        assert_eq!(
+            auto_split_controller
+                .cfg
+                .region_cpu_overload_threshold_ratio,
+            0.1,
+        );
+        assert_eq!(
+            auto_split_controller.refresh_and_check_cfg(),
+            SplitConfigChange::Noop,
+        );
+    }
+
+    #[test]
+    fn test_collect_cpu_stats() {
+        let mut auto_split_controller = AutoSplitController::default();
+
+        let (mut ctx, _, cpu_stats_receiver) = new_auto_split_controller_ctx(vec![], vec![]);
+        let region_cpu_map = auto_split_controller.collect_cpu_stats(&mut ctx, &cpu_stats_receiver);
+        assert!(region_cpu_map.is_empty());
+
+        let ab_key_range_tag = Arc::new(TagInfos {
+            store_id: 0,
+            region_id: 1,
+            peer_id: 0,
+            key_ranges: vec![(b"a".to_vec(), b"b".to_vec())],
+            extra_attachment: Arc::new(vec![]),
+        });
+        let cd_key_range_tag = Arc::new(TagInfos {
+            store_id: 0,
+            region_id: 1,
+            peer_id: 0,
+            key_ranges: vec![(b"c".to_vec(), b"d".to_vec())],
+            extra_attachment: Arc::new(vec![]),
+        });
+        let multiple_key_ranges_tag = Arc::new(TagInfos {
+            store_id: 0,
+            region_id: 1,
+            peer_id: 0,
+            key_ranges: vec![
+                (b"a".to_vec(), b"b".to_vec()),
+                (b"c".to_vec(), b"d".to_vec()),
+            ],
+            extra_attachment: Arc::new(vec![]),
+        });
+        let empty_key_range_tag = Arc::new(TagInfos {
+            store_id: 0,
+            region_id: 1,
+            peer_id: 0,
+            key_ranges: vec![],
+            extra_attachment: Arc::new(vec![]),
+        });
+
+        // (ab_cpu, cd_cpu, multi_cpu, empty_cpu, expected_hottest_key_range)
+        let test_cases: Vec<(u32, u32, u32, u32, Option<KeyRange>)> = vec![
+            (300, 150, 50, 50, Some(build_key_range(b"a", b"b", false))),
+            (150, 300, 50, 50, Some(build_key_range(b"c", b"d", false))),
+            (150, 50, 300, 50, Some(build_key_range(b"a", b"b", false))),
+            (50, 150, 300, 50, Some(build_key_range(b"c", b"d", false))),
+            (150, 50, 50, 300, Some(build_key_range(b"a", b"b", false))),
+            (100, 0, 0, 0, Some(build_key_range(b"a", b"b", false))),
+            (50, 0, 0, 50, Some(build_key_range(b"a", b"b", false))),
+            (50, 0, 0, 100, Some(build_key_range(b"a", b"b", false))),
+            (50, 0, 50, 0, Some(build_key_range(b"a", b"b", false))),
+            (0, 50, 50, 0, Some(build_key_range(b"c", b"d", false))),
+            (0, 0, 0, 100, None),
+            (0, 0, 0, 0, None),
+        ];
+        for (i, test_case) in test_cases.iter().enumerate() {
+            let mut raw_records = RawRecords::default();
+            raw_records.duration = Duration::from_millis(100);
+            raw_records.records.insert(
+                ab_key_range_tag.clone(),
+                RawRecord {
+                    cpu_time: test_case.0,
+                    ..Default::default()
+                },
+            );
+            raw_records.records.insert(
+                cd_key_range_tag.clone(),
+                RawRecord {
+                    cpu_time: test_case.1,
+                    ..Default::default()
+                },
+            );
+            raw_records.records.insert(
+                multiple_key_ranges_tag.clone(),
+                RawRecord {
+                    cpu_time: test_case.2,
+                    ..Default::default()
+                },
+            );
+            raw_records.records.insert(
+                empty_key_range_tag.clone(),
+                RawRecord {
+                    cpu_time: test_case.3,
+                    ..Default::default()
+                },
+            );
+
+            let (mut ctx, _, cpu_stats_receiver) =
+                new_auto_split_controller_ctx(vec![], vec![Arc::new(raw_records)]);
+            let region_cpu_map =
+                auto_split_controller.collect_cpu_stats(&mut ctx, &cpu_stats_receiver);
+            assert_eq!(
+                region_cpu_map.len(),
+                1,
+                "test_collect_cpu_stats case: {}",
+                i
+            );
+            assert_eq!(
+                region_cpu_map.get(&RegionId(1)).unwrap().0,
+                CpuUsage((test_case.0 + test_case.1 + test_case.2 + test_case.3) as f64 / 100.0),
+                "test_collect_cpu_stats case: {}",
+                i
+            );
+            assert_eq!(
+                region_cpu_map.get(&RegionId(1)).unwrap().1,
+                test_case.4,
+                "test_collect_cpu_stats case: {}",
+                i
+            );
+        }
+    }
+
+    #[test]
+    fn test_avg_grpc_thread_cpu_usage_calculation() {
+        let mut auto_split_controller = AutoSplitController::default();
+        let detect_times = auto_split_controller.cfg.detect_times as f64;
+        for grpc_thread_usage in 1..=5 {
+            auto_split_controller.update_grpc_thread_usage(ThreadUsage(grpc_thread_usage as f64));
+        }
+        assert_eq!(
+            auto_split_controller.get_avg_grpc_thread_usage(),
+            ThreadUsage([1.0, 2.0, 3.0, 4.0, 5.0].iter().sum::<f64>() / 5.0),
+        );
+        for grpc_thread_usage in 6..=10 {
+            auto_split_controller.update_grpc_thread_usage(ThreadUsage(grpc_thread_usage as f64));
+        }
+        assert_eq!(
+            auto_split_controller.get_avg_grpc_thread_usage(),
+            ThreadUsage(
+                [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0]
+                    .iter()
+                    .sum::<f64>()
+                    / detect_times
+            ),
+        );
+        for grpc_thread_usage in 11..=15 {
+            auto_split_controller.update_grpc_thread_usage(ThreadUsage(grpc_thread_usage as f64));
+        }
+        assert_eq!(
+            auto_split_controller.get_avg_grpc_thread_usage(),
+            ThreadUsage(
+                [6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0]
+                    .iter()
+                    .sum::<f64>()
+                    / detect_times
+            ),
+        );
+        for grpc_thread_usage in 1..=10 {
+            auto_split_controller.update_grpc_thread_usage(ThreadUsage(grpc_thread_usage as f64));
+        }
+        assert_eq!(
+            auto_split_controller.get_avg_grpc_thread_usage(),
+            ThreadUsage(
+                [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0]
+                    .iter()
+                    .sum::<f64>()
+                    / detect_times
+            ),
+        );
+        // Change the `detect_times` to a smaller value.
+        auto_split_controller.cfg.detect_times = 5;
+        let detect_times = auto_split_controller.cfg.detect_times as f64;
+        auto_split_controller.update_grpc_thread_usage(ThreadUsage(11.0));
+        assert_eq!(
+            auto_split_controller.get_avg_grpc_thread_usage(),
+            ThreadUsage([7.0, 8.0, 9.0, 10.0, 11.0].iter().sum::<f64>() / detect_times),
+        );
+        // Change the `detect_times` to a bigger value.
+        auto_split_controller.cfg.detect_times = 6;
+        let detect_times = auto_split_controller.cfg.detect_times as f64;
+        auto_split_controller.update_grpc_thread_usage(ThreadUsage(12.0));
+        assert_eq!(
+            auto_split_controller.get_avg_grpc_thread_usage(),
+            ThreadUsage([7.0, 8.0, 9.0, 10.0, 11.0, 12.0].iter().sum::<f64>() / detect_times),
+        );
+        auto_split_controller.update_grpc_thread_usage(ThreadUsage(13.0));
+        assert_eq!(
+            auto_split_controller.get_avg_grpc_thread_usage(),
+            ThreadUsage([8.0, 9.0, 10.0, 11.0, 12.0, 13.0].iter().sum::<f64>() / detect_times),
+        );
+    }
+
+    #[test]
+    fn test_auto_split_controller_ctx_batch_recv() {
+        let batch_limit = 3;
+        let mut ctx = AutoSplitControllerContext::new(batch_limit);
+        for len in [0, 2, 3, 5, 6] {
+            let (read_stats_sender, read_stats_receiver) = mpsc::sync_channel(len.max(1));
+            let (cpu_stats_sender, cpu_stats_receiver) = mpsc::sync_channel(len.max(1));
+
+            let read_stats = ReadStats::default();
+            let cpu_stats = Arc::new(RawRecords::default());
+            for _ in 0..len {
+                read_stats_sender.try_send(read_stats.clone()).unwrap();
+                cpu_stats_sender.try_send(cpu_stats.clone()).unwrap();
+            }
+            loop {
+                let batch = ctx.batch_recv_read_stats(&read_stats_receiver);
+                if batch.is_empty() {
+                    break;
+                }
+                assert!(
+                    batch.len() == batch_limit || (len > 0 && batch.len() == len % batch_limit),
+                    "{:?}",
+                    (len, batch.len())
+                );
+            }
+            assert_eq!(
+                read_stats_receiver.try_recv().unwrap_err(),
+                TryRecvError::Empty
+            );
+
+            loop {
+                let (batch, cache) = ctx.batch_recv_cpu_stats(&cpu_stats_receiver);
+                if batch.is_empty() {
+                    break;
+                }
+                assert!(
+                    batch.len() == batch_limit || (len > 0 && batch.len() == len % batch_limit),
+                    "{:?}",
+                    (len, batch.len())
+                );
+                assert!(cache.region_cpu_map.is_empty());
+                assert!(cache.hottest_key_range_cpu_time_map.is_empty());
+                // The cache should be cleared at the start of each batch_recv_cpu_stats call.
+                cache
+                    .region_cpu_map
+                    .insert(RegionId(1), (CpuUsage(0.0), None));
+                cache
+                    .hottest_key_range_cpu_time_map
+                    .insert(RegionId(1), CpuTime(1));
+            }
+            assert_eq!(
+                read_stats_receiver.try_recv().unwrap_err(),
+                TryRecvError::Empty
+            );
+        }
+    }
+
+    #[test]
+    fn test_auto_split_controller_empty_region_cpu_map() {
+        let mut ctx = AutoSplitControllerContext::new(1);
+        ctx.cpu_stats_cache
+            .region_cpu_map
+            .insert(RegionId(1), (CpuUsage(0.0), None));
+        assert!(ctx.empty_region_cpu_map().is_empty());
+    }
+
+    #[test]
+    fn test_auto_split_controller_empty_gc() {
+        let mut ctx = AutoSplitControllerContext::new(1);
+        ctx.cpu_stats_cache
+            .region_cpu_map
+            .insert(RegionId(1), (CpuUsage(0.0), None));
+        ctx.cpu_stats_cache
+            .hottest_key_range_cpu_time_map
+            .insert(RegionId(1), CpuTime(1));
+        ctx.cpu_stats_vec.push(Arc::new(RawRecords::default()));
+        ctx.read_stats_vec.push(ReadStats::default());
+
+        ctx.last_gc_time = Instant::now_coarse();
+        ctx.maybe_gc();
+
+        assert!(!ctx.cpu_stats_cache.region_cpu_map.is_empty());
+        assert!(
+            !ctx.cpu_stats_cache
+                .hottest_key_range_cpu_time_map
+                .is_empty()
+        );
+        assert!(!ctx.cpu_stats_vec.is_empty());
+        assert!(!ctx.read_stats_vec.is_empty());
+
+        ctx.last_gc_time = Instant::now_coarse() - 2 * ctx.gc_duration;
+        ctx.maybe_gc();
+
+        assert!(ctx.cpu_stats_cache.region_cpu_map.is_empty());
+        assert!(
+            ctx.cpu_stats_cache
+                .hottest_key_range_cpu_time_map
+                .is_empty()
+        );
+        assert!(ctx.cpu_stats_vec.is_empty());
+        assert!(ctx.read_stats_vec.is_empty());
     }
 }

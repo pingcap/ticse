@@ -2816,15 +2816,10 @@ def RaftAdmin() -> RowPanel:
     )
     layout.row(
         [
-            graph_panel(
+            heatmap_panel(
                 title="Half Split Range Scans",
-                targets=[
-                    target(
-                        expr=expr_sum(
-                            "kv_engine_half_split_range_scans",
-                        ),
-                    ),
-                ],
+                description="Number of keys scanned when searching for a half-split key within a hot key range",
+                metric="kv_engine_half_split_range_scans_bucket",
             ),
         ]
     )
