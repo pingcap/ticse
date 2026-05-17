@@ -64,6 +64,7 @@ const DB9_CODEC_VERSION: u32 = 1;
 // keeps direct unit-test evaluator calls protected.
 const DEFAULT_MAX_STRING_OUTPUT_BYTES: usize = 32 * 1024 * 1024;
 const DEFAULT_MAX_STORED_ROW_DECODE_BYTES: u64 = DEFAULT_MAX_STRING_OUTPUT_BYTES as u64;
+const MAX_STORED_ROW_DECODE_BYTES_CAP: u64 = 64 * 1024 * 1024;
 const DATE_NEG_INFINITY_DAYS: i32 = i32::MIN;
 const DATE_POS_INFINITY_DAYS: i32 = i32::MAX;
 const DB9_DATA_PREFIX: &[u8] = b"d_";
@@ -1361,12 +1362,17 @@ fn db9_column_ref_type<'a>(
     table: &'a Db9TableInfo,
     column_ref: &Db9ColumnRefExpr,
 ) -> Option<&'a Db9Type> {
-    find_column_index(table, column_ref.get_column_name())
-        .or_else(|| {
-            let column_index = column_ref.get_column_index() as usize;
-            table.get_columns().get(column_index).map(|_| column_index)
-        })
-        .map(|index| table.get_columns()[index].get_data_type())
+    let column_name = column_ref.get_column_name();
+    if !column_name.is_empty() {
+        find_column_index(table, column_name)
+            .map(|index| table.get_columns()[index].get_data_type())
+    } else {
+        let column_index = column_ref.get_column_index() as usize;
+        table
+            .get_columns()
+            .get(column_index)
+            .map(|column| column.get_data_type())
+    }
 }
 
 fn validate_db9_column_ref_request_surface(
@@ -1375,6 +1381,42 @@ fn validate_db9_column_ref_request_surface(
     table: &Db9TableInfo,
 ) -> Result<()> {
     validate_db9_output_type(expr.get_return_type())?;
+    let column_name = column_ref.get_column_name();
+    if !column_name.is_empty() {
+        let Some(index_by_name) = find_column_index(table, column_name) else {
+            return Err(Error::Other(format!(
+                "DB9 column reference '{}' at index {} does not exist in table metadata",
+                column_name,
+                column_ref.get_column_index()
+            )));
+        };
+        let declared_index = column_ref.get_column_index() as usize;
+        let column_at_index = table.get_columns().get(declared_index).ok_or_else(|| {
+            Error::Other(format!(
+                "DB9 column reference '{}' at index {} does not exist in table metadata",
+                column_name,
+                column_ref.get_column_index()
+            ))
+        })?;
+        if column_at_index.get_name() != column_name {
+            return Err(Error::Other(format!(
+                "DB9 column reference '{}' at index {} does not match table column '{}'",
+                column_name,
+                column_ref.get_column_index(),
+                column_at_index.get_name(),
+            )));
+        }
+        let column_type = table.get_columns()[index_by_name].get_data_type();
+        if db9_type_compatible(expr.get_return_type(), column_type) {
+            return Ok(());
+        }
+        return Err(Error::Other(format!(
+            "DB9 column reference '{}' declared return type {:?} does not match table column type {:?}",
+            column_name,
+            expr.get_return_type().get_kind(),
+            column_type.get_kind()
+        )));
+    }
     let Some(column_type) = db9_column_ref_type(table, column_ref) else {
         return Err(Error::Other(format!(
             "DB9 column reference '{}' at index {} does not exist in table metadata",
@@ -1687,7 +1729,10 @@ where
     }
 
     fn max_stored_row_decode_bytes(&self) -> u64 {
-        self.max_resp_size.max(DEFAULT_MAX_STORED_ROW_DECODE_BYTES)
+        self.max_resp_size.clamp(
+            DEFAULT_MAX_STORED_ROW_DECODE_BYTES,
+            MAX_STORED_ROW_DECODE_BYTES_CAP,
+        )
     }
 
     fn scanner(&mut self) -> Result<&mut RangesScanner<TikvStorage<CloudStore<S>>, ApiV1>> {
