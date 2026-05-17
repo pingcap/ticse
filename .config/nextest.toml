@@ -19,13 +19,6 @@ test-group = 'unsafe-recover-clear'
 filter = 'test(transaction::ia) | test(ia_file::test_read) | test(test_native_br::test_backup_pessimistic_lock)'
 retries = 3
 
-[[profile.ci.overrides]]
-# Rfstore async fetch tests are environment-sensitive and can fail spuriously
-# under parallel CI scheduling or noisy neighbors. Retrying helps keep the CI
-# signal focused on real regressions.
-filter = 'test(test_async_fetch::test_node_async_fetch) | test(test_async_fetch::test_rfstore_async_io_apply_without_leader_persist)'
-retries = 3
-
 [profile.random]
 retries = 0
 fail-fast = false
