@@ -463,6 +463,7 @@ fn db9_function_signature_supported_by_surface(
             args.len() == 1
                 && db9_primitive_numeric_type_supported(args[0].get_return_type())
                 && db9_primitive_numeric_type_supported(return_type)
+                && db9_type_compatible(args[0].get_return_type(), return_type)
         }
         "ceil" | "ceiling" | "floor" => {
             args.len() == 1
@@ -3268,6 +3269,11 @@ fn request_surface_rejects_malformed_supported_function_signatures() {
             "__db9_in_list",
             Db9TypeKind::Db9TypeKindBoolean,
             vec![test_db9_column_expr(0, Db9TypeKind::Db9TypeKindInt64)],
+        )),
+        test_db9_projection_request(test_db9_func_expr(
+            "abs",
+            Db9TypeKind::Db9TypeKindFloat64,
+            vec![test_db9_column_expr(0, Db9TypeKind::Db9TypeKindInt32)],
         )),
         test_db9_projection_request(test_db9_func_expr(
             "sign",
