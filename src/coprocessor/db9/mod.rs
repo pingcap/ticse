@@ -7547,6 +7547,38 @@ fn schema_evolved_missing_columns_work_in_filters() {
 
 #[cfg(test)]
 #[test]
+fn selection_eval_uses_stable_request_output_limit() {
+    let table = test_db9_table(&[Db9TypeKind::Db9TypeKindText]);
+    let row = StoredRow {
+        values: vec![StoredValue::Text("abcdef".to_owned())],
+    };
+    let selection = test_db9_binary_expr(
+        Db9BinaryOp::Db9BinaryOpEq,
+        Db9TypeKind::Db9TypeKindBoolean,
+        test_db9_func_expr(
+            "left",
+            Db9TypeKind::Db9TypeKindText,
+            vec![
+                test_db9_column_expr(0, Db9TypeKind::Db9TypeKindText),
+                test_db9_int32_const_expr(5),
+            ],
+        ),
+        test_db9_text_const_expr("abcde"),
+    );
+
+    let err =
+        with_db9_string_output_byte_limit(4, || row_matches_selection(&selection, &table, &row))
+            .unwrap_err();
+    assert_eq!(err.to_string(), "requested length too large");
+
+    assert!(
+        row_matches_selection_with_output_limit(5, &selection, &table, &row)
+            .expect("selection should use the full request-scoped limit")
+    );
+}
+
+#[cfg(test)]
+#[test]
 fn column_refs_follow_logical_table_mapping_before_wire_ordinal() {
     let table = test_db9_named_table(&[
         ("id", Db9TypeKind::Db9TypeKindInt64),
@@ -8202,6 +8234,17 @@ fn row_matches_selection(
         Some(value) => Ok(value),
         None => Ok(false),
     }
+}
+
+fn row_matches_selection_with_output_limit(
+    max_string_output_bytes: u64,
+    selection: &Db9Expr,
+    table: &Db9TableInfo,
+    row: &StoredRow,
+) -> Result<bool> {
+    with_db9_string_output_byte_limit(max_string_output_bytes, || {
+        row_matches_selection(selection, table, row)
+    })
 }
 
 fn project_row(request: &Db9DagRequest, row: &StoredRow) -> Result<Db9Row> {
@@ -10327,9 +10370,12 @@ where
                 .saturating_sub(response_size_tracker.total_size(&out));
 
             if self.req.has_selection()
-                && !with_db9_string_output_byte_limit(remaining_output_budget, || {
-                    row_matches_selection(self.req.get_selection(), self.req.get_table(), &row)
-                })?
+                && !row_matches_selection_with_output_limit(
+                    self.max_resp_size,
+                    self.req.get_selection(),
+                    self.req.get_table(),
+                    &row,
+                )?
             {
                 apply_scan_limiter(self.scan_limiter.clone(), batch_bytes).await?;
                 continue;
