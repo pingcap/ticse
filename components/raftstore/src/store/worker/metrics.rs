@@ -115,8 +115,8 @@ lazy_static! {
     .unwrap();
     pub static ref SNAP_COUNTER: SnapCounter = auto_flush_from!(SNAP_COUNTER_VEC, SnapCounter);
     pub static ref HALF_SPLIT_KEY_RANGE_COUNTER_VEC: IntCounterVec = register_int_counter_vec!(
-        "rfstore_half_split_key_range_total",
-        "Total number of raftstore half-split-key-range checks.",
+        "tikv_raftstore_check_split_total",
+        "Total number of rfstore key range half-split scans.",
         &["type"]
     )
     .unwrap();
@@ -132,8 +132,8 @@ lazy_static! {
     pub static ref SNAP_HISTOGRAM: SnapHistogram =
         auto_flush_from!(SNAP_HISTOGRAM_VEC, SnapHistogram);
     pub static ref HALF_SPLIT_KEY_RANGE_HISTOGRAM: Histogram = register_histogram!(
-        "rfstore_half_split_key_range_duration_seconds",
-        "Bucketed histogram of raftstore half-split-key-range execution duration",
+        "tikv_raftstore_check_split_duration_seconds",
+        "Bucketed histogram of rfstore key range half-split execution duration",
         exponential_buckets(0.00001, 2.0, 26).unwrap()
     )
     .unwrap();
