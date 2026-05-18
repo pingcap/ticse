@@ -56,7 +56,7 @@ lazy_static! {
 
 pub fn get_half_split_scan_budget() -> usize {
     if let Some(ref config) = *SPLIT_CONFIG.lock() {
-        config.value().half_split_scan_budget
+        config.value().half_split_scan_budget.min(100000)
     } else {
         DEFAULT_HALF_SPLIT_SCAN_BUDGET
     }
@@ -137,6 +137,9 @@ impl SplitConfig {
             return Err(
                 ("sample_num should be less than qps_threshold for load-base-split.").into(),
             );
+        }
+        if self.half_split_scan_budget == 0 {
+            return Err(("half_split_scan_budget must be greater than 0.").into());
         }
         if self.grpc_thread_cpu_overload_threshold_ratio > 1.0
             || self.grpc_thread_cpu_overload_threshold_ratio < 0.0

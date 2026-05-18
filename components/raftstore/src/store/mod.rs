@@ -35,8 +35,8 @@ pub use self::{
     txn_ext::{LocksStatus, PeerPessimisticLocks, PessimisticLockPair, TxnExt},
     util::{RegionReadProgress, RegionReadProgressRegistry},
     worker::{
-        FlowStatistics, FlowStatsReporter, ReadStats, RegionInfo, SplitConfig, SplitConfigChange,
-        SplitConfigManager, WriteStats, get_half_split_scan_budget, metrics as worker_metrics,
-        metrics::TLS_LOCAL_READ_METRICS,
+        DEFAULT_HALF_SPLIT_SCAN_BUDGET, FlowStatistics, FlowStatsReporter, ReadStats, RegionInfo,
+        SplitConfig, SplitConfigChange, SplitConfigManager, WriteStats, get_half_split_scan_budget,
+        metrics as worker_metrics, metrics::TLS_LOCAL_READ_METRICS,
     },
 };
