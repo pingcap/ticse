@@ -3175,7 +3175,7 @@ mod tests {
         let copr = build_db9_test_endpoint(engine.clone());
 
         let mut dag = Db9DagRequest::default();
-        dag.set_codec_version(1);
+        dag.set_codec_version(crate::coprocessor::db9::DB9_CODEC_VERSION);
         dag.set_db_id(db_id);
         dag.mut_table().set_table_id(table_id);
         dag.mut_table()
@@ -3251,7 +3251,7 @@ mod tests {
         let copr = build_db9_test_endpoint(engine.clone());
 
         let mut dag = Db9DagRequest::default();
-        dag.set_codec_version(1);
+        dag.set_codec_version(crate::coprocessor::db9::DB9_CODEC_VERSION);
         dag.set_db_id(db_id);
         dag.mut_table().set_table_id(table_id);
         dag.mut_table()
@@ -3310,7 +3310,7 @@ mod tests {
         let copr = build_db9_test_endpoint(engine.clone());
 
         let mut dag = Db9DagRequest::default();
-        dag.set_codec_version(1);
+        dag.set_codec_version(crate::coprocessor::db9::DB9_CODEC_VERSION);
         dag.set_db_id(db_id);
         dag.mut_table().set_table_id(table_id);
         dag.mut_table()
@@ -3372,7 +3372,7 @@ mod tests {
         let copr = build_db9_test_endpoint(engine.clone());
 
         let mut dag = Db9DagRequest::default();
-        dag.set_codec_version(1);
+        dag.set_codec_version(crate::coprocessor::db9::DB9_CODEC_VERSION);
         dag.set_db_id(db_id);
         dag.mut_table().set_table_id(table_id);
         dag.mut_table()
@@ -3464,7 +3464,7 @@ mod tests {
         let copr = build_db9_test_endpoint(engine.clone());
 
         let mut dag = Db9DagRequest::default();
-        dag.set_codec_version(1);
+        dag.set_codec_version(crate::coprocessor::db9::DB9_CODEC_VERSION);
         dag.set_db_id(db_id);
         dag.mut_table().set_table_id(table_id);
         dag.mut_scan().set_kind(Db9ScanKind::Db9ScanKindTable);
@@ -3590,7 +3590,7 @@ mod tests {
 
         let copr = build_db9_test_endpoint(engine.clone());
         let mut dag = Db9DagRequest::default();
-        dag.set_codec_version(1);
+        dag.set_codec_version(crate::coprocessor::db9::DB9_CODEC_VERSION);
         dag.set_db_id(db_id);
         dag.mut_table().set_table_id(table_id);
         dag.mut_table()
@@ -3726,7 +3726,7 @@ mod tests {
 
         let copr = build_db9_test_endpoint(engine.clone());
         let mut dag = Db9DagRequest::default();
-        dag.set_codec_version(1);
+        dag.set_codec_version(crate::coprocessor::db9::DB9_CODEC_VERSION);
         dag.set_db_id(db_id);
         dag.mut_table().set_table_id(table_id);
         dag.mut_table()
@@ -3847,7 +3847,7 @@ mod tests {
         let (range_start, range_end) = db9_test_snapshot_range(&engine);
         let copr = build_db9_test_endpoint(engine.clone());
         let mut dag = Db9DagRequest::default();
-        dag.set_codec_version(1);
+        dag.set_codec_version(crate::coprocessor::db9::DB9_CODEC_VERSION);
         dag.set_db_id(db_id);
         dag.mut_table().set_table_id(table_id);
         dag.mut_table()
@@ -3900,7 +3900,7 @@ mod tests {
         let copr = build_db9_test_endpoint(engine.clone());
 
         let mut dag = Db9DagRequest::default();
-        dag.set_codec_version(1);
+        dag.set_codec_version(crate::coprocessor::db9::DB9_CODEC_VERSION);
         dag.set_db_id(db_id);
         dag.mut_table().set_table_id(table_id);
         dag.mut_table()
@@ -3956,7 +3956,7 @@ mod tests {
 
         let build_req = || {
             let mut dag = Db9DagRequest::default();
-            dag.set_codec_version(1);
+            dag.set_codec_version(crate::coprocessor::db9::DB9_CODEC_VERSION);
             dag.set_db_id(db_id);
             dag.mut_table().set_table_id(table_id);
             dag.mut_table()
@@ -4074,7 +4074,7 @@ mod tests {
         let resp = block_on(copr.parse_and_handle_unary_request(req, None));
         assert!(
             resp.get_other_error()
-                .contains("unsupported DB9 codec_version 0, expected 1"),
+                .contains("unsupported DB9 codec_version 0, expected 2"),
             "unexpected other_error: {}",
             resp.get_other_error()
         );
@@ -4100,7 +4100,7 @@ mod tests {
         );
 
         let mut dag = Db9DagRequest::default();
-        dag.set_codec_version(1);
+        dag.set_codec_version(crate::coprocessor::db9::DB9_CODEC_VERSION);
         dag.set_db_id(1);
         dag.mut_table().set_table_id(1);
         dag.mut_table()
@@ -4154,7 +4154,7 @@ mod tests {
         );
 
         let mut dag = Db9DagRequest::default();
-        dag.set_codec_version(1);
+        dag.set_codec_version(crate::coprocessor::db9::DB9_CODEC_VERSION);
         dag.set_db_id(db_id);
         dag.mut_table().set_table_id(table_id);
         dag.mut_table()
@@ -4201,7 +4201,7 @@ mod tests {
         let copr = build_db9_test_endpoint(engine.clone());
 
         let mut dag = Db9DagRequest::default();
-        dag.set_codec_version(1);
+        dag.set_codec_version(crate::coprocessor::db9::DB9_CODEC_VERSION);
         dag.set_db_id(db_id);
         dag.mut_table().set_table_id(table_id);
         dag.mut_table()
@@ -4239,7 +4239,7 @@ mod tests {
         let copr = build_db9_test_endpoint(engine.clone());
 
         let mut dag = Db9DagRequest::default();
-        dag.set_codec_version(1);
+        dag.set_codec_version(crate::coprocessor::db9::DB9_CODEC_VERSION);
         dag.set_db_id(db_id);
         dag.mut_table().set_table_id(table_id);
         dag.mut_table()
@@ -4295,7 +4295,7 @@ mod tests {
         let copr = build_db9_test_endpoint(engine.clone());
 
         let mut dag = Db9DagRequest::default();
-        dag.set_codec_version(1);
+        dag.set_codec_version(crate::coprocessor::db9::DB9_CODEC_VERSION);
         dag.set_db_id(db_id);
         dag.mut_table().set_table_id(table_id);
         dag.mut_table()
@@ -4364,7 +4364,7 @@ mod tests {
 
         let copr = build_db9_test_endpoint(engine.clone());
         let mut dag = Db9DagRequest::default();
-        dag.set_codec_version(1);
+        dag.set_codec_version(crate::coprocessor::db9::DB9_CODEC_VERSION);
         dag.set_db_id(db_id);
         dag.mut_table().set_table_id(table_id);
         dag.mut_table()
@@ -4443,7 +4443,7 @@ mod tests {
 
         let copr = build_db9_test_endpoint(engine.clone());
         let mut dag = Db9DagRequest::default();
-        dag.set_codec_version(1);
+        dag.set_codec_version(crate::coprocessor::db9::DB9_CODEC_VERSION);
         dag.set_db_id(db_id);
         dag.mut_table().set_table_id(table_id);
         dag.mut_table()
@@ -4497,7 +4497,7 @@ mod tests {
         let copr = build_db9_test_endpoint(engine.clone());
 
         let mut dag = Db9DagRequest::default();
-        dag.set_codec_version(1);
+        dag.set_codec_version(crate::coprocessor::db9::DB9_CODEC_VERSION);
         dag.set_db_id(db_id);
         dag.mut_table().set_table_id(table_id);
         dag.mut_table()
@@ -4554,7 +4554,7 @@ mod tests {
         );
 
         let mut dag = Db9DagRequest::default();
-        dag.set_codec_version(1);
+        dag.set_codec_version(crate::coprocessor::db9::DB9_CODEC_VERSION);
         dag.set_db_id(db_id);
         dag.mut_table().set_table_id(table_id);
         dag.mut_table()

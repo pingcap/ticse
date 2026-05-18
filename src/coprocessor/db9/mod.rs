@@ -58,7 +58,13 @@ use crate::{
 pub(crate) const STREAMING_DB9_DAG_UNSUPPORTED: &str =
     "streaming DB9 DAG requests are not supported";
 
-const DB9_CODEC_VERSION: u32 = 1;
+/// Exact DB9 Cop wire/runtime surface accepted by this handler.
+///
+/// Bump this when the paired db9-server starts emitting requests that older
+/// cloud-storage-engine runtimes cannot safely execute. The paired
+/// `DB9_COP_CODEC_VERSION` in db9-server must match this value so mixed
+/// runtime pairs fail fast before expression execution.
+pub(crate) const DB9_CODEC_VERSION: u32 = 2;
 // Bound per-scalar allocations before the final row response-size check runs.
 // Requests override this with their configured cop_max_resp_size; the default
 // keeps direct unit-test evaluator calls protected.
@@ -2739,9 +2745,9 @@ fn codec_version_zero_is_rejected() {
     let err = validate_codec_version(0).unwrap_err();
     assert!(
         err.to_string()
-            .contains("unsupported DB9 codec_version 0, expected 1")
+            .contains("unsupported DB9 codec_version 0, expected 2")
     );
-    validate_codec_version(1).unwrap();
+    validate_codec_version(DB9_CODEC_VERSION).unwrap();
 }
 
 #[cfg(test)]
@@ -9526,6 +9532,19 @@ fn string_output_limit_uses_request_scope_and_restores_default() {
     assert!(check_output_byte_size(oversized).is_err());
 }
 
+#[cfg(test)]
+#[test]
+fn string_output_limit_restores_after_unwind() {
+    let result = std::panic::catch_unwind(|| {
+        let _ = with_db9_string_output_byte_limit(1, || -> Result<()> {
+            panic!("intentional string output limit unwind test")
+        });
+    });
+
+    assert!(result.is_err());
+    check_output_byte_size(2).unwrap();
+}
+
 fn push_str_checked(out: &mut String, value: &str) -> Result<()> {
     check_output_byte_size(out.len().saturating_add(value.len()))?;
     out.push_str(value);
@@ -10279,6 +10298,17 @@ fn ensure_db9_response_size_within_limit(response_size: u64, max_resp_size: u64)
     Ok(())
 }
 
+struct Db9StringOutputByteLimitGuard<'a> {
+    cell: &'a Cell<usize>,
+    previous: usize,
+}
+
+impl Drop for Db9StringOutputByteLimitGuard<'_> {
+    fn drop(&mut self) {
+        self.cell.set(self.previous);
+    }
+}
+
 fn with_db9_string_output_byte_limit<T>(
     max_resp_size: u64,
     f: impl FnOnce() -> Result<T>,
@@ -10286,9 +10316,8 @@ fn with_db9_string_output_byte_limit<T>(
     let limit = usize::try_from(max_resp_size).unwrap_or(usize::MAX);
     DB9_STRING_OUTPUT_BYTE_LIMIT.with(|cell| {
         let previous = cell.replace(limit);
-        let result = f();
-        cell.set(previous);
-        result
+        let _guard = Db9StringOutputByteLimitGuard { cell, previous };
+        f()
     })
 }
 
