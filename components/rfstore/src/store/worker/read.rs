@@ -3,11 +3,24 @@
 
 use std::fmt;
 
+use kvengine::SnapAccess;
+use kvproto::{kvrpcpb::KeyRange, metapb::RegionEpoch};
 use raft::GetEntriesContext;
+use raftstore::store::{
+    get_half_split_scan_budget, worker_metrics::HALF_SPLIT_KEY_RANGE_HISTOGRAM,
+};
 use rfengine::RfEngine;
 use tikv_util::worker::Runnable;
+use txn_types::Key;
 
 use crate::store::peer_storage::RaftlogFetchResult;
+
+#[derive(Debug)]
+pub struct HalfSplitKeyScanResult {
+    pub region_id: u64,
+    pub region_epoch: RegionEpoch,
+    pub split_key: Option<Key>,
+}
 
 /// Task for async raft log reading.
 pub enum ReadTask {
@@ -20,6 +33,12 @@ pub enum ReadTask {
         max_size: usize,
         tried_cnt: usize,
         term: u64,
+    },
+    ScanHalfSplitKey {
+        region_id: u64,
+        region_epoch: RegionEpoch,
+        snap: SnapAccess,
+        key_range: KeyRange,
     },
 }
 
@@ -39,6 +58,9 @@ impl fmt::Display for ReadTask {
                     region_id, peer_id, low, high
                 )
             }
+            ReadTask::ScanHalfSplitKey { region_id, .. } => {
+                write!(f, "ScanHalfSplitKey(region_id={})", region_id)
+            }
         }
     }
 }
@@ -52,6 +74,7 @@ pub struct FetchedLogs {
 /// A router for receiving fetched result.
 pub trait AsyncReadNotifier: Send {
     fn notify_logs_fetched(&self, region_id: u64, fetched: FetchedLogs);
+    fn notify_half_split_key_scanned(&self, result: HalfSplitKeyScanResult);
 }
 
 pub struct ReadRunner<N>
@@ -121,6 +144,22 @@ where
                         }),
                     },
                 );
+            }
+            ReadTask::ScanHalfSplitKey {
+                region_id,
+                region_epoch,
+                snap,
+                key_range,
+            } => {
+                let scan_budget = get_half_split_scan_budget();
+                let _timer = HALF_SPLIT_KEY_RANGE_HISTOGRAM.start_coarse_timer();
+                let split_key = snap.find_half_split_key_in_range(key_range, scan_budget);
+                self.notifier
+                    .notify_half_split_key_scanned(HalfSplitKeyScanResult {
+                        region_id,
+                        region_epoch,
+                        split_key,
+                    });
             }
         }
     }

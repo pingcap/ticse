@@ -19,7 +19,7 @@ pub use self::{
     pd::{
         FlowStatsReporter, HeartbeatTask, PdRunner, PdTask, prepare_and_persist_encryption_metas,
     },
-    read::{AsyncReadNotifier, FetchedLogs, ReadRunner, ReadTask},
+    read::{AsyncReadNotifier, FetchedLogs, HalfSplitKeyScanResult, ReadRunner, ReadTask},
     schema::{SchemaRunner, SchemaTask},
     split_controller::AutoSplitController,
     split_validator::SplitValidator,

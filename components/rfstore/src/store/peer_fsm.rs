@@ -34,11 +34,7 @@ use kvproto::{
 use protobuf::Message;
 use raft::{self, GetEntriesContext, Storage, eraftpb::MessageType};
 use raft_proto::eraftpb;
-use raftstore::store::{
-    fsm::ChangeObserver,
-    get_half_split_scan_budget, util,
-    worker_metrics::{HALF_SPLIT_KEY_RANGE_COUNTER, HALF_SPLIT_KEY_RANGE_HISTOGRAM},
-};
+use raftstore::store::{fsm::ChangeObserver, util, worker_metrics::HALF_SPLIT_KEY_RANGE_COUNTER};
 use tikv_util::{
     GLOBAL_SERVER_READINESS, box_err,
     codec::bytes::{decode_bytes, encode_bytes, encode_bytes_maybe_empty},
@@ -79,6 +75,7 @@ use crate::{
         peer_storage::RaftlogFetchResult,
         schema::{schema_file_is_matched_with_meta, shard_is_matched_with_meta},
         util::{self as _util, KeysInfoFormatter},
+        worker::{HalfSplitKeyScanResult, ReadTask},
         write_engine_meta, write_engine_meta_diff,
     },
 };
@@ -309,6 +306,9 @@ impl<'a> PeerMsgHandler<'a> {
                 }
                 PeerMsg::RaftlogFetched(fetched) => {
                     self.on_raft_log_fetched(fetched.context, fetched.logs);
+                }
+                PeerMsg::HalfSplitKeyScanResult(result) => {
+                    self.on_half_split_key_scan_result(result);
                 }
                 PeerMsg::WakeUp(_) => {
                     unreachable!("wakeup idle peer should be handled in raft worker");
@@ -1494,24 +1494,59 @@ impl<'a> PeerMsgHandler<'a> {
         }
 
         HALF_SPLIT_KEY_RANGE_COUNTER.all.inc();
-        let _ = HALF_SPLIT_KEY_RANGE_HISTOGRAM.start_coarse_timer();
         let region_id = region.get_id();
         let Some(snap) = self.ctx.global.engines.kv.get_snap_access(region_id) else {
             warn!("half split key range: shard not found"; "region_id" => region_id);
             HALF_SPLIT_KEY_RANGE_COUNTER.fail.inc();
             return;
         };
-        let scan_budget = get_half_split_scan_budget();
-        if let Some(split_key) = snap.find_half_split_key_in_range(key_range, scan_budget) {
+
+        let task = ReadTask::ScanHalfSplitKey {
+            region_id,
+            region_epoch,
+            snap,
+            key_range,
+        };
+        if let Err(e) = self.ctx.global.read_scheduler.schedule(task) {
+            warn!(
+                "half split key range: failed to schedule scan";
+                "region_id" => region_id,
+                "err" => ?e,
+            );
+            HALF_SPLIT_KEY_RANGE_COUNTER.fail.inc();
+        }
+    }
+
+    pub(crate) fn on_half_split_key_scan_result(&mut self, result: HalfSplitKeyScanResult) {
+        if !self.fsm.peer.is_leader() {
+            debug!(
+                "half split key range: not leader, discarding scan result";
+                "region_id" => result.region_id,
+            );
+            HALF_SPLIT_KEY_RANGE_COUNTER.ignore.inc();
+            return;
+        }
+
+        let region = self.fsm.peer.region();
+        if util::is_epoch_stale(&result.region_epoch, region.get_region_epoch()) {
+            debug!(
+                "half split key range: stale epoch, discarding scan result";
+                "region_id" => result.region_id,
+            );
+            HALF_SPLIT_KEY_RANGE_COUNTER.ignore.inc();
+            return;
+        }
+
+        if let Some(split_key) = result.split_key {
             self.ctx.global.router.ask_load_split(region, split_key);
             HALF_SPLIT_KEY_RANGE_COUNTER.success.inc();
         } else {
             debug!(
                 "half split key range: no split key found";
-                "region_id" => region_id,
+                "region_id" => result.region_id,
             );
             HALF_SPLIT_KEY_RANGE_COUNTER.ignore.inc();
-        };
+        }
     }
 
     fn on_split_region_check_tick(&mut self) -> bool /* should_split */ {
