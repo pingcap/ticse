@@ -1,4 +1,4 @@
-<img src="images/tikv-logo.png" alt="tikv_logo" width="300"/>
+<img src="../../images/tikv-logo.png" alt="tikv_logo" width="300"/>
 
 ## [Website](https://tikv.org) | [Documentation](https://tikv.org/docs/latest/concepts/overview/) | [Community Chat](https://tikv.org/chat)
 
@@ -12,8 +12,8 @@ The design of TiKV ('Ti' stands for titanium) is inspired by some great distribu
 
 If you're interested in contributing to TiKV, or want to build it from source, see [CONTRIBUTING.md](./CONTRIBUTING.md).
 
-![cncf_logo](images/cncf.png#gh-light-mode-only)
-![cncf_logo](images/cncf-white.png#gh-dark-mode-only)
+![cncf_logo](../../images/cncf.png#gh-light-mode-only)
+![cncf_logo](../../images/cncf-white.png#gh-dark-mode-only)
 
 TiKV is a graduated project of the [Cloud Native Computing Foundation](https://cncf.io/) (CNCF). If you are an organization that wants to help shape the evolution of technologies that are container-packaged, dynamically-scheduled and microservices-oriented, consider joining the CNCF. For details about who's involved and how TiKV plays a role, read the CNCF [announcement](https://www.cncf.io/announcements/2020/09/02/cloud-native-computing-foundation-announces-tikv-graduation/).
 
@@ -61,7 +61,7 @@ You can view the list of [TiKV Adopters](https://tikv.org/adopters/).
 
 ## TiKV software stack
 
-![The TiKV software stack](images/tikv_stack.png)
+![The TiKV software stack](../../images/tikv_stack.png)
 
 - **Placement Driver:** PD is the cluster manager of TiKV, which periodically checks replication constraints to balance load and data automatically.
 - **Store:** There is a RocksDB within each Store and it stores data into the local disk.

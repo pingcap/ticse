@@ -9,6 +9,20 @@ serving path.
 This document is a high-level architecture entry point. It is intended to help
 readers build the right mental model before diving into feature docs or code.
 
+## Why this architecture looks different from classic TiKV
+
+CSE inherits many ideas from TiKV, but it is not just a small variant of the
+original project. The main differences are structural:
+
+- persistent data is built around shared object storage rather than only local
+  disk
+- each Region/shard owns an independent LSM tree
+- background work can be delegated to worker services instead of always being
+  done on the hot serving node
+- the repository contains storage features and operational paths that do not
+  exist in classic TiKV, such as IA tiering, remote coprocessor execution, and
+  tighter worker-oriented integration
+
 ## System model
 
 At a high level, CSE combines four main parts:

@@ -6,16 +6,9 @@ and Raft-based replication semantics, while moving the persistent copy of
 data to object storage and offloading heavy background work to elastic
 worker services.
 
-At a high level, CSE combines:
-
-- a **Raft-based transactional storage layer** for OLTP correctness and availability
-- a **shared object storage layer** as the durable source of truth
-- an **LSM-forest data engine** with one independent LSM tree per Region/shard
-- **separate worker services** for heavy tasks such as compaction, data loading,
-  schema management, and remote coprocessor execution
-- optional capabilities such as **infrequent-access (IA) tiering**, **CMEK**,
-  **native backup/restore**, **columnar files**, **vector indexes**, and
-  **full-text search**
+Its major building blocks are a Raft-based transactional storage layer, a
+shared object-storage-backed persistence model, a per-shard LSM-forest data
+engine, and worker services for heavier background tasks.
 
 This repository contains the storage engine, the Raft integration layer, the
 server runtime, worker services, operational tools, tests, and design notes
@@ -59,31 +52,22 @@ For the architecture overview, see [`doc/architecture/overview.md`](doc/architec
 ## Main components
 
 ### `cloud_server`
-The server runtime that starts the process, exposes gRPC and HTTP endpoints,
-and wires networking, Raft, storage, and background services together.
+Main server runtime and service wiring.
 
 ### `rfstore`
-The Raft integration layer. It owns Raft groups, proposals, apply, peer state,
-heartbeats, split/merge orchestration, and replicated metadata changes.
+Raft integration layer and replicated metadata control plane.
 
 ### `kvengine`
-The data engine. It stores row-based data in per-shard LSM trees, manages local
-files and DFS/object-storage interaction, and implements advanced storage
-features such as IA, columnar files, vector indexes, FTS, blob storage, and
-transaction-file handling.
+Per-shard storage engine and file lifecycle manager.
 
 ### `rfengine`
-The Raft-log engine. It persists Raft logs and metadata, supports backup/restore
-integration, and is optimized for the multi-Raft write path used by CSE.
+Raft-log durability engine.
 
 ### `cloud_worker`
-The worker runtime for heavy background tasks, including load-data flows,
-remote coprocessor execution, schema synchronization, encryption helpers, and
-backup-related jobs.
+Worker runtime for heavier background workflows.
 
 ### `cse-ctl`
-Operational CLI for storage, encryption, backup, recovery, IA, and inspection
-workflows.
+Operational CLI.
 
 ## What you can find in this repository
 
