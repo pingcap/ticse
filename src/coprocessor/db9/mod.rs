@@ -6557,6 +6557,43 @@ fn datetime_functions_evaluate_timestamp_inputs() {
 
 #[cfg(test)]
 #[test]
+fn datetime_functions_reject_invalid_finite_timestamp_values() {
+    let invalid_timestamp = i64::MAX - 1;
+
+    assert_eq!(
+        eval_date_part_function(
+            "date_part",
+            vec![
+                StoredValue::Text("year".to_owned()),
+                StoredValue::Timestamp(invalid_timestamp),
+            ],
+        )
+        .unwrap_err()
+        .to_string(),
+        "invalid DB9 timestamp value"
+    );
+    assert_eq!(
+        eval_date_trunc_function(
+            "date_trunc",
+            vec![
+                StoredValue::Text("day".to_owned()),
+                StoredValue::Timestamp(invalid_timestamp),
+            ],
+        )
+        .unwrap_err()
+        .to_string(),
+        "invalid DB9 timestamp value"
+    );
+    assert_eq!(
+        eval_date_function("date", vec![StoredValue::Timestamp(invalid_timestamp)],)
+            .unwrap_err()
+            .to_string(),
+        "invalid DB9 timestamp value"
+    );
+}
+
+#[cfg(test)]
+#[test]
 fn make_date_and_timestamp_use_postgresql_sql_year_semantics() {
     let year_zero_date_err = eval_make_date_function(
         "make_date",
