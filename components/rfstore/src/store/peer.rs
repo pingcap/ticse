@@ -273,7 +273,7 @@ pub struct PeerStat {
     pub approximate_size: u64,
     pub approximate_keys: u64,
     pub approximate_kv_size: u64,
-    pub approximate_ia_kv_size: Option<u64>,
+    pub approximate_ia_kv_size: u64,
     pub approximate_columnar_size: u64,
     pub approximate_columnar_kv_size: u64,
 }
@@ -864,10 +864,6 @@ impl Peer {
             None,
             None,
             None,
-            self.get_store()
-                .engines
-                .kv
-                .get_shard(self.region().get_id()),
         );
 
         info!(
@@ -1630,10 +1626,6 @@ impl Peer {
                         None,
                         None,
                         None,
-                        self.get_store()
-                            .engines
-                            .kv
-                            .get_shard(self.region().get_id()),
                     );
                 }
                 _ => {}

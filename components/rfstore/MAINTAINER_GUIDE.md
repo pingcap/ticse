@@ -576,6 +576,8 @@ The physical header is `type(1) | reserved(1) | entries`; the second byte is
 reserved and currently not validated or negotiated. Rolling-upgrade safety
 therefore relies on the feature gate preventing newly introduced type bytes
 from being emitted before every apply node understands them.
+Type ids are append only once assigned. In particular, type id `11` is
+reserved because older builds used it for `TYPE_TRIGGER_MAJOR_COMPACTION`.
 
 `CustomRaftLogType` highlights.
 - Prewrite and PessimisticLock write to `LOCK_CF`.
