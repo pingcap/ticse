@@ -34,11 +34,12 @@ pub enum CustomRaftLogType {
     ResolveLock = 8,
     SwitchMemTable = 9,
     TriggerTrimOverBound = 10,
-    SharedLockModifies = 11,
+    // 11 is reserved. It was previously TYPE_TRIGGER_MAJOR_COMPACTION.
     TxnFileRef = 12,
     SharedLockWritePut = 13,
     SharedLockLockPut = 14,
     SharedLockLockDelete = 15,
+    SharedLockModifies = 16,
     // Note: Please make sure tiflash proxy is updated if you add a new type.
 }
 
@@ -55,11 +56,11 @@ impl From<u8> for CustomRaftLogType {
             8 => CustomRaftLogType::ResolveLock,
             9 => CustomRaftLogType::SwitchMemTable,
             10 => CustomRaftLogType::TriggerTrimOverBound,
-            11 => CustomRaftLogType::SharedLockModifies,
             12 => CustomRaftLogType::TxnFileRef,
             13 => CustomRaftLogType::SharedLockWritePut,
             14 => CustomRaftLogType::SharedLockLockPut,
             15 => CustomRaftLogType::SharedLockLockDelete,
+            16 => CustomRaftLogType::SharedLockModifies,
             _ => panic!("unexpected custom raft log type: {:?}", v),
         }
     }
@@ -1017,13 +1018,31 @@ mod tests {
 
     #[test]
     fn test_custom_raft_log_types() {
-        for i in 1u8..=15 {
+        let valid_types = [
+            (1, CustomRaftLogType::Prewrite),
+            (2, CustomRaftLogType::Commit),
+            (3, CustomRaftLogType::Rollback),
+            (4, CustomRaftLogType::PessimisticLock),
+            (5, CustomRaftLogType::PessimisticRollback),
+            (6, CustomRaftLogType::OnePc),
+            (7, CustomRaftLogType::EngineMeta),
+            (8, CustomRaftLogType::ResolveLock),
+            (9, CustomRaftLogType::SwitchMemTable),
+            (10, CustomRaftLogType::TriggerTrimOverBound),
+            (12, CustomRaftLogType::TxnFileRef),
+            (13, CustomRaftLogType::SharedLockWritePut),
+            (14, CustomRaftLogType::SharedLockLockPut),
+            (15, CustomRaftLogType::SharedLockLockDelete),
+            (16, CustomRaftLogType::SharedLockModifies),
+        ];
+        for (i, expected) in valid_types {
             let tp: CustomRaftLogType = i.into();
+            assert_eq!(expected, tp);
             assert_eq!(i, tp as u8);
         }
 
-        // Test invalid type will panic.
-        for i in 16u8..=20 {
+        // Test invalid and reserved types will panic.
+        for i in [0, 11, 17, 18, 19, 20] {
             let result = std::panic::catch_unwind(|| {
                 let _: CustomRaftLogType = i.into();
             });
