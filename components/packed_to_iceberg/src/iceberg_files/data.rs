@@ -8,7 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use api_version::{ApiV2, KvFormat};
+use api_version::{ApiV2, KvFormat, api_v2::KEYSPACE_PREFIX_LEN};
 use arrow_array::{
     ArrayRef, RecordBatch,
     builder::{
@@ -19,24 +19,26 @@ use arrow_array::{
 };
 use arrow_schema::DataType as ArrowDataType;
 use async_trait::async_trait;
-use iceberg::{
-    arrow::schema_to_arrow_schema,
-    spec::{
-        DataContentType as IcebergSpecDataContentType, DataFile as IcebergSpecDataFile,
-        DataFileBuilder as IcebergSpecDataFileBuilder, DataFileFormat as IcebergSpecDataFileFormat,
-        Struct as IcebergSpecStruct,
-    },
+use iceberg::spec::{
+    DataContentType as IcebergSpecDataContentType, DataFile as IcebergSpecDataFile,
+    DataFileBuilder as IcebergSpecDataFileBuilder, DataFileFormat as IcebergSpecDataFileFormat,
+    Struct as IcebergSpecStruct,
 };
-use kvengine::{ShardMeta, SnapAccess, dfs::FileType};
+use kvengine::{ShardMeta, SnapAccess, dfs::FileType, table::columnar::HANDLE_COL_ID};
 use kvproto::coprocessor::KeyRange;
 use rfstore::store::RegionSnapshot;
 use tidb_query_common::storage::Storage;
 use tidb_query_datatype::{
-    codec::{Datum, table},
-    expr::{EvalConfig, EvalContext},
+    FieldTypeAccessor,
+    codec::{
+        batch::LazyBatchColumnVec,
+        data_type::{ChunkRef, VectorValue},
+        table::decode_record_key_handle_range,
+    },
+    expr::EvalConfig,
 };
 use tidb_query_executors::{
-    BatchTableScanExecutor,
+    BatchEnsureDecodedExecutor, BatchTableScanExecutor, ColumnarScanner, build_columnar_scanner,
     interface::{BatchExecuteResult, BatchExecutor},
 };
 use tikv::{coprocessor::dag::TikvStorage, storage::txn::CloudStore};
@@ -45,13 +47,13 @@ use txn_types::{TimeStamp, TsSet};
 
 use super::metadata::{IcebergTableLocation, ObjectLocation};
 use crate::{
-    ErrorKind, IcebergColumn, IcebergColumnBatch, IcebergDataFileFacts, PackedExportTableSchema,
-    ParquetDatumExpectation, ResolvedExportTable, Result, ResultContext,
+    ErrorKind, IcebergDataFileFacts, PackedExportTableSchema, ParquetDatumExpectation,
+    ResolvedExportTable, Result, ResultContext,
     context::{PackedExportIo, PackedExportMemoryConfig},
-    export::{TableRowKeyRange, validate_columnar_shape},
+    export::TableRowKeyRange,
     type_codec::arrow::{
         ArrowColumnCodec, date_days_since_epoch, datetime_micros, decimal_unscaled_i128,
-        integer_out_of_range, invalid_decimal_value, required_field_null, unexpected_datum,
+        integer_out_of_range, invalid_decimal_value, required_field_null,
     },
 };
 
@@ -66,47 +68,37 @@ pub(crate) trait DecodedColumnBatchVisitor {
 }
 
 /// One decoded table batch, kept column-by-column in export column order.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub(crate) struct DecodedColumnBatch {
-    columns: Vec<Vec<Datum>>,
+    physical_columns: LazyBatchColumnVec,
+    logical_rows: Vec<usize>,
 }
 
 impl DecodedColumnBatch {
-    pub(crate) fn with_capacity(column_count: usize, row_capacity: usize) -> Self {
+    pub(crate) fn new(physical_columns: LazyBatchColumnVec, logical_rows: Vec<usize>) -> Self {
         Self {
-            columns: (0..column_count)
-                .map(|_| Vec::with_capacity(row_capacity))
-                .collect(),
+            physical_columns,
+            logical_rows,
         }
     }
 
     /// Return the number of decoded columns in this batch.
     pub(crate) fn column_count(&self) -> usize {
-        self.columns.len()
+        self.physical_columns.columns_len()
     }
 
-    /// Return decoded datum columns in export order.
-    pub(crate) fn columns(&self) -> &[Vec<Datum>] {
-        &self.columns
+    /// Return decoded columns in export order.
+    pub(crate) fn physical_columns(&self) -> &[tidb_query_datatype::codec::batch::LazyBatchColumn] {
+        self.physical_columns.as_slice()
     }
 
-    pub(crate) fn into_columns(self) -> Vec<Vec<Datum>> {
-        self.columns
-    }
-
-    /// Return the decoded row count, inferred from the first column.
+    /// Return the decoded logical row count.
     pub(crate) fn row_count(&self) -> usize {
-        self.columns.first().map(Vec::len).unwrap_or(0)
+        self.logical_rows.len()
     }
 
-    pub(crate) fn push(&mut self, column_index: usize, datum: Datum) {
-        self.columns[column_index].push(datum);
-    }
-
-    pub(crate) fn pop_from_first_columns(&mut self, appended_columns: usize) {
-        for column in self.columns.iter_mut().take(appended_columns) {
-            column.pop();
-        }
+    pub(crate) fn logical_rows(&self) -> &[usize] {
+        &self.logical_rows
     }
 }
 
@@ -174,37 +166,8 @@ impl PackedArrowBatch {
     }
 }
 
-/// Convert a legacy IcebergColumnBatch to an Arrow RecordBatch. The streamed
-/// export path builds Arrow arrays during scan and does not use this helper.
-pub(crate) fn record_batch_from_iceberg_columns(batch: &IcebergColumnBatch) -> Result<RecordBatch> {
-    validate_columnar_shape(&batch.columns)?;
-    let iceberg_schema = batch.to_iceberg_schema()?;
-    let arrow_schema = Arc::new(
-        schema_to_arrow_schema(&iceberg_schema)
-            .with_context("failed to convert Iceberg schema to Arrow schema")?,
-    );
-    let arrays = batch
-        .columns
-        .iter()
-        .zip(arrow_schema.fields().iter())
-        .map(|(column, field)| array_from_iceberg_column(column, field))
-        .collect::<Result<Vec<_>>>()?;
-    RecordBatch::try_new(arrow_schema, arrays)
-        .with_context("failed to build Arrow record batch from Iceberg column batch")
-}
-
-fn array_from_iceberg_column(
-    column: &IcebergColumn,
-    field: &arrow_schema::Field,
-) -> Result<ArrayRef> {
-    let codec = ArrowColumnCodec::from_arrow_field(field)?;
-    let mut builder = ArrowColumnBuilder::new(codec, column.values.len());
-    builder.append_values(0, &column.values)?;
-    Ok(builder.finish())
-}
-
-/// Incremental columnar builder that receives decoded TiDB datum columns during
-/// scan.
+/// Incremental columnar builder that receives decoded TiDB vector columns
+/// during scan.
 pub(crate) struct ArrowColumnBuilder {
     codec: ArrowColumnCodec,
     builder: Box<dyn ArrayBuilder>,
@@ -216,142 +179,171 @@ impl ArrowColumnBuilder {
         Self { codec, builder }
     }
 
-    fn append_values(&mut self, row_base: usize, values: &[Datum]) -> Result<()> {
+    fn append_vector_values(
+        &mut self,
+        row_base: usize,
+        logical_rows: &[usize],
+        values: &VectorValue,
+        field_type: &tipb::ColumnInfo,
+    ) -> Result<()> {
+        let column_name = self.codec.column_name().to_owned();
+        let required = self.codec.required();
+
         match self.codec.data_type().clone() {
+            // ArrowDataType::Boolean => {
+            //   convert_from! {
+            //     VectorValue::Int => convert!((|v| match v { &0 => Ok(false), &1 => Ok(true), val => Err("invalid value {val}") } ))
+            //   }
+            // }
             ArrowDataType::Boolean => {
-                let column_name = self.codec.column_name().to_owned();
-                let required = self.codec.required();
                 let builder =
                     downcast_builder_mut::<BooleanBuilder>(self.builder.as_mut(), "boolean")?;
-                for (row_offset, value) in values.iter().enumerate() {
+                let VectorValue::Int(values) = values else {
+                    return Err(unexpected_vector_value(
+                        &column_name,
+                        ParquetDatumExpectation::Boolean,
+                        values,
+                    ));
+                };
+                for (row_offset, &physical_row) in logical_rows.iter().enumerate() {
                     let row_idx = row_base + row_offset;
-                    if append_null_if_needed(&column_name, required, row_idx, value, || {
-                        builder.append_null()
-                    })? {
-                        continue;
-                    }
-                    match value {
-                        Datum::I64(0) | Datum::U64(0) => builder.append_value(false),
-                        Datum::I64(1) | Datum::U64(1) => builder.append_value(true),
-                        other => {
-                            return Err(unexpected_datum(
-                                &column_name,
-                                row_idx,
-                                ParquetDatumExpectation::Boolean,
-                                other,
-                            ));
+                    match values.get_option_ref(physical_row) {
+                        Some(&0) => builder.append_value(false),
+                        Some(&1) => builder.append_value(true),
+                        Some(value) => {
+                            return Err(ErrorKind::RawMessage(
+                                format_args!(
+                                    "row {row_idx} column {column_name} has invalid boolean integer value {value}"
+                                )
+                                .to_string(),
+                            )
+                            .into());
+                        }
+                        None if required => return Err(required_field_null(&column_name, row_idx)),
+                        None => {
+                            builder.append_null();
                         }
                     }
                 }
                 Ok(())
             }
             ArrowDataType::Int64 => {
-                let column_name = self.codec.column_name().to_owned();
-                let required = self.codec.required();
                 let builder = downcast_builder_mut::<Int64Builder>(self.builder.as_mut(), "int64")?;
-                for (row_offset, value) in values.iter().enumerate() {
-                    let row_idx = row_base + row_offset;
-                    if append_null_if_needed(&column_name, required, row_idx, value, || {
-                        builder.append_null()
-                    })? {
-                        continue;
-                    }
-                    match value {
-                        Datum::I64(value) => builder.append_value(*value),
-                        Datum::U64(value) => builder
-                            .append_value(i64::try_from(*value).map_err(|_| {
-                                integer_out_of_range(&column_name, row_idx, *value)
-                            })?),
-                        Datum::Dur(value) => builder.append_value(value.to_nanos()),
-                        other => {
-                            return Err(unexpected_datum(
-                                &column_name,
-                                row_idx,
-                                ParquetDatumExpectation::Integer,
-                                other,
-                            ));
+                match values {
+                    VectorValue::Int(values) => {
+                        let is_unsigned = field_type.is_unsigned();
+                        /// for_columnar_values!(logical_rows, |field_type, value| {
+                        ///       
+                        /// })
+                        /// 
+                        /// TODO: remove row_base. error message should be appended outside this function.
+                        /// 转换函数并没有将 column name 加入错误信息的义务。
+                        for (row_offset, &physical_row) in logical_rows.iter().enumerate() {
+                            let row_idx = row_base + row_offset;
+                            match values.get_option_ref(physical_row) {
+                                Some(value) if is_unsigned && *value < 0 => {
+                                    return Err(integer_out_of_range(
+                                        &column_name,
+                                        row_idx,
+                                        *value as u64,
+                                    ));
+                                }
+                                Some(value) => builder.append_value(*value),
+                                None if required => {
+                                    return Err(required_field_null(&column_name, row_idx));
+                                }
+                                None => {
+                                    builder.append_null();
+                                }
+                            }
                         }
+                        Ok(())
                     }
+                    VectorValue::Duration(values) => {
+                        for (row_offset, &physical_row) in logical_rows.iter().enumerate() {
+                            let row_idx = row_base + row_offset;
+                            match values.get_option_ref(physical_row) {
+                                Some(value) => builder.append_value(value.to_nanos()),
+                                None if required => {
+                                    return Err(required_field_null(&column_name, row_idx));
+                                }
+                                None => {
+                                    builder.append_null();
+                                }
+                            }
+                        }
+                        Ok(())
+                    }
+                    other => Err(unexpected_vector_value(
+                        &column_name,
+                        ParquetDatumExpectation::Integer,
+                        other,
+                    )),
                 }
-                Ok(())
             }
             ArrowDataType::Float32 => {
-                let column_name = self.codec.column_name().to_owned();
-                let required = self.codec.required();
                 let builder =
                     downcast_builder_mut::<Float32Builder>(self.builder.as_mut(), "float32")?;
-                for (row_offset, value) in values.iter().enumerate() {
+                let VectorValue::Real(values) = values else {
+                    return Err(unexpected_vector_value(
+                        &column_name,
+                        ParquetDatumExpectation::Floating,
+                        values,
+                    ));
+                };
+                for (row_offset, &physical_row) in logical_rows.iter().enumerate() {
                     let row_idx = row_base + row_offset;
-                    if append_null_if_needed(&column_name, required, row_idx, value, || {
-                        builder.append_null()
-                    })? {
-                        continue;
-                    }
-                    match value {
-                        Datum::F64(value) => builder.append_value(*value as f32),
-                        other => {
-                            return Err(unexpected_datum(
-                                &column_name,
-                                row_idx,
-                                ParquetDatumExpectation::Floating,
-                                other,
-                            ));
+                    match values.get_option_ref(physical_row) {
+                        Some(value) => builder.append_value((*value).into_inner() as f32),
+                        None if required => return Err(required_field_null(&column_name, row_idx)),
+                        None => {
+                            builder.append_null();
                         }
                     }
                 }
                 Ok(())
             }
             ArrowDataType::Float64 => {
-                let column_name = self.codec.column_name().to_owned();
-                let required = self.codec.required();
                 let builder =
                     downcast_builder_mut::<Float64Builder>(self.builder.as_mut(), "float64")?;
-                for (row_offset, value) in values.iter().enumerate() {
+                let VectorValue::Real(values) = values else {
+                    return Err(unexpected_vector_value(
+                        &column_name,
+                        ParquetDatumExpectation::Floating,
+                        values,
+                    ));
+                };
+                for (row_offset, &physical_row) in logical_rows.iter().enumerate() {
                     let row_idx = row_base + row_offset;
-                    if append_null_if_needed(&column_name, required, row_idx, value, || {
-                        builder.append_null()
-                    })? {
-                        continue;
-                    }
-                    match value {
-                        Datum::F64(value) => builder.append_value(*value),
-                        other => {
-                            return Err(unexpected_datum(
-                                &column_name,
-                                row_idx,
-                                ParquetDatumExpectation::Floating,
-                                other,
-                            ));
+                    match values.get_option_ref(physical_row) {
+                        Some(value) => builder.append_value((*value).into_inner()),
+                        None if required => return Err(required_field_null(&column_name, row_idx)),
+                        None => {
+                            builder.append_null();
                         }
                     }
                 }
                 Ok(())
             }
             ArrowDataType::Date32 => {
-                let column_name = self.codec.column_name().to_owned();
-                let required = self.codec.required();
                 let builder =
                     downcast_builder_mut::<Date32Builder>(self.builder.as_mut(), "date32")?;
-                for (row_offset, value) in values.iter().enumerate() {
+                let VectorValue::DateTime(values) = values else {
+                    return Err(unexpected_vector_value(
+                        &column_name,
+                        ParquetDatumExpectation::Date,
+                        values,
+                    ));
+                };
+                for (row_offset, &physical_row) in logical_rows.iter().enumerate() {
                     let row_idx = row_base + row_offset;
-                    if append_null_if_needed(&column_name, required, row_idx, value, || {
-                        builder.append_null()
-                    })? {
-                        continue;
-                    }
-                    match value {
-                        Datum::Time(value) => builder.append_value(date_days_since_epoch(
-                            &column_name,
-                            row_idx,
-                            *value,
-                        )?),
-                        other => {
-                            return Err(unexpected_datum(
-                                &column_name,
-                                row_idx,
-                                ParquetDatumExpectation::Date,
-                                other,
-                            ));
+                    match values.get_option_ref(physical_row) {
+                        Some(value) => {
+                            builder.append_value(date_days_since_epoch(&column_name, row_idx, *value)?);
+                        }
+                        None if required => return Err(required_field_null(&column_name, row_idx)),
+                        None => {
+                            builder.append_null();
                         }
                     }
                 }
@@ -360,92 +352,113 @@ impl ArrowColumnBuilder {
             ArrowDataType::Timestamp(arrow_schema::TimeUnit::Microsecond, timezone)
                 if timezone.is_none() =>
             {
-                let column_name = self.codec.column_name().to_owned();
-                let required = self.codec.required();
                 let builder = downcast_builder_mut::<TimestampMicrosecondBuilder>(
                     self.builder.as_mut(),
                     "timestamp-micros",
                 )?;
-                for (row_offset, value) in values.iter().enumerate() {
+                let VectorValue::DateTime(values) = values else {
+                    return Err(unexpected_vector_value(
+                        &column_name,
+                        ParquetDatumExpectation::Datetime,
+                        values,
+                    ));
+                };
+                for (row_offset, &physical_row) in logical_rows.iter().enumerate() {
                     let row_idx = row_base + row_offset;
-                    if append_null_if_needed(&column_name, required, row_idx, value, || {
-                        builder.append_null()
-                    })? {
-                        continue;
-                    }
-                    match value {
-                        Datum::Time(value) => {
-                            builder.append_value(datetime_micros(&column_name, row_idx, *value)?)
+                    match values.get_option_ref(physical_row) {
+                        Some(value) => {
+                            builder.append_value(datetime_micros(&column_name, row_idx, *value)?);
                         }
-                        other => {
-                            return Err(unexpected_datum(
-                                &column_name,
-                                row_idx,
-                                ParquetDatumExpectation::Datetime,
-                                other,
-                            ));
+                        None if required => return Err(required_field_null(&column_name, row_idx)),
+                        None => {
+                            builder.append_null();
                         }
                     }
                 }
                 Ok(())
             }
             ArrowDataType::Utf8 => {
-                let column_name = self.codec.column_name().to_owned();
-                let required = self.codec.required();
                 let builder = downcast_builder_mut::<StringBuilder>(self.builder.as_mut(), "utf8")?;
-                for (row_offset, value) in values.iter().enumerate() {
-                    let row_idx = row_base + row_offset;
-                    if append_null_if_needed(&column_name, required, row_idx, value, || {
-                        builder.append_null()
-                    })? {
-                        continue;
+                match values {
+                    VectorValue::Bytes(values) => {
+                        for (row_offset, &physical_row) in logical_rows.iter().enumerate() {
+                            let row_idx = row_base + row_offset;
+                            match values.get_option_ref(physical_row) {
+                                Some(value) => {
+                                    builder.append_value(String::from_utf8_lossy(value));
+                                }
+                                None if required => {
+                                    return Err(required_field_null(&column_name, row_idx));
+                                }
+                                None => {
+                                    builder.append_null();
+                                }
+                            }
+                        }
+                        Ok(())
                     }
-                    append_string_compatible(builder, &column_name, row_idx, value)?;
+                    VectorValue::Enum(values) => {
+                        for (row_offset, &physical_row) in logical_rows.iter().enumerate() {
+                            let row_idx = row_base + row_offset;
+                            match values.get_option_ref(physical_row) {
+                                Some(value) => {
+                                    builder.append_value(String::from_utf8_lossy(value.name()));
+                                }
+                                None if required => {
+                                    return Err(required_field_null(&column_name, row_idx));
+                                }
+                                None => {
+                                    builder.append_null();
+                                }
+                            }
+                        }
+                        Ok(())
+                    }
+                    other => Err(unexpected_vector_value(
+                        &column_name,
+                        ParquetDatumExpectation::StringCompatible,
+                        other,
+                    )),
                 }
-                Ok(())
             }
             ArrowDataType::LargeBinary => {
-                let column_name = self.codec.column_name().to_owned();
-                let required = self.codec.required();
                 let builder = downcast_builder_mut::<LargeBinaryBuilder>(
                     self.builder.as_mut(),
                     "large-binary",
                 )?;
-                for (row_offset, value) in values.iter().enumerate() {
+                let VectorValue::Bytes(values) = values else {
+                    return Err(unexpected_vector_value(
+                        &column_name,
+                        ParquetDatumExpectation::BinaryCompatible,
+                        values,
+                    ));
+                };
+                for (row_offset, &physical_row) in logical_rows.iter().enumerate() {
                     let row_idx = row_base + row_offset;
-                    if append_null_if_needed(&column_name, required, row_idx, value, || {
-                        builder.append_null()
-                    })? {
-                        continue;
-                    }
-                    match value {
-                        Datum::Bytes(value) => builder.append_value(value.as_slice()),
-                        other => {
-                            return Err(unexpected_datum(
-                                &column_name,
-                                row_idx,
-                                ParquetDatumExpectation::BinaryCompatible,
-                                other,
-                            ));
+                    match values.get(physical_row) {
+                        Some(value) => builder.append_value(value),
+                        None if required => return Err(required_field_null(&column_name, row_idx)),
+                        None => {
+                            builder.append_null();
                         }
                     }
                 }
                 Ok(())
             }
             ArrowDataType::Decimal128(precision, scale) => {
-                let column_name = self.codec.column_name().to_owned();
-                let required = self.codec.required();
                 let builder =
                     downcast_builder_mut::<Decimal128Builder>(self.builder.as_mut(), "decimal128")?;
-                for (row_offset, value) in values.iter().enumerate() {
+                let VectorValue::Decimal(values) = values else {
+                    return Err(unexpected_vector_value(
+                        &column_name,
+                        ParquetDatumExpectation::Decimal,
+                        values,
+                    ));
+                };
+                for (row_offset, &physical_row) in logical_rows.iter().enumerate() {
                     let row_idx = row_base + row_offset;
-                    if append_null_if_needed(&column_name, required, row_idx, value, || {
-                        builder.append_null()
-                    })? {
-                        continue;
-                    }
-                    match value {
-                        Datum::Dec(value) => builder.append_value(decimal_unscaled_i128(
+                    match values.get_option_ref(physical_row) {
+                        Some(value) => builder.append_value(decimal_unscaled_i128(
                             &column_name,
                             row_idx,
                             value,
@@ -459,13 +472,9 @@ impl ArrowColumnBuilder {
                                 )
                             })?,
                         )?),
-                        other => {
-                            return Err(unexpected_datum(
-                                &column_name,
-                                row_idx,
-                                ParquetDatumExpectation::Decimal,
-                                other,
-                            ));
+                        None if required => return Err(required_field_null(&column_name, row_idx)),
+                        None => {
+                            builder.append_null();
                         }
                     }
                 }
@@ -473,8 +482,7 @@ impl ArrowColumnBuilder {
             }
             other => Err(ErrorKind::RawMessage(
                 format_args!(
-                    "column {} has unsupported Arrow type {other:?} for packed Iceberg export",
-                    self.codec.column_name()
+                    "column {column_name} has unsupported Arrow type {other:?} for packed Iceberg export"
                 )
                 .to_string(),
             )
@@ -485,53 +493,6 @@ impl ArrowColumnBuilder {
     fn finish(&mut self) -> ArrayRef {
         self.builder.finish()
     }
-}
-
-fn append_null_if_needed(
-    column_name: &str,
-    required: bool,
-    row_idx: usize,
-    value: &Datum,
-    append_null: impl FnOnce(),
-) -> Result<bool> {
-    if !matches!(value, Datum::Null) {
-        return Ok(false);
-    }
-    if required {
-        return Err(required_field_null(column_name, row_idx));
-    }
-    append_null();
-    Ok(true)
-}
-
-fn append_string_compatible(
-    builder: &mut StringBuilder,
-    column_name: &str,
-    row_idx: usize,
-    value: &Datum,
-) -> Result<()> {
-    match value {
-        Datum::I64(value) => builder.append_value(value.to_string()),
-        Datum::U64(value) => builder.append_value(value.to_string()),
-        Datum::F64(value) => builder.append_value(value.to_string()),
-        Datum::Dur(value) => builder.append_value(value.to_string()),
-        Datum::Bytes(value) => builder.append_value(String::from_utf8_lossy(value)),
-        Datum::Dec(value) => builder.append_value(value.to_string()),
-        Datum::Time(value) => builder.append_value(value.to_string()),
-        Datum::Json(value) => builder.append_value(value.to_string()),
-        Datum::VectorFloat32(value) => builder.append_value(value.to_string()),
-        Datum::Enum(value) => builder.append_value(value.to_string()),
-        Datum::Set(value) => builder.append_value(value.to_string()),
-        other => {
-            return Err(unexpected_datum(
-                column_name,
-                row_idx,
-                ParquetDatumExpectation::StringCompatible,
-                other,
-            ));
-        }
-    }
-    Ok(())
 }
 
 fn downcast_builder_mut<'a, T: 'static>(
@@ -548,6 +509,21 @@ fn builder_mismatch(expected: &'static str) -> crate::Error {
     ErrorKind::RawMessage(
         format_args!("internal Arrow column builder mismatch while appending {expected}")
             .to_string(),
+    )
+    .into()
+}
+
+fn unexpected_vector_value(
+    column_name: &str,
+    expected: ParquetDatumExpectation,
+    actual: &VectorValue,
+) -> crate::Error {
+    ErrorKind::RawMessage(
+        format_args!(
+            "column {column_name} expected {expected:?} value but decoded vector has {:?}",
+            actual.eval_type()
+        )
+        .to_string(),
     )
     .into()
 }
@@ -579,13 +555,25 @@ impl ArrowRecordBatchBuilder {
         }
 
         let batch_row_count = columns.row_count();
-        for (column_idx, values) in columns.columns().iter().enumerate() {
-            if values.len() != batch_row_count {
+        let max_logical_row = columns.logical_rows().iter().copied().max();
+        for (column_idx, column) in columns.physical_columns().iter().enumerate() {
+            if !column.is_decoded() {
                 return Err(ErrorKind::RawMessage(
                     format_args!(
-                        "decoded column {} at index {column_idx} has {} row(s), expected {batch_row_count}",
+                        "column {} at index {column_idx} is not decoded after ensure-decoded executor",
+                        self.schema.column_name(column_idx)
+                    )
+                    .to_string(),
+                )
+                .into());
+            }
+            if max_logical_row.is_some_and(|row| row >= column.len()) {
+                return Err(ErrorKind::RawMessage(
+                    format_args!(
+                        "decoded column {} at index {column_idx} has {} physical row(s), but logical rows reference {:?}",
                         self.schema.column_name(column_idx),
-                        values.len()
+                        column.len(),
+                        max_logical_row
                     )
                     .to_string(),
                 )
@@ -594,8 +582,13 @@ impl ArrowRecordBatchBuilder {
         }
 
         let row_base = self.row_count;
-        for (column_idx, values) in columns.into_columns().into_iter().enumerate() {
-            self.builders[column_idx].append_values(row_base, &values)?;
+        for (column_idx, column) in columns.physical_columns().iter().enumerate() {
+            self.builders[column_idx].append_vector_values(
+                row_base,
+                columns.logical_rows(),
+                column.decoded(),
+                self.schema.tipb_column(column_idx),
+            )?;
         }
         self.row_count += batch_row_count;
         Ok(batch_row_count)
@@ -634,10 +627,6 @@ fn key_range_from_bounds(start: &[u8], end: &[u8]) -> KeyRange {
     range.set_start(start.to_vec());
     range.set_end(end.to_vec());
     range
-}
-
-fn rollback_appended_columns(columns: &mut DecodedColumnBatch, appended_columns: usize) {
-    columns.pop_from_first_columns(appended_columns);
 }
 
 pub(crate) const DATA_FILE_DECODE_BATCH_ROWS: usize = 8192;
@@ -868,10 +857,10 @@ impl ShardScanStream {
         visitor: &mut impl DecodedColumnBatchVisitor,
     ) -> Result<usize> {
         tikv_util::init_task_local(async {
-            let storage = new_snapshot_tikv_storage(read_ts, snap);
+            let storage = new_snapshot_tikv_storage(read_ts, snap.clone());
             let range = key_range_from_bounds(start, end);
             Self::visit_storage_range_decoded_batches::<ApiV2, _>(
-                schema, storage, range, None, visitor,
+                schema, storage, range, snap, None, visitor,
             )
             .await
         })
@@ -882,23 +871,30 @@ impl ShardScanStream {
         schema: &PackedExportTableSchema,
         storage: S,
         range: KeyRange,
+        columnar_snap: SnapAccess,
         expected_rows: Option<usize>,
         visitor: &mut impl DecodedColumnBatchVisitor,
     ) -> Result<usize> {
         let table_scan_request = Self::build_table_scan(schema);
-        let mut executor = BatchTableScanExecutor::<_, F>::new(
+        let eval_config = Arc::new(EvalConfig::default());
+        let columnar_scanner = Self::build_packed_export_columnar_scanner(
+            &columnar_snap,
+            &range,
+            &table_scan_request,
+            storage.get_read_ts(),
+        )?;
+        let table_scan_executor = BatchTableScanExecutor::<_, F>::new_force_columnar(
             storage,
-            Arc::new(EvalConfig::default()),
+            eval_config.clone(),
             table_scan_request,
-            vec![range],
-            None,
-            None,
+            columnar_scanner,
         )
         .map_err(|e| {
             ErrorKind::RawMessage(
                 format_args!("failed to build table scan decoder: {e}").to_string(),
             )
         })?;
+        let mut executor = BatchEnsureDecodedExecutor::new(eval_config, table_scan_executor);
 
         let mut appended_rows = 0;
         loop {
@@ -910,25 +906,25 @@ impl ShardScanStream {
                 .into());
             }
             let result = executor.next_batch(batch_rows).await;
-            let mut batch_columns =
-                DecodedColumnBatch::with_capacity(schema.column_count(), result.logical_rows.len());
-            let batch_appended_rows =
-                match Self::append_decoded_batch_result(schema, &result, &mut batch_columns) {
-                    Ok(rows) => rows,
-                    Err(err) => {
-                        let partial_rows = batch_columns.row_count();
-                        if partial_rows > 0 {
-                            visitor.visit_decoded_column_batch(batch_columns).await?;
-                        }
-                        return Err(err);
-                    }
-                };
+            let BatchExecuteResult {
+                physical_columns,
+                logical_rows,
+                is_drained,
+                warnings: _,
+            } = result;
+            let batch_appended_rows = logical_rows.len();
             appended_rows += batch_appended_rows;
-            if batch_appended_rows > 0 && !visitor.visit_decoded_column_batch(batch_columns).await?
+            if batch_appended_rows > 0
+                && !visitor
+                    .visit_decoded_column_batch(DecodedColumnBatch::new(
+                        physical_columns,
+                        logical_rows,
+                    ))
+                    .await?
             {
                 return Ok(appended_rows);
             }
-            match result.is_drained {
+            match is_drained {
                 Ok(status) if status.stop() => {
                     if let Some(expected_rows) = expected_rows {
                         if appended_rows != expected_rows {
@@ -954,73 +950,79 @@ impl ShardScanStream {
         }
     }
 
+    fn build_packed_export_columnar_scanner(
+        snap: &SnapAccess,
+        range: &KeyRange,
+        table_scan: &tipb::TableScan,
+        read_ts: u64,
+    ) -> Result<ColumnarScanner> {
+        if let Some(scanner) =
+            build_columnar_scanner(Some(snap), std::slice::from_ref(range), table_scan, read_ts)
+                .map_err(|e| {
+                    ErrorKind::RawMessage(
+                        format_args!("failed to build packed export columnar scanner: {e}")
+                            .to_string(),
+                    )
+                })?
+        {
+            return Ok(scanner);
+        }
+
+        let start_table_key = &range.start[KEYSPACE_PREFIX_LEN..];
+        let end_table_key = &range.end[KEYSPACE_PREFIX_LEN..];
+        let handle_range = decode_record_key_handle_range(
+            start_table_key,
+            end_table_key,
+            !table_scan.get_primary_column_ids().is_empty(),
+        )
+        .map_err(|e| {
+            ErrorKind::RawMessage(
+                format_args!("failed to build packed export handle range: {e}").to_string(),
+            )
+        })?;
+        let reader = snap
+            .new_row_backed_columnar_mvcc_reader(
+                table_scan.get_table_id(),
+                table_scan.get_columns(),
+                table_scan.get_primary_column_ids(),
+                read_ts,
+            )
+            .map_err(|e| {
+                ErrorKind::RawMessage(
+                    format_args!("failed to build packed export row-backed reader: {e}")
+                        .to_string(),
+                )
+            })?;
+        Ok(ColumnarScanner::new(
+            Box::new(reader),
+            Self::columnar_output_offsets(table_scan),
+            ApiV2::get_u32_keyspace_id_by_key(&range.start).unwrap(),
+            range.start.clone(),
+            handle_range,
+        ))
+    }
+
+    fn columnar_output_offsets(table_scan: &tipb::TableScan) -> Vec<i32> {
+        let mut output_offsets = Vec::new();
+        let mut col_offset = 0;
+        for col in table_scan.get_columns() {
+            if col.get_column_id() == HANDLE_COL_ID as i64 || col.get_pk_handle() {
+                output_offsets.push(-1);
+            } else {
+                output_offsets.push(col_offset);
+                col_offset += 1;
+            }
+        }
+        output_offsets
+    }
+
     fn build_table_scan(schema: &PackedExportTableSchema) -> tipb::TableScan {
         let mut table_scan = tipb::TableScan::default();
+        table_scan.set_table_id(schema.table_id());
         table_scan.set_columns(schema.tipb_columns().cloned().collect::<Vec<_>>().into());
         table_scan.set_primary_column_ids(schema.primary_column_ids().to_vec());
         table_scan.set_primary_prefix_column_ids(schema.primary_prefix_column_ids().to_vec());
         table_scan
-    }
-
-    fn append_decoded_batch_result(
-        schema: &PackedExportTableSchema,
-        result: &BatchExecuteResult,
-        columns: &mut DecodedColumnBatch,
-    ) -> Result<usize> {
-        let physical_columns = result.physical_columns.as_slice();
-        if physical_columns.len() != schema.column_count() {
-            return Err(ErrorKind::RawMessage(
-                format_args!(
-                    "decoded batch has {} physical columns but export schema has {} columns",
-                    physical_columns.len(),
-                    schema.column_count()
-                )
-                .to_string(),
-            )
-            .into());
-        }
-
-        let mut eval_ctx = EvalContext::default();
-        let mut value_buf = Vec::new();
-        let mut appended_rows = 0;
-        for row_index in &result.logical_rows {
-            let mut appended_columns = 0;
-            let row_result: Result<()> = (|| {
-                for (column_index, column_info) in schema.tipb_columns().enumerate() {
-                    value_buf.clear();
-                    physical_columns[column_index]
-                        .encode(*row_index, column_info, &mut eval_ctx, &mut value_buf)
-                        .map_err(|e| Self::decode_column_error(schema, column_index, e))?;
-                    let mut raw = value_buf.as_slice();
-                    let datum = table::decode_col_value(&mut raw, &mut eval_ctx, column_info)
-                        .map_err(|e| Self::decode_column_error(schema, column_index, e))?;
-                    columns.push(column_index, datum);
-                    appended_columns += 1;
-                }
-                Ok(())
-            })();
-            if row_result.is_err() {
-                rollback_appended_columns(columns, appended_columns);
-            }
-            row_result?;
-            appended_rows += 1;
-        }
-        Ok(appended_rows)
-    }
-
-    fn decode_column_error(
-        schema: &PackedExportTableSchema,
-        output_index: usize,
-        error: impl std::fmt::Display,
-    ) -> crate::Error {
-        ErrorKind::RawMessage(
-            format_args!(
-                "failed to decode column {}: {error}",
-                schema.column_name(output_index)
-            )
-            .to_string(),
-        )
-        .into()
     }
 
     async fn finish(self, scan_decode_elapsed: Duration) -> Result<bool> {

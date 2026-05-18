@@ -174,8 +174,7 @@ impl IcebergColumnBatch {
     /// Build the first Iceberg table metadata for a brand-new table.
     ///
     /// This path normalizes field ids through `with_fresh_field_ids()` before
-    /// invoking Iceberg's new-table metadata builder, so metadata uses the
-    /// same fresh-id authority as the matching parquet path.
+    /// invoking Iceberg's new-table metadata builder.
     pub fn build_table_metadata(
         &self,
         table_location: impl Into<String>,
@@ -895,7 +894,6 @@ impl IcebergTableLocation {
 mod tests {
     use std::sync::Arc;
 
-    use ::parquet::file::reader::{FileReader, SerializedFileReader};
     use engine_traits::GetObjectOptions;
     use iceberg::spec::{
         DataContentType as IcebergSpecDataContentType, DataFileFormat as IcebergSpecDataFileFormat,
@@ -963,7 +961,7 @@ mod tests {
     }
 
     #[test]
-    fn fresh_iceberg_field_ids_match_parquet_and_new_table_metadata() {
+    fn fresh_iceberg_field_ids_match_new_table_metadata() {
         let batch = IcebergColumnBatch {
             database_name: "Analytics".to_owned(),
             table_name: "Orders".to_owned(),
@@ -992,13 +990,6 @@ mod tests {
         assert!(drifted_metadata.current_schema().field_by_id(101).is_none());
 
         let fresh = batch.with_fresh_field_ids().unwrap();
-        let parquet = fresh.encode_parquet_bytes().unwrap();
-        let parquet_reader = SerializedFileReader::new(parquet.bytes.clone()).unwrap();
-        let parquet_fields = parquet_reader
-            .metadata()
-            .file_metadata()
-            .schema()
-            .get_fields();
         let metadata = IcebergSpecTableMetadataBuilder::from_table_creation(
             fresh
                 .to_iceberg_table_creation(table_location.clone())
@@ -1011,14 +1002,6 @@ mod tests {
 
         assert_eq!(fresh.columns[0].field.id, 1);
         assert_eq!(fresh.columns[1].field.id, 2);
-        assert_eq!(
-            parquet_fields[0].get_basic_info().id(),
-            fresh.columns[0].field.id
-        );
-        assert_eq!(
-            parquet_fields[1].get_basic_info().id(),
-            fresh.columns[1].field.id
-        );
         assert_eq!(metadata.current_schema().field_by_id(1).unwrap().name, "id");
         assert_eq!(
             metadata.current_schema().field_by_id(2).unwrap().name,

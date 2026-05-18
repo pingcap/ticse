@@ -144,13 +144,10 @@ pub(crate) mod tidb_to_iceberg {
 pub(crate) mod arrow {
     use arrow_schema::{DataType as ArrowDataType, Field as ArrowField, TimeUnit};
     use chrono::NaiveDate;
-    use tidb_query_datatype::codec::{
-        Datum,
-        mysql::{Decimal, Res as DecimalRes},
-    };
+    use tidb_query_datatype::codec::mysql::{Decimal, Res as DecimalRes};
 
     use super::*;
-    use crate::{ParquetDatumExpectation, ParquetTypeConversionError, TidbDatumType};
+    use crate::ParquetTypeConversionError;
 
     /// Precompiled per-column Arrow target metadata for converting TiDB datums.
     #[derive(Clone, Debug, PartialEq, Eq)]
@@ -209,21 +206,6 @@ pub(crate) mod arrow {
         ParquetTypeConversionError::RequiredFieldNull {
             row_idx,
             column_name: column_name.to_owned(),
-        }
-        .into()
-    }
-
-    pub(crate) fn unexpected_datum(
-        column_name: &str,
-        row_idx: usize,
-        expected: ParquetDatumExpectation,
-        actual: &Datum,
-    ) -> crate::Error {
-        ParquetTypeConversionError::UnexpectedDatum {
-            row_idx,
-            column_name: column_name.to_owned(),
-            expected,
-            actual: TidbDatumType::of(actual),
         }
         .into()
     }

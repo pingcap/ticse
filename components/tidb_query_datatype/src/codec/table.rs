@@ -39,6 +39,8 @@ pub const INDEX_PREFIX_SEP: &[u8] = b"_i";
 pub const SEP_LEN: usize = 2;
 pub const TABLE_PREFIX_LEN: usize = 1;
 pub const TABLE_PREFIX_KEY_LEN: usize = TABLE_PREFIX_LEN + ID_LEN;
+/// Exclusive upper bound sentinel for the full common-handle space.
+pub const COMMON_HANDLE_RANGE_END: &[u8] = &[255];
 // the maximum len of the old encoding of index value.
 pub const MAX_OLD_ENCODED_VALUE_LEN: usize = 9;
 
@@ -245,6 +247,35 @@ pub fn decode_common_handle(mut key: &[u8]) -> Result<&[u8]> {
     check_record_key(key)?;
     key = &key[PREFIX_LEN..];
     Ok(key)
+}
+
+/// Decodes record-key range bounds into handle bounds.
+pub fn decode_record_key_handle_range(
+    start_key: &[u8],
+    end_key: &[u8],
+    is_common_handle: bool,
+) -> Result<(Vec<u8>, Option<Vec<u8>>)> {
+    let handle_range = if is_common_handle {
+        let start_handle = start_key.get(PREFIX_LEN..).unwrap_or_default();
+        let end_handle = if end_key.get(PREFIX_LEN..).unwrap_or_default().is_empty() {
+            COMMON_HANDLE_RANGE_END.to_vec()
+        } else {
+            decode_common_handle(end_key)?.to_vec()
+        };
+        (start_handle.to_vec(), Some(end_handle))
+    } else {
+        let start_handle = decode_int_handle(start_key).unwrap_or(i64::MIN);
+        let end_handle = {
+            let h = decode_int_handle(end_key).unwrap_or(i64::MAX);
+            if h == i64::MAX && end_key.len() > PREFIX_LEN + ID_LEN {
+                None
+            } else {
+                Some(h.to_le_bytes().to_vec())
+            }
+        };
+        (start_handle.to_le_bytes().to_vec(), end_handle)
+    };
+    Ok(handle_range)
 }
 
 /// `encode_index_seek_key` encodes an index value to byte array.

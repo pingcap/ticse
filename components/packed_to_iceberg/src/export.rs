@@ -150,11 +150,6 @@ pub struct IcebergColumnBatch {
 }
 
 impl IcebergColumnBatch {
-    #[allow(dead_code)]
-    pub(crate) fn row_count(&self) -> usize {
-        self.columns.first().map_or(0, |column| column.values.len())
-    }
-
     /// Reassign this batch's field ids to the canonical numbering used when an
     /// Iceberg library creates a brand-new table from scratch.
     ///
@@ -191,17 +186,6 @@ impl IcebergColumnBatch {
             table_name,
             columns,
         })
-    }
-}
-
-pub(crate) fn validate_columnar_shape(columns: &[IcebergColumn]) -> Result<()> {
-    if columns
-        .iter()
-        .all(|c| c.values.len() == columns.first().map_or(0, |column| column.values.len()))
-    {
-        Ok(())
-    } else {
-        Err(ErrorKind::RawMessage("invalid column batch shape".to_string()).into())
     }
 }
 

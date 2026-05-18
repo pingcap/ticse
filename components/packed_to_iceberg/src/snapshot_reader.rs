@@ -165,7 +165,7 @@ impl PackedSnapshotReader {
         let metas = sorted_metas(metas);
         let mut snaps = Vec::with_capacity(metas.len());
         for meta in &metas {
-            let snap = load_snap_from_change_set(&snap_ctx, meta)
+            let snap = load_snap_from_change_set(&snap_ctx, meta, true)
                 .await
                 .map_err(|e| format!("failed to load snapshot for shard {}: {e}", meta.id))?;
             snaps.push(snap);
@@ -199,21 +199,24 @@ impl PackedSnapshotReader {
             return Ok(Vec::new());
         }
 
-        let snaps =
-            match &self.source {
-                PackedSnapshotSource::ChangeSets { snap_ctx, metas } => {
-                    let mut loaded = Vec::new();
-                    for meta in overlapping_metas(metas, start, end) {
-                        loaded.push(load_snap_from_change_set(snap_ctx, meta).await.map_err(
-                            |e| format!("failed to load snapshot for shard {}: {e}", meta.id),
-                        )?);
-                    }
-                    loaded
+        let snaps = match &self.source {
+            PackedSnapshotSource::ChangeSets { snap_ctx, metas } => {
+                let mut loaded = Vec::new();
+                for meta in overlapping_metas(metas, start, end) {
+                    loaded.push(
+                        load_snap_from_change_set(snap_ctx, meta, true)
+                            .await
+                            .map_err(|e| {
+                                format!("failed to load snapshot for shard {}: {e}", meta.id)
+                            })?,
+                    );
                 }
-                PackedSnapshotSource::CachedShards { snaps } => {
-                    overlapping_snaps(snaps, start, end).cloned().collect()
-                }
-            };
+                loaded
+            }
+            PackedSnapshotSource::CachedShards { snaps } => {
+                overlapping_snaps(snaps, start, end).cloned().collect()
+            }
+        };
 
         let mut ranges = Vec::new();
         let mut seek_key = start.to_vec();
@@ -367,7 +370,8 @@ pub(crate) async fn load_snapshot_range_from_change_set(
     start: &[u8],
     end: &[u8],
 ) -> Result<Option<PackedSnapshotRange>, String> {
-    let snap = load_snap_from_change_set(snap_ctx, meta)
+    let write_cf_only = meta.columnar_table_ids.is_empty() && !meta.schema.is_valid();
+    let snap = load_snap_from_change_set(snap_ctx, meta, write_cf_only)
         .await
         .map_err(|e| format!("failed to load snapshot for shard {}: {e}", meta.id))?;
     PackedSnapshotRange::from_covered_range(snap, start, end)
@@ -376,7 +380,8 @@ pub(crate) async fn load_snapshot_range_from_change_set(
 async fn load_snap_from_change_set(
     snap_ctx: &SnapCtx,
     meta: &ShardMeta,
+    write_cf_only: bool,
 ) -> kvengine::Result<SnapAccess> {
     let tag = format!("packed_snapshot_reader_{}", meta.tag());
-    SnapAccess::from_change_set(&tag, snap_ctx, meta.to_change_set(), true).await
+    SnapAccess::from_change_set(&tag, snap_ctx, meta.to_change_set(), write_cf_only).await
 }

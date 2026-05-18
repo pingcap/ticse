@@ -468,6 +468,52 @@ fn publish_playground_tpcc_table(
     }
 }
 
+fn publish_playground_tpcc_table_with_cpu_profile(
+    dfs: Arc<dyn Dfs>,
+    mut ctx: PackedExportContext,
+    table: ResolvedExportTable,
+    warehouse_root: String,
+    profile_dir: &str,
+) -> PlaygroundTpccTableExportReport {
+    let runtime_dfs = dfs.clone();
+    let table_name = format!("{}.{}", table.database_name, table.table_info.name.o);
+    let (report_tx, report_rx) = std::sync::mpsc::channel();
+    let profile = runtime_dfs
+        .get_runtime()
+        .block_on(tikv::server::status_server::start_one_cpu_profile(
+            async move {
+                let handle = std::thread::spawn(move || {
+                    publish_playground_tpcc_table(dfs.as_ref(), &mut ctx, &table, &warehouse_root)
+                });
+                let report = handle
+                    .join()
+                    .map_err(|_| "profiled export worker panicked".to_owned())?;
+                report_tx
+                    .send(report)
+                    .map_err(|_| "failed to send profiled export report".to_owned())?;
+                Ok(())
+            },
+            env::var("PACKED_TO_ICEBERG_PLAYGROUND_CPU_PROFILE_HZ")
+                .ok()
+                .map(|value| value.parse::<i32>().unwrap())
+                .unwrap_or(99),
+            true,
+        ))
+        .unwrap();
+    fs::create_dir_all(profile_dir).unwrap();
+    let profile_path = format!(
+        "{}/packed_to_iceberg_{}.pb",
+        profile_dir.trim_end_matches('/'),
+        table_name.replace('.', "_")
+    );
+    fs::write(&profile_path, profile).unwrap();
+    eprintln!(
+        "Playground cpu_profile table={} pprof={}",
+        table_name, profile_path
+    );
+    report_rx.recv().unwrap()
+}
+
 fn print_playground_tpcc_table_report(report: &PlaygroundTpccTableExportReport) {
     let scan_decode_seconds = report
         .data_file_timings
@@ -1005,7 +1051,17 @@ fn Playground_export_real_tpcc300_customer_to_parquet_with_shard_report() {
         Uuid::new_v4()
     );
 
-    let report = publish_playground_tpcc_table(dfs.as_ref(), &mut ctx, &table, &warehouse_root);
+    let report = if let Ok(profile_dir) = env::var("PACKED_TO_ICEBERG_PLAYGROUND_CPU_PROFILE_DIR") {
+        publish_playground_tpcc_table_with_cpu_profile(
+            dfs.clone(),
+            ctx,
+            table.clone(),
+            warehouse_root.clone(),
+            &profile_dir,
+        )
+    } else {
+        publish_playground_tpcc_table(dfs.as_ref(), &mut ctx, &table, &warehouse_root)
+    };
     print_playground_tpcc_table_report(&report);
 
     assert!(report.table_name.eq_ignore_ascii_case("test.customer"));
@@ -1044,7 +1100,17 @@ fn Playground_export_real_tpcc300_selected_business_table_to_parquet_with_shard_
         Uuid::new_v4()
     );
 
-    let report = publish_playground_tpcc_table(dfs.as_ref(), &mut ctx, &table, &warehouse_root);
+    let report = if let Ok(profile_dir) = env::var("PACKED_TO_ICEBERG_PLAYGROUND_CPU_PROFILE_DIR") {
+        publish_playground_tpcc_table_with_cpu_profile(
+            dfs.clone(),
+            ctx,
+            table.clone(),
+            warehouse_root.clone(),
+            &profile_dir,
+        )
+    } else {
+        publish_playground_tpcc_table(dfs.as_ref(), &mut ctx, &table, &warehouse_root)
+    };
     print_playground_tpcc_table_report(&report);
 
     assert!(

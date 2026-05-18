@@ -29,6 +29,7 @@ const UNSPECIFIED_INDEX_COLUMN_LENGTH: isize = -1;
 /// this schema.
 #[derive(Debug)]
 pub(crate) struct PackedExportTableSchema {
+    table_id: i64,
     database_name: String,
     table_name: String,
     columns: Box<[PackedExportColumnSchema]>,
@@ -114,6 +115,7 @@ impl PackedExportTableSchema {
             .into_boxed_slice();
 
         Ok(Self {
+            table_id: table.table_info.id,
             database_name: table.database_name.clone(),
             table_name: table.table_info.name.o.clone(),
             columns,
@@ -125,16 +127,16 @@ impl PackedExportTableSchema {
         })
     }
 
+    pub(crate) fn table_id(&self) -> i64 {
+        self.table_id
+    }
+
     pub(crate) fn database_name(&self) -> &str {
         &self.database_name
     }
 
     pub(crate) fn table_name(&self) -> &str {
         &self.table_name
-    }
-
-    pub(crate) fn column_count(&self) -> usize {
-        self.columns.len()
     }
 
     pub(crate) fn arrow_schema(&self) -> ArrowSchemaRef {
@@ -151,6 +153,10 @@ impl PackedExportTableSchema {
 
     pub(crate) fn tipb_columns(&self) -> impl Iterator<Item = &tipb::ColumnInfo> {
         self.columns.iter().map(|column| &column.tipb_column)
+    }
+
+    pub(crate) fn tipb_column(&self, index: usize) -> &tipb::ColumnInfo {
+        &self.columns[index].tipb_column
     }
 
     pub(crate) fn primary_column_ids(&self) -> &[i64] {

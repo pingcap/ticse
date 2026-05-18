@@ -6,7 +6,7 @@
 //! and owns the selected columns, TiPB scan columns, Iceberg schema, Arrow
 //! schema, and Arrow value codecs. Decoded scan batches remain data-only.
 //! `iceberg_files::data` owns table-scan decoding, Arrow builders, and
-//! appending decoded datums into Arrow record batches.
+//! appending decoded vectors into Arrow record batches.
 //! TiDB-type-to-Iceberg-primitive mapping is centralized in
 //! `type_codec::tidb_to_iceberg`; Arrow codec/conversion helpers are
 //! centralized in `type_codec::arrow`. Parquet files are written through
