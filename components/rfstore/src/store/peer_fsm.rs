@@ -1468,7 +1468,7 @@ impl<'a> PeerMsgHandler<'a> {
             self.peer.peer_stat.approximate_size = cmp::max(estimated_size, 1);
             self.peer.peer_stat.approximate_keys = estimated_entries;
             self.peer.peer_stat.approximate_kv_size = estimated_kv_size;
-            self.peer.peer_stat.approximate_ia_kv_size = Some(estimated_ia_kv_size);
+            self.peer.peer_stat.approximate_ia_kv_size = estimated_ia_kv_size;
             self.peer.peer_stat.approximate_columnar_size = estimated_columnar_size;
             self.peer.peer_stat.approximate_columnar_kv_size = estimated_columnar_kv_size;
 
@@ -1558,7 +1558,6 @@ impl<'a> PeerMsgHandler<'a> {
     fn adjust_peer_stat_for_storage_class(&mut self, shard: &Shard) {
         if shard.get_storage_class_spec().can_be_ia() {
             let region_split_size = self.ctx.cfg.region_split_size.0;
-            let ia_kv_size_discount = self.ctx.cfg.ia_kv_size_discount;
             let peer_stat = &mut self.peer.peer_stat;
 
             // Adjust region size to prevent merge when the region is on the boundary of
@@ -1569,30 +1568,7 @@ impl<'a> PeerMsgHandler<'a> {
                 peer_stat.approximate_size =
                     cmp::max(peer_stat.approximate_size, region_split_size);
             }
-
-            // `ia_kv_size_discount == 0.0` means "do not discount IA", so we keep the
-            // IA split for downstream standard/IA reporting. Any non-zero discount
-            // keeps the legacy discounted kv size behavior and drops the IA split so
-            // downstream reporting stays on the old single-bucket accounting path.
-            if ia_kv_size_discount != 0.0 {
-                let approximate_ia_kv_size = peer_stat.approximate_ia_kv_size.unwrap_or_default();
-                peer_stat.approximate_kv_size = Self::calc_kv_size_for_storage_class(
-                    peer_stat.approximate_kv_size,
-                    approximate_ia_kv_size,
-                    ia_kv_size_discount,
-                );
-                peer_stat.approximate_ia_kv_size = None;
-            }
         }
-    }
-
-    fn calc_kv_size_for_storage_class(
-        estimated_kv_size: u64,
-        estimated_ia_kv_size: u64,
-        ia_kv_size_discount: f64,
-    ) -> u64 {
-        estimated_kv_size.saturating_sub(estimated_ia_kv_size)
-            + (estimated_ia_kv_size as f64 * ia_kv_size_discount) as u64
     }
 
     fn schedule_ask_split(
@@ -3547,32 +3523,4 @@ fn lock_infos_to_key_errors(lock_infos: Vec<kvrpcpb::LockInfo>) -> Vec<kvrpcpb::
         key_errors.push(key_error);
     }
     key_errors
-}
-
-#[cfg(test)]
-mod tests {
-    use super::PeerMsgHandler;
-
-    #[test]
-    fn test_calc_kv_size_for_storage_class() {
-        let ia_kv_size_discount = 0.5;
-
-        let cases = vec![
-            (0, 0, 0),
-            (100, 0, 100),
-            (100, 50, 75),
-            (100, 100, 50),
-            (100, 200, 100),
-        ];
-        for (estimated_kv_size, estimated_ia_kv_size, expect) in cases {
-            assert_eq!(
-                PeerMsgHandler::calc_kv_size_for_storage_class(
-                    estimated_kv_size,
-                    estimated_ia_kv_size,
-                    ia_kv_size_discount
-                ),
-                expect,
-            );
-        }
-    }
 }
