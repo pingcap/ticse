@@ -10444,10 +10444,15 @@ where
             let remaining_output_budget = self
                 .max_resp_size
                 .saturating_sub(response_size_tracker.total_size(&out));
+            // Selection output is intermediate predicate state, not emitted response data.
+            // Keep its limit stable for the whole request so predicate evaluation does not
+            // depend on how full the current response batch already is; projection uses the
+            // remaining response budget because projected bytes are actually returned.
+            let selection_output_budget = self.max_resp_size;
 
             if self.req.has_selection()
                 && !row_matches_selection_with_output_limit(
-                    self.max_resp_size,
+                    selection_output_budget,
                     self.req.get_selection(),
                     self.req.get_table(),
                     &row,
