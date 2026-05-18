@@ -107,13 +107,6 @@ And for a deeper internal component view:
 - `components/rfengine/MAINTAINER_GUIDE.md`
 - `components/cloud_worker/MAINTAINER_GUIDE.md`
 
-## Notes
-
-This repository is large and multi-component. In practice, most development and
-review work is feature- or component-oriented rather than “read everything from
-top to bottom”. The architecture and feature docs above are intended to provide
-the shortest path to a useful mental model.
-
 ## Licensing
 
 - The original top-level license text is now preserved in [`THIRD-PARTY-LICENSE`](THIRD-PARTY-LICENSE).
