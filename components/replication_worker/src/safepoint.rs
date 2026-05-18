@@ -217,6 +217,11 @@ impl KeyspaceContext {
             keyspace_safepoint_removed: false,
         }
     }
+
+    fn sync(&mut self, updated_ctx: Self) {
+        self.last_rep_gc_safepoint = updated_ctx.last_rep_gc_safepoint;
+        self.keyspace_safepoint_removed = updated_ctx.keyspace_safepoint_removed
+    }
 }
 
 struct ServiceSafepointRunner {
@@ -389,7 +394,7 @@ impl ServiceSafepointRunner {
         )
         .await?;
         if let Some(ks) = self.mut_keyspace(keyspace_id) {
-            ks.last_rep_gc_safepoint = updated_ctx.last_rep_gc_safepoint;
+            ks.sync(updated_ctx);
         }
         Ok(())
     }
@@ -430,7 +435,7 @@ impl ServiceSafepointRunner {
                     let Some(ks) = self.mut_keyspace(keyspace_id) else {
                         continue;
                     };
-                    ks.last_rep_gc_safepoint = updated_ctx.last_rep_gc_safepoint;
+                    ks.sync(updated_ctx);
                 }
                 Err(err) => {
                     warn!("ServiceSafepointManager: sync_changefeeds_from_ticdc failed: {:?}", err; "keyspace" => keyspace_id);
