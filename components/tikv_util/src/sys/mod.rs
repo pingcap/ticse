@@ -10,15 +10,14 @@ pub mod ioload;
 pub mod thread;
 
 // re-export some traits for ease of use
-#[cfg(target_os = "linux")]
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::{
+    path::Path,
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 use fail::fail_point;
 #[cfg(target_os = "linux")]
 use lazy_static::lazy_static;
-#[cfg(target_os = "linux")]
-use mnt::get_mount;
 use sysinfo::RefreshKind;
 pub use sysinfo::{CpuExt, DiskExt, NetworkExt, ProcessExt, SystemExt};
 
@@ -227,19 +226,33 @@ pub fn cache_line_size(level: usize) -> Option<u64> {
 }
 
 #[cfg(target_os = "linux")]
-pub fn path_in_diff_mount_point(path1: &str, path2: &str) -> bool {
-    if path1.is_empty() || path2.is_empty() {
+pub fn path_in_diff_mount_point(path1: impl AsRef<Path>, path2: impl AsRef<Path>) -> bool {
+    let (path1, path2) = (path1.as_ref(), path2.as_ref());
+    let empty_path = |path: &Path| path.to_str().is_some_and(|path| path.is_empty());
+    if empty_path(path1) || empty_path(path2) {
         return false;
     }
-    let path1 = PathBuf::from(path1);
-    let path2 = PathBuf::from(path2);
-    match (get_mount(&path1), get_mount(&path2)) {
-        (Err(e1), _) => {
-            warn!("Get mount point error for path {}, {}", path1.display(), e1);
+    let get_mount = |path| -> std::io::Result<_> {
+        let mounts = std::fs::File::open("/proc/mounts")?;
+        let mount_point = get_path_mount_point(Box::new(std::io::BufReader::new(mounts)), path);
+        Ok(mount_point)
+    };
+
+    match (get_mount(path1), get_mount(path2)) {
+        (Err(error), _) => {
+            warn!(
+                "Get mount point error for path {}, {}",
+                path1.display(),
+                error
+            );
             false
         }
-        (_, Err(e2)) => {
-            warn!("Get mount point error for path {}, {}", path2.display(), e2);
+        (_, Err(error)) => {
+            warn!(
+                "Get mount point error for path {}, {}",
+                path2.display(),
+                error
+            );
             false
         }
         (Ok(None), _) => {
@@ -255,8 +268,53 @@ pub fn path_in_diff_mount_point(path1: &str, path2: &str) -> bool {
 }
 
 #[cfg(not(target_os = "linux"))]
-pub fn path_in_diff_mount_point(_path1: &str, _path2: &str) -> bool {
+pub fn path_in_diff_mount_point(_path1: impl AsRef<Path>, _path2: impl AsRef<Path>) -> bool {
     false
+}
+
+#[cfg(target_os = "linux")]
+fn get_path_mount_point(mounts: Box<dyn std::io::BufRead>, path: &Path) -> Option<String> {
+    use std::io::BufRead;
+
+    // (fs_file, mount point)
+    let mut result = None;
+    // Each filesystem is described on a separate line. Fields on each line are
+    // separated by tabs or spaces. Lines starting with '#' are comments.
+    // Blank lines are ignored.
+    // See man 5 fstab.
+    for line in mounts.lines() {
+        let line = match line {
+            Ok(line) => line,
+            Err(error) => {
+                warn!("fail to read mounts line, error {}", error);
+                continue;
+            }
+        };
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+
+        let mut field_index = 0;
+        for field in line.split(&[' ', '\t']) {
+            if field.is_empty() {
+                continue;
+            }
+            if field_index == 1 {
+                if path.starts_with(field)
+                    && result
+                        .as_ref()
+                        .map_or(0, |current: &(String, String)| current.0.len())
+                        < field.len()
+                {
+                    result = Some((field.to_owned(), line.clone()));
+                }
+                break;
+            }
+            field_index += 1;
+        }
+    }
+
+    result.map(|(_, line)| line)
 }
 
 pub fn set_memory_usage_for_test(usage: u64) {

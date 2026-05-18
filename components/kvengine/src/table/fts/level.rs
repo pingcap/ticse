@@ -47,8 +47,8 @@ impl std::fmt::Debug for FtsLevels {
                             f,
                             "{} [{}, {}]",
                             file.id(),
-                            hexhex::hex(file.props().get_smallest_lp_key()),
-                            hexhex::hex(file.props().get_largest_lp_key())
+                            hex::encode(file.props().get_smallest_lp_key()),
+                            hex::encode(file.props().get_largest_lp_key())
                         )
                     });
                 }
@@ -58,7 +58,7 @@ impl std::fmt::Debug for FtsLevels {
                 let mut map = f.debug_map();
                 for (lp_key, files) in &self.l2 {
                     map.entry(
-                        &hexhex::hex(lp_key),
+                        &hex::encode(lp_key),
                         &files.iter().map(|file| file.id()).collect::<Vec<u64>>(),
                     );
                 }
@@ -143,15 +143,15 @@ impl FtsLevels {
                 "Overlapping L1 files after modification: id={} [lp: {}, {}] [key: {}, {}] \
                  overlap id={} [lp: {}, {}] [key: {}, {}]",
                 prev.id(),
-                hexhex::hex(prev_props.get_smallest_lp_key()),
-                hexhex::hex(prev_props.get_largest_lp_key()),
-                hexhex::hex(prev_props.get_smallest_key()),
-                hexhex::hex(prev_props.get_biggest_key()),
+                hex::encode(prev_props.get_smallest_lp_key()),
+                hex::encode(prev_props.get_largest_lp_key()),
+                hex::encode(prev_props.get_smallest_key()),
+                hex::encode(prev_props.get_biggest_key()),
                 curr.id(),
-                hexhex::hex(curr_props.get_smallest_lp_key()),
-                hexhex::hex(curr_props.get_largest_lp_key()),
-                hexhex::hex(curr_props.get_smallest_key()),
-                hexhex::hex(curr_props.get_biggest_key()),
+                hex::encode(curr_props.get_smallest_lp_key()),
+                hex::encode(curr_props.get_largest_lp_key()),
+                hex::encode(curr_props.get_smallest_key()),
+                hex::encode(curr_props.get_biggest_key()),
             );
         }
     }
