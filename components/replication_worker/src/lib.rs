@@ -25,6 +25,7 @@ pub use apply_observer::{CdcApplyObserver, RegionEvents};
 use async_trait::async_trait;
 use bytes::Bytes;
 use cdc::{Conn, ConnId};
+use collections::HashMap;
 pub use error::{Error, Result};
 use futures::{SinkExt, TryFutureExt, TryStreamExt, future};
 use grpcio::{DuplexSink, RequestStream, RpcContext, RpcStatus, RpcStatusCode, UnarySink};
@@ -205,6 +206,11 @@ impl Default for SafepointConfig {
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct KeyspaceStates {
+    /// Compatibility-only field kept so rollback binaries can still deserialize
+    /// manifest state written by newer binaries. Runtime changefeed state comes
+    /// from TiCDC instead of this local manifest.
+    #[serde(default)]
+    pub(crate) feeds: HashMap<String, String>,
     pub(crate) pd_url: String,
     pub(crate) cdc_addr: String,
 
@@ -362,30 +368,6 @@ pub enum CdcMsg {
         cb: Box<dyn FnOnce(Result<Vec<u64>>) + Send>,
     },
     Stop,
-}
-
-#[cfg(test)]
-mod tests {
-    use super::KeyspaceStates;
-
-    #[test]
-    fn test_keyspace_states_deserialize_ignores_legacy_feeds() {
-        let states: KeyspaceStates = serde_json::from_str(
-            r#"{
-                "feeds": {"cf-1": "{\"changefeed_id\":\"cf-1\"}"},
-                "pd_url": "http://127.0.0.1:2379",
-                "cdc_addr": "127.0.0.1:8300",
-                "pd_sts_name": "pd-0",
-                "cdc_sts_name": "cdc-0"
-            }"#,
-        )
-        .unwrap();
-
-        assert_eq!(states.pd_url, "http://127.0.0.1:2379");
-        assert_eq!(states.cdc_addr, "127.0.0.1:8300");
-        assert_eq!(states.pd_sts_name, "pd-0");
-        assert_eq!(states.cdc_sts_name, "cdc-0");
-    }
 }
 
 /// Explicit target selector for replication-worker unsafe recover clear.
@@ -1142,5 +1124,79 @@ fn convert_lock_info(mut lock: kvproto::kvrpcpb::LockInfo) -> TxnLockInfo {
         secondaries: lock.take_secondaries().into_iter().collect(),
         duration_to_last_update_ms: lock.get_duration_to_last_update_ms(),
         is_txn_file: lock.get_is_txn_file(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::KeyspaceStates;
+
+    #[test]
+    fn test_keyspace_states_deserialize_legacy_feeds_for_compat() {
+        let states: KeyspaceStates = serde_json::from_str(
+            r#"{
+                "feeds": {"cf-1": "{\"changefeed_id\":\"cf-1\"}"},
+                "pd_url": "http://127.0.0.1:2379",
+                "cdc_addr": "127.0.0.1:8300",
+                "pd_sts_name": "pd-0",
+                "cdc_sts_name": "cdc-0"
+            }"#,
+        )
+        .unwrap();
+
+        assert_eq!(states.feeds.len(), 1);
+        assert_eq!(
+            states.feeds.get("cf-1").unwrap(),
+            "{\"changefeed_id\":\"cf-1\"}"
+        );
+        assert_eq!(states.pd_url, "http://127.0.0.1:2379");
+        assert_eq!(states.cdc_addr, "127.0.0.1:8300");
+        assert_eq!(states.pd_sts_name, "pd-0");
+        assert_eq!(states.cdc_sts_name, "cdc-0");
+    }
+
+    #[test]
+    fn test_keyspace_states_deserialize_missing_feeds_defaults_empty() {
+        let states: KeyspaceStates = serde_json::from_str(
+            r#"{
+                "pd_url": "http://127.0.0.1:2379",
+                "cdc_addr": "127.0.0.1:8300",
+                "pd_sts_name": "pd-0",
+                "cdc_sts_name": "cdc-0"
+            }"#,
+        )
+        .unwrap();
+
+        assert!(states.feeds.is_empty());
+        assert_eq!(states.pd_url, "http://127.0.0.1:2379");
+        assert_eq!(states.cdc_addr, "127.0.0.1:8300");
+        assert_eq!(states.pd_sts_name, "pd-0");
+        assert_eq!(states.cdc_sts_name, "cdc-0");
+    }
+
+    #[test]
+    fn test_keyspace_states_serialize_includes_legacy_feeds_for_rollback() {
+        let states = KeyspaceStates {
+            pd_url: "http://127.0.0.1:2379".to_owned(),
+            cdc_addr: "127.0.0.1:8300".to_owned(),
+            pd_sts_name: "pd-0".to_owned(),
+            cdc_sts_name: "cdc-0".to_owned(),
+            ..Default::default()
+        };
+
+        let encoded = states.marshal();
+        let value: serde_json::Value = serde_json::from_slice(&encoded).unwrap();
+
+        assert_eq!(value.get("feeds"), Some(&serde_json::json!({})));
+        assert_eq!(
+            value.get("pd_url"),
+            Some(&serde_json::json!("http://127.0.0.1:2379"))
+        );
+        assert_eq!(
+            value.get("cdc_addr"),
+            Some(&serde_json::json!("127.0.0.1:8300"))
+        );
+        assert_eq!(value.get("pd_sts_name"), Some(&serde_json::json!("pd-0")));
+        assert_eq!(value.get("cdc_sts_name"), Some(&serde_json::json!("cdc-0")));
     }
 }
