@@ -468,32 +468,22 @@ impl ServiceSafepointRunner {
                 let now = TimeStamp::now();
                 let gc_view = ChangefeedGcView::new(feeds_list.items, now, gc_ttl);
 
-                if gc_view.has_zero_checkpoint {
-                    warn!("ServiceSafepointManager: skip safepoint update due to zero checkpoint";
+                let min_checkpoint_ts_opt = gc_view.min_synced_checkpoint_ts();
+                if let Some(min_checkpoint_ts) = min_checkpoint_ts_opt {
+                    info!("ServiceSafepointManager: sync_changefeeds";
+                        "min_checkpoint_ts" => min_checkpoint_ts,
+                        "feeds" => ?gc_view.synced_feeds,
                         "keyspace" => ctx.keyspace_id);
-                    REP_SAFEPOINT_EVENTS_COUNTER
-                        .with_label_values(&["warn", &keyspace_str, "zero_checkpoint_tso"])
-                        .inc();
-                }
-
-                if !gc_view.has_zero_checkpoint {
-                    let min_checkpoint_ts_opt = gc_view.min_synced_checkpoint_ts();
-                    if let Some(min_checkpoint_ts) = min_checkpoint_ts_opt {
-                        info!("ServiceSafepointManager: sync_changefeeds";
-                            "min_checkpoint_ts" => min_checkpoint_ts,
-                            "feeds" => ?gc_view.synced_feeds,
-                            "keyspace" => ctx.keyspace_id);
-                        // Update the keyspace even if safepoint not changed, to extend the TTL.
-                        Self::update_keyspace_safepoint(
-                            pd,
-                            ctx.keyspace_id,
-                            gc_service_id.clone(),
-                            min_checkpoint_ts,
-                            gc_ttl,
-                        )
-                        .await;
-                        ctx.keyspace_safepoint_removed = false;
-                    }
+                    // Update the keyspace even if safepoint not changed, to extend the TTL.
+                    Self::update_keyspace_safepoint(
+                        pd,
+                        ctx.keyspace_id,
+                        gc_service_id.clone(),
+                        min_checkpoint_ts,
+                        gc_ttl,
+                    )
+                    .await;
+                    ctx.keyspace_safepoint_removed = false;
                 }
 
                 if !gc_view.expired_feeds.is_empty() {
@@ -523,10 +513,7 @@ impl ServiceSafepointRunner {
                 }
 
                 #[allow(clippy::collapsible_if)]
-                if !gc_view.has_zero_checkpoint
-                    && gc_view.synced_feeds.is_empty()
-                    && !ctx.keyspace_safepoint_removed
-                {
+                if gc_view.synced_feeds.is_empty() && !ctx.keyspace_safepoint_removed {
                     if Self::remove_keyspace_safepoint_async(pd, ctx.keyspace_id, gc_service_id)
                         .await
                         .is_ok()
@@ -682,20 +669,14 @@ impl RunnableWithTimer for ServiceSafepointRunner {
 struct ChangefeedGcView {
     synced_feeds: Vec<ReplicationTaskItem>,
     expired_feeds: Vec<ReplicationTaskItem>,
-    has_zero_checkpoint: bool,
 }
 
 impl ChangefeedGcView {
     fn new(feeds: Vec<ReplicationTaskItem>, now: TimeStamp, gc_ttl: Duration) -> Self {
-        let mut synced_feeds = Vec::new();
+        let mut synced_feeds = Vec::with_capacity(feeds.len());
         let mut expired_feeds = Vec::new();
-        let mut has_zero_checkpoint = false;
 
         for feed in feeds {
-            if feed.checkpoint_tso == 0 {
-                has_zero_checkpoint = true;
-                continue;
-            }
             if now.duration_since(TimeStamp::new(feed.checkpoint_tso)) <= gc_ttl {
                 synced_feeds.push(feed);
             } else {
@@ -706,7 +687,6 @@ impl ChangefeedGcView {
         Self {
             synced_feeds,
             expired_feeds,
-            has_zero_checkpoint,
         }
     }
 
@@ -755,21 +735,6 @@ mod tests {
         assert_eq!(view.synced_feeds[0].id, "finished");
         assert_eq!(view.synced_feeds[1].id, "unknown");
         assert!(view.expired_feeds.is_empty());
-        assert!(!view.has_zero_checkpoint);
-    }
-
-    #[test]
-    fn test_changefeed_gc_view_zero_checkpoint_marks_sync_incomplete() {
-        let now = TimeStamp::compose(chrono::Utc::now().timestamp_millis() as u64, 0);
-        let view = ChangefeedGcView::new(
-            vec![feed("cf-1", "normal", 0)],
-            now,
-            Duration::from_secs(60),
-        );
-
-        assert!(view.synced_feeds.is_empty());
-        assert!(view.expired_feeds.is_empty());
-        assert!(view.has_zero_checkpoint);
     }
 
     #[test]
