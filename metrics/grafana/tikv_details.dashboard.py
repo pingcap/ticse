@@ -644,6 +644,22 @@ def Cluster() -> RowPanel:
             )
         ]
     )
+    layout.row(
+        [
+            graph_panel(
+                title="Dfs Worker Healthy",
+                targets=[
+                    target(
+                        expr=expr_simple("raft_engine_dfs_worker_healthy"),
+                        legend_format="{{instance}}",
+                    ),
+                ],
+                fill=0,
+                fill_gradient=0,
+                legend=graph_legend(max=False, sort_desc=False),
+            )
+        ]
+    )
     return layout.row_panel
 
 
@@ -3778,6 +3794,133 @@ def SchedulerWorkerPool() -> RowPanel:
         ]
     )
 
+    return layout.row_panel
+
+
+def TxnFile() -> RowPanel:
+    layout = Layout(title="Txn File")
+    layout.row(
+        [
+            graph_panel(
+                title="Scheduler reject prewrite",
+                description="The total number of txn-file prewrites rejected by lock limit.",
+                yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
+                legend=graph_legend(max=False),
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "tikv_scheduler_txn_file_prewrite_reject_by_lock_limit_total"
+                        ),
+                        legend_format="{{instance}}",
+                        hide=True,
+                    ),
+                    target(
+                        expr=expr_sum_rate(
+                            "tikv_scheduler_txn_file_prewrite_reject_by_lock_limit_total",
+                            by_labels=[],
+                        ),
+                        legend_format="total",
+                    ),
+                ],
+            ),
+            graph_panel(
+                title="Denied split",
+                description="The number of split attempts denied by txn-file locks.",
+                yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
+                legend=graph_legend(max=False),
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "tikv_rfstore_txn_file_split_denied_regions_total",
+                            by_labels=["phase"],
+                        ),
+                        legend_format="regions - {{phase}}",
+                    ),
+                    target(
+                        expr=expr_sum_rate(
+                            "tikv_rfstore_txn_file_split_denied_locks_total",
+                            by_labels=["phase"],
+                        ),
+                        legend_format="locks - {{phase}}",
+                    ),
+                ],
+            ),
+        ]
+    )
+    layout.row(
+        [
+            graph_panel(
+                title="Resolve locks",
+                description="The rate of active txn-file locks resolved by result.",
+                yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
+                legend=graph_legend(max=False),
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "tikv_rfstore_txn_file_active_resolve_locks_total",
+                            by_labels=["result"],
+                        ),
+                    ),
+                ],
+            ),
+            graph_panel(
+                title="Resolve locks tasks",
+                description="The active txn-file lock resolve task scheduling rate and current task gauges.",
+                yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
+                legend=graph_legend(max=False),
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "tikv_rfstore_txn_file_active_resolve_schedule_total",
+                            by_labels=["result"],
+                        ),
+                        legend_format="schedule - {{result}}",
+                    ),
+                    target(
+                        expr=expr_sum(
+                            "tikv_rfstore_txn_file_active_resolve_running_tasks",
+                            by_labels=[],
+                        ),
+                        legend_format="running tasks",
+                    ),
+                    target(
+                        expr=expr_avg(
+                            "tikv_rfstore_txn_file_active_resolve_concurrency_limit",
+                            by_labels=[],
+                        ),
+                        legend_format="concurrency limit",
+                    ),
+                ],
+            ),
+        ]
+    )
+    layout.row(
+        [
+            graph_panel(
+                title="Resolve locks duration",
+                description="The duration of active txn-file lock resolve tasks.",
+                yaxes=yaxes(left_format=UNITS.SECONDS),
+                line_width=2,
+                targets=[
+                    target(
+                        expr=expr_histogram_quantile(
+                            0.99,
+                            "tikv_rfstore_txn_file_active_resolve_task_duration_seconds",
+                        ),
+                        legend_format="99%",
+                    ),
+                    target(
+                        expr=expr_histogram_quantile(
+                            0.50,
+                            "tikv_rfstore_txn_file_active_resolve_task_duration_seconds",
+                        ),
+                        legend_format="50%",
+                        hide=True,
+                    ),
+                ],
+            ),
+        ]
+    )
     return layout.row_panel
 
 
@@ -9484,6 +9627,7 @@ dashboard = Dashboard(
         CoprocessorDetail(),
         UnifiedReadPool(),
         # Transaction
+        TxnFile(),
         GC(),
         PessimisticLocking(),
         # Background Tasks
