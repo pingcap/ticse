@@ -1,6 +1,7 @@
 // Copyright 2026 PingCAP, Inc.
 
 use std::{
+    borrow::Cow,
     cell::Cell,
     cmp::Ordering,
     collections::BTreeMap,
@@ -62,7 +63,6 @@ const DB9_CODEC_VERSION: u32 = 1;
 // Requests override this with their configured cop_max_resp_size; the default
 // keeps direct unit-test evaluator calls protected.
 const DEFAULT_MAX_STRING_OUTPUT_BYTES: usize = 32 * 1024 * 1024;
-const DEFAULT_MAX_STORED_ROW_DECODE_BYTES: u64 = DEFAULT_MAX_STRING_OUTPUT_BYTES as u64;
 const MAX_STORED_ROW_DECODE_BYTES_CAP: u64 = 64 * 1024 * 1024;
 const DATE_NEG_INFINITY_DAYS: i32 = i32::MIN;
 const DATE_POS_INFINITY_DAYS: i32 = i32::MAX;
@@ -94,6 +94,10 @@ fn validate_codec_version(codec_version: u32) -> Result<()> {
         )));
     }
     Ok(())
+}
+
+fn max_stored_row_decode_bytes_for_response(max_resp_size: u64) -> u64 {
+    max_resp_size.min(MAX_STORED_ROW_DECODE_BYTES_CAP)
 }
 
 fn db9_function_name_supported_by_surface(function_name: &str) -> bool {
@@ -1651,10 +1655,7 @@ where
     }
 
     fn max_stored_row_decode_bytes(&self) -> u64 {
-        self.max_resp_size.clamp(
-            DEFAULT_MAX_STORED_ROW_DECODE_BYTES,
-            MAX_STORED_ROW_DECODE_BYTES_CAP,
-        )
+        max_stored_row_decode_bytes_for_response(self.max_resp_size)
     }
 
     fn scanner(&mut self) -> Result<&mut RangesScanner<TikvStorage<CloudStore<S>>, ApiV1>> {
@@ -4502,6 +4503,16 @@ fn decode_stored_row_enforces_byte_limit_before_allocating() {
             && err.to_string().contains("exceeds decode limit"),
         "unexpected error: {}",
         err
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn stored_row_decode_limit_honors_response_budget() {
+    assert_eq!(max_stored_row_decode_bytes_for_response(1024), 1024);
+    assert_eq!(
+        max_stored_row_decode_bytes_for_response(MAX_STORED_ROW_DECODE_BYTES_CAP + 1),
+        MAX_STORED_ROW_DECODE_BYTES_CAP
     );
 }
 
@@ -10297,14 +10308,14 @@ where
                 batch_bytes = batch_bytes.saturating_add(row_bytes.len());
                 self.exec_stats.read_bytes =
                     self.exec_stats.read_bytes.saturating_add(row_bytes.len());
-                row_bytes
+                Cow::Owned(row_bytes)
             } else {
                 let stats = out.mut_stats();
                 stats.set_scanned_rows(stats.get_scanned_rows() + 1);
-                kv.value().to_vec()
+                Cow::Borrowed(kv.value())
             };
 
-            let row = decode_stored_row(&row_bytes, self.max_stored_row_decode_bytes())?;
+            let row = decode_stored_row(row_bytes.as_ref(), self.max_stored_row_decode_bytes())?;
             {
                 let stats = out.mut_stats();
                 stats.set_decoded_rows(stats.get_decoded_rows() + 1);

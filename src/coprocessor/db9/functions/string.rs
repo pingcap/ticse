@@ -22,16 +22,15 @@ pub(in super::super) fn eval_left_function(
         _ => return Ok(StoredValue::Null),
     };
 
-    Ok(StoredValue::Text(if len >= 0 {
-        text.chars()
-            .take(usize::try_from(len).unwrap_or(usize::MAX))
-            .collect()
+    if len >= 0 {
+        text_prefix_by_chars(&text, usize::try_from(len).unwrap_or(usize::MAX))
     } else {
         let trim = usize::try_from(len.unsigned_abs()).unwrap_or(usize::MAX);
         let char_count = text.chars().count();
         let keep = char_count.saturating_sub(trim);
-        text.chars().take(keep).collect()
-    }))
+        text_prefix_by_chars(&text, keep)
+    }
+    .map(StoredValue::Text)
 }
 
 pub(in super::super) fn eval_right_function(
@@ -65,7 +64,9 @@ pub(in super::super) fn eval_right_function(
             .unwrap_or(usize::MAX)
             .min(char_count)
     };
-    Ok(StoredValue::Text(text.chars().skip(start).collect()))
+    let start_byte = byte_index_after_chars(&text, start);
+    check_output_byte_size(text.len().saturating_sub(start_byte))?;
+    Ok(StoredValue::Text(text[start_byte..].to_owned()))
 }
 
 pub(in super::super) fn eval_trim_function(
@@ -98,20 +99,17 @@ pub(in super::super) fn eval_trim_function(
         Some(_) => return Ok(StoredValue::Null),
     };
 
-    let trimmed = match (side, char_set) {
-        (TrimSide::Both, Some(char_set)) => text.trim_matches(|c| char_set.contains(&c)).to_owned(),
-        (TrimSide::Leading, Some(char_set)) => text
-            .trim_start_matches(|c| char_set.contains(&c))
-            .to_owned(),
-        (TrimSide::Trailing, Some(char_set)) => {
-            text.trim_end_matches(|c| char_set.contains(&c)).to_owned()
-        }
-        (TrimSide::Both, None) => text.trim_matches(' ').to_owned(),
-        (TrimSide::Leading, None) => text.trim_start_matches(' ').to_owned(),
-        (TrimSide::Trailing, None) => text.trim_end_matches(' ').to_owned(),
+    let trimmed = match (side, char_set.as_ref()) {
+        (TrimSide::Both, Some(char_set)) => text.trim_matches(|c| char_set.contains(&c)),
+        (TrimSide::Leading, Some(char_set)) => text.trim_start_matches(|c| char_set.contains(&c)),
+        (TrimSide::Trailing, Some(char_set)) => text.trim_end_matches(|c| char_set.contains(&c)),
+        (TrimSide::Both, None) => text.trim_matches(' '),
+        (TrimSide::Leading, None) => text.trim_start_matches(' '),
+        (TrimSide::Trailing, None) => text.trim_end_matches(' '),
     };
 
-    Ok(StoredValue::Text(trimmed))
+    check_output_byte_size(trimmed.len())?;
+    Ok(StoredValue::Text(trimmed.to_owned()))
 }
 
 pub(in super::super) fn eval_substring_function(
@@ -164,7 +162,7 @@ pub(in super::super) fn eval_substring_function(
 
             Ok(StoredValue::Text(substring_text_positional(
                 &text, start, len,
-            )))
+            )?))
         }
         StoredValue::Bytes(bytes) => {
             let start = match substring_position_arg(&from_value)? {
@@ -190,7 +188,7 @@ pub(in super::super) fn eval_substring_function(
             }
             Ok(StoredValue::Bytes(substring_bytes_positional(
                 bytes, start, len,
-            )))
+            )?))
         }
         _ => Ok(StoredValue::Null),
     }
@@ -211,35 +209,55 @@ pub(in super::super) fn substring_position_arg(value: &StoredValue) -> Result<Op
     }
 }
 
-fn substring_text_positional(text: &str, start: i64, len: Option<i64>) -> String {
+fn byte_index_after_chars(text: &str, char_count: usize) -> usize {
+    if char_count == 0 {
+        return 0;
+    }
+    text.char_indices()
+        .nth(char_count)
+        .map_or(text.len(), |(idx, _)| idx)
+}
+
+fn text_prefix_by_chars(text: &str, char_count: usize) -> Result<String> {
+    let end = byte_index_after_chars(text, char_count);
+    check_output_byte_size(end)?;
+    Ok(text[..end].to_owned())
+}
+
+fn substring_text_positional(text: &str, start: i64, len: Option<i64>) -> Result<String> {
     let start_idx = if start <= 1 {
         0
     } else {
         usize::try_from(start.saturating_sub(1)).unwrap_or(usize::MAX)
     };
 
-    match len {
-        Some(len) if len <= 0 => String::new(),
+    let (start_idx, count) = match len {
+        Some(len) if len <= 0 => return Ok(String::new()),
         Some(len) if start <= 0 => {
             let adjusted = len.saturating_add(start).saturating_sub(1);
             if adjusted <= 0 {
-                String::new()
+                return Ok(String::new());
             } else {
-                text.chars()
-                    .take(usize::try_from(adjusted).unwrap_or(usize::MAX))
-                    .collect()
+                (0, Some(usize::try_from(adjusted).unwrap_or(usize::MAX)))
             }
         }
-        Some(len) => text
-            .chars()
-            .skip(start_idx)
-            .take(usize::try_from(len).unwrap_or(usize::MAX))
-            .collect(),
-        None => text.chars().skip(start_idx).collect(),
-    }
+        Some(len) => (start_idx, Some(usize::try_from(len).unwrap_or(usize::MAX))),
+        None => (start_idx, None),
+    };
+
+    let start_byte = byte_index_after_chars(text, start_idx);
+    let end_byte = count.map_or(text.len(), |count| {
+        start_byte + byte_index_after_chars(&text[start_byte..], count)
+    });
+    check_output_byte_size(end_byte.saturating_sub(start_byte))?;
+    Ok(text[start_byte..end_byte].to_owned())
 }
 
-fn substring_bytes_positional(mut bytes: Vec<u8>, start: i64, count: Option<i64>) -> Vec<u8> {
+fn substring_bytes_positional(
+    mut bytes: Vec<u8>,
+    start: i64,
+    count: Option<i64>,
+) -> Result<Vec<u8>> {
     let start_idx = if start <= 1 {
         0usize
     } else {
@@ -247,7 +265,7 @@ fn substring_bytes_positional(mut bytes: Vec<u8>, start: i64, count: Option<i64>
     };
     if start_idx >= bytes.len() {
         bytes.clear();
-        return bytes;
+        return Ok(bytes);
     }
 
     let mut end = bytes.len();
@@ -260,11 +278,12 @@ fn substring_bytes_positional(mut bytes: Vec<u8>, start: i64, count: Option<i64>
         end = start_idx.saturating_add(count).min(bytes.len());
     }
 
+    check_output_byte_size(end.saturating_sub(start_idx))?;
     bytes.truncate(end);
     if start_idx > 0 {
         bytes.drain(..start_idx);
     }
-    bytes
+    Ok(bytes)
 }
 
 pub(in super::super) fn eval_strpos_function(
@@ -303,7 +322,10 @@ pub(in super::super) fn eval_reverse_function(
     args: Vec<StoredValue>,
 ) -> Result<StoredValue> {
     eval_unary_function(function_name, args, |value| match value {
-        StoredValue::Text(text) => Ok(StoredValue::Text(text.chars().rev().collect())),
+        StoredValue::Text(text) => {
+            check_output_byte_size(text.len())?;
+            Ok(StoredValue::Text(text.chars().rev().collect()))
+        }
         _ => Ok(StoredValue::Null),
     })
 }
@@ -397,25 +419,26 @@ pub(in super::super) fn split_part_impl(
         return Err(Error::Other("field position must not be zero".to_owned()));
     }
     if delimiter.is_empty() {
-        return Ok(if field_num.abs() == 1 {
-            text.to_owned()
+        let result = if matches!(field_num, 1 | -1) {
+            text
         } else {
-            String::new()
-        });
+            ""
+        };
+        check_output_byte_size(result.len())?;
+        return Ok(result.to_owned());
     }
 
-    let parts: Vec<&str> = text.split(delimiter).collect();
-    let index = if field_num > 0 {
-        field_num - 1
+    let result = if field_num > 0 {
+        let index = usize::try_from(field_num - 1).unwrap_or(usize::MAX);
+        text.split(delimiter).nth(index).unwrap_or("")
     } else {
         // PostgreSQL 14+ supports negative field positions from the end.
-        parts.len() as i64 + field_num
+        let index =
+            usize::try_from(field_num.unsigned_abs().saturating_sub(1)).unwrap_or(usize::MAX);
+        text.rsplit(delimiter).nth(index).unwrap_or("")
     };
-    Ok(if index < 0 {
-        String::new()
-    } else {
-        parts.get(index as usize).copied().unwrap_or("").to_owned()
-    })
+    check_output_byte_size(result.len())?;
+    Ok(result.to_owned())
 }
 
 pub(in super::super) fn db9_like_match(
@@ -585,5 +608,85 @@ fn text_arg(value: StoredValue) -> Result<Option<String>> {
         StoredValue::Null => Ok(None),
         StoredValue::Text(value) => Ok(Some(value)),
         other => stored_value_to_string(&other).map(Some),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bounded_text_functions_check_output_size_before_returning() {
+        let err = super::super::super::with_db9_string_output_byte_limit(2, || {
+            eval_left_function(
+                "left",
+                vec![
+                    StoredValue::Text("abcdef".to_owned()),
+                    StoredValue::Int32(3),
+                ],
+            )
+        })
+        .unwrap_err();
+        assert_eq!(err.to_string(), "requested length too large");
+
+        let err = super::super::super::with_db9_string_output_byte_limit(2, || {
+            eval_substring_function(
+                "substring",
+                vec![
+                    StoredValue::Text("abcdef".to_owned()),
+                    StoredValue::Int32(2),
+                    StoredValue::Int32(3),
+                ],
+            )
+        })
+        .unwrap_err();
+        assert_eq!(err.to_string(), "requested length too large");
+
+        let err = super::super::super::with_db9_string_output_byte_limit(2, || {
+            eval_substring_function(
+                "substring",
+                vec![
+                    StoredValue::Bytes(b"abcdef".to_vec()),
+                    StoredValue::Int32(2),
+                    StoredValue::Int32(3),
+                ],
+            )
+        })
+        .unwrap_err();
+        assert_eq!(err.to_string(), "requested length too large");
+
+        let err = super::super::super::with_db9_string_output_byte_limit(2, || {
+            split_part_impl("a,big", ",", 2)
+        })
+        .unwrap_err();
+        assert_eq!(err.to_string(), "requested length too large");
+
+        let err = super::super::super::with_db9_string_output_byte_limit(2, || {
+            eval_right_function(
+                "right",
+                vec![
+                    StoredValue::Text("abcdef".to_owned()),
+                    StoredValue::Int32(3),
+                ],
+            )
+        })
+        .unwrap_err();
+        assert_eq!(err.to_string(), "requested length too large");
+
+        let err = super::super::super::with_db9_string_output_byte_limit(2, || {
+            eval_trim_function(
+                "trim",
+                vec![StoredValue::Text("abcdef".to_owned())],
+                TrimSide::Both,
+            )
+        })
+        .unwrap_err();
+        assert_eq!(err.to_string(), "requested length too large");
+
+        let err = super::super::super::with_db9_string_output_byte_limit(2, || {
+            eval_reverse_function("reverse", vec![StoredValue::Text("abcdef".to_owned())])
+        })
+        .unwrap_err();
+        assert_eq!(err.to_string(), "requested length too large");
     }
 }
