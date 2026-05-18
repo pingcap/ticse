@@ -8,7 +8,7 @@ This file provides guidance to work with code in this repository.
 
 `kvengine` is a sub-component of TiKV Rust project workspace. The all TiKV source code is available at `../..`.
 
-If you want to learn more about `kvengine`, please refer to `../../doc/architecture/kvengine.md`.
+If you want to learn more about `kvengine`, please refer to `../../doc/architecture.md`.
 
 ## Architecture
 
