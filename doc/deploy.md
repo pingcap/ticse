@@ -1,28 +1,44 @@
 # Deploy Cloud Storage Engine Locally
 
-This is a minimal local deployment guide for Cloud Storage Engine (CSE). The
-recommended path is:
+This document only covers the minimal local deployment path that has been
+validated end to end:
 
 1. build TiDB, PD, and CSE TiKV
 2. start MinIO as the object storage backend
 3. prepare `tidb.toml`, `tikv.toml`, and `pd.toml`
 4. start a local cluster with `tiup playground`
-5. optionally add `tikv-worker` and TiFlash
+5. verify TiDB SQL and MinIO object writes
+
+This document currently focuses on the core local deployment path.
+`tikv-worker` and TiFlash / columnar will be added later after their local
+deployment steps are organized and written down.
 
 ## 1. Build the binaries
+
+The examples below assume these three repositories are sibling directories:
+
+```text
+../tidb
+../pd
+../cloud-storage-engine
+```
+
+If your layout is different, adjust the binary paths in the later `tiup
+playground` command.
 
 ### TiDB
 
 Build TiDB with NextGen enabled:
 
 ```bash
+cd ../tidb
 NEXT_GEN=1 make server
 ```
 
 Expected binary:
 
 ```bash
-tidb/bin/tidb-server
+../tidb/bin/tidb-server
 ```
 
 ### CSE TiKV
@@ -40,32 +56,29 @@ target/debug/tikv-server
 ```
 
 Notes:
+
 - make sure `protoc` is installed and is not older than protobuf 3.x
 - if you use `make release`, the binary is typically `target/release/tikv-server`
 
 ### PD
 
-Build PD with the same NextGen switch style:
+Build PD with NextGen enabled:
 
 ```bash
-NEXT_GEN=1 make
-```
-
-### TiFlash (optional)
-
-```bash
-git submodule update --init --recursive
-mkdir -p cmake-build-Debug
-cd cmake-build-Debug
-cmake .. -GNinja -DCMAKE_BUILD_TYPE=DEBUG -DENABLE_NEXT_GEN=1
-ninja tiflash
+cd ../pd
+DASHBOARD=0 NEXT_GEN=1 make pd-server
 ```
 
 Expected binary:
 
 ```bash
-tiflash-cse/cmake-build-Debug/dbms/src/Server/tiflash
+../pd/bin/pd-server
 ```
+
+Notes:
+
+- `NEXT_GEN=1 make` may try to download TiDB Dashboard assets from GitHub
+- `DASHBOARD=0` avoids that extra dependency and is sufficient for local deployment
 
 ## 2. Start MinIO
 
@@ -113,7 +126,6 @@ For a simple local setup, start the first TiDB on `SYSTEM` keyspace:
 
 ```toml
 keyspace-name = "SYSTEM"
-tikv-worker-url = "http://127.0.0.1:19000"
 
 [instance]
 tidb_service_scope = "dxf_service"
@@ -128,146 +140,80 @@ block-write-watermark = 1048576000000
 enable-sem = false
 ```
 
-### `tikv-worker.toml` (optional)
+Notes:
 
-```toml
-[dfs]
-prefix = "tikv"
-s3-endpoint = "http://127.0.0.1:9000"
-s3-key-id = "minioadmin"
-s3-secret-key = "minioadmin"
-s3-bucket = "cse-test"
-s3-region = "local"
-
-[ia]
-mem-cap = "5GB"
-disk-cap = "20GB"
-```
-
-### `tiflash.toml` (optional)
-
-```toml
-[flash.proxy]
-config = "/data/deploy/tiflash-9000/conf/tiflash-learner.toml"
-
-[storage]
-api-version = 2
-```
-
-### `tiflash-learner.toml` (optional)
-
-```toml
-[raftstore]
-apply-pool-size = 2
-store-pool-size = 2
-
-[dfs]
-prefix = "tikv"
-s3-endpoint = "http://127.0.0.1:9000"
-s3-key-id = "minioadmin"
-s3-secret-key = "minioadmin"
-s3-bucket = "cse-test"
-s3-region = "local"
-
-[storage]
-api-version = 2
-enable-ttl = true
-```
+- `tikv-worker-url` is intentionally omitted from the minimal setup
+- add worker-related config only after the core TiDB + PD + TiKV path is stable
 
 ## 4. Start a local cluster with TiUP playground
 
-### Minimal cluster: TiDB + PD + CSE TiKV
+Use the validated minimal command below:
 
 ```bash
-tiup playground v7.3.0 --tag serverless \
+tiup playground v8.5.4 --tag serverless \
   --db.config ./tidb.toml --db.binpath ../tidb/bin/tidb-server \
-  --kv.config ./tikv.toml --kv.binpath ../cloud-storage-engine/target/debug/tikv-server \
-  --pd.config ./pd.toml --pd.binpath ../pd/bin/pd-server
-```
-
-### With TiFlash
-
-```bash
-tiup playground v7.3.0 --tag serverless \
-  --db.config ./tidb.toml --db.binpath ../tidb/bin/tidb-server \
-  --kv.config ./tikv.toml --kv.binpath ../cloud-storage-engine/target/debug/tikv-server \
+  --kv.config ./tikv.toml --kv.binpath ./target/debug/tikv-server \
   --pd.config ./pd.toml --pd.binpath ../pd/bin/pd-server \
-  --tiflash.config ./tiflash.toml \
-  --tiflash.binpath ../tiflash-cse/cmake-build-Debug/dbms/src/Server/tiflash
+  --tiflash 0 \
+  --without-monitor
 ```
 
-If you hit a transient `PD server timeout`, stop the playground and start it
-again.
+Notes:
 
-## 5. Start `tikv-worker` (optional)
+- `--tiflash 0` keeps TiFlash out of the minimal deployment path
+- `--without-monitor` keeps the first run smaller and faster
+- if you hit a transient `PD server timeout`, stop the playground and start it again
 
-If you want remote coprocessor or worker-side flows:
+## 5. Verify the deployment
+
+### Check that TiDB is up
 
 ```bash
-./target/debug/tikv-worker
+curl http://127.0.0.1:10080/status
 ```
 
-Then add this to `tikv.toml`:
-
-```toml
-[kvengine]
-remote-coprocessor-addr = "http://127.0.0.1:20001/coprocessor"
-remote-coprocessor-min-blocks-size = 32768
-```
-
-If you also want IA, add:
-
-```toml
-[ia]
-enabled = true
-```
-
-and keep `mem-cap` / `disk-cap` in `tikv-worker.toml`.
-
-## 6. TiUP cluster deployment shape
-
-For a TiUP cluster instead of a single-node playground, the important server
-configs look like this:
-
-```yaml
-server_configs:
-  tikv:
-    storage.api-version: 2
-    storage.enable-ttl: true
-    dfs.prefix: "tikv"
-    dfs.s3-endpoint: "http://127.0.0.1:9000"
-    dfs.s3-key-id: "minioadmin"
-    dfs.s3-secret-key: "minioadmin"
-    dfs.s3-bucket: "cse-test"
-    dfs.s3-region: "local"
-  pd:
-    keyspace.pre-alloc: ["cse-dedicated"]
-  tidb:
-    keyspace-name: "cse-dedicated"
-  tiflash:
-    storage.api-version: 2
-  tiflash-learner:
-    storage.api-version: 2
-    storage.enable-ttl: true
-    dfs.prefix: "tikv"
-    dfs.s3-endpoint: "http://127.0.0.1:9000"
-    dfs.s3-key-id: "minioadmin"
-    dfs.s3-secret-key: "minioadmin"
-    dfs.s3-bucket: "cse-test"
-    dfs.s3-region: "local"
-```
-
-Typical workflow:
+### Check basic SQL
 
 ```bash
-tiup cluster deploy dedicated-test v8.5.0 ./cluster.yml --ignore-config-check
-
-tiup cluster patch dedicated-test ./tidb-server.tar.gz -R tidb --offline
-tiup cluster patch dedicated-test ./tikv-server.tar.gz -R tikv --offline
-tiup cluster patch dedicated-test ./tiflash-server.tar.gz -R tiflash --offline
-
-tiup cluster start dedicated-test
+mysql -h 127.0.0.1 -P 4000 -u root -e "select version(); show databases;"
 ```
+
+### Check read/write
+
+```bash
+mysql -h 127.0.0.1 -P 4000 -u root -e "\
+create database if not exists cse_deploy_test; \
+use cse_deploy_test; \
+create table if not exists t(a int primary key, b varchar(32)); \
+insert into t values (1,'x') on duplicate key update b=values(b); \
+select * from t;"
+```
+
+### Check that TiKV wrote objects to MinIO
+
+```bash
+find ~/serverless_s3/cse-test -type f | sed -n '1,20p'
+```
+
+You should see SST objects created under the configured DFS prefix.
+
+## 6. TODOs
+
+### `tikv-worker`
+
+TODO:
+
+- document a verified minimal `tikv-worker.toml`
+- document the exact startup command and ports
+- verify the end-to-end remote coprocessor flow before promoting it from TODO
+
+### TiFlash / columnar
+
+TODO:
+
+- document a verified TiFlash / columnar deployment flow
+- pin a version combination that is known to be compatible with the TiDB / PD / TiKV binaries used here
+- keep this out of the minimal deployment path until it is validated
 
 ## 7. Recommended first run
 
@@ -275,6 +221,7 @@ If this is your first local deployment, keep it simple:
 
 1. start MinIO
 2. build TiDB, PD, and CSE TiKV
-3. start a playground without TiFlash and without `tikv-worker`
-4. confirm TiDB/PD/TiKV boot successfully
-5. add `tikv-worker`, IA, or TiFlash one by one only after the minimal cluster works
+3. start a playground without `tikv-worker` and without TiFlash
+4. confirm TiDB SQL works
+5. confirm TiKV writes DFS objects into MinIO
+6. add extra components only after the minimal cluster works
