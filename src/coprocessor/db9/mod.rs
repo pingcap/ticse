@@ -2909,6 +2909,16 @@ fn response_size_tracker_incrementally_accounts_for_warnings() {
 }
 
 #[cfg(test)]
+#[test]
+fn response_size_limit_error_uses_db9_cop_mapper_contract_message() {
+    let err = ensure_db9_response_size_within_limit(1025, 1024).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "DB9 response size 1025 exceeds coprocessor max_resp_size 1024"
+    );
+}
+
+#[cfg(test)]
 fn test_db9_type(kind: Db9TypeKind) -> Db9Type {
     let mut data_type = Db9Type::default();
     data_type.set_kind(kind);
