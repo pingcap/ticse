@@ -69,6 +69,7 @@ pub(crate) const DB9_CODEC_VERSION: u32 = 2;
 // Requests override this with their configured cop_max_resp_size; the default
 // keeps direct unit-test evaluator calls protected.
 const DEFAULT_MAX_STRING_OUTPUT_BYTES: usize = 32 * 1024 * 1024;
+const DEFAULT_MIN_STORED_ROW_DECODE_BYTES: u64 = DEFAULT_MAX_STRING_OUTPUT_BYTES as u64;
 const MAX_STORED_ROW_DECODE_BYTES_CAP: u64 = 64 * 1024 * 1024;
 const DATE_NEG_INFINITY_DAYS: i32 = i32::MIN;
 const DATE_POS_INFINITY_DAYS: i32 = i32::MAX;
@@ -103,7 +104,14 @@ fn validate_codec_version(codec_version: u32) -> Result<()> {
 }
 
 fn max_stored_row_decode_bytes_for_response(max_resp_size: u64) -> u64 {
-    max_resp_size.min(MAX_STORED_ROW_DECODE_BYTES_CAP)
+    max_resp_size.clamp(
+        DEFAULT_MIN_STORED_ROW_DECODE_BYTES,
+        MAX_STORED_ROW_DECODE_BYTES_CAP,
+    )
+}
+
+fn stable_selection_output_bytes_for_response(max_resp_size: u64) -> u64 {
+    max_resp_size.max(DEFAULT_MAX_STRING_OUTPUT_BYTES as u64)
 }
 
 fn db9_function_name_supported_by_surface(function_name: &str) -> bool {
@@ -4525,7 +4533,10 @@ fn decode_stored_row_enforces_byte_limit_before_allocating() {
 #[cfg(test)]
 #[test]
 fn stored_row_decode_limit_honors_response_budget() {
-    assert_eq!(max_stored_row_decode_bytes_for_response(1024), 1024);
+    assert_eq!(
+        max_stored_row_decode_bytes_for_response(1024),
+        DEFAULT_MIN_STORED_ROW_DECODE_BYTES
+    );
     assert_eq!(
         max_stored_row_decode_bytes_for_response(MAX_STORED_ROW_DECODE_BYTES_CAP + 1),
         MAX_STORED_ROW_DECODE_BYTES_CAP
@@ -7625,8 +7636,13 @@ fn selection_eval_uses_stable_request_output_limit() {
     assert_eq!(err.to_string(), "requested length too large");
 
     assert!(
-        row_matches_selection_with_output_limit(5, &selection, &table, &row)
-            .expect("selection should use the full request-scoped limit")
+        row_matches_selection_with_output_limit(
+            stable_selection_output_bytes_for_response(4),
+            &selection,
+            &table,
+            &row,
+        )
+        .expect("selection should use the full request-scoped limit")
     );
 }
 
@@ -10448,7 +10464,8 @@ where
             // Keep its limit stable for the whole request so predicate evaluation does not
             // depend on how full the current response batch already is; projection uses the
             // remaining response budget because projected bytes are actually returned.
-            let selection_output_budget = self.max_resp_size;
+            let selection_output_budget =
+                stable_selection_output_bytes_for_response(self.max_resp_size);
 
             if self.req.has_selection()
                 && !row_matches_selection_with_output_limit(
