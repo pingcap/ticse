@@ -60,7 +60,6 @@ use raftstore::store::{
 };
 use resource_control::TransferLeaderLimiter;
 use resource_metering::{Collector, CollectorGuard, CollectorRegHandle, RawRecords};
-use schema::schema::StorageClass;
 use tikv_util::{
     GLOBAL_SERVER_READINESS,
     codec::bytes::decode_bytes,

@@ -4417,4 +4417,69 @@ mod tests {
                 .collect::<Vec<_>>()
         );
     }
+
+    #[test]
+    fn test_find_half_split_key_encoding_and_binary_bounds() {
+        use kvproto::kvrpcpb::KeyRange;
+        use tidb_query_datatype::codec::table::encode_row_key;
+
+        use crate::table::memtable::WriteBatch;
+
+        let table_id: i64 = 1;
+        let raw_keys: Vec<Vec<u8>> = (0..10).map(|i| encode_row_key(table_id, i)).collect();
+
+        let range = ShardRange::new(&[], GLOBAL_SHARD_END_KEY);
+        let opt = Arc::new(crate::options::Options::default());
+        let master_key = cloud_encryption::MasterKey::new(&[1u8; 32]);
+        let shard = Shard::new(
+            1,
+            &kvenginepb::Properties::new(),
+            1,
+            range,
+            0,
+            opt,
+            &master_key,
+            Arc::new(cloud_encryption::EncryptionKeyManager::new()),
+        );
+
+        let mem_tbl = CfTable::new();
+        let mut wb = WriteBatch::new();
+        for key in &raw_keys {
+            wb.put(InnerKey::from_inner_buf(key), OP_PUT, &[], 1, b"v");
+        }
+        mem_tbl.get_cf(WRITE_CF).put_batch(&mut wb, None, WRITE_CF);
+
+        let mut builder = ShardDataBuilder::new(shard.get_data());
+        builder.set_mem_tbls(vec![mem_tbl]);
+        shard.set_data(builder.build());
+
+        let snap = SnapAccess::new(&shard);
+
+        let check = |start: Vec<u8>, end: Vec<u8>| {
+            let mut kr = KeyRange::new();
+            kr.set_start_key(start.clone());
+            kr.set_end_key(end.clone());
+            let split_key = snap
+                .find_half_split_key_in_range(kr, raw_keys.len())
+                .expect("should find a split key");
+            let decoded = split_key
+                .into_raw()
+                .expect("split key must decode as a once-encoded key");
+            assert!(
+                raw_keys.contains(&decoded),
+                "split key must be one of the stored keys"
+            );
+            if !start.is_empty() {
+                assert!(decoded >= start, "split key must be >= start bound");
+            }
+            if !end.is_empty() {
+                assert!(decoded < end, "split key must be < end bound");
+            }
+        };
+
+        check(vec![], vec![]);
+        check(vec![], raw_keys[6].clone());
+        check(raw_keys[4].clone(), vec![]);
+        check(raw_keys[3].clone(), raw_keys[7].clone());
+    }
 }
