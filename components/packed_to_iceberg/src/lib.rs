@@ -54,10 +54,7 @@ pub use context::{
     PackedExportMetadataWrittenEvent, PackedExportProgressEvent, PackedExportProgressObserver,
     PackedExportProgressState,
 };
-pub use error::{
-    Error, ErrorKind, ParquetDatumExpectation, ParquetPhysicalType, ParquetTypeConversionError,
-    Result, ResultContext, TidbDatumType,
-};
+pub use error::{Error, ErrorKind, ParquetTypeConversionError, Result, ResultContext};
 pub use export::{ExportColumnFilter, IcebergColumn, IcebergColumnBatch, ResolvedExportTable};
 pub(crate) use iceberg_files::data::PackedArrowBatch;
 pub use iceberg_files::{

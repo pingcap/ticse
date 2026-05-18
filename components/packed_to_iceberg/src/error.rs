@@ -2,129 +2,61 @@
 
 use std::{backtrace::Backtrace, fmt, num::TryFromIntError, time::SystemTimeError};
 
-use arrow_schema::ArrowError;
+use arrow_schema::{ArrowError, DataType as ArrowDataType};
 use engine_traits::Error as EngineError;
-use iceberg::spec::{PrimitiveType as IcebergSpecPrimitiveType, Type as IcebergSpecType};
 use kvengine::dfs::Error as DfsError;
 use parquet::errors::ParquetError as RawParquetError;
 use thiserror::Error as ThisError;
-use tidb_query_datatype::codec::Datum;
+use tidb_query_datatype::codec::{data_type::VectorValue, mysql::Time};
 use url::ParseError as UrlParseError;
 
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// Parquet physical value type used by the packed-to-Iceberg encoder.
+/// TiDB decoded vector type accepted by one Arrow conversion branch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ParquetPhysicalType {
-    Bool,
-    Int32,
-    Int64,
-    Float,
-    Double,
-    ByteArray,
-    FixedLenByteArray,
-}
-
-impl fmt::Display for ParquetPhysicalType {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Bool => f.write_str("bool"),
-            Self::Int32 => f.write_str("int32"),
-            Self::Int64 => f.write_str("int64"),
-            Self::Float => f.write_str("float"),
-            Self::Double => f.write_str("double"),
-            Self::ByteArray => f.write_str("byte-array"),
-            Self::FixedLenByteArray => f.write_str("fixed-len-byte-array"),
-        }
-    }
-}
-
-/// TiDB datum category expected while converting a column to Parquet values.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ParquetDatumExpectation {
-    Boolean,
-    Integer,
-    Date,
-    Datetime,
+pub(crate) enum VecValKind {
+    Int,
+    Real,
     Decimal,
-    Floating,
-    StringCompatible,
-    BinaryCompatible,
-}
-
-impl fmt::Display for ParquetDatumExpectation {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Boolean => f.write_str("boolean"),
-            Self::Integer => f.write_str("integer"),
-            Self::Date => f.write_str("date"),
-            Self::Datetime => f.write_str("datetime"),
-            Self::Decimal => f.write_str("decimal"),
-            Self::Floating => f.write_str("floating-point"),
-            Self::StringCompatible => f.write_str("string-compatible"),
-            Self::BinaryCompatible => f.write_str("binary-compatible"),
-        }
-    }
-}
-
-/// TiDB datum category observed while converting a column to Parquet values.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TidbDatumType {
-    Null,
-    I64,
-    U64,
-    F64,
-    Duration,
     Bytes,
-    Decimal,
-    Time,
+    DateTime,
+    Duration,
     Json,
-    VectorFloat32,
     Enum,
     Set,
-    Min,
-    Max,
+    VectorFloat32,
 }
 
-impl TidbDatumType {
-    /// Returns the observed TiDB datum category for a decoded datum.
-    pub fn of(value: &Datum) -> Self {
+impl VecValKind {
+    pub(crate) fn of(value: &VectorValue) -> Self {
         match value {
-            Datum::Null => Self::Null,
-            Datum::I64(_) => Self::I64,
-            Datum::U64(_) => Self::U64,
-            Datum::F64(_) => Self::F64,
-            Datum::Dur(_) => Self::Duration,
-            Datum::Bytes(_) => Self::Bytes,
-            Datum::Dec(_) => Self::Decimal,
-            Datum::Time(_) => Self::Time,
-            Datum::Json(_) => Self::Json,
-            Datum::VectorFloat32(_) => Self::VectorFloat32,
-            Datum::Enum(_) => Self::Enum,
-            Datum::Set(_) => Self::Set,
-            Datum::Min => Self::Min,
-            Datum::Max => Self::Max,
+            VectorValue::Int(_) => Self::Int,
+            VectorValue::Real(_) => Self::Real,
+            VectorValue::Decimal(_) => Self::Decimal,
+            VectorValue::Bytes(_) => Self::Bytes,
+            VectorValue::DateTime(_) => Self::DateTime,
+            VectorValue::Duration(_) => Self::Duration,
+            VectorValue::Json(_) => Self::Json,
+            VectorValue::Enum(_) => Self::Enum,
+            VectorValue::Set(_) => Self::Set,
+            VectorValue::VectorFloat32(_) => Self::VectorFloat32,
         }
     }
 }
 
-impl fmt::Display for TidbDatumType {
+impl fmt::Display for VecValKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Null => f.write_str("null"),
-            Self::I64 => f.write_str("i64"),
-            Self::U64 => f.write_str("u64"),
-            Self::F64 => f.write_str("f64"),
-            Self::Duration => f.write_str("duration"),
-            Self::Bytes => f.write_str("bytes"),
-            Self::Decimal => f.write_str("decimal"),
-            Self::Time => f.write_str("time"),
-            Self::Json => f.write_str("json"),
-            Self::VectorFloat32 => f.write_str("vector-float32"),
-            Self::Enum => f.write_str("enum"),
-            Self::Set => f.write_str("set"),
-            Self::Min => f.write_str("min"),
-            Self::Max => f.write_str("max"),
+            Self::Int => f.write_str("VectorValue::Int"),
+            Self::Real => f.write_str("VectorValue::Real"),
+            Self::Decimal => f.write_str("VectorValue::Decimal"),
+            Self::Bytes => f.write_str("VectorValue::Bytes"),
+            Self::DateTime => f.write_str("VectorValue::DateTime"),
+            Self::Duration => f.write_str("VectorValue::Duration"),
+            Self::Json => f.write_str("VectorValue::Json"),
+            Self::Enum => f.write_str("VectorValue::Enum"),
+            Self::Set => f.write_str("VectorValue::Set"),
+            Self::VectorFloat32 => f.write_str("VectorValue::VectorFloat32"),
         }
     }
 }
@@ -133,48 +65,16 @@ impl fmt::Display for TidbDatumType {
 #[derive(Clone, Debug, PartialEq, Eq, ThisError)]
 #[non_exhaustive]
 pub enum ParquetTypeConversionError {
-    #[error("field {field_name} has non-primitive Iceberg type {field_type:?}")]
-    NonPrimitiveIcebergField {
-        field_name: String,
-        field_type: IcebergSpecType,
-    },
-    #[error("parquet encoding does not support Iceberg field {column_name} type {iceberg_type:?}")]
-    UnsupportedIcebergPrimitive {
-        column_name: String,
-        iceberg_type: IcebergSpecPrimitiveType,
-    },
+    #[error("column {column_name} is null but the Iceberg field is required")]
+    RequiredFieldNull { column_name: String },
     #[error(
-        "parquet {physical_type} encoding does not support Iceberg field {column_name} type {iceberg_type:?}"
+        "column {column_name} expected i64-compatible integer for parquet encoding, got u64 value {value}"
     )]
-    UnsupportedPhysicalEncoding {
-        column_name: String,
-        physical_type: ParquetPhysicalType,
-        iceberg_type: IcebergSpecPrimitiveType,
-    },
-    #[error("row {row_idx} column {column_name} is null but the Iceberg field is required")]
-    RequiredFieldNull { row_idx: usize, column_name: String },
+    IntegerOutOfRange { column_name: String, value: u64 },
     #[error(
-        "row {row_idx} column {column_name} expected {expected} datum for parquet encoding, got {actual}"
-    )]
-    UnexpectedDatum {
-        row_idx: usize,
-        column_name: String,
-        expected: ParquetDatumExpectation,
-        actual: TidbDatumType,
-    },
-    #[error(
-        "row {row_idx} column {column_name} expected i64-compatible integer for parquet encoding, got u64 value {value}"
-    )]
-    IntegerOutOfRange {
-        row_idx: usize,
-        column_name: String,
-        value: u64,
-    },
-    #[error(
-        "row {row_idx} column {column_name} has invalid TiDB datetime {year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}.{microsecond:06}"
+        "column {column_name} has invalid TiDB datetime {year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}.{microsecond:06}"
     )]
     InvalidDateTime {
-        row_idx: usize,
         column_name: String,
         year: u32,
         month: u32,
@@ -184,6 +84,180 @@ pub enum ParquetTypeConversionError {
         second: u32,
         microsecond: u32,
     },
+}
+
+pub(crate) type ParquetColumnValueResult<T> = std::result::Result<T, ParquetColumnValueError>;
+
+/// Failure while converting one decoded TiDB value without column or row
+/// context. Callers that know the output column attach that context later.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ArrowValueConversionError {
+    InvalidDateTime(Time),
+    IntegerOutOfI32Range { value: String },
+    InvalidDecimalValue { value: String, reason: String },
+}
+
+/// Failure while appending one decoded vector column to an Arrow builder.
+///
+/// The caller that owns the output column name turns this into the public
+/// error.
+#[derive(Debug)]
+pub(crate) enum ParquetColumnValueError {
+    RequiredFieldNull,
+    InvalidBooleanInteger {
+        value: i64,
+    },
+    IntegerOutOfRange {
+        value: u64,
+    },
+    InvalidDateTime {
+        value: Time,
+    },
+    IntegerOutOfI32Range {
+        value: String,
+    },
+    InvalidDecimalValue {
+        value: String,
+        reason: String,
+    },
+    UnexpectedVectorValue {
+        expected: VecValKind,
+        actual: VecValKind,
+    },
+    UnexpectedVectorValues {
+        expected: &'static [VecValKind],
+        actual: VecValKind,
+    },
+    BuilderMismatch {
+        expected: &'static str,
+    },
+    UnsupportedArrowType {
+        actual: ArrowDataType,
+    },
+}
+
+impl ParquetColumnValueError {
+    pub(crate) fn value_conversion(source: ArrowValueConversionError) -> Self {
+        match source {
+            ArrowValueConversionError::InvalidDateTime(value) => Self::InvalidDateTime { value },
+            ArrowValueConversionError::IntegerOutOfI32Range { value } => {
+                Self::IntegerOutOfI32Range { value }
+            }
+            ArrowValueConversionError::InvalidDecimalValue { value, reason } => {
+                Self::InvalidDecimalValue { value, reason }
+            }
+        }
+    }
+
+    pub(crate) fn unexpected_vector_value(expected: VecValKind, actual: &VectorValue) -> Self {
+        Self::UnexpectedVectorValue {
+            expected,
+            actual: VecValKind::of(actual),
+        }
+    }
+
+    pub(crate) fn unexpected_vector_values(
+        expected: &'static [VecValKind],
+        actual: &VectorValue,
+    ) -> Self {
+        Self::UnexpectedVectorValues {
+            expected,
+            actual: VecValKind::of(actual),
+        }
+    }
+
+    pub(crate) fn builder_mismatch(expected: &'static str) -> Self {
+        Self::BuilderMismatch { expected }
+    }
+
+    pub(crate) fn into_error(self, column_name: &str) -> Error {
+        match self {
+            Self::RequiredFieldNull => {
+                ParquetTypeConversionError::RequiredFieldNull {
+                    column_name: column_name.to_owned(),
+                }
+                .into()
+            }
+            Self::InvalidBooleanInteger { value } => ErrorKind::RawMessage(
+                format_args!("column {column_name} has invalid boolean integer value {value}")
+                    .to_string(),
+            )
+            .into(),
+            Self::IntegerOutOfRange { value } => {
+                ParquetTypeConversionError::IntegerOutOfRange {
+                    column_name: column_name.to_owned(),
+                    value,
+                }
+                .into()
+            }
+            Self::InvalidDateTime { value } => {
+                ParquetTypeConversionError::InvalidDateTime {
+                    column_name: column_name.to_owned(),
+                    year: value.year(),
+                    month: value.month(),
+                    day: value.day(),
+                    hour: value.hour(),
+                    minute: value.minute(),
+                    second: value.second(),
+                    microsecond: value.micro(),
+                }
+                .into()
+            }
+            Self::IntegerOutOfI32Range { value } => ErrorKind::RawMessage(
+                format_args!(
+                    "column {column_name} expected i32-compatible integer for parquet encoding, got value {value}"
+                )
+                .to_string(),
+            )
+            .into(),
+            Self::InvalidDecimalValue { value, reason } => ErrorKind::RawMessage(
+                format_args!("column {column_name} has invalid decimal value {value}: {reason}")
+                    .to_string(),
+            )
+            .into(),
+            Self::UnexpectedVectorValue { expected, actual } => ErrorKind::RawMessage(
+                format_args!(
+                    "column {column_name} expected {expected} value but decoded vector has {actual}"
+                )
+                .to_string(),
+            )
+            .into(),
+            Self::UnexpectedVectorValues { expected, actual } => ErrorKind::RawMessage(
+                format_args!(
+                    "column {column_name} expected {} value but decoded vector has {actual}",
+                    VecValKindList(expected)
+                )
+                .to_string(),
+            )
+            .into(),
+            Self::BuilderMismatch { expected } => ErrorKind::RawMessage(
+                format_args!("internal Arrow column builder mismatch while appending {expected}")
+                    .to_string(),
+            )
+            .into(),
+            Self::UnsupportedArrowType { actual } => ErrorKind::RawMessage(
+                format_args!(
+                    "column {column_name} has unsupported Arrow type {actual:?} for packed Iceberg export"
+                )
+                .to_string(),
+            )
+            .into(),
+        }
+    }
+}
+
+struct VecValKindList(&'static [VecValKind]);
+
+impl fmt::Display for VecValKindList {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (idx, kind) in self.0.iter().enumerate() {
+            if idx > 0 {
+                f.write_str(" or ")?;
+            }
+            kind.fmt(f)?;
+        }
+        Ok(())
+    }
 }
 
 /// Packed-to-Iceberg failure with a typed category, context stack, and captured
