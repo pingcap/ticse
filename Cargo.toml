@@ -664,7 +664,7 @@ slog-term = { version = "2.4", default-features = true }
 slog_derive = { version = "0.2", default-features = true }
 smallvec = { version = "1.4", default-features = true }
 snmalloc-rs = { version = "0.2", default-features = true }
-sqlx = { version = "0.5", features = [
+sqlx = { version = "0.8", features = [
     "bigdecimal",
     "chrono",
     "mysql",
