@@ -33,7 +33,7 @@ use rfenginepb::{
 use slog_global::*;
 use tikv_util::{
     backoff,
-    errors::Context as _,
+    errors::{Context as _, IoError},
     mpsc::{Receiver, SendError, Sender},
     time::Instant,
 };
@@ -719,7 +719,23 @@ impl CompactWorker {
                 } else {
                     let file_name =
                         raft_log_file_name(&self.dir, peer_id, f.first_index, f.last_index);
-                    fs::metadata(file_name)?.len() as usize
+                    fs::metadata(&file_name)
+                        .map_err(|err| {
+                            warn!("get metadata of snapshot rlog file failed";
+                                "err" => ?err,
+                                "file" => %file_name.display(),
+                                "peer_id" => peer.get_peer_id(),
+                                "region_id" => peer.get_region_id(),
+                                "truncated_index" => peer.get_truncated_index(),
+                                "files" => ?peer.get_files(),
+                                "keyspace_id" => peer.get_keyspace_id(),
+                            );
+                            Error::Io(IoError::new(
+                                err,
+                                format!("get metadata of rlog file {}", file_name.display()),
+                            ))
+                        })?
+                        .len() as usize
                 };
                 raft_log_size += rlog_size;
 
@@ -1229,6 +1245,72 @@ mod tests {
             }
         }
         assert_eq!(ret_file_cnt, total_file_cnt);
+    }
+
+    #[test]
+    fn test_backup_raft_log_files_reports_missing_rlog_path() {
+        init_logger();
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let tmp_path = tmp_dir.path();
+        defer!(fs::remove_dir_all(tmp_path).unwrap());
+        let (_, rx) = tikv_util::mpsc::unbounded();
+        let (dfs_tx, _dfs_rx) = tikv_util::mpsc::unbounded();
+        let engine_id = 999;
+        let manifest = Manifest::open(tmp_path, AtomicU64::new(engine_id).into()).unwrap();
+        let cfg = RfEngineConfig::default();
+        let mut worker = CompactWorker::new(
+            tmp_path.to_path_buf(),
+            &cfg,
+            rx,
+            dfs_tx,
+            manifest,
+            AtomicU32::new(0).into(),
+            None,
+            None,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(ArcSwap::default()),
+        );
+
+        let peer_id = 7;
+        let first_index = 1;
+        let last_index = 10;
+        let missing_file = raft_log_file_name(tmp_path, peer_id, first_index, last_index);
+        let mut raft_log_file = rfenginepb::RaftLogFile::default();
+        raft_log_file.set_first_index(first_index);
+        raft_log_file.set_last_index(last_index);
+
+        let mut peer = rfenginepb::PeerMeta::new();
+        peer.set_peer_id(peer_id);
+        peer.set_region_id(peer_id * 2);
+        peer.set_truncated_index(first_index);
+        peer.set_keyspace_id(1);
+        write_keyspace_state(&mut peer, 1);
+        peer.mut_files().push(raft_log_file);
+
+        let mut change_set = ChangeSet::new();
+        change_set.mut_peers().push(peer);
+
+        let mut store_meta = StoreBackupMeta::default();
+        let err = worker
+            .backup_raft_log_files(&change_set, &mut store_meta)
+            .unwrap_err();
+        match err {
+            Error::Io(io_err) => {
+                assert_eq!(io_err.kind(), std::io::ErrorKind::NotFound);
+                assert!(
+                    io_err.ctx().contains("get metadata of rlog file"),
+                    "unexpected io context: {}",
+                    io_err.ctx()
+                );
+                assert!(
+                    io_err.ctx().contains(&missing_file.display().to_string()),
+                    "io context should include missing file {}, got {}",
+                    missing_file.display(),
+                    io_err.ctx()
+                );
+            }
+            other => panic!("unexpected error: {:?}", other),
+        }
     }
 
     fn generate_rlog_files(
