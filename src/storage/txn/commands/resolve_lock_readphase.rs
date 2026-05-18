@@ -1,7 +1,8 @@
 // Copyright 2019 TiKV Project Authors. Licensed under Apache-2.0.
-
+// Modifications Copyright 2022 PingCAP, Inc.
 // #[PerformanceCriticalPath]
 use collections::HashMap;
+use tikv_util::Either;
 use txn_types::{Key, TimeStamp};
 
 use crate::storage::{
@@ -58,14 +59,36 @@ impl<S: Snapshot + 'static> ReadCommand<S> for ResolveLockReadPhase {
         );
         statistics.add(&reader.take_statistics());
         let (kv_pairs, has_remain) = result?;
-        tls_collect_keyread_histogram_vec(tag.get_str(), kv_pairs.len() as f64);
+        let mut flatten_pairs = Vec::with_capacity(kv_pairs.len());
+        for (key, lock_or_shared) in kv_pairs {
+            match lock_or_shared {
+                Either::Left(lock) => flatten_pairs.push((key, lock)),
+                Either::Right(mut shared_locks) => {
+                    let ts_to_process: Vec<_> = shared_locks
+                        .iter_ts()
+                        .filter(|ts| txn_status.contains_key(ts))
+                        .cloned()
+                        .collect();
+                    for ts in ts_to_process {
+                        if let Some(lock) = shared_locks
+                            .get_lock(&ts)
+                            .map_err(crate::storage::mvcc::Error::from)
+                            .map_err(crate::storage::txn::Error::from)?
+                        {
+                            flatten_pairs.push((key.clone(), lock.clone()));
+                        }
+                    }
+                }
+            }
+        }
+        tls_collect_keyread_histogram_vec(tag.get_str(), flatten_pairs.len() as f64);
 
-        if kv_pairs.is_empty() {
+        if flatten_pairs.is_empty() {
             Ok(ProcessResult::Res)
         } else {
             let next_scan_key = if has_remain {
                 // There might be more locks.
-                kv_pairs.last().map(|(k, _lock)| k.clone())
+                flatten_pairs.last().map(|(k, _lock)| k.clone())
             } else {
                 // All locks are scanned
                 None
@@ -75,7 +98,7 @@ impl<S: Snapshot + 'static> ReadCommand<S> for ResolveLockReadPhase {
                 deadline: self.deadline,
                 txn_status,
                 scan_key: next_scan_key,
-                key_locks: kv_pairs,
+                key_locks: flatten_pairs,
                 txn_file_status: Default::default(),
             };
             Ok(ProcessResult::NextCommand {

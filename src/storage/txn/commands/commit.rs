@@ -1,5 +1,5 @@
 // Copyright 2020 TiKV Project Authors. Licensed under Apache-2.0.
-
+// Modifications Copyright 2022 PingCAP, Inc.
 // #[PerformanceCriticalPath]
 use txn_types::{Key, ReqType, TxnExtra};
 
@@ -90,6 +90,7 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for Commit {
             txn_status: TxnStatus::committed(self.commit_ts),
         };
         let backup_ts_checked = txn.take_checked_backup_ts();
+        let shared_lock_lifecycle = txn.has_shared_lock_lifecycle();
         let mut write_data =
             WriteData::new(txn.into_modifies(), TxnExtra::default(), backup_ts_checked);
         // `req_type` is used as the custom raft-log encoding selector here,
@@ -102,6 +103,7 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for Commit {
         } else {
             ReqType::Commit
         });
+        write_data.set_shared_lock_lifecycle(shared_lock_lifecycle);
         write_data.set_allowed_on_disk_almost_full();
 
         fail::fail_point!("txn::commit_process_write_finish");
@@ -113,6 +115,7 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for Commit {
             pr,
             lock_info: vec![],
             released_locks,
+            new_acquired_locks: vec![],
             lock_guards: vec![],
             response_policy: ResponsePolicy::OnApplied,
             known_txn_status: vec![(self.lock_ts, self.commit_ts)],

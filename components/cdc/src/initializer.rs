@@ -1,4 +1,6 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2022 PingCAP, Inc.
+
 use std::{
     collections::BTreeMap,
     sync::{
@@ -29,7 +31,7 @@ use tikv::storage::{
     txn::{CloudDeltaScanner, TxnEntry, TxnEntryScanner},
 };
 use tikv_util::{
-    box_err, debug, defer, error, info,
+    Either, box_err, debug, defer, error, info,
     sys::inspector::{ThreadInspector, self_thread_inspector},
     time::{Instant, Limiter},
     warn,
@@ -248,7 +250,20 @@ impl Initializer {
             let (key_locks, has_remain) = reader.scan_locks(None, None, |_| true, 0)?;
             assert!(!has_remain);
             let mut locks = BTreeMap::<Key, MiniLock>::new();
-            for (key, lock) in key_locks {
+            for (key, lock_or_shared) in key_locks {
+                let lock = match lock_or_shared {
+                    Either::Left(lock) => lock,
+                    Either::Right(_) => {
+                        // Resolver bootstrap only tracks locks that can delay
+                        // visibility of row-level data changes. Shared-lock
+                        // wrappers are intentionally ignored as a whole:
+                        // neither shared pessimistic nor shared prewrite
+                        // holders carry row values, and shared-lock
+                        // transactions do not use async-commit / 1PC to gate
+                        // CDC commit visibility.
+                        continue;
+                    }
+                };
                 // When `decode_lock`, only consider `Put` and `Delete`
                 if matches!(lock.lock_type, LockType::Put | LockType::Delete) {
                     let mini_lock = MiniLock::new(lock.ts, lock.txn_source);

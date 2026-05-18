@@ -1,4 +1,5 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2022 PingCAP, Inc.
 
 use std::time::Instant;
 
@@ -123,6 +124,23 @@ make_static_metric! {
     pub struct WriteFlowVec: Histogram {
         "type" => WriteFlowType,
     }
+
+    pub label_enum IaIoType {
+        remote_read,
+        local_write,
+    }
+
+    pub struct IaIoThrottleDurationVec: Histogram {
+        "type" => IaIoType,
+    }
+
+    pub struct IaIoThroughputVec: IntCounter {
+        "type" => IaIoType,
+    }
+
+    pub struct IaIoThroughputCapVec: IntGauge {
+        "type" => IaIoType,
+    }
 }
 
 make_auto_flush_static_metric! {
@@ -154,6 +172,15 @@ make_auto_flush_static_metric! {
     }
     pub struct SeekDurationVec: LocalHistogram {
         "type" => SeekType,
+    }
+
+    pub label_enum SSTCryptType {
+        encrypt_data_blocks,
+        decrypt_data_block,
+    }
+
+    pub struct SSTCryptDurationVec: LocalHistogram {
+        "type" => SSTCryptType,
     }
 }
 
@@ -445,6 +472,31 @@ lazy_static! {
         "Counter of IA remote segment cache miss",
     )
     .unwrap();
+    pub static ref ENGINE_IA_IO_THROTTLE_DURATION: IaIoThrottleDurationVec =
+        register_static_histogram_vec!(
+            IaIoThrottleDurationVec,
+            "kv_engine_ia_io_throttle_duration_seconds",
+            "Bucketed histogram of IA IO rate limiter throttle duration",
+            &["type"],
+            exponential_buckets(0.001, 2.0, 20).unwrap()
+        )
+        .unwrap();
+    pub static ref ENGINE_IA_IO_THROUGHPUT_BYTES: IaIoThroughputVec =
+        register_static_int_counter_vec!(
+            IaIoThroughputVec,
+            "kv_engine_ia_io_throughput_bytes",
+            "Total IA IO bytes passing through the IA rate limiter",
+            &["type"]
+        )
+        .unwrap();
+    pub static ref ENGINE_IA_IO_THROUGHPUT_CAP: IaIoThroughputCapVec =
+        register_static_int_gauge_vec!(
+            IaIoThroughputCapVec,
+            "kv_engine_ia_io_throughput_cap",
+            "IA IO rate limiter throughput cap in bytes per second. Zero means unlimited.",
+            &["type"]
+        )
+        .unwrap();
     pub static ref ENGINE_IA_SYNC_READ_COUNTER: IntCounter = register_int_counter!(
         "kv_engine_ia_sync_read_counter",
         "Counter of sync read IA segments",
@@ -556,6 +608,16 @@ lazy_static! {
         "kv_engine_prepare_use_local_file",
         "Total number local file hit during preparing changeset"
     ).unwrap();
+
+    pub static ref ENGINE_SST_CRYPT_DURATION_VEC: HistogramVec = register_histogram_vec!(
+        "kv_engine_sst_crypt_duration_seconds",
+        "Bucketed histogram of KV Engine SST encryption/decryption duration",
+        &["type"],
+        exponential_buckets(0.00005, 1.8, 26).unwrap()
+    ).unwrap();
+
+    pub static ref ENGINE_SST_CRYPT_DURATION_STATIC: SSTCryptDurationVec =
+        auto_flush_from!(ENGINE_SST_CRYPT_DURATION_VEC, SSTCryptDurationVec);
 }
 
 pub(crate) fn elapsed_secs(t: Instant) -> f64 {
