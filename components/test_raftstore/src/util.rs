@@ -698,7 +698,11 @@ pub fn make_cb(cmd: &RaftCmdRequest) -> (Callback<RocksSnapshot>, mpsc::Receiver
             | rlog::TYPE_SWITCH_MEM_TABLE
             | rlog::TYPE_TRIGGER_TRIM_OVER_BOUND
             | rlog::TYPE_TRIGGER_MAJOR_COMPACTION
-            | rlog::TYPE_TXN_FILE_REF => is_write = true,
+            | rlog::TYPE_TXN_FILE_REF
+            | rlog::TYPE_SHARED_LOCK_WRITE_PUT
+            | rlog::TYPE_SHARED_LOCK_LOCK_PUT
+            | rlog::TYPE_SHARED_LOCK_LOCK_DELETE
+            | rlog::TYPE_SHARED_LOCK_MODIFIES => is_write = true,
             _ => {}
         }
     }
