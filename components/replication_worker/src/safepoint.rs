@@ -186,6 +186,7 @@ pub(crate) struct KeyspaceContext {
     rep_pd_cli: Arc<dyn PdClient>,
 
     last_rep_gc_safepoint: Option<u64>,
+    keyspace_safepoint_removed: bool,
 }
 
 impl fmt::Debug for KeyspaceContext {
@@ -194,6 +195,10 @@ impl fmt::Debug for KeyspaceContext {
             .field("keyspace_id", &self.keyspace_id)
             .field("cdc_addr", &self.cdc_addr)
             .field("last_rep_gc_safepoint", &self.last_rep_gc_safepoint)
+            .field(
+                "keyspace_safepoint_removed",
+                &self.keyspace_safepoint_removed,
+            )
             .finish()
     }
 }
@@ -209,6 +214,7 @@ impl KeyspaceContext {
             cdc_addr: states.cdc_addr.clone(),
             rep_pd_cli,
             last_rep_gc_safepoint: None,
+            keyspace_safepoint_removed: false,
         }
     }
 }
@@ -235,22 +241,25 @@ impl ServiceSafepointRunner {
             debug_assert!(false);
             return;
         };
-        self.remove_keyspace_safepoint(keyspace_id);
+        if let Err(err) = self.remove_keyspace_safepoint(keyspace_id) {
+            warn!("ServiceSafepointManager: remove_keyspace_safepoint failed: {:?}", err;
+                "keyspace" => keyspace_id);
+        }
     }
 
-    fn remove_keyspace_safepoint(&self, keyspace_id: u32) {
+    fn remove_keyspace_safepoint(&self, keyspace_id: u32) -> Result<()> {
         self.runtime.block_on(Self::remove_keyspace_safepoint_async(
             self.pd.as_ref(),
             keyspace_id,
             self.get_gc_service_id(),
-        ));
+        ))
     }
 
     async fn remove_keyspace_safepoint_async(
         pd: &dyn PdClient,
         keyspace_id: u32,
         gc_service_id: String,
-    ) {
+    ) -> Result<()> {
         let keyspace_str = keyspace_id.to_string();
         match pd
             .remove_keyspace_service_safe_point(keyspace_id, gc_service_id)
@@ -262,18 +271,20 @@ impl ServiceSafepointRunner {
                 REP_SAFEPOINT_EVENTS_COUNTER
                     .with_label_values(&["ok", &keyspace_str, "remove_keyspace_safepoint"])
                     .inc();
+                let _ = REP_KEYSPACE_SERVICE_SAFEPOINT
+                    .remove_label_values(&[&keyspace_str, "safepoint"]);
+                let _ = REP_KEYSPACE_SERVICE_SAFEPOINT
+                    .remove_label_values(&[&keyspace_str, "min_checkpoint_ts"]);
+                Ok(())
             }
             Err(err) => {
-                // TODO: retry on error.
                 warn!("ServiceSafepointManager: remove_keyspace_safepoint failed: {:?}", err; "keyspace" => keyspace_id);
                 REP_SAFEPOINT_EVENTS_COUNTER
                     .with_label_values(&["warn", &keyspace_str, "remove_keyspace_safepoint"])
                     .inc();
+                Err(err.into())
             }
         }
-        let _ = REP_KEYSPACE_SERVICE_SAFEPOINT.remove_label_values(&[&keyspace_str, "safepoint"]);
-        let _ = REP_KEYSPACE_SERVICE_SAFEPOINT
-            .remove_label_values(&[&keyspace_str, "min_checkpoint_ts"]);
     }
 
     async fn update_keyspace_safepoint(
@@ -476,6 +487,7 @@ impl ServiceSafepointRunner {
                             gc_ttl,
                         )
                         .await;
+                        ctx.keyspace_safepoint_removed = false;
                     }
                 }
 
@@ -505,8 +517,17 @@ impl ServiceSafepointRunner {
                     }
                 }
 
-                if !gc_view.has_zero_checkpoint && gc_view.synced_feeds.is_empty() {
-                    Self::remove_keyspace_safepoint_async(pd, ctx.keyspace_id, gc_service_id).await;
+                #[allow(clippy::collapsible_if)]
+                if !gc_view.has_zero_checkpoint
+                    && gc_view.synced_feeds.is_empty()
+                    && !ctx.keyspace_safepoint_removed
+                {
+                    if Self::remove_keyspace_safepoint_async(pd, ctx.keyspace_id, gc_service_id)
+                        .await
+                        .is_ok()
+                    {
+                        ctx.keyspace_safepoint_removed = true;
+                    }
                 }
 
                 Ok(ctx)
@@ -617,6 +638,7 @@ impl Runnable for ServiceSafepointRunner {
                             cdc_addr,
                             rep_pd_cli,
                             last_rep_gc_safepoint: None,
+                            keyspace_safepoint_removed: false,
                         });
                     }
                     HashMapEntry::Occupied(mut e) => {
