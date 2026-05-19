@@ -34,7 +34,9 @@ use kvproto::{
 use protobuf::Message;
 use raft::{self, GetEntriesContext, Storage, eraftpb::MessageType};
 use raft_proto::eraftpb;
-use raftstore::store::{fsm::ChangeObserver, util, worker_metrics::HALF_SPLIT_KEY_RANGE_COUNTER};
+use raftstore::store::{
+    fsm::ChangeObserver, get_sample_num, util, worker_metrics::HALF_SPLIT_KEY_RANGE_COUNTER,
+};
 use tikv_util::{
     GLOBAL_SERVER_READINESS, box_err,
     codec::bytes::{decode_bytes, encode_bytes, encode_bytes_maybe_empty},
@@ -1506,6 +1508,7 @@ impl<'a> PeerMsgHandler<'a> {
             region_epoch,
             shard,
             bucket_size: self.ctx.cfg.region_bucket_size.0,
+            sample_num: get_sample_num(),
             key_range,
         };
         if let Err(e) = self.ctx.global.read_scheduler.schedule(task) {
