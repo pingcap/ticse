@@ -1553,6 +1553,9 @@ pub mod tests {
                     cap: 100,
                 },
             })
+            // This test only exercises the rate limiter, so keep the largest
+            // cache item below the tiny queue cap.
+            .segment_size(1)
             .remote_read_max_throughput(ReadableSize::mb(128))
             .local_write_max_throughput(ReadableSize::mb(64))
             .build()
