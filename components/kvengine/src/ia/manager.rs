@@ -236,7 +236,9 @@ impl IaManagerOptions {
     #[inline]
     pub fn small_queue_min_cap(&self) -> i64 {
         if self.dynamic_capacity {
-            (self.segment_size * SMALL_QUEUE_MIN_SEGMENT_COUNT).min(self.small_queue.cap)
+            (self.segment_size * SMALL_QUEUE_MIN_SEGMENT_COUNT)
+                .max(self.max_cache_item_size)
+                .min(self.small_queue.cap)
         } else {
             self.small_queue.cap
         }
@@ -276,6 +278,10 @@ impl IaManager {
             opts.small_queue.paths.is_empty(),
             "small queue must be in memory"
         );
+        IaManagerCore::validate_small_queue_item_size_limit(
+            opts.small_queue.cap,
+            opts.max_cache_item_size,
+        )?;
 
         info!("create IA manager"; "opts" => ?opts);
         let io_limiter = IaIoRateLimiter::new(
@@ -821,12 +827,10 @@ impl IaManagerCore {
                 "IA cache capacity must be positive, small: {small_queue_max_cap}, main: {main_queue_max_cap}",
             )));
         }
-        if small_queue_max_cap < self.opts.max_cache_item_size {
-            return Err(Error::IaMgr(format!(
-                "IA memory cache capacity must be at least the largest cache item, cap: {small_queue_max_cap}, largest item: {}",
-                self.opts.max_cache_item_size,
-            )));
-        }
+        Self::validate_small_queue_item_size_limit(
+            small_queue_max_cap,
+            self.opts.max_cache_item_size,
+        )?;
 
         let old_small_queue_max_cap = self
             .small_queue_max_cap
@@ -847,6 +851,18 @@ impl IaManagerCore {
             old_main_queue_max_cap,
             main_queue_max_cap
         );
+        Ok(())
+    }
+
+    fn validate_small_queue_item_size_limit(
+        small_queue_max_cap: i64,
+        max_cache_item_size: i64,
+    ) -> Result<()> {
+        if small_queue_max_cap > 0 && small_queue_max_cap < max_cache_item_size {
+            return Err(Error::IaMgr(format!(
+                "IA memory cache capacity must be at least the largest cache item, cap: {small_queue_max_cap}, largest item: {max_cache_item_size}",
+            )));
+        }
         Ok(())
     }
 
@@ -892,7 +908,9 @@ impl IaManagerCore {
     #[inline]
     fn small_queue_min_cap(&self, max_cap: i64) -> i64 {
         if self.opts.dynamic_capacity {
-            (self.opts.segment_size * SMALL_QUEUE_MIN_SEGMENT_COUNT).min(max_cap)
+            (self.opts.segment_size * SMALL_QUEUE_MIN_SEGMENT_COUNT)
+                .max(self.opts.max_cache_item_size)
+                .min(max_cap)
         } else {
             max_cap
         }
@@ -1244,11 +1262,11 @@ pub mod tests {
             .capacity(IaCapacity::Manual {
                 small_queue: QueueOptions {
                     paths: vec![],
-                    cap: 100,
+                    cap: 110,
                 },
                 main_queue: QueueOptions {
                     paths: vec![],
-                    cap: 100,
+                    cap: 110,
                 },
             })
             .segment_size(110)
@@ -1466,7 +1484,7 @@ pub mod tests {
                     cap: 1000,
                 },
             })
-            .segment_size(64)
+            .segment_size(1)
             .max_cache_item_size(128)
             .dfs_concurrency(1, 1)
             .dynamic_capacity(true)
@@ -1474,12 +1492,46 @@ pub mod tests {
             .unwrap();
         let mgr = IaManager::new(options, fs, None, runtime.into()).unwrap();
 
+        assert_eq!(mgr.core.small_queue_cap.load(Ordering::Relaxed), 128);
+
         let err = mgr.core.update_queue_cap_limits(96, 400).unwrap_err();
         assert!(format!("{err:?}").contains("largest cache item"));
         assert_eq!(mgr.core.small_queue_max_cap.load(Ordering::Relaxed), 200);
         assert_eq!(mgr.core.main_queue_max_cap.load(Ordering::Relaxed), 1000);
-        assert_eq!(mgr.core.small_queue_cap.load(Ordering::Relaxed), 200);
-        assert_eq!(mgr.core.main_queue_cap.load(Ordering::Relaxed), 1000);
+        assert_eq!(mgr.core.small_queue_cap.load(Ordering::Relaxed), 128);
+        assert_eq!(mgr.core.main_queue_cap.load(Ordering::Relaxed), 256);
+    }
+
+    #[test]
+    fn test_new_rejects_mem_cap_below_max_cache_item_size() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let fs = Arc::new(InMemFs::new());
+        let options = IaManagerOptionsBuilder::default()
+            .capacity(IaCapacity::Manual {
+                small_queue: QueueOptions {
+                    paths: vec![],
+                    cap: 96,
+                },
+                main_queue: QueueOptions {
+                    paths: vec![],
+                    cap: 1000,
+                },
+            })
+            .segment_size(1)
+            .max_cache_item_size(128)
+            .dfs_concurrency(1, 1)
+            .dynamic_capacity(true)
+            .build()
+            .unwrap();
+
+        let err = IaManager::new(options, fs, None, runtime.into())
+            .err()
+            .unwrap();
+        assert!(format!("{err:?}").contains("largest cache item"));
     }
 
     #[test]

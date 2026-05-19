@@ -518,7 +518,10 @@ impl IaManagerOptionsBuilder {
         let cache_cap_to_total_data_size_ratio = self
             .cache_cap_to_total_data_size_ratio
             .unwrap_or(IA_CACHE_CAP_TO_TOTAL_DATA_SIZE_RATIO_DEF);
-        let max_cache_item_size = self.max_cache_item_size.unwrap_or(segment_size);
+        let max_cache_item_size = self
+            .max_cache_item_size
+            .unwrap_or(segment_size)
+            .max(segment_size);
 
         let mut options = IaManagerOptions {
             small_queue: QueueOptions::default(),
