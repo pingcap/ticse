@@ -190,11 +190,9 @@ mod tests {
     fn store_size_metric_init_is_locked_after_first_call() {
         init_store_size_metric(false);
         assert!(!store_size_uses_keyspace_name());
-        assert!(
-            store_size_gauge_vec()
-                .get_metric_with_label_values(&["used", "1", "5", "standard"])
-                .is_ok()
-        );
+        store_size_gauge_vec()
+            .get_metric_with_label_values(&["used", "1", "5", "standard"])
+            .unwrap();
 
         // Same mode is idempotent.
         init_store_size_metric(false);
