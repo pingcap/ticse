@@ -214,6 +214,12 @@ pub struct IaManagerOptions {
     /// changed.
     pub cache_cap_to_total_data_size_ratio: f64,
 
+    /// The largest cache item size that IA can insert into S3-FIFO.
+    ///
+    /// Most IA file reads are bounded by `segment_size`, but whole-L0 SST
+    /// fallback reads can cache larger `FileSegmentIdent`s.
+    pub max_cache_item_size: i64,
+
     pub disable_sync_read: bool,
     pub sync_read_concurrency: usize,
     pub sync_read_timeout: Duration,
@@ -815,10 +821,10 @@ impl IaManagerCore {
                 "IA cache capacity must be positive, small: {small_queue_max_cap}, main: {main_queue_max_cap}",
             )));
         }
-        if small_queue_max_cap < self.opts.segment_size {
+        if small_queue_max_cap < self.opts.max_cache_item_size {
             return Err(Error::IaMgr(format!(
-                "IA memory cache capacity must be at least one segment, cap: {small_queue_max_cap}, segment size: {}",
-                self.opts.segment_size,
+                "IA memory cache capacity must be at least the largest cache item, cap: {small_queue_max_cap}, largest item: {}",
+                self.opts.max_cache_item_size,
             )));
         }
 
@@ -1442,7 +1448,7 @@ pub mod tests {
     }
 
     #[test]
-    fn test_update_cache_capacity_rejects_small_mem_cap_below_segment_size() {
+    fn test_update_cache_capacity_rejects_mem_cap_below_max_cache_item_size() {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
             .enable_all()
@@ -1453,7 +1459,7 @@ pub mod tests {
             .capacity(IaCapacity::Manual {
                 small_queue: QueueOptions {
                     paths: vec![],
-                    cap: 100,
+                    cap: 200,
                 },
                 main_queue: QueueOptions {
                     paths: vec![],
@@ -1461,17 +1467,18 @@ pub mod tests {
                 },
             })
             .segment_size(64)
+            .max_cache_item_size(128)
             .dfs_concurrency(1, 1)
             .dynamic_capacity(true)
             .build()
             .unwrap();
         let mgr = IaManager::new(options, fs, None, runtime.into()).unwrap();
 
-        let err = mgr.core.update_queue_cap_limits(32, 400).unwrap_err();
-        assert!(format!("{err:?}").contains("at least one segment"));
-        assert_eq!(mgr.core.small_queue_max_cap.load(Ordering::Relaxed), 100);
+        let err = mgr.core.update_queue_cap_limits(96, 400).unwrap_err();
+        assert!(format!("{err:?}").contains("largest cache item"));
+        assert_eq!(mgr.core.small_queue_max_cap.load(Ordering::Relaxed), 200);
         assert_eq!(mgr.core.main_queue_max_cap.load(Ordering::Relaxed), 1000);
-        assert_eq!(mgr.core.small_queue_cap.load(Ordering::Relaxed), 100);
+        assert_eq!(mgr.core.small_queue_cap.load(Ordering::Relaxed), 200);
         assert_eq!(mgr.core.main_queue_cap.load(Ordering::Relaxed), 1000);
     }
 

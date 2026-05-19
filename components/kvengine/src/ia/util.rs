@@ -422,6 +422,7 @@ pub struct IaManagerOptionsBuilder {
     table_meta_mtime_interval: Option<Duration>,
     dynamic_capacity: bool,
     cache_cap_to_total_data_size_ratio: Option<f64>,
+    max_cache_item_size: Option<i64>,
 
     disable_sync_read: bool,
     sync_read_concurrency: Option<usize>,
@@ -472,6 +473,12 @@ impl IaManagerOptionsBuilder {
         self
     }
 
+    /// Set the largest cache item size IA may insert into S3-FIFO.
+    pub fn max_cache_item_size(mut self, size: i64) -> Self {
+        self.max_cache_item_size = Some(size);
+        self
+    }
+
     pub fn sync_read(mut self, disable: bool, concurrency: usize, timeout: Duration) -> Self {
         self.disable_sync_read = disable;
         self.sync_read_concurrency = Some(concurrency);
@@ -511,6 +518,7 @@ impl IaManagerOptionsBuilder {
         let cache_cap_to_total_data_size_ratio = self
             .cache_cap_to_total_data_size_ratio
             .unwrap_or(IA_CACHE_CAP_TO_TOTAL_DATA_SIZE_RATIO_DEF);
+        let max_cache_item_size = self.max_cache_item_size.unwrap_or(segment_size);
 
         let mut options = IaManagerOptions {
             small_queue: QueueOptions::default(),
@@ -523,6 +531,7 @@ impl IaManagerOptionsBuilder {
             table_meta_mtime_interval,
             dynamic_capacity: self.dynamic_capacity,
             cache_cap_to_total_data_size_ratio,
+            max_cache_item_size,
             disable_sync_read: self.disable_sync_read,
             sync_read_concurrency: self
                 .sync_read_concurrency
