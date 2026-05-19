@@ -749,10 +749,11 @@ where
                 let mut auto_split_controller_ctx =
                     AutoSplitControllerContext::new(STATS_CHANNEL_CAPACITY_LIMIT);
                 // Register the region CPU records collector.
-                if auto_split_controller
-                    .cfg
-                    .region_cpu_overload_threshold_ratio
-                    > 0.0
+                if auto_split_controller.cfg.enable_load_based_split
+                    && auto_split_controller
+                        .cfg
+                        .region_cpu_overload_threshold_ratio
+                        > 0.0
                 {
                     region_cpu_records_collector =
                         Some(collector_reg_handle.register(Box::new(reporter.clone()), false));

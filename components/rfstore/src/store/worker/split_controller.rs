@@ -588,6 +588,9 @@ impl AutoSplitController {
         thread_stats: &mut ThreadInfoStatistics,
         split_validator: &SplitValidator,
     ) -> (Vec<usize>, Vec<SplitInfo>) {
+        if !self.cfg.enable_load_based_split {
+            return (vec![], vec![]);
+        }
         let mut top_cpu_usage = vec![];
         let mut top_qps = BinaryHeap::with_capacity(TOP_N);
         let region_infos_map = Self::collect_read_stats(ctx, read_stats_receiver);
@@ -777,14 +780,13 @@ impl AutoSplitController {
     pub fn refresh_and_check_cfg(&mut self) -> SplitConfigChange {
         let mut cfg_change = SplitConfigChange::Noop;
         if let Some(incoming) = self.cfg_tracker.any_new() {
-            if self.cfg.region_cpu_overload_threshold_ratio <= 0.0
-                && incoming.region_cpu_overload_threshold_ratio > 0.0
-            {
+            let was_active = self.cfg.enable_load_based_split
+                && self.cfg.region_cpu_overload_threshold_ratio > 0.0;
+            let will_be_active = incoming.enable_load_based_split
+                && incoming.region_cpu_overload_threshold_ratio > 0.0;
+            if !was_active && will_be_active {
                 cfg_change = SplitConfigChange::UpdateRegionCpuCollector(true);
-            }
-            if self.cfg.region_cpu_overload_threshold_ratio > 0.0
-                && incoming.region_cpu_overload_threshold_ratio <= 0.0
-            {
+            } else if was_active && !will_be_active {
                 cfg_change = SplitConfigChange::UpdateRegionCpuCollector(false);
             }
             self.cfg = incoming.clone();
@@ -893,7 +895,8 @@ mod tests {
     use kvproto::{metapb::Peer, pdpb::QueryKind};
     use online_config::{ConfigChange, ConfigManager, ConfigValue};
     use raftstore::store::{
-        ReadStats, SplitConfig, SplitConfigChange, SplitConfigManager, util::build_key_range,
+        REGION_CPU_OVERLOAD_THRESHOLD_RATIO, ReadStats, SplitConfig, SplitConfigChange,
+        SplitConfigManager, util::build_key_range,
     };
     use resource_metering::{RawRecord, RawRecords, TagInfos};
     use tikv_util::{config::VersionTrack, metrics::ThreadInfoStatistics};
@@ -979,6 +982,7 @@ mod tests {
     fn check_split_key(mode: &[u8], qps_stats: Vec<ReadStats>, split_keys: Vec<&[u8]>) {
         let mode = String::from_utf8(Vec::from(mode)).unwrap();
         let mut hub = AutoSplitController::default();
+        hub.cfg.enable_load_based_split = true;
         hub.cfg.qps_threshold = 1;
         hub.cfg.sample_threshold = 0;
 
@@ -1046,6 +1050,7 @@ mod tests {
     ) {
         let mode = String::from_utf8(Vec::from(mode)).unwrap();
         let mut hub = AutoSplitController::default();
+        hub.cfg.enable_load_based_split = true;
         hub.cfg.qps_threshold = 1;
         hub.cfg.sample_threshold = 0;
 
@@ -1299,6 +1304,7 @@ mod tests {
     #[test]
     fn test_sample_key_num() {
         let mut hub = AutoSplitController::default();
+        hub.cfg.enable_load_based_split = true;
         hub.cfg.qps_threshold = 2000;
         hub.cfg.sample_num = 2000;
         hub.cfg.sample_threshold = 0;
@@ -1598,39 +1604,26 @@ mod tests {
             SplitConfigManager::new(Arc::new(VersionTrack::new(split_config)));
         let mut auto_split_controller =
             AutoSplitController::new(split_cfg_manager.clone(), 0, 0, None);
-        assert_eq!(
-            auto_split_controller.refresh_and_check_cfg(),
-            SplitConfigChange::Noop,
-        );
-        // TODO: rewrite this test after load-based split is enabled by default.
-        // Default region_cpu_overload_threshold_ratio is 0.0 (disabled).
-        assert_eq!(
-            auto_split_controller
-                .cfg
-                .region_cpu_overload_threshold_ratio,
-            0.0,
-        );
-        // Set to non-zero: should trigger UpdateRegionCpuCollector(true).
         dispatch_split_cfg_change(
             &mut split_cfg_manager,
-            "region_cpu_overload_threshold_ratio",
-            ConfigValue::F64(0.1),
+            "enable_load_based_split",
+            ConfigValue::Bool(true),
         );
         assert_eq!(
             auto_split_controller.refresh_and_check_cfg(),
             SplitConfigChange::UpdateRegionCpuCollector(true),
         );
         assert_eq!(
-            auto_split_controller
-                .cfg
-                .region_cpu_overload_threshold_ratio,
-            0.1,
-        );
-        assert_eq!(
             auto_split_controller.refresh_and_check_cfg(),
             SplitConfigChange::Noop,
         );
-        // Set back to zero: should trigger UpdateRegionCpuCollector(false).
+        assert_eq!(
+            auto_split_controller
+                .cfg
+                .region_cpu_overload_threshold_ratio,
+            REGION_CPU_OVERLOAD_THRESHOLD_RATIO
+        );
+        // Set to zero.
         dispatch_split_cfg_change(
             &mut split_cfg_manager,
             "region_cpu_overload_threshold_ratio",
@@ -1644,7 +1637,41 @@ mod tests {
             auto_split_controller
                 .cfg
                 .region_cpu_overload_threshold_ratio,
-            0.0,
+            0.0
+        );
+        assert_eq!(
+            auto_split_controller.refresh_and_check_cfg(),
+            SplitConfigChange::Noop,
+        );
+        // Set to non-zero.
+        dispatch_split_cfg_change(
+            &mut split_cfg_manager,
+            "region_cpu_overload_threshold_ratio",
+            ConfigValue::F64(0.1),
+        );
+        assert_eq!(
+            auto_split_controller.refresh_and_check_cfg(),
+            SplitConfigChange::UpdateRegionCpuCollector(true),
+        );
+        assert_eq!(
+            auto_split_controller
+                .cfg
+                .region_cpu_overload_threshold_ratio,
+            0.1
+        );
+        assert_eq!(
+            auto_split_controller.refresh_and_check_cfg(),
+            SplitConfigChange::Noop,
+        );
+        // Disabling the master switch stops the collector.
+        dispatch_split_cfg_change(
+            &mut split_cfg_manager,
+            "enable_load_based_split",
+            ConfigValue::Bool(false),
+        );
+        assert_eq!(
+            auto_split_controller.refresh_and_check_cfg(),
+            SplitConfigChange::UpdateRegionCpuCollector(false),
         );
         assert_eq!(
             auto_split_controller.refresh_and_check_cfg(),
