@@ -1,5 +1,4 @@
-// Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
-
+// Copyright 2026 PingCAP, Inc.
 //! Lazy shard loading helpers for `ReplicationWorker`.
 
 use std::sync::Arc;

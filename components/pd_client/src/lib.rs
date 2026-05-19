@@ -1,4 +1,5 @@
 // Copyright 2016 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2022 PingCAP, Inc.
 
 #![feature(let_chains)]
 
@@ -67,7 +68,7 @@ pub struct RegionStat {
     pub approximate_size: u64,
     pub approximate_keys: u64,
     pub approximate_kv_size: u64,
-    pub approximate_ia_kv_size: Option<u64>,
+    pub approximate_ia_kv_size: u64,
     pub approximate_columnar_size: u64,
     pub approximate_columnar_kv_size: u64,
     pub last_report_ts: UnixSecs,

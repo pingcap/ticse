@@ -1,5 +1,5 @@
 // Copyright 2017 TiKV Project Authors. Licensed under Apache-2.0.
-
+// Modifications Copyright 2022 PingCAP, Inc.
 //! Configuration for the entire server.
 //!
 //! TiKV is configured through the `TikvConfig` type, which is in turn
@@ -51,7 +51,7 @@ use serde_json::{Map, Value, to_value};
 use tikv_util::{
     config::{self, GIB, LogFormat, MIB, ReadableDuration, ReadableSize, TomlWriter},
     logger::{get_level_by_string, get_string_by_level, set_log_level, set_txn_info_logging},
-    sys::{SysQuota, register_memory_usage_throttling_level},
+    sys::SysQuota,
     time::duration_to_sec,
     yatp_pool,
 };
@@ -2626,7 +2626,7 @@ pub struct TikvConfig {
     #[online_config(skip)]
     pub rfengine: RfEngineConfig,
 
-    #[online_config(skip)]
+    #[online_config(submodule)]
     pub kvengine: KvEngineConfig,
 
     #[online_config(skip)]
@@ -2938,7 +2938,7 @@ impl TikvConfig {
         fill_cf_opts!(self.rocksdb.lockcf, flow_control_cfg);
         fill_cf_opts!(self.rocksdb.raftcf, flow_control_cfg);
 
-        let mut total_mem_quota = SysQuota::memory_limit_in_bytes();
+        let total_mem_quota = SysQuota::memory_limit_in_bytes();
         if let Some(memory_usage_limit) = self.memory_usage_limit {
             if memory_usage_limit.0 > total_mem_quota {
                 // Explicitly exceeds system memory capacity is not allowed.
@@ -2948,8 +2948,6 @@ impl TikvConfig {
                 )
                 .into());
             }
-            // Uses the manually set memory usage limit as the total memory quota.
-            total_mem_quota = memory_usage_limit.0;
         } else {
             // Adjust `memory_usage_limit` if necessary.
             if self.storage.block_cache.shared {
@@ -2968,10 +2966,6 @@ impl TikvConfig {
                 self.memory_usage_limit = Some(ReadableSize(limit));
             }
         }
-        // Registers the whole throttling level for global memory usage.
-        register_memory_usage_throttling_level(
-            (MEMORY_USAGE_THROTTLING_RATE * total_mem_quota as f64) as u64,
-        );
 
         let mut limit = self.memory_usage_limit.unwrap();
         let total = ReadableSize(SysQuota::memory_limit_in_bytes());
@@ -3721,6 +3715,7 @@ pub enum Module {
     ResourceControl,
     BackupStream,
     Quota,
+    Kvengine,
     Log,
     Memory,
     Unknown(String),
@@ -3752,6 +3747,7 @@ impl From<&str> for Module {
             "overload" => Module::Overload,
             "resource_control" => Module::ResourceControl,
             "quota" => Module::Quota,
+            "kvengine" => Module::Kvengine,
             "log" => Module::Log,
             "memory" => Module::Memory,
             n => Module::Unknown(n.to_owned()),
@@ -4357,6 +4353,58 @@ mod tests {
             resolved_ts_cfg.advance_ts_interval,
             ReadableDuration::secs(3)
         );
+    }
+
+    #[test]
+    fn test_change_kvengine_ia_rate_limit_config() {
+        use crossbeam::channel;
+
+        pub struct TestConfigManager(channel::Sender<ConfigChange>);
+        impl ConfigManager for TestConfigManager {
+            fn dispatch(&mut self, change: ConfigChange) -> online_config::Result<()> {
+                self.0.send(change).unwrap();
+                Ok(())
+            }
+        }
+
+        let (cfg, _dir) = TikvConfig::with_tmp().unwrap();
+        let cfg_controller = ConfigController::new(cfg);
+        let (tx, rx) = channel::unbounded();
+        cfg_controller.register(Module::Kvengine, Box::new(TestConfigManager(tx)));
+
+        cfg_controller
+            .update_config("kvengine.ia.remote-read-max-throughput", "128MB")
+            .unwrap();
+
+        let change = rx.recv().unwrap();
+        let Some(ConfigValue::Module(ia_change)) = change.get("ia") else {
+            panic!("expect ia change, got {:?}", change);
+        };
+        let remote_read_max_throughput: ReadableSize = ia_change
+            .get("remote_read_max_throughput")
+            .expect("expect remote_read_max_throughput")
+            .clone()
+            .into();
+        assert_eq!(remote_read_max_throughput, ReadableSize::mb(128));
+
+        cfg_controller
+            .update_config("kvengine.ia.local-write-max-throughput", "64MB")
+            .unwrap();
+
+        let change = rx.recv().unwrap();
+        let Some(ConfigValue::Module(ia_change)) = change.get("ia") else {
+            panic!("expect ia change, got {:?}", change);
+        };
+        let local_write_max_throughput: ReadableSize = ia_change
+            .get("local_write_max_throughput")
+            .expect("expect local_write_max_throughput")
+            .clone()
+            .into();
+        assert_eq!(local_write_max_throughput, ReadableSize::mb(64));
+
+        cfg_controller
+            .update_config("kvengine.ia.mem-cap", "1GB")
+            .unwrap_err();
     }
 
     #[test]
@@ -5089,6 +5137,7 @@ mod tests {
             ("cdc", Module::Cdc),
             ("resolved_ts", Module::ResolvedTs),
             ("resource_metering", Module::ResourceMetering),
+            ("kvengine", Module::Kvengine),
             ("unknown", Module::Unknown("unknown".to_string())),
         ];
         for (name, module) in cases {

@@ -1,4 +1,4 @@
-// Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2023 PingCAP, Inc.
 
 use std::{
     borrow::Cow,
@@ -1511,6 +1511,7 @@ impl BackupCluster {
             if region_id == 0 {
                 continue;
             }
+            tikv_util::set_current_region_thread_local(region_id);
             let meta = match load_raft_engine_meta(rf, peer_id) {
                 Some(meta) => meta,
                 None => {
@@ -1549,6 +1550,7 @@ impl BackupCluster {
             if region_id == 0 {
                 continue;
             }
+            tikv_util::set_current_region_thread_local(region_id);
             let meta = match load_raft_engine_meta(rf, peer_id) {
                 Some(meta) => meta,
                 None => {
@@ -1576,18 +1578,18 @@ impl BackupCluster {
         store_id: u64,
         region_id: u64,
         peer_id: u64,
-        mut meta: kvenginepb::ChangeSet,
+        meta: kvenginepb::ChangeSet,
     ) -> Result<BackupShard> {
-        // Fix backups before pull/1732 in which the `data_sequence` in meta is not
-        // correct.
-        if meta.has_parent() {
-            meta.mut_snapshot().data_sequence = meta.sequence;
-        }
-
+        let tag = ShardTag::new(store_id, IdVer::from_change_set(&meta));
         let snap = meta.get_snapshot();
         let raft_last_index = rf.get_last_index(peer_id);
         let need_flush_mem_table = raft_last_index.is_some_and(|last_idx| {
-            assert!(last_idx >= snap.get_data_sequence());
+            if last_idx < snap.get_data_sequence() {
+                warn!("{} create_backup_shard: last_index < data_sequence", tag;
+                    "peer_id" => peer_id, "last_idx" => last_idx, "meta" => ?meta,
+                    "truncated_index" => rf.get_truncated_index(peer_id),
+                );
+            }
             last_idx > snap.get_data_sequence()
         });
         let need_initial_flush = meta.has_parent();
@@ -1595,8 +1597,8 @@ impl BackupCluster {
         let raft_state = load_peer_raft_state(rf, peer_id, meta.shard_ver).ok_or_else(|| -> Error {
             let states = rf.get_peer_all_states(peer_id, false);
             error!(
-                "failed to load peer raft state, store_id: {}, region_id: {}, peer_id: {}, state: {:?}",
-                store_id, region_id, peer_id, states
+                "{} failed to load peer raft state, store_id: {}, region_id: {}, peer_id: {}, state: {:?}",
+                tag, store_id, region_id, peer_id, states
             );
 
             box_err!("failed to load peer raft state, store_id: {}, region_id: {} peer_id: {}",
@@ -1613,8 +1615,8 @@ impl BackupCluster {
             raft_state,
         };
         debug!(
-            "create_backup_shard: raft_last_index {:?}, {:?}",
-            raft_last_index, shard
+            "{} create_backup_shard: raft_last_index {:?}, {:?}",
+            tag, raft_last_index, shard
         );
         Ok(shard)
     }
@@ -1920,6 +1922,7 @@ impl BackupCluster {
         let mut has_new_peer = false;
         let mut ver_changed = vec![];
         for (&id_ver, shard) in leader_shards.iter_mut() {
+            tikv_util::set_current_region_thread_local(shard.region_id);
             // Preprocess if needed.
             if shard.raft_state.get_commit() > shard.raft_state.get_last_preprocessed_index() {
                 info!(

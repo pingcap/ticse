@@ -1,4 +1,5 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2022 PingCAP, Inc.
 
 use std::{
     cmp::{self, Ordering as CmpOrdering},
@@ -14,6 +15,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use anyhow::Context;
 use api_version::{
     ApiV2,
     api_v2::{is_one_or_multi_whole_keyspace_range, is_whole_keyspace_range},
@@ -32,7 +34,6 @@ use health_controller::{
     reporters::{Config as ReporterConfig, RfStoreReporter},
 };
 use kvengine::{
-    Shard,
     table::{DataBound, InnerKey},
     table_id::get_table_id_from_data_bound,
 };
@@ -56,7 +57,6 @@ use raft::{StateRole, eraftpb::ConfChangeType};
 use raftstore::store::{ReadStats, TxnExt, WriteStats, util, util::ConfChangeKind};
 use resource_control::TransferLeaderLimiter;
 use resource_metering::{Collector, RawRecords};
-use schema::schema::StorageClass;
 use tikv_util::{
     GLOBAL_SERVER_READINESS,
     codec::bytes::decode_bytes,
@@ -123,7 +123,7 @@ pub struct HeartbeatTask {
     pub approximate_size: u64,
     pub approximate_keys: u64,
     pub approximate_kv_size: u64,
-    pub approximate_ia_kv_size: Option<u64>,
+    pub approximate_ia_kv_size: u64,
     pub approximate_columnar_size: u64,
     pub approximate_columnar_kv_size: u64,
     pub replication_status: Option<RegionReplicationStatus>,
@@ -312,7 +312,7 @@ pub struct PeerStat {
     pub approximate_keys: u64,
     pub approximate_size: u64,
     pub approximate_kv_size: u64,
-    pub approximate_ia_kv_size: Option<u64>,
+    pub approximate_ia_kv_size: u64,
     pub approximate_columnar_size: u64,
     pub approximate_columnar_kv_size: u64,
     pub role: StateRole,
@@ -828,6 +828,8 @@ pub struct PdRunner {
     _health_controller: HealthController,
 
     split_validator: SplitValidator,
+
+    ia_kv_size_discount: f64,
 }
 
 const HOTSPOT_KEY_RATE_THRESHOLD: u64 = 128;
@@ -934,6 +936,8 @@ impl PdRunner {
             _health_controller: health_controller,
 
             split_validator: SplitValidator::new(),
+
+            ia_kv_size_discount: cfg.ia_kv_size_discount,
         }
     }
 
@@ -1081,7 +1085,10 @@ impl PdRunner {
                     {
                         Ok(metas) => metas,
                         Err(err) => {
-                            warn!("failed to prepare/persist CMEK encryption metas"; "err" => ?err);
+                            warn!(
+                                "failed to prepare/persist CMEK encryption metas";
+                                "err" => format_args!("{:#}", err),
+                            );
                             return;
                         }
                     };
@@ -1200,21 +1207,24 @@ impl PdRunner {
             None
         };
         let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(region.get_start_key());
-        let shard = self.kv.get_shard(region.get_id());
         if !skip_storage_size_metric {
-            // `approximate_ia_kv_size = Some(_)` corresponds to
-            // `ia_kv_size_discount == 0.0`; otherwise peer_fsm already discounted the
-            // total kv size and cleared the IA split to keep legacy reporting.
+            let mut ia_kv_size = region_stat.approximate_ia_kv_size;
+            let standard_kv_size = region_stat.approximate_kv_size.saturating_sub(ia_kv_size);
+
+            // `ia_kv_size_discount == 0.0` means "do not discount IA".
+            if ia_kv_size > 0 && self.ia_kv_size_discount != 0.0 {
+                ia_kv_size = (ia_kv_size as f64 * self.ia_kv_size_discount) as u64;
+            }
+
             PdRunner::set_storage_size_metric(
                 region.id,
                 keyspace_id,
-                Some(region_stat.approximate_kv_size),
-                region_stat.approximate_ia_kv_size,
+                Some(standard_kv_size),
+                Some(ia_kv_size),
                 columnar_kv_size,
-                shard,
             );
         } else {
-            PdRunner::set_storage_size_metric(region.id, keyspace_id, None, None, None, shard);
+            PdRunner::set_storage_size_metric(region.id, keyspace_id, None, None, None);
         }
 
         let changed = self
@@ -1265,124 +1275,42 @@ impl PdRunner {
     pub fn set_storage_size_metric(
         region_id: u64,
         keyspace_id: Option<u32>,
-        kv_size: Option<u64>,
+        standard_kv_size: Option<u64>,
         ia_kv_size: Option<u64>,
         columnar_kv_size: Option<u64>,
-        shard: Option<Arc<Shard>>,
     ) {
         let Some(keyspace_id) = keyspace_id else {
             return;
         };
 
-        let region_id_string = region_id.to_string();
-        let region_id_str = region_id_string.as_str();
-        let keyspace_id_string = keyspace_id.to_string();
-        let keyspace_id_str = keyspace_id_string.as_str();
+        let region_id_str = region_id.to_string();
+        let keyspace_id_str = keyspace_id.to_string();
 
-        match kv_size {
-            None => {
-                for storage_class in ["standard", "ia"] {
+        let report_size =
+            |size: Option<u64>, type_label: &str, storage_class_label: &str| match size {
+                Some(size) if size > 0 => {
+                    STORE_SIZE_GAUGE_VEC
+                        .with_label_values(&[
+                            type_label,
+                            &region_id_str,
+                            &keyspace_id_str,
+                            storage_class_label,
+                        ])
+                        .set(size as i64);
+                }
+                _ => {
                     let _ = STORE_SIZE_GAUGE_VEC.remove_label_values(&[
-                        "used",
-                        region_id_str,
-                        keyspace_id_str,
-                        storage_class,
-                    ]);
-                    let _ = STORE_SIZE_GAUGE_VEC.remove_label_values(&[
-                        "tiflash_used",
-                        region_id_str,
-                        keyspace_id_str,
-                        storage_class,
+                        type_label,
+                        &region_id_str,
+                        &keyspace_id_str,
+                        storage_class_label,
                     ]);
                 }
-            }
-            Some(size) => {
-                debug!(
-                    "update STORE_SIZE_GAUGE_VEC";
-                    "region_id_str" => region_id_str,
-                    "keyspace_id_str" => keyspace_id_str,
-                    "kv_size"=> size,
-                    "ia_kv_size" => ia_kv_size,
-                    "columnar_kv_size" => columnar_kv_size,
-                );
-                let storage_class = shard
-                    .as_ref()
-                    .map(|shard| match shard.get_storage_class_spec().default_tier {
-                        StorageClass::Ia => "ia",
-                        _ => "standard",
-                    })
-                    .unwrap_or("standard");
-                let other_storage_class = if storage_class == "ia" {
-                    "standard"
-                } else {
-                    "ia"
-                };
+            };
 
-                match ia_kv_size {
-                    Some(ia_kv_size) => {
-                        // `Some(ia_kv_size)` means `ia_kv_size_discount == 0.0` split-reporting
-                        // mode, so report both standard and IA sizes.
-                        let standard_kv_size = size.saturating_sub(ia_kv_size);
-                        STORE_SIZE_GAUGE_VEC
-                            .with_label_values(&[
-                                "used",
-                                region_id_str,
-                                keyspace_id_str,
-                                "standard",
-                            ])
-                            .set(standard_kv_size as i64);
-                        STORE_SIZE_GAUGE_VEC
-                            .with_label_values(&["used", region_id_str, keyspace_id_str, "ia"])
-                            .set(ia_kv_size as i64);
-                    }
-                    None => {
-                        STORE_SIZE_GAUGE_VEC
-                            .with_label_values(&[
-                                "used",
-                                region_id_str,
-                                keyspace_id_str,
-                                storage_class,
-                            ])
-                            .set(size as i64);
-                        let _ = STORE_SIZE_GAUGE_VEC.remove_label_values(&[
-                            "used",
-                            region_id_str,
-                            keyspace_id_str,
-                            other_storage_class,
-                        ]);
-                    }
-                }
-
-                match columnar_kv_size {
-                    Some(size) => {
-                        STORE_SIZE_GAUGE_VEC
-                            .with_label_values(&[
-                                "tiflash_used",
-                                region_id_str,
-                                keyspace_id_str,
-                                storage_class,
-                            ])
-                            .set(size as i64);
-                        let _ = STORE_SIZE_GAUGE_VEC.remove_label_values(&[
-                            "tiflash_used",
-                            region_id_str,
-                            keyspace_id_str,
-                            other_storage_class,
-                        ]);
-                    }
-                    None => {
-                        for storage_class in ["standard", "ia"] {
-                            let _ = STORE_SIZE_GAUGE_VEC.remove_label_values(&[
-                                "tiflash_used",
-                                region_id_str,
-                                keyspace_id_str,
-                                storage_class,
-                            ]);
-                        }
-                    }
-                }
-            }
-        }
+        report_size(standard_kv_size, "used", "standard");
+        report_size(ia_kv_size, "used", "ia");
+        report_size(columnar_kv_size, "tiflash_used", "");
     }
 
     fn handle_store_heartbeat(
@@ -1842,7 +1770,7 @@ impl PdRunner {
                 info!("remove peer statistic record in pd"; "region" => tag)
             }
         }
-        Self::set_storage_size_metric(region_id, keyspace_id, None, None, None, None);
+        Self::set_storage_size_metric(region_id, keyspace_id, None, None, None);
     }
 
     fn handle_store_infos(
@@ -2121,7 +2049,7 @@ impl PdRunner {
         if role != StateRole::Leader {
             peer_stat.down_peers.clear();
             peer_stat.pending_peers.clear();
-            Self::set_storage_size_metric(region_id, keyspace_id, None, None, None, None)
+            Self::set_storage_size_metric(region_id, keyspace_id, None, None, None)
         }
     }
 
@@ -2666,7 +2594,7 @@ pub async fn prepare_and_persist_encryption_metas(
     pd: &Arc<dyn PdClient>,
     dfs: Arc<dyn kvengine::dfs::Dfs>,
     encryption_cfgs: &[(u32, KeyspaceEncryptionConfig)],
-) -> Result<Vec<EncryptionMeta>, String> {
+) -> anyhow::Result<Vec<EncryptionMeta>> {
     if encryption_cfgs.is_empty() {
         return Ok(Vec::new());
     }
@@ -2675,14 +2603,15 @@ pub async fn prepare_and_persist_encryption_metas(
         encryption_cfgs
     );
     let count = encryption_cfgs.len();
-    let mut encryption_metas = Vec::with_capacity(count);
+    // Get one TSO for each encryption meta file, which will be used as its file ID.
     let tso = pd
         .batch_get_tso(count as u32)
         .await
-        .map_err(|err| format!("failed to get tso for encryption keys: {}", err))?;
+        .context("failed to get tso for encryption keys")?;
     let first_file_id = tso.into_inner() - count as u64 + 1;
     let rt = dfs.get_runtime();
 
+    let mut encryption_metas = Vec::with_capacity(count);
     // Callers only pass keyspaces that already resolved to metadata mode.
     for (idx, (keyspace_id, cfg)) in encryption_cfgs.iter().enumerate() {
         let file_id = first_file_id + idx as u64;
@@ -2693,23 +2622,24 @@ pub async fn prepare_and_persist_encryption_metas(
     for encryption_meta in &encryption_metas {
         let mut opts = kvengine::dfs::Options::default();
         opts.file_type = kvengine::dfs::FileType::EncryptionDict;
-        let file_id = encryption_meta.current.as_ref().unwrap().get_file_id();
-        let content = encryption_meta.write_to_bytes().unwrap();
+        let file_id = encryption_meta
+            .current
+            .as_ref()
+            .context("encryption meta missing current epoch")?
+            .get_file_id();
+        let content = encryption_meta
+            .write_to_bytes()
+            .context("failed to serialize encryption meta")?;
         let dfs_clone = dfs.clone();
-        let write_res =
-            rt.spawn(async move { dfs_clone.create(file_id, content.into(), opts).await });
-        match write_res.await {
-            Ok(Ok(())) => info!("persisted CMEK encryption meta file in S3"; "file_id" => file_id),
-            Ok(Err(err)) => {
-                return Err(format!("failed to create file in S3: {}", err));
-            }
-            Err(err) => {
-                return Err(format!(
-                    "failed Tokio join error when writing to S3: {}",
-                    err
-                ));
-            }
-        }
+        rt.spawn(async move { dfs_clone.create(file_id, content.into(), opts).await })
+            .await
+            .context("tokio join error when writing to S3")?
+            .with_context(|| format!("failed to create file in S3, file_id={}", file_id))?;
+        info!(
+            "persisted CMEK encryption meta file in S3";
+            "file_id" => file_id,
+            "keyspace_id" => encryption_meta.keyspace_id,
+        );
     }
 
     Ok(encryption_metas)
@@ -2720,7 +2650,7 @@ pub async fn build_encryption_meta(
     file_id: u64,
     cfg: &KeyspaceEncryptionConfig,
     rt: &tokio::runtime::Runtime,
-) -> Result<EncryptionMeta, String> {
+) -> anyhow::Result<EncryptionMeta> {
     let master_key_config = MasterKeyConfig {
         key_id: cfg.cmek_id.clone().unwrap_or_default(),
         vendor: cfg.vendor.clone().unwrap_or_default(),
@@ -2729,61 +2659,47 @@ pub async fn build_encryption_meta(
         cipher_text: "".into(),
     };
     let config_for_spawn = master_key_config.clone();
-    match rt
+    let (master_key, encrypted_master_key) = rt
         .spawn(async move { config_for_spawn.generate_new_master_key().await })
         .await
-    {
-        Ok(Ok((master_key, encrypted_master_key))) => {
-            info!(
-                "generated CMEK master key for keyspace";
-                "keyspace_id" => keyspace_id,
-            );
+        .context("tokio join error during master key generation")?
+        .with_context(|| format!("failed to generate master key, keyspace_id={}", keyspace_id))?;
+    info!(
+        "generated CMEK master key for keyspace";
+        "keyspace_id" => keyspace_id,
+    );
 
-            let data_key_id = cloud_encryption::generate_data_key_id();
-            let data_key = master_key
-                .generate_encryption_key_v2()
-                .with_key_id(data_key_id)
-                .map_err(|err| {
-                    format!(
-                        "failed to attach data key id for keyspace {}: {}",
-                        keyspace_id, err
-                    )
-                })?;
-            let encrypted_data_key = data_key.export();
+    let data_key_id = cloud_encryption::generate_data_key_id();
+    let data_key = master_key
+        .generate_encryption_key_v2()
+        .with_key_id(data_key_id)
+        .with_context(|| format!("failed to attach data key id for keyspace {}", keyspace_id))?;
+    let encrypted_data_key = data_key.export();
 
-            let mut encryption_meta = EncryptionMeta::default();
-            encryption_meta.keyspace_id = keyspace_id;
-            encryption_meta.mut_current().set_file_id(file_id);
-            encryption_meta.mut_current().set_data_key_id(data_key_id);
-            encryption_meta
-                .mut_current()
-                .set_created_at(UnixSecs::now().into_inner());
+    let mut encryption_meta = EncryptionMeta::default();
+    encryption_meta.keyspace_id = keyspace_id;
+    // Current encryption epoch
+    encryption_meta.mut_current().set_file_id(file_id);
+    encryption_meta.mut_current().set_data_key_id(data_key_id);
+    encryption_meta
+        .mut_current()
+        .set_created_at(UnixSecs::now().into_inner());
+    // Master key
+    let mut master_key_pb = kvenginepb::MasterKey::default();
+    master_key_pb.set_cmek_id(master_key_config.key_id.clone());
+    master_key_pb.set_vendor(master_key_config.vendor.clone());
+    master_key_pb.set_region(master_key_config.region.clone());
+    master_key_pb.set_endpoint(master_key_config.endpoint.clone());
+    master_key_pb.set_ciphertext(encrypted_master_key.to_vec());
+    encryption_meta.set_master_key(master_key_pb);
+    // Data key map.
+    let mut data_key_pb = kvenginepb::DataKey::new();
+    data_key_pb.set_ciphertext(encrypted_data_key);
+    encryption_meta
+        .mut_data_keys()
+        .insert(data_key_id, data_key_pb);
 
-            let mut master_key_pb = kvenginepb::MasterKey::default();
-            master_key_pb.set_cmek_id(master_key_config.key_id.clone());
-            master_key_pb.set_vendor(master_key_config.vendor.clone());
-            master_key_pb.set_region(master_key_config.region.clone());
-            master_key_pb.set_endpoint(master_key_config.endpoint.clone());
-            master_key_pb.set_ciphertext(encrypted_master_key.to_vec());
-            encryption_meta.set_master_key(master_key_pb);
-
-            let mut data_key_pb = kvenginepb::DataKey::new();
-            data_key_pb.set_ciphertext(encrypted_data_key);
-            encryption_meta
-                .mut_data_keys()
-                .insert(data_key_id, data_key_pb);
-
-            Ok(encryption_meta)
-        }
-        Ok(Err(err)) => Err(format!(
-            "failed to generate master key, keyspace_id={} {}",
-            keyspace_id, err
-        )),
-        Err(err) => Err(format!(
-            "tokio join error during master key generation: {}",
-            err
-        )),
-    }
+    Ok(encryption_meta)
 }
 
 #[cfg(test)]

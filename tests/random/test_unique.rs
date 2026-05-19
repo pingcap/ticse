@@ -1,5 +1,4 @@
-// Copyright 2024 TiKV Project Authors. Licensed under Apache-2.0.
-
+// Copyright 2024 PingCAP, Inc.
 //! Test for the scene that data have unique constraint.
 
 use std::{fmt, sync::atomic::Ordering::Relaxed, time::Duration};
