@@ -589,6 +589,10 @@ impl AutoSplitController {
         split_validator: &SplitValidator,
     ) -> (Vec<usize>, Vec<SplitInfo>) {
         if !self.cfg.enable_load_based_split {
+            // Drain channels so stale samples don't accumulate while disabled
+            // and corrupt the first flush after re-enabling.
+            ctx.batch_recv_read_stats(read_stats_receiver);
+            ctx.batch_recv_cpu_stats(cpu_stats_receiver);
             return (vec![], vec![]);
         }
         let mut top_cpu_usage = vec![];
@@ -1962,5 +1966,43 @@ mod tests {
         );
         assert!(ctx.cpu_stats_vec.is_empty());
         assert!(ctx.read_stats_vec.is_empty());
+    }
+
+    // Verify that stats accumulated while load-based split is disabled are
+    // discarded so that re-enabling starts from a clean slate.
+    #[test]
+    fn test_flush_drains_channels_when_disabled() {
+        let key_range = build_key_range(b"a", b"z", false);
+        let read_stats = gen_read_stats(1, vec![key_range.clone()]);
+        let cpu_stats = gen_cpu_stats(1, vec![key_range], vec![1000]);
+
+        let (mut ctx, read_stats_receiver, cpu_stats_receiver) =
+            new_auto_split_controller_ctx(vec![read_stats], vec![cpu_stats]);
+
+        let mut hub = AutoSplitController::default();
+        hub.cfg.enable_load_based_split = false;
+
+        // Flush while disabled: channels must be drained even though no split runs.
+        hub.flush(
+            &mut ctx,
+            &read_stats_receiver,
+            &cpu_stats_receiver,
+            &mut ThreadInfoStatistics::default(),
+            &SplitValidator::new(),
+        );
+
+        // After re-enabling, the next flush sees no leftover samples.
+        hub.cfg.enable_load_based_split = true;
+        let (_, split_infos) = hub.flush(
+            &mut ctx,
+            &read_stats_receiver,
+            &cpu_stats_receiver,
+            &mut ThreadInfoStatistics::default(),
+            &SplitValidator::new(),
+        );
+        assert!(
+            split_infos.is_empty(),
+            "stale samples from before re-enable should not produce split suggestions"
+        );
     }
 }
