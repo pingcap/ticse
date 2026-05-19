@@ -137,8 +137,10 @@ struct StoreSizeMetric {
 
 static STORE_SIZE_METRIC: OnceLock<StoreSizeMetric> = OnceLock::new();
 
+// Starter/Essential: keyspace_id label schema (legacy).
 const STORE_SIZE_LABELS_KEYSPACE_ID: &[&str] =
     &["type", "region_id", "keyspace_id", "storage_class"];
+// Premium: keyspace_name label schema.
 const STORE_SIZE_LABELS_KEYSPACE_NAME: &[&str] =
     &["type", "region_id", "keyspace_name", "storage_class"];
 
