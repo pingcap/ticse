@@ -596,7 +596,9 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         let priority_tag = get_priority_tag(priority);
         let resource_tag = self.resource_tag_factory.new_tag_with_key_ranges(
             &ctx,
-            vec![(key.as_encoded().to_vec(), key.as_encoded().to_vec())],
+            key.to_raw()
+                .map(|raw| vec![(raw.clone(), raw)])
+                .unwrap_or_default(),
         );
         let concurrency_manager = self.concurrency_manager.clone();
         let api_version = self.api_version;
@@ -795,10 +797,10 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         // representative.
         let rand_index = rand::thread_rng().gen_range(0..requests.len());
         let rand_ctx = requests[rand_index].get_context();
-        let rand_key = requests[rand_index].get_key().to_vec();
+        let raw_rand_key = requests[rand_index].get_key().to_vec();
         let resource_tag = self
             .resource_tag_factory
-            .new_tag_with_key_ranges(rand_ctx, vec![(rand_key.clone(), rand_key)]);
+            .new_tag_with_key_ranges(rand_ctx, vec![(raw_rand_key.clone(), raw_rand_key)]);
         // Unset the TLS tracker because the future below does not belong to any
         // specific request
         clear_tls_tracker_token();
@@ -969,13 +971,13 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         const CMD: CommandKind = CommandKind::batch_get;
         let priority = ctx.get_priority();
         let priority_tag = get_priority_tag(priority);
-        let key_ranges = keys
+        let raw_key_ranges = keys
             .iter()
-            .map(|k| (k.as_encoded().to_vec(), k.as_encoded().to_vec()))
+            .filter_map(|k| k.to_raw().ok().map(|raw| (raw.clone(), raw)))
             .collect();
         let resource_tag = self
             .resource_tag_factory
-            .new_tag_with_key_ranges(&ctx, key_ranges);
+            .new_tag_with_key_ranges(&ctx, raw_key_ranges);
         let concurrency_manager = self.concurrency_manager.clone();
         let api_version = self.api_version;
         let quota_limiter = self.quota_limiter.clone();
@@ -1196,13 +1198,16 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         let priority_tag = get_priority_tag(priority);
         let resource_tag = self.resource_tag_factory.new_tag_with_key_ranges(
             &ctx,
-            vec![(
-                start_key.as_encoded().to_vec(),
-                match &end_key {
-                    Some(k) => k.as_encoded().to_vec(),
-                    None => vec![],
-                },
-            )],
+            start_key
+                .to_raw()
+                .map(|start| {
+                    let end = end_key
+                        .as_ref()
+                        .and_then(|k| k.to_raw().ok())
+                        .unwrap_or_default();
+                    vec![(start, end)]
+                })
+                .unwrap_or_default(),
         );
         let concurrency_manager = self.concurrency_manager.clone();
         let api_version = self.api_version;
@@ -1420,16 +1425,18 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         let priority_tag = get_priority_tag(priority);
         let resource_tag = self.resource_tag_factory.new_tag_with_key_ranges(
             &ctx,
-            vec![(
-                match &start_key {
-                    Some(k) => k.as_encoded().to_vec(),
-                    None => vec![],
-                },
-                match &end_key {
-                    Some(k) => k.as_encoded().to_vec(),
-                    None => vec![],
-                },
-            )],
+            start_key
+                .as_ref()
+                .map(|k| k.to_raw())
+                .transpose()
+                .and_then(|start| {
+                    end_key
+                        .as_ref()
+                        .map(|k| k.to_raw())
+                        .transpose()
+                        .map(|end| vec![(start.unwrap_or_default(), end.unwrap_or_default())])
+                })
+                .unwrap_or_default(),
         );
         let concurrency_manager = self.concurrency_manager.clone();
         // Do not allow replica read for scan_lock.

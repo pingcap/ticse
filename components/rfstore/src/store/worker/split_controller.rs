@@ -527,9 +527,9 @@ impl AutoSplitController {
                     .and_modify(|(cpu_time, _)| cpu_time.0 += record.cpu_time as f64)
                     .or_insert_with(|| (CpuUsage(record.cpu_time as f64), None));
                 // Calculate the (Region ID, Key Range) -> CPU Time.
-                tag.key_ranges.iter().for_each(|key_range| {
+                tag.raw_key_ranges.iter().for_each(|raw_key_range| {
                     region_key_range_cpu_time_map
-                        .entry((RegionId(tag.region_id), key_range))
+                        .entry((RegionId(tag.region_id), raw_key_range))
                         .and_modify(|cpu_time: &mut CpuTime| cpu_time.0 += record.cpu_time)
                         .or_insert_with(|| CpuTime(record.cpu_time));
                 })
@@ -547,7 +547,7 @@ impl AutoSplitController {
         // Choose the hottest key range for each Region.
         region_key_range_cpu_time_map
             .iter()
-            .for_each(|((region_id, key_range), cpu_time)| {
+            .for_each(|((region_id, raw_key_range), cpu_time)| {
                 let hottest_key_range_cpu_time = hottest_key_range_cpu_time_map
                     .entry(*region_id)
                     .or_insert_with(|| CpuTime(0));
@@ -556,7 +556,7 @@ impl AutoSplitController {
                         .entry(*region_id)
                         .and_modify(|(_, old_key_range)| {
                             *old_key_range =
-                                Some(build_key_range(&key_range.0, &key_range.1, false));
+                                Some(build_key_range(&raw_key_range.0, &raw_key_range.1, false));
                         });
                     *hottest_key_range_cpu_time = *cpu_time;
                 }
@@ -1022,7 +1022,7 @@ mod tests {
                 store_id: 0,
                 region_id,
                 peer_id: 0,
-                key_ranges: vec![(key_range.start_key.clone(), key_range.end_key.clone())],
+                raw_key_ranges: vec![(key_range.start_key.clone(), key_range.end_key.clone())],
                 extra_attachment: Arc::new(vec![]),
             });
             raw_records.records.insert(
@@ -1663,21 +1663,21 @@ mod tests {
             store_id: 0,
             region_id: 1,
             peer_id: 0,
-            key_ranges: vec![(b"a".to_vec(), b"b".to_vec())],
+            raw_key_ranges: vec![(b"a".to_vec(), b"b".to_vec())],
             extra_attachment: Arc::new(vec![]),
         });
         let cd_key_range_tag = Arc::new(TagInfos {
             store_id: 0,
             region_id: 1,
             peer_id: 0,
-            key_ranges: vec![(b"c".to_vec(), b"d".to_vec())],
+            raw_key_ranges: vec![(b"c".to_vec(), b"d".to_vec())],
             extra_attachment: Arc::new(vec![]),
         });
         let multiple_key_ranges_tag = Arc::new(TagInfos {
             store_id: 0,
             region_id: 1,
             peer_id: 0,
-            key_ranges: vec![
+            raw_key_ranges: vec![
                 (b"a".to_vec(), b"b".to_vec()),
                 (b"c".to_vec(), b"d".to_vec()),
             ],
@@ -1687,7 +1687,7 @@ mod tests {
             store_id: 0,
             region_id: 1,
             peer_id: 0,
-            key_ranges: vec![],
+            raw_key_ranges: vec![],
             extra_attachment: Arc::new(vec![]),
         });
 
