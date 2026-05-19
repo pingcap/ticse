@@ -10,7 +10,7 @@ use std::{
 
 use collections::HashMap;
 use kvproto::{
-    kvrpcpb::{ApiVersion, CommandPri, Context},
+    kvrpcpb::{ApiVersion, Context},
     metapb::RegionEpoch,
 };
 use tokio::{sync::mpsc, time::Interval};
@@ -132,22 +132,34 @@ impl AsyncResolveLockBatch {
 
     /// Builds the minimal context needed by background resolve-lock execution.
     ///
-    /// The background task is detached from the original RPC, so it keeps only
-    /// fields that are required to route the resolve-lock request to the same
-    /// region peer and keyspace:
-    /// - `region_id`, `region_epoch`, and `peer` are checked by raftstore.
-    /// - `api_version`, `keyspace_id`, and `keyspace_name` select the same user
-    ///   key encoding and keyspace metadata as the original request.
+    /// The background task is detached from the original RPC, so the context is
+    /// rebuilt by field category:
+    /// - Routing and request identity are copied: `region_id`, `region_epoch`,
+    ///   `peer`, `api_version`, `keyspace_id`, `keyspace_name`, and
+    ///   `cluster_id`. They identify the target peer, key encoding, keyspace,
+    ///   and cluster for the background resolve-lock request.
+    /// - Cache behavior follows the original request: `not_fill_cache` is
+    ///   copied so async background resolve-lock keeps the same cache-fill hint
+    ///   as ordinary region-level resolve-lock requests from the same caller.
+    /// - Request source is replaced: `request_source` is set to the internal
+    ///   async resolve-lock source so metrics and logs can distinguish this
+    ///   background work from foreground RPCs.
+    /// - RPC scheduling, read-mode, resource-control, and tracing fields stay
+    ///   at protobuf defaults because a merged batch can combine multiple
+    ///   foreground requests and must not synthesize these per-request choices
+    ///   from one arbitrary signal. This includes `term`, `priority`,
+    ///   `isolation_level`, `sync_log`, `record_time_stat`, `record_scan_stat`,
+    ///   `replica_read`, `resolved_locks`, `committed_locks`,
+    ///   `max_execution_duration_ms`, `applied_index`, `task_id`, `stale_read`,
+    ///   `resource_group_tag`, `resource_control_context`, `disk_full_opt`,
+    ///   `is_retry_request`, `txn_source`, `busy_threshold_ms`,
+    ///   `buckets_version`, `source_stmt`, `trace_context`, `trace_id`, and
+    ///   `trace_control_flags`.
     ///
-    /// Other RPC-scoped fields intentionally stay at protobuf defaults. For
-    /// example, `term` is filled from the local read snapshot later, and
-    /// `buckets_version`, isolation level, replica-read flags, resource groups,
-    /// and request extensions should not be synthesized from one arbitrary
-    /// foreground request in a merged background batch.
-    ///
-    /// Cache and scheduling fields are normalized for this background work:
-    /// low priority avoids competing with foreground traffic, and
-    /// `not_fill_cache` prevents resolve-lock reads from polluting block cache.
+    /// TODO: Define the resource-control attribution policy for merged
+    /// background resolve-lock work. A single batch can combine signals from
+    /// multiple foreground requests, so inheriting one request's resource group
+    /// would misattribute the others.
     #[inline]
     fn new_batch_context(ctx: &Context) -> Context {
         let mut batch_ctx = Context::default();
@@ -157,8 +169,8 @@ impl AsyncResolveLockBatch {
         batch_ctx.set_api_version(ctx.get_api_version());
         batch_ctx.set_keyspace_id(ctx.get_keyspace_id());
         batch_ctx.set_keyspace_name(ctx.get_keyspace_name().to_owned());
-        batch_ctx.set_priority(CommandPri::Low);
-        batch_ctx.set_not_fill_cache(true);
+        batch_ctx.set_cluster_id(ctx.get_cluster_id());
+        batch_ctx.set_not_fill_cache(ctx.get_not_fill_cache());
         batch_ctx.set_request_source(Self::REQUEST_SOURCE.to_owned());
         batch_ctx
     }
@@ -1198,8 +1210,8 @@ mod tests {
             peer: SingularPtrField::some(peer(1001, 3003)),
             term: 99,
             buckets_version: 88,
-            priority: CommandPri::High,
-            not_fill_cache: false,
+            cluster_id: 666,
+            not_fill_cache: true,
             request_source: "foreground_resolve_lock".to_owned(),
             ..Default::default()
         };
@@ -1219,8 +1231,8 @@ mod tests {
         assert_eq!(batch_ctx.get_api_version(), ApiVersion::V2);
         assert_eq!(batch_ctx.get_keyspace_id(), 42);
         assert_eq!(batch_ctx.get_keyspace_name(), "ks42");
+        assert_eq!(batch_ctx.get_cluster_id(), 666);
 
-        assert_eq!(batch_ctx.get_priority(), CommandPri::Low);
         assert!(batch_ctx.get_not_fill_cache());
         assert_eq!(
             batch_ctx.get_request_source(),
@@ -1279,7 +1291,7 @@ mod tests {
             region_epoch: SingularPtrField::some(region_epoch(3, 4)),
             peer: SingularPtrField::some(peer(1001, 3003)),
             term: 99,
-            priority: CommandPri::High,
+            cluster_id: 666,
             not_fill_cache: false,
             request_source: "foreground_resolve_lock".to_owned(),
             ..Default::default()
@@ -1289,8 +1301,7 @@ mod tests {
 
         assert_epoch(batch.ctx.get_region_epoch(), 3, 4);
         assert_eq!(batch.ctx.get_keyspace_name(), "ks42");
-        assert_eq!(batch.ctx.get_priority(), CommandPri::Low);
-        assert!(batch.ctx.get_not_fill_cache());
+        assert!(!batch.ctx.get_not_fill_cache());
         assert_eq!(
             batch.ctx.get_request_source(),
             "internal_async_batch_resolve_lock"
@@ -1355,7 +1366,7 @@ mod tests {
             region_epoch: SingularPtrField::some(region_epoch(3, 4)),
             peer: SingularPtrField::some(peer(1001, 3003)),
             term: 99,
-            priority: CommandPri::High,
+            cluster_id: 666,
             not_fill_cache: false,
             request_source: "foreground_resolve_lock".to_owned(),
             ..Default::default()
@@ -1380,9 +1391,9 @@ mod tests {
         assert_eq!(cmd.ctx.get_api_version(), ApiVersion::V2);
         assert_eq!(cmd.ctx.get_keyspace_id(), 42);
         assert_eq!(cmd.ctx.get_keyspace_name(), "ks42");
+        assert_eq!(cmd.ctx.get_cluster_id(), 666);
 
-        assert_eq!(cmd.ctx.get_priority(), CommandPri::Low);
-        assert!(cmd.ctx.get_not_fill_cache());
+        assert!(!cmd.ctx.get_not_fill_cache());
         assert_eq!(
             cmd.ctx.get_request_source(),
             "internal_async_batch_resolve_lock"
