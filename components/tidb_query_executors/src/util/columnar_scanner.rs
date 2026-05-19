@@ -29,7 +29,7 @@ use tidb_query_datatype::{
     codec::{
         batch::{LazyBatchColumn, LazyBatchColumnVec},
         data_type::{ChunkedVec, Enum, Real, VectorValue},
-        mysql::{DecimalDecoder, Duration, JsonDecoder, Set, Time, VectorFloat32Decoder},
+        mysql::{Decimal, Duration, JsonDecoder, Set, Time, VectorFloat32Decoder},
         table::{
             PREFIX_LEN, decode_record_key_handle_range, encode_common_handle_row_key,
             encode_row_key,
@@ -181,12 +181,14 @@ impl ColumnarScanner {
                         }
                     }
                     VectorValue::Decimal(cv) => {
+                        // ColumnarScanner consumes ColumnBuffer, whose NewDecimal payload is
+                        // TiFlash-compatible: fixed-width little-endian signed unscaled integer.
+                        // The current user is packed_to_iceberg's row-backed columnar reader,
+                        // which intentionally emits the same physical payload.
                         for row_idx in 0..read_size {
-                            cv.push(
-                                column_buf
-                                    .get_value(row_idx)
-                                    .map(|mut v| v.read_decimal().unwrap()),
-                            );
+                            cv.push(column_buf.get_value(row_idx).map(|v| {
+                                Decimal::from_tiflash_unscaled(v, column_info.get_decimal() as u8)
+                            }));
                         }
                     }
                     VectorValue::Bytes(cv) => {
@@ -330,8 +332,10 @@ fn build_columnar_scanner_internal(
         None => return Ok(None),
     };
 
-    // Decimal encoding in columnar is for TiFlash only. It is not supported TiKV
-    // yet.
+    // The native ColumnarScanner path is still disabled for NewDecimal. The
+    // scanner can read TiFlash-compatible decimal rows now; packed_to_iceberg
+    // uses that through the row-backed columnar reader. Remove this guard when
+    // there is demand to enable native columnar reads for NewDecimal.
     if table_scan
         .get_columns()
         .iter()

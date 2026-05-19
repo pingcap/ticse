@@ -7,6 +7,7 @@ description = "Data type of a query engine to run TiDB pushed down executors"
 
 [dependencies]
 api_version = { workspace = true }
+arrow-buffer = { workspace = true }
 base64 = { workspace = true }
 bitfield = { workspace = true }
 bitflags = { workspace = true }

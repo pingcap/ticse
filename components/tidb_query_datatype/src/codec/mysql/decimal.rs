@@ -4,6 +4,7 @@
 use std::{
     cmp,
     cmp::Ordering,
+    convert::TryInto,
     fmt::{self, Display, Formatter},
     hash::{Hash, Hasher},
     intrinsics::copy_nonoverlapping,
@@ -12,6 +13,7 @@ use std::{
     str::{self, FromStr},
 };
 
+use arrow_buffer::i256;
 use codec::prelude::*;
 use tikv_util::escape;
 
@@ -941,6 +943,55 @@ fn append_unscaled_zeroes(unscaled: &mut u128, mut digit_count: u8) -> bool {
     true
 }
 
+macro_rules! impl_from_signed_unscaled {
+    ($fn:ident, $t:ty, | $v:ident | $abs:expr, $base:expr, | $w:ident | $to:expr) => {
+        fn $fn(value: $t) -> Decimal {
+            let neg = value.is_negative();
+            let mut x = {
+                let $v = value;
+                $abs
+            };
+            let (base, mut high, mut words) = ($base, x, 1);
+            while high >= base {
+                words += 1;
+                high /= base;
+            }
+            let mut d = Decimal::new(words * DIGITS_PER_WORD, 0, neg);
+            while words > 0 {
+                words -= 1;
+                let $w = x % base;
+                d.word_buf[words as usize] = $to;
+                x /= base;
+            }
+            d
+        }
+    };
+}
+
+impl_from_signed_unscaled!(
+    decimal_from_unscaled_i128,
+    i128,
+    |value| {
+        // SQL decimal precision bounds exclude the signed MIN payloads, whose
+        // absolute values do not fit back into the signed carrier types.
+        value.checked_abs().unwrap()
+    },
+    i128::from(WORD_BASE),
+    |word| word as u32
+);
+
+impl_from_signed_unscaled!(
+    decimal_from_unscaled_i256,
+    i256,
+    |value| {
+        // SQL decimal precision bounds exclude the signed MIN payloads, whose
+        // absolute values do not fit back into the signed carrier types.
+        value.checked_abs().unwrap()
+    },
+    i256::from_i128(i128::from(WORD_BASE)),
+    |word| word.as_i128() as u32
+);
+
 /// `DECIMAL_STRUCT_SIZE`is the struct size of `Decimal`.
 pub const DECIMAL_STRUCT_SIZE: usize = 40;
 
@@ -1020,6 +1071,17 @@ impl Decimal {
     /// Creates a new decimal which is zero.
     pub fn zero() -> Decimal {
         Decimal::new(1, 0, false)
+    }
+
+    pub fn from_tiflash_unscaled(bytes: &[u8], frac: u8) -> Decimal {
+        let decimal = match bytes.len() {
+            4 => Decimal::from(i32::from_le_bytes(bytes.try_into().unwrap()) as i64),
+            8 => Decimal::from(i64::from_le_bytes(bytes.try_into().unwrap())),
+            16 => decimal_from_unscaled_i128(i128::from_le_bytes(bytes.try_into().unwrap())),
+            32 => decimal_from_unscaled_i256(i256::from_le_bytes(bytes.try_into().unwrap())),
+            _ => unreachable!("invalid TiFlash decimal byte length"),
+        };
+        decimal.shift(-(frac as isize)).unwrap()
     }
 
     /// Given a precision count 'prec', get:
