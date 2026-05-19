@@ -66,8 +66,15 @@ pub(crate) const STREAMING_DB9_DAG_UNSUPPORTED: &str =
 /// runtime pairs fail fast before expression execution.
 pub(crate) const DB9_CODEC_VERSION: u32 = 2;
 // Bound per-scalar allocations before the final row response-size check runs.
-// Requests override this with their configured cop_max_resp_size; the default
-// keeps direct unit-test evaluator calls protected.
+//
+// DB9 Cop uses `cop_max_resp_size` as the returned payload cap. However, we
+// intentionally enforce a *minimum* execution budget for:
+// - stored-row decoding, and
+// - selection/predicate intermediate string output.
+//
+// This avoids response-size-dependent semantics (for example, wide physical
+// rows filtered down to a tiny result set) when operators configure a very
+// small `cop_max_resp_size` for transport reasons.
 const DEFAULT_MAX_STRING_OUTPUT_BYTES: usize = 32 * 1024 * 1024;
 const DEFAULT_MIN_STORED_ROW_DECODE_BYTES: u64 = DEFAULT_MAX_STRING_OUTPUT_BYTES as u64;
 const MAX_STORED_ROW_DECODE_BYTES_CAP: u64 = 64 * 1024 * 1024;
