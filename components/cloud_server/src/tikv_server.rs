@@ -755,6 +755,7 @@ impl TikvServer {
             tikv::config::Module::Kvengine,
             Box::new(KvEngineConfigManager::new(
                 self.raw_engines.kv.ia_ctx().clone(),
+                self.config.kvengine.ia.clone(),
             )),
         );
 
