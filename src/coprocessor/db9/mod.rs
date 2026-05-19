@@ -1789,33 +1789,18 @@ where
         )
         .await?;
         row_bytes.ok_or_else(|| {
-            const HEX_PREFIX_BYTES: usize = 16;
-            let pk_bytes = extract_pk_bytes_from_index_entry(&self.req, index_key, index_value)
-                .unwrap_or_default();
-            let index_key_prefix = hex::encode(&index_key[..index_key.len().min(HEX_PREFIX_BYTES)]);
-            let index_value_prefix =
-                hex::encode(&index_value[..index_value.len().min(HEX_PREFIX_BYTES)]);
-            let pk_bytes_prefix = hex::encode(&pk_bytes[..pk_bytes.len().min(HEX_PREFIX_BYTES)]);
-            let row_key_prefix = hex::encode(&table_row_key[..table_row_key
-                .len()
-                .min(HEX_PREFIX_BYTES)]);
-            let snapshot_row_key_prefix = hex::encode(&snapshot_row_key[..snapshot_row_key
-                .len()
-                .min(HEX_PREFIX_BYTES)]);
+            let pk_bytes_len = extract_pk_bytes_from_index_entry(&self.req, index_key, index_value)
+                .map(|bytes| bytes.len())
+                .unwrap_or(0);
             Error::Other(format!(
-                "{INDEX_SCAN_ROW_FETCH_FAILED}; db_id={} table_id={} index_id={} index_key_prefix={} index_key_len={} index_value_prefix={} index_value_len={} pk_bytes_prefix={} pk_bytes_len={} row_key_prefix={} row_key_len={} snapshot_row_key_prefix={} snapshot_row_key_len={}",
+                "{INDEX_SCAN_ROW_FETCH_FAILED}; db_id={} table_id={} index_id={} index_key_len={} index_value_len={} pk_bytes_len={} row_key_len={} snapshot_row_key_len={}",
                 self.req.get_db_id(),
                 self.req.get_table().get_table_id(),
                 self.req.get_scan().get_index_id(),
-                index_key_prefix,
                 index_key.len(),
-                index_value_prefix,
                 index_value.len(),
-                pk_bytes_prefix,
-                pk_bytes.len(),
-                row_key_prefix,
+                pk_bytes_len,
                 table_row_key.len(),
-                snapshot_row_key_prefix,
                 snapshot_row_key.len(),
             ))
         })
