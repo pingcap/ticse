@@ -78,6 +78,7 @@ pub(crate) const DB9_CODEC_VERSION: u32 = 2;
 const DEFAULT_MAX_STRING_OUTPUT_BYTES: usize = 32 * 1024 * 1024;
 const DEFAULT_MIN_STORED_ROW_DECODE_BYTES: u64 = DEFAULT_MAX_STRING_OUTPUT_BYTES as u64;
 const MAX_STORED_ROW_DECODE_BYTES_CAP: u64 = 64 * 1024 * 1024;
+const MAX_SELECTION_STRING_OUTPUT_BYTES_CAP: u64 = 64 * 1024 * 1024;
 const DATE_NEG_INFINITY_DAYS: i32 = i32::MIN;
 const DATE_POS_INFINITY_DAYS: i32 = i32::MAX;
 const DB9_DATA_PREFIX: &[u8] = b"d_";
@@ -118,7 +119,9 @@ fn max_stored_row_decode_bytes_for_response(max_resp_size: u64) -> u64 {
 }
 
 fn stable_selection_output_bytes_for_response(max_resp_size: u64) -> u64 {
-    max_resp_size.max(DEFAULT_MAX_STRING_OUTPUT_BYTES as u64)
+    max_resp_size
+        .max(DEFAULT_MAX_STRING_OUTPUT_BYTES as u64)
+        .min(MAX_SELECTION_STRING_OUTPUT_BYTES_CAP)
 }
 
 fn db9_function_name_supported_by_surface(function_name: &str) -> bool {
@@ -1867,19 +1870,19 @@ where
         } => region,
         FindRegionResult::Found { region, role } => {
             return Err(Error::Other(format!(
-                "DB9 row fetch requires local leader region access for row_key={}, lookup_row_key={}, found role {:?} in region {}",
-                hex::encode(table_row_key),
-                hex::encode(lookup_row_key),
+                "DB9 row fetch requires local leader region access for row_key_len={}, lookup_row_key_len={}, found role {:?} in region {}",
+                table_row_key.len(),
+                lookup_row_key.len(),
                 role,
                 region.get_id(),
             )));
         }
         FindRegionResult::NotFound { next_region_start } => {
             return Err(Error::Other(format!(
-                "DB9 row fetch could not locate a local region for row_key={}, lookup_row_key={}, next_region_start={}",
-                hex::encode(table_row_key),
-                hex::encode(lookup_row_key),
-                next_region_start.map(hex::encode).unwrap_or_default(),
+                "DB9 row fetch could not locate a local region for row_key_len={}, lookup_row_key_len={}, next_region_start_len={}",
+                table_row_key.len(),
+                lookup_row_key.len(),
+                next_region_start.as_ref().map_or(0, Vec::len),
             )));
         }
     };
@@ -1911,6 +1914,10 @@ fn decode_stored_row(data: &[u8], max_row_bytes: u64) -> Result<StoredRow> {
     }
     bincode::DefaultOptions::new()
         .with_fixint_encoding()
+        // DB9 rows are decoded column-by-column against the current schema below.
+        // Keep suffix-tolerant decoding for serialized rows that may include data
+        // beyond the current reader's row prefix, while the total payload remains
+        // bounded by max_row_bytes above.
         .allow_trailing_bytes()
         .with_limit(max_row_bytes)
         .with_little_endian()
@@ -7781,6 +7788,15 @@ fn selection_eval_uses_stable_request_output_limit() {
             &row,
         )
         .expect("selection should use the full request-scoped limit")
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn selection_output_budget_is_capped_for_oversized_max_resp_size() {
+    assert_eq!(
+        stable_selection_output_bytes_for_response(u64::MAX),
+        MAX_SELECTION_STRING_OUTPUT_BYTES_CAP
     );
 }
 
