@@ -60,8 +60,9 @@ use prometheus::labels;
 use protobuf::Message;
 use raftstore::{RegionInfoAccessor, coprocessor::CoprocessorHost};
 use resource_control::{
-    CpuThrottleManager, CpuType, ReadLimiter, ReadSubscriber, ResourceController, ResourceType,
-    TransferLeaderLimiter, TransferLeaderSubscriber,
+    CpuThrottleManager, CpuType, PressureSignals, ReadLimiter, ReadSubscriber, ResourceController,
+    ResourceType, TransferLeaderLimiter, TransferLeaderSubscriber, WriteAdmissionConfig,
+    WritePressureSource,
 };
 use rfengine::{RfEngine, STORE_IDENT_KEY};
 #[cfg(feature = "testexport")]
@@ -140,10 +141,187 @@ const TXN_FILE_LOCK_RESOLVE_WORKER_PENDING_CAPACITY: usize = 64;
 const PD_CLIENT_RETRY_COUNT: usize = 10;
 const ENV_K8S_HOST: &str = "KUBERNETES_SERVICE_HOST";
 const K8S_MIN_DISK_CAPACITY: u64 = ReadableSize::gb(50).0;
-
 const BLACKLIST_KEYSPACE_FILE: &str = "blacklist_keyspace.json";
 const WHITELIST_KEYSPACE_FILE: &str = "whitelist_keyspace.json";
+const MAX_WAL_PENDING_SAMPLE_MULTIPLIER: usize = 4;
 pub type CloudServerTransport = ServerTransport<RaftRouter, resolve::PdStoreAddrResolver>;
+
+struct StorageWritePressureSource {
+    kv_engine: kvengine::Engine,
+    wal_latency_state: Mutex<WalLatencyPressureState>,
+}
+
+#[derive(Default)]
+struct WalLatencyPressureState {
+    last_sequence: u64,
+    baseline_p99_64k_secs: Option<f64>,
+    pending_samples: Vec<f64>,
+}
+
+impl WalLatencyPressureState {
+    fn reset(&mut self, last_sequence: u64) {
+        self.last_sequence = last_sequence;
+        self.baseline_p99_64k_secs = None;
+        self.pending_samples.clear();
+    }
+}
+
+impl StorageWritePressureSource {
+    fn new(kv_engine: kvengine::Engine) -> Self {
+        Self {
+            kv_engine,
+            wal_latency_state: Mutex::new(WalLatencyPressureState::default()),
+        }
+    }
+
+    fn wal_pressure(&self, config: &WriteAdmissionConfig) -> f64 {
+        let mut state = self
+            .wal_latency_state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (latest_sequence, samples) = rfengine::wal_write_latency_64k_samples_since(
+            state.last_sequence,
+            config.wal_latency_sample_min_bytes.0,
+        );
+        state.last_sequence = latest_sequence;
+        let max_pending_samples = config
+            .wal_latency_min_samples
+            .saturating_mul(MAX_WAL_PENDING_SAMPLE_MULTIPLIER)
+            .max(config.wal_latency_min_samples);
+        Self::wal_pressure_from_new_latency_samples(
+            &mut state,
+            samples,
+            config.wal_latency_min_samples,
+            max_pending_samples,
+        )
+    }
+
+    fn wal_pressure_from_new_latency_samples(
+        state: &mut WalLatencyPressureState,
+        samples: Vec<f64>,
+        min_samples: usize,
+        max_pending_samples: usize,
+    ) -> f64 {
+        if samples.is_empty() {
+            state.reset(state.last_sequence);
+            return f64::NAN;
+        }
+        state.pending_samples.extend(samples);
+        Self::wal_pressure_from_latency_samples(state, min_samples, max_pending_samples)
+    }
+
+    fn update_wal_latency_baseline(
+        state: &mut WalLatencyPressureState,
+        current_p99_64k_secs: f64,
+    ) -> f64 {
+        match state.baseline_p99_64k_secs {
+            Some(baseline)
+                if baseline.is_finite()
+                    && baseline > f64::EPSILON
+                    && baseline <= current_p99_64k_secs =>
+            {
+                baseline
+            }
+            Some(old_baseline) => {
+                state.baseline_p99_64k_secs = Some(current_p99_64k_secs);
+                debug!(
+                    "[write admission] WAL latency baseline updated";
+                    "old_baseline_p99_64k_secs" => old_baseline,
+                    "new_baseline_p99_64k_secs" => current_p99_64k_secs,
+                );
+                current_p99_64k_secs
+            }
+            None => {
+                state.baseline_p99_64k_secs = Some(current_p99_64k_secs);
+                debug!(
+                    "[write admission] WAL latency baseline initialized";
+                    "baseline_p99_64k_secs" => current_p99_64k_secs,
+                );
+                current_p99_64k_secs
+            }
+        }
+    }
+
+    fn wal_pressure_from_latency_samples(
+        state: &mut WalLatencyPressureState,
+        min_samples: usize,
+        max_pending_samples: usize,
+    ) -> f64 {
+        trim_wal_pending_samples(&mut state.pending_samples, max_pending_samples);
+        let Some(current_p99_64k_secs) = p99_latency_sample(&state.pending_samples, min_samples)
+        else {
+            return f64::NAN;
+        };
+        let baseline_p99_64k_secs = Self::update_wal_latency_baseline(state, current_p99_64k_secs);
+        if baseline_p99_64k_secs <= f64::EPSILON {
+            return f64::NAN;
+        }
+        (current_p99_64k_secs / baseline_p99_64k_secs - 1.0).clamp(0.0, 1.0)
+    }
+
+    fn memtable_pressure(memtable_bytes: u64, soft_limit: u64) -> f64 {
+        if soft_limit == 0 {
+            return f64::NAN;
+        }
+        (memtable_bytes as f64 / soft_limit as f64).clamp(0.0, 1.0)
+    }
+}
+
+fn trim_wal_pending_samples(samples: &mut Vec<f64>, max_samples: usize) {
+    if max_samples == 0 || samples.len() <= max_samples {
+        return;
+    }
+    let overflow = samples.len() - max_samples;
+    samples.drain(0..overflow);
+}
+
+fn p99_latency_sample(samples: &[f64], min_samples: usize) -> Option<f64> {
+    let mut samples = samples
+        .iter()
+        .copied()
+        .filter(|sample| sample.is_finite() && *sample > 0.0)
+        .collect::<Vec<_>>();
+    if min_samples == 0 || samples.len() < min_samples {
+        return None;
+    }
+    samples.sort_by(|left, right| left.partial_cmp(right).unwrap());
+    let index = ((samples.len() as f64 * 0.99).ceil() as usize)
+        .saturating_sub(1)
+        .min(samples.len() - 1);
+    samples.get(index).copied()
+}
+
+impl WritePressureSource for StorageWritePressureSource {
+    fn sample(&self, config: &WriteAdmissionConfig) -> PressureSignals {
+        let wal_pressure = self.wal_pressure(config);
+        let memtable_pressure = Self::memtable_pressure(
+            self.kv_engine.memtables_usage(),
+            self.kv_engine.memtables_soft_limit(),
+        );
+        PressureSignals::new(
+            f64::NAN,
+            f64::NAN,
+            wal_pressure,
+            f64::NAN,
+            memtable_pressure,
+        )
+    }
+
+    fn update_recording_enabled(&self, enabled: bool) {
+        rfengine::set_wal_write_latency_sample_recording_enabled(enabled);
+        if !enabled {
+            let mut state = self
+                .wal_latency_state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            // The rfengine-side gate has already stopped and cleared the
+            // producer ring. Advance the consumer watermark to the current
+            // sequence so re-enabling the monitor starts from fresh samples
+            // instead of rebuilding pressure from stale pending data.
+            state.reset(rfengine::wal_write_latency_sample_sequence());
+        }
+    }
+}
 
 #[derive(Default)]
 #[cfg(feature = "testexport")]
@@ -425,7 +603,8 @@ impl TikvServer {
             causal_ts_provider = Some(Arc::new(tso.unwrap().into()));
             info!("Causal timestamp provider startup.");
         }
-        let mut resource_controller = Self::init_resource_controller(&config);
+        let mut resource_controller =
+            Self::init_resource_controller(&config, raw_engines.kv.clone());
         let mut overload_protector_worker = OverloadProtectorWorker::new(config.overload.clone());
         let overload_protector = overload_protector_worker.get_protector();
         std::thread::Builder::new()
@@ -1809,7 +1988,10 @@ impl TikvServer {
         (flow_controller, limiter)
     }
 
-    fn init_resource_controller(config: &TikvConfig) -> ResourceController {
+    fn init_resource_controller(
+        config: &TikvConfig,
+        kv_engine: kvengine::Engine,
+    ) -> ResourceController {
         let mut resource_controller = ResourceController::new(config.resource_control.clone());
 
         // Read
@@ -1817,6 +1999,20 @@ impl TikvServer {
         resource_controller.set_read_limiter(read_limiter.clone());
         let mut read_subscriber =
             ReadSubscriber::new(read_limiter.clone(), config.resource_control.clone());
+        let write_admission_config = config.resource_control.to_write_admission_config();
+        // Keep the runtime registered even if pressure monitoring is disabled at
+        // startup, so online config can enable it without a restart. The hub
+        // gates pressure-source sampling and metric export on the monitor flag.
+        resource_controller
+            .set_write_pressure_runtime(Arc::new(StorageWritePressureSource::new(kv_engine)));
+        info!(
+            "[write admission] pressure monitor runtime initialized";
+            "enabled" => write_admission_config.enabled,
+            "pressure_monitor_enabled" => write_admission_config.pressure_monitor_enabled,
+            "dry_run" => write_admission_config.dry_run,
+            "debug" => write_admission_config.debug,
+            "base_cost_refill_rate" => write_admission_config.base_cost_refill_rate.0,
+        );
 
         // Initialize CPU throttle manager if enabled
         if config.resource_control.get_cpu_throttle_enabled() {
@@ -2175,5 +2371,100 @@ impl Stop for RefCell<Option<tokio::runtime::Runtime>> {
 impl Stop for Arc<resource_control::ServiceLimitFetcher> {
     fn stop(self: Box<Self>) {
         self.stop_and_join();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn write_pressure_wal_uses_latency_baseline_degradation() {
+        let mut state = WalLatencyPressureState::default();
+
+        assert!(
+            StorageWritePressureSource::wal_pressure_from_latency_samples(&mut state, 2, 8)
+                .is_nan()
+        );
+
+        state.pending_samples.extend([0.001, 0.0012]);
+        let pressure =
+            StorageWritePressureSource::wal_pressure_from_latency_samples(&mut state, 2, 8);
+        assert_eq!(pressure, 0.0);
+        assert_eq!(state.baseline_p99_64k_secs, Some(0.0012));
+
+        state.pending_samples = vec![0.0018, 0.00192];
+        let pressure =
+            StorageWritePressureSource::wal_pressure_from_latency_samples(&mut state, 2, 8);
+        assert!((pressure - 0.6).abs() < 0.000_001, "{}", pressure);
+
+        state.pending_samples = vec![0.0008, 0.0009];
+        let pressure =
+            StorageWritePressureSource::wal_pressure_from_latency_samples(&mut state, 2, 8);
+        assert_eq!(pressure, 0.0);
+        assert_eq!(state.baseline_p99_64k_secs, Some(0.0009));
+    }
+
+    #[test]
+    fn write_pressure_wal_accumulates_and_bounds_pending_samples() {
+        let mut state = WalLatencyPressureState::default();
+        state.pending_samples.push(0.001);
+
+        assert!(
+            StorageWritePressureSource::wal_pressure_from_latency_samples(&mut state, 3, 4)
+                .is_nan()
+        );
+        assert_eq!(state.pending_samples, vec![0.001]);
+
+        state.pending_samples.extend([0.0011, 0.0012]);
+        let pressure =
+            StorageWritePressureSource::wal_pressure_from_latency_samples(&mut state, 3, 4);
+        assert_eq!(pressure, 0.0);
+        assert_eq!(state.pending_samples, vec![0.001, 0.0011, 0.0012]);
+
+        state.pending_samples.extend([0.0013, 0.0014, 0.0015]);
+        let _ = StorageWritePressureSource::wal_pressure_from_latency_samples(&mut state, 3, 4);
+        assert_eq!(state.pending_samples, vec![0.0012, 0.0013, 0.0014, 0.0015]);
+    }
+
+    #[test]
+    fn write_pressure_wal_does_not_reuse_stale_pending_samples_without_new_samples() {
+        let mut state = WalLatencyPressureState {
+            last_sequence: 10,
+            baseline_p99_64k_secs: Some(0.0005),
+            pending_samples: vec![0.004, 0.005, 0.006],
+        };
+
+        assert!(
+            StorageWritePressureSource::wal_pressure_from_new_latency_samples(
+                &mut state,
+                Vec::new(),
+                3,
+                4
+            )
+            .is_nan()
+        );
+        assert!(state.pending_samples.is_empty());
+        assert_eq!(state.baseline_p99_64k_secs, None);
+
+        let pressure = StorageWritePressureSource::wal_pressure_from_new_latency_samples(
+            &mut state,
+            vec![0.0008, 0.0009, 0.001],
+            3,
+            8,
+        );
+        assert_eq!(pressure, 0.0);
+        assert_eq!(state.baseline_p99_64k_secs, Some(0.001));
+        assert_eq!(state.pending_samples, vec![0.0008, 0.0009, 0.001]);
+    }
+
+    #[test]
+    fn write_pressure_memtable_formula_uses_soft_limit_ratio() {
+        let pressure = StorageWritePressureSource::memtable_pressure(80, 100);
+
+        assert_eq!(StorageWritePressureSource::memtable_pressure(0, 100), 0.0);
+        assert_eq!(pressure, 0.8);
+        assert_eq!(StorageWritePressureSource::memtable_pressure(150, 100), 1.0);
+        assert!(StorageWritePressureSource::memtable_pressure(150, 0).is_nan());
     }
 }

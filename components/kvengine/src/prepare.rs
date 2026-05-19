@@ -187,6 +187,7 @@ impl EngineCore {
             columnar_meta_cache,
             managed_safe_ts: AtomicU64::new(0),
             meta_pack_scheduler: None,
+            memtables_usage_bytes: AtomicU64::new(0),
             available_space_bytes: AtomicU64::new(0),
             worker_handles: Default::default(),
         }

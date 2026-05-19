@@ -29,6 +29,10 @@ mod metrics;
 pub use metrics::{
     RFENGINE_DFS_WORKER_BECOME_UNHEALTHY_COUNTER, RFENGINE_DFS_WORKER_HEALTHY_GAUGE,
 };
+pub use metrics::{
+    record_wal_write_latency_sample, set_wal_write_latency_sample_recording_enabled,
+    wal_write_latency_64k_samples_since, wal_write_latency_sample_sequence,
+};
 pub mod peers;
 pub mod service_worker;
 pub mod utils;

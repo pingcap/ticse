@@ -1,8 +1,35 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
 
+use std::{
+    collections::VecDeque,
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
+    },
+    time::Duration,
+};
+
 use lazy_static::lazy_static;
 use prometheus::*;
 use prometheus_static_metric::*;
+
+const WAL_LATENCY_NORMALIZED_BYTES: f64 = 64.0 * 1024.0;
+const MAX_WAL_LATENCY_SAMPLES: usize = 8192;
+
+#[derive(Clone, Copy, Debug)]
+struct WalWriteLatencySample {
+    sequence: u64,
+    written_bytes: u64,
+    latency_64k_secs: f64,
+}
+
+static WAL_LATENCY_SAMPLE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+static WAL_LATENCY_SAMPLE_RECORDING_ENABLED: AtomicBool = AtomicBool::new(true);
+
+lazy_static! {
+    static ref WAL_LATENCY_SAMPLES: Mutex<VecDeque<WalWriteLatencySample>> =
+        Mutex::new(VecDeque::with_capacity(MAX_WAL_LATENCY_SAMPLES));
+}
 
 make_static_metric! {
     pub struct ResourceUsageIntGaugeVec: IntGauge {
@@ -161,6 +188,164 @@ lazy_static! {
         "raft_engine_dfs_requests_acked",
         "Total number of requests to DFS",
     ).unwrap();
+}
+
+/// Append one normalized WAL write latency sample for pressure monitoring.
+///
+/// Only the request-critical **foreground sync** WAL path should call this
+/// (see [`WalWriteLatencySamplePolicy`](crate::writer::WalWriteLatencySamplePolicy)
+/// on [`WalWriter`](crate::writer::WalWriter)). Async WAL, secondary
+/// double-write, and CLI writers must not feed this stream so admission
+/// pressure stays meaningful.
+pub fn record_wal_write_latency_sample(write_duration: Duration, written_bytes: usize) {
+    if !WAL_LATENCY_SAMPLE_RECORDING_ENABLED.load(Relaxed) {
+        return;
+    }
+    if written_bytes == 0 {
+        return;
+    }
+    let duration_secs = write_duration.as_secs_f64();
+    if duration_secs <= 0.0 || !duration_secs.is_finite() {
+        return;
+    }
+    let latency_64k_secs = duration_secs * WAL_LATENCY_NORMALIZED_BYTES / written_bytes as f64;
+    let mut samples = WAL_LATENCY_SAMPLES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    // The monitor may be disabled after the fast-path check but before this
+    // producer reaches the ring. Re-check while holding the ring mutex so
+    // disable + clear cannot be followed by a stale push.
+    if !WAL_LATENCY_SAMPLE_RECORDING_ENABLED.load(Relaxed) {
+        return;
+    }
+    let sequence = WAL_LATENCY_SAMPLE_SEQUENCE.fetch_add(1, Relaxed) + 1;
+    let sample = WalWriteLatencySample {
+        sequence,
+        written_bytes: written_bytes as u64,
+        latency_64k_secs,
+    };
+    samples.push_back(sample);
+    while samples.len() > MAX_WAL_LATENCY_SAMPLES {
+        samples.pop_front();
+    }
+}
+
+pub fn set_wal_write_latency_sample_recording_enabled(enabled: bool) {
+    WAL_LATENCY_SAMPLE_RECORDING_ENABLED.store(enabled, Relaxed);
+    if !enabled {
+        // Drop queued samples at the same producer boundary controlled by the
+        // mutex. StorageWritePressureSource advances its local consumer
+        // sequence when it disables the monitor, so re-enable observes only
+        // fresh foreground WAL samples.
+        WAL_LATENCY_SAMPLES
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+    }
+}
+
+pub fn wal_write_latency_sample_sequence() -> u64 {
+    WAL_LATENCY_SAMPLE_SEQUENCE.load(Relaxed)
+}
+
+/// Returns `(latest_sequence, latency_64k_samples)` recorded since
+/// `last_sequence`.
+///
+/// Samples originate only from WAL flushes that opted into
+/// [`record_wal_write_latency_sample`](record_wal_write_latency_sample).
+pub fn wal_write_latency_64k_samples_since(
+    last_sequence: u64,
+    min_written_bytes: u64,
+) -> (u64, Vec<f64>) {
+    if WAL_LATENCY_SAMPLE_SEQUENCE.load(Relaxed) <= last_sequence {
+        return (last_sequence, Vec::new());
+    }
+    let samples = WAL_LATENCY_SAMPLES
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let latest_sequence = samples
+        .back()
+        .map(|sample| sample.sequence)
+        .unwrap_or(last_sequence);
+    let latency_samples =
+        collect_wal_write_latency_64k_samples_since(&samples, last_sequence, min_written_bytes);
+    (latest_sequence, latency_samples)
+}
+
+fn collect_wal_write_latency_64k_samples_since(
+    samples: &VecDeque<WalWriteLatencySample>,
+    last_sequence: u64,
+    min_written_bytes: u64,
+) -> Vec<f64> {
+    let mut latency_samples = samples
+        .iter()
+        .rev()
+        .take_while(|sample| sample.sequence > last_sequence)
+        .filter(|sample| sample.written_bytes >= min_written_bytes)
+        .map(|sample| sample.latency_64k_secs)
+        .collect::<Vec<_>>();
+    latency_samples.reverse();
+    latency_samples
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wal_write_latency_samples_since_collects_only_new_suffix() {
+        let samples = (1..=5)
+            .map(|sequence| WalWriteLatencySample {
+                sequence,
+                written_bytes: 64 * 1024,
+                latency_64k_secs: sequence as f64,
+            })
+            .collect::<VecDeque<_>>();
+
+        let latency_samples = collect_wal_write_latency_64k_samples_since(&samples, 3, 16 * 1024);
+
+        assert_eq!(latency_samples, vec![4.0, 5.0]);
+    }
+
+    #[test]
+    fn wal_write_latency_samples_since_filters_new_small_writes() {
+        let mut samples = VecDeque::new();
+        samples.push_back(WalWriteLatencySample {
+            sequence: 1,
+            written_bytes: 64 * 1024,
+            latency_64k_secs: 1.0,
+        });
+        samples.push_back(WalWriteLatencySample {
+            sequence: 2,
+            written_bytes: 4 * 1024,
+            latency_64k_secs: 2.0,
+        });
+        samples.push_back(WalWriteLatencySample {
+            sequence: 3,
+            written_bytes: 64 * 1024,
+            latency_64k_secs: 3.0,
+        });
+
+        let latency_samples = collect_wal_write_latency_64k_samples_since(&samples, 0, 16 * 1024);
+
+        assert_eq!(latency_samples, vec![1.0, 3.0]);
+    }
+
+    #[test]
+    fn wal_write_latency_recording_can_be_disabled() {
+        let baseline = WAL_LATENCY_SAMPLE_SEQUENCE.load(Relaxed);
+        set_wal_write_latency_sample_recording_enabled(false);
+        record_wal_write_latency_sample(Duration::from_millis(1), 64 * 1024);
+        assert_eq!(WAL_LATENCY_SAMPLE_SEQUENCE.load(Relaxed), baseline);
+
+        set_wal_write_latency_sample_recording_enabled(true);
+        record_wal_write_latency_sample(Duration::from_millis(1), 64 * 1024);
+        assert_eq!(WAL_LATENCY_SAMPLE_SEQUENCE.load(Relaxed), baseline + 1);
+
+        let (latest_sequence, samples) = wal_write_latency_64k_samples_since(baseline, 16 * 1024);
+        assert_eq!(latest_sequence, baseline + 1);
+        assert_eq!(samples.len(), 1);
+    }
 }
 
 #[cfg(feature = "testexport")]

@@ -40,6 +40,19 @@ pub enum WriterType {
     CliMode, // Used for cli tools like full restoration.
 }
 
+/// Whether [`WalWriter::flush`] should append latency samples to the global
+/// ring consumed by [`crate::wal_write_latency_64k_samples_since`].
+///
+/// Only **foreground sync** WAL on the request-critical path should record.
+/// Async WAL (`WriterType::Async`), secondary double-write replicas, and
+/// CLI/restoration writers must use [`WalWriteLatencySamplePolicy::Skip`] so
+/// admission pressure is not diluted or spoofed by non-critical paths.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WalWriteLatencySamplePolicy {
+    Record,
+    Skip,
+}
+
 /// `DmaBuffer` is a buffer used for direct I/O that follows the alignment
 /// restrictions on the length and address of user-space buffers.
 ///
@@ -298,6 +311,7 @@ pub(crate) struct WalWriter {
     pub(crate) file_off: u64,
     pub(crate) compacted_epoch: Arc<AtomicU32>,
     pub(crate) writer_type: WriterType,
+    pub(crate) latency_sample_policy: WalWriteLatencySamplePolicy,
     pub(crate) write_throttle_duration: Duration,
     pub(crate) epoch_rotate_len: usize,
     pub(crate) max_batch_size: usize,
@@ -309,6 +323,7 @@ impl WalWriter {
         cfg: &Config,
         compacted_epoch: Arc<AtomicU32>,
         writer_type: WriterType,
+        latency_sample_policy: WalWriteLatencySamplePolicy,
     ) -> Self {
         let version = Version::V2;
         let mut buf = DmaBuffer::new(INITIAL_BUF_SIZE);
@@ -334,6 +349,7 @@ impl WalWriter {
             file_off: 0,
             compacted_epoch,
             writer_type,
+            latency_sample_policy,
             write_throttle_duration,
             epoch_rotate_len,
             max_batch_size,
@@ -453,6 +469,9 @@ impl WalWriter {
         let write_duration = timer.saturating_elapsed();
         Self::maybe_log_slow_write(write_duration, aligned_len);
         ENGINE_WAL_WRITE_DURATION_HISTOGRAM.observe(write_duration.as_secs_f64());
+        if self.latency_sample_policy == WalWriteLatencySamplePolicy::Record {
+            record_wal_write_latency_sample(write_duration, aligned_len);
+        }
         self.file_off += aligned_len as u64;
         self.buf.truncate(BATCH_HEADER_SIZE);
 

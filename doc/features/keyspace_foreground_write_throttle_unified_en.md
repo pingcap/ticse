@@ -91,12 +91,9 @@ What really differentiates by mode is:
 
 ## Product model
 
-Differentiate modes by configuration:
-
-```toml
-[resource-control.write-admission]
-product-mode = "essential"  # "premium" | "essential"
-```
+Premium and Essential use the same write-admission flow. The differences below
+describe deployment scale and observability expectations, not separate runtime
+configuration branches.
 
 | Projects | Premium | Essential |
 |---|---|---|
@@ -1074,7 +1071,6 @@ All modes must satisfy:
 ```toml
 [resource-control.write-admission]
 enabled = false
-product-mode = "essential"
 
 # bootstrap 示例值；正式上线前应替换为 knee calibration 的实测结果
 base-cost-refill-rate = "100MiB"      # bytes-equivalent cost / sec per store

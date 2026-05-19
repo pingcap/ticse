@@ -1471,6 +1471,7 @@ mod tests {
             &cfg,
             AtomicU32::new(cs.epoch_id + 1).into(),
             WriterType::Sync,
+            WalWriteLatencySamplePolicy::Skip,
         );
         wal_writer.open_file(cs.epoch_id + 1, 0).unwrap();
         // checksum inner should succeeds.

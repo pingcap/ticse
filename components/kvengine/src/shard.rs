@@ -2109,6 +2109,10 @@ impl Shard {
         (mem_tbl.size(), mem_tbl.unpersisted_props_size())
     }
 
+    pub fn get_mem_table_size(&self) -> u64 {
+        self.data.read().unwrap().get_mem_table_size()
+    }
+
     pub fn get_writable_mem_table(&self) -> memtable::CfTable {
         let guard = self.data.read().unwrap();
         guard.get_writable_mem_table().clone()

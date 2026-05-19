@@ -97,6 +97,13 @@ impl GlobalInstantUsages {
         0.0
     }
 
+    pub(crate) fn cpu_capacity(&self) -> Option<f64> {
+        self.usages
+            .usages
+            .last()
+            .and_then(|usage| usage.usage.cpu_capacity())
+    }
+
     #[allow(dead_code)]
     pub(crate) fn latest_bytes(&self) -> u64 {
         self.usages.latest_bytes()

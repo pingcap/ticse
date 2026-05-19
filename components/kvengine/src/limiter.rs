@@ -133,6 +133,17 @@ impl<Ty: LimiterTypeTrait> WriteRateLimiter<Ty> {
         }
     }
 
+    /// Returns the soft resource limit in bytes.
+    ///
+    /// Returns the configured soft limit when enabled, or `0` when disabled.
+    pub fn resource_soft_limit(&self) -> u64 {
+        if self.enabled() {
+            self.options.soft_limit
+        } else {
+            0
+        }
+    }
+
     pub fn speed_limit(&self) -> f64 {
         self.limiter.speed_limit()
     }
