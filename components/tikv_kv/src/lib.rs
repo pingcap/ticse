@@ -1,5 +1,5 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
-
+// Modifications Copyright 2022 PingCAP, Inc.
 //! There are multiple [`Engine`](kv::Engine) implementations,
 //! [`RaftKv`](crate::server::raftkv::RaftKv) is used by the
 //! [`Server`](crate::server::Server). The [`BTreeEngine`](kv::BTreeEngine) and
@@ -323,6 +323,10 @@ impl WriteData {
 
     pub fn set_req_type(&mut self, tp: ReqType) {
         self.extra.req_type = tp;
+    }
+
+    pub fn set_shared_lock_lifecycle(&mut self, enabled: bool) {
+        self.extra.shared_lock_lifecycle = enabled;
     }
 }
 

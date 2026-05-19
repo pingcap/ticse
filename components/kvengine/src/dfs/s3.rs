@@ -1,4 +1,5 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2022 PingCAP, Inc.
 
 use std::{
     fmt::{Debug, Formatter},
@@ -241,6 +242,26 @@ impl S3Fs {
         }
     }
 
+    #[cfg(any(test, feature = "testexport"))]
+    pub fn new_for_test_with_opts(
+        s3c: rusoto_core::Client,
+        bucket: String,
+        prefix: String,
+        opts: ConnOptions,
+    ) -> Self {
+        Self {
+            core: Arc::new(S3FsCore::new_with_s3_client(
+                s3c,
+                "".to_string(),
+                "local".to_string(),
+                bucket,
+                prefix,
+                opts,
+                false,
+            )),
+        }
+    }
+
     /// Set whether to move removed files to STANDARD_IA storage class.
     /// If false, removed files will keep their current storage class.
     pub fn set_removed_files_to_ia(&self, removed_files_to_ia: bool) {
@@ -427,6 +448,9 @@ impl S3FsCore {
             FileType::FtsDedicatedFile => {
                 format!("fts/{:02x}/{:016x}.ftsded", idx, file_id)
             }
+            FileType::EncryptionDict => {
+                format!("encdict/{:02x}/{:016x}.encdict", idx, file_id)
+            }
         }
     }
     pub fn file_key(&self, file_id: u64, file_type: FileType) -> String {
@@ -455,6 +479,12 @@ impl S3FsCore {
             }
             FileType::FtsDedicatedFile => {
                 format!("{}/fts/{:02x}/{:016x}.ftsded", self.prefix, idx, file_id)
+            }
+            FileType::EncryptionDict => {
+                format!(
+                    "{}/encdict/{:02x}/{:016x}.encdict",
+                    self.prefix, idx, file_id
+                )
             }
         }
     }
@@ -934,9 +964,10 @@ impl S3FsCore {
             }
         }
         if cap > 0 && read_len != cap {
-            warn!("content length mismatch";
-                "content_length" => cap, "read_len" => read_len);
-            debug_assert!(false);
+            return Err(HttpDispatchError::new(format!(
+                "content length mismatch: expected {}, got {}",
+                cap, read_len
+            )));
         }
         Ok((writer, read_len, throttled))
     }
@@ -1324,25 +1355,64 @@ impl S3FsCore {
                     );
                 }
             }
-            if let Err(err) = self.dispatch(req, CopyObjectError::from_response).await {
+            // Dispatch the request; on failure decide whether to retry.
+            // S3 CopyObject can return HTTP 200 with an error in the XML body
+            // (InternalError or SlowDown). We verify the body contains the
+            // <CopyObjectResult> success marker; anything else is an error.
+            // Ref: https://repost.aws/knowledge-center/s3-resolve-200-internalerror
+            let body_err = match self.dispatch(req, CopyObjectError::from_response).await {
+                Err(err) => {
+                    // Non-retryable dispatch errors (DNS, validation, parse)
+                    // fail immediately instead of burning through all retries.
+                    if !self.is_err_retryable(&err) {
+                        let err_msg = format!(
+                            "failed to copy file {} from {}, non-retryable err {:?}",
+                            target_key, source_key, err,
+                        );
+                        error!("{}", err_msg);
+                        return Err(dfs::Error::S3(err_msg));
+                    }
+                    Some(format!(
+                        "failed to copy file {} from {}, err {:?}",
+                        target_key, source_key, err,
+                    ))
+                }
+                Ok(mut resp) => match self
+                    .read_body(&mut resp, false)
+                    .await
+                    .map(|b| String::from_utf8_lossy(&b).into_owned())
+                {
+                    Ok(body_str) if body_str.contains("<CopyObjectResult") => None,
+                    Ok(body_str) => Some(format!(
+                        "copy object {} from {} got 200 without CopyObjectResult: {}",
+                        target_key, source_key, body_str,
+                    )),
+                    Err(err) => Some(format!(
+                        "failed to read copy response body for {} from {}: {:?}",
+                        target_key, source_key, err,
+                    )),
+                },
+            };
+
+            // Retry on transient errors with exponential backoff.
+            if let Some(err_msg) = body_err {
                 if retry_cnt < self.opts.max_retry_count {
                     KVENGINE_DFS_RETRY_COUNTER.copy.get(metrics_file_type).inc();
                     retry_cnt += 1;
                     let retry_sleep = 2u32.pow(retry_cnt) * self.opts.retry_sleep_interval.0;
                     warn!(
-                        "retry copy file {}, retry count {}, retry after {:?}, err {:?}",
-                        target_key, retry_cnt, retry_sleep, err,
+                        "retry copy file {}, retry count {}, retry after {:?}, err: {}",
+                        target_key, retry_cnt, retry_sleep, err_msg,
                     );
                     tokio::time::sleep(retry_sleep).await;
                     continue;
-                } else {
-                    let err_msg = format!(
-                        "failed to copy file {} from {}, reach max retry count {}, err {:?}",
-                        target_key, source_key, self.opts.max_retry_count, err,
-                    );
-                    error!("{}", err_msg);
-                    return Err(dfs::Error::S3(err_msg));
                 }
+                let err_msg = format!(
+                    "failed to copy file {} from {}, reach max retry count {}, err: {}",
+                    target_key, source_key, self.opts.max_retry_count, err_msg,
+                );
+                error!("{}", err_msg);
+                return Err(dfs::Error::S3(err_msg));
             }
 
             let duration = start_time.saturating_elapsed();
@@ -1957,7 +2027,7 @@ pub mod test_util {
     use rusoto_core::signature::SignedRequest;
     use rusoto_mock::{MockCredentialsProvider, MockRequestDispatcher};
 
-    use crate::dfs::S3Fs;
+    use crate::dfs::{S3Fs, s3::ConnOptions};
 
     struct State {
         created: bool,
@@ -2000,9 +2070,21 @@ pub mod test_util {
                             let mut state = state.lock().unwrap();
                             state.created = true;
                         }
-                        MockRequestDispatcher::with_status(200)
+                        let is_copy = request.headers.contains_key("x-amz-copy-source");
+                        let mock = MockRequestDispatcher::with_status(200);
+                        if is_copy {
+                            mock.with_body(
+                                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+                                 <CopyObjectResult>\
+                                 <ETag>\"mock-etag\"</ETag>\
+                                 <LastModified>2025-01-01T00:00:00.000Z</LastModified>\
+                                 </CopyObjectResult>",
+                            )
                             .dispatch(request, _timeout)
                             .await
+                        } else {
+                            mock.dispatch(request, _timeout).await
+                        }
                     }
                     "GET" => {
                         let (created, file_data) = {
@@ -2025,6 +2107,52 @@ pub mod test_util {
                             .dispatch(request, _timeout)
                             .await
                     }
+                }
+            })
+        }
+    }
+
+    /// Creates a test S3Fs where CopyObject (PUT with x-amz-copy-source)
+    /// returns HTTP 200 with the given XML body. This simulates the S3
+    /// "200-with-Error" behavior for CopyObject operations.
+    pub fn new_test_s3fs_copy_error(error_body: &str) -> S3Fs {
+        let error_body = error_body.to_string();
+        let dispatcher = CopyErrorDispatcher {
+            error_body: Arc::new(error_body),
+        };
+        let s3c = rusoto_core::Client::new_with(MockCredentialsProvider, dispatcher);
+        // Use a small retry count to keep the test fast (~3s instead of ~511s).
+        let opts = ConnOptions {
+            max_retry_count: 2,
+            ..Default::default()
+        };
+        S3Fs::new_for_test_with_opts(s3c, "shard-db".into(), "prefix".into(), opts)
+    }
+
+    #[derive(Clone)]
+    struct CopyErrorDispatcher {
+        error_body: Arc<String>,
+    }
+
+    impl rusoto_core::request::DispatchSignedRequest for CopyErrorDispatcher {
+        fn dispatch(
+            &self,
+            request: SignedRequest,
+            _timeout: Option<std::time::Duration>,
+        ) -> rusoto_core::request::DispatchSignedRequestFuture {
+            let is_copy = request.headers.contains_key("x-amz-copy-source");
+            let error_body = self.error_body.clone();
+            Box::pin(async move {
+                if is_copy {
+                    // Simulate S3 CopyObject 200-with-Error
+                    MockRequestDispatcher::with_status(200)
+                        .with_body(&error_body)
+                        .dispatch(request, _timeout)
+                        .await
+                } else {
+                    MockRequestDispatcher::with_status(200)
+                        .dispatch(request, _timeout)
+                        .await
                 }
             })
         }
@@ -2259,6 +2387,63 @@ mod tests {
         let _ = fs::remove_file(local_file);
     }
 
+    // Ensure read_body_to_writer returns Err when the S3 body is shorter
+    // than Content-Length so truncated responses never silently succeed.
+    #[test]
+    fn test_s3_truncated_body_should_error() {
+        use crate::dfs::config::ConnOptions;
+
+        ::test_util::init_log_for_test();
+
+        let actual_body = "short";
+        let claimed_length = "100"; // Content-Length says 100, but body is only 5 bytes
+
+        // Build a mock that returns truncated GET response.
+        let s3c = rusoto_core::Client::new_with(
+            rusoto_mock::MockCredentialsProvider,
+            rusoto_mock::MultipleMockRequestDispatcher::new(vec![
+                rusoto_mock::MockRequestDispatcher::with_status(200) // GET: truncated
+                    .with_header(http::header::CONTENT_LENGTH.as_str(), claimed_length)
+                    .with_body(actual_body),
+            ]),
+        );
+        // Use max_retry_count = 0 to avoid retry sleeps in test.
+        let mut opts = ConnOptions::default();
+        opts.max_retry_count = 0;
+        let core = S3FsCore::new_with_s3_client(
+            s3c,
+            "".to_string(),
+            "local".to_string(),
+            "shard-db".to_string(),
+            "prefix".to_string(),
+            opts,
+            false,
+        );
+        let s3fs = S3Fs {
+            core: Arc::new(core),
+        };
+
+        // Read directly via get_object — should fail because body is truncated.
+        let (tx, rx) = tikv_util::mpsc::bounded(1);
+        let fs = s3fs.clone();
+        s3fs.get_runtime().spawn(async move {
+            let result = fs
+                .get_object(
+                    "prefix/test".to_string(),
+                    "test.sst".to_string(),
+                    GetObjectOptions::default(),
+                )
+                .await;
+            tx.send(result).unwrap();
+        });
+        let result = rx.recv().unwrap();
+        assert!(
+            result.is_err(),
+            "expected error for truncated S3 body, but got Ok with {} bytes",
+            result.unwrap().len()
+        );
+    }
+
     #[test]
     fn test_tagging() {
         let tagging_deleted = Tagging::new_single_deleted();
@@ -2306,5 +2491,49 @@ mod tests {
         // HTTP 400 (Bad Request) should NOT be retryable.
         let err = make_unknown_error::<rusoto_s3::GetObjectError>(StatusCode::BAD_REQUEST);
         assert!(!s3fs.is_err_retryable(&err));
+    }
+
+    #[test]
+    fn test_copy_object_200_with_error() {
+        ::test_util::init_log_for_test();
+
+        let error_xml = "\
+            <?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+            <Error>\
+                <Code>InternalError</Code>\
+                <Message>We encountered an internal error. Please try again.</Message>\
+            </Error>";
+        let s3fs = crate::dfs::test_util::new_test_s3fs_copy_error(error_xml);
+
+        // max_retry_count=2, so total sleep is 2^1*500ms + 2^2*500ms = 3s.
+        let result = s3fs.get_runtime().block_on(async {
+            s3fs.raw_copy_object("src-bucket/src-key", "dst-key", None, None)
+                .await
+        });
+        assert!(result.is_err(), "should detect 200-with-Error");
+        let err_msg = format!("{:?}", result.unwrap_err());
+        assert!(
+            err_msg.contains("without CopyObjectResult"),
+            "error message should mention missing CopyObjectResult, got: {}",
+            err_msg,
+        );
+    }
+
+    #[test]
+    fn test_copy_object_200_with_empty_body() {
+        ::test_util::init_log_for_test();
+
+        let s3fs = crate::dfs::test_util::new_test_s3fs_copy_error("");
+        let result = s3fs.get_runtime().block_on(async {
+            s3fs.raw_copy_object("src-bucket/src-key", "dst-key", None, None)
+                .await
+        });
+        assert!(result.is_err(), "empty body should be treated as error");
+        let err_msg = format!("{:?}", result.unwrap_err());
+        assert!(
+            err_msg.contains("without CopyObjectResult"),
+            "error message should mention missing CopyObjectResult, got: {}",
+            err_msg,
+        );
     }
 }

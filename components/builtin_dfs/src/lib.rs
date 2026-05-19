@@ -1,4 +1,4 @@
-// Copyright 2024 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2024 PingCAP, Inc.
 
 use std::{
     collections::HashMap,
@@ -208,9 +208,13 @@ impl BuiltinDfs {
 
         if region_id == 0 {
             // opts.end_off.is_some(): IA segments.
+            // EncryptionDict files are per-keyspace metadata files and are not
+            // tied to a specific region, so they also legitimately use a zero
+            // shard id here.
             debug_assert!(
                 opts.file_type == FileType::TxnChunk
                     || opts.file_type == FileType::Schema
+                    || opts.file_type == FileType::EncryptionDict
                     || opts.end_off.is_some(),
                 "shard_id is missing: {:?}",
                 opts

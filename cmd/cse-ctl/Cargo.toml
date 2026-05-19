@@ -69,3 +69,6 @@ workspace-hack = { version = "0.1", path = "../../workspace-hack" }
 
 [build-dependencies]
 time = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

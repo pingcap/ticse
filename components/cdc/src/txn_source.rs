@@ -1,5 +1,5 @@
 // Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
-
+// Modifications Copyright 2026 PingCAP, Inc.
 // The bitmap:
 // |RESERVED|LIGHTNING_PHYSICAL_IMPORT_BIT|LOSSY_DDL_REORG_SOURCE_BITS|CDC_WRITE_SOURCE_BITS|
 // |  47    |               1             |             8             | 4(RESERVED) |  4    |

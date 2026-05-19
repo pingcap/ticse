@@ -1,3 +1,7 @@
+[test-groups]
+# These tests share a large multi-node fixture and flake under parallel setup.
+unsafe-recover-clear = { max-threads = 1 }
+
 [profile.ci]
 retries = 0
 fail-fast = false
@@ -8,6 +12,10 @@ failure-output = "final"
 path = "junit.xml"
 
 [[profile.ci.overrides]]
+filter = 'package(tests) and binary(cloud_engine) and test(/^cdc::unsafe_recover_clear::/)'
+test-group = 'unsafe-recover-clear'
+
+[[profile.ci.overrides]]
 filter = 'test(transaction::ia) | test(ia_file::test_read) | test(test_native_br::test_backup_pessimistic_lock)'
 retries = 3
 
@@ -15,4 +23,10 @@ retries = 3
 retries = 0
 fail-fast = false
 slow-timeout = { period = "60s", terminate-after = 15 } # Timeout 15m.
+failure-output = "final"
+
+[profile.coverage]
+retries = 5
+fail-fast = false
+slow-timeout = { period = "60s", terminate-after = 3 } # Timeout 3m.
 failure-output = "final"

@@ -1,4 +1,5 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2022 PingCAP, Inc.
 
 use std::{
     cell::{Cell, RefCell},
@@ -12,7 +13,7 @@ use bytes::{Buf, BufMut, Bytes, BytesMut};
 use cloud_encryption::EncryptionKey;
 use collections::HashSet;
 use fail::fail_point;
-use kvengine::{ENCRYPTION_KEY, ShardMeta};
+use kvengine::{ShardMeta, encryption_key_from_shard_properties};
 use kvproto::{
     raft_serverpb::{MergeState, PeerState, RaftMessage},
     *,
@@ -878,9 +879,11 @@ impl PeerStorage {
 
     pub(crate) fn get_encryption_key(&self) -> Option<EncryptionKey> {
         let meta = self.shard_meta.as_ref()?;
-        let exported_key = meta.get_property(ENCRYPTION_KEY)?;
-        let mgr = self.engines.kv.get_master_key();
-        Some(mgr.decrypt_encryption_key(exported_key.chunk()).unwrap())
+        encryption_key_from_shard_properties(
+            &meta.get_properties_pb(),
+            self.engines.kv.get_encryption_key_manager(),
+            &self.engines.kv.get_master_key(),
+        )
     }
 
     /// Clean async fetch result for a given low index
@@ -1198,6 +1201,40 @@ fn get_engine_meta_diffs(
     merged_diffs
 }
 
+fn get_engine_meta_diffs_from_wb(
+    wb: &rfengine::WriteBatch,
+    peer_id: u64,
+) -> kvenginepb::ChangeSets {
+    let mut last_seq = 0;
+
+    let mut merged_diffs = if let Some(diffs) = wb.get_state(peer_id, KV_ENGINE_META_DIFF_KEY) {
+        if diffs.is_empty() {
+            kvenginepb::ChangeSets::default()
+        } else {
+            let mut change_sets = kvenginepb::ChangeSets::default();
+            change_sets.merge_from_bytes(diffs).unwrap();
+            if !change_sets.change_sets.is_empty() {
+                last_seq = change_sets.change_sets.last().unwrap().get_sequence();
+            }
+            change_sets
+        }
+    } else {
+        kvenginepb::ChangeSets::default()
+    };
+
+    if let Some(snap_diff) = wb.get_state(peer_id, KV_ENGINE_META_SNAP_DIFF_KEY)
+        && !snap_diff.is_empty()
+    {
+        let mut cs = kvenginepb::ChangeSet::default();
+        cs.merge_from_bytes(snap_diff).unwrap();
+        if cs.get_sequence() >= last_seq {
+            merged_diffs.change_sets.push(cs);
+        }
+    }
+
+    merged_diffs
+}
+
 pub(crate) fn write_raft_state(
     raft_wb: &mut rfengine::WriteBatch,
     peer_id: u64,
@@ -1227,6 +1264,30 @@ pub fn load_engine_meta(
     change_set.merge_from_bytes(&shard_meta_bin).unwrap();
     let mut shard_meta = ShardMeta::new(store_id, &change_set);
     let meta_diffs = get_engine_meta_diffs(raft, None, peer_id);
+    if !meta_diffs.change_sets.is_empty() {
+        for cs in meta_diffs.change_sets.iter() {
+            shard_meta.apply_change_set(cs);
+        }
+        shard_meta.rebuild_txn_file_locks_from_properties();
+    }
+    Some(shard_meta)
+}
+
+/// Decodes shard meta from a WAL write batch and applies persisted meta diffs.
+pub fn load_engine_meta_from_wb(
+    wb: &rfengine::WriteBatch,
+    store_id: u64,
+    peer_id: u64,
+) -> Option<ShardMeta> {
+    let shard_meta_bin = wb.get_state(peer_id, KV_ENGINE_META_KEY)?;
+    if shard_meta_bin.is_empty() {
+        return None;
+    }
+
+    let mut change_set = kvenginepb::ChangeSet::default();
+    change_set.merge_from_bytes(shard_meta_bin).unwrap();
+    let mut shard_meta = ShardMeta::new(store_id, &change_set);
+    let meta_diffs = get_engine_meta_diffs_from_wb(wb, peer_id);
     if !meta_diffs.change_sets.is_empty() {
         for cs in meta_diffs.change_sets.iter() {
             shard_meta.apply_change_set(cs);

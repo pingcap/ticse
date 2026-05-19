@@ -1,4 +1,4 @@
-// Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2023 PingCAP, Inc.
 
 use futures::executor::block_on;
 use kvproto::metapb;
@@ -15,7 +15,6 @@ use crate::alloc_node_id_vec;
 fn test_replica_read() {
     const DATA_COUNT: usize = 10;
 
-    test_util::init_log_for_test();
     let node_ids = alloc_node_id_vec(4);
     let mut cluster = ServerCluster::new(node_ids.clone(), |_, _| {});
     let pd_client = cluster.get_pd_client();

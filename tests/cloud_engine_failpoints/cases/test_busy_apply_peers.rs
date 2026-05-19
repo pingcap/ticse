@@ -1,4 +1,4 @@
-// Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 PingCAP, Inc.
 
 use std::{thread::sleep, time::Duration};
 
@@ -12,8 +12,6 @@ use crate::cases::{i_to_key, i_to_val};
 
 #[test]
 fn test_on_check_busy_on_apply_peers() {
-    test_util::init_log_for_test();
-
     let nodes = [1, 2, 3];
     let node_1 = nodes[0];
     let node_2 = nodes[1];

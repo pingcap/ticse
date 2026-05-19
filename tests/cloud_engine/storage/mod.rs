@@ -1,3 +1,5 @@
+// Copyright 2026 PingCAP, Inc.
+
 use kvproto::kvrpcpb::Context;
 use pd_client::PdClient;
 use test_cloud_server::{ServerCluster, alloc_node_id_vec};
@@ -10,7 +12,6 @@ use crate::i_to_key;
 /// When it is not, it should return NotLeader error during prechecking.
 #[test]
 fn test_raftkv_precheck_write_with_ctx() {
-    test_util::init_log_for_test();
     let cluster = ServerCluster::new(alloc_node_id_vec(3), |_, _| {});
     cluster.wait_region_replicated(&[], 1);
     let mut client = cluster.new_client();

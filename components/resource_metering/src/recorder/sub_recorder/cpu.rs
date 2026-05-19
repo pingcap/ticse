@@ -1,4 +1,5 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2024 PingCAP, Inc.
 
 use collections::HashMap;
 use tikv_util::sys::thread::{self, Pid};
@@ -127,7 +128,7 @@ mod tests {
             region_id: 0,
             peer_id: 0,
             key_ranges: vec![],
-            extra_attachment: b"abc".to_vec(),
+            extra_attachment: Arc::new(b"abc".to_vec()),
         });
         let store = LocalStorage {
             attached_tag: SharedTagInfos::new(info),

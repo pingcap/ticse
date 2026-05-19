@@ -1,4 +1,5 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2022 PingCAP, Inc.
 
 use std::{
     collections::HashMap,
@@ -39,7 +40,7 @@ use crate::{
     meta::FileMeta,
     metrics::{ENGINE_LEVEL_WRITE_VEC, PREPARE_COUNTER_VEC},
     table::{
-        BoundedDataSet,
+        BoundedDataSet, Error as TableError,
         file::{FdCache, File, InMemFile, LocalFile},
         fts::FtsCache,
         get_local_dir,
@@ -116,7 +117,7 @@ impl EngineCore {
         let test_id_allocator = Arc::new(TestIdAllocator);
         let test_master_key = cloud_encryption::MasterKey::new(&[1u8; 32]);
 
-        // Use the provided encryption key manager
+        let test_encryption_key_manager = Arc::new(cloud_encryption::EncryptionKeyManager::new());
         let test_security_mgr = Arc::new(security::SecurityManager::default());
 
         // Clone values before moving them into the struct
@@ -135,6 +136,7 @@ impl EngineCore {
             true, // allow_fallback_local
             test_id_allocator.clone(),
             test_master_key.clone(),
+            test_encryption_key_manager.clone(),
             test_security_mgr,
             local_dirs,
             false, // for_restore
@@ -168,6 +170,7 @@ impl EngineCore {
                 ))
             }),
             master_key: test_master_key,
+            encryption_key_manager: test_encryption_key_manager,
             txn_chunk_mgr: txn_chunk_manager::TxnChunkManager::new(
                 local_dirs_clone.iter().map(|dir| dir.join("txn")).collect(),
                 fs_clone_2,
@@ -330,8 +333,11 @@ impl EngineCore {
         if let Some(snap) = snap {
             self.collect_snap_ids(snap, &mut ids);
             lock_txn_file_refs.extend(collect_snap_lock_txn_file_refs(snap));
-            encryption_key = get_shard_property(ENCRYPTION_KEY, snap.get_properties())
-                .map(|v| self.master_key.decrypt_encryption_key(&v).unwrap());
+            encryption_key = encryption_key_from_shard_properties(
+                snap.get_properties(),
+                self.encryption_key_manager.clone(),
+                &self.master_key,
+            );
             prepare_type = FilePrepareType::from_snapshot(snap);
             if snap.has_schema_meta() {
                 schema_meta = Some(snap.get_schema_meta());
@@ -521,7 +527,7 @@ impl EngineCore {
                 }
             };
             if let Some(file) = file {
-                cs.add_file(
+                match cs.add_file(
                     id,
                     file,
                     fm,
@@ -533,14 +539,25 @@ impl EngineCore {
                     self.columnar_meta_cache.clone(),
                     tiny_meta,
                     self.meta_pack_scheduler.as_ref(),
-                )?;
-                if fm.file_type == FileType::Schema {
-                    if let Some(schema_file) = cs.schema_file.as_ref() {
-                        debug_assert_eq!(schema_file.get_file_id(), id);
-                        self.schema_files.insert(id, schema_file.clone());
+                ) {
+                    Ok(()) => {
+                        if fm.file_type == FileType::Schema {
+                            if let Some(schema_file) = cs.schema_file.as_ref() {
+                                debug_assert_eq!(schema_file.get_file_id(), id);
+                                self.schema_files.insert(id, schema_file.clone());
+                            }
+                        }
+                        continue;
+                    }
+                    Err(e) => {
+                        if should_remove_corrupted_local_file(&e) {
+                            let path = self.local_file_path(id, fm.file_type);
+                            remove_corrupted_local_file(&path, id, &e.to_string());
+                        } else {
+                            return Err(e);
+                        }
                     }
                 }
-                continue;
             }
 
             // Load from remote.
@@ -731,7 +748,7 @@ impl EngineCore {
             &mut cs,
             use_direct_io,
             FilePrepareType::Local,
-            shard.encryption_key.clone(),
+            shard.get_encryption_key(),
             None,
         )?;
 
@@ -782,6 +799,7 @@ impl EngineCore {
                     new_blob_tbl_map.insert(id, blob_file);
                 }
                 FileType::TxnChunk | FileType::Schema => unreachable!("not supported"),
+                FileType::EncryptionDict => unreachable!("EncryptionDict not supported"),
                 FileType::VectorIndex => {
                     let vec_idx_file = cs.vec_index_files.get(&id).unwrap().clone();
                     new_vec_indexes.add_index_file(vec_idx_file);
@@ -1221,17 +1239,26 @@ impl EngineCore {
             return Ok(schema_file.clone());
         }
         let local_schema_file_path = self.local_schema_file_path(id);
-        let res = fs::read(local_schema_file_path.as_path());
-        if res.is_ok() {
-            let in_mem_file = InMemFile::new(id, res.unwrap().into());
-            let schema_file = SchemaFile::open(Arc::new(in_mem_file))?;
-            return match self.schema_files.entry(id) {
-                Entry::Occupied(e) => Ok(e.get().clone()),
-                Entry::Vacant(e) => {
-                    e.insert(schema_file.clone());
-                    Ok(schema_file)
+        if let Ok(data) = fs::read(local_schema_file_path.as_path()) {
+            let in_mem_file = InMemFile::new(id, data.into());
+            match SchemaFile::open(Arc::new(in_mem_file)) {
+                Ok(schema_file) => {
+                    return match self.schema_files.entry(id) {
+                        Entry::Occupied(e) => Ok(e.get().clone()),
+                        Entry::Vacant(e) => {
+                            e.insert(schema_file.clone());
+                            Ok(schema_file)
+                        }
+                    };
                 }
-            };
+                Err(e) => {
+                    if should_remove_corrupted_schema_file(&e) {
+                        remove_corrupted_local_file(&local_schema_file_path, id, &e.to_string());
+                    } else {
+                        return Err(e.into());
+                    }
+                }
+            }
         }
         let opts = dfs::Options::default().with_type(FileType::Schema);
         let data = self.fs.read_file(id, opts).await?;
@@ -1258,6 +1285,7 @@ impl EngineCore {
             FileType::Schema => self.local_schema_file_path(file_id),
             FileType::Columnar => self.local_columnar_file_path(file_id),
             FileType::TxnChunk => panic!("TxnChunk files are managed by TxnChunkManager"),
+            FileType::EncryptionDict => self.local_encryption_dict_file_path(file_id),
             FileType::VectorIndex => self.local_vector_index_file_path(file_id),
             FileType::FtsPackedFile => self.local_fts_packed_file_path(file_id),
             FileType::FtsDedicatedFile => self.local_fts_dedicated_file_path(file_id),
@@ -1278,6 +1306,10 @@ impl EngineCore {
 
     pub(crate) fn local_columnar_file_path(&self, file_id: u64) -> PathBuf {
         get_local_dir(&self.opts.local_dirs, file_id).join(new_columnar_filename(file_id))
+    }
+
+    pub(crate) fn local_encryption_dict_file_path(&self, file_id: u64) -> PathBuf {
+        get_local_dir(&self.opts.local_dirs, file_id).join(new_encryption_dict_filename(file_id))
     }
 
     pub(crate) fn local_vector_index_file_path(&self, file_id: u64) -> PathBuf {
@@ -1345,6 +1377,38 @@ fn validate_table_meta_off(tag: ShardTag, id: u64, fm: &FileMeta, data: Bytes) -
         }),
         _ => Ok(data),
     }
+}
+
+fn should_remove_corrupted_local_file(err: &Error) -> bool {
+    matches!(
+        err,
+        Error::TableError(
+            TableError::InvalidChecksum(_)
+                | TableError::InvalidMagicNumber
+                | TableError::InvalidFileSize,
+        )
+    )
+}
+
+fn should_remove_corrupted_schema_file(err: &TableError) -> bool {
+    matches!(
+        err,
+        TableError::InvalidChecksum(_)
+            | TableError::InvalidMagicNumber
+            | TableError::InvalidFileSize,
+    )
+}
+
+/// Remove a corrupted local cache file so the next load falls through to S3.
+fn remove_corrupted_local_file(path: &std::path::Path, file_id: u64, err: &str) {
+    let res = fs::remove_file(path);
+    warn!(
+        "remove corrupted local file";
+        "file_id" => file_id,
+        "path" => ?path,
+        "error" => err,
+        "remove_result" => ?res,
+    );
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1423,15 +1487,20 @@ struct LoadRemoteResult {
 
 #[cfg(test)]
 mod tests {
-    use std::str::FromStr;
     #[cfg(feature = "failpoints")]
-    use std::{sync::Arc, time::Duration};
+    use std::time::Duration;
+    use std::{str::FromStr, sync::Arc};
 
     use bytes::Bytes;
+    use tidb_query_datatype::{Collation::Utf8Mb4GeneralCi, FieldTypeTp};
 
     use super::*;
     #[cfg(feature = "failpoints")]
     use crate::limiter::DfsLoadLimiter;
+    use crate::table::{
+        columnar::{new_common_handle_column_info, new_version_column_info},
+        schema_file::{Schema, SchemaBuf, build_schema_file},
+    };
 
     #[test]
     fn test_tmp_file_path() {
@@ -1620,5 +1689,100 @@ mod tests {
                 unsafe { &*(runtime.as_ref().unwrap() as *const tokio::runtime::Runtime) }
             })
         }
+    }
+
+    fn new_column_info(id: i64, is_int: bool) -> tipb::ColumnInfo {
+        let mut ci = tipb::ColumnInfo::new();
+        ci.set_column_id(id);
+        if is_int {
+            ci.set_tp(FieldTypeTp::LongLong as i32);
+        } else {
+            ci.set_tp(FieldTypeTp::VarChar as i32);
+            ci.set_collation(Utf8Mb4GeneralCi as i32);
+        }
+        ci
+    }
+
+    #[test]
+    fn test_corrupted_schema_file_is_deleted() {
+        // Build a valid schema file.
+        let schema = Schema::new(SchemaBuf::new(
+            10,
+            new_common_handle_column_info(),
+            new_version_column_info(),
+            vec![new_column_info(3, true)],
+            vec![],
+            0,
+            vec![],
+            vec![],
+            StorageClassSpec::default(),
+            None,
+        ));
+        let mut data = build_schema_file(1, 100, vec![schema], 0);
+
+        // Corrupt the data by flipping a byte in the body (before the footer).
+        data[0] ^= 0xFF;
+
+        // Write the corrupted file to a temp directory.
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let file_path = tmp_dir.path().join("schema_100.schm");
+        fs::write(&file_path, &data).unwrap();
+        assert!(file_path.exists());
+
+        // Simulate load_schema_file logic: read from disk, SchemaFile::open fails.
+        let read_data = fs::read(&file_path).unwrap();
+        let in_mem_file = InMemFile::new(100, read_data.into());
+        let result = SchemaFile::open(Arc::new(in_mem_file));
+
+        // The fix: delete the corrupted file on error.
+        let err = match result {
+            Err(e) => e,
+            Ok(_) => panic!("SchemaFile::open should fail on corrupted data"),
+        };
+        assert!(
+            matches!(err, TableError::InvalidChecksum(_)),
+            "SchemaFile::open should fail with InvalidChecksum"
+        );
+        remove_corrupted_local_file(&file_path, 100, &err.to_string());
+
+        // Verify the corrupted file is deleted from disk.
+        assert!(
+            !file_path.exists(),
+            "corrupted file should be deleted after checksum error"
+        );
+    }
+
+    #[test]
+    fn test_should_remove_local_file_only_for_corruption_errors() {
+        let checksum_error =
+            Error::TableError(TableError::InvalidChecksum("bad checksum".to_owned()));
+        assert!(should_remove_corrupted_local_file(&checksum_error));
+
+        let magic_error = Error::TableError(TableError::InvalidMagicNumber);
+        assert!(should_remove_corrupted_local_file(&magic_error));
+
+        let file_size_error = Error::TableError(TableError::InvalidFileSize);
+        assert!(should_remove_corrupted_local_file(&file_size_error));
+
+        let io_error = Error::TableError(TableError::Io("not a corruption error".to_owned()));
+        assert!(!should_remove_corrupted_local_file(&io_error));
+
+        let apply_error = Error::ApplyChangeSet("unexpected apply error".to_owned());
+        assert!(!should_remove_corrupted_local_file(&apply_error));
+    }
+
+    #[test]
+    fn test_should_remove_schema_file_only_for_corruption_errors() {
+        let checksum_error = TableError::InvalidChecksum("schema checksum mismatch".to_owned());
+        assert!(should_remove_corrupted_schema_file(&checksum_error));
+
+        let magic_error = TableError::InvalidMagicNumber;
+        assert!(should_remove_corrupted_schema_file(&magic_error));
+
+        let file_size_error = TableError::InvalidFileSize;
+        assert!(should_remove_corrupted_schema_file(&file_size_error));
+
+        let io_error = TableError::Io("schema read io error".to_owned());
+        assert!(!should_remove_corrupted_schema_file(&io_error));
     }
 }

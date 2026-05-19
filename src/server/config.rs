@@ -1,4 +1,5 @@
 // Copyright 2016 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2022 PingCAP, Inc.
 
 use std::{
     cmp,
@@ -58,7 +59,7 @@ lazy_static! {
 
     static ref DEFAULT_GRPC_CONCURRENCY: usize = calculate_grpc_concurrency();
 }
-const DEFAULT_GRPC_CONCURRENT_STREAM: i32 = 1024;
+const DEFAULT_GRPC_CONCURRENT_STREAM: i32 = 10 * 1024;
 const DEFAULT_GRPC_MEMORY_POOL_QUOTA: u64 = isize::MAX as u64;
 const DEFAULT_GRPC_STREAM_INITIAL_WINDOW_SIZE: u64 = 2 * 1024 * 1024;
 const DEFAULT_GRPC_GZIP_COMPRESSION_LEVEL: usize = 2;

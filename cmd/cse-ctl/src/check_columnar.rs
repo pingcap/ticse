@@ -1,4 +1,4 @@
-// Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2025 PingCAP, Inc.
 
 use std::{
     collections::HashMap,
@@ -201,7 +201,11 @@ async fn check_columnar(
         total_keyspace_count, total_regions
     );
 
-    let master_key = config.security.new_master_key().await;
+    let master_key = config
+        .security
+        .new_master_key()
+        .await
+        .unwrap_or_else(|err| panic!("failed to decrypt master key: {}", err));
     let txn_chunk_manager = TxnChunkManager::new(
         vec![],
         ctx.dfs.clone(),
@@ -443,6 +447,7 @@ async fn request_snapshot_from_shard(
         prepare_type,
         read_columnar: true,
         columnar_meta_cache: ctx.columnar_meta_cache.clone(),
+        encryption_key_manager: Arc::new(cloud_encryption::EncryptionKeyManager::new()),
     };
     let mut delegate_resp = DelegateResponse::default();
     delegate_resp.merge_from_bytes(resp.as_ref()).unwrap();

@@ -7,10 +7,11 @@ edition = "2018"
 publish = false
 
 [features]
-testexport = ["kvengine/testexport"]
+testexport = ["cloud_encryption/testexport", "kvengine/testexport"]
 failpoints = ["fail/failpoints"]
 
 [dependencies]
+anyhow = { workspace = true }
 api_version = { workspace = true }
 async-trait = { workspace = true }
 batch-system = { workspace = true }
@@ -42,6 +43,7 @@ kvenginepb = { workspace = true }
 kvproto = { workspace = true }
 lazy_static = { workspace = true }
 log_wrappers = { workspace = true }
+maybe-async = { workspace = true }
 memory_trace_macros = { workspace = true }
 online_config = { workspace = true }
 papaya = { workspace = true }
@@ -73,6 +75,7 @@ tikv_util = { workspace = true }
 time = { workspace = true }
 tokio = { workspace = true }
 toml = { workspace = true }
+trace_event = { workspace = true }
 tracker ={ workspace = true }
 txn_types = { workspace = true }
 uuid = { workspace = true }

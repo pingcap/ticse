@@ -1,7 +1,10 @@
 // Copyright 2018 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2022 PingCAP, Inc.
 
 use std::{
     borrow::Cow,
+    cell::RefCell,
+    collections::HashMap,
     fmt::Display,
     future::Future,
     iter::FromIterator,
@@ -38,10 +41,21 @@ use overload_protector::{CopTaskStats, OverloadProtector};
 use protobuf::{CodedInputStream, Message};
 use raftstore::{RegionInfoAccessor, coprocessor::RegionInfoProvider};
 use resource_control::{
-    Metric, ReadLimiter, Resource, ResourceController, ResourceEvent, ResourcePublisher, Scope,
-    Severity,
+    CPU_THROTTLE_LOW_PRIORITY_DAG_CPU_TOKEN_WAIT_DURATION_HISTOGRAM,
+    CPU_THROTTLE_LOW_PRIORITY_DAG_KEYSPACE_WAIT_DURATION_HISTOGRAM,
+    CPU_THROTTLE_LOW_PRIORITY_DAG_REQUEST_ACTUAL_TO_ESTIMATED_RATIO_HISTOGRAM,
+    CPU_THROTTLE_LOW_PRIORITY_DAG_REQUEST_CPU_TIME_HISTOGRAM,
+    CPU_THROTTLE_LOW_PRIORITY_DAG_WAIT_DURATION_HISTOGRAM,
+    CPU_THROTTLE_REQUEST_ACTUAL_TO_ESTIMATED_RATIO_HISTOGRAM,
+    CPU_THROTTLE_REQUEST_CPU_TIME_HISTOGRAM, CPU_TOKEN_RETRY_COUNT,
+    CPU_TOKEN_WAIT_DURATION_HISTOGRAM, CpuTokenCheckFuture, CpuTokenError, CpuTokenHandle,
+    KeyspaceReadLimiter, Metric, REQUEST_WAIT_HISTOGRAM_VEC, ReadLimiter, Resource,
+    ResourceController, ResourceEvent, ResourcePublisher, Scope, Severity, ThrottleError,
 };
-use resource_metering::{FutureExt, ResourceTagFactory, StreamExt};
+use resource_metering::{
+    FutureExt, ResourceTagFactory, StreamExt, record_logical_read_bytes, record_network_in_bytes,
+    record_network_out_bytes,
+};
 use security::SecurityManager;
 use tidb_query_common::{
     error::StorageError,
@@ -51,8 +65,12 @@ use tidb_query_common::{
 use tikv_alloc::trace::MemoryTraceGuard;
 use tikv_kv::{ExtraRegionOverride, SnapshotExt};
 use tikv_util::{
-    codec::bytes::encode_bytes, deadline::set_deadline_exceeded_busy_error,
-    quota_limiter::QuotaLimiter, store::find_peer, sys::SysQuota, time::Instant,
+    codec::bytes::encode_bytes,
+    deadline::set_deadline_exceeded_busy_error,
+    quota_limiter::{CpuObserveFuture, QuotaLimiter},
+    store::find_peer,
+    sys::SysQuota,
+    time::{Instant, duration_to_us},
 };
 use tipb::{AnalyzeReq, AnalyzeType, ChecksumRequest, ChecksumScanOn, DagRequest, ExecType};
 use tokio::sync::Semaphore;
@@ -64,8 +82,11 @@ use crate::{
         cache::CachedRequestHandler,
         config_manager::CopConfigManager,
         interceptors::*,
+        keyspace_cpu::report_keyspace_cpu_time,
         metrics::*,
-        remote_dispatcher::{RemoteContext, RemoteRequest, try_remote_dag_handler},
+        remote_dispatcher::{
+            RemoteContext, RemoteRequest, try_remote_dag_handler, try_remote_db9_handler,
+        },
         scan_limiter::{ScanLimiterRef, ScanRateLimiter},
         tracker::Tracker,
         *,
@@ -86,9 +107,51 @@ use crate::{
 /// execution.
 const LIGHT_TASK_THRESHOLD: Duration = Duration::from_millis(5);
 
+// Minimum interval between warning logs about additional CPU token checks.
+const ADDITIONAL_CPU_TOKEN_WARN_INTERVAL_SECS: u64 = 5;
+// Last warning log timestamp used to rate-limit warning log emission.
+static LAST_ADDITIONAL_CPU_TOKEN_WARN_TIME_SECS: AtomicU64 = AtomicU64::new(0);
+
 /// Coprocessor runs on the cop-worker is much cheaper than on the tikv-server.
 /// Modify the size to reduce RU consumption.
 const SIZE_DISCOUNT_PERCENT: usize = 50;
+
+fn db9_req_tag_from_scan_kind(scan_kind: kvproto::db9_coprocessor::Db9ScanKind) -> ReqTag {
+    if matches!(
+        scan_kind,
+        kvproto::db9_coprocessor::Db9ScanKind::Db9ScanKindIndex
+            | kvproto::db9_coprocessor::Db9ScanKind::Db9ScanKindIndexRange
+            | kvproto::db9_coprocessor::Db9ScanKind::Db9ScanKindIndexBoundedRange
+            | kvproto::db9_coprocessor::Db9ScanKind::Db9ScanKindInList
+    ) {
+        ReqTag::db9_index
+    } else {
+        ReqTag::db9_select
+    }
+}
+
+thread_local! {
+    static LOCAL_COPR_CPU_STATS: RefCell<ThreadLocalKeyspaceCpuStats> = RefCell::new(ThreadLocalKeyspaceCpuStats::new());
+}
+
+#[inline]
+fn should_log_additional_cpu_token_warn(now_secs: u64) -> bool {
+    let mut last = LAST_ADDITIONAL_CPU_TOKEN_WARN_TIME_SECS.load(Ordering::Relaxed);
+    loop {
+        if now_secs.saturating_sub(last) < ADDITIONAL_CPU_TOKEN_WARN_INTERVAL_SECS {
+            return false;
+        }
+        match LAST_ADDITIONAL_CPU_TOKEN_WARN_TIME_SECS.compare_exchange_weak(
+            last,
+            now_secs,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => return true,
+            Err(current) => last = current,
+        }
+    }
+}
 
 /// A pool to build and run Coprocessor request handlers.
 #[derive(Clone)]
@@ -250,6 +313,11 @@ impl<E: Engine> Endpoint<E> {
     pub fn set_resource_controller(&mut self, mut controller: ResourceController) {
         self.resource_publisher = Some(controller.publisher());
         self.read_limiter = controller.get_read_limiter();
+        info!(
+            "Coprocessor endpoint set resource controller, read_limiter: {}, debug: {}",
+            self.read_limiter.is_some(),
+            controller.get_debug()
+        );
         self.resource_controller = Some(controller);
     }
 
@@ -353,30 +421,7 @@ impl<E: Engine> Endpoint<E> {
                     cache_match_version,
                     lazy_remote_pattern,
                 );
-                let scan_limiter = self.resource_controller.as_ref().and_then(|controller| {
-                    if !controller.get_enabled() {
-                        return None;
-                    }
-                    let keyspace_id = req_ctx.context.keyspace_id;
-                    let region_id = req_ctx.context.region_id;
-                    let task_id = req_ctx.context.task_id;
-                    let dry_run = controller.get_dry_run();
-                    let debug = controller.get_debug();
-                    self.read_limiter
-                        .as_ref()
-                        .and_then(|read_limiter| read_limiter.get_limiter(keyspace_id))
-                        .map(|limiter| {
-                            Arc::new(ScanRateLimiter::new(
-                                limiter,
-                                req_ctx.deadline.to_std_instant(),
-                                dry_run,
-                                debug,
-                                keyspace_id,
-                                region_id,
-                                task_id,
-                            )) as ScanLimiterRef
-                        })
-                });
+                let scan_limiter = self.build_scan_limiter(&req_ctx);
                 with_tls_tracker(|tracker| {
                     tracker.req_info.request_type = RequestType::CoprocessorDag;
                     tracker.req_info.start_ts = start_ts;
@@ -432,6 +477,66 @@ impl<E: Engine> Endpoint<E> {
                     .scan_limiter(scan_limiter.clone())
                     .data_version(data_version)
                     .build::<F>()
+                });
+            }
+            REQ_TYPE_DB9_DAG => {
+                let mut db9 = kvproto::db9_coprocessor::Db9DagRequest::default();
+                if let Err(err) = db9.merge_from(&mut input) {
+                    let err = Error::Other(err.to_string());
+                    return Err(err);
+                }
+                req_tag = db9_req_tag_from_scan_kind(db9.get_scan().get_kind());
+                req_ctx = {
+                    ReqContextInner::new(
+                        context,
+                        ranges,
+                        self.max_handle_duration,
+                        peer,
+                        Some(db9.get_scan().get_desc()),
+                        start_ts.into(),
+                        // DB9 does not populate the normal DAG cache metadata, so
+                        // it must not use the generic request-cache fast path.
+                        None,
+                        None,
+                    )
+                    .into()
+                };
+                with_tls_tracker(|tracker| {
+                    tracker.req_info.request_type = RequestType::CoprocessorDag;
+                    tracker.req_info.start_ts = start_ts;
+                });
+
+                Endpoint::<E>::check_memory_locks(&self.concurrency_manager, &req_ctx)?;
+
+                let scan_limiter = self.build_scan_limiter(&req_ctx);
+                let quota_limiter = self.quota_limiter.clone();
+                let remote_ctx = self.remote_ctx.clone();
+                let region_info_accessor = self.region_info_accessor.clone();
+                let concurrency_manager = self.concurrency_manager.clone();
+                builder = Box::new(move |snap, req_ctx| {
+                    if let Some(handler) =
+                        try_remote_db9_handler(snap.get_kvengine_snap(), &db9, req_ctx, remote_ctx)
+                    {
+                        with_tls_tracker(|tracker| {
+                            tracker.req_info.is_remote = true;
+                        });
+                        return Ok(handler);
+                    }
+                    let extra_storage_accessor = ExtraSnapStoreAccessor::<E>::new(
+                        req_ctx.clone(),
+                        region_info_accessor.clone(),
+                        concurrency_manager.clone(),
+                    );
+                    db9::Db9DagHandler::new(
+                        db9,
+                        snap,
+                        req_ctx,
+                        max_resp_size,
+                        extra_storage_accessor,
+                        scan_limiter.clone(),
+                        quota_limiter.clone(),
+                    )
+                    .map(|h| h.into_boxed())
                 });
             }
             REQ_TYPE_ANALYZE => {
@@ -552,6 +657,33 @@ impl<E: Engine> Endpoint<E> {
         }
     }
 
+    fn build_scan_limiter(&self, req_ctx: &ReqContext) -> Option<ScanLimiterRef> {
+        self.resource_controller.as_ref().and_then(|controller| {
+            if !controller.get_enabled() {
+                return None;
+            }
+            let keyspace_id = req_ctx.context.keyspace_id;
+            let region_id = req_ctx.context.region_id;
+            let task_id = req_ctx.context.task_id;
+            let dry_run = controller.get_dry_run();
+            let debug = controller.get_debug();
+            self.read_limiter
+                .as_ref()
+                .and_then(|read_limiter| read_limiter.get_limiter(keyspace_id))
+                .map(|limiter| {
+                    Arc::new(ScanRateLimiter::new(
+                        limiter,
+                        req_ctx.deadline.to_std_instant(),
+                        dry_run,
+                        debug,
+                        keyspace_id,
+                        region_id,
+                        task_id,
+                    )) as ScanLimiterRef
+                })
+        })
+    }
+
     fn add_ranges_to_snap_context(ctx: &ReqContext, snap_ctx: &mut SnapContext<'_>) {
         // Need to pass start_ts and ranges to check memory locks for replica read
         for r in &ctx.ranges {
@@ -608,7 +740,14 @@ impl<E: Engine> Endpoint<E> {
         remote_ctx: Option<RemoteContext>,
         tracker_token: TrackerToken,
         resource_publisher: Option<Arc<dyn ResourcePublisher>>,
+        read_limiter: Option<ReadLimiter>,
+        keyspace_read_limiter: Option<KeyspaceReadLimiter>,
+        resource_dry_run: bool,
+        resource_debug: bool,
     ) -> Result<MemoryTraceGuard<coppb::Response>> {
+        with_tls_tracker(|tracker1| {
+            record_network_in_bytes(tracker1.metrics.grpc_req_size);
+        });
         // When this function is being executed, it may be queued for a long time, so
         // that deadline may exceed.
         tracker.on_scheduled();
@@ -660,18 +799,398 @@ impl<E: Engine> Endpoint<E> {
             request_type = tracker.req_info.request_type;
             is_remote = tracker.req_info.is_remote;
         });
+        let priority = tracker.req_ctx.context.get_priority();
+        let low_priority_dag_throttle_enabled = read_limiter
+            .as_ref()
+            .map(|limiter| limiter.is_low_priority_dag_cpu_throttle_enabled())
+            .unwrap_or(false);
+        let is_low_priority_dag = !is_remote
+            && matches!(request_type, RequestType::CoprocessorDag)
+            && matches!(priority, kvrpcpb::CommandPri::Low)
+            && low_priority_dag_throttle_enabled;
+        let deadline_remaining = tracker.req_ctx.deadline.check().unwrap_or_default();
+        let mut low_priority_keyspace_wait_duration = Duration::ZERO;
+        if resource_debug {
+            info!(
+                "Handling unary cop request";
+                "keyspace_id" => tracker.req_ctx.context.keyspace_id,
+                "region_id" => tracker.req_ctx.context.region_id,
+                "peer" => ?tracker.req_ctx.context.peer,
+                "priority" => ?priority,
+                "request_type" => ?request_type,
+                "is_remote" => is_remote,
+                "is_low_priority_dag" => is_low_priority_dag,
+                "deadline_remaining" => ?deadline_remaining,
+            );
+        }
+        if let Some(keyspace_read_limiter) = &keyspace_read_limiter
+            && is_low_priority_dag
+        {
+            let wait_time = if resource_dry_run {
+                keyspace_read_limiter.take_wait_time()
+            } else {
+                keyspace_read_limiter
+                    .wait_with_deadline(tracker.req_ctx.deadline.to_std_instant())
+                    .await?
+            };
+            REQUEST_WAIT_HISTOGRAM_VEC
+                .with_label_values(&["read"])
+                .observe(wait_time.as_secs_f64());
+            low_priority_keyspace_wait_duration = wait_time;
+            CPU_THROTTLE_LOW_PRIORITY_DAG_KEYSPACE_WAIT_DURATION_HISTOGRAM
+                .observe(wait_time.as_secs_f64());
+            if resource_debug && !wait_time.is_zero() {
+                let keyspace_id = tracker.req_ctx.context.keyspace_id;
+                let region_id = tracker.req_ctx.context.region_id;
+                let task_id = tracker.req_ctx.context.task_id;
+                info!(
+                    "resource control keyspace {}, region {}, task {}, mock {} sleep {:?} for DAG request",
+                    keyspace_id, region_id, task_id, resource_dry_run, wait_time
+                );
+            }
+        }
+
+        // Step 1: Try to allocate CPU tokens with wait-retry logic
+        let mut cpu_token_handle: Option<Arc<CpuTokenHandle>> = None;
+        let mut estimated_cpu_us_opt: Option<u64> = None;
+        const CPU_TOKEN_RETRY_INTERVAL: Duration = Duration::from_millis(10);
+        const CPU_TOKEN_MAX_RETRY_INTERVAL: Duration = Duration::from_millis(100);
+        if resource_debug {
+            info!(
+                "[CPU throttle] Token allocation check: read_limiter={}, is_remote={}, request_type={:?}",
+                read_limiter.is_some(),
+                is_remote,
+                request_type
+            );
+        }
+        if let Some(ref limiter) = read_limiter
+            && !is_remote
+            && matches!(request_type, RequestType::CoprocessorDag)
+            && limiter.is_cpu_throttle_enabled()
+        {
+            let keyspace_id = tracker.req_ctx.context.keyspace_id;
+            limiter.register_keyspace_for_service_limit(keyspace_id);
+            let estimated_cpu_us = if is_low_priority_dag {
+                limiter.get_estimated_cpu_per_low_priority_dag_request_us(keyspace_id)
+            } else {
+                limiter.get_estimated_cpu_per_request_us(keyspace_id)
+            };
+            let request_deadline = tracker.req_ctx.deadline.to_std_instant();
+            let keyspace_id_str = keyspace_id.to_string();
+
+            // Track wait time and retry count
+            let allocation_start = std::time::Instant::now();
+            let mut retry_count = 0u64;
+            // Back off retries, but never sleep longer than the manager's
+            // refill cadence or the request deadline.
+            let max_retry_interval = limiter
+                .cpu_throttle_refill_interval()
+                .unwrap_or(CPU_TOKEN_MAX_RETRY_INTERVAL)
+                .min(CPU_TOKEN_MAX_RETRY_INTERVAL);
+            let mut retry_interval = CPU_TOKEN_RETRY_INTERVAL.min(max_retry_interval);
+
+            loop {
+                let allocation_result = if is_low_priority_dag {
+                    limiter.try_allocate_low_priority_dag_cpu(
+                        keyspace_id,
+                        estimated_cpu_us,
+                        request_deadline,
+                    )
+                } else {
+                    limiter.try_allocate_cpu(keyspace_id, estimated_cpu_us, request_deadline)
+                };
+                match allocation_result {
+                    Ok(handle) => {
+                        cpu_token_handle = Some(Arc::new(handle));
+                        estimated_cpu_us_opt = Some(estimated_cpu_us);
+
+                        // Record successful allocation metrics
+                        let wait_duration = allocation_start.elapsed();
+                        CPU_TOKEN_WAIT_DURATION_HISTOGRAM
+                            .with_label_values(&[&keyspace_id_str, "success"])
+                            .observe(wait_duration.as_secs_f64());
+                        if is_low_priority_dag {
+                            let total_wait_duration =
+                                low_priority_keyspace_wait_duration + wait_duration;
+                            CPU_THROTTLE_LOW_PRIORITY_DAG_CPU_TOKEN_WAIT_DURATION_HISTOGRAM
+                                .with_label_values(&["success"])
+                                .observe(wait_duration.as_secs_f64());
+                            CPU_THROTTLE_LOW_PRIORITY_DAG_WAIT_DURATION_HISTOGRAM
+                                .with_label_values(&["success"])
+                                .observe(total_wait_duration.as_secs_f64());
+                        }
+
+                        if retry_count > 0 {
+                            CPU_TOKEN_RETRY_COUNT
+                                .with_label_values(&[&keyspace_id_str])
+                                .inc_by(retry_count);
+                        }
+
+                        if resource_debug {
+                            info!(
+                                "[CPU throttle] Token allocated for keyspace {}, estimated_cpu_us: {}, wait_duration: {:?}, retries: {}",
+                                keyspace_id, estimated_cpu_us, wait_duration, retry_count
+                            );
+                        }
+                        break;
+                    }
+                    Err(err) => {
+                        // In dry_run mode, just log and proceed without blocking
+                        if resource_dry_run {
+                            if resource_debug {
+                                info!(
+                                    "[CPU throttle] (dry_run): {:?} for keyspace {}",
+                                    err, keyspace_id
+                                );
+                            }
+                            break;
+                        }
+
+                        // Check if we have time to retry
+                        let now = std::time::Instant::now();
+                        if now >= request_deadline {
+                            // Deadline exceeded, record timeout metrics
+                            let wait_duration = allocation_start.elapsed();
+                            let timeout_duration =
+                                request_deadline.saturating_duration_since(allocation_start);
+                            CPU_TOKEN_WAIT_DURATION_HISTOGRAM
+                                .with_label_values(&[&keyspace_id_str, "timeout"])
+                                .observe(wait_duration.as_secs_f64());
+                            if is_low_priority_dag {
+                                let total_wait_duration =
+                                    low_priority_keyspace_wait_duration + wait_duration;
+                                CPU_THROTTLE_LOW_PRIORITY_DAG_CPU_TOKEN_WAIT_DURATION_HISTOGRAM
+                                    .with_label_values(&["timeout"])
+                                    .observe(wait_duration.as_secs_f64());
+                                CPU_THROTTLE_LOW_PRIORITY_DAG_WAIT_DURATION_HISTOGRAM
+                                    .with_label_values(&["timeout"])
+                                    .observe(total_wait_duration.as_secs_f64());
+                            }
+
+                            if retry_count > 0 {
+                                CPU_TOKEN_RETRY_COUNT
+                                    .with_label_values(&[&keyspace_id_str])
+                                    .inc_by(retry_count);
+                            }
+                            if resource_debug {
+                                info!(
+                                    "[CPU throttle] Request deadline exceeded";
+                                    "keyspace_id" => keyspace_id,
+                                    "region_id" => tracker.req_ctx.context.region_id,
+                                    "timeout_duration" => ?timeout_duration,
+                                    "wait_duration" => ?wait_duration,
+                                    "retry_count" => retry_count,
+                                    "estimated_cpu_us" => estimated_cpu_us,
+                                    "error" => ?err,
+                                );
+                            }
+
+                            // Return error
+                            let err_msg = match err {
+                                ThrottleError::GlobalCpuExhausted => {
+                                    "[CPU throttle] Global CPU quota exhausted (timeout waiting for tokens)".to_string()
+                                }
+                                ThrottleError::LowPriorityDagGlobalCpuExhausted => {
+                                    "[CPU throttle] Low priority DAG global CPU quota exhausted (timeout waiting for tokens)".to_string()
+                                }
+                                ThrottleError::KeyspaceCpuExhausted => {
+                                    format!("[CPU throttle] Keyspace {} CPU quota exhausted (timeout waiting for tokens)", keyspace_id)
+                                }
+                                ThrottleError::KeyspaceFairShareExceeded => {
+                                    format!("[CPU throttle] Keyspace {} exceeded fair share allocation (timeout waiting for tokens)", keyspace_id)
+                                }
+                                ThrottleError::KeyspaceCpuExhaustedNoBurst => {
+                                    format!("[CPU throttle] Keyspace {} CPU quota exhausted and burst not allowed (timeout waiting for tokens)", keyspace_id)
+                                }
+                                ThrottleError::RequestTimeout => {
+                                    format!("[CPU throttle] Keyspace {} request timeout during CPU token allocation", keyspace_id)
+                                }
+                            };
+                            return Err(Error::CpuThrottled(err_msg));
+                        }
+
+                        // Wait before retry, but don't exceed deadline
+                        let wait_duration =
+                            retry_interval.min(request_deadline.saturating_duration_since(now));
+                        if resource_debug {
+                            info!(
+                                "[CPU throttle] Token allocation failed for keyspace {}, waiting {:?} before retry: {:?}",
+                                keyspace_id, wait_duration, err
+                            );
+                        }
+                        retry_count += 1;
+                        tikv_util::retry::sleep_async(wait_duration).await;
+                        retry_interval = retry_interval
+                            .checked_mul(2)
+                            .unwrap_or(max_retry_interval)
+                            .min(max_retry_interval);
+                    }
+                }
+            }
+        }
 
         tracker.on_begin_all_items();
 
+        // Step 2: Execute request with CPU token checking and CpuObserveFuture
+        // Extract necessary values before passing tracker to track()
         let deadline = tracker.req_ctx.deadline;
+        let keyspace_id = tracker.req_ctx.context.keyspace_id;
+        let region_id = tracker.req_ctx.context.region_id;
+
         let handle_request_future = check_deadline(handler.handle_request(), deadline);
         let handle_request_future = track(handle_request_future, &mut tracker);
 
-        let deadline_res = if let Some(semaphore) = &semaphore {
-            limit_concurrency(handle_request_future, semaphore, LIGHT_TASK_THRESHOLD).await
-        } else {
-            handle_request_future.await
-        };
+        // Execute with periodic CPU token checking if enabled, otherwise use simple
+        // CpuObserveFuture Determine if runtime token management should be used
+        let runtime_token_config = cpu_token_handle
+            .as_ref()
+            .and_then(|h| h.get_runtime_config().map(|cfg| (h.clone(), cfg)));
+
+        let (cpu_time, deadline_res) =
+            if let Some((handle, (check_interval, threshold, per_allocation_us))) =
+                runtime_token_config
+            {
+                // Runtime token checking ENABLED
+                if resource_debug {
+                    info!(
+                        "[CPU throttle] Token runtime management enabled for keyspace {}",
+                        keyspace_id;
+                        "check_interval_us" => check_interval.as_micros(),
+                        "threshold" => threshold,
+                        "per_allocation_us" => per_allocation_us,
+                    );
+                }
+
+                let check_future = CpuTokenCheckFuture::new(
+                    handle_request_future,
+                    handle.clone(),
+                    check_interval,
+                    threshold,
+                    per_allocation_us,
+                );
+
+                // Execute with or without semaphore
+                let (cpu_time, check_result) = if let Some(semaphore) = &semaphore {
+                    CpuObserveFuture::new(limit_concurrency(
+                        check_future,
+                        semaphore,
+                        LIGHT_TASK_THRESHOLD,
+                    ))
+                    .await
+                } else {
+                    CpuObserveFuture::new(check_future).await
+                };
+
+                // Handle the result from CpuTokenCheckFuture
+                match check_result {
+                    Ok(inner_result) => (cpu_time, inner_result),
+                    Err(CpuTokenError::Timeout) => {
+                        tikv_util::warn!(
+                            "[CPU throttle] Request timeout waiting for CPU tokens";
+                            "keyspace_id" => keyspace_id,
+                            "region_id" => region_id,
+                            "allocated_us" => handle.allocated(),
+                        );
+                        return Err(Error::CpuThrottled(
+                            "[CPU throttle] Request timeout waiting for CPU tokens".to_string(),
+                        ));
+                    }
+                }
+            } else {
+                // No runtime token checking - use existing path
+                if let Some(semaphore) = &semaphore {
+                    CpuObserveFuture::new(limit_concurrency(
+                        handle_request_future,
+                        semaphore,
+                        LIGHT_TASK_THRESHOLD,
+                    ))
+                    .await
+                } else {
+                    CpuObserveFuture::new(handle_request_future).await
+                }
+            };
+
+        // Step 3: Record actual CPU usage using the accurate thread-level measurement
+        if let Some(ref handle) = cpu_token_handle {
+            let cpu_elapsed_us = cpu_time.as_micros() as u64;
+            handle.record_actual_usage(cpu_elapsed_us);
+            let keyspace_id_str = keyspace_id.to_string();
+            CPU_THROTTLE_REQUEST_CPU_TIME_HISTOGRAM
+                .with_label_values(&[&keyspace_id_str])
+                .observe(cpu_elapsed_us as f64 / 1_000_000.0);
+            if is_low_priority_dag {
+                CPU_THROTTLE_LOW_PRIORITY_DAG_REQUEST_CPU_TIME_HISTOGRAM
+                    .observe(cpu_elapsed_us as f64 / 1_000_000.0);
+            }
+            if let Some(estimated_cpu_us) = estimated_cpu_us_opt {
+                if estimated_cpu_us > 0 {
+                    let ratio = cpu_elapsed_us as f64 / estimated_cpu_us as f64;
+                    CPU_THROTTLE_REQUEST_ACTUAL_TO_ESTIMATED_RATIO_HISTOGRAM
+                        .with_label_values(&[&keyspace_id_str])
+                        .observe(ratio);
+                    if is_low_priority_dag {
+                        CPU_THROTTLE_LOW_PRIORITY_DAG_REQUEST_ACTUAL_TO_ESTIMATED_RATIO_HISTOGRAM
+                            .observe(ratio);
+                    }
+                }
+            }
+
+            // Final check: allocate more if needed (non-blocking)
+            if cpu_elapsed_us > handle.allocated() {
+                let additional_us = cpu_elapsed_us - handle.allocated();
+                if !handle.allocate_more(additional_us) {
+                    let now_secs = Instant::now_coarse().second().max(0) as u64;
+                    if should_log_additional_cpu_token_warn(now_secs) {
+                        tikv_util::warn!(
+                            "[CPU throttle] Failed to allocate additional CPU tokens after execution";
+                            "keyspace_id" => tracker.req_ctx.context.keyspace_id,
+                            "allocated_us" => handle.allocated(),
+                            "actual_us" => cpu_elapsed_us,
+                            "additional_needed_us" => additional_us,
+                        );
+                    }
+                }
+            }
+        }
+
+        // Publish keyspace CPU metric before dropping the handle
+        if let Some(handle) = &cpu_token_handle {
+            let actual_cpu_us = handle.actual_used();
+            let cpu_time_secs = actual_cpu_us as f64 / 1_000_000.0;
+
+            if let Some(resource_publisher) = &resource_publisher
+                && !is_remote
+                && matches!(request_type, RequestType::CoprocessorDag)
+                && actual_cpu_us > 0
+            {
+                if resource_debug {
+                    info!(
+                        "[CPU throttle] Publishing keyspace CPU metric";
+                        "keyspace_id" => tracker.req_ctx.context.keyspace_id,
+                        "region_id" => tracker.req_ctx.context.region_id,
+                        "peer" => ?tracker.req_ctx.context.peer,
+                        "request_type" => ?request_type,
+                        "is_remote" => is_remote,
+                        "actual_cpu_us" => actual_cpu_us,
+                        "cpu_time_secs" => cpu_time_secs,
+                    );
+                }
+                resource_publisher.publish(ResourceEvent::CollectMetric(Metric {
+                    resource: Resource::Cpu {
+                        cpu_type: resource_control::CpuType::UnifiedReadPool,
+                        cpu_time: cpu_time_secs,
+                    },
+                    scope: Scope::Keyspace {
+                        keyspace_id: tracker.req_ctx.context.keyspace_id,
+                    },
+                    severity: Severity::Normal,
+                }));
+            }
+        }
+
+        // Keep the handle alive so it gets dropped and tokens are returned
+        drop(cpu_token_handle);
+
         let result = deadline_res.map_err(Error::from).and_then(|res| res);
 
         // There might be errors when handling requests. In this case, we still need its
@@ -682,8 +1201,15 @@ impl<E: Engine> Endpoint<E> {
         let mut storage_stats = Statistics::default();
         handler.collect_scan_statistics(&mut storage_stats);
         let total_size = storage_stats.total_size;
-        let processed_time = Duration::from_nanos(exec_summary.time_processed_ns as u64);
         tracker.collect_storage_statistics(storage_stats);
+        let (exec_details, exec_details_v2) = tracker.get_exec_details();
+        tracker.on_finish_all_items();
+        record_logical_read_bytes(exec_details_v2.get_scan_detail_v2().processed_versions_size);
+        // Using "process_wall_time_ns"(in exec_details) here is better than
+        // "time_processed_ns" (in ExecSummary) as the latter may also include
+        // task suspending duration.
+        let processed_time =
+            Duration::from_nanos(exec_details_v2.get_time_detail_v2().process_wall_time_ns);
         if let Some(lazy_remote_pattern) = tracker.req_ctx.lazy_remote_pattern.clone() {
             if let Some(remote_ctx) = remote_ctx {
                 remote_ctx.report_lazy_remote_pattern(
@@ -693,12 +1219,15 @@ impl<E: Engine> Endpoint<E> {
                 );
             }
         }
-        let (exec_details, exec_details_v2) = tracker.get_exec_details();
-        tracker.on_finish_all_items();
+        LOCAL_COPR_CPU_STATS.with_borrow_mut(|local_stats| {
+            local_stats.record_cpu_time(tracker.req_ctx.context.keyspace_id, processed_time);
+        });
 
         let mut resp = match result {
             Ok(resp) => {
-                COPR_RESP_SIZE.inc_by(resp.data.len() as u64);
+                let resp_size = resp.data.len() as u64;
+                COPR_RESP_SIZE.inc_by(resp_size);
+                record_network_out_bytes(resp_size);
                 resp
             }
             Err(e) => make_error_response(e).into(),
@@ -740,6 +1269,7 @@ impl<E: Engine> Endpoint<E> {
     ) -> impl Future<Output = Result<MemoryTraceGuard<coppb::Response>>> {
         let req_ctx = r.req_ctx;
         let priority = req_ctx.context.get_priority();
+        let keyspace_id = req_ctx.context.keyspace_id;
         let task_id = req_ctx.build_task_id();
         let key_ranges = req_ctx
             .ranges
@@ -753,15 +1283,29 @@ impl<E: Engine> Endpoint<E> {
         let tracker = Box::new(Tracker::new(req_ctx, r.req_tag, self.slow_log_threshold));
 
         let remote_ctx = self.remote_ctx.clone();
-        let resource_enabled = self
+        let (resource_enabled, resource_dry_run, resource_debug) = self
             .resource_controller
             .as_ref()
-            .map(|controller| controller.get_enabled())
+            .map(|controller| {
+                (
+                    controller.get_enabled(),
+                    controller.get_dry_run(),
+                    controller.get_debug(),
+                )
+            })
             .unwrap_or_default();
-        let resource_publisher = if resource_enabled {
-            self.resource_publisher.clone()
+        let (resource_publisher, read_limiter, keyspace_read_limiter) = if resource_enabled {
+            let read_limiter = self.read_limiter.clone();
+            let keyspace_read_limiter = read_limiter
+                .as_ref()
+                .and_then(|read_limiter| read_limiter.get_limiter(keyspace_id));
+            (
+                self.resource_publisher.clone(),
+                read_limiter,
+                keyspace_read_limiter,
+            )
         } else {
-            None
+            (None, None, None)
         };
         let tracker_token = get_tls_tracker_token();
         let res = self
@@ -774,6 +1318,10 @@ impl<E: Engine> Endpoint<E> {
                     remote_ctx,
                     tracker_token,
                     resource_publisher,
+                    read_limiter,
+                    keyspace_read_limiter,
+                    resource_dry_run,
+                    resource_debug,
                 )
                 .in_resource_metering_tag(resource_tag),
                 priority,
@@ -849,6 +1397,9 @@ impl<E: Engine> Endpoint<E> {
         )));
         let result_of_batch = self.process_batch_tasks(&mut req, &peer);
         set_tls_tracker_token(tracker);
+        with_tls_tracker(|tracker| {
+            tracker.metrics.grpc_req_size = req.compute_size() as u64;
+        });
         let result_of_future = self
             .parse_request_and_check_memory_locks(
                 req,
@@ -895,6 +1446,7 @@ impl<E: Engine> Endpoint<E> {
         peer: &Option<String>,
     ) -> impl Future<Output = Vec<coppb::StoreBatchTaskResponse>> {
         let mut batch_futs = Vec::with_capacity(req.tasks.len());
+        let previous_tracker = get_tls_tracker_token();
         let batch_reqs: Vec<(coppb::Request, u64)> = req
             .take_tasks()
             .iter_mut()
@@ -917,18 +1469,20 @@ impl<E: Engine> Endpoint<E> {
                 RequestType::Unknown,
                 cur_req.start_ts,
             );
-            let mut response = coppb::StoreBatchTaskResponse::new();
-            response.set_task_id(task_id);
-            match self.parse_request_and_check_memory_locks(
+            let cur_tracker = GLOBAL_TRACKERS.insert(::tracker::Tracker::new(request_info));
+            set_tls_tracker_token(cur_tracker);
+            let parse_result = self.parse_request_and_check_memory_locks(
                 cur_req,
                 peer.clone(),
                 false,
                 self.max_resp_size.load(Ordering::Relaxed),
-            ) {
+            );
+            let mut response = coppb::StoreBatchTaskResponse::new();
+            response.set_task_id(task_id);
+            match parse_result {
                 Ok(r) => {
-                    let cur_tracker = GLOBAL_TRACKERS.insert(::tracker::Tracker::new(request_info));
-                    set_tls_tracker_token(cur_tracker);
                     let fut = self.handle_unary_request(r);
+                    set_tls_tracker_token(previous_tracker);
                     let fut = async move {
                         let res = fut.await;
                         match res {
@@ -959,10 +1513,14 @@ impl<E: Engine> Endpoint<E> {
 
                     batch_futs.push(future::Either::Left(fut));
                 }
-                Err(e) => batch_futs.push(future::Either::Right(async move {
-                    make_error_batch_response(&mut response, e);
-                    response
-                })),
+                Err(e) => {
+                    set_tls_tracker_token(previous_tracker);
+                    GLOBAL_TRACKERS.remove(cur_tracker);
+                    batch_futs.push(future::Either::Right(async move {
+                        make_error_batch_response(&mut response, e);
+                        response
+                    }));
+                }
             }
         }
         stream::FuturesOrdered::from_iter(batch_futs).collect()
@@ -1004,6 +1562,7 @@ impl<E: Engine> Endpoint<E> {
 
             let mut handler = handler_builder(snapshot, &tracker.req_ctx)?;
 
+            tracker.on_slow_down();
             tracker.on_begin_all_items();
 
             loop {
@@ -1021,6 +1580,10 @@ impl<E: Engine> Endpoint<E> {
 
                 let (exec_details, exec_details_v2) = tracker.get_item_exec_details();
 
+                LOCAL_COPR_CPU_STATS.with_borrow_mut(|local_stats| {
+                    local_stats.record_cpu_time(tracker.req_ctx.context.keyspace_id, Duration::from_nanos(exec_details_v2.get_time_detail_v2().process_wall_time_ns));
+                });
+
                 match result {
                     Err(e) => {
                         let mut resp = make_error_response(e);
@@ -1033,7 +1596,10 @@ impl<E: Engine> Endpoint<E> {
                     },
                     Ok((None, _)) => break,
                     Ok((Some(mut resp), finished)) => {
-                        COPR_RESP_SIZE.inc_by(resp.data.len() as u64);
+                        let resp_size = resp.data.len() as u64;
+                        COPR_RESP_SIZE.inc_by(resp_size);
+                        record_network_out_bytes(resp_size);
+                        record_logical_read_bytes(exec_details_v2.get_scan_detail_v2().processed_versions_size);
                         resp.set_exec_details(exec_details);
                         resp.set_exec_details_v2(exec_details_v2);
                         let resp_bytes = resp.get_data().len() as u64;
@@ -1105,9 +1671,9 @@ impl<E: Engine> Endpoint<E> {
             .parse_request_and_check_memory_locks(req, peer, true, u64::MAX)
             .and_then(|r| self.handle_stream_request(r)); // Result<Stream<Resp, Error>, Error>
 
-        futures::stream::once(futures::future::ready(result_of_stream)) // Stream<Stream<Resp, Error>, Error>
-            .try_flatten() // Stream<Resp, Error>
-            .or_else(|e| futures::future::ok(make_error_response(e))) // Stream<Resp, ()>
+        futures::stream::once(futures::future::ready(result_of_stream))
+            .try_flatten()
+            .or_else(|e| futures::future::ok(make_error_response(e)))
             .map(|item: std::result::Result<_, ()>| item.unwrap())
     }
 
@@ -1317,6 +1883,46 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
             )
             .data_version(data_version)
             .build::<F>()?
+        }
+        REQ_TYPE_DB9_DAG => {
+            let db9 = {
+                let mut input = CodedInputStream::from_bytes(&data);
+                input.set_recursion_limit(1000);
+                let mut db9 = kvproto::db9_coprocessor::Db9DagRequest::default();
+                if let Err(err) = db9.merge_from(&mut input) {
+                    let err = Error::Other(err.to_string());
+                    return Err(err);
+                }
+                db9
+            };
+            let mut req_ctx_inner = ReqContextInner::new(
+                context,
+                ranges,
+                max_handle_duration,
+                peer,
+                Some(db9.get_scan().get_desc()),
+                start_ts.into(),
+                // DB9 does not populate the normal DAG cache metadata, so
+                // it must not use the generic request-cache fast path.
+                None,
+                None,
+            );
+            req_ctx_inner.bypass_locks = TsSet::All;
+
+            req_ctx = req_ctx_inner.into();
+            with_tls_tracker(|tracker| {
+                tracker.req_info.request_type = RequestType::CoprocessorDag;
+                tracker.req_info.start_ts = start_ts;
+            });
+            Box::new(db9::Db9DagHandler::new(
+                db9,
+                snap,
+                &req_ctx,
+                max_resp_size,
+                tidb_query_common::storage::StubAccessor::none(),
+                None,
+                quota_limiter.clone(),
+            )?)
         }
         REQ_TYPE_ANALYZE => {
             let analyze = {
@@ -1552,6 +2158,15 @@ macro_rules! make_error_response_common {
                 err.set_message(e.to_string());
                 $resp.set_region_error(err);
             }
+            Error::CpuThrottled(_) => {
+                $tag = "cpu_throttled";
+                let mut server_is_busy_err = errorpb::ServerIsBusy::default();
+                server_is_busy_err.set_reason($e.to_string());
+                let mut errorpb = errorpb::Error::default();
+                errorpb.set_message($e.to_string());
+                errorpb.set_server_is_busy(server_is_busy_err);
+                $resp.set_region_error(errorpb);
+            }
             Error::Other(_) => {
                 $tag = "other";
                 warn!("unexpected other error encountered processing coprocessor task";
@@ -1624,6 +2239,15 @@ fn make_error_delegate_response(e: Error) -> coppb::DelegateResponse {
         Error::RemoteServiceUnavailable(_) => {
             tag = "remote_service_unavailable";
             resp.set_other_error(e.to_string());
+        }
+        Error::CpuThrottled(_) => {
+            tag = "cpu_throttled";
+            let mut server_is_busy_err = errorpb::ServerIsBusy::default();
+            server_is_busy_err.set_reason(e.to_string());
+            let mut errorpb = errorpb::Error::default();
+            errorpb.set_message(e.to_string());
+            errorpb.set_server_is_busy(server_is_busy_err);
+            resp.set_region_error(errorpb);
         }
         Error::Other(_) => {
             tag = "other";
@@ -1795,6 +2419,63 @@ impl<E: Engine> RegionStorageAccessor for ExtraSnapStoreAccessor<E> {
     }
 }
 
+struct KeyspaceCpuCounter {
+    cpu_us: u64,
+    last_updated_at: Instant,
+}
+
+struct ThreadLocalKeyspaceCpuStats {
+    last_flush_time: Instant,
+    cpu_metrics: HashMap<u32, KeyspaceCpuCounter>,
+}
+
+impl ThreadLocalKeyspaceCpuStats {
+    fn new() -> Self {
+        Self {
+            last_flush_time: Instant::now_coarse(),
+            cpu_metrics: HashMap::new(),
+        }
+    }
+
+    const EVICT_LOCAL_METRICS_IDLE_DUR: Duration = Duration::from_secs(600);
+    const FLUSH_METRICS_DUR: Duration = Duration::from_secs(1);
+    fn record_cpu_time(&mut self, keyspace_id: u32, dur: Duration) {
+        let now = Instant::now_coarse();
+        let cpu_us = duration_to_us(dur);
+        if let Some(entry) = self.cpu_metrics.get_mut(&keyspace_id) {
+            entry.cpu_us += cpu_us;
+            entry.last_updated_at = now;
+        } else {
+            self.cpu_metrics.insert(
+                keyspace_id,
+                KeyspaceCpuCounter {
+                    cpu_us,
+                    last_updated_at: now,
+                },
+            );
+        }
+        self.maybe_flush_metrics(now);
+    }
+
+    #[inline]
+    fn maybe_flush_metrics(&mut self, now: Instant) {
+        if now.saturating_duration_since(self.last_flush_time) >= Self::FLUSH_METRICS_DUR {
+            let mut usages = Vec::with_capacity(self.cpu_metrics.len());
+            self.cpu_metrics.retain(|keyspace_id, metric| {
+                if metric.cpu_us > 0 {
+                    usages.push((*keyspace_id, metric.cpu_us));
+                    metric.cpu_us = 0;
+                }
+                now.saturating_duration_since(metric.last_updated_at)
+                    <= Self::EVICT_LOCAL_METRICS_IDLE_DUR
+            });
+            report_keyspace_cpu_time(usages);
+            self.cpu_metrics.shrink_to_fit();
+            self.last_flush_time = now;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::{
@@ -1803,12 +2484,24 @@ mod tests {
         thread, vec,
     };
 
+    use ::tracker::{
+        GLOBAL_TRACKERS, RequestInfo, RequestType, clear_tls_tracker_token, set_tls_tracker_token,
+    };
+    use cloud_server::mock_kv_engine::TestKvEngine;
     use futures::executor::{block_on, block_on_stream};
-    use kvproto::kvrpcpb::{IsolationLevel, LockInfo};
+    use kvproto::{
+        db9_coprocessor::{
+            Db9BinaryExpr, Db9BinaryOp, Db9ColumnInfo, Db9ColumnRefExpr, Db9ConstantExpr,
+            Db9DagRequest, Db9Expr, Db9FuncCallExpr, Db9IndexInfo, Db9NamedExpr, Db9ScanKind,
+            Db9SelectResponse, Db9Type, Db9TypeKind, Db9Value,
+        },
+        kvrpcpb::{IsolationLevel, LockInfo},
+    };
     use more_asserts::{assert_ge, assert_lt};
     use protobuf::Message;
     use raft::StateRole;
     use raftstore::RegionInfo;
+    use resource_control::CpuThrottleManager;
     use tikv_kv::{MockEngine, MockEngineBuilder, destroy_tls_engine, set_tls_engine};
     use tipb::{Executor, Expr};
     use txn_types::{Key, LockType};
@@ -1818,8 +2511,179 @@ mod tests {
         config::CoprReadPoolConfig,
         coprocessor::readpool_impl::build_read_pool_for_test,
         read_pool::ReadPool,
-        storage::{Store, TestEngineBuilder, kv::RocksEngine},
+        storage::{
+            Store, TestEngineBuilder,
+            kv::RocksEngine,
+            txn::tests::{must_commit, must_prewrite_put},
+        },
     };
+
+    fn build_endpoint_with_cpu_throttle(
+        cpu_throttle_config: resource_control::CpuThrottleConfig,
+        global_cpu_us: u64,
+        keyspace_cpu_us: std::collections::HashMap<u32, u64>,
+        read_pool_config: CoprReadPoolConfig,
+    ) -> (Endpoint<RocksEngine>, RocksEngine) {
+        let engine = TestEngineBuilder::new().build().unwrap();
+        let read_pool = ReadPool::from(build_read_pool_for_test(&read_pool_config, engine.clone()));
+        let cm = ConcurrencyManager::new(1.into());
+        let mut copr = Endpoint::<RocksEngine>::new(
+            &Config::default(),
+            read_pool.handle(),
+            cm,
+            None,
+            ResourceTagFactory::new_for_test(),
+            Arc::new(QuotaLimiter::default()),
+            None,
+            Arc::new(SecurityManager::default()),
+        );
+
+        let mut resource_control_config = resource_control::Config::default();
+        resource_control_config.enabled = true;
+
+        let mut controller = ResourceController::new(resource_control_config.clone());
+        let read_limiter = ReadLimiter::new(resource_control_config);
+        let manager = Arc::new(CpuThrottleManager::new(
+            cpu_throttle_config,
+            global_cpu_us,
+            keyspace_cpu_us,
+        ));
+        read_limiter.set_cpu_throttle_manager(manager);
+        controller.set_read_limiter(read_limiter);
+        copr.set_resource_controller(controller);
+        (copr, engine)
+    }
+
+    fn make_req_ctx_with_priority(
+        keyspace_id: u32,
+        priority: kvrpcpb::CommandPri,
+        deadline: Duration,
+    ) -> ReqContext {
+        let mut context = kvrpcpb::Context::default();
+        context.set_keyspace_id(keyspace_id);
+        context.set_priority(priority);
+        ReqContext::new(
+            context,
+            Vec::new(),
+            deadline,
+            None,
+            None,
+            txn_types::TimeStamp::max(),
+            None,
+            None,
+        )
+    }
+
+    fn make_batch_dag_request(
+        keyspace_id: u32,
+        priority: kvrpcpb::CommandPri,
+        max_execution_duration_ms: u64,
+    ) -> coppb::Request {
+        let mut req = coppb::Request::default();
+        req.mut_context().set_isolation_level(IsolationLevel::Si);
+        req.mut_context().set_keyspace_id(keyspace_id);
+        req.mut_context().set_priority(priority);
+        req.mut_context()
+            .set_max_execution_duration_ms(max_execution_duration_ms);
+        req.set_start_ts(100);
+        req.set_tp(REQ_TYPE_DAG);
+
+        let mut main_range = coppb::KeyRange::default();
+        main_range.set_start(b"a".to_vec());
+        main_range.set_end(b"m".to_vec());
+        req.mut_ranges().push(main_range);
+
+        let mut dag = DagRequest::default();
+        dag.mut_executors().push(Executor::default());
+        req.set_data(dag.write_to_bytes().unwrap());
+
+        let mut batch_task = coppb::StoreBatchTask::new();
+        batch_task.set_task_id(42);
+        let mut batch_range = coppb::KeyRange::default();
+        batch_range.set_start(b"m".to_vec());
+        batch_range.set_end(b"z".to_vec());
+        batch_task.mut_ranges().push(batch_range);
+        req.mut_tasks().push(batch_task);
+
+        req
+    }
+
+    fn run_tracked_unary_request(
+        copr: Endpoint<RocksEngine>,
+        engine: RocksEngine,
+        req_ctx: ReqContext,
+        handler_builder: RequestHandlerBuilder<<RocksEngine as Engine>::Snap>,
+    ) -> Result<MemoryTraceGuard<coppb::Response>> {
+        let keyspace_read_limiter = copr
+            .read_limiter
+            .as_ref()
+            .and_then(|read_limiter| read_limiter.get_limiter(req_ctx.context.keyspace_id));
+        run_tracked_unary_request_with_limiters(
+            copr,
+            engine,
+            req_ctx,
+            handler_builder,
+            None,
+            keyspace_read_limiter,
+        )
+    }
+
+    fn run_tracked_unary_request_with_limiters(
+        copr: Endpoint<RocksEngine>,
+        engine: RocksEngine,
+        req_ctx: ReqContext,
+        handler_builder: RequestHandlerBuilder<<RocksEngine as Engine>::Snap>,
+        read_limiter_override: Option<ReadLimiter>,
+        keyspace_read_limiter: Option<KeyspaceReadLimiter>,
+    ) -> Result<MemoryTraceGuard<coppb::Response>> {
+        let tracker_token = GLOBAL_TRACKERS.insert(::tracker::Tracker::new(RequestInfo::new(
+            &req_ctx.context,
+            RequestType::CoprocessorDag,
+            0,
+        )));
+        set_tls_tracker_token(tracker_token);
+        let tracker = Box::new(Tracker::new(req_ctx, ReqTag::test, copr.slow_log_threshold));
+        set_tls_engine(engine);
+        let result = block_on(Endpoint::<RocksEngine>::handle_unary_request_impl(
+            copr.semaphore.clone(),
+            tracker,
+            handler_builder,
+            copr.remote_ctx.clone(),
+            tracker_token,
+            copr.resource_publisher.clone(),
+            read_limiter_override.or_else(|| copr.read_limiter.clone()),
+            keyspace_read_limiter,
+            false,
+            false,
+        ));
+        unsafe { destroy_tls_engine::<RocksEngine>() };
+        clear_tls_tracker_token();
+        GLOBAL_TRACKERS.remove(tracker_token);
+        result
+    }
+
+    fn wait_for_low_priority_bucket_available(
+        copr: &Endpoint<RocksEngine>,
+        expected_available: u64,
+    ) {
+        let manager = copr
+            .read_limiter
+            .as_ref()
+            .and_then(|read_limiter| read_limiter.get_cpu_throttle_manager())
+            .expect("cpu throttle manager should exist");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            if manager.low_priority_dag_available() == expected_available {
+                return;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        panic!(
+            "low-priority bucket did not reach expected availability {}, actual {}",
+            expected_available,
+            manager.low_priority_dag_available()
+        );
+    }
 
     /// A unary `RequestHandler` that always produces a fixture.
     struct UnaryFixture {
@@ -1992,7 +2856,11 @@ mod tests {
             copr.handle_unary_request(ParseCopRequestResult::default_for_test(handler_builder)),
         )
         .unwrap();
-        assert!(resp.get_other_error().is_empty());
+        assert!(
+            resp.get_other_error().is_empty(),
+            "unexpected other_error: {}",
+            resp.get_other_error()
+        );
 
         // an outdated request
         let handler_builder =
@@ -2107,6 +2975,1629 @@ mod tests {
 
         let resp = block_on(copr.parse_and_handle_unary_request(req, None));
         assert!(!resp.get_other_error().is_empty());
+    }
+
+    fn build_db9_test_endpoint<E: crate::storage::Engine>(engine: E) -> Endpoint<E> {
+        build_db9_test_endpoint_with_config(
+            engine,
+            Config::default(),
+            ConcurrencyManager::new(1.into()),
+        )
+    }
+
+    fn build_db9_test_endpoint_with_config<E: crate::storage::Engine>(
+        engine: E,
+        config: Config,
+        concurrency_manager: ConcurrencyManager,
+    ) -> Endpoint<E> {
+        let read_pool = ReadPool::from(build_read_pool_for_test(
+            &CoprReadPoolConfig::default_for_test(),
+            engine,
+        ));
+        Endpoint::<E>::new(
+            &config,
+            read_pool.handle(),
+            concurrency_manager,
+            None,
+            ResourceTagFactory::new_for_test(),
+            Arc::new(QuotaLimiter::default()),
+            None,
+            Arc::new(SecurityManager::default()),
+        )
+    }
+
+    fn make_db9_unary_request_with_ranges(
+        dag: Db9DagRequest,
+        ranges: Vec<(Vec<u8>, Vec<u8>)>,
+    ) -> coppb::Request {
+        let mut req = coppb::Request::default();
+        req.set_tp(REQ_TYPE_DB9_DAG);
+        req.set_start_ts(u64::MAX);
+
+        for (start, end) in ranges {
+            let mut key_range = coppb::KeyRange::default();
+            key_range.set_start(start);
+            key_range.set_end(end);
+            req.mut_ranges().push(key_range);
+        }
+        req.set_data(dag.write_to_bytes().unwrap());
+        req
+    }
+
+    fn make_db9_unary_request(dag: Db9DagRequest, start: Vec<u8>, end: Vec<u8>) -> coppb::Request {
+        make_db9_unary_request_with_ranges(dag, vec![(start, end)])
+    }
+
+    fn put_db9_committed_row<E: crate::storage::Engine>(
+        engine: &mut E,
+        key: Vec<u8>,
+        value: Vec<u8>,
+        start_ts: u64,
+        commit_ts: u64,
+    ) {
+        must_prewrite_put(engine, &key, &value, &key, start_ts);
+        must_commit(engine, &key, start_ts, commit_ts);
+    }
+
+    fn db9_test_snapshot_range(engine: &TestKvEngine) -> (Vec<u8>, Vec<u8>) {
+        // TestKvEngine snapshots expose shard outer bounds, so endpoint requests
+        // must stay within that physical range even though DB9 keys are logical.
+        let snap = engine.engine.get_shard(1).unwrap().new_snap_access();
+        (
+            snap.clone_start_key().to_vec(),
+            snap.clone_end_key().to_vec(),
+        )
+    }
+
+    fn db9_test_scope_raw_key(engine: &TestKvEngine, raw_key: Vec<u8>) -> Vec<u8> {
+        let snap = engine.engine.get_shard(1).unwrap().new_snap_access();
+        crate::coprocessor::db9::test_encode_snapshot_scoped_txn_raw_key(
+            snap.clone_start_key().as_ref(),
+            &raw_key,
+        )
+    }
+
+    fn db9_type(kind: Db9TypeKind) -> Db9Type {
+        let mut out = Db9Type::default();
+        out.set_kind(kind);
+        out
+    }
+
+    fn db9_column(name: &str, kind: Db9TypeKind) -> Db9ColumnInfo {
+        let mut out = Db9ColumnInfo::default();
+        out.set_name(name.to_owned());
+        out.set_data_type(db9_type(kind));
+        out.set_nullable(false);
+        out
+    }
+
+    fn db9_index(index_id: u64, index_name: &str, columns: &[&str], unique: bool) -> Db9IndexInfo {
+        let mut out = Db9IndexInfo::default();
+        out.set_index_id(index_id);
+        out.set_index_name(index_name.to_owned());
+        for column in columns {
+            out.mut_columns().push((*column).to_owned());
+        }
+        out.set_unique(unique);
+        out
+    }
+
+    fn db9_column_expr(index: u32, name: &str, kind: Db9TypeKind) -> Db9Expr {
+        let mut expr = Db9Expr::default();
+        expr.set_return_type(db9_type(kind));
+        let mut column = Db9ColumnRefExpr::default();
+        column.set_column_index(index);
+        column.set_column_name(name.to_owned());
+        expr.set_column_ref(column);
+        expr
+    }
+
+    fn db9_bool_const_expr(value: bool) -> Db9Expr {
+        let mut expr = Db9Expr::default();
+        expr.set_return_type(db9_type(Db9TypeKind::Db9TypeKindBoolean));
+        let mut constant = Db9ConstantExpr::default();
+        let mut wire = Db9Value::default();
+        wire.set_bool_value(value);
+        constant.set_value(wire);
+        expr.set_constant(constant);
+        expr
+    }
+
+    fn db9_text_const_expr(value: &str) -> Db9Expr {
+        let mut expr = Db9Expr::default();
+        expr.set_return_type(db9_type(Db9TypeKind::Db9TypeKindText));
+        let mut constant = Db9ConstantExpr::default();
+        let mut wire = Db9Value::default();
+        wire.set_text_value(value.to_owned());
+        constant.set_value(wire);
+        expr.set_constant(constant);
+        expr
+    }
+
+    fn db9_func_expr(name: &str, return_kind: Db9TypeKind, args: Vec<Db9Expr>) -> Db9Expr {
+        let mut expr = Db9Expr::default();
+        expr.set_return_type(db9_type(return_kind));
+        let mut func = Db9FuncCallExpr::default();
+        func.set_function_name(name.to_owned());
+        func.set_args(args.into());
+        expr.set_func_call(func);
+        expr
+    }
+
+    fn db9_named_expr(name: &str, expr: Db9Expr) -> Db9NamedExpr {
+        let mut out = Db9NamedExpr::default();
+        out.set_output_name(name.to_owned());
+        out.set_expr(expr);
+        out
+    }
+
+    #[test]
+    fn test_db9_unary_table_scan_response() {
+        let db_id = 7;
+        let table_id = 11;
+
+        let mut engine = TestKvEngine::new().unwrap();
+        put_db9_committed_row(
+            &mut engine,
+            crate::coprocessor::db9::test_encode_table_data_key(db_id, table_id, &[0, 1]),
+            crate::coprocessor::db9::test_encode_row(vec![
+                crate::coprocessor::db9::TestStoredValue::Int64(1),
+                crate::coprocessor::db9::TestStoredValue::Text("alpha".to_owned()),
+                crate::coprocessor::db9::TestStoredValue::Boolean(true),
+            ]),
+            10,
+            20,
+        );
+        put_db9_committed_row(
+            &mut engine,
+            crate::coprocessor::db9::test_encode_table_data_key(db_id, table_id, &[0, 2]),
+            crate::coprocessor::db9::test_encode_row(vec![
+                crate::coprocessor::db9::TestStoredValue::Int32(7),
+                crate::coprocessor::db9::TestStoredValue::Float64(3.5),
+                crate::coprocessor::db9::TestStoredValue::Bytes(vec![0xAA, 0xBB]),
+            ]),
+            30,
+            40,
+        );
+        let (range_start, range_end) = db9_test_snapshot_range(&engine);
+
+        let copr = build_db9_test_endpoint(engine.clone());
+
+        let mut dag = Db9DagRequest::default();
+        dag.set_codec_version(1);
+        dag.set_db_id(db_id);
+        dag.mut_table().set_table_id(table_id);
+        dag.mut_table()
+            .mut_columns()
+            .push(db9_column("c1", Db9TypeKind::Db9TypeKindInt64));
+        dag.mut_table()
+            .mut_columns()
+            .push(db9_column("c2", Db9TypeKind::Db9TypeKindText));
+        dag.mut_table()
+            .mut_columns()
+            .push(db9_column("c3", Db9TypeKind::Db9TypeKindBoolean));
+        dag.mut_scan().set_kind(Db9ScanKind::Db9ScanKindTable);
+
+        let resp = block_on(copr.parse_and_handle_unary_request(
+            make_db9_unary_request(dag, range_start, range_end),
+            None,
+        ));
+        assert!(
+            resp.get_other_error().is_empty(),
+            "unexpected other_error: {}",
+            resp.get_other_error()
+        );
+        assert!(!resp.has_region_error());
+
+        let mut db9_resp = Db9SelectResponse::default();
+        db9_resp.merge_from_bytes(resp.get_data()).unwrap();
+        assert_eq!(db9_resp.get_rows().len(), 2);
+        assert_eq!(db9_resp.get_stats().get_scanned_keys(), 2);
+        assert_eq!(db9_resp.get_stats().get_scanned_rows(), 2);
+        assert_eq!(db9_resp.get_stats().get_decoded_rows(), 2);
+        assert_eq!(db9_resp.get_stats().get_returned_rows(), 2);
+        assert_eq!(db9_resp.get_warnings().len(), 0);
+
+        let first_row = &db9_resp.get_rows()[0];
+        assert_eq!(first_row.get_values().len(), 3);
+        assert_eq!(first_row.get_values()[0].get_int64_value(), 1);
+        assert_eq!(first_row.get_values()[1].get_text_value(), "alpha");
+        assert!(first_row.get_values()[2].get_bool_value());
+
+        let second_row = &db9_resp.get_rows()[1];
+        assert_eq!(second_row.get_values().len(), 3);
+        assert_eq!(second_row.get_values()[0].get_int32_value(), 7);
+        assert_eq!(second_row.get_values()[1].get_float64_value(), 3.5);
+        assert_eq!(second_row.get_values()[2].get_bytes_value(), &[0xAA, 0xBB]);
+    }
+
+    #[test]
+    fn test_db9_table_scan_ignores_out_of_scope_keys_in_wide_snapshot_range() {
+        let db_id = 8;
+        let table_id = 12;
+        let other_table_id = 13;
+
+        let mut engine = TestKvEngine::new().unwrap();
+        put_db9_committed_row(
+            &mut engine,
+            crate::coprocessor::db9::test_encode_table_data_key(db_id, table_id, &[0, 1]),
+            crate::coprocessor::db9::test_encode_row(vec![
+                crate::coprocessor::db9::TestStoredValue::Int64(1),
+            ]),
+            10,
+            20,
+        );
+        put_db9_committed_row(
+            &mut engine,
+            crate::coprocessor::db9::test_encode_table_data_key(db_id, other_table_id, &[0, 1]),
+            crate::coprocessor::db9::test_encode_row(vec![
+                crate::coprocessor::db9::TestStoredValue::Int64(999),
+            ]),
+            30,
+            40,
+        );
+        let (range_start, range_end) = db9_test_snapshot_range(&engine);
+        let copr = build_db9_test_endpoint(engine.clone());
+
+        let mut dag = Db9DagRequest::default();
+        dag.set_codec_version(1);
+        dag.set_db_id(db_id);
+        dag.mut_table().set_table_id(table_id);
+        dag.mut_table()
+            .mut_columns()
+            .push(db9_column("value", Db9TypeKind::Db9TypeKindInt64));
+        dag.mut_scan().set_kind(Db9ScanKind::Db9ScanKindTable);
+
+        let resp = block_on(copr.parse_and_handle_unary_request(
+            make_db9_unary_request(dag, range_start, range_end),
+            None,
+        ));
+        assert!(
+            resp.get_other_error().is_empty(),
+            "unexpected DB9 other_error: {}",
+            resp.get_other_error()
+        );
+
+        let mut db9_resp = Db9SelectResponse::default();
+        db9_resp.merge_from_bytes(resp.get_data()).unwrap();
+        assert_eq!(db9_resp.get_rows().len(), 1);
+        assert_eq!(db9_resp.get_rows()[0].get_values()[0].get_int64_value(), 1);
+        assert_eq!(db9_resp.get_stats().get_scanned_keys(), 1);
+        assert_eq!(db9_resp.get_stats().get_scanned_rows(), 1);
+        assert_eq!(db9_resp.get_stats().get_decoded_rows(), 1);
+        assert_eq!(db9_resp.get_stats().get_returned_rows(), 1);
+    }
+
+    #[test]
+    fn test_db9_limit_is_applied() {
+        let db_id = 9;
+        let table_id = 21;
+
+        let mut engine = TestKvEngine::new().unwrap();
+        for (index, (row_key, value)) in [
+            ([0_u8, 1_u8], 10_i64),
+            ([0_u8, 2_u8], 20_i64),
+            ([0_u8, 3_u8], 30_i64),
+        ]
+        .iter()
+        .copied()
+        .enumerate()
+        {
+            let start_ts = 50 + (index as u64 * 10);
+            put_db9_committed_row(
+                &mut engine,
+                crate::coprocessor::db9::test_encode_table_data_key(db_id, table_id, &row_key),
+                crate::coprocessor::db9::test_encode_row(vec![
+                    crate::coprocessor::db9::TestStoredValue::Int64(value),
+                ]),
+                start_ts,
+                start_ts + 1,
+            );
+        }
+        let (range_start, range_end) = db9_test_snapshot_range(&engine);
+
+        let copr = build_db9_test_endpoint(engine.clone());
+
+        let mut dag = Db9DagRequest::default();
+        dag.set_codec_version(1);
+        dag.set_db_id(db_id);
+        dag.mut_table().set_table_id(table_id);
+        dag.mut_table()
+            .mut_columns()
+            .push(db9_column("value", Db9TypeKind::Db9TypeKindInt64));
+        dag.mut_scan().set_kind(Db9ScanKind::Db9ScanKindTable);
+        dag.mut_limit().set_limit(2);
+
+        let resp = block_on(copr.parse_and_handle_unary_request(
+            make_db9_unary_request(dag, range_start, range_end),
+            None,
+        ));
+        assert!(
+            resp.get_other_error().is_empty(),
+            "unexpected other_error: {}",
+            resp.get_other_error()
+        );
+        assert!(!resp.has_region_error());
+
+        let mut db9_resp = Db9SelectResponse::default();
+        db9_resp.merge_from_bytes(resp.get_data()).unwrap();
+        assert_eq!(db9_resp.get_rows().len(), 2);
+        assert_eq!(db9_resp.get_rows()[0].get_values()[0].get_int64_value(), 10);
+        assert_eq!(db9_resp.get_rows()[1].get_values()[0].get_int64_value(), 20);
+        assert_eq!(db9_resp.get_stats().get_scanned_keys(), 2);
+        assert_eq!(db9_resp.get_stats().get_scanned_rows(), 2);
+        assert_eq!(db9_resp.get_stats().get_decoded_rows(), 2);
+        assert_eq!(db9_resp.get_stats().get_returned_rows(), 2);
+    }
+
+    #[test]
+    fn test_db9_filter_and_projection_are_applied() {
+        let db_id = 12;
+        let table_id = 34;
+        let mut engine = TestKvEngine::new().unwrap();
+        put_db9_committed_row(
+            &mut engine,
+            crate::coprocessor::db9::test_encode_table_data_key(db_id, table_id, &[0, 1]),
+            crate::coprocessor::db9::test_encode_row(vec![
+                crate::coprocessor::db9::TestStoredValue::Int64(1),
+                crate::coprocessor::db9::TestStoredValue::Text("alpha".to_owned()),
+                crate::coprocessor::db9::TestStoredValue::Boolean(false),
+            ]),
+            100,
+            101,
+        );
+        put_db9_committed_row(
+            &mut engine,
+            crate::coprocessor::db9::test_encode_table_data_key(db_id, table_id, &[0, 2]),
+            crate::coprocessor::db9::test_encode_row(vec![
+                crate::coprocessor::db9::TestStoredValue::Int64(2),
+                crate::coprocessor::db9::TestStoredValue::Text("bravo".to_owned()),
+                crate::coprocessor::db9::TestStoredValue::Boolean(true),
+            ]),
+            110,
+            111,
+        );
+        let (range_start, range_end) = db9_test_snapshot_range(&engine);
+        let copr = build_db9_test_endpoint(engine.clone());
+
+        let mut dag = Db9DagRequest::default();
+        dag.set_codec_version(1);
+        dag.set_db_id(db_id);
+        dag.mut_table().set_table_id(table_id);
+        dag.mut_table()
+            .mut_columns()
+            .push(db9_column("value", Db9TypeKind::Db9TypeKindInt64));
+        dag.mut_scan().set_kind(Db9ScanKind::Db9ScanKindTable);
+        let mut selection = Db9Expr::default();
+        selection.set_return_type(db9_type(Db9TypeKind::Db9TypeKindBoolean));
+        let mut binary = Db9BinaryExpr::default();
+        binary.set_left(db9_column_expr(
+            2,
+            "active",
+            Db9TypeKind::Db9TypeKindBoolean,
+        ));
+        binary.set_op(Db9BinaryOp::Db9BinaryOpEq);
+        binary.set_right(db9_bool_const_expr(true));
+        selection.set_binary(binary);
+        dag.set_selection(selection);
+        dag.mut_projections().push(db9_named_expr(
+            "id",
+            db9_column_expr(0, "id", Db9TypeKind::Db9TypeKindInt64),
+        ));
+        dag.mut_projections().push(db9_named_expr(
+            "name",
+            db9_column_expr(1, "name", Db9TypeKind::Db9TypeKindText),
+        ));
+
+        let resp = block_on(copr.parse_and_handle_unary_request(
+            make_db9_unary_request(dag, range_start, range_end),
+            None,
+        ));
+        assert!(
+            resp.get_other_error().is_empty(),
+            "unexpected other_error: {}",
+            resp.get_other_error()
+        );
+        assert!(!resp.has_region_error());
+
+        let mut db9_resp = Db9SelectResponse::default();
+        db9_resp.merge_from_bytes(resp.get_data()).unwrap();
+        assert_eq!(db9_resp.get_rows().len(), 1);
+        assert_eq!(db9_resp.get_stats().get_scanned_keys(), 2);
+        assert_eq!(db9_resp.get_stats().get_scanned_rows(), 2);
+        assert_eq!(db9_resp.get_stats().get_decoded_rows(), 2);
+        assert_eq!(db9_resp.get_stats().get_returned_rows(), 1);
+
+        let row = &db9_resp.get_rows()[0];
+        assert_eq!(row.get_values().len(), 2);
+        assert_eq!(row.get_values()[0].get_int64_value(), 2);
+        assert_eq!(row.get_values()[1].get_text_value(), "bravo");
+    }
+
+    #[test]
+    fn test_db9_function_filter_and_projection_are_applied() {
+        let db_id = 18;
+        let table_id = 52;
+        let mut engine = TestKvEngine::new().unwrap();
+        put_db9_committed_row(
+            &mut engine,
+            crate::coprocessor::db9::test_encode_table_data_key(db_id, table_id, &[0, 1]),
+            crate::coprocessor::db9::test_encode_row(vec![
+                crate::coprocessor::db9::TestStoredValue::Int64(1),
+                crate::coprocessor::db9::TestStoredValue::Text("Alpha".to_owned()),
+                crate::coprocessor::db9::TestStoredValue::Int64(-3),
+                crate::coprocessor::db9::TestStoredValue::Null,
+            ]),
+            180,
+            181,
+        );
+        put_db9_committed_row(
+            &mut engine,
+            crate::coprocessor::db9::test_encode_table_data_key(db_id, table_id, &[0, 2]),
+            crate::coprocessor::db9::test_encode_row(vec![
+                crate::coprocessor::db9::TestStoredValue::Int64(2),
+                crate::coprocessor::db9::TestStoredValue::Text("Bravo".to_owned()),
+                crate::coprocessor::db9::TestStoredValue::Int64(-7),
+                crate::coprocessor::db9::TestStoredValue::Null,
+            ]),
+            190,
+            191,
+        );
+        let (range_start, range_end) = db9_test_snapshot_range(&engine);
+        let copr = build_db9_test_endpoint(engine.clone());
+
+        let mut dag = Db9DagRequest::default();
+        dag.set_codec_version(1);
+        dag.set_db_id(db_id);
+        dag.mut_table().set_table_id(table_id);
+        dag.mut_scan().set_kind(Db9ScanKind::Db9ScanKindTable);
+        dag.mut_table()
+            .mut_columns()
+            .push(db9_column("id", Db9TypeKind::Db9TypeKindInt64));
+        dag.mut_table()
+            .mut_columns()
+            .push(db9_column("name", Db9TypeKind::Db9TypeKindText));
+        dag.mut_table()
+            .mut_columns()
+            .push(db9_column("delta", Db9TypeKind::Db9TypeKindInt64));
+        dag.mut_table()
+            .mut_columns()
+            .push(db9_column("note", Db9TypeKind::Db9TypeKindText));
+
+        let mut selection = Db9Expr::default();
+        selection.set_return_type(db9_type(Db9TypeKind::Db9TypeKindBoolean));
+        let mut binary = Db9BinaryExpr::default();
+        binary.set_left(db9_func_expr(
+            "lower",
+            Db9TypeKind::Db9TypeKindText,
+            vec![db9_column_expr(1, "name", Db9TypeKind::Db9TypeKindText)],
+        ));
+        binary.set_op(Db9BinaryOp::Db9BinaryOpEq);
+        binary.set_right(db9_text_const_expr("bravo"));
+        selection.set_binary(binary);
+        dag.set_selection(selection);
+
+        dag.mut_projections().push(db9_named_expr(
+            "lower_name",
+            db9_func_expr(
+                "lower",
+                Db9TypeKind::Db9TypeKindText,
+                vec![db9_column_expr(1, "name", Db9TypeKind::Db9TypeKindText)],
+            ),
+        ));
+        dag.mut_projections().push(db9_named_expr(
+            "upper_name",
+            db9_func_expr(
+                "upper",
+                Db9TypeKind::Db9TypeKindText,
+                vec![db9_column_expr(1, "name", Db9TypeKind::Db9TypeKindText)],
+            ),
+        ));
+        dag.mut_projections().push(db9_named_expr(
+            "name_len",
+            db9_func_expr(
+                "length",
+                Db9TypeKind::Db9TypeKindInt32,
+                vec![db9_column_expr(1, "name", Db9TypeKind::Db9TypeKindText)],
+            ),
+        ));
+        dag.mut_projections().push(db9_named_expr(
+            "abs_delta",
+            db9_func_expr(
+                "abs",
+                Db9TypeKind::Db9TypeKindInt64,
+                vec![db9_column_expr(2, "delta", Db9TypeKind::Db9TypeKindInt64)],
+            ),
+        ));
+        dag.mut_projections().push(db9_named_expr(
+            "note_or_default",
+            db9_func_expr(
+                "coalesce",
+                Db9TypeKind::Db9TypeKindText,
+                vec![
+                    db9_column_expr(3, "note", Db9TypeKind::Db9TypeKindText),
+                    db9_text_const_expr("fallback"),
+                ],
+            ),
+        ));
+        dag.mut_projections().push(db9_named_expr(
+            "same_name_becomes_null",
+            db9_func_expr(
+                "nullif",
+                Db9TypeKind::Db9TypeKindText,
+                vec![
+                    db9_column_expr(1, "name", Db9TypeKind::Db9TypeKindText),
+                    db9_text_const_expr("Bravo"),
+                ],
+            ),
+        ));
+
+        let resp = block_on(copr.parse_and_handle_unary_request(
+            make_db9_unary_request(dag, range_start, range_end),
+            None,
+        ));
+        assert!(
+            resp.get_other_error().is_empty(),
+            "unexpected other_error: {}",
+            resp.get_other_error()
+        );
+        assert!(!resp.has_region_error());
+
+        let mut db9_resp = Db9SelectResponse::default();
+        db9_resp.merge_from_bytes(resp.get_data()).unwrap();
+        assert_eq!(db9_resp.get_rows().len(), 1);
+        assert_eq!(db9_resp.get_stats().get_scanned_keys(), 2);
+        assert_eq!(db9_resp.get_stats().get_scanned_rows(), 2);
+        assert_eq!(db9_resp.get_stats().get_decoded_rows(), 2);
+        assert_eq!(db9_resp.get_stats().get_returned_rows(), 1);
+
+        let row = &db9_resp.get_rows()[0];
+        assert_eq!(row.get_values().len(), 6);
+        assert_eq!(row.get_values()[0].get_text_value(), "bravo");
+        assert_eq!(row.get_values()[1].get_text_value(), "BRAVO");
+        assert_eq!(row.get_values()[2].get_int32_value(), 5);
+        assert_eq!(row.get_values()[3].get_int64_value(), 7);
+        assert_eq!(row.get_values()[4].get_text_value(), "fallback");
+        assert!(row.get_values()[5].has_null_value());
+    }
+
+    #[test]
+    fn test_db9_index_scan_fetches_unique_entry_pk_from_value() {
+        let db_id = 15;
+        let table_id = 44;
+        let index_id = 9;
+
+        let mut engine = TestKvEngine::new().unwrap();
+        let pk_bytes = crate::coprocessor::db9::test_encode_pk_bytes(vec![
+            crate::coprocessor::db9::TestStoredValue::Int64(7),
+        ]);
+        put_db9_committed_row(
+            &mut engine,
+            crate::coprocessor::db9::test_encode_table_data_key(db_id, table_id, &pk_bytes),
+            crate::coprocessor::db9::test_encode_row(vec![
+                crate::coprocessor::db9::TestStoredValue::Int64(7),
+                crate::coprocessor::db9::TestStoredValue::Text("alpha".to_owned()),
+            ]),
+            120,
+            121,
+        );
+
+        let index_key = crate::coprocessor::db9::test_encode_index_key(
+            db_id,
+            table_id,
+            index_id,
+            vec![crate::coprocessor::db9::TestStoredValue::Text(
+                "alpha".to_owned(),
+            )],
+            None,
+        );
+        put_db9_committed_row(&mut engine, index_key.clone(), pk_bytes, 130, 131);
+
+        let copr = build_db9_test_endpoint(engine.clone());
+        let mut dag = Db9DagRequest::default();
+        dag.set_codec_version(1);
+        dag.set_db_id(db_id);
+        dag.mut_table().set_table_id(table_id);
+        dag.mut_table()
+            .mut_columns()
+            .push(db9_column("id", Db9TypeKind::Db9TypeKindInt64));
+        dag.mut_table()
+            .mut_columns()
+            .push(db9_column("name", Db9TypeKind::Db9TypeKindText));
+        dag.mut_table().mut_pk_indices().push(0);
+        dag.mut_table()
+            .mut_indexes()
+            .push(db9_index(index_id, "name_idx", &["name"], true));
+        dag.mut_scan().set_kind(Db9ScanKind::Db9ScanKindIndex);
+        dag.mut_scan().set_index_id(index_id);
+        dag.mut_scan().set_index_name("name_idx".to_owned());
+        dag.mut_scan().set_require_row_fetch(true);
+
+        let resp = block_on(copr.parse_and_handle_unary_request(
+            make_db9_unary_request(
+                dag,
+                db9_test_scope_raw_key(&engine, index_key.clone()),
+                db9_test_scope_raw_key(
+                    &engine,
+                    crate::coprocessor::db9::test_prefix_end(&index_key),
+                ),
+            ),
+            None,
+        ));
+        assert!(
+            resp.get_other_error().is_empty(),
+            "unexpected other_error: {}",
+            resp.get_other_error()
+        );
+        assert!(!resp.has_region_error());
+
+        let mut db9_resp = Db9SelectResponse::default();
+        db9_resp.merge_from_bytes(resp.get_data()).unwrap();
+        assert_eq!(db9_resp.get_rows().len(), 1);
+        assert_eq!(db9_resp.get_stats().get_scanned_keys(), 1);
+        assert_eq!(db9_resp.get_stats().get_scanned_rows(), 1);
+        assert_eq!(db9_resp.get_stats().get_decoded_rows(), 1);
+        assert_eq!(db9_resp.get_stats().get_returned_rows(), 1);
+        assert_eq!(db9_resp.get_rows()[0].get_values()[0].get_int64_value(), 7);
+        assert_eq!(
+            db9_resp.get_rows()[0].get_values()[1].get_text_value(),
+            "alpha"
+        );
+    }
+
+    #[test]
+    fn test_db9_in_list_scan_fetches_key_suffix_pk_entries() {
+        let db_id = 16;
+        let table_id = 45;
+        let index_id = 10;
+
+        let mut engine = TestKvEngine::new().unwrap();
+        let alpha_pk = crate::coprocessor::db9::test_encode_pk_bytes(vec![
+            crate::coprocessor::db9::TestStoredValue::Int64(1),
+        ]);
+        let bravo_pk = crate::coprocessor::db9::test_encode_pk_bytes(vec![
+            crate::coprocessor::db9::TestStoredValue::Int64(2),
+        ]);
+
+        put_db9_committed_row(
+            &mut engine,
+            crate::coprocessor::db9::test_encode_table_data_key(db_id, table_id, &alpha_pk),
+            crate::coprocessor::db9::test_encode_row(vec![
+                crate::coprocessor::db9::TestStoredValue::Int64(1),
+                crate::coprocessor::db9::TestStoredValue::Text("alpha".to_owned()),
+            ]),
+            140,
+            141,
+        );
+        put_db9_committed_row(
+            &mut engine,
+            crate::coprocessor::db9::test_encode_table_data_key(db_id, table_id, &bravo_pk),
+            crate::coprocessor::db9::test_encode_row(vec![
+                crate::coprocessor::db9::TestStoredValue::Int64(2),
+                crate::coprocessor::db9::TestStoredValue::Text("bravo".to_owned()),
+            ]),
+            150,
+            151,
+        );
+
+        let alpha_prefix = crate::coprocessor::db9::test_encode_index_key(
+            db_id,
+            table_id,
+            index_id,
+            vec![crate::coprocessor::db9::TestStoredValue::Text(
+                "alpha".to_owned(),
+            )],
+            None,
+        );
+        let bravo_prefix = crate::coprocessor::db9::test_encode_index_key(
+            db_id,
+            table_id,
+            index_id,
+            vec![crate::coprocessor::db9::TestStoredValue::Text(
+                "bravo".to_owned(),
+            )],
+            None,
+        );
+        put_db9_committed_row(
+            &mut engine,
+            crate::coprocessor::db9::test_encode_index_key(
+                db_id,
+                table_id,
+                index_id,
+                vec![crate::coprocessor::db9::TestStoredValue::Text(
+                    "alpha".to_owned(),
+                )],
+                Some(&alpha_pk),
+            ),
+            vec![0x01],
+            160,
+            161,
+        );
+        put_db9_committed_row(
+            &mut engine,
+            crate::coprocessor::db9::test_encode_index_key(
+                db_id,
+                table_id,
+                index_id,
+                vec![crate::coprocessor::db9::TestStoredValue::Text(
+                    "bravo".to_owned(),
+                )],
+                Some(&bravo_pk),
+            ),
+            vec![0x01],
+            170,
+            171,
+        );
+
+        let copr = build_db9_test_endpoint(engine.clone());
+        let mut dag = Db9DagRequest::default();
+        dag.set_codec_version(1);
+        dag.set_db_id(db_id);
+        dag.mut_table().set_table_id(table_id);
+        dag.mut_table()
+            .mut_columns()
+            .push(db9_column("id", Db9TypeKind::Db9TypeKindInt64));
+        dag.mut_table()
+            .mut_columns()
+            .push(db9_column("name", Db9TypeKind::Db9TypeKindText));
+        dag.mut_table().mut_pk_indices().push(0);
+        dag.mut_table()
+            .mut_indexes()
+            .push(db9_index(index_id, "name_idx", &["name"], false));
+        dag.mut_scan().set_kind(Db9ScanKind::Db9ScanKindInList);
+        dag.mut_scan().set_index_id(index_id);
+        dag.mut_scan().set_index_name("name_idx".to_owned());
+        dag.mut_scan().set_require_row_fetch(true);
+        dag.mut_projections().push(db9_named_expr(
+            "id",
+            db9_column_expr(0, "id", Db9TypeKind::Db9TypeKindInt64),
+        ));
+
+        let resp = block_on(copr.parse_and_handle_unary_request(
+            make_db9_unary_request_with_ranges(
+                dag,
+                vec![
+                    (
+                        db9_test_scope_raw_key(&engine, alpha_prefix.clone()),
+                        db9_test_scope_raw_key(
+                            &engine,
+                            crate::coprocessor::db9::test_prefix_end(&alpha_prefix),
+                        ),
+                    ),
+                    (
+                        db9_test_scope_raw_key(&engine, bravo_prefix.clone()),
+                        db9_test_scope_raw_key(
+                            &engine,
+                            crate::coprocessor::db9::test_prefix_end(&bravo_prefix),
+                        ),
+                    ),
+                ],
+            ),
+            None,
+        ));
+        assert!(
+            resp.get_other_error().is_empty(),
+            "unexpected other_error: {}",
+            resp.get_other_error()
+        );
+        assert!(!resp.has_region_error());
+
+        let mut db9_resp = Db9SelectResponse::default();
+        db9_resp.merge_from_bytes(resp.get_data()).unwrap();
+        assert_eq!(db9_resp.get_rows().len(), 2);
+        assert_eq!(db9_resp.get_stats().get_scanned_keys(), 2);
+        assert_eq!(db9_resp.get_stats().get_scanned_rows(), 2);
+        assert_eq!(db9_resp.get_stats().get_decoded_rows(), 2);
+        assert_eq!(db9_resp.get_stats().get_returned_rows(), 2);
+        assert_eq!(db9_resp.get_rows()[0].get_values()[0].get_int64_value(), 1);
+        assert_eq!(db9_resp.get_rows()[1].get_values()[0].get_int64_value(), 2);
+    }
+
+    #[test]
+    fn test_db9_index_scan_ignores_out_of_scope_keys_in_wide_snapshot_range() {
+        let db_id = 17;
+        let table_id = 46;
+        let index_id = 11;
+        let other_index_id = 12;
+
+        let mut engine = TestKvEngine::new().unwrap();
+        let target_pk = crate::coprocessor::db9::test_encode_pk_bytes(vec![
+            crate::coprocessor::db9::TestStoredValue::Int64(7),
+        ]);
+        let other_pk = crate::coprocessor::db9::test_encode_pk_bytes(vec![
+            crate::coprocessor::db9::TestStoredValue::Int64(9),
+        ]);
+        put_db9_committed_row(
+            &mut engine,
+            crate::coprocessor::db9::test_encode_table_data_key(db_id, table_id, &target_pk),
+            crate::coprocessor::db9::test_encode_row(vec![
+                crate::coprocessor::db9::TestStoredValue::Int64(7),
+                crate::coprocessor::db9::TestStoredValue::Text("alpha".to_owned()),
+            ]),
+            120,
+            121,
+        );
+        put_db9_committed_row(
+            &mut engine,
+            crate::coprocessor::db9::test_encode_table_data_key(db_id, table_id, &other_pk),
+            crate::coprocessor::db9::test_encode_row(vec![
+                crate::coprocessor::db9::TestStoredValue::Int64(9),
+                crate::coprocessor::db9::TestStoredValue::Text("bravo".to_owned()),
+            ]),
+            130,
+            131,
+        );
+
+        let index_key = crate::coprocessor::db9::test_encode_index_key(
+            db_id,
+            table_id,
+            index_id,
+            vec![crate::coprocessor::db9::TestStoredValue::Text(
+                "alpha".to_owned(),
+            )],
+            None,
+        );
+        put_db9_committed_row(&mut engine, index_key, target_pk, 140, 141);
+        let other_index_key = crate::coprocessor::db9::test_encode_index_key(
+            db_id,
+            table_id,
+            other_index_id,
+            vec![crate::coprocessor::db9::TestStoredValue::Text(
+                "bravo".to_owned(),
+            )],
+            None,
+        );
+        put_db9_committed_row(&mut engine, other_index_key, other_pk, 150, 151);
+
+        let (range_start, range_end) = db9_test_snapshot_range(&engine);
+        let copr = build_db9_test_endpoint(engine.clone());
+        let mut dag = Db9DagRequest::default();
+        dag.set_codec_version(1);
+        dag.set_db_id(db_id);
+        dag.mut_table().set_table_id(table_id);
+        dag.mut_table()
+            .mut_columns()
+            .push(db9_column("id", Db9TypeKind::Db9TypeKindInt64));
+        dag.mut_table()
+            .mut_columns()
+            .push(db9_column("name", Db9TypeKind::Db9TypeKindText));
+        dag.mut_table().mut_pk_indices().push(0);
+        dag.mut_table()
+            .mut_indexes()
+            .push(db9_index(index_id, "name_idx", &["name"], true));
+        dag.mut_scan().set_kind(Db9ScanKind::Db9ScanKindIndex);
+        dag.mut_scan().set_index_id(index_id);
+        dag.mut_scan().set_index_name("name_idx".to_owned());
+        dag.mut_scan().set_require_row_fetch(true);
+
+        let resp = block_on(copr.parse_and_handle_unary_request(
+            make_db9_unary_request(dag, range_start, range_end),
+            None,
+        ));
+        assert!(
+            resp.get_other_error().is_empty(),
+            "unexpected DB9 other_error: {}",
+            resp.get_other_error()
+        );
+
+        let mut db9_resp = Db9SelectResponse::default();
+        db9_resp.merge_from_bytes(resp.get_data()).unwrap();
+        assert_eq!(db9_resp.get_rows().len(), 1);
+        assert_eq!(db9_resp.get_rows()[0].get_values()[0].get_int64_value(), 7);
+        assert_eq!(
+            db9_resp.get_rows()[0].get_values()[1].get_text_value(),
+            "alpha"
+        );
+        assert_eq!(db9_resp.get_stats().get_scanned_keys(), 1);
+        assert_eq!(db9_resp.get_stats().get_scanned_rows(), 1);
+        assert_eq!(db9_resp.get_stats().get_decoded_rows(), 1);
+        assert_eq!(db9_resp.get_stats().get_returned_rows(), 1);
+    }
+
+    #[test]
+    fn test_db9_local_request_does_not_bypass_all_locks() {
+        let db_id = 18;
+        let table_id = 47;
+        let raw_key = crate::coprocessor::db9::test_encode_table_data_key(db_id, table_id, &[0, 1]);
+
+        let engine = TestKvEngine::new().unwrap();
+        let key = db9_test_scope_raw_key(&engine, raw_key.clone());
+        let copr = build_db9_test_endpoint(engine.clone());
+
+        let mut dag = Db9DagRequest::default();
+        dag.set_codec_version(1);
+        dag.set_db_id(db_id);
+        dag.mut_table().set_table_id(table_id);
+        dag.mut_table()
+            .mut_columns()
+            .push(db9_column("value", Db9TypeKind::Db9TypeKindInt64));
+        dag.mut_scan().set_kind(Db9ScanKind::Db9ScanKindTable);
+
+        let mut req = make_db9_unary_request(
+            dag,
+            key.clone(),
+            db9_test_scope_raw_key(&engine, crate::coprocessor::db9::test_prefix_end(&raw_key)),
+        );
+        req.mut_context().set_isolation_level(IsolationLevel::Si);
+        req.mut_context().mut_resolved_locks().push(42);
+
+        let parsed = copr
+            .parse_request_and_check_memory_locks(req, None, false, u64::MAX)
+            .unwrap();
+        assert_eq!(
+            parsed.req_ctx.bypass_locks,
+            txn_types::TsSet::from_u64s(vec![42])
+        );
+        assert_ne!(parsed.req_ctx.bypass_locks, txn_types::TsSet::All);
+    }
+
+    #[test]
+    fn test_db9_index_scan_rejects_non_plain_local_si_context() {
+        let db_id = 19;
+        let table_id = 48;
+        let index_id = 3;
+
+        let mut engine = TestKvEngine::new().unwrap();
+        let pk_bytes = crate::coprocessor::db9::test_encode_pk_bytes(vec![
+            crate::coprocessor::db9::TestStoredValue::Int64(7),
+        ]);
+        let index_key = crate::coprocessor::db9::test_encode_index_key(
+            db_id,
+            table_id,
+            index_id,
+            vec![crate::coprocessor::db9::TestStoredValue::Text(
+                "alpha".to_owned(),
+            )],
+            None,
+        );
+        put_db9_committed_row(&mut engine, index_key.clone(), pk_bytes, 130, 131);
+
+        let copr = build_db9_test_endpoint(engine.clone());
+        let range_start = db9_test_scope_raw_key(&engine, index_key.clone());
+        let range_end = db9_test_scope_raw_key(
+            &engine,
+            crate::coprocessor::db9::test_prefix_end(&index_key),
+        );
+
+        let build_req = || {
+            let mut dag = Db9DagRequest::default();
+            dag.set_codec_version(1);
+            dag.set_db_id(db_id);
+            dag.mut_table().set_table_id(table_id);
+            dag.mut_table()
+                .mut_columns()
+                .push(db9_column("id", Db9TypeKind::Db9TypeKindInt64));
+            dag.mut_table()
+                .mut_columns()
+                .push(db9_column("name", Db9TypeKind::Db9TypeKindText));
+            dag.mut_table()
+                .mut_indexes()
+                .push(db9_index(index_id, "name_idx", &["name"], false));
+            dag.mut_scan().set_kind(Db9ScanKind::Db9ScanKindIndex);
+            dag.mut_scan().set_index_id(index_id);
+            dag.mut_scan().set_require_row_fetch(true);
+            make_db9_unary_request(dag, range_start.clone(), range_end.clone())
+        };
+
+        let mut stale_req = build_req();
+        stale_req.mut_context().set_stale_read(true);
+        let stale_resp = block_on(copr.parse_and_handle_unary_request(stale_req, None));
+        assert!(
+            stale_resp
+                .get_other_error()
+                .contains("DB9 index scan row fetch only supports plain local SI requests"),
+            "unexpected stale_read error: {}",
+            stale_resp.get_other_error()
+        );
+
+        let mut replica_req = build_req();
+        replica_req.mut_context().set_replica_read(true);
+        let replica_resp = block_on(copr.parse_and_handle_unary_request(replica_req, None));
+        assert!(
+            replica_resp
+                .get_other_error()
+                .contains("DB9 index scan row fetch only supports plain local SI requests"),
+            "unexpected replica_read error: {}",
+            replica_resp.get_other_error()
+        );
+
+        let mut rc_req = build_req();
+        rc_req.mut_context().set_isolation_level(IsolationLevel::Rc);
+        let rc_resp = block_on(copr.parse_and_handle_unary_request(rc_req, None));
+        assert!(
+            rc_resp
+                .get_other_error()
+                .contains("DB9 index scan row fetch only supports plain local SI requests"),
+            "unexpected non-SI error: {}",
+            rc_resp.get_other_error()
+        );
+    }
+
+    #[test]
+    fn test_db9_invalid_req_body() {
+        let engine = TestEngineBuilder::new().build().unwrap();
+        let read_pool = ReadPool::from(build_read_pool_for_test(
+            &CoprReadPoolConfig::default_for_test(),
+            engine,
+        ));
+        let cm = ConcurrencyManager::new(1.into());
+        let copr = Endpoint::<RocksEngine>::new(
+            &Config::default(),
+            read_pool.handle(),
+            cm,
+            None,
+            ResourceTagFactory::new_for_test(),
+            Arc::new(QuotaLimiter::default()),
+            None,
+            Arc::new(SecurityManager::default()),
+        );
+
+        let mut req = coppb::Request::default();
+        req.set_tp(REQ_TYPE_DB9_DAG);
+        req.set_data(vec![1, 2, 3]);
+
+        let resp = block_on(copr.parse_and_handle_unary_request(req, None));
+        assert!(!resp.get_other_error().is_empty());
+    }
+
+    #[test]
+    fn test_db9_rejects_missing_codec_version() {
+        let engine = TestEngineBuilder::new().build().unwrap();
+        let read_pool = ReadPool::from(build_read_pool_for_test(
+            &CoprReadPoolConfig::default_for_test(),
+            engine,
+        ));
+        let cm = ConcurrencyManager::new(1.into());
+        let copr = Endpoint::<RocksEngine>::new(
+            &Config::default(),
+            read_pool.handle(),
+            cm,
+            None,
+            ResourceTagFactory::new_for_test(),
+            Arc::new(QuotaLimiter::default()),
+            None,
+            Arc::new(SecurityManager::default()),
+        );
+
+        let mut dag = Db9DagRequest::default();
+        dag.set_db_id(1);
+        dag.mut_table().set_table_id(1);
+        dag.mut_table()
+            .mut_columns()
+            .push(db9_column("value", Db9TypeKind::Db9TypeKindInt64));
+        dag.mut_scan().set_kind(Db9ScanKind::Db9ScanKindTable);
+
+        let mut req = coppb::Request::default();
+        req.set_tp(REQ_TYPE_DB9_DAG);
+        req.set_start_ts(u64::MAX);
+        let mut range = coppb::KeyRange::default();
+        range.set_start(b"a".to_vec());
+        range.set_end(b"z".to_vec());
+        req.mut_ranges().push(range);
+        req.set_data(dag.write_to_bytes().unwrap());
+
+        let resp = block_on(copr.parse_and_handle_unary_request(req, None));
+        assert!(
+            resp.get_other_error()
+                .contains("unsupported DB9 codec_version 0, expected 1"),
+            "unexpected other_error: {}",
+            resp.get_other_error()
+        );
+    }
+
+    #[test]
+    fn test_db9_streaming_request_is_rejected() {
+        let engine = TestEngineBuilder::new().build().unwrap();
+        let read_pool = ReadPool::from(build_read_pool_for_test(
+            &CoprReadPoolConfig::default_for_test(),
+            engine,
+        ));
+        let cm = ConcurrencyManager::new(1.into());
+        let copr = Endpoint::<RocksEngine>::new(
+            &Config::default(),
+            read_pool.handle(),
+            cm,
+            None,
+            ResourceTagFactory::new_for_test(),
+            Arc::new(QuotaLimiter::default()),
+            None,
+            Arc::new(SecurityManager::default()),
+        );
+
+        let mut dag = Db9DagRequest::default();
+        dag.set_codec_version(1);
+        dag.set_db_id(1);
+        dag.mut_table().set_table_id(1);
+        dag.mut_table()
+            .mut_columns()
+            .push(db9_column("value", Db9TypeKind::Db9TypeKindInt64));
+        dag.mut_scan().set_kind(Db9ScanKind::Db9ScanKindTable);
+        let mut req = coppb::Request::default();
+        req.set_tp(REQ_TYPE_DB9_DAG);
+        req.set_data(dag.write_to_bytes().unwrap());
+
+        let responses =
+            block_on_stream(copr.parse_and_handle_stream_request(req, None)).collect::<Vec<_>>();
+        assert_eq!(responses.len(), 1);
+        assert_eq!(responses[0].get_data().len(), 0);
+        assert!(
+            responses[0]
+                .get_other_error()
+                .contains(crate::coprocessor::db9::STREAMING_DB9_DAG_UNSUPPORTED)
+        );
+    }
+
+    #[test]
+    fn test_db9_request_uses_remote_cop_when_configured() {
+        let db_id = 21;
+        let table_id = 51;
+        let pk_bytes = crate::coprocessor::db9::test_encode_pk_bytes(vec![
+            crate::coprocessor::db9::TestStoredValue::Int64(7),
+        ]);
+
+        let mut engine = TestKvEngine::new().unwrap();
+        let row_key =
+            crate::coprocessor::db9::test_encode_table_data_key(db_id, table_id, &pk_bytes);
+        put_db9_committed_row(
+            &mut engine,
+            row_key,
+            crate::coprocessor::db9::test_encode_row(vec![
+                crate::coprocessor::db9::TestStoredValue::Int64(7),
+            ]),
+            120,
+            121,
+        );
+
+        let (range_start, range_end) = db9_test_snapshot_range(&engine);
+        let mut copr = build_db9_test_endpoint(engine.clone());
+        copr.set_remote_url(
+            String::new(),
+            "%%%invalid-db9-remote-uri%%%".to_owned(),
+            0,
+            1,
+            Duration::from_millis(1),
+        );
+
+        let mut dag = Db9DagRequest::default();
+        dag.set_codec_version(1);
+        dag.set_db_id(db_id);
+        dag.mut_table().set_table_id(table_id);
+        dag.mut_table()
+            .mut_columns()
+            .push(db9_column("id", Db9TypeKind::Db9TypeKindInt64));
+        dag.mut_scan().set_kind(Db9ScanKind::Db9ScanKindTable);
+
+        let resp = block_on(copr.parse_and_handle_unary_request(
+            make_db9_unary_request(dag, range_start, range_end),
+            None,
+        ));
+        assert!(
+            resp.get_other_error().contains("invalid"),
+            "unexpected DB9 remote error: {}",
+            resp.get_other_error()
+        );
+    }
+
+    #[test]
+    fn test_db9_success_metrics_are_recorded() {
+        let db_id = 31;
+        let table_id = 41;
+
+        let mut engine = TestKvEngine::new().unwrap();
+        put_db9_committed_row(
+            &mut engine,
+            crate::coprocessor::db9::test_encode_table_data_key(db_id, table_id, &[0, 1]),
+            crate::coprocessor::db9::test_encode_row(vec![
+                crate::coprocessor::db9::TestStoredValue::Int64(11),
+            ]),
+            10,
+            11,
+        );
+        put_db9_committed_row(
+            &mut engine,
+            crate::coprocessor::db9::test_encode_table_data_key(db_id, table_id, &[0, 2]),
+            crate::coprocessor::db9::test_encode_row(vec![
+                crate::coprocessor::db9::TestStoredValue::Int64(22),
+            ]),
+            20,
+            21,
+        );
+        let (range_start, range_end) = db9_test_snapshot_range(&engine);
+        let copr = build_db9_test_endpoint(engine.clone());
+
+        let mut dag = Db9DagRequest::default();
+        dag.set_codec_version(1);
+        dag.set_db_id(db_id);
+        dag.mut_table().set_table_id(table_id);
+        dag.mut_table()
+            .mut_columns()
+            .push(db9_column("value", Db9TypeKind::Db9TypeKindInt64));
+        dag.mut_scan().set_kind(Db9ScanKind::Db9ScanKindTable);
+
+        let resp = block_on(copr.parse_and_handle_unary_request(
+            make_db9_unary_request(dag, range_start, range_end),
+            None,
+        ));
+        assert!(
+            resp.get_other_error().is_empty(),
+            "unexpected other_error: {}",
+            resp.get_other_error()
+        );
+    }
+
+    #[test]
+    fn test_db9_request_cache_is_ignored_even_with_matching_version() {
+        let db_id = 32;
+        let table_id = 42;
+
+        let mut engine = TestKvEngine::new().unwrap();
+        put_db9_committed_row(
+            &mut engine,
+            crate::coprocessor::db9::test_encode_table_data_key(db_id, table_id, &[0, 1]),
+            crate::coprocessor::db9::test_encode_row(vec![
+                crate::coprocessor::db9::TestStoredValue::Int64(11),
+            ]),
+            10,
+            11,
+        );
+        let (range_start, range_end) = db9_test_snapshot_range(&engine);
+        let copr = build_db9_test_endpoint(engine.clone());
+
+        let mut dag = Db9DagRequest::default();
+        dag.set_codec_version(1);
+        dag.set_db_id(db_id);
+        dag.mut_table().set_table_id(table_id);
+        dag.mut_table()
+            .mut_columns()
+            .push(db9_column("value", Db9TypeKind::Db9TypeKindInt64));
+        dag.mut_scan().set_kind(Db9ScanKind::Db9ScanKindTable);
+
+        let mut req = make_db9_unary_request(dag, range_start, range_end);
+        req.set_is_cache_enabled(true);
+        req.set_cache_if_match_version(42);
+
+        let parsed = copr
+            .parse_request_and_check_memory_locks(req.clone(), None, false, u64::MAX)
+            .unwrap();
+        assert!(
+            parsed.req_ctx.cache_match_version.is_none(),
+            "DB9 request should ignore generic request-cache metadata"
+        );
+
+        let resp = block_on(copr.parse_and_handle_unary_request(req, None));
+        assert!(
+            resp.get_other_error().is_empty(),
+            "unexpected other_error: {}",
+            resp.get_other_error()
+        );
+        assert!(
+            !resp.get_is_cache_hit(),
+            "DB9 request must not hit generic cache path"
+        );
+
+        let mut db9_resp = Db9SelectResponse::default();
+        db9_resp.merge_from_bytes(resp.get_data()).unwrap();
+        assert_eq!(db9_resp.get_rows().len(), 1);
+        assert_eq!(db9_resp.get_rows()[0].get_values()[0].get_int64_value(), 11);
+    }
+
+    #[test]
+    fn test_db9_ru_v2_metrics_are_recorded() {
+        let db_id = 33;
+        let table_id = 43;
+
+        let mut engine = TestKvEngine::new().unwrap();
+        put_db9_committed_row(
+            &mut engine,
+            crate::coprocessor::db9::test_encode_table_data_key(db_id, table_id, &[0, 1]),
+            crate::coprocessor::db9::test_encode_row(vec![
+                crate::coprocessor::db9::TestStoredValue::Int64(11),
+            ]),
+            10,
+            11,
+        );
+        let (range_start, range_end) = db9_test_snapshot_range(&engine);
+        let copr = build_db9_test_endpoint(engine.clone());
+
+        let mut dag = Db9DagRequest::default();
+        dag.set_codec_version(1);
+        dag.set_db_id(db_id);
+        dag.mut_table().set_table_id(table_id);
+        dag.mut_table()
+            .mut_columns()
+            .push(db9_column("value", Db9TypeKind::Db9TypeKindInt64));
+        dag.mut_scan().set_kind(Db9ScanKind::Db9ScanKindTable);
+
+        dag.set_selection(db9_bool_const_expr(true));
+
+        let resp = block_on(copr.parse_and_handle_unary_request(
+            make_db9_unary_request(dag, range_start, range_end),
+            None,
+        ));
+        assert!(
+            resp.get_other_error().is_empty(),
+            "unexpected other_error: {}",
+            resp.get_other_error()
+        );
+
+        let ru_v2 = resp.get_exec_details_v2().get_ru_v2();
+        assert_eq!(
+            ru_v2
+                .get_executor_inputs()
+                .get_tikv_coprocessor_executor_work_total_batch_table_scan(),
+            1
+        );
+        assert_eq!(
+            ru_v2
+                .get_executor_inputs()
+                .get_tikv_coprocessor_executor_work_total_batch_selection(),
+            1
+        );
+        assert_eq!(ru_v2.get_coprocessor_executor_iterations(), 2);
+    }
+
+    #[test]
+    fn test_db9_index_scan_ru_v2_metrics_include_row_fetch() {
+        let db_id = 34;
+        let table_id = 44;
+        let index_id = 8;
+
+        let mut engine = TestKvEngine::new().unwrap();
+        let pk_bytes = crate::coprocessor::db9::test_encode_pk_bytes(vec![
+            crate::coprocessor::db9::TestStoredValue::Int64(9),
+        ]);
+        put_db9_committed_row(
+            &mut engine,
+            crate::coprocessor::db9::test_encode_table_data_key(db_id, table_id, &pk_bytes),
+            crate::coprocessor::db9::test_encode_row(vec![
+                crate::coprocessor::db9::TestStoredValue::Int64(9),
+                crate::coprocessor::db9::TestStoredValue::Text("alpha".to_owned()),
+            ]),
+            10,
+            11,
+        );
+        let index_key = crate::coprocessor::db9::test_encode_index_key(
+            db_id,
+            table_id,
+            index_id,
+            vec![crate::coprocessor::db9::TestStoredValue::Text(
+                "alpha".to_owned(),
+            )],
+            None,
+        );
+        put_db9_committed_row(&mut engine, index_key.clone(), pk_bytes, 130, 131);
+
+        let copr = build_db9_test_endpoint(engine.clone());
+        let mut dag = Db9DagRequest::default();
+        dag.set_codec_version(1);
+        dag.set_db_id(db_id);
+        dag.mut_table().set_table_id(table_id);
+        dag.mut_table()
+            .mut_columns()
+            .push(db9_column("id", Db9TypeKind::Db9TypeKindInt64));
+        dag.mut_table()
+            .mut_columns()
+            .push(db9_column("name", Db9TypeKind::Db9TypeKindText));
+        dag.mut_table()
+            .mut_indexes()
+            .push(db9_index(index_id, "name_idx", &["name"], false));
+        dag.mut_scan().set_kind(Db9ScanKind::Db9ScanKindIndex);
+        dag.mut_scan().set_index_id(index_id);
+        dag.mut_scan().set_require_row_fetch(true);
+        dag.set_selection(db9_bool_const_expr(true));
+
+        let resp = block_on(copr.parse_and_handle_unary_request(
+            make_db9_unary_request(
+                dag,
+                db9_test_scope_raw_key(&engine, index_key.clone()),
+                db9_test_scope_raw_key(
+                    &engine,
+                    crate::coprocessor::db9::test_prefix_end(&index_key),
+                ),
+            ),
+            None,
+        ));
+        assert!(
+            resp.get_other_error().is_empty(),
+            "unexpected other_error: {}",
+            resp.get_other_error()
+        );
+
+        let ru_v2 = resp.get_exec_details_v2().get_ru_v2();
+        assert_eq!(
+            ru_v2
+                .get_executor_inputs()
+                .get_tikv_coprocessor_executor_work_total_batch_index_scan(),
+            1
+        );
+        assert_eq!(
+            ru_v2
+                .get_executor_inputs()
+                .get_tikv_coprocessor_executor_work_total_batch_table_scan(),
+            1
+        );
+        assert_eq!(
+            ru_v2
+                .get_executor_inputs()
+                .get_tikv_coprocessor_executor_work_total_batch_selection(),
+            1
+        );
+        assert_eq!(ru_v2.get_coprocessor_executor_iterations(), 3);
+    }
+
+    #[test]
+    fn test_db9_index_scan_missing_row_fails_closed() {
+        let db_id = 35;
+        let table_id = 45;
+        let index_id = 9;
+
+        let mut engine = TestKvEngine::new().unwrap();
+        let pk_bytes = crate::coprocessor::db9::test_encode_pk_bytes(vec![
+            crate::coprocessor::db9::TestStoredValue::Int64(11),
+        ]);
+        let index_key = crate::coprocessor::db9::test_encode_index_key(
+            db_id,
+            table_id,
+            index_id,
+            vec![crate::coprocessor::db9::TestStoredValue::Text(
+                "alpha".to_owned(),
+            )],
+            None,
+        );
+        put_db9_committed_row(&mut engine, index_key.clone(), pk_bytes, 130, 131);
+
+        let copr = build_db9_test_endpoint(engine.clone());
+        let mut dag = Db9DagRequest::default();
+        dag.set_codec_version(1);
+        dag.set_db_id(db_id);
+        dag.mut_table().set_table_id(table_id);
+        dag.mut_table()
+            .mut_columns()
+            .push(db9_column("id", Db9TypeKind::Db9TypeKindInt64));
+        dag.mut_table()
+            .mut_columns()
+            .push(db9_column("name", Db9TypeKind::Db9TypeKindText));
+        dag.mut_table()
+            .mut_indexes()
+            .push(db9_index(index_id, "name_idx", &["name"], false));
+        dag.mut_scan().set_kind(Db9ScanKind::Db9ScanKindIndex);
+        dag.mut_scan().set_index_id(index_id);
+        dag.mut_scan().set_require_row_fetch(true);
+
+        let resp = block_on(copr.parse_and_handle_unary_request(
+            make_db9_unary_request(
+                dag,
+                db9_test_scope_raw_key(&engine, index_key.clone()),
+                db9_test_scope_raw_key(
+                    &engine,
+                    crate::coprocessor::db9::test_prefix_end(&index_key),
+                ),
+            ),
+            None,
+        ));
+        assert!(
+            resp.get_other_error()
+                .contains("DB9 index scan row fetch returned no row"),
+            "unexpected other_error: {}",
+            resp.get_other_error()
+        );
+    }
+
+    #[test]
+    fn test_db9_projection_eval_errors_are_recorded() {
+        let db_id = 32;
+        let table_id = 42;
+
+        let mut engine = TestKvEngine::new().unwrap();
+        put_db9_committed_row(
+            &mut engine,
+            crate::coprocessor::db9::test_encode_table_data_key(db_id, table_id, &[0, 1]),
+            crate::coprocessor::db9::test_encode_row(vec![
+                crate::coprocessor::db9::TestStoredValue::Text("alpha".to_owned()),
+            ]),
+            10,
+            11,
+        );
+        let (range_start, range_end) = db9_test_snapshot_range(&engine);
+        let copr = build_db9_test_endpoint(engine.clone());
+
+        let mut dag = Db9DagRequest::default();
+        dag.set_codec_version(1);
+        dag.set_db_id(db_id);
+        dag.mut_table().set_table_id(table_id);
+        dag.mut_scan().set_kind(Db9ScanKind::Db9ScanKindTable);
+        dag.mut_projections().push(db9_named_expr(
+            "unsupported",
+            db9_func_expr(
+                "substr",
+                Db9TypeKind::Db9TypeKindText,
+                vec![db9_column_expr(0, "name", Db9TypeKind::Db9TypeKindText)],
+            ),
+        ));
+
+        let resp = block_on(copr.parse_and_handle_unary_request(
+            make_db9_unary_request(dag, range_start, range_end),
+            None,
+        ));
+        assert!(
+            resp.get_other_error()
+                .contains("DB9 function 'substr' is not supported yet"),
+            "unexpected other_error: {}",
+            resp.get_other_error()
+        );
+    }
+
+    #[test]
+    fn test_db9_unary_response_respects_max_resp_size() {
+        let db_id = 33;
+        let table_id = 43;
+
+        let mut engine = TestKvEngine::new().unwrap();
+        put_db9_committed_row(
+            &mut engine,
+            crate::coprocessor::db9::test_encode_table_data_key(db_id, table_id, &[0, 1]),
+            crate::coprocessor::db9::test_encode_row(vec![
+                crate::coprocessor::db9::TestStoredValue::Text("x".repeat(256)),
+            ]),
+            10,
+            11,
+        );
+        let (range_start, range_end) = db9_test_snapshot_range(&engine);
+        let mut config = Config::default();
+        config.cop_max_resp_size = tikv_util::config::ReadableSize(64);
+        let copr = build_db9_test_endpoint_with_config(
+            engine.clone(),
+            config,
+            ConcurrencyManager::new(1.into()),
+        );
+
+        let mut dag = Db9DagRequest::default();
+        dag.set_codec_version(1);
+        dag.set_db_id(db_id);
+        dag.mut_table().set_table_id(table_id);
+        dag.mut_table()
+            .mut_columns()
+            .push(db9_column("payload", Db9TypeKind::Db9TypeKindText));
+        dag.mut_scan().set_kind(Db9ScanKind::Db9ScanKindTable);
+
+        let resp = block_on(copr.parse_and_handle_unary_request(
+            make_db9_unary_request(dag, range_start, range_end),
+            None,
+        ));
+        assert!(
+            resp.get_other_error()
+                .contains("exceeds coprocessor max_resp_size"),
+            "unexpected DB9 other_error: {}",
+            resp.get_other_error()
+        );
+    }
+
+    #[test]
+    fn test_db9_scan_kind_uses_dedicated_req_tags() {
+        assert_eq!(
+            db9_req_tag_from_scan_kind(kvproto::db9_coprocessor::Db9ScanKind::Db9ScanKindTable),
+            ReqTag::db9_select
+        );
+        assert_eq!(
+            db9_req_tag_from_scan_kind(kvproto::db9_coprocessor::Db9ScanKind::Db9ScanKindIndex),
+            ReqTag::db9_index
+        );
+        assert_eq!(
+            db9_req_tag_from_scan_kind(
+                kvproto::db9_coprocessor::Db9ScanKind::Db9ScanKindIndexRange
+            ),
+            ReqTag::db9_index
+        );
+        assert_eq!(
+            db9_req_tag_from_scan_kind(
+                kvproto::db9_coprocessor::Db9ScanKind::Db9ScanKindIndexBoundedRange
+            ),
+            ReqTag::db9_index
+        );
+        assert_eq!(
+            db9_req_tag_from_scan_kind(kvproto::db9_coprocessor::Db9ScanKind::Db9ScanKindInList),
+            ReqTag::db9_index
+        );
     }
 
     #[test]
@@ -2956,6 +5447,282 @@ mod tests {
         );
     }
 
+    #[test]
+    fn test_make_error_response_cpu_throttled() {
+        let msg = "[CPU throttle] Keyspace 1 request timeout during CPU token allocation";
+        let resp = make_error_response(Error::CpuThrottled(msg.to_string()));
+        let region_err = resp.get_region_error();
+        assert!(region_err.has_server_is_busy());
+        assert!(
+            region_err
+                .get_server_is_busy()
+                .reason
+                .contains("CPU throttled"),
+            "reason should contain CPU throttle info, got: {}",
+            region_err.get_server_is_busy().reason
+        );
+        assert!(
+            region_err.get_message().contains(msg),
+            "message should contain original error, got: {}",
+            region_err.get_message()
+        );
+    }
+
+    #[test]
+    fn test_low_priority_dag_cpu_throttled_by_global_bucket() {
+        let mut cpu_throttle_config = resource_control::CpuThrottleConfig::default();
+        cpu_throttle_config.enabled = true;
+        cpu_throttle_config.low_priority_dag_global_enabled = true;
+        cpu_throttle_config.low_priority_dag_global_ratio = 1.0;
+        cpu_throttle_config.estimated_cpu_per_request_us = 1_000;
+        cpu_throttle_config.enable_runtime_token_management = false;
+        cpu_throttle_config.enable_burst = false;
+        cpu_throttle_config.refill_interval_ms = 10_000;
+
+        let (copr, engine) = build_endpoint_with_cpu_throttle(
+            cpu_throttle_config,
+            1_000,
+            std::collections::HashMap::new(),
+            CoprReadPoolConfig {
+                low_concurrency: 2,
+                ..CoprReadPoolConfig::default_for_test()
+            },
+        );
+
+        let blocking_req_ctx =
+            make_req_ctx_with_priority(1, kvrpcpb::CommandPri::Low, Duration::from_secs(2));
+        let blocking_handler = Box::new(|_, _: &_| {
+            Ok(UnaryFixture::new_with_duration(Ok(coppb::Response::default()), 1_000).into_boxed())
+        });
+        let (tx, rx) = mpsc::channel();
+        let copr_clone = copr.clone();
+        let engine_clone = engine.clone();
+        thread::spawn(move || {
+            tx.send(run_tracked_unary_request(
+                copr_clone,
+                engine_clone,
+                blocking_req_ctx,
+                blocking_handler,
+            ))
+            .unwrap();
+        });
+        wait_for_low_priority_bucket_available(&copr, 0);
+
+        let throttled_req_ctx =
+            make_req_ctx_with_priority(1, kvrpcpb::CommandPri::Low, Duration::from_millis(500));
+        let throttled_handler =
+            Box::new(|_, _: &_| Ok(UnaryFixture::new(Ok(coppb::Response::default())).into_boxed()));
+        let err = run_tracked_unary_request(copr, engine, throttled_req_ctx, throttled_handler)
+            .unwrap_err();
+        match err {
+            Error::CpuThrottled(msg) => {
+                assert!(
+                    msg.contains("Low priority DAG global CPU quota exhausted"),
+                    "unexpected message: {}",
+                    msg
+                );
+            }
+            other => panic!("unexpected error: {:?}", other),
+        }
+
+        let first_resp = rx.recv().unwrap().unwrap();
+        assert!(first_resp.get_other_error().is_empty());
+    }
+
+    #[test]
+    fn test_normal_priority_dag_not_blocked_by_low_priority_bucket() {
+        let mut cpu_throttle_config = resource_control::CpuThrottleConfig::default();
+        cpu_throttle_config.enabled = true;
+        cpu_throttle_config.low_priority_dag_global_enabled = true;
+        cpu_throttle_config.low_priority_dag_global_ratio = 1.0;
+        cpu_throttle_config.estimated_cpu_per_request_us = 1_000;
+        cpu_throttle_config.enable_runtime_token_management = false;
+        cpu_throttle_config.enable_burst = false;
+        cpu_throttle_config.refill_interval_ms = 10_000;
+
+        let (copr, engine) = build_endpoint_with_cpu_throttle(
+            cpu_throttle_config,
+            1_000,
+            std::collections::HashMap::new(),
+            CoprReadPoolConfig {
+                low_concurrency: 2,
+                normal_concurrency: 2,
+                ..CoprReadPoolConfig::default_for_test()
+            },
+        );
+
+        let low_req_ctx =
+            make_req_ctx_with_priority(1, kvrpcpb::CommandPri::Low, Duration::from_secs(2));
+        let low_handler = Box::new(|_, _: &_| {
+            Ok(UnaryFixture::new_with_duration(Ok(coppb::Response::default()), 1_000).into_boxed())
+        });
+        let (tx, rx) = mpsc::channel();
+        let copr_clone = copr.clone();
+        let engine_clone = engine.clone();
+        thread::spawn(move || {
+            tx.send(run_tracked_unary_request(
+                copr_clone,
+                engine_clone,
+                low_req_ctx,
+                low_handler,
+            ))
+            .unwrap();
+        });
+        wait_for_low_priority_bucket_available(&copr, 0);
+
+        let normal_req_ctx =
+            make_req_ctx_with_priority(1, kvrpcpb::CommandPri::Normal, Duration::from_millis(500));
+        let normal_handler =
+            Box::new(|_, _: &_| Ok(UnaryFixture::new(Ok(coppb::Response::default())).into_boxed()));
+        let resp = run_tracked_unary_request(copr, engine, normal_req_ctx, normal_handler).unwrap();
+
+        assert!(
+            !resp.has_region_error(),
+            "normal priority request should bypass low-priority bucket: {:?}",
+            resp.get_region_error()
+        );
+        assert!(resp.get_other_error().is_empty());
+
+        let low_resp = rx.recv().unwrap().unwrap();
+        assert!(low_resp.get_other_error().is_empty());
+    }
+
+    #[test]
+    fn test_low_priority_dag_keyspace_wait_respects_deadline() {
+        let mut cpu_throttle_config = resource_control::CpuThrottleConfig::default();
+        cpu_throttle_config.enabled = true;
+        cpu_throttle_config.low_priority_dag_global_enabled = true;
+        cpu_throttle_config.low_priority_dag_global_ratio = 1.0;
+        cpu_throttle_config.estimated_cpu_per_request_us = 1_000;
+        cpu_throttle_config.enable_runtime_token_management = false;
+        cpu_throttle_config.enable_burst = false;
+        cpu_throttle_config.refill_interval_ms = 10_000;
+
+        let (copr, engine) = build_endpoint_with_cpu_throttle(
+            cpu_throttle_config,
+            10_000,
+            std::collections::HashMap::new(),
+            CoprReadPoolConfig {
+                low_concurrency: 2,
+                ..CoprReadPoolConfig::default_for_test()
+            },
+        );
+
+        let keyspace_read_limiter =
+            KeyspaceReadLimiter::new(1, Duration::from_secs(1), Duration::from_secs(5));
+        keyspace_read_limiter.set_speed_limit(Some(1.0), None);
+        keyspace_read_limiter.consume_request();
+
+        let req_ctx =
+            make_req_ctx_with_priority(1, kvrpcpb::CommandPri::Low, Duration::from_millis(50));
+        let handler =
+            Box::new(|_, _: &_| Ok(UnaryFixture::new(Ok(coppb::Response::default())).into_boxed()));
+
+        let start = std::time::Instant::now();
+        let err = run_tracked_unary_request_with_limiters(
+            copr,
+            engine,
+            req_ctx,
+            handler,
+            None,
+            Some(keyspace_read_limiter),
+        )
+        .unwrap_err();
+
+        assert!(matches!(err, Error::DeadlineExceeded));
+        assert_lt!(start.elapsed(), Duration::from_millis(300));
+    }
+
+    #[test]
+    fn test_low_priority_batch_dag_throttled_by_global_bucket() {
+        let mut cpu_throttle_config = resource_control::CpuThrottleConfig::default();
+        cpu_throttle_config.enabled = true;
+        cpu_throttle_config.low_priority_dag_global_enabled = true;
+        cpu_throttle_config.low_priority_dag_global_ratio = 1.0;
+        cpu_throttle_config.estimated_cpu_per_request_us = 1_000;
+        cpu_throttle_config.enable_runtime_token_management = false;
+        cpu_throttle_config.enable_burst = false;
+        cpu_throttle_config.refill_interval_ms = 10_000;
+
+        let mut keyspace_cpu_us = std::collections::HashMap::new();
+        keyspace_cpu_us.insert(1, 2_000);
+        let (copr, engine) = build_endpoint_with_cpu_throttle(
+            cpu_throttle_config,
+            1_000,
+            keyspace_cpu_us,
+            CoprReadPoolConfig {
+                low_concurrency: 2,
+                normal_concurrency: 2,
+                ..CoprReadPoolConfig::default_for_test()
+            },
+        );
+
+        let blocking_req_ctx =
+            make_req_ctx_with_priority(1, kvrpcpb::CommandPri::Low, Duration::from_secs(2));
+        let blocking_handler = Box::new(|_, _: &_| {
+            Ok(UnaryFixture::new_with_duration(Ok(coppb::Response::default()), 1_000).into_boxed())
+        });
+        let (tx, rx) = mpsc::channel();
+        let copr_clone = copr.clone();
+        let engine_clone = engine.clone();
+        thread::spawn(move || {
+            tx.send(run_tracked_unary_request(
+                copr_clone,
+                engine_clone,
+                blocking_req_ctx,
+                blocking_handler,
+            ))
+            .unwrap();
+        });
+        wait_for_low_priority_bucket_available(&copr, 0);
+
+        let req = make_batch_dag_request(1, kvrpcpb::CommandPri::Low, 200);
+        let resp = block_on(copr.parse_and_handle_unary_request(req, None));
+        assert!(
+            resp.get_region_error()
+                .get_server_is_busy()
+                .reason
+                .contains("Low priority DAG global CPU quota exhausted"),
+            "main request should be throttled by low-priority bucket: {:?}",
+            resp.get_region_error()
+        );
+        assert_eq!(resp.get_batch_responses().len(), 1);
+        let batch_resp = &resp.get_batch_responses()[0];
+        assert!(
+            batch_resp
+                .get_region_error()
+                .get_server_is_busy()
+                .reason
+                .contains("Low priority DAG global CPU quota exhausted"),
+            "batch request should be throttled by low-priority bucket: {:?}",
+            batch_resp.get_region_error()
+        );
+
+        let blocking_resp = rx.recv().unwrap().unwrap();
+        assert!(blocking_resp.get_other_error().is_empty());
+    }
+
+    #[test]
+    fn test_make_error_delegate_response_cpu_throttled() {
+        let msg = "[CPU throttle] Request timeout waiting for CPU tokens";
+        let resp = make_error_delegate_response(Error::CpuThrottled(msg.to_string()));
+        let region_err = resp.get_region_error();
+        assert!(region_err.has_server_is_busy());
+        assert!(
+            region_err
+                .get_server_is_busy()
+                .reason
+                .contains("CPU throttled"),
+            "reason should contain CPU throttle info, got: {}",
+            region_err.get_server_is_busy().reason
+        );
+        assert!(
+            region_err.get_message().contains(msg),
+            "message should contain original error, got: {}",
+            region_err.get_message()
+        );
+    }
+
     // A default ReqContext that support to access another snapshot in a
     // request. It can be used to create an not None value of
     // Option<EngineSnapshotStoreAccessor>
@@ -3457,5 +6224,25 @@ mod tests {
             assert_eq!(key, b"key".to_vec());
             true
         });
+    }
+
+    #[test]
+    fn test_make_error_batch_response_cpu_throttled() {
+        let msg = "[CPU throttle] Low priority DAG global CPU quota exhausted";
+        let mut resp = coppb::StoreBatchTaskResponse::new();
+        make_error_batch_response(&mut resp, Error::CpuThrottled(msg.to_string()));
+
+        let region_err = resp.get_region_error();
+        assert!(region_err.has_server_is_busy());
+        assert!(
+            region_err.get_server_is_busy().reason.contains(msg),
+            "reason should contain original CPU throttle info, got: {}",
+            region_err.get_server_is_busy().reason
+        );
+        assert!(
+            region_err.get_message().contains(msg),
+            "message should contain original CPU throttle info, got: {}",
+            region_err.get_message()
+        );
     }
 }

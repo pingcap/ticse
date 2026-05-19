@@ -1,4 +1,5 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2023 PingCAP, Inc.
 
 use std::{thread, time::Duration};
 
@@ -10,8 +11,6 @@ use crate::cases::alloc_node_id;
 
 #[test]
 fn test_retry_failed_flush() {
-    test_util::init_log_for_test();
-
     for flush_fp in [
         "kvengine_flush_normal",
         "rfstore::util::alloc_id_async_timeout",
@@ -52,7 +51,6 @@ fn test_retry_failed_flush() {
 
 #[test]
 fn test_resume_failed_compaction() {
-    test_util::init_log_for_test();
     let node_id = alloc_node_id();
     let mut cluster = ServerCluster::new(vec![node_id], |_, cfg| {
         cfg.rocksdb.writecf.write_buffer_size = ReadableSize::kb(4);

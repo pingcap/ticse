@@ -1,4 +1,4 @@
-// Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2025 PingCAP, Inc.
 
 use std::assert_matches::assert_matches;
 
@@ -14,7 +14,6 @@ use crate::cases::i_to_key;
 
 #[test]
 fn test_undetermined_write_err() {
-    test_util::init_log_for_test();
     let cluster = ServerCluster::new(alloc_node_id_vec(1), |_, _| {});
     cluster.wait_region_replicated(&[], 1);
     let mut client = cluster.new_client();
@@ -51,8 +50,7 @@ fn test_undetermined_write_err() {
 #[test]
 fn test_raftkv_early_error_report() {
     test_util::init_log_for_test();
-    let nodes = alloc_node_id_vec(1);
-    let cluster = ServerCluster::new(nodes.clone(), |_, _| {});
+    let cluster = ServerCluster::new(alloc_node_id_vec(1), |_, _| {});
     cluster.wait_region_replicated(&[], 1);
     let mut client = cluster.new_client();
 
@@ -85,7 +83,6 @@ fn test_raftkv_early_error_report() {
 
 #[test]
 fn test_scheduler_shard_is_active() {
-    test_util::init_log_for_test();
     let nodes = alloc_node_id_vec(3);
     let cluster = ServerCluster::new(nodes.clone(), |_, _| {});
     cluster.wait_region_replicated(&[], 3);

@@ -1,4 +1,5 @@
 // Copyright 2017 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2022 PingCAP, Inc.
 
 #[cfg(target_os = "linux")]
 mod cgroup;
@@ -174,11 +175,16 @@ pub fn register_memory_usage_throttling_level(mark: u64) {
     MEMORY_USAGE_THROTTLING_LEVEL.store(mark, Ordering::Release);
 }
 
+/// Returns the currently registered throttling level.
+pub fn memory_usage_throttling_level() -> u64 {
+    MEMORY_USAGE_THROTTLING_LEVEL.load(Ordering::Acquire)
+}
+
 /// Returns the memory usage over the throttling level and the throttling level.
 pub fn memory_usage_over_throttling_level()
 -> Option<(u64 /* overshoot */, u64 /* throttling level */)> {
     let usage = get_global_memory_usage();
-    let throttling_level = MEMORY_USAGE_THROTTLING_LEVEL.load(Ordering::Acquire);
+    let throttling_level = memory_usage_throttling_level();
     if usage <= throttling_level {
         None
     } else {

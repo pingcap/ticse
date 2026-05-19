@@ -1,4 +1,5 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2022 PingCAP, Inc.
 
 use std::{
     collections::HashSet,
@@ -403,7 +404,7 @@ impl GcWorker {
             info!("loop start: {}", start_after);
             let (files, _, next_start_after) =
                 self.dfs.list(start_after.as_str(), None, None).await?;
-            info!("listed {} files", files.len());
+            let files_len = files.len();
             let file_objs = files
                 .into_iter()
                 .filter_map(|obj| {
@@ -415,6 +416,11 @@ impl GcWorker {
                 })
                 .collect::<Vec<_>>();
 
+            info!(
+                "listed {} files, {} after filtered",
+                files_len,
+                file_objs.len()
+            );
             let mut objs_len = 0;
             for s3_obj in file_objs {
                 let in_whitelist = self.file_types_whitelist.contains(&s3_obj.ftype);

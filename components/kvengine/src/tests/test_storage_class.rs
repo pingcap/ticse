@@ -1,4 +1,4 @@
-// Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2025 PingCAP, Inc.
 
 use std::{rc::Rc, time::Duration};
 
@@ -217,6 +217,7 @@ fn test_stats_and_gc() {
             KEYSPACE_PREFIX_LEN,
             engine.opts.clone(),
             &engine.master_key,
+            engine.get_encryption_key_manager(),
         );
 
         let mut cf_builder = ShardCfBuilder::new(WRITE_CF);

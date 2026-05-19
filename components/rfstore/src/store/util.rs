@@ -1,4 +1,5 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2022 PingCAP, Inc.
 
 use std::{
     collections::HashMap,
@@ -16,6 +17,7 @@ use bytes::{Buf, BufMut};
 use cloud_encryption::EncryptionKey;
 use futures::executor::block_on;
 use futures_util::compat::Future01CompatExt;
+use kvenginepb::EncryptionMeta;
 use kvproto::{metapb, raft_cmdpb::RaftCmdRequest};
 use protobuf::Message;
 use raft_proto::eraftpb;
@@ -30,10 +32,14 @@ use tikv_util::{
     time::{Instant, InstantExt},
     timer::GLOBAL_TIMER_HANDLE,
 };
+use trace_event::types::EventFieldValue;
 
 use crate::{
     Error, RaftRouter, Result,
-    store::{ProposalContext, SPLIT_FLAG_ENCRYPTION_KEYS, StoreMsg},
+    store::{
+        ProposalContext, SPLIT_FLAG_ENCRYPTION_KEYS, SPLIT_FLAG_ENCRYPTION_METAS, StoreMsg,
+        metrics::RAFT_ENTRY_CRYPT_DURATION,
+    },
 };
 
 /// WARNING: `NORMAL_REQ_CHECK_VER` and `NORMAL_REQ_CHECK_CONF_VER` **MUST NOT**
@@ -233,15 +239,19 @@ pub fn parse_raft_cmd(
     let proposal_ctx = ProposalContext::from_bytes(entry.get_context());
     let index = entry.index;
     if proposal_ctx.contains(ProposalContext::ENCRYPTED) {
-        let key_ver = data.get_u32();
+        let timer = tikv_util::time::Instant::now_coarse();
+        let encryption_header = data.get_u32();
+        let encryption_key = encryption_key
+            .unwrap()
+            .switch_if_header_mismatch(encryption_header)
+            .unwrap();
         decryption_buf.truncate(0);
-        encryption_key.unwrap().decrypt(
-            data,
-            tag.id_ver.id(),
-            entry.index as u32,
-            key_ver,
-            decryption_buf,
-        );
+        encryption_key.decrypt(data, tag.id_ver.id(), entry.index as u32, decryption_buf);
+        if !encryption_key.is_noop() {
+            RAFT_ENTRY_CRYPT_DURATION
+                .decrypt
+                .observe(timer.saturating_elapsed().as_secs_f64());
+        }
         parse_data_at(decryption_buf, index, tag)
     } else {
         parse_data_at(data, index, tag)
@@ -286,6 +296,12 @@ impl From<kvengine::ShardTag> for PeerTag {
             store_id: tag.engine_id,
             id_ver: RegionIdVer::new(tag.id_ver.id, tag.id_ver.ver),
         }
+    }
+}
+
+impl trace_event::types::AsEventFieldValue for PeerTag {
+    fn as_event_field_value(self) -> EventFieldValue {
+        EventFieldValue::String(format!("{}", self))
     }
 }
 
@@ -368,6 +384,37 @@ pub(crate) fn decode_split_flag_encryption_keys(mut flag_data: &[u8]) -> HashMap
         num_keys -= 1;
     }
     keyspace_encryption_keys
+}
+
+pub(crate) fn encode_split_flag_encryption_metas(encryption_metas: Vec<EncryptionMeta>) -> Vec<u8> {
+    let mut buf = vec![];
+    buf.put_u64(SPLIT_FLAG_ENCRYPTION_METAS);
+    buf.put_u32(encryption_metas.len() as u32);
+    for encryption_meta in encryption_metas {
+        let encoded = encryption_meta.write_to_bytes().unwrap();
+        buf.put_u32(encoded.len() as u32);
+        buf.extend_from_slice(&encoded);
+    }
+    buf
+}
+
+pub(crate) fn decode_split_flag_encryption_metas(
+    mut flag_data: &[u8],
+) -> HashMap<u32, EncryptionMeta> {
+    let mut keyspace_encryption_metas = HashMap::new();
+    let flag = flag_data.get_u64();
+    assert_eq!(flag, SPLIT_FLAG_ENCRYPTION_METAS);
+    let mut num_keys = flag_data.get_u32();
+    while num_keys > 0 {
+        let key_len = flag_data.get_u32() as usize;
+        let key_bytes = &flag_data[..key_len];
+        let mut encryption_meta = EncryptionMeta::default();
+        encryption_meta.merge_from_bytes(key_bytes).unwrap();
+        keyspace_encryption_metas.insert(encryption_meta.keyspace_id, encryption_meta);
+        flag_data = &flag_data[key_len..];
+        num_keys -= 1;
+    }
+    keyspace_encryption_metas
 }
 
 pub struct PdIdAllocator {
@@ -561,6 +608,7 @@ impl<
 
 #[cfg(test)]
 mod tests {
+    use protobuf::Message;
     use tikv_util::sys::thread::StdThreadBuildWrapper;
 
     use super::*;
@@ -601,5 +649,31 @@ mod tests {
             }
         }
         assert_eq!(prefix, cpu_ref.thread_prefix());
+    }
+
+    #[test]
+    fn test_split_flag_encryption_meta_roundtrip() {
+        let mut meta1 = EncryptionMeta::default();
+        meta1.set_keyspace_id(11);
+        meta1.mut_current().set_file_id(101);
+        meta1.mut_current().set_data_key_id(7);
+
+        let mut meta2 = EncryptionMeta::default();
+        meta2.set_keyspace_id(22);
+        meta2.mut_current().set_file_id(202);
+        meta2.mut_current().set_data_key_id(8);
+
+        let encoded = encode_split_flag_encryption_metas(vec![meta1.clone(), meta2.clone()]);
+        let decoded = decode_split_flag_encryption_metas(&encoded);
+
+        assert_eq!(decoded.len(), 2);
+        assert_eq!(
+            decoded.get(&11).unwrap().write_to_bytes().unwrap(),
+            meta1.write_to_bytes().unwrap()
+        );
+        assert_eq!(
+            decoded.get(&22).unwrap().write_to_bytes().unwrap(),
+            meta2.write_to_bytes().unwrap()
+        );
     }
 }

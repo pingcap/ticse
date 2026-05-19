@@ -1,4 +1,5 @@
 // Copyright 2019 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2022 PingCAP, Inc.
 
 use std::{
     collections::HashMap,
@@ -67,6 +68,24 @@ fn test_update_config() {
     let res = cfg_controller.update(change("raft-log-gc-threshold", "10MB"));
     res.unwrap_err();
     assert_eq!(cfg_controller.get_current(), cfg);
+}
+
+#[test]
+fn test_update_config_txn_file_lock_limit() {
+    let (mut cfg, _dir) = TikvConfig::with_tmp().unwrap();
+    cfg.validate().unwrap();
+    let cfg_controller = ConfigController::new(cfg);
+
+    cfg_controller
+        .update(change("storage.max-txn-file-locks-per-region", "0"))
+        .unwrap();
+    assert_eq!(
+        cfg_controller
+            .get_current()
+            .storage
+            .max_txn_file_locks_per_region,
+        0
+    );
 }
 
 #[test]

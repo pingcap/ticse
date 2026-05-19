@@ -1,4 +1,5 @@
 // Copyright 2017 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2022 PingCAP, Inc.
 
 use std::{fs::File, io::Read, iter::FromIterator, path::PathBuf};
 
@@ -675,6 +676,7 @@ fn test_serde_custom_tikv_config() {
         reserve_space: ReadableSize::gb(10),
         reserve_raft_space: ReadableSize::gb(2),
         enable_async_apply_prewrite: true,
+        max_txn_file_locks_per_region: 0,
         check_backup_ts: false,
         api_version: 1,
         enable_ttl: true,

@@ -1,4 +1,5 @@
 // Copyright 2019 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2022 PingCAP, Inc.
 
 mod client;
 mod config;
@@ -14,7 +15,7 @@ use std::{
     thread::JoinHandle,
 };
 
-use kvproto::metapb::RegionEpoch;
+use kvproto::{deadlock::WaitForEntry, metapb::RegionEpoch};
 use pd_client::PdClient;
 use raftstore::coprocessor::CoprocessorHost;
 use security::SecurityManager;
@@ -291,8 +292,12 @@ impl LockManagerTrait for LockManager {
         self.waiter_count.load(Ordering::SeqCst) > 0
     }
 
-    fn dump_wait_for_entries(&self, cb: waiter_manager::Callback) {
-        self.waiter_mgr_scheduler.dump_wait_table(cb);
+    fn dump_wait_for_entries(
+        &self,
+        filter: Option<Box<dyn Fn(&WaitForEntry) -> bool + Send>>,
+        cb: waiter_manager::Callback,
+    ) {
+        self.waiter_mgr_scheduler.dump_wait_table(filter, cb);
     }
 }
 

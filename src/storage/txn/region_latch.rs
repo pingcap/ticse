@@ -1,4 +1,4 @@
-// Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2024 PingCAP, Inc.
 
 use std::sync::Arc;
 
@@ -262,8 +262,8 @@ mod tests {
     use kvengine::{
         GLOBAL_SHARD_END_KEY, UserMeta,
         table::{
-            InnerKey, OP_PUT, TxnChunk, TxnChunkBuilder, TxnCtx, TxnFileId, file::InMemFile,
-            sstable::BlockCache,
+            InnerKey, OP_PUT, PessimisticAction, TXN_FILE_FORMAT_V2, TxnChunk, TxnChunkBuilder,
+            TxnCtx, TxnFileId, file::InMemFile, sstable::BlockCache,
         },
         util::test_util::KeyBuilder,
     };
@@ -396,10 +396,15 @@ mod tests {
     }
 
     fn make_txn_chunk(start: usize, end: usize, chunk_id: u64, kb: &KeyBuilder) -> TxnChunk {
-        let mut txn_chunk_builder = TxnChunkBuilder::new(chunk_id, 64, None);
+        let mut txn_chunk_builder = TxnChunkBuilder::new(chunk_id, 64, None, TXN_FILE_FORMAT_V2);
         for i in start..end {
             let key = kb.i_to_key(i);
-            txn_chunk_builder.add_entry(InnerKey::from_outer_key(&key), OP_PUT, &key);
+            txn_chunk_builder.add_entry(
+                InnerKey::from_outer_key(&key),
+                OP_PUT,
+                PessimisticAction::SkipCheck,
+                &key,
+            );
         }
         let mut buf = vec![];
         txn_chunk_builder.finish(&mut buf);

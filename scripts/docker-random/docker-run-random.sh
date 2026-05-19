@@ -35,6 +35,7 @@ show_help() {
 	echo "  --no-rebuild-image                     Do NOT rebuild the testing Docker image"
 	echo "  --keep-tmp-on-error                    Keep temporary data on error for debugging"
 	echo "  --memory-profile                       Enable memory profiling"
+	echo "  --serverless   <0/1>                   Set FOR_SERVERLESS for random tests (default: 1)"
 	echo "  --test-duration 600                    Set the duration of test in seconds"
 }
 
@@ -61,6 +62,10 @@ while [[ $# -gt 0 ]]; do
 		RUN_ARGS+=("--test-duration" "$2")
 		shift
 		;;
+	--serverless)
+		RUN_ARGS+=("--serverless" "$2")
+		shift
+		;;
 	--tidb-version)
 		TIDB_VERSION="$2"
 		shift
@@ -85,6 +90,10 @@ while [[ $# -gt 0 ]]; do
 		;;
 	--no-txn-file)
 		RUN_ARGS+=("--no-txn-file")
+		;;
+	--txn-file-pessimistic)
+		RUN_ARGS+=("--txn-file-pessimistic" "$2")
+		shift
 		;;
 	--no-remote-cop)
 		RUN_ARGS+=("--no-remote-cop")
@@ -164,6 +173,10 @@ while [[ $# -gt 0 ]]; do
 		;;
 	--rep-debug-log)
 		RUN_ARGS+=("--rep-debug-log")
+		;;
+	--rep-lazy-load-shards-ratio)
+		RUN_ARGS+=("--rep-lazy-load-shards-ratio" "$2")
+		shift
 		;;
 	--help)
 		show_help

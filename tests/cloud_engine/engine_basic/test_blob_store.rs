@@ -1,4 +1,4 @@
-// Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2023 PingCAP, Inc.
 
 use std::time::Duration;
 
@@ -19,7 +19,6 @@ use crate::{alloc_node_id, i_to_key_with_keyspace, i_to_val_with_size};
 
 #[test]
 fn test_per_keyspace_config() {
-    test_util::init_log_for_test();
     let mut nodes = vec![];
     let node_cnt = 3;
     for _ in 0..node_cnt {

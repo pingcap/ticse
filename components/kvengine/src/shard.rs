@@ -1,4 +1,5 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2022 PingCAP, Inc.
 
 use std::{
     cmp,
@@ -15,7 +16,10 @@ use std::{
 
 use api_version::{ApiV2, api_v2::KEYSPACE_PREFIX_LEN};
 use bytes::{Buf, BufMut, Bytes};
-use cloud_encryption::{EncryptionKey, MasterKey};
+use cloud_encryption::{
+    EncryptionKey, EncryptionKeyManager, EncryptionMethod, MasterKey,
+    current_data_key_from_encryption_meta_bytes,
+};
 use kvenginepb::{self as pb, TxnFileRef};
 use quick_cache::sync::Cache;
 use rand::Rng;
@@ -129,6 +133,7 @@ pub struct Shard {
     pub(crate) estimated_ia_kv_size: AtomicU64,
     pub(crate) estimated_columnar_size: AtomicU64,
     pub(crate) estimated_columnar_kv_size: AtomicU64,
+    pub(crate) store_usage_stats: RwLock<ShardStoreUsageStats>,
 
     pub(crate) sst_max_ts: AtomicU64, // the max_ts of sst files (mem-tables excluded)
 
@@ -204,6 +209,7 @@ pub const TXN_FILE_REF: &str = "_txn_file_ref";
 // during flush.
 pub const DEL_PREFIXES_KEY: &str = "_del_prefixes";
 pub const ENCRYPTION_KEY: &str = "_encryption";
+pub const ENCRYPTION_META_KEY: &str = "_encryption_meta";
 pub const STORAGE_CLASS_KEY: &str = "_storage_class";
 
 // Note: TERM_KEY should not be flushed during initial flush, to keep
@@ -268,9 +274,14 @@ impl Shard {
         inner_key_off: usize,
         opt: Arc<Options>,
         master_key: &MasterKey,
+        encryption_key_manager: Arc<EncryptionKeyManager>,
     ) -> Self {
-        let encryption_key = get_shard_property(ENCRYPTION_KEY, props)
-            .map(|v| master_key.decrypt_encryption_key(&v).unwrap());
+        let encryption_key =
+            encryption_key_from_shard_properties(props, encryption_key_manager.clone(), master_key);
+        if let Some(encryption_key) = &encryption_key {
+            let _ = encryption_key_manager
+                .register_current_key_for_shard(props.shard_id, encryption_key.clone());
+        }
         let limiter = RegionLimiter::new(
             opt.flow_control.region_memtable_limiter_options(),
             opt.flow_control.region_l0table_limiter_options(),
@@ -297,6 +308,7 @@ impl Shard {
             estimated_ia_kv_size: Default::default(),
             estimated_columnar_size: Default::default(),
             estimated_columnar_kv_size: Default::default(),
+            store_usage_stats: RwLock::new(ShardStoreUsageStats::default()),
             sst_max_ts: Default::default(),
             lv2plus_max_ts: Default::default(),
             lv2plus_tombs: Default::default(),
@@ -343,6 +355,7 @@ impl Shard {
         cs: &pb::ChangeSet,
         opt: Arc<Options>,
         master_key: &MasterKey,
+        encryption_key_manager: Arc<EncryptionKeyManager>,
     ) -> Self {
         let snap = cs.get_snapshot();
         let range = ShardRange::from_snap(snap);
@@ -354,6 +367,7 @@ impl Shard {
             snap.inner_key_off as usize,
             opt,
             master_key,
+            encryption_key_manager,
         );
         if !cs.has_parent() {
             store_bool(&shard.initial_flushed, true);
@@ -439,10 +453,10 @@ impl Shard {
             if !write_cf_only {
                 lock_txn_file_refs = collect_snap_lock_txn_file_refs(snap);
             }
-            box_try!(
-                get_shard_property(ENCRYPTION_KEY, snap.get_properties())
-                    .map(|v| ctx.master_key.decrypt_encryption_key(&v))
-                    .transpose()
+            encryption_key_from_shard_properties(
+                snap.get_properties(),
+                ctx.encryption_key_manager.clone(),
+                &ctx.master_key,
             )
         } else {
             None
@@ -574,7 +588,13 @@ impl Shard {
         let mut opts = Options::default();
         opts.read_columnar = ctx.read_columnar;
 
-        let mut shard = Shard::new_for_ingest(0, &cs, Arc::new(opts), &ctx.master_key);
+        let mut shard = Shard::new_for_ingest(
+            0,
+            &cs,
+            Arc::new(opts),
+            &ctx.master_key,
+            ctx.encryption_key_manager.clone(),
+        );
         let mut builder = ShardDataBuilder::new(shard.get_data());
         builder.set_mem_tbls(mem_tbls);
         create_snapshot_tables(
@@ -690,10 +710,32 @@ impl Shard {
     pub fn refresh_estimated_size_and_entries(&self) {
         let data = self.get_data();
         let sc_spec = self.get_storage_class_spec();
+        let shard_bound = self.data_bound();
 
-        let mut lv_stats = data.get_l0_stats();
+        let l0_stats = data.get_l0_stats();
+        let mut lv_stats = l0_stats.clone();
+        let mut store_usage_stats = ShardStoreUsageStats {
+            l0_table_size: l0_stats.data_size,
+            ..Default::default()
+        };
+        for l0_tbl in data.l0_tbls.as_slice() {
+            for cf in 0..NUM_CFS {
+                let Some(cf_tbl) = l0_tbl.get_cf(cf) else {
+                    continue;
+                };
+                if shard_bound.contains_bound(cf_tbl.data_bound()) {
+                    store_usage_stats.in_mem_filter_size += cf_tbl.in_mem_filter_size();
+                } else {
+                    store_usage_stats.in_mem_filter_size += cf_tbl.in_mem_filter_size() / 2;
+                }
+            }
+        }
         data.for_each_level(|cf, l| {
-            lv_stats.add(&data.get_level_stats(cf, l, &sc_spec), cf);
+            let level_stats = data.get_level_stats(cf, l, &sc_spec);
+            lv_stats.add(&level_stats, cf);
+            store_usage_stats.cf_level_sizes[cf][l.level - 1] = level_stats.data_size;
+            store_usage_stats.in_mem_index_size += level_stats.in_mem_index_size;
+            store_usage_stats.in_mem_filter_size += level_stats.in_mem_filter_size;
             false
         });
 
@@ -701,6 +743,26 @@ impl Shard {
             lv_stats.add(&data.get_columnar_level_stats(cl.level), WRITE_CF);
             false
         });
+
+        let mut vector_index_size = 0;
+        for vi in data.vector_indexes.get_all() {
+            for file in &vi.files {
+                vector_index_size += file.file_size();
+            }
+        }
+
+        let mut fts_size = 0;
+        for file in data.fts_levels.l0() {
+            fts_size += file.file().size();
+        }
+        for file in data.fts_levels.l1() {
+            fts_size += file.file().size();
+        }
+        for files in data.fts_levels.l2().values() {
+            for file in files {
+                fts_size += file.file().size();
+            }
+        }
 
         store_u64(
             &self.estimated_size,
@@ -728,6 +790,18 @@ impl Shard {
             lv_stats.lv1plus_min_max_lock_ts,
         );
         store_u64(&self.lv1_min_max_extra_ts, lv_stats.lv1_min_max_extra_ts);
+
+        store_usage_stats.total_data_size = l0_stats.data_size + lv_stats.columnar_size;
+        for cf in 0..NUM_CFS {
+            for level in 0..CF_LEVELS[cf] {
+                store_usage_stats.total_data_size += store_usage_stats.cf_level_sizes[cf][level];
+            }
+        }
+        store_usage_stats.total_data_size += vector_index_size + fts_size;
+        store_usage_stats.ia.data_size = lv_stats.ia_data_size;
+        store_usage_stats.ia.kv_size = lv_stats.ia_kv_size;
+        store_usage_stats.ia.num_shards = usize::from(sc_spec.is_specified());
+        *self.store_usage_stats.write().unwrap() = store_usage_stats;
 
         data.refresh_for_limiter(&self.tag());
     }
@@ -2089,7 +2163,11 @@ impl Shard {
     ) {
         let guard = self.data.read().unwrap();
         let mem_tbl = &guard.mem_tbls[0];
-        (mem_tbl.size(), mem_tbl.unpersisted_props_size())
+        let mut size = mem_tbl.size();
+        if guard.prepend_keyspace_id().is_some() {
+            size += (mem_tbl.skip_list_entries() * KEYSPACE_PREFIX_LEN) as u64;
+        }
+        (size, mem_tbl.unpersisted_props_size())
     }
 
     pub fn get_writable_mem_table(&self) -> memtable::CfTable {
@@ -2373,6 +2451,47 @@ impl Shard {
             }
         }
     }
+}
+
+/// Returns the encryption key for a shard from its properties.
+/// - `ENCRYPTION_META_KEY` is the additive CMEK format.
+/// - `ENCRYPTION_KEY` is the legacy exported-key format.
+///
+/// If both properties exist unexpectedly, prefer `ENCRYPTION_META_KEY` and
+/// warn so the shard can keep running while operators investigate. This path
+/// does not treat the process latch as authoritative; it just prefers metadata
+/// first and otherwise falls back to the legacy key.
+pub fn encryption_key_from_shard_properties(
+    props: &kvenginepb::Properties,
+    encryption_key_manager: Arc<EncryptionKeyManager>,
+    legacy_master_key: &MasterKey,
+) -> Option<EncryptionKey> {
+    let encryption_meta = get_shard_property(ENCRYPTION_META_KEY, props);
+    let legacy_key = get_shard_property(ENCRYPTION_KEY, props);
+
+    if encryption_meta.is_some() && legacy_key.is_some() {
+        warn!(
+            "shard carries both encryption property formats, prefer ENCRYPTION_META_KEY";
+            "shard_id" => props.shard_id,
+            "preferred" => ENCRYPTION_META_KEY,
+            "ignored" => ENCRYPTION_KEY,
+        );
+    }
+
+    let (mode, value) = encryption_meta
+        .map(|value| (EncryptionMethod::Metadata, value))
+        .or_else(|| legacy_key.map(|value| (EncryptionMethod::Legacy, value)))?;
+    encryption_key_manager.set_mode_if_unset(mode);
+
+    Some(match mode {
+        EncryptionMethod::Metadata => {
+            current_data_key_from_encryption_meta_bytes(encryption_key_manager, &value)
+                .expect("failed to get key from ENCRYPTION_META_KEY")
+        }
+        EncryptionMethod::Legacy => legacy_master_key
+            .decrypt_encryption_key(&value)
+            .expect("failed to get key from ENCRYPTION_KEY"),
+    })
 }
 
 impl BoundedDataSet for Shard {
@@ -2975,6 +3094,8 @@ impl ShardDataCore {
                 stats.data_size += tbl.size() / 2;
                 stats.blob_size += tbl.in_use_total_blob_size / 2;
                 stats.entries += tbl.entries as u64 / 2;
+                stats.in_mem_index_size += tbl.in_mem_index_size() / 2;
+                stats.in_mem_filter_size += tbl.in_mem_filter_size() / 2;
                 if cf == WRITE_CF {
                     stats.kv_size += tbl.kv_size / 2;
                     if level.level >= 2 {
@@ -2987,6 +3108,8 @@ impl ShardDataCore {
                 stats.data_size += tbl.size();
                 stats.blob_size += tbl.in_use_total_blob_size;
                 stats.entries += tbl.entries as u64;
+                stats.in_mem_index_size += tbl.in_mem_index_size();
+                stats.in_mem_filter_size += tbl.in_mem_filter_size();
                 if cf == WRITE_CF {
                     stats.kv_size += tbl.kv_size;
                     if level.level >= 2 {
@@ -3011,7 +3134,10 @@ impl ShardDataCore {
             stats.max_ts = cmp::max(stats.max_ts, tbl.max_ts);
         });
         if cf == WRITE_CF {
-            stats.ia_kv_size = self.calc_storage_class_stats_for_level(level, sc_spec, &stats);
+            let (ia_data_size, ia_kv_size) =
+                self.calc_storage_class_stats_for_level(level, sc_spec, &stats);
+            stats.ia_data_size = ia_data_size;
+            stats.ia_kv_size = ia_kv_size;
         }
         stats
     }
@@ -3021,23 +3147,26 @@ impl ShardDataCore {
         level: &LevelHandler,
         sc_spec: &StorageClassSpec,
         stats: &LevelStatsLite,
-    ) -> u64 {
+    ) -> (u64, u64) {
         if sc_spec.must_be_ia() {
-            stats.kv_size
+            (stats.data_size, stats.kv_size)
         } else if sc_spec.can_be_ia() {
+            let mut ia_data_size = 0;
             let mut ia_kv_size = 0;
             level.tables.iter().enumerate().for_each(|(i, tbl)| {
                 if tbl.is_storage_class_ia() {
                     if self.is_over_bound_table(level, i, tbl) {
+                        ia_data_size += tbl.size() / 2;
                         ia_kv_size += tbl.kv_size / 2;
                     } else {
+                        ia_data_size += tbl.size();
                         ia_kv_size += tbl.kv_size;
                     }
                 }
             });
-            ia_kv_size
+            (ia_data_size, ia_kv_size)
         } else {
-            0
+            (0, 0)
         }
     }
 
@@ -3161,6 +3290,10 @@ impl ShardDataCore {
 
     pub(crate) fn is_sync(&self) -> bool {
         self.cfs[WRITE_CF].is_sync()
+    }
+
+    pub fn prepend_keyspace_id(&self) -> Option<u32> {
+        (self.range.keyspace_id > 0 && self.inner_key_off == 0).then_some(self.range.keyspace_id)
     }
 
     pub fn schema_file_id(&self) -> Option<u64> {
@@ -4028,6 +4161,8 @@ impl fmt::Debug for ShardRange {
 
 #[cfg(test)]
 mod tests {
+    use protobuf::Message;
+
     use super::*;
 
     #[test]
@@ -4158,6 +4293,46 @@ mod tests {
             assert!(!del_prefix.cover_prefix(InnerKey::from_outer_key("0000200".as_bytes(),)));
             assert!(!del_prefix.cover_prefix(InnerKey::from_outer_key("0000300".as_bytes(),)));
         }
+    }
+
+    #[test]
+    fn test_encryption_key_from_shard_properties_prefers_meta_when_mixed() {
+        let master_key = MasterKey::new(&[7; 32]);
+        let legacy_key = master_key.generate_encryption_key();
+        let data_key = master_key
+            .generate_encryption_key_v2()
+            .with_key_id(1)
+            .unwrap();
+
+        let mut meta = kvenginepb::EncryptionMeta::default();
+        meta.set_keyspace_id(11);
+        meta.mut_current().set_data_key_id(1);
+        let mut master_key_pb = kvenginepb::MasterKey::default();
+        master_key_pb.set_vendor("test".into());
+        master_key_pb.set_cmek_id("cmek-11".into());
+        master_key_pb.set_ciphertext(master_key.export().to_vec());
+        meta.set_master_key(master_key_pb);
+        let mut data_key_pb = kvenginepb::DataKey::default();
+        data_key_pb.set_ciphertext(data_key.export());
+        meta.mut_data_keys().insert(1, data_key_pb);
+
+        let mut props = kvenginepb::Properties::default();
+        props.shard_id = 42;
+        props.mut_keys().push(ENCRYPTION_KEY.to_string());
+        props.mut_values().push(legacy_key.export());
+        props.mut_keys().push(ENCRYPTION_META_KEY.to_string());
+        props.mut_values().push(meta.write_to_bytes().unwrap());
+
+        let encryption_key = encryption_key_from_shard_properties(
+            &props,
+            Arc::new(EncryptionKeyManager::new()),
+            &master_key,
+        )
+        .unwrap();
+        assert_eq!(
+            encryption_key.get_type(),
+            cloud_encryption::KEY_TYPE_AES_256_CTR
+        );
     }
 
     #[test]

@@ -1,4 +1,5 @@
 // Copyright 2019 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2022 PingCAP, Inc.
 
 use std::{
     fmt::{Debug, Formatter},
@@ -10,14 +11,14 @@ use std::{
 };
 
 use collections::{HashMap, HashSet};
-use kvproto::{kvrpcpb::LockInfo, metapb::RegionEpoch};
+use kvproto::{deadlock::WaitForEntry, kvrpcpb::LockInfo, metapb::RegionEpoch};
 use parking_lot::Mutex;
 use tracker::TrackerToken;
 use txn_types::{Key, TimeStamp};
 
 pub use crate::storage::lock_manager::lock_wait_context::CancellationCallback;
 use crate::{
-    server::lock_manager::{waiter_manager, waiter_manager::Callback},
+    server::lock_manager::waiter_manager,
     storage::{
         Error as StorageError,
         mvcc::{Error as MvccError, ErrorInner as MvccErrorInner},
@@ -115,7 +116,6 @@ pub struct UpdateWaitForEvent {
     pub start_ts: TimeStamp,
     pub is_first_lock: bool,
     pub wait_info: KeyLockWaitInfo,
-    pub diag_ctx: DiagnosticContext,
 }
 
 /// `LockManager` manages transactions waiting for locks held by other
@@ -164,7 +164,11 @@ pub trait LockManager: Clone + Send + Sync + 'static {
         true
     }
 
-    fn dump_wait_for_entries(&self, cb: waiter_manager::Callback);
+    fn dump_wait_for_entries(
+        &self,
+        filter: Option<Box<dyn Fn(&WaitForEntry) -> bool + Send>>,
+        cb: waiter_manager::Callback,
+    );
 }
 
 // For test
@@ -217,7 +221,11 @@ impl LockManager for MockLockManager {
 
     fn remove_lock_wait(&self, _token: LockWaitToken) {}
 
-    fn dump_wait_for_entries(&self, cb: Callback) {
+    fn dump_wait_for_entries(
+        &self,
+        _filter: Option<Box<dyn Fn(&WaitForEntry) -> bool + Send>>,
+        cb: waiter_manager::Callback,
+    ) {
         cb(vec![])
     }
 }

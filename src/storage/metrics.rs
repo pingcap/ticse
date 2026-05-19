@@ -1,5 +1,5 @@
 // Copyright 2016 TiKV Project Authors. Licensed under Apache-2.0.
-
+// Modifications Copyright 2022 PingCAP, Inc.
 //! Prometheus metrics for storage functionality.
 
 use std::{cell::RefCell, mem, sync::Arc, time::Duration};
@@ -75,7 +75,7 @@ pub fn tls_maybe_take_read_stats() -> Option<ReadStats> {
     })
 }
 
-pub fn tls_merge_read_stats(read_stats: ReadStats) {
+pub(crate) fn tls_merge_read_stats(read_stats: ReadStats) {
     TLS_STORAGE_METRICS.with(|m| {
         let mut m = m.borrow_mut();
         // We only merge region stats because the bucket stats is less useful and
@@ -194,6 +194,7 @@ make_auto_flush_static_metric! {
         raw_atomic_store,
         raw_checksum,
         txn_file,
+        get_lock_wait_info,
         unknown,
     }
 
@@ -640,6 +641,11 @@ lazy_static! {
         exponential_buckets(1.0, 2.0, 16).unwrap()
     )
     .unwrap();
+
+    pub static ref TXN_FILE_PREWRITE_REJECT_BY_LOCK_LIMIT_COUNTER: IntCounter = register_int_counter!(
+        "tikv_scheduler_txn_file_prewrite_reject_by_lock_limit_total",
+        "Total count of txn-file prewrites rejected because a region already has too many txn-file locks",
+    ).unwrap();
 
     pub static ref SCHED_TXN_FILE_HISTOGRAM_VEC: HistogramVec = register_histogram_vec!(
         "tikv_scheduler_txn_file_duration_seconds",

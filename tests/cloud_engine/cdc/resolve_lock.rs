@@ -1,4 +1,4 @@
-// Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 PingCAP, Inc.
 
 use std::{
     str::FromStr,
@@ -20,7 +20,7 @@ use test_cloud_server::{
     try_wait_result,
     util::Mutation,
 };
-use test_util::{alloc_port, init_log_for_test};
+use test_util::alloc_port;
 use tikv::config::TikvConfig;
 use tikv_client::TimestampExt as _;
 use tikv_util::config::ReadableDuration;
@@ -50,8 +50,6 @@ fn has_write(info: &kvproto::kvrpcpb::MvccInfo, commit_ts: u64, op: kvproto::kvr
 
 #[test]
 fn test_resolve_lock() {
-    init_log_for_test();
-
     let (_tmp_dir, mut oss, dfs_config) = prepare_dfs("test_resolve_lock_");
 
     let nodes = alloc_node_id_vec(3);

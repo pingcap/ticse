@@ -1,4 +1,5 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2022 PingCAP, Inc.
 
 use std::{
     cell::Cell,
@@ -14,7 +15,9 @@ use crate::{GLOBAL_TRACKERS, INVALID_TRACKER_TOKEN, Tracker, slab::TrackerToken}
 
 thread_local! {
     static TLS_TRACKER_TOKEN: Cell<TrackerToken> = const { Cell::new(INVALID_TRACKER_TOKEN) };
-    static TLS_TRACE_CTX: Cell<TraceContext> = Cell::new(TraceContext::from_proto(&[], 0));
+    // TODO: This might be better to be moved to trace_event module and properly referenced by the
+    //   `TrackedFuture`.
+    static TLS_TRACE_CTX: Cell<TraceContext> = Cell::new(TraceContext::default());
 }
 
 pub fn set_tls_tracker_token(token: TrackerToken) {

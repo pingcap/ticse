@@ -1,4 +1,4 @@
-// Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 PingCAP, Inc.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -16,7 +16,7 @@ use test_cloud_server::{
 };
 use tikv::storage::txn::{CloudDeltaScanner, TxnEntry, TxnEntryScanner};
 use tikv_util::config::ReadableSize;
-use txn_types::{Key, Lock, OldValue};
+use txn_types::{Key, OldValue, parse_non_shared_lock};
 
 use crate::{alloc_node_id_vec, i_to_key, i_to_val};
 
@@ -135,7 +135,7 @@ fn add_entry_seq(agg: &mut HashMap<Vec<u8>, SeqAgg>, entry: &TxnEntry) {
             default: (_k, v),
             ..
         } => {
-            let l = Lock::parse(lock_bytes).expect("parse lock bytes");
+            let l = parse_non_shared_lock(lock_bytes).expect("parse lock bytes");
             if let Some(sv) = l.short_value {
                 e.prewrite_vals.push(sv);
             } else {
@@ -359,7 +359,6 @@ impl std::ops::DerefMut for RecordingClient {
 
 #[test]
 fn delta_scanner_multi_versions_same_key() {
-    test_util::init_log_for_test();
     let cluster = ServerCluster::new(alloc_node_id_vec(1), |_, conf| {
         conf.coprocessor.region_split_size = ReadableSize::gb(1);
     });
@@ -406,7 +405,6 @@ fn delta_scanner_multi_versions_same_key() {
 
 #[test]
 fn delta_scanner_versions_and_lock_on_same_key() {
-    test_util::init_log_for_test();
     let cluster = ServerCluster::new(alloc_node_id_vec(1), |_, conf| {
         conf.coprocessor.region_split_size = ReadableSize::gb(1);
     });
@@ -455,7 +453,6 @@ fn delta_scanner_versions_and_lock_on_same_key() {
 
 #[test]
 fn delta_scanner_mixed_keys_committed_and_uncommitted() {
-    test_util::init_log_for_test();
     let cluster = ServerCluster::new(alloc_node_id_vec(1), |_, conf| {
         conf.coprocessor.region_split_size = ReadableSize::gb(1);
     });
@@ -680,7 +677,6 @@ fn delta_scanner_randomized_writes_100000() {
 
 #[test]
 fn delta_scanner_filter_pessimistic_locks() {
-    test_util::init_log_for_test();
     let cluster = ServerCluster::new(alloc_node_id_vec(1), |_, conf| {
         conf.coprocessor.region_split_size = ReadableSize::gb(1);
     });
@@ -730,7 +726,6 @@ fn delta_scanner_filter_pessimistic_locks() {
 
 #[test]
 fn delta_scanner_filter_lock_type_locks() {
-    test_util::init_log_for_test();
     let cluster = ServerCluster::new(alloc_node_id_vec(1), |_, conf| {
         conf.coprocessor.region_split_size = ReadableSize::gb(1);
     });

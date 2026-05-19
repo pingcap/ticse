@@ -1,9 +1,8 @@
-// Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
-
+// Copyright 2023 PingCAP, Inc.
 //! Test for test_cloud_server & test_pd_client themselves.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeSet, HashMap},
     net::TcpListener,
     sync::Arc,
     time::Duration,
@@ -13,22 +12,19 @@ use api_version::ApiV2;
 use bstr::ByteSlice;
 use bytes::BytesMut;
 use futures::executor::block_on;
+use hyper::Method;
 use kvengine::dfs;
 use kvproto::{metapb, pdpb};
 use pd_client::{
     PdClient,
     pd_control::{CreateKeyspaceParams, CreateSchedulerParam, SchedulerStatus},
 };
-use raftstore::coprocessor::RegionInfoProvider;
 use rand::prelude::*;
 use security::{RestfulClient, SecurityConfig, SecurityManager};
 use test_pd_client::{PdClientExt, PdWrapper, TestPdClient};
 use tikv_client::TimestampExt;
 use tikv_util::{
-    codec::bytes::encode_bytes,
-    config::ReadableDuration,
-    info,
-    store::{new_learner_peer, new_peer},
+    codec::bytes::encode_bytes, config::ReadableDuration, info, store::new_learner_peer,
 };
 use tokio::runtime::Runtime;
 use txn_types::Key;
@@ -36,13 +32,23 @@ use txn_types::Key;
 use crate::{
     ServerCluster, ServerClusterBuilder, TikvWorkerOptions, alloc_node_id_vec,
     client::{CommitAction, MutateOptions},
+    move_region_to_voter_stores,
     oss::prepare_dfs,
-    try_wait, try_wait_result, try_wait_result_async,
+    try_wait, try_wait_result_async, wait_region_state,
 };
+
+fn tikv_worker_shutdown_test_options() -> TikvWorkerOptions {
+    TikvWorkerOptions {
+        // The register thread loops forever and is unrelated to the runtime-drop
+        // regression under test here. Disable it so shutdown only exercises the
+        // worker runtime ownership path we care about.
+        register: false,
+        ..Default::default()
+    }
+}
 
 #[test]
 fn it_works() {
-    test_util::init_log_for_test();
     let node_ids = alloc_node_id_vec(3);
     let mut cluster = ServerCluster::new(node_ids.clone(), |_, _| {});
     let stores = cluster.get_stores();
@@ -112,7 +118,6 @@ fn it_works() {
 
 #[test]
 fn test_node_id_allocator_rejects_busy_tikv_worker_port() {
-    test_util::init_log_for_test();
     let (node_id, _worker_listener) = (0u16..4000)
         .find_map(|node_id| {
             let worker_listener = TcpListener::bind(("127.0.0.1", 17000 + node_id)).ok()?;
@@ -129,7 +134,6 @@ fn test_node_id_allocator_rejects_busy_tikv_worker_port() {
 #[case(false)]
 #[case::async_commit(true)]
 fn test_client_basic(#[case] async_commit: bool) {
-    test_util::init_log_for_test();
     let node_ids = alloc_node_id_vec(3);
     let mut cluster = ServerCluster::new(node_ids.clone(), |_, _| {});
     let stores = cluster.get_stores();
@@ -151,7 +155,6 @@ fn test_client_basic(#[case] async_commit: bool) {
 
 #[test]
 fn test_default_keyspace() {
-    test_util::init_log_for_test();
     let node_ids = alloc_node_id_vec(3);
     let mut cluster = ServerCluster::new(node_ids.clone(), |_, _| {});
     let mut client = cluster.new_client();
@@ -163,7 +166,6 @@ fn test_default_keyspace() {
 
 #[test]
 fn test_split_regions() {
-    test_util::init_log_for_test();
     let mut cluster = ServerCluster::new(alloc_node_id_vec(3), |_, _| {});
     cluster.wait_region_replicated(&[], 3);
     let pd_client = cluster.get_pd_client();
@@ -253,7 +255,6 @@ fn test_split_regions() {
 // https://github.com/tidbcloud/cloud-storage-engine/pull/933.
 #[test]
 fn test_client_split_region() {
-    test_util::init_log_for_test();
     let mut cluster = ServerCluster::new(alloc_node_id_vec(3), |_, _| {});
     cluster.wait_region_replicated(&[], 3);
     let mut client = cluster.new_client();
@@ -279,7 +280,6 @@ fn test_client_split_region() {
 
 #[test]
 fn test_txn_client() {
-    test_util::init_log_for_test();
     let node_ids = alloc_node_id_vec(3);
     let pd_wrapper = PdWrapper::new_test(1, &SecurityConfig::default(), None);
     let mut cluster = ServerClusterBuilder::new(node_ids, |_, conf| {
@@ -391,8 +391,6 @@ fn test_txn_client() {
 // when put store.
 #[test]
 fn test_on_real_pd() {
-    test_util::init_log_for_test();
-
     let pd_addrs = match std::env::var("PD_ADDRS") {
         Ok(s) => s.split(',').map(|s| s.to_owned()).collect(),
         Err(_) => {
@@ -456,8 +454,6 @@ fn test_on_real_pd() {
 // when put store.
 #[test]
 fn test_pd_control() {
-    test_util::init_log_for_test();
-
     let pd_addrs = match std::env::var("PD_ADDRS") {
         Ok(s) => s.split(',').map(|s| s.to_owned()).collect(),
         Err(_) => {
@@ -676,8 +672,6 @@ fn test_pd_control() {
 
 #[test]
 fn test_tikv_worker() {
-    test_util::init_log_for_test();
-
     let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test");
 
     let node_ids = alloc_node_id_vec(3);
@@ -755,8 +749,115 @@ fn test_tikv_worker() {
 }
 
 #[test]
-fn test_builtin_dfs() {
+fn test_tikv_worker_shutdown_without_encryption_requests() {
     test_util::init_log_for_test();
+
+    let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test_worker_shutdown_without_encryption");
+    let node_ids = alloc_node_id_vec(1);
+    let pd_wrapper = PdWrapper::new_test(1, &SecurityConfig::default(), None);
+    let mut cluster = ServerClusterBuilder::new(node_ids, |_, conf| {
+        conf.dfs = dfs_config.clone();
+    })
+    .pd(pd_wrapper)
+    .build();
+    cluster.start_tikv_workers(alloc_node_id_vec(1), tikv_worker_shutdown_test_options());
+
+    let rt = Runtime::new().unwrap();
+    rt.block_on(cluster.tikv_workers_must_healthy(Duration::from_secs(10)));
+
+    // No CMEK APIs are touched here. The worker still constructs
+    // `EncryptionKeyManager` during startup, so shutdown exercises the bug path
+    // we care about without relying on any encryption request.
+    cluster.stop_tikv_workers();
+    cluster.stop();
+    oss.shutdown();
+}
+
+#[test]
+fn test_tikv_worker_shutdown_with_register_enabled() {
+    test_util::init_log_for_test();
+
+    let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test_worker_shutdown_with_register");
+    let node_ids = alloc_node_id_vec(1);
+    let pd_wrapper = PdWrapper::new_test(1, &SecurityConfig::default(), None);
+    let mut cluster = ServerClusterBuilder::new(node_ids, |_, conf| {
+        conf.dfs = dfs_config.clone();
+    })
+    .pd(pd_wrapper)
+    .build();
+    cluster.start_tikv_workers(alloc_node_id_vec(1), TikvWorkerOptions::default());
+
+    let rt = Runtime::new().unwrap();
+    rt.block_on(cluster.tikv_workers_must_healthy(Duration::from_secs(10)));
+
+    // Validate the default lifecycle as well: `register=true` should not leave
+    // the remote-compactor registration thread running after shutdown starts.
+    cluster.stop_tikv_workers();
+    cluster.stop();
+    oss.shutdown();
+}
+
+#[test]
+fn test_tikv_worker_shutdown_with_inflight_request() {
+    test_util::init_log_for_test();
+
+    let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test_worker_shutdown_inflight_request");
+    let node_ids = alloc_node_id_vec(1);
+    let pd_wrapper = PdWrapper::new_test(1, &SecurityConfig::default(), None);
+    let mut cluster = ServerClusterBuilder::new(node_ids, |_, conf| {
+        conf.dfs = dfs_config.clone();
+    })
+    .pd(pd_wrapper)
+    .build();
+    cluster.start_tikv_workers(alloc_node_id_vec(1), tikv_worker_shutdown_test_options());
+
+    let rt = Runtime::new().unwrap();
+    rt.block_on(cluster.tikv_workers_must_healthy(Duration::from_secs(10)));
+
+    let endpoint = cluster.tikv_worker_endpoints().pop().unwrap();
+    let cli = RestfulClient::new(
+        "tikv-worker-debug-load-data-sleep",
+        vec![endpoint],
+        Arc::new(SecurityManager::default()),
+    )
+    .unwrap();
+    let req_handle = std::thread::spawn(move || {
+        let rt = Runtime::new().unwrap();
+        rt.block_on(async move {
+            match tokio::time::timeout(
+                Duration::from_secs(15),
+                cli.request("debug/load-data-sleep", Method::GET, None),
+            )
+            .await
+            {
+                Ok(Ok(_)) => Ok(()),
+                Ok(Err(err)) => {
+                    info!(
+                        "debug load-data sleep request finished with error during shutdown: {:?}",
+                        err
+                    );
+                    Ok(())
+                }
+                Err(_) => Err("debug load-data sleep request timed out during shutdown".to_owned()),
+            }
+        })
+    });
+
+    // Give Hyper time to dispatch the request onto the worker thread pool so
+    // `LoadDataManager` still owns the worker runtime when shutdown begins.
+    std::thread::sleep(Duration::from_secs(1));
+    cluster.stop_tikv_workers();
+    req_handle
+        .join()
+        .unwrap()
+        .unwrap_or_else(|err| panic!("{err}"));
+
+    cluster.stop();
+    oss.shutdown();
+}
+
+#[test]
+fn test_builtin_dfs() {
     let node_ids = alloc_node_id_vec(6);
     let cluster = ServerCluster::new(node_ids.clone(), |_, conf| {
         conf.dfs.s3_endpoint = "local".to_string();
@@ -840,7 +941,6 @@ fn test_builtin_dfs() {
 
 #[test]
 fn test_builtin_dfs_create_excludes_learner() {
-    test_util::init_log_for_test();
     let node_ids = alloc_node_id_vec(6);
     let mut cluster = ServerCluster::new(node_ids, |_, conf| {
         conf.dfs.s3_endpoint = "local".to_string();
@@ -1050,284 +1150,6 @@ fn assert_builtin_dfs_store_groups(
         initial_voter_store_ids,
         target_voter_store_ids
     );
-}
-
-fn move_region_to_voter_stores(
-    cluster: &ServerCluster,
-    pd_client: &TestPdClient,
-    region_id: u64,
-    target_voter_store_ids: &[u64],
-    leader_store_id: u64,
-) -> metapb::Region {
-    let target_voters: BTreeSet<_> = target_voter_store_ids.iter().copied().collect();
-    assert_eq!(
-        target_voters.len(),
-        target_voter_store_ids.len(),
-        "duplicate target voters: {:?}",
-        target_voter_store_ids
-    );
-    assert!(
-        target_voters.contains(&leader_store_id),
-        "leader store {} is not in target voters {:?}",
-        leader_store_id,
-        target_voter_store_ids
-    );
-
-    let mut region = block_on(pd_client.get_region_by_id(region_id))
-        .unwrap()
-        .unwrap_or_else(|| panic!("region {} not found", region_id));
-    let mut expected_voters: BTreeSet<u64> = region
-        .peers
-        .iter()
-        .filter(|peer| peer.get_role() != metapb::PeerRole::Learner)
-        .map(|peer| peer.get_store_id())
-        .collect();
-
-    for &store_id in &target_voters {
-        match region
-            .peers
-            .iter()
-            .find(|peer| peer.get_store_id() == store_id)
-        {
-            Some(peer) => assert_eq!(
-                peer.get_role(),
-                metapb::PeerRole::Voter,
-                "store {} is not a voter in region {:?}",
-                store_id,
-                region
-            ),
-            None => {
-                let peer = new_peer(store_id, pd_client.alloc_id().unwrap());
-                pd_client.add_peer(region_id, peer);
-                expected_voters.insert(store_id);
-            }
-        }
-        let expected_voters = expected_voters.iter().copied().collect::<Vec<_>>();
-        region = wait_region_state(
-            cluster,
-            pd_client,
-            region_id,
-            &expected_voters,
-            &[],
-            None,
-            &[],
-        );
-        let peer = region
-            .peers
-            .iter()
-            .find(|peer| peer.get_store_id() == store_id)
-            .unwrap_or_else(|| panic!("target voter {} missing from region {:?}", store_id, region))
-            .clone();
-        pd_client.must_none_pending_peer(peer);
-    }
-
-    let expected_voters = expected_voters.into_iter().collect::<Vec<_>>();
-
-    let leader_peer = region
-        .peers
-        .iter()
-        .find(|peer| peer.get_store_id() == leader_store_id)
-        .unwrap_or_else(|| {
-            panic!(
-                "leader store {} missing from region {:?}",
-                leader_store_id, region
-            )
-        })
-        .clone();
-    pd_client.must_transfer_leader(region_id, leader_peer);
-    let mut absent_store_ids = Vec::new();
-    let mut current_voters: BTreeSet<_> = expected_voters.iter().copied().collect();
-    region = wait_region_state(
-        cluster,
-        pd_client,
-        region_id,
-        &expected_voters,
-        &[],
-        Some(leader_store_id),
-        &absent_store_ids,
-    );
-
-    let old_voter_store_ids = current_voters
-        .difference(&target_voters)
-        .copied()
-        .collect::<Vec<_>>();
-    for old_store_id in old_voter_store_ids {
-        let peer = region
-            .peers
-            .iter()
-            .find(|peer| peer.get_store_id() == old_store_id)
-            .unwrap_or_else(|| {
-                panic!(
-                    "old voter {} missing from region {:?}",
-                    old_store_id, region
-                )
-            })
-            .clone();
-        pd_client.remove_peer(region_id, peer);
-        current_voters.remove(&old_store_id);
-        absent_store_ids.push(old_store_id);
-        let current_voters = current_voters.iter().copied().collect::<Vec<_>>();
-        region = wait_region_state(
-            cluster,
-            pd_client,
-            region_id,
-            &current_voters,
-            &[],
-            Some(leader_store_id),
-            &absent_store_ids,
-        );
-    }
-
-    region
-}
-
-fn wait_region_state(
-    cluster: &ServerCluster,
-    pd_client: &TestPdClient,
-    region_id: u64,
-    expected_voter_store_ids: &[u64],
-    expected_learner_store_ids: &[u64],
-    expected_leader_store_id: Option<u64>,
-    absent_store_ids: &[u64],
-) -> metapb::Region {
-    let expected_voters: BTreeSet<_> = expected_voter_store_ids.iter().copied().collect();
-    let expected_learners: BTreeSet<_> = expected_learner_store_ids.iter().copied().collect();
-    assert!(
-        expected_voters.is_disjoint(&expected_learners),
-        "expected voters and learners overlap: voters={:?}, learners={:?}",
-        expected_voter_store_ids,
-        expected_learner_store_ids
-    );
-
-    let mut expected_peer_roles = BTreeMap::new();
-    for &store_id in &expected_voters {
-        expected_peer_roles.insert(store_id, metapb::PeerRole::Voter);
-    }
-    for &store_id in &expected_learners {
-        expected_peer_roles.insert(store_id, metapb::PeerRole::Learner);
-    }
-    let expected_present_store_ids = expected_peer_roles.keys().copied().collect::<Vec<_>>();
-
-    let fail_msg = || {
-        format!(
-            "region {} did not reach expected state: voters={:?}, learners={:?}, leader={:?}, absent={:?}",
-            region_id,
-            expected_voter_store_ids,
-            expected_learner_store_ids,
-            expected_leader_store_id,
-            absent_store_ids
-        )
-    };
-    try_wait_result(
-        || {
-            let (region, leader) = block_on(pd_client.get_region_leader_by_id(region_id))
-                .map_err(|err| format!("get_region_leader_by_id({region_id}) failed: {err:?}"))?
-                .ok_or_else(|| format!("region {} not found", region_id))?;
-            let actual_peer_roles = region_peer_roles(&region);
-            if actual_peer_roles != expected_peer_roles {
-                return Err(format!(
-                    "region {} peer set mismatch: expected {:?}, got {:?}",
-                    region_id, expected_peer_roles, actual_peer_roles
-                ));
-            }
-            if let Some(store_id) = expected_leader_store_id {
-                if leader.get_store_id() != store_id {
-                    return Err(format!(
-                        "region {} leader mismatch: expected {}, got {:?}",
-                        region_id, store_id, leader
-                    ));
-                }
-            }
-
-            let region_ver = region.get_region_epoch().get_version();
-            let region_conf_ver = region.get_region_epoch().get_conf_ver();
-            for &store_id in &expected_present_store_ids {
-                let Some(node_id) = cluster.get_server_node_id(store_id) else {
-                    return Err(format!(
-                        "store {} is not backed by a running server",
-                        store_id
-                    ));
-                };
-                let kv = cluster.get_kvengine(node_id);
-                if kv.get_shard_with_ver(region_id, region_ver).is_err() {
-                    return Err(format!(
-                        "store {} has not applied region {} version {} yet",
-                        store_id, region_id, region_ver
-                    ));
-                }
-                let accessor = cluster.get_region_info_accessor(node_id);
-                let Some(local_region_info) = accessor.find_region_by_id(region_id) else {
-                    return Err(format!(
-                        "store {} has not published region {} to RegionInfoAccessor yet",
-                        store_id, region_id
-                    ));
-                };
-                let local_peer_roles = region_peer_roles(&local_region_info.region);
-                if local_region_info.region.get_region_epoch().get_conf_ver() != region_conf_ver {
-                    return Err(format!(
-                        "store {} sees conf_ver {} for region {}, expected {}",
-                        store_id,
-                        local_region_info.region.get_region_epoch().get_conf_ver(),
-                        region_id,
-                        region_conf_ver
-                    ));
-                }
-                if local_peer_roles != expected_peer_roles {
-                    return Err(format!(
-                        "store {} sees peer set {:?} for region {}, expected {:?}",
-                        store_id, local_peer_roles, region_id, expected_peer_roles
-                    ));
-                }
-                if expected_leader_store_id == Some(store_id)
-                    && (!local_region_info.is_leader()
-                        || local_region_info
-                            .leader_peer()
-                            .is_none_or(|leader| leader.get_store_id() != store_id))
-                {
-                    return Err(format!(
-                        "store {} does not see itself as leader for region {}",
-                        store_id, region_id
-                    ));
-                }
-            }
-            for &store_id in absent_store_ids {
-                let Some(node_id) = cluster.get_server_node_id(store_id) else {
-                    return Err(format!(
-                        "store {} is not backed by a running server",
-                        store_id
-                    ));
-                };
-                let kv = cluster.get_kvengine(node_id);
-                if kv.get_shard(region_id).is_some() {
-                    return Err(format!(
-                        "store {} still has region {} locally",
-                        store_id, region_id
-                    ));
-                }
-                if cluster
-                    .get_region_info_accessor(node_id)
-                    .find_region_by_id(region_id)
-                    .is_some()
-                {
-                    return Err(format!(
-                        "store {} still reports region {} in RegionInfoAccessor",
-                        store_id, region_id
-                    ));
-                }
-            }
-            Ok(region)
-        },
-        45,
-    )
-    .unwrap_or_else(|last_err| panic!("{}: {}", fail_msg(), last_err))
-}
-
-fn region_peer_roles(region: &metapb::Region) -> BTreeMap<u64, metapb::PeerRole> {
-    region
-        .peers
-        .iter()
-        .map(|peer| (peer.get_store_id(), peer.get_role()))
-        .collect()
 }
 
 fn i_to_key(i: usize) -> Vec<u8> {

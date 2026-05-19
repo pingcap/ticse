@@ -1,4 +1,4 @@
-// Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2025 PingCAP, Inc.
 
 #![feature(let_chains)]
 
@@ -63,9 +63,10 @@ use tikv_client::{
     backoff::OPTIMISTIC_BACKOFF, transaction::ProtoLockInfo as TxnLockInfo,
 };
 use tikv_util::{
-    box_err, box_try, config::ReadableDuration, debug, error, info, memory::MemoryQuota, warn,
+    Either, box_err, box_try, config::ReadableDuration, debug, error, info, memory::MemoryQuota,
+    warn,
 };
-use txn_types::{Lock, LockType, TimeStamp};
+use txn_types::{LockType, TimeStamp};
 pub use wal::WalConfig;
 pub use worker::{LazyLoadConfig, ReplicationWorker};
 
@@ -100,6 +101,12 @@ pub struct ReplicationWorkerConfig {
     pub sync_interval: ReadableDuration,
     pub report_region_interval: ReadableDuration,
     pub local_file_gc_timeout: ReadableDuration,
+    /// Overall timeout for the upstream-PD validation performed by the
+    /// unsafe-recover clear admin API.
+    ///
+    /// The precheck runs on the worker main loop, so this bounds how long the
+    /// admin request may stall ordinary CDC progress before failing.
+    pub unsafe_recover_clear_pd_precheck_timeout: ReadableDuration,
 
     /// The address keywords of stores to be skipped during replication.
     pub skip_store_addr_keywords: Vec<String>,
@@ -130,6 +137,7 @@ impl Default for ReplicationWorkerConfig {
             sync_interval: ReadableDuration::secs(3),
             report_region_interval: ReadableDuration::secs(60),
             local_file_gc_timeout: ReadableDuration::minutes(10),
+            unsafe_recover_clear_pd_precheck_timeout: ReadableDuration::minutes(1),
             skip_store_addr_keywords: vec![],
             include_only_store_addr_keywords: vec![],
             enable_resolve_lock: false,
@@ -347,7 +355,21 @@ pub enum CdcMsg {
     GetKeyspaces {
         cb: Box<dyn FnOnce(Vec<u32>) + Send>,
     },
+    UnsafeRecoverClear {
+        target: UnsafeRecoverClearTarget,
+        dry_run: bool,
+        cb: Box<dyn FnOnce(Result<Vec<u64>>) + Send>,
+    },
     Stop,
+}
+
+/// Explicit target selector for replication-worker unsafe recover clear.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnsafeRecoverClearTarget {
+    /// Clear exactly one live local replay region.
+    Region(u64),
+    /// Clear every live local replay region in the keyspace.
+    Keyspace(u32),
 }
 
 pub enum Deregister {
@@ -698,14 +720,17 @@ impl ReplicationService {
                 lock_iter.next();
                 continue;
             }
-            let lock = box_try!(Lock::parse(lock_iter.val()).map_err(|e| {
+            let lock_or_shared = box_try!(txn_types::parse_lock(lock_iter.val()).map_err(|e| {
                 debug_assert!(false, "failed to parse lock: {:?}", e);
                 e
             }));
-            // Only Put/Delete locks need to be resolved.
-            if lock.ts <= max_version && matches!(lock.lock_type, LockType::Put | LockType::Delete)
-            {
-                locks.push(lock.into_lock_info(key));
+            if let Either::Left(lock) = lock_or_shared {
+                // Only Put/Delete locks need to be resolved.
+                if lock.ts <= max_version
+                    && matches!(lock.lock_type, LockType::Put | LockType::Delete)
+                {
+                    locks.push(lock.into_lock_info(key));
+                }
             }
             lock_iter.next();
         }

@@ -1,4 +1,5 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2022 PingCAP, Inc.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -1196,6 +1197,7 @@ impl EngineCore {
             snap.inner_key_off as usize,
             old_shard.opt.clone(),
             &self.master_key,
+            self.encryption_key_manager.clone(),
         );
         let snap_data = new_shard.get_data();
         let mut builder = ShardDataBuilder::new(snap_data);

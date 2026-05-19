@@ -1,4 +1,5 @@
 // Copyright 2016 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2022 PingCAP, Inc.
 
 use std::{cell::RefCell, mem, sync::Arc};
 
@@ -19,6 +20,8 @@ make_auto_flush_static_metric! {
     pub label_enum ReqTag {
         select,
         index,
+        db9_select,
+        db9_index,
         // For AnalyzeType::{TypeColumn,TypeMixed}.
         analyze_table,
         // For AnalyzeType::{TypeIndex,TypeCommonHandle}.

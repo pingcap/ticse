@@ -1,4 +1,4 @@
-// Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2023 PingCAP, Inc.
 
 use std::time::Duration;
 
@@ -13,8 +13,8 @@ use tikv_util::{
 };
 
 #[test]
+#[ignore = "It is mainly used for manual inspection"]
 fn test_rfstore_latency() {
-    test_util::init_log_for_test();
     let nodes = vec![1, 2, 3];
     let cluster = ServerCluster::new(nodes, |_, config| {
         config.server.grpc_keepalive_time = ReadableDuration::secs(5);
@@ -85,6 +85,7 @@ fn test_latency_inspect() {
         let msg = StoreMsg::LatencyInspect {
             factor,
             send_time: Instant::now(),
+            ttl: std::time::Duration::from_millis(500),
             inspector,
         };
         match factor {

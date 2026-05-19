@@ -1,4 +1,5 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2022 PingCAP, Inc.
 
 use std::{
     fmt,
@@ -280,6 +281,15 @@ impl<'a> IntoIterator for &'a PeerPessimisticLocks {
 
     fn into_iter(self) -> Self::IntoIter {
         self.map.iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a mut PeerPessimisticLocks {
+    type Item = (&'a Key, &'a mut (PessimisticLock, bool));
+    type IntoIter = std::collections::hash_map::IterMut<'a, Key, (PessimisticLock, bool)>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.map.iter_mut()
     }
 }
 

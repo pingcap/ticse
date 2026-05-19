@@ -1,4 +1,4 @@
-// Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2023 PingCAP, Inc.
 
 use std::{
     sync::atomic::{AtomicUsize, Ordering},
@@ -24,7 +24,6 @@ fn test_merge_pending_state_conflict() {
     let schedule_merge_error_fp = "on_schedule_merge_error";
     let on_follower_exec_rollback_merge_fp = "on_follower_exec_rollback_merge";
 
-    test_util::init_log_for_test();
     let mut cluster = ServerCluster::new(alloc_node_id_vec(3), |_, _| {});
     cluster.wait_region_replicated(&[], 3);
     cluster.get_pd_client().disable_default_operator();
@@ -99,8 +98,6 @@ fn spawn_merge(
 
 #[test]
 fn test_async_io_apply_before_leader_persist_merge() {
-    test_util::init_log_for_test();
-
     let nodes = alloc_node_id_vec(3);
     let mut cluster = ServerCluster::new(nodes.clone(), |_, _| {});
     cluster.wait_region_replicated(&[], nodes.len());

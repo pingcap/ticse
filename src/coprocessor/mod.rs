@@ -1,5 +1,5 @@
 // Copyright 2016 TiKV Project Authors. Licensed under Apache-2.0.
-
+// Modifications Copyright 2022 PingCAP, Inc.
 //! Handles simple SQL query executors locally.
 //!
 //! Most TiDB read queries are processed by Coprocessor instead of KV interface.
@@ -27,9 +27,12 @@ mod cache;
 mod checksum;
 mod config_manager;
 pub mod dag;
+pub mod db9;
 mod endpoint;
 mod error;
 mod interceptors;
+mod keyspace_cpu;
+pub use keyspace_cpu::register_keyspace_cpu_metric;
 pub(crate) mod metrics;
 pub mod readpool_impl;
 pub mod remote_dispatcher;
@@ -62,6 +65,7 @@ use crate::storage::{Statistics, mvcc::TimeStamp};
 pub const REQ_TYPE_DAG: i64 = 103;
 pub const REQ_TYPE_ANALYZE: i64 = 104;
 pub const REQ_TYPE_CHECKSUM: i64 = 105;
+pub const REQ_TYPE_DB9_DAG: i64 = 10001;
 
 pub const REQ_FLAG_TIDB_SYSSESSION: u64 = 2048;
 

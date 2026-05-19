@@ -1,4 +1,5 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2022 PingCAP, Inc.
 
 use std::{
     cmp::{max, min},
@@ -41,14 +42,26 @@ pub struct CheckMergeResult {
     pub source_require_empty: bool,
     pub target_require_empty: bool,
 
-    // source and target shards belong to same keyspace but with different encryption key.
+    // source and target shards belong to same keyspace but with different
+    // encryption properties.
     pub inconsistent_encryption_key: bool,
     // source and target shards belong to same keyspace but with different storage class spec.
     pub inconsistent_storage_class_spec: bool,
 }
 
 impl Engine {
-    pub fn split(&self, mut cs: pb::ChangeSet, initial_seq: u64) -> Result<()> {
+    /// Applies a split change set and materializes the resulting shard views.
+    ///
+    /// `skip_new_shard_ids` contains child shard IDs whose rfstore metadata
+    /// write was intentionally skipped during merged-engine preprocessing.
+    /// Those child shards must not be materialized here, or replay can
+    /// recreate a stale lineage that rfstore has already advanced past.
+    pub fn split(
+        &self,
+        mut cs: pb::ChangeSet,
+        initial_seq: u64,
+        skip_new_shard_ids: &[u64],
+    ) -> Result<()> {
         let split = cs.take_split();
         let sequence = cs.get_sequence();
 
@@ -68,6 +81,10 @@ impl Engine {
         let old_del_prefixes = old_shard.pending_ops.read().unwrap().del_prefixes.clone();
         let sc_spec = old_shard.get_property(STORAGE_CLASS_KEY);
         for i in 0..=split.keys.len() {
+            let new_shard_id = new_shard_props[i].shard_id;
+            if new_shard_id != old_shard.id && skip_new_shard_ids.contains(&new_shard_id) {
+                continue;
+            }
             let (start_key, end_key) = get_splitting_start_end(
                 old_shard.outer_start.chunk(),
                 old_shard.outer_end.chunk(),
@@ -95,6 +112,7 @@ impl Engine {
                 inner_key_off,
                 self.opts.clone(),
                 &self.master_key,
+                self.encryption_key_manager.clone(),
             );
             new_shard.parent_id = old_shard.id;
             if new_shard.id == old_shard.id {
@@ -323,19 +341,31 @@ impl Engine {
             &target_shard.outer_start,
         );
         // Check if the source and target shards belong to the same keyspace but have
-        // different encryption key property. This situation might occur during
+        // different encryption properties. This situation might occur during
         // keyspace restoration. In such cases, merging should be avoided.
-        // If the source and target shards are from different keyspaces, the encryption
-        // key property will be removed in `commit_merge`.
-        let inconsistent_encryption_key = belongs_to_same_keyspace
-            && source_shard
-                .encryption_key
+        // If the source and target shards are from different keyspaces, the
+        // encryption properties will be removed in `commit_merge`.
+        let inconsistent_encryption_key = if belongs_to_same_keyspace {
+            let encryption_key_mismatch = source_shard
+                .get_encryption_key()
                 .as_ref()
                 .map(|k| k.cipher_text.clone())
                 != target_shard
-                    .encryption_key
+                    .get_encryption_key()
                     .as_ref()
                     .map(|k| k.cipher_text.clone());
+            let source_meta = source_shard.get_property(ENCRYPTION_META_KEY);
+            let target_meta = target_shard.get_property(ENCRYPTION_META_KEY);
+            let encryption_meta_mismatch = match (&source_meta, &target_meta) {
+                (None, None) => false,
+                (Some(a), Some(b)) if !a.is_empty() && !b.is_empty() => a != b,
+                (Some(_), Some(_)) => true,
+                (Some(_), None) | (None, Some(_)) => true,
+            };
+            encryption_key_mismatch || encryption_meta_mismatch
+        } else {
+            false
+        };
 
         let inconsistent_sc_spec = if belongs_to_same_keyspace {
             if !source_sc_spec.is_specified() && !target_sc_spec.is_specified() {
@@ -438,6 +468,9 @@ impl Engine {
             ApiV2::is_belongs_to_same_keyspace(&source_snap.outer_start, &old_shard.outer_start);
         if !belongs_to_same_keyspace {
             old_shard.del_property(ENCRYPTION_KEY);
+            old_shard.del_property(ENCRYPTION_META_KEY);
+            self.encryption_key_manager
+                .deregister_current_key_for_shard(shard_id);
         }
 
         let (clear_source, clear_target) =
@@ -799,6 +832,7 @@ impl Engine {
             inner_key_off,
             old_shard.opt.clone(),
             &self.master_key,
+            self.encryption_key_manager.clone(),
         );
         new_shard.set_data_opt(old_shard.get_data(), false);
         new_shard.set_active(old_shard.is_active());
@@ -819,6 +853,8 @@ impl Engine {
             &new_shard.estimated_ia_kv_size,
             old_shard.get_estimated_ia_kv_size(),
         );
+        *new_shard.store_usage_stats.write().unwrap() =
+            old_shard.store_usage_stats.read().unwrap().clone();
         new_shard
     }
 }
@@ -1000,6 +1036,8 @@ fn collect_pending_fts_l0_columnar_ids(
 mod tests {
     use std::iter::Iterator;
 
+    use protobuf::RepeatedField;
+
     use super::*;
     use crate::table::{
         DataBound, InnerKey,
@@ -1081,5 +1119,31 @@ mod tests {
                 .sum::<usize>(),
             1
         );
+    }
+
+    #[test]
+    fn test_split_skips_materializing_stale_child_shards() {
+        let (engine, _applier_tx) = crate::test_engine::new_test_engine();
+
+        let mut cs = pb::ChangeSet::new();
+        cs.set_shard_id(1);
+        cs.set_shard_ver(1);
+        cs.set_sequence(10);
+
+        let mut split = pb::Split::new();
+        split.set_keys(RepeatedField::from_vec(vec![b"k50000".to_vec()]));
+        let mut child = pb::Properties::new();
+        child.set_shard_id(2);
+        let mut old = pb::Properties::new();
+        old.set_shard_id(1);
+        split.set_new_shards(RepeatedField::from_vec(vec![child, old]));
+        cs.set_split(split);
+
+        let skip_new_shard_ids = vec![2];
+
+        engine.split(cs, 1, &skip_new_shard_ids).unwrap();
+
+        assert!(engine.get_shard(2).is_none());
+        assert_eq!(engine.get_shard(1).unwrap().ver, 2);
     }
 }

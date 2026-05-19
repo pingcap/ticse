@@ -1,4 +1,5 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2024 PingCAP, Inc.
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod tests {
@@ -179,7 +180,7 @@ mod tests {
 
     #[test]
     fn test_cpu_recorder_heavy_single_thread() {
-        let (_, collector_reg_handle, resource_tag_factory, worker) = init_recorder(1000);
+        let (_, collector_reg_handle, resource_tag_factory, worker) = init_recorder(1000, false);
 
         let collector = DummyCollector::default();
         let _handle = collector_reg_handle.register(Box::new(collector.clone()), false);
@@ -198,7 +199,7 @@ mod tests {
 
     #[test]
     fn test_cpu_recorder_sleep_single_thread() {
-        let (_, collector_reg_handle, resource_tag_factory, worker) = init_recorder(1000);
+        let (_, collector_reg_handle, resource_tag_factory, worker) = init_recorder(1000, false);
 
         let collector = DummyCollector::default();
         let _handle = collector_reg_handle.register(Box::new(collector.clone()), false);
@@ -217,7 +218,7 @@ mod tests {
 
     #[test]
     fn test_cpu_recorder_hybrid_single_thread() {
-        let (_, collector_reg_handle, resource_tag_factory, worker) = init_recorder(1000);
+        let (_, collector_reg_handle, resource_tag_factory, worker) = init_recorder(1000, false);
 
         // Hybrid workload with 1 thread
         let collector = DummyCollector::default();
@@ -245,7 +246,7 @@ mod tests {
 
     #[test]
     fn test_cpu_recorder_heavy_multiple_threads() {
-        let (_, collector_reg_handle, resource_tag_factory, worker) = init_recorder(1000);
+        let (_, collector_reg_handle, resource_tag_factory, worker) = init_recorder(1000, false);
 
         // Heavy CPU with 3 threads
         let collector = DummyCollector::default();
@@ -277,7 +278,7 @@ mod tests {
 
     #[test]
     fn test_cpu_recorder_hybrid_multiple_threads() {
-        let (_, collector_reg_handle, resource_tag_factory, worker) = init_recorder(1000);
+        let (_, collector_reg_handle, resource_tag_factory, worker) = init_recorder(1000, false);
 
         // Hybrid workload with 3 threads
         let collector = DummyCollector::default();

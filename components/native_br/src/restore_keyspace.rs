@@ -1,4 +1,4 @@
-// Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2023 PingCAP, Inc.
 
 use std::{
     borrow::Cow,
@@ -15,7 +15,7 @@ use std::{
 
 use api_version::{ApiV2, api_v2::KEYSPACE_PREFIX_LEN};
 use bytes::Bytes;
-use cloud_encryption::{EncryptionKey, MasterKey};
+use cloud_encryption::{EncryptionKey, EncryptionKeyManager, MasterKey};
 use cloud_server::{RestoreShardResponse, TikvServer};
 use collections::{HashMap, HashMapExt, HashSet};
 pub use engine_traits::ObjectCache;
@@ -25,10 +25,10 @@ use http::{Request, header};
 use hyper::Body;
 use itertools::Itertools;
 use kvengine::{
-    ENCRYPTION_KEY, GLOBAL_SHARD_END_KEY, IdAllocator, IdVer, LoadTableFilterFn, PrepareOpts,
-    ShardMeta, ShardRange, ShardStats, ShardTag,
+    ENCRYPTION_KEY, ENCRYPTION_META_KEY, GLOBAL_SHARD_END_KEY, IdAllocator, IdVer,
+    LoadTableFilterFn, PrepareOpts, ShardMeta, ShardRange, ShardStats, ShardTag,
     dfs::{self, Dfs, FileType},
-    ia::util::IaConfig,
+    encryption_key_from_shard_properties,
     limiter::StoreLimiter,
     table::{BoundedDataSet, DataBound, InnerKey},
 };
@@ -50,9 +50,9 @@ use slog_global::{debug, error, info, warn};
 use tempdir::TempDir;
 use tikv::{config::TikvConfig, storage::mvcc::Key};
 use tikv_util::{
-    HandyRwLock, backoff::ExponentialBackoff, box_err, box_try, defer, http::CONTENT_TYPE_PROTOBUF,
-    merge_range::MergeRanges, mpsc, retry::try_wait_result_async,
-    sys::thread::StdThreadBuildWrapper, time::Instant,
+    HandyRwLock, backoff::ExponentialBackoff, box_err, box_try, config::AbsoluteOrPercentSize,
+    defer, http::CONTENT_TYPE_PROTOBUF, merge_range::MergeRanges, mpsc,
+    retry::try_wait_result_async, sys::thread::StdThreadBuildWrapper, time::Instant,
 };
 use tokio::{runtime::Runtime, sync::Semaphore};
 use txn_types::TimeStamp;
@@ -164,6 +164,7 @@ pub fn restore_keyspace_with_cfg(
     pd_client: Arc<dyn PdClient>,
     runtime: &Runtime,
     truncate_ts: Option<u64>,
+    master_key: Option<MasterKey>,
     reporter: Arc<dyn ReportRestoreStepTrait>,
     object_cache: Option<ObjectCache>,
     limiter: Option<Arc<ThroughputLimiter>>,
@@ -211,6 +212,7 @@ pub fn restore_keyspace_with_cfg(
         Some(pd_control),
         runtime,
         truncate_ts,
+        master_key,
         reporter,
         object_cache,
         limiter,
@@ -261,6 +263,7 @@ pub fn restore_keyspace(
     pd_control: Option<PdControl>,
     runtime: &Runtime,
     truncate_ts: Option<u64>,
+    master_key: Option<MasterKey>,
     reporter: Arc<dyn ReportRestoreStepTrait>,
     object_cache: Option<ObjectCache>,
     limiter: Option<Arc<ThroughputLimiter>>,
@@ -308,6 +311,7 @@ pub fn restore_keyspace(
             restore_config: config.clone(),
             data_dir: &working_path,
             truncate_ts,
+            master_key,
         };
         let restored = env.execute(packed)?;
         return Ok(restored);
@@ -357,6 +361,7 @@ pub fn restore_keyspace(
         load_all_tables: false,
         override_dfs: None,
         offline_packing: false,
+        master_key,
         object_cache,
         rfengine_cache,
     };
@@ -686,6 +691,11 @@ pub struct BackupClusterOptions {
     pub load_all_tables: bool, // `true` for "check_table" ONLY.
     pub override_dfs: Option<Arc<dyn Dfs>>,
     pub offline_packing: bool,
+    /// A runtime-resolved master key to reuse for restore setup.
+    ///
+    /// When this is `Some`, `BackupCluster` must use it directly instead of
+    /// resolving a new key from `restore_conf.security`.
+    pub master_key: Option<MasterKey>,
 }
 
 pub struct BackupCluster {
@@ -751,6 +761,19 @@ impl Drop for BackupCluster {
     fn drop(&mut self) {
         self.stop_engines();
     }
+}
+
+fn resolve_master_key(
+    dfs: &Arc<dyn Dfs>,
+    security_conf: &SecurityConfig,
+    injected: Option<MasterKey>,
+) -> Result<MasterKey> {
+    if let Some(master_key) = injected {
+        return Ok(master_key);
+    }
+    Ok(box_try!(
+        dfs.get_runtime().block_on(security_conf.new_master_key())
+    ))
 }
 
 impl BackupCluster {
@@ -823,6 +846,7 @@ impl BackupCluster {
             load_all_tables,
             override_dfs: None,
             offline_packing: false,
+            master_key: None,
         })
     }
 
@@ -844,6 +868,7 @@ impl BackupCluster {
             load_all_tables,
             override_dfs,
             offline_packing,
+            master_key: injected_master_key,
         } = options;
 
         let (keyspace_start, keyspace_end) = if archiving {
@@ -852,7 +877,7 @@ impl BackupCluster {
             ApiV2::get_keyspace_range_by_id(keyspace_id)
         };
         let security_conf = restore_conf.security.clone();
-        let master_key = dfs.get_runtime().block_on(security_conf.new_master_key());
+        let master_key = resolve_master_key(&dfs, &security_conf, injected_master_key)?;
         let tag = make_keyspace_tag(keyspace_id, target_keyspace_id);
         let mut cluster = Self {
             tag: tag.clone(),
@@ -1044,12 +1069,13 @@ impl BackupCluster {
         restore_conf: RestoreConfig,
         target_keyspace_id: u32,
         truncate_ts: u64,
+        master_key: Option<MasterKey>,
     ) -> Result<Self> {
         let (keyspace_start, keyspace_end) =
             ApiV2::get_keyspace_range_by_id(packed_backup.keyspace_id);
         let tag = make_keyspace_tag(packed_backup.keyspace_id, target_keyspace_id);
         let security_conf = restore_conf.security.clone();
-        let master_key = dfs.get_runtime().block_on(security_conf.new_master_key());
+        let master_key = resolve_master_key(&dfs, &security_conf, master_key)?;
         let mut cluster = Self {
             tag: tag.clone(),
             path,
@@ -1343,13 +1369,11 @@ impl BackupCluster {
                 self.pd_client.get_security_mgr(),
             )?;
 
-            let encryption_key = self.get_keyspace_exported_encryption_key().map(|exported| {
-                kv_engine
-                    .get_master_key()
-                    .decrypt_encryption_key(&exported)
-                    .unwrap()
-            });
-
+            let encryption_key = encryption_key_from_shard_properties(
+                &self.get_sorted_shard(0).meta.get_properties_pb(),
+                kv_engine.get_encryption_key_manager(),
+                &kv_engine.get_master_key(),
+            );
             // Move shards to meta_applier to apply meta change in `flush_mem_table`.
             // Move back after flush finished.
             let mut shards = mem::take(&mut self.shards);
@@ -1466,7 +1490,9 @@ impl BackupCluster {
         config.security = self.security_conf.clone();
 
         config.rfengine.lightweight_backup = false;
-        config.kvengine.ia = IaConfig::disabled(); // TODO: Use IA ?
+        config.kvengine.ia.force_ia = true;
+        config.kvengine.ia.mem_cap = AbsoluteOrPercentSize::Percent(5.0);
+        config.kvengine.ia.disk_cap = AbsoluteOrPercentSize::Percent(20.0);
 
         TikvServer::init_config(config).get_current()
     }
@@ -1485,6 +1511,7 @@ impl BackupCluster {
             if region_id == 0 {
                 continue;
             }
+            tikv_util::set_current_region_thread_local(region_id);
             let meta = match load_raft_engine_meta(rf, peer_id) {
                 Some(meta) => meta,
                 None => {
@@ -1523,6 +1550,7 @@ impl BackupCluster {
             if region_id == 0 {
                 continue;
             }
+            tikv_util::set_current_region_thread_local(region_id);
             let meta = match load_raft_engine_meta(rf, peer_id) {
                 Some(meta) => meta,
                 None => {
@@ -1550,18 +1578,18 @@ impl BackupCluster {
         store_id: u64,
         region_id: u64,
         peer_id: u64,
-        mut meta: kvenginepb::ChangeSet,
+        meta: kvenginepb::ChangeSet,
     ) -> Result<BackupShard> {
-        // Fix backups before pull/1732 in which the `data_sequence` in meta is not
-        // correct.
-        if meta.has_parent() {
-            meta.mut_snapshot().data_sequence = meta.sequence;
-        }
-
+        let tag = ShardTag::new(store_id, IdVer::from_change_set(&meta));
         let snap = meta.get_snapshot();
         let raft_last_index = rf.get_last_index(peer_id);
         let need_flush_mem_table = raft_last_index.is_some_and(|last_idx| {
-            assert!(last_idx >= snap.get_data_sequence());
+            if last_idx < snap.get_data_sequence() {
+                warn!("{} create_backup_shard: last_index < data_sequence", tag;
+                    "peer_id" => peer_id, "last_idx" => last_idx, "meta" => ?meta,
+                    "truncated_index" => rf.get_truncated_index(peer_id),
+                );
+            }
             last_idx > snap.get_data_sequence()
         });
         let need_initial_flush = meta.has_parent();
@@ -1569,8 +1597,8 @@ impl BackupCluster {
         let raft_state = load_peer_raft_state(rf, peer_id, meta.shard_ver).ok_or_else(|| -> Error {
             let states = rf.get_peer_all_states(peer_id, false);
             error!(
-                "failed to load peer raft state, store_id: {}, region_id: {}, peer_id: {}, state: {:?}",
-                store_id, region_id, peer_id, states
+                "{} failed to load peer raft state, store_id: {}, region_id: {}, peer_id: {}, state: {:?}",
+                tag, store_id, region_id, peer_id, states
             );
 
             box_err!("failed to load peer raft state, store_id: {}, region_id: {} peer_id: {}",
@@ -1587,8 +1615,8 @@ impl BackupCluster {
             raft_state,
         };
         debug!(
-            "create_backup_shard: raft_last_index {:?}, {:?}",
-            raft_last_index, shard
+            "{} create_backup_shard: raft_last_index {:?}, {:?}",
+            tag, raft_last_index, shard
         );
         Ok(shard)
     }
@@ -1749,10 +1777,20 @@ impl BackupCluster {
                     }
                 }
             }
-            files.extend(shard.meta.all_files().iter().map(|(&id, fm)| TableFile {
-                id,
-                ftype: fm.file_type,
-                shard_id: shard.region_id,
+            files.extend(shard.meta.all_files().iter().map(|(&id, fm)| {
+                let size = if fm.file_type == FileType::Blob {
+                    fm.table_meta_off as u64
+                } else if fm.l0_size > 0 {
+                    fm.l0_size as u64
+                } else {
+                    (fm.table_meta_off as f64 * crate::limiter::TABLE_SIZE_MULTIPLIER) as u64
+                };
+                TableFile {
+                    id,
+                    ftype: fm.file_type,
+                    shard_id: shard.region_id,
+                    size,
+                }
             }));
             files.extend(
                 shard
@@ -1763,6 +1801,7 @@ impl BackupCluster {
                         id,
                         ftype: FileType::TxnChunk,
                         shard_id: shard.region_id,
+                        size: 0,
                     }),
             );
             if shard.meta.schema.is_valid() {
@@ -1770,14 +1809,19 @@ impl BackupCluster {
                     id: shard.meta.schema.file_id(),
                     ftype: FileType::Schema,
                     shard_id: shard.region_id,
+                    size: 0,
                 });
             }
             for vec_idx in &shard.meta.vector_indexes {
                 for idx_file in vec_idx.get_files() {
+                    let size = (idx_file.get_meta_offset() as f64
+                        * crate::limiter::TABLE_SIZE_MULTIPLIER)
+                        as u64;
                     files.push(TableFile {
                         id: idx_file.get_id(),
                         ftype: FileType::VectorIndex,
                         shard_id: shard.region_id,
+                        size,
                     });
                 }
             }
@@ -1792,6 +1836,7 @@ impl BackupCluster {
                     id,
                     ftype: FileType::TxnChunk,
                     shard_id: 0,
+                    size: 0,
                 }),
         );
         files
@@ -1877,6 +1922,7 @@ impl BackupCluster {
         let mut has_new_peer = false;
         let mut ver_changed = vec![];
         for (&id_ver, shard) in leader_shards.iter_mut() {
+            tikv_util::set_current_region_thread_local(shard.region_id);
             // Preprocess if needed.
             if shard.raft_state.get_commit() > shard.raft_state.get_last_preprocessed_index() {
                 info!(
@@ -2222,6 +2268,11 @@ impl BackupCluster {
 
     pub fn get_rfengine(&self, store_id: u64) -> Option<RfEngine> {
         self.raft_engines.get(&store_id).cloned()
+    }
+
+    /// Returns the master key decrypted during cluster construction.
+    pub fn get_master_key(&self) -> MasterKey {
+        self.master_key.clone()
     }
 
     pub fn get_shard_meta_getter(&self) -> RegionMetaGetter {
@@ -2602,7 +2653,11 @@ impl BackupCluster {
                 );
             }
 
-            if let Some(encryption_key) = self.get_keyspace_exported_encryption_key() {
+            let encryption_meta = self.get_keyspace_exported_encryption_meta();
+            let encryption_key = self.get_keyspace_exported_encryption_key();
+            if let Some(encryption_meta) = encryption_meta {
+                meta.set_property(ENCRYPTION_META_KEY, encryption_meta.as_slice());
+            } else if let Some(encryption_key) = encryption_key {
                 meta.set_property(ENCRYPTION_KEY, encryption_key.as_slice());
             }
             let mut properties_helper =
@@ -2799,6 +2854,13 @@ impl BackupCluster {
             .map(|x| x.to_vec())
     }
 
+    fn get_keyspace_exported_encryption_meta(&self) -> Option<Vec<u8>> {
+        self.get_sorted_shard(0)
+            .meta
+            .get_property(ENCRYPTION_META_KEY)
+            .map(|x| x.to_vec())
+    }
+
     fn tolerated_err(&self) -> usize {
         self.tolerated_err
     }
@@ -2807,10 +2869,8 @@ impl BackupCluster {
     fn collect_txn_chunks_in_wal(&mut self) -> Result<()> {
         let mut total_chunk_ids = Vec::new();
 
-        let master_key = self
-            .dfs
-            .get_runtime()
-            .block_on(self.security_conf.new_master_key());
+        let master_key = self.get_master_key();
+        let encryption_manager = Arc::new(EncryptionKeyManager::new());
         let mut decryption_buf = Vec::new();
 
         for store_id in self.get_all_stores_id() {
@@ -2820,12 +2880,11 @@ impl BackupCluster {
 
                 let meta = self.raw_metas.get(&shard_id).unwrap();
                 let snap = meta.get_snapshot();
-
-                let encryption_key =
-                    kvengine::get_shard_property(ENCRYPTION_KEY, snap.get_properties()).map(
-                        |exported_key| master_key.decrypt_encryption_key(&exported_key).unwrap(),
-                    );
-
+                let encryption_key = encryption_key_from_shard_properties(
+                    snap.get_properties(),
+                    encryption_manager.clone(),
+                    &master_key,
+                );
                 let tag = ShardTag::new(store_id, IdVer::from_change_set(meta));
                 let peer_tag =
                     PeerTag::new(store_id, RegionIdVer::new(meta.shard_id, meta.shard_ver));
@@ -3565,8 +3624,113 @@ mod tests {
     use std::collections::BTreeMap;
 
     use api_version::api_v2::KEYSPACE_PREFIX_LEN;
+    use kvengine::dfs::test_util::new_test_s3fs;
+    use security::{GetSecurityManager, SecurityConfig};
+    use tempdir::TempDir;
 
     use super::*;
+
+    struct MockPdClient;
+
+    impl PdClient for MockPdClient {}
+
+    impl GetSecurityManager for MockPdClient {}
+
+    fn new_test_packed_backup(keyspace_id: u32) -> PackedBackup {
+        let (keyspace_start, keyspace_end) = ApiV2::get_keyspace_range_by_id(keyspace_id);
+        let mut snapshot = pb::Snapshot::new();
+        snapshot.set_outer_start(keyspace_start);
+        snapshot.set_outer_end(keyspace_end);
+
+        let mut shard = pb::ChangeSet::new();
+        shard.set_shard_id(1);
+        shard.set_shard_ver(1);
+        shard.set_snapshot(snapshot);
+
+        let mut packed = PackedBackup::new();
+        packed.set_backup_ts(123);
+        packed.set_safe_ts(120);
+        packed.set_keyspace_id(keyspace_id);
+        packed.set_unpacked(true);
+        packed.mut_shards().push(shard);
+        packed
+    }
+
+    #[test]
+    fn test_resolve_master_key_prefers_injected_key() {
+        let dfs: Arc<dyn Dfs> = Arc::new(new_test_s3fs(b""));
+        let injected = MasterKey::new(&[7; 32]);
+        let security_conf = SecurityConfig {
+            master_key: cloud_encryption::MasterKeyConfig {
+                vendor: "aws".to_owned(),
+                key_id: "test-key".to_owned(),
+                cipher_text: "%%%not-base64%%%".to_owned(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let resolved = resolve_master_key(&dfs, &security_conf, Some(injected.clone())).unwrap();
+
+        assert_eq!(resolved.export(), injected.export());
+    }
+
+    #[test]
+    fn test_resolve_master_key_falls_back_to_security_config() {
+        let dfs: Arc<dyn Dfs> = Arc::new(new_test_s3fs(b""));
+        let key_id = "resolve-master-key";
+        let security_conf = SecurityConfig {
+            master_key: cloud_encryption::MasterKeyConfig {
+                vendor: "test".to_owned(),
+                key_id: key_id.to_owned(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let resolved = resolve_master_key(&dfs, &security_conf, None).unwrap();
+        let mut expected = key_id.as_bytes().to_vec();
+        expected.resize(32, 11);
+
+        assert_eq!(resolved.export(), MasterKey::new(&expected).export());
+    }
+
+    #[test]
+    fn test_of_packed_prefers_injected_master_key() {
+        const KEYSPACE_ID: u32 = 42;
+
+        let dfs: Arc<dyn Dfs> = Arc::new(new_test_s3fs(b""));
+        let injected = MasterKey::new(&[9; 32]);
+        let restore_conf = RestoreConfig {
+            security: SecurityConfig {
+                master_key: cloud_encryption::MasterKeyConfig {
+                    vendor: "aws".to_owned(),
+                    key_id: "test-key".to_owned(),
+                    cipher_text: "%%%not-base64%%%".to_owned(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let packed = new_test_packed_backup(KEYSPACE_ID);
+        let dir = TempDir::new("packed-master-key").unwrap();
+
+        let cluster = BackupCluster::of_packed(
+            &packed,
+            dir.path().to_path_buf(),
+            Arc::new(MockPdClient) as Arc<dyn PdClient>,
+            None,
+            dfs,
+            restore_conf,
+            KEYSPACE_ID,
+            packed.backup_ts,
+            Some(injected.clone()),
+        )
+        .unwrap();
+
+        assert_eq!(cluster.get_master_key().export(), injected.export());
+    }
 
     #[test]
     fn test_handle_overlapping_shards() {

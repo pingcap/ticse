@@ -1,8 +1,8 @@
-// Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2022 PingCAP, Inc.
 
 use std::cmp;
 
-use kvengine::WRITE_CF;
+use kvengine::{CF_LEVELS, NUM_CFS, WRITE_CF};
 use rand::Rng;
 use test_cloud_server::ServerCluster;
 use tikv_util::config::ReadableSize;
@@ -32,7 +32,6 @@ fn test_shard_stats() {
     const RANDOM_VALUE_SIZE: usize = 1024;
     let key_size: usize = i_to_key(0).len();
 
-    test_util::init_log_for_test();
     let node_id = alloc_node_id();
     let mut cluster = ServerCluster::new(vec![node_id], |_, conf| {
         // Set small memtable size to make data reach SSTables.
@@ -119,6 +118,26 @@ fn test_shard_stats() {
             engine_stats
         );
         assert_eq!(engine_stats.max_ts, client.max_ts());
+
+        let ok = try_wait(
+            || {
+                let store_usage_stats = engine.collect_store_usage_stats();
+                let all_shard_stats = engine.get_all_shard_stats();
+                let engine_stats = engine.get_engine_stats(all_shard_stats);
+                store_usage_stats.mem_tables_size == engine_stats.mem_tables_size
+                    && store_usage_stats.total_data_size == engine_stats.total_data_size
+                    && store_usage_stats.in_mem_index_size == engine_stats.in_mem_index_size
+                    && store_usage_stats.in_mem_filter_size == engine_stats.in_mem_filter_size
+                    && store_usage_stats.ia.data_size == engine_stats.ia.data_size
+                    && store_usage_stats.ia.kv_size == engine_stats.ia.kv_size
+                    && (0..NUM_CFS).all(|cf| {
+                        store_usage_stats.cf_level_sizes[cf][..CF_LEVELS[cf]]
+                            == engine_stats.cf_level_sizes[cf].as_slice()[..]
+                    })
+            },
+            10,
+        );
+        assert!(ok, "store usage stats interface wrong");
 
         // Verify `Shard.get_estimated_kv_size()` & `Shard.get_max_ts` interface.
         let expected_max_ts = client.max_ts();

@@ -1,4 +1,4 @@
-// Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 PingCAP, Inc.
 
 use std::{
     sync::{Mutex, mpsc},
@@ -18,8 +18,6 @@ use crate::cases::i_to_key;
 // This test mirrors the failpoints/test_node_async_fetch test.
 #[test]
 fn test_node_async_fetch() {
-    test_util::init_log_for_test();
-
     let nodes = crate::cases::alloc_node_id_vec(3);
     let stopped_node_id = nodes[0];
 
@@ -98,8 +96,6 @@ fn test_node_async_fetch() {
 
 #[test]
 fn test_persist_delay_block_log_compaction() {
-    test_util::init_log_for_test();
-
     let nodes = crate::cases::alloc_node_id_vec(3);
     let mut cluster = ServerCluster::new(nodes.clone(), |_, conf: &mut TikvConfig| {
         conf.raft_store.raft_log_gc_count_limit = Some(100000);
@@ -187,8 +183,6 @@ fn test_persist_delay_block_log_compaction() {
 
 #[test]
 fn test_rfstore_async_io_apply_without_leader_persist() {
-    test_util::init_log_for_test();
-
     let nodes = crate::cases::alloc_node_id_vec(3);
     let mut cluster = ServerCluster::new(nodes.clone(), |_, conf: &mut TikvConfig| {
         conf.raft_store.raft_log_gc_count_limit = Some(100000);
@@ -215,19 +209,12 @@ fn test_rfstore_async_io_apply_without_leader_persist() {
             (store_id != leader_store_id).then_some((node_id, store_id))
         })
         .unwrap();
-
-    cluster.stop_node(stopped_node_id);
-    let large_value = vec![b'y'; 1024];
-    client.put_kv(2..1000, i_to_key, |_| large_value.clone());
-
-    region = client.get_region_by_key(&[]);
     let target_store_id = region
         .peers
         .iter()
         .find_map(|peer| {
             let store_id = peer.get_store_id();
-            (store_id != region.get_leader().get_store_id() && store_id != stopped_store_id)
-                .then_some(store_id)
+            (store_id != leader_store_id && store_id != stopped_store_id).then_some(store_id)
         })
         .unwrap();
     let target_peer = region
@@ -237,30 +224,63 @@ fn test_rfstore_async_io_apply_without_leader_persist() {
         .cloned()
         .unwrap();
     let target_peer_id = target_peer.get_id();
-    cluster
-        .get_pd_client()
-        .must_transfer_leader(region.id, target_peer);
-
-    // Ensure raft logs are already offloaded on the leader before restarting the
-    // lagging peer. Otherwise the catch-up can be served from memory and won't
-    // trigger async fetch.
     let target_node_id = node_store_ids
         .iter()
         .find_map(|&(node_id, store_id)| (store_id == target_store_id).then_some(node_id))
         .unwrap();
+    // Measure the lagging peer directly before stopping it. The restarted peer
+    // will resume from `last_idx + 1`, so the new leader must have already
+    // offloaded entries below that boundary to force async fetch.
+    let stopped_peer_id = client.get_peer_id(&[], stopped_store_id);
+    let stopped_last_index = cluster
+        .get_rfengine(stopped_node_id)
+        .get_peer_stats(stopped_peer_id)
+        .last_idx;
+
+    cluster.stop_node(stopped_node_id);
+    let large_value = vec![b'y'; 1024];
+    client.put_kv(2..1000, i_to_key, |_| large_value.clone());
+
+    region = client.get_region_by_key(&[]);
+    cluster
+        .get_pd_client()
+        .must_transfer_leader(region.id, target_peer.clone());
+
+    // Drive the transferred leader forward until it really offloads entries
+    // below the restarted peer's resume point. After leadership changes, the
+    // new leader may need additional writes before offloading advances.
+    let leader_ready_for_async_fetch = || {
+        let stats = cluster
+            .get_rfengine(target_node_id)
+            .get_peer_stats(target_peer_id);
+        stats.num_logs_offloaded > 0 && stats.first_idx > stopped_last_index + 1
+    };
+    let mut next_key = 2000;
+    for _ in 0..10 {
+        if leader_ready_for_async_fetch() {
+            break;
+        }
+        client.put_kv(next_key..next_key + 200, i_to_key, |_| large_value.clone());
+        next_key += 200;
+    }
     must_wait(
-        || {
-            cluster
-                .get_rfengine(target_node_id)
-                .get_peer_stats(target_peer_id)
-                .num_logs_offloaded
-                > 0
-        },
+        || leader_ready_for_async_fetch(),
         30,
         || {
+            let stats = cluster
+                .get_rfengine(target_node_id)
+                .get_peer_stats(target_peer_id);
             format!(
-                "wait for leader offload timeout, leader_node_id={}, leader_peer_id={}",
-                target_node_id, target_peer_id
+                "wait for leader async-fetch readiness timeout, leader_node_id={}, leader_peer_id={}, stopped_node_id={}, stopped_peer_id={}, stopped_last_index={}, leader_first_idx={}, leader_last_idx={}, leader_truncated_idx={}, leader_num_logs_offloaded={}",
+                target_node_id,
+                target_peer_id,
+                stopped_node_id,
+                stopped_peer_id,
+                stopped_last_index,
+                stats.first_idx,
+                stats.last_idx,
+                stats.truncated_idx,
+                stats.num_logs_offloaded
             )
         },
     );

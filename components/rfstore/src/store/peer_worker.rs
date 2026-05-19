@@ -1,4 +1,5 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2022 PingCAP, Inc.
 
 use std::{
     cell::RefCell,
@@ -6,7 +7,10 @@ use std::{
     collections::{HashMap, HashSet, VecDeque, hash_map::Entry},
     fmt::Debug,
     mem::{self, MaybeUninit},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU8, Ordering},
+    },
     task::Poll,
     time::{Duration, Instant as StdInstant},
 };
@@ -51,19 +55,77 @@ use crate::{
 // call `reschedule` to release the thread for other tasks.
 const APPLY_FUTURE_RESCHEDURE_DURATION: Duration = Duration::from_millis(5);
 
+const STARTUP_PEER_STATE_UNMANAGED: u8 = 0;
+const STARTUP_PEER_STATE_INACTIVE: u8 = 1;
+const STARTUP_PEER_STATE_ACTIVE: u8 = 2;
+const STARTUP_PEER_STATE_CONNECTED: u8 = 3;
+
+#[derive(Debug)]
+pub(crate) struct StartupPeerState {
+    state: AtomicU8,
+}
+
+impl Default for StartupPeerState {
+    fn default() -> Self {
+        Self {
+            state: AtomicU8::new(STARTUP_PEER_STATE_UNMANAGED),
+        }
+    }
+}
+
+impl StartupPeerState {
+    pub(crate) fn manage_as_inactive(&self) {
+        self.state
+            .store(STARTUP_PEER_STATE_INACTIVE, Ordering::Release);
+    }
+
+    pub(crate) fn is_managed(&self) -> bool {
+        self.state.load(Ordering::Acquire) != STARTUP_PEER_STATE_UNMANAGED
+    }
+
+    pub(crate) fn is_inactive(&self) -> bool {
+        self.state.load(Ordering::Acquire) == STARTUP_PEER_STATE_INACTIVE
+    }
+
+    pub(crate) fn activate(&self) -> bool {
+        self.state
+            .compare_exchange(
+                STARTUP_PEER_STATE_INACTIVE,
+                STARTUP_PEER_STATE_ACTIVE,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+
+    pub(crate) fn maybe_mark_connected(&self) -> bool {
+        self.state
+            .compare_exchange(
+                STARTUP_PEER_STATE_ACTIVE,
+                STARTUP_PEER_STATE_CONNECTED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct PeerStates {
     pub(crate) applier: Arc<Mutex<Applier>>,
     pub(crate) apply_task_state: Arc<Mutex<ApplyTaskState>>,
     pub(crate) peer_fsm: Arc<Mutex<PeerFsm>>,
+    pub(crate) startup_state: Arc<StartupPeerState>,
 }
 
 impl PeerStates {
     pub(crate) fn new(applier: Applier, peer_fsm: PeerFsm) -> Self {
+        let startup_state = peer_fsm.startup_state.clone();
         Self {
             applier: Arc::new(Mutex::new(applier)),
             apply_task_state: Arc::default(),
             peer_fsm: Arc::new(Mutex::new(peer_fsm)),
+            startup_state,
         }
     }
 }
@@ -114,6 +176,7 @@ impl PeerInbox {
         let handle_ready_start = tikv_util::time::Instant::now_coarse();
         let handle_msgs_duration = handle_ready_start.saturating_duration_since(start);
         peer_fsm.peer.handle_raft_ready(ctx, None);
+        peer_fsm.maybe_report_startup_connected(ctx);
         let handle_ready_duration = handle_ready_start.saturating_elapsed();
         if !ctx.apply_msgs.msgs.is_empty() {
             // Update the statistics of applied unpersisted logs.
@@ -150,6 +213,7 @@ impl PeerInbox {
                 .map(|p| p.region_id == region_id)
                 .unwrap_or_default();
             if !has_persist_ready
+                && !peer_fsm.startup_state.is_inactive()
                 && store.is_initialized()
                 && store.snap_state == SnapState::Relax
                 && store.applied_index() == store.last_index()
@@ -513,7 +577,7 @@ impl RaftWorker {
         for seg_idx in self.tick_seg_idx..next_tick_seg_idx {
             let peer_map = &self.ctx.peers[seg_idx];
             for (region_id, peer) in peer_map.iter() {
-                if self.ctx.idle_regions.contains(region_id) {
+                if self.ctx.idle_regions.contains(region_id) || peer.startup_state.is_inactive() {
                     continue;
                 }
                 match inboxes.inboxes.entry(*region_id) {
@@ -951,6 +1015,11 @@ impl IoWorker {
         let mut after_write = timer;
         if !self.wb.is_empty() {
             let wb = mem::take(&mut self.wb);
+            fail_point!(
+                "rfstore_before_save_on_store_1",
+                self.engine.get_engine_id() == 1,
+                |_| {}
+            );
             let write_size = self.engine.persist(wb).unwrap();
             after_write = StdInstant::now();
             let write_raft_db_dur = after_write.saturating_duration_since(timer);
@@ -1111,6 +1180,7 @@ impl RaftIdleWorker {
     fn run(&mut self) {
         let mut update_regions = HashSet::new();
         loop {
+            self.ctx.maybe_refresh_raft_config();
             let loop_start = match self.receive_msgs(&mut update_regions) {
                 Ok(start_time) => start_time,
                 Err(_) => return,
@@ -1266,6 +1336,22 @@ mod tests {
         assert!(raft_wb.is_empty());
         assert!(trackers.is_empty());
         assert_eq!(engine.get_raft_entry(1, 1).unwrap().index, 1);
+    }
+
+    #[test]
+    fn test_startup_peer_state_requires_activation_before_connected() {
+        let state = StartupPeerState::default();
+        assert!(!state.is_inactive());
+        assert!(!state.maybe_mark_connected());
+
+        state.manage_as_inactive();
+        assert!(state.is_inactive());
+        assert!(!state.maybe_mark_connected());
+
+        assert!(state.activate());
+        assert!(!state.is_inactive());
+        assert!(state.maybe_mark_connected());
+        assert!(!state.maybe_mark_connected());
     }
 }
 

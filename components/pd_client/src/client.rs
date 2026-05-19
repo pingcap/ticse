@@ -1,4 +1,5 @@
 // Copyright 2017 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2022 PingCAP, Inc.
 
 use std::{
     collections::HashMap,
@@ -533,6 +534,10 @@ impl PdClient for RpcClient {
 
     fn get_cluster_id(&self) -> Result<u64> {
         Ok(self.cluster_id)
+    }
+
+    fn get_leader_client_urls(&self) -> Vec<String> {
+        self.get_leader().get_client_urls().to_vec()
     }
 
     fn bootstrap_cluster(

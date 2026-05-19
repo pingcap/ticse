@@ -1,4 +1,5 @@
 // Copyright 2016 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2022 PingCAP, Inc.
 
 #![feature(let_chains)]
 
@@ -67,7 +68,7 @@ pub struct RegionStat {
     pub approximate_size: u64,
     pub approximate_keys: u64,
     pub approximate_kv_size: u64,
-    pub approximate_ia_kv_size: Option<u64>,
+    pub approximate_ia_kv_size: u64,
     pub approximate_columnar_size: u64,
     pub approximate_columnar_kv_size: u64,
     pub last_report_ts: UnixSecs,
@@ -351,6 +352,11 @@ pub trait PdClient: GetSecurityManager + Send + Sync {
     /// Returns the cluster ID.
     fn get_cluster_id(&self) -> Result<u64> {
         unimplemented!();
+    }
+
+    /// Returns PD leader client URLs for HTTP APIs.
+    fn get_leader_client_urls(&self) -> Vec<String> {
+        Vec::new()
     }
 
     /// Creates the cluster with cluster ID, node, stores and first Region.

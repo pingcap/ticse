@@ -1,4 +1,4 @@
-// Copyright 2024 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2024 PingCAP, Inc.
 
 use std::{assert_matches::assert_matches, fs, path::PathBuf, sync::Arc, time::Duration};
 
@@ -7,7 +7,7 @@ use kvengine::{
     FileMeta, dfs,
     dfs::{Dfs, FileType, S3Fs, new_dfs_from_config},
     ia::{
-        gc::{IaGcConfig, IaGcRunner},
+        gc::{IaFileGcState, IaGcConfig, IaGcRunner},
         ia_file::{IaFile, table_meta_file_local_path},
         manager::IaManager,
         types::{FileSegmentData, FileSegmentIdent},
@@ -28,7 +28,6 @@ use proptest::prelude::*;
 use rand::prelude::*;
 use rstest::rstest;
 use test_cloud_server::oss::prepare_dfs;
-use test_util::init_log_for_test;
 use tikv_util::{config::ReadableDuration, debug, info};
 
 const BLOCK_SIZE: usize = 32;
@@ -67,8 +66,6 @@ fn make_file_meta(file_type: FileType) -> FileMeta {
 #[case::big_cap(IaCapacity::MemoryAndDiskCap(1000.into(), vec![PathBuf::from("ia")], 10000.into()))]
 #[case::small_cap(IaCapacity::MemoryAndDiskCap(256.into(), vec![PathBuf::from("ia")], 1024.into()))]
 fn test_read(#[case] mut ia_cap: IaCapacity) {
-    init_log_for_test();
-
     let (temp_dir, mut oss, dfs_conf) = prepare_dfs("test");
     let temp_dir = temp_dir.path();
 
@@ -161,8 +158,6 @@ fn test_read(#[case] mut ia_cap: IaCapacity) {
 
 #[test]
 fn test_init() {
-    init_log_for_test();
-
     let (temp_dir, mut oss, dfs_conf) = prepare_dfs("test");
     let temp_dir = temp_dir.path();
 
@@ -280,8 +275,6 @@ fn test_init() {
 
 #[test]
 fn test_abnormal_local_file() {
-    init_log_for_test();
-
     let (temp_dir, mut oss, dfs_conf) = prepare_dfs("test");
     let temp_dir = temp_dir.path();
     let local_path = temp_dir.join("ia");
@@ -384,8 +377,6 @@ fn test_abnormal_local_file() {
 
 #[test]
 fn test_local_gc() {
-    init_log_for_test();
-
     let (temp_dir, mut oss, dfs_conf) = prepare_dfs("test");
     let temp_dir = temp_dir.path();
 
@@ -422,6 +413,16 @@ fn test_local_gc() {
         let file_count = 10;
 
         let mgr = IaManager::new(options, s3fs.clone(), None, rt.clone().into()).unwrap();
+        fn not_live(_: u64) -> IaFileGcState {
+            IaFileGcState::NotLive
+        }
+        fn file_1_live(file_id: u64) -> IaFileGcState {
+            if file_id == 1 {
+                IaFileGcState::Live
+            } else {
+                IaFileGcState::NotLive
+            }
+        }
 
         let mut files = Vec::with_capacity(file_count);
         for i in 1..=file_count {
@@ -440,7 +441,7 @@ fn test_local_gc() {
         }
 
         let dfs_opts = dfs::Options::default().with_shard(1, 1);
-        for (file_id, file_type, table_meta_off) in files {
+        for &(file_id, file_type, table_meta_off) in &files {
             let meta_path = get_local_dir(&meta_paths, file_id);
             IaFile::prepare_table_meta(
                 file_id,
@@ -456,6 +457,7 @@ fn test_local_gc() {
         }
 
         let meta_path_1 = get_local_dir(&meta_paths, 1);
+        let meta_file_path_1 = table_meta_file_local_path(1, file_type, meta_path_1);
         let ia1 = IaFile::open_in_path(1, &fm, meta_path_1, mgr.clone()).unwrap();
         let data1_5_10 = ia1.multi_read_async(5, 10).await.unwrap();
         assert_eq!(ia1.multi_read_async(5, 10).await.unwrap(), data1_5_10);
@@ -472,17 +474,31 @@ fn test_local_gc() {
         {
             let config = IaGcConfig::default();
             let mut gc_runner = IaGcRunner::new(config, mgr.clone(), Arc::new(meta_paths.clone()));
-            assert_eq!(gc_runner.meta_file_gc(|_| false).unwrap(), 0);
+            assert_eq!(gc_runner.meta_file_gc(not_live).unwrap(), 0);
         }
 
-        // All metas are GCed.
+        // Not-live metas are GCed using the not-live lifetime, while live metas
+        // stay protected.
         {
             let config = IaGcConfig {
                 meta_lifetime: ReadableDuration::ZERO,
                 ..Default::default()
             };
             let mut gc_runner = IaGcRunner::new(config, mgr.clone(), Arc::new(meta_paths.clone()));
-            assert_eq!(gc_runner.meta_file_gc(|_| false).unwrap(), file_count);
+            assert_eq!(gc_runner.meta_file_gc(file_1_live).unwrap(), file_count - 1);
+            assert!(meta_file_path_1.exists());
+        }
+
+        // Live metas stay protected even if not-live metas are immediately
+        // eligible for GC.
+        {
+            let config = IaGcConfig {
+                meta_lifetime: ReadableDuration::ZERO,
+                ..Default::default()
+            };
+            let mut gc_runner = IaGcRunner::new(config, mgr.clone(), Arc::new(meta_paths.clone()));
+            assert_eq!(gc_runner.meta_file_gc(file_1_live).unwrap(), 0);
+            assert!(meta_file_path_1.exists());
 
             // Opened IA files are not affected.
             assert_eq!(ia1.multi_read_async(5, 10).await.unwrap(), data1_5_10);
@@ -496,13 +512,13 @@ fn test_local_gc() {
                 ..Default::default()
             };
             let mut gc_runner = IaGcRunner::new(config, mgr.clone(), Arc::new(meta_paths.clone()));
-            assert_eq!(gc_runner.segment_gc(|_| false).unwrap(), 0);
+            assert_eq!(gc_runner.segment_gc(not_live).unwrap(), 0);
 
             assert_eq!(ia1.multi_read_async(5, 10).await.unwrap(), data1_5_10);
             assert_eq!(ia2.multi_read_async(100, 64).await.unwrap(), data2_100_64);
         }
 
-        // All segments are GCed.
+        // Leaked segments are GCed even if their file id is still marked live.
         let mut seg_count = 0;
         for i in 0..local_paths.len() {
             let segment_path = &segment_paths[i];
@@ -530,7 +546,7 @@ fn test_local_gc() {
         };
         let mut gc_runner = IaGcRunner::new(config, mgr.clone(), Arc::new(meta_paths.clone()));
         gc_runner.set_segment_path(segment_paths.clone()); // Change to original path which has segments.
-        assert!(gc_runner.segment_gc(|_| false).unwrap() > 0); // The number of segments is not determined.
+        assert!(gc_runner.segment_gc(file_1_live).unwrap() > 0); // The number of segments is not determined.
 
         for segment_path in &segment_paths {
             assert!(fs::read_dir(segment_path).unwrap().next().is_none());
@@ -538,18 +554,20 @@ fn test_local_gc() {
 
         // GC for "*.tmp" files.
         let segment_path_1 = get_local_dir(&segment_paths, 1);
-        fs::write(segment_path_1.join("1.sst.tmp"), b"data").unwrap();
-        assert!(fs::read_dir(segment_path_1).unwrap().next().is_some());
+        let segment_tmp_path = segment_path_1.join("1.sst.tmp");
+        fs::write(&segment_tmp_path, b"data").unwrap();
+        assert!(segment_tmp_path.exists());
         let meta_path = get_local_dir(&meta_paths, 2);
-        fs::write(meta_path.join("2.sst.tmp"), b"data").unwrap();
-        assert!(fs::read_dir(meta_path).unwrap().next().is_some());
+        let meta_tmp_path = meta_path.join("2.sst.tmp");
+        fs::write(&meta_tmp_path, b"data").unwrap();
+        assert!(meta_tmp_path.exists());
 
         {
             let config = IaGcConfig::default();
             let mut gc_runner = IaGcRunner::new(config, mgr.clone(), Arc::new(meta_paths.clone()));
             gc_runner.set_segment_path(segment_paths.clone());
-            assert_eq!(gc_runner.segment_gc(|_| false).unwrap(), 0);
-            assert_eq!(gc_runner.meta_file_gc(|_| false).unwrap(), 0);
+            assert_eq!(gc_runner.segment_gc(file_1_live).unwrap(), 0);
+            assert_eq!(gc_runner.meta_file_gc(file_1_live).unwrap(), 0);
         }
 
         {
@@ -560,11 +578,11 @@ fn test_local_gc() {
             };
             let mut gc_runner = IaGcRunner::new(config, mgr.clone(), Arc::new(meta_paths.clone()));
             gc_runner.set_segment_path(segment_paths.clone());
-            assert_eq!(gc_runner.segment_gc(|_| false).unwrap(), 1);
-            assert!(fs::read_dir(segment_path_1).unwrap().next().is_none());
+            assert_eq!(gc_runner.segment_gc(file_1_live).unwrap(), 1);
+            assert!(!segment_tmp_path.exists());
 
-            assert_eq!(gc_runner.meta_file_gc(|_| false).unwrap(), 1);
-            assert!(fs::read_dir(meta_path).unwrap().next().is_none());
+            assert_eq!(gc_runner.meta_file_gc(file_1_live).unwrap(), 1);
+            assert!(!meta_tmp_path.exists());
         }
     });
 
@@ -573,8 +591,6 @@ fn test_local_gc() {
 
 #[test]
 fn test_blob_ia() {
-    init_log_for_test();
-
     let (temp_dir, mut oss, dfs_conf) = prepare_dfs("test");
     let temp_dir = temp_dir.path();
 
@@ -741,8 +757,6 @@ fn make_sstable(
     (20 * 1024 * 1024).into(), // 20MB disk
 ))]
 fn test_mmap_range(#[case] ia_capacity: IaCapacity) {
-    init_log_for_test();
-
     let (temp_dir, mut oss, dfs_conf) = prepare_dfs("test_mmap_range");
     let temp_dir = temp_dir.path();
     let local_path = temp_dir.join("ia");
@@ -916,8 +930,6 @@ async fn test_mmap_cross_segments(ia_file: &IaFile) {
 
 #[test]
 fn test_mmap_source_validity() {
-    init_log_for_test();
-
     let (temp_dir, mut oss, dfs_conf) = prepare_dfs("test_mmap_source_validity");
     let temp_dir = temp_dir.path();
     let local_path = temp_dir.join("ia");

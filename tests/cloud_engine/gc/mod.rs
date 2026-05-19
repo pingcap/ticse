@@ -1,4 +1,5 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2022 PingCAP, Inc.
 
 use std::{collections::HashMap, fs, path::Path, time::Duration};
 
@@ -23,7 +24,6 @@ use crate::alloc_node_id;
 
 #[test]
 fn test_local_file_gc() {
-    test_util::init_log_for_test();
     let node_id = alloc_node_id();
     let mut cluster = ServerCluster::new(vec![node_id], |_, cfg| {
         cfg.raft_store.local_file_gc_timeout = ReadableDuration::secs(1);
@@ -141,7 +141,6 @@ fn gen_val(i: usize) -> Vec<u8> {
 
 #[test]
 fn test_raft_log_gc() {
-    test_util::init_log_for_test();
     let mut node_ids = (0..3).map(|_| alloc_node_id()).collect::<Vec<_>>();
     let mut cluster = ServerCluster::new(node_ids.clone(), |_, cfg| {
         cfg.raft_store.raft_base_tick_interval = ReadableDuration::millis(100);
@@ -331,7 +330,6 @@ fn test_raft_log_gc() {
 
 #[test]
 fn test_raft_log_gc_no_kv_logs() {
-    test_util::init_log_for_test();
     let node_ids = (0..3).map(|_| alloc_node_id()).collect::<Vec<_>>();
     let mut cluster = ServerCluster::new(node_ids.clone(), |_, conf| {
         conf.raft_store.raft_log_gc_no_kv_count = 1;
@@ -390,7 +388,6 @@ fn test_raft_log_gc_no_kv_logs() {
 
 #[test]
 fn test_raft_log_gc_size_limit() {
-    test_util::init_log_for_test();
     let node_ids = (0..3).map(|_| alloc_node_id()).collect::<Vec<_>>();
     let mut cluster = ServerCluster::new(node_ids.clone(), |_, cfg| {
         cfg.raft_store.raft_base_tick_interval = ReadableDuration::millis(100);

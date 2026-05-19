@@ -583,10 +583,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c59bdb34bc650a32731b31bd8f0829cc15d24a708ee31559e0bb34f2bc320cba"
 
 [[package]]
-name = "atomic-waker"
-version = "1.1.2"
+name = "atomic-maybe-uninit"
+version = "0.3.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
+checksum = "9b7d0a076c1b63363b0c9834bc0bbc43e5ca3b63d3cff75ea739e082aabc169d"
 
 [[package]]
 name = "atty"
@@ -1892,7 +1892,7 @@ dependencies = [
  "pd_client",
  "prometheus",
  "prometheus-static-metric",
- "protobuf",
+ "protobuf 2.8.0",
  "raft",
  "raftstore",
  "resolved_ts",
@@ -1904,6 +1904,7 @@ dependencies = [
  "test_cloud_server",
  "test_pd_client",
  "test_raftstore",
+ "test_rfstore",
  "test_util",
  "thiserror 1.0.69",
  "tikv",
@@ -1992,7 +1993,7 @@ dependencies = [
  "kvproto",
  "native_br",
  "pd_client",
- "protobuf",
+ "protobuf 2.8.0",
  "schema",
  "security",
  "serde",
@@ -2203,8 +2204,8 @@ dependencies = [
  "lazy_static",
  "openssl",
  "prometheus",
- "protobuf",
- "thiserror 1.0.69",
+ "protobuf 2.8.0",
+ "thiserror 1.0.44",
  "tikv_util",
  "url",
  "workspace-hack",
@@ -2225,8 +2226,12 @@ dependencies = [
  "hmac 0.10.1",
  "kvenginepb",
  "kvproto",
+ "lazy_static",
+ "log",
  "openssl",
- "protobuf",
+ "prometheus",
+ "prometheus-static-metric",
+ "protobuf 2.8.0",
  "rand 0.8.5",
  "serde",
  "serde_derive",
@@ -2234,7 +2239,8 @@ dependencies = [
  "sha2 0.9.1",
  "strum 0.27.2",
  "tencentcloud",
- "thiserror 1.0.69",
+ "thiserror 1.0.44",
+ "tikv_util",
  "tokio",
  "workspace-hack",
  "zeroize",
@@ -2300,7 +2306,7 @@ dependencies = [
  "prometheus",
  "prometheus-static-metric",
  "promptly",
- "protobuf",
+ "protobuf 2.8.0",
  "raft",
  "raftstore",
  "rand 0.8.5",
@@ -2329,6 +2335,7 @@ dependencies = [
  "tidb_query_common",
  "tidb_query_datatype",
  "tikv",
+ "tikv-client",
  "tikv_alloc",
  "tikv_kv",
  "tikv_util",
@@ -2385,7 +2392,7 @@ dependencies = [
  "pd_client",
  "prometheus",
  "prometheus-static-metric",
- "protobuf",
+ "protobuf 2.8.0",
  "quick_cache",
  "rand 0.8.5",
  "replication_worker",
@@ -2435,7 +2442,7 @@ dependencies = [
  "error_code",
  "libc 0.2.174",
  "panic_hook",
- "protobuf",
+ "protobuf 2.8.0",
  "rand 0.8.5",
  "static_assertions",
  "thiserror 1.0.69",
@@ -2508,7 +2515,7 @@ version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4ca0197aee26d1ae37445ee532fefce43251d24cc7c166799f4d46817f1d3973"
 dependencies = [
- "crossbeam-utils 0.8.21",
+ "crossbeam-utils 0.8.21 (registry+https://github.com/rust-lang/crates.io-index)",
 ]
 
 [[package]]
@@ -2733,9 +2740,9 @@ dependencies = [
  "cfg-if 1.0.0",
  "crossbeam-channel",
  "crossbeam-deque",
- "crossbeam-epoch 0.9.18",
+ "crossbeam-epoch 0.9.18 (registry+https://github.com/rust-lang/crates.io-index)",
  "crossbeam-queue",
- "crossbeam-utils 0.8.21",
+ "crossbeam-utils 0.8.21 (registry+https://github.com/rust-lang/crates.io-index)",
 ]
 
 [[package]]
@@ -2745,30 +2752,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2dd04ddaf88237dc3b8d8f9a3c1004b506b54b3313403944054d23c0870c521"
 dependencies = [
  "cfg-if 1.0.0",
- "crossbeam-utils 0.8.21",
+ "crossbeam-utils 0.8.21 (registry+https://github.com/rust-lang/crates.io-index)",
 ]
 
 [[package]]
 name = "crossbeam-deque"
-version = "0.8.2"
-source = "git+https://github.com/crossbeam-rs/crossbeam?rev=41ed3d948720f26149b2ebeaf58fe8a193134056#41ed3d948720f26149b2ebeaf58fe8a193134056"
+version = "0.8.6"
+source = "git+https://github.com/crossbeam-rs/crossbeam?rev=c4abd1b93149108dfa13c0cd42c878657c618bad#c4abd1b93149108dfa13c0cd42c878657c618bad"
 dependencies = [
- "cfg-if 1.0.0",
- "crossbeam-epoch 0.9.10",
- "crossbeam-utils 0.8.11",
-]
-
-[[package]]
-name = "crossbeam-epoch"
-version = "0.9.10"
-source = "git+https://github.com/crossbeam-rs/crossbeam?rev=41ed3d948720f26149b2ebeaf58fe8a193134056#41ed3d948720f26149b2ebeaf58fe8a193134056"
-dependencies = [
- "autocfg",
- "cfg-if 1.0.0",
- "crossbeam-utils 0.8.11",
- "memoffset",
- "once_cell",
- "scopeguard",
+ "crossbeam-epoch 0.9.18 (git+https://github.com/crossbeam-rs/crossbeam?rev=c4abd1b93149108dfa13c0cd42c878657c618bad)",
+ "crossbeam-utils 0.8.21 (git+https://github.com/crossbeam-rs/crossbeam?rev=c4abd1b93149108dfa13c0cd42c878657c618bad)",
 ]
 
 [[package]]
@@ -2777,7 +2770,15 @@ version = "0.9.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5b82ac4a3c2ca9c3460964f020e1402edd5753411d7737aa39c3714ad1b5420e"
 dependencies = [
- "crossbeam-utils 0.8.21",
+ "crossbeam-utils 0.8.21 (registry+https://github.com/rust-lang/crates.io-index)",
+]
+
+[[package]]
+name = "crossbeam-epoch"
+version = "0.9.18"
+source = "git+https://github.com/crossbeam-rs/crossbeam?rev=c4abd1b93149108dfa13c0cd42c878657c618bad#c4abd1b93149108dfa13c0cd42c878657c618bad"
+dependencies = [
+ "crossbeam-utils 0.8.21 (git+https://github.com/crossbeam-rs/crossbeam?rev=c4abd1b93149108dfa13c0cd42c878657c618bad)",
 ]
 
 [[package]]
@@ -2786,17 +2787,16 @@ version = "0.3.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0f58bbc28f91df819d0aa2a2c00cd19754769c2fad90579b3592b1c9ba7a3115"
 dependencies = [
- "crossbeam-utils 0.8.21",
+ "crossbeam-utils 0.8.21 (registry+https://github.com/rust-lang/crates.io-index)",
 ]
 
 [[package]]
 name = "crossbeam-skiplist"
 version = "0.1.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "df29de440c58ca2cc6e587ec3d22347551a32435fbde9d2bff64e78a9ffa151b"
+source = "git+https://github.com/crossbeam-rs/crossbeam?rev=c4abd1b93149108dfa13c0cd42c878657c618bad#c4abd1b93149108dfa13c0cd42c878657c618bad"
 dependencies = [
- "crossbeam-epoch 0.9.18",
- "crossbeam-utils 0.8.21",
+ "crossbeam-epoch 0.9.18 (git+https://github.com/crossbeam-rs/crossbeam?rev=c4abd1b93149108dfa13c0cd42c878657c618bad)",
+ "crossbeam-utils 0.8.21 (git+https://github.com/crossbeam-rs/crossbeam?rev=c4abd1b93149108dfa13c0cd42c878657c618bad)",
 ]
 
 [[package]]
@@ -2812,18 +2812,17 @@ dependencies = [
 
 [[package]]
 name = "crossbeam-utils"
-version = "0.8.11"
-source = "git+https://github.com/crossbeam-rs/crossbeam?rev=41ed3d948720f26149b2ebeaf58fe8a193134056#41ed3d948720f26149b2ebeaf58fe8a193134056"
-dependencies = [
- "cfg-if 1.0.0",
- "once_cell",
-]
+version = "0.8.21"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d0a5c400df2834b80a4c3327b3aad3a4c4cd4de0629063962b03235697506a28"
 
 [[package]]
 name = "crossbeam-utils"
 version = "0.8.21"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d0a5c400df2834b80a4c3327b3aad3a4c4cd4de0629063962b03235697506a28"
+source = "git+https://github.com/crossbeam-rs/crossbeam?rev=c4abd1b93149108dfa13c0cd42c878657c618bad#c4abd1b93149108dfa13c0cd42c878657c618bad"
+dependencies = [
+ "atomic-maybe-uninit",
+]
 
 [[package]]
 name = "crunchy"
@@ -2887,7 +2886,7 @@ dependencies = [
  "log_wrappers",
  "native_br",
  "pd_client",
- "protobuf",
+ "protobuf 2.8.0",
  "raft-proto",
  "rfengine",
  "rfenginepb",
@@ -2900,6 +2899,7 @@ dependencies = [
  "slog",
  "slog-global",
  "slog-term",
+ "tempfile",
  "test_util",
  "tidb_query_datatype",
  "tikv",
@@ -3145,7 +3145,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5041cc499144891f3790297212f32a74fb938e5136a14943f338ef9e0ae276cf"
 dependencies = [
  "cfg-if 1.0.0",
- "crossbeam-utils 0.8.21",
+ "crossbeam-utils 0.8.21 (registry+https://github.com/rust-lang/crates.io-index)",
  "hashbrown 0.14.5",
  "lock_api",
  "once_cell",
@@ -3472,7 +3472,7 @@ dependencies = [
  "online_config",
  "openssl",
  "prometheus",
- "protobuf",
+ "protobuf 2.8.0",
  "rand 0.8.5",
  "serde",
  "serde_derive",
@@ -3501,7 +3501,7 @@ dependencies = [
  "file_system",
  "kvproto",
  "openssl",
- "protobuf",
+ "protobuf 2.8.0",
  "rust-ini",
  "slog",
  "slog-global",
@@ -3530,7 +3530,7 @@ dependencies = [
  "online_config",
  "prometheus",
  "prometheus-static-metric",
- "protobuf",
+ "protobuf 2.8.0",
  "raft",
  "rand 0.8.5",
  "regex",
@@ -3561,7 +3561,7 @@ dependencies = [
  "file_system",
  "kvproto",
  "log_wrappers",
- "protobuf",
+ "protobuf 2.8.0",
  "quick_cache",
  "raft",
  "serde",
@@ -3761,7 +3761,7 @@ dependencies = [
  "matches",
  "openssl",
  "prometheus",
- "protobuf",
+ "protobuf 2.8.0",
  "rand 0.8.5",
  "rust-ini",
  "slog",
@@ -3803,7 +3803,7 @@ dependencies = [
  "matches",
  "nix 0.24.3",
  "once_cell",
- "protobuf",
+ "protobuf 2.8.0",
  "rust-ini",
  "signal-hook",
  "slog",
@@ -3890,7 +3890,7 @@ dependencies = [
  "bcc",
  "collections",
  "crc32fast",
- "crossbeam-utils 0.8.21",
+ "crossbeam-utils 0.8.21 (registry+https://github.com/rust-lang/crates.io-index)",
  "fail 0.5.0",
  "fs2",
  "lazy_static",
@@ -4483,7 +4483,7 @@ dependencies = [
  "libc 0.2.174",
  "log",
  "parking_lot 0.11.1",
- "protobuf",
+ "protobuf 2.8.0",
 ]
 
 [[package]]
@@ -4492,7 +4492,7 @@ version = "0.10.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ed97a17310fd00ff4109357584a00244e2a785d05b7ee0ef4d1e8fb1d84266df"
 dependencies = [
- "protobuf",
+ "protobuf 2.8.0",
 ]
 
 [[package]]
@@ -4505,7 +4505,7 @@ dependencies = [
  "futures-util",
  "grpcio",
  "log",
- "protobuf",
+ "protobuf 2.8.0",
 ]
 
 [[package]]
@@ -5162,7 +5162,7 @@ dependencies = [
  "ahash 0.8.11",
  "clap 4.1.14",
  "crossbeam-channel",
- "crossbeam-utils 0.8.21",
+ "crossbeam-utils 0.8.21 (registry+https://github.com/rust-lang/crates.io-index)",
  "dashmap 6.1.0",
  "env_logger 0.11.9",
  "indexmap 2.14.0",
@@ -5621,12 +5621,13 @@ dependencies = [
  "memmap2 0.9.5",
  "nix 0.24.3",
  "num_cpus",
+ "online_config",
  "papaya",
  "parking_lot 0.12.5",
  "prometheus",
  "prometheus-static-metric",
  "proptest",
- "protobuf",
+ "protobuf 2.8.0",
  "quick-xml 0.23.1",
  "quick_cache",
  "rand 0.8.5",
@@ -5674,7 +5675,7 @@ dependencies = [
 name = "kvenginepb"
 version = "0.0.1"
 dependencies = [
- "protobuf",
+ "protobuf 2.8.0",
  "protobuf-codegen-pure",
  "workspace-hack",
 ]
@@ -5687,7 +5688,7 @@ dependencies = [
  "bytes",
  "futures 0.3.28",
  "grpcio",
- "protobuf",
+ "protobuf 2.8.0",
  "protobuf-build",
  "raft-proto",
 ]
@@ -5915,7 +5916,7 @@ dependencies = [
 [[package]]
 name = "librocksdb_sys"
 version = "0.1.0"
-source = "git+https://github.com/tikv/rust-rocksdb.git#97a9365f0892ae923828591872b310ab8955afa6"
+source = "git+https://github.com/tikv/rust-rocksdb.git#c9aefbe69f89ade0bda6a51b614a46eee184515a"
 dependencies = [
  "bindgen 0.65.1",
  "bzip2-sys",
@@ -5934,7 +5935,7 @@ dependencies = [
 [[package]]
 name = "libtitan_sys"
 version = "0.0.1"
-source = "git+https://github.com/tikv/rust-rocksdb.git#97a9365f0892ae923828591872b310ab8955afa6"
+source = "git+https://github.com/tikv/rust-rocksdb.git#c9aefbe69f89ade0bda6a51b614a46eee184515a"
 dependencies = [
  "bzip2-sys",
  "cc",
@@ -6132,7 +6133,7 @@ dependencies = [
  "pd_client",
  "prometheus",
  "proptest",
- "protobuf",
+ "protobuf 2.8.0",
  "rand 0.8.5",
  "rfengine",
  "rfstore",
@@ -6172,7 +6173,7 @@ name = "log_wrappers"
 version = "0.0.1"
 dependencies = [
  "hex 0.4.3",
- "protobuf",
+ "protobuf 2.8.0",
  "slog",
  "slog-term",
  "tikv_alloc",
@@ -6415,7 +6416,7 @@ dependencies = [
  "native_br",
  "pd_client",
  "prometheus",
- "protobuf",
+ "protobuf 2.8.0",
  "raft",
  "raft-proto",
  "raftstore",
@@ -6705,7 +6706,7 @@ dependencies = [
  "pd_client",
  "prometheus",
  "proptest",
- "protobuf",
+ "protobuf 2.8.0",
  "raft",
  "rand 0.8.5",
  "regex",
@@ -7750,9 +7751,9 @@ checksum = "439ee305def115ba05938db6eb1644ff94165c5ab5e9420d1c1bcedbba909391"
 
 [[package]]
 name = "pprof"
-version = "0.14.0"
+version = "0.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ebbe2f8898beba44815fdc9e5a4ae9c929e21c5dc29b0c774a15555f7f58d6d0"
+checksum = "38a01da47675efa7673b032bf8efd8214f1917d89685e07e395ab125ea42b187"
 dependencies = [
  "aligned-vec",
  "backtrace",
@@ -7763,13 +7764,13 @@ dependencies = [
  "log",
  "nix 0.26.4",
  "once_cell",
- "parking_lot 0.12.5",
- "protobuf",
- "protobuf-codegen-pure",
+ "protobuf 3.7.2",
+ "protobuf-codegen 3.7.2",
  "smallvec",
+ "spin 0.10.0",
  "symbolic-demangle",
  "tempfile",
- "thiserror 1.0.69",
+ "thiserror 2.0.17",
 ]
 
 [[package]]
@@ -7939,9 +7940,9 @@ dependencies = [
  "libc 0.2.174",
  "memchr",
  "parking_lot 0.11.1",
- "protobuf",
- "reqwest 0.11.23",
- "thiserror 1.0.69",
+ "protobuf 2.8.0",
+ "reqwest",
+ "thiserror 1.0.44",
 ]
 
 [[package]]
@@ -8149,6 +8150,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "protobuf"
+version = "3.7.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d65a1d4ddae7d8b5de68153b48f6aa3bba8cb002b243dbdbc55a5afbc98f99f4"
+dependencies = [
+ "once_cell",
+ "protobuf-support",
+ "thiserror 1.0.44",
+]
+
+[[package]]
 name = "protobuf-build"
 version = "0.15.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8156,8 +8168,8 @@ checksum = "c852d9625b912c3e50480cdc701f60f49890b5d7ad46198dd583600f15e7c6ec"
 dependencies = [
  "bitflags 1.3.2",
  "grpcio-compiler",
- "protobuf",
- "protobuf-codegen",
+ "protobuf 2.8.0",
+ "protobuf-codegen 2.8.0",
  "protobuf-src",
  "regex",
 ]
@@ -8168,7 +8180,22 @@ version = "2.8.0"
 source = "git+https://github.com/pingcap/rust-protobuf?branch=v2.8#de31a47f395c2f46dbfea2545517ea1b27ad0096"
 dependencies = [
  "heck 0.3.1",
- "protobuf",
+ "protobuf 2.8.0",
+]
+
+[[package]]
+name = "protobuf-codegen"
+version = "3.7.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5d3976825c0014bbd2f3b34f0001876604fe87e0c86cd8fa54251530f1544ace"
+dependencies = [
+ "anyhow",
+ "once_cell",
+ "protobuf 3.7.2",
+ "protobuf-parse",
+ "regex",
+ "tempfile",
+ "thiserror 1.0.44",
 ]
 
 [[package]]
@@ -8177,8 +8204,24 @@ version = "2.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "00993dc5fbbfcf9d8a005f6b6c29fd29fd6d86deba3ae3f41fd20c624c414616"
 dependencies = [
- "protobuf",
- "protobuf-codegen",
+ "protobuf 2.8.0",
+ "protobuf-codegen 2.8.0",
+]
+
+[[package]]
+name = "protobuf-parse"
+version = "3.7.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b4aeaa1f2460f1d348eeaeed86aea999ce98c1bded6f089ff8514c9d9dbdc973"
+dependencies = [
+ "anyhow",
+ "indexmap 2.10.0",
+ "log",
+ "protobuf 3.7.2",
+ "protobuf-support",
+ "tempfile",
+ "thiserror 1.0.44",
+ "which",
 ]
 
 [[package]]
@@ -8191,30 +8234,13 @@ dependencies = [
 ]
 
 [[package]]
-name = "ptr_meta"
-version = "0.1.4"
+name = "protobuf-support"
+version = "3.7.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0738ccf7ea06b608c10564b31debd4f5bc5e197fc8bfe088f68ae5ce81e7a4f1"
+checksum = "3e36c2f31e0a47f9280fb347ef5e461ffcd2c52dd520d8e216b52f93b0b0d7d6"
 dependencies = [
- "ptr_meta_derive",
+ "thiserror 1.0.44",
 ]
-
-[[package]]
-name = "ptr_meta_derive"
-version = "0.1.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "16b845dbfca988fa33db069c0e230574d15a3088f147a87b64c7589eb662c9ac"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 1.0.107",
-]
-
-[[package]]
-name = "quad-rand"
-version = "0.2.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5a651516ddc9168ebd67b24afd085a718be02f8858fe406591b013d101ce2f40"
 
 [[package]]
 name = "quick-error"
@@ -8317,7 +8343,7 @@ dependencies = [
  "bytes",
  "fxhash",
  "getset",
- "protobuf",
+ "protobuf 2.8.0",
  "raft-proto",
  "rand 0.8.5",
  "slog",
@@ -8330,7 +8356,7 @@ version = "0.7.0"
 source = "git+https://github.com/tikv/raft-rs?branch=master#0d01b20312f74889a5e44ad4180aade5da2f16fa"
 dependencies = [
  "bytes",
- "protobuf",
+ "protobuf 2.8.0",
  "protobuf-build",
 ]
 
@@ -8377,7 +8403,7 @@ dependencies = [
  "pd_client",
  "prometheus",
  "prometheus-static-metric",
- "protobuf",
+ "protobuf 2.8.0",
  "raft",
  "raft-proto",
  "rand 0.8.5",
@@ -8583,7 +8609,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5ce3fb6ad83f861aac485e76e1985cd109d9a3713802152be56c3b1f0e0658ed"
 dependencies = [
  "crossbeam-deque",
- "crossbeam-utils 0.8.21",
+ "crossbeam-utils 0.8.21 (registry+https://github.com/rust-lang/crates.io-index)",
 ]
 
 [[package]]
@@ -8745,6 +8771,7 @@ dependencies = [
  "bytes",
  "cdc",
  "chrono",
+ "cloud_encryption",
  "cloud_server",
  "collections",
  "dashmap 5.5.3",
@@ -8768,7 +8795,7 @@ dependencies = [
  "pd_client",
  "prometheus",
  "prometheus-static-metric",
- "protobuf",
+ "protobuf 2.8.0",
  "raft",
  "raftstore",
  "resolved_ts",
@@ -8905,7 +8932,7 @@ dependencies = [
  "online_config",
  "pd_client",
  "prometheus",
- "protobuf",
+ "protobuf 2.8.0",
  "raft",
  "raftstore",
  "rfstore",
@@ -8932,8 +8959,11 @@ dependencies = [
  "api_version",
  "async-trait",
  "bytes",
+ "cpu-time",
  "dashmap 5.5.3",
  "fs2",
+ "futures-timer",
+ "futures-util",
  "http 0.2.9",
  "hyper 0.14.26",
  "kvengine",
@@ -8941,9 +8971,11 @@ dependencies = [
  "lazy_static",
  "online_config",
  "pd_client",
+ "pin-project",
  "prometheus",
  "prometheus-static-metric",
  "rand 0.8.5",
+ "security",
  "serde",
  "serde_derive",
  "serde_json",
@@ -9014,7 +9046,7 @@ dependencies = [
  "papaya",
  "prometheus",
  "prometheus-static-metric",
- "protobuf",
+ "protobuf 2.8.0",
  "quick_cache",
  "raft",
  "raft-proto",
@@ -9042,7 +9074,7 @@ dependencies = [
 name = "rfenginepb"
 version = "0.1.0"
 dependencies = [
- "protobuf",
+ "protobuf 2.8.0",
  "protobuf-codegen-pure",
  "workspace-hack",
 ]
@@ -9051,6 +9083,7 @@ dependencies = [
 name = "rfstore"
 version = "0.0.1"
 dependencies = [
+ "anyhow",
  "api_version",
  "async-trait",
  "batch-system",
@@ -9083,6 +9116,7 @@ dependencies = [
  "kvproto",
  "lazy_static",
  "log_wrappers",
+ "maybe-async",
  "memory_trace_macros",
  "online_config",
  "papaya",
@@ -9090,7 +9124,7 @@ dependencies = [
  "pin-project",
  "prometheus",
  "prometheus-static-metric",
- "protobuf",
+ "protobuf 2.8.0",
  "raft",
  "raft-proto",
  "raftstore",
@@ -9119,6 +9153,7 @@ dependencies = [
  "time 0.1.43",
  "tokio",
  "toml",
+ "trace_event",
  "tracker",
  "txn_types",
  "uuid 0.8.2",
@@ -9202,7 +9237,7 @@ checksum = "3582f63211428f83597b51b2ddb88e2a91a9d52d12831f9d08f5e624e8977422"
 [[package]]
 name = "rocksdb"
 version = "0.3.0"
-source = "git+https://github.com/tikv/rust-rocksdb.git#97a9365f0892ae923828591872b310ab8955afa6"
+source = "git+https://github.com/tikv/rust-rocksdb.git#c9aefbe69f89ade0bda6a51b614a46eee184515a"
 dependencies = [
  "libc 0.2.174",
  "librocksdb_sys",
@@ -10448,6 +10483,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6980e8d7511241f8acf4aebddbb1ff938df5eebe98691418c4468d0b72a96a67"
 
 [[package]]
+name = "spin"
+version = "0.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d5fe4ccb98d9c292d56fec89a5e07da7fc4cf0dc11e156b41793132775d3e591"
+dependencies = [
+ "lock_api",
+]
+
+[[package]]
 name = "spki"
 version = "0.5.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -11153,7 +11197,7 @@ dependencies = [
  "nix 0.24.3",
  "parking_lot 0.12.5",
  "pd_client",
- "protobuf",
+ "protobuf 2.8.0",
  "quick-xml 0.23.1",
  "raftstore",
  "rand 0.8.5",
@@ -11202,7 +11246,7 @@ dependencies = [
  "engine_rocks",
  "futures 0.3.28",
  "kvproto",
- "protobuf",
+ "protobuf 2.8.0",
  "resource_metering",
  "security",
  "test_storage",
@@ -11281,7 +11325,7 @@ dependencies = [
  "lazy_static",
  "log_wrappers",
  "pd_client",
- "protobuf",
+ "protobuf 2.8.0",
  "raft",
  "raftstore",
  "rand 0.8.5",
@@ -11299,6 +11343,87 @@ dependencies = [
  "tokio-timer",
  "txn_types",
  "workspace-hack",
+]
+
+[[package]]
+name = "test_rfstore"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "api_version",
+ "async-stream 0.2.0",
+ "async-trait",
+ "backtrace",
+ "bstr",
+ "builtin_dfs",
+ "bytes",
+ "chrono",
+ "cloud_encryption",
+ "cloud_server",
+ "cloud_worker",
+ "codec",
+ "collections",
+ "concurrency_manager",
+ "crc32c",
+ "crc32fast",
+ "crossbeam",
+ "dashmap 5.5.3",
+ "dyn-clone",
+ "encryption",
+ "engine_traits",
+ "file_system",
+ "futures 0.3.28",
+ "glob",
+ "grpcio",
+ "health_controller",
+ "hex 0.4.3",
+ "hyper",
+ "keys",
+ "kvengine",
+ "kvproto",
+ "lazy_static",
+ "load_data",
+ "log_wrappers",
+ "nix 0.24.3",
+ "pd_client",
+ "protobuf 2.8.0",
+ "raft",
+ "raftstore",
+ "rand 0.8.5",
+ "regex",
+ "reqwest",
+ "resource_control",
+ "rfengine",
+ "rfstore",
+ "rstest",
+ "security",
+ "serde",
+ "serde_derive",
+ "serde_json",
+ "slog",
+ "slog-global",
+ "sst_importer",
+ "tempfile",
+ "test_cloud_server",
+ "test_pd",
+ "test_pd_client",
+ "test_raftstore",
+ "test_util",
+ "thiserror 1.0.44",
+ "tidb_query_common",
+ "tidb_query_datatype",
+ "tikv",
+ "tikv-client",
+ "tikv_util",
+ "tipb",
+ "tokio",
+ "tokio-util",
+ "toml",
+ "trace_event",
+ "txn_types",
+ "url",
+ "workspace-hack",
+ "zipf",
 ]
 
 [[package]]
@@ -11417,13 +11542,14 @@ dependencies = [
  "procinfo",
  "profiler",
  "proptest",
- "protobuf",
+ "protobuf 2.8.0",
  "raft",
  "raft-proto",
  "raftstore",
  "rand 0.8.5",
  "rand_xorshift",
  "replication_worker",
+ "resource_control",
  "resource_metering",
  "rfengine",
  "rfenginepb",
@@ -11446,6 +11572,7 @@ dependencies = [
  "test_pd",
  "test_pd_client",
  "test_raftstore",
+ "test_rfstore",
  "test_sst_importer",
  "test_storage",
  "test_util",
@@ -11628,7 +11755,7 @@ dependencies = [
  "num-derive",
  "num-traits",
  "ordered-float 2.10.0",
- "protobuf",
+ "protobuf 2.8.0",
  "regex",
  "serde",
  "serde_json",
@@ -11662,8 +11789,7 @@ dependencies = [
  "kvproto",
  "log_wrappers",
  "match-template",
- "protobuf",
- "schema",
+ "protobuf 2.8.0",
  "slog",
  "slog-global",
  "smallvec",
@@ -11701,7 +11827,7 @@ dependencies = [
  "openssl",
  "panic_hook",
  "profiler",
- "protobuf",
+ "protobuf 2.8.0",
  "rand 0.8.5",
  "regex",
  "safemem",
@@ -11733,7 +11859,9 @@ dependencies = [
  "byteorder",
  "bytes",
  "case_macros",
+ "causal_ts",
  "chrono",
+ "cloud_server",
  "codec",
  "collections",
  "concurrency_manager",
@@ -11801,7 +11929,7 @@ dependencies = [
  "procinfo",
  "prometheus",
  "prometheus-static-metric",
- "protobuf",
+ "protobuf 2.8.0",
  "quick_cache",
  "raft",
  "raftstore",
@@ -11829,6 +11957,7 @@ dependencies = [
  "strum 0.20.0",
  "sync_wrapper",
  "tempfile",
+ "test_coprocessor",
  "test_sst_importer",
  "test_util",
  "thiserror 1.0.69",
@@ -12003,6 +12132,7 @@ dependencies = [
  "tempfile",
  "thiserror 1.0.69",
  "tikv_util",
+ "trace_event",
  "tracker",
  "txn_types",
  "workspace-hack",
@@ -12051,7 +12181,7 @@ dependencies = [
  "procinfo",
  "prometheus",
  "prometheus-static-metric",
- "protobuf",
+ "protobuf 2.8.0",
  "rand 0.8.5",
  "regex",
  "serde",
@@ -12164,7 +12294,7 @@ source = "git+https://github.com/pingcap/tipb.git#9fd33ded6f2c94633e601104cde26f
 dependencies = [
  "futures 0.3.28",
  "grpcio",
- "protobuf",
+ "protobuf 2.8.0",
  "protobuf-build",
 ]
 
@@ -12665,7 +12795,7 @@ name = "tracker"
 version = "0.0.1"
 dependencies = [
  "collections",
- "crossbeam-utils 0.8.21",
+ "crossbeam-utils 0.8.21 (registry+https://github.com/rust-lang/crates.io-index)",
  "kvproto",
  "lazy_static",
  "parking_lot 0.12.5",
@@ -13732,7 +13862,7 @@ dependencies = [
  "concurrent-queue",
  "crossbeam-epoch 0.9.18",
  "crossbeam-queue",
- "crossbeam-utils 0.8.21",
+ "crossbeam-utils 0.8.21 (registry+https://github.com/rust-lang/crates.io-index)",
  "data-encoding",
  "deranged",
  "digest 0.10.7",
@@ -13776,7 +13906,7 @@ dependencies = [
  "phf_shared 0.11.3",
  "proc-macro2",
  "prost 0.11.9",
- "protobuf",
+ "protobuf 2.8.0",
  "protobuf-build",
  "rand 0.8.5",
  "rand_core 0.6.2",

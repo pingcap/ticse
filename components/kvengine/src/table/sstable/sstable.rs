@@ -1,4 +1,5 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2022 PingCAP, Inc.
 
 use std::{
     cmp::Ordering,
@@ -9,6 +10,7 @@ use std::{
     sync::Arc,
 };
 
+use api_version::ApiV2;
 use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, Bytes, BytesMut};
 use cloud_encryption::EncryptionKey;
@@ -21,6 +23,7 @@ use super::{builder::*, iterator::TableIterator};
 use crate::{
     IoContext, WRITE_CF,
     ia::{ia_auto_file::IaAutoFile, ia_file::IaFile, types::FileSegmentIdent},
+    metrics::ENGINE_SST_CRYPT_DURATION_STATIC,
     next_version, next_version_async,
     table::{
         file::{File, TtlCache},
@@ -141,7 +144,7 @@ impl SsTable {
         &self,
         key: InnerKey<'_>,
         version: u64,
-        key_hash: u64,
+        mut key_hash: u64,
         out_val_owner: &mut Vec<u8>,
         level: usize,
     ) -> table::Value {
@@ -149,6 +152,7 @@ impl SsTable {
         // TODO: avoid build filter on level 3 small value table.
         let small_value = self.kv_size < self.entries as u64 * SMALL_VALUE_SIZE;
         let skip_filter = small_value && level == 3;
+        self.maybe_update_key_hash(key, &mut key_hash);
         if self.filter_size() > 0 && !skip_filter {
             let filter = self.get_filter();
             if !filter.contains(&key_hash) {
@@ -170,6 +174,14 @@ impl SsTable {
         out_val_owner.resize(val.encoded_size(), 0);
         val.encode(out_val_owner.as_mut_slice());
         Value::decode(out_val_owner.as_slice())
+    }
+
+    fn maybe_update_key_hash(&self, key: InnerKey<'_>, key_hash: &mut u64) {
+        if let Some(keyspace_id) = self.keyspace_id {
+            let mut outer_key = ApiV2::get_txn_keyspace_prefix(keyspace_id);
+            outer_key.extend_from_slice(key.deref());
+            *key_hash = farmhash::fingerprint64(&outer_key);
+        }
     }
 
     #[maybe_async::both]
@@ -323,6 +335,9 @@ pub struct SsTableCore {
     encryption_key: Option<EncryptionKey>,
     encryption_ver: u32,
     pub snap_version: SnapVersion,
+    // Legacy table has key with keyspace_id prefix,
+    // We need to prepend it to perform bloom filter get.
+    pub keyspace_id: Option<u32>,
 }
 
 pub enum SsTableProperty {
@@ -396,6 +411,9 @@ impl SsTableCore {
                 snap_version = LittleEndian::read_u64(val).into();
             }
         }
+        let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(smallest_buf.chunk());
+        let encryption_key =
+            encryption_key.map(|k| k.switch_if_header_mismatch(encryption_ver).unwrap());
         let core = Self {
             file,
             cache,
@@ -417,6 +435,7 @@ impl SsTableCore {
             encryption_ver,
             encryption_key,
             snap_version,
+            keyspace_id,
         };
         Ok(core)
     }
@@ -596,14 +615,20 @@ impl SsTableCore {
         if compression_type == NO_COMPRESSION {
             let mut raw_block = self.file.read(addr.curr_off as u64, length).await?;
             if let Some(encryption_key) = &self.encryption_key {
+                assert_eq!(self.encryption_ver, encryption_key.encryption_header());
+                let timer = tikv_util::time::Instant::now_coarse();
                 let mut block = Vec::with_capacity(length + encryption_key.encryption_block_size());
                 encryption_key.decrypt(
                     raw_block.chunk(),
                     addr.origin_fid,
                     addr.curr_off,
-                    self.encryption_ver,
                     &mut block,
                 );
+                if !encryption_key.is_noop() {
+                    ENGINE_SST_CRYPT_DURATION_STATIC
+                        .decrypt_data_block
+                        .observe(timer.saturating_elapsed().as_secs_f64());
+                }
                 raw_block = Bytes::from(block)
             }
             self.validate_checksum_with_fix(raw_block.chunk())?;
@@ -611,18 +636,19 @@ impl SsTableCore {
         }
         buf.resize(length, 0);
         if let Some(encryption_key) = &self.encryption_key {
+            assert_eq!(self.encryption_ver, encryption_key.encryption_header());
             decryption_buf.resize(length, 0);
             self.file
                 .read_at(decryption_buf, addr.curr_off as u64)
                 .await?;
+            let timer = tikv_util::time::Instant::now_coarse();
             buf.truncate(0);
-            encryption_key.decrypt(
-                decryption_buf,
-                addr.origin_fid,
-                addr.curr_off,
-                self.encryption_ver,
-                buf,
-            );
+            encryption_key.decrypt(decryption_buf, addr.origin_fid, addr.curr_off, buf);
+            if !encryption_key.is_noop() {
+                ENGINE_SST_CRYPT_DURATION_STATIC
+                    .decrypt_data_block
+                    .observe(timer.saturating_elapsed().as_secs_f64());
+            }
         } else {
             self.file.read_at(buf, addr.curr_off as u64).await?;
         }

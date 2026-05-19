@@ -1,4 +1,4 @@
-// Copyright 2024 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2024 PingCAP, Inc.
 
 use std::{
     borrow::Cow,
@@ -39,7 +39,7 @@ use tidb_query_datatype::{
 };
 use tikv_util::{buffer_vec::BufferVec, info};
 use tipb::{AnnQueryInfo, FtsQueryInfo, TableScan};
-use txn_types::{Key, Lock, TsSet};
+use txn_types::{Key, TsSet};
 
 pub struct ColumnarScanner {
     // The current scan position.
@@ -518,10 +518,10 @@ fn check_locks(lock_iter: &mut Iterator, read_ts: u64) -> Result<()> {
         let raw_key = lock_iter.key();
         let key = Key::from_raw(raw_key);
         let val = lock_iter.val();
-        let lock = Lock::parse(val)
+        let lock = txn_types::parse_lock(val)
             .map_err(|e| ErrorInner::Evaluate(EvaluateError::Other(e.to_string())))?;
-        Lock::check_ts_conflict(
-            Cow::Borrowed(&lock),
+        txn_types::check_ts_conflict(
+            Cow::Owned(lock),
             &key,
             read_ts.into(),
             &TsSet::default(),

@@ -1,4 +1,5 @@
 // Copyright 2018 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2022 PingCAP, Inc.
 
 use error_code::{self, ErrorCode, ErrorCodeExt};
 use thiserror::Error;
@@ -34,6 +35,9 @@ pub enum Error {
 
     #[error("Remote service unavailable error {0:?}")]
     RemoteServiceUnavailable(String),
+
+    #[error("CPU throttled: {0}")]
+    CpuThrottled(String),
 
     #[error("{0}")]
     InvalidMaxTsUpdate(#[from] concurrency_manager::InvalidMaxTsUpdate),
@@ -147,6 +151,7 @@ impl ErrorCodeExt for Error {
                 error_code::coprocessor::REMOTE_SERVICE_UNAVAILABLE
             }
             Error::InvalidMaxTsUpdate(_) => error_code::coprocessor::INVALID_MAX_TS_UPDATE,
+            Error::CpuThrottled(_) => error_code::coprocessor::OVERLOAD_PROTECTION,
             Error::Other(_) => error_code::UNKNOWN,
         }
     }

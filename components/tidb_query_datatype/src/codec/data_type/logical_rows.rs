@@ -1,5 +1,5 @@
 // Copyright 2020 TiKV Project Authors. Licensed under Apache-2.0.
-
+// Modifications Copyright 2022 PingCAP, Inc.
 // TODO: This value is chosen based on MonetDB/X100's research without our own
 // benchmarks.
 pub const BATCH_MAX_SIZE: usize = 1024;

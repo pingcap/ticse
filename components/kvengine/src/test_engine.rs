@@ -1,4 +1,4 @@
-// Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 PingCAP, Inc.
 
 use std::{
     env,
@@ -12,6 +12,9 @@ use std::{
 
 use api_version::{ApiV2, api_v2::KEYSPACE_PREFIX_LEN};
 use async_trait::async_trait;
+use bytes::Bytes;
+#[cfg(test)]
+use cloud_encryption::KmsVendor;
 use cloud_encryption::MasterKey;
 use file_system::IoRateLimiter;
 use kvenginepb as pb;
@@ -25,6 +28,12 @@ use crate::{
     ia::manager::{IaManager, IaManagerOptions},
     limiter::StoreLimiter,
     prepare::PrepareOpts,
+    shard::{ShardCfBuilder, ShardDataBuilder},
+    table::{
+        BIT_DELETE, ChecksumType,
+        file::InMemFile,
+        sstable::{BlockCache, SsTable},
+    },
     *,
 };
 
@@ -88,17 +97,44 @@ pub fn new_test_engine() -> (TestEngine, mpsc::Sender<ApplyTask>) {
     new_test_engine_opt(false, DEF_BLOCK_SIZE, "")
 }
 
+#[cfg(test)]
+pub(crate) fn new_test_engine_with_master_key(
+    master_key: MasterKey,
+) -> (TestEngine, mpsc::Sender<ApplyTask>) {
+    let tester = EngineTester::new(false, DEF_BLOCK_SIZE);
+    build_test_engine_from_tester(tester, false, "", None, master_key)
+}
+
 pub fn new_test_engine_api_v2() -> (TestEngine, mpsc::Sender<ApplyTask>) {
     new_test_engine_opt(true, DEF_BLOCK_SIZE, "")
 }
 
-pub(crate) fn new_test_engine_opt(
+pub fn new_test_engine_default_options(
+    enable_inner_key_off: bool,
+) -> (TestEngine, mpsc::Sender<ApplyTask>) {
+    let tester = EngineTester::new_with_default_options(enable_inner_key_off);
+    build_test_engine_from_tester(
+        tester,
+        enable_inner_key_off,
+        "",
+        None,
+        MasterKey::new(&[1u8; 32]),
+    )
+}
+
+pub fn new_test_engine_opt(
     enable_inner_key_off: bool,
     block_size: usize,
     key_prefix: &str,
 ) -> (TestEngine, mpsc::Sender<ApplyTask>) {
     let tester = EngineTester::new(enable_inner_key_off, block_size);
-    build_test_engine_from_tester(tester, enable_inner_key_off, key_prefix, None)
+    build_test_engine_from_tester(
+        tester,
+        enable_inner_key_off,
+        key_prefix,
+        None,
+        MasterKey::new(&[1u8; 32]),
+    )
 }
 
 #[cfg(test)]
@@ -109,7 +145,13 @@ pub(crate) fn new_test_engine_opt_with_custom_options(
     customize: impl FnOnce(&mut Options),
 ) -> (TestEngine, mpsc::Sender<ApplyTask>) {
     let tester = EngineTester::new_with_custom_options(enable_inner_key_off, block_size, customize);
-    build_test_engine_from_tester(tester, enable_inner_key_off, key_prefix, None)
+    build_test_engine_from_tester(
+        tester,
+        enable_inner_key_off,
+        key_prefix,
+        None,
+        MasterKey::new(&[1u8; 32]),
+    )
 }
 
 #[cfg(test)]
@@ -126,7 +168,54 @@ pub(crate) fn new_test_engine_opt_with_legacy_gc_safe_point_cache(
         enable_inner_key_off,
         key_prefix,
         Some(legacy_gc_safe_point_cache),
+        MasterKey::new(&[1u8; 32]),
     )
+}
+
+/// Replaces shard 1's LOCK_CF with one deterministic SST table.
+///
+/// Each `(key_index, value)` entry maps to
+/// `key_builder.i_to_inner_key(key_index)`. Empty values are encoded as
+/// internal tombstones.
+pub fn install_lock_cf_test_table(
+    engine: &TestEngine,
+    table_id: u64,
+    entries: &[(usize, Vec<u8>)],
+) {
+    let shard = engine.get_shard(1).unwrap();
+    let block_size = engine.opts.table_builder_options.block_size;
+    let comp_tp = engine.opts.table_builder_options.compression_tps[0];
+    let comp_lvl = engine.opts.table_builder_options.compression_lvl;
+    let mut table_builder = table::sstable::builder::Builder::new(
+        table_id,
+        block_size,
+        comp_tp,
+        comp_lvl,
+        ChecksumType::Crc32,
+        None,
+    );
+    for (key_index, value) in entries {
+        let key = engine.key_builder.i_to_inner_key(*key_index);
+        let value = if value.is_empty() {
+            table::Value::new_with_meta_version(BIT_DELETE, 1, 0, &[])
+        } else {
+            table::Value::new_with_meta_version(0, 1, 0, value)
+        };
+        table_builder.add(key.as_ref(), &value, None).unwrap();
+    }
+    let mut data_buf = Vec::new();
+    table_builder.finish(0, &mut data_buf).unwrap();
+    let data = Bytes::from(data_buf);
+    let file = InMemFile::new(table_id, data);
+    let table = SsTable::new(Arc::new(file), BlockCache::None, None).unwrap();
+
+    let mut cf_builder = ShardCfBuilder::new(LOCK_CF);
+    cf_builder.add_table(table, 1);
+    let mut cfs = shard.get_data().cfs.clone();
+    cfs[LOCK_CF] = cf_builder.build();
+    let mut data_builder = ShardDataBuilder::new(shard.get_data());
+    data_builder.set_cfs(cfs);
+    shard.set_data(data_builder.build());
 }
 
 fn build_test_engine_from_tester(
@@ -134,7 +223,10 @@ fn build_test_engine_from_tester(
     enable_inner_key_off: bool,
     key_prefix: &str,
     legacy_gc_safe_point_cache: Option<Arc<dashmap::DashMap<u32, u64>>>,
+    master_key: MasterKey,
 ) -> (TestEngine, mpsc::Sender<ApplyTask>) {
+    // Shared test constructor for the different EngineTester/master-key entry
+    // points so they all reuse the same Engine::open and listener wiring.
     let (listener_tx, listener_rx) = mpsc::unbounded();
     let meta_change_listener = Box::new(TestMetaChangeListener {
         sender: listener_tx,
@@ -153,7 +245,7 @@ fn build_test_engine_from_tester(
         rate_limiter,
         store_limiter,
         legacy_gc_safe_point_cache,
-        MasterKey::new(&[1u8; 32]),
+        master_key,
         Arc::new(SecurityManager::default()),
         true,
     )
@@ -211,18 +303,29 @@ impl EngineTester {
         Self::new_with_custom_options(enable_inner_key_off, block_size, |_| {})
     }
 
+    fn new_with_default_options(enable_inner_key_off: bool) -> Self {
+        let tmp_dir = TempDir::new().unwrap();
+        let mut opts = Options::default();
+        opts.local_dirs = vec![tmp_dir.path().to_path_buf()];
+        Self::new_with_options(enable_inner_key_off, tmp_dir, opts)
+    }
+
     fn new_with_custom_options(
         enable_inner_key_off: bool,
         block_size: usize,
         customize: impl FnOnce(&mut Options),
     ) -> Self {
+        let tmp_dir = TempDir::new().unwrap();
+        let mut opts = new_test_options(tmp_dir.path(), enable_inner_key_off, block_size);
+        customize(&mut opts);
+        Self::new_with_options(enable_inner_key_off, tmp_dir, opts)
+    }
+
+    fn new_with_options(enable_inner_key_off: bool, tmp_dir: TempDir, opts: Options) -> Self {
         let initial_cs = new_initial_cs(enable_inner_key_off);
         let initial_meta = ShardMeta::new(1, &initial_cs);
         let metas = dashmap::DashMap::new();
         metas.insert(1, Arc::new(initial_meta));
-        let tmp_dir = TempDir::new().unwrap();
-        let mut opts = new_test_options(tmp_dir.path(), enable_inner_key_off, block_size);
-        customize(&mut opts);
         let config = KvEngineConfig::default();
 
         Self {
@@ -346,7 +449,8 @@ impl Applier {
                     for new_shard in cs.get_split().get_new_shards() {
                         ids.push(new_shard.shard_id);
                     }
-                    unwrap_or_return!(self.engine.split(cs, 1), "apply split");
+                    let skip_new_shard_ids = Vec::new();
+                    unwrap_or_return!(self.engine.split(cs, 1, &skip_new_shard_ids), "apply split");
                     for id in ids {
                         let shard = self.engine.get_shard(id).unwrap();
                         shard.set_active(true);
@@ -512,4 +616,19 @@ pub fn new_test_options(
     opts.max_del_range_delay = Duration::from_secs(1);
     opts.read_columnar = true;
     opts
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_engine_bootstraps_legacy_mode_from_global_master_key_vendor() {
+        let master_key = MasterKey::new_with_kms_vendor(&[9u8; 32], KmsVendor::Aws);
+        let (engine, _) = new_test_engine_with_master_key(master_key);
+        assert_eq!(
+            engine.get_encryption_key_manager().current_mode(),
+            Some(cloud_encryption::EncryptionMethod::Legacy)
+        );
+    }
 }

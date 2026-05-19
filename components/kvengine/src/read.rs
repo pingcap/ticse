@@ -1,4 +1,5 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2022 PingCAP, Inc.
 
 use core::panic;
 use std::{
@@ -16,7 +17,7 @@ use std::{
 
 use api_version::api_v2::KEYSPACE_PREFIX_LEN;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
-use cloud_encryption::EncryptionKey;
+use cloud_encryption::{EncryptionKey, KEY_TYPE_AES_256_CTR_LEGACY};
 use kvenginepb as pb;
 use kvenginepb::TxnFileRefs;
 use log_wrappers::Value as LogValue;
@@ -37,7 +38,7 @@ use tikv_util::{
 };
 use tipb::{AnnQueryInfo, ColumnInfo, FtsQueryInfo};
 use tokio::runtime::Handle;
-use txn_types::Lock;
+use txn_types::LockOrSharedLocks;
 
 use crate::{
     context::{IaCtx, SnapCtx},
@@ -46,7 +47,7 @@ use crate::{
     limiter::RegionLimiter,
     metrics::*,
     table::{
-        AsyncMergeIterator, BoundedDataSet, ConstraintChecker, DataBound, InnerKey, IterStats,
+        AsyncMergeIterator, BoundedDataSet, DataBound, EntryChecker, InnerKey, IterStats,
         Iterator as TableIterator, OwnedInnerKey, SkipOpTxnFileIterator, SnapVersion, TxnFile,
         TxnFileIterator, Value,
         blobtable::{
@@ -67,6 +68,7 @@ use crate::{
         schema_file::{Schema, SchemaBuf, SchemaFile},
         sstable::{L0Table, SsTable},
         table,
+        txn_file::{OP_CHECK_NOT_EXIST, OP_INSERT},
         vector_index::{VectorDistanceProjector, VectorItemsReader},
     },
     table_id::encode_table_prefix_key,
@@ -221,8 +223,11 @@ impl SnapAccess {
             }
         };
 
-        let encryption_key = get_shard_property(ENCRYPTION_KEY, snap.get_properties())
-            .map(|v| ctx.master_key.decrypt_encryption_key(&v).unwrap());
+        let encryption_key = encryption_key_from_shard_properties(
+            snap.get_properties(),
+            ctx.encryption_key_manager.clone(),
+            &ctx.master_key,
+        );
 
         let shard_id = change_set.shard_id;
         let shard_ver = change_set.shard_ver;
@@ -385,6 +390,7 @@ pub struct SnapAccessCore {
     blob_table_prefetch_size: usize,
     deleting_prefixes: Arc<DeletePrefixes>,
     encryption_key: Option<EncryptionKey>,
+    encryption_meta_bytes: Option<Bytes>,
     fts_delta_cache: FtsDeltaCache,
     is_sync: bool,
     read_columnar: bool,
@@ -407,7 +413,8 @@ impl SnapAccessCore {
             get_hint: Mutex::new(Hint::new()),
             blob_table_prefetch_size: shard.opt.blob_prefetch_size,
             deleting_prefixes: shard.get_del_prefixes(),
-            encryption_key: shard.encryption_key.clone(),
+            encryption_key: shard.get_encryption_key(),
+            encryption_meta_bytes: shard.get_property(ENCRYPTION_META_KEY),
             fts_delta_cache: FtsDeltaCache::disabled(),
             is_sync,
             read_columnar: shard.opt.read_columnar,
@@ -452,6 +459,7 @@ impl SnapAccessCore {
             read_ts,
             key,
             val: table::Value::new(),
+            skipped_tombstones: 0,
             inner: self
                 .new_table_iterator(cf, reversed, fill_cache, None)
                 .await,
@@ -495,6 +503,7 @@ impl SnapAccessCore {
             read_ts: self.get_read_ts(cf, read_ts),
             key,
             val: table::Value::new(),
+            skipped_tombstones: 0,
             inner: self
                 .new_table_iterator(cf, reversed, fill_cache, None)
                 .await,
@@ -525,6 +534,7 @@ impl SnapAccessCore {
             read_ts: self.get_read_ts(cf, read_ts),
             key,
             val: table::Value::new(),
+            skipped_tombstones: 0,
             inner: self.new_mem_table_iterator(cf, reversed),
             iter_stats: IterStats::default(),
             is_blob_value_record: false,
@@ -552,6 +562,7 @@ impl SnapAccessCore {
             read_ts: self.get_read_ts(WRITE_CF, None),
             key,
             val: table::Value::new(),
+            skipped_tombstones: 0,
             inner: self.new_delta_write_iterator(since_ts),
             iter_stats: IterStats::default(),
             is_blob_value_record: false,
@@ -938,6 +949,10 @@ impl SnapAccessCore {
         self.data.inner_key_off
     }
 
+    pub fn prepend_keyspace_id(&self) -> Option<u32> {
+        self.data.prepend_keyspace_id()
+    }
+
     pub fn get_tag(&self) -> ShardTag {
         self.tag
     }
@@ -1012,9 +1027,15 @@ impl SnapAccessCore {
         let snap = cs.mut_snapshot();
         let mut properties = pb::Properties::new();
         properties.shard_id = self.get_tag().id_ver.id;
-        if let Some(encryption_key) = &self.encryption_key {
+        if let Some(encryption_key) = &self.encryption_key
+            && encryption_key.key_type == KEY_TYPE_AES_256_CTR_LEGACY
+        {
             properties.mut_keys().push(ENCRYPTION_KEY.to_string());
             properties.mut_values().push(encryption_key.export());
+        }
+        if let Some(encryption_meta_bytes) = &self.encryption_meta_bytes {
+            properties.mut_keys().push(ENCRYPTION_META_KEY.to_string());
+            properties.mut_values().push(encryption_meta_bytes.to_vec());
         }
 
         snap.set_outer_start(self.get_start_key().to_vec());
@@ -1253,6 +1274,7 @@ impl SnapAccessCore {
             read_ts: start_ts,
             key,
             val: table::Value::new(),
+            skipped_tombstones: 0,
             inner: merge_iter,
             iter_stats: IterStats::default(),
             is_blob_value_record: false,
@@ -1471,7 +1493,10 @@ impl SnapAccessCore {
         }
     }
 
-    pub fn get_txn_file_conflict_lock(&self, txn_file: &TxnFile) -> Option<(Vec<u8>, Lock)> {
+    pub fn get_txn_file_conflict_lock(
+        &self,
+        txn_file: &TxnFile,
+    ) -> Option<(Vec<u8>, LockOrSharedLocks)> {
         if txn_file.is_empty() {
             return None;
         }
@@ -1494,7 +1519,7 @@ impl SnapAccessCore {
                     &other_lock_txn_files,
                 );
                 if lock_val.is_valid() && !lock_val.is_deleted() {
-                    let conflict_lock = Lock::parse(lock_val.get_value()).unwrap();
+                    let conflict_lock = txn_types::parse_lock(lock_val.get_value()).unwrap();
                     // Return outer key.
                     let mut key = self.data.keyspace_prefix().to_vec();
                     key.extend_from_slice(txn_file_key.deref());
@@ -1521,7 +1546,7 @@ impl SnapAccessCore {
                     .1
                     .is_valid()
             {
-                let conflict_lock = Lock::parse(lock_iter_val.get_value()).unwrap();
+                let conflict_lock = txn_types::parse_lock(lock_iter_val.get_value()).unwrap();
                 // Return outer key.
                 let mut key = self.data.keyspace_prefix().to_vec();
                 key.extend_from_slice(lock_iter.key().as_ref());
@@ -1587,7 +1612,7 @@ impl SnapAccessCore {
         self.check_sync(WRITE_CF).await;
         let mut checker = TxnFileConstraintChecker::new(self, read_ts);
         txn_file
-            .iter_check_constraint_keys(self.data.data_bound(), &mut checker)
+            .iter_check_entries(self.data.data_bound(), &mut checker)
             .await;
         checker.already_exist_key
     }
@@ -2415,6 +2440,7 @@ pub struct Iterator {
     read_ts: u64,
     pub(crate) key: BytesMut,
     val: table::Value,
+    skipped_tombstones: usize,
     pub(crate) inner: Box<dyn table::Iterator>,
     is_blob_value_record: bool,
     iter_stats: IterStats,
@@ -2465,6 +2491,16 @@ impl Iterator {
 
     pub fn valid_for_prefix(&self, prefix: &[u8]) -> bool {
         self.key.starts_with(prefix)
+    }
+
+    /// Returns and clears the number of internal tombstones skipped since the
+    /// previous call.
+    ///
+    /// Call this right after seek/range-positioning or next-style operations so
+    /// the caller can attribute the skipped tombstones to the matching scan
+    /// statistic bucket.
+    pub fn take_skipped_tombstones(&mut self) -> usize {
+        std::mem::take(&mut self.skipped_tombstones)
     }
 
     #[maybe_async::both]
@@ -2546,6 +2582,7 @@ impl Iterator {
                 continue;
             }
             if self.inner.value().is_deleted() {
+                self.skipped_tombstones += 1;
                 next!(self.inner, &mut self.iter_stats).await;
                 continue;
             }
@@ -3718,9 +3755,13 @@ impl<'a> TxnFileConstraintChecker<'a> {
 }
 
 #[maybe_async::async_trait]
-impl ConstraintChecker for TxnFileConstraintChecker<'_> {
+impl EntryChecker for TxnFileConstraintChecker<'_> {
+    fn should_check(&self, op: u8, _action: u8) -> bool {
+        op == OP_INSERT || op == OP_CHECK_NOT_EXIST
+    }
+
     #[maybe_async]
-    async fn check(&mut self, key: InnerKey<'_>) -> bool {
+    async fn check(&mut self, _op: u8, _action: u8, key: InnerKey<'_>) -> bool {
         self.item.path = AccessPath::default();
         self.item.val = self
             .snap
@@ -3767,8 +3808,8 @@ mod tests {
         read::MEM_DATA_FORMAT_V2,
         shard::ShardDataBuilder,
         table::{
-            self, InnerKey, OP_PUT, OwnedInnerKey, TxnChunk, TxnChunkBuilder, TxnCtx, TxnFile,
-            TxnFileId,
+            self, InnerKey, OP_PUT, OwnedInnerKey, PessimisticAction, TXN_FILE_FORMAT_V2, TxnChunk,
+            TxnChunkBuilder, TxnCtx, TxnFile, TxnFileId,
             columnar::{ColumnarMetaCache, new_int_handle_column_info, new_version_column_info},
             file::InMemFile,
             fts::{FtsCache, FtsDeltaCache},
@@ -3798,6 +3839,7 @@ mod tests {
             0,
             opt,
             &master_key,
+            Arc::new(cloud_encryption::EncryptionKeyManager::new()),
         );
 
         let mut vector_indexes = VectorIndexes::default();
@@ -3884,6 +3926,7 @@ mod tests {
             0,
             opt,
             &master_key,
+            Arc::new(cloud_encryption::EncryptionKeyManager::new()),
         );
         let mut builder = ShardDataBuilder::new(shard.get_data());
         create_snapshot_tables(
@@ -4043,6 +4086,7 @@ mod tests {
                     inner_key_off,
                     opt,
                     &master_key,
+                    Arc::new(cloud_encryption::EncryptionKeyManager::new()),
                 );
                 let mut builder = ShardDataBuilder::new(shard.get_data());
                 builder.set_mem_tbls(mem_tbls);
@@ -4070,6 +4114,7 @@ mod tests {
                 read_columnar: true,
                 meta_file_cache: new_meta_file_cache(1024),
                 columnar_meta_cache: ColumnarMetaCache::default(),
+                encryption_key_manager: Arc::new(cloud_encryption::EncryptionKeyManager::new()),
             };
             let mut snap_pb = kvenginepb::Snapshot::default();
             snap_pb.set_inner_key_off(KEYSPACE_PREFIX_LEN as u32);
@@ -4203,14 +4248,19 @@ mod tests {
                     let mut txn_chunks = vec![];
                     for chunk in is.chunks(3) {
                         next_txn_chunk_id += 1;
-                        let mut builder =
-                            TxnChunkBuilder::new(next_txn_chunk_id, 64, enc_key.cloned());
+                        let mut builder = TxnChunkBuilder::new(
+                            next_txn_chunk_id,
+                            64,
+                            enc_key.cloned(),
+                            TXN_FILE_FORMAT_V2,
+                        );
                         for &i in chunk {
                             let key = kb.i_to_inner_key(i);
                             let val = kb.i_to_val(start_ts as usize + i);
                             builder.add_entry(
                                 InnerKey::from_outer_key(&kb.i_to_key(i)),
                                 OP_PUT,
+                                PessimisticAction::SkipCheck,
                                 val.as_bytes(),
                             );
                             ref_store.put(key, commit_ts, val.clone());

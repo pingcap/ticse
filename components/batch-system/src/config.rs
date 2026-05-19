@@ -1,4 +1,5 @@
 // Copyright 2020 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2024 PingCAP, Inc.
 
 use online_config::OnlineConfig;
 use serde::{Deserialize, Serialize};
@@ -32,7 +33,7 @@ impl Default for Config {
             max_batch_size: None,
             pool_size: 2,
             reschedule_duration: ReadableDuration::secs(5),
-            low_priority_pool_size: 1,
+            low_priority_pool_size: 0,
         }
     }
 }

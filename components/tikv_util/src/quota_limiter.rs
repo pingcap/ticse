@@ -1,4 +1,5 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2022 PingCAP, Inc.
 
 use std::{
     future::Future,
@@ -152,6 +153,27 @@ pub struct CpuObserveFuture<F> {
     timer: Option<ThreadTime>,
     #[pin]
     delegate: F,
+}
+
+impl<F> CpuObserveFuture<F> {
+    /// Create a new CpuObserveFuture that always tracks CPU time.
+    ///
+    /// This constructor enables CPU tracking unconditionally, unlike
+    /// `Sample::observe_cpu_async` which only tracks when quota limiting is
+    /// configured.
+    pub fn new(delegate: F) -> Self {
+        CpuObserveFuture {
+            enabled: true,
+            total_duration: Duration::ZERO,
+            timer: None,
+            delegate,
+        }
+    }
+
+    /// Get total CPU time observed so far.
+    pub fn total_duration(&self) -> Duration {
+        self.total_duration
+    }
 }
 
 // `ThreadTime` is not Send, but is safe here because we only use it duration

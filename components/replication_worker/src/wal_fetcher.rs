@@ -1,4 +1,4 @@
-// Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 PingCAP, Inc.
 
 use std::{
     fmt, io,
@@ -8,7 +8,7 @@ use std::{
 };
 
 use async_trait::async_trait;
-use collections::{HashMap, HashMapEntry, HashMapExt};
+use collections::{HashMap, HashMapEntry, HashMapExt, HashSet};
 use http::StatusCode;
 use kvengine::dfs::Dfs;
 use merged_engine::StoreProgress;
@@ -99,6 +99,7 @@ pub(crate) type SharedWal = Arc<Mutex<AssembledWalData>>;
 pub(crate) struct FetchedWalsBatch {
     pub(crate) items: Vec<FetchedWalItem>,
     pub(crate) advance_to: Option<TimeStamp>,
+    pub(crate) target_stores: HashSet<u64 /* store_id */>,
 }
 
 pub(crate) struct WalFetcherHandle {
@@ -665,6 +666,7 @@ impl WalFetcher {
         };
 
         let (mut items, decision) = self.build_batch(&mut active).await?;
+        let target_stores = active.store_targets.keys().copied().collect();
         let advance_to = match decision {
             TargetDecision::Advance(target_ts) => {
                 // Encode force-advances for errors with explicit targets.
@@ -694,10 +696,11 @@ impl WalFetcher {
             }
         };
 
-        if let Err(err) = self
-            .wals_batch_tx
-            .send(FetchedWalsBatch { items, advance_to })
-        {
+        if let Err(err) = self.wals_batch_tx.send(FetchedWalsBatch {
+            items,
+            advance_to,
+            target_stores,
+        }) {
             return Err(Error::Stopped(format!("send WALs batch failed: {err}")));
         }
 
