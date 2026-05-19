@@ -2164,7 +2164,7 @@ pub mod v1x {
                     let packed = mig_env.get_packed_backup().clone();
                     validate_packed_export_read_ts(&packed, req.read_ts)?;
 
-                    let master_key = cfg.security.new_master_key().await;
+                    let master_key = cfg.security.new_master_key().await?;
                     let mut export_ctx = PackedExportContext::from_packed_backup_at(
                         &packed,
                         Arc::clone(&*dfs),
@@ -3200,7 +3200,7 @@ pub mod v1x {
         let env = MigratePackEnv::load_exotic(Arc::clone(&*dfs), &req.exotic.exotic_backup).await?;
         let meta = env.get_packed_backup();
         let security = ctx.br.config.rl().security.clone();
-        let master_key = security.new_master_key().await;
+        let master_key = security.new_master_key().await?;
         let mut export_ctx =
             PackedExportContext::from_packed_backup(meta, Arc::clone(&*dfs), master_key);
         let dbs = export_ctx.load_schema().await?;

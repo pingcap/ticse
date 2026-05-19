@@ -8,13 +8,19 @@ use std::{
 use api_version::ApiV2;
 use async_trait::async_trait;
 use bytes::Bytes;
-use cloud_encryption::MasterKey;
+use cloud_encryption::{EncryptionKeyManager, MasterKey};
 use engine_traits::GetObjectOptions;
 #[cfg(any(test, feature = "testexport"))]
 use kvengine::SnapAccess;
 use kvengine::{
     ShardMeta,
+    context::{IaCtx, PrepareType, SnapCtx, new_meta_file_cache},
     dfs::{self, Dfs, FileType, Options},
+    table::{
+        columnar::ColumnarMetaCache,
+        fts::{FtsCache, FtsDeltaCache},
+        sstable::BlockCache,
+    },
     txn_chunk_manager::TxnChunkManager,
 };
 use kvenginepb::PackedBackup;
@@ -35,8 +41,7 @@ use crate::{
     },
     snapshot_reader::{
         PackedSnapshotRange, PackedSnapshotReader, clipped_shard_count, clipped_shard_scan_ranges,
-        load_snapshot_range_from_change_set, new_packed_snapshot_read_ctx,
-        new_packed_snapshot_txn_chunk_manager, sorted_metas,
+        load_snapshot_range_from_change_set, new_packed_snapshot_txn_chunk_manager, sorted_metas,
     },
 };
 
@@ -171,6 +176,7 @@ pub(crate) struct PackedExportIo {
     object_dfs: Arc<dyn Dfs>,
     file_keys: HashMap<(u64, FileType), String>,
     master_key: MasterKey,
+    encryption_key_manager: Arc<EncryptionKeyManager>,
     txn_chunk_manager: OnceLock<TxnChunkManager>,
     #[cfg(any(test, feature = "testexport"))]
     preloaded_snaps: Option<Vec<SnapAccess>>,
@@ -195,6 +201,7 @@ impl PackedExportIo {
             object_dfs,
             file_keys,
             master_key,
+            encryption_key_manager: Arc::new(EncryptionKeyManager::new()),
             txn_chunk_manager: OnceLock::new(),
             #[cfg(any(test, feature = "testexport"))]
             preloaded_snaps: None,
@@ -207,6 +214,7 @@ impl PackedExportIo {
             object_dfs,
             file_keys: HashMap::new(),
             master_key: MasterKey::new(&[]),
+            encryption_key_manager: Arc::new(EncryptionKeyManager::new()),
             txn_chunk_manager: OnceLock::new(),
             preloaded_snaps: Some(snaps),
         }
@@ -298,13 +306,25 @@ impl PackedExportIo {
             .map_err(|e| ErrorKind::RawMessage(e).into())
     }
 
-    fn snapshot_read_ctx(self: &Arc<Self>) -> kvengine::context::SnapCtx {
-        let content_dfs: Arc<dyn Dfs> = self.clone();
-        new_packed_snapshot_read_ctx(
-            content_dfs,
-            self.master_key.clone(),
-            self.txn_chunk_manager().clone(),
-        )
+    fn snapshot_read_ctx(self: &Arc<Self>) -> SnapCtx {
+        let dfs: Arc<dyn Dfs> = self.clone();
+        SnapCtx {
+            dfs,
+            master_key: self.master_key.clone(),
+            block_cache: BlockCache::None,
+            vector_index_cache: None,
+            columnar_file_cache: None,
+            fts_cache: FtsCache::disabled(),
+            fts_delta_cache: FtsDeltaCache::disabled(),
+            schema_files: None,
+            txn_chunk_manager: self.txn_chunk_manager().clone(),
+            ia_ctx: IaCtx::Disabled,
+            prepare_type: PrepareType::All,
+            read_columnar: true,
+            meta_file_cache: new_meta_file_cache(1024),
+            columnar_meta_cache: ColumnarMetaCache::default(),
+            encryption_key_manager: self.encryption_key_manager.clone(),
+        }
     }
 
     fn txn_chunk_manager(self: &Arc<Self>) -> &TxnChunkManager {

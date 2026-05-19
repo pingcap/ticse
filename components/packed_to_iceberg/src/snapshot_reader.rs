@@ -4,16 +4,11 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use bytes::Buf;
-use cloud_encryption::MasterKey;
 use kvengine::{
     ShardMeta, SnapAccess, UserMeta, WRITE_CF,
-    context::{IaCtx, PrepareType, SnapCtx, new_meta_file_cache},
+    context::SnapCtx,
     dfs::Dfs,
-    table::{
-        columnar::ColumnarMetaCache,
-        fts::{FtsCache, FtsDeltaCache},
-        sstable::BlockCache,
-    },
+    table::sstable::BlockCache,
     txn_chunk_manager::{TxnChunkManager, TxnChunkManagerConfig, with_pool_size},
 };
 use schema::KvScanner;
@@ -29,30 +24,6 @@ pub(crate) fn new_packed_snapshot_txn_chunk_manager(dfs: Arc<dyn Dfs>) -> TxnChu
         with_pool_size(1),
         TxnChunkManagerConfig::default(),
     )
-}
-
-/// Build the read context used to materialize packed backup shard snapshots.
-pub(crate) fn new_packed_snapshot_read_ctx(
-    dfs: Arc<dyn Dfs>,
-    master_key: MasterKey,
-    txn_chunk_manager: TxnChunkManager,
-) -> SnapCtx {
-    SnapCtx {
-        dfs,
-        master_key,
-        block_cache: BlockCache::None,
-        vector_index_cache: None,
-        columnar_file_cache: None,
-        fts_cache: FtsCache::disabled(),
-        fts_delta_cache: FtsDeltaCache::disabled(),
-        schema_files: None,
-        txn_chunk_manager,
-        ia_ctx: IaCtx::Disabled,
-        prepare_type: PrepareType::All,
-        read_columnar: true,
-        meta_file_cache: new_meta_file_cache(1024),
-        columnar_meta_cache: ColumnarMetaCache::default(),
-    }
 }
 
 /// Return shard metas sorted by their end key.
