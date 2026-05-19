@@ -1786,18 +1786,19 @@ where
         )
         .await?;
         row_bytes.ok_or_else(|| {
-            let pk_bytes = extract_pk_bytes_from_index_entry(&self.req, index_key, index_value)
-                .unwrap_or_default();
+            let pk_bytes_len = extract_pk_bytes_from_index_entry(&self.req, index_key, index_value)
+                .map(|bytes| bytes.len())
+                .unwrap_or(0);
             Error::Other(format!(
-                "{INDEX_SCAN_ROW_FETCH_FAILED}; db_id={} table_id={} index_id={} index_key={} index_value={} pk_bytes={} row_key={} snapshot_row_key={}",
+                "{INDEX_SCAN_ROW_FETCH_FAILED}; db_id={} table_id={} index_id={} index_key_len={} index_value_len={} pk_bytes_len={} row_key_len={} snapshot_row_key_len={}",
                 self.req.get_db_id(),
                 self.req.get_table().get_table_id(),
                 self.req.get_scan().get_index_id(),
-                hex::encode(index_key),
-                hex::encode(index_value),
-                hex::encode(&pk_bytes),
-                hex::encode(&table_row_key),
-                hex::encode(&snapshot_row_key),
+                index_key.len(),
+                index_value.len(),
+                pk_bytes_len,
+                table_row_key.len(),
+                snapshot_row_key.len(),
             ))
         })
     }
