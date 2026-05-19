@@ -1078,6 +1078,8 @@ Why:
 - IaManager tracks cached segments using an S3-FIFO policy.
 - IA cache cap updates refresh the small/main queue max caps, then re-clamp the
   live S3-FIFO caps with the latest dynamic capacity target.
+- The memory cap must stay at least one segment, because S3-FIFO rejects segment
+  reads larger than the small queue capacity.
 - Remote-read memory admission uses the configured small queue cap, plus a
   fixed concurrent-read buffer with a small segment-size multiplier.
 - IA remote reads and local segment-cache writes have independent byte-rate

@@ -815,6 +815,12 @@ impl IaManagerCore {
                 "IA cache capacity must be positive, small: {small_queue_max_cap}, main: {main_queue_max_cap}",
             )));
         }
+        if small_queue_max_cap < self.opts.segment_size {
+            return Err(Error::IaMgr(format!(
+                "IA memory cache capacity must be at least one segment, cap: {small_queue_max_cap}, segment size: {}",
+                self.opts.segment_size,
+            )));
+        }
 
         let old_small_queue_max_cap = self
             .small_queue_max_cap
@@ -1433,6 +1439,40 @@ pub mod tests {
         mgr.core.notify_total_data_size(10_000);
         assert_eq!(mgr.core.small_queue_cap.load(Ordering::Relaxed), 30);
         assert_eq!(mgr.core.main_queue_cap.load(Ordering::Relaxed), 300);
+    }
+
+    #[test]
+    fn test_update_cache_capacity_rejects_small_mem_cap_below_segment_size() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let fs = Arc::new(InMemFs::new());
+        let options = IaManagerOptionsBuilder::default()
+            .capacity(IaCapacity::Manual {
+                small_queue: QueueOptions {
+                    paths: vec![],
+                    cap: 100,
+                },
+                main_queue: QueueOptions {
+                    paths: vec![],
+                    cap: 1000,
+                },
+            })
+            .segment_size(64)
+            .dfs_concurrency(1, 1)
+            .dynamic_capacity(true)
+            .build()
+            .unwrap();
+        let mgr = IaManager::new(options, fs, None, runtime.into()).unwrap();
+
+        let err = mgr.core.update_queue_cap_limits(32, 400).unwrap_err();
+        assert!(format!("{err:?}").contains("at least one segment"));
+        assert_eq!(mgr.core.small_queue_max_cap.load(Ordering::Relaxed), 100);
+        assert_eq!(mgr.core.main_queue_max_cap.load(Ordering::Relaxed), 1000);
+        assert_eq!(mgr.core.small_queue_cap.load(Ordering::Relaxed), 100);
+        assert_eq!(mgr.core.main_queue_cap.load(Ordering::Relaxed), 1000);
     }
 
     #[test]
