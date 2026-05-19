@@ -2741,7 +2741,7 @@ def RaftAdmin() -> RowPanel:
                 targets=[
                     target(
                         expr=expr_sum_rate(
-                            "rfstore_half_split_key_range_total",
+                            "tikv_raftstore_check_split_total",
                             label_selectors=['type!="ignore"'],
                             by_labels=["type"],
                         ),
@@ -2757,7 +2757,7 @@ def RaftAdmin() -> RowPanel:
                     target(
                         expr=expr_histogram_quantile(
                             0.9999,
-                            "rfstore_half_split_key_range_duration_seconds",
+                            "tikv_raftstore_check_split_duration_seconds",
                             by_labels=["instance"],
                         ),
                         legend_format="{{instance}}",
