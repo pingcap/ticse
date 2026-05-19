@@ -3188,7 +3188,7 @@ mod tests {
         );
         assert_eq!(
             KEYSPACE_SIZE_GAUGE_VEC
-                .with_label_values(&["tiflash_used", "700001", "standard"])
+                .with_label_values(&["tiflash_used", "700001", ""])
                 .get(),
             67
         );
