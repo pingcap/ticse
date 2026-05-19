@@ -1602,32 +1602,13 @@ mod tests {
             auto_split_controller.refresh_and_check_cfg(),
             SplitConfigChange::Noop,
         );
-        // Default region_cpu_overload_threshold_ratio is 0.25 (non-zero).
-        assert!(
-            auto_split_controller
-                .cfg
-                .region_cpu_overload_threshold_ratio
-                > 0.0
-        );
-        // Set to zero: should trigger UpdateRegionCpuCollector(false).
-        dispatch_split_cfg_change(
-            &mut split_cfg_manager,
-            "region_cpu_overload_threshold_ratio",
-            ConfigValue::F64(0.0),
-        );
-        assert_eq!(
-            auto_split_controller.refresh_and_check_cfg(),
-            SplitConfigChange::UpdateRegionCpuCollector(false),
-        );
+        // TODO: rewrite this test after load-based split is enabled by default.
+        // Default region_cpu_overload_threshold_ratio is 0.0 (disabled).
         assert_eq!(
             auto_split_controller
                 .cfg
                 .region_cpu_overload_threshold_ratio,
             0.0,
-        );
-        assert_eq!(
-            auto_split_controller.refresh_and_check_cfg(),
-            SplitConfigChange::Noop,
         );
         // Set to non-zero: should trigger UpdateRegionCpuCollector(true).
         dispatch_split_cfg_change(
@@ -1644,6 +1625,26 @@ mod tests {
                 .cfg
                 .region_cpu_overload_threshold_ratio,
             0.1,
+        );
+        assert_eq!(
+            auto_split_controller.refresh_and_check_cfg(),
+            SplitConfigChange::Noop,
+        );
+        // Set back to zero: should trigger UpdateRegionCpuCollector(false).
+        dispatch_split_cfg_change(
+            &mut split_cfg_manager,
+            "region_cpu_overload_threshold_ratio",
+            ConfigValue::F64(0.0),
+        );
+        assert_eq!(
+            auto_split_controller.refresh_and_check_cfg(),
+            SplitConfigChange::UpdateRegionCpuCollector(false),
+        );
+        assert_eq!(
+            auto_split_controller
+                .cfg
+                .region_cpu_overload_threshold_ratio,
+            0.0,
         );
         assert_eq!(
             auto_split_controller.refresh_and_check_cfg(),

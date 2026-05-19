@@ -3,11 +3,10 @@
 
 use core::panic;
 use std::{
-    collections::{BinaryHeap, HashMap, HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     fmt::{Debug, Formatter},
     iter::Iterator as _,
     marker::PhantomData,
-    mem,
     ops::Deref,
     sync::{
         Arc, Mutex,
@@ -348,23 +347,21 @@ impl SnapAccess {
         key_range: KeyRange,
         scan_budget: usize,
     ) -> Option<Key> {
-        let mut merged = MergedIterator::new(
-            self,
-            &[WRITE_CF, LOCK_CF, EXTRA_CF],
-            &key_range.start_key,
-            &key_range.end_key,
+        let mut iter = self.new_iterator(WRITE_CF, false, false, None, false);
+        iter.set_range(
+            Bytes::copy_from_slice(&key_range.start_key),
+            Bytes::copy_from_slice(&key_range.end_key),
         );
         let mut keys: Vec<Key> = Vec::with_capacity(scan_budget);
         let mut prefix_sizes: Vec<usize> = Vec::with_capacity(scan_budget);
         let mut cumulative: usize = 0;
 
-        while keys.len() < scan_budget {
-            let Some(entry) = merged.next() else {
-                break;
-            };
-            cumulative += entry.entry_size();
+        while keys.len() < scan_budget && iter.valid() {
+            let entry_size = iter.val().len() + iter.key().len();
+            cumulative += entry_size;
             prefix_sizes.push(cumulative);
-            keys.push(Key::from_raw(entry.key()));
+            keys.push(Key::from_raw(iter.key()));
+            iter.next();
         }
 
         let keys_num = keys.len();
@@ -2725,87 +2722,6 @@ impl Iterator {
     }
 }
 
-struct MergedIterator {
-    iters: Vec<Iterator>,
-    heap: BinaryHeap<KeyEntry>,
-}
-
-impl MergedIterator {
-    fn new(snap: &SnapAccess, cfs: &[usize], start_key: &[u8], end_key: &[u8]) -> MergedIterator {
-        let mut iters = Vec::with_capacity(cfs.len());
-        let mut heap = BinaryHeap::with_capacity(cfs.len());
-        for (pos, cf) in cfs.iter().enumerate() {
-            let mut iter = snap.new_iterator(*cf, false, false, None, false);
-            iter.set_range(
-                Bytes::copy_from_slice(start_key),
-                Bytes::copy_from_slice(end_key),
-            );
-            if iter.valid() {
-                let value_size = iter.val().len();
-                heap.push(KeyEntry::new(iter.key(), pos, value_size));
-            }
-            iters.push(iter);
-        }
-        MergedIterator { iters, heap }
-    }
-
-    fn next(&mut self) -> Option<KeyEntry> {
-        let pos = match self.heap.peek() {
-            None => return None,
-            Some(e) => e.pos,
-        };
-        let iter = &mut self.iters[pos];
-        iter.next();
-        if iter.valid() {
-            let value_size = iter.val().len();
-            let mut e = KeyEntry::new(iter.key(), pos, value_size);
-            let mut front = self.heap.peek_mut().unwrap();
-            mem::swap(&mut e, &mut *front);
-            Some(e)
-        } else {
-            self.heap.pop()
-        }
-    }
-}
-
-#[derive(PartialEq, Eq)]
-struct KeyEntry {
-    key: Key,
-    pos: usize,
-    value_size: usize,
-}
-
-impl KeyEntry {
-    fn new(key: &[u8], pos: usize, value_size: usize) -> KeyEntry {
-        KeyEntry {
-            key: Key::from_encoded_slice(key),
-            pos,
-            value_size,
-        }
-    }
-
-    fn key(&self) -> &[u8] {
-        self.key.as_encoded().as_slice()
-    }
-
-    fn entry_size(&self) -> usize {
-        self.value_size + self.key.len()
-    }
-}
-
-impl Ord for KeyEntry {
-    fn cmp(&self, rhs: &KeyEntry) -> std::cmp::Ordering {
-        // BinaryHeap is max heap, so we have to reverse order to get a min heap.
-        rhs.key.cmp(&self.key)
-    }
-}
-
-impl PartialOrd for KeyEntry {
-    fn partial_cmp(&self, rhs: &KeyEntry) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(rhs))
-    }
-}
-
 #[derive(Debug, Clone)]
 pub struct TableCtx {
     pub table_id: i64,
@@ -4348,74 +4264,6 @@ mod tests {
         }
         prop_assert_eq!(count, ref_store.len());
         Ok(())
-    }
-
-    // TODO: add property-based test for MergedIterator
-    #[test]
-    fn test_merged_iterator_sorted_across_cfs() {
-        use crate::{EXTRA_CF, LOCK_CF, table::memtable::WriteBatch};
-
-        let range = ShardRange::new(&[], GLOBAL_SHARD_END_KEY);
-        let opt = Arc::new(crate::options::Options::default());
-        let master_key = MasterKey::new(&[1u8; 32]);
-        let shard = Shard::new(
-            1,
-            &kvenginepb::Properties::new(),
-            1,
-            range,
-            0,
-            opt,
-            &master_key,
-            Arc::new(cloud_encryption::EncryptionKeyManager::new()),
-        );
-
-        let mem_tbl = CfTable::new();
-
-        // WRITE_CF (managed, read_ts=u64::MAX): version=1 is always visible
-        let mut wb = WriteBatch::new();
-        for key in &[b"b" as &[u8], b"d", b"f"] {
-            wb.put(InnerKey::from_inner_buf(key), OP_PUT, &[], 1, b"v");
-        }
-        mem_tbl.get_cf(WRITE_CF).put_batch(&mut wb, None, WRITE_CF);
-
-        // LOCK_CF (not managed, read_ts=0 for fresh shard): version=0 is visible
-        let mut wb = WriteBatch::new();
-        for key in &[b"a" as &[u8], b"e"] {
-            wb.put(InnerKey::from_inner_buf(key), OP_PUT, &[], 0, b"v");
-        }
-        mem_tbl.get_cf(LOCK_CF).put_batch(&mut wb, None, LOCK_CF);
-
-        // EXTRA_CF (managed, read_ts=u64::MAX): version=1 is always visible
-        let mut wb = WriteBatch::new();
-        for key in &[b"c" as &[u8], b"g"] {
-            wb.put(InnerKey::from_inner_buf(key), OP_PUT, &[], 1, b"v");
-        }
-        mem_tbl.get_cf(EXTRA_CF).put_batch(&mut wb, None, EXTRA_CF);
-
-        let mut builder = ShardDataBuilder::new(shard.get_data());
-        builder.set_mem_tbls(vec![mem_tbl]);
-        shard.set_data(builder.build());
-
-        let snap = SnapAccess::new(&shard);
-
-        // Start from "c", end before "g": keys "a", "b" and "g" must be excluded.
-        let start_key = b"c";
-        let end_key = b"g";
-        let mut merged =
-            super::MergedIterator::new(&snap, &[WRITE_CF, LOCK_CF, EXTRA_CF], start_key, end_key);
-
-        let mut keys: Vec<Vec<u8>> = vec![];
-        while let Some(e) = merged.next() {
-            keys.push(e.key().to_vec());
-        }
-
-        assert_eq!(
-            keys,
-            vec![b"c", b"d", b"e", b"f"]
-                .into_iter()
-                .map(|k| k.to_vec())
-                .collect::<Vec<_>>()
-        );
     }
 
     #[test]

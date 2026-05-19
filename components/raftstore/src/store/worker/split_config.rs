@@ -12,8 +12,8 @@ use tikv_util::{config::VersionTrack, info};
 const DEFAULT_DETECT_TIMES: u64 = 10;
 const DEFAULT_SAMPLE_THRESHOLD: u64 = 100;
 pub(crate) const DEFAULT_SAMPLE_NUM: usize = 20;
-const DEFAULT_QPS_THRESHOLD: usize = 3000;
-const DEFAULT_BYTE_THRESHOLD: usize = 30 * 1024 * 1024;
+const DEFAULT_QPS_THRESHOLD: usize = 0; // reference: 3000
+const DEFAULT_BYTE_THRESHOLD: usize = 0; // reference: 30 * 1024 * 1024
 // Maximum number of keys scanned when searching for a half-split key within a
 // CPU-hot key range. The `kv_engine_half_split_range_key_scan_keys` histogram
 // in kvengine uses this value to set its upper bucket boundary.
@@ -48,7 +48,7 @@ const DEFAULT_UNIFIED_READ_POOL_THREAD_CPU_OVERLOAD_THRESHOLD_RATIO: f64 = 0.4;
 // `REGION_CPU_OVERLOAD_THRESHOLD_RATIO` as a percentage of the Unified Read
 // Pool, it will be added into the hot region list and may be split later as the
 // top hot CPU region.
-pub(crate) const REGION_CPU_OVERLOAD_THRESHOLD_RATIO: f64 = 0.25;
+pub(crate) const REGION_CPU_OVERLOAD_THRESHOLD_RATIO: f64 = 0.0; // reference: 0.25
 
 lazy_static! {
     static ref SPLIT_CONFIG: Mutex<Option<Arc<VersionTrack<SplitConfig>>>> = Mutex::new(None);
