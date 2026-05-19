@@ -858,14 +858,6 @@ impl Peer {
             notify_req_region_removed(self.region_id, cb);
         }
 
-        PdRunner::set_region_storage_size_metric(
-            self.region().get_id(),
-            ApiV2::get_u32_keyspace_id_by_key(self.region().get_start_key()),
-            0,
-            0,
-            0,
-        );
-
         info!(
             "peer destroy itself";
             "tag" => self.tag(),
@@ -1620,13 +1612,6 @@ impl Peer {
                     }
                     self.reset_last_leader_committed_idx_tracking();
                     self.leader_lease.expire();
-                    PdRunner::set_region_storage_size_metric(
-                        self.region().get_id(),
-                        ApiV2::get_u32_keyspace_id_by_key(self.region().get_start_key()),
-                        0,
-                        0,
-                        0,
-                    );
                 }
                 _ => {}
             }

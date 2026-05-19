@@ -264,7 +264,7 @@ fn add_keyspace_storage_size_metric(
         .accumulate(values);
 }
 
-fn remove_keyspace_storage_size_metric(
+fn subtract_keyspace_storage_size_metric(
     keyspace_storage_size_metrics: &mut HashMap<u32, StorageSizeMetricValues>,
     keyspace_id: u32,
     values: &StorageSizeMetricValues,
@@ -1417,7 +1417,7 @@ impl PdRunner {
         for (metric_type, storage_class, value) in [
             ("used", "standard", values.used_standard),
             ("used", "ia", values.used_ia),
-            ("tiflash_used", "standard", values.tiflash_used_standard),
+            ("tiflash_used", "", values.tiflash_used_standard),
         ] {
             if value > 0 {
                 KEYSPACE_SIZE_GAUGE_VEC
@@ -1453,7 +1453,7 @@ impl PdRunner {
         let previous_keyspace_id = previous.as_ref().map(|metric| metric.keyspace_id);
 
         if let Some(previous) = &previous {
-            remove_keyspace_storage_size_metric(
+            subtract_keyspace_storage_size_metric(
                 &mut self.keyspace_storage_size_metrics,
                 previous.keyspace_id,
                 &previous.values,
@@ -3155,7 +3155,7 @@ mod tests {
         add_keyspace_storage_size_metric(&mut aggregated_metrics, 7, &values);
         assert_eq!(aggregated_metrics.get(&7), Some(&values));
 
-        remove_keyspace_storage_size_metric(&mut aggregated_metrics, 7, &values);
+        subtract_keyspace_storage_size_metric(&mut aggregated_metrics, 7, &values);
         assert!(!aggregated_metrics.contains_key(&7));
     }
 
