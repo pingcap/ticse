@@ -350,20 +350,7 @@ pub(crate) fn try_remote_db9_handler(
         .cop_worker_provider
         .get(snap.get_keyspace_id(), start_ts)?;
     let keyspace_id = snap.get_keyspace_id();
-    if db9.has_limit() {
-        return None;
-    }
-    // Index scans require base-table row fetches. The remote snapshot only covers
-    // the index key ranges, and the worker uses StubAccessor::none(), so any
-    // cross-region row fetch silently returns a miss. Reject index scans here to
-    // avoid unpredictable results in production.
-    if matches!(
-        db9.get_scan().get_kind(),
-        Db9ScanKind::Db9ScanKindIndex
-            | Db9ScanKind::Db9ScanKindIndexRange
-            | Db9ScanKind::Db9ScanKindIndexBoundedRange
-            | Db9ScanKind::Db9ScanKindInList
-    ) {
+    if unsupported_remote_db9_request_reason(db9).is_some() {
         return None;
     }
     let mut ranges = Vec::with_capacity(req_ctx.ranges.len());
@@ -411,6 +398,26 @@ pub(crate) fn try_remote_db9_handler(
         )
         .into_boxed(),
     )
+}
+
+pub(crate) fn unsupported_remote_db9_request_reason(db9: &Db9DagRequest) -> Option<&'static str> {
+    if db9.has_limit() {
+        return Some("remote DB9 cop does not support pushed LIMIT requests");
+    }
+    // Index scans require base-table row fetches. The remote snapshot only covers
+    // the index key ranges, and the worker uses StubAccessor::none(), so any
+    // cross-region row fetch silently returns a miss. Keep the worker path
+    // fail-closed even if a caller forgets to screen these requests first.
+    if matches!(
+        db9.get_scan().get_kind(),
+        Db9ScanKind::Db9ScanKindIndex
+            | Db9ScanKind::Db9ScanKindIndexRange
+            | Db9ScanKind::Db9ScanKindIndexBoundedRange
+            | Db9ScanKind::Db9ScanKindInList
+    ) {
+        return Some("remote DB9 cop does not support index scan requests");
+    }
+    None
 }
 
 fn build_remote_dag_request(

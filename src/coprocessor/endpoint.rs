@@ -86,6 +86,7 @@ use crate::{
         metrics::*,
         remote_dispatcher::{
             RemoteContext, RemoteRequest, try_remote_dag_handler, try_remote_db9_handler,
+            unsupported_remote_db9_request_reason,
         },
         scan_limiter::{ScanLimiterRef, ScanRateLimiter},
         tracker::Tracker,
@@ -1895,6 +1896,9 @@ pub async fn parse_request_and_handle_remote_cop_impl<S: 'static + Snapshot, F: 
                 }
                 db9
             };
+            if let Some(reason) = unsupported_remote_db9_request_reason(&db9) {
+                return Err(Error::Other(reason.to_owned()));
+            }
             let mut req_ctx_inner = ReqContextInner::new(
                 context,
                 ranges,
@@ -3026,6 +3030,29 @@ mod tests {
 
     fn make_db9_unary_request(dag: Db9DagRequest, start: Vec<u8>, end: Vec<u8>) -> coppb::Request {
         make_db9_unary_request_with_ranges(dag, vec![(start, end)])
+    }
+
+    fn run_db9_remote_request(
+        req: coppb::Request,
+        snap: <TestKvEngine as crate::storage::Engine>::Snap,
+    ) -> Result<MemoryTraceGuard<coppb::Response>> {
+        let tracker_token = GLOBAL_TRACKERS.insert(::tracker::Tracker::new(RequestInfo::new(
+            req.get_context(),
+            RequestType::CoprocessorDag,
+            req.get_start_ts(),
+        )));
+        set_tls_tracker_token(tracker_token);
+        let result = block_on(parse_request_and_handle_remote_cop(
+            req,
+            None,
+            Duration::from_secs(60),
+            1024,
+            Arc::new(QuotaLimiter::default()),
+            snap,
+        ));
+        clear_tls_tracker_token();
+        GLOBAL_TRACKERS.remove(tracker_token);
+        result
     }
 
     fn put_db9_committed_row<E: crate::storage::Engine>(
@@ -4170,6 +4197,80 @@ mod tests {
             resp.get_other_error().contains("invalid"),
             "unexpected DB9 remote error: {}",
             resp.get_other_error()
+        );
+    }
+
+    #[test]
+    fn test_db9_remote_worker_rejects_index_scan_requests() {
+        let db_id = 22;
+        let table_id = 52;
+        let index_id = 9;
+
+        let mut engine = TestKvEngine::new().unwrap();
+        let (range_start, range_end) = db9_test_snapshot_range(&engine);
+        let snap = block_on(crate::storage::Engine::async_snapshot(
+            &mut engine,
+            Default::default(),
+        ))
+        .unwrap();
+
+        let mut dag = Db9DagRequest::default();
+        dag.set_codec_version(crate::coprocessor::db9::DB9_CODEC_VERSION);
+        dag.set_db_id(db_id);
+        dag.mut_table().set_table_id(table_id);
+        dag.mut_table()
+            .mut_columns()
+            .push(db9_column("id", Db9TypeKind::Db9TypeKindInt64));
+        dag.mut_table()
+            .mut_columns()
+            .push(db9_column("name", Db9TypeKind::Db9TypeKindText));
+        dag.mut_table()
+            .mut_indexes()
+            .push(db9_index(index_id, "name_idx", &["name"], false));
+        dag.mut_scan().set_kind(Db9ScanKind::Db9ScanKindIndex);
+        dag.mut_scan().set_index_id(index_id);
+        dag.mut_scan().set_require_row_fetch(true);
+
+        let err = run_db9_remote_request(make_db9_unary_request(dag, range_start, range_end), snap)
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("remote DB9 cop does not support index scan requests"),
+            "unexpected remote DB9 index-scan error: {}",
+            err,
+        );
+    }
+
+    #[test]
+    fn test_db9_remote_worker_rejects_limit_requests() {
+        let db_id = 23;
+        let table_id = 53;
+
+        let mut engine = TestKvEngine::new().unwrap();
+        let (range_start, range_end) = db9_test_snapshot_range(&engine);
+        let snap = block_on(crate::storage::Engine::async_snapshot(
+            &mut engine,
+            Default::default(),
+        ))
+        .unwrap();
+
+        let mut dag = Db9DagRequest::default();
+        dag.set_codec_version(crate::coprocessor::db9::DB9_CODEC_VERSION);
+        dag.set_db_id(db_id);
+        dag.mut_table().set_table_id(table_id);
+        dag.mut_table()
+            .mut_columns()
+            .push(db9_column("id", Db9TypeKind::Db9TypeKindInt64));
+        dag.mut_scan().set_kind(Db9ScanKind::Db9ScanKindTable);
+        dag.mut_limit().set_limit(1);
+
+        let err = run_db9_remote_request(make_db9_unary_request(dag, range_start, range_end), snap)
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("remote DB9 cop does not support pushed LIMIT requests"),
+            "unexpected remote DB9 limit error: {}",
+            err,
         );
     }
 
