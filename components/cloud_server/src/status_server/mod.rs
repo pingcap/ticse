@@ -1077,7 +1077,7 @@ impl StatusServer {
 
     /// Request: /kvengine/files_with_type?filter=sst,sst_ia,txn,col
     /// Response: { "sst": [file_id1, file_id2], "blob": [file_id3], ... }
-    /// Note: currently support "sst" only.
+    /// Note: currently support "sst" and "sst_ia" only.
     fn dump_kvengine_files_with_type(
         req: Request<Body>,
         engine: &kvengine::Engine,
@@ -1090,16 +1090,28 @@ impl StatusServer {
         let filter_types: HashSet<&str> = filter_str.split(',').collect();
         let mut files_with_type: HashMap<String, HashSet<u64>> =
             HashMap::with_capacity(filter_types.len());
+        let need_sst = filter_types.contains("sst");
+        let need_sst_ia = filter_types.contains("sst_ia");
+        if !need_sst && !need_sst_ia {
+            return files_with_type;
+        }
+
         engine.get_all_shard_id_vers().iter().for_each(|id_ver| {
             let Some(shard) = engine.get_shard(id_ver.id) else {
                 return;
             };
-            if filter_types.contains("sst") {
-                let (local_files, _) = shard.get_local_sst_files();
+            let (local_files, ia_files) = shard.get_local_sst_files();
+            if need_sst {
                 files_with_type
                     .entry("sst".to_string())
                     .or_default()
                     .extend(local_files);
+            }
+            if need_sst_ia {
+                files_with_type
+                    .entry("sst_ia".to_string())
+                    .or_default()
+                    .extend(ia_files);
             }
         });
         files_with_type
