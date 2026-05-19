@@ -8,7 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use collections::HashMap;
+use collections::{HashMap, HashSet};
 use kvproto::{
     kvrpcpb::{ApiVersion, Context},
     metapb::RegionEpoch,
@@ -326,6 +326,62 @@ impl Clock {
 /// - `inflight_by_key` tracks dispatched batches so new duplicate txn statuses
 ///   can be filtered while still allowing multiple inflight batches for one
 ///   key.
+/// - `recent_succeed_resolves` keeps two short-lived success windows so
+///   duplicate signals that arrive shortly after a successful background
+///   resolve do not trigger another no-op region scan.
+///
+/// For one resolve item `(batch_key, start_ts)`, the state flow is:
+///
+/// ```text
+///                         ┌─────────────────┐
+///                         │ incoming signal │
+///                         └────────┬────────┘
+///                                  │
+///              ┌───────────────────┴───────────────────┐
+///              │ covered by recent_succeed or inflight? │
+///              └───────────────┬───────────────┬───────┘
+///                              │ yes           │ no
+///                              v               v
+///                    ┌──────────────────┐ ┌────────────────┐
+///                    │ drop duplicate   │ │ pending_by_key │
+///                    └──────────────────┘ └────────┬───────┘
+///                                                  │
+///                         ┌────────────────────────┴────────────────────────┐
+///                         │ merge more statuses with the same batch key     │
+///                         └────────────────────────┬────────────────────────┘
+///                                                  │
+///              ┌───────────────────────────────────┴────────────────────────┐
+///              │ ready to dispatch?                                         │
+///              │ - txn count exceeds limit, or                              │
+///              │ - cleanup tick: min wait reached and no same-key inflight,  │
+///              │ - cleanup tick: max wait reached even with same-key inflight│
+///              └───────────────┬───────────────────────────────┬────────────┘
+///                              │ yes                           │ no
+///                              v                               v
+///                       ┌───────────────┐             ┌──────────────────┐
+///                       │ inflight_by_key│             │ stay pending     │
+///                       └───────┬───────┘             │ or blocking_set  │
+///                               │                     └──────────────────┘
+///           ┌───────────────────┴───────────────────┐
+///           │ background result or timeout cleanup? │
+///           └──────────────┬───────────────┬────────┘
+///                          │ success       │ failure or timeout
+///                          v               v
+///              ┌────────────────────┐ ┌──────────────────────────────┐
+///              │ recent_succeed[0]  │ │ forgotten without success    │
+///              └─────────┬──────────┘ │ cache, so retry can proceed  │
+///                        │            └──────────────────────────────┘
+///                        │ cleanup tick
+///                        v
+///              ┌────────────────────┐
+///              │ recent_succeed[1]  │
+///              └─────────┬──────────┘
+///                        │ next cleanup tick
+///                        v
+///                  ┌───────────┐
+///                  │ forgotten │
+///                  └───────────┘
+/// ```
 #[derive(Default)]
 pub struct AsyncResolveLockQueue {
     /// Clock override used by tests.
@@ -357,6 +413,13 @@ pub struct AsyncResolveLockQueue {
     /// still running, while still filtering duplicate or conflicting txn
     /// statuses.
     inflight_by_key: HashMap<AsyncResolveLockBatchKey, Vec<AsyncResolveLockInflightBatch>>,
+    /// Recently succeeded txn statuses, split into current and previous
+    /// windows.
+    ///
+    /// A cleanup tick rotates the windows and clears the new current window.
+    /// Looking up both windows gives each succeeded status a bounded lifetime
+    /// without maintaining per-entry timestamps.
+    recent_succeed_resolves: [HashSet<(AsyncResolveLockBatchKey, TimeStamp)>; 2],
     /// Number of unique txn statuses currently stored in all pending batches.
     ///
     /// This does not include txn statuses in inflight batches.
@@ -394,6 +457,13 @@ impl AsyncResolveLockQueue {
         self.inflight_task_count
     }
 
+    /// Returns the number of recently succeeded txn statuses in both cache
+    /// windows.
+    #[cfg(test)]
+    pub fn recent_succeed_resolve_count(&self) -> usize {
+        self.recent_succeed_resolves.iter().map(HashSet::len).sum()
+    }
+
     /// Returns whether there is a pending batch for the given key.
     pub fn has_pending_batch(&self, ctx: &Context) -> bool {
         self.pending_by_key
@@ -422,7 +492,7 @@ impl AsyncResolveLockQueue {
         }
 
         let key = AsyncResolveLockBatchKey::from_context(ctx);
-        let txn_status = self.filter_inflight_txn_status(&key, txn_status);
+        let txn_status = self.filter_covered_txn_status(&key, txn_status);
         if txn_status.is_empty() {
             let batch = self.pending_by_key.get(&key);
             return Ok((key, batch, 0));
@@ -617,20 +687,42 @@ impl AsyncResolveLockQueue {
     }
 
     /// Removes one completed inflight batch identified by its completion token.
+    ///
+    /// Successful completions are remembered briefly so duplicate signals that
+    /// arrive right after the background resolve finishes can be filtered.
     fn complete_inflight(
         &mut self,
         token: &AsyncResolveLockInflightToken,
+        success: bool,
     ) -> Option<AsyncResolveLockInflightBatch> {
-        let inflight_batches = self.inflight_by_key.get_mut(&token.key)?;
-        let index = inflight_batches
-            .iter()
-            .position(|batch| batch.id == token.id)?;
-        let inflight_batch = inflight_batches.remove(index);
-        self.inflight_task_count -= 1;
-        if inflight_batches.is_empty() {
+        let (inflight_batch, remove_key) = {
+            let inflight_batches = self.inflight_by_key.get_mut(&token.key)?;
+            let index = inflight_batches
+                .iter()
+                .position(|batch| batch.id == token.id)?;
+            let inflight_batch = inflight_batches.remove(index);
+            (inflight_batch, inflight_batches.is_empty())
+        };
+        if remove_key {
             self.inflight_by_key.remove(&token.key);
         }
+        self.inflight_task_count -= 1;
+        if success {
+            for &start_ts in inflight_batch.txn_status.keys() {
+                self.recent_succeed_resolves[0].insert((token.key.clone(), start_ts));
+            }
+        }
         Some(inflight_batch)
+    }
+
+    /// Rotates the short-lived successful-resolve cache.
+    ///
+    /// After one rotation, the previous current window is still checked. After
+    /// the next rotation, it is cleared, which bounds memory without per-entry
+    /// timestamps.
+    fn rotate_recent_succeed_resolves(&mut self) {
+        self.recent_succeed_resolves.swap(0, 1);
+        self.recent_succeed_resolves[0].clear();
     }
 
     fn remove_expired_inflight(
@@ -680,36 +772,47 @@ impl AsyncResolveLockQueue {
         self.clock = clock
     }
 
-    /// Drops txn statuses already covered by inflight batches of the same key.
+    /// Drops txn statuses already covered by recent successful resolves or by
+    /// inflight batches of the same key.
     ///
     /// If the same `start_ts` is inflight with a different final status, the
     /// incoming status is treated as conflicting and is ignored.
-    fn filter_inflight_txn_status(
+    fn filter_covered_txn_status(
         &self,
         key: &AsyncResolveLockBatchKey,
         txn_status: HashMap<TimeStamp, TimeStamp>,
     ) -> HashMap<TimeStamp, TimeStamp> {
-        let Some(inflight_batches) = self.inflight_by_key.get(key) else {
-            return txn_status;
-        };
+        let inflight_batches = self.inflight_by_key.get(key);
 
         txn_status
             .into_iter()
             .filter_map(|(start_ts, commit_ts)| {
-                for inflight_batch in inflight_batches {
-                    if let Some(existing_commit_ts) = inflight_batch.txn_status.get(&start_ts) {
-                        if *existing_commit_ts != commit_ts {
-                            error!(
-                                "async resolve lock signal conflicts with inflight txn status";
-                                "key" => ?key,
-                                "start_ts" => ?start_ts,
-                                "inflight_status" => ?existing_commit_ts,
-                                "incoming_status" => ?commit_ts,
-                            );
+                let succeed = (key.clone(), start_ts);
+                if self
+                    .recent_succeed_resolves
+                    .iter()
+                    .any(|window| window.contains(&succeed))
+                {
+                    return None;
+                }
+
+                if let Some(inflight_batches) = inflight_batches {
+                    for inflight_batch in inflight_batches {
+                        if let Some(existing_commit_ts) = inflight_batch.txn_status.get(&start_ts) {
+                            if *existing_commit_ts != commit_ts {
+                                error!(
+                                    "async resolve lock signal conflicts with inflight txn status";
+                                    "key" => ?key,
+                                    "start_ts" => ?start_ts,
+                                    "inflight_status" => ?existing_commit_ts,
+                                    "incoming_status" => ?commit_ts,
+                                );
+                            }
+                            return None;
                         }
-                        return None;
                     }
                 }
+
                 Some((start_ts, commit_ts))
             })
             .collect()
@@ -921,7 +1024,8 @@ impl BatchAsyncResolveWorker {
                 let Some((token, result)) = completed else {
                     return false;
                 };
-                let completed_batch = self.queue.complete_inflight(&token);
+                let success = result.is_ok();
+                let completed_batch = self.queue.complete_inflight(&token, success);
                 if completed_batch.is_none() {
                     ASYNC_RESOLVE_LOCK_BG_SCHEDULE_COUNTER_VEC_STATIC
                         .get(AsyncResolveLockBgScheduleType::inflight_missing)
@@ -939,24 +1043,21 @@ impl BatchAsyncResolveWorker {
                 }
                 if let Err(err) = result {
                     let txn_status = completed_batch.as_ref().map(|batch| &batch.txn_status);
-                    self.log_rate_limited(
-                        "background_task_failed",
-                        |skipped_log_count| {
-                            warn!(
-                                "async resolve lock background task failed";
-                                "inflight_token" => ?token,
-                                "region_id" => token.key.region_id,
-                                "txn_status" => ?txn_status,
-                                "error" => ?err,
-                                "skipped_log_count" => skipped_log_count,
-                            );
-                        },
-                    );
+                    self.log_rate_limited("background_task_failed", |skipped_log_count| {
+                        warn!(
+                            "async resolve lock background task failed";
+                            "inflight_token" => ?token,
+                            "region_id" => token.key.region_id,
+                            "txn_status" => ?txn_status,
+                            "error" => ?err,
+                            "skipped_log_count" => skipped_log_count,
+                        );
+                    });
                 }
                 self.update_inflight_queue_size_metric();
             },
             _ = ticker.tick() => {
-                self.maybe_remove_expired_inflight_batches();
+                self.maybe_cleanup_resolve_queue();
                 ready_tmp_buf.clear();
                 self.queue.take_ready_batches_from_pending(
                     self.pending_batch_wait,
@@ -972,7 +1073,7 @@ impl BatchAsyncResolveWorker {
         true
     }
 
-    fn maybe_remove_expired_inflight_batches(&mut self) {
+    fn maybe_cleanup_resolve_queue(&mut self) {
         let now = self.clock.now();
         if let Some(last_cleanup_at) = self.last_inflight_cleanup_at {
             if now.saturating_duration_since(last_cleanup_at)
@@ -982,6 +1083,7 @@ impl BatchAsyncResolveWorker {
             }
         }
         self.last_inflight_cleanup_at = Some(now);
+        self.queue.rotate_recent_succeed_resolves();
 
         for expired in self
             .queue
@@ -1575,6 +1677,96 @@ mod tests {
     }
 
     #[test]
+    fn test_queue_insert_for_batch_dedups_recent_succeed_resolves() {
+        let ctx = new_test_req_ctx(2002);
+        let first_seen = Instant::now();
+        let mut queue = AsyncResolveLockQueue::new();
+        let batch = AsyncResolveLockBatch::new(&ctx, txn_status(&[(10, 20), (11, 0)]), first_seen);
+        let token = queue.mark_inflight(&batch);
+        let _completed = queue.complete_inflight(&token, true).unwrap();
+
+        // case: a duplicate subset of a successfully completed batch does not
+        // create a pending batch.
+        let (key, batch, inserted) = queue
+            .insert_for_batch(&ctx, txn_status(&[(10, 20)]))
+            .unwrap();
+        assert_eq!(key, token.key);
+        assert!(batch.is_none());
+        assert_eq!(inserted, 0);
+        assert_eq!(queue.pending_batch_count(), 0);
+        assert_eq!(queue.pending_txn_count(), 0);
+        assert_eq!(queue.recent_succeed_resolve_count(), 2);
+
+        // case: succeeded statuses are dropped while new statuses for the same
+        // key still enter the pending batch.
+        let (_key, batch, inserted) = queue
+            .insert_for_batch(&ctx, txn_status(&[(10, 20), (11, 0), (12, 24)]))
+            .unwrap();
+        let batch = batch.unwrap();
+        assert_eq!(inserted, 1);
+        assert_eq!(batch.txn_count(), 1);
+        assert!(!batch.txn_status.contains_key(&ts(10)));
+        assert!(!batch.txn_status.contains_key(&ts(11)));
+        assert_eq!(batch.txn_status.get(&ts(12)), Some(&ts(24)));
+        assert_eq!(queue.pending_batch_count(), 1);
+        assert_eq!(queue.pending_txn_count(), 1);
+    }
+
+    #[test]
+    fn test_queue_succeed_resolve_cache_uses_start_ts_only() {
+        let ctx = new_test_req_ctx(2002);
+        let first_seen = Instant::now();
+        let mut queue = AsyncResolveLockQueue::new();
+        let batch = AsyncResolveLockBatch::new(&ctx, txn_status(&[(10, 20)]), first_seen);
+        let token = queue.mark_inflight(&batch);
+        let _completed = queue.complete_inflight(&token, true).unwrap();
+
+        // case: succeed resolve cache is keyed by lock ts. The final status
+        // for one lock ts should be stable; if a duplicate signal carries a
+        // different commit ts, it is still treated as covered by the completed
+        // resolve window.
+        let (_key, batch, inserted) = queue
+            .insert_for_batch(&ctx, txn_status(&[(10, 21)]))
+            .unwrap();
+        assert!(batch.is_none());
+        assert_eq!(inserted, 0);
+        assert_eq!(queue.pending_batch_count(), 0);
+        assert_eq!(queue.pending_txn_count(), 0);
+    }
+
+    #[test]
+    fn test_queue_recent_succeed_resolves_expire_after_two_rotations() {
+        let ctx = new_test_req_ctx(2002);
+        let first_seen = Instant::now();
+        let mut queue = AsyncResolveLockQueue::new();
+        let batch = AsyncResolveLockBatch::new(&ctx, txn_status(&[(10, 20)]), first_seen);
+        let token = queue.mark_inflight(&batch);
+        let _completed = queue.complete_inflight(&token, true).unwrap();
+        assert_eq!(queue.recent_succeed_resolve_count(), 1);
+
+        // case: one rotation keeps the succeeded status in the previous window.
+        queue.rotate_recent_succeed_resolves();
+        let (_key, batch, inserted) = queue
+            .insert_for_batch(&ctx, txn_status(&[(10, 20)]))
+            .unwrap();
+        assert!(batch.is_none());
+        assert_eq!(inserted, 0);
+        assert_eq!(queue.pending_batch_count(), 0);
+        assert_eq!(queue.recent_succeed_resolve_count(), 1);
+
+        // case: the next rotation clears the old window, so the same status can
+        // be accepted again if it appears much later.
+        queue.rotate_recent_succeed_resolves();
+        assert_eq!(queue.recent_succeed_resolve_count(), 0);
+        let (_key, batch, inserted) = queue
+            .insert_for_batch(&ctx, txn_status(&[(10, 20)]))
+            .unwrap();
+        assert_eq!(inserted, 1);
+        assert_eq!(batch.unwrap().txn_count(), 1);
+        assert_eq!(queue.pending_batch_count(), 1);
+    }
+
+    #[test]
     fn test_queue_take_pending_batch_removes_batch_and_updates_pending_state() {
         let ctx = new_test_req_ctx(2002);
         let other_region_ctx = new_test_req_ctx(2003);
@@ -1753,7 +1945,7 @@ mod tests {
             key: AsyncResolveLockBatchKey::from_context(&new_test_req_ctx(2004)),
             id: token.id,
         };
-        assert!(queue.complete_inflight(&missing_token).is_none());
+        assert!(queue.complete_inflight(&missing_token, false).is_none());
         assert_eq!(queue.inflight_task_count(), 3);
         assert_eq!(queue.inflight_by_key.len(), 2);
 
@@ -1763,12 +1955,12 @@ mod tests {
             key: token.key.clone(),
             id: other_region_token.id.wrapping_add(1),
         };
-        assert!(queue.complete_inflight(&wrong_id_token).is_none());
+        assert!(queue.complete_inflight(&wrong_id_token, false).is_none());
         assert_eq!(queue.inflight_task_count(), 3);
         assert_eq!(queue.inflight_by_key.get(&token.key).unwrap().len(), 2);
 
         // case: completing one of several batches for the same key keeps the group.
-        let completed = queue.complete_inflight(&token).unwrap();
+        let completed = queue.complete_inflight(&token, false).unwrap();
         assert_eq!(completed.id, token.id);
         assert_eq!(completed.txn_status.get(&ts(10)), Some(&ts(20)));
         assert_eq!(queue.inflight_task_count(), 2);
@@ -1777,7 +1969,7 @@ mod tests {
         assert_eq!(inflight_batches[0].id, same_region_token.id);
 
         // case: completing the last batch for a key removes that key's group.
-        let completed = queue.complete_inflight(&same_region_token).unwrap();
+        let completed = queue.complete_inflight(&same_region_token, false).unwrap();
         assert_eq!(completed.id, same_region_token.id);
         assert_eq!(completed.txn_status.get(&ts(11)), Some(&ts(0)));
         assert_eq!(queue.inflight_task_count(), 1);
@@ -1785,7 +1977,7 @@ mod tests {
         assert!(queue.inflight_by_key.contains_key(&other_region_token.key));
 
         // case: completing the last inflight batch leaves the inflight queue empty.
-        let completed = queue.complete_inflight(&other_region_token).unwrap();
+        let completed = queue.complete_inflight(&other_region_token, false).unwrap();
         assert_eq!(completed.id, other_region_token.id);
         assert_eq!(completed.txn_status.get(&ts(20)), Some(&ts(40)));
         assert_eq!(queue.inflight_task_count(), 0);
@@ -1824,8 +2016,8 @@ mod tests {
             queue.inflight_by_key.get(&fresh_token.key).unwrap().len(),
             1
         );
-        assert!(queue.complete_inflight(&expired_token).is_none());
-        let completed = queue.complete_inflight(&fresh_token).unwrap();
+        assert!(queue.complete_inflight(&expired_token, false).is_none());
+        let completed = queue.complete_inflight(&fresh_token, false).unwrap();
         assert_eq!(completed.id, fresh_token.id);
         assert_eq!(completed.txn_status.get(&ts(30)), Some(&ts(40)));
         assert_eq!(queue.inflight_task_count(), 0);
@@ -1926,7 +2118,7 @@ mod tests {
 
         // case: after inflight completion, a min-waited retained batch becomes ready.
         ready.clear();
-        let _ = queue.complete_inflight(&blocked_token);
+        let _ = queue.complete_inflight(&blocked_token, false);
         queue.take_ready_batches_from_pending(min_wait, max_wait, &mut ready);
         assert_eq!(ready.len(), 1);
         assert_eq!(ready[0].key(), blocked_key);
@@ -2277,7 +2469,7 @@ mod tests {
     }
 
     #[test]
-    fn test_worker_maybe_remove_expired_inflight_throttles_cleanup_interval() {
+    fn test_worker_maybe_cleanup_resolve_queue_throttles_cleanup_interval() {
         let (mut worker, _task_tx) = new_test_worker(8);
         let base = Instant::now() + Duration::from_secs(60);
         let ctx = new_test_req_ctx(2002);
@@ -2297,7 +2489,7 @@ mod tests {
             + BatchAsyncResolveWorker::DEFAULT_INFLIGHT_CLEANUP_INTERVAL
             - Duration::from_millis(1);
         set_worker_now(&mut worker, before_interval);
-        worker.maybe_remove_expired_inflight_batches();
+        worker.maybe_cleanup_resolve_queue();
         assert_eq!(worker.queue.inflight_task_count(), 1);
         assert!(worker.queue.inflight_by_key.contains_key(&token.key));
         assert_eq!(worker.last_inflight_cleanup_at, Some(last_cleanup_at));
@@ -2306,11 +2498,11 @@ mod tests {
         let at_interval =
             last_cleanup_at + BatchAsyncResolveWorker::DEFAULT_INFLIGHT_CLEANUP_INTERVAL;
         set_worker_now(&mut worker, at_interval);
-        worker.maybe_remove_expired_inflight_batches();
+        worker.maybe_cleanup_resolve_queue();
         assert_eq!(worker.queue.inflight_task_count(), 0);
         assert!(!worker.queue.inflight_by_key.contains_key(&token.key));
         assert_eq!(worker.last_inflight_cleanup_at, Some(at_interval));
-        assert!(worker.queue.complete_inflight(&token).is_none());
+        assert!(worker.queue.complete_inflight(&token, false).is_none());
     }
 
     #[tokio::test]
@@ -2663,7 +2855,12 @@ mod tests {
                 id: batch.id,
             }
         };
-        assert!(worker.queue.complete_inflight(&remaining_token).is_some());
+        assert!(
+            worker
+                .queue
+                .complete_inflight(&remaining_token, false)
+                .is_some()
+        );
         assert_eq!(worker.queue.inflight_task_count(), 0);
     }
 
