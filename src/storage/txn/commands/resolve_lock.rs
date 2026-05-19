@@ -8,6 +8,7 @@ use crate::storage::{
     ProcessResult, Snapshot,
     kv::WriteData,
     lock_manager::LockManager,
+    metrics::CommandKind,
     mvcc::{
         Error as MvccError, ErrorInner as MvccErrorInner, MAX_TXN_WRITE_SIZE, MvccTxn,
         SnapshotReader,
@@ -59,15 +60,17 @@ command! {
 
 impl CommandExt for ResolveLock {
     ctx!();
-    tag!({
+    request_type!(KvResolveLock);
+    property!(is_sys_cmd);
+
+    #[inline]
+    fn tag(&self) -> CommandKind {
         if self.is_background {
             CommandKind::resolve_lock_background
         } else {
             CommandKind::resolve_lock
         }
-    });
-    request_type!(KvResolveLock);
-    property!(is_sys_cmd);
+    }
 
     fn write_bytes(&self) -> usize {
         self.key_locks

@@ -7,6 +7,7 @@ use txn_types::{Key, TimeStamp};
 
 use crate::storage::{
     Snapshot, Statistics,
+    metrics::CommandKind,
     mvcc::SnapshotReader,
     txn::{
         ProcessResult, RESOLVE_LOCK_BATCH_SIZE, Result,
@@ -34,15 +35,17 @@ command! {
 
 impl CommandExt for ResolveLockReadPhase {
     ctx!();
-    tag!({
+    request_type!(KvResolveLock);
+    property!(readonly);
+
+    #[inline]
+    fn tag(&self) -> CommandKind {
         if self.is_background {
             CommandKind::resolve_lock_background
         } else {
             CommandKind::resolve_lock
         }
-    });
-    request_type!(KvResolveLock);
-    property!(readonly);
+    }
 
     fn write_bytes(&self) -> usize {
         0

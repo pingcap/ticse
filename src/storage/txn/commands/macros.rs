@@ -132,21 +132,6 @@ macro_rules! tag {
             crate::storage::metrics::CommandKind::$tag
         }
     };
-    (
-        {
-            if self.
-            $field:ident { CommandKind:: $true_tag:ident }else { CommandKind:: $false_tag:ident }
-        }
-    ) => {
-        #[inline]
-        fn tag(&self) -> crate::storage::metrics::CommandKind {
-            if self.$field {
-                crate::storage::metrics::CommandKind::$true_tag
-            } else {
-                crate::storage::metrics::CommandKind::$false_tag
-            }
-        }
-    };
 }
 
 macro_rules! request_type {
