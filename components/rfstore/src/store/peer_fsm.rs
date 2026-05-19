@@ -1495,7 +1495,7 @@ impl<'a> PeerMsgHandler<'a> {
 
         HALF_SPLIT_KEY_RANGE_COUNTER.all.inc();
         let region_id = region.get_id();
-        let Some(snap) = self.ctx.global.engines.kv.get_snap_access(region_id) else {
+        let Some(shard) = self.ctx.global.engines.kv.get_shard(region_id) else {
             warn!("half split key range: shard not found"; "region_id" => region_id);
             HALF_SPLIT_KEY_RANGE_COUNTER.fail.inc();
             return;
@@ -1504,7 +1504,8 @@ impl<'a> PeerMsgHandler<'a> {
         let task = ReadTask::ScanHalfSplitKey {
             region_id,
             region_epoch,
-            snap,
+            shard,
+            bucket_size: self.ctx.cfg.region_bucket_size.0,
             key_range,
         };
         if let Err(e) = self.ctx.global.read_scheduler.schedule(task) {

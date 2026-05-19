@@ -1,9 +1,9 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2026 PingCAP, Inc.
 
-use std::fmt;
+use std::{fmt, sync::Arc};
 
-use kvengine::SnapAccess;
+use kvengine::shard::Shard;
 use kvproto::{kvrpcpb::KeyRange, metapb::RegionEpoch};
 use raft::GetEntriesContext;
 use raftstore::store::{
@@ -37,7 +37,8 @@ pub enum ReadTask {
     ScanHalfSplitKey {
         region_id: u64,
         region_epoch: RegionEpoch,
-        snap: SnapAccess,
+        shard: Arc<Shard>,
+        bucket_size: u64,
         key_range: KeyRange,
     },
 }
@@ -148,12 +149,18 @@ where
             ReadTask::ScanHalfSplitKey {
                 region_id,
                 region_epoch,
-                snap,
+                shard,
+                bucket_size,
                 key_range,
             } => {
                 let scan_budget = get_half_split_scan_budget();
                 let _timer = HALF_SPLIT_KEY_RANGE_HISTOGRAM.start_coarse_timer();
-                let split_key = snap.find_half_split_key_in_range(key_range, scan_budget);
+                let split_key = shard
+                    .get_suggest_split_key(bucket_size)
+                    .map(|k| Key::from_raw(&k))
+                    .or(shard
+                        .new_snap_access()
+                        .find_half_split_key_in_range(key_range, scan_budget));
                 self.notifier
                     .notify_half_split_key_scanned(HalfSplitKeyScanResult {
                         region_id,
