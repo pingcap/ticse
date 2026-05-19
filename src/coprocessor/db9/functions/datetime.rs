@@ -266,6 +266,21 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.to_string(), "requested length too large");
     }
+
+    #[test]
+    fn age_same_infinity_reports_interval_out_of_range_for_mapper_contract() {
+        for timestamp in [i64::MAX, i64::MIN] {
+            let err = age_infinite_interval(&[
+                StoredValue::Timestamp(timestamp),
+                StoredValue::Timestamp(timestamp),
+            ])
+            .unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                "DB9 function 'age' interval is out of range"
+            );
+        }
+    }
 }
 
 pub(in super::super) fn eval_date_function(
