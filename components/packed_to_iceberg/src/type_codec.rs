@@ -1,5 +1,32 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
+//! TiDB field-type to Iceberg conversion rules.
+//!
+//! `tidb_to_iceberg` owns the TiDB-type-to-Iceberg-primitive mapping.
+//! Iceberg-to-Arrow schema conversion is provided by arrow-rs. `arrow` owns the
+//! conversion from decoded TiDB vectors to the concrete Arrow value types used
+//! by that schema. When editing the TiDB-to-Iceberg mappings, update this table
+//! in the same change.
+//!
+//! | TiDB type(s) | Iceberg type | Rule |
+//! | --- | --- | --- |
+//! | `TINYINT`, `SMALLINT`, `MEDIUMINT`, `INT`, `BIGINT`, `YEAR` | `long` | Preserve integer values in the widest signed Iceberg integer used by this crate. |
+//! | `FLOAT` | `float` | Preserve TiDB single-precision semantics. |
+//! | `DOUBLE` | `double` | Preserve TiDB double-precision semantics. |
+//! | `DATE`, `NEWDATE` | `date` | Preserve date values as Iceberg dates. |
+//! | `DATETIME`, `TIMESTAMP` | `timestamp` | Preserve the decoded TiDB wall-clock value without UTC adjustment. |
+//! | Non-binary `CHAR`/`VARCHAR`/`TEXT` families (`VARCHAR`, `VAR_STRING`, `STRING`, non-binary `TINYBLOB`/`BLOB`/`MEDIUMBLOB`/`LONGBLOB`) | `string` | Preserve text as Iceberg strings. |
+//! | Binary `CHAR`/`VARCHAR`/`TEXT`/`BLOB` families | `binary` | Preserve opaque bytes as Iceberg binary values. |
+//! | `DECIMAL(p, s)` with `p <= 38` | `decimal(p, s)` | Preserve exact decimal values with Iceberg precision and scale. |
+//! | `TIME`/`DURATION` | `long` | Preserve signed TiDB duration nanoseconds, including negative and >= 24h durations. |
+//! | `BIT(1)` | `boolean` | Preserve single-bit values as booleans. |
+//! | `BIT(n)` for `n > 1` | `long` | Preserve decoded bit values numerically when they fit signed 64-bit output. |
+//! | `ENUM` | `string` | Preserve user-visible labels. |
+//!
+//! `NULL`, `UNSPECIFIED`, `JSON`, `SET`, `GEOMETRY`, `VECTOR FLOAT32`,
+//! and `DECIMAL` with precision above 38 are rejected before publishing because
+//! this crate does not yet have a lossless Iceberg representation for them.
+
 use iceberg::spec::{
     NestedField as IcebergSpecNestedField, PrimitiveType as IcebergSpecPrimitiveType,
     Type as IcebergSpecType,
