@@ -1511,6 +1511,12 @@ def ThreadCPU() -> RowPanel:
     )
     layout.row(
         thread_cpu_panel_pair(
+            title="RfEngine worker CPU",
+            label_selector='name=~"sub-compact-wkr.*|compact-wal-worker.*"',
+        )
+    )
+    layout.row(
+        thread_cpu_panel_pair(
             title="Unified read pool CPU",
             description="The CPU utilization of the unified read pool",
             label_selector='name=~"unified_read_po.*"',
@@ -6053,6 +6059,41 @@ def KvEngine() -> RowPanel:
                         additional_groupby=True,
                     ),
                 ],
+            ),
+        ]
+    )
+    layout.row(
+        [
+            graph_panel(
+                title="IA IO Throughput",
+                description="Throughput through IA IO rate limiter and configured cap. Cap metrics are per TiKV process, summed by this panel; defaults are 500 MiB/s per process, and 0 means unlimited.",
+                yaxes=yaxes(left_format=UNITS.BYTES_SEC_IEC),
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "kv_engine_ia_io_throughput_bytes",
+                            by_labels=["type"],
+                        ),
+                        legend_format="{{type}}",
+                        additional_groupby=True,
+                    ),
+                    target(
+                        expr=expr_sum(
+                            "kv_engine_ia_io_throughput_cap",
+                            by_labels=["type"],
+                        ),
+                        legend_format="cap-{{type}}",
+                        additional_groupby=True,
+                    ),
+                ],
+            ),
+            graph_panel_histogram_quantiles(
+                title="IA IO Throttle Duration",
+                description="Time spent throttling IA remote reads and local writes.",
+                yaxes=yaxes(left_format=UNITS.SECONDS),
+                metric="kv_engine_ia_io_throttle_duration_seconds",
+                by_labels=["type"],
+                hide_count=True,
             ),
         ]
     )

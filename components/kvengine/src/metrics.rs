@@ -124,6 +124,23 @@ make_static_metric! {
     pub struct WriteFlowVec: Histogram {
         "type" => WriteFlowType,
     }
+
+    pub label_enum IaIoType {
+        remote_read,
+        local_write,
+    }
+
+    pub struct IaIoThrottleDurationVec: Histogram {
+        "type" => IaIoType,
+    }
+
+    pub struct IaIoThroughputVec: IntCounter {
+        "type" => IaIoType,
+    }
+
+    pub struct IaIoThroughputCapVec: IntGauge {
+        "type" => IaIoType,
+    }
 }
 
 make_auto_flush_static_metric! {
@@ -455,6 +472,31 @@ lazy_static! {
         "Counter of IA remote segment cache miss",
     )
     .unwrap();
+    pub static ref ENGINE_IA_IO_THROTTLE_DURATION: IaIoThrottleDurationVec =
+        register_static_histogram_vec!(
+            IaIoThrottleDurationVec,
+            "kv_engine_ia_io_throttle_duration_seconds",
+            "Bucketed histogram of IA IO rate limiter throttle duration",
+            &["type"],
+            exponential_buckets(0.001, 2.0, 20).unwrap()
+        )
+        .unwrap();
+    pub static ref ENGINE_IA_IO_THROUGHPUT_BYTES: IaIoThroughputVec =
+        register_static_int_counter_vec!(
+            IaIoThroughputVec,
+            "kv_engine_ia_io_throughput_bytes",
+            "Total IA IO bytes passing through the IA rate limiter",
+            &["type"]
+        )
+        .unwrap();
+    pub static ref ENGINE_IA_IO_THROUGHPUT_CAP: IaIoThroughputCapVec =
+        register_static_int_gauge_vec!(
+            IaIoThroughputCapVec,
+            "kv_engine_ia_io_throughput_cap",
+            "IA IO rate limiter throughput cap in bytes per second. Zero means unlimited.",
+            &["type"]
+        )
+        .unwrap();
     pub static ref ENGINE_IA_SYNC_READ_COUNTER: IntCounter = register_int_counter!(
         "kv_engine_ia_sync_read_counter",
         "Counter of sync read IA segments",

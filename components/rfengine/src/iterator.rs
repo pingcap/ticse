@@ -13,7 +13,7 @@ use tikv_util::{error, warn};
 
 use crate::{
     Error, Result, WriteBatch,
-    compact_worker::wal_file_name,
+    bg_service_worker::wal_file_name,
     load::is_last_wal,
     write_batch::PeerBatch,
     writer::{BATCH_HEADER_SIZE, DmaBuffer, WalHeader},

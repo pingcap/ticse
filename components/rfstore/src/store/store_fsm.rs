@@ -629,13 +629,8 @@ impl RaftBatchSystem {
         last_capacity: &mut u64,
         last_available: &mut u64,
     ) {
-        let kv_all_shard_stats = engines.kv.get_all_shard_stats();
-        kvengine::Engine::update_region_huge_table_bytes_metrics(
-            &kv_all_shard_stats,
-            engines.kv.opts.max_mem_table_size,
-        );
-        let kv_engine_stats = engines.kv.get_engine_stats(kv_all_shard_stats);
-        let kv_size = kv_engine_stats.total_data_size;
+        let kv_store_usage_stats = engines.kv.collect_store_usage_stats();
+        let kv_size = kv_store_usage_stats.total_data_size;
         let raft_size = engines.raft.get_engine_stats().disk_size;
         let used_size = kv_size + raft_size;
         if let Some((cur_disk_status, cur_kv_disk_status, raft_disk_status, capacity, available)) =
@@ -678,11 +673,11 @@ impl RaftBatchSystem {
         engines.kv.set_available_space(*last_available);
         engines
             .kv
-            .update_memtables_usage(kv_engine_stats.mem_tables_size);
+            .update_memtables_usage(kv_store_usage_stats.mem_tables_size);
         if let kvengine::context::IaCtx::Enabled(mgr, _) = engines.kv.ia_ctx() {
-            mgr.notify_total_data_size(kv_engine_stats.ia.data_size);
+            mgr.notify_total_data_size(kv_store_usage_stats.ia.data_size);
         }
-        for &id_ver in &kv_engine_stats.ready_destroy_range_shards {
+        for &id_ver in &kv_store_usage_stats.ready_destroy_range_shards {
             if let Ok(shard) = engines.kv.get_shard_with_ver(id_ver.id, id_ver.ver) {
                 if !shard.is_active() {
                     continue;
@@ -696,7 +691,7 @@ impl RaftBatchSystem {
 
         Self::update_store_usage_metrics(
             engines,
-            &kv_engine_stats,
+            &kv_store_usage_stats,
             used_size,
             *last_capacity,
             *last_available,
@@ -705,7 +700,7 @@ impl RaftBatchSystem {
 
     fn update_store_usage_metrics(
         engines: &Engines,
-        kv_engine_stats: &kvengine::EngineStats,
+        kv_store_usage_stats: &kvengine::StoreUsageStats,
         used_size: u64,
         capacity: u64,
         available: u64,
@@ -720,32 +715,32 @@ impl RaftBatchSystem {
         metric
             .with_label_values(&["all_used", "", "", ""])
             .set(used_size as i64);
-        for (cf, level_size) in kv_engine_stats.cf_level_sizes.iter().enumerate() {
+        for (cf, level_size) in kv_store_usage_stats.cf_level_sizes.iter().enumerate() {
             STORE_ENGINE_SIZE_GAUGE_VEC
                 .with_label_values(&["kv", kvengine::CF_NAMES[cf]])
-                .set(level_size.iter().sum::<u64>() as i64);
+                .set(level_size[..kvengine::CF_LEVELS[cf]].iter().sum::<u64>() as i64);
         }
 
         STORE_ENGINE_MEM_QUOTA_GAUGE.set(engines.kv.memtables_quota() as f64);
         STORE_ENGINE_MEM_SIZE_GAUGE_VEC
             .with_label_values(&["kv", "memtable"])
-            .set(kv_engine_stats.mem_tables_size as i64);
+            .set(kv_store_usage_stats.mem_tables_size as i64);
         STORE_ENGINE_MEM_SIZE_GAUGE_VEC
             .with_label_values(&["kv", "block_cache"])
             .set(engines.kv.get_cache_size() as i64);
         STORE_ENGINE_MEM_SIZE_GAUGE_VEC
             .with_label_values(&["kv", "block_index"])
-            .set(kv_engine_stats.in_mem_index_size as i64);
+            .set(kv_store_usage_stats.in_mem_index_size as i64);
         STORE_ENGINE_MEM_SIZE_GAUGE_VEC
             .with_label_values(&["kv", "table_filter"])
-            .set(kv_engine_stats.in_mem_filter_size as i64);
+            .set(kv_store_usage_stats.in_mem_filter_size as i64);
 
         STORE_ENGINE_SIZE_GAUGE_VEC
             .with_label_values(&["kv", "ia"])
-            .set(kv_engine_stats.ia.data_size as i64);
+            .set(kv_store_usage_stats.ia.data_size as i64);
         STORE_ENGINE_SIZE_GAUGE_VEC
             .with_label_values(&["kv", "ia_kv"])
-            .set(kv_engine_stats.ia.kv_size as i64);
+            .set(kv_store_usage_stats.ia.kv_size as i64);
 
         let rf_engine_stats = engines.raft.get_engine_stats();
         STORE_ENGINE_SIZE_GAUGE_VEC
