@@ -355,6 +355,18 @@ fn cpu_pressure(usages: &GlobalInstantUsages) -> Option<f64> {
     Some((usages.cpu_time() / max_cpu_time).clamp(0.0, 1.0))
 }
 
+fn cpu_pressure(usages: &GlobalInstantUsages) -> Option<f64> {
+    let duration_secs = usages.usages.duration().as_secs_f64();
+    if duration_secs <= 0.0 {
+        return None;
+    }
+    let max_cpu_time = duration_secs * usages.cpu_capacity().unwrap_or(1.0).max(1.0);
+    if max_cpu_time <= 0.0 {
+        return None;
+    }
+    Some((usages.cpu_time() / max_cpu_time).clamp(0.0, 1.0))
+}
+
 impl EventHub {
     pub(crate) fn new(config: Config, usage: ResourceUsage) -> Self {
         Self {
