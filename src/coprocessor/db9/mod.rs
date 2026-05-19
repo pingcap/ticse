@@ -7802,6 +7802,20 @@ fn selection_output_budget_is_capped_for_oversized_max_resp_size() {
 
 #[cfg(test)]
 #[test]
+fn scan_prefix_mismatch_error_redacts_raw_keys() {
+    let expected_prefix = b"expected_prefix";
+    let scanned_key = b"tenant_secret_scanned_key";
+    let err = scan_visible_prefix_len(expected_prefix, scanned_key).unwrap_err();
+    let message = err.to_string();
+
+    assert!(message.contains("expected_prefix_len=15"));
+    assert!(message.contains("scanned_key_len=25"));
+    assert!(!message.contains(&hex::encode(expected_prefix)));
+    assert!(!message.contains(&hex::encode(scanned_key)));
+}
+
+#[cfg(test)]
+#[test]
 fn column_refs_follow_logical_table_mapping_before_wire_ordinal() {
     let table = test_db9_named_table(&[
         ("id", Db9TypeKind::Db9TypeKindInt64),
@@ -8383,9 +8397,10 @@ fn scan_visible_prefix_len<'a>(
     }
 
     Err(Error::Other(format!(
-        "DB9 scan returned key with unexpected prefix: expected_prefix={} scanned_key={}",
-        hex::encode(expected_prefix),
-        hex::encode(scanned_key),
+        "DB9 scan returned key with unexpected prefix: expected_prefix_len={} scanned_key_len={} visible_key_len={}",
+        expected_prefix.len(),
+        scanned_key.len(),
+        visible_key.len(),
     )))
 }
 
