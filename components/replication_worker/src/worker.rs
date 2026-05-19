@@ -75,7 +75,7 @@ use crate::{
     provisioned::KeyspaceProvisionedService,
     safepoint::{KeyspaceContext, ServiceSafepointManager},
     scheduler::get_cdc_status,
-    ticdc_util::{ReplicationTaskItem, TiCdcError, list_changefeeds_from_ticdc},
+    ticdc_util::TiCdcError,
     util::{
         DISPATCH_CDC_TIMEOUT, ResolvedTsStats, build_request_range_for_keyspace,
         keyspace_prefix_len, post_to_ticdc, trim_keyspace_prefix_for_encoded_range,
@@ -473,6 +473,7 @@ impl ReplicationWorker {
             self.tx.clone(),
             self.cdc_addrs.clone(),
             self.http_client.clone(),
+            self.config.safepoint.sync_ticdc_timeout.0,
             self.force_stop.clone(),
         )
     }
@@ -599,12 +600,8 @@ impl ReplicationWorker {
                 );
                 self.handle_result(res, "load_region_shard");
             }
-            CdcMsg::RemoveKeyspace {
-                keyspace_id,
-                force,
-                cb,
-            } => {
-                self.handle_remove_keyspace_service(keyspace_id, force, cb);
+            CdcMsg::RemoveKeyspace { keyspace_id, cb } => {
+                self.handle_remove_keyspace_service(keyspace_id, cb);
             }
             CdcMsg::NewTask {
                 keyspace_id,
@@ -2266,58 +2263,16 @@ impl ReplicationWorker {
         Ok(meta)
     }
 
-    // Use force with caution: it should only be used after confirming TiCDC has
-    // no changefeeds for this keyspace. This is a workaround for states becoming
-    // inconsistent between replication worker and TiCDC.
     fn handle_remove_keyspace_service(
         &mut self,
         keyspace_id: u32,
-        force: bool,
         cb: Box<dyn FnOnce(Result<()>) + Send>,
     ) {
         info!("remove_keyspace"; "keyspace" => keyspace_id);
-        let Some(ks) = self.keyspaces.get(&keyspace_id) else {
+        if !self.keyspaces.contains_key(&keyspace_id) {
             info!("remove_keyspace: keyspace not found"; "keyspace" => keyspace_id);
             cb(Ok(()));
             return;
-        };
-
-        let cdc_addr = ks.get_states().cdc_addr.clone();
-        let list_res = self.runtime.block_on(list_changefeeds_from_ticdc(
-            self.ctx.pd.as_ref(),
-            keyspace_id,
-            &cdc_addr,
-            self.http_client.as_ref(),
-            self.config.safepoint.sync_ticdc_timeout.0,
-            "remove_keyspace_changefeed_check",
-        ));
-
-        match list_res {
-            Ok(changefeeds) if !changefeeds.items.is_empty() => {
-                let summary = Self::format_changefeed_summary(&changefeeds.items);
-                warn!("remove_keyspace: TiCDC changefeeds not empty";
-                    "keyspace" => keyspace_id,
-                    "changefeeds" => summary.as_str(),
-                    "force" => force);
-                if !force {
-                    cb(Err(Error::OtherError(
-                        format!("changefeeds not empty in TiCDC: {summary}").into(),
-                    )));
-                    return;
-                }
-            }
-            Ok(_) => {}
-            Err(err) => {
-                warn!("remove_keyspace: TiCDC changefeed check failed: {:?}", err;
-                    "keyspace" => keyspace_id,
-                    "force" => force);
-                if !force {
-                    cb(Err(Error::OtherError(
-                        format!("failed to query TiCDC changefeeds: {err}").into(),
-                    )));
-                    return;
-                }
-            }
         }
 
         let ks = self.keyspaces.remove(&keyspace_id).unwrap();
@@ -2574,23 +2529,7 @@ impl ReplicationWorker {
 }
 
 // Misc helper functions.
-// TODO: move to individual file.
 impl ReplicationWorker {
-    fn format_changefeed_summary(changefeeds: &[ReplicationTaskItem]) -> String {
-        const MAX_FEEDS: usize = 5;
-
-        let mut summary = changefeeds
-            .iter()
-            .take(MAX_FEEDS)
-            .map(|feed| format!("{}({})", feed.id, feed.state))
-            .collect::<Vec<_>>()
-            .join(", ");
-        if changefeeds.len() > MAX_FEEDS {
-            summary.push_str(&format!(", ... +{} more", changefeeds.len() - MAX_FEEDS));
-        }
-        summary
-    }
-
     fn mut_blocked_request_info(
         &mut self,
         region_id: u64,

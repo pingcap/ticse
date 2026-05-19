@@ -141,10 +141,13 @@
 
 ### Remove keyspace flow
 - The scheduler receives `DELETE /cdc/keyspace` and sends `CdcMsg::RemoveKeyspace`.
-- The worker queries TiCDC with `GET /api/v2/changefeeds` before
-  removal.
+- The scheduler queries TiCDC with `GET /api/v2/changefeeds` before
+  scheduling removal.
   - If TiCDC still reports changefeeds, removal is rejected unless `force=true`.
   - If the TiCDC query itself fails, removal is rejected unless `force=true`.
+- The TiCDC check is a best-effort guard only; a concurrent add-changefeed can
+  still race after the list call and before local teardown, which is acceptable
+  for now.
 - It unregisters the keyspace from safepoint management.
 - It removes all regions from merged_engine and drops the keyspace manifest
   state.
@@ -521,8 +524,7 @@
 - For active feeds, it updates the keyspace service safepoint to the minimal
   checkpoint_ts and extends the TTL.
 - If TiCDC reports no GC-blocking feeds, the keyspace safepoint is removed.
-- If TiCDC cannot be queried or any blocking feed has `checkpoint_tso == 0`,
-  the existing keyspace safepoint is left unchanged.
+- If TiCDC cannot be queried, the existing keyspace safepoint is left unchanged.
 
 ### Expired changefeeds
 - Feeds whose checkpoint_ts is older than GC TTL are considered expired.

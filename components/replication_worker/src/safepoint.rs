@@ -455,7 +455,6 @@ impl ServiceSafepointRunner {
     ) -> Result<KeyspaceContext> {
         let keyspace_str = ctx.keyspace_id.to_string();
         match list_changefeeds_from_ticdc(
-            pd,
             ctx.keyspace_id,
             &ctx.cdc_addr,
             http_client,

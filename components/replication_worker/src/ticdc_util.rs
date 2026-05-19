@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use pd_client::PdClient;
+use http::Uri;
 use security::HttpClient;
 use serde_derive::Deserialize;
 use thiserror::Error;
@@ -72,16 +72,34 @@ pub(crate) struct ReplicationTaskItem {
     pub error: Option<RunningError>,
 }
 
+pub(crate) fn format_changefeed_summary(changefeeds: &[ReplicationTaskItem]) -> String {
+    const MAX_FEEDS: usize = 5;
+
+    let mut summary = changefeeds
+        .iter()
+        .take(MAX_FEEDS)
+        .map(|feed| format!("{}({})", feed.id, feed.state))
+        .collect::<Vec<_>>()
+        .join(", ");
+    if changefeeds.len() > MAX_FEEDS {
+        summary.push_str(&format!(", ... +{} more", changefeeds.len() - MAX_FEEDS));
+    }
+    summary
+}
+
 pub(crate) async fn list_changefeeds_from_ticdc(
-    pd: &dyn PdClient,
     keyspace_id: u32,
     cdc_addr: &str,
     http_client: &HttpClient,
     timeout: Duration,
     tag: &str,
 ) -> Result<ReplicationTaskList> {
-    let sec_mgr = pd.get_security_mgr();
-    let uri = box_try!(sec_mgr.build_uri(format!("{}/api/v2/changefeeds", cdc_addr)));
+    let scheme = if matches!(http_client, HttpClient::Http(_)) {
+        "http"
+    } else {
+        "https"
+    };
+    let uri: Uri = box_try!(format!("{scheme}://{cdc_addr}/api/v2/changefeeds").parse());
     let resp = read_from_ticdc(
         tag,
         http_client,
@@ -97,7 +115,7 @@ pub(crate) async fn list_changefeeds_from_ticdc(
             debug_assert!(false, "{}", err_msg);
             box_err!("{}", err_msg)
         })?;
-    info!("ServiceSafepointManager: changefeed list: {:?}", changefeed_list; "keyspace" => keyspace_id);
+    info!("TiCDC changefeed list: {:?}", changefeed_list; "keyspace" => keyspace_id);
     debug_assert_eq!(changefeed_list.items.len(), changefeed_list.total);
     Ok(changefeed_list)
 }
