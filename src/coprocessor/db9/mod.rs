@@ -818,7 +818,7 @@ fn db9_array_elem_type(data_type: &Db9Type) -> Option<&Db9Type> {
     (data_type.get_kind() == Db9TypeKind::Db9TypeKindArray).then(|| data_type.get_elem_type())
 }
 
-fn db9_array_projection_type_supported(data_type: &Db9Type) -> bool {
+fn db9_array_projection_scalar_type_supported(data_type: &Db9Type) -> bool {
     db9_text_like_type_supported(data_type)
         || matches!(
             data_type.get_kind(),
@@ -831,12 +831,16 @@ fn db9_array_projection_type_supported(data_type: &Db9Type) -> bool {
                 | Db9TypeKind::Db9TypeKindDate
                 | Db9TypeKind::Db9TypeKindTimestamp
                 | Db9TypeKind::Db9TypeKindTimestamptz
-                | Db9TypeKind::Db9TypeKindUuid
-                | Db9TypeKind::Db9TypeKindJson
-                | Db9TypeKind::Db9TypeKindJsonb
-                | Db9TypeKind::Db9TypeKindNumeric
         )
-        || db9_array_elem_type(data_type).is_some_and(db9_array_projection_type_supported)
+}
+
+fn db9_array_projection_type_supported(data_type: &Db9Type) -> bool {
+    match data_type.get_kind() {
+        Db9TypeKind::Db9TypeKindArray => {
+            db9_array_projection_type_supported(data_type.get_elem_type())
+        }
+        _ => db9_array_projection_scalar_type_supported(data_type),
+    }
 }
 
 fn db9_array_type_supported(data_type: &Db9Type) -> bool {
@@ -856,23 +860,22 @@ fn db9_array_eq_type_supported(data_type: &Db9Type) -> bool {
 }
 
 fn db9_array_eq_element_type_supported(data_type: &Db9Type) -> bool {
-    db9_text_like_type_supported(data_type)
-        || matches!(
-            data_type.get_kind(),
-            Db9TypeKind::Db9TypeKindBoolean
-                | Db9TypeKind::Db9TypeKindInt32
-                | Db9TypeKind::Db9TypeKindInt64
-                | Db9TypeKind::Db9TypeKindFloat64
-                | Db9TypeKind::Db9TypeKindBytes
-                | Db9TypeKind::Db9TypeKindTime
-                | Db9TypeKind::Db9TypeKindDate
-                | Db9TypeKind::Db9TypeKindTimestamp
-                | Db9TypeKind::Db9TypeKindTimestamptz
-                | Db9TypeKind::Db9TypeKindUuid
-                | Db9TypeKind::Db9TypeKindJsonb
-                | Db9TypeKind::Db9TypeKindNumeric
-        )
-        || db9_array_elem_type(data_type).is_some_and(db9_array_eq_element_type_supported)
+    match data_type.get_kind() {
+        Db9TypeKind::Db9TypeKindArray => {
+            db9_array_eq_element_type_supported(data_type.get_elem_type())
+        }
+        _ => {
+            db9_text_like_type_supported(data_type)
+                || db9_primitive_numeric_type_supported(data_type)
+                || matches!(
+                    data_type.get_kind(),
+                    Db9TypeKind::Db9TypeKindBoolean
+                        | Db9TypeKind::Db9TypeKindBytes
+                        | Db9TypeKind::Db9TypeKindTimestamp
+                        | Db9TypeKind::Db9TypeKindTimestamptz
+                )
+        }
+    }
 }
 
 fn db9_type_compatible(left_type: &Db9Type, right_type: &Db9Type) -> bool {
@@ -1223,6 +1226,28 @@ fn db9_output_type_supported(data_type: &Db9Type) -> bool {
     )
 }
 
+fn db9_response_output_type_supported(data_type: &Db9Type) -> bool {
+    db9_text_like_type_supported(data_type)
+        || matches!(
+            data_type.get_kind(),
+            Db9TypeKind::Db9TypeKindBoolean
+                | Db9TypeKind::Db9TypeKindInt32
+                | Db9TypeKind::Db9TypeKindInt64
+                | Db9TypeKind::Db9TypeKindFloat64
+                | Db9TypeKind::Db9TypeKindNumeric
+                | Db9TypeKind::Db9TypeKindBytes
+                | Db9TypeKind::Db9TypeKindDate
+                | Db9TypeKind::Db9TypeKindTime
+                | Db9TypeKind::Db9TypeKindTimestamp
+                | Db9TypeKind::Db9TypeKindTimestamptz
+                | Db9TypeKind::Db9TypeKindInterval
+        )
+        || matches!(
+            data_type.get_kind(),
+            Db9TypeKind::Db9TypeKindArray if db9_array_type_supported(data_type)
+        )
+}
+
 fn validate_db9_output_type(data_type: &Db9Type) -> Result<()> {
     if !db9_output_type_supported(data_type) {
         return Err(Error::Other(format!(
@@ -1234,6 +1259,16 @@ fn validate_db9_output_type(data_type: &Db9Type) -> Result<()> {
         validate_db9_output_type(data_type.get_elem_type())?;
     }
     Ok(())
+}
+
+fn validate_db9_response_output_type(data_type: &Db9Type) -> Result<()> {
+    if db9_response_output_type_supported(data_type) {
+        return Ok(());
+    }
+    Err(Error::Other(format!(
+        "DB9 response output type {:?} is not supported by this paired codec surface",
+        data_type.get_kind()
+    )))
 }
 
 fn db9_array_value_matches_elem_type(values: &[StoredValue], elem_type: &Db9Type) -> bool {
@@ -1419,11 +1454,12 @@ fn validate_db9_request_expression_surface(request: &Db9DagRequest) -> Result<()
     }
     if request.get_projections().is_empty() {
         for column in request.get_table().get_columns() {
-            validate_db9_output_type(column.get_data_type())?;
+            validate_db9_response_output_type(column.get_data_type())?;
         }
     }
     for projection in request.get_projections() {
         validate_db9_expr_request_surface(projection.get_expr(), request.get_table())?;
+        validate_db9_response_output_type(projection.get_expr().get_return_type())?;
     }
     if request.has_aggregate() {
         return Err(Error::Other(
@@ -3210,6 +3246,47 @@ fn request_surface_rejects_unsupported_output_types_before_execution() {
         "unexpected error: {}",
         err
     );
+
+    for kind in [
+        Db9TypeKind::Db9TypeKindUuid,
+        Db9TypeKind::Db9TypeKindJson,
+        Db9TypeKind::Db9TypeKindJsonb,
+    ] {
+        let mut full_row = Db9DagRequest::default();
+        full_row.set_table(test_db9_table(&[kind]));
+        let err = validate_db9_request_expression_surface(&full_row).unwrap_err();
+        assert!(
+            err.to_string().contains("response output type"),
+            "unexpected error for {kind:?}: {}",
+            err
+        );
+    }
+
+    let unsupported_projection =
+        test_db9_projection_request(test_db9_column_expr(0, Db9TypeKind::Db9TypeKindUuid));
+    let err = validate_db9_request_expression_surface(&unsupported_projection).unwrap_err();
+    assert!(
+        err.to_string().contains("response output type"),
+        "unexpected error: {}",
+        err
+    );
+
+    for kind in [
+        Db9TypeKind::Db9TypeKindNumeric,
+        Db9TypeKind::Db9TypeKindUuid,
+        Db9TypeKind::Db9TypeKindJson,
+        Db9TypeKind::Db9TypeKindJsonb,
+    ] {
+        let err = validate_db9_request_expression_surface(&test_db9_projection_request(
+            test_db9_array_column_expr(0, kind),
+        ))
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("response output type"),
+            "unexpected error for {kind:?}: {}",
+            err
+        );
+    }
 }
 
 #[cfg(test)]
@@ -3342,7 +3419,7 @@ fn request_surface_rejects_malformed_supported_function_signatures() {
 
 #[cfg(test)]
 #[test]
-fn request_surface_rejects_json_array_equality_functions() {
+fn request_surface_rejects_local_only_array_carriers() {
     for function_name in ["array_position", "array_remove"] {
         let return_type = if function_name == "array_position" {
             test_db9_type(Db9TypeKind::Db9TypeKindInt32)
@@ -3379,18 +3456,50 @@ fn request_surface_rejects_json_array_equality_functions() {
                 test_db9_column_expr(1, Db9TypeKind::Db9TypeKindJsonb),
             ],
         ));
-        validate_db9_request_expression_surface(&request).unwrap();
+        let err = validate_db9_request_expression_surface(&request).unwrap_err();
+        assert!(
+            err.to_string().contains("signature is not supported"),
+            "unexpected error for {function_name}: {}",
+            err
+        );
     }
 
-    let array_append = test_db9_projection_request(test_db9_array_func_expr(
-        "array_append",
-        test_db9_array_type(Db9TypeKind::Db9TypeKindJson),
-        vec![
-            test_db9_array_column_expr(0, Db9TypeKind::Db9TypeKindJson),
-            test_db9_column_expr(1, Db9TypeKind::Db9TypeKindJson),
-        ],
-    ));
-    validate_db9_request_expression_surface(&array_append).unwrap();
+    for (function_name, return_type, args) in [
+        (
+            "array_append",
+            test_db9_array_type(Db9TypeKind::Db9TypeKindJson),
+            vec![
+                test_db9_array_column_expr(0, Db9TypeKind::Db9TypeKindJson),
+                test_db9_column_expr(1, Db9TypeKind::Db9TypeKindJson),
+            ],
+        ),
+        (
+            "array_prepend",
+            test_db9_array_type(Db9TypeKind::Db9TypeKindJson),
+            vec![
+                test_db9_column_expr(1, Db9TypeKind::Db9TypeKindJson),
+                test_db9_array_column_expr(0, Db9TypeKind::Db9TypeKindJson),
+            ],
+        ),
+        (
+            "array_cat",
+            test_db9_array_type(Db9TypeKind::Db9TypeKindJson),
+            vec![
+                test_db9_array_column_expr(0, Db9TypeKind::Db9TypeKindJson),
+                test_db9_array_column_expr(1, Db9TypeKind::Db9TypeKindJson),
+            ],
+        ),
+    ] {
+        let request =
+            test_db9_projection_request(test_db9_array_func_expr(function_name, return_type, args));
+        let err = validate_db9_request_expression_surface(&request).unwrap_err();
+        assert!(
+            err.to_string().contains("signature is not supported")
+                || err.to_string().contains("response output type"),
+            "unexpected error for {function_name}: {}",
+            err
+        );
+    }
 
     let array_to_string = test_db9_projection_request(test_db9_func_expr(
         "array_to_string",
@@ -3407,6 +3516,27 @@ fn request_surface_rejects_json_array_equality_functions() {
         "unexpected error: {}",
         err
     );
+
+    for kind in [
+        Db9TypeKind::Db9TypeKindNumeric,
+        Db9TypeKind::Db9TypeKindDate,
+        Db9TypeKind::Db9TypeKindTime,
+        Db9TypeKind::Db9TypeKindUuid,
+        Db9TypeKind::Db9TypeKindJsonb,
+    ] {
+        let equality = test_db9_projection_request(test_db9_binary_expr(
+            Db9BinaryOp::Db9BinaryOpEq,
+            Db9TypeKind::Db9TypeKindBoolean,
+            test_db9_array_column_expr(0, kind),
+            test_db9_array_column_expr(1, kind),
+        ));
+        let err = validate_db9_request_expression_surface(&equality).unwrap_err();
+        assert!(
+            err.to_string().contains("does not support"),
+            "unexpected error for {kind:?}: {}",
+            err
+        );
+    }
 }
 
 #[cfg(test)]
