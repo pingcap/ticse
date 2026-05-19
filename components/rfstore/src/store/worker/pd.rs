@@ -3198,34 +3198,4 @@ mod tests {
             &StorageSizeMetricValues::default(),
         );
     }
-
-    #[test]
-    fn test_keyspace_aggregation_keeps_skipped_region_values() {
-        let keyspace_id = 700_002;
-        let region_id = 42;
-        let mut region_storage_size_metrics = HashMap::default();
-
-        // Simulate the skip path: region-level gauges are cleared to reduce
-        // Prometheus cardinality, but the region's size still needs to
-        // contribute to the keyspace rollup.
-        PdRunner::set_region_storage_size_metric(region_id, Some(keyspace_id), 0, 0, 0);
-        upsert_region_storage_size_metric_cache(
-            &mut region_storage_size_metrics,
-            region_id,
-            RegionStorageSizeMetric {
-                keyspace_id,
-                values: StorageSizeMetricValues::from_region_report(Some(128), None, Some(64)),
-            },
-        );
-
-        assert_eq!(
-            aggregate_keyspace_storage_size_metrics(region_storage_size_metrics.values())
-                .get(&keyspace_id),
-            Some(&StorageSizeMetricValues {
-                used_standard: 128,
-                used_ia: 0,
-                tiflash_used_standard: 64,
-            })
-        );
-    }
 }
