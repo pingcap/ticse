@@ -62,7 +62,7 @@ use raftstore::{RegionInfoAccessor, coprocessor::CoprocessorHost};
 use resource_control::{
     CpuThrottleManager, CpuType, PressureSignals, ReadLimiter, ReadSubscriber, ResourceController,
     ResourceType, TransferLeaderLimiter, TransferLeaderSubscriber, WriteAdmissionConfig,
-    WritePressureSource,
+    WriteAdmissionController, WritePressureSource,
 };
 use rfengine::{RfEngine, STORE_IDENT_KEY};
 #[cfg(feature = "testexport")]
@@ -1141,6 +1141,7 @@ impl TikvServer {
             Arc::clone(&self.quota_limiter),
             self.pd_client.feature_gate().clone(),
             Some(self.region_info_accessor.clone()),
+            self.resource_controller.write_admission_controller(),
         )
         .unwrap_or_else(|e| fatal!("failed to create raft storage: {}", e));
 
@@ -2003,8 +2004,12 @@ impl TikvServer {
         // Keep the runtime registered even if pressure monitoring is disabled at
         // startup, so online config can enable it without a restart. The hub
         // gates pressure-source sampling and metric export on the monitor flag.
-        resource_controller
-            .set_write_pressure_runtime(Arc::new(StorageWritePressureSource::new(kv_engine)));
+        let write_admission_controller =
+            WriteAdmissionController::new(write_admission_config.clone());
+        resource_controller.set_write_admission_runtime(
+            write_admission_controller,
+            Arc::new(StorageWritePressureSource::new(kv_engine)),
+        );
         info!(
             "[write admission] pressure monitor runtime initialized";
             "enabled" => write_admission_config.enabled,

@@ -49,8 +49,10 @@ pub use subscriber::{ReadSubscriber, ResourceSubscriber, TransferLeaderSubscribe
 use usage::{GlobalInstantUsages, ResourceUsage, Usages};
 pub use util::{AtomicDuration, AtomicTime, TimeUnit};
 pub use write_admission::{
+    AdmissionError, AdmissionReceiver, AdmissionRejectReason, AdmitResult, DispatchResult,
     HottestResource, PressureMonitor, PressureSignalAvailability, PressureSignals,
-    PressureSnapshot, WriteAdmissionConfig, WritePressureSource,
+    PressureSnapshot, TimeoutReason, WriteAdmissionConfig, WriteAdmissionController,
+    WriteAdmissionPermit, WritePressureSource,
 };
 
 const MAX_BATCH_SIZE: usize = 1024 * 1024;

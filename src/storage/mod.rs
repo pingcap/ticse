@@ -92,6 +92,7 @@ use raftstore::{
     store::{ReadStats, TxnExt, WriteStats, util::build_key_range},
 };
 use rand::prelude::*;
+use resource_control::WriteAdmissionController;
 use resource_metering::{
     FutureExt, ResourceTagFactory, record_logical_read_bytes, record_network_in_bytes,
     record_network_out_bytes,
@@ -273,6 +274,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
         quota_limiter: Arc<QuotaLimiter>,
         feature_gate: FeatureGate,
         region_info_accessor: Option<RegionInfoAccessor>,
+        write_admission_controller: Option<WriteAdmissionController>,
     ) -> Result<Self> {
         assert_eq!(config.api_version(), F::TAG, "Api version not match");
 
@@ -289,6 +291,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
             feature_gate,
             scheduler_pool,
             region_info_accessor,
+            write_admission_controller,
         );
 
         info!("Storage started.");
@@ -2025,6 +2028,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> TestStorageBuilder<E, L, F> {
             Arc::new(QuotaLimiter::default()),
             latest_feature_gate(),
             None,
+            None,
         )
     }
 
@@ -2056,6 +2060,7 @@ impl<E: Engine, L: LockManager, F: KvFormat> TestStorageBuilder<E, L, F> {
             ResourceTagFactory::new_for_test(),
             Arc::new(QuotaLimiter::default()),
             latest_feature_gate(),
+            None,
             None,
         )
     }
