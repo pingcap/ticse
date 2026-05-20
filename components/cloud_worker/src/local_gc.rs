@@ -34,9 +34,9 @@ pub struct LocalGcRunner {
 
 impl LocalGcRunner {
     pub fn new(config: LocalGcConfig, ia_mgr: IaManager, meta_paths: Arc<Vec<PathBuf>>) -> Self {
-        // Cloud worker has no rfstore state to classify live/protected files,
-        // so all local IA files are GCed through the not-live path. Reuse its
-        // existing `meta-lifetime` value as the timeout passed to that path.
+        // Cloud worker has no rfstore local-file timeout. It classifies local
+        // IA files as live, so meta files use `meta-lifetime`; the not-live
+        // timeout argument is unused on this path.
         let local_file_gc_timeout = config.ia.meta_lifetime;
         let ia_runner = IaGcRunner::new(
             config.ia.clone(),
@@ -51,7 +51,7 @@ impl LocalGcRunner {
         info!("worker gc runner start"; "config" => ?self.config);
 
         while running.get() {
-            self.ia_runner.run(|_| IaFileGcState::NotLive);
+            self.ia_runner.run(|_| IaFileGcState::Live);
 
             std::thread::sleep(self.config.interval.0);
         }
@@ -65,7 +65,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn meta_lifetime_controls_worker_meta_lifetime() {
+    fn meta_lifetime_controls_worker_live_meta_lifetime() {
         let config: LocalGcConfig = toml::from_str(
             r#"
 interval = "1h"
