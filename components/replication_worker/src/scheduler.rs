@@ -8,9 +8,12 @@ use hyper::{Body, Method, Request, Response, Result, StatusCode, Uri};
 use merged_engine::ForceStop;
 use security::HttpClient;
 use serde::{Deserialize, Serialize};
-use tikv_util::{box_err, error, future::paired_future_callback, info};
+use tikv_util::{box_err, error, future::paired_future_callback, info, warn};
 
-use crate::{CdcMsg, Error, UnsafeRecoverClearTarget};
+use crate::{
+    CdcMsg, Error, UnsafeRecoverClearTarget,
+    ticdc_util::{format_changefeed_summary, list_changefeeds_from_ticdc},
+};
 
 #[derive(Clone)]
 pub struct ReplicationScheduler {
@@ -19,6 +22,7 @@ pub struct ReplicationScheduler {
     add_keyspace_inflight: Arc<dashmap::DashSet<u32>>,
     http_client: Arc<HttpClient>,
     scheme: String,
+    sync_ticdc_timeout: Duration,
     #[allow(dead_code)]
     force_stop: ForceStop,
 }
@@ -28,6 +32,7 @@ impl ReplicationScheduler {
         sender: tikv_util::mpsc::Sender<CdcMsg>,
         cdc_addrs: Arc<dashmap::DashMap<u32, String>>,
         http_client: Arc<HttpClient>,
+        sync_ticdc_timeout: Duration,
         force_stop: ForceStop,
     ) -> Self {
         let scheme = if matches!(http_client.as_ref(), HttpClient::Http(_)) {
@@ -41,6 +46,7 @@ impl ReplicationScheduler {
             add_keyspace_inflight: Arc::new(dashmap::DashSet::new()),
             http_client,
             scheme,
+            sync_ticdc_timeout,
             force_stop,
         }
     }
@@ -390,12 +396,52 @@ impl ReplicationScheduler {
 
     async fn handle_remove_keyspace(&self, keyspace_id: u32, force: bool) -> Response<Body> {
         info!("handle remove keyspace"; "keyspace" => keyspace_id, "force" => force);
+
+        if let Some(cdc_addr) = self.get_cdc_addr(keyspace_id) {
+            match list_changefeeds_from_ticdc(
+                keyspace_id,
+                &cdc_addr,
+                self.http_client.as_ref(),
+                self.sync_ticdc_timeout,
+                "remove_keyspace_changefeed_check",
+            )
+            .await
+            {
+                Ok(changefeeds) if !changefeeds.items.is_empty() => {
+                    let summary = format_changefeed_summary(&changefeeds.items);
+                    warn!("remove_keyspace: TiCDC changefeeds not empty";
+                        "keyspace" => keyspace_id,
+                        "changefeeds" => summary.as_str(),
+                        "force" => force);
+                    if !force {
+                        return Self::error_response(
+                            StatusCode::BAD_REQUEST,
+                            &format!("changefeeds not empty in TiCDC: {summary}"),
+                            "CDC:ErrRemoveKeyspace",
+                        );
+                    }
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    warn!("remove_keyspace: TiCDC changefeed check failed: {:?}", err;
+                        "keyspace" => keyspace_id,
+                        "force" => force);
+                    if !force {
+                        return Self::error_response(
+                            StatusCode::BAD_REQUEST,
+                            &format!("failed to query TiCDC changefeeds: {err}"),
+                            "CDC:ErrRemoveKeyspace",
+                        );
+                    }
+                }
+            }
+        }
+
+        // This TiCDC precheck is intentionally best-effort. A concurrent
+        // create-changefeed request can still win after the list call and before
+        // local teardown; that remove/add race is acceptable for now.
         let (cb, fut) = paired_future_callback();
-        self.schedule(CdcMsg::RemoveKeyspace {
-            keyspace_id,
-            force,
-            cb,
-        });
+        self.schedule(CdcMsg::RemoveKeyspace { keyspace_id, cb });
         let res = fut.await.unwrap();
         if let Err(err) = res {
             return Self::error_response(
@@ -657,33 +703,49 @@ mod tests {
         url::form_urlencoded::parse(query.as_bytes()).collect()
     }
 
-    fn test_cdc_addr() -> String {
+    fn test_cdc_addr(changefeeds_status: StatusCode, changefeeds_body: &'static str) -> String {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
-        let make_svc = hyper::service::make_service_fn(|_| async {
-            Ok::<_, hyper::Error>(hyper::service::service_fn(|req| async move {
+        let make_svc = hyper::service::make_service_fn(move |_| async move {
+            Ok::<_, hyper::Error>(hyper::service::service_fn(move |req| async move {
                 let path = req.uri().path();
                 let query_pairs = parse_query(req.uri());
-                let status = if let Some(suffix) = path.strip_prefix("/api/v2/changefeeds/") {
-                    if suffix.is_empty() {
+                if let Some(suffix) = path.strip_prefix("/api/v2/changefeeds/") {
+                    let status = if suffix.is_empty() {
                         StatusCode::BAD_REQUEST
                     } else {
                         StatusCode::OK
-                    }
-                } else if path == "/api/v2/changefeeds" {
+                    };
+                    return Ok::<_, hyper::Error>(
+                        Response::builder()
+                            .status(status)
+                            .body(Body::empty())
+                            .unwrap(),
+                    );
+                }
+
+                if path == "/api/v2/changefeeds" {
                     if let Some(state) = query_pairs.get("state")
                         && !VALID_CHANGEFEED_STATES.contains(&state.as_ref())
                     {
-                        StatusCode::BAD_REQUEST
-                    } else {
-                        StatusCode::OK
+                        return Ok::<_, hyper::Error>(
+                            Response::builder()
+                                .status(StatusCode::BAD_REQUEST)
+                                .body(Body::empty())
+                                .unwrap(),
+                        );
                     }
-                } else {
-                    StatusCode::NOT_FOUND
-                };
+                    return Ok::<_, hyper::Error>(
+                        Response::builder()
+                            .status(changefeeds_status)
+                            .body(Body::from(changefeeds_body))
+                            .unwrap(),
+                    );
+                }
+
                 Ok::<_, hyper::Error>(
                     Response::builder()
-                        .status(status)
+                        .status(StatusCode::NOT_FOUND)
                         .body(Body::empty())
                         .unwrap(),
                 )
@@ -697,7 +759,10 @@ mod tests {
     }
 
     impl ReplicationScheduler {
-        fn new_test() -> Self {
+        fn new_test_with_changefeeds(
+            changefeeds_status: StatusCode,
+            changefeeds_body: &'static str,
+        ) -> Self {
             let (sender, receiver) = tikv_util::mpsc::unbounded();
             std::thread::spawn(move || {
                 while let Ok(msg) = receiver.recv() {
@@ -735,13 +800,18 @@ mod tests {
                 }
             });
             let cdc_addrs = Arc::new(dashmap::DashMap::new());
-            cdc_addrs.insert(1, test_cdc_addr());
+            cdc_addrs.insert(1, test_cdc_addr(changefeeds_status, changefeeds_body));
             ReplicationScheduler::new(
                 sender,
                 cdc_addrs,
                 Arc::new(HttpClient::Http(hyper::Client::new())),
+                Duration::from_secs(1),
                 ForceStop::default(),
             )
+        }
+
+        fn new_test() -> Self {
+            Self::new_test_with_changefeeds(StatusCode::OK, r#"{"total":0,"items":[]}"#)
         }
     }
 
@@ -795,6 +865,96 @@ mod tests {
         let req = request::Builder::new()
             .method(Method::DELETE)
             .uri("/cdc/api/v2/changefeeds/test1?keyspace_id=1")
+            .body(Body::empty())
+            .unwrap();
+
+        let resp = worker.handle_http_request(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn test_remove_keyspace_rejects_non_empty_changefeeds_without_force() {
+        let worker = ReplicationScheduler::new_test_with_changefeeds(
+            StatusCode::OK,
+            r#"{"total":1,"items":[{"id":"cf-1","state":"normal","checkpoint_tso":100,"checkpoint_time":"","error":null}]}"#,
+        );
+        let req = request::Builder::new()
+            .method(Method::DELETE)
+            .uri("/cdc/keyspace?keyspace_id=1")
+            .body(Body::empty())
+            .unwrap();
+
+        let resp = worker.handle_http_request(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let body = read_json(resp).await;
+        assert_eq!(body["error_code"], "CDC:ErrRemoveKeyspace");
+        assert_eq!(
+            body["error_msg"],
+            "changefeeds not empty in TiCDC: cf-1(normal)"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_remove_keyspace_force_bypasses_non_empty_changefeeds() {
+        let worker = ReplicationScheduler::new_test_with_changefeeds(
+            StatusCode::OK,
+            r#"{"total":1,"items":[{"id":"cf-1","state":"normal","checkpoint_tso":100,"checkpoint_time":"","error":null}]}"#,
+        );
+        let req = request::Builder::new()
+            .method(Method::DELETE)
+            .uri("/cdc/keyspace?keyspace_id=1&force=true")
+            .body(Body::empty())
+            .unwrap();
+
+        let resp = worker.handle_http_request(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn test_remove_keyspace_rejects_ticdc_query_failure_without_force() {
+        let worker = ReplicationScheduler::new_test_with_changefeeds(
+            StatusCode::SERVICE_UNAVAILABLE,
+            r#"{"error_code":"CDC:ErrServerIsNotReady","error_msg":"not ready"}"#,
+        );
+        let req = request::Builder::new()
+            .method(Method::DELETE)
+            .uri("/cdc/keyspace?keyspace_id=1")
+            .body(Body::empty())
+            .unwrap();
+
+        let resp = worker.handle_http_request(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let body = read_json(resp).await;
+        assert_eq!(body["error_code"], "CDC:ErrRemoveKeyspace");
+        assert_eq!(
+            body["error_msg"],
+            "failed to query TiCDC changefeeds: Server is not ready: not ready"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_remove_keyspace_force_bypasses_ticdc_query_failure() {
+        let worker = ReplicationScheduler::new_test_with_changefeeds(
+            StatusCode::SERVICE_UNAVAILABLE,
+            r#"{"error_code":"CDC:ErrServerIsNotReady","error_msg":"not ready"}"#,
+        );
+        let req = request::Builder::new()
+            .method(Method::DELETE)
+            .uri("/cdc/keyspace?keyspace_id=1&force=true")
+            .body(Body::empty())
+            .unwrap();
+
+        let resp = worker.handle_http_request(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn test_remove_keyspace_without_cdc_addr_skips_precheck() {
+        let worker = ReplicationScheduler::new_test();
+        worker.cdc_addrs.remove(&1);
+        let req = request::Builder::new()
+            .method(Method::DELETE)
+            .uri("/cdc/keyspace?keyspace_id=1")
             .body(Body::empty())
             .unwrap();
 
@@ -896,6 +1056,7 @@ mod tests {
             sender,
             Arc::new(dashmap::DashMap::new()),
             Arc::new(HttpClient::Http(hyper::Client::new())),
+            Duration::from_secs(1),
             ForceStop::default(),
         );
 
@@ -1008,6 +1169,7 @@ mod tests {
             sender,
             Arc::new(dashmap::DashMap::new()),
             Arc::new(HttpClient::Http(hyper::Client::new())),
+            Duration::from_secs(1),
             ForceStop::default(),
         );
         let req = request::Builder::new()

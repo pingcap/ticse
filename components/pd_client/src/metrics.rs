@@ -68,6 +68,12 @@ lazy_static! {
         &["type", "region_id", "keyspace_id", "storage_class"]
     )
     .unwrap();
+    pub static ref KEYSPACE_SIZE_GAUGE_VEC: IntGaugeVec = register_int_gauge_vec!(
+        "tikv_keyspace_size_bytes",
+        "Keyspace-level size of storage.",
+        &["type", "keyspace_id", "storage_class"]
+    )
+    .unwrap();
     pub static ref REGION_READ_KEYS_HISTOGRAM: Histogram = register_histogram!(
         "tikv_region_read_keys",
         "Histogram of keys written for regions",
