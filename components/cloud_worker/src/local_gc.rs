@@ -34,7 +34,15 @@ pub struct LocalGcRunner {
 
 impl LocalGcRunner {
     pub fn new(config: LocalGcConfig, ia_mgr: IaManager, meta_paths: Arc<Vec<PathBuf>>) -> Self {
-        let ia_runner = IaGcRunner::new(config.ia.clone(), ia_mgr.clone(), meta_paths);
+        // Cloud worker treats every IA file as not-live, so keep using the
+        // existing `meta-lifetime` config as its local cleanup timeout.
+        let local_file_gc_timeout = config.ia.meta_lifetime;
+        let ia_runner = IaGcRunner::new(
+            config.ia.clone(),
+            local_file_gc_timeout,
+            ia_mgr.clone(),
+            meta_paths,
+        );
         Self { config, ia_runner }
     }
 
@@ -56,7 +64,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn meta_lifetime_controls_worker_not_live_meta_lifetime() {
+    fn meta_lifetime_controls_worker_meta_lifetime() {
         let config: LocalGcConfig = toml::from_str(
             r#"
 interval = "1h"

@@ -1086,6 +1086,10 @@ Why:
   `kvengine.ia.local-write-max-throughput`. Each cap is per TiKV process,
   defaults to `500MiB/s`, and can be set to `0` for unlimited throughput.
 - Stores a local "meta file" for quick access to table metadata.
+- Local IA GC classifies file ids as live, not-live, or protected. Not-live
+  table meta files observe the local file GC timeout passed by the caller.
+  Live table meta files can also be removed after `meta-lifetime` because
+  `prepare_table_meta` can recreate missing local meta from DFS.
 
 Why:
 

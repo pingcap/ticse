@@ -416,6 +416,9 @@ fn test_local_gc() {
         fn not_live(_: u64) -> IaFileGcState {
             IaFileGcState::NotLive
         }
+        fn protected(_: u64) -> IaFileGcState {
+            IaFileGcState::Protected
+        }
         fn file_1_live(file_id: u64) -> IaFileGcState {
             if file_id == 1 {
                 IaFileGcState::Live
@@ -423,6 +426,14 @@ fn test_local_gc() {
                 IaFileGcState::NotLive
             }
         }
+        fn file_1_live_2_protected(file_id: u64) -> IaFileGcState {
+            match file_id {
+                1 => IaFileGcState::Live,
+                2 => IaFileGcState::Protected,
+                _ => IaFileGcState::NotLive,
+            }
+        }
+        let default_local_file_gc_timeout = ReadableDuration::minutes(30);
 
         let mut files = Vec::with_capacity(file_count);
         for i in 1..=file_count {
@@ -463,6 +474,7 @@ fn test_local_gc() {
         assert_eq!(ia1.multi_read_async(5, 10).await.unwrap(), data1_5_10);
 
         let meta_path_2 = get_local_dir(&meta_paths, 2);
+        let meta_file_path_2 = table_meta_file_local_path(2, file_type, meta_path_2);
         let ia2 = IaFile::open_in_path(2, &fm, meta_path_2, mgr.clone()).unwrap();
         let data2_100_64 = ia2.multi_read_async(100, 64).await.unwrap();
         assert_eq!(ia2.multi_read_async(100, 64).await.unwrap(), data2_100_64);
@@ -473,36 +485,72 @@ fn test_local_gc() {
         // No meta is GCed.
         {
             let config = IaGcConfig::default();
-            let mut gc_runner = IaGcRunner::new(config, mgr.clone(), Arc::new(meta_paths.clone()));
+            let mut gc_runner = IaGcRunner::new(
+                config,
+                default_local_file_gc_timeout,
+                mgr.clone(),
+                Arc::new(meta_paths.clone()),
+            );
             assert_eq!(gc_runner.meta_file_gc(not_live).unwrap(), 0);
         }
 
-        // Not-live metas are GCed using the not-live lifetime, while live metas
-        // stay protected.
+        // Protected metas are skipped even when both live and not-live
+        // lifetimes would otherwise remove them immediately.
         {
             let config = IaGcConfig {
                 meta_lifetime: ReadableDuration::ZERO,
                 ..Default::default()
             };
-            let mut gc_runner = IaGcRunner::new(config, mgr.clone(), Arc::new(meta_paths.clone()));
-            assert_eq!(gc_runner.meta_file_gc(file_1_live).unwrap(), file_count - 1);
+            let mut gc_runner = IaGcRunner::new(
+                config,
+                ReadableDuration::ZERO,
+                mgr.clone(),
+                Arc::new(meta_paths.clone()),
+            );
+            assert_eq!(gc_runner.meta_file_gc(protected).unwrap(), 0);
             assert!(meta_file_path_1.exists());
+            assert!(meta_file_path_2.exists());
         }
 
-        // Live metas stay protected even if not-live metas are immediately
-        // eligible for GC.
+        // Not-live metas are GCed using the local file GC timeout, while live
+        // metas follow their own longer meta lifetime.
+        {
+            let config = IaGcConfig::default();
+            let mut gc_runner = IaGcRunner::new(
+                config,
+                ReadableDuration::ZERO,
+                mgr.clone(),
+                Arc::new(meta_paths.clone()),
+            );
+            assert_eq!(
+                gc_runner.meta_file_gc(file_1_live_2_protected).unwrap(),
+                file_count - 2
+            );
+            assert!(meta_file_path_1.exists());
+            assert!(meta_file_path_2.exists());
+        }
+
+        // Live metas are GCed by the live meta lifetime. Opened IA files are
+        // not affected because they already loaded the table metadata.
         {
             let config = IaGcConfig {
                 meta_lifetime: ReadableDuration::ZERO,
                 ..Default::default()
             };
-            let mut gc_runner = IaGcRunner::new(config, mgr.clone(), Arc::new(meta_paths.clone()));
-            assert_eq!(gc_runner.meta_file_gc(file_1_live).unwrap(), 0);
-            assert!(meta_file_path_1.exists());
+            let mut gc_runner = IaGcRunner::new(
+                config,
+                ReadableDuration::ZERO,
+                mgr.clone(),
+                Arc::new(meta_paths.clone()),
+            );
+            assert_eq!(gc_runner.meta_file_gc(file_1_live).unwrap(), 2);
+            assert!(!meta_file_path_1.exists());
+            assert!(!meta_file_path_2.exists());
 
             // Opened IA files are not affected.
             assert_eq!(ia1.multi_read_async(5, 10).await.unwrap(), data1_5_10);
             assert_eq!(ia2.multi_read_async(100, 64).await.unwrap(), data2_100_64);
+            mgr.flush_tasks(Duration::from_secs(5)).await.unwrap();
         }
 
         // No segment is GCed.
@@ -511,7 +559,12 @@ fn test_local_gc() {
                 segment_interval: ReadableDuration::ZERO,
                 ..Default::default()
             };
-            let mut gc_runner = IaGcRunner::new(config, mgr.clone(), Arc::new(meta_paths.clone()));
+            let mut gc_runner = IaGcRunner::new(
+                config,
+                default_local_file_gc_timeout,
+                mgr.clone(),
+                Arc::new(meta_paths.clone()),
+            );
             assert_eq!(gc_runner.segment_gc(not_live).unwrap(), 0);
 
             assert_eq!(ia1.multi_read_async(5, 10).await.unwrap(), data1_5_10);
@@ -544,8 +597,14 @@ fn test_local_gc() {
             segment_interval: ReadableDuration::ZERO,
             ..Default::default()
         };
-        let mut gc_runner = IaGcRunner::new(config, mgr.clone(), Arc::new(meta_paths.clone()));
+        let mut gc_runner = IaGcRunner::new(
+            config,
+            default_local_file_gc_timeout,
+            mgr.clone(),
+            Arc::new(meta_paths.clone()),
+        );
         gc_runner.set_segment_path(segment_paths.clone()); // Change to original path which has segments.
+
         assert!(gc_runner.segment_gc(file_1_live).unwrap() > 0); // The number of segments is not determined.
 
         for segment_path in &segment_paths {
@@ -564,7 +623,12 @@ fn test_local_gc() {
 
         {
             let config = IaGcConfig::default();
-            let mut gc_runner = IaGcRunner::new(config, mgr.clone(), Arc::new(meta_paths.clone()));
+            let mut gc_runner = IaGcRunner::new(
+                config,
+                default_local_file_gc_timeout,
+                mgr.clone(),
+                Arc::new(meta_paths.clone()),
+            );
             gc_runner.set_segment_path(segment_paths.clone());
             assert_eq!(gc_runner.segment_gc(file_1_live).unwrap(), 0);
             assert_eq!(gc_runner.meta_file_gc(file_1_live).unwrap(), 0);
@@ -576,7 +640,12 @@ fn test_local_gc() {
                 tmp_lifetime: ReadableDuration::ZERO,
                 ..Default::default()
             };
-            let mut gc_runner = IaGcRunner::new(config, mgr.clone(), Arc::new(meta_paths.clone()));
+            let mut gc_runner = IaGcRunner::new(
+                config,
+                default_local_file_gc_timeout,
+                mgr.clone(),
+                Arc::new(meta_paths.clone()),
+            );
             gc_runner.set_segment_path(segment_paths.clone());
             assert_eq!(gc_runner.segment_gc(file_1_live).unwrap(), 1);
             assert!(!segment_tmp_path.exists());
