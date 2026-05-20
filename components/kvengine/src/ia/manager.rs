@@ -17,16 +17,19 @@ use bytes::{Buf, BufMut, Bytes};
 use dashmap::DashMap;
 use tikv_util::{
     codec::number::{I64_SIZE, U8_SIZE},
+    config::ReadableSize,
     deadline::Deadline,
     time::Instant,
     worker_pool::{WorkerPool, WorkerPoolHandle},
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tracker::with_tls_tracker;
 
 use crate::{
     dfs,
     dfs::{Dfs, FileType},
     ia::{
+        flow_control::IaIoRateLimiter,
         queue::S3FifoHandle,
         types::{
             FileSegmentData, FileSegmentIdent, FileSegmentPosition, GuardMap, LocalSegmentMap,
@@ -36,8 +39,9 @@ use crate::{
     },
     metrics::{
         ENGINE_IA_MAIN_QUEUE_CAPACITY, ENGINE_IA_MANAGER_SEGMENTS_MEMORY_CAPACITY,
-        ENGINE_IA_MANAGER_SEGMENTS_MEMORY_WAIT_DURATION, ENGINE_IA_READ_SEGMENT_CACHE_MISS,
-        ENGINE_IA_READ_SEGMENT_DURATION_HISTOGRAM, ENGINE_IA_SMALL_QUEUE_CAPACITY,
+        ENGINE_IA_MANAGER_SEGMENTS_MEMORY_WAIT_DURATION, ENGINE_IA_REMOTE_READ_SEGMENT_CACHE_HIT,
+        ENGINE_IA_REMOTE_READ_SEGMENT_CACHE_MISS, ENGINE_IA_REMOTE_READ_SEGMENT_DURATION_HISTOGRAM,
+        ENGINE_IA_SMALL_QUEUE_CAPACITY,
     },
     table::{Error, Result, file::FdCache},
     try_some,
@@ -102,6 +106,76 @@ impl<'a> ReadAt<'a> {
     }
 }
 
+#[must_use]
+struct ReadSegmentStatsCollector {
+    ident: FileSegmentIdent,
+    start_time: Instant,
+    cache_hit: Option<bool>,
+}
+
+impl ReadSegmentStatsCollector {
+    fn new(ident: FileSegmentIdent) -> Self {
+        Self {
+            ident,
+            start_time: Instant::now_coarse(),
+            cache_hit: None,
+        }
+    }
+
+    fn hit(mut self) {
+        self.cache_hit = Some(true);
+    }
+
+    fn miss(mut self) {
+        self.cache_hit = Some(false);
+    }
+}
+
+impl Drop for ReadSegmentStatsCollector {
+    fn drop(&mut self) {
+        let Some(cache_hit) = self.cache_hit else {
+            return;
+        };
+
+        let elapsed = self.start_time.saturating_elapsed();
+        if cache_hit {
+            ENGINE_IA_REMOTE_READ_SEGMENT_CACHE_HIT.inc();
+        } else {
+            ENGINE_IA_REMOTE_READ_SEGMENT_DURATION_HISTOGRAM.observe(elapsed.as_secs_f64());
+            ENGINE_IA_REMOTE_READ_SEGMENT_CACHE_MISS.inc();
+        }
+        debug!(
+            "read segment finished";
+            "ident" => %self.ident,
+            "elapsed" => ?elapsed,
+            "cache_hit" => cache_hit
+        );
+        let remote_read_segment_nanos = elapsed.as_nanos().min(u64::MAX as u128) as u64;
+        with_tls_tracker(|tracker| {
+            if cache_hit {
+                // Count request-visible cache accesses even when the segment was
+                // populated by an earlier prefetch in the same request. The
+                // remote-read counters below track only actual remote fetches.
+                tracker.metrics.ia_cache_hit_count =
+                    tracker.metrics.ia_cache_hit_count.saturating_add(1);
+            } else {
+                tracker.metrics.ia_remote_read_segment_count = tracker
+                    .metrics
+                    .ia_remote_read_segment_count
+                    .saturating_add(1);
+                tracker.metrics.ia_remote_read_segment_bytes = tracker
+                    .metrics
+                    .ia_remote_read_segment_bytes
+                    .saturating_add(self.ident.size());
+                tracker.metrics.ia_remote_read_segment_nanos = tracker
+                    .metrics
+                    .ia_remote_read_segment_nanos
+                    .saturating_add(remote_read_segment_nanos);
+            }
+        });
+    }
+}
+
 /// Note that the capacity is not strictly limited for performance. So some
 /// additional buffer (maybe 10%) should be reserved.
 #[derive(Default, Clone, Debug)]
@@ -143,6 +217,9 @@ pub struct IaManagerOptions {
     pub disable_sync_read: bool,
     pub sync_read_concurrency: usize,
     pub sync_read_timeout: Duration,
+
+    pub remote_read_max_throughput: ReadableSize,
+    pub local_write_max_throughput: ReadableSize,
 }
 
 impl IaManagerOptions {
@@ -195,7 +272,15 @@ impl IaManager {
         );
 
         info!("create IA manager"; "opts" => ?opts);
-        let main_store = new_local_store(opts.main_queue.paths.clone(), opts.fd_cache_capacity);
+        let io_limiter = IaIoRateLimiter::new(
+            opts.remote_read_max_throughput,
+            opts.local_write_max_throughput,
+        );
+        let main_store = new_local_store(
+            opts.main_queue.paths.clone(),
+            opts.fd_cache_capacity,
+            io_limiter.clone(),
+        );
         let segments = Arc::new(LocalSegmentMap::default());
         let segment_data_ctx = SegmentDataContext {
             segments: segments.clone(),
@@ -236,6 +321,7 @@ impl IaManager {
             dfs_keyspace_concurrency: Default::default(),
             local_segment_memory_limiter,
             local_segment_memory_cap,
+            io_limiter,
             last_persist_manifest_time: AtomicI64::new(Instant::now_coarse().second()),
             sync_read_counter: Arc::new(()),
         });
@@ -266,6 +352,7 @@ pub struct IaManagerCore {
     dfs_keyspace_concurrency: Arc<DashMap<u32 /* keyspace_id */, Arc<Semaphore>>>,
     local_segment_memory_limiter: Arc<Semaphore>,
     local_segment_memory_cap: i64,
+    io_limiter: IaIoRateLimiter,
 
     last_persist_manifest_time: AtomicI64,
 
@@ -357,18 +444,10 @@ impl IaManagerCore {
             )));
         }
 
-        let start_time = Instant::now_coarse();
+        let collect_ia_remote_read_stats = ReadSegmentStatsCollector::new(ident);
         debug!("read segment"; "ident" => %ident, "start_off" => start_off, "end_off" => end_off);
-        let on_finish = |cache_hit: bool| {
-            let elapsed = start_time.saturating_elapsed();
-            ENGINE_IA_READ_SEGMENT_DURATION_HISTOGRAM.observe(elapsed.as_secs_f64());
-            if !cache_hit {
-                ENGINE_IA_READ_SEGMENT_CACHE_MISS.inc();
-            }
-            debug!("read segment finished"; "ident" => %ident, "elapsed" => ?elapsed, "cache_hit" => cache_hit);
-        };
         if let Some(()) = self.read_segment_from_cache(ident, read_at)? {
-            on_finish(true);
+            collect_ia_remote_read_stats.hit();
             return Ok(());
         }
 
@@ -377,7 +456,7 @@ impl IaManagerCore {
 
             // Check cache again. Another thread may have filled the cache.
             if let Some(()) = self.read_segment_from_cache(ident, read_at)? {
-                on_finish(true);
+                collect_ia_remote_read_stats.hit();
                 // Not necessary to remove ident from `loading_segments`, as there must be
                 // another concurrent request read the segment from remote.
                 return Ok(());
@@ -399,7 +478,7 @@ impl IaManagerCore {
         self.fifo.read(ident, false)?;
 
         read_at.read_from_segment_bytes(ident, &data);
-        on_finish(false);
+        collect_ia_remote_read_stats.miss();
         Ok(())
     }
 
@@ -415,6 +494,15 @@ impl IaManagerCore {
         if deadline.is_some_and(|d| d.check().is_err()) {
             return Err(Error::DeadlineExceeded(format!(
                 "acquire concurrency permit timeout: {ident}"
+            )));
+        }
+
+        // Throttle before reserving remote-read memory so rate-limit waits do
+        // not hold memory admission permits.
+        let remote_read_charge = self.io_limiter.throttle_remote_read(ident.size()).await;
+        if deadline.is_some_and(|d| d.check().is_err()) {
+            return Err(Error::DeadlineExceeded(format!(
+                "throttle remote read timeout: {ident}"
             )));
         }
 
@@ -438,6 +526,7 @@ impl IaManagerCore {
             .with_end_off(ident.end_off);
         let _enter = dfs.get_runtime().enter();
         let data = dfs.read_file(ident.file_id, opts).await?;
+        remote_read_charge.commit();
         Ok((data, memory_permit))
     }
 
@@ -603,10 +692,11 @@ impl IaManagerCore {
     }
 
     pub fn cache_hit_rate(&self) -> f64 {
-        let total = ENGINE_IA_READ_SEGMENT_DURATION_HISTOGRAM.get_sample_count();
-        let miss = ENGINE_IA_READ_SEGMENT_CACHE_MISS.get();
+        let hit = ENGINE_IA_REMOTE_READ_SEGMENT_CACHE_HIT.get();
+        let miss = ENGINE_IA_REMOTE_READ_SEGMENT_CACHE_MISS.get();
+        let total = hit + miss;
         if total > 0 {
-            (total - miss) as f64 / total as f64
+            hit as f64 / total as f64
         } else {
             0.0
         }
@@ -730,6 +820,25 @@ impl IaManagerCore {
         } else {
             Ok((guard, self.opts.sync_read_timeout))
         }
+    }
+
+    pub fn update_io_rate_limits(
+        &self,
+        remote_read_max_throughput: ReadableSize,
+        local_write_max_throughput: ReadableSize,
+    ) {
+        self.io_limiter
+            .update(remote_read_max_throughput, local_write_max_throughput);
+    }
+
+    pub fn update_remote_read_rate_limit(&self, remote_read_max_throughput: ReadableSize) {
+        self.io_limiter
+            .update_remote_read(remote_read_max_throughput);
+    }
+
+    pub fn update_local_write_rate_limit(&self, local_write_max_throughput: ReadableSize) {
+        self.io_limiter
+            .update_local_write(local_write_max_throughput);
     }
 
     #[inline]
@@ -890,6 +999,8 @@ impl Manifest {
 #[cfg(any(test, feature = "testexport"))]
 #[cfg_attr(feature = "testexport", allow(unused))]
 pub mod tests {
+    use tikv_util::config::ReadableSize;
+
     use super::*;
     use crate::{
         dfs::{InMemFs, Options},
@@ -986,6 +1097,62 @@ pub mod tests {
     }
 
     #[test]
+    fn test_remote_read_deadline_after_throttle_unconsumes() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let fs = Arc::new(InMemFs::new());
+        runtime
+            .block_on(fs.create(
+                1,
+                Bytes::from(vec![1; 110]),
+                Options::default().with_type(FileType::Sst),
+            ))
+            .unwrap();
+
+        let options = IaManagerOptionsBuilder::default()
+            .capacity(IaCapacity::Manual {
+                small_queue: QueueOptions {
+                    paths: vec![],
+                    cap: 100,
+                },
+                main_queue: QueueOptions {
+                    paths: vec![],
+                    cap: 100,
+                },
+            })
+            .segment_size(110)
+            .dfs_concurrency(1, 1)
+            .remote_read_max_throughput(ReadableSize::kb(1))
+            .build()
+            .unwrap();
+        let mgr = IaManager::new(options, fs, None, runtime.into()).unwrap();
+
+        let ident = FileSegmentIdent::new(1, 0, 110);
+        let mgr_for_read = mgr.clone();
+        let err = mgr.runtime_handle().block_on(async move {
+            let mut buf = [0; 110];
+            let mut read_at = ReadAt::new(&mut buf, 0, false);
+            mgr_for_read
+                .read_segment(
+                    ident,
+                    FileType::Sst,
+                    None,
+                    Some(Deadline::from_now(Duration::from_millis(50))),
+                    &mut read_at,
+                    None,
+                )
+                .await
+                .unwrap_err()
+        });
+
+        assert!(matches!(err, Error::DeadlineExceeded(_)));
+        assert_eq!(mgr.core.io_limiter.remote_read_total_bytes_consumed(), 0);
+    }
+
+    #[test]
     fn test_local_segment_memory_permits_rejects_u32_overflow() {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
@@ -1065,5 +1232,47 @@ pub mod tests {
             mgr.core.local_segment_memory_limiter.available_permits(),
             102
         );
+    }
+
+    #[test]
+    fn test_io_rate_limits_can_be_updated() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let fs = Arc::new(InMemFs::new());
+        let options = IaManagerOptionsBuilder::default()
+            .capacity(IaCapacity::Manual {
+                small_queue: QueueOptions {
+                    paths: vec![],
+                    cap: 100,
+                },
+                main_queue: QueueOptions {
+                    paths: vec![],
+                    cap: 100,
+                },
+            })
+            .remote_read_max_throughput(ReadableSize::mb(128))
+            .local_write_max_throughput(ReadableSize::mb(64))
+            .build()
+            .unwrap();
+        let mgr = IaManager::new(options, fs, None, runtime.into()).unwrap();
+
+        assert_eq!(
+            mgr.core.io_limiter.remote_read_speed_limit(),
+            ReadableSize::mb(128).0 as f64
+        );
+        assert_eq!(
+            mgr.core.io_limiter.local_write_speed_limit(),
+            ReadableSize::mb(64).0 as f64
+        );
+
+        mgr.update_io_rate_limits(ReadableSize::mb(32), ReadableSize(0));
+        assert_eq!(
+            mgr.core.io_limiter.remote_read_speed_limit(),
+            ReadableSize::mb(32).0 as f64
+        );
+        assert_eq!(mgr.core.io_limiter.local_write_speed_limit(), f64::INFINITY);
     }
 }
