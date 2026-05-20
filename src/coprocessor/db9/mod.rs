@@ -1170,7 +1170,7 @@ fn db9_to_char_pattern_supported(pattern: &str) -> bool {
         }
         return false;
     }
-    !in_quotes
+    true
 }
 
 fn starts_with_to_char_token(rest: &str, token: &str) -> bool {
@@ -4221,6 +4221,17 @@ fn request_surface_validates_temporal_pushdown_contract() {
     validate_db9_request_expression_surface(&lowercase_to_char_pattern)
         .expect("lowercase to_char pattern should be accepted");
 
+    let unterminated_to_char_literal = test_db9_projection_request(test_db9_func_expr(
+        "to_char",
+        Db9TypeKind::Db9TypeKindText,
+        vec![
+            test_db9_column_expr(0, Db9TypeKind::Db9TypeKindTimestamp),
+            test_db9_text_const_expr("YYYY\"x"),
+        ],
+    ));
+    validate_db9_request_expression_surface(&unterminated_to_char_literal)
+        .expect("unterminated to_char quoted literal should be accepted");
+
     let unsupported_to_char_bare_t = test_db9_projection_request(test_db9_func_expr(
         "to_char",
         Db9TypeKind::Db9TypeKindText,
@@ -6736,6 +6747,17 @@ fn datetime_functions_evaluate_timestamp_inputs() {
         )
         .unwrap(),
         StoredValue::Text(r#"2024ab"cd01"#.to_owned())
+    );
+    assert_eq!(
+        eval_to_char_function(
+            "to_char",
+            vec![
+                StoredValue::Timestamp(timestamp),
+                StoredValue::Text("YYYY\"x".to_owned()),
+            ],
+        )
+        .unwrap(),
+        StoredValue::Text("2024x".to_owned())
     );
 }
 

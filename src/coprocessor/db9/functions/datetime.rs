@@ -265,6 +265,19 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.to_string(), "requested length too large");
+
+        let escaped_quote_pattern = "\"\"\"\"".repeat(5);
+        let err = with_db9_string_output_byte_limit(4, || {
+            eval_to_char_function(
+                "to_char",
+                vec![
+                    StoredValue::Timestamp(timestamp),
+                    StoredValue::Text(escaped_quote_pattern),
+                ],
+            )
+        })
+        .unwrap_err();
+        assert_eq!(err.to_string(), "requested length too large");
     }
 
     #[test]
@@ -687,7 +700,7 @@ enum ToCharField {
 }
 
 fn format_to_char_pattern(
-    function_name: &str,
+    _function_name: &str,
     pattern: &str,
     dt: &chrono::NaiveDateTime,
 ) -> Result<String> {
@@ -698,7 +711,7 @@ fn format_to_char_pattern(
         let rest = &pattern[i..];
         if rest.starts_with('"') {
             if in_quotes && rest.starts_with("\"\"") {
-                out.push('"');
+                push_char_checked(&mut out, '"')?;
                 i += 2;
             } else {
                 in_quotes = !in_quotes;
@@ -743,13 +756,6 @@ fn format_to_char_pattern(
         let ch = rest.chars().next().expect("non-empty pattern suffix");
         push_char_checked(&mut out, ch)?;
         i += ch.len_utf8();
-    }
-
-    if in_quotes {
-        return Err(Error::Other(format!(
-            "DB9 function '{}' has an unterminated to_char literal",
-            function_name
-        )));
     }
 
     Ok(out)
