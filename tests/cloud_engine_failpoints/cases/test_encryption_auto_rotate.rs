@@ -152,7 +152,7 @@ fn test_cmek_data_key_auto_rotate_end_to_end() {
         Some("1s".to_owned()),
     );
     runtime
-        .block_on(pd_client.patch_keyspace_config(keyspace_id, patch))
+        .block_on(pd_client.patch_keyspace_config(keyspace_id, patch, None))
         .unwrap();
 
     let mgr = EncryptionConfChangeManager::new(pd_client.clone(), OwnerCheckMode::Disabled);
@@ -254,7 +254,7 @@ fn test_cmek_data_key_auto_rotate_idle_check_uses_rotation_period() {
         Some("1s".to_owned()),
     );
     runtime
-        .block_on(pd_client.patch_keyspace_config(keyspace_id, patch))
+        .block_on(pd_client.patch_keyspace_config(keyspace_id, patch, None))
         .unwrap();
 
     let mgr = EncryptionConfChangeManager::new(pd_client.clone(), OwnerCheckMode::Disabled);

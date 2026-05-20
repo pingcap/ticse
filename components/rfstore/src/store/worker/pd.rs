@@ -75,6 +75,7 @@ use trace_event::types::TraceContext;
 use txn_types::{Key, NULL_KEYSPACE_ID};
 use yatp::Remote;
 
+use super::metrics::{CMEK_AUTO_ROTATE_TASKS, CMEK_AUTO_ROTATE_TASK_EVENTS};
 use crate::{
     store::{
         encode_split_flag_encryption_metas, raw_end_key, raw_start_key, util::KeysInfoFormatter,
@@ -999,6 +1000,16 @@ impl PdRunner {
 
         let encryption_key_manager = self.kv.get_encryption_key_manager();
         let join_handle = encryption_key_manager.get_runtime().spawn(async move {
+            CMEK_AUTO_ROTATE_TASKS.inc();
+            CMEK_AUTO_ROTATE_TASK_EVENTS
+                .with_label_values(&["start"])
+                .inc();
+            defer! {{
+                CMEK_AUTO_ROTATE_TASKS.dec();
+                CMEK_AUTO_ROTATE_TASK_EVENTS
+                    .with_label_values(&["stop"])
+                    .inc();
+            }}
             run_cmek_auto_rotate_loop(mgr, keyspace_id, store_id, cancel_rx).await;
         });
 
@@ -1010,7 +1021,7 @@ impl PdRunner {
             },
         );
 
-        info!(
+        debug!(
             "[CMEK] started auto rotation task";
             "keyspace_id" => keyspace_id,
             "store_id" => store_id,
@@ -1026,7 +1037,7 @@ impl PdRunner {
         let _ = task.cancel_tx.send(true);
         task.join_handle.abort();
 
-        info!(
+        debug!(
             "[CMEK] stopping auto rotation task";
             "keyspace_id" => keyspace_id,
             "store_id" => self.store_id,
@@ -2202,6 +2213,17 @@ async fn run_cmek_auto_rotate_loop(
         };
         let status = match status_res {
             Ok(Ok(s)) => s,
+            // A region whose start key equals a keyspace prefix can still map
+            // to no registered keyspace (e.g. an empty region in the gap
+            // between keyspaces).
+            Ok(Err(e)) if e.is_keyspace_not_found() => {
+                debug!(
+                    "[CMEK] auto rotate: anchor region maps to no registered keyspace";
+                    "keyspace_id" => keyspace_id,
+                );
+                delay = regular_interval;
+                continue;
+            }
             Ok(Err(e)) => {
                 warn!(
                     "[CMEK] auto rotate: failed to load keyspace status from PD";
