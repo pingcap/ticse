@@ -36,7 +36,11 @@ use kvproto::{
 };
 use pdpb::{LoadGlobalConfigRequest, QueryStats, WatchGlobalConfigResponse};
 use tikv_util::{
+<<<<<<< HEAD
     debug, error,
+=======
+    memory::HeapSize,
+>>>>>>> 9a93e4ca6c ([cp from op tikv] coprocessor: port end_point_memory_quota from op tikv to avoid tikv oom (#5048))
     time::{Instant, UnixSecs},
     timer::GLOBAL_TIMER_HANDLE,
     warn,
@@ -189,6 +193,12 @@ impl BucketMeta {
             }
         }
         overlap_count
+    }
+}
+
+impl HeapSize for BucketMeta {
+    fn approximate_heap_size(&self) -> usize {
+        self.keys.approximate_heap_size() + self.sizes.approximate_heap_size()
     }
 }
 
