@@ -1669,7 +1669,7 @@ mod tests {
         let err = k
             .switch_if_header_mismatch(missing_header.encryption_header())
             .unwrap_err();
-        assert!(matches!(err, EncryptionKeyError::InvalidEncryptionState(_)));
+        assert!(matches!(err, EncryptionKeyError::DataKeyMissing(_, _)));
 
         // Ensure that `keyspace_id` is set on `data_key1`.
         let data_key1 = k
