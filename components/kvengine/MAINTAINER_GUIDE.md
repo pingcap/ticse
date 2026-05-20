@@ -1046,6 +1046,13 @@ Why:
 - IaManager tracks cached segments using an S3-FIFO policy.
 - Remote-read memory admission uses the configured small queue cap, plus a
   fixed concurrent-read buffer with a small segment-size multiplier.
+- IA remote reads and local segment-cache writes have independent byte-rate
+  limiters. They protect object storage and local disk without throttling
+  non-IA DFS loads. In TiKV server, these two limiter fields are online
+  configurable through the `kvengine.ia` config manager:
+  `kvengine.ia.remote-read-max-throughput` and
+  `kvengine.ia.local-write-max-throughput`. Each cap is per TiKV process,
+  defaults to `500MiB/s`, and can be set to `0` for unlimited throughput.
 - Stores a local "meta file" for quick access to table metadata.
 
 Why:
@@ -1123,6 +1130,9 @@ Why:
   - The limiter is per-DFS-client-instance (shared by all callers using the same
     `Arc<dyn Dfs>`), not globally enforced across the entire process if multiple
     DFS clients are constructed.
+- IA has separate remote-read and local-write throughput limiters under `ia`.
+  Use those when the goal is to protect online traffic by slowing IA without
+  slowing non-IA DFS materialization.
 - Currently only S3 backend is supported.
 
 ### 25.3 Low Space Threshold
