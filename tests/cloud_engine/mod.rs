@@ -1,4 +1,5 @@
 // Copyright 2022 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2022 PingCAP, Inc.
 
 #![feature(test)]
 #![feature(box_patterns)]
@@ -28,6 +29,7 @@ mod cdc;
 mod columnar;
 mod delete_range;
 mod delta_scanner;
+mod encryption_meta;
 mod engine_basic;
 mod gc;
 mod ia_file;

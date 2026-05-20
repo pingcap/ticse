@@ -21,6 +21,7 @@ MEMORY_PROFILE=0
 
 TEST_DURATION=120 # seconds
 
+FOR_SERVERLESS=1
 USE_TIFLASH=1
 GLOBAL_TXN_FILE=1
 TXN_FILE_PESSIMISTIC=0
@@ -172,8 +173,12 @@ while [ $# -gt 0 ]; do
     --rep-cdc-newarch)
         REP_CDC_NEWARCH=1
         ;;
+    --serverless)
+        FOR_SERVERLESS="$2"
+        shift
+        ;;
     *)
-        echo "Usage: $0 DOCKER_ID TESTNAME [--keep-tmp-on-error] [--log-path LOG_PATH] [--memory-profile]"
+        echo "Usage: $0 DOCKER_ID TESTNAME [--keep-tmp-on-error] [--log-path LOG_PATH] [--memory-profile] [--serverless <0/1>]"
         exit 1
         ;;
     esac
@@ -211,6 +216,7 @@ export TEST_DUR_BEFORE_UPGRADE="$UPGRADE_TEST_DURATION"
 export TEST_DUR_AFTER_UPGRADE="$UPGRADE_TEST_DURATION"
 export TEST_DUR_AFTER_DOWNGRADE="$UPGRADE_TEST_DURATION"
 
+export FOR_SERVERLESS
 export ENABLE_VALUE_CACHE
 export ENABLE_WAL_DOUBLE_WRITE
 export ENABLE_TIFLASH_WRITE_NODE

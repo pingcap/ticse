@@ -1,4 +1,5 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2022 PingCAP, Inc.
 
 use std::{borrow::Cow, collections::VecDeque, fmt, fmt::Debug, sync::Arc, time::Duration};
 
@@ -238,6 +239,11 @@ pub enum StoreMsg {
         store_id: u64,
     },
     GenerateEngineChangeSet(kvenginepb::ChangeSet, Callback),
+    ProposeEngineChangeSet {
+        region_id: u64,
+        cs: kvenginepb::ChangeSet,
+        callback: Callback,
+    },
     RaftMessage(kvproto::raft_serverpb::RaftMessage),
     SnapshotReady(u64),
     GetRegionsInRange {

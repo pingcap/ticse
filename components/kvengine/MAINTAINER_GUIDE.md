@@ -1026,6 +1026,9 @@ Why:
 - `prepare_merge` switches memtables and creates a new shard version.
 - New shard inherits parent id to enable initial flush.
 - Background tasks are cleared to avoid using stale versions.
+- `new_shard_version` must carry forward cached store-usage summaries when it
+  reuses the same persisted files; prepare-merge does not recompute shard stats
+  before the new version becomes visible to store-level usage collection.
 
 ### 22.4 Commit Merge
 
@@ -1075,6 +1078,13 @@ Why:
 - IaManager tracks cached segments using an S3-FIFO policy.
 - Remote-read memory admission uses the configured small queue cap, plus a
   fixed concurrent-read buffer with a small segment-size multiplier.
+- IA remote reads and local segment-cache writes have independent byte-rate
+  limiters. They protect object storage and local disk without throttling
+  non-IA DFS loads. In TiKV server, these two limiter fields are online
+  configurable through the `kvengine.ia` config manager:
+  `kvengine.ia.remote-read-max-throughput` and
+  `kvengine.ia.local-write-max-throughput`. Each cap is per TiKV process,
+  defaults to `500MiB/s`, and can be set to `0` for unlimited throughput.
 - Stores a local "meta file" for quick access to table metadata.
 
 Why:
@@ -1152,6 +1162,9 @@ Why:
   - The limiter is per-DFS-client-instance (shared by all callers using the same
     `Arc<dyn Dfs>`), not globally enforced across the entire process if multiple
     DFS clients are constructed.
+- IA has separate remote-read and local-write throughput limiters under `ia`.
+  Use those when the goal is to protect online traffic by slowing IA without
+  slowing non-IA DFS materialization.
 - Currently only S3 backend is supported.
 
 ### 25.3 Low Space Threshold
@@ -1167,6 +1180,12 @@ Why:
 - Value cache hit/fill metrics indicate caching efficiency.
 - IA metrics track sync reads and cache behavior.
 - Stats APIs provide per-shard and per-level size information.
+- `Engine::get_all_shard_stats()` is a full diagnostic walk: it clones shard
+  state and recomputes per-file/per-level stats on demand. Do not use it in
+  periodic heartbeat or metrics paths.
+- Periodic store-usage collection should use the lightweight cached stats path
+  (`collect_store_usage_stats`), which reuses summaries refreshed by
+  `Shard::refresh_states()` and only reads live memtable state on demand.
 
 ### 26.2 Debug Features
 

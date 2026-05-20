@@ -1,4 +1,4 @@
-// Copyright 2024 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2024 PingCAP, Inc.
 
 #[cfg(any(test, feature = "testexport"))]
 use std::sync::atomic::AtomicBool;
@@ -30,7 +30,7 @@ use tikv_util::{
 
 use crate::{
     BackupTask, DfsMeter, Error, NotifyOnDrop, Result, RfEngineConfig,
-    compact_worker::{CompactTask, CompactWorker, WorkerHandle, backup_callback, wal_file_name},
+    bg_service_worker::{CompactTask, CompactWorker, WorkerHandle, backup_callback, wal_file_name},
     dfs_worker::{Healthy, LightweightBackupConfig, ObjectStorageTask, ObjectStorageWorker},
     log_batch::RaftLogBlock,
     manifest::{Manifest, PeerFile},

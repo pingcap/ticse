@@ -1,4 +1,5 @@
-// Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2025 PingCAP, Inc.
+
 #![feature(let_chains)]
 #![feature(box_patterns)]
 
@@ -824,14 +825,14 @@ impl MergedEngine {
         host.on_region_changed(region, event, StateRole::Leader);
     }
 
-    pub fn set_keyspace_states(&mut self, keyspace_id: u32, states: Bytes) -> Result<()> {
+    pub fn set_keyspace_states(&mut self, keyspace_id: u32, states: Bytes) {
         let old = self
             .manifest
             .set_keyspace_states(keyspace_id, states.clone());
         if old == Some(states.clone()) {
-            return Ok(()); // no change
+            return; // no change
         }
-        self.manifest.persist()
+        self.manifest.persist().expect("persist manifest failed");
     }
 
     pub fn remove_keyspace(&mut self, keyspace_id: u32) {
@@ -840,6 +841,7 @@ impl MergedEngine {
             self.appliers.remove(&shard_id);
         }
         self.manifest.keyspace_states.remove(&keyspace_id);
+        self.manifest.persist().expect("persist manifest failed");
     }
 
     pub fn get_keyspaces(&self) -> Vec<u32> {

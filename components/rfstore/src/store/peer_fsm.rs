@@ -1,4 +1,5 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2022 PingCAP, Inc.
 
 use std::{
     cmp,
@@ -64,8 +65,8 @@ use crate::{
         load_last_peer_state,
         metrics::{
             INGEST_COMPACTION_PROPOSAL_FAILED_COUNTER, INGEST_TRIGGER_COMPACTION_COUNTER,
-            INGEST_WAIT_COMPACTION_COUNTER, STORE_INGEST_CONVERT_TASK_STATUS,
-            TXN_FILE_ACTIVE_RESOLVE_SCHEDULE_TOTAL, record_txn_file_split_denied,
+            STORE_INGEST_CONVERT_TASK_STATUS, TXN_FILE_ACTIVE_RESOLVE_SCHEDULE_TOTAL,
+            record_txn_file_split_denied,
         },
         msg::Callback,
         notify_req_region_removed,
@@ -962,6 +963,27 @@ impl<'a> PeerMsgHandler<'a> {
         let admin_req = msg.get_admin_request();
         let region = self.fsm.peer.get_preprocessed_region();
         if admin_req.has_prepare_merge() {
+            // Reject starting a merge while an `ENCRYPTION_META_KEY` update is still
+            // in-flight. We want to prevent the case where the source becomes
+            // newer than the target when prepare-merge is applied, because that
+            // could mean the data on the source region has an encryption meta
+            // rollback when the merge is committed (commit-merge keeps the
+            // target properties for same-keyspace merges).
+            //
+            // We don't reject CommitMerge here because that wouldn't stop the target from
+            // moving forward to a newer encryption meta anyway, and it's
+            // harmless for the target to be newer.
+            if let Some(pending_idx) = self.fsm.peer.pending_encryption_meta_change {
+                let applied_idx = self.fsm.peer.get_store().applied_index();
+                if applied_idx < pending_idx {
+                    return Err(box_err!(
+                        "{} pending encryption meta change, applied_index {}, pending_index {}, skip merge",
+                        self.fsm.peer.tag(),
+                        applied_idx,
+                        pending_idx
+                    ));
+                }
+            }
             let store_meta = store_meta.unwrap();
             // Just for simplicity, do not start region merge while in joint state
             if self.fsm.peer.in_joint_state() {
@@ -1027,7 +1049,7 @@ impl<'a> PeerMsgHandler<'a> {
             // `inconsistent_encryption_key` will always be false.
             if inconsistent_encryption_key {
                 return Err(kvengine::Error::CheckMerge(format!(
-                    "shards have inconsistent encryption key, source:{:?}, target:{:?}",
+                    "shards have inconsistent encryption meta/key, source:{:?}, target:{:?}",
                     IdVer::new(id, version),
                     IdVer::new(target_id, target_version)
                 ))
@@ -1467,7 +1489,7 @@ impl<'a> PeerMsgHandler<'a> {
             self.peer.peer_stat.approximate_size = cmp::max(estimated_size, 1);
             self.peer.peer_stat.approximate_keys = estimated_entries;
             self.peer.peer_stat.approximate_kv_size = estimated_kv_size;
-            self.peer.peer_stat.approximate_ia_kv_size = Some(estimated_ia_kv_size);
+            self.peer.peer_stat.approximate_ia_kv_size = estimated_ia_kv_size;
             self.peer.peer_stat.approximate_columnar_size = estimated_columnar_size;
             self.peer.peer_stat.approximate_columnar_kv_size = estimated_columnar_kv_size;
 
@@ -1557,7 +1579,6 @@ impl<'a> PeerMsgHandler<'a> {
     fn adjust_peer_stat_for_storage_class(&mut self, shard: &Shard) {
         if shard.get_storage_class_spec().can_be_ia() {
             let region_split_size = self.ctx.cfg.region_split_size.0;
-            let ia_kv_size_discount = self.ctx.cfg.ia_kv_size_discount;
             let peer_stat = &mut self.peer.peer_stat;
 
             // Adjust region size to prevent merge when the region is on the boundary of
@@ -1568,30 +1589,7 @@ impl<'a> PeerMsgHandler<'a> {
                 peer_stat.approximate_size =
                     cmp::max(peer_stat.approximate_size, region_split_size);
             }
-
-            // `ia_kv_size_discount == 0.0` means "do not discount IA", so we keep the
-            // IA split for downstream standard/IA reporting. Any non-zero discount
-            // keeps the legacy discounted kv size behavior and drops the IA split so
-            // downstream reporting stays on the old single-bucket accounting path.
-            if ia_kv_size_discount != 0.0 {
-                let approximate_ia_kv_size = peer_stat.approximate_ia_kv_size.unwrap_or_default();
-                peer_stat.approximate_kv_size = Self::calc_kv_size_for_storage_class(
-                    peer_stat.approximate_kv_size,
-                    approximate_ia_kv_size,
-                    ia_kv_size_discount,
-                );
-                peer_stat.approximate_ia_kv_size = None;
-            }
         }
-    }
-
-    fn calc_kv_size_for_storage_class(
-        estimated_kv_size: u64,
-        estimated_ia_kv_size: u64,
-        ia_kv_size_discount: f64,
-    ) -> u64 {
-        estimated_kv_size.saturating_sub(estimated_ia_kv_size)
-            + (estimated_ia_kv_size as f64 * ia_kv_size_discount) as u64
     }
 
     fn schedule_ask_split(
@@ -2128,7 +2126,11 @@ impl<'a> PeerMsgHandler<'a> {
         let shard_meta = self.peer.get_store().shard_meta.as_ref().unwrap();
         let ingest_files = cs.mut_ingest_files();
 
-        // Adjust the ingest level to avoid overlap with existing files.
+        // Adjust the ingest level to avoid overlap with existing files. The
+        // level here uses a pre-proposal `shard_meta` snapshot and may be
+        // stale; apply-time revalidation by
+        // `ShardMeta::check_overlap_for_load_data` in `preprocess_change_set`
+        // rejects with `IngestOverlap` if it would create same-level overlap.
         for table_create in ingest_files.mut_table_creates().iter_mut() {
             debug_assert!(table_create.get_level() == WRITE_CF_BOTTOM_LEVEL);
             let table_bound = DataBound::new(
@@ -2171,31 +2173,18 @@ impl<'a> PeerMsgHandler<'a> {
 
     /// Handle ingest that would go to L0 by triggering manual major compaction.
     ///
-    /// When ingest_level == 0, we cannot directly ingest because L0 uses a
-    /// different file format. Instead, we trigger compaction to move data to
-    /// L3, then return ServerIsBusy to allow client retry.
+    /// When `ingest_level == 0` the file cannot be ingested directly because L0
+    /// uses a different file format. We propose a `MANUAL_MAJOR_COMPACTION`
+    /// property change and return `ServerIsBusy` so the client retries after
+    /// compaction.
     ///
-    /// Design decisions:
-    /// 1. We return ServerIsBusy immediately without waiting for proposal
-    ///    result to avoid blocking the ingest path
-    /// 2. Even if proposal fails, we still return ServerIsBusy because:
-    ///    - Transient Raft errors may resolve on retry
-    ///    - Client timeout will eventually stop retries if compaction never
-    ///      succeeds
-    ///    - Metrics (INGEST_COMPACTION_PROPOSAL_FAILED_COUNTER) allow
-    ///      monitoring
-    /// 3. Race condition: Multiple concurrent requests may all propose
-    ///    compaction within the short time window between the first proposal
-    ///    and when the MANUAL_MAJOR_COMPACTION property becomes visible in
-    ///    shard_meta (typically milliseconds). This is acceptable because: (a)
-    ///    the compaction runner only runs one compaction per shard at a time
-    ///    (checked via shard.compacting flag), (b) duplicate proposals become
-    ///    no-op once compaction completes and clears the property, (c) if
-    ///    compaction is already in progress, later requests see
-    ///    already_compacting=true and return ServerIsBusy immediately. For
-    ///    sequential triggers after compaction completes, the second trigger
-    ///    will propose a new compaction (which is correct if L0 fills up
-    ///    again).
+    /// We do not gate this propose on whether a major compaction is already in
+    /// flight: `CompactionRunner.compact` dedups per shard via
+    /// `is_compacting = running ∪ notified`, so a burst of concurrent ingest
+    /// proposes always collapses into exactly one major compaction. Gating on
+    /// `MANUAL_MAJOR_COMPACTION` property or `shard.compacting` instead would
+    /// couple this path to the compaction state machine and risk a stuck state
+    /// when a terminal compaction failure leaves the flag set.
     fn handle_l0_ingest_overlap(
         &mut self,
         shard_id: u64,
@@ -2203,28 +2192,6 @@ impl<'a> PeerMsgHandler<'a> {
         file_id: u64,
         callback: Callback,
     ) {
-        let shard_meta = self.peer.get_store().shard_meta.as_ref().unwrap();
-        let already_compacting = shard_meta
-            .get_property(MANUAL_MAJOR_COMPACTION)
-            .is_some_and(|v| !v.is_empty());
-
-        if already_compacting {
-            info!(
-                "ingest blocked by ongoing compaction";
-                "region_id" => self.region_id(),
-                "file_id" => file_id
-            );
-            INGEST_WAIT_COMPACTION_COUNTER.inc();
-
-            let mut resp = RaftCmdResponse::default();
-            resp.mut_header()
-                .mut_error()
-                .mut_server_is_busy()
-                .set_reason("compaction in progress for L0 ingest overlap".to_string());
-            callback.invoke_with_response(resp);
-            return;
-        }
-
         info!(
             "ingest triggered manual major compaction due to L0 overlap";
             "region_id" => self.region_id(),
@@ -3577,32 +3544,4 @@ fn lock_infos_to_key_errors(lock_infos: Vec<kvrpcpb::LockInfo>) -> Vec<kvrpcpb::
         key_errors.push(key_error);
     }
     key_errors
-}
-
-#[cfg(test)]
-mod tests {
-    use super::PeerMsgHandler;
-
-    #[test]
-    fn test_calc_kv_size_for_storage_class() {
-        let ia_kv_size_discount = 0.5;
-
-        let cases = vec![
-            (0, 0, 0),
-            (100, 0, 100),
-            (100, 50, 75),
-            (100, 100, 50),
-            (100, 200, 100),
-        ];
-        for (estimated_kv_size, estimated_ia_kv_size, expect) in cases {
-            assert_eq!(
-                PeerMsgHandler::calc_kv_size_for_storage_class(
-                    estimated_kv_size,
-                    estimated_ia_kv_size,
-                    ia_kv_size_discount
-                ),
-                expect,
-            );
-        }
-    }
 }

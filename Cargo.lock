@@ -399,6 +399,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c59bdb34bc650a32731b31bd8f0829cc15d24a708ee31559e0bb34f2bc320cba"
 
 [[package]]
+name = "atomic-maybe-uninit"
+version = "0.3.18"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9b7d0a076c1b63363b0c9834bc0bbc43e5ca3b63d3cff75ea739e082aabc169d"
+
+[[package]]
 name = "atty"
 version = "0.2.13"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1921,8 +1927,11 @@ dependencies = [
  "hmac 0.10.1",
  "kvenginepb",
  "kvproto",
+ "lazy_static",
  "log",
  "openssl",
+ "prometheus",
+ "prometheus-static-metric",
  "protobuf 2.8.0",
  "rand 0.8.5",
  "serde",
@@ -2206,7 +2215,7 @@ version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4ca0197aee26d1ae37445ee532fefce43251d24cc7c166799f4d46817f1d3973"
 dependencies = [
- "crossbeam-utils 0.8.21",
+ "crossbeam-utils 0.8.21 (registry+https://github.com/rust-lang/crates.io-index)",
 ]
 
 [[package]]
@@ -2411,9 +2420,9 @@ dependencies = [
  "cfg-if 1.0.0",
  "crossbeam-channel",
  "crossbeam-deque",
- "crossbeam-epoch 0.9.18",
+ "crossbeam-epoch 0.9.18 (registry+https://github.com/rust-lang/crates.io-index)",
  "crossbeam-queue",
- "crossbeam-utils 0.8.21",
+ "crossbeam-utils 0.8.21 (registry+https://github.com/rust-lang/crates.io-index)",
 ]
 
 [[package]]
@@ -2423,30 +2432,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2dd04ddaf88237dc3b8d8f9a3c1004b506b54b3313403944054d23c0870c521"
 dependencies = [
  "cfg-if 1.0.0",
- "crossbeam-utils 0.8.21",
+ "crossbeam-utils 0.8.21 (registry+https://github.com/rust-lang/crates.io-index)",
 ]
 
 [[package]]
 name = "crossbeam-deque"
-version = "0.8.2"
-source = "git+https://github.com/crossbeam-rs/crossbeam?rev=41ed3d948720f26149b2ebeaf58fe8a193134056#41ed3d948720f26149b2ebeaf58fe8a193134056"
+version = "0.8.6"
+source = "git+https://github.com/crossbeam-rs/crossbeam?rev=c4abd1b93149108dfa13c0cd42c878657c618bad#c4abd1b93149108dfa13c0cd42c878657c618bad"
 dependencies = [
- "cfg-if 1.0.0",
- "crossbeam-epoch 0.9.10",
- "crossbeam-utils 0.8.11",
-]
-
-[[package]]
-name = "crossbeam-epoch"
-version = "0.9.10"
-source = "git+https://github.com/crossbeam-rs/crossbeam?rev=41ed3d948720f26149b2ebeaf58fe8a193134056#41ed3d948720f26149b2ebeaf58fe8a193134056"
-dependencies = [
- "autocfg",
- "cfg-if 1.0.0",
- "crossbeam-utils 0.8.11",
- "memoffset",
- "once_cell",
- "scopeguard",
+ "crossbeam-epoch 0.9.18 (git+https://github.com/crossbeam-rs/crossbeam?rev=c4abd1b93149108dfa13c0cd42c878657c618bad)",
+ "crossbeam-utils 0.8.21 (git+https://github.com/crossbeam-rs/crossbeam?rev=c4abd1b93149108dfa13c0cd42c878657c618bad)",
 ]
 
 [[package]]
@@ -2455,7 +2450,15 @@ version = "0.9.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5b82ac4a3c2ca9c3460964f020e1402edd5753411d7737aa39c3714ad1b5420e"
 dependencies = [
- "crossbeam-utils 0.8.21",
+ "crossbeam-utils 0.8.21 (registry+https://github.com/rust-lang/crates.io-index)",
+]
+
+[[package]]
+name = "crossbeam-epoch"
+version = "0.9.18"
+source = "git+https://github.com/crossbeam-rs/crossbeam?rev=c4abd1b93149108dfa13c0cd42c878657c618bad#c4abd1b93149108dfa13c0cd42c878657c618bad"
+dependencies = [
+ "crossbeam-utils 0.8.21 (git+https://github.com/crossbeam-rs/crossbeam?rev=c4abd1b93149108dfa13c0cd42c878657c618bad)",
 ]
 
 [[package]]
@@ -2464,17 +2467,16 @@ version = "0.3.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0f58bbc28f91df819d0aa2a2c00cd19754769c2fad90579b3592b1c9ba7a3115"
 dependencies = [
- "crossbeam-utils 0.8.21",
+ "crossbeam-utils 0.8.21 (registry+https://github.com/rust-lang/crates.io-index)",
 ]
 
 [[package]]
 name = "crossbeam-skiplist"
 version = "0.1.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "df29de440c58ca2cc6e587ec3d22347551a32435fbde9d2bff64e78a9ffa151b"
+source = "git+https://github.com/crossbeam-rs/crossbeam?rev=c4abd1b93149108dfa13c0cd42c878657c618bad#c4abd1b93149108dfa13c0cd42c878657c618bad"
 dependencies = [
- "crossbeam-epoch 0.9.18",
- "crossbeam-utils 0.8.21",
+ "crossbeam-epoch 0.9.18 (git+https://github.com/crossbeam-rs/crossbeam?rev=c4abd1b93149108dfa13c0cd42c878657c618bad)",
+ "crossbeam-utils 0.8.21 (git+https://github.com/crossbeam-rs/crossbeam?rev=c4abd1b93149108dfa13c0cd42c878657c618bad)",
 ]
 
 [[package]]
@@ -2490,18 +2492,17 @@ dependencies = [
 
 [[package]]
 name = "crossbeam-utils"
-version = "0.8.11"
-source = "git+https://github.com/crossbeam-rs/crossbeam?rev=41ed3d948720f26149b2ebeaf58fe8a193134056#41ed3d948720f26149b2ebeaf58fe8a193134056"
-dependencies = [
- "cfg-if 1.0.0",
- "once_cell",
-]
+version = "0.8.21"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d0a5c400df2834b80a4c3327b3aad3a4c4cd4de0629063962b03235697506a28"
 
 [[package]]
 name = "crossbeam-utils"
 version = "0.8.21"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d0a5c400df2834b80a4c3327b3aad3a4c4cd4de0629063962b03235697506a28"
+source = "git+https://github.com/crossbeam-rs/crossbeam?rev=c4abd1b93149108dfa13c0cd42c878657c618bad#c4abd1b93149108dfa13c0cd42c878657c618bad"
+dependencies = [
+ "atomic-maybe-uninit",
+]
 
 [[package]]
 name = "crunchy"
@@ -2787,7 +2788,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5041cc499144891f3790297212f32a74fb938e5136a14943f338ef9e0ae276cf"
 dependencies = [
  "cfg-if 1.0.0",
- "crossbeam-utils 0.8.21",
+ "crossbeam-utils 0.8.21 (registry+https://github.com/rust-lang/crates.io-index)",
  "hashbrown 0.14.5",
  "lock_api",
  "once_cell",
@@ -3532,7 +3533,7 @@ dependencies = [
  "bcc",
  "collections",
  "crc32fast",
- "crossbeam-utils 0.8.21",
+ "crossbeam-utils 0.8.21 (registry+https://github.com/rust-lang/crates.io-index)",
  "fail 0.5.0",
  "fs2",
  "lazy_static",
@@ -4618,7 +4619,7 @@ dependencies = [
  "ahash 0.8.11",
  "clap 4.1.14",
  "crossbeam-channel",
- "crossbeam-utils 0.8.21",
+ "crossbeam-utils 0.8.21 (registry+https://github.com/rust-lang/crates.io-index)",
  "dashmap 6.1.0",
  "env_logger 0.11.9",
  "indexmap 2.10.0",
@@ -5062,6 +5063,7 @@ dependencies = [
  "memmap2 0.9.5",
  "nix 0.24.3",
  "num_cpus",
+ "online_config",
  "papaya",
  "parking_lot 0.12.5",
  "prometheus",
@@ -7796,7 +7798,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5ce3fb6ad83f861aac485e76e1985cd109d9a3713802152be56c3b1f0e0658ed"
 dependencies = [
  "crossbeam-deque",
- "crossbeam-utils 0.8.21",
+ "crossbeam-utils 0.8.21 (registry+https://github.com/rust-lang/crates.io-index)",
 ]
 
 [[package]]
@@ -8198,6 +8200,7 @@ dependencies = [
 name = "rfstore"
 version = "0.0.1"
 dependencies = [
+ "anyhow",
  "api_version",
  "async-trait",
  "batch-system",
@@ -10862,7 +10865,7 @@ dependencies = [
 [[package]]
 name = "tikv-client"
 version = "0.4.0"
-source = "git+https://github.com/tikv/client-rust.git?rev=9d9b680fb9daaae21dfbe9c4e7bcc9e796ba59cf#9d9b680fb9daaae21dfbe9c4e7bcc9e796ba59cf"
+source = "git+https://github.com/tikv/client-rust.git?rev=6501047f52f63b86733491d4f9f8ba58f0041417#6501047f52f63b86733491d4f9f8ba58f0041417"
 dependencies = [
  "async-recursion 0.3.2",
  "async-trait",
@@ -11618,7 +11621,7 @@ name = "tracker"
 version = "0.0.1"
 dependencies = [
  "collections",
- "crossbeam-utils 0.8.21",
+ "crossbeam-utils 0.8.21 (registry+https://github.com/rust-lang/crates.io-index)",
  "kvproto",
  "lazy_static",
  "parking_lot 0.12.5",
@@ -12443,7 +12446,7 @@ dependencies = [
  "clap 2.34.0",
  "clap 3.2.22",
  "crossbeam-queue",
- "crossbeam-utils 0.8.21",
+ "crossbeam-utils 0.8.21 (registry+https://github.com/rust-lang/crates.io-index)",
  "data-encoding",
  "deranged",
  "digest 0.10.7",

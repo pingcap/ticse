@@ -1,4 +1,5 @@
 // Copyright 2016 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2022 PingCAP, Inc.
 
 use lazy_static::lazy_static;
 use prometheus::*;
@@ -65,6 +66,12 @@ lazy_static! {
         "tikv_store_size_bytes",
         "Size of storage.",
         &["type", "region_id", "keyspace_id", "storage_class"]
+    )
+    .unwrap();
+    pub static ref KEYSPACE_SIZE_GAUGE_VEC: IntGaugeVec = register_int_gauge_vec!(
+        "tikv_keyspace_size_bytes",
+        "Keyspace-level size of storage.",
+        &["type", "keyspace_id", "storage_class"]
     )
     .unwrap();
     pub static ref REGION_READ_KEYS_HISTOGRAM: Histogram = register_histogram!(

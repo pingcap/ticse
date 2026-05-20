@@ -1,4 +1,5 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2022 PingCAP, Inc.
 
 use core::panic;
 use std::{
@@ -632,13 +633,8 @@ impl RaftBatchSystem {
         last_capacity: &mut u64,
         last_available: &mut u64,
     ) {
-        let kv_all_shard_stats = engines.kv.get_all_shard_stats();
-        kvengine::Engine::update_region_huge_table_bytes_metrics(
-            &kv_all_shard_stats,
-            engines.kv.opts.max_mem_table_size,
-        );
-        let kv_engine_stats = engines.kv.get_engine_stats(kv_all_shard_stats);
-        let kv_size = kv_engine_stats.total_data_size;
+        let kv_store_usage_stats = engines.kv.collect_store_usage_stats();
+        let kv_size = kv_store_usage_stats.total_data_size;
         let raft_size = engines.raft.get_engine_stats().disk_size;
         let used_size = kv_size + raft_size;
         if let Some((cur_disk_status, cur_kv_disk_status, raft_disk_status, capacity, available)) =
@@ -681,11 +677,11 @@ impl RaftBatchSystem {
         engines.kv.set_available_space(*last_available);
         engines
             .kv
-            .update_memtables_usage(kv_engine_stats.mem_tables_size);
+            .update_memtables_usage(kv_store_usage_stats.mem_tables_size);
         if let kvengine::context::IaCtx::Enabled(mgr, _) = engines.kv.ia_ctx() {
-            mgr.notify_total_data_size(kv_engine_stats.ia.data_size);
+            mgr.notify_total_data_size(kv_store_usage_stats.ia.data_size);
         }
-        for &id_ver in &kv_engine_stats.ready_destroy_range_shards {
+        for &id_ver in &kv_store_usage_stats.ready_destroy_range_shards {
             if let Ok(shard) = engines.kv.get_shard_with_ver(id_ver.id, id_ver.ver) {
                 if !shard.is_active() {
                     continue;
@@ -699,7 +695,7 @@ impl RaftBatchSystem {
 
         Self::update_store_usage_metrics(
             engines,
-            &kv_engine_stats,
+            &kv_store_usage_stats,
             used_size,
             *last_capacity,
             *last_available,
@@ -708,7 +704,7 @@ impl RaftBatchSystem {
 
     fn update_store_usage_metrics(
         engines: &Engines,
-        kv_engine_stats: &kvengine::EngineStats,
+        kv_store_usage_stats: &kvengine::StoreUsageStats,
         used_size: u64,
         capacity: u64,
         available: u64,
@@ -722,32 +718,32 @@ impl RaftBatchSystem {
         STORE_SIZE_GAUGE_VEC
             .with_label_values(&["all_used", "", "", ""])
             .set(used_size as i64);
-        for (cf, level_size) in kv_engine_stats.cf_level_sizes.iter().enumerate() {
+        for (cf, level_size) in kv_store_usage_stats.cf_level_sizes.iter().enumerate() {
             STORE_ENGINE_SIZE_GAUGE_VEC
                 .with_label_values(&["kv", kvengine::CF_NAMES[cf]])
-                .set(level_size.iter().sum::<u64>() as i64);
+                .set(level_size[..kvengine::CF_LEVELS[cf]].iter().sum::<u64>() as i64);
         }
 
         STORE_ENGINE_MEM_QUOTA_GAUGE.set(engines.kv.memtables_quota() as f64);
         STORE_ENGINE_MEM_SIZE_GAUGE_VEC
             .with_label_values(&["kv", "memtable"])
-            .set(kv_engine_stats.mem_tables_size as i64);
+            .set(kv_store_usage_stats.mem_tables_size as i64);
         STORE_ENGINE_MEM_SIZE_GAUGE_VEC
             .with_label_values(&["kv", "block_cache"])
             .set(engines.kv.get_cache_size() as i64);
         STORE_ENGINE_MEM_SIZE_GAUGE_VEC
             .with_label_values(&["kv", "block_index"])
-            .set(kv_engine_stats.in_mem_index_size as i64);
+            .set(kv_store_usage_stats.in_mem_index_size as i64);
         STORE_ENGINE_MEM_SIZE_GAUGE_VEC
             .with_label_values(&["kv", "table_filter"])
-            .set(kv_engine_stats.in_mem_filter_size as i64);
+            .set(kv_store_usage_stats.in_mem_filter_size as i64);
 
         STORE_ENGINE_SIZE_GAUGE_VEC
             .with_label_values(&["kv", "ia"])
-            .set(kv_engine_stats.ia.data_size as i64);
+            .set(kv_store_usage_stats.ia.data_size as i64);
         STORE_ENGINE_SIZE_GAUGE_VEC
             .with_label_values(&["kv", "ia_kv"])
-            .set(kv_engine_stats.ia.kv_size as i64);
+            .set(kv_store_usage_stats.ia.kv_size as i64);
 
         let rf_engine_stats = engines.raft.get_engine_stats();
         STORE_ENGINE_SIZE_GAUGE_VEC
@@ -1604,7 +1600,15 @@ impl<'a> StoreMsgHandler<'a> {
             StoreMsg::Start { store } => self.start(store),
             StoreMsg::StoreUnreachable { store_id } => self.on_store_unreachable(store_id),
             StoreMsg::GenerateEngineChangeSet(cs, cb) => {
-                self.on_generate_engine_meta_change(cs, cb)
+                self.on_generate_engine_meta_change(cs, cb);
+            }
+            StoreMsg::ProposeEngineChangeSet {
+                region_id,
+                cs,
+                callback,
+            } => {
+                tikv_util::set_current_region_thread_local(region_id);
+                self.on_propose_engine_change_set(region_id, cs, callback);
             }
             StoreMsg::RaftMessage(msg) => {
                 tikv_util::set_current_region_thread_local(msg.region_id);
@@ -2468,6 +2472,56 @@ impl<'a> StoreMsgHandler<'a> {
         self.ctx.global.router.send(id, peer_msg);
     }
 
+    fn on_propose_engine_change_set(
+        &mut self,
+        region_id: u64,
+        change_set: kvenginepb::ChangeSet,
+        callback: Callback,
+    ) {
+        if change_set.get_property_key() == kvengine::ENCRYPTION_META_KEY
+            && change_set.get_property_value().is_empty()
+        {
+            let mut resp = kvproto::raft_cmdpb::RaftCmdResponse::default();
+            resp.mut_header().mut_error().set_message(format!(
+                "region {} empty encryption meta is invalid",
+                region_id
+            ));
+            callback.invoke_with_response(resp);
+            return;
+        }
+        let peer = match self.ctx.try_get_peer(region_id) {
+            Some(peer) => peer,
+            None => {
+                let mut resp = kvproto::raft_cmdpb::RaftCmdResponse::default();
+                resp.mut_header().mut_error().set_message(format!(
+                    "region {} not found when proposing engine change set",
+                    region_id
+                ));
+                callback.invoke_with_response(resp);
+                return;
+            }
+        };
+        let mut peer_fsm = peer.peer_fsm.lock().unwrap();
+
+        let peer_meta = peer_fsm.peer.peer.clone();
+        let region_epoch = peer_fsm.peer.region().get_region_epoch().clone();
+        let term = peer_fsm.peer.term();
+
+        let mut req = RaftCmdRequest::default();
+        req.mut_header().set_region_id(region_id);
+        req.mut_header().set_peer(peer_meta);
+        req.mut_header().set_region_epoch(region_epoch);
+        req.mut_header().set_term(term);
+
+        let mut custom_builder = CustomBuilder::new();
+        custom_builder.set_change_set(&change_set);
+        req.set_custom_request(custom_builder.build());
+
+        let raft_ctx = &mut self.ctx.raft_ctx;
+        let mut handler = PeerMsgHandler::new(&mut peer_fsm, raft_ctx);
+        handler.propose_raft_command(req, TraceContext::default(), callback, None);
+    }
+
     /// If target peer doesn't exist, create it.
     ///
     /// return false to indicate that target peer is in invalid state or
@@ -3124,6 +3178,9 @@ impl<'a> StoreMsgHandler<'a> {
                     ExecResult::RestoreShard { cs } => {
                         self.on_restore_shard_result(cs);
                     }
+                    ExecResult::SyncEncryptionMeta { region_id } => {
+                        self.on_sync_encryption_meta_result(region_id);
+                    }
                 }
             }
             {
@@ -3364,6 +3421,22 @@ impl<'a> StoreMsgHandler<'a> {
                 peer_fsm.peer_id(),
             );
         }
+    }
+
+    fn on_sync_encryption_meta_result(&mut self, region_id: u64) {
+        let peer = match self.ctx.try_get_peer(region_id) {
+            Some(peer) => peer,
+            None => return,
+        };
+        let mut peer_fsm = peer.peer_fsm.lock().unwrap();
+
+        // Reload encryption_key from peer's store
+        peer_fsm.peer.encryption_key = peer_fsm.peer.get_store().get_encryption_key();
+
+        info!(
+            "{} store_fsm::on_sync_encryption_meta_result: encryption_key updated",
+            peer_fsm.peer.tag(),
+        );
     }
 }
 

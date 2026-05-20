@@ -1,4 +1,4 @@
-// Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2025 PingCAP, Inc.
 
 use std::{collections::HashMap, fmt};
 
@@ -21,7 +21,7 @@ use rfstore::store::ApplyObserver;
 use tidb_query_datatype::codec::table::{INDEX_PREFIX_SEP, PREFIX_LEN, TABLE_PREFIX};
 use tikv_util::{debug, error, info, mpsc::Sender, trace};
 use tokio::task::JoinHandle;
-use txn_types::{Lock, LockType, TimeStamp};
+use txn_types::{LockType, TimeStamp, parse_lock};
 
 use crate::{CdcMsg, metrics::REP_TXN_FILE_COUNTER_VEC};
 
@@ -275,7 +275,18 @@ impl EventBuilder {
             );
             return;
         }
-        let lock = Lock::parse(entry.value(buf)).unwrap();
+        let lock = match parse_lock(entry.value(buf)).unwrap() {
+            tikv_util::Either::Left(lock) => lock,
+            tikv_util::Either::Right(shared_locks) => {
+                trace!("{} add_lock (skip shared)", self.tag();
+                    "key" => LogValue::key(entry_key),
+                    "version" => entry.version,
+                    "shared_holders" => shared_locks.len(),
+                    "log_index" => self.index,
+                );
+                return;
+            }
+        };
         if !matches!(lock.lock_type, LockType::Put | LockType::Delete) {
             // Note: other lock types is not tracked, but will still be untracked.
             // The resolver can handle this case.
@@ -404,7 +415,7 @@ impl CdcApplyObserver {
 
         let is_locked = txn_file_ref.is_locked();
         let lock_prefix = is_locked.then(|| {
-            Lock::parse(txn_file_ref.get_lock_val_prefix())
+            txn_types::parse_non_shared_lock(txn_file_ref.get_lock_val_prefix())
                 .unwrap_or_else(|err| panic!("{} failed to parse lock_val_prefix: {:?}", tag, err))
         });
 
@@ -501,7 +512,7 @@ pub(crate) fn is_index_key(key: &[u8]) -> bool {
 mod tests {
     use api_version::ApiV2;
     use kvengine::test_engine;
-    use txn_types::Lock;
+    use txn_types::{Lock, SharedLocks};
 
     use super::*;
 
@@ -590,6 +601,53 @@ mod tests {
                 (b"k_del".to_vec(), lock_del_ts),
             ]
         );
+    }
+
+    #[test]
+    fn test_add_lock_skips_shared_lock_wrapper() {
+        let (engine, _apply_tx) = test_engine::new_test_engine_api_v2();
+        let snap_access = engine.get_snap_access(1).unwrap();
+        let mut event_builder = EventBuilder::new(snap_access, 1);
+
+        let mut outer_key = ApiV2::get_keyspace_prefix_by_id(1);
+        outer_key.extend_from_slice(b"k_shared");
+
+        let mut shared_locks = SharedLocks::new();
+        shared_locks
+            .insert_lock(Lock::new(
+                LockType::Lock,
+                b"pk1".to_vec(),
+                10.into(),
+                0,
+                None,
+                TimeStamp::zero(),
+                0,
+                TimeStamp::zero(),
+            ))
+            .unwrap();
+        shared_locks
+            .insert_lock(Lock::new(
+                LockType::Lock,
+                b"pk2".to_vec(),
+                20.into(),
+                0,
+                None,
+                TimeStamp::zero(),
+                0,
+                TimeStamp::zero(),
+            ))
+            .unwrap();
+
+        let mut wb = WriteBatch::default();
+        wb.reset(1);
+        wb.put(LOCK_CF, &outer_key, &shared_locks.to_bytes(), 0, &[], 0);
+
+        let lock_cf = wb.get_cf(LOCK_CF);
+        lock_cf.iterate(|entry, buf| {
+            event_builder.add_lock(entry, buf);
+        });
+
+        assert!(event_builder.tracked_locks.is_empty());
     }
 
     #[test]

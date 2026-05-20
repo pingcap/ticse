@@ -1,4 +1,5 @@
 // Copyright 2016 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2022 PingCAP, Inc.
 
 use std::mem::size_of;
 
@@ -43,6 +44,7 @@ impl WriteType {
             LockType::Delete => Some(WriteType::Delete),
             LockType::Lock => Some(WriteType::Lock),
             LockType::Pessimistic => None,
+            LockType::Shared => None,
         }
     }
 
