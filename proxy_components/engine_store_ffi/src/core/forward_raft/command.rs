@@ -16,6 +16,36 @@ use txn_types::TimeStamp;
 
 use crate::core::{common::*, ProxyForwarder};
 
+const SHARED_LOCK_FLAG: u8 = b'H';
+
+fn is_shared_lock_value(lock_bin: &[u8]) -> bool {
+    lock_bin.first().copied() == Some(SHARED_LOCK_FLAG)
+}
+
+fn push_write_put(write_cmds: &mut Vec<WriteCmd>, raw_key: &[u8], commit_ts: u64, value: &[u8]) {
+    let write_key = Key::from_raw(raw_key)
+        .append_ts(commit_ts.into())
+        .into_encoded();
+    write_cmds.push(WriteCmd::new(
+        write_key,
+        value.to_vec(),
+        WriteCmdType::Put,
+        ColumnFamilyType::Write,
+    ));
+}
+
+fn apply_shared_lock_modify(write_cmds: &mut Vec<WriteCmd>, modify: rlog::SharedLockModifyRef<'_>) {
+    match modify {
+        rlog::SharedLockModifyRef::WritePut {
+            key,
+            commit_ts,
+            value,
+        } => push_write_put(write_cmds, key, commit_ts, value),
+        rlog::SharedLockModifyRef::LockPut { .. }
+        | rlog::SharedLockModifyRef::LockDelete { .. } => {}
+    }
+}
+
 impl<T: Transport + 'static, ER: RaftEngine> ProxyForwarder<T, ER> {
     fn handle_error_apply(
         &self,
@@ -284,6 +314,13 @@ impl<T: Transport + 'static, ER: RaftEngine> ProxyForwarder<T, ER> {
             );
             return;
         }
+        if is_shared_lock_value(&lock_bin) {
+            warn!(
+                "skip shared lock while committing, region id {} key {:?}, commit ts {}, log index {}",
+                region_id, k, commit_ts, log_index,
+            );
+            return;
+        }
         let mut lock = txn_types::Lock::parse(&lock_bin).unwrap();
         let lock_key = Key::from_raw(k);
         if lock.lock_type == LockType::Lock || lock.lock_type == LockType::Pessimistic {
@@ -360,6 +397,11 @@ impl<T: Transport + 'static, ER: RaftEngine> ProxyForwarder<T, ER> {
             rlog::TYPE_COMMIT => cl.iterate_commit(|k, commit_ts| {
                 self.commit_lock(region_id, &mut write_cmds, index, k, commit_ts);
             }),
+            rlog::TYPE_SHARED_LOCK_MODIFIES => {
+                cl.iterate_shared_lock_modifies(|modify| {
+                    apply_shared_lock_modify(&mut write_cmds, modify);
+                });
+            }
             rlog::TYPE_ONE_PC => {
                 cl.iterate_one_pc(|k, v, is_extra, del_lock, start_ts, commit_ts| {
                     if is_extra {
@@ -409,21 +451,34 @@ impl<T: Transport + 'static, ER: RaftEngine> ProxyForwarder<T, ER> {
                     return true;
                 }
             }
-            rlog::TYPE_RESOLVE_LOCK => cl.iterate_resolve_lock(|tp, k, ts, del_lock| match tp {
-                rlog::TYPE_COMMIT => self.commit_lock(region_id, &mut write_cmds, index, k, ts),
-                rlog::TYPE_ROLLBACK => {
-                    if del_lock {
-                        Self::del_lock(&mut write_cmds, Key::from_raw(k));
+            rlog::TYPE_RESOLVE_LOCK => {
+                cl.iterate_resolve_lock_entries(|entry| match entry {
+                    rlog::ResolveLockLogEntry::Commit { key, commit_ts } => {
+                        self.commit_lock(region_id, &mut write_cmds, index, key, commit_ts)
                     }
-                }
-                _ => unreachable!("unexpected custom log type: {:?}", tp),
-            }),
+                    rlog::ResolveLockLogEntry::Rollback {
+                        key, delete_lock, ..
+                    } => {
+                        if delete_lock {
+                            Self::del_lock(&mut write_cmds, Key::from_raw(key));
+                        }
+                    }
+                    rlog::ResolveLockLogEntry::SharedLockModify(modify) => {
+                        apply_shared_lock_modify(&mut write_cmds, modify);
+                    }
+                });
+            }
             rlog::TYPE_SWITCH_MEM_TABLE => {}
             rlog::TYPE_TRIGGER_TRIM_OVER_BOUND => {}
             rlog::TYPE_TRIGGER_MAJOR_COMPACTION => {}
             rlog::TYPE_TXN_FILE_REF => {
                 let txn_file_ref = cl.get_txn_file_ref().unwrap();
                 self.exec_txn_file_ref(&mut write_cmds, region_id, txn_file_ref);
+            }
+            rlog::TYPE_SHARED_LOCK_WRITE_PUT
+            | rlog::TYPE_SHARED_LOCK_LOCK_PUT
+            | rlog::TYPE_SHARED_LOCK_LOCK_DELETE => {
+                apply_shared_lock_modify(&mut write_cmds, cl.get_shared_lock_modify());
             }
 
             _ => panic!("unknown custom log type"),
@@ -650,4 +705,54 @@ impl<T: Transport + 'static, ER: RaftEngine> ProxyForwarder<T, ER> {
 
 fn get_outer_key(key_prefix: &[u8], key: &InnerKey<'_>) -> Vec<u8> {
     [key_prefix, &key.deref()].concat()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_shared_lock_modify_forwards_only_write_put() {
+        let mut write_cmds = vec![];
+        apply_shared_lock_modify(
+            &mut write_cmds,
+            rlog::SharedLockModifyRef::LockPut {
+                key: b"lock_key",
+                value: b"lock_value",
+            },
+        );
+        apply_shared_lock_modify(
+            &mut write_cmds,
+            rlog::SharedLockModifyRef::LockDelete { key: b"lock_key" },
+        );
+        assert!(write_cmds.is_empty());
+
+        apply_shared_lock_modify(
+            &mut write_cmds,
+            rlog::SharedLockModifyRef::WritePut {
+                key: b"write_key",
+                commit_ts: 42,
+                value: b"write_value",
+            },
+        );
+
+        assert_eq!(write_cmds.len(), 1);
+        let cmd = &write_cmds[0];
+        assert_eq!(
+            cmd.key,
+            Key::from_raw(b"write_key")
+                .append_ts(42.into())
+                .into_encoded()
+        );
+        assert_eq!(cmd.val, b"write_value");
+        assert_eq!(cmd.cmd_type, WriteCmdType::Put);
+        assert_eq!(cmd.cf, ColumnFamilyType::Write);
+    }
+
+    #[test]
+    fn test_shared_lock_value_detection() {
+        assert!(is_shared_lock_value(b"Hshared-lock-wrapper"));
+        assert!(!is_shared_lock_value(b"Pordinary-lock"));
+        assert!(!is_shared_lock_value(b""));
+    }
 }
