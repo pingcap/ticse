@@ -79,6 +79,7 @@ const DEFAULT_MAX_STRING_OUTPUT_BYTES: usize = 32 * 1024 * 1024;
 const DEFAULT_MIN_STORED_ROW_DECODE_BYTES: u64 = DEFAULT_MAX_STRING_OUTPUT_BYTES as u64;
 const MAX_STORED_ROW_DECODE_BYTES_CAP: u64 = 64 * 1024 * 1024;
 const MAX_SELECTION_STRING_OUTPUT_BYTES_CAP: u64 = 64 * 1024 * 1024;
+const MAX_TO_CHAR_PATTERN_BYTES: usize = DEFAULT_MAX_STRING_OUTPUT_BYTES;
 const DATE_NEG_INFINITY_DAYS: i32 = i32::MIN;
 const DATE_POS_INFINITY_DAYS: i32 = i32::MAX;
 const DB9_DATA_PREFIX: &[u8] = b"d_";
@@ -1119,11 +1120,17 @@ fn validate_db9_to_char_request_surface(
                 .to_owned(),
         ));
     };
-    if !db9_to_char_pattern_supported(&pattern) {
+    if pattern.len() > MAX_TO_CHAR_PATTERN_BYTES {
         return Err(Error::Other(format!(
-            "DB9 function 'to_char' pattern '{}' is not supported by this codec surface",
-            pattern
+            "DB9 function 'to_char' pattern length {} exceeds maximum {} bytes",
+            pattern.len(),
+            MAX_TO_CHAR_PATTERN_BYTES
         )));
+    }
+    if !db9_to_char_pattern_supported(&pattern) {
+        return Err(Error::Other(
+            "DB9 function 'to_char' pattern is not supported by this codec surface".to_owned(),
+        ));
     }
     Ok(())
 }
@@ -4240,6 +4247,21 @@ fn request_surface_validates_temporal_pushdown_contract() {
     let err = validate_db9_request_expression_surface(&unsupported_to_char_source).unwrap_err();
     assert!(
         err.to_string().contains("does not support"),
+        "unexpected error: {}",
+        err
+    );
+
+    let oversized_to_char_pattern = test_db9_projection_request(test_db9_func_expr(
+        "to_char",
+        Db9TypeKind::Db9TypeKindText,
+        vec![
+            test_db9_column_expr(0, Db9TypeKind::Db9TypeKindTimestamp),
+            test_db9_text_const_expr(&"YYYY".repeat(MAX_TO_CHAR_PATTERN_BYTES / 4 + 1)),
+        ],
+    ));
+    let err = validate_db9_request_expression_surface(&oversized_to_char_pattern).unwrap_err();
+    assert!(
+        err.to_string().contains("pattern length"),
         "unexpected error: {}",
         err
     );

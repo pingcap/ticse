@@ -691,7 +691,7 @@ fn format_to_char_pattern(
     pattern: &str,
     dt: &chrono::NaiveDateTime,
 ) -> Result<String> {
-    let mut out = String::with_capacity(pattern.len());
+    let mut out = String::new();
     let mut i = 0;
     let mut in_quotes = false;
     while i < pattern.len() {
