@@ -11,8 +11,9 @@ readers build the right mental model before diving into feature docs or code.
 
 ## Why this architecture looks different from classic TiKV
 
-CSE inherits many ideas from TiKV, but it is not just a small variant of the
-original project. The main differences are structural:
+CSE inherits many ideas from [TiKV](https://github.com/tikv/tikv/), but it is
+not just a small variant of the original project. The main differences are
+structural:
 
 - persistent data is built around shared object storage rather than only local
   disk
