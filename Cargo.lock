@@ -8076,7 +8076,9 @@ dependencies = [
  "api_version",
  "async-trait",
  "bytes",
+ "chrono",
  "cpu-time",
+ "crossbeam",
  "dashmap 5.5.3",
  "fs2",
  "futures-timer",
@@ -8102,6 +8104,7 @@ dependencies = [
  "tikv-client",
  "tikv_util",
  "tokio",
+ "toml",
  "workspace-hack",
 ]
 

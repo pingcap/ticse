@@ -1,0 +1,49 @@
+worker-threads = 2
+rpc-slice-us = 5000
+duration = "10m"
+stats-print-interval = "5s"
+report-path = "report.html"
+
+[resource_control]
+enabled = true
+read-enabled = true
+max-read-cpu-ratio = 0.6
+stats-interval = "1s"
+window-size = "1m"
+
+[resource_control.cpu-throttle]
+enabled = true
+enable-burst = true
+enable-fair-allocation = true
+enable-dynamic-adjustment = true
+refill-interval = "100ms"
+high-watermark = 0.8
+low-watermark = 0.5
+fair-allocation-threshold = 0.7
+burst-threshold = 0.9
+
+[[keyspace-groups]]
+name = "idle"
+count = 98
+tasks = []
+
+[[keyspace-groups]]
+name = "oltp"
+
+[[keyspace-groups.tasks]]
+name = "steady"
+qps = 40
+concurrency = 4
+cpu-ms = 20
+
+[[keyspace-groups]]
+name = "burst"
+count = 1
+
+[[keyspace-groups.tasks]]
+name = "burst"
+qps = 3
+concurrency = 8
+cpu-ms = 150
+start-time = "2m"
+duration = "5m"

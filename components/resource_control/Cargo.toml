@@ -8,6 +8,7 @@ edition = "2021"
 api_version = { workspace = true }
 async-trait = { workspace = true }
 bytes = { workspace = true }
+chrono = { workspace = true }
 cpu-time = { workspace = true }
 dashmap = { workspace = true }
 fs2 = { workspace = true }
@@ -33,7 +34,9 @@ slog-global = { workspace = true }
 tikv-client = { workspace = true }
 tikv_util = { workspace = true }
 tokio = { workspace = true }
+toml = { workspace = true }
 workspace-hack = { version = "0.1", path = "../../workspace-hack" }
+crossbeam = { workspace = true }
 
 [dev-dependencies]
 test_util = { workspace = true }
