@@ -1,6 +1,8 @@
 // Copyright 2018 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2022 PingCAP, Inc.
 
+mod encryption_meta;
+mod encryption_meta_sync;
 use std::{
     borrow::Cow,
     convert::TryInto,
@@ -185,6 +187,24 @@ struct SyncRegionByIdRequest {
     pub region_id: u64,
     #[serde(default)]
     pub debug: bool,
+}
+
+use encryption_meta::{DeriveResult, EncryptionMetaGenMode, parse_and_validate_meta};
+pub use encryption_meta::{EncryptionMetaGenRequest, EncryptionMetaGenResponse};
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct EncryptionMetaSyncLatestRequest {
+    pub keyspace_id: u32,
+    pub region_id: u64,
+    pub current_file_id: u64,
+    pub next_file_id: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct EncryptionMetaSyncLatestResponse {
+    pub file_id: u64,
+    pub data_key_id: u32,
+    pub synced: bool,
 }
 
 pub struct StatusServer {
@@ -1078,7 +1098,7 @@ impl StatusServer {
 
     /// Request: /kvengine/files_with_type?filter=sst,sst_ia,txn,col
     /// Response: { "sst": [file_id1, file_id2], "blob": [file_id3], ... }
-    /// Note: currently support "sst" only.
+    /// Note: currently support "sst" and "sst_ia" only.
     fn dump_kvengine_files_with_type(
         req: Request<Body>,
         engine: &kvengine::Engine,
@@ -1091,16 +1111,28 @@ impl StatusServer {
         let filter_types: HashSet<&str> = filter_str.split(',').collect();
         let mut files_with_type: HashMap<String, HashSet<u64>> =
             HashMap::with_capacity(filter_types.len());
+        let need_sst = filter_types.contains("sst");
+        let need_sst_ia = filter_types.contains("sst_ia");
+        if !need_sst && !need_sst_ia {
+            return files_with_type;
+        }
+
         engine.get_all_shard_id_vers().iter().for_each(|id_ver| {
             let Some(shard) = engine.get_shard(id_ver.id) else {
                 return;
             };
-            if filter_types.contains("sst") {
-                let (local_files, _) = shard.get_local_sst_files();
+            let (local_files, ia_files) = shard.get_local_sst_files();
+            if need_sst {
                 files_with_type
                     .entry("sst".to_string())
                     .or_default()
                     .extend(local_files);
+            }
+            if need_sst_ia {
+                files_with_type
+                    .entry("sst_ia".to_string())
+                    .or_default()
+                    .extend(ia_files);
             }
         });
         files_with_type
@@ -2241,6 +2273,140 @@ impl StatusServer {
         }
     }
 
+    async fn generate_encryption_meta(
+        req: Request<Body>,
+        engine: kvengine::Engine,
+        pd_client: Arc<dyn PdClient>,
+    ) -> hyper::Result<Response<Body>> {
+        let body = hyper::body::to_bytes(req.into_body()).await?;
+
+        let request: EncryptionMetaGenRequest = match serde_json::from_slice(&body) {
+            Ok(r) => r,
+            Err(e) => {
+                return Ok(make_response(
+                    StatusCode::BAD_REQUEST,
+                    format!("invalid request body: {}", e),
+                ));
+            }
+        };
+
+        let shard = match engine.get_shard(request.region_id) {
+            Some(s) => s,
+            None => {
+                return Ok(make_response(
+                    StatusCode::NOT_FOUND,
+                    format!("shard {} not found", request.region_id),
+                ));
+            }
+        };
+
+        // Validate that region_id belongs to the specified keyspace_id
+        if shard.range.keyspace_id != request.keyspace_id {
+            return Ok(make_response(
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "region {} belongs to keyspace {}, not keyspace {}",
+                    request.region_id, shard.range.keyspace_id, request.keyspace_id
+                ),
+            ));
+        }
+
+        let existing_meta_bytes = shard.get_property(ENCRYPTION_META_KEY);
+
+        let existing_meta = match parse_and_validate_meta(existing_meta_bytes, request.keyspace_id)
+        {
+            Ok(meta) => meta,
+            Err(e) => {
+                return Ok(make_response(e.status_code(), e.to_string()));
+            }
+        };
+
+        let encryption_key_manager = engine.get_encryption_key_manager();
+        let result = match request.mode {
+            EncryptionMetaGenMode::RotateDataKey { max_data_key_age } => {
+                encryption_meta::derive_rotate_data_key(
+                    existing_meta,
+                    max_data_key_age,
+                    encryption_key_manager.as_ref(),
+                    &pd_client,
+                )
+                .await
+            }
+            EncryptionMetaGenMode::EnableCmek {
+                cmek_id,
+                vendor,
+                region,
+                endpoint,
+            } => {
+                encryption_meta::derive_enable_cmek(
+                    existing_meta,
+                    request.keyspace_id,
+                    cmek_id,
+                    vendor,
+                    region,
+                    endpoint,
+                    encryption_key_manager.as_ref(),
+                    &pd_client,
+                )
+                .await
+            }
+        };
+
+        // Handle derive result
+        let result = match result {
+            Ok(r) => r,
+            Err(e) => {
+                return Ok(make_response(e.status_code(), e.to_string()));
+            }
+        };
+
+        match result {
+            DeriveResult::NewMeta {
+                meta,
+                file_id,
+                data_key_id,
+                new_data_key_generated,
+            } => {
+                let mut opts = kvengine::dfs::Options::default();
+                opts.file_type = kvengine::dfs::FileType::EncryptionDict;
+                let content = meta.write_to_bytes().unwrap();
+
+                if let Err(e) = engine.core.fs.create(file_id, content.into(), opts).await {
+                    return Ok(make_response(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("failed to upload to S3: {}", e),
+                    ));
+                }
+
+                let response = EncryptionMetaGenResponse {
+                    file_id,
+                    data_key_id,
+                    new_data_key_generated,
+                };
+                Ok(Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(serde_json::to_string(&response).unwrap()))
+                    .unwrap())
+            }
+            DeriveResult::Skipped {
+                file_id,
+                data_key_id,
+            } => {
+                let response = EncryptionMetaGenResponse {
+                    file_id,
+                    data_key_id,
+                    new_data_key_generated: Some(false),
+                };
+                Ok(Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(serde_json::to_string(&response).unwrap()))
+                    .unwrap())
+            }
+        }
+    }
+
     async fn backup_rfengine(
         req: Request<Body>,
         ctx: &StatusContext,
@@ -3018,6 +3184,7 @@ impl StatusServer {
             stores_info: Arc::new(StoresInfo::new(self.pd_client.clone())),
             thread_pool: self.thread_pool.handle().clone(),
             region_info_accessor: self.region_info_accessor.clone(),
+            pd_client: self.pd_client.clone(),
         });
         // Start to serve.
         let server = builder.serve(make_service_fn(move |conn: &C| {
@@ -3196,8 +3363,14 @@ impl StatusServer {
                             }
                             (Method::GET | Method::POST, path) if path.starts_with("/recovery/") => {
                                 let data_dir = &ctx.cfg_controller.get_current().storage.data_dir;
-                                Self::handle_recovery(req, &ctx.kvengine, data_dir).await
-                            }
+                                Self::handle_recovery(req, &ctx.kvengine.clone(), data_dir).await
+                            },
+                            (Method::POST, path) if path.starts_with("/encryption/gen-meta") => {
+                                Self::generate_encryption_meta(req, ctx.kvengine.clone(), ctx.pd_client.clone()).await
+                            },
+                            (Method::POST, path) if path.starts_with("/encryption/sync-latest") => {
+                                Self::sync_latest_encryption_meta(req, ctx.kvengine.clone(), ctx.router.clone()).await
+                            },
                             _ => {
                                 is_unknown_path = true;
                                 Ok(make_response(StatusCode::NOT_FOUND, "path not found"))
@@ -3282,6 +3455,7 @@ struct StatusContext {
     stores_info: Arc<StoresInfo>,
     thread_pool: tokio::runtime::Handle,
     region_info_accessor: RegionInfoAccessor,
+    pd_client: Arc<dyn PdClient>,
 }
 
 // To unify TLS/Plain connection usage in start_serve function
@@ -3856,3 +4030,5 @@ mod tests {
         );
     }
 }
+#[cfg(test)]
+mod encryption_meta_gen_tests;
