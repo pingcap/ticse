@@ -622,10 +622,11 @@ impl TestCluster {
                     match block_on(c.cluster.get_pd_client().get_region_leader_by_id(region_id))
                         .unwrap()
                         .map(|v| v.1)
-                        .filter(|peer| peer.store_id != 0)
+                        // The leader may not be reported to PD yet, or may be reported
+                        // without a valid peer id, wait a while.
+                        .filter(|peer| peer.get_store_id() != 0 && peer.get_id() != 0)
                     {
                         Some(peer) => return Some(peer),
-                        // The leader may not be reported to PD yet, wait a while.
                         None => std::thread::sleep(Duration::from_millis(100)),
                     }
                 }
