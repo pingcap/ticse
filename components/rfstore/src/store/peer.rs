@@ -267,7 +267,7 @@ pub struct PeerStat {
     pub approximate_size: u64,
     pub approximate_keys: u64,
     pub approximate_kv_size: u64,
-    pub approximate_ia_kv_size: Option<u64>,
+    pub approximate_ia_kv_size: u64,
     pub approximate_columnar_size: u64,
     pub approximate_columnar_kv_size: u64,
 }
@@ -848,18 +848,6 @@ impl Peer {
         for Proposal { cb, .. } in self.proposals.queue.drain(..) {
             notify_req_region_removed(self.region_id, cb);
         }
-
-        PdRunner::set_storage_size_metric(
-            self.region().get_id(),
-            ApiV2::get_u32_keyspace_id_by_key(self.region().get_start_key()),
-            None,
-            None,
-            None,
-            self.get_store()
-                .engines
-                .kv
-                .get_shard(self.region().get_id()),
-        );
 
         info!(
             "peer destroy itself";
@@ -1615,17 +1603,6 @@ impl Peer {
                     }
                     self.reset_last_leader_committed_idx_tracking();
                     self.leader_lease.expire();
-                    PdRunner::set_storage_size_metric(
-                        self.region().get_id(),
-                        ApiV2::get_u32_keyspace_id_by_key(self.region().get_start_key()),
-                        None,
-                        None,
-                        None,
-                        self.get_store()
-                            .engines
-                            .kv
-                            .get_shard(self.region().get_id()),
-                    );
                 }
                 _ => {}
             }
