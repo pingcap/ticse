@@ -229,7 +229,7 @@ impl ColumnarScanner {
                         }
                     }
                     VectorValue::Enum(cv) => {
-                        let elems = self.reader.get_schema().columns[i].get_elems();
+                        let elems = column_info.get_elems();
                         for row_idx in 0..read_size {
                             cv.push(column_buf.get_value(row_idx).map(|mut v| {
                                 let value = v.get_u64_le();

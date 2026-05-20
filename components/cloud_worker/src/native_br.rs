@@ -2171,7 +2171,7 @@ pub mod v1x {
                         master_key,
                         TimeStamp::new(req.read_ts),
                     );
-                    let filter = build_export_table_filter(&req)?;
+                    let filter = build_table_filter(&req.table_filter, req.case_sensitive)?;
                     report_task_running(&progress_cx, task_id, "ResolveTables");
                     let tables = export_ctx
                         .load_resolved_export_tables(|db, table| {
@@ -2210,8 +2210,15 @@ pub mod v1x {
                     for table in tables {
                         start_export_progress_table(&progress_cx, task_id, &progress, &table);
                         let facts = export_ctx.publish_table(&table).await?;
-                        exported_tables.push(exported_parquet_table_statistics(&table, &facts));
-                        finish_export_progress_table(&progress_cx, task_id, &progress, &facts);
+                        let exported_table =
+                            exported_parquet_table_statistics(&table, &facts, Utc::now());
+                        finish_export_progress_table(
+                            &progress_cx,
+                            task_id,
+                            &progress,
+                            &exported_table,
+                        );
+                        exported_tables.push(exported_table);
                     }
                     export_ctx.clear_publish_progress_observer();
 
@@ -2506,27 +2513,22 @@ pub mod v1x {
     struct ListPackedBackupSchemasRequest {
         #[serde(flatten)]
         exotic: ExoticSource,
+        #[serde(default, with = "serde_with::rust::display_fromstr")]
+        case_sensitive: bool,
+        filter: Option<String>,
     }
 
     #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
     pub struct CreateExportParquetRequest {
         #[serde(with = "serde_with::rust::display_fromstr")]
         id: u64,
-        #[serde(alias = "read-ts", with = "serde_with::rust::display_fromstr")]
+        #[serde(with = "serde_with::rust::display_fromstr")]
         read_ts: u64,
         #[serde(flatten)]
         exotic: ExoticSource,
-        #[serde(
-            default,
-            alias = "warehouse-root",
-            skip_serializing_if = "Option::is_none"
-        )]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         warehouse_root: Option<String>,
-        #[serde(
-            default,
-            alias = "case-sensitive",
-            with = "serde_with::rust::display_fromstr"
-        )]
+        #[serde(default, with = "serde_with::rust::display_fromstr")]
         case_sensitive: bool,
         #[serde(default)]
         table_filter: Vec<String>,
@@ -2536,33 +2538,24 @@ pub mod v1x {
     struct CreateExportParquetQueryRequest {
         #[serde(with = "serde_with::rust::display_fromstr")]
         id: u64,
-        #[serde(alias = "read-ts", with = "serde_with::rust::display_fromstr")]
+        #[serde(with = "serde_with::rust::display_fromstr")]
         read_ts: u64,
         #[serde(flatten)]
         exotic: ExoticSource,
-        #[serde(
-            default,
-            alias = "warehouse-root",
-            skip_serializing_if = "Option::is_none"
-        )]
-        warehouse_root: Option<String>,
-        #[serde(
-            default,
-            alias = "case-sensitive",
-            with = "serde_with::rust::display_fromstr"
-        )]
-        case_sensitive: bool,
     }
 
     impl CreateExportParquetQueryRequest {
-        fn into_task_request(self, table_filter: Vec<String>) -> CreateExportParquetRequest {
+        fn into_task_request(
+            self,
+            body: CreateExportParquetRequestBody,
+        ) -> CreateExportParquetRequest {
             CreateExportParquetRequest {
                 id: self.id,
                 read_ts: self.read_ts,
                 exotic: self.exotic,
-                warehouse_root: self.warehouse_root,
-                case_sensitive: self.case_sensitive,
-                table_filter,
+                warehouse_root: body.warehouse_root,
+                case_sensitive: body.case_sensitive,
+                table_filter: body.filter,
             }
         }
     }
@@ -2571,6 +2564,10 @@ pub mod v1x {
     #[serde(deny_unknown_fields)]
     struct CreateExportParquetRequestBody {
         filter: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        warehouse_root: Option<String>,
+        #[serde(default, with = "serde_with::rust::display_fromstr")]
+        case_sensitive: bool,
     }
 
     #[derive(Serialize, Debug, Deserialize)]
@@ -2610,7 +2607,7 @@ pub mod v1x {
         pub tables: Vec<ExportedParquetTableStatistics>,
     }
 
-    #[derive(Serialize, Debug, Deserialize)]
+    #[derive(Clone, Serialize, Debug, Deserialize)]
     pub struct ExportedParquetTableStatistics {
         pub database_name: String,
         pub table_name: String,
@@ -2619,6 +2616,7 @@ pub mod v1x {
         pub parquet_files: usize,
         pub row_count: u64,
         pub parquet_bytes: u64,
+        pub exported_at: DateTime<Utc>,
     }
 
     #[derive(Clone, Serialize, Debug, Deserialize, PartialEq, Eq)]
@@ -3002,6 +3000,7 @@ pub mod v1x {
     fn exported_parquet_table_statistics(
         table: &packed_to_iceberg::ResolvedExportTable,
         facts: &PublishedIcebergTableFacts,
+        exported_at: DateTime<Utc>,
     ) -> ExportedParquetTableStatistics {
         ExportedParquetTableStatistics {
             database_name: table.database_name.clone(),
@@ -3011,6 +3010,7 @@ pub mod v1x {
             parquet_files: facts.statistics.parquet_files,
             row_count: facts.statistics.row_count,
             parquet_bytes: facts.statistics.parquet_bytes,
+            exported_at,
         }
     }
 
@@ -3022,10 +3022,10 @@ pub mod v1x {
     }
 
     impl ExportParquetProgressTotals {
-        fn add_statistics(&mut self, statistics: &PackedExportTableStatistics) {
-            self.parquet_files += statistics.parquet_files;
-            self.row_count += statistics.row_count;
-            self.parquet_bytes += statistics.parquet_bytes;
+        fn add_exported_table(&mut self, table: &ExportedParquetTableStatistics) {
+            self.parquet_files += table.parquet_files;
+            self.row_count += table.row_count;
+            self.parquet_bytes += table.parquet_bytes;
         }
     }
 
@@ -3065,6 +3065,7 @@ pub mod v1x {
         warehouse_root: String,
         target_tables: usize,
         completed_tables: usize,
+        exported_tables: Vec<ExportedParquetTableStatistics>,
         current_table: Option<ExportParquetCurrentTableProgress>,
         totals: ExportParquetProgressTotals,
     }
@@ -3075,6 +3076,7 @@ pub mod v1x {
                 warehouse_root,
                 target_tables,
                 completed_tables: 0,
+                exported_tables: Vec::new(),
                 current_table: None,
                 totals: ExportParquetProgressTotals::default(),
             }
@@ -3118,7 +3120,7 @@ pub mod v1x {
         progress: &Arc<Mutex<ExportParquetRunningProgress>>,
         event: &PackedExportProgressEvent,
     ) {
-        let step = match event {
+        match event {
             PackedExportProgressEvent::DataFilePipeline(event) => {
                 let Some(timing) = event.data_file_timing() else {
                     return;
@@ -3129,47 +3131,46 @@ pub mod v1x {
                     current.row_count += timing.row_count;
                     current.parquet_bytes += timing.parquet_bytes;
                 }
-                "WriteDataFiles"
             }
             PackedExportProgressEvent::DataWritten(event) => {
                 let mut progress = progress.lock().unwrap();
                 if let Some(current) = progress.current_table.as_mut() {
                     current.apply_statistics(&event.statistics);
                 }
-                "WriteMetadata"
             }
             PackedExportProgressEvent::MetadataWritten(event) => {
                 let mut progress = progress.lock().unwrap();
                 if let Some(current) = progress.current_table.as_mut() {
                     current.metadata_file = Some(event.metadata_file.clone().into());
                 }
-                "WriteMetadata"
             }
-        };
-        report_export_progress(cx, task_id, step, progress);
+        }
+        report_export_progress(cx, task_id, "PublishTable", progress);
     }
 
     fn finish_export_progress_table(
         cx: &BrContext,
         task_id: u64,
         progress: &Arc<Mutex<ExportParquetRunningProgress>>,
-        facts: &PublishedIcebergTableFacts,
+        exported_table: &ExportedParquetTableStatistics,
     ) {
         {
             let mut progress = progress.lock().unwrap();
             progress.completed_tables += 1;
-            progress.totals.add_statistics(&facts.statistics);
+            progress.totals.add_exported_table(exported_table);
+            progress.exported_tables.push(exported_table.clone());
             progress.current_table = None;
         }
         report_export_progress(cx, task_id, "PublishTable", progress);
     }
 
-    fn build_export_table_filter(
-        req: &CreateExportParquetRequest,
+    fn build_table_filter(
+        table_filter: &[String],
+        case_sensitive: bool,
     ) -> Result<Box<dyn table_filter::TableFilter>> {
-        let filter = table_filter::parse(&req.table_filter)
+        let filter = table_filter::parse(table_filter)
             .map_err(|err| Error::CheckError(format!("invalid table filter: {}", err)))?;
-        if req.case_sensitive {
+        if case_sensitive {
             Ok(Box::new(filter))
         } else {
             Ok(Box::new(filter.case_insensitive()))
@@ -3193,6 +3194,13 @@ pub mod v1x {
         ctx: HttpRequestContext,
     ) -> HttpResult<PackedBackupSchemasResponse> {
         let req: ListPackedBackupSchemasRequest = ctx.query_params()?;
+        let filter = req
+            .filter
+            .as_ref()
+            .map(|table_filter| {
+                build_table_filter(std::slice::from_ref(table_filter), req.case_sensitive)
+            })
+            .transpose()?;
         check_exotic_backup_path(&req.exotic.exotic_backup)?;
         let dfs = ctx
             .br
@@ -3206,11 +3214,17 @@ pub mod v1x {
         let dbs = export_ctx.load_schema().await?;
         let mut tables = Vec::new();
         for db in dbs {
+            let database_name = db.name.o;
             for table_info in db.tables {
-                tables.push(PackedBackupTableInfo {
-                    database_name: db.name.o.clone(),
-                    table_info,
-                });
+                if filter
+                    .as_ref()
+                    .is_none_or(|filter| filter.match_table(&database_name, &table_info.name.o))
+                {
+                    tables.push(PackedBackupTableInfo {
+                        database_name: database_name.clone(),
+                        table_info,
+                    });
+                }
             }
         }
         Ok(PackedBackupSchemasResponse {
@@ -3307,7 +3321,7 @@ pub mod v1x {
             [.., "task", "export_parquet", id] => {
                 ctx.request_params.insert("id".to_string(), id.to_string());
                 match method {
-                    Method::PUT | Method::POST => {
+                    Method::PUT => {
                         let res = handle_export_parquet(ctx)
                             .await
                             .json_with_status(StatusCode::CREATED);
@@ -3498,7 +3512,7 @@ pub mod v1x {
     async fn handle_export_parquet(mut ctx: HttpRequestContext) -> HttpResult<Task> {
         let query: CreateExportParquetQueryRequest = ctx.query_params()?;
         let body: CreateExportParquetRequestBody = ctx.json_body().await?;
-        let req = query.into_task_request(body.filter);
+        let req = query.into_task_request(body);
         check_exotic_backup_path(&req.exotic.exotic_backup)?;
         if req.table_filter.is_empty() {
             return Err(Error::CheckError(
@@ -4333,6 +4347,22 @@ pub mod test_utils {
             ))
         }
 
+        pub async fn list_packed_backup_schemas_with_table_filter(
+            &self,
+            exotic_path: &str,
+            filter: &str,
+        ) -> HttpResult<PackedBackupSchemasResponse> {
+            let mut ser = url::form_urlencoded::Serializer::new(String::new());
+            ser.append_pair("exotic_backup", exotic_path);
+            ser.append_pair("filter", filter);
+            let query = ser.finish();
+            Ok(box_try!(
+                self.inner
+                    .get(format!("api/v1/x/packed_backup/schemas?{query}"))
+                    .await
+            ))
+        }
+
         pub async fn export_parquet(
             &self,
             id: u64,
@@ -4344,19 +4374,21 @@ pub mod test_utils {
             let mut ser = url::form_urlencoded::Serializer::new(String::new());
             ser.append_pair("read_ts", &read_ts.to_string());
             ser.append_pair("exotic_backup", exotic_path);
-            if let Some(warehouse_root) = warehouse_root {
-                ser.append_pair("warehouse_root", warehouse_root);
-            }
             let query = ser.finish();
             #[derive(Serialize)]
             struct ExportParquetRequestBody<'a> {
                 filter: &'a [String],
+                #[serde(skip_serializing_if = "Option::is_none")]
+                warehouse_root: Option<&'a str>,
             }
             Ok(box_try!(
                 self.inner
                     .put(
                         format!("api/v1/x/task/export_parquet/{id}?{query}"),
-                        &ExportParquetRequestBody { filter: filters }
+                        &ExportParquetRequestBody {
+                            filter: filters,
+                            warehouse_root,
+                        }
                     )
                     .await
             ))

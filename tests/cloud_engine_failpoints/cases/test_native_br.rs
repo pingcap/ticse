@@ -844,6 +844,7 @@ fn test_native_br_export_parquet_all_types() {
     };
     let packed_backup = serde_json::from_value::<PackedBackupView>(info.clone()).unwrap();
 
+    let table_filter_rule = fixture.table_filter_rule();
     let schemas = runtime
         .block_on(br_cli.list_packed_backup_schemas(&packed_backup.path))
         .unwrap();
@@ -860,13 +861,28 @@ fn test_native_br_export_parquet_all_types() {
         table_schema.table_info.cols.as_ref().unwrap().len(),
         fixture.table.cols.as_ref().unwrap().len()
     );
+    let filtered_schemas =
+        runtime
+            .block_on(br_cli.list_packed_backup_schemas_with_table_filter(
+                &packed_backup.path,
+                &table_filter_rule,
+            ))
+            .unwrap();
+    assert_eq!(filtered_schemas.tables.len(), 1);
+    assert_eq!(filtered_schemas.tables[0].table_info.id, fixture.table.id);
+    let filtered_out_schemas = runtime
+        .block_on(
+            br_cli.list_packed_backup_schemas_with_table_filter(&packed_backup.path, "NoSuch.*"),
+        )
+        .unwrap();
+    assert!(filtered_out_schemas.tables.is_empty());
 
     let export_task = runtime
         .block_on(br_cli.export_parquet(
             102,
             packed_backup.backup_ts,
             &packed_backup.path,
-            &[fixture.table_filter_rule()],
+            std::slice::from_ref(&table_filter_rule),
             Some("tmp/native-br-export-parquet-all-types"),
         ))
         .unwrap();

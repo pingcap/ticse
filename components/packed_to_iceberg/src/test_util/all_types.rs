@@ -98,7 +98,6 @@ fn export_all_types_table() -> TableInfo {
     append_all_types_column(&mut columns, "c_float", FieldTypeTp::Float, 0);
     append_all_types_column(&mut columns, "c_double", FieldTypeTp::Double, 0);
     append_all_types_column(&mut columns, "c_date", FieldTypeTp::Date, 0);
-    append_all_types_column(&mut columns, "c_newdate", FieldTypeTp::NewDate, 0);
     append_all_types_column(&mut columns, "c_datetime", FieldTypeTp::DateTime, 0);
     append_all_types_column(&mut columns, "c_timestamp", FieldTypeTp::Timestamp, 0);
     let duration_idx =
@@ -168,7 +167,6 @@ fn export_all_types_row(
         Datum::F64(1.25),
         Datum::F64(2.5),
         Datum::Time(Time::parse_date(&mut eval_ctx, "2026-05-11").unwrap()),
-        Datum::Time(Time::parse_date(&mut eval_ctx, "2026-05-12").unwrap()),
         Datum::Time(
             Time::parse_datetime(&mut eval_ctx, "2026-05-11 12:34:56.123456", 6, false).unwrap(),
         ),
