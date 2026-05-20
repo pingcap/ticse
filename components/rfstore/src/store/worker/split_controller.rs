@@ -527,6 +527,11 @@ impl AutoSplitController {
                     .and_modify(|(cpu_time, _)| cpu_time.0 += record.cpu_time as f64)
                     .or_insert_with(|| (CpuUsage(record.cpu_time as f64), None));
                 // Calculate the (Region ID, Key Range) -> CPU Time.
+                // Adds the full cpu_time to every key range in the tag.
+                // For multi-range requests (e.g. batch_get, coprocessor) this might
+                // overestimate each range.
+                // Such over-estimation is consistent with classical TiKV.
+                // One possible alternative is to divide the CPU time by the number of ranges.
                 tag.raw_key_ranges.iter().for_each(|raw_key_range| {
                     region_key_range_cpu_time_map
                         .entry((RegionId(tag.region_id), raw_key_range))

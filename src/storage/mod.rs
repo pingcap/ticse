@@ -1205,7 +1205,13 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
                         .as_ref()
                         .and_then(|k| k.to_raw().ok())
                         .unwrap_or_default();
-                    vec![(start, end)]
+                    // Normalize to [lower, upper) so the raw range is always
+                    // start ≤ end regardless of scan direction.
+                    if reverse_scan {
+                        vec![(end, start)]
+                    } else {
+                        vec![(start, end)]
+                    }
                 })
                 .unwrap_or_default(),
         );
