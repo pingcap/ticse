@@ -34,8 +34,9 @@ pub struct LocalGcRunner {
 
 impl LocalGcRunner {
     pub fn new(config: LocalGcConfig, ia_mgr: IaManager, meta_paths: Arc<Vec<PathBuf>>) -> Self {
-        // Cloud worker treats every IA file as not-live, so keep using the
-        // existing `meta-lifetime` config as its local cleanup timeout.
+        // Cloud worker has no rfstore state to classify live/protected files,
+        // so all local IA files are GCed through the not-live path. Reuse its
+        // existing `meta-lifetime` value as the timeout passed to that path.
         let local_file_gc_timeout = config.ia.meta_lifetime;
         let ia_runner = IaGcRunner::new(
             config.ia.clone(),
