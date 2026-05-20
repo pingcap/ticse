@@ -6,7 +6,9 @@ use async_trait::async_trait;
 use aws_config::BehaviorVersion;
 use aws_credential_types::provider::{error::CredentialsError, ProvideCredentials};
 use aws_sdk_kms::{
-    operation::{decrypt::DecryptError, generate_data_key::GenerateDataKeyError},
+    operation::{
+        decrypt::DecryptError, encrypt::EncryptError, generate_data_key::GenerateDataKeyError,
+    },
     primitives::Blob,
     types::DataKeySpec,
     Client,
@@ -127,6 +129,25 @@ impl KmsProvider for AwsKms {
                 })
             })
     }
+
+    async fn encrypt_data_key(&self, plaintext: &[u8]) -> Result<EncryptedKey> {
+        let mut request = self
+            .client
+            .encrypt()
+            .key_id(self.current_key_id.deref().clone())
+            .plaintext(Blob::new(plaintext.to_vec()));
+        for (key, value) in &self.encryption_context {
+            request = request.encryption_context(key.as_str(), value.as_str());
+        }
+        request
+            .send()
+            .await
+            .map_err(classify_encrypt_error)
+            .and_then(|response| {
+                let ciphertext_key = response.ciphertext_blob().unwrap().as_ref().to_vec();
+                EncryptedKey::new(ciphertext_key)
+            })
+    }
 }
 
 fn classify_generate_data_key_error(err: SdkError<GenerateDataKeyError>) -> Error {
@@ -153,6 +174,22 @@ fn classify_decrypt_error(err: SdkError<DecryptError>) -> Error {
             }
             DecryptError::DependencyTimeoutException(_) => Error::ApiTimeout(verbose(err)),
             DecryptError::KmsInternalException(_) => Error::ApiInternal(verbose(err)),
+            _ => Error::KmsError(KmsError::Other(verbose(err))),
+        }
+    } else {
+        classify_error(err)
+    }
+}
+
+fn classify_encrypt_error(err: SdkError<EncryptError>) -> Error {
+    if let SdkError::ServiceError(service_err) = &err {
+        match &service_err.err() {
+            EncryptError::NotFoundException(_) => Error::ApiNotFound(verbose(err)),
+            EncryptError::InvalidKeyUsageException(_) => {
+                Error::KmsError(KmsError::Other(verbose(err)))
+            }
+            EncryptError::DependencyTimeoutException(_) => Error::ApiTimeout(verbose(err)),
+            EncryptError::KmsInternalException(_) => Error::ApiInternal(verbose(err)),
             _ => Error::KmsError(KmsError::Other(verbose(err))),
         }
     } else {
@@ -304,6 +341,52 @@ mod tests {
 
         let plaintext = aws_kms.decrypt_data_key(&data_key.encrypted).await.unwrap();
         assert_eq!(plaintext, key_contents);
+
+        client.assert_requests_match(&[]);
+    }
+
+    #[tokio::test]
+    async fn test_aws_kms_encrypt_data_key() {
+        let plaintext = vec![9u8; 32];
+        let ciphertext = b"ciphertext-blob";
+        let encryption_context =
+            BTreeMap::from([("ExternalId".to_string(), "customer-84".to_string())]);
+        let config = Config {
+            key_id: KeyId::new("test_key_id".to_string()).unwrap(),
+            vendor: String::new(),
+            location: Location {
+                region: "cn-north-1".to_string(),
+                endpoint: String::new(),
+            },
+            encryption_context,
+        };
+
+        let req = format!(
+            "{{\"EncryptionContext\":{{\"ExternalId\":\"customer-84\"}},\"KeyId\":\"test_key_id\",\"Plaintext\":\"{}\"}}",
+            base64::encode(plaintext.clone())
+        );
+        let resp = format!(
+            "{{\"KeyId\":\"test_key_id\",\"CiphertextBlob\":\"{}\",\"EncryptionAlgorithm\":\"SYMMETRIC_DEFAULT\"}}",
+            base64::encode(ciphertext)
+        );
+
+        let client = StaticReplayClient::new(vec![ReplayEvent::new(
+            http::Request::builder()
+                .method("POST")
+                .uri(Uri::from_static("https://kms.cn-north-1.amazonaws.com.cn/"))
+                .body(SdkBody::from(req))
+                .unwrap(),
+            http::Response::builder()
+                .status(200)
+                .body(SdkBody::from(resp))
+                .unwrap(),
+        )]);
+
+        let creds = Credentials::from_keys("abc", "xyz", None);
+        let aws_kms = AwsKms::new_with_creds_client(config, client.clone(), creds).unwrap();
+
+        let encrypted = aws_kms.encrypt_data_key(&plaintext).await.unwrap();
+        assert_eq!(encrypted, EncryptedKey::new(ciphertext.to_vec()).unwrap());
 
         client.assert_requests_match(&[]);
     }

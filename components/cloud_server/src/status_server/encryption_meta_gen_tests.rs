@@ -54,6 +54,7 @@ fn sample_encryption_cfg(cmek_id: &str) -> KeyspaceEncryptionConfig {
         enabled: true,
         cmek_id: Some(cmek_id.to_string()),
         vendor: Some("test".to_string()),
+        encryption_context: BTreeMap::from([("ExternalId".to_string(), "customer-42".to_string())]),
         ..Default::default()
     }
 }
@@ -321,6 +322,125 @@ fn test_enable_cmek_success_allocates_tso_and_sets_master_key() {
 }
 
 #[test]
+fn test_switch_cmek_meta_missing_does_not_allocate_tso() {
+    let encryption_key_manager = EncryptionKeyManager::new();
+    let pd_client = Arc::new(TestPdClient::new(3000));
+    let pd_client_dyn: Arc<dyn PdClient> = pd_client.clone();
+
+    let err = match block_on(encryption_meta::derive_switch_cmek(
+        None,
+        9,
+        "test-cmek-key-2".to_string(),
+        "test".to_string(),
+        Some("us-east-1".to_string()),
+        Some("test-endpoint-2".to_string()),
+        BTreeMap::new(),
+        &encryption_key_manager,
+        &pd_client_dyn,
+    )) {
+        Ok(_) => panic!("expected not_found error"),
+        Err(err) => err,
+    };
+
+    assert_eq!(err.status_code(), hyper::StatusCode::NOT_FOUND);
+    assert_eq!(pd_client.calls(), 0);
+}
+
+#[test]
+fn test_switch_cmek_success_rewrites_only_master_key() {
+    let encryption_key_manager = EncryptionKeyManager::new();
+    let pd_client = Arc::new(TestPdClient::new(3000));
+    let pd_client_dyn: Arc<dyn PdClient> = pd_client.clone();
+
+    let keyspace_id = 9;
+    let base_meta = block_on(rfstore::store::worker::build_encryption_meta(
+        keyspace_id,
+        100,
+        &sample_encryption_cfg("test-cmek-key-1"),
+        encryption_key_manager.get_runtime(),
+    ))
+    .unwrap();
+    let old_current = base_meta.get_current().clone();
+    let old_data_keys = base_meta.get_data_keys().clone();
+    let old_master_key = base_meta.get_master_key().clone();
+    let new_encryption_context =
+        BTreeMap::from([("ExternalId".to_string(), "customer-84".to_string())]);
+
+    let res = match block_on(encryption_meta::derive_switch_cmek(
+        Some(base_meta),
+        keyspace_id,
+        "test-cmek-key-2".to_string(),
+        "test".to_string(),
+        Some("us-east-1".to_string()),
+        Some("test-endpoint-2".to_string()),
+        new_encryption_context.clone(),
+        &encryption_key_manager,
+        &pd_client_dyn,
+    )) {
+        Ok(res) => res,
+        Err(err) => panic!("expected Ok, got {}", err),
+    };
+
+    match res {
+        DeriveResult::NewMeta {
+            meta,
+            file_id,
+            data_key_id,
+            new_data_key_generated,
+        } => {
+            assert_eq!(new_data_key_generated, None);
+            assert_eq!(file_id, 3000);
+            assert_eq!(data_key_id, old_current.get_data_key_id());
+            assert_eq!(meta.get_current().get_file_id(), file_id);
+            assert_eq!(
+                meta.get_current().get_data_key_id(),
+                old_current.get_data_key_id()
+            );
+            assert_eq!(
+                meta.get_current().get_created_at(),
+                old_current.get_created_at()
+            );
+            assert_eq!(meta.get_data_keys(), &old_data_keys);
+            assert_eq!(meta.get_history().len(), 1);
+            assert_eq!(
+                meta.get_history().first().unwrap().get_file_id(),
+                old_current.get_file_id()
+            );
+            assert_eq!(
+                meta.get_history().first().unwrap().get_data_key_id(),
+                old_current.get_data_key_id()
+            );
+            assert_eq!(meta.get_master_key().get_cmek_id(), "test-cmek-key-2");
+            assert_eq!(meta.get_master_key().get_vendor(), "test");
+            assert_eq!(meta.get_master_key().get_region(), "us-east-1");
+            assert_eq!(meta.get_master_key().get_endpoint(), "test-endpoint-2");
+            assert_eq!(
+                master_key_encryption_context(meta.get_master_key()),
+                new_encryption_context
+            );
+
+            let old_plaintext = encryption_key_manager
+                .get_or_decrypt_master_key(&{
+                    let mut meta = kvenginepb::EncryptionMeta::default();
+                    meta.keyspace_id = keyspace_id;
+                    meta.set_master_key(old_master_key);
+                    meta
+                })
+                .unwrap()
+                .export();
+            let new_plaintext = encryption_key_manager
+                .get_or_decrypt_master_key(&meta)
+                .unwrap()
+                .export();
+            assert_eq!(old_plaintext, new_plaintext);
+        }
+        DeriveResult::Skipped { .. } => panic!("expected switch_cmek to create new meta"),
+    }
+
+    assert_eq!(pd_client.calls(), 1);
+}
+
+#[test]
 fn test_response_serialization_omits_new_data_key_generated_when_none() {
     let response = EncryptionMetaGenResponse {
         file_id: 1,
@@ -343,7 +463,9 @@ fn test_request_deserialization_rotate_data_key_defaults() {
         EncryptionMetaGenMode::RotateDataKey { max_data_key_age } => {
             assert!(max_data_key_age.is_none())
         }
-        EncryptionMetaGenMode::EnableCmek { .. } => panic!("unexpected mode"),
+        EncryptionMetaGenMode::EnableCmek { .. } | EncryptionMetaGenMode::SwitchCmek { .. } => {
+            panic!("unexpected mode")
+        }
     }
 }
 
@@ -375,6 +497,39 @@ fn test_request_deserialization_enable_cmek() {
                 ])
             );
         }
-        EncryptionMetaGenMode::RotateDataKey { .. } => panic!("unexpected mode"),
+        EncryptionMetaGenMode::RotateDataKey { .. } | EncryptionMetaGenMode::SwitchCmek { .. } => {
+            panic!("unexpected mode")
+        }
+    }
+}
+
+#[test]
+fn test_request_deserialization_switch_cmek() {
+    let request: EncryptionMetaGenRequest = serde_json::from_str(
+        r#"{"keyspace_id":1,"region_id":2,"mode":"switch_cmek","cmek_id":"k2","vendor":"test","region":"us-east-1","endpoint":"e2","encryption_context":{"ExternalId":"customer-84"}}"#,
+    )
+    .unwrap();
+    assert_eq!(request.keyspace_id, 1);
+    assert_eq!(request.region_id, 2);
+    match request.mode {
+        EncryptionMetaGenMode::SwitchCmek {
+            cmek_id,
+            vendor,
+            region,
+            endpoint,
+            encryption_context,
+        } => {
+            assert_eq!(cmek_id, "k2");
+            assert_eq!(vendor, "test");
+            assert_eq!(region.as_deref(), Some("us-east-1"));
+            assert_eq!(endpoint.as_deref(), Some("e2"));
+            assert_eq!(
+                encryption_context,
+                BTreeMap::from([("ExternalId".to_string(), "customer-84".to_string())])
+            );
+        }
+        EncryptionMetaGenMode::RotateDataKey { .. } | EncryptionMetaGenMode::EnableCmek { .. } => {
+            panic!("unexpected mode")
+        }
     }
 }

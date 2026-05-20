@@ -39,7 +39,7 @@ use crate::{
             ColumnarReader, ColumnarRowTableReader, ColumnarTableReader, Schema, SchemaBuf,
             SchemaFile, HANDLE_COL_ID,
         },
-        memtable::{CfTable, Hint, SkipList, WriteBatch},
+        memtable::{skl_ext::SkipListExt, CfTable, Hint, SkipList, WriteBatch},
         sstable::{L0Table, SsTable},
         table,
         vector_index::VectorItemsReader,
@@ -116,6 +116,21 @@ pub struct AccessDetails {
     /// Ln file ID, if the access path hit a level table.
     pub ln_file_id: Option<u64>,
 }
+
+#[derive(Default, Debug, Clone, Copy)]
+pub struct TsFilterStats {
+    pub candidate_memtables: usize,
+    pub candidate_l0s: usize,
+    pub candidate_stables: usize,
+    pub pruned_memtables_by_max_ts: usize,
+    pub pruned_l0s_by_max_ts: usize,
+    pub pruned_stables_by_max_ts: usize,
+    pub surviving_memtables: usize,
+    pub surviving_l0s: usize,
+    pub surviving_stables: usize,
+}
+
+pub type ExtraCfPrunedIterStats = TsFilterStats;
 
 #[derive(Clone)]
 pub struct SnapAccess {
@@ -472,6 +487,7 @@ impl SnapAccessCore {
             read_ts,
             key,
             val: table::Value::new(),
+            skipped_tombstones: 0,
             inner: self
                 .new_table_iterator(cf, reversed, fill_cache, None)
                 .await,
@@ -504,6 +520,7 @@ impl SnapAccessCore {
             read_ts: self.get_read_ts(cf, read_ts),
             key,
             val: table::Value::new(),
+            skipped_tombstones: 0,
             inner: self
                 .new_table_iterator(cf, reversed, fill_cache, None)
                 .await,
@@ -529,6 +546,7 @@ impl SnapAccessCore {
             read_ts: self.get_read_ts(cf, read_ts),
             key,
             val: table::Value::new(),
+            skipped_tombstones: 0,
             inner: self.new_mem_table_iterator(cf, reversed),
             blob_prefetcher: None,
             data,
@@ -551,6 +569,7 @@ impl SnapAccessCore {
             read_ts: self.get_read_ts(WRITE_CF, None),
             key,
             val: table::Value::new(),
+            skipped_tombstones: 0,
             inner: self.new_delta_write_iterator(since_ts),
             blob_prefetcher,
             data,
@@ -819,37 +838,134 @@ impl SnapAccessCore {
     #[maybe_async::both]
     pub async fn new_delta_write_iterator(&self, since_ts: u64) -> Box<dyn table::Iterator> {
         self.check_sync(WRITE_CF).await;
-        let sync_merge_iter: Box<dyn table::Iterator> = {
-            let mut iters: Vec<Box<dyn table::Iterator>> = Vec::new();
-            for mem_tbl in &self.data.mem_tbls {
-                if mem_tbl.data_max_ts() > since_ts {
-                    iters.push(mem_tbl.get_cf(WRITE_CF).new_delta_write_iterator(since_ts));
-                }
-            }
-            for l0 in &self.data.l0_tbls {
-                if let Some(tbl) = &l0.get_cf(WRITE_CF) {
-                    if tbl.max_ts > since_ts {
-                        iters.push(tbl.new_iterator(false, true));
-                    }
-                }
-            }
-            Box::new(AsyncMergeIterator::new(iters, false, true)) as _
-        };
-
-        let mut iters = vec![sync_merge_iter];
-
-        let scf = self.data.get_cf(WRITE_CF);
-        for lh in scf.levels.as_slice() {
-            if lh.tables.len() == 0 || lh.max_ts < since_ts {
-                continue;
-            }
-            if lh.tables.len() == 1 {
-                iters.push(lh.tables[0].new_iterator(false, true));
-                continue;
-            }
-            iters.push(Box::new(ConcatIterator::new(lh.clone(), false, true)));
-        }
+        let mut stats = TsFilterStats::default();
+        let iters = self.collect_cf_iters_above_ts(
+            WRITE_CF,
+            since_ts,
+            None,
+            true,
+            |skl: &SkipListExt, ts| skl.new_delta_write_iterator(ts),
+            &mut stats,
+        );
         Box::new(AsyncMergeIterator::new(iters, false, false))
+    }
+
+    pub fn build_pruned_extra_cf_iter(
+        &self,
+        raw_key: &[u8],
+        threshold: u64,
+        fill_cache: bool,
+        stats: &mut TsFilterStats,
+    ) -> Box<dyn table::Iterator> {
+        self.check_sync(EXTRA_CF);
+
+        let prefix_bound = ExtraCfPrefixBound::new(raw_key);
+        let data_bound = prefix_bound.as_data_bound();
+        let iters = self.collect_cf_iters_above_ts(
+            EXTRA_CF,
+            threshold,
+            Some(&data_bound),
+            fill_cache,
+            |skl: &SkipListExt, _| skl.new_iterator(false),
+            stats,
+        );
+        table::new_merge_iterator(iters, false)
+    }
+
+    fn collect_cf_iters_above_ts(
+        &self,
+        cf: usize,
+        ts_threshold: u64,
+        key_bound: Option<&DataBound<'_>>,
+        fill_cache: bool,
+        make_mem_iter: impl Fn(&SkipListExt, u64) -> Box<dyn table::Iterator>,
+        stats: &mut TsFilterStats,
+    ) -> Vec<Box<dyn table::Iterator>> {
+        let mut iters: Vec<Box<dyn table::Iterator>> = Vec::new();
+
+        for (i, mem_tbl) in self.data.mem_tbls.iter().enumerate() {
+            let cf_skl = mem_tbl.get_cf(cf);
+            if cf_skl.is_empty() {
+                continue;
+            }
+            stats.candidate_memtables += 1;
+            // The writable memtable (index 0) is never pruned: `data_max_ts`
+            // is updated after entries are inserted into the skiplist, so a
+            // concurrent reader could observe a stale upper bound.  Frozen
+            // memtables (index > 0) are immutable and safe to prune.
+            if i > 0 && cf_skl.data_max_ts() <= ts_threshold {
+                stats.pruned_memtables_by_max_ts += 1;
+                continue;
+            }
+            stats.surviving_memtables += 1;
+            iters.push(make_mem_iter(cf_skl, ts_threshold));
+        }
+
+        for l0 in &self.data.l0_tbls {
+            let Some(tbl) = l0.get_cf(cf) else {
+                continue;
+            };
+            if let Some(bound) = key_bound {
+                let bound =
+                    DataBound::new(bound.lower_bound, bound.upper_bound, bound.upper_inclusive);
+                if !tbl.data_bound().overlap_bound(bound) {
+                    continue;
+                }
+            }
+            stats.candidate_l0s += 1;
+            if tbl.max_ts <= ts_threshold {
+                stats.pruned_l0s_by_max_ts += 1;
+                continue;
+            }
+            stats.surviving_l0s += 1;
+            iters.push(tbl.new_iterator(false, fill_cache));
+        }
+
+        let scf = self.data.get_cf(cf);
+        for lh in scf.levels.as_slice() {
+            if lh.tables.is_empty() {
+                continue;
+            }
+            // Keep the stable-level filter conservative at the equality boundary:
+            // if `max_ts == ts_threshold`, this level cannot produce `version >
+            // ts_threshold`, but preserving the legacy include-on-equality
+            // behavior avoids changing delta-scan source selection. The cost is
+            // only extra scanning of a no-match level/table.
+            if key_bound.is_none() && lh.max_ts < ts_threshold {
+                stats.candidate_stables += lh.tables.len();
+                stats.pruned_stables_by_max_ts += lh.tables.len();
+                continue;
+            }
+            let (left, right) = if let Some(bound) = key_bound {
+                bound.get_overlap_data_sets(&lh.tables)
+            } else {
+                (0, lh.tables.len())
+            };
+            if left == right {
+                continue;
+            }
+            let mut level_tables = Vec::with_capacity(right.saturating_sub(left));
+            for tbl in &lh.tables[left..right] {
+                stats.candidate_stables += 1;
+                if tbl.max_ts < ts_threshold {
+                    stats.pruned_stables_by_max_ts += 1;
+                    continue;
+                }
+                stats.surviving_stables += 1;
+                level_tables.push(tbl.clone());
+            }
+            match level_tables.len() {
+                0 => {}
+                1 => iters.push(level_tables.pop().unwrap().new_iterator(false, fill_cache)),
+                _ => iters.push(Box::new(ConcatIterator::new_with_tables(
+                    level_tables,
+                    false,
+                    fill_cache,
+                ))),
+            }
+        }
+
+        iters
     }
 
     pub fn iter_tables(&self, cf: usize, mut f: impl FnMut(TableRef<'_>)) {
@@ -1173,6 +1289,7 @@ impl SnapAccessCore {
             read_ts: start_ts,
             key,
             val: table::Value::new(),
+            skipped_tombstones: 0,
             inner: merge_iter,
             blob_prefetcher: None,
             data,
@@ -1740,12 +1857,40 @@ impl SnapAccessCore {
     async fn check_sync_async(&self, _: usize) {}
 }
 
+struct ExtraCfPrefixBound {
+    lower: OwnedInnerKey,
+    upper: OwnedInnerKey,
+}
+
+impl ExtraCfPrefixBound {
+    // This helper accepts the raw user key, not the full EXTRA_CF key.
+    // EXTRA_CF physical keys are encoded as `raw_key + !start_ts`,
+    // so pruning by key prefix needs the timestamp-free raw key to cover
+    // all status records for the same user key.
+    // `OwnedInnerKey::new` normalizes the raw outer key into the table-layer inner
+    // key before comparing it with table data bounds. This relies on TiDB
+    // mem-comparable keys being prefix-free.
+    fn new(raw_key: &[u8]) -> Self {
+        let lower = OwnedInnerKey::new(Bytes::copy_from_slice(raw_key));
+        let mut upper_buf = Vec::with_capacity(raw_key.len() + U64_SIZE);
+        upper_buf.extend_from_slice(raw_key);
+        upper_buf.resize(raw_key.len() + U64_SIZE, 0xFF);
+        let upper = OwnedInnerKey::new(Bytes::from(upper_buf));
+        Self { lower, upper }
+    }
+
+    fn as_data_bound(&self) -> DataBound<'_> {
+        DataBound::new(self.lower.as_ref(), self.upper.as_ref(), true)
+    }
+}
+
 pub struct Iterator {
     all_versions: bool,
     reversed: bool,
     read_ts: u64,
     pub(crate) key: BytesMut,
     val: table::Value,
+    skipped_tombstones: usize,
     pub(crate) inner: Box<dyn table::Iterator>,
     blob_prefetcher: Option<BlobPrefetcher>,
     data: ShardData,
@@ -1789,6 +1934,16 @@ impl Iterator {
         self.key.starts_with(prefix)
     }
 
+    /// Returns and clears the number of internal tombstones skipped since the
+    /// previous call.
+    ///
+    /// Call this right after seek/range-positioning or next-style operations so
+    /// the caller can attribute the skipped tombstones to the matching scan
+    /// statistic bucket.
+    pub fn take_skipped_tombstones(&mut self) -> usize {
+        std::mem::take(&mut self.skipped_tombstones)
+    }
+
     #[maybe_async::both]
     pub async fn next(&mut self) {
         let timer = Instant::now();
@@ -1827,6 +1982,7 @@ impl Iterator {
                 continue;
             }
             if self.inner.value().is_deleted() {
+                self.skipped_tombstones += 1;
                 next!(self.inner).await;
                 continue;
             }

@@ -10,7 +10,7 @@ use std::{
     path::{Path, PathBuf},
     ptr::NonNull,
     sync::{
-        atomic::{AtomicU32, Ordering},
+        atomic::{AtomicU32, AtomicU64, Ordering},
         Arc,
     },
     thread::JoinHandle,
@@ -18,6 +18,7 @@ use std::{
 };
 
 use bytes::{Buf, BufMut};
+use fail::fail_point;
 use file_system::open_direct_file;
 use tikv_util::{
     error, info,
@@ -284,6 +285,8 @@ pub(crate) fn check_wal_header(dir: &Path, epoch_id: u32) -> Result<WalHeader> {
 
 pub(crate) struct WalWriter {
     pub(crate) dir: PathBuf,
+    #[cfg_attr(not(feature = "failpoints"), allow(dead_code))]
+    pub(crate) engine_id: Arc<AtomicU64>,
     pub(crate) version: Version,
     pub(crate) epoch_id: u32,
     pub(crate) wal_size: usize,
@@ -303,6 +306,7 @@ pub(crate) struct WalWriter {
 impl WalWriter {
     pub(crate) fn new(
         dir: &Path,
+        engine_id: Arc<AtomicU64>,
         cfg: &Config,
         compacted_epoch: Arc<AtomicU32>,
         writer_type: WriterType,
@@ -320,6 +324,7 @@ impl WalWriter {
         let max_batch_size = cfg.max_batch_size.0 as usize;
         Self {
             dir: dir.to_path_buf(),
+            engine_id,
             version,
             epoch_id: 0,
             wal_size: DmaBuffer::aligned_len(wal_size),
@@ -437,6 +442,11 @@ impl WalWriter {
         }
 
         let timer = Instant::now();
+        fail_point!(
+            "rfengine::wal_write_before_write_on_store_1",
+            self.engine_id.load(Ordering::SeqCst) == 1,
+            |_| unreachable!("this failpoint is only used for sleep injection")
+        );
         self.file().write_all_at(self.buf.as_ref(), self.file_off)?;
         let write_duration = timer.saturating_elapsed();
         Self::maybe_log_slow_write(write_duration, aligned_len);
@@ -859,7 +869,7 @@ mod tests {
 
     use super::DmaBuffer;
     use crate::{
-        compact_worker::wal_file_name,
+        bg_service_worker::wal_file_name,
         config::Config,
         iterator::WalIterator,
         test_util::{

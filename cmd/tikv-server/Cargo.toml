@@ -29,6 +29,7 @@ test-engines-panic = ["server/test-engines-panic"]
 nortcheck = ["server/nortcheck"]
 
 pprof-fp = ["tikv/pprof-fp"]
+testexport = ["tikv/testexport"]
 
 [dependencies]
 clap = "2.32"

@@ -417,11 +417,13 @@ impl EncryptionConfChangeManager {
 
         // Keyspaces created with CMEK already have shard-level encryption meta,
         // but PD may still show `current_file_id=0` until the first explicit
-        // rotation backfills it. For rotate-data-key, resolve the real current
-        // file id from the anchor region and feed that into the existing
-        // current/next rollout state machine.
-        if matches!(mode, EncryptionMetaGenMode::RotateDataKey { .. })
-            && effective_current_file_id == 0
+        // rotation or CMEK switch backfills it. For rotate-data-key and
+        // switch-cmek, resolve the real current file id from the anchor region
+        // and feed that into the existing current/next rollout state machine.
+        if matches!(
+            mode,
+            EncryptionMetaGenMode::RotateDataKey { .. } | EncryptionMetaGenMode::SwitchCmek { .. }
+        ) && effective_current_file_id == 0
         {
             let cmek_enabled = status
                 .encryption_config
@@ -636,16 +638,37 @@ impl EncryptionConfChangeManager {
             Some(owner_store_id.to_string()),
         );
 
-        if let EncryptionMetaGenMode::EnableCmek {
-            cmek_id,
-            vendor,
-            region,
-            endpoint,
-            encryption_context,
-        } = mode
-        {
-            let encryption_cfg =
-                build_enable_cmek_config(cmek_id, vendor, region, endpoint, encryption_context);
+        let encryption_cfg = match mode {
+            EncryptionMetaGenMode::EnableCmek {
+                cmek_id,
+                vendor,
+                region,
+                endpoint,
+                encryption_context,
+            } => Some(build_enable_cmek_config(
+                cmek_id,
+                vendor,
+                region,
+                endpoint,
+                encryption_context,
+            )),
+            EncryptionMetaGenMode::SwitchCmek {
+                cmek_id,
+                vendor,
+                region,
+                endpoint,
+                encryption_context,
+            } => Some(build_switch_cmek_config(
+                cmek_id,
+                vendor,
+                region,
+                endpoint,
+                encryption_context,
+            )),
+            EncryptionMetaGenMode::RotateDataKey { .. } => None,
+        };
+
+        if let Some(encryption_cfg) = encryption_cfg {
             let encryption_json = encryption_cfg.to_pd_config_value().map_err(|e| {
                 EncryptionConfChangeError::failed(format!(
                     "failed to serialize encryption config: {}",
@@ -674,7 +697,7 @@ impl EncryptionConfChangeManager {
         req: GenMetaRequest,
     ) -> Result<GenMetaResult, EncryptionConfChangeError> {
         // Orchestrates a gen-meta operation:
-        // 1) treat as a no-op if EnableCmek matches the CMEK config in PD
+        // 1) treat as a no-op if the requested CMEK config already matches PD
         // 2) reject if PD has a pending `next_file_id` from a previous run
         // 3) ask the anchor region's leader store to gen-meta
         // 4) persist the result into PD keyspace config
@@ -683,35 +706,27 @@ impl EncryptionConfChangeManager {
         let status = self.load_keyspace_encryption_status_from_pd(keyspace_id)?;
         let pd_before = status.meta_state;
 
-        if let EncryptionMetaGenMode::EnableCmek {
-            cmek_id,
-            vendor,
-            region,
-            endpoint,
-            encryption_context,
-        } = &mode
-        {
-            if let Some(current_cfg) = status.encryption_config.as_ref() {
-                let requested_cfg =
-                    build_enable_cmek_config(cmek_id, vendor, region, endpoint, encryption_context);
-                if cmek_configs_match(current_cfg, &requested_cfg) {
-                    let file_id = if pd_before.next_file_id != 0 {
-                        pd_before.next_file_id
-                    } else {
-                        pd_before.current_file_id
-                    };
-                    return Ok(GenMetaResult {
-                        keyspace_id,
-                        pd_before,
-                        pd_after: pd_before,
-                        owner_store_id: status.encryption_meta_job_owner_store_id,
-                        gen_meta: EncryptionMetaGenResponse {
-                            file_id,
-                            new_data_key_generated: Some(pd_before.next_file_id != 0),
-                        },
-                        pd_updated: false,
-                    });
-                }
+        if let (Some(current_cfg), Some(requested_cfg)) = (
+            status.encryption_config.as_ref(),
+            build_requested_cmek_config(&mode),
+        ) {
+            if cmek_configs_match(current_cfg, &requested_cfg) {
+                let file_id = if pd_before.next_file_id != 0 {
+                    pd_before.next_file_id
+                } else {
+                    pd_before.current_file_id
+                };
+                return Ok(GenMetaResult {
+                    keyspace_id,
+                    pd_before,
+                    pd_after: pd_before,
+                    owner_store_id: status.encryption_meta_job_owner_store_id,
+                    gen_meta: EncryptionMetaGenResponse {
+                        file_id,
+                        new_data_key_generated: Some(pd_before.next_file_id != 0),
+                    },
+                    pd_updated: false,
+                });
             }
         }
 
@@ -764,18 +779,17 @@ impl EncryptionConfChangeManager {
         target: PdEncryptionMetaState,
         extra_config: HashMap<String, Option<String>>,
     ) -> Result<PdEncryptionMetaState, EncryptionConfChangeError> {
-        // Updating PD keyspace config is not an atomic transaction, so we implement a
-        // best-effort compare-and-verify flow:
-        // 1) verify current PD state matches `expected`
-        // 2) patch config with `target` + `extra_config` (where `None` means clearing a
-        //    key)
-        // 3) reload and verify PD state matches `target`
+        // Patch PD keyspace config with server-side compare-and-swap semantics:
+        // 1) verify current PD state matches `expected`.
+        // 2) build `preconditions` pinned to PD's current raw values so the patch is
+        //    applied atomically only if PD state has not changed in between.
+        // 3) reload and verify PD state matches `target` as a defensive check (covers
+        //    older PD versions that ignore `preconditions`).
         let expected = validate_ids(expected)?;
         let target = validate_ids(target)?;
 
-        let current = self
-            .load_keyspace_encryption_status_from_pd(keyspace_id)?
-            .meta_state;
+        let meta = self.load_keyspace_meta_from_pd(keyspace_id)?;
+        let current = parse_pd_meta_state(meta.get_config())?;
         if current != expected {
             return Err(EncryptionConfChangeError::failed(format!(
                 "PD encryption meta file ID state changed concurrently: expected current_file_id={}, next_file_id={}, actual current_file_id={}, next_file_id={}",
@@ -785,13 +799,14 @@ impl EncryptionConfChangeManager {
                 current.next_file_id
             )));
         }
+        let preconditions = build_ids_preconditions(meta.get_config());
 
         let mut config = build_ids_config(target);
         config.extend(extra_config);
 
         self.inner
             .pd_client
-            .patch_keyspace_config(keyspace_id, config)
+            .patch_keyspace_config(keyspace_id, config, Some(preconditions))
             .await
             .map_err(|e| {
                 EncryptionConfChangeError::failed(format!("patch_keyspace_config failed: {}", e))
@@ -1274,16 +1289,22 @@ impl EncryptionConfChangeManager {
             return Err(EncryptionConfChangeError::Canceled);
         }
 
-        let final_check = self.load_keyspace_encryption_status_from_pd(keyspace_id)?;
-        if final_check.meta_state != meta_state {
+        let meta = self.load_keyspace_meta_from_pd(keyspace_id)?;
+        let current = parse_pd_meta_state(meta.get_config())?;
+        let expected = PdEncryptionMetaState {
+            current_file_id,
+            next_file_id,
+        };
+        if current != expected {
             return Err(EncryptionConfChangeError::failed(format!(
                 "PD keyspace config changed concurrently before finalize: expected current_file_id={}, next_file_id={}, actual current_file_id={}, next_file_id={}",
-                meta_state.current_file_id,
-                meta_state.next_file_id,
-                final_check.meta_state.current_file_id,
-                final_check.meta_state.next_file_id
+                expected.current_file_id,
+                expected.next_file_id,
+                current.current_file_id,
+                current.next_file_id
             )));
         }
+        let preconditions = build_ids_preconditions(meta.get_config());
 
         let mut config = HashMap::new();
         config.insert(
@@ -1300,7 +1321,7 @@ impl EncryptionConfChangeManager {
         );
 
         pd_client
-            .patch_keyspace_config(keyspace_id, config)
+            .patch_keyspace_config(keyspace_id, config, Some(preconditions))
             .await
             .map_err(|e| {
                 EncryptionConfChangeError::failed(format!("patch_keyspace_config failed: {}", e))
@@ -1408,6 +1429,54 @@ fn build_enable_cmek_config(
     )
 }
 
+fn build_switch_cmek_config(
+    cmek_id: &str,
+    vendor: &str,
+    region: &Option<String>,
+    endpoint: &Option<String>,
+    encryption_context: &BTreeMap<String, String>,
+) -> KeyspaceEncryptionConfig {
+    KeyspaceEncryptionConfig::enabled(
+        Some(cmek_id.to_owned()),
+        Some(vendor.to_owned()),
+        region.clone(),
+        endpoint.clone(),
+        encryption_context.clone(),
+    )
+}
+
+fn build_requested_cmek_config(mode: &EncryptionMetaGenMode) -> Option<KeyspaceEncryptionConfig> {
+    match mode {
+        EncryptionMetaGenMode::EnableCmek {
+            cmek_id,
+            vendor,
+            region,
+            endpoint,
+            encryption_context,
+        } => Some(build_enable_cmek_config(
+            cmek_id,
+            vendor,
+            region,
+            endpoint,
+            encryption_context,
+        )),
+        EncryptionMetaGenMode::SwitchCmek {
+            cmek_id,
+            vendor,
+            region,
+            endpoint,
+            encryption_context,
+        } => Some(build_switch_cmek_config(
+            cmek_id,
+            vendor,
+            region,
+            endpoint,
+            encryption_context,
+        )),
+        EncryptionMetaGenMode::RotateDataKey { .. } => None,
+    }
+}
+
 fn cmek_configs_match(lhs: &KeyspaceEncryptionConfig, rhs: &KeyspaceEncryptionConfig) -> bool {
     lhs.enabled == rhs.enabled
         && lhs.cmek_id == rhs.cmek_id
@@ -1432,6 +1501,43 @@ fn build_ids_config(state: PdEncryptionMetaState) -> HashMap<String, Option<Stri
         },
     );
     config
+}
+
+/// Builds keyspace-config preconditions for a server-side CAS update by
+/// pinning the current raw values of the encryption meta ID keys observed in
+/// PD. Callers are responsible for verifying that those raw values match the
+/// expected state before submitting the patch.
+fn build_ids_preconditions(config: &HashMap<String, String>) -> HashMap<String, Option<String>> {
+    let mut preconditions = HashMap::new();
+    preconditions.insert(
+        KEYSPACE_CONFIG_ENCRYPTION_META_CURRENT_FILE_ID.to_owned(),
+        config
+            .get(KEYSPACE_CONFIG_ENCRYPTION_META_CURRENT_FILE_ID)
+            .cloned(),
+    );
+    preconditions.insert(
+        KEYSPACE_CONFIG_ENCRYPTION_META_NEXT_FILE_ID.to_owned(),
+        config
+            .get(KEYSPACE_CONFIG_ENCRYPTION_META_NEXT_FILE_ID)
+            .cloned(),
+    );
+    preconditions
+}
+
+/// Parses encryption meta ID state from the raw PD keyspace config map.
+fn parse_pd_meta_state(
+    config: &HashMap<String, String>,
+) -> Result<PdEncryptionMetaState, EncryptionConfChangeError> {
+    let current_file_id =
+        parse_keyspace_config_u64(config, KEYSPACE_CONFIG_ENCRYPTION_META_CURRENT_FILE_ID)?
+            .unwrap_or(0);
+    let next_file_id =
+        parse_keyspace_config_u64(config, KEYSPACE_CONFIG_ENCRYPTION_META_NEXT_FILE_ID)?
+            .unwrap_or(0);
+    Ok(PdEncryptionMetaState {
+        current_file_id,
+        next_file_id,
+    })
 }
 
 fn parse_keyspace_config_u64(
@@ -1550,6 +1656,16 @@ pub enum EncryptionMetaGenMode {
         max_data_key_age: Option<u64>,
     },
     EnableCmek {
+        cmek_id: String,
+        vendor: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        region: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        endpoint: Option<String>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        encryption_context: BTreeMap<String, String>,
+    },
+    SwitchCmek {
         cmek_id: String,
         vendor: String,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -1930,6 +2046,26 @@ mod tests {
             };
             assert_eq!(status.select_meta_id(latest_unstable), expected);
         }
+    }
+
+    #[test]
+    fn test_build_switch_cmek_config_uses_requested_encryption_context() {
+        let encryption_context =
+            BTreeMap::from([("ExternalId".to_owned(), "customer-84".to_owned())]);
+
+        let switched = build_switch_cmek_config(
+            "cmek-b",
+            "test",
+            &Some("us-east-1".to_owned()),
+            &Some("endpoint-b".to_owned()),
+            &encryption_context,
+        );
+
+        assert_eq!(switched.cmek_id.as_deref(), Some("cmek-b"));
+        assert_eq!(switched.vendor.as_deref(), Some("test"));
+        assert_eq!(switched.region.as_deref(), Some("us-east-1"));
+        assert_eq!(switched.endpoint.as_deref(), Some("endpoint-b"));
+        assert_eq!(switched.encryption_context, encryption_context);
     }
 
     #[test]

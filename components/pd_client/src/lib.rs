@@ -826,6 +826,14 @@ pub trait PdClient: GetSecurityManager + Send + Sync {
     /// - `Some(value)` sets / overwrites the config entry.
     /// - `None` deletes the config entry.
     ///
+    /// `preconditions` enables server-side compare-and-swap (CAS):
+    /// - `None` = no preconditions (compatible with older PD versions).
+    /// - `Some(map)` where `key → Some(v)` = key must equal v, `key → None` =
+    ///   key must not exist.
+    /// PD returns HTTP 409 if any precondition is not met; the implementation
+    /// maps that to `Error::Other` with a message prefixed by
+    /// `"keyspace config precondition failed: "`.
+    ///
     /// Note: In real PD, updating config is done via PD HTTP API. The default
     /// `RpcClient` implementation uses HTTP, while mock/test PD may implement
     /// this method in-memory.
@@ -833,6 +841,7 @@ pub trait PdClient: GetSecurityManager + Send + Sync {
         &self,
         _keyspace_id: u32,
         _config: HashMap<String, Option<String>>,
+        _preconditions: Option<HashMap<String, Option<String>>>,
     ) -> PdFuture<()> {
         unimplemented!();
     }

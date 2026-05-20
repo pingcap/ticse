@@ -32,6 +32,16 @@ pub enum EncryptionMetaGenMode {
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         encryption_context: BTreeMap<String, String>,
     },
+    SwitchCmek {
+        cmek_id: String,
+        vendor: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        region: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        endpoint: Option<String>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        encryption_context: BTreeMap<String, String>,
+    },
 }
 
 impl Default for EncryptionMetaGenMode {
@@ -225,6 +235,82 @@ pub async fn derive_enable_cmek(
         meta,
         file_id,
         data_key_id,
+        new_data_key_generated: None,
+    })
+}
+
+pub async fn derive_switch_cmek(
+    existing_meta: Option<kvenginepb::EncryptionMeta>,
+    keyspace_id: u32,
+    cmek_id: String,
+    vendor: String,
+    region: Option<String>,
+    endpoint: Option<String>,
+    encryption_context: BTreeMap<String, String>,
+    encryption_key_manager: &cloud_encryption::EncryptionKeyManager,
+    pd_client: &Arc<dyn PdClient>,
+) -> Result<DeriveResult, DeriveError> {
+    let mut meta = existing_meta
+        .ok_or_else(|| DeriveError::NotFound("encryption meta not found in shard".into()))?;
+    // The shard range has already been validated against the request keyspace,
+    // so the generated meta should always follow the request keyspace_id.
+    meta.keyspace_id = keyspace_id;
+    if !meta.has_master_key() {
+        return Err(DeriveError::Internal(
+            "existing encryption meta missing master_key".into(),
+        ));
+    }
+
+    let old_master_key = encryption_key_manager
+        .get_or_decrypt_master_key(&meta)
+        .map_err(|e| DeriveError::Internal(format!("failed to decrypt master key: {}", e)))?;
+    let old_master_key_plaintext = old_master_key.export();
+
+    let new_master_key_cfg = cloud_encryption::MasterKeyConfig {
+        key_id: cmek_id.clone(),
+        vendor: vendor.clone(),
+        region: region.clone().unwrap_or_default(),
+        endpoint: endpoint.clone().unwrap_or_default(),
+        cipher_text: String::new(),
+        encryption_context: encryption_context.clone(),
+    };
+    let encrypted_master_key = new_master_key_cfg
+        .rewrap_master_key(old_master_key_plaintext.as_ref())
+        .await
+        .map_err(|e| {
+            DeriveError::Internal(format!("failed to encrypt master key with new CMEK: {}", e))
+        })?;
+
+    let old_epoch = meta.get_current().clone();
+    meta.mut_history().push(old_epoch.clone());
+
+    let file_id = pd_client
+        .batch_get_tso(1)
+        .await
+        .map_err(|e| DeriveError::Internal(format!("failed to get tso: {}", e)))?
+        .into_inner();
+
+    let mut current = old_epoch;
+    current.set_file_id(file_id);
+    meta.set_current(current);
+
+    let mut master_key = kvenginepb::MasterKey::default();
+    master_key.set_cmek_id(cmek_id);
+    master_key.set_vendor(vendor);
+    if let Some(region) = region {
+        master_key.set_region(region);
+    }
+    if let Some(endpoint) = endpoint {
+        master_key.set_endpoint(endpoint);
+    }
+    master_key.set_ciphertext(encrypted_master_key.to_vec());
+    cloud_encryption::set_master_key_encryption_context(&mut master_key, &encryption_context);
+    meta.set_master_key(master_key);
+
+    Ok(DeriveResult::NewMeta {
+        file_id,
+        data_key_id: meta.get_current().get_data_key_id(),
+        meta,
         new_data_key_generated: None,
     })
 }

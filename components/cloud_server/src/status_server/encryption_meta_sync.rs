@@ -96,9 +96,10 @@ fn validate_data_keys_subset(
     }
 }
 
-fn validate_master_key_match(
+fn validate_master_key_equivalence(
     existing_meta: &kvenginepb::EncryptionMeta,
     new_meta: &kvenginepb::EncryptionMeta,
+    encryption_key_manager: &cloud_encryption::EncryptionKeyManager,
 ) -> Result<(), SyncLatestError> {
     if !existing_meta.has_master_key() {
         return Err(SyncLatestError::Internal(
@@ -134,6 +135,21 @@ fn validate_master_key_match(
     }
 
     if mismatch.is_empty() {
+        return Ok(());
+    }
+
+    let old_master_key = encryption_key_manager
+        .get_or_decrypt_master_key(existing_meta)
+        .map_err(|e| {
+            SyncLatestError::Internal(format!("failed to decrypt existing master key: {}", e))
+        })?;
+    let new_master_key = encryption_key_manager
+        .get_or_decrypt_master_key(new_meta)
+        .map_err(|e| {
+            SyncLatestError::BadRequest(format!("failed to decrypt new master key: {}", e))
+        })?;
+
+    if old_master_key.export() == new_master_key.export() {
         Ok(())
     } else {
         Err(SyncLatestError::BadRequest(format!(
@@ -191,11 +207,15 @@ impl StatusServer {
             Err(e) => return Ok(make_response(e.status_code(), e.to_string())),
         };
 
-        let new_current_data_key_id =
-            match Self::validate_new_meta(&request, existing_meta.as_ref(), &new_meta) {
-                Ok(id) => id,
-                Err(e) => return Ok(make_response(e.status_code(), e.to_string())),
-            };
+        let new_current_data_key_id = match Self::validate_new_meta(
+            &request,
+            existing_meta.as_ref(),
+            &new_meta,
+            engine.get_encryption_key_manager().as_ref(),
+        ) {
+            Ok(id) => id,
+            Err(e) => return Ok(make_response(e.status_code(), e.to_string())),
+        };
 
         let mut cs = kvengine::new_change_set(shard.id, shard.ver);
         cs.set_property_key(ENCRYPTION_META_KEY.to_string());
@@ -410,6 +430,7 @@ impl StatusServer {
         request: &EncryptionMetaSyncLatestRequest,
         existing_meta: Option<&kvenginepb::EncryptionMeta>,
         new_meta: &kvenginepb::EncryptionMeta,
+        encryption_key_manager: &cloud_encryption::EncryptionKeyManager,
     ) -> Result<u32, SyncLatestError> {
         if new_meta.get_keyspace_id() != request.keyspace_id {
             return Err(SyncLatestError::BadRequest(format!(
@@ -462,7 +483,7 @@ impl StatusServer {
                 )));
             }
 
-            validate_master_key_match(existing_meta, new_meta)?;
+            validate_master_key_equivalence(existing_meta, new_meta, encryption_key_manager)?;
         }
 
         Ok(new_current_data_key_id)
@@ -471,6 +492,13 @@ impl StatusServer {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
+    use cloud_encryption::{
+        master_key_encryption_context, set_master_key_encryption_context, EncryptionKeyManager,
+        KeyspaceEncryptionConfig, MasterKeyConfig,
+    };
+    use futures::executor::block_on;
     use kvenginepb::EncryptionEpoch;
 
     use super::*;
@@ -498,6 +526,60 @@ mod tests {
         current.set_file_id(file_id);
         current.set_data_key_id(data_key_id);
         meta.set_current(current);
+        meta
+    }
+
+    fn sample_encryption_cfg(cmek_id: &str) -> KeyspaceEncryptionConfig {
+        KeyspaceEncryptionConfig {
+            enabled: true,
+            cmek_id: Some(cmek_id.to_string()),
+            vendor: Some("test".to_string()),
+            region: Some("us-west-2".to_string()),
+            endpoint: Some("endpoint-a".to_string()),
+            encryption_context: BTreeMap::from([(
+                "ExternalId".to_string(),
+                "customer-42".to_string(),
+            )]),
+        }
+    }
+
+    fn switched_meta(
+        base_meta: &kvenginepb::EncryptionMeta,
+        encryption_key_manager: &EncryptionKeyManager,
+        file_id: u64,
+        cmek_id: &str,
+        endpoint: &str,
+    ) -> kvenginepb::EncryptionMeta {
+        let old_master_key = encryption_key_manager
+            .get_or_decrypt_master_key(base_meta)
+            .unwrap();
+        let old_master_key_plaintext = old_master_key.export();
+        let encryption_context = master_key_encryption_context(base_meta.get_master_key());
+        let new_master_key_cfg = MasterKeyConfig {
+            key_id: cmek_id.to_string(),
+            vendor: "test".to_string(),
+            region: "us-east-1".to_string(),
+            endpoint: endpoint.to_string(),
+            cipher_text: String::new(),
+            encryption_context: encryption_context.clone(),
+        };
+        let encrypted_master_key =
+            block_on(new_master_key_cfg.rewrap_master_key(old_master_key_plaintext.as_ref()))
+                .unwrap();
+
+        let mut meta = base_meta.clone();
+        let mut current = meta.get_current().clone();
+        current.set_file_id(file_id);
+        meta.set_current(current);
+
+        let mut master_key = kvenginepb::MasterKey::default();
+        master_key.set_cmek_id(cmek_id.to_string());
+        master_key.set_vendor("test".to_string());
+        master_key.set_region("us-east-1".to_string());
+        master_key.set_endpoint(endpoint.to_string());
+        master_key.set_ciphertext(encrypted_master_key.to_vec());
+        set_master_key_encryption_context(&mut master_key, &encryption_context);
+        meta.set_master_key(master_key);
         meta
     }
 
@@ -533,5 +615,77 @@ mod tests {
                 .unwrap_err();
         assert!(matches!(err, SyncLatestError::PreconditionFailed(_)));
         assert_eq!(err.status_code(), StatusCode::PRECONDITION_FAILED);
+    }
+
+    #[test]
+    fn test_validate_new_meta_accepts_equivalent_master_key_plaintext() {
+        let encryption_key_manager = EncryptionKeyManager::new();
+        let request = request_with_ids(42, 1, 100, 101);
+        let existing_meta = block_on(rfstore::store::worker::build_encryption_meta(
+            request.keyspace_id,
+            request.current_file_id,
+            &sample_encryption_cfg("cmek-a"),
+            encryption_key_manager.get_runtime(),
+        ))
+        .unwrap();
+        let new_meta = switched_meta(
+            &existing_meta,
+            &encryption_key_manager,
+            request.next_file_id,
+            "cmek-b",
+            "endpoint-b",
+        );
+
+        let data_key_id = StatusServer::validate_new_meta(
+            &request,
+            Some(&existing_meta),
+            &new_meta,
+            &encryption_key_manager,
+        )
+        .unwrap();
+
+        assert_eq!(data_key_id, existing_meta.get_current().get_data_key_id());
+    }
+
+    #[test]
+    fn test_validate_new_meta_rejects_different_master_key_plaintext() {
+        let encryption_key_manager = EncryptionKeyManager::new();
+        let request = request_with_ids(42, 1, 100, 101);
+        let existing_meta = block_on(rfstore::store::worker::build_encryption_meta(
+            request.keyspace_id,
+            request.current_file_id,
+            &sample_encryption_cfg("cmek-a"),
+            encryption_key_manager.get_runtime(),
+        ))
+        .unwrap();
+        let mut new_meta = block_on(rfstore::store::worker::build_encryption_meta(
+            request.keyspace_id,
+            request.next_file_id,
+            &sample_encryption_cfg("cmek-b"),
+            encryption_key_manager.get_runtime(),
+        ))
+        .unwrap();
+        for (&data_key_id, data_key) in existing_meta.get_data_keys().iter() {
+            new_meta
+                .mut_data_keys()
+                .insert(data_key_id, data_key.clone());
+        }
+        let mut current = existing_meta.get_current().clone();
+        current.set_file_id(request.next_file_id);
+        new_meta.set_current(current);
+
+        let err = StatusServer::validate_new_meta(
+            &request,
+            Some(&existing_meta),
+            &new_meta,
+            &encryption_key_manager,
+        )
+        .unwrap_err();
+
+        assert_eq!(err.status_code(), StatusCode::BAD_REQUEST);
+        assert!(
+            err.to_string()
+                .contains("new encryption meta has incompatible master key")
+        );
     }
 }
