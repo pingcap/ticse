@@ -1596,13 +1596,22 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
             AcquirePessimisticLock, AcquirePessimisticLockResumed, Prewrite, PrewritePessimistic,
         };
 
-        let cmd: Command = cmd.into();
+        let mut cmd: Command = cmd.into();
         if recovery::check_request_rejected(cmd.ctx().keyspace_id) {
             callback(Err(box_err!("rejected in recovery mode")));
             return Ok(());
         }
 
         match &cmd {
+            Command::ResolveLockAsync(_)
+                if self.sched.get_async_resolve_lock_batch_interval().is_zero() =>
+            {
+                // Apply the async resolve-lock switch before recording command
+                // metrics. When the batch interval is zero, async region-level
+                // resolve falls back to the normal resolve-lock path, and the
+                // command counter should report the fallback command kind.
+                cmd = self.sched.apply_async_resolve_lock_config(cmd);
+            }
             Command::Prewrite(Prewrite { mutations, .. }) => {
                 let keys = mutations.iter().map(|m| m.key().as_encoded());
                 Self::check_api_version(

@@ -748,7 +748,6 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
     }
 
     pub(in crate::storage) fn run_cmd(&self, cmd: Command, callback: StorageCallback) {
-        let cmd = self.apply_async_resolve_lock_config(cmd);
         txn_debug!(
             trace_event::types::Category::ReqResp,
             "Scheduler::run_cmd";
@@ -800,7 +799,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         );
     }
 
-    fn apply_async_resolve_lock_config(&self, cmd: Command) -> Command {
+    pub(in crate::storage) fn apply_async_resolve_lock_config(&self, cmd: Command) -> Command {
         if self.get_async_resolve_lock_batch_interval().is_zero() {
             if let Command::ResolveLockAsync(cmd) = cmd {
                 return Command::ResolveLockReadPhase(ResolveLockReadPhase {
