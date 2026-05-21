@@ -14,6 +14,8 @@ use kvengine::{
 use schema::KvScanner;
 use txn_types::{KvPair, TimeStamp};
 
+use crate::utils::RangeRef;
+
 /// Build the txn chunk manager used by packed backup snapshot reads.
 pub(crate) fn new_packed_snapshot_txn_chunk_manager(dfs: Arc<dyn Dfs>) -> TxnChunkManager {
     TxnChunkManager::new(
@@ -37,14 +39,6 @@ fn sorted_snaps(mut snaps: Vec<SnapAccess>) -> Vec<SnapAccess> {
     snaps
 }
 
-/// Count shards intersecting one logical key range.
-pub(crate) fn clipped_shard_count(metas: &[ShardMeta], start: &[u8], end: &[u8]) -> usize {
-    if start >= end {
-        return 0;
-    }
-    overlapping_metas(metas, start, end).count()
-}
-
 /// Reader for packed backup snapshot shards.
 ///
 /// The normal data path opens this reader for one shard task. Schema loading
@@ -63,21 +57,20 @@ pub(crate) struct PackedSnapshotRange {
 impl PackedSnapshotRange {
     pub(crate) fn from_covered_range(
         snap: SnapAccess,
-        start: &[u8],
-        end: &[u8],
+        range: RangeRef<'_>,
     ) -> Result<Option<Self>, String> {
-        if start >= end {
+        if range.is_empty() {
             return Ok(None);
         }
-        if snap.get_start_key() > start || snap.get_end_key() < end {
+        if snap.get_start_key() > range.start() || snap.get_end_key() < range.end() {
             return Err(
                 "packed snapshot reader range is not covered by configured shard".to_string(),
             );
         }
         Ok(Some(Self {
             snap,
-            start: start.to_vec(),
-            end: end.to_vec(),
+            start: range.start().to_vec(),
+            end: range.end().to_vec(),
         }))
     }
 }
@@ -117,7 +110,8 @@ impl PackedSnapshotReader {
         let metas = sorted_metas(metas);
         let mut snaps = Vec::with_capacity(metas.len());
         for meta in &metas {
-            let snap = load_snap_from_change_set(&snap_ctx, meta, true)
+            let tag = format!("packed_snapshot_reader_{}", meta.tag());
+            let snap = SnapAccess::from_change_set(&tag, &snap_ctx, meta.to_change_set(), true)
                 .await
                 .map_err(|e| format!("failed to load snapshot for shard {}: {e}", meta.id))?;
             snaps.push(snap);
@@ -136,19 +130,19 @@ impl PackedSnapshotReader {
 
     async fn snapshot_ranges_in_range(
         &self,
-        start: &[u8],
-        end: &[u8],
+        range: RangeRef<'_>,
     ) -> Result<Vec<PackedSnapshotRange>, String> {
-        if start >= end {
+        if range.is_empty() {
             return Ok(Vec::new());
         }
 
         let snaps = match &self.source {
             PackedSnapshotSource::ChangeSets { snap_ctx, metas } => {
                 let mut loaded = Vec::new();
-                for meta in overlapping_metas(metas, start, end) {
+                for meta in overlapping_metas(metas, range) {
+                    let tag = format!("packed_snapshot_reader_{}", meta.tag());
                     loaded.push(
-                        load_snap_from_change_set(snap_ctx, meta, true)
+                        SnapAccess::from_change_set(&tag, snap_ctx, meta.to_change_set(), true)
                             .await
                             .map_err(|e| {
                                 format!("failed to load snapshot for shard {}: {e}", meta.id)
@@ -158,13 +152,13 @@ impl PackedSnapshotReader {
                 loaded
             }
             PackedSnapshotSource::CachedShards { snaps } => {
-                overlapping_snaps(snaps, start, end).cloned().collect()
+                overlapping_snaps(snaps, range).cloned().collect()
             }
         };
 
         let mut ranges = Vec::new();
-        let mut seek_key = start.to_vec();
-        let mut covered_until = start.to_vec();
+        let mut seek_key = range.start().to_vec();
+        let mut covered_until = range.start().to_vec();
         for snap in snaps {
             let snap_start = snap.get_start_key();
             let snap_end = snap.get_end_key();
@@ -178,8 +172,8 @@ impl PackedSnapshotReader {
             }
 
             let range_start = seek_key.as_slice().max(snap_start).to_vec();
-            let range_end = snap_end.min(end).to_vec();
-            let reaches_end = snap_end >= end;
+            let range_end = snap_end.min(range.end()).to_vec();
+            let reaches_end = snap_end >= range.end();
             let next_seek_key = snap_end.to_vec();
             ranges.push(PackedSnapshotRange {
                 snap,
@@ -197,24 +191,18 @@ impl PackedSnapshotReader {
 
     pub(crate) async fn for_each_visible_kv_in_range_async<F>(
         &self,
-        start: &[u8],
-        end: &[u8],
+        range: RangeRef<'_>,
         mut f: F,
     ) -> Result<(), String>
     where
         F: FnMut(&[u8], UserMeta, &[u8]) -> bool,
     {
-        let snapshot_ranges = self.snapshot_ranges_in_range(start, end).await?;
+        let snapshot_ranges = self.snapshot_ranges_in_range(range).await?;
         let mut key_buf = Vec::new();
         for snapshot_range in snapshot_ranges {
+            let range = RangeRef::new(&snapshot_range.start, &snapshot_range.end);
             if !self
-                .read_visible_kvs_from_snapshot(
-                    &snapshot_range.snap,
-                    &snapshot_range.start,
-                    &snapshot_range.end,
-                    &mut f,
-                    &mut key_buf,
-                )
+                .read_visible_kvs_from_snapshot(&snapshot_range.snap, range, &mut f, &mut key_buf)
                 .await
             {
                 return Ok(());
@@ -226,8 +214,7 @@ impl PackedSnapshotReader {
     async fn read_visible_kvs_from_snapshot<F>(
         &self,
         snap: &SnapAccess,
-        seek_key: &[u8],
-        scan_end: &[u8],
+        range: RangeRef<'_>,
         f: &mut F,
         key_buf: &mut Vec<u8>,
     ) -> bool
@@ -243,9 +230,9 @@ impl PackedSnapshotReader {
                 false,
             )
             .await;
-        iter.seek_async(seek_key).await;
+        iter.seek_async(range.start()).await;
         while iter.valid() {
-            if iter.key() >= scan_end {
+            if iter.key() >= range.end() {
                 break;
             }
             key_buf.clear();
@@ -277,7 +264,7 @@ impl KvScanner for PackedSnapshotReader {
             ));
         }
         let mut pairs = Vec::new();
-        self.for_each_visible_kv_in_range_async(start, end, |key, _, value| {
+        self.for_each_visible_kv_in_range_async(RangeRef::new(start, end), |key, _, value| {
             pairs.push((key.to_vec(), value.to_vec()));
             true
         })
@@ -288,44 +275,20 @@ impl KvScanner for PackedSnapshotReader {
 
 fn overlapping_metas<'a>(
     metas: &'a [ShardMeta],
-    start: &'a [u8],
-    end: &'a [u8],
+    range: RangeRef<'a>,
 ) -> impl Iterator<Item = &'a ShardMeta> + 'a {
-    let idx = metas.partition_point(|meta| meta.range.outer_end.chunk() <= start);
+    let idx = metas.partition_point(|meta| meta.range.outer_end.chunk() <= range.start());
     metas[idx..]
         .iter()
-        .take_while(move |meta| meta.range.outer_start.chunk() < end)
+        .take_while(move |meta| meta.range.outer_start.chunk() < range.end())
 }
 
 fn overlapping_snaps<'a>(
     snaps: &'a [SnapAccess],
-    start: &'a [u8],
-    end: &'a [u8],
+    range: RangeRef<'a>,
 ) -> impl Iterator<Item = &'a SnapAccess> + 'a {
-    let idx = snaps.partition_point(|snap| snap.get_end_key() <= start);
+    let idx = snaps.partition_point(|snap| snap.get_end_key() <= range.start());
     snaps[idx..]
         .iter()
-        .take_while(move |snap| snap.get_start_key() < end)
-}
-
-pub(crate) async fn load_snapshot_range_from_change_set(
-    snap_ctx: &SnapCtx,
-    meta: &ShardMeta,
-    start: &[u8],
-    end: &[u8],
-) -> Result<Option<PackedSnapshotRange>, String> {
-    let write_cf_only = meta.columnar_table_ids.is_empty() && !meta.schema.is_valid();
-    let snap = load_snap_from_change_set(snap_ctx, meta, write_cf_only)
-        .await
-        .map_err(|e| format!("failed to load snapshot for shard {}: {e}", meta.id))?;
-    PackedSnapshotRange::from_covered_range(snap, start, end)
-}
-
-async fn load_snap_from_change_set(
-    snap_ctx: &SnapCtx,
-    meta: &ShardMeta,
-    write_cf_only: bool,
-) -> kvengine::Result<SnapAccess> {
-    let tag = format!("packed_snapshot_reader_{}", meta.tag());
-    SnapAccess::from_change_set(&tag, snap_ctx, meta.to_change_set(), write_cf_only).await
+        .take_while(move |snap| snap.get_start_key() < range.end())
 }

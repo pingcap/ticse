@@ -37,8 +37,8 @@ use crate::{
     ErrorKind, IcebergDataFileFacts, PackedExportTableSchema, ResolvedExportTable, Result,
     ResultContext,
     context::{PackedExportIo, PackedExportMemoryConfig},
-    export::TableRowKeyRange,
     type_codec::arrow::ArrowColumnBuilder,
+    utils::{Range, RangeRef},
 };
 
 /// Async sink for decoded row batches emitted by the table-scan decoder.
@@ -244,11 +244,11 @@ fn new_snapshot_tikv_storage(
     TikvStorage::new(store, false)
 }
 
-fn key_range_from_bounds(start: &[u8], end: &[u8]) -> KeyRange {
-    let mut range = KeyRange::default();
-    range.set_start(start.to_vec());
-    range.set_end(end.to_vec());
-    range
+fn key_range_from(range: RangeRef<'_>) -> KeyRange {
+    let mut key_range = KeyRange::default();
+    key_range.set_start(range.start().to_vec());
+    key_range.set_end(range.end().to_vec());
+    key_range
 }
 
 pub(crate) const DATA_FILE_DECODE_BATCH_ROWS: usize = 8192;
@@ -332,7 +332,7 @@ pub(crate) async fn scan_table_arrow_batch(
     io: Arc<PackedExportIo>,
     read_ts: TimeStamp,
     table: ResolvedExportTable,
-    shard_ranges: Vec<(ShardMeta, TableRowKeyRange)>,
+    shard_ranges: Vec<(ShardMeta, Range)>,
 ) -> Result<PackedArrowBatch> {
     let table_schema = Arc::new(PackedExportTableSchema::new(&table)?);
     let mut builder = ShardScanStream::new_record_batch_builder(
@@ -347,8 +347,7 @@ pub(crate) async fn scan_table_arrow_batch(
             &table_schema,
             read_ts,
             snapshot_range.snap,
-            &snapshot_range.start,
-            &snapshot_range.end,
+            RangeRef::new(&snapshot_range.start, &snapshot_range.end),
             &mut ArrowBuilderVisitor {
                 builder: &mut builder,
             },
@@ -377,7 +376,7 @@ impl DecodedColumnBatchVisitor for ArrowBuilderVisitor<'_> {
 struct ShardScanTask {
     shard_idx: usize,
     meta: ShardMeta,
-    range: TableRowKeyRange,
+    range: Range,
 }
 
 pub(super) struct ScannedShardBatch {
@@ -460,8 +459,7 @@ impl ShardScanStream {
                 &schema,
                 read_ts,
                 snap,
-                &start,
-                &end,
+                RangeRef::new(&start, &end),
                 &mut visitor,
             )
             .await?;
@@ -474,13 +472,12 @@ impl ShardScanStream {
         schema: &PackedExportTableSchema,
         read_ts: TimeStamp,
         snap: SnapAccess,
-        start: &[u8],
-        end: &[u8],
+        range: RangeRef<'_>,
         visitor: &mut impl DecodedColumnBatchVisitor,
     ) -> Result<usize> {
         tikv_util::init_task_local(async {
             let storage = new_snapshot_tikv_storage(read_ts, snap.clone());
-            let range = key_range_from_bounds(start, end);
+            let range = key_range_from(range);
             Self::visit_storage_range_decoded_batches::<ApiV2, _>(
                 schema, storage, range, snap, None, visitor,
             )
@@ -932,7 +929,7 @@ impl<'a> DataFilePipeline<'a> {
 
     pub(super) fn with_shard_scan_tasks(
         mut self,
-        scan_ranges: impl IntoIterator<Item = (ShardMeta, TableRowKeyRange)>,
+        scan_ranges: impl IntoIterator<Item = (ShardMeta, Range)>,
     ) -> Self {
         let scan_tasks = scan_ranges
             .into_iter()

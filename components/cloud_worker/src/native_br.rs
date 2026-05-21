@@ -1666,8 +1666,8 @@ pub mod v1x {
         restore_keyspace::{self, ReportRestoreStepTrait, RestoreStep},
     };
     use packed_to_iceberg::{
-        PackedExportContext, PackedExportProgressEvent, PackedExportTableStatistics,
-        PublishedIcebergTableFacts, WrittenIcebergObject,
+        PackedExportContext, PackedExportContextConfig, PackedExportProgressEvent,
+        PackedExportTableStatistics, PublishedIcebergTableFacts, WrittenIcebergObject,
     };
     use pd_client::{PdClient, pd_control::PdControl};
     use protobuf::Message;
@@ -2165,15 +2165,21 @@ pub mod v1x {
                     validate_packed_export_read_ts(&packed, req.read_ts)?;
 
                     let master_key = cfg.security.new_master_key().await?;
-                    let mut export_ctx = PackedExportContext::from_packed_backup_at(
+                    let warehouse_root = req.warehouse_root.clone().unwrap_or_else(|| {
+                        default_export_parquet_warehouse_root(&packed, req.read_ts, req.id)
+                    });
+                    let mut schema_ctx = PackedExportContext::new(
                         &packed,
                         Arc::clone(&*dfs),
-                        master_key,
-                        TimeStamp::new(req.read_ts),
-                    );
+                        PackedExportContextConfig::new(
+                            TimeStamp::new(req.read_ts),
+                            master_key.clone(),
+                            warehouse_root.clone(),
+                        ),
+                    )?;
                     let filter = build_table_filter(&req.table_filter, req.case_sensitive)?;
                     report_task_running(&progress_cx, task_id, "ResolveTables");
-                    let tables = export_ctx
+                    let tables = schema_ctx
                         .load_resolved_export_tables(|db, table| {
                             filter.match_table(&db.name.o, &table.name.o)
                         })
@@ -2185,27 +2191,32 @@ pub mod v1x {
                         ));
                     }
 
-                    let warehouse_root = req.warehouse_root.clone().unwrap_or_else(|| {
-                        default_export_parquet_warehouse_root(&packed, req.read_ts, req.id)
-                    });
-                    export_ctx.set_warehouse_root(&warehouse_root)?;
                     let progress = Arc::new(Mutex::new(ExportParquetRunningProgress::new(
                         warehouse_root.clone(),
                         tables.len(),
                     )));
                     report_export_progress(&progress_cx, task_id, "PublishTable", &progress);
-                    export_ctx.set_publish_progress_observer({
-                        let progress = progress.clone();
-                        let progress_cx = progress_cx.clone();
-                        move |_state, event| {
-                            update_export_progress_from_event(
-                                &progress_cx,
-                                task_id,
-                                &progress,
-                                event,
-                            );
-                        }
-                    });
+                    let mut export_ctx = PackedExportContext::new(
+                        &packed,
+                        Arc::clone(&*dfs),
+                        PackedExportContextConfig::new(
+                            TimeStamp::new(req.read_ts),
+                            master_key,
+                            warehouse_root.clone(),
+                        )
+                        .with_publish_progress_observer({
+                            let progress = progress.clone();
+                            let progress_cx = progress_cx.clone();
+                            move |_state, event| {
+                                update_export_progress_from_event(
+                                    &progress_cx,
+                                    task_id,
+                                    &progress,
+                                    event,
+                                );
+                            }
+                        }),
+                    )?;
                     let mut exported_tables = Vec::with_capacity(tables.len());
                     for table in tables {
                         start_export_progress_table(&progress_cx, task_id, &progress, &table);
@@ -2220,7 +2231,6 @@ pub mod v1x {
                         );
                         exported_tables.push(exported_table);
                     }
-                    export_ctx.clear_publish_progress_observer();
 
                     Result::Ok(ExportParquetResponse {
                         exotic_backup_basic_info: exotic_backup_info(
@@ -3209,8 +3219,15 @@ pub mod v1x {
         let meta = env.get_packed_backup();
         let security = ctx.br.config.rl().security.clone();
         let master_key = security.new_master_key().await?;
-        let mut export_ctx =
-            PackedExportContext::from_packed_backup(meta, Arc::clone(&*dfs), master_key);
+        let mut export_ctx = PackedExportContext::new(
+            meta,
+            Arc::clone(&*dfs),
+            PackedExportContextConfig::new(
+                TimeStamp::new(meta.backup_ts),
+                master_key,
+                "_packed_to_iceberg_schema_read",
+            ),
+        )?;
         let dbs = export_ctx.load_schema().await?;
         let mut tables = Vec::new();
         for db in dbs {

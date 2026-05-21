@@ -15,8 +15,7 @@ use engine_traits::GetObjectOptions;
 use iceberg::spec::{
     DataFileFormat as IcebergSpecDataFileFormat, Manifest as IcebergSpecManifest,
     ManifestList as IcebergSpecManifestList, ManifestStatus as IcebergSpecManifestStatus,
-    NestedField as IcebergSpecNestedField, PrimitiveType as IcebergSpecPrimitiveType,
-    TableMetadata as IcebergSpecTableMetadata, Type as IcebergSpecType,
+    TableMetadata as IcebergSpecTableMetadata,
 };
 use kvengine::{
     ShardMeta, UserMeta, WRITE_CF, WriteBatch,
@@ -40,9 +39,13 @@ use tikv_util::{
 use txn_types::TimeStamp;
 
 use crate::{
-    IcebergColumn, IcebergMetadataFileFacts, PackedExportContext, PublishedIcebergTableFacts,
-    ResolvedExportTable,
-    iceberg_files::metadata::{IcebergSnapshotManifestFacts, ObjectLocation},
+    IcebergMetadataFileFacts, PackedArrowBatch, PackedExportContext, PackedExportContextConfig,
+    PublishedIcebergTableFacts, ResolvedExportTable,
+    iceberg_files::{
+        data::scan_table_arrow_batch,
+        metadata::{IcebergSnapshotManifestFacts, ObjectLocation},
+    },
+    utils::Range,
 };
 
 mod all_types;
@@ -89,27 +92,6 @@ pub(crate) fn test_column(
         },
         ..Default::default()
     }
-}
-
-pub(crate) fn test_iceberg_field(
-    field_id: i32,
-    name: &str,
-    required: bool,
-    primitive: IcebergSpecPrimitiveType,
-) -> IcebergSpecNestedField {
-    let field_type = IcebergSpecType::Primitive(primitive);
-    if required {
-        IcebergSpecNestedField::required(field_id, name, field_type)
-    } else {
-        IcebergSpecNestedField::optional(field_id, name, field_type)
-    }
-}
-
-pub(crate) fn test_iceberg_column(
-    field: IcebergSpecNestedField,
-    values: Vec<Datum>,
-) -> IcebergColumn {
-    IcebergColumn { field, values }
 }
 
 pub(crate) fn test_db(id: i64, name: &str, tables: Vec<TableInfo>) -> DbInfo {
@@ -181,7 +163,30 @@ impl MockObjectDfs {
 pub(crate) fn test_io_context(dfs: Arc<dyn Dfs>) -> PackedExportContext {
     let mut packed = PackedBackup::new();
     packed.backup_ts = 1;
-    PackedExportContext::from_packed_backup(&packed, dfs, MasterKey::new(&[7u8; 32]))
+    PackedExportContext::new(
+        &packed,
+        dfs,
+        PackedExportContextConfig::new(
+            TimeStamp::new(packed.backup_ts),
+            MasterKey::new(&[7u8; 32]),
+            "warehouse",
+        ),
+    )
+    .unwrap()
+}
+
+pub(crate) async fn scan_table_arrow_batch_in_range(
+    ctx: &PackedExportContext,
+    table: &ResolvedExportTable,
+    range: &Range,
+) -> crate::Result<PackedArrowBatch> {
+    scan_table_arrow_batch(
+        ctx.io(),
+        ctx.read_ts(),
+        table.clone(),
+        ctx.shard_scan_ranges_with_metas(range),
+    )
+    .await
 }
 
 #[async_trait]
@@ -293,10 +298,11 @@ impl SnapshotOrdersFixture {
         Self {
             ctx: PackedExportContext::from_snap_accesses(
                 KEYSPACE_ID,
-                read_ts,
                 object_dfs.clone(),
+                PackedExportContextConfig::new(read_ts, MasterKey::new(&[7u8; 32]), "warehouse"),
                 vec![(meta, snap)],
-            ),
+            )
+            .unwrap(),
             object_dfs,
         }
     }
@@ -314,8 +320,9 @@ impl SnapshotOrdersFixture {
         warehouse_root: &str,
     ) -> PublishedIcebergTableFacts {
         let table = self.resolve_orders();
-        self.ctx.set_warehouse_root(warehouse_root).unwrap();
-        block_on(self.ctx.publish_table(&table)).unwrap()
+        let warehouse_root = self.ctx.io().object_location(warehouse_root).unwrap();
+        let table_location = table.table_location_under(&warehouse_root).unwrap();
+        block_on(self.ctx.publish_table_at_location(&table, table_location)).unwrap()
     }
 
     fn orders_table(id: i64, name: &str) -> TableInfo {

@@ -31,7 +31,7 @@ use crate::type_codec::tidb_to_iceberg;
 /// The comparison walks Iceberg metadata and manifests to discover Parquet data
 /// files, reads their rows, and derives expected Parquet fields directly from
 /// `expected_rows` plus TiDB table column metadata. It intentionally does not
-/// build an `IcebergColumnBatch` for the expected side.
+/// use packed export schema helpers for the expected side.
 pub fn assert_exported_parquet_matches_rows(
     dfs: &dyn Dfs,
     metadata_object_key: &str,

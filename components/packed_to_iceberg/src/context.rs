@@ -10,10 +10,8 @@ use async_trait::async_trait;
 use bytes::{Buf, Bytes};
 use cloud_encryption::{EncryptionKeyManager, MasterKey};
 use engine_traits::GetObjectOptions;
-#[cfg(any(test, feature = "testexport"))]
-use kvengine::SnapAccess;
 use kvengine::{
-    ShardMeta,
+    ShardMeta, SnapAccess,
     context::{IaCtx, PrepareType, SnapCtx, new_meta_file_cache},
     dfs::{self, Dfs, FileType, Options},
     table::{
@@ -32,17 +30,19 @@ use tikv_util::sys::SysQuota;
 use txn_types::TimeStamp;
 
 use crate::{
-    ErrorKind, IcebergDataFileFacts, IcebergParquetBytes, PackedArrowBatch,
-    PublishedIcebergTableFacts, ResolvedExportTable, Result, ResultContext,
-    export::TableRowKeyRange,
+    ErrorKind, IcebergDataFileFacts, IcebergParquetBytes, PublishedIcebergTableFacts,
+    ResolvedExportTable, Result, ResultContext,
     iceberg_files::{
-        data::{DataFilePipelineEvent, DataFilePipelineState, scan_table_arrow_batch},
-        metadata::{ObjectLocation, PackedExportTableStatistics, WrittenIcebergObject},
+        data::{DataFilePipelineEvent, DataFilePipelineState},
+        metadata::{
+            ObjectLocation, PackedExportTableStatistics, TableExportContext, WrittenIcebergObject,
+        },
     },
     snapshot_reader::{
-        PackedSnapshotRange, PackedSnapshotReader, clipped_shard_count,
-        load_snapshot_range_from_change_set, new_packed_snapshot_txn_chunk_manager, sorted_metas,
+        PackedSnapshotRange, PackedSnapshotReader, new_packed_snapshot_txn_chunk_manager,
+        sorted_metas,
     },
+    utils::{Range, RangeRef},
 };
 
 /// The export-facing offline snapshot context built directly from one packed
@@ -55,11 +55,64 @@ use crate::{
 pub struct PackedExportContext {
     cluster_id: u64,
     keyspace_id: u32,
-    read_ts: TimeStamp,
     io: Arc<PackedExportIo>,
     shard_metas: Vec<ShardMeta>,
-    warehouse_root: Option<ObjectLocation>,
-    publish_progress_observer: Option<Box<PackedExportProgressObserver>>,
+    config: PackedExportContextConfig,
+}
+
+/// Construction-time settings for packed-to-Iceberg export contexts.
+pub struct PackedExportContextConfig {
+    /// Snapshot timestamp used for schema and table scans.
+    pub read_ts: TimeStamp,
+    /// Master key used to read encrypted packed backup content.
+    pub master_key: MasterKey,
+    /// Object-store key used by [`PackedExportContext::publish_table`] as the
+    /// warehouse root.
+    pub warehouse_root_object_key: String,
+    /// Memory controls for data-file scans.
+    pub memory_config: PackedExportMemoryConfig,
+    /// Observer called as the table publish flow makes progress.
+    ///
+    /// This hook is observational: it runs from the packed publish pipeline's
+    /// main async loop in event order and does not change the published Iceberg
+    /// metadata. Callbacks should avoid slow work.
+    pub publish_progress_observer: Box<PackedExportProgressObserver>,
+}
+
+impl PackedExportContextConfig {
+    /// Create a packed export configuration.
+    pub fn new(
+        read_ts: TimeStamp,
+        master_key: MasterKey,
+        warehouse_root_object_key: impl Into<String>,
+    ) -> Self {
+        Self {
+            read_ts,
+            master_key,
+            warehouse_root_object_key: warehouse_root_object_key.into(),
+            memory_config: PackedExportMemoryConfig::default(),
+            publish_progress_observer: nop_publish_progress_observer(),
+        }
+    }
+
+    /// Use a custom memory configuration for data-file scans.
+    pub fn with_memory_config(mut self, memory_config: PackedExportMemoryConfig) -> Self {
+        self.memory_config = memory_config;
+        self
+    }
+
+    /// Call `observer` as the table publish flow makes progress.
+    ///
+    /// This hook is observational: it runs from the packed publish pipeline's
+    /// main async loop in event order and does not change the published Iceberg
+    /// metadata. Callbacks should avoid slow work.
+    pub fn with_publish_progress_observer(
+        mut self,
+        observer: impl FnMut(&PackedExportProgressState, &PackedExportProgressEvent) + Send + 'static,
+    ) -> Self {
+        self.publish_progress_observer = Box::new(observer);
+        self
+    }
 }
 
 /// Memory controls for packed export data-file scans.
@@ -88,24 +141,12 @@ fn default_memory_budget_bytes() -> usize {
 
 /// Runtime state attached to one packed export progress event.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PackedExportProgressState {
+pub enum PackedExportProgressState {
     /// Data-file pipeline state when the event comes from data-file scanning
-    /// or writing. Metadata lifecycle events leave this empty.
-    pub data_file_pipeline: Option<DataFilePipelineState>,
-}
-
-impl PackedExportProgressState {
-    pub(crate) fn idle() -> Self {
-        Self {
-            data_file_pipeline: None,
-        }
-    }
-
-    pub(crate) fn for_data_file_pipeline(state: &DataFilePipelineState) -> Self {
-        Self {
-            data_file_pipeline: Some(state.clone()),
-        }
-    }
+    /// or writing.
+    DataFilePipeline(DataFilePipelineState),
+    /// Metadata lifecycle event outside the data-file pipeline.
+    Idle,
 }
 
 /// Event emitted after all Parquet data files for one table have been written.
@@ -149,6 +190,10 @@ impl PackedExportProgressEvent {
 /// Callback shape for observing packed export publish progress.
 pub type PackedExportProgressObserver =
     dyn FnMut(&PackedExportProgressState, &PackedExportProgressEvent) + Send + 'static;
+
+fn nop_publish_progress_observer() -> Box<PackedExportProgressObserver> {
+    Box::new(|_, _| {})
+}
 
 pub(crate) struct PackedExportIo {
     object_dfs: Arc<dyn Dfs>,
@@ -264,23 +309,29 @@ impl PackedExportIo {
     pub(crate) async fn open_shard_snapshot_range(
         self: &Arc<Self>,
         meta: ShardMeta,
-        range: &TableRowKeyRange,
+        range: &Range,
     ) -> Result<Option<PackedSnapshotRange>> {
         #[cfg(any(test, feature = "testexport"))]
         if self.preloaded_snaps.is_some() {
             let snap = self.preloaded_snap_access(&meta)?;
-            return PackedSnapshotRange::from_covered_range(snap, range.start(), range.end())
+            return PackedSnapshotRange::from_covered_range(snap, range.as_range_ref())
                 .map_err(|e| ErrorKind::RawMessage(e).into());
         }
 
-        load_snapshot_range_from_change_set(
-            &self.snapshot_read_ctx(),
-            &meta,
-            range.start(),
-            range.end(),
-        )
-        .await
-        .map_err(|e| ErrorKind::RawMessage(e).into())
+        let snap_ctx = self.snapshot_read_ctx();
+        let write_cf_only = meta.columnar_table_ids.is_empty() && !meta.schema.is_valid();
+        let tag = format!("packed_snapshot_reader_{}", meta.tag());
+        let snap =
+            SnapAccess::from_change_set(&tag, &snap_ctx, meta.to_change_set(), write_cf_only)
+                .await
+                .map_err(|e| {
+                    ErrorKind::RawMessage(format!(
+                        "failed to load snapshot for shard {}: {e}",
+                        meta.id
+                    ))
+                })?;
+        PackedSnapshotRange::from_covered_range(snap, range.as_range_ref())
+            .map_err(|e| ErrorKind::RawMessage(e).into())
     }
 
     pub(crate) async fn open_cached_schema_reader(
@@ -290,8 +341,9 @@ impl PackedExportIo {
         shard_metas: &[ShardMeta],
     ) -> Result<PackedSnapshotReader> {
         let (schema_start, schema_end) = schema_cache_range(keyspace_id);
-        let metas = overlapping_shard_metas(shard_metas, &schema_start, &schema_end)
-            .filter_map(|meta| clipped_shard_meta(meta, &schema_start, &schema_end))
+        let schema_range = RangeRef::new(&schema_start, &schema_end);
+        let metas = overlapping_shard_metas(shard_metas, schema_range)
+            .cloned()
             .collect();
 
         #[cfg(any(test, feature = "testexport"))]
@@ -418,22 +470,11 @@ impl Dfs for PackedExportIo {
 
 impl PackedExportContext {
     /// Build the export context from one already-loaded packed backup.
-    pub fn from_packed_backup(
+    pub fn new(
         packed: &PackedBackup,
         dfs: Arc<dyn Dfs>,
-        master_key: MasterKey,
-    ) -> Self {
-        Self::from_packed_backup_at(packed, dfs, master_key, TimeStamp::new(packed.backup_ts))
-    }
-
-    /// Build the export context from one already-loaded packed backup at a
-    /// caller-chosen read ts.
-    pub fn from_packed_backup_at(
-        packed: &PackedBackup,
-        dfs: Arc<dyn Dfs>,
-        master_key: MasterKey,
-        read_ts: TimeStamp,
-    ) -> Self {
+        config: PackedExportContextConfig,
+    ) -> Result<Self> {
         let file_keys = packed
             .content_file_refs
             .iter()
@@ -442,7 +483,11 @@ impl PackedExportContext {
                     .map(|file_type| ((file.file_id, file_type), file.file_abs_path.clone()))
             })
             .collect();
-        let io = Arc::new(PackedExportIo::new(dfs, file_keys, master_key));
+        let io = Arc::new(PackedExportIo::new(
+            dfs,
+            file_keys,
+            config.master_key.clone(),
+        ));
         let shard_metas = sorted_metas(
             packed
                 .shards
@@ -450,15 +495,13 @@ impl PackedExportContext {
                 .map(|shard| ShardMeta::new(0, shard))
                 .collect(),
         );
-        Self {
+        Ok(Self {
             cluster_id: packed.cluster_id,
             keyspace_id: packed.keyspace_id,
-            read_ts,
             io,
             shard_metas,
-            warehouse_root: None,
-            publish_progress_observer: None,
-        }
+            config,
+        })
     }
 
     pub fn cluster_id(&self) -> u64 {
@@ -470,52 +513,7 @@ impl PackedExportContext {
     }
 
     pub fn read_ts(&self) -> TimeStamp {
-        self.read_ts
-    }
-
-    /// Set the warehouse root used by [`publish_table`](Self::publish_table).
-    pub fn set_warehouse_root(&mut self, warehouse_root_object_key: impl AsRef<str>) -> Result<()> {
-        self.warehouse_root = Some(
-            self.io
-                .object_location(warehouse_root_object_key.as_ref())?,
-        );
-        Ok(())
-    }
-
-    fn warehouse_root(&self) -> Result<&ObjectLocation> {
-        self.warehouse_root.as_ref().ok_or_else(|| {
-            ErrorKind::RawMessage("packed export warehouse root has not been set".to_string())
-                .into()
-        })
-    }
-
-    /// Call `observer` as the table publish flow makes progress.
-    ///
-    /// This hook is observational: it runs from the packed publish pipeline's
-    /// main async loop in event order and does not change the published Iceberg
-    /// metadata. Callbacks should avoid slow work.
-    pub fn set_publish_progress_observer(
-        &mut self,
-        observer: impl FnMut(&PackedExportProgressState, &PackedExportProgressEvent) + Send + 'static,
-    ) {
-        self.publish_progress_observer = Some(Box::new(observer));
-    }
-
-    /// Remove any table publish progress observer from this context.
-    pub fn clear_publish_progress_observer(&mut self) {
-        self.publish_progress_observer = None;
-    }
-
-    pub(crate) fn publish_progress_observer(
-        &mut self,
-    ) -> Option<&mut PackedExportProgressObserver> {
-        self.publish_progress_observer.as_deref_mut()
-    }
-
-    pub(crate) fn emit_publish_progress(&mut self, event: PackedExportProgressEvent) {
-        if let Some(observer) = self.publish_progress_observer.as_deref_mut() {
-            observer(&PackedExportProgressState::idle(), &event);
-        }
+        self.config.read_ts
     }
 
     pub(crate) fn io(&self) -> Arc<PackedExportIo> {
@@ -523,27 +521,39 @@ impl PackedExportContext {
     }
 
     #[cfg(any(test, feature = "testexport"))]
+    pub(crate) fn replace_publish_progress_observer_for_test(
+        &mut self,
+        observer: impl FnMut(&PackedExportProgressState, &PackedExportProgressEvent) + Send + 'static,
+    ) {
+        self.config.publish_progress_observer = Box::new(observer);
+    }
+
+    #[cfg(any(test, feature = "testexport"))]
+    pub(crate) fn reset_publish_progress_observer_for_test(&mut self) {
+        self.config.publish_progress_observer = nop_publish_progress_observer();
+    }
+
+    #[cfg(any(test, feature = "testexport"))]
     pub(crate) fn from_snap_accesses(
         keyspace_id: u32,
-        read_ts: TimeStamp,
         object_dfs: Arc<dyn Dfs>,
+        config: PackedExportContextConfig,
         entries: Vec<(ShardMeta, SnapAccess)>,
-    ) -> Self {
+    ) -> Result<Self> {
         let mut shard_metas = Vec::with_capacity(entries.len());
         let mut snaps = Vec::with_capacity(entries.len());
         for (meta, snap) in entries {
             shard_metas.push(meta);
             snaps.push(snap);
         }
-        Self {
+        let io = Arc::new(PackedExportIo::with_snap_accesses(object_dfs, snaps));
+        Ok(Self {
             cluster_id: 0,
             keyspace_id,
-            read_ts,
-            io: Arc::new(PackedExportIo::with_snap_accesses(object_dfs, snaps)),
+            io,
             shard_metas: sorted_metas(shard_metas),
-            warehouse_root: None,
-            publish_progress_observer: None,
-        }
+            config,
+        })
     }
 
     /// Resolve tables in this packed snapshot for which `filter` returns true.
@@ -551,27 +561,28 @@ impl PackedExportContext {
     /// The filter receives each loaded TiDB database and table in schema order.
     pub async fn load_resolved_export_tables<F>(
         &mut self,
-        filter: F,
+        mut filter: F,
     ) -> Result<Vec<ResolvedExportTable>>
     where
         F: FnMut(&DbInfo, &TableInfo) -> bool,
     {
-        let mut filter = filter;
         let dbs = self.load_schema().await?;
-        let mut resolved = Vec::new();
-        for database in &dbs {
-            for table_info in &database.tables {
-                if filter(database, table_info) {
-                    resolved.push(ResolvedExportTable {
-                        database_id: database.id,
-                        database_name: database.name.o.clone(),
-                        table_info: table_info.clone(),
-                        column_filter: Default::default(),
-                    });
-                }
-            }
-        }
-        Ok(resolved)
+        Ok(dbs
+            .iter()
+            .flat_map(|database| {
+                database
+                    .tables
+                    .iter()
+                    .map(move |table_info| (database, table_info))
+            })
+            .filter(|&(database, table_info)| filter(database, table_info))
+            .map(|(database, table_info)| ResolvedExportTable {
+                database_id: database.id,
+                database_name: database.name.o.clone(),
+                table_info: table_info.clone(),
+                column_filter: Default::default(),
+            })
+            .collect())
     }
 
     /// Load all TiDB schema metadata visible in this packed snapshot.
@@ -579,49 +590,35 @@ impl PackedExportContext {
         let keyspace_prefix = ApiV2::get_keyspace_prefix_by_id(self.keyspace_id());
         let reader = self
             .io
-            .open_cached_schema_reader(self.keyspace_id, self.read_ts, &self.shard_metas)
+            .open_cached_schema_reader(self.keyspace_id, self.read_ts(), &self.shard_metas)
             .await?;
         let scanner: Arc<dyn KvScanner> = Arc::new(reader);
-        load_schema(scanner, &keyspace_prefix, self.read_ts)
+        load_schema(scanner, &keyspace_prefix, self.read_ts())
             .await
             .map_err(|e| ErrorKind::RawMessage(e.to_string()))
             .map_err(Into::into)
     }
 
-    pub(crate) async fn scan_table_arrow_batch_in_range(
-        &mut self,
-        table: &ResolvedExportTable,
-        range: &TableRowKeyRange,
-    ) -> Result<PackedArrowBatch> {
-        scan_table_arrow_batch(
-            self.io.clone(),
-            self.read_ts,
-            table.clone(),
-            self.shard_scan_ranges_with_metas(range),
-        )
-        .await
+    pub(crate) fn shard_count(&self, range: &Range) -> usize {
+        let range = range.as_range_ref();
+        if range.is_empty() {
+            return 0;
+        }
+        overlapping_shard_metas(&self.shard_metas, range).count()
     }
 
-    pub(crate) fn shard_count(&self, range: &TableRowKeyRange) -> usize {
-        clipped_shard_count(&self.shard_metas, range.start(), range.end())
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn shard_scan_ranges(&self, range: &TableRowKeyRange) -> Vec<TableRowKeyRange> {
-        self.shard_scan_ranges_with_metas(range)
-            .into_iter()
-            .map(|(_, range)| range)
-            .collect()
-    }
-
-    pub(crate) fn shard_scan_ranges_with_metas(
-        &self,
-        range: &TableRowKeyRange,
-    ) -> Vec<(ShardMeta, TableRowKeyRange)> {
-        overlapping_shard_metas(&self.shard_metas, range.start(), range.end())
+    pub(crate) fn shard_scan_ranges_with_metas(&self, range: &Range) -> Vec<(ShardMeta, Range)> {
+        let range = range.as_range_ref();
+        overlapping_shard_metas(&self.shard_metas, range)
             .filter_map(|meta| {
-                clipped_shard_bounds(meta, range.start(), range.end())
-                    .map(|(start, end)| (meta.clone(), TableRowKeyRange::from_bounds(start, end)))
+                let start = meta.range.outer_start.chunk().max(range.start());
+                let end = meta.range.outer_end.chunk().min(range.end());
+                (start < end).then(|| {
+                    (
+                        meta.clone(),
+                        Range::from_bounds(start.to_vec(), end.to_vec()),
+                    )
+                })
             })
             .collect()
     }
@@ -632,8 +629,39 @@ impl PackedExportContext {
         &mut self,
         table: &ResolvedExportTable,
     ) -> Result<PublishedIcebergTableFacts> {
-        let table_location = table.table_location_under(self.warehouse_root()?)?;
+        let warehouse_root = self
+            .io
+            .object_location(&self.config.warehouse_root_object_key)?;
+        let table_location = table.table_location_under(&warehouse_root)?;
         self.publish_table_at_location(table, table_location).await
+    }
+
+    pub(crate) async fn publish_table_at_location(
+        &mut self,
+        table: &ResolvedExportTable,
+        table_location: ObjectLocation,
+    ) -> Result<PublishedIcebergTableFacts> {
+        let range = Range::of_table(self.keyspace_id(), &table.table_info);
+        let shard_scan_ranges = self.shard_scan_ranges_with_metas(&range);
+        self.table_export_context(table.clone(), table_location, shard_scan_ranges)?
+            .export_table()
+            .await
+    }
+
+    pub(crate) fn table_export_context(
+        &mut self,
+        table: ResolvedExportTable,
+        table_location: ObjectLocation,
+        shard_scan_ranges: Vec<(ShardMeta, Range)>,
+    ) -> Result<TableExportContext<'_>> {
+        TableExportContext::new(
+            self.io(),
+            self.cluster_id(),
+            &mut self.config,
+            table,
+            table_location,
+            shard_scan_ranges,
+        )
     }
 }
 
@@ -647,32 +675,16 @@ fn schema_cache_range(keyspace_id: u32) -> (Vec<u8>, Vec<u8>) {
 
 fn overlapping_shard_metas<'a>(
     metas: &'a [ShardMeta],
-    start: &'a [u8],
-    end: &'a [u8],
+    range: RangeRef<'a>,
 ) -> impl Iterator<Item = &'a ShardMeta> + 'a {
-    let idx = if start >= end {
+    let idx = if range.is_empty() {
         metas.len()
     } else {
-        metas.partition_point(|meta| meta.range.outer_end.chunk() <= start)
+        metas.partition_point(|meta| meta.range.outer_end.chunk() <= range.start())
     };
     metas[idx..]
         .iter()
-        .take_while(move |meta| meta.range.outer_start.chunk() < end)
-}
-
-fn clipped_shard_bounds(meta: &ShardMeta, start: &[u8], end: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
-    let range_start = meta.range.outer_start.chunk().max(start);
-    let range_end = meta.range.outer_end.chunk().min(end);
-    (range_start < range_end).then(|| (range_start.to_vec(), range_end.to_vec()))
-}
-
-fn clipped_shard_meta(meta: &ShardMeta, start: &[u8], end: &[u8]) -> Option<ShardMeta> {
-    clipped_shard_bounds(meta, start, end).map(|(start, end)| {
-        let mut meta = meta.clone();
-        meta.range.outer_start = Bytes::from(start);
-        meta.range.outer_end = Bytes::from(end);
-        meta
-    })
+        .take_while(move |meta| meta.range.outer_start.chunk() < range.end())
 }
 
 #[cfg(test)]
@@ -700,7 +712,7 @@ mod tests {
     use txn_types::TimeStamp;
 
     use super::*;
-    use crate::{export::TableRowKeyRange, snapshot_reader::PackedSnapshotReader, test_util::*};
+    use crate::{snapshot_reader::PackedSnapshotReader, test_util::*, utils::Range};
 
     #[test]
     fn packed_export_context_uses_packed_backup_snapshot_reader() {
@@ -719,17 +731,21 @@ mod tests {
             .push(test_packed_shard(12, mid.clone(), keyspace_end.clone()));
 
         let dfs: Arc<dyn Dfs> = Arc::new(InMemFs::new());
-        let ctx = PackedExportContext::from_packed_backup_at(
+        let ctx = PackedExportContext::new(
             &packed,
             dfs,
-            MasterKey::new(&[7u8; 32]),
-            TimeStamp::new(99),
-        );
+            PackedExportContextConfig::new(
+                TimeStamp::new(99),
+                MasterKey::new(&[7u8; 32]),
+                "warehouse",
+            ),
+        )
+        .unwrap();
 
         assert_eq!(ctx.keyspace_id(), KEYSPACE_ID);
         assert_eq!(ctx.read_ts(), TimeStamp::new(99));
         assert_eq!(
-            ctx.shard_count(&TableRowKeyRange::from_bounds(keyspace_start, keyspace_end)),
+            ctx.shard_count(&Range::from_bounds(keyspace_start, keyspace_end)),
             2
         );
     }
@@ -749,11 +765,16 @@ mod tests {
         file_ref.file_abs_path = recorded_key.clone();
         packed.content_file_refs.push(file_ref);
 
-        let ctx = PackedExportContext::from_packed_backup(
+        let ctx = PackedExportContext::new(
             &packed,
             inner.clone(),
-            MasterKey::new(&[7u8; 32]),
-        );
+            PackedExportContextConfig::new(
+                TimeStamp::new(packed.backup_ts),
+                MasterKey::new(&[7u8; 32]),
+                "warehouse",
+            ),
+        )
+        .unwrap();
         let data = inner
             .get_runtime()
             .block_on(ctx.io().read_file(
@@ -774,11 +795,16 @@ mod tests {
         let derived_key = inner.file_key(7, FileType::Sst);
         inner.insert_object(&derived_key, Bytes::from_static(b"derived-path"));
 
-        let ctx = PackedExportContext::from_packed_backup(
+        let ctx = PackedExportContext::new(
             &PackedBackup::new(),
             inner.clone(),
-            MasterKey::new(&[7u8; 32]),
-        );
+            PackedExportContextConfig::new(
+                TimeStamp::new(0),
+                MasterKey::new(&[7u8; 32]),
+                "warehouse",
+            ),
+        )
+        .unwrap();
         let err = inner
             .get_runtime()
             .block_on(ctx.io().read_file(
@@ -839,7 +865,7 @@ mod tests {
         ))
         .unwrap();
 
-        let (start, end) = TableRowKeyRange::new(KEYSPACE_ID, table_id).into_bounds();
+        let (start, end) = Range::of(KEYSPACE_ID, table_id).into_bounds();
         let pairs = block_on(<PackedSnapshotReader as KvScanner>::scan(
             &reader,
             &start,
@@ -862,8 +888,13 @@ mod tests {
     fn scan_export_table_arrow_batch_from_snapshot() {
         let mut fixture = SnapshotOrdersFixture::new(true);
         let table = fixture.resolve_orders();
-        let range = TableRowKeyRange::for_table(fixture.ctx.keyspace_id(), &table.table_info);
-        let batch = block_on(fixture.ctx.scan_table_arrow_batch_in_range(&table, &range)).unwrap();
+        let range = Range::of_table(fixture.ctx.keyspace_id(), &table.table_info);
+        let batch = block_on(scan_table_arrow_batch_in_range(
+            &fixture.ctx,
+            &table,
+            &range,
+        ))
+        .unwrap();
         let record_batch = batch.record_batch();
 
         assert_eq!(record_batch.num_columns(), 2);
@@ -881,14 +912,16 @@ mod tests {
         assert_eq!(ids.value(0), 7);
         assert_eq!(names.value(0), "alice");
 
-        let filtered_table = fixture.resolve_orders().with_column_ids([2]).unwrap();
-        let filtered_range =
-            TableRowKeyRange::for_table(fixture.ctx.keyspace_id(), &filtered_table.table_info);
-        let filtered_batch = block_on(
-            fixture
-                .ctx
-                .scan_table_arrow_batch_in_range(&filtered_table, &filtered_range),
-        )
+        let filtered_table = fixture
+            .resolve_orders()
+            .with_column_names(["name"])
+            .unwrap();
+        let filtered_range = Range::of_table(fixture.ctx.keyspace_id(), &filtered_table.table_info);
+        let filtered_batch = block_on(scan_table_arrow_batch_in_range(
+            &fixture.ctx,
+            &filtered_table,
+            &filtered_range,
+        ))
         .unwrap();
         let filtered_record_batch = filtered_batch.record_batch();
         assert_eq!(filtered_record_batch.num_columns(), 1);
@@ -905,7 +938,7 @@ mod tests {
     fn publish_iceberg_table_from_packed_export_context() {
         let mut fixture = SnapshotOrdersFixture::new(false);
         let observed_timings = Arc::new(Mutex::new(Vec::new()));
-        fixture.ctx.set_publish_progress_observer({
+        fixture.ctx.replace_publish_progress_observer_for_test({
             let observed_timings = observed_timings.clone();
             move |_state, event| {
                 if let Some(timing) = event.data_file_timing() {
@@ -915,7 +948,7 @@ mod tests {
         });
         let table = fixture.resolve_orders();
         let published = fixture.publish_orders_under("warehouse");
-        fixture.ctx.clear_publish_progress_observer();
+        fixture.ctx.reset_publish_progress_observer_for_test();
         let observed_timings = observed_timings.lock().unwrap().clone();
 
         assert_exported_parquet_matches_rows(

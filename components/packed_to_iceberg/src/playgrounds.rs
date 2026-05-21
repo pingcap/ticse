@@ -14,16 +14,42 @@ use cloud_encryption::MasterKey;
 use kvengine::dfs::{DFSConfig, Dfs, new_dfs_from_config};
 use kvenginepb::PackedBackup;
 use protobuf::Message;
+use txn_types::TimeStamp;
 use uuid::Uuid;
 
 use super::*;
 use crate::{
-    export::TableRowKeyRange,
     parquet_files::PlaygroundParquetEncodeProfile,
     test_util::{StoredPublishedIcebergTable, block_on},
+    utils::Range,
 };
 
 const PLAYGROUND_PROFILE_ROW_LIMIT: usize = 500_000;
+const PLAYGROUND_SCHEMA_WAREHOUSE_ROOT: &str = "_packed_to_iceberg_playground_schema_read";
+
+fn playground_context_config(
+    packed: &PackedBackup,
+    warehouse_root: &str,
+) -> PackedExportContextConfig {
+    PackedExportContextConfig::new(
+        TimeStamp::new(packed.backup_ts),
+        MasterKey::new(&[7u8; 32]),
+        warehouse_root,
+    )
+}
+
+fn playground_export_context(
+    packed: &PackedBackup,
+    dfs: Arc<dyn Dfs>,
+    warehouse_root: &str,
+) -> PackedExportContext {
+    PackedExportContext::new(
+        packed,
+        dfs,
+        playground_context_config(packed, warehouse_root),
+    )
+    .unwrap()
+}
 
 fn get_packed_backup_meta_by_object_key(
     dfs: &dyn Dfs,
@@ -402,9 +428,10 @@ fn publish_playground_tpcc_table_facts(
     table: &ResolvedExportTable,
     warehouse_root: &str,
 ) -> PublishedIcebergTableFacts {
-    ctx.set_warehouse_root(warehouse_root).unwrap();
+    let warehouse_root = ctx.io().object_location(warehouse_root).unwrap();
+    let table_location = table.table_location_under(&warehouse_root).unwrap();
     dfs.get_runtime()
-        .block_on(ctx.publish_table(table))
+        .block_on(ctx.publish_table_at_location(table, table_location))
         .unwrap()
 }
 
@@ -414,12 +441,12 @@ fn publish_playground_tpcc_table(
     table: &ResolvedExportTable,
     warehouse_root: &str,
 ) -> PlaygroundTpccTableExportReport {
-    let range = TableRowKeyRange::new(ctx.keyspace_id(), table.table_info.id);
+    let range = Range::of(ctx.keyspace_id(), table.table_info.id);
     let shard_count = ctx.shard_count(&range);
     let table_name = format!("{}.{}", table.database_name, table.table_info.name.o);
     let started = Instant::now();
     let data_file_timings = Arc::new(Mutex::new(Vec::new()));
-    ctx.set_publish_progress_observer({
+    ctx.replace_publish_progress_observer_for_test({
         let table_name = table_name.clone();
         let data_file_timings = data_file_timings.clone();
         move |_state, event| {
@@ -447,7 +474,7 @@ fn publish_playground_tpcc_table(
         }
     });
     let facts = publish_playground_tpcc_table_facts(dfs, ctx, table, warehouse_root);
-    ctx.clear_publish_progress_observer();
+    ctx.reset_publish_progress_observer_for_test();
     let mut data_file_timings = data_file_timings.lock().unwrap().clone();
     data_file_timings.sort_by_key(|timing| timing.part_index);
     let metadata_location = facts.metadata_file.location.clone();
@@ -819,8 +846,7 @@ fn publish_playground_tpcc_overlap_table(
     spec: PlaygroundTpccOverlapTableSpec,
     warehouse_root: &str,
 ) -> PlaygroundTpccTableExportReport {
-    let mut ctx =
-        PackedExportContext::from_packed_backup(&packed, dfs.clone(), MasterKey::new(&[7u8; 32]));
+    let mut ctx = playground_export_context(&packed, dfs.clone(), warehouse_root);
     let dbs = block_on(ctx.load_schema()).unwrap();
     let table = resolve_real_tpcc_business_table(&mut ctx, &dbs, &spec.table_name);
     publish_playground_tpcc_table(dfs.as_ref(), &mut ctx, &table, warehouse_root)
@@ -952,7 +978,7 @@ fn real_packed_export_context() -> PackedExportContext {
     let dfs = real_packed_meta_dfs();
     let packed =
         get_packed_backup_meta_by_object_key(dfs.as_ref(), &real_packed_meta_object_key()).unwrap();
-    PackedExportContext::from_packed_backup(&packed, dfs, MasterKey::new(&[7u8; 32]))
+    playground_export_context(&packed, dfs, PLAYGROUND_SCHEMA_WAREHOUSE_ROOT)
 }
 
 fn duckdb_bin_path() -> String {
@@ -1041,8 +1067,7 @@ fn Playground_export_real_tpcc300_customer_to_parquet_with_shard_report() {
     let dfs = real_packed_meta_dfs();
     let packed =
         get_packed_backup_meta_by_object_key(dfs.as_ref(), &real_packed_meta_object_key()).unwrap();
-    let mut ctx =
-        PackedExportContext::from_packed_backup(&packed, dfs.clone(), MasterKey::new(&[7u8; 32]));
+    let mut ctx = playground_export_context(&packed, dfs.clone(), PLAYGROUND_SCHEMA_WAREHOUSE_ROOT);
     let dbs = block_on(ctx.load_schema()).unwrap();
     let table = resolve_real_tpcc_business_table(&mut ctx, &dbs, "customer");
     let warehouse_root = format!(
@@ -1087,8 +1112,7 @@ fn Playground_export_real_tpcc300_selected_business_table_to_parquet_with_shard_
     let dfs = real_packed_meta_dfs();
     let packed =
         get_packed_backup_meta_by_object_key(dfs.as_ref(), &real_packed_meta_object_key()).unwrap();
-    let mut ctx =
-        PackedExportContext::from_packed_backup(&packed, dfs.clone(), MasterKey::new(&[7u8; 32]));
+    let mut ctx = playground_export_context(&packed, dfs.clone(), PLAYGROUND_SCHEMA_WAREHOUSE_ROOT);
     let table_name =
         env::var("PACKED_TO_ICEBERG_PLAYGROUND_TPCC_TABLE").unwrap_or_else(|_| "orders".to_owned());
     let dbs = block_on(ctx.load_schema()).unwrap();
@@ -1180,8 +1204,7 @@ fn Playground_export_real_tpcc300_all_business_tables_to_parquet_with_budget_rep
     let dfs = real_packed_meta_dfs();
     let packed =
         get_packed_backup_meta_by_object_key(dfs.as_ref(), &real_packed_meta_object_key()).unwrap();
-    let mut ctx =
-        PackedExportContext::from_packed_backup(&packed, dfs.clone(), MasterKey::new(&[7u8; 32]));
+    let mut ctx = playground_export_context(&packed, dfs.clone(), PLAYGROUND_SCHEMA_WAREHOUSE_ROOT);
     let dbs = block_on(ctx.load_schema()).unwrap();
     let targets = real_tpcc_business_table_names(&dbs);
     let found_names = targets

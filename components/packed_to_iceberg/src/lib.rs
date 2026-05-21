@@ -19,23 +19,22 @@
 
 pub(crate) mod context;
 pub(crate) mod error;
-pub(crate) mod export;
 pub(crate) mod iceberg_files;
 pub(crate) mod parquet_files;
 pub(crate) mod schema;
 pub(crate) mod type_codec;
+pub(crate) mod utils;
 
 pub(crate) mod snapshot_reader;
 #[cfg(any(test, feature = "testexport"))]
 pub mod test_util;
 
 pub use context::{
-    PackedExportContext, PackedExportDataWrittenEvent, PackedExportMemoryConfig,
-    PackedExportMetadataWrittenEvent, PackedExportProgressEvent, PackedExportProgressObserver,
-    PackedExportProgressState,
+    PackedExportContext, PackedExportContextConfig, PackedExportDataWrittenEvent,
+    PackedExportMemoryConfig, PackedExportMetadataWrittenEvent, PackedExportProgressEvent,
+    PackedExportProgressObserver, PackedExportProgressState,
 };
 pub use error::{Error, ErrorKind, ParquetTypeConversionError, Result, ResultContext};
-pub use export::{ExportColumnFilter, IcebergColumn, IcebergColumnBatch, ResolvedExportTable};
 pub(crate) use iceberg_files::data::PackedArrowBatch;
 pub use iceberg_files::{
     data::{
@@ -49,6 +48,7 @@ pub use iceberg_files::{
 };
 pub use parquet_files::{IcebergDataFileFacts, IcebergParquetBytes};
 pub(crate) use schema::PackedExportTableSchema;
+pub use utils::{ExportColumnFilter, ResolvedExportTable};
 
 #[cfg(test)]
 mod playgrounds;
