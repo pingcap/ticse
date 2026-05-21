@@ -16,7 +16,7 @@ use tikv::storage::{
 };
 use tikv_util::{Either, box_err, debug, info, warn};
 use tokio::sync::{Mutex, OwnedMutexGuard, RwLock};
-use txn_types::{Lock, LockType, ReqType, TimeStamp};
+use txn_types::{Lock, LockType, ReqType, SharedLocks, TimeStamp};
 
 use crate::{
     Result,
@@ -227,14 +227,13 @@ impl LockResolver {
                         // wrapper remains after restore", not "replay the exact
                         // online shared-lock lifecycle".
                         let shared_lock_count = shared_locks.len();
-                        info!(
-                            "{} remove shared locks during native BR lock resolution",
-                            self.tag;
-                            "key" => ?key,
-                            "shared_lock_count" => shared_lock_count,
-                        );
                         shared_lock_lifecycle = true;
-                        Self::rollback(&self.tag, &mut mvcc_txn, key)?;
+                        Self::rollback(
+                            &self.tag,
+                            &mut mvcc_txn,
+                            key,
+                            Either::Right(&shared_locks),
+                        )?;
                         // Count each removed shared holder here. That is more
                         // fine-grained than "one physical LOCK_CF key = one
                         // lock", but better reflects how many stale shared
@@ -262,7 +261,7 @@ impl LockResolver {
                     Self::commit_lock(&self.tag, &mut mvcc_txn, key, &lock, commit_ts.into())?;
                     locks_cnt += 1;
                 } else {
-                    Self::rollback(&self.tag, &mut mvcc_txn, key, &lock)?;
+                    Self::rollback(&self.tag, &mut mvcc_txn, key, Either::Left(&lock))?;
                     locks_cnt += 1;
                 }
 
@@ -322,17 +321,35 @@ impl LockResolver {
         Ok(())
     }
 
-    fn rollback(tag: &str, txn: &mut MvccTxn, key: Key, lock: &Lock) -> Result<()> {
-        info!("native_br resolve_lock rolling back transaction";
-            "key" => %key,
-            "start_ts" => lock.ts,
-            "lock_type" => ?lock.lock_type,
-            "ttl" => lock.ttl,
-            "for_update_ts" => lock.for_update_ts,
-            "use_async_commit" => lock.use_async_commit,
-            "min_commit_ts" => lock.min_commit_ts,
-        );
-        info!("{} rollback", tag; "key" => ?key);
+    fn rollback(
+        tag: &str,
+        txn: &mut MvccTxn,
+        key: Key,
+        lock_or_shared: Either<&Lock, &SharedLocks>,
+    ) -> Result<()> {
+        match lock_or_shared {
+            Either::Left(lock) => {
+                info!("native_br resolve_lock rolling back transaction";
+                    "tag" => tag,
+                    "key" => %key,
+                    "start_ts" => lock.ts,
+                    "lock_type" => ?lock.lock_type,
+                    "ttl" => lock.ttl,
+                    "for_update_ts" => lock.for_update_ts,
+                    "use_async_commit" => lock.use_async_commit,
+                    "min_commit_ts" => lock.min_commit_ts,
+                );
+            }
+            Either::Right(shared_locks) => {
+                info!(
+                    "{} remove shared locks during native BR lock resolution",
+                    tag;
+                    "key" => ?key,
+                    "shared_lock_count" => shared_locks.len(),
+                    "reason" => "shared lock wrapper has no txn_types::Lock metadata",
+                );
+            }
+        }
         txn.unlock_key(
             key,
             true,              // unused
