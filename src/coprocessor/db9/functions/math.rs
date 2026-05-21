@@ -510,7 +510,13 @@ pub(in super::super) fn eval_acos_function(
 }
 
 pub(in super::super) fn pg_like_cbrt(value: f64) -> f64 {
-    value.cbrt()
+    // Keep this formula in sync with db9-server's local evaluator. PostgreSQL's
+    // float8 CBRT result differs from Rust's standard-library `f64::cbrt`.
+    if value == 0.0 {
+        0.0
+    } else {
+        value.signum() * ((value.abs().ln() / 3.0).exp())
+    }
 }
 
 pub(in super::super) fn eval_power_function(
@@ -984,10 +990,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn pg_like_cbrt_matches_standard_library() {
-        assert_eq!(pg_like_cbrt(27.0), 3.0);
+    fn pg_like_cbrt_matches_db9_server_formula() {
+        assert_eq!(pg_like_cbrt(27.0), 3.0000000000000004);
         assert_eq!(pg_like_cbrt(-8.0), -2.0);
         assert_eq!(pg_like_cbrt(0.0), 0.0);
+        assert_eq!(pg_like_cbrt(-0.0).to_bits(), 0.0f64.to_bits());
+        assert_ne!(pg_like_cbrt(3.0).to_bits(), 3.0f64.cbrt().to_bits());
     }
 
     #[test]
