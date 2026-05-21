@@ -1,8 +1,13 @@
 // Copyright 2025 PingCAP, Inc.
 
-use std::{collections::HashMap, sync::Mutex, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Mutex,
+    time::Duration,
+};
 
 use bytes::Bytes;
+use hyper::{Body, Request};
 use kvengine::{
     self, STORAGE_CLASS_KEY,
     metrics::ENGINE_STORAGE_CLASS_TRANSITION_COUNTER,
@@ -169,6 +174,19 @@ fn test_storage_class_with_schema_manager(#[case] partitioned: bool) {
         10,
         || "failed to reload ia file".to_string(),
     );
+    let (expected_sst_files, expected_sst_ia_files) = collect_local_sst_files_by_type(&kvengine);
+    let status_addr = cluster.status_addr(node_id);
+    let files_with_type = dfs
+        .get_runtime()
+        .block_on(request_files_with_type(&status_addr, "sst"));
+    assert_eq!(files_with_type.len(), 1);
+    assert_eq!(files_with_type.get("sst"), Some(&expected_sst_files));
+
+    let files_with_type = dfs
+        .get_runtime()
+        .block_on(request_files_with_type(&status_addr, "sst_ia"));
+    assert_eq!(files_with_type.len(), 1);
+    assert_eq!(files_with_type.get("sst_ia"), Some(&expected_sst_ia_files));
     client.verify_data_with_ref_store();
 
     // Create incremental IA files
@@ -687,6 +705,31 @@ fn gen_global_index_key(keyspace_id: u32, table_id: i64, i: usize) -> Vec<u8> {
     user_key.encode_i64(1).unwrap();
     user_key.encode_i64(i as i64).unwrap();
     make_index_key(keyspace_id, table_id, &user_key)
+}
+
+fn collect_local_sst_files_by_type(kvengine: &kvengine::Engine) -> (HashSet<u64>, HashSet<u64>) {
+    let mut local_files = HashSet::new();
+    let mut ia_files = HashSet::new();
+    for id_ver in kvengine.get_all_shard_id_vers() {
+        let Ok(shard) = kvengine.get_shard_with_ver(id_ver.id, id_ver.ver) else {
+            continue;
+        };
+        let (shard_local_files, shard_ia_files) = shard.get_local_sst_files();
+        local_files.extend(shard_local_files);
+        ia_files.extend(shard_ia_files);
+    }
+    (local_files, ia_files)
+}
+
+async fn request_files_with_type(status_addr: &str, filter: &str) -> HashMap<String, HashSet<u64>> {
+    let uri = format!("http://{status_addr}/kvengine/files_with_type?filter={filter}")
+        .parse::<hyper::Uri>()
+        .unwrap();
+    let req = Request::get(uri).body(Body::empty()).unwrap();
+    let resp = hyper::Client::new().request(req).await.unwrap();
+    assert!(resp.status().is_success());
+    let body = hyper::body::to_bytes(resp.into_body()).await.unwrap();
+    serde_json::from_slice(&body).unwrap()
 }
 
 async fn create_keyspace_region_without_splitting_table(
