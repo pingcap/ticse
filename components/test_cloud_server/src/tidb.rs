@@ -34,18 +34,25 @@ use crate::{
 pub const PD_CLIENT_UPDATE_INTERVAL: ReadableDuration = ReadableDuration::secs(10);
 
 const TXN_CHUNK_WRITER_CONCURRENCY: u64 = 4;
+const KEEP_TMP_ON_ERROR_ENV_KEY: &str = "KEEP_TMP_ON_ERROR";
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Sync + Send>>;
 
+fn keep_tmp_on_error() -> bool {
+    std::env::var(KEEP_TMP_ON_ERROR_ENV_KEY).is_ok_and(|v| v == "1")
+}
+
+#[derive(Clone, Copy, Debug)]
 pub enum PdServerMode {
     Normal,
-    MicroServices { tso_count: u16 },
+    MicroServices { tso_count: u16, use_pd_tso_rs: bool },
 }
 
 /// Starts/stops pd-servers and provides interfaces such as PD endpoints.
 pub struct PdServers {
     mode: PdServerMode,
     bin_path: PathBuf,
+    pd_tso_bin_path: Option<PathBuf>,
     data_path: PathBuf,
     port_base: u16,
     pre_alloc_keyspaces: u16,
@@ -61,6 +68,7 @@ impl PdServers {
     pub fn new(
         mode: PdServerMode,
         bin_path: PathBuf,
+        pd_tso_bin_path: Option<PathBuf>,
         data_path: PathBuf,
         port_base: u16,
         pre_alloc_keyspaces: u16,
@@ -70,6 +78,7 @@ impl PdServers {
         Self {
             mode,
             bin_path,
+            pd_tso_bin_path,
             data_path,
             port_base,
             pre_alloc_keyspaces,
@@ -84,14 +93,27 @@ impl PdServers {
         &self.mode
     }
 
-    pub fn start(&self, count: u16) {
+    pub async fn start(&self, count: u16) {
         for idx in 0..count {
             self.start_single(idx, count);
         }
 
-        if let PdServerMode::MicroServices { tso_count } = self.mode {
+        if let PdServerMode::MicroServices {
+            tso_count,
+            use_pd_tso_rs,
+        } = self.mode
+        {
+            let cluster_id = if use_pd_tso_rs {
+                Some(self.get_cluster_id().await)
+            } else {
+                None
+            };
             for idx in 0..tso_count {
-                self.start_single_tso_service(idx);
+                if let Some(cluster_id) = cluster_id {
+                    self.start_single_tso_service_pd_rs(idx, cluster_id);
+                } else {
+                    self.start_single_tso_service(idx);
+                }
             }
         }
     }
@@ -164,6 +186,56 @@ impl PdServers {
         let child = cmd.spawn().unwrap();
         let old = self.tso_svcs.insert(idx, child);
         assert!(old.is_none(), "pd-tso-{} already started (but dead ?)", idx);
+    }
+
+    fn start_single_tso_service_pd_rs(&self, idx: u16, cluster_id: u64) {
+        let pd_tso_bin_path = self
+            .pd_tso_bin_path
+            .as_ref()
+            .expect("pd-tso-rs binary path is not configured");
+        let log_file = self.data_path.join(format!("pd-tso-rs-{idx}.log"));
+        let listen_addr = format!("127.0.0.1:{}", self.tso_svc_port(idx));
+        let advertise_listen_addr = format!("http://{listen_addr}");
+        let log_out = fs::File::create(&log_file).unwrap();
+        let log_err = log_out.try_clone().unwrap();
+        let mut cmd = Command::new(pd_tso_bin_path);
+        cmd.env("PD_TSO_CLUSTER_ID", cluster_id.to_string())
+            .env("PD_TSO_MEMBER_NAME", format!("pd-tso-rs-{idx}"))
+            .env(
+                "PD_TSO_ETCD_ENDPOINTS",
+                self.endpoints_with_scheme().join(","),
+            )
+            .env("PD_TSO_LISTEN_ADDR", listen_addr)
+            .env("PD_TSO_ADVERTISE_LISTEN_ADDR", advertise_listen_addr)
+            // Random tests run pd-tso-rs in local, non-TLS mode.
+            .env("PD_TSO_ADMIN_REQUIRE_MTLS", "0")
+            .stdout(log_out)
+            .stderr(log_err);
+        info!("start pd-rs tso"; "cmd" => ?cmd);
+        let child = cmd.spawn().unwrap();
+        let old = self.tso_svcs.insert(idx, child);
+        assert!(
+            old.is_none(),
+            "pd-rs-tso-{} already started (but dead ?)",
+            idx
+        );
+    }
+
+    async fn get_cluster_id(&self) -> u64 {
+        self.get_client_async()
+            .await
+            .get_cluster_id()
+            .unwrap_or_else(|e| panic!("failed to get PD cluster id: {:?}", e))
+    }
+
+    fn use_pd_tso_rs(&self) -> bool {
+        matches!(
+            self.mode,
+            PdServerMode::MicroServices {
+                use_pd_tso_rs: true,
+                ..
+            }
+        )
     }
 
     pub fn client_port(&self, idx: u16) -> u16 {
@@ -287,12 +359,49 @@ impl PdServers {
         self.stop(idx, &self.tso_svcs);
         info!("tso-svc stopped"; "idx" => idx);
         tokio::time::sleep(stop_dur).await;
-        self.start_single_tso_service(idx);
+        if self.use_pd_tso_rs() {
+            self.start_single_tso_service_pd_rs(idx, self.get_cluster_id().await);
+        } else {
+            self.start_single_tso_service(idx);
+        }
         self.tso_svc_must_health(idx, healthy_timeout).await;
         info!("tso-svc started"; "idx" => idx);
     }
 
     pub async fn tso_svc_must_health(&self, idx: u16, timeout: Duration) {
+        if self.use_pd_tso_rs() {
+            self.tso_svc_must_health_pd_rs(idx, timeout).await;
+        } else {
+            self.tso_svc_must_health_pd(idx, timeout).await;
+        }
+    }
+
+    async fn tso_svc_must_health_pd_rs(&self, idx: u16, timeout: Duration) {
+        let addr = format!("127.0.0.1:{}", self.tso_svc_port(idx));
+        try_wait_result_async(
+            || {
+                let addr = addr.clone();
+                Box::pin(async move {
+                    match tokio::net::TcpStream::connect(addr.as_str()).await {
+                        Ok(_) => {
+                            info!("pd-rs tso-svc[{}] is listening", idx);
+                            Ok(())
+                        }
+                        Err(e) => {
+                            warn!("pd-rs tso-svc[{}]: check healthy failed: {:?}", idx, e);
+                            Err(e.to_string())
+                        }
+                    }
+                })
+            },
+            timeout.as_secs() as usize,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("wait PD-RS TSO healthy timeout: {:?}", e));
+        info!("PD-RS TSO service is ready"; "idx" => idx);
+    }
+
+    async fn tso_svc_must_health_pd(&self, idx: u16, timeout: Duration) {
         let client = RestfulClient::new(
             "tso-svc-ctl",
             vec![format!("127.0.0.1:{}", self.tso_svc_port(idx))],
@@ -554,6 +663,7 @@ impl TidbCluster {
     pub fn new(
         pd_mode: PdServerMode,
         pd_bin: PathBuf,
+        pd_tso_bin: Option<PathBuf>,
         pd_port_base: u16,
         pd_schedule_config: PdScheduleConfig,
         tidb_bin: PathBuf,
@@ -565,18 +675,24 @@ impl TidbCluster {
         next_gen: bool,
     ) -> Self {
         check_binary("pd_server", &pd_bin);
+        if let Some(ref pd_tso_bin) = pd_tso_bin {
+            check_binary("pd-tso", pd_tso_bin);
+        }
         check_binary("tidb-server", &tidb_bin);
         if let Some(ref tiflash_bin) = tiflash_bin {
             check_binary("tiflash", tiflash_bin);
         }
 
         let security_mgr = Arc::new(SecurityManager::new(security_conf).unwrap());
+        let keep_tmp_on_error = keep_tmp_on_error();
         let base_path = tempfile::Builder::new().prefix("tc_").tempdir().unwrap();
+        let data_path = base_path.path().to_owned();
 
         let pd = PdServers::new(
             pd_mode,
             pd_bin,
-            base_path.path().to_owned(),
+            pd_tso_bin,
+            data_path.clone(),
             pd_port_base,
             pre_alloc_keyspaces,
             pd_schedule_config,
@@ -584,18 +700,19 @@ impl TidbCluster {
         );
         let tidb = TidbServers::new(
             tidb_bin,
-            base_path.path().to_owned(),
+            data_path.clone(),
             tidb_port_base,
             tidb_status_port_base,
             security_mgr.clone(),
             next_gen,
         );
-        let tiflash = tiflash_bin.map(|tiflash_bin| {
-            TiFlashServers::new(tiflash_bin, base_path.path().to_owned(), security_mgr)
-        });
+        let tiflash = tiflash_bin
+            .map(|tiflash_bin| TiFlashServers::new(tiflash_bin, data_path.clone(), security_mgr));
 
         let inner = TidbClusterCore {
-            data_path: base_path,
+            data_path,
+            temp_data_path: Some(base_path),
+            keep_tmp_on_error,
             pd,
             tidb,
             tiflash,
@@ -627,16 +744,31 @@ pub struct StartTidbOptions {
 }
 
 pub struct TidbClusterCore {
-    data_path: TempDir,
+    data_path: PathBuf,
+    temp_data_path: Option<TempDir>,
+    keep_tmp_on_error: bool,
 
     pub pd: PdServers,
     pub tidb: TidbServers,
     pub tiflash: Option<TiFlashServers>,
 }
 
+impl Drop for TidbClusterCore {
+    fn drop(&mut self) {
+        // Keep temp data only when the test is unwinding with panic.
+        if !self.keep_tmp_on_error || !std::thread::panicking() {
+            return;
+        }
+        if let Some(temp_data_path) = self.temp_data_path.take() {
+            let path = temp_data_path.into_path();
+            info!("keep TidbCluster temp path on panic"; "path" => path.display().to_string());
+        }
+    }
+}
+
 impl TidbClusterCore {
     pub async fn start_pd(&self, count: u16, timeout: Duration) {
-        self.pd.start(count);
+        self.pd.start(count).await;
         // tikv-servers should be started after PD is healthy. Otherwise it will panic.
         self.pd.must_healthy(timeout).await;
     }
@@ -720,7 +852,7 @@ impl TidbClusterCore {
     }
 
     pub fn data_path(&self) -> &Path {
-        self.data_path.path()
+        &self.data_path
     }
 }
 

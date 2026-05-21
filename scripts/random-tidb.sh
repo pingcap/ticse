@@ -27,6 +27,7 @@ while [ $# -gt 0 ]; do
 done
 
 export RUST_BACKTRACE=1
+export KEEP_TMP_ON_ERROR
 
 mkdir -p random_logs
 

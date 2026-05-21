@@ -40,6 +40,7 @@ UNIQUE_WORKLOAD=0
 COLUMNAR_WORKLOAD=0
 
 RESTART_TSO_SVC=1
+PD_TSO_RS_RATIO=0.5
 IA_TABLE_RATIO=0.5
 ASYNC_COMMIT_RATIO=0.1
 TXN_CHECK_BACKUP_TS=1
@@ -118,6 +119,10 @@ while [ $# -gt 0 ]; do
     --no-restart-tso-svc)
         RESTART_TSO_SVC=0
         ;;
+    --pd-tso-rs-ratio)
+        PD_TSO_RS_RATIO="$2"
+        shift
+        ;;
     --ia-table-ratio)
         IA_TABLE_RATIO="$2"
         shift
@@ -183,6 +188,7 @@ done
 
 export RUST_LOG
 export MEMORY_PROFILE
+export KEEP_TMP_ON_ERROR
 
 export USE_TIFLASH
 export GLOBAL_TXN_FILE
@@ -202,6 +208,7 @@ export UNIQUE_WORKLOAD
 export COLUMNAR_WORKLOAD
 
 export RESTART_TSO_SVC
+export PD_TSO_RS_RATIO
 export IA_TABLE_RATIO
 export ASYNC_COMMIT_RATIO
 export TXN_CHECK_BACKUP_TS
@@ -245,6 +252,7 @@ for i in $(seq -w 1 100000); do
     if [[ "$TESTNAME" =~ ^with_tidb|upgrade|replication$ ]]; then
         pkill -9 -f "/tidb-server" || true
         pkill -9 -f "/pd-server" || true
+        pkill -9 -f "/pd-tso" || true
         pkill -9 -f "/tikv-server" || true
         pkill -9 -f "/tikv-worker" || true
         pkill -9 -f "/tiflash/tiflash" || true
