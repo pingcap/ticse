@@ -33,7 +33,7 @@ pub async fn commit<S: Snapshot>(
         None => reader.load_lock(&key)?,
     };
 
-    let (mut lock, shared_locks) = match lock_state {
+    let (lock, shared_locks) = match lock_state {
         Some(Either::Left(lock)) if lock.ts == reader.start_ts => (lock, None),
         Some(Either::Right(mut shared_locks)) => {
             txn.mark_shared_lock_lifecycle();
@@ -146,9 +146,20 @@ pub async fn commit<S: Snapshot>(
     }
 
     if lock.lock_type == LockType::Pessimistic {
-        let (_, writes, _) = find_mvcc_infos_by_key(reader, &key, TimeStamp::max())
-            .await
-            .unwrap();
+        let writes = match find_mvcc_infos_by_key(reader, &key, TimeStamp::max()).await {
+            Ok((_, writes, _)) => Some(writes),
+            Err(err) => {
+                warn!(
+                    "failed to inspect mvcc infos when trying to commit pessimistic lock";
+                    "key" => %key,
+                    "start_ts" => reader.start_ts,
+                    "commit_ts" => commit_ts,
+                    "lock" => ?lock,
+                    "error" => ?err,
+                );
+                None
+            }
+        };
         warn!(
             "rollback a pessimistic lock when trying to commit";
             "key" => %key,
@@ -167,14 +178,10 @@ pub async fn commit<S: Snapshot>(
         return Ok(txn.unlock_key(key, lock.is_pessimistic_txn(), TimeStamp::zero()));
     }
 
-    let short_value = match reader.cloud_reader {
-        Some(_) => None, // cloud reader doesn't need to put short value to commit entry.
-        None => lock.short_value.take(),
-    };
     let mut write = Write::new(
         WriteType::from_lock_type(lock.lock_type).unwrap(),
         reader.start_ts,
-        short_value,
+        None,
     )
     .set_last_change(lock.last_change_ts, lock.versions_to_last_change)
     .set_txn_source(lock.txn_source);
