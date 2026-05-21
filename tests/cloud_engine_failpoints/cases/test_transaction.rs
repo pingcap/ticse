@@ -1,16 +1,28 @@
 // Copyright 2025 PingCAP, Inc.
 
-use std::assert_matches::assert_matches;
-
-use cloud_server::ASYNC_WRITE_CALLBACK_DROPPED_ERR_MSG;
-use kvproto::kvrpcpb::Op;
-use test_cloud_server::{
-    ServerCluster, alloc_node_id_vec,
-    client::{Error as ClientError, TxnMutations},
-    util::Mutation,
+use std::{
+    assert_matches::assert_matches,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
+    time::Duration,
 };
 
-use crate::cases::i_to_key;
+use cloud_server::ASYNC_WRITE_CALLBACK_DROPPED_ERR_MSG;
+use futures::executor::block_on;
+use kvproto::kvrpcpb::{self, Op};
+use pd_client::PdClient;
+use test_cloud_server::{
+    ServerCluster, alloc_node_id_vec,
+    client::{ClusterClient, Error as ClientError, TxnMutations},
+    try_wait,
+    util::Mutation,
+};
+use test_pd_client::PdClientExt;
+
+use crate::cases::{FailpointGuard, i_to_key};
 
 #[test]
 fn test_undetermined_write_err() {
@@ -112,4 +124,197 @@ fn test_scheduler_shard_is_active() {
     assert!(err.get_not_leader().has_leader(), "{:?}", err);
     assert!(err.get_not_leader().get_leader().get_id() > 0);
     fail::remove("check_leader_peer_is_leader");
+}
+
+fn scan_locks_in_range(
+    client: &mut ClusterClient,
+    start_key: &[u8],
+    end_key: &[u8],
+    max_ts: u64,
+    limit: u32,
+) -> Vec<kvrpcpb::LockInfo> {
+    let region = client.get_region_by_key(start_key);
+    let (mut region_meta, leader) = block_on(client.pd_client().get_region_leader_by_id(region.id))
+        .unwrap()
+        .unwrap();
+    let mut ctx = client.new_rpc_ctx(region.id, start_key).unwrap();
+    ctx.set_region_epoch(region_meta.take_region_epoch());
+    ctx.set_peer(leader);
+    let kv_client = client.get_kv_client(ctx.get_peer().get_store_id());
+
+    let mut req = kvrpcpb::ScanLockRequest::default();
+    req.set_context(ctx);
+    req.set_start_key(start_key.to_vec());
+    req.set_end_key(end_key.to_vec());
+    req.set_max_version(max_ts);
+    req.set_limit(limit);
+
+    let mut resp = kv_client.kv_scan_lock(&req).unwrap();
+    assert!(
+        !resp.has_region_error() && !resp.has_error(),
+        "resp {:?}",
+        resp
+    );
+    resp.take_locks().into_vec()
+}
+
+fn send_async_region_resolve_lock(
+    client: &mut ClusterClient,
+    representative_key: &[u8],
+    start_ts: u64,
+    commit_ts: u64,
+) {
+    let region = client.get_region_by_key(representative_key);
+    let (mut region_meta, leader) = block_on(client.pd_client().get_region_leader_by_id(region.id))
+        .unwrap()
+        .unwrap();
+    let mut ctx = client.new_rpc_ctx(region.id, representative_key).unwrap();
+    ctx.set_region_epoch(region_meta.take_region_epoch());
+    ctx.set_peer(leader);
+    let kv_client = client.get_kv_client(ctx.get_peer().get_store_id());
+
+    let txn_info = kvrpcpb::TxnInfo {
+        txn: start_ts,
+        status: commit_ts,
+        ..Default::default()
+    };
+    let mut req = kvrpcpb::ResolveLockRequest::default();
+    req.set_context(ctx);
+    req.set_is_async(true);
+    req.set_txn_infos(vec![txn_info].into());
+
+    let resp = kv_client.kv_resolve_lock(&req).unwrap();
+    assert!(
+        !resp.has_region_error() && !resp.has_error(),
+        "resp {:?}",
+        resp
+    );
+}
+
+#[test]
+fn test_async_region_resolve_lock_retries_after_leader_change() {
+    test_util::init_log_for_test();
+    let nodes = alloc_node_id_vec(3);
+    let mut cluster = ServerCluster::new(nodes, |_, _| {});
+    cluster.wait_region_replicated(&[], 3);
+    let pd_client = cluster.get_pd_client();
+    pd_client.disable_default_operator();
+    let mut client = cluster.new_client();
+
+    // Create a real prewrite lock so the background worker resolves the lock
+    // through the same scan-and-resolve path used in production.
+    let key = i_to_key(20);
+    let value = b"async-resolve-leader-change".to_vec();
+    let start_ts = client.get_ts();
+    let commit_ts = client.get_ts();
+    let txn = TxnMutations::from_normal(vec![Mutation {
+        key: key.clone().into(),
+        value: value.clone().into(),
+        op: Op::Put,
+        ..Default::default()
+    }]);
+    client
+        .kv_prewrite_with_retry(txn.primary(), None, txn, start_ts)
+        .expect("kv_prewrite");
+    let max_ts = client.get_ts().into_inner();
+    assert_eq!(
+        scan_locks_in_range(
+            &mut client,
+            key.as_slice(),
+            i_to_key(21).as_slice(),
+            max_ts,
+            10,
+        )
+        .len(),
+        1
+    );
+
+    let region = client.get_region_by_key(&key);
+    let (_, old_leader) = block_on(pd_client.get_region_leader_by_id(region.id))
+        .unwrap()
+        .unwrap();
+    let new_leader = region
+        .peers
+        .iter()
+        .find(|peer| peer.get_id() != old_leader.get_id())
+        .unwrap()
+        .clone();
+
+    // Pause after the request is queued in the original leader's background worker,
+    // then transfer the leader before the worker schedules the actual resolve
+    // command.
+    let stale_task_failed = Arc::new(AtomicBool::new(false));
+    let stale_task_failed_clone = stale_task_failed.clone();
+    let _stale_task_failed_guard = FailpointGuard::new().cfg_callback(
+        "async_batch_resolve_lock_background_task_failed",
+        move || stale_task_failed_clone.store(true, Ordering::SeqCst),
+    );
+    let schedule_guard =
+        FailpointGuard::new().cfg("before_async_batch_resolve_lock_schedule", "pause");
+    send_async_region_resolve_lock(
+        &mut client,
+        &key,
+        start_ts.into_inner(),
+        commit_ts.into_inner(),
+    );
+    thread::sleep(Duration::from_secs(1));
+
+    pd_client.must_transfer_leader(region.id, new_leader);
+    drop(schedule_guard);
+
+    // Wait until the stale leader task has actually observed the region error,
+    // then verify it did not resolve the lock under an outdated leader context.
+    assert!(
+        try_wait(|| stale_task_failed.load(Ordering::SeqCst), 10),
+        "the stale-leader background resolve should fail before retry"
+    );
+    let max_ts = client.get_ts().into_inner();
+    assert_eq!(
+        scan_locks_in_range(
+            &mut client,
+            key.as_slice(),
+            i_to_key(21).as_slice(),
+            max_ts,
+            10,
+        )
+        .len(),
+        1,
+        "the stale-leader background resolve should not clear the lock"
+    );
+
+    // A later async resolve request against the new leader should still be able to
+    // schedule a fresh background task and finish the transaction.
+    let mut retry_client = cluster.new_client();
+    send_async_region_resolve_lock(
+        &mut retry_client,
+        &key,
+        start_ts.into_inner(),
+        commit_ts.into_inner(),
+    );
+    assert!(
+        try_wait(
+            || {
+                let mut check_client = cluster.new_client();
+                let max_ts = check_client.get_ts().into_inner();
+                scan_locks_in_range(
+                    &mut check_client,
+                    key.as_slice(),
+                    i_to_key(21).as_slice(),
+                    max_ts,
+                    10,
+                )
+                .is_empty()
+            },
+            10
+        ),
+        "retry on the new leader should clear the lock"
+    );
+    assert_eq!(
+        retry_client
+            .get_key_version(&key, u64::MAX)
+            .expect("get committed key should succeed"),
+        Some(value)
+    );
+
+    cluster.stop();
 }

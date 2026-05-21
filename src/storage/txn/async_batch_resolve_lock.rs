@@ -1043,6 +1043,7 @@ impl BatchAsyncResolveWorker {
                 }
                 if let Err(err) = result {
                     let txn_status = completed_batch.as_ref().map(|batch| &batch.txn_status);
+                    fail::fail_point!("async_batch_resolve_lock_background_task_failed");
                     self.log_rate_limited("background_task_failed", |skipped_log_count| {
                         warn!(
                             "async resolve lock background task failed";
@@ -1151,6 +1152,7 @@ impl BatchAsyncResolveWorker {
             .inc_by(txn_count as u64);
         let inflight_token = self.queue.mark_inflight(&batch);
         let complete_tx = self.inflight_complete_tx.clone();
+        fail::fail_point!("before_async_batch_resolve_lock_schedule");
         scheduler(
             batch,
             Box::new(move |result| {
