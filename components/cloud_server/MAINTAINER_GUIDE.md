@@ -246,6 +246,8 @@ Key steps.
 - Initialize concurrency manager using PD TSO.
 - Create quota limiter and resource controller.
 - Start overload protector worker in a background thread.
+- Lock in the `tikv_store_size_bytes` label schema via `init_store_size_metric`
+  before any emit. 
 
 Design rationale.
 - Config validation happens before engine open to prevent wrong path usage.

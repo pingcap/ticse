@@ -16,7 +16,7 @@ use std::{
 };
 
 use lazy_static::lazy_static;
-use tikv_util::info;
+use tikv_util::{info, warn};
 
 use crate::PdClient;
 
@@ -142,9 +142,15 @@ pub fn init_keyspace_manager(pd_client: Arc<dyn PdClient>, config: &crate::Confi
     let mut map = HashMap::new();
     if config.load_all_keyspaces_on_start {
         info!("loading all keyspaces on start");
-        let all_keyspaces = pd_client.get_all_keyspaces(None, None).unwrap_or_default();
-        for keyspace in all_keyspaces {
-            map.insert(keyspace.get_id(), Arc::new(keyspace.get_name().to_string()));
+        match pd_client.get_all_keyspaces(None, None) {
+            Ok(all_keyspaces) => {
+                for keyspace in all_keyspaces {
+                    map.insert(keyspace.get_id(), Arc::new(keyspace.get_name().to_string()));
+                }
+            }
+            Err(err) => {
+                warn!("failed to preload keyspaces"; "err" => ?err);
+            }
         }
     }
 
