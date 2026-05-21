@@ -32,8 +32,8 @@ use crate::{
     ErrorKind, IcebergColumnBatch, PackedExportTableSchema, ResolvedExportTable, Result,
     ResultContext,
     context::{
-        PackedExportContext, PackedExportDataWrittenEvent, PackedExportMetadataWrittenEvent,
-        PackedExportProgressEvent,
+        PackedExportContext, PackedExportDataWrittenEvent, PackedExportMemoryConfig,
+        PackedExportMetadataWrittenEvent, PackedExportProgressEvent,
     },
     export::TableRowKeyRange,
 };
@@ -418,12 +418,12 @@ impl PackedExportContext {
                 DataFilePipelineConfig {
                     read_ts: self.read_ts(),
                     cluster_id: self.cluster_id(),
-                    memory_config: self.memory_config(),
+                    memory_config: PackedExportMemoryConfig::default(),
                 },
                 table_root.clone(),
                 table_schema.clone(),
             )
-            .with_shard_scan_tasks(self.shard_metas(), &range);
+            .with_shard_scan_tasks(self.shard_scan_ranges_with_metas(&range));
             if let Some(observer) = self.publish_progress_observer() {
                 pipeline = pipeline.with_hook(move |state, event| {
                     observer(
@@ -464,9 +464,11 @@ impl PackedExportContext {
         &mut self,
         metadata: &IcebergSpecTableMetadata,
     ) -> Result<IcebergMetadataFileFacts> {
-        let metadata_location =
-            IcebergTableLocation::new(self.object_location_from_location(metadata.location())?)
-                .metadata_location();
+        let metadata_location = IcebergTableLocation::new(
+            self.io()
+                .object_location_from_location(metadata.location())?,
+        )
+        .metadata_location();
         let json_bytes =
             serde_json::to_vec(metadata)
                 .map(Bytes::from)
@@ -523,9 +525,11 @@ impl PackedExportContext {
         snapshot: &IcebergSpecSnapshot,
         added_data_files: &[IcebergSpecDataFile],
     ) -> Result<WrittenManifestFile> {
-        let manifest_location =
-            IcebergTableLocation::new(self.object_location_from_location(metadata.location())?)
-                .manifest_location();
+        let manifest_location = IcebergTableLocation::new(
+            self.io()
+                .object_location_from_location(metadata.location())?,
+        )
+        .manifest_location();
         let manifest_location_string = manifest_location.location();
         let manifest = metadata.manifest_for_snapshot_added_files(snapshot, added_data_files)?;
         let (manifest_bytes, manifest_file) = self
@@ -547,8 +551,9 @@ impl PackedExportContext {
         snapshot: &IcebergSpecSnapshot,
         manifest_file: IcebergSpecManifestFile,
     ) -> Result<WrittenIcebergObject> {
-        let manifest_list_location =
-            self.object_location_from_location(snapshot.manifest_list())?;
+        let manifest_list_location = self
+            .io()
+            .object_location_from_location(snapshot.manifest_list())?;
         let manifest_list_bytes = self
             .stage_manifest_list_avro(metadata, snapshot, manifest_file)
             .await?;
@@ -567,7 +572,7 @@ impl PackedExportContext {
         let file_size_bytes = u64::try_from(bytes.len()).with_context(format_args!(
             "failed to report size for iceberg {object_kind} object {object_key}"
         ))?;
-        self.put_object(object_key.clone(), bytes).await?;
+        self.io().put_object(object_key.clone(), bytes).await?;
 
         Ok(WrittenIcebergObject {
             object_key,
@@ -1258,7 +1263,7 @@ mod tests {
         let dfs = Arc::new(MockObjectDfs::new());
         let ctx = test_io_context(dfs.clone());
 
-        let descriptor = ctx.describe_data_file(&facts).unwrap();
+        let descriptor = ctx.io().describe_data_file(&facts).unwrap();
 
         assert_eq!(
             descriptor.file_path(),

@@ -7,7 +7,7 @@ use std::{
 
 use api_version::ApiV2;
 use async_trait::async_trait;
-use bytes::Bytes;
+use bytes::{Buf, Bytes};
 use cloud_encryption::{EncryptionKeyManager, MasterKey};
 use engine_traits::GetObjectOptions;
 #[cfg(any(test, feature = "testexport"))]
@@ -40,7 +40,7 @@ use crate::{
         metadata::{ObjectLocation, PackedExportTableStatistics, WrittenIcebergObject},
     },
     snapshot_reader::{
-        PackedSnapshotRange, PackedSnapshotReader, clipped_shard_count, clipped_shard_scan_ranges,
+        PackedSnapshotRange, PackedSnapshotReader, clipped_shard_count,
         load_snapshot_range_from_change_set, new_packed_snapshot_txn_chunk_manager, sorted_metas,
     },
 };
@@ -58,10 +58,8 @@ pub struct PackedExportContext {
     read_ts: TimeStamp,
     io: Arc<PackedExportIo>,
     shard_metas: Vec<ShardMeta>,
-    object_bucket: String,
     warehouse_root: Option<ObjectLocation>,
     publish_progress_observer: Option<Box<PackedExportProgressObserver>>,
-    memory_config: PackedExportMemoryConfig,
 }
 
 /// Memory controls for packed export data-file scans.
@@ -79,26 +77,6 @@ impl Default for PackedExportMemoryConfig {
             memory_budget_bytes: default_memory_budget_bytes(),
             read_task_spawn_threshold: 0.35,
         }
-    }
-}
-
-impl PackedExportMemoryConfig {
-    pub(crate) fn validate(&self) -> Result<()> {
-        if self.memory_budget_bytes == 0 {
-            return Err(ErrorKind::RawMessage(
-                "packed export memory budget must be positive".to_string(),
-            )
-            .into());
-        }
-        if !self.read_task_spawn_threshold.is_finite()
-            || !(0.0..=1.0).contains(&self.read_task_spawn_threshold)
-        {
-            return Err(ErrorKind::RawMessage(
-                "packed export read task spawn threshold must be between 0 and 1".to_string(),
-            )
-            .into());
-        }
-        Ok(())
     }
 }
 
@@ -174,6 +152,7 @@ pub type PackedExportProgressObserver =
 
 pub(crate) struct PackedExportIo {
     object_dfs: Arc<dyn Dfs>,
+    object_bucket: String,
     file_keys: HashMap<(u64, FileType), String>,
     master_key: MasterKey,
     encryption_key_manager: Arc<EncryptionKeyManager>,
@@ -197,8 +176,10 @@ impl PackedExportIo {
         file_keys: HashMap<(u64, FileType), String>,
         master_key: MasterKey,
     ) -> Self {
+        let object_bucket = object_dfs.get_storage_name();
         Self {
             object_dfs,
+            object_bucket,
             file_keys,
             master_key,
             encryption_key_manager: Arc::new(EncryptionKeyManager::new()),
@@ -210,8 +191,10 @@ impl PackedExportIo {
 
     #[cfg(any(test, feature = "testexport"))]
     fn with_snap_accesses(object_dfs: Arc<dyn Dfs>, snaps: Vec<SnapAccess>) -> Self {
+        let object_bucket = object_dfs.get_storage_name();
         Self {
             object_dfs,
+            object_bucket,
             file_keys: HashMap::new(),
             master_key: MasterKey::new(&[]),
             encryption_key_manager: Arc::new(EncryptionKeyManager::new()),
@@ -225,6 +208,22 @@ impl PackedExportIo {
             .put_object(object_key.clone(), data, object_key.clone())
             .await
             .with_context(format_args!("failed to write object {object_key}"))
+    }
+
+    pub(crate) fn object_location(&self, object_key: &str) -> Result<ObjectLocation> {
+        ObjectLocation::from_s3_key(&self.object_bucket, object_key)
+    }
+
+    pub(crate) fn object_location_from_location(&self, location: &str) -> Result<ObjectLocation> {
+        ObjectLocation::from_location_for_s3_bucket(&self.object_bucket, location)
+    }
+
+    pub(crate) fn describe_data_file(
+        &self,
+        facts: &IcebergDataFileFacts,
+    ) -> Result<iceberg::spec::DataFile> {
+        let location = self.object_location(&facts.object_key)?;
+        facts.describe_at_location(location.location())
     }
 
     pub(crate) async fn write_parquet_object(
@@ -291,9 +290,8 @@ impl PackedExportIo {
         shard_metas: &[ShardMeta],
     ) -> Result<PackedSnapshotReader> {
         let (schema_start, schema_end) = schema_cache_range(keyspace_id);
-        let metas = clipped_shard_scan_ranges(shard_metas, &schema_start, &schema_end)
-            .into_iter()
-            .map(clipped_shard_meta)
+        let metas = overlapping_shard_metas(shard_metas, &schema_start, &schema_end)
+            .filter_map(|meta| clipped_shard_meta(meta, &schema_start, &schema_end))
             .collect();
 
         #[cfg(any(test, feature = "testexport"))]
@@ -444,7 +442,6 @@ impl PackedExportContext {
                     .map(|file_type| ((file.file_id, file_type), file.file_abs_path.clone()))
             })
             .collect();
-        let object_bucket = dfs.get_storage_name();
         let io = Arc::new(PackedExportIo::new(dfs, file_keys, master_key));
         let shard_metas = sorted_metas(
             packed
@@ -459,10 +456,8 @@ impl PackedExportContext {
             read_ts,
             io,
             shard_metas,
-            object_bucket,
             warehouse_root: None,
             publish_progress_observer: None,
-            memory_config: PackedExportMemoryConfig::default(),
         }
     }
 
@@ -480,7 +475,10 @@ impl PackedExportContext {
 
     /// Set the warehouse root used by [`publish_table`](Self::publish_table).
     pub fn set_warehouse_root(&mut self, warehouse_root_object_key: impl AsRef<str>) -> Result<()> {
-        self.warehouse_root = Some(self.object_location(warehouse_root_object_key.as_ref())?);
+        self.warehouse_root = Some(
+            self.io
+                .object_location(warehouse_root_object_key.as_ref())?,
+        );
         Ok(())
     }
 
@@ -514,17 +512,6 @@ impl PackedExportContext {
         self.publish_progress_observer.as_deref_mut()
     }
 
-    /// Override packed export memory controls.
-    pub fn set_memory_config(&mut self, memory_config: PackedExportMemoryConfig) -> Result<()> {
-        memory_config.validate()?;
-        self.memory_config = memory_config;
-        Ok(())
-    }
-
-    pub(crate) fn memory_config(&self) -> PackedExportMemoryConfig {
-        self.memory_config
-    }
-
     pub(crate) fn emit_publish_progress(&mut self, event: PackedExportProgressEvent) {
         if let Some(observer) = self.publish_progress_observer.as_deref_mut() {
             observer(&PackedExportProgressState::idle(), &event);
@@ -542,7 +529,6 @@ impl PackedExportContext {
         object_dfs: Arc<dyn Dfs>,
         entries: Vec<(ShardMeta, SnapAccess)>,
     ) -> Self {
-        let object_bucket = object_dfs.get_storage_name();
         let mut shard_metas = Vec::with_capacity(entries.len());
         let mut snaps = Vec::with_capacity(entries.len());
         for (meta, snap) in entries {
@@ -555,10 +541,8 @@ impl PackedExportContext {
             read_ts,
             io: Arc::new(PackedExportIo::with_snap_accesses(object_dfs, snaps)),
             shard_metas: sorted_metas(shard_metas),
-            object_bucket,
             warehouse_root: None,
             publish_progress_observer: None,
-            memory_config: PackedExportMemoryConfig::default(),
         }
     }
 
@@ -604,17 +588,6 @@ impl PackedExportContext {
             .map_err(Into::into)
     }
 
-    pub(crate) async fn scan_table_arrow_batch(
-        &mut self,
-        table: &ResolvedExportTable,
-    ) -> Result<PackedArrowBatch> {
-        self.scan_table_arrow_batch_in_range(
-            table,
-            &TableRowKeyRange::for_table(self.keyspace_id(), &table.table_info),
-        )
-        .await
-    }
-
     pub(crate) async fn scan_table_arrow_batch_in_range(
         &mut self,
         table: &ResolvedExportTable,
@@ -641,47 +614,16 @@ impl PackedExportContext {
             .collect()
     }
 
-    pub(crate) fn shard_metas(&self) -> &[ShardMeta] {
-        &self.shard_metas
-    }
-
     pub(crate) fn shard_scan_ranges_with_metas(
         &self,
         range: &TableRowKeyRange,
     ) -> Vec<(ShardMeta, TableRowKeyRange)> {
-        clipped_shard_scan_ranges(&self.shard_metas, range.start(), range.end())
-            .into_iter()
-            .map(|(meta, start, end)| (meta, TableRowKeyRange::from_bounds(start, end)))
+        overlapping_shard_metas(&self.shard_metas, range.start(), range.end())
+            .filter_map(|meta| {
+                clipped_shard_bounds(meta, range.start(), range.end())
+                    .map(|(start, end)| (meta.clone(), TableRowKeyRange::from_bounds(start, end)))
+            })
             .collect()
-    }
-
-    pub(crate) fn object_location(&self, object_key: &str) -> Result<ObjectLocation> {
-        ObjectLocation::from_s3_key(&self.object_bucket, object_key)
-    }
-
-    pub(crate) fn object_location_from_location(&self, location: &str) -> Result<ObjectLocation> {
-        ObjectLocation::from_location_for_s3_bucket(&self.object_bucket, location)
-    }
-
-    pub(crate) async fn put_object(&mut self, object_key: String, data: Bytes) -> Result<()> {
-        self.io.put_object(object_key, data).await
-    }
-
-    #[cfg(test)]
-    pub(crate) async fn read_content_file(
-        &mut self,
-        file_id: u64,
-        opts: Options,
-    ) -> dfs::Result<Bytes> {
-        self.io.read_file(file_id, opts).await
-    }
-
-    pub(crate) fn describe_data_file(
-        &self,
-        facts: &IcebergDataFileFacts,
-    ) -> Result<iceberg::spec::DataFile> {
-        let location = self.object_location(&facts.object_key)?;
-        facts.describe_at_location(location.location())
     }
 
     /// Scan and publish one resolved table as a brand-new Iceberg table under
@@ -703,10 +645,34 @@ fn schema_cache_range(keyspace_id: u32) -> (Vec<u8>, Vec<u8>) {
     (start, end)
 }
 
-fn clipped_shard_meta((mut meta, start, end): (ShardMeta, Vec<u8>, Vec<u8>)) -> ShardMeta {
-    meta.range.outer_start = Bytes::from(start);
-    meta.range.outer_end = Bytes::from(end);
-    meta
+fn overlapping_shard_metas<'a>(
+    metas: &'a [ShardMeta],
+    start: &'a [u8],
+    end: &'a [u8],
+) -> impl Iterator<Item = &'a ShardMeta> + 'a {
+    let idx = if start >= end {
+        metas.len()
+    } else {
+        metas.partition_point(|meta| meta.range.outer_end.chunk() <= start)
+    };
+    metas[idx..]
+        .iter()
+        .take_while(move |meta| meta.range.outer_start.chunk() < end)
+}
+
+fn clipped_shard_bounds(meta: &ShardMeta, start: &[u8], end: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    let range_start = meta.range.outer_start.chunk().max(start);
+    let range_end = meta.range.outer_end.chunk().min(end);
+    (range_start < range_end).then(|| (range_start.to_vec(), range_end.to_vec()))
+}
+
+fn clipped_shard_meta(meta: &ShardMeta, start: &[u8], end: &[u8]) -> Option<ShardMeta> {
+    clipped_shard_bounds(meta, start, end).map(|(start, end)| {
+        let mut meta = meta.clone();
+        meta.range.outer_start = Bytes::from(start);
+        meta.range.outer_end = Bytes::from(end);
+        meta
+    })
 }
 
 #[cfg(test)]
@@ -718,7 +684,7 @@ mod tests {
     use bytes::Bytes;
     use cloud_encryption::MasterKey;
     use kvengine::{
-        ShardMeta, UserMeta, WRITE_CF, WriteBatch,
+        UserMeta, WRITE_CF, WriteBatch,
         dfs::{Dfs, FileType, InMemFs, Options},
         test_engine::{KEYSPACE_ID, new_test_engine_api_v2},
     };
@@ -783,14 +749,14 @@ mod tests {
         file_ref.file_abs_path = recorded_key.clone();
         packed.content_file_refs.push(file_ref);
 
-        let mut ctx = PackedExportContext::from_packed_backup(
+        let ctx = PackedExportContext::from_packed_backup(
             &packed,
             inner.clone(),
             MasterKey::new(&[7u8; 32]),
         );
         let data = inner
             .get_runtime()
-            .block_on(ctx.read_content_file(
+            .block_on(ctx.io().read_file(
                 7,
                 Options {
                     file_type: FileType::Sst,
@@ -808,14 +774,14 @@ mod tests {
         let derived_key = inner.file_key(7, FileType::Sst);
         inner.insert_object(&derived_key, Bytes::from_static(b"derived-path"));
 
-        let mut ctx = PackedExportContext::from_packed_backup(
+        let ctx = PackedExportContext::from_packed_backup(
             &PackedBackup::new(),
             inner.clone(),
             MasterKey::new(&[7u8; 32]),
         );
         let err = inner
             .get_runtime()
-            .block_on(ctx.read_content_file(
+            .block_on(ctx.io().read_file(
                 7,
                 Options {
                     file_type: FileType::Sst,
@@ -861,9 +827,7 @@ mod tests {
 
         let shard = engine.get_shard(1).unwrap();
         let snap = shard.new_snap_access();
-        let meta = ShardMeta::new(1, &snap.display());
-        let reader =
-            PackedSnapshotReader::from_snap_accesses(TimeStamp::new(1), vec![(meta, snap)]);
+        let reader = PackedSnapshotReader::from_cached_snapshots(TimeStamp::new(1), vec![snap]);
 
         let mut broad_start = ApiV2::get_keyspace_prefix_by_id(KEYSPACE_ID);
         broad_start.extend_from_slice(&encode_row_key(table_id, i64::MIN));
@@ -898,7 +862,8 @@ mod tests {
     fn scan_export_table_arrow_batch_from_snapshot() {
         let mut fixture = SnapshotOrdersFixture::new(true);
         let table = fixture.resolve_orders();
-        let batch = block_on(fixture.ctx.scan_table_arrow_batch(&table)).unwrap();
+        let range = TableRowKeyRange::for_table(fixture.ctx.keyspace_id(), &table.table_info);
+        let batch = block_on(fixture.ctx.scan_table_arrow_batch_in_range(&table, &range)).unwrap();
         let record_batch = batch.record_batch();
 
         assert_eq!(record_batch.num_columns(), 2);
@@ -917,7 +882,14 @@ mod tests {
         assert_eq!(names.value(0), "alice");
 
         let filtered_table = fixture.resolve_orders().with_column_ids([2]).unwrap();
-        let filtered_batch = block_on(fixture.ctx.scan_table_arrow_batch(&filtered_table)).unwrap();
+        let filtered_range =
+            TableRowKeyRange::for_table(fixture.ctx.keyspace_id(), &filtered_table.table_info);
+        let filtered_batch = block_on(
+            fixture
+                .ctx
+                .scan_table_arrow_batch_in_range(&filtered_table, &filtered_range),
+        )
+        .unwrap();
         let filtered_record_batch = filtered_batch.record_batch();
         assert_eq!(filtered_record_batch.num_columns(), 1);
         assert_eq!(filtered_record_batch.num_rows(), 1);

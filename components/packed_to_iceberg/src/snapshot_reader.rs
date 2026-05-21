@@ -45,25 +45,6 @@ pub(crate) fn clipped_shard_count(metas: &[ShardMeta], start: &[u8], end: &[u8])
     overlapping_metas(metas, start, end).count()
 }
 
-/// Return shard-clipped scan ranges for one logical key range.
-pub(crate) fn clipped_shard_scan_ranges(
-    metas: &[ShardMeta],
-    start: &[u8],
-    end: &[u8],
-) -> Vec<(ShardMeta, Vec<u8>, Vec<u8>)> {
-    if start >= end {
-        return Vec::new();
-    }
-    overlapping_metas(metas, start, end)
-        .filter_map(|meta| {
-            let range_start = meta.range.outer_start.chunk().max(start);
-            let range_end = meta.range.outer_end.chunk().min(end);
-            (range_start < range_end)
-                .then(|| (meta.clone(), range_start.to_vec(), range_end.to_vec()))
-        })
-        .collect()
-}
-
 /// Reader for packed backup snapshot shards.
 ///
 /// The normal data path opens this reader for one shard task. Schema loading
@@ -142,14 +123,6 @@ impl PackedSnapshotReader {
             snaps.push(snap);
         }
         Ok(Self::from_cached_snapshots(read_ts, snaps))
-    }
-
-    #[cfg(any(test, feature = "testexport"))]
-    pub(crate) fn from_snap_accesses(
-        read_ts: TimeStamp,
-        entries: Vec<(ShardMeta, SnapAccess)>,
-    ) -> Self {
-        Self::from_cached_snapshots(read_ts, entries.into_iter().map(|(_, snap)| snap).collect())
     }
 
     pub(crate) fn from_cached_snapshots(read_ts: TimeStamp, snaps: Vec<SnapAccess>) -> Self {

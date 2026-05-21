@@ -932,22 +932,17 @@ impl<'a> DataFilePipeline<'a> {
 
     pub(super) fn with_shard_scan_tasks(
         mut self,
-        shard_metas: &[ShardMeta],
-        table_range: &TableRowKeyRange,
+        scan_ranges: impl IntoIterator<Item = (ShardMeta, TableRowKeyRange)>,
     ) -> Self {
-        let scan_tasks = crate::snapshot_reader::clipped_shard_scan_ranges(
-            shard_metas,
-            table_range.start(),
-            table_range.end(),
-        )
-        .into_iter()
-        .enumerate()
-        .map(|(shard_idx, (meta, start, end))| ShardScanTask {
-            shard_idx,
-            meta,
-            range: TableRowKeyRange::from_bounds(start, end),
-        })
-        .collect::<std::collections::VecDeque<_>>();
+        let scan_tasks = scan_ranges
+            .into_iter()
+            .enumerate()
+            .map(|(shard_idx, (meta, range))| ShardScanTask {
+                shard_idx,
+                meta,
+                range,
+            })
+            .collect::<std::collections::VecDeque<_>>();
         self.scan.set_tasks(scan_tasks);
         self
     }
