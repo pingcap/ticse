@@ -7,8 +7,7 @@ pub(crate) struct ApplyLogger {
 use kvengine::{IdVer, ShardTag};
 use log_wrappers::Value as LogValue;
 use protobuf::Message as _;
-use tikv_util::{debug, info};
-use txn_types::Lock;
+use tikv_util::{Either, debug, info};
 
 use crate::store::ApplyObserver;
 
@@ -46,14 +45,27 @@ impl ApplyObserver for ApplyLogger {
                 return;
             }
 
-            let lock = Lock::parse(entry.value(buf)).unwrap();
-            debug!("{} add_lock", tag;
-                "key" => LogValue::key(entry_key),
-                "version" => entry.version,
-                "lock.ts" => lock.ts,
-                "lock.ty" => ?lock.lock_type,
-                "log_index" => log_index,
-            );
+            let lock = txn_types::parse_lock(entry.value(buf)).unwrap();
+            match lock {
+                Either::Left(lock) => {
+                    debug!("{} add_lock", tag;
+                        "key" => LogValue::key(entry_key),
+                        "version" => entry.version,
+                        "lock.ts" => lock.ts,
+                        "lock.ty" => ?lock.lock_type,
+                        "log_index" => log_index,
+                    );
+                }
+                Either::Right(shared_locks) => {
+                    let lock_info = shared_locks.into_lock_info(entry_key.to_vec());
+                    debug!("{} add_lock", tag;
+                        "key" => LogValue::key(entry_key),
+                        "version" => entry.version,
+                        "lock" => ?lock_info,
+                        "log_index" => log_index,
+                    );
+                }
+            }
         });
 
         if let Some(txn_file_refs_bin) = wb.get_property(kvengine::TXN_FILE_REF) {
