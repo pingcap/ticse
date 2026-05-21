@@ -2626,7 +2626,7 @@ pub struct TikvConfig {
     #[online_config(skip)]
     pub rfengine: RfEngineConfig,
 
-    #[online_config(skip)]
+    #[online_config(submodule)]
     pub kvengine: KvEngineConfig,
 
     #[online_config(skip)]
@@ -3715,6 +3715,7 @@ pub enum Module {
     ResourceControl,
     BackupStream,
     Quota,
+    Kvengine,
     Log,
     Memory,
     Unknown(String),
@@ -3746,6 +3747,7 @@ impl From<&str> for Module {
             "overload" => Module::Overload,
             "resource_control" => Module::ResourceControl,
             "quota" => Module::Quota,
+            "kvengine" => Module::Kvengine,
             "log" => Module::Log,
             "memory" => Module::Memory,
             n => Module::Unknown(n.to_owned()),
@@ -4354,6 +4356,58 @@ mod tests {
     }
 
     #[test]
+    fn test_change_kvengine_ia_rate_limit_config() {
+        use crossbeam::channel;
+
+        pub struct TestConfigManager(channel::Sender<ConfigChange>);
+        impl ConfigManager for TestConfigManager {
+            fn dispatch(&mut self, change: ConfigChange) -> online_config::Result<()> {
+                self.0.send(change).unwrap();
+                Ok(())
+            }
+        }
+
+        let (cfg, _dir) = TikvConfig::with_tmp().unwrap();
+        let cfg_controller = ConfigController::new(cfg);
+        let (tx, rx) = channel::unbounded();
+        cfg_controller.register(Module::Kvengine, Box::new(TestConfigManager(tx)));
+
+        cfg_controller
+            .update_config("kvengine.ia.remote-read-max-throughput", "128MB")
+            .unwrap();
+
+        let change = rx.recv().unwrap();
+        let Some(ConfigValue::Module(ia_change)) = change.get("ia") else {
+            panic!("expect ia change, got {:?}", change);
+        };
+        let remote_read_max_throughput: ReadableSize = ia_change
+            .get("remote_read_max_throughput")
+            .expect("expect remote_read_max_throughput")
+            .clone()
+            .into();
+        assert_eq!(remote_read_max_throughput, ReadableSize::mb(128));
+
+        cfg_controller
+            .update_config("kvengine.ia.local-write-max-throughput", "64MB")
+            .unwrap();
+
+        let change = rx.recv().unwrap();
+        let Some(ConfigValue::Module(ia_change)) = change.get("ia") else {
+            panic!("expect ia change, got {:?}", change);
+        };
+        let local_write_max_throughput: ReadableSize = ia_change
+            .get("local_write_max_throughput")
+            .expect("expect local_write_max_throughput")
+            .clone()
+            .into();
+        assert_eq!(local_write_max_throughput, ReadableSize::mb(64));
+
+        cfg_controller
+            .update_config("kvengine.ia.mem-cap", "1GB")
+            .unwrap_err();
+    }
+
+    #[test]
     fn test_change_logconfig() {
         let (cfg, _dir) = TikvConfig::with_tmp().unwrap();
         let cfg_controller = ConfigController::new(cfg);
@@ -4572,6 +4626,45 @@ mod tests {
         cfg.server.raft_msg_max_batch_size = 32;
         assert_eq!(cfg_controller.get_current(), cfg);
         check_cfg(&cfg);
+    }
+
+    #[test]
+    fn test_change_coprocessor_endpoint_config() {
+        use crossbeam::channel;
+
+        pub struct TestConfigManager(channel::Sender<ConfigChange>);
+        impl ConfigManager for TestConfigManager {
+            fn dispatch(&mut self, change: ConfigChange) -> online_config::Result<()> {
+                self.0.send(change).unwrap();
+                Ok(())
+            }
+        }
+
+        let (mut cfg, _dir) = TikvConfig::with_tmp().unwrap();
+        cfg.validate().unwrap();
+        let cfg_controller = ConfigController::new(cfg.clone());
+        let version_tracker = Arc::new(VersionTrack::new(cfg.server.clone()));
+
+        let (cop_tx, cop_rx) = channel::unbounded();
+        let cop_manager = TestConfigManager(cop_tx);
+        cfg_controller.register(
+            Module::Server,
+            Box::new(ServerConfigManager::new(
+                version_tracker.clone(),
+                ResourceQuota::new(None),
+                Box::new(cop_manager),
+            )),
+        );
+
+        cfg_controller
+            .update_config("server.end-point-memory-quota", "32MB")
+            .unwrap();
+        let mut change = cop_rx.try_recv().unwrap();
+        let quota = change.remove("end_point_memory_quota").unwrap();
+        let cap: ReadableSize = quota.into();
+        assert_eq!(cap, ReadableSize::mb(32));
+        cfg.server.end_point_memory_quota = ReadableSize::mb(32);
+        assert_eq!(cfg_controller.get_current(), cfg);
     }
 
     #[test]
@@ -5083,6 +5176,7 @@ mod tests {
             ("cdc", Module::Cdc),
             ("resolved_ts", Module::ResolvedTs),
             ("resource_metering", Module::ResourceMetering),
+            ("kvengine", Module::Kvengine),
             ("unknown", Module::Unknown("unknown".to_string())),
         ];
         for (name, module) in cases {

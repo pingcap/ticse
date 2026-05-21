@@ -391,6 +391,10 @@
 ## Default is -1, meaning isize::MAX times.
 # retry-max-count = -1
 
+## Emit `tikv_store_size_bytes` with `keyspace_name` instead of `keyspace_id`.
+## Startup-only; set to true only for Premium deployments.
+# report-store-size-with-keyspace-name = false
+
 [raftstore]
 ## Whether to enable Raft prevote.
 ## Prevote minimizes disruption when a partitioned node rejoins the cluster by using a two phase

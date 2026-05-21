@@ -10,6 +10,7 @@ define_error_codes!(
     OVERLOAD_PROTECTION => ("OverloadProtection", "", ""),
     REMOTE_NETWORK => ("RemoteNetwork", "", ""),
     REMOTE_SERVICE_UNAVAILABLE => ("RemoteServiceUnavailable", "", ""),
+    MEMORY_QUOTA_EXCEEDED => ("MemoryQuotaExceeded", "", ""),
 
     INVALID_DATA_TYPE => ("InvalidDataType", "", ""),
     ENCODING => ("Encoding", "", ""),

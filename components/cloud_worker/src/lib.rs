@@ -1048,7 +1048,7 @@ impl Config {
         }
     }
 
-    pub fn validate(&self) -> Result<(), Box<dyn std::error::Error>> {
+    pub fn validate(&mut self) -> Result<(), Box<dyn std::error::Error>> {
         self.coprocessor_limiter.validate()?;
         self.compaction_limiter.validate()?;
         self.write_sst_limiter.validate()?;
