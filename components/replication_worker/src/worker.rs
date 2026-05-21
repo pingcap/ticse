@@ -60,7 +60,7 @@ use tikv_util::{
     trace, warn, worker,
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
-use txn_types::{LockType, TimeStamp};
+use txn_types::{LockType, TimeStamp, parse_lock};
 
 use crate::{
     CdcMsg, Deregister, Error, KeyspaceService, KeyspaceStates, ReplicationScheduler,
@@ -2834,7 +2834,13 @@ impl ScanLocksHandler {
                 continue;
             }
             let lock_val = lock_iter.val();
-            let lock = txn_types::Lock::parse(lock_val).unwrap();
+            let lock = match parse_lock(lock_val).unwrap() {
+                tikv_util::Either::Left(lock) => lock,
+                tikv_util::Either::Right(_) => {
+                    lock_iter.next();
+                    continue;
+                }
+            };
             if !matches!(lock.lock_type, LockType::Put | LockType::Delete) {
                 lock_iter.next();
                 continue;
