@@ -2735,40 +2735,6 @@ def RaftAdmin() -> RowPanel:
     layout.row(
         [
             graph_panel(
-                title="Half split key range",
-                description="The number of raftstore half-split-key-range checks",
-                yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
-                targets=[
-                    target(
-                        expr=expr_sum_rate(
-                            "tikv_raftstore_check_split_total",
-                            label_selectors=['type!="ignore"'],
-                            by_labels=["type"],
-                        ),
-                        additional_groupby=True,
-                    ),
-                ],
-            ),
-            graph_panel(
-                title="99.99% Half split key range duration",
-                description="The time consumed when running half-split-key-range in .9999",
-                yaxes=yaxes(left_format=UNITS.SECONDS),
-                targets=[
-                    target(
-                        expr=expr_histogram_quantile(
-                            0.9999,
-                            "tikv_raftstore_check_split_duration_seconds",
-                            by_labels=["instance"],
-                        ),
-                        legend_format="{{instance}}",
-                    ),
-                ],
-            ),
-        ]
-    )
-    layout.row(
-        [
-            graph_panel(
                 title="Load base split event",
                 yaxes=yaxes(left_format=UNITS.OPS_PER_MIN),
                 targets=[
@@ -2811,6 +2777,45 @@ def RaftAdmin() -> RowPanel:
                         legend_format="avg-{{instance}}",
                     ),
                 ],
+            ),
+        ]
+    )
+    layout.row(
+        [
+            graph_panel(
+                title="Half split key range",
+                description="The number of raftstore half-split-key-range checks",
+                yaxes=yaxes(left_format=UNITS.OPS_PER_SEC),
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "tikv_raftstore_check_split_total",
+                            label_selectors=['type!="ignore"'],
+                            by_labels=["type"],
+                        ),
+                        additional_groupby=True,
+                    ),
+                ],
+            ),
+            graph_panel(
+                title="99.99% Half split key range duration",
+                description="The time consumed when running half-split-key-range in .9999",
+                yaxes=yaxes(left_format=UNITS.SECONDS),
+                targets=[
+                    target(
+                        expr=expr_histogram_quantile(
+                            0.9999,
+                            "tikv_raftstore_check_split_duration_seconds",
+                            by_labels=["instance"],
+                        ),
+                        legend_format="{{instance}}",
+                    ),
+                ],
+            ),
+            heatmap_panel(
+                title="Half Split Range Scans",
+                description="Number of keys scanned when searching for a half-split key within a hot key range",
+                metric="kv_engine_half_split_range_scans_bucket",
             ),
         ]
     )
@@ -2901,15 +2906,6 @@ def RaftAdmin() -> RowPanel:
                 label_selectors=['type="bytes_kib"'],
                 hide_count=True,
                 additional_groupby=True,
-            ),
-        ]
-    )
-    layout.row(
-        [
-            heatmap_panel(
-                title="Half Split Range Scans",
-                description="Number of keys scanned when searching for a half-split key within a hot key range",
-                metric="kv_engine_half_split_range_scans_bucket",
             ),
         ]
     )
