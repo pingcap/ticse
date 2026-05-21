@@ -716,7 +716,7 @@ Fallback behavior:
 
 Why:
 
-- Remote compaction reduces compute pressure on storage nodes;
+- Remote compaction reduces compute pressure on CSE nodes;
 - ChangeSet boundary keeps metadata deterministic even when work is remote.
 
 ## 16. Row-Store Compaction Details

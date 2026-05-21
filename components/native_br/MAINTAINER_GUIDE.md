@@ -71,7 +71,7 @@ They are the minimum set you need to keep a correct mental model.
   that bootstrap the raft engine during restore.
 - **WAL chunk**: A compressed segment of WAL with `[start_off, end_off)`.
   WAL chunks are stored per epoch and may be incomplete in the last epoch.
-- **Online WAL chunk**: A tail segment fetched directly from a storage node
+- **Online WAL chunk**: A tail segment fetched directly from a CSE node
   when the latest WAL chunks have not reached object storage yet.
 
 ### Topology and range concepts
@@ -501,7 +501,7 @@ If enabled, the restore process estimates the size of each snapshot
 and uses a limiter to throttle total restore throughput.
 Two estimation paths exist:
 - **Local estimate**: sum sizes from snapshot metadata.
-- **Calibrated estimate**: consult storage nodes for missing files
+- **Calibrated estimate**: consult CSE nodes for missing files
   when total size exceeds a threshold.
 
 Calibration is designed to be conservative:
@@ -513,7 +513,7 @@ Calibration is designed to be conservative:
 After a successful restore, all referenced SST/metadata files are
 explicitly "retained" in object storage.
 This is a guard against external cleanup policies that might
-otherwise delete files still needed by storage nodes.
+otherwise delete files still needed by CSE nodes.
 
 ## WAL collection and replay
 
@@ -679,10 +679,10 @@ It keeps restore throughput under a configured maximum.
 This is intentionally approximate.
 Accuracy is improved by calibration when enabled.
 
-### Calibration from storage nodes
+### Calibration from CSE nodes
 
 When the total estimated size exceeds a threshold:
-- The restore queries storage nodes for existing SST files.
+- The restore queries CSE nodes for existing SST files.
 - Only **missing** files are counted toward restore size.
 
 `StoresFiles` caches store responses with a TTL.

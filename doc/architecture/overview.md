@@ -19,7 +19,7 @@ structural:
   disk
 - each Region/shard owns an independent LSM tree
 - background work can be delegated to worker services instead of always being
-  done on the hot serving node
+  done on the hot CSE node
 - the repository contains storage features and operational paths that do not
   exist in the classic local-storage architecture, such as IA tiering, remote coprocessor execution, and
   tighter worker-oriented integration

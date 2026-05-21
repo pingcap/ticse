@@ -19,7 +19,7 @@
 - The synthetic store is the merged_engine, which replays Raft logs gathered
   from multiple upstream stores.
 - CDC clients (TiCDC) connect to replication_worker directly and never talk to
-  upstream storage nodes.
+  upstream CSE nodes.
 - The worker also fakes enough PD state (store and region heartbeats) for the
   replication PD (rep-pd) to accept region metadata.
 

@@ -6,12 +6,12 @@ It emphasizes complex logic and design rationale rather than restating code.
 
 Scope of this doc:
 - The `components/cloud_worker` crate and its runtime behavior.
-- The interactions with PD, storage nodes, DFS (S3), and Kubernetes.
+- The interactions with PD, CSE nodes, DFS (S3), and Kubernetes.
 - The major subsystems hosted inside the worker process.
 
 Out of scope:
 - Full API parameter listings that are trivially read from code.
-- Detailed server or kvengine internals not directly exercised by worker logic.
+- Detailed CSE or kvengine internals not directly exercised by worker logic.
 - Detailed Kubernetes manifests outside of what the worker reads or writes.
 
 If you are new to the codebase, skim these first:
@@ -34,7 +34,7 @@ Related feature docs (read for background, not for code truth):
 ## High-Level Responsibilities
 
 The cloud worker is a sidecar-style service that offloads heavy or
-specialized operations from serving nodes or other components.
+specialized operations from CSE nodes or other components.
 It is deployed as the `tikv-worker` binary in cloud environments.
 
 It hosts multiple subsystems:
@@ -54,14 +54,14 @@ and several background loops.
 --------------------------------------------------------------------------
 ## System Context and Data Flows
 
-The worker sits between control plane services and storage nodes.
+The worker sits between control plane services and CSE nodes.
 It talks to three main categories of dependencies:
 
 - PD (Placement Driver)
   - cluster id, TSO, global config, store metadata.
 - DFS / S3 (via kvengine::dfs::S3Fs)
   - read/write schema files, compaction IO, txn chunks, backups.
-- Storage nodes
+- CSE nodes
   - REST endpoints for schema update and stats.
   - gRPC delegate coprocessor requests.
 
@@ -88,12 +88,12 @@ Simplified interaction diagram:
             |  schema / compaction      |  stores list
             v                           v
   +------------------+        +-------------------------+
-  |  Storage nodes   |        |         S3/DFS          |
+  |    CSE nodes     |        |         S3/DFS          |
   +------------------+        +-------------------------+
 
 Key idea:
 - The worker is a coordinator and executor for data-plane tasks
-  that would otherwise overload serving nodes or require extra dependencies.
+  that would otherwise overload CSE nodes or require extra dependencies.
 
 --------------------------------------------------------------------------
 ## Process Model and Startup Sequence
@@ -286,7 +286,7 @@ Design rationale:
 ## Remote Coprocessor (HTTP Path)
 
 This is the primary offload path for heavy TiDB queries.
-The HTTP path is used when the server decides to offload requests
+The HTTP path is used when CSE decides to offload requests
 based on size or policy.
 
 ### Request Flow Summary
@@ -308,7 +308,7 @@ based on size or policy.
 
 ### Why this design
 
-- The request carries snapshot deltas from the server to avoid
+- The request carries snapshot deltas from CSE to avoid
   coordinating snapshot materialization in the worker.
 - The worker reads data from DFS/S3 and can use a remote DFS cache
   to avoid repeated network reads.
@@ -379,16 +379,16 @@ Key log context:
 ## Remote Coprocessor (gRPC Delegate Path)
 
 The gRPC path is used for a different deployment model.
-In this model, the server sends a delegate request to the worker,
-which then proxies a request back to a storage node.
+In this model, CSE sends a delegate request to the worker,
+which then proxies a request back to a CSE node.
 
 ### Request Flow Summary
 
-1. The server calls worker gRPC `coprocessor`.
+1. CSE calls worker gRPC `coprocessor`.
 2. Worker builds a `DelegateRequest` with the ranges.
-3. Worker looks up the storage-node address from PD.
-4. Worker sends delegate request to the storage node via gRPC.
-5. The storage node replies with memtable data and snapshot deltas.
+3. Worker looks up the CSE node address from PD.
+4. Worker sends delegate request to the CSE node via gRPC.
+5. The CSE node replies with memtable data and snapshot deltas.
 6. Worker constructs snapshot using those deltas.
 7. Worker executes coprocessor locally.
 8. Worker returns gRPC response.
@@ -396,7 +396,7 @@ which then proxies a request back to a storage node.
 ### Why this path exists
 
 - Some environments prefer gRPC and direct delegate requests.
-- It allows the server to retain control of snapshot generation.
+- It allows CSE to retain control of snapshot generation.
 - It avoids large HTTP bodies at the expense of another gRPC hop.
 
 ### Concurrency and memory protection
@@ -420,9 +420,9 @@ Rationale:
 ## Remote Compaction
 
 Remote compaction is a store-driven operation.
-Storage nodes ask the worker to compact SST data and return a new file.
+CSE nodes ask the worker to compact SST data and return a new file.
 
-### Registration with storage nodes
+### Registration with CSE nodes
 
 When `config.register` is enabled:
 - The worker builds a remote compaction URL.
@@ -650,7 +650,7 @@ and store them in DFS for later commit.
 
 1. Client sends `/txn_chunk` POST with keyspace id.
 2. Worker acquires per-keyspace permit.
-3. Worker fetches keyspace shard meta from PD / the storage node.
+3. Worker fetches keyspace shard meta from PD / the CSE node.
 4. Worker derives encryption key from shard properties (if any).
 5. Worker validates checksum and parses entries.
 6. Worker builds a `TxnChunk` file with target block size.
@@ -669,7 +669,7 @@ and store them in DFS for later commit.
 - The derived key is cached per keyspace.
 
 Reasoning:
-- Avoid repeated PD or storage-node lookups.
+- Avoid repeated PD or CSE-node lookups.
 - Keep encryption consistent with store metadata.
 
 ### Integrity checks
@@ -815,7 +815,7 @@ Requests are validated to prevent ambiguous restores:
 ## Schema Manager
 
 The schema manager keeps columnar schema files
-in sync with keyspaces on storage nodes.
+in sync with keyspaces on CSE nodes.
 It runs as a background loop inside the worker.
 
 This is one of the most complex parts of the worker.
@@ -832,7 +832,7 @@ The complexity comes from:
 - Determine which keyspaces need schema updates.
 - Fetch schema diffs from the schema store.
 - Build and upload schema files to DFS.
-- Broadcast schema file updates to storage nodes.
+- Broadcast schema file updates to CSE nodes.
 - Persist local metadata for recovery and GC.
 
 ### Key data structures
@@ -1028,7 +1028,7 @@ Shutdown behavior:
 
 Why in the worker:
 - CDC benefits from proximity to DFS and worker cache.
-- It offloads CDC work from storage nodes.
+- It offloads CDC work from CSE nodes.
 
 --------------------------------------------------------------------------
 ## Background and Maintenance Loops
