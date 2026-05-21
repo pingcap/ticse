@@ -294,6 +294,11 @@ impl<E: Engine> Endpoint<E> {
         remote_cop_min_blocks_size: usize,
         remote_cop_num_ranges: usize,
         remote_cop_min_process_duration: Duration,
+        remote_cop_load_aware: bool,
+        remote_cop_load_aware_idle_threshold: f64,
+        remote_cop_load_aware_busy_threshold: f64,
+        remote_cop_force_offload_blocks_size: usize,
+        remote_cop_force_offload_num_ranges: usize,
     ) {
         let worker_threads = (SysQuota::cpu_cores_quota() as usize / 4).max(2);
         let pool = Arc::new(
@@ -314,10 +319,20 @@ impl<E: Engine> Endpoint<E> {
             remote_cop_min_blocks_size,
             remote_cop_num_ranges,
             remote_cop_min_process_duration,
+            remote_cop_load_aware,
+            remote_cop_load_aware_idle_threshold,
+            remote_cop_load_aware_busy_threshold,
+            remote_cop_force_offload_blocks_size,
+            remote_cop_force_offload_num_ranges,
             self.security_mgr.clone(),
             pool.handle().clone(),
             self.status_addr.clone(),
         );
+        if let Some(remote_ctx) = &self.remote_ctx
+            && let Some(resource_controller) = &self.resource_controller
+        {
+            remote_ctx.set_total_cpu_monitor(resource_controller.total_cpu_monitor());
+        }
         self.remote_pool = Some(pool);
     }
 
@@ -329,6 +344,9 @@ impl<E: Engine> Endpoint<E> {
             self.read_limiter.is_some(),
             controller.get_debug()
         );
+        if let Some(remote_ctx) = &self.remote_ctx {
+            remote_ctx.set_total_cpu_monitor(controller.total_cpu_monitor());
+        }
         self.resource_controller = Some(controller);
     }
 
@@ -4217,6 +4235,11 @@ mod tests {
             0,
             1,
             Duration::from_millis(1),
+            false,
+            0.3,
+            0.5,
+            256 * 1024 * 1024,
+            1,
         );
 
         let mut dag = Db9DagRequest::default();
@@ -4236,6 +4259,75 @@ mod tests {
             resp.get_other_error().contains("invalid"),
             "unexpected DB9 remote error: {}",
             resp.get_other_error()
+        );
+    }
+
+    #[test]
+    fn test_db9_request_stays_local_when_remote_load_aware_detects_idle_cpu() {
+        let db_id = 22;
+        let table_id = 52;
+        let pk_bytes = crate::coprocessor::db9::test_encode_pk_bytes(vec![
+            crate::coprocessor::db9::TestStoredValue::Int64(8),
+        ]);
+
+        let mut engine = TestKvEngine::new().unwrap();
+        let row_key =
+            crate::coprocessor::db9::test_encode_table_data_key(db_id, table_id, &pk_bytes);
+        put_db9_committed_row(
+            &mut engine,
+            row_key,
+            crate::coprocessor::db9::test_encode_row(vec![
+                crate::coprocessor::db9::TestStoredValue::Int64(8),
+            ]),
+            220,
+            221,
+        );
+
+        let (range_start, range_end) = db9_test_snapshot_range(&engine);
+        let mut copr = build_db9_test_endpoint(engine.clone());
+        let mut resource_control_config = resource_control::Config::default();
+        resource_control_config.enabled = true;
+        let mut controller = ResourceController::new(resource_control_config.clone());
+        controller.set_read_limiter(ReadLimiter::new(resource_control_config));
+        copr.set_resource_controller(controller);
+        copr.set_remote_url(
+            String::new(),
+            "%%%invalid-db9-remote-uri%%%".to_owned(),
+            0,
+            1,
+            Duration::from_millis(1),
+            true,
+            0.3,
+            0.5,
+            256 * 1024 * 1024,
+            2,
+        );
+        copr.remote_ctx
+            .as_ref()
+            .unwrap()
+            .set_total_cpu_ratio_for_test(0.20);
+
+        let mut dag = Db9DagRequest::default();
+        dag.set_codec_version(1);
+        dag.set_db_id(db_id);
+        dag.mut_table().set_table_id(table_id);
+        dag.mut_table()
+            .mut_columns()
+            .push(db9_column("id", Db9TypeKind::Db9TypeKindInt64));
+        dag.mut_scan().set_kind(Db9ScanKind::Db9ScanKindTable);
+
+        let resp = block_on(copr.parse_and_handle_unary_request(
+            make_db9_unary_request(dag, range_start, range_end),
+            None,
+        ));
+        assert!(
+            resp.get_other_error().is_empty(),
+            "unexpected DB9 local error: {}",
+            resp.get_other_error()
+        );
+        assert!(
+            !resp.get_data().is_empty(),
+            "expected DB9 request to execute locally"
         );
     }
 

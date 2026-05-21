@@ -193,6 +193,17 @@ lazy_static! {
         "tikv_coprocessor_remote_total_size",
         "Total size of remote coprocessor processed total data",
     ).unwrap();
+    pub static ref COPR_REMOTE_DECISION_TOTAL: IntCounterVec = register_int_counter_vec!(
+        "tikv_coprocessor_remote_decision_total",
+        "Total number of remote coprocessor offload decisions",
+        &["result", "reason"],
+    )
+    .unwrap();
+    pub static ref COPR_REMOTE_TOTAL_CPU_RATIO: Gauge = register_gauge!(
+        "tikv_coprocessor_remote_total_cpu_ratio",
+        "Latest observed total CPU ratio used by remote coprocessor load-aware decisions",
+    )
+    .unwrap();
     pub static ref MEM_LOCK_CHECK_HISTOGRAM_VEC: HistogramVec =
         register_histogram_vec!(
             "tikv_coprocessor_mem_lock_check_duration_seconds",
