@@ -330,6 +330,7 @@ impl LockResolver {
         match lock_or_shared {
             Either::Left(lock) => {
                 info!("native_br resolve_lock rolling back transaction";
+                    "tag" => tag,
                     "key" => %key,
                     "start_ts" => lock.ts,
                     "lock_type" => ?lock.lock_type,
@@ -338,7 +339,6 @@ impl LockResolver {
                     "use_async_commit" => lock.use_async_commit,
                     "min_commit_ts" => lock.min_commit_ts,
                 );
-                info!("{} rollback", tag; "key" => ?key);
             }
             Either::Right(shared_locks) => {
                 info!(
