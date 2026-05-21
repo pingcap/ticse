@@ -3,6 +3,8 @@
 use std::collections::HashSet;
 
 use api_version::ApiV2;
+use bytes::Buf;
+use kvengine::ShardMeta;
 use schema::schema::{ColumnInfo, TableInfo};
 use tidb_query_datatype::codec::table::{encode_row_key, encode_row_key_prefix};
 
@@ -206,6 +208,34 @@ impl Range {
     pub(crate) fn into_bounds(self) -> (Vec<u8>, Vec<u8>) {
         (self.start, self.end)
     }
+}
+
+pub(crate) fn shard_scan_ranges_with_metas(
+    shard_metas: &[ShardMeta],
+    range: &Range,
+) -> Vec<(ShardMeta, Range)> {
+    let range = range.as_range_ref();
+    overlapping_shard_metas(shard_metas, range)
+        .filter_map(|meta| {
+            let start = meta.range.outer_start.chunk().max(range.start());
+            let end = meta.range.outer_end.chunk().min(range.end());
+            (start < end).then(|| (meta.clone(), RangeRef::new(start, end).to_owned()))
+        })
+        .collect()
+}
+
+pub(crate) fn overlapping_shard_metas<'a>(
+    metas: &'a [ShardMeta],
+    range: RangeRef<'a>,
+) -> impl Iterator<Item = &'a ShardMeta> + 'a {
+    let idx = if range.is_empty() {
+        metas.len()
+    } else {
+        metas.partition_point(|meta| meta.range.outer_end.chunk() <= range.start())
+    };
+    metas[idx..]
+        .iter()
+        .take_while(move |meta| meta.range.outer_start.chunk() < range.end())
 }
 
 #[cfg(test)]

@@ -7,7 +7,7 @@ use std::{
 
 use api_version::ApiV2;
 use async_trait::async_trait;
-use bytes::{Buf, Bytes};
+use bytes::Bytes;
 use cloud_encryption::{EncryptionKeyManager, MasterKey};
 use engine_traits::GetObjectOptions;
 use kvengine::{
@@ -33,16 +33,17 @@ use crate::{
     ErrorKind, IcebergDataFileFacts, IcebergParquetBytes, PublishedIcebergTableFacts,
     ResolvedExportTable, Result, ResultContext,
     iceberg_files::{
-        data::{DataFilePipelineEvent, DataFilePipelineState},
-        metadata::{
-            ObjectLocation, PackedExportTableStatistics, TableExportContext, WrittenIcebergObject,
-        },
+        data::{DataFilePipeline, DataFilePipelineEvent, DataFilePipelineState},
+        metadata::{ObjectLocation, PackedExportTableStatistics, WrittenIcebergObject},
     },
     snapshot_reader::{
         PackedSnapshotRange, PackedSnapshotReader, new_packed_snapshot_txn_chunk_manager,
         sorted_metas,
     },
-    utils::{Range, RangeRef},
+    utils::{
+        Range, RangeRef, overlapping_shard_metas,
+        shard_scan_ranges_with_metas as build_shard_scan_ranges,
+    },
 };
 
 /// The export-facing offline snapshot context built directly from one packed
@@ -66,7 +67,7 @@ pub struct PackedExportContextConfig {
     pub read_ts: TimeStamp,
     /// Master key used to read encrypted packed backup content.
     pub master_key: MasterKey,
-    /// Object-store key used by [`PackedExportContext::publish_table`] as the
+    /// Object-store key used by [`PackedExportContext::export_table`] as the
     /// warehouse root.
     pub warehouse_root_object_key: String,
     /// Bytes counted as the packed export memory budget.
@@ -76,12 +77,12 @@ pub struct PackedExportContextConfig {
     /// Maximum approximate in-memory Arrow batch bytes before starting another
     /// Parquet data file for the same shard scan.
     pub max_arrow_batch_size_bytes: usize,
-    /// Observer called as the table publish flow makes progress.
+    /// Observer called as the table export flow makes progress.
     ///
-    /// This hook is observational: it runs from the packed publish pipeline's
-    /// main async loop in event order and does not change the published Iceberg
+    /// This hook is observational: it runs from the packed export pipeline's
+    /// main async loop in event order and does not change the exported Iceberg
     /// metadata. Callbacks should avoid slow work.
-    pub publish_progress_observer: Box<PackedExportProgressObserver>,
+    pub export_progress_observer: Box<PackedExportProgressObserver>,
 }
 
 impl Default for PackedExportContextConfig {
@@ -93,7 +94,7 @@ impl Default for PackedExportContextConfig {
             memory_budget_bytes: default_memory_budget_bytes(),
             read_task_spawn_threshold: 0.35,
             max_arrow_batch_size_bytes: default_max_arrow_batch_size_bytes(),
-            publish_progress_observer: nop_publish_progress_observer(),
+            export_progress_observer: nop_export_progress_observer(),
         }
     }
 }
@@ -145,16 +146,6 @@ fn default_memory_budget_bytes() -> usize {
         .max(1)
 }
 
-/// Runtime state attached to one packed export progress event.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum PackedExportProgressState {
-    /// Data-file pipeline state when the event comes from data-file scanning
-    /// or writing.
-    DataFilePipeline(DataFilePipelineState),
-    /// Metadata lifecycle event outside the data-file pipeline.
-    Idle,
-}
-
 /// Event emitted after all Parquet data files for one table have been written.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PackedExportDataWrittenEvent {
@@ -172,32 +163,11 @@ pub struct PackedExportMetadataWrittenEvent {
     pub metadata_file: WrittenIcebergObject,
 }
 
-/// Publish progress event for one packed table export.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum PackedExportProgressEvent {
-    /// Low-level data-file scan/write pipeline progress.
-    DataFilePipeline(DataFilePipelineEvent),
-    /// All data files for the table have been written.
-    DataWritten(PackedExportDataWrittenEvent),
-    /// Table metadata JSON has been written.
-    MetadataWritten(PackedExportMetadataWrittenEvent),
-}
-
-impl PackedExportProgressEvent {
-    /// Return data-file timing facts for write-completion events.
-    pub fn data_file_timing(&self) -> Option<&crate::PackedExportDataFileTiming> {
-        match self {
-            Self::DataFilePipeline(event) => event.data_file_timing(),
-            Self::DataWritten(_) | Self::MetadataWritten(_) => None,
-        }
-    }
-}
-
-/// Callback shape for observing packed export publish progress.
+/// Callback shape for observing packed table export progress.
 pub type PackedExportProgressObserver =
-    dyn FnMut(&PackedExportProgressState, &PackedExportProgressEvent) + Send + 'static;
+    dyn FnMut(&DataFilePipelineState, &DataFilePipelineEvent) + Send + 'static;
 
-fn nop_publish_progress_observer() -> Box<PackedExportProgressObserver> {
+fn nop_export_progress_observer() -> Box<PackedExportProgressObserver> {
     Box::new(|_, _| {})
 }
 
@@ -511,10 +481,6 @@ impl PackedExportContext {
         })
     }
 
-    pub fn cluster_id(&self) -> u64 {
-        self.cluster_id
-    }
-
     pub fn keyspace_id(&self) -> u32 {
         self.keyspace_id
     }
@@ -528,16 +494,16 @@ impl PackedExportContext {
     }
 
     #[cfg(any(test, feature = "testexport"))]
-    pub(crate) fn replace_publish_progress_observer_for_test(
+    pub(crate) fn replace_export_progress_observer_for_test(
         &mut self,
-        observer: impl FnMut(&PackedExportProgressState, &PackedExportProgressEvent) + Send + 'static,
+        observer: impl FnMut(&DataFilePipelineState, &DataFilePipelineEvent) + Send + 'static,
     ) {
-        self.config.publish_progress_observer = Box::new(observer);
+        self.config.export_progress_observer = Box::new(observer);
     }
 
     #[cfg(any(test, feature = "testexport"))]
-    pub(crate) fn reset_publish_progress_observer_for_test(&mut self) {
-        self.config.publish_progress_observer = nop_publish_progress_observer();
+    pub(crate) fn reset_export_progress_observer_for_test(&mut self) {
+        self.config.export_progress_observer = nop_export_progress_observer();
     }
 
     #[cfg(any(test, feature = "testexport"))]
@@ -616,19 +582,12 @@ impl PackedExportContext {
     }
 
     pub(crate) fn shard_scan_ranges_with_metas(&self, range: &Range) -> Vec<(ShardMeta, Range)> {
-        let range = range.as_range_ref();
-        overlapping_shard_metas(&self.shard_metas, range)
-            .filter_map(|meta| {
-                let start = meta.range.outer_start.chunk().max(range.start());
-                let end = meta.range.outer_end.chunk().min(range.end());
-                (start < end).then(|| (meta.clone(), RangeRef::new(start, end).to_owned()))
-            })
-            .collect()
+        build_shard_scan_ranges(&self.shard_metas, range)
     }
 
-    /// Scan and publish one resolved table as a brand-new Iceberg table under
+    /// Scan and export one resolved table as a brand-new Iceberg table under
     /// the configured warehouse root.
-    pub async fn publish_table(
+    pub async fn export_table(
         &mut self,
         table: &ResolvedExportTable,
     ) -> Result<PublishedIcebergTableFacts> {
@@ -636,35 +595,28 @@ impl PackedExportContext {
             .io
             .object_location(&self.config.warehouse_root_object_key)?;
         let table_location = table.table_location_under(&warehouse_root)?;
-        self.publish_table_at_location(table, table_location).await
+        self.export_table_at_location(table, table_location).await
     }
 
-    pub(crate) async fn publish_table_at_location(
+    pub(crate) async fn export_table_at_location(
         &mut self,
         table: &ResolvedExportTable,
         table_location: ObjectLocation,
     ) -> Result<PublishedIcebergTableFacts> {
-        let range = Range::of_table(self.keyspace_id(), &table.table_info);
-        let shard_scan_ranges = self.shard_scan_ranges_with_metas(&range);
-        self.table_export_context(table.clone(), table_location, shard_scan_ranges)?
-            .export_table()
-            .await
-    }
-
-    pub(crate) fn table_export_context(
-        &mut self,
-        table: ResolvedExportTable,
-        table_location: ObjectLocation,
-        shard_scan_ranges: Vec<(ShardMeta, Range)>,
-    ) -> Result<TableExportContext<'_>> {
-        TableExportContext::new(
+        let cluster_id = self.cluster_id;
+        let keyspace_id = self.keyspace_id;
+        let mut pipeline = DataFilePipeline::new(
             self.io(),
-            self.cluster_id(),
+            cluster_id,
+            keyspace_id,
             &mut self.config,
             table,
             table_location,
-            shard_scan_ranges,
-        )
+            &self.shard_metas,
+        )?;
+        let result = pipeline.run().await;
+        self.config.export_progress_observer = pipeline.into_progress_observer();
+        result
     }
 }
 
@@ -674,20 +626,6 @@ fn schema_cache_range(keyspace_id: u32) -> (Vec<u8>, Vec<u8>) {
     let mut end = ApiV2::get_keyspace_prefix_by_id(keyspace_id);
     end.push(b'n');
     (start, end)
-}
-
-fn overlapping_shard_metas<'a>(
-    metas: &'a [ShardMeta],
-    range: RangeRef<'a>,
-) -> impl Iterator<Item = &'a ShardMeta> + 'a {
-    let idx = if range.is_empty() {
-        metas.len()
-    } else {
-        metas.partition_point(|meta| meta.range.outer_end.chunk() <= range.start())
-    };
-    metas[idx..]
-        .iter()
-        .take_while(move |meta| meta.range.outer_start.chunk() < range.end())
 }
 
 #[cfg(test)]
@@ -976,68 +914,81 @@ mod tests {
     }
 
     #[test]
-    fn publish_iceberg_table_from_packed_export_context() {
+    fn export_iceberg_table_from_packed_export_context() {
         let mut fixture = SnapshotOrdersFixture::new(false);
         let observed_timings = Arc::new(Mutex::new(Vec::new()));
         let observed_executor_rows = Arc::new(Mutex::new(Vec::new()));
-        fixture.ctx.replace_publish_progress_observer_for_test({
+        let observed_metadata_files = Arc::new(Mutex::new(Vec::new()));
+        fixture.ctx.replace_export_progress_observer_for_test({
             let observed_timings = observed_timings.clone();
             let observed_executor_rows = observed_executor_rows.clone();
+            let observed_metadata_files = observed_metadata_files.clone();
             move |_state, event| {
                 if let Some(timing) = event.data_file_timing() {
                     observed_timings.lock().unwrap().push(timing.clone());
                 }
-                if let PackedExportProgressEvent::DataFilePipeline(
-                    DataFilePipelineEvent::ScannedBatch(event),
-                ) = event
-                {
-                    observed_executor_rows
-                        .lock()
-                        .unwrap()
-                        .push(event.executor_stats.summary_per_executor[0].num_produced_rows);
+                match event {
+                    DataFilePipelineEvent::ScannedBatch(event) => {
+                        observed_executor_rows
+                            .lock()
+                            .unwrap()
+                            .push(event.executor_stats.summary_per_executor[0].num_produced_rows);
+                    }
+                    DataFilePipelineEvent::MetaFileWritten(event) => {
+                        observed_metadata_files
+                            .lock()
+                            .unwrap()
+                            .push(event.metadata_file.clone());
+                    }
+                    _ => {}
                 }
             }
         });
         let table = fixture.resolve_orders();
-        let published = fixture.publish_orders_under("warehouse");
-        fixture.ctx.reset_publish_progress_observer_for_test();
+        let exported = fixture.export_orders_under("warehouse");
+        fixture.ctx.reset_export_progress_observer_for_test();
         let observed_timings = observed_timings.lock().unwrap().clone();
         let observed_executor_rows = observed_executor_rows.lock().unwrap().clone();
+        let observed_metadata_files = observed_metadata_files.lock().unwrap().clone();
 
         assert_exported_parquet_matches_rows(
             fixture.object_dfs.as_ref(),
-            &published.metadata_file.object_key,
+            &exported.metadata_file.object_key,
             &table.table_info,
             &[vec![Datum::I64(7), Datum::Bytes(b"alice".to_vec())]],
         );
         assert_eq!(observed_timings.len(), 1);
         assert_eq!(observed_timings[0].row_count, 1);
         assert_eq!(observed_executor_rows, vec![1]);
+        assert_eq!(
+            observed_metadata_files,
+            vec![exported.metadata_file.clone()]
+        );
         assert!(
-            published
+            exported
                 .metadata_file
                 .object_key
                 .starts_with("warehouse/analytics/orders/metadata/00000-")
         );
         assert_eq!(
-            published.metadata_file.location,
-            format!("s3://mock-bucket/{}", published.metadata_file.object_key)
+            exported.metadata_file.location,
+            format!("s3://mock-bucket/{}", exported.metadata_file.object_key)
         );
     }
 
     #[test]
-    fn publish_splits_data_files_when_arrow_batch_exceeds_buffer_size() {
+    fn export_splits_data_files_when_arrow_batch_exceeds_buffer_size() {
         let rows = (0..=crate::iceberg_files::data::DATA_FILE_DECODE_BATCH_ROWS)
             .map(|idx| ((idx + 1) as i64, b"x".as_ref()))
             .collect::<Vec<_>>();
         let mut fixture = SnapshotOrdersFixture::with_order_rows(&rows, false);
         fixture.ctx.config.max_arrow_batch_size_bytes = 1;
 
-        let facts = fixture.publish_orders_under("warehouse");
-        let published = StoredPublishedIcebergTable::load(fixture.object_dfs.as_ref(), facts);
+        let facts = fixture.export_orders_under("warehouse");
+        let exported = StoredPublishedIcebergTable::load(fixture.object_dfs.as_ref(), facts);
 
-        published.assert_manifest_counts(1, 2);
-        published.assert_manifest_record_counts(&[
+        exported.assert_manifest_counts(1, 2);
+        exported.assert_manifest_record_counts(&[
             crate::iceberg_files::data::DATA_FILE_DECODE_BATCH_ROWS as u64,
             1,
         ]);

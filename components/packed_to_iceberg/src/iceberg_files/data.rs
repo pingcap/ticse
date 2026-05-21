@@ -35,13 +35,16 @@ use tikv::{coprocessor::dag::TikvStorage, storage::txn::CloudStore};
 use tokio::sync::mpsc;
 use txn_types::{TimeStamp, TsSet};
 
-use super::metadata::{IcebergTableLocation, ObjectLocation};
+use super::metadata::{IcebergTableLocation, MetadataStage, ObjectLocation, TableExportContext};
 use crate::{
-    ErrorKind, IcebergDataFileFacts, PackedExportTableSchema, ResolvedExportTable, Result,
-    ResultContext,
-    context::PackedExportIo,
+    ErrorKind, IcebergDataFileFacts, PackedExportTableSchema, PackedExportTableStatistics,
+    PublishedIcebergTableFacts, ResolvedExportTable, Result, ResultContext,
+    context::{
+        PackedExportContextConfig, PackedExportDataWrittenEvent, PackedExportIo,
+        PackedExportMetadataWrittenEvent, PackedExportProgressObserver,
+    },
     type_codec::arrow::ArrowColumnBuilder,
-    utils::{Range, RangeRef},
+    utils::{Range, RangeRef, shard_scan_ranges_with_metas},
 };
 
 /// Async sink for decoded row batches emitted by the table-scan decoder.
@@ -315,6 +318,10 @@ pub enum DataFilePipelineEvent {
     },
     /// One shard batch was encoded and written as a Parquet data file.
     DataFileWritten(PackedExportDataFileTiming),
+    /// All data files for the table have been written.
+    DataWritten(PackedExportDataWrittenEvent),
+    /// The table metadata JSON file was written.
+    MetaFileWritten(PackedExportMetadataWrittenEvent),
 }
 
 impl DataFilePipelineEvent {
@@ -322,7 +329,10 @@ impl DataFilePipelineEvent {
     pub fn data_file_timing(&self) -> Option<&PackedExportDataFileTiming> {
         match self {
             Self::DataFileWritten(timing) => Some(timing),
-            Self::ScannedBatch(_) | Self::ScanTaskFinished { .. } => None,
+            Self::ScannedBatch(_)
+            | Self::ScanTaskFinished { .. }
+            | Self::DataWritten(_)
+            | Self::MetaFileWritten(_) => None,
         }
     }
 }
@@ -373,14 +383,14 @@ fn merge_execute_stats(target: &mut ExecuteStats, source: ExecuteStats) {
     }
 }
 
-pub(super) struct DataFilePartResult {
+struct DataFilePartResult {
     part_idx: usize,
     descriptor: IcebergSpecDataFile,
     timing: PackedExportDataFileTiming,
 }
 
-pub(super) struct DataFileDescriptors {
-    pub(super) descriptors: Vec<IcebergSpecDataFile>,
+struct DataFileDescriptors {
+    descriptors: Vec<IcebergSpecDataFile>,
 }
 
 pub(crate) async fn scan_table_arrow_batch(
@@ -971,12 +981,12 @@ fn arrow_batch_memory_bytes(batch: &PackedArrowBatch) -> usize {
 }
 
 #[derive(Clone)]
-pub(super) struct DataFilePipelineConfig {
-    pub(super) read_ts: txn_types::TimeStamp,
-    pub(super) cluster_id: u64,
-    pub(super) memory_budget_bytes: usize,
-    pub(super) read_task_spawn_threshold: f64,
-    pub(super) max_arrow_batch_size_bytes: usize,
+struct DataFilePipelineConfig {
+    read_ts: txn_types::TimeStamp,
+    cluster_id: u64,
+    memory_budget_bytes: usize,
+    read_task_spawn_threshold: f64,
+    max_arrow_batch_size_bytes: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1014,55 +1024,59 @@ impl DataFilePipelineWorkEvent {
     }
 }
 
-pub(super) type DataFilePipelineHook<'a> =
-    dyn FnMut(&DataFilePipelineState, &DataFilePipelineEvent) + Send + 'a;
-
-pub(super) struct DataFilePipeline<'a> {
+pub(crate) struct DataFilePipeline {
     config: DataFilePipelineConfig,
-    hook: Option<Box<DataFilePipelineHook<'a>>>,
-
+    hook: Box<PackedExportProgressObserver>,
     table_root: IcebergTableLocation,
     /// Immutable table schema shared by scan batches, Arrow record batches,
     /// Parquet writers, and Iceberg metadata.
     schema: Arc<PackedExportTableSchema>,
+    metadata_stage: MetadataStage,
 
     scan: DataFileScanStage,
     write: DataFileWriteStage,
 }
 
-impl<'a> DataFilePipeline<'a> {
-    pub(super) fn new(
+impl DataFilePipeline {
+    pub(crate) fn new(
         io: Arc<PackedExportIo>,
-        mut config: DataFilePipelineConfig,
-        table_root: IcebergTableLocation,
-        schema: Arc<PackedExportTableSchema>,
-    ) -> Self {
+        cluster_id: u64,
+        keyspace_id: u32,
+        export_config: &mut PackedExportContextConfig,
+        table: &ResolvedExportTable,
+        table_location: ObjectLocation,
+        shard_metas: &[ShardMeta],
+    ) -> Result<Self> {
+        let schema = Arc::new(PackedExportTableSchema::new(table)?);
+        let metadata = schema.build_table_metadata(table_location.location())?;
+        let hook = std::mem::replace(
+            &mut export_config.export_progress_observer,
+            Box::new(|_, _| {}),
+        );
+        let mut config = DataFilePipelineConfig {
+            read_ts: export_config.read_ts,
+            cluster_id,
+            memory_budget_bytes: export_config.memory_budget_bytes,
+            read_task_spawn_threshold: export_config.read_task_spawn_threshold,
+            max_arrow_batch_size_bytes: export_config.max_arrow_batch_size_bytes,
+        };
         config.max_arrow_batch_size_bytes = config.max_arrow_batch_size_bytes.max(1);
+        let table_root = IcebergTableLocation::new(table_location);
+        let metadata_io = io.clone();
         let write = DataFileWriteStage::new(io.clone(), config.clone(), table_root.clone());
         let scan = DataFileScanStage::new(io, config.clone(), schema.clone());
-        Self {
+        let metadata_stage = MetadataStage::new(metadata_io, TableExportContext::new(metadata));
+        let mut pipeline = Self {
             config,
-            hook: None,
+            hook,
             table_root,
             schema,
+            metadata_stage,
             scan,
             write,
-        }
-    }
-
-    pub(super) fn with_hook(
-        mut self,
-        hook: impl FnMut(&DataFilePipelineState, &DataFilePipelineEvent) + Send + 'a,
-    ) -> Self {
-        self.hook = Some(Box::new(hook));
-        self
-    }
-
-    pub(super) fn with_shard_scan_tasks(
-        mut self,
-        scan_ranges: impl IntoIterator<Item = (ShardMeta, Range)>,
-    ) -> Self {
-        let scan_tasks = scan_ranges
+        };
+        let scan_range = Range::of_table(keyspace_id, &table.table_info);
+        let scan_tasks = shard_scan_ranges_with_metas(shard_metas, &scan_range)
             .into_iter()
             .enumerate()
             .map(|(shard_idx, (meta, range))| ShardScanTask {
@@ -1071,11 +1085,11 @@ impl<'a> DataFilePipeline<'a> {
                 range,
             })
             .collect::<std::collections::VecDeque<_>>();
-        self.scan.set_tasks(scan_tasks);
-        self
+        pipeline.scan.tasks = scan_tasks;
+        Ok(pipeline)
     }
 
-    pub(super) async fn run(mut self) -> Result<DataFileDescriptors> {
+    pub(crate) async fn run(&mut self) -> Result<PublishedIcebergTableFacts> {
         self.scan.spawn_ready_tasks()?;
 
         while self.has_pending_work() {
@@ -1099,7 +1113,28 @@ impl<'a> DataFilePipeline<'a> {
                     .await?,
             );
         }
-        Ok(published)
+        let statistics = PackedExportTableStatistics::from_data_files(&published.descriptors)?;
+        self.emit_progress_event(DataFilePipelineEvent::DataWritten(
+            PackedExportDataWrittenEvent {
+                descriptors: published.descriptors.clone(),
+                statistics: statistics.clone(),
+            },
+        ));
+        let DataFileDescriptors { descriptors } = published;
+        let facts = self
+            .metadata_stage
+            .export_metadata(descriptors, statistics)
+            .await?;
+        self.emit_progress_event(DataFilePipelineEvent::MetaFileWritten(
+            PackedExportMetadataWrittenEvent {
+                metadata_file: facts.metadata_file.clone(),
+            },
+        ));
+        Ok(facts)
+    }
+
+    pub(crate) fn into_progress_observer(self) -> Box<PackedExportProgressObserver> {
+        self.hook
     }
 
     fn runtime_state(&self) -> DataFilePipelineState {
@@ -1161,14 +1196,13 @@ impl<'a> DataFilePipeline<'a> {
     }
 
     fn emit_hook(&mut self, event: &DataFilePipelineWorkEvent) {
-        if self.hook.is_none() {
-            return;
-        }
-        let state = self.runtime_state();
         let event = event.progress_event();
-        if let Some(hook) = self.hook.as_mut() {
-            hook(&state, &event);
-        }
+        self.emit_progress_event(event);
+    }
+
+    fn emit_progress_event(&mut self, event: DataFilePipelineEvent) {
+        let state = self.runtime_state();
+        (self.hook)(&state, &event);
     }
 }
 
@@ -1204,10 +1238,6 @@ impl DataFileScanStage {
             join_set: tokio::task::JoinSet::new(),
             receiver_open: true,
         }
-    }
-
-    fn set_tasks(&mut self, tasks: std::collections::VecDeque<ShardScanTask>) {
-        self.tasks = tasks;
     }
 
     fn has_pending_work(&self) -> bool {

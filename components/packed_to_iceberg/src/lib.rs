@@ -31,8 +31,7 @@ pub mod test_util;
 
 pub use context::{
     PackedExportContext, PackedExportContextConfig, PackedExportDataWrittenEvent,
-    PackedExportMetadataWrittenEvent, PackedExportProgressEvent, PackedExportProgressObserver,
-    PackedExportProgressState,
+    PackedExportMetadataWrittenEvent, PackedExportProgressObserver,
 };
 pub use error::{Error, ErrorKind, ParquetTypeConversionError, Result, ResultContext};
 pub(crate) use iceberg_files::data::PackedArrowBatch;

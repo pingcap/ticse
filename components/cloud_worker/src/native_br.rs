@@ -1667,7 +1667,7 @@ pub mod v1x {
         restore_keyspace::{self, ReportRestoreStepTrait, RestoreStep},
     };
     use packed_to_iceberg::{
-        PackedExportContext, PackedExportContextConfig, PackedExportProgressEvent,
+        DataFilePipelineEvent, PackedExportContext, PackedExportContextConfig,
         PackedExportTableStatistics, PublishedIcebergTableFacts, WrittenIcebergObject,
     };
     use pd_client::{PdClient, pd_control::PdControl};
@@ -2195,10 +2195,10 @@ pub mod v1x {
                         warehouse_root.clone(),
                         tables.len(),
                     )));
-                    report_export_progress(&progress_cx, task_id, "PublishTable", &progress);
+                    report_export_progress(&progress_cx, task_id, "ExportTable", &progress);
                     let mut export_config =
                         req.packed_export_context_config(master_key, warehouse_root.clone())?;
-                    export_config.publish_progress_observer = Box::new({
+                    export_config.export_progress_observer = Box::new({
                         let progress = progress.clone();
                         let progress_cx = progress_cx.clone();
                         move |_state, event| {
@@ -2215,7 +2215,7 @@ pub mod v1x {
                     let mut exported_tables = Vec::with_capacity(tables.len());
                     for table in tables {
                         start_export_progress_table(&progress_cx, task_id, &progress, &table);
-                        let facts = export_ctx.publish_table(&table).await?;
+                        let facts = export_ctx.export_table(&table).await?;
                         let exported_table =
                             exported_parquet_table_statistics(&table, &facts, Utc::now());
                         finish_export_progress_table(
@@ -3172,20 +3172,17 @@ pub mod v1x {
             let mut progress = progress.lock().unwrap();
             progress.current_table = Some(ExportParquetCurrentTableProgress::new(table));
         }
-        report_export_progress(cx, task_id, "PublishTable", progress);
+        report_export_progress(cx, task_id, "ExportTable", progress);
     }
 
     fn update_export_progress_from_event(
         cx: &BrContext,
         task_id: u64,
         progress: &Arc<Mutex<ExportParquetRunningProgress>>,
-        event: &PackedExportProgressEvent,
+        event: &DataFilePipelineEvent,
     ) {
         match event {
-            PackedExportProgressEvent::DataFilePipeline(event) => {
-                let Some(timing) = event.data_file_timing() else {
-                    return;
-                };
+            DataFilePipelineEvent::DataFileWritten(timing) => {
                 let mut progress = progress.lock().unwrap();
                 if let Some(current) = progress.current_table.as_mut() {
                     current.data_files_written += 1;
@@ -3193,20 +3190,24 @@ pub mod v1x {
                     current.parquet_bytes += timing.parquet_bytes;
                 }
             }
-            PackedExportProgressEvent::DataWritten(event) => {
+            DataFilePipelineEvent::DataWritten(event) => {
                 let mut progress = progress.lock().unwrap();
                 if let Some(current) = progress.current_table.as_mut() {
                     current.apply_statistics(&event.statistics);
                 }
             }
-            PackedExportProgressEvent::MetadataWritten(event) => {
+            DataFilePipelineEvent::MetaFileWritten(event) => {
                 let mut progress = progress.lock().unwrap();
                 if let Some(current) = progress.current_table.as_mut() {
                     current.metadata_file = Some(event.metadata_file.clone().into());
                 }
             }
+            DataFilePipelineEvent::ScannedBatch(_)
+            | DataFilePipelineEvent::ScanTaskFinished { .. } => {
+                return;
+            }
         }
-        report_export_progress(cx, task_id, "PublishTable", progress);
+        report_export_progress(cx, task_id, "ExportTable", progress);
     }
 
     fn finish_export_progress_table(
@@ -3222,7 +3223,7 @@ pub mod v1x {
             progress.exported_tables.push(exported_table.clone());
             progress.current_table = None;
         }
-        report_export_progress(cx, task_id, "PublishTable", progress);
+        report_export_progress(cx, task_id, "ExportTable", progress);
     }
 
     fn build_table_filter(

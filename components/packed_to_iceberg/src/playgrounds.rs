@@ -432,7 +432,7 @@ fn publish_playground_tpcc_table_facts(
     let warehouse_root = ctx.io().object_location(warehouse_root).unwrap();
     let table_location = table.table_location_under(&warehouse_root).unwrap();
     dfs.get_runtime()
-        .block_on(ctx.publish_table_at_location(table, table_location))
+        .block_on(ctx.export_table_at_location(table, table_location))
         .unwrap()
 }
 
@@ -447,7 +447,7 @@ fn publish_playground_tpcc_table(
     let table_name = format!("{}.{}", table.database_name, table.table_info.name.o);
     let started = Instant::now();
     let data_file_timings = Arc::new(Mutex::new(Vec::new()));
-    ctx.replace_publish_progress_observer_for_test({
+    ctx.replace_export_progress_observer_for_test({
         let table_name = table_name.clone();
         let data_file_timings = data_file_timings.clone();
         move |_state, event| {
@@ -475,7 +475,7 @@ fn publish_playground_tpcc_table(
         }
     });
     let facts = publish_playground_tpcc_table_facts(dfs, ctx, table, warehouse_root);
-    ctx.reset_publish_progress_observer_for_test();
+    ctx.reset_export_progress_observer_for_test();
     let mut data_file_timings = data_file_timings.lock().unwrap().clone();
     data_file_timings.sort_by_key(|timing| timing.part_index);
     let metadata_location = facts.metadata_file.location.clone();

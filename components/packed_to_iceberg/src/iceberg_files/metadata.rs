@@ -21,20 +21,10 @@ use iceberg::{
         Summary as IcebergSpecSummary, TableMetadata as IcebergSpecTableMetadata,
     },
 };
-use kvengine::ShardMeta;
 use url::Url;
 use uuid::Uuid;
 
-use super::data::{DataFileDescriptors, DataFilePipeline, DataFilePipelineConfig};
-use crate::{
-    ErrorKind, PackedExportTableSchema, ResolvedExportTable, Result, ResultContext,
-    context::{
-        PackedExportContextConfig, PackedExportDataWrittenEvent, PackedExportIo,
-        PackedExportMetadataWrittenEvent, PackedExportProgressEvent, PackedExportProgressObserver,
-        PackedExportProgressState,
-    },
-    utils::Range,
-};
+use crate::{ErrorKind, Result, ResultContext, context::PackedExportIo};
 
 async fn read_staged_iceberg_bytes(
     file_io: &iceberg::io::FileIO,
@@ -340,99 +330,44 @@ fn added_manifest_entry(
     }
 }
 
-pub(crate) struct TableExportContext<'a> {
-    io: Arc<PackedExportIo>,
-    data_pipeline_config: DataFilePipelineConfig,
-    table: ResolvedExportTable,
-    table_schema: Arc<PackedExportTableSchema>,
-    table_location: ObjectLocation,
+pub(super) struct TableExportContext {
     metadata: IcebergSpecTableMetadata,
-    shard_scan_ranges: Vec<(ShardMeta, Range)>,
-    publish_progress_observer: &'a mut PackedExportProgressObserver,
 }
 
-impl<'a> TableExportContext<'a> {
-    pub(crate) fn new(
-        io: Arc<PackedExportIo>,
-        cluster_id: u64,
-        config: &'a mut PackedExportContextConfig,
-        table: ResolvedExportTable,
-        table_location: ObjectLocation,
-        shard_scan_ranges: Vec<(ShardMeta, Range)>,
-    ) -> Result<Self> {
-        let table_schema = Arc::new(PackedExportTableSchema::new(&table)?);
-        let metadata = table_schema.build_table_metadata(table_location.location())?;
-        let data_pipeline_config = DataFilePipelineConfig {
-            read_ts: config.read_ts,
-            cluster_id,
-            memory_budget_bytes: config.memory_budget_bytes,
-            read_task_spawn_threshold: config.read_task_spawn_threshold,
-            max_arrow_batch_size_bytes: config.max_arrow_batch_size_bytes,
-        };
-        Ok(Self {
-            io,
-            data_pipeline_config,
-            table,
-            table_schema,
-            table_location,
-            metadata,
-            shard_scan_ranges,
-            publish_progress_observer: config.publish_progress_observer.as_mut(),
-        })
+impl TableExportContext {
+    pub(super) fn new(metadata: IcebergSpecTableMetadata) -> Self {
+        Self { metadata }
     }
 
-    pub(crate) async fn export_table(&mut self) -> Result<PublishedIcebergTableFacts> {
-        debug_assert_eq!(self.table_schema.table_id(), self.table.table_info.id);
-        let table_schema = self.table_schema.clone();
-        let descriptors = self.export_data_files(table_schema.clone()).await?;
-        self.export_metadata(descriptors).await
-    }
-
-    async fn export_data_files(
+    fn append_snapshot_files(
         &mut self,
-        table_schema: Arc<PackedExportTableSchema>,
-    ) -> Result<Vec<IcebergSpecDataFile>> {
-        let table_root = IcebergTableLocation::new(self.table_location.clone());
-        let pipeline = DataFilePipeline::new(
-            self.io(),
-            self.data_pipeline_config.clone(),
-            table_root,
-            table_schema,
-        )
-        .with_shard_scan_tasks(std::mem::take(&mut self.shard_scan_ranges));
-        let observer = &mut *self.publish_progress_observer;
-        let pipeline = pipeline.with_hook(move |state, event| {
-            observer(
-                &PackedExportProgressState::DataFilePipeline(state.clone()),
-                &PackedExportProgressEvent::DataFilePipeline(event.clone()),
-            )
-        });
-        let DataFileDescriptors { descriptors } = pipeline.run().await?;
-        Ok(descriptors)
+        descriptors: &[IcebergSpecDataFile],
+    ) -> Result<IcebergSpecTableMetadata> {
+        self.metadata = self.metadata.with_append_snapshot_files(descriptors)?;
+        Ok(self.metadata.clone())
+    }
+}
+
+pub(super) struct MetadataStage {
+    io: Arc<PackedExportIo>,
+    context: TableExportContext,
+}
+
+impl MetadataStage {
+    pub(super) fn new(io: Arc<PackedExportIo>, context: TableExportContext) -> Self {
+        Self { io, context }
     }
 
-    async fn export_metadata(
+    pub(super) async fn export_metadata(
         &mut self,
         descriptors: Vec<IcebergSpecDataFile>,
+        statistics: PackedExportTableStatistics,
     ) -> Result<PublishedIcebergTableFacts> {
-        let statistics = PackedExportTableStatistics::from_data_files(&descriptors)?;
-        self.emit_export_progress(PackedExportProgressEvent::DataWritten(
-            PackedExportDataWrittenEvent {
-                descriptors: descriptors.clone(),
-                statistics: statistics.clone(),
-            },
-        ));
-        self.metadata = self.metadata.with_append_snapshot_files(&descriptors)?;
-        let appended = self.metadata.clone();
+        let appended = self.context.append_snapshot_files(&descriptors)?;
 
         self.write_snapshot_manifest_files(&appended, &descriptors)
             .await?;
         let metadata_facts = self.write_metadata(&appended).await?;
-        self.emit_export_progress(PackedExportProgressEvent::MetadataWritten(
-            PackedExportMetadataWrittenEvent {
-                metadata_file: metadata_facts.metadata_file.clone(),
-            },
-        ));
         Ok(PublishedIcebergTableFacts {
             metadata_file: metadata_facts.metadata_file,
             statistics,
@@ -441,10 +376,6 @@ impl<'a> TableExportContext<'a> {
 
     fn io(&self) -> Arc<PackedExportIo> {
         self.io.clone()
-    }
-
-    fn emit_export_progress(&mut self, event: PackedExportProgressEvent) {
-        (self.publish_progress_observer)(&PackedExportProgressState::Idle, &event);
     }
 
     /// Write the first table metadata JSON to object storage.
@@ -831,7 +762,7 @@ pub(super) struct IcebergTableLocation {
 }
 
 impl IcebergTableLocation {
-    fn new(table_location: ObjectLocation) -> Self {
+    pub(super) fn new(table_location: ObjectLocation) -> Self {
         Self { table_location }
     }
 
@@ -927,20 +858,17 @@ mod tests {
             .unwrap()
     }
 
-    fn test_table_export_context<'a>(
-        ctx: &'a mut PackedExportContext,
-        table_location_key: &str,
-    ) -> TableExportContext<'a> {
+    fn test_metadata_stage(ctx: &PackedExportContext, table_location_key: &str) -> MetadataStage {
         let table_location = ctx.io().object_location(table_location_key).unwrap();
-        ctx.table_export_context(test_orders_table(), table_location, Vec::new())
-            .unwrap()
+        let metadata = test_orders_table_metadata(&table_location.location());
+        MetadataStage::new(ctx.io(), TableExportContext::new(metadata))
     }
 
     #[test]
     fn publish_empty_table_reports_written_placeholder_statistics() {
         let mut fixture = SnapshotOrdersFixture::with_order_rows(&[], false);
 
-        let facts = fixture.publish_orders_under("warehouse/empty-orders");
+        let facts = fixture.export_orders_under("warehouse/empty-orders");
         let published =
             StoredPublishedIcebergTable::load(fixture.object_dfs.as_ref(), facts.clone());
 
@@ -1043,10 +971,10 @@ mod tests {
     fn write_iceberg_table_metadata_for_s3_dfs() {
         let metadata = test_orders_table_metadata("s3://mock-bucket/warehouse/analytics/orders");
         let dfs = Arc::new(MockObjectDfs::new());
-        let mut ctx = test_io_context(dfs.clone());
+        let ctx = test_io_context(dfs.clone());
 
-        let mut table_ctx = test_table_export_context(&mut ctx, "warehouse/analytics/orders");
-        let facts = block_on(table_ctx.write_metadata(&metadata)).unwrap();
+        let mut metadata_stage = test_metadata_stage(&ctx, "warehouse/analytics/orders");
+        let facts = block_on(metadata_stage.write_metadata(&metadata)).unwrap();
         let stored = block_on(dfs.get_object(
             facts.metadata_file.object_key.clone(),
             facts.metadata_file.object_key.clone(),
@@ -1095,11 +1023,12 @@ mod tests {
             .with_append_snapshot_files(std::slice::from_ref(&descriptor))
             .unwrap();
         let dfs = Arc::new(MockObjectDfs::new());
-        let mut ctx = test_io_context(dfs.clone());
+        let ctx = test_io_context(dfs.clone());
 
-        let mut table_ctx = test_table_export_context(&mut ctx, "warehouse/analytics/orders");
+        let mut metadata_stage = test_metadata_stage(&ctx, "warehouse/analytics/orders");
         let facts = block_on(
-            table_ctx.write_snapshot_manifest_files(&appended, std::slice::from_ref(&descriptor)),
+            metadata_stage
+                .write_snapshot_manifest_files(&appended, std::slice::from_ref(&descriptor)),
         )
         .unwrap();
         let snapshot = appended.current_snapshot().unwrap();
@@ -1116,7 +1045,7 @@ mod tests {
             false,
         );
 
-        let facts = fixture.publish_orders_under("warehouse");
+        let facts = fixture.export_orders_under("warehouse");
         let published = StoredPublishedIcebergTable::load(fixture.object_dfs.as_ref(), facts);
 
         published.assert_metadata_file("mock-bucket", "warehouse/analytics/orders/metadata/00000-");

@@ -321,14 +321,14 @@ impl SnapshotOrdersFixture {
         .remove(0)
     }
 
-    pub(crate) fn publish_orders_under(
+    pub(crate) fn export_orders_under(
         &mut self,
         warehouse_root: &str,
     ) -> PublishedIcebergTableFacts {
         let table = self.resolve_orders();
         let warehouse_root = self.ctx.io().object_location(warehouse_root).unwrap();
         let table_location = table.table_location_under(&warehouse_root).unwrap();
-        block_on(self.ctx.publish_table_at_location(&table, table_location)).unwrap()
+        block_on(self.ctx.export_table_at_location(&table, table_location)).unwrap()
     }
 
     fn orders_table(id: i64, name: &str) -> TableInfo {
