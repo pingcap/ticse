@@ -31,11 +31,12 @@ fn playground_context_config(
     packed: &PackedBackup,
     warehouse_root: &str,
 ) -> PackedExportContextConfig {
-    PackedExportContextConfig::new(
-        TimeStamp::new(packed.backup_ts),
-        MasterKey::new(&[7u8; 32]),
-        warehouse_root,
-    )
+    PackedExportContextConfig {
+        read_ts: TimeStamp::new(packed.backup_ts),
+        master_key: MasterKey::new(&[7u8; 32]),
+        warehouse_root_object_key: warehouse_root.to_owned(),
+        ..Default::default()
+    }
 }
 
 fn playground_export_context(

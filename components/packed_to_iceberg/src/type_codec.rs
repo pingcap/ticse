@@ -173,9 +173,10 @@ pub(crate) mod arrow {
         ArrayRef,
         builder::{
             ArrayBuilder, BooleanBuilder, Date32Builder, Decimal128Builder, Float32Builder,
-            Float64Builder, Int64Builder, LargeBinaryBuilder, StringBuilder,
-            TimestampMicrosecondBuilder, make_builder,
+            Float64Builder, GenericByteBuilder, Int64Builder, LargeBinaryBuilder, PrimitiveBuilder,
+            StringBuilder, TimestampMicrosecondBuilder,
         },
+        types::{ArrowPrimitiveType, ByteArrayType},
     };
     use arrow_schema::{DataType as ArrowDataType, Field as ArrowField, TimeUnit};
     use chrono::NaiveDate;
@@ -218,12 +219,12 @@ pub(crate) mod arrow {
     /// during scan.
     pub(crate) struct ArrowColumnBuilder {
         codec: ArrowColumnCodec,
-        builder: Box<dyn ArrayBuilder>,
+        builder: Box<dyn SizedBuilder>,
     }
 
     impl ArrowColumnBuilder {
         pub(crate) fn new(codec: ArrowColumnCodec, row_capacity: usize) -> Self {
-            let builder = make_builder(codec.data_type(), row_capacity);
+            let builder = new_sized_arrow_builder(codec.data_type(), row_capacity);
             Self { codec, builder }
         }
 
@@ -397,6 +398,10 @@ pub(crate) mod arrow {
             self.builder.finish()
         }
 
+        pub(crate) fn estimated_memory_bytes(&self) -> usize {
+            self.builder.buffer_size()
+        }
+
         fn downcast_builder_mut<T: 'static>(&mut self) -> ParquetColumnValueResult<&mut T> {
             self.builder
                 .as_any_mut()
@@ -418,6 +423,70 @@ pub(crate) mod arrow {
             actual: &VectorValue,
         ) -> ParquetColumnValueError {
             ParquetColumnValueError::unexpected_vector_values(expected, actual)
+        }
+    }
+
+    trait SizedBuilder: ArrayBuilder {
+        fn buffer_size(&self) -> usize;
+    }
+
+    fn new_sized_arrow_builder(
+        data_type: &ArrowDataType,
+        row_capacity: usize,
+    ) -> Box<dyn SizedBuilder> {
+        match data_type {
+            ArrowDataType::Boolean => Box::new(BooleanBuilder::with_capacity(row_capacity)),
+            ArrowDataType::Int64 => Box::new(Int64Builder::with_capacity(row_capacity)),
+            ArrowDataType::Float32 => Box::new(Float32Builder::with_capacity(row_capacity)),
+            ArrowDataType::Float64 => Box::new(Float64Builder::with_capacity(row_capacity)),
+            ArrowDataType::Date32 => Box::new(Date32Builder::with_capacity(row_capacity)),
+            ArrowDataType::Timestamp(TimeUnit::Microsecond, timezone) => Box::new(
+                TimestampMicrosecondBuilder::with_capacity(row_capacity).with_data_type(
+                    ArrowDataType::Timestamp(TimeUnit::Microsecond, timezone.clone()),
+                ),
+            ),
+            ArrowDataType::Utf8 => Box::new(StringBuilder::with_capacity(row_capacity, 1024)),
+            ArrowDataType::LargeBinary => {
+                Box::new(LargeBinaryBuilder::with_capacity(row_capacity, 1024))
+            }
+            ArrowDataType::Decimal128(precision, scale) => Box::new(
+                Decimal128Builder::with_capacity(row_capacity)
+                    .with_data_type(ArrowDataType::Decimal128(*precision, *scale)),
+            ),
+            _ => unreachable!("packed export validates Arrow data type before building codecs"),
+        }
+    }
+
+    impl<T: ArrowPrimitiveType> SizedBuilder for PrimitiveBuilder<T> {
+        fn buffer_size(&self) -> usize {
+            std::mem::size_of::<Self>()
+                .saturating_add(
+                    self.values_slice()
+                        .len()
+                        .saturating_mul(std::mem::size_of::<T::Native>()),
+                )
+                .saturating_add(self.validity_slice().map_or(0, <[u8]>::len))
+        }
+    }
+
+    impl SizedBuilder for BooleanBuilder {
+        fn buffer_size(&self) -> usize {
+            std::mem::size_of::<Self>()
+                .saturating_add(self.values_slice().len())
+                .saturating_add(self.validity_slice().map_or(0, <[u8]>::len))
+        }
+    }
+
+    impl<T: ByteArrayType> SizedBuilder for GenericByteBuilder<T> {
+        fn buffer_size(&self) -> usize {
+            std::mem::size_of::<Self>()
+                .saturating_add(self.values_slice().len())
+                .saturating_add(
+                    self.offsets_slice()
+                        .len()
+                        .saturating_mul(std::mem::size_of::<T::Offset>()),
+                )
+                .saturating_add(self.validity_slice().map_or(0, <[u8]>::len))
         }
     }
 

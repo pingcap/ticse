@@ -365,7 +365,9 @@ impl<'a> TableExportContext<'a> {
         let data_pipeline_config = DataFilePipelineConfig {
             read_ts: config.read_ts,
             cluster_id,
-            memory_config: config.memory_config,
+            memory_budget_bytes: config.memory_budget_bytes,
+            read_task_spawn_threshold: config.read_task_spawn_threshold,
+            max_arrow_batch_size_bytes: config.max_arrow_batch_size_bytes,
         };
         Ok(Self {
             io,

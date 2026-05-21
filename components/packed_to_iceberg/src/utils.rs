@@ -162,6 +162,10 @@ impl<'a> RangeRef<'a> {
     pub(crate) fn is_empty(self) -> bool {
         self.start >= self.end
     }
+
+    pub(crate) fn to_owned(self) -> Range {
+        Range::from_bounds(self.start.to_vec(), self.end.to_vec())
+    }
 }
 
 impl Range {

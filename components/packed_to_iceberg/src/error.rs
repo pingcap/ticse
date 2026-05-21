@@ -288,6 +288,8 @@ pub enum ErrorKind {
     },
     #[error("cannot publish incompatible iceberg batches together: {reason}")]
     IncompatibleIcebergBatches { reason: String },
+    #[error("invalid packed export config {name}: {reason}")]
+    InvalidPackedExportConfig { name: &'static str, reason: String },
     #[error("iceberg {metric} overflowed while summarizing snapshot at {location}")]
     IcebergSnapshotSummaryOverflow {
         metric: &'static str,

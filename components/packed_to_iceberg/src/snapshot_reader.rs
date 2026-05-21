@@ -14,7 +14,7 @@ use kvengine::{
 use schema::KvScanner;
 use txn_types::{KvPair, TimeStamp};
 
-use crate::utils::RangeRef;
+use crate::utils::{Range, RangeRef};
 
 /// Build the txn chunk manager used by packed backup snapshot reads.
 pub(crate) fn new_packed_snapshot_txn_chunk_manager(dfs: Arc<dyn Dfs>) -> TxnChunkManager {
@@ -50,8 +50,7 @@ pub(crate) struct PackedSnapshotReader {
 
 pub(crate) struct PackedSnapshotRange {
     pub(crate) snap: SnapAccess,
-    pub(crate) start: Vec<u8>,
-    pub(crate) end: Vec<u8>,
+    pub(crate) range: Range,
 }
 
 impl PackedSnapshotRange {
@@ -69,8 +68,7 @@ impl PackedSnapshotRange {
         }
         Ok(Some(Self {
             snap,
-            start: range.start().to_vec(),
-            end: range.end().to_vec(),
+            range: range.to_owned(),
         }))
     }
 }
@@ -177,8 +175,7 @@ impl PackedSnapshotReader {
             let next_seek_key = snap_end.to_vec();
             ranges.push(PackedSnapshotRange {
                 snap,
-                start: range_start,
-                end: range_end,
+                range: Range::from_bounds(range_start, range_end),
             });
             if reaches_end {
                 return Ok(ranges);
@@ -200,7 +197,7 @@ impl PackedSnapshotReader {
         let snapshot_ranges = self.snapshot_ranges_in_range(range).await?;
         let mut key_buf = Vec::new();
         for snapshot_range in snapshot_ranges {
-            let range = RangeRef::new(&snapshot_range.start, &snapshot_range.end);
+            let range = snapshot_range.range.as_range_ref();
             if !self
                 .read_visible_kvs_from_snapshot(&snapshot_range.snap, range, &mut f, &mut key_buf)
                 .await

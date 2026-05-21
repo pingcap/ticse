@@ -39,7 +39,7 @@ use super::metadata::{IcebergTableLocation, ObjectLocation};
 use crate::{
     ErrorKind, IcebergDataFileFacts, PackedExportTableSchema, ResolvedExportTable, Result,
     ResultContext,
-    context::{PackedExportIo, PackedExportMemoryConfig},
+    context::PackedExportIo,
     type_codec::arrow::ArrowColumnBuilder,
     utils::{Range, RangeRef},
 };
@@ -51,7 +51,11 @@ pub(crate) trait DecodedColumnBatchVisitor {
     fn next_decode_batch_rows(&mut self) -> usize;
 
     /// Handle one decoded batch; return `false` to stop the scan early.
-    async fn visit_decoded_column_batch(&mut self, batch: DecodedColumnBatch) -> Result<bool>;
+    async fn visit_decoded_column_batch(
+        &mut self,
+        batch: DecodedColumnBatch,
+        executor_stats: ExecuteStats,
+    ) -> Result<bool>;
 }
 
 /// One decoded table batch, kept column-by-column in export column order.
@@ -236,6 +240,13 @@ impl ArrowRecordBatchBuilder {
             record_batch,
         })
     }
+
+    fn estimated_memory_bytes(&self) -> usize {
+        self.builders
+            .iter()
+            .map(ArrowColumnBuilder::estimated_memory_bytes)
+            .fold(0usize, usize::saturating_add)
+    }
 }
 
 fn new_snapshot_tikv_storage(
@@ -321,11 +332,45 @@ pub(super) struct ScannedDataBatch {
     row_count: u64,
     scan_decode_elapsed: Duration,
     executor_stats: ExecuteStats,
-    _memory: DataFileMemoryReservation,
+    _memory: Vec<DataFileMemoryReservation>,
 }
 
 struct DecodedScanResult {
     executor_stats: ExecuteStats,
+}
+
+fn new_decoded_execute_stats() -> ExecuteStats {
+    let mut executor_stats = ExecuteStats::new(1);
+    executor_stats.executor_types.push(BatchExecType::Unknown);
+    executor_stats
+}
+
+fn merge_execute_stats(target: &mut ExecuteStats, source: ExecuteStats) {
+    if target.summary_per_executor.len() < source.summary_per_executor.len() {
+        target
+            .summary_per_executor
+            .resize(source.summary_per_executor.len(), Default::default());
+    }
+    for (target_summary, source_summary) in target
+        .summary_per_executor
+        .iter_mut()
+        .zip(source.summary_per_executor)
+    {
+        *target_summary += source_summary;
+    }
+
+    target
+        .scanned_rows_per_range
+        .extend(source.scanned_rows_per_range);
+    if target.executor_types.is_empty() {
+        target.executor_types = source.executor_types;
+    } else if target.executor_types.len() < source.executor_types.len() {
+        target.executor_types.extend(
+            source.executor_types[target.executor_types.len()..]
+                .iter()
+                .copied(),
+        );
+    }
 }
 
 pub(super) struct DataFilePartResult {
@@ -349,20 +394,21 @@ pub(crate) async fn scan_table_arrow_batch(
         table_schema.clone(),
         DATA_FILE_DECODE_BATCH_ROWS,
     );
+    let decoder = PackedExportScanDecoder::new(table_schema);
     for (meta, range) in shard_ranges {
         let Some(snapshot_range) = io.open_shard_snapshot_range(meta, &range).await? else {
             continue;
         };
-        let _ = ShardScanStream::visit_snapshot_range_decoded_batches(
-            &table_schema,
-            read_ts,
-            snapshot_range.snap,
-            RangeRef::new(&snapshot_range.start, &snapshot_range.end),
-            &mut ArrowBuilderVisitor {
-                builder: &mut builder,
-            },
-        )
-        .await?;
+        let _ = decoder
+            .visit_snapshot_range_decoded_batches(
+                read_ts,
+                snapshot_range.snap,
+                snapshot_range.range.as_range_ref(),
+                &mut ArrowBuilderVisitor {
+                    builder: &mut builder,
+                },
+            )
+            .await?;
     }
     builder.finish()
 }
@@ -377,7 +423,11 @@ impl DecodedColumnBatchVisitor for ArrowBuilderVisitor<'_> {
         DATA_FILE_DECODE_BATCH_ROWS
     }
 
-    async fn visit_decoded_column_batch(&mut self, batch: DecodedColumnBatch) -> Result<bool> {
+    async fn visit_decoded_column_batch(
+        &mut self,
+        batch: DecodedColumnBatch,
+        _executor_stats: ExecuteStats,
+    ) -> Result<bool> {
         self.builder.append_columns(batch)?;
         Ok(true)
     }
@@ -396,94 +446,21 @@ pub(super) struct ScannedShardBatch {
     scanned: ScannedDataBatch,
 }
 
-/// Stateful batch builder for one shard-aligned snapshot pass.
-///
-/// Keeping one pass per shard avoids reopening the same shard snapshot and
-/// publishes each non-empty shard as one data file.
-struct ShardScanStream {
+struct PackedExportScanDecoder {
     schema: Arc<PackedExportTableSchema>,
-    shard_idx: usize,
-    shard_id: u64,
-    shard_data_sequence: u64,
-    sender: mpsc::UnboundedSender<Result<ScannedShardBatch>>,
-    builder: ArrowRecordBatchBuilder,
-    memory_budget: DataFileMemoryBudget,
-    snap_memory: Option<DataFileMemoryReservation>,
 }
 
-impl ShardScanStream {
-    // TODO: inline this.
-    fn new(
-        schema: Arc<PackedExportTableSchema>,
-        shard_idx: usize,
-        shard_id: u64,
-        shard_data_sequence: u64,
-        sender: mpsc::UnboundedSender<Result<ScannedShardBatch>>,
-        memory_budget: DataFileMemoryBudget,
-        snap_memory: DataFileMemoryReservation,
-    ) -> Self {
-        let builder = Self::new_record_batch_builder(schema.clone(), DATA_FILE_DECODE_BATCH_ROWS);
-        Self {
-            schema,
-            shard_idx,
-            shard_id,
-            shard_data_sequence,
-            sender,
-            builder,
-            memory_budget,
-            snap_memory: Some(snap_memory),
-        }
+impl PackedExportScanDecoder {
+    fn new(schema: Arc<PackedExportTableSchema>) -> Self {
+        Self { schema }
     }
 
-    fn new_record_batch_builder(
-        schema: Arc<PackedExportTableSchema>,
-        row_capacity: usize,
-    ) -> ArrowRecordBatchBuilder {
-        let builders = schema
-            .arrow_codecs()
-            .iter()
-            .cloned()
-            .map(|codec| ArrowColumnBuilder::new(codec, row_capacity))
-            .collect::<Vec<_>>();
-        ArrowRecordBatchBuilder {
-            schema,
-            builders,
-            row_count: 0,
-        }
-    }
-
-    fn empty_arrow_batch(schema: Arc<PackedExportTableSchema>) -> Result<PackedArrowBatch> {
-        Self::new_record_batch_builder(schema, 0).finish()
-    }
-
-    async fn scan_range(
-        mut self,
-        read_ts: txn_types::TimeStamp,
-        snapshot_range: Option<crate::snapshot_reader::PackedSnapshotRange>,
-    ) -> Result<bool> {
-        let scan_started = Instant::now();
-        let executor_stats = if let Some(snapshot_range) = snapshot_range {
-            let crate::snapshot_reader::PackedSnapshotRange { snap, start, end } = snapshot_range;
-            let schema = self.schema.clone();
-            let mut visitor = ShardScanBatchVisitor { stream: &mut self };
-            let result = Self::visit_snapshot_range_decoded_batches(
-                &schema,
-                read_ts,
-                snap,
-                RangeRef::new(&start, &end),
-                &mut visitor,
-            )
-            .await?;
-            result.executor_stats
-        } else {
-            ExecuteStats::new(0)
-        };
-        drop(self.snap_memory.take());
-        self.finish(scan_started.elapsed(), executor_stats).await
+    fn schema(&self) -> &Arc<PackedExportTableSchema> {
+        &self.schema
     }
 
     async fn visit_snapshot_range_decoded_batches(
-        schema: &PackedExportTableSchema,
+        &self,
         read_ts: TimeStamp,
         snap: SnapAccess,
         range: RangeRef<'_>,
@@ -492,8 +469,8 @@ impl ShardScanStream {
         tikv_util::init_task_local(async {
             let storage = new_snapshot_tikv_storage(read_ts, snap.clone());
             let range = key_range_from(range);
-            Self::visit_storage_range_decoded_batches::<ApiV2, _>(
-                schema, storage, range, snap, None, visitor,
+            self.visit_storage_range_decoded_batches::<ApiV2, _>(
+                storage, range, snap, None, visitor,
             )
             .await
         })
@@ -501,16 +478,16 @@ impl ShardScanStream {
     }
 
     async fn visit_storage_range_decoded_batches<F: KvFormat, S: Storage>(
-        schema: &PackedExportTableSchema,
+        &self,
         storage: S,
         range: KeyRange,
         columnar_snap: SnapAccess,
         expected_rows: Option<usize>,
         visitor: &mut impl DecodedColumnBatchVisitor,
     ) -> Result<DecodedScanResult> {
-        let table_scan_request = Self::build_table_scan(schema);
+        let table_scan_request = self.build_table_scan();
         let eval_config = Arc::new(EvalConfig::default());
-        let columnar_scanner = Self::build_packed_export_columnar_scanner(
+        let columnar_scanner = self.build_packed_export_columnar_scanner(
             &columnar_snap,
             &range,
             &table_scan_request,
@@ -531,6 +508,7 @@ impl ShardScanStream {
             BatchEnsureDecodedExecutor::new(eval_config, table_scan_executor).collect_summary(0);
 
         let mut appended_rows = 0;
+        let mut pending_executor_stats = new_decoded_execute_stats();
         loop {
             let batch_rows = visitor.next_decode_batch_rows();
             if batch_rows == 0 {
@@ -540,6 +518,11 @@ impl ShardScanStream {
                 .into());
             }
             let result = executor.next_batch(batch_rows).await;
+            let batch_executor_stats = Self::collect_decoded_scan_result(&mut executor);
+            merge_execute_stats(
+                &mut pending_executor_stats,
+                batch_executor_stats.executor_stats,
+            );
             let BatchExecuteResult {
                 physical_columns,
                 logical_rows,
@@ -548,15 +531,20 @@ impl ShardScanStream {
             } = result;
             let batch_appended_rows = logical_rows.len();
             appended_rows += batch_appended_rows;
-            if batch_appended_rows > 0
-                && !visitor
-                    .visit_decoded_column_batch(DecodedColumnBatch::new(
-                        physical_columns,
-                        logical_rows,
-                    ))
+            if batch_appended_rows > 0 {
+                let executor_stats =
+                    std::mem::replace(&mut pending_executor_stats, new_decoded_execute_stats());
+                if !visitor
+                    .visit_decoded_column_batch(
+                        DecodedColumnBatch::new(physical_columns, logical_rows),
+                        executor_stats,
+                    )
                     .await?
-            {
-                return Ok(Self::collect_decoded_scan_result(&mut executor));
+                {
+                    return Ok(DecodedScanResult {
+                        executor_stats: pending_executor_stats,
+                    });
+                }
             }
             match is_drained {
                 Ok(status) if status.stop() => {
@@ -571,7 +559,9 @@ impl ShardScanStream {
                             .into());
                         }
                     }
-                    return Ok(Self::collect_decoded_scan_result(&mut executor));
+                    return Ok(DecodedScanResult {
+                        executor_stats: pending_executor_stats,
+                    });
                 }
                 Ok(_) => {}
                 Err(e) => {
@@ -585,13 +575,13 @@ impl ShardScanStream {
     }
 
     fn collect_decoded_scan_result(executor: &mut impl BatchExecutor) -> DecodedScanResult {
-        let mut executor_stats = ExecuteStats::new(1);
-        executor_stats.executor_types.push(BatchExecType::Unknown);
+        let mut executor_stats = new_decoded_execute_stats();
         executor.collect_exec_stats(&mut executor_stats);
         DecodedScanResult { executor_stats }
     }
 
     fn build_packed_export_columnar_scanner(
+        &self,
         snap: &SnapAccess,
         range: &KeyRange,
         table_scan: &tipb::TableScan,
@@ -657,58 +647,159 @@ impl ShardScanStream {
         output_offsets
     }
 
-    fn build_table_scan(schema: &PackedExportTableSchema) -> tipb::TableScan {
+    fn build_table_scan(&self) -> tipb::TableScan {
         let mut table_scan = tipb::TableScan::default();
-        table_scan.set_table_id(schema.table_id());
-        table_scan.set_columns(schema.tipb_columns().cloned().collect::<Vec<_>>().into());
-        table_scan.set_primary_column_ids(schema.primary_column_ids().to_vec());
-        table_scan.set_primary_prefix_column_ids(schema.primary_prefix_column_ids().to_vec());
+        table_scan.set_table_id(self.schema.table_id());
+        table_scan.set_columns(
+            self.schema
+                .tipb_columns()
+                .cloned()
+                .collect::<Vec<_>>()
+                .into(),
+        );
+        table_scan.set_primary_column_ids(self.schema.primary_column_ids().to_vec());
+        table_scan.set_primary_prefix_column_ids(self.schema.primary_prefix_column_ids().to_vec());
         table_scan
     }
+}
 
-    async fn finish(
-        self,
-        scan_decode_elapsed: Duration,
-        executor_stats: ExecuteStats,
-    ) -> Result<bool> {
-        let Self {
+/// Stateful batch builder for one shard-aligned snapshot pass.
+///
+/// Keeping one pass per shard avoids reopening the same shard snapshot and
+/// bounds each non-empty shard batch before it is written as a data file.
+struct ShardScanStream {
+    decoder: PackedExportScanDecoder,
+    shard_idx: usize,
+    shard_id: u64,
+    shard_data_sequence: u64,
+    sender: mpsc::UnboundedSender<Result<ScannedShardBatch>>,
+    builder: ArrowRecordBatchBuilder,
+    memory_budget: DataFileMemoryBudget,
+    snap_memory: Option<DataFileMemoryReservation>,
+    max_arrow_batch_size_bytes: usize,
+    arrow_memory: Vec<DataFileMemoryReservation>,
+    reserved_arrow_bytes: usize,
+    current_arrow_batch_size_bytes: usize,
+    pending_executor_stats: ExecuteStats,
+    current_batch_scan_started: Instant,
+}
+
+impl ShardScanStream {
+    fn new_record_batch_builder(
+        schema: Arc<PackedExportTableSchema>,
+        row_capacity: usize,
+    ) -> ArrowRecordBatchBuilder {
+        let builders = schema
+            .arrow_codecs()
+            .iter()
+            .cloned()
+            .map(|codec| ArrowColumnBuilder::new(codec, row_capacity))
+            .collect::<Vec<_>>();
+        ArrowRecordBatchBuilder {
             schema,
-            shard_idx,
-            shard_id,
-            shard_data_sequence,
-            sender,
-            builder,
-            memory_budget,
-            snap_memory: _,
-        } = self;
+            builders,
+            row_count: 0,
+        }
+    }
 
-        if builder.is_empty() {
+    fn empty_arrow_batch(schema: Arc<PackedExportTableSchema>) -> Result<PackedArrowBatch> {
+        Self::new_record_batch_builder(schema, 0).finish()
+    }
+
+    async fn scan_range(
+        mut self,
+        read_ts: txn_types::TimeStamp,
+        snapshot_range: Option<crate::snapshot_reader::PackedSnapshotRange>,
+    ) -> Result<bool> {
+        self.current_batch_scan_started = Instant::now();
+        if let Some(snapshot_range) = snapshot_range {
+            let crate::snapshot_reader::PackedSnapshotRange { snap, range } = snapshot_range;
+            let decoder = PackedExportScanDecoder::new(self.decoder.schema().clone());
+            let mut visitor = ShardScanBatchVisitor { stream: &mut self };
+            let result = decoder
+                .visit_snapshot_range_decoded_batches(
+                    read_ts,
+                    snap,
+                    range.as_range_ref(),
+                    &mut visitor,
+                )
+                .await?;
+            self.add_pending_executor_stats(result.executor_stats);
+        }
+        drop(self.snap_memory.take());
+        self.finish().await
+    }
+
+    fn add_pending_executor_stats(&mut self, executor_stats: ExecuteStats) {
+        merge_execute_stats(&mut self.pending_executor_stats, executor_stats);
+    }
+
+    fn reserve_arrow_memory_after_scan_batch(&mut self) {
+        let current_bytes = self.builder.estimated_memory_bytes();
+        self.reserve_arrow_memory_bytes(current_bytes);
+    }
+
+    fn reserve_arrow_memory_bytes(&mut self, current_bytes: usize) {
+        self.current_arrow_batch_size_bytes = current_bytes;
+        if current_bytes <= self.reserved_arrow_bytes {
+            return;
+        }
+        self.arrow_memory.push(
+            self.memory_budget
+                .reserve(current_bytes - self.reserved_arrow_bytes),
+        );
+        self.reserved_arrow_bytes = current_bytes;
+    }
+
+    fn should_flush_arrow_batch(&self) -> bool {
+        !self.builder.is_empty()
+            && self.current_arrow_batch_size_bytes >= self.max_arrow_batch_size_bytes
+    }
+
+    fn flush_current_batch(&mut self) -> Result<bool> {
+        if self.builder.is_empty() {
             return Ok(true);
         }
+        self.reserve_arrow_memory_after_scan_batch();
+        let schema = self.decoder.schema().clone();
+        let builder = std::mem::replace(
+            &mut self.builder,
+            Self::new_record_batch_builder(schema.clone(), DATA_FILE_DECODE_BATCH_ROWS),
+        );
         let batch = builder.finish()?;
+        self.reserve_arrow_memory_bytes(arrow_batch_memory_bytes(&batch));
         let row_count = u64::try_from(batch.row_count()).with_context(format_args!(
             "failed to report row count for {}.{} data file shard batch",
             schema.database_name(),
             schema.table_name()
         ))?;
-        let memory = memory_budget.reserve(arrow_batch_memory_bytes(&batch));
         let scanned = ScannedDataBatch {
             batch,
             row_count,
-            scan_decode_elapsed,
-            executor_stats,
-            _memory: memory,
+            scan_decode_elapsed: self.current_batch_scan_started.elapsed(),
+            executor_stats: std::mem::replace(
+                &mut self.pending_executor_stats,
+                new_decoded_execute_stats(),
+            ),
+            _memory: std::mem::take(&mut self.arrow_memory),
         };
+        self.reserved_arrow_bytes = 0;
+        self.current_arrow_batch_size_bytes = 0;
+        self.current_batch_scan_started = Instant::now();
         let sent = send_scan_batch(
-            &sender,
+            &self.sender,
             Ok(ScannedShardBatch {
-                shard_idx,
-                shard_id,
-                shard_data_sequence,
+                shard_idx: self.shard_idx,
+                shard_id: self.shard_id,
+                shard_data_sequence: self.shard_data_sequence,
                 scanned,
             }),
         );
         Ok(sent)
+    }
+
+    async fn finish(mut self) -> Result<bool> {
+        self.flush_current_batch()
     }
 }
 
@@ -722,8 +813,17 @@ impl DecodedColumnBatchVisitor for ShardScanBatchVisitor<'_> {
         DATA_FILE_DECODE_BATCH_ROWS
     }
 
-    async fn visit_decoded_column_batch(&mut self, batch: DecodedColumnBatch) -> Result<bool> {
+    async fn visit_decoded_column_batch(
+        &mut self,
+        batch: DecodedColumnBatch,
+        executor_stats: ExecuteStats,
+    ) -> Result<bool> {
         self.stream.builder.append_columns(batch)?;
+        self.stream.add_pending_executor_stats(executor_stats);
+        self.stream.reserve_arrow_memory_after_scan_batch();
+        if self.stream.should_flush_arrow_batch() {
+            return self.stream.flush_current_batch();
+        }
         Ok(true)
     }
 }
@@ -803,7 +903,7 @@ struct DataFileMemoryReservation {
 }
 
 impl DataFileMemoryBudget {
-    fn new(config: PackedExportMemoryConfig) -> Self {
+    fn new(config: &DataFilePipelineConfig) -> Self {
         Self {
             inner: Arc::new(DataFileMemoryBudgetInner {
                 budget_bytes: config.memory_budget_bytes,
@@ -874,7 +974,9 @@ fn arrow_batch_memory_bytes(batch: &PackedArrowBatch) -> usize {
 pub(super) struct DataFilePipelineConfig {
     pub(super) read_ts: txn_types::TimeStamp,
     pub(super) cluster_id: u64,
-    pub(super) memory_config: PackedExportMemoryConfig,
+    pub(super) memory_budget_bytes: usize,
+    pub(super) read_task_spawn_threshold: f64,
+    pub(super) max_arrow_batch_size_bytes: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -931,12 +1033,13 @@ pub(super) struct DataFilePipeline<'a> {
 impl<'a> DataFilePipeline<'a> {
     pub(super) fn new(
         io: Arc<PackedExportIo>,
-        config: DataFilePipelineConfig,
+        mut config: DataFilePipelineConfig,
         table_root: IcebergTableLocation,
         schema: Arc<PackedExportTableSchema>,
     ) -> Self {
-        let write = DataFileWriteStage::new(io.clone(), table_root.clone(), config.cluster_id);
-        let scan = DataFileScanStage::new(io, config.read_ts, schema.clone(), config.memory_config);
+        config.max_arrow_batch_size_bytes = config.max_arrow_batch_size_bytes.max(1);
+        let write = DataFileWriteStage::new(io.clone(), config.clone(), table_root.clone());
+        let scan = DataFileScanStage::new(io, config.clone(), schema.clone());
         Self {
             config,
             hook: None,
@@ -1071,7 +1174,7 @@ impl<'a> DataFilePipeline<'a> {
 
 struct DataFileScanStage {
     io: Arc<PackedExportIo>,
-    read_ts: txn_types::TimeStamp,
+    config: DataFilePipelineConfig,
     schema: Arc<PackedExportTableSchema>,
     memory_budget: DataFileMemoryBudget,
 
@@ -1085,16 +1188,16 @@ struct DataFileScanStage {
 impl DataFileScanStage {
     fn new(
         io: Arc<PackedExportIo>,
-        read_ts: txn_types::TimeStamp,
+        config: DataFilePipelineConfig,
         schema: Arc<PackedExportTableSchema>,
-        memory_config: PackedExportMemoryConfig,
     ) -> Self {
         let (sender, receiver) = mpsc::unbounded_channel();
+        let memory_budget = DataFileMemoryBudget::new(&config);
         Self {
             io,
-            read_ts,
+            config,
             schema,
-            memory_budget: DataFileMemoryBudget::new(memory_config),
+            memory_budget,
             tasks: std::collections::VecDeque::new(),
             sender,
             receiver,
@@ -1133,24 +1236,35 @@ impl DataFileScanStage {
 
         let sender = self.sender.clone();
         let io = self.io.clone();
-        let read_ts = self.read_ts;
+        let read_ts = self.config.read_ts;
         let schema = self.schema.clone();
         let memory_budget = self.memory_budget.clone();
+        let max_arrow_batch_size_bytes = self.config.max_arrow_batch_size_bytes;
         let snap_memory = memory_budget.reserve(estimated_shard_memory_bytes(&task.meta));
 
         self.join_set.spawn(async move {
             let shard_idx = task.shard_idx;
             let shard_id = task.meta.id;
             let shard_data_sequence = task.meta.data_persisted_log_index();
-            let stream = ShardScanStream::new(
-                schema,
+            let stream = ShardScanStream {
+                decoder: PackedExportScanDecoder::new(schema.clone()),
                 shard_idx,
                 shard_id,
                 shard_data_sequence,
-                sender.clone(),
+                sender: sender.clone(),
+                builder: ShardScanStream::new_record_batch_builder(
+                    schema,
+                    DATA_FILE_DECODE_BATCH_ROWS,
+                ),
                 memory_budget,
-                snap_memory,
-            );
+                snap_memory: Some(snap_memory),
+                max_arrow_batch_size_bytes,
+                arrow_memory: Vec::new(),
+                reserved_arrow_bytes: 0,
+                current_arrow_batch_size_bytes: 0,
+                pending_executor_stats: new_decoded_execute_stats(),
+                current_batch_scan_started: Instant::now(),
+            };
 
             let ShardScanTask { meta, range, .. } = task;
             let scan_result = async {
@@ -1169,19 +1283,23 @@ impl DataFileScanStage {
 
 struct DataFileWriteStage {
     io: Arc<PackedExportIo>,
+    config: DataFilePipelineConfig,
     table_root: IcebergTableLocation,
-    cluster_id: u64,
     join_set: tokio::task::JoinSet<Result<DataFilePartResult>>,
     results: Vec<DataFilePartResult>,
     part_idx: usize,
 }
 
 impl DataFileWriteStage {
-    fn new(io: Arc<PackedExportIo>, table_root: IcebergTableLocation, cluster_id: u64) -> Self {
+    fn new(
+        io: Arc<PackedExportIo>,
+        config: DataFilePipelineConfig,
+        table_root: IcebergTableLocation,
+    ) -> Self {
         Self {
             io,
+            config,
             table_root,
-            cluster_id,
             join_set: tokio::task::JoinSet::new(),
             results: Vec::new(),
             part_idx: 0,
@@ -1200,7 +1318,7 @@ impl DataFileWriteStage {
             scanned,
         } = scanned;
         let data_location = self.table_root.data_location_for_shard_data(
-            self.cluster_id,
+            self.config.cluster_id,
             shard_id,
             shard_data_sequence,
             self.part_idx,

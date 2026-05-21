@@ -1642,6 +1642,7 @@ fn check_task_params(task: &RestoreTask, request_params: &RestoreParams) -> Resu
 pub mod v1x {
     use std::{
         collections::HashMap,
+        convert::TryFrom,
         fmt::{Debug, Display},
         marker::PhantomData,
         ops::Add,
@@ -2171,11 +2172,10 @@ pub mod v1x {
                     let mut schema_ctx = PackedExportContext::new(
                         &packed,
                         Arc::clone(&*dfs),
-                        PackedExportContextConfig::new(
-                            TimeStamp::new(req.read_ts),
+                        req.packed_export_context_config(
                             master_key.clone(),
                             warehouse_root.clone(),
-                        ),
+                        )?,
                     )?;
                     let filter = build_table_filter(&req.table_filter, req.case_sensitive)?;
                     report_task_running(&progress_cx, task_id, "ResolveTables");
@@ -2196,27 +2196,22 @@ pub mod v1x {
                         tables.len(),
                     )));
                     report_export_progress(&progress_cx, task_id, "PublishTable", &progress);
-                    let mut export_ctx = PackedExportContext::new(
-                        &packed,
-                        Arc::clone(&*dfs),
-                        PackedExportContextConfig::new(
-                            TimeStamp::new(req.read_ts),
-                            master_key,
-                            warehouse_root.clone(),
-                        )
-                        .with_publish_progress_observer({
-                            let progress = progress.clone();
-                            let progress_cx = progress_cx.clone();
-                            move |_state, event| {
-                                update_export_progress_from_event(
-                                    &progress_cx,
-                                    task_id,
-                                    &progress,
-                                    event,
-                                );
-                            }
-                        }),
-                    )?;
+                    let mut export_config =
+                        req.packed_export_context_config(master_key, warehouse_root.clone())?;
+                    export_config.publish_progress_observer = Box::new({
+                        let progress = progress.clone();
+                        let progress_cx = progress_cx.clone();
+                        move |_state, event| {
+                            update_export_progress_from_event(
+                                &progress_cx,
+                                task_id,
+                                &progress,
+                                event,
+                            );
+                        }
+                    });
+                    let mut export_ctx =
+                        PackedExportContext::new(&packed, Arc::clone(&*dfs), export_config)?;
                     let mut exported_tables = Vec::with_capacity(tables.len());
                     for table in tables {
                         start_export_progress_table(&progress_cx, task_id, &progress, &table);
@@ -2528,7 +2523,7 @@ pub mod v1x {
         filter: Option<String>,
     }
 
-    #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+    #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
     pub struct CreateExportParquetRequest {
         #[serde(with = "serde_with::rust::display_fromstr")]
         id: u64,
@@ -2542,6 +2537,12 @@ pub mod v1x {
         case_sensitive: bool,
         #[serde(default)]
         table_filter: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        memory_budget_bytes: Option<ReadableSize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        read_task_spawn_threshold: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_arrow_batch_size_bytes: Option<ReadableSize>,
     }
 
     #[derive(Deserialize)]
@@ -2566,8 +2567,52 @@ pub mod v1x {
                 warehouse_root: body.warehouse_root,
                 case_sensitive: body.case_sensitive,
                 table_filter: body.filter,
+                memory_budget_bytes: body.memory_budget_bytes,
+                read_task_spawn_threshold: body.read_task_spawn_threshold,
+                max_arrow_batch_size_bytes: body.max_arrow_batch_size_bytes,
             }
         }
+    }
+
+    impl CreateExportParquetRequest {
+        fn packed_export_context_config(
+            &self,
+            master_key: cloud_encryption::MasterKey,
+            warehouse_root: impl Into<String>,
+        ) -> Result<PackedExportContextConfig> {
+            let mut config = PackedExportContextConfig {
+                read_ts: TimeStamp::new(self.read_ts),
+                master_key,
+                warehouse_root_object_key: warehouse_root.into(),
+                ..Default::default()
+            };
+            if let Some(memory_budget_bytes) = self.memory_budget_bytes {
+                config.memory_budget_bytes =
+                    readable_size_to_usize("memory_budget_bytes", memory_budget_bytes)?;
+            }
+            if let Some(read_task_spawn_threshold) = self.read_task_spawn_threshold {
+                config.read_task_spawn_threshold = read_task_spawn_threshold;
+            }
+            if let Some(max_arrow_batch_size_bytes) = self.max_arrow_batch_size_bytes {
+                config.max_arrow_batch_size_bytes = readable_size_to_usize(
+                    "max_arrow_batch_size_bytes",
+                    max_arrow_batch_size_bytes,
+                )?;
+            }
+            config
+                .validate()
+                .map_err(|err| Error::CheckError(err.to_string()))?;
+            Ok(config)
+        }
+    }
+
+    fn readable_size_to_usize(name: &str, size: ReadableSize) -> Result<usize> {
+        usize::try_from(size.0).map_err(|_| {
+            Error::CheckError(format!(
+                "{name} {} exceeds the maximum supported size",
+                size.0
+            ))
+        })
     }
 
     #[derive(Deserialize)]
@@ -2578,6 +2623,12 @@ pub mod v1x {
         warehouse_root: Option<String>,
         #[serde(default, with = "serde_with::rust::display_fromstr")]
         case_sensitive: bool,
+        #[serde(default)]
+        memory_budget_bytes: Option<ReadableSize>,
+        #[serde(default)]
+        read_task_spawn_threshold: Option<f64>,
+        #[serde(default)]
+        max_arrow_batch_size_bytes: Option<ReadableSize>,
     }
 
     #[derive(Serialize, Debug, Deserialize)]
@@ -3222,11 +3273,12 @@ pub mod v1x {
         let mut export_ctx = PackedExportContext::new(
             meta,
             Arc::clone(&*dfs),
-            PackedExportContextConfig::new(
-                TimeStamp::new(meta.backup_ts),
+            PackedExportContextConfig {
+                read_ts: TimeStamp::new(meta.backup_ts),
                 master_key,
-                "_packed_to_iceberg_schema_read",
-            ),
+                warehouse_root_object_key: "_packed_to_iceberg_schema_read".to_owned(),
+                ..Default::default()
+            },
         )?;
         let dbs = export_ctx.load_schema().await?;
         let mut tables = Vec::new();
@@ -3531,6 +3583,10 @@ pub mod v1x {
         let body: CreateExportParquetRequestBody = ctx.json_body().await?;
         let req = query.into_task_request(body);
         check_exotic_backup_path(&req.exotic.exotic_backup)?;
+        req.packed_export_context_config(
+            cloud_encryption::MasterKey::new(&[]),
+            req.warehouse_root.clone().unwrap_or_default(),
+        )?;
         if req.table_filter.is_empty() {
             return Err(Error::CheckError(
                 "export-parquet requires at least one table filter rule".to_string(),

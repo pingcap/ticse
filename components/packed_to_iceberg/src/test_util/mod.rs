@@ -166,11 +166,12 @@ pub(crate) fn test_io_context(dfs: Arc<dyn Dfs>) -> PackedExportContext {
     PackedExportContext::new(
         &packed,
         dfs,
-        PackedExportContextConfig::new(
-            TimeStamp::new(packed.backup_ts),
-            MasterKey::new(&[7u8; 32]),
-            "warehouse",
-        ),
+        PackedExportContextConfig {
+            read_ts: TimeStamp::new(packed.backup_ts),
+            master_key: MasterKey::new(&[7u8; 32]),
+            warehouse_root_object_key: "warehouse".to_owned(),
+            ..Default::default()
+        },
     )
     .unwrap()
 }
@@ -299,7 +300,12 @@ impl SnapshotOrdersFixture {
             ctx: PackedExportContext::from_snap_accesses(
                 KEYSPACE_ID,
                 object_dfs.clone(),
-                PackedExportContextConfig::new(read_ts, MasterKey::new(&[7u8; 32]), "warehouse"),
+                PackedExportContextConfig {
+                    read_ts,
+                    master_key: MasterKey::new(&[7u8; 32]),
+                    warehouse_root_object_key: "warehouse".to_owned(),
+                    ..Default::default()
+                },
                 vec![(meta, snap)],
             )
             .unwrap(),

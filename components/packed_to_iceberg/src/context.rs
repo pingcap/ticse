@@ -69,8 +69,13 @@ pub struct PackedExportContextConfig {
     /// Object-store key used by [`PackedExportContext::publish_table`] as the
     /// warehouse root.
     pub warehouse_root_object_key: String,
-    /// Memory controls for data-file scans.
-    pub memory_config: PackedExportMemoryConfig,
+    /// Bytes counted as the packed export memory budget.
+    pub memory_budget_bytes: usize,
+    /// Stop spawning new read tasks once budget usage is above this ratio.
+    pub read_task_spawn_threshold: f64,
+    /// Maximum approximate in-memory Arrow batch bytes before starting another
+    /// Parquet data file for the same shard scan.
+    pub max_arrow_batch_size_bytes: usize,
     /// Observer called as the table publish flow makes progress.
     ///
     /// This hook is observational: it runs from the packed publish pipeline's
@@ -79,58 +84,59 @@ pub struct PackedExportContextConfig {
     pub publish_progress_observer: Box<PackedExportProgressObserver>,
 }
 
-impl PackedExportContextConfig {
-    /// Create a packed export configuration.
-    pub fn new(
-        read_ts: TimeStamp,
-        master_key: MasterKey,
-        warehouse_root_object_key: impl Into<String>,
-    ) -> Self {
+impl Default for PackedExportContextConfig {
+    fn default() -> Self {
         Self {
-            read_ts,
-            master_key,
-            warehouse_root_object_key: warehouse_root_object_key.into(),
-            memory_config: PackedExportMemoryConfig::default(),
+            read_ts: TimeStamp::zero(),
+            master_key: MasterKey::new(&[]),
+            warehouse_root_object_key: String::new(),
+            memory_budget_bytes: default_memory_budget_bytes(),
+            read_task_spawn_threshold: 0.35,
+            max_arrow_batch_size_bytes: default_max_arrow_batch_size_bytes(),
             publish_progress_observer: nop_publish_progress_observer(),
         }
     }
-
-    /// Use a custom memory configuration for data-file scans.
-    pub fn with_memory_config(mut self, memory_config: PackedExportMemoryConfig) -> Self {
-        self.memory_config = memory_config;
-        self
-    }
-
-    /// Call `observer` as the table publish flow makes progress.
-    ///
-    /// This hook is observational: it runs from the packed publish pipeline's
-    /// main async loop in event order and does not change the published Iceberg
-    /// metadata. Callbacks should avoid slow work.
-    pub fn with_publish_progress_observer(
-        mut self,
-        observer: impl FnMut(&PackedExportProgressState, &PackedExportProgressEvent) + Send + 'static,
-    ) -> Self {
-        self.publish_progress_observer = Box::new(observer);
-        self
-    }
 }
 
-/// Memory controls for packed export data-file scans.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct PackedExportMemoryConfig {
-    /// Bytes counted as the packed export memory budget.
-    pub memory_budget_bytes: usize,
-    /// Stop spawning new read tasks once budget usage is above this ratio.
-    pub read_task_spawn_threshold: f64,
-}
-
-impl Default for PackedExportMemoryConfig {
-    fn default() -> Self {
-        Self {
-            memory_budget_bytes: default_memory_budget_bytes(),
-            read_task_spawn_threshold: 0.35,
+impl PackedExportContextConfig {
+    /// Validate memory and batching controls before constructing an export
+    /// context.
+    pub fn validate(&self) -> Result<()> {
+        if self.memory_budget_bytes == 0 {
+            return Err(invalid_config(
+                "memory_budget_bytes",
+                "must be greater than zero",
+            ));
         }
+        if !(0.0..=1.0).contains(&self.read_task_spawn_threshold) {
+            return Err(invalid_config(
+                "read_task_spawn_threshold",
+                format!(
+                    "must be in [0.0, 1.0], got {}",
+                    self.read_task_spawn_threshold
+                ),
+            ));
+        }
+        if self.max_arrow_batch_size_bytes == 0 {
+            return Err(invalid_config(
+                "max_arrow_batch_size_bytes",
+                "must be greater than zero",
+            ));
+        }
+        Ok(())
     }
+}
+
+fn invalid_config(name: &'static str, reason: impl Into<String>) -> crate::Error {
+    ErrorKind::InvalidPackedExportConfig {
+        name,
+        reason: reason.into(),
+    }
+    .into()
+}
+
+const fn default_max_arrow_batch_size_bytes() -> usize {
+    128 * 1024 * 1024
 }
 
 fn default_memory_budget_bytes() -> usize {
@@ -475,6 +481,7 @@ impl PackedExportContext {
         dfs: Arc<dyn Dfs>,
         config: PackedExportContextConfig,
     ) -> Result<Self> {
+        config.validate()?;
         let file_keys = packed
             .content_file_refs
             .iter()
@@ -540,6 +547,7 @@ impl PackedExportContext {
         config: PackedExportContextConfig,
         entries: Vec<(ShardMeta, SnapAccess)>,
     ) -> Result<Self> {
+        config.validate()?;
         let mut shard_metas = Vec::with_capacity(entries.len());
         let mut snaps = Vec::with_capacity(entries.len());
         for (meta, snap) in entries {
@@ -613,12 +621,7 @@ impl PackedExportContext {
             .filter_map(|meta| {
                 let start = meta.range.outer_start.chunk().max(range.start());
                 let end = meta.range.outer_end.chunk().min(range.end());
-                (start < end).then(|| {
-                    (
-                        meta.clone(),
-                        Range::from_bounds(start.to_vec(), end.to_vec()),
-                    )
-                })
+                (start < end).then(|| (meta.clone(), RangeRef::new(start, end).to_owned()))
             })
             .collect()
     }
@@ -715,6 +718,41 @@ mod tests {
     use crate::{snapshot_reader::PackedSnapshotReader, test_util::*, utils::Range};
 
     #[test]
+    fn packed_export_context_config_rejects_invalid_memory_limits() {
+        PackedExportContextConfig::default().validate().unwrap();
+
+        let mut zero_memory_budget = PackedExportContextConfig::default();
+        zero_memory_budget.memory_budget_bytes = 0;
+        assert!(matches!(
+            zero_memory_budget.validate().unwrap_err().kind(),
+            ErrorKind::InvalidPackedExportConfig {
+                name: "memory_budget_bytes",
+                ..
+            }
+        ));
+
+        let mut invalid_spawn_threshold = PackedExportContextConfig::default();
+        invalid_spawn_threshold.read_task_spawn_threshold = 1.1;
+        assert!(matches!(
+            invalid_spawn_threshold.validate().unwrap_err().kind(),
+            ErrorKind::InvalidPackedExportConfig {
+                name: "read_task_spawn_threshold",
+                ..
+            }
+        ));
+
+        let mut zero_arrow_batch = PackedExportContextConfig::default();
+        zero_arrow_batch.max_arrow_batch_size_bytes = 0;
+        assert!(matches!(
+            zero_arrow_batch.validate().unwrap_err().kind(),
+            ErrorKind::InvalidPackedExportConfig {
+                name: "max_arrow_batch_size_bytes",
+                ..
+            }
+        ));
+    }
+
+    #[test]
     fn packed_export_context_uses_packed_backup_snapshot_reader() {
         let keyspace_start = ApiV2::get_keyspace_prefix_by_id(KEYSPACE_ID);
         let mut mid = keyspace_start.clone();
@@ -734,11 +772,12 @@ mod tests {
         let ctx = PackedExportContext::new(
             &packed,
             dfs,
-            PackedExportContextConfig::new(
-                TimeStamp::new(99),
-                MasterKey::new(&[7u8; 32]),
-                "warehouse",
-            ),
+            PackedExportContextConfig {
+                read_ts: TimeStamp::new(99),
+                master_key: MasterKey::new(&[7u8; 32]),
+                warehouse_root_object_key: "warehouse".to_owned(),
+                ..Default::default()
+            },
         )
         .unwrap();
 
@@ -768,11 +807,12 @@ mod tests {
         let ctx = PackedExportContext::new(
             &packed,
             inner.clone(),
-            PackedExportContextConfig::new(
-                TimeStamp::new(packed.backup_ts),
-                MasterKey::new(&[7u8; 32]),
-                "warehouse",
-            ),
+            PackedExportContextConfig {
+                read_ts: TimeStamp::new(packed.backup_ts),
+                master_key: MasterKey::new(&[7u8; 32]),
+                warehouse_root_object_key: "warehouse".to_owned(),
+                ..Default::default()
+            },
         )
         .unwrap();
         let data = inner
@@ -798,11 +838,12 @@ mod tests {
         let ctx = PackedExportContext::new(
             &PackedBackup::new(),
             inner.clone(),
-            PackedExportContextConfig::new(
-                TimeStamp::new(0),
-                MasterKey::new(&[7u8; 32]),
-                "warehouse",
-            ),
+            PackedExportContextConfig {
+                read_ts: TimeStamp::new(0),
+                master_key: MasterKey::new(&[7u8; 32]),
+                warehouse_root_object_key: "warehouse".to_owned(),
+                ..Default::default()
+            },
         )
         .unwrap();
         let err = inner
@@ -982,5 +1023,23 @@ mod tests {
             published.metadata_file.location,
             format!("s3://mock-bucket/{}", published.metadata_file.object_key)
         );
+    }
+
+    #[test]
+    fn publish_splits_data_files_when_arrow_batch_exceeds_buffer_size() {
+        let rows = (0..=crate::iceberg_files::data::DATA_FILE_DECODE_BATCH_ROWS)
+            .map(|idx| ((idx + 1) as i64, b"x".as_ref()))
+            .collect::<Vec<_>>();
+        let mut fixture = SnapshotOrdersFixture::with_order_rows(&rows, false);
+        fixture.ctx.config.max_arrow_batch_size_bytes = 1;
+
+        let facts = fixture.publish_orders_under("warehouse");
+        let published = StoredPublishedIcebergTable::load(fixture.object_dfs.as_ref(), facts);
+
+        published.assert_manifest_counts(1, 2);
+        published.assert_manifest_record_counts(&[
+            crate::iceberg_files::data::DATA_FILE_DECODE_BATCH_ROWS as u64,
+            1,
+        ]);
     }
 }
