@@ -5,7 +5,7 @@ use derive_more::{Add, AddAssign};
 
 /// Executor type for RUV2 billing, distinguishing actual batch executor
 /// variants.
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum BatchExecType {
     #[default]
     Unknown,
@@ -25,7 +25,7 @@ pub enum BatchExecType {
 
 /// Execution summaries to support `EXPLAIN ANALYZE` statements. We don't use
 /// `ExecutorExecutionSummary` directly since it is less efficient.
-#[derive(Debug, Default, Copy, Clone, Add, AddAssign, PartialEq)]
+#[derive(Debug, Default, Copy, Clone, Add, AddAssign, PartialEq, Eq)]
 pub struct ExecSummary {
     /// Total time cost in this executor.
     pub time_processed_ns: usize,
@@ -128,6 +128,7 @@ impl ExecSummaryCollector for ExecSummaryCollectorDisabled {
 
 /// Execution statistics to be flowed between parent and child executors at once
 /// during `collect_exec_stats()` invocation.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExecuteStats {
     /// The execution summary of each executor. If execution summary is not
     /// needed, it will be zero sized.

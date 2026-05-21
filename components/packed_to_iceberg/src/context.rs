@@ -938,11 +938,22 @@ mod tests {
     fn publish_iceberg_table_from_packed_export_context() {
         let mut fixture = SnapshotOrdersFixture::new(false);
         let observed_timings = Arc::new(Mutex::new(Vec::new()));
+        let observed_executor_rows = Arc::new(Mutex::new(Vec::new()));
         fixture.ctx.replace_publish_progress_observer_for_test({
             let observed_timings = observed_timings.clone();
+            let observed_executor_rows = observed_executor_rows.clone();
             move |_state, event| {
                 if let Some(timing) = event.data_file_timing() {
                     observed_timings.lock().unwrap().push(timing.clone());
+                }
+                if let PackedExportProgressEvent::DataFilePipeline(
+                    DataFilePipelineEvent::ScannedBatch(event),
+                ) = event
+                {
+                    observed_executor_rows
+                        .lock()
+                        .unwrap()
+                        .push(event.executor_stats.summary_per_executor[0].num_produced_rows);
                 }
             }
         });
@@ -950,6 +961,7 @@ mod tests {
         let published = fixture.publish_orders_under("warehouse");
         fixture.ctx.reset_publish_progress_observer_for_test();
         let observed_timings = observed_timings.lock().unwrap().clone();
+        let observed_executor_rows = observed_executor_rows.lock().unwrap().clone();
 
         assert_exported_parquet_matches_rows(
             fixture.object_dfs.as_ref(),
@@ -959,6 +971,7 @@ mod tests {
         );
         assert_eq!(observed_timings.len(), 1);
         assert_eq!(observed_timings[0].row_count, 1);
+        assert_eq!(observed_executor_rows, vec![1]);
         assert!(
             published
                 .metadata_file

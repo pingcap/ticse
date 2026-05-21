@@ -19,7 +19,10 @@ use iceberg::spec::{
 use kvengine::{ShardMeta, SnapAccess, dfs::FileType, table::columnar::HANDLE_COL_ID};
 use kvproto::coprocessor::KeyRange;
 use rfstore::store::RegionSnapshot;
-use tidb_query_common::storage::Storage;
+use tidb_query_common::{
+    execute_stats::{BatchExecType, ExecuteStats},
+    storage::Storage,
+};
 use tidb_query_datatype::{
     codec::{batch::LazyBatchColumnVec, table::decode_record_key_handle_range},
     expr::EvalConfig,
@@ -285,6 +288,8 @@ pub struct DataFileScannedBatchEvent {
     pub row_count: u64,
     /// Time spent scanning visible KV pairs and decoding them into columns.
     pub scan_decode_elapsed: Duration,
+    /// Executor statistics collected from the table-scan decode pipeline.
+    pub executor_stats: ExecuteStats,
 }
 
 /// Event emitted by the streamed packed-snapshot data-file pipeline.
@@ -315,7 +320,12 @@ pub(super) struct ScannedDataBatch {
     batch: PackedArrowBatch,
     row_count: u64,
     scan_decode_elapsed: Duration,
+    executor_stats: ExecuteStats,
     _memory: DataFileMemoryReservation,
+}
+
+struct DecodedScanResult {
+    executor_stats: ExecuteStats,
 }
 
 pub(super) struct DataFilePartResult {
@@ -343,7 +353,7 @@ pub(crate) async fn scan_table_arrow_batch(
         let Some(snapshot_range) = io.open_shard_snapshot_range(meta, &range).await? else {
             continue;
         };
-        ShardScanStream::visit_snapshot_range_decoded_batches(
+        let _ = ShardScanStream::visit_snapshot_range_decoded_batches(
             &table_schema,
             read_ts,
             snapshot_range.snap,
@@ -402,6 +412,7 @@ struct ShardScanStream {
 }
 
 impl ShardScanStream {
+    // TODO: inline this.
     fn new(
         schema: Arc<PackedExportTableSchema>,
         shard_idx: usize,
@@ -451,11 +462,11 @@ impl ShardScanStream {
         snapshot_range: Option<crate::snapshot_reader::PackedSnapshotRange>,
     ) -> Result<bool> {
         let scan_started = Instant::now();
-        if let Some(snapshot_range) = snapshot_range {
+        let executor_stats = if let Some(snapshot_range) = snapshot_range {
             let crate::snapshot_reader::PackedSnapshotRange { snap, start, end } = snapshot_range;
             let schema = self.schema.clone();
             let mut visitor = ShardScanBatchVisitor { stream: &mut self };
-            Self::visit_snapshot_range_decoded_batches(
+            let result = Self::visit_snapshot_range_decoded_batches(
                 &schema,
                 read_ts,
                 snap,
@@ -463,9 +474,12 @@ impl ShardScanStream {
                 &mut visitor,
             )
             .await?;
-        }
+            result.executor_stats
+        } else {
+            ExecuteStats::new(0)
+        };
         drop(self.snap_memory.take());
-        self.finish(scan_started.elapsed()).await
+        self.finish(scan_started.elapsed(), executor_stats).await
     }
 
     async fn visit_snapshot_range_decoded_batches(
@@ -474,7 +488,7 @@ impl ShardScanStream {
         snap: SnapAccess,
         range: RangeRef<'_>,
         visitor: &mut impl DecodedColumnBatchVisitor,
-    ) -> Result<usize> {
+    ) -> Result<DecodedScanResult> {
         tikv_util::init_task_local(async {
             let storage = new_snapshot_tikv_storage(read_ts, snap.clone());
             let range = key_range_from(range);
@@ -493,7 +507,7 @@ impl ShardScanStream {
         columnar_snap: SnapAccess,
         expected_rows: Option<usize>,
         visitor: &mut impl DecodedColumnBatchVisitor,
-    ) -> Result<usize> {
+    ) -> Result<DecodedScanResult> {
         let table_scan_request = Self::build_table_scan(schema);
         let eval_config = Arc::new(EvalConfig::default());
         let columnar_scanner = Self::build_packed_export_columnar_scanner(
@@ -513,7 +527,8 @@ impl ShardScanStream {
                 format_args!("failed to build table scan decoder: {e}").to_string(),
             )
         })?;
-        let mut executor = BatchEnsureDecodedExecutor::new(eval_config, table_scan_executor);
+        let mut executor =
+            BatchEnsureDecodedExecutor::new(eval_config, table_scan_executor).collect_summary(0);
 
         let mut appended_rows = 0;
         loop {
@@ -541,7 +556,7 @@ impl ShardScanStream {
                     ))
                     .await?
             {
-                return Ok(appended_rows);
+                return Ok(Self::collect_decoded_scan_result(&mut executor));
             }
             match is_drained {
                 Ok(status) if status.stop() => {
@@ -556,7 +571,7 @@ impl ShardScanStream {
                             .into());
                         }
                     }
-                    return Ok(appended_rows);
+                    return Ok(Self::collect_decoded_scan_result(&mut executor));
                 }
                 Ok(_) => {}
                 Err(e) => {
@@ -567,6 +582,13 @@ impl ShardScanStream {
                 }
             }
         }
+    }
+
+    fn collect_decoded_scan_result(executor: &mut impl BatchExecutor) -> DecodedScanResult {
+        let mut executor_stats = ExecuteStats::new(1);
+        executor_stats.executor_types.push(BatchExecType::Unknown);
+        executor.collect_exec_stats(&mut executor_stats);
+        DecodedScanResult { executor_stats }
     }
 
     fn build_packed_export_columnar_scanner(
@@ -644,7 +666,11 @@ impl ShardScanStream {
         table_scan
     }
 
-    async fn finish(self, scan_decode_elapsed: Duration) -> Result<bool> {
+    async fn finish(
+        self,
+        scan_decode_elapsed: Duration,
+        executor_stats: ExecuteStats,
+    ) -> Result<bool> {
         let Self {
             schema,
             shard_idx,
@@ -670,6 +696,7 @@ impl ShardScanStream {
             batch,
             row_count,
             scan_decode_elapsed,
+            executor_stats,
             _memory: memory,
         };
         let sent = send_scan_batch(
@@ -872,6 +899,7 @@ impl DataFilePipelineWorkEvent {
                     shard_index: batch.shard_idx,
                     row_count: batch.scanned.row_count,
                     scan_decode_elapsed: batch.scanned.scan_decode_elapsed,
+                    executor_stats: batch.scanned.executor_stats.clone(),
                 })
             }
             Self::ScanTaskFinished { shard_index } => DataFilePipelineEvent::ScanTaskFinished {
