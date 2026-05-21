@@ -7,12 +7,8 @@ use kvproto::{metapb, pdpb::QueryKind};
 use pd_client::BucketMeta;
 use prometheus::*;
 use prometheus_static_metric::*;
-<<<<<<< HEAD
 use raftstore::store::{util::build_key_range, ReadStats};
-=======
-use raftstore::store::{ReadStats, util::build_key_range};
 use tikv_util::memory::MemoryQuota;
->>>>>>> 9a93e4ca6c ([cp from op tikv] coprocessor: port end_point_memory_quota from op tikv to avoid tikv oom (#5048))
 
 use crate::{
     server::metrics::{GcKeysCF, GcKeysDetail},

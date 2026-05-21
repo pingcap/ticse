@@ -536,24 +536,6 @@ impl ServerConfigManager {
 
 impl ConfigManager for ServerConfigManager {
     fn dispatch(&mut self, c: ConfigChange) -> std::result::Result<(), Box<dyn std::error::Error>> {
-<<<<<<< HEAD
-        {
-            let change = c.clone();
-            self.config.update(move |cfg| cfg.update(change))?;
-            if let Some(value) = c.get("grpc_memory_pool_quota") {
-                let mem_quota: ReadableSize = value.clone().into();
-                // the resize is done inplace indeed, but grpc-rs's api need self, so we just
-                // clone it here, but this no extra side effect here.
-                self.grpc_mem_quota
-                    .clone()
-                    .resize_memory(mem_quota.0 as usize);
-            }
-
-            // Dispatch coprocessor config.
-            if let Err(e) = self.copr_config_manager.dispatch(c.clone()) {
-                error!("server configuration manager fails to update coprocessor config"; "err"=> ?e);
-            }
-=======
         let change = c.clone();
         self.config.update(move |cfg| cfg.update(change))?;
         if let Some(value) = c.get("grpc_memory_pool_quota") {
@@ -563,7 +545,6 @@ impl ConfigManager for ServerConfigManager {
             self.grpc_mem_quota
                 .clone()
                 .resize_memory(mem_quota.0 as usize);
->>>>>>> 9a93e4ca6c ([cp from op tikv] coprocessor: port end_point_memory_quota from op tikv to avoid tikv oom (#5048))
         }
 
         // Dispatch coprocessor config. Propagate errors so a failed online

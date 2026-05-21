@@ -21,15 +21,11 @@ use ::tracker::{
 use api_version::{dispatch_api_version, KvFormat};
 use async_stream::try_stream;
 use concurrency_manager::ConcurrencyManager;
-<<<<<<< HEAD
 use engine_traits::PerfLevel;
-use futures::{channel::mpsc, prelude::*};
-=======
 use futures::{
     channel::{mpsc, oneshot},
     prelude::*,
 };
->>>>>>> 9a93e4ca6c ([cp from op tikv] coprocessor: port end_point_memory_quota from op tikv to avoid tikv oom (#5048))
 use futures_util::future::try_join_all;
 use kvengine::{
     context::{IaCtx, SnapCtx},
@@ -1143,12 +1139,8 @@ impl<E: Engine> Endpoint<E> {
             .new_tag_with_key_ranges(&req_ctx.context, key_ranges);
         let mut allocated_bytes = resource_tag.approximate_heap_size();
         // box the tracker so that moving it is cheap.
-<<<<<<< HEAD
         let tracker = Box::new(Tracker::new(req_ctx, self.slow_log_threshold));
-=======
-        let tracker = Box::new(Tracker::new(req_ctx, r.req_tag, self.slow_log_threshold));
         allocated_bytes += tracker.approximate_mem_size();
->>>>>>> 9a93e4ca6c ([cp from op tikv] coprocessor: port end_point_memory_quota from op tikv to avoid tikv oom (#5048))
 
         let remote_ctx = self.remote_ctx.clone();
         let (resource_enabled, resource_dry_run, resource_debug) = self
@@ -1175,36 +1167,12 @@ impl<E: Engine> Endpoint<E> {
         } else {
             (None, None, None)
         };
-<<<<<<< HEAD
-        let res = self
-            .read_pool
-            .spawn_handle(
-                Self::handle_unary_request_impl(
-                    self.semaphore.clone(),
-                    tracker,
-                    handler_builder,
-                    remote_ctx,
-                    resource_publisher,
-                    read_limiter,
-                    keyspace_read_limiter,
-                    resource_dry_run,
-                    resource_debug,
-                )
-                .in_resource_metering_tag(resource_tag),
-                priority,
-                task_id,
-            )
-            .map_err(|_| Error::MaxPendingTasksExceeded);
-        TrackedFuture::new(async move { res.await? })
-=======
-        let tracker_token = get_tls_tracker_token();
         let (tx, rx) = oneshot::channel();
         let future = Self::handle_unary_request_impl(
             self.semaphore.clone(),
             tracker,
-            r.handler_builder,
+            handler_builder,
             remote_ctx,
-            tracker_token,
             resource_publisher,
             read_limiter,
             keyspace_read_limiter,
@@ -1225,7 +1193,6 @@ impl<E: Engine> Endpoint<E> {
             res?;
             rx.map_err(|_| Error::MaxPendingTasksExceeded).await?
         })
->>>>>>> 9a93e4ca6c ([cp from op tikv] coprocessor: port end_point_memory_quota from op tikv to avoid tikv oom (#5048))
     }
 
     /// Parses and handles a unary request. Returns a future that will never
@@ -1519,28 +1486,11 @@ impl<E: Engine> Endpoint<E> {
             .new_tag_with_key_ranges(&req_ctx.context, key_ranges);
         let mut allocated_bytes = resource_tag.approximate_heap_size();
         let task_id = req_ctx.build_task_id();
-<<<<<<< HEAD
         let tracker = Box::new(Tracker::new(req_ctx, self.slow_log_threshold));
-
-        self.read_pool
-            .spawn(
-                Self::handle_stream_request_impl(self.semaphore.clone(), tracker, handler_builder)
-                    .in_resource_metering_tag(resource_tag)
-                    .then(futures::future::ok::<_, mpsc::SendError>)
-                    .forward(tx)
-                    .unwrap_or_else(|e| {
-                        warn!("coprocessor stream send error"; "error" => %e);
-                    }),
-                priority,
-                task_id,
-            )
-            .map_err(|_| Error::MaxPendingTasksExceeded)?;
-=======
-        let tracker = Box::new(Tracker::new(req_ctx, r.req_tag, self.slow_log_threshold));
         allocated_bytes += tracker.approximate_mem_size();
 
         let future =
-            Self::handle_stream_request_impl(self.semaphore.clone(), tracker, r.handler_builder)
+            Self::handle_stream_request_impl(self.semaphore.clone(), tracker, handler_builder)
                 .in_resource_metering_tag(resource_tag)
                 .then(futures::future::ok::<_, mpsc::SendError>)
                 .forward(tx)
@@ -1549,7 +1499,6 @@ impl<E: Engine> Endpoint<E> {
                 });
 
         self.read_pool_spawn_with_memory_quota_check(allocated_bytes, future, priority, task_id)?;
->>>>>>> 9a93e4ca6c ([cp from op tikv] coprocessor: port end_point_memory_quota from op tikv to avoid tikv oom (#5048))
         Ok(rx)
     }
 

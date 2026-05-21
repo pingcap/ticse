@@ -50,13 +50,8 @@ use metrics::ReqTag;
 use rand::prelude::*;
 pub use remote_dispatcher::RemoteRequest;
 use tidb_query_common::execute_stats::ExecSummary;
-<<<<<<< HEAD
 use tikv_alloc::{mem_trace, Id, MemoryTrace, MemoryTraceGuard};
-use tikv_util::{deadline::Deadline, time::Duration};
-=======
-use tikv_alloc::{Id, MemoryTrace, MemoryTraceGuard, mem_trace};
 use tikv_util::{deadline::Deadline, memory::HeapSize, time::Duration};
->>>>>>> 9a93e4ca6c ([cp from op tikv] coprocessor: port end_point_memory_quota from op tikv to avoid tikv oom (#5048))
 use txn_types::TsSet;
 
 pub use self::{
@@ -162,9 +157,6 @@ pub struct ReqContext {
     pub lazy_remote_pattern: Option<String>,
 }
 
-<<<<<<< HEAD
-impl ReqContext {
-=======
 impl HeapSize for ReqContext {
     fn approximate_heap_size(&self) -> usize {
         self.context.approximate_heap_size()
@@ -175,9 +167,7 @@ impl HeapSize for ReqContext {
     }
 }
 
-impl ReqContextInner {
-    #[inline]
->>>>>>> 9a93e4ca6c ([cp from op tikv] coprocessor: port end_point_memory_quota from op tikv to avoid tikv oom (#5048))
+impl ReqContext {
     pub fn new(
         tag: ReqTag,
         context: kvrpcpb::Context, // Must be immutable. It's also used by remote cop.
