@@ -155,25 +155,17 @@ where
                 sample_num,
                 key_range,
             } => {
-                let scan_budget = get_half_split_scan_budget();
                 let _timer = HALF_SPLIT_KEY_RANGE_HISTOGRAM.start_coarse_timer();
                 let split_key = shard
-                    .get_evenly_split_keys(sample_num, bucket_size)
-                    .and_then(|keys| {
-                        let in_range: Vec<_> = keys
-                            .into_iter()
-                            .filter(|k| {
-                                k.as_ref() > key_range.start_key.as_slice()
-                                    && k.as_ref() < key_range.end_key.as_slice()
-                            })
-                            .collect();
-                        let mid = in_range.len() / 2;
-                        in_range.into_iter().nth(mid).map(|k| Key::from_raw(&k))
-                    })
+                    .bucket_split(
+                        sample_num,
+                        bucket_size,
+                        &key_range.start_key,
+                        &key_range.end_key,
+                    )
                     .or_else(|| {
-                        shard
-                            .new_snap_access()
-                            .find_half_split_key_in_range(key_range, scan_budget)
+                        let scan_budget = get_half_split_scan_budget();
+                        shard.new_snap_access().scan_split(key_range, scan_budget)
                     });
                 self.notifier
                     .notify_half_split_key_scanned(HalfSplitKeyScanResult {

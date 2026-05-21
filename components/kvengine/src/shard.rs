@@ -935,6 +935,28 @@ impl Shard {
         Some(split_keys)
     }
 
+    pub fn bucket_split(
+        &self,
+        sample_num: usize,
+        bucket_size: u64,
+        start_key: &[u8],
+        end_key: &[u8],
+    ) -> Option<txn_types::Key> {
+        let in_range: Vec<_> = self
+            .get_evenly_split_keys(sample_num, bucket_size)?
+            .into_iter()
+            .filter(|k| {
+                (start_key.is_empty() || k.as_ref() > start_key)
+                    && (end_key.is_empty() || k.as_ref() < end_key)
+            })
+            .collect();
+        let mid = in_range.len() / 2;
+        in_range
+            .into_iter()
+            .nth(mid)
+            .map(|k| txn_types::Key::from_raw(&k))
+    }
+
     pub fn get_property(&self, key: &str) -> Option<Bytes> {
         self.properties.get(key)
     }

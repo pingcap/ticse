@@ -342,11 +342,7 @@ impl SnapAccess {
         Ok(vec![mem_tbl])
     }
 
-    pub fn find_half_split_key_in_range(
-        &self,
-        key_range: KeyRange,
-        scan_budget: usize,
-    ) -> Option<Key> {
+    pub fn scan_split(&self, key_range: KeyRange, scan_budget: usize) -> Option<Key> {
         let mut iter = self.new_iterator(WRITE_CF, false, false, None, false);
         iter.set_range(
             Bytes::copy_from_slice(&key_range.start_key),
@@ -4267,7 +4263,7 @@ mod tests {
     }
 
     #[test]
-    fn test_find_half_split_key_encoding_and_binary_bounds() {
+    fn test_scan_split_encoding_and_binary_bounds() {
         use kvproto::kvrpcpb::KeyRange;
         use tidb_query_datatype::codec::table::encode_row_key;
 
@@ -4308,7 +4304,7 @@ mod tests {
             kr.set_start_key(start.clone());
             kr.set_end_key(end.clone());
             let split_key = snap
-                .find_half_split_key_in_range(kr, raw_keys.len())
+                .scan_split(kr, raw_keys.len())
                 .expect("should find a split key");
             let decoded = split_key
                 .into_raw()

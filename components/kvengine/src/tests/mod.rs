@@ -1426,6 +1426,78 @@ fn test_get_evenly_split_keys(#[case] enable_inner_key_off: bool) {
 }
 
 #[test]
+fn test_bucket_split() {
+    ::test_util::init_log_for_test();
+    let (engine, _) = new_test_engine_opt(false, 4096, "");
+    let shard = engine.get_shard(1).unwrap();
+
+    let range = ShardRange::new(
+        &engine.key_builder.i_to_outer_key(30),
+        &engine.key_builder.i_to_outer_key(600),
+    );
+    let inner_key_off = shard.get_data().inner_key_off;
+    let shard = Shard::new(
+        shard.engine_id,
+        &shard.properties.to_pb(shard.id),
+        shard.ver,
+        range.clone(),
+        inner_key_off,
+        engine.opts.clone(),
+        &engine.master_key,
+        engine.encryption_key_manager.clone(),
+    );
+
+    // Tables at boundaries [100,150], [150,180], [180,300], [300,400] — candidates
+    // are the smallest key of each table: 100, 150, 180, 300.
+    let mut saved_vals: Vec<Rc<Vec<u8>>> = Vec::new();
+    let mut cf_builder = ShardCfBuilder::new(0);
+    for (start, end) in [(100, 150), (150, 180), (180, 300), (300, 400)] {
+        cf_builder.add_table(
+            new_table(
+                &engine,
+                start as u64,
+                start,
+                end,
+                start as u64 + 100,
+                false,
+                &mut saved_vals,
+            ),
+            1,
+        );
+    }
+    let mut builder = ShardDataBuilder::new(shard.get_data());
+    builder.set_range(range);
+    builder.set_cfs([cf_builder.build(), ShardCf::new(1), ShardCf::new(2)]);
+    shard.set_data_opt(builder.build(), false);
+
+    let k = |i: usize| engine.key_builder.i_to_outer_key(i);
+
+    // Empty end_key is unbounded: candidates above start_key=50 are
+    // {100,150,180,300}; midpoint at index 4/2=2 → key 180.
+    let result = shard.bucket_split(2, 1, &k(50), &[]);
+    assert!(
+        result.is_some(),
+        "open-ended range should yield a split key"
+    );
+
+    // Bounded range [50,200]: get_evenly_split_keys(2,1) yields the single midpoint
+    // key 180 from 4 candidates; 180 < 200 passes the filter → result is 180.
+    let result = shard.bucket_split(2, 1, &k(50), &k(200));
+    assert_eq!(
+        result.map(|k| k.into_encoded()),
+        Some(txn_types::Key::from_raw(&engine.key_builder.i_to_outer_key(180)).into_encoded()),
+    );
+
+    // Both bounds empty (fully unbounded): all candidates {100,150,180,300} pass.
+    let result = shard.bucket_split(2, 1, &[], &[]);
+    assert!(result.is_some(), "unbounded range should yield a split key");
+
+    // Start beyond all candidates → no candidate passes, returns None.
+    let result = shard.bucket_split(2, 1, &k(400), &[]);
+    assert!(result.is_none(), "no candidates above start_key=400");
+}
+
+#[test]
 fn test_refresh_stats() {
     ::test_util::init_log_for_test();
     let (engine, _) = new_test_engine_opt(true, DEF_BLOCK_SIZE, "");
