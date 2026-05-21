@@ -3,8 +3,9 @@
 //! Export packed TiDB backup rows as Iceberg tables.
 //!
 //! `schema::PackedExportTableSchema` normalizes TiDB table metadata once
-//! and owns the selected columns, TiPB scan columns, Iceberg schema, Arrow
-//! schema, and Arrow value codecs. Decoded scan batches remain data-only.
+//! and owns both the full TiPB scan columns used by coprocessor TableScan and
+//! the projected export columns used by Iceberg schema, Arrow schema, and Arrow
+//! value codecs. Decoded scan batches remain data-only.
 //! `iceberg_files::data` owns table-scan decoding, Arrow builders, and
 //! appending decoded vectors into Arrow record batches.
 //! TiDB-type-to-Iceberg-primitive mapping is centralized in
@@ -46,7 +47,7 @@ pub use iceberg_files::{
     },
 };
 pub use parquet_files::{IcebergDataFileFacts, IcebergParquetBytes};
-pub(crate) use schema::PackedExportTableSchema;
+pub(crate) use schema::Schemas;
 pub use utils::{ExportColumnFilter, ResolvedExportTable};
 
 #[cfg(test)]

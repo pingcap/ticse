@@ -977,6 +977,36 @@ mod tests {
     }
 
     #[test]
+    fn export_selected_columns_projects_metadata_and_parquet_rows() {
+        let mut fixture = SnapshotOrdersFixture::new(false);
+        let table = fixture
+            .resolve_orders()
+            .with_column_names(["name"])
+            .unwrap();
+        let warehouse_root = fixture.ctx.io().object_location("warehouse").unwrap();
+        let table_location = table.table_location_under(&warehouse_root).unwrap();
+
+        let exported =
+            block_on(fixture.ctx.export_table_at_location(&table, table_location)).unwrap();
+        let mut expected_table = table.table_info.clone();
+        let expected_columns = expected_table
+            .cols
+            .take()
+            .unwrap()
+            .into_iter()
+            .filter(|column| column.name.o.as_str() == "name")
+            .collect();
+        expected_table.cols = Some(expected_columns);
+
+        assert_exported_parquet_matches_rows(
+            fixture.object_dfs.as_ref(),
+            &exported.metadata_file.object_key,
+            &expected_table,
+            &[vec![Datum::Bytes(b"alice".to_vec())]],
+        );
+    }
+
+    #[test]
     fn export_splits_data_files_when_arrow_batch_exceeds_buffer_size() {
         let rows = (0..=crate::iceberg_files::data::DATA_FILE_DECODE_BATCH_ROWS)
             .map(|idx| ((idx + 1) as i64, b"x".as_ref()))

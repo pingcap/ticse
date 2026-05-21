@@ -928,7 +928,7 @@ fn playground_budget_cannot_complete(
 }
 
 fn table_supports_iceberg_batch(table: &TableInfo) -> bool {
-    PackedExportTableSchema::new(&ResolvedExportTable {
+    Schemas::new(&ResolvedExportTable {
         database_id: 0,
         database_name: String::new(),
         table_info: table.clone(),

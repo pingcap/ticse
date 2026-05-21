@@ -23,19 +23,30 @@ const UNSPECIFIED_INDEX_COLUMN_LENGTH: isize = -1;
 
 /// Immutable table-level schema authority for one packed-to-Iceberg export.
 ///
-/// The object is built once from a resolved TiDB table. It keeps all schema
-/// representations used by scan, Iceberg metadata, Arrow batch construction,
-/// and Parquet writing so data batches only carry values plus an `Arc` back to
-/// this schema.
+/// The object is built once from a resolved TiDB table and owns every schema
+/// representation needed by scan, projection, Iceberg metadata, Arrow batches,
+/// and Parquet writing.
 #[derive(Debug)]
-pub(crate) struct PackedExportTableSchema {
-    table_id: i64,
+pub(crate) struct Schemas {
     database_name: String,
-    table_name: String,
-    columns: Box<[PackedExportColumnSchema]>,
+    /// Original TiDB table metadata. Keep this intact as the source of table
+    /// identity and full scan shape.
+    table_info: TableInfo,
+    /// Full visible TiPB columns passed to coprocessor TableScan.
+    ///
+    /// Export column filtering must not trim this list; filtering is applied by
+    /// the coprocessor Projection executor.
+    scan_columns: Box<[PackedExportColumnSchema]>,
+    /// Projected columns exported to Iceberg/Arrow/Parquet.
+    export_columns: Box<[PackedExportColumnSchema]>,
+    /// Offsets from `export_columns` back into `scan_columns`, used to build
+    /// the projection expressions above the full TableScan output.
+    export_column_scan_offsets: Box<[usize]>,
     primary_column_ids: Vec<i64>,
     primary_prefix_column_ids: Vec<i64>,
+    /// Iceberg schema for the projected export columns, not the full scan set.
     iceberg_schema: IcebergSpecSchema,
+    /// Arrow schema for the projected export columns, not the full scan set.
     arrow_schema: ArrowSchemaRef,
     arrow_codecs: Box<[ArrowColumnCodec]>,
 }
@@ -46,8 +57,9 @@ struct PackedExportColumnSchema {
     tipb_column: tipb::ColumnInfo,
 }
 
-impl PackedExportTableSchema {
+impl Schemas {
     pub(crate) fn new(table: &ResolvedExportTable) -> Result<Self> {
+        let table_info = table.table_info.clone();
         let all_columns = table.table_info.cols.clone().ok_or_else(|| {
             ErrorKind::RawMessage(
                 format_args!("table {} has no column metadata", table.table_info.name.o)
@@ -59,27 +71,29 @@ impl PackedExportTableSchema {
         visible_columns.sort_by_key(|column| column.offset);
         let selected_columns = table
             .column_filter
-            .apply_to_visible_columns(&table.table_info, visible_columns)?;
-        let tipb_columns =
-            convert_column_infos_to_tipb(&selected_columns, table.table_info.pk_is_handle)
-                .map_err(|err| {
-                    ErrorKind::RawMessage(
-                        format_args!(
-                            "failed to convert table {} columns to tipb: {err}",
-                            table.table_info.name.o
-                        )
-                        .to_string(),
-                    )
-                })?;
-        let columns = selected_columns
-            .into_iter()
-            .zip(tipb_columns)
-            .map(|(column, tipb_column)| PackedExportColumnSchema {
-                name: column.name.o,
-                tipb_column,
+            .apply_to_visible_columns(&table.table_info, visible_columns.clone())?;
+        let export_column_scan_offsets = selected_columns
+            .iter()
+            .map(|selected| {
+                visible_columns
+                    .iter()
+                    .position(|column| column.id == selected.id)
+                    .expect("selected columns are derived from visible columns")
             })
             .collect::<Vec<_>>()
             .into_boxed_slice();
+        let scan_columns = packed_export_column_schemas(
+            &table_info.name.o,
+            visible_columns,
+            table_info.pk_is_handle,
+            "scan",
+        )?;
+        let export_columns = packed_export_column_schemas(
+            &table_info.name.o,
+            selected_columns,
+            table_info.pk_is_handle,
+            "export",
+        )?;
         let (primary_column_ids, primary_prefix_column_ids) = if table.table_info.is_common_handle {
             let primary_columns = table.table_info.primary_index_column_refs(&all_columns)?;
             (
@@ -96,7 +110,7 @@ impl PackedExportTableSchema {
             (Vec::new(), Vec::new())
         };
 
-        let iceberg_fields = columns
+        let iceberg_fields = export_columns
             .iter()
             .enumerate()
             .map(|(field_idx, column)| fresh_iceberg_field(field_idx, column))
@@ -115,10 +129,11 @@ impl PackedExportTableSchema {
             .into_boxed_slice();
 
         Ok(Self {
-            table_id: table.table_info.id,
             database_name: table.database_name.clone(),
-            table_name: table.table_info.name.o.clone(),
-            columns,
+            table_info,
+            scan_columns,
+            export_columns,
+            export_column_scan_offsets,
             primary_column_ids,
             primary_prefix_column_ids,
             iceberg_schema,
@@ -128,7 +143,7 @@ impl PackedExportTableSchema {
     }
 
     pub(crate) fn table_id(&self) -> i64 {
-        self.table_id
+        self.table_info.id
     }
 
     pub(crate) fn database_name(&self) -> &str {
@@ -136,7 +151,7 @@ impl PackedExportTableSchema {
     }
 
     pub(crate) fn table_name(&self) -> &str {
-        &self.table_name
+        &self.table_info.name.o
     }
 
     pub(crate) fn arrow_schema(&self) -> ArrowSchemaRef {
@@ -148,15 +163,19 @@ impl PackedExportTableSchema {
     }
 
     pub(crate) fn column_name(&self, index: usize) -> &str {
-        &self.columns[index].name
+        &self.export_columns[index].name
     }
 
-    pub(crate) fn tipb_columns(&self) -> impl Iterator<Item = &tipb::ColumnInfo> {
-        self.columns.iter().map(|column| &column.tipb_column)
+    pub(crate) fn tipb_scan_columns(&self) -> impl Iterator<Item = &tipb::ColumnInfo> {
+        self.scan_columns.iter().map(|column| &column.tipb_column)
     }
 
     pub(crate) fn tipb_column(&self, index: usize) -> &tipb::ColumnInfo {
-        &self.columns[index].tipb_column
+        &self.export_columns[index].tipb_column
+    }
+
+    pub(crate) fn export_column_scan_offsets(&self) -> &[usize] {
+        &self.export_column_scan_offsets
     }
 
     pub(crate) fn primary_column_ids(&self) -> &[i64] {
@@ -180,7 +199,7 @@ impl PackedExportTableSchema {
         }
 
         Ok(TableCreation::builder()
-            .name(self.table_name.clone())
+            .name(self.table_info.name.o.clone())
             .location(table_location)
             .schema(self.iceberg_schema.clone())
             .build())
@@ -194,7 +213,8 @@ impl PackedExportTableSchema {
         let builder = IcebergSpecTableMetadataBuilder::from_table_creation(table_creation)
             .with_context(format_args!(
                 "failed to start iceberg table metadata builder for {}.{}",
-                self.database_name, self.table_name
+                self.database_name,
+                self.table_name()
             ))?;
 
         builder
@@ -202,9 +222,33 @@ impl PackedExportTableSchema {
             .map(|result| result.metadata)
             .with_context(format_args!(
                 "failed to build iceberg table metadata for {}.{}",
-                self.database_name, self.table_name
+                self.database_name,
+                self.table_name()
             ))
     }
+}
+
+fn packed_export_column_schemas(
+    table_name: &str,
+    columns: Vec<ColumnInfo>,
+    pk_is_handle: bool,
+    purpose: &str,
+) -> Result<Box<[PackedExportColumnSchema]>> {
+    let tipb_columns = convert_column_infos_to_tipb(&columns, pk_is_handle).map_err(|err| {
+        ErrorKind::RawMessage(
+            format_args!("failed to convert table {table_name} {purpose} columns to tipb: {err}")
+                .to_string(),
+        )
+    })?;
+    Ok(columns
+        .into_iter()
+        .zip(tipb_columns)
+        .map(|(column, tipb_column)| PackedExportColumnSchema {
+            name: column.name.o,
+            tipb_column,
+        })
+        .collect::<Vec<_>>()
+        .into_boxed_slice())
 }
 
 fn fresh_iceberg_field(

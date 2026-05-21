@@ -8,7 +8,7 @@ use kvengine::ShardMeta;
 use schema::schema::{ColumnInfo, TableInfo};
 use tidb_query_datatype::codec::table::{encode_row_key, encode_row_key_prefix};
 
-use crate::{ErrorKind, PackedExportTableSchema, Result, iceberg_files::metadata::ObjectLocation};
+use crate::{ErrorKind, Result, Schemas, iceberg_files::metadata::ObjectLocation};
 
 /// A resolved export target with the concrete TiDB table metadata.
 #[derive(Clone, Debug)]
@@ -19,7 +19,7 @@ pub struct ResolvedExportTable {
     pub column_filter: ExportColumnFilter,
 }
 
-/// Column projection applied when decoding and publishing a resolved table.
+/// Column projection applied by the packed export coprocessor pipeline.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExportColumnFilter {
     included_column_names: Option<Vec<String>>,
@@ -111,7 +111,7 @@ impl ResolvedExportTable {
     /// Return a copy of this table with a validated column projection.
     pub fn with_column_filter(mut self, column_filter: ExportColumnFilter) -> Result<Self> {
         self.column_filter = column_filter;
-        PackedExportTableSchema::new(&self)?;
+        Schemas::new(&self)?;
         Ok(self)
     }
 

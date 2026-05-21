@@ -28,17 +28,19 @@ use tidb_query_datatype::{
     expr::EvalConfig,
 };
 use tidb_query_executors::{
-    BatchEnsureDecodedExecutor, BatchTableScanExecutor, ColumnarScanner, build_columnar_scanner,
+    BatchEnsureDecodedExecutor, BatchProjectionExecutor, BatchTableScanExecutor, ColumnarScanner,
+    build_columnar_scanner,
     interface::{BatchExecuteResult, BatchExecutor},
 };
 use tikv::{coprocessor::dag::TikvStorage, storage::txn::CloudStore};
+use tikv_util::codec::number::NumberEncoder;
 use tokio::sync::mpsc;
 use txn_types::{TimeStamp, TsSet};
 
 use super::metadata::{IcebergTableLocation, MetadataStage, ObjectLocation, TableExportContext};
 use crate::{
-    ErrorKind, IcebergDataFileFacts, PackedExportTableSchema, PackedExportTableStatistics,
-    PublishedIcebergTableFacts, ResolvedExportTable, Result, ResultContext,
+    ErrorKind, IcebergDataFileFacts, PackedExportTableStatistics, PublishedIcebergTableFacts,
+    ResolvedExportTable, Result, ResultContext, Schemas,
     context::{
         PackedExportContextConfig, PackedExportDataWrittenEvent, PackedExportIo,
         PackedExportMetadataWrittenEvent, PackedExportProgressObserver,
@@ -142,12 +144,12 @@ fn build_iceberg_data_file_descriptor(
 /// One Arrow record batch plus the immutable table schema it belongs to.
 #[derive(Clone, Debug)]
 pub(crate) struct PackedArrowBatch {
-    schema: Arc<PackedExportTableSchema>,
+    schema: Arc<Schemas>,
     record_batch: RecordBatch,
 }
 
 impl PackedArrowBatch {
-    pub(crate) fn schema(&self) -> &Arc<PackedExportTableSchema> {
+    pub(crate) fn schema(&self) -> &Arc<Schemas> {
         &self.schema
     }
 
@@ -161,7 +163,7 @@ impl PackedArrowBatch {
 }
 
 pub(crate) struct ArrowRecordBatchBuilder {
-    schema: Arc<PackedExportTableSchema>,
+    schema: Arc<Schemas>,
     builders: Vec<ArrowColumnBuilder>,
     row_count: usize,
 }
@@ -399,7 +401,7 @@ pub(crate) async fn scan_table_arrow_batch(
     table: ResolvedExportTable,
     shard_ranges: Vec<(ShardMeta, Range)>,
 ) -> Result<PackedArrowBatch> {
-    let table_schema = Arc::new(PackedExportTableSchema::new(&table)?);
+    let table_schema = Arc::new(Schemas::new(&table)?);
     let mut builder = ShardScanStream::new_record_batch_builder(
         table_schema.clone(),
         DATA_FILE_DECODE_BATCH_ROWS,
@@ -457,15 +459,15 @@ pub(super) struct ScannedShardBatch {
 }
 
 struct PackedExportScanDecoder {
-    schema: Arc<PackedExportTableSchema>,
+    schema: Arc<Schemas>,
 }
 
 impl PackedExportScanDecoder {
-    fn new(schema: Arc<PackedExportTableSchema>) -> Self {
+    fn new(schema: Arc<Schemas>) -> Self {
         Self { schema }
     }
 
-    fn schema(&self) -> &Arc<PackedExportTableSchema> {
+    fn schema(&self) -> &Arc<Schemas> {
         &self.schema
     }
 
@@ -514,8 +516,19 @@ impl PackedExportScanDecoder {
                 format_args!("failed to build table scan decoder: {e}").to_string(),
             )
         })?;
+        let projection_executor = BatchProjectionExecutor::new(
+            eval_config.clone(),
+            table_scan_executor,
+            self.build_export_projection_exprs(),
+        )
+        .map_err(|e| {
+            ErrorKind::RawMessage(
+                format_args!("failed to build packed export coprocessor projection: {e}")
+                    .to_string(),
+            )
+        })?;
         let mut executor =
-            BatchEnsureDecodedExecutor::new(eval_config, table_scan_executor).collect_summary(0);
+            BatchEnsureDecodedExecutor::new(eval_config, projection_executor).collect_summary(0);
 
         let mut appended_rows = 0;
         let mut pending_executor_stats = new_decoded_execute_stats();
@@ -662,7 +675,7 @@ impl PackedExportScanDecoder {
         table_scan.set_table_id(self.schema.table_id());
         table_scan.set_columns(
             self.schema
-                .tipb_columns()
+                .tipb_scan_columns()
                 .cloned()
                 .collect::<Vec<_>>()
                 .into(),
@@ -670,6 +683,21 @@ impl PackedExportScanDecoder {
         table_scan.set_primary_column_ids(self.schema.primary_column_ids().to_vec());
         table_scan.set_primary_prefix_column_ids(self.schema.primary_prefix_column_ids().to_vec());
         table_scan
+    }
+
+    fn build_export_projection_exprs(&self) -> Vec<tipb::Expr> {
+        self.schema
+            .export_column_scan_offsets()
+            .iter()
+            .map(|offset| {
+                let mut expr = tipb::Expr::default();
+                expr.set_tp(tipb::ExprType::ColumnRef);
+                expr.mut_val()
+                    .encode_i64(*offset as i64)
+                    .expect("encoding column reference offset into Vec cannot fail");
+                expr
+            })
+            .collect()
     }
 }
 
@@ -696,7 +724,7 @@ struct ShardScanStream {
 
 impl ShardScanStream {
     fn new_record_batch_builder(
-        schema: Arc<PackedExportTableSchema>,
+        schema: Arc<Schemas>,
         row_capacity: usize,
     ) -> ArrowRecordBatchBuilder {
         let builders = schema
@@ -712,7 +740,7 @@ impl ShardScanStream {
         }
     }
 
-    fn empty_arrow_batch(schema: Arc<PackedExportTableSchema>) -> Result<PackedArrowBatch> {
+    fn empty_arrow_batch(schema: Arc<Schemas>) -> Result<PackedArrowBatch> {
         Self::new_record_batch_builder(schema, 0).finish()
     }
 
@@ -1030,7 +1058,7 @@ pub(crate) struct DataFilePipeline {
     table_root: IcebergTableLocation,
     /// Immutable table schema shared by scan batches, Arrow record batches,
     /// Parquet writers, and Iceberg metadata.
-    schema: Arc<PackedExportTableSchema>,
+    schema: Arc<Schemas>,
     metadata_stage: MetadataStage,
 
     scan: DataFileScanStage,
@@ -1047,7 +1075,7 @@ impl DataFilePipeline {
         table_location: ObjectLocation,
         shard_metas: &[ShardMeta],
     ) -> Result<Self> {
-        let schema = Arc::new(PackedExportTableSchema::new(table)?);
+        let schema = Arc::new(Schemas::new(table)?);
         let metadata = schema.build_table_metadata(table_location.location())?;
         let hook = std::mem::replace(
             &mut export_config.export_progress_observer,
@@ -1209,7 +1237,7 @@ impl DataFilePipeline {
 struct DataFileScanStage {
     io: Arc<PackedExportIo>,
     config: DataFilePipelineConfig,
-    schema: Arc<PackedExportTableSchema>,
+    schema: Arc<Schemas>,
     memory_budget: DataFileMemoryBudget,
 
     tasks: std::collections::VecDeque<ShardScanTask>,
@@ -1220,11 +1248,7 @@ struct DataFileScanStage {
 }
 
 impl DataFileScanStage {
-    fn new(
-        io: Arc<PackedExportIo>,
-        config: DataFilePipelineConfig,
-        schema: Arc<PackedExportTableSchema>,
-    ) -> Self {
+    fn new(io: Arc<PackedExportIo>, config: DataFilePipelineConfig, schema: Arc<Schemas>) -> Self {
         let (sender, receiver) = mpsc::unbounded_channel();
         let memory_budget = DataFileMemoryBudget::new(&config);
         Self {
@@ -1374,7 +1398,7 @@ impl DataFileWriteStage {
 async fn write_empty_data_file(
     io: Arc<PackedExportIo>,
     data_location: ObjectLocation,
-    schema: Arc<PackedExportTableSchema>,
+    schema: Arc<Schemas>,
 ) -> Result<IcebergSpecDataFile> {
     let parquet = ShardScanStream::empty_arrow_batch(schema)?.encode_parquet_bytes()?;
     let parquet_facts = io

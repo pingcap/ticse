@@ -830,8 +830,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        IcebergDataFileFacts, PackedExportContext, PackedExportTableSchema, ResolvedExportTable,
-        test_util::*,
+        IcebergDataFileFacts, PackedExportContext, ResolvedExportTable, Schemas, test_util::*,
     };
 
     fn test_orders_table() -> ResolvedExportTable {
@@ -852,7 +851,7 @@ mod tests {
 
     fn test_orders_table_metadata(location: &str) -> IcebergSpecTableMetadata {
         let table = test_orders_table();
-        PackedExportTableSchema::new(&table)
+        Schemas::new(&table)
             .unwrap()
             .build_table_metadata(location.to_owned())
             .unwrap()
