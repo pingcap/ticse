@@ -955,9 +955,6 @@ fn db9_equality_operand_types_supported(left_type: &Db9Type, right_type: &Db9Typ
             Db9TypeKind::Db9TypeKindBoolean,
             Db9TypeKind::Db9TypeKindBoolean
         ) | (Db9TypeKind::Db9TypeKindBytes, Db9TypeKind::Db9TypeKindBytes)
-            | (Db9TypeKind::Db9TypeKindUuid, Db9TypeKind::Db9TypeKindUuid)
-            | (Db9TypeKind::Db9TypeKindDate, Db9TypeKind::Db9TypeKindDate)
-            | (Db9TypeKind::Db9TypeKindTime, Db9TypeKind::Db9TypeKindTime)
     ) || db9_primitive_numeric_type_supported(left_type)
         && db9_primitive_numeric_type_supported(right_type)
         || db9_text_like_type_supported(left_type) && db9_text_like_type_supported(right_type)
@@ -970,11 +967,6 @@ fn db9_ordering_operand_types_supported(left_type: &Db9Type, right_type: &Db9Typ
         && db9_primitive_numeric_type_supported(right_type)
         || db9_text_like_type_supported(left_type) && db9_text_like_type_supported(right_type)
         || db9_same_temporal_compare_type_supported(left_type, right_type)
-        || matches!(
-            (left_type.get_kind(), right_type.get_kind()),
-            (Db9TypeKind::Db9TypeKindDate, Db9TypeKind::Db9TypeKindDate)
-                | (Db9TypeKind::Db9TypeKindTime, Db9TypeKind::Db9TypeKindTime)
-        )
 }
 
 fn validate_db9_date_part_request_surface(
@@ -3736,6 +3728,40 @@ fn request_surface_validates_binary_expression_signatures() {
         test_db9_float64_const_expr(1.0),
     ));
     validate_db9_request_expression_surface(&valid_numeric_ordering).unwrap();
+
+    for kind in [
+        Db9TypeKind::Db9TypeKindDate,
+        Db9TypeKind::Db9TypeKindTime,
+        Db9TypeKind::Db9TypeKindUuid,
+    ] {
+        let request = test_db9_projection_request(test_db9_binary_expr(
+            Db9BinaryOp::Db9BinaryOpEq,
+            Db9TypeKind::Db9TypeKindBoolean,
+            test_db9_column_expr(0, kind),
+            test_db9_column_expr(1, kind),
+        ));
+        let err = validate_db9_request_expression_surface(&request).unwrap_err();
+        assert!(
+            err.to_string().contains("does not support"),
+            "unexpected error for {kind:?}: {}",
+            err
+        );
+    }
+
+    for kind in [Db9TypeKind::Db9TypeKindDate, Db9TypeKind::Db9TypeKindTime] {
+        let request = test_db9_projection_request(test_db9_binary_expr(
+            Db9BinaryOp::Db9BinaryOpLt,
+            Db9TypeKind::Db9TypeKindBoolean,
+            test_db9_column_expr(0, kind),
+            test_db9_column_expr(1, kind),
+        ));
+        let err = validate_db9_request_expression_surface(&request).unwrap_err();
+        assert!(
+            err.to_string().contains("does not support"),
+            "unexpected error for {kind:?}: {}",
+            err
+        );
+    }
 
     let int_and = test_db9_projection_request(test_db9_binary_expr(
         Db9BinaryOp::Db9BinaryOpAnd,
@@ -8785,8 +8811,6 @@ fn eval_function_call(
         "__db9_ilike" => eval_like_function(&function_name, args, true, false),
         "__db9_not_like" => eval_like_function(&function_name, args, false, true),
         "__db9_not_ilike" => eval_like_function(&function_name, args, true, true),
-        "__db9_between" => eval_between_function(&function_name, args, false),
-        "__db9_not_between" => eval_between_function(&function_name, args, true),
         "__db9_in_list" => eval_in_list_function(&function_name, args, false),
         "__db9_not_in_list" => eval_in_list_function(&function_name, args, true),
         "__db9_is_true" => {

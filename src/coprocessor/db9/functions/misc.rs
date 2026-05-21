@@ -1,5 +1,6 @@
 use super::super::*;
 
+#[cfg(test)]
 pub(in super::super) fn eval_between_function(
     function_name: &str,
     args: Vec<StoredValue>,

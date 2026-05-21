@@ -94,7 +94,9 @@ pub(in super::super) fn eval_md5_function(
                 ));
             }
         };
-        Ok(StoredValue::Text(format!("{:x}", md5::compute(bytes))))
+        let digest = format!("{:x}", md5::compute(bytes));
+        check_output_byte_size(digest.len())?;
+        Ok(StoredValue::Text(digest))
     })
 }
 
@@ -557,6 +559,20 @@ mod tests {
         check_output_byte_size(DEFAULT_MAX_STRING_OUTPUT_BYTES).unwrap();
 
         let err = check_output_byte_size(DEFAULT_MAX_STRING_OUTPUT_BYTES + 1).unwrap_err();
+        assert!(err.to_string().contains("requested length too large"));
+    }
+
+    #[test]
+    fn md5_output_size_projection_is_bounded() {
+        with_db9_string_output_byte_limit(32, || {
+            eval_md5_function("md5", vec![StoredValue::Text("hello".to_owned())])
+        })
+        .unwrap();
+
+        let err = with_db9_string_output_byte_limit(31, || {
+            eval_md5_function("md5", vec![StoredValue::Text("hello".to_owned())])
+        })
+        .unwrap_err();
         assert!(err.to_string().contains("requested length too large"));
     }
 
