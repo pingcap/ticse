@@ -262,8 +262,7 @@ impl LockResolver {
                     Self::commit_lock(&self.tag, &mut mvcc_txn, key, &lock, commit_ts.into())?;
                     locks_cnt += 1;
                 } else {
-                    // Rollback lock.
-                    Self::rollback(&self.tag, &mut mvcc_txn, key)?;
+                    Self::rollback(&self.tag, &mut mvcc_txn, key, &lock)?;
                     locks_cnt += 1;
                 }
 
@@ -299,10 +298,19 @@ impl LockResolver {
         lock: &Lock,
         commit_ts: TimeStamp,
     ) -> Result<()> {
-        info!("{} commit_lock", tag; "key" => ?key, "lock" => ?lock, "commit_ts" => ?commit_ts);
         Self::validate_restore_commit_ts(tag, key.as_encoded(), lock, commit_ts)?;
         let write = Self::build_write_for_restore_commit(tag, &key, lock, commit_ts);
-
+        info!("native_br resolve_lock committing transaction";
+            "tag" => tag,
+            "key" => %key,
+            "start_ts" => lock.ts,
+            "commit_ts" => commit_ts,
+            "lock_type" => ?lock.lock_type,
+            "ttl" => lock.ttl,
+            "for_update_ts" => lock.for_update_ts,
+            "use_async_commit" => lock.use_async_commit,
+            "min_commit_ts" => lock.min_commit_ts,
+        );
         txn.put_write(key.clone(), commit_ts, write.as_ref().to_bytes());
         // `unlock_key` only used to build resolve locks requests, and then will be
         // ignored. The lock will be removed on applying commit.
@@ -314,7 +322,16 @@ impl LockResolver {
         Ok(())
     }
 
-    fn rollback(tag: &str, txn: &mut MvccTxn, key: Key) -> Result<()> {
+    fn rollback(tag: &str, txn: &mut MvccTxn, key: Key, lock: &Lock) -> Result<()> {
+        info!("native_br resolve_lock rolling back transaction";
+            "key" => %key,
+            "start_ts" => lock.ts,
+            "lock_type" => ?lock.lock_type,
+            "ttl" => lock.ttl,
+            "for_update_ts" => lock.for_update_ts,
+            "use_async_commit" => lock.use_async_commit,
+            "min_commit_ts" => lock.min_commit_ts,
+        );
         info!("{} rollback", tag; "key" => ?key);
         txn.unlock_key(
             key,
@@ -430,12 +447,19 @@ impl LockResolver {
         lock: &Lock,
         commit_ts: TimeStamp,
     ) -> Result<kvenginepb::TxnFileRef> {
-        info!("{} commit_txn_file_lock", self.tag;
-            "lock_txn_file" => ?lock_txn_file,
-            "lock" => ?lock,
-            "commit_ts" => ?commit_ts);
         let key = &lock_txn_file.lower_bound()[..];
         Self::validate_restore_commit_ts(&self.tag, key, lock, commit_ts)?;
+        info!("native_br resolve_lock committing txn file transaction";
+            "tag" => self.tag.as_str(),
+            "start_ts" => lock.ts,
+            "commit_ts" => commit_ts,
+            "lock_type" => ?lock.lock_type,
+            "ttl" => lock.ttl,
+            "for_update_ts" => lock.for_update_ts,
+            "use_async_commit" => lock.use_async_commit,
+            "min_commit_ts" => lock.min_commit_ts,
+            "lock_txn_file" => ?lock_txn_file,
+        );
         self.build_txn_file_ref(snap, lock_txn_file, lock, commit_ts)
     }
 
@@ -445,9 +469,16 @@ impl LockResolver {
         lock_txn_file: &kvengine::table::TxnFile,
         lock: &Lock,
     ) -> Result<kvenginepb::TxnFileRef> {
-        info!("{} rollback_txn_file_lock", self.tag;
+        info!("native_br resolve_lock rolling back txn file transaction";
+            "tag" => self.tag.as_str(),
+            "start_ts" => lock.ts,
+            "lock_type" => ?lock.lock_type,
+            "ttl" => lock.ttl,
+            "for_update_ts" => lock.for_update_ts,
+            "use_async_commit" => lock.use_async_commit,
+            "min_commit_ts" => lock.min_commit_ts,
             "lock_txn_file" => ?lock_txn_file,
-            "lock" => ?lock);
+        );
         self.build_txn_file_ref(snap, lock_txn_file, lock, TimeStamp::zero())
     }
 
