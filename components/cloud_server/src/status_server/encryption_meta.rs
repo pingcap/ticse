@@ -227,7 +227,7 @@ pub async fn derive_enable_cmek(
         rfstore::store::worker::build_encryption_meta(keyspace_id, file_id, &encryption_cfg, rt)
             .await
             .map_err(|e| {
-                DeriveError::Internal(format!("failed to build encryption meta: {}", e))
+                DeriveError::Internal(format!("failed to build encryption meta: {:#}", e))
             })?;
 
     let data_key_id = meta.get_current().get_data_key_id();
