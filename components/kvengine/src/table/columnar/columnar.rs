@@ -1451,6 +1451,8 @@ impl ColumnBuffer {
                     match self.get_value(idx) {
                         Some(v) => {
                             let i_val = u64::from_le_bytes(v.try_into().unwrap());
+                            // In TiFlash, enum16 is used to store enum values, so we need to
+                            // convert the value to i16.
                             let enum_val: i16 = i_val.try_into().unwrap_or_else(|_| {
                                 panic!("enum value {} out of range for tiflash enum16", i_val)
                             });
