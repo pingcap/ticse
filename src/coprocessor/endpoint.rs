@@ -3736,7 +3736,6 @@ mod tests {
             &Config::default(),
             read_pool.handle(),
             cm,
-            None,
             ResourceTagFactory::new_for_test(),
             Arc::new(QuotaLimiter::default()),
             None,
@@ -3748,8 +3747,10 @@ mod tests {
             let handler_builder = Box::new(|_, _: &_| {
                 Ok(UnaryFixture::new(Ok(coppb::Response::default())).into_boxed())
             });
-            let r = ParseCopRequestResult::default_for_test(handler_builder);
-            let resp = block_on(copr.handle_unary_request(r)).unwrap();
+            let resp = block_on(
+                copr.handle_unary_request(ReqContext::default_for_test(), handler_builder),
+            )
+            .unwrap();
             assert!(!resp.has_region_error(), "{:?}", resp);
         }
 
@@ -3759,8 +3760,9 @@ mod tests {
             let handler_builder = Box::new(|_, _: &_| {
                 Ok(UnaryFixture::new(Ok(coppb::Response::default())).into_boxed())
             });
-            let r = ParseCopRequestResult::default_for_test(handler_builder);
-            let res = block_on(copr.handle_unary_request(r));
+            let res = block_on(
+                copr.handle_unary_request(ReqContext::default_for_test(), handler_builder),
+            );
             assert!(res.is_err(), "{:?}", res);
             let resp = make_error_response(res.unwrap_err());
             assert_eq!(resp.get_data().len(), 0);
@@ -3797,22 +3799,22 @@ mod tests {
             &Config::default(),
             read_pool.handle(),
             cm,
-            None,
             ResourceTagFactory::new_for_test(),
             Arc::new(QuotaLimiter::default()),
             None,
             Arc::new(SecurityManager::default()),
         );
 
-        let make_req = || {
-            let handler_builder = Box::new(|_, _: &_| {
-                Ok(UnaryFixture::new(Ok(coppb::Response::default())).into_boxed())
-            });
-            ParseCopRequestResult::default_for_test(handler_builder)
+        let make_handler_builder = || {
+            Box::new(|_, _: &_| Ok(UnaryFixture::new(Ok(coppb::Response::default())).into_boxed()))
+                as RequestHandlerBuilder<<RocksEngine as Engine>::Snap>
         };
 
         // Default quota admits the request and releases it on completion.
-        let resp = block_on(copr.handle_unary_request(make_req())).unwrap();
+        let resp = block_on(
+            copr.handle_unary_request(ReqContext::default_for_test(), make_handler_builder()),
+        )
+        .unwrap();
         assert!(!resp.has_region_error(), "{:?}", resp);
         assert_eq!(
             copr.memory_quota.in_use(),
@@ -3828,7 +3830,9 @@ mod tests {
         assert_eq!(copr.memory_quota.capacity(), 1);
 
         // Rejection path: `ServerIsBusy` with "exceeding memory quota".
-        let res = block_on(copr.handle_unary_request(make_req()));
+        let res = block_on(
+            copr.handle_unary_request(ReqContext::default_for_test(), make_handler_builder()),
+        );
         let resp = make_error_response(res.unwrap_err());
         assert_eq!(resp.get_data().len(), 0);
         let region_err = resp.get_region_error();
@@ -3857,7 +3861,10 @@ mod tests {
             copr.memory_quota.capacity(),
             tikv_util::config::ReadableSize::mb(64).0 as usize
         );
-        let resp = block_on(copr.handle_unary_request(make_req())).unwrap();
+        let resp = block_on(
+            copr.handle_unary_request(ReqContext::default_for_test(), make_handler_builder()),
+        )
+        .unwrap();
         assert!(!resp.has_region_error(), "{:?}", resp);
         assert_eq!(copr.memory_quota.in_use(), 0);
     }
@@ -3878,7 +3885,6 @@ mod tests {
             &Config::default(),
             read_pool.handle(),
             cm,
-            None,
             ResourceTagFactory::new_for_test(),
             Arc::new(QuotaLimiter::default()),
             None,
@@ -3889,8 +3895,7 @@ mod tests {
         let handler_builder = Box::new(|_, _: &_| {
             Ok(StreamFixture::new(vec![Ok(coppb::Response::default())]).into_boxed())
         });
-        let r = ParseCopRequestResult::default_for_test(handler_builder);
-        let res = copr.handle_stream_request(r);
+        let res = copr.handle_stream_request(ReqContext::default_for_test(), handler_builder);
         assert!(
             matches!(res, Err(Error::MemoryQuotaExceeded)),
             "stream admission should reject with MemoryQuotaExceeded, got {:?}",
