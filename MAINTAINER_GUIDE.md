@@ -1,4 +1,4 @@
-# TiKV Cloud Engine Maintainer Architecture Guide
+# Cloud Storage Engine Maintainer Architecture Guide
 
 This guide is a maintainer-oriented architecture document for the cloud engine
 stack in this repository.
@@ -56,7 +56,7 @@ Goals:
 
 Non-goals:
 - Reproducing every config field, API surface, or struct layout.
-- Describing the full TiKV classic engine stack (RocksDB based).
+- Describing the full classic local-storage engine stack (RocksDB based).
 - Explaining TiDB or PD internals beyond their impact on these components.
 
 ## 2. System context and external dependencies
@@ -74,12 +74,12 @@ etcd (via PD):
 - Stores keyspace metadata that native_br backs up and restores.
 - Is treated as raw key-value data to avoid tight coupling to PD versions.
 
-TiDB and TiKV clients:
+TiDB and compatible KV clients:
 - Drive gRPC requests through cloud_server.
-- Expect standard TiKV semantics and error handling.
+- Expect standard transactional KV semantics and error handling.
 
 TiCDC:
-- Connects to replication_worker, not to upstream TiKV stores.
+- Connects to replication_worker, not to upstream storage nodes.
 - Expects TiCDC ordering semantics, resolved-ts behavior, and error flows.
 
 Object storage (DFS / S3):
@@ -171,17 +171,17 @@ Key interactions:
 ### cloud_worker
 
 Role:
-- Sidecar process that offloads heavy or specialized tasks from TiKV.
+- Sidecar process that offloads heavy or specialized tasks from serving nodes.
 - Hosts remote coprocessor, load data, native BR, schema manager, and more.
 - Provides HTTP and optional gRPC surfaces for these services.
 
 Why this separation exists:
-- Avoids dragging heavy dependencies into the core TiKV server.
+- Avoids dragging heavy dependencies into the core server runtime.
 - Keeps long-running tasks from blocking data plane request handling.
 - Allows independent scaling of compute-heavy features.
 
 Key interactions:
-- Talks to PD, TiKV stores, and object storage.
+- Talks to PD, storage nodes, and object storage.
 - Manages caches, limiters, and background loops for offloaded work.
 - Hosts replication_worker and native_br subsystems when enabled.
 
@@ -209,7 +209,7 @@ Role:
 - Exposes TiCDC gRPC and proxies HTTP API requests.
 
 Why this separation exists:
-- CDC logic is complex and benefits from isolation from the TiKV server.
+- CDC logic is complex and benefits from isolation from the main server runtime.
 - It reuses engine components without running real Raft.
 - It needs custom ordering guarantees and safe point management.
 
@@ -271,7 +271,7 @@ rfengine stores logs, and kvengine stores user data.
 
 ```ascii
 +------------------+       +------------------------+
-|   TiKV stores    |       |   Object storage (S3)  |
+|  Storage nodes   |       |   Object storage (S3)  |
 | rfengine/kvengine|       | WAL chunks + snapshots |
 +---------+--------+       +-----------+------------+
           |                            ^
@@ -458,7 +458,7 @@ cloud_worker can execute coprocessor requests remotely.
 It provides an HTTP path and an optional gRPC delegate path.
 
 Why remote cop exists:
-- It isolates heavy compute from core TiKV server threads.
+- It isolates heavy compute from core server threads.
 - It allows scaling compute independently from storage capacity.
 - It can be deployed where dependencies and caches are better suited.
 

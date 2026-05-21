@@ -24,7 +24,7 @@ curl -X POST 'http://localhost:20280/config' -d '{"overload.enable": false, "ove
 ```
 
 Please note that only enable, max-keys, and max-data-size can be changed online, 
-while other configurations require restarting the TiKV process.
+while other configurations require restarting the server process.
 
 ## Implementation
 

@@ -3,12 +3,12 @@
 ## Scope and assumptions
 - This document describes replication_worker internals that are not obvious from
   reading the code directly.
-- It assumes you already know TiKV, TiCDC, and PD at a high level.
+- It assumes you already know distributed KV serving, TiCDC, and PD at a high level.
 - It focuses on design intent, ordering guarantees, and failure handling.
 - It avoids restating trivial structs, configs, or API schemas.
 
 ## Why replication_worker exists
-- It provides a CDC-compatible event stream without running full TiKV Raft.
+- It provides a CDC-compatible event stream without running a full storage-node Raft stack.
 - It reconstructs committed state by replaying WAL from upstream stores into a
   local merged_engine instance.
 - It exposes a TiCDC-like gRPC endpoint and proxies TiCDC HTTP API requests.
@@ -19,7 +19,7 @@
 - The synthetic store is the merged_engine, which replays Raft logs gathered
   from multiple upstream stores.
 - CDC clients (TiCDC) connect to replication_worker directly and never talk to
-  upstream TiKV stores.
+  upstream storage nodes.
 - The worker also fakes enough PD state (store and region heartbeats) for the
   replication PD (rep-pd) to accept region metadata.
 

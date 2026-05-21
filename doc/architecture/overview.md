@@ -1,7 +1,7 @@
 # Cloud Storage Engine Architecture
 
 Cloud Storage Engine (CSE) is the storage engine used by the cloud-native,
-shared-storage architecture of TiDB X. It keeps the TiKV/TiDB transactional
+shared-storage architecture of TiDB X. It keeps TiDB's transactional
 model and Raft-based replication, while moving the persistent data path toward
 shared object storage and separating heavier background work from the hot OLTP
 serving path.
@@ -9,10 +9,10 @@ serving path.
 This document is a high-level architecture entry point. It is intended to help
 readers build the right mental model before diving into feature docs or code.
 
-## Why this architecture looks different from classic TiKV
+## Why this architecture looks different from the classic architecture
 
-CSE inherits many ideas from [TiKV](https://github.com/tikv/tikv/), but it is
-not just a small variant of the original project. The main differences are
+CSE inherits many ideas from its upstream lineage, but it is not just a small
+variant of the original project. The main differences are
 structural:
 
 - persistent data is built around shared object storage rather than only local
@@ -21,7 +21,7 @@ structural:
 - background work can be delegated to worker services instead of always being
   done on the hot serving node
 - the repository contains storage features and operational paths that do not
-  exist in classic TiKV, such as IA tiering, remote coprocessor execution, and
+  exist in the classic local-storage architecture, such as IA tiering, remote coprocessor execution, and
   tighter worker-oriented integration
 
 ## System model

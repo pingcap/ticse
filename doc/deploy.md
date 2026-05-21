@@ -3,7 +3,7 @@
 This document only covers the minimal local deployment path that has been
 validated end to end:
 
-1. build TiDB, PD, and CSE TiKV
+1. build TiDB, PD, and Cloud Storage Engine
 2. start MinIO as the object storage backend
 3. prepare `tidb.toml`, `tikv.toml`, and `pd.toml`
 4. start a local cluster with `tiup playground`
@@ -41,9 +41,9 @@ Expected binary:
 ../tidb/bin/tidb-server
 ```
 
-### CSE TiKV
+### Cloud Storage Engine
 
-Build TiKV from this repository:
+Build the Cloud Storage Engine server from this repository:
 
 ```bash
 make build
@@ -143,7 +143,7 @@ enable-sem = false
 Notes:
 
 - `tikv-worker-url` is intentionally omitted from the minimal setup
-- add worker-related config only after the core TiDB + PD + TiKV path is stable
+- add worker-related config only after the core TiDB + PD + CSE path is stable
 
 ## 4. Start a local cluster with TiUP playground
 
@@ -189,7 +189,7 @@ insert into t values (1,'x') on duplicate key update b=values(b); \
 select * from t;"
 ```
 
-### Check that TiKV wrote objects to MinIO
+### Check that Cloud Storage Engine wrote objects to MinIO
 
 ```bash
 find ~/serverless_s3/cse-test -type f | sed -n '1,20p'
@@ -212,7 +212,7 @@ TODO:
 TODO:
 
 - document a verified TiFlash / columnar deployment flow
-- pin a version combination that is known to be compatible with the TiDB / PD / TiKV binaries used here
+- pin a version combination that is known to be compatible with the TiDB / PD / CSE binaries used here
 - keep this out of the minimal deployment path until it is validated
 
 ## 7. Recommended first run
@@ -220,8 +220,8 @@ TODO:
 If this is your first local deployment, keep it simple:
 
 1. start MinIO
-2. build TiDB, PD, and CSE TiKV
+2. build TiDB, PD, and Cloud Storage Engine
 3. start a playground without `tikv-worker` and without TiFlash
 4. confirm TiDB SQL works
-5. confirm TiKV writes DFS objects into MinIO
+5. confirm Cloud Storage Engine writes DFS objects into MinIO
 6. add extra components only after the minimal cluster works
