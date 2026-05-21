@@ -102,6 +102,7 @@ max-key-size = 4096
 scheduler-concurrency = 123
 scheduler-worker-pool-size = 1
 scheduler-pending-write-threshold = "123KB"
+scheduler-use-tokio = false
 enable-async-apply-prewrite = true
 max-txn-file-locks-per-region = 0
 reserve-space = "10GB"
