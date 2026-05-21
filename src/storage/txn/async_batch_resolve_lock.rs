@@ -1,10 +1,12 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
-#[cfg(test)]
-use std::sync::Arc;
 use std::{
     collections::VecDeque,
     fmt,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -557,13 +559,6 @@ impl AsyncResolveLockQueue {
         max_wait: Duration,
         ready: &mut Vec<AsyncResolveLockBatch>,
     ) {
-        debug_assert!(
-            min_wait <= max_wait,
-            "invalid min_wait and max_wait: {:?} > {:?}",
-            min_wait,
-            max_wait
-        );
-
         let max_wait = if max_wait < min_wait {
             min_wait
         } else {
@@ -811,7 +806,7 @@ pub struct BatchAsyncResolveWorker {
     rate_limited_log_state_by_event_name: HashMap<&'static str, RateLimitLogState>,
     last_inflight_cleanup_at: Option<Instant>,
 
-    pending_batch_wait: Duration,
+    pending_batch_wait_us: Arc<AtomicU64>,
     pending_batch_max_wait: Duration,
     pending_batch_max_txn_count: usize,
     max_pending_batch_count: usize,
@@ -822,7 +817,6 @@ pub struct BatchAsyncResolveWorker {
 impl BatchAsyncResolveWorker {
     const TASK_DISPATCH_CHANNEL_CAPACITY: usize = 1024;
     const DEFAULT_TICKER_INTERVAL: Duration = Duration::from_millis(20);
-    const DEFAULT_PENDING_BATCH_WAIT: Duration = Duration::from_millis(500);
     const DEFAULT_PENDING_BATCH_MAX_WAIT: Duration = Duration::from_millis(5000);
     const DEFAULT_INFLIGHT_TIMEOUT: Duration = Duration::from_secs(5 * 60);
     const DEFAULT_INFLIGHT_CLEANUP_INTERVAL: Duration = Duration::from_secs(5);
@@ -830,10 +824,12 @@ impl BatchAsyncResolveWorker {
     const DEFAULT_MAX_PENDING_BATCH_COUNT: usize = 20 * 1024;
     const DEFAULT_RATE_LIMITED_LOG_INTERVAL: Duration = Duration::from_secs(1);
 
-    pub fn new() -> (Self, mpsc::Sender<AsyncResolveLockTask>) {
+    pub fn new(
+        pending_batch_wait_us: Arc<AtomicU64>,
+    ) -> (Self, mpsc::Sender<AsyncResolveLockTask>) {
         Self::new_with_params(
             Self::TASK_DISPATCH_CHANNEL_CAPACITY,
-            Self::DEFAULT_PENDING_BATCH_WAIT,
+            pending_batch_wait_us,
             Self::DEFAULT_PENDING_BATCH_MAX_WAIT,
             Self::DEFAULT_PENDING_BATCH_MAX_TXN_COUNT,
             Self::DEFAULT_MAX_PENDING_BATCH_COUNT,
@@ -842,7 +838,7 @@ impl BatchAsyncResolveWorker {
 
     fn new_with_params(
         task_channel_cap: usize,
-        pending_batch_wait: Duration,
+        pending_batch_wait_us: Arc<AtomicU64>,
         pending_batch_max_wait: Duration,
         pending_batch_max_txn_count: usize,
         max_pending_batch_count: usize,
@@ -856,7 +852,7 @@ impl BatchAsyncResolveWorker {
                 queue: AsyncResolveLockQueue::new(),
                 inflight_complete_tx,
                 inflight_complete_rx,
-                pending_batch_wait,
+                pending_batch_wait_us,
                 pending_batch_max_wait,
                 pending_batch_max_txn_count,
                 max_pending_batch_count,
@@ -865,6 +861,10 @@ impl BatchAsyncResolveWorker {
             },
             task_tx,
         )
+    }
+
+    fn pending_batch_wait(&self) -> Duration {
+        Duration::from_micros(self.pending_batch_wait_us.load(Ordering::Relaxed))
     }
 
     pub async fn loop_with_scheduler<S>(mut self, scheduler: S)
@@ -1008,7 +1008,7 @@ impl BatchAsyncResolveWorker {
                 self.maybe_cleanup_resolve_queue();
                 ready_tmp_buf.clear();
                 self.queue.take_ready_batches_from_pending(
-                    self.pending_batch_wait,
+                    self.pending_batch_wait(),
                     self.pending_batch_max_wait,
                     ready_tmp_buf,
                 );
@@ -1141,6 +1141,10 @@ impl BatchAsyncResolveWorker {
         self.clock = clock.clone();
         self.queue.set_clock(clock);
     }
+}
+
+pub fn duration_to_micros(duration: Duration) -> u64 {
+    duration.as_micros().min(u64::MAX as u128) as u64
 }
 
 #[cfg(test)]
@@ -2124,7 +2128,7 @@ mod tests {
     ) -> (BatchAsyncResolveWorker, mpsc::Sender<AsyncResolveLockTask>) {
         BatchAsyncResolveWorker::new_with_params(
             4,
-            Duration::from_secs(1),
+            Arc::new(AtomicU64::new(duration_to_micros(Duration::from_secs(1)))),
             Duration::from_secs(20),
             pending_batch_max_txn_count,
             16,
@@ -2215,7 +2219,7 @@ mod tests {
 
     #[test]
     fn test_worker_new_uses_default_params() {
-        let (worker, task_tx) = BatchAsyncResolveWorker::new();
+        let (worker, task_tx) = BatchAsyncResolveWorker::new(Arc::new(AtomicU64::new(500000)));
 
         // case: the task channel uses the default capacity.
         assert_eq!(
@@ -2228,10 +2232,7 @@ mod tests {
         );
 
         // case: worker timing and size thresholds use the default values.
-        assert_eq!(
-            worker.pending_batch_wait,
-            BatchAsyncResolveWorker::DEFAULT_PENDING_BATCH_WAIT
-        );
+        assert_eq!(worker.pending_batch_wait(), Duration::from_millis(500),);
         assert_eq!(
             worker.pending_batch_max_wait,
             BatchAsyncResolveWorker::DEFAULT_PENDING_BATCH_MAX_WAIT
@@ -2263,7 +2264,7 @@ mod tests {
 
         let (worker, task_tx) = BatchAsyncResolveWorker::new_with_params(
             task_channel_cap,
-            pending_batch_wait,
+            Arc::new(AtomicU64::new(duration_to_micros(pending_batch_wait))),
             pending_batch_max_wait,
             pending_batch_max_txn_count,
             max_pending_batch_count,
@@ -2274,7 +2275,7 @@ mod tests {
         assert_eq!(task_tx.capacity(), task_channel_cap);
 
         // case: worker timing and size thresholds use the custom values.
-        assert_eq!(worker.pending_batch_wait, pending_batch_wait);
+        assert_eq!(worker.pending_batch_wait(), pending_batch_wait);
         assert_eq!(worker.pending_batch_max_wait, pending_batch_max_wait);
         assert_eq!(
             worker.pending_batch_max_txn_count,

@@ -2,6 +2,7 @@
 
 use std::{
     assert_matches::assert_matches,
+    collections::HashMap,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -10,10 +11,13 @@ use std::{
     time::Duration,
 };
 
+use bytes::Bytes;
 use cloud_server::ASYNC_WRITE_CALLBACK_DROPPED_ERR_MSG;
 use futures::executor::block_on;
+use hyper::Method;
 use kvproto::kvrpcpb::{self, Op};
 use pd_client::PdClient;
+use security::{RestfulClient, SecurityConfig, SecurityManager};
 use test_cloud_server::{
     ServerCluster, alloc_node_id_vec,
     client::{ClusterClient, Error as ClientError, TxnMutations},
@@ -21,6 +25,7 @@ use test_cloud_server::{
     util::Mutation,
 };
 use test_pd_client::PdClientExt;
+use tikv_util::config::ReadableDuration;
 
 use crate::cases::{FailpointGuard, i_to_key};
 
@@ -191,11 +196,187 @@ fn send_async_region_resolve_lock(
     );
 }
 
+fn update_async_resolve_lock_batch_interval(status_addr: String, interval: &str) {
+    let security_mgr = Arc::new(SecurityManager::new(&SecurityConfig::default()).unwrap());
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let change = HashMap::from([(
+        "storage.scheduler-async-resolve-lock-batch-interval".to_owned(),
+        interval.to_owned(),
+    )]);
+    rt.block_on(async move {
+        RestfulClient::new("async-resolve-lock-config", vec![status_addr], security_mgr)
+            .unwrap()
+            .request(
+                "config",
+                Method::POST,
+                Some(Bytes::from(serde_json::to_vec(&change).unwrap())),
+            )
+            .await
+            .unwrap();
+    });
+}
+
+#[test]
+fn test_async_region_resolve_lock_online_batch_interval_update() {
+    test_util::init_log_for_test();
+    let node_id = 1;
+    let mut cluster = ServerCluster::new(vec![node_id], |_, _| {});
+    assert_eq!(
+        cluster
+            .get_node_config(node_id)
+            .storage
+            .scheduler_async_resolve_lock_batch_interval,
+        ReadableDuration::millis(500)
+    );
+    cluster.wait_region_replicated(&[], 1);
+    let mut client = cluster.new_client();
+
+    update_async_resolve_lock_batch_interval(cluster.status_addr(node_id), "0s");
+    let key = i_to_key(20);
+    let value = b"async-resolve-fallback".to_vec();
+    let start_ts = client.get_ts();
+    let commit_ts = client.get_ts();
+    let txn = TxnMutations::from_normal(vec![Mutation {
+        key: key.clone().into(),
+        value: value.clone().into(),
+        op: Op::Put,
+        ..Default::default()
+    }]);
+    client
+        .kv_prewrite_with_retry(txn.primary(), None, txn, start_ts)
+        .expect("kv_prewrite");
+
+    let max_ts = client.get_ts().into_inner();
+    assert_eq!(
+        scan_locks_in_range(
+            &mut client,
+            key.as_slice(),
+            i_to_key(21).as_slice(),
+            max_ts,
+            10,
+        )
+        .len(),
+        1
+    );
+
+    let schedule_guard =
+        FailpointGuard::new().cfg("before_async_batch_resolve_lock_schedule", "pause");
+    send_async_region_resolve_lock(
+        &mut client,
+        &key,
+        start_ts.into_inner(),
+        commit_ts.into_inner(),
+    );
+
+    let max_ts = client.get_ts().into_inner();
+    assert!(
+        scan_locks_in_range(
+            &mut client,
+            key.as_slice(),
+            i_to_key(21).as_slice(),
+            max_ts,
+            10,
+        )
+        .is_empty(),
+        "async ResolveLock should synchronously clear the lock when async batching is disabled"
+    );
+    assert_eq!(
+        client
+            .get_key_version(&key, u64::MAX)
+            .expect("get committed key should succeed"),
+        Some(value)
+    );
+    drop(schedule_guard);
+
+    update_async_resolve_lock_batch_interval(cluster.status_addr(node_id), "50ms");
+    let key = i_to_key(21);
+    let value = b"async-resolve-after-online-enable".to_vec();
+    let start_ts = client.get_ts();
+    let commit_ts = client.get_ts();
+    let txn = TxnMutations::from_normal(vec![Mutation {
+        key: key.clone().into(),
+        value: value.clone().into(),
+        op: Op::Put,
+        ..Default::default()
+    }]);
+    client
+        .kv_prewrite_with_retry(txn.primary(), None, txn, start_ts)
+        .expect("kv_prewrite");
+
+    let max_ts = client.get_ts().into_inner();
+    assert_eq!(
+        scan_locks_in_range(
+            &mut client,
+            key.as_slice(),
+            i_to_key(22).as_slice(),
+            max_ts,
+            10,
+        )
+        .len(),
+        1
+    );
+
+    let schedule_guard =
+        FailpointGuard::new().cfg("before_async_batch_resolve_lock_schedule", "pause");
+    send_async_region_resolve_lock(
+        &mut client,
+        &key,
+        start_ts.into_inner(),
+        commit_ts.into_inner(),
+    );
+    let max_ts = client.get_ts().into_inner();
+    assert_eq!(
+        scan_locks_in_range(
+            &mut client,
+            key.as_slice(),
+            i_to_key(22).as_slice(),
+            max_ts,
+            10,
+        )
+        .len(),
+        1,
+        "async ResolveLock should stay pending while async scheduling is paused"
+    );
+    drop(schedule_guard);
+    assert!(
+        try_wait(
+            || {
+                let mut check_client = cluster.new_client();
+                let max_ts = check_client.get_ts().into_inner();
+                scan_locks_in_range(
+                    &mut check_client,
+                    key.as_slice(),
+                    i_to_key(22).as_slice(),
+                    max_ts,
+                    10,
+                )
+                .is_empty()
+            },
+            10
+        ),
+        "async ResolveLock should clear the lock after async scheduling resumes"
+    );
+    assert_eq!(
+        client
+            .get_key_version(&key, u64::MAX)
+            .expect("get committed key should succeed"),
+        Some(value)
+    );
+
+    cluster.stop();
+}
+
 #[test]
 fn test_async_region_resolve_lock_retries_after_leader_change() {
     test_util::init_log_for_test();
     let nodes = alloc_node_id_vec(3);
     let mut cluster = ServerCluster::new(nodes, |_, _| {});
+    for config in cluster.get_node_configs().values() {
+        assert_eq!(
+            config.storage.scheduler_async_resolve_lock_batch_interval,
+            ReadableDuration::millis(500)
+        );
+    }
     cluster.wait_region_replicated(&[], 3);
     let pd_client = cluster.get_pd_client();
     pd_client.disable_default_operator();

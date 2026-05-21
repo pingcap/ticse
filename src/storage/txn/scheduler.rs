@@ -97,10 +97,12 @@ use crate::{
         mvcc::{Error as MvccError, ErrorInner as MvccErrorInner, ReleasedLock},
         txn::{
             Error, ProcessResult,
-            async_batch_resolve_lock::{AsyncResolveLockTask, BatchAsyncResolveWorker},
+            async_batch_resolve_lock::{
+                AsyncResolveLockTask, BatchAsyncResolveWorker, duration_to_micros,
+            },
             commands::{
-                self, Command, ReleasedLocks, ResponsePolicy, WriteContext, WriteResult,
-                WriteResultLockInfo, txn_file, txn_file::TxnFileCommand,
+                self, Command, ReleasedLocks, ResolveLockReadPhase, ResponsePolicy, WriteContext,
+                WriteResult, WriteResultLockInfo, txn_file, txn_file::TxnFileCommand,
             },
             flow_controller::{FlowControlHelper, FlowController},
             latch::Lock,
@@ -384,6 +386,7 @@ struct SchedulerInner<L: LockManager> {
     txn_status_cache: TxnStatusCache,
 
     async_resolve_lock_task_tx: mpsc::Sender<AsyncResolveLockTask>,
+    async_resolve_lock_batch_interval_us: Arc<AtomicU64>,
 }
 
 #[inline]
@@ -659,7 +662,11 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         let sched_pending_write_threshold = config.scheduler_pending_write_threshold.0 as usize;
         let sched_pending_write_threshold_per_keyspace =
             per_keyspace_pending_write_threshold(sched_pending_write_threshold);
-        let (batch_resolve_worker, async_resolve_lock_task_tx) = BatchAsyncResolveWorker::new();
+        let async_resolve_lock_batch_interval_us = Arc::new(AtomicU64::new(duration_to_micros(
+            config.scheduler_async_resolve_lock_batch_interval.0,
+        )));
+        let (batch_resolve_worker, async_resolve_lock_task_tx) =
+            BatchAsyncResolveWorker::new(async_resolve_lock_batch_interval_us.clone());
         let inner = Arc::new(SchedulerInner {
             task_slots,
             latches: GlobalLatches::new(config.scheduler_concurrency),
@@ -687,6 +694,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             region_info_accessor,
             txn_status_cache: TxnStatusCache::new(config.txn_status_cache_capacity),
             async_resolve_lock_task_tx,
+            async_resolve_lock_batch_interval_us,
         });
 
         slow_log!(
@@ -725,7 +733,22 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             .store(limit, Ordering::Relaxed);
     }
 
+    pub fn get_async_resolve_lock_batch_interval(&self) -> Duration {
+        Duration::from_micros(
+            self.inner
+                .async_resolve_lock_batch_interval_us
+                .load(Ordering::Relaxed),
+        )
+    }
+
+    pub fn set_async_resolve_lock_batch_interval(&self, interval: Duration) {
+        self.inner
+            .async_resolve_lock_batch_interval_us
+            .store(duration_to_micros(interval), Ordering::Relaxed);
+    }
+
     pub(in crate::storage) fn run_cmd(&self, cmd: Command, callback: StorageCallback) {
+        let cmd = self.apply_async_resolve_lock_config(cmd);
         txn_debug!(
             trace_event::types::Category::ReqResp,
             "Scheduler::run_cmd";
@@ -775,6 +798,21 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             SchedulerTaskCallback::NormalRequestCallback(callback),
             None,
         );
+    }
+
+    fn apply_async_resolve_lock_config(&self, cmd: Command) -> Command {
+        if self.get_async_resolve_lock_batch_interval().is_zero() {
+            if let Command::ResolveLockAsync(cmd) = cmd {
+                return Command::ResolveLockReadPhase(ResolveLockReadPhase {
+                    ctx: cmd.ctx,
+                    deadline: cmd.deadline,
+                    txn_status: cmd.txn_status,
+                    scan_key: None,
+                    is_background: false,
+                });
+            }
+        }
+        cmd
     }
 
     fn check_leader(&self, region_id: u64) -> kv::Result<()> {
@@ -2608,6 +2646,37 @@ mod tests {
         let mut raw = ApiV2::get_txn_keyspace_prefix(keyspace_id);
         raw.extend(std::iter::repeat_n(fill, payload_len));
         Key::from_raw(&raw)
+    }
+
+    #[test]
+    fn test_async_resolve_lock_disabled_falls_back_to_normal_resolve() {
+        let (scheduler, _engine) = new_test_scheduler();
+        assert_eq!(
+            scheduler.get_async_resolve_lock_batch_interval(),
+            Duration::from_millis(500)
+        );
+
+        scheduler.set_async_resolve_lock_batch_interval(Duration::ZERO);
+        let cmd = commands::ResolveLockAsync::new(
+            vec![(TimeStamp::new(1), TimeStamp::new(2))]
+                .into_iter()
+                .collect(),
+            Context::default(),
+        )
+        .cmd;
+
+        let cmd = scheduler.apply_async_resolve_lock_config(cmd);
+        match cmd {
+            Command::ResolveLockReadPhase(cmd) => {
+                assert!(!cmd.is_background);
+                assert!(cmd.scan_key.is_none());
+                assert_eq!(
+                    cmd.txn_status.get(&TimeStamp::new(1)),
+                    Some(&TimeStamp::new(2))
+                );
+            }
+            other => panic!("unexpected command after fallback: {:?}", other),
+        }
     }
 
     #[test]

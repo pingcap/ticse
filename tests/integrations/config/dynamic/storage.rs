@@ -10,6 +10,7 @@ use tikv::{
         lock_manager::MockLockManager,
     },
 };
+use tikv_util::config::ReadableDuration;
 
 #[test]
 fn test_storage_cfg_update_txn_file_lock_limit() {
@@ -27,6 +28,10 @@ fn test_storage_cfg_update_txn_file_lock_limit() {
     .unwrap();
     let scheduler = storage.get_scheduler();
     assert_eq!(scheduler.get_max_txn_file_locks_per_region(), 1);
+    assert_eq!(
+        scheduler.get_async_resolve_lock_batch_interval(),
+        ReadableDuration::millis(500).0
+    );
 
     let cfg_controller = ConfigController::new(cfg);
     cfg_controller.register(
@@ -61,5 +66,20 @@ fn test_storage_cfg_update_txn_file_lock_limit() {
             .storage
             .max_txn_file_locks_per_region,
         0
+    );
+
+    cfg_controller
+        .update_config("storage.scheduler-async-resolve-lock-batch-interval", "0s")
+        .unwrap();
+    assert_eq!(
+        scheduler.get_async_resolve_lock_batch_interval(),
+        ReadableDuration::ZERO.0
+    );
+    assert_eq!(
+        cfg_controller
+            .get_current()
+            .storage
+            .scheduler_async_resolve_lock_batch_interval,
+        ReadableDuration::ZERO
     );
 }
