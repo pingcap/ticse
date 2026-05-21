@@ -1,7 +1,7 @@
 // Copyright 2020 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2022 PingCAP, Inc.
 // #[PerformanceCriticalPath]
-use kvproto::kvrpcpb::ExtraOp;
+use kvproto::kvrpcpb::{ExtraOp, WriteConflictReason};
 use resource_metering::record_network_out_bytes;
 use tikv_kv::Modify;
 use txn_types::{Key, OldValues, ReqType, TimeStamp, TxnExtra, insert_old_value_if_resolved};
@@ -97,7 +97,7 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for AcquirePessim
         let total_keys = keys.len();
         let mut res = PessimisticLockResults::with_capacity(total_keys);
         let mut encountered_locks = vec![];
-        let mut updated_shared_lock_info = None;
+        let mut shrink_only_retry_error = None;
         let need_old_value = context.extra_op == ExtraOp::ReadOldValue;
         let mut old_values = OldValues::default();
         for (k, should_not_exist, is_shared_lock) in keys {
@@ -165,7 +165,16 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for AcquirePessim
                     txn.put_shared_locks(k, &shared_locks, false);
                     old_values.clear();
                     res.0.clear();
-                    updated_shared_lock_info = Some(shared_locks.into_lock_info(locked_raw_key));
+                    shrink_only_retry_error = Some(StorageError::from(Error::from(
+                        MvccError::from(MvccErrorInner::WriteConflict {
+                            start_ts,
+                            conflict_start_ts: TimeStamp::zero(),
+                            conflict_commit_ts: TimeStamp::zero(),
+                            key: locked_raw_key,
+                            primary: self.primary.clone(),
+                            reason: WriteConflictReason::PessimisticRetry,
+                        }),
+                    )));
                     break;
                 }
                 Err(e) => return Err(Error::from(e)),
@@ -195,10 +204,8 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for AcquirePessim
                 res = Err(err)
             }
         }
-        if let Some(lock_info) = updated_shared_lock_info {
-            res = Err(StorageError::from(Error::from(MvccError::from(
-                MvccErrorInner::KeyIsLocked(lock_info),
-            ))));
+        if let Some(err) = shrink_only_retry_error {
+            res = Err(err);
         }
 
         let rows = if res.is_ok() { total_keys } else { 0 };
