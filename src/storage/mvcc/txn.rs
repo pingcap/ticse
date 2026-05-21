@@ -151,6 +151,17 @@ impl MvccTxn {
         self.modifies.push(Modify::PessimisticLock(key, lock))
     }
 
+    pub(crate) fn put_pessimistic_lock_with_shared_lifecycle(
+        &mut self,
+        key: Key,
+        lock: PessimisticLock,
+    ) {
+        self.mark_shared_lock_lifecycle();
+        let write = Modify::Put(CF_LOCK, key, lock.into_lock().to_bytes());
+        self.write_size += write.size();
+        self.modifies.push(write);
+    }
+
     pub(crate) fn put_shared_locks(&mut self, key: Key, shared_locks: &SharedLocks, is_new: bool) {
         self.mark_shared_lock_lifecycle();
         if is_new {

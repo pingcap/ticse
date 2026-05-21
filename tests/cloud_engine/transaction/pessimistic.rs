@@ -4,7 +4,7 @@ use std::{thread, time::Duration};
 
 use kvproto::{
     deadlock::WaitForEntry,
-    kvrpcpb::{ApiVersion, Assertion, Context, GetLockWaitInfoRequest, Op},
+    kvrpcpb::{ApiVersion, Assertion, Context, GetLockWaitInfoRequest, Op, WriteConflictReason},
 };
 use test_cloud_server::{
     ServerCluster,
@@ -1027,6 +1027,148 @@ fn test_get_lock_wait_info_filters_by_keyspace() {
         assert_eq!(txn_4_errors.len(), 1);
         assert!(txn_3_errors[0].has_conflict(), "{:?}", txn_3_errors);
         assert!(txn_4_errors[0].has_conflict(), "{:?}", txn_4_errors);
+
+        cluster.stop();
+    }
+}
+
+#[test]
+fn test_shared_lock_upgrade_fast_path_and_first_retry() {
+    test_util::init_log_for_test();
+    for pipelined in [true, false] {
+        let mut cluster = ServerCluster::new(alloc_node_id_vec(1), |_, cfg| {
+            cfg.pessimistic_txn.pipelined = pipelined;
+        });
+        cluster.wait_region_replicated(&[], 1);
+        let mut client = cluster.new_client();
+        let keyspace_id = api_version::ApiV2::get_u32_keyspace_id_by_key(&i_to_key(0)).unwrap();
+        client.split_keyspace(keyspace_id);
+
+        let key_fast = i_to_key(40);
+        let pk_fast = i_to_key(41);
+        let start_ts_fast = client.get_ts();
+        let for_update_ts_fast = client.get_ts();
+
+        client
+            .kv_pessimistic_lock(
+                pk_fast.clone().into(),
+                vec![pk_fast.clone().into()],
+                start_ts_fast,
+                3000,
+                for_update_ts_fast,
+                None,
+            )
+            .unwrap();
+        client
+            .kv_shared_pessimistic_lock(
+                pk_fast.clone().into(),
+                vec![key_fast.clone().into()],
+                start_ts_fast,
+                3000,
+                for_update_ts_fast,
+                None,
+            )
+            .unwrap();
+
+        if pipelined {
+            thread::sleep(Duration::from_millis(100));
+        }
+
+        let (_, fast_errors) = client
+            .kv_pessimistic_lock(
+                pk_fast.clone().into(),
+                vec![key_fast.clone().into()],
+                start_ts_fast,
+                3000,
+                for_update_ts_fast,
+                None,
+            )
+            .unwrap();
+        assert!(fast_errors.is_empty(), "{:?}", fast_errors);
+        if pipelined {
+            thread::sleep(Duration::from_millis(100));
+        }
+        must_locked_with_properties(
+            &mut client,
+            &key_fast,
+            &pk_fast,
+            start_ts_fast,
+            LockType::Pessimistic,
+        );
+
+        let key_retry = i_to_key(42);
+        let pk_retry_1 = i_to_key(43);
+        let pk_retry_2 = i_to_key(44);
+        let start_ts_retry_1 = client.get_ts();
+        let for_update_ts_retry_1 = client.get_ts();
+        client
+            .kv_pessimistic_lock(
+                pk_retry_1.clone().into(),
+                vec![pk_retry_1.clone().into()],
+                start_ts_retry_1,
+                3000,
+                for_update_ts_retry_1,
+                None,
+            )
+            .unwrap();
+        client
+            .kv_shared_pessimistic_lock(
+                pk_retry_1.clone().into(),
+                vec![key_retry.clone().into()],
+                start_ts_retry_1,
+                3000,
+                for_update_ts_retry_1,
+                None,
+            )
+            .unwrap();
+
+        let start_ts_retry_2 = client.get_ts();
+        let for_update_ts_retry_2 = client.get_ts();
+        client
+            .kv_pessimistic_lock(
+                pk_retry_2.clone().into(),
+                vec![pk_retry_2.clone().into()],
+                start_ts_retry_2,
+                3000,
+                for_update_ts_retry_2,
+                None,
+            )
+            .unwrap();
+        client
+            .kv_shared_pessimistic_lock(
+                pk_retry_2.clone().into(),
+                vec![key_retry.clone().into()],
+                start_ts_retry_2,
+                3000,
+                for_update_ts_retry_2,
+                None,
+            )
+            .unwrap();
+
+        if pipelined {
+            thread::sleep(Duration::from_millis(100));
+        }
+
+        let store_id = client.get_stores()[0];
+        let (_, retry_errors) = client
+            .kv_pessimistic_lock(
+                pk_retry_1.clone().into(),
+                vec![key_retry.clone().into()],
+                start_ts_retry_1,
+                3000,
+                for_update_ts_retry_1,
+                None,
+            )
+            .unwrap();
+        assert_eq!(retry_errors.len(), 1, "{:?}", retry_errors);
+        assert!(retry_errors[0].has_conflict(), "{:?}", retry_errors);
+        assert_eq!(
+            retry_errors[0].get_conflict().get_reason(),
+            WriteConflictReason::PessimisticRetry
+        );
+        assert!(
+            get_lock_wait_info_entries(&client, store_id, ApiVersion::V2, keyspace_id).is_empty()
+        );
 
         cluster.stop();
     }
