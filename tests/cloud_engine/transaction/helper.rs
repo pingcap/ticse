@@ -24,6 +24,7 @@ pub fn must_locked_with_properties(
         LockType::Lock => kvrpcpb::Op::Lock,
         LockType::Delete => kvrpcpb::Op::Del,
         LockType::Pessimistic => kvrpcpb::Op::PessimisticLock,
+        LockType::Shared => kvrpcpb::Op::SharedLock,
     };
 
     let mut mvcc_info = get_mvcc_info(client, key).expect("MVCC info not found for locked key");
@@ -161,6 +162,15 @@ pub fn new_lock_mutation(key: Vec<u8>) -> Mutation {
         key: key.into(),
         value: vec![].into(),
         op: kvrpcpb::Op::Lock,
+        ..Default::default()
+    }
+}
+
+pub fn new_shared_lock_mutation(key: Vec<u8>) -> Mutation {
+    Mutation {
+        key: key.into(),
+        value: vec![].into(),
+        op: kvrpcpb::Op::SharedLock,
         ..Default::default()
     }
 }

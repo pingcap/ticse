@@ -2307,7 +2307,7 @@ mod tests {
             let (_, val) = txn_file.get_value(key.as_ref(), &mut outer_owner);
             if i % 2 == 0 {
                 assert!(val.is_valid());
-                let lock = txn_types::Lock::parse(val.get_value()).unwrap();
+                let lock = txn_types::parse_non_shared_lock(val.get_value()).unwrap();
                 check_lock(&lock, i);
             } else {
                 assert!(!val.is_valid());
@@ -2320,7 +2320,7 @@ mod tests {
             let key = kb.i_to_inner_key(i);
             assert_eq!(iter.key(), key.as_ref());
             let val = iter.value();
-            let lock = txn_types::Lock::parse(val.get_value()).unwrap();
+            let lock = txn_types::parse_non_shared_lock(val.get_value()).unwrap();
             check_lock(&lock, i);
             i += 2;
             iter.next();
