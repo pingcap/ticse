@@ -666,7 +666,9 @@ impl Applier {
         delete_lock: bool,
     ) {
         if start_ts == 0 {
-            // start_ts == 0 means delete_lock only.
+            // start_ts == 0 means delete_lock only. cloud_server also reuses
+            // this existing encoding when a `kv_commit` request needs to clean
+            // up a stale pessimistic lock without creating a write record.
             assert!(delete_lock);
         } else {
             let rollback_key = mvcc::encode_extra_txn_status_key(key, start_ts);
