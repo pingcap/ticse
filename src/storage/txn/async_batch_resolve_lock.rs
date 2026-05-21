@@ -961,6 +961,11 @@ impl BatchAsyncResolveWorker {
                 let pending_batch_max_txn_count = self.pending_batch_max_txn_count;
                 let has_pending_batch = self.queue.has_pending_batch(&ctx);
                 if pending_batch_count >= max_pending_batch_count && !has_pending_batch {
+                    // This is a rare memory-protection guard for the
+                    // best-effort background path. A foreground success only
+                    // means the signal reached the worker channel; the worker
+                    // may still drop it later if accepting a new batch would
+                    // grow the pending queue beyond the safety limit.
                     ASYNC_RESOLVE_LOCK_BG_SCHEDULE_COUNTER_VEC_STATIC
                         .get(AsyncResolveLockBgScheduleType::task_dropped)
                         .inc();

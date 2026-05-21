@@ -49,6 +49,10 @@ impl<S: Snapshot + 'static> ReadCommand<S> for ResolveLockAsync {
         if self.txn_status.is_empty() {
             return Ok(ProcessResult::Res);
         }
+        // A successful foreground response for this command only means the
+        // region-level resolve signal has been accepted for best-effort
+        // background processing. The actual scan and resolve run later and can
+        // still fail due to stale leader/epoch or other region errors.
         Ok(ProcessResult::AsyncResolveLockTask {
             task: AsyncResolveLockTask::new(self.ctx, self.txn_status),
         })

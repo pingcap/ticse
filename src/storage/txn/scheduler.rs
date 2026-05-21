@@ -1188,6 +1188,10 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             ProcessResult::AsyncResolveLockTask { task } => {
                 let pr = match self.inner.async_resolve_lock_task_tx.try_send(task) {
                     Ok(()) => {
+                        // Foreground success means the async resolve signal is
+                        // enqueued to TiKV's background worker, not that the
+                        // lock has been resolved or that later background
+                        // processing is guaranteed to succeed.
                         ASYNC_RESOLVE_LOCK_DISPATCH_COUNTER_VEC_STATIC
                             .get(AsyncResolveLockDispatchResult::ok)
                             .inc();
