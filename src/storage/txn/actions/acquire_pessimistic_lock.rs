@@ -96,6 +96,7 @@ pub async fn acquire_pessimistic_lock<S: Snapshot>(
 
     let mut val = None;
     let mut current_shared_locks = None;
+    let mut upgrading_from_self_shared_lock = false;
     if let Some(lock_or_shared) = reader.load_lock(&key)? {
         match lock_or_shared {
             Either::Left(lock) => {
@@ -121,15 +122,37 @@ pub async fn acquire_pessimistic_lock<S: Snapshot>(
                 )
                 .await;
             }
-            Either::Right(shared_locks) => {
+            Either::Right(mut shared_locks) => {
                 if !is_shared_lock_req {
-                    if !shared_locks.is_shrink_only() {
-                        return Err(ErrorInner::NotInShrinkMode(shared_locks).into());
+                    if shared_locks.contains_start_ts(reader.start_ts) {
+                        if shared_locks.len() == 1 {
+                            let sub_lock = shared_locks
+                                .get_lock(&reader.start_ts)
+                                .map_err(crate::storage::mvcc::Error::from)?
+                                .expect("shared lock entry must exist for the current transaction");
+                            if sub_lock.lock_type != LockType::Pessimistic {
+                                return Err(ErrorInner::LockTypeNotMatch {
+                                    start_ts: reader.start_ts,
+                                    key: key.into_raw()?,
+                                    pessimistic: false,
+                                }
+                                .into());
+                            }
+                            upgrading_from_self_shared_lock = true;
+                        } else if !shared_locks.is_shrink_only() {
+                            return Err(ErrorInner::NotInShrinkMode(shared_locks).into());
+                        } else {
+                            return Err(ErrorInner::KeyIsLocked(
+                                shared_locks.into_lock_info(key.into_raw()?),
+                            )
+                            .into());
+                        }
+                    } else {
+                        return Err(ErrorInner::KeyIsLocked(
+                            shared_locks.into_lock_info(key.into_raw()?),
+                        )
+                        .into());
                     }
-                    return Err(ErrorInner::KeyIsLocked(
-                        shared_locks.into_lock_info(key.into_raw()?),
-                    )
-                    .into());
                 }
                 if shared_locks.contains_start_ts(reader.start_ts) {
                     return handle_existing_shared_lock(
@@ -344,6 +367,8 @@ pub async fn acquire_pessimistic_lock<S: Snapshot>(
                 .insert_lock(lock.into_lock())
                 .map_err(crate::storage::mvcc::Error::from)?;
             txn.put_shared_locks(key, &shared_locks, is_new);
+        } else if upgrading_from_self_shared_lock {
+            txn.put_pessimistic_lock_with_shared_lifecycle(key, lock);
         } else {
             txn.put_pessimistic_lock(key, lock);
         }
