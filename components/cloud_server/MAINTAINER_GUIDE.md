@@ -167,6 +167,8 @@ These are configured to isolate workloads and avoid starvation.
 Thread pools used by cloud_server.
 - gRPC worker threads (grpcio env, sized by cpu_cores quota and grpc_concurrency_factor).
 - Read pools (unified read pool, tokio or yatp based).
+- Scheduler worker pool, which defaults to a dedicated pool and only reuses
+  the unified read pool when `storage.use-separated-scheduler-pool` is false.
 - Debug thread pool (used by diagnostics).
 - Status server runtime thread pool (HTTP server).
 - Import SST runtime (per importer).
@@ -246,6 +248,8 @@ Key steps.
 - Initialize concurrency manager using PD TSO.
 - Create quota limiter and resource controller.
 - Start overload protector worker in a background thread.
+- Lock in the `tikv_store_size_bytes` label schema via `init_store_size_metric`
+  before any emit. 
 
 Design rationale.
 - Config validation happens before engine open to prevent wrong path usage.

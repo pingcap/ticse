@@ -250,6 +250,7 @@ members = [
     "components/concurrency_manager",
     "components/encryption",
     "components/encryption/export",
+    "components/encryption_conf_change",
     "components/error_code",
     "components/external_storage",
     "components/external_storage/export",
@@ -334,6 +335,7 @@ crc32c = { version = "=0.6.8" }
 crossbeam = { version = "0.8", default-features = true }
 encryption = { path = "components/encryption", default-features = false }
 encryption_export = { path = "components/encryption/export", default-features = false }
+encryption_conf_change = { path = "components/encryption_conf_change" }
 engine_rocks = { path = "components/engine_rocks", default-features = false }
 engine_traits = { path = "components/engine_traits", default-features = false }
 error_code = { path = "components/error_code", default-features = false }
@@ -419,7 +421,7 @@ slog = { version = "2.3", features = [
 ], default-features = true }
 slog-global = { git = "https://github.com/breeswish/slog-global.git", rev = "d592f88e4dbba5eb439998463054f1a44fbf17b9", default-features = true }
 tipb = { git = "https://github.com/pingcap/tipb.git" }
-tikv-client = { git = "https://github.com/tikv/client-rust.git", rev = "9d9b680fb9daaae21dfbe9c4e7bcc9e796ba59cf", default-features = false }
+tikv-client = { git = "https://github.com/tikv/client-rust.git", rev = "6501047f52f63b86733491d4f9f8ba58f0041417", default-features = false }
 kvproto = { git = "https://github.com/pingcap/kvproto.git" }
 yatp = { git = "https://github.com/tikv/yatp.git", branch = "master", default-features = true }
 tokio-timer = { git = "https://github.com/tikv/tokio", branch = "tokio-timer-hotfix", default-features = true }
