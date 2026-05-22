@@ -287,10 +287,28 @@ impl<L: LockManager> LockWaitQueues<L> {
 
         if lock_wait_entry.is_lock_upgrade_wait {
             if key_state.value().pending_upgrader_token.is_some() {
-                let lock_info = key_state.current_lock.clone();
+                let owner_start_ts = key_state
+                    .value()
+                    .pending_upgrader_start_ts
+                    .unwrap_or(lock_wait_entry.parameters.start_ts);
+                let reason = if owner_start_ts == lock_wait_entry.parameters.start_ts {
+                    kvrpcpb::LockUpgradeConflictReason::DuplicateInFlight
+                } else {
+                    kvrpcpb::LockUpgradeConflictReason::SecondUpgrader
+                };
+                let key = lock_wait_entry.key.clone().into_raw().unwrap();
                 drop(key_state);
                 let cb = lock_wait_entry.key_cb.unwrap().into_inner();
-                cb(Err(Self::make_key_is_locked_error(lock_info).into()), true);
+                cb(
+                    Err(Self::make_lock_upgrade_conflict_error(
+                        key,
+                        lock_wait_entry.parameters.start_ts,
+                        owner_start_ts,
+                        reason,
+                    )
+                    .into()),
+                    true,
+                );
                 return false;
             }
             key_state.pending_upgrader_start_ts = Some(lock_wait_entry.parameters.start_ts);
@@ -313,9 +331,19 @@ impl<L: LockManager> LockWaitQueues<L> {
         true
     }
 
-    fn make_key_is_locked_error(lock_info: kvrpcpb::LockInfo) -> StorageError {
+    fn make_lock_upgrade_conflict_error(
+        key: Vec<u8>,
+        start_ts: TimeStamp,
+        owner_start_ts: TimeStamp,
+        reason: kvrpcpb::LockUpgradeConflictReason,
+    ) -> StorageError {
         StorageError::from(TxnError::from(MvccError::from(
-            MvccErrorInner::KeyIsLocked(lock_info),
+            MvccErrorInner::LockUpgradeConflict {
+                start_ts,
+                owner_start_ts,
+                key,
+                reason,
+            },
         )))
     }
 
@@ -1177,11 +1205,27 @@ mod tests {
         }
     }
 
-    fn expect_key_is_locked(err: &StorageError) {
+    fn expect_lock_upgrade_conflict(
+        err: &StorageError,
+        expect_start_ts: impl Into<TimeStamp>,
+        expect_owner_start_ts: impl Into<TimeStamp>,
+        expect_key: &[u8],
+        expect_reason: kvrpcpb::LockUpgradeConflictReason,
+    ) {
         match &*err.0 {
             StorageErrorInner::Txn(TxnError(box TxnErrorInner::Mvcc(MvccError(
-                box MvccErrorInner::KeyIsLocked(_),
-            )))) => {}
+                box MvccErrorInner::LockUpgradeConflict {
+                    start_ts,
+                    owner_start_ts,
+                    key,
+                    reason,
+                },
+            )))) => {
+                assert_eq!(*start_ts, expect_start_ts.into());
+                assert_eq!(*owner_start_ts, expect_owner_start_ts.into());
+                assert_eq!(key, expect_key);
+                assert_eq!(*reason, expect_reason);
+            }
             e => panic!("unexpected error: {:?}", e),
         }
     }
@@ -1555,7 +1599,48 @@ mod tests {
             .wait_for_result_timeout(Duration::from_secs(1))
             .expect("second upgrader should not be queued")
             .unwrap_err();
-        expect_key_is_locked(&err.0);
+        expect_lock_upgrade_conflict(
+            &err.0,
+            20,
+            10,
+            b"k-upgrade",
+            kvrpcpb::LockUpgradeConflictReason::SecondUpgrader,
+        );
+        assert!(
+            first
+                .wait_for_result_timeout(Duration::from_millis(100))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn test_shared_lock_upgrade_duplicate_in_flight_returns_typed_conflict() {
+        let queues = LockWaitQueues::new(MockLockManager::new());
+
+        let first = queues.mock_upgrade_wait(b"k-duplicate", 10, 5);
+        let duplicate = queues.mock_upgrade_wait(b"k-duplicate", 10, 5);
+
+        assert_eq!(queues.get_queue_length_of_key(b"k-duplicate"), 1);
+        let pending = queues.pending_upgrader(b"k-duplicate").unwrap();
+        assert_eq!(pending.0, 10.into());
+        assert_eq!(pending.1, first.token);
+
+        let err = duplicate
+            .wait_for_result_timeout(Duration::from_secs(1))
+            .expect("duplicate upgrader should not be queued")
+            .unwrap_err();
+        expect_lock_upgrade_conflict(
+            &err.0,
+            10,
+            10,
+            b"k-duplicate",
+            kvrpcpb::LockUpgradeConflictReason::DuplicateInFlight,
+        );
+        assert!(
+            first
+                .wait_for_result_timeout(Duration::from_millis(100))
+                .is_none()
+        );
     }
 
     #[test]
