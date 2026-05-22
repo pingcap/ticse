@@ -1095,6 +1095,32 @@ fn test_shared_lock_upgrade_fast_path_and_first_retry() {
             start_ts_fast,
             LockType::Pessimistic,
         );
+        let shared_after_upgrade_start_ts = client.get_ts();
+        let shared_after_upgrade_for_update_ts = client.get_ts();
+        let (_, shared_after_upgrade_errors) = client
+            .kv_shared_pessimistic_lock(
+                pk_fast.clone().into(),
+                vec![key_fast.clone().into()],
+                shared_after_upgrade_start_ts,
+                3000,
+                shared_after_upgrade_for_update_ts,
+                Some(1),
+            )
+            .unwrap();
+        assert_eq!(
+            shared_after_upgrade_errors.len(),
+            1,
+            "{:?}",
+            shared_after_upgrade_errors
+        );
+        assert!(
+            shared_after_upgrade_errors[0].has_locked(),
+            "{:?}",
+            shared_after_upgrade_errors
+        );
+        let upgraded_lock = shared_after_upgrade_errors[0].get_locked();
+        assert_eq!(upgraded_lock.get_lock_type(), Op::PessimisticLock);
+        assert_eq!(upgraded_lock.get_shared_lock_infos().len(), 0);
 
         let key_retry = i_to_key(42);
         let pk_retry_1 = i_to_key(43);
