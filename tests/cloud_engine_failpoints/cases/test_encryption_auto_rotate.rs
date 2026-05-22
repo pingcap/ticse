@@ -1,0 +1,282 @@
+// Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
+
+use std::{thread, time::Duration};
+
+use cloud_encryption::KeyspaceEncryptionConfig;
+use encryption_conf_change::{
+    EncryptionConfChangeManager, OwnerCheckMode,
+    KEYSPACE_CONFIG_ENCRYPTION_META_DATA_ROTATION_PERIOD,
+};
+use kvenginepb::EncryptionMeta;
+use pd_client::PdClient;
+use protobuf::Message;
+use test_cloud_server::{
+    alloc_node_id_vec, oss::prepare_dfs, try_wait, ServerCluster, ServerClusterBuilder,
+};
+use tikv::config::TikvConfig;
+use tikv_util::info;
+use tokio::runtime::Runtime;
+
+use super::new_security_config;
+
+const AUTO_ROTATE_FAILPOINT: &str = "mock_cmek_auto_rotate_check_interval";
+const AUTO_ROTATE_MIN_PERIOD_FAILPOINT: &str = "mock_cmek_auto_rotate_min_rotation_period";
+
+fn create_keyspace_meta(cluster: &ServerCluster, keyspace_id: u32, runtime: &Runtime) {
+    runtime.block_on(cluster.keyspace_manager().create_single_keyspace(
+        keyspace_id,
+        format!("ks{keyspace_id}"),
+        &Default::default(),
+        false,
+    ));
+}
+
+fn wait_for_anchor_region_ready(
+    cluster: &ServerCluster,
+    node_id: u16,
+    pd_client: &dyn PdClient,
+    keyspace_id: u32,
+) -> u64 {
+    let ok = try_wait(
+        || {
+            let kvengine = cluster.get_kvengine(node_id);
+            let ks_start_key = api_version::ApiV2::get_keyspace_prefix_by_id(keyspace_id);
+            let encoded_key = txn_types::Key::from_raw(&ks_start_key).into_encoded();
+            if let Ok(region) = pd_client.get_region(&encoded_key) {
+                if let Some(shard) = kvengine.get_shard(region.get_id()) {
+                    return shard.get_property(kvengine::ENCRYPTION_META_KEY).is_some();
+                }
+            }
+            false
+        },
+        30,
+    );
+    assert!(ok, "anchor region should have encryption meta");
+    let ks_start_key = api_version::ApiV2::get_keyspace_prefix_by_id(keyspace_id);
+    let encoded_key = txn_types::Key::from_raw(&ks_start_key).into_encoded();
+    pd_client.get_region(&encoded_key).unwrap().get_id()
+}
+
+fn read_shard_current_file_id(cluster: &ServerCluster, node_id: u16, region_id: u64) -> u64 {
+    let kvengine = cluster.get_kvengine(node_id);
+    let shard = kvengine.get_shard(region_id).unwrap();
+    let meta_bytes = shard
+        .get_property(kvengine::ENCRYPTION_META_KEY)
+        .expect("Shard should have encryption meta");
+    let mut meta = EncryptionMeta::default();
+    meta.merge_from_bytes(&meta_bytes).unwrap();
+    meta.get_current().get_file_id()
+}
+
+/// End-to-end test of the per-keyspace CMEK data-key auto-rotate loop driven
+/// by the anchor region leader.
+///
+/// Sketch:
+/// 1. Arm the `mock_cmek_auto_rotate_check_interval` failpoint so the loop
+///    ticks every 50ms instead of once a day. The loop's first wake-up is now
+///    jittered, but it is capped by the same failpoint-controlled interval.
+/// 2. Bring up a one-node cluster with CMEK enabled on the keyspace; the
+///    keyspace's initial encryption meta has `current_file_id = F0`.
+/// 3. Wait a little over the rotation period so the data key is old enough to
+///    exceed `max_data_key_age` when the loop asks to rotate.
+/// 4. Write `encryption_meta_data_rotation_period=1s` into PD — this is the
+///    only switch that turns auto rotation on for the keyspace.
+/// 5. Assert the auto loop rotates at least once: PD's `current_file_id`
+///    advances past `F0` and `next_file_id` falls back to 0 (finalized).
+/// 6. Assert the shard picks up the new `current_file_id` too.
+#[test]
+fn test_cmek_data_key_auto_rotate_end_to_end() {
+    test_util::init_log_for_test();
+    // NB: the cloud_engine_failpoints runner already wraps each test with
+    // `fail::FailScenario::setup()` via `test_util::run_failpoint_tests`;
+    // calling it again here would deadlock on the registry mutex.
+
+    let keyspace_id = 1u32;
+
+    // Arm the tick-interval failpoint **before** the cluster starts so the
+    // anchor-region leader's auto-rotate loop caps both its first wake-up and
+    // later cadence at 50ms instead of the production 24-hour interval.
+    fail::cfg(AUTO_ROTATE_FAILPOINT, "return(50)").unwrap();
+    fail::cfg(AUTO_ROTATE_MIN_PERIOD_FAILPOINT, "return(0)").unwrap();
+
+    let (_base_dir, mut oss, dfs_config) = prepare_dfs("test_cmek_auto_rotate");
+    let nodes = alloc_node_id_vec(1);
+    let dfs_config_clone = dfs_config.clone();
+
+    let cluster = ServerClusterBuilder::new(nodes.clone(), move |_, conf: &mut TikvConfig| {
+        conf.dfs = dfs_config_clone.clone();
+        conf.security = new_security_config();
+    })
+    .pd_server_cnt(1)
+    .build();
+
+    let node_id = nodes[0];
+    let pd_client = cluster.get_pd_client();
+    let runtime = Runtime::new().unwrap();
+
+    // `load_keyspace_encryption_status_from_pd` goes through PD's keyspace
+    // manager; `set_keyspace_encryption` alone does not register the
+    // keyspace meta there, so the auto-rotate loop would see
+    // `KeyspaceNotFound` forever without this.
+    create_keyspace_meta(&cluster, keyspace_id, &runtime);
+
+    let encryption_cfg = KeyspaceEncryptionConfig {
+        enabled: true,
+        cmek_id: Some("random".into()),
+        vendor: Some("test".into()),
+        ..Default::default()
+    };
+    pd_client
+        .set_keyspace_encryption(keyspace_id, encryption_cfg)
+        .unwrap();
+
+    let mut client = cluster.new_client();
+    client.split_keyspaces(keyspace_id..keyspace_id + 1);
+    cluster.wait_pd_region_count(3);
+
+    let region_id =
+        wait_for_anchor_region_ready(&cluster, node_id, pd_client.as_ref(), keyspace_id);
+    let baseline_file_id = read_shard_current_file_id(&cluster, node_id, region_id);
+    info!(
+        "initial shard current_file_id before auto rotation: {}",
+        baseline_file_id
+    );
+
+    // Give the initial data key enough age to pass `max_data_key_age=1s` when
+    // the loop eventually calls `derive_rotate_data_key`.
+    thread::sleep(Duration::from_millis(1500));
+
+    let mut patch = std::collections::HashMap::new();
+    patch.insert(
+        KEYSPACE_CONFIG_ENCRYPTION_META_DATA_ROTATION_PERIOD.to_owned(),
+        Some("1s".to_owned()),
+    );
+    runtime
+        .block_on(pd_client.patch_keyspace_config(keyspace_id, patch, None))
+        .unwrap();
+
+    let mgr = EncryptionConfChangeManager::new(pd_client.clone(), OwnerCheckMode::Disabled);
+    let auto_ok = try_wait(
+        || {
+            let status = match mgr.load_keyspace_encryption_status_from_pd(keyspace_id) {
+                Ok(s) => s,
+                Err(_) => return false,
+            };
+            status.meta_state.current_file_id > baseline_file_id
+                && status.meta_state.next_file_id == 0
+        },
+        30,
+    );
+    assert!(
+        auto_ok,
+        "PD current_file_id should advance past {} via auto rotation",
+        baseline_file_id,
+    );
+
+    let new_file_id = mgr
+        .load_keyspace_encryption_status_from_pd(keyspace_id)
+        .unwrap()
+        .meta_state
+        .current_file_id;
+    info!("auto rotation advanced current_file_id to {}", new_file_id);
+
+    let shard_ok = try_wait(
+        || read_shard_current_file_id(&cluster, node_id, region_id) == new_file_id,
+        30,
+    );
+    assert!(shard_ok, "shard current_file_id should track PD");
+
+    fail::remove(AUTO_ROTATE_FAILPOINT);
+    fail::remove(AUTO_ROTATE_MIN_PERIOD_FAILPOINT);
+
+    drop(cluster);
+    oss.graceful_shutdown();
+}
+
+/// Verifies that when the configured rotation period is shorter than the
+/// background loop's regular cadence, the next idle check is still bounded by
+/// the rotation period rather than the larger regular interval.
+#[test]
+fn test_cmek_data_key_auto_rotate_idle_check_uses_rotation_period() {
+    test_util::init_log_for_test();
+
+    let keyspace_id = 1u32;
+
+    // Start with a short cadence so the first wake-up happens quickly and the
+    // loop is definitely running before we stretch later checks out.
+    fail::cfg(AUTO_ROTATE_FAILPOINT, "return(50)").unwrap();
+    fail::cfg(AUTO_ROTATE_MIN_PERIOD_FAILPOINT, "return(0)").unwrap();
+
+    let (_base_dir, mut oss, dfs_config) =
+        prepare_dfs("test_cmek_auto_rotate_idle_check_uses_rotation_period");
+    let nodes = alloc_node_id_vec(1);
+    let dfs_config_clone = dfs_config.clone();
+
+    let cluster = ServerClusterBuilder::new(nodes.clone(), move |_, conf: &mut TikvConfig| {
+        conf.dfs = dfs_config_clone.clone();
+        conf.security = new_security_config();
+    })
+    .pd_server_cnt(1)
+    .build();
+
+    let node_id = nodes[0];
+    let pd_client = cluster.get_pd_client();
+    let runtime = Runtime::new().unwrap();
+
+    create_keyspace_meta(&cluster, keyspace_id, &runtime);
+
+    let encryption_cfg = KeyspaceEncryptionConfig {
+        enabled: true,
+        cmek_id: Some("random".into()),
+        vendor: Some("test".into()),
+        ..Default::default()
+    };
+    pd_client
+        .set_keyspace_encryption(keyspace_id, encryption_cfg)
+        .unwrap();
+
+    let mut client = cluster.new_client();
+    client.split_keyspaces(keyspace_id..keyspace_id + 1);
+    cluster.wait_pd_region_count(3);
+
+    let region_id =
+        wait_for_anchor_region_ready(&cluster, node_id, pd_client.as_ref(), keyspace_id);
+    let baseline_file_id = read_shard_current_file_id(&cluster, node_id, region_id);
+
+    // After the loop is known to exist, widen the regular cadence to 5s. The
+    // configured rotation period below is only 1s, so a correct implementation
+    // must still re-check within ~1s instead of sleeping for the full 5s.
+    fail::cfg(AUTO_ROTATE_FAILPOINT, "return(5000)").unwrap();
+
+    let mut patch = std::collections::HashMap::new();
+    patch.insert(
+        KEYSPACE_CONFIG_ENCRYPTION_META_DATA_ROTATION_PERIOD.to_owned(),
+        Some("1s".to_owned()),
+    );
+    runtime
+        .block_on(pd_client.patch_keyspace_config(keyspace_id, patch, None))
+        .unwrap();
+
+    let mgr = EncryptionConfChangeManager::new(pd_client.clone(), OwnerCheckMode::Disabled);
+    let auto_ok = try_wait(
+        || {
+            let status = match mgr.load_keyspace_encryption_status_from_pd(keyspace_id) {
+                Ok(s) => s,
+                Err(_) => return false,
+            };
+            status.meta_state.current_file_id > baseline_file_id
+                && status.meta_state.next_file_id == 0
+        },
+        4,
+    );
+    assert!(
+        auto_ok,
+        "auto rotation should re-check based on the 1s rotation period instead of the 5s regular cadence",
+    );
+
+    fail::remove(AUTO_ROTATE_FAILPOINT);
+    fail::remove(AUTO_ROTATE_MIN_PERIOD_FAILPOINT);
+
+    drop(cluster);
+    oss.graceful_shutdown();
+}

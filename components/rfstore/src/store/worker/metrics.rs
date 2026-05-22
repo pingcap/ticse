@@ -37,4 +37,15 @@ lazy_static! {
         &["type"]
     )
     .unwrap();
+    pub static ref CMEK_AUTO_ROTATE_TASKS: IntGauge = register_int_gauge!(
+        "rfstore_cmek_auto_rotate_tasks",
+        "Number of running CMEK auto-rotate tasks on this store.",
+    )
+    .unwrap();
+    pub static ref CMEK_AUTO_ROTATE_TASK_EVENTS: IntCounterVec = register_int_counter_vec!(
+        "rfstore_cmek_auto_rotate_task_events_total",
+        "Total number of CMEK auto-rotate task lifecycle events.",
+        &["event"]
+    )
+    .unwrap();
 }

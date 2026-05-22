@@ -43,6 +43,8 @@ const KEYSPACE_CONFIG_ENCRYPTION_META_CURRENT_FILE_ID: &str = "encryption_meta_c
 const KEYSPACE_CONFIG_ENCRYPTION_META_NEXT_FILE_ID: &str = "encryption_meta_next_file_id";
 const KEYSPACE_CONFIG_ENCRYPTION_META_JOB_OWNER_STORE_ID: &str =
     "encryption_meta_job_owner_store_id";
+pub const KEYSPACE_CONFIG_ENCRYPTION_META_DATA_ROTATION_PERIOD: &str =
+    "encryption_meta_data_rotation_period";
 const KEYSPACE_CONFIG_ENCRYPTION: &str = "encryption";
 
 /// Controls whether this store should enforce the "rollout job owner" recorded
@@ -199,6 +201,15 @@ pub struct PdKeyspaceEncryptionStatus {
     pub keyspace_id: u32,
     pub keyspace_name: String,
     pub encryption_config: Option<KeyspaceEncryptionConfig>,
+    /// Per-keyspace CMEK data key rotation period, parsed from the keyspace
+    /// config key `encryption_meta_data_rotation_period`.
+    ///
+    /// Accepted formats: plain integer seconds (e.g. `"3600"`), or an integer
+    /// with an `s|h|d` unit suffix (e.g. `"24h"`, `"7d"`).
+    ///
+    /// `None` (missing / empty) or `Some(ZERO)` means auto rotation is
+    /// disabled for this keyspace.
+    pub cmek_data_key_rotation_period: Option<Duration>,
     pub meta_state: PdEncryptionMetaState,
     pub encryption_meta_job_owner_store_id: Option<u64>,
 }
@@ -376,10 +387,16 @@ impl EncryptionConfChangeManager {
             parse_keyspace_config_u64(config, KEYSPACE_CONFIG_ENCRYPTION_META_JOB_OWNER_STORE_ID)?
                 .filter(|id| *id != 0);
 
+        let cmek_data_key_rotation_period = parse_keyspace_config_duration(
+            config,
+            KEYSPACE_CONFIG_ENCRYPTION_META_DATA_ROTATION_PERIOD,
+        )?;
+
         Ok(PdKeyspaceEncryptionStatus {
             keyspace_id: meta.get_id(),
             keyspace_name: meta.get_name().to_owned(),
             encryption_config,
+            cmek_data_key_rotation_period,
             meta_state: PdEncryptionMetaState {
                 current_file_id,
                 next_file_id,
@@ -1539,6 +1556,66 @@ fn parse_keyspace_config_u64(
     Ok(Some(parsed))
 }
 
+/// Parses a keyspace-config duration value.
+///
+/// Accepts `<int>` (treated as seconds), or `<int>s`, `<int>h`, `<int>d`.
+/// Empty or missing values yield `Ok(None)`. Any other form (bad digits,
+/// unknown unit, overflow) is reported as a `failed` error.
+fn parse_keyspace_config_duration(
+    config: &HashMap<String, String>,
+    key: &str,
+) -> Result<Option<Duration>, EncryptionConfChangeError> {
+    let Some(raw) = config.get(key) else {
+        return Ok(None);
+    };
+    let v = raw.trim();
+    if v.is_empty() {
+        return Ok(None);
+    }
+
+    let (num_str, unit) = match v.chars().last() {
+        Some(last) if last.is_ascii_digit() => (v, 's'),
+        Some(last) => (&v[..v.len() - last.len_utf8()], last.to_ascii_lowercase()),
+        None => return Ok(None),
+    };
+
+    if num_str.is_empty() || !num_str.chars().all(|c| c.is_ascii_digit()) {
+        return Err(EncryptionConfChangeError::failed(format!(
+            "invalid {} in PD keyspace config: value={:?}, err=expected <int>[s|h|d] (or integer seconds)",
+            key, raw
+        )));
+    }
+    let n = num_str.parse::<u64>().map_err(|e| {
+        EncryptionConfChangeError::failed(format!(
+            "invalid {} in PD keyspace config: value={:?}, err={}",
+            key, raw, e
+        ))
+    })?;
+
+    let secs = match unit {
+        's' => n,
+        'h' => n.checked_mul(60 * 60).ok_or_else(|| {
+            EncryptionConfChangeError::failed(format!(
+                "invalid {} in PD keyspace config: value={:?}, err=duration overflow",
+                key, raw
+            ))
+        })?,
+        'd' => n.checked_mul(24 * 60 * 60).ok_or_else(|| {
+            EncryptionConfChangeError::failed(format!(
+                "invalid {} in PD keyspace config: value={:?}, err=duration overflow",
+                key, raw
+            ))
+        })?,
+        _ => {
+            return Err(EncryptionConfChangeError::failed(format!(
+                "invalid {} in PD keyspace config: value={:?}, err=unsupported unit (expected s|h|d)",
+                key, raw
+            )));
+        }
+    };
+    Ok(Some(Duration::from_secs(secs)))
+}
+
 fn build_uri(
     security_mgr: &SecurityManager,
     addr: &str,
@@ -1960,6 +2037,7 @@ mod tests {
                     enabled: true,
                     ..Default::default()
                 }),
+                cmek_data_key_rotation_period: None,
                 meta_state: PdEncryptionMetaState {
                     current_file_id,
                     next_file_id,
@@ -2001,6 +2079,7 @@ mod tests {
             keyspace_id: 7,
             keyspace_name: "test".to_owned(),
             encryption_config: None,
+            cmek_data_key_rotation_period: None,
             meta_state: PdEncryptionMetaState {
                 current_file_id: 10,
                 next_file_id: 11,
@@ -2346,5 +2425,95 @@ mod tests {
             assert_eq!(res.regions_success, 1);
             assert_eq!(res.regions_failed, 2);
         });
+    }
+
+    #[test]
+    fn test_parse_keyspace_config_duration_units() {
+        let mut config: HashMap<String, String> = HashMap::new();
+
+        // Missing and empty.
+        assert_eq!(parse_keyspace_config_duration(&config, "k").unwrap(), None);
+        config.insert("k".to_owned(), String::new());
+        assert_eq!(parse_keyspace_config_duration(&config, "k").unwrap(), None);
+        config.insert("k".to_owned(), "   ".to_owned());
+        assert_eq!(parse_keyspace_config_duration(&config, "k").unwrap(), None);
+
+        // Plain integer seconds.
+        config.insert("k".to_owned(), "3600".to_owned());
+        assert_eq!(
+            parse_keyspace_config_duration(&config, "k").unwrap(),
+            Some(Duration::from_secs(3600)),
+        );
+
+        // `s`/`h`/`d` unit suffixes and case-insensitivity on the suffix.
+        for (raw, expected_secs) in [
+            ("60s", 60u64),
+            ("1h", 60 * 60),
+            ("24H", 24 * 60 * 60),
+            ("7d", 7 * 24 * 60 * 60),
+        ] {
+            config.insert("k".to_owned(), raw.to_owned());
+            assert_eq!(
+                parse_keyspace_config_duration(&config, "k").unwrap(),
+                Some(Duration::from_secs(expected_secs)),
+                "failed for {}",
+                raw,
+            );
+        }
+
+        // Zero is accepted and means "disabled" semantically (handled by
+        // callers, not the parser).
+        config.insert("k".to_owned(), "0".to_owned());
+        assert_eq!(
+            parse_keyspace_config_duration(&config, "k").unwrap(),
+            Some(Duration::from_secs(0)),
+        );
+        config.insert("k".to_owned(), "0d".to_owned());
+        assert_eq!(
+            parse_keyspace_config_duration(&config, "k").unwrap(),
+            Some(Duration::from_secs(0)),
+        );
+
+        // Invalid forms.
+        for bad in ["abc", "10m", "-1", "1.5h", "h", "100y"] {
+            config.insert("k".to_owned(), bad.to_owned());
+            parse_keyspace_config_duration(&config, "k")
+                .unwrap_err_for(bad)
+                .check_contains("invalid k in PD keyspace config");
+        }
+
+        // Overflow on multiplication.
+        config.insert("k".to_owned(), format!("{}d", u64::MAX));
+        let err = parse_keyspace_config_duration(&config, "k").unwrap_err();
+        assert!(
+            err.to_string().contains("duration overflow"),
+            "expected overflow error, got: {}",
+            err,
+        );
+    }
+
+    /// Small helpers to make the invalid-cases check above readable.
+    trait ErrExpect {
+        fn unwrap_err_for(self, tag: &str) -> EncryptionConfChangeError;
+    }
+
+    impl ErrExpect for Result<Option<Duration>, EncryptionConfChangeError> {
+        fn unwrap_err_for(self, tag: &str) -> EncryptionConfChangeError {
+            match self {
+                Ok(v) => panic!("expected error for {:?}, got Ok({:?})", tag, v),
+                Err(e) => e,
+            }
+        }
+    }
+
+    trait ErrCheck {
+        fn check_contains(&self, needle: &str);
+    }
+
+    impl ErrCheck for EncryptionConfChangeError {
+        fn check_contains(&self, needle: &str) {
+            let msg = self.to_string();
+            assert!(msg.contains(needle), "expected {:?} in {:?}", needle, msg,);
+        }
     }
 }
