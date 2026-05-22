@@ -1292,6 +1292,7 @@ impl ColumnBuffer {
             FieldTypeTp::String
             | FieldTypeTp::VarChar
             | FieldTypeTp::VarString
+            | FieldTypeTp::Geometry
             | FieldTypeTp::Blob
             | FieldTypeTp::TinyBlob
             | FieldTypeTp::MediumBlob
@@ -1305,19 +1306,16 @@ impl ColumnBuffer {
             | FieldTypeTp::Date
             | FieldTypeTp::DateTime
             | FieldTypeTp::Timestamp
+            | FieldTypeTp::NewDate
             | FieldTypeTp::Bit
             | FieldTypeTp::Set
-            | FieldTypeTp::Enum
             | FieldTypeTp::Duration => self.length() * 8,
+            FieldTypeTp::Enum => self.length() * 2,
             FieldTypeTp::Float => self.length() * 4,
             FieldTypeTp::Year => self.length() * 2,
             FieldTypeTp::Null => self.length(),
             FieldTypeTp::TiDbVectorFloat32 => self.length() * 8 + self.length() * column_len * 4,
-            FieldTypeTp::NewDate => {
-                unimplemented!();
-            }
             FieldTypeTp::Unspecified => self.length(),
-            _ => unreachable!(),
         };
         if self.is_nullable() {
             self.length() /* nulls map */ + data_size
@@ -1364,6 +1362,7 @@ impl ColumnBuffer {
             FieldTypeTp::String
             | FieldTypeTp::VarChar
             | FieldTypeTp::VarString
+            | FieldTypeTp::Geometry
             | FieldTypeTp::Blob
             | FieldTypeTp::TinyBlob
             | FieldTypeTp::MediumBlob
@@ -1441,11 +1440,29 @@ impl ColumnBuffer {
             | FieldTypeTp::Date
             | FieldTypeTp::DateTime
             | FieldTypeTp::Timestamp
+            | FieldTypeTp::NewDate
             | FieldTypeTp::Bit
             | FieldTypeTp::Set
-            | FieldTypeTp::Enum
             | FieldTypeTp::Duration => {
                 buf.extend_from_slice(&self.data_buf);
+            }
+            FieldTypeTp::Enum => {
+                for idx in 0..self.length() {
+                    match self.get_value(idx) {
+                        Some(v) => {
+                            let i_val = u64::from_le_bytes(v.try_into().unwrap());
+                            // In TiFlash, enum16 is used to store enum values, so we need to
+                            // convert the value to u16. In TiDB, enum legally can be to u16::MAX.
+                            let enum_val: u16 = i_val.try_into().unwrap_or_else(|_| {
+                                panic!("enum value {} out of range for tiflash enum16", i_val)
+                            });
+                            buf.extend_from_slice(&enum_val.to_le_bytes());
+                        }
+                        None => {
+                            buf.extend_from_slice(&[0; 2]);
+                        }
+                    }
+                }
             }
 
             FieldTypeTp::Float => {
@@ -1495,13 +1512,7 @@ impl ColumnBuffer {
                     }
                 }
             }
-            FieldTypeTp::NewDate => {
-                // TODO
-                unimplemented!();
-            }
-
             FieldTypeTp::Unspecified => {}
-            _ => unreachable!(),
         }
         debug!(
             "serialize_for_tiflash tp: {} length: {} data size: {}",
@@ -2153,5 +2164,29 @@ pub mod test_retain {
                 assert!(block.versions.get_value(i).is_none());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod test_serialize_for_tiflash {
+    use tidb_query_datatype::FieldTypeTp;
+
+    use super::ColumnBuffer;
+
+    #[test]
+    fn test_serialize_for_tiflash_enum_uses_enum16_layout() {
+        let mut col = ColumnBuffer::new(1, 8, true);
+        col.push_value(&1_u64.to_le_bytes());
+        col.push_null();
+        col.push_value(&7_u64.to_le_bytes());
+
+        let mut buf = Vec::new();
+        col.serialize_for_tiflash(&mut buf, FieldTypeTp::Enum as i32, false, 0);
+
+        let mut expected = vec![0, 1, 0];
+        expected.extend_from_slice(&1_i16.to_le_bytes());
+        expected.extend_from_slice(&0_i16.to_le_bytes());
+        expected.extend_from_slice(&7_i16.to_le_bytes());
+        assert_eq!(buf, expected);
     }
 }

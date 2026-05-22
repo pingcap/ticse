@@ -5006,7 +5006,7 @@ async fn compact_trim_over_bound_for_columnar(
                     i64::MIN
                 };
                 let end_handle = if bound_end < row_key_prefix_next.as_slice() {
-                    normalize_exclusive_end_int_handle(decode_int_handle(bound_end).unwrap())
+                    decode_int_handle(bound_end).ok().and_then(normalize_exclusive_end_int_handle)
                 } else {
                     None
                 };
