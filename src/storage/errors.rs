@@ -404,6 +404,21 @@ pub fn extract_key_error(err: &Error) -> kvrpcpb::KeyError {
             key_error.set_deadlock(deadlock);
         }
         Error(box ErrorInner::Txn(TxnError(box TxnErrorInner::Mvcc(MvccError(
+            box MvccErrorInner::LockUpgradeConflict {
+                start_ts,
+                owner_start_ts,
+                key,
+                reason,
+            },
+        ))))) => {
+            let mut conflict = kvrpcpb::LockUpgradeConflict::default();
+            conflict.set_key(key.to_owned());
+            conflict.set_start_ts(start_ts.into_inner());
+            conflict.set_owner_start_ts(owner_start_ts.into_inner());
+            conflict.set_reason(reason.to_owned());
+            key_error.set_lock_upgrade_conflict(conflict);
+        }
+        Error(box ErrorInner::Txn(TxnError(box TxnErrorInner::Mvcc(MvccError(
             box MvccErrorInner::CommitTsExpired {
                 start_ts,
                 commit_ts,
@@ -536,7 +551,7 @@ impl TryFrom<SharedError> for Error {
 
 #[cfg(test)]
 mod test {
-    use kvproto::kvrpcpb::WriteConflictReason;
+    use kvproto::kvrpcpb::{LockUpgradeConflictReason, WriteConflictReason};
 
     use super::*;
 
@@ -567,6 +582,31 @@ mod test {
         write_conflict.set_reason(WriteConflictReason::NotLockedKeyConflict);
         expect.set_conflict(write_conflict);
         expect.set_retryable(format!("{:?}", case));
+
+        let got = extract_key_error(&case);
+        assert_eq!(got, expect);
+    }
+
+    #[test]
+    fn test_extract_key_error_lock_upgrade_conflict() {
+        let start_ts = 110.into();
+        let owner_start_ts = 120.into();
+        let key = b"key".to_vec();
+        let case = Error::from(TxnError::from(MvccError::from(
+            MvccErrorInner::LockUpgradeConflict {
+                start_ts,
+                owner_start_ts,
+                key: key.clone(),
+                reason: LockUpgradeConflictReason::SecondUpgrader,
+            },
+        )));
+        let mut expect = kvrpcpb::KeyError::default();
+        let mut conflict = kvrpcpb::LockUpgradeConflict::default();
+        conflict.set_key(key);
+        conflict.set_start_ts(start_ts.into_inner());
+        conflict.set_owner_start_ts(owner_start_ts.into_inner());
+        conflict.set_reason(LockUpgradeConflictReason::SecondUpgrader);
+        expect.set_lock_upgrade_conflict(conflict);
 
         let got = extract_key_error(&case);
         assert_eq!(got, expect);
