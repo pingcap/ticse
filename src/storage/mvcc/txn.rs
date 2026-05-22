@@ -162,6 +162,15 @@ impl MvccTxn {
         self.modifies.push(write);
     }
 
+    #[cfg(any(test, feature = "testexport"))]
+    pub fn put_pessimistic_lock_with_shared_lifecycle_for_test(
+        &mut self,
+        key: Key,
+        lock: PessimisticLock,
+    ) {
+        self.put_pessimistic_lock_with_shared_lifecycle(key, lock);
+    }
+
     pub(crate) fn put_shared_locks(&mut self, key: Key, shared_locks: &SharedLocks, is_new: bool) {
         self.mark_shared_lock_lifecycle();
         if is_new {
