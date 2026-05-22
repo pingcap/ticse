@@ -2,6 +2,7 @@
 
 // #[PerformanceCriticalPath]
 use concurrency_manager::{ConcurrencyManager, InvalidMaxTsUpdate};
+use tikv_util::Either;
 use txn_types::{Key, ReqType, TimeStamp};
 
 use crate::storage::{
@@ -107,7 +108,7 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for CheckTxnStatu
         ));
 
         let (txn_status, released) = match reader.load_lock(&self.primary_key)? {
-            Some(lock) if lock.ts == self.lock_ts => {
+            Some(Either::Left(lock)) if lock.ts == self.lock_ts => {
                 // Capture lock info for logging before consuming it
                 let lock_type = lock.lock_type;
                 let ttl = lock.ttl;
@@ -167,12 +168,20 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for CheckTxnStatu
 
                 result
             }
+            Some(Either::Right(shared_locks)) => {
+                return Err(crate::storage::mvcc::Error::from(
+                    crate::storage::mvcc::ErrorInner::PrimaryMismatch(
+                        shared_locks.into_lock_info(self.primary_key.clone().into_raw()?),
+                    ),
+                )
+                .into());
+            }
             l => {
                 let result = check_txn_status_missing_lock(
                     &mut txn,
                     &mut reader,
                     self.primary_key.clone(),
-                    l,
+                    l.and_then(|lock_or_shared| lock_or_shared.left()),
                     MissingLockAction::rollback(self.rollback_if_not_exist),
                     self.resolving_pessimistic_lock,
                 )
@@ -202,8 +211,10 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for CheckTxnStatu
             vec![]
         };
         let pr = ProcessResult::TxnStatus { txn_status };
+        let shared_lock_lifecycle = txn.has_shared_lock_lifecycle();
         let mut write_data = WriteData::from_modifies(txn.into_modifies());
         write_data.set_req_type(ReqType::CheckTxnStatus);
+        write_data.set_shared_lock_lifecycle(shared_lock_lifecycle);
         write_data.set_allowed_on_disk_almost_full();
         Ok(WriteResult {
             ctx: self.ctx,
@@ -212,6 +223,7 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for CheckTxnStatu
             pr,
             lock_info: vec![],
             released_locks,
+            new_acquired_locks: vec![],
             lock_guards: vec![],
             response_policy: ResponsePolicy::OnApplied,
             known_txn_status: write_result_known_txn_status,
@@ -267,6 +279,36 @@ pub mod tests {
         types::TxnStatus,
     };
 
+    fn write_shared_locks<E: Engine>(
+        engine: &E,
+        key: &[u8],
+        primary: &[u8],
+        start_ts: impl Into<TimeStamp>,
+    ) {
+        let mut shared_locks = txn_types::SharedLocks::new();
+        shared_locks
+            .insert_lock(txn_types::Lock::new(
+                txn_types::LockType::Lock,
+                primary.to_vec(),
+                start_ts.into(),
+                3000,
+                None,
+                TimeStamp::zero(),
+                1,
+                TimeStamp::zero(),
+            ))
+            .unwrap();
+        write(
+            engine,
+            &Context::default(),
+            tikv_kv::WriteData::from_modifies(vec![tikv_kv::Modify::Put(
+                engine_traits::CF_LOCK,
+                Key::from_raw(key),
+                shared_locks.to_bytes(),
+            )]),
+        );
+    }
+
     pub fn must_success<E: Engine>(
         engine: &mut E,
         primary_key: &[u8],
@@ -319,8 +361,10 @@ pub mod tests {
         } else {
             unreachable!();
         }
+        let shared_lock_lifecycle = result.to_be_write.extra.shared_lock_lifecycle;
         let mut data = tikv_kv::WriteData::from_modifies(result.to_be_write.modifies);
         data.extra.req_type = txn_types::ReqType::CheckTxnStatus;
+        data.set_shared_lock_lifecycle(shared_lock_lifecycle);
         write(engine, &ctx, data);
     }
 
@@ -1380,7 +1424,17 @@ pub mod tests {
             txn::Error(box txn::ErrorInner::Mvcc(mvcc::Error(
                 box mvcc::ErrorInner::PrimaryMismatch(lock_info),
             ))) => {
-                check_lock(lock_info, key, primary, lock_type);
+                if lock_type == kvrpcpb::Op::SharedLock {
+                    assert_eq!(&lock_info.key, key);
+                    assert_eq!(lock_info.lock_type, lock_type);
+                    assert_eq!(lock_info.get_shared_lock_infos().len(), 1);
+                    assert_eq!(
+                        lock_info.get_shared_lock_infos()[0].get_primary_lock(),
+                        primary
+                    );
+                } else {
+                    check_lock(lock_info, key, primary, lock_type);
+                }
             }
             e => panic!("unexpected error: {:?}", e),
         };
@@ -1406,5 +1460,9 @@ pub mod tests {
             b"k2",
             kvrpcpb::Op::Put,
         );
+
+        write_shared_locks(&engine, b"k3", b"k4", 2);
+        let e = must_err(&mut engine, b"k3", 2, 2, 0, true, false, false);
+        check_error(e, b"k3", b"k4", kvrpcpb::Op::SharedLock);
     }
 }
