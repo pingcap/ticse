@@ -9,12 +9,13 @@ publish = false
 [dependencies]
 api_version = { workspace = true }
 collections = { workspace = true }
+concurrency_manager = { workspace = true }
 futures = { workspace = true }
 kvproto = { workspace = true }
 pd_client = { workspace = true }
 raftstore = { workspace = true }
 test_raftstore = { workspace = true }
-tikv = { workspace = true }
+tikv = { workspace = true, features = ["testexport"] }
 tikv_util = { workspace = true }
 tracker = { workspace = true }
 txn_types = { workspace = true }
