@@ -15,6 +15,7 @@ LOG_PATH=""
 PATH_SUFFIX=""
 TESTNAME="all"
 TIDB_VERSION="v8.5.3"
+PD_VERSION="v8.5.0"
 TIKV_VERSION=""
 REBUILD_IMAGE=1
 declare -a RUN_ARGS
@@ -68,6 +69,10 @@ while [[ $# -gt 0 ]]; do
 		;;
 	--tidb-version)
 		TIDB_VERSION="$2"
+		shift
+		;;
+	--pd-version)
+		PD_VERSION="$2"
 		shift
 		;;
 	--tikv-version)
@@ -193,7 +198,10 @@ fi
 
 IMAGE="amazonlinux:2023.5.20241001.1"
 if [[ "$TESTNAME" =~ ^with_tidb|replication$ ]]; then
-	docker build $BUILD_IMAGE_ARGS -t random-tidb --build-arg TIDB_VERSION="$TIDB_VERSION" - <Dockerfile.tidb
+	docker build $BUILD_IMAGE_ARGS -t random-tidb \
+		--build-arg TIDB_VERSION="$TIDB_VERSION" \
+		--build-arg PD_VERSION="$PD_VERSION" \
+		- <Dockerfile.tidb
 	IMAGE="random-tidb"
 elif [ "$TESTNAME" = "upgrade" ]; then
 	if [ -z "$TIKV_VERSION" ]; then
@@ -202,6 +210,7 @@ elif [ "$TESTNAME" = "upgrade" ]; then
 	fi
 	docker build $BUILD_IMAGE_ARGS -t random-upgrade \
 		--build-arg TIDB_VERSION="$TIDB_VERSION" \
+		--build-arg PD_VERSION="$PD_VERSION" \
 		--build-arg TIKV_VERSION="$TIKV_VERSION" \
 		- <Dockerfile.upgrade
 	IMAGE="random-upgrade"
