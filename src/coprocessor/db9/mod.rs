@@ -8735,23 +8735,25 @@ fn eval_function_call(
     row: &StoredRow,
 ) -> Result<StoredValue> {
     let function_name = func_call.get_function_name().to_ascii_lowercase();
-    if function_name == "coalesce" {
-        db9_precheck_coalesce_fold_candidates(func_call.get_args(), table, row)?;
+    match function_name.as_str() {
+        "coalesce" => {
+            db9_precheck_coalesce_fold_candidates(func_call.get_args(), table, row)?;
 
-        for arg in func_call.get_args() {
-            let value = eval_expr(arg, table, row)?;
-            if !value.is_null() {
-                return Ok(value);
+            for arg in func_call.get_args() {
+                let value = eval_expr(arg, table, row)?;
+                if !value.is_null() {
+                    return Ok(value);
+                }
             }
+            return Ok(StoredValue::Null);
         }
-        return Ok(StoredValue::Null);
-    }
-
-    if function_name == "__db9_between" {
-        return eval_between_function_call(&function_name, func_call, table, row, false);
-    }
-    if function_name == "__db9_not_between" {
-        return eval_between_function_call(&function_name, func_call, table, row, true);
+        "__db9_between" => {
+            return eval_between_function_call(&function_name, func_call, table, row, false);
+        }
+        "__db9_not_between" => {
+            return eval_between_function_call(&function_name, func_call, table, row, true);
+        }
+        _ => {}
     }
 
     let args = func_call
