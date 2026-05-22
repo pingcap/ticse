@@ -276,8 +276,12 @@ impl Shard {
         master_key: &MasterKey,
         encryption_key_manager: Arc<EncryptionKeyManager>,
     ) -> Self {
-        let encryption_key =
-            encryption_key_from_shard_properties(props, encryption_key_manager.clone(), master_key);
+        let encryption_key = encryption_key_from_shard_properties(
+            props,
+            encryption_key_manager.clone(),
+            master_key,
+            Some(range.keyspace_id),
+        );
         if let Some(encryption_key) = &encryption_key {
             let _ = encryption_key_manager
                 .register_current_key_for_shard(props.shard_id, encryption_key.clone());
@@ -457,6 +461,7 @@ impl Shard {
                 snap.get_properties(),
                 ctx.encryption_key_manager.clone(),
                 &ctx.master_key,
+                ApiV2::get_u32_keyspace_id_by_key(snap.get_outer_start()),
             )
         } else {
             None
@@ -2469,6 +2474,7 @@ pub fn encryption_key_from_shard_properties(
     props: &kvenginepb::Properties,
     encryption_key_manager: Arc<EncryptionKeyManager>,
     legacy_master_key: &MasterKey,
+    keyspace_id: Option<u32>,
 ) -> Option<EncryptionKey> {
     let encryption_meta = get_shard_property(ENCRYPTION_META_KEY, props);
     let legacy_key = get_shard_property(ENCRYPTION_KEY, props);
@@ -2489,7 +2495,7 @@ pub fn encryption_key_from_shard_properties(
 
     Some(match mode {
         EncryptionMethod::Metadata => {
-            current_data_key_from_encryption_meta_bytes(encryption_key_manager, &value)
+            current_data_key_from_encryption_meta_bytes(encryption_key_manager, &value, keyspace_id)
                 .expect("failed to get key from ENCRYPTION_META_KEY")
         }
         EncryptionMethod::Legacy => legacy_master_key
@@ -4331,6 +4337,7 @@ mod tests {
             &props,
             Arc::new(EncryptionKeyManager::new()),
             &master_key,
+            None,
         )
         .unwrap();
         assert_eq!(
