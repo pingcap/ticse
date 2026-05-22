@@ -25,6 +25,9 @@ use cloud_encryption::{
 };
 use collections::{HashMap, HashSet};
 use concurrency_manager::ConcurrencyManager;
+use encryption_conf_change::{
+    EncryptionConfChangeManager, EncryptionMetaGenMode, GenMetaRequest, OwnerCheckMode,
+};
 use fail::fail_point;
 use futures::{FutureExt, compat::Future01CompatExt};
 use health_controller::{
@@ -69,6 +72,7 @@ use raftstore::store::{
     metrics::{LOAD_BASE_SPLIT_DURATION_HISTOGRAM, LOAD_BASE_SPLIT_EVENT, READ_QPS_TOPN},
     util::{self, ConfChangeKind},
 };
+use rand::Rng;
 use resource_control::TransferLeaderLimiter;
 use resource_metering::{
     Collector, CollectorGuard, CollectorRegHandle, RawRecords, RegionCpuRecord,
@@ -93,10 +97,12 @@ use tikv_util::{
     warn,
     worker::{Runnable, Scheduler},
 };
+use tokio::sync::watch;
 use trace_event::types::TraceContext;
 use txn_types::{Key, NULL_KEYSPACE_ID};
 use yatp::Remote;
 
+use super::metrics::{CMEK_AUTO_ROTATE_TASK_EVENTS, CMEK_AUTO_ROTATE_TASKS};
 use crate::{
     RaftRouter, RaftStoreRouter,
     store::{
@@ -703,11 +709,38 @@ const STATS_CHANNEL_CAPACITY_LIMIT: usize = 128;
 const DEFAULT_LOAD_BASE_SPLIT_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 const DEFAULT_COLLECT_TICK_INTERVAL: Duration = Duration::from_secs(1);
 
+/// How often each keyspace's anchor-region leader checks whether a CMEK data
+/// key rotation should be triggered. Production value; tests may override via
+/// the `mock_cmek_auto_rotate_check_interval` failpoint.
+const CMEK_AUTO_ROTATE_CHECK_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
+const CMEK_AUTO_ROTATE_MIN_ROTATION_PERIOD: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+/// Spread the first auto-rotate tick so startup or bulk leadership transfer
+/// does not fan out all PD reads in the same runtime tick.
+const CMEK_AUTO_ROTATE_FIRST_CHECK_JITTER_MAX: Duration = Duration::from_secs(10 * 60);
+const SYSTEM_KEYSPACE_NAME: &str = "SYSTEM";
+
 fn default_collect_tick_interval() -> Duration {
     fail_point!("mock_collect_tick_interval", |_| {
         Duration::from_millis(1)
     });
     DEFAULT_COLLECT_TICK_INTERVAL
+}
+
+fn cmek_auto_rotate_check_interval() -> Duration {
+    fail_point!("mock_cmek_auto_rotate_check_interval", |v| {
+        // Failpoint argument is milliseconds. Default to 50ms when unset.
+        let millis = v.and_then(|s| s.parse::<u64>().ok()).unwrap_or(50);
+        Duration::from_millis(millis)
+    });
+    CMEK_AUTO_ROTATE_CHECK_INTERVAL
+}
+
+fn cmek_auto_rotate_min_rotation_period() -> Duration {
+    fail_point!("mock_cmek_auto_rotate_min_rotation_period", |v| {
+        let millis = v.and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+        Duration::from_millis(millis)
+    });
+    CMEK_AUTO_ROTATE_MIN_ROTATION_PERIOD
 }
 
 /// Max limitation of delayed store_heartbeat.
@@ -1112,9 +1145,24 @@ where
     }
 }
 
+/// Handle for a per-keyspace CMEK auto-rotate background loop. Dropping the
+/// handle (via
+/// `stop_cmek_auto_rotate_task`) signals cancellation through `cancel_tx` and
+/// aborts the task.
+struct CmekAutoRotateTask {
+    cancel_tx: watch::Sender<bool>,
+    join_handle: tokio::task::JoinHandle<()>,
+}
+
 pub struct PdRunner {
     store_id: u64,
     pd_client: Arc<dyn PdClient>,
+    /// Shared conf-change manager used by both manual paths (status server)
+    /// and the local auto-rotate loops.
+    encryption_conf_change_mgr: EncryptionConfChangeManager,
+    /// Active auto-rotate loops keyed by `keyspace_id`. Only populated on the
+    /// anchor region's leader and cleared when leadership moves away.
+    cmek_auto_rotate_tasks: HashMap<u32, CmekAutoRotateTask>,
     router: RaftRouter,
     cold_store_liveness: Arc<ColdStoreLiveness>,
     region_peers: HashMap<u64, PeerStat>,
@@ -1456,9 +1504,17 @@ impl PdRunner {
         };
 
         let health_reporter = RfStoreReporter::new(&health_controller, health_reporter_config);
+        let encryption_conf_change_mgr = EncryptionConfChangeManager::new(
+            pd_client.clone(),
+            OwnerCheckMode::Enforced {
+                owner_store_id: store_id,
+            },
+        );
         PdRunner {
             store_id,
             pd_client,
+            encryption_conf_change_mgr,
+            cmek_auto_rotate_tasks: HashMap::default(),
             router,
             cold_store_liveness,
             store_heartbeat_interval,
@@ -1504,6 +1560,77 @@ impl PdRunner {
     fn peer_tag(&self, region: &Region) -> PeerTag {
         let id_ver = RegionIdVer::from_region(region);
         PeerTag::new(self.store_id, id_ver)
+    }
+
+    /// True when `region` is the anchor region of `keyspace_id` — i.e. its
+    /// start key equals the keyspace prefix. The anchor region's leader owns
+    /// the CMEK auto-rotate loop for the keyspace.
+    fn is_keyspace_anchor_region(region: &Region, keyspace_id: u32) -> bool {
+        raw_start_key(region) == ApiV2::get_keyspace_prefix_by_id(keyspace_id)
+    }
+
+    /// Spawns the per-keyspace CMEK auto-rotate loop unless one is already
+    /// active. Safe to call repeatedly — a
+    /// missing or already-finished task is (re)created.
+    fn ensure_cmek_auto_rotate_task(&mut self, keyspace_id: u32) {
+        if keyspace_id == 0 || keyspace_id == NULL_KEYSPACE_ID {
+            return;
+        }
+        if let Some(task) = self.cmek_auto_rotate_tasks.get(&keyspace_id) {
+            if !task.join_handle.is_finished() {
+                return;
+            }
+        }
+        self.cmek_auto_rotate_tasks.remove(&keyspace_id);
+
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let mgr = self.encryption_conf_change_mgr.clone();
+        let store_id = self.store_id;
+
+        let encryption_key_manager = self.kv.get_encryption_key_manager();
+        let join_handle = encryption_key_manager.get_runtime().spawn(async move {
+            CMEK_AUTO_ROTATE_TASKS.inc();
+            CMEK_AUTO_ROTATE_TASK_EVENTS
+                .with_label_values(&["start"])
+                .inc();
+            defer! {{
+                CMEK_AUTO_ROTATE_TASKS.dec();
+                CMEK_AUTO_ROTATE_TASK_EVENTS
+                    .with_label_values(&["stop"])
+                    .inc();
+            }}
+            run_cmek_auto_rotate_loop(mgr, keyspace_id, store_id, cancel_rx).await;
+        });
+
+        self.cmek_auto_rotate_tasks.insert(
+            keyspace_id,
+            CmekAutoRotateTask {
+                cancel_tx,
+                join_handle,
+            },
+        );
+
+        debug!(
+            "[CMEK] started auto rotation task";
+            "keyspace_id" => keyspace_id,
+            "store_id" => store_id,
+        );
+    }
+
+    /// Signals the per-keyspace CMEK auto-rotate loop to stop and aborts it.
+    /// No-op if the loop is not running.
+    fn stop_cmek_auto_rotate_task(&mut self, keyspace_id: u32) {
+        let Some(task) = self.cmek_auto_rotate_tasks.remove(&keyspace_id) else {
+            return;
+        };
+        let _ = task.cancel_tx.send(true);
+        task.join_handle.abort();
+
+        debug!(
+            "[CMEK] stopping auto rotation task";
+            "keyspace_id" => keyspace_id,
+            "store_id" => self.store_id,
+        );
     }
 
     // Note: The parameter doesn't contain `self` because this function may
@@ -1831,6 +1958,18 @@ impl PdRunner {
             .unwrap_or(true);
         if changed {
             self.region_map.put(region.clone())
+        }
+
+        // CMEK auto rotation is driven by the anchor region's leader. Region
+        // heartbeats are only emitted by leaders, so this is a cheap fallback
+        // to re-arm the loop if a prior role-change event was dropped.
+        if let Some(keyspace_id) = ApiV2::get_u32_keyspace_id_by_key(region.get_start_key()) {
+            if keyspace_id != 0
+                && keyspace_id != NULL_KEYSPACE_ID
+                && Self::is_keyspace_anchor_region(&region, keyspace_id)
+            {
+                self.ensure_cmek_auto_rotate_task(keyspace_id);
+            }
         }
 
         STORE_ENGINE_FLOW_VEC
@@ -2573,6 +2712,18 @@ impl PdRunner {
     }
 
     fn handle_destroy_peer(&mut self, region_id: u64, keyspace_id: Option<u32>) {
+        // If the keyspace's anchor region is gone from this store (e.g. after
+        // merge or migration), stop the auto-rotate loop here so the new
+        // anchor leader elsewhere can take over without double-driving.
+        if let Some(region) = self.region_map.get(region_id) {
+            if let Some(ks) = ApiV2::get_u32_keyspace_id_by_key(region.get_start_key()) {
+                if ks != 0 && ks != NULL_KEYSPACE_ID && Self::is_keyspace_anchor_region(region, ks)
+                {
+                    self.stop_cmek_auto_rotate_task(ks);
+                }
+            }
+        }
+
         self.region_map.remove(region_id);
         self.region_buckets.remove(&region_id);
         let removed = remove_peer_stat_from_maps(
@@ -2873,6 +3024,26 @@ impl PdRunner {
             peer_stat.pending_peers.clear();
             self.update_region_storage_size_metric(region_id, keyspace_id, None, None, None)
         }
+
+        // Drive the per-keyspace CMEK auto-rotate loop via the anchor region
+        // leader. Raft election guarantees at most one leader per region at a
+        // time, so the loop runs on a single store per keyspace.
+        let Some(keyspace_id) = keyspace_id else {
+            return;
+        };
+        if keyspace_id == 0 || keyspace_id == NULL_KEYSPACE_ID {
+            return;
+        }
+        let Some(region) = self.region_map.get(region_id) else {
+            return;
+        };
+        if !Self::is_keyspace_anchor_region(region, keyspace_id) {
+            return;
+        }
+        match role {
+            StateRole::Leader => self.ensure_cmek_auto_rotate_task(keyspace_id),
+            _ => self.stop_cmek_auto_rotate_task(keyspace_id),
+        }
     }
 
     fn handle_inspect_latency(&mut self, factor: InspectFactor) {
@@ -2980,6 +3151,184 @@ fn aggregate_keyspace_storage_size_metrics<'a>(
             .accumulate(&region_metric.values);
     }
     aggregated_metrics
+}
+
+/// Per-keyspace background loop that drives the CMEK data-key auto-rotation.
+///
+/// Ownership: spawned only on the keyspace's anchor-region leader; cancelled
+/// via `cancel_rx` when leadership moves away. Each iteration:
+///
+/// 1. Reads the keyspace encryption state from PD
+///    (`load_keyspace_encryption_status_from_pd`).
+/// 2. If there is no pending rollout (`next_file_id == 0`), checks whether
+///    auto-rotation is enabled (encryption on, current meta present, period
+///    configured) and calls `handle_gen_meta(RotateDataKey)` — the age check
+///    itself is done server-side by `derive_rotate_data_key` with
+///    `max_data_key_age`, so the loop can safely tick frequently.
+/// 3. If there is a pending rollout (either newly generated or left over), asks
+///    the owner store to run the rollout via
+///    `request_start_rollout_job_on_owner`. Owner-failover is handled inside
+///    the manager, not here.
+async fn run_cmek_auto_rotate_loop(
+    mgr: EncryptionConfChangeManager,
+    keyspace_id: u32,
+    local_store_id: u64,
+    mut cancel_rx: watch::Receiver<bool>,
+) {
+    // Jitter the first check so startup / leadership churn does not hit PD for
+    // every keyspace in the same tokio tick. When tests shorten the check
+    // interval via failpoint, cap this first delay to the same interval.
+    let mut delay = cmp::min(
+        Duration::from_millis(
+            rand::thread_rng()
+                .gen_range(0..CMEK_AUTO_ROTATE_FIRST_CHECK_JITTER_MAX.as_millis() as u64),
+        ),
+        cmek_auto_rotate_check_interval(),
+    );
+    loop {
+        if *cancel_rx.borrow() {
+            return;
+        }
+        if !delay.is_zero() {
+            tokio::select! {
+                _ = tokio::time::sleep(delay) => {}
+                _ = cancel_rx.changed() => return,
+            }
+        }
+        if *cancel_rx.borrow() {
+            return;
+        }
+        let regular_interval = cmek_auto_rotate_check_interval();
+        let mut idle_interval = regular_interval;
+
+        // The underlying PD RPC is synchronous/blocking. Offload it to the
+        // tokio blocking pool so a slow PD call for one keyspace cannot starve
+        // other auto-rotate loops.
+        let status_res = {
+            let mgr = mgr.clone();
+            tokio::task::spawn_blocking(move || {
+                mgr.load_keyspace_encryption_status_from_pd(keyspace_id)
+            })
+            .await
+        };
+        let status = match status_res {
+            Ok(Ok(s)) => s,
+            // A region whose start key equals a keyspace prefix can still map
+            // to no registered keyspace (e.g. an empty region in the gap
+            // between keyspaces).
+            Ok(Err(e)) if e.is_keyspace_not_found() => {
+                debug!(
+                    "[CMEK] auto rotate: anchor region maps to no registered keyspace";
+                    "keyspace_id" => keyspace_id,
+                );
+                delay = regular_interval;
+                continue;
+            }
+            Ok(Err(e)) => {
+                warn!(
+                    "[CMEK] auto rotate: failed to load keyspace status from PD";
+                    "keyspace_id" => keyspace_id,
+                    "err" => %e,
+                );
+                delay = regular_interval;
+                continue;
+            }
+            Err(e) => {
+                warn!(
+                    "[CMEK] auto rotate: load keyspace status task join failed";
+                    "keyspace_id" => keyspace_id,
+                    "err" => %e,
+                );
+                delay = regular_interval;
+                continue;
+            }
+        };
+        if *cancel_rx.borrow() {
+            return;
+        }
+        if status.keyspace_name == SYSTEM_KEYSPACE_NAME {
+            return;
+        }
+
+        let mut pending = status.meta_state.next_file_id != 0;
+        if !pending {
+            let rotation_secs = status
+                .cmek_data_key_rotation_period
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let encryption_enabled = status.encryption_config.as_ref().is_some_and(|c| c.enabled);
+
+            // NB: we do not gate on `current_file_id != 0` here.
+            // `handle_gen_meta` backfills from the anchor region's in-memory
+            // meta when PD shows 0 (CMEK-born keyspaces), so the auto loop
+            // can drive the first rotation too.
+            if encryption_enabled && rotation_secs != 0 {
+                let rotation_period = cmp::max(
+                    Duration::from_secs(rotation_secs),
+                    cmek_auto_rotate_min_rotation_period(),
+                );
+                let rotation_secs = rotation_period.as_secs();
+                idle_interval = cmp::min(rotation_period, regular_interval);
+                let mode = EncryptionMetaGenMode::RotateDataKey {
+                    max_data_key_age: Some(rotation_secs),
+                };
+                match mgr
+                    .handle_gen_meta(GenMetaRequest { keyspace_id, mode })
+                    .await
+                {
+                    Ok(gen) => {
+                        if gen.pd_updated {
+                            pending = true;
+                            info!(
+                                "[CMEK] auto rotate: generated new encryption meta";
+                                "keyspace_id" => keyspace_id,
+                                "current_file_id" => gen.pd_after.current_file_id,
+                                "next_file_id" => gen.pd_after.next_file_id,
+                                "owner_store_id" => gen.owner_store_id.unwrap_or_default(),
+                                "local_store_id" => local_store_id,
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        warn!(
+                            "[CMEK] auto rotate: handle_gen_meta failed";
+                            "keyspace_id" => keyspace_id,
+                            "err" => %e,
+                        );
+                        delay = idle_interval;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        if !pending {
+            delay = idle_interval;
+            continue;
+        }
+
+        match mgr.request_start_rollout_job_on_owner(keyspace_id).await {
+            Ok(resp) => {
+                info!(
+                    "[CMEK] auto rotate: requested rollout job start on owner";
+                    "keyspace_id" => keyspace_id,
+                    "started" => resp.started,
+                    "running" => resp.running,
+                    "current_file_id" => resp.current_file_id,
+                    "next_file_id" => resp.next_file_id,
+                    "note" => resp.note.clone().unwrap_or_default(),
+                );
+            }
+            Err(e) => {
+                warn!(
+                    "[CMEK] auto rotate: failed to request rollout job start on owner";
+                    "keyspace_id" => keyspace_id,
+                    "err" => %e,
+                );
+            }
+        }
+        delay = regular_interval;
+    }
 }
 
 impl Runnable for PdRunner {
