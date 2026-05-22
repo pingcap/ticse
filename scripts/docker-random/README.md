@@ -62,19 +62,25 @@ To use Docker-Random, ensure that Docker is installed on your system. Docker pro
 
     - `--path-with-suffix`: Add git commit and timestamp to the path as suffix. This allows you to invoke another random test without clean up the log & tmp paths.
 
-    - `--test`: This allows you to specify the test case to be run. Currently available test cases are `all` and `with_tidb`.
+    - `--test`: This allows you to specify the test case to be run. Currently available test cases are `all`, `with_tidb`, `upgrade`, and `replication`.
 
         ```shell
         ./docker-run-random.sh --test all
         ```
 
-    - `--tidb-version`: Set the version of TiDB (and PD) for `with_tidb` test case.
+    - `--tidb-version`: Set the version of TiDB for `with_tidb`, `upgrade`, and `replication` test cases.
 
         ```shell
-        ./docker-run-random.sh --test with_tidb --tidb-version v7.1.0
+        ./docker-run-random.sh --test with_tidb --tidb-version v8.5.3
         ```
 
         Versions list can be found in [hub.pingcap.net/keyspace/tidb](https://hub.pingcap.net/harbor/projects/116/repositories/tidb).
+
+    - `--pd-version`: Set the version of PD for `with_tidb`, `upgrade`, and `replication` test cases.
+
+        ```shell
+        ./docker-run-random.sh --test with_tidb --pd-version v8.5.0
+        ```
 
     - `--no-rebuild-image`: Do NOT rebuild the testing Docker image.
 
