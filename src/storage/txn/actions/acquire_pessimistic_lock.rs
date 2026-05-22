@@ -153,8 +153,7 @@ pub async fn acquire_pessimistic_lock<S: Snapshot>(
                         )
                         .into());
                     }
-                }
-                if shared_locks.contains_start_ts(reader.start_ts) {
+                } else if shared_locks.contains_start_ts(reader.start_ts) {
                     return handle_existing_shared_lock(
                         txn,
                         reader,
