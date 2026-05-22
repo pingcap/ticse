@@ -44,7 +44,9 @@ impl TotalCpuMonitor {
         if !self.available.load(Ordering::Acquire) {
             return None;
         }
-        if Instant::now().duration_since(self.last_update.load()) > self.max_staleness.load() {
+        if Instant::now().saturating_duration_since(self.last_update.load())
+            > self.max_staleness.load()
+        {
             return None;
         }
         Some(f64::from_bits(self.ratio_bits.load(Ordering::Acquire)))
