@@ -104,6 +104,7 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for TxnHeartBeat 
             txn_status: TxnStatus::uncommitted(lock, false),
         };
 
+        let lock_state_updates = txn.take_lock_state_updates();
         let shared_lock_lifecycle = txn.has_shared_lock_lifecycle();
         let mut write_data = WriteData::from_modifies(txn.into_modifies());
         write_data.set_req_type(ReqType::Heartbeat);
@@ -117,6 +118,7 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for TxnHeartBeat 
             lock_info: vec![],
             released_locks: ReleasedLocks::new(),
             new_acquired_locks: vec![],
+            lock_state_updates,
             lock_guards: vec![],
             response_policy: ResponsePolicy::OnApplied,
             known_txn_status: vec![],

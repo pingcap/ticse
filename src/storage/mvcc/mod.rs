@@ -22,7 +22,7 @@ pub use txn_types::{
 pub use self::{
     metrics::{GC_DELETE_VERSIONS_HISTOGRAM, MVCC_VERSIONS_HISTOGRAM},
     reader::*,
-    txn::{GcInfo, MAX_TXN_WRITE_SIZE, MvccTxn, ReleasedLock},
+    txn::{GcInfo, LockStateUpdate, MAX_TXN_WRITE_SIZE, MvccTxn, ReleasedLock},
 };
 
 #[derive(Debug, Error)]

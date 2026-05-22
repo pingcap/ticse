@@ -55,7 +55,7 @@ pub use rollback::Rollback;
 use tikv_util::{Either, deadline::Deadline};
 use tracker::RequestType;
 pub use txn_heart_beat::TxnHeartBeat;
-use txn_types::{Key, TimeStamp, Value, Write};
+use txn_types::{Key, LockInfoExt, TimeStamp, Value, Write};
 
 use crate::storage::{
     Result as StorageResult, Snapshot, Statistics,
@@ -455,6 +455,7 @@ pub struct WriteResult {
     pub lock_info: Vec<WriteResultLockInfo>,
     pub released_locks: ReleasedLocks,
     pub new_acquired_locks: Vec<LockInfo>,
+    pub lock_state_updates: Vec<crate::storage::mvcc::LockStateUpdate>,
     pub lock_guards: Vec<KeyHandleGuard>,
     pub response_policy: ResponsePolicy,
     /// The txn status that can be inferred by the successful writing. This will
@@ -474,6 +475,8 @@ pub struct WriteResultLockInfo {
     pub hash_for_latch: u64,
     /// Whether the pending request is trying to acquire a shared lock.
     pub is_shared_lock_request: bool,
+    /// Whether this wait is a shared-holder upgrade on the same key.
+    pub is_lock_upgrade_wait: bool,
     /// If a request is woken up after waiting for some lock, and it encounters
     /// another lock again after resuming, this field will carry the token
     /// that was already allocated before.
@@ -496,6 +499,11 @@ impl WriteResultLockInfo {
             hash: key.gen_hash(),
         };
         let hash_for_latch = latch::Lock::hash(&key);
+        let is_lock_upgrade_wait = !is_shared_lock_request
+            && lock_info_pb.is_shared_lock()
+            && lock_info_pb
+                .iter_locks()
+                .any(|lock| TimeStamp::from(lock.get_lock_version()) == parameters.start_ts);
         Self {
             lock_digest: lock,
             key,
@@ -504,6 +512,7 @@ impl WriteResultLockInfo {
             parameters,
             hash_for_latch,
             is_shared_lock_request,
+            is_lock_upgrade_wait,
             lock_wait_token: LockWaitToken(None),
             req_states: None,
         }

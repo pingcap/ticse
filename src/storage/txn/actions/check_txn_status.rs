@@ -245,7 +245,7 @@ pub async fn rollback_shared_lock(
         }
         _ => {
             return if shared_locks.is_empty() {
-                Ok(txn.unlock_key(key, true, TimeStamp::zero()))
+                Ok(txn.unlock_shared_lock_wrapper(key, TimeStamp::zero()))
             } else {
                 txn.put_shared_locks(key.clone(), &shared_locks, false);
                 Ok(None)
@@ -273,7 +273,7 @@ pub async fn rollback_shared_lock(
     }
 
     if shared_locks.is_empty() {
-        Ok(txn.unlock_key(key, true, TimeStamp::zero()))
+        Ok(txn.unlock_shared_lock_wrapper(key, TimeStamp::zero()))
     } else {
         txn.put_shared_locks(key.clone(), &shared_locks, false);
         Ok(None)
