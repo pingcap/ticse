@@ -548,8 +548,13 @@ Rationale:
 
 ### Rlog GC from MANIFEST
 
-- After applying a change set, files whose `last_index <= truncated_idx`
-  are removed.
+- After applying a change set, rfengine computes the effective rlog ranges for
+  changed peers using the same overlap/gap semantics as the rlog read path.
+- During MANIFEST startup replay, rfengine runs the same cleanup for all peers.
+- Files that no longer contribute entries above `truncated_idx` are removed
+  from in-memory MANIFEST state and deleted locally when no retained metadata
+  references the same `(peer_id, first_index, last_index)` path.
+- Missing files are tolerated only when their metadata is already obsolete.
 - GC is logged with file sizes to a dedicated histogram.
 
 Invariant:
