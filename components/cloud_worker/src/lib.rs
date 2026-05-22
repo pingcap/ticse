@@ -16,7 +16,7 @@ mod worker_scaler;
 mod write_sst;
 
 use std::{
-    fs,
+    fmt, fs,
     future::Future,
     path::{Path, PathBuf},
     pin::Pin,
@@ -348,6 +348,15 @@ fn start_server(
         config.txn_chunk_manager.clone(),
     );
 
+    let (_, collector_reg_handle, resource_tag_factory, recorder_worker) =
+        resource_metering::init_recorder(
+            config.resource_metering.precision.as_millis(),
+            config.resource_metering.enable_network_io_collection,
+        );
+    let (_, data_sink_reg_handle, reporter_worker) =
+        resource_metering::init_reporter(config.resource_metering.clone(), collector_reg_handle);
+    let rsmeter_pubsub_service = resource_metering::PubSubService::new(data_sink_reg_handle);
+
     let replication_scheduler = if config.replication_worker.enabled {
         ReplicationWorker::new(
             pd.clone(),
@@ -403,6 +412,8 @@ fn start_server(
         write_sst_manager: WriteSstManager::new(pd.clone(), write_sst_limiter),
         http_client,
         remote_cache_ttl: config.cop_remote_dfs_cache_ttl.0,
+        resource_tag_factory,
+        rsmeter_pubsub_service,
     });
     let acceptor = security_mgr.acceptor(incoming).unwrap();
     let server = start_serve!(ctx.clone(), acceptor);
@@ -938,6 +949,7 @@ pub struct Config {
 
     pub local_gc: LocalGcConfig,
     pub replication_worker: ReplicationWorkerConfig,
+    pub resource_metering: resource_metering::Config,
     // Note: Fields of simple (not structure) type can not be the last. Otherwise serializing the
     // config will meet the "ValueAfterTable" error.
     // See https://docs.rs/toml/0.5.11/toml/ser/enum.Error.html#variant.ValueAfterTable.
@@ -988,6 +1000,7 @@ impl Default for Config {
             memory_upper_threshold: AbsoluteOrPercentSize::Percent(80.0),
             local_gc: LocalGcConfig::default(),
             replication_worker: ReplicationWorkerConfig::default(),
+            resource_metering: Default::default(),
         }
     }
 }
@@ -1045,6 +1058,7 @@ impl Config {
             );
             self.cop_cache_strict_memory_quota = self.cop_cache_size;
         }
+        self.resource_metering.validate()?;
         Ok(())
     }
 

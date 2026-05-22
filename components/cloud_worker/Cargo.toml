@@ -43,6 +43,7 @@ prometheus-static-metric = "0.5"
 protobuf = "2.8"
 rand = "0.8"
 replication_worker = { workspace = true }
+resource_metering = { path = "../../components/resource_metering" }
 rfenginepb = { path = "../../components/rfenginepb" }
 rfstore = { path = "../../components/rfstore" }
 schema = { workspace = true }

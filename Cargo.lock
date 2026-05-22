@@ -2008,6 +2008,7 @@ dependencies = [
  "protobuf 2.8.0",
  "rand 0.8.5",
  "replication_worker",
+ "resource_metering",
  "rfenginepb",
  "rfstore",
  "schema",
