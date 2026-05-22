@@ -58,6 +58,7 @@ use crate::{
             Block, ColumnarConcatReader, ColumnarFile, ColumnarFilterReader, ColumnarMergeReader,
             ColumnarMvccReader, ColumnarReader, ColumnarRowTableReader, ColumnarTableReader,
             GLOBAL_COMMON_HANDLE_END, HANDLE_COL_ID, RowMvccReader, filter::TableScanCtx,
+            normalize_exclusive_end_int_handle,
         },
         fts::{
             FtsBruteForceCondReader, FtsBruteForceReader, FtsDeltaCache,
@@ -3470,9 +3471,8 @@ impl CloudColumnarReader {
         } else {
             let start_handle =
                 decode_int_handle(&range.get_low()[KEYSPACE_PREFIX_LEN..]).unwrap_or(i64::MIN);
-            let end_handle = decode_int_handle(&range.get_high()[KEYSPACE_PREFIX_LEN..])
-                .map(|h| Some(h))
-                .unwrap_or(None);
+            let end_handle =
+                decode_exclusive_end_int_handle(&range.get_high()[KEYSPACE_PREFIX_LEN..]);
             self.reader
                 .set_int_handle_range(start_handle, end_handle)
                 .await?;
@@ -3591,6 +3591,12 @@ impl CloudColumnarReader {
     }
 }
 
+fn decode_exclusive_end_int_handle(range_high: &[u8]) -> Option<i64> {
+    decode_int_handle(range_high)
+        .map(normalize_exclusive_end_int_handle)
+        .unwrap_or(None)
+}
+
 impl Drop for CloudColumnarReader {
     fn drop(&mut self) {
         info!(
@@ -3692,6 +3698,7 @@ mod tests {
     use schema::schema::StorageClassSpec;
     use tikv_util::memory::MemoryLimiter;
 
+    use super::decode_exclusive_end_int_handle;
     use crate::{
         ChangeSet, ENCRYPTION_META_KEY, GLOBAL_SHARD_END_KEY, Shard, ShardRange, SnapAccess,
         UserMeta, WRITE_CF,
@@ -3744,6 +3751,16 @@ mod tests {
         dk.set_ciphertext(data_key.export());
         meta.mut_data_keys().insert(data_key_id, dk);
         meta
+    }
+
+    #[test]
+    fn test_decode_exclusive_end_int_handle_treats_row_key_max_as_unbounded_end() {
+        let table_id = 100;
+        let max_end = tidb_query_datatype::codec::table::encode_row_key(table_id, i64::MAX);
+        let normal_end = tidb_query_datatype::codec::table::encode_row_key(table_id, 123);
+
+        assert_eq!(decode_exclusive_end_int_handle(&max_end), None);
+        assert_eq!(decode_exclusive_end_int_handle(&normal_end), Some(123));
     }
 
     #[test]

@@ -69,6 +69,7 @@ use crate::{
             ColumnarFilterReader, ColumnarMergeReader, ColumnarMetaCache, ColumnarReader,
             ColumnarTableBuildOptions, ColumnarTableBuilder, ColumnarTruncateTsReader,
             GLOBAL_COMMON_HANDLE_END, RowToColumnarReader, is_virtual_generated_column,
+            normalize_exclusive_end_int_handle,
         },
         file::{File, InMemFile, LocalFile},
         fts::{
@@ -5005,7 +5006,7 @@ async fn compact_trim_over_bound_for_columnar(
                     i64::MIN
                 };
                 let end_handle = if bound_end < row_key_prefix_next.as_slice() {
-                    Some(decode_int_handle(bound_end).unwrap())
+                    normalize_exclusive_end_int_handle(decode_int_handle(bound_end).unwrap())
                 } else {
                     None
                 };
