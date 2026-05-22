@@ -1458,9 +1458,13 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         // therefore will woken up, thus the canceling operation will be
         // skipped. So pushing the entry to the queue must be done before any
         // possible cancellation.
-        self.inner
+        if !self
+            .inner
             .lock_wait_queues
-            .push_lock_wait(lock_wait_entry, lock_info_pb.clone());
+            .push_lock_wait(lock_wait_entry, lock_info_pb.clone())
+        {
+            return;
+        }
 
         let wait_info = lock_manager::KeyLockWaitInfo {
             key,
@@ -1549,6 +1553,18 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         self.inner
             .lock_wait_queues
             .update_lock_wait(new_acquired_locks);
+    }
+
+    fn on_lock_state_updates(
+        &self,
+        lock_state_updates: Vec<crate::storage::mvcc::LockStateUpdate>,
+    ) {
+        if lock_state_updates.is_empty() || self.inner.lock_wait_queues.is_empty() {
+            return;
+        }
+        self.inner
+            .lock_wait_queues
+            .apply_lock_state_updates(lock_state_updates);
     }
 
     fn wake_up_legacy_pessimistic_locks(
@@ -1785,6 +1801,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             lock_info,
             released_locks,
             new_acquired_locks,
+            lock_state_updates,
             lock_guards,
             response_policy,
             known_txn_status,
@@ -1843,6 +1860,10 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                 // lock requests.
                 unreachable!();
             }
+        }
+
+        if !lock_state_updates.is_empty() {
+            scheduler.on_lock_state_updates(lock_state_updates);
         }
 
         let woken_up_resumable_entries = if !released_locks.is_empty() {
@@ -2290,6 +2311,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             parameters: lock_info.parameters,
             should_not_exist: lock_info.should_not_exist,
             is_shared_lock,
+            is_lock_upgrade_wait: lock_info.is_lock_upgrade_wait,
             lock_wait_token,
             req_states: ctx.get_shared_states().clone(),
             legacy_wake_up_index: None,
@@ -2311,6 +2333,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             parameters: lock_info.parameters,
             should_not_exist: lock_info.should_not_exist,
             is_shared_lock: false,
+            is_lock_upgrade_wait: false,
             lock_wait_token: lock_info.lock_wait_token,
             // This must be called after an execution fo AcquirePessimisticLockResumed, in which
             // case there must be a valid req_state.

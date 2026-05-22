@@ -71,7 +71,7 @@ use kvproto::kvrpcpb;
 use smallvec::SmallVec;
 use sync_wrapper::SyncWrapper;
 use tikv_util::{time::InstantExt, timer::GLOBAL_TIMER_HANDLE};
-use txn_types::{Key, TimeStamp};
+use txn_types::{Key, LockInfoExt, TimeStamp};
 
 use crate::storage::{
     Error as StorageError, ErrorInner as StorageErrorInner,
@@ -80,7 +80,7 @@ use crate::storage::{
         lock_wait_context::{LockWaitContextSharedState, PessimisticLockKeyCallback},
     },
     metrics::*,
-    mvcc::{Error as MvccError, ErrorInner as MvccErrorInner},
+    mvcc::{Error as MvccError, ErrorInner as MvccErrorInner, LockStateUpdate},
     txn::{Error as TxnError, ErrorInner as TxnErrorInner},
     types::PessimisticLockParameters,
 };
@@ -96,6 +96,8 @@ pub struct LockWaitEntry {
     pub should_not_exist: bool,
     /// Whether this waiting request is trying to acquire a shared lock.
     pub is_shared_lock: bool,
+    /// Whether this waiting request is a same-key shared-lock upgrade wait.
+    pub is_lock_upgrade_wait: bool,
     pub lock_wait_token: LockWaitToken,
     pub req_states: Arc<LockWaitContextSharedState>,
     pub legacy_wake_up_index: Option<usize>,
@@ -199,6 +201,8 @@ pub struct KeyLockWaitState {
 
     /// `(id, start_time, delay_duration)`
     delayed_notify_all_state: Option<(u64, Instant, Arc<AtomicU64>)>,
+    pending_upgrader_start_ts: Option<TimeStamp>,
+    pending_upgrader_token: Option<LockWaitToken>,
 }
 
 impl KeyLockWaitState {
@@ -210,11 +214,18 @@ impl KeyLockWaitState {
             last_conflict_start_ts: TimeStamp::zero(),
             last_conflict_commit_ts: TimeStamp::zero(),
             delayed_notify_all_state: None,
+            pending_upgrader_start_ts: None,
+            pending_upgrader_token: None,
         }
     }
 }
 
 pub type DelayedNotifyAllFuture = Pin<Box<dyn Future<Output = Option<Box<LockWaitEntry>>> + Send>>;
+
+enum PendingUpgraderWakeupKind {
+    Retry,
+    NotFound,
+}
 
 pub struct LockWaitQueueInner<L: LockManager> {
     queue_map: dashmap::DashMap<Key, KeyLockWaitState>,
@@ -247,7 +258,7 @@ impl<L: LockManager> LockWaitQueues<L> {
         &self,
         mut lock_wait_entry: Box<LockWaitEntry>,
         current_lock: kvrpcpb::LockInfo,
-    ) {
+    ) -> bool {
         let mut new_key = false;
 
         let map_entry = self.inner.queue_map.entry(lock_wait_entry.key.clone());
@@ -259,7 +270,7 @@ impl<L: LockManager> LockWaitQueues<L> {
         // `LockWaitContext::is_canceled` field.
         if lock_wait_entry.req_states.is_canceled() {
             self.on_push_canceled_entry(lock_wait_entry, map_entry);
-            return;
+            return false;
         }
 
         let mut key_state = map_entry.or_insert_with(|| {
@@ -272,6 +283,18 @@ impl<L: LockManager> LockWaitQueues<L> {
 
         if lock_wait_entry.legacy_wake_up_index.is_none() {
             lock_wait_entry.legacy_wake_up_index = Some(key_state.value().legacy_wake_up_index);
+        }
+
+        if lock_wait_entry.is_lock_upgrade_wait {
+            if key_state.value().pending_upgrader_token.is_some() {
+                let lock_info = key_state.current_lock.clone();
+                drop(key_state);
+                let cb = lock_wait_entry.key_cb.unwrap().into_inner();
+                cb(Err(Self::make_key_is_locked_error(lock_info).into()), true);
+                return false;
+            }
+            key_state.pending_upgrader_start_ts = Some(lock_wait_entry.parameters.start_ts);
+            key_state.pending_upgrader_token = Some(lock_wait_entry.lock_wait_token);
         }
 
         key_state
@@ -287,6 +310,70 @@ impl<L: LockManager> LockWaitQueues<L> {
         if new_key {
             LOCK_WAIT_QUEUE_ENTRIES_GAUGE_VEC.keys.inc()
         }
+        true
+    }
+
+    fn make_key_is_locked_error(lock_info: kvrpcpb::LockInfo) -> StorageError {
+        StorageError::from(TxnError::from(MvccError::from(
+            MvccErrorInner::KeyIsLocked(lock_info),
+        )))
+    }
+
+    fn clear_pending_upgrader_if_matches(
+        key_state: &mut KeyLockWaitState,
+        lock_wait_token: LockWaitToken,
+    ) {
+        if key_state.pending_upgrader_token == Some(lock_wait_token) {
+            key_state.pending_upgrader_start_ts = None;
+            key_state.pending_upgrader_token = None;
+        }
+    }
+
+    fn pending_upgrader_wakeup_kind(
+        lock_info: &kvrpcpb::LockInfo,
+        pending_start_ts: TimeStamp,
+    ) -> Option<PendingUpgraderWakeupKind> {
+        if !lock_info.is_shared_lock() {
+            return Some(PendingUpgraderWakeupKind::NotFound);
+        }
+        let holders = lock_info.get_shared_lock_infos();
+        let holder_count = holders.len();
+        let still_holds = holders
+            .iter()
+            .any(|lock| TimeStamp::from(lock.get_lock_version()) == pending_start_ts);
+        if !still_holds {
+            Some(PendingUpgraderWakeupKind::NotFound)
+        } else if holder_count == 1 {
+            Some(PendingUpgraderWakeupKind::Retry)
+        } else {
+            None
+        }
+    }
+
+    fn finish_pending_upgrader(
+        lock_wait_entry: Box<LockWaitEntry>,
+        wakeup_kind: PendingUpgraderWakeupKind,
+    ) {
+        let cb = lock_wait_entry.key_cb.unwrap().into_inner();
+        let err = match wakeup_kind {
+            PendingUpgraderWakeupKind::Retry => StorageError::from(TxnError::from(
+                MvccError::from(MvccErrorInner::WriteConflict {
+                    start_ts: lock_wait_entry.parameters.start_ts,
+                    conflict_start_ts: TimeStamp::zero(),
+                    conflict_commit_ts: TimeStamp::zero(),
+                    key: lock_wait_entry.key.into_raw().unwrap(),
+                    primary: lock_wait_entry.parameters.primary,
+                    reason: kvrpcpb::WriteConflictReason::PessimisticRetry,
+                }),
+            )),
+            PendingUpgraderWakeupKind::NotFound => StorageError::from(TxnError::from(
+                MvccError::from(MvccErrorInner::PessimisticLockNotFound {
+                    start_ts: lock_wait_entry.parameters.start_ts,
+                    key: lock_wait_entry.key.into_raw().unwrap(),
+                }),
+            )),
+        };
+        cb(Err(err.into()), false);
     }
 
     fn on_push_canceled_entry(
@@ -366,6 +453,7 @@ impl<L: LockManager> LockWaitQueues<L> {
 
             if let Some((_, lock_wait_entry)) = v.queue.pop() {
                 removed_waiters += 1;
+                Self::clear_pending_upgrader_if_matches(v, lock_wait_entry.lock_wait_token);
 
                 let mut group_entries = Vec::with_capacity(4);
                 let mut schedule_delayed_wake_up = false;
@@ -385,6 +473,7 @@ impl<L: LockManager> LockWaitQueues<L> {
                         }
                         let (_, shared_entry) = v.queue.pop().unwrap();
                         removed_waiters += 1;
+                        Self::clear_pending_upgrader_if_matches(v, shared_entry.lock_wait_token);
                         if !shared_entry.parameters.allow_lock_with_conflict {
                             v.legacy_wake_up_index += 1;
                             schedule_delayed_wake_up = true;
@@ -618,6 +707,7 @@ impl<L: LockManager> LockWaitQueues<L> {
             if let Some(res) = v.queue.remove(&lock_wait_token) {
                 self.inner.entries_count.fetch_sub(1, Ordering::SeqCst);
                 LOCK_WAIT_QUEUE_ENTRIES_GAUGE_VEC.waiters.dec();
+                Self::clear_pending_upgrader_if_matches(v, lock_wait_token);
                 result = Some(res);
             }
             v.queue.is_empty()
@@ -656,6 +746,82 @@ impl<L: LockManager> LockWaitQueues<L> {
         }
         if !update_wait_for_events.is_empty() {
             self.inner.lock_mgr.update_wait_for(update_wait_for_events);
+        }
+    }
+
+    pub fn apply_lock_state_updates(&self, updates: Vec<LockStateUpdate>) {
+        let mut update_wait_for_events = vec![];
+        let mut pending_wakeups = vec![];
+
+        for update in updates {
+            match update {
+                LockStateUpdate::Present(lock_info) => {
+                    let key = Key::from_raw(lock_info.get_key());
+                    if let Some(mut key_state) = self.inner.queue_map.get_mut(&key) {
+                        key_state.current_lock = lock_info;
+                        let mut skipped_token = None;
+                        if let (Some(pending_start_ts), Some(pending_token)) = (
+                            key_state.pending_upgrader_start_ts,
+                            key_state.pending_upgrader_token,
+                        ) {
+                            if let Some(wakeup_kind) = Self::pending_upgrader_wakeup_kind(
+                                &key_state.current_lock,
+                                pending_start_ts,
+                            ) {
+                                key_state.pending_upgrader_start_ts = None;
+                                key_state.pending_upgrader_token = None;
+                                skipped_token = Some(pending_token);
+                                pending_wakeups.push((key.clone(), pending_token, wakeup_kind));
+                            }
+                        }
+                        update_wait_for_events.reserve(key_state.queue.len());
+                        for (&token, entry) in key_state.queue.iter() {
+                            if skipped_token == Some(token) {
+                                continue;
+                            }
+                            update_wait_for_events.push(UpdateWaitForEvent {
+                                token,
+                                start_ts: entry.parameters.start_ts,
+                                is_first_lock: entry.parameters.is_first_lock,
+                                wait_info: KeyLockWaitInfo {
+                                    key: key.clone(),
+                                    lock_digest: LockDigest {
+                                        ts: key_state.current_lock.lock_version.into(),
+                                        hash: entry.lock_hash,
+                                    },
+                                    lock_info: key_state.current_lock.clone(),
+                                },
+                            });
+                        }
+                    }
+                }
+                LockStateUpdate::Deleted {
+                    key,
+                    was_shared_wrapper: true,
+                } => {
+                    if let Some(mut key_state) = self.inner.queue_map.get_mut(&key) {
+                        if let Some(pending_token) = key_state.pending_upgrader_token.take() {
+                            key_state.pending_upgrader_start_ts = None;
+                            pending_wakeups.push((
+                                key.clone(),
+                                pending_token,
+                                PendingUpgraderWakeupKind::NotFound,
+                            ));
+                        }
+                    }
+                }
+                LockStateUpdate::Deleted { .. } => {}
+            }
+        }
+
+        if !update_wait_for_events.is_empty() {
+            self.inner.lock_mgr.update_wait_for(update_wait_for_events);
+        }
+
+        for (key, token, wakeup_kind) in pending_wakeups {
+            if let Some(lock_wait_entry) = self.remove_by_token(&key, token) {
+                Self::finish_pending_upgrader(lock_wait_entry, wakeup_kind);
+            }
         }
     }
 
@@ -713,6 +879,7 @@ mod tests {
         ErrorInner as StorageErrorInner, PessimisticLockKeyResult, StorageCallback,
         errors::SharedError,
         lock_manager::{MockLockManager, WaitTimeout, lock_wait_context::LockWaitContext},
+        mvcc::LockStateUpdate,
         txn::ErrorInner as TxnErrorInner,
     };
 
@@ -802,6 +969,7 @@ mod tests {
                 parameters,
                 should_not_exist: false,
                 is_shared_lock: false,
+                is_lock_upgrade_wait: false,
                 lock_wait_token: token,
                 req_states: dummy_ctx.get_shared_states().clone(),
                 legacy_wake_up_index: None,
@@ -853,6 +1021,27 @@ mod tests {
                 self.make_mock_lock_wait_entry(key, start_ts, lock_info_pb.clone());
             entry.parameters.allow_lock_with_conflict = resumable;
             entry.is_shared_lock = shared;
+            self.push_lock_wait(entry, lock_info_pb);
+            handle
+        }
+
+        fn mock_upgrade_wait(
+            &self,
+            key: &[u8],
+            start_ts: impl Into<TimeStamp>,
+            encountered_lock_ts: impl Into<TimeStamp>,
+        ) -> TestLockWaitEntryHandle {
+            let start_ts = start_ts.into();
+            let mut lock_info_pb = self.make_lock_info_pb(key, encountered_lock_ts);
+            lock_info_pb.set_lock_type(kvrpcpb::Op::SharedLock);
+
+            let mut holder = self.make_lock_info_pb(key, start_ts);
+            holder.set_lock_type(kvrpcpb::Op::PessimisticLock);
+            lock_info_pb.set_shared_lock_infos(vec![holder].into());
+
+            let (mut entry, handle) =
+                self.make_mock_lock_wait_entry(key, start_ts, lock_info_pb.clone());
+            entry.is_lock_upgrade_wait = true;
             self.push_lock_wait(entry, lock_info_pb);
             handle
         }
@@ -942,6 +1131,13 @@ mod tests {
                 .get(&Key::from_raw(key))
                 .map_or(0, |v| v.queue.len())
         }
+
+        fn pending_upgrader(&self, key: &[u8]) -> Option<(TimeStamp, LockWaitToken)> {
+            self.inner
+                .queue_map
+                .get(&Key::from_raw(key))
+                .and_then(|v| Some((v.pending_upgrader_start_ts?, v.pending_upgrader_token?)))
+        }
     }
 
     impl LockWaitEntry {
@@ -976,6 +1172,31 @@ mod tests {
             )))) => {
                 assert_eq!(*conflict_start_ts, expect_conflict_start_ts.into());
                 assert_eq!(*conflict_commit_ts, expect_conflict_commit_ts.into());
+            }
+            e => panic!("unexpected error: {:?}", e),
+        }
+    }
+
+    fn expect_key_is_locked(err: &StorageError) {
+        match &*err.0 {
+            StorageErrorInner::Txn(TxnError(box TxnErrorInner::Mvcc(MvccError(
+                box MvccErrorInner::KeyIsLocked(_),
+            )))) => {}
+            e => panic!("unexpected error: {:?}", e),
+        }
+    }
+
+    fn expect_pessimistic_lock_not_found(
+        err: &StorageError,
+        expect_start_ts: impl Into<TimeStamp>,
+        expect_key: &[u8],
+    ) {
+        match &*err.0 {
+            StorageErrorInner::Txn(TxnError(box TxnErrorInner::Mvcc(MvccError(
+                box MvccErrorInner::PessimisticLockNotFound { start_ts, key },
+            )))) => {
+                assert_eq!(*start_ts, expect_start_ts.into());
+                assert_eq!(key, expect_key);
             }
             e => panic!("unexpected error: {:?}", e),
         }
@@ -1316,5 +1537,67 @@ mod tests {
 
         queues.must_not_contain_key(b"k1");
         assert_eq!(queues.entry_count(), 0);
+    }
+
+    #[test]
+    fn test_shared_lock_upgrade_pending_upgrader_is_unique_per_key() {
+        let queues = LockWaitQueues::new(MockLockManager::new());
+
+        let first = queues.mock_upgrade_wait(b"k-upgrade", 10, 5);
+        let second = queues.mock_upgrade_wait(b"k-upgrade", 20, 5);
+
+        assert_eq!(queues.get_queue_length_of_key(b"k-upgrade"), 1);
+        let pending = queues.pending_upgrader(b"k-upgrade").unwrap();
+        assert_eq!(pending.0, 10.into());
+        assert_eq!(pending.1, first.token);
+
+        let err = second
+            .wait_for_result_timeout(Duration::from_secs(1))
+            .expect("second upgrader should not be queued")
+            .unwrap_err();
+        expect_key_is_locked(&err.0);
+    }
+
+    #[test]
+    fn test_shared_lock_upgrade_pending_upgrader_gets_directed_retry_when_only_holder_remains() {
+        let queues = LockWaitQueues::new(MockLockManager::new());
+        let handle = queues.mock_upgrade_wait(b"k-ready", 10, 5);
+
+        let mut lock_info = queues.make_lock_info_pb(b"k-ready", 0);
+        lock_info.set_lock_type(kvrpcpb::Op::SharedLock);
+        let mut holder = queues.make_lock_info_pb(b"k-ready", 10);
+        holder.set_lock_type(kvrpcpb::Op::PessimisticLock);
+        lock_info.set_shared_lock_infos(vec![holder].into());
+
+        queues.apply_lock_state_updates(vec![LockStateUpdate::Present(lock_info)]);
+
+        let err = handle
+            .wait_for_result_timeout(Duration::from_secs(1))
+            .expect("pending upgrader should be completed")
+            .unwrap_err();
+        expect_write_conflict(&err.0, 0, 0);
+        queues.must_not_contain_key(b"k-ready");
+    }
+
+    #[test]
+    fn test_shared_lock_upgrade_pending_upgrader_gets_not_found_before_wrapper_release() {
+        let queues = LockWaitQueues::new(MockLockManager::new());
+        let upgrader = queues.mock_upgrade_wait(b"k-delete", 10, 5);
+        let waiter = queues.mock_lock_wait(b"k-delete", 20, 5, false);
+
+        queues.apply_lock_state_updates(vec![LockStateUpdate::Deleted {
+            key: Key::from_raw(b"k-delete"),
+            was_shared_wrapper: true,
+        }]);
+
+        let err = upgrader
+            .wait_for_result_timeout(Duration::from_secs(1))
+            .expect("pending upgrader should be completed")
+            .unwrap_err();
+        expect_pessimistic_lock_not_found(&err.0, 10, b"k-delete");
+
+        assert_eq!(queues.get_queue_length_of_key(b"k-delete"), 1);
+        let popped = queues.must_pop(b"k-delete", 30, 40);
+        assert_eq!(popped.lock_wait_token, waiter.token);
     }
 }
