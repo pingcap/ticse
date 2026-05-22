@@ -37,7 +37,7 @@ use pd_client::{
     PdClient,
     metrics::{
         STORE_ENGINE_MEM_QUOTA_GAUGE, STORE_ENGINE_MEM_SIZE_GAUGE_VEC, STORE_ENGINE_SIZE_GAUGE_VEC,
-        STORE_SIZE_GAUGE_VEC,
+        store_size_gauge_vec,
     },
 };
 use protobuf::Message;
@@ -705,13 +705,14 @@ impl RaftBatchSystem {
         capacity: u64,
         available: u64,
     ) {
-        STORE_SIZE_GAUGE_VEC
+        let metric = store_size_gauge_vec();
+        metric
             .with_label_values(&["capacity", "", "", ""])
             .set(capacity as i64);
-        STORE_SIZE_GAUGE_VEC
+        metric
             .with_label_values(&["available", "", "", ""])
             .set(available as i64);
-        STORE_SIZE_GAUGE_VEC
+        metric
             .with_label_values(&["all_used", "", "", ""])
             .set(used_size as i64);
         for (cf, level_size) in kv_store_usage_stats.cf_level_sizes.iter().enumerate() {
