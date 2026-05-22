@@ -1241,6 +1241,7 @@ impl<E: Engine> Endpoint<E> {
         let deadline = tracker.req_ctx.deadline;
         let keyspace_id = tracker.req_ctx.context.keyspace_id;
         let region_id = tracker.req_ctx.context.region_id;
+        let peer = tracker.req_ctx.context.peer.clone().into_option();
 
         let handle_request_future = check_deadline(handler.handle_request(), deadline);
         let handle_request_future = track(handle_request_future, &mut tracker);
@@ -1248,7 +1249,7 @@ impl<E: Engine> Endpoint<E> {
         let cpu_metrics_ctx = CpuThrottleMetricsContext {
             keyspace_id,
             region_id,
-            peer: tracker.req_ctx.context.peer.clone(),
+            peer,
             request_type,
             is_remote,
             is_low_priority_dag,
