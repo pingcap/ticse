@@ -68,7 +68,7 @@ To use Docker-Random, ensure that Docker is installed on your system. Docker pro
         ./docker-run-random.sh --test all
         ```
 
-    - `--tidb-version`: Set the version of TiDB for `with_tidb` and `upgrade` test case.
+    - `--tidb-version`: Set the version of TiDB for `with_tidb`, `upgrade`, and `replication` test cases.
 
         ```shell
         ./docker-run-random.sh --test with_tidb --tidb-version v8.5.3
@@ -76,7 +76,7 @@ To use Docker-Random, ensure that Docker is installed on your system. Docker pro
 
         Versions list can be found in [hub.pingcap.net/keyspace/tidb](https://hub.pingcap.net/harbor/projects/116/repositories/tidb).
 
-    - `--pd-version`: Set the version of PD for `with_tidb` and `upgrade` test case.
+    - `--pd-version`: Set the version of PD for `with_tidb`, `upgrade`, and `replication` test cases.
 
         ```shell
         ./docker-run-random.sh --test with_tidb --pd-version v8.5.0
