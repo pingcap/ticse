@@ -97,6 +97,7 @@ dependencies = [
  "aws",
  "base64 0.13.0",
  "chrono",
+ "cloud",
  "http 0.2.9",
  "hyper",
  "hyper-tls",
@@ -1966,6 +1967,7 @@ dependencies = [
  "concurrency_manager",
  "crossbeam",
  "encryption",
+ "encryption_conf_change",
  "encryption_export",
  "engine_rocks",
  "engine_traits",
@@ -2554,6 +2556,7 @@ dependencies = [
  "cloud_encryption",
  "cloud_worker",
  "colored",
+ "encryption_conf_change",
  "engine_traits",
  "futures 0.3.28",
  "hex 0.4.3",
@@ -3128,6 +3131,30 @@ dependencies = [
  "tikv_util",
  "tokio",
  "toml",
+ "workspace-hack",
+]
+
+[[package]]
+name = "encryption_conf_change"
+version = "0.0.1"
+dependencies = [
+ "api_version",
+ "cloud_encryption",
+ "hyper",
+ "kvengine",
+ "kvenginepb",
+ "kvproto",
+ "lazy_static",
+ "log",
+ "pd_client",
+ "prometheus",
+ "protobuf 2.8.0",
+ "security",
+ "serde",
+ "serde_json",
+ "thiserror 1.0.44",
+ "tokio",
+ "txn_types",
  "workspace-hack",
 ]
 
@@ -5063,6 +5090,7 @@ dependencies = [
  "memmap2 0.9.5",
  "nix 0.24.3",
  "num_cpus",
+ "online_config",
  "papaya",
  "parking_lot 0.12.5",
  "prometheus",
@@ -10898,7 +10926,7 @@ dependencies = [
 [[package]]
 name = "tikv-client"
 version = "0.4.0"
-source = "git+https://github.com/tikv/client-rust.git?rev=9d9b680fb9daaae21dfbe9c4e7bcc9e796ba59cf#9d9b680fb9daaae21dfbe9c4e7bcc9e796ba59cf"
+source = "git+https://github.com/tikv/client-rust.git?rev=6501047f52f63b86733491d4f9f8ba58f0041417#6501047f52f63b86733491d4f9f8ba58f0041417"
 dependencies = [
  "async-recursion 0.3.2",
  "async-trait",

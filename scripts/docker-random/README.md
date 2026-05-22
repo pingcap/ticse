@@ -74,7 +74,7 @@ To use Docker-Random, ensure that Docker is installed on your system. Docker pro
         ./docker-run-random.sh --test with_tidb --tidb-version v7.1.0
         ```
 
-        Versions list can be found in [hub-new.pingcap.net/keyspace/tidb](https://hub-new.pingcap.net/harbor/projects/116/repositories/tidb).
+        Versions list can be found in [hub.pingcap.net/keyspace/tidb](https://hub.pingcap.net/harbor/projects/116/repositories/tidb).
 
     - `--no-rebuild-image`: Do NOT rebuild the testing Docker image.
 
