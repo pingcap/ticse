@@ -82,6 +82,8 @@ To use Docker-Random, ensure that Docker is installed on your system. Docker pro
         ./docker-run-random.sh --test with_tidb --pd-version v8.5.0
         ```
 
+        Versions list can be found in [hub.pingcap.net/keyspace/pd](https://hub.pingcap.net/harbor/projects/116/repositories/pd).
+
     - `--no-rebuild-image`: Do NOT rebuild the testing Docker image.
 
         By default we always rebuild the testing Docker image to ensure that we are testing on latest TiDB/PD. However, if you prefer not to rebuild the image, you can specify the `--no-rebuild-image` argument.
