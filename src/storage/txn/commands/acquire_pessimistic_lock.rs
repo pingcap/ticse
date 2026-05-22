@@ -182,6 +182,7 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for AcquirePessim
         }
 
         let new_acquired_locks = txn.take_new_locks();
+        let lock_state_updates = txn.take_lock_state_updates();
         let shared_lock_lifecycle = txn.has_shared_lock_lifecycle();
         let modifies = txn.into_modifies();
 
@@ -229,6 +230,7 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for AcquirePessim
             lock_info: encountered_locks,
             released_locks: ReleasedLocks::new(),
             new_acquired_locks,
+            lock_state_updates,
             lock_guards: vec![],
             response_policy: ResponsePolicy::OnProposed,
             known_txn_status: vec![],
@@ -260,13 +262,14 @@ pub(super) fn make_write_data(
 mod tests {
     use concurrency_manager::ConcurrencyManager;
     use kvproto::kvrpcpb::{Context, ExtraOp};
-    use txn_types::TimeStamp;
+    use txn_types::{Lock, LockInfoExt, LockType, SharedLocks, TimeStamp};
 
     use super::*;
     use crate::storage::{
         ProcessResult, TestEngineBuilder,
-        kv::{Engine, Statistics},
+        kv::{Engine, SnapContext, Statistics},
         lock_manager::MockLockManager,
+        mvcc::LockStateUpdate,
         txn::{
             commands::WriteContext,
             tests::{must_commit, must_prewrite_put},
@@ -308,7 +311,13 @@ mod tests {
         allow_lock_with_conflict: bool,
         is_shared_lock: bool,
     ) -> Result<WriteResult> {
-        let snapshot = engine.snapshot(Default::default()).unwrap();
+        let ctx = Context::default();
+        let snapshot = engine
+            .snapshot(SnapContext {
+                pb_ctx: &ctx,
+                ..Default::default()
+            })
+            .unwrap();
         let lock_mgr = MockLockManager::new();
         let txn_status_cache = TxnStatusCache::new_for_test();
         let mut statistics = Statistics::default();
@@ -325,7 +334,7 @@ mod tests {
             check_existence,
             false,
             allow_lock_with_conflict,
-            Context::default(),
+            ctx,
         )
         .cmd
         .process_write(
@@ -380,15 +389,44 @@ mod tests {
     }
 
     #[test]
-    fn test_shrink_only_update_marks_shared_lock_lifecycle() {
-        let mut engine = TestEngineBuilder::new().build().unwrap();
-        let result = process_acquire_pessimistic_lock(&mut engine, b"k", 5, false, true).unwrap();
-        engine
-            .write(&Context::default(), result.to_be_write)
+    fn test_shared_lock_upgrade_shrink_only_update_marks_shared_lock_lifecycle() {
+        let mut txn = MvccTxn::new(5.into(), ConcurrencyManager::new(TimeStamp::zero()));
+        let mut shared_locks = SharedLocks::new();
+        shared_locks
+            .insert_lock(Lock::new(
+                LockType::Pessimistic,
+                b"pk1".to_vec(),
+                5.into(),
+                3000,
+                None,
+                5.into(),
+                1,
+                TimeStamp::zero(),
+            ))
             .unwrap();
+        shared_locks
+            .insert_lock(Lock::new(
+                LockType::Pessimistic,
+                b"pk2".to_vec(),
+                6.into(),
+                3000,
+                None,
+                6.into(),
+                1,
+                TimeStamp::zero(),
+            ))
+            .unwrap();
+        shared_locks.set_shrink_only();
 
-        let result = process_acquire_pessimistic_lock(&mut engine, b"k", 6, false, false).unwrap();
-        assert!(result.to_be_write.extra.shared_lock_lifecycle);
+        txn.put_shared_locks(Key::from_raw(b"k"), &shared_locks, false);
+
+        assert!(txn.has_shared_lock_lifecycle());
+        let updates = txn.take_lock_state_updates();
+        assert_eq!(updates.len(), 1);
+        match &updates[0] {
+            LockStateUpdate::Present(lock_info) => assert!(lock_info.is_shared_lock()),
+            update => panic!("unexpected lock state update: {:?}", update),
+        }
     }
 
     #[test]

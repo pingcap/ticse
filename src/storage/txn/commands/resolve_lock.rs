@@ -193,6 +193,7 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for ResolveLock {
                 cmd: Command::ResolveLockReadPhase(next_cmd),
             }
         };
+        let lock_state_updates = txn.take_lock_state_updates();
         let shared_lock_lifecycle = txn.has_shared_lock_lifecycle();
         let mut write_data = WriteData::from_modifies(txn.into_modifies());
         write_data.set_req_type(ReqType::ResolveLock);
@@ -206,6 +207,7 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for ResolveLock {
             lock_info: vec![],
             released_locks,
             new_acquired_locks: vec![],
+            lock_state_updates,
             lock_guards: vec![],
             response_policy: ResponsePolicy::OnApplied,
             known_txn_status,

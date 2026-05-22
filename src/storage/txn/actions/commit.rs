@@ -175,7 +175,7 @@ pub async fn commit<S: Snapshot>(
         );
         if let Some(shared_locks) = shared_locks {
             if shared_locks.is_empty() {
-                return Ok(txn.unlock_key(key, true, TimeStamp::zero()));
+                return Ok(txn.unlock_shared_lock_wrapper(key, TimeStamp::zero()));
             }
             txn.put_shared_locks(key, &shared_locks, false);
             return Ok(None);
@@ -201,7 +201,7 @@ pub async fn commit<S: Snapshot>(
     txn.put_write(key.clone(), commit_ts, write.as_ref().to_bytes());
     if let Some(shared_locks) = shared_locks {
         if shared_locks.is_empty() {
-            Ok(txn.unlock_key(key, true, commit_ts))
+            Ok(txn.unlock_shared_lock_wrapper(key, commit_ts))
         } else {
             txn.put_shared_locks(key, &shared_locks, false);
             Ok(None)

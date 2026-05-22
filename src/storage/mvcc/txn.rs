@@ -56,6 +56,12 @@ impl ReleasedLock {
     }
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub enum LockStateUpdate {
+    Present(LockInfo),
+    Deleted { key: Key, was_shared_wrapper: bool },
+}
+
 /// An abstraction of a locally-transactional MVCC key-value store
 pub struct MvccTxn {
     pub(crate) start_ts: TimeStamp,
@@ -67,6 +73,7 @@ pub struct MvccTxn {
     // (key, lock, remove_pessimistic_lock)
     pub(crate) locks_for_1pc: Vec<(Key, Lock, bool)>,
     pub(crate) new_locks: Vec<LockInfo>,
+    pub(crate) lock_state_updates: Vec<LockStateUpdate>,
     // `concurrency_manager` is used to set memory locks for prewritten keys.
     // Prewritten locks of async commit transactions should be visible to
     // readers before they are written to the engine.
@@ -97,6 +104,7 @@ impl MvccTxn {
             shared_lock_lifecycle: false,
             locks_for_1pc: Vec::new(),
             new_locks: vec![],
+            lock_state_updates: vec![],
             concurrency_manager,
             guards: vec![],
             backup_ts: None,
@@ -129,6 +137,10 @@ impl MvccTxn {
         std::mem::take(&mut self.new_locks)
     }
 
+    pub fn take_lock_state_updates(&mut self) -> Vec<LockStateUpdate> {
+        std::mem::take(&mut self.lock_state_updates)
+    }
+
     pub fn write_size(&self) -> usize {
         self.write_size
     }
@@ -157,6 +169,11 @@ impl MvccTxn {
         lock: PessimisticLock,
     ) {
         self.mark_shared_lock_lifecycle();
+        self.lock_state_updates.push(LockStateUpdate::Present(
+            lock.clone()
+                .into_lock()
+                .into_lock_info(key.to_raw().unwrap()),
+        ));
         let write = Modify::Put(CF_LOCK, key, lock.into_lock().to_bytes());
         self.write_size += write.size();
         self.modifies.push(write);
@@ -171,8 +188,21 @@ impl MvccTxn {
         self.put_pessimistic_lock_with_shared_lifecycle(key, lock);
     }
 
+    #[cfg(any(test, feature = "testexport"))]
+    pub fn put_shared_locks_for_test(
+        &mut self,
+        key: Key,
+        shared_locks: &SharedLocks,
+        is_new: bool,
+    ) {
+        self.put_shared_locks(key, shared_locks, is_new);
+    }
+
     pub(crate) fn put_shared_locks(&mut self, key: Key, shared_locks: &SharedLocks, is_new: bool) {
         self.mark_shared_lock_lifecycle();
+        self.lock_state_updates.push(LockStateUpdate::Present(
+            shared_locks.clone().into_lock_info(key.to_raw().unwrap()),
+        ));
         if is_new {
             self.new_locks
                 .push(shared_locks.clone().into_lock_info(key.to_raw().unwrap()));
@@ -208,6 +238,28 @@ impl MvccTxn {
         self.write_size += write.size();
         self.modifies.push(write);
         Some(released)
+    }
+
+    pub fn unlock_shared_lock_wrapper(
+        &mut self,
+        key: Key,
+        commit_ts: TimeStamp,
+    ) -> Option<ReleasedLock> {
+        self.mark_shared_lock_lifecycle();
+        self.lock_state_updates.push(LockStateUpdate::Deleted {
+            key: key.clone(),
+            was_shared_wrapper: true,
+        });
+        self.unlock_key(key, true, commit_ts)
+    }
+
+    #[cfg(any(test, feature = "testexport"))]
+    pub fn unlock_shared_lock_wrapper_for_test(
+        &mut self,
+        key: Key,
+        commit_ts: TimeStamp,
+    ) -> Option<ReleasedLock> {
+        self.unlock_shared_lock_wrapper(key, commit_ts)
     }
 
     pub(crate) fn put_value(&mut self, key: Key, ts: TimeStamp, value: Value) {
@@ -285,6 +337,7 @@ impl MvccTxn {
         // Reset per-batch shared-lock provenance when the txn state is rebuilt.
         self.shared_lock_lifecycle = false;
         self.locks_for_1pc.clear();
+        self.lock_state_updates.clear();
         self.guards.clear();
         self.backup_ts.take();
         self.backup_ts_checked = false;
