@@ -54,8 +54,10 @@ use kvproto::{
 use memory_profile::{AUTO_DUMP_METRIC_COMPONENT_CLOUD_SERVER, spawn_auto_dump_observer};
 use overload_protector::{OverloadProtector, OverloadProtectorWorker};
 use pd_client::{
-    INVALID_ID, PdClient, RpcClient, keyspace::init_keyspace_manager,
-    metrics::STORE_SIZE_GAUGE_VEC, pd_control::PdControl,
+    INVALID_ID, PdClient, RpcClient,
+    keyspace::init_keyspace_manager,
+    metrics::{init_store_size_metric, store_size_gauge_vec},
+    pd_control::PdControl,
 };
 use prometheus::labels;
 use protobuf::Message;
@@ -433,7 +435,15 @@ impl TikvServer {
             })
             .unwrap();
 
-        init_keyspace_manager(pd_client.clone(), &config.pd);
+        // Lock in the store-size metric schema before anything can emit it;
+        // pre-warm the keyspace cache only when emitting names.
+        let use_keyspace_name = config.pd.report_store_size_with_keyspace_name;
+        init_store_size_metric(use_keyspace_name);
+        let mut pd_config = config.pd.clone();
+        if use_keyspace_name {
+            pd_config.load_all_keyspaces_on_start = true;
+        }
+        init_keyspace_manager(pd_client.clone(), &pd_config);
         let mut to_stop: Vec<Box<dyn Stop>> = Vec::new();
         if config.resource_control.get_cpu_throttle_enabled()
             && config.resource_control.cpu_throttle.enable_pd_service_limit
@@ -556,7 +566,7 @@ impl TikvServer {
                     "tikv-server",
                     labels! {"pod".to_owned() => pod_name.clone(), "container".to_owned() => "tikv".to_owned()},
                     &push_addr,
-                    vec![Box::new(STORE_SIZE_GAUGE_VEC.clone())
+                    vec![Box::new(store_size_gauge_vec().clone())
                         as Box<dyn prometheus::core::Collector>],
                     None,
                 );
