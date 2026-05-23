@@ -5,7 +5,8 @@ use std::fmt;
 
 use concurrency_manager::{ConcurrencyManager, KeyHandleGuard, TrackedBackupTs};
 use engine_traits::{CF_DEFAULT, CF_LOCK, CF_WRITE};
-use txn_types::{Key, Lock, PessimisticLock, TimeStamp, Value};
+use kvproto::kvrpcpb::LockInfo;
+use txn_types::{Key, Lock, PessimisticLock, SharedLocks, TimeStamp, Value};
 
 use super::metrics::{GC_DELETE_VERSIONS_HISTOGRAM, MVCC_VERSIONS_HISTOGRAM};
 use crate::storage::kv::Modify;
@@ -60,10 +61,12 @@ pub struct MvccTxn {
     pub(crate) start_ts: TimeStamp,
     pub(crate) write_size: usize,
     pub(crate) modifies: Vec<Modify>,
+    pub(crate) shared_lock_lifecycle: bool,
     // When 1PC is enabled, locks will be collected here instead of marshalled and put into
     // `writes`, so it can be further processed. The elements are tuples representing
     // (key, lock, remove_pessimistic_lock)
     pub(crate) locks_for_1pc: Vec<(Key, Lock, bool)>,
+    pub(crate) new_locks: Vec<LockInfo>,
     // `concurrency_manager` is used to set memory locks for prewritten keys.
     // Prewritten locks of async commit transactions should be visible to
     // readers before they are written to the engine.
@@ -91,7 +94,9 @@ impl MvccTxn {
             start_ts,
             write_size: 0,
             modifies: vec![],
+            shared_lock_lifecycle: false,
             locks_for_1pc: Vec::new(),
+            new_locks: vec![],
             concurrency_manager,
             guards: vec![],
             backup_ts: None,
@@ -120,6 +125,10 @@ impl MvccTxn {
         std::mem::take(&mut self.guards)
     }
 
+    pub fn take_new_locks(&mut self) -> Vec<LockInfo> {
+        std::mem::take(&mut self.new_locks)
+    }
+
     pub fn write_size(&self) -> usize {
         self.write_size
     }
@@ -140,6 +149,25 @@ impl MvccTxn {
 
     pub(crate) fn put_pessimistic_lock(&mut self, key: Key, lock: PessimisticLock) {
         self.modifies.push(Modify::PessimisticLock(key, lock))
+    }
+
+    pub(crate) fn put_shared_locks(&mut self, key: Key, shared_locks: &SharedLocks, is_new: bool) {
+        self.mark_shared_lock_lifecycle();
+        if is_new {
+            self.new_locks
+                .push(shared_locks.clone().into_lock_info(key.to_raw().unwrap()));
+        }
+        let write = Modify::Put(CF_LOCK, key, shared_locks.to_bytes());
+        self.write_size += write.size();
+        self.modifies.push(write);
+    }
+
+    pub(crate) fn mark_shared_lock_lifecycle(&mut self) {
+        self.shared_lock_lifecycle = true;
+    }
+
+    pub fn has_shared_lock_lifecycle(&self) -> bool {
+        self.shared_lock_lifecycle
     }
 
     /// Append a modify that unlocks the key. If the lock is removed due to
@@ -234,10 +262,33 @@ impl MvccTxn {
     pub(crate) fn clear(&mut self) {
         self.write_size = 0;
         self.modifies.clear();
+        // Reset per-batch shared-lock provenance when the txn state is rebuilt.
+        self.shared_lock_lifecycle = false;
         self.locks_for_1pc.clear();
         self.guards.clear();
         self.backup_ts.take();
         self.backup_ts_checked = false;
+    }
+
+    /// Gets the latest pending lock modification for a key in this transaction.
+    ///
+    /// Returns:
+    /// - `None` if this transaction has not modified the lock yet.
+    /// - `Some(None)` if the key has been unlocked in this transaction.
+    /// - `Some(Some(bytes))` if there is a pending CF_LOCK put for the key.
+    pub fn get_pending_lock_bytes(&self, key: &Key) -> Option<Option<&[u8]>> {
+        for modify in self.modifies.iter().rev() {
+            match modify {
+                Modify::Put(cf, k, v) if *cf == CF_LOCK && k == key => {
+                    return Some(Some(v.as_slice()));
+                }
+                Modify::Delete(cf, k) if *cf == CF_LOCK && k == key => {
+                    return Some(None);
+                }
+                _ => {}
+            }
+        }
+        None
     }
 }
 
@@ -1342,7 +1393,12 @@ pub(crate) mod tests {
 
         let snapshot = engine.snapshot(Default::default()).unwrap();
         let mut reader = MvccReader::new(snapshot, None, true);
-        let lock = reader.load_lock(&Key::from_raw(b"key")).unwrap().unwrap();
+        let lock = reader
+            .load_lock(&Key::from_raw(b"key"))
+            .unwrap()
+            .unwrap()
+            .left()
+            .expect("expected non-shared lock");
         assert_eq!(lock.ts, TimeStamp::new(2));
         assert_eq!(lock.use_async_commit, true);
         assert_eq!(
@@ -1400,7 +1456,12 @@ pub(crate) mod tests {
 
         let snapshot = engine.snapshot(Default::default()).unwrap();
         let mut reader = MvccReader::new(snapshot, None, true);
-        let lock = reader.load_lock(&Key::from_raw(b"key")).unwrap().unwrap();
+        let lock = reader
+            .load_lock(&Key::from_raw(b"key"))
+            .unwrap()
+            .unwrap()
+            .left()
+            .expect("expected non-shared lock");
         assert_eq!(lock.ts, TimeStamp::new(2));
         assert_eq!(lock.use_async_commit, true);
         assert_eq!(

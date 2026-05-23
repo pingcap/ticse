@@ -566,6 +566,13 @@ Key cases (conceptual).
   mixed shape is triggered by kv_commit batches that also need stale
   pessimistic-lock cleanup, and intentionally reuses the existing persisted
   format to avoid introducing a new raft-log format during rolling upgrades.
+- Shared-lock holder updates carry one batch-level provenance bit in
+  `WriteData.extra.shared_lock_lifecycle`. Ordinary requests keep the old fast
+  path unchanged. For request types whose compact encoding cannot represent
+  shared-lock holder updates, a request containing shared-lock lifecycle work is
+  emitted as `SharedLockModifies` instead of trying to split the batch per key.
+  Pessimistic-lock acquire can use the same bit to avoid in-memory lock writes
+  while still using the normal pessimistic-lock custom log.
 
 Why this is complex.
 - The same set of Modify operations can represent different txn stages.
@@ -576,6 +583,17 @@ Common pitfalls.
 - Prewrite must merge default CF values into lock values correctly.
 - OnePc must detect deleted locks to preserve semantics.
 - Rollback logic must avoid conflicting rollback and commit records.
+- Shared-lock commits, rollbacks, and resolve-lock batches cannot assume the
+  final lock action is delete-only. If other holders remain, the custom log must
+  preserve the updated shared-lock bytes so rfstore apply can write them back.
+- `SharedLockModifies` encodes write puts before lock updates. Some write-put
+  replay paths consult the current lock bytes, so lock updates must not
+  overwrite or delete those bytes before the write record is applied.
+- Mixed batches are intentional in the current design. A single logical request
+  can contain an ordinary primary plus shared secondary keys. Once the batch is
+  marked as shared-lock lifecycle, the whole batch goes through
+  `SharedLockModifies`, and rfstore apply must preserve the existing normal
+  commit behavior for any ordinary `Put` or `Delete` entries replayed there.
 
 ### Txn file integration
 When `WriteData` contains `txn_file`, `modifies_to_requests` stores a ref.

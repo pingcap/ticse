@@ -63,9 +63,10 @@ use tikv_client::{
     backoff::OPTIMISTIC_BACKOFF, transaction::ProtoLockInfo as TxnLockInfo,
 };
 use tikv_util::{
-    box_err, box_try, config::ReadableDuration, debug, error, info, memory::MemoryQuota, warn,
+    Either, box_err, box_try, config::ReadableDuration, debug, error, info, memory::MemoryQuota,
+    warn,
 };
-use txn_types::{Lock, LockType, TimeStamp};
+use txn_types::{LockType, TimeStamp};
 pub use wal::WalConfig;
 pub use worker::{LazyLoadConfig, ReplicationWorker};
 
@@ -698,14 +699,17 @@ impl ReplicationService {
                 lock_iter.next();
                 continue;
             }
-            let lock = box_try!(Lock::parse(lock_iter.val()).map_err(|e| {
+            let lock_or_shared = box_try!(txn_types::parse_lock(lock_iter.val()).map_err(|e| {
                 debug_assert!(false, "failed to parse lock: {:?}", e);
                 e
             }));
-            // Only Put/Delete locks need to be resolved.
-            if lock.ts <= max_version && matches!(lock.lock_type, LockType::Put | LockType::Delete)
-            {
-                locks.push(lock.into_lock_info(key));
+            if let Either::Left(lock) = lock_or_shared {
+                // Only Put/Delete locks need to be resolved.
+                if lock.ts <= max_version
+                    && matches!(lock.lock_type, LockType::Put | LockType::Delete)
+                {
+                    locks.push(lock.into_lock_info(key));
+                }
             }
             lock_iter.next();
         }

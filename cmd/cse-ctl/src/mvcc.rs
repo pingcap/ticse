@@ -138,8 +138,18 @@ pub fn execute_mvcc(args: MvccArgs) {
 
             let lock_val = snap.get(LOCK_CF, key, 0);
             if !lock_val.is_value_empty() {
-                let lock = txn_types::Lock::parse(lock_val.get_value()).unwrap();
-                println!("lock key: {}, lock: {:?}", hex::encode(key), lock);
+                match txn_types::parse_lock(lock_val.get_value()).unwrap() {
+                    tikv_util::Either::Left(lock) => {
+                        println!("lock key: {}, lock: {:?}", hex::encode(key), lock);
+                    }
+                    tikv_util::Either::Right(shared_locks) => {
+                        println!(
+                            "lock key: {}, shared_locks: {:?}",
+                            hex::encode(key),
+                            shared_locks
+                        );
+                    }
+                }
             }
 
             let mut extra_iter = snap.new_iterator(EXTRA_CF, false, true, None, false);
@@ -147,6 +157,8 @@ pub fn execute_mvcc(args: MvccArgs) {
             // works regardless of the ts suffix encoding.
             extra_iter.seek(key);
             while extra_iter.valid() && extra_iter.key().starts_with(key) {
+                // Protective check: warn if we find a key prefixed by raw_key with wrong
+                // length (implies possible interleaving)
                 if extra_iter.key().len() != key.len() + 8 {
                     eprintln!(
                         "Key prefix violation implies possible interleaving in EXTRA CF! Found key prefixed by raw_key but with wrong length. Expected: raw_key({} bytes) + timestamp(8 bytes) = {} bytes, but found {} bytes. Raw key: {}, Found key: {}",
