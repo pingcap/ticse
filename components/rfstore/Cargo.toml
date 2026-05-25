@@ -47,6 +47,7 @@ maybe-async = { workspace = true }
 memory_trace_macros = { workspace = true }
 online_config = { workspace = true }
 papaya = { workspace = true }
+parking_lot = { workspace = true }
 pd_client = { workspace = true }
 pin-project = { workspace = true }
 prometheus = { workspace = true }
@@ -84,6 +85,7 @@ yatp = { workspace = true }
 
 [dev-dependencies]
 file_system = { workspace = true }
+kvengine = { workspace = true, features = ["testexport"] }
 rstest = { workspace = true }
 security = { workspace = true }
 tempfile = { workspace = true }

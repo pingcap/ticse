@@ -22,6 +22,7 @@ use tikv_util::{
         self, FuturePool, PoolTicker, ScalableTokioHandle, ScalableTokioRuntime, YatpPoolBuilder,
     },
 };
+use tracker::TrackedFuture;
 
 use crate::storage::{
     config::SCHED_MIN_WORKER_POOL_SIZE,
@@ -46,6 +47,8 @@ thread_local! {
     );
 
     static TLS_FEATURE_GATE: RefCell<FeatureGate> = RefCell::new(latest_feature_gate());
+
+    static TLS_SCHED_TICKER: RefCell<Option<Box<dyn SchedTickerHandle>>> = RefCell::new(None);
 }
 
 #[derive(Clone)]
@@ -70,6 +73,21 @@ impl<R: FlowStatsReporter> PoolTicker for SchedTicker<R> {
     }
 }
 
+trait SchedTickerHandle {
+    fn try_tick(&mut self);
+    fn on_tick(&mut self);
+}
+
+impl<R: FlowStatsReporter> SchedTickerHandle for yatp_pool::TickerWrapper<SchedTicker<R>> {
+    fn try_tick(&mut self) {
+        let _ = yatp_pool::TickerWrapper::try_tick(self);
+    }
+
+    fn on_tick(&mut self) {
+        yatp_pool::TickerWrapper::on_tick(self);
+    }
+}
+
 impl SchedPool {
     pub fn new_yatp<E: Engine, R: FlowStatsReporter>(
         engine: E,
@@ -85,7 +103,9 @@ impl SchedPool {
             pool_size,
             std::cmp::max(4, SysQuota::cpu_cores_quota() as usize),
         );
-        let pool = YatpPoolBuilder::new(SchedTicker {reporter:reporter.clone()})
+        let pool = YatpPoolBuilder::new(SchedTicker {
+            reporter: reporter.clone(),
+        })
             .thread_count(1, pool_size, max_pool_size)
             .name_prefix(name_prefix)
             // Safety: by setting `after_start` and `before_stop`, `FuturePool` ensures
@@ -109,9 +129,10 @@ impl SchedPool {
     /// Returns the pool plus the owned runtime so callers can shut it down
     /// explicitly (e.g., during server shutdown) while cloned pools keep only a
     /// handle.
-    pub fn new_tokio<E: Engine>(
+    pub fn new_tokio<E: Engine, R: FlowStatsReporter>(
         engine: E,
         pool_size: usize,
+        reporter: R,
         feature_gate: FeatureGate,
         name_prefix: &str,
     ) -> (Self, ScalableTokioRuntime) {
@@ -122,6 +143,7 @@ impl SchedPool {
             SCHED_MIN_WORKER_POOL_SIZE,
             SysQuota::cpu_cores_quota().ceil() as usize,
         );
+        let ticker = yatp_pool::TickerWrapper::new(SchedTicker { reporter });
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .thread_name_fn(move || {
                 static ATOMIC_ID: AtomicUsize = AtomicUsize::new(0);
@@ -133,17 +155,26 @@ impl SchedPool {
                 let engine = engine.lock().unwrap().clone();
                 set_tls_engine(engine);
                 set_io_type(IoType::ForegroundWrite);
+                set_sched_ticker(ticker.clone());
                 TLS_FEATURE_GATE.with(|c| *c.borrow_mut() = feature_gate.clone());
                 tikv_util::thread_group::set_properties(props.clone());
             })
             .before_stop_wrapper(|| unsafe {
+                flush_sched_ticker();
+                destroy_sched_ticker();
                 destroy_tls_engine::<E>();
+            })
+            .on_thread_park(|| {
+                try_tick_sched_ticker();
             })
             .enable_all()
             .build()
             .unwrap();
 
-        let scalable_runtime = ScalableTokioRuntime::new(runtime, max_pool_size, pool_size);
+        let scalable_runtime =
+            ScalableTokioRuntime::new_with_before_pause(runtime, max_pool_size, pool_size, || {
+                flush_sched_ticker();
+            });
         let handle = scalable_runtime.handle().unwrap();
         // Create TaskMonitor for schedule wait time metrics
         let task_monitor = tokio_metrics::TaskMonitor::new();
@@ -198,7 +229,10 @@ impl SchedPool {
                 handle,
                 task_monitor,
             } => {
-                let future = async move { tikv_util::init_task_local(tracked_future).await };
+                let future = TrackedFuture::new(async move {
+                    tikv_util::init_task_local(tracked_future).await;
+                    try_tick_sched_ticker();
+                });
                 // Instrument with tokio-metrics to track schedule wait time
                 let instrumented = task_monitor.instrument(future);
                 handle.spawn(instrumented);
@@ -257,6 +291,37 @@ pub fn tls_collect_keyread_histogram_vec(cmd: &str, count: f64) {
     });
 }
 
+fn set_sched_ticker<R: FlowStatsReporter>(ticker: yatp_pool::TickerWrapper<SchedTicker<R>>) {
+    TLS_SCHED_TICKER.with(move |t| {
+        let mut t = t.borrow_mut();
+        if t.is_none() {
+            *t = Some(Box::new(ticker));
+        }
+    });
+}
+
+fn destroy_sched_ticker() {
+    TLS_SCHED_TICKER.with(|t| {
+        t.borrow_mut().take();
+    });
+}
+
+fn try_tick_sched_ticker() {
+    TLS_SCHED_TICKER.with(|t| {
+        if let Some(ticker) = t.borrow_mut().as_mut() {
+            ticker.try_tick();
+        }
+    });
+}
+
+fn flush_sched_ticker() {
+    TLS_SCHED_TICKER.with(|t| {
+        if let Some(ticker) = t.borrow_mut().as_mut() {
+            ticker.on_tick();
+        }
+    });
+}
+
 pub fn tls_can_enable(feature: Feature) -> bool {
     TLS_FEATURE_GATE.with(|feature_gate| feature_gate.borrow().can_enable(feature))
 }
@@ -264,4 +329,76 @@ pub fn tls_can_enable(feature: Feature) -> bool {
 #[cfg(test)]
 pub fn set_tls_feature_gate(feature_gate: FeatureGate) {
     TLS_FEATURE_GATE.with(|f| *f.borrow_mut() = feature_gate);
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        sync::{Arc, mpsc},
+        thread,
+        time::{Duration, Instant},
+    };
+
+    use engine_traits::CF_LOCK;
+    use raftstore::store::ReadStats;
+
+    use super::*;
+    use crate::storage::TestEngineBuilder;
+
+    const TEST_CMD: &str = "sched_tokio_tls_flush_test";
+
+    #[derive(Clone, Default)]
+    struct TestReporter {
+        write_stats_count: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl FlowStatsReporter for TestReporter {
+        fn report_read_stats(&self, _read_stats: ReadStats) {}
+
+        fn report_write_stats(&self, _write_stats: WriteStats) {
+            self.write_stats_count
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn test_tokio_pool_flushes_scheduler_tls_metrics_while_running() {
+        let engine = TestEngineBuilder::new().build().unwrap();
+        let reporter = TestReporter::default();
+        let (pool, mut runtime) = SchedPool::new_tokio(
+            engine,
+            1,
+            reporter.clone(),
+            latest_feature_gate(),
+            "sched-tokio-flush-test",
+        );
+
+        let scan_counter = KV_COMMAND_SCAN_DETAILS.with_label_values(&[TEST_CMD, CF_LOCK, "get"]);
+        let scan_count_before = scan_counter.get();
+        let (tx, rx) = mpsc::channel();
+        pool.spawn(async move {
+            let mut stats = Statistics::default();
+            stats.lock.get = 1;
+            tls_collect_scan_details(TEST_CMD, &stats);
+            tls_collect_query(1, QueryKind::Commit);
+            tx.send(()).unwrap();
+        })
+        .unwrap();
+        rx.recv_timeout(Duration::from_secs(3)).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while scan_counter.get() == scan_count_before && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        assert_eq!(scan_counter.get(), scan_count_before + 1);
+        assert_eq!(
+            reporter
+                .write_stats_count
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+
+        runtime.shutdown();
+    }
 }

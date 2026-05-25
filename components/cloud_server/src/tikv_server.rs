@@ -61,7 +61,7 @@ use pd_client::{
 };
 use prometheus::labels;
 use protobuf::Message;
-use raftstore::{RegionInfoAccessor, coprocessor::CoprocessorHost};
+use raftstore::{RegionInfoAccessor, coprocessor::CoprocessorHost, store::TxnExt};
 use resource_control::{
     CpuThrottleManager, CpuType, ReadLimiter, ReadSubscriber, ResourceController, ResourceType,
     TransferLeaderLimiter, TransferLeaderSubscriber,
@@ -213,6 +213,12 @@ struct Servers {
 impl TikvServer {
     pub fn mut_system(&mut self) -> &mut RaftBatchSystem {
         self.system.as_mut().unwrap()
+    }
+
+    /// Returns the TxnExt for the given region.
+    /// Used for testing in-memory pessimistic locks.
+    pub fn get_txn_ext(&self, region_id: u64) -> Option<std::sync::Arc<TxnExt>> {
+        self.raft_kv.as_ref()?.get_txn_ext(region_id)
     }
 }
 
@@ -944,6 +950,7 @@ impl TikvServer {
                 let (pool, runtime) = tikv::storage::txn::sched_pool::SchedPool::new_tokio(
                     raft_kv.clone(),
                     self.config.storage.scheduler_worker_pool_size,
+                    flow_reporter_for_scheduler,
                     self.pd_client.feature_gate().clone(),
                     "sched-tokio-pool",
                 );

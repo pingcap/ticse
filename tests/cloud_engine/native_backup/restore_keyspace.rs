@@ -1276,6 +1276,10 @@ fn test_restore_keyspace_with_leftover_pessimistic_lock(#[case] async_commit: bo
             conf.rfengine.target_file_size = ReadableSize::mb(1);
             conf.rfengine.lightweight_backup = true;
             conf.rfengine.wal_chunk_target_file_size = ReadableSize::kb(128);
+            // This test verifies restoring leftover pessimistic locks that were
+            // persisted in LOCK_CF. In-memory locks are intentionally cleared
+            // on restore and do not produce the expected WriteType::Lock record.
+            conf.pessimistic_txn.in_memory = false;
         })
         .pd(pd_wrapper)
         .build();
@@ -1616,8 +1620,7 @@ fn test_restore_keyspace_restore_on_restore() {
     const SPLIT_KEY: usize = 100;
     const LEFT_KEY_A: usize = 0;
     const RIGHT_KEY_C: usize = 200;
-    const RFENGINE_TARGET_FILE_SIZE: usize = 1024;
-    const RIGHT_DATA_LEN: usize = RFENGINE_TARGET_FILE_SIZE * 10;
+    const RFENGINE_TARGET_FILE_SIZE: usize = 16 * 1024;
 
     let (_temp_dir, mut oss, dfs_config) = prepare_dfs("test_restore_keyspace_");
     let s3fs = new_dfs_from_config(dfs_config.clone());
@@ -1626,13 +1629,16 @@ fn test_restore_keyspace_restore_on_restore() {
 
     let mut cluster = ServerCluster::new(alloc_node_id_vec(3), |_, conf: &mut TikvConfig| {
         conf.dfs = dfs_config.clone();
-        conf.rfengine.target_file_size = ReadableSize::kb(1);
+        conf.rfengine.target_file_size = ReadableSize::kb(16);
+        conf.rfengine.wal_chunk_target_file_size = ReadableSize::kb(128);
         conf.rfengine.lightweight_backup = true;
+        conf.memory.enable_heap_profiling = false;
     });
     cluster.wait_region_replicated(&[], 3);
 
     let mut client = cluster.new_client();
     client.split_keyspace(KEYSPACE_ID);
+    let i_to_key = gen_keyspace_key(KEYSPACE_ID);
 
     let backup_config = backup::BackupConfig {
         dfs: dfs_config,
@@ -1644,12 +1650,13 @@ fn test_restore_keyspace_restore_on_restore() {
     // Write data a to the left region and create backup A.
     client.put_kv(
         LEFT_KEY_A..(LEFT_KEY_A + 1),
-        i_to_key,
+        &i_to_key,
         i_to_val(BASIC_DATA_LEN),
     );
     client.verify_data_with_ref_store();
     let ref_store_a = client.dump_ref_store();
 
+    wait_all_dfs_workers_healthy(&cluster, "dfs workers healthy before backup A");
     let backup_a = generate_backup_name();
     backup::backup_cluster_with_ts(
         backup_config.clone(),
@@ -1665,7 +1672,6 @@ fn test_restore_keyspace_restore_on_restore() {
     let object_cache = cluster.create_object_cache_randomly();
     let limiter = cluster.create_restore_limiter_randomly(runtime.handle().clone());
 
-    let i_to_key = gen_keyspace_key(KEYSPACE_ID);
     client.try_split(&i_to_key(SPLIT_KEY), 5).unwrap();
     cluster.wait_pd_region_min_count(4);
 
@@ -1697,13 +1703,16 @@ fn test_restore_keyspace_restore_on_restore() {
     // Write large data c to the right region to trigger backup snapshot.
     // Without the backup snapshot, the restore will be rejected because we can not
     // preprocess restore_shard.
-    client.put_kv(
-        RIGHT_KEY_C..(RIGHT_KEY_C + 1),
-        &i_to_key,
-        i_to_val(RIGHT_DATA_LEN),
-    );
+    for k in RIGHT_KEY_C..(RIGHT_KEY_C + 16) {
+        client.put_kv(
+            std::iter::once(k),
+            &i_to_key,
+            i_to_val(RFENGINE_TARGET_FILE_SIZE),
+        );
+    }
     let ref_store_c = client.dump_ref_store();
 
+    wait_all_dfs_workers_healthy(&cluster, "dfs workers healthy before backup B");
     let backup_b = generate_backup_name();
     backup::backup_cluster_with_ts(
         backup_config,
@@ -1722,7 +1731,7 @@ fn test_restore_keyspace_restore_on_restore() {
         i_to_val(BASIC_DATA_LEN),
     );
     let verified_cnt = client.verify_data_with_ref_store();
-    assert_eq!(verified_cnt, (3, 0));
+    assert_eq!(verified_cnt, (18, 0));
 
     // Restore to backup B and verify state c.
     // The left region just restore to previous restore.
@@ -1747,7 +1756,7 @@ fn test_restore_keyspace_restore_on_restore() {
     let verified_cnt = client
         .verify_data_with_given_ref_store(&ref_store_c, None, &RequestOptions::default())
         .unwrap();
-    assert_eq!(verified_cnt, (2, 0));
+    assert_eq!(verified_cnt, (17, 0));
 
     cluster.stop();
     oss.shutdown();
@@ -2797,4 +2806,17 @@ fn check_learners(
 fn generate_backup_name() -> String {
     static BACKUP_ID: AtomicUsize = AtomicUsize::new(0);
     format!("{:04}", BACKUP_ID.fetch_add(1, Ordering::Relaxed))
+}
+
+fn wait_all_dfs_workers_healthy(cluster: &ServerCluster, msg: &str) {
+    must_wait(
+        || {
+            cluster
+                .get_nodes()
+                .into_iter()
+                .all(|node_id| cluster.get_rfengine(node_id).is_dfs_worker_healthy())
+        },
+        30,
+        || msg.to_string(),
+    );
 }
