@@ -61,7 +61,11 @@ use pd_client::{
 };
 use prometheus::labels;
 use protobuf::Message;
-use raftstore::{RegionInfoAccessor, coprocessor::CoprocessorHost, store::SplitConfigManager};
+use raftstore::{
+    RegionInfoAccessor,
+    coprocessor::CoprocessorHost,
+    store::{SplitConfigManager, TxnExt},
+};
 use resource_control::{
     CpuThrottleManager, CpuType, ReadLimiter, ReadSubscriber, ResourceController, ResourceType,
     TransferLeaderLimiter, TransferLeaderSubscriber,
@@ -214,6 +218,12 @@ struct Servers {
 impl TikvServer {
     pub fn mut_system(&mut self) -> &mut RaftBatchSystem {
         self.system.as_mut().unwrap()
+    }
+
+    /// Returns the TxnExt for the given region.
+    /// Used for testing in-memory pessimistic locks.
+    pub fn get_txn_ext(&self, region_id: u64) -> Option<std::sync::Arc<TxnExt>> {
+        self.raft_kv.as_ref()?.get_txn_ext(region_id)
     }
 }
 
