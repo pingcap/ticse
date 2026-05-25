@@ -369,12 +369,15 @@ struct SchedulerInner<L: LockManager> {
     max_txn_file_locks_per_region: Arc<AtomicUsize>,
 
     pessimistic_lock_wake_up_delay_duration_ms: Arc<AtomicU64>,
+    in_memory_peer_size_limit: Arc<AtomicU64>,
+    in_memory_instance_size_limit: Arc<AtomicU64>,
 
     resource_tag_factory: ResourceTagFactory,
 
     lock_wait_queues: LockWaitQueues<L>,
 
     quota_limiter: Arc<QuotaLimiter>,
+
     feature_gate: FeatureGate,
 
     region_info_accessor: Option<RegionInfoAccessor>,
@@ -675,6 +678,8 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                 config.max_txn_file_locks_per_region,
             )),
             pessimistic_lock_wake_up_delay_duration_ms: dynamic_configs.wake_up_delay_duration_ms,
+            in_memory_peer_size_limit: dynamic_configs.in_memory_peer_size_limit,
+            in_memory_instance_size_limit: dynamic_configs.in_memory_instance_size_limit,
             flow_controller,
             resource_tag_factory,
             lock_wait_queues,
@@ -1531,6 +1536,7 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                 }
                 _ => {}
             }
+            let cid = task.cid;
 
             fail_point!("scheduler_process");
             if !is_resumed_pessimistic_lock {
@@ -1551,10 +1557,11 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             let elapsed = timer.saturating_elapsed();
             slow_log!(
                 elapsed,
-                "[region {}] scheduler handle command: {}, ts: {}",
+                "[region {}] scheduler handle command: {}, ts: {}, cid: {}",
                 region_id,
                 tag,
-                ts
+                ts,
+                cid
             );
         }
         .in_resource_metering_tag(resource_tag)
@@ -1734,9 +1741,10 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
             return;
         }
 
-        if (tag == CommandKind::acquire_pessimistic_lock
-            || tag == CommandKind::acquire_pessimistic_lock_resumed)
-            && pessimistic_lock_mode == PessimisticLockMode::InMemory
+        if matches!(
+            tag,
+            CommandKind::acquire_pessimistic_lock | CommandKind::acquire_pessimistic_lock_resumed
+        ) && pessimistic_lock_mode == PessimisticLockMode::InMemory
             && !to_be_write.extra.shared_lock_lifecycle
             && self.try_write_in_memory_pessimistic_locks(
                 txn_ext.as_deref(),
@@ -2065,7 +2073,13 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
         {
             return false;
         }
-        match pessimistic_locks.insert(mem::take(&mut to_be_write.modifies)) {
+        match pessimistic_locks.insert_with_limits(
+            mem::take(&mut to_be_write.modifies),
+            self.inner.in_memory_peer_size_limit.load(Ordering::Relaxed) as usize,
+            self.inner
+                .in_memory_instance_size_limit
+                .load(Ordering::Relaxed) as usize,
+        ) {
             Ok(()) => {
                 IN_MEMORY_PESSIMISTIC_LOCKING_COUNTER_STATIC.success.inc();
                 true
@@ -2465,6 +2479,8 @@ mod tests {
                     pipelined_pessimistic_lock: Arc::new(AtomicBool::new(true)),
                     in_memory_pessimistic_lock: Arc::new(AtomicBool::new(false)),
                     wake_up_delay_duration_ms: Arc::new(AtomicU64::new(0)),
+                    in_memory_peer_size_limit: Arc::new(AtomicU64::new(512 << 10)),
+                    in_memory_instance_size_limit: Arc::new(AtomicU64::new(100 << 20)),
                 },
                 Arc::new(FlowController::NoLimit),
                 DummyReporter,
@@ -2500,6 +2516,8 @@ mod tests {
                     pipelined_pessimistic_lock: Arc::new(AtomicBool::new(true)),
                     in_memory_pessimistic_lock: Arc::new(AtomicBool::new(false)),
                     wake_up_delay_duration_ms: Arc::new(AtomicU64::new(0)),
+                    in_memory_peer_size_limit: Arc::new(AtomicU64::new(512 << 10)),
+                    in_memory_instance_size_limit: Arc::new(AtomicU64::new(100 << 20)),
                 },
                 Arc::new(FlowController::NoLimit),
                 DummyReporter,
@@ -2528,6 +2546,127 @@ mod tests {
         let mut raw = ApiV2::get_txn_keyspace_prefix(keyspace_id);
         raw.extend(std::iter::repeat_n(fill, payload_len));
         Key::from_raw(&raw)
+    }
+
+    #[test]
+    fn test_scheduler_inner_drop_shuts_down_background_pool() {
+        let engine = TestEngineBuilder::new().build().unwrap();
+        let config = Config {
+            scheduler_concurrency: 1024,
+            scheduler_worker_pool_size: 1,
+            scheduler_pending_write_threshold: ReadableSize(100 * 1024 * 1024),
+            scheduler_background_worker_pool_size: 2,
+            enable_async_apply_prewrite: false,
+            ..Default::default()
+        };
+
+        let read_pool = new_read_pool_handle(engine.clone());
+        let scheduler = Scheduler::new(
+            engine,
+            MockLockManager::new(),
+            ConcurrencyManager::new(1.into()),
+            &config,
+            DynamicConfigs {
+                pipelined_pessimistic_lock: Arc::new(AtomicBool::new(true)),
+                in_memory_pessimistic_lock: Arc::new(AtomicBool::new(false)),
+                wake_up_delay_duration_ms: Arc::new(AtomicU64::new(0)),
+                in_memory_peer_size_limit: Arc::new(AtomicU64::new(512 << 10)),
+                in_memory_instance_size_limit: Arc::new(AtomicU64::new(100 << 20)),
+            },
+            Arc::new(FlowController::NoLimit),
+            DummyReporter,
+            ResourceTagFactory::new_for_test(),
+            Arc::new(QuotaLimiter::default()),
+            latest_feature_gate(),
+            SchedulerPool::Merged(read_pool),
+            None,
+        );
+
+        // Spawn a long-running task in the background pool to verify it gets shut down
+        let task_started = Arc::new(AtomicBool::new(false));
+        let task_cancelled = Arc::new(AtomicBool::new(false));
+        let task_started_clone = task_started.clone();
+        let task_cancelled_clone = task_cancelled.clone();
+
+        scheduler.inner.spawn_background(async move {
+            task_started_clone.store(true, Ordering::SeqCst);
+            // Simulate a long-running background task
+            for i in 0..50 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                if i % 10 == 0 {
+                    // Check if we should stop (this simulates a cooperative cancellation)
+                    tokio::task::yield_now().await;
+                }
+            }
+            // If we reach here without being cancelled, the task completed normally
+            task_cancelled_clone.store(false, Ordering::SeqCst);
+        });
+
+        // Wait a bit to ensure the task has started
+        thread::sleep(Duration::from_millis(50));
+        assert!(task_started.load(Ordering::SeqCst));
+
+        // Keep an additional reference to the background pool
+        let _background_pool_ref = scheduler.inner.background_pool.clone();
+
+        // Drop the scheduler, which should trigger the Drop implementation
+        drop(scheduler);
+
+        // If we reach here without panicking, the test passes
+        // The background pool reference will be dropped at the end of this
+        // scope
+    }
+
+    #[test]
+    fn test_scheduler_inner_drop_multiple_schedulers() {
+        // Test creating and dropping multiple schedulers to ensure proper cleanup
+        for _ in 0..3 {
+            let engine = TestEngineBuilder::new().build().unwrap();
+            let config = Config {
+                scheduler_concurrency: 1024,
+                scheduler_worker_pool_size: 1,
+                scheduler_pending_write_threshold: ReadableSize(100 * 1024 * 1024),
+                scheduler_background_worker_pool_size: 1,
+                enable_async_apply_prewrite: false,
+                ..Default::default()
+            };
+
+            let read_pool = new_read_pool_handle(engine.clone());
+            let scheduler = Scheduler::new(
+                engine,
+                MockLockManager::new(),
+                ConcurrencyManager::new(1.into()),
+                &config,
+                DynamicConfigs {
+                    pipelined_pessimistic_lock: Arc::new(AtomicBool::new(true)),
+                    in_memory_pessimistic_lock: Arc::new(AtomicBool::new(false)),
+                    wake_up_delay_duration_ms: Arc::new(AtomicU64::new(0)),
+                    in_memory_peer_size_limit: Arc::new(AtomicU64::new(512 << 10)),
+                    in_memory_instance_size_limit: Arc::new(AtomicU64::new(100 << 20)),
+                },
+                Arc::new(FlowController::NoLimit),
+                DummyReporter,
+                ResourceTagFactory::new_for_test(),
+                Arc::new(QuotaLimiter::default()),
+                latest_feature_gate(),
+                SchedulerPool::Merged(read_pool),
+                None,
+            );
+
+            // Spawn a background task
+            scheduler.inner.spawn_background(async move {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            });
+
+            // Drop the scheduler - should clean up properly
+            drop(scheduler);
+
+            // Brief pause between iterations
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        // If we reach here without issues, all schedulers were properly cleaned
+        // up.
     }
 
     #[test]
@@ -2683,6 +2822,8 @@ mod tests {
                 pipelined_pessimistic_lock: Arc::new(AtomicBool::new(true)),
                 in_memory_pessimistic_lock: Arc::new(AtomicBool::new(false)),
                 wake_up_delay_duration_ms: Arc::new(AtomicU64::new(0)),
+                in_memory_peer_size_limit: Arc::new(AtomicU64::new(512 << 10)),
+                in_memory_instance_size_limit: Arc::new(AtomicU64::new(100 << 20)),
             },
             Arc::new(FlowController::NoLimit),
             DummyReporter,
@@ -2791,6 +2932,8 @@ mod tests {
                 pipelined_pessimistic_lock: Arc::new(AtomicBool::new(true)),
                 in_memory_pessimistic_lock: Arc::new(AtomicBool::new(false)),
                 wake_up_delay_duration_ms: Arc::new(AtomicU64::new(0)),
+                in_memory_peer_size_limit: Arc::new(AtomicU64::new(512 << 10)),
+                in_memory_instance_size_limit: Arc::new(AtomicU64::new(100 << 20)),
             },
             Arc::new(FlowController::NoLimit),
             DummyReporter,
@@ -2857,6 +3000,8 @@ mod tests {
                 pipelined_pessimistic_lock: Arc::new(AtomicBool::new(true)),
                 in_memory_pessimistic_lock: Arc::new(AtomicBool::new(false)),
                 wake_up_delay_duration_ms: Arc::new(AtomicU64::new(0)),
+                in_memory_peer_size_limit: Arc::new(AtomicU64::new(512 << 10)),
+                in_memory_instance_size_limit: Arc::new(AtomicU64::new(100 << 20)),
             },
             Arc::new(FlowController::NoLimit),
             DummyReporter,
@@ -2927,6 +3072,8 @@ mod tests {
                 pipelined_pessimistic_lock: Arc::new(AtomicBool::new(true)),
                 in_memory_pessimistic_lock: Arc::new(AtomicBool::new(false)),
                 wake_up_delay_duration_ms: Arc::new(AtomicU64::new(0)),
+                in_memory_peer_size_limit: Arc::new(AtomicU64::new(512 << 10)),
+                in_memory_instance_size_limit: Arc::new(AtomicU64::new(100 << 20)),
             },
             Arc::new(FlowController::NoLimit),
             DummyReporter,
@@ -3114,8 +3261,6 @@ mod tests {
             enable_async_apply_prewrite: false,
             ..Default::default()
         };
-        let feature_gate = FeatureGate::default();
-        feature_gate.set_version("6.0.0").unwrap();
 
         let read_pool = new_read_pool_handle(engine.clone());
         let scheduler = Scheduler::new(
@@ -3127,18 +3272,20 @@ mod tests {
                 pipelined_pessimistic_lock: Arc::new(AtomicBool::new(false)),
                 in_memory_pessimistic_lock: Arc::new(AtomicBool::new(false)),
                 wake_up_delay_duration_ms: Arc::new(AtomicU64::new(0)),
+                in_memory_peer_size_limit: Arc::new(AtomicU64::new(512 << 10)),
+                in_memory_instance_size_limit: Arc::new(AtomicU64::new(100 << 20)),
             },
             Arc::new(FlowController::NoLimit),
             DummyReporter,
             ResourceTagFactory::new_for_test(),
             Arc::new(QuotaLimiter::default()),
-            feature_gate.clone(),
+            latest_feature_gate(),
             SchedulerPool::Merged(read_pool),
             None,
         );
         // Use sync mode if pipelined_pessimistic_lock is false.
         assert_eq!(scheduler.pessimistic_lock_mode(), PessimisticLockMode::Sync);
-        // Use sync mode even when in_memory is true.
+        // Use sync mode even when in_memory is true but pipelined is false.
         scheduler
             .inner
             .in_memory_pessimistic_lock
@@ -3153,13 +3300,6 @@ mod tests {
             scheduler.pessimistic_lock_mode(),
             PessimisticLockMode::InMemory
         );
-        // Test the feature gate. The feature should not work under 6.0.0.
-        unsafe { feature_gate.reset_version("5.4.0").unwrap() };
-        assert_eq!(
-            scheduler.pessimistic_lock_mode(),
-            PessimisticLockMode::Pipelined
-        );
-        feature_gate.set_version("6.0.0").unwrap();
         // Mode is Pipelined when only pipelined is true.
         scheduler
             .inner

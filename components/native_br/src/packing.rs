@@ -597,13 +597,14 @@ impl RestorePackEnv<'_> {
             self.master_key.clone(),
         )?;
 
-        restore_keyspace::prepare_and_restore_cluster(
+        let restored = restore_keyspace::prepare_and_restore_cluster(
             &mut cluster,
             self.restore_config.clone(),
             self.dfs.get_runtime(),
             self.reporter.clone(),
             None,
-        )
+        )?;
+        Ok(restored)
     }
 }
 

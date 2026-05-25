@@ -374,13 +374,25 @@ async fn execute_remote_compaction(
     };
 
     let encryption_key = if !comp_req.exported_encryption_meta.is_empty() {
-        Some(
-            cloud_encryption::current_data_key_from_encryption_meta_bytes(
-                ctx.encryption_key_manager.clone(),
-                &comp_req.exported_encryption_meta,
-            )
-            .unwrap(),
-        )
+        match cloud_encryption::current_data_key_from_encryption_meta_bytes(
+            ctx.encryption_key_manager.clone(),
+            &comp_req.exported_encryption_meta,
+            Some(comp_req.keyspace_id()),
+        ) {
+            Ok(key) => Some(key),
+            Err(e) => {
+                warn!(
+                    "failed to parse exported encryption meta in remote compaction request";
+                    "tag" => comp_req.get_tag(),
+                    "keyspace_id" => comp_req.keyspace_id(),
+                    "err" => %e,
+                );
+                return Ok(hyper::Response::builder()
+                    .status(StatusCode::BAD_REQUEST)
+                    .body(format!("invalid exported encryption meta: {}", e).into())
+                    .unwrap());
+            }
+        }
     } else if !comp_req.exported_encryption_key.is_empty() {
         Some(
             master_key
