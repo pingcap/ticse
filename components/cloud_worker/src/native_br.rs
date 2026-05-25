@@ -1648,6 +1648,7 @@ pub mod v1x {
         ops::Add,
         path::Path,
         sync::{Arc, Mutex},
+        time::Instant,
     };
 
     use chrono::{DateTime, DurationRound, NaiveDateTime, Utc};
@@ -1668,7 +1669,8 @@ pub mod v1x {
     };
     use packed_to_iceberg::{
         DataFilePipelineEvent, PackedExportContext, PackedExportContextConfig,
-        PackedExportTableStatistics, PublishedIcebergTableFacts, WrittenIcebergObject,
+        PackedExportTableStatistics, PipelinePerfEvent, PipelinePerfEventKind,
+        PublishedIcebergTableFacts, WrittenIcebergObject,
     };
     use pd_client::{PdClient, pd_control::PdControl};
     use protobuf::Message;
@@ -2556,10 +2558,7 @@ pub mod v1x {
     }
 
     impl CreateExportParquetQueryRequest {
-        fn into_task_request(
-            self,
-            body: CreateExportParquetRequestBody,
-        ) -> CreateExportParquetRequest {
+        fn with_body(self, body: CreateExportParquetRequestBody) -> CreateExportParquetRequest {
             CreateExportParquetRequest {
                 id: self.id,
                 read_ts: self.read_ts,
@@ -3098,7 +3097,12 @@ pub mod v1x {
         data_files_written: usize,
         row_count: u64,
         parquet_bytes: u64,
+        scan_decode_seconds: f64,
+        parquet_encode_seconds: f64,
+        dfs_write_seconds: f64,
         metadata_file: Option<WrittenIcebergObjectView>,
+        #[serde(skip)]
+        perf_starts: ExportParquetPerfStarts,
     }
 
     impl ExportParquetCurrentTableProgress {
@@ -3110,7 +3114,11 @@ pub mod v1x {
                 data_files_written: 0,
                 row_count: 0,
                 parquet_bytes: 0,
+                scan_decode_seconds: 0.0,
+                parquet_encode_seconds: 0.0,
+                dfs_write_seconds: 0.0,
                 metadata_file: None,
+                perf_starts: ExportParquetPerfStarts::default(),
             }
         }
 
@@ -3119,6 +3127,97 @@ pub mod v1x {
             self.row_count = statistics.row_count;
             self.parquet_bytes = statistics.parquet_bytes;
         }
+
+        fn observe_perf(&mut self, event: &PipelinePerfEvent) {
+            match &event.kind {
+                PipelinePerfEventKind::ScanBatchStarted {
+                    shard_id,
+                    batch_index,
+                } => {
+                    self.perf_starts
+                        .scan_batch
+                        .insert((*shard_id, *batch_index), event.at);
+                }
+                PipelinePerfEventKind::ScanBatchCreated {
+                    shard_id,
+                    batch_index,
+                    ..
+                } => {
+                    if let Some(started_at) = self
+                        .perf_starts
+                        .scan_batch
+                        .remove(&(*shard_id, *batch_index))
+                    {
+                        self.scan_decode_seconds += event
+                            .at
+                            .checked_duration_since(started_at)
+                            .map(|elapsed| elapsed.as_secs_f64())
+                            .unwrap_or(0.0);
+                    }
+                }
+                PipelinePerfEventKind::ParquetEncodeStarted {
+                    shard_id,
+                    batch_index,
+                } => {
+                    self.perf_starts
+                        .parquet_encode
+                        .insert((*shard_id, *batch_index), event.at);
+                }
+                PipelinePerfEventKind::ParquetEncodeFinished {
+                    shard_id,
+                    batch_index,
+                    ..
+                } => {
+                    if let Some(started_at) = self
+                        .perf_starts
+                        .parquet_encode
+                        .remove(&(*shard_id, *batch_index))
+                    {
+                        self.parquet_encode_seconds += event
+                            .at
+                            .checked_duration_since(started_at)
+                            .map(|elapsed| elapsed.as_secs_f64())
+                            .unwrap_or(0.0);
+                    }
+                }
+                PipelinePerfEventKind::DfsWriteStarted {
+                    shard_id,
+                    batch_index,
+                    ..
+                } => {
+                    self.perf_starts
+                        .dfs_write
+                        .insert((*shard_id, *batch_index), event.at);
+                }
+                PipelinePerfEventKind::DfsWriteFinished {
+                    shard_id,
+                    batch_index,
+                    ..
+                } => {
+                    if let Some(started_at) = self
+                        .perf_starts
+                        .dfs_write
+                        .remove(&(*shard_id, *batch_index))
+                    {
+                        self.dfs_write_seconds += event
+                            .at
+                            .checked_duration_since(started_at)
+                            .map(|elapsed| elapsed.as_secs_f64())
+                            .unwrap_or(0.0);
+                    }
+                }
+                PipelinePerfEventKind::ScanTaskStarted { .. }
+                | PipelinePerfEventKind::ScanTaskFinished { .. }
+                | PipelinePerfEventKind::ReadTaskSpawnBlocked { .. } => {}
+            }
+        }
+    }
+
+    #[derive(Clone, Debug, Default)]
+    struct ExportParquetPerfStarts {
+        scan_batch: HashMap<(u64, usize), Instant>,
+        parquet_encode: HashMap<(u64, usize), Instant>,
+        dfs_write: HashMap<(u64, usize), Instant>,
     }
 
     #[derive(Clone, Debug, Serialize)]
@@ -3182,12 +3281,18 @@ pub mod v1x {
         event: &DataFilePipelineEvent,
     ) {
         match event {
-            DataFilePipelineEvent::DataFileWritten(timing) => {
+            DataFilePipelineEvent::DataFileWritten(stat) => {
                 let mut progress = progress.lock().unwrap();
                 if let Some(current) = progress.current_table.as_mut() {
                     current.data_files_written += 1;
-                    current.row_count += timing.row_count;
-                    current.parquet_bytes += timing.parquet_bytes;
+                    current.row_count += stat.row_count;
+                    current.parquet_bytes += stat.parquet_bytes;
+                }
+            }
+            DataFilePipelineEvent::Perf(event) => {
+                let mut progress = progress.lock().unwrap();
+                if let Some(current) = progress.current_table.as_mut() {
+                    current.observe_perf(event);
                 }
             }
             DataFilePipelineEvent::DataWritten(event) => {
@@ -3202,8 +3307,7 @@ pub mod v1x {
                     current.metadata_file = Some(event.metadata_file.clone().into());
                 }
             }
-            DataFilePipelineEvent::ScannedBatch(_)
-            | DataFilePipelineEvent::ScanTaskFinished { .. } => {
+            DataFilePipelineEvent::ScannedBatch(_) => {
                 return;
             }
         }
@@ -3582,7 +3686,7 @@ pub mod v1x {
     async fn handle_export_parquet(mut ctx: HttpRequestContext) -> HttpResult<Task> {
         let query: CreateExportParquetQueryRequest = ctx.query_params()?;
         let body: CreateExportParquetRequestBody = ctx.json_body().await?;
-        let req = query.into_task_request(body);
+        let req = query.with_body(body);
         check_exotic_backup_path(&req.exotic.exotic_backup)?;
         req.packed_export_context_config(
             cloud_encryption::MasterKey::new(&[]),

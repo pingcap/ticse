@@ -779,12 +779,12 @@ impl IcebergTableLocation {
         cluster_id: u64,
         shard_id: u64,
         shard_data_sequence: u64,
-        part_idx: usize,
+        batch_index: usize,
     ) -> ObjectLocation {
         self.child_location(
             "data",
             &format!(
-                "C{cluster_id:016X}S{shard_id:016X}I{shard_data_sequence:016X}P{part_idx:016X}.parquet"
+                "C{cluster_id:016X}S{shard_id:016X}I{shard_data_sequence:016X}B{batch_index:016X}.parquet"
             ),
         )
     }

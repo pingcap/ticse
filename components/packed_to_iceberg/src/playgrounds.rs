@@ -82,7 +82,7 @@ struct PlaygroundTpccTableExportReport {
     max_parquet_file_bytes: u64,
     elapsed: Duration,
     metadata_location: String,
-    data_file_timings: Vec<PackedExportDataFileTiming>,
+    data_file_stats: Vec<ParquetFileStat>,
 }
 
 struct PlaygroundPublishedManifestStats {
@@ -446,27 +446,24 @@ fn publish_playground_tpcc_table(
     let shard_count = ctx.shard_count(&range);
     let table_name = format!("{}.{}", table.database_name, table.table_info.name.o);
     let started = Instant::now();
-    let data_file_timings = Arc::new(Mutex::new(Vec::new()));
+    let data_file_stats = Arc::new(Mutex::new(Vec::new()));
     ctx.replace_export_progress_observer_for_test({
         let table_name = table_name.clone();
-        let data_file_timings = data_file_timings.clone();
+        let data_file_stats = data_file_stats.clone();
         move |_state, event| {
-            let Some(timing) = event.data_file_timing() else {
+            let Some(stat) = event.parquet_file_stat() else {
                 return;
             };
-            data_file_timings.lock().unwrap().push(timing.clone());
+            data_file_stats.lock().unwrap().push(stat.clone());
             let memory = playground_process_memory();
             eprintln!(
-                "Playground live_shard_batch table={} elapsed_seconds={:.3} part={} shard={} rows={} parquet_bytes={} scan_decode_seconds={:.3} parquet_encode_seconds={:.3} dfs_write_seconds={:.3} rss_kib={} hwm_kib={} vmsize_kib={} vmpeak_kib={}",
+                "Playground live_shard_batch table={} elapsed_seconds={:.3} shard={} batch={} rows={} parquet_bytes={} rss_kib={} hwm_kib={} vmsize_kib={} vmpeak_kib={}",
                 table_name,
                 started.elapsed().as_secs_f64(),
-                timing.part_index,
-                timing.shard_index,
-                timing.row_count,
-                timing.parquet_bytes,
-                timing.scan_decode_elapsed.as_secs_f64(),
-                timing.parquet_encode_elapsed.as_secs_f64(),
-                timing.dfs_write_elapsed.as_secs_f64(),
+                stat.shard_id,
+                stat.batch_index,
+                stat.row_count,
+                stat.parquet_bytes,
                 memory.rss_kib,
                 memory.hwm_kib,
                 memory.size_kib,
@@ -476,8 +473,8 @@ fn publish_playground_tpcc_table(
     });
     let facts = publish_playground_tpcc_table_facts(dfs, ctx, table, warehouse_root);
     ctx.reset_export_progress_observer_for_test();
-    let mut data_file_timings = data_file_timings.lock().unwrap().clone();
-    data_file_timings.sort_by_key(|timing| timing.part_index);
+    let mut data_file_stats = data_file_stats.lock().unwrap().clone();
+    data_file_stats.sort_by_key(|stat| (stat.shard_id, stat.batch_index));
     let metadata_location = facts.metadata_file.location.clone();
     let published = StoredPublishedIcebergTable::load(dfs, facts);
     let stats = playground_published_manifest_stats(&published);
@@ -492,7 +489,7 @@ fn publish_playground_tpcc_table(
         max_parquet_file_bytes: stats.max_parquet_file_bytes,
         elapsed: started.elapsed(),
         metadata_location,
-        data_file_timings,
+        data_file_stats,
     }
 }
 
@@ -543,24 +540,9 @@ fn publish_playground_tpcc_table_with_cpu_profile(
 }
 
 fn print_playground_tpcc_table_report(report: &PlaygroundTpccTableExportReport) {
-    let scan_decode_seconds = report
-        .data_file_timings
-        .iter()
-        .map(|timing| timing.scan_decode_elapsed.as_secs_f64())
-        .sum::<f64>();
-    let parquet_encode_seconds = report
-        .data_file_timings
-        .iter()
-        .map(|timing| timing.parquet_encode_elapsed.as_secs_f64())
-        .sum::<f64>();
-    let dfs_write_seconds = report
-        .data_file_timings
-        .iter()
-        .map(|timing| timing.dfs_write_elapsed.as_secs_f64())
-        .sum::<f64>();
     let memory = playground_process_memory();
     eprintln!(
-        "Playground table={} shards={} parquet_files={} rows={} parquet_bytes={} max_file_rows={} max_file_bytes={} elapsed_seconds={:.3} timing_shard_batches={} scan_decode_seconds_sum={:.3} parquet_encode_seconds_sum={:.3} dfs_write_seconds_sum={:.3} rss_kib={} hwm_kib={} vmsize_kib={} vmpeak_kib={} metadata={}",
+        "Playground table={} shards={} parquet_files={} rows={} parquet_bytes={} max_file_rows={} max_file_bytes={} elapsed_seconds={:.3} data_file_stats={} rss_kib={} hwm_kib={} vmsize_kib={} vmpeak_kib={} metadata={}",
         report.table_name,
         report.shard_count,
         report.parquet_files,
@@ -569,27 +551,17 @@ fn print_playground_tpcc_table_report(report: &PlaygroundTpccTableExportReport) 
         report.max_parquet_file_rows,
         report.max_parquet_file_bytes,
         report.elapsed.as_secs_f64(),
-        report.data_file_timings.len(),
-        scan_decode_seconds,
-        parquet_encode_seconds,
-        dfs_write_seconds,
+        report.data_file_stats.len(),
         memory.rss_kib,
         memory.hwm_kib,
         memory.size_kib,
         memory.peak_kib,
         report.metadata_location,
     );
-    for timing in &report.data_file_timings {
+    for stat in &report.data_file_stats {
         eprintln!(
-            "Playground shard_batch table={} part={} shard={} rows={} parquet_bytes={} scan_decode_seconds={:.3} parquet_encode_seconds={:.3} dfs_write_seconds={:.3}",
-            report.table_name,
-            timing.part_index,
-            timing.shard_index,
-            timing.row_count,
-            timing.parquet_bytes,
-            timing.scan_decode_elapsed.as_secs_f64(),
-            timing.parquet_encode_elapsed.as_secs_f64(),
-            timing.dfs_write_elapsed.as_secs_f64(),
+            "Playground shard_batch table={} shard={} batch={} rows={} parquet_bytes={}",
+            report.table_name, stat.shard_id, stat.batch_index, stat.row_count, stat.parquet_bytes,
         );
     }
 }
@@ -1093,13 +1065,10 @@ fn Playground_export_real_tpcc300_customer_to_parquet_with_shard_report() {
     assert!(report.table_name.eq_ignore_ascii_case("test.customer"));
     assert_eq!(report.row_count, 9_000_000);
     assert!(report.parquet_files <= report.shard_count);
-    assert_eq!(report.data_file_timings.len(), report.parquet_files);
+    assert_eq!(report.data_file_stats.len(), report.parquet_files);
     assert!(
-        report
-            .data_file_timings
-            .iter()
-            .all(|timing| timing.row_count > 0),
-        "customer timing report should describe non-empty shard batches"
+        report.data_file_stats.iter().all(|stat| stat.row_count > 0),
+        "customer file stat report should describe non-empty shard batches"
     );
     assert!(report.max_parquet_file_rows > 0);
 }
@@ -1150,13 +1119,10 @@ fn Playground_export_real_tpcc300_selected_business_table_to_parquet_with_shard_
     );
     assert!(report.row_count > 0);
     assert!(report.parquet_files > 0);
-    assert_eq!(report.data_file_timings.len(), report.parquet_files);
+    assert_eq!(report.data_file_stats.len(), report.parquet_files);
     assert!(
-        report
-            .data_file_timings
-            .iter()
-            .all(|timing| timing.row_count > 0),
-        "selected TPCC timing report should describe non-empty shard batches"
+        report.data_file_stats.iter().all(|stat| stat.row_count > 0),
+        "selected TPCC file stat report should describe non-empty shard batches"
     );
 }
 

@@ -916,16 +916,16 @@ mod tests {
     #[test]
     fn export_iceberg_table_from_packed_export_context() {
         let mut fixture = SnapshotOrdersFixture::new(false);
-        let observed_timings = Arc::new(Mutex::new(Vec::new()));
+        let observed_file_stats = Arc::new(Mutex::new(Vec::new()));
         let observed_executor_rows = Arc::new(Mutex::new(Vec::new()));
         let observed_metadata_files = Arc::new(Mutex::new(Vec::new()));
         fixture.ctx.replace_export_progress_observer_for_test({
-            let observed_timings = observed_timings.clone();
+            let observed_file_stats = observed_file_stats.clone();
             let observed_executor_rows = observed_executor_rows.clone();
             let observed_metadata_files = observed_metadata_files.clone();
             move |_state, event| {
-                if let Some(timing) = event.data_file_timing() {
-                    observed_timings.lock().unwrap().push(timing.clone());
+                if let Some(stat) = event.parquet_file_stat() {
+                    observed_file_stats.lock().unwrap().push(stat.clone());
                 }
                 match event {
                     DataFilePipelineEvent::ScannedBatch(event) => {
@@ -947,7 +947,7 @@ mod tests {
         let table = fixture.resolve_orders();
         let exported = fixture.export_orders_under("warehouse");
         fixture.ctx.reset_export_progress_observer_for_test();
-        let observed_timings = observed_timings.lock().unwrap().clone();
+        let observed_file_stats = observed_file_stats.lock().unwrap().clone();
         let observed_executor_rows = observed_executor_rows.lock().unwrap().clone();
         let observed_metadata_files = observed_metadata_files.lock().unwrap().clone();
 
@@ -957,8 +957,8 @@ mod tests {
             &table.table_info,
             &[vec![Datum::I64(7), Datum::Bytes(b"alice".to_vec())]],
         );
-        assert_eq!(observed_timings.len(), 1);
-        assert_eq!(observed_timings[0].row_count, 1);
+        assert_eq!(observed_file_stats.len(), 1);
+        assert_eq!(observed_file_stats[0].row_count, 1);
         assert_eq!(observed_executor_rows, vec![1]);
         assert_eq!(
             observed_metadata_files,

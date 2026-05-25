@@ -38,8 +38,8 @@ pub use error::{Error, ErrorKind, ParquetTypeConversionError, Result, ResultCont
 pub(crate) use iceberg_files::data::PackedArrowBatch;
 pub use iceberg_files::{
     data::{
-        DataFilePipelineEvent, DataFilePipelineState, DataFileScannedBatchEvent,
-        PackedExportDataFileTiming,
+        DataFilePipelineEvent, DataFilePipelineState, DataFileScannedBatchEvent, ParquetFileStat,
+        PipelinePerfEvent, PipelinePerfEventKind,
     },
     metadata::{
         IcebergMetadataFileFacts, IcebergSnapshotManifestFacts, IcebergTableMetadataExt,
