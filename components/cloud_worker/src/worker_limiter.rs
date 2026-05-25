@@ -153,11 +153,10 @@ pub struct Permit {
     _keyspace_permit: OwnedSemaphorePermit,
 }
 
-#[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Debug)]
 pub(crate) struct WorkerLimiterStatusSnapshot {
-    pub pending_tasks: i64,
-    pub running_tasks: i64,
-    pub max_running_tasks: i64,
+    /// `(running_tasks + pending_tasks) / max_running_tasks`.
+    pub load_saturation: f64,
 }
 
 #[derive(Clone)]
@@ -277,11 +276,9 @@ impl WorkerLimiter {
         debug_assert!(available_global_permits <= max_running_tasks);
         let pending_tasks = self.waiting_count.load(Ordering::Relaxed).max(0);
         let running_tasks = (max_running_tasks - available_global_permits).max(0);
-        WorkerLimiterStatusSnapshot {
-            pending_tasks,
-            running_tasks,
-            max_running_tasks,
-        }
+        let load_saturation =
+            running_tasks.saturating_add(pending_tasks) as f64 / max_running_tasks as f64;
+        WorkerLimiterStatusSnapshot { load_saturation }
     }
 
     pub(crate) fn try_acquire_vector_index_permit(
@@ -389,31 +386,65 @@ mod tests {
             i64::MAX as u64,
             WorkerType::Coprocessor,
         );
-        let runtime = tokio::runtime::Builder::new_current_thread()
+        let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
+            .worker_threads(2)
             .build()
             .unwrap();
 
         let initial = limiter.status_snapshot();
-        assert_eq!(initial.pending_tasks, 0);
-        assert_eq!(initial.running_tasks, 0);
-        assert_eq!(
-            initial.max_running_tasks,
-            limiter.global_concurrency_limit as i64
-        );
+        assert_eq!(initial.load_saturation, 0.0);
 
-        let permit = runtime.block_on(limiter.acquire_permit(7)).unwrap();
+        let single_permit = runtime.block_on(limiter.acquire_permit(7)).unwrap();
+        let expected_single_load = 1.0 / limiter.global_concurrency_limit as f64;
         let in_flight = limiter.status_snapshot();
-        assert_eq!(in_flight.pending_tasks, 0);
-        assert_eq!(in_flight.running_tasks, 1);
-        assert_eq!(
-            in_flight.max_running_tasks,
-            limiter.global_concurrency_limit as i64
+        assert!(
+            (in_flight.load_saturation - expected_single_load).abs() < f64::EPSILON,
+            "unexpected load saturation with one running task: {}",
+            in_flight.load_saturation
         );
-        drop(permit);
+        drop(single_permit);
+
+        let mut permits = runtime.block_on(async {
+            let mut permits = Vec::with_capacity(limiter.global_concurrency_limit);
+            for keyspace_id in 0..limiter.global_concurrency_limit {
+                permits.push(limiter.acquire_permit(keyspace_id as u32).await.unwrap());
+            }
+            permits
+        });
+        let saturated = limiter.status_snapshot();
+        assert_eq!(saturated.load_saturation, 1.0);
+
+        let queued_limiter = limiter.clone();
+        let queued_handle = runtime.spawn(async move {
+            queued_limiter
+                .acquire_permit(u32::MAX)
+                .await
+                .expect("queued request should eventually acquire a permit")
+        });
+        runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(1), async {
+                loop {
+                    if limiter.status_snapshot().load_saturation > 1.0 {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("queued request did not increase load saturation in time");
+        });
+
+        let queued = limiter.status_snapshot();
+        assert!(queued.load_saturation > 1.0);
+
+        drop(permits.pop());
+        let queued_permit = runtime.block_on(queued_handle).unwrap();
+        drop(queued_permit);
+        drop(permits);
 
         let drained = limiter.status_snapshot();
-        assert_eq!(drained.running_tasks, 0);
+        assert_eq!(drained.load_saturation, 0.0);
     }
 
     fn test_limiter_concurrency(worker_limiter: &WorkerLimiter, runtime: &tokio::runtime::Runtime) {

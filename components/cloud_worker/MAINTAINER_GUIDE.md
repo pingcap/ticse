@@ -264,11 +264,15 @@ Design rationale:
 - Per-keyspace semaphores prevent a single keyspace from monopolizing
   worker capacity.
 - Vector-index compaction has its own semaphore and is fail-fast.
+- `GET /status/worker` exposes one autoscaling signal per limiter:
+  `load_saturation = (running_tasks + pending_tasks) / max_running_tasks`.
 
 Design rationale:
 - Keyspace fairness is required for multi-tenant environments.
 - Vector-index compaction is CPU heavy and must not queue long.
 - Use semaphores instead of queues to keep timeouts simple.
+- A single saturation ratio keeps the autoscaler contract small while still
+  distinguishing idle (`0`), fully utilized (`1`), and queued (`> 1`) states.
 
 ### QuotaLimiter
 
