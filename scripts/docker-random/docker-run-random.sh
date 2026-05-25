@@ -15,6 +15,7 @@ LOG_PATH=""
 PATH_SUFFIX=""
 TESTNAME="all"
 TIDB_VERSION="v8.5.3"
+PD_VERSION="v8.5.0"
 TIKV_VERSION=""
 REBUILD_IMAGE=1
 declare -a RUN_ARGS
@@ -25,18 +26,19 @@ MEMORY_PROFILE=0
 show_help() {
 	echo "Usage: $0 [OPTIONS]"
 	echo "OPTIONS:"
-	echo "  --help                                 Display this message"
-	echo "  --tmp-path     <temporary path>        Set the path for temporary data generated during testing"
-	echo "  --log-path     <log path>              Set the path for logs"
-	echo "  --path-with-suffix                     Add git commit and timestamp to the path as suffix"
-	echo "  --test         <all/with_tidb/upgrade> Set the name of test case to run"
-	echo "  --tidb-version <v6.6.0/v7.1.0/...>     Set the version of TiDB for \"with_tidb\" test"
-	echo "  --tikv-version <git_hash>              Set the version of old TiKV for \"upgrade\" test"
-	echo "  --no-rebuild-image                     Do NOT rebuild the testing Docker image"
-	echo "  --keep-tmp-on-error                    Keep temporary data on error for debugging"
-	echo "  --memory-profile                       Enable memory profiling"
-	echo "  --serverless   <0/1>                   Set FOR_SERVERLESS for random tests (default: 1)"
-	echo "  --test-duration 600                    Set the duration of test in seconds"
+	echo "  --help                                             Display this message"
+	echo "  --tmp-path     <temporary path>                    Set the path for temporary data generated during testing"
+	echo "  --log-path     <log path>                          Set the path for logs"
+	echo "  --path-with-suffix                                 Add git commit and timestamp to the path as suffix"
+	echo "  --test         <all/with_tidb/upgrade/replication> Set the name of test case to run"
+	echo "  --tidb-version <v8.5.3/...>                        Set the TiDB version for with_tidb/replication/upgrade image build"
+	echo "  --pd-version   <v8.5.0/...>                        Set the PD version for with_tidb/replication/upgrade image build"
+	echo "  --tikv-version <git_hash>                          Set the version of old TiKV for \"upgrade\" test"
+	echo "  --no-rebuild-image                                 Do NOT rebuild the testing Docker image"
+	echo "  --keep-tmp-on-error                                Keep temporary data on error for debugging"
+	echo "  --memory-profile                                   Enable memory profiling"
+	echo "  --serverless   <0/1>                               Set FOR_SERVERLESS for random tests (default: 1)"
+	echo "  --test-duration 600                                Set the duration of test in seconds"
 }
 
 PWD=$(pwd)
@@ -68,6 +70,10 @@ while [[ $# -gt 0 ]]; do
 		;;
 	--tidb-version)
 		TIDB_VERSION="$2"
+		shift
+		;;
+	--pd-version)
+		PD_VERSION="$2"
 		shift
 		;;
 	--tikv-version)
@@ -201,7 +207,10 @@ fi
 
 IMAGE="amazonlinux:2023.5.20241001.1"
 if [[ "$TESTNAME" =~ ^with_tidb|replication$ ]]; then
-	docker build $BUILD_IMAGE_ARGS -t random-tidb --build-arg TIDB_VERSION="$TIDB_VERSION" - <Dockerfile.tidb
+	docker build $BUILD_IMAGE_ARGS -t random-tidb \
+		--build-arg TIDB_VERSION="$TIDB_VERSION" \
+		--build-arg PD_VERSION="$PD_VERSION" \
+		- <Dockerfile.tidb
 	IMAGE="random-tidb"
 elif [ "$TESTNAME" = "upgrade" ]; then
 	if [ -z "$TIKV_VERSION" ]; then
@@ -210,6 +219,7 @@ elif [ "$TESTNAME" = "upgrade" ]; then
 	fi
 	docker build $BUILD_IMAGE_ARGS -t random-upgrade \
 		--build-arg TIDB_VERSION="$TIDB_VERSION" \
+		--build-arg PD_VERSION="$PD_VERSION" \
 		--build-arg TIKV_VERSION="$TIKV_VERSION" \
 		- <Dockerfile.upgrade
 	IMAGE="random-upgrade"
