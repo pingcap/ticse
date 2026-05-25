@@ -1267,7 +1267,23 @@ impl<'a> PeerMsgHandler<'a> {
             return Err(e);
         }
 
-        match _util::check_region_epoch(msg, self.fsm.peer.region(), true) {
+        let epoch_check = if Peer::is_encryption_meta_change_request(msg) {
+            if !msg.get_header().has_region_epoch() {
+                Err(Error::Other(box_err!("missing epoch!")))
+            } else {
+                _util::compare_region_epoch(
+                    msg.get_header().get_region_epoch(),
+                    self.fsm.peer.region(),
+                    true,
+                    true,
+                    true,
+                )
+            }
+        } else {
+            _util::check_region_epoch(msg, self.fsm.peer.region(), true)
+        };
+
+        match epoch_check {
             Err(Error::EpochNotMatch(m, new_regions)) => {
                 // Attach the region which might be split from the current region. But it
                 // doesn't matter if the region is not split from the current
