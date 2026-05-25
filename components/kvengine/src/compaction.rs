@@ -68,7 +68,8 @@ use crate::{
             Block, ColumnarCompactReader, ColumnarConcatReader, ColumnarFileBuilder,
             ColumnarFilterReader, ColumnarMergeReader, ColumnarMetaCache, ColumnarReader,
             ColumnarTableBuildOptions, ColumnarTableBuilder, ColumnarTruncateTsReader,
-            GLOBAL_COMMON_HANDLE_END, RowToColumnarReader, is_virtual_generated_column,
+            GLOBAL_COMMON_HANDLE_END, RowToColumnarReader, decode_exclusive_end_int_handle,
+            is_virtual_generated_column,
         },
         file::{File, InMemFile, LocalFile},
         fts::{
@@ -264,8 +265,9 @@ impl CompactionClient {
                 current_data_key_from_encryption_meta_bytes(
                     self.encryption_key_manager.clone(),
                     &req.exported_encryption_meta,
+                    Some(req.keyspace_id()),
                 )
-                .unwrap(),
+                .map_err(|e| -> Error { box_err!("invalid exported encryption meta: {}", e) })?,
             )
         } else if !req.exported_encryption_key.is_empty() {
             Some(
@@ -5004,7 +5006,7 @@ async fn compact_trim_over_bound_for_columnar(
                     i64::MIN
                 };
                 let end_handle = if bound_end < row_key_prefix_next.as_slice() {
-                    Some(decode_int_handle(bound_end).unwrap())
+                    decode_exclusive_end_int_handle(bound_end)
                 } else {
                     None
                 };
