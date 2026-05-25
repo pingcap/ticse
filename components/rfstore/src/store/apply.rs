@@ -1082,6 +1082,7 @@ impl Applier {
                                 self.encryption_key = current_data_key_from_encryption_meta_bytes(
                                     ctx.engine.get_encryption_key_manager(),
                                     cs.get_property_value(),
+                                    ApiV2::get_u32_keyspace_id_by_key(self.region.get_start_key()),
                                 )
                                 .ok();
                                 info!(
@@ -1543,6 +1544,7 @@ impl Applier {
                 properties,
                 ctx.engine.get_encryption_key_manager(),
                 &ctx.engine.get_master_key(),
+                ApiV2::get_u32_keyspace_id_by_key(self.region.get_start_key()),
             )
         } else {
             None
@@ -1939,6 +1941,7 @@ impl Applier {
                 snap.get_properties(),
                 ctx.engine.get_encryption_key_manager(),
                 &ctx.engine.get_master_key(),
+                ApiV2::get_u32_keyspace_id_by_key(snap.get_outer_start()),
             );
             self.encryption_key = encryption_key;
             self.region.mut_region_epoch().set_version(cs.shard_ver + 1);
