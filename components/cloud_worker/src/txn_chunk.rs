@@ -4,7 +4,6 @@ use std::{collections::HashMap, convert::TryFrom, sync::Arc};
 
 use bytes::{Buf, Bytes};
 use cloud_encryption::EncryptionKey;
-use dashmap::DashMap;
 use http::{Response, StatusCode, header, request::Parts};
 use hyper::Body;
 use kvengine::{
@@ -216,15 +215,11 @@ pub(crate) struct KeyspaceInfo {
 
 pub(crate) struct TxnChunkHandler {
     target_block_size: usize,
-    keyspaces: DashMap<u32 /* keyspace_id */, KeyspaceInfo>,
 }
 
 impl TxnChunkHandler {
     pub(crate) fn new(target_block_size: usize) -> Self {
-        Self {
-            target_block_size,
-            keyspaces: DashMap::new(),
-        }
+        Self { target_block_size }
     }
 
     async fn acquire_keyspace_info(
@@ -232,21 +227,16 @@ impl TxnChunkHandler {
         ctx: Arc<Context>,
         keyspace_id: u32,
     ) -> Result<KeyspaceInfo> {
-        if let Some(keyspace_info) = self.keyspaces.get(&keyspace_id) {
-            return Ok(keyspace_info.value().clone());
-        }
-
         let encryption_key = encryption::load_encryption_key_for_keyspace(
             keyspace_id,
             ctx.pd.clone(),
+            ctx.dfs.clone(),
             ctx.encryption_key_manager.clone(),
             &ctx.master_key,
         )
         .await?;
 
-        let keyspace_info = KeyspaceInfo { encryption_key };
-        self.keyspaces.insert(keyspace_id, keyspace_info.clone());
-        Ok(keyspace_info)
+        Ok(KeyspaceInfo { encryption_key })
     }
 }
 

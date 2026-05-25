@@ -200,7 +200,7 @@ fn test_cloud_reader_scan_lock_reports_shared_lock_infos() {
     }
 
     let (locks, has_remain) = reader
-        .scan_locks(None, None, |lock| lock.ts <= 10.into(), 0)
+        .scan_locks(None, None, None, |lock| lock.ts <= 10.into(), 0)
         .unwrap();
     assert!(!has_remain);
     assert_eq!(locks.len(), 1);
@@ -233,7 +233,7 @@ fn test_cloud_reader_scan_lock_limit_counts_shared_holders() {
     let snapshot = engine.get_snap_access(shard_id).unwrap();
     let mut reader = CloudReader::new(snapshot, false);
     let (locks, has_remain) = reader
-        .scan_locks(None, None, |lock| lock.ts <= 20.into(), 2)
+        .scan_locks(None, None, None, |lock| lock.ts <= 20.into(), 2)
         .unwrap();
 
     assert!(has_remain);

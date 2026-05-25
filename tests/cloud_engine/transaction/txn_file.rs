@@ -416,30 +416,64 @@ fn test_txn_file_pessimistic_commit_cleans_in_memory_locks() {
 }
 
 #[rstest]
-#[case::file_based_large(10, TxnWriteMethod::FileBased, TestEncryptionMode::Disabled, false)]
-#[case::file_based_large_legacy(10, TxnWriteMethod::FileBased, TestEncryptionMode::Legacy, false)]
+#[case::file_based_large(
+    KEYSPACE_ID + 1,
+    10,
+    TxnWriteMethod::FileBased,
+    TestEncryptionMode::Disabled,
+    false
+)]
+#[case::file_based_large_legacy(
+    KEYSPACE_ID + 2,
+    10,
+    TxnWriteMethod::FileBased,
+    TestEncryptionMode::Legacy,
+    false
+)]
 #[case::file_based_large_metadata(
+    KEYSPACE_ID + 3,
     10,
     TxnWriteMethod::FileBased,
     TestEncryptionMode::Metadata,
     false
 )]
 #[case::file_based_large_legacy_pessimistic(
+    KEYSPACE_ID + 4,
     10,
     TxnWriteMethod::FileBased,
     TestEncryptionMode::Legacy,
     true
 )]
-#[case::file_based_small(1, TxnWriteMethod::FileBased, TestEncryptionMode::Disabled, false)]
-#[case::normal_small(1, TxnWriteMethod::Normal, TestEncryptionMode::Disabled, false)]
+#[case::file_based_small(
+    KEYSPACE_ID + 5,
+    1,
+    TxnWriteMethod::FileBased,
+    TestEncryptionMode::Disabled,
+    false
+)]
+#[case::normal_small(
+    KEYSPACE_ID + 6,
+    1,
+    TxnWriteMethod::Normal,
+    TestEncryptionMode::Disabled,
+    false
+)]
 #[case::file_based_small_pessimistic(
+    KEYSPACE_ID + 7,
     1,
     TxnWriteMethod::FileBased,
     TestEncryptionMode::Disabled,
     true
 )]
-#[case::normal_small_pessimistic(1, TxnWriteMethod::Normal, TestEncryptionMode::Disabled, true)]
+#[case::normal_small_pessimistic(
+    KEYSPACE_ID + 8,
+    1,
+    TxnWriteMethod::Normal,
+    TestEncryptionMode::Disabled,
+    true
+)]
 fn test_txn_file_basic(
+    #[case] keyspace_id: u32,
     #[case] size_factor: usize,
     #[case] write_method: TxnWriteMethod,
     #[case] encryption_mode: TestEncryptionMode,
@@ -451,6 +485,7 @@ fn test_txn_file_basic(
     let pd_wrapper = PdWrapper::new_test(1, &SecurityConfig::default(), None);
     let cluster_id = pd_wrapper.client().get_cluster_id().unwrap();
     info!("test_txn_file_basic";
+        "keyspace_id" => keyspace_id,
         "size_factor" => size_factor,
         "encryption_mode" => ?encryption_mode,
         "write_method" => ?write_method,
@@ -465,7 +500,7 @@ fn test_txn_file_basic(
     cluster.start_tikv_workers(alloc_node_id_vec(1), TikvWorkerOptions::default());
     cluster.wait_region_replicated(&[], 3);
 
-    let gen_key = generate_keyspace_key(KEYSPACE_ID);
+    let gen_key = generate_keyspace_key(keyspace_id);
 
     let mut verify_data = {
         let rt = tokio::runtime::Runtime::new().unwrap();
@@ -497,7 +532,7 @@ fn test_txn_file_basic(
     if encryption_mode.is_enabled() {
         cluster
             .get_pd_client()
-            .set_keyspace_encryption(KEYSPACE_ID, encryption_mode.keyspace_encryption_config())
+            .set_keyspace_encryption(keyspace_id, encryption_mode.keyspace_encryption_config())
             .unwrap();
     }
 
@@ -506,7 +541,7 @@ fn test_txn_file_basic(
         ..Default::default()
     });
 
-    client.split_keyspace(KEYSPACE_ID);
+    client.split_keyspace(keyspace_id);
 
     {
         // To work around that data not existed in ref store will not be checked.
