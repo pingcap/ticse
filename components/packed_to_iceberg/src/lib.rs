@@ -6,7 +6,7 @@
 //! and owns both the full TiPB scan columns used by coprocessor TableScan and
 //! the projected export columns used by Iceberg schema, Arrow schema, and Arrow
 //! value codecs. Decoded scan batches remain data-only.
-//! `iceberg_files::data` owns table-scan decoding, Arrow builders, and
+//! `data` owns table-scan decoding, Arrow builders, and
 //! appending decoded vectors into Arrow record batches.
 //! TiDB-type-to-Iceberg-primitive mapping is centralized in
 //! `type_codec::tidb_to_iceberg`; Arrow codec/conversion helpers are
@@ -19,8 +19,8 @@
 #![cfg_attr(not(test), allow(dead_code))]
 
 pub(crate) mod context;
+pub(crate) mod data;
 pub(crate) mod error;
-pub(crate) mod iceberg_files;
 pub(crate) mod parquet_files;
 pub(crate) mod schema;
 pub(crate) mod type_codec;
@@ -34,18 +34,14 @@ pub use context::{
     PackedExportContext, PackedExportContextConfig, PackedExportDataWrittenEvent,
     PackedExportMetadataWrittenEvent, PackedExportProgressObserver,
 };
-pub use error::{Error, ErrorKind, ParquetTypeConversionError, Result, ResultContext};
-pub(crate) use iceberg_files::data::PackedArrowBatch;
-pub use iceberg_files::{
-    data::{
-        DataFilePipelineEvent, DataFilePipelineState, DataFileScannedBatchEvent, ParquetFileStat,
-        PipelinePerfEvent, PipelinePerfEventKind,
-    },
-    metadata::{
-        IcebergMetadataFileFacts, IcebergSnapshotManifestFacts, IcebergTableMetadataExt,
-        PackedExportTableStatistics, PublishedIcebergTableFacts, WrittenIcebergObject,
-    },
+pub(crate) use data::PackedArrowBatch;
+pub use data::{
+    DataFilePipelineEvent, DataFilePipelineState, DataFileScannedBatchEvent,
+    IcebergMetadataFileFacts, IcebergSnapshotManifestFacts, IcebergTableMetadataExt,
+    PackedExportTableStatistics, ParquetFileStat, PipelinePerfEvent, PipelinePerfEventKind,
+    PublishedIcebergTableFacts, WrittenIcebergObject,
 };
+pub use error::{Error, ErrorKind, ParquetTypeConversionError, Result, ResultContext};
 pub use parquet_files::{IcebergDataFileFacts, IcebergParquetBytes};
 pub(crate) use schema::Schemas;
 pub use utils::{ExportColumnFilter, ResolvedExportTable};

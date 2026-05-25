@@ -32,9 +32,9 @@ use txn_types::TimeStamp;
 use crate::{
     ErrorKind, IcebergDataFileFacts, IcebergParquetBytes, PublishedIcebergTableFacts,
     ResolvedExportTable, Result, ResultContext,
-    iceberg_files::{
-        data::{DataFilePipeline, DataFilePipelineEvent, DataFilePipelineState},
-        metadata::{ObjectLocation, PackedExportTableStatistics, WrittenIcebergObject},
+    data::{
+        DataFilePipeline, DataFilePipelineEvent, DataFilePipelineState, ObjectLocation,
+        PackedExportTableStatistics, WrittenIcebergObject,
     },
     snapshot_reader::{
         PackedSnapshotRange, PackedSnapshotReader, new_packed_snapshot_txn_chunk_manager,
@@ -286,7 +286,7 @@ impl PackedExportIo {
         self: &Arc<Self>,
         meta: ShardMeta,
         range: &Range,
-    ) -> Result<Option<PackedSnapshotRange>> {
+    ) -> Result<PackedSnapshotRange> {
         #[cfg(any(test, feature = "testexport"))]
         if self.preloaded_snaps.is_some() {
             let snap = self.preloaded_snap_access(&meta)?;
@@ -1008,7 +1008,7 @@ mod tests {
 
     #[test]
     fn export_splits_data_files_when_arrow_batch_exceeds_buffer_size() {
-        let rows = (0..=crate::iceberg_files::data::DATA_FILE_DECODE_BATCH_ROWS)
+        let rows = (0..=crate::data::DATA_FILE_DECODE_BATCH_ROWS)
             .map(|idx| ((idx + 1) as i64, b"x".as_ref()))
             .collect::<Vec<_>>();
         let mut fixture = SnapshotOrdersFixture::with_order_rows(&rows, false);
@@ -1018,9 +1018,7 @@ mod tests {
         let exported = StoredPublishedIcebergTable::load(fixture.object_dfs.as_ref(), facts);
 
         exported.assert_manifest_counts(1, 2);
-        exported.assert_manifest_record_counts(&[
-            crate::iceberg_files::data::DATA_FILE_DECODE_BATCH_ROWS as u64,
-            1,
-        ]);
+        exported
+            .assert_manifest_record_counts(&[crate::data::DATA_FILE_DECODE_BATCH_ROWS as u64, 1]);
     }
 }

@@ -57,19 +57,16 @@ impl PackedSnapshotRange {
     pub(crate) fn from_covered_range(
         snap: SnapAccess,
         range: RangeRef<'_>,
-    ) -> Result<Option<Self>, String> {
-        if range.is_empty() {
-            return Ok(None);
-        }
+    ) -> Result<Self, String> {
         if snap.get_start_key() > range.start() || snap.get_end_key() < range.end() {
             return Err(
                 "packed snapshot reader range is not covered by configured shard".to_string(),
             );
         }
-        Ok(Some(Self {
+        Ok(Self {
             snap,
             range: range.to_owned(),
-        }))
+        })
     }
 }
 

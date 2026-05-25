@@ -16,7 +16,7 @@ use iceberg::spec::{
     DataFileBuilder as IcebergSpecDataFileBuilder, DataFileFormat as IcebergSpecDataFileFormat,
     Struct as IcebergSpecStruct,
 };
-use kvengine::{ShardMeta, SnapAccess, dfs::FileType, table::columnar::HANDLE_COL_ID};
+use kvengine::{ShardMeta, SnapAccess, table::columnar::HANDLE_COL_ID};
 use kvproto::coprocessor::KeyRange;
 use rfstore::store::RegionSnapshot;
 use tidb_query_common::{
@@ -34,13 +34,23 @@ use tidb_query_executors::{
 };
 use tikv::{coprocessor::dag::TikvStorage, storage::txn::CloudStore};
 use tikv_util::codec::number::NumberEncoder;
-use tokio::sync::mpsc;
 use txn_types::{TimeStamp, TsSet};
 
-use super::metadata::{IcebergTableLocation, MetadataStage, ObjectLocation, TableExportContext};
+pub(crate) mod metadata;
+mod scan;
+mod write;
+
+pub(crate) use metadata::ObjectLocation;
+pub use metadata::{
+    IcebergMetadataFileFacts, IcebergSnapshotManifestFacts, IcebergTableMetadataExt,
+    PackedExportTableStatistics, PublishedIcebergTableFacts, WrittenIcebergObject,
+};
+use metadata::{IcebergTableLocation, MetadataStage, TableExportContext};
+use scan::{DataFileScanStage, ScannedShardBatch, ShardScanTask};
+use write::{DataFileWriteStage, write_empty_data_file};
+
 use crate::{
-    ErrorKind, IcebergDataFileFacts, PackedExportTableStatistics, PublishedIcebergTableFacts,
-    ResolvedExportTable, Result, ResultContext, Schemas,
+    ErrorKind, IcebergDataFileFacts, ResolvedExportTable, Result, ResultContext, Schemas,
     context::{
         PackedExportContextConfig, PackedExportDataWrittenEvent, PackedExportIo,
         PackedExportMetadataWrittenEvent, PackedExportProgressObserver,
@@ -272,8 +282,23 @@ fn key_range_from(range: RangeRef<'_>) -> KeyRange {
 
 pub(crate) const DATA_FILE_DECODE_BATCH_ROWS: usize = 8192;
 
-// Same estimate as native_br: 16MB / (16MB - typical 360KB table meta).
-const TABLE_SIZE_MULTIPLIER: f64 = 1.022;
+fn new_record_batch_builder(schema: Arc<Schemas>, row_capacity: usize) -> ArrowRecordBatchBuilder {
+    let builders = schema
+        .arrow_codecs()
+        .iter()
+        .cloned()
+        .map(|codec| ArrowColumnBuilder::new(codec, row_capacity))
+        .collect::<Vec<_>>();
+    ArrowRecordBatchBuilder {
+        schema,
+        builders,
+        row_count: 0,
+    }
+}
+
+fn empty_arrow_batch(schema: Arc<Schemas>) -> Result<PackedArrowBatch> {
+    new_record_batch_builder(schema, 0).finish()
+}
 
 /// File facts for one shard batch that became one Iceberg Parquet data file.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -437,6 +462,74 @@ impl DataFilePipelineEvent {
     }
 }
 
+#[derive(Clone)]
+struct DataFileMemoryBudget {
+    inner: Arc<DataFileMemoryBudgetInner>,
+}
+
+struct DataFileMemoryBudgetInner {
+    budget_bytes: usize,
+    read_task_spawn_threshold: f64,
+    in_use_bytes: AtomicUsize,
+}
+
+struct DataFileMemoryReservation {
+    budget: DataFileMemoryBudget,
+    bytes: usize,
+}
+
+impl DataFileMemoryBudget {
+    fn new(config: &DataFilePipelineConfig) -> Self {
+        Self {
+            inner: Arc::new(DataFileMemoryBudgetInner {
+                budget_bytes: config.memory_budget_bytes,
+                read_task_spawn_threshold: config.read_task_spawn_threshold,
+                in_use_bytes: AtomicUsize::new(0),
+            }),
+        }
+    }
+
+    fn reserve(&self, bytes: usize) -> DataFileMemoryReservation {
+        let _ =
+            self.inner
+                .in_use_bytes
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                    Some(current.saturating_add(bytes))
+                });
+        DataFileMemoryReservation {
+            budget: self.clone(),
+            bytes,
+        }
+    }
+
+    fn can_spawn_read_task(&self) -> bool {
+        self.in_use_bytes() <= self.read_task_spawn_threshold_bytes()
+    }
+
+    fn in_use_bytes(&self) -> usize {
+        self.inner.in_use_bytes.load(Ordering::Relaxed)
+    }
+
+    fn read_task_spawn_threshold_bytes(&self) -> usize {
+        ((self.inner.budget_bytes as f64) * self.inner.read_task_spawn_threshold) as usize
+    }
+
+    fn release(&self, bytes: usize) {
+        let _ =
+            self.inner
+                .in_use_bytes
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                    Some(current.saturating_sub(bytes))
+                });
+    }
+}
+
+impl Drop for DataFileMemoryReservation {
+    fn drop(&mut self) {
+        self.budget.release(self.bytes);
+    }
+}
+
 pub(super) struct ScannedDataBatch {
     batch: PackedArrowBatch,
     row_count: u64,
@@ -498,15 +591,10 @@ pub(crate) async fn scan_table_arrow_batch(
     shard_ranges: Vec<(ShardMeta, Range)>,
 ) -> Result<PackedArrowBatch> {
     let table_schema = Arc::new(Schemas::new(&table)?);
-    let mut builder = ShardScanStream::new_record_batch_builder(
-        table_schema.clone(),
-        DATA_FILE_DECODE_BATCH_ROWS,
-    );
+    let mut builder = new_record_batch_builder(table_schema.clone(), DATA_FILE_DECODE_BATCH_ROWS);
     let decoder = PackedExportScanDecoder::new(table_schema);
     for (meta, range) in shard_ranges {
-        let Some(snapshot_range) = io.open_shard_snapshot_range(meta, &range).await? else {
-            continue;
-        };
+        let snapshot_range = io.open_shard_snapshot_range(meta, &range).await?;
         let _ = decoder
             .visit_snapshot_range_decoded_batches(
                 read_ts,
@@ -539,20 +627,6 @@ impl DecodedColumnBatchVisitor for ArrowBuilderVisitor<'_> {
         self.builder.append_columns(batch)?;
         Ok(true)
     }
-}
-
-struct ShardScanTask {
-    shard_idx: usize,
-    meta: ShardMeta,
-    range: Range,
-}
-
-pub(super) struct ScannedShardBatch {
-    shard_idx: usize,
-    shard_id: u64,
-    shard_data_sequence: u64,
-    batch_idx: usize,
-    scanned: ScannedDataBatch,
 }
 
 struct PackedExportScanDecoder {
@@ -798,293 +872,6 @@ impl PackedExportScanDecoder {
     }
 }
 
-/// Stateful batch builder for one shard-aligned snapshot pass.
-///
-/// Keeping one pass per shard avoids reopening the same shard snapshot and
-/// bounds each non-empty shard batch before it is written as a data file.
-struct ShardScanStream {
-    decoder: PackedExportScanDecoder,
-    shard_idx: usize,
-    shard_id: u64,
-    shard_data_sequence: u64,
-    sender: mpsc::UnboundedSender<Result<DataFilePipelineWorkEvent>>,
-    builder: ArrowRecordBatchBuilder,
-    memory_budget: DataFileMemoryBudget,
-    snap_memory: Option<DataFileMemoryReservation>,
-    max_arrow_batch_size_bytes: usize,
-    arrow_memory: Vec<DataFileMemoryReservation>,
-    reserved_arrow_bytes: usize,
-    current_arrow_batch_size_bytes: usize,
-    pending_executor_stats: ExecuteStats,
-    current_batch_idx: usize,
-    current_batch_started: bool,
-}
-
-impl ShardScanStream {
-    fn new_record_batch_builder(
-        schema: Arc<Schemas>,
-        row_capacity: usize,
-    ) -> ArrowRecordBatchBuilder {
-        let builders = schema
-            .arrow_codecs()
-            .iter()
-            .cloned()
-            .map(|codec| ArrowColumnBuilder::new(codec, row_capacity))
-            .collect::<Vec<_>>();
-        ArrowRecordBatchBuilder {
-            schema,
-            builders,
-            row_count: 0,
-        }
-    }
-
-    fn empty_arrow_batch(schema: Arc<Schemas>) -> Result<PackedArrowBatch> {
-        Self::new_record_batch_builder(schema, 0).finish()
-    }
-
-    async fn scan_range(
-        mut self,
-        read_ts: txn_types::TimeStamp,
-        snapshot_range: Option<crate::snapshot_reader::PackedSnapshotRange>,
-    ) -> Result<bool> {
-        if let Some(snapshot_range) = snapshot_range {
-            let crate::snapshot_reader::PackedSnapshotRange { snap, range } = snapshot_range;
-            let decoder = PackedExportScanDecoder::new(self.decoder.schema().clone());
-            let mut visitor = ShardScanBatchVisitor { stream: &mut self };
-            let result = decoder
-                .visit_snapshot_range_decoded_batches(
-                    read_ts,
-                    snap,
-                    range.as_range_ref(),
-                    &mut visitor,
-                )
-                .await?;
-            self.add_pending_executor_stats(result.executor_stats);
-        }
-        drop(self.snap_memory.take());
-        self.finish().await
-    }
-
-    fn emit_perf_event(&self, kind: PipelinePerfEventKind) -> bool {
-        send_scan_event(
-            &self.sender,
-            Ok(DataFilePipelineWorkEvent::Perf(PipelinePerfEvent::new(
-                kind,
-            ))),
-        )
-    }
-
-    fn ensure_current_batch_started(&mut self) -> bool {
-        if self.current_batch_started {
-            return true;
-        }
-        self.current_batch_started = true;
-        self.emit_perf_event(PipelinePerfEventKind::ScanBatchStarted {
-            shard_id: self.shard_id,
-            batch_index: self.current_batch_idx,
-        })
-    }
-
-    fn add_pending_executor_stats(&mut self, executor_stats: ExecuteStats) {
-        merge_execute_stats(&mut self.pending_executor_stats, executor_stats);
-    }
-
-    fn reserve_arrow_memory_after_scan_batch(&mut self) {
-        let current_bytes = self.builder.estimated_memory_bytes();
-        self.reserve_arrow_memory_bytes(current_bytes);
-    }
-
-    fn reserve_arrow_memory_bytes(&mut self, current_bytes: usize) {
-        self.current_arrow_batch_size_bytes = current_bytes;
-        if current_bytes <= self.reserved_arrow_bytes {
-            return;
-        }
-        self.arrow_memory.push(
-            self.memory_budget
-                .reserve(current_bytes - self.reserved_arrow_bytes),
-        );
-        self.reserved_arrow_bytes = current_bytes;
-    }
-
-    fn should_flush_arrow_batch(&self) -> bool {
-        !self.builder.is_empty()
-            && self.current_arrow_batch_size_bytes >= self.max_arrow_batch_size_bytes
-    }
-
-    fn flush_current_batch(&mut self) -> Result<bool> {
-        if self.builder.is_empty() {
-            return Ok(true);
-        }
-        self.reserve_arrow_memory_after_scan_batch();
-        let schema = self.decoder.schema().clone();
-        let builder = std::mem::replace(
-            &mut self.builder,
-            Self::new_record_batch_builder(schema.clone(), DATA_FILE_DECODE_BATCH_ROWS),
-        );
-        let batch = builder.finish()?;
-        self.reserve_arrow_memory_bytes(arrow_batch_memory_bytes(&batch));
-        let row_count = u64::try_from(batch.row_count()).with_context(format_args!(
-            "failed to report row count for {}.{} data file shard batch",
-            schema.database_name(),
-            schema.table_name()
-        ))?;
-        let scanned = ScannedDataBatch {
-            batch,
-            row_count,
-            executor_stats: std::mem::replace(
-                &mut self.pending_executor_stats,
-                new_decoded_execute_stats(),
-            ),
-            _memory: std::mem::take(&mut self.arrow_memory),
-        };
-        let batch_idx = self.current_batch_idx;
-        let arrow_memory_bytes = self.current_arrow_batch_size_bytes;
-        self.reserved_arrow_bytes = 0;
-        self.current_arrow_batch_size_bytes = 0;
-        self.current_batch_idx += 1;
-        self.current_batch_started = false;
-        if !self.emit_perf_event(PipelinePerfEventKind::ScanBatchCreated {
-            shard_id: self.shard_id,
-            batch_index: batch_idx,
-            row_count,
-            arrow_memory_bytes,
-            total_memory_bytes: self.memory_budget.in_use_bytes(),
-        }) {
-            return Ok(false);
-        }
-        let sent = send_scan_event(
-            &self.sender,
-            Ok(DataFilePipelineWorkEvent::ScannedBatch(ScannedShardBatch {
-                shard_idx: self.shard_idx,
-                shard_id: self.shard_id,
-                shard_data_sequence: self.shard_data_sequence,
-                batch_idx,
-                scanned,
-            })),
-        );
-        Ok(sent)
-    }
-
-    async fn finish(mut self) -> Result<bool> {
-        self.flush_current_batch()
-    }
-}
-
-struct ShardScanBatchVisitor<'a> {
-    stream: &'a mut ShardScanStream,
-}
-
-#[async_trait]
-impl DecodedColumnBatchVisitor for ShardScanBatchVisitor<'_> {
-    fn next_decode_batch_rows(&mut self) -> usize {
-        DATA_FILE_DECODE_BATCH_ROWS
-    }
-
-    async fn visit_decoded_column_batch(
-        &mut self,
-        batch: DecodedColumnBatch,
-        executor_stats: ExecuteStats,
-    ) -> Result<bool> {
-        if !self.stream.ensure_current_batch_started() {
-            return Ok(false);
-        }
-        self.stream.builder.append_columns(batch)?;
-        self.stream.add_pending_executor_stats(executor_stats);
-        self.stream.reserve_arrow_memory_after_scan_batch();
-        if self.stream.should_flush_arrow_batch() {
-            return self.stream.flush_current_batch();
-        }
-        Ok(true)
-    }
-}
-
-fn send_scan_event(
-    sender: &mpsc::UnboundedSender<Result<DataFilePipelineWorkEvent>>,
-    event: Result<DataFilePipelineWorkEvent>,
-) -> bool {
-    sender.send(event).is_ok()
-}
-
-async fn write_data_file_part_task(
-    io: Arc<PackedExportIo>,
-    sender: mpsc::UnboundedSender<Result<DataFilePipelineWorkEvent>>,
-    data_location: ObjectLocation,
-    shard_id: u64,
-    batch_idx: usize,
-    scanned: ScannedDataBatch,
-) -> Result<()> {
-    send_write_event(
-        &sender,
-        DataFilePipelineWorkEvent::Perf(PipelinePerfEvent::new(
-            PipelinePerfEventKind::ParquetEncodeStarted {
-                shard_id,
-                batch_index: batch_idx,
-            },
-        )),
-    )?;
-    let parquet = scanned.batch.encode_parquet_bytes()?;
-    let parquet_bytes = u64::try_from(parquet.bytes.len()).with_context(format_args!(
-        "failed to report encoded parquet size for shard {shard_id} batch {batch_idx}"
-    ))?;
-    send_write_event(
-        &sender,
-        DataFilePipelineWorkEvent::Perf(PipelinePerfEvent::new(
-            PipelinePerfEventKind::ParquetEncodeFinished {
-                shard_id,
-                batch_index: batch_idx,
-                parquet_bytes,
-            },
-        )),
-    )?;
-    send_write_event(
-        &sender,
-        DataFilePipelineWorkEvent::Perf(PipelinePerfEvent::new(
-            PipelinePerfEventKind::DfsWriteStarted {
-                shard_id,
-                batch_index: batch_idx,
-                parquet_bytes,
-            },
-        )),
-    )?;
-    let parquet_facts = io
-        .write_parquet_object(&parquet, data_location.key())
-        .await?;
-    send_write_event(
-        &sender,
-        DataFilePipelineWorkEvent::Perf(PipelinePerfEvent::new(
-            PipelinePerfEventKind::DfsWriteFinished {
-                shard_id,
-                batch_index: batch_idx,
-                parquet_bytes: parquet_facts.file_size_bytes,
-            },
-        )),
-    )?;
-
-    let stat = ParquetFileStat {
-        shard_id,
-        batch_index: batch_idx,
-        row_count: scanned.row_count,
-        parquet_bytes: parquet_facts.file_size_bytes,
-    };
-    send_write_event(
-        &sender,
-        DataFilePipelineWorkEvent::DataFileWritten(DataFilePartResult {
-            descriptor: parquet_facts.describe_at_location(data_location.location())?,
-            stat,
-        }),
-    )?;
-    Ok(())
-}
-
-fn send_write_event(
-    sender: &mpsc::UnboundedSender<Result<DataFilePipelineWorkEvent>>,
-    event: DataFilePipelineWorkEvent,
-) -> Result<()> {
-    sender.send(Ok(event)).map_err(|_| {
-        ErrorKind::RawMessage("data file write event receiver closed".to_string()).into()
-    })
-}
-
 fn data_file_descriptors_from_results(results: Vec<DataFilePartResult>) -> DataFileDescriptors {
     let descriptors = results
         .into_iter()
@@ -1100,90 +887,6 @@ fn data_file_join_error(error: tokio::task::JoinError) -> crate::Error {
 
 fn data_file_scan_join_error(error: tokio::task::JoinError) -> crate::Error {
     ErrorKind::RawMessage(format_args!("data file scan worker failed: {error}").to_string()).into()
-}
-
-#[derive(Clone)]
-struct DataFileMemoryBudget {
-    inner: Arc<DataFileMemoryBudgetInner>,
-}
-
-struct DataFileMemoryBudgetInner {
-    budget_bytes: usize,
-    read_task_spawn_threshold: f64,
-    in_use_bytes: AtomicUsize,
-}
-
-struct DataFileMemoryReservation {
-    budget: DataFileMemoryBudget,
-    bytes: usize,
-}
-
-impl DataFileMemoryBudget {
-    fn new(config: &DataFilePipelineConfig) -> Self {
-        Self {
-            inner: Arc::new(DataFileMemoryBudgetInner {
-                budget_bytes: config.memory_budget_bytes,
-                read_task_spawn_threshold: config.read_task_spawn_threshold,
-                in_use_bytes: AtomicUsize::new(0),
-            }),
-        }
-    }
-
-    fn reserve(&self, bytes: usize) -> DataFileMemoryReservation {
-        let _ =
-            self.inner
-                .in_use_bytes
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
-                    Some(current.saturating_add(bytes))
-                });
-        DataFileMemoryReservation {
-            budget: self.clone(),
-            bytes,
-        }
-    }
-
-    fn can_spawn_read_task(&self) -> bool {
-        self.in_use_bytes() <= self.read_task_spawn_threshold_bytes()
-    }
-
-    fn in_use_bytes(&self) -> usize {
-        self.inner.in_use_bytes.load(Ordering::Relaxed)
-    }
-
-    fn read_task_spawn_threshold_bytes(&self) -> usize {
-        ((self.inner.budget_bytes as f64) * self.inner.read_task_spawn_threshold) as usize
-    }
-
-    fn release(&self, bytes: usize) {
-        let _ =
-            self.inner
-                .in_use_bytes
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
-                    Some(current.saturating_sub(bytes))
-                });
-    }
-}
-
-impl Drop for DataFileMemoryReservation {
-    fn drop(&mut self) {
-        self.budget.release(self.bytes);
-    }
-}
-
-fn estimated_shard_memory_bytes(meta: &ShardMeta) -> usize {
-    meta.all_files()
-        .values()
-        .map(|file| match file.file_type {
-            FileType::Sst if file.is_l0_sst_with_size() => file.l0_size as usize,
-            FileType::Sst => (file.table_meta_off as f64 * TABLE_SIZE_MULTIPLIER) as usize,
-            FileType::Blob => file.table_meta_off as usize,
-            _ => 0,
-        })
-        .fold(0usize, usize::saturating_add)
-}
-
-fn arrow_batch_memory_bytes(batch: &PackedArrowBatch) -> usize {
-    batch.record_batch().get_array_memory_size()
 }
 
 #[derive(Clone)]
@@ -1345,7 +1048,7 @@ impl DataFilePipeline {
                 Ok(Some(DataFilePipelineWorkEvent::Perf(PipelinePerfEvent::new(
                     PipelinePerfEventKind::ScanTaskFinished {
                         shard_id,
-                        total_memory_bytes: self.scan.memory_budget.in_use_bytes(),
+                        total_memory_bytes: self.scan.memory_in_use_bytes(),
                     },
                 ))))
             }
@@ -1355,7 +1058,14 @@ impl DataFilePipeline {
                     .map_err(data_file_join_error)??;
                 Ok(None)
             }
-            written = self.write.receiver.recv(), if self.write.receiver_open => {
+            written = async {
+                self.write
+                    .receiver
+                    .as_mut()
+                    .expect("write receiver is available when polled")
+                    .recv()
+                    .await
+            }, if self.write.should_poll_receiver() => {
                 match written {
                     Some(Ok(event)) => Ok(Some(event)),
                     Some(Err(err)) => Err(err),
@@ -1365,12 +1075,19 @@ impl DataFilePipeline {
                                 "data file write channel closed before write workers finished".to_string(),
                             )));
                         }
-                        self.write.receiver_open = false;
+                        self.write.receiver = None;
                         Ok(None)
                     }
                 }
             }
-            scanned = self.scan.receiver.recv(), if self.scan.receiver_open => {
+            scanned = async {
+                self.scan
+                    .receiver
+                    .as_mut()
+                    .expect("scan receiver is available when polled")
+                    .recv()
+                    .await
+            }, if self.scan.should_poll_receiver() => {
                 match scanned {
                     Some(Ok(event)) => Ok(Some(event)),
                     Some(Err(err)) => Err(err),
@@ -1380,7 +1097,7 @@ impl DataFilePipeline {
                                 "data file scan channel closed before scan workers finished".to_string(),
                             )));
                         }
-                        self.scan.receiver_open = false;
+                        self.scan.receiver = None;
                         Ok(None)
                     }
                 }
@@ -1420,226 +1137,4 @@ impl DataFilePipeline {
         let state = self.runtime_state();
         (self.hook)(&state, &event);
     }
-}
-
-struct DataFileScanStage {
-    io: Arc<PackedExportIo>,
-    config: DataFilePipelineConfig,
-    schema: Arc<Schemas>,
-    memory_budget: DataFileMemoryBudget,
-
-    tasks: std::collections::VecDeque<ShardScanTask>,
-    sender: mpsc::UnboundedSender<Result<DataFilePipelineWorkEvent>>,
-    receiver: mpsc::UnboundedReceiver<Result<DataFilePipelineWorkEvent>>,
-    join_set: tokio::task::JoinSet<Result<u64>>,
-    receiver_open: bool,
-    memory_blocked_reported: bool,
-}
-
-impl DataFileScanStage {
-    fn new(io: Arc<PackedExportIo>, config: DataFilePipelineConfig, schema: Arc<Schemas>) -> Self {
-        let (sender, receiver) = mpsc::unbounded_channel();
-        let memory_budget = DataFileMemoryBudget::new(&config);
-        Self {
-            io,
-            config,
-            schema,
-            memory_budget,
-            tasks: std::collections::VecDeque::new(),
-            sender,
-            receiver,
-            join_set: tokio::task::JoinSet::new(),
-            receiver_open: true,
-            memory_blocked_reported: false,
-        }
-    }
-
-    fn has_pending_work(&self) -> bool {
-        !self.tasks.is_empty() || !self.join_set.is_empty() || self.receiver_open
-    }
-
-    fn is_idle(&self) -> bool {
-        self.tasks.is_empty() && self.join_set.is_empty()
-    }
-
-    fn close_receiver(&mut self) {
-        self.receiver.close();
-    }
-
-    fn spawn_ready_tasks(&mut self) -> Result<()> {
-        let mut spawned = false;
-        while !self.tasks.is_empty() && self.memory_budget.can_spawn_read_task() {
-            self.spawn_next_task()?;
-            spawned = true;
-        }
-        if spawned {
-            self.memory_blocked_reported = false;
-        }
-        if !self.tasks.is_empty()
-            && !self.memory_budget.can_spawn_read_task()
-            && !self.memory_blocked_reported
-        {
-            let _ = send_scan_event(
-                &self.sender,
-                Ok(DataFilePipelineWorkEvent::Perf(PipelinePerfEvent::new(
-                    PipelinePerfEventKind::ReadTaskSpawnBlocked {
-                        total_memory_bytes: self.memory_budget.in_use_bytes(),
-                        threshold_memory_bytes: self
-                            .memory_budget
-                            .read_task_spawn_threshold_bytes(),
-                        tasks_remaining: self.tasks.len(),
-                    },
-                ))),
-            );
-            self.memory_blocked_reported = true;
-        }
-        Ok(())
-    }
-
-    fn spawn_next_task(&mut self) -> Result<()> {
-        let Some(task) = self.tasks.pop_front() else {
-            return Ok(());
-        };
-
-        let sender = self.sender.clone();
-        let io = self.io.clone();
-        let read_ts = self.config.read_ts;
-        let schema = self.schema.clone();
-        let memory_budget = self.memory_budget.clone();
-        let max_arrow_batch_size_bytes = self.config.max_arrow_batch_size_bytes;
-        let snapshot_memory_bytes = estimated_shard_memory_bytes(&task.meta);
-        let snap_memory = memory_budget.reserve(snapshot_memory_bytes);
-        let _ = send_scan_event(
-            &self.sender,
-            Ok(DataFilePipelineWorkEvent::Perf(PipelinePerfEvent::new(
-                PipelinePerfEventKind::ScanTaskStarted {
-                    shard_id: task.meta.id,
-                    snapshot_memory_bytes,
-                    total_memory_bytes: memory_budget.in_use_bytes(),
-                },
-            ))),
-        );
-
-        self.join_set.spawn(async move {
-            let shard_idx = task.shard_idx;
-            let shard_id = task.meta.id;
-            let shard_data_sequence = task.meta.data_persisted_log_index();
-            let stream = ShardScanStream {
-                decoder: PackedExportScanDecoder::new(schema.clone()),
-                shard_idx,
-                shard_id,
-                shard_data_sequence,
-                sender: sender.clone(),
-                builder: ShardScanStream::new_record_batch_builder(
-                    schema,
-                    DATA_FILE_DECODE_BATCH_ROWS,
-                ),
-                memory_budget,
-                snap_memory: Some(snap_memory),
-                max_arrow_batch_size_bytes,
-                arrow_memory: Vec::new(),
-                reserved_arrow_bytes: 0,
-                current_arrow_batch_size_bytes: 0,
-                pending_executor_stats: new_decoded_execute_stats(),
-                current_batch_idx: 0,
-                current_batch_started: false,
-            };
-
-            let ShardScanTask { meta, range, .. } = task;
-            let scan_result = async {
-                let snapshot_range = io.open_shard_snapshot_range(meta, &range).await?;
-                stream.scan_range(read_ts, snapshot_range).await
-            }
-            .await;
-            if let Err(err) = scan_result {
-                let _ = sender.send(Err(err));
-            }
-            Ok(shard_id)
-        });
-        Ok(())
-    }
-}
-
-struct DataFileWriteStage {
-    io: Arc<PackedExportIo>,
-    config: DataFilePipelineConfig,
-    table_root: IcebergTableLocation,
-    sender: mpsc::UnboundedSender<Result<DataFilePipelineWorkEvent>>,
-    receiver: mpsc::UnboundedReceiver<Result<DataFilePipelineWorkEvent>>,
-    join_set: tokio::task::JoinSet<Result<()>>,
-    receiver_open: bool,
-    results: Vec<DataFilePartResult>,
-}
-
-impl DataFileWriteStage {
-    fn new(
-        io: Arc<PackedExportIo>,
-        config: DataFilePipelineConfig,
-        table_root: IcebergTableLocation,
-    ) -> Self {
-        let (sender, receiver) = mpsc::unbounded_channel();
-        Self {
-            io,
-            config,
-            table_root,
-            sender,
-            receiver,
-            join_set: tokio::task::JoinSet::new(),
-            receiver_open: true,
-            results: Vec::new(),
-        }
-    }
-
-    fn has_pending_work(&self) -> bool {
-        !self.join_set.is_empty() || self.receiver_open
-    }
-
-    fn is_idle(&self) -> bool {
-        self.join_set.is_empty()
-    }
-
-    fn close_receiver(&mut self) {
-        self.receiver.close();
-    }
-
-    fn spawn_write_task(&mut self, scanned: ScannedShardBatch) {
-        let ScannedShardBatch {
-            shard_idx: _,
-            shard_id,
-            shard_data_sequence,
-            batch_idx,
-            scanned,
-        } = scanned;
-        let data_location = self.table_root.data_location_for_shard_data(
-            self.config.cluster_id,
-            shard_id,
-            shard_data_sequence,
-            batch_idx,
-        );
-        let io = self.io.clone();
-        let sender = self.sender.clone();
-        self.join_set.spawn(async move {
-            write_data_file_part_task(io, sender, data_location, shard_id, batch_idx, scanned).await
-        });
-    }
-
-    fn record_result(&mut self, result: DataFilePartResult) {
-        self.results.push(result);
-    }
-
-    fn take_results(&mut self) -> Vec<DataFilePartResult> {
-        std::mem::take(&mut self.results)
-    }
-}
-
-async fn write_empty_data_file(
-    io: Arc<PackedExportIo>,
-    data_location: ObjectLocation,
-    schema: Arc<Schemas>,
-) -> Result<IcebergSpecDataFile> {
-    let parquet = ShardScanStream::empty_arrow_batch(schema)?.encode_parquet_bytes()?;
-    let parquet_facts = io
-        .write_parquet_object(&parquet, data_location.key())
-        .await?;
-    parquet_facts.describe_at_location(data_location.location())
 }

@@ -39,12 +39,9 @@ use tikv_util::{
 use txn_types::TimeStamp;
 
 use crate::{
-    IcebergMetadataFileFacts, PackedArrowBatch, PackedExportContext, PackedExportContextConfig,
-    PublishedIcebergTableFacts, ResolvedExportTable,
-    iceberg_files::{
-        data::scan_table_arrow_batch,
-        metadata::{IcebergSnapshotManifestFacts, ObjectLocation},
-    },
+    IcebergMetadataFileFacts, IcebergSnapshotManifestFacts, PackedArrowBatch, PackedExportContext,
+    PackedExportContextConfig, PublishedIcebergTableFacts, ResolvedExportTable,
+    data::{ObjectLocation, scan_table_arrow_batch},
     utils::Range,
 };
 

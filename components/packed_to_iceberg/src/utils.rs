@@ -8,7 +8,7 @@ use kvengine::ShardMeta;
 use schema::schema::{ColumnInfo, TableInfo};
 use tidb_query_datatype::codec::table::{encode_row_key, encode_row_key_prefix};
 
-use crate::{ErrorKind, Result, Schemas, iceberg_files::metadata::ObjectLocation};
+use crate::{ErrorKind, Result, Schemas, data::ObjectLocation};
 
 /// A resolved export target with the concrete TiDB table metadata.
 #[derive(Clone, Debug)]
