@@ -8266,6 +8266,7 @@ dependencies = [
  "memory_trace_macros",
  "online_config",
  "papaya",
+ "parking_lot 0.12.5",
  "pd_client",
  "pin-project",
  "prometheus",
