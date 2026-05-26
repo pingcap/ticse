@@ -10,7 +10,7 @@ use crate::{
     RaftRouter, Result,
     store::{
         CasualMessage, PeerMsg, RaftCommand, StoreMsg,
-        worker::{AsyncReadNotifier, FetchedLogs, HalfSplitKeyScanResult},
+        worker::{AsyncReadNotifier, FetchedLogs, HalfSplitKeyComputeResult},
     },
 };
 
@@ -93,7 +93,7 @@ impl AsyncReadNotifier for RaftRouter {
     }
 
     #[inline]
-    fn notify_half_split_key_scanned(&self, result: HalfSplitKeyScanResult) {
-        self.send(result.region_id, PeerMsg::HalfSplitKeyScanResult(result));
+    fn notify_half_split_key_computed(&self, result: HalfSplitKeyComputeResult) {
+        self.send(result.region_id, PeerMsg::HalfSplitKeyComputeResult(result));
     }
 }

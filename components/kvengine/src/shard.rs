@@ -942,18 +942,15 @@ impl Shard {
 
     pub fn bucket_split(
         &self,
-        sample_num: usize,
         bucket_size: u64,
         start_key: &[u8],
         end_key: &[u8],
     ) -> Option<txn_types::Key> {
         let in_range: Vec<_> = self
-            .get_evenly_split_keys(sample_num, bucket_size)?
+            .get_candidate_inner_keys(bucket_size)
             .into_iter()
-            .filter(|k| {
-                (start_key.is_empty() || k.as_ref() > start_key)
-                    && (end_key.is_empty() || k.as_ref() < end_key)
-            })
+            .map(|k| self.to_outer_key(k.as_ref()))
+            .filter(|k| k > start_key && (end_key.is_empty() || k < end_key))
             .collect();
         let mid = in_range.len() / 2;
         in_range

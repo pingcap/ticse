@@ -345,20 +345,34 @@ impl SnapAccess {
     }
 
     pub fn scan_split(&self, key_range: KeyRange, scan_budget: usize) -> Option<Key> {
-        let mut iter = self.new_iterator(WRITE_CF, false, false, None, false);
+        let mut iter = self.new_iterator_skip_blob(WRITE_CF, false, false, None, false);
         iter.set_range(
             Bytes::copy_from_slice(&key_range.start_key),
             Bytes::copy_from_slice(&key_range.end_key),
         );
+        let start_slice = key_range.start_key.as_slice();
+        let end_slice = key_range.end_key.as_slice();
         let mut keys: Vec<Key> = Vec::with_capacity(scan_budget);
         let mut prefix_sizes: Vec<usize> = Vec::with_capacity(scan_budget);
         let mut cumulative: usize = 0;
 
         while keys.len() < scan_budget && iter.valid() {
-            let entry_size = iter.val().len() + iter.key().len();
+            let key = iter.key();
+            if key <= start_slice || (!end_slice.is_empty() && key >= end_slice) {
+                iter.next();
+                continue;
+            }
+
+            let inner_val = iter.inner.value();
+            let entry_size = if inner_val.is_blob_ref() {
+                let blob_ref = inner_val.get_blob_ref();
+                blob_ref.original_len as usize
+            } else {
+                inner_val.value_len()
+            } + key.len();
             cumulative += entry_size;
             prefix_sizes.push(cumulative);
-            keys.push(Key::from_raw(iter.key()));
+            keys.push(Key::from_raw(key));
             iter.next();
         }
 
@@ -4353,7 +4367,7 @@ mod tests {
                 "split key must be one of the stored keys"
             );
             if !start.is_empty() {
-                assert!(decoded >= start, "split key must be >= start bound");
+                assert!(decoded > start, "split key must be > start bound");
             }
             if !end.is_empty() {
                 assert!(decoded < end, "split key must be < end bound");

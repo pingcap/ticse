@@ -1,7 +1,7 @@
 // Copyright 2020 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    cmp::{Ordering, min},
+    cmp::{Ordering, Reverse, min},
     collections::{BinaryHeap, HashSet},
     result::Result::Ok,
     slice::{Iter, IterMut},
@@ -601,7 +601,7 @@ impl AutoSplitController {
             return (vec![], vec![]);
         }
         let mut top_cpu_usage = vec![];
-        let mut top_qps = BinaryHeap::with_capacity(TOP_N);
+        let mut top_qps: BinaryHeap<Reverse<usize>> = BinaryHeap::with_capacity(TOP_N);
         let region_infos_map = Self::collect_read_stats(ctx, read_stats_receiver);
         let region_cpu_map = self.collect_cpu_stats(ctx, cpu_stats_receiver);
         // Prepare some diagnostic info.
@@ -668,9 +668,9 @@ impl AutoSplitController {
                 .with_label_values(&["read"])
                 .observe(qps as f64);
 
-            // 1. If the QPS or the byte does not meet the threshold (0 means disabled),
-            //    skip.
-            // 2. If the Unified Read Pool or the region is not hot enough, skip.
+            // Load fit criteria:
+            // 1. Either the QPS or bytes meets the threshold (0 means disabled); or
+            // 2. Both the Unified Read Pool and the region are hot enough.
             let qps_exceeded = self.cfg.qps_threshold > 0 && qps >= self.cfg.qps_threshold;
             let byte_exceeded = self.cfg.byte_threshold > 0 && byte >= self.cfg.byte_threshold;
             if !qps_exceeded && !byte_exceeded && (!is_unified_read_pool_busy || !is_region_busy) {
@@ -733,7 +733,10 @@ impl AutoSplitController {
                 LOAD_BASE_SPLIT_EVENT.not_ready_to_split.inc();
             }
 
-            top_qps.push(qps);
+            top_qps.push(Reverse(qps));
+            if top_qps.len() > TOP_N {
+                top_qps.pop();
+            }
         }
 
         // Check if the top CPU usage region could be split.
@@ -769,8 +772,9 @@ impl AutoSplitController {
                 self.recorders.remove(&region_id);
             }
         }
-
-        (top_qps.into_vec(), split_infos)
+        let mut top_vec: Vec<_> = top_qps.into_vec();
+        top_vec.sort_unstable();
+        (top_vec.iter().map(|r| r.0).collect(), split_infos)
     }
 
     pub fn clear(&mut self) {

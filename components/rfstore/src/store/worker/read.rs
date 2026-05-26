@@ -16,7 +16,7 @@ use txn_types::Key;
 use crate::store::peer_storage::RaftlogFetchResult;
 
 #[derive(Debug)]
-pub struct HalfSplitKeyScanResult {
+pub struct HalfSplitKeyComputeResult {
     pub region_id: u64,
     pub region_epoch: RegionEpoch,
     pub split_key: Option<Key>,
@@ -34,12 +34,11 @@ pub enum ReadTask {
         tried_cnt: usize,
         term: u64,
     },
-    ScanHalfSplitKey {
+    ComputeHalfSplitKey {
         region_id: u64,
         region_epoch: RegionEpoch,
         shard: Arc<Shard>,
         bucket_size: u64,
-        sample_num: usize,
         key_range: KeyRange,
     },
 }
@@ -60,7 +59,7 @@ impl fmt::Display for ReadTask {
                     region_id, peer_id, low, high
                 )
             }
-            ReadTask::ScanHalfSplitKey { region_id, .. } => {
+            ReadTask::ComputeHalfSplitKey { region_id, .. } => {
                 write!(f, "ScanHalfSplitKey(region_id={})", region_id)
             }
         }
@@ -76,7 +75,7 @@ pub struct FetchedLogs {
 /// A router for receiving fetched result.
 pub trait AsyncReadNotifier: Send {
     fn notify_logs_fetched(&self, region_id: u64, fetched: FetchedLogs);
-    fn notify_half_split_key_scanned(&self, result: HalfSplitKeyScanResult);
+    fn notify_half_split_key_computed(&self, result: HalfSplitKeyComputeResult);
 }
 
 pub struct ReadRunner<N>
@@ -147,28 +146,22 @@ where
                     },
                 );
             }
-            ReadTask::ScanHalfSplitKey {
+            ReadTask::ComputeHalfSplitKey {
                 region_id,
                 region_epoch,
                 shard,
                 bucket_size,
-                sample_num,
                 key_range,
             } => {
                 let _timer = HALF_SPLIT_KEY_RANGE_HISTOGRAM.start_coarse_timer();
                 let split_key = shard
-                    .bucket_split(
-                        sample_num,
-                        bucket_size,
-                        &key_range.start_key,
-                        &key_range.end_key,
-                    )
+                    .bucket_split(bucket_size, &key_range.start_key, &key_range.end_key)
                     .or_else(|| {
                         let scan_budget = get_half_split_scan_budget();
                         shard.new_snap_access().scan_split(key_range, scan_budget)
                     });
                 self.notifier
-                    .notify_half_split_key_scanned(HalfSplitKeyScanResult {
+                    .notify_half_split_key_computed(HalfSplitKeyComputeResult {
                         region_id,
                         region_epoch,
                         split_key,

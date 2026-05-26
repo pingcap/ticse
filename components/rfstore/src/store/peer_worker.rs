@@ -660,7 +660,7 @@ impl RaftWorker {
             PeerMsg::PrepareCommitMergeResult(..) => {}
             PeerMsg::PrepareTxnFileResult { .. } => {}
             PeerMsg::RaftlogFetched(_) => {}
-            PeerMsg::HalfSplitKeyScanResult(_) => {}
+            PeerMsg::HalfSplitKeyComputeResult(_) => {}
             PeerMsg::Idle(_) => {}
             PeerMsg::WakeUp(_) => {}
             PeerMsg::StoreMsgForWakeUp(_) => unreachable!("included in wakeup"),

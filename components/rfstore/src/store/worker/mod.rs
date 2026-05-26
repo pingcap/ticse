@@ -20,7 +20,7 @@ pub use self::{
         FlowStatsReporter, HeartbeatTask, PdRunner, PdTask, build_encryption_meta,
         prepare_and_persist_encryption_metas,
     },
-    read::{AsyncReadNotifier, FetchedLogs, HalfSplitKeyScanResult, ReadRunner, ReadTask},
+    read::{AsyncReadNotifier, FetchedLogs, HalfSplitKeyComputeResult, ReadRunner, ReadTask},
     schema::{SchemaRunner, SchemaTask},
     split_controller::AutoSplitController,
     split_validator::SplitValidator,

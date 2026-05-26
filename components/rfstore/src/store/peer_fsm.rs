@@ -36,8 +36,7 @@ use protobuf::Message;
 use raft::{self, GetEntriesContext, Storage, eraftpb::MessageType};
 use raft_proto::eraftpb;
 use raftstore::store::{
-    LocksStatus, fsm::ChangeObserver, get_sample_num, util,
-    worker_metrics::HALF_SPLIT_KEY_RANGE_COUNTER,
+    LocksStatus, fsm::ChangeObserver, util, worker_metrics::HALF_SPLIT_KEY_RANGE_COUNTER,
 };
 use tikv_util::{
     GLOBAL_SERVER_READINESS, box_err,
@@ -61,11 +60,13 @@ use crate::{
     store::{
         ApplyMetrics, ApplyMsg, CasualMessage, Config, CustomBuilder, CustomRaftLogType, Engines,
         MsgApplyResult, PEER_TICK_CHECK_LONG, PEER_TICK_MAINTENANCE, PEER_TICK_PD_HEARTBEAT,
-        PEER_TICK_RAFT, PEER_TICK_SPLIT_CHECK, PdTask, PeerMsg, PersistReady, RAFT_INIT_LOG_INDEX,
-        RaftApplyState, RaftCommand, RaftContext, ReadIndexContext, SignificantMsg, SnapState,
-        SplitSource, StoreMeta, StoreMsg, Ticker, TrimOverBoundParameter,
+        PEER_TICK_RAFT, PEER_TICK_RAFT_LOG_GC, PEER_TICK_REACTIVATE_MEMORY_LOCK,
+        PEER_TICK_SPLIT_CHECK, PdTask, PeerMsg, PersistReady, RAFT_INIT_LOG_INDEX, RaftApplyState,
+        RaftCommand, RaftContext, ReadIndexContext, SignificantMsg, SnapState, SplitSource,
+        StoreMeta, StoreMsg, Ticker, TrimOverBoundParameter,
         cmd_resp::{bind_term, message_error, new_error, new_with_key_error},
         ingest::convert_sst,
+        load_last_peer_state,
         metrics::{
             INGEST_COMPACTION_PROPOSAL_FAILED_COUNTER, INGEST_TRIGGER_COMPACTION_COUNTER,
             STORE_INGEST_CONVERT_TASK_STATUS, TXN_FILE_ACTIVE_RESOLVE_SCHEDULE_TOTAL,
@@ -77,7 +78,7 @@ use crate::{
         peer_storage::RaftlogFetchResult,
         schema::{schema_file_is_matched_with_meta, shard_is_matched_with_meta},
         util::{self as _util, KeysInfoFormatter},
-        worker::{HalfSplitKeyScanResult, ReadTask},
+        worker::{HalfSplitKeyComputeResult, ReadTask},
         write_engine_meta, write_engine_meta_diff,
     },
 };
@@ -314,8 +315,8 @@ impl<'a> PeerMsgHandler<'a> {
                 PeerMsg::RaftlogFetched(fetched) => {
                     self.on_raft_log_fetched(fetched.context, fetched.logs);
                 }
-                PeerMsg::HalfSplitKeyScanResult(result) => {
-                    self.on_half_split_key_scan_result(result);
+                PeerMsg::HalfSplitKeyComputeResult(result) => {
+                    self.on_half_split_key_compute_result(result);
                 }
                 PeerMsg::WakeUp(_) => {
                     unreachable!("wakeup idle peer should be handled in raft worker");
@@ -1720,12 +1721,11 @@ impl<'a> PeerMsgHandler<'a> {
             return;
         };
 
-        let task = ReadTask::ScanHalfSplitKey {
+        let task = ReadTask::ComputeHalfSplitKey {
             region_id,
             region_epoch,
             shard,
             bucket_size: self.ctx.cfg.region_bucket_size.0,
-            sample_num: get_sample_num(),
             key_range,
         };
         if let Err(e) = self.ctx.global.read_scheduler.schedule(task) {
@@ -1738,10 +1738,10 @@ impl<'a> PeerMsgHandler<'a> {
         }
     }
 
-    pub(crate) fn on_half_split_key_scan_result(&mut self, result: HalfSplitKeyScanResult) {
+    pub(crate) fn on_half_split_key_compute_result(&mut self, result: HalfSplitKeyComputeResult) {
         if !self.fsm.peer.is_leader() {
             debug!(
-                "half split key range: not leader, discarding scan result";
+                "half split key range: not leader, discarding compute result";
                 "region_id" => result.region_id,
             );
             HALF_SPLIT_KEY_RANGE_COUNTER.ignore.inc();
@@ -1751,7 +1751,7 @@ impl<'a> PeerMsgHandler<'a> {
         let region = self.fsm.peer.region();
         if util::is_epoch_stale(&result.region_epoch, region.get_region_epoch()) {
             debug!(
-                "half split key range: stale epoch, discarding scan result";
+                "half split key range: stale epoch, discarding compute result";
                 "region_id" => result.region_id,
             );
             HALF_SPLIT_KEY_RANGE_COUNTER.ignore.inc();
