@@ -338,13 +338,38 @@ fn test_txn_file_basic() {
     test_util::init_log_for_test();
 
     let cases = vec![
-        // size_factor, write_method, encryption_mode
-        (10, TxnWriteMethod::FileBased, TestEncryptionMode::Disabled),
-        (10, TxnWriteMethod::FileBased, TestEncryptionMode::Legacy),
-        (10, TxnWriteMethod::FileBased, TestEncryptionMode::Metadata),
+        // keyspace_id, size_factor, write_method, encryption_mode
+        (
+            KEYSPACE_ID + 1,
+            10,
+            TxnWriteMethod::FileBased,
+            TestEncryptionMode::Disabled,
+        ),
+        (
+            KEYSPACE_ID + 2,
+            10,
+            TxnWriteMethod::FileBased,
+            TestEncryptionMode::Legacy,
+        ),
+        (
+            KEYSPACE_ID + 3,
+            10,
+            TxnWriteMethod::FileBased,
+            TestEncryptionMode::Metadata,
+        ),
         // Regression tests:
-        (1, TxnWriteMethod::FileBased, TestEncryptionMode::Disabled),
-        (1, TxnWriteMethod::Normal, TestEncryptionMode::Disabled),
+        (
+            KEYSPACE_ID + 4,
+            1,
+            TxnWriteMethod::FileBased,
+            TestEncryptionMode::Disabled,
+        ),
+        (
+            KEYSPACE_ID + 5,
+            1,
+            TxnWriteMethod::Normal,
+            TestEncryptionMode::Disabled,
+        ),
     ];
 
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -354,15 +379,16 @@ fn test_txn_file_basic() {
         .build()
         .unwrap();
     let mut handles = Vec::with_capacity(cases.len());
-    for (size_factor, txn_write_method, encryption_mode) in cases {
+    for (keyspace_id, size_factor, txn_write_method, encryption_mode) in cases {
         handles.push(rt.spawn_blocking(move || {
-            test_txn_file_basic_impl(size_factor, txn_write_method, encryption_mode)
+            test_txn_file_basic_impl(keyspace_id, size_factor, txn_write_method, encryption_mode)
         }));
     }
     rt.block_on(join_all(handles));
 }
 
 fn test_txn_file_basic_impl(
+    keyspace_id: u32,
     size_factor: usize,
     write_method: TxnWriteMethod,
     encryption_mode: TestEncryptionMode,
@@ -373,6 +399,7 @@ fn test_txn_file_basic_impl(
     let pd_wrapper = PdWrapper::new_test(1, &SecurityConfig::default(), None);
     let cluster_id = pd_wrapper.client().get_cluster_id().unwrap();
     info!("test_txn_file_basic";
+        "keyspace_id" => keyspace_id,
         "size_factor" => size_factor,
         "encryption_mode" => ?encryption_mode,
         "write_method" => ?write_method,
@@ -385,7 +412,7 @@ fn test_txn_file_basic_impl(
     cluster.start_tikv_workers(alloc_node_id_vec(1), TikvWorkerOptions::default());
     cluster.wait_region_replicated(&[], 3);
 
-    let gen_key = generate_keyspace_key(KEYSPACE_ID);
+    let gen_key = generate_keyspace_key(keyspace_id);
 
     let mut verify_data = {
         let rt = tokio::runtime::Runtime::new().unwrap();
@@ -417,7 +444,7 @@ fn test_txn_file_basic_impl(
     if encryption_mode.is_enabled() {
         cluster
             .get_pd_client()
-            .set_keyspace_encryption(KEYSPACE_ID, encryption_mode.keyspace_encryption_config())
+            .set_keyspace_encryption(keyspace_id, encryption_mode.keyspace_encryption_config())
             .unwrap();
     }
 
@@ -426,7 +453,7 @@ fn test_txn_file_basic_impl(
         ..Default::default()
     });
 
-    client.split_keyspace(KEYSPACE_ID);
+    client.split_keyspace(keyspace_id);
 
     {
         // To work around that data not existed in ref store will not be checked.
