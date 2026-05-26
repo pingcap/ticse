@@ -370,6 +370,18 @@ lazy_static! {
     .unwrap();
     pub static ref ENGINE_CACHE_MISS: IntCounter =
         register_int_counter!("kv_engine_cache_miss", "kv engine cache miss",).unwrap();
+    pub static ref ENGINE_SST_BLOCK_CACHE_ACCESS: IntCounterVec = register_int_counter_vec!(
+        "kv_engine_sst_block_cache_access_total",
+        "Total number of SST block cache accesses by caller and result",
+        &["caller", "result"]
+    )
+    .unwrap();
+    pub static ref ENGINE_SST_BLOCK_CACHE_INSERT_BYTES: IntCounterVec = register_int_counter_vec!(
+        "kv_engine_sst_block_cache_insert_bytes_total",
+        "Total SST block bytes inserted into cache by caller",
+        &["caller"]
+    )
+    .unwrap();
     pub static ref ENGINE_LEVEL_WRITE_VEC: IntCounterVec = register_int_counter_vec!(
         "kv_engine_level_write_bytes",
         "Write bytes of kvengine of each level",

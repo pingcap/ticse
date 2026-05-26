@@ -23,7 +23,10 @@ use super::{builder::*, iterator::TableIterator};
 use crate::{
     IoContext, WRITE_CF,
     ia::{ia_auto_file::IaAutoFile, ia_file::IaFile, types::FileSegmentIdent},
-    metrics::ENGINE_SST_CRYPT_DURATION_STATIC,
+    metrics::{
+        ENGINE_SST_BLOCK_CACHE_ACCESS, ENGINE_SST_BLOCK_CACHE_INSERT_BYTES,
+        ENGINE_SST_CRYPT_DURATION_STATIC,
+    },
     next_version, next_version_async,
     table::{
         file::{File, TtlCache},
@@ -32,6 +35,25 @@ use crate::{
         *,
     },
 };
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BlockCacheCaller {
+    GeneralRead,
+    MvccSeekWrite,
+    MvccLoadLock,
+    MvccLookupExtra,
+}
+
+impl BlockCacheCaller {
+    fn as_str(self) -> &'static str {
+        match self {
+            BlockCacheCaller::GeneralRead => "general_read",
+            BlockCacheCaller::MvccSeekWrite => "mvcc_seek_write",
+            BlockCacheCaller::MvccLoadLock => "mvcc_load_lock",
+            BlockCacheCaller::MvccLookupExtra => "mvcc_lookup_extra",
+        }
+    }
+}
 
 // higher level ttl is longer than lower level.
 const IDX_TTL_LEVELS: [u64; 4] = [60 * 8, 60 * 4, 60 * 2, 60];
@@ -131,7 +153,22 @@ impl SsTable {
     }
 
     pub fn new_iterator(&self, reversed: bool, fill_cache: bool) -> Box<TableIterator> {
-        let it = TableIterator::new(self.clone(), reversed, fill_cache);
+        let it = TableIterator::new_with_caller(
+            self.clone(),
+            reversed,
+            fill_cache,
+            BlockCacheCaller::GeneralRead,
+        );
+        Box::new(it)
+    }
+
+    pub fn new_iterator_with_caller(
+        &self,
+        reversed: bool,
+        fill_cache: bool,
+        caller: BlockCacheCaller,
+    ) -> Box<TableIterator> {
+        let it = TableIterator::new_with_caller(self.clone(), reversed, fill_cache, caller);
         Box::new(it)
     }
 
@@ -144,9 +181,32 @@ impl SsTable {
         &self,
         key: InnerKey<'_>,
         version: u64,
+        key_hash: u64,
+        out_val_owner: &mut Vec<u8>,
+        level: usize,
+    ) -> table::Value {
+        self.get_with_cache_policy(
+            key,
+            version,
+            key_hash,
+            out_val_owner,
+            level,
+            true,
+            BlockCacheCaller::GeneralRead,
+        )
+        .await
+    }
+
+    #[maybe_async::both]
+    pub async fn get_with_cache_policy(
+        &self,
+        key: InnerKey<'_>,
+        version: u64,
         mut key_hash: u64,
         out_val_owner: &mut Vec<u8>,
         level: usize,
+        fill_cache: bool,
+        caller: BlockCacheCaller,
     ) -> table::Value {
         // For small value on level 3, load the filter is not cost-effective.
         // TODO: avoid build filter on level 3 small value table.
@@ -159,7 +219,7 @@ impl SsTable {
                 return table::Value::new();
             }
         }
-        let mut it = self.new_iterator(false, true);
+        let mut it = self.new_iterator_with_caller(false, fill_cache, caller);
         it.seek(key).await;
         if !it.valid() || key != it.key() {
             return table::Value::new();
@@ -237,7 +297,15 @@ impl SsTable {
             return table::Value::new();
         }
         let val = self
-            .get(key, u64::MAX, key_hash, out_val_owner, level)
+            .get_with_cache_policy(
+                key,
+                u64::MAX,
+                key_hash,
+                out_val_owner,
+                level,
+                true,
+                BlockCacheCaller::GeneralRead,
+            )
             .await;
         if val.version > version {
             return val;
@@ -557,6 +625,7 @@ impl SsTableCore {
         buf: &mut Vec<u8>,
         decryption_buf: &mut Vec<u8>,
         fill_cache: bool,
+        caller: BlockCacheCaller,
     ) -> Result<Bytes> {
         let addr = idx.get_block_addr(pos);
         let length = if pos + 1 < idx.num_blocks() {
@@ -565,7 +634,7 @@ impl SsTableCore {
         } else {
             self.start_off as usize + self.footer.data_len() - addr.curr_off as usize
         };
-        self.load_block_by_addr_len(addr, length, buf, decryption_buf, fill_cache)
+        self.load_block_by_addr_len(addr, length, buf, decryption_buf, fill_cache, caller)
             .await
     }
 
@@ -576,12 +645,14 @@ impl SsTableCore {
         buf: &mut Vec<u8>,
         decryption_buf: &mut Vec<u8>,
         fill_cache: bool,
+        caller: BlockCacheCaller,
     ) -> Result<Bytes> {
         let cache_key = BlockCacheKey::new(addr.origin_fid, addr.origin_off);
-        self.cache.try_get_with_ext(
+        self.cache.try_get_with_ext_caller(
             cache_key,
             || self.read_block_from_file(addr, length, buf, decryption_buf),
             fill_cache,
+            caller,
         )
     }
 
@@ -592,13 +663,15 @@ impl SsTableCore {
         buf: &mut Vec<u8>,
         decryption_buf: &mut Vec<u8>,
         fill_cache: bool,
+        caller: BlockCacheCaller,
     ) -> Result<Bytes> {
         let cache_key = BlockCacheKey::new(addr.origin_fid, addr.origin_off);
         self.cache
-            .try_get_with_ext_async(
+            .try_get_with_ext_async_caller(
                 cache_key,
                 self.read_block_from_file_async(addr, length, buf, decryption_buf),
                 fill_cache,
+                caller,
             )
             .await
     }
@@ -692,6 +765,7 @@ impl SsTableCore {
         buf: &mut Vec<u8>,
         decryption_buf: &mut Vec<u8>,
         fill_cache: bool,
+        caller: BlockCacheCaller,
     ) -> Result<Bytes> {
         let addr = old_idx.get_block_addr(pos);
         let length = if pos + 1 < old_idx.num_blocks() {
@@ -700,7 +774,7 @@ impl SsTableCore {
         } else {
             self.start_off as usize + self.footer.index_offset as usize - addr.curr_off as usize
         };
-        self.load_block_by_addr_len(addr, length, buf, decryption_buf, fill_cache)
+        self.load_block_by_addr_len(addr, length, buf, decryption_buf, fill_cache, caller)
             .await
     }
 
@@ -1072,19 +1146,26 @@ impl BlockCache {
         }
     }
 
+    fn report_access(caller: BlockCacheCaller, result: &'static str) {
+        ENGINE_SST_BLOCK_CACHE_ACCESS
+            .with_label_values(&[caller.as_str(), result])
+            .inc();
+    }
+
+    fn report_insert_bytes(caller: BlockCacheCaller, bytes: usize) {
+        if bytes > 0 {
+            ENGINE_SST_BLOCK_CACHE_INSERT_BYTES
+                .with_label_values(&[caller.as_str()])
+                .inc_by(bytes as u64);
+        }
+    }
+
     pub fn try_get_with(
         &self,
         key: BlockCacheKey,
         init: impl FnOnce() -> Result<Bytes>,
     ) -> Result<Bytes> {
-        let init = || {
-            self.report_cache_miss();
-            init()
-        };
-        match self {
-            Self::Quick(cache) => cache.get_or_insert_with(&key, init),
-            Self::None => init(),
-        }
+        self.try_get_with_ext_caller(key, init, true, BlockCacheCaller::GeneralRead)
     }
 
     pub fn try_get_with_ext(
@@ -1093,13 +1174,40 @@ impl BlockCache {
         init: impl FnOnce() -> Result<Bytes>,
         fill_cache: bool,
     ) -> Result<Bytes> {
-        if fill_cache {
-            self.try_get_with(key, init)
-        } else if let Some(block) = self.get(&key) {
-            Ok(block)
-        } else {
-            self.report_cache_miss();
-            init()
+        self.try_get_with_ext_caller(key, init, fill_cache, BlockCacheCaller::GeneralRead)
+    }
+
+    pub fn try_get_with_ext_caller(
+        &self,
+        key: BlockCacheKey,
+        init: impl FnOnce() -> Result<Bytes>,
+        fill_cache: bool,
+        caller: BlockCacheCaller,
+    ) -> Result<Bytes> {
+        match self {
+            Self::Quick(cache) => {
+                if let Some(block) = cache.get(&key) {
+                    Self::report_access(caller, "hit");
+                    return Ok(block);
+                }
+                let miss_result = if fill_cache {
+                    "miss_fill"
+                } else {
+                    "miss_no_fill"
+                };
+                Self::report_access(caller, miss_result);
+                self.report_cache_miss();
+                if fill_cache {
+                    cache.get_or_insert_with(&key, || {
+                        let block = init()?;
+                        Self::report_insert_bytes(caller, block.len());
+                        Ok(block)
+                    })
+                } else {
+                    init()
+                }
+            }
+            Self::None => init(),
         }
     }
 
@@ -1108,14 +1216,8 @@ impl BlockCache {
         key: BlockCacheKey,
         init: impl Future<Output = Result<Bytes>>,
     ) -> Result<Bytes> {
-        let init = async {
-            self.report_cache_miss();
-            init.await
-        };
-        match self {
-            Self::None => init.await,
-            Self::Quick(cache) => cache.get_or_insert_async(&key, init).await,
-        }
+        self.try_get_with_ext_async_caller(key, init, true, BlockCacheCaller::GeneralRead)
+            .await
     }
 
     pub async fn try_get_with_ext_async(
@@ -1124,13 +1226,43 @@ impl BlockCache {
         init: impl Future<Output = Result<Bytes>>,
         fill_cache: bool,
     ) -> Result<Bytes> {
-        if fill_cache {
-            self.try_get_with_async(key, init).await
-        } else if let Some(block) = self.get(&key) {
-            Ok(block)
-        } else {
-            self.report_cache_miss();
-            init.await
+        self.try_get_with_ext_async_caller(key, init, fill_cache, BlockCacheCaller::GeneralRead)
+            .await
+    }
+
+    pub async fn try_get_with_ext_async_caller(
+        &self,
+        key: BlockCacheKey,
+        init: impl Future<Output = Result<Bytes>>,
+        fill_cache: bool,
+        caller: BlockCacheCaller,
+    ) -> Result<Bytes> {
+        match self {
+            Self::Quick(cache) => {
+                if let Some(block) = cache.get(&key) {
+                    Self::report_access(caller, "hit");
+                    return Ok(block);
+                }
+                let miss_result = if fill_cache {
+                    "miss_fill"
+                } else {
+                    "miss_no_fill"
+                };
+                Self::report_access(caller, miss_result);
+                self.report_cache_miss();
+                if fill_cache {
+                    cache
+                        .get_or_insert_async(&key, async {
+                            let block = init.await?;
+                            Self::report_insert_bytes(caller, block.len());
+                            Ok(block)
+                        })
+                        .await
+                } else {
+                    init.await
+                }
+            }
+            Self::None => init.await,
         }
     }
 
@@ -1945,5 +2077,77 @@ mod tests {
             BlockCache::new(cfg.block_cache_type, 1024, 16),
             BlockCache::Quick(_)
         ));
+    }
+
+    #[test]
+    fn test_block_cache_fill_policy_and_metrics() {
+        let cache = new_test_cache();
+        let key = BlockCacheKey::new(7, 11);
+        let value = Bytes::from_static(b"block-cache-test-value");
+        let caller = BlockCacheCaller::MvccLookupExtra;
+
+        let hit_before = ENGINE_SST_BLOCK_CACHE_ACCESS
+            .with_label_values(&[caller.as_str(), "hit"])
+            .get();
+        let miss_fill_before = ENGINE_SST_BLOCK_CACHE_ACCESS
+            .with_label_values(&[caller.as_str(), "miss_fill"])
+            .get();
+        let miss_no_fill_before = ENGINE_SST_BLOCK_CACHE_ACCESS
+            .with_label_values(&[caller.as_str(), "miss_no_fill"])
+            .get();
+        let insert_bytes_before = ENGINE_SST_BLOCK_CACHE_INSERT_BYTES
+            .with_label_values(&[caller.as_str()])
+            .get();
+
+        let fetched = cache
+            .try_get_with_ext_caller(key, || Ok(value.clone()), false, caller)
+            .unwrap();
+        assert_eq!(fetched, value);
+        assert!(cache.get(&key).is_none());
+
+        let fetched = cache
+            .try_get_with_ext_caller(key, || Ok(value.clone()), true, caller)
+            .unwrap();
+        assert_eq!(fetched, value);
+        assert_eq!(cache.get(&key).as_ref(), Some(&value));
+
+        let fetched = cache
+            .try_get_with_ext_caller(
+                key,
+                || unreachable!("expected block cache hit"),
+                true,
+                caller,
+            )
+            .unwrap();
+        assert_eq!(fetched, value);
+
+        assert_eq!(
+            ENGINE_SST_BLOCK_CACHE_ACCESS
+                .with_label_values(&[caller.as_str(), "miss_no_fill"])
+                .get()
+                - miss_no_fill_before,
+            1
+        );
+        assert_eq!(
+            ENGINE_SST_BLOCK_CACHE_ACCESS
+                .with_label_values(&[caller.as_str(), "miss_fill"])
+                .get()
+                - miss_fill_before,
+            1
+        );
+        assert_eq!(
+            ENGINE_SST_BLOCK_CACHE_ACCESS
+                .with_label_values(&[caller.as_str(), "hit"])
+                .get()
+                - hit_before,
+            1
+        );
+        assert_eq!(
+            ENGINE_SST_BLOCK_CACHE_INSERT_BYTES
+                .with_label_values(&[caller.as_str()])
+                .get()
+                - insert_bytes_before,
+            value.len() as u64
+        );
     }
 }

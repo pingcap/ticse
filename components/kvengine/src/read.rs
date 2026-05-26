@@ -613,6 +613,25 @@ impl SnapAccessCore {
     /// is none.
     #[maybe_async::both]
     pub async fn get(&self, cf: usize, key: &[u8], version: u64) -> Item<'_> {
+        self.get_with_cache_policy(
+            cf,
+            key,
+            version,
+            true,
+            crate::table::sstable::BlockCacheCaller::GeneralRead,
+        )
+        .await
+    }
+
+    #[maybe_async::both]
+    pub async fn get_with_cache_policy(
+        &self,
+        cf: usize,
+        key: &[u8],
+        version: u64,
+        fill_cache: bool,
+        caller: crate::table::sstable::BlockCacheCaller,
+    ) -> Item<'_> {
         let mut version = version;
         if version == 0 {
             version = u64::MAX;
@@ -622,13 +641,15 @@ impl SnapAccessCore {
         let mut item = Item::new();
         item.owned_val = Some(vec![]);
         item.val = self
-            .get_value(
+            .get_value_with_cache_policy(
                 cf,
                 inner_key,
                 version,
                 &mut item.path,
                 item.owned_val.as_mut().unwrap(),
                 &self.data.lock_txn_files,
+                fill_cache,
+                caller,
             )
             .await;
         if item.val.is_blob_ref() {
@@ -663,6 +684,31 @@ impl SnapAccessCore {
         out_val_owner: &mut Vec<u8>,
         with_lock_txn_files: &[TxnFile],
     ) -> table::Value {
+        self.get_value_with_cache_policy(
+            cf,
+            inner_key,
+            version,
+            path,
+            out_val_owner,
+            with_lock_txn_files,
+            true,
+            crate::table::sstable::BlockCacheCaller::GeneralRead,
+        )
+        .await
+    }
+
+    #[maybe_async::both]
+    async fn get_value_with_cache_policy(
+        &self,
+        cf: usize,
+        inner_key: InnerKey<'_>,
+        version: u64,
+        path: &mut AccessPath,
+        out_val_owner: &mut Vec<u8>,
+        with_lock_txn_files: &[TxnFile],
+        fill_cache: bool,
+        caller: crate::table::sstable::BlockCacheCaller,
+    ) -> table::Value {
         self.check_sync(cf).await;
         if cf == LOCK_CF {
             for txn_file in with_lock_txn_files {
@@ -695,7 +741,15 @@ impl SnapAccessCore {
                 if inner_key < tbl.smallest() || tbl.biggest() < inner_key {
                     continue;
                 }
-                let v = tbl.get(inner_key, version, key_hash, out_val_owner, 0);
+                let v = tbl.get_with_cache_policy(
+                    inner_key,
+                    version,
+                    key_hash,
+                    out_val_owner,
+                    0,
+                    fill_cache,
+                    caller,
+                );
                 path.l0 = path.l0.saturating_add(1);
                 if v.is_valid() {
                     return v;
@@ -706,9 +760,24 @@ impl SnapAccessCore {
         for lh in &scf.levels {
             #[allow(clippy::if_same_then_else)]
             let v = if cf == WRITE_CF {
-                lh.get(inner_key, version, key_hash, out_val_owner).await
+                lh.get_with_cache_policy(
+                    inner_key,
+                    version,
+                    key_hash,
+                    out_val_owner,
+                    fill_cache,
+                    caller,
+                )
+                .await
             } else {
-                lh.get(inner_key, version, key_hash, out_val_owner)
+                lh.get_with_cache_policy(
+                    inner_key,
+                    version,
+                    key_hash,
+                    out_val_owner,
+                    fill_cache,
+                    caller,
+                )
             };
             path.ln += 1;
             if v.is_valid() {

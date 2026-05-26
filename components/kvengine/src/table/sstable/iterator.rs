@@ -10,7 +10,7 @@ use log_wrappers::Value as LogValue;
 use super::SsTable;
 use crate::table::{
     InnerKey, Iterator, LocalAddr, search,
-    sstable::{BLOCK_FORMAT_V1, Index},
+    sstable::{BLOCK_FORMAT_V1, BlockCacheCaller, Index},
     table::{self, VALUE_VERSION_LEN, Value, is_old_version},
 };
 
@@ -211,6 +211,7 @@ pub struct TableIterator {
     old_bi: BlockIterator,
     reversed: bool,
     fill_cache: bool,
+    cache_caller: BlockCacheCaller,
     err: Option<table::Error>,
     key_buf: BytesMut,
     iter_state: IterState,
@@ -237,6 +238,15 @@ impl fmt::Debug for TableIterator {
 
 impl TableIterator {
     pub fn new(t: SsTable, reversed: bool, fill_cache: bool) -> Self {
+        Self::new_with_caller(t, reversed, fill_cache, BlockCacheCaller::GeneralRead)
+    }
+
+    pub fn new_with_caller(
+        t: SsTable,
+        reversed: bool,
+        fill_cache: bool,
+        cache_caller: BlockCacheCaller,
+    ) -> Self {
         let idx = t.load_index();
         Self {
             t,
@@ -248,6 +258,7 @@ impl TableIterator {
             old_bi: BlockIterator::default(),
             reversed,
             fill_cache,
+            cache_caller,
             err: None,
             key_buf: BytesMut::new(),
             iter_state: IterState::NewVersion,
@@ -277,6 +288,7 @@ impl TableIterator {
                 &mut self.block_buf,
                 &mut self.decryption_buf,
                 self.fill_cache,
+                self.cache_caller,
             )
             .await
         {
@@ -314,6 +326,7 @@ impl TableIterator {
                 &mut self.block_buf,
                 &mut self.decryption_buf,
                 self.fill_cache,
+                self.cache_caller,
             )
             .await
         {

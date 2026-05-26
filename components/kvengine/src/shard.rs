@@ -3466,9 +3466,30 @@ impl LevelHandler {
         key_hash: u64,
         out_val_owner: &mut Vec<u8>,
     ) -> table::Value {
+        self.get_with_cache_policy(
+            key,
+            version,
+            key_hash,
+            out_val_owner,
+            true,
+            crate::table::sstable::BlockCacheCaller::GeneralRead,
+        )
+        .await
+    }
+
+    #[maybe_async::both]
+    pub async fn get_with_cache_policy(
+        &self,
+        key: InnerKey<'_>,
+        version: u64,
+        key_hash: u64,
+        out_val_owner: &mut Vec<u8>,
+        fill_cache: bool,
+        caller: crate::table::sstable::BlockCacheCaller,
+    ) -> table::Value {
         match self.get_table(key) {
             Some(t) => {
-                self.get_in_table(key, version, key_hash, t, out_val_owner)
+                self.get_in_table(key, version, key_hash, t, out_val_owner, fill_cache, caller)
                     .await
             }
             None => table::Value::new(),
@@ -3483,9 +3504,19 @@ impl LevelHandler {
         key_hash: u64,
         tbl: &SsTable,
         out_val_owner: &mut Vec<u8>,
+        fill_cache: bool,
+        caller: crate::table::sstable::BlockCacheCaller,
     ) -> table::Value {
-        tbl.get(key, version, key_hash, out_val_owner, self.level)
-            .await
+        tbl.get_with_cache_policy(
+            key,
+            version,
+            key_hash,
+            out_val_owner,
+            self.level,
+            fill_cache,
+            caller,
+        )
+        .await
     }
 
     // Note: the `key` may be on the left outside the returned sstable.

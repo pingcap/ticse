@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
-use kvengine::{EXTRA_CF, LOCK_CF, UserMeta, WRITE_CF};
+use kvengine::{EXTRA_CF, LOCK_CF, UserMeta, WRITE_CF, table::sstable::BlockCacheCaller};
 use raftstore::store::TxnExt;
 use tikv_util::Either;
 use txn_types::{Key, Lock, LockOrSharedLocks, OldValue, TimeStamp, Value, Write, WriteType};
@@ -171,7 +171,13 @@ impl CloudReader {
     fn lookup_extra_user_meta(&self, raw_key: &[u8], start_ts: TimeStamp) -> Option<UserMeta> {
         let start_ts_u64 = start_ts.into_inner();
         let extra_key = kvengine::encode_extra_txn_status_key(raw_key, start_ts_u64);
-        let item = self.snapshot.get(EXTRA_CF, &extra_key, 0);
+        let item = self.snapshot.get_with_cache_policy(
+            EXTRA_CF,
+            &extra_key,
+            0,
+            false,
+            BlockCacheCaller::MvccLookupExtra,
+        );
         if item.exists() {
             return Some(UserMeta::from_slice(item.user_meta()));
         }
@@ -184,7 +190,13 @@ impl CloudReader {
             if candidate.as_ref() == extra_key.as_ref() {
                 continue;
             }
-            let item = self.snapshot.get(EXTRA_CF, candidate.as_ref(), 0);
+            let item = self.snapshot.get_with_cache_policy(
+                EXTRA_CF,
+                candidate.as_ref(),
+                0,
+                false,
+                BlockCacheCaller::MvccLookupExtra,
+            );
             if item.exists() {
                 return Some(UserMeta::from_slice(item.user_meta()));
             }
@@ -288,7 +300,13 @@ impl CloudReader {
     }
 
     pub fn load_lock_with_raw_key(&mut self, raw_key: &[u8]) -> Result<Option<LockOrSharedLocks>> {
-        let item = self.snapshot.get(LOCK_CF, raw_key, 0);
+        let item = self.snapshot.get_with_cache_policy(
+            LOCK_CF,
+            raw_key,
+            0,
+            false,
+            BlockCacheCaller::MvccLoadLock,
+        );
         self.statistics.lock.get += 1;
         self.statistics.lock.flow_stats.read_keys += 1;
         self.statistics.lock.flow_stats.read_bytes += item.value_len();
@@ -380,7 +398,16 @@ impl CloudReader {
         raw_key: &[u8],
         ts: TimeStamp,
     ) -> Result<Option<(TimeStamp, Write)>> {
-        let item = self.snapshot.get(WRITE_CF, raw_key, ts.into_inner()).await;
+        let item = self
+            .snapshot
+            .get_with_cache_policy(
+                WRITE_CF,
+                raw_key,
+                ts.into_inner(),
+                false,
+                BlockCacheCaller::MvccSeekWrite,
+            )
+            .await;
         self.statistics.write.seek += 1;
         self.statistics.write.flow_stats.read_keys += 1;
         self.statistics.write.flow_stats.read_bytes += raw_key.len() + item.value_len();
