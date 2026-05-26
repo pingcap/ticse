@@ -539,11 +539,16 @@ impl Shard {
         ia_ctx: &IaCtx,
     ) -> Result<Arc<dyn table::file::File>> {
         match ia_ctx {
-            IaCtx::Disabled => fs
-                .read_file(id, opts.with_type(fm.file_type))
-                .await
-                .map(|data| Arc::new(InMemFile::new(id, data)) as _)
-                .map_err(|err| err.into()),
+            IaCtx::Disabled => {
+                let opts = opts.with_type(fm.file_type);
+                let result = match fm.size_hint_for_download() {
+                    Some(size) => fs.read_file_with_size_hint(id, size, opts).await,
+                    None => fs.read_file(id, opts).await,
+                };
+                result
+                    .map(|data| Arc::new(InMemFile::new(id, data)) as _)
+                    .map_err(|err| err.into())
+            }
             IaCtx::Enabled(ia_mgr, data_dir) => {
                 if fm.can_use_ia() {
                     let data = IaFile::prepare_table_meta(
