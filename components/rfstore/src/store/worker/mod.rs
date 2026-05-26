@@ -15,7 +15,8 @@ pub use self::{
     disk_checker::{Runner as DiskCheckRunner, Task as DiskCheckTask},
     gc::{GcRunner, GcTask},
     pd::{
-        FlowStatsReporter, HeartbeatTask, PdRunner, PdTask, prepare_and_persist_encryption_metas,
+        FlowStatsReporter, HeartbeatTask, PdRunner, PdTask, build_encryption_meta,
+        prepare_and_persist_encryption_metas,
     },
     read::{AsyncReadNotifier, FetchedLogs, ReadRunner, ReadTask},
     schema::{SchemaRunner, SchemaTask},
