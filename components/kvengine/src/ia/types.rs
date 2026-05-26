@@ -1,12 +1,19 @@
-// Copyright 2024 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2024 PingCAP, Inc.
 
-use std::{fmt, hash::Hash, ops, sync::Arc};
+use std::{
+    fmt,
+    hash::Hash,
+    ops,
+    sync::{
+        Arc,
+        atomic::{AtomicI64, Ordering},
+    },
+};
 
 use bytes::Bytes;
 use dashmap::{DashMap, mapref::entry::Entry};
-use papaya::Operation;
 use tikv_util::time::Instant;
-use tokio::sync::{Mutex, OwnedMutexGuard};
+use tokio::sync::{Mutex, OwnedMutexGuard, OwnedSemaphorePermit};
 
 #[cfg(feature = "debug-trace-ia-segments")]
 use crate::ia::debug::*;
@@ -92,7 +99,7 @@ pub enum FileSegmentPosition {
 
 #[derive(Clone)]
 pub enum FileSegmentData {
-    InMem(Bytes),
+    InMem(Arc<InMemSegmentData>),
     InStore,
 }
 
@@ -106,28 +113,75 @@ impl fmt::Debug for FileSegmentData {
 }
 
 impl FileSegmentData {
+    pub(crate) fn in_memory(data: Bytes, memory_permit: OwnedSemaphorePermit) -> Self {
+        Self::InMem(Arc::new(InMemSegmentData::new(data, memory_permit)))
+    }
+
     pub fn memory_size(&self) -> i64 {
         match self {
-            Self::InMem(data) => data.len() as i64,
+            Self::InMem(data) => data.memory_size(),
             Self::InStore => 0,
         }
     }
 }
 
-lazy_static::lazy_static! {
-    pub static ref FILE_SEGMENT_DATA_IN_MEMORY: FileSegmentData = FileSegmentData::InMem(Bytes::new());
+/// In-memory segment bytes plus the semaphore permit that accounts for them.
+pub struct InMemSegmentData {
+    data: Bytes,
+    _memory_permit: OwnedSemaphorePermit,
 }
 
-#[derive(Default)]
+impl InMemSegmentData {
+    fn new(data: Bytes, memory_permit: OwnedSemaphorePermit) -> Self {
+        Self {
+            data,
+            _memory_permit: memory_permit,
+        }
+    }
+
+    /// Returns the cached segment bytes.
+    pub fn bytes(&self) -> &Bytes {
+        &self.data
+    }
+
+    fn memory_size(&self) -> i64 {
+        self.data.len() as i64
+    }
+}
+
 pub(crate) struct LocalSegmentMap {
-    core: papaya::HashMap<FileSegmentIdent, FileSegmentData>,
+    core: DashMap<FileSegmentIdent, FileSegmentData>,
+    memory_size: AtomicI64,
+}
+
+impl Default for LocalSegmentMap {
+    fn default() -> Self {
+        Self {
+            core: Default::default(),
+            memory_size: AtomicI64::new(0),
+        }
+    }
 }
 
 impl LocalSegmentMap {
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn memory_size(&self) -> i64 {
+        self.memory_size.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    fn update_memory_size(&self, delta: i64) {
+        if delta == 0 {
+            return;
+        }
+        self.memory_size.fetch_add(delta, Ordering::Relaxed);
+        ENGINE_IA_MANAGER_SEGMENTS_MEMORY_SIZE.add(delta);
+    }
+
     #[inline]
     pub(crate) fn get_segment(&self, ident: FileSegmentIdent) -> Option<FileSegmentData> {
-        let core = self.core.pin();
-        core.get(&ident).cloned()
+        self.core.get(&ident).map(|segment| segment.clone())
     }
 
     #[inline]
@@ -140,64 +194,53 @@ impl LocalSegmentMap {
         trace_insert_segment_data(ident, Some(&segment_data));
 
         let mut memory_delta = segment_data.memory_size();
-        let core = self.core.pin();
-        let prev = core.insert(ident, segment_data).cloned();
+        let prev = self.core.insert(ident, segment_data);
+        let prev_memory_size = prev.as_ref().map_or(0, |x| x.memory_size());
+        memory_delta -= prev_memory_size;
+        self.update_memory_size(memory_delta);
 
-        memory_delta -= prev.as_ref().map_or(0, |x| x.memory_size());
-        ENGINE_IA_MANAGER_SEGMENTS_MEMORY_SIZE.add(memory_delta);
         #[cfg(feature = "debug-trace-ia-segments")]
         trace_remove_segment_data(ident, prev.as_ref());
 
         prev
     }
 
-    pub(crate) fn compare_and_set<F>(
+    pub(crate) fn set_segment_data_from_mem_to_store(
         &self,
         ident: FileSegmentIdent,
-        expected: &FileSegmentData,
-        segment_data: Option<FileSegmentData>,
-        is_match: F,
-    ) -> std::result::Result<(), Option<FileSegmentData>>
-    where
-        F: Fn(&FileSegmentData, &FileSegmentData) -> bool,
-    {
-        let core = self.core.pin();
-        let compute = core.compute(ident, |entry| {
-            if let Some((_, prev)) = entry {
-                if is_match(prev, expected) {
-                    #[cfg(feature = "debug-trace-ia-segments")]
-                    {
-                        trace_remove_segment_data(ident, Some(prev));
-                        trace_insert_segment_data(ident, segment_data.as_ref());
-                    }
-
-                    let mut memory_delta = -prev.memory_size();
-                    let op = if let Some(segment_data) = &segment_data {
-                        memory_delta += segment_data.memory_size();
-                        Operation::Insert(segment_data.clone())
-                    } else {
-                        Operation::Remove
-                    };
-                    ENGINE_IA_MANAGER_SEGMENTS_MEMORY_SIZE.add(memory_delta);
-                    op
-                } else {
-                    Operation::Abort(Some(prev.clone()))
+    ) -> std::result::Result<(), Option<FileSegmentData>> {
+        // Keep the InMem -> InStore transition atomic under DashMap's entry
+        // guard, and do not expose the guard to callers that may perform IO.
+        match self.core.entry(ident) {
+            Entry::Occupied(mut entry) => {
+                if !matches!(entry.get(), FileSegmentData::InMem(_)) {
+                    return Err(Some(entry.get().clone()));
                 }
-            } else {
-                Operation::Abort(None)
+
+                #[cfg(feature = "debug-trace-ia-segments")]
+                {
+                    trace_remove_segment_data(ident, Some(entry.get()));
+                    trace_insert_segment_data(ident, Some(&FileSegmentData::InStore));
+                }
+
+                let old_memory_size = entry.insert(FileSegmentData::InStore).memory_size();
+                // Keep the metric update under the same entry guard so the
+                // exported memory usage stays aligned with the map state.
+                self.update_memory_size(-old_memory_size);
+                Ok(())
             }
-        });
-        if let papaya::Compute::Aborted(v) = compute {
-            return Err(v);
-        };
-        Ok(())
+            Entry::Vacant(_) => Err(None),
+        }
     }
 
     #[inline]
     pub(crate) fn remove(&self, ident: FileSegmentIdent) -> Option<FileSegmentData> {
-        let core = self.core.pin();
-        let prev = core.remove(&ident).cloned()?;
-        ENGINE_IA_MANAGER_SEGMENTS_MEMORY_SIZE.sub(prev.memory_size());
+        let prev = self
+            .core
+            .remove(&ident)
+            .map(|(_, segment_data)| segment_data)?;
+        let prev_memory_size = prev.memory_size();
+        self.update_memory_size(-prev_memory_size);
 
         #[cfg(feature = "debug-trace-ia-segments")]
         trace_remove_segment_data(ident, Some(&prev));
@@ -206,14 +249,15 @@ impl LocalSegmentMap {
     }
 
     pub(crate) fn contains(&self, ident: FileSegmentIdent) -> bool {
-        let core = self.core.pin();
-        core.contains_key(&ident)
+        self.core.contains_key(&ident)
     }
 
     #[cfg(any(test, feature = "testexport"))]
     pub(crate) fn get_all(&self) -> Vec<(FileSegmentIdent, FileSegmentData)> {
-        let core = self.core.pin();
-        core.iter().map(|(k, v)| (*k, v.clone())).collect()
+        self.core
+            .iter()
+            .map(|segment| (*segment.key(), segment.value().clone()))
+            .collect()
     }
 }
 
@@ -347,5 +391,52 @@ mod tests {
             .fingerprint(),
             fingerprint
         );
+    }
+
+    #[test]
+    fn test_local_segment_map_releases_memory_permit() {
+        let segments = LocalSegmentMap::default();
+        let ident = FileSegmentIdent::new(1, 0, 10);
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(10));
+        let permit = semaphore
+            .clone()
+            .try_acquire_many_owned(10)
+            .expect("permit should be available");
+
+        segments.set_segment_data(
+            ident,
+            FileSegmentData::in_memory(Bytes::from(vec![0; 10]), permit),
+        );
+        assert_eq!(segments.memory_size(), 10);
+        semaphore.clone().try_acquire_owned().unwrap_err();
+
+        assert!(matches!(
+            segments.remove(ident),
+            Some(FileSegmentData::InMem(_))
+        ));
+        assert_eq!(segments.memory_size(), 0);
+        let _permit = semaphore.try_acquire_many_owned(10).unwrap();
+    }
+
+    #[test]
+    fn test_local_segment_map_releases_memory_permit_on_store_transition() {
+        let segments = LocalSegmentMap::default();
+        let ident = FileSegmentIdent::new(1, 0, 10);
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(10));
+        let permit = semaphore
+            .clone()
+            .try_acquire_many_owned(10)
+            .expect("permit should be available");
+
+        segments.set_segment_data(
+            ident,
+            FileSegmentData::in_memory(Bytes::from(vec![0; 10]), permit),
+        );
+        assert_eq!(segments.memory_size(), 10);
+        semaphore.clone().try_acquire_owned().unwrap_err();
+
+        segments.set_segment_data_from_mem_to_store(ident).unwrap();
+        assert_eq!(segments.memory_size(), 0);
+        let _permit = semaphore.try_acquire_many_owned(10).unwrap();
     }
 }

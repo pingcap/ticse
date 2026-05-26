@@ -1,4 +1,4 @@
-// Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2025 PingCAP, Inc.
 
 use std::{sync::Arc, thread};
 
@@ -147,6 +147,7 @@ mod tests {
         let mut config = Config::default();
         config.enabled = true;
         config.dry_run = false;
+        config.read_enabled = true;
         config.window_size = ReadableDuration(Duration::from_millis(100));
         config.stats_interval = ReadableDuration(Duration::from_millis(10));
         config.limiter_timeout = ReadableDuration(Duration::from_millis(50));

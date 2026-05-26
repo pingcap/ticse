@@ -1,4 +1,4 @@
-// Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2025 PingCAP, Inc.
 
 use std::{
     collections::{HashMap as StdHashMap, hash_map::Entry},
@@ -15,7 +15,7 @@ use std::{
 use api_version::ApiV2;
 use bytes::Bytes;
 use cdc::{CdcEvent, Conn, ConnId, metrics::*};
-use collections::{HashMap, HashMapEntry, HashMapExt, HashSet};
+use collections::{HashMap, HashMapExt, HashSet};
 use grpcio::{ChannelBuilder, EnvBuilder, ServerBuilder};
 use grpcio_health::{HealthService, ServingStatus, create_health};
 use hyper::StatusCode;
@@ -60,7 +60,7 @@ use tikv_util::{
     trace, warn, worker,
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
-use txn_types::{LockType, TimeStamp};
+use txn_types::{LockType, TimeStamp, parse_lock};
 
 use crate::{
     CdcMsg, Deregister, Error, KeyspaceService, KeyspaceStates, ReplicationScheduler,
@@ -73,7 +73,7 @@ use crate::{
     kube::{KeyspaceKubeService, KubeApi},
     metrics::*,
     provisioned::KeyspaceProvisionedService,
-    safepoint::{KeyspaceChangefeeds, ServiceSafepointManager},
+    safepoint::{KeyspaceContext, ServiceSafepointManager},
     scheduler::get_cdc_status,
     ticdc_util::TiCdcError,
     util::{
@@ -89,6 +89,8 @@ use crate::{
 
 mod lazy_load;
 pub use lazy_load::LazyLoadConfig;
+#[path = "unsafe_recover.rs"]
+mod unsafe_recover;
 
 const MAX_INITIALIZE_SCAN_BATCH_BYTES: usize = 1024 * 1024;
 
@@ -267,14 +269,13 @@ impl ReplicationWorker {
         let interval = config.report_region_interval.0;
         let incr_scan_concurrency_limit =
             Arc::new(Semaphore::new(config.incr_scan_concurrency_limit));
-        let mut keyspaces_feeds = HashMap::with_capacity(keyspaces.len());
+        let mut ks_ctxs = HashMap::with_capacity(keyspaces.len());
         let merged_store_id = ctx.config.merged_store_id;
         for (&keyspace_id, ks) in keyspaces.iter_mut() {
             let region_info_accessor = merged_engine.get_region_info_accessor();
             let rep_pd_cli = ks.get_pd_client();
-            let ks_feeds =
-                KeyspaceChangefeeds::new(keyspace_id, ks.get_states(), rep_pd_cli.clone());
-            keyspaces_feeds.insert(keyspace_id, ks_feeds);
+            let ks_ctx = KeyspaceContext::new(keyspace_id, ks.get_states(), rep_pd_cli.clone());
+            ks_ctxs.insert(keyspace_id, ks_ctx);
             ks.report_loop = Some(runtime.spawn(async move {
                 Self::report_regions_loop(
                     keyspace_id,
@@ -291,7 +292,7 @@ impl ReplicationWorker {
             ctx.pd.clone(),
             &config,
             runtime.handle().clone(),
-            keyspaces_feeds,
+            ks_ctxs,
         ));
         let mut apply_ctx = ApplyContext::new(
             merged_engine.get_kv(),
@@ -472,6 +473,7 @@ impl ReplicationWorker {
             self.tx.clone(),
             self.cdc_addrs.clone(),
             self.http_client.clone(),
+            self.config.safepoint.sync_ticdc_timeout.0,
             self.force_stop.clone(),
         )
     }
@@ -480,6 +482,12 @@ impl ReplicationWorker {
     #[cfg(feature = "testexport")]
     pub fn test_kv_engine(&self) -> Engine {
         self.merged_engine.kv.clone()
+    }
+
+    /// Returns downstream raft engine for test-only dependency injection.
+    #[cfg(feature = "testexport")]
+    pub fn test_raft_engine(&self) -> rfengine::RfEngine {
+        self.merged_engine.get_raft()
     }
 
     pub fn run(&mut self) {
@@ -592,12 +600,8 @@ impl ReplicationWorker {
                 );
                 self.handle_result(res, "load_region_shard");
             }
-            CdcMsg::RemoveKeyspace {
-                keyspace_id,
-                force,
-                cb,
-            } => {
-                self.handle_remove_keyspace_service(keyspace_id, force, cb);
+            CdcMsg::RemoveKeyspace { keyspace_id, cb } => {
+                self.handle_remove_keyspace_service(keyspace_id, cb);
             }
             CdcMsg::NewTask {
                 keyspace_id,
@@ -607,6 +611,11 @@ impl ReplicationWorker {
                 cb,
             } => {
                 self.handle_new_task(keyspace_id, changefeed_id, start_ts, body, cb);
+            }
+            CdcMsg::SyncSafepointKeyspace { keyspace_id } => {
+                if let Some(sp_mgr) = self.safepoint_mgr.as_ref() {
+                    sp_mgr.sync_keyspace(keyspace_id);
+                }
             }
             CdcMsg::OpenConn(conn) => self.handle_open_conn(conn),
             CdcMsg::Register { request, conn_id } => {
@@ -707,6 +716,14 @@ impl ReplicationWorker {
                 let res = self.handle_remove_task(keyspace_id, changefeed_id);
                 cb(res);
             }
+            CdcMsg::UnsafeRecoverClear {
+                target,
+                dry_run,
+                cb,
+            } => {
+                let res = self.handle_unsafe_recover_clear(target, dry_run);
+                cb(res);
+            }
             CdcMsg::Stop => {
                 self.stop = true;
                 self.shutdown();
@@ -764,35 +781,13 @@ impl ReplicationWorker {
         for region_id in keyspace_region_ids {
             Self::report_region_to_rep_pd_by_id(&raft, &pd_client, region_id);
         }
-        let states = ks.get_states_mut();
-        let req_body = match states.feeds.entry(changefeed_id.clone()) {
-            Entry::Vacant(e) => {
-                // TODO: verify the request parameter.
-                e.insert(body_string);
-                self.safepoint_mgr
-                    .as_ref()
-                    .unwrap()
-                    .add_changefeed(keyspace_id, changefeed_id);
-                self.merged_engine
-                    .set_keyspace_states(keyspace_id, states.marshal())
-                    .unwrap();
-                body
-            }
-            Entry::Occupied(e) => {
-                // Consider as a retry request.
-                // Use the saved body, to ensure that the request between replication worker &
-                // TiCDC are the same.
-                // TODO: verify the request parameter not changed.
-                Bytes::copy_from_slice(e.get().as_bytes())
-            }
-        };
 
         // Still dispatch to TiCDC, as the previous request will failed.
         // TODO: Remove the changefeed in replication worker on error ?
         let sec_mgr = self.ctx.pd.get_security_mgr();
         let client = sec_mgr.http_client(hyper::Client::builder()).unwrap();
-        let cdc_addr = states.cdc_addr.clone();
-        self.cdc_addrs.insert(keyspace_id, cdc_addr.clone());
+        let cdc_addr = ks.get_states().cdc_addr.clone();
+        let tx = self.tx.clone();
         tokio::spawn(async move {
             fn is_err_retryable(err: &TiCdcError) -> bool {
                 matches!(err, TiCdcError::ServerIsNotReady(_))
@@ -800,8 +795,8 @@ impl ReplicationWorker {
             let new_cdc_task_uri = sec_mgr
                 .build_uri(format!("{}/api/v2/changefeeds", &cdc_addr))
                 .unwrap();
-            let res =
-                post_to_ticdc(&tag, &client, &new_cdc_task_uri, req_body, is_err_retryable).await;
+            let res = post_to_ticdc(&tag, &client, &new_cdc_task_uri, body, is_err_retryable).await;
+            let _ = tx.send(CdcMsg::SyncSafepointKeyspace { keyspace_id });
             cb(res);
         });
     }
@@ -2232,12 +2227,13 @@ impl ReplicationWorker {
                 ks.get_pd_client(),
             );
         }
+        self.cdc_addrs
+            .insert(keyspace_id, ks.get_states().cdc_addr.clone());
         self.keyspaces.insert(keyspace_id, ks);
         if let lazy_load::ShardLoadState::Lazy(state) = &self.shard_load_state {
             state.enabled_keyspaces.insert(keyspace_id);
         }
-        self.merged_engine
-            .set_keyspace_states(keyspace_id, states)?;
+        self.merged_engine.set_keyspace_states(keyspace_id, states);
         Ok(())
     }
 
@@ -2267,41 +2263,19 @@ impl ReplicationWorker {
         Ok(meta)
     }
 
-    // Use force with caution: it should only be used after confirming TiCDC has
-    // no changefeeds for this keyspace. This is a workaround for states becoming
-    // inconsistent between replication worker and TiCDC.
     fn handle_remove_keyspace_service(
         &mut self,
         keyspace_id: u32,
-        force: bool,
         cb: Box<dyn FnOnce(Result<()>) + Send>,
     ) {
         info!("remove_keyspace"; "keyspace" => keyspace_id);
-        let ks = match self.keyspaces.entry(keyspace_id) {
-            HashMapEntry::Vacant(_) => {
-                // Accept duplicated remove_keyspace request.
-                info!("remove_keyspace: keyspace not found"; "keyspace" => keyspace_id);
-                cb(Ok(()));
-                return;
-            }
-            HashMapEntry::Occupied(e) => {
-                let svc = &e.get().service;
-                if !svc.get_states().feeds.is_empty() {
-                    let feed_keys: Vec<String> = svc.get_states().feeds.keys().cloned().collect();
-                    warn!(
-                        "remove_keyspace: changefeeds not empty";
-                        "keyspace" => keyspace_id,
-                        "feeds" => ?feed_keys
-                    );
+        if !self.keyspaces.contains_key(&keyspace_id) {
+            info!("remove_keyspace: keyspace not found"; "keyspace" => keyspace_id);
+            cb(Ok(()));
+            return;
+        }
 
-                    if !force {
-                        cb(Err(Error::OtherError("changefeeds not empty".into())));
-                        return;
-                    }
-                }
-                e.remove()
-            }
-        };
+        let ks = self.keyspaces.remove(&keyspace_id).unwrap();
         if let lazy_load::ShardLoadState::Lazy(state) = &self.shard_load_state {
             state.enabled_keyspaces.remove(&keyspace_id);
         }
@@ -2322,16 +2296,12 @@ impl ReplicationWorker {
 
     fn handle_remove_task(&mut self, keyspace_id: u32, changefeed_id: String) -> Result<()> {
         info!("remove_task"; "keyspace" => keyspace_id, "changefeed" => &changefeed_id);
-        let Some(ks) = self.keyspaces.get_mut(&keyspace_id) else {
+        if !self.keyspaces.contains_key(&keyspace_id) {
             return Err(Error::OtherError("keyspace service not found".into()));
         };
-        if ks.get_states_mut().feeds.remove(&changefeed_id).is_some() {
-            if let Some(sp_mgr) = self.safepoint_mgr.as_ref() {
-                sp_mgr.remove_changefeed(keyspace_id, changefeed_id);
-            }
-            self.merged_engine
-                .set_keyspace_states(keyspace_id, ks.get_states().marshal())?
-        };
+        if let Some(sp_mgr) = self.safepoint_mgr.as_ref() {
+            sp_mgr.sync_keyspace(keyspace_id);
+        }
         Ok(())
     }
 
@@ -2559,7 +2529,6 @@ impl ReplicationWorker {
 }
 
 // Misc helper functions.
-// TODO: move to individual file.
 impl ReplicationWorker {
     fn mut_blocked_request_info(
         &mut self,
@@ -2883,7 +2852,13 @@ impl ScanLocksHandler {
                 continue;
             }
             let lock_val = lock_iter.val();
-            let lock = txn_types::Lock::parse(lock_val).unwrap();
+            let lock = match parse_lock(lock_val).unwrap() {
+                tikv_util::Either::Left(lock) => lock,
+                tikv_util::Either::Right(_) => {
+                    lock_iter.next();
+                    continue;
+                }
+            };
             if !matches!(lock.lock_type, LockType::Put | LockType::Delete) {
                 lock_iter.next();
                 continue;

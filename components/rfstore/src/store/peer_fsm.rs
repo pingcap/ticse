@@ -1,4 +1,5 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2022 PingCAP, Inc.
 
 use std::{
     cmp,
@@ -30,10 +31,11 @@ use kvproto::{
     },
     raft_serverpb::{ExtraMessageType, PeerState, RaftMessage},
 };
+use parking_lot::RwLockWriteGuard;
 use protobuf::Message;
 use raft::{self, GetEntriesContext, Storage, eraftpb::MessageType};
 use raft_proto::eraftpb;
-use raftstore::store::{fsm::ChangeObserver, util};
+use raftstore::store::{LocksStatus, fsm::ChangeObserver, util};
 use tikv_util::{
     GLOBAL_SERVER_READINESS, box_err,
     codec::bytes::{decode_bytes, encode_bytes, encode_bytes_maybe_empty},
@@ -54,22 +56,23 @@ use super::{
 use crate::{
     DiscardReason, Error, MERGE_REGION_WITH_TXN_FILE_LOCKS_ERR_MSG, RaftStoreRouter, Result,
     store::{
-        ApplyMetrics, ApplyMsg, CasualMessage, Config, CustomBuilder, Engines, MsgApplyResult,
-        PEER_TICK_CHECK_LONG, PEER_TICK_MAINTENANCE, PEER_TICK_PD_HEARTBEAT, PEER_TICK_RAFT,
-        PEER_TICK_RAFT_LOG_GC, PEER_TICK_SPLIT_CHECK, PdTask, PeerMsg, PersistReady,
-        RAFT_INIT_LOG_INDEX, RaftApplyState, RaftCommand, RaftContext, ReadIndexContext,
-        SignificantMsg, SnapState, StoreMeta, StoreMsg, Ticker, TrimOverBoundParameter,
+        ApplyMetrics, ApplyMsg, CasualMessage, Config, CustomBuilder, CustomRaftLogType, Engines,
+        MsgApplyResult, PEER_TICK_CHECK_LONG, PEER_TICK_MAINTENANCE, PEER_TICK_PD_HEARTBEAT,
+        PEER_TICK_RAFT, PEER_TICK_RAFT_LOG_GC, PEER_TICK_REACTIVATE_MEMORY_LOCK,
+        PEER_TICK_SPLIT_CHECK, PdTask, PeerMsg, PersistReady, RAFT_INIT_LOG_INDEX, RaftApplyState,
+        RaftCommand, RaftContext, ReadIndexContext, SignificantMsg, SnapState, StoreMeta, StoreMsg,
+        Ticker, TrimOverBoundParameter,
         cmd_resp::{bind_term, message_error, new_error, new_with_key_error},
         ingest::convert_sst,
         load_last_peer_state,
         metrics::{
             INGEST_COMPACTION_PROPOSAL_FAILED_COUNTER, INGEST_TRIGGER_COMPACTION_COUNTER,
-            INGEST_WAIT_COMPACTION_COUNTER, STORE_INGEST_CONVERT_TASK_STATUS,
-            TXN_FILE_ACTIVE_RESOLVE_SCHEDULE_TOTAL, record_txn_file_split_denied,
+            STORE_INGEST_CONVERT_TASK_STATUS, TXN_FILE_ACTIVE_RESOLVE_SCHEDULE_TOTAL,
+            record_txn_file_split_denied,
         },
         msg::Callback,
         notify_req_region_removed,
-        peer::{Peer, StaleState},
+        peer::{Peer, StaleState, TRANSFER_LEADER_COMMAND_REPLY_CTX},
         peer_storage::RaftlogFetchResult,
         schema::{schema_file_is_matched_with_meta, shard_is_matched_with_meta},
         util as _util,
@@ -108,6 +111,9 @@ pub struct PeerFsm {
     pub(crate) stopped: bool,
     pub(crate) ticker: Ticker,
     pub(crate) startup_state: Arc<StartupPeerState>,
+    /// Counter for reactivating in-memory pessimistic locks after leader
+    /// transfer fails.
+    pub(crate) reactivate_memory_lock_ticks: usize,
 }
 
 impl PeerFsm {
@@ -140,6 +146,7 @@ impl PeerFsm {
         Ok(PeerFsm {
             peer,
             stopped: false,
+            reactivate_memory_lock_ticks: 0,
             ticker: Ticker::new(cfg),
             startup_state: Arc::new(StartupPeerState::default()),
         })
@@ -173,6 +180,7 @@ impl PeerFsm {
         Ok(PeerFsm {
             peer,
             stopped: false,
+            reactivate_memory_lock_ticks: 0,
             ticker: Ticker::new(cfg),
             startup_state: Arc::new(StartupPeerState::default()),
         })
@@ -396,6 +404,9 @@ impl<'a> PeerMsgHandler<'a> {
         }
         if self.ticker.is_on_tick(PEER_TICK_CHECK_LONG) {
             self.on_check_long_tick();
+        }
+        if self.ticker.is_on_tick(PEER_TICK_REACTIVATE_MEMORY_LOCK) {
+            self.on_reactivate_memory_lock_tick();
         }
     }
 
@@ -660,11 +671,183 @@ impl<'a> PeerMsgHandler<'a> {
                     );
                 }
                 None => {
-                    self.fsm.peer.transfer_leader(&from);
+                    // Propose in-memory pessimistic locks before transferring leader.
+                    // Returns true if locks were proposed and transfer should be delayed.
+                    if self.propose_locks_before_transfer_leader(msg) {
+                        // If some pessimistic locks are just proposed, we propose another
+                        // TransferLeader command instead of transferring leader immediately.
+                        // This command acts as a fence - when the follower applies it,
+                        // everything before it (including locks) is committed. The follower
+                        // then sends back a reply with TRANSFER_LEADER_COMMAND_REPLY_CTX.
+                        info!(
+                            "propose transfer leader command";
+                            "tag" => self.peer.tag(),
+                            "peer_id" => self.fsm.peer_id(),
+                            "to" => ?from,
+                        );
+                        // Use AdminCmdType::TransferLeader command which goes through raft
+                        // replication. When the target peer applies it, an ack is sent back.
+                        let mut cmd = RaftCmdRequest::default();
+                        cmd.mut_header().set_region_id(self.region_id());
+                        cmd.mut_header()
+                            .set_region_epoch(self.region().get_region_epoch().clone());
+                        cmd.mut_header().set_peer(self.fsm.peer.peer.clone());
+                        cmd.mut_header()
+                            .set_flags(WriteBatchFlags::TRANSFER_LEADER_PROPOSAL.bits());
+                        cmd.mut_admin_request()
+                            .set_cmd_type(AdminCmdType::TransferLeader);
+                        cmd.mut_admin_request()
+                            .mut_transfer_leader()
+                            .set_peer(from.clone());
+                        self.propose_raft_command(
+                            cmd,
+                            TraceContext::default(),
+                            Callback::None,
+                            None,
+                        );
+                    } else {
+                        self.fsm.peer.transfer_leader(&from);
+                    }
                 }
             }
         } else {
             self.fsm.peer.execute_transfer_leader(self.ctx, msg);
+        }
+    }
+
+    /// Proposes in-memory pessimistic locks before transferring leader.
+    ///
+    /// Returns true if the transfer should be delayed (locks were proposed and
+    /// we need to wait for PD retry). Returns false if we can proceed with
+    /// transfer immediately.
+    ///
+    /// This prevents lock loss during leader transfer by ensuring all in-memory
+    /// pessimistic locks are persisted before the new leader takes over.
+    fn propose_locks_before_transfer_leader(&mut self, msg: &eraftpb::Message) -> bool {
+        fail_point!("propose_locks_before_transfer_leader", |_| false);
+
+        // Clone to make borrow checker happy when registering ticks.
+        let txn_ext = self.fsm.peer.txn_ext.clone();
+        let mut pessimistic_locks = txn_ext.pessimistic_locks.write();
+
+        // Check if this is a reply to a TransferLeader command we proposed earlier.
+        // If the locks are still in TransferringLeader status, we can proceed with
+        // the transfer.
+        if msg.get_context() == TRANSFER_LEADER_COMMAND_REPLY_CTX
+            && pessimistic_locks.status == LocksStatus::TransferringLeader
+        {
+            return false;
+        }
+
+        // If not writable (e.g., already in TransferringLeader or other state),
+        // the locks have already been proposed. But we still need to return true to
+        // propose another TransferLeader command. Otherwise, some write requests that
+        // have marked some locks as deleted will fail because raft rejects more
+        // proposals.
+        // It is OK to return true here if it's in other states like MergingRegion or
+        // NotLeader. In those cases, the locks will fail to propose and nothing will
+        // happen.
+        if !pessimistic_locks.is_writable() {
+            return true;
+        }
+
+        // Set status to TransferringLeader and register the reactivation tick.
+        pessimistic_locks.status = LocksStatus::TransferringLeader;
+        self.fsm.reactivate_memory_lock_ticks = 0;
+        self.ticker.schedule(PEER_TICK_REACTIVATE_MEMORY_LOCK);
+
+        // If there are no locks to propose, we can proceed with transfer.
+        if pessimistic_locks.is_empty() {
+            return false;
+        }
+
+        // Build a custom raft log to persist the pessimistic locks.
+        // CSE uses CustomBuilder with CustomRaftLogType::PessimisticLock format
+        // instead of Put requests.
+        let mut builder = CustomBuilder::new();
+        builder.set_type(CustomRaftLogType::PessimisticLock);
+        let mut lock_count = 0;
+        {
+            let pessimistic_locks = RwLockWriteGuard::downgrade(pessimistic_locks);
+            fail_point!("invalidate_locks_before_transfer_leader");
+            for (key, (lock, deleted)) in &*pessimistic_locks {
+                if *deleted {
+                    // Skip locks marked as deleted. The corresponding writes are already
+                    // in the raft pipeline and will be proposed. See PeerPessimisticLocks
+                    // comments for the safety argument.
+                    continue;
+                }
+                // Note: append_lock expects raw key (not encoded key).
+                // Key::to_raw() decodes the key from its internal encoded form.
+                let raw_key = key.to_raw().unwrap();
+                builder.append_lock(&raw_key, &lock.to_lock().to_bytes());
+                lock_count += 1;
+            }
+        }
+
+        if lock_count == 0 {
+            // All locks were marked as deleted. Propose a TransferLeader command to
+            // ensure ordering with writes that removed them.
+            return true;
+        }
+
+        let mut cmd = RaftCmdRequest::default();
+        cmd.set_custom_request(builder.build());
+        cmd.mut_header().set_region_id(self.region_id());
+        cmd.mut_header()
+            .set_region_epoch(self.region().get_region_epoch().clone());
+        cmd.mut_header().set_peer(self.fsm.peer.peer.clone());
+        cmd.mut_header()
+            .set_flags(WriteBatchFlags::TRANSFER_LEADER_PROPOSAL.bits());
+
+        info!(
+            "propose locks before transferring leader";
+            "tag" => self.peer.tag(),
+            "peer_id" => self.fsm.peer_id(),
+            "lock_count" => lock_count,
+        );
+
+        // Propose the locks.
+        self.propose_raft_command(cmd, TraceContext::default(), Callback::None, None);
+        true
+    }
+
+    /// Handles the reactivation tick for in-memory pessimistic locks.
+    ///
+    /// This tick is scheduled when leader transfer is initiated. If the
+    /// transfer fails (transferee doesn't become leader within the
+    /// timeout), this reactivates the in-memory locks so they can be used
+    /// again.
+    fn on_reactivate_memory_lock_tick(&mut self) {
+        let mut pessimistic_locks = self.fsm.peer.txn_ext.pessimistic_locks.write();
+
+        // Only handle this if we're the leader and in TransferringLeader status.
+        if !self.fsm.peer.is_leader() || pessimistic_locks.status != LocksStatus::TransferringLeader
+        {
+            return;
+        }
+
+        self.fsm.reactivate_memory_lock_ticks += 1;
+        let transferring_leader = self.fsm.peer.raft_group.raft.lead_transferee.is_some();
+
+        // If transfer is no longer in progress and we've waited long enough,
+        // reactivate.
+        if !transferring_leader
+            && self.fsm.reactivate_memory_lock_ticks
+                >= self.ctx.cfg.reactive_memory_lock_timeout_tick
+        {
+            info!(
+                "reactivate in-memory pessimistic locks after transfer timeout";
+                "tag" => self.peer.tag(),
+                "peer_id" => self.fsm.peer_id(),
+                "ticks" => self.fsm.reactivate_memory_lock_ticks,
+            );
+            pessimistic_locks.status = LocksStatus::Normal;
+            self.fsm.reactivate_memory_lock_ticks = 0;
+        } else {
+            // Continue checking.
+            drop(pessimistic_locks);
+            self.ticker.schedule(PEER_TICK_REACTIVATE_MEMORY_LOCK);
         }
     }
 
@@ -962,6 +1145,27 @@ impl<'a> PeerMsgHandler<'a> {
         let admin_req = msg.get_admin_request();
         let region = self.fsm.peer.get_preprocessed_region();
         if admin_req.has_prepare_merge() {
+            // Reject starting a merge while an `ENCRYPTION_META_KEY` update is still
+            // in-flight. We want to prevent the case where the source becomes
+            // newer than the target when prepare-merge is applied, because that
+            // could mean the data on the source region has an encryption meta
+            // rollback when the merge is committed (commit-merge keeps the
+            // target properties for same-keyspace merges).
+            //
+            // We don't reject CommitMerge here because that wouldn't stop the target from
+            // moving forward to a newer encryption meta anyway, and it's
+            // harmless for the target to be newer.
+            if let Some(pending_idx) = self.fsm.peer.pending_encryption_meta_change {
+                let applied_idx = self.fsm.peer.get_store().applied_index();
+                if applied_idx < pending_idx {
+                    return Err(box_err!(
+                        "{} pending encryption meta change, applied_index {}, pending_index {}, skip merge",
+                        self.fsm.peer.tag(),
+                        applied_idx,
+                        pending_idx
+                    ));
+                }
+            }
             let store_meta = store_meta.unwrap();
             // Just for simplicity, do not start region merge while in joint state
             if self.fsm.peer.in_joint_state() {
@@ -1027,7 +1231,7 @@ impl<'a> PeerMsgHandler<'a> {
             // `inconsistent_encryption_key` will always be false.
             if inconsistent_encryption_key {
                 return Err(kvengine::Error::CheckMerge(format!(
-                    "shards have inconsistent encryption key, source:{:?}, target:{:?}",
+                    "shards have inconsistent encryption meta/key, source:{:?}, target:{:?}",
                     IdVer::new(id, version),
                     IdVer::new(target_id, target_version)
                 ))
@@ -1245,7 +1449,23 @@ impl<'a> PeerMsgHandler<'a> {
             return Err(e);
         }
 
-        match _util::check_region_epoch(msg, self.fsm.peer.region(), true) {
+        let epoch_check = if Peer::is_encryption_meta_change_request(msg) {
+            if !msg.get_header().has_region_epoch() {
+                Err(Error::Other(box_err!("missing epoch!")))
+            } else {
+                _util::compare_region_epoch(
+                    msg.get_header().get_region_epoch(),
+                    self.fsm.peer.region(),
+                    true,
+                    true,
+                    true,
+                )
+            }
+        } else {
+            _util::check_region_epoch(msg, self.fsm.peer.region(), true)
+        };
+
+        match epoch_check {
             Err(Error::EpochNotMatch(m, new_regions)) => {
                 // Attach the region which might be split from the current region. But it
                 // doesn't matter if the region is not split from the current
@@ -1467,7 +1687,7 @@ impl<'a> PeerMsgHandler<'a> {
             self.peer.peer_stat.approximate_size = cmp::max(estimated_size, 1);
             self.peer.peer_stat.approximate_keys = estimated_entries;
             self.peer.peer_stat.approximate_kv_size = estimated_kv_size;
-            self.peer.peer_stat.approximate_ia_kv_size = Some(estimated_ia_kv_size);
+            self.peer.peer_stat.approximate_ia_kv_size = estimated_ia_kv_size;
             self.peer.peer_stat.approximate_columnar_size = estimated_columnar_size;
             self.peer.peer_stat.approximate_columnar_kv_size = estimated_columnar_kv_size;
 
@@ -1557,7 +1777,6 @@ impl<'a> PeerMsgHandler<'a> {
     fn adjust_peer_stat_for_storage_class(&mut self, shard: &Shard) {
         if shard.get_storage_class_spec().can_be_ia() {
             let region_split_size = self.ctx.cfg.region_split_size.0;
-            let ia_kv_size_discount = self.ctx.cfg.ia_kv_size_discount;
             let peer_stat = &mut self.peer.peer_stat;
 
             // Adjust region size to prevent merge when the region is on the boundary of
@@ -1568,30 +1787,7 @@ impl<'a> PeerMsgHandler<'a> {
                 peer_stat.approximate_size =
                     cmp::max(peer_stat.approximate_size, region_split_size);
             }
-
-            // `ia_kv_size_discount == 0.0` means "do not discount IA", so we keep the
-            // IA split for downstream standard/IA reporting. Any non-zero discount
-            // keeps the legacy discounted kv size behavior and drops the IA split so
-            // downstream reporting stays on the old single-bucket accounting path.
-            if ia_kv_size_discount != 0.0 {
-                let approximate_ia_kv_size = peer_stat.approximate_ia_kv_size.unwrap_or_default();
-                peer_stat.approximate_kv_size = Self::calc_kv_size_for_storage_class(
-                    peer_stat.approximate_kv_size,
-                    approximate_ia_kv_size,
-                    ia_kv_size_discount,
-                );
-                peer_stat.approximate_ia_kv_size = None;
-            }
         }
-    }
-
-    fn calc_kv_size_for_storage_class(
-        estimated_kv_size: u64,
-        estimated_ia_kv_size: u64,
-        ia_kv_size_discount: f64,
-    ) -> u64 {
-        estimated_kv_size.saturating_sub(estimated_ia_kv_size)
-            + (estimated_ia_kv_size as f64 * ia_kv_size_discount) as u64
     }
 
     fn schedule_ask_split(
@@ -2128,7 +2324,11 @@ impl<'a> PeerMsgHandler<'a> {
         let shard_meta = self.peer.get_store().shard_meta.as_ref().unwrap();
         let ingest_files = cs.mut_ingest_files();
 
-        // Adjust the ingest level to avoid overlap with existing files.
+        // Adjust the ingest level to avoid overlap with existing files. The
+        // level here uses a pre-proposal `shard_meta` snapshot and may be
+        // stale; apply-time revalidation by
+        // `ShardMeta::check_overlap_for_load_data` in `preprocess_change_set`
+        // rejects with `IngestOverlap` if it would create same-level overlap.
         for table_create in ingest_files.mut_table_creates().iter_mut() {
             debug_assert!(table_create.get_level() == WRITE_CF_BOTTOM_LEVEL);
             let table_bound = DataBound::new(
@@ -2171,31 +2371,18 @@ impl<'a> PeerMsgHandler<'a> {
 
     /// Handle ingest that would go to L0 by triggering manual major compaction.
     ///
-    /// When ingest_level == 0, we cannot directly ingest because L0 uses a
-    /// different file format. Instead, we trigger compaction to move data to
-    /// L3, then return ServerIsBusy to allow client retry.
+    /// When `ingest_level == 0` the file cannot be ingested directly because L0
+    /// uses a different file format. We propose a `MANUAL_MAJOR_COMPACTION`
+    /// property change and return `ServerIsBusy` so the client retries after
+    /// compaction.
     ///
-    /// Design decisions:
-    /// 1. We return ServerIsBusy immediately without waiting for proposal
-    ///    result to avoid blocking the ingest path
-    /// 2. Even if proposal fails, we still return ServerIsBusy because:
-    ///    - Transient Raft errors may resolve on retry
-    ///    - Client timeout will eventually stop retries if compaction never
-    ///      succeeds
-    ///    - Metrics (INGEST_COMPACTION_PROPOSAL_FAILED_COUNTER) allow
-    ///      monitoring
-    /// 3. Race condition: Multiple concurrent requests may all propose
-    ///    compaction within the short time window between the first proposal
-    ///    and when the MANUAL_MAJOR_COMPACTION property becomes visible in
-    ///    shard_meta (typically milliseconds). This is acceptable because: (a)
-    ///    the compaction runner only runs one compaction per shard at a time
-    ///    (checked via shard.compacting flag), (b) duplicate proposals become
-    ///    no-op once compaction completes and clears the property, (c) if
-    ///    compaction is already in progress, later requests see
-    ///    already_compacting=true and return ServerIsBusy immediately. For
-    ///    sequential triggers after compaction completes, the second trigger
-    ///    will propose a new compaction (which is correct if L0 fills up
-    ///    again).
+    /// We do not gate this propose on whether a major compaction is already in
+    /// flight: `CompactionRunner.compact` dedups per shard via
+    /// `is_compacting = running ∪ notified`, so a burst of concurrent ingest
+    /// proposes always collapses into exactly one major compaction. Gating on
+    /// `MANUAL_MAJOR_COMPACTION` property or `shard.compacting` instead would
+    /// couple this path to the compaction state machine and risk a stuck state
+    /// when a terminal compaction failure leaves the flag set.
     fn handle_l0_ingest_overlap(
         &mut self,
         shard_id: u64,
@@ -2203,28 +2390,6 @@ impl<'a> PeerMsgHandler<'a> {
         file_id: u64,
         callback: Callback,
     ) {
-        let shard_meta = self.peer.get_store().shard_meta.as_ref().unwrap();
-        let already_compacting = shard_meta
-            .get_property(MANUAL_MAJOR_COMPACTION)
-            .is_some_and(|v| !v.is_empty());
-
-        if already_compacting {
-            info!(
-                "ingest blocked by ongoing compaction";
-                "region_id" => self.region_id(),
-                "file_id" => file_id
-            );
-            INGEST_WAIT_COMPACTION_COUNTER.inc();
-
-            let mut resp = RaftCmdResponse::default();
-            resp.mut_header()
-                .mut_error()
-                .mut_server_is_busy()
-                .set_reason("compaction in progress for L0 ingest overlap".to_string());
-            callback.invoke_with_response(resp);
-            return;
-        }
-
         info!(
             "ingest triggered manual major compaction due to L0 overlap";
             "region_id" => self.region_id(),
@@ -3577,32 +3742,4 @@ fn lock_infos_to_key_errors(lock_infos: Vec<kvrpcpb::LockInfo>) -> Vec<kvrpcpb::
         key_errors.push(key_error);
     }
     key_errors
-}
-
-#[cfg(test)]
-mod tests {
-    use super::PeerMsgHandler;
-
-    #[test]
-    fn test_calc_kv_size_for_storage_class() {
-        let ia_kv_size_discount = 0.5;
-
-        let cases = vec![
-            (0, 0, 0),
-            (100, 0, 100),
-            (100, 50, 75),
-            (100, 100, 50),
-            (100, 200, 100),
-        ];
-        for (estimated_kv_size, estimated_ia_kv_size, expect) in cases {
-            assert_eq!(
-                PeerMsgHandler::calc_kv_size_for_storage_class(
-                    estimated_kv_size,
-                    estimated_ia_kv_size,
-                    ia_kv_size_discount
-                ),
-                expect,
-            );
-        }
-    }
 }

@@ -1,4 +1,5 @@
-// Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2023 PingCAP, Inc.
+
 #![feature(let_chains)]
 #[macro_use]
 extern crate serde_derive;

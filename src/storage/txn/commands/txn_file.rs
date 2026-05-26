@@ -1,4 +1,4 @@
-// Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2024 PingCAP, Inc.
 
 use std::{cmp::Ordering, convert::TryFrom, iter::Iterator as StdIterator, mem, ops::Deref};
 
@@ -20,6 +20,7 @@ use kvproto::{
 use log_wrappers::Value as LogValue;
 use protobuf::Message;
 use tikv_kv::{Snapshot, TxnFileWriteData, WriteData};
+use tikv_util::Either;
 use txn_types::{Key, LockType, TimeStamp, Write, WriteType};
 
 use crate::storage::{
@@ -101,7 +102,14 @@ impl TxnFileCommand {
         let lock_prefix = if txn_file_ref.lock_val_prefix.is_empty() {
             None
         } else {
-            Some(txn_types::Lock::parse(&txn_file_ref.lock_val_prefix).unwrap())
+            // Txn-file transactions themselves stay non-shared in the current
+            // rollout, so the persisted lock prefix must remain an ordinary
+            // `Lock` even though conflict reads can now observe shared-lock
+            // wrappers from other transactions in LOCK_CF.
+            Some(
+                txn_types::parse_non_shared_lock(&txn_file_ref.lock_val_prefix)
+                    .expect("invariant: txn-file lock prefix is non-shared"),
+            )
         };
         debug!(
             "new txn file command {:?}, txn_file_ref {:?}, lock {:?}",
@@ -152,8 +160,9 @@ impl TxnFileCommand {
         txn_file_ref.set_shard_ver(req.get_ctx().get_region_epoch().get_version());
         txn_file_ref.set_start_ts(req.start_ts.into_inner());
         txn_file_ref.set_chunk_ids(req.txn_file_chunks.clone());
-        txn_file_ref.set_inner_lower_bound(snap.get_inner_start().to_vec());
-        txn_file_ref.set_inner_upper_bound(snap.get_inner_end().to_vec());
+        // Prepend keyspace to generate TxnFileRef the same as txn chunk files.
+        txn_file_ref.set_inner_lower_bound(Self::prepend_keyspace(snap.get_inner_start(), snap));
+        txn_file_ref.set_inner_upper_bound(Self::prepend_keyspace(snap.get_inner_end(), snap));
         txn_file_ref
     }
 
@@ -178,8 +187,9 @@ impl TxnFileCommand {
         txn_file_ref.set_shard_ver(req.get_ctx().get_region_epoch().get_version());
         txn_file_ref.set_start_ts(req.start_ts.into_inner());
         txn_file_ref.set_chunk_ids(req.txn_file_chunks.clone());
-        txn_file_ref.set_inner_lower_bound(snap.get_inner_start().to_vec());
-        txn_file_ref.set_inner_upper_bound(snap.get_inner_end().to_vec());
+        // Prepend keyspace to generate TxnFileRef the same as txn chunk files.
+        txn_file_ref.set_inner_lower_bound(Self::prepend_keyspace(snap.get_inner_start(), snap));
+        txn_file_ref.set_inner_upper_bound(Self::prepend_keyspace(snap.get_inner_end(), snap));
         txn_file_ref
     }
 
@@ -312,15 +322,31 @@ impl TxnFileCommand {
     ) {
         if let Some(txn_file) = snap.get_lock_txn_file(start_ts) {
             txn_file_ref.set_chunk_ids(txn_file.chunk_ids());
-            txn_file_ref.set_inner_lower_bound(txn_file.lower_bound().to_vec());
-            txn_file_ref.set_inner_upper_bound(txn_file.upper_bound().to_vec());
+            txn_file_ref
+                .set_inner_lower_bound(Self::prepend_keyspace(txn_file.lower_bound(), snap));
+            txn_file_ref
+                .set_inner_upper_bound(Self::prepend_keyspace(txn_file.upper_bound(), snap));
         } else {
-            txn_file_ref.set_inner_lower_bound(snap.get_inner_start().to_vec());
-            txn_file_ref.set_inner_upper_bound(snap.get_inner_end().to_vec());
+            txn_file_ref
+                .set_inner_lower_bound(Self::prepend_keyspace(snap.get_inner_start(), snap));
+            txn_file_ref.set_inner_upper_bound(Self::prepend_keyspace(snap.get_inner_end(), snap));
         }
     }
 
-    fn get_conflict_lock(&self, snap_access: &SnapAccess) -> Option<(Vec<u8>, txn_types::Lock)> {
+    fn prepend_keyspace(key: InnerKey<'_>, snap: &SnapAccess) -> Vec<u8> {
+        if let Some(keyspace_id) = snap.prepend_keyspace_id() {
+            let mut buf = ApiV2::get_txn_keyspace_prefix(keyspace_id);
+            buf.extend_from_slice(key.deref());
+            buf
+        } else {
+            key.to_vec()
+        }
+    }
+
+    fn get_conflict_lock(
+        &self,
+        snap_access: &SnapAccess,
+    ) -> Option<(Vec<u8>, txn_types::LockOrSharedLocks)> {
         if let Some((key, conflict_lock)) = snap_access.get_txn_file_conflict_lock(&self.txn_file) {
             return Some((key, conflict_lock));
         }
@@ -474,14 +500,25 @@ impl TxnFileCommand {
                 }
             }
             if let Some((key, conflict_lock)) = self.get_conflict_lock(snap_access) {
-                if conflict_lock.ts != self.ts() {
-                    return Err(ErrorInner::KeyIsLocked(conflict_lock.into_lock_info(key)).into());
+                match conflict_lock {
+                    Either::Left(conflict_lock) => {
+                        if conflict_lock.ts != self.ts() {
+                            return Err(
+                                ErrorInner::KeyIsLocked(conflict_lock.into_lock_info(key)).into()
+                            );
+                        }
+                        error!("unexpected lock of same transaction"; "start_ts" => self.ts(), "conflict_lock" => ?conflict_lock, "key" => &LogValue::key(&key));
+                        return Err(box_err!(
+                            "unexpected lock of same transaction, start_ts: {}",
+                            self.ts()
+                        ));
+                    }
+                    Either::Right(shared_locks) => {
+                        return Err(
+                            ErrorInner::KeyIsLocked(shared_locks.into_lock_info(key)).into()
+                        );
+                    }
                 }
-                error!("unexpected lock of same transaction"; "start_ts" => self.ts(), "conflict_lock" => ?conflict_lock, "key" => &LogValue::key(&key));
-                return Err(box_err!(
-                    "unexpected lock of same transaction, start_ts: {}",
-                    self.ts()
-                ));
             }
             if let Some(commit_ts) = self.check_txn_commit_record(snap_access).await? {
                 // already committed
@@ -704,11 +741,8 @@ impl TxnFileCommand {
             return Ok(false);
         }
 
-        let is_primary_txn_file = {
-            let primary_inner = InnerKey::from_outer_key(&lock.primary);
-            lock_txn_file.lower_bound() <= primary_inner
-                && primary_inner < lock_txn_file.upper_bound()
-        };
+        let is_primary_txn_file =
+            lock_txn_file.contains_key(InnerKey::from_outer_key(&lock.primary));
         if !is_primary_txn_file {
             let txn_lock_not_found = || -> mvcc::Error {
                 ErrorInner::TxnLockNotFound {
@@ -754,7 +788,10 @@ impl TxnFileCommand {
             ));
         }
         if let Some(lock_txn_file) = snap_access.get_lock_txn_file(self.txn_file_ref.start_ts) {
-            let lock = txn_types::Lock::parse(lock_txn_file.get_lock_val_prefix())?;
+            // Txn-file metadata stores only ordinary lock prefixes. Shared-lock
+            // wrappers from other transactions are handled in the live lock-CF
+            // conflict path instead of here.
+            let lock = txn_types::parse_non_shared_lock(lock_txn_file.get_lock_val_prefix())?;
             let is_primary = self
                 .check_commit_primary_region(
                     &lock,
@@ -840,7 +877,7 @@ impl TxnFileCommand {
         let start_ts = self.ts();
         if let Some(lock_txn_file) = snap_access.get_lock_txn_file(self.txn_file_ref.start_ts) {
             // TODO: remove this check when it's stable enough.
-            let lock = txn_types::Lock::parse(lock_txn_file.get_lock_val_prefix())?;
+            let lock = txn_types::parse_non_shared_lock(lock_txn_file.get_lock_val_prefix())?;
             debug_assert_eq!(lock.ts, start_ts);
 
             self.modified = true;
@@ -895,14 +932,23 @@ impl TxnFileCommand {
             caller_start_ts,
         )?;
         let mut reader = CloudReader::new(snap_access.clone(), true);
-        if let Some(lock) = reader.load_lock(&primary_key).unwrap() {
-            if lock.ts == self.txn_file_ref.start_ts.into() {
-                return self.process_check_txn_status_lock_exists(
-                    primary_key,
-                    lock,
-                    current_ts,
-                    caller_start_ts,
-                );
+        if let Some(lock_or_shared) = reader.load_lock(&primary_key).unwrap() {
+            match lock_or_shared {
+                Either::Left(lock) if lock.ts == self.txn_file_ref.start_ts.into() => {
+                    return self.process_check_txn_status_lock_exists(
+                        primary_key,
+                        lock,
+                        current_ts,
+                        caller_start_ts,
+                    );
+                }
+                Either::Right(shared_locks) => {
+                    let raw_key = primary_key.clone().into_raw()?;
+                    return Err(
+                        ErrorInner::KeyIsLocked(shared_locks.into_lock_info(raw_key)).into(),
+                    );
+                }
+                Either::Left(_) => {}
             }
         }
         let txn_status = self
@@ -1023,7 +1069,8 @@ impl TxnFileCommand {
             }
             .into());
         }
-        let mut lock = txn_types::Lock::parse(item.get_value()).unwrap();
+        let mut lock = txn_types::parse_non_shared_lock(item.get_value())
+            .expect("invariant: txn-file primary lock is non-shared");
         if lock.ts != start_ts {
             return Err(ErrorInner::TxnNotFound {
                 start_ts,
@@ -1236,6 +1283,7 @@ impl<S: Snapshot + 'static, L: LockManager> WriteCommand<S, L> for TxnFileComman
             pr,
             lock_info: vec![],
             released_locks: ReleasedLocks::new(),
+            new_acquired_locks: vec![],
             lock_guards: vec![],
             response_policy: ResponsePolicy::OnApplied,
             // TODO: fix this
@@ -1563,8 +1611,15 @@ impl TxnFilePessimisticActionChecker {
         // We need to verify the action byte again in case the file is corrupted.
         let action = PessimisticAction::try_from(action)
             .map_err(|e| MvccError::from(ErrorInner::Other(e.into())))?;
-        if let Some(lock) = self.reader.load_lock_with_raw_key(&self.current_raw_key)? {
-            self.check_lock(lock, action)?;
+        if let Some(lock_or_shared) = self.reader.load_lock_with_raw_key(&self.current_raw_key)? {
+            match lock_or_shared {
+                Either::Left(lock) => self.check_lock(lock, action)?,
+                Either::Right(shared_locks) => {
+                    return Err(MvccError::from(ErrorInner::KeyIsLocked(
+                        shared_locks.into_lock_info(self.current_raw_key.clone()),
+                    )));
+                }
+            }
         } else if action == PessimisticAction::DoCheck {
             self.amend_pessimistic_lock().await?;
         }

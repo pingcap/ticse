@@ -79,6 +79,7 @@ end-point-enable-batch-if-possible = true
 end-point-request-max-handle-duration = "12s"
 end-point-max-concurrency = 10
 end-point-perf-level = 5
+end-point-memory-quota = "800MB"
 snap-max-write-bytes-per-sec = "10MB"
 snap-max-total-size = "10GB"
 stats-concurrency = 10
@@ -101,6 +102,8 @@ max-key-size = 4096
 scheduler-concurrency = 123
 scheduler-worker-pool-size = 1
 scheduler-pending-write-threshold = "123KB"
+use-separated-scheduler-pool = true
+scheduler-use-tokio = false
 enable-async-apply-prewrite = true
 max-txn-file-locks-per-region = 0
 reserve-space = "10GB"
@@ -632,7 +635,7 @@ enabled = false                # test backward compatibility
 wait-for-lock-timeout = "10ms"
 wake-up-delay-duration = 100   # test backward compatibility
 pipelined = false
-in-memory = false
+in-memory = true
 
 [cdc]
 enable = true

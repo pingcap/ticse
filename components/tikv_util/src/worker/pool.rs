@@ -1,5 +1,5 @@
 // Copyright 2017 TiKV Project Authors. Licensed under Apache-2.0.
-
+// Modifications Copyright 2022 PingCAP, Inc.
 // #[PerformanceCriticalPath]
 use std::{
     error::Error,
@@ -427,6 +427,27 @@ impl Worker {
     {
         let mut interval = GLOBAL_TIMER_HANDLE
             .interval(std::time::Instant::now(), interval)
+            .compat();
+        let stop = self.stop.clone();
+        let _ = self.pool.spawn(async move {
+            while !stop.load(Ordering::Relaxed)
+                && let Some(Ok(_)) = interval.next().await
+            {
+                func();
+            }
+        });
+    }
+
+    pub fn spawn_interval_task_with_delay<F>(
+        &self,
+        delay: Duration,
+        interval: Duration,
+        mut func: F,
+    ) where
+        F: FnMut() + Send + 'static,
+    {
+        let mut interval = GLOBAL_TIMER_HANDLE
+            .interval(std::time::Instant::now() + delay, interval)
             .compat();
         let stop = self.stop.clone();
         let _ = self.pool.spawn(async move {

@@ -1,4 +1,6 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2022 PingCAP, Inc.
+
 #![feature(let_chains)]
 #![feature(never_type)]
 #![cfg_attr(test, feature(test))]
@@ -17,7 +19,8 @@ mod config;
 
 pub use config::Config as RfEngineConfig;
 
-pub mod compact_worker;
+pub mod bg_service_worker;
+pub mod compact;
 pub mod dfs_worker;
 pub mod engine;
 pub mod iterator;
@@ -37,7 +40,7 @@ pub mod writer;
 
 use std::num::ParseIntError;
 
-pub use compact_worker::*;
+pub use bg_service_worker::*;
 pub use dfs_worker::*;
 pub use engine::*;
 use iterator::*;

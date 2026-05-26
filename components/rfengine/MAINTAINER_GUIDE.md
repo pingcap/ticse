@@ -1,6 +1,6 @@
 # RfEngine Maintainer Guide
 
-This document is for maintainers of the `rfengine` component in TiKV.
+This document is for maintainers of the `rfengine` component in Cloud Storage Engine.
 It focuses on design intent, invariants, and failure/recovery behavior.
 It intentionally avoids repeating APIs and obvious struct layouts in code.
 If you need API details, read the source in `components/rfengine/src`.
@@ -50,14 +50,20 @@ and the MANIFEST as the index tying everything together.
   - Custom batch encoding and raft log op serialization.
 - `peers.rs`:
   - In-memory peer data, read path, and truncation behavior.
-- `compact_worker.rs`:
-  - WAL compaction to rlog files and MANIFEST updates.
+- `service_worker.rs`:
+  - Async WAL service loop and task routing to compact and DFS workers.
+- `bg_service_worker.rs`:
+  - Compact-worker control plane: epoch cache, WAL replay fallback, MANIFEST
+    updates, snapshot preparation, and rlog read helpers.
+- `compact.rs`:
+  - Parallel sub-compaction pool and durable rlog file generation.
 - `manifest.rs`:
   - Change set storage, replay, and rlog GC.
 - `dfs_worker.rs`:
   - Lightweight backup, WAL chunking, snapshot state machine, health.
 - `utils.rs`:
-  - Key encoding, filenames, chunk key parsing, and helper algorithms.
+  - Key encoding, filenames, shared rlog header/cache, chunk key parsing, and
+    helper algorithms.
 
 Each module is intentionally cohesive; cross-module invariants are called out
 in the sections below.
@@ -411,6 +417,36 @@ Rationale:
 - Delaying compaction allows more truncation information to accumulate.
 - This reduces the amount of rlog data persisted for superseded entries.
 
+### Compaction call path
+
+Compaction is no longer a single inline worker loop. The current call path is:
+
+```
+Raft IO thread
+  -> RfEngine::persist()
+       -> sync WAL write
+       -> ServiceTask::Rotate / ServiceTask::Write
+ServiceWorker thread
+  -> preserves WAL task order
+  -> forwards CompactTask::* to compact-wal-worker
+CompactWorker thread
+  -> tracks per-epoch cached WriteBatch state
+  -> compact(epoch)
+       -> build balanced sub-batches
+       -> SubCompactionPool::compact_epoch(...)
+Sub-compaction workers
+  -> write peer-local rlog files
+  -> return PeerMeta fragments
+CompactWorker thread
+  -> sync dir, persist MANIFEST, publish peer_rlog_files
+```
+
+Important consequences:
+
+- The service worker remains the WAL-ordering control plane.
+- Epoch-level compaction state remains serialized inside `CompactWorker`.
+- Only the per-peer rlog file generation phase is parallelized.
+
 ### Compaction algorithm (high level)
 
 ```
@@ -425,10 +461,20 @@ Compact epoch N
 
 Step details:
 
+- If the target epoch is still cached in memory, `CompactWorker` reuses that
+  `WriteBatch`; otherwise it reloads the WAL file from disk.
 - WAL iteration uses `WalIterator` and checks checksums.
 - Peer batches are merged to keep only the latest state per key.
 - Truncation is applied after merge to drop persisted logs.
+- Missing keyspace IDs are backfilled from the manifest before generating peer
+  metadata.
+- Peer batches are trimmed and distributed into balanced sub-batches before
+  file generation. `compaction_batch_size` caps peers per sub-task, while
+  `compaction_concurrency` bounds how many sub-tasks run in parallel.
 - Rlog files are split by `rlog_file_size` for bounded object size.
+- The compact worker waits for all spawned sub-compactions to finish before
+  retrying a failed epoch, so retried writes do not overlap with stale outputs
+  from the failed round.
 
 ### Rlog file format
 
@@ -502,8 +548,13 @@ Rationale:
 
 ### Rlog GC from MANIFEST
 
-- After applying a change set, files whose `last_index <= truncated_idx`
-  are removed.
+- After applying a change set, rfengine computes the effective rlog ranges for
+  changed peers using the same overlap/gap semantics as the rlog read path.
+- During MANIFEST startup replay, rfengine runs the same cleanup for all peers.
+- Files that no longer contribute entries above `truncated_idx` are removed
+  from in-memory MANIFEST state and deleted locally when no retained metadata
+  references the same `(peer_id, first_index, last_index)` path.
+- Missing files are tolerated only when their metadata is already obsolete.
 - GC is logged with file sizes to a dedicated histogram.
 
 Invariant:
@@ -522,13 +573,26 @@ Tasks handled:
 - `Dump` (read WAL chunk for HTTP and tools)
 - `GetProgress` (async WAL progress)
 - `Backup` (lightweight backup metadata)
+- `Truncates` (drop in-memory raft log blocks returned from `apply`)
 - `Upload` (manual WAL chunk flush)
 - `Close` (shutdown workers)
+
+### Worker split
+
+- `engine.rs` spawns one `ServiceWorker` thread for ordering and coordination.
+- `ServiceWorker::new` spawns a dedicated `compact-wal-worker` thread that owns
+  `CompactWorker`.
+- When lightweight backup is enabled, it also spawns the DFS worker thread.
+- `CompactWorker` may further fan out one epoch into `sub-compact-wkr` tasks,
+  but it still aggregates their results synchronously before touching MANIFEST.
 
 ### Task ordering
 
 - Tasks are processed sequentially in the service worker thread.
 - This preserves WAL order and prevents cross-epoch interleaving.
+- `Rotate` and `Write` are forwarded to the compact worker in that same order.
+- Within one epoch, compact worker state is serialized, but sub-compactions may
+  run in parallel before their results are merged back into one `ChangeSet`.
 
 ### Async WAL sync granularity
 
@@ -793,6 +857,23 @@ Rule of thumb:
 - Too small: more files and higher metadata overhead.
 - Too large: slower snapshot assembly and higher object sizes.
 
+### `compaction_concurrency` and `compaction_batch_size`
+
+- `compaction_concurrency` limits how many sub-compaction workers can generate
+  rlog files for one epoch at the same time.
+- `compaction_batch_size` caps the peer count of each sub-compaction task.
+- Both settings must be at least `1`; rfengine now rejects `0` during config
+  validation and engine open instead of silently coercing it to `1`.
+- Planning is still size-aware: heavier peer batches are spread across tasks to
+  reduce tail latency inside one epoch.
+
+Operational guidance:
+
+- Increase `compaction_concurrency` only if compaction is CPU-bound and the
+  extra parallelism does not interfere with foreground traffic.
+- Reduce `compaction_batch_size` if one task tends to accumulate too many heavy
+  peers; increase it if per-task overhead dominates.
+
 ### `wal_sync_dir` and `wal_secondary_dir`
 
 - `wal_sync_dir` enables the async WAL and DFS worker integration.
@@ -824,6 +905,8 @@ durability and retention implications.
 - Only used when lightweight backup is enabled.
 - Cache capacity is a memory budget for snapshot acceleration.
 - The size threshold controls which rlog files are cached.
+- `rlog_cache_size_threshold` must be non-zero when lightweight backup is
+  enabled, otherwise engine open rejects the configuration.
 
 ### `enable_compact_rate_limiter` and `compact_bytes_per_sec`
 
@@ -1032,10 +1115,15 @@ Async WAL write
 
 - `components/rfengine/src/engine.rs`:
   - `RfEngine::open`, `write`, `persist`, `apply`, `backup`
+- `components/rfengine/src/service_worker.rs`:
+  - `ServiceWorker::new`, `run`
 - `components/rfengine/src/writer.rs`:
   - `WalWriter`, `WalHeader`, `DoubleWriter`
-- `components/rfengine/src/compact_worker.rs`:
-  - `CompactWorker::compact`, `write_raft_log_files`
+- `components/rfengine/src/bg_service_worker.rs`:
+  - `CompactWorker::run`, `handle_rotate`, `compact`,
+    `fetch_entries_from_rlog`
+- `components/rfengine/src/compact.rs`:
+  - `SubCompactionPool::compact_epoch`, `write_raft_log_files`
 - `components/rfengine/src/dfs_worker.rs`:
   - `ObjectStorageWorker::run`, `handle_sync`, `persist_snapshot`
 - `components/rfengine/src/manifest.rs`:

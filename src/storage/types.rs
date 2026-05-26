@@ -1,5 +1,5 @@
 // Copyright 2016 TiKV Project Authors. Licensed under Apache-2.0.
-
+// Modifications Copyright 2022 PingCAP, Inc.
 //! Core data types.
 
 use std::fmt::Debug;
@@ -70,6 +70,7 @@ impl MvccInfo {
                 LockType::Delete => kvrpcpb::Op::Del,
                 LockType::Lock => kvrpcpb::Op::Lock,
                 LockType::Pessimistic => kvrpcpb::Op::PessimisticLock,
+                LockType::Shared => kvrpcpb::Op::SharedLock,
             };
             lock_info.set_type(op);
             lock_info.set_start_ts(lock.ts.into_inner());

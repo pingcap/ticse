@@ -1,4 +1,5 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2022 PingCAP, Inc.
 
 use std::{
     collections::HashMap,
@@ -14,6 +15,7 @@ use std::{
     },
 };
 
+use api_version::ApiV2;
 use bytes::{Buf, Bytes};
 use cloud_encryption::EncryptionKey;
 use dashmap::mapref::entry::Entry;
@@ -336,6 +338,7 @@ impl EngineCore {
                 snap.get_properties(),
                 self.encryption_key_manager.clone(),
                 &self.master_key,
+                ApiV2::get_u32_keyspace_id_by_key(snap.get_outer_start()),
             );
             prepare_type = FilePrepareType::from_snapshot(snap);
             if snap.has_schema_meta() {

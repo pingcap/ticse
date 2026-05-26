@@ -1,4 +1,5 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2022 PingCAP, Inc.
 
 use std::{
     cmp::Ordering as CmpOrdering,
@@ -67,7 +68,8 @@ use crate::{
             Block, ColumnarCompactReader, ColumnarConcatReader, ColumnarFileBuilder,
             ColumnarFilterReader, ColumnarMergeReader, ColumnarMetaCache, ColumnarReader,
             ColumnarTableBuildOptions, ColumnarTableBuilder, ColumnarTruncateTsReader,
-            GLOBAL_COMMON_HANDLE_END, RowToColumnarReader, is_virtual_generated_column,
+            GLOBAL_COMMON_HANDLE_END, RowToColumnarReader, decode_exclusive_end_int_handle,
+            is_virtual_generated_column,
         },
         file::{File, InMemFile, LocalFile},
         fts::{
@@ -263,8 +265,9 @@ impl CompactionClient {
                 current_data_key_from_encryption_meta_bytes(
                     self.encryption_key_manager.clone(),
                     &req.exported_encryption_meta,
+                    Some(req.keyspace_id()),
                 )
-                .unwrap(),
+                .map_err(|e| -> Error { box_err!("invalid exported encryption meta: {}", e) })?,
             )
         } else if !req.exported_encryption_key.is_empty() {
             Some(
@@ -307,12 +310,20 @@ impl CompactionClient {
                         }
                     }
                     Err(e) => {
-                        error!(
-                            "{} remote compaction failed: {:?}", tag, e;
-                            "req" => ?req,
-                            "retry" => bo.current_attempts(),
-                            "remote_compactor" => &remote_compactor.remote_url,
-                        );
+                        if matches!(e, RemoteCompactorIsBusy(_)) {
+                            warn!(
+                                "{} remote compactor is busy: {:?}", tag, e;
+                                "retry" => bo.current_attempts(),
+                                "remote_compactor" => &remote_compactor.remote_url,
+                            );
+                        } else {
+                            error!(
+                                "{} remote compaction failed: {:?}", tag, e;
+                                "req" => ?req,
+                                "retry" => bo.current_attempts(),
+                                "remote_compactor" => &remote_compactor.remote_url,
+                            );
+                        }
 
                         let delay = bo.next_delay();
                         if delay.is_ok() {
@@ -428,6 +439,13 @@ impl CompactionRequest {
 
     pub fn get_tag(&self) -> String {
         format!("[{}:{}:{}]", self.engine_id, self.shard_id, self.shard_ver)
+    }
+
+    pub fn prepend_keyspace_id(&self) -> Option<u32> {
+        if self.inner_key_off > 0 {
+            return None;
+        }
+        ApiV2::get_u32_keyspace_id_by_key(&self.outer_start)
     }
 
     pub fn keyspace_id(&self) -> u32 {
@@ -2665,8 +2683,8 @@ impl Engine {
 
         info!(
             "{} trigger FTS L0 compact", tag;
-            "lp_min" => ?hexhex::hex(min_lp),
-            "lp_max" => ?hexhex::hex(max_lp),
+            "lp_min" => ?hex::encode(min_lp),
+            "lp_max" => ?hex::encode(max_lp),
             "l0_inputs" => ?plan.l0_file_ids,
             "l1_inputs" => ?plan.l1_file_ids,
             "tracked_indexes" => plan.tracked_indexes.len(),
@@ -2717,7 +2735,7 @@ impl Engine {
 
         info!(
             "{} trigger FTS L2 compact", shard.tag();
-            "lp_key" => ?hexhex::hex(&plan.lp_key),
+            "lp_key" => ?hex::encode(&plan.lp_key),
             "file_ids" => ?file_ids,
             "total_size" => total_size,
         );
@@ -2770,7 +2788,7 @@ impl Engine {
 
         info!(
             "{} trigger FTS L2 full compact", tag;
-            "lp_key" => ?hexhex::hex(&lp_key),
+            "lp_key" => ?hex::encode(&lp_key),
             "file_ids" => ?file_ids,
             "total_size" => total_size,
         );
@@ -2782,7 +2800,7 @@ impl Engine {
                     self.cleanup_discarded_fts_l2_full_compact(shard, &cs).await;
                     warn!(
                         "{} discard stale FTS L2 full compact result", tag;
-                        "lp_key" => ?hexhex::hex(&lp_key),
+                        "lp_key" => ?hex::encode(&lp_key),
                         "file_ids" => ?file_ids,
                     );
                     return None;
@@ -4993,7 +5011,7 @@ async fn compact_trim_over_bound_for_columnar(
                     i64::MIN
                 };
                 let end_handle = if bound_end < row_key_prefix_next.as_slice() {
-                    Some(decode_int_handle(bound_end).unwrap())
+                    decode_exclusive_end_int_handle(bound_end)
                 } else {
                     None
                 };
@@ -7108,8 +7126,8 @@ async fn fts_l2_compact(
     if !req.lp_key.is_empty() && summary.props.get_lp_key() != req.lp_key.as_slice() {
         return Err(box_err!(
             "Merged L2 file lp_key mismatch, expect {}, got {}",
-            hexhex::hex(&req.lp_key),
-            hexhex::hex(summary.props.get_lp_key())
+            hex::encode(&req.lp_key),
+            hex::encode(summary.props.get_lp_key())
         ));
     }
 

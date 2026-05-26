@@ -1,5 +1,5 @@
 // Copyright 2019 TiKV Project Authors. Licensed under Apache-2.0.
-
+// Modifications Copyright 2022 PingCAP, Inc.
 //! Provides wrappers for types that comes from 3rd-party and does not implement
 //! slog::Value.
 
@@ -109,6 +109,7 @@ impl<'a> Value<'a> {
         Value(key)
     }
 
+    #[allow(clippy::self_named_constructors)]
     pub fn value(v: &'a [u8]) -> Self {
         Value(v)
     }
