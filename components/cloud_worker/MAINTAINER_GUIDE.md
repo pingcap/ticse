@@ -1,6 +1,5 @@
 # Cloud Worker (tikv-worker) Maintainer Guide
-
-This document is for maintainers who need to reason about correctness,
+This document is for maintainers who need to reason about correctness, 
 performance, and operability of the `cloud_worker` component.
 It emphasizes complex logic and design rationale rather than restating code.
 
@@ -32,7 +31,6 @@ Related feature docs (read for background, not for code truth):
 
 --------------------------------------------------------------------------
 ## High-Level Responsibilities
-
 The cloud worker is a sidecar-style service that offloads heavy or
 specialized operations from TiKV or other components.
 It is deployed as the `tikv-worker` binary in cloud environments.
@@ -53,7 +51,6 @@ and several background loops.
 
 --------------------------------------------------------------------------
 ## System Context and Data Flows
-
 The worker sits between control plane services and storage nodes.
 It talks to three main categories of dependencies:
 
@@ -97,7 +94,6 @@ Key idea:
 
 --------------------------------------------------------------------------
 ## Process Model and Startup Sequence
-
 The startup sequence is layered to isolate heavy work from request IO.
 This helps avoid deadlocks and reduces latency impact.
 
@@ -146,7 +142,6 @@ Shutdown behavior:
 
 --------------------------------------------------------------------------
 ## Configuration Model (Conceptual)
-
 Config is a flat struct with embedded nested configs.
 Fields are serialized with `kebab-case` names.
 
@@ -189,7 +184,6 @@ IA enablement (conceptual):
 
 --------------------------------------------------------------------------
 ## Server Surface and Request Dispatch
-
 The worker exposes two servers:
 - An HTTP server (hyper) for most APIs.
 - An optional gRPC server for delegate remote coprocessor requests.
@@ -243,13 +237,11 @@ Remote cop blacklist semantics:
 
 --------------------------------------------------------------------------
 ## Cross-Cutting Resource Controls
-
 The worker has multiple layers of protection.
 They are intentionally redundant because different operations
 stress different resources.
 
 ### MemoryLimiter
-
 - Constructed from `memory_upper_threshold`.
 - Used when building snapshots for remote coprocessor.
 - Used when performing remote compaction.
@@ -261,7 +253,6 @@ Design rationale:
 - Separate memory limiter avoids OOM in the worker process.
 
 ### WorkerLimiter
-
 - Global semaphore limits total concurrent work.
 - Per-keyspace semaphores prevent a single keyspace from monopolizing
   worker capacity.
@@ -273,12 +264,10 @@ Design rationale:
 - Use semaphores instead of queues to keep timeouts simple.
 
 ### QuotaLimiter
-
 - Used in remote coprocessor execution paths.
 - Limits per-request resource usage inside coprocessor.
 
 ### Thread pools and runtime separation
-
 - Heavy work is delegated to the `worker-server` runtime.
 - HTTP parsing stays on the `hyper-server` runtime.
 - Long synchronous loops (native BR cleanup, local GC)
@@ -286,13 +275,11 @@ Design rationale:
 
 --------------------------------------------------------------------------
 ## Remote Coprocessor (HTTP Path)
-
 This is the primary offload path for heavy TiDB queries.
 The HTTP path is used when TiKV decides to offload requests
 based on size or policy.
 
 ### Request Flow Summary
-
 1. Hyper receives `/coprocessor` request.
 2. Body is read into memory (bytes).
 3. Request is decoded into three parts:
@@ -309,7 +296,6 @@ based on size or policy.
 11. Response is serialized and returned.
 
 ### Why this design
-
 - The request carries snapshot deltas from TiKV to avoid
   coordinating snapshot materialization in the worker.
 - The worker reads data from DFS/S3 and can use a remote DFS cache
@@ -318,7 +304,6 @@ based on size or policy.
 - Per-keyspace permits ensure fairness.
 
 ### Timeouts, response size, and DFS cache
-
 - Request timeout uses the coprocessor context max duration.
 - If max duration is zero, a default timeout is applied.
 - `cop_max_resp_size` limits response size during execution.
@@ -330,7 +315,6 @@ based on size or policy.
   `SstOnly` to `All`, enabling columnar metadata reads.
 
 ### Snapshot construction and memory guard
-
 `SnapAccess::construct_snapshot` is the expensive step.
 It allocates memory for both memtable data and snapshot state.
 The memory guard from `MemoryLimiter` must be held for the entire
@@ -343,7 +327,6 @@ Behavior:
   the handler returns `503 Service Unavailable`.
 
 ### IA prefetch (when enabled)
-
 If IA is enabled and the request is DAG:
 - The worker prefetches IA segments for the requested key ranges.
 - Cache hit ratios are tracked for observability.
@@ -355,7 +338,6 @@ Rationale:
 - It avoids partially executing large DAG requests.
 
 ### Error handling
-
 Errors are mapped to:
 - `500` for internal failures.
 - `503` for retryable failures (permit timeout, memory limit, deadline).
@@ -363,7 +345,6 @@ Errors are mapped to:
   in protobuf format to avoid client-side parsing issues.
 
 ### Observability
-
 Key metrics:
 - `tikv_worker_remote_cop_snapshot_duration_seconds`
 - `tikv_worker_remote_cop_prefetch_duration_seconds`
@@ -378,7 +359,6 @@ Key log context:
 - response size
 
 ### Resource metering
-
 The HTTP `/coprocessor` path attaches the request's
 `resource_group_tag` to the worker-side resource metering context.
 The worker is a TiKV-side `ResourceUsageAgent` producer; it does not
@@ -401,13 +381,11 @@ the worker gRPC address for TopSQL/resource-metering subscription.
 
 --------------------------------------------------------------------------
 ## Remote Coprocessor (gRPC Delegate Path)
-
 The gRPC path is used for a different deployment model.
 In this model, TiKV sends a delegate request to the worker,
 which then proxies a request back to TiKV.
 
 ### Request Flow Summary
-
 1. TiKV calls worker gRPC `coprocessor`.
 2. Worker builds a `DelegateRequest` with the ranges.
 3. Worker looks up the TiKV store address from PD.
@@ -418,20 +396,17 @@ which then proxies a request back to TiKV.
 8. Worker returns gRPC response.
 
 ### Why this path exists
-
 - Some environments prefer gRPC and direct delegate requests.
 - It allows TiKV to retain control of snapshot generation.
 - It avoids large HTTP bodies at the expense of another gRPC hop.
 
 ### Concurrency and memory protection
-
 - MemoryLimiter is applied to snapshot construction.
 - QuotaLimiter is used for coprocessor execution.
 - The gRPC server has explicit channel settings to avoid
   default low limits for message size.
 
 ### Store address caching
-
 The worker caches store addresses and gRPC channels:
 - Store addresses are fetched from PD and cached by store id.
 - gRPC channels are cached by address and re-used.
@@ -442,12 +417,10 @@ Rationale:
 
 --------------------------------------------------------------------------
 ## Remote Compaction
-
 Remote compaction is a store-driven operation.
 TiKV stores ask the worker to compact SST data and return a new file.
 
 ### Registration with TiKV stores
-
 When `config.register` is enabled:
 - The worker builds a remote compaction URL.
 - A background loop periodically registers the URL with each store.
@@ -458,7 +431,6 @@ Design rationale:
 - Excluding TiFlash avoids sending irrelevant requests.
 
 ### Compaction request handling
-
 Key steps in `/compact`:
 - Parse JSON `CompactionRequest`.
 - Validate compactor version for compatibility.
@@ -487,7 +459,6 @@ Error semantics:
 
 --------------------------------------------------------------------------
 ## Load Data Manager
-
 Load data is a long-running ingestion flow.
 The worker may execute the task locally or delegate to
 separate load-data worker pods (via worker scaler).
@@ -496,7 +467,6 @@ The worker owns task scheduling, checkpoint recovery,
 and load-data task state reporting.
 
 ### Core design choices
-
 - Use a per-task scheduler running in its own OS thread.
 - Keep the HTTP API small and use task IDs as the main handle.
 - Persist task state with checkpoints if enabled.
@@ -504,7 +474,6 @@ and load-data task state reporting.
 - Route small tasks to a shared load-data worker pool when worker scaler is enabled.
 
 ### Load data config derivation
-
 - `enable_checkpoint` and `checksum_type` are propagated to `LoadDataConfig`.
 - If `TIKV_LOAD_DATA_WORKER` is set, the worker uses
   `TIKV_LOAD_DATA_WORKER_WORKER_NUM_ENV` to size local worker threads.
@@ -514,7 +483,6 @@ and load-data task state reporting.
   to drive WRU reporting in load data metrics.
 
 ### Task lifecycle (conceptual)
-
 1. Client sends an init request with task id and timestamps.
 2. Worker decides if it should run locally, use the shared pool, or spawn a pod.
 3. Client streams chunk data via PUT requests.
@@ -523,7 +491,6 @@ and load-data task state reporting.
 6. Client deletes task when finished or canceled.
 
 ### Local execution path
-
 - `LoadDataManager::init_task` spawns a dispatcher thread.
 - `LoadTaskScheduler` receives commands via a channel.
 - Each task is tracked in `running_tasks` (DashMap).
@@ -531,7 +498,6 @@ and load-data task state reporting.
   and may block until completion.
 
 ### Checkpoint recovery
-
 If `enable_checkpoint` is set:
 - Checkpoint files are stored in `data_dir` (or `.` if unset).
 - At startup, the manager scans for checkpoint files.
@@ -544,7 +510,6 @@ Why this design:
 - The cleanup worker prevents checkpoint buildup.
 
 ### Redirect semantics with worker scaler
-
 When worker scaler is enabled:
 - A GET for an unknown task may return a 302 with Location
   pointing to a load-data worker pod.
@@ -556,7 +521,6 @@ Rationale:
 
 --------------------------------------------------------------------------
 ## Worker Scaler (Kubernetes)
-
 Worker scaler is responsible for provisioning dedicated
 load-data worker pods for large tasks and managing a shared
 pool for small tasks when enabled.
@@ -565,7 +529,6 @@ It is implemented directly in the worker process
 and only used when `worker_scaler.run` is enabled.
 
 ### Inputs that influence scaling
-
 - Task `data_size` parameter.
 - Current number of local running tasks.
 - `spawn_data_size` threshold.
@@ -574,7 +537,6 @@ and only used when `worker_scaler.run` is enabled.
  - Shared pool task concurrency and pool replica limits.
 
 ### Key responsibilities
-
 - Create a task-specific StatefulSet and Service.
 - Wait for the pod to become ready.
 - Track task progress for cleanup.
@@ -582,7 +544,6 @@ and only used when `worker_scaler.run` is enabled.
 - Maintain a shared pool StatefulSet and scale it based on aggregated load.
 
 ### StatefulSet creation strategy
-
 Worker scaler uses a template StatefulSet:
 - The template is fetched by name from the same namespace.
 - The template is cloned and adjusted per task.
@@ -614,14 +575,12 @@ Shared pool specifics:
 - Shared StatefulSet uses `persistentVolumeClaimRetentionPolicy.whenScaled=Delete` to let Kubernetes delete PVCs for scaled-down replicas.
 
 ### Per-task volume layout
-
 The scaler adds extra PVC templates:
 - Each worker instance gets its own subdirectory.
 - Volume mounts are constructed using task id and worker id.
 - This prevents local IO contention between workers.
 
 ### Tracking and cleanup logic
-
 The scaler tracks each task in memory using `WorkerPod`:
 - `started_at` is set when the pod becomes Ready.
 - `updated_at` is refreshed when progress changes.
@@ -642,7 +601,6 @@ Why these rules exist:
   to avoid leaking resources.
 
 ### Querying task state
-
 Two modes exist:
 - In-cluster: use HTTP to the service address.
 - Out-of-cluster: use `kubectl exec` via the API.
@@ -652,26 +610,22 @@ Reasoning:
 - Out-of-cluster mode helps local debugging or admin tools.
 
 ### Failure handling
-
 - Kubernetes API errors are logged and retried on the next loop.
 - Worker scaler has a hard limit of tasks to avoid runaway creation.
 - If a pod never becomes Ready, the task is rejected.
 
 --------------------------------------------------------------------------
 ## Transaction Chunk Builder
-
 Transaction chunk files are part of file-based transactions.
 The worker provides a small API to assemble chunks
 and store them in DFS for later commit.
 
 ### Design rationale
-
 - Chunk files reduce per-row overhead during commits.
 - Clients can parallelize chunk uploads.
 - Files are stored in DFS and referenced by id in 2PC.
 
 ### Key flow
-
 1. Client sends `/txn_chunk` POST with keyspace id.
 2. Worker acquires per-keyspace permit.
 3. Worker fetches keyspace shard meta from PD / TiKV.
@@ -682,12 +636,10 @@ and store them in DFS for later commit.
 8. Worker returns the chunk id (from PD TSO).
 
 ### Why per-keyspace permits
-
 - Prevent a single keyspace from exhausting CPU and memory.
 - Protect DFS from overload due to large uploads.
 
 ### Encryption key handling
-
 - Key is retrieved from shard properties.
 - Master key decrypts the exported key.
 - The derived key is cached per keyspace.
@@ -697,14 +649,12 @@ Reasoning:
 - Keep encryption consistent with store metadata.
 
 ### Integrity checks
-
 - The request body includes a trailing CRC32 checksum.
 - The worker verifies checksum before parsing.
 - Checksum mismatch returns `400`.
 
 --------------------------------------------------------------------------
 ## Native BR (Backup and Restore)
-
 Native BR is a core subsystem for keyspace backup and restore.
 It runs inside the worker process and handles:
 - Listing incremental backups stored in DFS.
@@ -713,7 +663,6 @@ It runs inside the worker process and handles:
 - Enforcing concurrency and task conflict rules.
 
 ### API surface (conceptual)
-
 - `GET /api/v1/backups`: list backups after a timestamp.
 - `PUT /api/v1/restore_keyspace/<id>`: start restore.
 - `GET /api/v1/restore_keyspace/<id>`: query status.
@@ -724,7 +673,6 @@ The actual parameters are in code and may evolve.
 The key correctness points are in the restore state machine.
 
 ### Restore types
-
 - **Normal**: restore from a specific backup file.
 - **PiTR**: restore to a point-in-time.
 
@@ -738,7 +686,6 @@ Why instant backup is always taken:
 - This avoids data loss between last backup and restore start.
 
 ### Restore task state machine
-
 States:
 - Pending
 - Init
@@ -758,7 +705,6 @@ On restart, tasks are reloaded and marked `Error` with `interrupted`.
 This prevents silent partial restores.
 
 ### Task conflict and keyspace locking
-
 Rules:
 - Only one restore per target keyspace at a time.
 - Tasks map keyspace -> restore id.
@@ -769,7 +715,6 @@ Why this is required:
 - Concurrent restores could corrupt metadata.
 
 ### Task metadata persistence
-
 Each restore task gets a working directory:
 - `data_dir/r<restore_id>/meta.json`
 - Metadata includes keyspace, restore params, start time.
@@ -783,7 +728,6 @@ Why persistence is needed:
 - On restart, tasks are marked interrupted and surfaced to clients.
 
 ### Restore execution
-
 Main steps (simplified):
 1. Register rfengine cache if enabled.
 2. Run instant backup.
@@ -801,7 +745,6 @@ Progress reporting:
 - Steps are exposed via the REST response.
 
 ### Concurrency limiting
-
 The worker enforces a global restore concurrency limit:
 - Derived from CPU cores and config factor.
 - Requests beyond the limit return an error.
@@ -811,7 +754,6 @@ Rationale:
 - Limiting concurrency prevents worker collapse.
 
 ### Object cache and throughput limiter
-
 Optional features:
 - Object cache for frequently accessed restore objects.
 - Throughput limiter for rate-limiting restore IO.
@@ -820,7 +762,6 @@ Both are configured via `native_br` config.
 They are optional and disabled by default.
 
 ### TTL cleanup
-
 - Finished restore tasks are kept in memory for a TTL.
 - Background loop deletes expired tasks and working dirs.
 
@@ -829,7 +770,6 @@ Why keep completed tasks:
 - TTL provides a reasonable observation window.
 
 ### Restore parameter validation
-
 Requests are validated to prevent ambiguous restores:
 - Normal restore requires backup id and name consistency.
 - PiTR requires a valid timestamp and time gap.
@@ -837,7 +777,6 @@ Requests are validated to prevent ambiguous restores:
 
 --------------------------------------------------------------------------
 ## Schema Manager
-
 The schema manager keeps columnar schema files
 in sync with keyspaces on TiKV stores.
 It runs as a background loop inside the worker.
@@ -851,7 +790,6 @@ The complexity comes from:
 - The need to avoid rebuilding schema files unnecessarily.
 
 ### Primary responsibilities
-
 - Periodically scan keyspace stats from stores.
 - Determine which keyspaces need schema updates.
 - Fetch schema diffs from TiKV schema store.
@@ -860,7 +798,6 @@ The complexity comes from:
 - Persist local metadata for recovery and GC.
 
 ### Key data structures
-
 **Schema files**:
 - Stored in DFS and cached locally per keyspace.
 - Contain schema info for tables that require it
@@ -877,7 +814,6 @@ Why a meta file:
 - Maintain ordering and detect version rollback.
 
 ### Main loop overview
-
 Each loop iteration:
 1. Get stores from PD and optionally filter by tier.
 2. Fetch shard stats from all stores.
@@ -894,7 +830,6 @@ Each loop iteration:
 6. Periodically GC old schema files.
 
 ### Keyspace validation logic
-
 A keyspace is skipped if:
 - It is the default keyspace (not supported by APIv2 client).
 - It is in the blacklist file.
@@ -908,7 +843,6 @@ Why these checks:
 - Allows very small keyspaces to avoid repeated scans.
 
 ### Local schema file handling
-
 If a local schema file exists:
 - Its schema version and restore version are extracted.
 - If shard restore version differs, the keyspace
@@ -921,7 +855,6 @@ Why clear on restore:
 - Old schema files are no longer valid for the new data.
 
 ### Schema sync and version checks
-
 - Schema version is fetched from schema store (via txn client).
 - If the version matches `checked_version`,
   the keyspace is considered up-to-date.
@@ -934,7 +867,6 @@ Why use `checked_version`:
 - This reduces load on the schema store.
 
 ### Building a new schema file
-
 A new schema file is built when:
 - Any table has required changes (columnar or storage class).
 - An existing schema file needs removals for tables
@@ -951,7 +883,6 @@ Key rationale:
 - Removing obsolete tables prevents stale metadata use.
 
 ### Upload and broadcast
-
 For each new schema file:
 - Allocate a new file id via PD.
 - Upload to DFS (type `Schema`).
@@ -963,7 +894,6 @@ Why broadcast after upload:
 - Doing it after upload avoids references to missing files.
 
 ### Upload concurrency and meta updates
-
 - Uploads are spawned as async tasks.
 - Concurrency is limited by `schema_upload_concurrency` via a semaphore.
 - Each task sends its result through an mpsc channel.
@@ -973,7 +903,6 @@ Why broadcast after upload:
   so a later loop can re-broadcast if stores missed the update.
 
 ### Handling schema version rollback
-
 If the new schema version is less than the latest:
 - The meta file rejects the update.
 - The worker clears local schema files for the keyspace.
@@ -984,7 +913,6 @@ Why this is safe:
 - Clearing local state ensures consistency with stores.
 
 ### Write sequence optimization
-
 Small keyspaces with a single shard can avoid
 schema syncing if write sequence is unchanged.
 The write sequence is stored per keyspace in the meta file.
@@ -994,7 +922,6 @@ Rationale:
 - Avoids scanning schema store for idle keyspaces.
 
 ### Schema file GC
-
 GC runs periodically:
 - Keeps a fixed number of versions per keyspace.
 - Removes old local schema files.
@@ -1006,7 +933,6 @@ Why only local GC:
 - Local disk is limited and must be cleaned aggressively.
 
 ### Meta file repair
-
 On startup, the manager may repair the meta file:
 - Scans local schema file directories.
 - Validates and re-adds missing file entries.
@@ -1018,7 +944,6 @@ Rationale:
 
 --------------------------------------------------------------------------
 ## Local GC for IA
-
 Local GC is a small but critical loop
 when IA (segment cache) is enabled.
 
@@ -1033,7 +958,6 @@ Why a dedicated thread:
 
 --------------------------------------------------------------------------
 ## Replication Worker (CDC)
-
 The worker optionally starts a replication worker.
 This is controlled by `config.replication_worker.enabled`.
 
@@ -1056,21 +980,17 @@ Why in the worker:
 
 --------------------------------------------------------------------------
 ## Background and Maintenance Loops
-
 The worker has several loops:
 
 - Native BR background loop
   - Reloads native BR config from file (if provided).
   - Cleans up expired restore tasks.
-
 - Schema manager loop
   - Refreshes keyspace stats and schema files.
   - Performs periodic GC of schema files.
-
 - Worker scaler loop (optional)
   - Cleans up finished load-data worker pods.
   - Periodically deletes orphan PVCs.
-
 - Memory usage loop
   - Records global memory usage into metrics.
   - Triggers one heap profile dump per high-water period and uploads it to
@@ -1089,7 +1009,6 @@ common scheduler; they use std threads or Tokio tasks.
 
 --------------------------------------------------------------------------
 ## Data Layout on Disk
-
 `data_dir` is a common root for worker state:
 
 - `native_br/`
@@ -1113,7 +1032,6 @@ Why these are local:
 
 --------------------------------------------------------------------------
 ## Security and Networking
-
 The worker relies on `SecurityManager` for:
 - TLS settings.
 - Building HTTPS URIs for store status endpoints.
@@ -1127,11 +1045,9 @@ Key points:
 
 --------------------------------------------------------------------------
 ## Observability
-
 The worker exposes multiple signals:
 
 ### Metrics
-
 Key metric groups:
 - Remote coprocessor durations and sizes.
 - Remote compaction durations.
@@ -1146,7 +1062,6 @@ to a pushgateway if configured.
 The push loop currently pushes `LOAD_DATA_WRU_COST_COUNTER`.
 
 ### Logs
-
 Most long-running operations log:
 - The target keyspace or request tag.
 - The operation type and timing.
@@ -1157,7 +1072,6 @@ For debugging native BR:
   when running integration tests.
 
 ### Profiling
-
 The worker exposes pprof endpoints:
 - `/debug/pprof/profile`
 - `/debug/pprof/heap`
@@ -1169,7 +1083,6 @@ in `components/memory_profile/src/lib.rs`.
 
 --------------------------------------------------------------------------
 ## Error Handling and Retry Semantics
-
 The worker distinguishes between:
 - Retryable errors (return 503) where clients can retry.
 - Permanent errors (return 400/500) for invalid inputs.
@@ -1192,12 +1105,10 @@ For native BR:
 
 --------------------------------------------------------------------------
 ## Design Notes by Subsystem
-
 This section documents tricky or non-obvious details
 that are easy to miss when reading code.
 
 ### Worker runtime separation
-
 - `hyper-server` runtime handles request IO.
 - `worker-server` runtime handles heavy compute.
 - This is critical because many operations read or write DFS.
@@ -1207,27 +1118,23 @@ If you merge the runtimes:
 - Latency spikes propagate to all endpoints.
 
 ### TxnChunkManager runtime ownership
-
 - `TxnChunkManager` is created with the worker runtime handle.
 - This avoids dropping a Tokio runtime inside an async context.
 - If you refactor this, preserve the same ownership model.
 
 ### Snapshot construction in remote cop
-
 - Snapshot building uses both memtable data and delta logs.
 - The memory guard is held for the entire request.
 - If you change this behavior, validate memory
   accounting in `kvengine::SnapAccess`.
 
 ### Native BR restore metadata
-
 - Meta file writes are atomic via rename.
 - A partial write will not be visible after crash.
 - On restart, tasks are marked interrupted to
   avoid silent partial restore completions.
 
 ### Schema manager version rollback
-
 - If a new schema file has a lower version,
   the manager clears local files to resync.
 - This prevents a mismatch between stores and worker.
@@ -1235,23 +1142,19 @@ If you merge the runtimes:
   a major process restart.
 
 ### Worker scaler cleanup safety
-
 - Cleanup waits for pod warm-up to avoid false positives.
 - Query failure counters are used to detect dead pods.
 - This avoids leaking StatefulSets when pods disappear
   or API calls repeatedly fail.
 
 ### Txn chunk encryption
-
 - Encryption keys are retrieved from shard metadata.
 - The key is cached per keyspace to avoid repeated calls.
 - If you change keyspace metadata, consider cache invalidation.
 
 --------------------------------------------------------------------------
 ## Operational Guidance
-
 ### Startup checklist
-
 - Ensure PD endpoints are configured and reachable.
 - Ensure DFS credentials are valid.
 - Ensure `data_dir` is writable if used.
@@ -1260,14 +1163,12 @@ If you merge the runtimes:
   StatefulSet, Service, and PVC operations.
 
 ### Scaling guidance
-
 - Use multiple worker instances for high QPS.
 - Increase `thread_pool_size_factor` cautiously;
   DFS and compaction may become the bottleneck.
 - Monitor memory limiter metrics when scaling.
 
 ### Troubleshooting
-
 Common symptoms and causes:
 - **Remote cop 503**: memory or permit limits reached.
 - **Compaction 503**: memory limit or vector-index throttle.
@@ -1278,7 +1179,6 @@ Common symptoms and causes:
 - **Restore conflict**: concurrent restore for same keyspace.
 
 ### Cleaning up leaked resources
-
 - Worker scaler cleanup might miss resources if the worker
   is down for too long.
 - Use Kubernetes to delete stale StatefulSets and PVCs
@@ -1288,7 +1188,6 @@ Common symptoms and causes:
 
 --------------------------------------------------------------------------
 ## Testing and Validation
-
 The worker is covered by multiple test suites.
 Use targeted tests during iteration:
 
@@ -1310,7 +1209,6 @@ When adding new functionality:
 
 --------------------------------------------------------------------------
 ## Quick Module Map (for navigation)
-
 - `lib.rs`
   - process startup, config, background loops.
 - `server.rs`
@@ -1336,7 +1234,6 @@ When adding new functionality:
 
 --------------------------------------------------------------------------
 ## Known Tradeoffs and Future Work
-
 These are inherent design tradeoffs or areas to improve.
 They help explain current behavior and limits.
 
@@ -1353,7 +1250,6 @@ They help explain current behavior and limits.
 
 --------------------------------------------------------------------------
 ## Glossary
-
 - **DFS**: Distributed file system abstraction backed by S3.
 - **IA**: kvengine IA subsystem (segments and GC used by remote cop prefetch).
 - **Schema file**: Compact representation of table schemas
@@ -1364,7 +1260,6 @@ They help explain current behavior and limits.
 
 --------------------------------------------------------------------------
 ## Maintainer Notes
-
 When touching this component, keep these principles in mind:
 - Avoid drive-by refactors that touch multiple subsystems.
 - Keep request handlers thin and push heavy work to runtimes.
@@ -1377,3 +1272,4 @@ If you need to add new subsystems:
 - Add config blocks at the end of `Config`.
 - Ensure memory and concurrency limits are considered.
 - Add metrics for long-running operations.
+

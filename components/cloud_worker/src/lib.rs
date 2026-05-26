@@ -348,9 +348,9 @@ fn start_server(
         config.txn_chunk_manager.clone(),
     );
 
-    let (_, collector_reg_handle, resource_tag_factory, recorder_worker) =
+    let (_, collector_reg_handle, resource_tag_factory, _recorder_worker) =
         resource_metering::init_recorder(config.resource_metering.precision.as_millis());
-    let (_, data_sink_reg_handle, reporter_worker) =
+    let (_, data_sink_reg_handle, _reporter_worker) =
         resource_metering::init_reporter(config.resource_metering.clone(), collector_reg_handle);
     let rsmeter_pubsub_service = resource_metering::PubSubService::new(data_sink_reg_handle);
 
