@@ -204,6 +204,11 @@ lazy_static! {
         "Latest observed total CPU ratio used by remote coprocessor load-aware decisions",
     )
     .unwrap();
+    pub static ref COPR_DELEGATE_LEGACY_REQUEST_TOTAL: IntCounter = register_int_counter!(
+        "tikv_coprocessor_delegate_legacy_request_total",
+        "Total number of legacy delegate coprocessor requests bypassing the coprocessor memory quota admission path",
+    )
+    .unwrap();
     pub static ref MEM_LOCK_CHECK_HISTOGRAM_VEC: HistogramVec =
         register_histogram_vec!(
             "tikv_coprocessor_mem_lock_check_duration_seconds",
