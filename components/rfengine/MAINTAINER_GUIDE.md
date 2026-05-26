@@ -1,6 +1,6 @@
 # RfEngine Maintainer Guide
 
-This document is for maintainers of the `rfengine` component in TiKV.
+This document is for maintainers of the `rfengine` component in Cloud Storage Engine.
 It focuses on design intent, invariants, and failure/recovery behavior.
 It intentionally avoids repeating APIs and obvious struct layouts in code.
 If you need API details, read the source in `components/rfengine/src`.
