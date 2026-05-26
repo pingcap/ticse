@@ -50,7 +50,7 @@ use rand::prelude::*;
 pub use remote_dispatcher::RemoteRequest;
 use tidb_query_common::execute_stats::ExecSummary;
 use tikv_alloc::{Id, MemoryTrace, MemoryTraceGuard, mem_trace};
-use tikv_util::{deadline::Deadline, time::Duration};
+use tikv_util::{deadline::Deadline, memory::HeapSize, time::Duration};
 use txn_types::TsSet;
 
 pub use self::{
@@ -168,6 +168,16 @@ pub struct ReqContextInner {
 
     /// pattern for lazy remote execution based on actual execution cost.
     pub lazy_remote_pattern: Option<String>,
+}
+
+impl HeapSize for ReqContext {
+    fn approximate_heap_size(&self) -> usize {
+        self.context.approximate_heap_size()
+            + self.ranges.approximate_heap_size()
+            + self.peer.as_ref().map_or(0, |p| p.len())
+            + self.lower_bound.approximate_heap_size()
+            + self.upper_bound.approximate_heap_size()
+    }
 }
 
 impl ReqContextInner {
