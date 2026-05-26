@@ -419,7 +419,7 @@ impl RemoteDecisionReason {
         match self {
             RemoteDecisionReason::CpuIdle => "cpu_idle",
             RemoteDecisionReason::CpuBusy => "cpu_busy",
-            RemoteDecisionReason::ForceOffload => "force_offload",
+            RemoteDecisionReason::ForceOffload => "load_aware_force_offload",
             RemoteDecisionReason::NoCpuSignal => "no_cpu_signal",
             RemoteDecisionReason::LegacyRule => "legacy_rule",
         }
