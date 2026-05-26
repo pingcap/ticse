@@ -336,7 +336,7 @@ impl RemoteContext {
                 || num_ranges >= self.load_aware_config.force_offload_num_ranges)
     }
 
-    fn should_try_remote_for_request(&self, blocks_size: usize, num_ranges: usize) -> bool {
+    fn should_remote_based_on_load(&self, blocks_size: usize, num_ranges: usize) -> bool {
         matches!(
             self.remote_decision_for_request(blocks_size, num_ranges),
             RemoteDecision::Remote(_)
@@ -459,7 +459,7 @@ pub(crate) fn try_remote_dag_handler(
     if blocks_size < min_blocks_size {
         return None;
     }
-    if !remote_ctx.should_try_remote_for_request(blocks_size, ranges.len()) {
+    if !remote_ctx.should_remote_based_on_load(blocks_size, ranges.len()) {
         return None;
     }
     COPR_REMOTE_DAG_ESTIMATE_BLOCKS_HISTOGRAM.observe(blocks_size as f64);
@@ -526,7 +526,7 @@ pub(crate) fn try_remote_db9_handler(
     if blocks_size < min_blocks_size {
         return None;
     }
-    if !remote_ctx.should_try_remote_for_request(blocks_size, ranges.len()) {
+    if !remote_ctx.should_remote_based_on_load(blocks_size, ranges.len()) {
         return None;
     }
     COPR_REMOTE_DAG_ESTIMATE_BLOCKS_HISTOGRAM.observe(blocks_size as f64);
