@@ -2675,8 +2675,8 @@ impl Engine {
 
         info!(
             "{} trigger FTS L0 compact", tag;
-            "lp_min" => ?hexhex::hex(min_lp),
-            "lp_max" => ?hexhex::hex(max_lp),
+            "lp_min" => ?hex::encode(min_lp),
+            "lp_max" => ?hex::encode(max_lp),
             "l0_inputs" => ?plan.l0_file_ids,
             "l1_inputs" => ?plan.l1_file_ids,
             "tracked_indexes" => plan.tracked_indexes.len(),
@@ -2727,7 +2727,7 @@ impl Engine {
 
         info!(
             "{} trigger FTS L2 compact", shard.tag();
-            "lp_key" => ?hexhex::hex(&plan.lp_key),
+            "lp_key" => ?hex::encode(&plan.lp_key),
             "file_ids" => ?file_ids,
             "total_size" => total_size,
         );
@@ -2780,7 +2780,7 @@ impl Engine {
 
         info!(
             "{} trigger FTS L2 full compact", tag;
-            "lp_key" => ?hexhex::hex(&lp_key),
+            "lp_key" => ?hex::encode(&lp_key),
             "file_ids" => ?file_ids,
             "total_size" => total_size,
         );
@@ -2792,7 +2792,7 @@ impl Engine {
                     self.cleanup_discarded_fts_l2_full_compact(shard, &cs).await;
                     warn!(
                         "{} discard stale FTS L2 full compact result", tag;
-                        "lp_key" => ?hexhex::hex(&lp_key),
+                        "lp_key" => ?hex::encode(&lp_key),
                         "file_ids" => ?file_ids,
                     );
                     return None;
@@ -7121,8 +7121,8 @@ async fn fts_l2_compact(
     if !req.lp_key.is_empty() && summary.props.get_lp_key() != req.lp_key.as_slice() {
         return Err(box_err!(
             "Merged L2 file lp_key mismatch, expect {}, got {}",
-            hexhex::hex(&req.lp_key),
-            hexhex::hex(summary.props.get_lp_key())
+            hex::encode(&req.lp_key),
+            hex::encode(summary.props.get_lp_key())
         ));
     }
 
