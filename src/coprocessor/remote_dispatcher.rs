@@ -354,7 +354,7 @@ impl RemoteContext {
             record_remote_decision(reason, true, None);
             return RemoteDecision::Remote(reason);
         }
-        match self.current_load_state() {
+        match self.refresh_load_state() {
             RemoteLoadState::LocalPreferred => {
                 record_remote_decision(RemoteDecisionReason::CpuIdle, false, self.cpu_ratio());
                 RemoteDecision::Local(RemoteDecisionReason::CpuIdle)
@@ -370,7 +370,7 @@ impl RemoteContext {
         }
     }
 
-    fn current_load_state(&self) -> RemoteLoadState {
+    fn refresh_load_state(&self) -> RemoteLoadState {
         let Some(total_cpu_ratio) = self.cpu_ratio() else {
             return RemoteLoadState::Undecided;
         };
@@ -1281,7 +1281,7 @@ mod tests {
             RemoteDecision::Local(RemoteDecisionReason::CpuIdle)
         );
         assert_eq!(
-            remote_ctx.current_load_state(),
+            remote_ctx.refresh_load_state(),
             RemoteLoadState::LocalPreferred
         );
 
@@ -1291,7 +1291,7 @@ mod tests {
             RemoteDecision::Local(RemoteDecisionReason::CpuIdle)
         );
         assert_eq!(
-            remote_ctx.current_load_state(),
+            remote_ctx.refresh_load_state(),
             RemoteLoadState::LocalPreferred
         );
 
@@ -1301,7 +1301,7 @@ mod tests {
             RemoteDecision::Remote(RemoteDecisionReason::CpuBusy)
         );
         assert_eq!(
-            remote_ctx.current_load_state(),
+            remote_ctx.refresh_load_state(),
             RemoteLoadState::RemoteAllowed
         );
 
@@ -1311,7 +1311,7 @@ mod tests {
             RemoteDecision::Remote(RemoteDecisionReason::CpuBusy)
         );
         assert_eq!(
-            remote_ctx.current_load_state(),
+            remote_ctx.refresh_load_state(),
             RemoteLoadState::RemoteAllowed
         );
     }
@@ -1356,7 +1356,7 @@ mod tests {
             remote_ctx.remote_decision_for_request(200, 1),
             RemoteDecision::Remote(RemoteDecisionReason::NoCpuSignal)
         );
-        assert_eq!(remote_ctx.current_load_state(), RemoteLoadState::Undecided);
+        assert_eq!(remote_ctx.refresh_load_state(), RemoteLoadState::Undecided);
 
         let no_signal_ctx = RemoteContext::new(
             "a".to_string(),
@@ -1381,7 +1381,7 @@ mod tests {
             RemoteDecision::Remote(RemoteDecisionReason::NoCpuSignal)
         );
         assert_eq!(
-            no_signal_ctx.current_load_state(),
+            no_signal_ctx.refresh_load_state(),
             RemoteLoadState::Undecided
         );
     }
@@ -1474,7 +1474,7 @@ mod tests {
             RemoteDecision::Local(RemoteDecisionReason::CpuIdle)
         );
         assert_eq!(
-            remote_ctx.current_load_state(),
+            remote_ctx.refresh_load_state(),
             RemoteLoadState::LocalPreferred
         );
 
@@ -1491,7 +1491,7 @@ mod tests {
             RemoteDecision::Remote(RemoteDecisionReason::CpuBusy)
         );
         assert_eq!(
-            remote_ctx.current_load_state(),
+            remote_ctx.refresh_load_state(),
             RemoteLoadState::RemoteAllowed
         );
     }
