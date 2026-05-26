@@ -88,9 +88,9 @@ columnar/vector/FTS paths, CMEK, and native backup/restore.
 This document is intentionally brief. For deeper topic-specific details, go to
 these feature docs:
 
-- [`doc/features/txn_file.md`](doc/features/txn_file.md)
-- [`doc/features/remote_coprocessor.md`](doc/features/remote_coprocessor.md)
-- [`doc/features/schema_manager.md`](doc/features/schema_manager.md)
-- [`doc/features/rfengine_design.md`](doc/features/rfengine_design.md)
-- [`doc/features/keyspace_level_cpu_throttle.md`](doc/features/keyspace_level_cpu_throttle.md)
-- [`doc/features/blob_store.md`](doc/features/blob_store.md)
+- [`doc/features/txn_file.md`](../features/txn_file.md)
+- [`doc/features/remote_coprocessor.md`](../features/remote_coprocessor.md)
+- [`doc/features/schema_manager.md`](../features/schema_manager.md)
+- [`doc/features/rfengine_design.md`](../features/rfengine_design.md)
+- [`doc/features/keyspace_level_cpu_throttle.md`](../features/keyspace_level_cpu_throttle.md)
+- [`doc/features/blob_store.md`](../features/blob_store.md)

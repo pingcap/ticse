@@ -9,7 +9,7 @@ label: type/bug
 <!-- Thanks for your bug report! Don't worry if you can't fill out all the sections. -->
 
 ### What version of Cloud Storage Engine are you using?
-<!-- You can run `tikv-server --version` -->
+<!-- You can run `tikv-server --version` on a Cloud Storage Engine node. -->
 
 ### What operating system and CPU are you using?
 <!-- If you're using Linux, you can run `cat /proc/cpuinfo` -->

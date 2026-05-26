@@ -1,4 +1,4 @@
-# Deploy Cloud Storage Engine Locally
+# Deploy Cloud Storage Engine locally
 
 This document only covers the minimal local deployment path that has been
 validated end to end:
@@ -46,6 +46,8 @@ Expected binary:
 Build the Cloud Storage Engine server from this repository:
 
 ```bash
+# switch to the root directory of the cloud-storage-engine repo
+cd ../cloud-storage-engine
 make build
 ```
 

@@ -126,7 +126,7 @@ print(client.get(b'foo')) # b'baz'
 
 ### Deploy a cluster with TiUP
 
-You can see [this manual](./doc/deploy.md) of production-like cluster deployment presented by @c4pt0r.
+You can see [this manual](../deploy.md) of production-like cluster deployment presented by @c4pt0r.
 
 ### Build from source
 
@@ -145,7 +145,7 @@ If you want to try the Go client, see [Go Client](https://tikv.org/docs/4.0/refe
 
 ### Security audit
 
-A third-party security auditing was performed by Cure53. See the full report [here](./security/Security-Audit.pdf).
+A third-party security auditing was performed by Cure53. See the full report [here](https://github.com/tikv/tikv/blob/master/security/Security-Audit.pdf).
 
 ### Reporting Security Vulnerabilities
 
@@ -177,7 +177,7 @@ Join the TiKV community on [Slack](https://slack.tidb.io/invite?team=tikv-wg&cha
 
 ## License
 
-TiKV is under the Apache 2.0 license. See the [LICENSE](./LICENSE) file for details.
+TiKV is under the Apache 2.0 license. See the preserved [THIRD-PARTY-LICENSE](../../THIRD-PARTY-LICENSE) file for details.
 
 ## Acknowledgments
 

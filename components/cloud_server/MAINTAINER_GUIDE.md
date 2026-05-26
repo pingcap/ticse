@@ -5,7 +5,7 @@ It focuses on design intent, invariants, and failure behavior.
 It intentionally skips routine API details that are easy to read in code.
 When you need exact struct fields, read the source under `components/cloud_server/src`.
 
-This guide assumes you already understand distributed KV serving and Raft at a high level.
+This guide assumes you already understand distributed storage systems and Raft at a high level.
 It explains how cloud_server wires the cloud engine stack together.
 The goal is to make it safe to change, debug, and extend this component.
 
