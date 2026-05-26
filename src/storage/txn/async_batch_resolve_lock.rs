@@ -1117,7 +1117,7 @@ impl BatchAsyncResolveWorker {
             let inflight_task_count = self.queue.inflight_task_count;
             let max_inflight_batch_count = self.max_inflight_batch_count;
             ASYNC_RESOLVE_LOCK_BG_SCHEDULE_COUNTER_VEC_STATIC
-                .get(AsyncResolveLockBgScheduleType::task_inflight_full)
+                .get(AsyncResolveLockBgScheduleType::task_dropped)
                 .inc();
             self.log_rate_limited("inflight_full", |skipped_log_count| {
                 warn!(
