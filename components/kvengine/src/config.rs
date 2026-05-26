@@ -127,12 +127,12 @@ pub struct Config {
     /// Requests whose estimated blocks size exceeds this threshold still
     /// offload even when the local CPU is currently idle.
     #[online_config(skip)]
-    pub remote_coprocessor_force_offload_blocks_size: usize,
+    pub remote_coprocessor_load_aware_force_blocks_size: usize,
 
     /// Requests whose range count exceeds this higher threshold still offload
     /// even when the local CPU is currently idle.
     #[online_config(skip)]
-    pub remote_coprocessor_force_offload_num_ranges: usize,
+    pub remote_coprocessor_load_aware_force_num_ranges: usize,
 
     /// If enabled, flush large L0 file will split into multiple files.
     #[online_config(skip)]
@@ -253,8 +253,8 @@ impl Default for Config {
             remote_coprocessor_load_aware: false,
             remote_coprocessor_load_aware_idle_threshold: 0.3,
             remote_coprocessor_load_aware_busy_threshold: 0.5,
-            remote_coprocessor_force_offload_blocks_size: 256 * 1024 * 1024,
-            remote_coprocessor_force_offload_num_ranges: 2048 * 4,
+            remote_coprocessor_load_aware_force_blocks_size: 256 * 1024 * 1024,
+            remote_coprocessor_load_aware_force_num_ranges: 2048 * 4,
             flush_split_l0: true,
             txn_file_worker_pool_size: None,
             // 8GB memory per core, 64 * 16MB files consumes 1GB at max.
@@ -313,18 +313,19 @@ impl Config {
                     .into(),
             );
         }
-        if self.remote_coprocessor_force_offload_blocks_size
+        if self.remote_coprocessor_load_aware_force_blocks_size
             < self.remote_coprocessor_min_blocks_size
         {
             return Err(
-                "remote-coprocessor-force-offload-blocks-size must be greater than or equal to \
+                "remote-coprocessor-load-aware-force-blocks-size must be greater than or equal to \
                  remote-coprocessor-min-blocks-size"
                     .into(),
             );
         }
-        if self.remote_coprocessor_force_offload_num_ranges < self.remote_coprocessor_num_ranges {
+        if self.remote_coprocessor_load_aware_force_num_ranges < self.remote_coprocessor_num_ranges
+        {
             return Err(
-                "remote-coprocessor-force-offload-num-ranges must be greater than or equal to \
+                "remote-coprocessor-load-aware-force-num-ranges must be greater than or equal to \
                  remote-coprocessor-num-ranges"
                     .into(),
             );
@@ -377,15 +378,15 @@ mod tests {
     #[test]
     fn test_validate_remote_coprocessor_force_offload_threshold() {
         let mut config = Config::default();
-        config.remote_coprocessor_force_offload_blocks_size =
+        config.remote_coprocessor_load_aware_force_blocks_size =
             config.remote_coprocessor_min_blocks_size - 1;
         assert!(config.validate().is_err());
 
-        config.remote_coprocessor_force_offload_blocks_size =
+        config.remote_coprocessor_load_aware_force_blocks_size =
             config.remote_coprocessor_min_blocks_size;
         config.validate().unwrap();
 
-        config.remote_coprocessor_force_offload_num_ranges =
+        config.remote_coprocessor_load_aware_force_num_ranges =
             config.remote_coprocessor_num_ranges - 1;
         assert!(config.validate().is_err());
     }

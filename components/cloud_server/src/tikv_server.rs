@@ -1077,10 +1077,10 @@ impl TikvServer {
                 .remote_coprocessor_load_aware_busy_threshold,
             self.config
                 .kvengine
-                .remote_coprocessor_force_offload_blocks_size,
+                .remote_coprocessor_load_aware_force_blocks_size,
             self.config
                 .kvengine
-                .remote_coprocessor_force_offload_num_ranges,
+                .remote_coprocessor_load_aware_force_num_ranges,
         );
         copr.set_resource_controller(self.resource_controller.clone());
         let copr_config_manager = copr.config_manager();

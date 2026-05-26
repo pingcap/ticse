@@ -303,8 +303,8 @@ impl<E: Engine> Endpoint<E> {
         remote_cop_load_aware: bool,
         remote_cop_load_aware_idle_threshold: f64,
         remote_cop_load_aware_busy_threshold: f64,
-        remote_cop_force_offload_blocks_size: usize,
-        remote_cop_force_offload_num_ranges: usize,
+        remote_cop_load_aware_force_blocks_size: usize,
+        remote_cop_load_aware_force_num_ranges: usize,
     ) {
         let worker_threads = (SysQuota::cpu_cores_quota() as usize / 4).max(2);
         let pool = Arc::new(
@@ -328,8 +328,8 @@ impl<E: Engine> Endpoint<E> {
             remote_cop_load_aware,
             remote_cop_load_aware_idle_threshold,
             remote_cop_load_aware_busy_threshold,
-            remote_cop_force_offload_blocks_size,
-            remote_cop_force_offload_num_ranges,
+            remote_cop_load_aware_force_blocks_size,
+            remote_cop_load_aware_force_num_ranges,
             self.security_mgr.clone(),
             pool.handle().clone(),
             self.status_addr.clone(),
