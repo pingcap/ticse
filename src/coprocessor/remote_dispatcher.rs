@@ -3,6 +3,7 @@
 use std::{
     collections::VecDeque,
     fmt::Write,
+    mem,
     ops::Deref,
     sync::{
         Arc, RwLock,
@@ -31,6 +32,7 @@ use tikv_util::{
     backoff::ExponentialBackoff,
     deadline::Deadline,
     http::{CONTENT_TYPE_PROTOBUF, HeaderExt},
+    memory::HeapSize,
     retry::sleep_async,
 };
 use tipb::{DagRequest, ExecType, Executor, ExprType::ColumnRef};
@@ -437,35 +439,14 @@ pub(crate) fn try_remote_dag_handler(
     paging_size: Option<u64>,
 ) -> Option<Box<dyn RequestHandler>> {
     let remote_ctx = remote_ctx?;
+    let lazy_remote_pattern =
+        evaluate_remote_dag_static_candidate(dag, req_ctx, &remote_ctx, paging_size)?;
     let start_ts = req_ctx.txn_start_ts.into_inner();
     let snap = snap.cloned()?;
     let worker_addr = remote_ctx
         .cop_worker_provider
         .get(snap.get_keyspace_id(), start_ts)?;
     let keyspace_id = snap.get_keyspace_id();
-    if let Some(paging_size) = paging_size {
-        if is_index_full_scan(dag) && paging_size <= REMOTE_MIN_PAGING_SIZE {
-            // Do not offload index full scan with small paging size because the upper layer
-            // operator may quickly finish the query.
-            return None;
-        }
-    }
-    let lazy_remote_pattern = if let Some(lazy_remote_pattern) = &req_ctx.lazy_remote_pattern {
-        // Dag that extracts lazy remote pattern should be offloaded to remote
-        // coprocessor based on actual execution cost.
-        if !remote_ctx.should_offload(lazy_remote_pattern) {
-            return None;
-        }
-        lazy_remote_pattern
-    } else {
-        let last_executor = dag.get_executors().last().unwrap();
-        if last_executor.has_limit() {
-            // Do not offload coprocessor with limit because the actual cost may be much
-            // smaller.
-            return None;
-        }
-        ""
-    };
     let mut ranges = Vec::with_capacity(req_ctx.ranges.len());
     for ran in &req_ctx.ranges {
         let start = Bytes::copy_from_slice(&ran.start);
@@ -524,28 +505,15 @@ pub(crate) fn try_remote_db9_handler(
     remote_ctx: Option<RemoteContext>,
 ) -> Option<Box<dyn RequestHandler>> {
     let remote_ctx = remote_ctx?;
+    if !is_remote_db9_static_candidate(db9) {
+        return None;
+    }
     let start_ts = req_ctx.txn_start_ts.into_inner();
     let snap = snap.cloned()?;
     let worker_addr = remote_ctx
         .cop_worker_provider
         .get(snap.get_keyspace_id(), start_ts)?;
     let keyspace_id = snap.get_keyspace_id();
-    if db9.has_limit() {
-        return None;
-    }
-    // Index scans require base-table row fetches. The remote snapshot only covers
-    // the index key ranges, and the worker uses StubAccessor::none(), so any
-    // cross-region row fetch silently returns a miss. Reject index scans here to
-    // avoid unpredictable results in production.
-    if matches!(
-        db9.get_scan().get_kind(),
-        Db9ScanKind::Db9ScanKindIndex
-            | Db9ScanKind::Db9ScanKindIndexRange
-            | Db9ScanKind::Db9ScanKindIndexBoundedRange
-            | Db9ScanKind::Db9ScanKindInList
-    ) {
-        return None;
-    }
     let mut ranges = Vec::with_capacity(req_ctx.ranges.len());
     for ran in &req_ctx.ranges {
         let start = Bytes::copy_from_slice(&ran.start);
@@ -624,6 +592,104 @@ fn build_remote_db9_request(
     cop_req.data = db9.write_to_bytes().unwrap();
     cop_req.ranges = req_ctx.ranges.clone().into();
     cop_req
+}
+
+fn estimate_remote_ranges_copy_bytes(req_ctx: &ReqContext) -> usize {
+    let copied_key_bytes = req_ctx
+        .ranges
+        .iter()
+        .map(|range| range.get_start().len() + range.get_end().len())
+        .sum::<usize>();
+    let copied_bytes_ranges_vec = req_ctx.ranges.len() * mem::size_of::<(Bytes, Bytes)>();
+    let copied_key_ranges_vec = req_ctx.ranges.len() * mem::size_of::<KeyRange>();
+
+    // Remote dispatch keeps one `(Bytes, Bytes)` copy for estimation / lock checks
+    // and clones the protobuf ranges again into the remote cop request.
+    req_ctx.context.approximate_heap_size()
+        + copied_key_bytes * 2
+        + copied_bytes_ranges_vec
+        + copied_key_ranges_vec
+}
+
+fn estimate_remote_dispatch_extra_bytes(req_ctx: &ReqContext, serialized_req_len: usize) -> usize {
+    estimate_remote_ranges_copy_bytes(req_ctx) + serialized_req_len
+}
+
+fn evaluate_remote_dag_static_candidate<'a>(
+    dag: &'a DagRequest,
+    req_ctx: &'a ReqContext,
+    remote_ctx: &'a RemoteContext,
+    paging_size: Option<u64>,
+) -> Option<&'a str> {
+    if let Some(paging_size) = paging_size {
+        if is_index_full_scan(dag) && paging_size <= REMOTE_MIN_PAGING_SIZE {
+            // Do not offload index full scan with small paging size because the upper layer
+            // operator may quickly finish the query.
+            return None;
+        }
+    }
+    if let Some(lazy_remote_pattern) = &req_ctx.lazy_remote_pattern {
+        // Dag that extracts lazy remote pattern should be offloaded to remote
+        // coprocessor based on actual execution cost.
+        if !remote_ctx.should_offload(lazy_remote_pattern) {
+            return None;
+        }
+        Some(lazy_remote_pattern)
+    } else {
+        let last_executor = dag.get_executors().last().unwrap();
+        if last_executor.has_limit() {
+            // Do not offload coprocessor with limit because the actual cost may be much
+            // smaller.
+            return None;
+        }
+        Some("")
+    }
+}
+
+fn is_remote_db9_static_candidate(db9: &Db9DagRequest) -> bool {
+    if db9.has_limit() {
+        return false;
+    }
+    // Index scans require base-table row fetches. The remote snapshot only covers
+    // the index key ranges, and the worker uses StubAccessor::none(), so any
+    // cross-region row fetch silently returns a miss. Reject index scans here to
+    // avoid unpredictable results in production.
+    !matches!(
+        db9.get_scan().get_kind(),
+        Db9ScanKind::Db9ScanKindIndex
+            | Db9ScanKind::Db9ScanKindIndexRange
+            | Db9ScanKind::Db9ScanKindIndexBoundedRange
+            | Db9ScanKind::Db9ScanKindInList
+    )
+}
+
+pub(crate) fn estimate_remote_dag_dispatch_extra_bytes(
+    dag: &DagRequest,
+    req_ctx: &ReqContext,
+    remote_ctx: Option<&RemoteContext>,
+    paging_size: Option<u64>,
+) -> usize {
+    let Some(remote_ctx) = remote_ctx else {
+        return 0;
+    };
+    if evaluate_remote_dag_static_candidate(dag, req_ctx, remote_ctx, paging_size).is_none() {
+        return 0;
+    }
+    estimate_remote_dispatch_extra_bytes(req_ctx, dag.compute_size() as usize)
+}
+
+pub(crate) fn estimate_remote_db9_dispatch_extra_bytes(
+    db9: &Db9DagRequest,
+    req_ctx: &ReqContext,
+    remote_ctx: Option<&RemoteContext>,
+) -> usize {
+    let Some(_) = remote_ctx else {
+        return 0;
+    };
+    if !is_remote_db9_static_candidate(db9) {
+        return 0;
+    }
+    estimate_remote_dispatch_extra_bytes(req_ctx, db9.compute_size() as usize)
 }
 
 fn is_index_full_scan(dag: &DagRequest) -> bool {
@@ -1453,6 +1519,59 @@ mod tests {
         assert_eq!(req.get_start_ts(), req_ctx.txn_start_ts.into_inner());
         assert_eq!(req.get_data(), db9.write_to_bytes().unwrap().as_slice());
         assert_eq!(req.get_paging_size(), 0);
+    }
+
+    #[test]
+    fn test_estimate_remote_dispatch_extra_bytes_skips_static_local_requests() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let remote_ctx = RemoteContext::new(
+            "a".to_string(),
+            "b".to_string(),
+            100,
+            2,
+            Duration::from_millis(10),
+            true,
+            0.3,
+            0.5,
+            400,
+            4,
+            Arc::new(security::SecurityManager::default()),
+            runtime.handle().clone(),
+            String::new(),
+        )
+        .unwrap();
+
+        let req_ctx = ReqContext::default_for_test();
+
+        let mut limit_dag = DagRequest::default();
+        limit_dag.mut_executors().push(tipb::Executor::default());
+        limit_dag.mut_executors().last_mut().unwrap().mut_limit();
+        assert_eq!(
+            estimate_remote_dag_dispatch_extra_bytes(&limit_dag, &req_ctx, Some(&remote_ctx), None,),
+            0
+        );
+
+        let mut paging_dag = DagRequest::default();
+        let mut index_scan = tipb::Executor::default();
+        index_scan.set_tp(ExecType::TypeIndexScan);
+        paging_dag.mut_executors().push(index_scan);
+        assert_eq!(
+            estimate_remote_dag_dispatch_extra_bytes(
+                &paging_dag,
+                &req_ctx,
+                Some(&remote_ctx),
+                Some(REMOTE_MIN_PAGING_SIZE),
+            ),
+            0
+        );
+
+        let mut db9 = Db9DagRequest::default();
+        db9.set_codec_version(1);
+        db9.mut_scan().set_kind(Db9ScanKind::Db9ScanKindIndex);
+        assert_eq!(
+            estimate_remote_db9_dispatch_extra_bytes(&db9, &req_ctx, Some(&remote_ctx)),
+            0
+        );
     }
 
     fn new_table_scan_executor(tbl_id: i64, col_ids: Vec<i64>) -> tipb::Executor {
