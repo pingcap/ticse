@@ -416,7 +416,6 @@ impl TotalCpuSubscriberData {
     }
 
     fn update_config(&mut self, config: &Config) {
-        self.cpu_cores = SysQuota::cpu_cores_quota().max(1.0);
         self.monitor
             .set_max_staleness(config.stats_interval.0.saturating_mul(2));
     }
