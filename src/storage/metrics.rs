@@ -276,6 +276,8 @@ make_auto_flush_static_metric! {
 
     pub label_enum AsyncResolveLockBgScheduleType {
         task,
+        task_failed,
+        task_inflight_full,
         txn,
         task_dropped,
         inflight_expired,

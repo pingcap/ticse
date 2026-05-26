@@ -332,43 +332,53 @@ impl Clock {
 /// For one resolve item `(batch_key, start_ts)`, the state flow is:
 ///
 /// ```text
-///                         ┌─────────────────┐
-///                         │ incoming signal │
-///                         └────────┬────────┘
-///                                  │
-///                  ┌───────────────┴───────────────┐
-///                  │ covered by same-key inflight? │
-///                  └───────────┬───────────┬───────┘
-///                              │ yes       │ no
-///                              v           v
-///                    ┌──────────────────┐ ┌────────────────┐
-///                    │ drop duplicate   │ │ pending_by_key │
-///                    └──────────────────┘ └────────┬───────┘
-///                                                  │
-///                         ┌────────────────────────┴────────────────────────┐
-///                         │ merge more statuses with the same batch key     │
-///                         └────────────────────────┬────────────────────────┘
-///                                                  │
-///              ┌───────────────────────────────────┴────────────────────────┐
-///              │ ready to dispatch?                                         │
-///              │ - txn count exceeds limit, or                              │
-///              │ - cleanup tick: min wait reached and no same-key inflight,  │
-///              │ - cleanup tick: max wait reached even with same-key inflight│
-///              └───────────────┬───────────────────────────────┬────────────┘
-///                              │ yes                           │ no
-///                              v                               v
-///                       ┌───────────────┐             ┌──────────────────┐
-///                       │ inflight_by_key│             │ stay pending     │
-///                       └───────┬───────┘             │ or blocking_set  │
-///                               │                     └──────────────────┘
-///                    ┌───────────┴───────────┐
-///                    │ background completes  │
-///                    │ or timeout cleanup    │
-///                    └───────────┬───────────┘
-///                                v
-///                          ┌───────────┐
-///                          │ forgotten │
-///                          └───────────┘
+///                          ┌─────────────────┐
+///                          │ incoming signal │
+///                          └────────┬────────┘
+///                                   │
+///                   ┌───────────────┴───────────────┐
+///                   │ covered by same-key inflight? │
+///                   └───────────┬───────────┬───────┘
+///                               │ yes       │ no
+///                               v           v
+///                     ┌──────────────────┐ ┌────────────────┐
+///                     │ drop duplicate   │ │ pending_by_key │
+///                     └──────────────────┘ └────────┬───────┘
+///                                                   │
+///                          ┌────────────────────────┴────────────────────────┐
+///                          │ merge more statuses with the same batch key     │
+///                          └────────────────────────┬────────────────────────┘
+///                                                   │
+///              ┌────────────────────────────────────┴─────────────────────────┐
+///              │ force dequeue?                                               │
+///              │ - txn count exceeds limit, or                                 │
+///              │ - cleanup tick: max wait reached                              │
+///              └───────────────┬──────────────────────────────────┬────────────┘
+///                              │ yes                              │ no
+///                              v                                  v
+///                 ┌────────────────────────┐       ┌───────────────────────────┐
+///                 │ schedule attempt       │       │ min wait reached, no      │
+///                 │                        │       │ same-key inflight, and    │
+///                 │                        │       │ global inflight has room? │
+///                 └───────────┬────────────┘       └────────────┬──────────────┘
+///                             │                                 │
+///                 ┌───────────┴───────────┐             ┌───────┴────────┐
+///                 │ global inflight full? │             │ yes            │ no
+///                 └───────────┬───────┬───┘             v                v
+///                             │ yes   │ no     ┌────────────────┐ ┌──────────────────┐
+///                             v       v        │ schedule attempt│ │ stay pending     │
+///                    ┌────────────┐ ┌────────────────┐           │ │ or blocking_set  │
+///                    │ drop batch │ │ inflight_by_key│<──────────┘ └──────────────────┘
+///                    └────────────┘ └───────┬────────┘
+///                                           │
+///                                ┌──────────┴───────────┐
+///                                │ background completes │
+///                                │ or timeout cleanup   │
+///                                └──────────┬───────────┘
+///                                           v
+///                                     ┌───────────┐
+///                                     │ forgotten │
+///                                     └───────────┘
 /// ```
 #[derive(Default)]
 pub struct AsyncResolveLockQueue {
@@ -538,10 +548,11 @@ impl AsyncResolveLockQueue {
     ///
     /// Readiness is decided as follows:
     /// - A batch that has waited for less than `min_wait` stays pending.
-    /// - After `min_wait`, a batch is ready if there is no inflight batch with
-    ///   the same key.
-    /// - If there is already inflight work with the same key, the batch stays
-    ///   pending until it has waited for at least `max_wait`.
+    /// - After `min_wait`, a batch is ready if the global inflight limit still
+    ///   has room and there is no inflight batch with the same key.
+    /// - If there is already inflight work with the same key, or the global
+    ///   inflight limit is full, the batch stays pending until it has waited
+    ///   for at least `max_wait`.
     ///
     /// ```text
     ///            now.sub(max_wait)                          now.sub(min_wait)                 now
@@ -557,6 +568,7 @@ impl AsyncResolveLockQueue {
         &mut self,
         min_wait: Duration,
         max_wait: Duration,
+        max_inflight_batch_count: usize,
         ready: &mut Vec<AsyncResolveLockBatch>,
     ) {
         let max_wait = if max_wait < min_wait {
@@ -586,11 +598,17 @@ impl AsyncResolveLockQueue {
                 .pop_front()
                 .expect("front entry must exist");
 
-            // Same-key work is still inflight. Keep this batch pending until
-            // `max_wait` forces it to be dispatched.
-
             let has_inflight = self.inflight_by_key.contains_key(&key);
             let max_wait_reached = max_wait_instant.is_some_and(|inst| first_seen <= inst);
+            let inflight_full =
+                self.inflight_task_count.saturating_add(ready.len()) >= max_inflight_batch_count;
+            if inflight_full && !max_wait_reached {
+                self.region_queue.push_front((key, first_seen));
+                break;
+            }
+
+            // Same-key work is still inflight. Keep this batch pending until
+            // `max_wait` forces it to be dispatched.
             if has_inflight && !max_wait_reached {
                 let previous = self.blocking_set.insert(key, first_seen);
                 debug_assert!(
@@ -604,7 +622,7 @@ impl AsyncResolveLockQueue {
                 debug_assert!(false, "pending batch for queued key must exist");
                 continue;
             };
-            let dequeue_type = if has_inflight {
+            let dequeue_type = if max_wait_reached {
                 AsyncResolveLockDequeueType::reason_max_wait
             } else {
                 AsyncResolveLockDequeueType::reason_min_wait
@@ -616,7 +634,11 @@ impl AsyncResolveLockQueue {
         }
 
         if !self.blocking_set.is_empty() {
-            self.take_ready_batches_from_blocking_set(ready, max_wait_instant);
+            self.take_ready_batches_from_blocking_set(
+                ready,
+                max_wait_instant,
+                max_inflight_batch_count,
+            );
         }
     }
 
@@ -624,14 +646,18 @@ impl AsyncResolveLockQueue {
         &mut self,
         ready: &mut Vec<AsyncResolveLockBatch>,
         max_wait_instant: Option<Instant>,
+        max_inflight_batch_count: usize,
     ) {
         let inflight_by_key = &self.inflight_by_key;
         let pending_by_key = &mut self.pending_by_key;
         let pending_txn_count = &mut self.pending_txn_count;
+        let inflight_task_count = self.inflight_task_count;
         self.blocking_set.retain(|key, first_seen| {
             let has_inflight = inflight_by_key.contains_key(key);
             let max_wait_reached = max_wait_instant.is_some_and(|inst| *first_seen <= inst);
-            if has_inflight && !max_wait_reached {
+            let inflight_full =
+                inflight_task_count.saturating_add(ready.len()) >= max_inflight_batch_count;
+            if (has_inflight || inflight_full) && !max_wait_reached {
                 return true;
             }
 
@@ -640,7 +666,7 @@ impl AsyncResolveLockQueue {
                 return false;
             };
             *pending_txn_count -= batch.txn_count();
-            let dequeue_type = if has_inflight {
+            let dequeue_type = if max_wait_reached {
                 AsyncResolveLockDequeueType::reason_max_wait
             } else {
                 AsyncResolveLockDequeueType::reason_inflight_finished
@@ -810,6 +836,7 @@ pub struct BatchAsyncResolveWorker {
     pending_batch_max_wait: Duration,
     pending_batch_max_txn_count: usize,
     max_pending_batch_count: usize,
+    max_inflight_batch_count: usize,
 
     clock: Clock,
 }
@@ -822,6 +849,7 @@ impl BatchAsyncResolveWorker {
     const DEFAULT_INFLIGHT_CLEANUP_INTERVAL: Duration = Duration::from_secs(5);
     const DEFAULT_PENDING_BATCH_MAX_TXN_COUNT: usize = 512;
     const DEFAULT_MAX_PENDING_BATCH_COUNT: usize = 20 * 1024;
+    const DEFAULT_MAX_INFLIGHT_BATCH_COUNT: usize = 1024;
     const DEFAULT_RATE_LIMITED_LOG_INTERVAL: Duration = Duration::from_secs(1);
 
     pub fn new(
@@ -833,6 +861,7 @@ impl BatchAsyncResolveWorker {
             Self::DEFAULT_PENDING_BATCH_MAX_WAIT,
             Self::DEFAULT_PENDING_BATCH_MAX_TXN_COUNT,
             Self::DEFAULT_MAX_PENDING_BATCH_COUNT,
+            Self::DEFAULT_MAX_INFLIGHT_BATCH_COUNT,
         )
     }
 
@@ -842,6 +871,7 @@ impl BatchAsyncResolveWorker {
         pending_batch_max_wait: Duration,
         pending_batch_max_txn_count: usize,
         max_pending_batch_count: usize,
+        max_inflight_batch_count: usize,
     ) -> (Self, mpsc::Sender<AsyncResolveLockTask>) {
         let (task_tx, task_rx) = mpsc::channel(task_channel_cap);
         let (inflight_complete_tx, inflight_complete_rx) = mpsc::unbounded_channel();
@@ -856,6 +886,7 @@ impl BatchAsyncResolveWorker {
                 pending_batch_max_wait,
                 pending_batch_max_txn_count,
                 max_pending_batch_count,
+                max_inflight_batch_count,
                 rate_limited_log_state_by_event_name: HashMap::default(),
                 last_inflight_cleanup_at: None,
             },
@@ -988,19 +1019,11 @@ impl BatchAsyncResolveWorker {
                         },
                     );
                 }
-                if let Err(err) = result {
-                    let txn_status = completed_batch.as_ref().map(|batch| &batch.txn_status);
+                if result.is_err() {
+                    ASYNC_RESOLVE_LOCK_BG_SCHEDULE_COUNTER_VEC_STATIC
+                        .get(AsyncResolveLockBgScheduleType::task_failed)
+                        .inc();
                     fail::fail_point!("async_batch_resolve_lock_background_task_failed");
-                    self.log_rate_limited("background_task_failed", |skipped_log_count| {
-                        warn!(
-                            "async resolve lock background task failed";
-                            "inflight_token" => ?token,
-                            "region_id" => token.key.region_id,
-                            "txn_status" => ?txn_status,
-                            "error" => ?err,
-                            "skipped_log_count" => skipped_log_count,
-                        );
-                    });
                 }
                 self.update_inflight_queue_size_metric();
             },
@@ -1010,6 +1033,7 @@ impl BatchAsyncResolveWorker {
                 self.queue.take_ready_batches_from_pending(
                     self.pending_batch_wait(),
                     self.pending_batch_max_wait,
+                    self.max_inflight_batch_count,
                     ready_tmp_buf,
                 );
                 for batch in ready_tmp_buf.drain(..) {
@@ -1089,13 +1113,29 @@ impl BatchAsyncResolveWorker {
     where
         S: Fn(AsyncResolveLockBatch, ResolveLockBatchCallback) + Send + Sync + ?Sized,
     {
-        let txn_count = batch.txn_count();
+        if self.queue.inflight_task_count >= self.max_inflight_batch_count {
+            let inflight_task_count = self.queue.inflight_task_count;
+            let max_inflight_batch_count = self.max_inflight_batch_count;
+            ASYNC_RESOLVE_LOCK_BG_SCHEDULE_COUNTER_VEC_STATIC
+                .get(AsyncResolveLockBgScheduleType::task_inflight_full)
+                .inc();
+            self.log_rate_limited("inflight_full", |skipped_log_count| {
+                warn!(
+                    "failed to schedule async resolve lock because inflight batch count reaches the limit";
+                    "inflight_batch_count" => inflight_task_count,
+                    "max_inflight_batch_count" => max_inflight_batch_count,
+                    "txn_status" => ?batch.txn_status,
+                    "skipped_log_count" => skipped_log_count,
+                );
+            });
+            return;
+        }
         ASYNC_RESOLVE_LOCK_BG_SCHEDULE_COUNTER_VEC_STATIC
             .get(AsyncResolveLockBgScheduleType::task)
             .inc();
         ASYNC_RESOLVE_LOCK_BG_SCHEDULE_COUNTER_VEC_STATIC
             .get(AsyncResolveLockBgScheduleType::txn)
-            .inc_by(txn_count as u64);
+            .inc_by(batch.txn_count() as u64);
         let inflight_token = self.queue.mark_inflight(&batch);
         let complete_tx = self.inflight_complete_tx.clone();
         fail::fail_point!("before_async_batch_resolve_lock_schedule");
@@ -1732,7 +1772,7 @@ mod tests {
 
         let mut ready = Vec::new();
         set_queue_now(&mut queue, base + min_wait + Duration::from_secs(1));
-        queue.take_ready_batches_from_pending(min_wait, max_wait, &mut ready);
+        queue.take_ready_batches_from_pending(min_wait, max_wait, usize::MAX, &mut ready);
         assert!(ready.is_empty());
         assert!(queue.region_queue.is_empty());
         assert_eq!(queue.blocking_set.len(), 1);
@@ -1964,7 +2004,7 @@ mod tests {
 
         // case: before min_wait, no pending batch is ready.
         set_queue_now(&mut queue, base + Duration::from_secs(4));
-        queue.take_ready_batches_from_pending(min_wait, max_wait, &mut ready);
+        queue.take_ready_batches_from_pending(min_wait, max_wait, usize::MAX, &mut ready);
         assert!(ready.is_empty());
         assert_eq!(queue.pending_batch_count(), 4);
         assert!(queue.has_pending_batch(&max_wait_ctx));
@@ -1978,7 +2018,7 @@ mod tests {
         // case: max-waited batches are taken even with inflight work, and
         // min-waited batches are taken only when their key has no inflight work.
         set_queue_now(&mut queue, now);
-        queue.take_ready_batches_from_pending(min_wait, max_wait, &mut ready);
+        queue.take_ready_batches_from_pending(min_wait, max_wait, usize::MAX, &mut ready);
         assert_eq!(ready.len(), 2);
         assert_eq!(ready[0].key(), max_wait_key);
         assert_eq!(ready[0].txn_count(), 1);
@@ -2001,7 +2041,7 @@ mod tests {
         // case: after inflight completion, a min-waited retained batch becomes ready.
         ready.clear();
         let _ = queue.complete_inflight(&blocked_token);
-        queue.take_ready_batches_from_pending(min_wait, max_wait, &mut ready);
+        queue.take_ready_batches_from_pending(min_wait, max_wait, usize::MAX, &mut ready);
         assert_eq!(ready.len(), 1);
         assert_eq!(ready[0].key(), blocked_key);
         assert_eq!(ready[0].txn_count(), 1);
@@ -2014,7 +2054,7 @@ mod tests {
 
         // case: a retained batch below min_wait remains pending.
         ready.clear();
-        queue.take_ready_batches_from_pending(min_wait, max_wait, &mut ready);
+        queue.take_ready_batches_from_pending(min_wait, max_wait, usize::MAX, &mut ready);
         assert!(ready.is_empty());
         assert_eq!(queue.pending_batch_count(), 1);
         assert!(queue.has_pending_batch(&not_ready_ctx));
@@ -2024,7 +2064,7 @@ mod tests {
 
         // case: the last retained batch is taken after it reaches min_wait.
         set_queue_now(&mut queue, not_ready_seen + min_wait);
-        queue.take_ready_batches_from_pending(min_wait, max_wait, &mut ready);
+        queue.take_ready_batches_from_pending(min_wait, max_wait, usize::MAX, &mut ready);
         assert_eq!(ready.len(), 1);
         assert_eq!(ready[0].key(), not_ready_key);
         assert_eq!(ready[0].txn_count(), 1);
@@ -2069,7 +2109,7 @@ mod tests {
 
         let mut ready = Vec::new();
         set_queue_now(&mut queue, now);
-        queue.take_ready_batches_from_pending(min_wait, max_wait, &mut ready);
+        queue.take_ready_batches_from_pending(min_wait, max_wait, usize::MAX, &mut ready);
 
         assert_eq!(ready.len(), 1);
         assert_eq!(ready[0].key(), ready_key);
@@ -2106,14 +2146,14 @@ mod tests {
 
         let mut ready = Vec::new();
         set_queue_now(&mut queue, base + min_wait + Duration::from_secs(1));
-        queue.take_ready_batches_from_pending(min_wait, max_wait, &mut ready);
+        queue.take_ready_batches_from_pending(min_wait, max_wait, usize::MAX, &mut ready);
         assert!(ready.is_empty());
         assert!(queue.region_queue.is_empty());
         assert_eq!(queue.blocking_set.len(), 1);
         assert_eq!(blocked_first_seen(&queue, &blocked_key), Some(base));
 
         set_queue_now(&mut queue, base + max_wait);
-        queue.take_ready_batches_from_pending(min_wait, max_wait, &mut ready);
+        queue.take_ready_batches_from_pending(min_wait, max_wait, usize::MAX, &mut ready);
         assert_eq!(ready.len(), 1);
         assert_eq!(ready[0].key(), blocked_key);
         assert_eq!(ready[0].txn_count(), 1);
@@ -2121,10 +2161,132 @@ mod tests {
         assert_eq!(queue.pending_txn_count(), 0);
         assert!(queue.region_queue.is_empty());
         assert!(queue.blocking_set.is_empty());
+
+        // case: blocking batches also count ready batches already taken in the
+        // current tick against the inflight limit.
+        let full_ctx = new_test_req_ctx(2101);
+        let ctx_1 = new_test_req_ctx(2102);
+        let ctx_2 = new_test_req_ctx(2103);
+        let mut queue = AsyncResolveLockQueue::new();
+
+        set_queue_now(&mut queue, base);
+        let key_1 = queue
+            .insert_for_batch(&ctx_1, txn_status(&[(10, 20)]))
+            .unwrap()
+            .0;
+        let key_2 = queue
+            .insert_for_batch(&ctx_2, txn_status(&[(20, 30)]))
+            .unwrap()
+            .0;
+        let inflight_1 = AsyncResolveLockBatch::new(&ctx_1, txn_status(&[(11, 21)]), base);
+        let inflight_2 = AsyncResolveLockBatch::new(&ctx_2, txn_status(&[(21, 31)]), base);
+        let token_1 = queue.mark_inflight(&inflight_1);
+        let token_2 = queue.mark_inflight(&inflight_2);
+
+        let mut ready = Vec::new();
+        set_queue_now(&mut queue, base + min_wait);
+        queue.take_ready_batches_from_pending(min_wait, max_wait, usize::MAX, &mut ready);
+        assert!(ready.is_empty());
+        assert_eq!(queue.blocking_set.len(), 2);
+
+        queue.complete_inflight(&token_1);
+        queue.complete_inflight(&token_2);
+        let full_batch = AsyncResolveLockBatch::new(&full_ctx, txn_status(&[(30, 40)]), base);
+        queue.mark_inflight(&full_batch);
+
+        queue.take_ready_batches_from_pending(min_wait, max_wait, 2, &mut ready);
+        assert_eq!(ready.len(), 1);
+        let ready_key = ready[0].key();
+        assert!(ready_key == key_1 || ready_key == key_2);
+        assert_eq!(queue.pending_batch_count(), 1);
+        assert_eq!(queue.pending_txn_count(), 1);
+        let blocked_key = if ready_key == key_1 { key_2 } else { key_1 };
+        assert_eq!(blocked_first_seen(&queue, &blocked_key), Some(base));
+        assert!(queue.region_queue.is_empty());
+    }
+
+    #[test]
+    fn test_queue_take_ready_batches_waits_when_inflight_full_until_max_wait() {
+        let inflight_ctx = new_test_req_ctx(2001);
+        let pending_ctx = new_test_req_ctx(2002);
+        let base = Instant::now() + Duration::from_secs(60);
+        let min_wait = Duration::from_secs(5);
+        let max_wait = Duration::from_secs(10);
+        let mut queue = AsyncResolveLockQueue::new();
+
+        set_queue_now(&mut queue, base);
+        let pending_key = queue
+            .insert_for_batch(&pending_ctx, txn_status(&[(10, 20)]))
+            .unwrap()
+            .0;
+        let inflight_batch =
+            AsyncResolveLockBatch::new(&inflight_ctx, txn_status(&[(11, 21)]), base);
+        queue.mark_inflight(&inflight_batch);
+
+        let mut ready = Vec::new();
+        set_queue_now(&mut queue, base + min_wait + Duration::from_secs(1));
+        queue.take_ready_batches_from_pending(min_wait, max_wait, 1, &mut ready);
+        assert!(ready.is_empty());
+        assert_eq!(queue.pending_batch_count(), 1);
+        assert_eq!(queue.pending_txn_count(), 1);
+        assert_eq!(queued_front_key(&queue), Some(&pending_key));
+        assert!(queue.blocking_set.is_empty());
+
+        set_queue_now(&mut queue, base + max_wait);
+        queue.take_ready_batches_from_pending(min_wait, max_wait, 1, &mut ready);
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[0].key(), pending_key);
+        assert_eq!(ready[0].txn_count(), 1);
+        assert_eq!(queue.pending_batch_count(), 0);
+        assert_eq!(queue.pending_txn_count(), 0);
+        assert!(queue.region_queue.is_empty());
+        assert!(queue.blocking_set.is_empty());
+
+        // case: ready batches already taken in the current tick consume
+        // inflight slots, so later min-waited batches stay pending.
+        let inflight_ctx = new_test_req_ctx(2101);
+        let ctx_1 = new_test_req_ctx(2102);
+        let ctx_2 = new_test_req_ctx(2103);
+        let ctx_3 = new_test_req_ctx(2104);
+        let mut queue = AsyncResolveLockQueue::new();
+
+        set_queue_now(&mut queue, base);
+        let key_1 = queue
+            .insert_for_batch(&ctx_1, txn_status(&[(10, 20)]))
+            .unwrap()
+            .0;
+        let key_2 = queue
+            .insert_for_batch(&ctx_2, txn_status(&[(20, 30)]))
+            .unwrap()
+            .0;
+        queue
+            .insert_for_batch(&ctx_3, txn_status(&[(30, 40)]))
+            .unwrap();
+        let inflight_batch =
+            AsyncResolveLockBatch::new(&inflight_ctx, txn_status(&[(40, 50)]), base);
+        queue.mark_inflight(&inflight_batch);
+
+        let mut ready = Vec::new();
+        set_queue_now(&mut queue, base + min_wait);
+        queue.take_ready_batches_from_pending(min_wait, max_wait, 2, &mut ready);
+
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[0].key(), key_1);
+        assert_eq!(queue.pending_batch_count(), 2);
+        assert_eq!(queue.pending_txn_count(), 2);
+        assert_eq!(queued_front_key(&queue), Some(&key_2));
+        assert!(queue.blocking_set.is_empty());
     }
 
     fn new_test_worker(
         pending_batch_max_txn_count: usize,
+    ) -> (BatchAsyncResolveWorker, mpsc::Sender<AsyncResolveLockTask>) {
+        new_test_worker_with_max_inflight(pending_batch_max_txn_count, 16)
+    }
+
+    fn new_test_worker_with_max_inflight(
+        pending_batch_max_txn_count: usize,
+        max_inflight_batch_count: usize,
     ) -> (BatchAsyncResolveWorker, mpsc::Sender<AsyncResolveLockTask>) {
         BatchAsyncResolveWorker::new_with_params(
             4,
@@ -2132,6 +2294,7 @@ mod tests {
             Duration::from_secs(20),
             pending_batch_max_txn_count,
             16,
+            max_inflight_batch_count,
         )
     }
 
@@ -2245,6 +2408,10 @@ mod tests {
             worker.max_pending_batch_count,
             BatchAsyncResolveWorker::DEFAULT_MAX_PENDING_BATCH_COUNT
         );
+        assert_eq!(
+            worker.max_inflight_batch_count,
+            BatchAsyncResolveWorker::DEFAULT_MAX_INFLIGHT_BATCH_COUNT
+        );
 
         // case: constructor starts with empty queue and empty rate-limited log state.
         assert_eq!(worker.queue.pending_batch_count(), 0);
@@ -2261,6 +2428,7 @@ mod tests {
         let pending_batch_max_wait = Duration::from_millis(70);
         let pending_batch_max_txn_count = 11;
         let max_pending_batch_count = 13;
+        let max_inflight_batch_count = 17;
 
         let (worker, task_tx) = BatchAsyncResolveWorker::new_with_params(
             task_channel_cap,
@@ -2268,6 +2436,7 @@ mod tests {
             pending_batch_max_wait,
             pending_batch_max_txn_count,
             max_pending_batch_count,
+            max_inflight_batch_count,
         );
 
         // case: the task channel uses the custom capacity.
@@ -2282,6 +2451,7 @@ mod tests {
             pending_batch_max_txn_count
         );
         assert_eq!(worker.max_pending_batch_count, max_pending_batch_count);
+        assert_eq!(worker.max_inflight_batch_count, max_inflight_batch_count);
 
         // case: constructor starts with empty queue and empty rate-limited log state.
         assert_eq!(worker.queue.pending_batch_count(), 0);
@@ -2521,6 +2691,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_worker_loop_once_drops_large_batch_when_inflight_full() {
+        let (mut worker, task_tx) = new_test_worker_with_max_inflight(2, 1);
+        let now = Instant::now();
+        set_worker_now(&mut worker, now);
+        let inflight_ctx = new_test_req_ctx(2001);
+        let ctx = new_test_req_ctx(2002);
+
+        let inflight_batch = AsyncResolveLockBatch::new(&inflight_ctx, txn_status(&[(9, 19)]), now);
+        worker.queue.mark_inflight(&inflight_batch);
+        send_worker_task(
+            &task_tx,
+            ctx.clone(),
+            txn_status(&[(10, 20), (11, 0), (12, 30)]),
+        )
+        .await;
+
+        // case: a batch exceeding the txn-count threshold is forced out of the
+        // pending queue, and schedule rejects it while the inflight cap is full.
+        let (keep_running, scheduled, _callbacks) = run_worker_loop_once(&mut worker).await;
+        assert!(keep_running);
+        assert!(scheduled.is_empty());
+        assert_eq!(worker.queue.pending_batch_count(), 0);
+        assert!(!worker.queue.has_pending_batch(&ctx));
+        assert_eq!(worker.queue.pending_txn_count(), 0);
+        assert_eq!(worker.queue.inflight_task_count(), 1);
+    }
+
+    #[tokio::test]
     async fn test_worker_loop_once_schedules_when_pending_and_new_task_merge_over_threshold() {
         let (mut worker, task_tx) = new_test_worker(3);
         let now = Instant::now();
@@ -2670,6 +2868,37 @@ mod tests {
         assert_eq!(worker.queue.next_inflight_id, 2);
         assert_one_scheduled_batch(&worker.queue, &scheduled, 0, &key_1, &[(10, 20)]);
         assert_one_scheduled_batch(&worker.queue, &scheduled, 1, &key_2, &[(30, 40), (31, 0)]);
+    }
+
+    #[tokio::test]
+    async fn test_worker_loop_once_tick_drops_max_waited_batch_when_inflight_full() {
+        let (mut worker, _task_tx) = new_test_worker_with_max_inflight(8, 1);
+        let base = Instant::now() + Duration::from_secs(60);
+        let inflight_ctx = new_test_req_ctx(2001);
+        let ctx = new_test_req_ctx(2002);
+
+        set_queue_now(&mut worker.queue, base);
+        worker
+            .queue
+            .insert_for_batch(&ctx, txn_status(&[(10, 20)]))
+            .unwrap();
+        let inflight_batch =
+            AsyncResolveLockBatch::new(&inflight_ctx, txn_status(&[(11, 21)]), base);
+        worker.queue.mark_inflight(&inflight_batch);
+
+        let now = base + worker.pending_batch_max_wait;
+        set_queue_now(&mut worker.queue, now);
+        set_worker_now(&mut worker, now);
+
+        // case: max-wait still forces dequeue, but scheduling refuses the batch
+        // while the global inflight cap is full.
+        let (keep_running, scheduled, _callbacks) = run_worker_loop_once_on_tick(&mut worker).await;
+        assert!(keep_running);
+        assert!(scheduled.is_empty());
+        assert_eq!(worker.queue.pending_batch_count(), 0);
+        assert!(!worker.queue.has_pending_batch(&ctx));
+        assert_eq!(worker.queue.pending_txn_count(), 0);
+        assert_eq!(worker.queue.inflight_task_count(), 1);
     }
 
     #[tokio::test]

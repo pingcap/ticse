@@ -2,7 +2,7 @@
 
 // #[PerformanceCriticalPath]
 use collections::HashMap;
-use txn_types::{Key, TimeStamp};
+use txn_types::TimeStamp;
 
 use crate::storage::{
     Snapshot, Statistics,

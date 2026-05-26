@@ -159,7 +159,7 @@ macro_rules! gen_lock {
     (empty) => {
         fn gen_lock(&self) -> crate::storage::txn::latch::Lock {
             let keyspace_id = self.ctx.get_keyspace_id();
-            crate::storage::txn::latch::Lock::new::<Vec<&Key>>(
+            crate::storage::txn::latch::Lock::new::<Vec<&::txn_types::Key>>(
                 keyspace_id,
                 vec![],
                 Some(self.deadline()),
