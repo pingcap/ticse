@@ -332,13 +332,11 @@ impl<E: Engine> Endpoint<E> {
             remote_cop_load_aware_force_num_ranges,
             self.security_mgr.clone(),
             pool.handle().clone(),
+            self.resource_controller
+                .as_ref()
+                .map(|controller| controller.total_cpu_monitor()),
             self.status_addr.clone(),
         );
-        if let Some(remote_ctx) = &self.remote_ctx
-            && let Some(resource_controller) = &self.resource_controller
-        {
-            remote_ctx.set_total_cpu_monitor(resource_controller.total_cpu_monitor());
-        }
         self.remote_pool = Some(pool);
     }
 
@@ -350,9 +348,6 @@ impl<E: Engine> Endpoint<E> {
             self.read_limiter.is_some(),
             controller.get_debug()
         );
-        if let Some(remote_ctx) = &self.remote_ctx {
-            remote_ctx.set_total_cpu_monitor(controller.total_cpu_monitor());
-        }
         self.resource_controller = Some(controller);
     }
 

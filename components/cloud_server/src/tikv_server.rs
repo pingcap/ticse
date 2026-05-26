@@ -1059,6 +1059,7 @@ impl TikvServer {
             self.security_mgr.clone(),
         );
         coprocessor::register_keyspace_cpu_metric();
+        copr.set_resource_controller(self.resource_controller.clone());
         copr.set_remote_url(
             self.config.kvengine.remote_worker_addr.clone(),
             self.config.kvengine.remote_coprocessor_addr.clone(),
@@ -1082,7 +1083,6 @@ impl TikvServer {
                 .kvengine
                 .remote_coprocessor_load_aware_force_num_ranges,
         );
-        copr.set_resource_controller(self.resource_controller.clone());
         let copr_config_manager = copr.config_manager();
 
         // Create server

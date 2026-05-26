@@ -6,7 +6,7 @@ use std::{
     mem,
     ops::Deref,
     sync::{
-        Arc, RwLock,
+        Arc,
         atomic::{AtomicU8, Ordering},
     },
     time::Duration,
@@ -194,10 +194,10 @@ pub struct RemoteContextCore {
     pub runtime: tokio::runtime::Handle,
     pub client: security::HttpClient,
     lazy_remote_patterns: dashmap::DashMap<String, RemotePatternStats>,
-    total_cpu_monitor: RwLock<Option<Arc<TotalCpuMonitor>>>,
+    total_cpu_monitor: Option<Arc<TotalCpuMonitor>>,
     load_state: AtomicU8,
     #[cfg(test)]
-    total_cpu_ratio_override: RwLock<Option<Option<f64>>>,
+    total_cpu_ratio_override: std::sync::RwLock<Option<Option<f64>>>,
     status_addr: String,
 }
 
@@ -263,6 +263,7 @@ impl RemoteContext {
         force_offload_num_ranges: usize,
         security_mgr: Arc<SecurityManager>,
         runtime: tokio::runtime::Handle,
+        total_cpu_monitor: Option<Arc<TotalCpuMonitor>>,
         status_addr: String,
     ) -> Option<Self> {
         if remote_worker_url.is_empty() && cop_worker_url.is_empty() {
@@ -292,17 +293,13 @@ impl RemoteContext {
                 runtime,
                 client,
                 lazy_remote_patterns,
-                total_cpu_monitor: RwLock::new(None),
+                total_cpu_monitor,
                 load_state: AtomicU8::new(REMOTE_LOAD_STATE_UNDECIDED),
                 #[cfg(test)]
-                total_cpu_ratio_override: RwLock::new(None),
+                total_cpu_ratio_override: std::sync::RwLock::new(None),
                 status_addr,
             }),
         })
-    }
-
-    pub fn set_total_cpu_monitor(&self, monitor: Arc<TotalCpuMonitor>) {
-        *self.total_cpu_monitor.write().unwrap() = Some(monitor);
     }
 
     #[cfg(test)]
@@ -405,8 +402,6 @@ impl RemoteContext {
         }
 
         self.total_cpu_monitor
-            .read()
-            .unwrap()
             .as_ref()
             .and_then(|monitor| monitor.ratio())
     }
@@ -1155,6 +1150,7 @@ mod tests {
             4,
             Arc::new(security::SecurityManager::default()),
             runtime.handle().clone(),
+            None,
             String::new(),
         )
         .unwrap();
@@ -1274,6 +1270,7 @@ mod tests {
             4,
             Arc::new(security::SecurityManager::default()),
             runtime.handle().clone(),
+            None,
             String::new(),
         )
         .unwrap();
@@ -1335,6 +1332,7 @@ mod tests {
             4,
             Arc::new(security::SecurityManager::default()),
             runtime.handle().clone(),
+            None,
             String::new(),
         )
         .unwrap();
@@ -1373,6 +1371,7 @@ mod tests {
             4,
             Arc::new(security::SecurityManager::default()),
             runtime.handle().clone(),
+            None,
             String::new(),
         )
         .unwrap();
@@ -1403,6 +1402,7 @@ mod tests {
             4,
             Arc::new(security::SecurityManager::default()),
             runtime.handle().clone(),
+            None,
             String::new(),
         )
         .unwrap();
@@ -1417,6 +1417,10 @@ mod tests {
     #[test]
     fn test_load_aware_remote_offload_uses_resource_control_total_cpu_signal() {
         let runtime = tokio::runtime::Runtime::new().unwrap();
+        let mut resource_control_config = resource_control::Config::default();
+        resource_control_config.enabled = true;
+        resource_control_config.stats_interval = ReadableDuration(Duration::from_secs(1));
+        let resource_controller = ResourceController::new(resource_control_config.clone());
         let remote_ctx = RemoteContext::new(
             "a".to_string(),
             "b".to_string(),
@@ -1430,14 +1434,10 @@ mod tests {
             4,
             Arc::new(security::SecurityManager::default()),
             runtime.handle().clone(),
+            Some(resource_controller.total_cpu_monitor()),
             String::new(),
         )
         .unwrap();
-
-        let mut resource_control_config = resource_control::Config::default();
-        resource_control_config.enabled = true;
-        resource_control_config.stats_interval = ReadableDuration(Duration::from_secs(1));
-        let resource_controller = ResourceController::new(resource_control_config.clone());
         let total_cpu_subscriber = TotalCpuSubscriber::new(
             resource_controller.total_cpu_monitor(),
             resource_control_config.clone(),
@@ -1448,7 +1448,6 @@ mod tests {
             },
             Box::new(total_cpu_subscriber),
         );
-        remote_ctx.set_total_cpu_monitor(resource_controller.total_cpu_monitor());
 
         let publisher = resource_controller.publisher();
         let publish_total_cpu = |cpu_time: f64| {
@@ -1537,6 +1536,7 @@ mod tests {
             4,
             Arc::new(security::SecurityManager::default()),
             runtime.handle().clone(),
+            None,
             String::new(),
         )
         .unwrap();
