@@ -6,6 +6,7 @@ use std::{
     future::Future,
     iter::FromIterator,
     marker::PhantomData,
+    mem,
     ops::Deref,
     sync::{
         Arc,
@@ -22,7 +23,10 @@ use anyhow::anyhow;
 use api_version::{KvFormat, dispatch_api_version};
 use async_stream::try_stream;
 use concurrency_manager::ConcurrencyManager;
-use futures::{channel::mpsc, prelude::*};
+use futures::{
+    channel::{mpsc, oneshot},
+    prelude::*,
+};
 use futures_util::future::try_join_all;
 use kvengine::{
     SnapAccess,
@@ -64,6 +68,7 @@ use tikv_kv::{ExtraRegionOverride, SnapshotExt};
 use tikv_util::{
     codec::bytes::encode_bytes,
     deadline::set_deadline_exceeded_busy_error,
+    memory::{MemoryQuota, OwnedAllocated},
     quota_limiter::{CpuObserveFuture, QuotaLimiter},
     store::find_peer,
     sys::SysQuota,
@@ -137,6 +142,9 @@ pub struct Endpoint<E: Engine> {
     /// The concurrency limiter of the coprocessor.
     semaphore: Option<Arc<Semaphore>>,
 
+    /// The memory quota for coprocessor requests.
+    memory_quota: Arc<MemoryQuota>,
+
     concurrency_manager: ConcurrencyManager,
 
     region_info_accessor: Option<RegionInfoAccessor>,
@@ -207,15 +215,14 @@ impl<E: Engine> Endpoint<E> {
         overload_protector: Option<OverloadProtector>,
         security_mgr: Arc<SecurityManager>,
     ) -> Self {
-        // FIXME: When yatp is used, we need to limit coprocessor requests in progress
-        // to avoid using too much memory. However, if there are a number of large
-        // requests, small requests will still be blocked. This needs to be improved.
         let semaphore = match &read_pool {
             ReadPoolHandle::Yatp { .. } => {
                 Some(Arc::new(Semaphore::new(cfg.end_point_max_concurrency)))
             }
             _ => None,
         };
+        let memory_quota = Arc::new(MemoryQuota::new(cfg.end_point_memory_quota.0 as _));
+        register_coprocessor_memory_quota_metrics(memory_quota.clone());
         let status_addr = if cfg.advertise_status_addr.is_empty() {
             cfg.status_addr.clone()
         } else {
@@ -224,6 +231,7 @@ impl<E: Engine> Endpoint<E> {
         Self {
             read_pool,
             semaphore,
+            memory_quota,
             concurrency_manager,
             region_info_accessor,
             resource_tag_factory,
@@ -248,7 +256,10 @@ impl<E: Engine> Endpoint<E> {
     }
 
     pub fn config_manager(&self) -> Box<dyn ConfigManager> {
-        Box::new(CopConfigManager::new(self.max_resp_size.clone()))
+        Box::new(CopConfigManager::new(
+            self.max_resp_size.clone(),
+            self.memory_quota.clone(),
+        ))
     }
 
     pub fn set_remote_url(
@@ -1180,7 +1191,7 @@ impl<E: Engine> Endpoint<E> {
         let priority = req_ctx.context.get_priority();
         let keyspace_id = req_ctx.context.keyspace_id;
         let task_id = req_ctx.build_task_id();
-        let key_ranges = req_ctx
+        let key_ranges: Vec<_> = req_ctx
             .ranges
             .iter()
             .map(|key_range| (key_range.get_start().to_vec(), key_range.get_end().to_vec()))
@@ -1188,8 +1199,10 @@ impl<E: Engine> Endpoint<E> {
         let resource_tag = self
             .resource_tag_factory
             .new_tag_with_key_ranges(&req_ctx.context, key_ranges);
+        let mut allocated_bytes = resource_tag.approximate_heap_size();
         // box the tracker so that moving it is cheap.
         let tracker = Box::new(Tracker::new(req_ctx, r.req_tag, self.slow_log_threshold));
+        allocated_bytes += tracker.approximate_mem_size();
 
         let remote_ctx = self.remote_ctx.clone();
         let (resource_enabled, resource_dry_run, resource_debug) = self
@@ -1217,27 +1230,33 @@ impl<E: Engine> Endpoint<E> {
             (None, None, None)
         };
         let tracker_token = get_tls_tracker_token();
-        let res = self
-            .read_pool
-            .spawn_handle(
-                Self::handle_unary_request_impl(
-                    self.semaphore.clone(),
-                    tracker,
-                    r.handler_builder,
-                    remote_ctx,
-                    tracker_token,
-                    resource_publisher,
-                    read_limiter,
-                    keyspace_read_limiter,
-                    resource_dry_run,
-                    resource_debug,
-                )
-                .in_resource_metering_tag(resource_tag),
-                priority,
-                task_id,
-            )
-            .map_err(|_| Error::MaxPendingTasksExceeded);
-        TrackedFuture::new(async move { res.await? })
+        let (tx, rx) = oneshot::channel();
+        let future = Self::handle_unary_request_impl(
+            self.semaphore.clone(),
+            tracker,
+            r.handler_builder,
+            remote_ctx,
+            tracker_token,
+            resource_publisher,
+            read_limiter,
+            keyspace_read_limiter,
+            resource_dry_run,
+            resource_debug,
+        )
+        .in_resource_metering_tag(resource_tag)
+        .map(|res| {
+            let _ = tx.send(res);
+        });
+        let res = self.read_pool_spawn_with_memory_quota_check(
+            allocated_bytes,
+            future,
+            priority,
+            task_id,
+        );
+        TrackedFuture::new(async move {
+            res?;
+            rx.map_err(|_| Error::MaxPendingTasksExceeded).await?
+        })
     }
 
     /// Parses and handles a unary request. Returns a future that will never
@@ -1530,7 +1549,7 @@ impl<E: Engine> Endpoint<E> {
         let req_ctx = r.req_ctx;
         let (tx, rx) = mpsc::channel::<Result<coppb::Response>>(self.stream_channel_size);
         let priority = req_ctx.context.get_priority();
-        let key_ranges = req_ctx
+        let key_ranges: Vec<_> = req_ctx
             .ranges
             .iter()
             .map(|key_range| (key_range.get_start().to_vec(), key_range.get_end().to_vec()))
@@ -1538,26 +1557,21 @@ impl<E: Engine> Endpoint<E> {
         let resource_tag = self
             .resource_tag_factory
             .new_tag_with_key_ranges(&req_ctx.context, key_ranges);
+        let mut allocated_bytes = resource_tag.approximate_heap_size();
         let task_id = req_ctx.build_task_id();
         let tracker = Box::new(Tracker::new(req_ctx, r.req_tag, self.slow_log_threshold));
+        allocated_bytes += tracker.approximate_mem_size();
 
-        self.read_pool
-            .spawn(
-                Self::handle_stream_request_impl(
-                    self.semaphore.clone(),
-                    tracker,
-                    r.handler_builder,
-                )
+        let future =
+            Self::handle_stream_request_impl(self.semaphore.clone(), tracker, r.handler_builder)
                 .in_resource_metering_tag(resource_tag)
                 .then(futures::future::ok::<_, mpsc::SendError>)
                 .forward(tx)
                 .unwrap_or_else(|e| {
                     warn!("coprocessor stream send error"; "error" => %e);
-                }),
-                priority,
-                task_id,
-            )
-            .map_err(|_| Error::MaxPendingTasksExceeded)?;
+                });
+
+        self.read_pool_spawn_with_memory_quota_check(allocated_bytes, future, priority, task_id)?;
         Ok(rx)
     }
 
@@ -1607,6 +1621,13 @@ impl<E: Engine> Endpoint<E> {
         let check_mem_res = Endpoint::<E>::check_memory_locks(&self.concurrency_manager, &req_ctx);
         let priority = req_ctx.context.get_priority();
         let task_id = req_ctx.build_task_id();
+        // Legacy path from
+        // https://github.com/tidbcloud/cloud-storage-engine/pull/698,
+        // superseded by the HTTP-based `RemoteDagDispatcher` in
+        // https://github.com/tidbcloud/cloud-storage-engine/pull/1096. No
+        // production traffic reaches it today, so it does not go through
+        // `read_pool_spawn_with_memory_quota_check` and stays exempt from
+        // the coprocessor memory quota.
         let res = self
             .read_pool
             .spawn_handle(
@@ -1641,6 +1662,28 @@ impl<E: Engine> Endpoint<E> {
                 Err(e) => make_error_delegate_response(e),
             }
         }
+    }
+
+    fn read_pool_spawn_with_memory_quota_check<F>(
+        &self,
+        mut allocated_bytes: usize,
+        future: F,
+        priority: kvrpcpb::CommandPri,
+        task_id: u64,
+    ) -> Result<()>
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        allocated_bytes += mem::size_of_val(&future);
+        let mut owned_quota = OwnedAllocated::new(self.memory_quota.clone());
+        owned_quota.alloc(allocated_bytes)?;
+        let fut = future.map(move |_| {
+            // Release quota after handle completed.
+            drop(owned_quota);
+        });
+        self.read_pool
+            .spawn(fut, priority, task_id)
+            .map_err(|_| Error::MaxPendingTasksExceeded)
     }
 }
 
@@ -2031,6 +2074,15 @@ macro_rules! make_error_response_common {
                 errorpb.set_server_is_busy(server_is_busy_err);
                 $resp.set_region_error(errorpb);
             }
+            Error::MemoryQuotaExceeded => {
+                $tag = "memory_quota_exceeded";
+                let mut server_is_busy_err = errorpb::ServerIsBusy::default();
+                server_is_busy_err.set_reason($e.to_string());
+                let mut errorpb = errorpb::Error::default();
+                errorpb.set_message($e.to_string());
+                errorpb.set_server_is_busy(server_is_busy_err);
+                $resp.set_region_error(errorpb);
+            }
             Error::Other(_) => {
                 $tag = "other";
                 warn!("unexpected other error encountered processing coprocessor task";
@@ -2120,6 +2172,15 @@ fn make_error_delegate_response(e: Error) -> coppb::DelegateResponse {
         Error::InvalidMaxTsUpdate(_) => {
             tag = "invalid_max_ts_update";
             resp.set_other_error(e.to_string());
+        }
+        Error::MemoryQuotaExceeded => {
+            tag = "memory_quota_exceeded";
+            let mut server_is_busy_err = errorpb::ServerIsBusy::default();
+            server_is_busy_err.set_reason(e.to_string());
+            let mut errorpb = errorpb::Error::default();
+            errorpb.set_message(e.to_string());
+            errorpb.set_server_is_busy(server_is_busy_err);
+            resp.set_region_error(errorpb);
         }
     };
     COPR_REQ_ERROR.with_label_values(&[tag]).inc();
@@ -4391,6 +4452,181 @@ mod tests {
             assert_eq!(key, b"key".to_vec());
             true
         });
+    }
+
+    #[test]
+    fn test_memory_quota() {
+        let engine = TestEngineBuilder::new().build().unwrap();
+        let read_pool = ReadPool::from(build_read_pool_for_test(
+            &CoprReadPoolConfig::default_for_test(),
+            engine,
+        ));
+        let cm = ConcurrencyManager::new(1.into());
+        let copr = Endpoint::<RocksEngine>::new(
+            &Config::default(),
+            read_pool.handle(),
+            cm,
+            None,
+            ResourceTagFactory::new_for_test(),
+            Arc::new(QuotaLimiter::default()),
+            None,
+            Arc::new(SecurityManager::default()),
+        );
+
+        // By default, coprocessor does not return memory quota exceeded error.
+        {
+            let handler_builder = Box::new(|_, _: &_| {
+                Ok(UnaryFixture::new(Ok(coppb::Response::default())).into_boxed())
+            });
+            let r = ParseCopRequestResult::default_for_test(handler_builder);
+            let resp = block_on(copr.handle_unary_request(r)).unwrap();
+            assert!(!resp.has_region_error(), "{:?}", resp);
+        }
+
+        // Trigger memory quota exceeded error.
+        copr.memory_quota.set_capacity(1);
+        {
+            let handler_builder = Box::new(|_, _: &_| {
+                Ok(UnaryFixture::new(Ok(coppb::Response::default())).into_boxed())
+            });
+            let r = ParseCopRequestResult::default_for_test(handler_builder);
+            let res = block_on(copr.handle_unary_request(r));
+            assert!(res.is_err(), "{:?}", res);
+            let resp = make_error_response(res.unwrap_err());
+            assert_eq!(resp.get_data().len(), 0);
+            let region_err = resp.get_region_error();
+            assert!(
+                region_err
+                    .get_server_is_busy()
+                    .reason
+                    .contains("exceeding memory quota"),
+                "{:?}",
+                region_err.get_server_is_busy().reason
+            );
+        }
+    }
+
+    // End-to-end: drive `end-point-memory-quota` through the real
+    // CopConfigManager (the one Endpoint hands out), then exercise both the
+    // admit-and-release and the reject paths. Guards the full online-config
+    // wiring plus the OwnedAllocated drop contract (in_use must return to 0
+    // after every request, on either path).
+    #[test]
+    fn test_memory_quota_via_online_config() {
+        use std::collections::HashMap;
+
+        use online_config::{ConfigChange, ConfigValue};
+
+        let engine = TestEngineBuilder::new().build().unwrap();
+        let read_pool = ReadPool::from(build_read_pool_for_test(
+            &CoprReadPoolConfig::default_for_test(),
+            engine,
+        ));
+        let cm = ConcurrencyManager::new(1.into());
+        let copr = Endpoint::<RocksEngine>::new(
+            &Config::default(),
+            read_pool.handle(),
+            cm,
+            None,
+            ResourceTagFactory::new_for_test(),
+            Arc::new(QuotaLimiter::default()),
+            None,
+            Arc::new(SecurityManager::default()),
+        );
+
+        let make_req = || {
+            let handler_builder = Box::new(|_, _: &_| {
+                Ok(UnaryFixture::new(Ok(coppb::Response::default())).into_boxed())
+            });
+            ParseCopRequestResult::default_for_test(handler_builder)
+        };
+
+        // Default quota admits the request and releases it on completion.
+        let resp = block_on(copr.handle_unary_request(make_req())).unwrap();
+        assert!(!resp.has_region_error(), "{:?}", resp);
+        assert_eq!(
+            copr.memory_quota.in_use(),
+            0,
+            "OwnedAllocated must release bytes on success"
+        );
+
+        // Drive a 1-byte quota through the online-config dispatch path.
+        let mut change: ConfigChange = HashMap::new();
+        change.insert("end_point_memory_quota".to_owned(), ConfigValue::Size(1));
+        let mut cfg_mgr = copr.config_manager();
+        cfg_mgr.dispatch(change).unwrap();
+        assert_eq!(copr.memory_quota.capacity(), 1);
+
+        // Rejection path: `ServerIsBusy` with "exceeding memory quota".
+        let res = block_on(copr.handle_unary_request(make_req()));
+        let resp = make_error_response(res.unwrap_err());
+        assert_eq!(resp.get_data().len(), 0);
+        let region_err = resp.get_region_error();
+        assert!(
+            region_err
+                .get_server_is_busy()
+                .reason
+                .contains("exceeding memory quota"),
+            "{:?}",
+            region_err.get_server_is_busy().reason
+        );
+        assert_eq!(
+            copr.memory_quota.in_use(),
+            0,
+            "rejected admission must not leave bytes accounted"
+        );
+
+        // Raising the cap via the same online-config path resumes traffic.
+        let mut change: ConfigChange = HashMap::new();
+        change.insert(
+            "end_point_memory_quota".to_owned(),
+            ConfigValue::Size(tikv_util::config::ReadableSize::mb(64).0),
+        );
+        cfg_mgr.dispatch(change).unwrap();
+        assert_eq!(
+            copr.memory_quota.capacity(),
+            tikv_util::config::ReadableSize::mb(64).0 as usize
+        );
+        let resp = block_on(copr.handle_unary_request(make_req())).unwrap();
+        assert!(!resp.has_region_error(), "{:?}", resp);
+        assert_eq!(copr.memory_quota.in_use(), 0);
+    }
+
+    // Admission rejection on the stream path. `test_memory_quota` only covers
+    // the unary path, so a regression in `handle_stream_request`'s
+    // `read_pool_spawn_with_memory_quota_check` call would otherwise slip
+    // through.
+    #[test]
+    fn test_memory_quota_stream_path() {
+        let engine = TestEngineBuilder::new().build().unwrap();
+        let read_pool = ReadPool::from(build_read_pool_for_test(
+            &CoprReadPoolConfig::default_for_test(),
+            engine,
+        ));
+        let cm = ConcurrencyManager::new(1.into());
+        let copr = Endpoint::<RocksEngine>::new(
+            &Config::default(),
+            read_pool.handle(),
+            cm,
+            None,
+            ResourceTagFactory::new_for_test(),
+            Arc::new(QuotaLimiter::default()),
+            None,
+            Arc::new(SecurityManager::default()),
+        );
+        copr.memory_quota.set_capacity(1);
+
+        let handler_builder = Box::new(|_, _: &_| {
+            Ok(StreamFixture::new(vec![Ok(coppb::Response::default())]).into_boxed())
+        });
+        let r = ParseCopRequestResult::default_for_test(handler_builder);
+        let res = copr.handle_stream_request(r);
+        assert!(
+            matches!(res, Err(Error::MemoryQuotaExceeded)),
+            "stream admission should reject with MemoryQuotaExceeded, got {:?}",
+            res.err()
+        );
+        assert_eq!(copr.memory_quota.in_use(), 0);
     }
 
     #[test]
