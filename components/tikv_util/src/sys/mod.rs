@@ -18,6 +18,8 @@ use std::{
 use fail::fail_point;
 #[cfg(target_os = "linux")]
 use lazy_static::lazy_static;
+#[cfg(target_os = "linux")]
+use mountinfo::MountInfo;
 use sysinfo::RefreshKind;
 pub use sysinfo::{CpuExt, DiskExt, NetworkExt, ProcessExt, SystemExt};
 
@@ -232,38 +234,28 @@ pub fn path_in_diff_mount_point(path1: impl AsRef<Path>, path2: impl AsRef<Path>
     if empty_path(path1) || empty_path(path2) {
         return false;
     }
-    let get_mount = |path| -> std::io::Result<_> {
-        let mounts = std::fs::File::open("/proc/mounts")?;
-        let mount_point = get_path_mount_point(Box::new(std::io::BufReader::new(mounts)), path);
-        Ok(mount_point)
+
+    let mounts = match MountInfo::new() {
+        Ok(mounts) => mounts,
+        Err(error) => {
+            warn!("Get mount info error, {}", error);
+            return false;
+        }
     };
 
-    match (get_mount(path1), get_mount(path2)) {
-        (Err(error), _) => {
-            warn!(
-                "Get mount point error for path {}, {}",
-                path1.display(),
-                error
-            );
-            false
-        }
-        (_, Err(error)) => {
-            warn!(
-                "Get mount point error for path {}, {}",
-                path2.display(),
-                error
-            );
-            false
-        }
-        (Ok(None), _) => {
+    match (
+        get_path_mount_point(&mounts, path1),
+        get_path_mount_point(&mounts, path2),
+    ) {
+        (None, _) => {
             warn!("No mount point for {}", path1.display());
             false
         }
-        (_, Ok(None)) => {
+        (_, None) => {
             warn!("No mount point for {}", path2.display());
             false
         }
-        (Ok(Some(mount1)), Ok(Some(mount2))) => mount1 != mount2,
+        (Some(mount1), Some(mount2)) => mount1 != mount2,
     }
 }
 
@@ -273,48 +265,24 @@ pub fn path_in_diff_mount_point(_path1: impl AsRef<Path>, _path2: impl AsRef<Pat
 }
 
 #[cfg(target_os = "linux")]
-fn get_path_mount_point(mounts: Box<dyn std::io::BufRead>, path: &Path) -> Option<String> {
-    use std::io::BufRead;
+fn get_path_mount_point<'a>(mounts: &'a MountInfo, path: &Path) -> Option<&'a Path> {
+    find_mount_point(
+        mounts
+            .mounting_points
+            .iter()
+            .map(|mount| mount.path.as_path()),
+        path,
+    )
+}
 
-    // (fs_file, mount point)
-    let mut result = None;
-    // Each filesystem is described on a separate line. Fields on each line are
-    // separated by tabs or spaces. Lines starting with '#' are comments.
-    // Blank lines are ignored.
-    // See man 5 fstab.
-    for line in mounts.lines() {
-        let line = match line {
-            Ok(line) => line,
-            Err(error) => {
-                warn!("fail to read mounts line, error {}", error);
-                continue;
-            }
-        };
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-
-        let mut field_index = 0;
-        for field in line.split(&[' ', '\t']) {
-            if field.is_empty() {
-                continue;
-            }
-            if field_index == 1 {
-                if path.starts_with(field)
-                    && result
-                        .as_ref()
-                        .map_or(0, |current: &(String, String)| current.0.len())
-                        < field.len()
-                {
-                    result = Some((field.to_owned(), line.clone()));
-                }
-                break;
-            }
-            field_index += 1;
-        }
-    }
-
-    result.map(|(_, line)| line)
+#[cfg(target_os = "linux")]
+fn find_mount_point<'a>(
+    mount_points: impl Iterator<Item = &'a Path>,
+    path: &Path,
+) -> Option<&'a Path> {
+    mount_points
+        .filter(|mount_point| path.starts_with(mount_point))
+        .max_by_key(|mount_point| mount_point.as_os_str().len())
 }
 
 pub fn set_memory_usage_for_test(usage: u64) {
@@ -323,6 +291,8 @@ pub fn set_memory_usage_for_test(usage: u64) {
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
+    use std::path::PathBuf;
+
     use super::*;
 
     #[test]
@@ -342,5 +312,43 @@ mod tests {
         let (normal_path1, normal_path2) = ("/", "/");
         let result = path_in_diff_mount_point(normal_path1, normal_path2);
         assert_eq!(result, false);
+    }
+
+    #[test]
+    fn test_find_mount_point_prefers_longest_matching_mount() {
+        let mount_points = [
+            PathBuf::from("/"),
+            PathBuf::from("/var"),
+            PathBuf::from("/var/lib"),
+            PathBuf::from("/var/lib/tikv"),
+        ];
+
+        let mount_point = find_mount_point(
+            mount_points.iter().map(PathBuf::as_path),
+            Path::new("/var/lib/tikv/data"),
+        );
+        assert_eq!(mount_point, Some(Path::new("/var/lib/tikv")));
+    }
+
+    #[test]
+    fn test_find_mount_point_uses_component_boundaries() {
+        let mount_points = [PathBuf::from("/"), PathBuf::from("/data2")];
+
+        let mount_point = find_mount_point(
+            mount_points.iter().map(PathBuf::as_path),
+            Path::new("/data21/log"),
+        );
+        assert_eq!(mount_point, Some(Path::new("/")));
+    }
+
+    #[test]
+    fn test_find_mount_point_keeps_relative_paths_unmatched() {
+        let mount_points = [PathBuf::from("/"), PathBuf::from("/var")];
+
+        let mount_point = find_mount_point(
+            mount_points.iter().map(PathBuf::as_path),
+            Path::new("relative/path"),
+        );
+        assert_eq!(mount_point, None);
     }
 }
