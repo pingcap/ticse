@@ -3737,6 +3737,7 @@ mod tests {
         let mut mk = kvenginepb::MasterKey::default();
         mk.vendor = config.vendor;
         mk.ciphertext = master_key_ciphertext.to_vec();
+        cloud_encryption::set_master_key_encryption_context(&mut mk, &config.encryption_context);
         meta.set_master_key(mk);
         meta.mut_current().set_data_key_id(data_key_id);
 
