@@ -33,6 +33,8 @@ pub const DEFAULT_SOFT_REGION_MEM_USAGE_LIMIT_MB: u64 = 256;
 pub const DEFAULT_HARD_REGION_MEM_USAGE_LIMIT_MB: u64 = 512;
 pub const DEFAULT_MAX_REGION_SPEED_LIMIT_MB_PER_SEC: u64 = 50;
 pub const DEFAULT_MIN_REGION_SPEED_LIMIT_MB_PER_SEC: u64 = 1;
+pub const LOAD_AWARE_RATIO_LOWER_BOUND: f64 = 0.0;
+pub const LOAD_AWARE_RATIO_UPPER_BOUND: f64 = 1.0;
 
 pub const DEFAULT_FD_CACHE_CAPCITY: usize = 200000;
 
@@ -292,13 +294,16 @@ impl Default for Config {
 
 impl Config {
     pub fn validate(&self) -> Result<(), Box<dyn Error>> {
-        if !(0.0..1.0).contains(&self.remote_coprocessor_load_aware_idle_threshold) {
+        if !(LOAD_AWARE_RATIO_LOWER_BOUND..LOAD_AWARE_RATIO_UPPER_BOUND)
+            .contains(&self.remote_coprocessor_load_aware_idle_threshold)
+        {
             return Err(
                 "remote-coprocessor-load-aware-idle-threshold must be in [0.0, 1.0)".into(),
             );
         }
-        if !(0.0..=1.0).contains(&self.remote_coprocessor_load_aware_busy_threshold)
-            || self.remote_coprocessor_load_aware_busy_threshold == 0.0
+        if !(LOAD_AWARE_RATIO_LOWER_BOUND..=LOAD_AWARE_RATIO_UPPER_BOUND)
+            .contains(&self.remote_coprocessor_load_aware_busy_threshold)
+            || self.remote_coprocessor_load_aware_busy_threshold == LOAD_AWARE_RATIO_LOWER_BOUND
         {
             return Err(
                 "remote-coprocessor-load-aware-busy-threshold must be in (0.0, 1.0]".into(),
