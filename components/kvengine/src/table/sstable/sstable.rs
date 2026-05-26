@@ -25,7 +25,7 @@ use crate::{
     ia::{ia_auto_file::IaAutoFile, ia_file::IaFile, types::FileSegmentIdent},
     metrics::{
         ENGINE_SST_BLOCK_CACHE_ACCESS, ENGINE_SST_BLOCK_CACHE_INSERT_BYTES,
-        ENGINE_SST_CRYPT_DURATION_STATIC,
+        ENGINE_SST_CRYPT_DURATION_STATIC, SstBlockCacheAccessResultKind, SstBlockCacheCallerKind,
     },
     next_version, next_version_async,
     table::{
@@ -45,12 +45,29 @@ pub enum BlockCacheCaller {
 }
 
 impl BlockCacheCaller {
-    fn as_str(self) -> &'static str {
+    fn metric(self) -> SstBlockCacheCallerKind {
         match self {
-            BlockCacheCaller::GeneralRead => "general_read",
-            BlockCacheCaller::MvccSeekWrite => "mvcc_seek_write",
-            BlockCacheCaller::MvccLoadLock => "mvcc_load_lock",
-            BlockCacheCaller::MvccLookupExtra => "mvcc_lookup_extra",
+            BlockCacheCaller::GeneralRead => SstBlockCacheCallerKind::general_read,
+            BlockCacheCaller::MvccSeekWrite => SstBlockCacheCallerKind::mvcc_seek_write,
+            BlockCacheCaller::MvccLoadLock => SstBlockCacheCallerKind::mvcc_load_lock,
+            BlockCacheCaller::MvccLookupExtra => SstBlockCacheCallerKind::mvcc_lookup_extra,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum BlockCacheAccessResult {
+    Hit,
+    MissFill,
+    MissNoFill,
+}
+
+impl BlockCacheAccessResult {
+    fn metric(self) -> SstBlockCacheAccessResultKind {
+        match self {
+            BlockCacheAccessResult::Hit => SstBlockCacheAccessResultKind::hit,
+            BlockCacheAccessResult::MissFill => SstBlockCacheAccessResultKind::miss_fill,
+            BlockCacheAccessResult::MissNoFill => SstBlockCacheAccessResultKind::miss_no_fill,
         }
     }
 }
@@ -1146,16 +1163,17 @@ impl BlockCache {
         }
     }
 
-    fn report_access(caller: BlockCacheCaller, result: &'static str) {
+    fn report_access(caller: BlockCacheCaller, result: BlockCacheAccessResult) {
         ENGINE_SST_BLOCK_CACHE_ACCESS
-            .with_label_values(&[caller.as_str(), result])
+            .get(caller.metric())
+            .get(result.metric())
             .inc();
     }
 
     fn report_insert_bytes(caller: BlockCacheCaller, bytes: usize) {
         if bytes > 0 {
             ENGINE_SST_BLOCK_CACHE_INSERT_BYTES
-                .with_label_values(&[caller.as_str()])
+                .get(caller.metric())
                 .inc_by(bytes as u64);
         }
     }
@@ -1187,13 +1205,13 @@ impl BlockCache {
         match self {
             Self::Quick(cache) => {
                 if let Some(block) = cache.get(&key) {
-                    Self::report_access(caller, "hit");
+                    Self::report_access(caller, BlockCacheAccessResult::Hit);
                     return Ok(block);
                 }
                 let miss_result = if fill_cache {
-                    "miss_fill"
+                    BlockCacheAccessResult::MissFill
                 } else {
-                    "miss_no_fill"
+                    BlockCacheAccessResult::MissNoFill
                 };
                 Self::report_access(caller, miss_result);
                 self.report_cache_miss();
@@ -1240,13 +1258,13 @@ impl BlockCache {
         match self {
             Self::Quick(cache) => {
                 if let Some(block) = cache.get(&key) {
-                    Self::report_access(caller, "hit");
+                    Self::report_access(caller, BlockCacheAccessResult::Hit);
                     return Ok(block);
                 }
                 let miss_result = if fill_cache {
-                    "miss_fill"
+                    BlockCacheAccessResult::MissFill
                 } else {
-                    "miss_no_fill"
+                    BlockCacheAccessResult::MissNoFill
                 };
                 Self::report_access(caller, miss_result);
                 self.report_cache_miss();
@@ -2087,16 +2105,19 @@ mod tests {
         let caller = BlockCacheCaller::MvccLookupExtra;
 
         let hit_before = ENGINE_SST_BLOCK_CACHE_ACCESS
-            .with_label_values(&[caller.as_str(), "hit"])
+            .get(caller.metric())
+            .get(BlockCacheAccessResult::Hit.metric())
             .get();
         let miss_fill_before = ENGINE_SST_BLOCK_CACHE_ACCESS
-            .with_label_values(&[caller.as_str(), "miss_fill"])
+            .get(caller.metric())
+            .get(BlockCacheAccessResult::MissFill.metric())
             .get();
         let miss_no_fill_before = ENGINE_SST_BLOCK_CACHE_ACCESS
-            .with_label_values(&[caller.as_str(), "miss_no_fill"])
+            .get(caller.metric())
+            .get(BlockCacheAccessResult::MissNoFill.metric())
             .get();
         let insert_bytes_before = ENGINE_SST_BLOCK_CACHE_INSERT_BYTES
-            .with_label_values(&[caller.as_str()])
+            .get(caller.metric())
             .get();
 
         let fetched = cache
@@ -2123,28 +2144,31 @@ mod tests {
 
         assert_eq!(
             ENGINE_SST_BLOCK_CACHE_ACCESS
-                .with_label_values(&[caller.as_str(), "miss_no_fill"])
+                .get(caller.metric())
+                .get(BlockCacheAccessResult::MissNoFill.metric())
                 .get()
                 - miss_no_fill_before,
             1
         );
         assert_eq!(
             ENGINE_SST_BLOCK_CACHE_ACCESS
-                .with_label_values(&[caller.as_str(), "miss_fill"])
+                .get(caller.metric())
+                .get(BlockCacheAccessResult::MissFill.metric())
                 .get()
                 - miss_fill_before,
             1
         );
         assert_eq!(
             ENGINE_SST_BLOCK_CACHE_ACCESS
-                .with_label_values(&[caller.as_str(), "hit"])
+                .get(caller.metric())
+                .get(BlockCacheAccessResult::Hit.metric())
                 .get()
                 - hit_before,
             1
         );
         assert_eq!(
             ENGINE_SST_BLOCK_CACHE_INSERT_BYTES
-                .with_label_values(&[caller.as_str()])
+                .get(caller.metric())
                 .get()
                 - insert_bytes_before,
             value.len() as u64
