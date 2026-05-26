@@ -97,6 +97,12 @@ lazy_static! {
         &["type"],
     )
     .unwrap();
+    pub static ref NATIVE_BR_PD_META_WATCH_KEYS_TOTAL: IntCounterVec = register_int_counter_vec!(
+        "tikv_worker_native_br_pd_meta_watch_keys_total",
+        "Number of PD metadata watch keys seen by native BR",
+        &["result"],
+    )
+    .unwrap();
     pub static ref NATIVE_BR_PD_META_WATCH_RESYNC_TOTAL: IntCounterVec = register_int_counter_vec!(
         "tikv_worker_native_br_pd_meta_watch_resync_total",
         "Number of native BR PD metadata watch cache resyncs",

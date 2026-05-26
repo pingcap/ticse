@@ -30,7 +30,7 @@ use crate::{
         NATIVE_BR_PD_META_BACKUP_SNAPSHOT_TOTAL, NATIVE_BR_PD_META_CACHE_KVS,
         NATIVE_BR_PD_META_CACHE_REVISION, NATIVE_BR_PD_META_CACHE_STATE,
         NATIVE_BR_PD_META_FALLBACK_TOTAL, NATIVE_BR_PD_META_WATCH_EVENTS_TOTAL,
-        NATIVE_BR_PD_META_WATCH_RESYNC_TOTAL,
+        NATIVE_BR_PD_META_WATCH_KEYS_TOTAL, NATIVE_BR_PD_META_WATCH_RESYNC_TOTAL,
     },
 };
 
@@ -778,12 +778,18 @@ fn apply_raw_event(
         RawPdMetaEvent::Put { key, .. } | RawPdMetaEvent::Delete { key } => key,
     };
     if !prefixes.iter().any(|prefix| key.starts_with(prefix)) {
+        NATIVE_BR_PD_META_WATCH_KEYS_TOTAL
+            .with_label_values(&["ignored"])
+            .inc();
         NATIVE_BR_PD_META_WATCH_EVENTS_TOTAL
             .with_label_values(&["ignored"])
             .inc();
         return false;
     }
 
+    NATIVE_BR_PD_META_WATCH_KEYS_TOTAL
+        .with_label_values(&["watched"])
+        .inc();
     match event {
         RawPdMetaEvent::Put { key, value } => {
             kvs.insert(key.to_vec(), value.to_vec());
@@ -1057,6 +1063,48 @@ mod tests {
             },
         ));
         assert!(kvs.is_empty());
+    }
+
+    #[test]
+    fn test_apply_event_records_watched_and_ignored_keys() {
+        let prefixes = vec![b"/pd/42/keyspaces/".to_vec()];
+        let mut kvs = HashMap::new();
+        let watched_before = NATIVE_BR_PD_META_WATCH_KEYS_TOTAL
+            .with_label_values(&["watched"])
+            .get();
+        let ignored_before = NATIVE_BR_PD_META_WATCH_KEYS_TOTAL
+            .with_label_values(&["ignored"])
+            .get();
+
+        assert!(apply_raw_event(
+            &prefixes,
+            &mut kvs,
+            RawPdMetaEvent::Put {
+                key: b"/pd/42/keyspaces/100",
+                value: b"v1",
+            },
+        ));
+        assert!(!apply_raw_event(
+            &prefixes,
+            &mut kvs,
+            RawPdMetaEvent::Put {
+                key: b"/pd/43/keyspaces/100",
+                value: b"v1",
+            },
+        ));
+
+        assert!(
+            NATIVE_BR_PD_META_WATCH_KEYS_TOTAL
+                .with_label_values(&["watched"])
+                .get()
+                > watched_before
+        );
+        assert!(
+            NATIVE_BR_PD_META_WATCH_KEYS_TOTAL
+                .with_label_values(&["ignored"])
+                .get()
+                > ignored_before
+        );
     }
 
     #[test]
