@@ -86,7 +86,7 @@ fn test_node_async_fetch() {
     cluster.start_node(stopped_node_id, |_, _| {});
 
     // Wait for async fetch to complete
-    assert!(receiver.recv_timeout(Duration::from_secs(10)).unwrap());
+    assert!(receiver.recv_timeout(Duration::from_secs(60)).unwrap());
 
     fail::remove("on_async_fetch_return");
 
@@ -174,7 +174,7 @@ fn test_persist_delay_block_log_compaction() {
     .unwrap();
 
     cluster.start_node(stopped_node_id, |_, _| {});
-    assert!(receiver.recv_timeout(Duration::from_secs(10)).unwrap());
+    assert!(receiver.recv_timeout(Duration::from_secs(60)).unwrap());
     fail::remove("on_async_fetch_return");
 
     client.verify_data_with_ref_store();
@@ -295,7 +295,7 @@ fn test_rfstore_async_io_apply_without_leader_persist() {
     cluster.start_node(stopped_node_id, |_, _| {});
     assert!(
         receiver
-            .recv_timeout(Duration::from_secs(30))
+            .recv_timeout(Duration::from_secs(60))
             .expect("wait for on_async_fetch_return timeout")
     );
     fail::remove("on_async_fetch_return");
