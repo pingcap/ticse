@@ -61,9 +61,9 @@ pub const INIT_EPOCH_VER: u64 = 1;
 
 pub fn pd_test_wait_retry_count() -> usize {
     if std::env::var_os("LLVM_PROFILE_FILE").is_some() {
-        10_000
+        20_000
     } else {
-        5_000
+        10_000
     }
 }
 

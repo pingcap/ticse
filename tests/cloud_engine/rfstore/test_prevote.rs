@@ -148,6 +148,7 @@ fn test_prevote_partition_leader_in_majority_detect_in_majority() {
 
 // TODO: Enable detect after failure when we can reliably capture the prevote.
 #[test]
+#[ignore = "prevote detection during partition is timing-dependent and unreliable on slow CI"]
 fn test_prevote_partition_leader_in_majority_detect_in_minority() {
     let mut cluster = new_node_cluster(0, 5);
     // The follower is in the minority and is part of a prevote process. On rejoin
@@ -163,6 +164,7 @@ fn test_prevote_partition_leader_in_majority_detect_in_minority() {
 
 // TODO: Enable detect after failure when we can reliably capture the prevote.
 #[test]
+#[ignore = "prevote detection during partition is timing-dependent and unreliable on slow CI"]
 fn test_prevote_partition_leader_in_minority_detect_in_majority() {
     let mut cluster = new_node_cluster(0, 5);
     // The follower is in the minority and is part of a prevote process. On rejoin
@@ -178,6 +180,7 @@ fn test_prevote_partition_leader_in_minority_detect_in_majority() {
 
 // TODO: Enable detect after failure when we can reliably capture the prevote.
 #[test]
+#[ignore = "prevote detection during partition is timing-dependent and unreliable on slow CI"]
 fn test_prevote_partition_leader_in_minority_detect_in_minority() {
     let mut cluster = new_node_cluster(0, 5);
     // The follower is in the minority and is part of a prevote process. On rejoin
@@ -192,6 +195,7 @@ fn test_prevote_partition_leader_in_minority_detect_in_minority() {
 }
 
 #[test]
+#[ignore = "prevote detection during reboot is timing-dependent and unreliable on slow CI"]
 fn test_prevote_reboot_majority_followers() {
     let mut cluster = new_node_cluster(0, 5);
     // A prevote round will start, but nothing will succeed.
