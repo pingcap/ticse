@@ -84,6 +84,10 @@ impl ReadSubscriberData {
                 manager.update_debug(new_config.debug);
             }
 
+            if old_cpu.tenant_max_cpu_ratio != new_cpu.tenant_max_cpu_ratio {
+                manager.update_tenant_max_cpu_ratio(new_cpu.tenant_max_cpu_ratio);
+            }
+
             if old_cpu.keyspace_cpu_quotas != new_cpu.keyspace_cpu_quotas {
                 let refill_interval_ms = manager.refill_interval_ms();
                 let quotas = CpuThrottleConfig::parse_keyspace_quotas(
