@@ -11,7 +11,7 @@ use std::{
     mem,
     ops::Deref,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
@@ -88,7 +88,10 @@ use crate::{
         interceptors::*,
         keyspace_cpu::report_keyspace_cpu_time,
         metrics::*,
-        remote_dispatcher::{RemoteContext, RemoteRequest, try_remote_dag_handler},
+        remote_dispatcher::{
+            RemoteContext, RemoteRequest, estimate_remote_dag_dispatch_extra_bytes,
+            try_remote_dag_handler,
+        },
         runtime_budget::CpuTokenRuntimeBudget,
         scan_limiter::{ScanLimiterRef, ScanRateLimiter},
         tracker::Tracker,
@@ -196,8 +199,11 @@ pub struct Endpoint<E: Engine> {
 pub struct ParseCopRequestResult<Snap> {
     req_tag: ReqTag,
     req_ctx: ReqContext,
+    remote_dispatch_precharge_bytes: usize,
     handler_builder: RequestHandlerBuilder<Snap>,
 }
+
+type SharedOwnedAllocated = Arc<Mutex<OwnedAllocated>>;
 
 impl<Snap> ParseCopRequestResult<Snap> {
     #[cfg(test)]
@@ -205,6 +211,7 @@ impl<Snap> ParseCopRequestResult<Snap> {
         Self {
             req_tag: ReqTag::test,
             req_ctx: ReqContext::default_for_test(),
+            remote_dispatch_precharge_bytes: 0,
             handler_builder,
         }
     }
@@ -277,6 +284,11 @@ impl<E: Engine> Endpoint<E> {
         remote_cop_min_blocks_size: usize,
         remote_cop_num_ranges: usize,
         remote_cop_min_process_duration: Duration,
+        remote_cop_load_aware: bool,
+        remote_cop_load_aware_idle_threshold: f64,
+        remote_cop_load_aware_busy_threshold: f64,
+        remote_cop_load_aware_force_blocks_size: usize,
+        remote_cop_load_aware_force_num_ranges: usize,
     ) {
         let worker_threads = (SysQuota::cpu_cores_quota() as usize / 4).max(2);
         let pool = Arc::new(
@@ -297,8 +309,16 @@ impl<E: Engine> Endpoint<E> {
             remote_cop_min_blocks_size,
             remote_cop_num_ranges,
             remote_cop_min_process_duration,
+            remote_cop_load_aware,
+            remote_cop_load_aware_idle_threshold,
+            remote_cop_load_aware_busy_threshold,
+            remote_cop_load_aware_force_blocks_size,
+            remote_cop_load_aware_force_num_ranges,
             self.security_mgr.clone(),
             pool.handle().clone(),
+            self.resource_controller
+                .as_ref()
+                .map(|controller| controller.total_cpu_monitor()),
             self.status_addr.clone(),
         );
         self.remote_pool = Some(pool);
@@ -379,6 +399,7 @@ impl<E: Engine> Endpoint<E> {
         let req_ctx: ReqContext;
         let req_tag: ReqTag;
         let builder: RequestHandlerBuilder<E::Snap>;
+        let mut remote_dispatch_precharge_bytes = 0;
         match req.get_tp() {
             REQ_TYPE_DAG => {
                 let mut dag = DagRequest::default();
@@ -449,13 +470,19 @@ impl<E: Engine> Endpoint<E> {
                 let batch_row_limit = self.get_batch_row_limit(is_streaming);
                 let quota_limiter = self.quota_limiter.clone();
                 let remote_ctx = self.remote_ctx.clone();
+                let paging_size = match req.get_paging_size() {
+                    0 => None,
+                    i => Some(i),
+                };
+                remote_dispatch_precharge_bytes = estimate_remote_dag_dispatch_extra_bytes(
+                    &dag,
+                    &req_ctx,
+                    remote_ctx.as_ref(),
+                    paging_size,
+                );
                 let region_info_accessor = self.region_info_accessor.clone();
                 let concurrency_manager = self.concurrency_manager.clone();
                 builder = Box::new(move |snap, req_ctx| {
-                    let paging_size = match req.get_paging_size() {
-                        0 => None,
-                        i => Some(i),
-                    };
                     if let Some(handler) = try_remote_dag_handler(
                         snap.get_kvengine_snap(),
                         &dag,
@@ -464,6 +491,9 @@ impl<E: Engine> Endpoint<E> {
                         paging_size,
                     ) {
                         with_tls_tracker(|tracker| {
+                            // Remote handlers must mark the request before returning so the
+                            // endpoint keeps the remote dispatch precharge instead of refunding
+                            // it as a local request.
                             tracker.req_info.is_remote = true;
                         });
                         return Ok(handler);
@@ -600,6 +630,7 @@ impl<E: Engine> Endpoint<E> {
         Ok(ParseCopRequestResult {
             req_tag,
             req_ctx,
+            remote_dispatch_precharge_bytes,
             handler_builder: builder,
         })
     }
@@ -667,6 +698,8 @@ impl<E: Engine> Endpoint<E> {
         semaphore: Option<Arc<Semaphore>>,
         mut tracker: Box<Tracker<E>>,
         handler_builder: RequestHandlerBuilder<E::Snap>,
+        remote_dispatch_precharge_bytes: usize,
+        request_memory_quota_guard: Option<SharedOwnedAllocated>,
         remote_ctx: Option<RemoteContext>,
         tracker_token: TrackerToken,
         resource_publisher: Option<Arc<dyn ResourcePublisher>>,
@@ -721,6 +754,10 @@ impl<E: Engine> Endpoint<E> {
         } else {
             handler_builder(snapshot, &tracker.req_ctx)?
         };
+        Self::refund_remote_dispatch_precharge_if_local(
+            &request_memory_quota_guard,
+            remote_dispatch_precharge_bytes,
+        );
 
         tracker.on_slow_down();
 
@@ -1226,6 +1263,7 @@ impl<E: Engine> Endpoint<E> {
         &self,
         r: ParseCopRequestResult<E::Snap>,
     ) -> impl Future<Output = Result<MemoryTraceGuard<coppb::Response>>> {
+        let remote_dispatch_precharge_bytes = r.remote_dispatch_precharge_bytes;
         let req_ctx = r.req_ctx;
         let priority = req_ctx.context.get_priority();
         let keyspace_id = req_ctx.context.keyspace_id;
@@ -1270,10 +1308,14 @@ impl<E: Engine> Endpoint<E> {
         };
         let tracker_token = get_tls_tracker_token();
         let (tx, rx) = oneshot::channel();
+        let request_memory_quota_guard =
+            Arc::new(Mutex::new(OwnedAllocated::new(self.memory_quota.clone())));
         let future = Self::handle_unary_request_impl(
             self.semaphore.clone(),
             tracker,
             r.handler_builder,
+            remote_dispatch_precharge_bytes,
+            Some(Arc::clone(&request_memory_quota_guard)),
             remote_ctx,
             tracker_token,
             resource_publisher,
@@ -1288,7 +1330,9 @@ impl<E: Engine> Endpoint<E> {
         });
         let res = self.read_pool_spawn_with_memory_quota_check(
             allocated_bytes,
+            remote_dispatch_precharge_bytes,
             future,
+            request_memory_quota_guard,
             priority,
             task_id,
         );
@@ -1513,6 +1557,8 @@ impl<E: Engine> Endpoint<E> {
         semaphore: Option<Arc<Semaphore>>,
         mut tracker: Box<Tracker<E>>,
         handler_builder: RequestHandlerBuilder<E::Snap>,
+        remote_dispatch_precharge_bytes: usize,
+        request_memory_quota_guard: Option<SharedOwnedAllocated>,
     ) -> impl futures::stream::Stream<Item = Result<coppb::Response>> {
         try_stream! {
             let _permit = if let Some(semaphore) = semaphore.as_ref() {
@@ -1538,6 +1584,10 @@ impl<E: Engine> Endpoint<E> {
             tracker.req_ctx.deadline.check()?;
 
             let mut handler = handler_builder(snapshot, &tracker.req_ctx)?;
+            Self::refund_remote_dispatch_precharge_if_local(
+                &request_memory_quota_guard,
+                remote_dispatch_precharge_bytes,
+            );
 
             tracker.on_begin_all_items();
 
@@ -1599,6 +1649,7 @@ impl<E: Engine> Endpoint<E> {
         &self,
         r: ParseCopRequestResult<E::Snap>,
     ) -> Result<impl futures::stream::Stream<Item = Result<coppb::Response>>> {
+        let remote_dispatch_precharge_bytes = r.remote_dispatch_precharge_bytes;
         let req_ctx = r.req_ctx;
         let (tx, rx) = mpsc::channel::<Result<coppb::Response>>(self.stream_channel_size);
         let priority = req_ctx.context.get_priority();
@@ -1614,17 +1665,31 @@ impl<E: Engine> Endpoint<E> {
         let task_id = req_ctx.build_task_id();
         let tracker = Box::new(Tracker::new(req_ctx, r.req_tag, self.slow_log_threshold));
         allocated_bytes += tracker.approximate_mem_size();
+        let request_memory_quota_guard =
+            Arc::new(Mutex::new(OwnedAllocated::new(self.memory_quota.clone())));
 
-        let future =
-            Self::handle_stream_request_impl(self.semaphore.clone(), tracker, r.handler_builder)
-                .in_resource_metering_tag(resource_tag)
-                .then(futures::future::ok::<_, mpsc::SendError>)
-                .forward(tx)
-                .unwrap_or_else(|e| {
-                    warn!("coprocessor stream send error"; "error" => %e);
-                });
+        let future = Self::handle_stream_request_impl(
+            self.semaphore.clone(),
+            tracker,
+            r.handler_builder,
+            remote_dispatch_precharge_bytes,
+            Some(Arc::clone(&request_memory_quota_guard)),
+        )
+        .in_resource_metering_tag(resource_tag)
+        .then(futures::future::ok::<_, mpsc::SendError>)
+        .forward(tx)
+        .unwrap_or_else(|e| {
+            warn!("coprocessor stream send error"; "error" => %e);
+        });
 
-        self.read_pool_spawn_with_memory_quota_check(allocated_bytes, future, priority, task_id)?;
+        self.read_pool_spawn_with_memory_quota_check(
+            allocated_bytes,
+            remote_dispatch_precharge_bytes,
+            future,
+            request_memory_quota_guard,
+            priority,
+            task_id,
+        )?;
         Ok(rx)
     }
 
@@ -1678,9 +1743,15 @@ impl<E: Engine> Endpoint<E> {
         // https://github.com/tidbcloud/cloud-storage-engine/pull/698,
         // superseded by the HTTP-based `RemoteDagDispatcher` in
         // https://github.com/tidbcloud/cloud-storage-engine/pull/1096. No
-        // production traffic reaches it today, so it does not go through
-        // `read_pool_spawn_with_memory_quota_check` and stays exempt from
-        // the coprocessor memory quota.
+        // production traffic reaches it today, but this route still bypasses
+        // `read_pool_spawn_with_memory_quota_check`, so we make any unexpected
+        // traffic explicit via the warning log and
+        // `COPR_DELEGATE_LEGACY_REQUEST_TOTAL`.
+        COPR_DELEGATE_LEGACY_REQUEST_TOTAL.inc();
+        warn!(
+            "legacy delegate coprocessor request bypasses coprocessor memory quota admission";
+            "start_ts" => req.start_ts,
+        );
         let res = self
             .read_pool
             .spawn_handle(
@@ -1719,24 +1790,51 @@ impl<E: Engine> Endpoint<E> {
 
     fn read_pool_spawn_with_memory_quota_check<F>(
         &self,
-        mut allocated_bytes: usize,
+        allocated_bytes: usize,
+        remote_dispatch_precharge_bytes: usize,
         future: F,
+        request_memory_quota_guard: SharedOwnedAllocated,
         priority: kvrpcpb::CommandPri,
         task_id: u64,
     ) -> Result<()>
     where
         F: Future<Output = ()> + Send + 'static,
     {
-        allocated_bytes += mem::size_of_val(&future);
-        let mut owned_quota = OwnedAllocated::new(self.memory_quota.clone());
-        owned_quota.alloc(allocated_bytes)?;
+        let request_memory_quota_bytes =
+            allocated_bytes + remote_dispatch_precharge_bytes + mem::size_of_val(&future);
+        request_memory_quota_guard
+            .lock()
+            .unwrap()
+            .alloc(request_memory_quota_bytes)?;
         let fut = future.map(move |_| {
-            // Release quota after handle completed.
-            drop(owned_quota);
+            // Release the remaining quota after handle completed. Local requests
+            // may already have refunded the remote-dispatch extra portion.
+            drop(request_memory_quota_guard);
         });
         self.read_pool
             .spawn(fut, priority, task_id)
             .map_err(|_| Error::MaxPendingTasksExceeded)
+    }
+
+    fn refund_remote_dispatch_precharge_if_local(
+        request_memory_quota_guard: &Option<SharedOwnedAllocated>,
+        remote_dispatch_precharge_bytes: usize,
+    ) {
+        if remote_dispatch_precharge_bytes == 0 {
+            return;
+        }
+        let mut is_remote = false;
+        with_tls_tracker(|tracker| {
+            is_remote = tracker.req_info.is_remote;
+        });
+        if !is_remote {
+            if let Some(request_memory_quota_guard) = request_memory_quota_guard {
+                request_memory_quota_guard
+                    .lock()
+                    .unwrap()
+                    .free(remote_dispatch_precharge_bytes);
+            }
+        }
     }
 }
 
@@ -2473,6 +2571,7 @@ mod tests {
     use raftstore::RegionInfo;
     use resource_control::CpuThrottleManager;
     use tikv_kv::{MockEngine, MockEngineBuilder, destroy_tls_engine, set_tls_engine};
+    use tikv_util::config::ReadableSize;
     use tipb::{Executor, Expr};
     use txn_types::{Key, LockType};
 
@@ -2614,6 +2713,8 @@ mod tests {
             copr.semaphore.clone(),
             tracker,
             handler_builder,
+            0,
+            None,
             copr.remote_ctx.clone(),
             tracker_token,
             copr.resource_publisher.clone(),
@@ -2840,6 +2941,7 @@ mod tests {
         block_on(copr.handle_unary_request(ParseCopRequestResult {
             req_ctx: outdated_req_ctx,
             req_tag: ReqTag::test,
+            remote_dispatch_precharge_bytes: 0,
             handler_builder,
         }))
         .unwrap_err();
@@ -3345,6 +3447,7 @@ mod tests {
             let resp_future_1 = copr.handle_unary_request(ParseCopRequestResult {
                 req_tag: ReqTag::test,
                 req_ctx: req_with_exec_detail.clone(),
+                remote_dispatch_precharge_bytes: 0,
                 handler_builder,
             });
             let sender = tx.clone();
@@ -3362,6 +3465,7 @@ mod tests {
             let resp_future_2 = copr.handle_unary_request(ParseCopRequestResult {
                 req_tag: ReqTag::test,
                 req_ctx: req_with_exec_detail.clone(),
+                remote_dispatch_precharge_bytes: 0,
                 handler_builder,
             });
             let sender = tx.clone();
@@ -3439,6 +3543,7 @@ mod tests {
             let resp_future_1 = copr.handle_unary_request(ParseCopRequestResult {
                 req_tag: ReqTag::test,
                 req_ctx: req_with_exec_detail.clone(),
+                remote_dispatch_precharge_bytes: 0,
                 handler_builder,
             });
             let sender = tx.clone();
@@ -3456,6 +3561,7 @@ mod tests {
             let resp_future_2 = copr.handle_unary_request(ParseCopRequestResult {
                 req_tag: ReqTag::test,
                 req_ctx: req_with_exec_detail.clone(),
+                remote_dispatch_precharge_bytes: 0,
                 handler_builder,
             });
             let sender = tx.clone();
@@ -3522,6 +3628,7 @@ mod tests {
             let resp_future_1 = copr.handle_unary_request(ParseCopRequestResult {
                 req_tag: ReqTag::test,
                 req_ctx: req_with_exec_detail.clone(),
+                remote_dispatch_precharge_bytes: 0,
                 handler_builder,
             });
             let sender = tx.clone();
@@ -3545,6 +3652,7 @@ mod tests {
                 .handle_stream_request(ParseCopRequestResult {
                     req_tag: ReqTag::test,
                     req_ctx: req_with_exec_detail.clone(),
+                    remote_dispatch_precharge_bytes: 0,
                     handler_builder,
                 })
                 .unwrap()
@@ -3684,6 +3792,7 @@ mod tests {
             let resp = block_on(copr.handle_unary_request(ParseCopRequestResult {
                 req_tag: ReqTag::test,
                 req_ctx: config,
+                remote_dispatch_precharge_bytes: 0,
                 handler_builder,
             }))
             .unwrap();
@@ -3710,6 +3819,7 @@ mod tests {
             let resp = block_on(copr.handle_unary_request(ParseCopRequestResult {
                 req_tag: ReqTag::test,
                 req_ctx: config,
+                remote_dispatch_precharge_bytes: 0,
                 handler_builder,
             }))
             .unwrap();
@@ -4699,6 +4809,71 @@ mod tests {
         );
         let resp = block_on(copr.handle_unary_request(make_req())).unwrap();
         assert!(!resp.has_region_error(), "{:?}", resp);
+        assert_eq!(copr.memory_quota.in_use(), 0);
+    }
+
+    #[test]
+    fn test_memory_quota_counts_remote_dispatch_precharge() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        let engine = TestEngineBuilder::new().build().unwrap();
+        let read_pool = ReadPool::from(build_read_pool_for_test(
+            &CoprReadPoolConfig::default_for_test(),
+            engine,
+        ));
+        let cm = ConcurrencyManager::new(1.into());
+        let copr = Endpoint::<RocksEngine>::new(
+            &Config::default(),
+            read_pool.handle(),
+            cm,
+            None,
+            ResourceTagFactory::new_for_test(),
+            Arc::new(QuotaLimiter::default()),
+            None,
+            Arc::new(SecurityManager::default()),
+        );
+
+        let req_ctx = ReqContext::default_for_test();
+        copr.memory_quota
+            .set_capacity(ReadableSize::mb(1).0 as usize);
+
+        let handler_builder =
+            Box::new(|_, _: &_| Ok(UnaryFixture::new(Ok(coppb::Response::default())).into_boxed()));
+        let resp = block_on(copr.handle_unary_request(ParseCopRequestResult {
+            req_tag: ReqTag::test,
+            req_ctx: req_ctx.clone(),
+            remote_dispatch_precharge_bytes: 0,
+            handler_builder,
+        }))
+        .unwrap();
+        assert!(resp.get_other_error().is_empty(), "{:?}", resp);
+        assert!(!resp.has_region_error(), "{:?}", resp);
+
+        let executed = Arc::new(AtomicBool::new(false));
+        let executed_for_builder = Arc::clone(&executed);
+        let handler_builder = Box::new(move |_, _: &_| {
+            executed_for_builder.store(true, Ordering::SeqCst);
+            Ok(UnaryFixture::new(Ok(coppb::Response::default())).into_boxed())
+        });
+        let res = block_on(copr.handle_unary_request(ParseCopRequestResult {
+            req_tag: ReqTag::test,
+            req_ctx,
+            remote_dispatch_precharge_bytes: ReadableSize::mb(8).0 as usize,
+            handler_builder,
+        }));
+        assert!(res.is_err(), "{:?}", res);
+        assert!(
+            matches!(res, Err(Error::MemoryQuotaExceeded)),
+            "expected MemoryQuotaExceeded, got {:?}",
+            res
+        );
+        assert!(
+            !executed.load(Ordering::SeqCst),
+            "handler must not execute after precharge quota rejection"
+        );
         assert_eq!(copr.memory_quota.in_use(), 0);
     }
 

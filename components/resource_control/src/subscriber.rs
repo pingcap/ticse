@@ -9,7 +9,7 @@ use tikv_util::{info, sys::SysQuota, warn};
 
 use crate::{
     ACTIVE_KEYSPACE_READ_BYTES, Config, CpuThrottleConfig, CpuType, ReadLimiter, ResourceEvent,
-    ResourceType, Severity, SeverityThreshold, TransferLeaderLimiter,
+    ResourceType, Severity, SeverityThreshold, TotalCpuMonitor, TransferLeaderLimiter,
     metrics::{CPU_USAGE_MONITOR_GLOBAL, CPU_USAGE_MONITOR_KEYSPACE, keyspace_label},
     usage::{KeyspaceInstantUsages, Usages},
 };
@@ -442,6 +442,66 @@ impl ResourceSubscriber for ReadSubscriber {
     }
 }
 
+pub struct TotalCpuSubscriberData {
+    cpu_cores: f64,
+    monitor: Arc<TotalCpuMonitor>,
+}
+
+impl TotalCpuSubscriberData {
+    pub fn new(monitor: Arc<TotalCpuMonitor>, config: Config) -> Self {
+        let mut subscriber = Self {
+            cpu_cores: SysQuota::cpu_cores_quota().max(1.0),
+            monitor,
+        };
+        subscriber.update_config(&config);
+        subscriber
+    }
+
+    fn update_config(&mut self, config: &Config) {
+        self.monitor
+            .set_max_staleness(config.stats_interval.0.saturating_mul(2));
+    }
+
+    fn on_usages(&mut self, usages: &Usages) {
+        let Usages::Global { usages } = usages else {
+            return;
+        };
+        let interval = usages.usages.duration().as_secs_f64();
+        if interval <= 0.0 {
+            self.monitor.clear();
+            return;
+        }
+        let total_cpu_ratio = usages.cpu_time() / (self.cpu_cores * interval);
+        self.monitor.set_ratio(total_cpu_ratio);
+    }
+}
+
+#[derive(Clone)]
+pub struct TotalCpuSubscriber {
+    pub(crate) data: Arc<Mutex<TotalCpuSubscriberData>>,
+}
+
+impl TotalCpuSubscriber {
+    pub fn new(monitor: Arc<TotalCpuMonitor>, config: Config) -> Self {
+        Self {
+            data: Arc::new(Mutex::new(TotalCpuSubscriberData::new(monitor, config))),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl ResourceSubscriber for TotalCpuSubscriber {
+    fn on_event(&mut self, event: &ResourceEvent) {
+        match event {
+            ResourceEvent::DispatchUsages(usages) => self.data.lock().unwrap().on_usages(usages),
+            ResourceEvent::UpdateConfig(config) => {
+                self.data.lock().unwrap().update_config(config);
+            }
+            _ => {}
+        }
+    }
+}
+
 pub struct TransferLeaderSubscriberData {
     pub(crate) config: Config,
     pub(crate) max_transfer_leader: u64,
@@ -562,7 +622,7 @@ mod tests {
     use crate::{
         CpuThrottleManager, ResourceValue,
         metrics::CPU_THROTTLE_KEYSPACE_REFILL_RATE,
-        usage::{InstantUsage, InstantUsages},
+        usage::{GlobalInstantUsages, InstantUsage, InstantUsages},
     };
 
     fn build_keyspace_usages(
@@ -584,6 +644,60 @@ mod tests {
                 )],
             },
         }
+    }
+
+    fn build_global_cpu_usages(
+        cpu_type: CpuType,
+        first: (Instant, f64),
+        second: (Instant, f64),
+    ) -> Usages {
+        Usages::Global {
+            usages: GlobalInstantUsages {
+                resource_type: ResourceType::Cpu { cpu_type },
+                usages: InstantUsages {
+                    usages: vec![
+                        InstantUsage {
+                            instant: first.0,
+                            usage: ResourceValue::CpuTime { value: first.1 },
+                        },
+                        InstantUsage {
+                            instant: second.0,
+                            usage: ResourceValue::CpuTime { value: second.1 },
+                        },
+                    ],
+                },
+            },
+        }
+    }
+
+    #[test]
+    fn test_total_cpu_subscriber_updates_monitor_ratio() {
+        let monitor = Arc::new(TotalCpuMonitor::default());
+        let mut subscriber = TotalCpuSubscriber::new(monitor.clone(), Config::default());
+        let start = Instant::now();
+        let end = start + Duration::from_secs(2);
+        let cpu_cores = SysQuota::cpu_cores_quota().max(1.0);
+        let expected_ratio = 0.5;
+        let cpu_delta = cpu_cores * 2.0 * expected_ratio;
+        subscriber.on_event(&ResourceEvent::DispatchUsages(build_global_cpu_usages(
+            CpuType::Total,
+            (start, 10.0),
+            (end, 10.0 + cpu_delta),
+        )));
+        let ratio = monitor.ratio().unwrap();
+        assert!(
+            (ratio - expected_ratio).abs() < 1e-6,
+            "expected ratio {expected_ratio}, got {ratio}"
+        );
+    }
+
+    #[test]
+    fn test_total_cpu_monitor_returns_none_when_ratio_is_stale() {
+        let monitor = TotalCpuMonitor::default();
+        monitor.set_max_staleness(Duration::ZERO);
+        monitor.set_ratio(0.42);
+        std::thread::sleep(Duration::from_millis(1));
+        assert!(monitor.ratio().is_none());
     }
 
     #[test]
