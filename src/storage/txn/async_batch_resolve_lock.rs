@@ -849,7 +849,7 @@ impl BatchAsyncResolveWorker {
     const DEFAULT_INFLIGHT_CLEANUP_INTERVAL: Duration = Duration::from_secs(5);
     const DEFAULT_PENDING_BATCH_MAX_TXN_COUNT: usize = 512;
     const DEFAULT_MAX_PENDING_BATCH_COUNT: usize = 20 * 1024;
-    const DEFAULT_MAX_INFLIGHT_BATCH_COUNT: usize = 1024;
+    const DEFAULT_MAX_INFLIGHT_BATCH_COUNT: usize = 2048;
     const DEFAULT_RATE_LIMITED_LOG_INTERVAL: Duration = Duration::from_secs(1);
 
     pub fn new(
