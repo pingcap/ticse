@@ -88,6 +88,9 @@ fn test_merged_engine_once() {
         },
         security_config: Arc::new(cluster.get_node_config(node_ids[0]).security.clone()),
         force_stop: Default::default(),
+        encryption_key_manager: cluster
+            .get_kvengine(node_ids[0])
+            .get_encryption_key_manager(),
     };
     let mut merged_engine = MergedEngine::new(
         ctx.clone(),

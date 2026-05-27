@@ -4,6 +4,9 @@ version = "0.1.0"
 edition = "2021"
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
+[features]
+testexport = []
+
 [dependencies]
 aliyun = { workspace = true }
 aws = { workspace = true }
@@ -16,7 +19,11 @@ fxhash = { workspace = true }
 hmac = "0.10.1"
 kvenginepb = { workspace = true }
 kvproto = { workspace = true }
+lazy_static = { workspace = true }
+log = { workspace = true }
 openssl = { workspace = true }
+prometheus = { workspace = true }
+prometheus-static-metric = { workspace = true }
 protobuf = { workspace = true }
 rand = { workspace = true }
 serde = { workspace = true }

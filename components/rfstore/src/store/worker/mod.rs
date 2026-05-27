@@ -14,7 +14,10 @@ pub use self::{
     check_leader::{Runner as CheckLeaderRunner, Task as CheckLeaderTask},
     disk_checker::{Runner as DiskCheckRunner, Task as DiskCheckTask},
     gc::{GcRunner, GcTask},
-    pd::{FlowStatsReporter, HeartbeatTask, PdRunner, PdTask},
+    pd::{
+        FlowStatsReporter, HeartbeatTask, PdRunner, PdTask, build_encryption_meta,
+        prepare_and_persist_encryption_metas,
+    },
     read::{AsyncReadNotifier, FetchedLogs, ReadRunner, ReadTask},
     schema::{SchemaRunner, SchemaTask},
     split_validator::SplitValidator,

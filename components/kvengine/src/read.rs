@@ -14,9 +14,9 @@ use std::{
     time::Duration,
 };
 
-use api_version::api_v2::KEYSPACE_PREFIX_LEN;
+use api_version::{ApiV2, api_v2::KEYSPACE_PREFIX_LEN};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
-use cloud_encryption::EncryptionKey;
+use cloud_encryption::{EncryptionKey, KEY_TYPE_AES_256_CTR_LEGACY};
 use kvenginepb as pb;
 use kvenginepb::TxnFileRefs;
 use log_wrappers::Value as LogValue;
@@ -220,8 +220,12 @@ impl SnapAccess {
             }
         };
 
-        let encryption_key = get_shard_property(ENCRYPTION_KEY, snap.get_properties())
-            .map(|v| ctx.master_key.decrypt_encryption_key(&v).unwrap());
+        let encryption_key = encryption_key_from_shard_properties(
+            snap.get_properties(),
+            ctx.encryption_key_manager.clone(),
+            &ctx.master_key,
+            ApiV2::get_u32_keyspace_id_by_key(snap.get_outer_start()),
+        );
 
         let shard_id = change_set.shard_id;
         let shard_ver = change_set.shard_ver;
@@ -384,6 +388,7 @@ pub struct SnapAccessCore {
     blob_table_prefetch_size: usize,
     deleting_prefixes: Arc<DeletePrefixes>,
     encryption_key: Option<EncryptionKey>,
+    encryption_meta_bytes: Option<Bytes>,
     fts_delta_cache: FtsDeltaCache,
     is_sync: bool,
     read_columnar: bool,
@@ -406,7 +411,8 @@ impl SnapAccessCore {
             get_hint: Mutex::new(Hint::new()),
             blob_table_prefetch_size: shard.opt.blob_prefetch_size,
             deleting_prefixes: shard.get_del_prefixes(),
-            encryption_key: shard.encryption_key.clone(),
+            encryption_key: shard.get_encryption_key(),
+            encryption_meta_bytes: shard.get_property(ENCRYPTION_META_KEY),
             fts_delta_cache: FtsDeltaCache::disabled(),
             is_sync,
             read_columnar: shard.opt.read_columnar,
@@ -1019,9 +1025,15 @@ impl SnapAccessCore {
         let snap = cs.mut_snapshot();
         let mut properties = pb::Properties::new();
         properties.shard_id = self.get_tag().id_ver.id;
-        if let Some(encryption_key) = &self.encryption_key {
+        if let Some(encryption_key) = &self.encryption_key
+            && encryption_key.key_type == KEY_TYPE_AES_256_CTR_LEGACY
+        {
             properties.mut_keys().push(ENCRYPTION_KEY.to_string());
             properties.mut_values().push(encryption_key.export());
+        }
+        if let Some(encryption_meta_bytes) = &self.encryption_meta_bytes {
+            properties.mut_keys().push(ENCRYPTION_META_KEY.to_string());
+            properties.mut_values().push(encryption_meta_bytes.to_vec());
         }
 
         snap.set_outer_start(self.get_start_key().to_vec());
@@ -3666,7 +3678,7 @@ mod tests {
 
     use api_version::{ApiV2, api_v2::KEYSPACE_PREFIX_LEN};
     use bytes::{Buf, Bytes};
-    use cloud_encryption::{EncryptionKey, MasterKey};
+    use cloud_encryption::{EncryptionKey, EncryptionKeyManager, MasterKey, MasterKeyConfig};
     use futures::executor::block_on;
     use kvenginepb::TableCreate;
     use proptest::prelude::*;
@@ -3675,8 +3687,8 @@ mod tests {
     use tikv_util::memory::MemoryLimiter;
 
     use crate::{
-        ChangeSet, ENCRYPTION_KEY, GLOBAL_SHARD_END_KEY, Shard, ShardRange, SnapAccess, UserMeta,
-        WRITE_CF,
+        ChangeSet, ENCRYPTION_META_KEY, GLOBAL_SHARD_END_KEY, Shard, ShardRange, SnapAccess,
+        UserMeta, WRITE_CF,
         apply::create_snapshot_tables,
         context::{IaCtx, PrepareType, SnapCtx, new_meta_file_cache},
         dfs::{self, Dfs, InMemFs},
@@ -3699,6 +3711,35 @@ mod tests {
 
     const KEYSPACE_ID: u32 = 42;
 
+    fn build_encryption_meta_for_test(
+        runtime: &tokio::runtime::Runtime,
+        keyspace_id: u32,
+    ) -> kvenginepb::EncryptionMeta {
+        let mut config = MasterKeyConfig::default();
+        config.vendor = "test".to_owned();
+        let (master_key, master_key_ciphertext) =
+            runtime.block_on(config.generate_new_master_key()).unwrap();
+
+        let data_key_id = cloud_encryption::generate_data_key_id();
+        let data_key = master_key
+            .generate_encryption_key_v2()
+            .with_key_id(data_key_id)
+            .unwrap();
+
+        let mut meta = kvenginepb::EncryptionMeta::default();
+        meta.set_keyspace_id(keyspace_id);
+        let mut mk = kvenginepb::MasterKey::default();
+        mk.vendor = config.vendor;
+        mk.ciphertext = master_key_ciphertext.to_vec();
+        meta.set_master_key(mk);
+        meta.mut_current().set_data_key_id(data_key_id);
+
+        let mut dk = kvenginepb::DataKey::new();
+        dk.set_ciphertext(data_key.export());
+        meta.mut_data_keys().insert(data_key_id, dk);
+        meta
+    }
+
     #[test]
     fn test_vector_index_reader_empty_index_fallback() {
         let mut opts = crate::options::Options::default();
@@ -3714,6 +3755,7 @@ mod tests {
             0,
             opt,
             &master_key,
+            Arc::new(cloud_encryption::EncryptionKeyManager::new()),
         );
 
         let mut vector_indexes = VectorIndexes::default();
@@ -3800,6 +3842,7 @@ mod tests {
             0,
             opt,
             &master_key,
+            Arc::new(cloud_encryption::EncryptionKeyManager::new()),
         );
         let mut builder = ShardDataBuilder::new(shard.get_data());
         create_snapshot_tables(
@@ -3924,7 +3967,16 @@ mod tests {
             let txn_chunk_manager = TxnChunkManager::new(vec![], dfs.clone(), BlockCache::None, None, with_pool_size(2), TxnChunkManagerConfig::default());
 
             let master_key = MasterKey::new(&[1u8; 32]);
-            let enc_key = enable_enc.then(||master_key.generate_encryption_key());
+            let enc_key_mgr = Arc::new(EncryptionKeyManager::new());
+            let enc_meta = enable_enc.then(|| build_encryption_meta_for_test(&runtime, KEYSPACE_ID));
+            let enc_key = enc_meta.clone().and_then(|m| {
+                cloud_encryption::current_data_key_from_encryption_meta_bytes(
+                    enc_key_mgr.clone(),
+                    &m.write_to_bytes().unwrap(),
+                    Some(KEYSPACE_ID),
+                )
+                .ok()
+            });
 
             let (mem_tbls, ref_store) = make_mem_tables(ops, &kb, dfs.clone(), enc_key.as_ref());
             verify_mem_tables(&mem_tbls, &ref_store, &[(kb.i_to_inner_key(0).as_ref(), kb.i_to_inner_key(MAX_I).as_ref())])?;
@@ -3947,9 +3999,9 @@ mod tests {
                     shard_id,
                     ..Default::default()
                 };
-                if let Some(enc_key) = &enc_key {
-                    props.mut_keys().push(ENCRYPTION_KEY.to_string());
-                    props.mut_values().push(enc_key.export());
+                if let Some(enc_meta) = &enc_meta {
+                    props.mut_keys().push(ENCRYPTION_META_KEY.to_string());
+                    props.mut_values().push(enc_meta.write_to_bytes().unwrap());
                 }
                 let shard = Shard::new(
                     engine_id,
@@ -3959,6 +4011,7 @@ mod tests {
                     inner_key_off,
                     opt,
                     &master_key,
+                    Arc::new(cloud_encryption::EncryptionKeyManager::new()),
                 );
                 let mut builder = ShardDataBuilder::new(shard.get_data());
                 builder.set_mem_tbls(mem_tbls);
@@ -3986,13 +4039,14 @@ mod tests {
                 read_columnar: true,
                 meta_file_cache: new_meta_file_cache(1024),
                 columnar_meta_cache: ColumnarMetaCache::default(),
+                encryption_key_manager: Arc::new(cloud_encryption::EncryptionKeyManager::new()),
             };
             let mut snap_pb = kvenginepb::Snapshot::default();
             snap_pb.set_inner_key_off(KEYSPACE_PREFIX_LEN as u32);
             let props = snap_pb.mut_properties();
-            if let Some(enc_key) = &enc_key {
-                props.mut_keys().push(ENCRYPTION_KEY.to_string());
-                props.mut_values().push(enc_key.export());
+            if let Some(enc_meta) = &enc_meta {
+                props.mut_keys().push(ENCRYPTION_META_KEY.to_string());
+                props.mut_values().push(enc_meta.write_to_bytes().unwrap());
             }
             let mut cs = kvenginepb::ChangeSet::default();
             cs.set_shard_id(shard_id);

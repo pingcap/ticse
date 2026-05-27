@@ -12,14 +12,14 @@ use std::{
 use api_version::ApiV2;
 use bitflags::bitflags;
 use bytes::{Buf, BufMut};
-use cloud_encryption::EncryptionKey;
+use cloud_encryption::{EncryptionKey, current_data_key_from_encryption_meta_bytes};
 use collections::{HashMap, HashSet};
 use crossbeam::atomic::AtomicCell;
 use error_code::ErrorCodeExt;
 use fail::fail_point;
 use kvengine::{
-    ENCRYPTION_KEY, FilePrepareType, LARGE_NUM_COLUMNAR_TABLES_IN_SHARD, STORAGE_CLASS_KEY,
-    ShardMeta, get_shard_property,
+    ENCRYPTION_KEY, ENCRYPTION_META_KEY, FilePrepareType, LARGE_NUM_COLUMNAR_TABLES_IN_SHARD,
+    STORAGE_CLASS_KEY, ShardMeta, encryption_key_from_shard_properties,
     metrics::ENGINE_DUPLICATED_CHANGE_SET_COUNTER,
     set_shard_property,
     table::InnerKey,
@@ -79,12 +79,16 @@ use super::*;
 use crate::{
     RaftRouter,
     errors::*,
-    store::metrics::{STORE_RAFT_ENABLE_UNPERSISTED_APPLY_GAUGE, record_txn_file_split_denied},
+    store::metrics::{
+        RAFT_ENTRY_CRYPT_DURATION, STORE_RAFT_ENABLE_UNPERSISTED_APPLY_GAUGE,
+        record_txn_file_split_denied,
+    },
 };
 
 const SHRINK_CACHE_CAPACITY: usize = 64;
 const MAX_COMMITTED_SIZE_PER_READY: u64 = 16 * 1024 * 1024;
 pub(crate) const SPLIT_FLAG_ENCRYPTION_KEYS: u64 = 0x01;
+pub(crate) const SPLIT_FLAG_ENCRYPTION_METAS: u64 = 0x02;
 pub(crate) const PENDING_CONF_CHANGE_ERR_MSG: &str = "pending conf change";
 const REGION_READ_PROGRESS_CAP: usize = 128;
 
@@ -522,6 +526,14 @@ pub(crate) struct Peer {
     /// preprocessed_index is used to avoid duplicated preprocess execution.
     pub(crate) preprocessed_index: u64,
 
+    /// The last raft log index of an in-flight `ENCRYPTION_META_KEY` property
+    /// update proposed by this peer.
+    ///
+    /// Used to serialize encryption meta changes at the proposal stage by
+    /// requiring the previous change to be applied before allowing a new
+    /// proposal.
+    pub(crate) pending_encryption_meta_change: Option<u64>,
+
     /// Indexes and term to trigger TiFlash acquiring latest snapshot after
     /// "restore_shard".
     /// learner_skip_idx: the raft log which is skipped replicating to learner.
@@ -712,6 +724,7 @@ impl Peer {
             pending_snapshot_acks: HashMap::default(),
             wait_snapshot_ack_timeout,
             preprocessed_index: 0,
+            pending_encryption_meta_change: None,
             learner_skip_idx: 0,
             pending_truncate: None,
             leader_lease: Lease::new(
@@ -1638,6 +1651,7 @@ impl Peer {
             }
             if ss.raft_state != StateRole::Leader {
                 self.pending_snapshot_acks.clear();
+                self.pending_encryption_meta_change = None;
             }
 
             self.notify_role_changed(&ctx.global.pd_scheduler, ss.raft_state);
@@ -2472,6 +2486,21 @@ impl PreprocessRef<'_> {
         if let Some(rejected) = rejected {
             return rejected;
         }
+        if cs.get_property_key() == ENCRYPTION_META_KEY && cs.get_property_value().is_empty() {
+            warn!(
+                "[CMEK] preprocess change set: empty encryption meta is invalid";
+                "region" => tag,
+                "seq" => entry.index,
+            );
+            return PreprocessResult::Rejected {
+                reason: RejectedReason::PreprocessError,
+                report_err: Some(Error::Other(box_err!(
+                    "preprocess change set: empty encryption meta is invalid, region_id {}, seq {}",
+                    region_id,
+                    entry.index
+                ))),
+            };
+        }
         if cs.has_restore_shard() {
             match ctx.scene {
                 PreprocessScene::Restore => {
@@ -2500,45 +2529,96 @@ impl PreprocessRef<'_> {
             }
             self.preprocess_restore_shard(ctx, entry, &mut cs);
         }
-        let shard_meta = self.mut_shard_meta();
-        shard_meta.apply_change_set(&cs);
-        info!(
-            "shard meta apply change set {:?}", &cs;
-            "region" => tag,
-            "max_ts" => shard_meta.max_ts,
-        );
-        // During the cs process of updating the storage class property, we instantly
-        // reload all the existing files `reload_snap`.
-        // After cs of updating the storage class property, the new files of other cs
-        // will be directly loaded according to the target storage class
-        // `shard_use_ia` and applied normally.
-        let reload_snap =
-            if !cs.get_property_key().is_empty() && cs.get_property_key() == STORAGE_CLASS_KEY {
+        let (reload_snap, prepare_type) = {
+            let shard_meta = self.mut_shard_meta();
+            shard_meta.apply_change_set(&cs);
+            info!(
+                "shard meta apply change set {:?}", &cs;
+                "region" => tag,
+                "max_ts" => shard_meta.max_ts,
+            );
+            // During the cs process of updating the storage class property, we instantly
+            // reload all the existing files `reload_snap`.
+            // After cs of updating the storage class property, the new files of other cs
+            // will be loaded according to the target storage class reflected in
+            // `prepare_type` and applied normally.
+            let reload_snap = if !cs.get_property_key().is_empty()
+                && cs.get_property_key() == STORAGE_CLASS_KEY
+            {
                 shard_meta.collect_files_for_storage_class(&cs)
             } else {
                 None
             };
-        let prepare_type = FilePrepareType::from_shard_meta(shard_meta);
-        if ctx.cfg.enable_kv_engine_meta_diff {
-            write_engine_meta_diff(
-                ctx.raft,
-                ctx.raft_wb,
-                peer_id,
-                shard_meta,
-                Some(&cs),
-                ctx.cfg.kv_engine_meta_diff_rewrite_percent,
-            );
-        } else {
-            write_engine_meta(ctx.raft_wb, peer_id, shard_meta);
+            let prepare_type = FilePrepareType::from_shard_meta(shard_meta);
+            if ctx.cfg.enable_kv_engine_meta_diff {
+                write_engine_meta_diff(
+                    ctx.raft,
+                    ctx.raft_wb,
+                    peer_id,
+                    shard_meta,
+                    Some(&cs),
+                    ctx.cfg.kv_engine_meta_diff_rewrite_percent,
+                );
+            } else {
+                write_engine_meta(ctx.raft_wb, peer_id, shard_meta);
+            }
+            (reload_snap, prepare_type)
+        };
+        // If encryption meta is updated, update the in-memory encryption key
+        // immediately at the preprocess stage.
+        if !cs.get_property_key().is_empty() && cs.get_property_key() == ENCRYPTION_META_KEY {
+            if let Some(kv) = ctx.kv() {
+                let meta_bytes = cs.get_property_value();
+                debug_assert!(
+                    !meta_bytes.is_empty(),
+                    "empty encryption meta should have been rejected at preprocess stage"
+                );
+                let keyspace_id = self.shard_meta().range.keyspace_id;
+                match current_data_key_from_encryption_meta_bytes(
+                    kv.get_encryption_key_manager(),
+                    meta_bytes,
+                    Some(keyspace_id),
+                ) {
+                    Ok(key) => match key.get_key_id() {
+                        Ok(data_key_id) => {
+                            *self.encryption_key = Some(key);
+                            info!(
+                                "[CMEK] preprocess change set: encryption_key updated";
+                                "region" => tag,
+                                "seq" => entry.index,
+                                "data_key_id" => data_key_id,
+                            );
+                        }
+                        Err(e) => {
+                            warn!(
+                                "[CMEK] preprocess change set: encryption key missing data key id, keep previous";
+                                "region" => tag,
+                                "seq" => entry.index,
+                                "err" => ?e,
+                            );
+                        }
+                    },
+                    Err(e) => {
+                        warn!(
+                            "[CMEK] preprocess change set: failed to update encryption_key from encryption meta, keep previous";
+                            "region" => tag,
+                            "seq" => entry.index,
+                            "err" => ?e,
+                        );
+                    }
+                }
+            }
         }
         if cs.has_initial_flush() || cs.has_snapshot() || cs.has_restore_shard() {
             if let Some(parent_id) = opt_parent_id {
                 ctx.add_remove_dependent(parent_id, self.region_id());
             }
         }
+
+        let encryption_key = self.encryption_key.clone();
         ctx.apply_msgs.msgs.push(ApplyMsg::PrepareChangeSet {
             cs,
-            encryption_key: self.encryption_key.clone(),
+            encryption_key,
             reload_snap,
             prepare_type,
         });
@@ -2582,9 +2662,14 @@ impl PreprocessRef<'_> {
         // Peer's encryption_key should be updated when branching with encryption
         // enabled.
         if let Some(en) = ctx.kv() {
-            let master_key = en.get_master_key();
-            let encryption_key = get_shard_property(ENCRYPTION_KEY, snap.get_properties())
-                .map(|v| master_key.decrypt_encryption_key(&v).unwrap());
+            let keyspace_id =
+                ApiV2::get_u32_keyspace_id_by_key(snap.get_outer_start()).unwrap_or_default();
+            let encryption_key = encryption_key_from_shard_properties(
+                snap.get_properties(),
+                en.get_encryption_key_manager(),
+                &en.get_master_key(),
+                Some(keyspace_id),
+            );
             *self.encryption_key = encryption_key;
         }
 
@@ -2679,6 +2764,7 @@ impl PreprocessRef<'_> {
             entry.term,
             req.get_header(),
             shard_meta.get_property(ENCRYPTION_KEY),
+            shard_meta.get_property(ENCRYPTION_META_KEY),
             &properties_helper,
         );
         info!("{} preprocess_pending_splits, split: {:?}", tag, split);
@@ -2771,11 +2857,21 @@ impl PreprocessRef<'_> {
         // Update peer's encryption_key when split a whole keyspace with encryption
         // enabled.
         if let Some(en) = ctx.kv() {
-            let master_key = en.get_master_key();
-            let encryption_key = new_meta
-                .get_property(ENCRYPTION_KEY)
-                .map(|v| master_key.decrypt_encryption_key(&v).unwrap());
+            let encryption_key = encryption_key_from_shard_properties(
+                &new_meta.get_properties_pb(),
+                en.get_encryption_key_manager(),
+                &en.get_master_key(),
+                Some(new_meta.range.keyspace_id),
+            );
             *self.encryption_key = encryption_key;
+        }
+        let region_id = self.region_id();
+        if let Some(k) = self.encryption_key {
+            info!(
+                "[CMEK] PreprocessRef::update_meta_on_version_change region {} encryption key id {:?}",
+                region_id,
+                k.get_key_id()
+            );
         }
     }
 
@@ -3081,6 +3177,12 @@ impl Peer {
         let applied_index = apply_state.applied_index;
         let applied_index_term = apply_state.applied_index_term;
         self.raft_group.advance_apply_to(applied_index);
+
+        if let Some(pending_idx) = self.pending_encryption_meta_change {
+            if applied_index >= pending_idx {
+                self.pending_encryption_meta_change = None;
+            }
+        }
 
         self.truncate_pending_raft_log(ctx, applied_index);
 
@@ -3491,6 +3593,7 @@ impl Peer {
         } else {
             Some(req.get_admin_request().get_cmd_type())
         };
+        let is_encryption_meta_change = Self::is_encryption_meta_change_request(&req);
         let is_urgent = is_request_urgent(&req);
 
         let policy = self.inspect(&req);
@@ -3541,6 +3644,9 @@ impl Peer {
                     // possible.
                     self.raft_group.skip_bcast_commit(false);
                 }
+                if is_encryption_meta_change {
+                    self.pending_encryption_meta_change = Some(idx);
+                }
                 let p = Proposal {
                     is_conf_change: req_admin_cmd_type == Some(AdminCmdType::ChangePeer)
                         || req_admin_cmd_type == Some(AdminCmdType::ChangePeerV2),
@@ -3561,6 +3667,27 @@ impl Peer {
                 true
             }
         }
+    }
+
+    pub(crate) fn is_encryption_meta_change_request(req: &RaftCmdRequest) -> bool {
+        if !req.has_custom_request() {
+            return false;
+        }
+        let custom_req = req.get_custom_request();
+        let data = custom_req.get_data();
+        if data.is_empty() || !rlog::is_engine_meta_log(data) {
+            return false;
+        }
+
+        let custom_log = CustomRaftLog::new_from_data(data);
+        if custom_log.get_type() != CustomRaftLogType::EngineMeta {
+            return false;
+        }
+        let cs = match custom_log.get_change_set() {
+            Ok(cs) => cs,
+            Err(_) => return false,
+        };
+        !cs.get_property_key().is_empty() && cs.get_property_key() == ENCRYPTION_META_KEY
     }
 
     fn push_proposal(&mut self, ctx: &mut RaftContext, mut p: Proposal) {
@@ -4191,6 +4318,28 @@ impl Peer {
         raft_ctx: &mut RaftContext,
         mut req: RaftCmdRequest,
     ) -> Result<Either<u64, u64>> {
+        if Self::is_encryption_meta_change_request(&req) {
+            if !self.has_applied_to_current_term() {
+                return Err(box_err!(
+                    "{} peer has not applied to current term, applied_term {}, current_term {}",
+                    self.tag(),
+                    self.get_store().applied_index_term(),
+                    self.term()
+                ));
+            }
+            if let Some(pending_idx) = self.pending_encryption_meta_change {
+                let applied_idx = self.get_store().applied_index();
+                if applied_idx < pending_idx {
+                    return Err(box_err!(
+                        "{} pending encryption meta change, applied_index {}, pending_index {}",
+                        self.tag(),
+                        applied_idx,
+                        pending_idx
+                    ));
+                }
+            }
+        }
+
         if self.pending_merge_state.is_some() {
             if req.has_admin_request() {
                 if req.get_admin_request().get_cmd_type() != AdminCmdType::RollbackMerge {
@@ -4291,10 +4440,17 @@ impl Peer {
             let buf = &mut self.encryption_buf;
             buf.truncate(0);
             req.write_to_vec(buf)?;
+
+            let timer = tikv_util::time::Instant::now_coarse();
             let mut data =
                 Vec::with_capacity(4 + buf.len() + encryption_key.encryption_block_size());
             data.put_u32(encryption_key.encryption_header());
             encryption_key.encrypt(buf, self.region_id, propose_index as u32, &mut data);
+            if !encryption_key.is_noop() {
+                RAFT_ENTRY_CRYPT_DURATION
+                    .encrypt
+                    .observe(timer.saturating_elapsed().as_secs_f64());
+            }
             data
         } else {
             req.write_to_bytes()?

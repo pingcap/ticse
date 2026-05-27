@@ -443,6 +443,7 @@ async fn request_snapshot_from_shard(
         prepare_type,
         read_columnar: true,
         columnar_meta_cache: ctx.columnar_meta_cache.clone(),
+        encryption_key_manager: Arc::new(cloud_encryption::EncryptionKeyManager::new()),
     };
     let mut delegate_resp = DelegateResponse::default();
     delegate_resp.merge_from_bytes(resp.as_ref()).unwrap();

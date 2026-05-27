@@ -7,10 +7,11 @@ edition = "2018"
 publish = false
 
 [features]
-testexport = ["kvengine/testexport"]
+testexport = ["cloud_encryption/testexport", "kvengine/testexport"]
 failpoints = ["fail/failpoints"]
 
 [dependencies]
+anyhow = { workspace = true }
 api_version = { workspace = true }
 async-trait = { workspace = true }
 batch-system = { workspace = true }

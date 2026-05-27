@@ -248,6 +248,7 @@ members = [
     "components/concurrency_manager",
     "components/encryption",
     "components/encryption/export",
+    "components/encryption_conf_change",
     "components/error_code",
     "components/external_storage",
     "components/external_storage/export",
@@ -332,6 +333,7 @@ crc32c = { version = "=0.6.8" }
 crossbeam = { version = "0.8", default-features = true }
 encryption = { path = "components/encryption", default-features = false }
 encryption_export = { path = "components/encryption/export", default-features = false }
+encryption_conf_change = { path = "components/encryption_conf_change" }
 engine_rocks = { path = "components/engine_rocks", default-features = false }
 engine_traits = { path = "components/engine_traits", default-features = false }
 error_code = { path = "components/error_code", default-features = false }

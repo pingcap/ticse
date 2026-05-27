@@ -10,6 +10,7 @@ use std::{str::FromStr, time::Duration};
 
 use api_version::ApiV2;
 use bytes::Bytes;
+use cloud_encryption::KeyspaceEncryptionConfig;
 use http::{StatusCode, Uri};
 use hyper::{Body, Request};
 use kvengine::ShardStats;
@@ -27,6 +28,7 @@ mod cdc;
 mod columnar;
 mod delete_range;
 mod delta_scanner;
+mod encryption_meta;
 mod engine_basic;
 mod gc;
 mod ia_file;
@@ -49,6 +51,38 @@ mod storage;
 
 pub use test_cloud_server::{alloc_node_id, alloc_node_id_vec};
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum TestEncryptionMode {
+    /// Plain keyspaces without encryption properties.
+    Disabled,
+    /// Legacy `ENCRYPTION_KEY` coverage for the exported-key path.
+    Legacy,
+    /// Per-keyspace `ENCRYPTION_META_KEY` coverage for the CMEK path.
+    Metadata,
+}
+
+impl TestEncryptionMode {
+    pub(crate) fn is_enabled(self) -> bool {
+        !matches!(self, Self::Disabled)
+    }
+
+    pub(crate) fn keyspace_encryption_config(self) -> KeyspaceEncryptionConfig {
+        match self {
+            Self::Disabled => KeyspaceEncryptionConfig::default(),
+            Self::Legacy => KeyspaceEncryptionConfig {
+                enabled: true,
+                ..Default::default()
+            },
+            Self::Metadata => KeyspaceEncryptionConfig {
+                enabled: true,
+                cmek_id: Some("random".into()),
+                vendor: Some("test".into()),
+                ..Default::default()
+            },
+        }
+    }
+}
+
 pub(crate) fn get_keyspace_prefix(keyspace_id: u32) -> Vec<u8> {
     let mut prefix = keyspace_id.to_be_bytes();
     prefix[0] = b'x';
@@ -61,6 +95,15 @@ pub(crate) fn generate_keyspace_key(keyspace_id: u32) -> impl Fn(usize) -> Vec<u
         key.extend(i_to_tidb_key(i));
         key
     }
+}
+
+pub(crate) fn create_keyspace_meta(cluster: &ServerCluster, keyspace_id: u32, runtime: &Runtime) {
+    runtime.block_on(cluster.keyspace_manager().create_single_keyspace(
+        keyspace_id,
+        format!("ks{keyspace_id}"),
+        &Default::default(),
+        false,
+    ));
 }
 
 pub(crate) fn is_region_belongs_to_keyspace(
