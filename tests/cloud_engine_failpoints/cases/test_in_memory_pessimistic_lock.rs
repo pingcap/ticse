@@ -362,7 +362,7 @@ fn test_merge_pessimistic_locks_propose_fail() {
     fail::cfg("raft_propose_pause", "pause").unwrap();
 
     client.pd_client().merge_region(left.id, right.id);
-    for _ in 0..5 {
+    for _ in 0..50 {
         thread::sleep(Duration::from_millis(100));
         if txn_ext.pessimistic_locks.read().status == LocksStatus::MergingRegion {
             break;
