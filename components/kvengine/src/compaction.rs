@@ -3837,27 +3837,24 @@ impl LocalIdAllocator {
         }
     }
 
-    async fn alloc_id(&mut self) -> u64 {
+    async fn alloc_id(&mut self) -> Result<u64> {
         if self.file_ids.is_empty() && self.num_files_quota > 0 {
             let allocated = self
                 .id_allocator
                 .alloc_id_async(std::cmp::min(64, self.num_files_quota))
-                .await
-                .unwrap_or_else(|e| {
-                    panic!("failed to allocate id: {:?}", e);
-                });
+                .await?;
             self.file_ids.extend_from_slice(&allocated);
             self.num_files_quota -= allocated.len();
         }
-        self.file_ids.pop().unwrap_or_else(|| {
-            panic!("compaction runs out of file ids");
-        })
+        self.file_ids
+            .pop()
+            .ok_or_else(|| Error::ErrAllocId("compaction runs out of file ids".to_string()))
     }
 }
 
 impl crate::table::fts::FtsDedSnapVersionAllocator for LocalIdAllocator {
     async fn alloc_snap_version(&mut self) -> anyhow::Result<u64> {
-        Ok(self.alloc_id().await)
+        Ok(self.alloc_id().await?)
     }
 }
 
@@ -4152,7 +4149,7 @@ async fn compact_fts_inplace(
                         update.mut_l0_remove_files().push(task.id);
                     }
                     InplaceResult::Rewritten { data, summary } => {
-                        let new_id = id_allocator.alloc_id().await;
+                        let new_id = id_allocator.alloc_id().await?;
                         ctx.dfs
                             .create(new_id, data, packed_dfs_opts)
                             .await
@@ -4177,7 +4174,7 @@ async fn compact_fts_inplace(
                         update.mut_l1_remove_files().push(task.id);
                     }
                     InplaceResult::Rewritten { data, summary } => {
-                        let new_id = id_allocator.alloc_id().await;
+                        let new_id = id_allocator.alloc_id().await?;
                         ctx.dfs
                             .create(new_id, data, packed_dfs_opts)
                             .await
@@ -4202,7 +4199,7 @@ async fn compact_fts_inplace(
                         update.mut_l2_remove_files().push(task.id);
                     }
                     InplaceResult::Rewritten { data, summary } => {
-                        let new_id = id_allocator.alloc_id().await;
+                        let new_id = id_allocator.alloc_id().await?;
                         ctx.dfs
                             .create(new_id, data, dedicated_dfs_opts)
                             .await
@@ -4253,7 +4250,7 @@ async fn compact_destroy_range(
     let del_prefixes = DeletePrefixes::unmarshal(del_prefix, req.keyspace_id());
     let mut tasks = Vec::with_capacity(req.file_ids.len());
     for &(id, level, cf) in files.iter() {
-        let new_id = id_allocator.alloc_id().await;
+        let new_id = id_allocator.alloc_id().await?;
         let mut delete = pb::TableDelete::new();
         delete.set_id(id);
         delete.set_level(level);
@@ -4429,7 +4426,7 @@ async fn compact_destroy_range_for_columnar(
             continue;
         }
         let mut file_builder = ColumnarFileBuilder::new(
-            id_allocator.alloc_id().await,
+            id_allocator.alloc_id().await?,
             columnar_file.get_snap_version(),
             ctx.encryption_key.clone(),
         );
@@ -4525,7 +4522,7 @@ async fn compact_truncate_ts(
     let mut creates = vec![];
     let mut tasks = Vec::with_capacity(req.file_ids.len());
     for &(id, level, cf) in files.iter() {
-        let new_id = id_allocator.alloc_id().await;
+        let new_id = id_allocator.alloc_id().await?;
         let file = table_files.remove(&id).unwrap();
         let mut delete = pb::TableDelete::new();
         delete.set_id(id);
@@ -4691,7 +4688,7 @@ async fn compact_truncate_ts_for_columnar(
             continue;
         }
         let mut file_builder = ColumnarFileBuilder::new(
-            id_allocator.alloc_id().await,
+            id_allocator.alloc_id().await?,
             columnar_file.get_snap_version(),
             ctx.encryption_key.clone(),
         );
@@ -4781,7 +4778,7 @@ async fn compact_trim_over_bound(
     let mut creates = vec![];
     let mut tasks = Vec::with_capacity(req.file_ids.len());
     for &(id, level, cf) in files.iter() {
-        let new_id = id_allocator.alloc_id().await;
+        let new_id = id_allocator.alloc_id().await?;
         let file = table_files.remove(&id).unwrap();
 
         let mut delete = pb::TableDelete::new();
@@ -4957,7 +4954,7 @@ async fn compact_trim_over_bound_for_columnar(
             &req.outer_end
         };
         let mut file_builder = ColumnarFileBuilder::new(
-            id_allocator.alloc_id().await,
+            id_allocator.alloc_id().await?,
             columnar_file.get_snap_version(),
             ctx.encryption_key.clone(),
         );
@@ -5185,7 +5182,7 @@ async fn compact_for_cf(
     let compression_lvl = ctx.compression_lvl;
     let checksum_tp = ctx.checksum_type;
     let (tx, mut rx) = mpsc::channel(ctx.req.file_ids.len());
-    let mut cur_sst_id = id_allocator.alloc_id().await;
+    let mut cur_sst_id = id_allocator.alloc_id().await?;
 
     let mut sst_builder = sstable::Builder::new(
         cur_sst_id,
@@ -5205,7 +5202,7 @@ async fn compact_for_cf(
     let mut decryption_buf = vec![];
     let effective_bt_config = if cf == WRITE_CF { bt_config } else { None };
     let mut blob_table_builder = if let Some(config) = effective_bt_config {
-        cur_blob_table_id = id_allocator.alloc_id().await;
+        cur_blob_table_id = id_allocator.alloc_id().await?;
         Some((
             config,
             BlobTableBuilder::new(
@@ -5253,7 +5250,7 @@ async fn compact_for_cf(
                         fs.clone(),
                         opts,
                     );
-                    cur_sst_id = id_allocator.alloc_id().await;
+                    cur_sst_id = id_allocator.alloc_id().await?;
                     sst_builder.reset(cur_sst_id);
                 }
                 if let Some((bt_config, bt_builder)) = &mut blob_table_builder {
@@ -5266,7 +5263,7 @@ async fn compact_for_cf(
                             fs.clone(),
                             opts.with_type(FileType::Blob),
                         );
-                        cur_blob_table_id = id_allocator.alloc_id().await;
+                        cur_blob_table_id = id_allocator.alloc_id().await?;
                         bt_builder.reset(cur_blob_table_id);
                     }
                 }
@@ -5709,7 +5706,7 @@ async fn compact_table_for_columnar(
             file_builder.add_table(tbl_builder);
             *cnt += 1;
             persist_columnar_file(target_lvl, file_builder, tx.clone(), fs.clone(), opts);
-            file_builder.reset(id_allocator.alloc_id().await);
+            file_builder.reset(id_allocator.alloc_id().await?);
             tbl_builder = ColumnarTableBuilder::new(
                 schema.clone(),
                 *columnar_config,
@@ -5751,7 +5748,7 @@ async fn transform_for_columnar(
         .with_type(FileType::Columnar);
     let (tx, mut rx) = mpsc::channel(ctx.req.file_ids.len());
     let mut file_builder = ColumnarFileBuilder::new(
-        id_allocator.alloc_id().await,
+        id_allocator.alloc_id().await?,
         snap_version,
         ctx.encryption_key.clone(),
     );
@@ -5936,7 +5933,7 @@ async fn columnar_major_compact_for_clear_tables(
         }
         overlap_tables.sort();
         let mut file_builder = ColumnarFileBuilder::new(
-            id_allocator.alloc_id().await,
+            id_allocator.alloc_id().await?,
             columnar_table.get_snap_version(),
             ctx.encryption_key.clone(),
         );
@@ -6139,7 +6136,7 @@ async fn convert_row_file_to_columnar_file(
         return Ok(ret);
     }
     let mut file_builder = ColumnarFileBuilder::new(
-        id_allocator.alloc_id().await,
+        id_allocator.alloc_id().await?,
         Some(columnar_compaction.snap_version),
         ctx.encryption_key.clone(),
     );
@@ -6282,7 +6279,7 @@ async fn compact_columnar_l0_files(
         return Ok(ret);
     }
     let mut file_builder = ColumnarFileBuilder::new(
-        id_allocator.alloc_id().await,
+        id_allocator.alloc_id().await?,
         Some(snap_version),
         ctx.encryption_key.clone(),
     );
@@ -6441,7 +6438,7 @@ async fn compact_columnar_l1_files(
     }
 
     let mut file_builder = ColumnarFileBuilder::new(
-        id_allocator.alloc_id().await,
+        id_allocator.alloc_id().await?,
         None,
         ctx.encryption_key.clone(),
     );
@@ -6545,7 +6542,7 @@ async fn compact_all_columnar_files(
     }
 
     let mut file_builder = ColumnarFileBuilder::new(
-        id_allocator.alloc_id().await,
+        id_allocator.alloc_id().await?,
         None,
         ctx.encryption_key.clone(),
     );
@@ -6835,7 +6832,7 @@ async fn fts_create_l0_update(
 
     for f in convert_outputs {
         // Allocate file ID for the new FTS L0 file
-        let file_id = id_allocator.alloc_id().await;
+        let file_id = id_allocator.alloc_id().await?;
 
         // Create FTS L0 file in DFS
         fs.create(file_id, f.data, dfs_opts).await?;
@@ -6942,7 +6939,7 @@ async fn fts_add_index_update(
 
     for f in convert_outputs {
         // Allocate file ID for the new FTS L0 file
-        let file_id = id_allocator.alloc_id().await;
+        let file_id = id_allocator.alloc_id().await?;
 
         // Create FTS L0 file in DFS
         fs.create(file_id, f.data, dfs_opts).await?;
@@ -7035,7 +7032,7 @@ async fn fts_l0_compact(
         .with_type(FileType::FtsDedicatedFile);
 
     for f in merge_outputs.l1_files.into_iter() {
-        let file_id = id_allocator.alloc_id().await;
+        let file_id = id_allocator.alloc_id().await?;
 
         ctx.dfs.create(file_id, f.data.clone(), dfs_opts).await?;
 
@@ -7044,7 +7041,7 @@ async fn fts_l0_compact(
     }
 
     for f in merge_outputs.l2_files.into_iter() {
-        let file_id = id_allocator.alloc_id().await;
+        let file_id = id_allocator.alloc_id().await?;
         ctx.dfs
             .create(file_id, f.data.clone(), dfs_opts_ded)
             .await?;
@@ -7110,7 +7107,7 @@ async fn fts_l2_compact(
     let dfs_opts = dfs::Options::default()
         .with_shard(ctx.req.shard_id, ctx.req.shard_ver)
         .with_type(FileType::FtsDedicatedFile);
-    let file_id = id_allocator.alloc_id().await;
+    let file_id = id_allocator.alloc_id().await?;
     ctx.dfs
         .create(file_id, output.data.clone(), dfs_opts)
         .await?;
@@ -7169,7 +7166,7 @@ async fn build_vector_index_file(
     opts: &dfs::Options,
 ) -> Result<VectorIndexFile> {
     let buf = vec_builder.build()?;
-    let file_id = id_allocator.alloc_id().await;
+    let file_id = id_allocator.alloc_id().await?;
     let fs = &ctx.dfs;
     let _enter = fs.get_runtime().enter();
     fs.create(file_id, buf.into(), opts.with_type(FileType::VectorIndex))
@@ -7566,26 +7563,19 @@ mod tests {
         }
     }
 
+    // Verify LocalIdAllocator::alloc_id returns an error (not panic) when
+    // alloc_id_async fails. This is the same class of bug as issue #3370 /
+    // PR #3433, but in the compaction execution path.
     #[tokio::test]
     async fn test_local_id_allocator_returns_error_on_alloc_failure() {
         let allocator = Arc::new(FailingIdAllocator);
-        let local = LocalIdAllocator::new(allocator, vec![]);
-        let err = tokio::spawn(async move {
-            let mut local = local;
-            local.alloc_id().await
-        })
-        .await
-        .unwrap_err();
-        assert!(err.is_panic());
-
-        let panic = err.into_panic();
-        let err_msg = panic
-            .downcast_ref::<String>()
-            .map(String::as_str)
-            .or_else(|| panic.downcast_ref::<&str>().copied())
-            .unwrap_or_default();
+        // Empty initial file_ids forces alloc_id to call alloc_id_async.
+        let mut local = LocalIdAllocator::new(allocator, vec![]);
+        let result = local.alloc_id().await;
+        assert!(result.is_err());
+        let err_msg = format!("{}", result.unwrap_err());
         assert!(
-            err_msg.contains("failed to allocate id"),
+            err_msg.contains("alloc id"),
             "unexpected error: {}",
             err_msg
         );
