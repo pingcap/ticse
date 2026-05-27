@@ -1,6 +1,6 @@
 // Copyright 2025 PingCAP, Inc.
 
-use std::{fs, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, fs, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use aws::ActiveRefreshingProvider;
@@ -429,6 +429,7 @@ pub async fn generate_data_key(
     key_id: &str,
     region: &str,
     endpoint_override: &str,
+    encryption_context: &BTreeMap<String, String>,
 ) -> Result<DataKeyPair, CredentialsError> {
     let credential_provider = new_credential_provider()?;
     let cred = credential_provider.credentials().await?;
@@ -442,7 +443,14 @@ pub async fn generate_data_key(
     } else {
         ""
     };
-    let resp = generate_data_key_with_credential(key_id, endpoint_override, &cred, region).await?;
+    let resp = generate_data_key_with_credential(
+        key_id,
+        endpoint_override,
+        &cred,
+        region,
+        encryption_context,
+    )
+    .await?;
     decode_generate_data_key_response(resp)
 }
 
@@ -475,15 +483,21 @@ async fn generate_data_key_with_credential(
     endpoint_override: &str,
     cred: &AwsCredentials,
     region: &str,
+    encryption_context: &BTreeMap<String, String>,
 ) -> Result<GenerateDataKeyResponse, CredentialsError> {
-    let params = vec![
-        ("Action", "GenerateDataKey"),
-        ("KeyId", key_id),
-        ("KeySpec", ALIYUN_KMS_DATA_KEY_SPEC),
-        ("Version", ALIYUN_KMS_VERSION),
+    let mut params = vec![
+        ("Action".to_owned(), "GenerateDataKey".to_owned()),
+        ("KeyId".to_owned(), key_id.to_owned()),
+        ("KeySpec".to_owned(), ALIYUN_KMS_DATA_KEY_SPEC.to_owned()),
+        ("Version".to_owned(), ALIYUN_KMS_VERSION.to_owned()),
     ];
+    if !encryption_context.is_empty() {
+        let encryption_context_json = serde_json::to_string(encryption_context)
+            .map_err(|e| CredentialsError::new(format!("serialize EncryptionContext: {e}")))?;
+        params.push(("EncryptionContext".to_owned(), encryption_context_json));
+    }
 
-    let signed_query = build_signed_query("GET", &params, cred);
+    let signed_query = build_signed_query_owned("GET", params, cred);
     let uri = build_aliyun_kms_uri_with_endpoint(region, endpoint_override, &signed_query)?;
 
     let client = hyper::Client::builder().build(hyper_tls::HttpsConnector::new());
@@ -513,9 +527,10 @@ async fn generate_data_key_with_credential(
 }
 
 pub async fn decrypt_master_key(
-    cipher_text: &str,
+    cipher_text_blob: &str,
     region: &str,
     endpoint_override: &str,
+    encryption_context: &BTreeMap<String, String>,
 ) -> Result<Vec<u8>, CredentialsError> {
     let credential_provider = new_credential_provider()?;
     let cred = credential_provider.credentials().await?;
@@ -527,23 +542,36 @@ pub async fn decrypt_master_key(
             .map_err(|_| CredentialsError::new("failed to get region id from env"))?;
         fallback_region.as_str()
     };
-    let resp = decrypt_key_with_credential(cipher_text, endpoint_override, &cred, region).await?;
+    let resp = decrypt_key_with_credential(
+        cipher_text_blob,
+        endpoint_override,
+        &cred,
+        region,
+        encryption_context,
+    )
+    .await?;
     base64::decode(resp.plaintext).map_err(|_| CredentialsError::new("failed to decode base64"))
 }
 
 async fn decrypt_key_with_credential(
-    cipher_text: &str,
+    cipher_text_blob: &str,
     endpoint_override: &str,
     cred: &AwsCredentials,
     region: &str,
+    encryption_context: &BTreeMap<String, String>,
 ) -> Result<DecryptResponse, CredentialsError> {
-    let params = vec![
-        ("Action", "Decrypt"),
-        ("CiphertextBlob", cipher_text),
-        ("Version", "2016-01-20"),
+    let mut params = vec![
+        ("Action".to_owned(), "Decrypt".to_owned()),
+        ("CiphertextBlob".to_owned(), cipher_text_blob.to_owned()),
+        ("Version".to_owned(), ALIYUN_KMS_VERSION.to_owned()),
     ];
-    let singed_query = build_signed_query("GET", &params, cred);
-    let uri = build_aliyun_kms_uri_with_endpoint(region, endpoint_override, &singed_query)?;
+    if !encryption_context.is_empty() {
+        let encryption_context_json = serde_json::to_string(encryption_context)
+            .map_err(|e| CredentialsError::new(format!("serialize EncryptionContext: {e}")))?;
+        params.push(("EncryptionContext".to_owned(), encryption_context_json));
+    }
+    let signed_query = build_signed_query_owned("GET", params, cred);
+    let uri = build_aliyun_kms_uri_with_endpoint(region, endpoint_override, &signed_query)?;
     let client = hyper::Client::builder().build(hyper_tls::HttpsConnector::new());
     let request = hyper::Request::get(uri).body(hyper::Body::empty()).unwrap();
     let resp = client.request(request).await?;
@@ -572,47 +600,58 @@ struct DecryptResponse {
     plaintext: String,
 }
 
-fn build_signed_query(
+fn build_signed_query_owned(
     method: &str,
-    input_params: &[(&str, &str)],
+    input_params: Vec<(String, String)>,
     cred: &AwsCredentials,
 ) -> String {
     let timestamp = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
-    build_signed_query_with_timestamp(method, input_params, cred, &timestamp)
+    build_signed_query_with_timestamp_owned(method, input_params, cred, &timestamp)
 }
 
-fn build_signed_query_with_timestamp(
+fn build_signed_query_with_timestamp_owned(
     method: &str,
-    input_params: &[(&str, &str)],
+    mut all_params: Vec<(String, String)>,
     cred: &AwsCredentials,
     timestamp: &str,
 ) -> String {
-    let mut all_params = input_params.to_vec();
-    all_params.push(("AccessKeyId", cred.aws_access_key_id()));
-    all_params.push(("Timestamp", timestamp));
-    all_params.push(("Format", "JSON"));
-    all_params.push(("SignatureMethod", "HMAC-SHA1"));
-    all_params.push(("SignatureVersion", "1.0"));
+    all_params.push((
+        "AccessKeyId".to_owned(),
+        cred.aws_access_key_id().to_owned(),
+    ));
+    all_params.push(("Timestamp".to_owned(), timestamp.to_owned()));
+    all_params.push(("Format".to_owned(), "JSON".to_owned()));
+    all_params.push(("SignatureMethod".to_owned(), "HMAC-SHA1".to_owned()));
+    all_params.push(("SignatureVersion".to_owned(), "1.0".to_owned()));
     if let Some(token) = cred.token().as_ref() {
-        all_params.push(("SecurityToken", token));
+        all_params.push(("SecurityToken".to_owned(), token.to_owned()));
     }
-    all_params.sort_by(|a, b| a.0.cmp(b.0));
-    let canonical_query = build_query(&all_params);
+    all_params.sort_by(|a, b| a.0.cmp(&b.0));
+    let canonical_query = build_query_owned(&all_params);
     let string_to_sign = format!("{}&%2F&{}", method, percent_encode(&canonical_query));
     let key_secret = format!("{}&", cred.aws_secret_access_key());
     let mut mac = Hmac::new(Sha1::new(), key_secret.as_bytes());
     mac.input(string_to_sign.as_bytes());
     let signature = base64::encode(mac.result().code());
-    all_params.push(("Signature", &signature));
-    build_query(&all_params)
+    all_params.push(("Signature".to_owned(), signature));
+    build_query_owned(&all_params)
+}
+
+fn build_query_owned(params: &[(String, String)]) -> String {
+    params
+        .iter()
+        .map(|(key, value)| format!("{}={}", percent_encode(key), percent_encode(value)))
+        .collect::<Vec<_>>()
+        .join("&")
 }
 
 fn build_query(params: &[(&str, &str)]) -> String {
-    params
-        .iter()
-        .map(|(k, v)| format!("{}={}", percent_encode(k), percent_encode(v)))
-        .collect::<Vec<_>>()
-        .join("&")
+    build_query_owned(
+        &params
+            .iter()
+            .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+            .collect::<Vec<_>>(),
+    )
 }
 
 // Percent-encode for aliyun signature
@@ -647,9 +686,12 @@ mod tests {
 
     #[test]
     fn test_build_query() {
-        let params = [("KeyId", "test/key"), ("Timestamp", "2017-02-10T10:10:10Z")];
+        let params = vec![
+            ("KeyId".to_owned(), "test/key".to_owned()),
+            ("Timestamp".to_owned(), "2017-02-10T10:10:10Z".to_owned()),
+        ];
         assert_eq!(
-            build_query(&params),
+            build_query_owned(&params),
             "KeyId=test%2Fkey&Timestamp=2017-02-10T10%3A10%3A10Z"
         );
     }
@@ -662,15 +704,15 @@ mod tests {
             Some("TOKENEXAMPLE".to_owned()),
             None,
         );
-        let params = [
-            ("Action", "GenerateDataKey"),
-            ("KeyId", "test/key"),
-            ("KeySpec", ALIYUN_KMS_DATA_KEY_SPEC),
-            ("Version", ALIYUN_KMS_VERSION),
+        let params = vec![
+            ("Action".to_owned(), "GenerateDataKey".to_owned()),
+            ("KeyId".to_owned(), "test/key".to_owned()),
+            ("KeySpec".to_owned(), ALIYUN_KMS_DATA_KEY_SPEC.to_owned()),
+            ("Version".to_owned(), ALIYUN_KMS_VERSION.to_owned()),
         ];
 
         let query =
-            build_signed_query_with_timestamp("GET", &params, &cred, "2017-02-10T10:10:10Z");
+            build_signed_query_with_timestamp_owned("GET", params, &cred, "2017-02-10T10:10:10Z");
         assert_eq!(
             query,
             "AccessKeyId=AKIDEXAMPLE&Action=GenerateDataKey&Format=JSON&KeyId=test%2Fkey&KeySpec=AES_256&SecurityToken=TOKENEXAMPLE&SignatureMethod=HMAC-SHA1&SignatureVersion=1.0&Timestamp=2017-02-10T10%3A10%3A10Z&Version=2016-01-20&Signature=ROdlqmvSpSULNPsvOEBPy7EBhDQ%3D"
@@ -685,19 +727,52 @@ mod tests {
             None,
             None,
         );
-        let params = [
-            ("Action", "GenerateDataKey"),
-            ("KeyId", "test/key"),
-            ("KeySpec", ALIYUN_KMS_DATA_KEY_SPEC),
-            ("Version", ALIYUN_KMS_VERSION),
+        let params = vec![
+            ("Action".to_owned(), "GenerateDataKey".to_owned()),
+            ("KeyId".to_owned(), "test/key".to_owned()),
+            ("KeySpec".to_owned(), ALIYUN_KMS_DATA_KEY_SPEC.to_owned()),
+            ("Version".to_owned(), ALIYUN_KMS_VERSION.to_owned()),
         ];
 
         let query =
-            build_signed_query_with_timestamp("GET", &params, &cred, "2017-02-10T10:10:10Z");
+            build_signed_query_with_timestamp_owned("GET", params, &cred, "2017-02-10T10:10:10Z");
         assert_eq!(
             query,
             "AccessKeyId=AKIDEXAMPLE&Action=GenerateDataKey&Format=JSON&KeyId=test%2Fkey&KeySpec=AES_256&SignatureMethod=HMAC-SHA1&SignatureVersion=1.0&Timestamp=2017-02-10T10%3A10%3A10Z&Version=2016-01-20&Signature=0baQIMlZQK0aHAeO%2Be3UisRXQOc%3D"
         );
+    }
+
+    #[test]
+    fn test_build_signed_query_with_encryption_context() {
+        let cred = AwsCredentials::new(
+            "AKIDEXAMPLE".to_owned(),
+            "SECRETEXAMPLE".to_owned(),
+            None,
+            None,
+        );
+        let mut encryption_context = BTreeMap::new();
+        encryption_context.insert("ExternalId".to_owned(), "customer-42".to_owned());
+        encryption_context.insert("tenant".to_owned(), "acme".to_owned());
+        let mut params = vec![
+            ("Action".to_owned(), "GenerateDataKey".to_owned()),
+            ("KeyId".to_owned(), "test/key".to_owned()),
+            ("KeySpec".to_owned(), ALIYUN_KMS_DATA_KEY_SPEC.to_owned()),
+            ("Version".to_owned(), ALIYUN_KMS_VERSION.to_owned()),
+            (
+                "EncryptionContext".to_owned(),
+                serde_json::to_string(&encryption_context).unwrap(),
+            ),
+        ];
+
+        let query = build_signed_query_with_timestamp_owned(
+            "GET",
+            std::mem::take(&mut params),
+            &cred,
+            "2017-02-10T10:10:10Z",
+        );
+        assert!(query.contains(
+            "EncryptionContext=%7B%22ExternalId%22%3A%22customer-42%22%2C%22tenant%22%3A%22acme%22%7D"
+        ));
     }
 
     #[test]
