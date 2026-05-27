@@ -16,7 +16,7 @@ use tikv::storage::{
 };
 use tikv_util::{Either, box_err, debug, info, warn};
 use tokio::sync::{Mutex, OwnedMutexGuard, RwLock};
-use txn_types::{Lock, LockType, ReqType, TimeStamp};
+use txn_types::{Lock, LockType, ReqType, SharedLocks, TimeStamp};
 
 use crate::{
     Result,
@@ -157,7 +157,8 @@ impl LockResolver {
         let mut reader = CloudReader::new(snap, false);
         let start = Key::from_raw(&shard.outer_start);
         let end = Key::from_raw(&shard.outer_end);
-        let (kv_pairs, _) = reader.scan_locks(Some(&start), Some(&end), |_| true, 10)?;
+        let (kv_pairs, _) =
+            reader.scan_locks_from_storage(Some(&start), Some(&end), |_| true, 10)?;
         assert!(
             kv_pairs.is_empty(),
             "{} has more locks to resolve: {:?}",
@@ -186,8 +187,14 @@ impl LockResolver {
         loop {
             // Resolve all locks, because LOCK_CF can't be truncated during truncate_ts. And
             // the lock value in LOCK_CF is invalid for the new keyspace.
-            let (kv_pairs, is_remain) =
-                reader.scan_locks(Some(&start), Some(&end), |_| true, self.batch_size)?;
+            // Pessimistic locks are not necessary here, so we only need to scan from
+            // storage.
+            let (kv_pairs, is_remain) = reader.scan_locks_from_storage(
+                Some(&start),
+                Some(&end),
+                |_| true,
+                self.batch_size,
+            )?;
             info!("{} scan_locks", self.tag; "shard_id" => shard_id, "locks" => ?kv_pairs);
             if is_remain {
                 let mut raw_last = kv_pairs
@@ -227,14 +234,13 @@ impl LockResolver {
                         // wrapper remains after restore", not "replay the exact
                         // online shared-lock lifecycle".
                         let shared_lock_count = shared_locks.len();
-                        info!(
-                            "{} remove shared locks during native BR lock resolution",
-                            self.tag;
-                            "key" => ?key,
-                            "shared_lock_count" => shared_lock_count,
-                        );
                         shared_lock_lifecycle = true;
-                        Self::rollback(&self.tag, &mut mvcc_txn, key)?;
+                        Self::rollback(
+                            &self.tag,
+                            &mut mvcc_txn,
+                            key,
+                            Either::Right(&shared_locks),
+                        )?;
                         // Count each removed shared holder here. That is more
                         // fine-grained than "one physical LOCK_CF key = one
                         // lock", but better reflects how many stale shared
@@ -262,8 +268,7 @@ impl LockResolver {
                     Self::commit_lock(&self.tag, &mut mvcc_txn, key, &lock, commit_ts.into())?;
                     locks_cnt += 1;
                 } else {
-                    // Rollback lock.
-                    Self::rollback(&self.tag, &mut mvcc_txn, key)?;
+                    Self::rollback(&self.tag, &mut mvcc_txn, key, Either::Left(&lock))?;
                     locks_cnt += 1;
                 }
 
@@ -299,10 +304,19 @@ impl LockResolver {
         lock: &Lock,
         commit_ts: TimeStamp,
     ) -> Result<()> {
-        info!("{} commit_lock", tag; "key" => ?key, "lock" => ?lock, "commit_ts" => ?commit_ts);
         Self::validate_restore_commit_ts(tag, key.as_encoded(), lock, commit_ts)?;
         let write = Self::build_write_for_restore_commit(tag, &key, lock, commit_ts);
-
+        info!("native_br resolve_lock committing transaction";
+            "tag" => tag,
+            "key" => %key,
+            "start_ts" => lock.ts,
+            "commit_ts" => commit_ts,
+            "lock_type" => ?lock.lock_type,
+            "ttl" => lock.ttl,
+            "for_update_ts" => lock.for_update_ts,
+            "use_async_commit" => lock.use_async_commit,
+            "min_commit_ts" => lock.min_commit_ts,
+        );
         txn.put_write(key.clone(), commit_ts, write.as_ref().to_bytes());
         // `unlock_key` only used to build resolve locks requests, and then will be
         // ignored. The lock will be removed on applying commit.
@@ -314,8 +328,35 @@ impl LockResolver {
         Ok(())
     }
 
-    fn rollback(tag: &str, txn: &mut MvccTxn, key: Key) -> Result<()> {
-        info!("{} rollback", tag; "key" => ?key);
+    fn rollback(
+        tag: &str,
+        txn: &mut MvccTxn,
+        key: Key,
+        lock_or_shared: Either<&Lock, &SharedLocks>,
+    ) -> Result<()> {
+        match lock_or_shared {
+            Either::Left(lock) => {
+                info!("native_br resolve_lock rolling back transaction";
+                    "tag" => tag,
+                    "key" => %key,
+                    "start_ts" => lock.ts,
+                    "lock_type" => ?lock.lock_type,
+                    "ttl" => lock.ttl,
+                    "for_update_ts" => lock.for_update_ts,
+                    "use_async_commit" => lock.use_async_commit,
+                    "min_commit_ts" => lock.min_commit_ts,
+                );
+            }
+            Either::Right(shared_locks) => {
+                info!(
+                    "{} remove shared locks during native BR lock resolution",
+                    tag;
+                    "key" => ?key,
+                    "shared_lock_count" => shared_locks.len(),
+                    "reason" => "shared lock wrapper has no txn_types::Lock metadata",
+                );
+            }
+        }
         txn.unlock_key(
             key,
             true,              // unused
@@ -430,12 +471,19 @@ impl LockResolver {
         lock: &Lock,
         commit_ts: TimeStamp,
     ) -> Result<kvenginepb::TxnFileRef> {
-        info!("{} commit_txn_file_lock", self.tag;
-            "lock_txn_file" => ?lock_txn_file,
-            "lock" => ?lock,
-            "commit_ts" => ?commit_ts);
         let key = &lock_txn_file.lower_bound()[..];
         Self::validate_restore_commit_ts(&self.tag, key, lock, commit_ts)?;
+        info!("native_br resolve_lock committing txn file transaction";
+            "tag" => self.tag.as_str(),
+            "start_ts" => lock.ts,
+            "commit_ts" => commit_ts,
+            "lock_type" => ?lock.lock_type,
+            "ttl" => lock.ttl,
+            "for_update_ts" => lock.for_update_ts,
+            "use_async_commit" => lock.use_async_commit,
+            "min_commit_ts" => lock.min_commit_ts,
+            "lock_txn_file" => ?lock_txn_file,
+        );
         self.build_txn_file_ref(snap, lock_txn_file, lock, commit_ts)
     }
 
@@ -445,9 +493,16 @@ impl LockResolver {
         lock_txn_file: &kvengine::table::TxnFile,
         lock: &Lock,
     ) -> Result<kvenginepb::TxnFileRef> {
-        info!("{} rollback_txn_file_lock", self.tag;
+        info!("native_br resolve_lock rolling back txn file transaction";
+            "tag" => self.tag.as_str(),
+            "start_ts" => lock.ts,
+            "lock_type" => ?lock.lock_type,
+            "ttl" => lock.ttl,
+            "for_update_ts" => lock.for_update_ts,
+            "use_async_commit" => lock.use_async_commit,
+            "min_commit_ts" => lock.min_commit_ts,
             "lock_txn_file" => ?lock_txn_file,
-            "lock" => ?lock);
+        );
         self.build_txn_file_ref(snap, lock_txn_file, lock, TimeStamp::zero())
     }
 

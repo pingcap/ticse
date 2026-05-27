@@ -1,21 +1,27 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
 use std::{
-    collections::HashMap,
+    collections::BTreeMap,
     path::{Path, PathBuf},
 };
 
 use api_version::ApiV2;
+use chrono::{DateTime, NaiveDateTime, Utc};
 use clap::{Args, Subcommand, ValueEnum};
 use cloud_encryption::KeyspaceEncryptionConfig;
-use http::{Method, StatusCode, Uri};
-use hyper::{Body, header};
+use encryption_conf_change::{
+    EncryptionConfChangeManager, EncryptionMetaGenMode, GenMetaRequest, OwnerCheckMode,
+    PdKeyspaceEncryptionStatus, StartRolloutJobRequest,
+};
+use hyper::Body;
 use kvengine::{ENCRYPTION_META_KEY, get_shard_property};
 use kvenginepb::EncryptionMeta;
-use kvproto::metapb::{self, Peer, Region, Store};
+use kvproto::{
+    keyspacepb::KeyspaceMeta,
+    metapb::{Peer, Region, Store},
+};
 use pd_client::PdClient;
 use protobuf::Message;
-use serde::{Deserialize, Serialize};
 use txn_types::Key;
 
 use crate::{
@@ -23,11 +29,7 @@ use crate::{
     http::build_uri,
 };
 
-const DEFAULT_PD_ENDPOINT: &str = "http://127.0.0.1:2379";
-// PD API types
-const KEYSPACE_CONFIG_ENCRYPTION_META_CURRENT_FILE_ID: &str = "encryption_meta_current_file_id";
-const KEYSPACE_CONFIG_ENCRYPTION_META_NEXT_FILE_ID: &str = "encryption_meta_next_file_id";
-const KEYSPACE_CONFIG_ENCRYPTION: &str = "encryption";
+const DEFAULT_PD_ENDPOINT: &str = "https://db-pd:2379";
 
 fn resolve_pd(config: &Path, pd: &str) -> String {
     if !pd.is_empty() {
@@ -42,9 +44,6 @@ fn resolve_pd(config: &Path, pd: &str) -> String {
 
 fn build_ctx(config: &Path, pd: &str) -> CtlContext {
     let pd = resolve_pd(config, pd);
-    if !pd.is_empty() {
-        println!("Connecting to PD: {}", pd);
-    }
     let config = CommonConfig::from_args(config, &pd);
     config.create_context()
 }
@@ -88,13 +87,22 @@ pub struct ShowEncryptionArgs {
     /// Region ID to query encryption status.
     #[clap(long)]
     pub region_id: Option<u64>,
-    /// Keyspace ID to query encryption status.
-    #[clap(long)]
-    pub keyspace_id: Option<u32>,
-    /// Show all regions in the keyspace (only used with --keyspace-id) (may
+    #[clap(flatten)]
+    keyspace: KeyspaceArgs,
+    /// Show all regions in the keyspace (only used with keyspace selector) (may
     /// cost too much time).
     #[clap(long)]
     pub all: bool,
+}
+
+#[derive(Args, Clone, Debug, Default)]
+struct KeyspaceArgs {
+    /// Keyspace ID.
+    #[clap(long)]
+    pub keyspace_id: Option<u32>,
+    /// Keyspace name.
+    #[clap(long)]
+    pub keyspace_name: Option<String>,
 }
 
 #[derive(Args)]
@@ -104,9 +112,8 @@ pub struct GenMetaArgs {
     /// PD endpoints, use `,` to separate multiple PDs
     #[clap(long, default_value_t = String::new())]
     pub pd: String,
-    /// The keyspace ID to generate encryption meta for.
-    #[clap(long)]
-    keyspace_id: u32,
+    #[clap(flatten)]
+    keyspace: KeyspaceArgs,
     /// Generation mode.
     #[clap(long, value_enum, default_value_t = GenMetaMode::RotateDataKey)]
     mode: GenMetaMode,
@@ -126,6 +133,21 @@ pub struct GenMetaArgs {
     /// KMS endpoint. Optional for `enable-cmek` mode.
     #[clap(long)]
     endpoint: Option<String>,
+    /// KMS encryption context as a JSON object of string->string, for example:
+    /// `{"ExternalId":"customer-42","tenant":"acme"}`.
+    ///
+    /// The JSON string length limit is 8192 characters.
+    ///
+    /// Note: the CLI flag value itself is a string. In bash/zsh, the easiest
+    /// way to pass a JSON object is to wrap it with single quotes, e.g.
+    /// `--encryption-context '{"ExternalId":"customer-42","tenant":"acme"}'`.
+    ///
+    /// If you are embedding the encryption config JSON inside another JSON
+    /// payload (e.g. PD create-keyspace API where `config["encryption"]` is a
+    /// JSON string), the inner quotes will be escaped by the outer JSON
+    /// encoder. Optional for `enable-cmek` mode.
+    #[clap(long)]
+    encryption_context: Option<String>,
 }
 
 #[derive(Args)]
@@ -135,9 +157,11 @@ pub struct SyncMetaArgs {
     /// PD endpoints, use `,` to separate multiple PDs
     #[clap(long, default_value_t = String::new())]
     pub pd: String,
-    /// The keyspace ID to sync encryption meta for.
-    #[clap(long)]
-    keyspace_id: u32,
+    #[clap(flatten)]
+    keyspace: KeyspaceArgs,
+    /// Sync mode.
+    #[clap(long, value_enum, default_value = "local")]
+    mode: SyncMetaMode,
     /// Verbose output.
     #[clap(long)]
     verbose: bool,
@@ -150,54 +174,14 @@ pub struct StatusArgs {
     /// PD endpoints, use `,` to separate multiple PDs
     #[clap(long, default_value_t = String::new())]
     pub pd: String,
-    /// The keyspace ID to check status.
-    #[clap(long)]
-    keyspace_id: u32,
+    #[clap(flatten)]
+    keyspace: KeyspaceArgs,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct PdEncryptionMetaFileIdState {
-    current_file_id: u64,
-    next_file_id: u64,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-struct PdKeyspaceMeta {
-    id: u32,
-    name: String,
-    #[serde(default)]
-    config: HashMap<String, String>,
-}
-
-#[derive(Debug, Serialize)]
-struct PdUpdateKeyspaceConfigRequest {
-    config: HashMap<String, String>,
-}
-
-// CSE API types
-#[derive(Debug, Serialize, Deserialize)]
-struct EncryptionMetaGenRequest {
-    keyspace_id: u32,
-    region_id: u64,
-    #[serde(flatten)]
-    mode: EncryptionMetaGenMode,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(tag = "mode", rename_all = "snake_case")]
-enum EncryptionMetaGenMode {
-    RotateDataKey {
-        #[serde(skip_serializing_if = "Option::is_none")]
-        max_data_key_age: Option<u64>,
-    },
-    EnableCmek {
-        cmek_id: String,
-        vendor: String,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        region: Option<String>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        endpoint: Option<String>,
-    },
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+enum SyncMetaMode {
+    Local,
+    Remote,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
@@ -206,42 +190,153 @@ enum GenMetaMode {
     EnableCmek,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-struct EncryptionMetaGenResponse {
-    file_id: u64,
-    data_key_id: u32,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    new_data_key_generated: Option<bool>,
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum KeyspaceSelector {
+    Id(u32),
+    Name(String),
+    IdAndName { id: u32, name: String },
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-struct EncryptionMetaSyncLatestRequest {
-    keyspace_id: u32,
-    region_id: u64,
-    current_file_id: u64,
-    next_file_id: u64,
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ResolvedKeyspace {
+    id: u32,
+    name: String,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-struct EncryptionMetaSyncLatestResponse {
-    file_id: u64,
-    data_key_id: u32,
-    synced: bool,
+impl KeyspaceArgs {
+    fn parse_selector(&self) -> Result<Option<KeyspaceSelector>, String> {
+        let keyspace_name = match &self.keyspace_name {
+            Some(name) => {
+                let trimmed = name.trim();
+                if trimmed.is_empty() {
+                    return Err("--keyspace-name must not be empty".to_owned());
+                }
+                Some(trimmed.to_owned())
+            }
+            None => None,
+        };
+
+        Ok(match (self.keyspace_id, keyspace_name) {
+            (Some(id), Some(name)) => Some(KeyspaceSelector::IdAndName { id, name }),
+            (Some(id), None) => Some(KeyspaceSelector::Id(id)),
+            (None, Some(name)) => Some(KeyspaceSelector::Name(name)),
+            (None, None) => None,
+        })
+    }
+
+    fn parse_required_selector(&self) -> Result<KeyspaceSelector, String> {
+        self.parse_selector()?
+            .ok_or_else(|| "Either --keyspace-id or --keyspace-name must be specified.".to_owned())
+    }
+}
+
+fn ensure_non_system_keyspace(keyspace_id: u32) {
+    if keyspace_id == 0 {
+        exit_with_error("SYSTEM keyspace (keyspace_id=0) does not support encryption.");
+    }
+}
+
+fn load_keyspace_by_name(ctx: &CtlContext, keyspace_name: &str) -> KeyspaceMeta {
+    let meta = match ctx.pd_client.load_keyspace(keyspace_name.to_owned()) {
+        Ok(meta) => meta,
+        Err(e) => {
+            exit_with_error(&format!(
+                "Failed to load keyspace '{}' from PD: {}",
+                keyspace_name, e
+            ));
+        }
+    };
+    ensure_non_system_keyspace(meta.get_id());
+    meta
+}
+
+fn load_keyspace_by_id(ctx: &CtlContext, keyspace_id: u32) -> KeyspaceMeta {
+    ensure_non_system_keyspace(keyspace_id);
+
+    let keyspaces = match ctx.pd_client.get_all_keyspaces(Some(keyspace_id), Some(1)) {
+        Ok(keyspaces) => keyspaces,
+        Err(e) => {
+            exit_with_error(&format!(
+                "Failed to load keyspace id {} from PD: {}",
+                keyspace_id, e
+            ));
+        }
+    };
+
+    let Some(meta) = keyspaces.into_iter().next() else {
+        exit_with_error(&format!("Keyspace id {} not found in PD.", keyspace_id));
+    };
+    if meta.get_id() != keyspace_id {
+        exit_with_error(&format!("Keyspace id {} not found in PD.", keyspace_id));
+    }
+    meta
+}
+
+fn resolved_keyspace_from_meta(meta: KeyspaceMeta) -> ResolvedKeyspace {
+    let keyspace_id = meta.get_id();
+    ensure_non_system_keyspace(keyspace_id);
+    ResolvedKeyspace {
+        id: keyspace_id,
+        name: meta.get_name().to_owned(),
+    }
+}
+
+fn resolve_keyspace_selector(ctx: &CtlContext, selector: KeyspaceSelector) -> ResolvedKeyspace {
+    match selector {
+        KeyspaceSelector::Id(keyspace_id) => {
+            resolved_keyspace_from_meta(load_keyspace_by_id(ctx, keyspace_id))
+        }
+        KeyspaceSelector::Name(keyspace_name) => {
+            resolved_keyspace_from_meta(load_keyspace_by_name(ctx, &keyspace_name))
+        }
+        KeyspaceSelector::IdAndName { id, name } => {
+            let resolved = resolved_keyspace_from_meta(load_keyspace_by_name(ctx, &name));
+            if resolved.id != id {
+                exit_with_error(&format!(
+                    "--keyspace-id {} does not match --keyspace-name '{}' (resolved id={}).",
+                    id, name, resolved.id
+                ));
+            }
+            resolved
+        }
+    }
+}
+
+fn resolve_optional_keyspace(
+    ctx: &CtlContext,
+    keyspace: &KeyspaceArgs,
+) -> Option<ResolvedKeyspace> {
+    let selector = match keyspace.parse_selector() {
+        Ok(selector) => selector,
+        Err(e) => exit_with_error(&e),
+    };
+    selector.map(|selector| resolve_keyspace_selector(ctx, selector))
+}
+
+fn resolve_required_keyspace(ctx: &CtlContext, keyspace: &KeyspaceArgs) -> ResolvedKeyspace {
+    let selector = match keyspace.parse_required_selector() {
+        Ok(selector) => selector,
+        Err(e) => exit_with_error(&e),
+    };
+    resolve_keyspace_selector(ctx, selector)
 }
 
 fn execute_show_encryption(args: ShowEncryptionArgs) {
     let ctx = build_ctx(&args.config, &args.pd);
     let runtime = ctx.dfs.get_runtime();
+    let keyspace = resolve_optional_keyspace(&ctx, &args.keyspace);
 
-    match (args.region_id, args.keyspace_id) {
-        (Some(region_id), _) => {
-            show_region_encryption(&ctx, runtime, region_id, None);
+    match (args.region_id, keyspace) {
+        (Some(region_id), keyspace) => {
+            show_region_encryption(
+                &ctx,
+                runtime,
+                region_id,
+                keyspace.map(|keyspace| keyspace.id),
+            );
         }
-        (None, Some(keyspace_id)) => {
-            if keyspace_id == 0 {
-                print_error("SYSTEM keyspace (keyspace_id=0) does not support encryption.");
-                std::process::exit(1);
-            }
+        (None, Some(keyspace)) => {
+            let keyspace_id = keyspace.id;
             if args.all {
                 show_keyspace_all_regions_encryption(&ctx, runtime, keyspace_id);
             } else {
@@ -249,7 +344,7 @@ fn execute_show_encryption(args: ShowEncryptionArgs) {
             }
         }
         (None, None) => {
-            print_error("Either --region-id or --keyspace-id must be specified.");
+            print_error("Either --region-id, --keyspace-id, or --keyspace-name must be specified.");
             std::process::exit(1);
         }
     }
@@ -515,6 +610,11 @@ fn print_error(message: &str) {
     eprintln!("{}", serde_json::to_string_pretty(&error_json).unwrap());
 }
 
+fn exit_with_error(message: &str) -> ! {
+    print_error(message);
+    std::process::exit(1);
+}
+
 fn print_json_format(
     region_id: u64,
     keyspace_id: Option<u32>,
@@ -524,6 +624,10 @@ fn print_json_format(
 ) {
     let output = build_json_output(region_id, keyspace_id, leader, store, encryption_meta);
     println!("{}", serde_json::to_string_pretty(&output).unwrap());
+}
+
+fn print_json(output: &serde_json::Value) {
+    println!("{}", serde_json::to_string_pretty(output).unwrap());
 }
 
 fn build_json_output(
@@ -559,10 +663,12 @@ fn build_json_output(
 
             if meta.has_current() {
                 let current = meta.get_current();
+                let created_at = current.get_created_at();
                 output["current_epoch"] = serde_json::json!({
                     "file_id": current.get_file_id(),
                     "data_key_id": current.get_data_key_id(),
-                    "created_at": current.get_created_at(),
+                    "created_at": created_at,
+                    "created_at_rfc3339": unix_secs_to_rfc3339(created_at),
                 });
             }
 
@@ -577,10 +683,12 @@ fn build_json_output(
                 let history_json: Vec<serde_json::Value> = history
                     .iter()
                     .map(|epoch| {
+                        let created_at = epoch.get_created_at();
                         serde_json::json!({
                             "file_id": epoch.get_file_id(),
                             "data_key_id": epoch.get_data_key_id(),
-                            "created_at": epoch.get_created_at(),
+                            "created_at": created_at,
+                            "created_at_rfc3339": unix_secs_to_rfc3339(created_at),
                         })
                     })
                     .collect();
@@ -595,11 +703,70 @@ fn build_json_output(
     output
 }
 
-fn sync_meta_hint(keyspace_id: u32) -> String {
-    format!(
-        "cse-ctl encryption sync-meta --keyspace-id {} [--config ...] [--pd ...]",
-        keyspace_id
-    )
+fn unix_secs_to_rfc3339(unix_secs: u64) -> Option<String> {
+    if unix_secs == 0 {
+        return None;
+    }
+    let unix_secs: i64 = unix_secs.try_into().ok()?;
+    let dt = NaiveDateTime::from_timestamp_opt(unix_secs, 0)?;
+    Some(DateTime::<Utc>::from_utc(dt, Utc).to_rfc3339())
+}
+
+fn build_status_output(status: PdKeyspaceEncryptionStatus) -> serde_json::Value {
+    let encryption_enabled = status.encryption_config.as_ref().is_some_and(|c| c.enabled);
+
+    serde_json::json!({
+        "keyspace_id": status.keyspace_id,
+        "keyspace_name": status.keyspace_name,
+        "encryption_enabled": encryption_enabled,
+        "meta_state": {
+            "current_file_id": status.meta_state.current_file_id,
+            "next_file_id": status.meta_state.next_file_id,
+        },
+        "encryption_meta_job_owner_store_id": status.encryption_meta_job_owner_store_id,
+        "encryption_config": status.encryption_config,
+    })
+}
+
+fn build_gen_meta_output(
+    mode: &EncryptionMetaGenMode,
+    result: encryption_conf_change::GenMetaResult,
+) -> serde_json::Value {
+    let mut output = serde_json::json!({
+        "keyspace_id": result.keyspace_id,
+        "mode": gen_meta_mode_name(mode),
+        "generated": {
+            "file_id": result.gen_meta.file_id,
+            "data_key_id": result.gen_meta.data_key_id,
+            "new_data_key_generated": result.gen_meta.new_data_key_generated,
+        },
+        "pd_updated": result.pd_updated,
+        "pd_after": {
+            "current_file_id": result.pd_after.current_file_id,
+            "next_file_id": result.pd_after.next_file_id,
+        },
+        "owner_store_id": result.owner_store_id,
+    });
+
+    if let EncryptionMetaGenMode::EnableCmek {
+        cmek_id,
+        vendor,
+        region,
+        endpoint,
+        encryption_context,
+    } = mode
+    {
+        output["encryption_config"] = serde_json::json!({
+            "enabled": true,
+            "cmek_id": cmek_id,
+            "vendor": vendor,
+            "region": region,
+            "endpoint": endpoint,
+            "encryption_context": (!encryption_context.is_empty()).then_some(encryption_context),
+        });
+    }
+
+    output
 }
 
 fn option_non_empty(name: &str, v: &Option<String>) -> Result<Option<String>, String> {
@@ -614,6 +781,43 @@ fn option_non_empty(name: &str, v: &Option<String>) -> Result<Option<String>, St
         }
         None => Ok(None),
     }
+}
+
+fn parse_encryption_context(value: &str) -> Result<BTreeMap<String, String>, String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err("--encryption-context must not be empty".to_owned());
+    }
+
+    if trimmed.len() > KeyspaceEncryptionConfig::MAX_ENCRYPTION_CONTEXT_JSON_LEN {
+        return Err(format!(
+            "--encryption-context JSON length must be <= {} chars, got {}",
+            KeyspaceEncryptionConfig::MAX_ENCRYPTION_CONTEXT_JSON_LEN,
+            trimmed.len()
+        ));
+    }
+
+    let parsed = serde_json::from_str::<BTreeMap<String, String>>(trimmed).map_err(|err| {
+        format!(
+            "--encryption-context must be a JSON object with string keys and string values (for example, 'k1' maps to 'v1' and 'k2' maps to 'v2'); total length must be <= {} chars: {}",
+            KeyspaceEncryptionConfig::MAX_ENCRYPTION_CONTEXT_JSON_LEN,
+            err
+        )
+    })?;
+
+    KeyspaceEncryptionConfig::validate_encryption_context(&parsed)
+        .map_err(|err| format!("--encryption-context invalid: {}", err))?;
+
+    Ok(parsed)
+}
+
+fn parse_encryption_context_arg(
+    value: &Option<String>,
+) -> Result<BTreeMap<String, String>, String> {
+    let Some(value) = option_non_empty("encryption-context", value)? else {
+        return Ok(BTreeMap::new());
+    };
+    parse_encryption_context(&value)
 }
 
 fn build_gen_meta_mode(args: &GenMetaArgs) -> Result<EncryptionMetaGenMode, String> {
@@ -631,6 +835,9 @@ fn build_gen_meta_mode(args: &GenMetaArgs) -> Result<EncryptionMetaGenMode, Stri
             }
             if args.endpoint.is_some() {
                 invalid_flags.push("--endpoint");
+            }
+            if args.encryption_context.is_some() {
+                invalid_flags.push("--encryption-context");
             }
             if !invalid_flags.is_empty() {
                 return Err(format!(
@@ -655,12 +862,14 @@ fn build_gen_meta_mode(args: &GenMetaArgs) -> Result<EncryptionMetaGenMode, Stri
                 .ok_or_else(|| "--vendor is required when --mode enable-cmek".to_owned())?;
             let region = option_non_empty("region", &args.region)?;
             let endpoint = option_non_empty("endpoint", &args.endpoint)?;
+            let encryption_context = parse_encryption_context_arg(&args.encryption_context)?;
 
             Ok(EncryptionMetaGenMode::EnableCmek {
                 cmek_id,
                 vendor,
                 region,
                 endpoint,
+                encryption_context,
             })
         }
     }
@@ -670,79 +879,6 @@ fn gen_meta_mode_name(mode: &EncryptionMetaGenMode) -> &'static str {
     match mode {
         EncryptionMetaGenMode::RotateDataKey { .. } => "rotate_data_key",
         EncryptionMetaGenMode::EnableCmek { .. } => "enable_cmek",
-    }
-}
-
-fn validate_ids(state: PdEncryptionMetaFileIdState) -> Result<PdEncryptionMetaFileIdState, String> {
-    if state.next_file_id == 0 || state.next_file_id > state.current_file_id {
-        return Ok(state);
-    }
-    Err(format!(
-        "Invalid PD encryption meta file ID state: current_file_id={}, next_file_id={}. \
-next_file_id must be 0 or greater than current_file_id",
-        state.current_file_id, state.next_file_id
-    ))
-}
-
-fn parse_keyspace_config_u64(
-    config: &HashMap<String, String>,
-    key: &str,
-) -> Result<Option<u64>, String> {
-    let Some(v) = config.get(key) else {
-        return Ok(None);
-    };
-    let parsed = v.parse::<u64>().map_err(|e| {
-        format!(
-            "invalid {} in PD keyspace config: value={:?}, err={}",
-            key, v, e
-        )
-    })?;
-    Ok(Some(parsed))
-}
-
-fn parse_ids(meta: &PdKeyspaceMeta) -> Result<PdEncryptionMetaFileIdState, String> {
-    if let Some(invalid_key) = meta.config.keys().find(|k| {
-        k.starts_with("encryption_meta_")
-            && *k != KEYSPACE_CONFIG_ENCRYPTION_META_CURRENT_FILE_ID
-            && *k != KEYSPACE_CONFIG_ENCRYPTION_META_NEXT_FILE_ID
-    }) {
-        return Err(format!(
-            "invalid legacy key in PD keyspace config: {}",
-            invalid_key
-        ));
-    }
-
-    let current_from_new = parse_keyspace_config_u64(
-        &meta.config,
-        KEYSPACE_CONFIG_ENCRYPTION_META_CURRENT_FILE_ID,
-    )?;
-    let current_file_id = current_from_new.unwrap_or(0);
-    let next_file_id =
-        parse_keyspace_config_u64(&meta.config, KEYSPACE_CONFIG_ENCRYPTION_META_NEXT_FILE_ID)?
-            .unwrap_or(0);
-    validate_ids(PdEncryptionMetaFileIdState {
-        current_file_id,
-        next_file_id,
-    })
-}
-
-fn build_ids_config(state: PdEncryptionMetaFileIdState) -> HashMap<String, String> {
-    let mut config = HashMap::new();
-    config.insert(
-        KEYSPACE_CONFIG_ENCRYPTION_META_CURRENT_FILE_ID.to_string(),
-        state.current_file_id.to_string(),
-    );
-    config.insert(
-        KEYSPACE_CONFIG_ENCRYPTION_META_NEXT_FILE_ID.to_string(),
-        state.next_file_id.to_string(),
-    );
-    config
-}
-
-fn ensure_non_system_keyspace(keyspace_id: u32) {
-    if keyspace_id == 0 {
-        eprintln!("SYSTEM keyspace (keyspace_id=0) does not support encryption.");
-        std::process::exit(1);
     }
 }
 
@@ -758,768 +894,163 @@ fn get_keyspace_range(keyspace_id: u32) -> Result<(Key, Key), String> {
     Ok((start_key, end_key))
 }
 
-fn get_first_region_and_leader_store(
-    ctx: &CtlContext,
-    runtime: &tokio::runtime::Runtime,
-    start_key: &Key,
-) -> Result<(u64, metapb::Store), String> {
-    let first_region_info = ctx
-        .pd_client
-        .get_region_info(start_key.as_encoded())
-        .map_err(|e| format!("Failed to get first region: {}", e))?;
-
-    let first_leader = first_region_info
-        .leader
-        .as_ref()
-        .ok_or_else(|| "No leader found for first region".to_owned())?;
-
-    let leader_store = runtime
-        .block_on(ctx.pd_client.get_store_async(first_leader.get_store_id()))
-        .map_err(|e| format!("Failed to get leader store: {}", e))?;
-    Ok((first_region_info.region.get_id(), leader_store))
-}
-
-async fn sync_keyspace_regions(
-    ctx: &CtlContext,
-    keyspace_id: u32,
-    ks_start_key: &Key,
-    ks_end_key: &Key,
-    pd_current_file_id: u64,
-    pd_next_file_id: u64,
-    verbose: bool,
-) -> (u64, u64) {
-    let mut current_key = ks_start_key.as_encoded().to_vec();
-    let ks_end_encoded = ks_end_key.as_encoded().to_vec();
-    let mut total_success: u64 = 0;
-    let mut total_errors: u64 = 0;
-
-    while current_key.as_slice() < ks_end_encoded.as_slice() {
-        let region_info = match ctx.pd_client.get_region_info_async(&current_key).await {
-            Ok(info) => info,
-            Err(e) => {
-                eprintln!("Failed to get region: {}", e);
-                total_errors += 1;
-                break;
-            }
-        };
-
-        let region_id = region_info.region.get_id();
-        let region_end = region_info.region.get_end_key().to_vec();
-        let at_keyspace_end =
-            !region_end.is_empty() && region_end.as_slice() >= ks_end_encoded.as_slice();
-
-        // Try to sync this region; skip on leader/store lookup failures.
-        let leader = match &region_info.leader {
-            Some(l) => Some(l.clone()),
-            None => {
-                eprintln!("No leader for region {}", region_id);
-                total_errors += 1;
-                None
-            }
-        };
-
-        if let Some(leader) = leader {
-            match ctx.pd_client.get_store_async(leader.get_store_id()).await {
-                Ok(store) => {
-                    let result = sync_region_encryption_meta(
-                        ctx,
-                        &store,
-                        keyspace_id,
-                        region_id,
-                        pd_current_file_id,
-                        pd_next_file_id,
-                    )
-                    .await;
-                    match result {
-                        Ok(resp) => {
-                            if resp.file_id != pd_next_file_id {
-                                eprintln!(
-                                    "Failed to sync region {}: unexpected response file_id {}, expected {}",
-                                    region_id, resp.file_id, pd_next_file_id
-                                );
-                                total_errors += 1;
-                            } else {
-                                if verbose || resp.synced {
-                                    println!(
-                                        "Region {} synced: file_id={}, synced={}",
-                                        region_id, resp.file_id, resp.synced
-                                    );
-                                }
-                                total_success += 1;
-                            }
-                        }
-                        Err(e) => {
-                            eprintln!("Failed to sync region {}: {}", region_id, e);
-                            total_errors += 1;
-                        }
-                    }
-                }
-                Err(e) => {
-                    eprintln!("Failed to get store for region {}: {}", region_id, e);
-                    total_errors += 1;
-                }
-            }
-        }
-
-        // Advance to next region or stop scanning.
-        if at_keyspace_end || region_end.is_empty() {
-            break;
-        }
-        if region_end == current_key {
-            eprintln!(
-                "Region {} end key does not advance scan progress, stop syncing to avoid infinite loop",
-                region_id
-            );
-            total_errors += 1;
-            break;
-        }
-        current_key = region_end;
-    }
-
-    (total_success, total_errors)
-}
-
 fn execute_status(args: StatusArgs) {
-    ensure_non_system_keyspace(args.keyspace_id);
-
     let ctx = build_ctx(&args.config, &args.pd);
-    let runtime = ctx.dfs.get_runtime();
+    let keyspace = resolve_required_keyspace(&ctx, &args.keyspace);
+    let keyspace_id = keyspace.id;
 
-    let meta = match runtime.block_on(pd_get_keyspace_meta_by_id(&ctx, args.keyspace_id)) {
-        Ok(meta) => meta,
+    let mgr = EncryptionConfChangeManager::new(ctx.pd_client.clone(), OwnerCheckMode::Disabled);
+    let status = match mgr.load_keyspace_encryption_status_from_pd(keyspace_id) {
+        Ok(status) => status,
         Err(e) => {
-            eprintln!(
-                "Failed to load keyspace {} from PD: {}",
-                args.keyspace_id, e
-            );
-            std::process::exit(1);
+            exit_with_error(&format!(
+                "Failed to load keyspace '{}' (id={}) from PD: {}",
+                keyspace.name, keyspace_id, e
+            ));
         }
     };
 
-    println!("Keyspace ID: {}", meta.id);
-    println!("Keyspace Name: {}", meta.name);
-
-    let encryption_cfg = meta
-        .config
-        .get(KEYSPACE_CONFIG_ENCRYPTION)
-        .and_then(|s| serde_json::from_str::<KeyspaceEncryptionConfig>(s).ok());
-
-    println!(
-        "Encryption Enabled: {}",
-        encryption_cfg.as_ref().is_some_and(|c| c.enabled)
-    );
-
-    let file_id_state = match parse_ids(&meta) {
-        Ok(state) => state,
-        Err(e) => {
-            eprintln!(
-                "Invalid encryption meta file id state in PD keyspace config: {}",
-                e
-            );
-            std::process::exit(1);
-        }
-    };
-
-    if file_id_state.current_file_id == 0 {
-        println!("Encryption Meta File ID: (not set)");
-    } else {
-        println!("Encryption Meta File ID: {}", file_id_state.current_file_id);
-    }
-    if file_id_state.next_file_id == 0 {
-        println!("Encryption Meta Next File ID: (not set)");
-    } else {
-        println!(
-            "Encryption Meta Next File ID: {}",
-            file_id_state.next_file_id
-        );
-    }
-
-    if let Some(cfg) = &encryption_cfg {
-        println!("CMEK ID: {}", cfg.cmek_id.as_deref().unwrap_or("(not set)"));
-        println!(
-            "KMS Vendor: {}",
-            cfg.vendor.as_deref().unwrap_or("(not set)")
-        );
-        println!(
-            "KMS Region: {}",
-            cfg.region.as_deref().unwrap_or("(not set)")
-        );
-        println!(
-            "KMS Endpoint: {}",
-            cfg.endpoint.as_deref().unwrap_or("(not set)")
-        );
-    }
+    print_json(&build_status_output(status));
 }
 
 fn execute_gen_meta(args: GenMetaArgs) {
-    ensure_non_system_keyspace(args.keyspace_id);
-
     let ctx = build_ctx(&args.config, &args.pd);
     let runtime = ctx.dfs.get_runtime();
 
-    let keyspace_id = args.keyspace_id;
+    let keyspace_id = resolve_required_keyspace(&ctx, &args.keyspace).id;
     let mode = match build_gen_meta_mode(&args) {
         Ok(mode) => mode,
         Err(e) => {
-            eprintln!("Invalid gen-meta arguments: {}", e);
-            std::process::exit(1);
+            exit_with_error(&format!("Invalid gen-meta arguments: {}", e));
         }
     };
-    let (ks_start_key, _) = match get_keyspace_range(keyspace_id) {
-        Ok(range) => range,
+    let mode_for_print = mode.clone();
+    let mode_name = gen_meta_mode_name(&mode_for_print);
+
+    let mgr = EncryptionConfChangeManager::new(ctx.pd_client.clone(), OwnerCheckMode::Disabled);
+    let result = match runtime.block_on(async {
+        mgr.handle_gen_meta(GenMetaRequest { keyspace_id, mode })
+            .await
+    }) {
+        Ok(result) => result,
         Err(e) => {
-            eprintln!("{}", e);
-            std::process::exit(1);
-        }
-    };
-    let pd_file_id_state = match runtime.block_on(pd_get_ids(&ctx, keyspace_id)) {
-        Ok(state) => state,
-        Err(e) => {
-            eprintln!("Failed to check PD keyspace config: {}", e);
-            std::process::exit(1);
-        }
-    };
-    if pd_file_id_state.next_file_id != 0 {
-        eprintln!(
-            "Precheck failed: keyspace {} already has a pending rotation: current_file_id={}, next_file_id={}\nPlease run: {}",
-            keyspace_id,
-            pd_file_id_state.current_file_id,
-            pd_file_id_state.next_file_id,
-            sync_meta_hint(keyspace_id)
-        );
-        std::process::exit(1);
-    }
-
-    if let EncryptionMetaGenMode::RotateDataKey { .. } = &mode {
-        if pd_file_id_state.current_file_id == 0 {
-            eprintln!(
-                "Precheck failed: keyspace {} has no current encryption meta (PD current_file_id=0). \
-Use --mode enable-cmek first.",
-                keyspace_id
-            );
-            std::process::exit(1);
-        }
-    }
-
-    let (first_region_id, leader_store) =
-        match get_first_region_and_leader_store(&ctx, runtime, &ks_start_key) {
-            Ok(result) => result,
-            Err(e) => {
-                eprintln!("{}", e);
-                std::process::exit(1);
-            }
-        };
-
-    let enable_cmek_params = match &mode {
-        EncryptionMetaGenMode::EnableCmek {
-            cmek_id,
-            vendor,
-            region,
-            endpoint,
-        } => Some((
-            cmek_id.clone(),
-            vendor.clone(),
-            region.clone(),
-            endpoint.clone(),
-        )),
-        _ => None,
-    };
-
-    let mode_name = gen_meta_mode_name(&mode);
-    println!("Generating new encryption meta with mode={}...", mode_name);
-    let gen_resp = runtime.block_on(generate_encryption_meta(
-        &ctx,
-        &leader_store,
-        keyspace_id,
-        first_region_id,
-        mode,
-    ));
-    let gen_resp = match gen_resp {
-        Ok(resp) => resp,
-        Err(e) => {
-            eprintln!(
+            exit_with_error(&format!(
                 "Failed to generate encryption meta with mode={}: {}",
                 mode_name, e
-            );
-            std::process::exit(1);
+            ));
         }
     };
 
-    if gen_resp.file_id == 0 {
-        eprintln!("Invalid generated file_id=0");
-        std::process::exit(1);
-    }
-
-    println!(
-        "Generated encryption meta: file_id={}, data_key_id={}",
-        gen_resp.file_id, gen_resp.data_key_id
-    );
-
-    if gen_resp.new_data_key_generated == Some(false) {
-        if gen_resp.file_id != pd_file_id_state.current_file_id {
-            eprintln!(
-                "Unexpected generated file_id={} when rotation is skipped; expected current_file_id={}",
-                gen_resp.file_id, pd_file_id_state.current_file_id
-            );
-            std::process::exit(1);
-        }
-        println!(
-            "No new data key generated. Data key is still fresh (file_id: {})",
-            gen_resp.file_id
-        );
-        return;
-    }
-
-    if gen_resp.file_id <= pd_file_id_state.current_file_id {
-        eprintln!(
-            "Invalid generated file_id={}: must be greater than PD current_file_id={}",
-            gen_resp.file_id, pd_file_id_state.current_file_id
-        );
-        std::process::exit(1);
-    }
-
-    let new_pd_file_id_state = PdEncryptionMetaFileIdState {
-        current_file_id: pd_file_id_state.current_file_id,
-        next_file_id: gen_resp.file_id,
-    };
-
-    let mut extra_config = HashMap::new();
-    if let Some((cmek_id, vendor, region, endpoint)) = &enable_cmek_params {
-        let encryption_json = match build_encryption_config_value(
-            cmek_id,
-            vendor,
-            region.as_deref(),
-            endpoint.as_deref(),
-        ) {
-            Ok(json) => json,
-            Err(e) => {
-                eprintln!("Failed to build encryption config: {}", e);
-                std::process::exit(1);
-            }
-        };
-        extra_config.insert(KEYSPACE_CONFIG_ENCRYPTION.to_string(), encryption_json);
-    }
-
-    println!(
-        "Updating PD keyspace config: current_file_id={}, next_file_id={}{}",
-        new_pd_file_id_state.current_file_id,
-        new_pd_file_id_state.next_file_id,
-        if enable_cmek_params.is_some() {
-            format!(", {}=enabled", KEYSPACE_CONFIG_ENCRYPTION)
-        } else {
-            String::new()
-        }
-    );
-    let updated_state = match runtime.block_on(pd_update_ids(
-        &ctx,
-        keyspace_id,
-        pd_file_id_state,
-        new_pd_file_id_state,
-        extra_config,
-    )) {
-        Ok(state) => state,
-        Err(e) => {
-            eprintln!("Failed to update PD keyspace config: {}", e);
-            std::process::exit(1);
-        }
-    };
-    println!(
-        "Updated PD keyspace config: current_file_id={}, next_file_id={}",
-        updated_state.current_file_id, updated_state.next_file_id
-    );
-    if let Some((cmek_id, ..)) = &enable_cmek_params {
-        println!(
-            "Updated PD keyspace encryption config: enabled=true, cmek_id={}",
-            cmek_id
-        );
-    }
+    print_json(&build_gen_meta_output(&mode_for_print, result));
 }
 
 fn execute_sync_meta(args: SyncMetaArgs) {
-    ensure_non_system_keyspace(args.keyspace_id);
-
     let ctx = build_ctx(&args.config, &args.pd);
     let runtime = ctx.dfs.get_runtime();
 
-    let keyspace_id = args.keyspace_id;
+    let keyspace_id = resolve_required_keyspace(&ctx, &args.keyspace).id;
     let verbose = args.verbose;
-    let (ks_start_key, ks_end_key) = match get_keyspace_range(keyspace_id) {
-        Ok(range) => range,
-        Err(e) => {
-            eprintln!("{}", e);
-            std::process::exit(1);
+    let mgr = EncryptionConfChangeManager::new(ctx.pd_client.clone(), OwnerCheckMode::Disabled);
+    match args.mode {
+        SyncMetaMode::Local => {
+            if verbose {
+                match get_keyspace_range(keyspace_id) {
+                    Ok((ks_start_key, ks_end_key)) => {
+                        println!(
+                            "Keyspace range: {:?} - {:?}",
+                            ks_start_key.as_encoded(),
+                            ks_end_key.as_encoded()
+                        );
+                    }
+                    Err(e) => {
+                        eprintln!("{}", e);
+                        std::process::exit(1);
+                    }
+                }
+            }
+
+            let start_result = match runtime.block_on(async {
+                mgr.handle_start_rollout_job(StartRolloutJobRequest { keyspace_id })
+                    .await
+            }) {
+                Ok(result) => result,
+                Err(e) => {
+                    eprintln!("Failed to start encryption conf-change job: {}", e);
+                    std::process::exit(1);
+                }
+            };
+
+            let resp = start_result.response;
+            if !resp.started {
+                if resp.running {
+                    println!(
+                        "Encryption conf-change job is already running for keyspace {}.",
+                        keyspace_id
+                    );
+                } else {
+                    println!(
+                        "No pending encryption meta rotation for keyspace {} (next_file_id is not set).",
+                        keyspace_id
+                    );
+                }
+                return;
+            }
+
+            let Some(handle) = start_result.handle else {
+                eprintln!("Started encryption conf-change job but missing wait handle");
+                std::process::exit(1);
+            };
+
+            println!(
+                "Syncing all regions from current_file_id={} to next_file_id={} in sequential mode...",
+                resp.current_file_id, resp.next_file_id
+            );
+
+            let summary = match runtime.block_on(async { handle.wait().await }) {
+                Ok(summary) => summary,
+                Err(e) => {
+                    eprintln!("Sync failed: {}", e);
+                    std::process::exit(1);
+                }
+            };
+
+            println!(
+                "Sync completed: {} succeeded, {} failed",
+                summary.regions_success, summary.regions_failed
+            );
+            println!(
+                "Sync completed successfully. keyspace_id={}, current_file_id={}, next_file_id=0",
+                keyspace_id, resp.next_file_id
+            );
         }
-    };
+        SyncMetaMode::Remote => {
+            let resp = match runtime
+                .block_on(async { mgr.request_start_rollout_job_on_owner(keyspace_id).await })
+            {
+                Ok(resp) => resp,
+                Err(e) => {
+                    eprintln!("Remote sync failed: {}", e);
+                    std::process::exit(1);
+                }
+            };
 
-    if verbose {
-        println!(
-            "Keyspace range: {:?} - {:?}",
-            ks_start_key.as_encoded(),
-            ks_end_key.as_encoded()
-        );
-    }
-
-    let pd_file_id_state = match runtime.block_on(pd_get_ids(&ctx, keyspace_id)) {
-        Ok(state) => state,
-        Err(e) => {
-            eprintln!("Failed to load encryption meta file IDs from PD: {}", e);
-            std::process::exit(1);
+            match serde_json::to_string_pretty(&resp) {
+                Ok(json) => println!("{}", json),
+                Err(e) => {
+                    eprintln!("Failed to serialize remote sync response to JSON: {}", e);
+                    std::process::exit(1);
+                }
+            }
         }
-    };
-    if pd_file_id_state.next_file_id == 0 {
-        println!(
-            "No pending encryption meta rotation for keyspace {} (next_file_id is not set).",
-            keyspace_id
-        );
-        return;
     }
-
-    println!(
-        "Syncing all regions from current_file_id={} to next_file_id={} in sequential mode...",
-        pd_file_id_state.current_file_id, pd_file_id_state.next_file_id
-    );
-    let (total_success, total_errors) = runtime.block_on(sync_keyspace_regions(
-        &ctx,
-        keyspace_id,
-        &ks_start_key,
-        &ks_end_key,
-        pd_file_id_state.current_file_id,
-        pd_file_id_state.next_file_id,
-        verbose,
-    ));
-    println!(
-        "Sync completed: {} succeeded, {} failed",
-        total_success, total_errors
-    );
-
-    if total_errors > 0 {
-        eprintln!("Some regions failed to sync");
-        std::process::exit(1);
-    }
-
-    let finalized_state = PdEncryptionMetaFileIdState {
-        current_file_id: pd_file_id_state.next_file_id,
-        next_file_id: 0,
-    };
-    let updated_state = match runtime.block_on(pd_update_ids(
-        &ctx,
-        keyspace_id,
-        pd_file_id_state,
-        finalized_state,
-        HashMap::new(),
-    )) {
-        Ok(state) => state,
-        Err(e) => {
-            eprintln!("Failed to finalize PD keyspace file ID state: {}", e);
-            std::process::exit(1);
-        }
-    };
-    println!(
-        "Sync completed successfully. keyspace_id={}, current_file_id={}, next_file_id={}",
-        keyspace_id, updated_state.current_file_id, updated_state.next_file_id
-    );
-}
-
-async fn generate_encryption_meta(
-    ctx: &CtlContext,
-    store: &metapb::Store,
-    keyspace_id: u32,
-    region_id: u64,
-    mode: EncryptionMetaGenMode,
-) -> Result<EncryptionMetaGenResponse, String> {
-    let mode_name = gen_meta_mode_name(&mode);
-    let uri = ctx
-        .security_mgr
-        .build_uri(format!(
-            "{}/encryption/gen-meta",
-            store.get_status_address()
-        ))
-        .map_err(|e| format!("Failed to build URI: {}", e))?;
-
-    let req_body = EncryptionMetaGenRequest {
-        keyspace_id,
-        region_id,
-        mode,
-    };
-    let body_bytes =
-        serde_json::to_vec(&req_body).map_err(|e| format!("Serialize failed: {}", e))?;
-
-    let req = hyper::Request::post(uri)
-        .body(Body::from(body_bytes))
-        .map_err(|e| format!("Failed to build request: {}", e))?;
-
-    let resp = ctx
-        .http_client
-        .request(req)
-        .await
-        .map_err(|e| format!("Request failed: {}", e))?;
-
-    let status = resp.status();
-    let body = hyper::body::to_bytes(resp.into_body())
-        .await
-        .map_err(|e| format!("Failed to read response: {}", e))?;
-
-    if !status.is_success() {
-        return Err(format!(
-            "encryption/gen-meta failed for mode {}: {}",
-            mode_name,
-            String::from_utf8_lossy(&body)
-        ));
-    }
-
-    serde_json::from_slice(&body).map_err(|e| format!("Failed to parse response: {}", e))
-}
-
-async fn sync_region_encryption_meta(
-    ctx: &CtlContext,
-    store: &metapb::Store,
-    keyspace_id: u32,
-    region_id: u64,
-    current_file_id: u64,
-    next_file_id: u64,
-) -> Result<EncryptionMetaSyncLatestResponse, String> {
-    let req_body = EncryptionMetaSyncLatestRequest {
-        keyspace_id,
-        region_id,
-        current_file_id,
-        next_file_id,
-    };
-    let body_bytes =
-        serde_json::to_vec(&req_body).map_err(|e| format!("Serialize failed: {}", e))?;
-
-    const MAX_ATTEMPTS: usize = 3;
-    let mut store = store.clone();
-
-    for attempt in 0..MAX_ATTEMPTS {
-        let uri = ctx
-            .security_mgr
-            .build_uri(format!(
-                "{}/encryption/sync-latest",
-                store.get_status_address()
-            ))
-            .map_err(|e| format!("Failed to build URI: {}", e))?;
-
-        let req = hyper::Request::post(uri)
-            .body(Body::from(body_bytes.clone()))
-            .map_err(|e| format!("Failed to build request: {}", e))?;
-
-        let resp = ctx
-            .http_client
-            .request(req)
-            .await
-            .map_err(|e| format!("Request failed: {}", e))?;
-
-        let status = resp.status();
-        let body = hyper::body::to_bytes(resp.into_body())
-            .await
-            .map_err(|e| format!("Failed to read response: {}", e))?;
-
-        if status.is_success() {
-            return serde_json::from_slice(&body)
-                .map_err(|e| format!("Failed to parse response: {}", e));
-        }
-
-        // Retry on conflicts / not found, which are commonly caused by leader changes.
-        if (status == StatusCode::CONFLICT || status == StatusCode::NOT_FOUND)
-            && attempt + 1 < MAX_ATTEMPTS
-        {
-            let leader = ctx
-                .pd_client
-                .get_region_leader_by_id(region_id)
-                .await
-                .map_err(|e| format!("Failed to get region leader: {}", e))?;
-            let (_, leader_peer) =
-                leader.ok_or_else(|| format!("Region {} not found in PD", region_id))?;
-
-            store = ctx
-                .pd_client
-                .get_store_async(leader_peer.get_store_id())
-                .await
-                .map_err(|e| format!("Failed to get store: {}", e))?;
-
-            continue;
-        }
-
-        if status == StatusCode::CONFLICT {
-            return Err(format!(
-                "Conflict (leader may have changed): {}",
-                String::from_utf8_lossy(&body)
-            ));
-        }
-
-        return Err(format!(
-            "encryption/sync-latest failed ({}): {}",
-            status,
-            String::from_utf8_lossy(&body)
-        ));
-    }
-
-    Err("unreachable".to_owned())
-}
-
-async fn pd_get_keyspace_meta_by_id(
-    ctx: &CtlContext,
-    keyspace_id: u32,
-) -> Result<PdKeyspaceMeta, String> {
-    let pd_addr = ctx
-        .pd_client
-        .get_leader()
-        .get_client_urls()
-        .first()
-        .cloned()
-        .ok_or("No PD leader")?;
-
-    let uri: Uri = format!("{}/pd/api/v2/keyspaces/id/{}", pd_addr, keyspace_id)
-        .parse()
-        .map_err(|e| format!("Invalid URI: {}", e))?;
-
-    let req = hyper::Request::get(uri)
-        .body(Body::empty())
-        .map_err(|e| format!("Failed to build request: {}", e))?;
-
-    let resp = ctx
-        .http_client
-        .request(req)
-        .await
-        .map_err(|e| format!("Request failed: {}", e))?;
-
-    let status = resp.status();
-    let body = hyper::body::to_bytes(resp.into_body())
-        .await
-        .map_err(|e| format!("Failed to read response body: {}", e))?;
-
-    if !status.is_success() {
-        return Err(format!(
-            "PD load keyspace failed ({}): {}",
-            status,
-            String::from_utf8_lossy(&body)
-        ));
-    }
-
-    serde_json::from_slice(&body).map_err(|e| format!("Failed to parse PD response: {}", e))
-}
-
-async fn pd_get_ids(
-    ctx: &CtlContext,
-    keyspace_id: u32,
-) -> Result<PdEncryptionMetaFileIdState, String> {
-    let meta = pd_get_keyspace_meta_by_id(ctx, keyspace_id).await?;
-    parse_ids(&meta)
-}
-
-async fn pd_update_ids(
-    ctx: &CtlContext,
-    keyspace_id: u32,
-    expected: PdEncryptionMetaFileIdState,
-    target: PdEncryptionMetaFileIdState,
-    extra_config: HashMap<String, String>,
-) -> Result<PdEncryptionMetaFileIdState, String> {
-    let expected = validate_ids(expected)?;
-    let target = validate_ids(target)?;
-
-    let current = pd_get_ids(ctx, keyspace_id).await?;
-    if current != expected {
-        return Err(format!(
-            "PD encryption meta file ID state changed concurrently: expected current_file_id={}, next_file_id={}, actual current_file_id={}, next_file_id={}",
-            expected.current_file_id,
-            expected.next_file_id,
-            current.current_file_id,
-            current.next_file_id
-        ));
-    }
-
-    let mut config = build_ids_config(target);
-    config.extend(extra_config);
-    pd_update_keyspace_config(ctx, keyspace_id, config).await?;
-
-    let updated = pd_get_ids(ctx, keyspace_id).await?;
-    if updated != target {
-        return Err(format!(
-            "PD encryption meta file ID state verification failed after update: expected current_file_id={}, next_file_id={}, actual current_file_id={}, next_file_id={}",
-            target.current_file_id,
-            target.next_file_id,
-            updated.current_file_id,
-            updated.next_file_id
-        ));
-    }
-    Ok(updated)
-}
-
-async fn pd_update_keyspace_config(
-    ctx: &CtlContext,
-    keyspace_id: u32,
-    config: HashMap<String, String>,
-) -> Result<(), String> {
-    let pd_addr = ctx
-        .pd_client
-        .get_leader()
-        .get_client_urls()
-        .first()
-        .cloned()
-        .ok_or("No PD leader")?;
-
-    let meta = pd_get_keyspace_meta_by_id(ctx, keyspace_id).await?;
-    if meta.name.is_empty() {
-        return Err("PD keyspace name is empty".to_string());
-    }
-
-    let uri: Uri = format!("{}/pd/api/v2/keyspaces/{}/config", pd_addr, meta.name)
-        .parse()
-        .map_err(|e| format!("Invalid URI: {}", e))?;
-
-    let req_body = PdUpdateKeyspaceConfigRequest { config };
-    let body_bytes =
-        serde_json::to_vec(&req_body).map_err(|e| format!("Serialize failed: {}", e))?;
-
-    let req = hyper::Request::builder()
-        .method(Method::PATCH)
-        .uri(uri)
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(body_bytes))
-        .map_err(|e| format!("Failed to build request: {}", e))?;
-
-    let resp = ctx
-        .http_client
-        .request(req)
-        .await
-        .map_err(|e| format!("Request failed: {}", e))?;
-
-    let status = resp.status();
-    let body = hyper::body::to_bytes(resp.into_body())
-        .await
-        .map_err(|e| format!("Failed to read response body: {}", e))?;
-
-    if !status.is_success() {
-        return Err(format!(
-            "PD update keyspace config failed ({}): {}",
-            status,
-            String::from_utf8_lossy(&body)
-        ));
-    }
-
-    Ok(())
-}
-
-fn build_encryption_config_value(
-    cmek_id: &str,
-    vendor: &str,
-    region: Option<&str>,
-    endpoint: Option<&str>,
-) -> Result<String, String> {
-    let encryption_cfg = KeyspaceEncryptionConfig {
-        enabled: true,
-        cmek_id: Some(cmek_id.to_owned()),
-        vendor: Some(vendor.to_owned()),
-        region: region.map(|s| s.to_owned()),
-        endpoint: endpoint.map(|s| s.to_owned()),
-        ..Default::default()
-    };
-    serde_json::to_string(&encryption_cfg).map_err(|e| format!("Serialize failed: {}", e))
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use clap::Parser;
+    use cloud_encryption::KeyspaceEncryptionConfig;
 
     use super::*;
 
@@ -1533,19 +1064,23 @@ mod tests {
         GenMetaArgs {
             config: PathBuf::new(),
             pd: String::new(),
-            keyspace_id: 1,
+            keyspace: KeyspaceArgs {
+                keyspace_id: None,
+                keyspace_name: Some("test".to_owned()),
+            },
             mode: GenMetaMode::RotateDataKey,
             max_data_key_age: None,
             cmek_id: None,
             vendor: None,
             region: None,
             endpoint: None,
+            encryption_context: None,
         }
     }
 
     #[test]
     fn test_gen_meta_cli_mode_default_is_rotate_data_key() {
-        let parsed = TestGenMetaCli::parse_from(["test", "--keyspace-id", "42"]);
+        let parsed = TestGenMetaCli::parse_from(["test", "--keyspace-name", "test_keyspace"]);
         assert_eq!(parsed.args.mode, GenMetaMode::RotateDataKey);
 
         match build_gen_meta_mode(&parsed.args).unwrap() {
@@ -1554,6 +1089,42 @@ mod tests {
             }
             EncryptionMetaGenMode::EnableCmek { .. } => panic!("unexpected enable-cmek mode"),
         }
+    }
+
+    #[test]
+    fn test_gen_meta_cli_accepts_keyspace_id() {
+        let parsed = TestGenMetaCli::parse_from(["test", "--keyspace-id", "42"]);
+        assert_eq!(
+            parsed.args.keyspace.parse_required_selector().unwrap(),
+            KeyspaceSelector::Id(42)
+        );
+    }
+
+    #[test]
+    fn test_keyspace_args_accept_both_id_and_name() {
+        let args = KeyspaceArgs {
+            keyspace_id: Some(42),
+            keyspace_name: Some("test_keyspace".to_owned()),
+        };
+        assert_eq!(
+            args.parse_required_selector().unwrap(),
+            KeyspaceSelector::IdAndName {
+                id: 42,
+                name: "test_keyspace".to_owned(),
+            }
+        );
+    }
+
+    #[test]
+    fn test_keyspace_args_require_non_empty_name() {
+        let args = KeyspaceArgs {
+            keyspace_id: None,
+            keyspace_name: Some("   ".to_owned()),
+        };
+        assert_eq!(
+            args.parse_required_selector().unwrap_err(),
+            "--keyspace-name must not be empty"
+        );
     }
 
     #[test]
@@ -1588,6 +1159,8 @@ mod tests {
         args.vendor = Some("aws".to_owned());
         args.region = Some("us-west-2".to_owned());
         args.endpoint = Some("https://kms.example".to_owned());
+        args.encryption_context =
+            Some(r#"{"ExternalId":"customer-42","tenant":"acme"}"#.to_owned());
 
         match build_gen_meta_mode(&args).unwrap() {
             EncryptionMetaGenMode::EnableCmek {
@@ -1595,50 +1168,90 @@ mod tests {
                 vendor,
                 region,
                 endpoint,
+                encryption_context,
             } => {
                 assert_eq!(cmek_id, "k");
                 assert_eq!(vendor, "aws");
                 assert_eq!(region.as_deref(), Some("us-west-2"));
                 assert_eq!(endpoint.as_deref(), Some("https://kms.example"));
+                assert_eq!(
+                    encryption_context,
+                    BTreeMap::from([
+                        ("ExternalId".to_owned(), "customer-42".to_owned()),
+                        ("tenant".to_owned(), "acme".to_owned()),
+                    ])
+                );
             }
             EncryptionMetaGenMode::RotateDataKey { .. } => panic!("unexpected rotate mode"),
         }
     }
 
     #[test]
-    fn test_encryption_config_request_body_format() {
+    fn test_encryption_config_json_round_trip() {
+        let mut encryption_context = BTreeMap::new();
+        encryption_context.insert("ExternalId".to_owned(), "customer-42".to_owned());
+        encryption_context.insert("tenant".to_owned(), "acme".to_owned());
         let encryption_cfg = KeyspaceEncryptionConfig {
             enabled: true,
             cmek_id: Some("arn:aws:kms:us-west-2:123456:key/abc-def".to_owned()),
             vendor: Some("aws".to_owned()),
             region: Some("us-west-2".to_owned()),
             endpoint: None,
+            encryption_context: encryption_context.clone(),
             ..Default::default()
         };
         let encryption_json = serde_json::to_string(&encryption_cfg).unwrap();
-
-        let mut config = HashMap::new();
-        config.insert(
-            KEYSPACE_CONFIG_ENCRYPTION.to_string(),
-            encryption_json.clone(),
-        );
-        let req_body = PdUpdateKeyspaceConfigRequest { config };
-        let body_bytes = serde_json::to_vec(&req_body).unwrap();
-
-        // Verify the outer structure
-        let outer: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap();
-        let config_obj = outer.get("config").unwrap().as_object().unwrap();
-        let encryption_str = config_obj.get("encryption").unwrap().as_str().unwrap();
-
-        // Verify the encryption JSON value can be deserialized back
-        let parsed: KeyspaceEncryptionConfig = serde_json::from_str(encryption_str).unwrap();
+        let parsed: KeyspaceEncryptionConfig = serde_json::from_str(&encryption_json).unwrap();
         assert!(parsed.enabled);
         assert_eq!(
             parsed.cmek_id.as_deref(),
             Some("arn:aws:kms:us-west-2:123456:key/abc-def")
         );
+        assert_eq!(parsed.encryption_context, encryption_context);
         assert_eq!(parsed.vendor.as_deref(), Some("aws"));
         assert_eq!(parsed.region.as_deref(), Some("us-west-2"));
         assert_eq!(parsed.endpoint, None);
+    }
+
+    #[test]
+    fn test_parse_encryption_context() {
+        let parsed = parse_encryption_context(r#"{"k1":"v1","k2":"v2"}"#).unwrap();
+        assert_eq!(
+            parsed,
+            BTreeMap::from([
+                ("k1".to_owned(), "v1".to_owned()),
+                ("k2".to_owned(), "v2".to_owned()),
+            ])
+        );
+    }
+
+    #[test]
+    fn test_parse_encryption_context_rejects_empty_input() {
+        assert_eq!(
+            parse_encryption_context("").unwrap_err(),
+            "--encryption-context must not be empty"
+        );
+        assert_eq!(
+            parse_encryption_context("   ").unwrap_err(),
+            "--encryption-context must not be empty"
+        );
+    }
+
+    #[test]
+    fn test_parse_encryption_context_rejects_invalid_input() {
+        let err = parse_encryption_context(r#"{"k1":"v1""#).unwrap_err();
+        assert!(err.contains("JSON object"));
+        assert!(!err.contains("\\\""));
+        let err = parse_encryption_context(r#"{"k1":1}"#).unwrap_err();
+        assert!(err.contains("JSON object"));
+        assert!(!err.contains("\\\""));
+    }
+
+    #[test]
+    fn test_parse_encryption_context_rejects_too_long_value() {
+        let too_long = "a".repeat(KeyspaceEncryptionConfig::MAX_ENCRYPTION_CONTEXT_JSON_LEN + 1);
+        let err = parse_encryption_context(&too_long).unwrap_err();
+        assert!(err.contains("length"));
+        assert!(err.contains("8192"));
     }
 }

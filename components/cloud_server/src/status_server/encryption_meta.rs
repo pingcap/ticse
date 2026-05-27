@@ -1,6 +1,6 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::sync::Arc;
+use std::{collections::BTreeMap, sync::Arc};
 
 use hyper::StatusCode;
 use pd_client::PdClient;
@@ -29,6 +29,8 @@ pub enum EncryptionMetaGenMode {
         region: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         endpoint: Option<String>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        encryption_context: BTreeMap<String, String>,
     },
 }
 
@@ -66,9 +68,6 @@ pub enum DeriveError {
     #[error("not found: {0}")]
     NotFound(String),
 
-    #[error("bad request: {0}")]
-    BadRequest(String),
-
     #[error("conflict: {0}")]
     Conflict(String),
 
@@ -80,18 +79,16 @@ impl DeriveError {
     pub fn status_code(&self) -> StatusCode {
         match self {
             DeriveError::NotFound(_) => StatusCode::NOT_FOUND,
-            DeriveError::BadRequest(_) => StatusCode::BAD_REQUEST,
             DeriveError::Conflict(_) => StatusCode::CONFLICT,
             DeriveError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
 }
 
-/// Parse encryption meta from bytes and validate keyspace_id.
+/// Parse encryption meta from bytes.
 /// Returns None if existing_meta_bytes is None.
-pub fn parse_and_validate_meta(
+pub fn parse_existing_meta(
     existing_meta_bytes: Option<bytes::Bytes>,
-    keyspace_id: u32,
 ) -> Result<Option<kvenginepb::EncryptionMeta>, DeriveError> {
     let Some(bytes) = existing_meta_bytes else {
         return Ok(None);
@@ -101,24 +98,21 @@ pub fn parse_and_validate_meta(
     meta.merge_from_bytes(&bytes)
         .map_err(|e| DeriveError::Internal(format!("failed to parse encryption meta: {}", e)))?;
 
-    if meta.keyspace_id != keyspace_id {
-        return Err(DeriveError::BadRequest(format!(
-            "keyspace_id mismatch: request={}, meta={}",
-            keyspace_id, meta.keyspace_id
-        )));
-    }
-
     Ok(Some(meta))
 }
 
 pub async fn derive_rotate_data_key(
     existing_meta: Option<kvenginepb::EncryptionMeta>,
+    keyspace_id: u32,
     max_data_key_age: Option<u64>,
     encryption_key_manager: &cloud_encryption::EncryptionKeyManager,
     pd_client: &Arc<dyn PdClient>,
 ) -> Result<DeriveResult, DeriveError> {
     let mut meta = existing_meta
         .ok_or_else(|| DeriveError::NotFound("encryption meta not found in shard".into()))?;
+    // The shard range has already been validated against the request keyspace,
+    // so the generated meta should always follow the request keyspace_id.
+    meta.keyspace_id = keyspace_id;
 
     // Check max_data_key_age: skip rotation if current key is not old enough
     if let Some(max_age) = max_data_key_age {
@@ -195,6 +189,7 @@ pub async fn derive_enable_cmek(
     vendor: String,
     region: Option<String>,
     endpoint: Option<String>,
+    encryption_context: BTreeMap<String, String>,
     encryption_key_manager: &cloud_encryption::EncryptionKeyManager,
     pd_client: &Arc<dyn PdClient>,
 ) -> Result<DeriveResult, DeriveError> {
@@ -206,14 +201,13 @@ pub async fn derive_enable_cmek(
     }
 
     // Build encryption config
-    let encryption_cfg = cloud_encryption::KeyspaceEncryptionConfig {
-        enabled: true,
-        cmek_id: Some(cmek_id),
-        vendor: Some(vendor),
+    let encryption_cfg = cloud_encryption::KeyspaceEncryptionConfig::enabled(
+        Some(cmek_id),
+        Some(vendor),
         region,
         endpoint,
-        ..Default::default()
-    };
+        encryption_context,
+    );
 
     let file_id = pd_client
         .batch_get_tso(1)
@@ -227,7 +221,7 @@ pub async fn derive_enable_cmek(
         rfstore::store::worker::build_encryption_meta(keyspace_id, file_id, &encryption_cfg, rt)
             .await
             .map_err(|e| {
-                DeriveError::Internal(format!("failed to build encryption meta: {}", e))
+                DeriveError::Internal(format!("failed to build encryption meta: {:#}", e))
             })?;
 
     let data_key_id = meta.get_current().get_data_key_id();

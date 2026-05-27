@@ -54,15 +54,17 @@ use kvproto::{
 use memory_profile::{AUTO_DUMP_METRIC_COMPONENT_CLOUD_SERVER, spawn_auto_dump_observer};
 use overload_protector::{OverloadProtector, OverloadProtectorWorker};
 use pd_client::{
-    INVALID_ID, PdClient, RpcClient, keyspace::init_keyspace_manager,
-    metrics::STORE_SIZE_GAUGE_VEC, pd_control::PdControl,
+    INVALID_ID, PdClient, RpcClient,
+    keyspace::init_keyspace_manager,
+    metrics::{init_store_size_metric, store_size_gauge_vec},
+    pd_control::PdControl,
 };
 use prometheus::labels;
 use protobuf::Message;
-use raftstore::{RegionInfoAccessor, coprocessor::CoprocessorHost};
+use raftstore::{RegionInfoAccessor, coprocessor::CoprocessorHost, store::TxnExt};
 use resource_control::{
     CpuThrottleManager, CpuType, ReadLimiter, ReadSubscriber, ResourceController, ResourceType,
-    TransferLeaderLimiter, TransferLeaderSubscriber,
+    TotalCpuSubscriber, TransferLeaderLimiter, TransferLeaderSubscriber,
 };
 use rfengine::{RfEngine, STORE_IDENT_KEY};
 #[cfg(feature = "testexport")]
@@ -211,6 +213,12 @@ struct Servers {
 impl TikvServer {
     pub fn mut_system(&mut self) -> &mut RaftBatchSystem {
         self.system.as_mut().unwrap()
+    }
+
+    /// Returns the TxnExt for the given region.
+    /// Used for testing in-memory pessimistic locks.
+    pub fn get_txn_ext(&self, region_id: u64) -> Option<std::sync::Arc<TxnExt>> {
+        self.raft_kv.as_ref()?.get_txn_ext(region_id)
     }
 }
 
@@ -436,7 +444,15 @@ impl TikvServer {
             })
             .unwrap();
 
-        init_keyspace_manager(pd_client.clone(), &config.pd);
+        // Lock in the store-size metric schema before anything can emit it;
+        // pre-warm the keyspace cache only when emitting names.
+        let use_keyspace_name = config.pd.report_store_size_with_keyspace_name;
+        init_store_size_metric(use_keyspace_name);
+        let mut pd_config = config.pd.clone();
+        if use_keyspace_name {
+            pd_config.load_all_keyspaces_on_start = true;
+        }
+        init_keyspace_manager(pd_client.clone(), &pd_config);
         let mut to_stop: Vec<Box<dyn Stop>> = Vec::new();
         if config.resource_control.get_cpu_throttle_enabled()
             && config.resource_control.cpu_throttle.enable_pd_service_limit
@@ -559,7 +575,7 @@ impl TikvServer {
                     "tikv-server",
                     labels! {"pod".to_owned() => pod_name.clone(), "container".to_owned() => "tikv".to_owned()},
                     &push_addr,
-                    vec![Box::new(STORE_SIZE_GAUGE_VEC.clone())
+                    vec![Box::new(store_size_gauge_vec().clone())
                         as Box<dyn prometheus::core::Collector>],
                     None,
                 );
@@ -934,6 +950,7 @@ impl TikvServer {
                 let (pool, runtime) = tikv::storage::txn::sched_pool::SchedPool::new_tokio(
                     raft_kv.clone(),
                     self.config.storage.scheduler_worker_pool_size,
+                    flow_reporter_for_scheduler,
                     self.pd_client.feature_gate().clone(),
                     "sched-tokio-pool",
                 );
@@ -1042,6 +1059,7 @@ impl TikvServer {
             self.security_mgr.clone(),
         );
         coprocessor::register_keyspace_cpu_metric();
+        copr.set_resource_controller(self.resource_controller.clone());
         copr.set_remote_url(
             self.config.kvengine.remote_worker_addr.clone(),
             self.config.kvengine.remote_coprocessor_addr.clone(),
@@ -1051,8 +1069,20 @@ impl TikvServer {
                 .kvengine
                 .remote_coprocessor_min_process_duration
                 .0,
+            self.config.kvengine.remote_coprocessor_load_aware,
+            self.config
+                .kvengine
+                .remote_coprocessor_load_aware_idle_threshold,
+            self.config
+                .kvengine
+                .remote_coprocessor_load_aware_busy_threshold,
+            self.config
+                .kvengine
+                .remote_coprocessor_load_aware_force_blocks_size,
+            self.config
+                .kvengine
+                .remote_coprocessor_load_aware_force_num_ranges,
         );
-        copr.set_resource_controller(self.resource_controller.clone());
         let copr_config_manager = copr.config_manager();
 
         // Create server
@@ -1883,6 +1913,18 @@ impl TikvServer {
         );
         resource_controller
             .register_subscriber(ResourceType::Read, Box::new(read_subscriber.clone()));
+
+        // Total CPU subscriber
+        let total_cpu_subscriber = TotalCpuSubscriber::new(
+            resource_controller.total_cpu_monitor(),
+            config.resource_control.clone(),
+        );
+        resource_controller.register_subscriber(
+            ResourceType::Cpu {
+                cpu_type: CpuType::Total,
+            },
+            Box::new(total_cpu_subscriber),
+        );
 
         // Transfer Leader
         let transfer_leader_limiter = TransferLeaderLimiter::new(config.resource_control.clone());

@@ -24,6 +24,8 @@ mod test_trim_over_bound;
 mod test_local_file_gc;
 mod test_sst_io_error;
 
+mod test_in_memory_pessimistic_lock;
+
 pub use test_cloud_server::{alloc_node_id, alloc_node_id_vec};
 use tidb_query_datatype::codec::table;
 
@@ -81,6 +83,16 @@ impl FailpointGuard {
     #[must_use]
     fn cfg(mut self, name: &'static str, actions: &str) -> Self {
         fail::cfg(name, actions).unwrap();
+        self.names.push(name);
+        self
+    }
+
+    #[must_use]
+    fn cfg_callback<F>(mut self, name: &'static str, f: F) -> Self
+    where
+        F: Fn() + Send + Sync + 'static,
+    {
+        fail::cfg_callback(name, f).unwrap();
         self.names.push(name);
         self
     }
