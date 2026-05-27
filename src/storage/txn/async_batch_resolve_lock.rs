@@ -15,6 +15,7 @@ use kvproto::{
     kvrpcpb::{ApiVersion, Context},
     metapb::RegionEpoch,
 };
+use tikv_util::deadline::Deadline;
 use tokio::{sync::mpsc, time::Interval};
 use txn_types::TimeStamp;
 
@@ -30,7 +31,7 @@ use crate::{
         },
         txn::{
             Error, ErrorInner,
-            commands::{ResolveLockReadPhase, TypedCommand},
+            commands::{Command, ResolveLockReadPhase, TypedCommand},
         },
     },
 };
@@ -120,6 +121,9 @@ impl fmt::Debug for AsyncResolveLockBatch {
 }
 
 impl AsyncResolveLockBatch {
+    const DEFAULT_BACKGROUND_RESOLVE_LOCK_DEADLINE_SECS: u64 = 5 * 60;
+    const DEFAULT_BACKGROUND_RESOLVE_LOCK_DEADLINE: Duration =
+        Duration::from_secs(Self::DEFAULT_BACKGROUND_RESOLVE_LOCK_DEADLINE_SECS);
     const REQUEST_SOURCE: &'static str = "internal_async_batch_resolve_lock";
 
     /// Creates a pending batch with a fixed first-seen timestamp.
@@ -250,7 +254,14 @@ impl AsyncResolveLockBatch {
     /// read phase.
     #[inline]
     pub fn into_command(self) -> TypedCommand<()> {
-        ResolveLockReadPhase::new(self.txn_status, None, true, self.ctx)
+        Command::ResolveLockReadPhase(ResolveLockReadPhase {
+            ctx: self.ctx,
+            deadline: Deadline::from_now(Self::DEFAULT_BACKGROUND_RESOLVE_LOCK_DEADLINE),
+            txn_status: self.txn_status,
+            scan_key: None,
+            is_background: true,
+        })
+        .into()
     }
 }
 
@@ -845,7 +856,11 @@ impl BatchAsyncResolveWorker {
     const TASK_DISPATCH_CHANNEL_CAPACITY: usize = 1024;
     const DEFAULT_TICKER_INTERVAL: Duration = Duration::from_millis(20);
     const DEFAULT_PENDING_BATCH_MAX_WAIT: Duration = Duration::from_millis(5000);
-    const DEFAULT_INFLIGHT_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+    const DEFAULT_INFLIGHT_TIMEOUT: Duration = Duration::from_secs(
+        // Keep the inflight record slightly longer than the command deadline
+        // so the scheduler's DeadlineExceeded callback can complete it first.
+        AsyncResolveLockBatch::DEFAULT_BACKGROUND_RESOLVE_LOCK_DEADLINE_SECS + 1,
+    );
     const DEFAULT_INFLIGHT_CLEANUP_INTERVAL: Duration = Duration::from_secs(5);
     const DEFAULT_PENDING_BATCH_MAX_TXN_COUNT: usize = 512;
     const DEFAULT_MAX_PENDING_BATCH_COUNT: usize = 20 * 1024;
@@ -1477,6 +1492,13 @@ mod tests {
 
         assert_eq!(cmd.txn_status, txn_status(&[(10, 20), (11, 0)]));
         assert!(cmd.scan_key.is_none());
+        let deadline_left = cmd.deadline.check().unwrap();
+        assert!(deadline_left <= AsyncResolveLockBatch::DEFAULT_BACKGROUND_RESOLVE_LOCK_DEADLINE);
+        assert!(
+            deadline_left
+                > AsyncResolveLockBatch::DEFAULT_BACKGROUND_RESOLVE_LOCK_DEADLINE
+                    - Duration::from_secs(1)
+        );
 
         assert_eq!(cmd.ctx.get_region_id(), 2002);
         assert_epoch(cmd.ctx.get_region_epoch(), 3, 4);
