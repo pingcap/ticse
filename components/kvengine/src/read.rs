@@ -1290,7 +1290,7 @@ impl SnapAccessCore {
         let mut mvcc_rows = vec![];
         let mut last_key = vec![];
         for (range_start, range_end) in ranges {
-            mem_iterator.seek(range_start.chunk());
+            mem_iterator.set_range(range_start.clone(), range_end.clone());
             while mem_iterator.valid() {
                 let key = mem_iterator.key().to_vec();
                 if key.as_slice() >= range_end.chunk() {
