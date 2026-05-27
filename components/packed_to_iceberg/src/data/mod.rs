@@ -912,6 +912,23 @@ enum DataFilePipelineWorkEvent {
     Perf(PipelinePerfEvent),
 }
 
+impl std::fmt::Debug for DataFilePipelineWorkEvent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ScannedBatch(arg0) => f
+                .debug_tuple("ScannedBatch")
+                .field(&arg0.shard_id)
+                .field(&arg0.shard_data_sequence)
+                .finish(),
+            Self::DataFileWritten(arg0) => f
+                .debug_tuple("DataFileWritten")
+                .field(&arg0.descriptor.file_path())
+                .finish(),
+            Self::Perf(arg0) => f.debug_tuple("Perf").field(arg0).finish(),
+        }
+    }
+}
+
 pub(crate) struct DataFilePipeline {
     config: DataFilePipelineConfig,
     hook: Box<PackedExportProgressObserver>,

@@ -392,11 +392,11 @@ impl From<ParquetTypeConversionError> for Error {
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if let Some(context) = self.contexts.last() {
-            context.fmt(f)
-        } else {
-            self.kind.fmt(f)
-        }
+        let mut l = f.debug_struct("Error");
+        l.field("kind", &self.kind);
+        l.field("contexts", &self.contexts);
+        l.field("backtrace", &self.backtrace);
+        l.finish()
     }
 }
 

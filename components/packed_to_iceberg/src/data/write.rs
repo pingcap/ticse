@@ -87,8 +87,12 @@ fn send_write_event(
     sender: &mpsc::UnboundedSender<Result<DataFilePipelineWorkEvent>>,
     event: DataFilePipelineWorkEvent,
 ) -> Result<()> {
-    sender.send(Ok(event)).map_err(|_| {
-        ErrorKind::RawMessage("data file write event receiver closed".to_string()).into()
+    sender.send(Ok(event)).map_err(|err| {
+        ErrorKind::RawMessage(format!(
+            "data file write event receiver closed: {:?}",
+            err.0
+        ))
+        .into()
     })
 }
 
