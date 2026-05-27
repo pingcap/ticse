@@ -815,6 +815,8 @@ Rationale:
 Optional features:
 - Object cache for frequently accessed restore objects.
 - Throughput limiter for rate-limiting restore IO.
+- PD metadata watch cache for periodic native BR backup, which is disabled by
+  default and falls back to etcd scans when the cache is not proven current.
 
 Both are configured via `native_br` config.
 They are optional and disabled by default.
