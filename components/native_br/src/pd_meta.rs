@@ -232,29 +232,15 @@ impl CacheInner {
         self.condvar.notify_all();
     }
 
-    fn advance_revision(&self, revision: i64) {
-        if revision <= 0 {
-            return;
-        }
+    fn ack_progress(&self, request_id: u64) {
         {
             let mut data = self.data.lock().unwrap();
-            data.applied_revision = data.applied_revision.max(revision);
-            NATIVE_BR_PD_META_CACHE_REVISION.set(data.applied_revision);
-        }
-        self.condvar.notify_all();
-    }
-
-    fn ack_progress(&self, request_id: u64, revision: i64) {
-        {
-            let mut data = self.data.lock().unwrap();
-            data.applied_revision = data.applied_revision.max(revision);
             data.progress_ack_id = data.progress_ack_id.max(request_id);
-            NATIVE_BR_PD_META_CACHE_REVISION.set(data.applied_revision);
         }
         self.condvar.notify_all();
     }
 
-    fn apply_watch_response(&self, prefixes: &[Vec<u8>], resp: &WatchResponse) -> i64 {
+    fn apply_watch_response(&self, prefixes: &[Vec<u8>], resp: &WatchResponse) {
         let mut data = self.data.lock().unwrap();
         let mut event_revision: Option<i64> = None;
         for event in resp.events() {
@@ -296,10 +282,8 @@ impl CacheInner {
         }
         NATIVE_BR_PD_META_CACHE_KVS.set(data.kvs.len() as i64);
         NATIVE_BR_PD_META_CACHE_REVISION.set(data.applied_revision);
-        let revision = data.applied_revision;
         drop(data);
         self.condvar.notify_all();
-        revision
     }
 
     fn local_seed(&self) -> Option<PdMetaSnapshot> {
@@ -749,15 +733,11 @@ async fn watch_loop(
                 }
 
                 let is_progress = resp.events().is_empty();
-                let revision = inner.apply_watch_response(prefixes, &resp);
+                inner.apply_watch_response(prefixes, &resp);
                 if is_progress {
                     if let Some(request_id) = pending_progress.pop_front() {
-                        inner.ack_progress(request_id, revision);
-                    } else {
-                        inner.advance_revision(revision);
+                        inner.ack_progress(request_id);
                     }
-                } else {
-                    inner.advance_revision(revision);
                 }
             }
         }
@@ -1140,9 +1120,8 @@ mod tests {
 
         let resp = watch_response(100, vec![put_event(b"/pd/42/keyspaces/100", b"v1", 40)]);
 
-        let revision = inner.apply_watch_response(&prefixes, &resp);
+        inner.apply_watch_response(&prefixes, &resp);
         let seed = inner.local_seed().unwrap();
-        assert_eq!(revision, 40);
         assert_eq!(seed.revision, 40);
         assert_eq!(seed.revision + 1, 41);
         assert_eq!(
@@ -1162,9 +1141,8 @@ mod tests {
 
         let resp = watch_response(100, vec![]);
 
-        let revision = inner.apply_watch_response(&prefixes, &resp);
+        inner.apply_watch_response(&prefixes, &resp);
         let seed = inner.local_seed().unwrap();
-        assert_eq!(revision, 100);
         assert_eq!(seed.revision, 100);
         assert_eq!(seed.revision + 1, 101);
     }
