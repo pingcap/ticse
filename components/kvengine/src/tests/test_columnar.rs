@@ -45,7 +45,7 @@ use crate::{
     },
 };
 
-const COLUMNAR_COMPACTION_WAIT_TIME: usize = 10;
+const COLUMNAR_COMPACTION_WAIT_TIME: usize = 30;
 const COLUMNAR_COMPACTION_IDLE_WAIT_TIME: usize = 30;
 
 fn wait_columnar_compaction_idle(engine: &crate::Engine, shard: &crate::Shard) -> bool {

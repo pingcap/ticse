@@ -2325,7 +2325,9 @@ fn test_lock_table_check_epoch() {
 
     // assert: version change should cause the request to fail with stale command
     // error
-    fp_rx.recv().unwrap();
+    fp_rx
+        .recv_timeout(Duration::from_secs(30))
+        .expect("failpoint acquire_pessimistic_lock not triggered within 30s");
     let resp = lock_resp.join().unwrap();
     assert!(resp.get_region_error().has_stale_command());
 
