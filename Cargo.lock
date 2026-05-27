@@ -10974,6 +10974,7 @@ dependencies = [
  "pd_client",
  "prometheus",
  "security",
+ "serde_json",
  "slog",
  "slog-global",
  "slog-term",
