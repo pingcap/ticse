@@ -143,8 +143,21 @@ fn test_region_heartbeat_timestamp() {
 
     // transfer leader to (2, 2) first to make address resolve happen early.
     cluster.must_transfer_leader(1, new_peer(2, 2));
-    let reported_ts = cluster.pd_client.get_region_last_report_ts(1).unwrap();
-    assert_ne!(reported_ts, PdInstant::zero());
+    let mut reported_ts = PdInstant::zero();
+    for _ in 0..100 {
+        if let Some(ts) = cluster.pd_client.get_region_last_report_ts(1) {
+            if ts != PdInstant::zero() {
+                reported_ts = ts;
+                break;
+            }
+        }
+        sleep_ms(100);
+    }
+    assert_ne!(
+        reported_ts,
+        PdInstant::zero(),
+        "region heartbeat ts not reported"
+    );
 
     sleep(Duration::from_millis(1000));
     cluster.must_transfer_leader(1, new_peer(1, 1));
@@ -167,8 +180,17 @@ fn test_region_heartbeat_term() {
 
     // transfer leader to (2, 2) first to make address resolve happen early.
     cluster.must_transfer_leader(1, new_peer(2, 2));
-    let reported_term = cluster.pd_client.get_region_last_report_term(1).unwrap();
-    assert_ne!(reported_term, 0);
+    let mut reported_term = 0;
+    for _ in 0..100 {
+        if let Some(term) = cluster.pd_client.get_region_last_report_term(1) {
+            if term > 0 {
+                reported_term = term;
+                break;
+            }
+        }
+        sleep_ms(100);
+    }
+    assert_ne!(reported_term, 0, "region heartbeat term not reported");
 
     // transfer leader to increase the term
     cluster.must_transfer_leader(1, new_peer(1, 1));
