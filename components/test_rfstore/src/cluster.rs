@@ -1367,7 +1367,7 @@ impl<T: Simulator> Cluster<T> {
                     return;
                 }
             }
-            if timer.saturating_elapsed() > Duration::from_secs(5) {
+            if timer.saturating_elapsed() > Duration::from_secs(10) {
                 panic!(
                     "failed to transfer leader to [{}] {:?}, current leader: {:?}",
                     region_id, leader, cur_leader

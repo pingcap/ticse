@@ -405,7 +405,7 @@ pub fn put_till_size<T: Simulator>(
 
 pub fn wait_down_peers<T: Simulator>(cluster: &Cluster<T>, count: u64, peer: Option<u64>) {
     let mut peers = cluster.get_down_peers();
-    for _ in 1..1000 {
+    for _ in 0..test_pd_client::pd_test_wait_retry_count() {
         if peers.len() == count as usize && peer.as_ref().is_none_or(|p| peers.contains_key(p)) {
             return;
         }
