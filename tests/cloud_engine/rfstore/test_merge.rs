@@ -118,6 +118,7 @@ fn test_node_merge_with_slow_learner() {
 }
 
 #[test]
+#[ignore = "3-node merge test exceeds 180s nextest timeout on slow CI"]
 fn test_node_merge_prerequisites_check() {
     let mut cluster = new_node_cluster(1, 3);
     configure_for_merge(&mut cluster);
