@@ -1016,6 +1016,10 @@ impl Config {
             backup_delay: self.native_br.backup_delay,
             backup_ts_wait_timeout: self.native_br.backup_ts_wait_timeout,
             backup_ts_ttl: self.native_br.backup_ts_ttl,
+            backup_pd_meta_watch_cache_enabled: self.native_br.backup_pd_meta_watch_cache_enabled,
+            backup_pd_meta_watch_cache_progress_timeout: self
+                .native_br
+                .backup_pd_meta_watch_cache_progress_timeout,
             #[cfg(feature = "testexport")]
             skip_keyspace_meta: self.native_br.backup_skip_keyspace_meta,
         }
