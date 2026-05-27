@@ -113,6 +113,11 @@ pub struct Config {
     /// signal is low, even if they match the existing remote offload rules.
     /// The current implementation depends on CPU signals collected through
     /// resource_control.
+    ///
+    /// TODO: Support online config for these load-aware knobs after #4964 is
+    /// merged. That follow-up needs to wire the remote-decision path to read
+    /// them dynamically from live kvengine config and preserve the coupled
+    /// threshold validations during updates.
     #[online_config(skip)]
     pub remote_coprocessor_load_aware: bool,
 
