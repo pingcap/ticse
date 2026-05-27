@@ -79,6 +79,7 @@ end-point-enable-batch-if-possible = true
 end-point-request-max-handle-duration = "12s"
 end-point-max-concurrency = 10
 end-point-perf-level = 5
+end-point-memory-quota = "800MB"
 snap-max-write-bytes-per-sec = "10MB"
 snap-max-total-size = "10GB"
 stats-concurrency = 10
@@ -632,7 +633,7 @@ enabled = false                # test backward compatibility
 wait-for-lock-timeout = "10ms"
 wake-up-delay-duration = 100   # test backward compatibility
 pipelined = false
-in-memory = false
+in-memory = true
 
 [cdc]
 enable = true

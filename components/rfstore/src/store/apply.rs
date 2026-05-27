@@ -210,6 +210,9 @@ pub enum ExecResult {
     SyncEncryptionMeta {
         region_id: u64,
     },
+    TransferLeader {
+        term: u64,
+    },
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -903,7 +906,7 @@ impl Applier {
             AdminCmdType::ChangePeer => self.exec_change_peer(ctx, request),
             AdminCmdType::ChangePeerV2 => self.exec_change_peer_v2(ctx, request),
             AdminCmdType::BatchSplit => self.exec_split(ctx, request),
-            AdminCmdType::TransferLeader => Err(box_err!("transfer leader won't exec")),
+            AdminCmdType::TransferLeader => self.exec_transfer_leader(request, ctx.exec_log_term),
             AdminCmdType::PrepareMerge => self.exec_prepare_merge(ctx),
             AdminCmdType::RollbackMerge => self.exec_rollback_merge(ctx, req.get_admin_request()),
             AdminCmdType::CommitMerge => self.exec_commit_merge(ctx, req.get_admin_request()),
@@ -1193,6 +1196,10 @@ impl Applier {
                 }
                 ExecResult::RestoreShard { .. } => unreachable!(),
                 ExecResult::SyncEncryptionMeta { .. } => {}
+                ExecResult::TransferLeader { .. } => {
+                    // TransferLeader doesn't modify region state.
+                    // It's handled by store_fsm to send ack message.
+                }
             }
         }
         // TODO: if we have exec_result, maybe we should return this callback too. Outer
@@ -1378,6 +1385,24 @@ impl Applier {
                 region,
             })),
         ))
+    }
+
+    fn exec_transfer_leader(
+        &self,
+        request: &AdminRequest,
+        term: u64,
+    ) -> Result<(AdminResponse, ApplyResult)> {
+        let resp = AdminResponse::default();
+        let peer = request.get_transfer_leader().get_peer();
+        // Only execute TransferLeader if the expected new leader is self.
+        // This produces ExecResult::TransferLeader which triggers
+        // ack_transfer_leader_msg on the follower that will become the new
+        // leader.
+        if peer.get_id() == self.id() {
+            Ok((resp, ApplyResult::Res(ExecResult::TransferLeader { term })))
+        } else {
+            Ok((resp, ApplyResult::None))
+        }
     }
 
     fn handle_raft_entry_conf_change(
