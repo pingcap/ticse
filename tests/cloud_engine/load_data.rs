@@ -229,12 +229,22 @@ fn test_ingest_files_key_not_in_region() {
 
     let mut region_key = keyspace_prefix.to_vec();
     region_key.extend(table::encode_row_key(11, 200));
-    let region_info = pd_client
+    let expected_start = encode_bytes(&split_key);
+    let mut region_info = pd_client
         .get_region_info(&encode_bytes(&region_key))
         .unwrap();
+    for _ in 0..100 {
+        if region_info.region.get_start_key() == expected_start.as_slice() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        region_info = pd_client
+            .get_region_info(&encode_bytes(&region_key))
+            .unwrap();
+    }
     let region = &region_info.region;
     let leader = region_info.leader.as_ref().unwrap();
-    assert_eq!(region.get_start_key(), encode_bytes(&split_key).as_slice());
+    assert_eq!(region.get_start_key(), expected_start.as_slice());
 
     let mut cs = ChangeSet::default();
     cs.set_shard_id(region.get_id());

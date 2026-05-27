@@ -118,7 +118,7 @@ fn subscribe_until_initialized(
                 assert_eq!(e.get_type(), EventLogType::Initialized, "{:?}", es);
                 return;
             }
-            Event_oneof_event::Error(err) if err.has_region_not_found() => {
+            Event_oneof_event::Error(err) if err.has_region_not_found() || err.has_not_leader() => {
                 assert!(
                     timer.elapsed() <= Duration::from_secs(5),
                     "timed out waiting for region {} to initialize, context = {}, last error = {:?}",
@@ -414,20 +414,7 @@ fn test_cdc_not_leader_impl<F: KvFormat>() {
     let req = suite.new_changedata_request(region_id);
     let (mut req_tx, event_feed_wrap, receive_event) =
         new_event_feed(suite.get_region_cdc_client(region_id));
-    block_on(req_tx.send((req.clone(), WriteFlags::default()))).unwrap();
-    // Make sure region 1 is registered.
-    let mut events = receive_event(false).events.to_vec();
-    assert_eq!(events.len(), 1);
-    match events.pop().unwrap().event.unwrap() {
-        // Even if there is no write,
-        // it should always outputs an Initialized event.
-        Event_oneof_event::Entries(es) => {
-            assert!(es.entries.len() == 1, "{:?}", es);
-            let e = &es.entries[0];
-            assert_eq!(e.get_type(), EventLogType::Initialized, "{:?}", es);
-        }
-        other => panic!("unknown event {:?}", other),
-    }
+    subscribe_until_initialized(&mut req_tx, &receive_event, &req, "test_cdc_not_leader");
     // Sleep a while to make sure the stream is registered.
     sleep_ms(1000);
     // There must be a delegate.
