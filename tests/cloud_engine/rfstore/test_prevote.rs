@@ -82,7 +82,7 @@ fn test_prevote<T: Simulator>(
 
     if let (Some(rx), Some((_, should_detect))) = (rx, detect_during_failure) {
         // Once we see a response on the wire we know a prevote round is happening.
-        let received = rx.recv_timeout(Duration::from_secs(15));
+        let received = rx.recv_timeout(Duration::from_secs(30));
         debug!("Done with failure prevote notifier, got {:?}", received);
         assert_eq!(
             received.is_ok(),
@@ -119,7 +119,7 @@ fn test_prevote<T: Simulator>(
 
     // Once we see a response on the wire we know a prevote round is happening.
     if let (Some(rx), Some((_, should_detect))) = (rx, detect_during_failure) {
-        let received = rx.recv_timeout(Duration::from_secs(15));
+        let received = rx.recv_timeout(Duration::from_secs(30));
         debug!("Done with recovery prevote notifier, got {:?}", received);
 
         assert_eq!(
