@@ -1,4 +1,5 @@
 // Copyright 2020 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2023 PingCAP, Inc.
 
 define_error_codes!(
     "KV:Coprocessor:",
@@ -9,6 +10,7 @@ define_error_codes!(
     OVERLOAD_PROTECTION => ("OverloadProtection", "", ""),
     REMOTE_NETWORK => ("RemoteNetwork", "", ""),
     REMOTE_SERVICE_UNAVAILABLE => ("RemoteServiceUnavailable", "", ""),
+    MEMORY_QUOTA_EXCEEDED => ("MemoryQuotaExceeded", "", ""),
 
     INVALID_DATA_TYPE => ("InvalidDataType", "", ""),
     ENCODING => ("Encoding", "", ""),

@@ -1,4 +1,4 @@
-// Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2025 PingCAP, Inc.
 
 use std::time::Duration;
 
@@ -257,7 +257,7 @@ pub enum Resource {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CpuType {
-    ToTal,
+    Total,
     RaftWorker,
     RaftIo,
     Apply,

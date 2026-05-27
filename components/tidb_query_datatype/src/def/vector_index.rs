@@ -1,4 +1,4 @@
-// Copyright 2024 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2024 PingCAP, Inc.
 
 pub const VECTOR_INDEX_TYPE_VECTOR32_HNSW: &str = "HNSW";
 pub const VECTOR_INDEX_SPEC_KEY_DISTANCE_METRIC: &str = "distance_metric";

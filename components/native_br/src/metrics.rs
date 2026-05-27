@@ -1,4 +1,4 @@
-// Copyright 2024 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2024 PingCAP, Inc.
 
 use lazy_static::lazy_static;
 use prometheus::*;
@@ -73,6 +73,53 @@ lazy_static! {
         "native_br_rate_limiter_bytes_total",
         "Total bytes consumed through rate limiter",
         &["source"],
+    )
+    .unwrap();
+    pub static ref NATIVE_BR_PD_META_CACHE_STATE: IntGaugeVec = register_int_gauge_vec!(
+        "tikv_worker_native_br_pd_meta_cache_state",
+        "Current state of the native BR PD metadata watch cache",
+        &["state"],
+    )
+    .unwrap();
+    pub static ref NATIVE_BR_PD_META_CACHE_KVS: IntGauge = register_int_gauge!(
+        "tikv_worker_native_br_pd_meta_cache_kvs",
+        "Number of key-value pairs in the native BR PD metadata watch cache",
+    )
+    .unwrap();
+    pub static ref NATIVE_BR_PD_META_CACHE_REVISION: IntGauge = register_int_gauge!(
+        "tikv_worker_native_br_pd_meta_cache_revision",
+        "Applied etcd revision of the native BR PD metadata watch cache",
+    )
+    .unwrap();
+    pub static ref NATIVE_BR_PD_META_WATCH_EVENTS_TOTAL: IntCounterVec = register_int_counter_vec!(
+        "tikv_worker_native_br_pd_meta_watch_events_total",
+        "Number of PD metadata watch events handled by native BR",
+        &["type"],
+    )
+    .unwrap();
+    pub static ref NATIVE_BR_PD_META_WATCH_KEYS_TOTAL: IntCounterVec = register_int_counter_vec!(
+        "tikv_worker_native_br_pd_meta_watch_keys_total",
+        "Number of PD metadata watch keys seen by native BR",
+        &["result"],
+    )
+    .unwrap();
+    pub static ref NATIVE_BR_PD_META_WATCH_RESYNC_TOTAL: IntCounterVec = register_int_counter_vec!(
+        "tikv_worker_native_br_pd_meta_watch_resync_total",
+        "Number of native BR PD metadata watch cache resyncs",
+        &["reason"],
+    )
+    .unwrap();
+    pub static ref NATIVE_BR_PD_META_BACKUP_SNAPSHOT_TOTAL: IntCounterVec =
+        register_int_counter_vec!(
+            "tikv_worker_native_br_pd_meta_backup_snapshot_total",
+            "Number of PD metadata snapshots used by native BR backup",
+            &["source"],
+        )
+        .unwrap();
+    pub static ref NATIVE_BR_PD_META_FALLBACK_TOTAL: IntCounterVec = register_int_counter_vec!(
+        "tikv_worker_native_br_pd_meta_fallback_total",
+        "Number of native BR PD metadata backup fallbacks",
+        &["reason"],
     )
     .unwrap();
 }

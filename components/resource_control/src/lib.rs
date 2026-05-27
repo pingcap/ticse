@@ -1,4 +1,4 @@
-// Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2025 PingCAP, Inc.
 
 mod collector;
 mod config;
@@ -10,6 +10,7 @@ mod event;
 mod hub;
 mod limiter;
 mod metrics;
+mod monitor;
 mod publisher;
 mod resource;
 mod service_limit_fetcher;
@@ -48,11 +49,14 @@ pub use metrics::{
     SERVICE_LIMIT_FETCH_DURATION, SERVICE_LIMIT_FETCH_TOTAL, SERVICE_LIMIT_KEYSPACE_QUOTA_US,
     SERVICE_LIMIT_KEYSPACE_VALUE, SERVICE_LIMIT_LAST_SUCCESS_TIMESTAMP,
 };
+pub use monitor::TotalCpuMonitor;
 use publisher::EventPublisher;
 pub use publisher::ResourcePublisher;
 pub use resource::{CpuType, Resource, ResourceType, ResourceValue, Usage};
 pub use service_limit_fetcher::ServiceLimitFetcher;
-pub use subscriber::{ReadSubscriber, ResourceSubscriber, TransferLeaderSubscriber};
+pub use subscriber::{
+    ReadSubscriber, ResourceSubscriber, TotalCpuSubscriber, TransferLeaderSubscriber,
+};
 use usage::{GlobalInstantUsages, ResourceUsage, Usages};
 pub use util::{AtomicDuration, AtomicTime, TimeUnit};
 

@@ -1,4 +1,4 @@
-// Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2025 PingCAP, Inc.
 
 use std::sync::Arc;
 
@@ -47,6 +47,7 @@ impl Preprocessor {
             &shard_meta.get_properties_pb(),
             encryption_key_manager,
             master_key,
+            Some(shard_meta.range.keyspace_id),
         );
         let mut region = metapb::Region::default();
         region.set_id(shard_meta.id);

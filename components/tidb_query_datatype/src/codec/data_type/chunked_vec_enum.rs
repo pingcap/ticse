@@ -1,4 +1,5 @@
 // Copyright 2020 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2026 PingCAP, Inc.
 
 use super::{ChunkRef, ChunkedVec, Enum, EnumRef, UnsafeRefInto, bit_vec::BitVec};
 use crate::{

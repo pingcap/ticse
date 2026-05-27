@@ -1,4 +1,4 @@
-// Copyright 2023 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2023 PingCAP, Inc.
 
 use std::{
     collections::VecDeque,
@@ -31,7 +31,7 @@ use tokio::task::JoinHandle;
 
 use crate::{
     Error, MAX_EPOCH_BACKWARD, NotifyOnDrop, Result, WalChunkMeta,
-    compact_worker::CompactTask,
+    bg_service_worker::CompactTask,
     compress_lz4, decompress_lz4, decompress_lz4_to_buffer,
     engine::get_delayed_to_epoch_id,
     find_latest_snapshot, get_integral_wal_chunks, get_lz4_decompressed_size,

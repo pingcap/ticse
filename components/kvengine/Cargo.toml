@@ -57,7 +57,6 @@ fs2 = { workspace = true }
 fslock = { workspace = true }
 futures = { workspace = true }
 hex = { workspace = true }
-hexhex = { workspace = true }
 http = { workspace = true }
 hyper = { workspace = true }
 hyper-rustls = { workspace = true }
@@ -74,6 +73,7 @@ maybe-async = { workspace = true }
 memmap2 = { workspace = true }
 nix = { workspace = true }
 num_cpus = { workspace = true }
+online_config = { workspace = true }
 papaya = { workspace = true }
 parking_lot = { workspace = true }
 prometheus = { workspace = true }

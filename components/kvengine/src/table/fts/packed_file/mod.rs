@@ -1,4 +1,4 @@
-// Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2026 PingCAP, Inc.
 
 use std::{
     fmt::Debug,
@@ -7,7 +7,7 @@ use std::{
 
 use anyhow::{Result, anyhow, bail};
 use bytes::{Buf, Bytes};
-use hexhex::hex;
+use hex::encode;
 use kvenginepb::{FtsPackedFileInfo, fts as ftspb};
 use protobuf::Message;
 use xorf::{BinaryFuse8, Filter};
@@ -133,7 +133,7 @@ impl PackedFileFooter {
                     "FtsPackedFile footer checksum mismatch, actual {:#08x}, expect {:#08x}, footer data: {}, ChecksumType={:?}",
                     checksum_footer_actual,
                     checksum_footer,
-                    hex(&copied_data),
+                    encode(copied_data),
                     checksum_type,
                 );
             }

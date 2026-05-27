@@ -1,4 +1,5 @@
 // Copyright 2019 TiKV Project Authors. Licensed under Apache-2.0.
+// Modifications Copyright 2022 PingCAP, Inc.
 
 use std::{
     collections::HashMap,
@@ -84,6 +85,20 @@ fn test_update_config_txn_file_lock_limit() {
             .storage
             .max_txn_file_locks_per_region,
         0
+    );
+
+    cfg_controller
+        .update(change(
+            "storage.scheduler-async-resolve-lock-batch-interval",
+            "0s",
+        ))
+        .unwrap();
+    assert_eq!(
+        cfg_controller
+            .get_current()
+            .storage
+            .scheduler_async_resolve_lock_batch_interval,
+        ReadableDuration::ZERO
     );
 }
 

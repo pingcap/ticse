@@ -1,4 +1,5 @@
-// Copyright 2024 TiKV Project Authors. Licensed under Apache-2.0.
+// Copyright 2024 PingCAP, Inc.
+
 use std::{
     collections::{HashMap, HashSet},
     fs,
@@ -374,6 +375,7 @@ impl Dispatcher {
                 snapshot.get_properties(),
                 self.ctx.encryption_key_manager.clone(),
                 &self.ctx.master_key,
+                self.task_ctx.keyspace_id,
             );
         }
         Ok(())
