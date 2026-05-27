@@ -1020,6 +1020,7 @@ impl TxnFileCommand {
                 deadline: resolve_lock.deadline,
                 txn_status: resolve_lock.txn_status,
                 scan_key: None,
+                is_background: resolve_lock.is_background,
             };
             return Ok(ProcessResult::NextCommand {
                 cmd: Command::ResolveLockReadPhase(next_cmd),
