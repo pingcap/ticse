@@ -1677,7 +1677,8 @@ fn test_old_value_cache_hit() {
 fn test_old_value_cache_hit_impl<F: KvFormat>() {
     let mut suite = TestSuite::new(1, F::TAG);
     let scheduler = suite.endpoints.values().next().unwrap().clone();
-    let region_id = suite.cluster.get_region(b"").id;
+    let (region, _) = must_get_stable_region_and_leader(&mut suite, b"");
+    let region_id = region.get_id();
     let mut req = suite.new_changedata_request(region_id);
     req.set_extra_op(ExtraOp::ReadOldValue);
     let (mut req_tx, event_feed_wrap, receive_event) =
