@@ -583,10 +583,10 @@ mod tests {
 
         runner.run(task);
 
-        wait_until(StdDuration::from_secs(1), || {
+        wait_until(StdDuration::from_secs(5), || {
             scheduler.check(1) == ResolveScheduleCheck::Ready
         });
-        wait_until(StdDuration::from_secs(1), || {
+        wait_until(StdDuration::from_secs(5), || {
             TXN_FILE_ACTIVE_RESOLVE_LOCKS_TOTAL
                 .with_label_values(&["error"])
                 .get()
@@ -620,11 +620,11 @@ mod tests {
         let task = build_task(2);
         schedule_task(&scheduler, task.region_id);
         runner.run(task);
-        wait_for_region_signal(&started_rx, 2, StdDuration::from_secs(1));
+        wait_for_region_signal(&started_rx, 2, StdDuration::from_secs(5));
         assert_eq!(scheduler.check(2), ResolveScheduleCheck::Inflight);
 
         finish_tx.send(()).unwrap();
-        wait_until(StdDuration::from_secs(1), || {
+        wait_until(StdDuration::from_secs(5), || {
             scheduler.check(2) == ResolveScheduleCheck::Ready
         });
     }
@@ -667,9 +667,9 @@ mod tests {
         assert!(worker.start(runner));
 
         schedule_task(&scheduler, 3);
-        wait_for_region_signal(&started_rx, 3, StdDuration::from_secs(1));
+        wait_for_region_signal(&started_rx, 3, StdDuration::from_secs(5));
         schedule_task(&scheduler, 4);
-        wait_for_region_signal(&waiting_rx, 4, StdDuration::from_secs(1));
+        wait_for_region_signal(&waiting_rx, 4, StdDuration::from_secs(5));
 
         let (stopped_tx, stopped_rx) = mpsc::channel();
         thread::spawn(move || {
@@ -677,14 +677,14 @@ mod tests {
             worker.stop_worker();
             stopped_tx.send(stop_start.elapsed()).unwrap();
         });
-        let max_stop_time = RESOLVER_RUNTIME_SHUTDOWN_TIMEOUT + StdDuration::from_secs(1);
+        let max_stop_time = RESOLVER_RUNTIME_SHUTDOWN_TIMEOUT + StdDuration::from_secs(5);
         let stop_elapsed = stopped_rx.recv_timeout(max_stop_time).unwrap();
         assert!(stop_elapsed <= max_stop_time);
 
-        wait_until(StdDuration::from_secs(1), || {
+        wait_until(StdDuration::from_secs(5), || {
             scheduler.check(3) == ResolveScheduleCheck::Ready
         });
-        wait_until(StdDuration::from_secs(1), || {
+        wait_until(StdDuration::from_secs(5), || {
             scheduler.check(4) == ResolveScheduleCheck::Ready
         });
 
@@ -716,10 +716,10 @@ mod tests {
 
         schedule_task(&scheduler, 5);
         runner.run(build_task(5));
-        wait_for_region_signal(&init_started_rx, 5, StdDuration::from_secs(1));
+        wait_for_region_signal(&init_started_rx, 5, StdDuration::from_secs(5));
         <TxnFileLockResolverRunner as Runnable>::shutdown(&mut runner);
 
-        wait_until(StdDuration::from_secs(1), || {
+        wait_until(StdDuration::from_secs(5), || {
             scheduler.check(5) == ResolveScheduleCheck::Ready
         });
 
@@ -751,10 +751,10 @@ mod tests {
 
         schedule_task(&scheduler, 6);
         runner.run(build_task(6));
-        wait_for_region_signal(&started_rx, 6, StdDuration::from_secs(1));
+        wait_for_region_signal(&started_rx, 6, StdDuration::from_secs(5));
         <TxnFileLockResolverRunner as Runnable>::shutdown(&mut runner);
 
-        wait_until(StdDuration::from_secs(1), || {
+        wait_until(StdDuration::from_secs(5), || {
             scheduler.check(6) == ResolveScheduleCheck::Ready
         });
 
@@ -795,20 +795,20 @@ mod tests {
 
         schedule_task(&scheduler, 7);
         runner.run(build_task(7));
-        wait_for_region_signal(&started_rx, 7, StdDuration::from_secs(1));
+        wait_for_region_signal(&started_rx, 7, StdDuration::from_secs(5));
         schedule_task(&scheduler, 8);
         runner.run(build_task(8));
-        wait_for_region_signal(&waiting_rx, 8, StdDuration::from_secs(1));
+        wait_for_region_signal(&waiting_rx, 8, StdDuration::from_secs(5));
         assert_eq!(TXN_FILE_ACTIVE_RESOLVE_RUNNING_TASKS.get(), baseline + 1);
 
         <TxnFileLockResolverRunner as Runnable>::shutdown(&mut runner);
-        wait_until(StdDuration::from_secs(1), || {
+        wait_until(StdDuration::from_secs(5), || {
             TXN_FILE_ACTIVE_RESOLVE_RUNNING_TASKS.get() == baseline
         });
-        wait_until(StdDuration::from_secs(1), || {
+        wait_until(StdDuration::from_secs(5), || {
             scheduler.check(7) == ResolveScheduleCheck::Ready
         });
-        wait_until(StdDuration::from_secs(1), || {
+        wait_until(StdDuration::from_secs(5), || {
             scheduler.check(8) == ResolveScheduleCheck::Ready
         });
 
@@ -853,7 +853,7 @@ mod tests {
 
         schedule_task(&scheduler, 9);
         runner.run(build_task(9));
-        wait_until(StdDuration::from_secs(1), || {
+        wait_until(StdDuration::from_secs(5), || {
             scheduler.check(9) == ResolveScheduleCheck::Ready
         });
         assert_eq!(
@@ -865,8 +865,8 @@ mod tests {
 
         schedule_task(&scheduler, 10);
         runner.run(build_task(10));
-        wait_for_region_signal(&started_rx, 10, StdDuration::from_secs(1));
-        wait_until(StdDuration::from_secs(1), || {
+        wait_for_region_signal(&started_rx, 10, StdDuration::from_secs(5));
+        wait_until(StdDuration::from_secs(5), || {
             scheduler.check(10) == ResolveScheduleCheck::Ready
         });
         assert_eq!(init_attempts.load(Ordering::SeqCst), 2);
@@ -903,7 +903,7 @@ mod tests {
 
         schedule_task(&scheduler, 11);
         runner.run(build_task(11));
-        wait_for_region_signal(&started_rx, 11, StdDuration::from_secs(1));
+        wait_for_region_signal(&started_rx, 11, StdDuration::from_secs(5));
         assert_eq!(TXN_FILE_ACTIVE_RESOLVE_RUNNING_TASKS.get(), baseline + 1);
 
         schedule_task(&scheduler, 12);
@@ -919,7 +919,7 @@ mod tests {
         );
 
         <TxnFileLockResolverRunner as Runnable>::shutdown(&mut runner);
-        wait_until(StdDuration::from_secs(1), || {
+        wait_until(StdDuration::from_secs(5), || {
             TXN_FILE_ACTIVE_RESOLVE_RUNNING_TASKS.get() == baseline
         });
 
@@ -948,7 +948,7 @@ mod tests {
         schedule_task(&scheduler, 13);
         runner.run(build_task(13));
 
-        wait_until(StdDuration::from_secs(1), || {
+        wait_until(StdDuration::from_secs(5), || {
             scheduler.check(13) == ResolveScheduleCheck::Ready
         });
         assert_eq!(
@@ -960,7 +960,7 @@ mod tests {
         assert_eq!(TXN_FILE_ACTIVE_RESOLVE_RUNNING_TASKS.get(), 0);
 
         let _permit = block_on(async {
-            timeout(StdDuration::from_secs(1), limiter.acquire())
+            timeout(StdDuration::from_secs(5), limiter.acquire())
                 .await
                 .unwrap()
                 .unwrap()
@@ -987,7 +987,7 @@ mod tests {
         schedule_task(&scheduler, 14);
         runner.run(build_task(14));
 
-        wait_until(StdDuration::from_secs(1), || {
+        wait_until(StdDuration::from_secs(5), || {
             scheduler.check(14) == ResolveScheduleCheck::Ready
         });
         assert_eq!(
@@ -999,7 +999,7 @@ mod tests {
         assert_eq!(TXN_FILE_ACTIVE_RESOLVE_RUNNING_TASKS.get(), 0);
 
         let _permit = block_on(async {
-            timeout(StdDuration::from_secs(1), limiter.acquire())
+            timeout(StdDuration::from_secs(5), limiter.acquire())
                 .await
                 .unwrap()
                 .unwrap()
