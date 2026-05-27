@@ -2157,9 +2157,10 @@ pub mod v1x {
             let dfs = br.overridden_storage(req.exotic.exotic_backup_endpoint.as_deref());
             let progress_cx = br_cx.clone();
 
+            let export_runtime = br_cx.runtime.handle().clone();
             let result = spawn_blocking(move || {
-                let handle = dfs.get_runtime().handle().clone();
-                handle.block_on(async move {
+                // Keep the CPU-heavy packed-to-Iceberg pipeline off the DFS runtime.
+                export_runtime.block_on(async move {
                     report_task_running(&progress_cx, task_id, "LoadPackedBackup");
                     let mig_env =
                         MigratePackEnv::load_exotic(Arc::clone(&*dfs), &req.exotic.exotic_backup)

@@ -1,6 +1,6 @@
 // Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::sync::Arc;
+use std::{collections::VecDeque, sync::Arc};
 
 use async_trait::async_trait;
 use kvengine::{ShardMeta, dfs::FileType};
@@ -91,12 +91,11 @@ impl ShardScanStream {
     }
 
     fn emit_perf_event(&self, kind: PipelinePerfEventKind) -> bool {
-        send_scan_event(
-            &self.sender,
-            Ok(DataFilePipelineWorkEvent::Perf(PipelinePerfEvent::new(
+        self.sender
+            .send(Ok(DataFilePipelineWorkEvent::Perf(PipelinePerfEvent::new(
                 kind,
-            ))),
-        )
+            ))))
+            .is_ok()
     }
 
     fn ensure_current_batch_started(&mut self) -> bool {
@@ -177,15 +176,13 @@ impl ShardScanStream {
         }) {
             return Ok(false);
         }
-        let sent = send_scan_event(
-            &self.sender,
-            Ok(DataFilePipelineWorkEvent::ScannedBatch(ScannedShardBatch {
-                shard_id: self.shard_id,
-                shard_data_sequence: self.shard_data_sequence,
-                batch_idx,
-                scanned,
-            })),
-        );
+        let event = Ok(DataFilePipelineWorkEvent::ScannedBatch(ScannedShardBatch {
+            shard_id: self.shard_id,
+            shard_data_sequence: self.shard_data_sequence,
+            batch_idx,
+            scanned,
+        }));
+        let sent = self.sender.send(event).is_ok();
         Ok(sent)
     }
 
@@ -222,20 +219,13 @@ impl DecodedColumnBatchVisitor for ShardScanBatchVisitor<'_> {
     }
 }
 
-fn send_scan_event(
-    sender: &mpsc::UnboundedSender<Result<DataFilePipelineWorkEvent>>,
-    event: Result<DataFilePipelineWorkEvent>,
-) -> bool {
-    sender.send(event).is_ok()
-}
-
 pub(super) struct DataFileScanStage {
     io: Arc<PackedExportIo>,
     config: DataFilePipelineConfig,
     schema: Arc<Schemas>,
     memory_budget: DataFileMemoryBudget,
 
-    pub(super) tasks: std::collections::VecDeque<ShardScanTask>,
+    pub(super) tasks: VecDeque<ShardScanTask>,
     sender: mpsc::UnboundedSender<Result<DataFilePipelineWorkEvent>>,
     pub(super) receiver: Option<mpsc::UnboundedReceiver<Result<DataFilePipelineWorkEvent>>>,
     pub(super) join_set: tokio::task::JoinSet<Result<u64>>,
@@ -255,7 +245,7 @@ impl DataFileScanStage {
             config,
             schema,
             memory_budget,
-            tasks: std::collections::VecDeque::new(),
+            tasks: VecDeque::new(),
             sender,
             receiver: Some(receiver),
             join_set: tokio::task::JoinSet::new(),
@@ -304,18 +294,14 @@ impl DataFileScanStage {
             && !self.memory_budget.can_spawn_read_task()
             && !self.memory_blocked_reported
         {
-            let _ = send_scan_event(
-                &self.sender,
-                Ok(DataFilePipelineWorkEvent::Perf(PipelinePerfEvent::new(
-                    PipelinePerfEventKind::ReadTaskSpawnBlocked {
-                        total_memory_bytes: self.memory_budget.in_use_bytes(),
-                        threshold_memory_bytes: self
-                            .memory_budget
-                            .read_task_spawn_threshold_bytes(),
-                        tasks_remaining: self.tasks.len(),
-                    },
-                ))),
-            );
+            let event = Ok(DataFilePipelineWorkEvent::Perf(PipelinePerfEvent::new(
+                PipelinePerfEventKind::ReadTaskSpawnBlocked {
+                    total_memory_bytes: self.memory_budget.in_use_bytes(),
+                    threshold_memory_bytes: self.memory_budget.read_task_spawn_threshold_bytes(),
+                    tasks_remaining: self.tasks.len(),
+                },
+            )));
+            let _ = self.sender.send(event);
             self.memory_blocked_reported = true;
         }
         Ok(())
@@ -334,16 +320,14 @@ impl DataFileScanStage {
         let max_arrow_batch_size_bytes = self.config.max_arrow_batch_size_bytes;
         let snapshot_memory_bytes = estimated_shard_memory_bytes(&task.meta);
         let snap_memory = memory_budget.reserve(snapshot_memory_bytes);
-        let _ = send_scan_event(
-            &self.sender,
-            Ok(DataFilePipelineWorkEvent::Perf(PipelinePerfEvent::new(
-                PipelinePerfEventKind::ScanTaskStarted {
-                    shard_id: task.meta.id,
-                    snapshot_memory_bytes,
-                    total_memory_bytes: memory_budget.in_use_bytes(),
-                },
-            ))),
-        );
+        let event = Ok(DataFilePipelineWorkEvent::Perf(PipelinePerfEvent::new(
+            PipelinePerfEventKind::ScanTaskStarted {
+                shard_id: task.meta.id,
+                snapshot_memory_bytes,
+                total_memory_bytes: memory_budget.in_use_bytes(),
+            },
+        )));
+        let _ = self.sender.send(event);
 
         self.join_set.spawn(async move {
             let shard_idx = task.shard_idx;

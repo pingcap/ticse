@@ -984,7 +984,7 @@ impl DataFilePipeline {
             if self.scan.is_idle() {
                 self.scan.close_receiver();
             }
-            if self.write.is_idle() {
+            if self.scan.is_idle() && self.write.is_idle() {
                 self.write.close_receiver();
             }
 

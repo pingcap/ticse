@@ -489,6 +489,11 @@ impl PackedExportContext {
         self.config.read_ts
     }
 
+    #[cfg(any(test, feature = "testexport"))]
+    pub(crate) fn memory_budget_bytes_for_test(&self) -> usize {
+        self.config.memory_budget_bytes
+    }
+
     pub(crate) fn io(&self) -> Arc<PackedExportIo> {
         self.io.clone()
     }
