@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
-use tikv_util::warn;
+use tikv_util::{sys::SysQuota, warn};
 
 /// CPU throttle configuration
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -17,6 +17,11 @@ pub struct CpuThrottleConfig {
     /// Example: "1:1000,2:2000,3:500" means keyspace 1 gets 1 core, keyspace 2
     /// gets 2 cores, etc.
     pub keyspace_cpu_quotas: String,
+
+    /// Uniform per-tenant CPU cap ratio for Essential.
+    /// 0.0 disables tenant cap mode.
+    /// > 0.0 auto-creates per-keyspace buckets with this cap against node CPU.
+    pub tenant_max_cpu_ratio: f64,
 
     /// Estimated CPU time per request in microseconds
     /// Used as the initial token allocation for each request
@@ -220,6 +225,17 @@ impl CpuThrottleConfig {
         Self::parse_keyspace_quotas(&self.keyspace_cpu_quotas, self.refill_interval_ms)
     }
 
+    pub fn compute_tenant_cap_quota_us(&self) -> Option<u64> {
+        if self.tenant_max_cpu_ratio <= 0.0 {
+            return None;
+        }
+        let cpu_cores = SysQuota::cpu_cores_quota().max(1.0);
+        Some(
+            (cpu_cores * self.tenant_max_cpu_ratio * self.refill_interval_ms as f64 * 1000.0)
+                as u64,
+        )
+    }
+
     /// Parse keyspace estimated CPU time per request from string format
     ///
     /// # Arguments
@@ -346,6 +362,57 @@ impl CpuThrottleConfig {
 
         if self.refill_interval_ms == 0 {
             return Err("refill_interval_ms must be greater than 0".to_string());
+        }
+
+        if !(0.0..=1.0).contains(&self.tenant_max_cpu_ratio) {
+            return Err(format!(
+                "tenant_max_cpu_ratio must be in range [0.0, 1.0], got {}",
+                self.tenant_max_cpu_ratio
+            ));
+        }
+
+        if self.tenant_max_cpu_ratio > 0.0 {
+            if !self.enforce_global_limit {
+                return Err(
+                    "enforce_global_limit must be true when tenant_max_cpu_ratio is enabled"
+                        .to_string(),
+                );
+            }
+            if !self.keyspace_cpu_quotas.is_empty() {
+                return Err(
+                    "keyspace_cpu_quotas must be empty when tenant_max_cpu_ratio is enabled"
+                        .to_string(),
+                );
+            }
+            if self.enable_pd_service_limit {
+                return Err(
+                    "enable_pd_service_limit must be false when tenant_max_cpu_ratio is enabled"
+                        .to_string(),
+                );
+            }
+            if self.enable_fair_allocation {
+                return Err(
+                    "enable_fair_allocation must be false when tenant_max_cpu_ratio is enabled"
+                        .to_string(),
+                );
+            }
+            if self.enable_dynamic_adjustment {
+                return Err(
+                    "enable_dynamic_adjustment must be false when tenant_max_cpu_ratio is enabled"
+                        .to_string(),
+                );
+            }
+            if self.enable_burst {
+                return Err(
+                    "enable_burst must be false when tenant_max_cpu_ratio is enabled".to_string(),
+                );
+            }
+            if self.low_priority_dag_global_enabled {
+                return Err(
+                    "low_priority_dag_global_enabled must be false when tenant_max_cpu_ratio is enabled"
+                        .to_string(),
+                );
+            }
         }
 
         // Validate runtime token management parameters
@@ -486,6 +553,7 @@ mod tests {
 
         assert!(!config.enabled);
         assert_eq!(config.estimated_cpu_per_request_us, 1000);
+        assert_eq!(config.tenant_max_cpu_ratio, 0.0);
         assert!(config.keyspace_estimated_cpu_per_request_us.is_empty());
         assert!(config.enable_adaptive_estimated_cpu_per_request_us);
         assert_eq!(config.stats_interval_ms, 1000);
@@ -538,6 +606,48 @@ mod tests {
         config.enable_runtime_token_management = false;
         config.per_allocation_us = 100; // Would fail if enabled
         config.validate().unwrap();
+    }
+
+    #[test]
+    fn test_tenant_max_cpu_ratio_validation() {
+        let mut config = CpuThrottleConfig::default();
+        config.tenant_max_cpu_ratio = 1.1;
+        assert!(config.validate().is_err());
+
+        config = CpuThrottleConfig::default();
+        config.tenant_max_cpu_ratio = 0.4;
+        config.enforce_global_limit = true;
+        config.enable_pd_service_limit = false;
+        config.validate().unwrap();
+
+        config.keyspace_cpu_quotas = "1:1000".to_string();
+        assert!(config.validate().is_err());
+
+        config = CpuThrottleConfig::default();
+        config.tenant_max_cpu_ratio = 0.4;
+        config.enforce_global_limit = false;
+        config.enable_pd_service_limit = false;
+        assert!(config.validate().is_err());
+
+        config.enforce_global_limit = true;
+        config.enable_pd_service_limit = true;
+        assert!(config.validate().is_err());
+
+        config.enable_pd_service_limit = false;
+        config.enable_burst = true;
+        assert!(config.validate().is_err());
+
+        config.enable_burst = false;
+        config.enable_fair_allocation = true;
+        assert!(config.validate().is_err());
+
+        config.enable_fair_allocation = false;
+        config.enable_dynamic_adjustment = true;
+        assert!(config.validate().is_err());
+
+        config.enable_dynamic_adjustment = false;
+        config.low_priority_dag_global_enabled = true;
+        assert!(config.validate().is_err());
     }
 
     #[test]
