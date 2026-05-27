@@ -29,11 +29,16 @@ pub use config::Config as DFSConfig;
 use file_system;
 use metrics::*;
 use moka::future::ConcurrentCacheExt;
+use rand::Rng;
 pub use remote_cached::*;
 pub use s3::*;
 pub use s3_overlay::OverlaidFs;
 use thiserror::Error;
-use tikv_util::{sys::thread::ThreadBuildWrapper, time::Instant};
+use tikv_util::{
+    memory::{MemoryQuota, OwnedAllocated},
+    sys::thread::ThreadBuildWrapper,
+    time::Instant,
+};
 use tokio::runtime::Runtime;
 
 use crate::{
@@ -58,6 +63,19 @@ pub trait Dfs: Any + Sync + Send {
     /// read_file reads the whole file to memory.
     /// It can be used by remote compaction server that doesn't have local disk.
     async fn read_file(&self, file_id: u64, opts: Options) -> Result<Bytes>;
+
+    /// Like `read_file`, but with a caller-known full file size so impls
+    /// that reserve memory (e.g. `CacheFs`) can skip an internal HEAD
+    /// round-trip before the GET. The default just delegates to `read_file`,
+    /// so impls that don't benefit from the size can leave it.
+    async fn read_file_with_size_hint(
+        &self,
+        file_id: u64,
+        _file_size: u64,
+        opts: Options,
+    ) -> Result<Bytes> {
+        self.read_file(file_id, opts).await
+    }
 
     /// Create creates a new File.
     /// The shard_id and shard_ver can be used determine where to write the
@@ -237,22 +255,112 @@ impl TryFrom<&str> for FileType {
     }
 }
 
+/// Wraps `Bytes` with a `MemoryQuota` reservation. The quota guard is held
+/// throughout the cached entry's lifetime and all Bytes clones, ensuring
+/// quota reflects actual memory usage (cached entries + in-flight clones).
+struct FileWithQuota {
+    bytes: Bytes,
+    _quota: OwnedAllocated,
+}
+
+impl AsRef<[u8]> for FileWithQuota {
+    fn as_ref(&self) -> &[u8] {
+        self.bytes.as_ref()
+    }
+}
+
+// Decorrelated exponential backoff tuning for CacheFs quota waits.
+const QUOTA_WAIT_BASE: Duration = Duration::from_millis(10);
+const QUOTA_WAIT_CAP: Duration = Duration::from_millis(200);
+const DEFAULT_QUOTA_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
+
 #[derive(Clone)]
 pub struct CacheFs {
     cache: moka::future::Cache<u64, Bytes>,
     s3_fs: Arc<S3Fs>,
+    /// When set, every cache insert reserves bytes via this memory quota.
+    /// Allocation failures trigger a short decorrelated-backoff wait; on
+    /// timeout the read returns `Error::MemoryQuotaWaitTimeout` which the
+    /// cop-worker handler maps to HTTP 503 so TiKV retries elsewhere.
+    ///
+    /// Coverage: only reads whose caller provides a size hint go through the
+    /// quota. Reads without a size hint (Schema / VectorIndex /
+    /// EncryptionDict) fall back to the legacy path and are NOT counted
+    /// against the quota. The `kv_engine_cachefs_quota_nohint_fallback_total`
+    /// counter tracks this fallback so operators can verify it stays
+    /// low-volume in production.
+    quota: Option<Arc<MemoryQuota>>,
+    /// How long a single download waits for the memory quota to free before
+    /// giving up. See `cop_cache_memory_quota_wait_timeout` in
+    /// `cloud_worker::Config`.
+    quota_wait_timeout: Duration,
 }
 
 impl CacheFs {
     pub fn new(cache_size: u64, s3_fs: Arc<S3Fs>) -> Self {
+        Self::new_with_quota(cache_size, s3_fs, None, DEFAULT_QUOTA_WAIT_TIMEOUT)
+    }
+
+    pub fn new_with_quota(
+        cache_size: u64,
+        s3_fs: Arc<S3Fs>,
+        quota: Option<Arc<MemoryQuota>>,
+        quota_wait_timeout: Duration,
+    ) -> Self {
         let builder = moka::future::CacheBuilder::new(cache_size);
         // Do not set TTL to make the memory usage stable over time.
         let builder = builder.weigher(|_, v: &Bytes| v.len() as u32);
         let cache = builder.build();
-        Self { cache, s3_fs }
+        Self {
+            cache,
+            s3_fs,
+            quota,
+            quota_wait_timeout,
+        }
     }
 
-    async fn read_file_inner(&self, file_id: u64, opts: Options) -> Result<Bytes> {
+    async fn read_file_inner(
+        &self,
+        file_id: u64,
+        opts: Options,
+        size_hint: Option<u64>,
+    ) -> Result<Bytes> {
+        let full_range_opts = Options {
+            file_type: opts.file_type,
+            shard_id: opts.shard_id,
+            shard_ver: opts.shard_ver,
+            start_off: 0,
+            end_off: None,
+        };
+
+        // Quota path requires a size_hint (we must reserve before downloading).
+        // When the caller can't provide one (Schema / VectorIndex /
+        // EncryptionDict), fall back to the legacy path. These file types are
+        // low-volume and off the hot path, so skipping quota accounting for
+        // them has negligible impact on the total memory budget. The
+        // `kv_engine_cachefs_quota_nohint_fallback_total` counter tracks this
+        // bypass so operators can verify the low-volume assumption.
+        let file = match (&self.quota, size_hint) {
+            (Some(quota), Some(size)) => {
+                self.read_file_with_quota(file_id, full_range_opts, quota.clone(), size)
+                    .await?
+            }
+            (Some(_), None) => {
+                KVENGINE_CACHEFS_QUOTA_NOHINT_FALLBACK.inc();
+                self.read_file_legacy(file_id, full_range_opts).await?
+            }
+            (None, _) => self.read_file_legacy(file_id, full_range_opts).await?,
+        };
+
+        if let Some(end_off) = opts.end_off {
+            Ok(file.slice(opts.start_off as usize..end_off as usize))
+        } else {
+            Ok(file.slice(opts.start_off as usize..))
+        }
+    }
+
+    /// Legacy path: `moka::try_get_with` provides concurrent-init dedup.
+    async fn read_file_legacy(&self, file_id: u64, full_range_opts: Options) -> Result<Bytes> {
         let s3_fs = self.s3_fs.clone();
         let cache_miss = Arc::new(AtomicBool::new(false));
         let cache_miss_clone = cache_miss.clone();
@@ -260,13 +368,6 @@ impl CacheFs {
             .cache
             .try_get_with(file_id, async move {
                 cache_miss_clone.store(true, atomic::Ordering::Relaxed);
-                let full_range_opts = Options {
-                    file_type: opts.file_type,
-                    shard_id: opts.shard_id,
-                    shard_ver: opts.shard_ver,
-                    start_off: 0,
-                    end_off: None,
-                };
                 s3_fs.read_file(file_id, full_range_opts).await
             })
             .await
@@ -286,11 +387,110 @@ impl CacheFs {
                 .with_label_values(&["hit"])
                 .inc();
         }
-        if let Some(end_off) = opts.end_off {
-            Ok(file.slice(opts.start_off as usize..end_off as usize))
+        Ok(file)
+    }
+
+    /// Quota-aware path with reserve-before-download ordering.
+    ///
+    /// Uses moka's `try_get_with` for concurrent-init dedup (only one task
+    /// runs the init per file_id; others await its result). Inside the init
+    /// callback we reserve from the quota BEFORE downloading, then GET the
+    /// bytes. The caller must supply the file size — when unavailable,
+    /// `read_file_inner` routes to the legacy path instead of calling HEAD
+    /// here.
+    ///
+    /// This ordering makes `quota_cap` a tight upper bound on CacheFs memory:
+    /// - Zero bytes are held while waiting for quota (waiters only hold the
+    ///   reserved size as a u64, not the bytes themselves).
+    /// - Hot-file thundering herd no longer amplifies in-transit memory: N
+    ///   concurrent tasks requesting the same file share one download.
+    async fn read_file_with_quota(
+        &self,
+        file_id: u64,
+        full_range_opts: Options,
+        quota: Arc<MemoryQuota>,
+        file_size: u64,
+    ) -> Result<Bytes> {
+        let s3_fs = self.s3_fs.clone();
+        let cache_miss = Arc::new(AtomicBool::new(false));
+        let cache_miss_clone = cache_miss.clone();
+        let opts_for_read = full_range_opts;
+        let wait_timeout = self.quota_wait_timeout;
+        let file = self
+            .cache
+            .try_get_with(file_id, async move {
+                cache_miss_clone.store(true, atomic::Ordering::Relaxed);
+                let guard = reserve_quota_async(&quota, file_size as usize, wait_timeout).await?;
+                let bytes = s3_fs.read_file(file_id, opts_for_read).await?;
+                Ok::<_, Error>(Bytes::from_owner(FileWithQuota {
+                    bytes,
+                    _quota: guard,
+                }))
+            })
+            .await
+            .map_err(|e| e.as_ref().clone())?;
+        if cache_miss.load(atomic::Ordering::Acquire) {
+            // In case the CacheFS exceeds its capacity, we explicitly sync it when new
+            // entry is added.
+            self.cache.sync();
+            // Report after sync so pending evictions are applied and weighted_size is
+            // accurate.
+            KVENGINE_CACHEFS_USAGE_GAUGE.set(self.cache.weighted_size() as i64);
+            KVENGINE_CACHEFS_REQ_COUNTER_VEC
+                .with_label_values(&["miss"])
+                .inc();
         } else {
-            Ok(file.slice(opts.start_off as usize..))
+            KVENGINE_CACHEFS_REQ_COUNTER_VEC
+                .with_label_values(&["hit"])
+                .inc();
         }
+        Ok(file)
+    }
+}
+
+fn try_reserve(quota: &Arc<MemoryQuota>, size: usize) -> Option<OwnedAllocated> {
+    let mut guard = OwnedAllocated::new(quota.clone());
+    guard.alloc(size).ok().map(|_| guard)
+}
+
+fn next_backoff(prev: Duration, remaining: Duration) -> Duration {
+    let base_ms = if prev.is_zero() {
+        QUOTA_WAIT_BASE.as_millis() as u64
+    } else {
+        (prev.as_millis() as u64 * 2).min(QUOTA_WAIT_CAP.as_millis() as u64)
+    };
+    let jitter = rand::thread_rng().gen_range(0.8f64..=1.2f64);
+    let sleep_ms = ((base_ms as f64) * jitter) as u64;
+    Duration::from_millis(sleep_ms).min(remaining)
+}
+
+async fn reserve_quota_async(
+    quota: &Arc<MemoryQuota>,
+    size: usize,
+    wait_timeout: Duration,
+) -> Result<OwnedAllocated> {
+    let start = std::time::Instant::now();
+    let mut prev = Duration::ZERO;
+    loop {
+        if let Some(g) = try_reserve(quota, size) {
+            if !prev.is_zero() {
+                KVENGINE_CACHEFS_QUOTA_WAIT_SECONDS.observe(start.elapsed().as_secs_f64());
+            }
+            return Ok(g);
+        }
+        let elapsed = start.elapsed();
+        let remaining = wait_timeout.saturating_sub(elapsed);
+        if remaining.is_zero() {
+            KVENGINE_CACHEFS_QUOTA_WAIT_TIMEOUT.inc();
+            KVENGINE_CACHEFS_QUOTA_WAIT_SECONDS.observe(elapsed.as_secs_f64());
+            return Err(Error::MemoryQuotaWaitTimeout {
+                requested_size: size as u64,
+                waited_ms: elapsed.as_millis() as u64,
+            });
+        }
+        let sleep = next_backoff(prev, remaining);
+        tokio::time::sleep(sleep).await;
+        prev = sleep;
     }
 }
 
@@ -306,7 +506,18 @@ impl Dfs for CacheFs {
     /// Note: `CacheFs` will cache the whole object, even if `read_file` just
     /// read part of it.
     async fn read_file(&self, file_id: u64, opts: Options) -> Result<Bytes> {
-        self.read_file_inner(file_id, opts).await
+        self.read_file_inner(file_id, opts, None).await
+    }
+
+    /// Skips the internal HEAD by using the caller-supplied `file_size` for
+    /// quota reservation. See `read_file_with_quota` for the ordering.
+    async fn read_file_with_size_hint(
+        &self,
+        file_id: u64,
+        file_size: u64,
+        opts: Options,
+    ) -> Result<Bytes> {
+        self.read_file_inner(file_id, opts, Some(file_size)).await
     }
 
     async fn size(&self, file_id: u64, opts: Options) -> Result<u64> {
@@ -580,6 +791,11 @@ pub enum Error {
     NoSuchKey(String),
     #[error("hyper error {0}")]
     Hyper(String),
+    #[error(
+        "cachefs strict memory quota wait timeout: requested {requested_size} \
+         bytes after waiting {waited_ms}ms"
+    )]
+    MemoryQuotaWaitTimeout { requested_size: u64, waited_ms: u64 },
 }
 
 impl From<io::Error> for Error {
