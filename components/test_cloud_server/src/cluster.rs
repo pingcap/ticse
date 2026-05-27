@@ -589,8 +589,11 @@ impl ServerCluster {
     }
 
     pub fn wait_pd_region_min_count(&self, min_count: usize) {
+        self.wait_pd_region_min_count_opt(min_count, Duration::from_secs(5));
+    }
+
+    pub fn wait_pd_region_min_count_opt(&self, min_count: usize, timeout: Duration) {
         let start_time = Instant::now_coarse();
-        let timeout = Duration::from_secs(5);
         let mut region_count = 0;
         while start_time.saturating_elapsed() < timeout {
             region_count = self.pd_client.get_regions_number();

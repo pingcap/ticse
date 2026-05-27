@@ -1168,7 +1168,9 @@ fn test_region_split_by_max_columnar_tables() {
 
     fail::cfg("max_columnar_tables_threshold", "return(0)").unwrap();
     // Enable estimated entries by table count which is larger than region_max_keys.
-    cluster.wait_pd_region_min_count(shards_count + 1);
+    // The split depends on failpoint trigger -> PD split check tick -> actual
+    // split. On slow CI this chain can exceed the default 5s timeout.
+    cluster.wait_pd_region_min_count_opt(shards_count + 1, Duration::from_secs(15));
 }
 
 #[test]

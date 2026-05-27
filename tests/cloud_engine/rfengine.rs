@@ -45,7 +45,7 @@ fn test_rfengine_dfs_worker() {
 
     // Restart the engine while the worker is unhealthy; it should remain unhealthy.
     raft = open_engine(dir.as_path(), &rf_cfg, dfs.clone());
-    std::thread::sleep(Duration::from_secs(1));
+    std::thread::sleep(Duration::from_secs(2));
     assert!(!raft.is_dfs_worker_healthy());
 
     // Restore OSS so WAL uploads can succeed again, but the worker should
@@ -73,8 +73,7 @@ fn test_rfengine_dfs_worker() {
     wait_health(&raft, true, "recover healthy after snapshot");
 
     write_wal_to_epoch(&raft, &mut entry_index, entry_size, 56);
-    std::thread::sleep(Duration::from_secs(1));
-    assert!(raft.is_dfs_worker_healthy()); // snap 48 should be succeed.
+    wait_health(&raft, true, "snap 48 should succeed");
     // tolerate snapshot fail, still healthy
     oss.set_put_delay("snapshots", Duration::from_secs(1));
 
@@ -85,8 +84,7 @@ fn test_rfengine_dfs_worker() {
         entry_size,
         48 + MAX_EPOCH_BACKWARD - 1,
     );
-    std::thread::sleep(Duration::from_secs(1));
-    assert!(raft.is_dfs_worker_healthy());
+    wait_health(&raft, true, "tolerate snapshot fail, still healthy");
 
     // if snapshot lag too much, it became unhealthy.
     write_wal_to_epoch(

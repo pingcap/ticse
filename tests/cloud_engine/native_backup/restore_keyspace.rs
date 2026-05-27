@@ -1207,7 +1207,20 @@ fn test_restore_keyspace_with_resolve_locks(#[case] async_commit: bool) {
             Duration::from_secs(10),
         )
         .unwrap();
-        std::thread::sleep(Duration::from_secs(10));
+        // Wait for lock resolution to complete after compaction.
+        must_wait(
+            || {
+                client
+                    .verify_data_with_given_ref_store(
+                        &origin_ref_store,
+                        None,
+                        &RequestOptions::default(),
+                    )
+                    .is_ok()
+            },
+            15,
+            || "lock resolution did not complete after compaction".to_string(),
+        );
 
         // Verify restored data.
         let verified_cnt = client
@@ -2375,8 +2388,17 @@ fn write_simple_data(cluster: &ServerCluster, keyspace: u32) {
         .kv_commit(chunks, start_ts, client.get_ts(), false)
         .unwrap();
     request_major_compaction(&runtime(), &cluster.get_pd_client(), keyspace);
-    // Wait the compaction finish to generate blob files...
-    std::thread::sleep(Duration::from_secs(10));
+    // Wait for compaction to finish generating blob files.
+    wait_for_keyspace_stats(
+        &runtime(),
+        cluster,
+        cluster.get_pd_client().as_ref(),
+        keyspace,
+        |stats| stats.cfs[WRITE_CF].levels.iter().any(|l| l.num_tables > 0),
+        false,
+        Duration::from_secs(15),
+    )
+    .unwrap();
 
     // Put something to memtable.
     client.put_kv(8120..8192, &i_to_key, i_to_val(BASIC_DATA_LEN));

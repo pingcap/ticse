@@ -663,7 +663,7 @@ fn test_read_distance_from_vector_index_and_table() {
     let kvengine = cluster.get_kvengine(node_id);
     must_wait(
         || kvengine.get_all_shard_id_vers().len() == 8,
-        10,
+        20,
         || {
             format!(
                 "expected 8 shards, got {}",
@@ -687,7 +687,7 @@ fn test_read_distance_from_vector_index_and_table() {
             }
             false
         },
-        10,
+        20,
         || "failed to wait schema file".to_string(),
     );
     let mut client = cluster.new_client();

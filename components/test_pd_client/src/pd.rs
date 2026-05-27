@@ -63,7 +63,7 @@ fn pd_test_wait_retry_count() -> usize {
     if std::env::var_os("LLVM_PROFILE_FILE").is_some() {
         // Slower when running with coverage, increase the retry count to avoid CI
         // failure.
-        2_000
+        5_000
     } else {
         500
     }
