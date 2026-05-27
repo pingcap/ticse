@@ -40,7 +40,7 @@ fn test_extra_snapshot_override() {
     pd_client.transfer_leader(r2_initial.get_id(), r2_target_leader.clone(), vec![]);
     pd_client.region_leader_must_be(r2_initial.get_id(), r2_target_leader);
     // Refresh region info after leader transfer — epoch may have changed.
-    let r2 = pd_client.get_region_info(&keys[2]).unwrap();
+    let mut r2 = pd_client.get_region_info(&keys[2]).unwrap();
     let r2_leader = r2.leader.as_ref().unwrap();
     let leader_node_id = *node_ids
         .iter()
