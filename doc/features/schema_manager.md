@@ -12,13 +12,13 @@ To decouple the schema logic from the store server, we employ a dedicated worker
 
 The schema manager periodically updates the schema of keyspaces, typically every minute, which can be configured. The update process involves the following steps:
 
-- Fetching TiKV Stores Status Addresses:
+- Fetching Storage Node Status Addresses:
 
-The manager retrieves all TiKV store status addresses from the Placement Driver (PD).
+The manager retrieves all store status addresses from the Placement Driver (PD).
 
 - Fetching Shard Statistics:
 
-The manager then fetches shard statistics from the TiKV status server using the `/kvengine/active_lite` endpoint.
+The manager then fetches shard statistics from the store status server using the `/kvengine/active_lite` endpoint.
 To minimize unnecessary shard statistics data, the manager uses `ShardStatsLite` for serialization and deserialization, focusing only on the leader's active shard statistics.
 If some shards do not have a leader during the data fetch, it has no adverse effects; the process will retry in the next update cycle.
 

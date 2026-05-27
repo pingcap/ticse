@@ -2,7 +2,11 @@
 
 use std::collections::HashMap;
 
-use tikv_util::{error, sys::thread::Pid, thread_name_prefix::UNIFIED_READ_POOL_THREAD};
+use tikv_util::{
+    error,
+    sys::{cpu_time::ProcessStat, thread::Pid},
+    thread_name_prefix::UNIFIED_READ_POOL_THREAD,
+};
 
 use crate::{CpuType, Metric, Resource, ResourceEvent, Scope, Severity};
 
@@ -63,8 +67,23 @@ impl DiskCollector {
     }
 }
 
+pub struct ProcessCpuCollector;
+
+impl ProcessCpuCollector {
+    pub fn new() -> Self {
+        Self
+    }
+
+    pub(crate) fn collect_cpu_time(&self) -> Option<f64> {
+        ProcessStat::cur_proc_stat()
+            .ok()
+            .map(|stat| stat.total_cpu_time().as_secs_f64())
+    }
+}
+
 pub struct ResourceCollector {
     cpu: HashMap<CpuType, ThreadCollector>,
+    process: ProcessCpuCollector,
     disk: DiskCollector,
     test: bool,
 }
@@ -89,9 +108,11 @@ impl ResourceCollector {
             let raft_worker = ThreadCollector::new(thread_prefix);
             cpu.insert(cpu_type, raft_worker);
         }
+        let process = ProcessCpuCollector::new();
         let disk = DiskCollector::new(dir);
         Self {
             cpu,
+            process,
             disk,
             test: false,
         }
@@ -105,7 +126,17 @@ impl ResourceCollector {
         if self.test {
             return None;
         }
-        let mut cpu_events = Vec::with_capacity(self.cpu.len());
+        let mut cpu_events = Vec::with_capacity(self.cpu.len() + 1);
+        if let Some(cpu_time) = self.process.collect_cpu_time() {
+            cpu_events.push(ResourceEvent::CollectMetric(Metric {
+                resource: Resource::Cpu {
+                    cpu_type: CpuType::Total,
+                    cpu_time,
+                },
+                scope: Scope::Global,
+                severity: Severity::Normal,
+            }));
+        }
         for (&cpu_type, thread_collector) in &self.cpu {
             let cpu_time = thread_collector.collect_cpu_time();
             cpu_events.push(ResourceEvent::CollectMetric(Metric {

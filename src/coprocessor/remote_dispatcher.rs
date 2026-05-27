@@ -1,6 +1,16 @@
 // Copyright 2023 PingCAP, Inc.
 
-use std::{collections::VecDeque, fmt::Write, ops::Deref, sync::Arc, time::Duration};
+use std::{
+    collections::VecDeque,
+    fmt::Write,
+    mem,
+    ops::Deref,
+    sync::{
+        Arc,
+        atomic::{AtomicU8, Ordering},
+    },
+    time::Duration,
+};
 
 use async_trait::async_trait;
 use bytes::{Buf, BufMut, Bytes};
@@ -13,6 +23,7 @@ use kvproto::{
     kvrpcpb::ExecDetailsV2,
 };
 use protobuf::Message;
+use resource_control::TotalCpuMonitor;
 use security::SecurityManager;
 use tidb_query_common::execute_stats::ExecSummary;
 use tikv_alloc::MemoryTraceGuard;
@@ -21,6 +32,7 @@ use tikv_util::{
     backoff::ExponentialBackoff,
     deadline::Deadline,
     http::{CONTENT_TYPE_PROTOBUF, HeaderExt},
+    memory::HeapSize,
     retry::sleep_async,
 };
 use tipb::{DagRequest, ExecType, Executor, ExprType::ColumnRef};
@@ -42,6 +54,10 @@ const RETRY_MAX_ATTEMPTS: usize = 10;
 const REMOTE_MIN_PAGING_SIZE: u64 = 4096;
 const RETRY_BASE_DELAY: Duration = Duration::from_secs(1);
 const RETRY_MAX_DELAY: Duration = Duration::from_secs(30);
+
+const REMOTE_LOAD_STATE_UNDECIDED: u8 = 0;
+const REMOTE_LOAD_STATE_LOCAL_PREFERRED: u8 = 1;
+const REMOTE_LOAD_STATE_REMOTE_ALLOWED: u8 = 2;
 
 #[derive(Default, Debug)]
 pub struct RemoteRequest {
@@ -174,10 +190,46 @@ pub struct RemoteContextCore {
     pub cop_min_blocks_size: usize,
     pub cop_num_ranges: usize,
     pub cop_min_process_duration: Duration,
+    pub load_aware_config: RemoteLoadAwareConfig,
     pub runtime: tokio::runtime::Handle,
     pub client: security::HttpClient,
     lazy_remote_patterns: dashmap::DashMap<String, RemotePatternStats>,
+    total_cpu_monitor: Option<Arc<TotalCpuMonitor>>,
+    load_state: AtomicU8,
+    #[cfg(test)]
+    total_cpu_ratio_override: std::sync::RwLock<Option<Option<f64>>>,
     status_addr: String,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct RemoteLoadAwareConfig {
+    pub enabled: bool,
+    pub idle_threshold: f64,
+    pub busy_threshold: f64,
+    pub force_offload_blocks_size: usize,
+    pub force_offload_num_ranges: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RemoteLoadState {
+    Undecided,
+    LocalPreferred,
+    RemoteAllowed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RemoteDecision {
+    Local(RemoteDecisionReason),
+    Remote(RemoteDecisionReason),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RemoteDecisionReason {
+    CpuIdle,
+    CpuBusy,
+    ForceOffload,
+    NoCpuSignal,
+    LegacyRule,
 }
 
 pub trait CopWorkerProvider: Send + Sync {
@@ -204,8 +256,14 @@ impl RemoteContext {
         cop_min_blocks_size: usize,
         cop_num_ranges: usize,
         cop_min_process_duration: Duration,
+        load_aware_enabled: bool,
+        load_aware_idle_threshold: f64,
+        load_aware_busy_threshold: f64,
+        force_offload_blocks_size: usize,
+        force_offload_num_ranges: usize,
         security_mgr: Arc<SecurityManager>,
         runtime: tokio::runtime::Handle,
+        total_cpu_monitor: Option<Arc<TotalCpuMonitor>>,
         status_addr: String,
     ) -> Option<Self> {
         if remote_worker_url.is_empty() && cop_worker_url.is_empty() {
@@ -224,13 +282,34 @@ impl RemoteContext {
                 cop_min_blocks_size,
                 cop_num_ranges,
                 cop_min_process_duration,
+                load_aware_config: RemoteLoadAwareConfig {
+                    enabled: load_aware_enabled,
+                    idle_threshold: load_aware_idle_threshold,
+                    busy_threshold: load_aware_busy_threshold,
+                    force_offload_blocks_size,
+                    force_offload_num_ranges,
+                },
                 cop_worker_provider,
                 runtime,
                 client,
                 lazy_remote_patterns,
+                total_cpu_monitor,
+                load_state: AtomicU8::new(REMOTE_LOAD_STATE_UNDECIDED),
+                #[cfg(test)]
+                total_cpu_ratio_override: std::sync::RwLock::new(None),
                 status_addr,
             }),
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_total_cpu_ratio_for_test(&self, ratio: f64) {
+        *self.total_cpu_ratio_override.write().unwrap() = Some(Some(ratio));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_total_cpu_ratio_unavailable_for_test(&self) {
+        *self.total_cpu_ratio_override.write().unwrap() = Some(None);
     }
 
     pub fn report_lazy_remote_pattern(
@@ -250,6 +329,101 @@ impl RemoteContext {
             false
         }
     }
+
+    fn should_force_offload(&self, blocks_size: usize, num_ranges: usize) -> bool {
+        self.load_aware_config.enabled
+            && (blocks_size >= self.load_aware_config.force_offload_blocks_size
+                || num_ranges >= self.load_aware_config.force_offload_num_ranges)
+    }
+
+    fn should_remote_based_on_load(&self, blocks_size: usize, num_ranges: usize) -> bool {
+        matches!(
+            self.remote_decision_for_request(blocks_size, num_ranges),
+            RemoteDecision::Remote(_)
+        )
+    }
+
+    fn remote_decision_for_request(&self, blocks_size: usize, num_ranges: usize) -> RemoteDecision {
+        let force_offload = self.should_force_offload(blocks_size, num_ranges);
+        if !self.load_aware_config.enabled || force_offload {
+            let reason = if force_offload {
+                RemoteDecisionReason::ForceOffload
+            } else {
+                RemoteDecisionReason::LegacyRule
+            };
+            record_remote_decision(reason, true, None);
+            return RemoteDecision::Remote(reason);
+        }
+        match self.refresh_load_state() {
+            RemoteLoadState::LocalPreferred => {
+                record_remote_decision(RemoteDecisionReason::CpuIdle, false, self.cpu_ratio());
+                RemoteDecision::Local(RemoteDecisionReason::CpuIdle)
+            }
+            RemoteLoadState::Undecided => {
+                record_remote_decision(RemoteDecisionReason::NoCpuSignal, true, self.cpu_ratio());
+                RemoteDecision::Remote(RemoteDecisionReason::NoCpuSignal)
+            }
+            RemoteLoadState::RemoteAllowed => {
+                record_remote_decision(RemoteDecisionReason::CpuBusy, true, self.cpu_ratio());
+                RemoteDecision::Remote(RemoteDecisionReason::CpuBusy)
+            }
+        }
+    }
+
+    fn refresh_load_state(&self) -> RemoteLoadState {
+        let Some(total_cpu_ratio) = self.cpu_ratio() else {
+            return RemoteLoadState::Undecided;
+        };
+        if total_cpu_ratio <= self.load_aware_config.idle_threshold {
+            self.load_state
+                .store(REMOTE_LOAD_STATE_LOCAL_PREFERRED, Ordering::Relaxed);
+            return RemoteLoadState::LocalPreferred;
+        }
+        if total_cpu_ratio >= self.load_aware_config.busy_threshold {
+            self.load_state
+                .store(REMOTE_LOAD_STATE_REMOTE_ALLOWED, Ordering::Relaxed);
+            return RemoteLoadState::RemoteAllowed;
+        }
+        self.load_state_from_atomic()
+    }
+
+    fn load_state_from_atomic(&self) -> RemoteLoadState {
+        match self.load_state.load(Ordering::Relaxed) {
+            REMOTE_LOAD_STATE_LOCAL_PREFERRED => RemoteLoadState::LocalPreferred,
+            REMOTE_LOAD_STATE_REMOTE_ALLOWED => RemoteLoadState::RemoteAllowed,
+            _ => RemoteLoadState::Undecided,
+        }
+    }
+
+    fn cpu_ratio(&self) -> Option<f64> {
+        #[cfg(test)]
+        if let Some(ratio) = *self.total_cpu_ratio_override.read().unwrap() {
+            return ratio;
+        }
+
+        self.total_cpu_monitor
+            .as_ref()
+            .and_then(|monitor| monitor.ratio())
+    }
+}
+
+fn record_remote_decision(reason: RemoteDecisionReason, is_remote: bool, cpu_ratio: Option<f64>) {
+    COPR_REMOTE_TOTAL_CPU_RATIO.set(cpu_ratio.unwrap_or(f64::NAN));
+    COPR_REMOTE_DECISION_TOTAL
+        .with_label_values(&[if is_remote { "remote" } else { "local" }, reason.as_str()])
+        .inc();
+}
+
+impl RemoteDecisionReason {
+    fn as_str(self) -> &'static str {
+        match self {
+            RemoteDecisionReason::CpuIdle => "cpu_idle",
+            RemoteDecisionReason::CpuBusy => "cpu_busy",
+            RemoteDecisionReason::ForceOffload => "load_aware_force_offload",
+            RemoteDecisionReason::NoCpuSignal => "no_cpu_signal",
+            RemoteDecisionReason::LegacyRule => "legacy_rule",
+        }
+    }
 }
 
 pub(crate) fn try_remote_dag_handler(
@@ -260,35 +434,14 @@ pub(crate) fn try_remote_dag_handler(
     paging_size: Option<u64>,
 ) -> Option<Box<dyn RequestHandler>> {
     let remote_ctx = remote_ctx?;
+    let lazy_remote_pattern =
+        evaluate_remote_dag_static_candidate(dag, req_ctx, &remote_ctx, paging_size)?;
     let start_ts = req_ctx.txn_start_ts.into_inner();
     let snap = snap.cloned()?;
     let worker_addr = remote_ctx
         .cop_worker_provider
         .get(snap.get_keyspace_id(), start_ts)?;
     let keyspace_id = snap.get_keyspace_id();
-    if let Some(paging_size) = paging_size {
-        if is_index_full_scan(dag) && paging_size <= REMOTE_MIN_PAGING_SIZE {
-            // Do not offload index full scan with small paging size because the upper layer
-            // operator may quickly finish the query.
-            return None;
-        }
-    }
-    let lazy_remote_pattern = if let Some(lazy_remote_pattern) = &req_ctx.lazy_remote_pattern {
-        // Dag that extracts lazy remote pattern should be offloaded to remote
-        // coprocessor based on actual execution cost.
-        if !remote_ctx.should_offload(lazy_remote_pattern) {
-            return None;
-        }
-        lazy_remote_pattern
-    } else {
-        let last_executor = dag.get_executors().last().unwrap();
-        if last_executor.has_limit() {
-            // Do not offload coprocessor with limit because the actual cost may be much
-            // smaller.
-            return None;
-        }
-        ""
-    };
     let mut ranges = Vec::with_capacity(req_ctx.ranges.len());
     for ran in &req_ctx.ranges {
         let start = Bytes::copy_from_slice(&ran.start);
@@ -304,6 +457,9 @@ pub(crate) fn try_remote_dag_handler(
     let min_blocks_size =
         calc_min_blocks_size(req_ctx.txn_start_ts, remote_ctx.cop_min_blocks_size);
     if blocks_size < min_blocks_size {
+        return None;
+    }
+    if !remote_ctx.should_remote_based_on_load(blocks_size, ranges.len()) {
         return None;
     }
     COPR_REMOTE_DAG_ESTIMATE_BLOCKS_HISTOGRAM.observe(blocks_size as f64);
@@ -344,28 +500,15 @@ pub(crate) fn try_remote_db9_handler(
     remote_ctx: Option<RemoteContext>,
 ) -> Option<Box<dyn RequestHandler>> {
     let remote_ctx = remote_ctx?;
+    if !is_remote_db9_static_candidate(db9) {
+        return None;
+    }
     let start_ts = req_ctx.txn_start_ts.into_inner();
     let snap = snap.cloned()?;
     let worker_addr = remote_ctx
         .cop_worker_provider
         .get(snap.get_keyspace_id(), start_ts)?;
     let keyspace_id = snap.get_keyspace_id();
-    if db9.has_limit() {
-        return None;
-    }
-    // Index scans require base-table row fetches. The remote snapshot only covers
-    // the index key ranges, and the worker uses StubAccessor::none(), so any
-    // cross-region row fetch silently returns a miss. Reject index scans here to
-    // avoid unpredictable results in production.
-    if matches!(
-        db9.get_scan().get_kind(),
-        Db9ScanKind::Db9ScanKindIndex
-            | Db9ScanKind::Db9ScanKindIndexRange
-            | Db9ScanKind::Db9ScanKindIndexBoundedRange
-            | Db9ScanKind::Db9ScanKindInList
-    ) {
-        return None;
-    }
     let mut ranges = Vec::with_capacity(req_ctx.ranges.len());
     for ran in &req_ctx.ranges {
         let start = Bytes::copy_from_slice(&ran.start);
@@ -381,6 +524,9 @@ pub(crate) fn try_remote_db9_handler(
     let min_blocks_size =
         calc_min_blocks_size(req_ctx.txn_start_ts, remote_ctx.cop_min_blocks_size);
     if blocks_size < min_blocks_size {
+        return None;
+    }
+    if !remote_ctx.should_remote_based_on_load(blocks_size, ranges.len()) {
         return None;
     }
     COPR_REMOTE_DAG_ESTIMATE_BLOCKS_HISTOGRAM.observe(blocks_size as f64);
@@ -441,6 +587,104 @@ fn build_remote_db9_request(
     cop_req.data = db9.write_to_bytes().unwrap();
     cop_req.ranges = req_ctx.ranges.clone().into();
     cop_req
+}
+
+fn estimate_remote_ranges_copy_bytes(req_ctx: &ReqContext) -> usize {
+    let copied_key_bytes = req_ctx
+        .ranges
+        .iter()
+        .map(|range| range.get_start().len() + range.get_end().len())
+        .sum::<usize>();
+    let copied_bytes_ranges_vec = req_ctx.ranges.len() * mem::size_of::<(Bytes, Bytes)>();
+    let copied_key_ranges_vec = req_ctx.ranges.len() * mem::size_of::<KeyRange>();
+
+    // Remote dispatch keeps one `(Bytes, Bytes)` copy for estimation / lock checks
+    // and clones the protobuf ranges again into the remote cop request.
+    req_ctx.context.approximate_heap_size()
+        + copied_key_bytes * 2
+        + copied_bytes_ranges_vec
+        + copied_key_ranges_vec
+}
+
+fn estimate_remote_dispatch_extra_bytes(req_ctx: &ReqContext, serialized_req_len: usize) -> usize {
+    estimate_remote_ranges_copy_bytes(req_ctx) + serialized_req_len
+}
+
+fn evaluate_remote_dag_static_candidate<'a>(
+    dag: &'a DagRequest,
+    req_ctx: &'a ReqContext,
+    remote_ctx: &'a RemoteContext,
+    paging_size: Option<u64>,
+) -> Option<&'a str> {
+    if let Some(paging_size) = paging_size {
+        if is_index_full_scan(dag) && paging_size <= REMOTE_MIN_PAGING_SIZE {
+            // Do not offload index full scan with small paging size because the upper layer
+            // operator may quickly finish the query.
+            return None;
+        }
+    }
+    if let Some(lazy_remote_pattern) = &req_ctx.lazy_remote_pattern {
+        // Dag that extracts lazy remote pattern should be offloaded to remote
+        // coprocessor based on actual execution cost.
+        if !remote_ctx.should_offload(lazy_remote_pattern) {
+            return None;
+        }
+        Some(lazy_remote_pattern)
+    } else {
+        let last_executor = dag.get_executors().last().unwrap();
+        if last_executor.has_limit() {
+            // Do not offload coprocessor with limit because the actual cost may be much
+            // smaller.
+            return None;
+        }
+        Some("")
+    }
+}
+
+fn is_remote_db9_static_candidate(db9: &Db9DagRequest) -> bool {
+    if db9.has_limit() {
+        return false;
+    }
+    // Index scans require base-table row fetches. The remote snapshot only covers
+    // the index key ranges, and the worker uses StubAccessor::none(), so any
+    // cross-region row fetch silently returns a miss. Reject index scans here to
+    // avoid unpredictable results in production.
+    !matches!(
+        db9.get_scan().get_kind(),
+        Db9ScanKind::Db9ScanKindIndex
+            | Db9ScanKind::Db9ScanKindIndexRange
+            | Db9ScanKind::Db9ScanKindIndexBoundedRange
+            | Db9ScanKind::Db9ScanKindInList
+    )
+}
+
+pub(crate) fn estimate_remote_dag_dispatch_extra_bytes(
+    dag: &DagRequest,
+    req_ctx: &ReqContext,
+    remote_ctx: Option<&RemoteContext>,
+    paging_size: Option<u64>,
+) -> usize {
+    let Some(remote_ctx) = remote_ctx else {
+        return 0;
+    };
+    if evaluate_remote_dag_static_candidate(dag, req_ctx, remote_ctx, paging_size).is_none() {
+        return 0;
+    }
+    estimate_remote_dispatch_extra_bytes(req_ctx, dag.compute_size() as usize)
+}
+
+pub(crate) fn estimate_remote_db9_dispatch_extra_bytes(
+    db9: &Db9DagRequest,
+    req_ctx: &ReqContext,
+    remote_ctx: Option<&RemoteContext>,
+) -> usize {
+    let Some(_) = remote_ctx else {
+        return 0;
+    };
+    if !is_remote_db9_static_candidate(db9) {
+        return 0;
+    }
+    estimate_remote_dispatch_extra_bytes(req_ctx, db9.compute_size() as usize)
 }
 
 fn is_index_full_scan(dag: &DagRequest) -> bool {
@@ -829,8 +1073,15 @@ pub fn decode_remote_cop_request(body: &[u8]) -> Result<(&[u8], &[u8], &[u8])> {
 
 #[cfg(test)]
 mod tests {
+    use std::{sync::Arc, thread::sleep};
+
     use codec::number::NumberEncoder;
+    use resource_control::{
+        Metric, Resource, ResourceController, ResourceEvent, ResourceType, Scope, Severity,
+        TotalCpuSubscriber,
+    };
     use tidb_query_datatype::{FieldTypeAccessor, FieldTypeTp};
+    use tikv_util::config::ReadableDuration;
     use tipb::{Expr, ScalarFuncSig};
 
     use super::*;
@@ -892,8 +1143,14 @@ mod tests {
             100,
             2,
             Duration::from_millis(10),
+            false,
+            0.55,
+            0.70,
+            400,
+            4,
             Arc::new(security::SecurityManager::default()),
             runtime.handle().clone(),
+            None,
             String::new(),
         )
         .unwrap();
@@ -998,6 +1255,248 @@ mod tests {
     }
 
     #[test]
+    fn test_load_aware_remote_offload_uses_cpu_hysteresis() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let remote_ctx = RemoteContext::new(
+            "a".to_string(),
+            "b".to_string(),
+            100,
+            2,
+            Duration::from_millis(10),
+            true,
+            0.3,
+            0.5,
+            400,
+            4,
+            Arc::new(security::SecurityManager::default()),
+            runtime.handle().clone(),
+            None,
+            String::new(),
+        )
+        .unwrap();
+
+        remote_ctx.set_total_cpu_ratio_for_test(0.20);
+        assert_eq!(
+            remote_ctx.remote_decision_for_request(200, 1),
+            RemoteDecision::Local(RemoteDecisionReason::CpuIdle)
+        );
+        assert_eq!(
+            remote_ctx.refresh_load_state(),
+            RemoteLoadState::LocalPreferred
+        );
+
+        remote_ctx.set_total_cpu_ratio_for_test(0.40);
+        assert_eq!(
+            remote_ctx.remote_decision_for_request(200, 1),
+            RemoteDecision::Local(RemoteDecisionReason::CpuIdle)
+        );
+        assert_eq!(
+            remote_ctx.refresh_load_state(),
+            RemoteLoadState::LocalPreferred
+        );
+
+        remote_ctx.set_total_cpu_ratio_for_test(0.80);
+        assert_eq!(
+            remote_ctx.remote_decision_for_request(200, 1),
+            RemoteDecision::Remote(RemoteDecisionReason::CpuBusy)
+        );
+        assert_eq!(
+            remote_ctx.refresh_load_state(),
+            RemoteLoadState::RemoteAllowed
+        );
+
+        remote_ctx.set_total_cpu_ratio_for_test(0.40);
+        assert_eq!(
+            remote_ctx.remote_decision_for_request(200, 1),
+            RemoteDecision::Remote(RemoteDecisionReason::CpuBusy)
+        );
+        assert_eq!(
+            remote_ctx.refresh_load_state(),
+            RemoteLoadState::RemoteAllowed
+        );
+    }
+
+    #[test]
+    fn test_load_aware_remote_offload_force_offload_and_fallback() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let remote_ctx = RemoteContext::new(
+            "a".to_string(),
+            "b".to_string(),
+            100,
+            2,
+            Duration::from_millis(10),
+            true,
+            0.3,
+            0.5,
+            400,
+            4,
+            Arc::new(security::SecurityManager::default()),
+            runtime.handle().clone(),
+            None,
+            String::new(),
+        )
+        .unwrap();
+
+        remote_ctx.set_total_cpu_ratio_for_test(0.20);
+        assert_eq!(
+            remote_ctx.remote_decision_for_request(200, 1),
+            RemoteDecision::Local(RemoteDecisionReason::CpuIdle)
+        );
+        assert_eq!(
+            remote_ctx.remote_decision_for_request(400, 1),
+            RemoteDecision::Remote(RemoteDecisionReason::ForceOffload)
+        );
+        assert_eq!(
+            remote_ctx.remote_decision_for_request(800, 1),
+            RemoteDecision::Remote(RemoteDecisionReason::ForceOffload)
+        );
+
+        remote_ctx.set_total_cpu_ratio_unavailable_for_test();
+        assert_eq!(
+            remote_ctx.remote_decision_for_request(200, 1),
+            RemoteDecision::Remote(RemoteDecisionReason::NoCpuSignal)
+        );
+        assert_eq!(remote_ctx.refresh_load_state(), RemoteLoadState::Undecided);
+
+        let no_signal_ctx = RemoteContext::new(
+            "a".to_string(),
+            "b".to_string(),
+            100,
+            2,
+            Duration::from_millis(10),
+            true,
+            0.3,
+            0.5,
+            400,
+            4,
+            Arc::new(security::SecurityManager::default()),
+            runtime.handle().clone(),
+            None,
+            String::new(),
+        )
+        .unwrap();
+        no_signal_ctx.set_total_cpu_ratio_unavailable_for_test();
+        assert_eq!(
+            no_signal_ctx.remote_decision_for_request(200, 1),
+            RemoteDecision::Remote(RemoteDecisionReason::NoCpuSignal)
+        );
+        assert_eq!(
+            no_signal_ctx.refresh_load_state(),
+            RemoteLoadState::Undecided
+        );
+    }
+
+    #[test]
+    fn test_load_aware_remote_offload_force_offload_by_num_ranges() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let remote_ctx = RemoteContext::new(
+            "a".to_string(),
+            "b".to_string(),
+            100,
+            2,
+            Duration::from_millis(10),
+            true,
+            0.3,
+            0.5,
+            400,
+            4,
+            Arc::new(security::SecurityManager::default()),
+            runtime.handle().clone(),
+            None,
+            String::new(),
+        )
+        .unwrap();
+
+        remote_ctx.set_total_cpu_ratio_for_test(0.20);
+        assert_eq!(
+            remote_ctx.remote_decision_for_request(200, 4),
+            RemoteDecision::Remote(RemoteDecisionReason::ForceOffload)
+        );
+    }
+
+    #[test]
+    fn test_load_aware_remote_offload_uses_resource_control_total_cpu_signal() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let mut resource_control_config = resource_control::Config::default();
+        resource_control_config.enabled = true;
+        resource_control_config.stats_interval = ReadableDuration(Duration::from_secs(1));
+        let resource_controller = ResourceController::new(resource_control_config.clone());
+        let remote_ctx = RemoteContext::new(
+            "a".to_string(),
+            "b".to_string(),
+            100,
+            2,
+            Duration::from_millis(10),
+            true,
+            0.3,
+            0.5,
+            400,
+            4,
+            Arc::new(security::SecurityManager::default()),
+            runtime.handle().clone(),
+            Some(resource_controller.total_cpu_monitor()),
+            String::new(),
+        )
+        .unwrap();
+        let total_cpu_subscriber = TotalCpuSubscriber::new(
+            resource_controller.total_cpu_monitor(),
+            resource_control_config.clone(),
+        );
+        resource_controller.register_subscriber(
+            ResourceType::Cpu {
+                cpu_type: resource_control::CpuType::Total,
+            },
+            Box::new(total_cpu_subscriber),
+        );
+
+        let publisher = resource_controller.publisher();
+        let publish_total_cpu = |cpu_time: f64| {
+            publisher.publish(ResourceEvent::CollectMetric(Metric {
+                resource: Resource::Cpu {
+                    cpu_type: resource_control::CpuType::Total,
+                    cpu_time,
+                },
+                scope: Scope::Global,
+                severity: Severity::Normal,
+            }));
+        };
+
+        // Keep the cumulative CPU time flat across the window to produce an idle
+        // signal.
+        publish_total_cpu(10.0);
+        sleep(Duration::from_millis(100));
+        publish_total_cpu(10.0);
+        publisher.publish(ResourceEvent::Tick);
+        sleep(Duration::from_millis(100));
+
+        assert_eq!(
+            remote_ctx.remote_decision_for_request(200, 1),
+            RemoteDecision::Local(RemoteDecisionReason::CpuIdle)
+        );
+        assert_eq!(
+            remote_ctx.refresh_load_state(),
+            RemoteLoadState::LocalPreferred
+        );
+
+        // Increase cumulative CPU time sharply to push the ratio well above the busy
+        // threshold.
+        publish_total_cpu(10.0);
+        sleep(Duration::from_millis(100));
+        publish_total_cpu(1000.0);
+        publisher.publish(ResourceEvent::Tick);
+        sleep(Duration::from_millis(100));
+
+        assert_eq!(
+            remote_ctx.remote_decision_for_request(200, 1),
+            RemoteDecision::Remote(RemoteDecisionReason::CpuBusy)
+        );
+        assert_eq!(
+            remote_ctx.refresh_load_state(),
+            RemoteLoadState::RemoteAllowed
+        );
+    }
+
+    #[test]
     fn test_build_remote_dag_request_preserves_paging_contract() {
         let req_ctx = ReqContext::default_for_test();
         let dag = DagRequest::default();
@@ -1019,6 +1518,60 @@ mod tests {
         assert_eq!(req.get_start_ts(), req_ctx.txn_start_ts.into_inner());
         assert_eq!(req.get_data(), db9.write_to_bytes().unwrap().as_slice());
         assert_eq!(req.get_paging_size(), 0);
+    }
+
+    #[test]
+    fn test_estimate_remote_dispatch_extra_bytes_skips_static_local_requests() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let remote_ctx = RemoteContext::new(
+            "a".to_string(),
+            "b".to_string(),
+            100,
+            2,
+            Duration::from_millis(10),
+            true,
+            0.3,
+            0.5,
+            400,
+            4,
+            Arc::new(security::SecurityManager::default()),
+            runtime.handle().clone(),
+            None,
+            String::new(),
+        )
+        .unwrap();
+
+        let req_ctx = ReqContext::default_for_test();
+
+        let mut limit_dag = DagRequest::default();
+        limit_dag.mut_executors().push(tipb::Executor::default());
+        limit_dag.mut_executors().last_mut().unwrap().mut_limit();
+        assert_eq!(
+            estimate_remote_dag_dispatch_extra_bytes(&limit_dag, &req_ctx, Some(&remote_ctx), None,),
+            0
+        );
+
+        let mut paging_dag = DagRequest::default();
+        let mut index_scan = tipb::Executor::default();
+        index_scan.set_tp(ExecType::TypeIndexScan);
+        paging_dag.mut_executors().push(index_scan);
+        assert_eq!(
+            estimate_remote_dag_dispatch_extra_bytes(
+                &paging_dag,
+                &req_ctx,
+                Some(&remote_ctx),
+                Some(REMOTE_MIN_PAGING_SIZE),
+            ),
+            0
+        );
+
+        let mut db9 = Db9DagRequest::default();
+        db9.set_codec_version(1);
+        db9.mut_scan().set_kind(Db9ScanKind::Db9ScanKindIndex);
+        assert_eq!(
+            estimate_remote_db9_dispatch_extra_bytes(&db9, &req_ctx, Some(&remote_ctx)),
+            0
+        );
     }
 
     fn new_table_scan_executor(tbl_id: i64, col_ids: Vec<i64>) -> tipb::Executor {

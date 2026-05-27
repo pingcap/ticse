@@ -1,5 +1,5 @@
 # Intro
-The Cloud Storage Engine (CSE), similar to TiKV, implements a multi-raft architecture. In a multi-raft system, persisting Raft logs is a critical operation: a write is committed only after a majority of nodes have persisted its log entry. In CSE, the component responsible for persisting Raft logs is `RfEngine`. `RfEngine` provides operations such as persisting new entries, reading a range of entries, and truncating old entries. This document describes its design in detail.
+The Cloud Storage Engine (CSE) implements a multi-raft architecture. In a multi-raft system, persisting Raft logs is a critical operation: a write is committed only after a majority of nodes have persisted its log entry. In CSE, the component responsible for persisting Raft logs is `RfEngine`. `RfEngine` provides operations such as persisting new entries, reading a range of entries, and truncating old entries. This document describes its design in detail.
 
 # Interface: WriteBatch
 

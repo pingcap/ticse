@@ -1348,7 +1348,7 @@ impl SnapAccessCore {
         let mut mvcc_rows = vec![];
         let mut last_key = vec![];
         for (range_start, range_end) in ranges {
-            mem_iterator.seek(range_start.chunk());
+            mem_iterator.set_range(range_start.clone(), range_end.clone());
             while mem_iterator.valid() {
                 let key = mem_iterator.key().to_vec();
                 if key.as_slice() >= range_end.chunk() {
@@ -3792,6 +3792,7 @@ mod tests {
         let mut mk = kvenginepb::MasterKey::default();
         mk.vendor = config.vendor;
         mk.ciphertext = master_key_ciphertext.to_vec();
+        cloud_encryption::set_master_key_encryption_context(&mut mk, &config.encryption_context);
         meta.set_master_key(mk);
         meta.mut_current().set_data_key_id(data_key_id);
 
