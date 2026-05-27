@@ -69,6 +69,11 @@ name = "storage_class"
 harness = false
 path = "cloud_engine_benches/storage_class/mod.rs"
 
+[[bench]]
+name = "memory"
+harness = false
+path = "benches/memory/mod.rs"
+
 [features]
 default = [
     "failpoints",
