@@ -121,6 +121,18 @@ lazy_static! {
     )
     .unwrap();
 
+    pub static ref CPU_THROTTLE_TENANT_CAP_RATIO: Gauge = register_gauge!(
+        "tikv_cpu_throttle_tenant_cap_ratio",
+        "Current uniform per-tenant CPU cap ratio (0 means disabled)"
+    )
+    .unwrap();
+
+    pub static ref CPU_THROTTLE_TENANT_CAP_QUOTA_US: IntGauge = register_int_gauge!(
+        "tikv_cpu_throttle_tenant_cap_quota_us",
+        "Computed uniform per-tenant CPU cap quota in microseconds per refill interval"
+    )
+    .unwrap();
+
     pub static ref CPU_THROTTLE_FAIR_ALLOCATIONS: IntCounterVec = register_int_counter_vec!(
         "tikv_cpu_throttle_fair_allocations_total",
         "Total fair allocation triggers when global CPU > threshold",

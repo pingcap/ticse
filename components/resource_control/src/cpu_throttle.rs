@@ -9,7 +9,7 @@ use std::{
 };
 
 use dashmap::{DashMap, DashSet};
-use tikv_util::info;
+use tikv_util::{info, sys::SysQuota};
 
 use crate::{
     cpu_config::CpuThrottleConfig,
@@ -22,7 +22,8 @@ use crate::{
         CPU_THROTTLE_KEYSPACE_REFILL_RATE, CPU_THROTTLE_LOW_PRIORITY_DAG_ALLOCATIONS,
         CPU_THROTTLE_LOW_PRIORITY_DAG_BUCKET_AVAILABLE,
         CPU_THROTTLE_LOW_PRIORITY_DAG_BUCKET_CAPACITY, CPU_THROTTLE_LOW_PRIORITY_DAG_REFILL_RATE,
-        CPU_THROTTLE_REFILL_RATE_ADJUSTMENTS, CPU_TOKEN_RUNTIME_ALLOCATIONS,
+        CPU_THROTTLE_REFILL_RATE_ADJUSTMENTS, CPU_THROTTLE_TENANT_CAP_QUOTA_US,
+        CPU_THROTTLE_TENANT_CAP_RATIO, CPU_TOKEN_RUNTIME_ALLOCATIONS,
         CPU_TOKEN_RUNTIME_WAIT_DURATION_HISTOGRAM, keyspace_label, remove_keyspace_label,
     },
 };
@@ -1428,6 +1429,8 @@ pub struct CpuThrottleManager {
     keyspace_quotas: Arc<DashMap<u32, u64>>,
     /// Keyspaces configured via config keyspace_cpu_quotas
     config_keyspaces: DashSet<u32>,
+    /// Keyspaces auto-created by uniform tenant cap mode.
+    tenant_cap_keyspaces: DashSet<u32>,
     /// Per-keyspace inflight allocated tokens (microseconds)
     keyspace_inflight_allocated_us: Arc<DashMap<u32, AtomicU64>>,
     /// Whether the low-priority DAG global bucket is enabled
@@ -1457,6 +1460,8 @@ pub struct CpuThrottleManager {
     burst_threshold_bits: AtomicU64,
     /// Enforce global limit flag
     enforce_global_limit_enabled: AtomicBool,
+    /// Uniform tenant max CPU ratio (f64 bits). 0 disables cap mode.
+    tenant_max_cpu_ratio_bits: AtomicU64,
     /// Debug logging enabled flag
     debug_enabled: AtomicBool,
     /// Keyspace overrides for estimated CPU time per request
@@ -1572,6 +1577,7 @@ impl CpuThrottleManager {
         // Initialize keyspace quotas (convert us to millicores for fair allocation)
         let keyspace_quotas = Arc::new(DashMap::new());
         let config_keyspaces = DashSet::new();
+        let tenant_cap_keyspaces = DashSet::new();
         for (keyspace_id, quota_us) in &keyspace_cpu_us {
             // quota_us per interval -> millicores
             let millicores = quota_us / refill_interval_ms;
@@ -1591,6 +1597,7 @@ impl CpuThrottleManager {
         let burst_enabled = AtomicBool::new(config.enable_burst);
         let burst_threshold_bits = AtomicU64::new(config.burst_threshold.to_bits());
         let enforce_global_limit_enabled = AtomicBool::new(config.enforce_global_limit);
+        let tenant_max_cpu_ratio_bits = AtomicU64::new(config.tenant_max_cpu_ratio.to_bits());
         let debug_enabled = AtomicBool::new(config.debug);
 
         let keyspace_estimated_cpu_per_request_us_map =
@@ -1650,6 +1657,10 @@ impl CpuThrottleManager {
         CPU_THROTTLE_LOW_PRIORITY_DAG_REFILL_RATE.set(clamp_gauge_value(
             low_priority_dag_bucket.current_refill_rate(),
         ));
+        CPU_THROTTLE_TENANT_CAP_RATIO.set(config.tenant_max_cpu_ratio);
+        CPU_THROTTLE_TENANT_CAP_QUOTA_US.set(clamp_gauge_value(
+            config.compute_tenant_cap_quota_us().unwrap_or(0),
+        ));
 
         for (keyspace_id, quota_us) in &keyspace_cpu_us {
             let keyspace_label = keyspace_label(*keyspace_id);
@@ -1676,6 +1687,7 @@ impl CpuThrottleManager {
             burst_usage_tracker,
             keyspace_quotas,
             config_keyspaces,
+            tenant_cap_keyspaces,
             keyspace_inflight_allocated_us,
             low_priority_dag_enabled,
             low_priority_dag_ratio_bits,
@@ -1690,6 +1702,7 @@ impl CpuThrottleManager {
             burst_enabled,
             burst_threshold_bits,
             enforce_global_limit_enabled,
+            tenant_max_cpu_ratio_bits,
             debug_enabled,
             keyspace_estimated_cpu_per_request_us,
             keyspace_burst_enabled,
@@ -1751,6 +1764,26 @@ impl CpuThrottleManager {
             .get(&keyspace_id)
             .map(|entry| *entry.value())
             .unwrap_or(true)
+    }
+
+    fn tenant_max_cpu_ratio(&self) -> f64 {
+        f64::from_bits(self.tenant_max_cpu_ratio_bits.load(Ordering::Acquire))
+    }
+
+    fn tenant_cap_quota_us(&self) -> Option<u64> {
+        let ratio = self.tenant_max_cpu_ratio();
+        if ratio <= 0.0 {
+            return None;
+        }
+        let cpu_cores = SysQuota::cpu_cores_quota().max(1.0);
+        Some((cpu_cores * ratio * self.refill_interval_ms as f64 * 1000.0) as u64)
+    }
+
+    fn ensure_tenant_cap_bucket(&self, keyspace_id: u32, quota_us: u64) {
+        self.update_keyspace_quota(keyspace_id, quota_us);
+        self.tenant_cap_keyspaces.insert(keyspace_id);
+        CPU_THROTTLE_TENANT_CAP_RATIO.set(self.tenant_max_cpu_ratio());
+        CPU_THROTTLE_TENANT_CAP_QUOTA_US.set(clamp_gauge_value(quota_us));
     }
 
     /// Check if burst is allowed for a keyspace.
@@ -1887,6 +1920,14 @@ impl CpuThrottleManager {
         let fair_allocation_enabled = self.fair_allocation_enabled.load(Ordering::Acquire);
         let fair_allocation_threshold =
             f64::from_bits(self.fair_allocation_threshold_bits.load(Ordering::Acquire));
+        let tenant_cap_active = if let Some(quota_us) = self.tenant_cap_quota_us() {
+            if !self.keyspace_quotas.contains_key(&keyspace_id) {
+                self.ensure_tenant_cap_bucket(keyspace_id, quota_us);
+            }
+            true
+        } else {
+            false
+        };
 
         // 0. Skip throttle for keyspaces without configured quotas
         if !self.keyspace_quotas.contains_key(&keyspace_id) {
@@ -2218,7 +2259,11 @@ impl CpuThrottleManager {
             } else {
                 // Keyspace exhausted and burst not allowed
                 CPU_THROTTLE_ALLOCATIONS
-                    .with_label_values(&["keyspace_exhausted"])
+                    .with_label_values(&[if tenant_cap_active {
+                        "tenant_cap_exhausted"
+                    } else {
+                        "keyspace_exhausted"
+                    }])
                     .inc();
 
                 let should_log = if debug_enabled {
@@ -2314,7 +2359,9 @@ impl CpuThrottleManager {
             return Err(ThrottleError::LowPriorityDagGlobalCpuExhausted);
         }
 
-        let allocation_result = if self.keyspace_quotas.contains_key(&keyspace_id) {
+        let allocation_result = if self.tenant_max_cpu_ratio() > 0.0
+            || self.keyspace_quotas.contains_key(&keyspace_id)
+        {
             self.try_allocate_with_burst(keyspace_id, estimated_cpu_us, request_deadline)
         } else {
             self.global_bucket.refill();
@@ -2611,6 +2658,38 @@ impl CpuThrottleManager {
             .store(enabled, Ordering::Release);
     }
 
+    /// Update uniform tenant cap setting (hot update).
+    pub fn update_tenant_max_cpu_ratio(&self, ratio: f64) {
+        self.tenant_max_cpu_ratio_bits
+            .store(ratio.to_bits(), Ordering::Release);
+        CPU_THROTTLE_TENANT_CAP_RATIO.set(ratio);
+
+        if ratio > 0.0 {
+            if let Some(quota_us) = self.tenant_cap_quota_us() {
+                let keyspaces: Vec<u32> = self
+                    .tenant_cap_keyspaces
+                    .iter()
+                    .map(|entry| *entry.key())
+                    .collect();
+                for keyspace_id in keyspaces {
+                    self.ensure_tenant_cap_bucket(keyspace_id, quota_us);
+                }
+                CPU_THROTTLE_TENANT_CAP_QUOTA_US.set(clamp_gauge_value(quota_us));
+            }
+        } else {
+            let keyspaces: Vec<u32> = self
+                .tenant_cap_keyspaces
+                .iter()
+                .map(|entry| *entry.key())
+                .collect();
+            for keyspace_id in keyspaces {
+                self.remove_keyspace(keyspace_id);
+            }
+            self.tenant_cap_keyspaces.clear();
+            CPU_THROTTLE_TENANT_CAP_QUOTA_US.set(0);
+        }
+    }
+
     /// Update debug logging setting (hot update)
     pub fn update_debug(&self, enabled: bool) {
         self.debug_enabled.store(enabled, Ordering::Release);
@@ -2643,6 +2722,7 @@ impl CpuThrottleManager {
         config.enable_burst = self.burst_enabled.load(Ordering::Acquire);
         config.burst_threshold = f64::from_bits(self.burst_threshold_bits.load(Ordering::Acquire));
         config.enforce_global_limit = self.enforce_global_limit_enabled.load(Ordering::Acquire);
+        config.tenant_max_cpu_ratio = self.tenant_max_cpu_ratio();
         config.debug = self.debug_enabled.load(Ordering::Acquire);
         Arc::new(config)
     }
@@ -3323,6 +3403,36 @@ mod tests {
             Err(ThrottleError::LowPriorityDagGlobalCpuExhausted)
         ));
         assert_eq!(manager.low_priority_dag_available(), 0);
+    }
+
+    #[test]
+    fn test_tenant_cap_auto_creates_bucket_and_can_be_disabled() {
+        let mut config = CpuThrottleConfig::default();
+        config.enforce_global_limit = true;
+        config.tenant_max_cpu_ratio = 0.4;
+        config.enable_pd_service_limit = false;
+        config.enable_burst = false;
+        config.enable_fair_allocation = false;
+        config.enable_dynamic_adjustment = false;
+        config.low_priority_dag_global_enabled = false;
+
+        let manager = CpuThrottleManager::new(config, 100_000, std::collections::HashMap::new());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let expected_quota = (SysQuota::cpu_cores_quota().max(1.0) * 0.4 * 100.0 * 1000.0) as u64;
+
+        let handle = manager.try_allocate(42, 1_000, deadline).unwrap();
+        assert!(!handle.skip_throttle);
+        assert_eq!(manager.keyspace_available(42), Some(expected_quota - 1_000));
+        assert_eq!(
+            manager.keyspace_quotas.get(&42).map(|quota| *quota.value()),
+            Some(expected_quota / 100)
+        );
+        drop(handle);
+
+        manager.update_tenant_max_cpu_ratio(0.0);
+        assert_eq!(manager.keyspace_available(42), None);
+        let handle = manager.try_allocate(43, 1_000, deadline).unwrap();
+        assert!(handle.skip_throttle);
     }
 
     #[test]
