@@ -1,6 +1,6 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::ops::Deref;
+use std::{collections::BTreeMap, ops::Deref};
 
 use async_trait::async_trait;
 use aws_config::BehaviorVersion;
@@ -21,7 +21,6 @@ use futures::executor::block_on;
 use crate::util::{self, SdkError, is_retryable};
 
 const AWS_KMS_DATA_KEY_SPEC: DataKeySpec = DataKeySpec::Aes256;
-
 pub const ENCRYPTION_VENDOR_NAME_AWS_KMS: &str = "AWS";
 
 pub struct AwsKms {
@@ -29,6 +28,7 @@ pub struct AwsKms {
     current_key_id: KeyId,
     region: String,
     endpoint: String,
+    encryption_context: BTreeMap<String, String>,
 }
 
 impl std::fmt::Debug for AwsKms {
@@ -70,6 +70,7 @@ impl AwsKms {
             current_key_id: config.key_id,
             region: config.location.region,
             endpoint: config.location.endpoint,
+            encryption_context: config.encryption_context,
         })
     }
 
@@ -89,10 +90,15 @@ impl KmsProvider for AwsKms {
     // On decrypt failure, the rule is to return WrongMasterKey error in case it is
     // possible that a wrong master key has been used, or other error otherwise.
     async fn decrypt_data_key(&self, data_key: &EncryptedKey) -> Result<Vec<u8>> {
-        self.client
+        let mut request = self
+            .client
             .decrypt()
             .ciphertext_blob(Blob::new(data_key.clone().into_inner()))
-            .key_id(self.current_key_id.deref().clone())
+            .key_id(self.current_key_id.deref().clone());
+        for (key, value) in &self.encryption_context {
+            request = request.encryption_context(key.as_str(), value.as_str());
+        }
+        request
             .send()
             .await
             .map_err(classify_decrypt_error)
@@ -100,10 +106,15 @@ impl KmsProvider for AwsKms {
     }
 
     async fn generate_data_key(&self) -> Result<DataKeyPair> {
-        self.client
+        let mut request = self
+            .client
             .generate_data_key()
             .key_id(self.current_key_id.deref().clone())
-            .key_spec(AWS_KMS_DATA_KEY_SPEC)
+            .key_spec(AWS_KMS_DATA_KEY_SPEC);
+        for (key, value) in &self.encryption_context {
+            request = request.encryption_context(key.as_str(), value.as_str());
+        }
+        request
             .send()
             .await
             .map_err(classify_generate_data_key_error)
@@ -230,6 +241,7 @@ mod tests {
                 region: "cn-north-1".to_string(),
                 endpoint: String::new(),
             },
+            encryption_context: BTreeMap::new(),
         };
 
         let resp = format!(
@@ -305,6 +317,7 @@ mod tests {
                 region: "cn-north-1".to_string(),
                 endpoint: String::new(),
             },
+            encryption_context: BTreeMap::new(),
         };
 
         let enc_key = EncryptedKey::new(b"invalid".to_vec()).unwrap();
@@ -349,6 +362,83 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_aws_kms_with_encryption_context() {
+        let magic_contents = b"5678" as &[u8];
+        let key_contents = vec![1u8; 32];
+        let mut encryption_context = BTreeMap::new();
+        encryption_context.insert("ExternalId".to_string(), "customer-42".to_string());
+        let config = Config {
+            key_id: KeyId::new("test_key_id".to_string()).unwrap(),
+            vendor: String::new(),
+            location: Location {
+                region: "cn-north-1".to_string(),
+                endpoint: String::new(),
+            },
+            encryption_context,
+        };
+
+        let resp = format!(
+            "{{\"KeyId\": \"test_key_id\", \"Plaintext\": \"{}\", \"CiphertextBlob\": \"{}\" }}",
+            base64::encode(key_contents.clone()),
+            base64::encode(magic_contents)
+        );
+
+        let client = StaticReplayClient::new(vec![ReplayEvent::new(
+            http::Request::builder()
+                .method("POST")
+                .uri(Uri::from_static("https://kms.cn-north-1.amazonaws.com.cn/"))
+                .body(SdkBody::from(
+                    "{\"KeyId\":\"test_key_id\",\"EncryptionContext\":{\"ExternalId\":\"customer-42\"},\"KeySpec\":\"AES_256\"}",
+                ))
+                .unwrap(),
+            http::Response::builder()
+                .status(200)
+                .body(SdkBody::from(resp))
+                .unwrap(),
+        )]);
+
+        let creds = Credentials::from_keys("abc", "xyz", None);
+        let aws_kms =
+            AwsKms::new_with_creds_client(config.clone(), client.clone(), creds.clone()).unwrap();
+
+        let data_key = aws_kms.generate_data_key().await.unwrap();
+        assert_eq!(
+            data_key.encrypted,
+            EncryptedKey::new(magic_contents.to_vec()).unwrap()
+        );
+        assert_eq!(*data_key.plaintext, key_contents);
+
+        client.assert_requests_match(&[]);
+
+        let req = format!(
+            "{{\"CiphertextBlob\":\"{}\",\"EncryptionContext\":{{\"ExternalId\":\"customer-42\"}},\"KeyId\":\"test_key_id\"}}",
+            base64::encode(data_key.encrypted.clone().into_inner())
+        );
+
+        let resp = format!(
+            "{{\"KeyId\": \"test_key_id\", \"Plaintext\": \"{}\", \"EncryptionAlgorithm\": \"SYMMETRIC_DEFAULT\" }}",
+            base64::encode(key_contents.clone()),
+        );
+
+        let client = StaticReplayClient::new(vec![ReplayEvent::new(
+            http::Request::builder()
+                .uri(Uri::from_static("https://kms.cn-north-1.amazonaws.com.cn/"))
+                .body(SdkBody::from(req))
+                .unwrap(),
+            http::Response::builder()
+                .status(200)
+                .body(SdkBody::from(resp))
+                .unwrap(),
+        )]);
+
+        let aws_kms = AwsKms::new_with_creds_client(config, client.clone(), creds).unwrap();
+        let plaintext = aws_kms.decrypt_data_key(&data_key.encrypted).await.unwrap();
+        assert_eq!(plaintext, key_contents);
+
+        client.assert_requests_match(&[]);
+    }
+
+    #[tokio::test]
     #[ignore = "FIXME: enable this (or move this to an integration test)"]
     async fn test_aws_kms_localstack() {
         let config = Config {
@@ -358,6 +448,7 @@ mod tests {
                 region: "us-east-1".to_string(),
                 endpoint: "http://localhost:4566".to_string(),
             },
+            encryption_context: BTreeMap::new(),
         };
 
         let creds =

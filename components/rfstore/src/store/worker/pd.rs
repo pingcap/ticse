@@ -19,7 +19,10 @@ use api_version::{
     ApiV2,
     api_v2::{is_one_or_multi_whole_keyspace_range, is_whole_keyspace_range},
 };
-use cloud_encryption::{EncryptionMethod, KeyspaceEncryptionConfig, MasterKey, MasterKeyConfig};
+use cloud_encryption::{
+    EncryptionMethod, KeyspaceEncryptionConfig, MasterKey, MasterKeyConfig,
+    set_master_key_encryption_context,
+};
 use collections::HashMap;
 use concurrency_manager::ConcurrencyManager;
 use fail::fail_point;
@@ -2908,6 +2911,7 @@ pub async fn build_encryption_meta(
         endpoint: cfg.endpoint.clone().unwrap_or_default(),
         region: cfg.region.clone().unwrap_or_default(),
         cipher_text: "".into(),
+        encryption_context: cfg.encryption_context.clone(),
     };
     let config_for_spawn = master_key_config.clone();
     let (master_key, encrypted_master_key) = rt
@@ -2942,6 +2946,7 @@ pub async fn build_encryption_meta(
     master_key_pb.set_region(master_key_config.region.clone());
     master_key_pb.set_endpoint(master_key_config.endpoint.clone());
     master_key_pb.set_ciphertext(encrypted_master_key.to_vec());
+    set_master_key_encryption_context(&mut master_key_pb, &master_key_config.encryption_context);
     encryption_meta.set_master_key(master_key_pb);
     // Data key map.
     let mut data_key_pb = kvenginepb::DataKey::new();
@@ -2955,9 +2960,90 @@ pub async fn build_encryption_meta(
 
 #[cfg(test)]
 mod tests {
-    use cloud_encryption::KmsVendor;
+    use std::sync::Arc;
+
+    use cloud_encryption::{KmsVendor, master_key_encryption_context};
+    use futures::executor::block_on;
+    use kvengine::dfs::Dfs;
+    use pd_client::PdClient;
+    use protobuf::Message;
+    use security::SecurityConfig;
+    use test_pd_client::PdWrapper;
 
     use super::*;
+
+    fn new_sample_cfg() -> KeyspaceEncryptionConfig {
+        let mut encryption_context = std::collections::BTreeMap::new();
+        encryption_context.insert("ExternalId".to_string(), "customer-42".to_string());
+        encryption_context.insert("tenant".to_string(), "acme".to_string());
+        KeyspaceEncryptionConfig::enabled(
+            Some("random".to_string()),
+            Some("test".to_string()),
+            None,
+            None,
+            encryption_context,
+        )
+    }
+
+    #[test]
+    fn test_build_encryption_meta() {
+        let keyspace_id = 1;
+        let file_id = 2;
+
+        let cfg = new_sample_cfg();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let meta = rt
+            .block_on(build_encryption_meta(keyspace_id, file_id, &cfg, &rt))
+            .expect("build meta");
+        assert_eq!(meta.get_keyspace_id(), keyspace_id);
+        assert_eq!(meta.get_current().get_file_id(), file_id);
+        assert_eq!(
+            meta.get_master_key().get_cmek_id(),
+            cfg.cmek_id.as_ref().unwrap()
+        );
+        assert_eq!(
+            meta.get_master_key().get_vendor(),
+            cfg.vendor.as_ref().unwrap()
+        );
+        assert_eq!(
+            master_key_encryption_context(meta.get_master_key()),
+            cfg.encryption_context
+        );
+        assert!(!meta.get_data_keys().is_empty());
+    }
+
+    #[test]
+    fn test_prepare_and_persist_encryption_metas() {
+        test_util::init_log_for_test();
+        let dfs: Arc<dyn Dfs> = Arc::new(kvengine::dfs::InMemFs::new());
+        let pd_client: Arc<dyn PdClient> = PdWrapper::new_test(1, &SecurityConfig::default(), None)
+            .test_client()
+            .unwrap();
+        let metas = block_on(prepare_and_persist_encryption_metas(
+            &pd_client,
+            dfs.clone(),
+            &[
+                (123 /* keyspace_id */, new_sample_cfg()),
+                (456 /* keyspace_id */, new_sample_cfg()),
+            ],
+        ))
+        .unwrap();
+
+        for meta in &metas {
+            assert!(meta.get_keyspace_id() > 0);
+            assert!(!meta.get_data_keys().is_empty());
+            let opts = kvengine::dfs::Options {
+                file_type: kvengine::dfs::FileType::EncryptionDict,
+                ..Default::default()
+            };
+            let dfs = dfs.clone();
+            let meta_bytes_s3 = dfs
+                .get_runtime()
+                .block_on(dfs.read_file(meta.get_current().get_file_id(), opts))
+                .unwrap();
+            assert_eq!(meta.write_to_bytes().unwrap(), meta_bytes_s3);
+        }
+    }
 
     #[test]
     fn test_storage_size_metric_values_from_region_report() {
