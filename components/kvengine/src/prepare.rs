@@ -625,7 +625,17 @@ impl EngineCore {
             let is_transition_local_load =
                 ia_to_standard_transition && matches!(&prepare_type, FilePrepareType::Local);
             let transition_file_size = if is_transition_local_load {
-                Some(fs.size(id, opts.with_type(fm.file_type)).await?)
+                match fs.size(id, opts.with_type(fm.file_type)).await {
+                    Ok(total) => Some(total),
+                    Err(err) => {
+                        warn!(
+                            "failed to get dfs file size for IA to Standard transition, fallback to unbounded loading";
+                            "file_id" => id,
+                            "err" => ?err
+                        );
+                        None
+                    }
+                }
             } else {
                 None
             };

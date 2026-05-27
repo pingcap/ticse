@@ -1093,10 +1093,14 @@ Why:
   limiter under `kvengine.ia`: `ia-to-standard-transition-max-throughput`
   caps remote full-file reads, `ia-to-standard-transition-max-regions`
   bounds concurrent regions, and `ia-to-standard-transition-wait-timeout`
-  bounds each region wait. The remote-read limiter is charged at file granularity
-  using DFS file size before the full-file read starts. The region limiter also
-  tracks active region IDs so duplicated schema-worker tasks do not propose the
-  same transition concurrently.
+  is a stuck-region guard for each admitted region. Normal completion is
+  reported back to the rfstore schema worker by the apply side after the
+  storage-class change set is applied. Region admission is owned by the
+  single-threaded rfstore schema worker; kvengine stores the dynamic cap and
+  applies the file-level remote-read limiter. The remote-read limiter is charged
+  at file granularity using DFS file size before the full-file read starts. If
+  the size lookup fails, the transition falls back to unbounded loading for that
+  file instead of failing the whole reload.
 - Stores a local "meta file" for quick access to table metadata.
 
 Why:

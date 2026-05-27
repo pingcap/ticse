@@ -324,7 +324,7 @@ const IA_REMOTE_READ_MAX_THROUGHPUT_DEF: ReadableSize = ReadableSize::mb(500);
 const IA_LOCAL_WRITE_MAX_THROUGHPUT_DEF: ReadableSize = ReadableSize::mb(500);
 const IA_TO_STANDARD_TRANSITION_MAX_THROUGHPUT_DEF: ReadableSize = ReadableSize::mb(100);
 const IA_TO_STANDARD_TRANSITION_MAX_REGIONS_DEF: usize = 4;
-const IA_TO_STANDARD_TRANSITION_WAIT_TIMEOUT_DEF: Duration = Duration::from_secs(60 * 60);
+const IA_TO_STANDARD_TRANSITION_WAIT_TIMEOUT_DEF: Duration = Duration::from_secs(10 * 60);
 
 const MAIN_QUEUE_CAPACITY_FACTOR: i64 = 10; // Main queue is 10x larger than small queue.
 

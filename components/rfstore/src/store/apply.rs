@@ -68,6 +68,7 @@ use tikv_util::{
     sys::thread::StdThreadBuildWrapper,
     time::{Instant, InstantExt, duration_to_sec},
     txn_debug, warn,
+    worker::Scheduler,
 };
 use time::Timespec;
 use tracker::GLOBAL_TRACKERS;
@@ -86,6 +87,7 @@ use crate::{
             LOCK_CACHE_LEN, RAFT_TXN_FILE_COLLECT_PESSIMISTIC_LOCK_DUR,
             STORE_PROPOSE_SWITCH_MEM_TABLE_COUNTER,
         },
+        worker::SchemaTask,
     },
 };
 
@@ -319,7 +321,7 @@ pub struct Applier {
     pub(crate) paused_apply_queue: PausedApplyQueue,
 
     // The ChangeSetType is used to decide whether to pause the apply task for split/merge.
-    pub(crate) scheduled_change_sets: VecDeque<(u64, ChangeSetType)>,
+    pub(crate) scheduled_change_sets: VecDeque<ScheduledChangeSet>,
 
     pub(crate) prepared_change_sets: HashMap<u64, kvengine::ChangeSet>,
     prepared_txn_files: PreparedTxnFileQueue,
@@ -358,6 +360,13 @@ pub(crate) enum ChangeSetType {
     InitialFlush,
     DestroyRange,
     Compaction { shard_ver: u64 },
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct ScheduledChangeSet {
+    sequence: u64,
+    change_set_type: ChangeSetType,
+    ia_to_standard_transition: bool,
 }
 
 impl ChangeSetType {
@@ -1859,11 +1868,9 @@ impl Applier {
 
     fn handle_apply_change_set(&mut self, ctx: &mut ApplyContext, cs: ChangeSet) {
         let change_set_tp = ChangeSetType::from_change_set(&cs.change_set);
-        if !self
-            .scheduled_change_sets
-            .iter()
-            .any(|&(seq, cs_tp)| seq == cs.sequence && cs_tp == change_set_tp)
-        {
+        if !self.scheduled_change_sets.iter().any(|scheduled| {
+            scheduled.sequence == cs.sequence && scheduled.change_set_type == change_set_tp
+        }) {
             info!(
                 "{} discard outdated change set {:?}",
                 self.tag(),
@@ -1877,9 +1884,10 @@ impl Applier {
 
     fn apply_prepared_change_set(&mut self, ctx: &mut ApplyContext) {
         let mut exec_results = VecDeque::<ExecResult>::new();
-        while let Some(cs) = self.take_prepared_change_set() {
+        while let Some((cs, ia_to_standard_transition)) = self.take_prepared_change_set() {
             let seq = cs.sequence;
             let label = change_set_label(&cs.change_set);
+            let region_id = cs.shard_id;
             let cs_pb = cs.change_set.clone();
             let result = if cs.has_snapshot() {
                 PEER_WRITE_CMD_COUNTER.ingest_shard.inc();
@@ -1895,7 +1903,12 @@ impl Applier {
             };
 
             match result {
-                Ok(()) => self.handle_apply_change_set_result(ctx, cs_pb, &mut exec_results),
+                Ok(()) => {
+                    self.handle_apply_change_set_result(ctx, cs_pb, &mut exec_results);
+                    if ia_to_standard_transition {
+                        self.notify_ia_to_standard_transition_applied(ctx, region_id);
+                    }
+                }
                 Err(err) => warn!(
                     "{} failed to apply change set to kvengine, err {:?}, change set {:?}",
                     self.tag(),
@@ -1949,8 +1962,25 @@ impl Applier {
         }
     }
 
-    fn take_prepared_change_set(&mut self) -> Option<ChangeSet> {
-        if let Some(&(sequence, _)) = self.scheduled_change_sets.front() {
+    fn notify_ia_to_standard_transition_applied(&self, ctx: &ApplyContext, region_id: u64) {
+        let Some(schema_scheduler) = &ctx.schema_scheduler else {
+            return;
+        };
+        if let Err(err) =
+            schema_scheduler.schedule(SchemaTask::IaToStandardTransitionApplied { region_id })
+        {
+            warn!(
+                "{} failed to notify schema worker that IA to Standard transition applied",
+                self.tag();
+                "region_id" => region_id,
+                "err" => ?err,
+            );
+        }
+    }
+
+    fn take_prepared_change_set(&mut self) -> Option<(ChangeSet, bool)> {
+        if let Some(scheduled) = self.scheduled_change_sets.front().copied() {
+            let sequence = scheduled.sequence;
             if let Some(paused_seq) = self.paused_apply_queue.paused_sequence() {
                 if sequence > paused_seq {
                     debug!(
@@ -1965,7 +1995,7 @@ impl Applier {
 
             if let Some(cs) = self.prepared_change_sets.remove(&sequence) {
                 self.scheduled_change_sets.pop_front();
-                return Some(cs);
+                return Some((cs, scheduled.ia_to_standard_transition));
             }
         }
         None
@@ -2061,7 +2091,11 @@ impl Applier {
             self.handle_prepare_restore_shard(&cs);
         }
         let cs_tp = ChangeSetType::from_change_set(&cs);
-        self.scheduled_change_sets.push_back((cs.sequence, cs_tp));
+        self.scheduled_change_sets.push_back(ScheduledChangeSet {
+            sequence: cs.sequence,
+            change_set_type: cs_tp,
+            ia_to_standard_transition,
+        });
         let engine = ctx.engine.clone();
         let router = ctx.router.clone().unwrap();
         let is_leader = self.is_leader();
@@ -2173,10 +2207,12 @@ impl Applier {
     // split.
     // TODO: Confirm that destroy range can be skipped or not.
     fn maybe_pause_for_split(&mut self) {
-        for &(seq, cs_tp) in &self.scheduled_change_sets {
-            if cs_tp.should_pause_for_split() {
-                self.paused_apply_queue
-                    .pause(seq, &format!("{} {:?}", self.tag(), cs_tp));
+        for scheduled in &self.scheduled_change_sets {
+            if scheduled.change_set_type.should_pause_for_split() {
+                self.paused_apply_queue.pause(
+                    scheduled.sequence,
+                    &format!("{} {:?}", self.tag(), scheduled.change_set_type),
+                );
             }
         }
         self.paused_apply_queue.sort_and_dedup_paused_seqs();
@@ -2185,9 +2221,11 @@ impl Applier {
     // For prepare & commit merge, we must wait for all change sets as any of them
     // may remove over bound data.
     fn maybe_pause_for_merge(&mut self) {
-        if let Some(&(seq, cs_tp)) = &self.scheduled_change_sets.back() {
-            self.paused_apply_queue
-                .pause(seq, &format!("{} {:?}", self.tag(), cs_tp));
+        if let Some(scheduled) = &self.scheduled_change_sets.back() {
+            self.paused_apply_queue.pause(
+                scheduled.sequence,
+                &format!("{} {:?}", self.tag(), scheduled.change_set_type),
+            );
             self.paused_apply_queue.sort_and_dedup_paused_seqs();
         }
     }
@@ -2196,8 +2234,8 @@ impl Applier {
         self.scheduled_change_sets
             .iter()
             .rev()
-            .find_map(|&(seq, cs_tp)| match cs_tp {
-                ChangeSetType::Compaction { shard_ver } => Some((seq, shard_ver)),
+            .find_map(|scheduled| match scheduled.change_set_type {
+                ChangeSetType::Compaction { shard_ver } => Some((scheduled.sequence, shard_ver)),
                 _ => None,
             })
     }
@@ -3091,6 +3129,7 @@ pub trait ApplyObserver: Send {
 pub struct ApplyContext {
     pub(crate) engine: kvengine::Engine,
     pub(crate) router: Option<RaftRouter>, // None in recover mode.
+    pub(crate) schema_scheduler: Option<Scheduler<SchemaTask>>,
     pub exec_log_index: u64,
     pub(crate) exec_log_term: u64,
     // NOTE: `wb` must be `reset` before use.
@@ -3111,11 +3150,13 @@ impl ApplyContext {
     pub fn new(
         engine: kvengine::Engine,
         router: Option<RaftRouter>,
+        schema_scheduler: Option<Scheduler<SchemaTask>>,
         coprocessor_host: Option<CoprocessorHost>,
     ) -> Self {
         Self {
             engine,
             router,
+            schema_scheduler,
             exec_log_index: Default::default(),
             exec_log_term: Default::default(),
             wb: RefCell::new(WriteBatch::default()),
@@ -3638,6 +3679,7 @@ pub mod test_util {
         ApplyContext::new(
             engine,
             Some(RaftRouter::new(peer_sender, store_sender)),
+            None,
             None,
         )
     }
@@ -4302,7 +4344,7 @@ mod tests {
 
         let mut applier = Applier::new_for_test();
         applier.region.mut_region_epoch().set_version(1);
-        let mut ctx = ApplyContext::new(engine.clone(), None, None);
+        let mut ctx = ApplyContext::new(engine.clone(), None, None, None);
         ctx.exec_log_index = 7;
         ctx.exec_log_term = 1;
         applier
@@ -4367,7 +4409,7 @@ mod tests {
         let req = builder.build();
         let cl = crate::store::rlog::CustomRaftLog::new_from_data(req.get_data());
 
-        let mut ctx = ApplyContext::new(engine.clone(), None, None);
+        let mut ctx = ApplyContext::new(engine.clone(), None, None, None);
         ctx.exec_log_index = 7;
         ctx.exec_log_term = 1;
         applier
@@ -4392,7 +4434,7 @@ mod tests {
         let req = builder.build();
         let cl = crate::store::rlog::CustomRaftLog::new_from_data(req.get_data());
 
-        let mut ctx = ApplyContext::new(engine.clone(), None, None);
+        let mut ctx = ApplyContext::new(engine.clone(), None, None, None);
         ctx.exec_log_index = 8;
         ctx.exec_log_term = 1;
         applier
@@ -4441,7 +4483,7 @@ mod tests {
         let req = builder.build();
         let cl = crate::store::rlog::CustomRaftLog::new_from_data(req.get_data());
 
-        let mut ctx = ApplyContext::new(engine, None, None);
+        let mut ctx = ApplyContext::new(engine, None, None, None);
         ctx.exec_log_index = 6;
         ctx.exec_log_term = 1;
 

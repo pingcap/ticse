@@ -233,10 +233,14 @@ impl RaftBatchSystem {
             .pending_capacity(256)
             .create()
             .lazy_build(schema_worker_name);
-        let schema_runner =
-            SchemaRunner::new(meta.get_id(), engines.kv.clone(), self.router.clone());
-        schema_worker.start(schema_runner);
         let schema_scheduler = schema_worker.scheduler();
+        let schema_runner = SchemaRunner::new(
+            meta.get_id(),
+            engines.kv.clone(),
+            self.router.clone(),
+            schema_scheduler.clone(),
+        );
+        schema_worker.start_with_timer(schema_runner);
 
         let read_worker = tikv_util::worker::Worker::new("async-read-worker");
         let read_runner = ReadRunner::new(engines.raft.clone(), self.router.clone());
@@ -334,6 +338,7 @@ impl RaftBatchSystem {
         struct ApplyPoolCtx {
             engine: kvengine::Engine,
             router: RaftRouter,
+            schema_scheduler: Scheduler<SchemaTask>,
             host: CoprocessorHost,
         }
 
@@ -352,6 +357,7 @@ impl RaftBatchSystem {
         let apply_pool_ctx = ApplyPoolCtx {
             engine: ctx.engines.kv.clone(),
             router: ctx.router.clone(),
+            schema_scheduler: ctx.schema_scheduler.clone(),
             host: ctx.coprocessor_host.clone(),
         };
         let apply_pool = tikv_util::yatp_pool::YatpPoolBuilder::new(tikv_util::yatp_pool::DefaultTicker)
@@ -360,7 +366,12 @@ impl RaftBatchSystem {
             .thread_count(1, apply_pool_size, max_apply_pool_size)
             .after_start(move || {
                 tikv_util::thread_group::set_properties(props.clone());
-                let apply_ctx = ApplyContext::new(apply_pool_ctx.engine.clone(), Some(apply_pool_ctx.router.clone()), Some(apply_pool_ctx.host.clone()));
+                let apply_ctx = ApplyContext::new(
+                    apply_pool_ctx.engine.clone(),
+                    Some(apply_pool_ctx.router.clone()),
+                    Some(apply_pool_ctx.schema_scheduler.clone()),
+                    Some(apply_pool_ctx.host.clone()),
+                );
                 APPLY_CTX_STATE.with_borrow_mut(|c| {
                     // this is safe as `after_start` is ensured to be only called once.
                     c.write(apply_ctx);

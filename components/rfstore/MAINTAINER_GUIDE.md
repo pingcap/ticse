@@ -205,6 +205,10 @@ GC worker thread.
 Schema worker thread.
 - `SchemaRunner` checks schema files and storage class metadata.
 - It can request region splits or storage class updates.
+- IA to Standard completion is normally event driven: after apply finishes the
+  storage-class change set, the apply side notifies `SchemaRunner`; proposal
+  callback errors also notify the runner so false inflight entries are removed.
+  The runner's timer is only a low-frequency stuck-transition guard.
 
 Rationale for this layout.
 - Raft loops must stay fast and are isolated from IO and heavy background work.
@@ -960,13 +964,19 @@ Storage class update flow.
 - A change set is built with `STORAGE_CLASS_KEY` property.
 - The proposal is sent to the leader via `StoreMsg::GenerateEngineChangeSet`.
 - On apply, kvengine reloads files for the target storage class.
-- IA to Standard updates acquire a per-store region permit in the schema worker
-  before proposing. Split requests do not consume this permit. The permit is
-  held until the worker observes success, error, or stale schema. If the raft
-  proposal is accepted but the worker times out waiting for the materialized
-  storage class, a small bounded watcher keeps the region counted as inflight
-  until the target spec, stale schema, or watcher timeout is observed. Duplicate
-  tasks for the same region are skipped while the region is counted.
+- IA to Standard updates are admitted by the single-threaded schema worker
+  before proposing. Split requests do not consume this region cap. If the cap is
+  full, the schema task records the full pending region context. The worker does
+  not wait for IA to Standard proposal callbacks after submit; callback errors
+  such as missing regions schedule
+  `SchemaTask::IaToStandardTransitionProposeFailed` so fake inflight entries are
+  removed immediately. When apply finishes an admitted IA to Standard
+  storage-class change, the apply side schedules
+  `SchemaTask::IaToStandardTransitionApplied`; the schema worker confirms the
+  target spec, removes the transiting entry, and immediately drains pending
+  regions. The worker keeps a local transiting-region map, so duplicate tasks
+  for the same region are skipped. A low-frequency timer remains only as a
+  stuck-slot guard and removes entries when the configured wait timeout expires.
 
 Why schema checks live in rfstore.
 - Schema overlap can require region splits at the Raft layer.
