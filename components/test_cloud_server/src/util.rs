@@ -22,8 +22,12 @@ use schema::schema::StorageClassSpec;
 use security::{SecurityConfig, SecurityManager};
 use test_pd_client::TestPdClient;
 use tidb_query_datatype::{Collation, FieldTypeTp, codec::table::TABLE_PREFIX};
-use tikv::storage::mvcc::Key;
+use tikv::storage::{
+    kv::{Engine, SnapContext, Snapshot},
+    mvcc::{CloudReader, Key, Lock},
+};
 use tikv_util::{
+    Either,
     codec::bytes::{decode_bytes, encode_bytes},
     info,
     time::Instant,
@@ -186,6 +190,48 @@ impl RawRegion {
             && self.epoch == other.epoch
             && self.get_leader().id == other.get_leader().id
     }
+}
+
+pub fn scan_locks_from_storage(
+    cluster: &crate::cluster::ServerCluster,
+    region: &RawRegion,
+    start_key: Option<&[u8]>,
+    end_key: Option<&[u8]>,
+    limit: usize,
+) -> (Vec<(Key, Lock)>, bool) {
+    let leader = cluster.leader_of_region(region.id).unwrap();
+    let mut raftkv = cluster
+        .get_raft_kv(cluster.get_server_node_id(leader.store_id).unwrap())
+        .unwrap();
+    let snap_ctx = SnapContext {
+        pb_ctx: &kvrpcpb::Context {
+            region_id: region.id,
+            region_epoch: Some(region.epoch.clone()).into(),
+            peer: Some(leader.clone()).into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let snapshot = raftkv.snapshot(snap_ctx).unwrap();
+    let mut reader = CloudReader::new(snapshot.get_kvengine_snap().unwrap().clone(), false);
+    let (locks, has_remain) = reader
+        .scan_locks_from_storage(
+            start_key.map(Key::from_raw).as_ref(),
+            end_key.map(Key::from_raw).as_ref(),
+            |_| true,
+            limit,
+        )
+        .unwrap();
+    let locks = locks
+        .into_iter()
+        .map(|(key, lock_or_shared_locks)| match lock_or_shared_locks {
+            Either::Left(lock) => (key, lock),
+            Either::Right(shared_locks) => {
+                panic!("unexpected shared locks in storage scan helper: {shared_locks:?}")
+            }
+        })
+        .collect();
+    (locks, has_remain)
 }
 
 impl pd_client::util::RegionLike for RawRegion {
