@@ -2405,7 +2405,8 @@ fn test_cdc_no_write_corresponding_to_lock() {
 
 fn test_cdc_no_write_corresponding_to_lock_impl<F: KvFormat>() {
     let mut suite = TestSuite::new(1, F::TAG);
-    let region_id = suite.cluster.get_region(b"xkey").id;
+    let (region, _) = must_get_stable_region_and_leader(&mut suite, b"xkey");
+    let region_id = region.get_id();
     let mut req = suite.new_changedata_request(region_id);
     req.set_extra_op(ExtraOp::ReadOldValue);
     let (mut req_tx, _, receive_event) = new_event_feed(suite.get_region_cdc_client(region_id));
