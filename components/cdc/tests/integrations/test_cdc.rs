@@ -1051,7 +1051,8 @@ fn test_cdc_batch_size_limit() {
 fn test_cdc_batch_size_limit_impl<F: KvFormat>() {
     let mut suite = TestSuite::new(1, F::TAG);
 
-    let region_id = suite.cluster.get_region(b"xk").id;
+    let (region, _) = must_get_stable_region_and_leader(&mut suite, b"xk");
+    let region_id = region.get_id();
     // Prewrite
     let start_ts = block_on(suite.cluster.pd_client().get_tso()).unwrap();
     let mut m1 = Mutation::default();
@@ -1152,7 +1153,8 @@ fn test_old_value_basic() {
 
 fn test_old_value_basic_impl<F: KvFormat>() {
     let mut suite = TestSuite::new(1, F::TAG);
-    let region_id = suite.cluster.get_region(b"xk").id;
+    let (region, _) = must_get_stable_region_and_leader(&mut suite, b"xk");
+    let region_id = region.get_id();
     let mut req = suite.new_changedata_request(region_id);
     req.set_extra_op(ExtraOp::ReadOldValue);
     let (mut req_tx, event_feed_wrap, receive_event) =
@@ -1318,7 +1320,8 @@ fn test_old_value_multi_changefeeds() {
 
 fn test_old_value_multi_changefeeds_impl<F: KvFormat>() {
     let mut suite = TestSuite::new(1, F::TAG);
-    let region_id = suite.cluster.get_region(b"").id;
+    let (region, _) = must_get_stable_region_and_leader(&mut suite, b"");
+    let region_id = region.get_id();
     let mut req = suite.new_changedata_request(region_id);
     req.set_extra_op(ExtraOp::ReadOldValue);
     let (mut req_tx_1, event_feed_wrap_1, receive_event_1) =
@@ -1418,8 +1421,8 @@ fn test_cdc_resolve_ts_checking_concurrency_manager() {
 
 fn test_cdc_resolve_ts_checking_concurrency_manager_impl<F: KvFormat>() {
     let mut suite = TestSuite::new(1, F::TAG);
-    let region_id = suite.cluster.get_region(b"").id;
-    let leader = suite.cluster.leader_of_region(region_id).unwrap();
+    let (region, leader) = must_get_stable_region_and_leader(&mut suite, b"");
+    let region_id = region.get_id();
     let store_id = leader.get_store_id();
     let cm: ConcurrencyManager = suite.get_txn_concurrency_manager(store_id).unwrap();
     let lock_key = |key: &[u8], ts: u64| {
@@ -1522,7 +1525,8 @@ fn test_cdc_1pc() {
 
 fn test_cdc_1pc_impl<F: KvFormat>() {
     let mut suite = TestSuite::new(1, F::TAG);
-    let region_id = suite.cluster.get_region(b"xkey0").id;
+    let (region, _) = must_get_stable_region_and_leader(&mut suite, b"xkey0");
+    let region_id = region.get_id();
     let req = suite.new_changedata_request(region_id);
     let (mut req_tx, _, receive_event) = new_event_feed(suite.get_region_cdc_client(region_id));
     block_on(req_tx.send((req, WriteFlags::default()))).unwrap();
@@ -1613,7 +1617,8 @@ fn test_old_value_1pc() {
 
 fn test_old_value_1pc_impl<F: KvFormat>() {
     let mut suite = TestSuite::new(1, F::TAG);
-    let region_id = suite.cluster.get_region(b"").id;
+    let (region, _) = must_get_stable_region_and_leader(&mut suite, b"");
+    let region_id = region.get_id();
     let mut req = suite.new_changedata_request(region_id);
     req.set_extra_op(ExtraOp::ReadOldValue);
     let (mut req_tx, _, receive_event) = new_event_feed(suite.get_region_cdc_client(region_id));
@@ -1847,7 +1852,8 @@ fn test_old_value_cache_hit_pessimistic() {
 fn test_old_value_cache_hit_pessimistic_impl<F: KvFormat>() {
     let mut suite = TestSuite::new(1, F::TAG);
     let scheduler = suite.endpoints.values().next().unwrap().clone();
-    let region_id = suite.cluster.get_region(b"xkey0").id;
+    let (region, _) = must_get_stable_region_and_leader(&mut suite, b"xkey0");
+    let region_id = region.get_id();
     let mut req = suite.new_changedata_request(region_id);
     req.set_extra_op(ExtraOp::ReadOldValue);
     let (mut req_tx, event_feed_wrap, receive_event) =
@@ -2077,7 +2083,8 @@ fn test_cdc_scan_ignore_gc_fence_impl<F: KvFormat>() {
     // This case is similar to `test_cdc_scan` but constructs a case with GC Fence.
     let mut suite = TestSuite::new(1, F::TAG);
 
-    let region_id = suite.cluster.get_region(b"xkey1").id;
+    let (region, _) = must_get_stable_region_and_leader(&mut suite, b"xkey1");
+    let region_id = region.get_id();
     let (key, v1, v2) = (b"xkey1", b"value1", b"value2");
 
     // Write two versions to the key.
@@ -2163,7 +2170,8 @@ fn test_cdc_extract_rollback_if_gc_fence_set() {
 fn test_cdc_extract_rollback_if_gc_fence_set_impl<F: KvFormat>() {
     let mut suite = TestSuite::new(1, F::TAG);
 
-    let region_id = suite.cluster.get_region(b"xkey").id;
+    let (region, _) = must_get_stable_region_and_leader(&mut suite, b"xkey");
+    let region_id = region.get_id();
     let req = suite.new_changedata_request(region_id);
     let (mut req_tx, _, receive_event) = new_event_feed(suite.get_region_cdc_client(region_id));
     block_on(req_tx.send((req, WriteFlags::default()))).unwrap();
@@ -2457,7 +2465,8 @@ fn test_cdc_write_rollback_when_no_lock() {
 
 fn test_cdc_write_rollback_when_no_lock_impl<F: KvFormat>() {
     let mut suite = TestSuite::new(1, F::TAG);
-    let region_id = suite.cluster.get_region(b"").id;
+    let (region, _) = must_get_stable_region_and_leader(&mut suite, b"");
+    let region_id = region.get_id();
     let mut req = suite.new_changedata_request(region_id);
     req.set_extra_op(ExtraOp::ReadOldValue);
     let (mut req_tx, _, receive_event) = new_event_feed(suite.get_region_cdc_client(region_id));
@@ -2645,7 +2654,8 @@ fn test_filter_loop() {
 
 fn test_filter_loop_impl<F: KvFormat>() {
     let mut suite = TestSuite::new(1, F::TAG);
-    let region_id = suite.cluster.get_region(b"xk").id;
+    let (region, _) = must_get_stable_region_and_leader(&mut suite, b"xk");
+    let region_id = region.get_id();
     let mut req = suite.new_changedata_request(region_id);
     req.set_extra_op(ExtraOp::ReadOldValue);
     req.set_filter_loop(true);
@@ -2883,7 +2893,8 @@ fn test_flashback() {
 #[test]
 fn test_cdc_filter_key_range() {
     let mut suite = TestSuite::new(1, ApiVersion::V2);
-    let region_id = suite.cluster.get_region(b"xkey0").id;
+    let (region, _) = must_get_stable_region_and_leader(&mut suite, b"xkey0");
+    let region_id = region.get_id();
 
     let req = suite.new_changedata_request(region_id);
 
