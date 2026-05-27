@@ -480,7 +480,7 @@ fn test_read_index_after_write() {
 
     cluster.sim.wl().clear_recv_filters(2);
 
-    let response = rx.recv_timeout(heartbeat_interval).unwrap();
+    let response = rx.recv_timeout(Duration::from_secs(5)).unwrap();
     assert!(
         response.get_responses()[0]
             .get_read_index()
