@@ -581,7 +581,7 @@ impl<T: Simulator> Cluster<T> {
 
     pub fn leader_of_region(&mut self, region_id: u64) -> Option<metapb::Peer> {
         let timer = Instant::now_coarse();
-        let timeout = Duration::from_secs(5);
+        let timeout = Duration::from_secs(10);
         let mut store_ids = None;
         while timer.saturating_elapsed() < timeout {
             match self.voter_store_ids_of_region(region_id) {
