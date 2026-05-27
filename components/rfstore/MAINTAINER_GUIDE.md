@@ -960,6 +960,13 @@ Storage class update flow.
 - A change set is built with `STORAGE_CLASS_KEY` property.
 - The proposal is sent to the leader via `StoreMsg::GenerateEngineChangeSet`.
 - On apply, kvengine reloads files for the target storage class.
+- IA to Standard updates acquire a per-store region permit in the schema worker
+  before proposing. Split requests do not consume this permit. The permit is
+  held until the worker observes success, error, or stale schema. If the raft
+  proposal is accepted but the worker times out waiting for the materialized
+  storage class, a small bounded watcher keeps the region counted as inflight
+  until the target spec, stale schema, or watcher timeout is observed. Duplicate
+  tasks for the same region are skipped while the region is counted.
 
 Why schema checks live in rfstore.
 - Schema overlap can require region splits at the Raft layer.

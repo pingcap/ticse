@@ -2115,6 +2115,7 @@ impl Peer {
                 encryption_key: self.encryption_key.clone(),
                 reload_snap: None,
                 prepare_type: FilePrepareType::Local, // reset by snapshot
+                ia_to_standard_transition: false,
             });
         }
     }
@@ -2538,9 +2539,11 @@ impl PreprocessRef<'_> {
             }
             self.preprocess_restore_shard(ctx, entry, &mut cs);
         }
-        let (reload_snap, prepare_type) = {
+        let (reload_snap, prepare_type, ia_to_standard_transition) = {
             let shard_meta = self.mut_shard_meta();
+            let old_sc_spec = shard_meta.get_storage_class_spec();
             shard_meta.apply_change_set(&cs);
+            let new_sc_spec = shard_meta.get_storage_class_spec();
             info!(
                 "shard meta apply change set {:?}", &cs;
                 "region" => tag,
@@ -2559,6 +2562,10 @@ impl PreprocessRef<'_> {
                 None
             };
             let prepare_type = FilePrepareType::from_shard_meta(shard_meta);
+            let ia_to_standard_transition = !cs.get_property_key().is_empty()
+                && cs.get_property_key() == STORAGE_CLASS_KEY
+                && old_sc_spec.can_be_ia()
+                && !new_sc_spec.can_be_ia();
             if ctx.cfg.enable_kv_engine_meta_diff {
                 write_engine_meta_diff(
                     ctx.raft,
@@ -2571,7 +2578,7 @@ impl PreprocessRef<'_> {
             } else {
                 write_engine_meta(ctx.raft_wb, peer_id, shard_meta);
             }
-            (reload_snap, prepare_type)
+            (reload_snap, prepare_type, ia_to_standard_transition)
         };
         // If encryption meta is updated, update the in-memory encryption key
         // immediately at the preprocess stage.
@@ -2630,6 +2637,7 @@ impl PreprocessRef<'_> {
             encryption_key,
             reload_snap,
             prepare_type,
+            ia_to_standard_transition,
         });
         PreprocessResult::Ok
     }

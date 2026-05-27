@@ -1089,6 +1089,14 @@ Why:
   `kvengine.ia.io-rate-limiter-refill-period`; it defaults to `100ms` and
   is not online configurable.
   Set it to `10ms` to keep the old hard-coded burst window.
+- IA to Standard storage-class materialization has a separate per-process
+  limiter under `kvengine.ia`: `ia-to-standard-transition-max-throughput`
+  caps remote full-file reads, `ia-to-standard-transition-max-regions`
+  bounds concurrent regions, and `ia-to-standard-transition-wait-timeout`
+  bounds each region wait. The remote-read limiter is charged at file granularity
+  using DFS file size before the full-file read starts. The region limiter also
+  tracks active region IDs so duplicated schema-worker tasks do not propose the
+  same transition concurrently.
 - Stores a local "meta file" for quick access to table metadata.
 
 Why:
@@ -1169,6 +1177,8 @@ Why:
 - IA has separate remote-read and local-write throughput limiters under `ia`.
   Use those when the goal is to protect online traffic by slowing IA without
   slowing non-IA DFS materialization.
+- IA to Standard transition reads use an extra file-level limiter before DFS load
+  memory is acquired, so throttling does not hold DFS load memory while sleeping.
 - Currently only S3 backend is supported.
 
 ### 25.3 Low Space Threshold

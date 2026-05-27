@@ -322,6 +322,9 @@ const IA_DYNAMIC_CACHE_CAPACITY_DEF: bool = false;
 const IA_CACHE_CAP_TO_TOTAL_DATA_SIZE_RATIO_DEF: f64 = 0.2; // 20%
 const IA_REMOTE_READ_MAX_THROUGHPUT_DEF: ReadableSize = ReadableSize::mb(500);
 const IA_LOCAL_WRITE_MAX_THROUGHPUT_DEF: ReadableSize = ReadableSize::mb(500);
+const IA_TO_STANDARD_TRANSITION_MAX_THROUGHPUT_DEF: ReadableSize = ReadableSize::mb(100);
+const IA_TO_STANDARD_TRANSITION_MAX_REGIONS_DEF: usize = 4;
+const IA_TO_STANDARD_TRANSITION_WAIT_TIMEOUT_DEF: Duration = Duration::from_secs(60 * 60);
 
 const MAIN_QUEUE_CAPACITY_FACTOR: i64 = 10; // Main queue is 10x larger than small queue.
 
@@ -595,6 +598,9 @@ pub struct IaConfig {
     pub local_write_max_throughput: ReadableSize,
     #[online_config(skip)]
     pub io_rate_limiter_refill_period: ReadableDuration,
+    pub ia_to_standard_transition_max_throughput: ReadableSize,
+    pub ia_to_standard_transition_max_regions: usize,
+    pub ia_to_standard_transition_wait_timeout: ReadableDuration,
 }
 
 impl Default for IaConfig {
@@ -617,6 +623,11 @@ impl Default for IaConfig {
             remote_read_max_throughput: IA_REMOTE_READ_MAX_THROUGHPUT_DEF,
             local_write_max_throughput: IA_LOCAL_WRITE_MAX_THROUGHPUT_DEF,
             io_rate_limiter_refill_period: ReadableDuration(IA_IO_RATE_LIMITER_REFILL_PERIOD_DEF),
+            ia_to_standard_transition_max_throughput: IA_TO_STANDARD_TRANSITION_MAX_THROUGHPUT_DEF,
+            ia_to_standard_transition_max_regions: IA_TO_STANDARD_TRANSITION_MAX_REGIONS_DEF,
+            ia_to_standard_transition_wait_timeout: ReadableDuration(
+                IA_TO_STANDARD_TRANSITION_WAIT_TIMEOUT_DEF,
+            ),
         }
     }
 }

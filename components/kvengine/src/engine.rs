@@ -38,7 +38,7 @@ use crate::{
     apply::ChangeSet,
     config::PerKeyspaceConfig,
     context::{IaCtx, PrepareType},
-    ia::manager::IaManager,
+    ia::{manager::IaManager, transition::IaToStandardTransitionLimiter},
     limiter::{DfsLoadLimiter, StoreLimiter},
     meta::ShardMeta,
     metrics::{ENGINE_FREE_MEM_BYTES_HISTOGRAM, PREPARE_COUNTER_VEC},
@@ -212,6 +212,11 @@ impl Engine {
             encryption_key_manager,
             txn_chunk_mgr,
             ia_ctx,
+            ia_to_standard_transition_limiter: IaToStandardTransitionLimiter::new(
+                config.ia.ia_to_standard_transition_max_throughput,
+                config.ia.ia_to_standard_transition_max_regions,
+                config.ia.ia_to_standard_transition_wait_timeout.0,
+            ),
             schema_files: Arc::new(DashMap::new()),
             dfs_load_limiter,
             available_space_bytes: AtomicU64::new(u64::MAX),
@@ -491,6 +496,7 @@ pub struct EngineCore {
     pub(crate) encryption_key_manager: Arc<EncryptionKeyManager>,
     pub(crate) txn_chunk_mgr: TxnChunkManager,
     pub(crate) ia_ctx: IaCtx,
+    pub(crate) ia_to_standard_transition_limiter: IaToStandardTransitionLimiter,
     pub(crate) files_in_blacklist: Arc<HashSet<u64>>,
     pub(crate) schema_files: Arc<DashMap<u64, SchemaFile>>,
     pub(crate) dfs_load_limiter: DfsLoadLimiter,
@@ -1345,6 +1351,12 @@ impl EngineCore {
 
     pub fn ia_ctx(&self) -> &IaCtx {
         &self.ia_ctx
+    }
+
+    /// Returns the per-store limiter used by IA to Standard storage-class
+    /// materialization.
+    pub fn ia_to_standard_transition_limiter(&self) -> IaToStandardTransitionLimiter {
+        self.ia_to_standard_transition_limiter.clone()
     }
 
     pub fn get_txn_chunk_manager(&self) -> TxnChunkManager {

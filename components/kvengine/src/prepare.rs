@@ -57,6 +57,7 @@ use crate::{
 pub struct PrepareOpts<'a> {
     pub use_direct_io: bool,
     pub prepare_type: FilePrepareType,
+    pub ia_to_standard_transition: bool,
     // The snap contains the current files that need to be reloaded.
     pub reload_snap: Option<kvenginepb::Snapshot>,
     pub table_filter: Option<LoadTableFilterFn>,
@@ -181,6 +182,12 @@ impl EngineCore {
                 txn_chunk_manager::TxnChunkManagerConfig::default(),
             ),
             ia_ctx: IaCtx::Disabled,
+            ia_to_standard_transition_limiter:
+                crate::ia::transition::IaToStandardTransitionLimiter::new(
+                    tikv_util::config::ReadableSize::mb(100),
+                    4,
+                    std::time::Duration::from_secs(60 * 60),
+                ),
             files_in_blacklist: Arc::new(HashSet::default()),
             schema_files: Arc::new(DashMap::new()),
             dfs_load_limiter,
@@ -202,6 +209,7 @@ impl EngineCore {
         let PrepareOpts {
             use_direct_io,
             prepare_type,
+            ia_to_standard_transition,
             reload_snap,
             table_filter,
             encryption_key,
@@ -400,6 +408,7 @@ impl EngineCore {
             &mut cs,
             use_direct_io,
             prepare_type,
+            ia_to_standard_transition,
             encryption_key.clone(),
             meta_pack_reader,
         )?;
@@ -466,6 +475,7 @@ impl EngineCore {
         cs: &mut ChangeSet,
         use_direct_io: bool,
         shard_prepare_type: FilePrepareType,
+        ia_to_standard_transition: bool,
         encryption_key: Option<EncryptionKey>,
         meta_pack_reader: Option<&MetaPackReader>,
     ) -> Result<()> {
@@ -576,6 +586,8 @@ impl EngineCore {
                     tag,
                     table_meta_file,
                     current_ts,
+                    ia_to_standard_transition,
+                    self.ia_to_standard_transition_limiter.clone(),
                     tx,
                 ),
                 runtime,
@@ -605,21 +617,42 @@ impl EngineCore {
         tag: ShardTag,
         table_meta_file: Option<Arc<dyn File>>,
         current_ts: Option<u64>,
+        ia_to_standard_transition: bool,
+        ia_to_standard_transition_limiter: crate::ia::transition::IaToStandardTransitionLimiter,
         tx: tikv_util::mpsc::Sender<Result<LoadRemoteResult>>,
     ) {
-        let task = async {
+        let res = async {
+            let is_transition_local_load =
+                ia_to_standard_transition && matches!(&prepare_type, FilePrepareType::Local);
+            let transition_file_size = if is_transition_local_load {
+                Some(fs.size(id, opts.with_type(fm.file_type)).await?)
+            } else {
+                None
+            };
+            if let Some(total) = transition_file_size {
+                ia_to_standard_transition_limiter
+                    .throttle_remote_read(total)
+                    .await;
+            }
             let permit = dfs_load_limiter.acquire_permit().await;
             let memory_guard = if matches!(&prepare_type, FilePrepareType::Local) {
-                match fs.size(id, opts.with_type(fm.file_type)).await {
-                    Ok(total) => Some(dfs_load_limiter.acquire_memory_blocking(total).await),
-                    Err(err) => {
-                        warn!(
-                            "failed to get dfs file size, fallback to unbounded loading";
-                            "file_id" => id,
-                            "err" => ?err
-                        );
-                        None
-                    }
+                let total = match transition_file_size {
+                    Some(total) => Some(total),
+                    None => match fs.size(id, opts.with_type(fm.file_type)).await {
+                        Ok(total) => Some(total),
+                        Err(err) => {
+                            warn!(
+                                "failed to get dfs file size, fallback to unbounded loading";
+                                "file_id" => id,
+                                "err" => ?err
+                            );
+                            None
+                        }
+                    },
+                };
+                match total {
+                    Some(total) => Some(dfs_load_limiter.acquire_memory_blocking(total).await),
+                    None => None,
                 }
             } else {
                 None
@@ -649,17 +682,16 @@ impl EngineCore {
                     .await
                 }
             };
-            (res, permit, memory_guard)
-        };
-
-        let (res, permit, memory_guard) = task.await;
-        let _ = tx.send(res.map(|prepared| LoadRemoteResult {
-            id,
-            fm,
-            prepared,
-            permit,
-            memory_guard,
-        }));
+            res.map(|prepared| LoadRemoteResult {
+                id,
+                fm,
+                prepared,
+                permit,
+                memory_guard,
+            })
+        }
+        .await;
+        let _ = tx.send(res);
         // memory_guard will be passed to recv_file_data and released
         // after file processing
     }
@@ -750,6 +782,7 @@ impl EngineCore {
             &mut cs,
             use_direct_io,
             FilePrepareType::Local,
+            false,
             shard.get_encryption_key(),
             None,
         )?;
@@ -1597,8 +1630,9 @@ mod tests {
                             &mut cs,
                             false, // use_direct_io
                             FilePrepareType::Local,
-                            None, // encryption_key
-                            None, // meta_pack_reader
+                            false, // ia_to_standard_transition
+                            None,  // encryption_key
+                            None,  // meta_pack_reader
                         )
                     })
                 })

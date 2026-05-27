@@ -2464,10 +2464,12 @@ impl<'a> StoreMsgHandler<'a> {
         // Then send it to the router to create a raft log then propose this log,
         // replicate to followers.
         let id = change_set.get_shard_id();
-        let peer_msg = PeerMsg::GenerateEngineChangeSet(change_set, cb);
-        // If the region is not found, there is no need to handle the engine meta
-        // change, so we can ignore not found error.
-        self.ctx.global.router.send(id, peer_msg);
+        // GenerateEngineChangeSet callers wait for the callback, so delivery
+        // failures must be reported instead of being silently dropped.
+        self.ctx
+            .global
+            .router
+            .send_engine_change_set(id, change_set, cb);
     }
 
     fn on_propose_engine_change_set(

@@ -497,6 +497,32 @@ lazy_static! {
             &["type"]
         )
         .unwrap();
+    pub static ref ENGINE_IA_TO_STANDARD_TRANSITION_REGION_PENDING: IntGauge = register_int_gauge!(
+        "kv_engine_ia_to_standard_transition_region_pending",
+        "Number of IA to Standard transition regions waiting for the per-store region permit",
+    )
+    .unwrap();
+    pub static ref ENGINE_IA_TO_STANDARD_TRANSITION_REGION_INFLIGHT: IntGauge = register_int_gauge!(
+        "kv_engine_ia_to_standard_transition_region_inflight",
+        "Number of IA to Standard transition regions currently inflight",
+    )
+    .unwrap();
+    pub static ref ENGINE_IA_TO_STANDARD_TRANSITION_REGION_FINISHED: IntCounterVec = register_int_counter_vec!(
+        "kv_engine_ia_to_standard_transition_region_finished_total",
+        "Counter of IA to Standard transition regions finished by result",
+        &["result"],
+    )
+    .unwrap();
+    pub static ref ENGINE_IA_TO_STANDARD_TRANSITION_REMOTE_READ_BYTES: IntCounter = register_int_counter!(
+        "kv_engine_ia_to_standard_transition_remote_read_bytes_total",
+        "Total remote read bytes admitted by the IA to Standard transition limiter. The value is based on DFS file size before the remote read starts.",
+    )
+    .unwrap();
+    pub static ref ENGINE_IA_TO_STANDARD_TRANSITION_REMOTE_READ_THROTTLE_DURATION: Counter = register_counter!(
+        "kv_engine_ia_to_standard_transition_remote_read_throttle_duration_seconds",
+        "Total time spent throttling IA to Standard transition remote reads",
+    )
+    .unwrap();
     pub static ref ENGINE_IA_SYNC_READ_COUNTER: IntCounter = register_int_counter!(
         "kv_engine_ia_sync_read_counter",
         "Counter of sync read IA segments",
