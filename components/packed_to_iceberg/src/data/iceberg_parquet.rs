@@ -2,6 +2,7 @@
 
 use std::{
     collections::HashMap,
+    future::Future,
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -21,26 +22,18 @@ use iceberg::{
         Summary as IcebergSpecSummary, TableMetadata as IcebergSpecTableMetadata,
     },
 };
+use tokio::sync::mpsc;
 use url::Url;
 use uuid::Uuid;
 
-use crate::{ErrorKind, Result, ResultContext, context::PackedExportIo};
-
-async fn read_staged_iceberg_bytes(
-    file_io: &iceberg::io::FileIO,
-    staged_location: &str,
-) -> Result<Bytes> {
-    file_io
-        .new_input(staged_location)
-        .with_context(format_args!(
-            "failed to reopen iceberg staging output {staged_location}"
-        ))?
-        .read()
-        .await
-        .with_context(format_args!(
-            "failed to read staged iceberg avro bytes from {staged_location}"
-        ))
-}
+use super::{
+    DataFilePartResult, DataFilePipelineWorkEvent, ParquetFileStat, PipelinePerfEvent,
+    PipelinePerfEventKind, ScannedDataBatch, empty_arrow_batch, scan::ScannedShardBatch,
+};
+use crate::{
+    ErrorKind, Result, ResultContext, Schemas,
+    context::{PackedExportIo, PackedExportTablePublishedEvent},
+};
 
 /// Minimal persisted object facts returned after writing one Iceberg file.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -117,11 +110,6 @@ impl From<PublishedIcebergTableFacts> for IcebergMetadataFileFacts {
 pub struct IcebergSnapshotManifestFacts {
     pub manifest_file: WrittenIcebergObject,
     pub manifest_list_file: WrittenIcebergObject,
-}
-
-struct WrittenManifestFile {
-    object: WrittenIcebergObject,
-    manifest_file: IcebergSpecManifestFile,
 }
 
 /// Extra table-metadata construction used by the packed export path.
@@ -330,64 +318,225 @@ fn added_manifest_entry(
     }
 }
 
-pub(super) struct TableExportContext {
+fn send_write_event(
+    sender: &mpsc::UnboundedSender<Result<DataFilePipelineWorkEvent>>,
+    event: DataFilePipelineWorkEvent,
+) -> Result<()> {
+    sender.send(Ok(event)).map_err(|err| {
+        ErrorKind::RawMessage(format!(
+            "data file write event receiver closed: {:?}",
+            err.0
+        ))
+        .into()
+    })
+}
+
+async fn read_staged_iceberg_bytes(
+    file_io: &iceberg::io::FileIO,
+    staged_location: &str,
+) -> Result<Bytes> {
+    file_io
+        .new_input(staged_location)
+        .with_context(format_args!(
+            "failed to reopen iceberg staging output {staged_location}"
+        ))?
+        .read()
+        .await
+        .with_context(format_args!(
+            "failed to read staged iceberg avro bytes from {staged_location}"
+        ))
+}
+
+struct WrittenManifestFile {
+    object: WrittenIcebergObject,
+    manifest_file: IcebergSpecManifestFile,
+}
+
+/// Object writer for Iceberg Parquet data files and metadata artifacts.
+///
+/// This type owns the object-location rules and the mutable table metadata.
+/// Callers use it through the small write/publish API rather than reading its
+/// fields directly.
+pub(super) struct IcebergParquetWriter {
+    io: Arc<PackedExportIo>,
+    cluster_id: u64,
+    table_root: IcebergTableLocation,
     metadata: IcebergSpecTableMetadata,
 }
 
-impl TableExportContext {
-    pub(super) fn new(metadata: IcebergSpecTableMetadata) -> Self {
-        Self { metadata }
+impl IcebergParquetWriter {
+    /// Create a writer rooted at one Iceberg table location.
+    pub(super) fn new(
+        io: Arc<PackedExportIo>,
+        cluster_id: u64,
+        table_root: IcebergTableLocation,
+        metadata: IcebergSpecTableMetadata,
+    ) -> Self {
+        Self {
+            io,
+            cluster_id,
+            table_root,
+            metadata,
+        }
     }
 
-    fn append_snapshot_files(
-        &mut self,
-        descriptors: &[IcebergSpecDataFile],
-    ) -> Result<IcebergSpecTableMetadata> {
-        self.metadata = self.metadata.with_append_snapshot_files(descriptors)?;
-        Ok(self.metadata.clone())
+    /// Return an owned write task for one scanned shard batch.
+    ///
+    /// The returned future captures only object-write state, so spawning it
+    /// cannot borrow or mutate the metadata owned by this writer.
+    pub(super) fn put_data_file(
+        &self,
+        sender: mpsc::UnboundedSender<Result<DataFilePipelineWorkEvent>>,
+        scanned: ScannedShardBatch,
+    ) -> impl Future<Output = Result<()>> + Send + 'static {
+        let ScannedShardBatch {
+            shard_id,
+            shard_data_sequence,
+            batch_idx,
+            scanned,
+        } = scanned;
+        let data_location = self.table_root.data_location_for_shard_data(
+            self.cluster_id,
+            shard_id,
+            shard_data_sequence,
+            batch_idx,
+        );
+        let io = self.io.clone();
+
+        async move {
+            Self::put_data_file_at_location(io, sender, data_location, shard_id, batch_idx, scanned)
+                .await
+        }
     }
-}
 
-pub(super) struct MetadataStage {
-    io: Arc<PackedExportIo>,
-    context: TableExportContext,
-}
+    async fn put_data_file_at_location(
+        io: Arc<PackedExportIo>,
+        sender: mpsc::UnboundedSender<Result<DataFilePipelineWorkEvent>>,
+        data_location: ObjectLocation,
+        shard_id: u64,
+        batch_idx: usize,
+        scanned: ScannedDataBatch,
+    ) -> Result<()> {
+        send_write_event(
+            &sender,
+            DataFilePipelineWorkEvent::Perf(PipelinePerfEvent::new(
+                PipelinePerfEventKind::ParquetEncodeStarted {
+                    shard_id,
+                    batch_index: batch_idx,
+                },
+            )),
+        )?;
+        let parquet = scanned.batch.encode_parquet_bytes()?;
+        let parquet_bytes = u64::try_from(parquet.bytes.len()).with_context(format_args!(
+            "failed to report encoded parquet size for shard {shard_id} batch {batch_idx}"
+        ))?;
+        send_write_event(
+            &sender,
+            DataFilePipelineWorkEvent::Perf(PipelinePerfEvent::new(
+                PipelinePerfEventKind::ParquetEncodeFinished {
+                    shard_id,
+                    batch_index: batch_idx,
+                    parquet_bytes,
+                },
+            )),
+        )?;
+        send_write_event(
+            &sender,
+            DataFilePipelineWorkEvent::Perf(PipelinePerfEvent::new(
+                PipelinePerfEventKind::DfsWriteStarted {
+                    shard_id,
+                    batch_index: batch_idx,
+                    parquet_bytes,
+                },
+            )),
+        )?;
+        let parquet_facts = io
+            .write_parquet_object(&parquet, data_location.key())
+            .await?;
+        send_write_event(
+            &sender,
+            DataFilePipelineWorkEvent::Perf(PipelinePerfEvent::new(
+                PipelinePerfEventKind::DfsWriteFinished {
+                    shard_id,
+                    batch_index: batch_idx,
+                    parquet_bytes: parquet_facts.file_size_bytes,
+                },
+            )),
+        )?;
 
-impl MetadataStage {
-    pub(super) fn new(io: Arc<PackedExportIo>, context: TableExportContext) -> Self {
-        Self { io, context }
+        let stat = ParquetFileStat {
+            shard_id,
+            batch_index: batch_idx,
+            row_count: scanned.row_count,
+            parquet_bytes: parquet_facts.file_size_bytes,
+        };
+        send_write_event(
+            &sender,
+            DataFilePipelineWorkEvent::DataFileWritten(DataFilePartResult {
+                descriptor: parquet_facts.describe_at_location(data_location.location())?,
+                stat,
+            }),
+        )?;
+        Ok(())
     }
 
-    pub(super) async fn export_metadata(
+    async fn put_empty_data_file(&self, schema: Arc<Schemas>) -> Result<IcebergSpecDataFile> {
+        let data_location = self
+            .table_root
+            .data_location_for_placeholder(self.cluster_id);
+        let parquet = empty_arrow_batch(schema)?.encode_parquet_bytes()?;
+        let parquet_facts = self
+            .io
+            .write_parquet_object(&parquet, data_location.key())
+            .await?;
+        parquet_facts.describe_at_location(data_location.location())
+    }
+
+    async fn put_meta(
         &mut self,
         descriptors: Vec<IcebergSpecDataFile>,
         statistics: PackedExportTableStatistics,
     ) -> Result<PublishedIcebergTableFacts> {
-        let appended = self.context.append_snapshot_files(&descriptors)?;
+        self.metadata = self.metadata.with_append_snapshot_files(&descriptors)?;
+        let metadata = self.metadata.clone();
 
-        self.write_snapshot_manifest_files(&appended, &descriptors)
+        self.write_snapshot_manifest_files(&metadata, &descriptors)
             .await?;
-        let metadata_facts = self.write_metadata(&appended).await?;
+        let metadata_facts = self.write_metadata_file(&metadata).await?;
         Ok(PublishedIcebergTableFacts {
             metadata_file: metadata_facts.metadata_file,
             statistics,
         })
     }
 
-    fn io(&self) -> Arc<PackedExportIo> {
-        self.io.clone()
+    /// Publish completed data files and write the table metadata artifacts.
+    pub(super) async fn publish(
+        &mut self,
+        mut descriptors: Vec<IcebergSpecDataFile>,
+        schema: Arc<Schemas>,
+    ) -> Result<(PackedExportTablePublishedEvent, PublishedIcebergTableFacts)> {
+        if descriptors.is_empty() {
+            descriptors.push(self.put_empty_data_file(schema).await?);
+        }
+
+        let statistics = PackedExportTableStatistics::from_data_files(&descriptors)?;
+        let facts = self.put_meta(descriptors.clone(), statistics).await?;
+        let published = PackedExportTablePublishedEvent {
+            descriptors: descriptors.clone(),
+            statistics: facts.statistics.clone(),
+            metadata_file: facts.metadata_file.clone(),
+        };
+        Ok((published, facts))
     }
 
-    /// Write the first table metadata JSON to object storage.
-    pub async fn write_metadata(
-        &mut self,
+    /// Write the current table metadata JSON to object storage.
+    async fn write_metadata_file(
+        &self,
         metadata: &IcebergSpecTableMetadata,
     ) -> Result<IcebergMetadataFileFacts> {
-        let metadata_location = IcebergTableLocation::new(
-            self.io()
-                .object_location_from_location(metadata.location())?,
-        )
-        .metadata_location();
+        let metadata_location =
+            IcebergTableLocation::new(self.io.object_location_from_location(metadata.location())?)
+                .metadata_location();
         let json_bytes =
             serde_json::to_vec(metadata)
                 .map(Bytes::from)
@@ -404,10 +553,9 @@ impl MetadataStage {
         })
     }
 
-    /// Write the first manifest file and manifest-list avro for this table's
-    /// current snapshot when it references several data files.
-    pub async fn write_snapshot_manifest_files(
-        &mut self,
+    /// Write the manifest file and manifest-list avro for the current snapshot.
+    async fn write_snapshot_manifest_files(
+        &self,
         metadata: &IcebergSpecTableMetadata,
         added_data_files: &[IcebergSpecDataFile],
     ) -> Result<IcebergSnapshotManifestFacts> {
@@ -439,16 +587,14 @@ impl MetadataStage {
     }
 
     async fn write_snapshot_manifest_file(
-        &mut self,
+        &self,
         metadata: &IcebergSpecTableMetadata,
         snapshot: &IcebergSpecSnapshot,
         added_data_files: &[IcebergSpecDataFile],
     ) -> Result<WrittenManifestFile> {
-        let manifest_location = IcebergTableLocation::new(
-            self.io()
-                .object_location_from_location(metadata.location())?,
-        )
-        .manifest_location();
+        let manifest_location =
+            IcebergTableLocation::new(self.io.object_location_from_location(metadata.location())?)
+                .manifest_location();
         let manifest_location_string = manifest_location.location();
         let manifest = metadata.manifest_for_snapshot_added_files(snapshot, added_data_files)?;
         let (manifest_bytes, manifest_file) = self
@@ -465,13 +611,13 @@ impl MetadataStage {
     }
 
     async fn write_snapshot_manifest_list_file(
-        &mut self,
+        &self,
         metadata: &IcebergSpecTableMetadata,
         snapshot: &IcebergSpecSnapshot,
         manifest_file: IcebergSpecManifestFile,
     ) -> Result<WrittenIcebergObject> {
         let manifest_list_location = self
-            .io()
+            .io
             .object_location_from_location(snapshot.manifest_list())?;
         let manifest_list_bytes = self
             .stage_manifest_list_avro(metadata, snapshot, manifest_file)
@@ -481,7 +627,7 @@ impl MetadataStage {
     }
 
     async fn write_iceberg_object(
-        &mut self,
+        &self,
         object_location: ObjectLocation,
         bytes: Bytes,
         object_kind: &str,
@@ -491,7 +637,7 @@ impl MetadataStage {
         let file_size_bytes = u64::try_from(bytes.len()).with_context(format_args!(
             "failed to report size for iceberg {object_kind} object {object_key}"
         ))?;
-        self.io().put_object(object_key.clone(), bytes).await?;
+        self.io.put_object(object_key.clone(), bytes).await?;
 
         Ok(WrittenIcebergObject {
             object_key,
@@ -501,7 +647,7 @@ impl MetadataStage {
     }
 
     async fn stage_manifest_avro(
-        &mut self,
+        &self,
         manifest: IcebergSpecManifest,
         snapshot_id: i64,
         manifest_location: &str,
@@ -528,7 +674,7 @@ impl MetadataStage {
     }
 
     async fn stage_manifest_list_avro(
-        &mut self,
+        &self,
         metadata: &IcebergSpecTableMetadata,
         snapshot: &IcebergSpecSnapshot,
         manifest_file: IcebergSpecManifestFile,
@@ -571,7 +717,7 @@ impl MetadataStage {
         read_staged_iceberg_bytes(&file_io, &staged_location).await
     }
 
-    fn iceberg_memory_file_io(&mut self) -> Result<iceberg::io::FileIO> {
+    fn iceberg_memory_file_io(&self) -> Result<iceberg::io::FileIO> {
         IcebergFileIOBuilder::new("memory")
             .build()
             .with_context("failed to build in-memory iceberg file io for avro staging")
@@ -789,14 +935,14 @@ impl IcebergTableLocation {
         )
     }
 
-    fn metadata_location(&self) -> ObjectLocation {
+    pub(super) fn metadata_location(&self) -> ObjectLocation {
         self.child_location(
             "metadata",
             &format!("00000-{}.metadata.json", Uuid::new_v4()),
         )
     }
 
-    fn manifest_location(&self) -> ObjectLocation {
+    pub(super) fn manifest_location(&self) -> ObjectLocation {
         self.child_location("metadata", &format!("{}-m0.avro", Uuid::new_v4()))
     }
 
@@ -857,10 +1003,18 @@ mod tests {
             .unwrap()
     }
 
-    fn test_metadata_stage(ctx: &PackedExportContext, table_location_key: &str) -> MetadataStage {
+    fn test_parquet_writer(
+        ctx: &PackedExportContext,
+        table_location_key: &str,
+    ) -> IcebergParquetWriter {
         let table_location = ctx.io().object_location(table_location_key).unwrap();
         let metadata = test_orders_table_metadata(&table_location.location());
-        MetadataStage::new(ctx.io(), TableExportContext::new(metadata))
+        IcebergParquetWriter::new(
+            ctx.io(),
+            0,
+            IcebergTableLocation::new(table_location),
+            metadata,
+        )
     }
 
     #[test]
@@ -972,8 +1126,8 @@ mod tests {
         let dfs = Arc::new(MockObjectDfs::new());
         let ctx = test_io_context(dfs.clone());
 
-        let mut metadata_stage = test_metadata_stage(&ctx, "warehouse/analytics/orders");
-        let facts = block_on(metadata_stage.write_metadata(&metadata)).unwrap();
+        let writer = test_parquet_writer(&ctx, "warehouse/analytics/orders");
+        let facts = block_on(writer.write_metadata_file(&metadata)).unwrap();
         let stored = block_on(dfs.get_object(
             facts.metadata_file.object_key.clone(),
             facts.metadata_file.object_key.clone(),
@@ -1024,10 +1178,9 @@ mod tests {
         let dfs = Arc::new(MockObjectDfs::new());
         let ctx = test_io_context(dfs.clone());
 
-        let mut metadata_stage = test_metadata_stage(&ctx, "warehouse/analytics/orders");
+        let writer = test_parquet_writer(&ctx, "warehouse/analytics/orders");
         let facts = block_on(
-            metadata_stage
-                .write_snapshot_manifest_files(&appended, std::slice::from_ref(&descriptor)),
+            writer.write_snapshot_manifest_files(&appended, std::slice::from_ref(&descriptor)),
         )
         .unwrap();
         let snapshot = appended.current_snapshot().unwrap();

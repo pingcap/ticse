@@ -23,7 +23,6 @@ use crate::{
 const TABLE_SIZE_MULTIPLIER: f64 = 1.022;
 
 pub(super) struct ShardScanTask {
-    pub(super) shard_idx: usize,
     pub(super) meta: ShardMeta,
     pub(super) range: Range,
 }
@@ -57,7 +56,6 @@ fn arrow_batch_memory_bytes(batch: &PackedArrowBatch) -> usize {
 /// bounds each non-empty shard batch before it is written as a data file.
 struct ShardScanStream {
     decoder: PackedExportScanDecoder,
-    shard_idx: usize,
     shard_id: u64,
     shard_data_sequence: u64,
     sender: mpsc::UnboundedSender<Result<DataFilePipelineWorkEvent>>,
@@ -226,8 +224,9 @@ pub(super) struct DataFileScanStage {
     memory_budget: DataFileMemoryBudget,
 
     pub(super) tasks: VecDeque<ShardScanTask>,
-    sender: mpsc::UnboundedSender<Result<DataFilePipelineWorkEvent>>,
-    pub(super) receiver: Option<mpsc::UnboundedReceiver<Result<DataFilePipelineWorkEvent>>>,
+    sender: Option<mpsc::UnboundedSender<Result<DataFilePipelineWorkEvent>>>,
+    pub(super) receiver: mpsc::UnboundedReceiver<Result<DataFilePipelineWorkEvent>>,
+    pub(super) receiver_drained: bool,
     pub(super) join_set: tokio::task::JoinSet<Result<u64>>,
     memory_blocked_reported: bool,
 }
@@ -246,39 +245,50 @@ impl DataFileScanStage {
             schema,
             memory_budget,
             tasks: VecDeque::new(),
-            sender,
-            receiver: Some(receiver),
+            sender: Some(sender),
+            receiver,
+            receiver_drained: false,
             join_set: tokio::task::JoinSet::new(),
             memory_blocked_reported: false,
         }
     }
 
+    /// Return whether the scan stage can still affect the pipeline.
+    ///
+    /// A receiver that has not reached `None` counts as pending work because
+    /// buffered scan events must be drained even after all scan tasks finish.
     pub(super) fn has_pending_work(&self) -> bool {
-        !self.tasks.is_empty() || !self.join_set.is_empty() || self.has_pending_events()
+        self.has_pending_tasks() || !self.receiver_drained
     }
 
-    pub(super) fn should_poll_receiver(&self) -> bool {
-        self.receiver.is_some()
+    /// Return whether a scan task is queued or still needs to be joined.
+    ///
+    /// A task in the `JoinSet` may already be finished but still needs its
+    /// result observed. When this is false, no scan worker can send more
+    /// events, but buffered events may still remain in `receiver`.
+    pub(super) fn has_pending_tasks(&self) -> bool {
+        self.has_queued_tasks() || !self.join_set.is_empty()
+    }
+
+    /// Return whether any scan task has not been spawned yet.
+    ///
+    /// Once this is false, the scan stage no longer needs its seed sender:
+    /// already-spawned scan workers hold their own sender clones.
+    pub(super) fn has_queued_tasks(&self) -> bool {
+        !self.tasks.is_empty()
     }
 
     pub(super) fn memory_in_use_bytes(&self) -> usize {
         self.memory_budget.in_use_bytes()
     }
 
-    fn has_pending_events(&self) -> bool {
-        self.receiver.is_some()
-    }
-
-    pub(super) fn is_idle(&self) -> bool {
-        self.tasks.is_empty() && self.join_set.is_empty()
-    }
-
-    pub(super) fn close_receiver(&mut self) {
-        if !self.sender.is_closed()
-            && let Some(receiver) = &mut self.receiver
-        {
-            receiver.close();
-        }
+    /// Close the scan stage after all scan tasks are spawned.
+    ///
+    /// This drops only the seed sender. Worker tasks hold their own cloned
+    /// senders, so the receiver terminates naturally after buffered events are
+    /// consumed and those clones are dropped.
+    pub(super) fn close(&mut self) {
+        self.sender = None;
     }
 
     pub(super) fn spawn_ready_tasks(&mut self) -> Result<()> {
@@ -301,7 +311,11 @@ impl DataFileScanStage {
                     tasks_remaining: self.tasks.len(),
                 },
             )));
-            let _ = self.sender.send(event);
+            let _ = self
+                .sender
+                .as_ref()
+                .expect("sender closed too early")
+                .send(event);
             self.memory_blocked_reported = true;
         }
         Ok(())
@@ -312,7 +326,11 @@ impl DataFileScanStage {
             return Ok(());
         };
 
-        let sender = self.sender.clone();
+        let sender = self
+            .sender
+            .as_ref()
+            .expect("scan seed sender is available while scan tasks remain")
+            .clone();
         let io = self.io.clone();
         let read_ts = self.config.read_ts;
         let schema = self.schema.clone();
@@ -327,15 +345,13 @@ impl DataFileScanStage {
                 total_memory_bytes: memory_budget.in_use_bytes(),
             },
         )));
-        let _ = self.sender.send(event);
+        let _ = sender.send(event);
 
         self.join_set.spawn(async move {
-            let shard_idx = task.shard_idx;
             let shard_id = task.meta.id;
             let shard_data_sequence = task.meta.data_persisted_log_index();
             let stream = ShardScanStream {
                 decoder: PackedExportScanDecoder::new(schema.clone()),
-                shard_idx,
                 shard_id,
                 shard_data_sequence,
                 sender: sender.clone(),
@@ -351,7 +367,7 @@ impl DataFileScanStage {
                 current_batch_started: false,
             };
 
-            let ShardScanTask { meta, range, .. } = task;
+            let ShardScanTask { meta, range } = task;
             let scan_result = async {
                 let snapshot_range = io.open_shard_snapshot_range(meta, &range).await?;
                 stream.scan_range(read_ts, snapshot_range).await

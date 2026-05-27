@@ -146,19 +146,14 @@ fn default_memory_budget_bytes() -> usize {
         .max(1)
 }
 
-/// Event emitted after all Parquet data files for one table have been written.
+/// Event emitted after one Iceberg table has been fully published.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PackedExportDataWrittenEvent {
+pub struct PackedExportTablePublishedEvent {
     /// Iceberg data-file descriptors that will be committed into the first
     /// append snapshot.
     pub descriptors: Vec<iceberg::spec::DataFile>,
     /// Aggregate statistics derived from `descriptors`.
     pub statistics: PackedExportTableStatistics,
-}
-
-/// Event emitted after the Iceberg table metadata JSON has been written.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PackedExportMetadataWrittenEvent {
     /// Persisted metadata JSON object.
     pub metadata_file: WrittenIcebergObject,
 }
@@ -939,7 +934,7 @@ mod tests {
                             .unwrap()
                             .push(event.executor_stats.summary_per_executor[0].num_produced_rows);
                     }
-                    DataFilePipelineEvent::MetaFileWritten(event) => {
+                    DataFilePipelineEvent::TablePublished(event) => {
                         observed_metadata_files
                             .lock()
                             .unwrap()

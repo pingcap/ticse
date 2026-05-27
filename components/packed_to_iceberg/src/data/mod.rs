@@ -36,24 +36,24 @@ use tikv::{coprocessor::dag::TikvStorage, storage::txn::CloudStore};
 use tikv_util::codec::number::NumberEncoder;
 use txn_types::{TimeStamp, TsSet};
 
-pub(crate) mod metadata;
+mod iceberg_parquet;
 mod scan;
 mod write;
 
-pub(crate) use metadata::ObjectLocation;
-pub use metadata::{
+pub(crate) use iceberg_parquet::ObjectLocation;
+pub use iceberg_parquet::{
     IcebergMetadataFileFacts, IcebergSnapshotManifestFacts, IcebergTableMetadataExt,
     PackedExportTableStatistics, PublishedIcebergTableFacts, WrittenIcebergObject,
 };
-use metadata::{IcebergTableLocation, MetadataStage, TableExportContext};
+use iceberg_parquet::{IcebergParquetWriter, IcebergTableLocation};
 use scan::{DataFileScanStage, ScannedShardBatch, ShardScanTask};
-use write::{DataFileWriteStage, write_empty_data_file};
+use write::DataFileWriteStage;
 
 use crate::{
     ErrorKind, IcebergDataFileFacts, ResolvedExportTable, Result, ResultContext, Schemas,
     context::{
-        PackedExportContextConfig, PackedExportDataWrittenEvent, PackedExportIo,
-        PackedExportMetadataWrittenEvent, PackedExportProgressObserver,
+        PackedExportContextConfig, PackedExportIo, PackedExportProgressObserver,
+        PackedExportTablePublishedEvent,
     },
     type_codec::arrow::ArrowColumnBuilder,
     utils::{Range, RangeRef, shard_scan_ranges_with_metas},
@@ -441,10 +441,8 @@ pub enum DataFilePipelineEvent {
     ScannedBatch(DataFileScannedBatchEvent),
     /// One shard batch was encoded and written as a Parquet data file.
     DataFileWritten(ParquetFileStat),
-    /// All data files for the table have been written.
-    DataWritten(PackedExportDataWrittenEvent),
-    /// The table metadata JSON file was written.
-    MetaFileWritten(PackedExportMetadataWrittenEvent),
+    /// All data files and metadata artifacts for the table have been written.
+    TablePublished(PackedExportTablePublishedEvent),
     /// A pipeline performance boundary or memory-pressure event.
     Perf(PipelinePerfEvent),
 }
@@ -454,10 +452,7 @@ impl DataFilePipelineEvent {
     pub fn parquet_file_stat(&self) -> Option<&ParquetFileStat> {
         match self {
             Self::DataFileWritten(stat) => Some(stat),
-            Self::ScannedBatch(_)
-            | Self::DataWritten(_)
-            | Self::MetaFileWritten(_)
-            | Self::Perf(_) => None,
+            Self::ScannedBatch(_) | Self::TablePublished(_) | Self::Perf(_) => None,
         }
     }
 }
@@ -578,10 +573,6 @@ fn merge_execute_stats(target: &mut ExecuteStats, source: ExecuteStats) {
 struct DataFilePartResult {
     descriptor: IcebergSpecDataFile,
     stat: ParquetFileStat,
-}
-
-struct DataFileDescriptors {
-    descriptors: Vec<IcebergSpecDataFile>,
 }
 
 pub(crate) async fn scan_table_arrow_batch(
@@ -872,14 +863,6 @@ impl PackedExportScanDecoder {
     }
 }
 
-fn data_file_descriptors_from_results(results: Vec<DataFilePartResult>) -> DataFileDescriptors {
-    let descriptors = results
-        .into_iter()
-        .map(|result| result.descriptor)
-        .collect();
-    DataFileDescriptors { descriptors }
-}
-
 fn data_file_join_error(error: tokio::task::JoinError) -> crate::Error {
     ErrorKind::RawMessage(format_args!("data file encode/write worker failed: {error}").to_string())
         .into()
@@ -930,13 +913,10 @@ impl std::fmt::Debug for DataFilePipelineWorkEvent {
 }
 
 pub(crate) struct DataFilePipeline {
-    config: DataFilePipelineConfig,
     hook: Box<PackedExportProgressObserver>,
-    table_root: IcebergTableLocation,
     /// Immutable table schema shared by scan batches, Arrow record batches,
     /// Parquet writers, and Iceberg metadata.
     schema: Arc<Schemas>,
-    metadata_stage: MetadataStage,
 
     scan: DataFileScanStage,
     write: DataFileWriteStage,
@@ -967,28 +947,19 @@ impl DataFilePipeline {
         };
         config.max_arrow_batch_size_bytes = config.max_arrow_batch_size_bytes.max(1);
         let table_root = IcebergTableLocation::new(table_location);
-        let metadata_io = io.clone();
-        let write = DataFileWriteStage::new(io.clone(), config.clone(), table_root.clone());
+        let writer = IcebergParquetWriter::new(io.clone(), config.cluster_id, table_root, metadata);
+        let write = DataFileWriteStage::new(writer);
         let scan = DataFileScanStage::new(io, config.clone(), schema.clone());
-        let metadata_stage = MetadataStage::new(metadata_io, TableExportContext::new(metadata));
         let mut pipeline = Self {
-            config,
             hook,
-            table_root,
             schema,
-            metadata_stage,
             scan,
             write,
         };
         let scan_range = Range::of_table(keyspace_id, &table.table_info);
         let scan_tasks = shard_scan_ranges_with_metas(shard_metas, &scan_range)
             .into_iter()
-            .enumerate()
-            .map(|(shard_idx, (meta, range))| ShardScanTask {
-                shard_idx,
-                meta,
-                range,
-            })
+            .map(|(meta, range)| ShardScanTask { meta, range })
             .collect::<std::collections::VecDeque<_>>();
         pipeline.scan.tasks = scan_tasks;
         Ok(pipeline)
@@ -998,11 +969,11 @@ impl DataFilePipeline {
         self.scan.spawn_ready_tasks()?;
 
         while self.has_pending_work() {
-            if self.scan.is_idle() {
-                self.scan.close_receiver();
+            if !self.scan.has_queued_tasks() {
+                self.scan.close();
             }
-            if self.scan.is_idle() && self.write.is_idle() {
-                self.write.close_receiver();
+            if !self.scan.has_pending_work() {
+                self.write.close();
             }
 
             if let Some(event) = self.next_event().await? {
@@ -1011,33 +982,8 @@ impl DataFilePipeline {
             }
         }
 
-        let mut published = data_file_descriptors_from_results(self.write.take_results());
-        if published.descriptors.is_empty() {
-            let data_location = self
-                .table_root
-                .data_location_for_placeholder(self.config.cluster_id);
-            published.descriptors.push(
-                write_empty_data_file(self.write.io.clone(), data_location, self.schema.clone())
-                    .await?,
-            );
-        }
-        let statistics = PackedExportTableStatistics::from_data_files(&published.descriptors)?;
-        self.emit_progress_event(DataFilePipelineEvent::DataWritten(
-            PackedExportDataWrittenEvent {
-                descriptors: published.descriptors.clone(),
-                statistics: statistics.clone(),
-            },
-        ));
-        let DataFileDescriptors { descriptors } = published;
-        let facts = self
-            .metadata_stage
-            .export_metadata(descriptors, statistics)
-            .await?;
-        self.emit_progress_event(DataFilePipelineEvent::MetaFileWritten(
-            PackedExportMetadataWrittenEvent {
-                metadata_file: facts.metadata_file.clone(),
-            },
-        ));
+        let (published, facts) = self.write.publish(self.schema.clone()).await?;
+        self.emit_progress_event(DataFilePipelineEvent::TablePublished(published));
         Ok(facts)
     }
 
@@ -1075,46 +1021,22 @@ impl DataFilePipeline {
                     .map_err(data_file_join_error)??;
                 Ok(None)
             }
-            written = async {
-                self.write
-                    .receiver
-                    .as_mut()
-                    .expect("write receiver is available when polled")
-                    .recv()
-                    .await
-            }, if self.write.should_poll_receiver() => {
+            written = self.write.receiver.recv(), if !self.write.receiver_drained => {
                 match written {
                     Some(Ok(event)) => Ok(Some(event)),
                     Some(Err(err)) => Err(err),
                     None => {
-                        if !self.write.is_idle() {
-                            return Err(crate::Error::from(ErrorKind::RawMessage(
-                                "data file write channel closed before write workers finished".to_string(),
-                            )));
-                        }
-                        self.write.receiver = None;
+                        self.write.receiver_drained = true;
                         Ok(None)
                     }
                 }
             }
-            scanned = async {
-                self.scan
-                    .receiver
-                    .as_mut()
-                    .expect("scan receiver is available when polled")
-                    .recv()
-                    .await
-            }, if self.scan.should_poll_receiver() => {
+            scanned = self.scan.receiver.recv(), if !self.scan.receiver_drained => {
                 match scanned {
                     Some(Ok(event)) => Ok(Some(event)),
                     Some(Err(err)) => Err(err),
                     None => {
-                        if !self.scan.is_idle() {
-                            return Err(crate::Error::from(ErrorKind::RawMessage(
-                                "data file scan channel closed before scan workers finished".to_string(),
-                            )));
-                        }
-                        self.scan.receiver = None;
+                        self.scan.receiver_drained = true;
                         Ok(None)
                     }
                 }
@@ -1153,5 +1075,62 @@ impl DataFilePipeline {
     fn emit_progress_event(&mut self, event: DataFilePipelineEvent) {
         let state = self.runtime_state();
         (self.hook)(&state, &event);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        PackedExportContextConfig,
+        test_util::{SnapshotOrdersFixture, block_on},
+        utils::Range,
+    };
+
+    #[test]
+    fn data_file_pipeline_writes_buffered_scan_batches_after_scan_task_finishes() {
+        let mut fixture = SnapshotOrdersFixture::new(false);
+        let table = fixture.resolve_orders();
+        let warehouse_root = fixture.ctx.io().object_location("warehouse").unwrap();
+        let table_location = table.table_location_under(&warehouse_root).unwrap();
+        let scan_range = Range::of_table(fixture.ctx.keyspace_id(), &table.table_info);
+        let shard_metas = fixture
+            .ctx
+            .shard_scan_ranges_with_metas(&scan_range)
+            .into_iter()
+            .map(|(meta, _)| meta)
+            .collect::<Vec<_>>();
+        let mut export_config = PackedExportContextConfig {
+            read_ts: fixture.ctx.read_ts(),
+            warehouse_root_object_key: "warehouse".to_owned(),
+            ..Default::default()
+        };
+
+        let facts = block_on(async {
+            let mut pipeline = DataFilePipeline::new(
+                fixture.ctx.io(),
+                0,
+                fixture.ctx.keyspace_id(),
+                &mut export_config,
+                &table,
+                table_location,
+                &shard_metas,
+            )
+            .unwrap();
+            pipeline.scan.spawn_ready_tasks().unwrap();
+            pipeline
+                .scan
+                .join_set
+                .join_next()
+                .await
+                .expect("scan task should be spawned")
+                .unwrap()
+                .unwrap();
+
+            pipeline.run().await.unwrap()
+        });
+
+        assert_eq!(facts.statistics.parquet_files, 1);
+        assert_eq!(facts.statistics.row_count, 1);
     }
 }

@@ -3296,15 +3296,10 @@ pub mod v1x {
                     current.observe_perf(event);
                 }
             }
-            DataFilePipelineEvent::DataWritten(event) => {
+            DataFilePipelineEvent::TablePublished(event) => {
                 let mut progress = progress.lock().unwrap();
                 if let Some(current) = progress.current_table.as_mut() {
                     current.apply_statistics(&event.statistics);
-                }
-            }
-            DataFilePipelineEvent::MetaFileWritten(event) => {
-                let mut progress = progress.lock().unwrap();
-                if let Some(current) = progress.current_table.as_mut() {
                     current.metadata_file = Some(event.metadata_file.clone().into());
                 }
             }

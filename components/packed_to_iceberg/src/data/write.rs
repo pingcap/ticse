@@ -2,189 +2,97 @@
 
 use std::sync::Arc;
 
-use iceberg::spec::DataFile as IcebergSpecDataFile;
 use tokio::sync::mpsc;
 
 use super::{
-    DataFilePartResult, DataFilePipelineConfig, DataFilePipelineWorkEvent, IcebergTableLocation,
-    ObjectLocation, ParquetFileStat, PipelinePerfEvent, PipelinePerfEventKind, ScannedDataBatch,
-    empty_arrow_batch, scan::ScannedShardBatch,
+    DataFilePartResult, DataFilePipelineWorkEvent, PublishedIcebergTableFacts,
+    iceberg_parquet::IcebergParquetWriter, scan::ScannedShardBatch,
 };
-use crate::{ErrorKind, Result, ResultContext, Schemas, context::PackedExportIo};
+use crate::{Result, Schemas, context::PackedExportTablePublishedEvent};
 
-async fn write_data_file_part_task(
-    io: Arc<PackedExportIo>,
-    sender: mpsc::UnboundedSender<Result<DataFilePipelineWorkEvent>>,
-    data_location: ObjectLocation,
-    shard_id: u64,
-    batch_idx: usize,
-    scanned: ScannedDataBatch,
-) -> Result<()> {
-    send_write_event(
-        &sender,
-        DataFilePipelineWorkEvent::Perf(PipelinePerfEvent::new(
-            PipelinePerfEventKind::ParquetEncodeStarted {
-                shard_id,
-                batch_index: batch_idx,
-            },
-        )),
-    )?;
-    let parquet = scanned.batch.encode_parquet_bytes()?;
-    let parquet_bytes = u64::try_from(parquet.bytes.len()).with_context(format_args!(
-        "failed to report encoded parquet size for shard {shard_id} batch {batch_idx}"
-    ))?;
-    send_write_event(
-        &sender,
-        DataFilePipelineWorkEvent::Perf(PipelinePerfEvent::new(
-            PipelinePerfEventKind::ParquetEncodeFinished {
-                shard_id,
-                batch_index: batch_idx,
-                parquet_bytes,
-            },
-        )),
-    )?;
-    send_write_event(
-        &sender,
-        DataFilePipelineWorkEvent::Perf(PipelinePerfEvent::new(
-            PipelinePerfEventKind::DfsWriteStarted {
-                shard_id,
-                batch_index: batch_idx,
-                parquet_bytes,
-            },
-        )),
-    )?;
-    let parquet_facts = io
-        .write_parquet_object(&parquet, data_location.key())
-        .await?;
-    send_write_event(
-        &sender,
-        DataFilePipelineWorkEvent::Perf(PipelinePerfEvent::new(
-            PipelinePerfEventKind::DfsWriteFinished {
-                shard_id,
-                batch_index: batch_idx,
-                parquet_bytes: parquet_facts.file_size_bytes,
-            },
-        )),
-    )?;
-
-    let stat = ParquetFileStat {
-        shard_id,
-        batch_index: batch_idx,
-        row_count: scanned.row_count,
-        parquet_bytes: parquet_facts.file_size_bytes,
-    };
-    send_write_event(
-        &sender,
-        DataFilePipelineWorkEvent::DataFileWritten(DataFilePartResult {
-            descriptor: parquet_facts.describe_at_location(data_location.location())?,
-            stat,
-        }),
-    )?;
-    Ok(())
-}
-
-fn send_write_event(
-    sender: &mpsc::UnboundedSender<Result<DataFilePipelineWorkEvent>>,
-    event: DataFilePipelineWorkEvent,
-) -> Result<()> {
-    sender.send(Ok(event)).map_err(|err| {
-        ErrorKind::RawMessage(format!(
-            "data file write event receiver closed: {:?}",
-            err.0
-        ))
-        .into()
-    })
-}
-
+/// Pipeline stage that schedules Parquet writes and drains write events.
+///
+/// Object-writing details stay inside `IcebergParquetWriter`; this stage owns
+/// only task/channel lifecycle and the completed data-file result list.
 pub(super) struct DataFileWriteStage {
-    pub(super) io: Arc<PackedExportIo>,
-    config: DataFilePipelineConfig,
-    table_root: IcebergTableLocation,
-    sender: mpsc::UnboundedSender<Result<DataFilePipelineWorkEvent>>,
-    pub(super) receiver: Option<mpsc::UnboundedReceiver<Result<DataFilePipelineWorkEvent>>>,
+    writer: IcebergParquetWriter,
+    seed_sender: Option<mpsc::UnboundedSender<Result<DataFilePipelineWorkEvent>>>,
+    pub(super) receiver: mpsc::UnboundedReceiver<Result<DataFilePipelineWorkEvent>>,
+    pub(super) receiver_drained: bool,
     pub(super) join_set: tokio::task::JoinSet<Result<()>>,
     results: Vec<DataFilePartResult>,
 }
 
 impl DataFileWriteStage {
-    pub(super) fn new(
-        io: Arc<PackedExportIo>,
-        config: DataFilePipelineConfig,
-        table_root: IcebergTableLocation,
-    ) -> Self {
+    /// Create a write stage around the object writer.
+    pub(super) fn new(writer: IcebergParquetWriter) -> Self {
         let (sender, receiver) = mpsc::unbounded_channel();
         Self {
-            io,
-            config,
-            table_root,
-            sender,
-            receiver: Some(receiver),
+            writer,
+            seed_sender: Some(sender),
+            receiver,
+            receiver_drained: false,
             join_set: tokio::task::JoinSet::new(),
             results: Vec::new(),
         }
     }
 
+    /// Return whether a write task still needs to be joined.
+    ///
+    /// The task may already be finished but still present in the `JoinSet`.
+    /// Pipeline work is not complete until these task results are observed.
+    pub(super) fn has_unjoined_tasks(&self) -> bool {
+        !self.join_set.is_empty()
+    }
+
+    /// Return whether the write stage can still affect the pipeline.
+    ///
+    /// A receiver that has not reached `None` counts as pending work because
+    /// buffered write events must be drained after all write tasks finish.
     pub(super) fn has_pending_work(&self) -> bool {
-        !self.join_set.is_empty() || self.has_pending_events()
+        self.has_unjoined_tasks() || !self.receiver_drained
     }
 
-    pub(super) fn should_poll_receiver(&self) -> bool {
-        self.receiver.is_some()
+    /// Close the write stage after no future write task can be spawned.
+    ///
+    /// This drops only the seed sender. Worker tasks hold their own cloned
+    /// senders, so the receiver terminates naturally after buffered events are
+    /// consumed and those clones are dropped.
+    pub(super) fn close(&mut self) {
+        self.seed_sender = None;
     }
 
-    fn has_pending_events(&self) -> bool {
-        self.receiver.is_some()
-    }
-
-    pub(super) fn is_idle(&self) -> bool {
-        self.join_set.is_empty()
-    }
-
-    pub(super) fn close_receiver(&mut self) {
-        if !self.sender.is_closed()
-            && let Some(receiver) = &mut self.receiver
-        {
-            receiver.close();
-        }
-    }
-
+    /// Spawn one Parquet data-file write task for a scanned shard batch.
     pub(super) fn spawn_write_task(&mut self, scanned: ScannedShardBatch) {
-        let ScannedShardBatch {
-            shard_id,
-            shard_data_sequence,
-            batch_idx,
-            scanned,
-        } = scanned;
-        let data_location = self.table_root.data_location_for_shard_data(
-            self.config.cluster_id,
-            shard_id,
-            shard_data_sequence,
-            batch_idx,
-        );
-        let io = self.io.clone();
-        let sender = self.sender.clone();
-        self.join_set.spawn(async move {
-            write_data_file_part_task(io, sender, data_location, shard_id, batch_idx, scanned).await
-        });
+        let sender = self
+            .seed_sender
+            .as_ref()
+            .expect("write seed sender is available while scan events can spawn writers")
+            .clone();
+        self.join_set
+            .spawn(self.writer.put_data_file(sender, scanned));
     }
 
+    /// Record one completed data-file write result for final metadata output.
     pub(super) fn record_result(&mut self, result: DataFilePartResult) {
         self.results.push(result);
     }
 
-    pub(super) fn take_results(&mut self) -> Vec<DataFilePartResult> {
+    /// Drain completed data-file results from the stage.
+    fn take_results(&mut self) -> Vec<DataFilePartResult> {
         std::mem::take(&mut self.results)
     }
-}
 
-pub(super) async fn write_empty_data_file(
-    io: Arc<PackedExportIo>,
-    data_location: ObjectLocation,
-    schema: Arc<Schemas>,
-) -> Result<IcebergSpecDataFile> {
-    let parquet = empty_arrow_batch(schema)?.encode_parquet_bytes()?;
-    let parquet_facts = io
-        .write_parquet_object(&parquet, data_location.key())
-        .await?;
-    parquet_facts.describe_at_location(data_location.location())
+    /// Publish completed data-file results through the stage's writer.
+    pub(super) async fn publish(
+        &mut self,
+        schema: Arc<Schemas>,
+    ) -> Result<(PackedExportTablePublishedEvent, PublishedIcebergTableFacts)> {
+        let descriptors = self
+            .take_results()
+            .into_iter()
+            .map(|result| result.descriptor)
+            .collect();
+        self.writer.publish(descriptors, schema).await
+    }
 }

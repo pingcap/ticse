@@ -31,8 +31,8 @@ pub(crate) mod snapshot_reader;
 pub mod test_util;
 
 pub use context::{
-    PackedExportContext, PackedExportContextConfig, PackedExportDataWrittenEvent,
-    PackedExportMetadataWrittenEvent, PackedExportProgressObserver,
+    PackedExportContext, PackedExportContextConfig, PackedExportProgressObserver,
+    PackedExportTablePublishedEvent,
 };
 pub(crate) use data::PackedArrowBatch;
 pub use data::{
