@@ -1462,6 +1462,8 @@ pub struct CpuThrottleManager {
     enforce_global_limit_enabled: AtomicBool,
     /// Uniform tenant max CPU ratio (f64 bits). 0 disables cap mode.
     tenant_max_cpu_ratio_bits: AtomicU64,
+    /// Pre-computed tenant cap quota in microseconds. 0 disables cap mode.
+    tenant_cap_quota_us: AtomicU64,
     /// Debug logging enabled flag
     debug_enabled: AtomicBool,
     /// Keyspace overrides for estimated CPU time per request
@@ -1598,6 +1600,7 @@ impl CpuThrottleManager {
         let burst_threshold_bits = AtomicU64::new(config.burst_threshold.to_bits());
         let enforce_global_limit_enabled = AtomicBool::new(config.enforce_global_limit);
         let tenant_max_cpu_ratio_bits = AtomicU64::new(config.tenant_max_cpu_ratio.to_bits());
+        let tenant_cap_quota_us = AtomicU64::new(config.compute_tenant_cap_quota_us().unwrap_or(0));
         let debug_enabled = AtomicBool::new(config.debug);
 
         let keyspace_estimated_cpu_per_request_us_map =
@@ -1659,7 +1662,7 @@ impl CpuThrottleManager {
         ));
         CPU_THROTTLE_TENANT_CAP_RATIO.set(config.tenant_max_cpu_ratio);
         CPU_THROTTLE_TENANT_CAP_QUOTA_US.set(clamp_gauge_value(
-            config.compute_tenant_cap_quota_us().unwrap_or(0),
+            tenant_cap_quota_us.load(Ordering::Acquire),
         ));
 
         for (keyspace_id, quota_us) in &keyspace_cpu_us {
@@ -1703,6 +1706,7 @@ impl CpuThrottleManager {
             burst_threshold_bits,
             enforce_global_limit_enabled,
             tenant_max_cpu_ratio_bits,
+            tenant_cap_quota_us,
             debug_enabled,
             keyspace_estimated_cpu_per_request_us,
             keyspace_burst_enabled,
@@ -1771,15 +1775,21 @@ impl CpuThrottleManager {
     }
 
     fn tenant_cap_quota_us(&self) -> Option<u64> {
-        let ratio = self.tenant_max_cpu_ratio();
-        if ratio <= 0.0 {
-            return None;
-        }
-        let cpu_cores = SysQuota::cpu_cores_quota().max(1.0);
-        Some((cpu_cores * ratio * self.refill_interval_ms as f64 * 1000.0) as u64)
+        let quota_us = self.tenant_cap_quota_us.load(Ordering::Acquire);
+        if quota_us == 0 { None } else { Some(quota_us) }
     }
 
     fn ensure_tenant_cap_bucket(&self, keyspace_id: u32, quota_us: u64) {
+        let current_quota_us = self.tenant_cap_quota_us.load(Ordering::Acquire);
+        if current_quota_us == 0 {
+            return;
+        }
+        let quota_us = if quota_us == current_quota_us {
+            quota_us
+        } else {
+            current_quota_us
+        };
+
         self.update_keyspace_quota(keyspace_id, quota_us);
         self.tenant_cap_keyspaces.insert(keyspace_id);
         CPU_THROTTLE_TENANT_CAP_RATIO.set(self.tenant_max_cpu_ratio());
@@ -2359,7 +2369,7 @@ impl CpuThrottleManager {
             return Err(ThrottleError::LowPriorityDagGlobalCpuExhausted);
         }
 
-        let allocation_result = if self.tenant_max_cpu_ratio() > 0.0
+        let allocation_result = if self.tenant_cap_quota_us().is_some()
             || self.keyspace_quotas.contains_key(&keyspace_id)
         {
             self.try_allocate_with_burst(keyspace_id, estimated_cpu_us, request_deadline)
@@ -2660,22 +2670,28 @@ impl CpuThrottleManager {
 
     /// Update uniform tenant cap setting (hot update).
     pub fn update_tenant_max_cpu_ratio(&self, ratio: f64) {
+        let quota_us = if ratio > 0.0 {
+            let cpu_cores = SysQuota::cpu_cores_quota().max(1.0);
+            (cpu_cores * ratio * self.refill_interval_ms as f64 * 1000.0) as u64
+        } else {
+            0
+        };
+
+        self.tenant_cap_quota_us.store(quota_us, Ordering::Release);
         self.tenant_max_cpu_ratio_bits
             .store(ratio.to_bits(), Ordering::Release);
         CPU_THROTTLE_TENANT_CAP_RATIO.set(ratio);
 
-        if ratio > 0.0 {
-            if let Some(quota_us) = self.tenant_cap_quota_us() {
-                let keyspaces: Vec<u32> = self
-                    .tenant_cap_keyspaces
-                    .iter()
-                    .map(|entry| *entry.key())
-                    .collect();
-                for keyspace_id in keyspaces {
-                    self.ensure_tenant_cap_bucket(keyspace_id, quota_us);
-                }
-                CPU_THROTTLE_TENANT_CAP_QUOTA_US.set(clamp_gauge_value(quota_us));
+        if quota_us > 0 {
+            let keyspaces: Vec<u32> = self
+                .tenant_cap_keyspaces
+                .iter()
+                .map(|entry| *entry.key())
+                .collect();
+            for keyspace_id in keyspaces {
+                self.ensure_tenant_cap_bucket(keyspace_id, quota_us);
             }
+            CPU_THROTTLE_TENANT_CAP_QUOTA_US.set(clamp_gauge_value(quota_us));
         } else {
             let keyspaces: Vec<u32> = self
                 .tenant_cap_keyspaces
@@ -3433,6 +3449,36 @@ mod tests {
         assert_eq!(manager.keyspace_available(42), None);
         let handle = manager.try_allocate(43, 1_000, deadline).unwrap();
         assert!(handle.skip_throttle);
+    }
+
+    #[test]
+    fn test_tenant_cap_hot_update_refreshes_cached_quota() {
+        let mut config = CpuThrottleConfig::default();
+        config.enforce_global_limit = true;
+        config.tenant_max_cpu_ratio = 0.4;
+        config.enable_pd_service_limit = false;
+        config.enable_burst = false;
+        config.enable_fair_allocation = false;
+        config.enable_dynamic_adjustment = false;
+        config.low_priority_dag_global_enabled = false;
+
+        let manager = CpuThrottleManager::new(config, 100_000, std::collections::HashMap::new());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let cpu_cores = SysQuota::cpu_cores_quota().max(1.0);
+        let quota_40 = (cpu_cores * 0.4 * 100.0 * 1000.0) as u64;
+        let quota_20 = (cpu_cores * 0.2 * 100.0 * 1000.0) as u64;
+
+        let handle = manager.try_allocate(42, 1_000, deadline).unwrap();
+        assert!(!handle.skip_throttle);
+        assert_eq!(manager.keyspace_available(42), Some(quota_40 - 1_000));
+        drop(handle);
+
+        manager.update_tenant_max_cpu_ratio(0.2);
+        assert_eq!(manager.keyspace_available(42), Some(quota_20));
+
+        let handle = manager.try_allocate(43, 1_000, deadline).unwrap();
+        assert!(!handle.skip_throttle);
+        assert_eq!(manager.keyspace_available(43), Some(quota_20 - 1_000));
     }
 
     #[test]
