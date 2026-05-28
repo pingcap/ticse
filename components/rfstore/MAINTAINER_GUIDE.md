@@ -971,6 +971,11 @@ PD tasks issued by rfstore.
 Flow stats reporting.
 - `FlowStatsReporter` forwards read and write stats to PD worker.
 - It is also used by kvengine integration points.
+- Resource metering CPU records are accumulated independently for region
+  heartbeat and store heartbeat. Region heartbeat consumes per-region CPU
+  stats for the leader, while real store heartbeat consumes the store-side
+  copy for hot read peer reporting. Fake store heartbeats must not drain these
+  records because the next real heartbeat still needs a full interval.
 
 CPU utilization feedback.
 - `CpuUtilCollector` updates raft worker CPU usage.
