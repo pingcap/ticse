@@ -77,7 +77,6 @@ fn test_server_base_split_region() {
 }
 
 #[test]
-#[ignore = "5-node split test exceeds 180s nextest timeout on slow CI"]
 fn test_server_split_region_twice() {
     let count = 5;
     let mut cluster = new_node_cluster(1, count);
@@ -110,7 +109,7 @@ fn test_server_split_region_twice() {
         tx.send(right).unwrap();
     });
     cluster.split_region(&region, &split_key, Callback::write(c));
-    let region3 = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let region3 = rx.recv_timeout(Duration::from_secs(60)).unwrap();
 
     cluster.must_put(&split_key, b"v2");
 
@@ -122,7 +121,7 @@ fn test_server_split_region_twice() {
         tx1.send(()).unwrap();
     });
     cluster.split_region(&region3, &split_key, Callback::write(c));
-    rx1.recv_timeout(Duration::from_secs(5)).unwrap();
+    rx1.recv_timeout(Duration::from_secs(60)).unwrap();
 }
 
 #[test]

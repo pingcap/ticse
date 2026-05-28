@@ -17,23 +17,28 @@ enum FailureType<'a> {
     Reboot(&'a [u64]),
 }
 
-fn attach_prevote_notifiers<T: Simulator>(cluster: &Cluster<T>, peer: u64) -> mpsc::Receiver<()> {
-    // Setup a notifier
+fn attach_prevote_notifiers<T: Simulator>(
+    cluster: &Cluster<T>,
+    peers: &[u64],
+) -> mpsc::Receiver<()> {
+    // Setup a shared notifier across all candidate peers. Election initiation
+    // is randomized — any peer in the affected partition may start the PreVote
+    // round — so we listen on every peer of interest.
     let (tx, rx) = mpsc::channel();
-    let response_notifier = Box::new(MessageTypeNotifier::new(
-        MessageType::MsgRequestPreVoteResponse,
-        tx.clone(),
-        Arc::from(AtomicBool::new(true)),
-    ));
-    let request_notifier = Box::new(MessageTypeNotifier::new(
-        MessageType::MsgRequestPreVote,
-        tx,
-        Arc::from(AtomicBool::new(true)),
-    ));
-
-    cluster.sim.wl().add_send_filter(peer, response_notifier);
-    cluster.sim.wl().add_send_filter(peer, request_notifier);
-
+    for &peer in peers {
+        let response_notifier = Box::new(MessageTypeNotifier::new(
+            MessageType::MsgRequestPreVoteResponse,
+            tx.clone(),
+            Arc::from(AtomicBool::new(true)),
+        ));
+        let request_notifier = Box::new(MessageTypeNotifier::new(
+            MessageType::MsgRequestPreVote,
+            tx.clone(),
+            Arc::from(AtomicBool::new(true)),
+        ));
+        cluster.sim.wl().add_send_filter(peer, response_notifier);
+        cluster.sim.wl().add_send_filter(peer, request_notifier);
+    }
     rx
 }
 
@@ -43,8 +48,8 @@ fn test_prevote<T: Simulator>(
     cluster: &mut Cluster<T>,
     failure_type: FailureType<'_>,
     leader_after_failure_id: impl Into<Option<u64>>,
-    detect_during_failure: impl Into<Option<(u64, bool)>>,
-    detect_during_recovery: impl Into<Option<(u64, bool)>>,
+    detect_during_failure: impl Into<Option<(&'static [u64], bool)>>,
+    detect_during_recovery: impl Into<Option<(&'static [u64], bool)>>,
 ) {
     cluster.cfg.raft_store.prevote = true;
     // To stable the test, we use a large election timeout to make
@@ -63,8 +68,8 @@ fn test_prevote<T: Simulator>(
     cluster.must_put(b"k1", b"v1");
 
     // Determine how to fail.
-    let rx = if let Some((id, _)) = detect_during_failure {
-        let rx = attach_prevote_notifiers(cluster, id);
+    let rx = if let Some((peers, _)) = detect_during_failure {
+        let rx = attach_prevote_notifiers(cluster, peers);
         debug!("Attached failure prevote notifier.");
         Some(rx)
     } else {
@@ -105,8 +110,8 @@ fn test_prevote<T: Simulator>(
     };
 
     // Prepare to listen.
-    let rx = if let Some((id, _)) = detect_during_recovery {
-        let rx = attach_prevote_notifiers(cluster, id);
+    let rx = if let Some((peers, _)) = detect_during_recovery {
+        let rx = attach_prevote_notifiers(cluster, peers);
         debug!("Attached recovery prevote notifier.");
         Some(rx)
     } else {
@@ -141,69 +146,66 @@ fn test_prevote_partition_leader_in_majority_detect_in_majority() {
         &mut cluster,
         FailureType::Partition(&[1, 2, 3], &[4, 5]),
         None,
-        (1, false),
-        (1, false),
+        (&[1u64][..], false),
+        (&[1u64][..], false),
     );
 }
 
-// TODO: Enable detect after failure when we can reliably capture the prevote.
 #[test]
-#[ignore = "prevote detection during partition is timing-dependent and unreliable on slow CI"]
 fn test_prevote_partition_leader_in_majority_detect_in_minority() {
     let mut cluster = new_node_cluster(0, 5);
-    // The follower is in the minority and is part of a prevote process. On rejoin
-    // it adopts the old leader.
+    // The minority [4, 5] is cut off from the leader and one of them will
+    // start a PreVote round. Listen on both since election initiator is
+    // randomized.
     test_prevote(
         &mut cluster,
         FailureType::Partition(&[1, 2, 3], &[4, 5]),
         None,
-        (4, true),
+        (&[4u64, 5][..], true),
         None,
     );
 }
 
-// TODO: Enable detect after failure when we can reliably capture the prevote.
 #[test]
-#[ignore = "prevote detection during partition is timing-dependent and unreliable on slow CI"]
 fn test_prevote_partition_leader_in_minority_detect_in_majority() {
     let mut cluster = new_node_cluster(0, 5);
-    // The follower is in the minority and is part of a prevote process. On rejoin
-    // it adopts the old leader.
+    // The majority [3, 4, 5] is cut off from the leader and elects a new
+    // leader via PreVote. Listen on all three majority peers.
     test_prevote(
         &mut cluster,
         FailureType::Partition(&[1, 2], &[3, 4, 5]),
         None,
-        (4, true),
+        (&[3u64, 4, 5][..], true),
         None,
     );
 }
 
-// TODO: Enable detect after failure when we can reliably capture the prevote.
 #[test]
-#[ignore = "prevote detection during partition is timing-dependent and unreliable on slow CI"]
 fn test_prevote_partition_leader_in_minority_detect_in_minority() {
     let mut cluster = new_node_cluster(0, 5);
-    // The follower is in the minority and is part of a prevote process. On rejoin
-    // it adopts the old leader.
+    // Overlapping partition: the leader's side [1, 2, 3] retains majority,
+    // [3, 4, 5] forms a parallel quorum. Listen on [4, 5] (the isolated
+    // peers that will run PreVote independently of the leader).
     test_prevote(
         &mut cluster,
         FailureType::Partition(&[1, 2, 3], &[3, 4, 5]),
         None,
-        (4, true),
+        (&[4u64, 5][..], true),
         None,
     );
 }
 
 #[test]
-#[ignore = "prevote detection during reboot is timing-dependent and unreliable on slow CI"]
 fn test_prevote_reboot_majority_followers() {
     let mut cluster = new_node_cluster(0, 5);
-    // A prevote round will start, but nothing will succeed.
+    // After rebooting [3, 4, 5], the surviving peers [1, 2] lose quorum and
+    // either may start a PreVote round (no quorum is reachable, so the round
+    // keeps retrying). Listen on both.
     test_prevote(
         &mut cluster,
         FailureType::Reboot(&[3, 4, 5]),
         1,
-        (1, true),
+        (&[1u64, 2][..], true),
         None,
     );
 }
@@ -211,13 +213,14 @@ fn test_prevote_reboot_majority_followers() {
 #[test]
 fn test_prevote_reboot_minority_followers() {
     let mut cluster = new_node_cluster(0, 5);
-    // A prevote round will start, but nothing will succeed until recovery.
+    // Rebooting only the minority [4, 5] leaves [1, 2, 3] healthy; the
+    // leader keeps serving and no PreVote should fire on peer 2.
     test_prevote(
         &mut cluster,
         FailureType::Reboot(&[4, 5]),
         None,
-        (2, false),
-        (2, false),
+        (&[2u64][..], false),
+        (&[2u64][..], false),
     );
 }
 
@@ -295,7 +298,7 @@ fn test_create_peer_from_pre_vote() {
     let r1 = cluster.run_conf_change();
     cluster.must_put(b"k1", b"v1");
 
-    let rx = attach_prevote_notifiers(&cluster, 1);
+    let rx = attach_prevote_notifiers(&cluster, &[1]);
     cluster.add_send_filter(IsolationFilterFactory::new(2));
     pd_client.must_add_peer(r1, new_peer(2, 2));
 

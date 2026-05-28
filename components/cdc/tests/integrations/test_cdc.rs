@@ -142,20 +142,7 @@ fn test_cdc_basic() {
     let req = suite.new_changedata_request(region_id);
     let (mut req_tx, event_feed_wrap, receive_event) =
         new_event_feed(suite.get_region_cdc_client(region_id));
-    block_on(req_tx.send((req, WriteFlags::default()))).unwrap();
-    let event = receive_event(false);
-    event.events.into_iter().for_each(|e| {
-        match e.event.unwrap() {
-            // Even if there is no write,
-            // it should always outputs an Initialized event.
-            Event_oneof_event::Entries(es) => {
-                assert!(es.entries.len() == 1, "{:?}", es);
-                let e = &es.entries[0];
-                assert_eq!(e.get_type(), EventLogType::Initialized, "{:?}", es);
-            }
-            other => panic!("unknown event {:?}", other),
-        }
-    });
+    subscribe_until_initialized(&mut req_tx, &receive_event, &req, "test_cdc_basic");
 
     // Sleep a while to make sure the stream is registered.
     sleep_ms(1000);
@@ -669,10 +656,10 @@ fn test_cdc_scan() {
 
 fn test_cdc_scan_impl<F: KvFormat>() {
     let mut suite = TestSuite::new(3, F::TAG);
-    // `presplit_magic_keyspace()` updates PD first and stores apply the split
-    // asynchronously. Query the cluster view instead of taking a one-shot PD
-    // lookup so the test starts from the region that has already become usable.
-    let region_id = suite.cluster.get_region(b"xkey1").id;
+    // Wait for region/leader to stabilize so the later subscribe doesn't
+    // race with bootstrap-time leader transfers.
+    let (region, _) = must_get_stable_region_and_leader(&mut suite, b"xkey1");
+    let region_id = region.get_id();
 
     let (k, v) = (b"xkey1".to_vec(), b"value".to_vec());
     // Prewrite

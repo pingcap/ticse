@@ -16,6 +16,10 @@ use tikv_util::{
 
 fn test_down_peers<T: Simulator>(cluster: &mut Cluster<T>) {
     cluster.cfg.raft_store.max_peer_down_duration = ReadableDuration::secs(1);
+    // Speed up raft tick and PD heartbeat so the 5-node test finishes within
+    // nextest's 180s budget on slow CI runners.
+    cluster.cfg.raft_store.raft_base_tick_interval = ReadableDuration::millis(50);
+    cluster.cfg.raft_store.pd_heartbeat_tick_interval = ReadableDuration::millis(200);
     cluster.run();
     // avoid pd reducing to 3 peers.
     cluster.pd_client.disable_default_operator();
@@ -69,7 +73,6 @@ fn test_down_peers<T: Simulator>(cluster: &mut Cluster<T>) {
 }
 
 #[test]
-#[ignore = "down-peer detection in 5-node cluster is timing-dependent and exceeds nextest timeout on slow CI"]
 fn test_server_down_peers_without_hibernate_regions() {
     let mut cluster = new_node_cluster(0, 5);
     // Set a short check interval to trigger region heartbeat more frequently.
