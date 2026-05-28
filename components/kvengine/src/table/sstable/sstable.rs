@@ -15,6 +15,7 @@ use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, Bytes, BytesMut};
 use cloud_encryption::EncryptionKey;
 use kvenginepb::TableCreate;
+use quick_cache::sync::GuardResult;
 use schema::schema::StorageClass;
 use tikv_util::sys::SysQuota;
 use xorf::{BinaryFuse8, Filter};
@@ -36,6 +37,11 @@ use crate::{
     },
 };
 
+/// Labels SST block-cache activity by high-level caller intent.
+///
+/// The default read path uses `GeneralRead`. Selected internal MVCC metadata
+/// probes use dedicated variants so they can override cache-fill policy and be
+/// attributed separately in metrics.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BlockCacheCaller {
     GeneralRead,
@@ -179,6 +185,10 @@ impl SsTable {
         Box::new(it)
     }
 
+    /// Creates a table iterator with an explicit SST block-cache caller label.
+    ///
+    /// This is primarily used by internal metadata probes that need both
+    /// caller-scoped observability and a non-default cache-fill policy.
     pub fn new_iterator_with_caller(
         &self,
         reversed: bool,
@@ -214,6 +224,8 @@ impl SsTable {
         .await
     }
 
+    /// Gets a value while preserving an explicit SST block-cache policy and
+    /// caller label for all block loads performed by this point get.
     #[maybe_async::both]
     pub async fn get_with_cache_policy(
         &self,
@@ -1195,6 +1207,11 @@ impl BlockCache {
         self.try_get_with_ext_caller(key, init, fill_cache, BlockCacheCaller::GeneralRead)
     }
 
+    /// Gets a block with an explicit cache-fill policy and caller label.
+    ///
+    /// When `fill_cache` is true, concurrent loads for the same key are
+    /// coalesced so only the loader that owns the placeholder reports a cache
+    /// miss and performs the block read.
     pub fn try_get_with_ext_caller(
         &self,
         key: BlockCacheKey,
@@ -1204,24 +1221,28 @@ impl BlockCache {
     ) -> Result<Bytes> {
         match self {
             Self::Quick(cache) => {
-                if let Some(block) = cache.get(&key) {
-                    Self::report_access(caller, BlockCacheAccessResult::Hit);
-                    return Ok(block);
-                }
-                let miss_result = if fill_cache {
-                    BlockCacheAccessResult::MissFill
-                } else {
-                    BlockCacheAccessResult::MissNoFill
-                };
-                Self::report_access(caller, miss_result);
-                self.report_cache_miss();
                 if fill_cache {
-                    cache.get_or_insert_with(&key, || {
-                        let block = init()?;
-                        Self::report_insert_bytes(caller, block.len());
-                        Ok(block)
-                    })
+                    match cache.get_value_or_guard(&key, None) {
+                        GuardResult::Value(block) => {
+                            Self::report_access(caller, BlockCacheAccessResult::Hit);
+                            Ok(block)
+                        }
+                        GuardResult::Guard(guard) => {
+                            Self::report_access(caller, BlockCacheAccessResult::MissFill);
+                            self.report_cache_miss();
+                            let block = init()?;
+                            Self::report_insert_bytes(caller, block.len());
+                            let _ = guard.insert(block.clone());
+                            Ok(block)
+                        }
+                        GuardResult::Timeout => unreachable!(),
+                    }
+                } else if let Some(block) = cache.get(&key) {
+                    Self::report_access(caller, BlockCacheAccessResult::Hit);
+                    Ok(block)
                 } else {
+                    Self::report_access(caller, BlockCacheAccessResult::MissNoFill);
+                    self.report_cache_miss();
                     init()
                 }
             }
@@ -1248,6 +1269,7 @@ impl BlockCache {
             .await
     }
 
+    /// Async variant of [`BlockCache::try_get_with_ext_caller`].
     pub async fn try_get_with_ext_async_caller(
         &self,
         key: BlockCacheKey,
@@ -1257,26 +1279,27 @@ impl BlockCache {
     ) -> Result<Bytes> {
         match self {
             Self::Quick(cache) => {
-                if let Some(block) = cache.get(&key) {
-                    Self::report_access(caller, BlockCacheAccessResult::Hit);
-                    return Ok(block);
-                }
-                let miss_result = if fill_cache {
-                    BlockCacheAccessResult::MissFill
-                } else {
-                    BlockCacheAccessResult::MissNoFill
-                };
-                Self::report_access(caller, miss_result);
-                self.report_cache_miss();
                 if fill_cache {
-                    cache
-                        .get_or_insert_async(&key, async {
+                    match cache.get_value_or_guard_async(&key).await {
+                        Ok(block) => {
+                            Self::report_access(caller, BlockCacheAccessResult::Hit);
+                            Ok(block)
+                        }
+                        Err(guard) => {
+                            Self::report_access(caller, BlockCacheAccessResult::MissFill);
+                            self.report_cache_miss();
                             let block = init.await?;
                             Self::report_insert_bytes(caller, block.len());
+                            let _ = guard.insert(block.clone());
                             Ok(block)
-                        })
-                        .await
+                        }
+                    }
+                } else if let Some(block) = cache.get(&key) {
+                    Self::report_access(caller, BlockCacheAccessResult::Hit);
+                    Ok(block)
                 } else {
+                    Self::report_access(caller, BlockCacheAccessResult::MissNoFill);
+                    self.report_cache_miss();
                     init.await
                 }
             }
@@ -1552,7 +1575,13 @@ pub(crate) mod test_util {
 
 #[cfg(test)]
 mod tests {
-    use std::iter::Iterator as StdIterator;
+    use std::{
+        iter::Iterator as StdIterator,
+        sync::{
+            Arc, Barrier,
+            atomic::{AtomicUsize, Ordering},
+        },
+    };
 
     use bytes::BytesMut;
     use futures::executor::block_on;
@@ -2173,5 +2202,167 @@ mod tests {
                 - insert_bytes_before,
             value.len() as u64
         );
+    }
+
+    #[test]
+    fn test_block_cache_contention_reports_single_fill_miss() {
+        let cache = new_test_cache();
+        let key = BlockCacheKey::new(13, 17);
+        let value = Bytes::from_static(b"block-cache-contention-value");
+        let caller = BlockCacheCaller::MvccSeekWrite;
+
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let loader_token =
+            tracker::GLOBAL_TRACKERS.insert(tracker::Tracker::new(tracker::RequestInfo {
+                region_id: 1,
+                start_ts: 0,
+                task_id: 1,
+                resource_group_tag: vec![],
+                request_type: tracker::RequestType::KvPessimisticLock,
+                is_remote: false,
+            }));
+        let waiter_token =
+            tracker::GLOBAL_TRACKERS.insert(tracker::Tracker::new(tracker::RequestInfo {
+                region_id: 1,
+                start_ts: 0,
+                task_id: 2,
+                resource_group_tag: vec![],
+                request_type: tracker::RequestType::KvPessimisticLock,
+                is_remote: false,
+            }));
+        std::thread::scope(|scope| {
+            let loader = {
+                let cache = cache.clone();
+                let value = value.clone();
+                scope.spawn(move || {
+                    tracker::set_tls_tracker_token(loader_token);
+                    let fetched = cache
+                        .try_get_with_ext_caller(
+                            key,
+                            || {
+                                started_tx.send(()).unwrap();
+                                release_rx.recv().unwrap();
+                                Ok(value.clone())
+                            },
+                            true,
+                            caller,
+                        )
+                        .unwrap();
+                    tracker::clear_tls_tracker_token();
+                    fetched
+                })
+            };
+
+            started_rx.recv().unwrap();
+
+            let waiter = {
+                let cache = cache.clone();
+                let value = value.clone();
+                scope.spawn(move || {
+                    tracker::set_tls_tracker_token(waiter_token);
+                    let fetched = cache
+                        .try_get_with_ext_caller(
+                            key,
+                            || unreachable!("waiter should reuse the in-flight fill"),
+                            true,
+                            caller,
+                        )
+                        .unwrap();
+                    tracker::clear_tls_tracker_token();
+                    assert_eq!(fetched, value);
+                })
+            };
+
+            release_tx.send(()).unwrap();
+            assert_eq!(loader.join().unwrap(), value);
+            waiter.join().unwrap();
+        });
+
+        let loader_metrics = tracker::GLOBAL_TRACKERS
+            .with_tracker(loader_token, |tracker| tracker.metrics.clone())
+            .unwrap();
+        let waiter_metrics = tracker::GLOBAL_TRACKERS
+            .with_tracker(waiter_token, |tracker| tracker.metrics.clone())
+            .unwrap();
+        tracker::GLOBAL_TRACKERS.remove(loader_token);
+        tracker::GLOBAL_TRACKERS.remove(waiter_token);
+
+        assert_eq!(cache.get(&key).as_ref(), Some(&value));
+        assert_eq!(loader_metrics.kv_engine_cache_miss, 1);
+        assert_eq!(waiter_metrics.kv_engine_cache_miss, 0);
+    }
+
+    #[test]
+    fn test_block_cache_contention_coalesces_fill_work() {
+        const N_WAITERS: usize = 8;
+
+        let cache = new_test_cache();
+        let key = BlockCacheKey::new(19, 23);
+        let value = Bytes::from_static(b"block-cache-coalesced-value");
+        let caller = BlockCacheCaller::GeneralRead;
+        let init_calls = Arc::new(AtomicUsize::new(0));
+        let start_barrier = Arc::new(Barrier::new(N_WAITERS + 1));
+
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+
+        std::thread::scope(|scope| {
+            let loader = {
+                let cache = cache.clone();
+                let value = value.clone();
+                let init_calls = init_calls.clone();
+                scope.spawn(move || {
+                    cache
+                        .try_get_with_ext_caller(
+                            key,
+                            || {
+                                init_calls.fetch_add(1, Ordering::SeqCst);
+                                started_tx.send(()).unwrap();
+                                release_rx.recv().unwrap();
+                                Ok(value.clone())
+                            },
+                            true,
+                            caller,
+                        )
+                        .unwrap()
+                })
+            };
+
+            started_rx.recv().unwrap();
+
+            let mut waiters = Vec::with_capacity(N_WAITERS);
+            for _ in 0..N_WAITERS {
+                let cache = cache.clone();
+                let value = value.clone();
+                let init_calls = init_calls.clone();
+                let start_barrier = start_barrier.clone();
+                waiters.push(scope.spawn(move || {
+                    start_barrier.wait();
+                    let fetched = cache
+                        .try_get_with_ext_caller(
+                            key,
+                            || {
+                                init_calls.fetch_add(1, Ordering::SeqCst);
+                                Ok(value.clone())
+                            },
+                            true,
+                            caller,
+                        )
+                        .unwrap();
+                    assert_eq!(fetched, value);
+                }));
+            }
+
+            start_barrier.wait();
+            release_tx.send(()).unwrap();
+            assert_eq!(loader.join().unwrap(), value);
+            for waiter in waiters {
+                waiter.join().unwrap();
+            }
+        });
+
+        assert_eq!(init_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(cache.get(&key).as_ref(), Some(&value));
     }
 }

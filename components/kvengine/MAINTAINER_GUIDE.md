@@ -386,6 +386,19 @@ The read order is deterministic:
 
 Ensures the latest visible version is returned.
 
+Cache-policy note:
+
+- Normal point gets still default to `fill_cache=true`.
+- A small whitelist of internal MVCC metadata probes can override that policy
+  to `fill_cache=false` while still allowing cache hits:
+  - `CloudReader::seek_write_with_raw_key`
+  - `CloudReader::load_lock_with_raw_key`
+  - `CloudReader::lookup_extra_user_meta`
+- The no-fill policy is intended to avoid polluting the shared SST block cache
+  with write-side metadata probes; do not broaden that whitelist casually.
+- Caller-scoped SST block-cache metrics are emitted at the block-cache layer so
+  cache pressure can be attributed back to those probe paths.
+
 ### 8.4 Blob Reference Resolution
 
 - Values may be stored as BlobRef in the main LSM.
@@ -1179,6 +1192,10 @@ Why:
 - Compaction trigger and result counters track scheduler behavior.
 - Value cache hit/fill metrics indicate caching efficiency.
 - IA metrics track sync reads and cache behavior.
+- SST block-cache metrics now include caller/result attribution:
+  - `kv_engine_sst_block_cache_access_total{caller,result}`
+  - `kv_engine_sst_block_cache_insert_bytes_total{caller}`
+  Use them to distinguish ordinary reads from internal MVCC metadata probes.
 - Stats APIs provide per-shard and per-level size information.
 - `Engine::get_all_shard_stats()` is a full diagnostic walk: it clones shard
   state and recomputes per-file/per-level stats on demand. Do not use it in

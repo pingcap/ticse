@@ -623,6 +623,8 @@ impl SnapAccessCore {
         .await
     }
 
+    /// Gets an item while propagating an explicit SST block-cache policy and
+    /// caller label through the point-get path.
     #[maybe_async::both]
     pub async fn get_with_cache_policy(
         &self,

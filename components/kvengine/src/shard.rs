@@ -3477,6 +3477,8 @@ impl LevelHandler {
         .await
     }
 
+    /// Gets the visible value from this non-overlapping level while preserving
+    /// the caller-selected SST block-cache policy for downstream table reads.
     #[maybe_async::both]
     pub async fn get_with_cache_policy(
         &self,
