@@ -36,10 +36,11 @@ pub use context::{
 };
 pub(crate) use data::PackedArrowBatch;
 pub use data::{
-    DataFilePipelineEvent, DataFilePipelineState, DataFileScannedBatchEvent,
-    IcebergMetadataFileFacts, IcebergSnapshotManifestFacts, IcebergTableMetadataExt,
-    PackedExportTableStatistics, ParquetFileStat, PipelinePerfEvent, PipelinePerfEventKind,
-    PublishedIcebergTableFacts, WrittenIcebergObject,
+    DataFilePipelineEvent, DataFileScannedBatchEvent, FileStat, IcebergMetadataFileFacts,
+    IcebergSnapshotManifestFacts, IcebergTableMetadataExt, PackedExportTableStatistics,
+    PipelinePerfEvent, PipelinePerfEventKind, PipelineScanPerfEventKind,
+    PipelineSchedulerPerfEventKind, PipelineWritePerfEventKind, PublishedIcebergTableFacts,
+    WrittenIcebergObject,
 };
 pub use error::{Error, ErrorKind, ParquetTypeConversionError, Result, ResultContext};
 pub use parquet_files::{IcebergDataFileFacts, IcebergParquetBytes};

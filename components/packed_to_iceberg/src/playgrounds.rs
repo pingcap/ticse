@@ -86,7 +86,7 @@ struct PlaygroundTpccTableExportReport {
     max_parquet_file_bytes: u64,
     elapsed: Duration,
     metadata_location: String,
-    data_file_stats: Vec<ParquetFileStat>,
+    data_file_stats: Vec<FileStat>,
 }
 
 struct PlaygroundPublishedManifestStats {
@@ -324,20 +324,14 @@ fn playground_pipeline_perf_log_path() -> Option<String> {
     env::var("PACKED_TO_ICEBERG_PLAYGROUND_PIPELINE_PERF_PATH").ok()
 }
 
-fn playground_pipeline_perf_event_line(
-    started: Instant,
-    state: &DataFilePipelineState,
-    perf_event: &PipelinePerfEvent,
-) -> String {
+fn playground_pipeline_perf_event_line(started: Instant, perf_event: &PipelinePerfEvent) -> String {
     let elapsed = perf_event
         .at
         .checked_duration_since(started)
         .unwrap_or(Duration::ZERO);
     format!(
-        "PipelinePerfEvent elapsed_seconds={:.6} scan_tasks_remaining={} scan_tasks_in_flight={} kind={:?}",
+        "PipelinePerfEvent elapsed_seconds={:.6} kind={:?}",
         elapsed.as_secs_f64(),
-        state.scan_tasks_remaining,
-        state.scan_tasks_in_flight,
         perf_event.kind,
     )
 }
@@ -518,15 +512,15 @@ fn publish_playground_tpcc_table(
         let table_name = table_name.clone();
         let data_file_stats = data_file_stats.clone();
         let pipeline_perf_events = pipeline_perf_events.clone();
-        move |state, event| {
+        move |event| {
             if let Some(events) = &pipeline_perf_events
                 && let DataFilePipelineEvent::Perf(perf_event) = event
             {
                 events.lock().unwrap().push(playground_pipeline_perf_event_line(
-                    started, state, perf_event,
+                    started, perf_event,
                 ));
             }
-            let Some(stat) = event.parquet_file_stat() else {
+            let Some(stat) = event.data_file_stat() else {
                 return;
             };
             data_file_stats.lock().unwrap().push(stat.clone());
@@ -538,7 +532,7 @@ fn publish_playground_tpcc_table(
                 stat.shard_id,
                 stat.batch_index,
                 stat.row_count,
-                stat.parquet_bytes,
+                stat.bytes,
                 memory.rss_kib,
                 memory.hwm_kib,
                 memory.size_kib,
@@ -644,7 +638,7 @@ fn print_playground_tpcc_table_report(report: &PlaygroundTpccTableExportReport) 
     for stat in &report.data_file_stats {
         eprintln!(
             "Playground shard_batch table={} shard={} batch={} rows={} parquet_bytes={}",
-            report.table_name, stat.shard_id, stat.batch_index, stat.row_count, stat.parquet_bytes,
+            report.table_name, stat.shard_id, stat.batch_index, stat.row_count, stat.bytes,
         );
     }
 }

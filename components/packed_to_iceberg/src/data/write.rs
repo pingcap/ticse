@@ -2,25 +2,33 @@
 
 use std::sync::Arc;
 
+use iceberg::spec::DataFile as IcebergSpecDataFile;
 use tokio::sync::mpsc;
 
 use super::{
-    DataFilePartResult, DataFilePipelineWorkEvent, PublishedIcebergTableFacts,
-    iceberg_parquet::IcebergParquetWriter, scan::ScannedShardBatch,
+    FileStat, PipelinePerfEvent, PublishedIcebergTableFacts, iceberg_parquet::IcebergParquetWriter,
+    scan::ScannedShardBatch,
 };
 use crate::{Result, Schemas, context::PackedExportTablePublishedEvent};
 
-/// Pipeline stage that schedules Parquet writes and drains write events.
+pub(super) enum WriteStageEvent {
+    DataFileWritten {
+        descriptor: IcebergSpecDataFile,
+        stat: FileStat,
+    },
+    Perf(PipelinePerfEvent),
+}
+
+/// Pipeline stage that schedules data-file writes and drains write events.
 ///
 /// Object-writing details stay inside `IcebergParquetWriter`; this stage owns
-/// only task/channel lifecycle and the completed data-file result list.
+/// only task/channel lifecycle.
 pub(super) struct DataFileWriteStage {
     writer: IcebergParquetWriter,
-    seed_sender: Option<mpsc::UnboundedSender<Result<DataFilePipelineWorkEvent>>>,
-    pub(super) receiver: mpsc::UnboundedReceiver<Result<DataFilePipelineWorkEvent>>,
-    pub(super) receiver_drained: bool,
-    pub(super) join_set: tokio::task::JoinSet<Result<()>>,
-    results: Vec<DataFilePartResult>,
+    seed_sender: Option<mpsc::UnboundedSender<Result<WriteStageEvent>>>,
+    receiver: mpsc::UnboundedReceiver<Result<WriteStageEvent>>,
+    receiver_drained: bool,
+    join_set: tokio::task::JoinSet<Result<()>>,
 }
 
 impl DataFileWriteStage {
@@ -33,7 +41,6 @@ impl DataFileWriteStage {
             receiver,
             receiver_drained: false,
             join_set: tokio::task::JoinSet::new(),
-            results: Vec::new(),
         }
     }
 
@@ -62,7 +69,7 @@ impl DataFileWriteStage {
         self.seed_sender = None;
     }
 
-    /// Spawn one Parquet data-file write task for a scanned shard batch.
+    /// Spawn one data-file write task for a scanned shard batch.
     pub(super) fn spawn_write_task(&mut self, scanned: ScannedShardBatch) {
         let sender = self
             .seed_sender
@@ -73,26 +80,37 @@ impl DataFileWriteStage {
             .spawn(self.writer.put_data_file(sender, scanned));
     }
 
-    /// Record one completed data-file write result for final metadata output.
-    pub(super) fn record_result(&mut self, result: DataFilePartResult) {
-        self.results.push(result);
+    pub(super) async fn next_event(&mut self) -> Result<Option<WriteStageEvent>> {
+        tokio::select! {
+            joined = self.join_set.join_next(), if !self.join_set.is_empty() => {
+                joined
+                    .expect("write join set is non-empty")
+                    .map_err(super::data_file_join_error)??;
+                Ok(None)
+            }
+            written = self.receiver.recv(), if !self.receiver_drained => {
+                match written {
+                    Some(Ok(event)) => Ok(Some(event)),
+                    Some(Err(err)) => Err(err),
+                    None => {
+                        self.receiver_drained = true;
+                        Ok(None)
+                    }
+                }
+            }
+        }
     }
 
-    /// Drain completed data-file results from the stage.
-    fn take_results(&mut self) -> Vec<DataFilePartResult> {
-        std::mem::take(&mut self.results)
+    /// Record one completed data-file descriptor for final metadata output.
+    pub(super) fn record_data_file(&mut self, descriptor: IcebergSpecDataFile) {
+        self.writer.record_data_file(descriptor);
     }
 
-    /// Publish completed data-file results through the stage's writer.
+    /// Publish completed data files through the stage's writer.
     pub(super) async fn publish(
         &mut self,
         schema: Arc<Schemas>,
     ) -> Result<(PackedExportTablePublishedEvent, PublishedIcebergTableFacts)> {
-        let descriptors = self
-            .take_results()
-            .into_iter()
-            .map(|result| result.descriptor)
-            .collect();
-        self.writer.publish(descriptors, schema).await
+        self.writer.publish(schema).await
     }
 }

@@ -33,8 +33,8 @@ use crate::{
     ErrorKind, IcebergDataFileFacts, IcebergParquetBytes, PublishedIcebergTableFacts,
     ResolvedExportTable, Result, ResultContext,
     data::{
-        DataFilePipeline, DataFilePipelineEvent, DataFilePipelineState, ObjectLocation,
-        PackedExportTableStatistics, WrittenIcebergObject,
+        DataFilePipeline, DataFilePipelineEvent, ObjectLocation, PackedExportTableStatistics,
+        WrittenIcebergObject,
     },
     snapshot_reader::{
         PackedSnapshotRange, PackedSnapshotReader, new_packed_snapshot_txn_chunk_manager,
@@ -159,11 +159,10 @@ pub struct PackedExportTablePublishedEvent {
 }
 
 /// Callback shape for observing packed table export progress.
-pub type PackedExportProgressObserver =
-    dyn FnMut(&DataFilePipelineState, &DataFilePipelineEvent) + Send + 'static;
+pub type PackedExportProgressObserver = dyn FnMut(&DataFilePipelineEvent) + Send + 'static;
 
 fn nop_export_progress_observer() -> Box<PackedExportProgressObserver> {
-    Box::new(|_, _| {})
+    Box::new(|_| {})
 }
 
 pub(crate) struct PackedExportIo {
@@ -496,7 +495,7 @@ impl PackedExportContext {
     #[cfg(any(test, feature = "testexport"))]
     pub(crate) fn replace_export_progress_observer_for_test(
         &mut self,
-        observer: impl FnMut(&DataFilePipelineState, &DataFilePipelineEvent) + Send + 'static,
+        observer: impl FnMut(&DataFilePipelineEvent) + Send + 'static,
     ) {
         self.config.export_progress_observer = Box::new(observer);
     }
@@ -923,8 +922,8 @@ mod tests {
             let observed_file_stats = observed_file_stats.clone();
             let observed_executor_rows = observed_executor_rows.clone();
             let observed_metadata_files = observed_metadata_files.clone();
-            move |_state, event| {
-                if let Some(stat) = event.parquet_file_stat() {
+            move |event| {
+                if let Some(stat) = event.data_file_stat() {
                     observed_file_stats.lock().unwrap().push(stat.clone());
                 }
                 match event {

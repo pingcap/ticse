@@ -27,8 +27,8 @@ use url::Url;
 use uuid::Uuid;
 
 use super::{
-    DataFilePartResult, DataFilePipelineWorkEvent, ParquetFileStat, PipelinePerfEvent,
-    PipelinePerfEventKind, ScannedDataBatch, empty_arrow_batch, scan::ScannedShardBatch,
+    FileStat, PipelinePerfEvent, PipelinePerfEventKind, PipelineWritePerfEventKind,
+    ScannedDataBatch, empty_arrow_batch, scan::ScannedShardBatch, write::WriteStageEvent,
 };
 use crate::{
     ErrorKind, Result, ResultContext, Schemas,
@@ -319,15 +319,11 @@ fn added_manifest_entry(
 }
 
 fn send_write_event(
-    sender: &mpsc::UnboundedSender<Result<DataFilePipelineWorkEvent>>,
-    event: DataFilePipelineWorkEvent,
+    sender: &mpsc::UnboundedSender<Result<WriteStageEvent>>,
+    event: WriteStageEvent,
 ) -> Result<()> {
-    sender.send(Ok(event)).map_err(|err| {
-        ErrorKind::RawMessage(format!(
-            "data file write event receiver closed: {:?}",
-            err.0
-        ))
-        .into()
+    sender.send(Ok(event)).map_err(|_| {
+        ErrorKind::RawMessage("data file write event receiver closed".to_owned()).into()
     })
 }
 
@@ -362,6 +358,7 @@ pub(super) struct IcebergParquetWriter {
     cluster_id: u64,
     table_root: IcebergTableLocation,
     metadata: IcebergSpecTableMetadata,
+    data_files: Vec<IcebergSpecDataFile>,
 }
 
 impl IcebergParquetWriter {
@@ -369,14 +366,15 @@ impl IcebergParquetWriter {
     pub(super) fn new(
         io: Arc<PackedExportIo>,
         cluster_id: u64,
-        table_root: IcebergTableLocation,
+        table_root: ObjectLocation,
         metadata: IcebergSpecTableMetadata,
     ) -> Self {
         Self {
             io,
             cluster_id,
-            table_root,
+            table_root: IcebergTableLocation::new(table_root),
             metadata,
+            data_files: Vec::new(),
         }
     }
 
@@ -386,7 +384,7 @@ impl IcebergParquetWriter {
     /// cannot borrow or mutate the metadata owned by this writer.
     pub(super) fn put_data_file(
         &self,
-        sender: mpsc::UnboundedSender<Result<DataFilePipelineWorkEvent>>,
+        sender: mpsc::UnboundedSender<Result<WriteStageEvent>>,
         scanned: ScannedShardBatch,
     ) -> impl Future<Output = Result<()>> + Send + 'static {
         let ScannedShardBatch {
@@ -411,7 +409,7 @@ impl IcebergParquetWriter {
 
     async fn put_data_file_at_location(
         io: Arc<PackedExportIo>,
-        sender: mpsc::UnboundedSender<Result<DataFilePipelineWorkEvent>>,
+        sender: mpsc::UnboundedSender<Result<WriteStageEvent>>,
         data_location: ObjectLocation,
         shard_id: u64,
         batch_idx: usize,
@@ -419,12 +417,12 @@ impl IcebergParquetWriter {
     ) -> Result<()> {
         send_write_event(
             &sender,
-            DataFilePipelineWorkEvent::Perf(PipelinePerfEvent::new(
-                PipelinePerfEventKind::ParquetEncodeStarted {
+            WriteStageEvent::Perf(PipelinePerfEvent::new(PipelinePerfEventKind::Write(
+                PipelineWritePerfEventKind::DataFileEncodeStarted {
                     shard_id,
                     batch_index: batch_idx,
                 },
-            )),
+            ))),
         )?;
         let parquet = scanned.batch.encode_parquet_bytes()?;
         let parquet_bytes = u64::try_from(parquet.bytes.len()).with_context(format_args!(
@@ -432,50 +430,50 @@ impl IcebergParquetWriter {
         ))?;
         send_write_event(
             &sender,
-            DataFilePipelineWorkEvent::Perf(PipelinePerfEvent::new(
-                PipelinePerfEventKind::ParquetEncodeFinished {
+            WriteStageEvent::Perf(PipelinePerfEvent::new(PipelinePerfEventKind::Write(
+                PipelineWritePerfEventKind::DataFileEncodeFinished {
                     shard_id,
                     batch_index: batch_idx,
-                    parquet_bytes,
+                    bytes: parquet_bytes,
                 },
-            )),
+            ))),
         )?;
         send_write_event(
             &sender,
-            DataFilePipelineWorkEvent::Perf(PipelinePerfEvent::new(
-                PipelinePerfEventKind::DfsWriteStarted {
+            WriteStageEvent::Perf(PipelinePerfEvent::new(PipelinePerfEventKind::Write(
+                PipelineWritePerfEventKind::ObjectWriteStarted {
                     shard_id,
                     batch_index: batch_idx,
-                    parquet_bytes,
+                    bytes: parquet_bytes,
                 },
-            )),
+            ))),
         )?;
         let parquet_facts = io
             .write_parquet_object(&parquet, data_location.key())
             .await?;
         send_write_event(
             &sender,
-            DataFilePipelineWorkEvent::Perf(PipelinePerfEvent::new(
-                PipelinePerfEventKind::DfsWriteFinished {
+            WriteStageEvent::Perf(PipelinePerfEvent::new(PipelinePerfEventKind::Write(
+                PipelineWritePerfEventKind::ObjectWriteFinished {
                     shard_id,
                     batch_index: batch_idx,
-                    parquet_bytes: parquet_facts.file_size_bytes,
+                    bytes: parquet_facts.file_size_bytes,
                 },
-            )),
+            ))),
         )?;
 
-        let stat = ParquetFileStat {
+        let stat = FileStat {
             shard_id,
             batch_index: batch_idx,
             row_count: scanned.row_count,
-            parquet_bytes: parquet_facts.file_size_bytes,
+            bytes: parquet_facts.file_size_bytes,
         };
         send_write_event(
             &sender,
-            DataFilePipelineWorkEvent::DataFileWritten(DataFilePartResult {
+            WriteStageEvent::DataFileWritten {
                 descriptor: parquet_facts.describe_at_location(data_location.location())?,
                 stat,
-            }),
+            },
         )?;
         Ok(())
     }
@@ -494,13 +492,13 @@ impl IcebergParquetWriter {
 
     async fn put_meta(
         &mut self,
-        descriptors: Vec<IcebergSpecDataFile>,
+        descriptors: &[IcebergSpecDataFile],
         statistics: PackedExportTableStatistics,
     ) -> Result<PublishedIcebergTableFacts> {
-        self.metadata = self.metadata.with_append_snapshot_files(&descriptors)?;
+        self.metadata = self.metadata.with_append_snapshot_files(descriptors)?;
         let metadata = self.metadata.clone();
 
-        self.write_snapshot_manifest_files(&metadata, &descriptors)
+        self.write_snapshot_manifest_files(&metadata, descriptors)
             .await?;
         let metadata_facts = self.write_metadata_file(&metadata).await?;
         Ok(PublishedIcebergTableFacts {
@@ -509,18 +507,24 @@ impl IcebergParquetWriter {
         })
     }
 
+    /// Record a completed data-file descriptor for the table metadata publish.
+    pub(super) fn record_data_file(&mut self, descriptor: IcebergSpecDataFile) {
+        self.data_files.push(descriptor);
+    }
+
     /// Publish completed data files and write the table metadata artifacts.
     pub(super) async fn publish(
         &mut self,
-        mut descriptors: Vec<IcebergSpecDataFile>,
         schema: Arc<Schemas>,
     ) -> Result<(PackedExportTablePublishedEvent, PublishedIcebergTableFacts)> {
-        if descriptors.is_empty() {
-            descriptors.push(self.put_empty_data_file(schema).await?);
+        if self.data_files.is_empty() {
+            let descriptor = self.put_empty_data_file(schema).await?;
+            self.record_data_file(descriptor);
         }
 
+        let descriptors = self.data_files.clone();
         let statistics = PackedExportTableStatistics::from_data_files(&descriptors)?;
-        let facts = self.put_meta(descriptors.clone(), statistics).await?;
+        let facts = self.put_meta(&descriptors, statistics).await?;
         let published = PackedExportTablePublishedEvent {
             descriptors: descriptors.clone(),
             statistics: facts.statistics.clone(),
@@ -903,12 +907,12 @@ impl ObjectLocation {
 }
 
 #[derive(Clone)]
-pub(super) struct IcebergTableLocation {
+struct IcebergTableLocation {
     table_location: ObjectLocation,
 }
 
 impl IcebergTableLocation {
-    pub(super) fn new(table_location: ObjectLocation) -> Self {
+    fn new(table_location: ObjectLocation) -> Self {
         Self { table_location }
     }
 
@@ -916,11 +920,11 @@ impl IcebergTableLocation {
         Ok(Self::new(ObjectLocation::from_location(table_location)?))
     }
 
-    pub(super) fn data_location_for_placeholder(&self, cluster_id: u64) -> ObjectLocation {
+    fn data_location_for_placeholder(&self, cluster_id: u64) -> ObjectLocation {
         self.child_location("data", &format!("C{cluster_id:016X}0PLACEHOLDER.parquet"))
     }
 
-    pub(super) fn data_location_for_shard_data(
+    fn data_location_for_shard_data(
         &self,
         cluster_id: u64,
         shard_id: u64,
@@ -935,14 +939,14 @@ impl IcebergTableLocation {
         )
     }
 
-    pub(super) fn metadata_location(&self) -> ObjectLocation {
+    fn metadata_location(&self) -> ObjectLocation {
         self.child_location(
             "metadata",
             &format!("00000-{}.metadata.json", Uuid::new_v4()),
         )
     }
 
-    pub(super) fn manifest_location(&self) -> ObjectLocation {
+    fn manifest_location(&self) -> ObjectLocation {
         self.child_location("metadata", &format!("{}-m0.avro", Uuid::new_v4()))
     }
 
@@ -1009,12 +1013,7 @@ mod tests {
     ) -> IcebergParquetWriter {
         let table_location = ctx.io().object_location(table_location_key).unwrap();
         let metadata = test_orders_table_metadata(&table_location.location());
-        IcebergParquetWriter::new(
-            ctx.io(),
-            0,
-            IcebergTableLocation::new(table_location),
-            metadata,
-        )
+        IcebergParquetWriter::new(ctx.io(), 0, table_location, metadata)
     }
 
     #[test]

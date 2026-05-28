@@ -13,3 +13,7 @@ Unless explicitly requested and this guide is updated in the same change, TiDB t
 After schema conversion, full visible TiDB/TiPB scan columns, projected export columns, Iceberg schema, Arrow schema, and Arrow value codecs must live in the read-only, internally consistent `Schemas`. Do not trim the TableScan schema for export column filtering; keep the full visible table shape for coprocessor scanning and apply export filtering through a coprocessor Projection executor. Do not add extra schema consistency checks unless explicitly requested and this guide is updated in the same change.
 
 The authoritative TiDB-to-Iceberg type mapping table lives in `src/type_codec.rs`. Mapping changes must update the module-level documentation in `src/type_codec.rs` in the same change. Iceberg-to-Arrow schema mapping is provided by arrow-rs, while conversion to concrete Arrow value types is maintained by this crate's `type_codec::arrow` module.
+
+## Playgrounds
+
+NEVER consider compatibility for calls in `playgrounds.rs`!

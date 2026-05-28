@@ -1670,6 +1670,7 @@ pub mod v1x {
     use packed_to_iceberg::{
         DataFilePipelineEvent, PackedExportContext, PackedExportContextConfig,
         PackedExportTableStatistics, PipelinePerfEvent, PipelinePerfEventKind,
+        PipelineScanPerfEventKind, PipelineSchedulerPerfEventKind, PipelineWritePerfEventKind,
         PublishedIcebergTableFacts, WrittenIcebergObject,
     };
     use pd_client::{PdClient, pd_control::PdControl};
@@ -2204,7 +2205,7 @@ pub mod v1x {
                     export_config.export_progress_observer = Box::new({
                         let progress = progress.clone();
                         let progress_cx = progress_cx.clone();
-                        move |_state, event| {
+                        move |event| {
                             update_export_progress_from_event(
                                 &progress_cx,
                                 task_id,
@@ -3131,19 +3132,19 @@ pub mod v1x {
 
         fn observe_perf(&mut self, event: &PipelinePerfEvent) {
             match &event.kind {
-                PipelinePerfEventKind::ScanBatchStarted {
+                PipelinePerfEventKind::Scan(PipelineScanPerfEventKind::BatchStarted {
                     shard_id,
                     batch_index,
-                } => {
+                }) => {
                     self.perf_starts
                         .scan_batch
                         .insert((*shard_id, *batch_index), event.at);
                 }
-                PipelinePerfEventKind::ScanBatchCreated {
+                PipelinePerfEventKind::Scan(PipelineScanPerfEventKind::BatchCreated {
                     shard_id,
                     batch_index,
                     ..
-                } => {
+                }) => {
                     if let Some(started_at) = self
                         .perf_starts
                         .scan_batch
@@ -3156,19 +3157,23 @@ pub mod v1x {
                             .unwrap_or(0.0);
                     }
                 }
-                PipelinePerfEventKind::ParquetEncodeStarted {
-                    shard_id,
-                    batch_index,
-                } => {
+                PipelinePerfEventKind::Write(
+                    PipelineWritePerfEventKind::DataFileEncodeStarted {
+                        shard_id,
+                        batch_index,
+                    },
+                ) => {
                     self.perf_starts
                         .parquet_encode
                         .insert((*shard_id, *batch_index), event.at);
                 }
-                PipelinePerfEventKind::ParquetEncodeFinished {
-                    shard_id,
-                    batch_index,
-                    ..
-                } => {
+                PipelinePerfEventKind::Write(
+                    PipelineWritePerfEventKind::DataFileEncodeFinished {
+                        shard_id,
+                        batch_index,
+                        ..
+                    },
+                ) => {
                     if let Some(started_at) = self
                         .perf_starts
                         .parquet_encode
@@ -3181,20 +3186,20 @@ pub mod v1x {
                             .unwrap_or(0.0);
                     }
                 }
-                PipelinePerfEventKind::DfsWriteStarted {
+                PipelinePerfEventKind::Write(PipelineWritePerfEventKind::ObjectWriteStarted {
                     shard_id,
                     batch_index,
                     ..
-                } => {
+                }) => {
                     self.perf_starts
                         .dfs_write
                         .insert((*shard_id, *batch_index), event.at);
                 }
-                PipelinePerfEventKind::DfsWriteFinished {
+                PipelinePerfEventKind::Write(PipelineWritePerfEventKind::ObjectWriteFinished {
                     shard_id,
                     batch_index,
                     ..
-                } => {
+                }) => {
                     if let Some(started_at) = self
                         .perf_starts
                         .dfs_write
@@ -3207,9 +3212,11 @@ pub mod v1x {
                             .unwrap_or(0.0);
                     }
                 }
-                PipelinePerfEventKind::ScanTaskStarted { .. }
-                | PipelinePerfEventKind::ScanTaskFinished { .. }
-                | PipelinePerfEventKind::ReadTaskSpawnBlocked { .. } => {}
+                PipelinePerfEventKind::Scan(PipelineScanPerfEventKind::TaskStarted { .. })
+                | PipelinePerfEventKind::Scan(PipelineScanPerfEventKind::TaskFinished { .. })
+                | PipelinePerfEventKind::Scheduler(
+                    PipelineSchedulerPerfEventKind::ReadTaskSpawnBlocked { .. },
+                ) => {}
             }
         }
     }
@@ -3287,7 +3294,7 @@ pub mod v1x {
                 if let Some(current) = progress.current_table.as_mut() {
                     current.data_files_written += 1;
                     current.row_count += stat.row_count;
-                    current.parquet_bytes += stat.parquet_bytes;
+                    current.parquet_bytes += stat.bytes;
                 }
             }
             DataFilePipelineEvent::Perf(event) => {
