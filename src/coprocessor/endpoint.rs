@@ -32,7 +32,7 @@ use kvengine::{
     SnapAccess,
 };
 use kvproto::{
-    coprocessor as coppb, errorpb, kvrpcpb,
+    coprocessor as coppb, errorpb, kvrpcpb, metapb,
     kvrpcpb::{ScanDetailV2, TimeDetail, TimeDetailV2},
 };
 use online_config::ConfigManager;
@@ -99,10 +99,181 @@ const LIGHT_TASK_THRESHOLD: Duration = Duration::from_millis(5);
 const ADDITIONAL_CPU_TOKEN_WARN_INTERVAL_SECS: u64 = 5;
 static LAST_ADDITIONAL_CPU_TOKEN_WARN_TIME_SECS: AtomicU64 = AtomicU64::new(0);
 
+#[derive(Clone)]
+pub struct CpuThrottleMetricsContext {
+    pub(crate) keyspace_id: u32,
+    pub(crate) region_id: u64,
+    pub(crate) peer: Option<metapb::Peer>,
+    pub(crate) request_type: RequestType,
+    pub(crate) is_remote: bool,
+    pub(crate) is_low_priority_dag: bool,
+    pub(crate) estimated_cpu_us: Option<u64>,
+    pub(crate) resource_publisher: Option<Arc<dyn ResourcePublisher>>,
+    pub(crate) resource_debug: bool,
+}
+
+pub(crate) async fn run_with_cpu_token_check<T, F>(
+    future: F,
+    semaphore: Option<&Semaphore>,
+    cpu_token_handle: Option<Arc<CpuTokenHandle>>,
+    resource_debug: bool,
+    keyspace_id: u32,
+    region_id: u64,
+) -> Result<(Duration, T)>
+where
+    F: Future<Output = T>,
+{
+    let runtime_token_config = cpu_token_handle
+        .as_ref()
+        .and_then(|h| h.get_runtime_config().map(|cfg| (h.clone(), cfg)));
+
+    let (cpu_time, result) = if let Some((handle, (check_interval, threshold, per_allocation_us))) =
+        runtime_token_config
+    {
+        if resource_debug {
+            info!(
+                "[CPU throttle] Token runtime management enabled for keyspace {}",
+                keyspace_id;
+                "check_interval_us" => check_interval.as_micros(),
+                "threshold" => threshold,
+                "per_allocation_us" => per_allocation_us,
+            );
+        }
+
+        let check_future = CpuTokenCheckFuture::new(
+            future,
+            handle.clone(),
+            check_interval,
+            threshold,
+            per_allocation_us,
+        );
+
+        let (cpu_time, check_result) = if let Some(semaphore) = &semaphore {
+            CpuObserveFuture::new(limit_concurrency(
+                check_future,
+                semaphore,
+                LIGHT_TASK_THRESHOLD,
+            ))
+            .await
+        } else {
+            CpuObserveFuture::new(check_future).await
+        };
+
+        match check_result {
+            Ok(inner_result) => (cpu_time, inner_result),
+            Err(CpuTokenError::Timeout) => {
+                tikv_util::warn!(
+                    "[CPU throttle] Request timeout waiting for CPU tokens";
+                    "keyspace_id" => keyspace_id,
+                    "region_id" => region_id,
+                    "allocated_us" => handle.allocated(),
+                );
+                return Err(Error::CpuThrottled(
+                    "[CPU throttle] Request timeout waiting for CPU tokens".to_string(),
+                ));
+            }
+        }
+    } else if let Some(semaphore) = &semaphore {
+        CpuObserveFuture::new(limit_concurrency(future, semaphore, LIGHT_TASK_THRESHOLD)).await
+    } else {
+        CpuObserveFuture::new(future).await
+    };
+
+    Ok((cpu_time, result))
+}
+
+pub(crate) fn finalize_cpu_throttle_metrics(
+    metrics: &CpuThrottleMetricsContext,
+    cpu_token_handle: &Arc<CpuTokenHandle>,
+    cpu_time: Duration,
+) {
+    let cpu_elapsed_us = cpu_time.as_micros() as u64;
+    cpu_token_handle.record_actual_usage(cpu_elapsed_us);
+    let keyspace_id_str = metrics.keyspace_id.to_string();
+    CPU_THROTTLE_REQUEST_CPU_TIME_HISTOGRAM
+        .with_label_values(&[&keyspace_id_str])
+        .observe(cpu_elapsed_us as f64 / 1_000_000.0);
+    if metrics.is_low_priority_dag {
+        CPU_THROTTLE_LOW_PRIORITY_DAG_REQUEST_CPU_TIME_HISTOGRAM
+            .observe(cpu_elapsed_us as f64 / 1_000_000.0);
+    }
+    if let Some(estimated_cpu_us) = metrics.estimated_cpu_us
+        && estimated_cpu_us > 0
+    {
+        let ratio = cpu_elapsed_us as f64 / estimated_cpu_us as f64;
+        CPU_THROTTLE_REQUEST_ACTUAL_TO_ESTIMATED_RATIO_HISTOGRAM
+            .with_label_values(&[&keyspace_id_str])
+            .observe(ratio);
+        if metrics.is_low_priority_dag {
+            CPU_THROTTLE_LOW_PRIORITY_DAG_REQUEST_ACTUAL_TO_ESTIMATED_RATIO_HISTOGRAM
+                .observe(ratio);
+        }
+    }
+
+    // Final check: allocate more if needed (non-blocking).
+    if cpu_elapsed_us > cpu_token_handle.allocated() {
+        let additional_us = cpu_elapsed_us - cpu_token_handle.allocated();
+        if !cpu_token_handle.allocate_more(additional_us) {
+            let now_secs = Instant::now_coarse().second().max(0) as u64;
+            if should_log_additional_cpu_token_warn(now_secs) {
+                tikv_util::warn!(
+                    "[CPU throttle] Failed to allocate additional CPU tokens after execution";
+                    "keyspace_id" => metrics.keyspace_id,
+                    "allocated_us" => cpu_token_handle.allocated(),
+                    "actual_us" => cpu_elapsed_us,
+                    "additional_needed_us" => additional_us,
+                );
+            }
+        }
+    }
+
+    // Publish keyspace CPU metric before dropping the handle.
+    let actual_cpu_us = cpu_token_handle.actual_used();
+    let cpu_time_secs = actual_cpu_us as f64 / 1_000_000.0;
+    if let Some(resource_publisher) = &metrics.resource_publisher
+        && !metrics.is_remote
+        && matches!(metrics.request_type, RequestType::CoprocessorDag)
+        && actual_cpu_us > 0
+    {
+        if metrics.resource_debug {
+            info!(
+                "[CPU throttle] Publishing keyspace CPU metric";
+                "keyspace_id" => metrics.keyspace_id,
+                "region_id" => metrics.region_id,
+                "peer" => ?metrics.peer,
+                "request_type" => ?metrics.request_type,
+                "is_remote" => metrics.is_remote,
+                "actual_cpu_us" => actual_cpu_us,
+                "cpu_time_secs" => cpu_time_secs,
+            );
+        }
+        resource_publisher.publish(ResourceEvent::CollectMetric(Metric {
+            resource: Resource::Cpu {
+                cpu_type: resource_control::CpuType::UnifiedReadPool,
+                cpu_time: cpu_time_secs,
+            },
+            scope: Scope::Keyspace {
+                keyspace_id: metrics.keyspace_id,
+            },
+            severity: Severity::Normal,
+        }));
+    }
+}
+
 /// Coprocessor runs on the cop-worker is much cheaper than on the tikv-server.
 /// Modify the size to reduce RU consumption.
 const SIZE_DISCOUNT_PERCENT: usize = 50;
 
+#[inline]
+fn is_low_priority_dag_request(
+    read_limiter: &ReadLimiter,
+    request_type: RequestType,
+    priority: kvrpcpb::CommandPri,
+) -> bool {
+    matches!(request_type, RequestType::CoprocessorDag)
+        && matches!(priority, kvrpcpb::CommandPri::Low)
+        && read_limiter.is_low_priority_dag_cpu_throttle_enabled()
+}
 #[inline]
 fn should_log_additional_cpu_token_warn(now_secs: u64) -> bool {
     let mut last = LAST_ADDITIONAL_CPU_TOKEN_WARN_TIME_SECS.load(Ordering::Relaxed);
@@ -179,6 +350,213 @@ type SharedOwnedAllocated = Arc<Mutex<OwnedAllocated>>;
 impl<E: Engine> tikv_util::AssertSend for Endpoint<E> {}
 
 impl<E: Engine> Endpoint<E> {
+    async fn allocate_dag_cpu_tokens(
+        req_ctx: &ReqContext,
+        read_limiter: &ReadLimiter,
+        keyspace_read_limiter: Option<&KeyspaceReadLimiter>,
+        resource_dry_run: bool,
+        resource_debug: bool,
+        priority: kvrpcpb::CommandPri,
+    ) -> Result<(Option<Arc<CpuTokenHandle>>, Option<u64>)> {
+        // This helper is for local DAG admission only. The call site is responsible
+        // for gating on `!is_remote` and `request_type == CoprocessorDag`.
+        let is_low_priority_dag =
+            is_low_priority_dag_request(read_limiter, RequestType::CoprocessorDag, priority);
+
+        let mut low_priority_keyspace_wait_duration = Duration::ZERO;
+        if let Some(keyspace_read_limiter) = keyspace_read_limiter {
+            let wait_time = if resource_dry_run {
+                keyspace_read_limiter.take_wait_time()
+            } else {
+                keyspace_read_limiter.wait().await
+            };
+            REQUEST_WAIT_HISTOGRAM_VEC
+                .with_label_values(&["read"])
+                .observe(wait_time.as_secs_f64());
+            if is_low_priority_dag {
+                low_priority_keyspace_wait_duration = wait_time;
+                CPU_THROTTLE_LOW_PRIORITY_DAG_KEYSPACE_WAIT_DURATION_HISTOGRAM
+                    .observe(wait_time.as_secs_f64());
+            }
+            if resource_debug && !wait_time.is_zero() {
+                let keyspace_id = req_ctx.context.keyspace_id;
+                let region_id = req_ctx.context.region_id;
+                let task_id = req_ctx.context.task_id;
+                info!(
+                    "resource control keyspace {}, region {}, task {}, mock {} sleep {:?} for DAG request",
+                    keyspace_id, region_id, task_id, resource_dry_run, wait_time
+                );
+            }
+        }
+
+        if !read_limiter.is_cpu_throttle_enabled() {
+            return Ok((None, None));
+        }
+
+        let keyspace_id = req_ctx.context.keyspace_id;
+        read_limiter.register_keyspace_for_service_limit(keyspace_id);
+        let estimated_cpu_us = read_limiter.get_estimated_cpu_per_request_us(keyspace_id);
+        let request_deadline = req_ctx.deadline.to_std_instant();
+        let keyspace_id_str = keyspace_id.to_string();
+
+        let allocation_start = std::time::Instant::now();
+        let mut retry_count = 0u64;
+
+        const CPU_TOKEN_RETRY_INTERVAL: Duration = Duration::from_millis(10);
+        const CPU_TOKEN_MAX_RETRY_INTERVAL: Duration = Duration::from_millis(100);
+        let max_retry_interval = read_limiter
+            .cpu_throttle_refill_interval()
+            .unwrap_or(CPU_TOKEN_MAX_RETRY_INTERVAL)
+            .min(CPU_TOKEN_MAX_RETRY_INTERVAL);
+        let mut retry_interval = CPU_TOKEN_RETRY_INTERVAL.min(max_retry_interval);
+
+        loop {
+            let allocation_result = if is_low_priority_dag {
+                read_limiter.try_allocate_low_priority_dag_cpu(
+                    keyspace_id,
+                    estimated_cpu_us,
+                    request_deadline,
+                )
+            } else {
+                read_limiter.try_allocate_cpu(keyspace_id, estimated_cpu_us, request_deadline)
+            };
+            match allocation_result {
+                Ok(handle) => {
+                    let handle = Arc::new(handle);
+
+                    let wait_duration = allocation_start.elapsed();
+                    CPU_TOKEN_WAIT_DURATION_HISTOGRAM
+                        .with_label_values(&[&keyspace_id_str, "success"])
+                        .observe(wait_duration.as_secs_f64());
+                    if is_low_priority_dag {
+                        let total_wait_duration =
+                            low_priority_keyspace_wait_duration + wait_duration;
+                        CPU_THROTTLE_LOW_PRIORITY_DAG_CPU_TOKEN_WAIT_DURATION_HISTOGRAM
+                            .with_label_values(&["success"])
+                            .observe(wait_duration.as_secs_f64());
+                        CPU_THROTTLE_LOW_PRIORITY_DAG_WAIT_DURATION_HISTOGRAM
+                            .with_label_values(&["success"])
+                            .observe(total_wait_duration.as_secs_f64());
+                    }
+
+                    if retry_count > 0 {
+                        CPU_TOKEN_RETRY_COUNT
+                            .with_label_values(&[&keyspace_id_str])
+                            .inc_by(retry_count);
+                    }
+
+                    if resource_debug {
+                        info!(
+                            "[CPU throttle] Token allocated for keyspace {}, estimated_cpu_us: {}, wait_duration: {:?}, retries: {}",
+                            keyspace_id, estimated_cpu_us, wait_duration, retry_count
+                        );
+                    }
+                    return Ok((Some(handle), Some(estimated_cpu_us)));
+                }
+                Err(err) => {
+                    if resource_dry_run {
+                        if resource_debug {
+                            info!(
+                                "[CPU throttle] (dry_run): {:?} for keyspace {}",
+                                err, keyspace_id
+                            );
+                        }
+                        // Match the old behavior: in dry-run mode we don't block, and we
+                        // don't treat the (expected) allocation failure as an admission event.
+                        return Ok((None, None));
+                    }
+
+                    let now = std::time::Instant::now();
+                    if now >= request_deadline {
+                        let wait_duration = allocation_start.elapsed();
+                        let timeout_duration =
+                            request_deadline.saturating_duration_since(allocation_start);
+                        CPU_TOKEN_WAIT_DURATION_HISTOGRAM
+                            .with_label_values(&[&keyspace_id_str, "timeout"])
+                            .observe(wait_duration.as_secs_f64());
+                        if is_low_priority_dag {
+                            let total_wait_duration =
+                                low_priority_keyspace_wait_duration + wait_duration;
+                            CPU_THROTTLE_LOW_PRIORITY_DAG_CPU_TOKEN_WAIT_DURATION_HISTOGRAM
+                                .with_label_values(&["timeout"])
+                                .observe(wait_duration.as_secs_f64());
+                            CPU_THROTTLE_LOW_PRIORITY_DAG_WAIT_DURATION_HISTOGRAM
+                                .with_label_values(&["timeout"])
+                                .observe(total_wait_duration.as_secs_f64());
+                        }
+
+                        if retry_count > 0 {
+                            CPU_TOKEN_RETRY_COUNT
+                                .with_label_values(&[&keyspace_id_str])
+                                .inc_by(retry_count);
+                        }
+
+                        if resource_debug {
+                            info!(
+                                "[CPU throttle] Request deadline exceeded";
+                                "keyspace_id" => keyspace_id,
+                                "region_id" => req_ctx.context.region_id,
+                                "timeout_duration" => ?timeout_duration,
+                                "wait_duration" => ?wait_duration,
+                                "retry_count" => retry_count,
+                                "estimated_cpu_us" => estimated_cpu_us,
+                                "error" => ?err,
+                            );
+                        }
+
+                        let err_msg = match err {
+                            ThrottleError::GlobalCpuExhausted => {
+                                "[CPU throttle] Global CPU quota exhausted (timeout waiting for tokens)".to_string()
+                            }
+                            ThrottleError::LowPriorityDagGlobalCpuExhausted => {
+                                "[CPU throttle] Low priority DAG global CPU quota exhausted (timeout waiting for tokens)".to_string()
+                            }
+                            ThrottleError::KeyspaceCpuExhausted => {
+                                format!(
+                                    "[CPU throttle] Keyspace {} CPU quota exhausted (timeout waiting for tokens)",
+                                    keyspace_id
+                                )
+                            }
+                            ThrottleError::KeyspaceFairShareExceeded => {
+                                format!(
+                                    "[CPU throttle] Keyspace {} exceeded fair share allocation (timeout waiting for tokens)",
+                                    keyspace_id
+                                )
+                            }
+                            ThrottleError::KeyspaceCpuExhaustedNoBurst => {
+                                format!(
+                                    "[CPU throttle] Keyspace {} CPU quota exhausted and burst not allowed (timeout waiting for tokens)",
+                                    keyspace_id
+                                )
+                            }
+                            ThrottleError::RequestTimeout => {
+                                format!(
+                                    "[CPU throttle] Keyspace {} request timeout during CPU token allocation",
+                                    keyspace_id
+                                )
+                            }
+                        };
+                        return Err(Error::CpuThrottled(err_msg));
+                    }
+
+                    let wait_duration =
+                        retry_interval.min(request_deadline.saturating_duration_since(now));
+                    if resource_debug {
+                        info!(
+                            "[CPU throttle] Token allocation failed for keyspace {}, waiting {:?} before retry: {:?}",
+                            keyspace_id, wait_duration, err
+                        );
+                    }
+                    retry_count += 1;
+                    tikv_util::retry::sleep_async(wait_duration).await;
+                    retry_interval = retry_interval
+                        .checked_mul(2)
+                        .unwrap_or(max_retry_interval)
+                        .min(max_retry_interval);
+                }
+            }
+        }
+    }
     pub fn new(
         cfg: &Config,
         read_pool: ReadPoolHandle,
@@ -698,16 +1076,11 @@ impl<E: Engine> Endpoint<E> {
             is_remote = tracker.req_info.is_remote;
         });
         let priority = tracker.req_ctx.context.get_priority();
-        let low_priority_dag_throttle_enabled = read_limiter
-            .as_ref()
-            .map(|limiter| limiter.is_low_priority_dag_cpu_throttle_enabled())
-            .unwrap_or(false);
         let is_low_priority_dag = !is_remote
-            && matches!(request_type, RequestType::CoprocessorDag)
-            && matches!(priority, kvrpcpb::CommandPri::Low)
-            && low_priority_dag_throttle_enabled;
+            && read_limiter.as_ref().is_some_and(|limiter| {
+                is_low_priority_dag_request(limiter, request_type, priority)
+            });
         let deadline_remaining = tracker.req_ctx.deadline.check().unwrap_or_default();
-        let mut low_priority_keyspace_wait_duration = Duration::ZERO;
         if resource_debug {
             info!(
                 "Handling unary cop request";
@@ -721,208 +1094,25 @@ impl<E: Engine> Endpoint<E> {
                 "deadline_remaining" => ?deadline_remaining,
             );
         }
-        if let Some(keyspace_read_limiter) = &keyspace_read_limiter
+        // Pre-admission: do the local DAG keyspace limiter wait and then allocate
+        // tokens with the same wait-retry logic as before the refactor.
+        let (cpu_token_handle, estimated_cpu_us_opt) = if let Some(read_limiter) =
+            read_limiter.as_ref()
             && !is_remote
             && matches!(request_type, RequestType::CoprocessorDag)
         {
-            let wait_time = if resource_dry_run {
-                keyspace_read_limiter.take_wait_time()
-            } else {
-                keyspace_read_limiter.wait().await
-            };
-            REQUEST_WAIT_HISTOGRAM_VEC
-                .with_label_values(&["read"])
-                .observe(wait_time.as_secs_f64());
-            if is_low_priority_dag {
-                low_priority_keyspace_wait_duration = wait_time;
-                CPU_THROTTLE_LOW_PRIORITY_DAG_KEYSPACE_WAIT_DURATION_HISTOGRAM
-                    .observe(wait_time.as_secs_f64());
-            }
-            if resource_debug && !wait_time.is_zero() {
-                let keyspace_id = tracker.req_ctx.context.keyspace_id;
-                let region_id = tracker.req_ctx.context.region_id;
-                let task_id = tracker.req_ctx.context.task_id;
-                info!(
-                    "resource control keyspace {}, region {}, task {}, mock {} sleep {:?} for DAG request",
-                    keyspace_id, region_id, task_id, resource_dry_run, wait_time
-                );
-            }
-        }
-
-        // Step 1: Try to allocate CPU tokens with wait-retry logic
-        let mut cpu_token_handle: Option<Arc<CpuTokenHandle>> = None;
-        let mut estimated_cpu_us_opt: Option<u64> = None;
-        const CPU_TOKEN_RETRY_INTERVAL: Duration = Duration::from_millis(10);
-        const CPU_TOKEN_MAX_RETRY_INTERVAL: Duration = Duration::from_millis(100);
-        if resource_debug {
-            info!(
-                "[CPU throttle] Token allocation check: read_limiter={}, is_remote={}, request_type={:?}",
-                read_limiter.is_some(),
-                is_remote,
-                request_type
-            );
-        }
-        if let Some(ref limiter) = read_limiter
-            && !is_remote
-            && matches!(request_type, RequestType::CoprocessorDag)
-            && limiter.is_cpu_throttle_enabled()
-        {
-            let keyspace_id = tracker.req_ctx.context.keyspace_id;
-            limiter.register_keyspace_for_service_limit(keyspace_id);
-            let estimated_cpu_us = limiter.get_estimated_cpu_per_request_us(keyspace_id);
-            let request_deadline = tracker.req_ctx.deadline.to_std_instant();
-            let keyspace_id_str = keyspace_id.to_string();
-
-            // Track wait time and retry count
-            let allocation_start = std::time::Instant::now();
-            let mut retry_count = 0u64;
-            // Back off retries, but never sleep longer than the manager's
-            // refill cadence or the request deadline.
-            let max_retry_interval = limiter
-                .cpu_throttle_refill_interval()
-                .unwrap_or(CPU_TOKEN_MAX_RETRY_INTERVAL)
-                .min(CPU_TOKEN_MAX_RETRY_INTERVAL);
-            let mut retry_interval = CPU_TOKEN_RETRY_INTERVAL.min(max_retry_interval);
-
-            loop {
-                let allocation_result = if is_low_priority_dag {
-                    limiter.try_allocate_low_priority_dag_cpu(
-                        keyspace_id,
-                        estimated_cpu_us,
-                        request_deadline,
-                    )
-                } else {
-                    limiter.try_allocate_cpu(keyspace_id, estimated_cpu_us, request_deadline)
-                };
-                match allocation_result {
-                    Ok(handle) => {
-                        cpu_token_handle = Some(Arc::new(handle));
-                        estimated_cpu_us_opt = Some(estimated_cpu_us);
-
-                        // Record successful allocation metrics
-                        let wait_duration = allocation_start.elapsed();
-                        CPU_TOKEN_WAIT_DURATION_HISTOGRAM
-                            .with_label_values(&[&keyspace_id_str, "success"])
-                            .observe(wait_duration.as_secs_f64());
-                        if is_low_priority_dag {
-                            let total_wait_duration =
-                                low_priority_keyspace_wait_duration + wait_duration;
-                            CPU_THROTTLE_LOW_PRIORITY_DAG_CPU_TOKEN_WAIT_DURATION_HISTOGRAM
-                                .with_label_values(&["success"])
-                                .observe(wait_duration.as_secs_f64());
-                            CPU_THROTTLE_LOW_PRIORITY_DAG_WAIT_DURATION_HISTOGRAM
-                                .with_label_values(&["success"])
-                                .observe(total_wait_duration.as_secs_f64());
-                        }
-
-                        if retry_count > 0 {
-                            CPU_TOKEN_RETRY_COUNT
-                                .with_label_values(&[&keyspace_id_str])
-                                .inc_by(retry_count);
-                        }
-
-                        if resource_debug {
-                            info!(
-                                "[CPU throttle] Token allocated for keyspace {}, estimated_cpu_us: {}, wait_duration: {:?}, retries: {}",
-                                keyspace_id, estimated_cpu_us, wait_duration, retry_count
-                            );
-                        }
-                        break;
-                    }
-                    Err(err) => {
-                        // In dry_run mode, just log and proceed without blocking
-                        if resource_dry_run {
-                            if resource_debug {
-                                info!(
-                                    "[CPU throttle] (dry_run): {:?} for keyspace {}",
-                                    err, keyspace_id
-                                );
-                            }
-                            break;
-                        }
-
-                        // Check if we have time to retry
-                        let now = std::time::Instant::now();
-                        if now >= request_deadline {
-                            // Deadline exceeded, record timeout metrics
-                            let wait_duration = allocation_start.elapsed();
-                            let timeout_duration =
-                                request_deadline.saturating_duration_since(allocation_start);
-                            CPU_TOKEN_WAIT_DURATION_HISTOGRAM
-                                .with_label_values(&[&keyspace_id_str, "timeout"])
-                                .observe(wait_duration.as_secs_f64());
-                            if is_low_priority_dag {
-                                let total_wait_duration =
-                                    low_priority_keyspace_wait_duration + wait_duration;
-                                CPU_THROTTLE_LOW_PRIORITY_DAG_CPU_TOKEN_WAIT_DURATION_HISTOGRAM
-                                    .with_label_values(&["timeout"])
-                                    .observe(wait_duration.as_secs_f64());
-                                CPU_THROTTLE_LOW_PRIORITY_DAG_WAIT_DURATION_HISTOGRAM
-                                    .with_label_values(&["timeout"])
-                                    .observe(total_wait_duration.as_secs_f64());
-                            }
-
-                            if retry_count > 0 {
-                                CPU_TOKEN_RETRY_COUNT
-                                    .with_label_values(&[&keyspace_id_str])
-                                    .inc_by(retry_count);
-                            }
-                            if resource_debug {
-                                info!(
-                                    "[CPU throttle] Request deadline exceeded";
-                                    "keyspace_id" => keyspace_id,
-                                    "region_id" => tracker.req_ctx.context.region_id,
-                                    "timeout_duration" => ?timeout_duration,
-                                    "wait_duration" => ?wait_duration,
-                                    "retry_count" => retry_count,
-                                    "estimated_cpu_us" => estimated_cpu_us,
-                                    "error" => ?err,
-                                );
-                            }
-
-                            // Return error
-                            let err_msg = match err {
-                                ThrottleError::GlobalCpuExhausted => {
-                                    "[CPU throttle] Global CPU quota exhausted (timeout waiting for tokens)".to_string()
-                                }
-                                ThrottleError::LowPriorityDagGlobalCpuExhausted => {
-                                    "[CPU throttle] Low priority DAG global CPU quota exhausted (timeout waiting for tokens)".to_string()
-                                }
-                                ThrottleError::KeyspaceCpuExhausted => {
-                                    format!("[CPU throttle] Keyspace {} CPU quota exhausted (timeout waiting for tokens)", keyspace_id)
-                                }
-                                ThrottleError::KeyspaceFairShareExceeded => {
-                                    format!("[CPU throttle] Keyspace {} exceeded fair share allocation (timeout waiting for tokens)", keyspace_id)
-                                }
-                                ThrottleError::KeyspaceCpuExhaustedNoBurst => {
-                                    format!("[CPU throttle] Keyspace {} CPU quota exhausted and burst not allowed (timeout waiting for tokens)", keyspace_id)
-                                }
-                                ThrottleError::RequestTimeout => {
-                                    format!("[CPU throttle] Keyspace {} request timeout during CPU token allocation", keyspace_id)
-                                }
-                            };
-                            return Err(Error::CpuThrottled(err_msg));
-                        }
-
-                        // Wait before retry, but don't exceed deadline
-                        let wait_duration =
-                            retry_interval.min(request_deadline.saturating_duration_since(now));
-                        if resource_debug {
-                            info!(
-                                "[CPU throttle] Token allocation failed for keyspace {}, waiting {:?} before retry: {:?}",
-                                keyspace_id, wait_duration, err
-                            );
-                        }
-                        retry_count += 1;
-                        tikv_util::retry::sleep_async(wait_duration).await;
-                        retry_interval = retry_interval
-                            .checked_mul(2)
-                            .unwrap_or(max_retry_interval)
-                            .min(max_retry_interval);
-                    }
-                }
-            }
-        }
+            Self::allocate_dag_cpu_tokens(
+                &tracker.req_ctx,
+                read_limiter,
+                keyspace_read_limiter.as_ref(),
+                resource_dry_run,
+                resource_debug,
+                priority,
+            )
+            .await?
+        } else {
+            (None, None)
+        };
 
         tracker.on_begin_all_items();
 
@@ -931,157 +1121,36 @@ impl<E: Engine> Endpoint<E> {
         let deadline = tracker.req_ctx.deadline;
         let keyspace_id = tracker.req_ctx.context.keyspace_id;
         let region_id = tracker.req_ctx.context.region_id;
+        let peer = tracker.req_ctx.context.peer.clone().into_option();
 
         let handle_request_future = check_deadline(handler.handle_request(), deadline);
         let handle_request_future = track(handle_request_future, &mut tracker);
         let handle_request_future = TrackedFuture::new(handle_request_future);
 
-        // Execute with periodic CPU token checking if enabled, otherwise use simple
-        // CpuObserveFuture Determine if runtime token management should be used
-        let runtime_token_config = cpu_token_handle
-            .as_ref()
-            .and_then(|h| h.get_runtime_config().map(|cfg| (h.clone(), cfg)));
+        let cpu_metrics_ctx = CpuThrottleMetricsContext {
+            keyspace_id,
+            region_id,
+            peer,
+            request_type,
+            is_remote,
+            is_low_priority_dag,
+            estimated_cpu_us: estimated_cpu_us_opt,
+            resource_publisher: resource_publisher.clone(),
+            resource_debug,
+        };
 
-        let (cpu_time, deadline_res) =
-            if let Some((handle, (check_interval, threshold, per_allocation_us))) =
-                runtime_token_config
-            {
-                // Runtime token checking ENABLED
-                if resource_debug {
-                    info!(
-                        "[CPU throttle] Token runtime management enabled for keyspace {}",
-                        keyspace_id;
-                        "check_interval_us" => check_interval.as_micros(),
-                        "threshold" => threshold,
-                        "per_allocation_us" => per_allocation_us,
-                    );
-                }
+        let (cpu_time, deadline_res) = run_with_cpu_token_check(
+            handle_request_future,
+            semaphore.as_deref(),
+            cpu_token_handle.as_ref().cloned(),
+            resource_debug,
+            keyspace_id,
+            region_id,
+        )
+        .await?;
 
-                let check_future = CpuTokenCheckFuture::new(
-                    handle_request_future,
-                    handle.clone(),
-                    check_interval,
-                    threshold,
-                    per_allocation_us,
-                );
-
-                // Execute with or without semaphore
-                let (cpu_time, check_result) = if let Some(semaphore) = &semaphore {
-                    CpuObserveFuture::new(limit_concurrency(
-                        check_future,
-                        semaphore,
-                        LIGHT_TASK_THRESHOLD,
-                    ))
-                    .await
-                } else {
-                    CpuObserveFuture::new(check_future).await
-                };
-
-                // Handle the result from CpuTokenCheckFuture
-                match check_result {
-                    Ok(inner_result) => (cpu_time, inner_result),
-                    Err(CpuTokenError::Timeout) => {
-                        tikv_util::warn!(
-                            "[CPU throttle] Request timeout waiting for CPU tokens";
-                            "keyspace_id" => keyspace_id,
-                            "region_id" => region_id,
-                            "allocated_us" => handle.allocated(),
-                        );
-                        return Err(Error::CpuThrottled(
-                            "[CPU throttle] Request timeout waiting for CPU tokens".to_string(),
-                        ));
-                    }
-                }
-            } else {
-                // No runtime token checking - use existing path
-                if let Some(semaphore) = &semaphore {
-                    CpuObserveFuture::new(limit_concurrency(
-                        handle_request_future,
-                        semaphore,
-                        LIGHT_TASK_THRESHOLD,
-                    ))
-                    .await
-                } else {
-                    CpuObserveFuture::new(handle_request_future).await
-                }
-            };
-
-        // Step 3: Record actual CPU usage using the accurate thread-level measurement
         if let Some(ref handle) = cpu_token_handle {
-            let cpu_elapsed_us = cpu_time.as_micros() as u64;
-            handle.record_actual_usage(cpu_elapsed_us);
-            let keyspace_id_str = keyspace_id.to_string();
-            CPU_THROTTLE_REQUEST_CPU_TIME_HISTOGRAM
-                .with_label_values(&[&keyspace_id_str])
-                .observe(cpu_elapsed_us as f64 / 1_000_000.0);
-            if is_low_priority_dag {
-                CPU_THROTTLE_LOW_PRIORITY_DAG_REQUEST_CPU_TIME_HISTOGRAM
-                    .observe(cpu_elapsed_us as f64 / 1_000_000.0);
-            }
-            if let Some(estimated_cpu_us) = estimated_cpu_us_opt {
-                if estimated_cpu_us > 0 {
-                    let ratio = cpu_elapsed_us as f64 / estimated_cpu_us as f64;
-                    CPU_THROTTLE_REQUEST_ACTUAL_TO_ESTIMATED_RATIO_HISTOGRAM
-                        .with_label_values(&[&keyspace_id_str])
-                        .observe(ratio);
-                    if is_low_priority_dag {
-                        CPU_THROTTLE_LOW_PRIORITY_DAG_REQUEST_ACTUAL_TO_ESTIMATED_RATIO_HISTOGRAM
-                            .observe(ratio);
-                    }
-                }
-            }
-
-            // Final check: allocate more if needed (non-blocking)
-            if cpu_elapsed_us > handle.allocated() {
-                let additional_us = cpu_elapsed_us - handle.allocated();
-                if !handle.allocate_more(additional_us) {
-                    let now_secs = Instant::now_coarse().second().max(0) as u64;
-                    if should_log_additional_cpu_token_warn(now_secs) {
-                        tikv_util::warn!(
-                            "[CPU throttle] Failed to allocate additional CPU tokens after execution";
-                            "keyspace_id" => tracker.req_ctx.context.keyspace_id,
-                            "allocated_us" => handle.allocated(),
-                            "actual_us" => cpu_elapsed_us,
-                            "additional_needed_us" => additional_us,
-                        );
-                    }
-                }
-            }
-        }
-
-        // Publish keyspace CPU metric before dropping the handle
-        if let Some(handle) = &cpu_token_handle {
-            let actual_cpu_us = handle.actual_used();
-            let cpu_time_secs = actual_cpu_us as f64 / 1_000_000.0;
-
-            if let Some(resource_publisher) = &resource_publisher
-                && !is_remote
-                && matches!(request_type, RequestType::CoprocessorDag)
-                && actual_cpu_us > 0
-            {
-                if resource_debug {
-                    info!(
-                        "[CPU throttle] Publishing keyspace CPU metric";
-                        "keyspace_id" => tracker.req_ctx.context.keyspace_id,
-                        "region_id" => tracker.req_ctx.context.region_id,
-                        "peer" => ?tracker.req_ctx.context.peer,
-                        "request_type" => ?request_type,
-                        "is_remote" => is_remote,
-                        "actual_cpu_us" => actual_cpu_us,
-                        "cpu_time_secs" => cpu_time_secs,
-                    );
-                }
-                resource_publisher.publish(ResourceEvent::CollectMetric(Metric {
-                    resource: Resource::Cpu {
-                        cpu_type: resource_control::CpuType::UnifiedReadPool,
-                        cpu_time: cpu_time_secs,
-                    },
-                    scope: Scope::Keyspace {
-                        keyspace_id: tracker.req_ctx.context.keyspace_id,
-                    },
-                    severity: Severity::Normal,
-                }));
-            }
+            finalize_cpu_throttle_metrics(&cpu_metrics_ctx, handle, cpu_time);
         }
 
         // Keep the handle alive so it gets dropped and tokens are returned
