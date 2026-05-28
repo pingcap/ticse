@@ -119,11 +119,7 @@ fn subscribe_until_initialized(
                 assert_eq!(e.get_type(), EventLogType::Initialized, "{:?}", es);
                 return;
             }
-            Event_oneof_event::Error(err)
-                if err.has_region_not_found()
-                    || err.has_not_leader()
-                    || err.get_message().contains("stale command") =>
-            {
+            Event_oneof_event::Error(err) if err.has_region_not_found() || err.has_not_leader() => {
                 assert!(
                     timer.elapsed() <= Duration::from_secs(5),
                     "timed out waiting for region {} to initialize, context = {}, last error = {:?}",
@@ -3144,9 +3140,7 @@ fn test_cdc_pessimistic_lock_unlock() {
         for event in cdc_event.get_events() {
             if let Some(Event_oneof_event::Error(err)) = event.event.as_ref() {
                 assert!(
-                    err.has_region_not_found()
-                        || err.has_not_leader()
-                        || err.get_message().contains("stale command"),
+                    err.has_region_not_found() || err.has_not_leader(),
                     "unexpected non-transient error: {:?}",
                     err
                 );
