@@ -100,8 +100,15 @@ fn test_prevote<T: Simulator>(
     };
 
     if let (Some(rx), Some((_, should_detect))) = (rx, detect_during_failure) {
-        // Once we see a response on the wire we know a prevote round is happening.
-        let received = rx.recv_timeout(Duration::from_secs(120));
+        // For positive cases we need a generous budget because rfstore election
+        // can take a long time on slow CI. For negative cases we only need
+        // long enough to be confident no message will arrive.
+        let timeout = if should_detect {
+            Duration::from_secs(120)
+        } else {
+            Duration::from_secs(5)
+        };
+        let received = rx.recv_timeout(timeout);
         debug!("Done with failure prevote notifier, got {:?}", received);
         assert_eq!(
             received.is_ok(),
@@ -138,7 +145,12 @@ fn test_prevote<T: Simulator>(
 
     // Once we see a response on the wire we know a prevote round is happening.
     if let (Some(rx), Some((_, should_detect))) = (rx, detect_during_failure) {
-        let received = rx.recv_timeout(Duration::from_secs(120));
+        let timeout = if should_detect {
+            Duration::from_secs(120)
+        } else {
+            Duration::from_secs(5)
+        };
+        let received = rx.recv_timeout(timeout);
         debug!("Done with recovery prevote notifier, got {:?}", received);
 
         assert_eq!(
