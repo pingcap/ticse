@@ -5535,6 +5535,40 @@ def KvEngine() -> RowPanel:
                 ],
             ),
             graph_panel(
+                title="SST Block Cache Access",
+                description="The access count of SST block cache grouped by caller and access result",
+                yaxes=yaxes(left_format=UNITS.COUNTS_PER_SEC),
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "kv_engine_sst_block_cache_access_total",
+                            by_labels=["caller", "result"],
+                        ),
+                        legend_format="{{caller}}-{{result}}",
+                        additional_groupby=True,
+                    ),
+                ],
+            ),
+        ]
+    )
+    layout.row(
+        [
+            graph_panel(
+                title="SST Block Cache Insert Bytes",
+                description="The bytes inserted into SST block cache grouped by caller",
+                yaxes=yaxes(left_format=UNITS.BYTES_SEC_IEC),
+                targets=[
+                    target(
+                        expr=expr_sum_rate(
+                            "kv_engine_sst_block_cache_insert_bytes_total",
+                            by_labels=["caller"],
+                        ),
+                        legend_format="{{caller}}",
+                        additional_groupby=True,
+                    ),
+                ],
+            ),
+            graph_panel(
                 title="Shards",
                 description="The number of shards in KV Engine",
                 yaxes=yaxes(left_format=UNITS.NONE_FORMAT),
