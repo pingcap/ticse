@@ -98,7 +98,8 @@ fn must_get_stable_transfer_leader_target(
 }
 
 /// Retries a CDC subscribe until the stream emits `Initialized`, tolerating
-/// transient `region_not_found` while the region becomes readable.
+/// transient `region_not_found`, `not_leader`, and `stale_command` errors
+/// while the region becomes readable.
 fn subscribe_until_initialized(
     req_tx: &mut ClientDuplexSender<ChangeDataRequest>,
     receive_event: &dyn Fn(bool) -> ChangeDataEvent,
@@ -118,7 +119,11 @@ fn subscribe_until_initialized(
                 assert_eq!(e.get_type(), EventLogType::Initialized, "{:?}", es);
                 return;
             }
-            Event_oneof_event::Error(err) if err.has_region_not_found() || err.has_not_leader() => {
+            Event_oneof_event::Error(err)
+                if err.has_region_not_found()
+                    || err.has_not_leader()
+                    || err.has_stale_command() =>
+            {
                 assert!(
                     timer.elapsed() <= Duration::from_secs(5),
                     "timed out waiting for region {} to initialize, context = {}, last error = {:?}",
@@ -844,20 +849,7 @@ fn test_cdc_tso_failure_impl<F: KvFormat>() {
     let req = suite.new_changedata_request(region_id);
     let (mut req_tx, event_feed_wrap, receive_event) =
         new_event_feed(suite.get_region_cdc_client(region_id));
-    block_on(req_tx.send((req, WriteFlags::default()))).unwrap();
-    // Make sure region is registered.
-    let mut events = receive_event(false).events.to_vec();
-    assert_eq!(events.len(), 1);
-    match events.pop().unwrap().event.unwrap() {
-        // Even if there is no write,
-        // it should always outputs an Initialized event.
-        Event_oneof_event::Entries(es) => {
-            assert!(es.entries.len() == 1, "{:?}", es);
-            let e = &es.entries[0];
-            assert_eq!(e.get_type(), EventLogType::Initialized, "{:?}", es);
-        }
-        other => panic!("unknown event {:?}", other),
-    }
+    subscribe_until_initialized(&mut req_tx, &receive_event, &req, "test_cdc_tso_failure");
 
     suite.cluster.pd_client().trigger_tso_failure();
 
@@ -893,24 +885,11 @@ fn test_region_split() {
         .cfg_fun(|_id, cfg| cfg.cdc.hibernate_regions_compatible = false)
         .build();
 
-    let region = suite.cluster.get_region(&[]);
+    let (region, _) = must_get_stable_region_and_leader(&mut suite, &[]);
     let mut req = suite.new_changedata_request(region.get_id());
     let (mut req_tx, event_feed_wrap, receive_event) =
         new_event_feed(suite.get_region_cdc_client(region.get_id()));
-    block_on(req_tx.send((req.clone(), WriteFlags::default()))).unwrap();
-    // Make sure region 1 is registered.
-    let mut events = receive_event(false).events.to_vec();
-    assert_eq!(events.len(), 1);
-    match events.pop().unwrap().event.unwrap() {
-        // Even if there is no write,
-        // it should always outputs an Initialized event.
-        Event_oneof_event::Entries(es) => {
-            assert!(es.entries.len() == 1, "{:?}", es);
-            let e = &es.entries[0];
-            assert_eq!(e.get_type(), EventLogType::Initialized, "{:?}", es);
-        }
-        other => panic!("unknown event {:?}", other),
-    }
+    subscribe_until_initialized(&mut req_tx, &receive_event, &req, "test_region_split");
     // Split region.
     suite.cluster.must_split(&region, b"k0");
     let mut events = receive_event(false).events.to_vec();
@@ -1834,15 +1813,12 @@ fn test_old_value_cache_hit_pessimistic_impl<F: KvFormat>() {
     req.set_extra_op(ExtraOp::ReadOldValue);
     let (mut req_tx, event_feed_wrap, receive_event) =
         new_event_feed(suite.get_region_cdc_client(region_id));
-    block_on(req_tx.send((req, WriteFlags::default()))).unwrap();
-    let mut events = receive_event(false).events.to_vec();
-    match events.remove(0).event.unwrap() {
-        Event_oneof_event::Entries(mut es) => {
-            let row = &es.take_entries().to_vec()[0];
-            assert_eq!(row.get_type(), EventLogType::Initialized);
-        }
-        other => panic!("unknown event {:?}", other),
-    }
+    subscribe_until_initialized(
+        &mut req_tx,
+        &receive_event,
+        &req,
+        "test_old_value_cache_hit_pessimistic",
+    );
     let (tx, rx) = mpsc::channel();
 
     // Insert a value in pessimistic txn.
@@ -3144,7 +3120,7 @@ fn test_cdc_pessimistic_lock_unlock() {
         })
         .after_cluster_bootstrapped(|c| c.cluster.get_pd_client().disable_default_operator())
         .build();
-    let region = suite.cluster.get_region(&[]);
+    let (region, _) = must_get_stable_region_and_leader(&mut suite, &[]);
     let rid = region.id;
     let cf_tso = block_on(suite.cluster.pd_client().get_tso()).unwrap();
 
@@ -3155,17 +3131,41 @@ fn test_cdc_pessimistic_lock_unlock() {
     req.filter_loop = true;
     req.set_start_key(Key::from_raw(b"xkeya").into_encoded());
     req.set_end_key(Key::from_raw(b"xkeyz").into_encoded());
-    block_on(req_tx.send((req, WriteFlags::default()))).unwrap();
 
-    let cdc_event = receive_event(false);
-    'WaitInit: for event in cdc_event.get_events() {
-        for entry in event.get_entries().get_entries() {
-            match entry.get_type() {
-                EventLogType::Prewrite => {}
-                EventLogType::Initialized => break 'WaitInit,
-                _ => unreachable!(),
+    // Retry subscribe on transient errors (region_not_found / not_leader /
+    // stale_command) that can appear before the region is ready to serve CDC.
+    // Unlike `subscribe_until_initialized`, this loop also tolerates `Prewrite`
+    // entries arriving before `Initialized` during incremental scan.
+    let timer = Instant::now();
+    'Subscribe: loop {
+        block_on(req_tx.send((req.clone(), WriteFlags::default()))).unwrap();
+        let cdc_event = receive_event(false);
+        let mut last_err = None;
+        for event in cdc_event.get_events() {
+            if let Some(Event_oneof_event::Error(err)) = event.event.as_ref() {
+                assert!(
+                    err.has_region_not_found() || err.has_not_leader() || err.has_stale_command(),
+                    "unexpected non-transient error: {:?}",
+                    err
+                );
+                last_err = Some(err.clone());
+                break;
+            }
+            for entry in event.get_entries().get_entries() {
+                match entry.get_type() {
+                    EventLogType::Prewrite => {}
+                    EventLogType::Initialized => break 'Subscribe,
+                    _ => unreachable!(),
+                }
             }
         }
+        assert!(
+            timer.elapsed() <= Duration::from_secs(5),
+            "timed out waiting for region {} to initialize, last error = {:?}",
+            rid,
+            last_err
+        );
+        sleep_ms(20);
     }
 
     let start_tso = cf_tso.next();

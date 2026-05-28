@@ -575,9 +575,26 @@ mod tests {
             .unwrap()
             .unwrap()
             .unwrap();
-        block_on_timeout(send(), Duration::from_millis(100))
-            .unwrap()
-            .unwrap();
+        // The client sends a WINDOW_UPDATE frame asynchronously after consuming
+        // a message, so the server side may need a few retries before its sink
+        // observes the freed window. Drain additional messages and retry to
+        // avoid a 100ms race on slow CI.
+        let timer = std::time::Instant::now();
+        loop {
+            match block_on_timeout(send(), Duration::from_millis(100)) {
+                Ok(Ok(())) => break,
+                _ => {
+                    assert!(
+                        timer.elapsed() < Duration::from_secs(5),
+                        "timed out waiting for gRPC window update after recv",
+                    );
+                    // Drain another message to free more window space; ignore
+                    // timeout because the WINDOW_UPDATE may already be in
+                    // flight.
+                    let _ = recv_timeout(&mut rx, Duration::from_millis(100));
+                }
+            }
+        }
         // gRPC client may update window size after receiving a message,
         // though server should not be able to send messages infinitely.
         let window_size = must_fill_window();
