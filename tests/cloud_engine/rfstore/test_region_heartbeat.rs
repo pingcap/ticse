@@ -23,6 +23,10 @@ fn test_down_peers<T: Simulator>(cluster: &mut Cluster<T>) {
     cluster.run();
     // avoid pd reducing to 3 peers.
     cluster.pd_client.disable_default_operator();
+    // Pin the leader on a peer that will not be killed below so the detection
+    // loop doesn't have to wait for a fresh election to start sending region
+    // heartbeats to PD on slow CI.
+    cluster.must_transfer_leader(1, new_peer(5, 5));
 
     // Kill 1, 2
     for len in 1..3 {
