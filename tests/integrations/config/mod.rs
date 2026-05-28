@@ -677,6 +677,7 @@ fn test_serde_custom_tikv_config() {
         reserve_space: ReadableSize::gb(10),
         reserve_raft_space: ReadableSize::gb(2),
         enable_async_apply_prewrite: true,
+        scheduler_async_resolve_lock_batch_interval: ReadableDuration::secs(1),
         max_txn_file_locks_per_region: 0,
         check_backup_ts: false,
         api_version: 1,

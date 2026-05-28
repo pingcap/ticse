@@ -278,6 +278,12 @@
 ## latency jittering when apply duration is not stable.
 # enable-async-apply-prewrite = false
 
+## Interval to batch async region-level resolve-lock requests.
+##
+## Set it to 0 to disable the async resolve-lock path. Requests marked with `is_async` will use the
+## ordinary region-level resolve path instead.
+# scheduler-async-resolve-lock-batch-interval = "500ms"
+
 ## Maximum number of live txn-file locks allowed in a region.
 ## New txn-file prewrites that would create a new region lock above this limit return `ServerIsBusy`.
 ## Set to 0 to reject all new txn-file prewrites while still allowing cleanup commands for

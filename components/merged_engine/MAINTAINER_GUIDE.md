@@ -2,7 +2,7 @@
 
 ## Scope and assumptions
 - This document explains the non-obvious design and invariants of merged_engine.
-- It assumes familiarity with TiKV Raft log structure and rfengine concepts.
+- It assumes familiarity with the storage-node Raft log structure and rfengine concepts.
 - It focuses on how we merge WAL from multiple stores into one synthetic store.
 - It avoids restating trivial config fields and struct definitions.
 
