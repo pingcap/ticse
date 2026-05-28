@@ -23,21 +23,35 @@ fn attach_prevote_notifiers<T: Simulator>(
 ) -> mpsc::Receiver<()> {
     // Setup a shared notifier across all candidate peers. Election initiation
     // is randomized — any peer in the affected partition may start the PreVote
-    // round — so we listen on every peer of interest.
+    // round — so we listen on every peer of interest. Attach as both send and
+    // recv filter: rfstore's PreVote send path is not always observable via
+    // the simulator's send filter, but the receiving peer always sees inbound
+    // PreVote/PreVoteResponse messages.
     let (tx, rx) = mpsc::channel();
     for &peer in peers {
-        let response_notifier = Box::new(MessageTypeNotifier::new(
-            MessageType::MsgRequestPreVoteResponse,
-            tx.clone(),
-            Arc::from(AtomicBool::new(true)),
-        ));
-        let request_notifier = Box::new(MessageTypeNotifier::new(
-            MessageType::MsgRequestPreVote,
-            tx.clone(),
-            Arc::from(AtomicBool::new(true)),
-        ));
-        cluster.sim.wl().add_send_filter(peer, response_notifier);
-        cluster.sim.wl().add_send_filter(peer, request_notifier);
+        let make_notifier = |msg_type| {
+            Box::new(MessageTypeNotifier::new(
+                msg_type,
+                tx.clone(),
+                Arc::from(AtomicBool::new(true)),
+            ))
+        };
+        cluster
+            .sim
+            .wl()
+            .add_send_filter(peer, make_notifier(MessageType::MsgRequestPreVote));
+        cluster
+            .sim
+            .wl()
+            .add_send_filter(peer, make_notifier(MessageType::MsgRequestPreVoteResponse));
+        cluster
+            .sim
+            .wl()
+            .add_recv_filter(peer, make_notifier(MessageType::MsgRequestPreVote));
+        cluster
+            .sim
+            .wl()
+            .add_recv_filter(peer, make_notifier(MessageType::MsgRequestPreVoteResponse));
     }
     rx
 }
