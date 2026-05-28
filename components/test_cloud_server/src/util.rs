@@ -200,13 +200,18 @@ pub fn scan_locks_from_storage(
     limit: usize,
 ) -> (Vec<(Key, Lock)>, bool) {
     let leader = cluster.leader_of_region(region.id).unwrap();
+    let fresh_epoch = cluster
+        .get_pd_client()
+        .get_region(&encode_bytes(&region.raw_start))
+        .unwrap()
+        .take_region_epoch();
     let mut raftkv = cluster
         .get_raft_kv(cluster.get_server_node_id(leader.store_id).unwrap())
         .unwrap();
     let snap_ctx = SnapContext {
         pb_ctx: &kvrpcpb::Context {
             region_id: region.id,
-            region_epoch: Some(region.epoch.clone()).into(),
+            region_epoch: Some(fresh_epoch).into(),
             peer: Some(leader.clone()).into(),
             ..Default::default()
         },
