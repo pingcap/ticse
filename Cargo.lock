@@ -5119,7 +5119,7 @@ dependencies = [
 [[package]]
 name = "kvproto"
 version = "0.0.2"
-source = "git+https://github.com/pingcap/kvproto.git#02dc8a9dc01827367f9d91ff2d88c447d3a838ab"
+source = "git+https://github.com/pingcap/kvproto.git#eea846d2ab9e9f9b0a3e00ef9bb1f7427134ce6d"
 dependencies = [
  "bytes",
  "futures 0.3.28",
@@ -10395,6 +10395,7 @@ dependencies = [
  "engine_rocks",
  "engine_traits",
  "error_code",
+ "etcd-client",
  "external_storage_export",
  "fail 0.5.0",
  "file_system",

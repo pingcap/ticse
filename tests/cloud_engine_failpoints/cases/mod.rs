@@ -86,6 +86,16 @@ impl FailpointGuard {
         self.names.push(name);
         self
     }
+
+    #[must_use]
+    fn cfg_callback<F>(mut self, name: &'static str, f: F) -> Self
+    where
+        F: Fn() + Send + Sync + 'static,
+    {
+        fail::cfg_callback(name, f).unwrap();
+        self.names.push(name);
+        self
+    }
 }
 
 impl Drop for FailpointGuard {
