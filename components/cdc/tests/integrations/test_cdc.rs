@@ -122,7 +122,7 @@ fn subscribe_until_initialized(
             Event_oneof_event::Error(err)
                 if err.has_region_not_found()
                     || err.has_not_leader()
-                    || err.has_stale_command() =>
+                    || err.get_message().contains("stale command") =>
             {
                 assert!(
                     timer.elapsed() <= Duration::from_secs(5),
@@ -3144,7 +3144,9 @@ fn test_cdc_pessimistic_lock_unlock() {
         for event in cdc_event.get_events() {
             if let Some(Event_oneof_event::Error(err)) = event.event.as_ref() {
                 assert!(
-                    err.has_region_not_found() || err.has_not_leader() || err.has_stale_command(),
+                    err.has_region_not_found()
+                        || err.has_not_leader()
+                        || err.get_message().contains("stale command"),
                     "unexpected non-transient error: {:?}",
                     err
                 );
