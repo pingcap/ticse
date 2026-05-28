@@ -167,7 +167,15 @@ fn test_merge_pessimistic_locks_repeated_merge() {
     ));
     cluster.merge_region(left.id, right.id, Callback::None);
     cluster.merge_region(left.id, right.id, Callback::None);
-    thread::sleep(Duration::from_millis(150));
+
+    // Wait for the pessimistic lock status to transition to MergingRegion.
+    // 150ms is not enough on slow CI runners.
+    for _ in 0..50 {
+        thread::sleep(Duration::from_millis(100));
+        if txn_ext.pessimistic_locks.read().status == LocksStatus::MergingRegion {
+            break;
+        }
+    }
 
     // After that, the pessimistic locks status should remain in Merging state.
     // Failing to propose the second merge region will not revert the state
