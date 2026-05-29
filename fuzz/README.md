@@ -1,6 +1,6 @@
 # Fuzz Testing
 
-This directory contains TiKV fuzz test cases as well as a custom CLI utility, `fuzz`,
+This directory contains Cloud Storage Engine fuzz test cases as well as a custom CLI utility, `fuzz`,
 that builds and runs those tests using one of multiple fuzzers.
 
 Supported fuzzers:
@@ -46,14 +46,14 @@ If no seed file provided for the given target, `fuzz/common/seeds/default/` will
 ### List Available Fuzz Targets
 
 ```bash
-# In TiKV directory
+# In repository root
 cargo run --package fuzz -- list-targets
 ```
 
 ### Fuzz Specific Target with a Fuzzer
 
 ```bash
-# In TiKV directory
+# In repository root
 cargo run --package fuzz -- run [FUZZER] [TARGET]
 ```
 

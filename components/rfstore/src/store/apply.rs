@@ -15,7 +15,7 @@ use std::{
 
 use api_version::{ApiV2, api_v2::is_whole_keyspace_range};
 use bytes::{Buf, Bytes};
-use cloud_encryption::EncryptionKey;
+use cloud_encryption::{EncryptionKey, current_data_key_from_encryption_meta_bytes};
 use engine_traits::{CF_LOCK, CF_WRITE};
 use fail::fail_point;
 use kvengine::{
@@ -211,6 +211,12 @@ pub enum ExecResult {
     },
     RestoreShard {
         cs: kvenginepb::ChangeSet,
+    },
+    TransferLeader {
+        term: u64,
+    },
+    SyncEncryptionMeta {
+        region_id: u64,
     },
 }
 
@@ -953,7 +959,7 @@ impl Applier {
             AdminCmdType::ChangePeer => self.exec_change_peer(ctx, request),
             AdminCmdType::ChangePeerV2 => self.exec_change_peer_v2(ctx, request),
             AdminCmdType::BatchSplit => self.exec_split(ctx, request),
-            AdminCmdType::TransferLeader => Err(box_err!("transfer leader won't exec")),
+            AdminCmdType::TransferLeader => self.exec_transfer_leader(request, ctx.exec_log_term),
             AdminCmdType::PrepareMerge => self.exec_prepare_merge(ctx),
             AdminCmdType::RollbackMerge => self.exec_rollback_merge(ctx, req.get_admin_request()),
             AdminCmdType::CommitMerge => self.exec_commit_merge(ctx, req.get_admin_request()),
@@ -1021,6 +1027,7 @@ impl Applier {
             "log" => format!("{}", cl)
         );
         let timer = Instant::now();
+        let mut sync_encryption_meta = false;
         match cl.get_type() {
             CustomRaftLogType::Prewrite => cl.iterate_lock(|k, v| {
                 wb.put(mvcc::LOCK_CF, k, v, 0, &[], 0);
@@ -1071,6 +1078,20 @@ impl Applier {
                     if cs.shard_ver == current_ver {
                         if is_property_change_set(&cs) {
                             wb.set_property(cs.get_property_key(), cs.get_property_value());
+                            if cs.get_property_key() == ENCRYPTION_META_KEY {
+                                self.encryption_key = current_data_key_from_encryption_meta_bytes(
+                                    ctx.engine.get_encryption_key_manager(),
+                                    cs.get_property_value(),
+                                    ApiV2::get_u32_keyspace_id_by_key(self.region.get_start_key()),
+                                )
+                                .ok();
+                                info!(
+                                    "{} exec custom log: encryption_key updated after sync",
+                                    self.tag();
+                                    "log_index" => log_index,
+                                );
+                                sync_encryption_meta = true;
+                            }
                         }
                     } else {
                         warn!("{} exec custom log: shard version not match", self.tag();
@@ -1145,7 +1166,14 @@ impl Applier {
         let mut resp = RaftCmdResponse::default();
         let header = RaftResponseHeader::default();
         resp.set_header(header);
-        Ok((resp, ApplyResult::None, kv_requests))
+        let apply_result = if sync_encryption_meta {
+            ApplyResult::Res(ExecResult::SyncEncryptionMeta {
+                region_id: self.region_id(),
+            })
+        } else {
+            ApplyResult::None
+        };
+        Ok((resp, apply_result, kv_requests))
     }
 
     /// Applies raft command.
@@ -1233,6 +1261,11 @@ impl Applier {
                     self.region = region.clone();
                 }
                 ExecResult::RestoreShard { .. } => unreachable!(),
+                ExecResult::TransferLeader { .. } => {
+                    // TransferLeader doesn't modify region state.
+                    // It's handled by store_fsm to send ack message.
+                }
+                ExecResult::SyncEncryptionMeta { .. } => {}
             }
         }
         // TODO: if we have exec_result, maybe we should return this callback too. Outer
@@ -1421,6 +1454,24 @@ impl Applier {
         ))
     }
 
+    fn exec_transfer_leader(
+        &self,
+        request: &AdminRequest,
+        term: u64,
+    ) -> Result<(AdminResponse, ApplyResult)> {
+        let resp = AdminResponse::default();
+        let peer = request.get_transfer_leader().get_peer();
+        // Only execute TransferLeader if the expected new leader is self.
+        // This produces ExecResult::TransferLeader which triggers
+        // ack_transfer_leader_msg on the follower that will become the new
+        // leader.
+        if peer.get_id() == self.id() {
+            Ok((resp, ApplyResult::Res(ExecResult::TransferLeader { term })))
+        } else {
+            Ok((resp, ApplyResult::None))
+        }
+    }
+
     fn handle_raft_entry_conf_change(
         &mut self,
         ctx: &mut ApplyContext,
@@ -1493,6 +1544,7 @@ impl Applier {
                 properties,
                 ctx.engine.get_encryption_key_manager(),
                 &ctx.engine.get_master_key(),
+                ApiV2::get_u32_keyspace_id_by_key(self.region.get_start_key()),
             )
         } else {
             None
@@ -1889,6 +1941,7 @@ impl Applier {
                 snap.get_properties(),
                 ctx.engine.get_encryption_key_manager(),
                 &ctx.engine.get_master_key(),
+                ApiV2::get_u32_keyspace_id_by_key(snap.get_outer_start()),
             );
             self.encryption_key = encryption_key;
             self.region.mut_region_epoch().set_version(cs.shard_ver + 1);
