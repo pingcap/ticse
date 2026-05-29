@@ -6,6 +6,7 @@ use std::{
     collections::BTreeMap,
     ops::Deref,
     sync::{Arc, Mutex, RwLock},
+    time::Duration,
 };
 
 use bytes::Buf;
@@ -23,6 +24,7 @@ use serde_derive::{Deserialize, Serialize};
 use strum::{Display, EnumString};
 use thiserror::Error;
 use tikv_util::{AsyncSafeRuntime, defer, time::Instant};
+use tokio::sync::watch;
 use zeroize::Zeroize;
 
 use crate::metrics::*;
@@ -45,6 +47,7 @@ pub const KEY_TYPE_AES_256_CTR: u8 = 2;
 const KEY_EXPORTED_SIZE: usize = 1 + 32;
 const ENCRYPTION_DATA_FORMAT: u8 = 1;
 const MAX_DATA_KEY_ID: u32 = 0x00FF_FFFF;
+const CMEK_HEALTH_CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
 
 // Next-gen key type that suggests no encryption is used.
 pub const KEY_TYPE_UNENCRYPTED: u8 = 3;
@@ -907,6 +910,9 @@ pub struct EncryptionKeyManager {
     // Tokio runtime for handling KMS operations (master key decryption).
     runtime: Arc<AsyncSafeRuntime>,
 
+    // Shutdown signal for the periodic CMEK health check task.
+    cmek_health_check_shutdown_tx: watch::Sender<bool>,
+
     // Best-effort process signal used only to gate enabling encryption for new
     // keyspaces. Its intent comes from loaded shard properties or, at startup,
     // from a real-vendor global master key. Existing shard reads still follow
@@ -917,10 +923,10 @@ pub struct EncryptionKeyManager {
     shard_to_current_key: DashMap<u64, EncryptionKeyRef>,
 
     // keyspace_id -> number of active shards on this store
-    keyspace_active_shard_counts: DashMap<u32, usize>,
+    keyspace_active_shard_counts: Arc<DashMap<u32, usize>>,
 
     // keyspace_id -> keyspace encryption entry
-    keyspace_to_encryption_entry: DashMap<u32, Arc<KeyspaceEncryptionEntry>>,
+    keyspace_to_encryption_entry: Arc<DashMap<u32, Arc<KeyspaceEncryptionEntry>>>,
 
     // Keyspaces that are known to have no encryption.
     unencrypted_keyspaces: DashSet<u32>,
@@ -934,6 +940,7 @@ impl Default for EncryptionKeyManager {
 
 impl Drop for EncryptionKeyManager {
     fn drop(&mut self) {
+        let _ = self.cmek_health_check_shutdown_tx.send(true);
         // Release cached keyspace entries before the owning runtime field is
         // dropped, so the runtime can usually become uniquely owned and enter
         // its shutdown path immediately when the manager is torn down.
@@ -945,6 +952,10 @@ impl Drop for EncryptionKeyManager {
 
 impl EncryptionKeyManager {
     pub fn new() -> Self {
+        Self::new_with_cmek_health_check(true)
+    }
+
+    fn new_with_cmek_health_check(enable_cmek_health_check: bool) -> Self {
         let runtime = Arc::new(AsyncSafeRuntime::new(
             tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(1)
@@ -953,15 +964,26 @@ impl EncryptionKeyManager {
                 .build()
                 .unwrap(),
         ));
+        let (cmek_health_check_shutdown_tx, cmek_health_check_shutdown_rx) = watch::channel(false);
 
-        Self {
+        let manager = Self {
             runtime,
+            cmek_health_check_shutdown_tx,
             mode: Mutex::new(None),
             shard_to_current_key: DashMap::new(),
-            keyspace_active_shard_counts: DashMap::new(),
-            keyspace_to_encryption_entry: DashMap::new(),
+            keyspace_active_shard_counts: Arc::new(DashMap::new()),
+            keyspace_to_encryption_entry: Arc::new(DashMap::new()),
             unencrypted_keyspaces: DashSet::new(),
+        };
+        if enable_cmek_health_check {
+            manager.start_cmek_health_check_task(cmek_health_check_shutdown_rx);
         }
+        manager
+    }
+
+    #[cfg(test)]
+    fn new_for_test() -> Self {
+        Self::new_with_cmek_health_check(false)
     }
 
     // Records the best-effort signal for future new-keyspace admission.
@@ -1151,6 +1173,8 @@ impl EncryptionKeyManager {
         ENCRYPTION_KEYSPACE_ACTIVE_COUNT_GAUGE.set(self.keyspace_active_shard_counts.len() as i64);
         ENCRYPTION_KEYSPACE_REGISTERED_COUNT_GAUGE
             .set(self.keyspace_to_encryption_entry.len() as i64);
+        ENCRYPTION_KEYSPACE_CMEK_HEALTH_CHECK_FAILURE_GAUGE
+            .set(self.count_cmek_health_check_failures() as i64);
     }
 
     /// Returns a reference to the internal runtime used for KMS operations.
@@ -1178,6 +1202,7 @@ impl EncryptionKeyManager {
     /// Marks a keyspace as unencrypted.
     pub fn mark_keyspace_as_unencrypted(&self, keyspace_id: u32) {
         self.unencrypted_keyspaces.insert(keyspace_id);
+        self.update_encryption_stats();
     }
 
     /// Returns the master key from the given `EncryptionMeta`.
@@ -1234,6 +1259,99 @@ impl EncryptionKeyManager {
             ))),
         }
     }
+
+    fn start_cmek_health_check_task(&self, mut shutdown_rx: watch::Receiver<bool>) {
+        let runtime = self.runtime.clone();
+        let active_keyspace_counts = self.keyspace_active_shard_counts.clone();
+        let keyspace_to_encryption_entry = self.keyspace_to_encryption_entry.clone();
+        runtime.spawn(async move {
+            let mut ticker = tokio::time::interval(CMEK_HEALTH_CHECK_INTERVAL);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+            loop {
+                tokio::select! {
+                    changed = shutdown_rx.changed() => {
+                        if changed.is_err() || *shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
+                    _ = ticker.tick() => {
+                        Self::run_cmek_health_check_once(
+                            active_keyspace_counts.as_ref(),
+                            keyspace_to_encryption_entry.as_ref(),
+                        )
+                        .await;
+                    }
+                }
+            }
+        });
+    }
+
+    fn count_cmek_health_check_failures(&self) -> usize {
+        self.keyspace_active_shard_counts
+            .iter()
+            .filter_map(|entry| self.keyspace_to_encryption_entry.get(entry.key()))
+            .filter(|entry| entry.health_check_status() == KeyspaceCmekHealthStatus::Failed)
+            .count()
+    }
+
+    async fn run_cmek_health_check_once(
+        active_keyspace_counts: &DashMap<u32, usize>,
+        keyspace_to_encryption_entry: &DashMap<u32, Arc<KeyspaceEncryptionEntry>>,
+    ) {
+        let active_keyspace_ids: Vec<u32> = active_keyspace_counts
+            .iter()
+            .map(|entry| *entry.key())
+            .collect();
+        let mut failed_keyspaces = 0;
+
+        for keyspace_id in active_keyspace_ids {
+            let Some(entry) = keyspace_to_encryption_entry
+                .get(&keyspace_id)
+                .map(|entry| entry.clone())
+            else {
+                continue;
+            };
+            match entry.check_cmek_health().await {
+                CheckCmekHealthResult::Healthy { recovered } => {
+                    if recovered {
+                        log::info!(
+                            "CMEK encryption metadata health check recovered for keyspace {}",
+                            keyspace_id
+                        );
+                    }
+                }
+                CheckCmekHealthResult::Failed { newly_failed, err } => {
+                    failed_keyspaces += 1;
+                    log::warn!(
+                        "CMEK encryption metadata health check failed for keyspace {}: {:?} (newly_failed={})",
+                        keyspace_id,
+                        err,
+                        newly_failed
+                    );
+                }
+            }
+        }
+
+        ENCRYPTION_KEYSPACE_CMEK_HEALTH_CHECK_FAILURE_GAUGE.set(failed_keyspaces as i64);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KeyspaceCmekHealthStatus {
+    Unknown,
+    Healthy,
+    Failed,
+}
+
+enum CheckCmekHealthResult {
+    Healthy {
+        recovered: bool,
+    },
+    Failed {
+        newly_failed: bool,
+        err: EncryptionKeyError,
+    },
 }
 
 fn validate_encryption_meta(meta: &EncryptionMeta) -> Result<()> {
@@ -1278,6 +1396,9 @@ struct KeyspaceEncryptionEntry {
 
     // ciphertext -> decrypted master key
     master_key_cache: DashMap<Vec<u8>, Arc<std::sync::Mutex<Option<Arc<MasterKey>>>>>,
+
+    // Tracks the last periodic health-check result for this keyspace.
+    health_check_status: Mutex<KeyspaceCmekHealthStatus>,
 }
 
 impl KeyspaceEncryptionEntry {
@@ -1292,6 +1413,7 @@ impl KeyspaceEncryptionEntry {
             data_key_cache: DashMap::new(),
             master_key_cache: DashMap::new(),
             runtime: rt,
+            health_check_status: Mutex::new(KeyspaceCmekHealthStatus::Unknown),
         }
     }
 
@@ -1331,6 +1453,7 @@ impl KeyspaceEncryptionEntry {
                 prefer_due_to_restore,
             );
             *g = Arc::new(incoming.clone());
+            *self.health_check_status.lock().unwrap() = KeyspaceCmekHealthStatus::Unknown;
         }
     }
 
@@ -1444,14 +1567,7 @@ impl KeyspaceEncryptionEntry {
             return Ok(master_key.clone());
         }
 
-        let master_key_config = MasterKeyConfig {
-            key_id: master_key.cmek_id.clone(),
-            vendor: master_key.vendor.clone(),
-            region: master_key.region.clone(),
-            endpoint: master_key.endpoint.clone(),
-            cipher_text: base64::encode(master_key.ciphertext.clone()),
-            encryption_context: master_key_encryption_context(&master_key),
-        };
+        let master_key_config = Self::build_master_key_config(m);
         let fut = master_key_config.decrypt();
         let master_key = if tokio::runtime::Handle::try_current().is_ok() {
             // Inside a Tokio runtime (e.g. in
@@ -1466,13 +1582,83 @@ impl KeyspaceEncryptionEntry {
         *guard = Some(arc_key.clone());
         Ok(arc_key)
     }
+
+    fn build_master_key_config(m: &EncryptionMeta) -> MasterKeyConfig {
+        let master_key = m.get_master_key();
+        MasterKeyConfig {
+            key_id: master_key.cmek_id.clone(),
+            vendor: master_key.vendor.clone(),
+            region: master_key.region.clone(),
+            endpoint: master_key.endpoint.clone(),
+            cipher_text: base64::encode(master_key.ciphertext.clone()),
+            encryption_context: master_key_encryption_context(master_key),
+        }
+    }
+
+    async fn check_cmek_health(&self) -> CheckCmekHealthResult {
+        let meta = self.encryption_meta();
+        let result = Self::build_master_key_config(&meta)
+            .decrypt()
+            .await
+            .and_then(|master_key| {
+                let data_key_id = meta.get_current().data_key_id;
+                let data_key = meta.data_keys.get(&data_key_id).ok_or_else(|| {
+                    EncryptionKeyError::DataKeyMissing(data_key_id, self.keyspace_id)
+                })?;
+                let key = master_key.decrypt_encryption_key(&data_key.ciphertext)?;
+                if key.get_type() != KEY_TYPE_AES_256_CTR {
+                    return Err(EncryptionKeyError::InvalidEncryptionMeta(format!(
+                        "unexpected data key type {} in keyspace {}",
+                        key.get_type(),
+                        self.keyspace_id
+                    )));
+                }
+                let _ = key
+                    .with_key_id(data_key_id)?
+                    .with_keyspace_id(self.keyspace_id);
+                Ok(())
+            });
+
+        let mut status = self.health_check_status.lock().unwrap();
+        let previous = *status;
+        match result {
+            Ok(()) => {
+                *status = KeyspaceCmekHealthStatus::Healthy;
+                CheckCmekHealthResult::Healthy {
+                    recovered: previous == KeyspaceCmekHealthStatus::Failed,
+                }
+            }
+            Err(err) => {
+                *status = KeyspaceCmekHealthStatus::Failed;
+                CheckCmekHealthResult::Failed {
+                    newly_failed: previous != KeyspaceCmekHealthStatus::Failed,
+                    err,
+                }
+            }
+        }
+    }
+
+    fn health_check_status(&self) -> KeyspaceCmekHealthStatus {
+        *self.health_check_status.lock().unwrap()
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex as StdMutex;
+
+    use lazy_static::lazy_static;
     use rand::Rng;
 
     use super::*;
+
+    lazy_static! {
+        static ref METRICS_TEST_LOCK: StdMutex<()> = StdMutex::new(());
+    }
+
+    fn reset_cmek_health_check_metric() {
+        ENCRYPTION_KEYSPACE_CMEK_HEALTH_CHECK_FAILURE_GAUGE.set(0);
+    }
 
     #[test]
     fn test_kms_vendor_parse() {
@@ -1736,7 +1922,7 @@ mod tests {
             m.mut_data_keys().insert(k.get_key_id().unwrap(), dk);
         }
 
-        let mgr = Arc::new(EncryptionKeyManager::new());
+        let mgr = Arc::new(EncryptionKeyManager::new_for_test());
         let k = current_data_key_from_encryption_meta_bytes(
             mgr.clone(),
             &m.write_to_bytes().unwrap(),
@@ -1825,7 +2011,7 @@ mod tests {
         };
         incoming_meta.mut_current().set_file_id(100);
 
-        let mgr = Arc::new(EncryptionKeyManager::new());
+        let mgr = Arc::new(EncryptionKeyManager::new_for_test());
         let cached_key = current_data_key_from_encryption_meta_bytes(
             mgr.clone(),
             &target_meta.write_to_bytes().unwrap(),
@@ -1883,7 +2069,7 @@ mod tests {
         rotated_meta.mut_current().set_file_id(200);
         add_test_data_key(&mut rotated_meta);
 
-        let mgr = Arc::new(EncryptionKeyManager::new());
+        let mgr = Arc::new(EncryptionKeyManager::new_for_test());
         current_data_key_from_encryption_meta_bytes(
             mgr.clone(),
             &initial_meta.write_to_bytes().unwrap(),
@@ -1918,8 +2104,157 @@ mod tests {
     }
 
     #[test]
+    fn test_cmek_health_check_detects_failed_master_key_decrypt() {
+        let _guard = METRICS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        reset_cmek_health_check_metric();
+
+        let keyspace_id = 321;
+        let source_keyspace_id = 654;
+        let shard_id = 11;
+        let mgr = Arc::new(EncryptionKeyManager::new_for_test());
+
+        let (mut healthy_meta, _healthy_key) = build_test_encryption_meta(keyspace_id);
+        healthy_meta.mut_current().set_file_id(100);
+        let current_key = current_data_key_from_encryption_meta_bytes(
+            mgr.clone(),
+            &healthy_meta.write_to_bytes().unwrap(),
+            None,
+        )
+        .expect("failed to register healthy meta");
+        mgr.register_current_key_for_shard(shard_id, current_key)
+            .expect("failed to register active shard");
+
+        new_test_runtime().block_on(EncryptionKeyManager::run_cmek_health_check_once(
+            mgr.keyspace_active_shard_counts.as_ref(),
+            mgr.keyspace_to_encryption_entry.as_ref(),
+        ));
+        assert_eq!(ENCRYPTION_KEYSPACE_CMEK_HEALTH_CHECK_FAILURE_GAUGE.get(), 0);
+
+        let mut broken_restore_meta = healthy_meta.clone();
+        broken_restore_meta.set_keyspace_id(source_keyspace_id);
+        broken_restore_meta.mut_current().set_file_id(200);
+        broken_restore_meta
+            .mut_master_key()
+            .set_vendor("aws".to_owned());
+        current_data_key_from_encryption_meta_bytes(
+            mgr.clone(),
+            &broken_restore_meta.write_to_bytes().unwrap(),
+            Some(keyspace_id),
+        )
+        .expect("cached foreground path should still succeed with cached keys");
+
+        new_test_runtime().block_on(EncryptionKeyManager::run_cmek_health_check_once(
+            mgr.keyspace_active_shard_counts.as_ref(),
+            mgr.keyspace_to_encryption_entry.as_ref(),
+        ));
+        assert_eq!(ENCRYPTION_KEYSPACE_CMEK_HEALTH_CHECK_FAILURE_GAUGE.get(), 1);
+    }
+
+    #[test]
+    fn test_cmek_health_check_recovers_after_metadata_fix() {
+        let _guard = METRICS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        reset_cmek_health_check_metric();
+
+        let keyspace_id = 322;
+        let source_keyspace_id = 655;
+        let shard_id = 12;
+        let mgr = Arc::new(EncryptionKeyManager::new_for_test());
+
+        let (mut healthy_meta, _healthy_key) = build_test_encryption_meta(keyspace_id);
+        healthy_meta.mut_current().set_file_id(100);
+        let current_key = current_data_key_from_encryption_meta_bytes(
+            mgr.clone(),
+            &healthy_meta.write_to_bytes().unwrap(),
+            None,
+        )
+        .expect("failed to register healthy meta");
+        mgr.register_current_key_for_shard(shard_id, current_key)
+            .expect("failed to register active shard");
+
+        let mut broken_restore_meta = healthy_meta.clone();
+        broken_restore_meta.set_keyspace_id(source_keyspace_id);
+        broken_restore_meta.mut_current().set_file_id(200);
+        broken_restore_meta
+            .mut_master_key()
+            .set_vendor("aws".to_owned());
+        current_data_key_from_encryption_meta_bytes(
+            mgr.clone(),
+            &broken_restore_meta.write_to_bytes().unwrap(),
+            Some(keyspace_id),
+        )
+        .expect("cached foreground path should still succeed with cached keys");
+
+        new_test_runtime().block_on(EncryptionKeyManager::run_cmek_health_check_once(
+            mgr.keyspace_active_shard_counts.as_ref(),
+            mgr.keyspace_to_encryption_entry.as_ref(),
+        ));
+        assert_eq!(ENCRYPTION_KEYSPACE_CMEK_HEALTH_CHECK_FAILURE_GAUGE.get(), 1);
+
+        let (mut fixed_meta, fixed_key) = build_test_encryption_meta(keyspace_id);
+        fixed_meta.mut_current().set_file_id(300);
+        add_test_data_key(&mut fixed_meta);
+        fixed_meta
+            .mut_current()
+            .set_data_key_id(fixed_key.get_key_id().unwrap());
+        mgr.keyspace_to_encryption_entry
+            .get(&keyspace_id)
+            .unwrap()
+            .update_cached_meta_if_preferred(&fixed_meta);
+
+        new_test_runtime().block_on(EncryptionKeyManager::run_cmek_health_check_once(
+            mgr.keyspace_active_shard_counts.as_ref(),
+            mgr.keyspace_to_encryption_entry.as_ref(),
+        ));
+        assert_eq!(ENCRYPTION_KEYSPACE_CMEK_HEALTH_CHECK_FAILURE_GAUGE.get(), 0);
+    }
+
+    #[test]
+    fn test_cmek_health_check_skips_inactive_registered_keyspace() {
+        let _guard = METRICS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        reset_cmek_health_check_metric();
+
+        let keyspace_id = 323;
+        let source_keyspace_id = 656;
+        let mgr = Arc::new(EncryptionKeyManager::new_for_test());
+
+        let (mut healthy_meta, _healthy_key) = build_test_encryption_meta(keyspace_id);
+        healthy_meta.mut_current().set_file_id(100);
+        current_data_key_from_encryption_meta_bytes(
+            mgr.clone(),
+            &healthy_meta.write_to_bytes().unwrap(),
+            None,
+        )
+        .expect("failed to register healthy meta");
+
+        let mut broken_restore_meta = healthy_meta.clone();
+        broken_restore_meta.set_keyspace_id(source_keyspace_id);
+        broken_restore_meta.mut_current().set_file_id(200);
+        broken_restore_meta
+            .mut_master_key()
+            .set_vendor("aws".to_owned());
+        current_data_key_from_encryption_meta_bytes(
+            mgr.clone(),
+            &broken_restore_meta.write_to_bytes().unwrap(),
+            Some(keyspace_id),
+        )
+        .expect("cached foreground path should still succeed with cached keys");
+
+        new_test_runtime().block_on(EncryptionKeyManager::run_cmek_health_check_once(
+            mgr.keyspace_active_shard_counts.as_ref(),
+            mgr.keyspace_to_encryption_entry.as_ref(),
+        ));
+        assert_eq!(ENCRYPTION_KEYSPACE_CMEK_HEALTH_CHECK_FAILURE_GAUGE.get(), 0);
+    }
+
+    #[test]
     fn test_invalid_encryption_meta_bytes_return_error() {
-        let mgr = Arc::new(EncryptionKeyManager::new());
+        let mgr = Arc::new(EncryptionKeyManager::new_for_test());
         let err = current_data_key_from_encryption_meta_bytes(mgr, b"not-a-valid-meta", None)
             .expect_err("invalid bytes should return error");
         assert!(matches!(err, EncryptionKeyError::InvalidEncryptionMeta(_)));
@@ -1954,7 +2289,7 @@ mod tests {
     fn test_drop_unused_encryption_key_manager_in_async_context() {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         runtime.block_on(async {
-            let mgr = EncryptionKeyManager::new();
+            let mgr = EncryptionKeyManager::new_for_test();
             drop(mgr);
         });
     }
@@ -1987,7 +2322,7 @@ mod tests {
         let meta_bytes = meta.write_to_bytes().unwrap();
         let runtime = tokio::runtime::Runtime::new().unwrap();
         runtime.block_on(async {
-            let mgr = Arc::new(EncryptionKeyManager::new());
+            let mgr = Arc::new(EncryptionKeyManager::new_for_test());
             let key = current_data_key_from_encryption_meta_bytes(mgr.clone(), &meta_bytes, None)
                 .expect("should register encryption meta");
             drop(key);
@@ -1997,7 +2332,7 @@ mod tests {
 
     #[test]
     fn test_encryption_key_manager_rejects_missing_master_key() {
-        let mgr = Arc::new(EncryptionKeyManager::new());
+        let mgr = Arc::new(EncryptionKeyManager::new_for_test());
         let mut meta = kvenginepb::EncryptionMeta::default();
         meta.set_keyspace_id(42);
         meta.mut_current().data_key_id = 1;
@@ -2060,7 +2395,7 @@ mod tests {
         dk.set_ciphertext(rewrapped_data_key.export());
         meta.mut_data_keys().insert(stable_data_key_id, dk);
 
-        let mgr = Arc::new(EncryptionKeyManager::new());
+        let mgr = Arc::new(EncryptionKeyManager::new_for_test());
         let key =
             current_data_key_from_encryption_meta_bytes(mgr, &meta.write_to_bytes().unwrap(), None)
                 .expect("metadata data_key_id should be the source of truth");
@@ -2092,7 +2427,7 @@ mod tests {
         let master_key_plain_text = rand::thread_rng().gen::<[u8; 32]>().to_vec();
         let master_key = MasterKey::new(&master_key_plain_text);
         let encryption_key = master_key.generate_encryption_key_v2();
-        let mgr = EncryptionKeyManager::new();
+        let mgr = EncryptionKeyManager::new_for_test();
 
         let err = mgr
             .register_current_key_for_shard(9, encryption_key)
@@ -2102,12 +2437,12 @@ mod tests {
 
     #[test]
     fn test_encryption_key_manager_prefers_metadata_mode() {
-        let mgr = EncryptionKeyManager::new();
+        let mgr = EncryptionKeyManager::new_for_test();
         mgr.set_mode_if_unset(EncryptionMethod::Legacy);
         mgr.set_mode_if_unset(EncryptionMethod::Metadata);
         assert_eq!(mgr.current_mode(), Some(EncryptionMethod::Metadata));
 
-        let mgr = EncryptionKeyManager::new();
+        let mgr = EncryptionKeyManager::new_for_test();
         mgr.set_mode_if_unset(EncryptionMethod::Metadata);
         mgr.set_mode_if_unset(EncryptionMethod::Legacy);
         assert_eq!(mgr.current_mode(), Some(EncryptionMethod::Metadata));
@@ -2168,17 +2503,17 @@ mod tests {
 
     #[test]
     fn test_encryption_key_manager_try_set_legacy_mode_from_global_master_key() {
-        let mgr = EncryptionKeyManager::new();
+        let mgr = EncryptionKeyManager::new_for_test();
         let aws_master_key = MasterKey::new_with_kms_vendor(&[1; 32], KmsVendor::Aws);
         mgr.try_set_legacy_mode_from_global_master_key(&aws_master_key);
         assert_eq!(mgr.current_mode(), Some(EncryptionMethod::Legacy));
 
-        let mgr = EncryptionKeyManager::new();
+        let mgr = EncryptionKeyManager::new_for_test();
         let test_master_key = MasterKey::new_with_kms_vendor(&[2; 32], KmsVendor::Test);
         mgr.try_set_legacy_mode_from_global_master_key(&test_master_key);
         assert_eq!(mgr.current_mode(), None);
 
-        let mgr = EncryptionKeyManager::new();
+        let mgr = EncryptionKeyManager::new_for_test();
         mgr.set_mode_if_unset(EncryptionMethod::Metadata);
         mgr.try_set_legacy_mode_from_global_master_key(&aws_master_key);
         assert_eq!(mgr.current_mode(), Some(EncryptionMethod::Metadata));
@@ -2225,7 +2560,7 @@ mod tests {
         m.mut_data_keys().insert(data_key_id, dk);
 
         // Test: get_or_decrypt_master_key should return the correct master key
-        let mgr = Arc::new(EncryptionKeyManager::new());
+        let mgr = Arc::new(EncryptionKeyManager::new_for_test());
         let decrypted_master_key = mgr.get_or_decrypt_master_key(&m).unwrap();
 
         // Verify: the decrypted master key should be able to generate valid data keys
@@ -2324,7 +2659,7 @@ mod tests {
         assert_eq!(loaded_meta.data_keys.len(), original_meta.data_keys.len());
 
         // Verify data keys can be decrypted correctly after roundtrip
-        let mgr = Arc::new(EncryptionKeyManager::new());
+        let mgr = Arc::new(EncryptionKeyManager::new_for_test());
         let decrypted_master_key = mgr.get_or_decrypt_master_key(&loaded_meta).unwrap();
 
         for (key_id, dk) in loaded_meta.get_data_keys() {
