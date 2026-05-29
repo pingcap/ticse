@@ -29,7 +29,7 @@ use futures::{
 use futures_util::future::try_join_all;
 use kvengine::{
     context::{IaCtx, SnapCtx},
-    SnapAccess,
+    KvEngineConfig, SnapAccess,
 };
 use kvproto::{
     coprocessor as coppb, errorpb, kvrpcpb,
@@ -58,6 +58,7 @@ use tikv_alloc::trace::MemoryTraceGuard;
 use tikv_kv::SnapshotExt;
 use tikv_util::{
     codec::bytes::encode_bytes,
+    config::VersionTrack,
     deadline::set_deadline_exceeded_busy_error,
     memory::{MemoryQuota, OwnedAllocated},
     quota_limiter::{CpuObserveFuture, QuotaLimiter},
@@ -600,19 +601,7 @@ impl<E: Engine> Endpoint<E> {
         ))
     }
 
-    pub fn set_remote_url(
-        &mut self,
-        remote_worker_url: String,
-        remote_cop_url: String,
-        remote_cop_min_blocks_size: usize,
-        remote_cop_num_ranges: usize,
-        cop_min_process_duration: Duration,
-        remote_cop_load_aware: bool,
-        remote_cop_load_aware_idle_threshold: f64,
-        remote_cop_load_aware_busy_threshold: f64,
-        remote_cop_load_aware_force_blocks_size: usize,
-        remote_cop_load_aware_force_num_ranges: usize,
-    ) {
+    pub fn set_remote_url(&mut self, kvengine_config: Arc<VersionTrack<KvEngineConfig>>) {
         let pool = Arc::new(
             tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
@@ -621,24 +610,15 @@ impl<E: Engine> Endpoint<E> {
                 .build()
                 .unwrap(),
         );
-        self.remote_ctx = RemoteContext::new(
-            remote_worker_url,
-            remote_cop_url,
-            remote_cop_min_blocks_size,
-            remote_cop_num_ranges,
-            cop_min_process_duration,
-            remote_cop_load_aware,
-            remote_cop_load_aware_idle_threshold,
-            remote_cop_load_aware_busy_threshold,
-            remote_cop_load_aware_force_blocks_size,
-            remote_cop_load_aware_force_num_ranges,
+        self.remote_ctx = Some(RemoteContext::new(
+            kvengine_config,
             self.security_mgr.clone(),
             pool.handle().clone(),
             self.resource_controller
                 .as_ref()
                 .map(|controller| controller.total_cpu_monitor()),
             self.status_addr.clone(),
-        );
+        ));
         self.remote_pool = Some(pool);
     }
 
@@ -722,7 +702,11 @@ impl<E: Engine> Endpoint<E> {
         fail_point!("coprocessor_parse_request", |_| Err(box_err!(
             "unsupported tp (failpoint)"
         )));
-        let cop_req = if self.remote_ctx.is_some()
+        let cop_req = if self
+            .remote_ctx
+            .as_ref()
+            .and_then(RemoteContext::active_worker_addr)
+            .is_some()
             && (req.get_tp() == REQ_TYPE_ANALYZE || req.get_tp() == REQ_TYPE_CHECKSUM)
         {
             req.write_to_bytes().unwrap()
@@ -773,6 +757,11 @@ impl<E: Engine> Endpoint<E> {
                 let lazy_remote_pattern = self
                     .remote_ctx
                     .as_ref()
+                    .filter(|ctx| {
+                        ctx.cop_worker_provider
+                            .get(context.keyspace_id, 0)
+                            .is_some()
+                    })
                     .and_then(|ctx| ctx.extract(context.keyspace_id, &ranges, &dag));
                 req_ctx = ReqContext::new(
                     tag,
