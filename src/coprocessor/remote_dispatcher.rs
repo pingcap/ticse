@@ -678,6 +678,15 @@ pub(crate) fn estimate_remote_dag_dispatch_extra_bytes(
     let Some(remote_ctx) = remote_ctx else {
         return 0;
     };
+    // Mirror the dispatch gate: an empty remote cop URL (operator's local
+    // fallback signal) means the request runs local, so precharge nothing.
+    if remote_ctx
+        .cop_worker_provider
+        .get(req_ctx.context.keyspace_id, 0)
+        .is_none()
+    {
+        return 0;
+    }
     if evaluate_remote_dag_static_candidate(dag, req_ctx, remote_ctx, paging_size).is_none() {
         return 0;
     }
@@ -689,9 +698,18 @@ pub(crate) fn estimate_remote_db9_dispatch_extra_bytes(
     req_ctx: &ReqContext,
     remote_ctx: Option<&RemoteContext>,
 ) -> usize {
-    let Some(_) = remote_ctx else {
+    let Some(remote_ctx) = remote_ctx else {
         return 0;
     };
+    // Mirror the dispatch gate: an empty remote cop URL (operator's local
+    // fallback signal) means the request runs local, so precharge nothing.
+    if remote_ctx
+        .cop_worker_provider
+        .get(req_ctx.context.keyspace_id, 0)
+        .is_none()
+    {
+        return 0;
+    }
     if !is_remote_db9_static_candidate(db9) {
         return 0;
     }
@@ -1618,6 +1636,41 @@ mod tests {
         db9.mut_scan().set_kind(Db9ScanKind::Db9ScanKindIndex);
         assert_eq!(
             estimate_remote_db9_dispatch_extra_bytes(&db9, &req_ctx, Some(&remote_ctx)),
+            0
+        );
+
+        // Empty remote cop URL means the request runs local, so a non-limit
+        // DAG and a non-index db9 candidate must precharge nothing.
+        let local_ctx = RemoteContext::new(
+            test_kvengine_cfg(
+                "a",
+                "",
+                100,
+                2,
+                Duration::from_millis(10),
+                true,
+                0.3,
+                0.5,
+                400,
+                4,
+            ),
+            Arc::new(security::SecurityManager::default()),
+            runtime.handle().clone(),
+            None,
+            String::new(),
+        );
+        let mut select_dag = DagRequest::default();
+        select_dag
+            .mut_executors()
+            .push(new_table_scan_executor(1, vec![1, 2, 3]));
+        assert_eq!(
+            estimate_remote_dag_dispatch_extra_bytes(&select_dag, &req_ctx, Some(&local_ctx), None),
+            0
+        );
+        let mut full_scan_db9 = Db9DagRequest::default();
+        full_scan_db9.set_codec_version(1);
+        assert_eq!(
+            estimate_remote_db9_dispatch_extra_bytes(&full_scan_db9, &req_ctx, Some(&local_ctx)),
             0
         );
     }
