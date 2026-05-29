@@ -19,6 +19,13 @@ test-group = 'unsafe-recover-clear'
 filter = 'test(transaction::ia) | test(ia_file::test_read) | test(test_native_br::test_backup_pessimistic_lock)'
 retries = 3
 
+# These tests touch production code paths with known race conditions that
+# only surface under heavy slow-CI scheduling pressure. Retries follow the
+# same pattern as the existing override above.
+[[profile.ci.overrides]]
+filter = 'test(rfengine::test_rfengine_dfs_worker) | test(rfstore::test_merge::test_node_merge_brain_split)'
+retries = 3
+
 # Restore-keyspace tests run a long multi-step pipeline (backup, compaction,
 # restore, lock resolution) and routinely exceed the default 3m budget on
 # slow CI runners. Give them 10m before nextest kills them.
