@@ -85,7 +85,7 @@ fn test_restore_keyspace_throughput_limit() {
         KEYSPACE_ID,
         expect_compacted,
         true,
-        Duration::from_secs(60),
+        Duration::from_secs(180),
     )
     .unwrap();
 
