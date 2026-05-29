@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use online_config::{ConfigChange, ConfigManager, ConfigValue, OnlineConfig, Result as CfgResult};
 use slog_global::warn;
-use tikv_util::config::{ReadableDuration, ReadableSize, VersionTrack};
+use tikv_util::config::{ReadableSize, VersionTrack};
 
 use crate::{config::Config as KvEngineConfig, context::IaCtx};
 
@@ -38,19 +38,6 @@ impl ConfigManager for KvEngineConfigManager {
             let local_write_max_throughput = ia_change
                 .remove("local_write_max_throughput")
                 .map(ReadableSize::from);
-            let io_rate_limiter_refill_period = ia_change
-                .remove("io_rate_limiter_refill_period")
-                .map(ReadableDuration::from);
-            if io_rate_limiter_refill_period
-                .as_ref()
-                .is_some_and(|period| period.0.is_zero())
-            {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "IA IO rate limiter refill period must be positive",
-                )
-                .into());
-            }
             // Reject non-online ia fields like mem_cap, disk_cap, etc.
             if !ia_change.is_empty() {
                 return Err(std::io::Error::new(
@@ -59,23 +46,14 @@ impl ConfigManager for KvEngineConfigManager {
                 )
                 .into());
             }
-            Some((
-                remote_read_max_throughput,
-                local_write_max_throughput,
-                io_rate_limiter_refill_period,
-            ))
+            Some((remote_read_max_throughput, local_write_max_throughput))
         } else {
             None
         };
 
         self.config.update(|c| c.update(change))?;
 
-        if let Some((
-            remote_read_max_throughput,
-            local_write_max_throughput,
-            io_rate_limiter_refill_period,
-        )) = ia_side_effects
-        {
+        if let Some((remote_read_max_throughput, local_write_max_throughput)) = ia_side_effects {
             match &self.ia_ctx {
                 IaCtx::Enabled(ia_mgr, _) => {
                     if let Some(max_throughput) = remote_read_max_throughput {
@@ -84,14 +62,9 @@ impl ConfigManager for KvEngineConfigManager {
                     if let Some(max_throughput) = local_write_max_throughput {
                         ia_mgr.update_local_write_rate_limit(max_throughput);
                     }
-                    if let Some(refill_period) = io_rate_limiter_refill_period {
-                        ia_mgr.update_io_rate_limiter_refill_period(refill_period.0);
-                    }
                 }
                 IaCtx::Disabled => {
-                    if remote_read_max_throughput.is_some()
-                        || local_write_max_throughput.is_some()
-                        || io_rate_limiter_refill_period.is_some()
+                    if remote_read_max_throughput.is_some() || local_write_max_throughput.is_some()
                     {
                         warn!("skip updating IA IO rate limiter because IA is disabled");
                     }

@@ -843,10 +843,6 @@ impl IaManagerCore {
             .update_local_write(local_write_max_throughput);
     }
 
-    pub fn update_io_rate_limiter_refill_period(&self, refill_period: Duration) {
-        self.io_limiter.update_refill_period(refill_period);
-    }
-
     #[inline]
     fn manifest_persist_interval() -> Duration {
         if cfg!(debug_assertion) {

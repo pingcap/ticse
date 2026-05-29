@@ -2,11 +2,7 @@
 
 use std::{sync::Arc, time::Duration};
 
-use parking_lot::Mutex;
-use tikv_util::{
-    config::{ReadableDuration, ReadableSize},
-    time::Limiter,
-};
+use tikv_util::{config::ReadableSize, time::Limiter};
 
 use crate::metrics::{
     ENGINE_IA_IO_THROTTLE_DURATION, ENGINE_IA_IO_THROUGHPUT_BYTES, ENGINE_IA_IO_THROUGHPUT_CAP,
@@ -57,88 +53,8 @@ impl Drop for IaIoCharge {
 
 #[derive(Clone)]
 pub(crate) struct IaIoRateLimiter {
-    remote_read: SharedIaIoLimiter,
-    local_write: SharedIaIoLimiter,
-}
-
-#[derive(Clone)]
-struct SharedIaIoLimiter {
-    state: Arc<Mutex<IaIoLimiterState>>,
-}
-
-struct IaIoLimiterState {
-    limiter: Arc<Limiter>,
-    max_throughput: ReadableSize,
-    refill_period: Duration,
-}
-
-impl SharedIaIoLimiter {
-    fn new(max_throughput: ReadableSize, refill_period: Duration) -> Self {
-        Self {
-            state: Arc::new(Mutex::new(IaIoLimiterState {
-                limiter: IaIoRateLimiter::new_limiter(max_throughput, refill_period),
-                max_throughput,
-                refill_period,
-            })),
-        }
-    }
-
-    fn limiter(&self) -> Arc<Limiter> {
-        self.state.lock().limiter.clone()
-    }
-
-    fn update_max_throughput(&self, name: &str, max_throughput: ReadableSize) {
-        let mut state = self.state.lock();
-        let speed_limit = IaIoRateLimiter::speed_limit(max_throughput);
-        let old_speed_limit = state.limiter.speed_limit();
-        state.max_throughput = max_throughput;
-        if speed_limit != old_speed_limit {
-            info!(
-                "update IA IO rate limiter";
-                "name" => name,
-                "old_speed_limit" => old_speed_limit,
-                "speed_limit" => speed_limit,
-                "refill_period" => ?ReadableDuration(state.refill_period),
-            );
-            state.limiter.set_speed_limit(speed_limit);
-        }
-    }
-
-    fn update_refill_period(&self, name: &str, refill_period: Duration) {
-        let mut state = self.state.lock();
-        if state.refill_period == refill_period {
-            return;
-        }
-
-        let old_refill_period = state.refill_period;
-        let old_speed_limit = state.limiter.speed_limit();
-        let speed_limit = IaIoRateLimiter::speed_limit(state.max_throughput);
-        state.limiter = IaIoRateLimiter::new_limiter(state.max_throughput, refill_period);
-        state.refill_period = refill_period;
-        info!(
-            "update IA IO rate limiter";
-            "name" => name,
-            "old_speed_limit" => old_speed_limit,
-            "speed_limit" => speed_limit,
-            "old_refill_period" => ?ReadableDuration(old_refill_period),
-            "refill_period" => ?ReadableDuration(refill_period),
-        );
-    }
-
-    #[cfg(test)]
-    fn speed_limit(&self) -> f64 {
-        self.limiter().speed_limit()
-    }
-
-    #[cfg(test)]
-    fn refill_period(&self) -> Duration {
-        self.state.lock().refill_period
-    }
-
-    #[cfg(test)]
-    fn total_bytes_consumed(&self) -> usize {
-        self.limiter().total_bytes_consumed()
-    }
+    remote_read: Arc<Limiter>,
+    local_write: Arc<Limiter>,
 }
 
 impl IaIoRateLimiter {
@@ -156,8 +72,8 @@ impl IaIoRateLimiter {
         refill_period: Duration,
     ) -> Self {
         let limiter = Self {
-            remote_read: SharedIaIoLimiter::new(remote_read_max_throughput, refill_period),
-            local_write: SharedIaIoLimiter::new(local_write_max_throughput, refill_period),
+            remote_read: Self::new_limiter(remote_read_max_throughput, refill_period),
+            local_write: Self::new_limiter(local_write_max_throughput, refill_period),
         };
         limiter.record_remote_read_cap(remote_read_max_throughput);
         limiter.record_local_write_cap(local_write_max_throughput);
@@ -175,25 +91,16 @@ impl IaIoRateLimiter {
 
     pub(crate) fn update_remote_read(&self, remote_read_max_throughput: ReadableSize) {
         self.record_remote_read_cap(remote_read_max_throughput);
-        self.remote_read
-            .update_max_throughput("remote read", remote_read_max_throughput);
+        Self::update_limiter("remote read", &self.remote_read, remote_read_max_throughput);
     }
 
     pub(crate) fn update_local_write(&self, local_write_max_throughput: ReadableSize) {
         self.record_local_write_cap(local_write_max_throughput);
-        self.local_write
-            .update_max_throughput("local write", local_write_max_throughput);
-    }
-
-    pub(crate) fn update_refill_period(&self, refill_period: Duration) {
-        self.remote_read
-            .update_refill_period("remote read", refill_period);
-        self.local_write
-            .update_refill_period("local write", refill_period);
+        Self::update_limiter("local write", &self.local_write, local_write_max_throughput);
     }
 
     pub(crate) async fn throttle_remote_read(&self, bytes: u64) -> IaIoCharge {
-        let limiter = self.remote_read.limiter();
+        let limiter = self.remote_read.clone();
         let duration = limiter.consume_duration(bytes as usize);
         let charge = IaIoCharge::new(limiter, IaIoType::RemoteRead, bytes);
         if !duration.is_zero() {
@@ -206,7 +113,7 @@ impl IaIoRateLimiter {
     }
 
     pub(crate) fn throttle_local_write(&self, bytes: u64) -> IaIoCharge {
-        let limiter = self.local_write.limiter();
+        let limiter = self.local_write.clone();
         let duration = limiter.consume_duration(bytes as usize);
         let charge = IaIoCharge::new(limiter, IaIoType::LocalWrite, bytes);
         if !duration.is_zero() {
@@ -228,6 +135,20 @@ impl IaIoRateLimiter {
                 .refill(refill_period)
                 .build(),
         )
+    }
+
+    fn update_limiter(name: &str, limiter: &Limiter, max_throughput: ReadableSize) {
+        let speed_limit = Self::speed_limit(max_throughput);
+        let old_speed_limit = limiter.speed_limit();
+        if speed_limit != old_speed_limit {
+            info!(
+                "update IA IO rate limiter";
+                "name" => name,
+                "old_speed_limit" => old_speed_limit,
+                "speed_limit" => speed_limit,
+            );
+            limiter.set_speed_limit(speed_limit);
+        }
     }
 
     fn speed_limit(max_throughput: ReadableSize) -> f64 {
@@ -258,16 +179,6 @@ impl IaIoRateLimiter {
     #[cfg(test)]
     pub(crate) fn local_write_speed_limit(&self) -> f64 {
         self.local_write.speed_limit()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn remote_read_refill_period(&self) -> Duration {
-        self.remote_read.refill_period()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn local_write_refill_period(&self) -> Duration {
-        self.local_write.refill_period()
     }
 
     #[cfg(test)]
@@ -349,16 +260,6 @@ mod tests {
             ReadableSize::mb(512).0 as i64
         );
         assert_eq!(ENGINE_IA_IO_THROUGHPUT_CAP.local_write.get(), 0);
-
-        limiter.update_refill_period(Duration::from_millis(100));
-        assert_eq!(
-            limiter.remote_read_refill_period(),
-            Duration::from_millis(100)
-        );
-        assert_eq!(
-            limiter.local_write_refill_period(),
-            Duration::from_millis(100)
-        );
     }
 
     #[test]

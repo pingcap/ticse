@@ -593,6 +593,7 @@ pub struct IaConfig {
     pub auto_ia_check_interval: ReadableDuration,
     pub remote_read_max_throughput: ReadableSize,
     pub local_write_max_throughput: ReadableSize,
+    #[online_config(skip)]
     pub io_rate_limiter_refill_period: ReadableDuration,
 }
 
