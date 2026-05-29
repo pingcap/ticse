@@ -17,7 +17,7 @@ use kvenginepb::ChangeSet;
 use kvproto::{
     metapb,
     raft_cmdpb::{CustomRequest, RaftCmdRequest},
-    raft_serverpb::{self, RegionLocalState},
+    raft_serverpb::{self, PeerState, RegionLocalState},
 };
 use protobuf::Message;
 use raft_proto::eraftpb;
@@ -420,14 +420,13 @@ impl kvengine::MetaIterator for RecoverHandler {
             tikv_util::set_current_region(region_id);
             if let Some(cs) = load_raft_engine_meta(&self.rf_engine, peer_id) {
                 assert_eq!(region_id, cs.shard_id);
+                let tag = PeerTag::new(store_id, RegionIdVer::new(region_id, cs.shard_ver));
                 let region_local_state = load_region_state(&self.rf_engine, peer_id, cs.shard_ver)
                     .unwrap_or_else(|| {
                         panic!(
-                            "{}:{}:{} failed to get region state, state key {:?}",
-                            store_id,
-                            region_id,
-                            cs.shard_ver,
-                            region_state_key(cs.shard_ver),
+                            "{} recover: failed to get region state, state key {:?}",
+                            tag,
+                            region_state_key(cs.shard_ver)
                         );
                     });
 
@@ -436,6 +435,22 @@ impl kvengine::MetaIterator for RecoverHandler {
                     self.rf_engine.add_dependent(parent.shard_id, region_id);
                     parent.shard_id
                 });
+
+                if region_local_state.get_state() == PeerState::Tombstone {
+                    info!(
+                        "{} recover: cleanup tombstone peer, region {:?}",
+                        tag,
+                        region_local_state.get_region()
+                    );
+                    destroy_peer(
+                        region_local_state,
+                        region_id,
+                        peer_id,
+                        cs.shard_ver,
+                        parent_id,
+                    );
+                    continue;
+                }
 
                 // Check if the store exists in the region peers. The peer may be already
                 // removed in region local state, but not destroyed yet. It's safe to destroy
@@ -447,7 +462,8 @@ impl kvengine::MetaIterator for RecoverHandler {
                     .any(|p| p.get_store_id() == store_id)
                 {
                     warn!(
-                        "store {} not found in region peers {:?}, set it to tombstone",
+                        "{} recover: store {} not found in region peers {:?}, set it to tombstone",
+                        tag,
                         store_id,
                         region_local_state.get_region()
                     );
@@ -462,7 +478,7 @@ impl kvengine::MetaIterator for RecoverHandler {
                 }
                 if let Some(contained_region_ids) = self.contained_region_ids.as_mut() {
                     if !contained_region_ids.contains(&region_id) {
-                        warn!("region {} removed by pd", region_id);
+                        warn!("{} recover: region removed by pd", tag);
                         destroy_peer(
                             region_local_state,
                             region_id,
