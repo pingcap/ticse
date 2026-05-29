@@ -87,6 +87,11 @@ fn test_prevote<T: Simulator>(
     detect_during_recovery: impl Into<Option<(&'static [u64], bool)>>,
 ) {
     cluster.cfg.raft_store.prevote = true;
+    // Disable hibernate so partitioned peers keep ticking and reach the
+    // election timeout that triggers PreCandidate. Without this, rfstore's
+    // default hibernate-after-idle behavior can stop the raft tick on
+    // partitioned peers before they detect the lost leader.
+    cluster.cfg.raft_store.hibernate_regions = false;
     // To stable the test, we use a large election timeout to make
     // leader's readiness get handle within an election timeout
     configure_for_lease_read(cluster, Some(20), Some(10));
