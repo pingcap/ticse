@@ -20,47 +20,17 @@ use rfenginepb::{ClusterBackupMeta, StoreBackupMeta};
 use security::{SecurityConfig, SecurityManager};
 use slog_global::{error, info, warn};
 use tikv::storage::mvcc::TimeStamp;
-use tikv_util::{
-    backoff, config::ReadableDuration, retry::try_wait_result_async, time::Instant,
-    timer::GLOBAL_TIMER_HANDLE,
-};
+use tikv_util::{backoff, config::ReadableDuration, time::Instant, timer::GLOBAL_TIMER_HANDLE};
 
 use crate::{
     common::{
         INCREMENTAL_BACKUP_FILE_NAME_FORMAT, INCREMENTAL_BACKUP_FOLDER_FORMAT, create_pd_client,
-        generate_etcd_connect_opt, get_latest_backup_meta, send_request_to_store,
+        get_latest_backup_meta, send_request_to_store,
     },
     error::{Error, SharedError},
     metrics::NATIVE_BR_BACKUP_MISSING_COMMIT_RECORD,
+    pd_meta::{PdMetaProvider, backup_pd_keyspace_meta},
 };
-
-const MAX_BATCH_GET_CNT: i64 = 1024;
-// `PD_KEY_SPACE_META_PATH` is an array of tuples each containing:
-// 1. A string representing a keyspace meta path.
-// 2. A boolean indicating whether the path is prefixed by 'pd/$cluster_id/'.
-//
-// Keyspace meta paths in PD are:
-// 1. keyspace meta: "/pd/$cluster_id/keyspaces/"
-// 2. keyspace region label: "/pd/$cluster_id/region_label/keyspaces/"
-// 3. keyspace placement rules: "/pd/$cluster_id/rules/"
-// 4. rule group: "/pd/$cluster_id/rule_group/"
-// 5. keyspace group membership:
-//    "/pd/$cluster_id/tso/keyspace_groups/membership/"
-// 6. resource group information: "resource_group/" (Note: no leading slash)
-// 7. tidb worker keys: "/tidb/remote/worker/"
-// 8. pd config: "/pd/$cluster_id/config"
-// 9. meta-service groups statuses "/pd/$cluster_id/meta_service_groups/"
-const PD_KEY_SPACE_META_PATH: [(&str, bool); 9] = [
-    ("keyspaces/", true),
-    ("region_label/keyspaces/", true),
-    ("rules/", true),
-    ("rule_group/", true),
-    ("tso/keyspace_groups/membership/", true),
-    ("resource_group/", false),
-    ("/tidb/remote/worker/", false),
-    ("config", true),
-    ("meta_service_groups/", true),
-];
 
 const BACKUP_GC_SERVICE_NAME: &str = "native_br";
 // `BACKUP_SERVICE_SAFEPOINT_TTL` should not be too long, as failure of backup
@@ -280,6 +250,26 @@ pub fn backup_cluster_with_ts(
     backup_ts: u64,
     last_backup_meta: Option<ClusterBackupMeta>,
 ) -> Result<(String, ClusterBackupMeta)> {
+    backup_cluster_with_ts_and_pd_meta_provider(
+        config,
+        backup_type,
+        name,
+        pd_client,
+        backup_ts,
+        last_backup_meta,
+        None,
+    )
+}
+
+pub fn backup_cluster_with_ts_and_pd_meta_provider(
+    config: BackupConfig,
+    backup_type: BackupType,
+    name: String,
+    pd_client: &dyn PdClient,
+    backup_ts: u64,
+    last_backup_meta: Option<ClusterBackupMeta>,
+    pd_meta_provider: Option<&dyn PdMetaProvider>,
+) -> Result<(String, ClusterBackupMeta)> {
     let begin = Instant::now();
     let mut stores = get_all_stores_except_tiflash(pd_client)?;
     let cluster_id = pd_client.get_cluster_id()?;
@@ -319,7 +309,11 @@ pub fn backup_cluster_with_ts(
     cluster_backup_meta.set_cluster_id(cluster_id);
     cluster_backup_meta.set_is_lightweight(true);
 
-    runtime.block_on(backup_pd_keyspace_meta(&config, &mut cluster_backup_meta))?;
+    runtime.block_on(backup_pd_keyspace_meta(
+        &config,
+        &mut cluster_backup_meta,
+        pd_meta_provider,
+    ))?;
 
     let start_time = Instant::now_coarse();
     let mut bo = backoff::ExponentialBackoff::new(
@@ -552,115 +546,6 @@ pub fn need_full_backup(err: &Error) -> bool {
     matches!(err, Error::TopoChanged(_) | Error::MetaNotFound(_))
 }
 
-// Returns the exclusive upper bound for an etcd prefix range scan, matching
-// Go's clientv3.GetPrefixRangeEnd:
-// https://github.com/etcd-io/etcd/blob/e7b3bb6ccac840770f108ef9a0f013fa51b83256/client/v3/op.go#L368
-//
-// Increments the last non-0xFF byte and truncates the suffix. If every byte is
-// 0xFF (no valid successor exists), returns `[0x00]`, which etcd interprets as
-// "no upper bound" — consistent with the Go implementation.
-fn get_prefix_range_end(prefix: &[u8]) -> Vec<u8> {
-    for (i, &b) in prefix.iter().enumerate().rev() {
-        if b < 0xFF {
-            let mut end = prefix[..=i].to_vec();
-            end[i] += 1;
-            return end;
-        }
-    }
-    vec![0x00]
-}
-
-async fn connect_etcd(config: &BackupConfig) -> Result<etcd_client::Client> {
-    let option = generate_etcd_connect_opt(&config.security).unwrap();
-    etcd_client::Client::connect(&config.pd.endpoints, Some(option))
-        .await
-        .map_err(|err| {
-            warn!("connect etcd failed"; "err" => ?err);
-            Error::EtcdError(err)
-        })
-}
-
-// Get keyspace meta from etcd and populate them to ClusterBackupMeta
-async fn backup_pd_keyspace_meta(
-    config: &BackupConfig,
-    cluster_backup_meta: &mut ClusterBackupMeta,
-) -> Result<()> {
-    #[cfg(feature = "testexport")]
-    if config.skip_keyspace_meta {
-        warn!("skip backup keyspace meta");
-        return Ok(());
-    }
-
-    info!("start backup PD keyspace meta"; "backup_meta" => %cluster_backup_meta);
-    let cluster_id = cluster_backup_meta.cluster_id;
-
-    let mut etcd_client = {
-        let mut backoff = Duration::ZERO;
-        try_wait_result_async(
-            || Box::pin(connect_etcd(config)),
-            Duration::from_secs(10),
-            move || {
-                backoff += Duration::from_millis(200);
-                backoff
-            },
-        )
-        .await?
-    };
-
-    let old_revision = cluster_backup_meta.meta_revision;
-    // Keyspace meta will not be deleted even keyspace is deleted
-    // So incremental backup can be used.
-    let mut min_revision = i64::MAX;
-    let mut new_meta_cnt = 0;
-    // Only backup raw key-value pairs in etcd.
-    // Content is not parsed as it's hard to align to the format with PD repo.
-    // User cannot set placement rule in serverless cluster except the tiflash
-    // replica. So all placement rules are created inner, backup all of them.
-    for (path, prefixed) in PD_KEY_SPACE_META_PATH {
-        let prefix = if prefixed {
-            format!("/pd/{}/{}", cluster_id, path).as_bytes().to_owned()
-        } else {
-            path.as_bytes().to_owned()
-        };
-        let get_option = etcd_client::GetOptions::new()
-            .with_range(get_prefix_range_end(&prefix))
-            .with_min_mod_revision(old_revision)
-            .with_limit(MAX_BATCH_GET_CNT);
-        let mut seek_key = prefix.clone();
-        loop {
-            let resp = etcd_client.get(seek_key, Some(get_option.clone())).await?;
-            let mut more = resp.more();
-            for kv in resp.kvs() {
-                if !kv.key().starts_with(&prefix) {
-                    more = false;
-                    break;
-                }
-                new_meta_cnt += 1;
-                cluster_backup_meta
-                    .mut_keyspace_meta()
-                    .insert(kv.key().to_vec(), kv.value().to_vec());
-            }
-            min_revision = std::cmp::min(min_revision, resp.header().map_or(0, |h| h.revision()));
-            if !more {
-                break;
-            }
-            seek_key = resp.kvs().last().unwrap().key().to_owned();
-            seek_key.push(0); // exclude the last key
-        }
-    }
-    if min_revision != i64::MAX {
-        cluster_backup_meta.set_meta_revision(min_revision);
-    }
-    info!(
-        "Backed up {} pd meta kvs, including {} new meta, revision: {} -> {}",
-        cluster_backup_meta.keyspace_meta.len(),
-        new_meta_cnt,
-        old_revision,
-        cluster_backup_meta.meta_revision
-    );
-    Ok(())
-}
-
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
 #[serde(default)]
 #[serde(rename_all = "kebab-case")]
@@ -673,6 +558,8 @@ pub struct BackupConfig {
     pub backup_delay: ReadableDuration,
     pub backup_ts_wait_timeout: ReadableDuration,
     pub backup_ts_ttl: ReadableDuration,
+    pub backup_pd_meta_watch_cache_enabled: bool,
+    pub backup_pd_meta_watch_cache_progress_timeout: ReadableDuration,
     #[cfg(feature = "testexport")]
     pub skip_keyspace_meta: bool,
 }
@@ -688,6 +575,8 @@ impl Default for BackupConfig {
             backup_delay: ReadableDuration::ZERO,
             backup_ts_wait_timeout: BACKUP_TS_WAIT_TIMEOUT_DEFAULT,
             backup_ts_ttl: BACKUP_TS_TTL_DEFAULT,
+            backup_pd_meta_watch_cache_enabled: false,
+            backup_pd_meta_watch_cache_progress_timeout: ReadableDuration::secs(2),
             #[cfg(feature = "testexport")]
             skip_keyspace_meta: false,
         }
@@ -788,23 +677,6 @@ mod tests {
     use test_pd_client::TestPdClient;
 
     use super::*;
-
-    #[test]
-    fn test_get_prefix_range_end() {
-        // Normal case: last byte incremented.
-        assert_eq!(get_prefix_range_end(b"foo"), b"fop");
-        // Trailing slash (typical etcd directory prefix).
-        assert_eq!(
-            get_prefix_range_end(b"/pd/123/keyspaces/"),
-            b"/pd/123/keyspaces0"
-        );
-        // Last byte is 0xFF: carry propagates to the previous byte.
-        assert_eq!(get_prefix_range_end(b"foo\xFF"), b"fop");
-        // Single 0xFF byte: no valid successor, returns [0x00] like Go.
-        assert_eq!(get_prefix_range_end(b"\xFF"), b"\x00");
-        // All 0xFF bytes: returns [0x00] like Go.
-        assert_eq!(get_prefix_range_end(b"\xFF\xFF\xFF"), b"\x00");
-    }
 
     #[test]
     fn test_merge_store_backup_meta() {

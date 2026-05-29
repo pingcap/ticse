@@ -228,7 +228,7 @@ for i in $(seq -w 1 100000); do
     export TEST_ID="$i"
     /random/random-bin test_random_"$TESTNAME" --nocapture >"$LOG" 2>&1 || true
 
-    if [[ "$TESTNAME" =~ ^with_tidb|upgrade|replication$ ]]; then
+    if [[ "$TESTNAME" =~ ^with_tidb|upgrade|replication|pd_meta_watch_cache$ ]]; then
         pkill -9 -f "/tidb-server" || true
         pkill -9 -f "/pd-server" || true
         pkill -9 -f "/tikv-server" || true
