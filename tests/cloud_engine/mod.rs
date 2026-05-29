@@ -34,6 +34,7 @@ mod engine_basic;
 mod gc;
 mod ia_file;
 mod ingest;
+mod kvengine_online_config;
 mod load_data;
 mod major_compaction;
 mod merge;
