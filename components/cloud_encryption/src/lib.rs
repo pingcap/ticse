@@ -47,7 +47,7 @@ pub const KEY_TYPE_AES_256_CTR: u8 = 2;
 const KEY_EXPORTED_SIZE: usize = 1 + 32;
 const ENCRYPTION_DATA_FORMAT: u8 = 1;
 const MAX_DATA_KEY_ID: u32 = 0x00FF_FFFF;
-const CMEK_HEALTH_CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
+const CMEK_HEALTH_CHECK_INTERVAL: Duration = Duration::from_secs(60 * 60);
 
 // Next-gen key type that suggests no encryption is used.
 pub const KEY_TYPE_UNENCRYPTED: u8 = 3;
@@ -1600,24 +1600,7 @@ impl KeyspaceEncryptionEntry {
         let result = Self::build_master_key_config(&meta)
             .decrypt()
             .await
-            .and_then(|master_key| {
-                let data_key_id = meta.get_current().data_key_id;
-                let data_key = meta.data_keys.get(&data_key_id).ok_or_else(|| {
-                    EncryptionKeyError::DataKeyMissing(data_key_id, self.keyspace_id)
-                })?;
-                let key = master_key.decrypt_encryption_key(&data_key.ciphertext)?;
-                if key.get_type() != KEY_TYPE_AES_256_CTR {
-                    return Err(EncryptionKeyError::InvalidEncryptionMeta(format!(
-                        "unexpected data key type {} in keyspace {}",
-                        key.get_type(),
-                        self.keyspace_id
-                    )));
-                }
-                let _ = key
-                    .with_key_id(data_key_id)?
-                    .with_keyspace_id(self.keyspace_id);
-                Ok(())
-            });
+            .map(|_| ());
 
         let mut status = self.health_check_status.lock().unwrap();
         let previous = *status;
