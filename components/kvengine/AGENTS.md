@@ -4,9 +4,9 @@ This file provides guidance to work with code in this repository.
 
 ## Project Overview
 
-`kvengine` is a distributed storage engine that serves as the "state machine" component in the TiKV architecture. It implements a sharded, multi-level LSM-Tree (Log-Structured Merge-Tree) storage system with pluggable Distributed File System (DFS) support, making it ideal for cloud deployments using object storage like S3.
+`kvengine` is a distributed storage engine that serves as the "state machine" component in the Cloud Storage Engine architecture. It implements a sharded, multi-level LSM-Tree (Log-Structured Merge-Tree) storage system with pluggable Distributed File System (DFS) support, making it ideal for cloud deployments using object storage like S3.
 
-`kvengine` is a sub-component of TiKV Rust project workspace. The all TiKV source code is available at `../..`.
+`kvengine` is a sub-component of the Cloud Storage Engine Rust workspace. The repository source code is available at `../..`.
 
 If you want to learn more about `kvengine`, please refer to `../../doc/architecture/kvengine.md`.
 
