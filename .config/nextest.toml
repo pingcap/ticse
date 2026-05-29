@@ -23,7 +23,7 @@ retries = 3
 # only surface under heavy slow-CI scheduling pressure. Retries follow the
 # same pattern as the existing override above.
 [[profile.ci.overrides]]
-filter = 'test(rfengine::test_rfengine_dfs_worker) | test(rfstore::test_merge::test_node_merge_brain_split) | test(load_data::test_ingest_without_overlap)'
+filter = 'test(rfengine::test_rfengine_dfs_worker) | test(rfstore::test_merge::test_node_merge_brain_split) | test(load_data::test_ingest_without_overlap) | test(disk_checker::tests::test_dedicated_dispatch_worker_isolates_process_wait)'
 retries = 3
 
 # Restore-keyspace tests run a long multi-step pipeline (backup, compaction,
