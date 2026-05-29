@@ -4136,6 +4136,28 @@ impl Peer {
         };
         let propose_index = self.next_proposal_index();
         let data = if ctx.contains(ProposalContext::ENCRYPTED) {
+            let refreshed_encryption_key = match self.encryption_key.as_ref() {
+                Some(key) if !key.is_ready() => Some(match key.ensure_ready() {
+                    Ok(key) => key,
+                    Err(e) => {
+                        return Err(box_err!(
+                            "encryption key unavailable, region_id={}: {}",
+                            self.region_id,
+                            e
+                        ));
+                    }
+                }),
+                Some(_) => None,
+                None => {
+                    return Err(box_err!(
+                        "raft entry encryption is enabled but encryption key is missing, region_id={}",
+                        self.region_id
+                    ));
+                }
+            };
+            if let Some(key) = refreshed_encryption_key {
+                self.encryption_key = Some(key);
+            }
             let encryption_key = self.encryption_key.as_ref().unwrap();
             let buf = &mut self.encryption_buf;
             buf.truncate(0);

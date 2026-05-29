@@ -3,10 +3,12 @@
 mod metrics;
 
 use std::{
+    cmp,
     collections::BTreeMap,
     hash::Hasher,
     ops::Deref,
     sync::{Arc, Mutex, RwLock},
+    time::Duration,
 };
 
 use bytes::Buf;
@@ -50,7 +52,18 @@ const ENCRYPTION_DATA_FORMAT: u8 = 1;
 // Next-gen key type that suggests no encryption is used.
 pub const KEY_TYPE_UNENCRYPTED: u8 = 3;
 
+const MASTER_KEY_RETRY_BACKOFF_INITIAL: Duration = Duration::from_secs(1);
+const MASTER_KEY_RETRY_BACKOFF_MAX: Duration = Duration::from_secs(60);
+
 pub type Result<T> = std::result::Result<T, EncryptionKeyError>;
+type KeyspaceRetryChecker = dyn Fn(u32) -> KeyspaceRetryState + Send + Sync;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyspaceRetryState {
+    Unknown,
+    Active,
+    Inactive,
+}
 
 #[derive(Debug, Error)]
 pub enum EncryptionKeyError {
@@ -72,8 +85,17 @@ pub enum EncryptionKeyError {
     #[error("Encryption info unknown for keyspace {0}")]
     EncryptionInfoUnknownForKeyspace(u32),
 
+    #[error("Unsupported encryption data format {0}")]
+    UnsupportedEncryptionDataFormat(u8),
+
     #[error("Unsupported KMS vendor: {0}")]
     UnsupportedVendor(String),
+
+    #[error("Master key unavailable: {0}")]
+    MasterKeyUnavailable(String),
+
+    #[error("Crypto error: {0}")]
+    Crypto(String),
 
     #[error(transparent)]
     Cloud(#[from] cloud::Error),
@@ -212,6 +234,24 @@ impl EncryptionKey {
         }
     }
 
+    fn new_placeholder(cipher_text: Vec<u8>, key_type: u8) -> Self {
+        // Placeholder keys signal "encryption is enabled, but the plaintext key
+        // material is currently unavailable" (e.g. due to KMS outage).
+        //
+        // This must never be treated as unencrypted; callers should fail-closed.
+        let key_id = key_id_hash_24bits(cipher_text.as_ref());
+        Self {
+            core: Arc::new(EncryptionKeyCore {
+                keyspace_id: None,
+                key_id,
+                key_type,
+                cipher_text,
+                plain_text: vec![],
+                key_manager: None,
+            }),
+        }
+    }
+
     pub fn with_keyspace_id(&self, keyspace_id: u32) -> Self {
         EncryptionKey {
             core: Arc::new(self.core.with_keyspace_id(keyspace_id)),
@@ -224,21 +264,50 @@ impl EncryptionKey {
         }
     }
 
+    /// Ensures this key has usable plaintext key material.
+    ///
+    /// Placeholder keys (created when the master key cannot be decrypted) are
+    /// refreshed from the key manager before use.
+    pub fn ensure_ready(&self) -> Result<Self> {
+        if self.is_ready() {
+            return Ok(self.clone());
+        }
+        self.switch_if_header_mismatch(self.encryption_header())
+    }
+
     // Returns the encryption key that matches the given encryption header.
     // Fetch from the key manager if necessary.
     pub fn switch_if_header_mismatch(&self, encryption_header: u32) -> Result<Self> {
-        if self.encryption_header() == encryption_header {
-            Ok(self.clone())
-        } else {
-            ENCRYPTION_KEY_SWITCH_COUNTER.inc();
-            let m = self.key_manager.clone().unwrap();
-            let key = m.get_data_key_by_header(
-                self.keyspace_id.expect("keyspace id should be set"),
-                encryption_header,
-            )?;
-            assert_eq!(key.encryption_header(), encryption_header);
-            Ok(key.with_key_manager(m))
+        // Even if the header matches, a placeholder key must be refreshed from the
+        // manager before use.
+        if self.encryption_header() == encryption_header && self.is_ready() {
+            return Ok(self.clone());
         }
+
+        ENCRYPTION_KEY_SWITCH_COUNTER.inc();
+
+        let keyspace_id = self.keyspace_id.ok_or_else(|| {
+            EncryptionKeyError::InvalidEncryptionMeta("keyspace id should be set".to_owned())
+        })?;
+        let m = self.key_manager.clone().ok_or_else(|| {
+            EncryptionKeyError::InvalidEncryptionMeta("key manager should be set".to_owned())
+        })?;
+        let key = m.get_data_key_by_header(keyspace_id, encryption_header)?;
+        if key.encryption_header() != encryption_header {
+            return Err(EncryptionKeyError::InvalidEncryptionMeta(format!(
+                "encryption header mismatch: expected {}, got {}",
+                encryption_header,
+                key.encryption_header()
+            )));
+        }
+        if !key.is_ready() {
+            return Err(EncryptionKeyError::MasterKeyUnavailable(format!(
+                "data key is not ready, keyspace_id={}, data_key_id={}",
+                keyspace_id,
+                key.get_key_id()
+            )));
+        }
+        Ok(key.with_key_manager(m))
     }
 }
 
@@ -336,6 +405,14 @@ impl EncryptionKeyCore {
     /// through unchanged.
     pub fn is_noop(&self) -> bool {
         self.key_type == KEY_TYPE_UNENCRYPTED
+    }
+
+    /// Returns true if this key has usable plaintext key material.
+    ///
+    /// Placeholder keys (created when the master key cannot be decrypted)
+    /// return false so callers can fail-closed.
+    pub fn is_ready(&self) -> bool {
+        self.is_noop() || !self.plain_text.is_empty()
     }
 
     // Transforms a legacy 64-byte encryption key into a 32-byte data key using
@@ -665,6 +742,59 @@ pub struct MasterKeyCore {
     master_key: Vec<u8>,
 }
 
+fn parse_exported_encryption_key(mut exported: &[u8]) -> Result<(u8, Vec<u8>)> {
+    let key_len = exported.len();
+    let key_type = exported.get_u8();
+    let expected_len = match key_type {
+        KEY_TYPE_AES_256_CTR_LEGACY => KEY_EXPORTED_SIZE_LEGACY,
+        KEY_TYPE_AES_256_CTR => KEY_EXPORTED_SIZE,
+        KEY_TYPE_UNENCRYPTED => 1,
+        _ => return Err(EncryptionKeyError::InvalidKeyType(key_type)),
+    };
+    if expected_len != key_len {
+        return Err(EncryptionKeyError::InvalidKeyLength { key_len, key_type });
+    }
+
+    if key_type == KEY_TYPE_UNENCRYPTED {
+        return Ok((key_type, vec![]));
+    }
+
+    if key_type == KEY_TYPE_AES_256_CTR_LEGACY {
+        let key_ver = exported.get_u32();
+        if key_ver != 0 {
+            return Err(EncryptionKeyError::InvalidEncryptionMeta(format!(
+                "unexpected legacy encryption key version {key_ver}"
+            )));
+        }
+    }
+
+    Ok((key_type, exported.to_vec()))
+}
+
+fn placeholder_data_key_from_encryption_meta(
+    meta: &EncryptionMeta,
+    data_key_id: u32,
+    keyspace_id: u32,
+) -> Result<EncryptionKey> {
+    let data_key = meta
+        .data_keys
+        .get(&data_key_id)
+        .ok_or_else(|| EncryptionKeyError::DataKeyMissing(data_key_id, keyspace_id))?;
+    let (key_type, cipher_text) = parse_exported_encryption_key(&data_key.ciphertext)?;
+    match key_type {
+        KEY_TYPE_UNENCRYPTED => {
+            Ok(EncryptionKey::new_unencrypted_key().with_keyspace_id(keyspace_id))
+        }
+        KEY_TYPE_AES_256_CTR => {
+            Ok(EncryptionKey::new_placeholder(cipher_text, key_type).with_keyspace_id(keyspace_id))
+        }
+        KEY_TYPE_AES_256_CTR_LEGACY => Err(EncryptionKeyError::UnsupportedEncryptionDataFormat(
+            ENCRYPTION_DATA_FORMAT_LEGACY,
+        )),
+        _ => Err(EncryptionKeyError::InvalidKeyType(key_type)),
+    }
+}
+
 impl MasterKeyCore {
     pub fn generate_encryption_key(&self) -> EncryptionKey {
         let mut rng = rand::thread_rng();
@@ -675,30 +805,13 @@ impl MasterKeyCore {
         EncryptionKey::new(cipher_text, plain_text, KEY_TYPE_AES_256_CTR)
     }
 
-    pub fn decrypt_encryption_key(&self, mut exported: &[u8]) -> Result<EncryptionKey> {
-        let key_len = exported.len();
-        let key_type = exported.get_u8();
-        let expected_len = match key_type {
-            KEY_TYPE_AES_256_CTR_LEGACY => KEY_EXPORTED_SIZE_LEGACY,
-            KEY_TYPE_AES_256_CTR => KEY_EXPORTED_SIZE,
-            KEY_TYPE_UNENCRYPTED => 1,
-            _ => return Err(EncryptionKeyError::InvalidKeyType(key_type)),
-        };
-        if expected_len != key_len {
-            return Err(EncryptionKeyError::InvalidKeyLength { key_len, key_type });
-        }
-
+    pub fn decrypt_encryption_key(&self, exported: &[u8]) -> Result<EncryptionKey> {
+        let (key_type, cipher_text) = parse_exported_encryption_key(exported)?;
         if key_type == KEY_TYPE_UNENCRYPTED {
             return Ok(EncryptionKey::new_unencrypted_key());
         }
-
-        if key_type == KEY_TYPE_AES_256_CTR_LEGACY {
-            let key_ver = exported.get_u32();
-            assert!(key_ver == 0);
-        }
-        let cipher_text = exported.to_vec();
-        let plain_text =
-            symm::decrypt(Cipher::aes_256_ctr(), &self.master_key, None, &cipher_text).unwrap();
+        let plain_text = symm::decrypt(Cipher::aes_256_ctr(), &self.master_key, None, &cipher_text)
+            .map_err(|e| EncryptionKeyError::Crypto(e.to_string()))?;
         Ok(EncryptionKey::new(cipher_text, plain_text, key_type))
     }
 
@@ -749,6 +862,11 @@ pub struct EncryptionKeyManager {
 
     // Keyspaces that are known to have no encryption.
     unencrypted_keyspaces: DashSet<u32>,
+
+    // Reports whether retrying a keyspace-scoped encryption key is still
+    // meaningful. This is used to stop background retry loops for tombstoned
+    // keyspaces without coupling the manager to PD directly.
+    keyspace_retry_checker: Arc<RwLock<Option<Arc<KeyspaceRetryChecker>>>>,
 }
 
 impl Default for EncryptionKeyManager {
@@ -784,7 +902,15 @@ impl EncryptionKeyManager {
             shard_to_current_key: DashMap::new(),
             keyspace_to_encryption_entry: DashMap::new(),
             unencrypted_keyspaces: DashSet::new(),
+            keyspace_retry_checker: Arc::new(RwLock::new(None)),
         }
+    }
+
+    pub fn set_keyspace_retry_checker(&self, checker: Arc<KeyspaceRetryChecker>) {
+        *self
+            .keyspace_retry_checker
+            .write()
+            .expect("RwLock on keyspace retry checker is poisoned") = Some(checker);
     }
 
     /// Registers the given `EncryptionMeta` if needed and returns the current
@@ -826,6 +952,7 @@ impl EncryptionKeyManager {
                     target_keyspace_id,
                     &incoming,
                     self.runtime.clone(),
+                    self.keyspace_retry_checker.clone(),
                 ))
             })
             .clone();
@@ -834,9 +961,26 @@ impl EncryptionKeyManager {
         // Always resolve the returned key from the incoming meta itself. The
         // cached keyspace-level meta is only a best-effort view and may stay on
         // a different meta than the exact incoming one.
-        let data_key =
-            entry.resolve_data_key_from_meta(&incoming, incoming.get_current().data_key_id)?;
-        Ok(data_key)
+        let current_data_key_id = incoming.get_current().data_key_id;
+        match entry.resolve_data_key_from_meta(&incoming, current_data_key_id) {
+            Ok(data_key) => Ok(data_key),
+            Err(err) => match err {
+                EncryptionKeyError::Cloud(_) | EncryptionKeyError::MasterKeyUnavailable(_) => {
+                    warn!(
+                        "[CMEK] master key unavailable; return placeholder data key";
+                        "keyspace_id" => target_keyspace_id,
+                        "data_key_id" => current_data_key_id,
+                        "err" => %err,
+                    );
+                    placeholder_data_key_from_encryption_meta(
+                        &incoming,
+                        current_data_key_id,
+                        target_keyspace_id,
+                    )
+                }
+                _ => Err(err),
+            },
+        }
     }
 
     /// Registers the current encryption key used by a shard (region).
@@ -934,6 +1078,7 @@ impl EncryptionKeyManager {
                     m.keyspace_id,
                     m,
                     self.runtime.clone(),
+                    self.keyspace_retry_checker.clone(),
                 ))
             })
             .clone();
@@ -956,17 +1101,20 @@ impl EncryptionKeyManager {
         }
         let encryption_format = (encryption_header >> 24) as u8;
         match encryption_format {
-            ENCRYPTION_DATA_FORMAT_LEGACY => {
-                // We don't expect the encryption key manager to manage
-                // V1 format keys.
-                panic!("unexpected V1 encryption key format");
-            }
+            ENCRYPTION_DATA_FORMAT_LEGACY => Err(
+                EncryptionKeyError::UnsupportedEncryptionDataFormat(encryption_format),
+            ),
             ENCRYPTION_DATA_FORMAT => {
                 let data_key_id = encryption_header & 0x00FF_FFFF;
-                let entry = self.keyspace_to_encryption_entry.get(&keyspace_id).unwrap();
+                let entry = self
+                    .keyspace_to_encryption_entry
+                    .get(&keyspace_id)
+                    .ok_or_else(|| {
+                        EncryptionKeyError::EncryptionInfoUnknownForKeyspace(keyspace_id)
+                    })?;
                 entry.get_data_key(data_key_id)
             }
-            _ => unreachable!(),
+            other => Err(EncryptionKeyError::UnsupportedEncryptionDataFormat(other)),
         }
     }
 }
@@ -975,6 +1123,14 @@ impl EncryptionKeyManager {
 ///
 /// It handles the caching and lookup of encryption metadata, data keys,
 /// and master keys.
+#[derive(Default)]
+struct MasterKeyCacheState {
+    master_key: Option<Arc<MasterKey>>,
+    retry_task_running: bool,
+    retry_abandoned: bool,
+    last_err: Option<String>,
+}
+
 struct KeyspaceEncryptionEntry {
     // The keyspace this entry is registered for. It can differ from the
     // keyspace_id inside the cached `EncryptionMeta` in restore scenarios where
@@ -983,6 +1139,7 @@ struct KeyspaceEncryptionEntry {
 
     // Tokio runtime for handling KMS operations (master key decryption).
     runtime: Arc<AsyncSafeRuntime>,
+    keyspace_retry_checker: Arc<RwLock<Option<Arc<KeyspaceRetryChecker>>>>,
 
     // meta is read-often, updated on rotation
     meta: RwLock<Arc<EncryptionMeta>>,
@@ -991,7 +1148,7 @@ struct KeyspaceEncryptionEntry {
     data_key_cache: DashMap<u32, EncryptionKey>,
 
     // ciphertext -> decrypted master key
-    master_key_cache: DashMap<Vec<u8>, Arc<std::sync::Mutex<Option<Arc<MasterKey>>>>>,
+    master_key_cache: DashMap<Vec<u8>, Arc<Mutex<MasterKeyCacheState>>>,
 }
 
 impl KeyspaceEncryptionEntry {
@@ -999,9 +1156,11 @@ impl KeyspaceEncryptionEntry {
         keyspace_id: u32,
         encryption_meta: &EncryptionMeta,
         rt: Arc<AsyncSafeRuntime>,
+        keyspace_retry_checker: Arc<RwLock<Option<Arc<KeyspaceRetryChecker>>>>,
     ) -> Self {
         Self {
             keyspace_id,
+            keyspace_retry_checker,
             meta: RwLock::new(Arc::new(encryption_meta.clone())),
             data_key_cache: DashMap::new(),
             master_key_cache: DashMap::new(),
@@ -1061,6 +1220,15 @@ impl KeyspaceEncryptionEntry {
 
     fn is_rotated_config(&self, meta: &kvenginepb::EncryptionMeta) -> bool {
         meta.get_keyspace_id() == self.keyspace_id && meta.get_data_keys().len() > 1
+    }
+
+    fn keyspace_retry_state(&self) -> KeyspaceRetryState {
+        self.keyspace_retry_checker
+            .read()
+            .expect("RwLock on keyspace retry checker is poisoned")
+            .as_ref()
+            .map(|checker| checker(self.keyspace_id))
+            .unwrap_or(KeyspaceRetryState::Unknown)
     }
 
     fn encryption_meta(&self) -> Arc<EncryptionMeta> {
@@ -1127,7 +1295,15 @@ impl KeyspaceEncryptionEntry {
     /// If the decrypted master key is already cached, it is returned directly.
     /// Otherwise, it is decrypted via KMS and stored for future reuse.
     pub fn decrypt_master_key(&self, m: &EncryptionMeta) -> Result<Arc<MasterKey>> {
-        let master_key = m.master_key.clone().unwrap();
+        let master_key = m
+            .master_key
+            .as_ref()
+            .ok_or_else(|| {
+                EncryptionKeyError::InvalidEncryptionMeta(
+                    "encryption meta is missing master key config".to_owned(),
+                )
+            })?
+            .clone();
         let ciphertext = master_key.ciphertext.clone();
 
         // Insert a shared mutex-protected slot for this master key if it
@@ -1135,12 +1311,26 @@ impl KeyspaceEncryptionEntry {
         let entry = self
             .master_key_cache
             .entry(ciphertext)
-            .or_insert_with(|| Arc::new(Mutex::new(None)))
+            .or_insert_with(|| Arc::new(Mutex::new(MasterKeyCacheState::default())))
             .clone();
 
         let mut guard = entry.lock().unwrap();
-        if let Some(master_key) = &*guard {
+        if let Some(master_key) = &guard.master_key {
             return Ok(master_key.clone());
+        }
+        if guard.retry_abandoned {
+            let msg = guard
+                .last_err
+                .clone()
+                .unwrap_or_else(|| "master key retry has been abandoned".to_owned());
+            return Err(EncryptionKeyError::MasterKeyUnavailable(msg));
+        }
+        if guard.retry_task_running {
+            let msg = guard
+                .last_err
+                .clone()
+                .unwrap_or_else(|| "master key decryption is in retry/backoff".to_owned());
+            return Err(EncryptionKeyError::MasterKeyUnavailable(msg));
         }
 
         let master_key_config = MasterKeyConfig {
@@ -1152,7 +1342,7 @@ impl KeyspaceEncryptionEntry {
             encryption_context: master_key_encryption_context(&master_key),
         };
         let fut = master_key_config.decrypt(false /* is_legacy */);
-        let master_key = if tokio::runtime::Handle::try_current().is_ok() {
+        let res = if tokio::runtime::Handle::try_current().is_ok() {
             // Inside a Tokio runtime (e.g. in
             // `TxnChunkHandler::acquire_keyspace_info`), calling
             // `block_on` directly would stall the scheduler. Use
@@ -1160,10 +1350,84 @@ impl KeyspaceEncryptionEntry {
             tokio::task::block_in_place(|| self.runtime.block_on(fut))
         } else {
             self.runtime.block_on(fut)
-        }?;
-        let arc_key = Arc::new(master_key);
-        *guard = Some(arc_key.clone());
-        Ok(arc_key)
+        };
+
+        match res {
+            Ok(master_key) => {
+                let arc_key = Arc::new(master_key);
+                guard.master_key = Some(arc_key.clone());
+                guard.retry_abandoned = false;
+                guard.last_err = None;
+                Ok(arc_key)
+            }
+            Err(err) => {
+                let err_str = err.to_string();
+                if self.keyspace_retry_state() == KeyspaceRetryState::Inactive {
+                    let give_up_msg = format!(
+                        "keyspace {} is inactive in PD; stop retrying master key",
+                        self.keyspace_id
+                    );
+                    guard.last_err = Some(give_up_msg.clone());
+                    guard.retry_task_running = false;
+                    guard.retry_abandoned = true;
+                    return Err(EncryptionKeyError::MasterKeyUnavailable(give_up_msg));
+                }
+                guard.last_err = Some(err_str.clone());
+                guard.retry_task_running = true;
+                guard.retry_abandoned = false;
+                drop(guard);
+
+                // Retry in background with exponential backoff. Requests should
+                // fail fast while retrying.
+                let entry = entry.clone();
+                let runtime = self.runtime.clone();
+                let cfg = master_key_config.clone();
+                let keyspace_id = self.keyspace_id;
+                let keyspace_retry_checker = self.keyspace_retry_checker.clone();
+                runtime.spawn(async move {
+                    let mut backoff = MASTER_KEY_RETRY_BACKOFF_INITIAL;
+                    loop {
+                        tokio::time::sleep(backoff).await;
+                        if keyspace_retry_checker
+                            .read()
+                            .expect("RwLock on keyspace retry checker is poisoned")
+                            .as_ref()
+                            .map(|checker| checker(keyspace_id))
+                            == Some(KeyspaceRetryState::Inactive)
+                        {
+                            let mut guard = entry.lock().unwrap();
+                            guard.retry_task_running = false;
+                            guard.retry_abandoned = true;
+                            guard.last_err = Some(format!(
+                                "keyspace {} is inactive in PD; stop retrying master key",
+                                keyspace_id
+                            ));
+                            return;
+                        }
+                        match cfg.decrypt(false /* is_legacy */).await {
+                            Ok(master_key) => {
+                                let mut guard = entry.lock().unwrap();
+                                guard.master_key = Some(Arc::new(master_key));
+                                guard.retry_task_running = false;
+                                guard.retry_abandoned = false;
+                                guard.last_err = None;
+                                return;
+                            }
+                            Err(err) => {
+                                let mut guard = entry.lock().unwrap();
+                                guard.last_err = Some(err.to_string());
+                                backoff = cmp::min(
+                                    backoff.saturating_mul(2),
+                                    MASTER_KEY_RETRY_BACKOFF_MAX,
+                                );
+                            }
+                        }
+                    }
+                });
+
+                Err(EncryptionKeyError::MasterKeyUnavailable(err_str))
+            }
+        }
     }
 }
 
@@ -1730,5 +1994,52 @@ mod tests {
             loaded_data_key.decrypt(&encrypted, 999, 1, &mut decrypted);
             assert_eq!(decrypted, b"roundtrip test");
         }
+    }
+
+    #[test]
+    fn test_inactive_keyspace_gives_up_master_key_retry() {
+        let keyspace_id = 777;
+        let mut meta = kvenginepb::EncryptionMeta::default();
+        meta.set_keyspace_id(keyspace_id);
+
+        let mut mk = kvenginepb::MasterKey::default();
+        mk.vendor = "aws".to_owned();
+        mk.cmek_id = "deleted-keyspace-cmek".to_owned();
+        mk.region = "us-west-2".to_owned();
+        mk.ciphertext = b"not-a-real-ciphertext".to_vec();
+        meta.set_master_key(mk);
+
+        let mut dk = kvenginepb::DataKey::new();
+        let mut fake_ciphertext = vec![KEY_TYPE_AES_256_CTR];
+        fake_ciphertext.extend_from_slice(&[0u8; 32]);
+        dk.set_ciphertext(fake_ciphertext);
+        meta.mut_current().set_data_key_id(1);
+        meta.mut_data_keys().insert(1, dk);
+
+        let mgr = Arc::new(EncryptionKeyManager::new());
+        mgr.set_keyspace_retry_checker(Arc::new(move |id| {
+            if id == keyspace_id {
+                KeyspaceRetryState::Inactive
+            } else {
+                KeyspaceRetryState::Unknown
+            }
+        }));
+
+        let key = current_data_key_from_encryption_meta_bytes(
+            mgr.clone(),
+            &meta.write_to_bytes().unwrap(),
+            None,
+        )
+        .expect("inactive keyspace can still surface a placeholder key");
+        assert!(!key.is_ready());
+
+        let err = mgr
+            .current_key_by_keyspace(keyspace_id)
+            .expect_err("inactive keyspace should remain unavailable");
+        assert!(matches!(
+            err,
+            EncryptionKeyError::MasterKeyUnavailable(ref msg)
+                if msg.contains("inactive in PD")
+        ));
     }
 }

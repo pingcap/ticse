@@ -13,7 +13,7 @@ use std::{
 
 use async_trait::async_trait;
 use bytes::{Buf, BufMut};
-use cloud_encryption::EncryptionKey;
+use cloud_encryption::{EncryptionKey, EncryptionKeyError};
 use futures::executor::block_on;
 use futures_util::compat::Future01CompatExt;
 use kvenginepb::EncryptionMeta;
@@ -28,6 +28,7 @@ use tikv_util::{
     box_err,
     codec::bytes::decode_bytes,
     debug, error,
+    stream::RetryError,
     sys::thread::Pid,
     time::{Instant, InstantExt},
     timer::GLOBAL_TIMER_HANDLE,
@@ -233,7 +234,7 @@ pub fn parse_raft_cmd(
     entry: &eraftpb::Entry,
     encryption_key: Option<&EncryptionKey>,
     decryption_buf: &mut Vec<u8>,
-) -> RaftCmdRequest {
+) -> std::result::Result<RaftCmdRequest, EncryptionKeyError> {
     let mut data = entry.get_data();
     let proposal_ctx = ProposalContext::from_bytes(entry.get_context());
     let index = entry.index;
@@ -241,9 +242,12 @@ pub fn parse_raft_cmd(
         let timer = tikv_util::time::Instant::now_coarse();
         let encryption_header = data.get_u32();
         let encryption_key = encryption_key
-            .unwrap()
-            .switch_if_header_mismatch(encryption_header)
-            .unwrap();
+            .ok_or_else(|| {
+                EncryptionKeyError::InvalidEncryptionMeta(
+                    "raft log is encrypted but encryption_key is None".to_string(),
+                )
+            })?
+            .switch_if_header_mismatch(encryption_header)?;
         decryption_buf.truncate(0);
         encryption_key.decrypt(data, tag.id_ver.id(), entry.index as u32, decryption_buf);
         if !encryption_key.is_noop() {
@@ -251,9 +255,20 @@ pub fn parse_raft_cmd(
                 .decrypt
                 .observe(timer.saturating_elapsed().as_secs_f64());
         }
-        parse_data_at(decryption_buf, index, tag)
+        Ok(parse_data_at(decryption_buf, index, tag))
     } else {
-        parse_data_at(data, index, tag)
+        Ok(parse_data_at(data, index, tag))
+    }
+}
+
+pub fn should_pause_for_encryption_error(entry: &eraftpb::Entry, err: &EncryptionKeyError) -> bool {
+    if !ProposalContext::from_bytes(entry.get_context()).contains(ProposalContext::ENCRYPTED) {
+        return false;
+    }
+    match err {
+        EncryptionKeyError::MasterKeyUnavailable(_) => true,
+        EncryptionKeyError::Cloud(cloud_err) => cloud_err.is_retryable(),
+        _ => false,
     }
 }
 
@@ -569,9 +584,51 @@ impl<
 
 #[cfg(test)]
 mod tests {
+    use std::io::{Error as IoError, ErrorKind};
+
+    use cloud::error::{Error as CloudError, KmsError};
+    use raft_proto::eraftpb::Entry;
     use tikv_util::sys::thread::StdThreadBuildWrapper;
 
     use super::*;
+
+    fn new_encrypted_entry() -> Entry {
+        let mut entry = Entry::default();
+        entry.set_context(ProposalContext::ENCRYPTED.to_vec().into());
+        entry
+    }
+
+    #[test]
+    fn test_should_pause_for_encryption_error() {
+        let encrypted_entry = new_encrypted_entry();
+        let plain_entry = Entry::default();
+
+        assert!(should_pause_for_encryption_error(
+            &encrypted_entry,
+            &EncryptionKeyError::MasterKeyUnavailable("kms unavailable".to_owned()),
+        ));
+        assert!(should_pause_for_encryption_error(
+            &encrypted_entry,
+            &EncryptionKeyError::Cloud(CloudError::ApiTimeout(Box::new(IoError::new(
+                ErrorKind::TimedOut,
+                "timeout",
+            )))),
+        ));
+        assert!(!should_pause_for_encryption_error(
+            &encrypted_entry,
+            &EncryptionKeyError::Cloud(CloudError::KmsError(KmsError::WrongMasterKey(Box::new(
+                IoError::new(ErrorKind::Other, "wrong key")
+            ),))),
+        ));
+        assert!(!should_pause_for_encryption_error(
+            &encrypted_entry,
+            &EncryptionKeyError::InvalidEncryptionMeta("corrupted".to_owned()),
+        ));
+        assert!(!should_pause_for_encryption_error(
+            &plain_entry,
+            &EncryptionKeyError::MasterKeyUnavailable("kms unavailable".to_owned()),
+        ));
+    }
 
     #[test]
     #[ignore]

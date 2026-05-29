@@ -26,8 +26,8 @@ use trace_event::types::TraceContext;
 
 use crate::store::{
     is_change_set_affect_mem_table, is_property_change_set, load_raft_truncated_state,
-    load_region_state, rlog, Applier, ApplyContext, CustomRaftLog, PeerTag, RaftApplyState,
-    RaftState, RegionIdVer, TERM_KEY,
+    load_region_state, rlog, should_pause_for_encryption_error, Applier, ApplyContext,
+    CustomRaftLog, PeerTag, RaftApplyState, RaftState, RegionIdVer, TERM_KEY,
 };
 
 #[derive(Clone)]
@@ -226,7 +226,24 @@ impl RecoverHandler {
             }
             ctx.exec_log_index = e.get_index();
             ctx.exec_log_term = e.get_term();
-            let req = applier.parse_cmd(e);
+            let req = match applier.parse_cmd(e) {
+                Ok(req) => req,
+                Err(err) if should_pause_for_encryption_error(e, &err) => {
+                    warn!(
+                        "{} defer startup recover at encrypted raft cmd {}; live apply will retry after encryption key becomes ready",
+                        tag,
+                        ctx.exec_log_index;
+                        "err" => %err,
+                    );
+                    return Ok(());
+                }
+                Err(err) => {
+                    return Err(kvengine::Error::ErrOpen(format!(
+                        "{} failed to parse raft cmd at index {}: {}",
+                        tag, ctx.exec_log_index, err
+                    )));
+                }
+            };
             if req.get_header().get_region_epoch().version != shard.ver {
                 continue;
             }
@@ -536,4 +553,38 @@ pub fn apply_custom_log_in_recover(
     debug!("{} apply_custom_log_in_recover", shard.tag(); "log_index" => ctx.exec_log_index);
     let _ = applier.exec_custom_log(&mut ctx, TraceContext::default(), &custom, None)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use cloud_encryption::EncryptionKeyError;
+
+    use super::*;
+    use crate::store::ProposalContext;
+
+    fn new_encrypted_entry() -> eraftpb::Entry {
+        let mut entry = eraftpb::Entry::default();
+        entry.set_context(ProposalContext::ENCRYPTED.to_vec().into());
+        entry
+    }
+
+    #[test]
+    fn test_defer_startup_recover_only_for_encrypted_kms_unavailable_entries() {
+        let encrypted_entry = new_encrypted_entry();
+        assert!(should_pause_for_encryption_error(
+            &encrypted_entry,
+            &EncryptionKeyError::MasterKeyUnavailable("kms unavailable".to_owned()),
+        ));
+
+        assert!(!should_pause_for_encryption_error(
+            &encrypted_entry,
+            &EncryptionKeyError::InvalidEncryptionMeta("corrupted".to_owned()),
+        ));
+
+        let plain_entry = eraftpb::Entry::default();
+        assert!(!should_pause_for_encryption_error(
+            &plain_entry,
+            &EncryptionKeyError::MasterKeyUnavailable("kms unavailable".to_owned()),
+        ));
+    }
 }

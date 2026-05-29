@@ -145,7 +145,16 @@ fn parse_txn_log(tag: &PeerTag, start_ts: u64, commit_ts: u64, entries: &[Entry]
             continue;
         }
         let mut buf = vec![];
-        let req = rfstore::store::parse_raft_cmd(tag, e, None, &mut buf);
+        let req = match rfstore::store::parse_raft_cmd(tag, e, None, &mut buf) {
+            Ok(req) => req,
+            Err(err) => {
+                eprintln!(
+                    "skip raft entry due to parse/decrypt error: tag={} index={} err={}",
+                    tag, e.index, err
+                );
+                continue;
+            }
+        };
         if let Some(cl) = rlog::get_custom_log(&req) {
             match cl.get_type() {
                 rlog::CustomRaftLogType::Prewrite => cl.iterate_lock(|k, v| {

@@ -391,8 +391,13 @@ impl SsTableCore {
             }
         }
         let keyspace_id = ApiV2::get_u32_keyspace_id_by_key(smallest_buf.chunk());
-        let encryption_key =
-            encryption_key.map(|k| k.switch_if_header_mismatch(encryption_ver).unwrap());
+        let encryption_key = match encryption_key {
+            Some(k) => Some(
+                k.switch_if_header_mismatch(encryption_ver)
+                    .map_err(|e| Error::Other(format!("switch encryption key failed: {e}")))?,
+            ),
+            None => None,
+        };
         let core = Self {
             file,
             cache,

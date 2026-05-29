@@ -17,7 +17,7 @@ use std::{
 };
 
 use bytes::BufMut;
-use cloud_encryption::{EncryptionKeyManager, MasterKey};
+use cloud_encryption::{EncryptionKeyManager, KeyspaceRetryState, MasterKey};
 use collections::HashSet;
 use crossbeam::channel::RecvTimeoutError;
 use dashmap::{mapref::entry::Entry, DashMap};
@@ -200,6 +200,24 @@ impl Engine {
             core: Arc::new(core),
             meta_change_listener,
         };
+        let retry_engine = en.clone();
+        en.get_encryption_key_manager()
+            .set_keyspace_retry_checker(Arc::new(move |keyspace_id| {
+                if keyspace_id == txn_types::NULL_KEYSPACE_ID
+                    || keyspace_id == txn_types::DEFAULT_KEYSPACE_ID
+                {
+                    return KeyspaceRetryState::Active;
+                }
+                retry_engine.cluster_gc_states.read(|gc_states| {
+                    if gc_states.keyspace_gc_states.is_empty() {
+                        KeyspaceRetryState::Unknown
+                    } else if gc_states.keyspace_gc_states.contains_key(&keyspace_id) {
+                        KeyspaceRetryState::Active
+                    } else {
+                        KeyspaceRetryState::Inactive
+                    }
+                })
+            }));
         let timer = Instant::now();
         let count = metas.len();
         tikv_util::init_task_local_sync(|| en.load_shards(metas, recoverer, None))?;
@@ -426,7 +444,6 @@ impl EngineCore {
         let test_id_allocator = Arc::new(TestIdAllocator);
         let test_master_key = MasterKey::new(&[1u8; 32]);
         let encryption_key_manager = Arc::new(EncryptionKeyManager::new());
-
         // Use the provided encryption key manager
         let test_security_mgr = Arc::new(SecurityManager::default());
 
