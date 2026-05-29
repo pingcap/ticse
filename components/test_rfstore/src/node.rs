@@ -69,6 +69,7 @@ pub struct NodeCluster {
     simulate_trans: HashMap<u64, SimulateChannelTransport>,
     concurrency_managers: HashMap<u64, ConcurrencyManager>,
     txn_file_lock_resolve_limiters: HashMap<u64, TxnFileLockResolveLimiter>,
+    post_create_coprocessor_host: Option<Box<dyn Fn(u64, &mut CoprocessorHost) + Send + Sync>>,
 }
 
 impl NodeCluster {
@@ -81,7 +82,15 @@ impl NodeCluster {
             simulate_trans: HashMap::default(),
             concurrency_managers: HashMap::default(),
             txn_file_lock_resolve_limiters: HashMap::default(),
+            post_create_coprocessor_host: None,
         }
+    }
+
+    pub fn post_create_coprocessor_host(
+        &mut self,
+        op: Box<dyn Fn(u64, &mut CoprocessorHost) + Send + Sync>,
+    ) {
+        self.post_create_coprocessor_host = Some(op);
     }
 
     pub fn get_node_router(&self, node_id: u64) -> SimulateTransport<LocalReader> {
@@ -140,7 +149,10 @@ impl Simulator for NodeCluster {
             .unwrap_or_else(|e| panic!("failed to bootstrap node id: {}", e));
 
         // Create coprocessor.
-        let coprocessor_host = CoprocessorHost::default();
+        let mut coprocessor_host = CoprocessorHost::default();
+        if let Some(f) = self.post_create_coprocessor_host.as_ref() {
+            f(node_id, &mut coprocessor_host);
+        }
 
         let cm = ConcurrencyManager::new(1.into());
         let cm_clone = cm.clone();
@@ -293,6 +305,13 @@ impl Simulator for NodeCluster {
     fn clear_recv_filters(&mut self, node_id: u64) {
         let mut trans = self.trans.routers.lock().unwrap();
         trans.get_mut(&node_id).unwrap().clear_filters();
+    }
+
+    fn post_create_coprocessor_host(
+        &mut self,
+        op: Box<dyn Fn(u64, &mut CoprocessorHost) + Send + Sync>,
+    ) {
+        self.post_create_coprocessor_host = Some(op);
     }
 
     fn async_read(

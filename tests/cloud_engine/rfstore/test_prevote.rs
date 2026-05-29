@@ -1,12 +1,15 @@
 // Copyright 2026 PingCAP, Inc.
 
 use std::{
-    sync::{Arc, atomic::AtomicBool, mpsc},
+    sync::{Arc, Mutex, mpsc},
     thread,
     time::Duration,
 };
 
-use raft::eraftpb::MessageType;
+use raft::StateRole;
+use raftstore::coprocessor::{
+    BoxRoleObserver, Coprocessor, CoprocessorHost, ObserverContext, RoleChange, RoleObserver,
+};
 use test_pd_client::PdClientExt;
 use test_raftstore::{new_peer, new_region_leader_cmd, new_status_request};
 use test_rfstore::*;
@@ -17,42 +20,38 @@ enum FailureType<'a> {
     Reboot(&'a [u64]),
 }
 
-fn attach_prevote_notifiers<T: Simulator>(
-    cluster: &Cluster<T>,
-    peers: &[u64],
-) -> mpsc::Receiver<()> {
-    // Setup a shared notifier across all candidate peers. Election initiation
-    // is randomized — any peer in the affected partition may start the PreVote
-    // round — so we listen on every peer of interest. Attach as both send and
-    // recv filter: rfstore's PreVote send path is not always observable via
-    // the simulator's send filter, but the receiving peer always sees inbound
-    // PreVote/PreVoteResponse messages.
-    let (tx, rx) = mpsc::channel();
-    for &peer in peers {
-        let make_notifier = |msg_type| {
-            Box::new(MessageTypeNotifier::new(
-                msg_type,
-                tx.clone(),
-                Arc::from(AtomicBool::new(true)),
-            ))
-        };
-        cluster
-            .sim
-            .wl()
-            .add_send_filter(peer, make_notifier(MessageType::MsgRequestPreVote));
-        cluster
-            .sim
-            .wl()
-            .add_send_filter(peer, make_notifier(MessageType::MsgRequestPreVoteResponse));
-        cluster
-            .sim
-            .wl()
-            .add_recv_filter(peer, make_notifier(MessageType::MsgRequestPreVote));
-        cluster
-            .sim
-            .wl()
-            .add_recv_filter(peer, make_notifier(MessageType::MsgRequestPreVoteResponse));
+#[derive(Clone)]
+struct PreCandidateNotifier {
+    notifier: Arc<Mutex<mpsc::Sender<()>>>,
+}
+
+impl Coprocessor for PreCandidateNotifier {}
+
+impl RoleObserver for PreCandidateNotifier {
+    fn on_role_change(&self, _: &mut ObserverContext<'_>, rc: &RoleChange) {
+        if rc.state == StateRole::PreCandidate {
+            let _ = self.notifier.lock().unwrap().send(());
+        }
     }
+}
+
+/// Register an in-process observer that signals every time a peer enters
+/// `StateRole::PreCandidate` (the first step of a PreVote round). This is
+/// deterministic on slow CI because the observer fires synchronously inside
+/// the raft tick handler — no transport, no queue, no race. Must be installed
+/// before `cluster.run()` because coprocessor hosts are created during
+/// `run_node`.
+fn attach_prevote_notifier<T: Simulator>(cluster: &mut Cluster<T>) -> mpsc::Receiver<()> {
+    let (tx, rx) = mpsc::channel();
+    let notifier = PreCandidateNotifier {
+        notifier: Arc::new(Mutex::new(tx)),
+    };
+    cluster.sim.wl().post_create_coprocessor_host(Box::new(
+        move |_node_id, host: &mut CoprocessorHost| {
+            host.registry
+                .register_role_observer(1, BoxRoleObserver::new(notifier.clone()));
+        },
+    ));
     rx
 }
 
@@ -62,8 +61,8 @@ fn test_prevote<T: Simulator>(
     cluster: &mut Cluster<T>,
     failure_type: FailureType<'_>,
     leader_after_failure_id: impl Into<Option<u64>>,
-    detect_during_failure: impl Into<Option<(&'static [u64], bool)>>,
-    detect_during_recovery: impl Into<Option<(&'static [u64], bool)>>,
+    detect_during_failure: impl Into<Option<bool>>,
+    detect_during_recovery: impl Into<Option<bool>>,
 ) {
     cluster.cfg.raft_store.prevote = true;
     // To stable the test, we use a large election timeout to make
@@ -74,21 +73,17 @@ fn test_prevote<T: Simulator>(
     let detect_during_failure = detect_during_failure.into();
     let detect_during_recovery = detect_during_recovery.into();
 
-    // We must start the cluster before adding send filters, otherwise it panics.
+    // Install the PreCandidate observer before run_node so every store sees it.
+    let rx = attach_prevote_notifier(cluster);
+
     cluster.run();
     cluster.pd_client.disable_default_operator();
 
     cluster.must_transfer_leader(1, new_peer(leader_id, 1));
     cluster.must_put(b"k1", b"v1");
 
-    // Determine how to fail.
-    let rx = if let Some((peers, _)) = detect_during_failure {
-        let rx = attach_prevote_notifiers(cluster, peers);
-        debug!("Attached failure prevote notifier.");
-        Some(rx)
-    } else {
-        None
-    };
+    // Drain any signals from setup (initial election, leader transfer).
+    while rx.try_recv().is_ok() {}
 
     match failure_type {
         FailureType::Partition(majority, minority) => {
@@ -99,12 +94,12 @@ fn test_prevote<T: Simulator>(
         }
     };
 
-    if let (Some(rx), Some((_, should_detect))) = (rx, detect_during_failure) {
+    if let Some(should_detect) = detect_during_failure {
         // For positive cases we need a generous budget because rfstore election
-        // can take a long time on slow CI. For negative cases we only need
-        // long enough to be confident no message will arrive.
+        // can take a long time on slow CI. For negative cases we only need long
+        // enough to be confident no signal will arrive.
         let timeout = if should_detect {
-            Duration::from_secs(120)
+            Duration::from_secs(60)
         } else {
             Duration::from_secs(5)
         };
@@ -130,29 +125,23 @@ fn test_prevote<T: Simulator>(
         }
     };
 
-    // Prepare to listen.
-    let rx = if let Some((peers, _)) = detect_during_recovery {
-        let rx = attach_prevote_notifiers(cluster, peers);
-        debug!("Attached recovery prevote notifier.");
-        Some(rx)
-    } else {
-        None
-    };
+    // Drain any post-recovery initial signals (recovering nodes re-enter
+    // PreCandidate on rejoin) so the recovery assertion only observes the
+    // window after the explicit leader transfer.
+    while rx.try_recv().is_ok() {}
 
     if let Some(leader_id) = leader_after_failure_id.into() {
         cluster.must_transfer_leader(1, new_peer(leader_id, 1));
     };
 
-    // Once we see a response on the wire we know a prevote round is happening.
-    if let (Some(rx), Some((_, should_detect))) = (rx, detect_during_failure) {
+    if let Some(should_detect) = detect_during_recovery {
         let timeout = if should_detect {
-            Duration::from_secs(120)
+            Duration::from_secs(60)
         } else {
             Duration::from_secs(5)
         };
         let received = rx.recv_timeout(timeout);
         debug!("Done with recovery prevote notifier, got {:?}", received);
-
         assert_eq!(
             received.is_ok(),
             should_detect,
@@ -167,27 +156,28 @@ fn test_prevote<T: Simulator>(
 #[test]
 fn test_prevote_partition_leader_in_majority_detect_in_majority() {
     let mut cluster = new_node_cluster(0, 5);
-    // Since the leader is in the majority and not rebooted, it sees no prevote.
+    // Since the leader is in the majority and not rebooted, no PreCandidate
+    // transition should happen.
     test_prevote(
         &mut cluster,
         FailureType::Partition(&[1, 2, 3], &[4, 5]),
         None,
-        (&[1u64][..], false),
-        (&[1u64][..], false),
+        false,
+        false,
     );
 }
 
 #[test]
 fn test_prevote_partition_leader_in_majority_detect_in_minority() {
     let mut cluster = new_node_cluster(0, 5);
-    // The minority [4, 5] is cut off and runs a PreVote round. Listen on all
-    // peers — rfstore's PreVote path is not always observable on the isolated
-    // sender via the simulator send filter.
+    // The minority [4, 5] is cut off; one of them campaigns and enters
+    // PreCandidate. The cluster-wide RoleObserver catches the transition
+    // wherever it happens.
     test_prevote(
         &mut cluster,
         FailureType::Partition(&[1, 2, 3], &[4, 5]),
         None,
-        (&[1u64, 2, 3, 4, 5][..], true),
+        true,
         None,
     );
 }
@@ -195,13 +185,12 @@ fn test_prevote_partition_leader_in_majority_detect_in_minority() {
 #[test]
 fn test_prevote_partition_leader_in_minority_detect_in_majority() {
     let mut cluster = new_node_cluster(0, 5);
-    // The majority [3, 4, 5] elects a new leader via PreVote. Listen on all
-    // peers — election initiator is randomized.
+    // The majority [3, 4, 5] elects a new leader via PreVote.
     test_prevote(
         &mut cluster,
         FailureType::Partition(&[1, 2], &[3, 4, 5]),
         None,
-        (&[1u64, 2, 3, 4, 5][..], true),
+        true,
         None,
     );
 }
@@ -210,15 +199,12 @@ fn test_prevote_partition_leader_in_minority_detect_in_majority() {
 fn test_prevote_partition_leader_in_minority_detect_in_minority() {
     let mut cluster = new_node_cluster(0, 5);
     // Overlapping partition: the leader's side [1, 2, 3] retains majority,
-    // [3, 4, 5] forms a parallel quorum. Listen on every peer — rfstore may
-    // route some PreVote messages through paths the simulator's send filter
-    // can only observe on the actual sender, and the election initiator is
-    // randomized.
+    // [3, 4, 5] forms a parallel quorum and campaigns.
     test_prevote(
         &mut cluster,
         FailureType::Partition(&[1, 2, 3], &[3, 4, 5]),
         None,
-        (&[1u64, 2, 3, 4, 5][..], true),
+        true,
         None,
     );
 }
@@ -227,28 +213,21 @@ fn test_prevote_partition_leader_in_minority_detect_in_minority() {
 fn test_prevote_reboot_majority_followers() {
     let mut cluster = new_node_cluster(0, 5);
     // After rebooting [3, 4, 5], the surviving peers [1, 2] lose quorum and
-    // attempt PreVote. Listen on all peers so we catch the round wherever it
-    // surfaces.
-    test_prevote(
-        &mut cluster,
-        FailureType::Reboot(&[3, 4, 5]),
-        1,
-        (&[1u64, 2, 3, 4, 5][..], true),
-        None,
-    );
+    // attempt PreVote.
+    test_prevote(&mut cluster, FailureType::Reboot(&[3, 4, 5]), 1, true, None);
 }
 
 #[test]
 fn test_prevote_reboot_minority_followers() {
     let mut cluster = new_node_cluster(0, 5);
     // Rebooting only the minority [4, 5] leaves [1, 2, 3] healthy; the
-    // leader keeps serving and no PreVote should fire on peer 2.
+    // leader keeps serving and no PreCandidate transition should fire.
     test_prevote(
         &mut cluster,
         FailureType::Reboot(&[4, 5]),
         None,
-        (&[2u64][..], false),
-        (&[2u64][..], false),
+        false,
+        false,
     );
 }
 
@@ -323,10 +302,9 @@ fn test_create_peer_from_pre_vote() {
     let pd_client = Arc::clone(&cluster.pd_client);
     pd_client.disable_default_operator();
 
+    let rx = attach_prevote_notifier(&mut cluster);
     let r1 = cluster.run_conf_change();
     cluster.must_put(b"k1", b"v1");
-
-    let rx = attach_prevote_notifiers(&cluster, &[1]);
     cluster.add_send_filter(IsolationFilterFactory::new(2));
     pd_client.must_add_peer(r1, new_peer(2, 2));
 

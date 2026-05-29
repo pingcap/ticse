@@ -98,6 +98,10 @@ pub trait Simulator {
     fn clear_send_filters(&mut self, node_id: u64);
     fn add_recv_filter(&mut self, node_id: u64, filter: Box<dyn Filter>);
     fn clear_recv_filters(&mut self, node_id: u64);
+    fn post_create_coprocessor_host(
+        &mut self,
+        op: Box<dyn Fn(u64, &mut raftstore::coprocessor::CoprocessorHost) + Send + Sync>,
+    );
 
     fn call_command(&self, request: RaftCmdRequest, timeout: Duration) -> Result<RaftCmdResponse> {
         let node_id = request.get_header().get_peer().get_store_id();
