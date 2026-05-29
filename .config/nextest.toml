@@ -19,6 +19,13 @@ test-group = 'unsafe-recover-clear'
 filter = 'test(transaction::ia) | test(ia_file::test_read) | test(test_native_br::test_backup_pessimistic_lock)'
 retries = 3
 
+# Restore-keyspace tests run a long multi-step pipeline (backup, compaction,
+# restore, lock resolution) and routinely exceed the default 3m budget on
+# slow CI runners. Give them 10m before nextest kills them.
+[[profile.ci.overrides]]
+filter = 'test(native_backup::limiter::test_restore_keyspace_throughput_limit) | test(native_backup::restore_keyspace::test_restore_keyspace_with_archive) | test(native_backup::restore_keyspace::test_restore_packed_backup)'
+slow-timeout = { period = "60s", terminate-after = 10 } # Timeout 10m.
+
 [profile.random]
 retries = 0
 fail-fast = false
