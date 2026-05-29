@@ -26,7 +26,7 @@ use tikv_util::{
 use crate::{
     IoContext,
     ia::{
-        flow_control::IaIoRateLimiter,
+        flow_control::{IA_IO_RATE_LIMITER_REFILL_PERIOD_DEF, IaIoRateLimiter},
         manager::{IaManagerOptions, QueueOptions},
         types::SegmentHandle,
     },
@@ -428,6 +428,7 @@ pub struct IaManagerOptionsBuilder {
     sync_read_timeout: Option<Duration>,
     remote_read_max_throughput: Option<ReadableSize>,
     local_write_max_throughput: Option<ReadableSize>,
+    io_rate_limiter_refill_period: Option<Duration>,
 }
 
 impl IaManagerOptionsBuilder {
@@ -489,6 +490,11 @@ impl IaManagerOptionsBuilder {
         self
     }
 
+    pub fn io_rate_limiter_refill_period(mut self, refill_period: Duration) -> Self {
+        self.io_rate_limiter_refill_period = Some(refill_period);
+        self
+    }
+
     #[cfg(any(test, feature = "testexport"))]
     pub fn disable_sync_read(mut self) -> Self {
         self.disable_sync_read = true;
@@ -511,6 +517,14 @@ impl IaManagerOptionsBuilder {
         let cache_cap_to_total_data_size_ratio = self
             .cache_cap_to_total_data_size_ratio
             .unwrap_or(IA_CACHE_CAP_TO_TOTAL_DATA_SIZE_RATIO_DEF);
+        let io_rate_limiter_refill_period = self
+            .io_rate_limiter_refill_period
+            .unwrap_or(IA_IO_RATE_LIMITER_REFILL_PERIOD_DEF);
+        if io_rate_limiter_refill_period.is_zero() {
+            return Err(Error::IaMgr(
+                "IA IO rate limiter refill period must be positive".to_string(),
+            ));
+        }
 
         let mut options = IaManagerOptions {
             small_queue: QueueOptions::default(),
@@ -534,6 +548,7 @@ impl IaManagerOptionsBuilder {
             local_write_max_throughput: self
                 .local_write_max_throughput
                 .unwrap_or(IA_LOCAL_WRITE_MAX_THROUGHPUT_DEF),
+            io_rate_limiter_refill_period,
         };
         let cap = self.capacity.take().unwrap_or_default();
         cap.build_options(&mut options)?;
@@ -578,6 +593,7 @@ pub struct IaConfig {
     pub auto_ia_check_interval: ReadableDuration,
     pub remote_read_max_throughput: ReadableSize,
     pub local_write_max_throughput: ReadableSize,
+    pub io_rate_limiter_refill_period: ReadableDuration,
 }
 
 impl Default for IaConfig {
@@ -599,6 +615,7 @@ impl Default for IaConfig {
             auto_ia_check_interval: ReadableDuration(AUTO_IA_CHECK_INTERVAL_DEF),
             remote_read_max_throughput: IA_REMOTE_READ_MAX_THROUGHPUT_DEF,
             local_write_max_throughput: IA_LOCAL_WRITE_MAX_THROUGHPUT_DEF,
+            io_rate_limiter_refill_period: ReadableDuration(IA_IO_RATE_LIMITER_REFILL_PERIOD_DEF),
         }
     }
 }
@@ -627,6 +644,7 @@ impl IaConfig {
             )
             .remote_read_max_throughput(self.remote_read_max_throughput)
             .local_write_max_throughput(self.local_write_max_throughput)
+            .io_rate_limiter_refill_period(self.io_rate_limiter_refill_period.0)
             .build()
     }
 
@@ -778,5 +796,20 @@ mod tests {
         );
         ia_cap.build_options(&mut options).unwrap();
         println!("options for MemoryAndDiskCap(10%+10%): {:?}", options);
+    }
+
+    #[test]
+    fn test_ia_io_rate_limiter_default_refill_period_is_locked() {
+        let cfg = IaConfig::default();
+        assert_eq!(
+            cfg.io_rate_limiter_refill_period,
+            ReadableDuration::millis(100)
+        );
+
+        let options = IaManagerOptionsBuilder::default().build().unwrap();
+        assert_eq!(
+            options.io_rate_limiter_refill_period,
+            IA_IO_RATE_LIMITER_REFILL_PERIOD_DEF
+        );
     }
 }

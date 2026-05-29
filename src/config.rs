@@ -4403,6 +4403,25 @@ mod tests {
         assert_eq!(local_write_max_throughput, ReadableSize::mb(64));
 
         cfg_controller
+            .update_config("kvengine.ia.io-rate-limiter-refill-period", "200ms")
+            .unwrap();
+
+        let change = rx.recv().unwrap();
+        let Some(ConfigValue::Module(ia_change)) = change.get("ia") else {
+            panic!("expect ia change, got {:?}", change);
+        };
+        let io_rate_limiter_refill_period: ReadableDuration = ia_change
+            .get("io_rate_limiter_refill_period")
+            .expect("expect io_rate_limiter_refill_period")
+            .clone()
+            .into();
+        assert_eq!(io_rate_limiter_refill_period, ReadableDuration::millis(200));
+
+        cfg_controller
+            .update_config("kvengine.ia.io-rate-limiter-refill-period", "0ms")
+            .unwrap_err();
+
+        cfg_controller
             .update_config("kvengine.ia.mem-cap", "1GB")
             .unwrap_err();
     }
