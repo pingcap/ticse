@@ -3242,7 +3242,7 @@ impl ClusterTxnClient {
             .await
             {
                 Ok(Ok(kvs)) => return Ok(kvs),
-                Ok(Err(err)) if Self::is_kv_error_retryable(&tag, &err) => {
+                Ok(Err(err)) if Self::is_kv_error_retryable(&tag, &err, None) => {
                     self.log_kv_error(&tag, &err);
                     last_error = Some(err);
                     tokio::time::sleep(Duration::from_millis(200)).await;
@@ -3277,7 +3277,12 @@ impl ClusterTxnClient {
         Ok(())
     }
 
-    pub async fn kv_mutate(&self, muts: Vec<Mutation>, timeout: Duration) -> Result<()> {
+    pub async fn kv_mutate(
+        &self,
+        muts: Vec<Mutation>,
+        timeout: Duration,
+        opts: KvMutateOptions,
+    ) -> Result<()> {
         assert!(!muts.is_empty());
         let tag = self.tag_from_key("kv_mutate", muts[0].get_key());
         let muts: Vec<TxnMutation> = muts
@@ -3304,7 +3309,13 @@ impl ClusterTxnClient {
                 .await
             {
                 Ok(_) => return Ok(()),
-                Err(err) if Self::is_kv_error_retryable(&tag, &err) => {
+                Err(err)
+                    if Self::is_kv_error_retryable(
+                        &tag,
+                        &err,
+                        Some(opts.undetermined_error_retryable),
+                    ) =>
+                {
                     self.log_kv_error(&tag, &err);
                     last_error = Some(err);
                     tokio::time::sleep(Duration::from_millis(200)).await;
@@ -3329,7 +3340,7 @@ impl ClusterTxnClient {
         let is_error_retryable = |err: &tikv_client::Error| {
             // Will get `MultipleKeyErrors` when region version not match.
             matches!(err, tikv_client::Error::MultipleKeyErrors(_))
-                || Self::is_kv_error_retryable(&tag, err)
+                || Self::is_kv_error_retryable(&tag, err, None)
         };
 
         let start_time = Instant::now();
@@ -3356,20 +3367,28 @@ impl ClusterTxnClient {
         Err(last_error.unwrap().into())
     }
 
-    pub(crate) fn is_kv_error_retryable(tag: &str, err: &tikv_client::Error) -> bool {
+    // `undetermined_error_retryable` is meaningful for transactional writes.
+    pub(crate) fn is_kv_error_retryable(
+        tag: &str,
+        err: &tikv_client::Error,
+        undetermined_error_retryable: Option<bool>,
+    ) -> bool {
         match err {
             tikv_client::Error::Grpc(_)
             | tikv_client::Error::GrpcAPI(_)
             | tikv_client::Error::Channel(_) => true,
             tikv_client::Error::RegionError(_) => true,
             tikv_client::Error::PessimisticLockError { inner, .. } => {
-                Self::is_kv_error_retryable(tag, inner)
+                Self::is_kv_error_retryable(tag, inner, undetermined_error_retryable)
             }
             tikv_client::Error::MultipleKeyErrors(key_errors) => key_errors
                 .iter()
-                .all(|err| Self::is_kv_error_retryable(tag, err)),
+                .all(|err| Self::is_kv_error_retryable(tag, err, undetermined_error_retryable)),
             tikv_client::Error::KeyError(_) => Self::is_key_error_retryable(tag, err),
             tikv_client::Error::ResolveLockError(_) => true,
+            tikv_client::Error::UndeterminedError(_) => {
+                undetermined_error_retryable.unwrap_or(false)
+            }
             _ => false,
         }
     }
@@ -3445,6 +3464,20 @@ impl ClusterTxnClient {
             region.get_id(),
             region.get_region_epoch().get_version()
         )
+    }
+}
+
+#[derive(Default, Clone, Copy)]
+pub struct KvMutateOptions {
+    // Set to true when the mutation is idempotent.
+    pub undetermined_error_retryable: bool,
+}
+
+impl KvMutateOptions {
+    pub fn idempotent() -> Self {
+        Self {
+            undetermined_error_retryable: true,
+        }
     }
 }
 
