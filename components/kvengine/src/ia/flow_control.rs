@@ -1,10 +1,8 @@
 // Copyright 2026 PingCAP, Inc.
 
-use std::{
-    sync::{Arc, Mutex},
-    time::Duration,
-};
+use std::{sync::Arc, time::Duration};
 
+use parking_lot::Mutex;
 use tikv_util::{
     config::{ReadableDuration, ReadableSize},
     time::Limiter,
@@ -86,11 +84,11 @@ impl SharedIaIoLimiter {
     }
 
     fn limiter(&self) -> Arc<Limiter> {
-        self.state.lock().unwrap().limiter.clone()
+        self.state.lock().limiter.clone()
     }
 
     fn update_max_throughput(&self, name: &str, max_throughput: ReadableSize) {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock();
         let speed_limit = IaIoRateLimiter::speed_limit(max_throughput);
         let old_speed_limit = state.limiter.speed_limit();
         state.max_throughput = max_throughput;
@@ -107,7 +105,7 @@ impl SharedIaIoLimiter {
     }
 
     fn update_refill_period(&self, name: &str, refill_period: Duration) {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock();
         if state.refill_period == refill_period {
             return;
         }
@@ -134,7 +132,7 @@ impl SharedIaIoLimiter {
 
     #[cfg(test)]
     fn refill_period(&self) -> Duration {
-        self.state.lock().unwrap().refill_period
+        self.state.lock().refill_period
     }
 
     #[cfg(test)]
@@ -210,13 +208,14 @@ impl IaIoRateLimiter {
     pub(crate) fn throttle_local_write(&self, bytes: u64) -> IaIoCharge {
         let limiter = self.local_write.limiter();
         let duration = limiter.consume_duration(bytes as usize);
+        let charge = IaIoCharge::new(limiter, IaIoType::LocalWrite, bytes);
         if !duration.is_zero() {
             std::thread::sleep(duration);
             ENGINE_IA_IO_THROTTLE_DURATION
                 .local_write
                 .observe(duration.as_secs_f64());
         }
-        IaIoCharge::new(limiter, IaIoType::LocalWrite, bytes)
+        charge
     }
 
     fn new_limiter(max_throughput: ReadableSize, refill_period: Duration) -> Arc<Limiter> {
