@@ -199,25 +199,43 @@ pub fn scan_locks_from_storage(
     end_key: Option<&[u8]>,
     limit: usize,
 ) -> (Vec<(Key, Lock)>, bool) {
-    let leader = cluster.leader_of_region(region.id).unwrap();
-    let fresh_epoch = cluster
-        .get_pd_client()
-        .get_region(&encode_bytes(&region.raw_start))
-        .unwrap()
-        .take_region_epoch();
-    let mut raftkv = cluster
-        .get_raft_kv(cluster.get_server_node_id(leader.store_id).unwrap())
-        .unwrap();
-    let snap_ctx = SnapContext {
-        pb_ctx: &kvrpcpb::Context {
-            region_id: region.id,
-            region_epoch: Some(fresh_epoch).into(),
-            peer: Some(leader.clone()).into(),
-            ..Default::default()
-        },
-        ..Default::default()
+    // Both the leader and the region epoch can move between when the test
+    // captured the cached `RawRegion` and when this snapshot fires. Re-fetch
+    // both on each attempt and retry until the snapshot succeeds.
+    let snapshot = {
+        let timer = std::time::Instant::now();
+        loop {
+            let leader = cluster.leader_of_region(region.id).unwrap();
+            let fresh_epoch = cluster
+                .get_pd_client()
+                .get_region(&encode_bytes(&region.raw_start))
+                .unwrap()
+                .take_region_epoch();
+            let mut raftkv = cluster
+                .get_raft_kv(cluster.get_server_node_id(leader.store_id).unwrap())
+                .unwrap();
+            let snap_ctx = SnapContext {
+                pb_ctx: &kvrpcpb::Context {
+                    region_id: region.id,
+                    region_epoch: Some(fresh_epoch).into(),
+                    peer: Some(leader.clone()).into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            match raftkv.snapshot(snap_ctx) {
+                Ok(s) => break s,
+                Err(e) => {
+                    assert!(
+                        timer.elapsed() < Duration::from_secs(10),
+                        "scan_locks_from_storage snapshot kept failing: {:?}",
+                        e
+                    );
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            }
+        }
     };
-    let snapshot = raftkv.snapshot(snap_ctx).unwrap();
     let mut reader = CloudReader::new(snapshot.get_kvengine_snap().unwrap().clone(), false);
     let (locks, has_remain) = reader
         .scan_locks_from_storage(
