@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use online_config::{ConfigChange, ConfigManager, ConfigValue, OnlineConfig, Result as CfgResult};
 use slog_global::warn;
-use tikv_util::config::{ReadableSize, VersionTrack};
+use tikv_util::config::VersionTrack;
 
 use crate::{config::Config as KvEngineConfig, context::IaCtx};
 
@@ -71,7 +71,8 @@ impl ConfigManager for KvEngineConfigManager {
             match &self.ia_ctx {
                 IaCtx::Enabled(ia_mgr, _) => {
                     if mem_cap_changed || disk_cap_changed {
-                        ia_mgr.update_cache_capacity(new_config.ia.mem_cap, new_config.ia.disk_cap)?;
+                        ia_mgr
+                            .update_cache_capacity(new_config.ia.mem_cap, new_config.ia.disk_cap)?;
                     }
                     if let Some(max_throughput) = remote_read_max_throughput {
                         ia_mgr.update_remote_read_rate_limit(max_throughput);
