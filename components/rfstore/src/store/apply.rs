@@ -1764,7 +1764,9 @@ impl Applier {
         assert!(self.apply_state.applied_index <= reg.apply_state.applied_index);
         self.term = reg.term;
         self.clear_all_commands_as_stale();
+        let peer_leadership_state = self.peer_leadership_state.clone();
         *self = Applier::new_from_reg(reg);
+        self.peer_leadership_state = peer_leadership_state;
     }
 
     pub(crate) fn destroy(&mut self) {

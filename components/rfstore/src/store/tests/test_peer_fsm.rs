@@ -2,7 +2,7 @@
 
 use std::{
     collections::VecDeque,
-    sync::{atomic::Ordering, mpsc},
+    sync::{atomic::Ordering, mpsc, Arc},
     time::Duration,
 };
 
@@ -1246,6 +1246,32 @@ fn test_apply_change_with_stale_leadership_state_returns_not_leader() {
 
     let err = rx.try_recv().expect("callback should be invoked");
     assert!(err.has_not_leader(), "expected NotLeader, got: {:?}", err);
+}
+
+#[test]
+fn test_registration_preserves_peer_leadership_state() {
+    test_util::init_log_for_test();
+    let (fsm, _raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
+    let (engines, _apply_tmp_dir) = new_test_engines();
+    let mut apply_ctx = ApplyContext::new(engines.kv, None, None);
+    let mut applier = Applier::new_from_peer(&fsm);
+    let peer_leadership_state = applier.peer_leadership_state.clone();
+    let leader_state = new_leadership_state(true);
+    peer_leadership_state.store(leader_state, Ordering::Release);
+
+    applier.handle_msg(
+        &mut apply_ctx,
+        ApplyMsg::Registration(MsgRegistration::new(&fsm.peer)),
+    );
+
+    assert!(Arc::ptr_eq(
+        &peer_leadership_state,
+        &applier.peer_leadership_state
+    ));
+    assert_eq!(
+        applier.peer_leadership_state.load(Ordering::Acquire),
+        leader_state
+    );
 }
 
 #[rstest]
