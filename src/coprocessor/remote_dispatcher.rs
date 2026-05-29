@@ -1098,6 +1098,34 @@ mod tests {
 
     use super::*;
 
+    #[allow(clippy::too_many_arguments)]
+    fn test_kvengine_cfg(
+        remote_worker_addr: &str,
+        remote_cop_addr: &str,
+        min_blocks_size: usize,
+        num_ranges: usize,
+        min_process_duration: Duration,
+        load_aware: bool,
+        idle_threshold: f64,
+        busy_threshold: f64,
+        force_blocks_size: usize,
+        force_num_ranges: usize,
+    ) -> Arc<VersionTrack<KvEngineConfig>> {
+        Arc::new(VersionTrack::new(KvEngineConfig {
+            remote_worker_addr: remote_worker_addr.to_string(),
+            remote_coprocessor_addr: remote_cop_addr.to_string(),
+            remote_coprocessor_min_blocks_size: min_blocks_size,
+            remote_coprocessor_num_ranges: num_ranges,
+            remote_coprocessor_min_process_duration: ReadableDuration(min_process_duration),
+            remote_coprocessor_load_aware: load_aware,
+            remote_coprocessor_load_aware_idle_threshold: idle_threshold,
+            remote_coprocessor_load_aware_busy_threshold: busy_threshold,
+            remote_coprocessor_load_aware_force_blocks_size: force_blocks_size,
+            remote_coprocessor_load_aware_force_num_ranges: force_num_ranges,
+            ..KvEngineConfig::default()
+        }))
+    }
+
     #[test]
     fn test_remote_cop_coded() {
         let cop_req = b"cop_req".to_vec();
@@ -1272,22 +1300,23 @@ mod tests {
     fn test_load_aware_remote_offload_uses_cpu_hysteresis() {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let remote_ctx = RemoteContext::new(
-            "a".to_string(),
-            "b".to_string(),
-            100,
-            2,
-            Duration::from_millis(10),
-            true,
-            0.3,
-            0.5,
-            400,
-            4,
+            test_kvengine_cfg(
+                "a",
+                "b",
+                100,
+                2,
+                Duration::from_millis(10),
+                true,
+                0.3,
+                0.5,
+                400,
+                4,
+            ),
             Arc::new(security::SecurityManager::default()),
             runtime.handle().clone(),
             None,
             String::new(),
-        )
-        .unwrap();
+        );
 
         remote_ctx.set_total_cpu_ratio_for_test(0.20);
         assert_eq!(
@@ -1334,22 +1363,23 @@ mod tests {
     fn test_load_aware_remote_offload_force_offload_and_fallback() {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let remote_ctx = RemoteContext::new(
-            "a".to_string(),
-            "b".to_string(),
-            100,
-            2,
-            Duration::from_millis(10),
-            true,
-            0.3,
-            0.5,
-            400,
-            4,
+            test_kvengine_cfg(
+                "a",
+                "b",
+                100,
+                2,
+                Duration::from_millis(10),
+                true,
+                0.3,
+                0.5,
+                400,
+                4,
+            ),
             Arc::new(security::SecurityManager::default()),
             runtime.handle().clone(),
             None,
             String::new(),
-        )
-        .unwrap();
+        );
 
         remote_ctx.set_total_cpu_ratio_for_test(0.20);
         assert_eq!(
@@ -1373,22 +1403,23 @@ mod tests {
         assert_eq!(remote_ctx.refresh_load_state(), RemoteLoadState::Undecided);
 
         let no_signal_ctx = RemoteContext::new(
-            "a".to_string(),
-            "b".to_string(),
-            100,
-            2,
-            Duration::from_millis(10),
-            true,
-            0.3,
-            0.5,
-            400,
-            4,
+            test_kvengine_cfg(
+                "a",
+                "b",
+                100,
+                2,
+                Duration::from_millis(10),
+                true,
+                0.3,
+                0.5,
+                400,
+                4,
+            ),
             Arc::new(security::SecurityManager::default()),
             runtime.handle().clone(),
             None,
             String::new(),
-        )
-        .unwrap();
+        );
         no_signal_ctx.set_total_cpu_ratio_unavailable_for_test();
         assert_eq!(
             no_signal_ctx.remote_decision_for_request(200, 1),
@@ -1404,22 +1435,23 @@ mod tests {
     fn test_load_aware_remote_offload_force_offload_by_num_ranges() {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let remote_ctx = RemoteContext::new(
-            "a".to_string(),
-            "b".to_string(),
-            100,
-            2,
-            Duration::from_millis(10),
-            true,
-            0.3,
-            0.5,
-            400,
-            4,
+            test_kvengine_cfg(
+                "a",
+                "b",
+                100,
+                2,
+                Duration::from_millis(10),
+                true,
+                0.3,
+                0.5,
+                400,
+                4,
+            ),
             Arc::new(security::SecurityManager::default()),
             runtime.handle().clone(),
             None,
             String::new(),
-        )
-        .unwrap();
+        );
 
         remote_ctx.set_total_cpu_ratio_for_test(0.20);
         assert_eq!(
@@ -1436,22 +1468,23 @@ mod tests {
         resource_control_config.stats_interval = ReadableDuration(Duration::from_secs(1));
         let resource_controller = ResourceController::new(resource_control_config.clone());
         let remote_ctx = RemoteContext::new(
-            "a".to_string(),
-            "b".to_string(),
-            100,
-            2,
-            Duration::from_millis(10),
-            true,
-            0.3,
-            0.5,
-            400,
-            4,
+            test_kvengine_cfg(
+                "a",
+                "b",
+                100,
+                2,
+                Duration::from_millis(10),
+                true,
+                0.3,
+                0.5,
+                400,
+                4,
+            ),
             Arc::new(security::SecurityManager::default()),
             runtime.handle().clone(),
             Some(resource_controller.total_cpu_monitor()),
             String::new(),
-        )
-        .unwrap();
+        );
         let total_cpu_subscriber = TotalCpuSubscriber::new(
             resource_controller.total_cpu_monitor(),
             resource_control_config.clone(),
@@ -1538,22 +1571,23 @@ mod tests {
     fn test_estimate_remote_dispatch_extra_bytes_skips_static_local_requests() {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let remote_ctx = RemoteContext::new(
-            "a".to_string(),
-            "b".to_string(),
-            100,
-            2,
-            Duration::from_millis(10),
-            true,
-            0.3,
-            0.5,
-            400,
-            4,
+            test_kvengine_cfg(
+                "a",
+                "b",
+                100,
+                2,
+                Duration::from_millis(10),
+                true,
+                0.3,
+                0.5,
+                400,
+                4,
+            ),
             Arc::new(security::SecurityManager::default()),
             runtime.handle().clone(),
             None,
             String::new(),
-        )
-        .unwrap();
+        );
 
         let req_ctx = ReqContext::default_for_test();
 
