@@ -29,6 +29,7 @@ use crate::{
     },
     error::{Error, SharedError},
     metrics::{NATIVE_BR_BACKUP_BATCH_SIZE, NATIVE_BR_BACKUP_ERROR, NATIVE_BR_BACKUP_SUCCESS},
+    pd_meta::{PdMetaProvider, PdMetaWatchCache},
 };
 
 pub const DEFAULT_TIMEOUT_INSTANT_BACKUP: ReadableDuration = ReadableDuration::secs(60);
@@ -181,6 +182,7 @@ struct BackupRunner {
     last_backup_time: Instant, // The `backup_time` of last batch.
     last_backup_ts: u64,       // The `backup_ts` of last successful backup.
     last_backup_meta: Option<ClusterBackupMeta>,
+    pd_meta_provider: Option<Arc<dyn PdMetaProvider>>,
 
     pending_reqs: Vec<BackupRequest>,
     pending_batches: Vec<BackupBatch>,
@@ -195,6 +197,21 @@ impl BackupRunner {
         periodic_backup_interval: Duration,
         batch_interval: Duration,
     ) -> Self {
+        let pd_meta_provider = if config.backup_pd_meta_watch_cache_enabled {
+            match PdMetaWatchCache::start(config.clone(), pd_client.clone()) {
+                Ok(provider) => {
+                    info!("backup worker: PD meta watch cache enabled");
+                    Some(provider as Arc<dyn PdMetaProvider>)
+                }
+                Err(err) => {
+                    warn!("backup worker: failed to enable PD meta watch cache"; "err" => ?err);
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
         Self {
             config,
             pd_client,
@@ -203,6 +220,7 @@ impl BackupRunner {
             last_backup_time: Instant::now() - MIN_BACKUP_INTERVAL,
             last_backup_ts: 0,
             last_backup_meta: None,
+            pd_meta_provider,
             pending_reqs: vec![],
             pending_batches: vec![],
             stop: false,
@@ -324,13 +342,14 @@ impl BackupRunner {
         }
 
         info!("backup worker: start backup"; "backup_ts" => backup_ts);
-        let res = backup::backup_cluster_with_ts(
+        let res = backup::backup_cluster_with_ts_and_pd_meta_provider(
             self.config.clone(),
             BackupType::Lightweight,
             "".to_string(),
             self.pd_client.as_ref(),
             backup_ts,
             self.last_backup_meta.clone(),
+            self.pd_meta_provider.as_deref(),
         );
         self.handle_backup_result(backup_ts, res, batch);
     }
