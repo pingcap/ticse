@@ -3242,7 +3242,7 @@ impl ClusterTxnClient {
             .await
             {
                 Ok(Ok(kvs)) => return Ok(kvs),
-                Ok(Err(err)) if Self::is_kv_error_retryable(&tag, &err, None) => {
+                Ok(Err(err)) if Self::is_kv_error_retryable(&tag, &err, false) => {
                     self.log_kv_error(&tag, &err);
                     last_error = Some(err);
                     tokio::time::sleep(Duration::from_millis(200)).await;
@@ -3310,11 +3310,7 @@ impl ClusterTxnClient {
             {
                 Ok(_) => return Ok(()),
                 Err(err)
-                    if Self::is_kv_error_retryable(
-                        &tag,
-                        &err,
-                        Some(opts.retry_undetermined_error),
-                    ) =>
+                    if Self::is_kv_error_retryable(&tag, &err, opts.retry_undetermined_error) =>
                 {
                     self.log_kv_error(&tag, &err);
                     last_error = Some(err);
@@ -3340,7 +3336,7 @@ impl ClusterTxnClient {
         let is_error_retryable = |err: &tikv_client::Error| {
             // Will get `MultipleKeyErrors` when region version not match.
             matches!(err, tikv_client::Error::MultipleKeyErrors(_))
-                || Self::is_kv_error_retryable(&tag, err, None)
+                || Self::is_kv_error_retryable(&tag, err, false)
         };
 
         let start_time = Instant::now();
@@ -3371,7 +3367,7 @@ impl ClusterTxnClient {
     pub(crate) fn is_kv_error_retryable(
         tag: &str,
         err: &tikv_client::Error,
-        retry_undetermined_error: Option<bool>,
+        retry_undetermined_error: bool,
     ) -> bool {
         match err {
             tikv_client::Error::Grpc(_)
@@ -3386,7 +3382,7 @@ impl ClusterTxnClient {
                 .all(|err| Self::is_kv_error_retryable(tag, err, retry_undetermined_error)),
             tikv_client::Error::KeyError(_) => Self::is_key_error_retryable(tag, err),
             tikv_client::Error::ResolveLockError(_) => true,
-            tikv_client::Error::UndeterminedError(_) => retry_undetermined_error.unwrap_or(false),
+            tikv_client::Error::UndeterminedError(_) => retry_undetermined_error,
             _ => false,
         }
     }
