@@ -156,7 +156,27 @@ pub(crate) enum ApplyMsg {
         cmd: ChangeObserver,
         region_epoch: metapb::RegionEpoch,
         cb: Callback,
+        leadership_state: u64,
     },
+}
+
+const LEADERSHIP_STATE_LEADER: u64 = 1;
+
+pub(crate) fn new_leadership_state(is_leader: bool) -> u64 {
+    if is_leader {
+        LEADERSHIP_STATE_LEADER
+    } else {
+        0
+    }
+}
+
+pub(crate) fn next_leadership_state(current: u64, is_leader: bool) -> u64 {
+    let next_generation = (current & !LEADERSHIP_STATE_LEADER).wrapping_add(2);
+    next_generation | new_leadership_state(is_leader)
+}
+
+pub(crate) fn leadership_state_is_leader(state: u64) -> bool {
+    state & LEADERSHIP_STATE_LEADER != 0
 }
 
 impl ApplyMsg {

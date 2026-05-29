@@ -7,7 +7,10 @@ use std::{
     fmt::{self, Debug, Formatter},
     mem,
     ops::RangeBounds,
-    sync::Arc,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
     time::Duration,
     vec::Drain,
 };
@@ -305,6 +308,7 @@ pub struct Applier {
     pub(crate) prepared_change_sets: HashMap<u64, kvengine::ChangeSet>,
 
     pub(crate) role: raft::StateRole,
+    pub(crate) peer_leadership_state: Arc<AtomicU64>,
 
     mem_table_state: Option<MemTableState>,
 
@@ -414,6 +418,7 @@ impl Applier {
             scheduled_change_sets: VecDeque::new(),
             prepared_change_sets: HashMap::new(),
             role: raft::StateRole::Follower,
+            peer_leadership_state: Arc::new(AtomicU64::new(new_leadership_state(false))),
             mem_table_state: None,
             last_property_term: 0,
             buckets: None,
@@ -2079,8 +2084,21 @@ impl Applier {
         cmd: ChangeObserver,
         region_epoch: metapb::RegionEpoch,
         cb: Callback,
+        leadership_state: u64,
     ) {
         let ChangeObserver { region_id, ty } = cmd;
+
+        if !self.is_leader()
+            || self.peer_leadership_state.load(Ordering::Acquire) != leadership_state
+            || !leadership_state_is_leader(leadership_state)
+        {
+            cb.invoke_read(ReadResponse {
+                response: cmd_resp::new_error(Error::NotLeader(region_id, None)),
+                snapshot: None,
+                txn_extra_op: TxnExtraOp::Noop,
+            });
+            return;
+        }
 
         let is_stale_cmd = match ty {
             ObserverType::Cdc(ObserveHandle { id, .. }) => self.observe_info.cdc_id.id > id,
@@ -2229,8 +2247,9 @@ impl Applier {
                 cmd,
                 region_epoch,
                 cb,
+                leadership_state,
             } => {
-                self.handle_change(ctx, cmd, region_epoch, cb);
+                self.handle_change(ctx, cmd, region_epoch, cb, leadership_state);
             }
         }
         self.update_lock_cache_metrics();

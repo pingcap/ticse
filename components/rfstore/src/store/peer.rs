@@ -5,7 +5,10 @@ use std::{
     cmp,
     collections::VecDeque,
     mem,
-    sync::{atomic::Ordering, Arc},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
     time::{Duration, Instant as StdInstant},
 };
 
@@ -598,6 +601,7 @@ pub(crate) struct Peer {
     // TODO: finished the implementation of read_progress
     pub read_progress: Arc<RegionReadProgress>,
     pub txn_extra_op: Arc<AtomicCell<TxnExtraOp>>,
+    pub(crate) peer_leadership_state: Arc<AtomicU64>,
 
     /// Used for checking whether the peer is busy on apply.
     /// * `None` => the peer has no pending logs for apply or already finishes
@@ -732,6 +736,7 @@ impl Peer {
                 peer_id,
             )),
             txn_extra_op: Arc::new(AtomicCell::new(TxnExtraOp::Noop)),
+            peer_leadership_state: Arc::new(AtomicU64::new(new_leadership_state(false))),
             busy_on_apply: Some(false),
             last_leader_committed_idx: None,
         };
@@ -1565,6 +1570,11 @@ impl Peer {
     pub(crate) fn on_role_changed(&mut self, ctx: &mut RaftContext, ready: &Ready) {
         // Update leader lease when the Raft state changes.
         if let Some(ss) = ready.ss() {
+            let current = self.peer_leadership_state.load(Ordering::Relaxed);
+            self.peer_leadership_state.store(
+                next_leadership_state(current, ss.raft_state == StateRole::Leader),
+                Ordering::Release,
+            );
             match ss.raft_state {
                 StateRole::Leader => {
                     // The local read can only be performed after a new leader has applied

@@ -1,6 +1,10 @@
 // Copyright 2025 TiKV Project Authors. Licensed under Apache-2.0.
 
-use std::{collections::VecDeque, time::Duration};
+use std::{
+    collections::VecDeque,
+    sync::{atomic::Ordering, mpsc},
+    time::Duration,
+};
 
 use kvengine::table::{
     columnar::{Schema, SchemaBuf, SchemaFile},
@@ -1164,6 +1168,84 @@ fn test_on_prepared_txn_file(#[case] mismatch: bool) {
     handler.on_prepared_txn_file(123, peer_id);
     let pushed = !raft_ctx.apply_msgs.msgs.is_empty();
     assert_eq!(pushed, !mismatch);
+}
+
+#[test]
+fn test_capture_change_can_apply_on_follower_returns_not_leader() {
+    test_util::init_log_for_test();
+    let (mut fsm, mut raft_ctx, _tmp_dir) = build_test_env(TestConfig::default());
+    let region_id = fsm.peer.region().get_id();
+    let region_epoch = fsm.peer.region().get_region_epoch().clone();
+    let cmd = raftstore::store::fsm::ChangeObserver::from_cdc(
+        region_id,
+        raftstore::coprocessor::ObserveHandle::new(),
+    );
+    let (tx, rx) = mpsc::channel();
+    let callback = Callback::read(Box::new(move |resp| {
+        tx.send(resp.response.get_header().get_error().clone())
+            .unwrap();
+    }));
+
+    fsm.peer.raft_group.raft.state = Follower;
+    let mut msgs = vec![Box::new(PeerMsg::SignificantMsg(
+        SignificantMsg::CaptureChange {
+            cmd,
+            region_epoch,
+            callback,
+            can_apply: true,
+        },
+    ))];
+
+    {
+        let mut handler = PeerMsgHandler::new(&mut fsm, &mut raft_ctx);
+        handler.handle_msgs(&mut msgs);
+    }
+
+    assert!(
+        raft_ctx.apply_msgs.msgs.is_empty(),
+        "follower should not install change observer"
+    );
+    let err = rx.try_recv().expect("callback should be invoked");
+    assert!(err.has_not_leader(), "expected NotLeader, got: {:?}", err);
+}
+
+#[test]
+fn test_apply_change_with_stale_leadership_state_returns_not_leader() {
+    test_util::init_log_for_test();
+    let (engines, _tmp_dir) = new_test_engines();
+    let mut apply_ctx = ApplyContext::new(engines.kv, None, None);
+    let mut applier = Applier::new_for_test();
+    applier.role = Leader;
+    let stale_leadership_state = new_leadership_state(true);
+    let follower_state = next_leadership_state(stale_leadership_state, false);
+    let current_leader_state = next_leadership_state(follower_state, true);
+    applier
+        .peer_leadership_state
+        .store(current_leader_state, Ordering::Release);
+    let region_id = applier.region.get_id();
+    let region_epoch = applier.region.get_region_epoch().clone();
+    let cmd = raftstore::store::fsm::ChangeObserver::from_cdc(
+        region_id,
+        raftstore::coprocessor::ObserveHandle::new(),
+    );
+    let (tx, rx) = mpsc::channel();
+    let cb = Callback::read(Box::new(move |resp| {
+        tx.send(resp.response.get_header().get_error().clone())
+            .unwrap();
+    }));
+
+    applier.handle_msg(
+        &mut apply_ctx,
+        ApplyMsg::Change {
+            cmd,
+            region_epoch,
+            cb,
+            leadership_state: stale_leadership_state,
+        },
+    );
+
+    let err = rx.try_recv().expect("callback should be invoked");
+    assert!(err.has_not_leader(), "expected NotLeader, got: {:?}", err);
 }
 
 #[rstest]

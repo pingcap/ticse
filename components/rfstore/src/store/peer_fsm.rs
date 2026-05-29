@@ -400,10 +400,18 @@ impl<'a> PeerMsgHandler<'a> {
         can_apply: bool,
     ) {
         if can_apply {
+            if !self.fsm.peer.is_leader() {
+                cb.invoke_with_response(new_error(Error::NotLeader(
+                    self.region_id(),
+                    self.fsm.peer.get_peer_from_cache(self.fsm.peer.leader_id()),
+                )));
+                return;
+            }
             self.ctx.apply_msgs.msgs.push(ApplyMsg::Change {
                 cmd,
                 region_epoch,
                 cb,
+                leadership_state: self.fsm.peer.peer_leadership_state.load(Ordering::Acquire),
             });
             return;
         }

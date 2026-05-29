@@ -5,7 +5,7 @@ use std::{
     cmp::min,
     collections::{hash_map::Entry, HashMap, VecDeque},
     mem::{self, MaybeUninit},
-    sync::{Arc, Mutex},
+    sync::{atomic::AtomicU64, Arc, Mutex},
     task::Poll,
     time::{Duration, Instant as StdInstant},
 };
@@ -50,7 +50,12 @@ pub(crate) struct PeerStates {
 }
 
 impl PeerStates {
-    pub(crate) fn new(applier: Applier, peer_fsm: PeerFsm) -> Self {
+    pub(crate) fn new(mut applier: Applier, mut peer_fsm: PeerFsm) -> Self {
+        let peer_leadership_state = Arc::new(AtomicU64::new(new_leadership_state(
+            peer_fsm.peer.is_leader(),
+        )));
+        applier.peer_leadership_state = peer_leadership_state.clone();
+        peer_fsm.peer.peer_leadership_state = peer_leadership_state;
         Self {
             applier: Arc::new(Mutex::new(applier)),
             apply_task_state: Arc::default(),
