@@ -11,7 +11,7 @@ use std::{
 };
 
 use collections::HashMap;
-use kvproto::kvrpcpb::KeyRange;
+use kvproto::{kvrpcpb::KeyRange, metapb::Peer};
 use raftstore::store::{
     ReadStats, RegionInfo, SplitConfig, SplitConfigChange, SplitConfigManager,
     metrics::{
@@ -297,6 +297,7 @@ struct ThreadUsage(f64);
 
 pub struct SplitInfo {
     pub(crate) region_id: RegionId,
+    pub(crate) peer: Peer,
     pub(crate) split_key: Option<Key>,
     pub(crate) key_range: Option<KeyRange>,
 }
@@ -304,9 +305,10 @@ pub struct SplitInfo {
 impl SplitInfo {
     // Create a SplitInfo with the given region_id and split_key.
     // This is used to split the region with this specified split key later.
-    fn with_split_key(region_id: RegionId, split_key: Key) -> Self {
+    fn with_split_key(region_id: RegionId, peer: Peer, split_key: Key) -> Self {
         SplitInfo {
             region_id,
+            peer,
             split_key: Some(split_key),
             key_range: None,
         }
@@ -315,9 +317,10 @@ impl SplitInfo {
     // Create a SplitInfo with the given region_id and key range.
     // This is used to split the region on half within the specified key range
     // later.
-    fn with_key_range(region_id: RegionId, key_range: KeyRange) -> Self {
+    fn with_key_range(region_id: RegionId, peer: Peer, key_range: KeyRange) -> Self {
         SplitInfo {
             region_id,
+            peer,
             split_key: None,
             key_range: Some(key_range),
         }
@@ -328,6 +331,7 @@ impl SplitInfo {
 // sample and split them according to the split config appropriately.
 pub struct Recorder {
     pub detect_times: usize,
+    pub peer: Peer,
     pub key_ranges: Vec<Vec<KeyRange>>,
     pub create_time: SystemTime,
     pub cpu_usage: CpuUsage,
@@ -338,6 +342,7 @@ impl Recorder {
     fn new(detect_times: u64) -> Recorder {
         Recorder {
             detect_times: detect_times as usize,
+            peer: Peer::default(),
             key_ranges: vec![],
             create_time: SystemTime::now(),
             cpu_usage: CpuUsage(0.0),
@@ -347,6 +352,12 @@ impl Recorder {
 
     fn record(&mut self, key_ranges: Vec<KeyRange>) {
         self.key_ranges.push(key_ranges);
+    }
+
+    fn update_peer(&mut self, peer: &Peer) {
+        if self.peer != *peer {
+            self.peer = peer.clone();
+        }
     }
 
     fn update_cpu_usage(&mut self, cpu_usage: CpuUsage) {
@@ -686,6 +697,7 @@ impl AutoSplitController {
                 .recorders
                 .entry(region_id)
                 .or_insert_with(|| Recorder::new(detect_times));
+            recorder.update_peer(&region_infos[0].peer);
             recorder.update_cpu_usage(cpu_usage);
             if let Some(hottest_key_range) = hottest_key_range {
                 recorder.update_hottest_key_range(hottest_key_range);
@@ -713,7 +725,11 @@ impl AutoSplitController {
                         "start_key" => log_wrappers::Value::key(recorder.hottest_key_range.as_ref().map(|kr| kr.get_start_key()).unwrap_or_default()),
                         "end_key" => log_wrappers::Value::key(recorder.hottest_key_range.as_ref().map(|kr| kr.get_end_key()).unwrap_or_default()),
                     );
-                    split_infos.push(SplitInfo::with_split_key(region_id, key));
+                    split_infos.push(SplitInfo::with_split_key(
+                        region_id,
+                        recorder.peer.clone(),
+                        key,
+                    ));
                     LOAD_BASE_SPLIT_EVENT.ready_to_split.inc();
                     self.recorders.remove(&region_id);
                 } else {
@@ -761,7 +777,11 @@ impl AutoSplitController {
                         "end_key" => log_wrappers::Value::key(kr.get_end_key()),
                         "cpu_usage" => recorder.cpu_usage.0,
                     );
-                    split_infos.push(SplitInfo::with_key_range(region_id, kr.clone()));
+                    split_infos.push(SplitInfo::with_key_range(
+                        region_id,
+                        recorder.peer.clone(),
+                        kr.clone(),
+                    ));
                 } else {
                     LOAD_BASE_SPLIT_EVENT.empty_hottest_key_range.inc();
                 }

@@ -2554,6 +2554,11 @@ impl Runnable for PdRunner {
             PdTask::AutoSplit { split_infos } => {
                 let pd_client = self.pd_client.clone();
                 let router = self.router.clone();
+                let scheduler = self.scheduler.clone();
+                let remote = self.remote.clone();
+                let split_validator = self.split_validator.clone();
+                let kv = self.kv.clone();
+                let store_id = self.store_id;
 
                 let f = async move {
                     for split_info in split_infos {
@@ -2565,7 +2570,28 @@ impl Runnable for PdRunner {
                         };
                         // Try to split the region with the given split key.
                         if let Some(split_key) = split_info.split_key {
-                            router.ask_load_split(&region, split_key);
+                            Self::handle_ask_batch_split(
+                                PeerTag::new(store_id, RegionIdVer::from_region(&region)),
+                                router.clone(),
+                                scheduler.clone(),
+                                pd_client.clone(),
+                                split_validator.clone(),
+                                region,
+                                vec![split_key.into_encoded()],
+                                split_info.peer,
+                                true,
+                                Callback::write(Box::new(move |resp| {
+                                    if resp.response.get_header().has_error() {
+                                        LOAD_BASE_SPLIT_EVENT.split_failed.inc();
+                                    } else {
+                                        LOAD_BASE_SPLIT_EVENT.split_success.inc();
+                                    }
+                                })),
+                                String::from("auto_split"),
+                                SplitReason::Load,
+                                remote.clone(),
+                                kv.clone(),
+                            );
                         // Try to split the region on half within the given key
                         // range if there is no `split_key` been given.
                         } else if let Some(key_range) = split_info.key_range {
