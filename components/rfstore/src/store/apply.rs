@@ -3623,7 +3623,7 @@ pub mod test_util {
     }
 
     pub(crate) fn new_test_apply_ctx(engine: Engine) -> ApplyContext {
-        let (peer_sender, _) = tikv_util::mpsc::unbounded();
+        let (peer_sender, _) = tikv_util::mpsc::loose_memory_bounded(0);
         let (store_sender, _) = tikv_util::mpsc::unbounded();
         ApplyContext::new(
             engine,

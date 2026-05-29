@@ -88,6 +88,60 @@ fn bench_util_loose(b: &mut Bencher) {
 }
 
 #[bench]
+fn bench_util_loose_memory_accounted(b: &mut Bencher) {
+    let (tx, rx) = mpsc::loose_memory_bounded(480_000);
+
+    let t = thread::spawn(move || {
+        let mut n2: usize = 0;
+        loop {
+            let n = rx.recv().unwrap();
+            if n == 0 {
+                return n2;
+            }
+            n2 += 1;
+        }
+    });
+
+    let mut n1 = 0;
+    b.iter(|| {
+        n1 += 1;
+        while tx.try_send_accounted(1, 64).is_err() {}
+    });
+
+    while tx.try_send_accounted(0, 64).is_err() {}
+
+    let n2 = t.join().unwrap();
+    assert_eq!(n1, n2);
+}
+
+#[bench]
+fn bench_util_loose_memory_unaccounted(b: &mut Bencher) {
+    let (tx, rx) = mpsc::loose_memory_bounded(480_000);
+
+    let t = thread::spawn(move || {
+        let mut n2: usize = 0;
+        loop {
+            let n = rx.recv().unwrap();
+            if n == 0 {
+                return n2;
+            }
+            n2 += 1;
+        }
+    });
+
+    let mut n1 = 0;
+    b.iter(|| {
+        n1 += 1;
+        tx.try_send_accounted(1, 0).unwrap();
+    });
+
+    tx.try_send_accounted(0, 0).unwrap();
+
+    let n2 = t.join().unwrap();
+    assert_eq!(n1, n2);
+}
+
+#[bench]
 fn bench_crossbeam_channel(b: &mut Bencher) {
     let (tx, rx) = channel::unbounded();
 

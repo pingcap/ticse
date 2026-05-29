@@ -33,7 +33,7 @@ use rfengine::WriteBatch;
 use tikv_alloc::TraceEvent;
 use tikv_util::{
     debug, error, info,
-    mpsc::{Receiver, Sender},
+    mpsc::{LooseMemoryBoundedReceiver, Receiver, Sender},
     sys::{SysQuota, thread::StdThreadBuildWrapper},
     time::{Instant, InstantExt, duration_to_sec},
     warn,
@@ -44,10 +44,11 @@ use super::*;
 use crate::{
     RaftRouter,
     store::metrics::{
-        IDLE_PEER_COUNT, STORE_PROC_MSGS_DURATION_HISTOGRAM,
-        STORE_RAFT_APPLY_AHEAD_PERSIST_HISTOGRAM, STORE_RECV_MSGS_COUNT_HISTOGRAM,
-        STORE_RECV_MSGS_DURATION_HISTOGRAM, STORE_RECV_MSGS_SIZE_HISTOGRAM,
-        STORE_SEND_AUX_TASK_DURATION_HISTOGRAM, STORE_STORE_MSG_DURATION_HISTOGRAM,
+        IDLE_PEER_COUNT, RAFT_ROUTER_RAFT_MESSAGE_INFLIGHT_BYTES,
+        STORE_PROC_MSGS_DURATION_HISTOGRAM, STORE_RAFT_APPLY_AHEAD_PERSIST_HISTOGRAM,
+        STORE_RECV_MSGS_COUNT_HISTOGRAM, STORE_RECV_MSGS_DURATION_HISTOGRAM,
+        STORE_RECV_MSGS_SIZE_HISTOGRAM, STORE_SEND_AUX_TASK_DURATION_HISTOGRAM,
+        STORE_STORE_MSG_DURATION_HISTOGRAM,
     },
 };
 
@@ -273,7 +274,7 @@ pub(crate) struct InboxPeerStat {
 
 pub(crate) struct RaftWorker {
     ctx: StoreContext,
-    receiver: Receiver<(u64, Box<PeerMsg>)>,
+    receiver: LooseMemoryBoundedReceiver<(u64, Box<PeerMsg>)>,
     router: RaftRouter,
     io_sender: Sender<Option<IoWorkerTask>>,
     last_tick: StdInstant,
@@ -301,7 +302,7 @@ const PEER_INBOX_STATISTIC_COUNT: usize = 5;
 impl RaftWorker {
     pub(crate) fn new(
         ctx: StoreContext,
-        receiver: Receiver<(u64, Box<PeerMsg>)>,
+        receiver: LooseMemoryBoundedReceiver<(u64, Box<PeerMsg>)>,
         router: RaftRouter,
         io_sender: Sender<Option<IoWorkerTask>>,
         store_fsm: StoreFsm,
@@ -605,6 +606,8 @@ impl RaftWorker {
 
         STORE_RECV_MSGS_DURATION_HISTOGRAM
             .observe(duration_to_sec(receive_time.saturating_elapsed()));
+        RAFT_ROUTER_RAFT_MESSAGE_INFLIGHT_BYTES
+            .set(self.receiver.inflight_bytes().min(i64::MAX as usize) as i64);
         Ok(())
     }
 

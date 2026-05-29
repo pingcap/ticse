@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_with::with_prefix;
 use tikv_util::{
     box_err,
-    config::{ReadableDuration, ReadableSize},
+    config::{AbsoluteOrPercentSize, ReadableDuration, ReadableSize},
     sys::{SysQuota, path_in_diff_mount_point},
     warn,
 };
@@ -154,6 +154,8 @@ pub struct Config {
 
     #[online_config(skip)]
     pub notify_capacity: usize,
+    #[online_config(skip)]
+    pub notify_memory_limit: AbsoluteOrPercentSize,
     #[online_config(skip)]
     pub messages_per_tick: usize,
 
@@ -580,6 +582,7 @@ impl Default for Config {
             peer_stale_state_check_interval: ReadableDuration::minutes(5),
             check_leader_lease_interval: ReadableDuration::secs(0),
             notify_capacity: 40960,
+            notify_memory_limit: AbsoluteOrPercentSize::Percent(10.0),
             messages_per_tick: 4096,
             merge_max_log_gap: 10,
             merge_check_tick_interval: ReadableDuration::secs(2),
@@ -823,6 +826,15 @@ impl Config {
             return Err(box_err!(
                 "raftstore.txn-file-lock-active-resolve.concurrency should be >= 1"
             ));
+        }
+
+        if let AbsoluteOrPercentSize::Percent(percent) = self.notify_memory_limit {
+            if !(0.0..=100.0).contains(&percent) {
+                return Err(box_err!(
+                    "raftstore.notify-memory-limit percent should be within [0, 100], got {}",
+                    percent
+                ));
+            }
         }
 
         let election_timeout =
@@ -1154,6 +1166,7 @@ mod tests {
 
         ### extra config
         raft-log-gc-no-kv-count = 55
+        notify-memory-limit = "15%"
         startup-peer-per-batch = 16
         startup-batch-region-threshold = 20480
         startup-batch-connected-threshold-percent = 95
@@ -1172,6 +1185,10 @@ mod tests {
         assert_eq!(cfg.apply_batch_system.pool_size, 3);
         assert_eq!(cfg.apply_batch_system.max_batch_size.unwrap(), 64);
         assert_eq!(cfg.raft_log_gc_no_kv_count, 55);
+        assert_eq!(
+            cfg.notify_memory_limit,
+            AbsoluteOrPercentSize::Percent(15.0)
+        );
         assert_eq!(cfg.startup_peer_per_batch, 16);
         assert_eq!(cfg.startup_batch_region_threshold, 20_480);
         assert_eq!(cfg.startup_batch_connected_threshold_percent, 95);
@@ -1299,6 +1316,28 @@ mod tests {
             err.to_string()
                 .contains("raftstore.txn-file-lock-active-resolve.concurrency should be >= 1")
         );
+    }
+
+    #[test]
+    fn test_validate_rejects_invalid_notify_memory_limit_percent() {
+        for percent in [-1.0, f64::NAN, 101.0] {
+            let mut cfg = Config::new();
+            cfg.notify_memory_limit = AbsoluteOrPercentSize::Percent(percent);
+
+            let err = cfg
+                .validate(
+                    ReadableSize::mb(96),
+                    Some(960_000),
+                    false,
+                    ReadableSize::mb(96),
+                )
+                .unwrap_err();
+
+            assert!(
+                err.to_string()
+                    .contains("raftstore.notify-memory-limit percent should be within [0, 100]")
+            );
+        }
     }
 
     #[test]

@@ -61,7 +61,7 @@ use tikv_util::{
     codec::bytes::encode_bytes,
     config::{Tracker, VersionTrack},
     debug, error, info,
-    mpsc::{Receiver, Sender},
+    mpsc::{LooseMemoryBoundedReceiver, Receiver, Sender},
     store::{find_peer, is_learner},
     sys::{disk, path_in_diff_mount_point, thread::StdThreadBuildWrapper},
     time::{Instant, duration_to_sec},
@@ -105,7 +105,7 @@ pub struct RaftBatchSystem {
     workers: Option<Workers>,
 
     // Change to none after spawn.
-    peer_receiver: Option<Receiver<(u64, Box<PeerMsg>)>>,
+    peer_receiver: Option<LooseMemoryBoundedReceiver<(u64, Box<PeerMsg>)>>,
     store_fsm: Option<StoreFsm>,
     join_handles: Vec<JoinHandle<()>>,
     io_sender: Option<Sender<Option<IoWorkerTask>>>,
@@ -116,7 +116,12 @@ impl RaftBatchSystem {
     pub fn new(engines: &Engines, conf: Arc<VersionTrack<Config>>) -> Self {
         let (store_sender, store_receiver) =
             engines.meta_change_channel.lock().unwrap().take().unwrap();
-        let (peer_sender, peer_receiver) = tikv_util::mpsc::unbounded();
+        let cap_bytes = conf
+            .value()
+            .notify_memory_limit
+            .as_memory_size()
+            .min(usize::MAX as u64) as usize;
+        let (peer_sender, peer_receiver) = tikv_util::mpsc::loose_memory_bounded(cap_bytes);
         let router = RaftRouter::new(peer_sender, store_sender);
         let store_fsm = StoreFsm::new(store_receiver, &conf.value());
         Self {
@@ -756,7 +761,9 @@ impl RaftBatchSystem {
 impl RaftBatchSystem {
     pub fn replace_peer_receiver(
         &mut self,
-        f: impl FnOnce(Receiver<(u64, Box<PeerMsg>)>) -> Receiver<(u64, Box<PeerMsg>)>,
+        f: impl FnOnce(
+            LooseMemoryBoundedReceiver<(u64, Box<PeerMsg>)>,
+        ) -> LooseMemoryBoundedReceiver<(u64, Box<PeerMsg>)>,
     ) {
         let peer_receiver = self.peer_receiver.take().unwrap();
         self.peer_receiver = Some(f(peer_receiver));

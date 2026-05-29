@@ -250,10 +250,10 @@ impl<C: RaftStoreRouter> RaftStoreRouter for SimulateTransport<C> {
 }
 
 pub fn spawn_recv_filter(
-    recv: tikv_util::mpsc::Receiver<(u64, Box<PeerMsg>)>,
+    recv: tikv_util::mpsc::LooseMemoryBoundedReceiver<(u64, Box<PeerMsg>)>,
     filters: SharedFilters,
-) -> tikv_util::mpsc::Receiver<(u64, Box<PeerMsg>)> {
-    let (tx, rx) = tikv_util::mpsc::unbounded();
+) -> tikv_util::mpsc::LooseMemoryBoundedReceiver<(u64, Box<PeerMsg>)> {
+    let (tx, rx) = tikv_util::mpsc::loose_memory_bounded(0);
     use tikv_util::sys::thread::StdThreadBuildWrapper;
     spawn_anonymous_thread_with!(move || {
         while let Ok((id, msg)) = recv.recv() {

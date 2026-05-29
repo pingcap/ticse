@@ -9,7 +9,7 @@ use std::{
     cell::Cell,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicIsize, Ordering},
+        atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -21,6 +21,16 @@ use fail::fail_point;
 struct State {
     sender_cnt: AtomicIsize,
     connected: AtomicBool,
+}
+
+struct Tracked<T> {
+    bytes: usize,
+    msg: T,
+}
+
+struct LooseMemoryBoundedState {
+    inflight_bytes: AtomicUsize,
+    cap_bytes: usize,
 }
 
 impl State {
@@ -202,6 +212,210 @@ pub fn bounded<T>(cap: usize) -> (Sender<T>, Receiver<T>) {
 
 const CHECK_INTERVAL: usize = 8;
 
+#[inline]
+fn loose_memory_bounded_check_interval() -> usize {
+    fail_point!("loose_memory_bounded_sender_check_interval", |_| 0);
+    CHECK_INTERVAL
+}
+
+#[inline]
+fn rollback_inflight_bytes(state: &LooseMemoryBoundedState, bytes: usize) {
+    if bytes == 0 {
+        return;
+    }
+    let prev = state.inflight_bytes.fetch_sub(bytes, Ordering::Relaxed);
+    debug_assert!(prev >= bytes);
+    if prev < bytes {
+        state.inflight_bytes.store(0, Ordering::Relaxed);
+    }
+}
+
+/// A sender of an unbounded channel with a loose byte-based admission limit.
+pub struct LooseMemoryBoundedSender<T> {
+    sender: Sender<Tracked<T>>,
+    state: Arc<LooseMemoryBoundedState>,
+    tried_cnt: AtomicUsize,
+}
+
+impl<T> LooseMemoryBoundedSender<T> {
+    /// Returns the number of queued messages.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.sender.len()
+    }
+
+    /// Returns whether the channel is empty.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.sender.is_empty()
+    }
+
+    /// Sends an unaccounted message.
+    #[inline]
+    pub fn send(&self, t: T) -> Result<(), SendError<T>> {
+        self.sender
+            .send(Tracked { bytes: 0, msg: t })
+            .map_err(|SendError(tracked)| SendError(tracked.msg))
+    }
+
+    /// Sends an unaccounted message regardless of the configured byte cap.
+    #[inline]
+    pub fn force_send(&self, t: T) -> Result<(), SendError<T>> {
+        self.send(t)
+    }
+
+    /// Attempts to send a message with caller-provided accounted bytes.
+    #[inline]
+    pub fn try_send_accounted(&self, t: T, bytes: usize) -> Result<(), TrySendError<T>> {
+        if self.state.cap_bytes == 0 || bytes == 0 {
+            return self
+                .send(t)
+                .map_err(|SendError(msg)| TrySendError::Disconnected(msg));
+        }
+
+        let check_interval = loose_memory_bounded_check_interval();
+        if (check_interval == 0
+            || self
+                .tried_cnt
+                .fetch_add(1, Ordering::Relaxed)
+                .wrapping_add(1)
+                .is_multiple_of(check_interval))
+            && self.inflight_bytes() >= self.state.cap_bytes
+        {
+            return if self.sender.is_sender_connected() {
+                Err(TrySendError::Full(t))
+            } else {
+                Err(TrySendError::Disconnected(t))
+            };
+        }
+
+        self.state
+            .inflight_bytes
+            .fetch_add(bytes, Ordering::Relaxed);
+        match self.sender.send(Tracked { bytes, msg: t }) {
+            Ok(()) => Ok(()),
+            Err(SendError(tracked)) => {
+                rollback_inflight_bytes(&self.state, bytes);
+                Err(TrySendError::Disconnected(tracked.msg))
+            }
+        }
+    }
+
+    /// Returns the approximate total accounted bytes currently in flight.
+    #[inline]
+    pub fn inflight_bytes(&self) -> usize {
+        self.state.inflight_bytes.load(Ordering::Relaxed)
+    }
+
+    /// Returns the configured accounted-byte cap.
+    #[inline]
+    pub fn cap_bytes(&self) -> usize {
+        self.state.cap_bytes
+    }
+
+    /// Stops the sender from sending any further messages.
+    #[inline]
+    pub fn close_sender(&self) {
+        self.sender.close_sender();
+    }
+
+    /// Returns whether the sender is still connected.
+    #[inline]
+    pub fn is_sender_connected(&self) -> bool {
+        self.sender.is_sender_connected()
+    }
+}
+
+impl<T> Clone for LooseMemoryBoundedSender<T> {
+    #[inline]
+    fn clone(&self) -> Self {
+        Self {
+            sender: self.sender.clone(),
+            state: self.state.clone(),
+            tried_cnt: AtomicUsize::new(self.tried_cnt.load(Ordering::Relaxed)),
+        }
+    }
+}
+
+/// A receiver for a loose memory-bounded channel.
+pub struct LooseMemoryBoundedReceiver<T> {
+    receiver: Receiver<Tracked<T>>,
+    state: Arc<LooseMemoryBoundedState>,
+}
+
+impl<T> LooseMemoryBoundedReceiver<T> {
+    /// Returns the number of queued messages.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.receiver.len()
+    }
+
+    /// Returns whether the channel is empty.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.receiver.is_empty()
+    }
+
+    #[inline]
+    fn take_msg(&self, tracked: Tracked<T>) -> T {
+        rollback_inflight_bytes(&self.state, tracked.bytes);
+        tracked.msg
+    }
+
+    /// Blocks until a message is received or the channel is disconnected.
+    #[inline]
+    pub fn recv(&self) -> Result<T, RecvError> {
+        self.receiver.recv().map(|tracked| self.take_msg(tracked))
+    }
+
+    /// Attempts to receive a message without blocking.
+    #[inline]
+    pub fn try_recv(&self) -> Result<T, TryRecvError> {
+        self.receiver
+            .try_recv()
+            .map(|tracked| self.take_msg(tracked))
+    }
+
+    /// Waits for a message to be received up to the provided timeout.
+    #[inline]
+    pub fn recv_timeout(&self, timeout: Duration) -> Result<T, RecvTimeoutError> {
+        self.receiver
+            .recv_timeout(timeout)
+            .map(|tracked| self.take_msg(tracked))
+    }
+
+    /// Returns the approximate total accounted bytes currently in flight.
+    #[inline]
+    pub fn inflight_bytes(&self) -> usize {
+        self.state.inflight_bytes.load(Ordering::Relaxed)
+    }
+
+    /// Returns the configured accounted-byte cap.
+    #[inline]
+    pub fn cap_bytes(&self) -> usize {
+        self.state.cap_bytes
+    }
+}
+
+/// Creates an unbounded channel with a loose accounted-byte limit.
+pub fn loose_memory_bounded<T>(
+    cap_bytes: usize,
+) -> (LooseMemoryBoundedSender<T>, LooseMemoryBoundedReceiver<T>) {
+    let state = Arc::new(LooseMemoryBoundedState {
+        inflight_bytes: AtomicUsize::new(0),
+        cap_bytes,
+    });
+    let (sender, receiver) = unbounded();
+    (
+        LooseMemoryBoundedSender {
+            sender,
+            state: state.clone(),
+            tried_cnt: AtomicUsize::new(0),
+        },
+        LooseMemoryBoundedReceiver { receiver, state },
+    )
+}
+
 /// A sender of channel that limits the maximun pending messages count loosely.
 pub struct LooseBoundedSender<T> {
     sender: Sender<T>,
@@ -310,8 +524,28 @@ mod tests {
     use std::{thread, time::Duration};
 
     use crossbeam::channel::*;
+    #[cfg(feature = "failpoints")]
+    use fail::{cfg, remove};
 
     use crate::time::Instant;
+
+    #[cfg(feature = "failpoints")]
+    struct ScopedFailPoint(&'static str);
+
+    #[cfg(feature = "failpoints")]
+    impl ScopedFailPoint {
+        fn new(name: &'static str, actions: &str) -> Self {
+            cfg(name, actions).unwrap();
+            Self(name)
+        }
+    }
+
+    #[cfg(feature = "failpoints")]
+    impl Drop for ScopedFailPoint {
+        fn drop(&mut self) {
+            remove(self.0);
+        }
+    }
 
     #[test]
     fn test_bounded() {
@@ -510,5 +744,93 @@ mod tests {
         assert_eq!(rx.recv(), Ok(10));
         let elapsed = timer.saturating_elapsed();
         assert!(elapsed >= Duration::from_millis(100), "{:?}", elapsed);
+    }
+
+    #[test]
+    fn test_loose_memory_bounded_try_send_accounted() {
+        let (tx, rx) = super::loose_memory_bounded(10);
+        for value in 1..=7 {
+            tx.try_send_accounted(value, 2).unwrap();
+        }
+        assert_eq!(tx.inflight_bytes(), 14);
+        assert_eq!(tx.cap_bytes(), 10);
+        assert_eq!(tx.try_send_accounted(8, 2), Err(TrySendError::Full(8)));
+        assert_eq!(tx.inflight_bytes(), 14);
+        for value in 1..=7 {
+            assert_eq!(rx.recv(), Ok(value));
+        }
+        assert_eq!(rx.inflight_bytes(), 0);
+    }
+
+    #[test]
+    fn test_loose_memory_bounded_receive_decrements_inflight_bytes() {
+        let (tx, rx) = super::loose_memory_bounded(64);
+        tx.try_send_accounted(1, 10).unwrap();
+        tx.try_send_accounted(2, 20).unwrap();
+        tx.try_send_accounted(3, 30).unwrap();
+
+        assert_eq!(tx.inflight_bytes(), 60);
+        assert_eq!(rx.recv(), Ok(1));
+        assert_eq!(rx.inflight_bytes(), 50);
+        assert_eq!(rx.try_recv(), Ok(2));
+        assert_eq!(rx.inflight_bytes(), 30);
+        assert_eq!(rx.recv_timeout(Duration::from_millis(1)), Ok(3));
+        assert_eq!(rx.inflight_bytes(), 0);
+    }
+
+    #[test]
+    fn test_loose_memory_bounded_bypass_accounting() {
+        let (tx, rx) = super::loose_memory_bounded(1);
+        for value in 0..16 {
+            tx.try_send_accounted(value, 0).unwrap();
+        }
+        assert_eq!(tx.inflight_bytes(), 0);
+        for value in 0..16 {
+            assert_eq!(rx.recv(), Ok(value));
+        }
+
+        let (tx, rx) = super::loose_memory_bounded::<u64>(0);
+        for value in 0..16 {
+            tx.try_send_accounted(value, 64).unwrap();
+        }
+        assert_eq!(tx.inflight_bytes(), 0);
+        for value in 0..16 {
+            assert_eq!(rx.recv(), Ok(value));
+        }
+    }
+
+    #[test]
+    fn test_loose_memory_bounded_disconnect_rolls_back_inflight_bytes() {
+        let (tx, rx) = super::loose_memory_bounded(10);
+        drop(rx);
+        assert_eq!(
+            tx.try_send_accounted(1, 8),
+            Err(TrySendError::Disconnected(1))
+        );
+        assert_eq!(tx.inflight_bytes(), 0);
+    }
+
+    #[cfg(feature = "failpoints")]
+    #[test]
+    fn test_loose_memory_bounded_failpoint_check_interval() {
+        let _guard =
+            ScopedFailPoint::new("loose_memory_bounded_sender_check_interval", "return(0)");
+
+        let (tx, _rx) = super::loose_memory_bounded(1);
+        tx.try_send_accounted(1, 1).unwrap();
+        assert_eq!(tx.try_send_accounted(2, 1), Err(TrySendError::Full(2)));
+    }
+
+    #[test]
+    fn test_loose_memory_bounded_disconnected_beats_full() {
+        let (tx, rx) = super::loose_memory_bounded(1);
+        for value in 0..7 {
+            tx.try_send_accounted(value, 1).unwrap();
+        }
+        drop(rx);
+        assert_eq!(
+            tx.try_send_accounted(7, 1),
+            Err(TrySendError::Disconnected(7))
+        );
     }
 }
