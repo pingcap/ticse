@@ -121,7 +121,7 @@ fn test_prevote<T: Simulator>(
         // can take a long time on slow CI. For negative cases we only need long
         // enough to be confident no signal will arrive.
         let timeout = if should_detect {
-            Duration::from_secs(60)
+            Duration::from_secs(120)
         } else {
             Duration::from_secs(5)
         };
@@ -158,7 +158,7 @@ fn test_prevote<T: Simulator>(
 
     if let Some((expected_peers, should_detect)) = detect_during_recovery {
         let timeout = if should_detect {
-            Duration::from_secs(60)
+            Duration::from_secs(120)
         } else {
             Duration::from_secs(5)
         };

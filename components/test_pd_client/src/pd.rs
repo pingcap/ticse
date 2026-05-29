@@ -1481,7 +1481,12 @@ impl TestPdClient {
     pub fn must_merge(&self, from: u64, target: u64) {
         self.merge_region(from, target);
 
-        self.check_merged_timeout(from, Duration::from_secs(30));
+        let timeout = if std::env::var_os("LLVM_PROFILE_FILE").is_some() {
+            Duration::from_secs(180)
+        } else {
+            Duration::from_secs(120)
+        };
+        self.check_merged_timeout(from, timeout);
     }
 
     pub fn check_merged(&self, from: u64) -> bool {
