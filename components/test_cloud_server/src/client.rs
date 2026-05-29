@@ -3313,7 +3313,7 @@ impl ClusterTxnClient {
                     if Self::is_kv_error_retryable(
                         &tag,
                         &err,
-                        Some(opts.undetermined_error_retryable),
+                        Some(opts.retry_undetermined_error),
                     ) =>
                 {
                     self.log_kv_error(&tag, &err);
@@ -3367,11 +3367,11 @@ impl ClusterTxnClient {
         Err(last_error.unwrap().into())
     }
 
-    // `undetermined_error_retryable` is meaningful for transactional writes.
+    // `retry_undetermined_error` is only meaningful for transactional writes.
     pub(crate) fn is_kv_error_retryable(
         tag: &str,
         err: &tikv_client::Error,
-        undetermined_error_retryable: Option<bool>,
+        retry_undetermined_error: Option<bool>,
     ) -> bool {
         match err {
             tikv_client::Error::Grpc(_)
@@ -3379,16 +3379,14 @@ impl ClusterTxnClient {
             | tikv_client::Error::Channel(_) => true,
             tikv_client::Error::RegionError(_) => true,
             tikv_client::Error::PessimisticLockError { inner, .. } => {
-                Self::is_kv_error_retryable(tag, inner, undetermined_error_retryable)
+                Self::is_kv_error_retryable(tag, inner, retry_undetermined_error)
             }
             tikv_client::Error::MultipleKeyErrors(key_errors) => key_errors
                 .iter()
-                .all(|err| Self::is_kv_error_retryable(tag, err, undetermined_error_retryable)),
+                .all(|err| Self::is_kv_error_retryable(tag, err, retry_undetermined_error)),
             tikv_client::Error::KeyError(_) => Self::is_key_error_retryable(tag, err),
             tikv_client::Error::ResolveLockError(_) => true,
-            tikv_client::Error::UndeterminedError(_) => {
-                undetermined_error_retryable.unwrap_or(false)
-            }
+            tikv_client::Error::UndeterminedError(_) => retry_undetermined_error.unwrap_or(false),
             _ => false,
         }
     }
@@ -3470,13 +3468,13 @@ impl ClusterTxnClient {
 #[derive(Default, Clone, Copy)]
 pub struct KvMutateOptions {
     // Set to true when the mutation is idempotent.
-    pub undetermined_error_retryable: bool,
+    pub retry_undetermined_error: bool,
 }
 
 impl KvMutateOptions {
     pub fn idempotent() -> Self {
         Self {
-            undetermined_error_retryable: true,
+            retry_undetermined_error: true,
         }
     }
 }
