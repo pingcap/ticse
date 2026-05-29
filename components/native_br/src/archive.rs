@@ -449,7 +449,7 @@ fn archive_backup_files(
     let (backups, _) =
         runtime.block_on(get_daily_incremental_backups(dfs.as_ref(), &backup_date, 1))?;
     if backups.is_empty() {
-        if old.as_ref().is_some_and(|old| !old.has_backup_data) {
+        if old.as_ref().is_none_or(|old| !old.has_backup_data) {
             info!(
                 "no backup meta on {} after empty cluster archive candidate; keep scanning",
                 backup_date
