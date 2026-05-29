@@ -278,6 +278,14 @@ impl CompactionClient {
         } else {
             None
         };
+        if let Some(key) = &encryption_key {
+            if !key.is_ready() {
+                return Err(box_err!(
+                    "encryption key unavailable (master key not ready), keyspace_id={}",
+                    req.keyspace_id()
+                ));
+            }
+        }
         let ctx = CompactionCtx {
             req: Arc::new(req),
             dfs: self.dfs.clone(),

@@ -376,6 +376,16 @@ impl Builder {
     }
 
     pub fn finish(&mut self, base_off: u32, data_buf: &mut Vec<u8>) -> Result<BuildResult> {
+        let refreshed_encryption_key = match self.encryption_key.as_ref() {
+            Some(key) if !key.is_ready() => Some(
+                key.ensure_ready()
+                    .map_err(|e| Error::Other(format!("encryption key unavailable: {e}")))?,
+            ),
+            _ => None,
+        };
+        if let Some(key) = refreshed_encryption_key {
+            self.encryption_key = Some(key);
+        }
         if self.block_builder.block.kv_size > 0 {
             let last_key = self.block_builder.block.tmp_keys.get_last();
             self.biggest.extend_from_slice(last_key);

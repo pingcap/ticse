@@ -18,7 +18,7 @@ use std::{
 };
 
 use bytes::BufMut;
-use cloud_encryption::{EncryptionKeyManager, MasterKey};
+use cloud_encryption::{EncryptionKeyManager, KeyspaceRetryState, MasterKey};
 use collections::HashSet;
 use crossbeam::channel::RecvTimeoutError;
 use dashmap::{DashMap, DashSet};
@@ -222,6 +222,24 @@ impl Engine {
             core: Arc::new(core),
             meta_change_listener,
         };
+        let retry_engine = en.clone();
+        en.get_encryption_key_manager()
+            .set_keyspace_retry_checker(Arc::new(move |keyspace_id| {
+                if keyspace_id == txn_types::NULL_KEYSPACE_ID
+                    || keyspace_id == txn_types::DEFAULT_KEYSPACE_ID
+                {
+                    return KeyspaceRetryState::Active;
+                }
+                retry_engine.cluster_gc_states.read(|gc_states| {
+                    if gc_states.keyspace_gc_states.is_empty() {
+                        KeyspaceRetryState::Unknown
+                    } else if gc_states.keyspace_gc_states.contains_key(&keyspace_id) {
+                        KeyspaceRetryState::Active
+                    } else {
+                        KeyspaceRetryState::Inactive
+                    }
+                })
+            }));
 
         info!("engine load {} shards", metas.len());
         tikv_util::init_task_local_sync(|| en.load_shards(metas, recoverer, None))?;

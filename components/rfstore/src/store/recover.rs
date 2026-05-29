@@ -33,7 +33,7 @@ use trace_event::types::TraceContext;
 use crate::store::{
     Applier, ApplyContext, CustomRaftLog, PeerTag, RaftApplyState, RaftState, RegionIdVer,
     TERM_KEY, is_change_set_affect_mem_table, is_property_change_set, load_raft_engine_meta,
-    load_raft_truncated_state, load_region_state, rlog,
+    load_raft_truncated_state, load_region_state, rlog, should_pause_for_encryption_error,
 };
 
 #[derive(Clone)]
@@ -268,7 +268,24 @@ impl RecoverHandler {
             }
             ctx.exec_log_index = e.get_index();
             ctx.exec_log_term = e.get_term();
-            let req = applier.parse_cmd(e);
+            let req = match applier.parse_cmd(e) {
+                Ok(req) => req,
+                Err(err) if should_pause_for_encryption_error(e, &err) => {
+                    warn!(
+                        "{} defer startup recover at encrypted raft cmd {}; live apply will retry after encryption key becomes ready",
+                        tag,
+                        ctx.exec_log_index;
+                        "err" => %err,
+                    );
+                    return Ok(());
+                }
+                Err(err) => {
+                    return Err(kvengine::Error::ErrOpen(format!(
+                        "{} failed to parse raft cmd at index {}: {}",
+                        tag, ctx.exec_log_index, err
+                    )));
+                }
+            };
             if req.get_header().get_region_epoch().version != shard.ver {
                 continue;
             }

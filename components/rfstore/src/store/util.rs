@@ -14,7 +14,7 @@ use std::{
 
 use async_trait::async_trait;
 use bytes::{Buf, BufMut};
-use cloud_encryption::EncryptionKey;
+use cloud_encryption::{EncryptionKey, EncryptionKeyError};
 use futures::executor::block_on;
 use futures_util::compat::Future01CompatExt;
 use kvenginepb::EncryptionMeta;
@@ -28,6 +28,7 @@ use tikv_util::{
     box_err,
     codec::bytes::decode_bytes,
     debug, error,
+    stream::RetryError,
     sys::thread::Pid,
     time::{Instant, InstantExt},
     timer::GLOBAL_TIMER_HANDLE,
@@ -221,7 +222,7 @@ pub fn cf_name_to_num(cf_name: &str) -> usize {
 /// If `data` is corrupted, this function will panic.
 // TODO: make sure received entries are not corrupted
 #[inline]
-pub fn parse_data_at<T: Message + Default>(data: &[u8], index: u64, tag: PeerTag) -> T {
+pub fn parse_data_at<T: Message + Default>(data: &[u8], index: u64, tag: &PeerTag) -> T {
     let mut result = T::default();
     result.merge_from_bytes(data).unwrap_or_else(|e| {
         panic!("{} data is corrupted at {}: {:?}", tag, index, e);
@@ -230,11 +231,11 @@ pub fn parse_data_at<T: Message + Default>(data: &[u8], index: u64, tag: PeerTag
 }
 
 pub fn parse_raft_cmd(
-    tag: PeerTag,
+    tag: &PeerTag,
     entry: &eraftpb::Entry,
     encryption_key: Option<&EncryptionKey>,
     decryption_buf: &mut Vec<u8>,
-) -> RaftCmdRequest {
+) -> std::result::Result<RaftCmdRequest, EncryptionKeyError> {
     let mut data = entry.get_data();
     let proposal_ctx = ProposalContext::from_bytes(entry.get_context());
     let index = entry.index;
@@ -242,9 +243,12 @@ pub fn parse_raft_cmd(
         let timer = tikv_util::time::Instant::now_coarse();
         let encryption_header = data.get_u32();
         let encryption_key = encryption_key
-            .unwrap()
-            .switch_if_header_mismatch(encryption_header)
-            .unwrap();
+            .ok_or_else(|| {
+                EncryptionKeyError::InvalidEncryptionMeta(
+                    "raft log is encrypted but encryption_key is None".to_string(),
+                )
+            })?
+            .switch_if_header_mismatch(encryption_header)?;
         decryption_buf.truncate(0);
         encryption_key.decrypt(data, tag.id_ver.id(), entry.index as u32, decryption_buf);
         if !encryption_key.is_noop() {
@@ -252,9 +256,21 @@ pub fn parse_raft_cmd(
                 .decrypt
                 .observe(timer.saturating_elapsed().as_secs_f64());
         }
-        parse_data_at(decryption_buf, index, tag)
+        Ok(parse_data_at(decryption_buf, index, tag))
     } else {
-        parse_data_at(data, index, tag)
+        Ok(parse_data_at(data, index, tag))
+    }
+}
+
+pub fn should_pause_for_encryption_error(entry: &eraftpb::Entry, err: &EncryptionKeyError) -> bool {
+    let proposal_ctx = ProposalContext::from_bytes(entry.get_context());
+    if !proposal_ctx.contains(ProposalContext::ENCRYPTED) {
+        return false;
+    }
+    match err {
+        EncryptionKeyError::MasterKeyUnavailable(_) => true,
+        EncryptionKeyError::Cloud(cloud_err) => cloud_err.is_retryable(),
+        _ => false,
     }
 }
 #[derive(Clone, Copy, Debug, Default)]

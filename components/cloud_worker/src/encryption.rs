@@ -129,6 +129,25 @@ async fn load_encryption_key_from_shard_meta(
         legacy_master_key,
         Some(keyspace_id),
     );
+    if let Some(key) = encryption_key.as_ref() {
+        if !key.is_ready() {
+            let key_id = key
+                .get_key_id()
+                .map(|id| id.to_string())
+                .unwrap_or_else(|err| format!("unavailable({err})"));
+            warn!(
+                "CMEK encryption key not ready for keyspace via shard-meta";
+                "keyspace_id" => keyspace_id,
+                "key_id" => key_id,
+            );
+            return Err(
+                cloud_encryption::EncryptionKeyError::MasterKeyUnavailable(format!(
+                    "CMEK encryption key not ready, keyspace_id={keyspace_id}"
+                ))
+                .into(),
+            );
+        }
+    }
 
     match encryption_key.as_ref() {
         None => {
@@ -217,6 +236,12 @@ pub(crate) async fn load_encryption_key_for_keyspace(
                 meta_bytes.as_ref(),
                 Some(keyspace_id),
             )?;
+            if !key.is_ready() {
+                return Err(cloud_encryption::EncryptionKeyError::MasterKeyUnavailable(format!(
+                    "CMEK encryption key not ready, keyspace_id={keyspace_id}, current_file_id={current_file_id}"
+                ))
+                .into());
+            }
             info!(
                 "CMEK encryption key found for keyspace via PD/DFS";
                 "keyspace_id" => keyspace_id,

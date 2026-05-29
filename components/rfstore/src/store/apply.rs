@@ -15,7 +15,9 @@ use std::{
 
 use api_version::{ApiV2, api_v2::is_whole_keyspace_range};
 use bytes::{Buf, Bytes};
-use cloud_encryption::{EncryptionKey, current_data_key_from_encryption_meta_bytes};
+use cloud_encryption::{
+    EncryptionKey, EncryptionKeyError, current_data_key_from_encryption_meta_bytes,
+};
 use engine_traits::{CF_LOCK, CF_WRITE};
 use fail::fail_point;
 use kvengine::{
@@ -334,6 +336,7 @@ pub struct Applier {
 
     encryption_key: Option<EncryptionKey>,
     decryption_buf: Vec<u8>,
+    encryption_pause: Option<EncryptionApplyPause>,
 
     /// Shard is waiting to be active/inactive until the raft logs of previous
     /// term are all been preprocessed, so that all change sets proposed by
@@ -358,6 +361,12 @@ pub(crate) enum ChangeSetType {
     InitialFlush,
     DestroyRange,
     Compaction { shard_ver: u64 },
+}
+
+#[derive(Debug, Clone, Copy)]
+struct EncryptionApplyPause {
+    raft_index: u64,
+    encryption_header: u32,
 }
 
 impl ChangeSetType {
@@ -425,6 +434,7 @@ impl Applier {
             },
             encryption_key: None,
             decryption_buf: vec![],
+            encryption_pause: None,
             shard_pending_active: None,
             trace: ApplyMemoryTrace::default(),
             stopped: false,
@@ -513,6 +523,7 @@ impl Applier {
             snap: None,
             encryption_key: None,
             decryption_buf: vec![],
+            encryption_pause: None,
             shard_pending_active: None,
             trace: ApplyMemoryTrace::default(),
             stopped: false,
@@ -1320,9 +1331,12 @@ impl Applier {
         None
     }
 
-    pub(crate) fn parse_cmd(&mut self, entry: &eraftpb::Entry) -> RaftCmdRequest {
+    pub(crate) fn parse_cmd(
+        &mut self,
+        entry: &eraftpb::Entry,
+    ) -> std::result::Result<RaftCmdRequest, EncryptionKeyError> {
         parse_raft_cmd(
-            self.tag(),
+            &self.tag(),
             entry,
             self.encryption_key.as_ref(),
             &mut self.decryption_buf,
@@ -1334,7 +1348,7 @@ impl Applier {
         ctx: &mut ApplyContext,
         trace_ctx: TraceContext,
         entry: &eraftpb::Entry,
-    ) -> ApplyResult {
+    ) -> std::result::Result<ApplyResult, EncryptionKeyError> {
         // fail_point!(
         // "yield_apply_first_region",
         // self.region.get_start_key().is_empty() &&
@@ -1345,13 +1359,13 @@ impl Applier {
         let term = entry.get_term();
 
         if !entry.get_data().is_empty() {
-            let cmd = self.parse_cmd(entry);
+            let cmd = self.parse_cmd(entry)?;
             assert!(index > 0);
             // if pending remove, apply should be aborted already.
             assert!(!self.pending_remove);
             let (resp, result) = self.apply_raft_log(ctx, trace_ctx, cmd, index, term);
             self.handle_apply_result(ctx, resp, &result, false);
-            return result;
+            return Ok(result);
         }
         self.apply_state.applied_index = index;
         self.apply_state.applied_index_term = term;
@@ -1362,7 +1376,7 @@ impl Applier {
             cmd.cb
                 .invoke_with_response(err_resp(Error::StaleCommand, term));
         }
-        ApplyResult::None
+        Ok(ApplyResult::None)
     }
 
     pub(crate) fn exec_change_peer(
@@ -1704,15 +1718,15 @@ impl Applier {
         APPLY_PROPOSAL.observe(propose_num as f64);
     }
 
-    /// Handles all the committed_entries, namely, applies the committed
-    /// entries.
+    /// Handles all the committed entries in `apply.entries`, namely, applies
+    /// the entries.
     fn handle_raft_committed_entries(
         &mut self,
         ctx: &mut ApplyContext,
-        committed_entries_drainer: Drain<'_, eraftpb::Entry>,
+        apply: &mut MsgApply,
         trace_ctxs: Vec<(u64, TraceContext)>,
     ) {
-        if committed_entries_drainer.len() == 0 {
+        if apply.entries.is_empty() {
             return;
         }
         if ctx.coprocessor_host.is_some() {
@@ -1726,7 +1740,10 @@ impl Applier {
         // correctly, others will be saved as a normal entry with no data, so we
         // must re-propose these commands again.
         let mut results = VecDeque::<ExecResult>::new();
-        for entry in committed_entries_drainer {
+        let mut applied_count = 0usize;
+        let mut encryption_pause = None;
+        let mut pause_pos = None;
+        for (pos, entry) in apply.entries.iter().enumerate() {
             let mut trace_ctx = None;
             while let Some(next_trace_ctx) = trace_ctxs.peek() {
                 // Defensive logic for the case that trance_ctxs containing redundant elements.
@@ -1759,10 +1776,43 @@ impl Applier {
             ctx.exec_log_term = entry.term;
             let result = match entry.get_entry_type() {
                 eraftpb::EntryType::EntryNormal => {
-                    self.handle_raft_entry_normal(ctx, trace_ctx, &entry)
+                    match self.handle_raft_entry_normal(ctx, trace_ctx, entry) {
+                        Ok(res) => res,
+                        Err(err) if should_pause_for_encryption_error(entry, &err) => {
+                            let mut data = entry.get_data();
+                            let proposal_ctx = ProposalContext::from_bytes(entry.get_context());
+                            let encryption_header =
+                                if proposal_ctx.contains(ProposalContext::ENCRYPTED) {
+                                    data.get_u32()
+                                } else {
+                                    0
+                                };
+                            warn!(
+                                "{} pause apply due to encryption key unavailable at raft index {} (header={}), err={}",
+                                self.tag(),
+                                entry.get_index(),
+                                encryption_header,
+                                err
+                            );
+                            encryption_pause = Some(EncryptionApplyPause {
+                                raft_index: entry.get_index(),
+                                encryption_header,
+                            });
+                            pause_pos = Some(pos);
+                            break;
+                        }
+                        Err(err) => {
+                            panic!(
+                                "{} failed to parse encrypted raft cmd at index {}: {}",
+                                self.tag(),
+                                entry.get_index(),
+                                err
+                            );
+                        }
+                    }
                 }
                 eraftpb::EntryType::EntryConfChange | eraftpb::EntryType::EntryConfChangeV2 => {
-                    self.handle_raft_entry_conf_change(ctx, trace_ctx, &entry)
+                    self.handle_raft_entry_conf_change(ctx, trace_ctx, entry)
                 }
             };
             match result {
@@ -1771,6 +1821,29 @@ impl Applier {
                     results.push_back(res);
                 }
             }
+            applied_count = pos + 1;
+        }
+
+        if let Some(pause) = encryption_pause {
+            let pause_seq = pause.raft_index;
+            self.paused_apply_queue
+                .pause_encryption(pause_seq, &format!("{} encryption", self.tag()));
+            let remaining_entries = apply.entries.split_off(pause_pos.unwrap_or(applied_count));
+            let paused_apply = MsgApply {
+                term: apply.term,
+                entries: remaining_entries,
+                new_role: None,
+                cbs: vec![],
+                bucket_meta: apply.bucket_meta.clone(),
+            };
+            self.paused_apply_queue.queue.push_front(paused_apply);
+            match self.encryption_pause {
+                Some(old) if old.raft_index <= pause_seq => {}
+                _ => self.encryption_pause = Some(pause),
+            }
+            apply.entries.clear();
+        } else if applied_count > 0 {
+            apply.entries.drain(..applied_count);
         }
 
         if let Some(host) = &ctx.coprocessor_host {
@@ -1835,7 +1908,7 @@ impl Applier {
             .map(|cb| (cb.index, cb.trace_ctx.clone()))
             .collect();
         self.append_proposal(apply.cbs.drain(..));
-        self.handle_raft_committed_entries(ctx, apply.entries.drain(..), trace_ctxs);
+        self.handle_raft_committed_entries(ctx, &mut apply, trace_ctxs);
         self.snap.take();
         if let Some(state) = apply.new_role {
             self.on_role_changed(state);
@@ -2118,6 +2191,41 @@ impl Applier {
         assert_eq!(self.region_id(), region_id);
         self.lock_cache.shrink_to_fit();
         self.maybe_propose_switch_mem_table(ctx, Instant::now());
+        if let Some(pause) = self.encryption_pause {
+            if let Some(encryption_key) = self.encryption_key.as_ref() {
+                match encryption_key.switch_if_header_mismatch(pause.encryption_header) {
+                    Ok(new_key) => {
+                        self.encryption_key = Some(new_key);
+                        if self.paused_apply_queue.try_unpause_encryption(
+                            pause.raft_index,
+                            &format!("{} encryption", self.tag()),
+                        ) {
+                            info!(
+                                "{} resume apply after encryption key becomes ready at raft index {}",
+                                self.tag(),
+                                pause.raft_index
+                            );
+                            self.encryption_pause = None;
+                            self.resume_handle_apply(ctx);
+                        }
+                    }
+                    Err(err) => {
+                        debug!(
+                            "{} encryption key still unavailable, paused at raft index {}, err={}",
+                            self.tag(),
+                            pause.raft_index,
+                            err
+                        );
+                    }
+                }
+            } else {
+                debug!(
+                    "{} apply paused due to encryption error but encryption_key is None, paused at raft index {}",
+                    self.tag(),
+                    pause.raft_index
+                );
+            }
+        }
     }
 
     fn new_raft_cmd_request(&self) -> RaftCmdRequest {
@@ -2891,14 +2999,14 @@ pub(crate) fn parse_conf_change_cmd(
     let (index, _) = (entry.get_index(), entry.get_term());
     let conf_change: ConfChangeV2 = match entry.get_entry_type() {
         EntryType::EntryConfChange => {
-            let conf_change: ConfChange = parse_data_at(entry.get_data(), index, tag);
+            let conf_change: ConfChange = parse_data_at(entry.get_data(), index, &tag);
             use raft_proto::ConfChangeI;
             conf_change.into_v2()
         }
-        EntryType::EntryConfChangeV2 => parse_data_at(entry.get_data(), index, tag),
+        EntryType::EntryConfChangeV2 => parse_data_at(entry.get_data(), index, &tag),
         _ => unreachable!(),
     };
-    let cmd = parse_data_at(conf_change.get_context(), index, tag);
+    let cmd = parse_data_at(conf_change.get_context(), index, &tag);
     (cmd, conf_change)
 }
 
@@ -3188,13 +3296,14 @@ pub struct ApplyMetrics {
 pub(crate) struct PausedApplyQueue {
     queue: VecDeque<MsgApply>,
     paused_sequences: Vec<u64>,
+    encryption_pause_seq: Option<u64>,
 }
 
 impl PausedApplyQueue {
     /// Note that if `must_not_paused` is false, there would be part of entries
     /// can be applied.
     pub fn must_not_paused(&self) -> bool {
-        let not_paused = self.paused_sequences.is_empty();
+        let not_paused = self.effective_pause_seq().is_none();
         if not_paused {
             // If queue is not empty, the entries in it would have no chance to apply.
             // It should be caused by missing to call `resume_handle_apply` after unpause.
@@ -3208,12 +3317,17 @@ impl PausedApplyQueue {
     }
 
     pub fn paused_sequence(&self) -> Option<u64> {
-        self.paused_sequences.first().cloned()
+        self.effective_pause_seq()
     }
 
     pub fn pause(&mut self, seq: u64, label: &str) {
         info!("{} pause apply at {}", label, seq);
         self.paused_sequences.push(seq);
+    }
+
+    pub fn pause_encryption(&mut self, seq: u64, label: &str) {
+        info!("{} pause apply at {}", label, seq);
+        self.encryption_pause_seq = Some(seq);
     }
 
     pub fn unpause(&mut self, label: &str) -> Option<u64> {
@@ -3240,8 +3354,18 @@ impl PausedApplyQueue {
     /// Return true when the seq is un-paused.
     /// Otherwise false.
     pub fn try_unpause(&mut self, seq: u64, label: &str) -> bool {
-        if self.paused_sequence() == Some(seq) {
+        if self.effective_pause_seq() == Some(seq) {
             self.unpause(label);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn try_unpause_encryption(&mut self, seq: u64, label: &str) -> bool {
+        if self.encryption_pause_seq == Some(seq) {
+            self.encryption_pause_seq = None;
+            info!("{} unpause apply at {}", label, seq);
             true
         } else {
             false
@@ -3259,7 +3383,7 @@ impl PausedApplyQueue {
         if self.queue.is_empty() {
             return None;
         }
-        if let Some(&seq) = self.paused_sequences.first() {
+        if let Some(seq) = self.effective_pause_seq() {
             let front = self.queue.front_mut().unwrap();
             // Treat message with empty entries as not paused.
             // Otherwise, this message would block following available entries.
@@ -3295,6 +3419,18 @@ impl PausedApplyQueue {
     pub fn sort_and_dedup_paused_seqs(&mut self) {
         self.paused_sequences.sort();
         self.paused_sequences.dedup();
+    }
+
+    fn effective_pause_seq(&self) -> Option<u64> {
+        match (
+            self.paused_sequences.first().copied(),
+            self.encryption_pause_seq,
+        ) {
+            (Some(seq), Some(encryption_seq)) => Some(std::cmp::min(seq, encryption_seq)),
+            (Some(seq), None) => Some(seq),
+            (None, Some(encryption_seq)) => Some(encryption_seq),
+            (None, None) => None,
+        }
     }
 }
 
