@@ -1495,7 +1495,10 @@ impl BuildingWorker {
                 "{} worker-{} start to build sst file {}",
                 task_id, worker_id, file_id
             );
+            // load_data builds SST files on the data-import path. It is not on
+            // the OOM-sensitive cop / compaction path, so pass unlimited quota.
             let mut builder = Builder::new(
+                std::sync::Arc::new(tikv_util::memory::MemoryQuota::new(usize::MAX)),
                 file_id,
                 block_size,
                 compression_type,

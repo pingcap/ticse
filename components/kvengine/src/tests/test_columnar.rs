@@ -1306,7 +1306,7 @@ fn new_sst_table_for_columnar(
     let comp_lvl = engine.opts.table_builder_options.compression_lvl;
     let fs = engine.fs.clone();
 
-    let mut builder = table::sstable::builder::Builder::new(
+    let mut builder = table::sstable::builder::Builder::for_test(
         id,
         block_size,
         comp_tp,

@@ -361,9 +361,15 @@ impl L0Builder {
         checksum_type: ChecksumType,
         encryption_key: Option<EncryptionKey>,
     ) -> Self {
+        // TODO(strict-memory-limit follow-up): wire the parent compaction's
+        // `strict_sst_memory_quota` here so L0 build also goes through
+        // admission control. For v3 we pass unlimited because L0 block size
+        // is small (~16 KiB target) and not the OOM driver per plan §7.
+        let unlimited = std::sync::Arc::new(tikv_util::memory::MemoryQuota::new(usize::MAX));
         let mut builders = Vec::with_capacity(4);
         for _ in 0..NUM_CFS {
             let builder = Builder::new(
+                unlimited.clone(),
                 fid,
                 block_size,
                 NO_COMPRESSION,

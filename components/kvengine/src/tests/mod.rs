@@ -1592,7 +1592,7 @@ where
     let comp_tp = engine.opts.table_builder_options.compression_tps[0];
     let comp_lvl = engine.opts.table_builder_options.compression_lvl;
 
-    let mut builder = table::sstable::builder::Builder::new(
+    let mut builder = table::sstable::builder::Builder::for_test(
         id,
         block_size,
         comp_tp,

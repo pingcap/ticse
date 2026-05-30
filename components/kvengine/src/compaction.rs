@@ -151,6 +151,14 @@ pub struct CompactionClient {
     // Whether the compaction client is used during restore (trim over bound & truncate ts).
     for_restore: bool,
     columnar_meta_cache: ColumnarMetaCache,
+    /// Strict admission quota threaded into every `CompactionCtx` built by
+    /// `compact()`. tikv-server gets unlimited
+    /// (`MemoryQuota::new(usize::MAX)`); cop-worker / tikv-worker get a
+    /// real cap from `start_server_impl`.
+    strict_sst_memory_quota: Arc<tikv_util::memory::MemoryQuota>,
+    /// Per-compaction wait timeout for `reserve_quota_async` (Builder /
+    /// persist_*). Defaults to 30 min in cloud_worker config.
+    compaction_wait_timeout: std::time::Duration,
 }
 
 impl CompactionClient {
@@ -167,6 +175,8 @@ impl CompactionClient {
         local_dirs: Vec<PathBuf>,
         for_restore: bool,
         columnar_meta_cache: ColumnarMetaCache,
+        strict_sst_memory_quota: Arc<tikv_util::memory::MemoryQuota>,
+        compaction_wait_timeout: std::time::Duration,
     ) -> Self {
         let remote_compactors = RemoteCompactors::new(remote_url);
         let client = security_mgr
@@ -185,6 +195,8 @@ impl CompactionClient {
             local_dirs,
             for_restore,
             columnar_meta_cache,
+            strict_sst_memory_quota,
+            compaction_wait_timeout,
         }
     }
 
@@ -288,6 +300,8 @@ impl CompactionClient {
             local_dirs: self.local_dirs.clone(),
             for_restore: self.for_restore,
             columnar_meta_cache: self.columnar_meta_cache.clone(),
+            strict_sst_memory_quota: self.strict_sst_memory_quota.clone(),
+            compaction_wait_timeout: self.compaction_wait_timeout,
         };
         let req = &ctx.req;
         let mut remote_compactor = self.get_remote_compactor();
@@ -3815,6 +3829,15 @@ pub struct CompactionCtx {
     pub local_dirs: Vec<PathBuf>,
     pub for_restore: bool,
     pub columnar_meta_cache: ColumnarMetaCache,
+    /// Strict admission quota for input load + Builder + persist_*. Constructed
+    /// from `cloud_worker::Config::strict_sst_memory_quota`. Pass `Arc::new(
+    /// MemoryQuota::new(usize::MAX))` for paths that should bypass enforcement
+    /// (e.g. restore tools).
+    pub strict_sst_memory_quota: Arc<tikv_util::memory::MemoryQuota>,
+    /// Upper bound a compaction will wait on saturated quota before
+    /// returning `MemoryQuotaWaitTimeout`. Sourced from
+    /// `cloud_worker::Config::strict_sst_memory_quota_compaction_wait_timeout`.
+    pub compaction_wait_timeout: std::time::Duration,
 }
 
 fn merge_table_change(
@@ -4304,6 +4327,7 @@ async fn compact_destroy_range(
             let t =
                 sstable::SsTable::new(file, BlockCache::None, ctx.encryption_key.clone()).unwrap();
             let mut builder = sstable::Builder::new(
+                ctx.strict_sst_memory_quota.clone(),
                 new_id,
                 block_size,
                 t.compression_type(),
@@ -4328,7 +4352,16 @@ async fn compact_destroy_range(
             }
             let mut buf = Vec::with_capacity(builder.estimated_size());
             let res = builder.finish(0, &mut buf)?;
-            (buf.into(), res.smallest, res.biggest, res.meta_offset)
+            // Reserve strict quota for this destroy_range output upload; the
+            // guard wraps the buf via `Bytes::from_owner` so the heap stays
+            // accounted until the spawned `dfs.create` completes.
+            let upload_guard =
+                reserve_persist_quota(ctx, buf.len(), "compaction_destroy_range").await?;
+            let bytes = bytes::Bytes::from_owner(crate::strict_memory::BufWithQuota {
+                vec: buf,
+                _quota: upload_guard,
+            });
+            (bytes, res.smallest, res.biggest, res.meta_offset)
         };
         let dfs_clone = dfs.clone();
         let task = dfs.get_runtime().spawn(async move {
@@ -4480,7 +4513,20 @@ async fn compact_destroy_range_for_columnar(
         }
         if file_builder.num_tables() > 0 {
             cnt += 1;
-            persist_columnar_file(level, &mut file_builder, tx.clone(), ctx.dfs.clone(), opts);
+            let guard = reserve_persist_quota(
+                ctx,
+                file_builder.estimated_size,
+                "compaction_persist_columnar",
+            )
+            .await?;
+            persist_columnar_file(
+                level,
+                &mut file_builder,
+                tx.clone(),
+                ctx.dfs.clone(),
+                opts,
+                guard,
+            );
         }
     }
     let mut errors = vec![];
@@ -4577,6 +4623,7 @@ async fn compact_truncate_ts(
             let t =
                 sstable::SsTable::new(file, BlockCache::None, ctx.encryption_key.clone()).unwrap();
             let mut builder = sstable::Builder::new(
+                ctx.strict_sst_memory_quota.clone(),
                 new_id,
                 block_size,
                 t.compression_type(),
@@ -4601,7 +4648,14 @@ async fn compact_truncate_ts(
             }
             let mut buf = Vec::with_capacity(builder.estimated_size());
             let res = builder.finish(0, &mut buf)?;
-            (buf.into(), res.smallest, res.biggest, res.meta_offset)
+            // Reserve strict quota for this truncate_ts output upload.
+            let upload_guard =
+                reserve_persist_quota(ctx, buf.len(), "compaction_truncate_ts").await?;
+            let bytes = bytes::Bytes::from_owner(crate::strict_memory::BufWithQuota {
+                vec: buf,
+                _quota: upload_guard,
+            });
+            (bytes, res.smallest, res.biggest, res.meta_offset)
         };
 
         let dfs_clone = dfs.clone();
@@ -4731,7 +4785,20 @@ async fn compact_truncate_ts_for_columnar(
         }
         if file_builder.num_tables() > 0 {
             cnt += 1;
-            persist_columnar_file(level, &mut file_builder, tx.clone(), ctx.dfs.clone(), opts);
+            let guard = reserve_persist_quota(
+                ctx,
+                file_builder.estimated_size,
+                "compaction_persist_columnar",
+            )
+            .await?;
+            persist_columnar_file(
+                level,
+                &mut file_builder,
+                tx.clone(),
+                ctx.dfs.clone(),
+                opts,
+                guard,
+            );
         }
     }
     let mut errors = vec![];
@@ -4832,6 +4899,7 @@ async fn compact_trim_over_bound(
             let t =
                 sstable::SsTable::new(file, BlockCache::None, ctx.encryption_key.clone()).unwrap();
             let mut builder = sstable::Builder::new(
+                ctx.strict_sst_memory_quota.clone(),
                 new_id,
                 block_size,
                 t.compression_type(),
@@ -4854,7 +4922,14 @@ async fn compact_trim_over_bound(
             }
             let mut buf = Vec::with_capacity(builder.estimated_size());
             let res = builder.finish(0, &mut buf)?;
-            (buf.into(), res.smallest, res.biggest, res.meta_offset)
+            // Reserve strict quota for this trim_over_bound output upload.
+            let upload_guard =
+                reserve_persist_quota(ctx, buf.len(), "compaction_trim_over_bound").await?;
+            let bytes = bytes::Bytes::from_owner(crate::strict_memory::BufWithQuota {
+                vec: buf,
+                _quota: upload_guard,
+            });
+            (bytes, res.smallest, res.biggest, res.meta_offset)
         };
         let dfs_clone = dfs.clone();
         let task = dfs.get_runtime().spawn(async move {
@@ -5034,7 +5109,20 @@ async fn compact_trim_over_bound_for_columnar(
         }
         if file_builder.num_tables() > 0 {
             cnt += 1;
-            persist_columnar_file(level, &mut file_builder, tx.clone(), ctx.dfs.clone(), opts);
+            let guard = reserve_persist_quota(
+                ctx,
+                file_builder.estimated_size,
+                "compaction_persist_columnar",
+            )
+            .await?;
+            persist_columnar_file(
+                level,
+                &mut file_builder,
+                tx.clone(),
+                ctx.dfs.clone(),
+                opts,
+                guard,
+            );
         }
     }
 
@@ -5066,6 +5154,29 @@ enum FilePersistResult {
     BlobTableCreate(pb::BlobCreate),
 }
 
+/// Reserve strict-quota for a `persist_*` upload before the fire-and-forget
+/// spawn. Caller passes the path label so wait metrics distinguish which
+/// output stage saturated. Uses `SlowPatient` because the spawned upload
+/// has no fallback and waiting is preferable to abort.
+async fn reserve_persist_quota(
+    ctx: &CompactionCtx,
+    size: usize,
+    path: &'static str,
+) -> Result<tikv_util::memory::OwnedAllocated> {
+    crate::strict_memory::reserve_quota_async_labeled(
+        &ctx.strict_sst_memory_quota,
+        size,
+        crate::strict_memory::WaitPolicy::SlowPatient {
+            max_total: ctx.compaction_wait_timeout,
+            base: std::time::Duration::from_millis(100),
+            cap: std::time::Duration::from_secs(10),
+        },
+        path,
+    )
+    .await
+    .map_err(Into::into)
+}
+
 fn persist_sst(
     id: u64,
     cf: usize,
@@ -5074,11 +5185,14 @@ fn persist_sst(
     tx: mpsc::Sender<dfs::Result<FilePersistResult>>,
     fs: Arc<dyn dfs::Dfs>,
     opts: dfs::Options,
+    upload_guard: tikv_util::memory::OwnedAllocated,
 ) {
     let mut buf = Vec::with_capacity(builder.estimated_size());
     let res = match builder.finish(0, &mut buf) {
         Ok(res) => res,
         Err(err) => {
+            // `upload_guard` drops here on early return — its quota refund
+            // happens automatically via `OwnedAllocated::Drop`.
             let err_msg = format!(
                 "persist_sst build failed: id={}, cf={}, level={}: {}",
                 id, cf, target_lvl, err
@@ -5102,11 +5216,19 @@ fn persist_sst(
     );
 
     let fs_clone = fs.clone();
+    // Wrap `buf` so the upload's heap is accounted against
+    // `strict_sst_memory_quota` until `fs.create` returns (i.e. the S3 PUT
+    // has actually consumed the bytes). `Bytes::from_owner` keeps the
+    // `OwnedAllocated` alive through every `Bytes::clone`.
+    let bytes = bytes::Bytes::from_owner(crate::strict_memory::BufWithQuota {
+        vec: buf,
+        _quota: upload_guard,
+    });
     fs.get_runtime().spawn(async move {
         let _ = tx
             .send(
                 fs_clone
-                    .create(id, buf.into(), opts)
+                    .create(id, bytes, opts)
                     .await
                     .map(|_| FilePersistResult::TableCreate(tbl_create)),
             )
@@ -5121,6 +5243,7 @@ fn persist_blob_table(
     tx: mpsc::Sender<dfs::Result<FilePersistResult>>,
     fs: Arc<dyn dfs::Dfs>,
     mut opts: dfs::Options,
+    upload_guard: tikv_util::memory::OwnedAllocated,
 ) {
     let buf = builder.finish();
     let (smallest, biggest) = builder.smallest_biggest_key();
@@ -5128,11 +5251,18 @@ fn persist_blob_table(
     let blob_table_create = new_blob_create_pb(id, smallest.to_vec(), biggest.to_vec(), meta_off);
     let fs_clone = fs.clone();
     opts.file_type = FileType::Blob;
+    // `builder.finish()` returns `Bytes` already; wrap it under
+    // `BufWithQuota`-equivalent (`FileWithQuota` reuses the same shape) so
+    // the upload owns the strict-quota guard until ACK.
+    let bytes = bytes::Bytes::from_owner(crate::strict_memory::FileWithQuota {
+        bytes: buf,
+        _quota: upload_guard,
+    });
     fs.get_runtime().spawn(async move {
         let _ = tx
             .send(
                 fs_clone
-                    .create(id, buf, opts)
+                    .create(id, bytes, opts)
                     .await
                     .map(|_| FilePersistResult::BlobTableCreate(blob_table_create)),
             )
@@ -5147,6 +5277,7 @@ fn persist_columnar_file(
     tx: mpsc::Sender<dfs::Result<pb::ColumnarCreate>>,
     fs: Arc<dyn dfs::Dfs>,
     opts: dfs::Options,
+    upload_guard: tikv_util::memory::OwnedAllocated,
 ) {
     let id = builder.file_id;
     let (buf, meta_offset) = builder.build();
@@ -5159,11 +5290,15 @@ fn persist_columnar_file(
         builder.get_snap_version(),
     );
     let fs_clone = fs.clone();
+    let bytes = bytes::Bytes::from_owner(crate::strict_memory::BufWithQuota {
+        vec: buf,
+        _quota: upload_guard,
+    });
     fs.get_runtime().spawn(async move {
         let _ = tx
             .send(
                 fs_clone
-                    .create(id, buf.into(), opts.with_type(FileType::Columnar))
+                    .create(id, bytes, opts.with_type(FileType::Columnar))
                     .await
                     .map(|_| columnar_create),
             )
@@ -5195,6 +5330,7 @@ async fn compact_for_cf(
     let mut cur_sst_id = id_allocator.alloc_id().await?;
 
     let mut sst_builder = sstable::Builder::new(
+        ctx.strict_sst_memory_quota.clone(),
         cur_sst_id,
         sst_config.block_size,
         sst_config.compression_tps[target_lvl as usize - 1],
@@ -5251,6 +5387,8 @@ async fn compact_for_cf(
                 // Check if we need to rotate to a new SST or blob table.
                 if sst_builder.estimated_size() > sst_config.max_table_size {
                     cnt += 1;
+                    let est = sst_builder.estimated_size();
+                    let guard = reserve_persist_quota(ctx, est, "compaction_persist_sst").await?;
                     persist_sst(
                         cur_sst_id,
                         cf,
@@ -5259,6 +5397,7 @@ async fn compact_for_cf(
                         tx.clone(),
                         fs.clone(),
                         opts,
+                        guard,
                     );
                     cur_sst_id = id_allocator.alloc_id().await?;
                     sst_builder.reset(cur_sst_id);
@@ -5266,12 +5405,16 @@ async fn compact_for_cf(
                 if let Some((bt_config, bt_builder)) = &mut blob_table_builder {
                     if bt_builder.total_blob_size() as usize > bt_config.max_blob_table_size {
                         cnt += 1;
+                        let est = bt_builder.estimated_size();
+                        let guard =
+                            reserve_persist_quota(ctx, est, "compaction_persist_blob").await?;
                         persist_blob_table(
                             cur_blob_table_id,
                             bt_builder,
                             tx.clone(),
                             fs.clone(),
                             opts.with_type(FileType::Blob),
+                            guard,
                         );
                         cur_blob_table_id = id_allocator.alloc_id().await?;
                         bt_builder.reset(cur_blob_table_id);
@@ -5410,6 +5553,8 @@ async fn compact_for_cf(
     }
     if !sst_builder.is_empty() {
         cnt += 1;
+        let est = sst_builder.estimated_size();
+        let guard = reserve_persist_quota(ctx, est, "compaction_persist_sst").await?;
         persist_sst(
             cur_sst_id,
             cf,
@@ -5418,17 +5563,21 @@ async fn compact_for_cf(
             tx.clone(),
             fs.clone(),
             opts,
+            guard,
         );
     }
     if let Some((_, bt_builder)) = &mut blob_table_builder {
         if !bt_builder.is_empty() {
             cnt += 1;
+            let est = bt_builder.estimated_size();
+            let guard = reserve_persist_quota(ctx, est, "compaction_persist_blob").await?;
             persist_blob_table(
                 cur_blob_table_id,
                 bt_builder,
                 tx,
                 fs.clone(),
                 opts.with_type(FileType::Blob),
+                guard,
             );
         }
     }
@@ -5715,7 +5864,20 @@ async fn compact_table_for_columnar(
         if estimated_size > columnar_config.max_columnar_table_size {
             file_builder.add_table(tbl_builder);
             *cnt += 1;
-            persist_columnar_file(target_lvl, file_builder, tx.clone(), fs.clone(), opts);
+            let guard = reserve_persist_quota(
+                ctx,
+                file_builder.estimated_size,
+                "compaction_persist_columnar",
+            )
+            .await?;
+            persist_columnar_file(
+                target_lvl,
+                file_builder,
+                tx.clone(),
+                fs.clone(),
+                opts,
+                guard,
+            );
             file_builder.reset(id_allocator.alloc_id().await?);
             tbl_builder = ColumnarTableBuilder::new(
                 schema.clone(),
@@ -5800,7 +5962,13 @@ async fn transform_for_columnar(
     }
     if file_builder.num_tables() > 0 {
         cnt += 1;
-        persist_columnar_file(target_lvl, &mut file_builder, tx, fs.clone(), opts);
+        let guard = reserve_persist_quota(
+            ctx,
+            file_builder.estimated_size,
+            "compaction_persist_columnar",
+        )
+        .await?;
+        persist_columnar_file(target_lvl, &mut file_builder, tx, fs.clone(), opts, guard);
     }
     let mut errors = vec![];
     let mut columnar_creates = Vec::with_capacity(cnt);
@@ -5982,12 +6150,19 @@ async fn columnar_major_compact_for_clear_tables(
         }
         if file_builder.num_tables() > 0 {
             cnt += 1;
+            let guard = reserve_persist_quota(
+                ctx,
+                file_builder.estimated_size,
+                "compaction_persist_columnar",
+            )
+            .await?;
             persist_columnar_file(
                 level as u32,
                 &mut file_builder,
                 tx.clone(),
                 ctx.dfs.clone(),
                 opts,
+                guard,
             );
         }
     }
@@ -6196,7 +6371,13 @@ async fn convert_row_file_to_columnar_file(
     }
     if file_builder.num_tables() > 0 {
         cnt += 1;
-        persist_columnar_file(0, &mut file_builder, tx, ctx.dfs.clone(), opts);
+        let guard = reserve_persist_quota(
+            ctx,
+            file_builder.estimated_size,
+            "compaction_persist_columnar",
+        )
+        .await?;
+        persist_columnar_file(0, &mut file_builder, tx, ctx.dfs.clone(), opts, guard);
     }
     let change = ret.mut_columnar_change();
     let mut errors = vec![];
@@ -6335,7 +6516,13 @@ async fn compact_columnar_l0_files(
     }
     if file_builder.num_tables() > 0 {
         cnt += 1;
-        persist_columnar_file(1, &mut file_builder, tx, ctx.dfs.clone(), opts);
+        let guard = reserve_persist_quota(
+            ctx,
+            file_builder.estimated_size,
+            "compaction_persist_columnar",
+        )
+        .await?;
+        persist_columnar_file(1, &mut file_builder, tx, ctx.dfs.clone(), opts, guard);
     }
     let tbl_changes = ret.mut_columnar_change();
     let mut errors = vec![];
@@ -6494,7 +6681,13 @@ async fn compact_columnar_l1_files(
     }
     if file_builder.num_tables() > 0 {
         cnt += 1;
-        persist_columnar_file(2, &mut file_builder, tx, ctx.dfs.clone(), opts);
+        let guard = reserve_persist_quota(
+            ctx,
+            file_builder.estimated_size,
+            "compaction_persist_columnar",
+        )
+        .await?;
+        persist_columnar_file(2, &mut file_builder, tx, ctx.dfs.clone(), opts, guard);
     }
     let tbl_changes = ret.mut_columnar_change();
     let mut errors = vec![];
@@ -6624,7 +6817,13 @@ async fn compact_all_columnar_files(
     }
     if file_builder.num_tables() > 0 {
         cnt += 1;
-        persist_columnar_file(2, &mut file_builder, tx, ctx.dfs.clone(), opts);
+        let guard = reserve_persist_quota(
+            ctx,
+            file_builder.estimated_size,
+            "compaction_persist_columnar",
+        )
+        .await?;
+        persist_columnar_file(2, &mut file_builder, tx, ctx.dfs.clone(), opts, guard);
     }
 
     let tbl_changes = ret.mut_columnar_change();

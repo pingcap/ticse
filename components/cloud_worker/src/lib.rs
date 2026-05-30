@@ -356,6 +356,9 @@ fn start_server_impl(
         memory_upper_threshold,
         Some(WORKER_MEMORY_LIMITER_CURRENT_USED.clone()),
     );
+    let strict_quota_cap = config.strict_sst_memory_quota.as_memory_size() as usize;
+    let strict_sst_memory_quota = Arc::new(tikv_util::memory::MemoryQuota::new(strict_quota_cap));
+    kvengine::strict_memory::STRICT_SST_MEMORY_QUOTA_CAPACITY_BYTES.set(strict_quota_cap as i64);
 
     let ia_ctx = create_ia_ctx(&config, dfs.clone(), thread_pool.handle())
         .expect("create IA context failed");
@@ -433,6 +436,9 @@ fn start_server_impl(
         encryption_key_manager,
         quota_limiter: Arc::new(QuotaLimiter::default()),
         memory_limiter,
+        strict_sst_memory_quota: strict_sst_memory_quota.clone(),
+        cop_wait_timeout: config.strict_sst_memory_quota_cop_wait_timeout.0,
+        compaction_wait_timeout: config.strict_sst_memory_quota_compaction_wait_timeout.0,
         block_cache,
         columnar_meta_cache,
         schema_files: Some(Arc::new(DashMap::new())),
@@ -955,6 +961,23 @@ pub struct Config {
 
     pub memory_upper_threshold: AbsoluteOrPercentSize,
 
+    /// Strict SST memory quota cap for IA-disable cop reads and compaction.
+    /// Expressed as a percentage of pod memory or an absolute byte size.
+    /// Default: 65% of pod memory.
+    pub strict_sst_memory_quota: AbsoluteOrPercentSize,
+
+    /// How long a cop IA-disable SST read may wait for strict quota before
+    /// returning a `MemoryQuotaWaitTimeout` error to TiDB.
+    /// Default: 2 s. Keep short so TiDB can retry on another node.
+    pub strict_sst_memory_quota_cop_wait_timeout: ReadableDuration,
+
+    /// How long a compaction (input reserve, Builder, persist_*) may wait
+    /// for strict quota before aborting with `MemoryQuotaWaitTimeout`.
+    /// Default: 30 min. Compaction is non-fallback work — long wait is
+    /// preferred over abort so the shard makes forward progress under
+    /// transient pressure.
+    pub strict_sst_memory_quota_compaction_wait_timeout: ReadableDuration,
+
     // Embedded configurations must be placed at the end of the struct.
     // Otherwise, it will fail to serialize to toml.
     pub pd: pd_client::Config,
@@ -1020,6 +1043,9 @@ impl Default for Config {
             push_metrics_interval: ReadableDuration::secs(30),
             read_columnar: false,
             memory_upper_threshold: AbsoluteOrPercentSize::Percent(80.0),
+            strict_sst_memory_quota: AbsoluteOrPercentSize::Percent(65.0),
+            strict_sst_memory_quota_cop_wait_timeout: ReadableDuration::secs(2),
+            strict_sst_memory_quota_compaction_wait_timeout: ReadableDuration::minutes(30),
             local_gc: LocalGcConfig::default(),
             replication_worker: ReplicationWorkerConfig::default(),
             memory: Default::default(),
@@ -1147,5 +1173,33 @@ mod tests {
         let toml = r#"cop-block-cache-size = "1GiB""#;
         let cfg: Config = toml::from_str(toml).unwrap();
         assert_eq!(cfg.cop_block_cache_size, ReadableSize::gb(1));
+    }
+
+    #[test]
+    fn test_strict_sst_memory_quota_default() {
+        let cfg = Config::default();
+        assert!(matches!(
+            cfg.strict_sst_memory_quota,
+            AbsoluteOrPercentSize::Percent(p) if (p - 65.0).abs() < f64::EPSILON,
+        ));
+    }
+
+    #[test]
+    fn test_strict_sst_memory_quota_override() {
+        let toml = r#"strict-sst-memory-quota = "2GiB""#;
+        let cfg: Config = toml::from_str(toml).unwrap();
+        assert!(matches!(
+            cfg.strict_sst_memory_quota,
+            AbsoluteOrPercentSize::Abs(sz) if sz == ReadableSize::gb(2),
+        ));
+    }
+
+    #[test]
+    fn test_strict_sst_memory_quota_cop_wait_timeout_default() {
+        let cfg = Config::default();
+        assert_eq!(
+            cfg.strict_sst_memory_quota_cop_wait_timeout,
+            ReadableDuration::secs(2)
+        );
     }
 }

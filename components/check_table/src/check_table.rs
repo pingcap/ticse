@@ -536,6 +536,11 @@ impl BackupReader {
             meta_file_cache: new_meta_file_cache(1024),
             columnar_meta_cache: ColumnarMetaCache::default(),
             encryption_key_manager: kv.get_encryption_key_manager(),
+            // Unlimited quota — check_table is a maintenance tool, not subject to OOM prevention.
+            strict_sst_memory_quota: std::sync::Arc::new(tikv_util::memory::MemoryQuota::new(
+                usize::MAX,
+            )),
+            cop_wait_timeout: std::time::Duration::from_secs(2),
         };
         Self {
             ts,

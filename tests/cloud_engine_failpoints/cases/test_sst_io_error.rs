@@ -11,7 +11,15 @@ use kvengine::table::{
 // After fix: set_block returns error via valid()/error() instead of panicking.
 #[test]
 fn test_set_block_returns_error_on_io_failure() {
-    let mut builder = Builder::new(1, 4096, NO_COMPRESSION, 0, ChecksumType::default(), None);
+    let mut builder = Builder::new(
+        Arc::new(tikv_util::memory::MemoryQuota::new(usize::MAX)),
+        1,
+        4096,
+        NO_COMPRESSION,
+        0,
+        ChecksumType::default(),
+        None,
+    );
     let key = b"key00";
     let value_buf = Value::encode_buf(0, &[0], 0, key);
     builder

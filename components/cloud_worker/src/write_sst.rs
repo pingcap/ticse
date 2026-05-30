@@ -183,7 +183,10 @@ pub async fn handle_write_sst(
                         }
                     };
 
+                    // write_sst is an external HTTP path (e.g. SST ingest); not the
+                    // OOM-sensitive cop / compaction path, so pass unlimited quota.
                     builder = Some(Builder::new(
+                        std::sync::Arc::new(tikv_util::memory::MemoryQuota::new(usize::MAX)),
                         file_id,
                         ctx.block_size, /* it's from `config.cop_block_size` which is the same
                                          * as TiKV's */

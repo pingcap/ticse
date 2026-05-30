@@ -41,6 +41,7 @@ pub mod read;
 pub mod shard;
 pub mod split;
 pub mod stats;
+pub mod strict_memory;
 pub mod table;
 pub mod table_id;
 pub mod table_stats;

@@ -190,6 +190,13 @@ impl Engine {
                 opts.local_dirs.clone(),
                 opts.for_restore,
                 columnar_meta_cache,
+                // tikv-server uses unlimited quota: only cop-worker / tikv-worker
+                // enforce strict admission, since their pods are the OOM-sensitive
+                // workloads (issue #5205, #4963).
+                Arc::new(tikv_util::memory::MemoryQuota::new(usize::MAX)),
+                // tikv-server's local compaction is a rare fallback path; the
+                // wait timeout never matters because the quota is unlimited.
+                std::time::Duration::from_secs(30 * 60),
             ),
             id_allocator,
             managed_safe_ts: AtomicU64::new(0),
@@ -217,6 +224,9 @@ impl Engine {
             available_space_bytes: AtomicU64::new(u64::MAX),
             worker_handles: Default::default(),
             meta_pack_scheduler: recoverer.meta_pack_scheduler().cloned(),
+            // tikv-server uses unlimited quota; cop-worker / tikv-worker set a real cap
+            // via start_server_impl.
+            strict_sst_memory_quota: Arc::new(tikv_util::memory::MemoryQuota::new(usize::MAX)),
         };
         let en = Engine {
             core: Arc::new(core),
@@ -497,6 +507,9 @@ pub struct EngineCore {
     pub(crate) meta_pack_scheduler: Option<MetaPackScheduler>,
     pub(crate) available_space_bytes: AtomicU64, // Set during store heartbeat.
     pub(crate) worker_handles: Mutex<Vec<thread::JoinHandle<()>>>,
+    /// Strict SST memory quota for the cop IA-disable path and compaction.
+    /// `Arc::new(MemoryQuota::new(usize::MAX))` means unlimited (tikv-server).
+    pub strict_sst_memory_quota: Arc<tikv_util::memory::MemoryQuota>,
 }
 
 impl Drop for EngineCore {
@@ -932,6 +945,7 @@ impl EngineCore {
         let zstd_compression_lvl = self.opts.table_builder_options.compression_lvl;
         let checksum_type = self.comp_client.checksum_type;
         let mut builder = table::sstable::Builder::new(
+            self.strict_sst_memory_quota.clone(),
             0,
             block_size,
             ZSTD_COMPRESSION,

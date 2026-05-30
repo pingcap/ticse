@@ -710,6 +710,7 @@ fn make_sstable(
     let mut rng = thread_rng();
 
     let mut builder = sstable::Builder::new(
+        Arc::new(tikv_util::memory::MemoryQuota::new(usize::MAX)),
         file_id,
         block_size,
         NO_COMPRESSION,
@@ -1146,6 +1147,7 @@ fn make_blob_table_with_kvs(
     kvs: &Vec<(String, String)>,
 ) -> (Bytes, u64, Bytes, u64) {
     let mut sst_builder = sstable::Builder::new(
+        Arc::new(tikv_util::memory::MemoryQuota::new(usize::MAX)),
         sst_fid,
         BLOCK_SIZE,
         NO_COMPRESSION,

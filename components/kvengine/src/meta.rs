@@ -2108,6 +2108,24 @@ impl FileMeta {
         self.file_type == FileType::Sst && self.level == 0 && self.l0_size > 0
     }
 
+    /// Returns a size hint for admission-controlled downloads on the cop
+    /// IA-disable path. Used only by `Shard::prepare_file` when wrapping the
+    /// `Bytes` result against the strict SST memory quota.
+    ///
+    /// - L0 SST with size → `Some(l0_size)` (raw file size on S3)
+    /// - L1+ SST / Columnar / Blob / VectorIndex → `Some(table_meta_off)`
+    ///   (conservative proxy for actual download size)
+    /// - Schema / TxnChunk / Fts → `None` (no usable size; bypass the quota)
+    pub fn size_hint_for_download(&self) -> Option<u64> {
+        if self.is_l0_sst_with_size() {
+            Some(self.l0_size as u64)
+        } else if self.table_meta_off > 0 {
+            Some(self.table_meta_off as u64)
+        } else {
+            None
+        }
+    }
+
     pub fn from_l0_table(table: &kvenginepb::L0Create) -> Self {
         Self::new(
             -1,
@@ -2406,6 +2424,69 @@ mod tests {
             meta.add_file(id, file_meta);
         }
         meta
+    }
+
+    fn fm_for_test(file_type: FileType, level: u8, l0_size: u32, table_meta_off: u32) -> FileMeta {
+        FileMeta {
+            cf: 0,
+            level,
+            file_type,
+            smallest: Bytes::new(),
+            biggest: Bytes::new(),
+            l0_size,
+            table_meta_off,
+            snap_version: None,
+        }
+    }
+
+    #[test]
+    fn test_size_hint_for_download_l0_sst() {
+        let fm = fm_for_test(FileType::Sst, 0, 4096, 0);
+        assert_eq!(fm.size_hint_for_download(), Some(4096));
+    }
+
+    #[test]
+    fn test_size_hint_for_download_l1_sst() {
+        let fm = fm_for_test(FileType::Sst, 1, 0, 8192);
+        assert_eq!(fm.size_hint_for_download(), Some(8192));
+    }
+
+    #[test]
+    fn test_size_hint_for_download_columnar() {
+        let fm = fm_for_test(FileType::Columnar, 1, 0, 16384);
+        assert_eq!(fm.size_hint_for_download(), Some(16384));
+    }
+
+    #[test]
+    fn test_size_hint_for_download_blob() {
+        let fm = fm_for_test(FileType::Blob, 0, 0, 32768);
+        assert_eq!(fm.size_hint_for_download(), Some(32768));
+    }
+
+    #[test]
+    fn test_size_hint_for_download_vector_index() {
+        let fm = fm_for_test(FileType::VectorIndex, 0, 0, 4096);
+        assert_eq!(fm.size_hint_for_download(), Some(4096));
+    }
+
+    #[test]
+    fn test_size_hint_for_download_schema_returns_none() {
+        let fm = fm_for_test(FileType::Schema, 0, 0, 0);
+        assert_eq!(fm.size_hint_for_download(), None);
+    }
+
+    #[test]
+    fn test_size_hint_for_download_txn_chunk_returns_none() {
+        let fm = fm_for_test(FileType::TxnChunk, 0, 0, 0);
+        assert_eq!(fm.size_hint_for_download(), None);
+    }
+
+    #[test]
+    fn test_size_hint_for_download_l0_sst_without_size_returns_none() {
+        // L0 SST built before the l0_size field was introduced: l0_size = 0,
+        // table_meta_off = 0 → no usable hint, bypass the quota.
+        let fm = fm_for_test(FileType::Sst, 0, 0, 0);
+        assert_eq!(fm.size_hint_for_download(), None);
     }
 
     #[test]

@@ -695,7 +695,11 @@ mod tests {
         }
         let sst_fid = 123; // Example SST file ID
         let checksum_type = ChecksumType::Crc32c; // Example checksum type
-        builder.finish_block(sst_fid, checksum_type).unwrap();
+        let quota = std::sync::Arc::new(tikv_util::memory::MemoryQuota::new(usize::MAX));
+        let mut owned = tikv_util::memory::OwnedAllocated::new(quota);
+        builder
+            .finish_block(sst_fid, checksum_type, &mut owned)
+            .unwrap();
         let block_data = builder.get_buf()[4..].to_vec(); // Skip the first 4 bytes of the buffer, which is the checksum
         Bytes::from(block_data)
     }

@@ -1538,7 +1538,7 @@ mod tests {
     ) {
         let mut rng = thread_rng();
 
-        let mut builder = sstable::Builder::new(
+        let mut builder = sstable::Builder::for_test(
             file_id,
             4096,
             NO_COMPRESSION,

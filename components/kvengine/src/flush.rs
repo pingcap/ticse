@@ -447,7 +447,12 @@ impl Engine {
         let mut fids = self.id_allocator.alloc_id_async(fid_count as usize).await?;
         let l0_fid = fids.pop().unwrap();
         if l0_builder_start_cf == LOCK_CF {
+            // Flush path: bypass the strict SST memory quota (pass unlimited).
+            // Flush is on the write/raft critical path and a quota wait would
+            // stall apply progress. Flush memory is bounded by the upstream
+            // memtable size limit, not by strict admission.
             let mut write_cf_builder = Builder::new(
+                std::sync::Arc::new(tikv_util::memory::MemoryQuota::new(usize::MAX)),
                 fids.pop().unwrap(),
                 opts.block_size,
                 NO_COMPRESSION,

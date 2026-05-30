@@ -100,6 +100,9 @@ pub(crate) struct Context {
     pub coprocessor_limiter: WorkerLimiter,
     pub compaction_limiter: WorkerLimiter,
     pub memory_limiter: MemoryLimiter,
+    pub strict_sst_memory_quota: Arc<tikv_util::memory::MemoryQuota>,
+    pub cop_wait_timeout: std::time::Duration,
+    pub compaction_wait_timeout: std::time::Duration,
     pub txn_chunk_manager: TxnChunkManager,
     pub ia_ctx: IaCtx,
     pub read_columnar: bool,
@@ -144,6 +147,8 @@ impl Context {
             read_columnar: self.read_columnar,
             encryption_key_manager: self.encryption_key_manager.clone(),
             meta_file_cache: self.meta_file_cache.clone(),
+            strict_sst_memory_quota: self.strict_sst_memory_quota.clone(),
+            cop_wait_timeout: self.cop_wait_timeout,
         }
     }
 }
@@ -373,6 +378,38 @@ async fn execute_remote_compaction(
         }
     };
 
+    // Strict second-layer admission: bound the aggregate `Bytes` heap held
+    // by all concurrent compaction inputs against `strict_sst_memory_quota`.
+    // `MemoryLimiter` above is the lax `input_size * 2` first layer; both
+    // must pass. SlowPatient is correct here because the shard must complete
+    // locally and cannot fall back to another worker. The explicit
+    // `compaction_input` path label distinguishes input admission saturation
+    // from later `persist_*` stages in the wait_seconds / wait_timeout_total
+    // metrics.
+    let input_quota_guard = match kvengine::strict_memory::reserve_quota_async_labeled(
+        &ctx.strict_sst_memory_quota,
+        comp_req.input_size as usize,
+        kvengine::strict_memory::WaitPolicy::SlowPatient {
+            max_total: ctx.compaction_wait_timeout,
+            base: std::time::Duration::from_millis(100),
+            cap: std::time::Duration::from_secs(10),
+        },
+        "compaction_input",
+    )
+    .await
+    {
+        Ok(guard) => guard,
+        Err(err) => {
+            warn!("{} strict memory quota wait timeout", comp_req.get_tag();
+                "input_size" => comp_req.input_size, "err" => ?err);
+            let body = hyper::Body::from("strict memory quota wait timeout");
+            return Ok(hyper::Response::builder()
+                .status(StatusCode::SERVICE_UNAVAILABLE)
+                .body(body)
+                .unwrap());
+        }
+    };
+
     let encryption_key = if !comp_req.exported_encryption_meta.is_empty() {
         match cloud_encryption::current_data_key_from_encryption_meta_bytes(
             ctx.encryption_key_manager.clone(),
@@ -412,11 +449,16 @@ async fn execute_remote_compaction(
         for_restore: false,
         checksum_type,
         columnar_meta_cache: ctx.columnar_meta_cache.clone(),
+        strict_sst_memory_quota: ctx.strict_sst_memory_quota.clone(),
+        compaction_wait_timeout: ctx.compaction_wait_timeout,
     };
 
     let task = thread_pool.spawn(tikv_util::init_task_local(async move {
         tikv_util::set_current_region(comp_ctx.req.shard_id);
-        let _guard = mem_limiter_guard;
+        let _mem_guard = mem_limiter_guard;
+        // Hold the strict input quota until the spawned compaction finishes
+        // so the wrapped `Bytes` heap stays bounded under the same admission.
+        let _quota_guard = input_quota_guard;
         local_compact(&comp_ctx).await
     }));
 

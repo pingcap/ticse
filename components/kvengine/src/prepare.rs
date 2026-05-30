@@ -142,6 +142,8 @@ impl EngineCore {
             local_dirs,
             false, // for_restore
             columnar_meta_cache.clone(),
+            Arc::new(tikv_util::memory::MemoryQuota::new(usize::MAX)),
+            std::time::Duration::from_secs(30 * 60),
         );
 
         Self {
@@ -191,6 +193,7 @@ impl EngineCore {
             meta_pack_scheduler: None,
             available_space_bytes: AtomicU64::new(0),
             worker_handles: Default::default(),
+            strict_sst_memory_quota: Arc::new(tikv_util::memory::MemoryQuota::new(usize::MAX)),
         }
     }
 

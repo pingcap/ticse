@@ -1321,7 +1321,7 @@ pub(crate) mod test_util {
     }
 
     pub(crate) fn new_table_builder_for_test(sst_fid: u64) -> Builder {
-        Builder::new(
+        Builder::for_test(
             sst_fid,
             4096,
             NO_COMPRESSION,

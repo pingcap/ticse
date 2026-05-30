@@ -527,9 +527,20 @@ impl Shard {
                 IaCtx::Disabled
             };
             let meta_file_cache = ctx.meta_file_cache.clone();
+            let strict_sst_memory_quota = ctx.strict_sst_memory_quota.clone();
+            let cop_wait_timeout = ctx.cop_wait_timeout;
             runtime.spawn(async move {
-                let res =
-                    Self::prepare_file(id, &fm, fs.as_ref(), &opts, &ia_ctx, meta_file_cache).await;
+                let res = Self::prepare_file(
+                    id,
+                    &fm,
+                    fs.as_ref(),
+                    &opts,
+                    &ia_ctx,
+                    meta_file_cache,
+                    strict_sst_memory_quota,
+                    cop_wait_timeout,
+                )
+                .await;
                 if let Err(err) = tx.send(res.map(|file| (id, fm, file))) {
                     error!("failed to send result"; "tag" => tag, "file_id" => id, "err" => %err);
                 }
@@ -626,13 +637,38 @@ impl Shard {
         opts: &dfs::Options,
         ia_ctx: &IaCtx,
         meta_file_cache: Arc<Cache<u64, Arc<dyn table::file::File>, MetaFileCacheWeighter>>,
+        strict_sst_memory_quota: Arc<tikv_util::memory::MemoryQuota>,
+        cop_wait_timeout: Duration,
     ) -> Result<Arc<dyn table::file::File>> {
         match ia_ctx {
-            IaCtx::Disabled => fs
-                .read_file(id, opts.with_type(fm.file_type))
-                .await
-                .map(|data| Arc::new(InMemFile::new(id, data)) as _)
-                .map_err(|err| err.into()),
+            IaCtx::Disabled => {
+                // IA disabled: read the SST directly. When FileMeta carries a
+                // usable size hint, reserve quota before downloading so that
+                // concurrent full-scans cannot stack past the pod memory limit
+                // (issue #4963 / #4600). File types without a size hint
+                // (Schema / TxnChunk / Fts) bypass the quota and proceed
+                // with an unrestricted read.
+                let typed_opts = opts.with_type(fm.file_type);
+                let data = match fm.size_hint_for_download() {
+                    Some(sz) => {
+                        let guard = crate::strict_memory::reserve_quota_async(
+                            &strict_sst_memory_quota,
+                            sz as usize,
+                            crate::strict_memory::WaitPolicy::FastFail {
+                                timeout: cop_wait_timeout,
+                            },
+                        )
+                        .await?;
+                        let bytes = fs.read_file(id, typed_opts).await?;
+                        Bytes::from_owner(crate::strict_memory::FileWithQuota {
+                            bytes,
+                            _quota: guard,
+                        })
+                    }
+                    None => fs.read_file(id, typed_opts).await?,
+                };
+                Ok(Arc::new(InMemFile::new(id, data)) as _)
+            }
             IaCtx::Enabled(ia_mgr, data_dirs) => {
                 if fm.can_use_ia() {
                     let file = meta_file_cache

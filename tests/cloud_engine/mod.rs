@@ -45,6 +45,7 @@ mod rfengine;
 mod rfstore;
 mod split;
 mod storage_class;
+mod test_cop_strict_memory_limit;
 mod transaction;
 mod unsafe_recover;
 mod write_sst;

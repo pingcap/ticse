@@ -186,7 +186,7 @@ pub fn install_lock_cf_test_table(
     let block_size = engine.opts.table_builder_options.block_size;
     let comp_tp = engine.opts.table_builder_options.compression_tps[0];
     let comp_lvl = engine.opts.table_builder_options.compression_lvl;
-    let mut table_builder = table::sstable::builder::Builder::new(
+    let mut table_builder = table::sstable::builder::Builder::for_test(
         table_id,
         block_size,
         comp_tp,

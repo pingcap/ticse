@@ -1,10 +1,11 @@
 // Copyright 2024 PingCAP, Inc.
 
-use std::{path::PathBuf, sync::Arc};
+use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use cloud_encryption::MasterKey;
 use dashmap::DashMap;
 use quick_cache::sync::Cache;
+use tikv_util::memory::MemoryQuota;
 
 use crate::{
     dfs,
@@ -37,6 +38,12 @@ pub struct SnapCtx {
     pub meta_file_cache: Arc<Cache<u64, Arc<dyn File>, MetaFileCacheWeighter>>,
     pub columnar_meta_cache: ColumnarMetaCache,
     pub encryption_key_manager: Arc<cloud_encryption::EncryptionKeyManager>,
+    /// Strict SST memory quota for IA-disabled cop reads.
+    /// Pass `Arc::new(MemoryQuota::new(usize::MAX))` (unlimited) when no
+    /// enforcement is needed (e.g. tikv-server, restore paths).
+    pub strict_sst_memory_quota: Arc<MemoryQuota>,
+    /// How long a cop IA-disable read may wait for quota before failing.
+    pub cop_wait_timeout: Duration,
 }
 
 const ESTIMATED_META_FILE_SIZE: u64 = 64 * 1024; // 64KB

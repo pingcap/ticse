@@ -2497,6 +2497,10 @@ impl<'a> DagTest<'a> {
             meta_file_cache: new_meta_file_cache(1024 * 1024),
             columnar_meta_cache: ColumnarMetaCache::default(),
             encryption_key_manager: cluster.get_kvengine(node_id).get_encryption_key_manager(),
+            strict_sst_memory_quota: std::sync::Arc::new(tikv_util::memory::MemoryQuota::new(
+                usize::MAX,
+            )),
+            cop_wait_timeout: std::time::Duration::from_secs(2),
         };
         let mem_limiter = MemoryLimiter::new(u64::MAX, None);
 

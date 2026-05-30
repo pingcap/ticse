@@ -643,6 +643,12 @@ pub enum Error {
     ZstdCompressionFailed { input_size: usize, reason: String },
     #[error("{0}")]
     Other(String),
+    #[error(
+        "strict SST memory quota wait timed out: requested {requested_size} bytes after {waited_ms} ms"
+    )]
+    MemoryQuotaWaitTimeout { requested_size: u64, waited_ms: u64 },
+    #[error("strict SST memory quota exceeded")]
+    MemoryQuotaExceeded,
 }
 
 impl From<dfs::Error> for Error {

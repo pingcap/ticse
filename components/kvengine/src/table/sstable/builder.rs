@@ -1,12 +1,13 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 // Modifications Copyright 2022 PingCAP, Inc.
 
-use std::{cmp::Ordering, convert::TryFrom, mem, ops::Deref};
+use std::{cmp::Ordering, convert::TryFrom, mem, ops::Deref, sync::Arc};
 
 use byteorder::{ByteOrder, LittleEndian};
 use bytes::{Buf, BufMut};
 use cloud_encryption::EncryptionKey;
 use farmhash;
+use tikv_util::memory::{MemoryQuota, OwnedAllocated};
 use txn_types::decode_lock_max_ts;
 use xorf::BinaryFuse8;
 
@@ -17,6 +18,14 @@ use crate::table::{
     blobtable::BlobRef,
     compression::{lz4_compress_append, zstd_compress_append},
 };
+
+/// Granularity at which `Builder::add` releases its `pending_alloc`
+/// accumulator into the strict SST memory quota.
+///
+/// Chosen so a typical entry (~256 B) requires roughly one atomic `alloc`
+/// per 64 entries — keeps the hot path cheap while still bounding heap
+/// before a whole block accumulates. See plan §A1 (R5 risk register).
+const ALLOC_CHUNK: usize = 16 * 1024;
 
 pub const PROP_KEY_SMALLEST: &[u8] = b"smallest";
 pub const PROP_KEY_BIGGEST: &[u8] = b"biggest";
@@ -181,16 +190,41 @@ pub struct Builder {
     /// library input limits (e.g., LZ4) and to prevent producing malformed
     /// blocks on disk.
     old_block_uncompressed_size_limit: usize,
+
+    /// Per-builder guard against the shared strict SST memory quota.
+    /// Allocations made by [`Builder::add`] (chunked per-entry pre-alloc) and
+    /// [`BlockBuilder::finish_block`] (compression buf delta + worst-case buf
+    /// growth) flow through this guard. Quota is automatically released when
+    /// the `Builder` is dropped or explicitly via [`Builder::reset`].
+    quota: OwnedAllocated,
+    /// Running accumulator for per-entry sizes added by [`Builder::add`].
+    /// Released into `quota` whenever it crosses [`ALLOC_CHUNK`].
+    pending_alloc: usize,
 }
 
-impl Default for Builder {
-    fn default() -> Self {
+impl Builder {
+    // compression_lvl is the compression level for zstd compression only.
+    pub fn new(
+        quota: Arc<MemoryQuota>,
+        sst_fid: u64,
+        block_size: usize,
+        compression_tp: u8,
+        compression_lvl: i32,
+        checksum_type: ChecksumType,
+        encryption_key: Option<EncryptionKey>,
+    ) -> Self {
+        let mut block_builder = BlockBuilder::default();
+        block_builder.compression_tp = compression_tp;
+        block_builder.compression_lvl = compression_lvl;
+        let mut old_builder = BlockBuilder::default();
+        old_builder.compression_tp = compression_tp;
+        old_builder.compression_lvl = compression_lvl;
         Self {
-            sst_fid: 0,
-            block_builder: BlockBuilder::default(),
-            old_builder: BlockBuilder::default(),
-            block_size: 0,
-            checksum_type: ChecksumType::default(),
+            sst_fid,
+            block_builder,
+            old_builder,
+            block_size,
+            checksum_type,
             key_hashes: Vec::new(),
             smallest: Vec::new(),
             biggest: Vec::new(),
@@ -199,18 +233,21 @@ impl Default for Builder {
             tombs: 0,
             kv_size: 0,
             total_blob_size: 0,
-            encryption_key: None,
+            encryption_key,
             snap_version: SnapVersion::default(),
             is_lock_cf: false,
             max_lock_ts: 0,
             old_block_uncompressed_size_limit: DEFAULT_OLD_BLOCK_UNCOMPRESSED_SIZE_LIMIT,
+            quota: OwnedAllocated::new(quota),
+            pending_alloc: 0,
         }
     }
-}
 
-impl Builder {
-    // compression_lvl is the compression level for zstd compression only.
-    pub fn new(
+    /// Construct a Builder with an unlimited quota for tests / non-compaction
+    /// paths (encoder smoke tests, restore tooling, etc.) where strict
+    /// admission is not the concern under verification.
+    #[cfg(any(test, feature = "testexport"))]
+    pub fn for_test(
         sst_fid: u64,
         block_size: usize,
         compression_tp: u8,
@@ -218,16 +255,15 @@ impl Builder {
         checksum_type: ChecksumType,
         encryption_key: Option<EncryptionKey>,
     ) -> Self {
-        let mut x = Self::default();
-        x.sst_fid = sst_fid;
-        x.checksum_type = checksum_type;
-        x.block_size = block_size;
-        x.block_builder.compression_tp = compression_tp;
-        x.block_builder.compression_lvl = compression_lvl;
-        x.old_builder.compression_tp = compression_tp;
-        x.old_builder.compression_lvl = compression_lvl;
-        x.encryption_key = encryption_key;
-        x
+        Self::new(
+            Arc::new(MemoryQuota::new(usize::MAX)),
+            sst_fid,
+            block_size,
+            compression_tp,
+            compression_lvl,
+            checksum_type,
+            encryption_key,
+        )
     }
 
     pub fn set_snap_version(&mut self, snap_version: SnapVersion) {
@@ -251,6 +287,14 @@ impl Builder {
         self.total_blob_size = 0;
         self.old_entries = 0;
         self.kv_size = 0;
+        // Release the quota the previous SST accumulated. The underlying
+        // `Vec` buffers are truncated above; the OS-resident memory will be
+        // reclaimed on jemalloc dirty decay. Releasing here lets the next
+        // SST in a multi-SST compaction (see `compact_for_cf`) reserve
+        // afresh against the strict cap.
+        self.pending_alloc = 0;
+        let held = self.quota.allocated();
+        self.quota.free(held);
     }
 
     fn add_property(buf: &mut Vec<u8>, key: &[u8], val: &[u8]) {
@@ -269,6 +313,25 @@ impl Builder {
         blob_ref: Option<BlobRef>,
     ) -> Result<()> {
         let key = inner_key.deref();
+        // Point 1: chunked pre-alloc against the strict SST memory quota.
+        // `entry_size` mirrors `BlockBuilder::add_entry`'s entry layout (key
+        // suffix length + key + encoded value). Accumulate per add() call and
+        // charge against the quota whenever the running total crosses
+        // ALLOC_CHUNK — keeps the hot path to ~1 atomic per 64 typical
+        // entries.
+        let encoded_size = if blob_ref.is_some() {
+            val.encoded_size_with_blob_ref()
+        } else {
+            val.encoded_size()
+        };
+        let entry_size = 2 + key.len() + encoded_size;
+        self.pending_alloc += entry_size;
+        if self.pending_alloc >= ALLOC_CHUNK {
+            self.quota
+                .alloc(self.pending_alloc)
+                .map_err(|_| Error::MemoryQuotaExceeded)?;
+            self.pending_alloc = 0;
+        }
         match self.block_builder.last_key_order(key) {
             Some(Ordering::Equal) => {
                 self.block_builder
@@ -297,12 +360,18 @@ impl Builder {
             _ => {
                 // Only try to finish block when the key is different than last.
                 if self.block_builder.need_finish_block(self.block_size) {
-                    self.block_builder
-                        .finish_block(self.sst_fid, self.checksum_type)?;
+                    self.block_builder.finish_block(
+                        self.sst_fid,
+                        self.checksum_type,
+                        &mut self.quota,
+                    )?;
                 }
                 if self.old_builder.need_finish_block(self.block_size) {
-                    self.old_builder
-                        .finish_block(self.sst_fid, self.checksum_type)?;
+                    self.old_builder.finish_block(
+                        self.sst_fid,
+                        self.checksum_type,
+                        &mut self.quota,
+                    )?;
                 }
                 self.kv_size += (key.len() + val.user_meta_len()) as u64;
                 if let Some(blob_ref) = blob_ref {
@@ -380,11 +449,11 @@ impl Builder {
             let last_key = self.block_builder.block.tmp_keys.get_last();
             self.biggest.extend_from_slice(last_key);
             self.block_builder
-                .finish_block(self.sst_fid, self.checksum_type)?;
+                .finish_block(self.sst_fid, self.checksum_type, &mut self.quota)?;
         }
         if self.old_builder.block.kv_size > 0 {
             self.old_builder
-                .finish_block(self.sst_fid, self.checksum_type)?;
+                .finish_block(self.sst_fid, self.checksum_type, &mut self.quota)?;
         }
         assert_eq!(self.block_builder.block_keys.length() > 0, true);
         if let Some(encryption_key) = &self.encryption_key {
@@ -791,7 +860,34 @@ impl BlockBuilder {
 
     // Note: on error, the buffer content is unspecified/invalid.
     // Callers must reset (or drop) the builder before reusing it.
-    pub fn finish_block(&mut self, sst_fid: u64, checksum_tp: ChecksumType) -> Result<()> {
+    pub fn finish_block(
+        &mut self,
+        sst_fid: u64,
+        checksum_tp: ChecksumType,
+        quota: &mut OwnedAllocated,
+    ) -> Result<()> {
+        // Point 2: compression_buf cap-delta. The buffer is reused across
+        // blocks, so we only charge new capacity growth — typically zero
+        // after the first few blocks.
+        let cb_delta = self
+            .block
+            .kv_size
+            .saturating_sub(self.compression_buf.capacity());
+        if cb_delta > 0 {
+            quota
+                .alloc(cb_delta)
+                .map_err(|_| Error::MemoryQuotaExceeded)?;
+        }
+        // Point 3: worst-case buf growth pre-alloc. The output block is at
+        // most `kv_size` uncompressed; compression may shrink it. We pre-
+        // alloc the worst case to fail fast under quota pressure, then
+        // refund the unused portion at point 4.
+        let kv_size = self.block.kv_size;
+        quota
+            .alloc(kv_size)
+            .map_err(|_| Error::MemoryQuotaExceeded)?;
+        let buf_before = self.buf.len();
+
         self.block_keys.append(self.block.tmp_keys.get_entry(0));
         self.block_addrs
             .push(BlockAddress::new(sst_fid, self.buf.len() as u32));
@@ -830,6 +926,14 @@ impl BlockBuilder {
         let slice = self.buf.as_mut_slice();
         LittleEndian::write_u32(&mut slice[(begin_off - 4)..], checksum);
         self.block.reset();
+
+        // Point 4: refund the worst-case over-estimate from point 3. After
+        // compression, the actual `buf` growth may be smaller than the
+        // uncompressed `kv_size` we pre-allocated.
+        let actual_buf_growth = self.buf.len() - buf_before;
+        if actual_buf_growth < kv_size {
+            quota.free(kv_size - actual_buf_growth);
+        }
         Ok(())
     }
 
@@ -969,6 +1073,120 @@ mod tests {
 
     use super::*;
     use crate::table::BIT_BLOB_REF;
+
+    fn make_test_value(version: u64) -> (Vec<u8>, Value) {
+        let buf = Value::encode_buf(0u8, &[0u8], version, b"v_payload");
+        let buf_leak: &'static [u8] = Box::leak(buf.into_boxed_slice());
+        let v = Value::decode(buf_leak);
+        (buf_leak.to_vec(), v)
+    }
+
+    #[test]
+    fn test_builder_quota_exceeded_returns_error() {
+        // Tiny quota that cannot hold even one block's worth of entries.
+        let quota = Arc::new(MemoryQuota::new(8 * 1024));
+        let mut builder = Builder::new(
+            quota.clone(),
+            1,
+            4096,
+            NO_COMPRESSION,
+            0,
+            ChecksumType::default(),
+            None,
+        );
+        // Adding ~512 entries of ~64 bytes each will saturate the 8 KiB quota
+        // somewhere before the loop completes; assert we see the error rather
+        // than panic, and quota in_use stays <= capacity.
+        let mut err: Option<Error> = None;
+        for i in 0..2048u32 {
+            let key = format!("k{:014}", i).into_bytes();
+            let (_buf, v) = make_test_value(1);
+            match builder.add(InnerKey::from_inner_buf(&key), &v, None) {
+                Ok(()) => continue,
+                Err(e) => {
+                    err = Some(e);
+                    break;
+                }
+            }
+        }
+        assert!(
+            matches!(err, Some(Error::MemoryQuotaExceeded)),
+            "expected MemoryQuotaExceeded, got {:?}",
+            err
+        );
+        // Quota never exceeds capacity.
+        assert!(quota.in_use() <= 8 * 1024);
+        drop(builder);
+        assert_eq!(quota.in_use(), 0, "Builder drop should release quota");
+    }
+
+    #[test]
+    fn test_builder_drop_releases_quota() {
+        let quota = Arc::new(MemoryQuota::new(1024 * 1024));
+        {
+            let mut builder = Builder::new(
+                quota.clone(),
+                1,
+                4096,
+                NO_COMPRESSION,
+                0,
+                ChecksumType::default(),
+                None,
+            );
+            for i in 0..200u32 {
+                let key = format!("k{:014}", i).into_bytes();
+                let (_buf, v) = make_test_value(1);
+                builder
+                    .add(InnerKey::from_inner_buf(&key), &v, None)
+                    .unwrap();
+            }
+            assert!(quota.in_use() > 0, "expected some quota usage during build");
+        }
+        assert_eq!(quota.in_use(), 0, "Builder drop releases quota");
+    }
+
+    #[test]
+    fn test_builder_reset_releases_quota_for_next_sst() {
+        let quota = Arc::new(MemoryQuota::new(1024 * 1024));
+        let mut builder = Builder::new(
+            quota.clone(),
+            1,
+            4096,
+            NO_COMPRESSION,
+            0,
+            ChecksumType::default(),
+            None,
+        );
+        for i in 0..200u32 {
+            let key = format!("k{:014}", i).into_bytes();
+            let (_buf, v) = make_test_value(1);
+            builder
+                .add(InnerKey::from_inner_buf(&key), &v, None)
+                .unwrap();
+        }
+        let used_before = quota.in_use();
+        assert!(used_before > 0);
+        builder.reset(2);
+        assert_eq!(
+            quota.in_use(),
+            0,
+            "reset must release prior-SST quota allocation"
+        );
+    }
+
+    #[test]
+    fn test_builder_for_test_uses_unlimited_quota() {
+        // for_test should accept any payload size without quota errors.
+        let mut builder =
+            Builder::for_test(1, 4096, NO_COMPRESSION, 0, ChecksumType::default(), None);
+        for i in 0..5000u32 {
+            let key = format!("k{:014}", i).into_bytes();
+            let (_buf, v) = make_test_value(1);
+            builder
+                .add(InnerKey::from_inner_buf(&key), &v, None)
+                .unwrap();
+        }
+    }
 
     #[test]
     fn test_entry_slice() {
@@ -1221,8 +1439,12 @@ mod tests {
 
         let sst_fid = 123;
         let checksum_type = ChecksumType::Crc32c;
+        let quota = Arc::new(MemoryQuota::new(usize::MAX));
+        let mut owned = OwnedAllocated::new(quota);
 
-        builder.finish_block(sst_fid, checksum_type).unwrap();
+        builder
+            .finish_block(sst_fid, checksum_type, &mut owned)
+            .unwrap();
 
         // Check if the block has been reset
         assert_eq!(builder.block.tmp_keys.length(), 0);
@@ -1250,7 +1472,11 @@ mod tests {
             }
 
             // Finish the block
-            builder.finish_block(123, ChecksumType::Crc32c).unwrap();
+            let quota = Arc::new(MemoryQuota::new(usize::MAX));
+            let mut owned = OwnedAllocated::new(quota);
+            builder
+                .finish_block(123, ChecksumType::Crc32c, &mut owned)
+                .unwrap();
         }
 
         // Clear the buffer before building the index
@@ -1385,7 +1611,7 @@ mod tests {
 
     // Helper function to create a test Builder instance
     fn create_test_builder() -> Builder {
-        Builder::new(
+        Builder::for_test(
             123,                  // sst_fid
             4096,                 // block_size
             LZ4_COMPRESSION,      // compression_tp
@@ -1443,7 +1669,7 @@ mod tests {
 
     #[test]
     fn test_builder_is_empty() {
-        let builder = Builder::new(
+        let builder = Builder::for_test(
             123,                  // sst_fid
             4096,                 // block_size
             LZ4_COMPRESSION,      // compression_tp
@@ -1466,7 +1692,7 @@ mod tests {
 
     #[test]
     fn test_builder_smallest_and_biggest() {
-        let mut builder = Builder::new(
+        let mut builder = Builder::for_test(
             123,                  // sst_fid
             4096,                 // block_size
             LZ4_COMPRESSION,      // compression_tp
@@ -1588,7 +1814,7 @@ mod tests {
         let v1 = create_test_value(1, b"value");
 
         // Probe the exact uncompressed old-block sizes for 1 and 2 old entries.
-        let mut probe = Builder::new(
+        let mut probe = Builder::for_test(
             123,                  // sst_fid
             4096,                 // block_size
             LZ4_COMPRESSION,      // compression_tp
@@ -1605,7 +1831,7 @@ mod tests {
         let size_for_two_old = probe.old_builder.uncompressed_block_size();
         assert!(size_for_two_old > size_for_one_old);
 
-        let mut builder = Builder::new(
+        let mut builder = Builder::for_test(
             123,                  // sst_fid
             4096,                 // block_size
             LZ4_COMPRESSION,      // compression_tp
@@ -1634,7 +1860,7 @@ mod tests {
 
     #[test]
     fn test_builder_add_with_keyspace_id() {
-        let mut builder = Builder::new(
+        let mut builder = Builder::for_test(
             123,                  // sst_fid
             4096,                 // block_size
             LZ4_COMPRESSION,      // compression_tp
@@ -1692,7 +1918,7 @@ mod tests {
         // For now, just verify the code path works without actual encryption
         let encryption_key = create_test_encryption_key();
 
-        let mut builder = Builder::new(
+        let mut builder = Builder::for_test(
             123,                  // sst_fid
             4096,                 // block_size
             LZ4_COMPRESSION,      // compression_tp

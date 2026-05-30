@@ -398,6 +398,15 @@ impl BlobTableBuilder {
         self.total_blob_size
     }
 
+    /// Estimate the final output buffer size for strict-quota admission.
+    /// Used by `persist_blob_table` callers to pre-reserve heap before the
+    /// fire-and-forget upload runs. Returns the data buffer size as the
+    /// dominant term; the index / properties / footer added by
+    /// `finish()` are bounded by a few KiB and folded into the cap headroom.
+    pub fn estimated_size(&self) -> usize {
+        self.buf.len()
+    }
+
     fn build_index_static(
         block_indexes: &[BlobTableIndexEntry],
         buf: &mut Vec<u8>,
