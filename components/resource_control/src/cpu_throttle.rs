@@ -9,7 +9,7 @@ use std::{
 };
 
 use dashmap::{DashMap, DashSet};
-use tikv_util::{info, sys::SysQuota};
+use tikv_util::info;
 
 use crate::{
     cpu_config::CpuThrottleConfig,
@@ -121,6 +121,9 @@ fn low_priority_dag_quota_us(global_cpu_us: u64, ratio: f64, enabled: bool) -> u
     }
     (global_cpu_us as f64 * ratio).floor() as u64
 }
+
+const TENANT_CAP_KEYSPACE_IDLE_TTL_SECS: u64 = 10 * 60;
+const TENANT_CAP_KEYSPACE_CLEANUP_INTERVAL_SECS: u64 = 60;
 
 fn scale_refill_rate_by_reference(
     base_rate_us: u64,
@@ -1431,6 +1434,10 @@ pub struct CpuThrottleManager {
     config_keyspaces: DashSet<u32>,
     /// Keyspaces auto-created by uniform tenant cap mode.
     tenant_cap_keyspaces: DashSet<u32>,
+    /// Last request time for auto-created tenant cap keyspaces.
+    tenant_cap_keyspace_last_access: DashMap<u32, Instant>,
+    /// Last time idle tenant cap keyspaces were scanned.
+    last_tenant_cap_cleanup: Arc<RwLock<Instant>>,
     /// Per-keyspace inflight allocated tokens (microseconds)
     keyspace_inflight_allocated_us: Arc<DashMap<u32, AtomicU64>>,
     /// Whether the low-priority DAG global bucket is enabled
@@ -1580,6 +1587,7 @@ impl CpuThrottleManager {
         let keyspace_quotas = Arc::new(DashMap::new());
         let config_keyspaces = DashSet::new();
         let tenant_cap_keyspaces = DashSet::new();
+        let tenant_cap_keyspace_last_access = DashMap::new();
         for (keyspace_id, quota_us) in &keyspace_cpu_us {
             // quota_us per interval -> millicores
             let millicores = quota_us / refill_interval_ms;
@@ -1691,6 +1699,8 @@ impl CpuThrottleManager {
             keyspace_quotas,
             config_keyspaces,
             tenant_cap_keyspaces,
+            tenant_cap_keyspace_last_access,
+            last_tenant_cap_cleanup: Arc::new(RwLock::new(Instant::now())),
             keyspace_inflight_allocated_us,
             low_priority_dag_enabled,
             low_priority_dag_ratio_bits,
@@ -1779,21 +1789,88 @@ impl CpuThrottleManager {
         if quota_us == 0 { None } else { Some(quota_us) }
     }
 
-    fn ensure_tenant_cap_bucket(&self, keyspace_id: u32, quota_us: u64) {
-        let current_quota_us = self.tenant_cap_quota_us.load(Ordering::Acquire);
-        if current_quota_us == 0 {
-            return;
+    fn mark_tenant_cap_keyspace_access(&self, keyspace_id: u32, now: Instant) {
+        if self.tenant_cap_keyspaces.contains(&keyspace_id) {
+            self.tenant_cap_keyspace_last_access
+                .insert(keyspace_id, now);
         }
-        let quota_us = if quota_us == current_quota_us {
-            quota_us
-        } else {
-            current_quota_us
-        };
+    }
+
+    fn ensure_tenant_cap_bucket(&self, keyspace_id: u32, now: Instant) -> bool {
+        let quota_us = self.tenant_cap_quota_us.load(Ordering::Acquire);
+        if quota_us == 0 {
+            return false;
+        }
 
         self.update_keyspace_quota(keyspace_id, quota_us);
         self.tenant_cap_keyspaces.insert(keyspace_id);
-        CPU_THROTTLE_TENANT_CAP_RATIO.set(self.tenant_max_cpu_ratio());
-        CPU_THROTTLE_TENANT_CAP_QUOTA_US.set(clamp_gauge_value(quota_us));
+        self.tenant_cap_keyspace_last_access
+            .insert(keyspace_id, now);
+        true
+    }
+
+    fn remove_tenant_cap_keyspace(&self, keyspace_id: u32) {
+        self.tenant_cap_keyspaces.remove(&keyspace_id);
+        self.tenant_cap_keyspace_last_access.remove(&keyspace_id);
+        self.remove_keyspace(keyspace_id);
+    }
+
+    fn maybe_cleanup_tenant_cap_keyspaces(&self, now: Instant) {
+        let cleanup_interval = Duration::from_secs(TENANT_CAP_KEYSPACE_CLEANUP_INTERVAL_SECS);
+        {
+            let last_cleanup = self.last_tenant_cap_cleanup.read().unwrap();
+            if now.saturating_duration_since(*last_cleanup) < cleanup_interval {
+                return;
+            }
+        }
+        {
+            let mut last_cleanup = self.last_tenant_cap_cleanup.write().unwrap();
+            if now.saturating_duration_since(*last_cleanup) < cleanup_interval {
+                return;
+            }
+            *last_cleanup = now;
+        }
+
+        let idle_ttl = Duration::from_secs(TENANT_CAP_KEYSPACE_IDLE_TTL_SECS);
+        let stale_keyspaces: Vec<u32> = self
+            .tenant_cap_keyspace_last_access
+            .iter()
+            .filter_map(|entry| {
+                let keyspace_id = *entry.key();
+                if now.saturating_duration_since(*entry.value()) < idle_ttl {
+                    return None;
+                }
+                let inflight_us = self
+                    .keyspace_inflight_allocated_us
+                    .get(&keyspace_id)
+                    .map(|v| v.load(Ordering::Acquire))
+                    .unwrap_or(0);
+                if inflight_us == 0 {
+                    Some(keyspace_id)
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        for keyspace_id in stale_keyspaces {
+            let still_stale = self
+                .tenant_cap_keyspace_last_access
+                .get(&keyspace_id)
+                .map(|last_access| now.saturating_duration_since(*last_access.value()) >= idle_ttl)
+                .unwrap_or(false);
+            if !still_stale {
+                continue;
+            }
+            let inflight_us = self
+                .keyspace_inflight_allocated_us
+                .get(&keyspace_id)
+                .map(|v| v.load(Ordering::Acquire))
+                .unwrap_or(0);
+            if inflight_us == 0 {
+                self.remove_tenant_cap_keyspace(keyspace_id);
+            }
+        }
     }
 
     /// Check if burst is allowed for a keyspace.
@@ -1930,11 +2007,15 @@ impl CpuThrottleManager {
         let fair_allocation_enabled = self.fair_allocation_enabled.load(Ordering::Acquire);
         let fair_allocation_threshold =
             f64::from_bits(self.fair_allocation_threshold_bits.load(Ordering::Acquire));
-        let tenant_cap_active = if let Some(quota_us) = self.tenant_cap_quota_us() {
-            if !self.keyspace_quotas.contains_key(&keyspace_id) {
-                self.ensure_tenant_cap_bucket(keyspace_id, quota_us);
+        let tenant_cap_active = if self.tenant_cap_quota_us().is_some() {
+            let now = Instant::now();
+            self.maybe_cleanup_tenant_cap_keyspaces(now);
+            if self.keyspace_quotas.contains_key(&keyspace_id) {
+                self.mark_tenant_cap_keyspace_access(keyspace_id, now);
+                true
+            } else {
+                self.ensure_tenant_cap_bucket(keyspace_id, now)
             }
-            true
         } else {
             false
         };
@@ -2670,12 +2751,9 @@ impl CpuThrottleManager {
 
     /// Update uniform tenant cap setting (hot update).
     pub fn update_tenant_max_cpu_ratio(&self, ratio: f64) {
-        let quota_us = if ratio > 0.0 {
-            let cpu_cores = SysQuota::cpu_cores_quota().max(1.0);
-            (cpu_cores * ratio * self.refill_interval_ms as f64 * 1000.0) as u64
-        } else {
-            0
-        };
+        let quota_us =
+            CpuThrottleConfig::compute_tenant_cap_quota_us_for(ratio, self.refill_interval_ms)
+                .unwrap_or(0);
 
         self.tenant_cap_quota_us.store(quota_us, Ordering::Release);
         self.tenant_max_cpu_ratio_bits
@@ -2683,13 +2761,14 @@ impl CpuThrottleManager {
         CPU_THROTTLE_TENANT_CAP_RATIO.set(ratio);
 
         if quota_us > 0 {
+            let now = Instant::now();
             let keyspaces: Vec<u32> = self
                 .tenant_cap_keyspaces
                 .iter()
                 .map(|entry| *entry.key())
                 .collect();
             for keyspace_id in keyspaces {
-                self.ensure_tenant_cap_bucket(keyspace_id, quota_us);
+                self.ensure_tenant_cap_bucket(keyspace_id, now);
             }
             CPU_THROTTLE_TENANT_CAP_QUOTA_US.set(clamp_gauge_value(quota_us));
         } else {
@@ -2699,9 +2778,10 @@ impl CpuThrottleManager {
                 .map(|entry| *entry.key())
                 .collect();
             for keyspace_id in keyspaces {
-                self.remove_keyspace(keyspace_id);
+                self.remove_tenant_cap_keyspace(keyspace_id);
             }
             self.tenant_cap_keyspaces.clear();
+            self.tenant_cap_keyspace_last_access.clear();
             CPU_THROTTLE_TENANT_CAP_QUOTA_US.set(0);
         }
     }
@@ -2968,6 +3048,8 @@ impl CpuThrottleManager {
 #[cfg(test)]
 mod tests {
     use std::{thread, time::Duration};
+
+    use tikv_util::sys::SysQuota;
 
     use super::*;
 
@@ -3479,6 +3561,46 @@ mod tests {
         let handle = manager.try_allocate(43, 1_000, deadline).unwrap();
         assert!(!handle.skip_throttle);
         assert_eq!(manager.keyspace_available(43), Some(quota_20 - 1_000));
+    }
+
+    #[test]
+    fn test_tenant_cap_evicts_idle_auto_created_bucket() {
+        let mut config = CpuThrottleConfig::default();
+        config.enforce_global_limit = true;
+        config.tenant_max_cpu_ratio = 0.4;
+        config.enable_pd_service_limit = false;
+        config.enable_burst = false;
+        config.enable_fair_allocation = false;
+        config.enable_dynamic_adjustment = false;
+        config.low_priority_dag_global_enabled = false;
+
+        let manager = CpuThrottleManager::new(config, 100_000, std::collections::HashMap::new());
+        let deadline = Instant::now() + Duration::from_secs(5);
+
+        let handle = manager.try_allocate(42, 1_000, deadline).unwrap();
+        assert!(!handle.skip_throttle);
+        drop(handle);
+        assert!(manager.tenant_cap_keyspaces.contains(&42));
+        assert!(manager.keyspace_available(42).is_some());
+
+        let now = Instant::now();
+        manager.tenant_cap_keyspace_last_access.insert(
+            42,
+            now.checked_sub(Duration::from_secs(TENANT_CAP_KEYSPACE_IDLE_TTL_SECS + 1))
+                .unwrap(),
+        );
+        *manager.last_tenant_cap_cleanup.write().unwrap() = now
+            .checked_sub(Duration::from_secs(
+                TENANT_CAP_KEYSPACE_CLEANUP_INTERVAL_SECS + 1,
+            ))
+            .unwrap();
+
+        let handle = manager.try_allocate(43, 1_000, deadline).unwrap();
+        assert!(!handle.skip_throttle);
+        assert!(!manager.tenant_cap_keyspaces.contains(&42));
+        assert_eq!(manager.keyspace_available(42), None);
+        assert!(manager.tenant_cap_keyspaces.contains(&43));
+        assert!(manager.keyspace_available(43).is_some());
     }
 
     #[test]
