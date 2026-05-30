@@ -1600,7 +1600,13 @@ impl KeyspaceEncryptionEntry {
         let result = Self::build_master_key_config(&meta)
             .decrypt()
             .await
-            .map(|_| ());
+            .and_then(|master_key| {
+                if master_key.is_valid() {
+                    Ok(())
+                } else {
+                    Err(EncryptionKeyError::InvalidMasterKey)
+                }
+            });
 
         let mut status = self.health_check_status.lock().unwrap();
         let previous = *status;
@@ -2121,6 +2127,49 @@ mod tests {
         broken_restore_meta
             .mut_master_key()
             .set_vendor("aws".to_owned());
+        current_data_key_from_encryption_meta_bytes(
+            mgr.clone(),
+            &broken_restore_meta.write_to_bytes().unwrap(),
+            Some(keyspace_id),
+        )
+        .expect("cached foreground path should still succeed with cached keys");
+
+        new_test_runtime().block_on(EncryptionKeyManager::run_cmek_health_check_once(
+            mgr.keyspace_active_shard_counts.as_ref(),
+            mgr.keyspace_to_encryption_entry.as_ref(),
+        ));
+        assert_eq!(ENCRYPTION_KEYSPACE_CMEK_HEALTH_CHECK_FAILURE_GAUGE.get(), 1);
+    }
+
+    #[test]
+    fn test_cmek_health_check_rejects_invalid_master_key() {
+        let _guard = METRICS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        reset_cmek_health_check_metric();
+
+        let keyspace_id = 324;
+        let source_keyspace_id = 657;
+        let shard_id = 13;
+        let mgr = Arc::new(EncryptionKeyManager::new_for_test());
+
+        let (mut healthy_meta, _healthy_key) = build_test_encryption_meta(keyspace_id);
+        healthy_meta.mut_current().set_file_id(100);
+        let current_key = current_data_key_from_encryption_meta_bytes(
+            mgr.clone(),
+            &healthy_meta.write_to_bytes().unwrap(),
+            None,
+        )
+        .expect("failed to register healthy meta");
+        mgr.register_current_key_for_shard(shard_id, current_key)
+            .expect("failed to register active shard");
+
+        let mut broken_restore_meta = healthy_meta.clone();
+        broken_restore_meta.set_keyspace_id(source_keyspace_id);
+        broken_restore_meta.mut_current().set_file_id(200);
+        broken_restore_meta
+            .mut_master_key()
+            .set_vendor("unknown-vendor".to_owned());
         current_data_key_from_encryption_meta_bytes(
             mgr.clone(),
             &broken_restore_meta.write_to_bytes().unwrap(),
