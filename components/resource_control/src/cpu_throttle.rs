@@ -122,7 +122,6 @@ fn low_priority_dag_quota_us(global_cpu_us: u64, ratio: f64, enabled: bool) -> u
     (global_cpu_us as f64 * ratio).floor() as u64
 }
 
-const TENANT_CAP_KEYSPACE_IDLE_TTL_SECS: u64 = 10 * 60;
 const TENANT_CAP_KEYSPACE_CLEANUP_INTERVAL_SECS: u64 = 60;
 
 fn scale_refill_rate_by_reference(
@@ -1438,6 +1437,8 @@ pub struct CpuThrottleManager {
     tenant_cap_keyspace_last_access: DashMap<u32, Instant>,
     /// Last time idle tenant cap keyspaces were scanned.
     last_tenant_cap_cleanup: Arc<RwLock<Instant>>,
+    /// Idle TTL for auto-created tenant cap keyspaces, in milliseconds.
+    tenant_cap_idle_ttl_ms: AtomicU64,
     /// Per-keyspace inflight allocated tokens (microseconds)
     keyspace_inflight_allocated_us: Arc<DashMap<u32, AtomicU64>>,
     /// Whether the low-priority DAG global bucket is enabled
@@ -1609,6 +1610,7 @@ impl CpuThrottleManager {
         let enforce_global_limit_enabled = AtomicBool::new(config.enforce_global_limit);
         let tenant_max_cpu_ratio_bits = AtomicU64::new(config.tenant_max_cpu_ratio.to_bits());
         let tenant_cap_quota_us = AtomicU64::new(config.compute_tenant_cap_quota_us().unwrap_or(0));
+        let tenant_cap_idle_ttl_ms = AtomicU64::new(config.tenant_cap_idle_ttl_ms.max(1));
         let debug_enabled = AtomicBool::new(config.debug);
 
         let keyspace_estimated_cpu_per_request_us_map =
@@ -1701,6 +1703,7 @@ impl CpuThrottleManager {
             tenant_cap_keyspaces,
             tenant_cap_keyspace_last_access,
             last_tenant_cap_cleanup: Arc::new(RwLock::new(Instant::now())),
+            tenant_cap_idle_ttl_ms,
             keyspace_inflight_allocated_us,
             low_priority_dag_enabled,
             low_priority_dag_ratio_bits,
@@ -1831,7 +1834,8 @@ impl CpuThrottleManager {
             *last_cleanup = now;
         }
 
-        let idle_ttl = Duration::from_secs(TENANT_CAP_KEYSPACE_IDLE_TTL_SECS);
+        let idle_ttl =
+            Duration::from_millis(self.tenant_cap_idle_ttl_ms.load(Ordering::Acquire).max(1));
         let stale_keyspaces: Vec<u32> = self
             .tenant_cap_keyspace_last_access
             .iter()
@@ -2786,6 +2790,19 @@ impl CpuThrottleManager {
         }
     }
 
+    /// Update idle TTL for auto-created tenant cap keyspaces (hot update).
+    pub fn update_tenant_cap_idle_ttl(&self, idle_ttl_ms: u64) {
+        self.tenant_cap_idle_ttl_ms
+            .store(idle_ttl_ms.max(1), Ordering::Release);
+        let now = Instant::now();
+        let next_cleanup_due = now
+            .checked_sub(Duration::from_secs(
+                TENANT_CAP_KEYSPACE_CLEANUP_INTERVAL_SECS + 1,
+            ))
+            .unwrap_or(now);
+        *self.last_tenant_cap_cleanup.write().unwrap() = next_cleanup_due;
+    }
+
     /// Update debug logging setting (hot update)
     pub fn update_debug(&self, enabled: bool) {
         self.debug_enabled.store(enabled, Ordering::Release);
@@ -3573,6 +3590,8 @@ mod tests {
         config.enable_fair_allocation = false;
         config.enable_dynamic_adjustment = false;
         config.low_priority_dag_global_enabled = false;
+        config.tenant_cap_idle_ttl_ms = 10 * 60 * 1000;
+        let idle_ttl_ms = config.tenant_cap_idle_ttl_ms;
 
         let manager = CpuThrottleManager::new(config, 100_000, std::collections::HashMap::new());
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -3586,7 +3605,7 @@ mod tests {
         let now = Instant::now();
         manager.tenant_cap_keyspace_last_access.insert(
             42,
-            now.checked_sub(Duration::from_secs(TENANT_CAP_KEYSPACE_IDLE_TTL_SECS + 1))
+            now.checked_sub(Duration::from_millis(idle_ttl_ms + 1))
                 .unwrap(),
         );
         *manager.last_tenant_cap_cleanup.write().unwrap() = now
@@ -3601,6 +3620,50 @@ mod tests {
         assert_eq!(manager.keyspace_available(42), None);
         assert!(manager.tenant_cap_keyspaces.contains(&43));
         assert!(manager.keyspace_available(43).is_some());
+    }
+
+    #[test]
+    fn test_tenant_cap_idle_ttl_hot_update_controls_eviction() {
+        let mut config = CpuThrottleConfig::default();
+        config.enforce_global_limit = true;
+        config.tenant_max_cpu_ratio = 0.4;
+        config.enable_pd_service_limit = false;
+        config.enable_burst = false;
+        config.enable_fair_allocation = false;
+        config.enable_dynamic_adjustment = false;
+        config.low_priority_dag_global_enabled = false;
+        config.tenant_cap_idle_ttl_ms = 60_000;
+
+        let manager = CpuThrottleManager::new(config, 100_000, std::collections::HashMap::new());
+        let deadline = Instant::now() + Duration::from_secs(5);
+
+        let handle = manager.try_allocate(42, 1_000, deadline).unwrap();
+        assert!(!handle.skip_throttle);
+        drop(handle);
+
+        let now = Instant::now();
+        manager
+            .tenant_cap_keyspace_last_access
+            .insert(42, now.checked_sub(Duration::from_millis(30_000)).unwrap());
+        *manager.last_tenant_cap_cleanup.write().unwrap() = now
+            .checked_sub(Duration::from_secs(
+                TENANT_CAP_KEYSPACE_CLEANUP_INTERVAL_SECS + 1,
+            ))
+            .unwrap();
+
+        manager.update_tenant_cap_idle_ttl(60_000);
+        let handle = manager.try_allocate(43, 1_000, deadline).unwrap();
+        assert!(!handle.skip_throttle);
+        drop(handle);
+        assert!(manager.tenant_cap_keyspaces.contains(&42));
+        assert!(manager.keyspace_available(42).is_some());
+
+        manager.update_tenant_cap_idle_ttl(1_000);
+        let handle = manager.try_allocate(44, 1_000, deadline).unwrap();
+        assert!(!handle.skip_throttle);
+        drop(handle);
+        assert!(!manager.tenant_cap_keyspaces.contains(&42));
+        assert_eq!(manager.keyspace_available(42), None);
     }
 
     #[test]

@@ -182,6 +182,7 @@ max-read-cpu-ratio = 0.6          # Node-level: coprocessor uses at most 60% CPU
 enabled = true
 enforce-global-limit = true           # Global bucket is a hard node-level cap
 tenant-max-cpu-ratio = 0.4        # Per-tenant: each keyspace capped at 40% CPU
+tenant-cap-idle-ttl = "10m"       # Remove auto-created cap buckets after this idle time
 keyspace-cpu-quotas = ""          # Essential does not configure per-tenant quotas
 
 # Essential defaults (all off)
@@ -203,17 +204,20 @@ enable-runtime-token-management = true
 ///         burst/fair/dynamic should be off.
 /// Example: 0.4 = each tenant capped at 40% of total node CPU.
 pub tenant_max_cpu_ratio: f64,  // default: 0.0
+pub tenant_cap_idle_ttl_ms: u64, // default: 10 minutes, hot-updatable
 ```
 
 **`CpuThrottleSettings` (config.rs):**
 ```rust
 #[online_config]
 pub tenant_max_cpu_ratio: f64,  // default: 0.0, hot-updatable
+pub tenant_cap_idle_ttl: ReadableDuration, // default: 10min, hot-updatable
 ```
 
 ### 4.3 Validation
 
 - `tenant_max_cpu_ratio` must be in `[0.0, 1.0]`
+- `tenant_cap_idle_ttl` must be at least `1ms`
 - When `tenant_max_cpu_ratio > 0`, Essential profile validation should require:
   - `enforce_global_limit = true`
   - `enable_burst = false`
@@ -229,7 +233,7 @@ pub tenant_max_cpu_ratio: f64,  // default: 0.0, hot-updatable
 
 ### 5.1 New Config Fields
 
-Add `tenant_max_cpu_ratio: f64` (default `0.0`) to both `CpuThrottleConfig` and `CpuThrottleSettings`.
+Add `tenant_max_cpu_ratio: f64` (default `0.0`) and `tenant_cap_idle_ttl` (default `10m`) to both `CpuThrottleConfig` and `CpuThrottleSettings`.
 
 ### 5.2 `CpuThrottleManager` Changes (cpu_throttle.rs)
 
@@ -237,6 +241,7 @@ Add `tenant_max_cpu_ratio: f64` (default `0.0`) to both `CpuThrottleConfig` and 
 ```rust
 tenant_max_cpu_ratio_bits: AtomicU64,  // f64 bits for lock-free reads
 tenant_cap_keyspaces: DashSet<u32>,    // keyspaces auto-created by uniform cap mode
+tenant_cap_idle_ttl_ms: AtomicU64,     // hot-updatable idle eviction TTL
 ```
 
 **New method — compute cap quota:**
@@ -284,6 +289,8 @@ When `tenant_max_cpu_ratio > 0`, configured or PD-derived keyspace quota updates
 
 The runtime `allocate_more` path must also be verified in cap mode. With burst and dynamic adjustment disabled, runtime top-up should only try the same tenant bucket and global bucket; it must not enter burst or global-only fallback.
 
+Auto-created tenant cap buckets should be evicted after `tenant_cap_idle_ttl` with no request and no in-flight tokens, so long-running Essential nodes do not accumulate buckets for deleted or inactive keyspaces. `tenant_cap_idle_ttl` is hot-updatable; lowering it should make the next cleanup scan use the new TTL.
+
 **Hot-update method:**
 ```rust
 pub fn update_tenant_max_cpu_ratio(&self, ratio: f64) {
@@ -321,6 +328,9 @@ pub fn update_tenant_max_cpu_ratio(&self, ratio: f64) {
 if old_cpu.tenant_max_cpu_ratio != new_cpu.tenant_max_cpu_ratio {
     manager.update_tenant_max_cpu_ratio(new_cpu.tenant_max_cpu_ratio);
 }
+if old_cpu.tenant_cap_idle_ttl != new_cpu.tenant_cap_idle_ttl {
+    manager.update_tenant_cap_idle_ttl(new_cpu.tenant_cap_idle_ttl.as_millis());
+}
 ```
 
 ### 5.4 Metrics
@@ -345,9 +355,9 @@ The coprocessor endpoint's retry loop already treats it as a retry-with-backoff 
 
 | File | Change |
 |------|--------|
-| `components/resource_control/src/cpu_config.rs` | Add `tenant_max_cpu_ratio: f64`, validation |
+| `components/resource_control/src/cpu_config.rs` | Add `tenant_max_cpu_ratio: f64` and `tenant_cap_idle_ttl_ms`, validation |
 | `components/resource_control/src/config.rs` | Add to `CpuThrottleSettings`, wire `to_cpu_throttle_config()` |
-| `components/resource_control/src/cpu_throttle.rs` | `compute_tenant_cap_quota_us()`, `ensure_tenant_cap_bucket()`, modify `skip_throttle` path, hot-update method |
+| `components/resource_control/src/cpu_throttle.rs` | `compute_tenant_cap_quota_us()`, `ensure_tenant_cap_bucket()`, idle cleanup, modify `skip_throttle` path, hot-update methods |
 | `components/resource_control/src/subscriber.rs` | Wire hot-update in `update_config()` |
 | `components/resource_control/src/metrics.rs` | New metrics |
 
@@ -368,6 +378,7 @@ The coprocessor endpoint's retry loop already treats it as a retry-with-backoff 
 11. **Premium unchanged**: `tenant_max_cpu_ratio = 0.0` → legacy behavior (skip_throttle for unknown keyspaces).
 12. **Hot update**: Changing `tenant_max_cpu_ratio` online updates all auto-created tenant bucket capacities.
 13. **Cap disable**: Setting ratio to 0.0 removes auto-created cap buckets and reverts unknown keyspaces to legacy skip_throttle.
+14. **Idle TTL hot update**: Changing `tenant_cap_idle_ttl` online changes when auto-created idle buckets are evicted; lowering the TTL should take effect on the next cleanup scan.
 
 ## 8. Rollout
 
