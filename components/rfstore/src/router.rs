@@ -4,7 +4,7 @@
 use std::sync::{Arc, Mutex};
 
 use kvproto::{
-    metapb::{self, Region},
+    metapb::{self, RegionEpoch},
     raft_cmdpb::RaftCmdRequest,
     raft_serverpb::RaftMessage,
 };
@@ -156,12 +156,12 @@ impl RaftRouter {
         }
     }
 
-    pub fn ask_load_split(&self, region: &Region, split_key: Key) {
+    pub fn ask_load_split(&self, region_id: u64, region_epoch: RegionEpoch, split_key: Key) {
         Self::send(
             self,
-            region.get_id(),
+            region_id,
             PeerMsg::CasualMessage(CasualMessage::SplitRegion {
-                region_epoch: region.get_region_epoch().clone(),
+                region_epoch,
                 split_keys: vec![split_key.into_encoded()],
                 callback: Callback::write(Box::new(move |resp| {
                     if resp.response.get_header().has_error() {

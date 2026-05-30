@@ -114,14 +114,14 @@ lazy_static! {
     )
     .unwrap();
     pub static ref SNAP_COUNTER: SnapCounter = auto_flush_from!(SNAP_COUNTER_VEC, SnapCounter);
-    pub static ref HALF_SPLIT_KEY_RANGE_COUNTER_VEC: IntCounterVec = register_int_counter_vec!(
+    pub static ref CHECK_SPLIT_COUNTER_VEC: IntCounterVec = register_int_counter_vec!(
         "tikv_raftstore_check_split_total",
         "Total number of rfstore key range half-split scans.",
         &["type"]
     )
     .unwrap();
-    pub static ref HALF_SPLIT_KEY_RANGE_COUNTER: HalfSplitKeyRangeCounter =
-        auto_flush_from!(HALF_SPLIT_KEY_RANGE_COUNTER_VEC, HalfSplitKeyRangeCounter);
+    pub static ref CHECK_SPLIT_COUNTER: HalfSplitKeyRangeCounter =
+        auto_flush_from!(CHECK_SPLIT_COUNTER_VEC, HalfSplitKeyRangeCounter);
     pub static ref SNAP_HISTOGRAM_VEC: HistogramVec = register_histogram_vec!(
         "tikv_raftstore_snapshot_duration_seconds",
         "Bucketed histogram of raftstore snapshot process duration",
@@ -131,7 +131,7 @@ lazy_static! {
     .unwrap();
     pub static ref SNAP_HISTOGRAM: SnapHistogram =
         auto_flush_from!(SNAP_HISTOGRAM_VEC, SnapHistogram);
-    pub static ref HALF_SPLIT_KEY_RANGE_HISTOGRAM: Histogram = register_histogram!(
+    pub static ref CHECK_SPLIT_HISTOGRAM: Histogram = register_histogram!(
         "tikv_raftstore_check_split_duration_seconds",
         "Bucketed histogram of rfstore key range half-split execution duration",
         exponential_buckets(0.00001, 2.0, 26).unwrap()
