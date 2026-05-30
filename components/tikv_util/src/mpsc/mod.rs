@@ -26,79 +26,6 @@ struct State {
     connected: AtomicBool,
 }
 
-struct Tracked<T> {
-    bytes: usize,
-    msg: T,
-}
-
-struct LooseMemoryBoundedState {
-    sent_bytes: Box<[CachePadded<AtomicU64>]>,
-    released_bytes: CachePadded<AtomicU64>,
-    cap_bytes: u64,
-    next_shard_id: AtomicUsize,
-}
-
-const LOOSE_MEMORY_BOUNDED_SHARDS: usize = 32;
-
-impl LooseMemoryBoundedState {
-    fn new(cap_bytes: usize) -> Self {
-        let sent_bytes = (0..LOOSE_MEMORY_BOUNDED_SHARDS)
-            .map(|_| CachePadded::new(AtomicU64::new(0)))
-            .collect::<Vec<_>>()
-            .into_boxed_slice();
-        Self {
-            sent_bytes,
-            released_bytes: CachePadded::new(AtomicU64::new(0)),
-            cap_bytes: cap_bytes as u64,
-            next_shard_id: AtomicUsize::new(0),
-        }
-    }
-
-    #[inline]
-    fn alloc_shard_id(&self) -> usize {
-        // Best-effort distribution across senders; relaxed is fine.
-        self.next_shard_id.fetch_add(1, Ordering::Relaxed) % self.sent_bytes.len()
-    }
-
-    #[inline]
-    fn record_sent(&self, shard_id: usize, bytes: usize) {
-        debug_assert!(shard_id < self.sent_bytes.len());
-        if bytes == 0 {
-            return;
-        }
-        self.sent_bytes[shard_id].fetch_add(bytes as u64, Ordering::Relaxed);
-    }
-
-    #[inline]
-    fn record_released(&self, bytes: usize) {
-        if bytes == 0 {
-            return;
-        }
-        self.released_bytes
-            .fetch_add(bytes as u64, Ordering::Relaxed);
-    }
-
-    #[inline]
-    fn inflight_bytes_u64(&self) -> u64 {
-        let released = self.released_bytes.load(Ordering::Relaxed);
-        let mut sent = 0u64;
-        for shard in self.sent_bytes.iter() {
-            sent = sent.wrapping_add(shard.load(Ordering::Relaxed));
-        }
-        sent.wrapping_sub(released)
-    }
-
-    #[inline]
-    fn inflight_bytes_usize(&self) -> usize {
-        let bytes = self.inflight_bytes_u64();
-        if bytes > usize::MAX as u64 {
-            usize::MAX
-        } else {
-            bytes as usize
-        }
-    }
-}
-
 impl State {
     fn new() -> State {
         State {
@@ -277,6 +204,182 @@ pub fn bounded<T>(cap: usize) -> (Sender<T>, Receiver<T>) {
 }
 
 const CHECK_INTERVAL: usize = 8;
+
+/// A sender of channel that limits the maximun pending messages count loosely.
+pub struct LooseBoundedSender<T> {
+    sender: Sender<T>,
+    tried_cnt: Cell<usize>,
+    limit: usize,
+}
+
+impl<T> LooseBoundedSender<T> {
+    /// Returns the number of messages in the channel.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.sender.len()
+    }
+
+    /// Returns true if the channel is empty.
+    ///
+    /// Note: Zero-capacity channels are always empty.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.sender.is_empty()
+    }
+
+    /// Send a message regardless its capacity limit.
+    #[inline]
+    pub fn force_send(&self, t: T) -> Result<(), SendError<T>> {
+        let cnt = self.tried_cnt.get();
+        self.tried_cnt.set(cnt + 1);
+        self.sender.send(t)
+    }
+
+    /// Attempts to send a message into the channel without blocking.
+    #[inline]
+    pub fn try_send(&self, t: T) -> Result<(), TrySendError<T>> {
+        let cnt = self.tried_cnt.get();
+        let check_interval = || {
+            fail_point!("loose_bounded_sender_check_interval", |_| 0);
+            CHECK_INTERVAL
+        };
+        if cnt < check_interval() {
+            self.tried_cnt.set(cnt + 1);
+        } else if self.len() < self.limit {
+            self.tried_cnt.set(1);
+        } else {
+            return Err(TrySendError::Full(t));
+        }
+
+        match self.sender.send(t) {
+            Ok(()) => Ok(()),
+            Err(SendError(t)) => Err(TrySendError::Disconnected(t)),
+        }
+    }
+
+    /// Stop the sender from sending any further messages.
+    #[inline]
+    pub fn close_sender(&self) {
+        self.sender.close_sender();
+    }
+
+    /// Check if the sender is still connected.
+    #[inline]
+    pub fn is_sender_connected(&self) -> bool {
+        self.sender.state.is_sender_connected()
+    }
+}
+
+impl<T> Clone for LooseBoundedSender<T> {
+    #[inline]
+    fn clone(&self) -> LooseBoundedSender<T> {
+        LooseBoundedSender {
+            sender: self.sender.clone(),
+            tried_cnt: self.tried_cnt.clone(),
+            limit: self.limit,
+        }
+    }
+}
+
+/// Create a loosely bounded channel with the given capacity.
+pub fn loose_bounded<T>(cap: usize) -> (LooseBoundedSender<T>, Receiver<T>) {
+    let (sender, receiver) = unbounded();
+    (
+        LooseBoundedSender {
+            sender,
+            tried_cnt: Cell::new(0),
+            limit: cap,
+        },
+        receiver,
+    )
+}
+
+pub fn paired_callback<T>() -> (Box<dyn FnOnce(T) + Send>, Receiver<T>)
+where
+    T: Send + 'static,
+{
+    let (tx, rx) = bounded::<T>(1);
+    let callback = Box::new(move |result| {
+        let r = tx.send(result);
+        if r.is_err() {
+            warn!("paired_callback: Failed to send result to the future rx, discarded.");
+        }
+    });
+    (callback, rx)
+}
+
+struct Tracked<T> {
+    bytes: usize,
+    msg: T,
+}
+
+struct LooseMemoryBoundedState {
+    sent_bytes: Box<[CachePadded<AtomicU64>]>,
+    released_bytes: CachePadded<AtomicU64>,
+    cap_bytes: u64,
+    next_shard_id: AtomicUsize,
+}
+
+const LOOSE_MEMORY_BOUNDED_SHARDS: usize = 32;
+
+impl LooseMemoryBoundedState {
+    fn new(cap_bytes: usize) -> Self {
+        let sent_bytes = (0..LOOSE_MEMORY_BOUNDED_SHARDS)
+            .map(|_| CachePadded::new(AtomicU64::new(0)))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        Self {
+            sent_bytes,
+            released_bytes: CachePadded::new(AtomicU64::new(0)),
+            cap_bytes: cap_bytes as u64,
+            next_shard_id: AtomicUsize::new(0),
+        }
+    }
+
+    #[inline]
+    fn alloc_shard_id(&self) -> usize {
+        // Best-effort distribution across senders; relaxed is fine.
+        self.next_shard_id.fetch_add(1, Ordering::Relaxed) % self.sent_bytes.len()
+    }
+
+    #[inline]
+    fn record_sent(&self, shard_id: usize, bytes: usize) {
+        debug_assert!(shard_id < self.sent_bytes.len());
+        if bytes == 0 {
+            return;
+        }
+        self.sent_bytes[shard_id].fetch_add(bytes as u64, Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn record_released(&self, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
+        self.released_bytes
+            .fetch_add(bytes as u64, Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn inflight_bytes_u64(&self) -> u64 {
+        let released = self.released_bytes.load(Ordering::Relaxed);
+        let mut sent = 0u64;
+        for shard in self.sent_bytes.iter() {
+            sent = sent.wrapping_add(shard.load(Ordering::Relaxed));
+        }
+        sent.wrapping_sub(released)
+    }
+
+    #[inline]
+    fn inflight_bytes_usize(&self) -> usize {
+        let bytes = self.inflight_bytes_u64();
+        if bytes > usize::MAX as u64 {
+            usize::MAX
+        } else {
+            bytes as usize
+        }
+    }
+}
 
 #[inline]
 fn loose_memory_bounded_check_interval() -> usize {
@@ -474,109 +577,6 @@ pub fn loose_memory_bounded<T>(
         },
         LooseMemoryBoundedReceiver { receiver, state },
     )
-}
-
-/// A sender of channel that limits the maximun pending messages count loosely.
-pub struct LooseBoundedSender<T> {
-    sender: Sender<T>,
-    tried_cnt: Cell<usize>,
-    limit: usize,
-}
-
-impl<T> LooseBoundedSender<T> {
-    /// Returns the number of messages in the channel.
-    #[inline]
-    pub fn len(&self) -> usize {
-        self.sender.len()
-    }
-
-    /// Returns true if the channel is empty.
-    ///
-    /// Note: Zero-capacity channels are always empty.
-    #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.sender.is_empty()
-    }
-
-    /// Send a message regardless its capacity limit.
-    #[inline]
-    pub fn force_send(&self, t: T) -> Result<(), SendError<T>> {
-        let cnt = self.tried_cnt.get();
-        self.tried_cnt.set(cnt + 1);
-        self.sender.send(t)
-    }
-
-    /// Attempts to send a message into the channel without blocking.
-    #[inline]
-    pub fn try_send(&self, t: T) -> Result<(), TrySendError<T>> {
-        let cnt = self.tried_cnt.get();
-        let check_interval = || {
-            fail_point!("loose_bounded_sender_check_interval", |_| 0);
-            CHECK_INTERVAL
-        };
-        if cnt < check_interval() {
-            self.tried_cnt.set(cnt + 1);
-        } else if self.len() < self.limit {
-            self.tried_cnt.set(1);
-        } else {
-            return Err(TrySendError::Full(t));
-        }
-
-        match self.sender.send(t) {
-            Ok(()) => Ok(()),
-            Err(SendError(t)) => Err(TrySendError::Disconnected(t)),
-        }
-    }
-
-    /// Stop the sender from sending any further messages.
-    #[inline]
-    pub fn close_sender(&self) {
-        self.sender.close_sender();
-    }
-
-    /// Check if the sender is still connected.
-    #[inline]
-    pub fn is_sender_connected(&self) -> bool {
-        self.sender.state.is_sender_connected()
-    }
-}
-
-impl<T> Clone for LooseBoundedSender<T> {
-    #[inline]
-    fn clone(&self) -> LooseBoundedSender<T> {
-        LooseBoundedSender {
-            sender: self.sender.clone(),
-            tried_cnt: self.tried_cnt.clone(),
-            limit: self.limit,
-        }
-    }
-}
-
-/// Create a loosely bounded channel with the given capacity.
-pub fn loose_bounded<T>(cap: usize) -> (LooseBoundedSender<T>, Receiver<T>) {
-    let (sender, receiver) = unbounded();
-    (
-        LooseBoundedSender {
-            sender,
-            tried_cnt: Cell::new(0),
-            limit: cap,
-        },
-        receiver,
-    )
-}
-
-pub fn paired_callback<T>() -> (Box<dyn FnOnce(T) + Send>, Receiver<T>)
-where
-    T: Send + 'static,
-{
-    let (tx, rx) = bounded::<T>(1);
-    let callback = Box::new(move |result| {
-        let r = tx.send(result);
-        if r.is_err() {
-            warn!("paired_callback: Failed to send result to the future rx, discarded.");
-        }
-    });
-    (callback, rx)
 }
 
 #[cfg(test)]
