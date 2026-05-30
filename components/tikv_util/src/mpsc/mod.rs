@@ -9,13 +9,16 @@ use std::{
     cell::Cell,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicIsize, AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
 
 pub use crossbeam::channel::SendError;
-use crossbeam::channel::{self, RecvError, RecvTimeoutError, TryRecvError, TrySendError};
+use crossbeam::{
+    channel::{self, RecvError, RecvTimeoutError, TryRecvError, TrySendError},
+    utils::CachePadded,
+};
 use fail::fail_point;
 
 struct State {
@@ -29,8 +32,71 @@ struct Tracked<T> {
 }
 
 struct LooseMemoryBoundedState {
-    inflight_bytes: AtomicUsize,
-    cap_bytes: usize,
+    sent_bytes: Box<[CachePadded<AtomicU64>]>,
+    released_bytes: CachePadded<AtomicU64>,
+    cap_bytes: u64,
+    next_shard_id: AtomicUsize,
+}
+
+const LOOSE_MEMORY_BOUNDED_SHARDS: usize = 32;
+
+impl LooseMemoryBoundedState {
+    fn new(cap_bytes: usize) -> Self {
+        let sent_bytes = (0..LOOSE_MEMORY_BOUNDED_SHARDS)
+            .map(|_| CachePadded::new(AtomicU64::new(0)))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        Self {
+            sent_bytes,
+            released_bytes: CachePadded::new(AtomicU64::new(0)),
+            cap_bytes: cap_bytes as u64,
+            next_shard_id: AtomicUsize::new(0),
+        }
+    }
+
+    #[inline]
+    fn alloc_shard_id(&self) -> usize {
+        // Best-effort distribution across senders; relaxed is fine.
+        self.next_shard_id.fetch_add(1, Ordering::Relaxed) % self.sent_bytes.len()
+    }
+
+    #[inline]
+    fn record_sent(&self, shard_id: usize, bytes: usize) {
+        debug_assert!(shard_id < self.sent_bytes.len());
+        if bytes == 0 {
+            return;
+        }
+        self.sent_bytes[shard_id].fetch_add(bytes as u64, Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn record_released(&self, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
+        self.released_bytes
+            .fetch_add(bytes as u64, Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn inflight_bytes_u64(&self) -> u64 {
+        let released = self.released_bytes.load(Ordering::Relaxed);
+        let mut sent = 0u64;
+        for shard in self.sent_bytes.iter() {
+            sent = sent.wrapping_add(shard.load(Ordering::Relaxed));
+        }
+        sent.wrapping_sub(released)
+    }
+
+    #[inline]
+    fn inflight_bytes_usize(&self) -> usize {
+        let bytes = self.inflight_bytes_u64();
+        if bytes > usize::MAX as u64 {
+            usize::MAX
+        } else {
+            bytes as usize
+        }
+    }
 }
 
 impl State {
@@ -220,14 +286,8 @@ fn loose_memory_bounded_check_interval() -> usize {
 
 #[inline]
 fn rollback_inflight_bytes(state: &LooseMemoryBoundedState, bytes: usize) {
-    if bytes == 0 {
-        return;
-    }
-    let prev = state.inflight_bytes.fetch_sub(bytes, Ordering::Relaxed);
-    debug_assert!(prev >= bytes);
-    if prev < bytes {
-        state.inflight_bytes.store(0, Ordering::Relaxed);
-    }
+    // Keep the accounting monotonic: a failed send (or a receive) releases bytes.
+    state.record_released(bytes);
 }
 
 /// A sender of an unbounded channel with a loose byte-based admission limit.
@@ -235,6 +295,7 @@ pub struct LooseMemoryBoundedSender<T> {
     sender: Sender<Tracked<T>>,
     state: Arc<LooseMemoryBoundedState>,
     tried_cnt: AtomicUsize,
+    shard_id: usize,
 }
 
 impl<T> LooseMemoryBoundedSender<T> {
@@ -280,7 +341,7 @@ impl<T> LooseMemoryBoundedSender<T> {
                 .fetch_add(1, Ordering::Relaxed)
                 .wrapping_add(1)
                 .is_multiple_of(check_interval))
-            && self.inflight_bytes() >= self.state.cap_bytes
+            && (self.state.inflight_bytes_u64() >= self.state.cap_bytes)
         {
             return if self.sender.is_sender_connected() {
                 Err(TrySendError::Full(t))
@@ -289,9 +350,9 @@ impl<T> LooseMemoryBoundedSender<T> {
             };
         }
 
-        self.state
-            .inflight_bytes
-            .fetch_add(bytes, Ordering::Relaxed);
+        // Charge bytes before making the message observable to the receiver, to avoid
+        // transient underflow in `sent - released`.
+        self.state.record_sent(self.shard_id, bytes);
         match self.sender.send(Tracked { bytes, msg: t }) {
             Ok(()) => Ok(()),
             Err(SendError(tracked)) => {
@@ -304,13 +365,13 @@ impl<T> LooseMemoryBoundedSender<T> {
     /// Returns the approximate total accounted bytes currently in flight.
     #[inline]
     pub fn inflight_bytes(&self) -> usize {
-        self.state.inflight_bytes.load(Ordering::Relaxed)
+        self.state.inflight_bytes_usize()
     }
 
     /// Returns the configured accounted-byte cap.
     #[inline]
     pub fn cap_bytes(&self) -> usize {
-        self.state.cap_bytes
+        self.state.cap_bytes.min(usize::MAX as u64) as usize
     }
 
     /// Stops the sender from sending any further messages.
@@ -333,6 +394,7 @@ impl<T> Clone for LooseMemoryBoundedSender<T> {
             sender: self.sender.clone(),
             state: self.state.clone(),
             tried_cnt: AtomicUsize::new(self.tried_cnt.load(Ordering::Relaxed)),
+            shard_id: self.state.alloc_shard_id(),
         }
     }
 }
@@ -387,13 +449,13 @@ impl<T> LooseMemoryBoundedReceiver<T> {
     /// Returns the approximate total accounted bytes currently in flight.
     #[inline]
     pub fn inflight_bytes(&self) -> usize {
-        self.state.inflight_bytes.load(Ordering::Relaxed)
+        self.state.inflight_bytes_usize()
     }
 
     /// Returns the configured accounted-byte cap.
     #[inline]
     pub fn cap_bytes(&self) -> usize {
-        self.state.cap_bytes
+        self.state.cap_bytes.min(usize::MAX as u64) as usize
     }
 }
 
@@ -401,16 +463,14 @@ impl<T> LooseMemoryBoundedReceiver<T> {
 pub fn loose_memory_bounded<T>(
     cap_bytes: usize,
 ) -> (LooseMemoryBoundedSender<T>, LooseMemoryBoundedReceiver<T>) {
-    let state = Arc::new(LooseMemoryBoundedState {
-        inflight_bytes: AtomicUsize::new(0),
-        cap_bytes,
-    });
+    let state = Arc::new(LooseMemoryBoundedState::new(cap_bytes));
     let (sender, receiver) = unbounded();
     (
         LooseMemoryBoundedSender {
             sender,
             state: state.clone(),
             tried_cnt: AtomicUsize::new(0),
+            shard_id: state.alloc_shard_id(),
         },
         LooseMemoryBoundedReceiver { receiver, state },
     )
@@ -521,7 +581,11 @@ where
 
 #[cfg(test)]
 mod tests {
-    use std::{thread, time::Duration};
+    use std::{
+        sync::{Arc, Barrier},
+        thread,
+        time::Duration,
+    };
 
     use crossbeam::channel::*;
     #[cfg(feature = "failpoints")]
@@ -832,5 +896,42 @@ mod tests {
             tx.try_send_accounted(7, 1),
             Err(TrySendError::Disconnected(7))
         );
+    }
+
+    #[test]
+    fn test_loose_memory_bounded_multi_producer_accounting_converges() {
+        const PRODUCERS: usize = 8;
+        const MSGS_PER_PRODUCER: usize = 10_000;
+        const BYTES_PER_MSG: usize = 3;
+
+        let (tx, rx) = super::loose_memory_bounded::<u64>(usize::MAX);
+
+        let barrier = Arc::new(Barrier::new(PRODUCERS + 1));
+        let mut handles = Vec::with_capacity(PRODUCERS);
+        for producer_id in 0..PRODUCERS {
+            let tx = tx.clone();
+            let barrier = barrier.clone();
+            handles.push(thread::spawn(move || {
+                barrier.wait();
+                for i in 0..MSGS_PER_PRODUCER {
+                    // Ensure messages are distinct to avoid accidental compiler tricks.
+                    let v = (producer_id as u64) << 32 | (i as u64);
+                    tx.try_send_accounted(v, BYTES_PER_MSG).unwrap();
+                }
+            }));
+        }
+
+        barrier.wait();
+
+        let total = PRODUCERS * MSGS_PER_PRODUCER;
+        for _ in 0..total {
+            rx.recv().unwrap();
+        }
+
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        assert_eq!(rx.inflight_bytes(), 0);
     }
 }
