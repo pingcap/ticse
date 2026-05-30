@@ -39,7 +39,7 @@ use futures::executor::block_on;
 use grpcio::{EnvBuilder, Environment};
 use health_controller::HealthController;
 use kvengine::{
-    IoContext,
+    IoContext, KvEngineConfig,
     config_manager::KvEngineConfigManager,
     dfs::Dfs,
     ia::util::IaConfig,
@@ -64,7 +64,7 @@ use protobuf::Message;
 use raftstore::{RegionInfoAccessor, coprocessor::CoprocessorHost, store::TxnExt};
 use resource_control::{
     CpuThrottleManager, CpuType, ReadLimiter, ReadSubscriber, ResourceController, ResourceType,
-    TransferLeaderLimiter, TransferLeaderSubscriber,
+    TotalCpuSubscriber, TransferLeaderLimiter, TransferLeaderSubscriber,
 };
 use rfengine::{RfEngine, STORE_IDENT_KEY};
 #[cfg(feature = "testexport")]
@@ -767,12 +767,6 @@ impl TikvServer {
         );
         cfg_controller.register(tikv::config::Module::Log, Box::new(LogConfigManager));
         cfg_controller.register(tikv::config::Module::Memory, Box::new(MemoryConfigManager));
-        cfg_controller.register(
-            tikv::config::Module::Kvengine,
-            Box::new(KvEngineConfigManager::new(
-                self.raw_engines.kv.ia_ctx().clone(),
-            )),
-        );
 
         let lock_mgr = LockManager::new(&self.config.pessimistic_txn);
         cfg_controller.register(
@@ -1059,18 +1053,15 @@ impl TikvServer {
             self.security_mgr.clone(),
         );
         coprocessor::register_keyspace_cpu_metric();
-        copr.set_remote_url(
-            self.config.kvengine.remote_worker_addr.clone(),
-            self.config.kvengine.remote_coprocessor_addr.clone(),
-            self.config.kvengine.remote_coprocessor_min_blocks_size,
-            self.config.kvengine.remote_coprocessor_num_ranges,
-            self.config
-                .kvengine
-                .remote_coprocessor_min_process_duration
-                .0,
-        );
+        let kvengine_config: Arc<VersionTrack<KvEngineConfig>> =
+            Arc::new(VersionTrack::new(self.config.kvengine.clone()));
+        copr.set_remote_url(kvengine_config.clone());
         copr.set_resource_controller(self.resource_controller.clone());
         let copr_config_manager = copr.config_manager();
+        let kvengine_config_manager = Box::new(KvEngineConfigManager::new(
+            kvengine_config,
+            self.raw_engines.kv.ia_ctx().clone(),
+        ));
 
         // Create server
         let server = Server::new(
@@ -1097,6 +1088,7 @@ impl TikvServer {
                 copr_config_manager,
             )),
         );
+        cfg_controller.register(tikv::config::Module::Kvengine, kvengine_config_manager);
 
         let import_path = self.store_path.join("import");
         let mut importer = SstImporter::new(
@@ -1900,6 +1892,18 @@ impl TikvServer {
         );
         resource_controller
             .register_subscriber(ResourceType::Read, Box::new(read_subscriber.clone()));
+
+        // Total CPU subscriber
+        let total_cpu_subscriber = TotalCpuSubscriber::new(
+            resource_controller.total_cpu_monitor(),
+            config.resource_control.clone(),
+        );
+        resource_controller.register_subscriber(
+            ResourceType::Cpu {
+                cpu_type: CpuType::Total,
+            },
+            Box::new(total_cpu_subscriber),
+        );
 
         // Transfer Leader
         let transfer_leader_limiter = TransferLeaderLimiter::new(config.resource_control.clone());

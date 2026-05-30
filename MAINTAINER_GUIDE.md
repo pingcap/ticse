@@ -1,4 +1,4 @@
-# TiKV Cloud Engine Maintainer Architecture Guide
+# Cloud Storage Engine Maintainer Architecture Guide
 
 This guide is a maintainer-oriented architecture document for the cloud engine
 stack in this repository.
@@ -56,7 +56,7 @@ Goals:
 
 Non-goals:
 - Reproducing every config field, API surface, or struct layout.
-- Describing the full TiKV classic engine stack (RocksDB based).
+- Describing the full classic local-storage engine stack (RocksDB based).
 - Explaining TiDB or PD internals beyond their impact on these components.
 
 ## 2. System context and external dependencies
@@ -74,12 +74,12 @@ etcd (via PD):
 - Stores keyspace metadata that native_br backs up and restores.
 - Is treated as raw key-value data to avoid tight coupling to PD versions.
 
-TiDB and TiKV clients:
+TiDB and compatible KV clients:
 - Drive gRPC requests through cloud_server.
-- Expect standard TiKV semantics and error handling.
+- Expect standard transactional KV semantics and error handling.
 
 TiCDC:
-- Connects to replication_worker, not to upstream TiKV stores.
+- Connects to replication_worker, not to upstream CSE nodes.
 - Expects TiCDC ordering semantics, resolved-ts behavior, and error flows.
 
 Object storage (DFS / S3):
@@ -108,7 +108,7 @@ Role:
 - Wires rfstore, rfengine, and kvengine together into a running node.
 
 Why this separation exists:
-- Keeps storage correctness in rfstore and engines, not in the server front end.
+- Keeps storage correctness in rfstore and engines, not in the CSE front end.
 - Allows independent evolution of transport and service wiring.
 - Provides a clean process boundary for testing and recovery behavior.
 
@@ -171,17 +171,17 @@ Key interactions:
 ### cloud_worker
 
 Role:
-- Sidecar process that offloads heavy or specialized tasks from TiKV.
+- Sidecar process that offloads heavy or specialized tasks from CSE nodes.
 - Hosts remote coprocessor, load data, native BR, schema manager, and more.
 - Provides HTTP and optional gRPC surfaces for these services.
 
 Why this separation exists:
-- Avoids dragging heavy dependencies into the core TiKV server.
+- Avoids dragging heavy dependencies into the core CSE runtime.
 - Keeps long-running tasks from blocking data plane request handling.
 - Allows independent scaling of compute-heavy features.
 
 Key interactions:
-- Talks to PD, TiKV stores, and object storage.
+- Talks to PD, CSE nodes, and object storage.
 - Manages caches, limiters, and background loops for offloaded work.
 - Hosts replication_worker and native_br subsystems when enabled.
 
@@ -209,7 +209,7 @@ Role:
 - Exposes TiCDC gRPC and proxies HTTP API requests.
 
 Why this separation exists:
-- CDC logic is complex and benefits from isolation from the TiKV server.
+- CDC logic is complex and benefits from isolation from the main CSE runtime.
 - It reuses engine components without running real Raft.
 - It needs custom ordering guarantees and safe point management.
 
@@ -271,7 +271,7 @@ rfengine stores logs, and kvengine stores user data.
 
 ```ascii
 +------------------+       +------------------------+
-|   TiKV stores    |       |   Object storage (S3)  |
+|  Storage nodes   |       |   Object storage (S3)  |
 | rfengine/kvengine|       | WAL chunks + snapshots |
 +---------+--------+       +-----------+------------+
           |                            ^
@@ -458,7 +458,7 @@ cloud_worker can execute coprocessor requests remotely.
 It provides an HTTP path and an optional gRPC delegate path.
 
 Why remote cop exists:
-- It isolates heavy compute from core TiKV server threads.
+- It isolates heavy compute from core CSE threads.
 - It allows scaling compute independently from storage capacity.
 - It can be deployed where dependencies and caches are better suited.
 
@@ -484,7 +484,7 @@ The worker uses DFS and local caches to produce compaction outputs.
 The resulting ChangeSet is replicated through Raft for all replicas.
 
 Why remote compaction exists:
-- It offloads heavy IO and CPU from the storage node.
+- It offloads heavy IO and CPU from CSE nodes.
 - It allows tighter control over resource usage and scheduling.
 - It makes compaction output portable across replicas.
 
@@ -641,12 +641,12 @@ Cross-cutting controls:
 ### 12.1 Remote coprocessor
 
 - Handles coprocessor requests via HTTP and optional gRPC delegate.
-- Uses its own runtime and caching to avoid interfering with storage nodes.
+- Uses its own runtime and caching to avoid interfering with CSE nodes.
 - Enforces concurrency and memory limits before heavy processing.
 
 Design rationale:
 - Coprocessor workloads are compute heavy and bursty.
-- Isolating them prevents storage nodes from tail-latency spikes.
+- Isolating them prevents CSE nodes from tail-latency spikes.
 
 ### 12.2 Load data ingestion
 
@@ -678,7 +678,7 @@ Design rationale:
 - Integrates with DFS and local caching.
 
 Design rationale:
-- Large transaction artifacts should not block storage node resources.
+- Large transaction artifacts should not block CSE node resources.
 
 ### 12.6 Replication worker integration
 

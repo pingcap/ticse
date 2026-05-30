@@ -1604,13 +1604,22 @@ impl<E: Engine, L: LockManager, F: KvFormat> Storage<E, L, F> {
             AcquirePessimisticLock, AcquirePessimisticLockResumed, Prewrite, PrewritePessimistic,
         };
 
-        let cmd: Command = cmd.into();
+        let mut cmd: Command = cmd.into();
         if recovery::check_request_rejected(cmd.ctx().keyspace_id) {
             callback(Err(box_err!("rejected in recovery mode")));
             return Ok(());
         }
 
         match &cmd {
+            Command::ResolveLockAsync(_)
+                if self.sched.get_async_resolve_lock_batch_interval().is_zero() =>
+            {
+                // Apply the async resolve-lock switch before recording command
+                // metrics. When the batch interval is zero, async region-level
+                // resolve falls back to the normal resolve-lock path, and the
+                // command counter should report the fallback command kind.
+                cmd = self.sched.apply_async_resolve_lock_config(cmd);
+            }
             Command::Prewrite(Prewrite { mutations, .. }) => {
                 let keys = mutations.iter().map(|m| m.key().as_encoded());
                 Self::check_api_version(
@@ -4407,7 +4416,12 @@ mod tests {
                 );
                 storage
                     .sched_txn_command(
-                        commands::ResolveLockReadPhase::new(txn_status, None, Context::default()),
+                        commands::ResolveLockReadPhase::new(
+                            txn_status,
+                            None,
+                            false,
+                            Context::default(),
+                        ),
                         expect_ok_callback(tx.clone(), 0),
                     )
                     .unwrap();
@@ -6372,7 +6386,7 @@ mod tests {
         let h_committed = lock_blocked(&committed_keys, 76, 75, 76);
         storage
             .sched_txn_command(
-                commands::ResolveLockReadPhase::new(txn_status, None, Context::default()),
+                commands::ResolveLockReadPhase::new(txn_status, None, false, Context::default()),
                 expect_ok_callback(tx.clone(), 0),
             )
             .unwrap();
@@ -7196,6 +7210,7 @@ mod tests {
                         ),
                     ],
                     Default::default(),
+                    false,
                     Context::default(),
                 ),
                 expect_ok_callback(tx.clone(), 0),
@@ -7238,6 +7253,7 @@ mod tests {
                         ),
                     ],
                     Default::default(),
+                    false,
                     Context::default(),
                 ),
                 expect_ok_callback(tx.clone(), 0),
@@ -7282,6 +7298,7 @@ mod tests {
                         ),
                     ],
                     Default::default(),
+                    false,
                     Context::default(),
                 ),
                 expect_fail_callback(tx, 6, |e| match e {
@@ -8122,6 +8139,7 @@ mod tests {
                         .into_iter()
                         .collect(),
                     None,
+                    false,
                     Context::default(),
                 ),
                 expect_ok_callback(tx.clone(), 0),

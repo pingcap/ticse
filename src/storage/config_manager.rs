@@ -77,6 +77,11 @@ impl<E: Engine, L: LockManager> ConfigManager for StorageConfigManger<E, L> {
             let limit: usize = v.into();
             self.scheduler.set_max_txn_file_locks_per_region(limit);
         }
+        if let Some(v) = change.remove("scheduler_async_resolve_lock_batch_interval") {
+            let interval: ReadableDuration = v.into();
+            self.scheduler
+                .set_async_resolve_lock_batch_interval(interval.0);
+        }
         if let Some(ConfigValue::Module(mut max_ts)) = change.remove("max_ts") {
             if let Some(v) = max_ts.remove("action_on_invalid_update") {
                 let str_v: String = v.into();
