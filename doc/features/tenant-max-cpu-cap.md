@@ -373,5 +373,6 @@ The coprocessor endpoint's retry loop already treats it as a retry-with-backoff 
 
 1. **Code change** (this design) — localized changes in `resource_control`
 2. **Unit tests** — bucket auto-creation, cap enforcement, hot-update
-3. **Staging Essential** — enable with `tenant_max_cpu_ratio = 0.4`, observe metrics
-4. **Production Essential** — start conservative (e.g., 0.5), tighten based on data
+3. **Scope acknowledgement** — before staging or production enablement, product and operations must treat `tenant_max_cpu_ratio` as a coprocessor/read-path cap only. Write-heavy tenants can still consume write, apply, raftstore, or raft-io CPU until the follow-up shared read+write ledger exists.
+4. **Staging Essential** — enable with `tenant_max_cpu_ratio = 0.4`, observe metrics
+5. **Production Essential** — start conservative (e.g., 0.5), tighten based on data

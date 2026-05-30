@@ -225,15 +225,19 @@ impl CpuThrottleConfig {
         Self::parse_keyspace_quotas(&self.keyspace_cpu_quotas, self.refill_interval_ms)
     }
 
-    pub fn compute_tenant_cap_quota_us(&self) -> Option<u64> {
-        if self.tenant_max_cpu_ratio <= 0.0 {
+    pub fn compute_tenant_cap_quota_us_for(
+        tenant_max_cpu_ratio: f64,
+        refill_interval_ms: u64,
+    ) -> Option<u64> {
+        if tenant_max_cpu_ratio <= 0.0 {
             return None;
         }
         let cpu_cores = SysQuota::cpu_cores_quota().max(1.0);
-        Some(
-            (cpu_cores * self.tenant_max_cpu_ratio * self.refill_interval_ms as f64 * 1000.0)
-                as u64,
-        )
+        Some((cpu_cores * tenant_max_cpu_ratio * refill_interval_ms as f64 * 1000.0) as u64)
+    }
+
+    pub fn compute_tenant_cap_quota_us(&self) -> Option<u64> {
+        Self::compute_tenant_cap_quota_us_for(self.tenant_max_cpu_ratio, self.refill_interval_ms)
     }
 
     /// Parse keyspace estimated CPU time per request from string format
