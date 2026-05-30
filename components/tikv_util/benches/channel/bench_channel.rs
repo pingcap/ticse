@@ -68,6 +68,87 @@ fn bench_util_channel(b: &mut Bencher) {
 }
 
 #[bench]
+fn bench_util_channel_multi_producer(b: &mut Bencher) {
+    const PRODUCERS: usize = 8;
+    const MSGS_PER_PRODUCER: usize = 512;
+
+    let (tx, rx) = mpsc::unbounded();
+
+    // Shared state for coordinating iterations.
+    let start_epoch = Arc::new(AtomicUsize::new(0));
+    let done_cnt = Arc::new(AtomicUsize::new(0));
+    let recv_cnt = Arc::new(AtomicUsize::new(0));
+
+    // Spawn receiver.
+    let receiver_handle = {
+        let recv_cnt = recv_cnt.clone();
+        thread::spawn(move || {
+            while let Ok(_v) = rx.recv() {
+                recv_cnt.fetch_add(1, Ordering::Relaxed);
+            }
+        })
+    };
+
+    // Spawn producers.
+    let mut producer_handles = Vec::with_capacity(PRODUCERS);
+    for producer_id in 0..PRODUCERS {
+        let tx = tx.clone();
+        let start_epoch = start_epoch.clone();
+        let done_cnt = done_cnt.clone();
+        producer_handles.push(thread::spawn(move || {
+            let mut epoch = 0usize;
+            loop {
+                // Wait for next epoch.
+                while start_epoch.load(Ordering::Acquire) == epoch {
+                    thread::yield_now();
+                }
+                epoch = start_epoch.load(Ordering::Acquire);
+                if epoch == usize::MAX {
+                    break;
+                }
+
+                for i in 0..MSGS_PER_PRODUCER {
+                    let v = (producer_id as u64) << 32 | (i as u64);
+                    tx.send(v).unwrap();
+                }
+                done_cnt.fetch_add(1, Ordering::Release);
+            }
+        }));
+    }
+
+    // Each bencher iteration sends PRODUCERS * MSGS_PER_PRODUCER messages.
+    let per_iter_msgs = PRODUCERS * MSGS_PER_PRODUCER;
+    b.iter(|| {
+        done_cnt.store(0, Ordering::Relaxed);
+        let start_recv = recv_cnt.load(Ordering::Relaxed);
+
+        // Start next epoch.
+        let next_epoch = start_epoch.load(Ordering::Relaxed).wrapping_add(1);
+        start_epoch.store(next_epoch, Ordering::Release);
+
+        // Wait all producers finish.
+        while done_cnt.load(Ordering::Acquire) < PRODUCERS {
+            thread::yield_now();
+        }
+
+        // Wait receiver drains this batch.
+        let target = start_recv + per_iter_msgs;
+        while recv_cnt.load(Ordering::Acquire) < target {
+            thread::yield_now();
+        }
+    });
+
+    // Tell background threads to exit and close channel.
+    start_epoch.store(usize::MAX, Ordering::Release);
+    drop(tx);
+
+    for h in producer_handles {
+        h.join().unwrap();
+    }
+    receiver_handle.join().unwrap();
+}
+
+#[bench]
 fn bench_util_loose(b: &mut Bencher) {
     let (tx, rx) = mpsc::loose_bounded(480_000);
 
