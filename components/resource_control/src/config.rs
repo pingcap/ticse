@@ -18,6 +18,7 @@ pub struct CpuThrottleSettings {
     pub enabled: bool,
     pub keyspace_cpu_quotas: String,
     pub tenant_max_cpu_ratio: f64,
+    pub tenant_cap_idle_ttl: ReadableDuration,
     pub estimated_cpu_per_request_us: u64,
     pub low_priority_dag_global_enabled: bool,
     pub low_priority_dag_global_ratio: f64,
@@ -52,6 +53,7 @@ impl Default for CpuThrottleSettings {
             enabled: false,
             keyspace_cpu_quotas: String::new(),
             tenant_max_cpu_ratio: 0.0,
+            tenant_cap_idle_ttl: ReadableDuration::minutes(10),
             estimated_cpu_per_request_us: 1000,
             low_priority_dag_global_enabled: false,
             low_priority_dag_global_ratio: 0.6,
@@ -236,6 +238,11 @@ impl Config {
             if !(0.0..=1.0).contains(&self.cpu_throttle.tenant_max_cpu_ratio) {
                 return Err("cpu-throttle.tenant-max-cpu-ratio must be in range [0.0, 1.0]".into());
             }
+            if self.cpu_throttle.tenant_cap_idle_ttl.0 < Duration::from_millis(1) {
+                return Err(
+                    "cpu-throttle.tenant-cap-idle-ttl cannot be less than 1 milliseconds".into(),
+                );
+            }
             if self.cpu_throttle.tenant_max_cpu_ratio > 0.0 {
                 if !self.cpu_throttle.enforce_global_limit {
                     return Err(
@@ -335,6 +342,7 @@ impl Config {
             enabled: self.get_cpu_throttle_enabled(),
             keyspace_cpu_quotas: self.cpu_throttle.keyspace_cpu_quotas.clone(),
             tenant_max_cpu_ratio: self.cpu_throttle.tenant_max_cpu_ratio,
+            tenant_cap_idle_ttl_ms: self.cpu_throttle.tenant_cap_idle_ttl.as_millis(),
             estimated_cpu_per_request_us: self.cpu_throttle.estimated_cpu_per_request_us,
             low_priority_dag_global_enabled: self.cpu_throttle.low_priority_dag_global_enabled,
             low_priority_dag_global_ratio: self.cpu_throttle.low_priority_dag_global_ratio,

@@ -23,6 +23,9 @@ pub struct CpuThrottleConfig {
     /// > 0.0 auto-creates per-keyspace buckets with this cap against node CPU.
     pub tenant_max_cpu_ratio: f64,
 
+    /// Idle TTL in milliseconds for auto-created tenant cap buckets.
+    pub tenant_cap_idle_ttl_ms: u64,
+
     /// Estimated CPU time per request in microseconds
     /// Used as the initial token allocation for each request
     pub estimated_cpu_per_request_us: u64,
@@ -375,6 +378,10 @@ impl CpuThrottleConfig {
             ));
         }
 
+        if self.tenant_cap_idle_ttl_ms == 0 {
+            return Err("tenant_cap_idle_ttl_ms must be greater than 0".to_string());
+        }
+
         if self.tenant_max_cpu_ratio > 0.0 {
             if !self.enforce_global_limit {
                 return Err(
@@ -549,6 +556,10 @@ mod tests {
         config = CpuThrottleConfig::default();
         config.refill_interval_ms = 0;
         assert!(config.validate().is_err());
+
+        config = CpuThrottleConfig::default();
+        config.tenant_cap_idle_ttl_ms = 0;
+        assert!(config.validate().is_err());
     }
 
     #[test]
@@ -558,6 +569,7 @@ mod tests {
         assert!(!config.enabled);
         assert_eq!(config.estimated_cpu_per_request_us, 1000);
         assert_eq!(config.tenant_max_cpu_ratio, 0.0);
+        assert_eq!(config.tenant_cap_idle_ttl_ms, 10 * 60 * 1000);
         assert!(config.keyspace_estimated_cpu_per_request_us.is_empty());
         assert!(config.enable_adaptive_estimated_cpu_per_request_us);
         assert_eq!(config.stats_interval_ms, 1000);
