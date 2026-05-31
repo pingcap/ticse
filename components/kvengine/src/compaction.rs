@@ -156,9 +156,6 @@ pub struct CompactionClient {
     /// (`MemoryQuota::new(usize::MAX)`); cop-worker / tikv-worker get a
     /// real cap from `start_server_impl`.
     strict_sst_memory_quota: Arc<tikv_util::memory::MemoryQuota>,
-    /// Per-compaction wait timeout for `reserve_quota_async` (Builder /
-    /// persist_*). Defaults to 30 min in cloud_worker config.
-    compaction_wait_timeout: std::time::Duration,
 }
 
 impl CompactionClient {
@@ -176,7 +173,6 @@ impl CompactionClient {
         for_restore: bool,
         columnar_meta_cache: ColumnarMetaCache,
         strict_sst_memory_quota: Arc<tikv_util::memory::MemoryQuota>,
-        compaction_wait_timeout: std::time::Duration,
     ) -> Self {
         let remote_compactors = RemoteCompactors::new(remote_url);
         let client = security_mgr
@@ -196,7 +192,6 @@ impl CompactionClient {
             for_restore,
             columnar_meta_cache,
             strict_sst_memory_quota,
-            compaction_wait_timeout,
         }
     }
 
@@ -301,7 +296,6 @@ impl CompactionClient {
             for_restore: self.for_restore,
             columnar_meta_cache: self.columnar_meta_cache.clone(),
             strict_sst_memory_quota: self.strict_sst_memory_quota.clone(),
-            compaction_wait_timeout: self.compaction_wait_timeout,
         };
         let req = &ctx.req;
         let mut remote_compactor = self.get_remote_compactor();
@@ -3834,10 +3828,6 @@ pub struct CompactionCtx {
     /// MemoryQuota::new(usize::MAX))` for paths that should bypass enforcement
     /// (e.g. restore tools).
     pub strict_sst_memory_quota: Arc<tikv_util::memory::MemoryQuota>,
-    /// Upper bound a compaction will wait on saturated quota before
-    /// returning `MemoryQuotaWaitTimeout`. Sourced from
-    /// `cloud_worker::Config::strict_sst_memory_quota_compaction_wait_timeout`.
-    pub compaction_wait_timeout: std::time::Duration,
 }
 
 fn merge_table_change(
@@ -5163,14 +5153,10 @@ async fn reserve_persist_quota(
     size: usize,
     path: &'static str,
 ) -> Result<tikv_util::memory::OwnedAllocated> {
-    crate::strict_memory::reserve_quota_async_labeled(
+    crate::strict_memory::reserve_quota_async(
         &ctx.strict_sst_memory_quota,
         size,
-        crate::strict_memory::WaitPolicy::SlowPatient {
-            max_total: ctx.compaction_wait_timeout,
-            base: std::time::Duration::from_millis(100),
-            cap: std::time::Duration::from_secs(10),
-        },
+        crate::strict_memory::WaitPolicy::SLOW_PATIENT,
         path,
     )
     .await

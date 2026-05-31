@@ -23,8 +23,9 @@ const PER_FILE: usize = 12 * 1024 * 1024; // 12 MiB — 4 fit, 5+ saturates
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_cop_strict_memory_limit_concurrent_saturation() {
     let quota = Arc::new(MemoryQuota::new(QUOTA_CAP));
-    let policy = WaitPolicy::FastFail {
+    let policy = WaitPolicy {
         timeout: Duration::from_millis(300),
+        ..WaitPolicy::FAST_FAIL
     };
 
     // 8 concurrent "downloads" against a 50 MiB quota with 12 MiB per file —
@@ -33,7 +34,7 @@ async fn test_cop_strict_memory_limit_concurrent_saturation() {
     for _ in 0..8 {
         let quota = quota.clone();
         handles.push(tokio::spawn(async move {
-            match reserve_quota_async(&quota, PER_FILE, policy).await {
+            match reserve_quota_async(&quota, PER_FILE, policy, "test").await {
                 Ok(guard) => {
                     // Wrap a payload as the cop-path does, so the guard travels
                     // with the cloned Bytes through Bytes::from_owner.
@@ -90,11 +91,14 @@ async fn test_cop_strict_memory_limit_concurrent_saturation() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_file_with_quota_clone_keeps_guard_alive() {
     let quota = Arc::new(MemoryQuota::new(QUOTA_CAP));
-    let policy = WaitPolicy::FastFail {
+    let policy = WaitPolicy {
         timeout: Duration::from_millis(100),
+        ..WaitPolicy::FAST_FAIL
     };
 
-    let guard = reserve_quota_async(&quota, PER_FILE, policy).await.unwrap();
+    let guard = reserve_quota_async(&quota, PER_FILE, policy, "test")
+        .await
+        .unwrap();
     let bytes = Bytes::from_owner(WithQuota {
         data: Bytes::from(vec![1u8; 4096]),
         _quota: guard,

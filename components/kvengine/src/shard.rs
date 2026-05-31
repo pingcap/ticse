@@ -528,7 +528,6 @@ impl Shard {
             };
             let meta_file_cache = ctx.meta_file_cache.clone();
             let strict_sst_memory_quota = ctx.strict_sst_memory_quota.clone();
-            let cop_wait_timeout = ctx.cop_wait_timeout;
             runtime.spawn(async move {
                 let res = Self::prepare_file(
                     id,
@@ -538,7 +537,6 @@ impl Shard {
                     &ia_ctx,
                     meta_file_cache,
                     strict_sst_memory_quota,
-                    cop_wait_timeout,
                 )
                 .await;
                 if let Err(err) = tx.send(res.map(|file| (id, fm, file))) {
@@ -638,7 +636,6 @@ impl Shard {
         ia_ctx: &IaCtx,
         meta_file_cache: Arc<Cache<u64, Arc<dyn table::file::File>, MetaFileCacheWeighter>>,
         strict_sst_memory_quota: Arc<tikv_util::memory::MemoryQuota>,
-        cop_wait_timeout: Duration,
     ) -> Result<Arc<dyn table::file::File>> {
         match ia_ctx {
             IaCtx::Disabled => {
@@ -654,9 +651,8 @@ impl Shard {
                         let guard = crate::strict_memory::reserve_quota_async(
                             &strict_sst_memory_quota,
                             sz as usize,
-                            crate::strict_memory::WaitPolicy::FastFail {
-                                timeout: cop_wait_timeout,
-                            },
+                            crate::strict_memory::WaitPolicy::FAST_FAIL,
+                            "cop",
                         )
                         .await?;
                         let bytes = fs.read_file(id, typed_opts).await?;

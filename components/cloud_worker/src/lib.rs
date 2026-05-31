@@ -437,8 +437,6 @@ fn start_server_impl(
         quota_limiter: Arc::new(QuotaLimiter::default()),
         memory_limiter,
         strict_sst_memory_quota: strict_sst_memory_quota.clone(),
-        cop_wait_timeout: config.strict_sst_memory_quota_cop_wait_timeout.0,
-        compaction_wait_timeout: config.strict_sst_memory_quota_compaction_wait_timeout.0,
         block_cache,
         columnar_meta_cache,
         schema_files: Some(Arc::new(DashMap::new())),
@@ -966,18 +964,6 @@ pub struct Config {
     /// Default: 65% of pod memory.
     pub strict_sst_memory_quota: AbsoluteOrPercentSize,
 
-    /// How long a cop IA-disable SST read may wait for strict quota before
-    /// returning a `MemoryQuotaWaitTimeout` error to TiDB.
-    /// Default: 2 s. Keep short so TiDB can retry on another node.
-    pub strict_sst_memory_quota_cop_wait_timeout: ReadableDuration,
-
-    /// How long a compaction (input reserve, Builder, persist_*) may wait
-    /// for strict quota before aborting with `MemoryQuotaWaitTimeout`.
-    /// Default: 30 min. Compaction is non-fallback work — long wait is
-    /// preferred over abort so the shard makes forward progress under
-    /// transient pressure.
-    pub strict_sst_memory_quota_compaction_wait_timeout: ReadableDuration,
-
     // Embedded configurations must be placed at the end of the struct.
     // Otherwise, it will fail to serialize to toml.
     pub pd: pd_client::Config,
@@ -1044,8 +1030,6 @@ impl Default for Config {
             read_columnar: false,
             memory_upper_threshold: AbsoluteOrPercentSize::Percent(80.0),
             strict_sst_memory_quota: AbsoluteOrPercentSize::Percent(65.0),
-            strict_sst_memory_quota_cop_wait_timeout: ReadableDuration::secs(2),
-            strict_sst_memory_quota_compaction_wait_timeout: ReadableDuration::minutes(30),
             local_gc: LocalGcConfig::default(),
             replication_worker: ReplicationWorkerConfig::default(),
             memory: Default::default(),
@@ -1192,14 +1176,5 @@ mod tests {
             cfg.strict_sst_memory_quota,
             AbsoluteOrPercentSize::Abs(sz) if sz == ReadableSize::gb(2),
         ));
-    }
-
-    #[test]
-    fn test_strict_sst_memory_quota_cop_wait_timeout_default() {
-        let cfg = Config::default();
-        assert_eq!(
-            cfg.strict_sst_memory_quota_cop_wait_timeout,
-            ReadableDuration::secs(2)
-        );
     }
 }

@@ -101,8 +101,6 @@ pub(crate) struct Context {
     pub compaction_limiter: WorkerLimiter,
     pub memory_limiter: MemoryLimiter,
     pub strict_sst_memory_quota: Arc<tikv_util::memory::MemoryQuota>,
-    pub cop_wait_timeout: std::time::Duration,
-    pub compaction_wait_timeout: std::time::Duration,
     pub txn_chunk_manager: TxnChunkManager,
     pub ia_ctx: IaCtx,
     pub read_columnar: bool,
@@ -148,7 +146,6 @@ impl Context {
             encryption_key_manager: self.encryption_key_manager.clone(),
             meta_file_cache: self.meta_file_cache.clone(),
             strict_sst_memory_quota: self.strict_sst_memory_quota.clone(),
-            cop_wait_timeout: self.cop_wait_timeout,
         }
     }
 }
@@ -386,14 +383,10 @@ async fn execute_remote_compaction(
     // `compaction_input` path label distinguishes input admission saturation
     // from later `persist_*` stages in the wait_seconds / wait_timeout_total
     // metrics.
-    let input_quota_guard = match kvengine::strict_memory::reserve_quota_async_labeled(
+    let input_quota_guard = match kvengine::strict_memory::reserve_quota_async(
         &ctx.strict_sst_memory_quota,
         comp_req.input_size as usize,
-        kvengine::strict_memory::WaitPolicy::SlowPatient {
-            max_total: ctx.compaction_wait_timeout,
-            base: std::time::Duration::from_millis(100),
-            cap: std::time::Duration::from_secs(10),
-        },
+        kvengine::strict_memory::WaitPolicy::SLOW_PATIENT,
         "compaction_input",
     )
     .await
@@ -450,7 +443,6 @@ async fn execute_remote_compaction(
         checksum_type,
         columnar_meta_cache: ctx.columnar_meta_cache.clone(),
         strict_sst_memory_quota: ctx.strict_sst_memory_quota.clone(),
-        compaction_wait_timeout: ctx.compaction_wait_timeout,
     };
 
     let task = thread_pool.spawn(tikv_util::init_task_local(async move {

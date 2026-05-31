@@ -1,6 +1,6 @@
 // Copyright 2024 PingCAP, Inc.
 
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{path::PathBuf, sync::Arc};
 
 use cloud_encryption::MasterKey;
 use dashmap::DashMap;
@@ -42,8 +42,6 @@ pub struct SnapCtx {
     /// Pass `Arc::new(MemoryQuota::new(usize::MAX))` (unlimited) when no
     /// enforcement is needed (e.g. tikv-server, restore paths).
     pub strict_sst_memory_quota: Arc<MemoryQuota>,
-    /// How long a cop IA-disable read may wait for quota before failing.
-    pub cop_wait_timeout: Duration,
 }
 
 const ESTIMATED_META_FILE_SIZE: u64 = 64 * 1024; // 64KB

@@ -4048,7 +4048,6 @@ mod tests {
                 columnar_meta_cache: ColumnarMetaCache::default(),
                 encryption_key_manager: Arc::new(cloud_encryption::EncryptionKeyManager::new()),
                 strict_sst_memory_quota: Arc::new(tikv_util::memory::MemoryQuota::new(usize::MAX)),
-                cop_wait_timeout: std::time::Duration::from_secs(2),
             };
             let mut snap_pb = kvenginepb::Snapshot::default();
             snap_pb.set_inner_key_off(KEYSPACE_PREFIX_LEN as u32);

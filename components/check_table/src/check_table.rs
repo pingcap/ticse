@@ -540,7 +540,6 @@ impl BackupReader {
             strict_sst_memory_quota: std::sync::Arc::new(tikv_util::memory::MemoryQuota::new(
                 usize::MAX,
             )),
-            cop_wait_timeout: std::time::Duration::from_secs(2),
         };
         Self {
             ts,

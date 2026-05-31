@@ -47,60 +47,38 @@ impl<T: AsRef<[u8]>> AsRef<[u8]> for WithQuota<T> {
     }
 }
 
-/// How `reserve_quota_async` should behave when the quota is saturated.
+/// Backoff parameters used by `reserve_quota_async` when the quota is
+/// saturated. Two preset policies cover all production needs:
+/// - [`WaitPolicy::FAST_FAIL`] — cop hot path: 2 s timeout so TiDB can retry
+///   elsewhere.
+/// - [`WaitPolicy::SLOW_PATIENT`] — compaction path: 30 min timeout since the
+///   shard must complete locally and falling back would cause L0 backlog.
 #[derive(Clone, Copy, Debug)]
-pub enum WaitPolicy {
-    /// Short timeout for the cop hot path: fail fast so TiDB can retry.
-    FastFail { timeout: Duration },
-    /// Long exponential backoff for the compaction path: the shard must
-    /// complete locally and cannot fall back to another worker.
-    SlowPatient {
-        max_total: Duration,
-        base: Duration,
-        cap: Duration,
-    },
+pub struct WaitPolicy {
+    pub timeout: Duration,
+    pub base: Duration,
+    pub cap: Duration,
 }
 
 impl WaitPolicy {
-    fn timeout(self) -> Duration {
-        match self {
-            WaitPolicy::FastFail { timeout } => timeout,
-            WaitPolicy::SlowPatient { max_total, .. } => max_total,
-        }
-    }
+    pub const FAST_FAIL: Self = Self {
+        timeout: Duration::from_secs(2),
+        base: Duration::from_millis(10),
+        cap: Duration::from_millis(200),
+    };
 
-    fn base(self) -> Duration {
-        match self {
-            WaitPolicy::FastFail { .. } => Duration::from_millis(10),
-            WaitPolicy::SlowPatient { base, .. } => base,
-        }
-    }
-
-    fn cap(self) -> Duration {
-        match self {
-            WaitPolicy::FastFail { .. } => Duration::from_millis(200),
-            WaitPolicy::SlowPatient { cap, .. } => cap,
-        }
-    }
-
-    pub fn path_label(self) -> &'static str {
-        match self {
-            WaitPolicy::FastFail { .. } => "cop",
-            WaitPolicy::SlowPatient { .. } => "compaction",
-        }
-    }
-}
-
-fn try_reserve(quota: &Arc<MemoryQuota>, size: usize) -> Option<OwnedAllocated> {
-    let mut guard = OwnedAllocated::new(quota.clone());
-    guard.alloc(size).ok().map(|_| guard)
+    pub const SLOW_PATIENT: Self = Self {
+        timeout: Duration::from_secs(30 * 60),
+        base: Duration::from_millis(100),
+        cap: Duration::from_secs(10),
+    };
 }
 
 fn next_backoff(prev: Duration, policy: WaitPolicy, remaining: Duration) -> Duration {
     let base_ms = if prev.is_zero() {
-        policy.base().as_millis() as u64
+        policy.base.as_millis() as u64
     } else {
-        (prev.as_millis() as u64 * 2).min(policy.cap().as_millis() as u64)
+        (prev.as_millis() as u64 * 2).min(policy.cap.as_millis() as u64)
     };
     let jitter = rand::thread_rng().gen_range(0.8f64..=1.2f64);
     let sleep_ms = ((base_ms as f64) * jitter) as u64;
@@ -108,24 +86,11 @@ fn next_backoff(prev: Duration, policy: WaitPolicy, remaining: Duration) -> Dura
 }
 
 /// Reserve `size` bytes from `quota`, waiting up to the policy's timeout
-/// using decorrelated exponential backoff. Returns the `OwnedAllocated` guard
-/// on success or `Error::MemoryQuotaWaitTimeout` after timeout. Uses the
-/// policy's default path label (`"cop"` for FastFail, `"compaction"` for
-/// SlowPatient); callers that need a finer-grained label (e.g.
-/// `compaction_persist_sst`) should use [`reserve_quota_async_labeled`].
+/// using decorrelated exponential backoff. Returns the `OwnedAllocated`
+/// guard on success or `Error::MemoryQuotaWaitTimeout` after timeout. The
+/// `path` label distinguishes per-stage saturation in metrics (e.g.
+/// `cop`, `compaction_input`, `compaction_persist_sst`).
 pub async fn reserve_quota_async(
-    quota: &SharedQuota,
-    size: usize,
-    policy: WaitPolicy,
-) -> Result<OwnedAllocated> {
-    reserve_quota_async_labeled(quota, size, policy, policy.path_label()).await
-}
-
-/// Same as [`reserve_quota_async`] but the metric path label is supplied by
-/// the caller so the histogram / counter can distinguish per-stage saturation
-/// (e.g. `compaction_input`, `compaction_persist_sst`,
-/// `compaction_persist_blob`, `compaction_persist_columnar`).
-pub async fn reserve_quota_async_labeled(
     quota: &SharedQuota,
     size: usize,
     policy: WaitPolicy,
@@ -134,16 +99,17 @@ pub async fn reserve_quota_async_labeled(
     let start = std::time::Instant::now();
     let mut prev = Duration::ZERO;
     loop {
-        if let Some(g) = try_reserve(quota, size) {
+        let mut guard = OwnedAllocated::new(quota.clone());
+        if guard.alloc(size).is_ok() {
             if !prev.is_zero() {
                 STRICT_SST_MEMORY_QUOTA_WAIT_SECONDS
                     .with_label_values(&[path])
                     .observe(start.elapsed().as_secs_f64());
             }
-            return Ok(g);
+            return Ok(guard);
         }
         let elapsed = start.elapsed();
-        let remaining = policy.timeout().saturating_sub(elapsed);
+        let remaining = policy.timeout.saturating_sub(elapsed);
         if remaining.is_zero() {
             STRICT_SST_MEMORY_QUOTA_WAIT_TIMEOUT_TOTAL
                 .with_label_values(&[path])
@@ -196,14 +162,15 @@ mod tests {
     use super::*;
 
     fn fast(timeout_ms: u64) -> WaitPolicy {
-        WaitPolicy::FastFail {
+        WaitPolicy {
             timeout: Duration::from_millis(timeout_ms),
+            ..WaitPolicy::FAST_FAIL
         }
     }
 
     fn slow(total_ms: u64) -> WaitPolicy {
-        WaitPolicy::SlowPatient {
-            max_total: Duration::from_millis(total_ms),
+        WaitPolicy {
+            timeout: Duration::from_millis(total_ms),
             base: Duration::from_millis(5),
             cap: Duration::from_millis(50),
         }
@@ -212,11 +179,13 @@ mod tests {
     #[tokio::test]
     async fn test_fast_fail_timeout() {
         let quota = Arc::new(MemoryQuota::new(1024 * 1024));
-        let _holder = reserve_quota_async(&quota, 1024 * 1024, fast(500))
+        let _holder = reserve_quota_async(&quota, 1024 * 1024, fast(500), "test")
             .await
             .unwrap();
         let start = std::time::Instant::now();
-        let err = reserve_quota_async(&quota, 1024, fast(500)).await.err();
+        let err = reserve_quota_async(&quota, 1024, fast(500), "test")
+            .await
+            .err();
         assert!(
             matches!(err, Some(Error::MemoryQuotaWaitTimeout { .. })),
             "expected MemoryQuotaWaitTimeout, got {:?}",
@@ -232,7 +201,7 @@ mod tests {
     #[tokio::test]
     async fn test_slow_patient_eventually_succeeds() {
         let quota = Arc::new(MemoryQuota::new(1024 * 1024));
-        let holder = reserve_quota_async(&quota, 1024 * 1024, slow(2000))
+        let holder = reserve_quota_async(&quota, 1024 * 1024, slow(2000), "test")
             .await
             .unwrap();
         let quota2 = quota.clone();
@@ -241,7 +210,7 @@ mod tests {
             drop(holder);
             let _ = quota2.in_use();
         });
-        let guard = reserve_quota_async(&quota, 256 * 1024, slow(2000))
+        let guard = reserve_quota_async(&quota, 256 * 1024, slow(2000), "test")
             .await
             .unwrap();
         assert_eq!(quota.in_use(), 256 * 1024);
@@ -252,7 +221,7 @@ mod tests {
     #[tokio::test]
     async fn test_with_quota_bytes_clone_drop_releases() {
         let quota = Arc::new(MemoryQuota::new(1024 * 1024));
-        let guard = reserve_quota_async(&quota, 512 * 1024, fast(100))
+        let guard = reserve_quota_async(&quota, 512 * 1024, fast(100), "test")
             .await
             .unwrap();
         let bytes = Bytes::from_owner(WithQuota {
@@ -273,7 +242,7 @@ mod tests {
     #[tokio::test]
     async fn test_with_quota_vec_drop_releases() {
         let quota = Arc::new(MemoryQuota::new(1024 * 1024));
-        let guard = reserve_quota_async(&quota, 256 * 1024, fast(100))
+        let guard = reserve_quota_async(&quota, 256 * 1024, fast(100), "test")
             .await
             .unwrap();
         let wrapped = WithQuota {
@@ -287,19 +256,15 @@ mod tests {
 
     #[tokio::test]
     async fn test_decorrelated_backoff_bounded() {
-        // Verify that backoff never exceeds cap.
-        let policy = WaitPolicy::SlowPatient {
-            max_total: Duration::from_secs(60),
-            base: Duration::from_millis(100),
-            cap: Duration::from_secs(10),
-        };
+        let policy = WaitPolicy::SLOW_PATIENT;
         let mut prev = Duration::ZERO;
         for _ in 0..20 {
             let next = next_backoff(prev, policy, Duration::from_secs(60));
             assert!(
-                next <= Duration::from_secs(10),
-                "backoff {:?} exceeded cap",
-                next
+                next <= policy.cap,
+                "backoff {:?} exceeded cap {:?}",
+                next,
+                policy.cap
             );
             prev = next;
         }

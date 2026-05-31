@@ -269,7 +269,6 @@ fn test_build_vector_index() {
         strict_sst_memory_quota: std::sync::Arc::new(tikv_util::memory::MemoryQuota::new(
             usize::MAX,
         )),
-        cop_wait_timeout: std::time::Duration::from_secs(2),
     };
     let mem_limiter = MemoryLimiter::new(u64::MAX, None);
     let remote_snap = dfs
